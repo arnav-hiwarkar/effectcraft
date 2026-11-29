@@ -45,10 +45,13 @@ pub(super) fn timing(comp: &Comp, layer: &Layer, solve: &CameraSolve, start: i64
 }
 
 pub(super) fn geometry(solve: &CameraSolve, sensor: f64) -> Result<()> {
+    if solve.first_solved().is_none() {
+        return Err(bad(CMD, "the solve has no solved frames; re-analyze the tracker"));
+    }
     for frame in &solve.frames {
         finite(frame.rot.into_iter().chain(frame.center).chain([frame.focal]))?;
-        if !frame.solved || frame.focal <= 0.0 {
-            return Err(bad(CMD, "the solve contains unsolved frames or invalid focal lengths; re-analyze the tracker"));
+        if frame.focal <= 0.0 {
+            return Err(bad(CMD, "the solve contains invalid focal lengths; re-analyze the tracker"));
         }
         let mm = sensor * frame.focal / solve.size[0];
         if !(1.0..=5000.0).contains(&mm) {

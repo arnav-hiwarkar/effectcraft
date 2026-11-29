@@ -219,7 +219,7 @@ fn blender_export_rejects_malformed_solves_without_panicking() {
             .clone();
         match variant {
             "empty" => solve.frames.clear(),
-            "unsolved" => solve.frames[0].solved = false,
+            "unsolved" => solve.frames.iter_mut().for_each(|f| f.solved = false),
             "zero-focal" => solve.frames[0].focal = 0.0,
             "bad-ground" => solve.ground = Some(Ground::default()),
             "huge-resolution" => solve.size[0] = 1e10,
@@ -238,10 +238,10 @@ fn blender_export_rejects_malformed_solves_without_panicking() {
     }
 }
 
-/// A solve with unsolved (interpolated) frames is partial, not solved, so the status agrees with
-/// the export, which refuses it.
+/// A solve with unsolved (interpolated) frames is partial, not solved, and still exports: the
+/// interpolated camera is baked, each frame says whether it was solved, and a warning counts them.
 #[test]
-fn solve_status_reports_unsolved_frames_as_partial() {
+fn solve_status_reports_unsolved_frames_as_partial_and_exports_them() {
     let (mut s, lid, uid) = fixture(false);
     let st = s.execute("camera.solveStatus", json!({"layer": lid.0})).unwrap();
     assert_eq!((&st["solved"], &st["partial"], &st["solvedFrames"]), (&json!(true), &json!(false), &json!(3)), "{st}");
@@ -252,7 +252,13 @@ fn solve_status_reports_unsolved_frames_as_partial() {
     s.camera_pending.clear();
     let st = s.execute("camera.solveStatus", json!({"layer": lid.0})).unwrap();
     assert_eq!((&st["solved"], &st["partial"], &st["solvedFrames"]), (&json!(false), &json!(true), &json!(2)), "{st}");
-    assert!(s.execute_checked("camera.exportBlender", json!({"layer": lid.0, "path": path("partial.py")})).is_err());
+    let out = path("partial.py");
+    let r = s.execute_checked("camera.exportBlender", json!({"layer": lid.0, "path": out})).unwrap();
+    assert_eq!(r["frames"], json!(3), "{r}");
+    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("Partial solve: 2 of 3 frames solved")), "{r}");
+    let scene = data(&std::fs::read_to_string(&out).unwrap());
+    let solved: Vec<&Value> = scene["frames"].as_array().unwrap().iter().map(|f| &f["solved"]).collect();
+    assert_eq!(solved, [&json!(true), &json!(false), &json!(true)]);
 }
 
 #[test]

@@ -522,7 +522,7 @@ Effect ▸ Perspective ▸ 3D Camera Tracker (or reuse the layer's) and analyse 
 `camera.analyze {layer?, effect?, wait?}` re-runs it, `camera.cancel` stops it without writing
 anything. `camera.solveStatus` reports `progress`/`banner`, `analyzed`, `solved` (every frame
 solved), `partial` with `solvedFrames` of `frames` (the camera is interpolated on the other frames,
-and `camera.exportBlender` refuses such a solve), `methodUsed`,
+and `camera.exportBlender` bakes that interpolated camera, flags each frame's `solved` and warns), `methodUsed`,
 `averageError` (pixels), `focalLength`, `horizontalAngleOfView`, the current frame's `camera`
 (position, orientation, zoom), `groundPlane` and the solved `lensDistortion` (`k1`, `k2`, normalised by
 half the frame diagonal) when Solve Lens Distortion (`effects/#1/advanced/lensDistortion`, also on

@@ -247,7 +247,7 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
     out["lensDistortionSolved"] = json!(settings.lens_distortion);
     let solve = ct::solve(&params);
     // The solver interpolates the frames it could not solve: only a solve of every frame is
-    // `solved` (what `camera.exportBlender` needs); one with gaps is `partial`.
+    // `solved`; one with gaps is `partial`.
     let solved_frames = solve.as_ref().map_or(0, |sv| sv.frames.iter().filter(|c| c.solved).count());
     let complete = solve.as_ref().is_some_and(|sv| solved_frames == sv.frames.len());
     out["solved"] = json!(complete);

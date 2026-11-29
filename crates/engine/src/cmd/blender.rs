@@ -216,6 +216,13 @@ fn scene_warnings(camera: Option<&Layer>, solve: &CameraSolve, footage: &Footage
     if solve.distortion.is_some_and(|d| !d.is_none()) {
         warnings.push("Radial distortion is preserved as metadata (Brown k1/k2, half-diagonal normalization), not applied to Blender's pinhole camera. Use an undistorted plate for exact alignment.".into());
     }
+    let solved = solve.frames.iter().filter(|f| f.solved).count();
+    if solved < solve.frames.len() {
+        warnings.push(format!(
+            "Partial solve: {solved} of {} frames solved. The camera is interpolated on the other frames, as Create Camera does; re-analyze or try another Solve Method for an exact track.",
+            solve.frames.len()
+        ));
+    }
     if (footage.pixel_aspect - 1.0).abs() > 1e-6 {
         warnings.push("The tracker solves square pixels: export uses square pixels; original footage pixel aspect is retained in metadata.".into());
     }
@@ -238,7 +245,7 @@ fn bake_frames(
     let sensor = options.sensor;
     let units = options.units;
     let start = options.start;
-    let first = solve.frames.first().ok_or_else(|| bad(CMD, "the camera solve is empty"))?;
+    let first = solve.first_solved().and_then(|k| solve.frames.get(k)).ok_or_else(|| bad(CMD, "the camera solve has no solved frames"))?;
     let m = ctx0.world_matrix(layer).0;
     let layer_scale = m[0][0].hypot(m[1][0]);
     finite([layer_scale])?;
@@ -286,7 +293,7 @@ fn bake_frames(
             return Err(bad(CMD, "focus, f-stop or iris aspect is outside Blender's supported range"));
         }
         frames.push(json!({"frame": start + i as i64, "timeTicks": time.0, "sourceFrame": source_frame,
-            "location": location, "rotation": [right, up, back], "lens": lens, "focus": focus, "dof": dof,
+            "solved": frame.solved, "location": location, "rotation": [right, up, back], "lens": lens, "focus": focus, "dof": dof,
             "fstop": fstop, "blades": blades, "irisRotation": rotation, "irisRatio": ratio,
             "sourceAperture": aperture, "sourceZoom": zoom,
             "blurLevel": value("blurLevel", 100.0), "irisRoundness": value("irisRoundness", 0.0)}));
