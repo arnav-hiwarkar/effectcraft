@@ -527,7 +527,8 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     finished?;
     let bytes = job.timed(Stage::Write, || file.finish())?;
     if let Some(part) = &part {
-        job.timed(Stage::Write, || std::fs::rename(part, &path).map_err(mux_err))?;
+        st.advance(0)?;
+        job.timed(Stage::Write, || std::fs::rename(part, &path).map_err(|e| ExportError::Io(format!("cannot move {part} to {path}: {e}"))))?;
     }
     Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() })
 }
