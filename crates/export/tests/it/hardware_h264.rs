@@ -49,13 +49,36 @@ struct Stand {
     delay_error: u32,
     /// Holds every packet back and reports its delay only once `finish` is called.
     delay_late: bool,
+    mangle: Mangle,
+    config: Option<Vec<u8>>,
+    stop_in_finish: Option<Arc<AtomicBool>>,
     target: PathBuf,
     calls: Arc<Calls>,
 }
 
+#[derive(Clone, Copy)]
+enum Mangle {
+    Nothing,
+    Drop(u64),
+    RepeatPts(u64),
+    ShiftDtsFrom(u64),
+}
+
 impl Stand {
     fn new(target: &Path) -> Stand {
-        Stand { lead: 0, fail_at: None, bad_config: false, declines: None, delay_error: 0, delay_late: false, target: target.to_owned(), calls: Arc::default() }
+        Stand {
+            lead: 0,
+            fail_at: None,
+            bad_config: false,
+            declines: None,
+            delay_error: 0,
+            delay_late: false,
+            mangle: Mangle::Nothing,
+            config: None,
+            stop_in_finish: None,
+            target: target.to_owned(),
+            calls: Arc::default(),
+        }
     }
 }
 
@@ -70,6 +93,11 @@ struct StandJob {
     ready: Vec<HardwarePacket>,
     fail_at: Option<u64>,
     bad_config: bool,
+    mangle: Mangle,
+    delivered: u64,
+    last_pts: i64,
+    config: Option<Vec<u8>>,
+    stop_in_finish: Option<Arc<AtomicBool>>,
     target: PathBuf,
     calls: Arc<Calls>,
 }
@@ -98,6 +126,11 @@ impl HardwareVideo for Stand {
             ready: vec![],
             fail_at: self.fail_at,
             bad_config: self.bad_config,
+            mangle: self.mangle,
+            delivered: 0,
+            last_pts: 0,
+            config: self.config.clone(),
+            stop_in_finish: self.stop_in_finish.clone(),
             target: self.target.clone(),
             calls: self.calls.clone(),
         };
@@ -107,9 +140,24 @@ impl HardwareVideo for Stand {
 
 impl StandJob {
     /// The built-in encoder's `dts` lead is one frame; a longer lead moves `dts` further back.
-    fn packets(&self, ps: Vec<craft_video::h264::Packet>) -> Vec<HardwarePacket> {
+    fn packets(&mut self, ps: Vec<craft_video::h264::Packet>) -> Vec<HardwarePacket> {
         let extra = i64::from(self.lead.saturating_sub(1)) * self.den;
-        ps.into_iter().map(|p| HardwarePacket { data: p.data, pts: p.pts, dts: p.dts - extra, key: p.keyframe }).collect()
+        let ps: Vec<HardwarePacket> = ps.into_iter().map(|p| HardwarePacket { data: p.data, pts: p.pts, dts: p.dts - extra, key: p.keyframe }).collect();
+        ps.into_iter().filter_map(|p| self.mangled(p)).collect()
+    }
+
+    fn mangled(&mut self, mut p: HardwarePacket) -> Option<HardwarePacket> {
+        let k = self.delivered;
+        self.delivered += 1;
+        let pts = p.pts;
+        match self.mangle {
+            Mangle::Drop(at) if at == k => return None,
+            Mangle::RepeatPts(at) if at == k => p.pts = self.last_pts,
+            Mangle::ShiftDtsFrom(at) if k >= at => p.dts += self.den,
+            _ => {}
+        }
+        self.last_pts = pts;
+        Some(p)
     }
 }
 
@@ -118,7 +166,11 @@ impl HardwareJob for StandJob {
         "Stand-in API (Stand-in GPU), helper 9.9".into()
     }
     fn codec_config(&self) -> Vec<u8> {
-        if self.bad_config { vec![1, 2, 3] } else { self.enc.avcc() }
+        match (&self.config, self.bad_config) {
+            (Some(config), _) => config.clone(),
+            (None, true) => vec![1, 2, 3],
+            (None, false) => self.enc.avcc(),
+        }
     }
     fn delay(&self) -> u32 {
         if self.delay_late && !self.closing { 0 } else { self.lead + self.delay_error }
@@ -140,6 +192,9 @@ impl HardwareJob for StandJob {
     fn finish(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.calls.part_only_at_finish.store(!staged(&self.target).is_empty() && !self.target.exists(), Ordering::SeqCst);
         self.calls.finished.fetch_add(1, Ordering::SeqCst);
+        if let Some(stop) = &self.stop_in_finish {
+            stop.store(true, Ordering::SeqCst);
+        }
         self.closing = true;
         let mut ps = std::mem::take(&mut self.ready);
         let tail = self.enc.flush();
@@ -180,8 +235,22 @@ fn staged(path: &Path) -> Vec<PathBuf> {
     let found = std::fs::read_dir(path.parent().unwrap_or(Path::new("."))).into_iter().flatten().flatten();
     found
         .map(|e| e.path())
-        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("{name}.")) && n.to_string_lossy().ends_with(".part")))
+        .filter(|p| {
+            p.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                n.ends_with(".part") && (n.starts_with(&format!("{name}.")) || n.starts_with(".effectcraft-export-"))
+            })
+        })
         .collect()
+}
+
+fn assert_fails_and_keeps(path: &Path, r: Result<Report, ExportError>, why: &str) {
+    match r {
+        Err(ExportError::Encode(e)) => assert!(e.contains(why), "expected \"{why}\" in: {e}"),
+        other => panic!("expected an encode error with \"{why}\", got {other:?}"),
+    }
+    assert_eq!(std::fs::read(path).expect("the earlier render stays"), b"an earlier render");
+    assert!(staged(path).is_empty(), "{:?}", staged(path));
 }
 
 /// A delay without its offsets or edit shows as red arriving early or late.
@@ -343,4 +412,87 @@ fn a_delay_that_changes_after_the_job_opened_fails_the_export() {
         other => panic!("expected an error, got {other:?}"),
     }
     assert!(!path.exists() && staged(&path).is_empty());
+}
+
+#[test]
+fn a_hardware_job_that_loses_a_frame_fails_the_export() {
+    for (at, why) in [(4u64, "has dts"), (11, "frame 11 is missing")] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("hw.mp4");
+        std::fs::write(&path, b"an earlier render").expect("earlier render");
+        let mut stand = Stand::new(&path);
+        stand.mangle = Mangle::Drop(at);
+        let r = run(12, &h264(), Some(&stand), &path, |_| true);
+        assert_fails_and_keeps(&path, r, why);
+    }
+}
+
+#[test]
+fn a_hardware_job_that_repeats_a_frame_in_place_of_another_fails_the_export() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("hw.mp4");
+    std::fs::write(&path, b"an earlier render").expect("earlier render");
+    let mut stand = Stand::new(&path);
+    stand.mangle = Mangle::RepeatPts(5);
+    let r = run(12, &h264(), Some(&stand), &path, |_| true);
+    assert_fails_and_keeps(&path, r, "repeats frame 4");
+}
+
+#[test]
+fn a_hardware_job_whose_later_decode_times_skip_fails_the_export() {
+    for lead in [0u32, 2] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("hw.mp4");
+        std::fs::write(&path, b"an earlier render").expect("earlier render");
+        let mut stand = Stand::new(&path);
+        stand.lead = lead;
+        stand.mangle = Mangle::ShiftDtsFrom(7);
+        let r = run(12, &h264(), Some(&stand), &path, |_| true);
+        assert_fails_and_keeps(&path, r, "frame 7 in decode order has dts");
+    }
+}
+
+#[test]
+fn stopping_while_the_hardware_encoder_flushes_keeps_the_earlier_movie() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("hw.mp4");
+    std::fs::write(&path, b"an earlier render").expect("earlier render");
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut stand = Stand::new(&path);
+    stand.stop_in_finish = Some(stop.clone());
+    let r = run(12, &h264(), Some(&stand), &path, |_| !stop.load(Ordering::SeqCst));
+
+    assert!(matches!(r, Err(ExportError::Cancelled)), "{r:?}");
+    assert_eq!(stand.calls.finished.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read(&path).expect("the earlier render stays"), b"an earlier render");
+    assert!(staged(&path).is_empty());
+}
+
+#[test]
+fn a_codec_config_without_parameter_sets_or_with_short_nal_lengths_fails_the_export() {
+    let no_sets = vec![1, 100, 0, 40, 0xFF, 0xE0, 0];
+    let short_lengths = {
+        let mut c = craft_video::h264::Encoder::new(craft_video::h264::EncoderConfig::new(W, H, 10, 1)).expect("encoder").avcc();
+        c[4] = 0xFD;
+        c
+    };
+    for (config, why) in [(no_sets, "0 SPS and 0 PPS"), (short_lengths, "NAL lengths are 2 bytes")] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("hw.mp4");
+        std::fs::write(&path, b"an earlier render").expect("earlier render");
+        let mut stand = Stand::new(&path);
+        stand.config = Some(config);
+        let r = run(12, &h264(), Some(&stand), &path, |_| true);
+        assert_eq!(stand.calls.cancelled.load(Ordering::SeqCst), 1, "{why}: the helper job is not left open");
+        assert_fails_and_keeps(&path, r, why);
+    }
+}
+
+#[test]
+fn a_hardware_export_to_a_name_as_long_as_the_file_system_allows_finishes() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join(format!("{}.mp4", "a".repeat(251)));
+    let stand = Stand::new(&path);
+    run(12, &h264(), Some(&stand), &path, |_| true).expect("export");
+    assert!(path.exists() && staged(&path).is_empty());
 }
