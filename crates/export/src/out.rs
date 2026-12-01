@@ -28,17 +28,20 @@ pub(crate) fn create<'a>(sink: Option<&'a Sink>, path: &str) -> Result<Out<'a>> 
     }
 }
 
-/// A new file `<path>.<n>.part` for the first free `n`: an existing file is never opened.
+/// A new file `.effectcraft-export-<n>.part` beside `path` for the first free `n`: an existing file
+/// is never opened, and the name stays short whatever the output is called.
 pub(crate) fn create_staged<'a>(path: &str) -> Result<(Out<'a>, String)> {
-    if let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
+    let dir = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty());
+    if let Some(dir) = dir {
         std::fs::create_dir_all(dir).map_err(io)?;
     }
     for n in 0..1000 {
-        let staged = format!("{path}.{n}.part");
+        let name = format!(".effectcraft-export-{n}.part");
+        let staged = dir.map_or_else(|| name.clone(), |d| d.join(&name).to_string_lossy().into_owned());
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&staged) {
             Ok(file) => return Ok((Out::File(BufWriter::new(file)), staged)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(io(e)),
+            Err(e) => return Err(ExportError::Io(format!("cannot create {staged}: {e}"))),
         }
     }
     Err(ExportError::Io(format!("no free staging file name beside {path}")))
