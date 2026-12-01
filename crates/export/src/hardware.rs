@@ -1,6 +1,8 @@
 //! H.264 on video hardware through a hook the app implements: this crate builds for the web and
 //! starts no processes itself.
 
+use std::collections::BTreeSet;
+
 use craft_media::isobmff::{AvcConfig, SampleEntry};
 use effectcraft_project::render_queue::OutputFormat;
 use effectcraft_time::FrameRate;
@@ -96,16 +98,88 @@ pub(crate) struct HardwareH264 {
     config: AvcConfig,
     w: u32,
     h: u32,
-    rate: FrameRate,
     codes: Codes,
-    delay: u32,
+    timeline: Timeline,
     finished: bool,
-    checked: bool,
+}
+
+const MAX_DELAY: u32 = 64;
+const REORDER_WINDOW: u64 = 256;
+
+struct Timeline {
+    den: i64,
+    delay: u32,
+    submitted: u64,
+    emitted: u64,
+    presented_below: u64,
+    presented_ahead: BTreeSet<u64>,
+}
+
+impl Timeline {
+    fn new(rate: FrameRate, delay: u32) -> Timeline {
+        Timeline { den: rate.den, delay, submitted: 0, emitted: 0, presented_below: 0, presented_ahead: BTreeSet::new() }
+    }
+
+    fn submitted(&mut self) {
+        self.submitted += 1;
+    }
+
+    fn media_start(&self) -> Option<i64> {
+        (self.delay > 0).then(|| i64::from(self.delay) * self.den)
+    }
+
+    fn sample(&mut self, p: HardwarePacket) -> Result<Packet> {
+        let k = self.emitted;
+        let bad = |what: String| ExportError::Encode(format!("the hardware encoder's frame {k} in decode order {what}"));
+        if p.data.is_empty() {
+            return Err(bad("is empty".into()));
+        }
+        if k == 0 && !(p.key && p.pts == 0) {
+            return Err(bad(format!("is not a key frame at time 0 (pts {}, key {})", p.pts, p.key)));
+        }
+        let dts = i64::try_from(k).ok().and_then(|k| k.checked_sub(i64::from(self.delay))).and_then(|f| f.checked_mul(self.den));
+        if dts != Some(p.dts) {
+            return Err(bad(format!(
+                "has dts {}, but with a delay of {} frames it must be {}; pts - dts must be the delay at the first frame",
+                p.dts,
+                self.delay,
+                dts.map_or_else(|| "out of range".into(), |d| d.to_string())
+            )));
+        }
+        let index = (p.pts.checked_rem(self.den) == Some(0)).then(|| p.pts.checked_div(self.den)).flatten().and_then(|i| u64::try_from(i).ok());
+        let Some(index) = index.filter(|&i| i < self.submitted) else {
+            return Err(bad(format!("has pts {}, which is not the time of a frame it was given ({} so far)", p.pts, self.submitted)));
+        };
+        if index < self.presented_below || self.presented_ahead.contains(&index) {
+            return Err(bad(format!("repeats frame {index}")));
+        }
+        if index - self.presented_below >= REORDER_WINDOW {
+            return Err(bad(format!("is frame {index}, but frame {} has still not come back", self.presented_below)));
+        }
+        let cto = p.pts.checked_sub(p.dts).and_then(|d| i32::try_from(d).ok());
+        let cto = cto.ok_or_else(|| bad(format!("has a time out of range (pts {}, dts {})", p.pts, p.dts)))?;
+        self.presented_ahead.insert(index);
+        while self.presented_ahead.remove(&self.presented_below) {
+            self.presented_below += 1;
+        }
+        self.emitted += 1;
+        Ok(Packet { data: p.data, key: p.key, cto })
+    }
+
+    fn finish(&self) -> Result<()> {
+        if self.emitted == self.submitted {
+            return Ok(());
+        }
+        Err(ExportError::Encode(format!(
+            "the hardware encoder was given {} frames but returned {}; frame {} is missing",
+            self.submitted, self.emitted, self.presented_below
+        )))
+    }
 }
 
 impl HardwareH264 {
     fn new(mut job: Box<dyn HardwareJob>, w: u32, h: u32, rate: FrameRate, codes: Codes) -> Result<HardwareH264> {
-        let config = match AvcConfig::parse(&job.codec_config()) {
+        let config = match checked_config(&job.codec_config()) {
             Ok(config) => config,
             Err(e) => {
                 job.cancel();
@@ -113,26 +187,27 @@ impl HardwareH264 {
             }
         };
         let delay = job.delay();
-        Ok(HardwareH264 { job, config, w, h, rate, codes, delay, finished: false, checked: false })
+        if delay > MAX_DELAY {
+            job.cancel();
+            return Err(ExportError::Encode(format!("the hardware encoder reported a delay of {delay} frames; at most {MAX_DELAY} are allowed")));
+        }
+        Ok(HardwareH264 { job, config, w, h, codes, timeline: Timeline::new(rate, delay), finished: false })
     }
 
     fn packets(&mut self, ps: Vec<HardwarePacket>) -> Result<Vec<Packet>> {
-        let expected = i64::from(self.delay) * self.rate.den;
-        let mut out = Vec::with_capacity(ps.len());
-        for p in ps {
-            let cto = p.pts.checked_sub(p.dts).and_then(|d| i32::try_from(d).ok());
-            let cto = cto.ok_or_else(|| ExportError::Encode(format!("the hardware encoder gave a frame time out of range (pts {}, dts {})", p.pts, p.dts)))?;
-            if !self.checked && i64::from(cto) != expected {
-                return Err(ExportError::Encode(format!(
-                    "the hardware encoder reported a delay of {} frames, but its first frame has pts {} and dts {}; pts - dts must be {expected}",
-                    self.delay, p.pts, p.dts
-                )));
-            }
-            self.checked = true;
-            out.push(Packet { data: p.data, key: p.key, cto });
-        }
-        Ok(out)
+        ps.into_iter().map(|p| self.timeline.sample(p)).collect()
     }
+}
+
+fn checked_config(avcc: &[u8]) -> std::result::Result<AvcConfig, String> {
+    let config = AvcConfig::parse(avcc).map_err(|e| e.to_string())?;
+    if config.length_size != 4 {
+        return Err(format!("its NAL lengths are {} bytes, not 4", config.length_size));
+    }
+    if config.sps.is_empty() || config.pps.is_empty() {
+        return Err(format!("it has {} SPS and {} PPS; it needs at least one of each", config.sps.len(), config.pps.len()));
+    }
+    Ok(config)
 }
 
 impl VideoEncoder for HardwareH264 {
@@ -150,16 +225,19 @@ impl VideoEncoder for HardwareH264 {
     fn encode_yuv420(&mut self, p: &Yuv420, _index: u64) -> Result<Vec<Packet>> {
         let (y, u, v) = p.slices(self.w as usize, self.h as usize);
         self.job.submit(y, u, v)?;
+        self.timeline.submitted();
         let ps = self.job.take_packets()?;
         self.packets(ps)
     }
     fn flush(&mut self) -> Result<Vec<Packet>> {
         let ps = self.job.finish()?;
         self.finished = true;
-        self.packets(ps)
+        let out = self.packets(ps)?;
+        self.timeline.finish()?;
+        Ok(out)
     }
     fn media_start(&self) -> Option<i64> {
-        (self.delay > 0).then(|| i64::from(self.delay) * self.rate.den)
+        self.timeline.media_start()
     }
 }
 
