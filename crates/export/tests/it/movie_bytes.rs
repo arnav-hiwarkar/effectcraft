@@ -7,7 +7,7 @@
 //! move a single byte.
 
 use effectcraft_color::{BlendMode, Label};
-use effectcraft_export::render_queue::{OutputFormat, OutputModule, RenderSettings, TimeSpan};
+use effectcraft_export::render_queue::{Channels, OutputFormat, OutputModule, RenderSettings, TimeSpan, WebmVideoCodec};
 use effectcraft_export::{Job, Sink, export};
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_project::build::{self, Ids};
@@ -67,9 +67,12 @@ fn project() -> (Project, ItemId) {
 }
 
 fn export_bytes(format: OutputFormat, name: &str) -> Vec<u8> {
+    export_module(&OutputModule::for_format(format), name)
+}
+
+fn export_module(om: &OutputModule, name: &str) -> Vec<u8> {
     let (p, cid) = project();
     let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
-    let om = OutputModule::for_format(format);
     let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let file = out.clone();
     let sink: &Sink = &move |_: &str, data: Vec<u8>| *file.lock().unwrap() = data;
@@ -80,7 +83,7 @@ fn export_bytes(format: OutputFormat, name: &str) -> Vec<u8> {
         accel: None,
         comp: cid,
         settings: &settings,
-        output: &om,
+        output: om,
         path: name,
         sink: Some(sink),
         options: Default::default(),
@@ -107,4 +110,60 @@ fn prores_movie_bytes_are_pinned() {
     let data = export_bytes(OutputFormat::ProRes, "/out/pinned.mov");
     // The `nclc` colr atom (#2801) adds exactly 18 bytes; the frames don't move.
     assert_eq!((data.len(), fnv1a(&data)), (270_112, 2_693_123_490_992_200_481), "ProRes MOV");
+}
+
+/// One EBML element at `at`: (id, body start, body end).
+fn element(d: &[u8], at: usize) -> (u32, usize, usize) {
+    let id_len = d[at].leading_zeros() as usize + 1;
+    let id = d[at..at + id_len].iter().fold(0u32, |a, &b| (a << 8) | u32::from(b));
+    let s = at + id_len;
+    let size_len = d[s].leading_zeros() as usize + 1;
+    let size = d[s..s + size_len].iter().fold(0u64, |a, &b| (a << 8) | u64::from(b)) & ((1u64 << (7 * size_len)) - 1);
+    let body = s + size_len;
+    (id, body, (body + size as usize).min(d.len()))
+}
+
+/// A WebM's blocks in file order, each as its absolute time and its bytes with the time relative
+/// to its Cluster zeroed: the coded streams, whatever the Cluster layout.
+fn webm_blocks(d: &[u8]) -> Vec<(i64, Vec<u8>)> {
+    let (_, _, header_end) = element(d, 0);
+    let (_, mut at, segment_end) = element(d, header_end);
+    let mut out = vec![];
+    while at < segment_end {
+        let (id, body, end) = element(d, at);
+        let mut c = if id == 0x1F43_B675 { body } else { end };
+        let mut base = 0i64;
+        while c < end {
+            let (cid, cbody, cend) = element(d, c);
+            if cid == 0xE7 {
+                base = d[cbody..cend].iter().fold(0i64, |a, &b| (a << 8) | i64::from(b));
+            } else {
+                // A SimpleBlock, or a BlockGroup whose first child is its Block; after the
+                // one-byte track number comes the 16-bit time relative to the Cluster.
+                let block = if cid == 0xA0 { element(d, cbody).1 } else { cbody };
+                let rel = i16::from_be_bytes([d[block + 1], d[block + 2]]);
+                let mut bytes = d[c..cend].to_vec();
+                bytes[block + 1 - c..block + 3 - c].fill(0);
+                out.push((base + i64::from(rel), bytes));
+            }
+            c = cend;
+        }
+        at = end;
+    }
+    out
+}
+
+/// WebM writes one Cluster per render batch, and each batch encodes while the next one renders:
+/// the coded streams must not depend on the batch size (frames per batch follow the threads).
+#[test]
+fn webm_streams_do_not_depend_on_the_batch_size() {
+    let vp9 = OutputModule { channels: Channels::Rgba, ..OutputModule::for_format(OutputFormat::WebM) };
+    let av1 = OutputModule { webm_codec: WebmVideoCodec::Av1, ..OutputModule::for_format(OutputFormat::WebM) };
+    for (om, name) in [(vp9, "/out/batch-vp9.webm"), (av1, "/out/batch-av1.webm")] {
+        let [two, three] = [2, 3].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(|| export_module(&om, name)));
+        assert!(two != three, "{name}: a Cluster per batch");
+        let blocks = webm_blocks(&two);
+        assert!(blocks.len() >= 60, "{name}: {} blocks", blocks.len());
+        assert!(blocks == webm_blocks(&three), "{name}: the streams moved with the batch size");
+    }
 }

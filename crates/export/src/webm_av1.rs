@@ -150,17 +150,31 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         Ok(())
     };
     let mut blocks = vec![];
+    // RGB, or the alpha matte alone (Channels: Alpha); AV1 in WebM carries no alpha track.
+    let channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
+    let render = |_: u64, img: effectcraft_raster::Image| -> Vec<u8> { job.pixels(&img, comp, channels, w, h) };
+    let beside = crate::pipeline::Beside::shared();
+    let mut ready: Vec<Vec<u8>> = job.frames(comp, (0..batch.min(total)).collect(), render).await;
     while i < total {
         let end = (i + batch).min(total);
-        // RGB, or the alpha matte alone (Channels: Alpha); AV1 in WebM carries no alpha track.
-        let channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
-        let frames: Vec<Vec<u8>> = job.frames(comp, (i..end).collect(), |_, img| job.pixels(&img, comp, channels, w, h)).await;
-        for (j, px) in frames.iter().enumerate() {
-            let k = i + j as u64;
-            for p in job.timed(Stage::Encode, || venc.encode(px, k))? {
-                blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
-            }
-        }
+        let next_end = (end + batch).min(total);
+        // Each batch encodes (in order: AV1 inter frames reference the previous frame) while the
+        // next one renders.
+        let frames = std::mem::take(&mut ready);
+        let (done, next) = job
+            .beside(beside, job.frames(comp, (end..next_end).collect(), render), || -> Result<()> {
+                for (j, px) in frames.iter().enumerate() {
+                    let k = i + j as u64;
+                    for p in job.timed(Stage::Encode, || venc.encode(px, k))? {
+                        blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        done?;
+        drop(frames);
+        ready = next;
         let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
         job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut blocks, end >= total))?;
         job.timed(Stage::Write, || flush_blocks(&mut blocks, &mut file, &mut seg_len))?;
