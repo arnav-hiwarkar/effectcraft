@@ -218,6 +218,59 @@ opt-level = 3
 [profile.dev.package.effectcraft-export]
 opt-level = 3
 
+# Test builds compile the pixel crates at opt-level 1: most of their build time is O3 passes, and the tests stay fast enough.
+[profile.test.package.effectcraft-raster]
+opt-level = 1
+
+[profile.test.package.effectcraft-render]
+opt-level = 1
+
+[profile.test.package.effectcraft-gpu]
+opt-level = 1
+
+[profile.test.package.effectcraft-effects]
+opt-level = 1
+
+[profile.test.package.effectcraft-track]
+opt-level = 1
+
+[profile.test.package.effectcraft-path]
+opt-level = 1
+
+[profile.test.package.effectcraft-media]
+opt-level = 1
+
+[profile.test.package.effectcraft-export]
+opt-level = 1
+
+# UI and service dependencies need no optimisation in dev; craft-ui-patterns alone took 5.5 min at opt-level 2.
+[profile.dev.package.craft-ui-patterns]
+opt-level = 1
+
+[profile.dev.package.craft-ui-contract]
+opt-level = 1
+
+[profile.dev.package.craft-ui-widgets]
+opt-level = 1
+
+[profile.dev.package.craft-ui-shell]
+opt-level = 1
+
+[profile.dev.package.craft-ui-canvas]
+opt-level = 1
+
+[profile.dev.package.craft-ui-panels]
+opt-level = 1
+
+[profile.dev.package.craft-ui]
+opt-level = 1
+
+[profile.dev.package.craft-automation]
+opt-level = 1
+
+[profile.dev.package.craft-update]
+opt-level = 1
+
 # craft-libs codec hot loops.
 [profile.dev.package.craft-video]
 opt-level = 3
