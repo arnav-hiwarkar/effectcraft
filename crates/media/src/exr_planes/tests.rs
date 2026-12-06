@@ -922,8 +922,14 @@ fn a_merged_decode_too_large_leaves_each_request_that_fits_its_planes() {
     set_before_read(path, None);
     assert!(joined.load(Ordering::SeqCst));
     assert!(merged_seen.load(Ordering::SeqCst), "the second request joined the first one's decode");
-    let got_first = got_first.expect("the picture alone fits");
-    let got_second = got_second.expect("the passes alone fit");
+    // The later retry can find the other's planes still held by its caller: refused for now, and
+    // served when asked again once both callers are done.
+    let again = |got: Result<Vec<usize>, Refused>, want: &Want| match got {
+        Err(Refused::Held(_)) => store.get(path, &source, &index, want, Use::Other).map(|b| b.ids.clone()),
+        got => got,
+    };
+    let got_first = again(got_first, &first).expect("the picture alone fits");
+    let got_second = again(got_second, &second).expect("the passes alone fit");
     assert!(picture.iter().all(|id| got_first.contains(id)), "{got_first:?}");
     assert!(passes.iter().all(|id| got_second.contains(id)), "{got_second:?}");
 }
@@ -1877,13 +1883,55 @@ fn planes_let_go_but_still_held_count_toward_the_limit() {
     let alive = alive_at_reads(path, Arc::downgrade(&held));
     let rest = Want { all: true, ids: Default::default() };
     let refused = store.get(path, &source, &index, &rest, Use::Other).err();
-    assert!(matches!(&refused, Some(Refused::NoMemory(why)) if why.contains("still in use")), "{refused:?}");
+    assert!(matches!(&refused, Some(Refused::Held(why)) if why.contains("still in use")), "{refused:?}");
     drop(held);
     let depth = store.get(path, &source, &index, &rest, Use::Other).expect("read once they are gone: not remembered");
     set_read_error(path, None);
     assert!(depth.aux.get("Z").is_some() && depth.aux.get("R").is_none());
     let alive = alive.lock().unwrap().clone();
     assert_eq!(alive, vec![false], "read once, after the planes held were gone");
+}
+
+/// A picture refused only because another request still holds the planes the store let go is
+/// asked for again once they are gone, not shown as an error frame; a holder that keeps them
+/// still gets the reason.
+#[test]
+fn a_picture_refused_while_another_request_holds_planes_is_asked_again() {
+    let path = "/exr-picture-held-elsewhere.exr";
+    set_cap(path, 4 * 8 * 8 * 4);
+    let source = ExrSource::Bytes(picture_and_depth().into());
+    let op = AlphaOp::of(&Footage::default(), FloatCurve::Linear);
+    let index = crate::exr_index::get(path, &source).unwrap();
+    let picture_ids = Want { all: false, ids: index.picture_ids().into_iter().collect() };
+    let held = Arc::new(Mutex::new(Some(shared().get(path, &source, &index, &picture_ids, Use::Other).expect("the picture fits").aux.clone())));
+    let rest = Want { all: true, ids: Default::default() };
+    let refused = shared().get(path, &source, &index, &rest, Use::Other).err();
+    assert!(matches!(&refused, Some(Refused::Held(_))), "{refused:?}");
+    let waits = Arc::new(AtomicU64::new(0));
+    {
+        let waits = waits.clone();
+        HELD.lock().unwrap().push((
+            path.to_string(),
+            Arc::new(move |_: &str| {
+                waits.fetch_add(1, Ordering::SeqCst);
+            }),
+        ));
+    }
+    match picture(path, &source, op, None) {
+        Picture::Done(Err(why)) => assert!(why.contains("still in use"), "{why}"),
+        _ => panic!("refused with the reason while the planes stay held"),
+    }
+    assert!(waits.load(Ordering::SeqCst) > 0, "asked again before giving up");
+    HELD.lock().unwrap().retain(|(p, _)| p != path);
+    {
+        let held = held.clone();
+        HELD.lock().unwrap().push((path.to_string(), Arc::new(move |_: &str| drop(held.lock().unwrap().take()))));
+    }
+    let got = picture(path, &source, op, None);
+    HELD.lock().unwrap().retain(|(p, _)| p != path);
+    assert!(held.lock().unwrap().is_none(), "the holder let go while the picture waited");
+    let Picture::Done(Ok(img)) = got else { panic!("the picture once the planes are gone") };
+    assert_eq!((img.width, img.height), (8, 8));
 }
 
 /// #3750 review: a decode thread that took over a decode whose held planes are let go asks
