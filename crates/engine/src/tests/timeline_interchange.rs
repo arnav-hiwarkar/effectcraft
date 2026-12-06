@@ -1,5 +1,5 @@
-//! File ▸ Import / Export ▸ Adobe Premiere Pro Project… (timeline interchange) through the command
-//! registry, without media decoding (pixels: `crates/host/tests/it/timeline_interop.rs`).
+//! File ▸ Import ▸ Timeline Interchange File… and File ▸ Export ▸ Adobe Premiere Pro Project…
+//! through the command registry, without media decoding (pixels: `crates/host/tests/it/timeline_interop.rs`).
 
 use serde_json::json;
 
@@ -66,9 +66,9 @@ fn export_and_reimport_timeline_commands() {
 }
 
 #[test]
-fn premiere_menu_entries_keep_after_effects_labels() {
+fn timeline_interchange_menu_entries() {
     let entries = crate::menus::entries();
     let find = |cmd: &str| entries.iter().find(|(_, e)| e.command == cmd).map(|(p, e)| (p.join(" > "), e.label.clone()));
     assert_eq!(find("file.exportTimeline"), Some(("File > Export".into(), "Adobe Premiere Pro Project...".into())));
-    assert_eq!(find("file.importTimeline"), Some(("File > Import".into(), "Adobe Premiere Pro Project...".into())));
+    assert_eq!(find("file.importTimeline"), Some(("File > Import".into(), "Timeline Interchange File...".into())));
 }
