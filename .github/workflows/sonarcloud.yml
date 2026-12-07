@@ -1,6 +1,7 @@
 name: SonarCloud
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
@@ -21,7 +22,7 @@ concurrency:
 jobs:
   sonarcloud:
     # Track shared CI improvements on main.
-    uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@main
+    uses: arnav-hiwarkar/craft-common-actions/.github/workflows/sonarcloud.yml@verify/sonarcloud-shard-timings
     with:
       timeout-minutes: 120
       fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
