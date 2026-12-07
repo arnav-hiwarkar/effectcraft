@@ -819,3 +819,5 @@ mod tests {
         }
     }
 }
+
+pub fn   badly_formatted( ) -> u8 { 1 }
