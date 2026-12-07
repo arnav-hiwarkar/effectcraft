@@ -325,3 +325,5 @@ pub fn layer_doc_with_sizes(doc: &Doc, index: usize, retain: bool) -> (Doc, [f64
 
 #[cfg(test)]
 mod tests;
+
+// fork proof: touch crates/pdf/src/lib.rs (not for merge)
