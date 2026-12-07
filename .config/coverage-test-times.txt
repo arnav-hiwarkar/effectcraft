@@ -1,0 +1,27 @@
+# Coverage test times for SonarCloud's shards (craft-common-actions sonarcloud.yml, `shard-times`).
+# The tests below take a minute or more under coverage instrumentation; every shard deals them out
+# longest first, each to the shard with the least time so far, and splits all other tests by count.
+# `<seconds> <binary-id> <test-name>`: the median of SonarCloud runs 47765503591, 47765549547,
+# 47767751229 and 47767782920 (4 shards each) for every test that took 60 s or more in one of them.
+# Re-record from newer shard logs with craft-common-actions' actions/coverage-shards/coverage_shards.py:
+#   coverage_shards.py record --min-seconds 60 shard-*.log > .config/coverage-test-times.txt
+# A renamed or removed test only stops being placed by name; it still runs once.
+389.2 effectcraft-gpu tests::gaussian_blur_at_the_highest_blurriness_matches_cpu
+386.8 effectcraft-engine tests::crypto_pick::picks_match_the_render_at_1080p_4k_odd_sizes_and_on_proxies
+316.6 effectcraft-track stabilize::tests::a_huge_stored_fps_does_not_widen_the_smoothing_window_past_the_cap
+282.5 effectcraft-ui-egui::it ui_crypto_pick::picks_what_the_viewer_shows_at_2400x1400_and_2x
+245.3 effectcraft-ui-egui::it ui_crypto_pick::picks_what_the_viewer_shows_at_1600x1000_and_1_5x
+203.2 effectcraft-gpu tests::drop_shadow_large_softness_matches_cpu
+104.5 effectcraft-engine tests::crypto_pick::picks_match_the_render_at_1080p_odd_sizes_and_on_proxies
+98.0 effectcraft-ui-egui::it ui_crypto_pick::picks_what_the_viewer_shows_at_1280x720_and_1_25x
+75.2 effectcraft-ui-egui::it ui_crypto_pick::picks_what_the_viewer_shows_at_900x640_and_1x
+68.0 effectcraft-model tests::gltf_reused_buffer_less_accessor_is_read_once
+61.6 effectcraft-gpu tests::fx_distort::turbulent_displace_and_cc_lens
+47.7 effectcraft-effects distort2::tests::turbulent_displace_unbounded_amounts_do_not_crash
+47.5 effectcraft-effects misc::tests::drop_shadow_takes_a_huge_softness
+45.8 effectcraft-effects misc::tests::drop_shadow_keeps_its_blur_past_the_padding_budget
+45.8 effectcraft-engine tests::roto::propagating_saved_tracking_uses_the_new_model
+43.2 effectcraft-track camtrack::tests::lens_distortion_is_recovered_in_the_bundle_adjustment
+39.6 effectcraft-render three_d::adv::tests::environment_shadows_match_the_after_effects_look
+36.4 effectcraft-host::it background_presets::every_background_preset_renders_moves_and_undoes
+33.1 effectcraft-effects puppet::tests::a_hard_push_compresses_what_is_ahead_instead_of_folding
