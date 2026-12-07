@@ -61,4 +61,130 @@ mod tests {
         let all: Vec<u8> = (0..=255).collect();
         assert_eq!(super::decode(&super::encode(&all)).unwrap(), all);
     }
+
+    #[test]
+    fn round_trip_of_0_bytes() {
+        let v: Vec<u8> = (0..0u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_1_bytes() {
+        let v: Vec<u8> = (0..1u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_2_bytes() {
+        let v: Vec<u8> = (0..2u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_3_bytes() {
+        let v: Vec<u8> = (0..3u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_4_bytes() {
+        let v: Vec<u8> = (0..4u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_5_bytes() {
+        let v: Vec<u8> = (0..5u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_6_bytes() {
+        let v: Vec<u8> = (0..6u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_7_bytes() {
+        let v: Vec<u8> = (0..7u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_8_bytes() {
+        let v: Vec<u8> = (0..8u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_9_bytes() {
+        let v: Vec<u8> = (0..9u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_10_bytes() {
+        let v: Vec<u8> = (0..10u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_11_bytes() {
+        let v: Vec<u8> = (0..11u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_12_bytes() {
+        let v: Vec<u8> = (0..12u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_13_bytes() {
+        let v: Vec<u8> = (0..13u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_14_bytes() {
+        let v: Vec<u8> = (0..14u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_15_bytes() {
+        let v: Vec<u8> = (0..15u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_16_bytes() {
+        let v: Vec<u8> = (0..16u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_17_bytes() {
+        let v: Vec<u8> = (0..17u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_18_bytes() {
+        let v: Vec<u8> = (0..18u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_19_bytes() {
+        let v: Vec<u8> = (0..19u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
+
+    #[test]
+    fn round_trip_of_20_bytes() {
+        let v: Vec<u8> = (0..20u8).collect();
+        assert_eq!(super::decode(&super::encode(&v)).unwrap(), v);
+    }
 }
