@@ -633,3 +633,4 @@ pub(crate) fn note_viewer_scale(app: &mut EffectcraftApp, scale: f64) {
 
 #[cfg(test)]
 mod lifecycle_tests;
+// fork CI sample: a ui-egui-only change
