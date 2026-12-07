@@ -1,9 +1,12 @@
 # Each package's nextest test count, checked by `cargo xtask test-budget` (xtask/src/test_budget.rs) on
 # the Linux gate's unsharded leg or test leg 1, which counts every leg's tests with `cargo nextest list`.
-# The count may not rise: a rise needs a maintainer's `test-budget` label (or red-check's proof for a bug
-# fix's regression tests) and these entries updated in the same change. Regenerate with
-# `cargo xtask test-budget --list --write` (counts; it builds every test binary, so on CI) or
-# `--junit FILE --write` (counts and times from a full run's JUnit report).
+# A count may rise by its headroom, `headroom-percent` of it or `headroom-min` tests, whichever is more,
+# with no label and no edit here: the gate notes the rise, old count to new. Past that it fails unless a
+# maintainer adds the `test-budget` label (or red-check proves a bug fix's regression tests), and then
+# this change must also raise the entry, since main's next run reads this file without the label.
+# A maintainer regenerates the file now and then with `cargo xtask test-budget --list --write` (counts;
+# it builds every test binary, so on a CI run of main) or `--junit FILE --write` (counts and times from
+# a full run's JUnit report); until then the headroom bounds the drift.
 
 # Counts: `cargo nextest list` on a fork CI run of main at 82abebf3 with this file's xtask (2026-12-07),
 # after the slow ui-egui tests were shortened (#4536). `seconds` (each package's summed test time) are
@@ -11,6 +14,8 @@
 # 52 % (ui-egui 1016 s and 1547 s), hence the 60 % tolerance, and no one leg of a sharded gate sees them.
 
 report-only = false
+headroom-percent = 10
+headroom-min = 20
 
 [tolerance]
 runtime-percent = 60
