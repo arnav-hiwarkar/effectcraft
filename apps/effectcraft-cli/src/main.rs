@@ -1799,3 +1799,5 @@ mod tests {
         }
     }
 }
+
+// fork proof: touch apps/effectcraft-cli/src/main.rs (not for merge)
