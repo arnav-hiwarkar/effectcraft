@@ -61,3 +61,5 @@ break-glass.
 Every Monday `.github/workflows/ci-health.yml` comments on the open "CI health" issue: red runs on
 `main`, flaky reports, pull request and car CI times (p50 / p90) and Actions cache use. Nobody is
 assigned; whoever reads the numbers acts on them.
+
+Fork proof only.
