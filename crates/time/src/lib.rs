@@ -818,3 +818,16 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod fork_proof_flaky {
+    /// Fork proof only: fails on its first try in a job and passes on the retry.
+    #[test]
+    fn passes_on_the_retry() {
+        let marker = std::env::temp_dir().join("fork-proof-flaky-marker");
+        if !marker.exists() {
+            std::fs::write(&marker, "first try").unwrap();
+            panic!("first try fails");
+        }
+    }
+}
