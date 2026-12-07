@@ -1,0 +1,53 @@
+# Builds and tests the workspace on FreeBSD, inside a FreeBSD VM on a Linux runner
+# (GitHub has no FreeBSD runners). GPU tests skip themselves when the VM has no adapter.
+name: verify FreeBSD no Cargo cache (temporary, fork only)
+
+# The VM build is slow, so it runs nightly on main and on pushes to `release`, not on every pull
+# request: a drifted dependency still shows up within a day, and always before a release ships.
+# PRs that change the FreeBSD workflow or packaging itself still run it.
+#
+# It stores no Cargo cache. Each entry was 2.3-3.3 GB per architecture, the repository's whole
+# Actions cache is 10 GB, and the entries the pull request gates restore every hour kept pushing
+# them out: 12 of the 14 FreeBSD jobs in the week to 2026-12-07 built cold anyway (44-110 minutes,
+# inside the 300-minute job limit). The VM image cache (about 1 GB) stays.
+on:
+  push:
+    branches: [verify/freebsd-no-cargo-cache]
+  workflow_dispatch:
+
+concurrency:
+  group: freebsd-${{ github.ref }}
+  # A push to main doesn't cancel the run in progress (the newest waiting run replaces older ones),
+  # so main gets complete runs however often it moves; PR pushes do cancel.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  freebsd:
+    # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
+    uses: arnav-hiwarkar/craft-common-actions/.github/workflows/freebsd.yml@freebsd-cargo-cache-off
+    with:
+      architectures: '["x86_64","aarch64"]'
+      cargo-cache: false
+      # The aarch64 leg is cross-compiled and runs no tests: type-check every target without
+      # building and linking test binaries. release.yml's nightly dry run still builds and links
+      # the aarch64 release binaries.
+      aarch64-check-only: true
+      # Serial libtest still accumulates UI process state until the VM runs out of RAM.
+      # Keep every test, but release process-owned caches after each one, as the main gate does.
+      custom-test-command: |
+        export CARGO_PROFILE_DEV_DEBUG=0
+        nextest_dir=$(mktemp -d)
+        curl -fLsS --retry 3 -o "$nextest_dir/nextest.tar.gz" https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.150/cargo-nextest-0.9.150-x86_64-unknown-freebsd.tar.gz
+        if [ "$(sha256 -q "$nextest_dir/nextest.tar.gz")" != 7f75971eb6e0d44dfa76e75a936b438140e69292793d630e6c02331a9c6b3c31 ]; then
+          echo 'error: cargo-nextest archive checksum mismatch' >&2
+          exit 1
+        fi
+        tar -xzf "$nextest_dir/nextest.tar.gz" -C "$nextest_dir"
+        export PATH="$nextest_dir:$PATH"
+        failed=0
+        cargo nextest run --workspace --locked --no-fail-fast --test-threads=1 || failed=1
+        cargo test --workspace --locked --doc --no-fail-fast || failed=1
+        exit "$failed"
