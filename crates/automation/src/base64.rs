@@ -61,4 +61,9 @@ mod tests {
         let all: Vec<u8> = (0..=255).collect();
         assert_eq!(super::decode(&super::encode(&all)).unwrap(), all);
     }
+
+    #[test]
+    fn padding_before_the_last_quantum_is_rejected() {
+        assert!(super::decode("Zg==Zg==").is_none());
+    }
 }
