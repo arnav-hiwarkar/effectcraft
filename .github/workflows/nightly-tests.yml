@@ -30,8 +30,13 @@ jobs:
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
         libgl1-mesa-dev libasound2-dev ffmpeg
       env: EFFECTCRAFT_FFMPEG_REQUIRED=1
-      # Its own dependency-cache entry, so this smaller build never replaces the gate's.
-      cache-name: nightly-ffmpeg
+      # Built like ci.yml's gate: no debug info, stripped test binaries (smaller and faster to link).
+      dev-strip: true
+      dev-debug: "0"
+      # Restores main's workspace-crates entry read-only and saves nothing: one run a day would keep
+      # 1-2.5 GB of the repository's 10 GB cache budget and push out the entries pull requests restore.
+      cache-workspace-crates: true
+      cache-save: false
 
   windows:
     if: github.event_name != 'schedule' || github.repository == 'storytold/effectcraft'
@@ -39,4 +44,8 @@ jobs:
     with:
       os: '["windows-latest"]'
       command: cargo nextest run -p effectcraft-engine --lib --locked --no-fail-fast -E 'test(output_guard)'
-      cache-name: nightly-windows
+      # Built like ci.yml's gate: no debug info, stripped test binaries (smaller and faster to link).
+      dev-strip: true
+      dev-debug: "0"
+      # No Windows dependency entry is saved for it to restore, so it builds cold and saves nothing.
+      cache-save: false
