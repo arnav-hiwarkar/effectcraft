@@ -98,3 +98,12 @@ pub(crate) fn blend_from_lottie(bm: u64) -> BlendMode {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod fork_proof_rerun {
+    /// Fork proof only: fails in a run's first attempt and passes when the job is re-run.
+    #[test]
+    fn passes_on_a_rerun_attempt() {
+        assert_ne!(std::env::var("GITHUB_RUN_ATTEMPT").as_deref(), Ok("1"), "first attempt fails");
+    }
+}
