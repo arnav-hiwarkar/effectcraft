@@ -1,14 +1,19 @@
 //! `test-budget`: each package's nextest test count, and its runtime, against `.config/test-budget.toml`.
 //!
 //! Tests cost CI time on every pull request, so a package's test count is budgeted, measured on
-//! main. The count must not rise; a package with no entry has a budget of zero. Only the packages
-//! the run selects are checked, so an affected-only run checks the crates it tests.
+//! main. The count may rise by the file's headroom without anyone's say: `headroom-percent` of the
+//! budget or `headroom-min` tests, whichever is more (10 % or 20 tests by default; a package with no
+//! entry has a budget of zero, so 20). Such a rise passes and is noted, old count to new, in the log,
+//! as a GitHub annotation and in the job summary. A rise past the headroom fails unless it is
+//! accepted. Only the packages the run selects are checked, so an affected-only run checks the
+//! crates it tests.
 //!
 //! The gate counts with `cargo nextest list` (`ci` builds the command from its own test plan, so
 //! the list has the run's package filter and no `--partition`): every test the run's legs run
 //! together, so one leg sees whole packages even when nextest splits the run over several. The
 //! leg that checks is the unsharded one or shard 1, on Linux CI (`CI` set), where the budget was
-//! measured; a sharded leg's JUnit report holds only its share of each package.
+//! measured; a sharded leg's JUnit report holds only its share of each package. It lists before
+//! the gate's red-check, whose base tree then builds in the same target directory.
 //!
 //! Runtime (the sum of a package's test times in nextest's JUnit report, `seconds` in the file)
 //! is report-only, and only `cargo xtask test-budget --junit FILE` reads it: no one gate leg holds
@@ -19,13 +24,20 @@
 //! An affected-only run (`ci --affected`) is held to the budget file of its base commit, and so is
 //! a full run when `TEST_BUDGET_BASE` names a base, so raising the numbers in the same change does not
 //! pass by itself. A full run without a base (main, the nightly run, a merge-train car) reads the
-//! working tree's file. `TEST_BUDGET_ACCEPT=true` accepts a rise over the base's numbers; ci.yml
-//! sets it from a maintainer's `test-budget` label. `TEST_BUDGET_RED_PROVEN=<n>` accepts a rise of
-//! exactly n: the new tests `cargo xtask red-check` proved fail without the fix; on a bug fix's pull
-//! request `RED_CHECK=true ci --affected` runs red-check after the tests and passes its count
-//! in-process instead. Either way the change's own file must then hold the new counts (the check
-//! prints the entries to paste), or main's next run, and every pull request that tests the package
-//! after it, would fail on a rise it did not make. Decreases pass, with a hint to lower the budget.
+//! working tree's file. `TEST_BUDGET_ACCEPT=true` accepts a rise past the headroom; ci.yml sets it
+//! from a maintainer's `test-budget` label. `TEST_BUDGET_RED_PROVEN=<n>` accepts it when the
+//! packages past their headroom rose by at most n tests: the new tests `cargo xtask red-check`
+//! proved fail without the fix; on a bug fix's pull request `RED_CHECK=true ci --affected` runs
+//! red-check after the tests and passes its count in-process instead. Decreases pass, with a hint
+//! to lower the budget.
+//!
+//! A rise within the headroom needs no edit of the file: a maintainer regenerates it now and then
+//! (`--list --write` on a CI run of main), and until then the headroom bounds the drift, since
+//! the next change that takes a package past its budget plus headroom fails. A rise accepted past
+//! the headroom is different: main's next run reads the file without the label, so the change's own
+//! file must then hold the count within its headroom (the check prints the entries to paste), or
+//! main, and every pull request that tests the package after it, would fail on a rise it did not
+//! make. That check (`tree_holds`) runs whenever the base's budget passed.
 //!
 //! `cargo xtask test-budget --list [--base REV] [--write]` counts the whole workspace locally (builds
 //! every test binary); `--junit FILE` reads a nextest JUnit report instead (`target/nextest/<profile>/junit.xml`
@@ -76,16 +88,41 @@ impl Tolerance {
     }
 }
 
+/// How far a package's test count may rise above its budget without the `test-budget` label:
+/// `percent` of the budget (rounded down) or `min` tests, whichever is more.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Headroom {
+    pub percent: u64,
+    pub min: u64,
+}
+
+impl Headroom {
+    /// The file's default when it sets no `headroom-percent` or `headroom-min`.
+    pub const DEFAULT: Headroom = Headroom { percent: 10, min: 20 };
+
+    /// The highest count that passes without the label.
+    pub fn ceiling(self, budget: u64) -> u64 {
+        budget.saturating_add((budget.saturating_mul(self.percent) / 100).max(self.min))
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Budget {
     /// `report-only = true`: a provisional baseline; the check reports a rise but passes.
     pub report_only: bool,
+    pub headroom: Headroom,
     pub tolerance: Tolerance,
     pub packages: BTreeMap<String, Usage>,
 }
 
-/// Parse the budget file: an optional `report-only`, `[tolerance]` (`runtime-percent`, `runtime-seconds`) and one
-/// `[packages.<name>]` table per package with `tests` and `seconds`.
+impl Budget {
+    fn ceiling(&self, package: &str) -> u64 {
+        self.headroom.ceiling(self.packages.get(package).map_or(0, |u| u.tests))
+    }
+}
+
+/// Parse the budget file: optional `report-only`, `headroom-percent` and `headroom-min`, `[tolerance]`
+/// (`runtime-percent`, `runtime-seconds`) and one `[packages.<name>]` table per package with `tests` and `seconds`.
 pub fn parse_budget(text: &str) -> Result<Budget, String> {
     let table: toml::Table = text.parse().map_err(|e| format!("{FILE}: {e}"))?;
     let num = |t: &toml::Table, key: &str, what: &str| -> Result<f64, String> {
@@ -113,7 +150,12 @@ pub fn parse_budget(text: &str) -> Result<Budget, String> {
         None => false,
         Some(v) => v.as_bool().ok_or_else(|| format!("{FILE}: `report-only` is true or false"))?,
     };
-    Ok(Budget { report_only, tolerance, packages })
+    let whole = |key: &str, default: u64| match table.get(key) {
+        None => Ok(default),
+        Some(v) => v.as_integer().and_then(|i| u64::try_from(i).ok()).ok_or_else(|| format!("{FILE}: `{key}` is a whole number of at least 0")),
+    };
+    let headroom = Headroom { percent: whole("headroom-percent", Headroom::DEFAULT.percent)?, min: whole("headroom-min", Headroom::DEFAULT.min)? };
+    Ok(Budget { report_only, headroom, tolerance, packages })
 }
 
 /// Each package's test count and summed test time from a nextest JUnit report. A test suite is
@@ -141,22 +183,31 @@ pub fn parse_junit(xml: &str) -> Result<BTreeMap<String, Usage>, String> {
 /// Each package's count of the tests a nextest run would run, from `cargo nextest list
 /// --message-format json`: the test cases whose `filter-match` status is `matches` (so not the
 /// `#[ignore]`d ones, the ones another package's filter leaves out, or the default filter's), summed
-/// over the package's binaries. A package with no such test has no entry, as it has no test suite in
-/// a JUnit report.
+/// over the package's binaries. A package the filter selects has an entry even at zero, so a
+/// package that lost its last test reads as under its budget; one outside the filter has none:
+/// nextest skips its binaries, or lists every case of them as an `expression` mismatch.
 pub fn parse_list(json: &str) -> Result<BTreeMap<String, u64>, String> {
     let doc: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("nextest list: {e}"))?;
     let suites = doc["rust-suites"].as_object().ok_or("nextest list: no `rust-suites` object")?;
-    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+    // Per package: the matching tests, whether any case is inside the filter, whether it has any case.
+    let mut seen: BTreeMap<String, (u64, bool, bool)> = BTreeMap::new();
     for (id, suite) in suites {
         let package = suite["package-name"].as_str().ok_or_else(|| format!("nextest list: {id} has no `package-name`"))?;
-        // A binary nextest did not list (`status: skipped`, no filter could match it) has no cases.
+        // A binary nextest did not list (`status: skipped`, no filter could match it) is outside the
+        // filter, even with an empty `testcases`.
+        if suite["status"] != "listed" {
+            continue;
+        }
         let Some(cases) = suite["testcases"].as_object() else { continue };
-        let n = cases.values().filter(|c| c["filter-match"]["status"] == "matches").count() as u64;
-        if n > 0 {
-            *out.entry(package.to_string()).or_default() += n;
+        let (n, inside, any) = seen.entry(package.to_string()).or_default();
+        for c in cases.values() {
+            let m = &c["filter-match"];
+            *n += u64::from(m["status"] == "matches");
+            *inside |= !(m["status"] == "mismatch" && m["reason"] == "expression");
+            *any = true;
         }
     }
-    Ok(out)
+    Ok(seen.into_iter().filter(|(_, (_, inside, any))| *inside || !*any).map(|(p, (n, ..))| (p, n)).collect())
 }
 
 /// The gate's numbers: each package's listed count, with the runtime its budget already has (the
@@ -168,8 +219,9 @@ pub fn counted(counts: &BTreeMap<String, u64>, budget: &Budget) -> BTreeMap<Stri
 /// What the check found for one package.
 #[derive(Debug, PartialEq)]
 pub enum Finding {
-    /// Above the budget: more tests, or a runtime past the tolerance (`slower`).
-    Over { package: String, measured: Usage, budget: Usage, slower: bool },
+    /// Above the budget: more tests, or a runtime past the tolerance (`slower`). `ceiling` is the
+    /// most tests that pass without the label (the budget plus its headroom).
+    Over { package: String, measured: Usage, budget: Usage, ceiling: u64, slower: bool },
     /// Well below the budget: fewer tests, or a runtime below it by more than the tolerance.
     Under { package: String, measured: Usage, budget: Usage },
 }
@@ -181,9 +233,10 @@ pub fn compare(measured: &BTreeMap<String, Usage>, budget: &Budget) -> Vec<Findi
         let b = budget.packages.get(package).copied().unwrap_or_default();
         let slower = m.seconds > budget.tolerance.limit(b.seconds);
         let under = m.tests < b.tests || budget.tolerance.limit(m.seconds) < b.seconds;
+        let ceiling = budget.ceiling(package);
         let (package, measured, budget) = (package.clone(), m, b);
         if m.tests > b.tests || slower {
-            out.push(Finding::Over { package, measured, budget, slower });
+            out.push(Finding::Over { package, measured, budget, ceiling, slower });
         } else if under {
             out.push(Finding::Under { package, measured, budget });
         }
@@ -210,13 +263,13 @@ fn describe(m: Usage, b: Usage) -> String {
     format!("{} tests in {:.1} s (budget {} tests, {:.1} s)", m.tests, m.seconds, b.tests, b.seconds)
 }
 
-/// What lets a rise pass without changing the budget at its base.
+/// What lets a rise past the headroom pass without changing the budget at its base.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Acceptance {
     /// A maintainer's `test-budget` label (`TEST_BUDGET_ACCEPT=true`): any rise.
     pub label: bool,
-    /// New tests `cargo xtask red-check` proved fail without the fix (`TEST_BUDGET_RED_PROVEN`): a
-    /// count rise of exactly this many, with no runtime rise.
+    /// New tests `cargo xtask red-check` proved fail without the fix (`TEST_BUDGET_RED_PROVEN`): the
+    /// packages past their headroom may rise by this many tests in all.
     pub red_proven: u64,
     /// The budget is provisional (`report-only = true`): report a rise, never fail.
     pub report_only: bool,
@@ -258,18 +311,70 @@ fn lowered(measured: Usage, budget: Usage) -> Usage {
     Usage { tests: measured.tests.min(budget.tests), seconds: measured.seconds.min(budget.seconds) }
 }
 
-/// Report the findings; Err when a package has more tests than its budget and the rise was not
-/// accepted. A runtime past the tolerance is a warning only (the module doc says why).
+/// A GitHub Actions workflow command's message: `%`, CR and LF escaped.
+fn escaped(msg: &str) -> String {
+    msg.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A")
+}
+
+/// A note people see: an annotation on GitHub Actions, a plain line elsewhere.
+fn notice(msg: &str) {
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        println!("::notice title=Test budget::{}", escaped(msg));
+    } else {
+        println!("test budget: {msg}");
+    }
+}
+
+/// Each count rise, old count to new, as a Markdown table for the job summary; None without one.
+pub fn summary(findings: &[Finding], budget_from: &str) -> Option<String> {
+    let rows: Vec<String> = findings
+        .iter()
+        .filter_map(|f| match f {
+            Finding::Over { package, measured, budget, ceiling, .. } if measured.tests > budget.tests => {
+                let verdict = if measured.tests > *ceiling { "past the headroom" } else { "within the headroom" };
+                Some(format!("| `{package}` | {} → {} | {ceiling} | {verdict} |", budget.tests, measured.tests))
+            }
+            _ => None,
+        })
+        .collect();
+    (!rows.is_empty()).then(|| {
+        format!(
+            "### Test budget\n\nTest counts above the budget from `{budget_from}`. A count up to the ceiling (the \
+             budget plus its headroom) passes; past it, it needs the `test-budget` label (docs/testing.md).\n\n\
+             | Crate | Tests (budget → now) | Ceiling | |\n|---|---|---|---|\n{}\n",
+            rows.join("\n")
+        )
+    })
+}
+
+/// Append `md` to the GitHub Actions job summary, when there is one (never from a unit test).
+fn write_summary(md: &str) {
+    let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY").filter(|_| !cfg!(test)) else { return };
+    let r = std::fs::OpenOptions::new().append(true).create(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, md.as_bytes()));
+    if let Err(e) = r {
+        eprintln!("test budget: the job summary is not written: {e}");
+    }
+}
+
+/// Report the findings; Err when a package has more tests than its budget plus headroom and the
+/// rise was not accepted. A rise within the headroom passes with a note, old count to new. A runtime
+/// past the tolerance is a warning only (the module doc says why).
 pub fn report(checked: usize, findings: &[Finding], budget_from: &str, accept: Acceptance) -> Result<(), String> {
-    let mut over = BTreeMap::new();
+    let mut past = BTreeMap::new();
     let mut under = BTreeMap::new();
     let mut added = 0;
     for f in findings {
         match f {
-            Finding::Over { package, measured, budget, .. } if measured.tests > budget.tests => {
-                println!("test budget: {package} is over its budget: {}", describe(*measured, *budget));
-                over.insert(package, measured);
+            Finding::Over { package, measured, budget, ceiling, .. } if measured.tests > *ceiling => {
+                println!("test budget: {package} is past its budget plus headroom ({ceiling} tests): {}", describe(*measured, *budget));
+                past.insert(package, measured);
                 added += measured.tests - budget.tests;
+            }
+            Finding::Over { package, measured, budget, ceiling, .. } if measured.tests > budget.tests => {
+                notice(&format!(
+                    "{package}: {} → {} tests, within its headroom (up to {ceiling} pass without the `test-budget` label)",
+                    budget.tests, measured.tests
+                ));
             }
             Finding::Over { package, measured, budget, .. } => {
                 warn(&format!("{package} ran slower than its budget allows: {} (runtime is report-only)", describe(*measured, *budget)));
@@ -283,34 +388,34 @@ pub fn report(checked: usize, findings: &[Finding], budget_from: &str, accept: A
     if !under.is_empty() {
         println!("test budget: lower these entries in {FILE} so the budget keeps up:\n\n{}", entries(&under));
     }
-    println!("test budget: {} of {checked} package(s) within the budget from {budget_from}", checked - over.len());
-    if over.is_empty() {
+    println!("test budget: {} of {checked} package(s) within the budget plus headroom from {budget_from}", checked - past.len());
+    if past.is_empty() {
         return Ok(());
     }
-    let packages = over.len();
-    let numbers = entries(over);
+    let packages = past.len();
     if accept.label {
-        println!("test budget: the rise is accepted (`test-budget` label); paste these entries into {FILE} in this change:\n\n{numbers}");
+        println!("test budget: the rise past the headroom is accepted (`test-budget` label)");
         return Ok(());
     }
-    if added == accept.red_proven {
+    if accept.red_proven > 0 && added <= accept.red_proven {
         println!(
-            "test budget: the {added} new test(s) are the regression tests red-check proved fail without the fix; \
-             paste these entries into {FILE} in this change:\n\n{numbers}"
+            "test budget: the rise of {added} test(s) past the headroom is covered by the {} new test(s) red-check proved fail without the fix",
+            accept.red_proven
         );
         return Ok(());
     }
     let red = match accept.red_proven {
         0 => String::new(),
-        n => format!(" red-check proved {n} new test(s) fail without the fix, but the count rose by {added}."),
+        n => format!(" red-check proved {n} new test(s) fail without the fix, but these package(s) rose by {added}."),
     };
     let message = format!(
-        "test budget: {packages} package(s) have {added} more test(s) than the budget from {budget_from} allows.{red} \
+        "test budget: {packages} package(s) rose by {added} test(s) in all, past the budget plus headroom from {budget_from}.{red} \
          Every test runs on every pull request, so fold the new tests into existing ones or make them cheaper, or say in \
          the PR description why they earn their place (AGENTS.md, Tests) and ask a maintainer to add the `test-budget` \
          label, which re-runs the gate and accepts the rise (TEST_BUDGET_ACCEPT=true; a bug fix's regression tests that \
-         red-check proves fail without the fix pass without it). Either way paste these entries into {FILE} in this \
-         change:\n\n{numbers}"
+         red-check proves fail without the fix pass without it). An accepted rise past the headroom must then also be in \
+         {FILE} in this change, or main's next run fails; these entries hold it:\n\n{}",
+        entries(past)
     );
     if accept.report_only {
         println!("{message}\ntest budget: {FILE} is a provisional baseline (`report-only = true`), so this does not fail");
@@ -319,23 +424,25 @@ pub fn report(checked: usize, findings: &[Finding], budget_from: &str, accept: A
     Err(message)
 }
 
-/// After the base's budget passed, a change held to its base must also carry the counts in its own
-/// file (`tree`): a rise it was allowed to make has to reach main's file with it, or main's next
-/// run, and every pull request that tests the package after it, fails on a rise it did not make.
-pub fn tree_holds(measured: &BTreeMap<String, Usage>, tree: &Budget, tree_from: &str) -> Result<(), String> {
+/// After the base's budget passed, the change's own file (`tree`; None when the change deletes it)
+/// must still pass the counts within its headroom, since main's next run reads it without the
+/// label or red-check. A rise within the headroom needs no edit; one accepted past it does, or main,
+/// and every pull request that tests the package after it, would fail on a rise it did not make.
+pub fn tree_holds(measured: &BTreeMap<String, Usage>, tree: Option<&Budget>, tree_from: &str) -> Result<(), String> {
+    let Some(tree) = tree else {
+        return Err(format!("test budget: this change deletes {tree_from}, which would turn the budget off on main"));
+    };
     let short: BTreeMap<&String, Usage> = measured
         .iter()
-        .filter_map(|(p, m)| {
-            let b = tree.packages.get(p).copied().unwrap_or_default();
-            (m.tests > b.tests).then_some((p, Usage { tests: m.tests, seconds: m.seconds.max(b.seconds) }))
-        })
+        .filter(|(p, m)| m.tests > tree.ceiling(p))
+        .map(|(p, m)| (p, Usage { tests: m.tests, seconds: m.seconds.max(tree.packages.get(p).map_or(0.0, |b| b.seconds)) }))
         .collect();
     if short.is_empty() || tree.report_only {
         return Ok(());
     }
     Err(format!(
-        "test budget: {tree_from} in this change holds fewer tests than this run counted for {} package(s); paste these \
-         entries into it, so main's budget keeps up with the tests this change adds:\n\n{}",
+        "test budget: the rise past the headroom was accepted, but main's next run reads {tree_from} without the label \
+         and would fail on {} package(s); paste these entries into it in this change:\n\n{}",
         short.len(),
         entries(short.iter().map(|(p, u)| (*p, u)))
     ))
@@ -430,8 +537,9 @@ fn list_counts(list: &mut std::process::Command) -> Result<BTreeMap<String, u64>
 }
 
 /// Check the numbers `measure` gives (None: nothing to check) against the budget file at `base`, or
-/// the working tree's; held to a base, the working tree's file must then hold them too (`tree_holds`).
-/// `accept` is the label and red-check's count (`Acceptance::from_env`); the file sets `report_only`.
+/// the working tree's; the working tree's file must then pass them within its headroom too
+/// (`tree_holds`). `accept` is the label and red-check's count (`Acceptance::from_env`); the file sets
+/// `report_only`.
 fn check(
     root: &Path,
     base: Option<&str>,
@@ -444,13 +552,15 @@ fn check(
     };
     let budget = parse_budget(&text)?;
     let Some(measured) = measure(&budget)? else { return Ok(()) };
-    report(measured.len(), &compare(&measured, &budget), &from, Acceptance { report_only: budget.report_only, ..accept })?;
-    if base.is_some()
-        && let Some((text, from)) = budget_text(root, None)?
-    {
-        tree_holds(&measured, &parse_budget(&text)?, &from)?;
+    let findings = compare(&measured, &budget);
+    if let Some(md) = summary(&findings, &from) {
+        write_summary(&md);
     }
-    Ok(())
+    report(measured.len(), &findings, &from, Acceptance { report_only: budget.report_only, ..accept })?;
+    // Without a base the tree's file is the one just read, so this only refuses an accepted rise
+    // the file does not hold yet.
+    let tree = budget_text(root, None)?.map(|(text, _)| parse_budget(&text)).transpose()?;
+    tree_holds(&measured, tree.as_ref(), FILE)
 }
 
 /// The base a gate run is held to: `ci --affected`'s, else `TEST_BUDGET_BASE`; None reads the
@@ -459,15 +569,19 @@ fn gate_base(affected: Option<&str>, env: Option<&str>) -> Option<String> {
     affected.or(env.map(str::trim).filter(|b| !b.is_empty())).map(str::to_string)
 }
 
-/// The gate's check on the leg that counts (`ci` passes its plan's `cargo nextest list`): Linux CI
-/// only, where the budget was measured (some tests are `cfg`'d per platform).
-pub fn gate_check(mut list: std::process::Command) -> Result<(), String> {
-    if !cfg!(target_os = "linux") || std::env::var_os("CI").is_none() {
-        return Ok(());
-    }
+/// The gate's count on the leg that checks (`ci` passes its plan's `cargo nextest list`): Linux CI
+/// only, where the budget was measured (some tests are `cfg`'d per platform), so None elsewhere.
+/// `ci` counts before red-check, whose base tree then builds in the same target directory and
+/// could be listed in place of `HEAD`'s.
+pub fn gate_count(mut list: std::process::Command) -> Option<Result<BTreeMap<String, u64>, String>> {
+    (cfg!(target_os = "linux") && std::env::var_os("CI").is_some()).then(|| list_counts(&mut list))
+}
+
+/// The gate's check of `gate_count`'s counts, after red-check (`set_red_proven`) has run.
+pub fn gate_check(counts: BTreeMap<String, u64>) -> Result<(), String> {
     let root = crate::root();
     let base = gate_base(BASE.get().map(String::as_str), std::env::var("TEST_BUDGET_BASE").ok().as_deref());
-    check(&root, base.as_deref(), Acceptance::from_env(), |budget| Ok(Some(counted(&list_counts(&mut list)?, budget))))
+    check(&root, base.as_deref(), Acceptance::from_env(), |budget| Ok(Some(counted(&counts, budget))))
 }
 
 /// The lint gate's check that the working tree's budget file parses: the test gate reads the base's
@@ -485,12 +599,15 @@ pub fn check_file(root: &Path) -> Result<(), String> {
 pub fn budget_file(measured: &BTreeMap<String, Usage>, report_only: bool, old: Option<(&str, &Budget)>) -> (String, Vec<String>) {
     const HEADER: &str = "# Each package's nextest test count, measured on main and checked by `cargo xtask test-budget`\n\
          # (xtask/src/test_budget.rs), and its total test time in seconds (the sum over its tests; report-only).\n\
-         # The count may not rise. Regenerate with `cargo xtask test-budget --list --write` (counts) or\n\
-         # `--junit FILE --write` (counts and times). With `report-only = true` a rise is reported, not failed.\n";
+         # The count may rise by the headroom (`headroom-percent` of it or `headroom-min` tests, whichever is\n\
+         # more); past that it needs the `test-budget` label. Regenerate with `cargo xtask test-budget --list\n\
+         # --write` (counts) or `--junit FILE --write` (counts and times). With `report-only = true` a rise is\n\
+         # reported, not failed.\n";
     let header = match old {
         Some((text, _)) => {
-            let lines: Vec<&str> =
-                text.lines().take_while(|l| !l.trim_start().starts_with('[')).filter(|l| !l.trim_start().starts_with("report-only")).collect();
+            // The top-level keys are written below, so only the comments are kept.
+            let key = |l: &str| ["report-only", "headroom-percent", "headroom-min"].iter().any(|k| l.trim_start().starts_with(k));
+            let lines: Vec<&str> = text.lines().take_while(|l| !l.trim_start().starts_with('[')).filter(|l| !key(l)).collect();
             let mut h = lines.join("\n").trim_end().to_string();
             h.push('\n');
             h
@@ -498,7 +615,10 @@ pub fn budget_file(measured: &BTreeMap<String, Usage>, report_only: bool, old: O
         None => HEADER.to_string(),
     };
     let tolerance = old.map_or(Tolerance { percent: 60.0, seconds: 10.0 }, |(_, b)| b.tolerance);
-    let mut all = measured.clone();
+    let headroom = old.map_or(Headroom::DEFAULT, |(_, b)| b.headroom);
+    // A package with no tests needs no entry (it has a budget of zero), unless it had one to lower.
+    let mut all: BTreeMap<String, Usage> =
+        measured.iter().filter(|(name, u)| u.tests > 0 || old.is_some_and(|(_, b)| b.packages.contains_key(*name))).map(|(n, u)| (n.clone(), *u)).collect();
     let mut kept = vec![];
     if let Some((_, b)) = old {
         for (name, u) in &b.packages {
@@ -509,7 +629,9 @@ pub fn budget_file(measured: &BTreeMap<String, Usage>, report_only: bool, old: O
         }
     }
     let text = format!(
-        "{header}\nreport-only = {report_only}\n\n[tolerance]\nruntime-percent = {}\nruntime-seconds = {}\n\n{}",
+        "{header}\nreport-only = {report_only}\nheadroom-percent = {}\nheadroom-min = {}\n\n[tolerance]\nruntime-percent = {}\nruntime-seconds = {}\n\n{}",
+        headroom.percent,
+        headroom.min,
         tolerance.percent,
         tolerance.seconds,
         entries(&all)
@@ -519,7 +641,7 @@ pub fn budget_file(measured: &BTreeMap<String, Usage>, report_only: bool, old: O
 
 /// A budget with no entries and the default tolerance, for a first `--write`.
 fn empty_budget() -> Budget {
-    Budget { report_only: false, tolerance: Tolerance { percent: 60.0, seconds: 10.0 }, packages: BTreeMap::new() }
+    Budget { report_only: false, headroom: Headroom::DEFAULT, tolerance: Tolerance { percent: 60.0, seconds: 10.0 }, packages: BTreeMap::new() }
 }
 
 /// `cargo xtask test-budget [--list | --junit FILE] [--profile NAME] [--base REV] [--write [--report-only]]`:
@@ -649,34 +771,56 @@ seconds = 1
     }
 
     #[test]
-    fn a_rise_fails_with_the_label_and_new_numbers_and_passes_when_accepted() {
-        let b = parse_budget(BUDGET).unwrap();
-        let f = compare(&measured(&[("effectcraft-engine", 5, 41.23)]), &b);
-        let e = report(1, &f, "test", Acceptance::default()).unwrap_err();
+    fn a_rise_within_the_headroom_passes_and_one_past_it_needs_the_label() {
+        let b = parse_budget(&BUDGET.replace("tests = 3", "tests = 99")).unwrap();
+        // 99 tests: 10 % is 9, so the headroom is the 20-test minimum.
+        let rise = |n| compare(&measured(&[("effectcraft-engine", n, 40.0)]), &b);
+        assert!(report(1, &rise(100), "test", Acceptance::default()).is_ok());
+        assert!(report(1, &rise(119), "test", Acceptance::default()).is_ok());
+        let past = rise(120);
+        let e = report(1, &past, "test", Acceptance::default()).unwrap_err();
         assert!(e.contains("`test-budget` label"), "{e}");
-        assert!(e.contains("[packages.effectcraft-engine]\ntests = 5\nseconds = 41.3"), "{e}");
-        assert!(report(1, &f, "test", Acceptance { label: true, ..Acceptance::default() }).is_ok());
+        assert!(e.contains("[packages.effectcraft-engine]\ntests = 120"), "{e}");
+        assert!(report(1, &past, "test", Acceptance { label: true, ..Acceptance::default() }).is_ok());
+        // The job summary shows each rise old count to new, and which side of the ceiling it is.
+        let md = summary(&rise(100), "base").unwrap();
+        assert!(md.contains("99 → 100") && md.contains("within the headroom"), "{md}");
+        assert!(summary(&past, "base").unwrap().contains("past the headroom"));
+        assert_eq!(summary(&rise(99), "base"), None);
     }
 
     #[test]
-    fn a_count_rise_red_check_proved_passes_without_the_label() {
+    fn the_headroom_is_a_share_of_a_large_budget_and_the_file_can_set_it() {
+        let d = Headroom::DEFAULT;
+        // 10 % beats the 20-test minimum once a budget passes 200.
+        assert!(d.ceiling(503) - 503 > d.ceiling(99) - 99);
+        assert!(d.ceiling(0) > 0, "a new package may start with a few tests");
+        let set = parse_budget(&format!("headroom-percent = 0\nheadroom-min = 0\n{BUDGET}")).unwrap();
+        assert_eq!(set.headroom.ceiling(3), 3);
+        assert_eq!(parse_budget(BUDGET).unwrap().headroom, d);
+        assert!(parse_budget(&format!("headroom-min = -1\n{BUDGET}")).is_err());
+    }
+
+    #[test]
+    fn red_check_s_proven_tests_cover_a_rise_past_the_headroom() {
         let b = parse_budget(BUDGET).unwrap();
         let red = |n| Acceptance { red_proven: n, ..Acceptance::default() };
-        let two_more = compare(&measured(&[("effectcraft-engine", 4, 40.0), ("effectcraft-time", 3, 1.0)]), &b);
-        assert!(report(2, &two_more, "test", red(2)).is_ok());
-        assert!(report(2, &two_more, "test", red(1)).is_err());
-        assert!(report(2, &two_more, "test", red(3)).is_err());
+        // engine 3 -> 30 is past its ceiling of 23; time 2 -> 3 is within its headroom.
+        let rise = compare(&measured(&[("effectcraft-engine", 30, 40.0), ("effectcraft-time", 3, 1.0)]), &b);
+        assert!(report(2, &rise, "test", red(27)).is_ok());
+        assert!(report(2, &rise, "test", red(26)).is_err());
+        assert!(report(2, &rise, "test", red(0)).is_err());
     }
 
     #[test]
-    fn a_slower_run_is_reported_but_only_a_count_rise_fails() {
+    fn a_slower_run_is_reported_but_only_a_count_rise_past_the_headroom_fails() {
         let b = parse_budget(BUDGET).unwrap();
         let slower = compare(&measured(&[("effectcraft-engine", 3, 90.0)]), &b);
         assert!(matches!(slower[..], [Finding::Over { slower: true, .. }]));
         assert!(report(1, &slower, "test", Acceptance::default()).is_ok());
-        let both = compare(&measured(&[("effectcraft-engine", 4, 90.0)]), &b);
+        let both = compare(&measured(&[("effectcraft-engine", 24, 90.0)]), &b);
         assert!(report(1, &both, "test", Acceptance::default()).is_err());
-        assert!(report(1, &both, "test", Acceptance { red_proven: 1, ..Acceptance::default() }).is_ok());
+        assert!(report(1, &both, "test", Acceptance { red_proven: 21, ..Acceptance::default() }).is_ok());
     }
 
     // The shape `cargo nextest list --message-format json` writes (nextest 0.9.15x), cut down: two
@@ -691,7 +835,7 @@ seconds = 1
                           "d": {"kind": "test", "ignored": false, "filter-match": {"status": "matches"}}}},
         "effectcraft-time": {"package-name": "effectcraft-time", "binary-id": "effectcraft-time", "kind": "lib", "status": "listed",
             "testcases": {"e": {"kind": "test", "ignored": false, "filter-match": {"status": "mismatch", "reason": "expression"}}}},
-        "effectcraft-gpu": {"package-name": "effectcraft-gpu", "binary-id": "effectcraft-gpu", "kind": "lib", "status": "skipped"}
+        "effectcraft-gpu": {"package-name": "effectcraft-gpu", "binary-id": "effectcraft-gpu", "kind": "lib", "status": "skipped", "testcases": {}}
     }}"#;
 
     #[test]
@@ -699,7 +843,11 @@ seconds = 1
         let counts = parse_list(LIST).unwrap();
         assert_eq!(counts.into_iter().collect::<Vec<_>>(), [("effectcraft-engine".to_string(), 3)]);
         assert!(parse_list("{}").is_err());
-        assert!(parse_list(r#"{"rust-suites": {"x": {"testcases": {}}}}"#).is_err());
+        assert!(parse_list(r#"{"rust-suites": {"x": {"status": "listed", "testcases": {}}}}"#).is_err());
+        // A selected package that lost its last test counts zero, so the hint lowers its budget.
+        let emptied = r#"{"rust-suites": {"a": {"package-name": "a", "status": "listed", "testcases": {}},
+            "b": {"package-name": "b", "status": "listed", "testcases": {"t": {"filter-match": {"status": "mismatch", "reason": "ignored"}}}}}}"#;
+        assert_eq!(parse_list(emptied).unwrap().into_iter().collect::<Vec<_>>(), [("a".to_string(), 0), ("b".to_string(), 0)]);
     }
 
     #[test]
@@ -714,20 +862,22 @@ seconds = 1
     }
 
     #[test]
-    fn an_accepted_rise_must_also_be_in_the_change_s_own_file() {
+    fn only_a_rise_past_the_headroom_must_be_in_the_change_s_own_file() {
         let base = parse_budget(BUDGET).unwrap();
-        let m = measured(&[("effectcraft-engine", 4, 40.0)]);
-        let e = tree_holds(&m, &base, "tree").unwrap_err();
-        assert!(e.contains("[packages.effectcraft-engine]\ntests = 4\nseconds = 40.0"), "{e}");
-        let pasted = parse_budget(&BUDGET.replace("tests = 3", "tests = 4")).unwrap();
-        assert!(tree_holds(&m, &pasted, "tree").is_ok());
+        assert!(tree_holds(&measured(&[("effectcraft-engine", 23, 40.0)]), Some(&base), "tree").is_ok());
+        let m = measured(&[("effectcraft-engine", 30, 40.0)]);
+        let e = tree_holds(&m, Some(&base), "tree").unwrap_err();
+        assert!(e.contains("[packages.effectcraft-engine]\ntests = 30\nseconds = 40.0"), "{e}");
+        let pasted = parse_budget(&BUDGET.replace("tests = 3", "tests = 30")).unwrap();
+        assert!(tree_holds(&m, Some(&pasted), "tree").is_ok());
         let provisional = parse_budget(&format!("report-only = true\n{BUDGET}")).unwrap();
-        assert!(tree_holds(&m, &provisional, "tree").is_ok());
+        assert!(tree_holds(&m, Some(&provisional), "tree").is_ok());
+        assert!(tree_holds(&m, None, "tree").unwrap_err().contains("deletes"));
     }
 
     #[test]
     fn a_provisional_baseline_reports_a_rise_without_failing() {
-        let m = measured(&[("effectcraft-engine", 9, 40.0)]);
+        let m = measured(&[("effectcraft-engine", 90, 40.0)]);
         let b = parse_budget(&format!("report-only = true\n{BUDGET}")).unwrap();
         let f = compare(&m, &b);
         assert!(matches!(f[..], [Finding::Over { .. }]));
@@ -804,14 +954,14 @@ seconds = 1
 
     #[test]
     fn writing_keeps_the_tolerance_the_notes_and_the_packages_the_report_did_not_run() {
-        let old = format!("# a note\nreport-only = true\n{BUDGET}");
+        let old = format!("# a note\nreport-only = true\nheadroom-min = 5\n{BUDGET}");
         let b = parse_budget(&old).unwrap();
         let (text, kept) = budget_file(&measured(&[("effectcraft-engine", 4, 41.0)]), false, Some((&old, &b)));
         assert!(text.starts_with("# a note\n"), "{text}");
         assert_eq!(kept, ["effectcraft-time"]);
         let new = parse_budget(&text).unwrap();
         assert!(!new.report_only);
-        assert_eq!(new.tolerance, b.tolerance);
+        assert_eq!((new.headroom, new.tolerance), (b.headroom, b.tolerance));
         assert_eq!(new.packages["effectcraft-engine"], usage(4, 41.0));
         assert_eq!(new.packages["effectcraft-time"], b.packages["effectcraft-time"]);
     }
@@ -874,20 +1024,28 @@ seconds = 1
         let dir = repo();
         let none = Acceptance::default();
         let label = Acceptance { label: true, ..none };
-        let one_more = |_: &Budget| Ok(Some(measured(&[("effectcraft-engine", 4, 1.0)])));
-        // Over the base's count: fails without the label, even when the run's own tree has no file.
-        let e = check(dir.path(), Some("with"), none, one_more).unwrap_err();
-        assert!(e.contains("`test-budget`") && e.contains("tests = 4"), "{e}");
-        assert!(check(dir.path(), Some("nosuchrev"), label, one_more).is_err());
-        // With the label: passes once the change's own file holds the new count, and not before.
+        let within = |_: &Budget| Ok(Some(measured(&[("effectcraft-engine", 4, 1.0)])));
+        let past = |_: &Budget| Ok(Some(measured(&[("effectcraft-engine", 30, 1.0)])));
+        // Past the base's ceiling: fails without the label, even when the run's own tree has no file.
+        let e = check(dir.path(), Some("with"), none, past).unwrap_err();
+        assert!(e.contains("`test-budget`") && e.contains("tests = 30"), "{e}");
+        assert!(check(dir.path(), Some("nosuchrev"), label, past).is_err());
+        // Accepted, but the change deletes the file: main would stop checking.
+        assert!(check(dir.path(), Some("with"), label, past).unwrap_err().contains("deletes"));
+        // Within the headroom: passes with the file unchanged.
         std::fs::create_dir_all(dir.path().join(".config")).unwrap();
         std::fs::write(dir.path().join(FILE), BUDGET).unwrap();
-        assert!(check(dir.path(), Some("with"), label, one_more).unwrap_err().contains("paste these"));
-        std::fs::write(dir.path().join(FILE), BUDGET.replace("tests = 3", "tests = 4")).unwrap();
-        assert!(check(dir.path(), Some("with"), label, one_more).is_ok());
+        assert!(check(dir.path(), Some("with"), none, within).is_ok());
+        // With the label: passes once the change's own file holds the new count, and not before.
+        assert!(check(dir.path(), Some("with"), label, past).unwrap_err().contains("paste these"));
+        std::fs::write(dir.path().join(FILE), BUDGET.replace("tests = 3", "tests = 30")).unwrap();
+        assert!(check(dir.path(), Some("with"), label, past).is_ok());
         // Raising the file in the same change does not pass by itself.
-        assert!(check(dir.path(), Some("with"), none, one_more).is_err());
-        // A run with no base (main) reads the working tree's file.
-        assert!(check(dir.path(), None, none, one_more).is_ok());
+        assert!(check(dir.path(), Some("with"), none, past).is_err());
+        // A run with no base (main) reads the working tree's file, and the label alone does not
+        // pass a rise past it (a `full-ci` pull request), since main would read that file next.
+        assert!(check(dir.path(), None, none, past).is_ok());
+        std::fs::write(dir.path().join(FILE), BUDGET).unwrap();
+        assert!(check(dir.path(), None, label, past).unwrap_err().contains("paste these"));
     }
 }

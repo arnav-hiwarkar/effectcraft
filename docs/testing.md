@@ -170,19 +170,24 @@ package filter without its `--partition`, so the one leg counts every leg's test
 whole (on a pull request, the crates the change can affect). The other legs print a notice. The lint
 leg checks that the budget file parses:
 
-- the count may not rise. A crate with no entry has a budget of zero;
+- a crate's count may rise by its headroom without a label: `headroom-percent` of its budget
+  (rounded down) or `headroom-min` tests, whichever is more (the file sets 10 % and 20; a crate with
+  no entry has a budget of zero, so 20). Such a rise passes and is noted, old count to new, in the
+  log, as an annotation and in the job summary. It needs no edit of the budget file;
 - an affected-only pull request run is held to its base's budget file, so raising the numbers in the
   same change does not pass by itself. A full run reads its base's file only when
   `TEST_BUDGET_BASE` names it, and the working tree's file otherwise (a `full-ci` pull request, a
   merge-train car, main and the nightly run);
-- a rise fails with the entries to paste and what to do: fold the new tests into existing ones or make
-  them cheaper, or say in the PR description why they earn their place and ask a maintainer for the
-  `test-budget` label. The label sets `TEST_BUDGET_ACCEPT=true` and re-runs the gate, which then
-  accepts any rise; on a bug fix's pull request the gate's own red-check accepts a rise of exactly
-  the new tests it proved fail without the fix (`TEST_BUDGET_RED_PROVEN=<n>` by hand; below);
-- an accepted rise must also be pasted into the change's own `.config/test-budget.toml`, or main's
-  next run, and every pull request that tests the crate after it, would fail on a rise it did not
-  make; the gate fails until it is;
+- a rise past the headroom fails with the entries and what to do: fold the new tests into existing
+  ones or make them cheaper, or say in the PR description why they earn their place and ask a
+  maintainer for the `test-budget` label. The label sets `TEST_BUDGET_ACCEPT=true` and re-runs the
+  gate, which then accepts the rise; on a bug fix's pull request the gate's own red-check accepts it
+  when the crates past their headroom rose by no more than the new tests it proved fail without the
+  fix (`TEST_BUDGET_RED_PROVEN=<n>` by hand; below);
+- a rise accepted past the headroom must also be in the change's own `.config/test-budget.toml`:
+  main's next run reads that file without the label, so it, and every pull request that tests the
+  crate after it, would fail on a rise it did not make. The gate prints the entries and fails until
+  the file passes the count within its headroom. A change that deletes the file fails too;
 - a decrease passes and prints the entries to lower;
 - with `report-only = true` in the file (a provisional baseline) a rise is reported but does not
   fail.
@@ -192,10 +197,16 @@ report-only, and only `cargo xtask test-budget --junit FILE` reads them: no one 
 holds the whole run's times, and two runs of one commit differed by half. A runtime past the
 tolerance prints a warning.
 
+The budget is refreshed in bulk, not by every change: now and then a maintainer regenerates it
+with `cargo xtask test-budget --list --write` on a CI run of main (a throwaway one-leg `command`,
+as the baseline was) and merges the new file. Between refreshes the headroom bounds the drift: rises
+within it pass, and the next change that takes a crate past its budget plus headroom fails, which
+is the cue to judge that change, or to refresh the budget.
+
 Locally, `cargo xtask test-budget --list [--base REV]` counts the whole workspace (it builds every
 test binary; leave that to CI), `cargo xtask test-budget [--junit FILE] [--profile NAME]` reads the
 last nextest run's report instead (Mac times differ from CI's), and either with `--write
-[--report-only]` updates the file. `--write` keeps the file's comments, its tolerance and the entries
+[--report-only]` updates the file. `--write` keeps the file's comments, its headroom, its tolerance and the entries
 of packages the numbers do not cover, and names those packages, so regenerate from a full run; a count
 from `--list` keeps each entry's `seconds`.
 

@@ -794,16 +794,20 @@ impl TestPlan {
                 runs.push(run_recorded(&mut self.doctest_command(record.is_some()), record));
             }
         }
+        // The budget counts before red-check: its base tree builds in this target directory, and a
+        // list after it could count that tree's test binaries in place of HEAD's.
+        let counts = (runs_nextest && self.checks_budget()).then(|| test_budget::gate_count(self.list_command())).flatten();
         // Last: its base tree builds in this target directory. Its count of proven new tests then
         // reaches the budget check.
         if let Some(r) = red_check::gate() {
             runs.push(r.map(test_budget::set_red_proven));
         }
-        if runs_nextest {
-            if self.checks_budget() {
-                runs.push(test_budget::gate_check(self.list_command()));
-            } else if let Some(s) = self.shard.filter(|_| self.nextest) {
-                println!("ci: test budget not checked on shard {}/{}: shard 1 counts every leg's tests", s.k, s.n);
+        match counts {
+            Some(counts) => runs.push(counts.and_then(test_budget::gate_check)),
+            None => {
+                if let Some(s) = self.shard.filter(|s| runs_nextest && self.nextest && s.k != 1) {
+                    println!("ci: test budget not checked on shard {}/{}: shard 1 counts every leg's tests", s.k, s.n);
+                }
             }
         }
         let failed: Vec<String> = runs.into_iter().filter_map(Result::err).collect();
