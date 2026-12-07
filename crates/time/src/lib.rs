@@ -819,3 +819,6 @@ mod tests {
         }
     }
 }
+
+/// Fork proof only.
+pub const FORK_PROOF: u8 = 1;
