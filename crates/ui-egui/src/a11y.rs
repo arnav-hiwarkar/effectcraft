@@ -257,3 +257,5 @@ pub(crate) fn take_pending_focus(ctx: &Context, key: &str, id: Id) -> bool {
     ctx.data_mut(|d| d.remove::<(Id, u64)>(slot));
     true
 }
+
+// verify only: an affected-only pull request touches ui-egui
