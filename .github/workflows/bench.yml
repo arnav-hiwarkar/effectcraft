@@ -1,6 +1,6 @@
 name: Advisory export benchmark
 
-# Call from the claiming bundle's PR workflow. The default adapter runs the T0
+# Call from the claiming bundle's PR workflow. The default adapter runs the T0-demo
 # pin matrix on Linux. Other REFSET workloads provide their own adapter.
 on:
   workflow_call:
@@ -28,7 +28,7 @@ on:
       case:
         description: REFSET case ID
         type: string
-        default: T0
+        default: T0-demo
       edit:
         description: REFSET edit ID
         type: string
@@ -54,7 +54,7 @@ on:
         type: string
         default: ''
       memory-gain:
-        description: Minimum memory improvement percentage to prove, or empty
+        description: Minimum macOS peak footprint improvement percentage to prove, or empty
         type: string
         default: ''
       require-instructions:
@@ -64,19 +64,21 @@ on:
       artifact-name:
         description: Evidence artifact name, unique across benchmark cells in the run
         type: string
-        default: ec-t0-pins
+        default: ec-t0-demo-pins
     outputs:
       verdict:
         description: pass, fail, inconclusive, or error
-        value: ${{ jobs.compare.outputs.verdict }}
+        value: ${{ jobs.compare.outputs.verdict || 'inconclusive' }}
 
 permissions:
   contents: read
 
 jobs:
   compare:
-    if: github.repository == 'arnav-hiwarkar/effectcraft'
-    uses: arnav-hiwarkar/craft-common-actions/.github/workflows/bench-gate.yml@94907bc182dd45310da9517f2092b6cc89f34b76 # P0-BENCH on xc/base
+    if: >-
+      github.repository == 'arnav-hiwarkar/effectcraft' &&
+      (vars.XC_LINUX_ONLY != '1' || !startsWith(inputs.runner, 'macos-'))
+    uses: arnav-hiwarkar/craft-common-actions/.github/workflows/bench-gate.yml@9d67cbab383fde77faecf0c60994ef0f42d6e9ae # Fork bench gate
     with:
       base-sha: ${{ inputs.base-sha }}
       head-sha: ${{ inputs.head-sha }}
@@ -91,5 +93,6 @@ jobs:
       max-vmaf-drop: ${{ inputs.max-vmaf-drop }}
       cpu-gain: ${{ inputs.cpu-gain }}
       memory-gain: ${{ inputs.memory-gain }}
+      gate-memory: ${{ startsWith(inputs.runner, 'macos-') }}
       require-instructions: ${{ inputs.require-instructions }}
       artifact-name: ${{ inputs.artifact-name }}

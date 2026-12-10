@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# T0 is the standard EffectCraft e0 control. Other REFSET cells supply their own adapter.
-if [[ "$BENCH_CASE/$BENCH_EDIT/$BENCH_FORMAT" != T0/e0/gif ]]; then
-    echo 'This adapter runs T0/e0/gif' >&2
+# Other REFSET cells supply their own adapter.
+if [[ "$BENCH_CASE/$BENCH_EDIT/$BENCH_FORMAT" != T0-demo/e0/gif ]]; then
+    echo 'This adapter runs T0-demo/e0/gif' >&2
     exit 2
 fi
 
