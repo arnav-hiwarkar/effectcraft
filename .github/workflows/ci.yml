@@ -3,13 +3,11 @@ name: CI
 # Quality gates through the suite's shared gate workflow in craft-common-actions: every push to
 # main runs `cargo xtask ci`, its tests on six shards; a pull request runs `cargo xtask ci --affected`,
 # its tests on four shards when it changes a library crate and on one leg otherwise, unless it is
-# labelled `full-ci` or changes a workspace-wide input, which runs the sharded full gate. Every night the gate runs a cold build: the safety net for the workspace crates it
-# keeps between runs (`cache-workspace-crates`), and a fresh start for that cache entry.
+# labelled `full-ci` or changes a workspace-wide input, which runs the sharded full gate. Fork only
+# (D43): no nightly schedule, so no nightly cold build; the rolling cache is the only one.
 on:
   push:
     branches: [main, xc/base]
-  schedule:
-    - cron: "23 4 * * *"
   # `ready_for_review` re-runs a draft's gate when it is marked ready. `labeled` / `unlabeled` so
   # adding or removing a label the gate reads starts a run that sees the change: `full-ci` (the full
   # gate), `bug` and `red-check-exempt` (red-check, below). Any other label (a bot's) runs nothing
