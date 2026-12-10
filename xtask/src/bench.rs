@@ -1340,11 +1340,15 @@ mod tests {
         let bin = if let Some(bin) = std::env::var_os("EFFECTCRAFT_BENCH_CLI") {
             PathBuf::from(bin)
         } else if std::env::var_os("GITHUB_ACTIONS").is_some() {
-            // Workspace nextest builds the CLI for its integration tests, in the profile
-            // directory above this test binary's deps directory.
+            // Workspace nextest builds the CLI for its integration tests in the Cargo
+            // profile directory. The test executable can be nested underneath it.
             let test = std::env::current_exe().unwrap();
-            let profile = test.parent().and_then(Path::parent).expect("workspace test binary has a profile directory");
-            profile.join(format!("effectcraft-cli{}", std::env::consts::EXE_SUFFIX))
+            let name = format!("effectcraft-cli{}", std::env::consts::EXE_SUFFIX);
+            test.ancestors()
+                .skip(1)
+                .map(|dir| dir.join(&name))
+                .find(|path| path.is_file())
+                .unwrap_or_else(|| panic!("workspace CLI binary is missing above {}", test.display()))
         } else {
             eprintln!("live matrix needs a built effectcraft-cli in EFFECTCRAFT_BENCH_CLI");
             return;
