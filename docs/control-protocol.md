@@ -162,6 +162,7 @@ The control transport's 60-second request timeout still applies to long renders.
 | `ui.set` | `{tool?, workspace?, theme?, focused?, viewer?, effectControlsLocked?, timeline?, menuBar?, home?}` | `viewer: {zoom (null = fit), res: Full\|Half\|Third\|Quarter\|Auto, pan: [x,y], grid, rulers, safeMargins, transparencyGrid}`; `effectControlsLocked: true` locks Effect Controls on the layer it shows (an error when it shows none, or while it is locked to a layer of another composition), `false` unlocks it (the tab's lock icon, `panel.tab.EffectControls.lock`; `ui.inspect` reports it as `effect_controls_lock: {comp, layer}`); `timeline: {pps (null = fit), start, graphEditor, showModes, openLayers: [ids], openGroups: [uids]}`. |
 | `ui.panel.show` / `ui.panel.close` | `{panel}` | Panels: `Project`, `Composition`, `Timeline`, `EffectControls`, `EffectsPresets`, `Info`, `Preview`, `Character`, `Paragraph`, `Align` and others. |
 | `ui.playback` | `{action: play\|stop\|toggle\|status}` | `{playing, time, audio, levelsDb, peaksDb}` (audio: an audio preview is running; L/R meter levels and held peaks in dBFS) |
+| `ui.perf` | `{action: start\|snapshot\|stop}` | `start`: opens a UI-pass measurement window (`null`). `snapshot` (default) / `stop` (also closes it): the counts since `start`, see [UI-pass probe](#ui-pass-probe); an error when no window is open. |
 | `ui.resize` | `{width, height}` | Resizes the window (points). |
 | `ui.focus` | `{}` | Activates the window and takes keyboard focus. Agents normally avoid this, because the app is started without stealing focus. |
 | `app.quit` | `{force?}` | Closes the app. A modified project shows the Save / Don't Save / Cancel prompt first (automation ids `dialog.unsaved.save`, `dialog.unsaved.dontSave`, `dialog.unsaved.cancel`) unless `force: true`. |
@@ -191,6 +192,43 @@ write the file immediately. Through `ui.menu.invoke` they return an error when i
 `engine.execute` hands them to the UI and returns `{frontend}` first, so check
 `workspaceStorageError` there. The changed workspaces still apply for the session, and a later
 save retries them.
+
+### UI-pass probe
+
+`ui.perf` counts three things apart, from `start` until `snapshot`/`stop`; nothing is recorded with no window open, and
+storage is bounded (128 causes, 16 384 pass times). Result shape (the numbers are only an illustration):
+
+```json
+{"elapsedS": 2.0,
+ "repaintRequests": {"total": 1210, "byCause": {"crates/ui-egui/src/app/frame.rs:417": 240}, "otherCauses": 0},
+ "uiPasses": 240, "viewerFrames": 48,
+ "passMs": {"samples": 240, "dropped": 0, "p50": 3.1, "p95": 5.4, "max": 9.0}}
+```
+
+Every count is keyed to the beginning of the app's tick, which every host (desktop, web, headless) runs first in a
+UI pass and in a hidden window's logic-only tick; `start`, `snapshot` and `stop` are handled inside a tick, after it began.
+
+- `repaintRequests`: every repaint request of the main window, keyed by its call site (`file:line`, plus the reason
+  when one is given; a dependency's file as `<crate dir>/src/...`, any other absolute path as its file name). A
+  request counts when the window was open at the beginning of the tick that collects it, i.e. requests made from the
+  beginning of the `start` command's tick up to the beginning of the `snapshot`/`stop` command's tick. Requests one
+  pass satisfies each count. Call sites move between builds; compare causes within one build.
+- `uiPasses`: completed (not discarded) UI passes whose tick began in the window; a replayed pass counts once. A hidden
+  window's logic-only ticks are not passes. The pass that handles `start` is not counted; the one that handles
+  `snapshot`/`stop` is not in that result.
+- `viewerFrames`: distinct comp frames (comp, frame number) whose live image the Composition viewer submitted for
+  painting, counted in the passes it did. The snapshot (Show Snapshot, F5), Wireframe previews and playback mirrored
+  only to Video Preview add none; an edit that re-renders the same frame is not a new one.
+- `passMs`: wall time of each counted pass, from the beginning of its tick to the end of the app's drawing (the tick,
+  egui layout and painting; not egui's pass setup, tessellation, GPU upload or present); `samples` + `dropped` =
+  `uiPasses`; nearest-rank p50/p95. `elapsedS` is app time.
+
+The boundary on every host is the app's root UI submission. The pinned eframe does not tell the app whether the
+backend presented a frame (it can skip painting the root or drop a frame whose surface it could not acquire), so no
+count here is a frame shown on the display. Child viewports (Video Preview) are not counted.
+
+Headless, a test drives the probe through the same tick: an eframe-shaped host (raw-input hook, then the tick and the
+UI in one `run_ui`, or the tick alone in `run_logic`), `ui.perf` queued on the control channel, and a manual app clock.
 
 ## Input
 
