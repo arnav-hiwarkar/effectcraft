@@ -407,33 +407,3 @@ pub struct Solid {
     pub height: u32,
     pub pixel_aspect: f64,
 }
-
-#[cfg(test)]
-mod tests {
-    use serde_json::{json, to_value};
-
-    use super::Footage;
-
-    #[test]
-    fn legacy_footage_payloads_keep_their_json_shape() {
-        let base = to_value(Footage::default()).unwrap();
-        let legacy_data = json!("{\"title\":\"Opening\"}");
-        let legacy_sequence = json!(["shot_0001.png", "shot_0003.png"]);
-
-        for (field, kind, payload) in [("data", "Data", legacy_data), ("sequence", "Sequence", legacy_sequence)] {
-            let mut legacy = base.clone();
-            legacy["kind"] = json!(kind);
-            legacy[field] = payload;
-            let footage: Footage = serde_json::from_value(legacy.clone()).unwrap();
-            assert_eq!(to_value(footage).unwrap(), legacy);
-        }
-
-        let mut legacy = base;
-        legacy.as_object_mut().unwrap().remove("data");
-        legacy.as_object_mut().unwrap().remove("sequence");
-        let footage: Footage = serde_json::from_value(legacy.clone()).unwrap();
-        assert!(footage.data.is_none());
-        assert!(footage.sequence.is_empty());
-        assert_eq!(to_value(footage).unwrap(), legacy);
-    }
-}

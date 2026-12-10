@@ -350,21 +350,24 @@ fn edit_scope(reconciled: Option<&crate::history::Reconciled>, before: &Arc<Proj
     Some(effectcraft_project::essential::comps_using(p, seeds))
 }
 
-/// The allocations of `comps` in `p`, held so that a pass writing one copies it.
-fn comp_allocations(p: &Project, comps: &[ItemId]) -> Vec<(ItemId, Arc<effectcraft_project::Comp>)> {
+/// A write through `Arc::make_mut` leaves these weak handles pointing at the old allocations,
+/// without keeping a second strong reference to a comp that the edit has already copied.
+fn comp_allocations(p: &Project, comps: &[ItemId]) -> Vec<(ItemId, std::sync::Weak<effectcraft_project::Comp>)> {
     comps
         .iter()
         .filter_map(|id| match &p.items.get(id)?.kind {
-            effectcraft_project::ItemKind::Comp(c) => Some((*id, c.clone())),
+            effectcraft_project::ItemKind::Comp(c) => Some((*id, Arc::downgrade(c))),
             _ => None,
         })
         .collect()
 }
 
 /// The comps of `held` that `p` no longer shares: the synchronization wrote them.
-fn written_comps(p: &Project, held: Vec<(ItemId, Arc<effectcraft_project::Comp>)>) -> Vec<ItemId> {
+fn written_comps(p: &Project, held: Vec<(ItemId, std::sync::Weak<effectcraft_project::Comp>)>) -> Vec<ItemId> {
     held.into_iter()
-        .filter(|(id, c)| !matches!(p.items.get(id).map(|i| &i.kind), Some(effectcraft_project::ItemKind::Comp(now)) if Arc::ptr_eq(c, now)))
+        .filter(
+            |(id, c)| !matches!(p.items.get(id).map(|i| &i.kind), Some(effectcraft_project::ItemKind::Comp(now)) if std::ptr::eq(c.as_ptr(), Arc::as_ptr(now))),
+        )
         .map(|(id, _)| id)
         .collect()
 }
