@@ -7,7 +7,7 @@ name: CI
 # keeps between runs (`cache-workspace-crates`), and a fresh start for that cache entry.
 on:
   push:
-    branches: [main]
+    branches: [main, xc/base]
   schedule:
     - cron: "23 4 * * *"
   # `ready_for_review` re-runs a draft's gate when it is marked ready. `labeled` / `unlabeled` so
