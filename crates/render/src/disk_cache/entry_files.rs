@@ -63,17 +63,14 @@ impl EntryFiles {
         Some(EntryFiles(out))
     }
 
-    /// The listed files.
     pub fn files(&self) -> &[EntryFile] {
         &self.0
     }
 
-    /// The number of listed files.
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
-    /// Whether no files are listed.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -178,19 +175,15 @@ impl<'a> Reader<'a> {
         self.0 = self.0.get(n..)?;
         Some(head)
     }
-    /// Reads one byte.
     fn u8(&mut self) -> Option<u8> {
         self.take(1)?.first().copied()
     }
-    /// Reads a little-endian `u32`.
     fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
-    /// Reads a little-endian `u64`.
     fn u64(&mut self) -> Option<u64> {
         Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
-    /// Reads a little-endian `i128`.
     fn i128(&mut self) -> Option<i128> {
         Some(i128::from_le_bytes(self.take(16)?.try_into().ok()?))
     }
