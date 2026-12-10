@@ -474,6 +474,8 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         };
         let mut c = TrackConfig::new(entry, sr);
         c.media_start = start;
+        // Each AAC frame decodes from the one before it: roll distance -1 (ISO/IEC 14496-12 §10.1).
+        c.roll_distance = start.map(|_| -1);
         let at = mux.add_track(c).map_err(mux_err)?;
         audio = Some((a, at));
     }

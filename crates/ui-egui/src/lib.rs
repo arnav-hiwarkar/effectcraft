@@ -381,6 +381,8 @@ pub struct EffectcraftApp {
     pub(crate) ime_tracker: egui::ImeContextTracker,
     /// Completed, non-discarded UI passes since launch.
     ui_pass_seq: u64,
+    /// The `ui.perf` measurement window, when one is open.
+    pub(crate) perf_probe: app::perf_probe::PerfProbe,
     /// A hidden window must run a UI pass (queued input, screenshots, playback children, …).
     want_paint: bool,
     /// The synthetic batch moved into raw input has not been applied by a UI pass yet.

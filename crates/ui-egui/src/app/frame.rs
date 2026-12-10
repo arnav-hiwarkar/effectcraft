@@ -10,10 +10,6 @@ impl EffectcraftApp {
 
     // control channel
 
-    pub(crate) fn raise_for_control(&mut self, ctx: &egui::Context) {
-        ctx.request_repaint();
-    }
-
     /// Handle the control channel for this tick: drain queued requests plus previously deferred ones, run each
     /// through `control::handle`, answer `Done` immediately, retry `Retry` until its three-second deadline, hold
     /// input/job/screenshot replies until their event happens and finish job waiters. Retry timeouts and refused
@@ -270,6 +266,9 @@ impl EffectcraftApp {
     /// channel, screenshots and the close guard. Everything here is idempotent for a pass that
     /// `Context::request_discard` replays.
     pub fn tick(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        // First, in the entry every host calls (desktop, web, headless): the `ui.perf` window
+        // counts the repaint requests egui rotated in for this tick and times a pass from here.
+        self.perf_probe.begin_tick(ctx);
         self.now = self.clock.now();
         // Preview workers share the export's GPU, but are outside its in-flight limit.
         self.frames.suspend_background(self.session.is_rendering());
@@ -530,6 +529,7 @@ impl EffectcraftApp {
             }
             self.draw_geom = Some(DrawGeometry { rect, ppp, epoch: self.geometry_epoch });
             self.ui_pass_seq = self.ui_pass_seq.saturating_add(1);
+            self.perf_probe.end_pass();
         }
         // A batch is acknowledged once a UI pass applied it, even if layout was later discarded.
         self.mark_synthetic_applied();

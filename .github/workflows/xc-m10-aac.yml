@@ -1,0 +1,107 @@
+# Fork-only cell M10 (exportcraft build, arnav-hiwarkar/effectcraft): does an AAC `roll` sample
+# group make AVFoundation start an MP4 export's audio on the same sample as the ffmpeg oracle?
+# Never goes upstream; ffmpeg is a CI oracle here, never shipped.
+name: xc M10 AAC priming
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/xc-m10-aac.yml
+      - .github/xc/m10/**
+      - crates/export/src/encode.rs
+      - crates/export/tests/it/aac_priming.rs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xc-m10-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  export:
+    name: export + ffmpeg oracle (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends ffmpeg pkg-config libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev \
+            libgl1-mesa-dev libasound2-dev
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: xc-m10
+      - name: Export twice
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          mkdir -p m10
+          cargo test -p effectcraft-export --test it --no-run
+          for i in 1 2; do
+            set +e
+            EFFECTCRAFT_M10_OUT="$PWD/m10/run$i" cargo test -p effectcraft-export --test it aac_priming -- --nocapture
+            echo "run$i $?" >> m10/test-exit.txt
+            set -e
+          done
+      - name: Variants + ffmpeg oracle
+        run: |
+          { ffmpeg -hide_banner -version | head -1; uname -srm; rustc --version; } >> m10/linux-versions.txt
+          python3 .github/xc/m10/prepare.py m10
+          cat m10/linux-versions.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: m10-linux
+          path: m10
+          retention-days: 14
+
+  avfoundation:
+    name: AVFoundation decode + verdict (macOS)
+    needs: export
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: m10-linux
+          path: m10
+      - name: Decode with AVFoundation
+        run: |
+          swiftc -O .github/xc/m10/avf_decode.swift -o avf_decode
+          for run in m10/run*; do
+            for v in roll noroll; do
+              ./avf_decode "$run/$v.mp4" "$run/$v" | tee "$run/$v.avf-stats.json"
+            done
+            python3 -c 'import json,sys; print(json.dumps({v: json.load(open(f"{sys.argv[1]}/{v}.avf-stats.json")) for v in ("roll","noroll")}))' "$run" > "$run/avf-stats.json"
+          done
+      - name: Verdict
+        env:
+          M10_SHA: ${{ github.event.pull_request.head.sha }}
+          M10_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          M10_MACOS="$(sw_vers -productVersion) $(sw_vers -buildVersion)"
+          export M10_MACOS
+          status=0
+          python3 .github/xc/m10/analyse.py m10 result || status=$?
+          cat result/m10-result.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: m10-result
+          path: |
+            result
+            m10/**/*.json
+            m10/linux-versions.txt
+            m10/test-exit.txt
+          retention-days: 30
