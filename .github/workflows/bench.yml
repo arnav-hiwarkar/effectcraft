@@ -76,7 +76,7 @@ permissions:
 jobs:
   compare:
     if: github.repository == 'arnav-hiwarkar/effectcraft'
-    uses: arnav-hiwarkar/craft-common-actions/.github/workflows/bench-gate.yml@7d5b81b76202e7485486d7b6f8e492ad9943f68c # P0-BENCH
+    uses: arnav-hiwarkar/craft-common-actions/.github/workflows/bench-gate.yml@94907bc182dd45310da9517f2092b6cc89f34b76 # P0-BENCH on xc/base
     with:
       base-sha: ${{ inputs.base-sha }}
       head-sha: ${{ inputs.head-sha }}
