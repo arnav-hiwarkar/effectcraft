@@ -43,7 +43,7 @@ pub(crate) fn id_bytes(id: u32) -> Vec<u8> {
 }
 
 /// EBML variable-size integer for an element data size (shortest form).
-pub(crate) fn vint(n: u64) -> Vec<u8> {
+fn vint(n: u64) -> Vec<u8> {
     for len in 1..=8u32 {
         let max = (1u64 << (7 * len)) - 2;
         if n <= max {
