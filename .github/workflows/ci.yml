@@ -7,7 +7,7 @@ name: CI
 # keeps between runs (`cache-workspace-crates`), and a fresh start for that cache entry.
 on:
   push:
-    branches: [main, 'xc/**']
+    branches: [main, xc/base]
   schedule:
     - cron: "23 4 * * *"
   # `ready_for_review` re-runs a draft's gate when it is marked ready. `labeled` / `unlabeled` so
@@ -15,7 +15,6 @@ on:
   # gate), `bug` and `red-check-exempt` (red-check, below). Any other label (a bot's) runs nothing
   # and, through the concurrency group below, never cancels the real gate. A title edited to `fix:` takes effect on the next push.
   pull_request:
-    branches: [main, release, 'xc/**']
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
   workflow_dispatch:
 
