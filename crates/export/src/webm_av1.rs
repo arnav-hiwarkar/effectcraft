@@ -12,33 +12,8 @@ use effectcraft_time::Tick;
 
 use crate::encode::VideoEncoder;
 use crate::pipeline::Stage;
-use crate::webm::{CLUSTER, OpusTrack, el, el_uint, finish_segment, frame_ms, video_track, vint, webm_head};
+use crate::webm::{Frame, OpusTrack, finish_segment, frame_ms, video_track, webm_head, write_cluster};
 use crate::{Cx, Report, Result, State, batch_size, io, wants_audio};
-
-struct Block {
-    ms: i64,
-    track: u64,
-    key: bool,
-    data: Vec<u8>,
-}
-
-fn cluster(blocks: &mut [Block]) -> Vec<u8> {
-    blocks.sort_by_key(|b| (b.ms, b.track));
-    let base = blocks.first().map_or(0, |b| b.ms);
-    let mut body = vec![];
-    el_uint(&mut body, 0xE7, base.max(0) as u64);
-    for b in blocks.iter() {
-        let rel = (b.ms - base).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-        let mut p = vint(b.track);
-        p.extend_from_slice(&rel.to_be_bytes());
-        p.push(if b.key { 0x80 } else { 0x00 });
-        p.extend_from_slice(&b.data);
-        el(&mut body, 0xA3, &p);
-    }
-    let mut out = vec![];
-    el(&mut out, CLUSTER, &body);
-    out
-}
 
 pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
     let rate = job.settings.rate(comp);
@@ -59,16 +34,15 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     job.timed(Stage::Write, || file.write_all(&head).map_err(io))?;
     let mut seg_len = head.len() as u64 - seg_start;
 
-    let mut audio_until =
-        |until: Tick, blocks: &mut Vec<Block>, finish: bool| audio.until(job, until, finish, |ms, data| blocks.push(Block { ms, track: 2, key: true, data }));
+    let mut audio_until = |until: Tick, blocks: &mut Vec<Frame>, finish: bool| {
+        audio.until(job, until, finish, |ms, data| blocks.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None }))
+    };
 
     let batch = batch_size();
     let mut i = 0;
-    let flush_blocks = |blocks: &mut Vec<Block>, file: &mut crate::out::Out, seg_len: &mut u64| -> Result<()> {
+    let flush_blocks = |blocks: &mut Vec<Frame>, file: &mut crate::out::Out, seg_len: &mut u64| -> Result<()> {
         if !blocks.is_empty() {
-            let c = cluster(blocks);
-            file.write_all(&c).map_err(io)?;
-            *seg_len += c.len() as u64;
+            write_cluster(file, blocks, seg_len)?;
             blocks.clear();
         }
         Ok(())
@@ -82,7 +56,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         for (j, px) in frames.iter().enumerate() {
             let k = i + j as u64;
             for p in job.timed(Stage::Encode, || venc.encode(px, k))? {
-                blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
+                blocks.push(Frame { ms: frame_ms(k), track: 1, key: p.key, prev_ms: None, data: p.data, alpha: None });
             }
         }
         let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };

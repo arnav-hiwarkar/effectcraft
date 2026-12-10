@@ -212,7 +212,6 @@ impl PreviewPreset {
             PreviewShortcut::ShiftNumpad0 => {
                 PreviewPreset { range: PreviewRange::WorkArea, play_from: PlayFrom::RangeStart, skip: 1, resolution: PreviewResolution::Half, ..d }
             }
-            // Audio only.
             PreviewShortcut::AltNumpad0 => PreviewPreset { include_video: false, range: PreviewRange::WorkArea, play_from: PlayFrom::RangeStart, ..d },
         }
     }
@@ -309,23 +308,29 @@ impl PreviewPlan {
 
     /// The frame `n` played frames after `from` (wrapping when looping).
     pub fn frame_after(&self, from: i64, n: i64) -> Option<i64> {
-        let f = from + n * self.step;
-        if f <= self.end {
-            return Some(f);
-        }
-        if !self.looping {
-            return None;
-        }
-        // Loop back to the range start on the skip grid.
-        let len = ((self.end - self.start) / self.step + 1).max(1);
-        let past = (f - self.end - 1) / self.step;
-        Some(self.start + past.rem_euclid(len) * self.step)
+        advance_frame(self.start, self.end, self.step, self.looping, from, n)
     }
 
     /// Every frame the preview shows, in range order.
     pub fn frames(&self) -> impl Iterator<Item = i64> + '_ {
         (self.start..=self.end).step_by(self.step.max(1) as usize)
     }
+}
+
+/// The frame `n` steps of `step` after `from` in the range `start..=end`; past `end` it wraps
+/// onto the skip grid from `start` when `looping`, else `None`. Previews and paused prefetch
+/// (step 1 over the work area) both advance by this rule.
+pub fn advance_frame(start: i64, end: i64, step: i64, looping: bool, from: i64, n: i64) -> Option<i64> {
+    let f = from + n * step;
+    if f <= end {
+        return Some(f);
+    }
+    if !looping {
+        return None;
+    }
+    let len = ((end - start) / step + 1).max(1);
+    let past = (f - end - 1) / step;
+    Some(start + past.rem_euclid(len) * step)
 }
 
 /// The plan of a preview of `comp` with options `p`, started at comp time `now`.
@@ -503,6 +508,23 @@ mod tests {
         assert_eq!(pl.frame_after(237, 1), Some(0));
         let pl = PreviewPlan { looping: false, ..pl };
         assert_eq!(pl.frame_after(237, 1), None);
+    }
+
+    /// Pinned walks over loop and non-loop ends, skip grids and empty or single-frame ranges.
+    #[test]
+    fn advance_frame_walks() {
+        let walk = |start, end, step, looping, from| (0..7).map(|n| advance_frame(start, end, step, looping, from, n)).collect::<Vec<_>>();
+        assert_eq!(walk(2, 5, 1, true, 4), [4, 5, 2, 3, 4, 5, 2].map(Some));
+        assert_eq!(walk(2, 5, 1, false, 4), [Some(4), Some(5), None, None, None, None, None]);
+        // Skip 2 over 0..=7: the grid is 0, 3, 6; an off-grid `from` wraps back onto it.
+        assert_eq!(walk(0, 7, 3, true, 0), [0, 3, 6, 0, 3, 6, 0].map(Some));
+        assert_eq!(walk(0, 7, 3, true, 5), [5, 0, 3, 6, 0, 3, 6].map(Some));
+        assert_eq!(walk(0, 7, 3, false, 6), [Some(6), None, None, None, None, None, None]);
+        // A single frame repeats or ends; an empty range (end before start) holds on its start.
+        assert_eq!(walk(4, 4, 1, true, 4), [4; 7].map(Some));
+        assert_eq!(walk(4, 4, 1, false, 4)[1], None);
+        assert_eq!(walk(6, 5, 1, true, 6), [6; 7].map(Some));
+        assert_eq!(walk(6, 5, 1, false, 6), [None; 7]);
     }
 
     /// #551: Shift+Spacebar used to skip every other frame out of the box.

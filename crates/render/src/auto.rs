@@ -220,13 +220,6 @@ impl AutoPick {
     pub fn stats(&self, key: AutoKey) -> Option<AutoStats> {
         self.stats.lock().ok()?.get(&key).map(|e| e.stats)
     }
-
-    /// Forget all history (settings that change both paths' costs).
-    pub fn reset(&self) {
-        if let Ok(mut m) = self.stats.lock() {
-            m.clear();
-        }
-    }
 }
 
 /// One frame [`AutoPick`] chose a side for ([`AutoPick::ticket`]): it reports the frame's time

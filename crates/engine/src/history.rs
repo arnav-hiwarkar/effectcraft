@@ -25,6 +25,8 @@ pub const ROOT_LABEL: &str = "Original";
 /// Undo history of whole-project snapshots.
 #[derive(Clone, Default)]
 pub struct History {
+    /// The state the last edit synchronized, while it is the session's project ([`Reconciled`]).
+    pub(crate) reconciled: Option<Reconciled>,
     /// The states before each step on the working line, oldest first: (step label, state).
     pub undo: Vec<(String, Arc<Project>)>,
     /// Undone steps, the next one last: (step label, the state it leads to).
@@ -366,5 +368,26 @@ impl Session {
         self.bump();
         crate::commands::keep_crypto_probe(self, probe, &cur);
         true
+    }
+}
+
+/// A project state whose derived data (Essential Properties, instance identities, analysis keys)
+/// the edit pipeline synchronized, so the next edit from it synchronizes only the comps that edit
+/// can affect. The handle is weak: it holds no project alive, and any later change to the state
+/// (copied on write, replaced, undone or opened) leaves it naming another allocation, which then
+/// takes the full synchronization.
+#[derive(Clone)]
+pub(crate) struct Reconciled {
+    pub(crate) project: std::sync::Weak<Project>,
+    /// Comps the synchronization wrote. A comp processed before a comp it uses was written may
+    /// not be in step yet (as after a full pass), so the next edit synchronizes these and every
+    /// comp using them again.
+    pub(crate) unsettled: Vec<effectcraft_project::ItemId>,
+}
+
+impl Reconciled {
+    /// Whether `project` is the synchronized state.
+    pub(crate) fn is(&self, project: &Arc<Project>) -> bool {
+        self.project.upgrade().is_some_and(|p| Arc::ptr_eq(&p, project))
     }
 }
