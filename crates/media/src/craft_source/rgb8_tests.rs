@@ -90,7 +90,7 @@ fn rgb_stream_full_range_overrides_a_limited_container() -> TestResult {
     decoded.color = ColorTags { full_range: true, ..ColorTags::UNSPECIFIED };
     let limited = ColorInfo { range: Range::Limited, ..ColorInfo::SRGB_FULL };
     let presentation = FramePresentation { container_color: Some(limited), ..presentation() };
-    let frame = to_craft_frame(decoded.clone(), CodecId::Vp9, presentation, Tick::ZERO)?;
+    let frame = to_craft_frame(decoded, CodecId::Vp9, presentation, Tick::ZERO)?;
     assert_eq!(frame.color.range, Range::Full);
     assert!(matches!(frame.data, PixelData::RgbaF32(_)));
 
