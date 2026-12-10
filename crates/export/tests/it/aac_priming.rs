@@ -47,16 +47,14 @@ fn peak(stereo: &[f32], around: usize) -> usize {
     (around.saturating_sub(REACH)..(around + REACH).min(frames)).max_by(|&a, &b| stereo[a * 2].abs().total_cmp(&stereo[b * 2].abs())).expect("click window")
 }
 
-#[test]
-fn aac_movie_audio_starts_on_the_source_sample() {
-    let d = out_dir("aac-priming");
-    let wav = d.join("clicks.wav");
+/// Exports the clicks project as `fmt` to `path` and returns the file's audio track.
+fn export_audio_track(fmt: OutputFormat, path: &Path) -> craft_media::isobmff::Track {
+    let wav = path.with_extension("wav");
     write_clicks(&wav);
     let (p, cid) = project(Some(&wav));
     let pool = MediaPool::new();
     let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
-    let om = OutputModule { audio: AudioOutput::On, audio_sample_rate: RATE, audio_channels: 2, ..OutputModule::for_format(OutputFormat::H264) };
-    let path = d.join("clicks.mp4");
+    let om = OutputModule { audio: AudioOutput::On, audio_sample_rate: RATE, audio_channels: 2, ..OutputModule::for_format(fmt) };
     let path_str = path.to_string_lossy();
     let job = Job {
         project: &p,
@@ -72,12 +70,28 @@ fn aac_movie_audio_starts_on_the_source_sample() {
         nested_switches: true,
     };
     assert!(export(&job, &mut |_| true).expect("export").audio);
-
-    let bytes = std::fs::read(&path).expect("read export");
+    let bytes = std::fs::read(path).expect("read export");
     let file = craft_media::isobmff::open(bytes.as_slice()).expect("parse export");
-    let track = file.tracks.iter().find(|t| &t.handler.0 == b"soun").expect("audio track");
+    file.tracks.into_iter().find(|t| &t.handler.0 == b"soun").expect("audio track")
+}
+
+/// The `roll` group is AAC's: PCM samples decode alone.
+#[test]
+fn pcm_movie_audio_has_no_roll_group() {
+    let track = export_audio_track(OutputFormat::ProRes, &out_dir("pcm-no-roll").join("clicks.mov"));
+    assert!(track.sample_groups.is_empty(), "{:?}", track.sample_groups);
+}
+
+#[test]
+fn aac_movie_audio_starts_on_the_source_sample() {
+    let path = out_dir("aac-priming").join("clicks.mp4");
+    let track = export_audio_track(OutputFormat::H264, &path);
     let [edit] = track.edits.as_slice() else { panic!("one audio edit, got {:?}", track.edits) };
     assert!(edit.media_time > 0, "the edit cuts the encoder's priming: {edit:?}");
+    let [roll] = track.sample_groups.as_slice() else { panic!("one sample group, got {:?}", track.sample_groups) };
+    assert_eq!((&roll.grouping_type.0, roll.descriptions.as_slice()), (b"roll", [(-1i16).to_be_bytes().to_vec()].as_slice()), "AAC rolls back one frame");
+    assert!(roll.runs.iter().all(|&(_, description)| description == 1), "{:?}", roll.runs);
+    assert_eq!(roll.runs.iter().map(|&(n, _)| n as usize).sum::<usize>(), track.samples.len(), "every AAC frame is in the group");
 
     let footage = effectcraft_media::probe(&path).expect("probe export");
     let decoded = MediaPool::new().audio_samples(&footage, Tick(0), RATE as usize, RATE);
