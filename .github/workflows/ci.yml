@@ -3,13 +3,11 @@ name: CI
 # Quality gates through the suite's shared gate workflow in craft-common-actions: every push to
 # main runs `cargo xtask ci`, its tests on six shards; a pull request runs `cargo xtask ci --affected`,
 # its tests on four shards when it changes a library crate and on one leg otherwise, unless it is
-# labelled `full-ci` or changes a workspace-wide input, which runs the sharded full gate. Every night the gate runs a cold build: the safety net for the workspace crates it
-# keeps between runs (`cache-workspace-crates`), and a fresh start for that cache entry.
+# labelled `full-ci` or changes a workspace-wide input, which runs the sharded full gate. Fork only
+# (D43): no nightly schedule, so no nightly cold build; the rolling cache is the only one.
 on:
   push:
     branches: [main, xc/base]
-  schedule:
-    - cron: "23 4 * * *"
   # `ready_for_review` re-runs a draft's gate when it is marked ready. `labeled` / `unlabeled` so
   # adding or removing a label the gate reads starts a run that sees the change: `full-ci` (the full
   # gate), `bug` and `red-check-exempt` (red-check, below). Any other label (a bot's) runs nothing
@@ -25,52 +23,20 @@ permissions:
 # run a newer push supersedes. A change of another label gets a group of its own, so it never
 # cancels a real run.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","bug","red-check-exempt"]'), github.event.label.name)) && github.ref || github.run_id }}
+  # Fork only (IMPROVER pass 5): pushes to xc/base share one group without cancelling, so one trunk
+  # run keeps going (and saves the cache) while only the newest push waits; older pending pushes drop.
+  group: ci-${{ github.event_name == 'pull_request' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","bug","red-check-exempt"]'), github.event.label.name)) && github.ref || github.event_name == 'push' && github.ref == 'refs/heads/xc/base' && 'xcbase' || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Whether this run is a full gate. Pushes to main, the nightly run and manual runs always are; a
-  # pull request is when it carries `full-ci` or changes a workspace-wide input: the paths for which
-  # `cargo xtask ci --affected` falls back to the full CI (`FULL_CI_PATHS` in xtask/src/affected.rs),
-  # and every workspace member's manifest, whose feature and dependency edits unify across the
-  # workspace. xtask's test `ci_full_gate_paths_match_full_ci_paths` keeps this list the same.
-  full-gate:
-    # A change of a label the gate does not read skips the run (the gate follows this job).
-    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","bug","red-check-exempt"]'), github.event.label.name) }}
-    uses: storytold/craft-common-actions/.github/workflows/changed-paths.yml@main
-    with:
-      label: full-ci
-      paths: |
-        Cargo.toml
-        Cargo.lock
-        rust-toolchain
-        rust-toolchain.toml
-        clippy.toml
-        .config/nextest.toml
-        .github/workflows/ci.yml
-        .cargo/*
-        xtask/*
-        crates/*/Cargo.toml
-        apps/*/Cargo.toml
-
-  # Whether a pull request's affected tests are many. A change to any library crate reaches the
-  # engine and ui-egui through their dependents: `cargo xtask ci --affected` selects 8-29 crates
-  # with 3,500-6,800 tests (~1,000-1,350 CPU-s, 4-6 min on one 4-vCPU leg). A change only to
-  # `apps/` selects that one app (15-180 tests), and docs select none.
-  many-tests:
-    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","bug","red-check-exempt"]'), github.event.label.name) }}
-    uses: storytold/craft-common-actions/.github/workflows/changed-paths.yml@main
-    with:
-      paths: crates/*
-
   gate:
-    needs: [full-gate, many-tests]
-    # A failed check still runs the gate, sharded (below); a skipped one (a label the gate does not
-    # read) skips it.
-    if: ${{ !cancelled() && needs.full-gate.result != 'skipped' }}
-    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
-    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    # A change of a label the gate does not read skips the run.
+    if: ${{ (vars.XC_QUICK != '1' || github.event_name != 'pull_request') && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","bug","red-check-exempt"]'), github.event.label.name)) }}
+    # Fork only: the fork's gate.yml, which has `cache-save-ref`, so a push to the fork trunk xc/base
+    # saves the rolling cache entry that its pull requests restore (D37).
+    uses: arnav-hiwarkar/craft-common-actions/.github/workflows/gate.yml@xc/base
     with:
+      cache-save-ref: xc/base
       # The `lint (<os>)` leg runs the checks that build no tests (`cargo xtask ci --lint`: fmt, clippy,
       # pdf-deps, lock-patches, layers, assets, wasm); on pull requests only for the crates the change can
       # affect (docs/testing.md, "Affected-only CI"); merge-train cars (`integration-*`) run the full lint.
@@ -92,10 +58,24 @@ jobs:
       # did. Shard 1 saves the cache on main, with the build units xtask records (CRAFT_CACHE_UNITS).
       # The shards set EFFECTCRAFT_REQUIRE_GPU=1 (unless the job sets it), so a lost GPU adapter fails
       # the GPU tests instead of skipping them.
-      test-shards: >-
-        ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'integration-')
-        || needs.full-gate.outputs.matched != 'false') && 6
-        || needs.many-tests.outputs.matched != 'false' && 4 || 0 }}
+      test-shards: 6
+      # Fork only (D37): the gate's `select legs` job picks a pull request's shard count from its
+      # changed paths, in place of two `changed-paths` jobs before it (one queued hop fewer). The full
+      # gate (6) is a pull request that changes a workspace-wide input: the paths for which
+      # `cargo xtask ci --affected` falls back to the full CI (`FULL_CI_PATHS` in
+      # xtask/src/affected.rs) and every workspace member's manifest, whose feature and dependency
+      # edits unify across the workspace; xtask's test `ci_full_gate_paths_match_full_ci_paths` keeps
+      # this rule the same. A change to any library crate reaches the engine and ui-egui through their
+      # dependents (8-29 crates, 3,500-6,800 tests): 4 shards. Anything else (`apps/` only, docs)
+      # runs the one unsharded leg (0). Pushes, `full-ci` and merge-train cars run all 6.
+      shard-rules: >-
+        ${{ (github.event_name == 'pull_request' && !startsWith(github.head_ref, 'integration-')
+        && !contains(github.event.pull_request.labels.*.name, 'full-ci'))
+        && '6 Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml clippy.toml .config/nextest.toml .github/workflows/ci.yml .cargo/* xtask/* crates/*/Cargo.toml apps/*/Cargo.toml; 4 crates/*; 0'
+        || '' }}
+      # Fork only (D37): `ci / required` reads this call's result, so the gate skips its own
+      # `gate (<os>)` result job (one queued hop fewer after the shards).
+      report-result: false
       shard-command: >-
         export EFFECTCRAFT_REQUIRE_GPU="${EFFECTCRAFT_REQUIRE_GPU:-1}" &&
         ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-'))
@@ -178,7 +158,7 @@ jobs:
   required:
     name: ci / required
     needs: [gate]
-    if: ${{ !cancelled() && needs.gate.result != 'cancelled' && needs.gate.result != 'skipped' }}
+    if: ${{ (vars.XC_QUICK != '1' || github.event_name != 'pull_request') && (!cancelled() && needs.gate.result != 'cancelled' && needs.gate.result != 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -211,7 +191,7 @@ jobs:
   flaky-report:
     needs: [gate]
     # Not when the gate was skipped (a label the gate does not read): there is nothing to record.
-    if: ${{ !cancelled() && needs.gate.result != 'skipped' && (github.event_name == 'pull_request' || github.run_attempt != '1') }}
+    if: ${{ (vars.XC_QUICK != '1' || github.event_name != 'pull_request') && (!cancelled() && needs.gate.result != 'skipped' && (github.event_name == 'pull_request' || github.run_attempt != '1')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
