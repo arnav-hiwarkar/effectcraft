@@ -377,3 +377,60 @@ pub fn upgrade_effects(p: &mut Project) -> Vec<String> {
     p.schema = effectcraft_project::SCHEMA_VERSION;
     lost
 }
+
+#[cfg(test)]
+mod tests {
+    use effectcraft_project::{Comp, ItemKind, LayerSource, build};
+    use effectcraft_time::{FrameRate, Tick};
+
+    use super::{Arc, Project, Session};
+
+    #[test]
+    fn editing_a_200_layer_comp_preserves_undo_and_redo_across_no_ops() {
+        let mut project = Project::default();
+        let mut comp = Comp::new(64, 64, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+        for index in 0..200 {
+            let layer = build::layer(&mut project, &comp, &format!("Layer {index}"), LayerSource::Null, (64, 64), None);
+            comp.layers.push(layer);
+        }
+        let comp_id = project.add_item("Main", Default::default(), None, ItemKind::Comp(comp.into()));
+        let mut session = Session::new();
+        session.replace_project(project, None);
+        let before = session.project.clone();
+        let name = before.comp(comp_id).unwrap().layers[100].name.clone();
+
+        session
+            .edit("Rename layer", None, |project, _| {
+                project.comp_mut(comp_id).unwrap().layers[100].name = "Renamed".into();
+                Ok(())
+            })
+            .unwrap();
+        let after = session.project.clone();
+        assert_eq!(after.comp(comp_id).unwrap().layers[100].name, "Renamed");
+        assert!(session.is_dirty());
+
+        let no_op = |session: &mut Session| {
+            let project_before = session.project.clone();
+            let revision = session.revision;
+            session
+                .edit("Keep layer name", None, |project, _| {
+                    let layer = &mut project.comp_mut(comp_id).unwrap().layers[100];
+                    layer.name = layer.name.clone();
+                    Ok(())
+                })
+                .unwrap();
+            assert!(Arc::ptr_eq(&session.project, &project_before));
+            assert_eq!(session.revision, revision);
+        };
+        no_op(&mut session);
+        assert!(session.undo());
+        assert_eq!(session.project.comp(comp_id).unwrap().layers[100].name, name);
+        assert!(!session.is_dirty());
+        assert!(!session.undo());
+        no_op(&mut session);
+        assert!(session.redo());
+        assert!(session.project.same_content(&after));
+        assert!(session.is_dirty());
+        assert!(!session.redo());
+    }
+}
