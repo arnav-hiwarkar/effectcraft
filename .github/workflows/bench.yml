@@ -1,0 +1,98 @@
+name: Advisory export benchmark
+
+# Call from the claiming bundle's PR workflow. The default adapter runs the T0-demo
+# pin matrix on Linux. Other REFSET workloads provide their own adapter.
+on:
+  workflow_call:
+    inputs:
+      base-sha:
+        description: Full EffectCraft revision to use as the baseline
+        type: string
+        required: true
+      head-sha:
+        description: Full EffectCraft revision to benchmark
+        type: string
+        required: true
+      adapter:
+        description: Repository-relative adapter path in the head revision
+        type: string
+        default: .github/scripts/export-bench.sh
+      runner:
+        description: GitHub-hosted Ubuntu x64 or macOS runner label
+        type: string
+        default: ubuntu-24.04
+      tier:
+        description: Maximum REFSET tier allowed for this job
+        type: number
+        default: 0
+      case:
+        description: REFSET case ID
+        type: string
+        default: T0-demo
+      edit:
+        description: REFSET edit ID
+        type: string
+        default: e0
+      format:
+        description: Format listed for the REFSET case
+        type: string
+        default: gif
+      quality:
+        description: metrics, bytes, pins, or vmaf
+        type: string
+        default: pins
+      video-file:
+        description: Path under each sample's products directory used by VMAF
+        type: string
+        default: output.mp4
+      max-vmaf-drop:
+        description: Maximum permitted drop in worst observed VMAF
+        type: number
+        default: 0
+      cpu-gain:
+        description: Minimum CPU improvement percentage to prove, or empty
+        type: string
+        default: ''
+      memory-gain:
+        description: Minimum macOS peak footprint improvement percentage to prove, or empty
+        type: string
+        default: ''
+      require-instructions:
+        description: Fail if macOS does not provide retired instructions
+        type: boolean
+        default: false
+      artifact-name:
+        description: Evidence artifact name, unique across benchmark cells in the run
+        type: string
+        default: ec-t0-demo-pins
+    outputs:
+      verdict:
+        description: pass, fail, inconclusive, or error
+        value: ${{ jobs.compare.outputs.verdict || 'inconclusive' }}
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: >-
+      github.repository == 'arnav-hiwarkar/effectcraft' &&
+      (vars.XC_LINUX_ONLY != '1' || !startsWith(inputs.runner, 'macos-'))
+    uses: arnav-hiwarkar/craft-common-actions/.github/workflows/bench-gate.yml@9d67cbab383fde77faecf0c60994ef0f42d6e9ae # Fork bench gate
+    with:
+      base-sha: ${{ inputs.base-sha }}
+      head-sha: ${{ inputs.head-sha }}
+      adapter: ${{ inputs.adapter }}
+      runner: ${{ inputs.runner }}
+      tier: ${{ inputs.tier }}
+      case: ${{ inputs.case }}
+      edit: ${{ inputs.edit }}
+      format: ${{ inputs.format }}
+      quality: ${{ inputs.quality }}
+      video-file: ${{ inputs.video-file }}
+      max-vmaf-drop: ${{ inputs.max-vmaf-drop }}
+      cpu-gain: ${{ inputs.cpu-gain }}
+      memory-gain: ${{ inputs.memory-gain }}
+      gate-memory: ${{ startsWith(inputs.runner, 'macos-') }}
+      require-instructions: ${{ inputs.require-instructions }}
+      artifact-name: ${{ inputs.artifact-name }}
