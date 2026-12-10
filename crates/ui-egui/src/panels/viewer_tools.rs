@@ -531,11 +531,10 @@ pub(crate) fn draw_frame(app: &mut EffectcraftApp, ctx: &egui::Context, painter:
     // A half-float frame (32 bpc): always through the display pass, which applies the HDR step
     // after the exposure.
     if let Some(f) = app.viewer_f16.clone() {
-        if app.viewer_shown.is_none_or(|(_, k)| k.comp != cid.0) {
-            return;
-        }
+        let Some((_, key)) = app.viewer_shown.filter(|(_, k)| k.comp == cid.0) else { return };
         let pass = display_pass(app, f.encoding, dc.as_ref());
         draw_through_pass(app, ctx, painter, false, crate::display_gpu::Source::F16(f.clone()), &pass, roi_rect());
+        app.perf_probe.note_viewer_frame(ctx, key);
         note_sample_source(ctx, SampleSource::F16(f), region, Some(pass));
         return;
     }
@@ -544,19 +543,18 @@ pub(crate) fn draw_frame(app: &mut EffectcraftApp, ctx: &egui::Context, painter:
     // A GPU frame (the web viewer): drawn straight from its texture; Show Channel / exposure
     // read it back first (asynchronously in the browser: from the next frame on).
     let gpu = matches!((&app.viewer_shown, &app.viewer_native), (Some(s), Some(n)) if s.0 == Some(n.0) && s.1 == n.1 && n.1.comp == cid.0);
-    let rect = if gpu {
-        let Some(id) = app.viewer_shown.and_then(|s| s.0) else { return };
+    let (rect, key) = if gpu {
+        let Some((Some(id), key)) = app.viewer_shown else { return };
         if plain || app.viewer_pixels().is_none() {
             if !plain {
                 ctx.request_repaint();
             }
             painter.image(id, comp_rect, uv, Color32::WHITE);
-            if let Some((_, key)) = app.viewer_shown {
-                note_sample_source(ctx, SampleSource::Gpu(key), region, None);
-            }
+            app.perf_probe.note_viewer_frame(ctx, key);
+            note_sample_source(ctx, SampleSource::Gpu(key), region, None);
             return;
         }
-        comp_rect
+        (comp_rect, key)
     } else {
         let Some((tex, k, minify)) = app.viewer_tex.clone() else { return };
         if k.comp != cid.0 {
@@ -566,15 +564,17 @@ pub(crate) fn draw_frame(app: &mut EffectcraftApp, ctx: &egui::Context, painter:
         if plain {
             let uv = app.viewer_image.as_ref().map_or(uv, |src| fitted_uv(ctx, src.size, minify));
             painter.image(tex.id(), rect, uv, Color32::WHITE);
+            app.perf_probe.note_viewer_frame(ctx, k);
             if let Some(image) = app.viewer_image.clone() {
                 note_sample_source(ctx, SampleSource::Cpu(image), region, None);
             }
             return;
         }
-        rect
+        (rect, k)
     };
     let Some(src) = app.viewer_image.clone() else { return };
     draw_through_pass(app, ctx, painter, false, crate::display_gpu::Source::Rgba8(src.clone()), &pass, rect);
+    app.perf_probe.note_viewer_frame(ctx, key);
     note_sample_source(ctx, SampleSource::Cpu(src), region, Some(pass));
 }
 

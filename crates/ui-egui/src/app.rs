@@ -13,6 +13,7 @@ mod files;
 mod frame;
 mod gpu;
 mod input;
+pub(crate) mod perf_probe;
 mod playback;
 mod prefetch;
 mod prefs;
@@ -66,6 +67,7 @@ impl EffectcraftApp {
             geometry_epoch: 0,
             ime_tracker: egui::ImeContextTracker::new(),
             ui_pass_seq: 0,
+            perf_probe: Default::default(),
             want_paint: false,
             synthetic_in_flight: false,
             synthetic_in_flight_events: vec![],

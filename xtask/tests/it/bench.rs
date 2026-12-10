@@ -155,3 +155,17 @@ fn repeat_summary_rows_are_compared_by_median() {
     assert!(!output.status.success(), "{}", diagnostic(&output));
     assert!(diagnostic(&output).contains("cpu_s +10.0%"), "{}", diagnostic(&output));
 }
+
+#[test]
+fn comparison_keeps_thread_counts_separate() {
+    let files = ResultsDir::new();
+    let mut two = row("ui-text", true);
+    two["settings"]["threads"] = json!(2);
+    let mut ten = two.clone();
+    ten["settings"]["threads"] = json!(10);
+    let both = format!("{two}\n{ten}\n");
+    assert!(files.compare(&both, &both, true).status.success());
+    let missing = files.compare(&both, &ten.to_string(), true);
+    assert!(!missing.status.success());
+    assert!(diagnostic(&missing).contains("threads=2"), "{}", diagnostic(&missing));
+}
