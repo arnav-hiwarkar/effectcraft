@@ -23,9 +23,6 @@ impl Layers {
     pub const fn new() -> Self {
         Self(Vec::new())
     }
-    pub fn with_capacity(n: usize) -> Self {
-        Self(Vec::with_capacity(n))
-    }
     pub fn len(&self) -> usize {
         self.0.len()
     }
