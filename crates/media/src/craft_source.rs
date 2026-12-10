@@ -1942,7 +1942,7 @@ impl CraftMediaSource {
                 decoded.cr = vec![neutral; decoded.y.len()];
             }
             let decoded = DecodedVideoFrame::try_from(decoded).map_err(|e| MediaError::Decode(e.to_string()))?;
-            let mut frame = to_craft_frame(decoded, self.presentation, Tick::ZERO)?;
+            let mut frame = to_craft_frame(decoded, CodecId::Apv, self.presentation, Tick::ZERO)?;
             // Film's explicit nclx wins for APV YUV, even when the AU says full range.
             // The shared converter preserves both coded and per-AU auxiliary alpha.
             if let Some(color) = self.presentation.container_color {
@@ -2511,7 +2511,7 @@ fn push_decoded(
         let picture_draft = vf.draft;
         let pts = vf.pts.unwrap_or(0);
         let pts_tick = file.pts_to_tick(track_idx, pts);
-        let frame = Arc::new(to_craft_frame(vf, presentation, pts_tick)?);
+        let frame = Arc::new(to_craft_frame(vf, state.decoder.codec(), presentation, pts_tick)?);
         state.emitted_max_pts = Some(state.emitted_max_pts.map_or(pts, |max| max.max(pts)));
         stats::frames(1);
         if picture_draft {
@@ -2570,12 +2570,17 @@ fn wide_rgb_transfer_table(bit_depth: u8, curve: Transfer) -> Result<&'static [f
     Ok(slot.get_or_init(|| table))
 }
 
-fn to_craft_frame(vf: DecodedVideoFrame, presentation: FramePresentation, pts: Tick) -> Result<VideoFrame> {
+fn to_craft_frame(vf: DecodedVideoFrame, codec: CodecId, presentation: FramePresentation, pts: Tick) -> Result<VideoFrame> {
     let FramePresentation { container_color, par: default_par, rotation, aperture } = presentation;
     let (mut width, mut height) = (vf.width(), vf.height());
     let subsampling = vf.subsampling();
     let family = vf.family();
-    let tags = vf.color;
+    let mut tags = vf.color;
+    // DNx RGB carries no range flag. Apply the container range as before craft-video
+    // started defaulting these frames to full range.
+    if codec == CodecId::Dnxhd && family == ColorFamily::Rgb {
+        tags.full_range = false;
+    }
     let par = match vf.sar.filter(|&(n, d)| n > 0 && d > 0) {
         Some((n, d)) if rotation % 2 == 1 => (d, n),
         Some(sar) => sar,
@@ -4133,7 +4138,7 @@ mod tests {
         let frame = DecodedVideoFrame::new(6, 6, ColorFamily::YCbCr, Subsampling::S420, vec![luma, chroma.clone(), chroma], Some(alpha)).unwrap();
         let aperture = Some(isobmff::CleanAperture { width: (3, 1), height: (3, 1), horiz_offset: (3, 2), vert_offset: (3, 2) });
         let presentation = FramePresentation { container_color: None, par: (3, 2), rotation: 0, aperture };
-        let cropped = to_craft_frame(frame, presentation, Tick::ZERO).unwrap();
+        let cropped = to_craft_frame(frame, CodecId::H264, presentation, Tick::ZERO).unwrap();
         assert_eq!((cropped.width, cropped.height, cropped.par), (3, 3, (3, 2)));
         let PixelData::Yuv8 { planes: [y, cb, cr], chroma: Chroma::C420, alpha: Some(a) } = cropped.data else {
             panic!("expected cropped 4:2:0 with alpha");
@@ -4154,7 +4159,7 @@ mod tests {
         // 8×6 picture. The aperture remains in rational form until this picture is available.
         assert_eq!(clean_aperture_region(aperture, (8, 8)).unwrap().y, 2);
         let presentation = FramePresentation { container_color: None, par: (1, 1), rotation: 0, aperture: Some(aperture) };
-        let cropped = to_craft_frame(frame, presentation, Tick::ZERO).unwrap();
+        let cropped = to_craft_frame(frame, CodecId::H264, presentation, Tick::ZERO).unwrap();
         assert_eq!((cropped.width, cropped.height), (4, 4));
         let y = match &cropped.data {
             PixelData::Yuv8 { planes, .. } => &planes[0],
@@ -4177,12 +4182,12 @@ mod tests {
         let container_rotated_par = (3, 4);
         let presentation = FramePresentation { container_color: None, par: container_rotated_par, rotation: 1, aperture: None };
         if let Some(vf_no_sar) = make_vf(None) {
-            let out = to_craft_frame(vf_no_sar, presentation, Tick::ZERO).ok();
+            let out = to_craft_frame(vf_no_sar, CodecId::H264, presentation, Tick::ZERO).ok();
             assert_eq!(out.map(|f| f.par), Some((3, 4)));
         }
         // Decoder-supplied SAR is in coded coordinates and must be inverted once under 90° rotation.
         if let Some(vf_with_sar) = make_vf(Some((4, 3))) {
-            let out = to_craft_frame(vf_with_sar, presentation, Tick::ZERO).ok();
+            let out = to_craft_frame(vf_with_sar, CodecId::H264, presentation, Tick::ZERO).ok();
             assert_eq!(out.map(|f| f.par), Some((3, 4)));
         }
     }
@@ -4403,7 +4408,7 @@ mod tests {
             let packet = &packets[index];
             let mut parallel =
                 decode_track_packet(&mut decoder, false, packet, raw_pts, |_, _| panic!("expected TrackDecoder")).expect("normal parallel packet");
-            let expected = to_craft_frame(parallel.pop().expect("one frame"), presentation, pts).expect("parallel frame");
+            let expected = to_craft_frame(parallel.pop().expect("one frame"), CodecId::ProRes, presentation, pts).expect("parallel frame");
             assert!(parallel.is_empty());
             assert_eq!((actual.width, actual.height, actual.pts, actual.par, actual.color), (64, 48, pts, (4, 3), expected.color));
             let PixelData::Yuv16 { planes, bits, alpha: Some(alpha), .. } = &actual.data else { panic!("expected 12-bit ProRes with alpha") };
@@ -4528,7 +4533,7 @@ mod tests {
             let cr = Plane::packed(1, 1, 8, Samples::U8(vec![128])).expect("chroma");
             let mut frame = DecodedVideoFrame::new(2, 2, ColorFamily::YCbCr, Subsampling::S420, vec![y, cb, cr], None).expect("decoded frame");
             frame.sar = sar;
-            assert_eq!(to_craft_frame(frame, presentation, Tick::ZERO).expect("converted").par, expected);
+            assert_eq!(to_craft_frame(frame, CodecId::ProRes, presentation, Tick::ZERO).expect("converted").par, expected);
         }
     }
 

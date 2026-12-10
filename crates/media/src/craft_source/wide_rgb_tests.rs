@@ -72,7 +72,7 @@ fn wide_rgb_conversions_reuse_exact_tables_across_depth_and_transfer_changes() -
         let decoded = DecodedVideoFrame::new(2, 1, ColorFamily::Rgb, Subsampling::S444, vec![plane(0)?, plane(1)?, plane(2)?], Some(alpha_plane))?;
         let color = ColorInfo { transfer: curve, ..ColorInfo::SRGB_FULL };
         let presentation = FramePresentation { container_color: Some(color), par: (1, 1), rotation: 0, aperture: None };
-        let frame = to_craft_frame(decoded, presentation, Tick::ZERO)?;
+        let frame = to_craft_frame(decoded, CodecId::Ffv1, presentation, Tick::ZERO)?;
         let PixelData::RgbaF32(pixels) = &frame.data else { panic!("expected linear floating-point RGBA") };
         let expected = codes.into_iter().zip(alpha).flat_map(|(rgb, a)| {
             let a = f32::from(a) / 255.0;
@@ -104,7 +104,7 @@ fn full_range_wide_rgb_crops_rotates_and_premultiplies() -> TestResult {
     let color = ColorInfo { transfer: Transfer::Linear, ..ColorInfo::SRGB_FULL };
     let presentation = FramePresentation { container_color: Some(color), par: (1, 1), rotation: 1, aperture: Some(aperture) };
     let pts = Tick::from_units(4, 25);
-    let frame = to_craft_frame(decoded, presentation, pts)?;
+    let frame = to_craft_frame(decoded, CodecId::Ffv1, presentation, pts)?;
     assert_eq!((frame.width, frame.height, frame.par, frame.pts, frame.color), (2, 1, (4, 5), pts, color));
     let PixelData::RgbaF32(pixels) = &frame.data else { panic!("expected linear floating-point RGBA") };
     let half = 512.0 / 1023.0;

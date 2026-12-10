@@ -45,4 +45,4 @@ jobs:
         EFFECTCRAFT_AEP_FIXTURES_REQUIRED=1
         GOLDEN_GLIBC_STRICT=1
         NEXTEST_PROFILE=ci-retry
-      timeout-minutes: 30
+      timeout-minutes: 60

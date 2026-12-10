@@ -35,7 +35,7 @@ fn monochrome_10_bit_preserves_aperture_rotation_alpha_and_layout() -> std::resu
     let aperture = isobmff::CleanAperture { width: (3, 1), height: (3, 1), horiz_offset: (0, 1), vert_offset: (0, 1) };
     let presentation = FramePresentation { container_color: Some(ColorInfo::REC709), par: (1, 1), rotation: 1, aperture: Some(aperture) };
     let pts = Tick::from_units(4, 25);
-    let frame = to_craft_frame(decoded, presentation, pts)?;
+    let frame = to_craft_frame(decoded, CodecId::Apv, presentation, pts)?;
     assert_eq!((frame.width, frame.height, frame.par, frame.pts), (3, 3, (2, 3), pts));
     assert_eq!(frame.color, ColorInfo::REC709);
     let PixelData::Yuv16 { planes: [y, cb, cr], chroma: Chroma::C420, bits: 10, alpha: Some(alpha) } = &frame.data else {
