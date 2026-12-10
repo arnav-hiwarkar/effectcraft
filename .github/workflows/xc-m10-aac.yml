@@ -48,7 +48,7 @@ jobs:
           for i in 1 2; do
             set +e
             EFFECTCRAFT_M10_OUT="$PWD/m10/run$i" cargo test -p effectcraft-export --test it aac_priming -- --nocapture
-            echo "run$i test exit $?" >> m10/linux-versions.txt
+            echo "run$i $?" >> m10/test-exit.txt
             set -e
           done
       - name: Variants + ffmpeg oracle
@@ -80,9 +80,9 @@ jobs:
           swiftc -O .github/xc/m10/avf_decode.swift -o avf_decode
           for run in m10/run*; do
             for v in roll noroll; do
-              ./avf_decode "$run/$v.mp4" "$run/$v" | tee "$run/$v.first-pts.json"
+              ./avf_decode "$run/$v.mp4" "$run/$v" | tee "$run/$v.avf-stats.json"
             done
-            python3 -c 'import json,sys; print(json.dumps({v: json.load(open(f"{sys.argv[1]}/{v}.first-pts.json")) for v in ("roll","noroll")}))' "$run" > "$run/avf-first-pts.json"
+            python3 -c 'import json,sys; print(json.dumps({v: json.load(open(f"{sys.argv[1]}/{v}.avf-stats.json")) for v in ("roll","noroll")}))' "$run" > "$run/avf-stats.json"
           done
       - name: Verdict
         env:
@@ -103,4 +103,5 @@ jobs:
             result
             m10/**/*.json
             m10/linux-versions.txt
+            m10/test-exit.txt
           retention-days: 30

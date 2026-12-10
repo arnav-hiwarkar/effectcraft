@@ -10,7 +10,9 @@ Per run dir it writes:
               (the same 54 bytes craft-media's Mp4Writer writes, ISO/IEC 14496-12 sgpd v1 + sbgp v0)
   noroll.mp4  the export without it: a `roll` sgpd/sbgp renamed to `free` (sizes and offsets kept),
               or the export itself when it has none
-  <variant>.ffmpeg.f32   interleaved stereo float32 at 48 kHz, decoded by ffmpeg
+  <variant>.ffmpeg.f32   interleaved stereo float32 at 48 kHz, decoded by ffmpeg, starting at the
+              audio stream's start time (recorded in expected.json as ffmpeg_start_frames so the
+              analysis puts the oracle on the movie timeline too)
 """
 import json
 import struct
@@ -116,6 +118,12 @@ def ffmpeg_decode(src, dst):
                         "-f", "f32le", "-ac", "2", "-ar", "48000", "-"], stdout=f, check=True)
 
 
+def ffmpeg_start_frames(src):
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=start_time",
+                          "-of", "csv=p=0", str(src)], capture_output=True, text=True, check=True).stdout.strip()
+    return round(float(out) * 48_000) if out and out != "N/A" else 0
+
+
 def main():
     root = Path(sys.argv[1])
     for run in sorted(p for p in root.iterdir() if p.is_dir() and p.name.startswith("run")):
@@ -124,9 +132,11 @@ def main():
         (run / "roll.mp4").write_bytes(with_roll(src))
         (run / "noroll.mp4").write_bytes(without_roll(src))
         exp["export_has_roll"] = bool(roll_boxes(src, audio_trak(src, find(src, 0, len(src), b"moov")[0])[3]))
-        (run / "expected.json").write_text(json.dumps(exp) + "\n")
+        exp["ffmpeg_start_frames"] = {}
         for v in ("roll", "noroll"):
             ffmpeg_decode(run / f"{v}.mp4", run / f"{v}.ffmpeg.f32")
+            exp["ffmpeg_start_frames"][v] = ffmpeg_start_frames(run / f"{v}.mp4")
+        (run / "expected.json").write_text(json.dumps(exp) + "\n")
         print(run.name, "export_has_roll", exp["export_has_roll"])
 
 

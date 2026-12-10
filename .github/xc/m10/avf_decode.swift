@@ -3,10 +3,14 @@
 //
 // Usage: avf_decode <in.mp4> <out-prefix>
 // Writes <out-prefix>.avf-track.f32 (AVAssetReaderTrackOutput) and <out-prefix>.avf-mix.f32
-// (AVAssetReaderAudioMixOutput), and prints one JSON line with each first buffer's time.
+// (AVAssetReaderAudioMixOutput) on the movie timeline: each buffer's samples are placed at its
+// output presentation time (frame index = time x 48 000), so a delayed buffer shows as an offset,
+// not a shifted array. Prints one JSON line per output: first time, buffers, gaps and overlaps
+// between consecutive buffers (in frames), and frames dropped before time 0.
 import AVFoundation
 import Foundation
 
+let rate = 48_000.0
 let args = CommandLine.arguments
 guard args.count == 3 else {
     FileHandle.standardError.write("usage: avf_decode <in.mp4> <out-prefix>\n".data(using: .utf8)!)
@@ -19,28 +23,51 @@ let settings: [String: Any] = [
     AVLinearPCMIsFloatKey: true,
     AVLinearPCMIsBigEndianKey: false,
     AVLinearPCMIsNonInterleaved: false,
-    AVSampleRateKey: 48_000,
+    AVSampleRateKey: rate,
     AVNumberOfChannelsKey: 2,
 ]
 
-func drain(_ output: AVAssetReaderOutput, into path: String) throws -> Double {
+struct Stats: Encodable {
+    var first_time: Double? = nil
+    var buffers = 0
+    var gaps = 0
+    var overlaps = 0
+    var dropped_before_zero = 0
+}
+
+func drain(_ output: AVAssetReaderOutput, into path: String) throws -> Stats {
     let reader = try AVAssetReader(asset: asset)
     reader.add(output)
     guard reader.startReading() else { throw reader.error ?? NSError(domain: "avf", code: 1) }
-    var data = Data()
-    var first = Double.nan
+    var timeline = [Float]()
+    var stats = Stats()
+    var expected: Int? = nil
     while let buffer = output.copyNextSampleBuffer() {
-        if first.isNaN { first = CMSampleBufferGetPresentationTimeStamp(buffer).seconds }
         guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
+        let time = CMSampleBufferGetOutputPresentationTimeStamp(buffer).seconds
+        if stats.first_time == nil { stats.first_time = time }
+        stats.buffers += 1
+        let start = Int((time * rate).rounded())
         let length = CMBlockBufferGetDataLength(block)
-        var chunk = Data(count: length)
+        var chunk = [Float](repeating: 0, count: length / 4)
         let status = chunk.withUnsafeMutableBytes { CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: $0.baseAddress!) }
         guard status == kCMBlockBufferNoErr else { throw NSError(domain: "avf", code: Int(status)) }
-        data.append(chunk)
+        let frames = chunk.count / 2
+        if let e = expected {
+            if start > e { stats.gaps += start - e } else if start < e { stats.overlaps += e - start }
+        }
+        expected = start + frames
+        for f in 0..<frames {
+            let at = start + f
+            if at < 0 { stats.dropped_before_zero += 1; continue }
+            if timeline.count < (at + 1) * 2 { timeline += [Float](repeating: 0, count: (at + 1) * 2 - timeline.count) }
+            timeline[at * 2] = chunk[f * 2]
+            timeline[at * 2 + 1] = chunk[f * 2 + 1]
+        }
     }
     guard reader.status == .completed else { throw reader.error ?? NSError(domain: "avf", code: 2) }
-    try data.write(to: URL(fileURLWithPath: path))
-    return first
+    try timeline.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: path)) }
+    return stats
 }
 
 let tracks = try await asset.loadTracks(withMediaType: .audio)
@@ -48,6 +75,7 @@ guard let track = tracks.first else {
     FileHandle.standardError.write("no audio track\n".data(using: .utf8)!)
     exit(1)
 }
-let trackFirst = try drain(AVAssetReaderTrackOutput(track: track, outputSettings: settings), into: args[2] + ".avf-track.f32")
-let mixFirst = try drain(AVAssetReaderAudioMixOutput(audioTracks: [track], audioSettings: settings), into: args[2] + ".avf-mix.f32")
-print("{\"track_first_pts\":\(trackFirst),\"mix_first_pts\":\(mixFirst)}")
+let trackStats = try drain(AVAssetReaderTrackOutput(track: track, outputSettings: settings), into: args[2] + ".avf-track.f32")
+let mixStats = try drain(AVAssetReaderAudioMixOutput(audioTracks: [track], audioSettings: settings), into: args[2] + ".avf-mix.f32")
+let json = try JSONEncoder().encode(["avf-track": trackStats, "avf-mix": mixStats])
+print(String(data: json, encoding: .utf8)!)
