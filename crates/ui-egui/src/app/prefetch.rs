@@ -80,17 +80,7 @@ impl PlaybackPass<'_> {
     fn frame_after(&self, from: i64, k: i64) -> Option<i64> {
         match self.plan {
             Some(p) => p.frame_after(from, k),
-            None => {
-                let FrameWindow { first: wa, last: wb } = self.window;
-                let f = from + k;
-                if f <= wb {
-                    Some(f)
-                } else if self.looping {
-                    Some(wa + (f - wa).rem_euclid((wb - wa + 1).max(1)))
-                } else {
-                    None
-                }
-            }
+            None => effectcraft_engine::preview::advance_frame(self.window.first, self.window.last, 1, self.looping, from, k),
         }
     }
 }
@@ -229,14 +219,8 @@ impl EffectcraftApp {
     /// frames with different layers at once (on the GPU, an atlas each: #1812).
     fn prefetch_playback(&self, pass: &PlaybackPass<'_>, fit_ahead: i64) {
         let PlaybackPass { cid, scale, plan, cur, ahead, series, mut queued, video, .. } = *pass;
-        let FrameWindow { first: wa, last: wb } = pass.window;
-        let frame = |k: i64| match plan {
-            Some(p) => p.frame_after(cur, k),
-            None => {
-                let f = cur + k;
-                Some(if f > wb { wa + (f - wb - 1).rem_euclid((wb - wa + 1).max(1)) } else { f })
-            }
-        };
+        // Without a plan the pass loops (`advance_playback`), so this always wraps.
+        let frame = |k: i64| pass.frame_after(cur, k);
         let cached = self.frames.cached_frames(&series);
         let uncached = |f: i64| cached.binary_search(&f).is_err();
         let first = match plan.filter(|_| self.playback.playing) {
