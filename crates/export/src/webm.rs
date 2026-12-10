@@ -34,9 +34,9 @@ pub(crate) const SEGMENT: u32 = 0x1853_8067;
 pub(crate) const INFO: u32 = 0x1549_A966;
 pub(crate) const TRACKS: u32 = 0x1654_AE6B;
 pub(crate) const TRACK_ENTRY: u32 = 0xAE;
-pub(crate) const CLUSTER: u32 = 0x1F43_B675;
+const CLUSTER: u32 = 0x1F43_B675;
 
-pub(crate) fn id_bytes(id: u32) -> Vec<u8> {
+fn id_bytes(id: u32) -> Vec<u8> {
     let b = id.to_be_bytes();
     let skip = b.iter().position(|x| *x != 0).unwrap_or(3);
     b[skip..].to_vec()
@@ -56,28 +56,28 @@ fn vint(n: u64) -> Vec<u8> {
     v
 }
 
-pub(crate) fn el(out: &mut Vec<u8>, id: u32, data: &[u8]) {
+fn el(out: &mut Vec<u8>, id: u32, data: &[u8]) {
     out.extend(id_bytes(id));
     out.extend(vint(data.len() as u64));
     out.extend_from_slice(data);
 }
 
-pub(crate) fn el_uint(out: &mut Vec<u8>, id: u32, v: u64) {
+fn el_uint(out: &mut Vec<u8>, id: u32, v: u64) {
     let b = v.to_be_bytes();
     let skip = b.iter().position(|x| *x != 0).unwrap_or(7);
     el(out, id, &b[skip..]);
 }
 
-pub(crate) fn el_float(out: &mut Vec<u8>, id: u32, v: f64) {
+fn el_float(out: &mut Vec<u8>, id: u32, v: f64) {
     el(out, id, &v.to_be_bytes());
 }
 
-pub(crate) fn el_str(out: &mut Vec<u8>, id: u32, s: &str) {
+fn el_str(out: &mut Vec<u8>, id: u32, s: &str) {
     el(out, id, s.as_bytes());
 }
 
 /// A block payload: track number, timestamp relative to the cluster, flags, frame.
-pub(crate) fn block(track: u64, rel: i16, flags: u8, data: &[u8]) -> Vec<u8> {
+fn block(track: u64, rel: i16, flags: u8, data: &[u8]) -> Vec<u8> {
     let mut b = vint(track);
     b.extend_from_slice(&rel.to_be_bytes());
     b.push(flags);
@@ -85,18 +85,18 @@ pub(crate) fn block(track: u64, rel: i16, flags: u8, data: &[u8]) -> Vec<u8> {
     b
 }
 
-struct Frame {
-    ms: i64,
-    track: u64,
-    /// A key frame (VP9) or any audio packet.
-    key: bool,
-    /// Timestamp of the previous video frame (ReferenceBlock of inter frames).
-    prev_ms: Option<i64>,
-    data: Vec<u8>,
-    alpha: Option<Vec<u8>>,
+pub(crate) struct Frame {
+    pub(crate) ms: i64,
+    pub(crate) track: u64,
+    /// A video key frame or any audio packet.
+    pub(crate) key: bool,
+    /// Timestamp of the previous video frame (ReferenceBlock of VP9 alpha inter frames).
+    pub(crate) prev_ms: Option<i64>,
+    pub(crate) data: Vec<u8>,
+    pub(crate) alpha: Option<Vec<u8>>,
 }
 
-fn cluster(frames: &mut [Frame]) -> Vec<u8> {
+pub(crate) fn write_cluster(file: &mut impl Write, frames: &mut [Frame], seg_len: &mut u64) -> Result<()> {
     frames.sort_by_key(|f| (f.ms, f.track));
     let base = frames.first().map_or(0, |f| f.ms);
     let mut body = vec![];
@@ -125,7 +125,9 @@ fn cluster(frames: &mut [Frame]) -> Vec<u8> {
     }
     let mut out = vec![];
     el(&mut out, CLUSTER, &body);
-    out
+    file.write_all(&out).map_err(io)?;
+    *seg_len += out.len() as u64;
+    Ok(())
 }
 
 /// The Opus encoder of a WebM output: the module's channel count, bitrate and application.
@@ -341,12 +343,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         job.add_time(Stage::Encode, t);
         let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
         job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
-        job.timed(Stage::Write, || -> Result<()> {
-            let c = cluster(&mut frames);
-            file.write_all(&c).map_err(io)?;
-            seg_len += c.len() as u64;
-            Ok(())
-        })?;
+        job.timed(Stage::Write, || write_cluster(&mut file, &mut frames, &mut seg_len))?;
         st.advance(end - i)?;
         i = end;
     }
@@ -354,12 +351,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         let mut frames = vec![];
         job.timed_if(with_audio, Stage::Audio, || audio_until(span_end, &mut frames, true))?;
         if !frames.is_empty() {
-            job.timed(Stage::Write, || -> Result<()> {
-                let c = cluster(&mut frames);
-                file.write_all(&c).map_err(io)?;
-                seg_len += c.len() as u64;
-                Ok(())
-            })?;
+            job.timed(Stage::Write, || write_cluster(&mut file, &mut frames, &mut seg_len))?;
         }
     }
     let bytes = finish_segment(job, file, size_pos, seg_len)?;
@@ -473,6 +465,84 @@ mod tests {
         assert_eq!(vint(127), vec![0x40, 0x7F]);
         assert_eq!(id_bytes(0xA3), vec![0xA3]);
         assert_eq!(id_bytes(EBML), vec![0x1A, 0x45, 0xDF, 0xA3]);
+    }
+
+    // Golden bytes from the pinned VP9 and AV1 muxers for original, synthetic packet payloads.
+    // Compare the header before its Segment size is patched, and the entire first Cluster.
+    #[test]
+    fn webm_mux_bytes_match_before_cluster_writer_was_shared() {
+        let prefix = [
+            0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0xf7, 0x81, 0x01, 0x42, 0xf2, 0x81, 0x04, 0x42, 0xf3, 0x81, 0x08, 0x42, 0x82, 0x84,
+            0x77, 0x65, 0x62, 0x6d, 0x42, 0x87, 0x81, 0x04, 0x42, 0x85, 0x81, 0x02, 0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0x15, 0x49, 0xa9, 0x66, 0xae, 0x2a, 0xd7, 0xb1, 0x83, 0x0f, 0x42, 0x40, 0x44, 0x89, 0x88, 0x40, 0x50, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4d,
+            0x80, 0x8b, 0x45, 0x66, 0x66, 0x65, 0x63, 0x74, 0x43, 0x72, 0x61, 0x66, 0x74, 0x57, 0x41, 0x8b, 0x45, 0x66, 0x66, 0x65, 0x63, 0x74, 0x43, 0x72,
+            0x61, 0x66, 0x74,
+        ];
+        let av1c = [0x81, 0x00, 0x0c, 0x00];
+        let cases: [(&str, bool, Option<&[u8]>, &[u8]); 3] = [
+            (
+                "V_VP9",
+                false,
+                None,
+                &[
+                    0x16, 0x54, 0xae, 0x6b, 0xa6, 0xae, 0xa4, 0xd7, 0x81, 0x01, 0x73, 0xc5, 0x81, 0x01, 0x83, 0x81, 0x01, 0x9c, 0x81, 0x00, 0x86, 0x85, 0x56,
+                    0x5f, 0x56, 0x50, 0x39, 0x23, 0xe3, 0x83, 0x84, 0x01, 0xfd, 0x22, 0x8a, 0xe0, 0x86, 0xb0, 0x81, 0x20, 0xba, 0x81, 0x10, 0x1f, 0x43, 0xb6,
+                    0x75, 0x92, 0xe7, 0x81, 0x00, 0xa3, 0x86, 0x81, 0x00, 0x00, 0x80, 0x12, 0x34, 0xa3, 0x85, 0x81, 0x00, 0x21, 0x00, 0x56,
+                ],
+            ),
+            (
+                "V_VP9",
+                true,
+                None,
+                &[
+                    0x16, 0x54, 0xae, 0x6b, 0xae, 0xae, 0xac, 0xd7, 0x81, 0x01, 0x73, 0xc5, 0x81, 0x01, 0x83, 0x81, 0x01, 0x9c, 0x81, 0x00, 0x86, 0x85, 0x56,
+                    0x5f, 0x56, 0x50, 0x39, 0x23, 0xe3, 0x83, 0x84, 0x01, 0xfd, 0x22, 0x8a, 0x55, 0xee, 0x81, 0x01, 0xe0, 0x8a, 0xb0, 0x81, 0x20, 0xba, 0x81,
+                    0x10, 0x53, 0xc0, 0x81, 0x01, 0x1f, 0x43, 0xb6, 0x75, 0xb0, 0xe7, 0x81, 0x00, 0xa0, 0x93, 0xa1, 0x86, 0x81, 0x00, 0x00, 0x00, 0x12, 0x34,
+                    0x75, 0xa1, 0x88, 0xa6, 0x86, 0xee, 0x81, 0x01, 0xa5, 0x81, 0xcd, 0xa0, 0x96, 0xa1, 0x85, 0x81, 0x00, 0x21, 0x00, 0x56, 0xfb, 0x82, 0xff,
+                    0xdf, 0x75, 0xa1, 0x88, 0xa6, 0x86, 0xee, 0x81, 0x01, 0xa5, 0x81, 0xef,
+                ],
+            ),
+            (
+                "V_AV1",
+                false,
+                Some(&av1c),
+                &[
+                    0x16, 0x54, 0xae, 0x6b, 0xf6, 0xae, 0xab, 0xd7, 0x81, 0x01, 0x73, 0xc5, 0x81, 0x01, 0x83, 0x81, 0x01, 0x9c, 0x81, 0x00, 0x86, 0x85, 0x56,
+                    0x5f, 0x41, 0x56, 0x31, 0x63, 0xa2, 0x84, 0x81, 0x00, 0x0c, 0x00, 0x23, 0xe3, 0x83, 0x84, 0x01, 0xfd, 0x22, 0x8a, 0xe0, 0x86, 0xb0, 0x81,
+                    0x20, 0xba, 0x81, 0x10, 0xae, 0xc7, 0xd7, 0x81, 0x02, 0x73, 0xc5, 0x81, 0x02, 0x83, 0x81, 0x02, 0x9c, 0x81, 0x00, 0x86, 0x86, 0x41, 0x5f,
+                    0x4f, 0x50, 0x55, 0x53, 0x63, 0xa2, 0x93, 0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64, 0x01, 0x02, 0x78, 0x00, 0x80, 0xbb, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x56, 0xaa, 0x83, 0x26, 0x25, 0xa0, 0x56, 0xbb, 0x84, 0x04, 0xc4, 0xb4, 0x00, 0xe1, 0x8d, 0xb5, 0x88, 0x40, 0xe7, 0x70,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x9f, 0x81, 0x02, 0x1f, 0x43, 0xb6, 0x75, 0xb1, 0xe7, 0x81, 0x00, 0xa3, 0x86, 0x81, 0x00, 0x00, 0x80, 0x12,
+                    0x34, 0xa3, 0x86, 0x82, 0x00, 0x00, 0x80, 0xf8, 0xaa, 0xa3, 0x86, 0x82, 0x00, 0x14, 0x80, 0xf8, 0xbb, 0xa3, 0x85, 0x81, 0x00, 0x21, 0x00,
+                    0x56, 0xa3, 0x85, 0x81, 0x00, 0x21, 0x00, 0x78, 0xa3, 0x86, 0x82, 0x00, 0x28, 0x80, 0xf8, 0xcc,
+                ],
+            ),
+        ];
+        let rate = FrameRate::new(30_000, 1_001);
+        let second_ms = frame_ms(rate, 1);
+        for (codec, alpha, private, expected) in cases {
+            let with_opus = private.is_some();
+            let audio = OpusTrack { enc: with_opus.then(|| opus::Encoder::new(2, 96_000).unwrap()), channels: 2, cursor: 0, pcm: vec![], packets: 0 };
+            let track = video_track(codec, private, rate, 32, 16, alpha);
+            let (mut bytes, _, seg_start) = webm_head(frame_ms(rate, 2) as f64, &track, &audio);
+            let mut seg_len = bytes.len() as u64 - seg_start;
+
+            let mut frames =
+                vec![Frame { ms: second_ms, track: 1, key: false, prev_ms: alpha.then_some(0), data: vec![0x56], alpha: alpha.then(|| vec![0xef]) }];
+            let opus_packet = |ms, tail| Frame { ms, track: 2, key: true, prev_ms: None, data: vec![0xf8, tail], alpha: None };
+            if with_opus {
+                frames.push(opus_packet(0, 0xaa));
+            }
+            frames.push(Frame { ms: 0, track: 1, key: true, prev_ms: None, data: vec![0x12, 0x34], alpha: alpha.then(|| vec![0xcd]) });
+            if with_opus {
+                frames.push(opus_packet(40, 0xcc));
+                frames.push(Frame { ms: second_ms, track: 1, key: false, prev_ms: None, data: vec![0x78], alpha: None });
+                frames.push(opus_packet(20, 0xbb));
+            }
+            write_cluster(&mut bytes, &mut frames, &mut seg_len).unwrap();
+            assert_eq!(bytes, [prefix.as_slice(), expected].concat(), "{codec}, alpha={alpha}");
+            assert_eq!(seg_len, bytes.len() as u64 - seg_start, "{codec} Segment size");
+        }
     }
 
     /// The 4 GiB edge of WAV and AIFF exports, from the header alone (no 4 GiB of samples). A
