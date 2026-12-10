@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const HELP: &str = "usage: cargo xtask bench [options]
 
@@ -22,7 +23,8 @@ Run it under `nice -n 10` on a busy machine; the table notes the load average of
   --bin PATH            use this effectcraft-cli binary. Without it, effectcraft-cli is built once
                         with `cargo build --release` into target/bench (its own target dir:
                         the first build compiles everything, later ones are incremental)
-  --scenario a,b        only these scenarios: demo, layers, precomps, footage (default: all)
+  --scenario a,b        only these scenarios: demo, layers, precomps, footage, ui-text
+                        (default: demo, layers, precomps, footage)
   --project F --comp C  benchmark this project's comp (name or id) instead of the scenarios
   --start S             first frame time in seconds for --project (default 0)
   --frames N            frames per Full / Half render (default 60; --quick: 8)
@@ -33,6 +35,11 @@ Run it under `nice -n 10` on a busy machine; the table notes the load average of
                         followed by one `kind: summary` row per key whose metrics are the
                         medians (`summary` holds median, p90, min and max; p90 is the nearest
                         rank, so it equals max for N < 10). Not allowed with --with
+  --threads N           set RAYON_NUM_THREADS for each measured CLI process
+  --pin                 hash each output (requires --threads N or --pin-matrix).
+                        With --repeat N, also require identical ordered pins across repeats
+  --pin-matrix          run both 2 and 10 Rayon threads and require identical ordered pins
+                        across thread counts and repeats (implies --pin)
   --compare OLD.jsonl   print the % change of this run against the latest matching runs in OLD.
                         The latest row per key is compared, so a side is a median only when its
                         summary is the latest row; each side is labelled `median of N` or `1 run`
@@ -47,7 +54,8 @@ Scenarios: demo (the built-in demo comp), layers (1080p, 100 solid/text/shape la
 Blur, Glow, Levels, Curves, Drop Shadow and keyframes), precomps (static and animated precomps
 nested three deep, each used several times), footage (a generated PNG sequence and H.264 clip on
 several layers at 1080p, plus a 4K still). Each renders Full, Half and one frame (`frame`); `open`
-is the cost of loading the project alone.";
+is the cost of loading the project alone. The opt-in ui-text scenario renders original
+interface-style graphics and animated text using bundled Inter.";
 
 // ---------------------------------------------------------------------------------------- options
 
@@ -66,6 +74,9 @@ struct Opts {
     with: Option<PathBuf>,
     fail_over: Option<f64>,
     repeat: u32,
+    threads: Option<usize>,
+    pin: bool,
+    pin_matrix: bool,
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
@@ -84,6 +95,12 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--format" => o.format = val("--format")?,
             "--regen" => o.regen = true,
             "--repeat" => o.repeat = val("--repeat")?.parse().ok().filter(|n| *n >= 1).ok_or("--repeat: a number of at least 1 expected")?,
+            "--threads" => o.threads = Some(val("--threads")?.parse().ok().filter(|n| *n > 0).ok_or("--threads: a positive integer expected")?),
+            "--pin" => o.pin = true,
+            "--pin-matrix" => {
+                o.pin_matrix = true;
+                o.pin = true;
+            }
             "--compare" => o.compare = Some(PathBuf::from(val("--compare")?)),
             "--with" => o.with = Some(PathBuf::from(val("--with")?)),
             "--fail-over" => {
@@ -100,6 +117,15 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
     }
     if o.with.is_some() && args.iter().any(|a| a == "--repeat") {
         return Err("--repeat has no effect with --with (nothing is rendered)".into());
+    }
+    if o.with.is_some() && (o.pin || o.threads.is_some()) {
+        return Err("--threads, --pin, and --pin-matrix require rendering".into());
+    }
+    if o.pin_matrix && o.threads.is_some() {
+        return Err("--pin-matrix selects 2 and 10 threads automatically".into());
+    }
+    if o.pin && !o.pin_matrix && o.threads.is_none() {
+        return Err("--pin requires --threads N or --pin-matrix".into());
     }
     if o.fail_over.is_some() && o.compare.is_none() {
         return Err("--fail-over needs --compare OLD.jsonl".into());
@@ -147,19 +173,25 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let ctx = RunContext::new(root, &bin, &o);
     let results_path = dir.join("results.jsonl");
     let mut rows = Vec::new();
+    let mut thread_counts = if o.pin_matrix { vec![Some(2), Some(10)] } else { vec![o.threads] };
     for i in 1..=o.repeat {
-        for sc in &scenarios {
-            for kind in RUNS {
-                if o.repeat > 1 {
-                    eprintln!("bench: {} {kind} ({i}/{})", sc.name, o.repeat);
-                } else {
-                    eprintln!("bench: {} {kind}", sc.name);
+        for &threads in &thread_counts {
+            for sc in &scenarios {
+                for kind in RUNS {
+                    let count = threads.map_or_else(String::new, |n| format!(" threads={n}"));
+                    if o.repeat > 1 {
+                        eprintln!("bench: {} {kind}{count} ({i}/{})", sc.name, o.repeat);
+                    } else {
+                        eprintln!("bench: {} {kind}{count}", sc.name);
+                    }
+                    let measurement = Measurement { kind, frames, format: &o.format, threads, pin: o.pin };
+                    let row = measure(&bin, &dir, sc, &measurement, timer, &ctx)?;
+                    append_line(&results_path, &row)?;
+                    rows.push(row);
                 }
-                let row = measure(&bin, &dir, sc, &Measurement { kind, frames, format: &o.format }, timer, &ctx)?;
-                append_line(&results_path, &row)?;
-                rows.push(row);
             }
         }
+        thread_counts.reverse();
     }
     print!("{}", table(&rows, timer));
     let summaries = if o.repeat > 1 { summarize(&rows) } else { vec![] };
@@ -168,14 +200,21 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     }
     print!("{}", summary_table(&summaries));
     println!("appended {} runs and {} summary rows to {}", rows.len(), summaries.len(), results_path.display());
+    let pins = if o.pin { check_pins(&rows) } else { Ok(()) };
     if let Some(old) = &o.compare {
         // Summaries come after their runs, so the latest row per key is the median when present.
         rows.extend(summaries);
-        let (old, new) = (latest_per_key(&read_jsonl(old)?), latest_per_key(&rows));
-        print!("{}", compare_table(&old, &new));
-        return check_regressions(&old, &new, o.fail_over);
+        let comparison = read_jsonl(old).and_then(|old| {
+            let (old, new) = (latest_per_key(&old), latest_per_key(&rows));
+            print!("{}", compare_table(&old, &new));
+            check_regressions(&old, &new, o.fail_over)
+        });
+        if let (Err(pins), Err(comparison)) = (&pins, &comparison) {
+            return Err(format!("{pins}\n{comparison}"));
+        }
+        return pins.and(comparison);
     }
-    Ok(())
+    pins
 }
 
 /// `cargo build -p effectcraft-cli --release` into `target/bench`.
@@ -319,6 +358,21 @@ fn layers_cmds() -> Cmds {
     c.push(effect("ec.color.curves"));
     c.push(set("effects/#1/rgb", json!("0,0.03 0.5,0.52 1,0.97")));
     c
+}
+
+/// Original synthetic screen content, with no external media or system-font fallback.
+fn ui_text_cmds() -> Cmds {
+    vec![
+        comp("UI Text", 640, 360, 3.0),
+        ("layer.newSolid", json!({"name": "Canvas", "color": "#171c29"})),
+        ("layer.newShape", json!({"kind": "rect", "position": [320, 180], "size": [544, 256], "fill": "#2b3347", "stroke": "#6b7895", "strokeWidth": 2})),
+        ("layer.newText", json!({"text": "Render queue", "font": "Inter", "size": 40, "position": [76, 114], "fill": "#f4f6ff"})),
+        ("layer.newText", json!({"text": "Frames ready for export", "font": "Inter", "size": 24, "position": [76, 170], "fill": "#bdc9e0"})),
+        ("layer.newShape", json!({"kind": "rect", "position": [168, 230], "size": [184, 42], "fill": "#3f5eb5"})),
+        ("layer.newText", json!({"text": "Export", "font": "Inter", "size": 24, "position": [87, 238], "fill": "#ffffff"})),
+        key("transform/position", 0.0, json!([87, 238, 0])),
+        key("transform/position", 0.5, json!([147, 238, 0])),
+    ]
 }
 
 /// `precomps`: static and animated 960x540 tiles, a 1080p `Mid` using them, and `Main` using
@@ -471,6 +525,10 @@ fn generate(bin: &Path, dir: &Path, name: &str, regen: bool) -> Result<Scenario,
             build_project(bin, &precomps_cmds(), &projects.join("precomps.ecproj"))?;
             Ok(project("precomps.ecproj", "Main"))
         }
+        "ui-text" => {
+            build_project(bin, &ui_text_cmds(), &projects.join("ui-text.ecproj"))?;
+            Ok(project("ui-text.ecproj", "UI Text"))
+        }
         "footage" => {
             let media = projects.join("media");
             let (seq_dir, clip, still) = (media.join("seq"), media.join("clip.mp4"), media.join("still4k.png"));
@@ -491,7 +549,7 @@ fn generate(bin: &Path, dir: &Path, name: &str, regen: bool) -> Result<Scenario,
             build_project(bin, &footage_cmds(&seq_first, &clip, &still), &projects.join("footage.ecproj"))?;
             Ok(project("footage.ecproj", "Footage"))
         }
-        other => Err(format!("unknown scenario `{other}` (demo, layers, precomps, footage)")),
+        other => Err(format!("unknown scenario `{other}` (demo, layers, precomps, footage, ui-text)")),
     }
 }
 
@@ -683,14 +741,16 @@ struct Measurement<'a> {
     kind: &'a str,
     frames: u32,
     format: &'a str,
+    threads: Option<usize>,
+    pin: bool,
 }
 
 fn measure(bin: &Path, dir: &Path, sc: &Scenario, measurement: &Measurement<'_>, timer: TimeTool, ctx: &RunContext) -> Result<Value, String> {
-    let Measurement { kind, frames, format } = *measurement;
-    let out_dir = dir.join("out").join(format!("{}-{kind}", sc.name.replace(['/', '\\', ' '], "_")));
-    let _ = std::fs::remove_dir_all(&out_dir);
-    std::fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
-    // Half a frame before the next one: the end is inclusive, and this is robust to rounding.
+    let Measurement { kind, frames, format, threads, pin } = *measurement;
+    let scratch = tempfile::Builder::new().prefix("render-").tempdir_in(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let out_dir = scratch.path().join("out");
+    std::fs::create_dir(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+    // End halfway before the next frame so tick rounding cannot include it.
     let end = sc.start + (f64::from(frames) - 0.5) / sc.fps;
     let mid = sc.start + f64::from(frames / 2) / sc.fps;
     let mut args: Vec<String> = sc.source.clone();
@@ -714,13 +774,13 @@ fn measure(bin: &Path, dir: &Path, sc: &Scenario, measurement: &Measurement<'_>,
             };
             args.extend(["render", "--comp", &sc.comp, "--format", format, "--resolution", res].map(String::from));
             args.extend(["--start".into(), format!("{:.6}", sc.start), "--end".into(), format!("{end:.6}")]);
-            args.extend(["--out".into(), out_dir.join(format!("f.{ext}")).to_string_lossy().into_owned()]);
+            let filename = if pin { "f.[fileExtension]".into() } else { format!("f.{ext}") };
+            args.extend(["--out".into(), out_dir.join(filename).to_string_lossy().into_owned()]);
             (res, frames)
         }
     };
     let load = loadavg();
-    let time_file = dir.join("time.txt");
-    let _ = std::fs::remove_file(&time_file);
+    let time_file = scratch.path().join("time.txt");
     let mut cmd = match timer {
         TimeTool::Bsd | TimeTool::Gnu => {
             let mut c = Command::new("/usr/bin/time");
@@ -729,6 +789,9 @@ fn measure(bin: &Path, dir: &Path, sc: &Scenario, measurement: &Measurement<'_>,
         }
         TimeTool::None => Command::new(bin),
     };
+    if let Some(threads) = threads {
+        cmd.env("RAYON_NUM_THREADS", threads.to_string());
+    }
     cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     let t0 = Instant::now();
     let out = cmd.output().map_err(|e| format!("{cmd:?}: {e}"))?;
@@ -740,18 +803,30 @@ fn measure(bin: &Path, dir: &Path, sc: &Scenario, measurement: &Measurement<'_>,
         TimeTool::None => None,
     };
     let m = parsed.unwrap_or(Metrics { wall_s: wall, ..Default::default() });
-    // Count what a sequence render wrote: the frames actually rendered.
-    let written = std::fs::read_dir(&out_dir).map(|d| d.flatten().count()).unwrap_or(0);
-    let frames_done = if kind == "full" || kind == "half" { if matches!(format, "png" | "jpeg" | "tiff" | "exr") { written as u32 } else { n } } else { n };
-    let _ = std::fs::remove_dir_all(&out_dir);
-    let error = (!out.status.success()).then(|| {
+    let mut error = (!out.status.success()).then(|| {
         let err = String::from_utf8_lossy(&out.stderr);
         err.lines().rev().find(|l| !l.trim().is_empty() && !l.contains("Command exited")).unwrap_or("failed").trim().to_string()
     });
+    let pins = if pin && error.is_none() {
+        match output_pins(&out_dir, kind, n) {
+            Ok(pins) => pins,
+            Err(e) => {
+                error = Some(e);
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let frames_done = if (kind == "full" || kind == "half") && matches!(format, "png" | "jpeg" | "tiff" | "exr") {
+        std::fs::read_dir(&out_dir).map(|d| d.flatten().count() as u32).unwrap_or(0)
+    } else {
+        n
+    };
     if let Some(e) = &error {
         eprintln!("bench: {} {kind} failed: {e}", sc.name);
     }
-    Ok(json!({
+    let mut row = json!({
         "run_id": ctx.run_id,
         "date": iso_now(),
         "git": ctx.git,
@@ -775,7 +850,87 @@ fn measure(bin: &Path, dir: &Path, sc: &Scenario, measurement: &Measurement<'_>,
             "peak_footprint_bytes": m.peak_footprint,
             "instructions": m.instructions,
         },
-    }))
+    });
+    if let Some(threads) = threads {
+        row["settings"]["threads"] = json!(threads);
+    }
+    if pin {
+        row["output_pins"] = json!(pins);
+    }
+    Ok(row)
+}
+
+/// Numbered outputs can cross a padding boundary, so sort on the frame index.
+fn output_pins(dir: &Path, kind: &str, frames: u32) -> Result<Vec<String>, String> {
+    match kind {
+        "open" => return Ok(vec![]),
+        "frame" => return hash_output(&dir.join("frame.png")).map(|pin| vec![pin]),
+        _ => {}
+    }
+
+    let files = std::fs::read_dir(dir)
+        .and_then(|entries| entries.map(|entry| entry.map(|entry| entry.path())).collect::<std::io::Result<Vec<_>>>())
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let ext = files.first().and_then(|p| p.extension()).ok_or("render wrote no output file")?;
+    if matches!(ext.to_str(), Some("png" | "jpg" | "tif" | "exr" | "tga")) {
+        if files.len() != frames as usize {
+            return Err(format!("expected {frames} output frames, found {}", files.len()));
+        }
+        let mut indexed = Vec::with_capacity(files.len());
+        for path in &files {
+            let index = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.strip_prefix("f_"))
+                .and_then(|index| index.parse::<i64>().ok())
+                .filter(|_| path.extension() == Some(ext))
+                .ok_or_else(|| format!("unexpected sequence output {}", path.display()))?;
+            indexed.push((index, path));
+        }
+        indexed.sort_unstable_by_key(|(index, _)| *index);
+        if indexed.windows(2).any(|pair| pair[0].0.checked_add(1) != Some(pair[1].0)) {
+            return Err("output frame numbers are not consecutive".into());
+        }
+        indexed.into_iter().map(|(_, path)| hash_output(path)).collect()
+    } else if files.len() == 1 && files[0].file_stem().is_some_and(|stem| stem == "f") {
+        hash_output(&files[0]).map(|pin| vec![pin])
+    } else {
+        Err(format!("expected one output file, found {}", files.len()))
+    }
+}
+
+fn hash_output(path: &Path) -> Result<String, String> {
+    let error = |e: std::io::Error| format!("{}: {e}", path.display());
+    if !path.symlink_metadata().map_err(error)?.is_file() {
+        return Err(format!("{}: expected a regular output file", path.display()));
+    }
+    let mut file = std::fs::File::open(path).map_err(error)?;
+    let mut hasher = Sha256::new();
+    if std::io::copy(&mut file, &mut hasher).map_err(error)? == 0 {
+        return Err(format!("{}: empty output file", path.display()));
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn check_pins(rows: &[Value]) -> Result<(), String> {
+    let mut first = BTreeMap::new();
+    let mut errors = Vec::new();
+    for row in rows {
+        let key = render_key(row);
+        let threads = &row["settings"]["threads"];
+        if row["ok"] != true {
+            errors.push(format!("{key} threads={threads}: {}", row["error"].as_str().unwrap_or("failed")));
+            continue;
+        }
+        let pins = &row["output_pins"];
+        let (expected_threads, expected_pins) = *first.entry(key.clone()).or_insert((threads, pins));
+        if expected_pins != pins {
+            let position = expected_pins.as_array().zip(pins.as_array()).map(|(a, b)| a.iter().zip(b).take_while(|(x, y)| x == y).count() + 1);
+            let detail = position.map_or_else(String::new, |n| format!(" at output {n}"));
+            errors.push(format!("{key}: pins differ{detail} (threads={expected_threads} vs threads={threads})"));
+        }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(format!("output pin check failed:\n  {}", errors.join("\n  "))) }
 }
 
 fn append_line(path: &Path, v: &Value) -> Result<(), String> {
@@ -812,6 +967,9 @@ fn validate_row(row: &Value) -> Result<(), String> {
     }
     if row["settings"]["frames"].as_u64().is_none() {
         return Err("`settings.frames` must be a nonnegative integer".into());
+    }
+    if !row["settings"]["threads"].is_null() && row["settings"]["threads"].as_u64().is_none_or(|threads| threads == 0) {
+        return Err("`settings.threads` must be a positive integer or null".into());
     }
     if row["ok"].as_bool().is_none() {
         return Err("`ok` must be a boolean".into());
@@ -865,9 +1023,10 @@ fn table(rows: &[Value], timer: TimeTool) -> String {
         let frames = r["frames_rendered"].as_u64().unwrap_or(0);
         let per = m["wall_s"].as_f64().filter(|_| frames > 0).map(|w| format!("{:.0}", w * 1000.0 / frames as f64)).unwrap_or_else(|| "-".into());
         let ginstr = m["instructions"].as_f64().map(|i| format!("{:.1}", i / 1e9)).unwrap_or_else(|| "-".into());
+        let threads = thread_suffix(r);
         let status = if r["ok"] == true { String::new() } else { format!("  FAILED: {}", r["error"].as_str().unwrap_or("")) };
         s.push_str(&format!(
-            "{:<22} {:<6} {:>6} {:>8} {:>9} {:>8} {:>9} {:>9} {:>8} {:>6}{status}\n",
+            "{:<22} {:<6} {:>6} {:>8} {:>9} {:>8} {:>9} {:>9} {:>8} {:>6}{threads}{status}\n",
             clip(r["scenario"].as_str().unwrap_or(""), 22),
             r["run"].as_str().unwrap_or(""),
             frames,
@@ -944,10 +1103,11 @@ fn summary_table(summaries: &[Value]) -> String {
     s.push_str(&format!("{:<22} {:<6} {:<6} {:>8} {:>8} {:>9} {:>9} {:>8}\n", "scenario", "run", "stat", "wall s", "cpu s", "peak MB", "maxRSS MB", "Ginstr"));
     for r in summaries {
         let st = &r["summary"]["stats"];
+        let threads = thread_suffix(r);
         for stat in STATS {
             let ginstr = st["instructions"][stat].as_f64().map(|i| format!("{:.1}", i / 1e9)).unwrap_or_else(|| "-".into());
             s.push_str(&format!(
-                "{:<22} {:<6} {:<6} {:>8} {:>8} {:>9} {:>9} {:>8}\n",
+                "{:<22} {:<6} {:<6} {:>8} {:>8} {:>9} {:>9} {:>8}{threads}\n",
                 clip(r["scenario"].as_str().unwrap_or(""), 22),
                 r["run"].as_str().unwrap_or(""),
                 stat,
@@ -969,8 +1129,8 @@ fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { s.chars().take(n.saturating_sub(1)).chain(['…']).collect() }
 }
 
-/// What a result is compared by: scenario, run, resolution, frames and format.
-fn key_of(v: &Value) -> String {
+/// The rendered workload shared across Rayon thread counts.
+fn render_key(v: &Value) -> String {
     let s = &v["settings"];
     format!(
         "{} {} {} {} {}",
@@ -980,6 +1140,15 @@ fn key_of(v: &Value) -> String {
         s["frames"],
         s["format"].as_str().unwrap_or("")
     )
+}
+
+fn thread_suffix(v: &Value) -> String {
+    v["settings"]["threads"].as_u64().map_or_else(String::new, |threads| format!(" threads={threads}"))
+}
+
+/// Explicit Rayon counts belong to separate timing and summary groups.
+fn key_of(v: &Value) -> String {
+    format!("{}{}", render_key(v), thread_suffix(v))
 }
 
 /// The latest result per key, including failures that supersede older successful runs.
@@ -1014,7 +1183,13 @@ fn regressions(old: &BTreeMap<String, Value>, new: &BTreeMap<String, Value>, lim
         let Some(o) = old.get(k) else { continue };
         for field in GATED {
             if let Some(p) = pct(o["metrics"][field].as_f64(), n["metrics"][field].as_f64()).filter(|p| *p > limit) {
-                out.push(format!("{} {}: {field} {}", n["scenario"].as_str().unwrap_or("?"), n["run"].as_str().unwrap_or("?"), fmt_pct(Some(p))));
+                out.push(format!(
+                    "{} {}{}: {field} {}",
+                    n["scenario"].as_str().unwrap_or("?"),
+                    n["run"].as_str().unwrap_or("?"),
+                    thread_suffix(n),
+                    fmt_pct(Some(p))
+                ));
             }
         }
     }
@@ -1087,15 +1262,16 @@ fn compare_table(old: &BTreeMap<String, Value>, new: &BTreeMap<String, Value>) -
             n["run"].as_str().unwrap_or(""),
             n["settings"]["frames"].as_u64().unwrap_or(0)
         ));
+        let threads = thread_suffix(n);
         if o["ok"] != true || n["ok"] != true {
-            s.push_str(&format!(" (failed latest {} run)\n", if n["ok"] != true { "candidate" } else { "baseline" }));
+            s.push_str(&format!(" (failed latest {} run){threads}\n", if n["ok"] != true { "candidate" } else { "baseline" }));
             continue;
         }
         for (field, _) in COMPARED {
             s.push_str(&format!(" {:>8}", fmt_pct(pct(o["metrics"][field].as_f64(), n["metrics"][field].as_f64()))));
         }
         mixed += usize::from(is_summary(o) != is_summary(n));
-        s.push_str(&format!(" {:>11}  {}→{}\n", format!("{}→{}", num(&o["load"][0], 0), num(&n["load"][0], 0)), sample(o), sample(n)));
+        s.push_str(&format!(" {:>11}  {}→{}{threads}\n", format!("{}→{}", num(&o["load"][0], 0), num(&n["load"][0], 0)), sample(o), sample(n)));
     }
     if mixed > 0 {
         s.push_str(&format!("warning: {mixed} keys compare a median against a single run\n"));
@@ -1109,6 +1285,61 @@ fn compare_table(old: &BTreeMap<String, Value>, new: &BTreeMap<String, Value>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sequence_pins_follow_numeric_frame_order_and_detect_shuffled_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("f_99999.png");
+        let second = dir.path().join("f_100000.png");
+        std::fs::write(&second, b"second frame").unwrap();
+        std::fs::write(&first, b"first frame").unwrap();
+        let pins = output_pins(dir.path(), "full", 2).unwrap();
+        assert_eq!(pins, [format!("{:x}", Sha256::digest(b"first frame")), format!("{:x}", Sha256::digest(b"second frame"))]);
+
+        let sample = |threads, pins: &[String]| {
+            let mut r = row("ui-text", "full", 1.0, None, true);
+            r["settings"]["threads"] = json!(threads);
+            r["output_pins"] = json!(pins);
+            r
+        };
+        assert!(check_pins(&[sample(2, &pins), sample(10, &pins)]).is_ok());
+
+        std::fs::write(&first, b"second frame").unwrap();
+        std::fs::write(&second, b"first frame").unwrap();
+        let shuffled = output_pins(dir.path(), "full", 2).unwrap();
+        let error = check_pins(&[sample(2, &pins), sample(10, &shuffled)]).unwrap_err();
+        assert!(error.contains("output 1"), "{error}");
+
+        std::fs::remove_file(&second).unwrap();
+        assert!(output_pins(dir.path(), "full", 2).is_err());
+        std::fs::create_dir(&second).unwrap();
+        assert!(output_pins(dir.path(), "full", 2).is_err());
+    }
+
+    #[test]
+    #[ignore = "fork CI live gate: requires a built effectcraft-cli in EFFECTCRAFT_BENCH_CLI"]
+    fn pin_matrix_live() {
+        let bin = std::env::var("EFFECTCRAFT_BENCH_CLI").expect("set EFFECTCRAFT_BENCH_CLI to the built CLI path");
+        for (format, count) in [("png", 3), ("mp4", 1)] {
+            let root = tempfile::tempdir().unwrap();
+            let args = ["--pin-matrix", "--scenario", "ui-text", "--repeat", "2", "--frames", "3", "--format", format, "--bin", &bin];
+            run(root.path(), &args.map(str::to_string)).unwrap();
+            let rows = read_jsonl(&root.path().join("target/bench/results.jsonl")).unwrap();
+            for threads in [2, 10] {
+                let full: Vec<_> = rows.iter().filter(|row| row["run"] == "full" && row["settings"]["threads"] == threads && !is_summary(row)).collect();
+                assert_eq!(full.len(), 2, "{format}, threads={threads}");
+                for row in full {
+                    let pins = row["output_pins"].as_array().unwrap();
+                    assert_eq!(pins.len(), count, "{row}");
+                    if format == "png" {
+                        assert_ne!(pins[0], pins[1], "the animated fixture must distinguish adjacent frames");
+                    }
+                }
+                let summaries = rows.iter().filter(|row| is_summary(row) && row["settings"]["threads"] == threads).count();
+                assert_eq!(summaries, RUNS.len(), "{format}, threads={threads}");
+            }
+        }
+    }
 
     #[test]
     fn utc_preserves_out_of_range_years() {
