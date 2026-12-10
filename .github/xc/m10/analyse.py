@@ -9,7 +9,8 @@ presentation time, ffmpeg output is shifted by its stream start time). Writes
 
 Offset = decoded peak frame - source frame of the click; 0 means the decoder plays the click
 on its source sample. Exits 1 unless the verdict is positive:
-  - every run has every variant x decoder decode, and the Linux test passed in every run;
+  - every run has every variant x decoder decode with each click heard (peak >= MIN_CLICK) and
+    known timing, and the Linux test passed in that run;
   - with the roll group, ffmpeg and both AVFoundation outputs hear every click at offset 0;
   - the runs' exports are byte-identical and give the same offsets.
 `roll_changes_avf` (informational) says whether AVFoundation without the group was off.
@@ -18,11 +19,14 @@ All numbers are M (measured in this job).
 import array
 import hashlib
 import json
+import math
 import os
 import sys
 from pathlib import Path
 
 REACH = 2_400
+# The source clicks are 0.9; a decoded click below this is treated as not heard.
+MIN_CLICK = 0.2
 VARIANTS = ("noroll", "roll")
 DECODERS = ("ffmpeg", "avf-track", "avf-mix")
 
@@ -40,9 +44,14 @@ def load(path, shift):
 
 
 def peak(stereo, around):
+    """Frame of the loudest left sample near `around`, or None when no click is there."""
     frames = len(stereo) // 2
     window = range(max(0, around - REACH), min(frames, around + REACH))
-    return max(window, key=lambda i: abs(stereo[2 * i])) if window else None
+    if not window:
+        return None
+    best = max(window, key=lambda i: abs(stereo[2 * i]))
+    level = abs(stereo[2 * best])
+    return best if math.isfinite(level) and level >= MIN_CLICK else None
 
 
 def test_exits(root):
@@ -70,7 +79,10 @@ def main():
                 if not f.exists():
                     r["offsets"][f"{v}/{d}"] = None
                     continue
-                shift = exp.get("ffmpeg_start_frames", {}).get(v, 0) if d == "ffmpeg" else 0
+                shift = exp.get("ffmpeg_start_frames", {}).get(v) if d == "ffmpeg" else 0
+                if shift is None:
+                    r["offsets"][f"{v}/{d}"] = None
+                    continue
                 pcm = load(f, shift)
                 peaks = [peak(pcm, c) for c in exp["clicks"]]
                 r["offsets"][f"{v}/{d}"] = None if None in peaks else [p - c for p, c in zip(peaks, exp["clicks"])]
@@ -80,7 +92,7 @@ def main():
     zero = lambda n: [0] * len(result["runs"][n]["expected"]["clicks"])
     offs = lambda n, key: result["runs"][n]["offsets"].get(key)
     complete = len(names) >= 2 and all(offs(n, f"{v}/{d}") is not None for n in names for v in VARIANTS for d in DECODERS)
-    tests_ok = len(exits) >= 2 and all(code == "0" for code in exits.values())
+    tests_ok = len(names) >= 2 and all(exits.get(n) == "0" for n in names)
     same_bytes = len(names) >= 2 and len({result["runs"][n]["export_sha256"] for n in names}) == 1
     same_offsets = len({json.dumps(result["runs"][n]["offsets"], sort_keys=True) for n in names}) == 1
     roll_on_source = complete and all(offs(n, f"roll/{d}") == zero(n) for n in names for d in DECODERS)

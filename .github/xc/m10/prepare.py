@@ -119,9 +119,14 @@ def ffmpeg_decode(src, dst):
 
 
 def ffmpeg_start_frames(src):
+    """The audio stream's start time in frames, or None when ffprobe cannot say (the analysis
+    then counts the decode as incomplete)."""
     out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=start_time",
                           "-of", "csv=p=0", str(src)], capture_output=True, text=True, check=True).stdout.strip()
-    return round(float(out) * 48_000) if out and out != "N/A" else 0
+    try:
+        return round(float(out) * 48_000)
+    except ValueError:
+        return None
 
 
 def main():

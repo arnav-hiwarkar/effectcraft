@@ -5,7 +5,7 @@
 // Writes <out-prefix>.avf-track.f32 (AVAssetReaderTrackOutput) and <out-prefix>.avf-mix.f32
 // (AVAssetReaderAudioMixOutput) on the movie timeline: each buffer's samples are placed at its
 // output presentation time (frame index = time x 48 000), so a delayed buffer shows as an offset,
-// not a shifted array. Prints one JSON line per output: first time, buffers, gaps and overlaps
+// not a shifted array; a buffer's start/end trim is cut first. Prints one JSON line per output: first time, buffers, gaps and overlaps
 // between consecutive buffers (in frames), and frames dropped before time 0.
 import AVFoundation
 import Foundation
@@ -33,6 +33,7 @@ struct Stats: Encodable {
     var gaps = 0
     var overlaps = 0
     var dropped_before_zero = 0
+    var trimmed_buffers = 0
 }
 
 func drain(_ output: AVAssetReaderOutput, into path: String) throws -> Stats {
@@ -49,9 +50,19 @@ func drain(_ output: AVAssetReaderOutput, into path: String) throws -> Stats {
         stats.buffers += 1
         let start = Int((time * rate).rounded())
         let length = CMBlockBufferGetDataLength(block)
+        guard length > 0 else { continue }
         var chunk = [Float](repeating: 0, count: length / 4)
         let status = chunk.withUnsafeMutableBytes { CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: $0.baseAddress!) }
         guard status == kCMBlockBufferNoErr else { throw NSError(domain: "avf", code: Int(status)) }
+        // Output PTS already counts a start trim: drop the trimmed frames before placing the rest.
+        let trimmed = { (key: CFString) -> Int in
+            guard let t = CMGetAttachment(buffer, key: key, attachmentModeOut: nil) as? NSDictionary else { return 0 }
+            return Int((CMTimeMakeFromDictionary(t as CFDictionary).seconds * rate).rounded())
+        }
+        let (trimStart, trimEnd) = (trimmed(kCMSampleBufferAttachmentKey_TrimDurationAtStart), trimmed(kCMSampleBufferAttachmentKey_TrimDurationAtEnd))
+        if trimStart + trimEnd > 0 { stats.trimmed_buffers += 1 }
+        let kept = max(0, chunk.count / 2 - trimStart - trimEnd)
+        chunk = Array(chunk[min(chunk.count, trimStart * 2)..<min(chunk.count, (trimStart + kept) * 2)])
         let frames = chunk.count / 2
         if let e = expected {
             if start > e { stats.gaps += start - e } else if start < e { stats.overlaps += e - start }
