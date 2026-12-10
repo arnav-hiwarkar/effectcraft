@@ -97,7 +97,6 @@ fn time_p(p: &Value, k: &str) -> Option<Tick> {
     f_p(p, k).map(Tick::from_seconds_f64)
 }
 
-/// Parse an enum parameter.
 fn enum_p<T>(p: &Value, k: &str, cmd: &str, parse: fn(&str) -> Option<T>, help: &str) -> Result<Option<T>> {
     match p.get(k) {
         None | Some(Value::Null) => Ok(None),
@@ -241,10 +240,8 @@ fn apply_om_template(om: &mut OutputModule, t: &OutputModule) {
     om.name = t.name.clone();
 }
 
-/// The `exrCompression` parameter's values.
 const EXR_COMPRESSIONS: &str = "none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab";
 
-/// The `format` parameter's values.
 const FORMATS: &str = "format: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff";
 
 /// `channels` (refusing RGBA where the format has no alpha) and `color`/`alphaMode`.
@@ -353,17 +350,6 @@ fn apply_resize(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<()> {
     Ok(())
 }
 
-/// OpenEXR `exrCompression` and `exrBitDepth`.
-fn apply_exr(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<()> {
-    if let Some(c) = enum_p(p, "exrCompression", cmd, ExrCompression::from_name, EXR_COMPRESSIONS)? {
-        om.exr_compression = c;
-    }
-    if let Some(d) = enum_p(p, "exrBitDepth", cmd, ExrBitDepth::from_name, "half|float")? {
-        om.exr_bit_depth = d;
-    }
-    Ok(())
-}
-
 /// Apply Output Module parameters (`template` first). `roi`: the viewer's region of interest
 /// (captured by `crop.useRoi`).
 fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<[f64; 4]>, p: &Value, cmd: &str) -> Result<bool> {
@@ -397,7 +383,12 @@ fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<
     if let Some(pp) = str_p(p, "proresProfile") {
         om.prores_profile = ProResProfile::from_name(pp).ok_or_else(|| bad(cmd, "proresProfile: proxy|lt|standard|hq|4444|4444xq"))?;
     }
-    apply_exr(om, p, cmd)?;
+    if let Some(c) = enum_p(p, "exrCompression", cmd, ExrCompression::from_name, EXR_COMPRESSIONS)? {
+        om.exr_compression = c;
+    }
+    if let Some(d) = enum_p(p, "exrBitDepth", cmd, ExrBitDepth::from_name, "half|float")? {
+        om.exr_bit_depth = d;
+    }
     apply_crop(om, roi, p, cmd)?;
     apply_resize(om, p, cmd)?;
     if let Some(a) = p.get("audio") {
@@ -642,7 +633,11 @@ fn add_one(s: &mut Session, cid: effectcraft_project::ItemId, p: &Value) -> Resu
     if let Some(l) = enum_p(p, "log", "renderQueue.add", RenderLog::parse, "errorsOnly|plusSettings|plusPerFrameInfo")? {
         it.log = l;
     }
-    let id = s.edit("Add to Render Queue", None, |proj, _| {
+    append_item(s, "Add to Render Queue", it)
+}
+
+fn append_item(s: &mut Session, label: &str, mut it: RenderQueueItem) -> Result<Value> {
+    let id = s.edit(label, None, |proj, _| {
         it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0) + 1;
         let id = it.id;
         proj.render_queue.push(it);
@@ -941,18 +936,14 @@ fn formats(s: &mut Session, _: &Value) -> Result<Value> {
     }))
 }
 
-/// `item?|index?`, else the last item (the queue's newest entry).
-fn item_or_last(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
-    if p.get("item").is_some() || p.get("index").is_some() {
-        return item_index(s, p, cmd);
-    }
-    s.project.render_queue.len().checked_sub(1).ok_or_else(|| bad(cmd, "the render queue is empty"))
-}
-
 /// Composition ▸ Add Output Module: another output module on a render item (the same frames are
 /// encoded once more).
 fn add_output_module(s: &mut Session, p: &Value) -> Result<Value> {
-    let i = item_or_last(s, p, "render.addOutputModule")?;
+    let i = if p.get("item").is_some() || p.get("index").is_some() {
+        item_index(s, p, "render.addOutputModule")?
+    } else {
+        s.project.render_queue.len().checked_sub(1).ok_or_else(|| bad("render.addOutputModule", "the render queue is empty"))?
+    };
     let it = &s.project.render_queue[i];
     let n = it.extra_outputs.len() + 2;
     let mut om = it.output.clone();
@@ -993,16 +984,7 @@ fn pre_render(s: &mut Session, p: &Value) -> Result<Value> {
         s.avoid_sources(&mut it);
     }
     it.post_render = PostRenderAction::ImportAndReplace;
-    let id = s.edit("Pre-render", None, |proj, _| {
-        it.id = proj.render_queue.iter().map(|i| i.id).max().unwrap_or(0) + 1;
-        let id = it.id;
-        proj.render_queue.push(it);
-        Ok(id)
-    })?;
-    let idx = s.project.render_queue.len() - 1;
-    let mut v = item_json(s, &s.project.render_queue[idx], idx);
-    v["item"] = json!(id);
-    Ok(v)
+    append_item(s, "Pre-render", it)
 }
 
 /// Composition ▸ Save Current Preview…: render the work area of the comp straight to a movie file.
@@ -1040,8 +1022,6 @@ fn save_current_preview(s: &mut Session, p: &Value) -> Result<Value> {
     s.toast(format!("Saved preview to {}", r.path));
     Ok(serde_json::to_value(&r).unwrap_or_default())
 }
-
-// ---------------------------------------------------------------- templates (Edit ▸ Templates)
 
 fn kind_p(p: &Value, cmd: &str) -> Result<TemplateKind> {
     str_p(p, "kind").and_then(TemplateKind::parse).ok_or_else(|| bad(cmd, "kind: renderSettings|outputModule"))
