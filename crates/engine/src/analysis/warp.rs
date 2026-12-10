@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use effectcraft_effects::warp_stab::{self, ANALYSIS, ANALYSIS_KEY};
 use effectcraft_keyframe::Value;
-use effectcraft_project::{GroupKind, ItemId, ItemKind, Layer, LayerId, Project, PropGroup, Uid};
+use effectcraft_project::{GroupKind, ItemId, Layer, LayerId, Project, PropGroup, Uid};
 use effectcraft_render::{EvalCtx, ExprHost, FootageSource, LayerCache, Renderer};
 use effectcraft_time::Tick;
 use effectcraft_track::stabilize::{AnalyzeOpts, Analyzer, WarpAnalysis};
@@ -101,11 +101,11 @@ fn is_warp(g: &PropGroup) -> bool {
 
 /// Clear analyses that no longer match their layer, after an edit. Returns the Warp
 /// Stabilizers that need (re-)analysis: cleared ones and newly applied, unanalysed ones.
-pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, LayerId, Uid)> {
+pub(crate) fn invalidate(before: &Project, after: &mut Project, comps: &[ItemId]) -> Vec<(ItemId, LayerId, Uid)> {
     let mut todo = vec![];
     let mut clear = vec![];
-    for (cid, it) in &after.items {
-        let ItemKind::Comp(c) = &it.kind else { continue };
+    for cid in comps {
+        let Some(c) = after.comp(*cid) else { continue };
         for l in &c.layers {
             let Some(fx) = l.effects() else { continue };
             if !fx.groups().any(is_warp) {

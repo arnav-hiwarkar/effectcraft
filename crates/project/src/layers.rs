@@ -16,15 +16,18 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::layer::Layer;
 
 /// Layer #1 first (top of the stack).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Layers(Vec<Arc<Layer>>);
+
+impl PartialEq for Layers {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.0.iter().zip(&other.0).all(|(a, b)| Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref())
+    }
+}
 
 impl Layers {
     pub const fn new() -> Self {
         Self(Vec::new())
-    }
-    pub fn with_capacity(n: usize) -> Self {
-        Self(Vec::with_capacity(n))
     }
     pub fn len(&self) -> usize {
         self.0.len()
@@ -205,5 +208,48 @@ impl Serialize for Layers {
 impl<'de> Deserialize<'de> for Layers {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         Vec::<Layer>::deserialize(d).map(Layers::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Layers;
+    use crate::{Comp, FrameRate, LayerSource, Project, Tick, build};
+
+    fn two_layers() -> Layers {
+        let mut project = Project::default();
+        let comp = Comp::new(64, 64, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+        ["First", "Second"].into_iter().map(|name| build::layer(&mut project, &comp, name, LayerSource::Null, (64, 64), None)).collect()
+    }
+
+    #[test]
+    fn shared_layers_skip_field_comparison() {
+        let mut layers = two_layers();
+        // IEEE NaN would make the field comparison false if it were reached.
+        layers[1].stretch = f64::NAN;
+        let shared = layers.clone();
+        assert!(layers.same_at(&shared, 1));
+        assert_ne!(layers[1], shared[1]);
+        assert_eq!(layers, shared);
+    }
+
+    #[test]
+    fn separate_layer_allocations_compare_by_value_in_stack_order() {
+        let layers = two_layers();
+        let mut separate = Layers::from(layers.to_vec());
+        assert!(!layers.same_at(&separate, 0));
+        assert!(!layers.same_at(&separate, 1));
+        assert_eq!(layers, separate);
+
+        separate.reverse();
+        assert_ne!(layers, separate);
+        separate.reverse();
+        separate[1].name = "Renamed".into();
+        assert_ne!(layers, separate);
+
+        let mut shorter = layers.clone();
+        shorter.truncate(1);
+        assert_ne!(layers, shorter);
+        assert_ne!(shorter, layers);
     }
 }

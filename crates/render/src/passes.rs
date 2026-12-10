@@ -59,7 +59,6 @@ pub async fn in_passes<'a, T>(accel: Option<&'a dyn Accelerator>, mut render: im
             None => break,
         }
     }
-    // Why the frame goes to the CPU, decided here: a lost device, or passes run out on a healthy one
     let gpu_lost = !a.available();
     Passed { value: render(None), passes: MAX_PASSES + 1, accelerated: false, gpu_lost }
 }

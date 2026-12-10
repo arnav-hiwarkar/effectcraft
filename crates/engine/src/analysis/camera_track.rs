@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use effectcraft_effects::camera_tracker::{self as ct, AVERAGE_ERROR, METHOD_USED, SOLVE, SOLVE_KEY, TRACKS, TRACKS_KEY};
 use effectcraft_keyframe::{Keyframe, Value};
-use effectcraft_project::{AutoOrient, GroupKind, ItemId, ItemKind, Layer, LayerId, Project, PropGroup, Uid};
+use effectcraft_project::{AutoOrient, GroupKind, ItemId, Layer, LayerId, Project, PropGroup, Uid};
 use effectcraft_render::{EvalCtx, ExprHost, FootageSource, LayerCache, Renderer};
 use effectcraft_time::Tick;
 use effectcraft_track::camtrack::linalg::{self, Similarity, V3};
@@ -157,11 +157,11 @@ fn clear(g: &mut PropGroup, all: bool) {
 /// Clear analyses that no longer match, after an edit: tracks made from other frames (and their
 /// solve), and solves made with other settings. Returns the trackers that need (re-)analysis:
 /// cleared ones and newly applied, unanalysed ones.
-pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, LayerId, Uid)> {
+pub(crate) fn invalidate(before: &Project, after: &mut Project, comps: &[ItemId]) -> Vec<(ItemId, LayerId, Uid)> {
     let mut todo = vec![];
     let mut clears = vec![];
-    for (cid, it) in &after.items {
-        let ItemKind::Comp(c) = &it.kind else { continue };
+    for cid in comps {
+        let Some(c) = after.comp(*cid) else { continue };
         for l in &c.layers {
             let Some(fx) = l.effects() else { continue };
             if !fx.groups().any(is_tracker) {
