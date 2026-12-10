@@ -39,9 +39,9 @@ pub struct Pkg {
 }
 
 /// Changes to these force the full CI: they can change every crate's build or test policy. A
-/// pattern ending in `/*` covers everything under that directory. ci.yml's `full-gate` job lists the
-/// same patterns and the workspace members' manifests, so such a pull request runs the sharded full
-/// gate (a test keeps the lists equal).
+/// pattern ending in `/*` covers everything under that directory. ci.yml's 6-shard `shard-rules`
+/// rule lists the same patterns and the workspace members' manifests, so such a pull request runs
+/// the sharded full gate (a test keeps the lists equal).
 pub const FULL_CI_PATHS: &[(&str, &str)] = &[
     ("Cargo.toml", "workspace Cargo.toml changed"),
     ("Cargo.lock", "Cargo.lock changed"),
@@ -582,16 +582,16 @@ mod tests {
         assert_eq!(full_ci_reason(".github/workflows/release.yml"), None);
     }
 
-    /// ci.yml's `full-gate` paths decide which pull requests run the sharded full gate: the paths
+    /// ci.yml's 6-shard `shard-rules` rule decides which pull requests run the sharded full gate: the paths
     /// for which `--affected` falls back to the full CI, and each workspace member's manifest (the
     /// root Cargo.toml's `members` globs), whose edits unify features across the workspace.
     #[test]
     fn ci_full_gate_paths_match_full_ci_paths() {
         let ci = include_str!("../../.github/workflows/ci.yml");
-        let job = ci.split_once("\n  full-gate:\n").expect("ci.yml has a full-gate job").1;
-        let block = job.split_once("      paths: |\n").expect("full-gate has a paths block").1;
-        let listed: BTreeSet<String> =
-            block.lines().take_while(|l| l.starts_with("        ")).map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        let rules = ci.split_once("\n      shard-rules: ").expect("ci.yml's gate has shard-rules").1;
+        let rule = rules.split_once("'6 ").expect("shard-rules has a 6-shard rule").1;
+        let rule = rule.split_once(';').expect("the 6-shard rule ends with `;`").0;
+        let listed: BTreeSet<String> = rule.split_whitespace().map(str::to_string).collect();
 
         let root = include_str!("../../Cargo.toml");
         let members = root.lines().find_map(|l| l.strip_prefix("members = [")).expect("the root Cargo.toml lists its members on one line");
