@@ -22,6 +22,7 @@ Run it under `nice -n 10` on a busy machine; the table notes the load average of
   --bin PATH            use this effectcraft-cli binary. Without it, effectcraft-cli is built once
                         with `cargo build --release` into target/bench (its own target dir:
                         the first build compiles everything, later ones are incremental)
+  --probe-report PATH   write this run's raw pin rows as a bench-gate probe report
   --scenario a,b        only these scenarios: demo, layers, precomps, footage (default: all)
   --project F --comp C  benchmark this project's comp (name or id) instead of the scenarios
   --start S             first frame time in seconds for --project (default 0)
@@ -54,6 +55,7 @@ is the cost of loading the project alone.";
 #[derive(Debug, Default)]
 struct Opts {
     bin: Option<PathBuf>,
+    probe_report: Option<PathBuf>,
     scenarios: Option<Vec<String>>,
     project: Option<PathBuf>,
     comp: Option<String>,
@@ -75,6 +77,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         let mut val = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
         match a.as_str() {
             "--bin" => o.bin = Some(PathBuf::from(val("--bin")?)),
+            "--probe-report" => o.probe_report = Some(PathBuf::from(val("--probe-report")?)),
             "--scenario" | "--scenarios" => o.scenarios = Some(val("--scenario")?.split(',').map(|s| s.trim().to_string()).collect()),
             "--project" => o.project = Some(PathBuf::from(val("--project")?)),
             "--comp" => o.comp = Some(val("--comp")?),
@@ -94,6 +97,9 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
     }
     if o.project.is_some() != o.comp.is_some() {
         return Err("--project and --comp go together".into());
+    }
+    if o.probe_report.is_some() && (!args.iter().any(|arg| arg == "--pin-matrix") || o.with.is_some()) {
+        return Err("--probe-report requires a live --pin-matrix run".into());
     }
     if o.with.is_some() && o.compare.is_none() {
         return Err("--with needs --compare OLD.jsonl".into());
@@ -121,6 +127,14 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         print!("{}", compare_table(&old, &new));
         return check_regressions(&old, &new, o.fail_over);
     }
+    // CI uses one harness binary with both app checkouts. Its compiled-in root is head.
+    let checkout;
+    let root = if o.probe_report.is_some() {
+        checkout = std::env::current_dir().map_err(|e| format!("benchmark checkout: {e}"))?;
+        checkout.as_path()
+    } else {
+        root
+    };
     let dir = root.join("target").join("bench");
     std::fs::create_dir_all(dir.join("projects")).map_err(|e| format!("{}: {e}", dir.display()))?;
     let bin = match &o.bin {
@@ -160,6 +174,11 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
                 rows.push(row);
             }
         }
+    }
+    if let Some(path) = &o.probe_report {
+        let report = json!({ "pin_rows": rows });
+        let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        serde_json::to_writer(file, &report).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     print!("{}", table(&rows, timer));
     let summaries = if o.repeat > 1 { summarize(&rows) } else { vec![] };

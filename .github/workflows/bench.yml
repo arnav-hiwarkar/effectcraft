@@ -1,0 +1,47 @@
+name: Advisory export benchmark
+
+# Call from the claiming bundle's PR workflow. For a different REFSET workload or
+# macOS footprint, call the shared gate directly with a matching app adapter.
+on:
+  workflow_call:
+    inputs:
+      base-sha:
+        description: Full EffectCraft revision to use as the baseline
+        type: string
+        required: true
+      head-sha:
+        description: Full EffectCraft revision to benchmark
+        type: string
+        required: true
+      cpu-gain:
+        description: Minimum CPU improvement percentage to prove, or empty
+        type: string
+        default: ''
+      memory-gain:
+        description: Minimum Linux maximum RSS improvement percentage to prove, or empty
+        type: string
+        default: ''
+    outputs:
+      verdict:
+        description: pass, fail, inconclusive, or error
+        value: ${{ jobs.compare.outputs.verdict }}
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    uses: arnav-hiwarkar/craft-common-actions/.github/workflows/bench-gate.yml@c683005e137cc85efe308a4a88c962d2c4e11a36 # P0-BENCH
+    with:
+      base-sha: ${{ inputs.base-sha }}
+      head-sha: ${{ inputs.head-sha }}
+      adapter: .github/scripts/export-bench.sh
+      tier: 0
+      case: T0
+      edit: e0
+      format: gif
+      quality: pins
+      cpu-gain: ${{ inputs.cpu-gain }}
+      memory-gain: ${{ inputs.memory-gain }}
+      artifact-name: ec-t0-pins
