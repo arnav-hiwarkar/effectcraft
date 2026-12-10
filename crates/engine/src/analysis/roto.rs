@@ -25,7 +25,7 @@ use effectcraft_effects::object_matte as om;
 use effectcraft_effects::roto::{self as fx, FROZEN, FrozenCache, INPUT_KEY, TRACKED};
 use effectcraft_effects::{Params, flatten_params};
 use effectcraft_keyframe::Value;
-use effectcraft_project::{GroupKind, ItemId, ItemKind, Layer, LayerId, Project, PropGroup, Uid};
+use effectcraft_project::{GroupKind, ItemId, Layer, LayerId, Project, PropGroup, Uid};
 use effectcraft_raster::Image;
 use effectcraft_render::{EvalCtx, ExprHost, FootageSource, LayerCache, RenderOpts, Renderer};
 use effectcraft_time::Tick;
@@ -356,11 +356,11 @@ pub(crate) fn rekey_imported_object_mattes(
 /// After an edit: refresh Input Keys (Roto Brush and Object Matte); frozen mattes made from
 /// other frames are dropped. Returns the instances whose segmentation changed (to propagate
 /// again): new frames, strokes (Roto Brush) or prompt (Object Matte).
-pub(crate) fn sync(before: &Project, after: &mut Project) -> Vec<(ItemId, LayerId, Uid)> {
+pub(crate) fn sync(before: &Project, after: &mut Project, comps: &[ItemId]) -> Vec<(ItemId, LayerId, Uid)> {
     let mut todo = vec![];
     let mut set = vec![];
-    for (cid, it) in &after.items {
-        let ItemKind::Comp(c) = &it.kind else { continue };
+    for cid in comps {
+        let Some(c) = after.comp(*cid) else { continue };
         for l in &c.layers {
             let Some(fxg) = l.effects() else { continue };
             for g in fxg.groups().filter(|g| is_roto(g) || is_object_matte(g)) {
