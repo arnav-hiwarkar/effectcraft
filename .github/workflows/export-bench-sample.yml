@@ -1,0 +1,22 @@
+name: Export benchmark demo control
+on:
+  push:
+    branches: [xc/p0-bench-sample]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  demo:
+    uses: arnav-hiwarkar/craft-common-actions/.github/workflows/bench-gate.yml@xc/base
+    with:
+      base-sha: ${{ github.sha }}
+      head-sha: ${{ github.sha }}
+      adapter: scripts/export-bench-sample.sh
+      tier: 0
+      case: T0
+      edit: e0
+      format: gif
+      quality: bytes
+      artifact-name: ec-demo-control
