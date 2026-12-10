@@ -5,9 +5,11 @@ name: Packaging lint
 
 on:
   push:
-    branches: [main, release]
+    branches: [main, release, xc/base]
     paths: [".github/workflows/**", "packaging/**", "assets/app-icon/**", ".github/nightly-signing-policy.json", ".github/nightly-linux-signing-key.asc", "sonar-project.properties"]
   pull_request:
+    # Fork only (D47): a pull request into xc/base runs xc-quick.yml instead; the push that merges it runs this.
+    branches-ignore: [xc/base]
     paths: [".github/workflows/**", "packaging/**", "assets/app-icon/**", ".github/nightly-signing-policy.json", ".github/nightly-linux-signing-key.asc", "sonar-project.properties"]
   workflow_dispatch:
 

@@ -13,6 +13,8 @@ on:
   # gate), `bug` and `red-check-exempt` (red-check, below). Any other label (a bot's) runs nothing
   # and, through the concurrency group below, never cancels the real gate. A title edited to `fix:` takes effect on the next push.
   pull_request:
+    # Fork only (D47): a pull request into xc/base runs xc-quick.yml instead; the push that merges it runs this.
+    branches-ignore: [xc/base]
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
   workflow_dispatch:
 

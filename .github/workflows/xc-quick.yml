@@ -1,0 +1,47 @@
+name: xc-quick
+
+# Fork only (D47): the one check a pull request into the fork trunk xc/base runs. A single Linux
+# leg restores the gate's rolling cache that ci.yml saves on every push to xc/base, then runs
+# `cargo xtask ci --affected` against the PR's base parent: the lint gates (fmt, clippy -D warnings,
+# ...) and the tests of the crates the change can affect. ci.yml, house-rules and packaging lint
+# skip pull requests into xc/base and run in full on the push that merges them.
+on:
+  pull_request:
+    branches: [xc/base]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xc-quick-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quick:
+    uses: arnav-hiwarkar/craft-common-actions/.github/workflows/gate.yml@xc/base
+    with:
+      # One leg: no lint leg, no shards. The same cache inputs as ci.yml's gate, so this leg restores
+      # the entry the xc/base push saved (cache job `gate`).
+      command: >-
+        git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA"
+        && cargo xtask ci --affected --lint --base HEAD^1
+        && cargo xtask ci --affected --tests --base HEAD^1
+      dev-strip: true
+      dev-debug: "0"
+      cache-workspace-crates: true
+      cache-max-size: "6"
+      packages: >-
+        pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+        libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+        libgl1-mesa-dev libasound2-dev
+      setup-command: cargo xtask aep-corpus && echo "EFFECTCRAFT_AEP_FIXTURES=$PWD/corpus/aep" >> "$GITHUB_ENV"
+      cache-paths: corpus/aep
+      cache-key: aep-corpus
+      cache-key-files: crates/aep/tests/fixtures/corpus.lock
+      env: |
+        EFFECTCRAFT_AEP_FIXTURES_REQUIRED=1
+        GOLDEN_GLIBC_STRICT=1
+        NEXTEST_PROFILE=ci-retry
+      timeout-minutes: 30
