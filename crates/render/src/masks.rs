@@ -108,9 +108,8 @@ impl Axis {
         let cap = |pad: usize| if full_res_only { pad.min(MAX_VARIABLE_PAD) } else { pad };
         if linear {
             // Linear falloff (not measured against After Effects): one box pass, a straight ramp
-            // `feather` pixels wide across the edge, as before. Not quite unchanged: a ramp wider
-            // than about `4 x FULL_RES_RADIUS` pixels is now blurred on the coarse grid and
-            // resampled bilinearly (a smooth ramp, so the difference is a rounding of the ramp).
+            // `feather` pixels wide across the edge. A ramp wider than about `4 x FULL_RES_RADIUS`
+            // pixels is blurred on the coarse grid and resampled bilinearly (a smooth ramp).
             let r = (f / 2.0).round().max(1.0) as usize;
             let step = if full_res_only || r <= 2 * FULL_RES_RADIUS { 1 } else { r.div_ceil(2 * COARSE_RADIUS) };
             let rg = ((r as f64 / step as f64).round() as usize).max(1);
