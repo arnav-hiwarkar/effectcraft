@@ -43,7 +43,7 @@ pub(crate) fn id_bytes(id: u32) -> Vec<u8> {
 }
 
 /// EBML variable-size integer for an element data size (shortest form).
-pub(crate) fn vint(n: u64) -> Vec<u8> {
+fn vint(n: u64) -> Vec<u8> {
     for len in 1..=8u32 {
         let max = (1u64 << (7 * len)) - 2;
         if n <= max {
@@ -77,7 +77,7 @@ pub(crate) fn el_str(out: &mut Vec<u8>, id: u32, s: &str) {
 }
 
 /// A block payload: track number, timestamp relative to the cluster, flags, frame.
-fn block(track: u64, rel: i16, flags: u8, data: &[u8]) -> Vec<u8> {
+pub(crate) fn block(track: u64, rel: i16, flags: u8, data: &[u8]) -> Vec<u8> {
     let mut b = vint(track);
     b.extend_from_slice(&rel.to_be_bytes());
     b.push(flags);

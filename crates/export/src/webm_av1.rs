@@ -12,7 +12,7 @@ use effectcraft_time::Tick;
 
 use crate::encode::VideoEncoder;
 use crate::pipeline::Stage;
-use crate::webm::{CLUSTER, OpusTrack, el, el_uint, finish_segment, frame_ms, video_track, vint, webm_head};
+use crate::webm::{CLUSTER, OpusTrack, block, el, el_uint, finish_segment, frame_ms, video_track, webm_head};
 use crate::{Cx, Report, Result, State, batch_size, io, wants_audio};
 
 struct Block {
@@ -29,11 +29,7 @@ fn cluster(blocks: &mut [Block]) -> Vec<u8> {
     el_uint(&mut body, 0xE7, base.max(0) as u64);
     for b in blocks.iter() {
         let rel = (b.ms - base).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-        let mut p = vint(b.track);
-        p.extend_from_slice(&rel.to_be_bytes());
-        p.push(if b.key { 0x80 } else { 0x00 });
-        p.extend_from_slice(&b.data);
-        el(&mut body, 0xA3, &p);
+        el(&mut body, 0xA3, &block(b.track, rel, if b.key { 0x80 } else { 0x00 }, &b.data));
     }
     let mut out = vec![];
     el(&mut out, CLUSTER, &body);
