@@ -212,7 +212,6 @@ impl PreviewPreset {
             PreviewShortcut::ShiftNumpad0 => {
                 PreviewPreset { range: PreviewRange::WorkArea, play_from: PlayFrom::RangeStart, skip: 1, resolution: PreviewResolution::Half, ..d }
             }
-            // Audio only.
             PreviewShortcut::AltNumpad0 => PreviewPreset { include_video: false, range: PreviewRange::WorkArea, play_from: PlayFrom::RangeStart, ..d },
         }
     }
