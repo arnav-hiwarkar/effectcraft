@@ -1,13 +1,14 @@
 name: xc-quick
 
-# Fork only (D47): the one check a pull request into the fork trunk xc/base runs. A single Linux
-# leg restores the gate's rolling cache that ci.yml saves on every push to xc/base, then runs
-# `cargo xtask ci --affected` against the PR's base parent: the lint gates (fmt, clippy -D warnings,
-# ...) and the tests of the crates the change can affect. ci.yml, house-rules and packaging lint
-# skip pull requests into xc/base and run in full on the push that merges them.
+# Fork only (D47, D48): the one check a fork pull request runs. One Linux job (the gate's only leg:
+# no select, lint, shard or result job) restores the rolling cache ci.yml saves on every push to
+# xc/base (restore only), then runs `cargo xtask ci --affected` against the PR's base parent: the
+# lint gates (fmt, clippy -D warnings, ...) and the tests of the crates the change can affect and
+# their dependents. A change to a workspace-wide input (root Cargo.toml, Cargo.lock, toolchain,
+# .cargo/, xtask/, ci.yml) falls back to the whole workspace (xtask FULL_CI_PATHS). With the repo
+# variable XC_QUICK=1, every other workflow's jobs skip pull requests and run on the xc/base push.
 on:
   pull_request:
-    branches: [xc/base]
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 

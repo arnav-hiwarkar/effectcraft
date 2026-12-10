@@ -13,8 +13,6 @@ on:
   # gate), `bug` and `red-check-exempt` (red-check, below). Any other label (a bot's) runs nothing
   # and, through the concurrency group below, never cancels the real gate. A title edited to `fix:` takes effect on the next push.
   pull_request:
-    # Fork only (D47): a pull request into xc/base runs xc-quick.yml instead; the push that merges it runs this.
-    branches-ignore: [xc/base]
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
   workflow_dispatch:
 
@@ -25,13 +23,15 @@ permissions:
 # run a newer push supersedes. A change of another label gets a group of its own, so it never
 # cancels a real run.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","bug","red-check-exempt"]'), github.event.label.name)) && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Fork only (D48): a newer push to xc/base cancels the older trunk run too; only the newest head
+  # runs the full set (fix forward).
+  group: ci-${{ (github.event_name == 'pull_request' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","bug","red-check-exempt"]'), github.event.label.name)) || github.event_name == 'push' && github.ref == 'refs/heads/xc/base') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' && github.ref == 'refs/heads/xc/base' }}
 
 jobs:
   gate:
     # A change of a label the gate does not read skips the run.
-    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","bug","red-check-exempt"]'), github.event.label.name) }}
+    if: ${{ (vars.XC_QUICK != '1' || github.event_name != 'pull_request') && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","bug","red-check-exempt"]'), github.event.label.name)) }}
     # Fork only: the fork's gate.yml, which has `cache-save-ref`, so a push to the fork trunk xc/base
     # saves the rolling cache entry that its pull requests restore (D37).
     uses: arnav-hiwarkar/craft-common-actions/.github/workflows/gate.yml@xc/base
@@ -158,7 +158,7 @@ jobs:
   required:
     name: ci / required
     needs: [gate]
-    if: ${{ !cancelled() && needs.gate.result != 'cancelled' && needs.gate.result != 'skipped' }}
+    if: ${{ (vars.XC_QUICK != '1' || github.event_name != 'pull_request') && (!cancelled() && needs.gate.result != 'cancelled' && needs.gate.result != 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -191,7 +191,7 @@ jobs:
   flaky-report:
     needs: [gate]
     # Not when the gate was skipped (a label the gate does not read): there is nothing to record.
-    if: ${{ !cancelled() && needs.gate.result != 'skipped' && (github.event_name == 'pull_request' || github.run_attempt != '1') }}
+    if: ${{ (vars.XC_QUICK != '1' || github.event_name != 'pull_request') && (!cancelled() && needs.gate.result != 'skipped' && (github.event_name == 'pull_request' || github.run_attempt != '1')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
