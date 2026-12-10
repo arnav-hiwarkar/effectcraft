@@ -1,8 +1,6 @@
 use super::*;
 
 impl EffectcraftApp {
-    // ---------------------------------------------------------------- playback
-
     pub fn play(&mut self, now: f64) {
         let sc = self.session.prefs.preview.current;
         self.play_with(now, sc);

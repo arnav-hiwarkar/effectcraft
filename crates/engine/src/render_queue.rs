@@ -212,7 +212,6 @@ pub struct JobShared {
     reply: Mutex<Option<RenderReply>>,
 }
 
-#[derive(Default)]
 struct RenderReply {
     items: Vec<Value>,
     finished: bool,
@@ -327,6 +326,23 @@ struct Work {
     cache_budget: usize,
 }
 
+impl Work {
+    fn new(s: &Session, exporter: Arc<dyn Exporter>, items: Vec<Vec<(RenderQueueItem, String)>>) -> Self {
+        Self {
+            project: s.project.clone(),
+            footage: s.footage.clone(),
+            expr: s.expr.clone(),
+            accel: s.accel.clone(),
+            exporter,
+            storage: s.storage_quota.clone(),
+            items,
+            nested_switches: s.prefs.general.switches_affect_nested_comps,
+            gpu_frames: s.prefs.memory.gpu_frames(),
+            cache_budget: s.export_cache_budget(),
+        }
+    }
+}
+
 /// Where a relative render output goes when there is no default folder and the project is unsaved:
 /// `~/Movies` when it exists, else the home folder itself.
 pub(crate) fn default_output_base(home: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
@@ -411,18 +427,7 @@ pub(crate) async fn run_items(
     shared: &JobShared,
     notify: &mut dyn FnMut(&JobShared),
 ) {
-    let work = Work {
-        project: s.project.clone(),
-        footage: s.footage.clone(),
-        expr: s.expr.clone(),
-        accel: s.accel.clone(),
-        exporter,
-        storage: s.storage_quota.clone(),
-        items,
-        nested_switches: s.prefs.general.switches_affect_nested_comps,
-        gpu_frames: s.prefs.memory.gpu_frames(),
-        cache_budget: s.export_cache_budget(),
-    };
+    let work = Work::new(s, exporter, items);
     run_work(work, shared, notify).await;
 }
 
@@ -764,18 +769,7 @@ impl Session {
             self.poll_render();
             return Ok(ids);
         }
-        let work = Work {
-            project: self.project.clone(),
-            footage: self.footage.clone(),
-            expr: self.expr.clone(),
-            accel: self.accel.clone(),
-            exporter,
-            storage: self.storage_quota.clone(),
-            items,
-            nested_switches: self.prefs.general.switches_affect_nested_comps,
-            gpu_frames: self.prefs.memory.gpu_frames(),
-            cache_budget: self.export_cache_budget(),
-        };
+        let work = Work::new(self, exporter, items);
         let shared = Arc::new(JobShared::default());
         if wait {
             effectcraft_render::passes::block_on(run_work(work, &shared, &mut |_| {}));
@@ -899,9 +893,7 @@ impl Session {
         }
         let mut completed = None;
         if finished && let Some(mut job) = self.render_job.take() {
-            if let Some(t) = job.thread.take() {
-                let _ = t.join();
-            }
+            job.wait();
             let st = job.shared.snapshot();
             let failures: Vec<&str> = updates
                 .iter()
