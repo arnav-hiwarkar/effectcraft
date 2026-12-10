@@ -279,7 +279,7 @@ fn template_import_writes_media_only_into_its_media_folder() {
     let mut entries = effectcraft_lottie::zip::read_stored(&std::fs::read(&src).unwrap());
     std::fs::remove_file(&src).unwrap();
     let abs = root.join("abs").join("x").to_string_lossy().replace('\\', "/");
-    for name in [
+    let names = [
         "../x",
         "media/../../x",
         "media/1/../../../x",
@@ -293,11 +293,21 @@ fn template_import_writes_media_only_into_its_media_folder() {
         "media/3/",
         "media/4/clip.png",
         "media/5/clip.png",
-    ] {
-        entries.push((name.to_string(), b"data".to_vec()));
+    ];
+    // The writer rejects unsafe names. Replace equal-length placeholders in the ZIP headers
+    // so the importer still receives every case.
+    let replacements: Vec<_> = names.into_iter().enumerate().map(|(i, name)| (format!("{i:02}{}", "x".repeat(name.len() - 2)), name)).collect();
+    entries.extend(replacements.iter().map(|(placeholder, _)| (placeholder.clone(), b"data".to_vec())));
+    let mut bytes = effectcraft_lottie::zip::try_store(&entries).unwrap();
+    for (placeholder, name) in replacements {
+        let matches: Vec<_> = bytes.windows(placeholder.len()).enumerate().filter_map(|(i, b)| (b == placeholder.as_bytes()).then_some(i)).collect();
+        assert_eq!(matches.len(), 2);
+        for i in matches {
+            bytes[i..i + name.len()].copy_from_slice(name.as_bytes());
+        }
     }
     let path = dir.join("T.ectemplate");
-    std::fs::write(&path, effectcraft_lottie::zip::store(&entries)).unwrap();
+    std::fs::write(&path, bytes).unwrap();
     s.execute("essential.importTemplate", json!({"path": path.to_string_lossy()})).unwrap();
 
     let media = dir.join("T Media");

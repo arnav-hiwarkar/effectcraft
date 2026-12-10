@@ -2575,7 +2575,12 @@ fn to_craft_frame(vf: DecodedVideoFrame, presentation: FramePresentation, pts: T
     let (mut width, mut height) = (vf.width(), vf.height());
     let subsampling = vf.subsampling();
     let family = vf.family();
-    let tags = vf.color;
+    let mut tags = vf.color;
+    // craft-video now defaults RGB frames with no stream colour tags to full range.
+    // Preserve EffectCraft's container-range fallback for those frames.
+    if family == ColorFamily::Rgb && tags == (ColorTags { full_range: true, ..ColorTags::UNSPECIFIED }) {
+        tags.full_range = false;
+    }
     let par = match vf.sar.filter(|&(n, d)| n > 0 && d > 0) {
         Some((n, d)) if rotation % 2 == 1 => (d, n),
         Some(sar) => sar,

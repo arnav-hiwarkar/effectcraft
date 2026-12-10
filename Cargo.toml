@@ -11,29 +11,29 @@ rust-version = "1.95"
 repository = "https://github.com/storytold/effectcraft"
 
 [workspace.dependencies]
-craft-timeline = { git = "https://github.com/storytold/craft-libs", rev = "33be35625e252cc4f06aa375b3b428521faea37d", default-features = false }
-craft-mime = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
-craft-cms = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
-craft-pdf = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21", version = "=0.1.0", default-features = false, features = ["read"] }
-craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
-craft-jsonrpc = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
-craft-ecproj-format = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
-craft-ps = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21", default-features = false, features = ["read"] }
-craft-exr = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "241ed3863a4a269b414ace0faa41d4ee7a6a48a5" }
-craft-gif = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
-craft-tga = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "33be35625e252cc4f06aa375b3b428521faea37d" }
-craft-codepage = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
-craft-svg = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
-craft-webp = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
-craft-lottie = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
-craft-mesh = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21", default-features = false, features = ["stl", "obj", "gltf", "fbx"] }
-craft-texture = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21", default-features = false }
-craft-aep = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
-craft-doc = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
-craft-vectorcraft-format = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
+craft-timeline = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901", default-features = false }
+craft-mime = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-cms = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-pdf = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901", version = "=0.1.0", default-features = false, features = ["read"] }
+craft-docpath = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-jsonrpc = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-ecproj-format = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-ps = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901", default-features = false, features = ["read"] }
+craft-exr = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-gif = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-tga = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-codepage = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-svg = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-webp = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-lottie = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-mesh = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901", default-features = false, features = ["stl", "obj", "gltf", "fbx"] }
+craft-texture = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901", default-features = false }
+craft-aep = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-doc = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-vectorcraft-format = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
 # craft-update: app-specific pretend versions apply to startup and manual checks.
-craft-update = { git = "https://github.com/storytold/craft-libs", version = "=0.1.0", rev = "8fa4db64a9bb943520259ea95331a303ba788f21", features = ["ui"] }
-craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "1f6c3a21f85ed96f8fd4ddd5a959d4e1edbedb24" }
+craft-update = { git = "https://github.com/arnav-hiwarkar/craft-libs", version = "=0.1.0", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901", features = ["ui"] }
+craft-nightly = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
 # internal
 effectcraft-time = { path = "crates/time" }
 effectcraft-geom = { path = "crates/geom" }
@@ -98,18 +98,16 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 same-file = "1.0"
 tempfile = "3.27"
 
-# codecs + containers shared by the Craft apps (crates/media, crates/export); keep all in sync, with
-# filmcraft-media's craft-libs rev: their types cross between the two.
-craft-media = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "33be35625e252cc4f06aa375b3b428521faea37d", default-features = false, features = ["isobmff", "matroska"] }
-craft-media-source = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "33be35625e252cc4f06aa375b3b428521faea37d" }
-craft-frame = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "33be35625e252cc4f06aa375b3b428521faea37d" }
-craft-color = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "33be35625e252cc4f06aa375b3b428521faea37d" }
-craft-time = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "33be35625e252cc4f06aa375b3b428521faea37d" }
-craft-audio = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "33be35625e252cc4f06aa375b3b428521faea37d", default-features = false, features = ["aac-decode", "aac-encode", "alac-decode", "opus-decode", "opus-encode", "ac3-decode", "mp3-decode", "mpa-decode"] }
-craft-video = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "33be35625e252cc4f06aa375b3b428521faea37d", features = ["h264-decode", "h264-encode", "prores", "hevc-encode", "vp9-encode", "av1", "threads"] }
-# FilmCraft builds these too, at its rev: one build each (33be3562..8fa4db64 changed only their docs and tests).
-craft-dpx = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "33be35625e252cc4f06aa375b3b428521faea37d" }
-craft-psd = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "33be35625e252cc4f06aa375b3b428521faea37d" }
+# Codecs and containers shared with filmcraft-media (see the fork patches below).
+craft-media = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901", default-features = false, features = ["isobmff", "matroska"] }
+craft-media-source = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-frame = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-color = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-time = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-audio = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901", default-features = false, features = ["aac-decode", "aac-encode", "alac-decode", "opus-decode", "opus-encode", "ac3-decode", "mp3-decode", "mpa-decode"] }
+craft-video = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901", features = ["h264-decode", "h264-encode", "prores", "hevc-encode", "vp9-encode", "av1", "threads"] }
+craft-dpx = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-psd = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
 
 # footage decoding: FilmCraft's pure-Rust crates, pinned to a revision (plan/adr/0001).
 # Only `crates/media`, `crates/export` and `crates/interchange` may depend on these.
@@ -132,16 +130,16 @@ half = "2.7"
 # ui
 # Shared frontend components; keep this dependency above the engine boundary.
 # Shared UI and the complete egui family select reviewed immutable commits below.
-craft-ui = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
-craft-behavior = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
-craft-host = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
-craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
-craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
-craft-window = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
+craft-ui = { version = "0.1.0", git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-behavior = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-host = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-keymap = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-theme = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-window = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
 # Agents in the open window through the ArtCraft Launcher's switch: the link host and the Agents
 # page (`craft-automation`), and the CLI's live client and agent settings (`craft-control`).
-craft-automation = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
-craft-control = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
+craft-automation = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-control = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
 # `default_fonts` and `monochrome_emoji_fonts` are explicit: the app's `FontDefinitions::default()`
 # and its `✔`/`▣` chrome glyphs need both, and kittest's own dev-dependencies do not propagate.
 egui = { version = "0.37", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
@@ -253,20 +251,40 @@ lto = "thin"
 codegen-units = 1
 
 [patch.crates-io]
-hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21", version = "=0.7.2" }
-hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21", version = "=0.3.0" }
-linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "98583a57b50716aad72aa03b3088c079f8971a6b", version = "=0.5.0" }
-ecolor = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-emath = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-epaint = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-egui = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-egui-winit = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-egui_glow = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-egui_extras = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-eframe = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+hayro-syntax = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901", version = "=0.7.2" }
+hayro-jbig2 = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901", version = "=0.3.0" }
+linesweeper = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901", version = "=0.5.0" }
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+egui_extras = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
 # Patch a crate only together with the dependency that needs it: an unused patch makes the Nix
 # build, which uses vendored sources, fail (`cargo xtask lock-patches`).
-winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "3fd7ae64762f82a73b78bd24f453f82c4291067d" }
+
+# Keep the existing FilmCraft revision and share its media types with EffectCraft.
+# FilmCraft's internal timeline still requests the removed serde feature at its own pin.
+[patch."https://github.com/storytold/craft-libs"]
+craft-aaf = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-audio = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-cfb = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-dpx = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-exr = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-hdr = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-jpeg = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-media = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-media-source = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-psd = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-raw = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-sniff = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-tga = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-tiff = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-video = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
+craft-y4m = { git = "https://github.com/arnav-hiwarkar/craft-libs", rev = "fdf5d84cc8026ddcedd912755c8f5e965917b901" }
