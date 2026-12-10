@@ -340,11 +340,24 @@ impl InstanceIds {
 /// instances. Runs after every edit and when a project is opened, so each instance has one from
 /// the state that made it on.
 pub fn assign_instance_ids(project: &mut Project) {
-    let live: Vec<(ItemId, LayerId)> = project.comps().flat_map(|(cid, c)| c.layers.iter().filter(|l| group(l).is_some()).map(move |l| (*cid, l.id))).collect();
+    let comps = comp_ids(project);
+    assign_instance_ids_in(project, &comps);
+}
+
+/// [`assign_instance_ids`] for the instances in `comps` (sorted ids); every other comp keeps the
+/// identities it has. Identities of comps that are gone are dropped.
+pub fn assign_instance_ids_in(project: &mut Project, comps: &[ItemId]) {
+    let live: Vec<(ItemId, LayerId)> = comps
+        .iter()
+        .filter_map(|cid| project.comp(*cid).map(|c| (*cid, c)))
+        .flat_map(|(cid, c)| c.layers.iter().filter(|l| group(l).is_some()).map(move |l| (cid, l.id)))
+        .collect();
     if live.is_empty() && project.instance_ids.0.is_empty() {
         return;
     }
-    project.instance_ids.0.retain(|(c, l, _)| live.contains(&(*c, *l)));
+    let ids = &mut project.instance_ids.0;
+    let items = &project.items;
+    ids.retain(|(c, l, _)| matches!(items.get(c).map(|i| &i.kind), Some(ItemKind::Comp(_))) && (comps.binary_search(c).is_err() || live.contains(&(*c, *l))));
     for (c, l) in live {
         if project.instance_ids.get(c, l).is_none() {
             project.instance_ids.0.push((c, l, InstanceIds::mint()));
@@ -384,9 +397,8 @@ pub fn linkable(a: &Property, b: &Property) -> bool {
 /// The properties a control drives stay equal: when this edit (`before` → `p`) changed one of
 /// them, its value and keyframes (moved to each layer's time) go to all the others; otherwise
 /// the main property's do.
-fn sync_links(before: &Project, p: &mut Project) {
-    let ids: Vec<ItemId> = p.comps().map(|(i, _)| *i).collect();
-    for cid in ids {
+fn sync_links(before: &Project, p: &mut Project, comps: &[ItemId]) {
+    for &cid in comps {
         let Some(comp) = p.comp(cid) else { continue };
         let Some(eg) = &comp.essential else { continue };
         let old = before.comp(cid);
@@ -567,9 +579,8 @@ fn find_prop_mut<'a>(nodes: &'a mut [Node], m: &str) -> Option<&'a mut Property>
 
 /// An instance's mirror property edited in this edit passes its value to its master (the
 /// group build then copies the master back to every mirror).
-fn propagate_mirrors(before: &Project, after: &mut Project) {
-    let ids: Vec<ItemId> = after.comps().map(|(i, _)| *i).collect();
-    for cid in ids {
+fn propagate_mirrors(before: &Project, after: &mut Project, comps: &[ItemId]) {
+    for &cid in comps {
         let (Some(comp), Some(old_comp)) = (after.comp(cid), before.comp(cid)) else { continue };
         let mut writes: Vec<(usize, String, Property)> = vec![];
         for (i, l) in comp.layers.iter().enumerate() {
@@ -607,9 +618,8 @@ fn propagate_mirrors(before: &Project, after: &mut Project) {
 }
 
 /// Master properties the user changed in this edit (`before` → `after`) become overridden.
-fn mark_overrides(before: &Project, after: &mut Project) {
-    let ids: Vec<ItemId> = after.comps().map(|(i, _)| *i).collect();
-    for cid in ids {
+fn mark_overrides(before: &Project, after: &mut Project, comps: &[ItemId]) {
+    for &cid in comps {
         let Some(comp) = after.comp(cid) else { continue };
         let Some(old_comp) = before.comp(cid) else { continue };
         let mut changes: Vec<(LayerId, Vec<Uid>)> = vec![];
@@ -653,12 +663,18 @@ fn mark_overrides(before: &Project, after: &mut Project) {
 /// After an edit: mark changed master properties as overridden, then add, update or remove the
 /// Essential Properties groups of every precomp layer so they match their comp's controls.
 pub fn sync_project(before: &Project, after: &mut Project) {
-    sync_links(before, after);
-    propagate_mirrors(before, after);
-    mark_overrides(before, after);
-    let ids: Vec<ItemId> = after.comps().map(|(i, _)| *i).collect();
+    let comps = comp_ids(after);
+    sync_comps(before, after, &comps);
+}
+
+/// [`sync_project`] for the layers of `comps` (sorted ids) only. Equal to it when every other
+/// comp, and everything that comp uses ([`comps_using`]), is unchanged and already in step.
+pub fn sync_comps(before: &Project, after: &mut Project, comps: &[ItemId]) {
+    sync_links(before, after, comps);
+    propagate_mirrors(before, after, comps);
+    mark_overrides(before, after, comps);
     let mut next = after.next_id;
-    for cid in ids {
+    for &cid in comps {
         let Some(comp) = after.comp(cid) else { continue };
         let mut updates: Vec<(usize, Option<PropGroup>)> = vec![];
         for (i, l) in comp.layers.iter().enumerate() {
@@ -907,6 +923,39 @@ pub fn instance_media(layer: &Layer) -> Vec<ItemId> {
             }
         });
     }
+    out
+}
+
+/// The ids of the comps of `project`, in order.
+fn comp_ids(project: &Project) -> Vec<ItemId> {
+    project.comps().map(|(i, _)| *i).collect()
+}
+
+/// The comps whose own data or derived data can depend on one of `items`: those of `items` that
+/// are comps, and every comp that uses one of them as a layer source or instance media, directly
+/// or through other comps (the reverse of [`dependencies`]). Sorted.
+pub fn comps_using(project: &Project, items: impl IntoIterator<Item = ItemId>) -> Vec<ItemId> {
+    let mut users: std::collections::HashMap<ItemId, Vec<ItemId>> = std::collections::HashMap::new();
+    for (cid, c) in project.comps() {
+        for l in c.layers.iter() {
+            for item in l.source.item().into_iter().chain(instance_media(l)) {
+                users.entry(item).or_default().push(*cid);
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = vec![];
+    let mut stack: Vec<ItemId> = items.into_iter().collect();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if project.comp(id).is_some() {
+            out.push(id);
+        }
+        stack.extend(users.get(&id).into_iter().flatten().copied());
+    }
+    out.sort();
     out
 }
 

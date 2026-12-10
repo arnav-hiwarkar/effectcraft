@@ -59,24 +59,28 @@ impl Session {
         f(&mut p, &mut st)?;
         // Layer styles: one Global Light per comp, whichever layer edited it.
         effectcraft_project::styles::sync_global_light(&before, &mut p);
+        // The passes below visit the comps this edit can affect, or every comp when the state
+        // before it was not one an edit synchronized.
+        let comps = edit_scope(self.history.reconciled.as_ref(), &before, &p).unwrap_or_else(|| p.comps().map(|(id, _)| *id).collect());
+        let held = comp_allocations(&p, &comps);
         // Essential Properties of precomp layers follow their comps' Essential Graphics.
-        effectcraft_project::essential::sync_project(&before, &mut p);
+        effectcraft_project::essential::sync_comps(&before, &mut p, &comps);
         // Every template instance has an identity, so a caller can tell when its instance is gone.
-        effectcraft_project::essential::assign_instance_ids(&mut p);
+        effectcraft_project::essential::assign_instance_ids_in(&mut p, &comps);
         // Warp Stabilizer analyses made from other frames are cleared (and queued again).
-        for w in warp::invalidate(&before, &mut p) {
+        for w in warp::invalidate(&before, &mut p, &comps) {
             if !self.warp_pending.contains(&w) {
                 self.warp_pending.push(w);
             }
         }
         // So are 3D Camera Tracker tracks (and solves made with other settings).
-        for w in camera_track::invalidate(&before, &mut p) {
+        for w in camera_track::invalidate(&before, &mut p, &comps) {
             if !self.camera_pending.contains(&w) {
                 self.camera_pending.push(w);
             }
         }
         // Roto Brush Input Keys follow the frames; edited instances propagate again.
-        for r in roto::sync(&before, &mut p) {
+        for r in roto::sync(&before, &mut p, &comps) {
             if !self.roto_pending.contains(&r) {
                 self.roto_pending.push(r);
             }
@@ -98,6 +102,8 @@ impl Session {
         self.project = Arc::new(p);
         self.state = st;
         self.bump();
+        let unsettled = written_comps(&self.project, held);
+        self.history.reconciled = Some(crate::history::Reconciled { project: Arc::downgrade(&self.project), unsettled });
         Ok(())
     }
 
@@ -320,6 +326,49 @@ impl Session {
     }
 }
 
+/// The comps an edit from `before` to `p` can affect, sorted: the comps it changed, added or
+/// removed, those the synchronization of `before` left unsettled, and every comp using one of them
+/// or a changed footage or solid item ([`effectcraft_project::essential::comps_using`]). `None`
+/// when `before` is not the state the last edit synchronized, or the edit changed project-wide
+/// settings: then every comp is synchronized, which also repairs derived data a file or an
+/// outside change left stale.
+fn edit_scope(reconciled: Option<&crate::history::Reconciled>, before: &Arc<Project>, p: &Project) -> Option<Vec<ItemId>> {
+    let reconciled = reconciled.filter(|r| r.is(before))?;
+    if p.schema != before.schema || p.settings != before.settings {
+        return None;
+    }
+    let same = |a: &effectcraft_project::Item, b: &effectcraft_project::Item| {
+        let kind = match (&a.kind, &b.kind) {
+            (effectcraft_project::ItemKind::Comp(x), effectcraft_project::ItemKind::Comp(y)) => Arc::ptr_eq(x, y),
+            (x, y) => x == y,
+        };
+        kind && a.name == b.name && a.label == b.label && a.comment == b.comment && a.parent == b.parent && a.proxy == b.proxy
+    };
+    let changed = p.items.iter().filter(|&(id, it)| before.items.get(id).is_none_or(|b| !same(b, it))).map(|(id, _)| *id);
+    let removed = before.items.keys().filter(|&id| !p.items.contains_key(id)).copied();
+    let seeds: Vec<ItemId> = changed.chain(removed).chain(reconciled.unsettled.iter().copied()).collect();
+    Some(effectcraft_project::essential::comps_using(p, seeds))
+}
+
+/// The allocations of `comps` in `p`, held so that a pass writing one copies it.
+fn comp_allocations(p: &Project, comps: &[ItemId]) -> Vec<(ItemId, Arc<effectcraft_project::Comp>)> {
+    comps
+        .iter()
+        .filter_map(|id| match &p.items.get(id)?.kind {
+            effectcraft_project::ItemKind::Comp(c) => Some((*id, c.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The comps of `held` that `p` no longer shares: the synchronization wrote them.
+fn written_comps(p: &Project, held: Vec<(ItemId, Arc<effectcraft_project::Comp>)>) -> Vec<ItemId> {
+    held.into_iter()
+        .filter(|(id, c)| !matches!(p.items.get(id).map(|i| &i.kind), Some(effectcraft_project::ItemKind::Comp(now)) if Arc::ptr_eq(c, now)))
+        .map(|(id, _)| id)
+        .collect()
+}
+
 /// Bring effect instances saved by earlier versions up to date with the effect registry
 /// (renamed / regrouped / added parameters, reordered popups; see
 /// [`effectcraft_effects::migrate`]), and a project from before
@@ -380,10 +429,13 @@ pub fn upgrade_effects(p: &mut Project) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use effectcraft_project::{Comp, ItemKind, LayerSource, build};
+    use effectcraft_project::essential::{self, EgControl, EgKind, EssentialGraphics};
+    use effectcraft_project::{Comp, ItemId, ItemKind, LayerSource, Solid, Value, build};
     use effectcraft_time::{FrameRate, Tick};
+    use serde_json::json;
 
-    use super::{Arc, Project, Session};
+    use super::{Arc, Project, Session, edit_scope};
+    use crate::history::Reconciled;
 
     #[test]
     fn editing_a_200_layer_comp_preserves_undo_and_redo_across_no_ops() {
@@ -432,5 +484,254 @@ mod tests {
         assert!(session.project.same_content(&after));
         assert!(session.is_dirty());
         assert!(!session.redo());
+    }
+
+    /// The id of the one control each template comp exposes (its first layer's Opacity).
+    const CONTROL: u64 = 1;
+
+    /// A 20-comp project of 200 layers (10 per comp). Template `a` exposes its first layer's
+    /// Opacity and comp `b` instances it; `c` nests `b`. Comp `d` uses solid `solid` and `e`
+    /// nests `d`. Template `t` is instanced by comp `u`, which nothing above uses. The other 13
+    /// comps hold nulls. Instance groups are in step, as an edit leaves them.
+    struct Fixture {
+        project: Project,
+        a: ItemId,
+        b: ItemId,
+        c: ItemId,
+        d: ItemId,
+        e: ItemId,
+        solid: ItemId,
+        u: ItemId,
+        nulls: Vec<ItemId>,
+    }
+
+    fn comp_of(project: &mut Project, name: &str, first: LayerSource) -> ItemId {
+        let mut comp = Comp::new(64, 64, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+        for index in 0..10 {
+            let source = if index == 0 { first.clone() } else { LayerSource::Null };
+            let layer = build::layer(project, &comp, &format!("{name} {index}"), source, (64, 64), None);
+            comp.layers.push(layer);
+        }
+        project.add_item(name, Default::default(), None, ItemKind::Comp(comp.into()))
+    }
+
+    fn template(project: &mut Project, name: &str) -> ItemId {
+        let id = comp_of(project, name, LayerSource::Null);
+        let comp = project.comp_mut(id).unwrap();
+        let layer = &comp.layers[0];
+        let prop = layer.props.prop("transform/opacity").unwrap().uid;
+        let control = EgControl { id: CONTROL, name: "Opacity".into(), kind: EgKind::Property { layer: layer.id, prop, links: vec![] }, as_type: None };
+        comp.essential = Some(EssentialGraphics { name: name.into(), controls: vec![control] });
+        id
+    }
+
+    fn fixture() -> Fixture {
+        let mut project = Project::default();
+        let a = template(&mut project, "A");
+        let b = comp_of(&mut project, "B", LayerSource::Comp { item: a });
+        let c = comp_of(&mut project, "C", LayerSource::Comp { item: b });
+        let solid = project.add_item("Solid", Default::default(), None, ItemKind::Solid(Solid { color: [1.0; 3], width: 64, height: 64, pixel_aspect: 1.0 }));
+        let d = comp_of(&mut project, "D", LayerSource::Solid { item: solid });
+        let e = comp_of(&mut project, "E", LayerSource::Comp { item: d });
+        let t = template(&mut project, "T");
+        let u = comp_of(&mut project, "U", LayerSource::Comp { item: t });
+        let nulls = (0..13).map(|i| comp_of(&mut project, &format!("N{i}"), LayerSource::Null)).collect();
+        essential::sync_project(&project.clone(), &mut project);
+        assert_eq!(project.comps().count(), 20);
+        assert_eq!(project.comps().map(|(_, c)| c.layers.len()).sum::<usize>(), 200);
+        Fixture { project, a, b, c, d, e, solid, u, nulls }
+    }
+
+    fn instance_value(project: &Project, comp: ItemId) -> Option<Value> {
+        let layer = &project.comp(comp)?.layers[0];
+        Some(essential::group(layer)?.get(&essential::match_id(CONTROL))?.value.clone())
+    }
+
+    fn set_opacity(project: &mut Project, comp: ItemId, v: f64) {
+        project.comp_mut(comp).unwrap().layers[0].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(v);
+    }
+
+    /// Drops comp `u`'s instance group: derived data a full synchronization restores.
+    fn drop_instance_group(project: &mut Project, u: ItemId) {
+        let layer = &mut project.comp_mut(u).unwrap().layers[0];
+        layer.props.children.retain(|n| n.match_id() != essential::GROUP);
+    }
+
+    fn session(project: Project) -> Session {
+        let mut s = Session::new();
+        s.replace_project(project, None);
+        s
+    }
+
+    /// Edits both sessions alike; `full` is first made to forget the state it synchronized.
+    fn edit_both(scoped: &mut Session, full: &mut Session, f: impl Fn(&mut Project)) {
+        full.history.reconciled = None;
+        for s in [&mut *scoped, &mut *full] {
+            s.edit("Edit", None, |p, _| {
+                f(p);
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert!(scoped.project.same_content(&full.project));
+        assert_eq!(scoped.warp_pending, full.warp_pending);
+        assert_eq!(scoped.camera_pending, full.camera_pending);
+        assert_eq!(scoped.roto_pending, full.roto_pending);
+    }
+
+    #[test]
+    fn scoped_edits_match_the_full_synchronization_on_a_20_comp_project() {
+        let fx = fixture();
+        let (mut scoped, mut full) = (session(fx.project.clone()), session(fx.project.clone()));
+        // The first edit after opening synchronizes everything; later ones are scoped.
+        edit_both(&mut scoped, &mut full, |p| p.comp_mut(fx.nulls[0]).unwrap().layers[1].name = "Warm".into());
+        let ids = |s: &Session| {
+            (
+                s.project.instance_ids.get(fx.b, s.project.comp(fx.b).unwrap().layers[0].id),
+                s.project.instance_ids.get(fx.u, s.project.comp(fx.u).unwrap().layers[0].id),
+            )
+        };
+        let (b_id, u_id) = ids(&scoped);
+        assert!(b_id.is_some() && u_id.is_some());
+
+        // A master property edit in A refreshes B's instance (HOT-10).
+        let before = scoped.project.clone();
+        edit_both(&mut scoped, &mut full, |p| set_opacity(p, fx.a, 40.0));
+        assert_eq!(instance_value(&scoped.project, fx.b), Some(Value::Scalar(40.0)));
+        assert_ne!(instance_value(&before, fx.b), instance_value(&scoped.project, fx.b));
+        for id in fx.nulls.iter().chain([&fx.u, &fx.d, &fx.e]) {
+            let (was, now) = (before.items.get(id).unwrap(), scoped.project.items.get(id).unwrap());
+            assert!(matches!((&was.kind, &now.kind), (ItemKind::Comp(x), ItemKind::Comp(y)) if Arc::ptr_eq(x, y)), "comp {id:?} was left alone");
+        }
+        assert_eq!(ids(&scoped), (b_id, u_id), "instances keep their identities");
+
+        // A Warp Stabilizer applied in D is queued in both; a solid edit reaches D and E.
+        full.history.reconciled = None;
+        for s in [&mut scoped, &mut full] {
+            let layer = s.project.comp(fx.d).unwrap().layers[0].id;
+            s.execute("effect.apply", json!({"effect": effectcraft_effects::warp_stab::ID, "layers": [layer.0], "comp": fx.d.0})).unwrap();
+        }
+        assert!(!scoped.warp_pending.is_empty());
+        assert_eq!(scoped.warp_pending, full.warp_pending);
+        edit_both(&mut scoped, &mut full, |p| {
+            if let Some(ItemKind::Solid(s)) = p.items.get_mut(&fx.solid).map(|i| &mut i.kind) {
+                s.color = [0.5; 3];
+            }
+        });
+        // An instance override in B, then an edit in an unrelated comp, then master edits again.
+        edit_both(&mut scoped, &mut full, |p| {
+            let layer = &mut p.comp_mut(fx.b).unwrap().layers[0];
+            let g = layer.props.sub_mut(essential::GROUP).unwrap();
+            g.get_mut(&essential::match_id(CONTROL)).unwrap().value = Value::Scalar(70.0);
+        });
+        edit_both(&mut scoped, &mut full, |p| p.comp_mut(fx.nulls[5]).unwrap().layers[3].name = "Other".into());
+        edit_both(&mut scoped, &mut full, |p| set_opacity(p, fx.a, 10.0));
+        assert_eq!(instance_value(&scoped.project, fx.b), Some(Value::Scalar(70.0)), "the override stays");
+        edit_both(&mut scoped, &mut full, |p| {
+            p.items.remove(&fx.c);
+        });
+        assert_eq!(ids(&scoped), (b_id, u_id));
+    }
+
+    #[test]
+    fn the_scope_follows_users_transitively_and_unsettled_comps() {
+        let fx = fixture();
+        let mut s = session(fx.project);
+        s.edit("Warm", None, |p, _| {
+            p.comp_mut(fx.nulls[0]).unwrap().layers[1].name = "Warm".into();
+            Ok(())
+        })
+        .unwrap();
+        let scope_of = |s: &Session, f: &dyn Fn(&mut Project)| {
+            let mut p = (*s.project).clone();
+            f(&mut p);
+            edit_scope(s.history.reconciled.as_ref(), &s.project, &p)
+        };
+        let solid = |p: &mut Project| {
+            if let Some(ItemKind::Solid(s)) = p.items.get_mut(&fx.solid).map(|i| &mut i.kind) {
+                s.color = [0.0; 3];
+            }
+        };
+        assert_eq!(scope_of(&s, &solid), Some(vec![fx.d, fx.e]));
+        let null = |p: &mut Project| p.comp_mut(fx.nulls[1]).unwrap().layers[2].name = "Moved".into();
+        assert_eq!(scope_of(&s, &null), Some(vec![fx.nulls[1]]));
+        let master = |p: &mut Project| set_opacity(p, fx.a, 25.0);
+        assert_eq!(scope_of(&s, &master), Some(vec![fx.a, fx.b, fx.c]));
+        // The master edit wrote B: the next edit, wherever it is, synchronizes B and C again.
+        s.edit("Master", None, |p, _| {
+            set_opacity(p, fx.a, 25.0);
+            Ok(())
+        })
+        .unwrap();
+        assert!(s.history.reconciled.as_ref().unwrap().unsettled.contains(&fx.b));
+        assert_eq!(scope_of(&s, &null), Some(vec![fx.b, fx.c, fx.nulls[1]]));
+        // An edit that writes nothing derived settles them.
+        s.edit("Null", None, |p, _| {
+            null(p);
+            Ok(())
+        })
+        .unwrap();
+        let null2 = |p: &mut Project| p.comp_mut(fx.nulls[2]).unwrap().layers[2].name = "Moved".into();
+        assert_eq!(scope_of(&s, &null2), Some(vec![fx.nulls[2]]));
+    }
+
+    #[test]
+    fn an_edit_skips_comps_it_cannot_affect() {
+        let fx = fixture();
+        let mut stale = fx.project.clone();
+        drop_instance_group(&mut stale, fx.u);
+        let mut s = session(stale);
+        // Claim the opened state was synchronized: only the comps the edit reaches are visited,
+        // so U's missing group stays missing while B's instance follows A.
+        s.history.reconciled = Some(Reconciled { project: Arc::downgrade(&s.project), unsettled: vec![] });
+        s.edit("Master", None, |p, _| {
+            set_opacity(p, fx.a, 40.0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(instance_value(&s.project, fx.b), Some(Value::Scalar(40.0)));
+        assert_eq!(instance_value(&s.project, fx.u), None);
+    }
+
+    #[test]
+    fn opened_or_outside_changed_states_are_synchronized_in_full() {
+        let fx = fixture();
+        let mut stale = fx.project.clone();
+        drop_instance_group(&mut stale, fx.u);
+        // Opened: nothing synchronized it.
+        let mut s = session(stale);
+        s.edit("Master", None, |p, _| {
+            set_opacity(p, fx.a, 40.0);
+            Ok(())
+        })
+        .unwrap();
+        assert!(instance_value(&s.project, fx.u).is_some(), "the opened state is repaired");
+        // Changed outside an edit after one synchronized it.
+        drop_instance_group(Arc::make_mut(&mut s.project), fx.u);
+        s.edit("Master", None, |p, _| {
+            set_opacity(p, fx.a, 30.0);
+            Ok(())
+        })
+        .unwrap();
+        assert!(instance_value(&s.project, fx.u).is_some(), "the changed state is repaired");
+        // Undone to a state with stale data, then edited.
+        let mut t = session({
+            let mut p = fx.project.clone();
+            drop_instance_group(&mut p, fx.u);
+            p
+        });
+        t.history.reconciled = Some(Reconciled { project: Arc::downgrade(&t.project), unsettled: vec![] });
+        t.edit("Master", None, |p, _| {
+            set_opacity(p, fx.a, 40.0);
+            Ok(())
+        })
+        .unwrap();
+        assert!(t.undo());
+        t.edit("Master", None, |p, _| {
+            set_opacity(p, fx.a, 20.0);
+            Ok(())
+        })
+        .unwrap();
+        assert!(instance_value(&t.project, fx.u).is_some(), "an undone state is repaired");
     }
 }
