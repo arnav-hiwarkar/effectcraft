@@ -334,6 +334,7 @@ fn handle_method(app: &mut EffectcraftApp, ctx: &egui::Context, method: &str, p:
         "ui.viewer.hit" => viewer_hit(app, ctx, p),
         "ui.timeline.locate" => timeline_locate(app, p),
         "ui.playback" => playback(app, p, now),
+        "ui.perf" => perf(app, p, now),
         "ui.screenshot" => screenshot(app, ctx, p),
         "render.frame" => render_frame(app, p),
         "ui.resize" => resize(ctx, p),
@@ -776,6 +777,25 @@ fn playback(app: &mut EffectcraftApp, p: &Value, now: f64) -> Outcome {
     )
 }
 
+/// `ui.perf`: open (`start`), read (`snapshot`, the default) or read and close (`stop`) the
+/// UI-pass measurement window ([`crate::app::perf_probe`]).
+fn perf(app: &mut EffectcraftApp, p: &Value, now: f64) -> Outcome {
+    match p.get("action").and_then(Value::as_str).unwrap_or("snapshot") {
+        "start" => {
+            app.perf_probe.start(now);
+            ok(Value::Null)
+        }
+        action @ ("snapshot" | "stop") => {
+            let Some(v) = app.perf_probe.snapshot(now) else { return err("no measurement window: send ui.perf {\"action\": \"start\"} first") };
+            if action == "stop" {
+                app.perf_probe.stop();
+            }
+            ok(v)
+        }
+        a => err(format!("unknown action `{a}` (start, snapshot or stop)")),
+    }
+}
+
 /// Resolves the capture target — a named panel, an element id, or the whole window — and
 /// returns [`Outcome::Retry`] while a requested panel or element is not registered, so a
 /// missing target is never silently captured as the window. Requests a repaint without raising
@@ -814,7 +834,7 @@ fn screenshot(app: &mut EffectcraftApp, ctx: &egui::Context, p: &Value) -> Outco
         });
     }
     // Request a repaint without raising the window or taking keyboard focus.
-    app.raise_for_control(ctx);
+    ctx.request_repaint();
     let inline = cfg!(target_arch = "wasm32") || p.get("base64").and_then(Value::as_bool).unwrap_or(false);
     let path = match s("path") {
         Some(path) => Some(path.to_string()),
