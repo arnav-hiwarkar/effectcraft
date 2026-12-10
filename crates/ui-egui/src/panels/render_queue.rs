@@ -627,7 +627,6 @@ fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::P
         }
         app.auto.add("renderQueue.stop", stop_b, "Stop");
     }
-    // Progress bar.
     let bar = Rect::from_min_max(pos2(x0, render_b.min.y + 4.0), pos2(nb.min.x - 16.0, render_b.max.y - 4.0));
     p.rect_filled(bar, 3.0, t.field_bg);
     p.rect_stroke(bar, 3.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
@@ -1011,7 +1010,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let order: Vec<u64> = queue.iter().map(|i| i.id).collect();
     let picked = sel.in_order(&order);
 
-    // Current Render strip
     let top = Rect::from_min_size(rect.min, vec2(rect.width(), TOP_H));
     p.rect_filled(top, 0.0, t.tl_ruler_bg);
     current_render_strip(app, ui, &p, top, &rq, &mut actions);
