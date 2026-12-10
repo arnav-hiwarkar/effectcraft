@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   demo:
-    uses: arnav-hiwarkar/craft-common-actions/.github/workflows/bench-gate.yml@xc/base
+    uses: arnav-hiwarkar/craft-common-actions/.github/workflows/bench-gate.yml@7c32379b6b0dc92515018f6c87442f957b48a6ea
     with:
       base-sha: ${{ github.sha }}
       head-sha: ${{ github.sha }}
