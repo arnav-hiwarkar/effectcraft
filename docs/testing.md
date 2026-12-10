@@ -372,9 +372,9 @@ explicit Rayon counts separately, and summaries carry the pins from the last raw
 count. Use raw rows when checking individual repetitions. `--compare` continues to compare
 timings and resource measurements.
 
-On fork CI, run the CLI-backed UI/text test tag after building the CLI. The test checks PNG and
-MP4 pins across the matrix, confirms PNG frames differ during the animation, and checks coverage
-for both thread counts. The ordinary xtask suite checks sequence order and incomplete output.
+The workspace PR gate runs the CLI-backed UI/text test using the binary built by nextest
+for the workspace. The test checks PNG and MP4 pins across the matrix and confirms PNG frames
+differ during the animation. The xtask suite also checks sequence order and incomplete output.
 The MP4 test varies Rayon scheduling. H.264 also has an encoder pool whose size follows the
 CPUs available to the process. To check for different H.264 slice layouts, repeat the same
 render with different allowed CPU sets, for example with Linux `taskset`.
@@ -382,8 +382,7 @@ render with different allowed CPU sets, for example with Linux `taskset`.
 ```sh
 cargo build --locked --release -p effectcraft-cli --target-dir "$PWD/target"
 EFFECTCRAFT_BENCH_CLI="$PWD/target/release/effectcraft-cli" \
-  cargo test --locked -p xtask --bin xtask -- bench::tests::pin_matrix_live --ignored --exact
-cargo test --locked -p xtask
+  cargo test --locked -p xtask
 ```
 
 ## Unexpected desktop exit diagnostics

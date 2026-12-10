@@ -1317,12 +1317,25 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "fork CI live gate: requires a built effectcraft-cli in EFFECTCRAFT_BENCH_CLI"]
     fn pin_matrix_live() {
-        let bin = std::env::var("EFFECTCRAFT_BENCH_CLI").expect("set EFFECTCRAFT_BENCH_CLI to the built CLI path");
+        let bin = if let Some(bin) = std::env::var_os("EFFECTCRAFT_BENCH_CLI") {
+            PathBuf::from(bin)
+        } else if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            // Workspace nextest builds the CLI for its integration tests, in the profile
+            // directory above this test binary's deps directory.
+            let test = std::env::current_exe().unwrap();
+            let profile = test.parent().and_then(Path::parent).expect("workspace test binary has a profile directory");
+            profile.join(format!("effectcraft-cli{}", std::env::consts::EXE_SUFFIX))
+        } else {
+            eprintln!("live matrix needs a built effectcraft-cli in EFFECTCRAFT_BENCH_CLI");
+            return;
+        };
+        assert!(bin.is_file(), "live pin matrix needs the workspace CLI binary at {}", bin.display());
+        let bin = std::path::absolute(bin).unwrap();
+        let bin = bin.to_str().expect("CLI path is not UTF-8");
         for (format, count) in [("png", 3), ("mp4", 1)] {
             let root = tempfile::tempdir().unwrap();
-            let args = ["--pin-matrix", "--scenario", "ui-text", "--repeat", "2", "--frames", "3", "--format", format, "--bin", &bin];
+            let args = ["--pin-matrix", "--scenario", "ui-text", "--repeat", "2", "--frames", "3", "--format", format, "--bin", bin];
             run(root.path(), &args.map(str::to_string)).unwrap();
             let rows = read_jsonl(&root.path().join("target/bench/results.jsonl")).unwrap();
             for threads in [2, 10] {
