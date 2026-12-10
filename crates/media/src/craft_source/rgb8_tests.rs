@@ -64,7 +64,7 @@ fn packed_rgb_keeps_stride_aperture_rotation_and_straight_alpha() -> TestResult 
     let aperture = isobmff::CleanAperture { width: (1, 1), height: (3, 1), horiz_offset: (0, 1), vert_offset: (0, 1) };
     let presentation = FramePresentation { aperture: Some(aperture), rotation: 1, ..presentation() };
     let pts = Tick::from_units(4, 25);
-    let frame = to_craft_frame(decoded, presentation, pts)?;
+    let frame = to_craft_frame(decoded, CodecId::Ffv1, presentation, pts)?;
     assert_eq!((frame.width, frame.height, frame.par, frame.pts), (3, 1, (2, 3), pts));
     assert_eq!(frame.color, ColorInfo::SRGB_FULL);
     let PixelData::Rgba8(pixels) = &frame.data else { panic!("expected packed RGBA8") };
@@ -75,9 +75,24 @@ fn packed_rgb_keeps_stride_aperture_rotation_and_straight_alpha() -> TestResult 
 #[test]
 fn limited_range_high_depth_rgb_remains_unsupported() -> TestResult {
     let channel = Plane::packed(1, 1, 10, Samples::U16(vec![900]))?;
-    let decoded = DecodedVideoFrame::new(1, 1, ColorFamily::Rgb, Subsampling::S444, vec![channel; 3], None)?;
+    let mut decoded = DecodedVideoFrame::new(1, 1, ColorFamily::Rgb, Subsampling::S444, vec![channel; 3], None)?;
+    decoded.color.matrix = 0; // The shared DNx RGB decoder sets only the identity matrix.
     let color = ColorInfo { range: Range::Limited, ..ColorInfo::SRGB_FULL };
     let presentation = FramePresentation { container_color: Some(color), ..presentation() };
-    assert!(matches!(to_craft_frame(decoded, presentation, Tick::ZERO), Err(MediaError::Unsupported(_))));
+    assert!(matches!(to_craft_frame(decoded, CodecId::Dnxhd, presentation, Tick::ZERO), Err(MediaError::Unsupported(_))));
+    Ok(())
+}
+
+#[test]
+fn rgb_stream_full_range_overrides_a_limited_container() -> TestResult {
+    let channel = Plane::packed(1, 1, 10, Samples::U16(vec![512]))?;
+    let mut decoded = DecodedVideoFrame::new(1, 1, ColorFamily::Rgb, Subsampling::S444, vec![channel; 3], None)?;
+    decoded.color = ColorTags { full_range: true, ..ColorTags::UNSPECIFIED };
+    let limited = ColorInfo { range: Range::Limited, ..ColorInfo::SRGB_FULL };
+    let presentation = FramePresentation { container_color: Some(limited), ..presentation() };
+    let frame = to_craft_frame(decoded.clone(), CodecId::Vp9, presentation, Tick::ZERO)?;
+    assert_eq!(frame.color.range, Range::Full);
+    assert!(matches!(frame.data, PixelData::RgbaF32(_)));
+
     Ok(())
 }
