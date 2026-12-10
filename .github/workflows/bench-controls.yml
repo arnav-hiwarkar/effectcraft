@@ -1,0 +1,26 @@
+name: EffectCraft A/B gate controls
+
+on:
+  pull_request:
+    branches: [xc/base]
+    types: [synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  control:
+    if: github.repository == 'arnav-hiwarkar/effectcraft' && github.head_ref == 'xc/P1-EC-BENCH'
+    uses: ./.github/workflows/bench.yml
+    with:
+      base-sha: ${{ github.event.pull_request.head.sha }}
+      head-sha: ${{ github.event.pull_request.head.sha }}
+
+  seeded:
+    if: github.repository == 'arnav-hiwarkar/effectcraft' && github.head_ref == 'xc/P1-EC-BENCH'
+    uses: ./.github/workflows/bench.yml
+    with:
+      base-sha: ${{ github.event.pull_request.head.sha }}
+      head-sha: ${{ github.event.pull_request.head.sha }}
+      adapter: .github/scripts/export-bench-seed.sh
+      artifact-name: ec-t0-seeded-cpu
