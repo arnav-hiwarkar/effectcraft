@@ -342,7 +342,7 @@ fn steps(plan: &Plan, pkgs: &[Pkg], nextest: bool, shard: Option<crate::Shard>) 
         v.push(Step {
             label: format!("clippy ({n})"),
             leg: Leg::Lint,
-            cmd: Some(cargo(&["clippy", "--all-targets"], &aff, &["--", "-D", "warnings"])),
+            cmd: Some(cargo(&["clippy", "--all-targets", "--keep-going"], &aff, &["--", "-D", "warnings"])),
             check: None,
             shows: Ok(vec![]),
         });

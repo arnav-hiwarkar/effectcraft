@@ -926,7 +926,7 @@ fn ci(part: Part, shard: Option<Shard>) -> Result<(), String> {
     let stages: [(&str, Leg, &dyn Fn() -> Result<(), String>); 10] = [
         ("audio backend", Leg::Both, &audio_backend),
         ("fmt", Leg::Lint, &|| run(Command::new(env!("CARGO")).args(["fmt", "--check"]))),
-        ("clippy", Leg::Lint, &|| run(Command::new(env!("CARGO")).args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))),
+        ("clippy", Leg::Lint, &|| run(Command::new(env!("CARGO")).args(["clippy", "--workspace", "--all-targets", "--keep-going", "--", "-D", "warnings"]))),
         ("tests", Leg::Tests, &tests),
         ("pdf-deps", Leg::Lint, &|| pdf_deps::run(&root())),
         ("lock-patches", Leg::Lint, &|| lock_patches::run(&root())),

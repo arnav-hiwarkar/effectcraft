@@ -23,12 +23,19 @@ jobs:
   quick:
     uses: arnav-hiwarkar/craft-common-actions/.github/workflows/gate.yml@xc/base
     with:
-      # One leg: no lint leg, no shards. The same cache inputs as ci.yml's gate, so this leg restores
-      # the entry the xc/base push saved (cache job `gate`).
+      # Two parallel legs, no shards: the gate leg runs the affected tests and restores the entry the
+      # xc/base push saved (cache job `gate`, the same cache inputs as ci.yml's gate); the lint leg
+      # (`lint (ubuntu-latest)`, its own `lint` cache entry, as ci.yml's) runs the gate's unreached
+      # .rs check, Packaging lint's nightly source contracts when packaging/ or .github/ changed, and
+      # `cargo xtask ci --affected --lint`.
       command: >-
         git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA"
-        && cargo xtask ci --affected --lint --base HEAD^1
         && cargo xtask ci --affected --tests --base HEAD^1
+      lint-command: >-
+        git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA"
+        && { [ -z "$(git diff --name-only HEAD^1 HEAD -- packaging .github)" ]
+        || python3 packaging/nightly-tests.py; }
+        && cargo xtask ci --affected --lint --base HEAD^1
       dev-strip: true
       dev-debug: "0"
       cache-workspace-crates: true
