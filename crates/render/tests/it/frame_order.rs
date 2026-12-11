@@ -141,7 +141,7 @@ fn frames_are_the_same_in_any_render_order() {
     assert_same("sequential", &reference, &frames);
     assert!(cache.stats().hits > 0, "the shared layer cache was never used");
 
-    // 7 is coprime with 24: every frame once, neighbours far apart, the last frame early.
+    // 7 is coprime with 24: every frame once, neighbouring frames far apart.
     let shuffled: Vec<usize> = (0..FRAMES).map(|i| (i * 7 + 5) % FRAMES).rev().collect();
     let (frames, _) = in_order(&p, cid, &shuffled);
     assert_same("shuffled", &reference, &frames);
