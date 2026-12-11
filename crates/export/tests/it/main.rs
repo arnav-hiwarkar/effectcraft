@@ -20,6 +20,7 @@ mod opus_roundtrip;
 mod prores_color;
 mod render_settings;
 mod roundtrip;
+mod sequence_bytes;
 mod support;
 mod targa_sequence;
 mod uncompressed_mov;

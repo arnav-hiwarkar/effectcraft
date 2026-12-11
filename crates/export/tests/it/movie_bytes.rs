@@ -19,7 +19,7 @@ fn fnv1a(data: &[u8]) -> u64 {
     data.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
-fn project() -> (Project, ItemId) {
+pub(crate) fn project() -> (Project, ItemId) {
     let mut p = Project::default();
     let mut comp = Comp::new(160, 64, FrameRate::new(30, 1), Tick::from_seconds_f64(2.0));
     comp.background = [0.05, 0.1, 0.3];
@@ -66,7 +66,7 @@ fn project() -> (Project, ItemId) {
     (p, cid)
 }
 
-fn export_bytes(format: OutputFormat, name: &str) -> Vec<u8> {
+pub(crate) fn export_bytes(format: OutputFormat, name: &str) -> Vec<u8> {
     let (p, cid) = project();
     let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
     let om = OutputModule::for_format(format);
