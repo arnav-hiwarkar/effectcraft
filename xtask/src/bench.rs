@@ -45,6 +45,12 @@ Run it under `nice -n 10` on a busy machine; the table notes the load average of
                         The latest row per key is compared, so a side is a median only when its
                         summary is the latest row; each side is labelled `median of N` or `1 run`
                         and mixing them is warned about (refused with --fail-over)
+  --edit-replay N       instead of rendering: N rounds (1-10) of edits on the precomps scenario in one
+                        headless `effectcraft-cli mcp` session (a real edit, the same value again,
+                        an edit in a comp other comps use), then undo and redo of every step.
+                        Prints p50/p95 ms per operation and the Linux peak memory (VmHWM), and
+                        fails when undo or redo don't give back the saved project (bench_edit.rs).
+                        Takes only --bin and --dir DIR (writes DIR/edit-replay; default target/bench)
   --with NEW.jsonl      with --compare: compare two result files, without rendering
   --fail-over PCT       with --compare: exit 1 when a matched run got more than PCT % worse in
                         CPU time, peak memory, max RSS or instructions retired (wall time is
@@ -147,6 +153,9 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         println!("{HELP}");
         return Ok(());
     }
+    if args.iter().any(|a| a == "--edit-replay") {
+        return crate::bench_edit::run(root, args);
+    }
     let o = parse_opts(args)?;
     if let (Some(old), Some(new)) = (&o.compare, &o.with) {
         let (old, new) = (latest_per_key(&read_jsonl(old)?), latest_per_key(&read_jsonl(new)?));
@@ -237,7 +246,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
 }
 
 /// `cargo build -p effectcraft-cli --release` into `target/bench`.
-fn build_cli(root: &Path, dir: &Path) -> Result<PathBuf, String> {
+pub(crate) fn build_cli(root: &Path, dir: &Path) -> Result<PathBuf, String> {
     eprintln!("bench: building effectcraft-cli (--release) into {} (one build; pass --bin to skip)", dir.display());
     let st = Command::new(env!("CARGO"))
         .current_dir(root)
@@ -266,7 +275,7 @@ struct Scenario {
     start: f64,
 }
 
-type Cmds = Vec<(&'static str, Value)>;
+pub(crate) type Cmds = Vec<(&'static str, Value)>;
 
 /// A deterministic value in [0, 1) for layer `i`, stream `k`.
 fn rnd(i: u32, k: u32) -> f64 {
@@ -396,7 +405,7 @@ fn ui_text_cmds() -> Cmds {
 
 /// `precomps`: static and animated 960x540 tiles, a 1080p `Mid` using them, and `Main` using
 /// `Mid` and the tiles again (three levels deep).
-fn precomps_cmds() -> Cmds {
+pub(crate) fn precomps_cmds() -> Cmds {
     let mut c = vec![comp("Static Tile", 960, 540, 10.0), ("layer.newSolid", json!({"name": "Tile BG", "color": "#334455"}))];
     for i in 0..6u32 {
         let kind = ["rect", "ellipse", "star"][i as usize % 3];
@@ -502,7 +511,7 @@ fn footage_cmds(seq_first: &Path, clip: &Path, still: &Path) -> Cmds {
 
 /// Run `cmds` with `effectcraft-cli --empty run --args-file … --save-as out`: a file, because the
 /// `layers` scenario is longer than a Windows command line (32 767 characters).
-fn build_project(bin: &Path, cmds: &Cmds, out: &Path) -> Result<(), String> {
+pub(crate) fn build_project(bin: &Path, cmds: &Cmds, out: &Path) -> Result<(), String> {
     let mut lines = String::new();
     for (id, params) in cmds {
         lines.push_str(&format!("{id}\n{params}\n"));

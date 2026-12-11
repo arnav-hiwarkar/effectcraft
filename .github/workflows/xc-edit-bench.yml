@@ -1,0 +1,28 @@
+# Fork-only (exportcraft build, arnav-hiwarkar/effectcraft): `xtask bench --edit-replay` on the
+# base and head builds, interleaved in the shared bench gate. Never goes upstream.
+name: xc edit replay
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/xc-edit-bench.yml
+      - .github/scripts/edit-bench.sh
+      - xtask/src/bench_edit.rs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xc-edit-bench-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  edit-replay:
+    uses: ./.github/workflows/bench.yml
+    with:
+      base-sha: ${{ github.event.pull_request.base.sha }}
+      head-sha: ${{ github.sha }}
+      adapter: .github/scripts/edit-bench.sh
+      format: none
+      quality: metrics
+      artifact-name: ec-edit-replay

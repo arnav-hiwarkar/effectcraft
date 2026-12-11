@@ -172,3 +172,12 @@ under [`docs/brand/LICENSE-brand.txt`](docs/brand/LICENSE-brand.txt). Forks and 
 ## Audio output
 
 Every desktop build uses [Storytold’s CPAL 0.18.2 fork](https://github.com/storytold/cpal/tree/46a1628163deed5c3304e042897cf061df6e6ab1) (Apache-2.0) for audio output. Only the FreeBSD build also uses the [pulseaudio 0.3.2 client](https://crates.io/crates/pulseaudio/0.3.2) (MIT), which the fork's FreeBSD backend needs. The licences of both are in `NOTICE`.
+
+## AV1 patent licence
+
+EffectCraft's AV1 export and import use the AV1 encoder and decoder of craft-video (feature `av1`,
+storytold/craft-libs, MIT OR Apache-2.0). The Alliance for Open Media Patent License 1.0 that covers
+AV1 implementations is reproduced unmodified in [`NOTICE`](NOTICE), from
+https://aomedia.org/license/patent-license/ (the same text as `licenses/aom/PATENTS.txt` in
+craft-libs). SVT-AV1 (BSD-3-Clause-Clear + AOM Patent License 1.0) is not part of EffectCraft; a
+build that adds it must list it here and carry its licence in `NOTICE`.
