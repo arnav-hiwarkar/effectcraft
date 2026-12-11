@@ -53,7 +53,8 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
 pub(crate) fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let o = parse_opts(args)?;
     let bench_dir = root.join("target").join("bench");
-    let work = o.dir.unwrap_or_else(|| bench_dir.join("edit-replay"));
+    // Only the `edit-replay` folder inside --dir is replaced: the folder itself may hold other files.
+    let work = o.dir.unwrap_or_else(|| bench_dir.clone()).join("edit-replay");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(work.join("config")).map_err(|e| format!("{}: {e}", work.display()))?;
     // An absolute root, so the confinement of the MCP session and the saved paths agree.
@@ -227,6 +228,9 @@ fn replay_in(s: &mut Mcp, work: &Path, rounds: u32) -> Result<Replay, String> {
         r.ms.entry("edit_dependent_comp").or_default().push(s.timed("prop.set", opacity("Static Tile", "Tile BG", 100.0 - v))?);
     }
     r.undo_steps = s.undo_depth()?.saturating_sub(depth0);
+    // The digests show that undo and redo round-trip; these show that the edits set what was asked.
+    let last = 40.0 + f64::from(rounds - 1) * 5.0;
+    let mut wrong = edited_values(s, last)?;
     let edited = s.digest(&state)?;
     for _ in 0..r.undo_steps {
         r.ms.entry("undo").or_default().push(s.timed("edit.undo", json!({}))?);
@@ -236,9 +240,23 @@ fn replay_in(s: &mut Mcp, work: &Path, rounds: u32) -> Result<Replay, String> {
         r.ms.entry("redo").or_default().push(s.timed("edit.redo", json!({}))?);
     }
     let redone = s.digest(&state)?;
+    wrong.extend(edited_values(s, last)?.into_iter().map(|w| format!("after redo, {w}")));
     r.failures = outcome_failures(&opened, &edited, &undone, &redone, r.undo_steps, rounds);
+    r.failures.extend(wrong);
     r.digests = BTreeMap::from([("opened", opened), ("edited", edited), ("afterUndo", undone), ("afterRedo", redone)]);
     Ok(r)
+}
+
+/// The two edited opacities that differ from what the last round set.
+fn edited_values(s: &mut Mcp, last: f64) -> Result<Vec<String>, String> {
+    let mut wrong = Vec::new();
+    for (comp, layer, want) in [("Main", "Main BG", last), ("Static Tile", "Tile BG", 100.0 - last)] {
+        let got = s.command("prop.get", json!({"comp": comp, "layer": layer, "path": "transform/opacity"}))?["value"].as_f64();
+        if got.is_none_or(|v| (v - want).abs() > 1e-6) {
+            wrong.push(format!("{comp}/{layer} opacity is {got:?}, not {want}"));
+        }
+    }
+    Ok(wrong)
 }
 
 /// What is wrong with the final states, if anything.

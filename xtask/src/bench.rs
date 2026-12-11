@@ -50,7 +50,7 @@ Run it under `nice -n 10` on a busy machine; the table notes the load average of
                         an edit in a comp other comps use), then undo and redo of every step.
                         Prints p50/p95 ms per operation and the Linux peak memory (VmHWM), and
                         fails when undo or redo don't give back the saved project (bench_edit.rs).
-                        Takes only --bin and --dir DIR (default target/bench/edit-replay)
+                        Takes only --bin and --dir DIR (writes DIR/edit-replay; default target/bench)
   --with NEW.jsonl      with --compare: compare two result files, without rendering
   --fail-over PCT       with --compare: exit 1 when a matched run got more than PCT % worse in
                         CPU time, peak memory, max RSS or instructions retired (wall time is

@@ -30,7 +30,7 @@ case "$1" in
         # The report (p50/p95 per operation, VmHWM, outcome digests) goes to stdout, which the
         # gate keeps in its evidence logs; a wrong final state exits non-zero.
         exec "$BENCH_SHARED/harness/release/xtask" bench --edit-replay 10 \
-            --bin "$BENCH_BUILD_DIR/release/effectcraft-cli" --dir "$BENCH_OUTPUT_DIR/edit-replay"
+            --bin "$BENCH_BUILD_DIR/release/effectcraft-cli" --dir "$BENCH_OUTPUT_DIR"
         ;;
     *)
         echo "Unknown benchmark adapter phase: $1" >&2

@@ -172,11 +172,21 @@ fn comparison_keeps_thread_counts_separate() {
 
 /// A stand-in `effectcraft-cli`: `run --save-as` writes an empty project, and `mcp` answers the
 /// commands the edit replay sends from a map of property values with an undo and a redo stack.
-/// With `forget_undo`, undo pops its step without restoring the old value.
+/// `Fault::ForgetUndo`: undo pops its step without restoring the old value; `Fault::WrongValue`:
+/// `prop.set` stores 1 more than asked, with consistent undo and redo.
 #[cfg(unix)]
-fn fake_cli(dir: &std::path::Path, forget_undo: bool) -> std::path::PathBuf {
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    None,
+    ForgetUndo,
+    WrongValue,
+}
+
+#[cfg(unix)]
+fn fake_cli(dir: &std::path::Path, fault: Fault) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let restore = if forget_undo { "pass" } else { "put(k, old)" };
+    let restore = if fault == Fault::ForgetUndo { "pass" } else { "put(k, old)" };
+    let skew = if fault == Fault::WrongValue { 1 } else { 0 };
     let script = format!(
         r#"#!/usr/bin/env python3
 import json, sys
@@ -193,13 +203,15 @@ def put(k, v):
 def run(cmd, p):
     if cmd == "prop.set":
         k = p["comp"] + "/" + p["layer"] + "/" + p["path"]
-        old = state.get(k)
-        if old != p["value"]:
-            put(k, p["value"]); undo.append((k, old, p["value"])); redo.clear()
+        old, new = state.get(k), p["value"] + {skew}
+        if old != new:
+            put(k, new); undo.append((k, old, new)); redo.clear()
     elif cmd == "edit.undo":
         k, old, new = undo.pop(); redo.append((k, old, new)); {restore}
     elif cmd == "edit.redo":
         k, old, new = redo.pop(); undo.append((k, old, new)); put(k, new)
+    elif cmd == "prop.get":
+        return {{"value": state.get(p["comp"] + "/" + p["layer"] + "/" + p["path"], 100)}}
     elif cmd == "project.summary":
         return {{"undo": ["step"] * len(undo)}}
     elif cmd == "file.saveAs":
@@ -228,19 +240,20 @@ for line in sys.stdin:
 }
 
 #[cfg(unix)]
-fn edit_replay(forget_undo: bool) -> (Output, Option<Value>) {
+fn edit_replay(fault: Fault) -> (Output, Option<Value>) {
     let dir = tempfile::Builder::new().prefix("effectcraft-edit-replay-").tempdir().unwrap();
-    let bin = fake_cli(dir.path(), forget_undo);
-    let work = dir.path().join("work");
-    let output = Command::new(binary()).args(["bench", "--edit-replay", "3", "--bin"]).arg(&bin).arg("--dir").arg(&work).output().unwrap();
-    let report = std::fs::read_to_string(work.join("report.json")).ok().map(|r| serde_json::from_str(&r).unwrap());
+    let bin = fake_cli(dir.path(), fault);
+    let output = Command::new(binary()).args(["bench", "--edit-replay", "3", "--bin"]).arg(&bin).arg("--dir").arg(dir.path()).output().unwrap();
+    // --dir is a parent: the replay replaces only its own folder in it.
+    assert!(bin.exists(), "--dir lost the files it already held");
+    let report = std::fs::read_to_string(dir.path().join("edit-replay").join("report.json")).ok().map(|r| serde_json::from_str(&r).unwrap());
     (output, report)
 }
 
 #[cfg(unix)]
 #[test]
 fn edit_replay_reports_latencies_when_undo_and_redo_restore_the_project() {
-    let (output, report) = edit_replay(false);
+    let (output, report) = edit_replay(Fault::None);
     assert!(output.status.success(), "{}", diagnostic(&output));
     let report = report.expect("report.json");
     assert_eq!(report["ok"], true, "{report}");
@@ -256,8 +269,17 @@ fn edit_replay_reports_latencies_when_undo_and_redo_restore_the_project() {
 #[cfg(unix)]
 #[test]
 fn edit_replay_fails_when_undo_does_not_restore_the_project() {
-    let (output, report) = edit_replay(true);
+    let (output, report) = edit_replay(Fault::ForgetUndo);
     assert!(!output.status.success(), "{}", diagnostic(&output));
     assert!(diagnostic(&output).contains("undoing every step did not give back the opened project"), "{}", diagnostic(&output));
+    assert_eq!(report.expect("report.json")["ok"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn edit_replay_fails_when_an_edit_sets_the_wrong_value() {
+    let (output, report) = edit_replay(Fault::WrongValue);
+    assert!(!output.status.success(), "{}", diagnostic(&output));
+    assert!(diagnostic(&output).contains("opacity is"), "{}", diagnostic(&output));
     assert_eq!(report.expect("report.json")["ok"], false);
 }
