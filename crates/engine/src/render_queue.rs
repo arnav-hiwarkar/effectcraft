@@ -154,7 +154,7 @@ pub struct JobState {
     #[serde(default)]
     pub output_elapsed: f64,
     /// Estimated seconds left for the current item: this output's frames and those of the
-    /// outputs after it, at the rate measured since this output's first progress report, so
+    /// outputs after it, at the rate measured since this output's first frame was reported, so
     /// setup and the first-frame probe don't count (B87, B88). `None` until it has a rate.
     pub remaining: Option<f64>,
     /// The output being written (0-based) and how many the item has: one per output module, and
@@ -471,7 +471,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             s.modules = modules.len();
         }
         notify(shared);
-        let frames = |m: &RenderQueueItem| w.project.comp(m.comp).map(|c| m.settings.frame_count(c));
+        let counts: Vec<Option<u64>> = modules.iter().map(|(m, _)| w.project.comp(m.comp).map(|c| m.settings.frame_count(c))).collect();
         // Every output module encodes the same frames (Composition ▸ Add Output Module); the
         // first module's file is the item's output.
         let mut r: Result<ExportResult, String> = Err("no output module".into());
@@ -494,8 +494,10 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 }
                 notify(shared);
             }
-            // Frames of the outputs after this one (`None`: comp gone, assume this one's count).
-            let later: Vec<Option<u64>> = modules[mi + 1..].iter().map(|(m, _)| frames(m)).collect();
+            // Frames of the outputs after this one; one whose comp is gone counts as this one.
+            let later = &counts[mi + 1..];
+            let (later_frames, later_unknown) = (later.iter().flatten().sum::<u64>(), later.iter().filter(|c| c.is_none()).count() as u64);
+            // The first report with frames done: the rate starts there, after setup and the first frame.
             let mut first: Option<(web_time::Instant, u64)> = None;
             let job = ExportJob {
                 project: &w.project,
@@ -521,12 +523,15 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                         s.total = total;
                         s.elapsed = t0.elapsed().as_secs_f64();
                         s.item_elapsed = t1.elapsed().as_secs_f64();
-                        s.output_elapsed = output_start.elapsed().as_secs_f64();
                         let now = web_time::Instant::now();
-                        let (t_first, d_first) = *first.get_or_insert((now, done));
-                        let after: u64 = later.iter().map(|f| f.unwrap_or(total)).sum();
-                        s.remaining = (total > 0 && done > d_first)
-                            .then(|| now.duration_since(t_first).as_secs_f64() / (done - d_first) as f64 * (total.saturating_sub(done) + after) as f64);
+                        s.output_elapsed = now.duration_since(output_start).as_secs_f64();
+                        if done > 0 && first.is_none() {
+                            first = Some((now, done));
+                        }
+                        let after = later_frames + later_unknown * total;
+                        s.remaining = first.filter(|&(_, d_first)| total > 0 && done > d_first).map(|(t_first, d_first)| {
+                            now.duration_since(t_first).as_secs_f64() / (done - d_first) as f64 * (total.saturating_sub(done) + after) as f64
+                        });
                     }
                     notify(shared);
                     !shared.cancel.load(Ordering::Relaxed)
