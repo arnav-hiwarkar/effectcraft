@@ -29,13 +29,13 @@ fn check_movie(format: OutputFormat, path: &str, expected: u64) {
 
 #[test]
 fn gif_bytes_are_pinned() {
-    check_movie(OutputFormat::Gif, "/out/pinned.gif", 0);
+    check_movie(OutputFormat::Gif, "/out/pinned.gif", 2_942_156_354_614_862_540);
 }
 
 #[test]
 fn uncompressed_mov_bytes_are_pinned() {
     // The shared fixture has no audio layers.
-    check_movie(OutputFormat::Uncompressed, "/out/pinned.mov", 0);
+    check_movie(OutputFormat::Uncompressed, "/out/pinned.mov", 8_913_380_015_273_706_752);
 }
 
 fn targa_frames() -> Vec<Vec<u8>> {
@@ -76,5 +76,5 @@ fn targa_sequence_bytes_are_pinned() {
     for (frame, (a, b)) in two.iter().zip(&eight).enumerate() {
         assert!(a == b, "Targa frame {frame} bytes differ between thread pools");
     }
-    check_pin(two.into_iter().flatten(), 0);
+    check_pin(two.into_iter().flatten(), 15_408_350_431_234_261_325);
 }
