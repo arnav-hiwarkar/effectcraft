@@ -394,3 +394,69 @@ fn the_gpu_frames_setting_reaches_every_render_queue_job() {
     s.prefs.memory.gpu_frames_in_flight = "9".into();
     assert_eq!(s.prefs.memory.gpu_frames(), None);
 }
+
+/// Sleeps `setup` before its first frame (like opening an encoder or probing the GPU), then
+/// reports each of the item's frames after a short render.
+struct Paced {
+    setup: std::time::Duration,
+}
+
+impl Exporter for Paced {
+    fn formats(&self) -> Vec<OutputFormat> {
+        OutputFormat::ALL.to_vec()
+    }
+    fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+        let n = job.item.settings.frame_count(job.project.comp(job.item.comp).ok_or("no comp")?);
+        std::thread::sleep(self.setup);
+        for k in 1..=n {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            if !progress(k, n) {
+                return Err(CANCELLED.into());
+            }
+        }
+        Ok(ExportResult { path: job.path.to_string(), frames: n, ..Default::default() })
+    }
+}
+
+/// Every state the job reports while rendering one 10-frame item with three output modules.
+fn three_module_states(setup_ms: u64) -> Vec<crate::render_queue::JobState> {
+    let (mut s, _) = rq_session();
+    let id = s.execute("renderQueue.add", json!({"output": "/tmp/rq/eta.mp4"})).unwrap()["item"].as_u64().unwrap();
+    s.execute("renderQueue.setRenderSettings", json!({"item": id, "timeSpan": "custom", "start": 0.0, "end": 1.0, "frameRate": 10})).unwrap();
+    let item = s.project.render_queue.iter().find(|i| i.id == id).unwrap().clone();
+    let modules = ["a.mp4", "b.mov", "c.gif"].map(|p| (item.clone(), format!("/tmp/rq/{p}"))).to_vec();
+    let shared = crate::render_queue::JobShared::default();
+    let mut states = vec![];
+    let ex = Arc::new(Paced { setup: std::time::Duration::from_millis(setup_ms) });
+    effectcraft_render::passes::block_on(crate::render_queue::run_items(&s, ex, vec![modules], &shared, &mut |sh: &crate::render_queue::JobShared| {
+        states.push(sh.snapshot())
+    }));
+    states
+}
+
+#[test]
+fn a_multi_module_items_remaining_time_covers_its_later_modules() {
+    // B87: `remaining` covered only the output module being written, so it fell to zero and
+    // jumped back up once per module.
+    let states = three_module_states(0);
+    assert!(states.iter().filter(|p| !p.finished).all(|p| p.modules == 3));
+    assert_eq!(states.iter().map(|p| p.module).max(), Some(2));
+    assert!(states.iter().filter(|p| p.done == 0).all(|p| p.remaining.is_none()), "no estimate before the first frame");
+    // Late in module 1 (index 1), the estimate still holds module 2's frames: well over what this
+    // module's own rate gives for its own remaining frames.
+    let p = states.iter().filter(|p| p.module == 1 && p.done < p.total && p.remaining.is_some()).max_by_key(|p| p.done).unwrap();
+    assert_eq!(p.total, 10, "done/total stay per module");
+    let own = p.output_elapsed / p.done as f64 * (p.total - p.done) as f64;
+    assert!(p.remaining.unwrap() > 2.0 * own, "{p:?}");
+}
+
+#[test]
+fn setup_before_the_first_frame_does_not_inflate_remaining_time() {
+    // B88: the rate divided the whole output's elapsed time, setup included, by its frames.
+    let states = three_module_states(200);
+    let p = states.iter().find(|p| p.module == 0 && p.done == p.total).unwrap();
+    // Frames left in the item: modules 1 and 2.
+    let per_frame = p.remaining.unwrap() / (2 * p.total) as f64;
+    let with_setup = p.output_elapsed / p.done as f64;
+    assert!(per_frame < 0.5 * with_setup, "{per_frame} s/frame vs {with_setup} s/frame with setup: {p:?}");
+}
