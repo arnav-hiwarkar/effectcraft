@@ -394,3 +394,79 @@ fn the_gpu_frames_setting_reaches_every_render_queue_job() {
     s.prefs.memory.gpu_frames_in_flight = "9".into();
     assert_eq!(s.prefs.memory.gpu_frames(), None);
 }
+
+/// Reports 0 frames, sleeps `setup` (like opening an encoder or probing the GPU), then reports
+/// each of the item's frames after a short render, as the file exporter does.
+struct Paced {
+    setup: std::time::Duration,
+}
+
+impl Exporter for Paced {
+    fn formats(&self) -> Vec<OutputFormat> {
+        OutputFormat::ALL.to_vec()
+    }
+    fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+        let n = job.item.settings.frame_count(job.project.comp(job.item.comp).ok_or("no comp")?);
+        if !progress(0, n) {
+            return Err(CANCELLED.into());
+        }
+        std::thread::sleep(self.setup);
+        for k in 1..=n {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            if !progress(k, n) {
+                return Err(CANCELLED.into());
+            }
+        }
+        Ok(ExportResult { path: job.path.to_string(), frames: n, ..Default::default() })
+    }
+}
+
+/// Every state the job reports while rendering one 10-frame item with three output modules.
+fn three_module_states(setup: std::time::Duration) -> Vec<crate::render_queue::JobState> {
+    let (mut s, _) = rq_session();
+    let id = s.execute("renderQueue.add", json!({"output": "/tmp/rq/eta.mp4"})).unwrap()["item"].as_u64().unwrap();
+    s.execute("renderQueue.setRenderSettings", json!({"item": id, "timeSpan": "custom", "start": 0.0, "end": 1.0, "frameRate": 10})).unwrap();
+    let item = s.project.render_queue.iter().find(|i| i.id == id).unwrap().clone();
+    let modules = ["a.mp4", "b.mov", "c.gif"].map(|p| (item.clone(), format!("/tmp/rq/{p}"))).to_vec();
+    let shared = crate::render_queue::JobShared::default();
+    let mut states = vec![];
+    let ex = Arc::new(Paced { setup });
+    effectcraft_render::passes::block_on(crate::render_queue::run_items(&s, ex, vec![modules], &shared, &mut |sh: &crate::render_queue::JobShared| {
+        states.push(sh.snapshot())
+    }));
+    states
+}
+
+/// The last state of output `module`, once all its frames are done.
+fn module_end(states: &[crate::render_queue::JobState], module: usize) -> &crate::render_queue::JobState {
+    states.iter().rfind(|p| p.module == module && p.total > 0 && p.done == p.total).unwrap()
+}
+
+#[test]
+fn a_multi_module_items_remaining_time_covers_its_later_modules() {
+    // B87: `remaining` covered only the output module being written, so it fell to zero at the
+    // end of each module and jumped back up.
+    let states = three_module_states(std::time::Duration::ZERO);
+    assert!(states.iter().all(|p| p.modules == 3));
+    assert_eq!(states.iter().map(|p| p.module).max(), Some(2));
+    assert!(states.iter().filter(|p| p.done == 0).all(|p| p.remaining.is_none()), "no estimate before the first frame");
+    assert!(states.iter().filter(|p| p.total > 0).all(|p| p.total == 10), "done/total stay per module");
+    // At the end of modules 0 and 1 (0-based) their own frames are done, but the later modules'
+    // are still ahead; only the last module ends at zero.
+    assert!(module_end(&states, 0).remaining.unwrap() > 0.0);
+    assert!(module_end(&states, 1).remaining.unwrap() > 0.0);
+    assert_eq!(module_end(&states, 2).remaining, Some(0.0));
+}
+
+#[test]
+fn setup_before_the_first_frame_does_not_inflate_remaining_time() {
+    // B88: the rate divided the output's whole elapsed time, setup included, by its frames.
+    let setup = std::time::Duration::from_millis(200);
+    let states = three_module_states(setup);
+    let p = states.iter().find(|p| p.module == 0 && p.done == 5).unwrap();
+    // `remaining` is the rate over frames 2..=5 times the 25 frames left (5 here, 20 in modules
+    // 1 and 2). The time those 4 frames took fits in the output's elapsed time minus its setup;
+    // a rate over the whole elapsed time puts the setup in.
+    let rated = p.remaining.unwrap() / 25.0 * 4.0;
+    assert!(rated <= p.output_elapsed - setup.as_secs_f64() + 1e-6, "{rated} s for 4 frames: {p:?}");
+}
