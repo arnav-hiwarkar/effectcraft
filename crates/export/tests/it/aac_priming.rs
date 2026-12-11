@@ -12,18 +12,22 @@ use effectcraft_time::Tick;
 use crate::support::{out_dir, project};
 
 const RATE: u32 = 48_000;
-/// Source frames of the clicks, off the 1024-frame AAC grid.
-const CLICKS: [usize; 2] = [4_801, 30_011];
+// Keep the channels' clicks in separate windows so a swap cannot match either channel.
+const LEFT_CLICKS: [usize; 2] = [4_801, 30_011];
+const RIGHT_CLICKS: [usize; 2] = [12_013, 37_223];
 /// Half the window searched for each click: more than the largest priming an AAC decoder assumes.
 const REACH: usize = 2_400;
+// Match M10's detection floor to distinguish a decoded click from codec noise.
+const MIN_CLICK: f32 = 0.2;
 
-/// One second of 16-bit stereo silence with a click on both channels at each of [`CLICKS`].
 fn write_clicks(path: &Path) {
     let mut data = vec![0u8; RATE as usize * 4];
-    for &c in &CLICKS {
-        let s = (0.9 * f32::from(i16::MAX)) as i16;
-        data[c * 4..c * 4 + 2].copy_from_slice(&s.to_le_bytes());
-        data[c * 4 + 2..c * 4 + 4].copy_from_slice(&s.to_le_bytes());
+    let click = ((0.9 * f32::from(i16::MAX)) as i16).to_le_bytes();
+    for (channel, clicks) in [LEFT_CLICKS, RIGHT_CLICKS].into_iter().enumerate() {
+        for frame in clicks {
+            let offset = frame * 4 + channel * 2;
+            data[offset..offset + 2].copy_from_slice(&click);
+        }
     }
     let mut w = b"RIFF".to_vec();
     w.extend((36 + data.len() as u32).to_le_bytes());
@@ -41,10 +45,10 @@ fn write_clicks(path: &Path) {
     std::fs::write(path, w).expect("write wav");
 }
 
-/// The frame of the loudest left sample within [`REACH`] of `around`, in interleaved stereo.
-fn peak(stereo: &[f32], around: usize) -> usize {
+fn peak(stereo: &[f32], channel: usize, around: usize) -> usize {
     let frames = stereo.len() / 2;
-    (around.saturating_sub(REACH)..(around + REACH).min(frames)).max_by(|&a, &b| stereo[a * 2].abs().total_cmp(&stereo[b * 2].abs())).expect("click window")
+    let level = |frame: usize| stereo[frame * 2 + channel].abs();
+    (around.saturating_sub(REACH)..(around + REACH).min(frames)).max_by(|&a, &b| level(a).total_cmp(&level(b))).expect("click window")
 }
 
 /// Exports the clicks project as `fmt` to `path` and returns the file's audio track.
@@ -95,19 +99,28 @@ fn aac_movie_audio_starts_on_the_source_sample() {
 
     let footage = effectcraft_media::probe(&path).expect("probe export");
     let decoded = MediaPool::new().audio_samples(&footage, Tick(0), RATE as usize, RATE);
-    let native: Vec<usize> = CLICKS.iter().map(|&c| peak(&decoded, c)).collect();
-    eprintln!("aac priming: edit {edit:?}, clicks {CLICKS:?}, native decoder peaks {native:?}");
+    let native_left = LEFT_CLICKS.map(|frame| peak(&decoded, 0, frame));
+    let native_right = RIGHT_CLICKS.map(|frame| peak(&decoded, 1, frame));
+    eprintln!("aac priming: edit {edit:?}, native decoder peaks left {native_left:?}, right {native_right:?}");
 
+    // The M10 oracle reads the left channel and expects flat arrays of frames.
     if let Some(dir) = std::env::var_os("EFFECTCRAFT_M10_OUT").filter(|v| !v.is_empty()) {
         let dir = Path::new(&dir);
         std::fs::create_dir_all(dir).expect("mkdir M10 out");
         std::fs::copy(&path, dir.join("clicks.mp4")).expect("copy export");
         let json = format!(
-            "{{\"rate\":{RATE},\"clicks\":{CLICKS:?},\"edit_media_time\":{},\"native_peaks\":{native:?},\"roll_groups\":{}}}\n",
+            "{{\"rate\":{RATE},\"clicks\":{LEFT_CLICKS:?},\"edit_media_time\":{},\"native_peaks\":{native_left:?},\"roll_groups\":{}}}\n",
             edit.media_time,
             track.sample_groups.iter().filter(|g| &g.grouping_type.0 == b"roll").count()
         );
         std::fs::write(dir.join("expected.json"), json).expect("write expected.json");
     }
-    assert_eq!(native, CLICKS, "our decoder hears each click on its source sample");
+    for (channel, peaks) in [native_left, native_right].into_iter().enumerate() {
+        for frame in peaks {
+            let amplitude = decoded[frame * 2 + channel].abs();
+            assert!(amplitude.is_finite() && amplitude >= MIN_CLICK, "missing click on channel {channel}: peak {amplitude} at frame {frame}");
+        }
+    }
+    assert_eq!(native_left, LEFT_CLICKS, "left clicks land on their source frames");
+    assert_eq!(native_right, RIGHT_CLICKS, "right clicks land on their source frames");
 }
