@@ -33,6 +33,7 @@
 mod aep_corpus;
 mod affected;
 mod bench;
+mod bench_edit;
 mod ico;
 mod lock_patches;
 mod pdf_deps;

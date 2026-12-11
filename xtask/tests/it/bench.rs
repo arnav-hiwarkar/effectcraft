@@ -169,3 +169,95 @@ fn comparison_keeps_thread_counts_separate() {
     assert!(!missing.status.success());
     assert!(diagnostic(&missing).contains("threads=2"), "{}", diagnostic(&missing));
 }
+
+/// A stand-in `effectcraft-cli`: `run --save-as` writes an empty project, and `mcp` answers the
+/// commands the edit replay sends from a map of property values with an undo and a redo stack.
+/// With `forget_undo`, undo pops its step without restoring the old value.
+#[cfg(unix)]
+fn fake_cli(dir: &std::path::Path, forget_undo: bool) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let restore = if forget_undo { "pass" } else { "put(k, old)" };
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if "run" in args:
+    open(args[args.index("--save-as") + 1], "w").write("{{}}")
+    sys.exit(0)
+state, undo, redo = {{}}, [], []
+def put(k, v):
+    if v is None:
+        state.pop(k, None)
+    else:
+        state[k] = v
+def run(cmd, p):
+    if cmd == "prop.set":
+        k = p["comp"] + "/" + p["layer"] + "/" + p["path"]
+        old = state.get(k)
+        if old != p["value"]:
+            put(k, p["value"]); undo.append((k, old, p["value"])); redo.clear()
+    elif cmd == "edit.undo":
+        k, old, new = undo.pop(); redo.append((k, old, new)); {restore}
+    elif cmd == "edit.redo":
+        k, old, new = redo.pop(); undo.append((k, old, new)); put(k, new)
+    elif cmd == "project.summary":
+        return {{"undo": ["step"] * len(undo)}}
+    elif cmd == "file.saveAs":
+        open(p["path"], "w").write(json.dumps(state, sort_keys=True))
+    elif cmd != "comp.open":
+        raise ValueError(cmd)
+    return {{}}
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    result = {{}}
+    if m["method"] == "tools/call":
+        a = m["params"]["arguments"]
+        try:
+            result = {{"content": [{{"type": "text", "text": json.dumps(run(a["id"], a.get("params", {{}})))}}], "isError": False}}
+        except Exception as e:
+            result = {{"content": [{{"type": "text", "text": str(e)}}], "isError": True}}
+    print(json.dumps({{"jsonrpc": "2.0", "id": m["id"], "result": result}}), flush=True)
+"#
+    );
+    let path = dir.join("effectcraft-cli");
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[cfg(unix)]
+fn edit_replay(forget_undo: bool) -> (Output, Option<Value>) {
+    let dir = tempfile::Builder::new().prefix("effectcraft-edit-replay-").tempdir().unwrap();
+    let bin = fake_cli(dir.path(), forget_undo);
+    let work = dir.path().join("work");
+    let output = Command::new(binary()).args(["bench", "--edit-replay", "3", "--bin"]).arg(&bin).arg("--dir").arg(&work).output().unwrap();
+    let report = std::fs::read_to_string(work.join("report.json")).ok().map(|r| serde_json::from_str(&r).unwrap());
+    (output, report)
+}
+
+#[cfg(unix)]
+#[test]
+fn edit_replay_reports_latencies_when_undo_and_redo_restore_the_project() {
+    let (output, report) = edit_replay(false);
+    assert!(output.status.success(), "{}", diagnostic(&output));
+    let report = report.expect("report.json");
+    assert_eq!(report["ok"], true, "{report}");
+    // The same-value edit is not an undo step, so each of the two real edits is undone and redone.
+    assert_eq!(report["undo_steps"], 6, "{report}");
+    for op in ["edit", "edit_same_value", "edit_dependent_comp", "undo", "redo"] {
+        let o = &report["ops"][op];
+        assert!(o["n"].as_u64().unwrap() > 0 && o["p95_ms"].as_f64().unwrap() >= o["p50_ms"].as_f64().unwrap(), "{op}: {report}");
+    }
+    assert_ne!(report["digests"]["edited"], report["digests"]["opened"], "{report}");
+}
+
+#[cfg(unix)]
+#[test]
+fn edit_replay_fails_when_undo_does_not_restore_the_project() {
+    let (output, report) = edit_replay(true);
+    assert!(!output.status.success(), "{}", diagnostic(&output));
+    assert!(diagnostic(&output).contains("undoing every step did not give back the opened project"), "{}", diagnostic(&output));
+    assert_eq!(report.expect("report.json")["ok"], false);
+}
