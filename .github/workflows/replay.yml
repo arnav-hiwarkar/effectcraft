@@ -1,0 +1,62 @@
+name: Replay regression checks
+on:
+  push:
+    branches: ['verify/red-check-1216-*']
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{"pr": 4914, "case_sha": "57acaffc2bd2977a88e43df79180dbdb0608ee76"}, {"pr": 4902, "case_sha": "8b2f564a3b71a74cdaffd9d6766155ad346a82c0"}, {"pr": 4904, "case_sha": "f80684b79a4bfad5ead1c4809199408e83cf4254"}, {"pr": 4916, "case_sha": "f79f51f632f50afc2fcc55b9cd2088d625715ca0"}]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_TEST_STRIP: symbols
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      EFFECTCRAFT_REQUIRE_GPU: '1'
+      CASE: ${{ matrix.case_sha }}
+      PR: ${{ matrix.pr }}
+      BASE: 40a9e70bf3cf69671cec237faa132309f650643c
+      CANDIDATE: 0cc9224ab83677271be849e49f4583ba918af0ba
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 15
+      - name: Prepare toolchain
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers libgl1-mesa-dev libasound2-dev
+          rustup toolchain install 1.100.1 --profile minimal
+          echo 'RUSTUP_TOOLCHAIN=1.100.1' >> "$GITHUB_ENV"
+      - name: Build the candidate outside the timed run
+        run: |
+          cp "expected-$PR" "$RUNNER_TEMP/expected"
+          git checkout --detach "$CANDIDATE"
+          cargo build --locked -p xtask
+          cp target/debug/xtask "$RUNNER_TEMP/candidate"
+      - name: Build the same workspace test set as the PR gate
+        run: |
+          git checkout --detach "$CASE"
+          test "$(git merge-base "$CASE" "$BASE")" = "$BASE"
+          cargo test --locked --workspace --lib --bins --tests --no-run
+      - name: Measure the check and compare each outcome with the original job
+        run: |
+          set -eo pipefail
+          start=$SECONDS
+          "$RUNNER_TEMP/candidate" red-check --share-target --base "$BASE" 2>&1 | tee "$RUNNER_TEMP/output"
+          echo "PR $PR took $((SECONDS-start)) seconds"
+          grep -F 'red-check: proven:' "$RUNNER_TEMP/output"
+          grep -E '(FAILED \(passes on head\)|passed \(does not catch it\)|did not run|ignored) +effectcraft-' "$RUNNER_TEMP/output" | sed 's/^ *//' | LC_ALL=C sort > "$RUNNER_TEMP/actual"
+          diff -u "$RUNNER_TEMP/expected" "$RUNNER_TEMP/actual"
+          tools=$(grep -c 'cargo build --workspace' "$RUNNER_TEMP/output" || true)
+          if [ "$PR" = 4904 ]; then test "$tools" = 0; else test "$tools" = 2; fi
+          echo "$PR: $(wc -l < "$RUNNER_TEMP/actual") outcomes reproduced on $CANDIDATE" >> "$GITHUB_STEP_SUMMARY"

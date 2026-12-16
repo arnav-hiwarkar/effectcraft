@@ -1,0 +1,13 @@
+FAILED (passes on head)      effectcraft-ui-egui --test it: ui_text_edit::dragging_over_text_on_a_path_selects_the_characters_under_the_pointer
+FAILED (passes on head)      effectcraft-ui-egui --test it: ui_text_edit::type_tool_click_on_text_on_a_path_puts_the_caret_at_the_clicked_character
+FAILED (passes on head)      effectcraft-ui-egui --test it: ui_text_edit::type_tool_click_where_text_on_a_path_would_sit_straight_makes_a_new_layer
+FAILED (passes on head)      effectcraft-ui-egui --test it: ui_text_edit::type_tool_pointer_turns_with_text_on_a_path_only
+did not run                  effectcraft-render --lib: text::tests::caret_follows_animators_and_path_text
+did not run                  effectcraft-render --lib: text::tests::carets_stay_on_a_curved_path_after_spaces
+did not run                  effectcraft-render --lib: text::tests::empty_text_on_a_path_puts_its_caret_on_the_path
+did not run                  effectcraft-render --lib: text::tests::forced_text_on_a_closed_path_stops_before_the_first_character
+did not run                  effectcraft-render --lib: text::tests::forced_tracked_text_on_a_closed_path_closes_with_the_same_gap
+did not run                  effectcraft-render --lib: text::tests::selections_and_hits_land_on_the_drawn_characters
+did not run                  effectcraft-render --lib: text::tests::straight_text_edits_exactly_as_laid_out
+did not run                  effectcraft-text --lib: path_text::tests::forced_text_on_a_loop_keeps_distinct_pivots_apart_when_its_edges_collapse
+did not run                  effectcraft-text --lib: path_text::tests::placement_perpendicular_and_margins
