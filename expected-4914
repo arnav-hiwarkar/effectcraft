@@ -1,0 +1,6 @@
+FAILED (passes on head)      effectcraft-render --lib: tests::styles::new_styles_follow_their_own_angle
+FAILED (passes on head)      effectcraft-ui-egui --test it: ui_tail::layer_style_angle_says_when_global_light_sets_it
+passed (does not catch it)   effectcraft-aep --test it: export::styles::a_style_made_here_is_written_with_after_effects_defaults_in_mind
+passed (does not catch it)   effectcraft-engine --lib: tests::styles::saved_projects_and_presets_keep_use_global_light
+passed (does not catch it)   effectcraft-render --lib: tests::styles::style_edits_invalidate_the_cache
+passed (does not catch it)   effectcraft-render --lib: tests::styles::workers_styling_a_layer_at_once_share_its_buffers
