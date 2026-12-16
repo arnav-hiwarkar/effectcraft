@@ -1,0 +1,16 @@
+FAILED (passes on head)      effectcraft-engine --lib: tests::clear::cut_of_an_effect_on_a_locked_layer_changes_nothing
+FAILED (passes on head)      effectcraft-engine --lib: tests::clear::cut_with_only_property_rows_that_copy_as_the_layer_keeps_the_layer
+FAILED (passes on head)      effectcraft-engine --lib: tests::clear::delete_on_a_container_row_empties_it_and_keeps_the_layer
+FAILED (passes on head)      effectcraft-engine --lib: tests::clear::delete_on_a_layer_style_removes_only_that_style
+FAILED (passes on head)      effectcraft-engine --lib: tests::clear::delete_on_a_locked_layer_row_says_so_and_changes_nothing
+FAILED (passes on head)      effectcraft-engine --lib: tests::clear::delete_refuses_rows_that_cannot_be_deleted_and_changes_nothing
+FAILED (passes on head)      effectcraft-engine --lib: tests::clear::delete_with_a_stale_property_selected_changes_nothing
+FAILED (passes on head)      effectcraft-engine --lib: tests::clear::delete_with_an_effect_and_a_mask_selected_removes_both_in_one_step
+FAILED (passes on head)      effectcraft-engine --lib: tests::clear::delete_with_any_property_row_selected_never_removes_a_layer
+FAILED (passes on head)      effectcraft-engine --lib: tests::clear::delete_with_locked_and_unlocked_rows_selected_skips_the_locked_ones
+FAILED (passes on head)      effectcraft-engine --lib: tests::project_items::delete_removes_selected_groups_not_their_layer
+FAILED (passes on head)      effectcraft-ui-egui --test it: ui_timeline_delete_rows::delete_on_a_fixed_group_row_says_why_and_keeps_the_layer
+FAILED (passes on head)      effectcraft-ui-egui --test it: ui_timeline_delete_rows::delete_on_a_selected_style_row_removes_the_style_and_keeps_the_layer
+passed (does not catch it)   effectcraft-engine --lib: tests::clear::cut_removes_only_what_copy_captured_and_paste_restores_it
+passed (does not catch it)   effectcraft-engine --lib: tests::clear::delete_with_only_the_layer_selected_still_removes_the_layer
+passed (does not catch it)   effectcraft-ui-egui --test it: ui_timeline_delete_rows::delete_with_the_layer_row_selected_still_removes_the_layer

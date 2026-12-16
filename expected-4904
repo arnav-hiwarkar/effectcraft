@@ -1,0 +1,2 @@
+FAILED (passes on head)      effectcraft-render --lib: text::tests::text_runs_inside_a_closed_path_of_either_winding_until_reversed
+passed (does not catch it)   effectcraft-render --lib: text::tests::text_on_a_closed_path_with_no_inside_runs_the_way_it_was_drawn
