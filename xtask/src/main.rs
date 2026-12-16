@@ -120,7 +120,11 @@ fn layer_of(name: &str) -> Option<u8> {
 }
 
 fn metadata() -> Result<Value, String> {
-    let out = Command::new(env!("CARGO")).args(["metadata", "--format-version", "1", "--no-deps"]).output().map_err(|e| e.to_string())?;
+    metadata_at(std::path::Path::new("."))
+}
+
+fn metadata_at(dir: &std::path::Path) -> Result<Value, String> {
+    let out = Command::new(env!("CARGO")).current_dir(dir).args(["metadata", "--format-version", "1", "--no-deps"]).output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into());
     }
@@ -669,9 +673,11 @@ impl TestPlan {
         }
         c.args(self.build_selection());
         if self.nextest || self.packages.is_empty() || self.has_lib {
-            c.arg("--lib");
+            c.args(TEST_TARGETS);
+        } else {
+            c.args(["--bins", "--tests"]);
         }
-        c.args(["--bins", "--tests", "--no-fail-fast"]);
+        c.arg("--no-fail-fast");
         if record {
             c.args(if self.nextest { ["--cargo-message-format", JSON_MESSAGES] } else { ["--message-format", JSON_MESSAGES] });
         }
@@ -710,7 +716,7 @@ impl TestPlan {
         if !self.runs_rest() {
             return Ok(v);
         }
-        let build = shown(Command::new(env!("CARGO")).arg("test").args(self.build_selection()).args(["--lib", "--bins", "--tests", "--no-run"]));
+        let build = shown(Command::new(env!("CARGO")).arg("test").args(self.build_selection()).args(TEST_TARGETS).args(["--no-run"]));
         if self.gpu_suite() {
             v.push(format!("effectcraft-gpu lib test binary from `{build}`, in one process"));
         }
@@ -781,6 +787,7 @@ impl TestPlan {
 /// Cargo's JSON messages with diagnostics rendered for people on stderr, the format
 /// actions/cache-trim reads.
 const JSON_MESSAGES: &str = "json-render-diagnostics";
+const TEST_TARGETS: [&str; 3] = ["--lib", "--bins", "--tests"];
 
 /// The file actions/rust-cache names in `CRAFT_CACHE_UNITS` on a CI leg that saves the cache:
 /// actions/cache-trim keeps only the build units recorded in it (Cargo's `{"reason":…}` lines).
@@ -849,7 +856,8 @@ fn lib_test_binary(package: &str, selection: &[String], record: Option<&std::pat
     let out = Command::new(env!("CARGO"))
         .arg("test")
         .args(selection)
-        .args(["--lib", "--bins", "--tests", "--no-run", "--message-format", JSON_MESSAGES])
+        .args(TEST_TARGETS)
+        .args(["--no-run", "--message-format", JSON_MESSAGES])
         .stderr(std::process::Stdio::inherit())
         .output()
         .map_err(|e| format!("cargo test --no-run: {e}"))?;
