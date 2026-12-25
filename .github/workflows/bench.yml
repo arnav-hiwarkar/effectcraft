@@ -4,7 +4,7 @@ on:
     branches: ['10wh/bench*']
 permissions:
   contents: write
-concurrency: { group: bench, cancel-in-progress: true }
+concurrency: { group: 'bench-${{ github.ref }}', cancel-in-progress: true }
 defaults:
   run: { shell: 'bash -eo pipefail {0}' }
 jobs:
@@ -14,8 +14,7 @@ jobs:
       matrix:
         include:
           - { name: base, ref: 10wh/base }
-          - { name: backdrop, ref: 10wh/backdrop }
-          - { name: held, ref: 10wh/held-frames }
+          - { name: damage, ref: 10wh/damage }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -45,7 +44,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-        with: { ref: 10wh/backdrop, fetch-depth: 0 }
+        with: { ref: 10wh/damage, fetch-depth: 0 }
       - run: |
           sudo apt-get update -q
           sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
@@ -58,21 +57,21 @@ jobs:
           key: benchtest-${{ github.sha }}
           restore-keys: benchtest-
       - run: cargo fmt --all --check 2>&1 | tee -a test.txt
-      - run: cargo clippy -p effectcraft-render -p effectcraft-export -p effectcraft-effects --all-targets -- -D warnings 2>&1 | tee -a test.txt
+      - run: cargo clippy -p effectcraft-raster -p effectcraft-render -p effectcraft-export -p effectcraft-effects --all-targets -- -D warnings 2>&1 | tee -a test.txt
         if: always()
-      - run: cargo test --no-fail-fast -p effectcraft-render -p effectcraft-export -p effectcraft-effects 2>&1 | tee -a test.txt
+      - run: cargo test --no-fail-fast -p effectcraft-raster -p effectcraft-render -p effectcraft-export -p effectcraft-effects 2>&1 | tee -a test.txt
         if: always()
         env: { CARGO_PROFILE_DEV_DEBUG: '0' }
       - run: |
           git fetch -q origin 10wh/bench && git show FETCH_HEAD:bench/publish.sh > publish.sh
-          bash publish.sh test test.txt
+          bash publish.sh test-damage test.txt
         if: always()
         env: { GH_TOKEN: '${{ github.token }}' }
   bench:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [profile, held, backdrop, alloc, formats] }
+      matrix: { part: [damage-a, damage-b] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

@@ -16,6 +16,9 @@ profile)
 held|backdrop)
   ps="title titlemb title4k moving demo"; [ $1 = backdrop ] && ps="cards cards4k moving demo"
   for rep in 1 2 3; do for p in $ps; do for f in h264 prores png; do for b in base $1; do $R $b cli-$b $p $f; done; done; done; done;;
+damage-*)
+  ps='title titlemb title4k moving'; [ $1 = damage-b ] && ps='cards cards4k demo'
+  for rep in 1 2 3; do for p in $ps; do for f in h264 prores png webm; do for b in base damage; do $R $b cli-$b $p $f; done; done; done; done;;
 alloc)
   for rep in 1 2 3; do for p in moving moving4k demo; do for f in h264 prores; do
     $R glibc cli-base $p $f
