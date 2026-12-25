@@ -69,10 +69,10 @@ index 0000000000..6e96ea545e
 +    }
 +}
 diff --git a/crates/video/src/av1/encode/decide.rs b/crates/video/src/av1/encode/decide.rs
-index 7c04365385..30969887f5 100644
+index 7c04365385..cfb2fdfc7a 100644
 --- a/crates/video/src/av1/encode/decide.rs
 +++ b/crates/video/src/av1/encode/decide.rs
-@@ -3,13 +3,14 @@
+@@ -3,13 +3,15 @@
  //! processes, so the reconstruction built here is exactly what a decoder produces; the syntax
  //! is written afterwards by `writer.rs`.
  
@@ -85,10 +85,11 @@ index 7c04365385..30969887f5 100644
  };
  use crate::av1::encode::transform::{forward_2d, inverse_2d};
 +use std::ops::Range;
++use std::sync::Arc;
  
  /// Decisions for one coded block.
  #[derive(Clone)]
-@@ -154,11 +155,13 @@ impl Default for TxScratch {
+@@ -154,11 +156,20 @@ impl Default for TxScratch {
      }
  }
  
@@ -101,10 +102,27 @@ index 7c04365385..30969887f5 100644
 -    /// BlockDecoded flags of the block area only (the only flags coding inside it can change).
 -    decoded: [[[bool; 16]; 16]; 3],
 +    decoded: DecodedFlags,
++}
++
++/// The bottom line of a decided superblock.
++#[cfg(feature = "threads")]
++pub(crate) struct LastLine {
++    planes: [Vec<u16>; 3],
++    mvs: Vec<[i32; 2]>,
  }
  
  pub(crate) struct Decider<'a> {
-@@ -177,10 +180,12 @@ pub(crate) struct Decider<'a> {
+@@ -169,18 +180,21 @@ pub(crate) struct Decider<'a> {
+     pub rec: [Plane; 3],
+     pub refr: Option<&'a RefFrame>,
+     decoded: Box<[[[bool; 35]; 35]; 3]>,
+-    /// Decision motion vectors per 4x4 (search candidates).
++    /// Decision motion vectors per 4x4 (search candidates), from row `mv_top` on.
+     pub mvs: Vec<[i32; 2]>,
++    mv_top: usize,
+     dc_q: f32,
+     ac_q: f32,
+     dc_qi: i64,
      ac_qi: i64,
      /// Smallest magnitude that quantises to a non-zero level, `[dc, ac][intra]`.
      dead_zone: [[f32; 2]; 2],
@@ -114,11 +132,19 @@ index 7c04365385..30969887f5 100644
      lambda_sad: f64,
      /// Half-sample interpolations of the reference luma (visible area): (8, 0), (0, 8), (8, 8).
 -    half: [Vec<u16>; 3],
-+    half: HalfPlanes,
++    half: Arc<HalfPlanes>,
      /// Transform buffers, taken out while a block is being tried (see `code_tx`).
      scratch: Option<Box<TxScratch>>,
  }
-@@ -218,10 +223,8 @@ impl<'a> Decider<'a> {
+@@ -211,6 +225,7 @@ impl<'a> Decider<'a> {
+             refr,
+             decoded: Box::new([[[false; 35]; 35]; 3]),
+             mvs: vec![[0, 0]; g.mi_cols * g.mi_rows],
++            mv_top: 0,
+             dc_q: dc_qi as f32,
+             ac_q: ac_qi as f32,
+             dc_qi,
+@@ -218,14 +233,64 @@ impl<'a> Decider<'a> {
              dead_zone: [dc_qi, ac_qi].map(|q| [INTER_RND, INTRA_RND].map(|rnd| zero_threshold(q as f32, rnd))),
              lambda,
              lambda_sad: lambda.sqrt(),
@@ -127,11 +153,72 @@ index 7c04365385..30969887f5 100644
 -                None => Default::default(),
 -            },
 +            quiet: [0, 1].map(|intra| quiet_ssd([dc_qi, ac_qi].map(|q| zero_threshold(q as f32, [INTER_RND, INTRA_RND][intra])))),
-+            half: HalfPlanes::new(g.width, g.height, bd),
++            half: Arc::new(HalfPlanes::new(g.width, g.height, bd)),
++            scratch: None,
++        }
++    }
++
++    /// Decides the whole picture, a superblock at a time: `[row][column]`.
++    pub fn picture(&mut self) -> Vec<Vec<Node>> {
++        #[cfg(feature = "threads")]
++        if self.g.sb_rows > 1 && rayon::current_num_threads() > 1 {
++            return super::wavefront::picture(self);
++        }
++        (0..self.g.sb_rows).map(|r| (0..self.g.sb_cols).map(|c| self.superblock(r * 16, c * 16)).collect()).collect()
++    }
++
++    /// The decider of just superblock row `sb_row`, which also has room for the line above it: see
++    /// [`Self::set_above`].
++    #[cfg(feature = "threads")]
++    pub fn row(&self, sb_row: usize) -> Decider<'a> {
++        let above = (sb_row > 0) as usize;
++        let rec = std::array::from_fn(|p| {
++            let size = 64 >> (p > 0) as usize;
++            Plane { top: sb_row * size - above, ..Plane::new(self.g.padded(p).0, size + above) }
++        });
++        Decider {
++            rec,
++            mvs: vec![[0, 0]; self.g.mi_cols * (16 + above)],
++            mv_top: sb_row * 16 - above,
++            decoded: Box::new([[[false; 35]; 35]; 3]),
++            half: self.half.clone(),
              scratch: None,
++            ..*self
          }
      }
-@@ -286,6 +289,10 @@ impl<'a> Decider<'a> {
+ 
++    /// The last line of the superblock at `(sb_row, sb_col)`: all that the row below sees of it.
++    #[cfg(feature = "threads")]
++    pub fn last_line(&self, sb_row: usize, sb_col: usize) -> LastLine {
++        let g = self.g;
++        let (r, c) = (sb_row * 16 + 15, sb_col * 16);
++        LastLine {
++            planes: std::array::from_fn(|p| {
++                let size = 64 >> (p > 0) as usize;
++                self.rec[p].row((sb_row + 1) * size - 1)[sb_col * size..][..size].to_vec()
++            }),
++            mvs: self.mvs[(r - self.mv_top) * g.mi_cols..][..g.mi_cols][c..g.mi_cols.min(c + 16)].to_vec(),
++        }
++    }
++
++    /// Puts the last line of the superblock in column `sb_col` above this row in place.
++    #[cfg(feature = "threads")]
++    pub fn set_above(&mut self, sb_col: usize, line: &LastLine) {
++        for (pl, line) in self.rec.iter_mut().zip(&line.planes) {
++            pl.data[sb_col * line.len()..][..line.len()].copy_from_slice(line);
++        }
++        self.mvs[sb_col * 16..][..line.mvs.len()].copy_from_slice(&line.mvs);
++    }
++
+     /// Decides one 64x64 superblock (reconstruction is written to `rec`).
+     pub fn superblock(&mut self, r: usize, c: usize) -> Node {
+         // clear_block_decoded_flags( r, c, sbSize4 )
+@@ -282,10 +347,14 @@ impl<'a> Decider<'a> {
+             let pl = &self.rec[p];
+             let mut v = Vec::with_capacity(n * n);
+             for y in y0..y0 + n {
+-                v.extend_from_slice(&pl.data[y * pl.stride + x0..y * pl.stride + x0 + n]);
++                v.extend_from_slice(&pl.data[pl.index(x0, y)..][..n]);
              }
              v
          });
@@ -142,7 +229,7 @@ index 7c04365385..30969887f5 100644
          let mut decoded = [[[false; 16]; 16]; 3];
          for (p, d) in decoded.iter_mut().enumerate() {
              let (by, bx, step) = Self::decoded_region(p, r, c, n4);
-@@ -293,7 +300,7 @@ impl<'a> Decider<'a> {
+@@ -293,7 +362,7 @@ impl<'a> Decider<'a> {
                  d[i][..step].copy_from_slice(&self.decoded[p][by + i + 1][bx + 1..bx + 1 + step]);
              }
          }
@@ -151,8 +238,13 @@ index 7c04365385..30969887f5 100644
      }
  
      fn restore(&mut self, snap: &Snapshot, r: usize, c: usize, n4: usize) {
-@@ -305,10 +312,16 @@ impl<'a> Decider<'a> {
-                 pl.data[y * pl.stride + x0..y * pl.stride + x0 + n].copy_from_slice(&snap.planes[p][i * n..i * n + n]);
+@@ -302,13 +371,20 @@ impl<'a> Decider<'a> {
+             let (x0, y0, n) = ((c * 4) >> s, (r * 4) >> s, (n4 * 4) >> s);
+             let pl = &mut self.rec[p];
+             for (i, y) in (y0..y0 + n).enumerate() {
+-                pl.data[y * pl.stride + x0..y * pl.stride + x0 + n].copy_from_slice(&snap.planes[p][i * n..i * n + n]);
++                let at = pl.index(x0, y);
++                pl.data[at..at + n].copy_from_slice(&snap.planes[p][i * n..i * n + n]);
              }
          }
 +        self.restore_flags(&snap.decoded, r, c, n4);
@@ -169,7 +261,16 @@ index 7c04365385..30969887f5 100644
              }
          }
      }
-@@ -336,7 +349,7 @@ impl<'a> Decider<'a> {
+@@ -316,7 +392,7 @@ impl<'a> Decider<'a> {
+     fn set_mvs(&mut self, r: usize, c: usize, n4: usize, mv: [i32; 2]) {
+         for y in r..(r + n4).min(self.g.mi_rows) {
+             for x in c..(c + n4).min(self.g.mi_cols) {
+-                self.mvs[y * self.g.mi_cols + x] = mv;
++                self.mvs[(y - self.mv_top) * self.g.mi_cols + x] = mv;
+             }
+         }
+     }
+@@ -336,7 +412,7 @@ impl<'a> Decider<'a> {
          if !can_none {
              return self.split(r, c, sub, half, parent_mv);
          }
@@ -178,7 +279,7 @@ index 7c04365385..30969887f5 100644
          let (leaf, cost_none) = self.leaf(r, c, bsize, parent_mv);
          let cost_none = cost_none + self.lambda * 1.0;
          if !can_split {
-@@ -347,7 +360,7 @@ impl<'a> Decider<'a> {
+@@ -347,7 +423,7 @@ impl<'a> Decider<'a> {
              return (Node::Leaf(Box::new(leaf)), cost_none);
          }
          let after_none = self.snapshot(r, c, n4);
@@ -187,7 +288,7 @@ index 7c04365385..30969887f5 100644
          let pm = if leaf.is_inter { Some(leaf.mv) } else { parent_mv };
          let (node, cost_split) = self.split(r, c, sub, half, pm);
          let cost_split = cost_split + self.lambda * 2.0;
-@@ -376,14 +389,14 @@ impl<'a> Decider<'a> {
+@@ -376,14 +452,14 @@ impl<'a> Decider<'a> {
              self.set_mvs(r, c, n4, [0, 0]);
              return res;
          }
@@ -204,7 +305,7 @@ index 7c04365385..30969887f5 100644
          let (intra, cost_intra) = self.intra_leaf(r, c, bsize);
          if cost_intra < cost_inter {
              self.set_mvs(r, c, n4, [0, 0]);
-@@ -421,16 +434,20 @@ impl<'a> Decider<'a> {
+@@ -421,16 +497,20 @@ impl<'a> Decider<'a> {
          let ed = edges(&self.rec[0], &e);
          // modes ranked by SATD, then a rate-distortion choice of mode and transform type among
          // the best three
@@ -231,7 +332,7 @@ index 7c04365385..30969887f5 100644
              predict_intra(&ed, &e, mode, &mut pred);
              let mut types = [DCT_DCT; 2];
              let mut n_types = 1;
-@@ -500,14 +517,14 @@ impl<'a> Decider<'a> {
+@@ -500,14 +580,14 @@ impl<'a> Decider<'a> {
          let ced = [edges(&self.rec[1], &ce[0]), edges(&self.rec[2], &ce[1])];
          let mut best_uv = (f64::MAX, DC_PRED);
          for &mode in INTRA_MODES_USED.iter() {
@@ -253,7 +354,16 @@ index 7c04365385..30969887f5 100644
              }
          }
          let uv_mode = best_uv.1;
-@@ -622,8 +639,13 @@ impl<'a> Decider<'a> {
+@@ -586,7 +666,7 @@ impl<'a> Decider<'a> {
+     fn motion_search(&self, r: usize, c: usize, n: usize, parent_mv: Option<[i32; 2]>) -> ([i32; 2], f64) {
+         let g = self.g;
+         let Some(refr) = self.refr else { return ([0, 0], 0.0) };
+-        let mi = |rr: usize, cc: usize| self.mvs[rr * g.mi_cols + cc];
++        let mi = |rr: usize, cc: usize| self.mvs[(rr - self.mv_top) * g.mi_cols + cc];
+         let mut pred_mv = [0, 0];
+         let mut cands: Vec<[i32; 2]> = vec![[0, 0]];
+         if c > 0 {
+@@ -622,8 +702,13 @@ impl<'a> Decider<'a> {
          // callers only accept a strictly lower cost, so the result is unchanged)
          let cost = |m: [i32; 2], bound: f64| -> f64 {
              let lb = self.lambda_sad * mv_bits(m);
@@ -267,7 +377,7 @@ index 7c04365385..30969887f5 100644
          // positions already evaluated cannot beat `best` again (costs are deterministic)
          let mut seen: Vec<[i32; 2]> = Vec::with_capacity(64);
          let mut best = ([0, 0], f64::MAX);
-@@ -645,7 +667,7 @@ impl<'a> Decider<'a> {
+@@ -645,7 +730,7 @@ impl<'a> Decider<'a> {
          } else {
              4
          };
@@ -276,7 +386,7 @@ index 7c04365385..30969887f5 100644
              let mut moved = true;
              let mut iters = 0;
              while moved && iters < 16 {
-@@ -667,12 +689,24 @@ impl<'a> Decider<'a> {
+@@ -667,12 +752,24 @@ impl<'a> Decider<'a> {
              }
              step >>= 1;
          }
@@ -304,7 +414,7 @@ index 7c04365385..30969887f5 100644
          };
          let mut seen_sub: Vec<[i32; 2]> = Vec::with_capacity(24);
          for m in cands {
-@@ -706,77 +740,54 @@ impl<'a> Decider<'a> {
+@@ -706,77 +803,54 @@ impl<'a> Decider<'a> {
  
      /// Approximate luma prediction for motion search: exact at whole and half-sample
      /// positions (precomputed planes), averaged neighbours at quarter-sample positions.
@@ -419,7 +529,7 @@ index 7c04365385..30969887f5 100644
          }
      }
  
-@@ -795,7 +806,7 @@ impl<'a> Decider<'a> {
+@@ -795,7 +869,7 @@ impl<'a> Decider<'a> {
              let rr = refp.row((ry + i as i32).clamp(0, ly) as usize);
              if inside {
                  let rrow = &rr[rx as usize..rx as usize + w];
@@ -428,7 +538,7 @@ index 7c04365385..30969887f5 100644
              } else {
                  for j in 0..w {
                      let b = rr[(rx + j as i32).clamp(0, lx) as usize];
-@@ -809,89 +820,45 @@ impl<'a> Decider<'a> {
+@@ -809,95 +883,51 @@ impl<'a> Decider<'a> {
          sad
      }
  
@@ -541,7 +651,14 @@ index 7c04365385..30969887f5 100644
      }
  
      fn put(&mut self, p: usize, x: usize, y: usize, n: usize, blk: &[u16]) {
-@@ -926,32 +893,41 @@ impl<'a> Decider<'a> {
+         let pl = &mut self.rec[p];
+         for i in 0..n {
+-            let o = (y + i) * pl.stride + x;
++            let o = pl.index(x, y + i);
+             pl.data[o..o + n].copy_from_slice(&blk[i * n..i * n + n]);
+         }
+     }
+@@ -926,39 +956,53 @@ impl<'a> Decider<'a> {
          let src = &self.src[p];
          let TxScratch { res, coef, levels, deq, resid, recon } = sc;
          let (res, coef, levels) = (&mut res[..nn], &mut coef[..nn], &mut levels[..nn]);
@@ -597,7 +714,20 @@ index 7c04365385..30969887f5 100644
          if !nonzero {
              return (TxEval { nonzero, dist: zero_dist, bits: 1.0 }, false);
          }
-@@ -990,6 +966,21 @@ impl<'a> Decider<'a> {
++        let bits = estimate_bits(levels, tx_sz);
++        if self.lambda * bits >= zero_dist + self.lambda {
++            // not worth it even without any error
++            levels.fill(0);
++            return (TxEval { nonzero: false, dist: zero_dist, bits: 1.0 }, false);
++        }
+         let recon = &mut recon[..nn];
+         self.reconstruct(levels, ReconBuffers { deq: &mut deq[..nn], resid: &mut resid[..nn], recon }, tx_sz, tx_type, pred, bd);
+         let dist = self.sse(p, x, y, n, recon);
+-        let bits = estimate_bits(levels, tx_sz);
+         if dist + self.lambda * bits >= zero_dist + self.lambda {
+             levels.fill(0);
+             return (TxEval { nonzero: false, dist: zero_dist, bits: 1.0 }, false);
+@@ -990,6 +1034,21 @@ impl<'a> Decider<'a> {
      }
  }
  
@@ -619,7 +749,7 @@ index 7c04365385..30969887f5 100644
  /// Smallest `x >= 0` with `(x / q + rnd) as i32 >= 1` in f32 arithmetic. The expression is
  /// monotone in `x`, so a binary search over the bit patterns finds the exact boundary.
  fn zero_threshold(q: f32, rnd: f32) -> f32 {
-@@ -1017,34 +1008,68 @@ fn log2_of(table: &[f64; LOG2_TABLE_LEN], v: usize) -> f64 {
+@@ -1017,34 +1076,68 @@ fn log2_of(table: &[f64; LOG2_TABLE_LEN], v: usize) -> f64 {
      if v < LOG2_TABLE_LEN { table[v] } else { (v as f64).log2() }
  }
  
@@ -709,7 +839,7 @@ index 7c04365385..30969887f5 100644
      let lg = log2_table();
      let mut bits = 3.0 + log2_of(lg, eob);
      for &pos in &scan[..eob] {
-@@ -1119,6 +1144,42 @@ mod tests {
+@@ -1119,6 +1212,42 @@ mod tests {
          }
      }
  
@@ -752,7 +882,7 @@ index 7c04365385..30969887f5 100644
      /// The SATD as it was before the fixed-size version: runtime block size, column gather.
      fn satd_ref(src: &Plane, x: usize, y: usize, n: usize, pred: &[u16]) -> u64 {
          let k = n.min(8);
-@@ -1172,7 +1233,7 @@ mod tests {
+@@ -1172,7 +1301,7 @@ mod tests {
              for n in [4usize, 8, 16, 32] {
                  let pred: Vec<u16> = (0..n * n).map(|_| (next() % (max + 1)) as u16).collect();
                  for (p, x, y) in [(0, 0, 0), (0, 32, 40), (1, 8, 4)] {
@@ -761,7 +891,7 @@ index 7c04365385..30969887f5 100644
                  }
              }
          }
-@@ -1254,13 +1315,13 @@ mod tests {
+@@ -1254,13 +1383,13 @@ mod tests {
              for (x, y, rx, ry) in [(0usize, 0usize, 0i32, 0i32), (32, 40, 29, 43), (96, 72, 90, 70), (8, 8, -5, -3)] {
                  let full_ref = dec.sad_ref(&refp, [rx, ry], [x, y], n, [0.0, f64::INFINITY]);
                  let pred: Vec<u16> = (0..n * n).map(|_| (next() % 256) as u16).collect();
@@ -778,49 +908,77 @@ index 7c04365385..30969887f5 100644
                          if full as f64 + lb < bound {
                              assert_eq!(got, full, "n {n} at ({x}, {y}) bound {bound}");
 diff --git a/crates/video/src/av1/encode/loopfilter.rs b/crates/video/src/av1/encode/loopfilter.rs
-index 47136418ff..1fd3397200 100644
+index 47136418ff..e8cdfc702a 100644
 --- a/crates/video/src/av1/encode/loopfilter.rs
 +++ b/crates/video/src/av1/encode/loopfilter.rs
-@@ -18,37 +18,57 @@ pub(crate) struct LfInfo<'a> {
+@@ -2,6 +2,8 @@
+ //! references equal a decoder's. Segmentation and loop filter deltas are off and the sharpness
+ //! is 0 in the frames this encoder writes.
+ 
++use std::ops::Range;
++
+ use crate::av1::encode::pred::Plane;
+ use crate::av1::encode::tables::{MAX_LOOP_FILTER, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, SUBSAMPLED_SIZE, TX_HEIGHT, TX_WIDTH};
+ 
+@@ -18,37 +20,59 @@ pub(crate) struct LfInfo<'a> {
      pub tx: [&'a [u8]; 3],
  }
  
 -/// Applies the loop filter with `loop_filter_level[ 0..4 ]` to `planes`. For level search
 -/// (`luma_only`), only plane 0 and only every `sb_row_step`-th superblock row are filtered.
 -pub(crate) fn loop_filter(planes: &mut [Plane; 3], info: &LfInfo, level: [u32; 4], bit_depth: u32, luma_only: bool, sb_row_step: usize) {
--    if level[0] == 0 && level[1] == 0 {
--        return;
--    }
--    let nplanes = if luma_only { 1 } else { 3 };
--    for (plane, pl) in planes.iter_mut().enumerate().take(nplanes) {
--        if plane > 0 && level[1 + plane] == 0 {
 +/// One transform edge of four samples.
 +pub(crate) struct Edge {
 +    /// Index of the first sample behind it in the plane.
 +    at: u32,
++    /// From one sample to the next across the edge, and along it.
++    step: u32,
++    along: u32,
 +    filter_size: u8,
 +}
 +
-+/// The edges of a plane that a filter level applies to, across (0) and then down (1), in the order
-+/// they are filtered in. They are the same for every level.
-+pub(crate) fn edges(info: &LfInfo, plane: usize, stride: usize, sb_row_step: usize) -> [Vec<Edge>; 2] {
++/// The edges in the superblock rows `sbs` of a plane that a filter level applies to, across
++/// (`pass` 0) or down (1), in the order they are filtered in.
++pub(crate) fn edges(info: &LfInfo, plane: usize, stride: usize, pass: usize, sbs: Range<usize>) -> Vec<Edge> {
 +    let step = if plane == 0 { 1 } else { 2 };
-+    [0, 1].map(|pass| {
-+        let mut list = Vec::new();
-+        for row in (0..info.mi_rows).step_by(step).filter(|row| (row >> 4).is_multiple_of(sb_row_step)) {
-+            list.extend((0..info.mi_cols).step_by(step).filter_map(|col| edge(info, plane, pass, (row, col), stride)));
-+        }
-+        list
-+    })
++    let rows = (sbs.start * 16..info.mi_rows.min(sbs.end * 16)).step_by(step);
++    rows.flat_map(|row| (0..info.mi_cols).step_by(step).filter_map(move |col| edge(info, plane, pass, (row, col), stride))).collect()
 +}
 +
-+/// Filters the `edges` of `plane` with a level for each direction.
-+pub(crate) fn filter_plane(pl: &mut Plane, edges: &[Vec<Edge>; 2], plane: usize, level: [u32; 2], bit_depth: u32) {
-+    for ((edges, level), (step, along)) in edges.iter().zip(level).zip([(1, pl.stride), (pl.stride, 1)]) {
++/// Filters `edges` of `plane`, of which `data` holds the samples from index `first` on, with
++/// `loop_filter_level[ 0..4 ]`.
++pub(crate) fn filter(data: &mut [u16], first: usize, edges: &[Edge], plane: usize, level: [u32; 4], bit_depth: u32) {
++    for e in edges {
 +        // 7.14.4 with no deltas, segmentation or sharpness: the same strength for every block
-+        let lvl = level.min(MAX_LOOP_FILTER as u32) as i32;
-+        if lvl == 0 {
-             continue;
++        let lvl = level[if plane == 0 { (e.step > 1) as usize } else { plane + 1 }].min(MAX_LOOP_FILTER as u32) as i16;
++        if lvl > 0 {
++            let sh = bit_depth - 8;
++            let strength = FilterStrength { limit: lvl << sh, blimit: (2 * (lvl + 2) + lvl) << sh, thresh: (lvl >> 4) << sh, bit_depth };
++            filter_edge(data, e.at as usize - first, e, plane, &strength);
++        }
++    }
++}
++
++/// Applies the loop filter with `loop_filter_level[ 0..4 ]` to `planes`.
++pub(crate) fn loop_filter(planes: &mut [Plane; 3], info: &LfInfo, level: [u32; 4], bit_depth: u32) {
+     if level[0] == 0 && level[1] == 0 {
+         return;
+     }
+-    let nplanes = if luma_only { 1 } else { 3 };
+-    for (plane, pl) in planes.iter_mut().enumerate().take(nplanes) {
+-        if plane > 0 && level[1 + plane] == 0 {
+-            continue;
++    super::map(planes.iter_mut().enumerate().collect(), |(plane, pl): (usize, &mut Plane)| {
++        let stride = pl.stride;
++        // The edges across of one row of superblocks have nothing to do with another's; those down
++        // build on the ones above them.
++        let size = stride * (64 >> (plane > 0) as usize);
++        let down = super::map(pl.data.chunks_mut(size).enumerate().collect(), |(sb, data): (usize, &mut [u16])| {
++            filter(data, sb * size, &edges(info, plane, stride, 0, sb..sb + 1), plane, level, bit_depth);
++            edges(info, plane, stride, 1, sb..sb + 1)
++        });
++        for edges in down {
++            filter(&mut pl.data, 0, &edges, plane, level, bit_depth);
          }
 -        for pass in 0..2 {
 -            let step = if plane == 0 { 1 } else { 2 };
@@ -836,34 +994,18 @@ index 47136418ff..1fd3397200 100644
 -                    col += step;
 -                }
 -                row += step;
-+        let strength = FilterStrength { limit: lvl, blimit: 2 * (lvl + 2) + lvl, thresh: lvl >> 4 };
-+        for e in edges {
-+            for k in 0..4 {
-+                sample_filter(pl, e.at as usize + k * along, plane, &strength, step, e.filter_size as usize, bit_depth);
-             }
-         }
-     }
+-            }
+-        }
+-    }
++    });
  }
  
 -fn edge(pl: &mut Plane, info: &LfInfo, level: [u32; 4], bd: u32, plane: usize, pass: usize, position: (usize, usize)) {
-+/// Applies the loop filter with `loop_filter_level[ 0..4 ]` to `planes`.
-+pub(crate) fn loop_filter(planes: &mut [Plane; 3], info: &LfInfo, level: [u32; 4], bit_depth: u32) {
-+    if level[0] == 0 && level[1] == 0 {
-+        return;
-+    }
-+    for (plane, pl) in planes.iter_mut().enumerate() {
-+        let level = if plane == 0 { [level[0], level[1]] } else { [level[1 + plane]; 2] };
-+        if level != [0, 0] {
-+            filter_plane(pl, &edges(info, plane, pl.stride, 1), plane, level, bit_depth);
-+        }
-+    }
-+}
-+
 +fn edge(info: &LfInfo, plane: usize, pass: usize, position: (usize, usize), stride: usize) -> Option<Edge> {
      let (row, col) = position;
      let s = (plane > 0) as usize;
      let (dx, dy) = if pass == 0 { (1usize, 0usize) } else { (0, 1) };
-@@ -58,7 +78,7 @@ fn edge(pl: &mut Plane, info: &LfInfo, level: [u32; 4], bd: u32, plane: usize, p
+@@ -58,7 +82,7 @@ fn edge(pl: &mut Plane, info: &LfInfo, level: [u32; 4], bd: u32, plane: usize, p
      let col = col | s;
      let on_screen = !(x >= info.width || y >= info.height || (pass == 0 && x == 0) || (pass == 1 && y == 0));
      if !on_screen {
@@ -872,7 +1014,7 @@ index 47136418ff..1fd3397200 100644
      }
      let xp = x >> s;
      let yp = y >> s;
-@@ -78,21 +98,11 @@ fn edge(pl: &mut Plane, info: &LfInfo, level: [u32; 4], bd: u32, plane: usize, p
+@@ -78,140 +102,183 @@ fn edge(pl: &mut Plane, info: &LfInfo, level: [u32; 4], bd: u32, plane: usize, p
          yp.is_multiple_of(4 * NUM_4X4_BLOCKS_HIGH[plane_size] as usize)
      };
      let is_tx_edge = if pass == 0 { xp.is_multiple_of(TX_WIDTH[tx_sz] as usize) } else { yp.is_multiple_of(TX_HEIGHT[tx_sz] as usize) };
@@ -894,16 +1036,43 @@ index 47136418ff..1fd3397200 100644
 +        return None;
      }
 +    let base_size = if pass == 0 { TX_WIDTH[prev_tx_sz].min(TX_WIDTH[tx_sz]) } else { TX_HEIGHT[prev_tx_sz].min(TX_HEIGHT[tx_sz]) };
-+    Some(Edge { at: (yp * stride + xp) as u32, filter_size: base_size.min(if plane == 0 { 16 } else { 8 }) })
++    let (step, along) = if pass == 0 { (1, stride as u32) } else { (stride as u32, 1) };
++    Some(Edge { at: (yp * stride + xp) as u32, step, along, filter_size: base_size.min(if plane == 0 { 16 } else { 8 }) })
  }
  
- /// Thresholds derived from the loop-filter level (spec 7.14.4).
-@@ -102,22 +112,11 @@ struct FilterStrength {
-     thresh: i32,
+-/// Thresholds derived from the loop-filter level (spec 7.14.4).
++/// Thresholds derived from the loop-filter level (spec 7.14.4), at the bit depth of the samples.
+ struct FilterStrength {
+-    limit: i32,
+-    blimit: i32,
+-    thresh: i32,
++    limit: i16,
++    blimit: i16,
++    thresh: i16,
++    bit_depth: u32,
++}
++
++/// One sample position across an edge, of the four lines that cross it.
++type Lines = [i16; 4];
++
++/// The largest differences between the `pairs` of positions of `v`.
++#[inline(always)]
++fn spread<const N: usize>(v: &[Lines; 16], pairs: [(usize, usize); N]) -> Lines {
++    let mut most = [0; 4];
++    for (a, b) in pairs {
++        for l in 0..4 {
++            most[l] = most[l].max((v[a][l] - v[b][l]).abs());
++        }
++    }
++    most
++}
++
++#[inline(always)]
++fn larger(a: Lines, b: Lines) -> Lines {
++    std::array::from_fn(|l| a[l].max(b[l]))
  }
  
-+/// Filters the samples `step` apart on both sides of the one at `base`.
- #[inline]
+-#[inline]
 -fn sample_filter(
 -    pl: &mut Plane,
 -    position: (usize, usize),
@@ -915,20 +1084,274 @@ index 47136418ff..1fd3397200 100644
 -) {
 -    let (x, y) = position;
 -    let (dx, dy) = direction;
-+fn sample_filter(pl: &mut Plane, base: usize, plane: usize, strength: &FilterStrength, step: usize, filter_size: usize, bd: u32) {
-     let FilterStrength { limit, blimit, thresh } = *strength;
+-    let FilterStrength { limit, blimit, thresh } = *strength;
 -    let stride = pl.stride as isize;
 -    let step = dy * stride + dx;
 -    let base = y as isize * stride + x as isize;
-+    let (base, step) = (base as isize, step as isize);
-     let reach: isize = if filter_size >= 16 { 7 } else { 4 };
-     let mut v = [0i32; 16];
-     for k in -reach..reach {
+-    let reach: isize = if filter_size >= 16 { 7 } else { 4 };
+-    let mut v = [0i32; 16];
+-    for k in -reach..reach {
+-        v[(k + 8) as usize] = pl.data[(base + k * step) as usize] as i32;
+-    }
+-    let at = |k: isize| -> i32 { v[(k + 8) as usize] };
+-    let (q0, q1, q2, q3) = (at(0), at(1), at(2), at(3));
+-    let (p0, p1, p2, p3) = (at(-1), at(-2), at(-3), at(-4));
+-    let d = &mut pl.data;
+-    let sh = bd - 8;
+-    let thresh_bd = thresh << sh;
+-    let hev = (p1 - p0).abs() > thresh_bd || (q1 - q0).abs() > thresh_bd;
+-    let filter_len = if filter_size == 4 {
++/// Filters one edge: the four lines of samples `e.step` apart around the one at `base`.
++fn filter_edge(d: &mut [u16], base: usize, e: &Edge, plane: usize, strength: &FilterStrength) {
++    let (step, along, size) = (e.step as usize, e.along as usize, e.filter_size);
++    let reach = if size >= 16 { 7 } else { 4 };
++    // v[8] is q0, the first sample behind the edge, and v[7] is p0, the last one before it.
++    let mut v = [[0i16; 4]; 16];
++    if step == 1 {
++        for l in 0..4 {
++            let line = &d[base + l * along - reach..][..2 * reach];
++            for (v, &s) in v[8 - reach..].iter_mut().zip(line) {
++                v[l] = s as i16;
++            }
++        }
++    } else {
++        for (k, v) in v[8 - reach..8 + reach].iter_mut().enumerate() {
++            let row = &d[base + k * step - reach * step..][..4];
++            *v = std::array::from_fn(|l| row[l] as i16);
++        }
++    }
++    // Every filter leaves equal samples as they are.
++    if v[8 - reach..8 + reach].iter().all(|s| *s == v[8]) {
++        return;
++    }
++    let FilterStrength { limit, blimit, thresh, bit_depth } = *strength;
++    let len = if size == 4 {
+         4
+     } else if plane != 0 {
+         6
+-    } else if filter_size == 8 {
+-        8
+     } else {
+-        16
++        size
+     };
+-    let limit_bd = limit << sh;
+-    let blimit_bd = blimit << sh;
+-    let mut mask = (p1 - p0).abs() > limit_bd || (q1 - q0).abs() > limit_bd || (p0 - q0).abs() * 2 + (p1 - q1).abs() / 2 > blimit_bd;
+-    if filter_len >= 6 {
+-        mask |= (p2 - p1).abs() > limit_bd || (q2 - q1).abs() > limit_bd;
++    let near = spread(&v, [(6, 7), (9, 8)]);
++    let mut inner = near;
++    if len >= 6 {
++        inner = larger(inner, spread(&v, [(5, 6), (10, 9)]));
+     }
+-    if filter_len >= 8 {
+-        mask |= (p3 - p2).abs() > limit_bd || (q3 - q2).abs() > limit_bd;
++    if len >= 8 {
++        inner = larger(inner, spread(&v, [(4, 5), (11, 10)]));
+     }
+-    if mask {
++    let across: Lines = std::array::from_fn(|l| (v[7][l] - v[8][l]).abs() * 2 + (v[6][l] - v[9][l]).abs() / 2);
++    let on: [bool; 4] = std::array::from_fn(|l| inner[l] <= limit && across[l] <= blimit);
++    if on == [false; 4] {
+         return;
+     }
+-    let t_bd = 1 << sh;
+-    let flat = if filter_size >= 8 {
+-        let mut m = (p1 - p0).abs() > t_bd || (q1 - q0).abs() > t_bd || (p2 - p0).abs() > t_bd || (q2 - q0).abs() > t_bd;
+-        if filter_len >= 8 {
+-            m |= (p3 - p0).abs() > t_bd || (q3 - q0).abs() > t_bd;
++    let one = 1 << (bit_depth - 8);
++    let (mut flat, mut flat2) = ([false; 4], [false; 4]);
++    if size >= 8 {
++        let mut far = larger(near, spread(&v, [(5, 7), (10, 8)]));
++        if len >= 8 {
++            far = larger(far, spread(&v, [(4, 7), (11, 8)]));
++        }
++        flat = std::array::from_fn(|l| on[l] && far[l] <= one);
++    }
++    if size >= 16 && flat != [false; 4] {
++        let far = spread(&v, [(1, 7), (14, 8), (2, 7), (13, 8), (3, 7), (12, 8)]);
++        flat2 = std::array::from_fn(|l| flat[l] && far[l] <= one);
++    }
++    let mut out = v;
++    let mut take = |from: usize, new: &[Lines], which: [bool; 4]| {
++        for (out, new) in out[from..].iter_mut().zip(new) {
++            for l in 0..4 {
++                if which[l] {
++                    out[l] = new[l];
++                }
++            }
+         }
+-        !m
+-    } else {
+-        false
+-    };
+-    let flat2 = if filter_size >= 16 {
+-        let (q4, q5, q6, p4, p5, p6) = (at(4), at(5), at(6), at(-5), at(-6), at(-7));
+-        !((p6 - p0).abs() > t_bd
+-            || (q6 - q0).abs() > t_bd
+-            || (p5 - p0).abs() > t_bd
+-            || (q5 - q0).abs() > t_bd
+-            || (p4 - p0).abs() > t_bd
+-            || (q4 - q0).abs() > t_bd)
+-    } else {
+-        false
+     };
+-    if filter_size == 4 || !flat {
+-        // narrow filter (7.14.6.3)
+-        let half = 1i32 << (bd - 1);
+-        let c = |v: i32| v.clamp(-half, half - 1);
+-        let off = 0x80 << sh;
+-        let (ps1, ps0, qs0, qs1) = (p1 - off, p0 - off, q0 - off, q1 - off);
+-        let mut filter = if hev { c(ps1 - qs1) } else { 0 };
+-        filter = c(filter + 3 * (qs0 - ps0));
+-        let filter1 = c(filter + 4) >> 3;
+-        let filter2 = c(filter + 3) >> 3;
+-        d[base as usize] = (c(qs0 - filter1) + off) as u16;
+-        d[(base - step) as usize] = (c(ps0 + filter2) + off) as u16;
+-        if !hev {
+-            let f = (filter1 + 1) >> 1;
+-            d[(base + step) as usize] = (c(qs1 - f) + off) as u16;
+-            d[(base - 2 * step) as usize] = (c(ps1 + f) + off) as u16;
++    if flat != on {
++        take(6, &narrow(&v, near, thresh, bit_depth), std::array::from_fn(|l| on[l] && !flat[l]));
++    }
++    if flat != flat2 {
++        let which = std::array::from_fn(|l| flat[l] && !flat2[l]);
++        if plane == 0 { take(5, &wide::<3, 6>(&v), which) } else { take(6, &wide::<2, 4>(&v), which) }
++    }
++    if flat2 != [false; 4] {
++        take(2, &wide::<6, 12>(&v), flat2);
++    }
++    // (at most 6 samples on each side change)
++    let changed = reach.min(6);
++    if step == 1 {
++        for l in 0..4 {
++            let line = &mut d[base + l * along - changed..][..2 * changed];
++            for (s, out) in line.iter_mut().zip(&out[8 - changed..]) {
++                *s = out[l] as u16;
++            }
+         }
+     } else {
+-        // wide filter (7.14.6.4)
+-        let log2 = if filter_size == 8 || !flat2 { 3 } else { 4 };
+-        let n: isize = if log2 == 4 {
+-            6
+-        } else if plane == 0 {
+-            3
+-        } else {
+-            2
+-        };
+-        let n2: isize = if log2 == 3 && plane == 0 { 0 } else { 1 };
+-        let mut f = [0i32; 12];
+-        for i in -n..n {
+-            let mut t = 0;
+-            for j in -n..=n {
+-                let p = (i + j).clamp(-(n + 1), n);
+-                let tap = if j.abs() <= n2 { 2 } else { 1 };
+-                t += at(p) * tap;
++        for (k, out) in out[8 - changed..8 + changed].iter().enumerate() {
++            let row = &mut d[base + k * step - changed * step..][..4];
++            for (s, &o) in row.iter_mut().zip(out) {
++                *s = o as u16;
+             }
+-            f[(i + n) as usize] = (t + (1 << (log2 - 1))) >> log2;
+-        }
+-        for i in -n..n {
+-            d[(base + i * step) as usize] = f[(i + n) as usize] as u16;
+         }
+     }
+ }
++
++/// The narrow filter (7.14.6.3): p1, p0, q0 and q1. `near` tells the lines of high variance.
++#[inline(always)]
++fn narrow(v: &[Lines; 16], near: Lines, thresh: i16, bit_depth: u32) -> [Lines; 4] {
++    let half = 1i16 << (bit_depth - 1);
++    let c = |v: i16| v.clamp(-half, half - 1);
++    let mut out = [[0; 4]; 4];
++    for l in 0..4 {
++        let hev = near[l] > thresh;
++        let [ps1, ps0, qs0, qs1] = [6, 7, 8, 9].map(|k: usize| v[k][l] - half);
++        let filter = c(if hev { c(ps1 - qs1) } else { 0 } + 3 * (qs0 - ps0));
++        let filter1 = c(filter + 4) >> 3;
++        let filter2 = c(filter + 3) >> 3;
++        let outer = if hev { 0 } else { (filter1 + 1) >> 1 };
++        out[0][l] = c(ps1 + outer) + half;
++        out[1][l] = c(ps0 + filter2) + half;
++        out[2][l] = c(qs0 - filter1) + half;
++        out[3][l] = c(qs1 - outer) + half;
++    }
++    out
++}
++
++/// The wide filters (7.14.6.4) that change `N` samples on each side (`M = 2 * N`): the mean over `N`
++/// samples to both sides, those beyond the last one read counting as that one, with more weight on
++/// the sample itself (`N` = 3) or also on its neighbours.
++#[inline(always)]
++fn wide<const N: usize, const M: usize>(v: &[Lines; 16]) -> [Lines; M] {
++    // position `i - N` of the spec's F, clamped to what is read
++    let at = |i: isize| &v[(i + 8 - N as isize).clamp(7 - N as isize, 8 + N as isize) as usize];
++    let mut sum = [0i16; 4];
++    let add = |sum: &mut Lines, s: &Lines| (0..4).for_each(|l| sum[l] += s[l]);
++    for j in -(N as isize)..=N as isize {
++        add(&mut sum, at(j));
++    }
++    let shift = if N == 6 { 4 } else { 3 };
++    std::array::from_fn(|i| {
++        let i = i as isize;
++        let mut t = sum;
++        add(&mut t, at(i));
++        if N != 3 {
++            add(&mut t, at(i - 1));
++            add(&mut t, at(i + 1));
++        }
++        for l in 0..4 {
++            sum[l] += at(i + N as isize + 1)[l] - at(i - N as isize)[l];
++        }
++        t.map(|t| (t + (1 << (shift - 1))) >> shift)
++    })
++}
 diff --git a/crates/video/src/av1/encode/mod.rs b/crates/video/src/av1/encode/mod.rs
-index d6632a94dc..e2545c7f73 100644
+index d6632a94dc..5af989633a 100644
 --- a/crates/video/src/av1/encode/mod.rs
 +++ b/crates/video/src/av1/encode/mod.rs
-@@ -513,10 +513,11 @@ impl Encoder {
+@@ -18,6 +18,8 @@ mod pred;
+ mod symbol;
+ mod tables;
+ mod transform;
++#[cfg(feature = "threads")]
++mod wavefront;
+ mod writer;
+ 
+ #[cfg(all(feature = "av1-large-encode", not(target_arch = "wasm32")))]
+@@ -32,6 +34,7 @@ use craft_media::{CodecId, CodecParams};
+ use decide::{Decider, FrameGeom, RefFrame};
+ use loopfilter::{LfInfo, loop_filter};
+ use pred::Plane;
++use std::ops::Range;
+ use tables::AC_QLOOKUP;
+ use writer::TileWriter;
+ 
+@@ -158,6 +161,17 @@ fn pick_level(cfg: &EncoderConfig) -> u8 {
+     31
+ }
+ 
++/// `f` of every item, side by side where there are threads.
++fn map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync + Send) -> Vec<R> {
++    #[cfg(feature = "threads")]
++    {
++        use rayon::prelude::*;
++        items.into_par_iter().map(f).collect()
++    }
++    #[cfg(not(feature = "threads"))]
++    items.into_iter().map(f).collect()
++}
++
+ /// Frame-level rate control state for `RateControl::Bitrate`.
+ struct RateState {
+     /// Bits per frame at the target rate.
+@@ -513,10 +527,11 @@ impl Encoder {
              for y in 0..ph {
                  let sy = y.min(vh.saturating_sub(1));
                  let src = &data[sy * stride..sy * stride + vw];
@@ -943,7 +1366,18 @@ index d6632a94dc..e2545c7f73 100644
              }
              pl
          })
-@@ -536,7 +537,7 @@ impl Encoder {
+@@ -528,15 +543,14 @@ impl Encoder {
+         let refr = if key { None } else { self.refr.as_ref() };
+         let mut dec = Decider::new(g, self.cfg.bit_depth as u32, qidx, key, src, refr);
+         let mut tw = TileWriter::new(g, key, qidx, refr.map(|r| &*r.cdfs));
+-        for sbr in 0..g.sb_rows {
++        for (sbr, row) in dec.picture().iter().enumerate() {
+             tw.start_sb_row();
+-            for sbc in 0..g.sb_cols {
+-                let node = dec.superblock(sbr * 16, sbc * 16);
+-                tw.superblock(sbr * 16, sbc * 16, &node);
++            for (sbc, node) in row.iter().enumerate() {
++                tw.superblock(sbr * 16, sbc * 16, node);
              }
          }
          let lf_level = self.pick_filter_level(&dec.rec, &tw.lf_info(), src, qidx);
@@ -952,14 +1386,11 @@ index d6632a94dc..e2545c7f73 100644
          let (tile, cdfs) = tw.finish();
          let mut w = BitWriter::new();
          self.frame_header(&mut w, key, qidx, lf_level);
-@@ -555,30 +556,28 @@ impl Encoder {
+@@ -555,30 +569,35 @@ impl Encoder {
      fn pick_filter_level(&self, rec: &[Plane; 3], info: &LfInfo, src: &[Plane; 3], qidx: u8) -> u32 {
          let (w, h) = (self.geom.width, self.geom.height);
          let sb_row_step = if self.geom.sb_rows >= 9 { 3 } else { 1 };
-+        let padded = self.geom.padded(0).1;
-+        // The rows whose error counts, from the eight above them that filtering them also changes.
-+        let parts: Vec<_> = (0..self.geom.sb_rows).step_by(sb_row_step).map(|sb| (sb * 64).saturating_sub(8)..(sb * 64 + 64).min(padded)).collect();
-         let sse = |pl: &Plane| -> u64 {
+-        let sse = |pl: &Plane| -> u64 {
 -            let mut s = 0u64;
 -            for y in 0..h {
 -                if !(y >> 6).is_multiple_of(sb_row_step) {
@@ -969,17 +1400,30 @@ index d6632a94dc..e2545c7f73 100644
 -                    let d = *a as i64 - *b as i64;
 -                    s += (d * d) as u64;
 -                }
--            }
++        let padded = self.geom.padded(0).1;
++        let bd = self.cfg.bit_depth as u32;
++        let (stride, from) = (rec[0].stride, &rec[0].data);
++        // The error at `level` of the superblock rows `sbs`, which no other rows' filtering changes.
++        let part = |level: u32, sbs: Range<usize>| -> u64 {
++            let sse =
++                |pl: &Plane| -> u64 { (sbs.start * 64..h.min(sbs.end * 64)).map(|y| decide::row_ssd(&pl.row(y)[..w], &src[0].row(y)[..w])).sum() };
++            if level == 0 {
++                return sse(&rec[0]);
++            }
++            // Filtering them also changes, or reads, the eight rows above.
++            let top = (sbs.start * 64).saturating_sub(8);
++            let mut luma = Plane { data: from[top * stride..padded.min(sbs.end * 64) * stride].to_vec(), stride, top };
++            for pass in 0..2 {
++                loopfilter::filter(&mut luma.data, top * stride, &loopfilter::edges(info, 0, stride, pass, sbs.clone()), 0, [level; 4], bd);
+             }
 -            s
-+            let counts = |y: &usize| (y >> 6).is_multiple_of(sb_row_step);
-+            (0..h).filter(counts).map(|y| decide::row_ssd(&pl.row(y)[..w], &src[0].row(y)[..w])).sum()
++            sse(&luma)
          };
-         let bd = self.cfg.bit_depth as u32;
-         let mut cache: Vec<(u32, u64)> = vec![(0, sse(&rec[0]))];
-+        let edges = loopfilter::edges(info, 0, rec[0].stride, sb_row_step);
-         // one working copy of the luma plane for all candidate levels
+-        let bd = self.cfg.bit_depth as u32;
+-        let mut cache: Vec<(u32, u64)> = vec![(0, sse(&rec[0]))];
+-        // one working copy of the luma plane for all candidate levels
 -        let mut planes = [rec[0].clone(), Plane::new(0, 0), Plane::new(0, 0)];
-+        let mut luma = Plane { data: vec![0; rec[0].data.len()], stride: rec[0].stride };
++        let mut cache: Vec<(u32, u64)> = Vec::new();
          let mut eval = |lvl: u32| -> u64 {
              if let Some(&(_, e)) = cache.iter().find(|(l, _)| *l == lvl) {
                  return e;
@@ -987,20 +1431,20 @@ index d6632a94dc..e2545c7f73 100644
 -            planes[0].data.copy_from_slice(&rec[0].data);
 -            loop_filter(&mut planes, info, [lvl; 4], bd, true, sb_row_step);
 -            let e = sse(&planes[0]);
-+            for rows in &parts {
-+                let part = rows.start * luma.stride..rows.end * luma.stride;
-+                luma.data[part.clone()].copy_from_slice(&rec[0].data[part]);
-+            }
-+            loopfilter::filter_plane(&mut luma, &edges, 0, [lvl; 2], bd);
-+            let e = sse(&luma);
++            let parts = if sb_row_step == 1 {
++                vec![0..self.geom.sb_rows]
++            } else {
++                (0..self.geom.sb_rows).step_by(sb_row_step).map(|sb| sb..sb + 1).collect()
++            };
++            let e = map(parts, |sbs| part(lvl, sbs)).into_iter().sum();
              cache.push((lvl, e));
              e
          };
 diff --git a/crates/video/src/av1/encode/pred.rs b/crates/video/src/av1/encode/pred.rs
-index 6c2bf3b0ce..fbbb41ab53 100644
+index 6c2bf3b0ce..d4c69d6ec7 100644
 --- a/crates/video/src/av1/encode/pred.rs
 +++ b/crates/video/src/av1/encode/pred.rs
-@@ -7,6 +7,7 @@ use crate::av1::encode::tables::{
+@@ -7,25 +7,33 @@ use crate::av1::encode::tables::{
      SMOOTH_PRED, SMOOTH_V_PRED, SUBPEL_FILTERS, V_PRED,
  };
  use crate::av1::encode::transform::round2;
@@ -1008,7 +1452,36 @@ index 6c2bf3b0ce..fbbb41ab53 100644
  
  /// A plane buffer (padded to whole superblocks).
  #[derive(Clone)]
-@@ -131,9 +132,9 @@ pub(crate) fn predict_intra(ed: &Edges, e: &IntraEdge, mode: usize, pred: &mut [
+ pub(crate) struct Plane {
+     pub data: Vec<u16>,
+     pub stride: usize,
++    /// The row of the picture that `data` starts with: 0 but for parts of a picture.
++    pub top: usize,
+ }
+ 
+ impl Plane {
+     pub fn new(w: usize, h: usize) -> Plane {
+-        Plane { data: vec![0; w * h], stride: w }
++        Plane { data: vec![0; w * h], stride: w, top: 0 }
++    }
++    /// Where the sample at (x, y) of the picture is in `data`.
++    #[inline(always)]
++    pub fn index(&self, x: usize, y: usize) -> usize {
++        (y - self.top) * self.stride + x
+     }
+     #[inline(always)]
+     pub fn at(&self, x: usize, y: usize) -> u16 {
+-        self.data[y * self.stride + x]
++        self.data[self.index(x, y)]
+     }
+     #[inline(always)]
+     pub fn row(&self, y: usize) -> &[u16] {
+-        &self.data[y * self.stride..(y + 1) * self.stride]
++        &self.data[self.index(0, y)..][..self.stride]
+     }
+ }
+ 
+@@ -131,9 +139,9 @@ pub(crate) fn predict_intra(ed: &Edges, e: &IntraEdge, mode: usize, pred: &mut [
              pred[..w * h].iter_mut().for_each(|p| *p = v);
          }
          V_PRED => {
@@ -1021,7 +1494,7 @@ index 6c2bf3b0ce..fbbb41ab53 100644
                  }
              }
          }
-@@ -231,76 +232,78 @@ pub(crate) fn predict_inter(refp: &Plane, block: &InterBlock, pred: &mut [u16])
+@@ -231,76 +239,78 @@ pub(crate) fn predict_inter(refp: &Plane, block: &InterBlock, pred: &mut [u16])
      let filt_v = if h <= 4 { 4 } else { EIGHTTAP };
      let kh = &SUBPEL_FILTERS[filt_h][fx];
      let kv = &SUBPEL_FILTERS[filt_v][fy];
@@ -1154,7 +1627,7 @@ index 6c2bf3b0ce..fbbb41ab53 100644
  #[cfg(test)]
  pub(crate) fn subpel_plane(refp: &Plane, w: usize, h: usize, fx: usize, fy: usize, bit_depth: u32) -> Vec<u16> {
      let kh = &SUBPEL_FILTERS[EIGHTTAP][fx];
-@@ -331,64 +334,55 @@ pub(crate) fn subpel_plane(refp: &Plane, w: usize, h: usize, fx: usize, fy: usiz
+@@ -331,64 +341,55 @@ pub(crate) fn subpel_plane(refp: &Plane, w: usize, h: usize, fx: usize, fy: usiz
      out
  }
  
@@ -1265,7 +1738,7 @@ index 6c2bf3b0ce..fbbb41ab53 100644
  }
  
  #[cfg(test)]
-@@ -438,9 +432,10 @@ mod tests {
+@@ -438,9 +439,10 @@ mod tests {
              for (i, v) in p.data.iter_mut().enumerate() {
                  *v = ((i * 7919) % 1024) as u16;
              }
@@ -1700,3 +2173,136 @@ index ec1b640388..19030da7f3 100644
          }
      }
  }
+diff --git a/crates/video/src/av1/encode/wavefront.rs b/crates/video/src/av1/encode/wavefront.rs
+new file mode 100644
+index 0000000000..1ec78c3330
+--- /dev/null
++++ b/crates/video/src/av1/encode/wavefront.rs
+@@ -0,0 +1,127 @@
++//! The superblocks of a picture decided side by side. A decision sees only what is decided before
++//! it to the left, above and above to the right (and nothing of the entropy coder), so a row can
++//! follow two superblocks behind the one above it, and every decision is what it is in raster order.
++
++use std::sync::atomic::{AtomicU8, Ordering};
++use std::sync::{Mutex, OnceLock, PoisonError};
++
++use crate::av1::encode::decide::{Decider, LastLine, Node};
++
++struct Row<'a> {
++    decider: Decider<'a>,
++    nodes: Vec<Node>,
++}
++
++struct Wave<'a> {
++    rows: Vec<Mutex<Row<'a>>>,
++    cols: usize,
++    /// How many of the superblocks that each one (in raster order) waits for are not decided yet.
++    waits: Vec<AtomicU8>,
++    last_lines: Vec<OnceLock<LastLine>>,
++}
++
++/// Decides all of `whole`'s picture, `[row][column]`, and leaves it as deciding in raster order does.
++pub(crate) fn picture(whole: &mut Decider) -> Vec<Vec<Node>> {
++    let (rows, cols) = (whole.g.sb_rows, whole.g.sb_cols);
++    let wave = Wave {
++        rows: (0..rows).map(|r| Mutex::new(Row { decider: whole.row(r), nodes: Vec::with_capacity(cols) })).collect(),
++        cols,
++        waits: (0..rows * cols).map(|i| AtomicU8::new((i >= cols) as u8 + !i.is_multiple_of(cols) as u8)).collect(),
++        last_lines: (0..rows * cols).map(|_| OnceLock::new()).collect(),
++    };
++    rayon::scope(|scope| wave.run(scope, 0, 0));
++    let (mut planes, mut mvs) = ([const { Vec::new() }; 3], Vec::new());
++    let mut nodes = Vec::with_capacity(rows);
++    for (r, row) in wave.rows.into_iter().enumerate() {
++        let row = row.into_inner().unwrap_or_else(PoisonError::into_inner);
++        // (without the line above it)
++        let above = (r > 0) as usize;
++        for (all, part) in planes.iter_mut().zip(&row.decider.rec) {
++            all.extend_from_slice(&part.data[above * part.stride..]);
++        }
++        mvs.extend_from_slice(&row.decider.mvs[above * whole.g.mi_cols..]);
++        nodes.push(row.nodes);
++    }
++    for (plane, data) in whole.rec.iter_mut().zip(planes) {
++        plane.data = data;
++    }
++    mvs.truncate(whole.mvs.len());
++    whole.mvs = mvs;
++    nodes
++}
++
++impl Wave<'_> {
++    /// Decides the superblock at (r, c), which waits for nothing, and then those that waited for it.
++    fn run<'s>(&'s self, scope: &rayon::Scope<'s>, mut r: usize, mut c: usize) {
++        loop {
++            self.decide(r, c);
++            // The one to the right waited, and those below that see this one above (to the right).
++            let right = (c + 1 < self.cols).then_some((r, c + 1));
++            let below = (c > 0 && r + 1 < self.rows.len()).then(|| (r + 1, c - 1));
++            let corner = (c + 1 == self.cols && r + 1 < self.rows.len()).then_some((r + 1, c));
++            let mut next = None;
++            for (r, c) in [right, below, corner].into_iter().flatten() {
++                if self.waits[r * self.cols + c].fetch_sub(1, Ordering::AcqRel) > 1 {
++                    continue;
++                }
++                if next.is_none() {
++                    next = Some((r, c));
++                } else {
++                    scope.spawn(move |scope| self.run(scope, r, c));
++                }
++            }
++            let Some(after) = next else { return };
++            (r, c) = after;
++        }
++    }
++
++    fn decide(&self, r: usize, c: usize) {
++        // (never contended: a row's superblocks wait for each other)
++        let mut row = self.rows[r].lock().unwrap_or_else(PoisonError::into_inner);
++        let Row { decider, nodes } = &mut *row;
++        if r > 0 {
++            let seen = if c == 0 { 0 } else { c + 1 }..(c + 2).min(self.cols);
++            for c in seen {
++                if let Some(line) = self.last_lines[(r - 1) * self.cols + c].get() {
++                    decider.set_above(c, line);
++                }
++            }
++        }
++        nodes.push(decider.superblock(r * 16, c * 16));
++        if r + 1 < self.rows.len() {
++            self.last_lines[r * self.cols + c].get_or_init(|| decider.last_line(r, c));
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use crate::av1::encode::{Encoder, EncoderConfig, Frame, RateControl};
++
++    /// The bytes don't depend on the number of threads.
++    #[test]
++    fn side_by_side_is_raster_order() {
++        // (partly outside the last superblocks)
++        let (w, h) = (330usize, 270usize);
++        let frame = |t: usize| -> Vec<u16> {
++            let noise = |i: usize| (i as u32).wrapping_mul(0x9e37_79b9).rotate_left(11).wrapping_mul(0x85eb_ca6b) >> 27;
++            let sample = |x: usize, y: usize| (((x + 3 * t) / 9 * 31 + (y + t) / 13 * 57) % 200) as u16 + noise((x + 3 * t) * 991 + y + t) as u16;
++            let plane = |w: usize, h: usize| (0..w * h).map(move |i| sample(i % w, i / w));
++            plane(w, h).chain(plane(w / 2, h / 2)).chain(plane(w / 2, h / 2)).collect()
++        };
++        let frames: Vec<_> = (0..4).map(frame).collect();
++        let encode = |threads: usize| -> Vec<_> {
++            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
++            let mut cfg = EncoderConfig::new(w as u32, h as u32, 30, 1);
++            cfg.rate = RateControl::Bitrate { kbps: 1500 };
++            let mut enc = Encoder::new(cfg).unwrap();
++            let mut code = |f: &Vec<u16>| {
++                let (y, c) = f.split_at(w * h);
++                let (u, v) = c.split_at(w * h / 4);
++                enc.encode(&Frame { y, u, v, y_stride: w, uv_stride: w / 2 }).unwrap()
++            };
++            pool.install(|| frames.iter().map(&mut code).collect())
++        };
++        assert!(encode(1) == encode(4));
++    }
++}
