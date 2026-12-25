@@ -449,13 +449,13 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         // Frames that show one picture are one file's bytes, written once per frame. (A strict
         // job into memory writes as it encodes, each file on its own budget.)
         let streamed = cx.sink.is_some() && cx.options.strict_footage;
-        let runs = if streamed { ks.iter().map(|k| (None, vec![*k])).collect() } else { cx.runs(comp, &ks) };
+        let runs = if streamed { ks.iter().map(|k| (None, vec![*k])).collect() } else { cx.timed(pipeline::Stage::Render, || cx.runs(comp, &ks)) };
         let write_all = |run: &[u64], data: &[u8]| -> Result<u64> {
             run.iter().map(|k| cx.write_frame(&cx.place(&sequence_path(cx.path, f0 + *k as i64), data.len() as u64), data)).sum()
         };
         let going_on = held.take().filter(|(key, _)| runs.first().is_some_and(|(k, _)| *k == Some(*key)));
         if let (Some((_, data)), Some((_, run))) = (&going_on, runs.first()) {
-            bytes += write_all(run, data)?;
+            bytes += cx.timed(pipeline::Stage::Render, || write_all(run, data))?;
         }
         let runs = &runs[usize::from(going_on.is_some())..];
         let run_of = |k: u64| runs.iter().find(|(_, run)| run.first() == Some(&k)).map_or(&[] as &[u64], |(_, run)| run);

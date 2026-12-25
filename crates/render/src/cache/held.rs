@@ -60,8 +60,9 @@ impl<'r, 'a> Walk<'r, 'a> {
             next += 1;
             id.hash(&mut h);
             let Some(l) = ctx.comp.layer(effectcraft_project::LayerId(id)) else { continue };
-            let seen = l.id != layer.id && !matches!(l.source, LayerSource::Null);
-            if seen && (l.is_3d() || reads_comp_scene(l) || (blurred && (l.switches.motion_blur || mask_motion_blur(l, true)))) {
+            let other = l.id != layer.id;
+            let drawn = other && !matches!(l.source, LayerSource::Null);
+            if (other && l.is_3d()) || (drawn && (reads_comp_scene(l) || (blurred && (l.switches.motion_blur || mask_motion_blur(l, true))))) {
                 return None;
             }
             self.visits = self.visits.checked_sub(1)?;
@@ -99,6 +100,10 @@ impl<'r, 'a> Walk<'r, 'a> {
         let frame = ctx.comp.frame_rate.frame_duration().0;
         let (from, to) = (Tick(ctx.time.0 - SHUTTER_REACH * frame), Tick(ctx.time.0 + SHUTTER_REACH * frame));
         let inside = |t: Tick| t >= from && t <= to;
+        let (after, before) = ctx.comp.shutter_margin();
+        if after.max(before).0 > SHUTTER_REACH * frame {
+            return Some(false);
+        }
         for l in &ctx.comp.layers {
             let mut moves = matches!(l.source, LayerSource::Comp { .. }) || inside(l.in_point) || inside(l.out_point);
             l.props.visit_props(&mut |p| moves |= p.has_expression() || p.keys.iter().any(|k| inside(l.comp_time(k.time))));
@@ -149,6 +154,10 @@ impl<'r, 'a> Walk<'r, 'a> {
                 hash_values(h, ctx, layer, tr);
             }
             return Some(());
+        }
+        // An expression that reads pixels renders them to give its value.
+        if layer.props.any_prop(&mut |p| p.has_expression() && p.expr.as_ref().is_some_and(|e| e.text.contains("sampleImage"))) {
+            return None;
         }
         hash_values(h, ctx, layer, &layer.props);
         // An accelerator draws a layer that was the same one frame earlier from the layer cache,

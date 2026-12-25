@@ -16,7 +16,7 @@ use super::held::Walk;
 use super::{mask_motion_blur, reads_comp_scene};
 use crate::color::PxRect;
 use crate::eval::EvalCtx;
-use crate::{Image, Renderer, styles};
+use crate::{Image, Renderer, cache, styles};
 
 /// The part of a frame that differs from another frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +84,11 @@ impl<'a> Renderer<'a> {
         if self.opts.roi.is_some() || !above.iter().chain(&below).all(|l| self.bounded(l)) {
             return None;
         }
+        // (a layer is found by its id)
+        let mut ids = std::collections::HashSet::new();
+        if !now.comp.layers.iter().all(|l| ids.insert(l.id)) {
+            return None;
+        }
         let (mut walk_now, mut walk_then) = (Walk::new(self), Walk::new(self));
         let mut all: Option<PxRect> = None;
         let mut add = |r: PxRect| -> Option<()> {
@@ -137,24 +142,34 @@ impl<'a> Renderer<'a> {
         if let Some(r) = rects.and_then(|r| r.0.lock().unwrap_or_else(PoisonError::into_inner).get(&key).copied()) {
             return Some(r);
         }
+        let nothing = PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
+        // (not looked at any further, as when it is drawn: what it reads may be missing)
+        if ctx.opacity(layer) as f32 <= 0.0 {
+            return Some(nothing);
+        }
         if self.paired_effect_motion(ctx, layer) {
             return None;
         }
+        let dressed = styles::active(ctx, layer) || (layer.switches.effects && layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled)));
         let r = match layer.source {
-            // Not kept between uses: bounded by the size they are drawn at, not by drawing them.
-            LayerSource::Footage { .. } | LayerSource::Comp { .. } => {
-                let effects = layer.switches.effects && layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled));
-                if effects || styles::active(ctx, layer) {
-                    return None;
+            // A movie's or sequence's picture has the size its file gives it.
+            LayerSource::Footage { .. } if cache::layer_key(ctx, layer, 1.0, false, false).is_none() => return None,
+            // Drawn at its comp's size: placed as its picture is, without drawing that.
+            LayerSource::Comp { item } if !dressed => {
+                let nc = self.project.comp(item)?;
+                if !nc.covers(ctx.nested_time(layer)) {
+                    return Some(nothing);
                 }
-                let s = self.opts.scale;
-                let (sw, sh) = ctx.source_size(layer);
-                let (sw, sh) = ((f64::from(sw) * s).ceil() as u32 + 1, (f64::from(sh) * s).ceil() as u32 + 1);
-                let buf = Buf { img: Image { width: sw, height: sh, data: vec![] }, offset: [0.0; 2], scale: s };
+                // (a proxy, frame blending, Essential Properties: another picture than the comp's)
+                let (_, _, _, scale) = self.precomp_source(ctx, layer)?;
+                let (width, height) = crate::frame_size(nc.width, nc.height, scale);
+                let buf = Buf { img: Image { width, height, data: vec![] }, offset: [0.0; 2], scale };
                 crate::layers::land_rect(&self.placement(ctx, layer, &buf), &buf, w, h)
             }
+            // (not kept, it would be drawn for this alone)
+            LayerSource::Comp { .. } if self.nested_content_key(ctx, layer).is_none() => return None,
             _ => match self.styled(ctx, layer, None) {
-                None => PxRect { x0: 0, y0: 0, x1: 0, y1: 0 },
+                None => nothing,
                 Some(st) => {
                     let at = self.styled_placement(ctx, layer, &st);
                     crate::layers::styled_rect(layer, &st, &at, styles::blending(ctx, layer).knockout > 0, w, h)
