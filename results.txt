@@ -1,0 +1,86 @@
+4
+base cards [6000 8] frames=30 wall=3.030s ms/frame=101.00 bytes=487779
+base cards [20000 10] frames=30 wall=3.111s ms/frame=103.72 bytes=507231
+new cards [6000 8] frames=30 wall=1.614s ms/frame=53.80 bytes=487779
+new cards [20000 10] frames=30 wall=1.894s ms/frame=63.12 bytes=507231
+base cards [6000 8] frames=30 wall=3.073s ms/frame=102.42 bytes=487779
+base cards [20000 10] frames=30 wall=2.977s ms/frame=99.25 bytes=507231
+new cards [6000 8] frames=30 wall=1.628s ms/frame=54.28 bytes=487779
+cards [6000 8] SAME
+new cards [20000 10] frames=30 wall=1.721s ms/frame=57.38 bytes=507231
+cards [20000 10] SAME
+base cards [20000 8] cores 4 frames=45 wall=4.392s ms/frame=97.60 bytes=673581
+new cards [20000 8] cores 4 frames=45 wall=1.948s ms/frame=43.29 bytes=673581
+base cards [20000 8] cores 4 frames=45 wall=4.377s ms/frame=97.27 bytes=673581
+new cards [20000 8] cores 4 frames=45 wall=1.955s ms/frame=43.46 bytes=673581
+base cards [20000 8] cores 1 frames=45 wall=4.417s ms/frame=98.16 bytes=673581
+new cards [20000 8] cores 1 frames=45 wall=2.475s ms/frame=54.99 bytes=673581
+base cards [20000 8] cores 1 frames=45 wall=4.415s ms/frame=98.11 bytes=673581
+new cards [20000 8] cores 1 frames=45 wall=2.473s ms/frame=54.96 bytes=673581
+cards cores SAME
+base cards [q97 10 7] frames=9 wall=1.556s ms/frame=172.94 bytes=243602
+new cards [q97 10 7] frames=9 wall=0.669s ms/frame=74.29 bytes=243602
+base cards [q97 10 7] frames=9 wall=0.957s ms/frame=106.36 bytes=243602
+base cards [q79 8] frames=30 wall=4.262s ms/frame=142.06 bytes=149184
+new cards [q97 10 7] frames=9 wall=0.615s ms/frame=68.30 bytes=243602
+cards [q97 10 7] SAME
+base cards [q69 8] frames=30 wall=5.267s ms/frame=175.56 bytes=112921
+new cards [q79 8] frames=30 wall=1.723s ms/frame=57.44 bytes=149184
+new cards [q69 8] frames=30 wall=1.721s ms/frame=57.37 bytes=112921
+base cards [q79 8] frames=30 wall=3.532s ms/frame=117.72 bytes=149184
+base cards [q69 8] frames=30 wall=3.616s ms/frame=120.53 bytes=112921
+new cards [q79 8] frames=30 wall=1.681s ms/frame=56.02 bytes=149184
+cards [q79 8] SAME
+new cards [q69 8] frames=30 wall=1.473s ms/frame=49.11 bytes=112921
+cards [q69 8] SAME
+base cards [q100 8] frames=6 wall=0.422s ms/frame=70.40 bytes=160146
+new cards [q100 8] frames=6 wall=0.194s ms/frame=32.35 bytes=160146
+base cards [q100 8] frames=6 wall=0.432s ms/frame=71.97 bytes=160146
+new cards [q100 8] frames=6 wall=0.194s ms/frame=32.30 bytes=160146
+cards [q100 8] SAME
+base cards [q50 8] frames=20 wall=2.428s ms/frame=121.41 bytes=53828
+new cards [q50 8] frames=20 wall=0.934s ms/frame=46.69 bytes=53828
+base cards [q50 8] frames=20 wall=2.344s ms/frame=117.19 bytes=53828
+new cards [q50 8] frames=20 wall=0.915s ms/frame=45.74 bytes=53828
+cards [q50 8] SAME
+== profile base
+    13.97%  enc-base  enc-base           [.] <craft_video::vp9::encode::tile::Tile>::search::{closure#4}
+    13.38%  enc-base  enc-base           [.] craft_video::vp9::encode::mc::filt8
+    10.87%  enc-base  enc-base           [.] craft_video::vp9::encode::lf::filter_frame
+    10.34%  enc-base  enc-base           [.] <craft_video::vp9::encode::transform::Quant>::levels
+     5.79%  enc-base  enc-base           [.] <craft_video::vp9::encode::tile::Tile>::inter_block
+     4.73%  enc-base  [kernel.kallsyms]  [k] do_user_addr_fault
+     4.47%  enc-base  enc-base           [.] <craft_video::vp9::encode::Vp9Encoder>::encode_frame
+     3.63%  enc-base  [kernel.kallsyms]  [k] kernel_init_pages
+     2.88%  enc-base  enc-base           [.] <core::iter::adapters::map::Map<core::ops::range::Range<usize>, <craft_video::vp9::encode::mc::PhasePlanes>::new::{closure#2}> as core::iter::traits::itera
+     2.24%  enc-base  [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore
+     1.96%  enc-base  enc-base           [.] <craft_video::vp9::encode::Plane>::new
+     1.39%  enc-base  enc-base           [.] <alloc::vec::Vec<u8> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<u8, core::iter::adapters::flatten::FlatMap<core::ops::range::Range<usize>, co
+     1.32%  enc-base  enc-base           [.] <craft_video::vp9::encode::probs::Writer>::emit
+     1.28%  enc-base  enc-base           [.] <craft_video::vp9::encode::tile::Tile>::search
+     1.23%  enc-base  [kernel.kallsyms]  [k] memcg1_commit_charge
+     1.08%  enc-base  [kernel.kallsyms]  [k] zap_present_ptes.constprop.0
+     0.97%  enc-base  [kernel.kallsyms]  [k] do_anonymous_page
+     0.95%  enc-base  [kernel.kallsyms]  [k] __rmqueue_pcplist
+     0.86%  enc-base  enc-base           [.] craft_video::vp9::encode::tile::mv_cost
+     0.75%  enc-base  enc-base           [.] <craft_video::vp9::encode::tile::Tile>::mv_refs
+== profile new
+    26.53%  enc-new  enc-new            [.] craft_video::vp9::encode::mc::filt8
+    13.59%  enc-new  enc-new            [.] craft_video::vp9::encode::lf::filter_plane
+    10.48%  enc-new  enc-new            [.] <craft_video::vp9::encode::tile::SbRow>::inter_block
+     9.87%  enc-new  enc-new            [.] <craft_video::vp9::encode::tile::SbRow>::search::{closure#4}
+     4.64%  enc-new  enc-new            [.] <craft_video::vp9::encode::tile::SbRow>::cost::{closure#1}
+     2.73%  enc-new  enc-new            [.] <craft_video::vp9::encode::transform::Quant>::levels
+     2.50%  enc-new  enc-new            [.] <craft_video::vp9::encode::tile::SbRow>::search
+     2.46%  enc-new  libc.so.6          [.] 0x00000000001a1efa
+     2.23%  enc-new  enc-new            [.] craft_video::vp9::encode::probs::emit
+     1.96%  enc-new  enc-new            [.] <&craft_video::vp9::encode::filter_luma::{closure#2} as core::ops::function::FnMut<(u8,)>>::call_mut
+     1.50%  enc-new  enc-new            [.] craft_video::vp9::encode::filter_luma
+     1.38%  enc-new  [kernel.kallsyms]  [k] do_user_addr_fault
+     1.23%  enc-new  enc-new            [.] craft_video::vp9::encode::tile::mv_cost
+     1.11%  enc-new  enc-new            [.] craft_video::vp9::encode::mc::predict
+     1.04%  enc-new  [kernel.kallsyms]  [k] _copy_to_iter
+     0.96%  enc-new  enc-new            [.] <craft_video::vp9::encode::tile::SbRow>::tokens
+     0.84%  enc-new  enc-new            [.] <craft_video::vp9::encode::tile::SbRow>::mv_refs
+     0.77%  enc-new  enc-new            [.] <craft_video::vp9::encode::tile::SbRow>::partition
+     0.73%  enc-new  enc-new            [.] craft_video::vp9::encode::mc::filt8
