@@ -1279,7 +1279,7 @@ index 6c2bf3b0ce..fbbb41ab53 100644
          }
      }
 diff --git a/crates/video/src/av1/encode/transform.rs b/crates/video/src/av1/encode/transform.rs
-index ec1b640388..79619c2e7a 100644
+index ec1b640388..19030da7f3 100644
 --- a/crates/video/src/av1/encode/transform.rs
 +++ b/crates/video/src/av1/encode/transform.rs
 @@ -6,10 +6,8 @@ use std::sync::OnceLock;
@@ -1617,10 +1617,7 @@ index ec1b640388..79619c2e7a 100644
 -    let brt = &basis_t(rk, n)[..NN];
 -    let residual = &residual[..NN];
 -    let out = &mut out[..NN];
-+    let bc = &basis(ck, N)[..NN];
-+    let brt = &basis_t(rk, N)[..NN];
-+    // tmp[i][k] = sum_j residual[i][j] * br[k][j]  (horizontal)
-     let mut tmp = [0f32; NN];
+-    let mut tmp = [0f32; NN];
 -    for i in 0..n {
 -        let t = &mut tmp[i * n..i * n + n];
 -        for j in 0..n {
@@ -1642,7 +1639,11 @@ index ec1b640388..79619c2e7a 100644
 -            for (v, &t) in o.iter_mut().zip(&tmp[i * n..i * n + n]) {
 -                *v += b * t;
 -            }
-+    for (t, res) in tmp.chunks_exact_mut(N).zip(residual[..NN].chunks_exact(N)) {
++    let bc = basis(ck, N).as_chunks::<N>().0;
++    let brt = basis_t(rk, N).as_chunks::<N>().0;
++    // tmp[i][k] = sum_j residual[i][j] * br[k][j]  (horizontal)
++    let mut tmp = [[0f32; N]; N];
++    for (t, res) in tmp.iter_mut().zip(residual[..NN].as_chunks::<N>().0) {
 +        if res.iter().all(|&r| r == 0) {
 +            continue;
          }
@@ -1667,15 +1668,15 @@ index ec1b640388..79619c2e7a 100644
 -            let r = r as f32;
 -            for (o, &b) in t.iter_mut().zip(&brt[j * n..j * n + n]) {
 -                *o += r * b;
-+        for (k, t) in t.chunks_exact_mut(L).enumerate() {
++        for (k, t) in t.as_chunks_mut::<L>().0.iter_mut().enumerate() {
 +            let mut sum = [0f32; L];
-+            for (&r, b) in res.iter().zip(brt.chunks_exact(N)) {
++            for (&r, b) in res.iter().zip(brt) {
 +                let r = r as f32;
 +                for (s, &b) in sum.iter_mut().zip(&b[k * L..(k + 1) * L]) {
 +                    *s += r * b;
 +                }
              }
-+            t.copy_from_slice(&sum);
++            *t = sum;
          }
      }
      // out[k][j] = 8 * sum_i bc[k][i] * tmp[i][j]  (vertical)
@@ -1686,16 +1687,16 @@ index ec1b640388..79619c2e7a 100644
 -            let b = 8.0 * bc[k * n + i];
 -            for (v, &t) in o.iter_mut().zip(&tmp[i * n..i * n + n]) {
 -                *v += b * t;
-+    for (o, bc) in out[..NN].chunks_exact_mut(N).zip(bc.chunks_exact(N)) {
-+        for (j, o) in o.chunks_exact_mut(L).enumerate() {
++    for (o, bc) in out[..NN].as_chunks_mut::<N>().0.iter_mut().zip(bc) {
++        for (j, o) in o.as_chunks_mut::<L>().0.iter_mut().enumerate() {
 +            let mut sum = [0f32; L];
-+            for (&b, t) in bc.iter().zip(tmp.chunks_exact(N)) {
++            for (&b, t) in bc.iter().zip(&tmp) {
 +                let b = 8.0 * b;
 +                for (s, &t) in sum.iter_mut().zip(&t[j * L..(j + 1) * L]) {
 +                    *s += b * t;
 +                }
              }
-+            o.copy_from_slice(&sum);
++            *o = sum;
          }
      }
  }
