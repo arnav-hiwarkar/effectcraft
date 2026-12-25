@@ -346,7 +346,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         audio.until(job, until, finish, |ms, data| frames.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None }))
     };
 
-    let batch = crate::gop::MUX_BATCH;
+    let batch = gops.mux_batch();
     let mut i = 0;
     while i < total {
         let end = (i + batch).min(total);

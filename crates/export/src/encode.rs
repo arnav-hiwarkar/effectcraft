@@ -497,7 +497,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     };
     let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
     let closed = matches!(fmt, OutputFormat::Hevc | OutputFormat::Av1);
-    let batch = if closed { crate::gop::MUX_BATCH } else { batch_size() };
+    let batch = batch_size();
     let prores = (fmt == OutputFormat::ProRes).then_some(job.output.prores_profile);
     // Frame reuse compares each frame with the previous one, so its frames encode one at a time.
     let mut reuse = Reuse::<Packet>::new(job, w, h, total);
@@ -510,6 +510,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     } else {
         None
     };
+    let batch = gops.as_ref().map_or(batch, |g| g.mux_batch());
     let rgba = |_, img: effectcraft_raster::Image| job.pixels(&img, comp, channels, w, h);
     let code = |enc: &mut Box<dyn VideoEncoder + '_>, px: &[u8], k| encode_gop_frame(enc.as_mut(), px, k);
     let mut encoders = crate::pipeline::catch_encode(|| (0..workers).map(|_| make_encoder(total)).collect::<Result<Vec<_>>>())??;

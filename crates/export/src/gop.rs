@@ -19,7 +19,7 @@ use crate::{Cx, ExportError, Result};
 use rate::{Plan, Rate, Stats};
 
 // Audio chunks and WebM cluster boundaries must not depend on the render pool.
-pub(crate) const MUX_BATCH: u64 = 2;
+const MUX_BATCH: u64 = 2;
 const DELAY: usize = 4;
 const PROBE: u64 = 3;
 const QUEUE: usize = 64 << 20;
@@ -193,6 +193,11 @@ impl<E: Restart + Send, P: Send> Gops<E, P> {
         self.lanes.len() > 1 || self.rate.is_some()
     }
 
+    /// Frames to take at a time: one after the other they render side by side, one per core.
+    pub fn mux_batch(&self) -> u64 {
+        if self.active() { MUX_BATCH } else { crate::batch_size() }
+    }
+
     pub fn first(&self) -> &E {
         &self.lanes[0].encoder
     }
@@ -202,7 +207,7 @@ impl<E: Restart + Send, P: Send> Gops<E, P> {
     fn schedule(&self, k: u64, i: usize) -> Schedule {
         let count = self.lanes.len() as u64;
         let active = self.active();
-        let chunk = if active { 1 } else { MUX_BATCH };
+        let chunk = if active { 1 } else { crate::batch_size() };
         let g = k / self.keyint;
         let mut work = Vec::new();
         let mut missing = Vec::new();
