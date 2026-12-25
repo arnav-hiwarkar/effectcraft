@@ -22,29 +22,60 @@ pub fn round_pos(v: f32) -> f32 {
     if v - t >= 0.5 { t + 1.0 } else { t }
 }
 
+/// Pixels of a row converted together.
+pub const BLOCK: usize = 16;
+
+/// BT.709 of the pixels in `rgba`: the luma (0 to 1) through `code` into `luma`, and the Cb and
+/// Cr differences (-0.5 to 0.5).
+#[inline(always)]
+pub fn luma_chroma<T, const N: usize>(rgba: &[[u8; 4]; N], luma: &mut [T; N], code: impl Fn(f32) -> T) -> [[f32; N]; 2] {
+    let (mut r, mut g, mut b) = ([0.0; N], [0.0; N], [0.0; N]);
+    for i in 0..N {
+        [r[i], g[i], b[i]] = [UNIT8[rgba[i][0] as usize], UNIT8[rgba[i][1] as usize], UNIT8[rgba[i][2] as usize]];
+    }
+    let mut chroma = [[0.0; N]; 2];
+    for i in 0..N {
+        let l = 0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i];
+        luma[i] = code(l);
+        chroma[0][i] = (b[i] - l) / 1.8556;
+        chroma[1][i] = (r[i] - l) / 1.5748;
+    }
+    chroma
+}
+
+/// Two rows of `N` pixels, an even number: `2 * out.len()` of them give the chroma `out`.
+#[inline(always)]
+fn chroma<T, const N: usize>(top: &[f32; N], bottom: &[f32; N], out: &mut [T], quantize: &impl Fn(f32) -> T) {
+    for ((a, b), o) in top.as_chunks::<2>().0.iter().zip(bottom.as_chunks::<2>().0).zip(out) {
+        *o = quantize(128.0 + 224.0 * (a[0] + a[1] + b[0] + b[1]) / 4.0);
+    }
+}
+
 /// Convert two full, even-width RGBA8 rows to limited-range BT.709.
 /// Supply two rows of Y and one half-width row each of U and V.
 /// `quantize` takes a code in 8-bit units before rounding and scaling.
-/// Accumulate each chroma cell in raster order. Regrouping the sums
+/// Each chroma cell is summed in raster order. Regrouping the sums
 /// can change which way a half-step rounds.
 pub fn yuv420_row_pair<T>(rgba: &[u8], y: &mut [T], u: &mut [T], v: &mut [T], quantize: impl Fn(f32) -> T) {
-    let (top, bottom) = rgba.split_at(rgba.len() / 2);
-    let (yt, yb) = y.split_at_mut(y.len() / 2);
-    let src = top.as_chunks::<8>().0.iter().zip(bottom.as_chunks::<8>().0);
-    let dst = yt.as_chunks_mut::<2>().0.iter_mut().zip(yb.as_chunks_mut::<2>().0);
-    for (((a, b), (ya, yb)), (u, v)) in src.zip(dst).zip(u.iter_mut().zip(v)) {
-        let (mut cb, mut cr) = (0.0, 0.0);
-        for (row, luma) in [(a, ya), (b, yb)] {
-            for (pixel, out) in row.as_chunks::<4>().0.iter().zip(luma) {
-                let (r, g, b) = (UNIT8[pixel[0] as usize], UNIT8[pixel[1] as usize], UNIT8[pixel[2] as usize]);
-                let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                *out = quantize(16.0 + 219.0 * l);
-                cb += (b - l) / 1.8556;
-                cr += (r - l) / 1.5748;
-            }
-        }
-        *u = quantize(128.0 + 224.0 * cb / 4.0);
-        *v = quantize(128.0 + 224.0 * cr / 4.0);
+    let pixels = rgba.as_chunks::<4>().0;
+    let w = pixels.len() / 2;
+    let (top, bottom) = pixels.split_at(w);
+    let (yt, yb) = y.split_at_mut(w);
+    let whole = w / BLOCK * BLOCK;
+    rows::<T, BLOCK>([&top[..whole], &bottom[..whole]], [&mut yt[..whole], &mut yb[..whole]], [&mut u[..whole / 2], &mut v[..whole / 2]], &quantize);
+    rows::<T, 2>([&top[whole..], &bottom[whole..]], [&mut yt[whole..], &mut yb[whole..]], [&mut u[whole / 2..], &mut v[whole / 2..]], &quantize);
+}
+
+/// [`yuv420_row_pair`] in blocks of `N` pixels (even).
+#[inline(always)]
+fn rows<T, const N: usize>([top, bottom]: [&[[u8; 4]]; 2], [yt, yb]: [&mut [T]; 2], [u, v]: [&mut [T]; 2], quantize: &impl Fn(f32) -> T) {
+    let src = top.as_chunks::<N>().0.iter().zip(bottom.as_chunks::<N>().0);
+    let luma = yt.as_chunks_mut::<N>().0.iter_mut().zip(yb.as_chunks_mut::<N>().0);
+    for (((a, b), (ya, yb)), (u, v)) in src.zip(luma).zip(u.chunks_exact_mut(N / 2).zip(v.chunks_exact_mut(N / 2))) {
+        let code = |l| quantize(16.0 + 219.0 * l);
+        let (a, b) = (luma_chroma(a, ya, code), luma_chroma(b, yb, code));
+        chroma(&a[0], &b[0], u, quantize);
+        chroma(&a[1], &b[1], v, quantize);
     }
 }
 
@@ -61,7 +92,7 @@ pub fn rgba_to_yuv420(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut 
         if w.is_multiple_of(2) && h.is_multiple_of(2) {
             // Limited-range codes are in [16, 240], so adding half and truncating
             // rounds exactly as round_pos without needing the safety clamp.
-            yuv420_row_pair(&rgba[cy * 8 * w..][..8 * w], yr, ur, vr, |x| (x + 0.5) as u8);
+            yuv420_row_pair(&rgba[cy * 8 * w..][..8 * w], yr, ur, vr, |x| crate::whole(x + 0.5) as u8);
             return;
         }
         let mut acc = vec![(0f32, 0f32, 0f32); cw];

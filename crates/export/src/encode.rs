@@ -186,6 +186,7 @@ impl VideoEncoder for H264 {
 }
 
 pub(crate) use effectcraft_raster::yuv::rgba_to_yuv420;
+use effectcraft_raster::yuv::{BLOCK, luma_chroma};
 
 /// Mark a QuickTime sample entry when its rows still represent two fields. An odd top crop or
 /// padding swaps the field at the first stored row because the frames are woven before Crop.
@@ -291,7 +292,16 @@ impl VideoEncoder for ProRes {
 // This does not hold for arbitrary positive floats, e.g. the float just below 0.5.
 fn prores_sample(code: f32) -> u16 {
     debug_assert!((1.0..=1024.0).contains(&code));
-    (code + 0.5).clamp(4.0, 1019.0) as u16
+    effectcraft_raster::whole((code + 0.5).clamp(4.0, 1019.0)) as u16
+}
+
+/// 10-bit luma and the chroma differences of a row, `N` pixels at a time.
+#[inline(always)]
+fn prores_row<const N: usize>(rgba: &[[u8; 4]], y: &mut [u16], u: &mut [f32], v: &mut [f32]) {
+    let out = y.as_chunks_mut::<N>().0.iter_mut().zip(u.as_chunks_mut::<N>().0.iter_mut().zip(v.as_chunks_mut::<N>().0));
+    for (src, (y, (u, v))) in rgba.as_chunks::<N>().0.iter().zip(out) {
+        [*u, *v] = luma_chroma(src, y, |l| prores_sample(64.0 + 876.0 * l));
+    }
 }
 
 /// BT.709 limited-range 10-bit 4:2:2 (horizontal chroma average) or 4:4:4 from RGBA8.
@@ -299,15 +309,21 @@ fn rgba_to_yuv_10(rgba: &[u8], w: usize, h: usize, full_chroma: bool, y: &mut [u
     let cw = if full_chroma { w } else { w.div_ceil(2) };
     debug_assert!(y.len() >= w * h && rgba.len() >= w * h * 4);
     y.par_chunks_mut(w).zip(cb.par_chunks_mut(cw).zip(cr.par_chunks_mut(cw))).enumerate().for_each(|(row, (yr, (cbr, crr)))| {
-        let src = &rgba[row * w * 4..(row + 1) * w * 4];
+        let src = rgba[row * w * 4..(row + 1) * w * 4].as_chunks::<4>().0;
         let mut us = vec![0f32; w];
         let mut vs = vec![0f32; w];
-        for x in 0..w {
-            let (r, g, b) = (src[x * 4] as f32 / 255.0, src[x * 4 + 1] as f32 / 255.0, src[x * 4 + 2] as f32 / 255.0);
-            let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            yr[x] = prores_sample(64.0 + 876.0 * l);
-            us[x] = (b - l) / 1.8556;
-            vs[x] = (r - l) / 1.5748;
+        let blocks = w / BLOCK * BLOCK;
+        prores_row::<BLOCK>(&src[..blocks], &mut yr[..blocks], &mut us[..blocks], &mut vs[..blocks]);
+        prores_row::<1>(&src[blocks..], &mut yr[blocks..], &mut us[blocks..], &mut vs[blocks..]);
+        if !full_chroma && w.is_multiple_of(2) {
+            let half = |c: &[f32], out: &mut [u16]| {
+                for (o, [a, b]) in out.iter_mut().zip(c.as_chunks::<2>().0) {
+                    *o = prores_sample(512.0 + 896.0 * ((a + b) * 0.5));
+                }
+            };
+            half(&us, cbr);
+            half(&vs, crr);
+            return;
         }
         for cx in 0..cw {
             let (u, v) = if full_chroma {
@@ -830,6 +846,38 @@ mod tests {
             let half = n as f32 + 0.5;
             for code in [half.next_down(), half, half.next_up()] {
                 assert_eq!(prores_sample(code), code.round().clamp(4.0, 1019.0) as u16, "{code}");
+            }
+        }
+    }
+
+    #[test]
+    fn prores_planes_match_the_reference() {
+        for (w, h, full) in [(1usize, 1usize, false), (17, 3, false), (64, 9, false), (50, 9, false), (37, 5, true), (512, 64, true)] {
+            let mut seed = (w * 31 + h) as u32;
+            let mut next = || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            };
+            let rgba: Vec<u8> = (0..w * h * 4).map(|_| next()).collect();
+            let cw = if full { w } else { w.div_ceil(2) };
+            let (mut y, mut cb, mut cr) = (vec![0u16; w * h], vec![0u16; cw * h], vec![0u16; cw * h]);
+            rgba_to_yuv_10(&rgba, w, h, full, &mut y, &mut cb, &mut cr);
+            let at = |x: usize, row: usize| {
+                let s = &rgba[(row * w + x) * 4..];
+                let (r, g, b) = (s[0] as f32 / 255.0, s[1] as f32 / 255.0, s[2] as f32 / 255.0);
+                let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                (l, (b - l) / 1.8556, (r - l) / 1.5748)
+            };
+            let code = |v: f32| v.round().clamp(4.0, 1019.0) as u16;
+            for row in 0..h {
+                for x in 0..w {
+                    assert_eq!(y[row * w + x], code(64.0 + 876.0 * at(x, row).0), "{w}x{h} luma {x},{row}");
+                }
+                for x in 0..cw {
+                    let (a, b) = if full { (at(x, row), at(x, row)) } else { (at(x * 2, row), at((x * 2 + 1).min(w - 1), row)) };
+                    let got = (cb[row * cw + x], cr[row * cw + x]);
+                    assert_eq!(got, (code(512.0 + 896.0 * ((a.1 + b.1) * 0.5)), code(512.0 + 896.0 * ((a.2 + b.2) * 0.5))), "{w}x{h} chroma {x},{row}");
+                }
             }
         }
     }

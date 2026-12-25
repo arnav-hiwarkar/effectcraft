@@ -33,7 +33,7 @@ pub(crate) fn rgba_to_yuv420_bits(rgba: &[u8], w: usize, h: usize, bits: u8, y: 
         if w.is_multiple_of(2) && h.is_multiple_of(2) && matches!(bits, 8 | 10) {
             // Scale the unrounded code. Both depths stay in the positive
             // limited range, so truncating after adding half rounds exactly.
-            effectcraft_raster::yuv::yuv420_row_pair(&rgba[cy * 8 * w..][..8 * w], yr, ur, vr, |x| (x * scale + 0.5) as u16);
+            effectcraft_raster::yuv::yuv420_row_pair(&rgba[cy * 8 * w..][..8 * w], yr, ur, vr, |x| effectcraft_raster::whole(x * scale + 0.5) as u16);
             return;
         }
         let rows = yr.len() / w;

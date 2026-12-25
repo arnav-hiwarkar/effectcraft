@@ -66,12 +66,41 @@ pub fn expand_u8(n: [u8; 4]) -> Px {
     n.map(|v| f32::from(v) * (1.0 / 255.0))
 }
 
-/// `v` (0..=65 535) rounded half up. The same either way; the fastest on each target: x86-64's
-/// baseline converts to integers in one instruction but has no `floor` (SSE4.1), while in wasm
-/// `floor` is one instruction and converting back from `u32` several (about 1.5× faster there).
+/// `v` (0..=65 535) rounded half up. The same either way; the fastest on each target: wasm has
+/// `floor` in one instruction, x86-64's baseline has not (see [`whole`]).
 #[inline(always)]
 fn round_half_up(v: f32) -> f32 {
-    if cfg!(target_arch = "wasm32") { (v + 0.5).floor() } else { (v + 0.5) as u32 as f32 }
+    let v = v + 0.5;
+    if cfg!(target_arch = "wasm32") {
+        v.floor()
+    } else if cfg!(target_arch = "x86_64") {
+        let n = (v + WHOLE) - WHOLE;
+        if n > v { n - 1.0 } else { n }
+    } else {
+        v as u32 as f32
+    }
+}
+
+/// From here up `f32` holds whole numbers only.
+const WHOLE: f32 = 8_388_608.0;
+
+/// `v as u32` for `0 <= v < 2^23`. On x86-64 `as` checks its range one value at a time, which
+/// keeps loops from working on several pixels at once. There the sum below leaves the nearest
+/// whole number in the low bits, one too many where that was above `v`.
+#[inline(always)]
+pub fn whole(v: f32) -> u32 {
+    if !cfg!(target_arch = "x86_64") {
+        return v as u32;
+    }
+    let near = v + WHOLE;
+    (near.to_bits() - WHOLE.to_bits()).wrapping_sub(u32::from(near - WHOLE > v))
+}
+
+/// A colour or alpha value as a byte, rounded half up (NaN → 0).
+#[allow(clippy::manual_clamp)] // max/min map NaN to 0; clamp would keep NaN
+#[inline(always)]
+fn byte(v: f32) -> u32 {
+    whole(v.max(0.0).min(1.0) * 255.0 + 0.5)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -323,13 +352,9 @@ impl Image {
     }
     /// Straight-alpha 8-bit RGBA (sRGB-encoded values as stored).
     pub fn to_rgba8(&self) -> Vec<u8> {
-        self.map_rgba8(|o, p, _, _| {
-            let a = p[3].clamp(0.0, 1.0);
-            let inv = if a > 0.0 { 1.0 / p[3] } else { 0.0 };
-            for c in 0..3 {
-                o[c] = ((p[c] * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            }
-            o[3] = (a * 255.0 + 0.5) as u8;
+        self.bytes(|p| {
+            let inv = if p[3] > 0.0 { 1.0 / p[3] } else { 0.0 };
+            [byte(p[0] * inv), byte(p[1] * inv), byte(p[2] * inv), byte(p[3])]
         })
     }
     /// Dimensions and straight-alpha bytes sampled from the origin at an integer stride
@@ -362,12 +387,9 @@ impl Image {
     }
     /// Composite over an opaque background colour and return opaque 8-bit RGBA.
     pub fn to_rgba8_over(&self, bg: [f32; 3]) -> Vec<u8> {
-        self.map_rgba8(|o, p, _, _| {
+        self.bytes(|p| {
             let k = 1.0 - p[3].clamp(0.0, 1.0);
-            for c in 0..3 {
-                o[c] = ((p[c] + bg[c] * k).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            }
-            o[3] = 255;
+            [byte(p[0] + bg[0] * k), byte(p[1] + bg[1] * k), byte(p[2] + bg[2] * k), 255]
         })
     }
     /// [`Image::to_rgba8_over`] with the colour dithered ([`dither_u8`]).
@@ -379,6 +401,26 @@ impl Image {
             }
             o[3] = 255;
         })
+    }
+    /// 8-bit RGBA with each pixel's bytes from `f`, row-parallel. Four pixels at a time, so their
+    /// sixteen values are computed and packed together.
+    fn bytes(&self, f: impl Fn(&Px) -> [u32; 4] + Sync) -> Vec<u8> {
+        let mut out = vec![0u8; self.data.len() * 4];
+        let w = self.width.max(1) as usize;
+        out.par_chunks_mut(w * 4).zip(self.data.par_chunks(w)).for_each(|(o, row)| {
+            let (blocks, rest) = row.as_chunks::<4>();
+            let (block_bytes, rest_bytes) = o.split_at_mut(blocks.len() * 16);
+            for (o, block) in block_bytes.as_chunks_mut::<16>().0.iter_mut().zip(blocks) {
+                let values = [f(&block[0]), f(&block[1]), f(&block[2]), f(&block[3])];
+                for (o, v) in o.iter_mut().zip(values.as_flattened()) {
+                    *o = *v as u8;
+                }
+            }
+            for (o, p) in rest_bytes.as_chunks_mut::<4>().0.iter_mut().zip(rest) {
+                *o = f(p).map(|v| v as u8);
+            }
+        });
+        out
     }
     /// 8-bit RGBA with each pixel written by `f` (given its x and y), row-parallel.
     fn map_rgba8(&self, f: impl Fn(&mut [u8; 4], &Px, u32, u32) + Sync) -> Vec<u8> {
@@ -500,6 +542,23 @@ impl Mask {
 
 #[cfg(test)]
 mod tests {
+    /// Every value the 8 and 16 bpc conversions can round, against the plain cast.
+    #[test]
+    fn whole_numbers_are_the_same_as_a_cast() {
+        let mut v = 0.0f32;
+        while v < 65_536.0 {
+            assert_eq!(super::whole(v), v as u32, "{v}");
+            // (rounding comes with half a unit added, so values below that are only sampled)
+            v = f32::from_bits(v.to_bits() + if v < 0.5 { 9_973 } else { 1 });
+        }
+        for n in 0..=65_535u32 {
+            let half = n as f32 + 0.5;
+            for v in [half.next_down(), half, half.next_up()] {
+                assert_eq!(super::round_half_up(v), (v + 0.5).floor(), "{v}");
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
