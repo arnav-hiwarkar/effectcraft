@@ -1,0 +1,1309 @@
+diff --git a/crates/video/Cargo.toml b/crates/video/Cargo.toml
+index a1e4dc8ecf..75ba6631df 100644
+--- a/crates/video/Cargo.toml
++++ b/crates/video/Cargo.toml
+@@ -138,6 +138,10 @@ test = true
+ name = "hevc_hevcdec"
+ required-features = ["hevc-decode"]
+ 
++[[example]]
++name = "hevc_hevcenc_bench"
++required-features = ["hevc-encode"]
++
+ [[example]]
+ name = "vp9_vp9dec"
+ required-features = ["vp9-decode"]
+diff --git a/crates/video/examples/hevc_hevcenc_bench.rs b/crates/video/examples/hevc_hevcenc_bench.rs
+new file mode 100644
+index 0000000000..8cd103d5a6
+--- /dev/null
++++ b/crates/video/examples/hevc_hevcenc_bench.rs
+@@ -0,0 +1,49 @@
++//! Development tool: encode a raw yuv420p file (30 fps) as HEVC and report the speed.
++//!
++//! `cargo run --release -p craft-video --features hevc-encode --example hevc_hevcenc_bench -- IN.yuv W H FRAMES OUT.h265 [rate] [bits] [keyint]`
++//! rate: qpN or kbps, bits: 8 or 10. The output has a length before each NAL unit, as in an MP4 file.
++use craft_video::hevc::{Encoder, EncoderConfig, Frame, Profile, RateControl};
++use std::time::Instant;
++
++fn run(a: &[String]) -> Result<(), String> {
++    let num = |i: usize, d: usize| a.get(i).map_or(Ok(d), |v| v.parse::<usize>().map_err(|e| format!("invalid number {v:?}: {e}")));
++    let (Some(input), Some(output)) = (a.get(1), a.get(5)) else {
++        return Err("usage: hevcenc_bench IN.yuv W H FRAMES OUT.h265 [qpN|kbps] [8|10] [keyint]".into());
++    };
++    let (w, h) = (num(2, 0)?, num(3, 0)?);
++    if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 || w > 16384 || h > 16384 {
++        return Err("dimensions must be non-zero, even and at most 16384".into());
++    }
++    let deep = num(7, 8)? == 10;
++    let mut cfg = EncoderConfig::new(w as u32, h as u32, 30, 1);
++    cfg.profile = if deep { Profile::Main10 } else { Profile::Main };
++    cfg.keyint = num(8, 60)? as u32;
++    cfg.rate = match a.get(6).map(|r| (r, r.strip_prefix("qp"))) {
++        Some((_, Some(q))) => RateControl::ConstantQp(q.parse().map_err(|e| format!("invalid QP: {e}"))?),
++        Some((r, None)) => RateControl::Bitrate { kbps: r.parse().map_err(|e| format!("invalid rate: {e}"))? },
++        None => RateControl::Bitrate { kbps: 10_000 },
++    };
++    let raw = std::fs::read(input).map_err(|e| format!("read input: {e}"))?;
++    let up = if deep { 2 } else { 0 };
++    let frames: Vec<Vec<u16>> = raw.chunks_exact(w * h * 3 / 2).take(num(4, 0)?).map(|f| f.iter().map(|&v| (v as u16) << up).collect()).collect();
++    let mut enc = Encoder::new(cfg).map_err(|e| e.to_string())?;
++    let mut out = Vec::new();
++    let t = Instant::now();
++    for f in &frames {
++        let (y, c) = f.split_at(w * h);
++        let (u, v) = c.split_at(w * h / 4);
++        let packet = enc.encode(&Frame { y, u, v, y_stride: w, uv_stride: w / 2 }).map_err(|e| e.to_string())?;
++        out.extend_from_slice(&packet.data);
++    }
++    let s = t.elapsed().as_secs_f64();
++    println!("frames={} wall={s:.3}s ms/frame={:.2} bytes={}", frames.len(), s * 1e3 / frames.len().max(1) as f64, out.len());
++    std::fs::write(output, out).map_err(|e| format!("write output: {e}"))
++}
++
++fn main() {
++    let a: Vec<String> = std::env::args().collect();
++    if let Err(e) = run(&a) {
++        eprintln!("{e}");
++        std::process::exit(1);
++    }
++}
+diff --git a/crates/video/src/hevc/encode/frame.rs b/crates/video/src/hevc/encode/frame.rs
+index 349457edc0..1a758b4ed0 100644
+--- a/crates/video/src/hevc/encode/frame.rs
++++ b/crates/video/src/hevc/encode/frame.rs
+@@ -140,6 +140,18 @@ pub struct FrameCoder<'a> {
+     coefs: Vec<i32>,
+     pred: Vec<i16>,
+     scratch: [Vec<i32>; 2],
++    /// [`transform::quiet`] of the slice's QPs by component (luma, chroma), log2 size - 2 and
++    /// whether the block is intra.
++    quiet: [[[u64; 2]; 4]; 2],
++}
++
++/// The best coding of a quadtree node so far.
++struct Best {
++    cost: f64,
++    est: Estimator,
++    mode: CuMode,
++    /// Its samples and block state; `None` while the picture itself still holds them.
++    snap: Option<Snap>,
+ }
+ 
+ #[inline]
+@@ -188,6 +200,7 @@ impl<'a> FrameCoder<'a> {
+             coefs: Vec::with_capacity(64 * 64 * 2),
+             pred: vec![0; 64 * 64],
+             scratch: [vec![0; 32 * 32], vec![0; 32 * 32]],
++            quiet: [slice_qp + off, qp_c].map(|qp| std::array::from_fn(|size| [false, true].map(|intra| transform::quiet(4 << size, qp, intra, bd)))),
+         }
+     }
+ 
+@@ -325,6 +338,12 @@ impl<'a> FrameCoder<'a> {
+         }
+         if leaf {
+             *idx += 1;
++            if let CuMode::Skip { idx } = d.mode {
++                // The decision left its samples and block state in place; only the syntax is missing.
++                enc.decision(CU_SKIP + self.skip_ctx(x, y), 1);
++                write_merge_idx(enc, idx as usize);
++                return;
++            }
+             let (eff, _) = self.encode_cu(enc, x, y, log2, depth, d.mode);
+             debug_assert_eq!(eff, d.mode);
+         } else {
+@@ -350,54 +369,49 @@ impl<'a> FrameCoder<'a> {
+         let can_split = log2 > LOG2_MIN_CB;
+         let base = est.bits;
+         let leaf_ok = inside && (self.kind == SliceKind::P || log2 <= LOG2_MAX_TB);
+-        let mut best: Option<(f64, Estimator, Snap, CuMode)> = None;
++        let mut best: Option<Best> = None;
+         if leaf_ok {
+             let mut e0 = est.clone();
+             if can_split {
+                 self.write_split(&mut e0, x, y, depth, false);
+             }
+-            let try_mode = |me: &mut Self, mode: CuMode, best: &mut Option<(f64, Estimator, Snap, CuMode)>| {
+-                let mut e = e0.clone();
+-                let (eff, dist) = me.encode_cu(&mut e, x, y, log2, depth, mode);
+-                let cost = me.cost(dist, e.bits - base);
+-                if best.as_ref().is_none_or(|b| cost < b.0) {
+-                    *best = Some((cost, e, me.snap(x, y, n), eff));
+-                }
+-            };
++            let node = TreeNode { x, y, log2, depth };
+             let mut inter_satd = u64::MAX;
+             if self.kind == SliceKind::P {
+                 let merge = self.merge_list(x, y, n);
+                 let (midx, msatd) = self.best_merge(x, y, n, &merge);
+-                try_mode(self, CuMode::Skip { idx: midx as u8 }, &mut best);
+-                try_mode(self, CuMode::Merge { idx: midx as u8 }, &mut best);
++                self.try_mode(node, CuMode::Skip { idx: midx as u8 }, &e0, base, &mut best);
++                // (with no levels at all, a merge is that skip again)
++                if !self.leaves_no_levels(x, y, log2) {
++                    self.try_mode(node, CuMode::Merge { idx: midx as u8 }, &e0, base, &mut best);
++                }
+                 let amvp = self.amvp(x, y, n);
+                 let (mv, mvp, asatd) = self.motion_search(x, y, n, &amvp, &merge);
+                 if mv != merge[midx] {
+-                    try_mode(self, CuMode::Amvp { mv, mvp }, &mut best);
++                    self.try_mode(node, CuMode::Amvp { mv, mvp }, &e0, base, &mut best);
+                 }
+                 inter_satd = msatd.min(asatd);
+             }
+-            if log2 <= LOG2_MAX_TB && !matches!(best, Some((_, _, _, CuMode::Skip { .. }))) {
++            if log2 <= LOG2_MAX_TB && !matches!(best, Some(Best { mode: CuMode::Skip { .. }, .. })) {
+                 let (mode, satd) = self.search_intra_mode(x, y, log2);
+                 if satd < inter_satd {
+-                    try_mode(self, CuMode::Intra { nxn: false, modes: [mode as u8; 4] }, &mut best);
++                    self.try_mode(node, CuMode::Intra { nxn: false, modes: [mode as u8; 4] }, &e0, base, &mut best);
+                     if log2 == LOG2_MIN_CB {
++                        self.keep(x, y, n, &mut best);
+                         let modes = self.search_nxn_modes(x, y);
+-                        try_mode(self, CuMode::Intra { nxn: true, modes }, &mut best);
++                        self.try_mode(node, CuMode::Intra { nxn: true, modes }, &e0, base, &mut best);
+                     }
+                 }
+             }
+-            if let Some(b) = &best {
+-                self.restore(&b.2);
+-            }
+         }
+-        let early = matches!(best, Some((_, _, _, CuMode::Skip { .. })));
++        let early = matches!(best, Some(Best { mode: CuMode::Skip { .. }, .. }));
+         if can_split && (!leaf_ok || !early) {
++            self.keep(x, y, n, &mut best);
+             let mut e = est.clone();
+             if inside {
+                 self.write_split(&mut e, x, y, depth, true);
+             }
+-            let limit = best.as_ref().map_or(f64::INFINITY, |b| b.0);
++            let limit = best.as_ref().map_or(f64::INFINITY, |b| b.cost);
+             let mut cost = self.cost(0, e.bits - base);
+             let mut d2 = Vec::new();
+             let h = n / 2;
+@@ -415,11 +429,76 @@ impl<'a> FrameCoder<'a> {
+         }
+         // A coding unit always has at least one candidate mode (intra, or skip/merge in P
+         // slices); without one, report an infinite cost.
+-        let Some((cost, e, snap, mode)) = best else { return f64::INFINITY };
+-        self.restore(&snap);
+-        *est = e;
+-        decs.push(CuDec { x: x as u32, y: y as u32, log2, mode });
+-        cost
++        let Some(best) = best else { return f64::INFINITY };
++        if let Some(snap) = &best.snap {
++            self.restore(snap);
++        }
++        *est = best.est;
++        decs.push(CuDec { x: x as u32, y: y as u32, log2, mode: best.mode });
++        best.cost
++    }
++
++    /// Before the node at (x, y) is coded another way: save the best coding's samples, if the
++    /// picture is all that holds them.
++    fn keep(&self, x: usize, y: usize, n: usize, best: &mut Option<Best>) {
++        if let Some(b) = best.as_mut().filter(|b| b.snap.is_none()) {
++            b.snap = Some(self.snap(x, y, n));
++        }
++    }
++
++    /// Code `node` in `mode` (after the syntax estimated in `e0`, from `base` bits) and make that
++    /// the `best` coding if it costs less.
++    fn try_mode(&mut self, node: TreeNode, mode: CuMode, e0: &Estimator, base: u64, best: &mut Option<Best>) {
++        let TreeNode { x, y, log2, depth } = node;
++        self.keep(x, y, 1 << log2, best);
++        let mut est = e0.clone();
++        let (mode, dist) = self.encode_cu(&mut est, x, y, log2, depth, mode);
++        let cost = self.cost(dist, est.bits - base);
++        if best.as_ref().is_none_or(|b| cost < b.cost) {
++            *best = Some(Best { cost, est, mode, snap: None });
++        }
++    }
++
++    /// Is every transform block of the inter CU whose prediction the picture holds sure to have
++    /// nothing but zero levels?
++    fn leaves_no_levels(&self, x: usize, y: usize, log2: u32) -> bool {
++        let tl = log2.min(LOG2_MAX_TB);
++        let t = 1usize << tl;
++        (0..1usize << (2 * (log2 - tl))).all(|i| {
++            let (tx, ty) = (x + (i & 1) * t, y + (i >> 1) * t);
++            (0..3).all(|c| {
++                let (x, y, log2, luma) = if c == 0 { (tx, ty, tl, true) } else { (tx / 2, ty / 2, tl - 1, false) };
++                self.block_ssd(c, x, y, 1 << log2) <= self.quiet[!luma as usize][log2 as usize - 2][0]
++            })
++        })
++    }
++
++    /// [`satd`] of the n x n luma block at `at` against its approximate prediction with vector
++    /// `mv`, predicted only as far as it takes.
++    fn approx_satd(&self, me: &MeRef, at: (usize, usize), n: usize, mv: [i16; 2], buf: &mut [u16], enough: impl Fn(u32) -> bool) -> Option<u32> {
++        let src = &self.src[0][at.1 * self.w + at.0..];
++        let mut total = 0;
++        for y in (0..n).step_by(8) {
++            me.approx_pred(at.0 as i32, at.1 as i32, n, mv, y..y + 8, buf);
++            total += satd_strip(&src[y * self.w..], self.w, buf, n, n);
++            if enough(total) {
++                return None;
++            }
++        }
++        Some(total)
++    }
++
++    /// Sum of squared differences of the n x n block at (x, y) of component `c` to the source.
++    fn block_ssd(&self, c: usize, x: usize, y: usize, n: usize) -> u64 {
++        let stride = if c == 0 { self.w } else { self.cw };
++        let rows = |p: &'_ [u16], r: usize| (y + r) * stride + x..((y + r) * stride + x + n).min(p.len());
++        (0..n)
++            .map(|r| {
++                let (a, b) = (&self.src[c][rows(&self.src[c], r)], &self.rec[c][rows(&self.rec[c], r)]);
++                // (a row of 64 squares of 16-bit differences fits 32 bits up to 12 bits a sample)
++                a.iter().zip(b).map(|(&p, &q)| (p as i16 as i32 - q as i16 as i32).pow(2) as u32).sum::<u32>() as u64
++            })
++            .sum()
+     }
+ 
+     // ---------------------------------------------------------------------------------------
+@@ -572,17 +651,7 @@ impl<'a> FrameCoder<'a> {
+     }
+ 
+     fn cu_dist(&self, x: usize, y: usize, n: usize) -> u64 {
+-        let mut d = 0u64;
+-        for c in 0..3 {
+-            let (px, py, pn, stride) = if c == 0 { (x, y, n, self.w) } else { (x / 2, y / 2, n / 2, self.cw) };
+-            for r in 0..pn {
+-                let o = (py + r) * stride + px;
+-                let a = &self.src[c][o..o + pn];
+-                let b = &self.rec[c][o..o + pn];
+-                d += a.iter().zip(b).map(|(&p, &q)| (p as i64 - q as i64).pow(2) as u64).sum::<u64>();
+-            }
+-        }
+-        d
++        self.block_ssd(0, x, y, n) + self.block_ssd(1, x / 2, y / 2, n / 2) + self.block_ssd(2, x / 2, y / 2, n / 2)
+     }
+ 
+     /// Code one transform block of component `c` at component position (x, y): optional intra
+@@ -595,15 +664,20 @@ impl<'a> FrameCoder<'a> {
+             let bd = self.bd;
+             predict_from_refs(&refs, c, m, n, bd, &mut self.rec[c][y * stride + x..], stride);
+         }
++        let intra = intra_mode.is_some();
++        if self.block_ssd(c, x, y, n) <= self.quiet[(c > 0) as usize][log2 as usize - 2][intra as usize] {
++            // No level can come of it: the prediction is the reconstruction.
++            self.tbs.push(Tb { c: c as u8, lx: lpos.0 as u32, ly: lpos.1 as u32, log2, nz: false, off: self.coefs.len(), scan: 0 });
++            return;
++        }
+         let mut scr = std::mem::take(&mut self.scratch);
+         let [r, coef] = &mut scr;
+-        for yy in 0..n {
++        for (yy, r) in r.chunks_mut(n).take(n).enumerate() {
+             let o = (y + yy) * stride + x;
+-            for xx in 0..n {
+-                r[yy * n + xx] = self.src[c][o + xx] as i32 - self.rec[c][o + xx] as i32;
++            for ((r, &s), &p) in r.iter_mut().zip(&self.src[c][o..o + n]).zip(&self.rec[c][o..o + n]) {
++                *r = s as i32 - p as i32;
+             }
+         }
+-        let intra = intra_mode.is_some();
+         let dst = intra && c == 0 && n == 4;
+         transform::forward(&r[..n * n], &mut coef[..n * n], n, dst, self.bd);
+         let qp = if c == 0 { self.qp_y } else { self.qp_c };
+@@ -623,11 +697,10 @@ impl<'a> FrameCoder<'a> {
+             transform::dequantize(lv, d, n, qp, self.bd);
+             transform::inverse(d, n, dst, self.bd);
+             let max = (1i32 << self.bd) - 1;
+-            for yy in 0..n {
++            for (yy, d) in d.chunks(n).enumerate() {
+                 let o = (y + yy) * stride + x;
+-                for xx in 0..n {
+-                    let v = &mut self.rec[c][o + xx];
+-                    *v = (*v as i32 + d[yy * n + xx]).clamp(0, max) as u16;
++                for (v, &d) in self.rec[c][o..o + n].iter_mut().zip(d) {
++                    *v = (*v as i32 + d).clamp(0, max) as u16;
+                 }
+             }
+         }
+@@ -903,6 +976,12 @@ impl<'a> FrameCoder<'a> {
+         for c in 0..3 {
+             let (px, py, pn, pw, ph) = if c == 0 { (x, y, n, self.w, self.h) } else { (x / 2, y / 2, n / 2, self.cw, self.ch) };
+             let pr = PlaneRef { data: &refp[c], w: pw, h: ph };
++            // Whole-sample motion is a copy.
++            let bits = if c == 0 { 2 } else { 3 };
++            let whole = mv.iter().all(|v| v & ((1 << bits) - 1) == 0);
++            if whole && pr.copy(px as i32 + (mv[0] >> bits) as i32, py as i32 + (mv[1] >> bits) as i32, pn, &mut self.rec[c][py * pw + px..], pw) {
++                continue;
++            }
+             if c == 0 {
+                 inter::mc_luma(pr, self.bd, px as i32, py as i32, mv, (pn, pn), &mut self.pred);
+             } else {
+@@ -924,11 +1003,9 @@ impl<'a> FrameCoder<'a> {
+             if list[..i].contains(&mv) {
+                 continue;
+             }
+-            me.approx_pred(x as i32, y as i32, n, mv, &mut buf);
+-            let satd = satd(&self.src[0][y * self.w + x..], self.w, &buf, n, n) as u64;
+-            let cost = satd + (self.lambda_sad * (i + 1) as f64) as u64;
+-            if cost < best.1 {
+-                best = (i, cost);
++            let bits = (self.lambda_sad * (i + 1) as f64) as u64;
++            if let Some(satd) = self.approx_satd(me, (x, y), n, mv, &mut buf, |satd| satd as u64 + bits >= best.1) {
++                best = (i, satd as u64 + bits);
+             }
+         }
+         best
+@@ -944,21 +1021,30 @@ impl<'a> FrameCoder<'a> {
+             |mv: [i32; 2]| -> f64 { amvp.iter().map(|p| mvd_bits(mv[0] - p[0] as i32) + mvd_bits(mv[1] - p[1] as i32)).fold(f64::MAX, f64::min) };
+         let (lo_x, hi_x, lo_y, hi_y) = me.int_range(xi, yi, n);
+         let clamp_i = |v: [i32; 2]| [v[0].clamp(lo_x, hi_x), v[1].clamp(lo_y, hi_y)];
+-        let sad_cost = |v: [i32; 2]| -> f64 { me.sad(src, self.w, xi + v[0], yi + v[1], n) as f64 + ls * mv_bits([v[0] * 4, v[1] * 4]) };
++        // The cost of a vector, if it is below `limit`.
++        let sad_cost = |v: [i32; 2], limit: f64| -> Option<f64> {
++            let bits = ls * mv_bits([v[0] * 4, v[1] * 4]);
++            let cost = |sad: u32| sad as f64 + bits;
++            if cost(0) >= limit {
++                return None;
++            }
++            me.sad(src, self.w, xi + v[0], yi + v[1], n, |sad| cost(sad) >= limit).map(cost).filter(|&c| c < limit)
++        };
++        // Nothing costs less than a perfect match at a predicted vector.
++        let least = ls * (2.0 * mvd_bits(0));
+         // starting points
+         let mut best = [0i32; 2];
+-        let mut best_cost = sad_cost(best);
++        let mut best_cost = sad_cost(best, f64::INFINITY).unwrap_or(f64::MAX);
+         for mv in amvp.iter().chain(merge.iter()) {
+             let v = clamp_i([(mv[0] as i32 + 2) >> 2, (mv[1] as i32 + 2) >> 2]);
+-            let c = sad_cost(v);
+-            if c < best_cost {
++            if let Some(c) = sad_cost(v, best_cost) {
+                 best_cost = c;
+                 best = v;
+             }
+         }
+         // square pattern search with decreasing steps
+         let mut step = 16;
+-        while step >= 1 {
++        while step >= 1 && best_cost > least {
+             let mut moved = true;
+             let mut iters = 0;
+             while moved && iters < 4 {
+@@ -970,8 +1056,7 @@ impl<'a> FrameCoder<'a> {
+                     if v == center {
+                         continue;
+                     }
+-                    let c = sad_cost(v);
+-                    if c < best_cost {
++                    if let Some(c) = sad_cost(v, best_cost) {
+                         best_cost = c;
+                         best = v;
+                         moved = true;
+@@ -982,18 +1067,21 @@ impl<'a> FrameCoder<'a> {
+         }
+         // fractional refinement with SATD on the approximate interpolated planes
+         let mut buf = vec![0u16; n * n];
+-        let mut satd_cost = |mv: [i32; 2]| -> f64 {
+-            me.approx_pred(xi, yi, n, [mv[0] as i16, mv[1] as i16], &mut buf);
+-            satd(src, self.w, &buf, n, n) as f64 + ls * mv_bits(mv)
++        let mut satd_cost = |mv: [i32; 2], limit: f64| -> Option<f64> {
++            let bits = ls * mv_bits(mv);
++            let cost = |satd: u32| satd as f64 + bits;
++            self.approx_satd(me, (x, y), n, [mv[0] as i16, mv[1] as i16], &mut buf, |satd| cost(satd) >= limit).map(cost)
+         };
+         let mut bq = [best[0] * 4, best[1] * 4];
+-        let mut bc = satd_cost(bq);
++        let mut bc = satd_cost(bq, f64::INFINITY).unwrap_or(f64::MAX);
+         for step in [2, 1] {
++            if bc <= least {
++                break;
++            }
+             let center = bq;
+             for (dx, dy) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                 let v = [center[0] + dx * step, center[1] + dy * step];
+-                let c = satd_cost(v);
+-                if c < bc {
++                if let Some(c) = satd_cost(v, bc) {
+                     bc = c;
+                     bq = v;
+                 }
+@@ -1012,22 +1100,23 @@ impl<'a> FrameCoder<'a> {
+         let mpm = self.mpm(x, y);
+         let mut buf = vec![0u16; n * n];
+         let src = &self.src[0][y * self.w + x..];
+-        let mut eval = |m: u32| -> u64 {
++        // The cost of a mode, if it is below `limit`.
++        let mut eval = |m: u32, limit: u64| -> Option<u64> {
+             predict_from_refs(&refs, 0, m, n, self.bd, &mut buf, n);
+             let bits = match mpm.iter().position(|&c| c == m) {
+                 Some(0) => 2.0,
+                 Some(_) => 3.0,
+                 None => 6.0,
+             };
+-            satd(src, self.w, &buf, n, n) as u64 + (self.lambda_sad * bits) as u64
++            let bits = (self.lambda_sad * bits) as u64;
++            satd(src, self.w, &buf, n, n, |satd| satd as u64 + bits >= limit).map(|satd| satd as u64 + bits)
+         };
+         let mut best = (1u32, u64::MAX);
+         let mut tried = [false; 35];
+         for &m in COARSE_MODES.iter().chain(mpm.iter()) {
+             if !tried[m as usize] {
+                 tried[m as usize] = true;
+-                let c = eval(m);
+-                if c < best.1 {
++                if let Some(c) = eval(m, best.1) {
+                     best = (m, c);
+                 }
+             }
+@@ -1038,8 +1127,7 @@ impl<'a> FrameCoder<'a> {
+                 for m in [center - d, center + d] {
+                     if (2..=34).contains(&m) && !tried[m as usize] {
+                         tried[m as usize] = true;
+-                        let c = eval(m as u32);
+-                        if c < best.1 {
++                        if let Some(c) = eval(m as u32, best.1) {
+                             best = (m as u32, c);
+                         }
+                     }
+@@ -1396,18 +1484,28 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
+     }
+ }
+ 
+-/// Sum of absolute Hadamard-transformed differences (8x8 blocks, 4x4 for 4-sample blocks).
+-pub fn satd(src: &[u16], ss: usize, pred: &[u16], ps: usize, n: usize) -> u32 {
++/// Sum of absolute Hadamard-transformed differences (8x8 blocks, 4x4 for 4-sample blocks). `None`
++/// as soon as the sum so far is `enough` to know that the block is not wanted.
++fn satd(src: &[u16], ss: usize, pred: &[u16], ps: usize, n: usize, enough: impl Fn(u32) -> bool) -> Option<u32> {
+     if n == 4 {
+-        return satd4(src, ss, pred, ps);
++        return Some(satd4(src, ss, pred, ps)).filter(|&s| !enough(s));
+     }
+     let mut total = 0;
+     for by in (0..n).step_by(8) {
+-        for bx in (0..n).step_by(8) {
+-            total += satd8(&src[by * ss + bx..], ss, &pred[by * ps + bx..], ps);
++        total += satd_strip(&src[by * ss..], ss, &pred[by * ps..], ps, n);
++        if enough(total) {
++            return None;
+         }
+     }
+-    total
++    Some(total)
++}
++
++/// Eight rows of [`satd`].
++fn satd_strip(src: &[u16], ss: usize, pred: &[u16], ps: usize, n: usize) -> u32 {
++    if (0..8).all(|r| src[r * ss..][..n] == pred[r * ps..][..n]) {
++        return 0;
++    }
++    (0..n).step_by(8).map(|bx| satd8(&src[bx..], ss, &pred[bx..], ps)).sum()
+ }
+ 
+ fn satd4(src: &[u16], ss: usize, pred: &[u16], ps: usize) -> u32 {
+@@ -1435,46 +1533,74 @@ fn satd4(src: &[u16], ss: usize, pred: &[u16], ps: usize) -> u32 {
+     ((sum + 1) >> 1) as u32
+ }
+ 
+-fn hadamard8(v: &mut [i32; 8]) {
+-    let mut t = *v;
+-    let mut h = 1;
+-    while h < 8 {
+-        for i in (0..8).step_by(h * 2) {
+-            for j in i..i + h {
+-                let (a, b) = (t[j], t[j + h]);
+-                t[j] = a + b;
+-                t[j + h] = a - b;
+-            }
++/// One Hadamard stage over eight lanes: sums and differences of the rows `h` apart.
++#[inline(always)]
++fn butterfly(m: &mut [[i16; 8]; 8], h: usize) {
++    for i in 0..4 {
++        let a = (i & (h - 1)) + ((i & !(h - 1)) << 1);
++        let (p, q) = (m[a], m[a + h]);
++        for k in 0..8 {
++            m[a][k] = p[k] + q[k];
++            m[a + h][k] = p[k] - q[k];
+         }
+-        h *= 2;
+     }
+-    *v = t;
+ }
+ 
++/// (Differences of 10-bit samples stay within 16 bits up to the last stage, whose sum of
++/// magnitudes, |a + b| + |a - b|, is 2 max(|a|, |b|).)
+ fn satd8(src: &[u16], ss: usize, pred: &[u16], ps: usize) -> u32 {
+-    let mut m = [[0i32; 8]; 8];
+-    for y in 0..8 {
+-        for x in 0..8 {
+-            m[y][x] = src[y * ss + x] as i32 - pred[y * ps + x] as i32;
++    let mut m = [[0i16; 8]; 8];
++    for (y, m) in m.iter_mut().enumerate() {
++        for ((m, &a), &b) in m.iter_mut().zip(&src[y * ss..][..8]).zip(&pred[y * ps..][..8]) {
++            *m = a as i16 - b as i16;
+         }
+-        hadamard8(&mut m[y]);
+     }
++    butterfly(&mut m, 1);
++    butterfly(&mut m, 2);
++    butterfly(&mut m, 4);
++    let mut m: [[i16; 8]; 8] = std::array::from_fn(|y| std::array::from_fn(|x| m[x][y]));
++    butterfly(&mut m, 1);
++    butterfly(&mut m, 2);
+     let mut sum = 0;
+-    for x in 0..8 {
+-        let mut col = [0i32; 8];
+-        for y in 0..8 {
+-            col[y] = m[y][x];
++    for i in 0..4 {
++        for k in 0..8 {
++            sum += m[i][k].unsigned_abs().max(m[i + 4][k].unsigned_abs()) as u32;
+         }
+-        hadamard8(&mut col);
+-        sum += col.iter().map(|v| v.abs()).sum::<i32>();
+     }
+-    ((sum + 2) >> 2) as u32
++    (sum + 1) >> 1
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn satd8_matches_the_hadamard_matrix() {
++        let sign = |a: usize, b: usize| if (a & b).count_ones() % 2 == 0 { 1 } else { -1 };
++        for i in 0..40u32 {
++            // The largest 10-bit differences, in the shape of a basis function, and noise.
++            let at = |k: usize| noise(k as u32 * 97 + i * 7919);
++            let (a, b): (Vec<u16>, Vec<u16>) = (0..64)
++                .map(|k| {
++                    let up = sign(k % 8, i as usize % 8) * sign(k / 8, i as usize / 8 % 8) > 0;
++                    if i % 2 == 0 { (at(k), at(k + 64)) } else { (up as u16 * 1023, !up as u16 * 1023) }
++                })
++                .unzip();
++            let mut want = 0;
++            for v in 0..8 {
++                for u in 0..8 {
++                    want += (0..64).map(|k| sign(k % 8, u) * sign(k / 8, v) * (a[k] as i32 - b[k] as i32)).sum::<i32>().abs();
++                }
++            }
++            assert_eq!(satd8(&a, 8, &b, 8), ((want + 2) >> 2) as u32);
++        }
++    }
++
++    /// 10 bits that follow no pattern.
++    fn noise(i: u32) -> u16 {
++        (i.wrapping_mul(0x9e37_79b9).rotate_left(13).wrapping_mul(0x85eb_ca6b) >> 22) as u16
++    }
++
+     #[test]
+     fn last_prefix_groups() {
+         assert_eq!(last_prefix(3), (3, 0, 0));
+diff --git a/crates/video/src/hevc/encode/inter.rs b/crates/video/src/hevc/encode/inter.rs
+index b9e2b63539..7e462410cc 100644
+--- a/crates/video/src/hevc/encode/inter.rs
++++ b/crates/video/src/hevc/encode/inter.rs
+@@ -12,6 +12,18 @@ pub struct PlaneRef<'a> {
+ }
+ 
+ impl PlaneRef<'_> {
++    /// The n x n prediction at (x, y) displaced by whole samples, copied as it is: rounding to 14
++    /// bits and back changes nothing. `false` (nothing done) when it reaches out of the picture.
++    pub fn copy(&self, x: i32, y: i32, n: usize, dst: &mut [u16], ds: usize) -> bool {
++        if x < 0 || y < 0 || x as usize + n > self.w || y as usize + n > self.h {
++            return false;
++        }
++        for (row, from) in dst.chunks_mut(ds).zip(self.data[y as usize * self.w..].chunks(self.w)).take(n) {
++            row[..n].copy_from_slice(&from[x as usize..x as usize + n]);
++        }
++        true
++    }
++
+     /// Copy a w x h window at (x0, y0) with edge replication.
+     fn window(&self, x0: i32, y0: i32, w: usize, h: usize, out: &mut [i16], os: usize) {
+         let (pw, ph) = (self.w as i32, self.h as i32);
+@@ -33,6 +45,21 @@ impl PlaneRef<'_> {
+     }
+ }
+ 
++/// One filtered row: `out[i]` from the `K` samples `src[k][i]` (neighbours along the row or down
++/// the column).
++#[inline(always)]
++fn filter_row<const K: usize>(out: &mut [i16], src: [&[i16]; K], taps: &[i8; K], shift: u32) {
++    let n = out.len();
++    let src = src.map(|s| &s[..n]);
++    for (i, o) in out.iter_mut().enumerate() {
++        let mut s = 0i32;
++        for k in 0..K {
++            s += taps[k] as i32 * src[k][i] as i32;
++        }
++        *o = (s >> shift) as i16;
++    }
++}
++
+ /// Luma prediction samples (14-bit intermediate) of a w x h block at (x, y) displaced by the
+ /// quarter-sample vector `mv`, into `out` (stride w).
+ pub fn mc_luma(f: PlaneRef, bd: u32, x: i32, y: i32, mv: [i16; 2], size: (usize, usize), out: &mut [i16]) {
+@@ -56,36 +83,17 @@ pub fn mc_luma(f: PlaneRef, bd: u32, x: i32, y: i32, mv: [i16; 2], size: (usize,
+     f.window(xi - 3, yi - 3, w + 7, h + 7, &mut win, ws);
+     let hf = &LUMA_FILTER[fx];
+     let vf = &LUMA_FILTER[fy];
++    let rows = out[..w * h].chunks_mut(w).enumerate();
+     if fy == 0 {
+-        for r in 0..h {
+-            let row = &win[(r + 3) * ws..];
+-            for c in 0..w {
+-                let s: i32 = (0..8).map(|k| hf[k] as i32 * row[c + k] as i32).sum();
+-                out[r * w + c] = (s >> shift1) as i16;
+-            }
+-        }
++        rows.for_each(|(r, out)| filter_row(out, std::array::from_fn(|k| &win[(r + 3) * ws + k..]), hf, shift1));
+     } else if fx == 0 {
+-        for r in 0..h {
+-            for c in 0..w {
+-                let s: i32 = (0..8).map(|k| vf[k] as i32 * win[(r + k) * ws + c + 3] as i32).sum();
+-                out[r * w + c] = (s >> shift1) as i16;
+-            }
+-        }
++        rows.for_each(|(r, out)| filter_row(out, std::array::from_fn(|k| &win[(r + k) * ws + 3..]), vf, shift1));
+     } else {
+-        let mut tmp = vec![0i16; ws * (h + 7)];
+-        for r in 0..h + 7 {
+-            let row = &win[r * ws..];
+-            for c in 0..w {
+-                let s: i32 = (0..8).map(|k| hf[k] as i32 * row[c + k] as i32).sum();
+-                tmp[r * ws + c] = (s >> shift1) as i16;
+-            }
+-        }
+-        for r in 0..h {
+-            for c in 0..w {
+-                let s: i32 = (0..8).map(|k| vf[k] as i32 * tmp[(r + k) * ws + c] as i32).sum();
+-                out[r * w + c] = (s >> 6) as i16;
+-            }
++        let mut tmp = vec![0i16; w * (h + 7)];
++        for (r, tmp) in tmp.chunks_mut(w).enumerate() {
++            filter_row(tmp, std::array::from_fn(|k| &win[r * ws + k..]), hf, shift1);
+         }
++        rows.for_each(|(r, out)| filter_row(out, std::array::from_fn(|k| &tmp[(r + k) * w..]), vf, 6));
+     }
+ }
+ 
+@@ -111,36 +119,17 @@ pub fn mc_chroma(f: PlaneRef, bd: u32, x: i32, y: i32, mv: [i16; 2], size: (usiz
+     f.window(xi - 1, yi - 1, w + 3, h + 3, &mut win, ws);
+     let hf = &CHROMA_FILTER[fx];
+     let vf = &CHROMA_FILTER[fy];
++    let rows = out[..w * h].chunks_mut(w).enumerate();
+     if fy == 0 {
+-        for r in 0..h {
+-            let row = &win[(r + 1) * ws..];
+-            for c in 0..w {
+-                let s: i32 = (0..4).map(|k| hf[k] as i32 * row[c + k] as i32).sum();
+-                out[r * w + c] = (s >> shift1) as i16;
+-            }
+-        }
++        rows.for_each(|(r, out)| filter_row(out, std::array::from_fn(|k| &win[(r + 1) * ws + k..]), hf, shift1));
+     } else if fx == 0 {
+-        for r in 0..h {
+-            for c in 0..w {
+-                let s: i32 = (0..4).map(|k| vf[k] as i32 * win[(r + k) * ws + c + 1] as i32).sum();
+-                out[r * w + c] = (s >> shift1) as i16;
+-            }
+-        }
++        rows.for_each(|(r, out)| filter_row(out, std::array::from_fn(|k| &win[(r + k) * ws + 1..]), vf, shift1));
+     } else {
+-        let mut tmp = vec![0i16; ws * (h + 7)];
+-        for r in 0..h + 3 {
+-            let row = &win[r * ws..];
+-            for c in 0..w {
+-                let s: i32 = (0..4).map(|k| hf[k] as i32 * row[c + k] as i32).sum();
+-                tmp[r * ws + c] = (s >> shift1) as i16;
+-            }
+-        }
+-        for r in 0..h {
+-            for c in 0..w {
+-                let s: i32 = (0..4).map(|k| vf[k] as i32 * tmp[(r + k) * ws + c] as i32).sum();
+-                out[r * w + c] = (s >> 6) as i16;
+-            }
++        let mut tmp = vec![0i16; w * (h + 3)];
++        for (r, tmp) in tmp.chunks_mut(w).enumerate() {
++            filter_row(tmp, std::array::from_fn(|k| &win[r * ws + k..]), hf, shift1);
+         }
++        rows.for_each(|(r, out)| filter_row(out, std::array::from_fn(|k| &tmp[(r + k) * w..]), vf, 6));
+     }
+ }
+ 
+@@ -149,9 +138,9 @@ pub fn put_uni(p: &[i16], w: usize, h: usize, bd: u32, dst: &mut [u16], ds: usiz
+     let shift = 14 - bd;
+     let off = if shift > 0 { 1 << (shift - 1) } else { 0 };
+     let max = (1i32 << bd) - 1;
+-    for r in 0..h {
+-        for c in 0..w {
+-            dst[r * ds + c] = ((p[r * w + c] as i32 + off) >> shift).clamp(0, max) as u16;
++    for (row, p) in dst.chunks_mut(ds).zip(p[..w * h].chunks(w)) {
++        for (d, &p) in row.iter_mut().zip(p) {
++            *d = ((p as i32 + off) >> shift).clamp(0, max) as u16;
+         }
+     }
+ }
+diff --git a/crates/video/src/hevc/encode/me.rs b/crates/video/src/hevc/encode/me.rs
+index bd98d339c1..004bfd377c 100644
+--- a/crates/video/src/hevc/encode/me.rs
++++ b/crates/video/src/hevc/encode/me.rs
+@@ -3,72 +3,87 @@
+ //! approximated by averaging neighbouring half-grid samples. Used for estimation only; the coded
+ //! prediction always uses the normative interpolation in `inter`.
+ 
+-use crate::hevc::encode::tables::LUMA_FILTER;
++use std::ops::Range;
++use std::sync::OnceLock;
+ 
+ const MARGIN: i32 = 80;
++/// Rows of the half-sample planes made at a time.
++const BAND: usize = 32;
+ 
+ pub struct MeRef {
+-    /// [integer, horizontal half, vertical half, diagonal half] samples, each `stride` x `rows`.
+-    planes: [Vec<u16>; 4],
++    /// The integer samples, `stride` x `rows`.
++    pad: Vec<u16>,
++    /// The horizontal, vertical and diagonal half samples of each band of rows, made when a search
++    /// first looks at them: most of a picture that hardly moves is never looked at.
++    half: Vec<OnceLock<[Vec<u16>; 3]>>,
+     stride: usize,
+     rows: usize,
+     w: i32,
+     h: i32,
++    max: i32,
++}
++
++/// The half samples between `s[3]` and `s[4]` (the taps of `LUMA_FILTER[2]`).
++fn half_samples(out: &mut [u16], s: [&[u16]; 8], max: i32) {
++    let n = out.len();
++    let s = s.map(|s| &s[..n]);
++    for (i, o) in out.iter_mut().enumerate() {
++        let pair = |a: usize, b: usize| s[a][i] as i32 + s[b][i] as i32;
++        let v = 40 * pair(3, 4) - 11 * pair(2, 5) + 4 * pair(1, 6) - pair(0, 7);
++        *o = ((v + 32) >> 6).clamp(0, max) as u16;
++    }
+ }
+ 
+ impl MeRef {
+     pub fn new(y: &[u16], w: usize, h: usize, bd: u32) -> MeRef {
+         let m = MARGIN as usize;
+         let (stride, rows) = (w + 2 * m, h + 2 * m);
+-        let mut pad = vec![0u16; stride * rows];
++        let mut pad = Vec::with_capacity(stride * rows);
+         for r in 0..rows {
+             let sy = (r as i32 - MARGIN).clamp(0, h as i32 - 1) as usize;
+             let src = &y[sy * w..sy * w + w];
+-            let row = &mut pad[r * stride..r * stride + stride];
+-            row[..m].fill(src[0]);
+-            row[m..m + w].copy_from_slice(src);
+-            row[m + w..].fill(src[w - 1]);
++            pad.resize(pad.len() + m, src[0]);
++            pad.extend_from_slice(src);
++            pad.resize(pad.len() + m, src[w - 1]);
+         }
+-        let max = (1i32 << bd) - 1;
+-        let f = &LUMA_FILTER[2];
+-        let filt_h = |p: &[u16]| -> Vec<u16> {
+-            let mut o = vec![0u16; stride * rows];
+-            for r in 0..rows {
+-                let row = &p[r * stride..r * stride + stride];
+-                for x in 0..stride {
+-                    let mut s = 0i32;
+-                    for k in 0..8 {
+-                        let xx = (x as i32 - 3 + k as i32).clamp(0, stride as i32 - 1) as usize;
+-                        s += f[k] as i32 * row[xx] as i32;
+-                    }
+-                    o[r * stride + x] = ((s + 32) >> 6).clamp(0, max) as u16;
+-                }
+-            }
+-            o
+-        };
+-        let filt_v = |p: &[u16]| -> Vec<u16> {
+-            let mut o = vec![0u16; stride * rows];
+-            let mut acc = vec![0i32; stride];
+-            for r in 0..rows {
+-                acc.fill(0);
+-                for k in 0..8 {
+-                    let rr = (r as i32 - 3 + k as i32).clamp(0, rows as i32 - 1) as usize;
+-                    let src = &p[rr * stride..rr * stride + stride];
+-                    let coef = f[k] as i32;
+-                    for (a, &s) in acc.iter_mut().zip(src) {
+-                        *a += coef * s as i32;
+-                    }
+-                }
+-                for (d, &a) in o[r * stride..r * stride + stride].iter_mut().zip(&acc) {
+-                    *d = ((a + 32) >> 6).clamp(0, max) as u16;
+-                }
+-            }
+-            o
++        let half = (0..rows.div_ceil(BAND)).map(|_| OnceLock::new()).collect();
++        MeRef { pad, half, stride, rows, w: w as i32, h: h as i32, max: (1i32 << bd) - 1 }
++    }
++
++    /// The half samples of band `b`: horizontal, vertical, diagonal.
++    fn band(&self, b: usize) -> [Vec<u16>; 3] {
++        let n = self.stride;
++        let (r0, r1) = (b * BAND, ((b + 1) * BAND).min(self.rows));
++        let inside = |r: usize, k: usize| (r + k).saturating_sub(3).min(self.rows - 1);
++        // The horizontal ones also of the rows around that the diagonal ones are made of.
++        let mut across = vec![0u16; (r1 - r0 + 7) * n];
++        let mut ext = vec![0u16; n + 7];
++        for (k, out) in across.chunks_mut(n).enumerate() {
++            let r = inside(r0, k);
++            let row = &self.pad[r * n..r * n + n];
++            ext[..3].fill(row[0]);
++            ext[3..3 + n].copy_from_slice(row);
++            ext[3 + n..].fill(row[n - 1]);
++            half_samples(out, std::array::from_fn(|k| &ext[k..k + n]), self.max);
++        }
++        let mut down = vec![0u16; (r1 - r0) * n];
++        let mut both = vec![0u16; (r1 - r0) * n];
++        for (i, (down, both)) in down.chunks_mut(n).zip(both.chunks_mut(n)).enumerate() {
++            half_samples(down, std::array::from_fn(|k| &self.pad[inside(r0 + i, k) * n..][..n]), self.max);
++            half_samples(both, std::array::from_fn(|k| &across[(i + k) * n..][..n]), self.max);
++        }
++        across.copy_within(3 * n..(r1 - r0 + 3) * n, 0);
++        across.truncate((r1 - r0) * n);
++        [across, down, both]
++    }
++
++    /// Row `r` of the integer samples (plane 0) or of the horizontal, vertical or diagonal half samples.
++    fn row(&self, plane: usize, r: usize) -> &[u16] {
++        let (from, r) = match plane {
++            0 => (&self.pad, r),
++            p => (&self.half[r / BAND].get_or_init(|| self.band(r / BAND))[p - 1], r % BAND),
+         };
+-        let hp = filt_h(&pad);
+-        let vp = filt_v(&pad);
+-        let dp = filt_v(&hp);
+-        MeRef { planes: [pad, hp, vp, dp], stride, rows, w: w as i32, h: h as i32 }
++        &from[r * self.stride..(r + 1) * self.stride]
+     }
+ 
+     /// Integer motion vector range keeping an n x n block (plus filter margin) inside the padding.
+@@ -81,21 +96,25 @@ impl MeRef {
+         (lo_x.max(-256), hi_x.min(256), lo_y.max(-256), hi_y.min(256))
+     }
+ 
+-    /// SAD of the source block against the integer-position reference block at (rx, ry).
+-    pub fn sad(&self, src: &[u16], ss: usize, rx: i32, ry: i32, n: usize) -> u32 {
+-        let p = &self.planes[0];
++    /// SAD of the source block against the integer-position reference block at (rx, ry); `None`
++    /// once the sum so far is `enough` to know that the block is not wanted.
++    pub fn sad(&self, src: &[u16], ss: usize, rx: i32, ry: i32, n: usize, enough: impl Fn(u32) -> bool) -> Option<u32> {
+         let base = (ry + MARGIN) as usize * self.stride + (rx + MARGIN) as usize;
+         let mut s = 0u32;
+         for r in 0..n {
+             let a = &src[r * ss..r * ss + n];
+-            let b = &p[base + r * self.stride..base + r * self.stride + n];
+-            s += a.iter().zip(b).map(|(&x, &y)| (x as i32 - y as i32).unsigned_abs()).sum::<u32>();
++            let b = &self.pad[base + r * self.stride..base + r * self.stride + n];
++            s += a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y) as u32).sum::<u32>();
++            if r % 8 == 7 && enough(s) {
++                return None;
++            }
+         }
+-        s
++        Some(s)
+     }
+ 
+-    /// Approximate luma prediction of an n x n block at (x, y) with quarter-sample vector `mv`.
+-    pub fn approx_pred(&self, x: i32, y: i32, n: usize, mv: [i16; 2], out: &mut [u16]) {
++    /// The `rows` of the approximate luma prediction of an n x n block at (x, y) with
++    /// quarter-sample vector `mv`.
++    pub fn approx_pred(&self, x: i32, y: i32, n: usize, mv: [i16; 2], rows: Range<usize>, out: &mut [u16]) {
+         // per axis: one or two (half-sample fraction, integer offset) taps
+         let axis = |v: i32| -> [(usize, i32); 2] {
+             if v & 1 == 0 {
+@@ -114,14 +133,12 @@ impl MeRef {
+         let ntaps = if two { 2 } else { 1 };
+         let mut first = true;
+         for &((fx, ox), (fy, oy)) in taps.iter().take(ntaps) {
+-            let plane = &self.planes[fx + 2 * fy];
++            let plane = fx + 2 * fy;
+             let (bx, by) = (x + ox + MARGIN, y + oy + MARGIN);
+             let inside = bx >= 0 && by >= 0 && bx as usize + n <= self.stride && by as usize + n <= self.rows;
+-            for r in 0..n {
+-                let dst = &mut out[r * n..r * n + n];
++            for (r, dst) in rows.clone().zip(out.chunks_mut(n)) {
+                 if inside {
+-                    let o = (by as usize + r) * self.stride + bx as usize;
+-                    let src = &plane[o..o + n];
++                    let src = &self.row(plane, by as usize + r)[bx as usize..bx as usize + n];
+                     if first {
+                         dst.copy_from_slice(src);
+                     } else {
+@@ -131,9 +148,10 @@ impl MeRef {
+                     }
+                 } else {
+                     let yy = (by + r as i32).clamp(0, self.rows as i32 - 1) as usize;
++                    let row = self.row(plane, yy);
+                     for (c, d) in dst.iter_mut().enumerate() {
+                         let xx = (bx + c as i32).clamp(0, self.stride as i32 - 1) as usize;
+-                        let s = plane[yy * self.stride + xx];
++                        let s = row[xx];
+                         *d = if first { s } else { ((*d as u32 + s as u32 + 1) >> 1) as u16 };
+                     }
+                 }
+@@ -142,3 +160,30 @@ impl MeRef {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::hevc::encode::tables::LUMA_FILTER;
++
++    /// The bands hold what the 8-tap filter makes of the whole padded picture, across their ends too.
++    #[test]
++    fn half_samples_match_the_filter() {
++        let (w, h) = (24, 56);
++        for bd in [8, 10] {
++            let max = (1i32 << bd) - 1;
++            let y: Vec<u16> = (0..w * h).map(|i| ((i * 7919 + i / 5 * 104_729) % (max as usize + 1)) as u16).collect();
++            let me = MeRef::new(&y, w, h, bd);
++            let tap = |v: [i32; 8]| (((0..8).map(|k| LUMA_FILTER[2][k] as i32 * v[k]).sum::<i32>() + 32) >> 6).clamp(0, max);
++            let at = |i: usize, k: usize, n: usize| (i + k).saturating_sub(3).min(n - 1);
++            let across = |x: usize, r: usize| tap(std::array::from_fn(|k| me.pad[r * me.stride + at(x, k, me.stride)] as i32));
++            for r in 0..me.rows {
++                for x in 0..me.stride {
++                    let down = tap(std::array::from_fn(|k| me.pad[at(r, k, me.rows) * me.stride + x] as i32));
++                    let both = tap(std::array::from_fn(|k| across(x, at(r, k, me.rows))));
++                    assert_eq!([1, 2, 3].map(|p| me.row(p, r)[x] as i32), [across(x, r), down, both], "{x} {r}");
++                }
++            }
++        }
++    }
++}
+diff --git a/crates/video/src/hevc/encode/mod.rs b/crates/video/src/hevc/encode/mod.rs
+index bdbc9cdb50..c2bc7c970e 100644
+--- a/crates/video/src/hevc/encode/mod.rs
++++ b/crates/video/src/hevc/encode/mod.rs
+@@ -220,7 +220,8 @@ pub struct Encoder {
+     /// `pts` of the previous picture.
+     last_pts: Option<i64>,
+     reference: Option<[Vec<u16>; 3]>,
+-    recon: Option<[Vec<u16>; 3]>,
++    /// `reference` without its padding, made when asked for.
++    recon: std::sync::OnceLock<[Vec<u16>; 3]>,
+     rc: Option<RateCtl>,
+ }
+ 
+@@ -279,7 +280,7 @@ impl Encoder {
+         };
+         let sets = [params::vps(&seq), params::sps(&seq), params::pps()];
+         let rc = kbps.map(|k| RateCtl::new(k, &cfg));
+-        Ok(Encoder { cfg, seq, sets, frames: 0, poc: 0, last_pts: None, reference: None, recon: None, rc })
++        Ok(Encoder { cfg, seq, sets, frames: 0, poc: 0, last_pts: None, reference: None, recon: Default::default(), rc })
+     }
+ 
+     pub fn config(&self) -> &EncoderConfig {
+@@ -311,7 +312,13 @@ impl Encoder {
+     /// `[Y, Cb, Cr]` with strides `width` and `width / 2`. For tests.
+     #[doc(hidden)]
+     pub fn last_reconstruction(&self) -> Option<&[Vec<u16>; 3]> {
+-        self.recon.as_ref()
++        let rec = self.reference.as_ref()?;
++        let (stride, w, h) = (self.seq.coded_width as usize, self.seq.width as usize, self.seq.height as usize);
++        let crop = |p: &[u16], stride: usize, w: usize, h: usize| p.chunks(stride).take(h).flat_map(|row| &row[..w]).copied().collect();
++        Some(
++            self.recon
++                .get_or_init(|| [crop(&rec[0], stride, w, h), crop(&rec[1], stride / 2, w / 2, h / 2), crop(&rec[2], stride / 2, w / 2, h / 2)]),
++        )
+     }
+ 
+     /// Copy the input into coded-size planes, replicating the right / bottom edges.
+@@ -406,13 +413,8 @@ impl Encoder {
+         if let Some(rc) = &mut self.rc {
+             rc.update(idr, qp, data.len() as f64 * 8.0);
+         }
+-        // output picture: cropped reconstruction
+         let rec = std::mem::take(&mut fc.rec);
+-        let (ow, oh) = (self.seq.width as usize, self.seq.height as usize);
+-        let crop = |p: &[u16], stride: usize, w: usize, h: usize| -> Vec<u16> {
+-            (0..h).flat_map(|y| p[y * stride..y * stride + w].iter().copied()).collect()
+-        };
+-        self.recon = Some([crop(&rec[0], w, ow, oh), crop(&rec[1], w / 2, ow / 2, oh / 2), crop(&rec[2], w / 2, ow / 2, oh / 2)]);
++        self.recon = Default::default();
+         self.reference = Some(rec);
+         self.frames += 1;
+         self.last_pts = Some(pts);
+diff --git a/crates/video/src/hevc/encode/transform.rs b/crates/video/src/hevc/encode/transform.rs
+index 6f50ee3729..9768b252cc 100644
+--- a/crates/video/src/hevc/encode/transform.rs
++++ b/crates/video/src/hevc/encode/transform.rs
+@@ -11,6 +11,111 @@ fn m(n: usize, k: usize, i: usize) -> i32 {
+     TRANS_MATRIX[k * (32 / n)][i] as i32
+ }
+ 
++/// The DCT bases by log2 size - 3 (8, 16, 32): `[k][i]` is sample `i` of basis function `k`.
++static BASIS: [[[i16; 32]; 32]; 3] = basis(false);
++/// The same by sample: `[i][k]`.
++static BY_SAMPLE: [[[i16; 32]; 32]; 3] = basis(true);
++
++const fn basis(by_sample: bool) -> [[[i16; 32]; 32]; 3] {
++    let mut out = [[[0i16; 32]; 32]; 3];
++    let mut s = 0;
++    while s < 3 {
++        let n = 8 << s;
++        let mut k = 0;
++        while k < n {
++            let mut i = 0;
++            while i < n {
++                let v = TRANS_MATRIX[k * (32 / n)][i] as i16;
++                if by_sample {
++                    out[s][i][k] = v;
++                } else {
++                    out[s][k][i] = v;
++                }
++                i += 1;
++            }
++            k += 1;
++        }
++        s += 1;
++    }
++    out
++}
++
++/// Sum of products; both lengths the same multiple of 4.
++#[inline(always)]
++fn dot(a: &[i16], b: &[i16]) -> i32 {
++    a.iter().zip(b).map(|(&a, &b)| a as i32 * b as i32).sum()
++}
++
++/// [`forward`] for the DCT sizes `N` from 8. What the first pass makes fits 16 bits: that is what
++/// its shift is for.
++fn forward_dct<const N: usize>(r: &[i32], c: &mut [i32], shift1: u32, shift2: u32) {
++    let basis = &BASIS[N.trailing_zeros() as usize - 3];
++    let (r1, r2) = (1i32 << (shift1 - 1), 1i32 << (shift2 - 1));
++    let mut tmp = [[0i16; 32]; 32];
++    for (y, row) in r.chunks(N).take(N).enumerate() {
++        // Even basis functions are symmetric, odd ones antisymmetric.
++        let (mut e, mut o) = ([0i16; 16], [0i16; 16]);
++        for i in 0..N / 2 {
++            e[i] = (row[i] + row[N - 1 - i]) as i16;
++            o[i] = (row[i] - row[N - 1 - i]) as i16;
++        }
++        for k in 0..N / 2 {
++            tmp[2 * k][y] = ((dot(&basis[2 * k][..N / 2], &e[..N / 2]) + r1) >> shift1) as i16;
++            tmp[2 * k + 1][y] = ((dot(&basis[2 * k + 1][..N / 2], &o[..N / 2]) + r1) >> shift1) as i16;
++        }
++    }
++    for (c, basis) in c.chunks_mut(N).zip(&basis[..N]) {
++        for (c, column) in c.iter_mut().zip(&tmp[..N]) {
++            *c = (dot(&basis[..N], &column[..N]) + r2) >> shift2;
++        }
++    }
++}
++
++/// [`inverse`] for the DCT sizes `N` from 8; the coefficients fit 16 bits.
++fn inverse_dct<const N: usize>(d: &mut [i32], bd_shift: u32) {
++    let by_sample = &BY_SAMPLE[N.trailing_zeros() as usize - 3];
++    // Only the corner up to the last column and row with coefficients counts.
++    let (mut w, mut h) = (0, 0);
++    for (y, row) in d.chunks(N).enumerate() {
++        if let Some(x) = row.iter().rposition(|&v| v != 0) {
++            (w, h) = (w.max(x + 1), y + 1);
++        }
++    }
++    let (w8, h8) = (w.next_multiple_of(8), h.next_multiple_of(8));
++    let mut tmp = [[0i16; 32]; 32];
++    for x in 0..w {
++        let mut column = [0i16; 32];
++        for (v, row) in column.iter_mut().zip(d.chunks(N)).take(h) {
++            *v = row[x] as i16;
++        }
++        for (tmp, basis) in tmp.iter_mut().zip(&by_sample[..N]) {
++            tmp[x] = ((dot(&basis[..h8], &column[..h8]) + 64) >> 7).clamp(-32768, 32767) as i16;
++        }
++    }
++    let round = 1 << (bd_shift - 1);
++    for (d, tmp) in d.chunks_mut(N).zip(&tmp) {
++        for (d, basis) in d.iter_mut().zip(&by_sample[..N]) {
++            *d = (dot(&basis[..w8], &tmp[..w8]) + round) >> bd_shift;
++        }
++    }
++}
++
++/// The largest sum of squares of an n x n residual that [`forward`] and [`quantize`] are sure to
++/// make nothing but zero levels of. A coefficient is at most the residual's norm times its basis
++/// functions' norms, plus one for the two roundings.
++pub fn quiet(n: usize, qp: i32, intra: bool, bit_depth: u32) -> u64 {
++    let log2 = n.trailing_zeros();
++    let (qbits, scale, offset) = quantizer(log2, qp, intra, bit_depth);
++    let first = ((1u64 << qbits) - offset as u64).div_ceil(scale as u64);
++    let norm2 = |row: &[i8]| row.iter().map(|&v| (v as f64).powi(2)).sum::<f64>();
++    let dct = (0..n).map(|k| norm2(&TRANS_MATRIX[k * (32 / n)][..n]));
++    let dst = DST_MATRIX.iter().map(|row| norm2(row)).filter(|_| n == 4);
++    let norm2 = dct.chain(dst).fold(0.0, f64::max);
++    let gain = norm2 / f64::from(1u32 << (2 * log2 + bit_depth - 3));
++    // (a little less, for the rounding of these numbers themselves)
++    ((first.saturating_sub(1) as f64 / gain).powi(2) * 0.999) as u64
++}
++
+ /// 1-D forward DCT of `x` (length n) into `out`.
+ fn fdct1d(x: &[i32], out: &mut [i32], n: usize) {
+     if n <= 4 {
+@@ -94,6 +199,12 @@ pub fn forward(r: &[i32], c: &mut [i32], n: usize, dst: bool, bit_depth: u32) {
+     let log2 = n.trailing_zeros();
+     let shift1 = log2 + bit_depth - 9;
+     let shift2 = log2 + 6;
++    match n {
++        8 => return forward_dct::<8>(r, c, shift1, shift2),
++        16 => return forward_dct::<16>(r, c, shift1, shift2),
++        32 => return forward_dct::<32>(r, c, shift1, shift2),
++        _ => {}
++    }
+     let (r1, r2) = (1i32 << (shift1 - 1), 1i32 << (shift2 - 1));
+     let mut tmp = vec![0i32; n * n];
+     let mut out = [0i32; 32];
+@@ -127,6 +238,12 @@ pub fn forward(r: &[i32], c: &mut [i32], n: usize, dst: bool, bit_depth: u32) {
+ /// Inverse 2-D transform (8.6.4.2) of scaled coefficients `d` in place, producing residuals.
+ pub fn inverse(d: &mut [i32], n: usize, dst: bool, bit_depth: u32) {
+     let bd_shift = 20 - bit_depth;
++    match n {
++        8 => return inverse_dct::<8>(d, bd_shift),
++        16 => return inverse_dct::<16>(d, bd_shift),
++        32 => return inverse_dct::<32>(d, bd_shift),
++        _ => {}
++    }
+     let mut tmp = vec![0i32; n * n];
+     let mut col = [0i32; 32];
+     let mut out = [0i32; 32];
+@@ -173,24 +290,24 @@ pub fn inverse(d: &mut [i32], n: usize, dst: bool, bit_depth: u32) {
+ 
+ const QUANT_SCALE: [i64; 6] = [26214, 23302, 20560, 18396, 16384, 14564];
+ 
+-/// Quantise transform coefficients `c` into levels `l` with a dead-zone rounding offset
+-/// (`intra`: 1/3, otherwise 1/6). `qp` includes QpBdOffset. Returns the number of non-zero levels.
++/// The shift, factor and dead-zone rounding offset (`intra`: 1/3, otherwise 1/6) of [`quantize`].
++fn quantizer(log2: u32, qp: i32, intra: bool, bit_depth: u32) -> (u32, u32, u32) {
++    let qbits = (14 + qp / 6 + 15 - bit_depth as i32 - log2 as i32) as u32;
++    (qbits, QUANT_SCALE[(qp % 6) as usize] as u32, (if intra { 171 } else { 85 }) << (qbits - 9))
++}
++
++/// Quantise transform coefficients `c` (16 bits) into levels `l`. `qp` includes QpBdOffset.
++/// Returns the number of non-zero levels.
+ pub fn quantize(c: &[i32], l: &mut [i32], n: usize, qp: i32, intra: bool, bit_depth: u32) -> usize {
+-    let log2 = n.trailing_zeros() as i32;
+-    let tshift = 15 - bit_depth as i32 - log2;
+-    let qbits = 14 + qp / 6 + tshift;
+-    let scale = QUANT_SCALE[(qp % 6) as usize];
+-    let offset = (if intra { 171i64 } else { 85 }) << (qbits - 9);
+-    let mut nz = 0;
+-    for i in 0..n * n {
+-        let v = c[i] as i64;
+-        let a = ((v.abs() * scale + offset) >> qbits).min(32767);
+-        if a != 0 {
+-            nz += 1;
+-        }
+-        l[i] = if v < 0 { -(a as i32) } else { a as i32 };
++    let (qbits, scale, offset) = quantizer(n.trailing_zeros(), qp, intra, bit_depth);
++    let mut nz = 0u32;
++    for (l, &v) in l[..n * n].iter_mut().zip(&c[..n * n]) {
++        // (at most 2^15 * 2^15 and a small offset: 32 bits hold it)
++        let a = ((v.unsigned_abs() as u16 as u32 * scale + offset) >> qbits).min(32767) as i32;
++        nz += (a != 0) as u32;
++        *l = if v < 0 { -a } else { a };
+     }
+-    nz
++    nz as usize
+ }
+ 
+ /// Sign data hiding (7.3.8.11 signHidden): in every 4x4 sub-block whose first and last non-zero
+@@ -207,6 +324,10 @@ pub fn sign_hiding(c: &[i32], l: &mut [i32], log2: u32, scan_idx: usize, qp: i32
+     let sb_scan = scan_order(log2 - 2, scan_idx);
+     let pos = &SCAN_4[scan_idx];
+     for &(xs, ys) in sb_scan {
++        // (most of a large block is empty)
++        if (0..4).all(|r| l[(ys as usize * 4 + r) * n + xs as usize * 4..][..4] == [0; 4]) {
++            continue;
++        }
+         let idx = |p: usize| (ys as usize * 4 + pos[p].1 as usize) * n + xs as usize * 4 + pos[p].0 as usize;
+         let (Some(first), Some(last)) = ((0..16).find(|&p| l[idx(p)] != 0), (0..16).rev().find(|&p| l[idx(p)] != 0)) else { continue };
+         if last - first <= 3 {
+@@ -307,6 +428,82 @@ mod tests {
+         }
+     }
+ 
++    /// The transforms by sums of products are the ones by even and odd halves, to the bit, for
++    /// residuals up to the largest there are.
++    #[test]
++    fn forward_matches_the_1d_transforms() {
++        let mut seed = 9u32;
++        let mut rnd = |max: i32| {
++            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
++            (seed >> 8) as i32 % (2 * max + 1) - max
++        };
++        for bd in [8u32, 10] {
++            let max = (1 << bd) - 1;
++            for n in [8usize, 16, 32] {
++                let log2 = n.trailing_zeros();
++                let (s1, s2) = (log2 + bd - 9, log2 + 6);
++                for i in 0..12 {
++                    let k = 1 + i * (n - 1) / 11;
++                    let r: Vec<i32> = (0..n * n)
++                        .map(|at| match i % 3 {
++                            0 => rnd(max),
++                            1 => m(n, k, at % n).signum() * m(n, k, at / n).signum() * max,
++                            _ => max,
++                        })
++                        .collect();
++                    let mut got = vec![0; n * n];
++                    forward(&r, &mut got, n, false, bd);
++                    let (mut tmp, mut want, mut out) = (vec![0; n * n], vec![0; n * n], [0; 32]);
++                    for y in 0..n {
++                        fdct1d(&r[y * n..][..n], &mut out, n);
++                        (0..n).for_each(|k| tmp[k * n + y] = (out[k] + (1 << (s1 - 1))) >> s1);
++                    }
++                    for x in 0..n {
++                        fdct1d(&tmp[x * n..][..n], &mut out, n);
++                        (0..n).for_each(|k| want[k * n + x] = (out[k] + (1 << (s2 - 1))) >> s2);
++                    }
++                    assert_eq!(got, want, "n {n} bd {bd} residual {i}");
++                }
++            }
++        }
++    }
++
++    /// Residuals at the quiet limits have no levels, also those shaped like a basis function, which
++    /// come closest to the bound; well above the limits there are some.
++    #[test]
++    fn quiet_residuals_have_no_levels() {
++        for bd in [8u32, 10] {
++            for qp in 0..=51 + 6 * (bd as i32 - 8) {
++                for (n, dst) in [(4usize, true), (4, false), (8, false), (16, false), (32, false)] {
++                    for intra in [false, true] {
++                        let limit = quiet(n, qp, intra, bd);
++                        let mut above = 0;
++                        for k in [0, 1, n / 2, n - 1] {
++                            let wave = |k: usize, i: usize| if dst { DST_MATRIX[k][i] as f64 } else { m(n, k, i) as f64 };
++                            let shape: Vec<f64> = (0..n * n).map(|i| wave(k, i % n) * wave(k, i / n)).collect();
++                            let norm = shape.iter().map(|v| v * v).sum::<f64>().sqrt();
++                            let mut levels = |limit: u64| {
++                                let mut f = (limit as f64).sqrt() / norm;
++                                loop {
++                                    let r: Vec<i32> = shape.iter().map(|v| (v * f).round() as i32).collect();
++                                    if r.iter().map(|&v| (v as i64 * v as i64) as u64).sum::<u64>() <= limit {
++                                        let (mut c, mut l) = (vec![0; n * n], vec![0; n * n]);
++                                        forward(&r, &mut c, n, dst, bd);
++                                        return quantize(&c, &mut l, n, qp, intra, bd);
++                                    }
++                                    f *= 0.98;
++                                }
++                            };
++                            assert_eq!(levels(limit), 0, "n {n} dst {dst} qp {qp} intra {intra} bd {bd} wave {k}");
++                            above += levels(limit * 8 + 64 * (n * n) as u64);
++                        }
++                        assert!(above > 0, "n {n} qp {qp}: the limit is far from where levels start");
++                    }
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn round_trip_is_close() {
+         for &(n, dst) in &[(4usize, true), (8, false), (32, false)] {
