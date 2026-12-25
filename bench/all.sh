@@ -36,6 +36,15 @@ all-*)
   for rep in 1 2 3; do for p in $ps; do for f in $fs; do for b in base basev2 all allv3; do $R $b cli-$b $p $f; done; done; done; done;;
 head-*)
   for rep in 1 2 3; do for f in h264 prores png; do for b in base all h264; do $R $b cli-$b ${1#head-} $f; done; done; done;;
+fn-*)
+  p=${1#*-}; S=(--project $BENCH/proj/$p.ecproj --comp Main); [ $p = demo ] && S=(--demo --comp "EffectCraft Intro")
+  mkdir -p $BENCH/out; P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
+  for b in all bytes; do
+    echo "#### $b"; /usr/bin/time -f "wall %e user %U sys %S rss %M" $BENCH/cli-$b render "${S[@]}" --out $BENCH/out/x.mp4 --format h264 2>&1 | grep -E "timing|wall"
+    $P record -q -F 199 -g -e cpu-clock -o $BENCH/perf.data $BENCH/cli-$b render "${S[@]}" --out $BENCH/out/x.mp4 --format h264 >/dev/null 2>&1
+    echo "## own time"; $P report -i $BENCH/perf.data --no-children -g none --percent-limit 0.6 --stdio -s sym 2>/dev/null | grep -v '^#' | grep -v '^$' | c++filt | cut -c1-170 | head -45
+    echo "## with callees"; $P report -i $BENCH/perf.data --children -g none --percent-limit 1.5 --stdio -s sym 2>/dev/null | grep -v '^#' | grep -v '^$' | c++filt | grep -v "rayon\|core::ops\|clone3\|start_thread" | cut -c1-190 | head -90
+  done;;
 bytes-*)
   for rep in 1 2 3; do for f in png h264 prores; do for b in all bytes; do $R $b cli-$b ${1#bytes-} $f; done; done; done;;
 codec-*)
