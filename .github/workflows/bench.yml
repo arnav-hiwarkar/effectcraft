@@ -13,10 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: base, ref: 10wh/base, flags: '' }
-          - { name: basev2, ref: 10wh/base, flags: '-C target-cpu=x86-64-v2' }
           - { name: all, ref: 10wh/all, flags: '' }
-          - { name: allv3, ref: 10wh/all, flags: '-C target-cpu=x86-64-v3' }
+          - { name: mi, ref: 10wh/mimalloc, flags: '' }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -63,7 +61,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [all-a, all-b, all-c, all-d] }
+      matrix: { part: [mi-a, mi-b, mi-c] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
