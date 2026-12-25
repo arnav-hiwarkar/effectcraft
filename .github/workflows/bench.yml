@@ -15,6 +15,7 @@ jobs:
         include:
           - { name: all, ref: 10wh/all, flags: '', patch: craft-libs-all }
           - { name: bands, ref: 10wh/bands, flags: '', patch: craft-libs-all }
+          - { name: pack, ref: 10wh/pack, flags: '', patch: craft-libs-all }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
