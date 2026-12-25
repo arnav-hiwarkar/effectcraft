@@ -1,0 +1,206 @@
+    Updating git repository `https://github.com/storytold/egui.git`
+    Updating git repository `https://github.com/storytold/winit.git`
+    Updating crates.io index
+    Updating git repository `https://github.com/storytold/harfbuzz.git`
+    Updating git repository `https://github.com/storytold/craft-ai-integrations`
+    Updating git repository `https://github.com/storytold/vectorcraft.git`
+    Updating git repository `https://github.com/storytold/acadrust.git`
+    Updating git repository `https://github.com/storytold/indd-utils`
+    Updating git repository `https://github.com/storytold/winprint.rs`
+    Updating git repository `https://github.com/storytold/craft-libs`
+ Downloading crates ...
+  Downloaded arg_enum_proc_macro v0.3.4
+  Downloaded num-derive v0.4.2
+  Downloaded aligned v0.4.3
+  Downloaded aligned-vec v0.6.4
+  Downloaded av1-grain v0.2.5
+  Downloaded arrayvec v0.7.8
+  Downloaded getrandom v0.4.3
+  Downloaded anyhow v1.0.104
+  Downloaded itertools v0.14.0
+  Downloaded winnow v1.0.4
+  Downloaded equivalent v1.0.2
+  Downloaded as-slice v0.2.1
+  Downloaded serde_core v1.0.229
+  Downloaded fastrand v2.5.0
+  Downloaded cfg-if v1.0.5
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded errno v0.3.14
+  Downloaded once_cell v1.21.4
+  Downloaded tempfile v3.27.0
+  Downloaded pastey v0.1.1
+  Downloaded profiling v1.0.18
+  Downloaded serde_spanned v1.1.2
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded paste v1.0.15
+  Downloaded profiling-procmacros v1.0.18
+  Downloaded autocfg v1.5.1
+  Downloaded bitflags v2.13.2
+  Downloaded noop_proc_macro v0.3.0
+  Downloaded simd_helpers v0.1.0
+  Downloaded toml_datetime v1.1.2+spec-1.1.0
+  Downloaded built v0.8.1
+  Downloaded unicode-ident v1.0.26
+  Downloaded equator-macro v0.4.2
+  Downloaded log v0.4.34
+  Downloaded either v1.19.0
+  Downloaded indexmap v2.14.2
+  Downloaded toml v1.1.8+spec-1.1.0
+  Downloaded memchr v2.8.3
+  Downloaded stable_deref_trait v1.2.1
+  Downloaded syn v2.0.119
+  Downloaded num-traits v0.2.19
+  Downloaded thiserror-impl v2.0.21
+  Downloaded y4m v0.8.0
+  Downloaded new_debug_unreachable v1.0.6
+  Downloaded rayon-core v1.13.0
+  Downloaded thiserror v2.0.21
+  Downloaded bitstream-io v4.10.0
+  Downloaded no_std_io2 v0.9.4
+  Downloaded maybe-rayon v0.1.1
+  Downloaded toml_parser v1.1.5+spec-1.1.0
+  Downloaded hashbrown v0.17.1
+  Downloaded nom v8.0.0
+  Downloaded num-integer v0.1.47
+  Downloaded libc v0.2.190
+  Downloaded quote v1.0.47
+  Downloaded equator v0.4.2
+  Downloaded num-rational v0.4.2
+  Downloaded proc-macro2 v1.0.107
+  Downloaded rav1e v0.8.1
+  Downloaded toml_writer v1.1.3+spec-1.1.0
+  Downloaded v_frame v0.3.9
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded num-bigint v0.4.8
+  Downloaded rayon v1.12.0
+  Downloaded syn v3.0.6
+  Downloaded rustix v1.1.6
+  Downloaded linux-raw-sys v0.12.1
+  Downloaded av-scenechange v0.14.1
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling crossbeam-utils v0.8.23
+   Compiling serde_core v1.0.229
+   Compiling unicode-ident v1.0.26
+   Compiling libc v0.2.190
+   Compiling crossbeam-epoch v0.9.21
+   Compiling crossbeam-deque v0.8.8
+   Compiling getrandom v0.4.3
+   Compiling rustix v1.1.6
+   Compiling syn v3.0.6
+   Compiling winnow v1.0.4
+   Compiling bitflags v2.13.2
+   Compiling linux-raw-sys v0.12.1
+   Compiling thiserror v2.0.21
+   Compiling rayon-core v1.13.0
+   Compiling cfg-if v1.0.5
+   Compiling toml_datetime v1.1.2+spec-1.1.0
+   Compiling serde_spanned v1.1.2
+   Compiling toml_parser v1.1.5+spec-1.1.0
+   Compiling fastrand v2.5.0
+   Compiling once_cell v1.21.4
+   Compiling thiserror-impl v2.0.21
+   Compiling toml v1.1.8+spec-1.1.0
+   Compiling either v1.19.0
+   Compiling rayon v1.12.0
+   Compiling tempfile v3.27.0
+   Compiling craft-testkit v0.1.0 (/home/runner/work/effectcraft/effectcraft/lib/crates/testkit)
+   Compiling craft-media v0.1.0 (/home/runner/work/effectcraft/effectcraft/lib/crates/media)
+   Compiling craft-media-testkit v0.1.0 (/home/runner/work/effectcraft/effectcraft/lib/crates/media-testkit)
+   Compiling craft-video v0.1.0 (/home/runner/work/effectcraft/effectcraft/lib/crates/video)
+    Finished `release` profile [optimized] target(s) in 1m 10s
+     Running unittests src/lib.rs (target/release/build/craft-video/eebe4e7e53da6f7b/out/craft_video-eebe4e7e53da6f7b)
+
+running 19 tests
+test frame::tests::vp9_color_space_maps_to_a_matrix ... ok
+test vp9::decode::header::tests::hostile_lengths_superframe_mutations_and_truncations ... ok
+test vp9::decode::header::tests::hostile_lengths_superframe_size_does_not_wrap ... ok
+test vp9::decode::boolcoder::tests::matches_spec_model ... ok
+test vp9::encode::bool::tests::carry_after_fe_before_ff_run ... ok
+test vp9::encode::bool::tests::round_trip ... ok
+test vp9::decode::transform::tests::column_pass_matches_per_column_transform ... ok
+test vp9::encode::mc::tests::whole_sample_and_linear_ramps ... ok
+test vp9::encode::probs::tests::delta_table_matches_the_linear_search ... ok
+test vp9::encode::probs::tests::inv_map_table_shape ... ok
+test vp9::encode::bool::tests::carry_run_tracking_matches_the_rescan ... ok
+test vp9::encode::tests::planes_shorter_than_the_frame_encode_nothing ... ok
+test vp9::encode::mc::tests::phase_planes_match_predict ... ok
+test vp9::encode::transform::tests::forward_transforms_invert_the_decoder ... ok
+test vp9::encode::transform::tests::quiet_residuals_have_no_levels ... ok
+test vp9::encode::transform::tests::wht_is_exactly_invertible ... ok
+test vp9::encode::tests::colours_convert_as_one_by_one ... ok
+test vp9::encode::lf::tests::group_matches_per_lane_filter ... ok
+test vp9::encode::tests::side_by_side_is_raster_order ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.11s
+
+     Running tests/it/main.rs (target/release/build/craft-video/33433dbcdb64178b/out/it-33433dbcdb64178b)
+
+running 64 tests
+test vp9_decode::conformance::altref_hidden ... ok
+test vp9_decode::conformance::altref_10bit ... ok
+test vp9_decode::conformance::aq_complexity ... ok
+test track::vp9::mp4 ... ok
+test vp9_decode::conformance::altref_tiles ... ok
+test vp9_decode::conformance::coverage_report ... ignored
+test vp9_decode::conformance::compare_detects_mismatch ... ok
+test vp9_decode::conformance::cq_10bit_low ... ok
+test vp9_decode::conformance::aq_segmentation ... ok
+test vp9_decode::conformance::cq_12bit_high ... ok
+test vp9_decode::conformance::cq_high ... ok
+test vp9_decode::conformance::aq_variance ... ok
+test vp9_decode::conformance::draft_mode_changes_only_flagged_non_reference_frames ... ok
+test vp9_decode::conformance::cq_low ... ok
+test vp9_decode::conformance::default_good ... ok
+test vp9_decode::conformance::error_resilient ... ok
+test vp9_decode::conformance::fade_intra_heavy ... ok
+test vp9_decode::conformance::failed_superframe_drops_its_queued_repeats ... ok
+test vp9_decode::conformance::intra_only_keyframes ... ok
+test vp9_decode::conformance::keyframes_and_reset ... ok
+test vp9_decode::conformance::cq_q4 ... ok
+test vp9_decode::conformance::lossless ... ok
+test vp9_decode::conformance::frame_parallel ... ok
+test vp9_decode::conformance::hd_1080p ... ok
+test vp9_decode::conformance::lossless_10bit ... ok
+test vp9_decode::conformance::loop_filter_wavefront_repeatable ... ok
+test vp9_decode::conformance::narrow_tall ... ok
+test vp9_decode::conformance::profile1_422 ... ok
+test vp9_decode::conformance::profile1_440 ... ok
+test vp9_decode::conformance::odd_size ... ok
+test vp9_decode::conformance::profile1_444 ... ok
+test vp9_decode::conformance::profile2_12bit ... ok
+test vp9_decode::conformance::profile3_422_12bit ... ok
+test vp9_decode::conformance::resize_concatenated ... ok
+test vp9_decode::conformance::profile3_444_10bit ... ok
+test vp9_decode::conformance::speed0 ... ok
+test vp9_decode::conformance::profile2_10bit ... ok
+test vp9_decode::conformance::sharpness ... ok
+test vp9_decode::conformance::row_mt ... ok
+test vp9_decode::conformance::speed1 ... ok
+test vp9_decode::conformance::speed2 ... ok
+test vp9_decode::conformance::speed3 ... ok
+test vp9_decode::conformance::speed4 ... ok
+test vp9_decode::conformance::speed6 ... ok
+test vp9_decode::conformance::speed5 ... ok
+test vp9_decode::conformance::speed8 ... ok
+test vp9_decode::conformance::speed7 ... ok
+test vp9_decode::conformance::temporal_layers ... ok
+test vp9_decode::conformance::tiny_odd ... ok
+test vp9_decode::frame::rgb_planes_come_out_as_r_g_b ... ok
+test vp9_decode::frame::ycbcr_422_12bit ... ok
+test vp9_decode::conformance::tiles_cols4 ... ok
+test vp9_decode::perf::perf_1080p ... ignored
+test vp9_decode::perf::perf_4k ... ignored
+test vp9_decode::conformance::tiles_rows_cols ... ok
+test vp9_decode::robustness::frame_over_the_memory_budget_is_rejected ... ok
+test vp9_decode::robustness::garbage_input_is_rejected_gracefully ... ok
+test vp9_decode::conformance::tiles_rows4 ... ok
+test vp9_decode::robustness::corrupted_streams_do_not_panic ... ok
+test vp9_decode::synthetic::scaled_reference_downscale ... ok
+test vp9_decode::synthetic::scaled_reference_upscale ... ok
+test vp9_decode::synthetic::show_existing_frames ... ok
+test vp9_decode::synthetic::intra_only_frames ... ok
+test vp9_decode::fuzz_hostile::hostile_streams_never_panic ... ok
+
+test result: ok. 61 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 14.94s
+
