@@ -2764,7 +2764,7 @@ index 25ba6d43e0..9604f86ebb 100644
              }
          }
 diff --git a/crates/video/src/vp9/encode/mod.rs b/crates/video/src/vp9/encode/mod.rs
-index cbd5a5256e..ae8465d422 100644
+index cbd5a5256e..b787eda517 100644
 --- a/crates/video/src/vp9/encode/mod.rs
 +++ b/crates/video/src/vp9/encode/mod.rs
 @@ -20,6 +20,8 @@
@@ -2893,7 +2893,7 @@ index cbd5a5256e..ae8465d422 100644
          self.reference = Some(planes);
          self.frames += 1;
          self.since_key = if key { 1 } else { self.since_key + 1 };
-@@ -431,74 +441,142 @@ impl Vp9Encoder {
+@@ -431,74 +441,145 @@ impl Vp9Encoder {
      }
  }
  
@@ -2997,7 +2997,7 @@ index cbd5a5256e..ae8465d422 100644
 +    let codes = if full_range { Codes { luma: (255.0, 0.0), chroma: 255.0 } } else { Codes { luma: (219.0, 16.0), chroma: 224.0 } };
 +    // Bands of 16 rows, each with its 8 rows of chroma.
 +    let bands = y.chunks_mut(w * 16).zip(u.chunks_mut(cw * 8).zip(v.chunks_mut(cw * 8))).enumerate().collect();
-+    par::map(bands, |(band, (y, (u, v))): (usize, (&mut [u8], (&mut [u8], &mut [u8])))| {
++    par::map(bands, |(band, (y, (u, v))): (usize, Planes<'_>)| {
 +        let row = |i: usize| &pixels[(band * 16 + i).min(h - 1) * w..][..w];
 +        for (i, y) in y.chunks_exact_mut(w).enumerate() {
 +            codes.luma_row(row(i), y);
@@ -3008,6 +3008,9 @@ index cbd5a5256e..ae8465d422 100644
 +    });
 +    (y, u, v)
 +}
++
++/// Rows of luma, and theirs of both chroma planes.
++type Planes<'a> = (&'a mut [u8], (&'a mut [u8], &'a mut [u8]));
 +
 +/// How BT.709 components become codes: factor and offset of luma, factor of chroma (around 128).
 +struct Codes {
@@ -3089,7 +3092,7 @@ index cbd5a5256e..ae8465d422 100644
  }
  
  /// The alpha channel as a luma plane (full range) with neutral chroma — the second VP9 stream of
-@@ -527,4 +605,82 @@ mod tests {
+@@ -527,4 +608,82 @@ mod tests {
          }
          assert!(!enc.encode_frame(&[128; 256], &[128; 64], &[128; 64], true).is_empty());
      }
