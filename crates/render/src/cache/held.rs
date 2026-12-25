@@ -44,11 +44,18 @@ impl Renderer<'_> {
 pub(super) struct Walk<'r, 'a> {
     r: &'r Renderer<'a>,
     visits: usize,
+    between_frames: bool,
 }
 
 impl<'r, 'a> Walk<'r, 'a> {
     pub fn new(r: &'r Renderer<'a>) -> Self {
-        Walk { r, visits: MAX_VISITS }
+        Walk { r, visits: MAX_VISITS, between_frames: false }
+    }
+
+    /// For comparing a frame with one drawn some time ago. A file read now for both does not tell
+    /// what the earlier one was made of, so a layer with a LUT file is not known.
+    pub fn between_frames(r: &'r Renderer<'a>) -> Self {
+        Walk { between_frames: true, ..Walk::new(r) }
     }
 
     /// What `layer` shows at the context time, with the layers its picture depends on (its
@@ -170,7 +177,11 @@ impl<'r, 'a> Walk<'r, 'a> {
         }
         // A LUT file edited on disk changes the picture.
         for g in layer.effects().iter().flat_map(|fx| fx.groups()).filter(|g| g.enabled) {
-            crate::reads::lut_files(ctx, layer, g).hash(h);
+            let files = crate::reads::lut_files(ctx, layer, g);
+            if self.between_frames && !files.is_empty() {
+                return None;
+            }
+            files.hash(h);
         }
         if may_read_time(layer) || time_dependent(layer, true) || per_character_expressions(layer) {
             layer.layer_time(ctx.time).0.hash(h);

@@ -1267,7 +1267,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// The picture precomp layer `layer` takes from comp `item`.
-    fn nested_source(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId) -> Option<Buf> {
+    pub(crate) fn nested_source(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId) -> Option<Buf> {
         let s = self.opts.scale;
         if self.comp_contains(item, ctx.comp_id) {
             return None;
@@ -1984,7 +1984,6 @@ impl<'a> Renderer<'a> {
             Some(r.apply_effects_timed(ctx, layer, buf, false, usize::MAX, timing.map(|t| &mut t.effects)))
         });
         let files = if nested.is_some() { self.unkeyed(&files) } else { files };
-        self.note_job_key(nested);
         let (buf, files) = self.keep(key, Arc::new(buf?), &files);
         Some((buf, key, files))
     }

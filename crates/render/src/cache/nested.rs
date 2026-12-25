@@ -5,6 +5,7 @@
 //! its key carries the job's number and what is made of it stays in memory.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use effectcraft_effects::Buf;
 use effectcraft_project::{ItemId, Layer, LayerId, LayerSource, Quality};
@@ -14,6 +15,9 @@ use super::held::may_read_time;
 use super::{EffectScope, Sources, derive, history_unkeyable, key_any, reads_other_times};
 use crate::Renderer;
 use crate::eval::EvalCtx;
+
+/// Other layers of the same comp looked at for one that shows the same time of it.
+const MAX_TWINS: usize = 16;
 
 /// A precomp layer whose picture lands on whole pixels as it is: no masks, effects, styles, matte,
 /// scaling or blur.
@@ -102,10 +106,11 @@ impl Renderer<'_> {
     pub(crate) fn nested_source_key(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u64> {
         let key = self.nested_picture(ctx, layer)?;
         let time = ctx.nested_time(layer);
-        let twin = |l: &&Layer| l.id != layer.id && l.source == layer.source && l.is_active_at(ctx.time) && ctx.nested_time(l) == time;
+        let twin = |l: &&Layer| l.id != layer.id && l.source == layer.source && l.is_active_at(ctx.time);
+        let twins = ctx.comp.layers.iter().filter(twin).take(MAX_TWINS).filter(|l| ctx.nested_time(l) == time);
         let again = reads_other_times(layer, None)
             || self.stays(ctx, layer, key, |at| self.nested_picture(at, layer))
-            || ctx.comp.layers.iter().filter(twin).any(|l| self.nested_picture(ctx, l) == Some(key));
+            || twins.into_iter().any(|l| self.nested_picture(ctx, l) == Some(key));
         again.then_some(key)
     }
 
@@ -136,7 +141,7 @@ impl Renderer<'_> {
         let shown = |t: &Tick| -> Vec<(u64, Tick, LayerId)> {
             let ctx = self.ctx(comp, c, *t);
             // (a wireframe shows no picture, and what it stands for may not be readable)
-            let drawn = |l: &&Layer| ctx.opacity(l) > 0.0 && self.quality(l) != Quality::Wireframe && self.collapsed(&ctx, l).is_none();
+            let drawn = |l: &&Layer| ctx.opacity(l) as f32 > 0.0 && self.quality(l) != Quality::Wireframe && self.collapsed(&ctx, l).is_none();
             let layers = self.visible_layers(&ctx).into_iter().filter(drawn);
             layers.filter_map(|l| Some((self.nested_content_key(&ctx, l).or_else(|| self.nested_source_key(&ctx, l))?, *t, l.id))).collect()
         };
@@ -145,7 +150,7 @@ impl Renderer<'_> {
         for (key, ..) in &shown {
             *wanted.entry(*key).or_default() += 1;
         }
-        shown.into_iter().filter(|(key, ..)| wanted.remove(key).is_some_and(|n| n > 1) && !cache.holds(*key)).map(|(_, t, l)| (t, l)).collect()
+        shown.into_iter().filter(|(key, ..)| wanted.remove(key).is_some_and(|n| n > 1) && !cache.settled(*key)).map(|(_, t, l)| (t, l)).collect()
     }
 
     /// Draw (and keep) a layer [`Renderer::shared_nested`] named.
@@ -156,8 +161,8 @@ impl Renderer<'_> {
             let ctx = self.ctx(comp, c, t);
             if self.nested_content_key(&ctx, l).is_some() {
                 self.content_buf(&ctx, l);
-            } else {
-                self.source(&ctx, l);
+            } else if let LayerSource::Comp { item } = l.source {
+                self.shared_for_job(self.nested_source_key(&ctx, l), |r| r.nested_source(&ctx, l, item));
             }
         }
     }
@@ -167,30 +172,28 @@ impl Renderer<'_> {
         if key.is_none() {
             return make(self);
         }
+        let buf = self.shared_for_job(key, make)?;
+        Some(Arc::try_unwrap(buf).unwrap_or_else(|kept| (*kept).clone()))
+    }
+
+    fn shared_for_job(&self, key: Option<u64>, make: impl FnOnce(&Renderer<'_>) -> Option<Buf>) -> Option<Arc<Buf>> {
         let buf = match self.cached(key) {
             Some((buf, _)) => buf,
             None => {
                 let (buf, files) = Renderer { part: None, ..*self }.recorded(key, make);
-                self.note_job_key(key);
                 self.keep(key, buf?.into(), &self.unkeyed(&files)).0
             }
         };
         self.note_unkeyed();
-        Some(std::sync::Arc::try_unwrap(buf).unwrap_or_else(|kept| (*kept).clone()))
+        Some(buf)
     }
 
-    /// `files` of a buffer whose key holds within this job only: it is not stored on disk.
-    pub(crate) fn unkeyed(&self, files: &crate::reads::ReadFiles) -> std::sync::Arc<crate::reads::ReadFiles> {
+    /// `files` of a buffer whose key holds within this job only: it is not stored on disk, and
+    /// dropped with what is made of it when the job ends ([`super::LayerCache::forget_job`]).
+    pub(crate) fn unkeyed(&self, files: &crate::reads::ReadFiles) -> Arc<crate::reads::ReadFiles> {
         let mut files = files.clone();
         files.mark_unkeyed();
         files.into()
-    }
-
-    /// `key` is of no use after this job ([`super::LayerCache::forget_job`]).
-    pub(crate) fn note_job_key(&self, key: Option<u64>) {
-        if let (Some(cache), Some(key)) = (self.cache, key) {
-            cache.note_job_key(key);
-        }
     }
 
     /// What this render makes has such a buffer in it.

@@ -91,17 +91,19 @@ struct Inner {
     /// What the entries nobody asked for again hold, and may hold ([`LayerCache::limit_unused`]).
     unused: usize,
     unused_limit: Option<usize>,
-    /// Keys dropped for that limit (newest last, at most [`UNUSED_KEPT`]).
-    unused_dropped: std::collections::VecDeque<u64>,
-    /// Keys of one job's own pictures ([`LayerCache::forget_job`]).
-    job_keys: std::collections::HashSet<u64>,
+    /// Keys dropped for that limit with the clock's time then, and the same in that order (at
+    /// most [`UNUSED_KEPT`]).
+    unused_dropped: HashMap<u64, u64>,
+    unused_order: std::collections::VecDeque<(u64, u64)>,
+    /// Keys of a job's shared pictures that were too large to keep ([`LayerCache::settled`]).
+    too_large: std::collections::HashSet<u64>,
     /// Miss count through which recent refills suggest a scan larger than RAM.
     scan_until: u64,
 }
 
 /// Keys of buffers dropped for [`LayerCache::limit_unused`] remembered: a loop of more buffers
 /// than this is drawn again each time round.
-const UNUSED_KEPT: usize = 1 << 14;
+const UNUSED_KEPT: usize = 1 << 16;
 
 /// Keys of evicted buffers remembered to tell a refill (#3271).
 const EVICTED_KEPT: usize = 256;
@@ -184,10 +186,14 @@ impl Inner {
         while self.unused_limit.is_some_and(|limit| self.unused > limit) {
             let Some(k) = self.order.values().copied().find(|k| self.map.get(k).is_some_and(|e| !e.reused)) else { break };
             self.take(k);
-            if self.unused_dropped.len() >= UNUSED_KEPT {
-                self.unused_dropped.pop_front();
+            if self.unused_order.len() >= UNUSED_KEPT
+                && let Some((old, at)) = self.unused_order.pop_front()
+                && self.unused_dropped.get(&old) == Some(&at)
+            {
+                self.unused_dropped.remove(&old);
             }
-            self.unused_dropped.push_back(k);
+            self.unused_dropped.insert(k, self.clock);
+            self.unused_order.push_back((k, self.clock));
         }
     }
 
@@ -236,7 +242,8 @@ impl LayerCache {
                 unused: 0,
                 unused_limit: None,
                 unused_dropped: Default::default(),
-                job_keys: Default::default(),
+                unused_order: Default::default(),
+                too_large: Default::default(),
                 scan_until: 0,
             }),
             disk: Mutex::new(None),
@@ -265,19 +272,15 @@ impl LayerCache {
         pixels.saturating_mul(std::mem::size_of::<effectcraft_raster::Px>()) <= self.budget() / 4
     }
 
-    pub(crate) fn note_job_key(&self, key: u64) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.job_keys.insert(key);
-        }
-    }
-
-    /// Drop the pictures only the job that just ended could use (a Render Queue run keeps its
-    /// cache for the next output).
+    /// Drop the pictures only the job that just ended could use, and all made of them (a Render
+    /// Queue run keeps its cache for the next output).
     pub fn forget_job(&self) {
         if let Ok(mut g) = self.inner.lock() {
-            for key in std::mem::take(&mut g.job_keys) {
+            let keys: Vec<u64> = g.map.iter().filter(|(_, e)| e.files.is_unkeyed()).map(|(k, _)| *k).collect();
+            for key in keys {
                 g.take(key);
             }
+            g.too_large.clear();
         }
     }
 
@@ -347,8 +350,7 @@ impl LayerCache {
             None => {
                 let mut g = self.inner.lock().ok()?;
                 g.misses += 1;
-                if let Some(at) = g.unused_dropped.iter().position(|k| *k == key) {
-                    g.unused_dropped.remove(at);
+                if g.unused_dropped.remove(&key).is_some() {
                     g.unused_limit = g.unused_limit.map(|limit| limit.saturating_mul(2));
                 }
                 // (made again shortly after it was let go of: a refill)
@@ -432,6 +434,12 @@ impl LayerCache {
         self.kept(key, false).is_some()
     }
 
+    /// Is there nothing to gain from making `key`'s buffer ahead: it is held, or it was made and
+    /// is too large to be?
+    pub(crate) fn settled(&self, key: u64) -> bool {
+        self.holds(key) || self.inner.lock().is_ok_and(|g| g.too_large.contains(&key))
+    }
+
     fn kept(&self, key: u64, hit: bool) -> Option<(Arc<Buf>, Arc<ReadFiles>)> {
         let found = {
             let mut g = self.inner.lock().ok()?;
@@ -483,6 +491,9 @@ impl LayerCache {
         );
         let Ok(mut g) = self.inner.lock() else { return (buf, files) };
         if bytes > g.budget / 4 {
+            if files.is_unkeyed() {
+                g.too_large.insert(key);
+            }
             return (buf, files);
         }
         g.clock += 1;

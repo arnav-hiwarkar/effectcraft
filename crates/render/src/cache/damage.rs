@@ -50,12 +50,14 @@ const POINTWISE: &[&str] = &[
     "ec.color.vibrance",
 ];
 
-/// Does the adjustment layer change each pixel by that pixel alone?
+/// Does the adjustment layer change each pixel by that pixel alone? (Not with expressions: each
+/// part of the picture would run them again, and they may keep state.)
 pub fn pointwise(layer: &Layer) -> bool {
     layer.blend_mode == effectcraft_color::BlendMode::Normal
         && layer.effects().is_none_or(|fx| {
             !layer.switches.effects
-                || fx.groups().all(|g| !g.enabled || matches!(&g.kind, GroupKind::Effect { effect } if POINTWISE.contains(&effect.as_str())))
+                || !fx.any_prop(&mut |p| p.has_expression())
+                    && fx.groups().all(|g| !g.enabled || matches!(&g.kind, GroupKind::Effect { effect } if POINTWISE.contains(&effect.as_str())))
         })
 }
 
@@ -76,6 +78,10 @@ impl<'a> Renderer<'a> {
     }
 
     fn find_damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects) -> Option<Damage> {
+        // (the frame before may lack a picture that can be read by now)
+        if self.partial.is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed)) {
+            return None;
+        }
         let now = self.ctx(comp, self.project.comp(comp)?, t);
         let then = now.at(before);
         let (w, h) = crate::frame_size(now.comp.width, now.comp.height, self.opts.scale);
@@ -89,7 +95,7 @@ impl<'a> Renderer<'a> {
         if !now.comp.layers.iter().all(|l| ids.insert(l.id)) {
             return None;
         }
-        let (mut walk_now, mut walk_then) = (Walk::new(self), Walk::new(self));
+        let (mut walk_now, mut walk_then) = (Walk::between_frames(self), Walk::between_frames(self));
         let mut all: Option<PxRect> = None;
         let mut add = |r: PxRect| -> Option<()> {
             if area(r) > 0 {
@@ -148,7 +154,25 @@ impl<'a> Renderer<'a> {
         };
         let (w, h) = crate::frame_size(now.comp.width, now.comp.height, self.opts.scale);
         let on = |v: u32, by: i64, most: u32| (i64::from(v) + by).clamp(0, i64::from(most)) as u32;
-        Some(PxRect { x0: on(r.x0, b.at.0, w), y0: on(r.y0, b.at.1, h), x1: on(r.x1, b.at.0, w), y1: on(r.y1, b.at.1, h) })
+        let seen = PxRect { x0: on(r.x0, b.at.0, w), y0: on(r.y0, b.at.1, h), x1: on(r.x1, b.at.0, w), y1: on(r.y1, b.at.1, h) };
+        (area(r) == 0 || area(seen) > 0 || !self.must_read(b.item)).then_some(seen)
+    }
+
+    /// Is there footage in the comp that fails the export when it can't be read? Then the comp is
+    /// drawn (with the whole frame) even when what changed in it is out of sight.
+    fn must_read(&self, comp: effectcraft_project::ItemId) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut todo = vec![comp];
+        while let Some(comp) = todo.pop().filter(|_| self.vector_failure.is_some()) {
+            for l in self.project.comp(comp).iter().flat_map(|c| &c.layers) {
+                match l.source {
+                    LayerSource::Footage { .. } => return true,
+                    LayerSource::Comp { item } if seen.insert(item) => todo.push(item),
+                    _ => {}
+                }
+            }
+        }
+        false
     }
 
     /// Is what `layer` draws bounded by its rectangle, and all it depends on in its key?
@@ -190,7 +214,11 @@ impl<'a> Renderer<'a> {
                 let (_, _, _, scale) = self.precomp_source(ctx, layer)?;
                 let (width, height) = crate::frame_size(nc.width, nc.height, scale);
                 let buf = Buf { img: Image { width, height, data: vec![] }, offset: [0.0; 2], scale };
-                crate::layers::land_rect(&self.placement(ctx, layer, &buf), &buf, w, h)
+                let r = crate::layers::land_rect(&self.placement(ctx, layer, &buf), &buf, w, h);
+                if area(r) == 0 && self.must_read(item) {
+                    return None;
+                }
+                r
             }
             // (not kept, it would be drawn for this alone)
             LayerSource::Comp { .. } if self.nested_content_key(ctx, layer).is_none() => return None,

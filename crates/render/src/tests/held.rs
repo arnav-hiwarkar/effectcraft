@@ -5,6 +5,7 @@ use effectcraft_project::{AutoOrient, Comp, ItemId, Layer, LayerSource, Project,
 use effectcraft_time::{FrameRate, Tick};
 
 use super::{add_effect_200, setup, solid};
+use crate::cache::{Damage, DrawnRects};
 use crate::{NoFootage, RenderOpts, Renderer};
 
 const FRAMES: i64 = 30;
@@ -105,7 +106,6 @@ fn effects_that_read_the_clock_do_not_hold() {
 /// The part [`Renderer::damage`] finds, drawn alone, over the frame before is the frame drawn whole.
 #[test]
 fn frames_patched_from_the_frame_before_match_frames_drawn_whole() {
-    use crate::cache::{Damage, DrawnRects};
     use effectcraft_color::BlendMode;
     use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
     let busy = |p: &mut Project, comp: &mut Comp, l: &mut Layer| {
@@ -233,6 +233,31 @@ fn frames_patched_from_the_frame_before_match_frames_drawn_whole() {
             assert!(parts > 0 || what == "turned", "{what} {depth:?} linear {linear}: every frame was drawn whole");
         }
     }
+}
+
+/// A frame drawn without a picture that may be there by now, or through a file that may have been
+/// edited since, is not what the next one is patched from.
+#[test]
+fn frames_that_may_be_out_of_date_are_not_patched() {
+    let dir = tempfile::tempdir().unwrap();
+    let lut = dir.path().join("look.cube");
+    std::fs::write(&lut, "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n").unwrap();
+    let missing = std::sync::atomic::AtomicBool::new(false);
+    let damage = |graded: bool| {
+        let (p, cid) = scene(|p, comp, _| {
+            let mut still = solid(p, comp, [1.0; 3], 40, 90);
+            if graded {
+                add_effect_200(p, &mut still, "ec.utility.applylut", &[("lut", Value::Str(lut.to_string_lossy().into_owned()))]);
+            }
+            comp.layers.push(still);
+        });
+        let r = Renderer { partial: Some(&missing), ..Renderer::new(&p, &NoFootage, RenderOpts::default()) };
+        r.damage(cid, FrameRate::FPS_30.tick_of(1), FrameRate::FPS_30.tick_of(2), &DrawnRects::default())
+    };
+    assert!(matches!(damage(false), Damage::Rect(_)));
+    assert_eq!(damage(true), Damage::Whole);
+    missing.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(damage(false), Damage::Whole);
 }
 
 /// Precomps that hold still for a time, come twice, are blurred, tinted or echoed: frames of one
