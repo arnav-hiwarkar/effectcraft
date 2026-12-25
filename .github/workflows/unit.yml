@@ -12,8 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: nested, ref: 10wh/nested, args: '-p effectcraft-raster -p effectcraft-render -p effectcraft-export' }
-          - { name: lut, ref: 10wh/inverse-lut, args: '-p effectcraft-effects' }
+          - { name: once, ref: 10wh/cache-once, args: '-p effectcraft-render -p effectcraft-export -p effectcraft-engine' }
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env: { CARGO_PROFILE_DEV_DEBUG: '0' }
