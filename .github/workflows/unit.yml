@@ -12,8 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: clock, ref: 10wh/clock-effects, args: '-p effectcraft-render -p effectcraft-effects' }
-          - { name: clock-red, ref: 10wh/clock-effects-red, args: '-p effectcraft-render --lib cached_layers_follow' }
+          - { name: nested, ref: 10wh/nested, args: '-p effectcraft-raster -p effectcraft-render -p effectcraft-export' }
+          - { name: lut, ref: 10wh/inverse-lut, args: '-p effectcraft-effects' }
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env: { CARGO_PROFILE_DEV_DEBUG: '0' }
