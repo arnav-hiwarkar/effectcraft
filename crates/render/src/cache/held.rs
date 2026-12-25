@@ -14,7 +14,7 @@ use effectcraft_keyframe::Value;
 use effectcraft_project::{AutoOrient, FootageKind, FrameBlend, GroupKind, ItemId, ItemKind, Layer, LayerSource, Node, PropGroup};
 use effectcraft_time::Tick;
 
-use super::{KeyHasher, hash_values, mask_motion_blur, per_character_expressions, time_dependent};
+use super::{KeyHasher, hash_values, mask_motion_blur, per_character_expressions, reads_comp_scene, time_dependent};
 use crate::Renderer;
 use crate::eval::EvalCtx;
 
@@ -33,25 +33,50 @@ impl Renderer<'_> {
     pub fn held_key(&self, comp: ItemId, t: Tick) -> Option<u64> {
         let ctx = self.ctx(comp, self.project.comp(comp)?, t);
         let mut h = KeyHasher(0xcbf2_9ce4_8422_2325);
-        Walk { r: self, visits: MAX_VISITS }.comp(&mut h, &ctx, self.comp_motion_blur(&ctx), 0)?;
-        // An accelerator draws a layer that was the same one frame earlier from the layer cache
-        // (`layer_is_static`), so the first frame of a hold is drawn another way than the rest.
-        if self.accel.is_some() {
-            let mut before = KeyHasher(0xcbf2_9ce4_8422_2325);
-            let ctx = ctx.at(t - ctx.comp.frame_rate.frame_duration());
-            Walk { r: self, visits: MAX_VISITS }.comp(&mut before, &ctx, self.comp_motion_blur(&ctx), 0)?;
-            (std::hash::Hasher::finish(&before) == std::hash::Hasher::finish(&h)).hash(&mut h);
-        }
+        Walk::new(self).comp(&mut h, &ctx, self.comp_motion_blur(&ctx), 0)?;
         Some(std::hash::Hasher::finish(&h))
     }
 }
 
-struct Walk<'r, 'a> {
+pub(super) struct Walk<'r, 'a> {
     r: &'r Renderer<'a>,
     visits: usize,
 }
 
-impl<'a> Walk<'_, 'a> {
+impl<'r, 'a> Walk<'r, 'a> {
+    pub fn new(r: &'r Renderer<'a>) -> Self {
+        Walk { r, visits: MAX_VISITS }
+    }
+
+    /// What `layer` shows at the context time, with the layers its picture depends on (its
+    /// parents, its matte, the layers its effects read and theirs). `None` when one of those shows
+    /// more than its own values: a 3D one is seen through the camera, a blurred one at the
+    /// shutter's times.
+    pub fn alone(&mut self, ctx: &EvalCtx<'a>, layer: &'a Layer, blurred: bool) -> Option<u64> {
+        let mut h = KeyHasher(0xcbf2_9ce4_8422_2325);
+        let mut todo = vec![layer.id.0];
+        let mut next = 0;
+        while let Some(&id) = todo.get(next) {
+            next += 1;
+            id.hash(&mut h);
+            let Some(l) = ctx.comp.layer(effectcraft_project::LayerId(id)) else { continue };
+            let seen = l.id != layer.id && !matches!(l.source, LayerSource::Null);
+            if seen && (l.is_3d() || reads_comp_scene(l) || (blurred && (l.switches.motion_blur || mask_motion_blur(l, true)))) {
+                return None;
+            }
+            self.visits = self.visits.checked_sub(1)?;
+            self.layer(&mut h, ctx, l, blurred, 0, true)?;
+            let mut named: Vec<u64> = l.referenced_layers().iter().map(|id| id.0).collect();
+            layer_refs(ctx, l, &l.props, &mut named);
+            for id in named {
+                if !todo.contains(&id) {
+                    todo.push(id);
+                }
+            }
+        }
+        Some(std::hash::Hasher::finish(&h))
+    }
+
     /// The comp at the context time. `blurred`: Enable Motion Blur is on here or in a comp around
     /// it. A comp with motion-blurred layers also shows the times around this one: unless nothing
     /// can move there, its picture is this time's alone.
@@ -126,6 +151,11 @@ impl<'a> Walk<'_, 'a> {
             return Some(());
         }
         hash_values(h, ctx, layer, &layer.props);
+        // An accelerator draws a layer that was the same one frame earlier from the layer cache,
+        // another way than one that was not.
+        if self.r.accel.is_some() {
+            self.r.layer_is_static(ctx, layer).hash(h);
+        }
         // Another plug-in's effect may read the time without saying so.
         let foreign =
             layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled && matches!(&g.kind, GroupKind::Effect { effect } if !effect.starts_with("ec."))));
@@ -172,6 +202,10 @@ impl<'a> Walk<'_, 'a> {
                     t.0.hash(h);
                     ctx.time.0.hash(h);
                     return Some(());
+                }
+                // Collapsed, its layers are blurred by the outermost comp's shutter.
+                if layer.switches.collapse && (blurred || comp.enable_motion_blur) {
+                    ctx.time.0.hash(h);
                 }
                 self.comp(h, &self.r.ctx(*item, comp, t), blurred || comp.enable_motion_blur, depth + 1)?;
             }

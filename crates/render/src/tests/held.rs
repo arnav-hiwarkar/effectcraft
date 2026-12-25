@@ -101,3 +101,72 @@ fn effects_that_read_the_clock_do_not_hold() {
         assert_ne!(at(10), at(11), "{id}");
     }
 }
+
+/// The part [`Renderer::damage`] finds, drawn alone, over the frame before is the frame drawn whole.
+#[test]
+fn frames_patched_from_the_frame_before_match_frames_drawn_whole() {
+    use crate::cache::{Damage, DrawnRects};
+    use effectcraft_color::BlendMode;
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+    let busy = |p: &mut Project, comp: &mut Comp, l: &mut Layer| {
+        l.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(20.0);
+        let mut child = solid(p, comp, [0.9, 0.5, 0.1], 20, 20);
+        child.parent = Some(l.id);
+        let mut screen = solid(p, comp, [0.3, 0.3, 0.7], 90, 60);
+        screen.blend_mode = BlendMode::Screen;
+        screen.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(7.0);
+        let mut matted = solid(p, comp, [0.1, 0.9, 0.2], 200, 30);
+        matted.track_matte = Some(TrackMatte { layer: l.id, kind: MatteKind::Alpha });
+        let mut late = solid(p, comp, [0.6, 0.1, 0.5], 60, 60);
+        late.blend_mode = BlendMode::Dissolve;
+        late.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(60.0);
+        late.in_point = FrameRate::FPS_30.tick_of(12);
+        late.out_point = FrameRate::FPS_30.tick_of(18);
+        let mut grade = solid(p, comp, [1.0; 3], 200, 100);
+        grade.switches.adjustment = true;
+        add_effect_200(p, &mut grade, "ec.color.brightnesscontrast", &[("brightness", Value::Scalar(20.0))]);
+        let still = solid(p, comp, [0.4, 0.4, 0.4], 200, 100);
+        comp.layers.extend([child, grade, matted, late, screen, still]);
+    };
+    let blur = |p: &mut Project, comp: &mut Comp, l: &mut Layer| {
+        busy(p, comp, l);
+        comp.enable_motion_blur = true;
+        l.switches.motion_blur = true;
+        // (a matte that is blurred is not followed)
+        comp.layers.iter_mut().for_each(|l| l.track_matte = None);
+    };
+    let shadow = |p: &mut Project, comp: &mut Comp, l: &mut Layer| {
+        busy(p, comp, l);
+        add_effect_200(p, l, "ec.perspective.dropshadow", &[("softness", Value::Scalar(9.0))]);
+    };
+    type Edit<'e> = &'e dyn Fn(&mut Project, &mut Comp, &mut Layer);
+    for (what, edit) in [("plain", &busy as Edit), ("blurred", &blur), ("shadow", &shadow)] {
+        for (depth, linear) in [(BitDepth::Bpc8, false), (BitDepth::Bpc32, false), (BitDepth::Bpc32, true)] {
+            let (mut p, cid) = scene(|p, c, l| edit(p, c, l));
+            p.settings.bit_depth = depth;
+            p.settings.blend_linear = linear;
+            let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            let rects = DrawnRects::default();
+            let at = |k| FrameRate::FPS_30.tick_of(k);
+            let mut last = r.comp_frame(cid, at(0));
+            let mut parts = 0;
+            for k in 1..FRAMES {
+                let whole = r.comp_frame(cid, at(k));
+                match r.damage(cid, at(k - 1), at(k), &rects) {
+                    Damage::Whole => last = whole.clone(),
+                    Damage::Nothing => {}
+                    Damage::Rect(c) => {
+                        parts += 1;
+                        let part = r.comp_region(cid, at(k), c);
+                        for (y, row) in part.data.chunks(part.width as usize).enumerate() {
+                            let i = (c.y0 as usize + y) * last.width as usize + c.x0 as usize;
+                            last.data[i..i + row.len()].copy_from_slice(row);
+                        }
+                    }
+                }
+                assert!(last == whole, "{what} {depth:?} linear {linear}: frame {k}");
+            }
+            assert!(parts > 0, "{what} {depth:?} linear {linear}: every frame was drawn whole");
+        }
+    }
+}

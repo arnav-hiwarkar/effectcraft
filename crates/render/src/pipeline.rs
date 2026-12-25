@@ -272,6 +272,7 @@ impl<'a> Renderer<'a> {
             vector_failure: None,
             profile: None,
             accel: None,
+            clip: None,
             depth: 0,
             pipe: color::Pipe::of(&project.settings),
             outer: None,
@@ -914,6 +915,9 @@ impl<'a> Renderer<'a> {
         let ctx = self.ctx(comp_id, comp, t);
         let checks = CycleChecks::default();
         Renderer { cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
+        if let Some(c) = self.drawn_clip() {
+            canvas = canvas.crop(i64::from(c.x0), i64::from(c.y0), c.x1 - c.x0, c.y1 - c.y0);
+        }
         // The canvas is already quantised after every layer; only re-encoding changes it.
         if let Some(c) = self.pipe.from_blend() {
             self.pipe.convert_and_quantize(&mut canvas, &c);
@@ -963,7 +967,7 @@ impl<'a> Renderer<'a> {
                 i += 1;
                 // 8/16 bpc: the comp is an integer buffer after every layer (only the pixels the
                 // layer touched need re-quantising).
-                self.pipe.quantize_region(canvas, changed);
+                self.pipe.quantize_region(canvas, changed, self.drawn_clip());
                 blank = false;
             }
         }

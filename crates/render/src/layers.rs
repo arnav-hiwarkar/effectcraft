@@ -608,7 +608,7 @@ impl<'a> Renderer<'a> {
     fn place_changed(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, target: &mut Image, blend: PlacementBlend) -> Option<[u32; 4]> {
         let PlacementBlend { mode, opacity, quantize } = blend;
         let pl = self.placement(ctx, layer, buf);
-        let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: None };
+        let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: self.drawn_clip().map(|c| c.to_rect()) };
         if let [m] = pl.matrices.as_slice() {
             return composite_warp_changed(target, &buf.img, m, &opts, quantize);
         }
@@ -697,6 +697,7 @@ impl<'a> Renderer<'a> {
         let pl = self.styled_placement(ctx, layer, st);
         let (w, h) = (canvas.width, canvas.height);
         let rect = styled_rect(layer, st, &pl, bl.knockout > 0, w, h);
+        let rect = self.drawn_clip().map_or(rect, |c| rect.intersect(c));
         // Scratch for the knockout shape and the body/ring shares, reused across sub-samples
         // and only cleared inside `rect` (the only pixels they are drawn on).
         let beside = st.passes.iter().any(|(_, b)| b.coverage == styles::PassCoverage::BodyGap);
@@ -844,6 +845,29 @@ impl<'a> Renderer<'a> {
         let mut matte = Image::new(canvas.width, canvas.height);
         self.place(ctx, layer, &foot, &mut matte, BlendMode::Normal, 1.0);
         self.apply_track_matte(ctx, layer, &mut matte, None, None);
+        if let Some(c) = self.drawn_clip() {
+            // Only effects that make each pixel of that pixel alone come here (`Renderer::damage`).
+            let (x, y, w, h) = (i64::from(c.x0), i64::from(c.y0), c.x1 - c.x0, c.y1 - c.y0);
+            let mut below = Buf { img: canvas.crop(x, y, w, h), offset: [-(x as f64), -(y as f64)], scale: self.opts.scale };
+            if let Some(c) = self.pipe.from_blend() {
+                color::convert(&mut below.img, &c);
+            }
+            let mut adjusted = self.apply_effects(ctx, layer, below, true).img;
+            if let Some(c) = self.pipe.to_blend() {
+                color::convert(&mut adjusted, &c);
+            }
+            let stride = canvas.width as usize;
+            for (j, row) in adjusted.data.chunks(w as usize).enumerate() {
+                let at = (c.y0 as usize + j) * stride + c.x0 as usize;
+                for ((p, a), m) in canvas.data[at..at + row.len()].iter_mut().zip(row).zip(&matte.data[at..at + row.len()]) {
+                    let k = m[3] * opacity;
+                    for i in 0..4 {
+                        p[i] += (a[i] - p[i]) * k;
+                    }
+                }
+            }
+            return;
+        }
         let o = self.roi_offset().map(|(x, y, _, _)| [-x, -y]).unwrap_or([0.0; 2]);
         let mut below = Buf { img: canvas.clone(), offset: o, scale: self.opts.scale };
         // Effects run in the working space, not the linear blending space.
@@ -1027,7 +1051,7 @@ fn knock_out(img: &mut Image, content: &Buf, at: &Placement, sample: usize, k: &
 /// The canvas pixels a styled layer's stack can change at any sub-sample: the union of where its
 /// buffers land (the content too, when it knocks out). A stencil mode clears what lies outside
 /// the layer, so then the whole canvas.
-fn styled_rect(layer: &Layer, st: &StyledLayer, pl: &StyledPlacement, knockout: bool, w: u32, h: u32) -> color::PxRect {
+pub(crate) fn styled_rect(layer: &Layer, st: &StyledLayer, pl: &StyledPlacement, knockout: bool, w: u32, h: u32) -> color::PxRect {
     let full = color::PxRect { x0: 0, y0: 0, x1: w, y1: h };
     if layer.blend_mode.is_stencil() || st.passes.iter().any(|(_, b)| b.mode.is_stencil()) {
         return full;
@@ -1043,7 +1067,7 @@ fn styled_rect(layer: &Layer, st: &StyledLayer, pl: &StyledPlacement, knockout: 
 }
 
 /// Canvas pixels (of `w` × `h`) that `buf` may cover at any of `at`'s sub-samples.
-fn land_rect(at: &Placement, buf: &Buf, w: u32, h: u32) -> color::PxRect {
+pub(crate) fn land_rect(at: &Placement, buf: &Buf, w: u32, h: u32) -> color::PxRect {
     let empty = color::PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
     let (bw, bh) = (buf.img.width as f64, buf.img.height as f64);
     let mut r = empty;
@@ -1062,7 +1086,7 @@ fn land_rect(at: &Placement, buf: &Buf, w: u32, h: u32) -> color::PxRect {
 }
 
 /// The bounding rectangle of two rectangles (an empty one adds nothing).
-fn join_rect(a: color::PxRect, b: color::PxRect) -> color::PxRect {
+pub(crate) fn join_rect(a: color::PxRect, b: color::PxRect) -> color::PxRect {
     if a.x0 >= a.x1 || a.y0 >= a.y1 {
         return b;
     }

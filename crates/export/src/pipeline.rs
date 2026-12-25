@@ -2,13 +2,15 @@
 //! guide layers, frame blending, motion blur), field rendering with 3:2 pulldown, colour depth,
 //! the Output Module's crop and resize, alpha handling, storage overflow and the render log.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use effectcraft_project::render_queue::{
     AlphaMode, Channels, CurrentOrOff, EffectsMode, FrameSample, OutputFormat, OutputModule, RenderLog, RenderTiming, ResizeQuality, SwitchOverride, log_path,
 };
 use effectcraft_project::{BitDepth, Comp, Project};
 use effectcraft_raster::Image;
+use effectcraft_render::cache::{Damage, DrawnRects};
+use effectcraft_render::color::PxRect;
 use effectcraft_render::{Backend, LayerCache, RenderOpts, Renderer};
 use effectcraft_time::Tick;
 use web_time::Instant;
@@ -252,13 +254,46 @@ impl Beside {
     }
 }
 
-/// The last picture a frame loop made, with its key ([`Cx::held_key`]): a held pose that goes on
-/// in the next batch needs no new one.
-pub(crate) struct Held<T>(Mutex<Option<(u64, std::sync::Arc<T>)>>);
+/// The last picture a frame loop made, for the frames after it: a held pose needs no new one, and
+/// a frame that differs only in a part is that one with the part drawn anew.
+pub(crate) struct Held<T> {
+    last: Mutex<Option<Last<T>>>,
+    rects: DrawnRects,
+}
+
+struct Last<T> {
+    frame: u64,
+    /// [`Cx::held_key`]
+    key: Option<u64>,
+    picture: Arc<T>,
+}
 
 impl<T> Held<T> {
     pub fn new() -> Held<T> {
-        Held(Mutex::new(None))
+        Held { last: Mutex::new(None), rects: DrawnRects::default() }
+    }
+}
+
+/// A finished frame that can take over a part of another one.
+pub(crate) trait Picture: Send + Sync {
+    /// This `w`-pixel wide frame with `rect` replaced by the RGBA pixels `part`.
+    fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Self;
+}
+
+/// Write the rows of `part` over the `rect` of a frame `w` pixels wide, `bytes` to a pixel.
+pub(crate) fn patch(frame: &mut [u8], part: &[u8], rect: PxRect, w: u32, bytes: usize) {
+    let (stride, row) = (w as usize * bytes, (rect.x1 - rect.x0) as usize * bytes);
+    let rows = frame.chunks_exact_mut(stride.max(1)).skip(rect.y0 as usize);
+    for (to, from) in rows.zip(part.chunks_exact(row.max(1))) {
+        to[rect.x0 as usize * bytes..][..row].copy_from_slice(from);
+    }
+}
+
+impl Picture for Vec<u8> {
+    fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Self {
+        let mut out = self.clone();
+        patch(&mut out, part, rect, w, 4);
+        out
     }
 }
 
@@ -670,19 +705,90 @@ impl<'a> Cx<'a> {
         runs
     }
 
-    /// Output frames `ks` with `render` called for one frame of each run that shows one picture
-    /// ([`Cx::runs`]), and for none of a run that `held` has from the frames before.
-    pub async fn shared<T>(&self, comp: &Comp, ks: Vec<u64>, held: &Held<T>, render: impl AsyncFnOnce(Vec<u64>) -> Vec<T>) -> Vec<std::sync::Arc<T>> {
+    /// The renderer whose frames can be drawn in part ([`Renderer::damage`]) and end up as
+    /// [`Cx::pixels`] makes them: on the CPU compositor, with nothing done to a whole frame after
+    /// it is drawn. (Dither goes by a pixel's place in the frame.)
+    fn part_renderer(&self, comp: &Comp, w: u32, h: u32) -> Option<Renderer<'_>> {
+        let om = self.job.output;
+        let scale = self.job.settings.effective_scale(comp);
+        let on = self.choice()?.renderer;
+        let whole = !self.job.options.strict_footage
+            || self.frame_times.is_some()
+            || self.deferred()
+            || (on == crate::JobRenderer::Gpu && self.job.accel.is_some())
+            || self.project.settings.bit_depth != BitDepth::Bpc8
+            || om.resize.enabled
+            || om.crop.edges(w, h, scale) != (0, 0, 0, 0)
+            || effectcraft_render::frame_size(comp.width, comp.height, scale) != (w, h);
+        (!whole).then(|| self.renderer_on(on))
+    }
+
+    /// Output frames `ks`, `w` × `h`, with `render` called only for those that share little with
+    /// the frame before them. One frame of each run that shows one picture ([`Cx::runs`]) is made,
+    /// and one that differs from the frame before in a part has that part drawn. `held` has the
+    /// frames before `ks`.
+    pub async fn shared<T: Picture>(
+        &self,
+        comp: &Comp,
+        ks: Vec<u64>,
+        held: &Held<T>,
+        (channels, w, h): (Channels, u32, u32),
+        render: impl AsyncFnOnce(Vec<u64>) -> Vec<T>,
+    ) -> Vec<Arc<T>> {
+        let t = Instant::now();
         let runs = self.runs(comp, &ks);
-        let last = held.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        let going_on = last.filter(|(key, _)| runs.first().is_some_and(|(k, _)| *k == Some(*key)));
-        let new = runs.iter().skip(usize::from(going_on.is_some())).filter_map(|(_, run)| run.first().copied()).collect();
-        let made = render(new).await;
-        let pictures = going_on.map(|(_, p)| p).into_iter().chain(made.into_iter().map(std::sync::Arc::new));
+        let before = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().filter(|l| ks.first() == Some(&(l.frame + 1)));
+        // Each run's first frame, with what of it is new since the frame before.
+        let renderer = self.part_renderer(comp, w, h);
+        let time = |k: u64| match self.job.settings.sample(comp, k) {
+            FrameSample::Progressive(t) => Some(t),
+            FrameSample::Fields { .. } => None,
+        };
+        let damage = |i: usize| -> Damage {
+            let (Some((key, run)), Some(r)) = (runs.get(i), &renderer) else { return Damage::Whole };
+            let Some(first) = run.first() else { return Damage::Nothing };
+            if i == 0 && before.is_none() {
+                return Damage::Whole;
+            }
+            if i == 0 && key.is_some() && before.as_ref().is_some_and(|b| b.key == *key) {
+                return Damage::Nothing;
+            }
+            let (Some(then), Some(now)) = (time(first - 1), time(*first)) else { return Damage::Whole };
+            r.damage(self.job.comp, then, now, &held.rects)
+        };
+        let new: Vec<Damage> = if renderer.is_some() {
+            self.render_frames((0..runs.len() as u64).collect(), |i, _| damage(i as usize), |_, d| d)
+        } else {
+            let goes_on = |i: usize| i == 0 && runs[0].0.is_some() && before.as_ref().is_some_and(|b| b.key == runs[0].0);
+            (0..runs.len()).map(|i| if goes_on(i) { Damage::Nothing } else { Damage::Whole }).collect()
+        };
+        let firsts = |want: fn(&Damage) -> bool| -> Vec<u64> {
+            runs.iter().zip(&new).filter(|(_, d)| want(d)).filter_map(|((_, run), _)| run.first().copied()).collect()
+        };
+        let part_of = |k: u64| -> Option<PxRect> {
+            let i = runs.iter().position(|(_, run)| run.first() == Some(&k))?;
+            if let Damage::Rect(rect) = new[i] { Some(rect) } else { None }
+        };
+        let parts: Vec<Option<(PxRect, Vec<u8>)>> = self.render_frames(
+            firsts(|d| matches!(d, Damage::Rect(_))),
+            |k, _| Some((part_of(k)?, renderer.as_ref()?.comp_region(self.job.comp, time(k)?, part_of(k)?))),
+            |_, part| part.map(|(rect, img)| (rect, self.pixels(&img, comp, channels, rect.x1 - rect.x0, rect.y1 - rect.y0))),
+        );
+        self.phases.add(Stage::Render, t);
+        let mut wholes = render(firsts(|d| *d == Damage::Whole)).await.into_iter();
+        let mut parts = parts.into_iter();
+        let mut last = before.map(|b| b.picture);
         let mut out = Vec::with_capacity(ks.len());
-        for ((key, run), picture) in runs.iter().zip(pictures) {
-            out.extend(run.iter().map(|_| picture.clone()));
-            *held.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = key.map(|k| (k, picture));
+        for ((_, run), new) in runs.iter().zip(&new) {
+            last = match (new, last) {
+                (Damage::Nothing, last) => last,
+                (Damage::Rect(_), Some(last)) => parts.next().flatten().map(|(rect, part)| Arc::new(last.patched(&part, rect, w))),
+                _ => wholes.next().map(Arc::new),
+            };
+            out.extend(run.iter().filter_map(|_| last.clone()));
+        }
+        if let (Some(picture), Some(frame), Some((key, _))) = (last, ks.last(), runs.last()) {
+            *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Last { frame: *frame, key: *key, picture });
         }
         out
     }

@@ -96,6 +96,8 @@ pub struct Renderer<'a> {
     pub profile: Option<&'a std::sync::Mutex<Vec<LayerTiming>>>,
     /// GPU backend used when [`RenderOpts::backend`] asks for it.
     pub accel: Option<&'a dyn Accelerator>,
+    /// The part of the frame to draw ([`Renderer::comp_region`]).
+    clip: Option<color::PxRect>,
     /// Current nesting depth (precomp recursion guard).
     depth: usize,
     /// The project's colour pipeline (bit depth, working space, linear blending).

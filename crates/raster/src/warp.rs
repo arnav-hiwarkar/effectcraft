@@ -269,7 +269,10 @@ struct AffineRows {
     sampling: Sampling,
     opacity: f32,
     quantize: Option<f32>,
+    /// Columns the row positions count over, and rows to draw.
     bounds: [usize; 4],
+    /// Columns to draw, within the bounds.
+    cols: std::ops::Range<usize>,
 }
 
 /// Blend visible source samples and return the rectangle of changed pixels.
@@ -281,7 +284,7 @@ fn affine_rows(
     rows: AffineRows,
     blend: impl Fn(Px, Px, u32, u32) -> Px + Sync,
 ) -> [usize; 4] {
-    let AffineRows { sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1] } = rows;
+    let AffineRows { sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1], cols } = rows;
     let levels = quantize.map(|l| (l, 1.0 / l));
     let w = dst.width as usize;
     let m = inv.0;
@@ -306,7 +309,7 @@ fn affine_rows(
             let n = x1 - x0;
             let (ax, bx) = span(p0.x, step.x, -1.0, iw + 1.0, n);
             let (ay, by) = span(p0.y, step.y, -1.0, ih + 1.0, n);
-            let (lo, hi) = (ax.max(ay), bx.min(by));
+            let (lo, hi) = (ax.max(ay).max(cols.start - x0), bx.min(by).min(cols.end - x0));
             if lo >= hi {
                 return empty;
             }
@@ -413,16 +416,17 @@ fn composite_warp_impl(
     let Some(mut inv) = m.inverse() else { return miss(dst, opts.mode, opts.clip) };
     let bounds = m.map_rect(&Rect::from_size(src.width as f64, src.height as f64)).inflate(1.0).round_out();
     let full = Rect::from_size(dst.width as f64, dst.height as f64);
-    let mut area = bounds.intersect(&full);
-    if let Some(c) = opts.clip {
-        area = area.intersect(&c);
-    }
-    if area.is_empty() {
+    let area = bounds.intersect(&full);
+    let clipped = opts.clip.map_or(area, |c| area.intersect(&c));
+    if clipped.is_empty() {
         return miss(dst, opts.mode, opts.clip);
     }
     let (img, tiles) = source.level(m, &mut inv);
     let (x0, x1) = (area.x0.max(0.0) as usize, area.x1.min(dst.width as f64) as usize);
-    let (y0, y1) = (area.y0.max(0.0) as usize, area.y1.min(dst.height as f64) as usize);
+    let (y0, y1) = (clipped.y0.max(0.0) as usize, clipped.y1.min(dst.height as f64) as usize);
+    // Columns to draw. Positions still count from the first column of the unclipped area, so a
+    // pixel samples the same point whatever the clip.
+    let cols = clipped.x0.max(0.0) as usize..clipped.x1.min(dst.width as f64) as usize;
     let w = dst.width as usize;
     let affine = inv.is_affine();
     let mode = opts.mode;
@@ -431,29 +435,48 @@ fn composite_warp_impl(
     if let Some(k) = accumulate
         && affine
     {
-        let r =
-            affine_rows(dst, img, tiles, &inv, AffineRows { sampling: opts.sampling, opacity: 1.0, quantize: None, bounds: [x0, x1, y0, y1] }, |d, s, _, _| {
-                [d[0] + s[0] * k, d[1] + s[1] * k, d[2] + s[2] * k, d[3] + s[3] * k]
-            });
+        let r = affine_rows(
+            dst,
+            img,
+            tiles,
+            &inv,
+            AffineRows { sampling: opts.sampling, opacity: 1.0, quantize: None, bounds: [x0, x1, y0, y1], cols: cols.clone() },
+            |d, s, _, _| [d[0] + s[0] * k, d[1] + s[1] * k, d[2] + s[2] * k, d[3] + s[3] * k],
+        );
         return changed(r);
     }
     if allow_fast && affine && !mode.is_stencil() {
         let r = match mode {
-            BlendMode::Normal => {
-                affine_rows(dst, img, tiles, &inv, AffineRows { sampling: opts.sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1] }, |d, s, _, _| {
+            BlendMode::Normal => affine_rows(
+                dst,
+                img,
+                tiles,
+                &inv,
+                AffineRows { sampling: opts.sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1], cols: cols.clone() },
+                |d, s, _, _| {
                     let k = 1.0 - s[3];
                     [s[0] + d[0] * k, s[1] + d[1] * k, s[2] + d[2] * k, s[3] + d[3] * k]
-                })
-            }
+                },
+            ),
             BlendMode::Dissolve | BlendMode::DancingDissolve => {
                 let seed = opts.seed;
-                affine_rows(dst, img, tiles, &inv, AffineRows { sampling: opts.sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1] }, |d, s, x, y| {
-                    blend_pixel(mode, d, s, hash_noise(x, y, seed))
-                })
+                affine_rows(
+                    dst,
+                    img,
+                    tiles,
+                    &inv,
+                    AffineRows { sampling: opts.sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1], cols: cols.clone() },
+                    |d, s, x, y| blend_pixel(mode, d, s, hash_noise(x, y, seed)),
+                )
             }
-            _ => affine_rows(dst, img, tiles, &inv, AffineRows { sampling: opts.sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1] }, |d, s, _, _| {
-                blend_pixel(mode, d, s, 0.5)
-            }),
+            _ => affine_rows(
+                dst,
+                img,
+                tiles,
+                &inv,
+                AffineRows { sampling: opts.sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1], cols: cols.clone() },
+                |d, s, _, _| blend_pixel(mode, d, s, 0.5),
+            ),
         };
         return changed(r);
     }
@@ -469,6 +492,9 @@ fn composite_warp_impl(
             } else {
                 inv.apply(vec2(x as f64 + 0.5, fy))
             };
+            if !cols.contains(&x) {
+                continue;
+            }
             if p.x < -1.0 || p.y < -1.0 || p.x > img.width as f64 + 1.0 || p.y > img.height as f64 + 1.0 {
                 if mode.is_stencil() {
                     row[x] = blend_pixel(mode, row[x], [0.0; 4], 0.5);

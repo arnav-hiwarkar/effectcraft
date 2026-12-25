@@ -236,7 +236,7 @@ impl Pipe {
 
     /// Clamp and quantise to the bit depth (no-op in 32 bpc).
     pub fn quantize(&self, img: &mut Image) {
-        self.quantize_region(img, Region::Full);
+        self.quantize_region(img, Region::Full, None);
     }
 
     /// Re-encode a composited canvas and quantise it at the project depth. In 8 bpc
@@ -291,8 +291,8 @@ impl Pipe {
     }
 
     /// Clamp and quantise the pixels of `region` (no-op in 32 bpc). Pixels outside it must
-    /// already be quantised (checked in debug builds).
-    pub fn quantize_region(&self, img: &mut Image, region: Region) {
+    /// already be quantised (checked in debug builds). `clip`: only these pixels are used.
+    pub fn quantize_region(&self, img: &mut Image, region: Region, clip: Option<PxRect>) {
         let Some(l) = self.levels else { return };
         let r = match region {
             Region::Empty => None,
@@ -300,7 +300,10 @@ impl Pipe {
             Region::Rect(r) => Some(r.clamp_to(img.width, img.height)),
         };
         if let Some(r) = r {
-            quantize_rect(img, r, l);
+            quantize_rect(img, clip.map_or(r, |c| c.intersect(r)), l);
+        }
+        if clip.is_some() {
+            return;
         }
         #[cfg(debug_assertions)]
         if img.data.len() <= 1 << 20 {
@@ -350,6 +353,13 @@ impl PxRect {
         }
         let c = |v: f64| v.clamp(0.0, u32::MAX as f64) as u32;
         Some(PxRect { x0: c((x0 - margin).floor()), y0: c((y0 - margin).floor()), x1: c((x1 + margin).ceil()), y1: c((y1 + margin).ceil()) })
+    }
+    pub(crate) fn to_rect(self) -> effectcraft_geom::Rect {
+        effectcraft_geom::Rect::new(f64::from(self.x0), f64::from(self.y0), f64::from(self.x1), f64::from(self.y1))
+    }
+    pub(crate) fn intersect(self, o: PxRect) -> PxRect {
+        let (x1, y1) = (self.x1.min(o.x1), self.y1.min(o.y1));
+        PxRect { x0: self.x0.max(o.x0).min(x1), y0: self.y0.max(o.y0).min(y1), x1, y1 }
     }
     fn clamp_to(self, w: u32, h: u32) -> PxRect {
         let (x1, y1) = (self.x1.min(w), self.y1.min(h));

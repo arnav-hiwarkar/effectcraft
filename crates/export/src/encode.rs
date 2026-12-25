@@ -9,6 +9,7 @@ use std::sync::Arc;
 use craft_media::isobmff::{Brand, CodecConfig, ColorInfo, FieldInfo, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use effectcraft_project::render_queue::{AudioFormat, Channels, FieldRender, OutputFormat, ProResProfile, ResizeQuality};
 use effectcraft_project::{Comp, ProjectSettings};
+use effectcraft_render::color::PxRect;
 use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
 use web_time::Instant;
@@ -91,6 +92,27 @@ impl Pixels {
     }
 }
 
+impl crate::pipeline::Picture for Pixels {
+    fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Self {
+        match self {
+            Pixels::Rgba(rgba) => Pixels::Rgba(rgba.patched(part, rect, w)),
+            Pixels::Yuv420(frame) => {
+                // (the rectangle covers whole chroma cells)
+                let (pw, ph) = ((rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
+                let new = Yuv420::from_rgba(part, pw, ph);
+                let (ny, nu, nv) = new.slices(pw, ph);
+                let half = PxRect { x0: rect.x0 / 2, y0: rect.y0 / 2, x1: rect.x1.div_ceil(2), y1: rect.y1.div_ceil(2) };
+                let (y, u, v) = frame.slices(w as usize, frame.height(w as usize));
+                let (mut y, mut u, mut v) = (y.to_vec(), u.to_vec(), v.to_vec());
+                crate::pipeline::patch(&mut y, ny, rect, w, 1);
+                crate::pipeline::patch(&mut u, nu, half, w.div_ceil(2), 1);
+                crate::pipeline::patch(&mut v, nv, half, w.div_ceil(2), 1);
+                Pixels::Yuv420(Yuv420::Planes { y, u, v })
+            }
+        }
+    }
+}
+
 /// BT.709 limited-range 8-bit 4:2:0 planes ([`rgba_to_yuv420`], or Y then U and V from the
 /// accelerator).
 pub(crate) enum Yuv420 {
@@ -103,6 +125,14 @@ impl Yuv420 {
         let (mut y, mut u, mut v) = (vec![], vec![], vec![]);
         rgba_to_yuv420(rgba, w, h, &mut y, &mut u, &mut v);
         Yuv420::Planes { y, u, v }
+    }
+    /// Rows of a frame `w` pixels wide.
+    fn height(&self, w: usize) -> usize {
+        match self {
+            Yuv420::Planes { y, .. } => y.len() / w.max(1),
+            // (coded 4:2:0 frames have even sides)
+            Yuv420::Packed(p) => p.len() * 2 / 3 / w.max(1),
+        }
     }
     fn slices(&self, w: usize, h: usize) -> (&[u8], &[u8], &[u8]) {
         match self {
@@ -569,7 +599,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let gpu_yuv = yuv && channels == Channels::Rgb && !job.deferred();
     let held = crate::pipeline::Held::new();
     let batch_frames = async |ks: Vec<u64>| -> Vec<Arc<Pixels>> {
-        job.shared(comp, ks, &held, async |ks| {
+        job.shared(comp, ks, &held, (channels, w, h), async |ks| {
             if gpu_yuv { job.h264_frames(comp, ks, w, h, |p| Pixels::Yuv420(Yuv420::Packed(p)), render) } else { job.frames(comp, ks, render).await }
         })
         .await
