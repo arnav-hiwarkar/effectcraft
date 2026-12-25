@@ -1395,6 +1395,16 @@ pub const TIME_DEPENDENT: &[&str] = &[
     "ec.matte.refinehard",
     // Card Wipe's position / rotation jitter moves with time.
     "ec.transition.cardwipe",
+    // The pulse travels outwards with time.
+    "ec.distort.ccripplepulse",
+    // Scribble's wiggle changes several times a second.
+    "ec.generate.scribble",
+    // Write-on draws the brush's positions so far.
+    "ec.generate.writeon",
+    // Frame Offset shows another frame of the layer.
+    "ec.key.ccsimplewireremoval",
+    // Match Grain's grain is drawn anew each frame, and its samples may come from other times.
+    "ec.noise.matchgrain",
     // Transform's motion blur and Radio Waves' birth parameters read the parameters at
     // other times.
     "ec.distort.transform",
