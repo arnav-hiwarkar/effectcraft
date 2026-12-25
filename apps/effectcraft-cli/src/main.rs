@@ -80,6 +80,11 @@ macro_rules! note {
 /// Why stdout stopped taking output, once it has.
 static STDOUT_FAILED: std::sync::OnceLock<std::io::ErrorKind> = std::sync::OnceLock::new();
 
+/// Frames are buffers of 8 to 130 MB that live for milliseconds. System allocators hand each one
+/// back at once, so every frame paid for its pages again; this one keeps them for a second.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Write a line to stdout. Once that fails, later output is dropped but the command still
 /// finishes its work (a `run … --save` sequence isn't cut short). A reader that closes stdout
 /// early (`info --json | head`) has read what it wanted; any other failure is reported and makes

@@ -19,6 +19,12 @@ See [`NOTICE`](NOTICE) and [`LICENSE-APACHE`](LICENSE-APACHE).
 [`rustix` 1.1.6](https://crates.io/crates/rustix/1.1.6) by Dan Gohman, Jakub Konka and contributors
 is used under the MIT licence for directory-relative export cleanup. See [`NOTICE`](NOTICE).
 
+## Memory allocator
+
+[`mimalloc`](https://github.com/microsoft/mimalloc) by Microsoft Corporation and Daan Leijen, through the
+[`mimalloc` 0.1.52](https://crates.io/crates/mimalloc/0.1.52) and `libmimalloc-sys` crates by Octavian Oncescu,
+is used under the MIT licence. See [`NOTICE`](NOTICE).
+
 ## JPEG encoder
 
 [`jpeg-encoder` 0.7.1](https://crates.io/crates/jpeg-encoder/0.7.1) by Volker Ströbel is

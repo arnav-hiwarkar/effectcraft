@@ -44,6 +44,11 @@ mod window;
 use effectcraft_ui_egui::EffectcraftApp;
 use serde_json::json;
 
+/// Frames are buffers of 8 to 130 MB that live for milliseconds. System allocators hand each one
+/// back at once, so every frame paid for its pages again; this one keeps them for a second.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 // On Unix, a subprocess briefly inherits every non-CLOFORK descriptor between fork and exec.
 // The app's guard-lock tests hold an advisory lock while crash-reporter tests spawn child
 // processes; coordinate just those intervals so an unrelated test child cannot extend a lock.
