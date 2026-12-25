@@ -928,7 +928,6 @@ fn tool_creates_mask_draws_a_mask_on_the_selected_shape_layer() {
 
 // ---- the shape tools' drag ghost
 
-
 /// Move the pointer with the button down. egui takes modifiers from the event before the press.
 fn drag_while_pressed(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2, mods: egui::Modifiers) {
     h.input_mut().events.push(Event::ModifiersChanged(mods));
@@ -941,13 +940,11 @@ fn drag_while_pressed(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2,
     }
 }
 
-
 /// Release the button where the drag left it.
 fn release(h: &mut Harness<'_, EffectcraftApp>, at: Pos2, mods: egui::Modifiers) {
     h.input_mut().events.push(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: mods });
     h.run_steps(2);
 }
-
 
 /// Clicking the word "Fill" opens Fill Options: a radial gradient in Multiply at 40% paints the
 /// next shape drawn (#227).

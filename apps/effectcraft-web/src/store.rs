@@ -1762,5 +1762,4 @@ mod tests {
         let next = effectcraft_engine::autosave::increment_path("/A.ecproj", |p| fs.files().is_file(Path::new(p)));
         assert_eq!(next, "/A 2.ecproj");
     }
-
 }
