@@ -246,6 +246,55 @@ fn adjustment_layer_blends_in_its_mode() {
     }
 }
 
+/// Effects that make each pixel of that pixel alone run in bands of rows, and an adjustment layer
+/// over the whole comp needs no matte: the same pixels as the general way, which a blur of nothing
+/// in the stack and a mask that masks nothing call for.
+#[test]
+fn an_adjustment_in_bands_matches_the_whole_frame() {
+    use effectcraft_project::BitDepth;
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for linear in [false, true] {
+            for (at, opacity) in [([100.0, 50.0], 100.0), ([100.0, 50.0], 37.0), ([131.0, 63.0], 80.0), ([90.5, 41.25], 100.0)] {
+                let render = |blur: bool, mask: bool, graded: bool| {
+                    let (mut p, cid, comp) = setup();
+                    p.settings.bit_depth = depth;
+                    p.settings.blend_linear = linear;
+                    let mut adj = solid(&mut p, &comp, [1.0, 1.0, 1.0], 200, 100);
+                    adj.props.prop_mut("transform/position").unwrap().value = Value::Vec3([at[0], at[1], 0.0]);
+                    adj.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(opacity);
+                    adj.switches.adjustment = true;
+                    if graded {
+                        add_effect_200(&mut p, &mut adj, "ec.color.exposure", &[("master/exposure", Value::Scalar(0.7))]);
+                        add_effect_200(&mut p, &mut adj, "ec.color.huesaturation", &[("saturation", Value::Scalar(-40.0))]);
+                    }
+                    if blur {
+                        add_effect_200(&mut p, &mut adj, "ec.blur.gaussian", &[("blurriness", Value::Scalar(0.0))]);
+                    }
+                    if mask {
+                        let mut next = p.next_id;
+                        let m = build::mask(&mut Ids(&mut next), "Mask 1", ShapePath::rect([50.0, 50.0], 40.0, 40.0), MaskMode::None, [255, 255, 0]);
+                        p.next_id = next;
+                        adj.props.sub_mut("masks").unwrap().children.push(m.into());
+                    }
+                    let mut shape = solid(&mut p, &comp, [0.8, 0.35, 0.1], 120, 60);
+                    shape.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(20.0);
+                    shape.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(63.0);
+                    let c = p.comp_mut(cid).unwrap();
+                    c.layers.push(adj);
+                    c.layers.push(shape);
+                    render_frame(&p, cid, Tick::ZERO, 1.0)
+                };
+                let want = render(true, true, true);
+                let what = format!("{depth:?} linear {linear} at {at:?} {opacity} %");
+                assert!(want != render(true, true, false), "{what}: the effects do nothing");
+                for (blur, mask) in [(false, false), (false, true), (true, false)] {
+                    assert!(render(blur, mask, true) == want, "{what}: blur {blur} mask {mask}");
+                }
+            }
+        }
+    }
+}
+
 /// A blurred hidden stroke map warps the image inside a shape adjustment layer (#5225).
 #[test]
 fn displacement_map_on_shape_adjustment_reads_blurred_hidden_stroke() {

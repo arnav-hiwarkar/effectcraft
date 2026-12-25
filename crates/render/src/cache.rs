@@ -35,6 +35,7 @@ mod dependencies;
 mod held;
 mod nested;
 
+pub(crate) use damage::pointwise;
 pub use damage::{Damage, DrawnRects};
 
 /// Thread-safe, memory-budgeted cache of processed layer buffers, optionally backed by the

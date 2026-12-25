@@ -51,7 +51,7 @@ const POINTWISE: &[&str] = &[
 ];
 
 /// Does the adjustment layer change each pixel by that pixel alone?
-fn pointwise(layer: &Layer) -> bool {
+pub fn pointwise(layer: &Layer) -> bool {
     layer.blend_mode == effectcraft_color::BlendMode::Normal
         && layer.effects().is_none_or(|fx| {
             !layer.switches.effects
