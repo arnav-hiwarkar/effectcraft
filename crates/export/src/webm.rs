@@ -20,11 +20,10 @@ use craft_audio::pcm_export;
 use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{AudioFormat, Channels};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
-use web_time::Instant;
 
 use crate::encode::{Codes, mix, output_codes, pcm_bytes};
-use crate::pipeline::{Beside, Stage};
-use crate::{Cx, ExportError, Report, Result, State, batch_size, io, wants_audio};
+use crate::pipeline::Stage;
+use crate::{Cx, ExportError, Report, Result, State, io, wants_audio};
 
 pub(crate) const OPUS_RATE: u32 = 48_000;
 
@@ -289,6 +288,19 @@ impl OpusTrack {
     }
 }
 
+impl crate::gop::Restart for (craft_video::vp9::Vp9Encoder, Option<craft_video::vp9::Vp9Encoder>) {
+    fn restart(&mut self, q: u8) -> Result<()> {
+        let mut cfg = self.0.config().clone();
+        cfg.target_kbps = None;
+        cfg.quality = 100 - q / 3;
+        self.0 = craft_video::vp9::Vp9Encoder::new(cfg.clone());
+        if self.1.is_some() {
+            self.1 = Some(craft_video::vp9::Vp9Encoder::new(cfg));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
     if job.output.webm_codec == effectcraft_project::render_queue::WebmVideoCodec::Av1 {
         return crate::webm_av1::webm_av1(job, comp, w, h, st).await;
@@ -303,13 +315,15 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         height: h,
         quality,
         full_range: false,
-        keyframe_interval: if job.output.keyframe_interval > 0 { job.output.keyframe_interval } else { (fps * 2.0).round().max(1.0) as u32 },
+        keyframe_interval: job.output.keyint(fps),
         target_kbps: job.output.webm_bitrate.then_some(job.output.bitrate_kbps.max(50)),
         frame_rate: fps,
         loop_filter: true,
     };
-    let mut color_enc = craft_video::vp9::Vp9Encoder::new(cfg.clone());
-    let mut alpha_enc = alpha.then(|| craft_video::vp9::Vp9Encoder::new(cfg.clone()));
+    let mut gops = crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, st.total, || {
+        let make = || craft_video::vp9::Vp9Encoder::new(cfg.clone());
+        Ok((make(), alpha.then(make)))
+    })?;
     let with_audio = wants_audio(job);
     let (span_start, span_end) = job.settings.span(comp);
     let mut audio = OpusTrack::new(job, with_audio, span_start)?;
@@ -332,39 +346,38 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         audio.until(job, until, finish, |ms, data| frames.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None }))
     };
 
-    let batch = batch_size();
-    let channels = if alpha { Channels::Rgba } else { colour_channels };
-    let render = |ks| job.frames(comp, ks, |_, img| job.pixels(&img, comp, channels, w, h));
-    let beside = Beside::shared();
+    let batch = crate::gop::MUX_BATCH;
     let mut i = 0;
-    let mut end = batch.min(total);
-    let mut pixels = render((i..end).collect()).await;
     while i < total {
-        // Keep the inter-frame encoder in order while rendering one batch ahead.
-        let next_end = end.saturating_add(batch).min(total);
-        let encode = || {
-            let mut frames: Vec<Frame> = Vec::with_capacity(pixels.len());
-            let t = Instant::now();
-            for (j, px) in pixels.into_iter().enumerate() {
-                let (color, a) = rayon::join(
-                    || {
-                        let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(&px, w, h, false);
-                        color_enc.encode_frame(&y, &u, &vv, false)
-                    },
-                    || {
-                        alpha_enc.as_mut().map(|ea| {
-                            let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(&px, w, h);
-                            ea.encode_frame(&y, &u, &vv, false).data
-                        })
-                    },
-                );
-                let k = i + j as u64;
-                frames.push(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a });
-            }
-            job.add_time(Stage::Encode, t);
-            frames
-        };
-        let (mut frames, next) = job.beside(beside, render((end..next_end).collect()), encode).await?;
+        let end = (i + batch).min(total);
+        let mut frames = gops
+            .batch(
+                job,
+                comp,
+                i..end,
+                |_, img| job.pixels(&img, comp, if alpha { Channels::Rgba } else { colour_channels }, w, h),
+                |(color_enc, alpha_enc), px, k| {
+                    let (color, a) = rayon::join(
+                        || {
+                            let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(px, w, h, false);
+                            color_enc.encode_frame(&y, &u, &vv, false)
+                        },
+                        || {
+                            alpha_enc.as_mut().map(|ea| {
+                                let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
+                                ea.encode_frame(&y, &u, &vv, false)
+                            })
+                        },
+                    );
+                    if color.is_empty() || a.as_ref().is_some_and(|a| a.is_empty() || a.key != color.key) {
+                        return Err(ExportError::Encode("missing or misaligned VP9 frame".into()));
+                    }
+                    let a = a.map(|a| a.data);
+                    let bytes = color.data.len() + a.as_ref().map_or(0, Vec::len);
+                    Ok((Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a }, bytes))
+                },
+            )
+            .await?;
         let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
         job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
         job.timed(Stage::Write, || -> Result<()> {
@@ -374,9 +387,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
             Ok(())
         })?;
         st.advance(end - i)?;
-        pixels = next;
         i = end;
-        end = next_end;
     }
     if total == 0 {
         let mut frames = vec![];
