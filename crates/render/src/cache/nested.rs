@@ -14,6 +14,60 @@ use super::{EffectScope, Sources, derive, history_unkeyable, key_any, reads_othe
 use crate::Renderer;
 use crate::eval::EvalCtx;
 
+/// A precomp layer whose picture lands on whole pixels as it is: no masks, effects, styles, matte,
+/// scaling or blur.
+pub(super) struct Plain<'a> {
+    pub sub: Renderer<'a>,
+    pub item: ItemId,
+    pub time: Tick,
+    /// Where the picture's corner lands (canvas pixels), and its size.
+    pub at: (i64, i64),
+    size: (u32, u32),
+}
+
+impl<'a> Renderer<'a> {
+    pub(super) fn plain_nested(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Plain<'a>> {
+        let masked = layer.masks().is_some_and(|m| !m.children.is_empty());
+        if !matches!(layer.source, LayerSource::Comp { .. })
+            || layer.is_3d()
+            || layer.switches.collapse
+            || layer.track_matte.is_some()
+            || masked
+            || (layer.switches.effects && layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled)))
+            || crate::styles::active(ctx, layer)
+        {
+            return None;
+        }
+        let (sub, item, time, scale) = self.precomp_source(ctx, layer)?;
+        let nc = self.project.comp(item)?;
+        let size = crate::frame_size(nc.width, nc.height, scale);
+        let buf = Buf { img: crate::Image { width: size.0, height: size.1, data: vec![] }, offset: [0.0; 2], scale };
+        let placed = self.placement(ctx, layer, &buf);
+        let [m] = placed.matrices.as_slice() else { return None };
+        let k = &m.0;
+        let whole = |v: f64| v == v.round() && v.abs() < 1e6;
+        let as_it_is = m.is_affine() && k[0][0] == 1.0 && k[1][1] == 1.0 && k[0][1] == 0.0 && k[1][0] == 0.0 && whole(k[0][2]) && whole(k[1][2]);
+        as_it_is.then(|| Plain { sub, item, time, at: (k[0][2] as i64, k[1][2] as i64), size })
+    }
+
+    /// This renderer for drawing `layer` where it is only drawn in part ([`Renderer::clip`]): the
+    /// comp of a plainly placed precomp is then drawn in part too.
+    pub(crate) fn for_part(&self, ctx: &EvalCtx, layer: &Layer) -> Renderer<'a> {
+        let part = self.clip.and_then(|clip| {
+            let p = self.plain_nested(ctx, layer)?;
+            let inside = p.sub.ctx(p.item, self.project.comp(p.item)?, p.time);
+            if !p.sub.visible_layers(&inside).iter().all(|l| p.sub.bounded(l)) {
+                return None;
+            }
+            let on = |v: u32, by: i64, most: u32| (i64::from(v) - by).clamp(0, i64::from(most)) as u32;
+            let (x0, x1) = (on(clip.x0, p.at.0, p.size.0), on(clip.x1, p.at.0, p.size.0));
+            let (y0, y1) = (on(clip.y0, p.at.1, p.size.1), on(clip.y1, p.at.1, p.size.1));
+            Some((layer.id, crate::color::PxRect { x0, y0, x1, y1 }))
+        });
+        Renderer { part, ..*self }
+    }
+}
+
 impl Renderer<'_> {
     /// The key of the picture precomp layer `layer` takes from its comp, whether or not it is
     /// worth keeping. `None`: not known, or an accelerator draws nested comps its own way.
@@ -101,7 +155,7 @@ impl Renderer<'_> {
         let buf = match self.cached(key) {
             Some((buf, _)) => buf,
             None => {
-                let (buf, files) = self.recorded(key, make);
+                let (buf, files) = Renderer { part: None, ..*self }.recorded(key, make);
                 self.keep(key, buf?.into(), &self.unkeyed(&files)).0
             }
         };

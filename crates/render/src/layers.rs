@@ -608,7 +608,7 @@ impl<'a> Renderer<'a> {
     fn place_changed(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, target: &mut Image, blend: PlacementBlend) -> Option<[u32; 4]> {
         let PlacementBlend { mode, opacity, quantize } = blend;
         let pl = self.placement(ctx, layer, buf);
-        let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: self.drawn_clip().map(|c| c.to_rect()) };
+        let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: self.clip.map(|c| c.to_rect()) };
         if let [m] = pl.matrices.as_slice() {
             return composite_warp_changed(target, &buf.img, m, &opts, quantize);
         }
@@ -658,7 +658,7 @@ impl<'a> Renderer<'a> {
         }
         let mut timing = self.profile.map(|_| LayerTiming { depth: self.depth, layer: layer.name.clone(), ..Default::default() });
         let t0 = web_time::Instant::now();
-        let Some(st) = self.styled(ctx, layer, timing.as_mut()) else { return Region::Empty };
+        let Some(st) = self.for_part(ctx, layer).styled(ctx, layer, timing.as_mut()) else { return Region::Empty };
         let st = self.styled_to_blend(st);
         let t1 = web_time::Instant::now();
         let changed = if st.plain {
@@ -697,7 +697,7 @@ impl<'a> Renderer<'a> {
         let pl = self.styled_placement(ctx, layer, st);
         let (w, h) = (canvas.width, canvas.height);
         let rect = styled_rect(layer, st, &pl, bl.knockout > 0, w, h);
-        let rect = self.drawn_clip().map_or(rect, |c| rect.intersect(c));
+        let rect = self.clip.map_or(rect, |c| rect.intersect(c));
         // Scratch for the knockout shape and the body/ring shares, reused across sub-samples
         // and only cleared inside `rect` (the only pixels they are drawn on).
         let beside = st.passes.iter().any(|(_, b)| b.coverage == styles::PassCoverage::BodyGap);
@@ -845,7 +845,7 @@ impl<'a> Renderer<'a> {
         let mut matte = Image::new(canvas.width, canvas.height);
         self.place(ctx, layer, &foot, &mut matte, BlendMode::Normal, 1.0);
         self.apply_track_matte(ctx, layer, &mut matte, None, None);
-        if let Some(c) = self.drawn_clip() {
+        if let Some(c) = self.clip {
             // Only effects that make each pixel of that pixel alone come here (`Renderer::damage`).
             let (x, y, w, h) = (i64::from(c.x0), i64::from(c.y0), c.x1 - c.x0, c.y1 - c.y0);
             let mut below = Buf { img: canvas.crop(x, y, w, h), offset: [-(x as f64), -(y as f64)], scale: self.opts.scale };

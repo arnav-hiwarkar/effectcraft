@@ -98,6 +98,8 @@ pub struct Renderer<'a> {
     pub accel: Option<&'a dyn Accelerator>,
     /// The part of the frame to draw ([`Renderer::comp_region`]).
     clip: Option<color::PxRect>,
+    /// Only this part of the picture of this precomp layer is needed.
+    part: Option<(effectcraft_project::LayerId, color::PxRect)>,
     /// The job this frame is one of, when its frames share the pictures of nested comps: a
     /// number no other job over the same [`Renderer::cache`] has, for an unchanged project.
     pub job: Option<u64>,

@@ -273,6 +273,7 @@ impl<'a> Renderer<'a> {
             profile: None,
             accel: None,
             clip: None,
+            part: None,
             job: None,
             depth: 0,
             pipe: color::Pipe::of(&project.settings),
@@ -460,6 +461,8 @@ impl<'a> Renderer<'a> {
     pub(crate) fn nested(&self) -> Renderer<'a> {
         Renderer {
             opts: self.nested_opts(),
+            clip: None,
+            part: None,
             depth: self.depth + 1,
             outer: None,
             opacity_mul: 1.0,
@@ -916,7 +919,7 @@ impl<'a> Renderer<'a> {
         let ctx = self.ctx(comp_id, comp, t);
         let checks = CycleChecks::default();
         Renderer { cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
-        if let Some(c) = self.drawn_clip() {
+        if let Some(c) = self.clip.filter(|_| self.depth == 0) {
             canvas = canvas.crop(i64::from(c.x0), i64::from(c.y0), c.x1 - c.x0, c.y1 - c.y0);
         }
         // The canvas is already quantised after every layer; only re-encoding changes it.
@@ -968,7 +971,7 @@ impl<'a> Renderer<'a> {
                 i += 1;
                 // 8/16 bpc: the comp is an integer buffer after every layer (only the pixels the
                 // layer touched need re-quantising).
-                self.pipe.quantize_region(canvas, changed, self.drawn_clip());
+                self.pipe.quantize_region(canvas, changed, self.clip);
                 blank = false;
             }
         }
@@ -1294,6 +1297,7 @@ impl<'a> Renderer<'a> {
             Some(p) => Renderer { project: p, cycle_checks: None, ..base },
             None => base,
         };
+        let sub = Renderer { clip: self.part.filter(|(id, _)| *id == layer.id).map(|(_, part)| part), ..sub };
         // Frame blending between the nested comp's frames (time-stretched/remapped).
         let mode = frame_blend_mode(ctx, layer);
         if mode != FrameBlend::Off
@@ -1747,7 +1751,10 @@ impl<'a> Renderer<'a> {
         // masks can take them off the grid.
         let solid = matches!(layer.source, LayerSource::Solid { .. });
         if masks::apply(ctx, layer, &mut buf, self.mask_blur(ctx, layer)) || !(solid || quantized) {
-            self.pipe.quantize(&mut buf.img);
+            match self.part.filter(|(id, _)| *id == layer.id) {
+                Some((_, part)) => self.pipe.quantize_region(&mut buf.img, color::Region::Full, Some(part)),
+                None => self.pipe.quantize(&mut buf.img),
+            }
         }
         Some(buf)
     }
@@ -1960,7 +1967,7 @@ impl<'a> Renderer<'a> {
             // (what expressions read while it is made, at shutter times too, goes to its files)
             let ctx = &r.with_reads(ctx);
             // (the picture a layer that holds still is made of is not wanted again)
-            let source = Renderer { job: r.job.filter(|_| nested.is_none()), ..*r };
+            let source = if nested.is_some() { Renderer { job: None, part: None, ..*r } } else { Renderer { ..*r } };
             let buf = source.effect_source(ctx, layer)?;
             Some(r.apply_effects_timed(ctx, layer, buf, false, usize::MAX, timing.map(|t| &mut t.effects)))
         });

@@ -172,7 +172,27 @@ fn frames_patched_from_the_frame_before_match_frames_drawn_whole() {
         comp.motion_blur_samples = 2;
         comp.layers.push(pre);
     };
-    let scenes = [("plain", &busy as Edit), ("blurred", &blur), ("shadow", &shadow), ("turned", &turned), ("jump", &jump)];
+    // The same busy layers in a precomp shifted by whole pixels, with others above and below, one
+    // of them a precomp that blurs what is under its adjustment layer.
+    let inside = |p: &mut Project, comp: &mut Comp, l: &mut Layer| {
+        let mut inner = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        busy(p, &mut inner, l);
+        inner.layers.insert(0, l.clone());
+        l.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(0.0);
+        let mut soft = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        let mut blurs = solid(p, &soft, [1.0; 3], 200, 100);
+        blurs.switches.adjustment = true;
+        add_effect_200(p, &mut blurs, "ec.blur.gaussian", &[("blurriness", Value::Scalar(12.0))]);
+        let dot = solid(p, &soft, [0.9, 0.8, 0.1], 30, 90);
+        soft.layers.extend([blurs, dot]);
+        for (name, c, x) in [("Soft", soft, 60.0), ("Busy", inner, 113.0)] {
+            let item = p.add_item(name, effectcraft_color::Label::Red, None, effectcraft_project::ItemKind::Comp(c.into()));
+            let mut pre = build::layer(p, comp, name, LayerSource::Comp { item }, (200, 100), None);
+            pre.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 57.0, 0.0]);
+            comp.layers.push(pre);
+        }
+    };
+    let scenes = [("plain", &busy as Edit), ("blurred", &blur), ("shadow", &shadow), ("turned", &turned), ("jump", &jump), ("inside", &inside)];
     for (what, edit) in scenes {
         for (depth, linear) in [(BitDepth::Bpc8, false), (BitDepth::Bpc32, false), (BitDepth::Bpc32, true)] {
             let (mut p, cid) = scene(|p, c, l| edit(p, c, l));

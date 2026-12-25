@@ -109,6 +109,13 @@ impl<'a> Renderer<'a> {
             if l.switches.adjustment {
                 return None;
             }
+            if old.is_some()
+                && !moving
+                && let Some(r) = self.changed_inside(&then, &now, l, rects)
+            {
+                add(r)?;
+                continue;
+            }
             // (nothing is kept under a blurred layer's key)
             let store = (!moving).then_some(rects);
             add(self.drawn_rect(&now, l, key, store, (w, h))?)?;
@@ -127,8 +134,25 @@ impl<'a> Renderer<'a> {
         Some(all.map_or(Damage::Nothing, |r| Damage::Rect(even(r, w, h))))
     }
 
+    /// The canvas pixels that change with the comp shown by a precomp layer that is otherwise the
+    /// same and plainly placed at both times.
+    fn changed_inside(&self, then: &EvalCtx<'a>, now: &EvalCtx<'a>, layer: &'a Layer, rects: &DrawnRects) -> Option<PxRect> {
+        let (a, b) = (self.plain_nested(then, layer)?, self.plain_nested(now, layer)?);
+        if a.item != b.item || a.at != b.at || then.opacity(layer) != now.opacity(layer) {
+            return None;
+        }
+        let r = match b.sub.find_damage(b.item, a.time, b.time, rects)? {
+            Damage::Nothing => PxRect { x0: 0, y0: 0, x1: 0, y1: 0 },
+            Damage::Rect(r) => r,
+            Damage::Whole => return None,
+        };
+        let (w, h) = crate::frame_size(now.comp.width, now.comp.height, self.opts.scale);
+        let on = |v: u32, by: i64, most: u32| (i64::from(v) + by).clamp(0, i64::from(most)) as u32;
+        Some(PxRect { x0: on(r.x0, b.at.0, w), y0: on(r.y0, b.at.1, h), x1: on(r.x1, b.at.0, w), y1: on(r.y1, b.at.1, h) })
+    }
+
     /// Is what `layer` draws bounded by its rectangle, and all it depends on in its key?
-    fn bounded(&self, layer: &Layer) -> bool {
+    pub(super) fn bounded(&self, layer: &Layer) -> bool {
         !layer.is_3d()
             && !layer.switches.collapse
             && !layer.blend_mode.is_stencil()
@@ -139,6 +163,8 @@ impl<'a> Renderer<'a> {
 
     /// The canvas pixels `layer` may change at the context time.
     fn drawn_rect(&self, ctx: &EvalCtx<'a>, layer: &'a Layer, key: u64, rects: Option<&DrawnRects>, (w, h): (u32, u32)) -> Option<PxRect> {
+        // (a comp may be shown at several scales, and a copy of one may have its layers' ids)
+        let key = [ctx.comp_id.0, self.opts.scale.to_bits()].into_iter().fold(key, cache::derive);
         if let Some(r) = rects.and_then(|r| r.0.lock().unwrap_or_else(PoisonError::into_inner).get(&key).copied()) {
             return Some(r);
         }
@@ -190,11 +216,6 @@ impl<'a> Renderer<'a> {
     /// For a rectangle [`Renderer::damage`] gave.
     pub fn comp_region(&self, comp: effectcraft_project::ItemId, t: Tick, rect: PxRect) -> Image {
         Renderer { clip: Some(rect), ..*self }.comp_frame_cpu(comp, t)
-    }
-
-    /// The part of the canvas that is drawn, when it is not all of it.
-    pub(crate) fn drawn_clip(&self) -> Option<PxRect> {
-        self.clip.filter(|_| self.top && self.depth == 0)
     }
 }
 
