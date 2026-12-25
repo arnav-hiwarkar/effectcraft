@@ -758,6 +758,11 @@ impl<'a> Cx<'a> {
         runs
     }
 
+    /// Whether [`Cx::shared`] may draw frames in part.
+    pub fn draws_parts(&self, comp: &Comp, w: u32, h: u32) -> bool {
+        self.part_renderer(comp, w, h).is_some()
+    }
+
     /// The renderer whose frames can be drawn in part ([`Renderer::damage`]) and end up as
     /// [`Cx::pixels`] makes them: on the CPU compositor, with nothing done to a whole frame after
     /// it is drawn. (Dither goes by a pixel's place in the frame.)
@@ -806,6 +811,10 @@ impl<'a> Cx<'a> {
             }
             if i == 0 && key.is_some() && before.as_ref().is_some_and(|b| b.key == *key) {
                 return Damage::Nothing;
+            }
+            // (frames may be left out: files that exist already)
+            if i > 0 && runs[i - 1].1.last().is_none_or(|k| k + 1 != *first) {
+                return Damage::Whole;
             }
             let (Some(then), Some(now)) = (time(first - 1), time(*first)) else { return Damage::Whole };
             r.damage(self.job.comp, then, now, &held.rects)
