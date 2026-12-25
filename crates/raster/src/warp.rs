@@ -1,5 +1,7 @@
 //! Projective warps composited straight into a destination (the layer transform step).
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use effectcraft_color::{BlendMode, blend_pixel};
 use effectcraft_geom::{Mat3, Rect, Vec2, vec2};
 use rayon::prelude::*;
@@ -171,34 +173,38 @@ const TILE: usize = 16;
 /// tile all have zero alpha, so the sample is transparent and draws nothing.
 struct ClearTiles {
     cols: usize,
-    clear: Vec<bool>,
+    /// [`UNSEEN`] until a sample lands in the tile, then [`CLEAR`] or [`DRAWN`].
+    tiles: Vec<AtomicU8>,
 }
+
+const UNSEEN: u8 = 0;
+const CLEAR: u8 = 1;
+const DRAWN: u8 = 2;
 
 impl ClearTiles {
     fn new(img: &Image) -> ClearTiles {
-        let (w, h) = (img.width as usize, img.height as usize);
-        let (cols, rows) = (w.div_ceil(TILE), h.div_ceil(TILE));
-        let clear = (0..rows)
-            .into_par_iter()
-            .flat_map_iter(|ty| {
-                let mut row_clear = vec![true; cols];
-                for y in ty * TILE..(ty * TILE + TILE + 1).min(h) {
-                    let row = &img.data[y * w..(y + 1) * w];
-                    for (tx, c) in row_clear.iter_mut().enumerate() {
-                        if *c {
-                            *c = row[tx * TILE..(tx * TILE + TILE + 1).min(w)].iter().all(|p| p[3] == 0.0);
-                        }
-                    }
-                }
-                row_clear
-            })
-            .collect();
-        ClearTiles { cols, clear }
+        let (cols, rows) = ((img.width as usize).div_ceil(TILE), (img.height as usize).div_ceil(TILE));
+        ClearTiles { cols, tiles: (0..cols * rows).map(|_| AtomicU8::new(UNSEEN)).collect() }
     }
 
+    /// Whether the tile of `img` (always the same one) that has pixel (`x`, `y`) is clear.
     #[inline(always)]
-    fn is_clear(&self, x: usize, y: usize) -> bool {
-        self.clear.get((y / TILE) * self.cols + x / TILE).copied().unwrap_or(false)
+    fn is_clear(&self, img: &Image, x: usize, y: usize) -> bool {
+        let Some(tile) = self.tiles.get((y / TILE) * self.cols + x / TILE) else { return false };
+        match tile.load(Ordering::Relaxed) {
+            // (threads that look at once find the same)
+            UNSEEN => Self::look(img, x / TILE, y / TILE, tile),
+            state => state == CLEAR,
+        }
+    }
+
+    #[cold]
+    fn look(img: &Image, tx: usize, ty: usize, tile: &AtomicU8) -> bool {
+        let (w, h) = (img.width as usize, img.height as usize);
+        let xs = tx * TILE..(tx * TILE + TILE + 1).min(w);
+        let clear = (ty * TILE..(ty * TILE + TILE + 1).min(h)).all(|y| img.data[y * w..][xs.clone()].iter().all(|p| p[3] == 0.0));
+        tile.store(if clear { CLEAR } else { DRAWN }, Ordering::Relaxed);
+        clear
     }
 }
 
@@ -238,7 +244,7 @@ fn sample_bilinear_fast(img: &Image, clear: &ClearTiles, x: f64, y: f64) -> Tap 
     if fx >= 0.0 && fy >= 0.0 {
         let (xi, yi) = (fx as usize, fy as usize);
         if xi + 1 < w && yi + 1 < h {
-            if clear.is_clear(xi, yi) {
+            if clear.is_clear(img, xi, yi) {
                 return Tap::Clear(xi, yi);
             }
             let tx = (fx - xi as f64) as f32;
@@ -301,6 +307,119 @@ struct AffineRows {
     cols: std::ops::Range<usize>,
 }
 
+/// One row at a time of an affine warp of `img`.
+struct AffineRow<'a> {
+    img: &'a Image,
+    clear: Option<&'a ClearTiles>,
+    inv: &'a Mat3,
+    sampling: Sampling,
+    opacity: f32,
+    /// To quantise to, and one over them.
+    levels: Option<(f32, f32)>,
+    /// Columns the positions count over.
+    x0: usize,
+    x1: usize,
+    /// Columns to draw, within those.
+    cols: std::ops::Range<usize>,
+}
+
+/// Pure integer translation: every sample lands on a pixel centre, so all filters return the
+/// source pixel itself (bicubic still clamps negatives, as in the reference).
+fn is_whole_shift(inv: &Mat3) -> bool {
+    let m = inv.0;
+    m[0][0] == 1.0 && m[1][1] == 1.0 && m[0][1] == 0.0 && m[1][0] == 0.0 && m[0][2].fract() == 0.0 && m[1][2].fract() == 0.0
+}
+
+impl AffineRow<'_> {
+    /// Blend the visible source samples into destination row `y`; the columns changed.
+    #[inline(always)]
+    fn draw(&self, y: usize, row: &mut [Px], blend: &impl Fn(Px, Px, u32, u32) -> Px) -> RowSpan {
+        let AffineRow { img, clear, sampling, opacity: op, levels, x0, x1, ref cols, .. } = *self;
+        let m = self.inv.0;
+        let (iw, ih) = (img.width as f64, img.height as f64);
+        let step = vec2(m[0][0], m[1][0]);
+        let int_tx = is_whole_shift(self.inv);
+        let mut changed = RowSpan::NONE;
+        let fy = y as f64 + 0.5;
+        let p0 = vec2(m[0][0] * (x0 as f64 + 0.5) + m[0][1] * fy + m[0][2], m[1][0] * (x0 as f64 + 0.5) + m[1][1] * fy + m[1][2]);
+        let n = x1 - x0;
+        let (ax, bx) = span(p0.x, step.x, -1.0, iw + 1.0, n);
+        let (ay, by) = span(p0.y, step.y, -1.0, ih + 1.0, n);
+        let (lo, hi) = (ax.max(ay).max(cols.start - x0), bx.min(by).min(cols.end - x0));
+        if lo >= hi {
+            return RowSpan::NONE;
+        }
+        if int_tx {
+            let sy = y as i64 + m[1][2] as i64;
+            if sy < 0 || sy >= img.height as i64 {
+                return RowSpan::NONE;
+            }
+            let dx = m[0][2] as i64;
+            let srow = &img.data[sy as usize * img.width as usize..(sy as usize + 1) * img.width as usize];
+            let xa = (x0 as i64 + lo as i64).max(-dx).max(0) as usize;
+            let xb = ((x0 + hi) as i64).min(img.width as i64 - dx).max(0) as usize;
+            for x in xa..xb.max(xa) {
+                let mut s = srow[(x as i64 + dx) as usize];
+                if sampling == Sampling::Bicubic {
+                    s = [s[0].max(0.0), s[1].max(0.0), s[2].max(0.0), s[3].max(0.0)];
+                }
+                if s[3] <= 0.0 {
+                    continue;
+                }
+                if op < 1.0 {
+                    for c in s.iter_mut() {
+                        *c *= op;
+                    }
+                }
+                row[x] = blend(row[x], s, x as u32, y as u32);
+                if let Some((l, inv)) = levels {
+                    crate::quantize_px(&mut row[x], l, inv);
+                }
+                changed.add(x);
+            }
+        } else {
+            let at = |i: usize| vec2(p0.x + step.x * i as f64, p0.y + step.y * i as f64);
+            let mut next = lo;
+            while next < hi {
+                let i = next;
+                next += 1;
+                let x = x0 + i;
+                let p = at(i);
+                if p.x < -1.0 || p.y < -1.0 || p.x > iw + 1.0 || p.y > ih + 1.0 {
+                    continue;
+                }
+                let mut s = match (sampling, clear) {
+                    (Sampling::Nearest, _) => img.get(p.x.floor() as i64, p.y.floor() as i64),
+                    (Sampling::Bilinear, Some(clear)) => match sample_bilinear_fast(img, clear, p.x, p.y) {
+                        Tap::Color(s) => s,
+                        Tap::Clear(tx, ty) => {
+                            let tap = |n: usize| at(i + n) - vec2(0.5, 0.5);
+                            next += same_tile((img.width, img.height), (tx, ty), step, hi - next, tap);
+                            continue;
+                        }
+                    },
+                    (Sampling::Bilinear, None) => img.sample_bilinear(p.x, p.y),
+                    (Sampling::Bicubic, _) => img.sample_bicubic(p.x, p.y),
+                };
+                if s[3] <= 0.0 {
+                    continue;
+                }
+                if op < 1.0 {
+                    for c in s.iter_mut() {
+                        *c *= op;
+                    }
+                }
+                row[x] = blend(row[x], s, x as u32, y as u32);
+                if let Some((l, inv)) = levels {
+                    crate::quantize_px(&mut row[x], l, inv);
+                }
+                changed.add(x);
+            }
+        }
+        changed
+    }
+}
+
 /// Blend visible source samples and return the rectangle of changed pixels.
 fn affine_rows(
     dst: &mut Image,
@@ -310,18 +429,13 @@ fn affine_rows(
     rows: AffineRows,
     blend: impl Fn(Px, Px, u32, u32) -> Px + Sync,
 ) -> [usize; 4] {
-    let AffineRows { sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1], cols } = rows;
+    let AffineRows { sampling, opacity, quantize, bounds: [x0, x1, y0, y1], cols } = rows;
     let levels = quantize.map(|l| (l, 1.0 / l));
     let w = dst.width as usize;
-    let m = inv.0;
-    let (iw, ih) = (img.width as f64, img.height as f64);
-    let step = vec2(m[0][0], m[1][0]);
-    // Pure integer translation: every sample lands on a pixel centre, so all filters return the
-    // source pixel itself (bicubic still clamps negatives, as in the reference).
-    let int_tx = m[0][0] == 1.0 && m[1][1] == 1.0 && m[0][1] == 0.0 && m[1][0] == 0.0 && m[0][2].fract() == 0.0 && m[1][2].fract() == 0.0;
     // Bilinear samples skip the transparent parts of the source (most of a thin shape's or a
     // glow-padded layer's buffer) without reading them.
-    let clear = (sampling == Sampling::Bilinear && !int_tx).then(|| &*tiles.get_or_insert_with(|| ClearTiles::new(img)));
+    let clear = (sampling == Sampling::Bilinear && !is_whole_shift(inv)).then(|| &*tiles.get_or_insert_with(|| ClearTiles::new(img)));
+    let warp = AffineRow { img, clear, inv, sampling, opacity, levels, x0, x1, cols };
     let empty = [usize::MAX, usize::MAX, 0, 0];
     dst.data
         .par_chunks_mut(w)
@@ -329,86 +443,142 @@ fn affine_rows(
         .skip(y0)
         .take(y1 - y0)
         .map(|(y, row)| {
-            let mut changed = RowSpan::NONE;
-            let fy = y as f64 + 0.5;
-            let p0 = vec2(m[0][0] * (x0 as f64 + 0.5) + m[0][1] * fy + m[0][2], m[1][0] * (x0 as f64 + 0.5) + m[1][1] * fy + m[1][2]);
-            let n = x1 - x0;
-            let (ax, bx) = span(p0.x, step.x, -1.0, iw + 1.0, n);
-            let (ay, by) = span(p0.y, step.y, -1.0, ih + 1.0, n);
-            let (lo, hi) = (ax.max(ay).max(cols.start - x0), bx.min(by).min(cols.end - x0));
-            if lo >= hi {
-                return empty;
-            }
-            if int_tx {
-                let sy = y as i64 + m[1][2] as i64;
-                if sy < 0 || sy >= img.height as i64 {
-                    return empty;
-                }
-                let dx = m[0][2] as i64;
-                let srow = &img.data[sy as usize * img.width as usize..(sy as usize + 1) * img.width as usize];
-                let xa = (x0 as i64 + lo as i64).max(-dx).max(0) as usize;
-                let xb = ((x0 + hi) as i64).min(img.width as i64 - dx).max(0) as usize;
-                for x in xa..xb.max(xa) {
-                    let mut s = srow[(x as i64 + dx) as usize];
-                    if sampling == Sampling::Bicubic {
-                        s = [s[0].max(0.0), s[1].max(0.0), s[2].max(0.0), s[3].max(0.0)];
-                    }
-                    if s[3] <= 0.0 {
-                        continue;
-                    }
-                    if op < 1.0 {
-                        for c in s.iter_mut() {
-                            *c *= op;
-                        }
-                    }
-                    row[x] = blend(row[x], s, x as u32, y as u32);
-                    if let Some((l, inv)) = levels {
-                        crate::quantize_px(&mut row[x], l, inv);
-                    }
-                    changed.add(x);
-                }
-            } else {
-                let at = |i: usize| vec2(p0.x + step.x * i as f64, p0.y + step.y * i as f64);
-                let mut next = lo;
-                while next < hi {
-                    let i = next;
-                    next += 1;
-                    let x = x0 + i;
-                    let p = at(i);
-                    if p.x < -1.0 || p.y < -1.0 || p.x > iw + 1.0 || p.y > ih + 1.0 {
-                        continue;
-                    }
-                    let mut s = match (sampling, clear) {
-                        (Sampling::Nearest, _) => img.get(p.x.floor() as i64, p.y.floor() as i64),
-                        (Sampling::Bilinear, Some(clear)) => match sample_bilinear_fast(img, clear, p.x, p.y) {
-                            Tap::Color(s) => s,
-                            Tap::Clear(tx, ty) => {
-                                let tap = |n: usize| at(i + n) - vec2(0.5, 0.5);
-                                next += same_tile((img.width, img.height), (tx, ty), step, hi - next, tap);
-                                continue;
-                            }
-                        },
-                        (Sampling::Bilinear, None) => img.sample_bilinear(p.x, p.y),
-                        (Sampling::Bicubic, _) => img.sample_bicubic(p.x, p.y),
-                    };
-                    if s[3] <= 0.0 {
-                        continue;
-                    }
-                    if op < 1.0 {
-                        for c in s.iter_mut() {
-                            *c *= op;
-                        }
-                    }
-                    row[x] = blend(row[x], s, x as u32, y as u32);
-                    if let Some((l, inv)) = levels {
-                        crate::quantize_px(&mut row[x], l, inv);
-                    }
-                    changed.add(x);
-                }
-            }
+            let changed = warp.draw(y, row, &blend);
             if changed.a < changed.b { [changed.a, y, changed.b, y + 1] } else { empty }
         })
         .reduce(|| empty, union)
+}
+
+/// Normal blending of premultiplied pixels.
+#[inline(always)]
+fn over(d: Px, s: Px) -> Px {
+    let k = 1.0 - s[3];
+    [s[0] + d[0] * k, s[1] + d[1] * k, s[2] + d[2] * k, s[3] + d[3] * k]
+}
+
+/// Rows of the destination that [`draw_warps`] finishes at a time: few enough for a processor's
+/// cache to hold them while one warp after another goes over them.
+const BAND: usize = 16;
+
+/// A warp to draw later, with others: see [`draw_warps`].
+pub struct Warp<S> {
+    src: S,
+    /// The source at a smaller size, for a warp that shrinks it.
+    reduced: Option<Image>,
+    clear: Option<ClearTiles>,
+    inv: Mat3,
+    opts: WarpOpts,
+    quantize: Option<f32>,
+    x: std::ops::Range<usize>,
+    y: std::ops::Range<usize>,
+    cols: std::ops::Range<usize>,
+}
+
+/// What becomes of a warp that should be drawn later.
+pub enum Planned<S> {
+    Later(Warp<S>),
+    /// It changes nothing.
+    Nothing,
+    /// It has to be drawn at once, by [`composite_warp_changed`].
+    Now(S),
+}
+
+impl<S: AsRef<Image>> Warp<S> {
+    /// [`composite_warp_changed`] onto a `width` x `height` image, for later. Everything it draws is
+    /// quantised as it is there.
+    pub fn plan((width, height): (u32, u32), src: S, m: &Mat3, opts: &WarpOpts, quantize: Option<f32>) -> Planned<S> {
+        let img = src.as_ref();
+        if width == 0 || height == 0 || opts.opacity <= 0.0 {
+            return Planned::Nothing;
+        }
+        let Some(mut inv) = m.inverse().filter(|i| i.is_affine() && !opts.mode.is_stencil() && !img.is_empty()) else { return Planned::Now(src) };
+        let Some(Landing { x, y, cols }) = Landing::new((width, height), img, m, opts.clip) else { return Planned::Nothing };
+        let mut reduced = None;
+        for _ in 0..warp_level(m, &mut inv, img.width, img.height) {
+            reduced = Some(half(reduced.as_ref().unwrap_or(img)));
+        }
+        let clear = (opts.sampling == Sampling::Bilinear && !is_whole_shift(&inv)).then(|| ClearTiles::new(reduced.as_ref().unwrap_or(img)));
+        Planned::Later(Warp { reduced, clear, inv, opts: *opts, quantize, x, y, cols, src })
+    }
+
+    /// Bytes of the source it keeps.
+    pub fn bytes(&self) -> usize {
+        let px = |img: &Image| std::mem::size_of_val(img.data.as_slice());
+        self.reduced.as_ref().map_or(0, px) + px(self.src.as_ref())
+    }
+
+    /// Draws what falls on the rows from `top` on in `band`, `width` pixels each.
+    fn band(&self, top: usize, band: &mut [Px], width: usize) {
+        match self.opts.mode {
+            BlendMode::Normal => self.rows(top, band, width, |d, s, _, _| over(d, s)),
+            mode @ (BlendMode::Dissolve | BlendMode::DancingDissolve) => {
+                let seed = self.opts.seed;
+                self.rows(top, band, width, |d, s, x, y| blend_pixel(mode, d, s, hash_noise(x, y, seed)));
+            }
+            mode => self.rows(top, band, width, |d, s, _, _| blend_pixel(mode, d, s, 0.5)),
+        }
+    }
+
+    fn rows(&self, top: usize, band: &mut [Px], width: usize, blend: impl Fn(Px, Px, u32, u32) -> Px) {
+        let warp = AffineRow {
+            img: self.reduced.as_ref().unwrap_or(self.src.as_ref()),
+            clear: self.clear.as_ref(),
+            inv: &self.inv,
+            sampling: self.opts.sampling,
+            opacity: self.opts.opacity,
+            levels: self.quantize.map(|l| (l, 1.0 / l)),
+            x0: self.x.start,
+            x1: self.x.end,
+            cols: self.cols.clone(),
+        };
+        for (y, row) in band.chunks_exact_mut(width).enumerate().map(|(i, row)| (top + i, row)).filter(|(y, _)| self.y.contains(y)) {
+            warp.draw(y, row, &blend);
+        }
+    }
+}
+
+/// Draws `warps`, planned for `dst`'s size, one over the other. The result is that of drawing each
+/// of them on all of `dst` in turn; but a row is finished before the next ones are begun, so `dst`
+/// goes through memory once instead of once for each warp.
+pub fn draw_warps<S: AsRef<Image> + Sync>(dst: &mut Image, warps: &[Warp<S>]) {
+    let w = dst.width as usize;
+    if warps.is_empty() || w == 0 {
+        return;
+    }
+    dst.data.par_chunks_mut(w * BAND).enumerate().for_each(|(i, band)| {
+        for warp in warps {
+            warp.band(i * BAND, band, w);
+        }
+    });
+}
+
+/// Where a warp lands.
+struct Landing {
+    /// Columns of the destination within the warped source's bounds (positions count from the first).
+    x: std::ops::Range<usize>,
+    /// Rows to draw.
+    y: std::ops::Range<usize>,
+    /// Columns to draw, within the clip. Positions still count from the first column of the unclipped
+    /// area, so a pixel samples the same point whatever the clip.
+    cols: std::ops::Range<usize>,
+}
+
+impl Landing {
+    /// `None`: on no pixel.
+    fn new((width, height): (u32, u32), src: &Image, m: &Mat3, clip: Option<Rect>) -> Option<Landing> {
+        let (w, h) = (width as f64, height as f64);
+        let bounds = m.map_rect(&Rect::from_size(src.width as f64, src.height as f64)).inflate(1.0).round_out();
+        let area = bounds.intersect(&Rect::from_size(w, h));
+        let clipped = clip.map_or(area, |c| area.intersect(&c));
+        if clipped.is_empty() {
+            return None;
+        }
+        Some(Landing {
+            x: area.x0.max(0.0) as usize..area.x1.min(w) as usize,
+            y: clipped.y0.max(0.0) as usize..clipped.y1.min(h) as usize,
+            cols: clipped.x0.max(0.0) as usize..clipped.x1.min(w) as usize,
+        })
+    }
 }
 
 /// What a warp that lands on no pixel of `dst` leaves there. A stencil clears what lies below it
@@ -448,19 +618,9 @@ fn composite_warp_impl(
         return miss(dst, opts.mode, opts.clip);
     }
     let Some(mut inv) = m.inverse() else { return miss(dst, opts.mode, opts.clip) };
-    let bounds = m.map_rect(&Rect::from_size(src.width as f64, src.height as f64)).inflate(1.0).round_out();
-    let full = Rect::from_size(dst.width as f64, dst.height as f64);
-    let area = bounds.intersect(&full);
-    let clipped = opts.clip.map_or(area, |c| area.intersect(&c));
-    if clipped.is_empty() {
-        return miss(dst, opts.mode, opts.clip);
-    }
+    let Some(Landing { x, y, cols }) = Landing::new((dst.width, dst.height), src, m, opts.clip) else { return miss(dst, opts.mode, opts.clip) };
+    let (x0, x1, y0, y1) = (x.start, x.end, y.start, y.end);
     let (img, tiles) = source.level(m, &mut inv);
-    let (x0, x1) = (area.x0.max(0.0) as usize, area.x1.min(dst.width as f64) as usize);
-    let (y0, y1) = (clipped.y0.max(0.0) as usize, clipped.y1.min(dst.height as f64) as usize);
-    // Columns to draw. Positions still count from the first column of the unclipped area, so a
-    // pixel samples the same point whatever the clip.
-    let cols = clipped.x0.max(0.0) as usize..clipped.x1.min(dst.width as f64) as usize;
     let w = dst.width as usize;
     let affine = inv.is_affine();
     let mode = opts.mode;
@@ -487,10 +647,7 @@ fn composite_warp_impl(
                 tiles,
                 &inv,
                 AffineRows { sampling: opts.sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1], cols: cols.clone() },
-                |d, s, _, _| {
-                    let k = 1.0 - s[3];
-                    [s[0] + d[0] * k, s[1] + d[1] * k, s[2] + d[2] * k, s[3] + d[3] * k]
-                },
+                |d, s, _, _| over(d, s),
             ),
             BlendMode::Dissolve | BlendMode::DancingDissolve => {
                 let seed = opts.seed;
@@ -706,7 +863,7 @@ mod tests {
         let mut skipped = 0;
         for y in 0..img.height as usize - 1 {
             for x in 0..img.width as usize - 1 {
-                if clear.is_clear(x, y) {
+                if clear.is_clear(&img, x, y) {
                     skipped += 1;
                     for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                         assert_eq!(img.get(x as i64 + dx, y as i64 + dy)[3], 0.0, "tap ({}, {}) of a clear tile", x as i64 + dx, y as i64 + dy);
@@ -715,6 +872,54 @@ mod tests {
             }
         }
         assert!(skipped > 100 * 70, "the ring's empty middle is skipped: {skipped}");
+    }
+
+    /// Warps drawn together leave the bits they leave one after the other.
+    #[test]
+    fn warps_drawn_together_match_one_after_the_other() {
+        let (thin, small) = (sparse_image(150, 97), sparse_image(40, 200));
+        let full = {
+            let mut img = sparse_image(170, 130);
+            img.data.iter_mut().enumerate().for_each(|(i, p)| *p = [p[0].max(i as f32 / 40_000.0), p[1], p[2], 1.0]);
+            img
+        };
+        let turned = Mat3::translate(vec2(80.0, 60.0)) * Mat3::rotate_deg(33.0) * Mat3::scale(vec2(1.1, 0.8)) * Mat3::translate(vec2(-70.0, -45.0));
+        let shrunk = Mat3::translate(vec2(5.5, 3.0)) * Mat3::scale(vec2(0.3, 0.3));
+        let clip = Some(Rect::new(20.0, 10.0, 121.0, 77.0));
+        let warps = [
+            (&full, Mat3::IDENTITY, WarpOpts::default(), Some(255.0)),
+            (&thin, turned, WarpOpts::default(), Some(255.0)),
+            (&thin, turned, WarpOpts { mode: BlendMode::Add, opacity: 0.55, clip, ..Default::default() }, Some(255.0)),
+            (&small, Mat3::translate(vec2(-9.0, -30.0)), WarpOpts { mode: BlendMode::Dissolve, opacity: 0.4, seed: 7, ..Default::default() }, None),
+            (&full, shrunk, WarpOpts { sampling: Sampling::Bicubic, mode: BlendMode::Multiply, ..Default::default() }, Some(32768.0)),
+            (&thin, Mat3::translate(vec2(1e4, 0.0)), WarpOpts::default(), None),
+            (&small, turned, WarpOpts { sampling: Sampling::Nearest, ..Default::default() }, None),
+        ];
+        let mut want = Image::new(160, 110);
+        let mut later = Vec::new();
+        for (src, m, opts, quantize) in &warps {
+            composite_warp_changed(&mut want, src, m, opts, *quantize);
+            match Warp::plan((160, 110), Borrowed(src), m, opts, *quantize) {
+                Planned::Later(warp) => later.push(warp),
+                Planned::Nothing => assert!(m.0[0][2] > 1e3),
+                Planned::Now(_) => panic!("an affine warp can wait"),
+            }
+        }
+        let mut got = Image::new(160, 110);
+        draw_warps(&mut got, &later);
+        let bits = |img: &Image| img.data.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
+        assert!(bits(&got) == bits(&want));
+        // What can't wait says so.
+        let stencil = WarpOpts { mode: BlendMode::StencilAlpha, ..Default::default() };
+        assert!(matches!(Warp::plan((160, 110), Borrowed(&thin), &turned, &stencil, None), Planned::Now(_)));
+    }
+
+    struct Borrowed<'a>(&'a Image);
+
+    impl AsRef<Image> for Borrowed<'_> {
+        fn as_ref(&self) -> &Image {
+            self.0
+        }
     }
 
     /// The changed rectangle holds every pixel a warp changed, and the skipped transparent
