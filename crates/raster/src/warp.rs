@@ -1,11 +1,13 @@
 //! Projective warps composited straight into a destination (the layer transform step).
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use effectcraft_color::{BlendMode, blend_pixel};
 use effectcraft_geom::{Mat3, Rect, Vec2, vec2};
 use rayon::prelude::*;
 
+use crate::over::{BLOCK, Bytes, Dot, faded, is_clear, over_bytes, over_row};
 use crate::{Image, Pack, Px, hash_noise};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -330,105 +332,147 @@ fn is_whole_shift(inv: &Mat3) -> bool {
     m[0][0] == 1.0 && m[1][1] == 1.0 && m[0][1] == 0.0 && m[1][0] == 0.0 && m[0][2].fract() == 0.0 && m[1][2].fract() == 0.0
 }
 
+/// How a row's samples go onto the canvas.
+trait Mix: Sync {
+    /// Draws the visible ones of `src` (columns `x` on, row `y`) over `row`.
+    fn run<D: Dot>(&self, row: &mut [D], src: &[Px], at: (usize, usize), opacity: f32, levels: Option<(f32, f32)>);
+}
+
+/// Normal blending.
+struct Over;
+
+impl Mix for Over {
+    #[inline(always)]
+    fn run<D: Dot>(&self, row: &mut [D], src: &[Px], _: (usize, usize), opacity: f32, levels: Option<(f32, f32)>) {
+        over_row(row, src, opacity, levels);
+    }
+}
+
+/// A blend of the pixel below, the sample, and its column and row.
+struct Each<F>(F);
+
+impl<F: Fn(Px, Px, u32, u32) -> Px + Sync> Mix for Each<F> {
+    #[inline(always)]
+    fn run<D: Dot>(&self, row: &mut [D], src: &[Px], (x, y): (usize, usize), opacity: f32, levels: Option<(f32, f32)>) {
+        for (i, (d, s)) in row.iter_mut().zip(src).enumerate().filter(|(_, (_, s))| !is_clear(s)) {
+            *d = D::of((self.0)(d.px(), faded(*s, opacity), (x + i) as u32, y as u32), levels);
+        }
+    }
+}
+
+/// Samples taken before they are blended together.
+const RUN: usize = 64;
+
 impl AffineRow<'_> {
+    /// The columns of row `y` that may show the source, counted from `x0`.
+    #[inline(always)]
+    fn visible(&self, y: usize) -> (usize, usize) {
+        let m = self.inv.0;
+        let p0 = self.start(y);
+        let n = self.x1 - self.x0;
+        let (ax, bx) = span(p0.x, m[0][0], -1.0, self.img.width as f64 + 1.0, n);
+        let (ay, by) = span(p0.y, m[1][0], -1.0, self.img.height as f64 + 1.0, n);
+        (ax.max(ay).max(self.cols.start - self.x0), bx.min(by).min(self.cols.end - self.x0))
+    }
+
+    /// Where row `y` begins in the source.
+    #[inline(always)]
+    fn start(&self, y: usize) -> Vec2 {
+        let m = self.inv.0;
+        let (fx, fy) = (self.x0 as f64 + 0.5, y as f64 + 0.5);
+        vec2(m[0][0] * fx + m[0][1] * fy + m[0][2], m[1][0] * fx + m[1][1] * fy + m[1][2])
+    }
+
+    /// For a whole shift: the columns of row `y` on the source, and the index of the first one's
+    /// pixel there.
+    #[inline(always)]
+    fn shifted(&self, y: usize) -> Option<(std::ops::Range<usize>, usize)> {
+        let (lo, hi) = self.visible(y);
+        let m = self.inv.0;
+        let (width, sy, dx) = (self.img.width as i64, y as i64 + m[1][2] as i64, m[0][2] as i64);
+        if lo >= hi || sy < 0 || sy >= self.img.height as i64 {
+            return None;
+        }
+        let from = ((self.x0 + lo) as i64).max(-dx).max(0);
+        let to = ((self.x0 + hi) as i64).min(width - dx);
+        (from < to).then(|| (from as usize..to as usize, (sy * width + from + dx) as usize))
+    }
+
     /// Blend the visible source samples into destination row `y`; the columns changed.
     #[inline(always)]
-    fn draw(&self, y: usize, row: &mut [Px], blend: &impl Fn(Px, Px, u32, u32) -> Px) -> RowSpan {
-        let AffineRow { img, clear, sampling, opacity: op, levels, x0, x1, ref cols, .. } = *self;
-        let m = self.inv.0;
-        let (iw, ih) = (img.width as f64, img.height as f64);
-        let step = vec2(m[0][0], m[1][0]);
-        let int_tx = is_whole_shift(self.inv);
+    fn draw<D: Dot>(&self, y: usize, row: &mut [D], mix: &impl Mix) -> RowSpan {
         let mut changed = RowSpan::NONE;
-        let fy = y as f64 + 0.5;
-        let p0 = vec2(m[0][0] * (x0 as f64 + 0.5) + m[0][1] * fy + m[0][2], m[1][0] * (x0 as f64 + 0.5) + m[1][1] * fy + m[1][2]);
-        let n = x1 - x0;
-        let (ax, bx) = span(p0.x, step.x, -1.0, iw + 1.0, n);
-        let (ay, by) = span(p0.y, step.y, -1.0, ih + 1.0, n);
-        let (lo, hi) = (ax.max(ay).max(cols.start - x0), bx.min(by).min(cols.end - x0));
-        if lo >= hi {
-            return RowSpan::NONE;
+        let mut run = |x: usize, samples: &[Px]| {
+            let Some(first) = samples.iter().position(|s| !is_clear(s)) else { return };
+            let last = samples.iter().rposition(|s| !is_clear(s)).unwrap_or(first);
+            mix.run(&mut row[x + first..=x + last], &samples[first..=last], (x + first, y), self.opacity, self.levels);
+            changed.add(x + first);
+            changed.add(x + last);
+        };
+        if is_whole_shift(self.inv) {
+            let Some((cols, from)) = self.shifted(y) else { return RowSpan::NONE };
+            let samples = &self.img.data[from..from + cols.len()];
+            if self.sampling != Sampling::Bicubic {
+                run(cols.start, samples);
+                return changed;
+            }
+            let mut positive = [[0.0; 4]; RUN];
+            for (i, samples) in samples.chunks(RUN).enumerate() {
+                for (p, s) in positive.iter_mut().zip(samples) {
+                    *p = s.map(|v| v.max(0.0));
+                }
+                run(cols.start + i * RUN, &positive[..samples.len()]);
+            }
+            return changed;
         }
-        if int_tx {
-            let sy = y as i64 + m[1][2] as i64;
-            if sy < 0 || sy >= img.height as i64 {
-                return RowSpan::NONE;
-            }
-            let dx = m[0][2] as i64;
-            let srow = &img.data[sy as usize * img.width as usize..(sy as usize + 1) * img.width as usize];
-            let xa = (x0 as i64 + lo as i64).max(-dx).max(0) as usize;
-            let xb = ((x0 + hi) as i64).min(img.width as i64 - dx).max(0) as usize;
-            for x in xa..xb.max(xa) {
-                let mut s = srow[(x as i64 + dx) as usize];
-                if sampling == Sampling::Bicubic {
-                    s = [s[0].max(0.0), s[1].max(0.0), s[2].max(0.0), s[3].max(0.0)];
-                }
-                if s[3] <= 0.0 {
-                    continue;
-                }
-                if op < 1.0 {
-                    for c in s.iter_mut() {
-                        *c *= op;
-                    }
-                }
-                row[x] = blend(row[x], s, x as u32, y as u32);
-                if let Some((l, inv)) = levels {
-                    crate::quantize_px(&mut row[x], l, inv);
-                }
-                changed.add(x);
-            }
-        } else {
-            let at = |i: usize| vec2(p0.x + step.x * i as f64, p0.y + step.y * i as f64);
-            let mut next = lo;
-            while next < hi {
-                let i = next;
-                next += 1;
-                let x = x0 + i;
-                let p = at(i);
-                if p.x < -1.0 || p.y < -1.0 || p.x > iw + 1.0 || p.y > ih + 1.0 {
-                    continue;
-                }
-                let mut s = match (sampling, clear) {
-                    (Sampling::Nearest, _) => img.get(p.x.floor() as i64, p.y.floor() as i64),
-                    (Sampling::Bilinear, Some(clear)) => match sample_bilinear_fast(img, clear, p.x, p.y) {
-                        Tap::Color(s) => s,
-                        Tap::Clear(tx, ty) => {
-                            let tap = |n: usize| at(i + n) - vec2(0.5, 0.5);
-                            next += same_tile((img.width, img.height), (tx, ty), step, hi - next, tap);
-                            continue;
-                        }
-                    },
-                    (Sampling::Bilinear, None) => img.sample_bilinear(p.x, p.y),
-                    (Sampling::Bicubic, _) => img.sample_bicubic(p.x, p.y),
-                };
-                if s[3] <= 0.0 {
-                    continue;
-                }
-                if op < 1.0 {
-                    for c in s.iter_mut() {
-                        *c *= op;
-                    }
-                }
-                row[x] = blend(row[x], s, x as u32, y as u32);
-                if let Some((l, inv)) = levels {
-                    crate::quantize_px(&mut row[x], l, inv);
-                }
-                changed.add(x);
-            }
+        let (mut at, hi) = self.visible(y);
+        while at < hi {
+            let n = RUN.min(hi - at);
+            let mut samples = [[0.0; 4]; RUN];
+            let next = self.sample(y, at, hi, &mut samples[..n]);
+            run(self.x0 + at, &samples[..n]);
+            at = next;
         }
         changed
+    }
+
+    /// The samples from column `at` (counted from `x0`) of row `y` on; the next column that may
+    /// have a visible one. Clear ones are left as they are.
+    #[inline(always)]
+    fn sample(&self, y: usize, at: usize, hi: usize, samples: &mut [Px]) -> usize {
+        let AffineRow { img, clear, sampling, .. } = *self;
+        let (m, p0) = (self.inv.0, self.start(y));
+        let step = vec2(m[0][0], m[1][0]);
+        let (iw, ih) = (img.width as f64, img.height as f64);
+        let place = |i: usize| vec2(p0.x + step.x * i as f64, p0.y + step.y * i as f64);
+        let mut next = at;
+        while next < at + samples.len() {
+            let i = next;
+            next += 1;
+            let p = place(i);
+            if p.x < -1.0 || p.y < -1.0 || p.x > iw + 1.0 || p.y > ih + 1.0 {
+                continue;
+            }
+            samples[i - at] = match (sampling, clear) {
+                (Sampling::Nearest, _) => img.get(p.x.floor() as i64, p.y.floor() as i64),
+                (Sampling::Bilinear, Some(clear)) => match sample_bilinear_fast(img, clear, p.x, p.y) {
+                    Tap::Color(s) => s,
+                    Tap::Clear(tx, ty) => {
+                        let tap = |n: usize| place(i + n) - vec2(0.5, 0.5);
+                        next += same_tile((img.width, img.height), (tx, ty), step, hi - next, tap);
+                        continue;
+                    }
+                },
+                (Sampling::Bilinear, None) => img.sample_bilinear(p.x, p.y),
+                (Sampling::Bicubic, _) => img.sample_bicubic(p.x, p.y),
+            };
+        }
+        next
     }
 }
 
 /// Blend visible source samples and return the rectangle of changed pixels.
-fn affine_rows(
-    dst: &mut Image,
-    img: &Image,
-    tiles: &mut Option<ClearTiles>,
-    inv: &Mat3,
-    rows: AffineRows,
-    blend: impl Fn(Px, Px, u32, u32) -> Px + Sync,
-) -> [usize; 4] {
+fn affine_rows(dst: &mut Image, img: &Image, tiles: &mut Option<ClearTiles>, inv: &Mat3, rows: AffineRows, mix: &impl Mix) -> [usize; 4] {
     let AffineRows { sampling, opacity, quantize, bounds: [x0, x1, y0, y1], cols } = rows;
     let levels = quantize.map(|l| (l, 1.0 / l));
     let w = dst.width as usize;
@@ -443,17 +487,10 @@ fn affine_rows(
         .skip(y0)
         .take(y1 - y0)
         .map(|(y, row)| {
-            let changed = warp.draw(y, row, &blend);
+            let changed = warp.draw(y, row, mix);
             if changed.a < changed.b { [changed.a, y, changed.b, y + 1] } else { empty }
         })
         .reduce(|| empty, union)
-}
-
-/// Normal blending of premultiplied pixels.
-#[inline(always)]
-fn over(d: Px, s: Px) -> Px {
-    let k = 1.0 - s[3];
-    [s[0] + d[0] * k, s[1] + d[1] * k, s[2] + d[2] * k, s[3] + d[3] * k]
 }
 
 /// Rows of the destination that [`draw_warps`] finishes at a time: few enough for a processor's
@@ -463,6 +500,8 @@ const BAND: usize = 16;
 /// A warp to draw later, with others: see [`draw_warps`].
 pub struct Warp<S> {
     src: S,
+    /// The source in bytes, when it is known that way too.
+    bytes: Option<Arc<Bytes>>,
     /// The source at a smaller size, for a warp that shrinks it.
     reduced: Option<Image>,
     clear: Option<ClearTiles>,
@@ -476,7 +515,7 @@ pub struct Warp<S> {
 
 /// What becomes of a warp that should be drawn later.
 pub enum Planned<S> {
-    Later(Warp<S>),
+    Later(Box<Warp<S>>),
     /// It changes nothing.
     Nothing,
     /// It has to be drawn at once, by [`composite_warp_changed`].
@@ -485,20 +524,33 @@ pub enum Planned<S> {
 
 impl<S: AsRef<Image>> Warp<S> {
     /// [`composite_warp_changed`] onto a `width` x `height` image, for later. Everything it draws is
-    /// quantised as it is there.
-    pub fn plan((width, height): (u32, u32), src: S, m: &Mat3, opts: &WarpOpts, quantize: Option<f32>) -> Planned<S> {
+    /// quantised as it is there. `bytes`: the source's, where they are known.
+    pub fn plan((width, height): (u32, u32), src: S, bytes: Option<Arc<Bytes>>, m: &Mat3, opts: &WarpOpts, quantize: Option<f32>) -> Planned<S> {
         let img = src.as_ref();
         if width == 0 || height == 0 || opts.opacity <= 0.0 {
             return Planned::Nothing;
         }
-        let Some(mut inv) = m.inverse().filter(|i| i.is_affine() && !opts.mode.is_stencil() && !img.is_empty()) else { return Planned::Now(src) };
+        let Some(mut inv) = m.inverse().filter(|_| !opts.mode.is_stencil() && !img.is_empty()) else { return Planned::Now(src) };
         let Some(Landing { x, y, cols }) = Landing::new((width, height), img, m, opts.clip) else { return Planned::Nothing };
         let mut reduced = None;
         for _ in 0..warp_level(m, &mut inv, img.width, img.height) {
             reduced = Some(half(reduced.as_ref().unwrap_or(img)));
         }
+        // (once the inverse is the smaller size's: an extreme one may overflow on the way)
+        if !inv.is_affine() {
+            return Planned::Now(src);
+        }
         let clear = (opts.sampling == Sampling::Bilinear && !is_whole_shift(&inv)).then(|| ClearTiles::new(reduced.as_ref().unwrap_or(img)));
-        Planned::Later(Warp { reduced, clear, inv, opts: *opts, quantize, x, y, cols, src })
+        let bytes = bytes.filter(|b| {
+            let fits = b.width == img.width && b.px.len() == img.data.len();
+            fits && Self::reads_bytes(&inv, opts)
+        });
+        Planned::Later(Box::new(Warp { bytes, reduced, clear, inv, opts: *opts, quantize, x, y, cols, src }))
+    }
+
+    /// Whether a warp by `m` can take its source's bytes.
+    pub fn reads_bytes(m: &Mat3, opts: &WarpOpts) -> bool {
+        opts.mode == BlendMode::Normal && opts.opacity >= 1.0 && is_whole_shift(m)
     }
 
     /// Bytes of the source it keeps.
@@ -507,19 +559,24 @@ impl<S: AsRef<Image>> Warp<S> {
         self.reduced.as_ref().map_or(0, px) + px(self.src.as_ref())
     }
 
+    /// Whether what it draws is rounded to bytes.
+    pub fn draws_bytes(&self) -> bool {
+        self.quantize == Some(255.0)
+    }
+
     /// Draws what falls on the rows from `top` on in `band`, `width` pixels each.
-    fn band(&self, top: usize, band: &mut [Px], width: usize) {
+    fn band<D: Dot>(&self, top: usize, band: &mut [D], width: usize) {
         match self.opts.mode {
-            BlendMode::Normal => self.rows(top, band, width, |d, s, _, _| over(d, s)),
+            BlendMode::Normal => self.rows(top, band, width, &Over),
             mode @ (BlendMode::Dissolve | BlendMode::DancingDissolve) => {
                 let seed = self.opts.seed;
-                self.rows(top, band, width, |d, s, x, y| blend_pixel(mode, d, s, hash_noise(x, y, seed)));
+                self.rows(top, band, width, &Each(|d, s, x, y| blend_pixel(mode, d, s, hash_noise(x, y, seed))));
             }
-            mode => self.rows(top, band, width, |d, s, _, _| blend_pixel(mode, d, s, 0.5)),
+            mode => self.rows(top, band, width, &Each(|d, s, _, _| blend_pixel(mode, d, s, 0.5))),
         }
     }
 
-    fn rows(&self, top: usize, band: &mut [Px], width: usize, blend: impl Fn(Px, Px, u32, u32) -> Px) {
+    fn rows<D: Dot>(&self, top: usize, band: &mut [D], width: usize, mix: &impl Mix) {
         let warp = AffineRow {
             img: self.reduced.as_ref().unwrap_or(self.src.as_ref()),
             clear: self.clear.as_ref(),
@@ -531,9 +588,43 @@ impl<S: AsRef<Image>> Warp<S> {
             x1: self.x.end,
             cols: self.cols.clone(),
         };
-        for (y, row) in band.chunks_exact_mut(width).enumerate().map(|(i, row)| (top + i, row)).filter(|(y, _)| self.y.contains(y)) {
-            warp.draw(y, row, &blend);
+        let first = self.y.start.saturating_sub(top);
+        let rows = self.y.end.saturating_sub(top).saturating_sub(first);
+        for (i, row) in band.chunks_exact_mut(width).enumerate().skip(first).take(rows) {
+            match (&self.bytes, D::bytes(row)) {
+                (Some(bytes), Some(row)) => bytes_row(&warp, bytes, top + i, row),
+                _ => {
+                    warp.draw(top + i, row, mix);
+                }
+            }
         }
+    }
+}
+
+/// [`AffineRow::draw`] of an opaque whole shift on a byte canvas, from the source's bytes where they
+/// draw the same.
+fn bytes_row(warp: &AffineRow<'_>, bytes: &Bytes, y: usize, row: &mut [[u8; 4]]) {
+    let Some((cols, from)) = warp.shifted(y) else { return };
+    let width = bytes.width as usize;
+    let line = from / width;
+    let same = &bytes.same[line * width.div_ceil(BLOCK)..];
+    let (mut x, mut at) = (cols.start, from - line * width);
+    while x < cols.end {
+        // (blocks alike are drawn together)
+        let alike = same[at / BLOCK];
+        let mut end = (at / BLOCK + 1) * BLOCK;
+        while end - at < cols.end - x && same[end / BLOCK] == alike {
+            end += BLOCK;
+        }
+        let n = (end - at).min(cols.end - x);
+        let src = line * width + at;
+        if alike {
+            over_bytes(&mut row[x..x + n], &bytes.px[src..src + n]);
+        } else {
+            over_row(&mut row[x..x + n], &warp.img.data[src..src + n], 1.0, None);
+        }
+        x += n;
+        at += n;
     }
 }
 
@@ -541,44 +632,36 @@ impl<S: AsRef<Image>> Warp<S> {
 /// of them on all of `dst` in turn; but a row is finished before the next ones are begun, so `dst`
 /// goes through memory once instead of once for each warp.
 pub fn draw_warps<S: AsRef<Image> + Sync>(dst: &mut Image, warps: &[Warp<S>]) {
-    let w = dst.width as usize;
-    if warps.is_empty() || w == 0 {
+    draw_bands(&mut dst.data, dst.width as usize, warps, |_| ());
+}
+
+/// [`draw_warps`] on a canvas of bytes, `width` to a row, for warps that all draw them
+/// ([`Warp::draws_bytes`]). With `to`, the canvas becomes the bytes of the image it was.
+pub fn draw_warps_bytes<S: AsRef<Image> + Sync>(dst: &mut [[u8; 4]], width: u32, warps: &[Warp<S>], to: Option<Pack>) {
+    draw_bands(dst, width as usize, warps, |band| {
+        if let Some(to) = to {
+            to.convert(band);
+        }
+    });
+}
+
+fn draw_bands<D: Dot, S: AsRef<Image> + Sync>(dst: &mut [D], width: usize, warps: &[Warp<S>], done: impl Fn(&mut [D]) + Sync) {
+    if width == 0 {
         return;
     }
-    dst.data.par_chunks_mut(w * BAND).enumerate().for_each(|(i, band)| {
-        for warp in warps {
-            warp.band(i * BAND, band, w);
+    // (a band looks only at the warps that land on it: there may be thousands of small ones)
+    let mut on: Vec<Vec<u32>> = vec![Vec::new(); dst.len().div_ceil(width * BAND)];
+    for (i, warp) in warps.iter().enumerate() {
+        for band in on.iter_mut().take(warp.y.end.div_ceil(BAND)).skip(warp.y.start / BAND) {
+            band.push(i as u32);
         }
-    });
-}
-
-thread_local! {
-    /// The rows [`pack_warps`] draws on, kept for the next ones.
-    static ROWS: std::cell::Cell<Vec<Px>> = const { std::cell::Cell::new(Vec::new()) };
-}
-
-/// The bytes of a `width` x `height` image, `below` (clear when `None`), after [`draw_warps`]. Only
-/// a few rows of it exist as pixels at any time.
-pub fn pack_warps<S: AsRef<Image> + Sync>((width, height): (u32, u32), below: Option<&Image>, warps: &[Warp<S>], to: Pack) -> Vec<u8> {
-    let w = width as usize;
-    let mut out = vec![0u8; w * height as usize * 4];
-    if out.is_empty() {
-        return out;
     }
-    out.par_chunks_mut(w * 4 * BAND).enumerate().for_each(|(i, out)| {
-        let mut band = ROWS.take();
-        band.clear();
-        match below {
-            Some(img) => band.extend_from_slice(&img.data[i * BAND * w..][..out.len() / 4]),
-            None => band.resize(out.len() / 4, [0.0; 4]),
+    dst.par_chunks_mut(width * BAND).zip(on).enumerate().for_each(|(i, (band, on))| {
+        for warp in on {
+            warps[warp as usize].band(i * BAND, band, width);
         }
-        for warp in warps {
-            warp.band(i * BAND, &mut band, w);
-        }
-        to.write(&band, out);
-        ROWS.set(band);
+        done(band);
     });
-    out
 }
 
 /// Where a warp lands.
@@ -664,7 +747,7 @@ fn composite_warp_impl(
             tiles,
             &inv,
             AffineRows { sampling: opts.sampling, opacity: 1.0, quantize: None, bounds: [x0, x1, y0, y1], cols: cols.clone() },
-            |d, s, _, _| [d[0] + s[0] * k, d[1] + s[1] * k, d[2] + s[2] * k, d[3] + s[3] * k],
+            &Each(|d: Px, s: Px, _, _| [d[0] + s[0] * k, d[1] + s[1] * k, d[2] + s[2] * k, d[3] + s[3] * k]),
         );
         return changed(r);
     }
@@ -676,7 +759,7 @@ fn composite_warp_impl(
                 tiles,
                 &inv,
                 AffineRows { sampling: opts.sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1], cols: cols.clone() },
-                |d, s, _, _| over(d, s),
+                &Over,
             ),
             BlendMode::Dissolve | BlendMode::DancingDissolve => {
                 let seed = opts.seed;
@@ -686,7 +769,7 @@ fn composite_warp_impl(
                     tiles,
                     &inv,
                     AffineRows { sampling: opts.sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1], cols: cols.clone() },
-                    |d, s, x, y| blend_pixel(mode, d, s, hash_noise(x, y, seed)),
+                    &Each(|d, s, x, y| blend_pixel(mode, d, s, hash_noise(x, y, seed))),
                 )
             }
             _ => affine_rows(
@@ -695,7 +778,7 @@ fn composite_warp_impl(
                 tiles,
                 &inv,
                 AffineRows { sampling: opts.sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1], cols: cols.clone() },
-                |d, s, _, _| blend_pixel(mode, d, s, 0.5),
+                &Each(|d, s, _, _| blend_pixel(mode, d, s, 0.5)),
             ),
         };
         return changed(r);
@@ -928,8 +1011,8 @@ mod tests {
         let mut later = Vec::new();
         for (src, m, opts, quantize) in &warps {
             composite_warp_changed(&mut want, src, m, opts, *quantize);
-            match Warp::plan((160, 110), Borrowed(src), m, opts, *quantize) {
-                Planned::Later(warp) => later.push(warp),
+            match Warp::plan((160, 110), Borrowed(src), None, m, opts, *quantize) {
+                Planned::Later(warp) => later.push(*warp),
                 Planned::Nothing => assert!(m.0[0][2] > 1e3),
                 Planned::Now(_) => panic!("an affine warp can wait"),
             }
@@ -938,16 +1021,53 @@ mod tests {
         draw_warps(&mut got, &later);
         let bits = |img: &Image| img.data.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
         assert!(bits(&got) == bits(&want));
-        // Straight to bytes, from the first warp on and over an image some are drawn on already.
-        let mut below = Image::new(160, 110);
-        draw_warps(&mut below, &later[..2]);
-        for to in [Pack::Straight, Pack::Over([0.2, 0.4, 0.9])] {
-            assert!(pack_warps((160, 110), None, &later, to) == want.packed(to));
-            assert!(pack_warps((160, 110), Some(&below), &later[2..], to) == want.packed(to));
-        }
         // What can't wait says so.
         let stencil = WarpOpts { mode: BlendMode::StencilAlpha, ..Default::default() };
-        assert!(matches!(Warp::plan((160, 110), Borrowed(&thin), &turned, &stencil, None), Planned::Now(_)));
+        assert!(matches!(Warp::plan((160, 110), Borrowed(&thin), None, &turned, &stencil, None), Planned::Now(_)));
+    }
+
+    /// On a canvas of bytes, from float sources and from bytes, 8 bpc warps draw what they draw on a
+    /// float one; and the bytes made of it are the image's.
+    #[test]
+    fn byte_canvases_match_float_ones() {
+        let edges = sparse_image(150, 97);
+        let mut whole = sparse_image(131, 90);
+        whole.quantize(255.0);
+        let mut mixed = sparse_image(170, 130);
+        mixed.data.iter_mut().enumerate().for_each(|(i, p)| {
+            if i % 170 < 90 {
+                *p = [0.3, 0.71, i as f32 / 40_000.0, 1.0];
+            }
+        });
+        let turned = Mat3::translate(vec2(80.0, 60.0)) * Mat3::rotate_deg(33.0) * Mat3::translate(vec2(-70.0, -45.0));
+        let shift = |x, y| Mat3::translate(vec2(x, y));
+        let clip = Some(Rect::new(20.0, 10.0, 121.0, 77.0));
+        let warps = [
+            (&mixed, shift(-7.0, 2.0), WarpOpts::default()),
+            (&whole, shift(33.0, -5.0), WarpOpts::default()),
+            (&edges, turned, WarpOpts { opacity: 0.55, ..Default::default() }),
+            (&whole, shift(-3.0, 40.0), WarpOpts { clip, ..Default::default() }),
+            (&mixed, shift(11.0, 9.0), WarpOpts { mode: BlendMode::Screen, ..Default::default() }),
+            (&edges, shift(5.0, 60.0), WarpOpts { sampling: Sampling::Bicubic, ..Default::default() }),
+        ];
+        let mut want = Image::new(160, 110);
+        let mut later = Vec::new();
+        for (src, m, opts) in &warps {
+            composite_warp_changed(&mut want, src, m, opts, Some(255.0));
+            let bytes = Bytes::new(src).map(Arc::new);
+            assert_eq!(bytes.is_some(), !std::ptr::eq(*src, &raw const edges));
+            let Planned::Later(warp) = Warp::plan((160, 110), Borrowed(src), bytes, m, opts, Some(255.0)) else { panic!("it can wait") };
+            later.push(*warp);
+        }
+        let mut got = vec![[0; 4]; 160 * 110];
+        draw_warps_bytes(&mut got, 160, &later[..3], None);
+        draw_warps_bytes(&mut got, 160, &later[3..], None);
+        assert!(got.iter().map(|p| crate::expand_u8(*p)).eq(want.data.iter().copied()));
+        for to in [Pack::Straight, Pack::Over([0.2, 0.4, 0.9])] {
+            let mut packed = vec![[0; 4]; 160 * 110];
+            draw_warps_bytes(&mut packed, 160, &later, Some(to));
+            assert!(packed.as_flattened() == want.packed(to));
+        }
     }
 
     struct Borrowed<'a>(&'a Image);

@@ -860,13 +860,19 @@ impl<'a> Cx<'a> {
             self.draw_nested(comp, &ks_new);
             // (parts and whole frames side by side: one after the other would leave cores idle)
             let part_of = |k: u64| draw.iter().find_map(|(first, d)| if let Damage::Rect(rect) = d { (*first == k).then_some(*rect) } else { None });
+            let ended = |px| {
+                if let Some(a) = self.job.accel {
+                    a.frame_end();
+                }
+                px
+            };
             let pixels = |k: u64, on| match part_of(k) {
                 Some(rect) => {
                     let img = r.comp_region(self.job.comp, time(k)?, rect);
-                    Some(self.pixels(&img, comp, channels, rect.x1 - rect.x0, rect.y1 - rect.y0))
+                    Some(ended(self.pixels(&img, comp, channels, rect.x1 - rect.x0, rect.y1 - rect.y0)))
                 }
                 None => Some(match (time(k), self.pack(comp, channels)) {
-                    (Some(t), Some(to)) => r.comp_frame_cpu_packed(self.job.comp, t, to),
+                    (Some(t), Some(to)) => ended(r.comp_frame_cpu_packed(self.job.comp, t, to)),
                     _ => self.pixels(&self.frame_on(comp, k, on), comp, channels, w, h),
                 }),
             };

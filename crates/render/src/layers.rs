@@ -609,8 +609,12 @@ impl<'a> Renderer<'a> {
     /// [`Self::place`], returning the target pixels it changed when the warp tracked them (then
     /// also quantised to `quantize` levels; see [`composite_warp_changed`]).
     fn place_changed(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, target: &mut Image, blend: PlacementBlend) -> Option<[u32; 4]> {
+        self.place_at(buf, target, &self.placement(ctx, layer, buf), blend)
+    }
+
+    /// [`Self::place_changed`] where the layer is known to land.
+    fn place_at(&self, buf: &Buf, target: &mut Image, pl: &Placement, blend: PlacementBlend) -> Option<[u32; 4]> {
         let PlacementBlend { mode, opacity, quantize } = blend;
-        let pl = self.placement(ctx, layer, buf);
         let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: self.clip.map(|c| c.to_rect()) };
         if let [m] = pl.matrices.as_slice() {
             return composite_warp_changed(target, &buf.img, m, &opts, quantize);
@@ -678,18 +682,27 @@ impl<'a> Renderer<'a> {
             // footprint is still needed when it doesn't, or when no pixel needs quantising.
             let footprint = self.footprint(ctx, layer, &st.body, opacity, blank);
             let quantize = if footprint == Region::Empty { None } else { self.pipe.levels };
-            match self.later(ctx, layer, &st.body, (canvas.width, canvas.height), PlacementBlend { mode: layer.blend_mode, opacity, quantize }) {
-                // (what the canvas draws later is quantised as well)
-                Some(warp) => {
-                    if let Some(warp) = warp {
-                        canvas.draw(warp);
-                    }
-                    Region::Empty
+            let blend = PlacementBlend { mode: layer.blend_mode, opacity, quantize };
+            // (a profile times each layer's drawing)
+            let placed = (!self.has_matte(ctx, layer) && !layer.preserve_transparency && self.profile.is_none()).then(|| self.placement(ctx, layer, &st.body));
+            // Everything the canvas draws later it rounds as well: where the footprint says there is
+            // nothing to round, that changes nothing.
+            let later =
+                placed.as_ref().and_then(|pl| self.later(&st, (canvas.width, canvas.height), pl, PlacementBlend { quantize: self.pipe.levels, ..blend }));
+            if let Some(warp) = later {
+                if let Some(warp) = warp {
+                    canvas.draw(*warp);
                 }
-                None => match self.composite_layer(ctx, layer, &st.body, canvas.image(), opacity, quantize) {
+                Region::Empty
+            } else {
+                let drawn = match &placed {
+                    Some(pl) => self.place_at(&st.body, canvas.image(), pl, blend),
+                    None => self.composite_layer(ctx, layer, &st.body, canvas.image(), opacity, quantize),
+                };
+                match drawn {
                     Some(_) if quantize.is_some() => Region::Empty,
                     drawn => narrow(footprint, drawn),
-                },
+                }
             }
         } else {
             self.composite_styled(ctx, layer, &st, canvas.image(), opacity);
@@ -770,21 +783,21 @@ impl<'a> Renderer<'a> {
 
     /// How to place a plain layer on a canvas of `size` once more layers are ready, when that is all
     /// there is to it. `Some(None)`: there is nothing to draw.
-    fn later(&self, ctx: &EvalCtx, layer: &Layer, buf: &Arc<Buf>, size: (u32, u32), blend: PlacementBlend) -> Option<Option<Warp<Source>>> {
-        let matte = layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some());
-        // (a profile times each layer's drawing)
-        if matte || layer.preserve_transparency || self.profile.is_some() {
-            return None;
-        }
+    fn later(&self, st: &StyledLayer, size: (u32, u32), pl: &Placement, blend: PlacementBlend) -> Option<Option<Box<Warp<Source>>>> {
         let PlacementBlend { mode, opacity, quantize } = blend;
-        let pl = self.placement(ctx, layer, buf);
         let [m] = pl.matrices.as_slice() else { return None };
         let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: self.clip.map(|c| c.to_rect()) };
-        match Warp::plan(size, Source(buf.clone()), m, &opts, quantize) {
+        let bytes = || self.cache?.bytes_of(st.key?, &st.body);
+        let bytes = if quantize == Some(255.0) && Warp::<Source>::reads_bytes(m, &opts) { bytes() } else { None };
+        match Warp::plan(size, Source(st.body.clone()), bytes, m, &opts, quantize) {
             Planned::Later(warp) => Some(Some(warp)),
             Planned::Nothing => Some(None),
             Planned::Now(_) => None,
         }
+    }
+
+    fn has_matte(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some())
     }
 
     /// Composite a plain layer; returns the canvas pixels it changed when they are known (then

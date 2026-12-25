@@ -10,9 +10,12 @@ pub mod channels3d;
 pub mod cuts;
 pub mod flow;
 pub mod inpaint;
+mod over;
 pub mod scopes;
 pub mod warp;
 pub mod yuv;
+
+pub use over::Bytes;
 
 use effectcraft_color::{BlendMode, blend_pixel};
 use rayon::prelude::*;
@@ -75,7 +78,7 @@ fn round_half_up(v: f32) -> f32 {
         v.floor()
     } else if cfg!(target_arch = "x86_64") {
         let n = (v + WHOLE) - WHOLE;
-        if n > v { n - 1.0 } else { n }
+        n - if n > v { 1.0 } else { 0.0 }
     } else {
         v as u32 as f32
     }
@@ -124,6 +127,23 @@ impl Pack {
                 let k = 1.0 - p[3].clamp(0.0, 1.0);
                 [byte(p[0] + bg[0] * k), byte(p[1] + bg[1] * k), byte(p[2] + bg[2] * k), 255]
             }),
+        }
+    }
+}
+
+impl Pack {
+    /// Turn an 8 bpc canvas (premultiplied) into the bytes of its image.
+    pub(crate) fn convert(self, px: &mut [[u8; 4]]) {
+        for px in px.chunks_mut(16) {
+            // (opaque pixels are the same either way)
+            if px.iter().fold(255, |all, p| all & p[3]) == 255 {
+                continue;
+            }
+            let mut float = [[0.0; 4]; 16];
+            for (f, p) in float.iter_mut().zip(px.iter()) {
+                *f = expand_u8(*p);
+            }
+            self.write(&float[..px.len()], px.as_flattened_mut());
         }
     }
 }

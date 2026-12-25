@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use effectcraft_effects::Buf;
-use effectcraft_raster::warp::{Warp, draw_warps, pack_warps};
-use effectcraft_raster::{Image, Pack};
+use effectcraft_raster::warp::{Warp, draw_warps, draw_warps_bytes};
+use effectcraft_raster::{Image, Pack, expand_u8, quantize_px_u8};
+use rayon::prelude::*;
 
 /// A layer's pixels, kept until they are drawn.
 pub(crate) struct Source(pub Arc<Buf>);
@@ -20,55 +21,118 @@ impl AsRef<Image> for Source {
 pub(crate) struct Canvas {
     pub width: u32,
     pub height: u32,
-    /// (empty while nothing is drawn)
-    img: Image,
+    /// What was drawn so far (nothing yet when neither is there): the pixels of an 8 bpc comp in
+    /// bytes, a quarter of the size, or an image.
+    px: Option<Vec<[u8; 4]>>,
+    img: Option<Image>,
     waiting: Vec<Warp<Source>>,
     /// Bytes of the layers that wait.
     bytes: usize,
 }
 
 /// Bytes of layers that may wait, in canvases: they would otherwise be freed one by one.
-const WAITING: usize = 3;
+const WAITING: usize = 1;
 
 impl Canvas {
     /// A clear one.
     pub fn new(width: u32, height: u32) -> Canvas {
-        Canvas { width, height, img: Image::new(0, 0), waiting: Vec::new(), bytes: 0 }
+        Canvas { width, height, px: None, img: None, waiting: Vec::new(), bytes: 0 }
     }
 
     pub fn of(img: Image) -> Canvas {
-        Canvas { width: img.width, height: img.height, img, waiting: Vec::new(), bytes: 0 }
+        Canvas { width: img.width, height: img.height, px: None, img: Some(img), waiting: Vec::new(), bytes: 0 }
+    }
+
+    fn pixels(&self) -> usize {
+        (self.width as usize).saturating_mul(self.height as usize)
     }
 
     /// Draw a layer on top, now or later.
     pub fn draw(&mut self, warp: Warp<Source>) {
+        let limit = self.pixels().saturating_mul(size_of::<effectcraft_raster::Px>()).saturating_mul(WAITING);
+        if self.bytes.saturating_add(warp.bytes()) > limit {
+            self.draw_waiting(None);
+        }
         self.bytes = self.bytes.saturating_add(warp.bytes());
         self.waiting.push(warp);
-        let canvas = (self.width as usize).saturating_mul(self.height as usize).saturating_mul(size_of::<effectcraft_raster::Px>());
-        if self.bytes > canvas.saturating_mul(WAITING) {
-            self.image();
+        if self.bytes > limit {
+            self.draw_waiting(None);
         }
+    }
+
+    /// Draw the layers that wait. With `to`, bytes become those of the image they were.
+    fn draw_waiting(&mut self, to: Option<Pack>) {
+        let waiting = std::mem::take(&mut self.waiting);
+        self.bytes = 0;
+        if waiting.is_empty() && to.is_none() {
+            return;
+        }
+        if waiting.iter().all(Warp::draws_bytes) && self.img.is_none() {
+            let pixels = self.pixels();
+            let px = self.px.get_or_insert_with(|| vec![[0; 4]; pixels]);
+            draw_warps_bytes(px, self.width, &waiting, to);
+        } else {
+            draw_warps(self.as_image(), &waiting);
+        }
+    }
+
+    /// What was drawn so far, as an image.
+    fn as_image(&mut self) -> &mut Image {
+        let (w, h, px) = (self.width, self.height, self.px.take());
+        self.img.get_or_insert_with(|| {
+            let mut img = Image::new(w, h);
+            if let Some(px) = px {
+                img.data.par_iter_mut().zip(&px).with_min_len(4096).for_each(|(to, p)| *to = expand_u8(*p));
+            }
+            img
+        })
     }
 
     /// The image with all that was drawn so far.
     pub fn image(&mut self) -> &mut Image {
-        if (self.img.width, self.img.height) != (self.width, self.height) {
-            self.img = Image::new(self.width, self.height);
-        }
-        draw_warps(&mut self.img, &self.waiting);
-        self.waiting.clear();
-        self.bytes = 0;
-        &mut self.img
+        self.draw_waiting(None);
+        self.as_image()
     }
 
-    /// The bytes of [`Canvas::finish`]. The image need not exist for them.
-    pub fn pack(self, to: Pack) -> Vec<u8> {
-        let below = ((self.img.width, self.img.height) == (self.width, self.height)).then_some(&self.img);
-        pack_warps((self.width, self.height), below, &self.waiting, to)
+    /// The bytes of [`Canvas::finish`]. The image need not exist for them, if all layers of an 8 bpc
+    /// comp only had to be placed.
+    pub fn pack(mut self, to: Pack) -> Vec<u8> {
+        let packed = self.waiting.iter().all(Warp::draws_bytes);
+        if packed {
+            self.to_bytes();
+            self.draw_waiting(Some(to));
+        }
+        match self.px.take() {
+            Some(px) if packed => px.into_flattened(),
+            px => Canvas { px, ..self }.finish().packed(to),
+        }
+    }
+
+    /// Keep the image in bytes if they hold all of it, for the layers that wait: those are then drawn
+    /// faster.
+    fn to_bytes(&mut self) {
+        if !self.waiting.is_empty()
+            && let Some(px) = self.img.as_ref().and_then(exact_bytes)
+        {
+            (self.px, self.img) = (Some(px), None);
+        }
     }
 
     pub fn finish(mut self) -> Image {
-        self.image();
-        self.img
+        std::mem::take(self.image())
     }
+}
+
+/// The pixels of an 8 bpc image in bytes; `None` if there is one they don't hold.
+fn exact_bytes(img: &Image) -> Option<Vec<[u8; 4]>> {
+    let mut px = vec![[0; 4]; img.data.len()];
+    let same = px.par_chunks_mut(4096).zip(img.data.par_chunks(4096)).all(|(to, from)| {
+        let mut same = true;
+        for (to, p) in to.iter_mut().zip(from) {
+            *to = quantize_px_u8(*p);
+            same &= expand_u8(*to) == *p;
+        }
+        same
+    });
+    same.then_some(px)
 }
