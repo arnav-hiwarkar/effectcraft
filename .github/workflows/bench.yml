@@ -13,9 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: base, ref: 10wh/base, flags: '' }
-          - { name: all, ref: 10wh/all, flags: '' }
-          - { name: h264, ref: 10wh/all, flags: '', patch: craft-libs-h264 }
+          - { name: mi, ref: 10wh/mimalloc, flags: '', patch: craft-libs-h264 }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -69,7 +67,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [head-demo, head-moving, head-moving4k, head-title, head-title4k, head-cards, head-cards4k, head-grid, head-zoom] }
+      matrix: { part: [prof-moving, prof-demo, prof-title, prof-grid] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

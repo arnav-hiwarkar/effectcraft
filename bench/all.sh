@@ -2,7 +2,7 @@
 # One part of the measurements: exports with each build or allocator interleaved, or profiles.
 D=$(dirname "$0"); mkdir -p $BENCH/proj $BENCH/out; L=/usr/lib/x86_64-linux-gnu
 R="timeout 900 python3 $D/run.py"
-[ -e $BENCH/cli-base ] || cp $BENCH/cli-all $BENCH/cli-base
+[ -e $BENCH/cli-base ] || cp $BENCH/cli-all $BENCH/cli-base || cp $BENCH/cli-mi $BENCH/cli-base
 python3 $D/gen.py $BENCH/cli-base
 case $1 in
 profile)
@@ -34,6 +34,18 @@ formats)
 all-*)
   fs='h264 prores png'; case $1 in all-a) ps='demo grid';; all-b) ps='moving moving4k cards';; all-c) ps='title titlemb cards4k zoom';; *) ps='moving'; fs='hevc webm av1';; esac
   for rep in 1 2 3; do for p in $ps; do for f in $fs; do for b in base basev2 all allv3; do $R $b cli-$b $p $f; done; done; done; done;;
+prof-*)
+  P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}; p=${1#prof-}
+  if [ $p = demo ]; then S=(--demo --comp "EffectCraft Intro"); else S=(--project $BENCH/proj/$p.ecproj --comp Main); fi
+  for f in h264 png; do
+    e=mp4; [ $f = png ] && e=png
+    o=$BENCH/out/p-$p.$e; [ $f = png ] && { mkdir -p $BENCH/out/s; o="$BENCH/out/s/f_[#####].png"; }
+    $P record -q -F 499 -g -e cpu-clock -o $BENCH/perf.data $BENCH/cli-mi render "${S[@]}" --out "$o" --format $f 2>&1 | tail -2
+    echo "-- $p $f"
+    $P report -i $BENCH/perf.data --no-children -g none --percent-limit 0.6 --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | cut -c1-240
+    echo "-- $p $f by caller"
+    $P report -i $BENCH/perf.data --children -g none --percent-limit 2 --stdio 2>/dev/null | grep -v '^#' | grep effectcraft_ | cut -c1-240 | head -60
+  done;;
 head-*)
   for rep in 1 2 3; do for f in h264 prores png; do for b in base all h264; do $R $b cli-$b ${1#head-} $f; done; done; done;;
 mi-*)

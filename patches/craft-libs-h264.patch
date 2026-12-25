@@ -1,19 +1,262 @@
+diff --git a/crates/video/src/h264/encode/dsp.rs b/crates/video/src/h264/encode/dsp.rs
+index 051323ba65..dac7c8443d 100644
+--- a/crates/video/src/h264/encode/dsp.rs
++++ b/crates/video/src/h264/encode/dsp.rs
+@@ -156,6 +156,10 @@ pub fn satd<P: Pixel>(a: &[P], sa: usize, b: &[P], sb: usize, w: usize, h: usize
+     let mut total = 0;
+     for by in (0..h).step_by(4) {
+         let (ao, bo) = (by * sa, by * sb);
++        // Often equal: what did not change, flat areas.
++        if (0..4).all(|r| a[ao + r * sa..][..w] == b[bo + r * sb..][..w]) {
++            continue;
++        }
+         match w {
+             16 => total += satd_strip::<P, 16, 8>(&a[ao..], sa, &b[bo..], sb),
+             8 => total += satd_strip_narrow::<P, 8>(&a[ao..], sa, &b[bo..], sb),
+@@ -181,17 +185,17 @@ pub fn ssd<P: Pixel>(a: &[P], sa: usize, b: &[P], sb: usize, w: usize, h: usize)
+ }
+ 
+ /// Variance*N (sum of squares minus square of sum / N) of a block.
+-pub fn block_var<P: Pixel>(a: &[P], sa: usize, w: usize, h: usize) -> u32 {
++pub fn block_var<P: Pixel, const W: usize>(a: &[P], sa: usize, h: usize) -> u32 {
+     let mut s = 0u32;
+     let mut ss = 0u32;
+     for r in 0..h {
+-        for &v in &a[r * sa..r * sa + w] {
++        for &v in a[r * sa..].first_chunk::<W>().into_iter().flatten() {
+             let v = v.get() as u32;
+             s += v;
+             ss += v * v;
+         }
+     }
+-    ss - ((s as u64 * s as u64) / (w * h) as u64) as u32
++    ss - ((s as u64 * s as u64) / (W * h) as u64) as u32
+ }
+ 
+ #[cfg(test)]
 diff --git a/crates/video/src/h264/encode/lookahead.rs b/crates/video/src/h264/encode/lookahead.rs
-index 81c47e756e..07097c8613 100644
+index 81c47e756e..af2418b96b 100644
 --- a/crates/video/src/h264/encode/lookahead.rs
 +++ b/crates/video/src/h264/encode/lookahead.rs
-@@ -104,6 +104,11 @@ pub fn complexity(cur: &LowRes, prev: Option<&LowRes>) -> Complexity {
+@@ -10,6 +10,8 @@ pub struct LowRes {
+     pub w: usize,
+     pub h: usize,
+     pub data: Vec<u8>,
++    /// The intra cost of each row of blocks, once [`complexity`] has looked at the picture.
++    intra: Vec<u64>,
+ }
+ 
+ impl LowRes {
+@@ -17,11 +19,10 @@ impl LowRes {
+         let (w, h) = (f.y.w / 2, f.y.h / 2);
+         let mut data = vec![0u8; w * h];
+         let row = |y: usize, out: &mut [u8]| {
+-            let r0 = f.y.idx(0, (2 * y) as isize);
+-            let r1 = f.y.idx(0, (2 * y + 1) as isize);
+-            for x in 0..w {
+-                let s = f.y.data[r0 + 2 * x].get() + f.y.data[r0 + 2 * x + 1].get() + f.y.data[r1 + 2 * x].get() + f.y.data[r1 + 2 * x + 1].get();
+-                out[x] = ((s + (2 << shift)) >> (2 + shift)).min(255) as u8;
++            let pairs = |y: usize| f.y.data[f.y.idx(0, y as isize)..].as_chunks::<2>().0;
++            for ((o, a), b) in out.iter_mut().zip(pairs(2 * y)).zip(pairs(2 * y + 1)) {
++                let s = a[0].get() + a[1].get() + b[0].get() + b[1].get();
++                *o = ((s + (2 << shift)) >> (2 + shift)).min(255) as u8;
+             }
+         };
+         #[cfg(feature = "threads")]
+@@ -33,7 +34,7 @@ impl LowRes {
+         for (y, r) in data.chunks_mut(w).enumerate() {
+             row(y, r);
+         }
+-        LowRes { w, h, data }
++        LowRes { w, h, data, intra: Vec::new() }
+     }
+ }
+ 
+@@ -45,22 +46,33 @@ pub struct Complexity {
+     pub inter: u64,
+ }
+ 
+-fn block_rows<F: Fn(usize) -> (u64, u64) + Sync + Send>(rows: usize, f: F) -> (u64, u64) {
++/// The inter cost of a block that is the same as in the previous frame.
++const UNCHANGED: u64 = 8;
++
++fn block_rows<F: Fn(usize) -> (u64, u64) + Sync + Send>(rows: usize, f: F) -> Vec<(u64, u64)> {
+     #[cfg(feature = "threads")]
+     {
+         use rayon::prelude::*;
+-        (0..rows).into_par_iter().map(f).reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
++        (0..rows).into_par_iter().map(f).collect()
+     }
+     #[cfg(not(feature = "threads"))]
+     {
+-        (0..rows).map(f).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
++        (0..rows).map(f).collect()
+     }
+ }
+ 
+-pub fn complexity(cur: &LowRes, prev: Option<&LowRes>) -> Complexity {
++pub fn complexity(cur: &mut LowRes, prev: Option<&LowRes>) -> Complexity {
+     let bw = cur.w / 8;
+     let bh = cur.h / 8;
+-    let (intra, inter) = block_rows(bh, |by| {
++    let costs = block_rows(bh, |by| {
++        // The rows of pixels these blocks and their predictions are made of did not change.
++        let rows = cur.w * (by * 8).saturating_sub(1)..cur.w * (by * 8 + 8);
++        if let Some(p) = prev.filter(|p| p.w == cur.w && p.h == cur.h)
++            && let Some(&intra) = p.intra.get(by)
++            && p.data[rows.clone()] == cur.data[rows]
++        {
++            return (intra, bw as u64 * UNCHANGED);
++        }
+         let mut ci = 0u64;
+         let mut cp = 0u64;
+         let mut blk = [0u8; 64];
+@@ -104,6 +116,11 @@ pub fn complexity(cur: &LowRes, prev: Option<&LowRes>) -> Complexity {
                      sad(&cur.data[base..], cur.w, &p.data[y as usize * p.w + x as usize..], p.w, 8, 8)
                  };
                  let mut bc = cost_at(0, 0);
 +                if bc == 0 {
 +                    // The block did not change: nothing costs less.
-+                    cp += 8;
++                    cp += UNCHANGED;
 +                    continue;
 +                }
                  for _ in 0..8 {
                      let c = bmv;
                      for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-2, 0), (2, 0), (0, -2), (0, 2)] {
+@@ -119,7 +136,7 @@ pub fn complexity(cur: &LowRes, prev: Option<&LowRes>) -> Complexity {
+                 }
+                 let x = (x0 as i32 + bmv.0) as usize;
+                 let y = (y0 as i32 + bmv.1) as usize;
+-                let inter_c = satd(&cur.data[base..], cur.w, &p.data[y * p.w + x..], p.w, 8, 8) as u64 + 8;
++                let inter_c = satd(&cur.data[base..], cur.w, &p.data[y * p.w + x..], p.w, 8, 8) as u64 + UNCHANGED;
+                 cp += inter_c.min(intra_c);
+             } else {
+                 cp += intra_c;
+@@ -127,7 +144,8 @@ pub fn complexity(cur: &LowRes, prev: Option<&LowRes>) -> Complexity {
+         }
+         (ci, cp)
+     });
+-    Complexity { intra, inter }
++    cur.intra = costs.iter().map(|c| c.0).collect();
++    Complexity { intra: cur.intra.iter().sum(), inter: costs.iter().map(|c| c.1).sum() }
+ }
+ 
+ /// Variance-based adaptive quantisation offsets per macroblock (QP units, mean ~0). Variances are measured
+@@ -138,11 +156,11 @@ pub fn aq_offsets<P: Pixel>(f: &Frame<P>, mbw: usize, mbh: usize, strength: f32,
+     let row = |my: usize, e: &mut [f32]| {
+         for mx in 0..mbw {
+             let i = f.y.idx((mx * 16) as isize, (my * 16) as isize);
+-            let vy = block_var(&f.y.data[i..], f.y.stride, 16, 16) as f32 / 256.0;
++            let vy = block_var::<P, 16>(&f.y.data[i..], f.y.stride, 16) as f32 / 256.0;
+             let iu = f.u.idx((mx * 8) as isize, (my * 8) as isize);
+-            let vu = block_var(&f.u.data[iu..], f.u.stride, 8, 8) as f32 / 64.0;
++            let vu = block_var::<P, 8>(&f.u.data[iu..], f.u.stride, 8) as f32 / 64.0;
+             let iv = f.v.idx((mx * 8) as isize, (my * 8) as isize);
+-            let vv = block_var(&f.v.data[iv..], f.v.stride, 8, 8) as f32 / 64.0;
++            let vv = block_var::<P, 8>(&f.v.data[iv..], f.v.stride, 8) as f32 / 64.0;
+             e[mx] = ((vy + 0.5 * (vu + vv)) / norm + 1.0).log2();
+         }
+     };
+@@ -158,3 +176,24 @@ pub fn aq_offsets<P: Pixel>(f: &Frame<P>, mbw: usize, mbh: usize, strength: f32,
+     let mean = e.iter().sum::<f32>() / e.len() as f32;
+     e.iter().map(|&v| (strength * (v - mean)).clamp(-8.0, 8.0)).collect()
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Rows of blocks taken over from the frame before cost what they would cost worked out.
++    #[test]
++    fn unchanged_rows_cost_the_same() {
++        let (w, h) = (64, 48);
++        let mut prev = LowRes { w, h, data: (0..w * h).map(|i| (i * 7919 % 251) as u8).collect(), intra: Vec::new() };
++        complexity(&mut prev, None);
++        // One pixel changes, in the last row of the third row of blocks: the fourth sees it too.
++        let mut cur = LowRes { w, h, data: prev.data.clone(), intra: Vec::new() };
++        cur.data[23 * w + 5] ^= 128;
++        let taken_over = complexity(&mut cur, Some(&prev));
++        prev.intra.clear();
++        let worked_out = complexity(&mut cur, Some(&prev));
++        assert_eq!((taken_over.intra, taken_over.inter), (worked_out.intra, worked_out.inter));
++        assert_ne!(taken_over.intra, complexity(&mut prev, None).intra);
++    }
++}
+diff --git a/crates/video/src/h264/encode/mod.rs b/crates/video/src/h264/encode/mod.rs
+index 2ebe89d3e1..1a97613ec9 100644
+--- a/crates/video/src/h264/encode/mod.rs
++++ b/crates/video/src/h264/encode/mod.rs
+@@ -792,8 +792,8 @@ impl<P: Pixel> Core<P> {
+         let (mbw, mbh, strength, shift) = (self.params.mbw, self.params.mbh, self.cfg.aq_strength, self.depth.shift);
+         let prev = self.prev_lowres.take();
+         let analyse = || {
+-            let lowres = LowRes::new(&src, shift);
+-            let cplx = lookahead::complexity(&lowres, prev.as_ref());
++            let mut lowres = LowRes::new(&src, shift);
++            let cplx = lookahead::complexity(&mut lowres, prev.as_ref());
+             (lowres, cplx)
+         };
+         let aq_of = || if use_aq { lookahead::aq_offsets(&src, mbw, mbh, strength, shift) } else { Vec::new() };
+@@ -914,11 +914,10 @@ impl<P: Pixel> Core<P> {
+         let down = 16 - u32::from(depth.bits);
+         let mut fr = self.new_frame();
+         for (k, (pl, stride, pw, ph)) in [(&mut fr.y, ys, w, h), (&mut fr.u, cs, cw, ch), (&mut fr.v, cs, cw, ch)].into_iter().enumerate() {
+-            let aw = pl.w;
++            let (aw, pad, line, lines) = (pl.w, pl.pad, pl.stride, pl.h);
+             let n = if semi && k > 0 { 2 * pw } else { pw };
+-            for y in 0..pl.h {
++            let import_row = |y: usize, line: &mut [P]| {
+                 let sy = y.min(ph - 1);
+-                let o = pl.idx(0, y as isize);
+                 let (a, b) = (sy * stride, sy * stride + n);
+                 let row = match (f, k) {
+                     (Source::Eight(f), 0) => Row::Eight(&f.y[a..b]),
+@@ -932,7 +931,7 @@ impl<P: Pixel> Core<P> {
+                     (Source::P010(f), 0) => Row::High(&f.y[a..b]),
+                     (Source::P010(f), c) => Row::HighPairs(&f.uv[a..b], c - 1),
+                 };
+-                let dst = &mut pl.data[o..o + pw];
++                let (dst, right) = line[pad..pad + aw].split_at_mut(pw);
+                 match row {
+                     // 8-bit samples scale up exactly: v << (BitDepth - 8).
+                     Row::Eight(r) => P::from_u8(dst, r, depth.shift),
+@@ -941,9 +940,17 @@ impl<P: Pixel> Core<P> {
+                     Row::High(r) => dst.iter_mut().zip(r).for_each(|(d, &s)| *d = P::of(i32::from(s >> down))),
+                     Row::HighPairs(r, c) => dst.iter_mut().zip(r[c..].iter().step_by(2)).for_each(|(d, &s)| *d = P::of(i32::from(s >> down))),
+                 }
+-                let last = pl.data[o + pw - 1];
+-                pl.data[o + pw..o + aw].fill(last);
++                right.fill(dst[pw - 1]);
++            };
++            let picture = &mut pl.data[pad * line..(pad + lines) * line];
++            #[cfg(feature = "threads")]
++            {
++                use rayon::prelude::*;
++                let bands = picture.par_chunks_mut(32 * line).enumerate();
++                self.pool.install(|| bands.for_each(|(b, band)| band.chunks_mut(line).enumerate().for_each(|(i, row)| import_row(32 * b + i, row))));
+             }
++            #[cfg(not(feature = "threads"))]
++            picture.chunks_mut(line).enumerate().for_each(|(y, row)| import_row(y, row));
+         }
+         Ok(fr)
+     }
+diff --git a/crates/video/src/h264/encode/picture.rs b/crates/video/src/h264/encode/picture.rs
+index 675ed27419..813ade1774 100644
+--- a/crates/video/src/h264/encode/picture.rs
++++ b/crates/video/src/h264/encode/picture.rs
+@@ -296,6 +296,12 @@ impl<P: Pixel> RefPic<P> {
+         for (p, out) in [(&self.frame.u, out_u), (&self.frame.v, out_v)] {
+             let s = p.stride;
+             let i0 = p.idx(xi, yi);
++            if fx == 0 && fy == 0 {
++                for r in 0..h {
++                    out[r * ostride..r * ostride + w].copy_from_slice(&p.data[i0 + r * s..i0 + r * s + w]);
++                }
++                continue;
++            }
+             for r in 0..h {
+                 let a = &p.data[i0 + r * s..i0 + r * s + w + 1];
+                 let b = &p.data[i0 + (r + 1) * s..i0 + (r + 1) * s + w + 1];
 diff --git a/crates/video/src/h264/encode/slice/residual.rs b/crates/video/src/h264/encode/slice/residual.rs
 index d8e41c9755..6d9b9046c0 100644
 --- a/crates/video/src/h264/encode/slice/residual.rs
