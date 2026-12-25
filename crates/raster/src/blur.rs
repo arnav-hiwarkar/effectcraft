@@ -667,6 +667,7 @@ mod tests {
         for (w, h) in [(53usize, 301usize), (3, 2), (1, 40), (64, 1), (130, 37)] {
             for margin in [0, 9] {
                 let mut img = Image::new(w as u32, h as u32);
+                img.data[..w / 2].fill([-0.0; 4]);
                 for y in margin..h.saturating_sub(margin).max(margin) {
                     for x in margin..w.saturating_sub(margin).max(margin) {
                         let v = crate::hash_noise(x as u32, y as u32, 3) * 3.0 - 0.4;

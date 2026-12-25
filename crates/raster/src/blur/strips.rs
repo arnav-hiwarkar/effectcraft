@@ -6,7 +6,8 @@ use rayon::prelude::*;
 
 /// Values worked on side by side along a row: four rows of pixels, or sixteen of a mask.
 const ROWS: usize = 16;
-/// Values worked on side by side along a column: eight columns of pixels, or 32 of a mask.
+/// Values worked on side by side along a column of all but the narrowest pictures: eight columns
+/// of pixels, or 32 of a mask.
 const COLS: usize = 32;
 
 /// One box pass of radius `r` (window 2r + 1) along `src` into `out`: a running sum, started
@@ -14,7 +15,7 @@ const COLS: usize = 32;
 fn pass<const M: usize>(src: &[[f32; M]], out: &mut [[f32; M]], r: usize, block: usize, repeat: bool) {
     let (Some(&first), Some(&last)) = (src.first(), src.last()) else { return };
     let end = src.len() - 1;
-    let norm = 1.0 / (2 * r + 1) as f32;
+    let norm = 1.0 / r.saturating_mul(2).saturating_add(1) as f32;
     let (before, after) = if repeat { (first, last) } else { ([0.0; M], [0.0; M]) };
     let add = |acc: &mut [f32; M], p: &[f32; M], k: f32| {
         // A zero count adds nothing (0 * NaN would be NaN).
@@ -29,15 +30,15 @@ fn pass<const M: usize>(src: &[[f32; M]], out: &mut [[f32; M]], r: usize, block:
         // The starting window: what lies inside once each, and the repeated ends counted rather
         // than visited (a radius far past the line would otherwise loop over it).
         let mut acc = [0.0f32; M];
-        for p in &src[at.saturating_sub(r)..=(at + r).min(end)] {
+        for p in &src[at.saturating_sub(r)..=at.saturating_add(r).min(end)] {
             add(&mut acc, p, 1.0);
         }
         if repeat {
             add(&mut acc, &first, r.saturating_sub(at) as f32);
-            add(&mut acc, &last, (at + r).saturating_sub(end) as f32);
+            add(&mut acc, &last, at.saturating_add(r).saturating_sub(end) as f32);
         }
         for (i, o) in (at..).zip(out) {
-            let enter = src.get(i + r + 1).unwrap_or(&after);
+            let enter = src.get(i.saturating_add(r).saturating_add(1)).unwrap_or(&after);
             let leave = if i >= r { &src[i - r] } else { &before };
             for c in 0..M {
                 o[c] = acc[c] * norm;
@@ -90,9 +91,9 @@ fn rows<const N: usize>(src: &[[f32; N]], out: &mut [[f32; N]], w: usize, radii:
         .collect()
 }
 
-/// Along the columns of `img` (width `w`, height `h`), in place. `wrote` is what [`rows`] says of
+/// Along the columns of `img` (width `w`, height `h`), `COLS` values side by side, in place. `wrote` is what [`rows`] says of
 /// `img`: reading memory nobody wrote before writing it costs a page fault more, on every core.
-fn cols<const N: usize>(img: &mut [[f32; N]], wrote: &[bool], w: usize, h: usize, radii: &[usize], repeat: bool) {
+fn cols<const N: usize, const COLS: usize>(img: &mut [[f32; N]], wrote: &[bool], w: usize, h: usize, radii: &[usize], repeat: bool) {
     let wide = COLS / N;
     // A few strips at a time, so what they are worked out in is far smaller than the picture.
     let count = w.div_ceil(wide).min(4 * rayon::current_num_threads().max(4));
@@ -104,9 +105,9 @@ fn cols<const N: usize>(img: &mut [[f32; N]], wrote: &[bool], w: usize, h: usize
         let src = &*img;
         let buffers = strips.as_chunks_mut::<COLS>().0.par_chunks_mut(h).zip(others.as_chunks_mut::<COLS>().0.par_chunks_mut(h));
         buffers.zip(&mut drawn).enumerate().for_each(|(i, ((strip, other), drawn))| {
-            // Blurring nothing leaves nothing.
+            // Blurring nothing leaves nothing (a negative zero is not nothing: it becomes zero).
             let rows = || src.chunks(w).enumerate().filter(|(y, _)| wrote[y / (ROWS / N)]);
-            *drawn = rows().any(|(_, row)| row[span(i)].iter().flatten().any(|v| *v != 0.0));
+            *drawn = rows().any(|(_, row)| row[span(i)].iter().flatten().any(|v| v.to_bits() != 0));
             if !*drawn {
                 return;
             }
@@ -140,18 +141,25 @@ pub(super) fn boxes<const N: usize>(src: &[[f32; N]], w: usize, h: usize, rx: &[
     let blurs = |radii: &[usize]| -> Vec<usize> { radii.iter().copied().filter(|&r| r > 0).collect() };
     let (rx, ry) = (blurs(rx), blurs(ry));
     if w == 0 || h == 0 {
-        return Vec::new();
+        return src.to_vec();
     }
-    let (mut out, wrote);
+    let (mut out, mut wrote);
     if rx.is_empty() {
         out = src.to_vec();
+        out.resize(w * h, [0.0; N]);
         wrote = vec![true; h];
     } else {
-        out = vec![[0.0; N]; src.len()];
+        out = vec![[0.0; N]; w * h];
         wrote = rows(src, &mut out, w, &rx, repeat);
+        wrote.resize(h.div_ceil(ROWS / N), false);
     }
     if !ry.is_empty() {
-        cols(&mut out, &wrote, w, h, &ry, repeat);
+        // (a strip is as wide for a picture of one column)
+        if w * N * 2 < COLS {
+            cols::<N, N>(&mut out, &wrote, w, h, &ry, repeat);
+        } else {
+            cols::<N, COLS>(&mut out, &wrote, w, h, &ry, repeat);
+        }
     }
     out
 }
