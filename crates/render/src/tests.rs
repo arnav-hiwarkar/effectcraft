@@ -969,6 +969,33 @@ fn time_dependent_effects_rerender_every_frame() {
     assert!(a != b, "noise must animate");
 }
 
+/// These read the clock only away from their defaults or with a host, which the effects' own
+/// check of the list cannot see: a layer cached at one time must not be served at another.
+#[test]
+fn cached_layers_follow_effects_that_read_the_clock_through_their_settings() {
+    let n = Value::Scalar;
+    for (id, vals) in [
+        ("ec.distort.ccripplepulse", vec![("pulseLevel", n(100.0)), ("amplitude", n(100.0)), ("timeSpan", n(1.0))]),
+        ("ec.noise.matchgrain", vec![]),
+        ("ec.generate.scribble", vec![]),
+        ("ec.generate.writeon", vec![]),
+    ] {
+        let (mut p, cid, comp) = setup();
+        let mut l = solid(&mut p, &comp, [0.5, 0.5, 0.5], 200, 100);
+        let mut next = p.next_id;
+        let m = build::mask(&mut Ids(&mut next), "Mask 1", ShapePath::rect([100.0, 50.0], 120.0, 60.0), MaskMode::Add, [255, 255, 0]);
+        p.next_id = next;
+        l.props.sub_mut("masks").unwrap().children.push(m.into());
+        add_effect_200(&mut p, &mut l, id, &vals);
+        p.comp_mut(cid).unwrap().layers.push(l);
+        let cache = crate::LayerCache::default();
+        for s in [0.1, 0.4, 1.3] {
+            let t = Tick::from_seconds_f64(s);
+            assert_same(&render_cached(&p, cid, t, Some(&cache)), &render_cached(&p, cid, t, None), &format!("{id} at {s} s"));
+        }
+    }
+}
+
 #[test]
 fn effects_see_layer_masks() {
     let (mut p, cid, comp) = setup();
