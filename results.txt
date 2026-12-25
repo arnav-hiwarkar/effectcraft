@@ -1,0 +1,37 @@
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+all            cards4k   png    wall    2.25 user    4.26 sys   2.98 rss    668MB flt     933k n30 12.98MB c2e6f85338 | export took 2.12 s for 30 frames (14.16 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+bands          cards4k   png    wall    2.25 user    4.67 sys   2.95 rss    690MB flt     915k n30 12.98MB c2e6f85338 | export took 2.19 s for 30 frames (13.69 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+pack           cards4k   png    wall    2.55 user    4.61 sys   2.87 rss    629MB flt     923k n30 12.98MB c2e6f85338 | export took 2.47 s for 30 frames (12.13 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            cards4k   h264   wall    3.97 user    8.44 sys   2.71 rss    827MB flt     798k n1 1.05MB 70ca358d62 | export took 3.83 s for 30 frames (7.83 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.60 s, encoder 2.7
+bands          cards4k   h264   wall    3.57 user    8.56 sys   2.65 rss    771MB flt     776k n1 1.05MB 70ca358d62 | export took 3.47 s for 30 frames (8.64 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.21 s, encoder 2.4
+pack           cards4k   h264   wall    3.16 user    8.96 sys   2.69 rss    779MB flt     826k n1 1.05MB 70ca358d62 | export took 3.09 s for 30 frames (9.70 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.04 s, encoder 2.2
+all            cards4k   prores wall    4.46 user   13.19 sys   3.27 rss    912MB flt     990k n1 30.20MB e3ac73594e | export took 4.32 s for 30 frames (6.95 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.17 s, encoder 3.3
+bands          cards4k   prores wall    5.58 user   13.49 sys   3.36 rss    905MB flt    1029k n1 30.20MB e3ac73594e | export took 5.46 s for 30 frames (5.50 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.55 s, encoder 4.3
+pack           cards4k   prores wall    4.97 user   13.17 sys   2.98 rss    935MB flt     911k n1 30.20MB e3ac73594e | export took 4.85 s for 30 frames (6.19 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.25 s, encoder 3.8
+all            cards4k   png    wall    2.25 user    4.15 sys   3.16 rss    628MB flt     957k n30 12.98MB c2e6f85338 | export took 2.15 s for 30 frames (13.97 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+bands          cards4k   png    wall    2.36 user    4.66 sys   3.01 rss    695MB flt     940k n30 12.98MB c2e6f85338 | export took 2.22 s for 30 frames (13.53 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+pack           cards4k   png    wall    2.25 user    4.65 sys   2.70 rss    724MB flt     851k n30 12.98MB c2e6f85338 | export took 2.15 s for 30 frames (13.96 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            cards4k   h264   wall    3.77 user    8.64 sys   2.84 rss    815MB flt     849k n1 1.05MB 70ca358d62 | export took 3.62 s for 30 frames (8.28 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.33 s, encoder 2.7
+bands          cards4k   h264   wall    3.97 user    8.77 sys   2.67 rss    809MB flt     821k n1 1.05MB 70ca358d62 | export took 3.82 s for 30 frames (7.85 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.42 s, encoder 2.7
+pack           cards4k   h264   wall    3.36 user    8.59 sys   2.68 rss    777MB flt     783k n1 1.05MB 70ca358d62 | export took 3.26 s for 30 frames (9.21 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.23 s, encoder 2.2
+all            cards4k   prores wall    4.36 user   13.18 sys   3.23 rss    888MB flt     970k n1 30.20MB e3ac73594e | export took 4.30 s for 30 frames (6.98 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.17 s, encoder 3.3
+bands          cards4k   prores wall    4.57 user   13.53 sys   3.38 rss    864MB flt    1045k n1 30.20MB e3ac73594e | export took 4.43 s for 30 frames (6.77 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.15 s, encoder 3.4
+pack           cards4k   prores wall    4.46 user   13.47 sys   3.10 rss    913MB flt     954k n1 30.20MB e3ac73594e | export took 4.35 s for 30 frames (6.90 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.99 s, encoder 3.3
+all            cards4k   png    wall    2.24 user    4.26 sys   3.07 rss    675MB flt     929k n30 12.98MB c2e6f85338 | export took 2.14 s for 30 frames (13.99 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+bands          cards4k   png    wall    2.35 user    4.61 sys   3.14 rss    722MB flt     976k n30 12.98MB c2e6f85338 | export took 2.28 s for 30 frames (13.16 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+pack           cards4k   png    wall    2.34 user    4.68 sys   2.91 rss    671MB flt     928k n30 12.98MB c2e6f85338 | export took 2.24 s for 30 frames (13.40 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            cards4k   h264   wall    3.27 user    8.75 sys   3.01 rss    817MB flt     861k n1 1.05MB 70ca358d62 | export took 3.12 s for 30 frames (9.61 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.21 s, encoder 2.2
+bands          cards4k   h264   wall    3.27 user    9.15 sys   2.93 rss    823MB flt     894k n1 1.05MB 70ca358d62 | export took 3.21 s for 30 frames (9.35 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.20 s, encoder 2.2
+pack           cards4k   h264   wall    3.27 user    9.06 sys   2.75 rss    797MB flt     834k n1 1.05MB 70ca358d62 | export took 3.15 s for 30 frames (9.54 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.06 s, encoder 2.2
+all            cards4k   prores wall    4.47 user   13.21 sys   3.29 rss    902MB flt     970k n1 30.20MB e3ac73594e | export took 4.33 s for 30 frames (6.93 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.19 s, encoder 3.3
+bands          cards4k   prores wall    4.56 user   13.58 sys   3.30 rss    905MB flt    1011k n1 30.20MB e3ac73594e | export took 4.42 s for 30 frames (6.79 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.17 s, encoder 3.3
+pack           cards4k   prores wall    4.47 user   13.66 sys   3.04 rss    891MB flt     968k n1 30.20MB e3ac73594e | export took 4.38 s for 30 frames (6.85 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.13 s, encoder 3.4
