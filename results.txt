@@ -1,0 +1,85 @@
+base cards vbr20000 frames=90 wall=1.176s fps=76.56 bytes=1241012 kbps=3309 slices=17 threads=0
+new cards vbr20000 frames=90 wall=0.607s fps=148.19 bytes=1241012 kbps=3309 slices=17 threads=0
+base cards vbr20000 frames=90 wall=1.175s fps=76.61 bytes=1241012 kbps=3309 slices=17 threads=0
+new cards vbr20000 frames=90 wall=0.625s fps=144.04 bytes=1241012 kbps=3309 slices=17 threads=0
+base cards vbr20000 frames=90 wall=1.188s fps=75.76 bytes=1241012 kbps=3309 slices=17 threads=0
+new cards vbr20000 frames=90 wall=0.656s fps=137.14 bytes=1241012 kbps=3309 slices=17 threads=0
+cards vbr20000 SAME
+base cards qp23 frames=90 wall=1.094s fps=82.26 bytes=339869 kbps=906 slices=17 threads=0
+new cards qp23 frames=90 wall=0.489s fps=184.00 bytes=339869 kbps=906 slices=17 threads=0
+base cards qp23 frames=90 wall=1.088s fps=82.71 bytes=339869 kbps=906 slices=17 threads=0
+new cards qp23 frames=90 wall=0.499s fps=180.34 bytes=339869 kbps=906 slices=17 threads=0
+base cards qp23 frames=90 wall=1.085s fps=82.96 bytes=339869 kbps=906 slices=17 threads=0
+new cards qp23 frames=90 wall=0.533s fps=168.94 bytes=339869 kbps=906 slices=17 threads=0
+cards qp23 SAME
+base cards qp12 frames=90 wall=1.102s fps=81.65 bytes=749585 kbps=1999 slices=17 threads=0
+new cards qp12 frames=90 wall=0.532s fps=169.22 bytes=749585 kbps=1999 slices=17 threads=0
+base cards qp12 frames=90 wall=1.084s fps=83.05 bytes=749585 kbps=1999 slices=17 threads=0
+new cards qp12 frames=90 wall=0.546s fps=164.79 bytes=749585 kbps=1999 slices=17 threads=0
+base cards qp12 frames=90 wall=1.091s fps=82.48 bytes=749585 kbps=1999 slices=17 threads=0
+new cards qp12 frames=90 wall=0.537s fps=167.60 bytes=749585 kbps=1999 slices=17 threads=0
+cards qp12 SAME
+base cards [speed vbr20000] frames=60 wall=0.645s fps=93.00 bytes=1012588 kbps=4050 slices=17 threads=0
+new cards [speed vbr20000] frames=60 wall=0.394s fps=152.45 bytes=1012588 kbps=4050 slices=17 threads=0
+cards [speed vbr20000] SAME
+base cards [quality vbr20000] frames=60 wall=1.054s fps=56.91 bytes=839032 kbps=3356 slices=17 threads=0
+new cards [quality vbr20000] frames=60 wall=0.698s fps=86.01 bytes=839032 kbps=3356 slices=17 threads=0
+cards [quality vbr20000] SAME
+base cards [balanced vbr20000 1 0] frames=60 wall=1.546s fps=38.81 bytes=708224 kbps=2833 slices=1 threads=0
+new cards [balanced vbr20000 1 0] frames=60 wall=0.810s fps=74.10 bytes=708224 kbps=2833 slices=1 threads=0
+cards [balanced vbr20000 1 0] SAME
+base cards [balanced vbr6000 4 2 2] frames=60 wall=0.989s fps=60.67 bytes=775795 kbps=3103 slices=4 threads=2
+new cards [balanced vbr6000 4 2 2] frames=60 wall=0.585s fps=102.50 bytes=775795 kbps=3103 slices=4 threads=2
+cards [balanced vbr6000 4 2 2] SAME
+== profile base
+    12.80%  enc-base  enc-base           [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma4
+     9.59%  enc-base  enc-base           [.] craft_video::h264::encode::dsp::satd::<u8>
+     8.61%  enc-base  enc-base           [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma8
+     6.49%  enc-base  enc-base           [.] <craft_video::h264::encode::picture::RefPic<u8>>::mc_chroma
+     6.13%  enc-base  enc-base           [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_chroma
+     5.29%  enc-base  enc-base           [.] craft_video::h264::encode::lookahead::complexity::{closure#0}::{closure#0}
+     4.95%  enc-base  enc-base           [.] craft_video::h264::encode::transform::fdct8
+     4.64%  enc-base  enc-base           [.] <&craft_video::h264::encode::picture::build_hpel<u8>::{closure#3} as core::ops::function::Fn<(&mut craft_video::h264::encode::picture::HpelScratch<u8>, (usize, ((&mut [u8], &mut [u8]), &mut [u8])))>>::call
+     4.28%  enc-base  enc-base           [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::encode_mb
+     3.12%  enc-base  enc-base           [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_inter::{closure#0}
+     2.65%  enc-base  enc-base           [.] <&craft_video::h264::encode::lookahead::complexity::{closure#0} as core::ops::function::FnMut<(usize,)>>::call_mut
+     2.61%  enc-base  enc-base           [.] <&<craft_video::h264::encode::lookahead::LowRes>::new<u8>::{closure#1} as core::ops::function::FnMut<((usize, &mut [u8]),)>>::call_mut
+     2.50%  enc-base  enc-base           [.] <&craft_video::h264::encode::lookahead::aq_offsets<u8>::{closure#1} as core::ops::function::FnMut<((usize, &mut [f32]),)>>::call_mut
+     2.50%  enc-base  enc-base           [.] craft_video::h264::encode::slice::residual::add_chroma_residual::<u8, <craft_video::h264::encode::slice::SliceEnc<u8>>::code_chroma::{closure#4}>
+     2.25%  enc-base  enc-base           [.] <craft_video::h264::encode::picture::RefPic<u8>>::mc_luma
+     1.74%  enc-base  enc-base           [.] <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+     1.49%  enc-base  enc-base           [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search::{closure#0}
+     1.18%  enc-base  enc-base           [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::cand_inter_info
+     1.12%  enc-base  enc-base           [.] craft_video::h264::encode::deblock::bs_inter
+     1.07%  enc-base  enc-base           [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search_part
+     0.91%  enc-base  enc-base           [.] craft_video::h264::encode::cabac_mb::write_residual::<craft_video::h264::encode::cabac::CabacEncoder>
+== profile new
+     9.21%  enc-new  enc-new            [.] <&craft_video::h264::encode::lookahead::aq_offsets<u8>::{closure#1} as core::ops::function::FnMut<((usize, &mut [f32]),)>>::call_mut
+     8.39%  enc-new  enc-new            [.] craft_video::h264::encode::dsp::satd::<u8>
+     8.35%  enc-new  enc-new            [.] <&craft_video::h264::encode::picture::build_hpel<u8>::{closure#3} as core::ops::function::Fn<(&mut craft_video::h264::encode::picture::HpelScratch<u8>, (usize, ((&mut [u8], &mut [u8]), &mut [u8])))>>::call
+     7.65%  enc-new  enc-new            [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::encode_mb
+     4.52%  enc-new  enc-new            [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_chroma
+     3.62%  enc-new  enc-new            [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma4
+     3.29%  enc-new  enc-new            [.] <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+     3.29%  enc-new  enc-new            [.] <craft_video::h264::encode::picture::RefPic<u8>>::mc_luma
+     2.80%  enc-new  enc-new            [.] <&<craft_video::h264::encode::lookahead::LowRes>::new<u8>::{closure#1} as core::ops::function::FnMut<((usize, &mut [u8]),)>>::call_mut
+     2.30%  enc-new  enc-new            [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search::{closure#0}
+     2.22%  enc-new  enc-new            [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search_part
+     2.14%  enc-new  enc-new            [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::cand_inter_info
+     1.93%  enc-new  enc-new            [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma8
+     1.93%  enc-new  enc-new            [.] craft_video::h264::encode::deblock::bs_inter
+     1.89%  enc-new  enc-new            [.] <craft_video::h264::encode::picture::RefPic<u8>>::mc_chroma
+     1.73%  enc-new  enc-new            [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_inter::{closure#1}
+     1.32%  enc-new  [kernel.kallsyms]  [k] __schedule
+     1.27%  enc-new  enc-new            [.] <&craft_video::h264::encode::lookahead::complexity::{closure#0} as core::ops::function::FnMut<(usize,)>>::call_mut
+     1.27%  enc-new  enc-new            [.] craft_video::h264::encode::cabac_mb::write_residual::<craft_video::h264::encode::cabac::CabacEncoder>
+     1.19%  enc-new  enc-new            [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::nb_part
+     1.11%  enc-new  [kernel.kallsyms]  [k] _copy_to_iter
+     1.11%  enc-new  enc-new            [.] craft_video::h264::encode::transform::fdct8
+     1.07%  enc-new  libc.so.6          [.] 0x00000000001986a5
+     1.03%  enc-new  [kernel.kallsyms]  [k] do_user_addr_fault
+     1.03%  enc-new  enc-new            [.] craft_video::h264::encode::deblock::deblock_band::<u8>
+     1.03%  enc-new  libc.so.6          [.] 0x00000000000ab4ec
+     0.99%  enc-new  enc-new            [.] craft_video::h264::encode::slice::residual::add_chroma_residual::<u8, <craft_video::h264::encode::slice::SliceEnc<u8>>::code_chroma::{closure#4}>
+     0.90%  enc-new  enc-new            [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_inter
+     0.86%  enc-new  enc-new            [.] craft_video::h264::encode::lookahead::complexity::{closure#0}::{closure#1}
