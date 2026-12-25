@@ -12,10 +12,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: bands-raster, ref: 10wh/bands, args: '-p effectcraft-raster' }
-          - { name: bands-render, ref: 10wh/bands, args: '-p effectcraft-render' }
-          - { name: bands-export, ref: 10wh/bands, args: '-p effectcraft-export' }
-          - { name: bands-engine, ref: 10wh/bands, args: '-p effectcraft-engine' }
+          - { name: pack-raster, ref: 10wh/pack, args: '-p effectcraft-raster' }
+          - { name: pack-render, ref: 10wh/pack, args: '-p effectcraft-render' }
+          - { name: pack-export, ref: 10wh/pack, args: '-p effectcraft-export' }
+          - { name: pack-engine, ref: 10wh/pack, args: '-p effectcraft-engine' }
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env: { CARGO_PROFILE_DEV_DEBUG: '0' }
