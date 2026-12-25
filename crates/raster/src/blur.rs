@@ -1,156 +1,18 @@
 //! Blurs: separable box passes (exact running sums) approximating Gaussians, a sampled Gaussian
 //! kernel for small sigmas, plus directional and radial (spin/zoom) blurs.
 //!
-//! Box passes run straight on row-major pixels: horizontal passes per row, vertical passes over
-//! blocks of rows with a per-column running sum (no transposes), ping-ponging between two
-//! buffers so a Gaussian allocates two images regardless of the number of passes.
+//! Box passes run in strips of rows, then of columns ([`strips`]), so a Gaussian allocates
+//! little more than its result.
 
 use rayon::prelude::*;
 
-use crate::{Image, Px};
+use crate::{Image, Mask, Px};
 
-/// One horizontal box pass of radius `r` (window 2r+1) over each row of `src` (width `w`) into
-/// `out`; `repeat` = edge pixels extend, otherwise transparent.
-fn box_h_into(src: &[Px], out: &mut [Px], w: usize, r: usize, repeat: bool) {
-    if r == 0 {
-        out.copy_from_slice(src);
-        return;
-    }
-    let norm = 1.0 / (2 * r + 1) as f32;
-    out.par_chunks_mut(w).zip(src.par_chunks(w)).for_each(|(o, row)| {
-        let get = |i: isize| -> Px {
-            if i < 0 {
-                if repeat { row[0] } else { [0.0; 4] }
-            } else if i as usize >= w {
-                if repeat { row[w - 1] } else { [0.0; 4] }
-            } else {
-                row[i as usize]
-            }
-        };
-        // The starting window: the pixels inside the row once each, and the repeated edge pixels
-        // counted rather than visited (a radius far past the row would otherwise loop over it).
-        let mut acc = [0.0f32; 4];
-        let inside = r.min(w - 1);
-        for p in &row[..=inside] {
-            for c in 0..4 {
-                acc[c] += p[c];
-            }
-        }
-        if repeat {
-            let (left, right) = (r as f32, (r - inside) as f32);
-            for c in 0..4 {
-                acc[c] += row[0][c] * left;
-                // A zero count adds nothing (0 * NaN would be NaN).
-                if right > 0.0 {
-                    acc[c] += row[w - 1][c] * right;
-                }
-            }
-        }
-        for x in 0..w {
-            o[x] = acc.map(|v| v * norm);
-            let add = get(x as isize + r as isize + 1);
-            let sub = get(x as isize - r as isize);
-            for c in 0..4 {
-                acc[c] += add[c] - sub[c];
-            }
-        }
-    });
-}
-
-/// One vertical box pass (same semantics as [`box_h_into`] along columns).
-fn box_v_into(src: &[Px], out: &mut [Px], w: usize, h: usize, r: usize, repeat: bool) {
-    if r == 0 {
-        out.copy_from_slice(src);
-        return;
-    }
-    let norm = 1.0 / (2 * r + 1) as f32;
-    let block = (4 * r).clamp(32, 256);
-    let row = |i: isize| -> Option<&[Px]> {
-        if i < 0 {
-            repeat.then(|| &src[0..w])
-        } else if i as usize >= h {
-            repeat.then(|| &src[(h - 1) * w..h * w])
-        } else {
-            Some(&src[i as usize * w..(i as usize + 1) * w])
-        }
-    };
-    out.par_chunks_mut(w * block).enumerate().for_each(|(bi, chunk)| {
-        let ya = (bi * block) as isize;
-        let mut acc = vec![[0.0f32; 4]; w];
-        // The starting window: rows inside the image once each, the repeated edge rows counted.
-        let (lo, hi) = (ya - r as isize, ya + r as isize);
-        let add = |acc: &mut [Px], rw: &[Px], k: f32| {
-            // A zero count adds nothing (0 * NaN would be NaN).
-            if k == 0.0 {
-                return;
-            }
-            for (a, p) in acc.iter_mut().zip(rw) {
-                for c in 0..4 {
-                    a[c] += p[c] * k;
-                }
-            }
-        };
-        for i in lo.max(0)..=hi.min(h as isize - 1) {
-            add(&mut acc, &src[i as usize * w..(i as usize + 1) * w], 1.0);
-        }
-        if repeat {
-            let above = (-lo).max(0) as f32;
-            let below = (hi - (h as isize - 1)).max(0) as f32;
-            add(&mut acc, &src[0..w], above);
-            add(&mut acc, &src[(h - 1) * w..h * w], below);
-        }
-        for (yy, o) in chunk.chunks_mut(w).enumerate() {
-            let y = ya + yy as isize;
-            for (o, a) in o.iter_mut().zip(&acc) {
-                *o = a.map(|v| v * norm);
-            }
-            match (row(y + r as isize + 1), row(y - r as isize)) {
-                (Some(add), Some(sub)) => {
-                    for ((a, p), q) in acc.iter_mut().zip(add).zip(sub) {
-                        for c in 0..4 {
-                            a[c] += p[c] - q[c];
-                        }
-                    }
-                }
-                (Some(add), None) => {
-                    for (a, p) in acc.iter_mut().zip(add) {
-                        for c in 0..4 {
-                            a[c] += p[c];
-                        }
-                    }
-                }
-                (None, Some(sub)) => {
-                    for (a, q) in acc.iter_mut().zip(sub) {
-                        for c in 0..4 {
-                            a[c] -= q[c];
-                        }
-                    }
-                }
-                (None, None) => {}
-            }
-        }
-    });
-}
+mod strips;
 
 /// Run horizontal passes with radii `rx` then vertical passes with radii `ry`.
 fn box_passes(img: &Image, rx: &[usize], ry: &[usize], repeat: bool) -> Image {
-    let (w, h) = (img.width as usize, img.height as usize);
-    let passes: Vec<(bool, usize)> = rx.iter().map(|&r| (false, r)).chain(ry.iter().map(|&r| (true, r))).filter(|p| p.1 > 0).collect();
-    if passes.is_empty() || w == 0 || h == 0 {
-        return img.clone();
-    }
-    let mut a = Image::new(img.width, img.height);
-    let mut b = Image::new(img.width, img.height);
-    for (i, &(vertical, r)) in passes.iter().enumerate() {
-        let src: &[Px] = if i == 0 { &img.data } else { &a.data };
-        if vertical {
-            box_v_into(src, &mut b.data, w, h, r, repeat);
-        } else {
-            box_h_into(src, &mut b.data, w, r, repeat);
-        }
-        std::mem::swap(&mut a, &mut b);
-    }
-    a
+    Image { width: img.width, height: img.height, data: strips::boxes(&img.data, img.width as usize, img.height as usize, rx, ry, repeat) }
 }
 
 /// Above this sigma (pixels) [`box_radii`] gives this sigma's radii: a numerical cap, since the
@@ -185,6 +47,12 @@ pub fn box_radii(sigma: f64, n: usize) -> Vec<usize> {
 pub fn box_blur(img: &Image, rx: usize, ry: usize, iterations: usize, repeat: bool) -> Image {
     let n = iterations.max(1);
     box_passes(img, &vec![rx; n], &vec![ry; n], repeat)
+}
+
+/// [`box_blur`] of one pass per axis with transparent edges, for a mask.
+pub fn box_blur_mask(mask: &Mask, rx: usize, ry: usize) -> Mask {
+    let (w, h) = (mask.width as usize, mask.height as usize);
+    Mask { data: strips::boxes(mask.data.as_chunks::<1>().0, w, h, &[rx], &[ry], false).into_flattened(), ..*mask }
 }
 
 /// Gaussian blur with standard deviations in pixels (3 box passes per axis).
@@ -658,6 +526,177 @@ mod tests {
         let img = Image::filled(20, 10, [0.5, 0.5, 0.5, 1.0]);
         let b = gaussian_blur(&img, 3.0, 3.0, true);
         assert!(b.data.iter().all(|p| (p[0] - 0.5).abs() < 1e-5));
+    }
+
+    fn box_h_into(src: &[Px], out: &mut [Px], w: usize, r: usize, repeat: bool) {
+        out.copy_from_slice(&strips::boxes(src, w, src.len() / w, &[r], &[], repeat));
+    }
+
+    fn box_v_into(src: &[Px], out: &mut [Px], w: usize, h: usize, r: usize, repeat: bool) {
+        out.copy_from_slice(&strips::boxes(src, w, h, &[], &[r], repeat));
+    }
+
+    /// One horizontal box pass of radius `r` (window 2r+1) over each row of `src` (width `w`) into
+    /// `out`; `repeat` = edge pixels extend, otherwise transparent.
+    fn plain_h(src: &[Px], out: &mut [Px], w: usize, r: usize, repeat: bool) {
+        if r == 0 {
+            out.copy_from_slice(src);
+            return;
+        }
+        let norm = 1.0 / (2 * r + 1) as f32;
+        out.par_chunks_mut(w).zip(src.par_chunks(w)).for_each(|(o, row)| {
+            let get = |i: isize| -> Px {
+                if i < 0 {
+                    if repeat { row[0] } else { [0.0; 4] }
+                } else if i as usize >= w {
+                    if repeat { row[w - 1] } else { [0.0; 4] }
+                } else {
+                    row[i as usize]
+                }
+            };
+            // The starting window: the pixels inside the row once each, and the repeated edge pixels
+            // counted rather than visited (a radius far past the row would otherwise loop over it).
+            let mut acc = [0.0f32; 4];
+            let inside = r.min(w - 1);
+            for p in &row[..=inside] {
+                for c in 0..4 {
+                    acc[c] += p[c];
+                }
+            }
+            if repeat {
+                let (left, right) = (r as f32, (r - inside) as f32);
+                for c in 0..4 {
+                    acc[c] += row[0][c] * left;
+                    // A zero count adds nothing (0 * NaN would be NaN).
+                    if right > 0.0 {
+                        acc[c] += row[w - 1][c] * right;
+                    }
+                }
+            }
+            for x in 0..w {
+                o[x] = acc.map(|v| v * norm);
+                let add = get(x as isize + r as isize + 1);
+                let sub = get(x as isize - r as isize);
+                for c in 0..4 {
+                    acc[c] += add[c] - sub[c];
+                }
+            }
+        });
+    }
+
+    /// One vertical box pass (same semantics as [`plain_h`] along columns).
+    fn plain_v(src: &[Px], out: &mut [Px], w: usize, h: usize, r: usize, repeat: bool) {
+        if r == 0 {
+            out.copy_from_slice(src);
+            return;
+        }
+        let norm = 1.0 / (2 * r + 1) as f32;
+        let block = (4 * r).clamp(32, 256);
+        let row = |i: isize| -> Option<&[Px]> {
+            if i < 0 {
+                repeat.then(|| &src[0..w])
+            } else if i as usize >= h {
+                repeat.then(|| &src[(h - 1) * w..h * w])
+            } else {
+                Some(&src[i as usize * w..(i as usize + 1) * w])
+            }
+        };
+        out.par_chunks_mut(w * block).enumerate().for_each(|(bi, chunk)| {
+            let ya = (bi * block) as isize;
+            let mut acc = vec![[0.0f32; 4]; w];
+            // The starting window: rows inside the image once each, the repeated edge rows counted.
+            let (lo, hi) = (ya - r as isize, ya + r as isize);
+            let add = |acc: &mut [Px], rw: &[Px], k: f32| {
+                // A zero count adds nothing (0 * NaN would be NaN).
+                if k == 0.0 {
+                    return;
+                }
+                for (a, p) in acc.iter_mut().zip(rw) {
+                    for c in 0..4 {
+                        a[c] += p[c] * k;
+                    }
+                }
+            };
+            for i in lo.max(0)..=hi.min(h as isize - 1) {
+                add(&mut acc, &src[i as usize * w..(i as usize + 1) * w], 1.0);
+            }
+            if repeat {
+                let above = (-lo).max(0) as f32;
+                let below = (hi - (h as isize - 1)).max(0) as f32;
+                add(&mut acc, &src[0..w], above);
+                add(&mut acc, &src[(h - 1) * w..h * w], below);
+            }
+            for (yy, o) in chunk.chunks_mut(w).enumerate() {
+                let y = ya + yy as isize;
+                for (o, a) in o.iter_mut().zip(&acc) {
+                    *o = a.map(|v| v * norm);
+                }
+                match (row(y + r as isize + 1), row(y - r as isize)) {
+                    (Some(add), Some(sub)) => {
+                        for ((a, p), q) in acc.iter_mut().zip(add).zip(sub) {
+                            for c in 0..4 {
+                                a[c] += p[c] - q[c];
+                            }
+                        }
+                    }
+                    (Some(add), None) => {
+                        for (a, p) in acc.iter_mut().zip(add) {
+                            for c in 0..4 {
+                                a[c] += p[c];
+                            }
+                        }
+                    }
+                    (None, Some(sub)) => {
+                        for (a, q) in acc.iter_mut().zip(sub) {
+                            for c in 0..4 {
+                                a[c] -= q[c];
+                            }
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn strips_are_bit_identical_to_whole_passes() {
+        let bits = |px: &[Px]| px.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>();
+        // Sizes that end inside a strip of rows and of columns, or are smaller than one, with
+        // empty rows and columns around the picture on some, and HDR and negative values.
+        for (w, h) in [(53usize, 301usize), (3, 2), (1, 40), (64, 1), (130, 37)] {
+            for margin in [0, 9] {
+                let mut img = Image::new(w as u32, h as u32);
+                for y in margin..h.saturating_sub(margin).max(margin) {
+                    for x in margin..w.saturating_sub(margin).max(margin) {
+                        let v = crate::hash_noise(x as u32, y as u32, 3) * 3.0 - 0.4;
+                        img.data[y * w + x] = [v, v * 0.3, -v, v.clamp(0.0, 1.0)];
+                    }
+                }
+                for repeat in [false, true] {
+                    for (rx, ry) in [(vec![2, 3, 3], vec![4, 4, 5]), (vec![70], vec![]), (vec![], vec![90, 6]), (vec![1, 0, 1], vec![0, 7])] {
+                        let mut want = img.data.clone();
+                        let mut next = want.clone();
+                        for (r, vertical) in rx.iter().map(|r| (*r, false)).chain(ry.iter().map(|r| (*r, true))) {
+                            if vertical {
+                                plain_v(&want, &mut next, w, h, r, repeat)
+                            } else {
+                                plain_h(&want, &mut next, w, r, repeat)
+                            }
+                            std::mem::swap(&mut want, &mut next);
+                        }
+                        let got = box_passes(&img, &rx, &ry, repeat);
+                        assert!(bits(&got.data) == bits(&want), "{w}x{h} margin {margin} radii {rx:?} {ry:?} repeat {repeat}");
+                        // A mask blurs as the alpha of a picture does.
+                        if !repeat && rx.len() == 1 && ry.is_empty() {
+                            let mask = box_blur_mask(&Mask::from_alpha(&img), rx[0], 5);
+                            let alpha = Mask::from_alpha(&box_passes(&img, &rx, &[5], false));
+                            assert!(mask == alpha, "{w}x{h} margin {margin}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Direct (windowed sum) box filter along x or y: the definition the passes must match.
