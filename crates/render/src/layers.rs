@@ -4,9 +4,9 @@ use std::cell::RefCell;
 use super::frames::adaptive_samples;
 use super::opts::{LayerTiming, Through};
 use super::{
-    Arc, BlendMode, Buf, Comp, EvalCtx, Image, IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, Layer, LayerSource, Mat3,
-    MatteKind, ParallelIterator, ParallelSlice, ParallelSliceMut, Quality, Region, Renderer, Sampling, Tick, WarpOpts, cache, color, composite_warp_changed,
-    masks, styles, vec2,
+    Arc, BlendMode, Buf, Comp, EvalCtx, Image, IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, ItemKind, Layer, LayerSource,
+    Mat3, MatteKind, ParallelIterator, ParallelSlice, ParallelSliceMut, Quality, Region, Renderer, Sampling, Tick, WarpOpts, cache, color,
+    composite_warp_changed, masks, styles, vec2,
 };
 
 /// Bounded path probes shared by ordinary placement and paired effect-domain travel.
@@ -634,8 +634,7 @@ impl<'a> Renderer<'a> {
             return Region::Empty;
         }
         if layer.switches.adjustment {
-            self.draw_adjustment(ctx, layer, canvas, opacity);
-            return Region::Full;
+            return self.draw_adjustment(ctx, layer, canvas, opacity);
         }
         if self.paired_effect_motion(ctx, layer) {
             let backdrop = canvas.clone();
@@ -839,37 +838,25 @@ impl<'a> Renderer<'a> {
 
     /// Adjustment layer: effects applied to the comp below, limited to the layer's footprint
     /// and its track matte, and blended back in the layer's blend mode.
-    fn draw_adjustment(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Image, opacity: f32) {
-        if self.clip.is_some_and(|c| c.x0 >= c.x1 || c.y0 >= c.y1) {
-            return;
+    fn draw_adjustment(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Image, opacity: f32) -> Region {
+        if canvas.data.is_empty() || self.clip.is_some_and(|c| c.x0 >= c.x1 || c.y0 >= c.y1) {
+            return Region::Empty;
         }
-        let Some(mut foot) = self.source(ctx, layer) else { return };
-        let _ = masks::apply(ctx, layer, &mut foot, self.mask_blur(ctx, layer));
-        let mut matte = Image::new(canvas.width, canvas.height);
-        self.place(ctx, layer, &foot, &mut matte, BlendMode::Normal, 1.0);
-        self.apply_track_matte(ctx, layer, &mut matte, None, None);
-        if let Some(c) = self.clip {
-            // Only effects that make each pixel of that pixel alone come here (`Renderer::damage`).
-            let (x, y, w, h) = (i64::from(c.x0), i64::from(c.y0), c.x1 - c.x0, c.y1 - c.y0);
-            let mut below = Buf { img: canvas.crop(x, y, w, h), offset: [-(x as f64), -(y as f64)], scale: self.opts.scale };
-            if let Some(c) = self.pipe.from_blend() {
-                color::convert(&mut below.img, &c);
-            }
-            let mut adjusted = self.apply_effects(ctx, layer, below, true).img;
-            if let Some(c) = self.pipe.to_blend() {
-                color::convert(&mut adjusted, &c);
-            }
-            let stride = canvas.width as usize;
-            for (j, row) in adjusted.data.chunks(w as usize).enumerate() {
-                let at = (c.y0 as usize + j) * stride + c.x0 as usize;
-                for ((p, a), m) in canvas.data[at..at + row.len()].iter_mut().zip(row).zip(&matte.data[at..at + row.len()]) {
-                    let k = m[3] * opacity;
-                    for i in 0..4 {
-                        p[i] += (a[i] - p[i]) * k;
-                    }
-                }
-            }
-            return;
+        let matte = if self.adjusts_all(ctx, layer, canvas) {
+            None
+        } else {
+            let Some(mut foot) = self.source(ctx, layer) else { return Region::Full };
+            let _ = masks::apply(ctx, layer, &mut foot, self.mask_blur(ctx, layer));
+            let mut matte = Image::new(canvas.width, canvas.height);
+            self.place(ctx, layer, &foot, &mut matte, BlendMode::Normal, 1.0);
+            self.apply_track_matte(ctx, layer, &mut matte, None, None);
+            Some(matte)
+        };
+        // (only such layers are drawn in part, see `Renderer::damage`; a run of 3D layers is rounded
+        // to the project's depth once, after its last)
+        if self.clip.is_some() || (self.active_accel().is_none() && !layer.is_3d() && cache::pointwise(layer)) {
+            self.adjust_in_bands(ctx, layer, canvas, matte.as_ref(), opacity);
+            return Region::Empty;
         }
         let o = self.roi_offset().map(|(x, y, _, _)| [-x, -y]).unwrap_or([0.0; 2]);
         let mut below = Buf { img: canvas.clone(), offset: o, scale: self.opts.scale };
@@ -888,24 +875,88 @@ impl<'a> Renderer<'a> {
             color::convert(&mut adjusted.img, &c);
         }
         if adjusted.img.width != canvas.width || adjusted.img.height != canvas.height {
-            return;
+            return Region::Full;
         }
         if layer.blend_mode != BlendMode::Normal {
             // The adjusted comp is a layer in that mode over the comp below, as in After Effects:
             // an adjustment layer with no effects in Screen screens the comp with itself (#2618).
             let mut iso = adjusted.img;
-            iso.data.par_iter_mut().zip(matte.data.par_iter()).for_each(|(p, m)| {
-                for c in p.iter_mut() {
-                    *c *= m[3];
-                }
-            });
+            if let Some(matte) = &matte {
+                iso.data.par_iter_mut().zip(matte.data.par_iter()).for_each(|(p, m)| {
+                    for c in p.iter_mut() {
+                        *c *= m[3];
+                    }
+                });
+            }
             canvas.blend_from(&iso, layer.blend_mode, opacity, layer.id.0 as u32);
-            return;
+            return Region::Full;
         }
-        canvas.data.par_iter_mut().zip(adjusted.img.data.par_iter()).zip(matte.data.par_iter()).for_each(|((c, a), m)| {
-            let k = m[3] * opacity;
+        let covered = |i: usize| matte.as_ref().map_or(1.0, |m| m.data[i][3]);
+        canvas.data.par_iter_mut().zip(adjusted.img.data.par_iter()).enumerate().for_each(|(at, (c, a))| {
+            let k = covered(at) * opacity;
             for i in 0..4 {
                 c[i] += (a[i] - c[i]) * k;
+            }
+        });
+        Region::Full
+    }
+
+    /// Does the adjustment layer cover every canvas pixel fully? The usual one does: a solid of
+    /// the comp's size that was not moved, masked or matted.
+    fn adjusts_all(&self, ctx: &EvalCtx, layer: &Layer, canvas: &Image) -> bool {
+        let LayerSource::Solid { item } = &layer.source else { return false };
+        let Some(ItemKind::Solid(solid)) = self.project.item(*item).map(|i| &i.kind) else { return false };
+        if layer.masks().is_some_and(|m| m.groups().any(|g| g.enabled)) || layer.track_matte.is_some() || self.blurred(ctx, layer) {
+            return false;
+        }
+        let (scale, w, h) = super::pipeline::solid_size(solid.width, solid.height, self.opts.scale);
+        let m = self.window_matrix(ctx, layer, SourceWindow { size: [w, h], offset: [0.0; 2], scale });
+        let spans = |at: f64, size: u32, canvas: u32| at == at.round() && at <= 0.0 && at + f64::from(size) >= f64::from(canvas);
+        let k = &m.0;
+        m.is_affine() && [k[0][0], k[0][1], k[1][0], k[1][1]] == [1.0, 0.0, 0.0, 1.0] && spans(k[0][2], w, canvas.width) && spans(k[1][2], h, canvas.height)
+    }
+
+    /// An adjustment layer whose effects make each pixel of that pixel alone (`cache::pointwise`),
+    /// over the drawn part of `canvas`, rounded to the project's depth: a band of rows at a time,
+    /// from the copy of what is below to the rounding, so that it all stays in the cache.
+    fn adjust_in_bands(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Image, matte: Option<&Image>, opacity: f32) {
+        let r = self.clip.unwrap_or(color::PxRect { x0: 0, y0: 0, x1: canvas.width, y1: canvas.height });
+        let [x0, y0, x1, y1] = [r.x0, r.y0, r.x1, r.y1].map(|v| v as usize);
+        let origin = self.roi_offset().map_or([0.0; 2], |(x, y, _, _)| [-x, -y]);
+        let stride = canvas.width as usize;
+        let band = (y1 - y0).div_ceil(4 * rayon::current_num_threads()).max(32);
+        canvas.data[y0 * stride..y1 * stride].par_chunks_mut(band * stride).enumerate().for_each(|(b, rows)| {
+            let top = y0 + b * band;
+            let mut below = Image { width: r.x1 - r.x0, height: (rows.len() / stride) as u32, data: Vec::with_capacity(rows.len()) };
+            for row in rows.chunks(stride) {
+                below.data.extend_from_slice(&row[x0..x1]);
+            }
+            // Effects run in the working space, not the linear blending space.
+            if let Some(c) = self.pipe.from_blend() {
+                color::convert(&mut below, &c);
+            }
+            let below = Buf { img: below, offset: [origin[0] - x0 as f64, origin[1] - top as f64], scale: self.opts.scale };
+            let mut adjusted = self.apply_effects(ctx, layer, below, true).img;
+            if let Some(c) = self.pipe.to_blend() {
+                color::convert(&mut adjusted, &c);
+            }
+            for (j, (row, adjusted)) in rows.chunks_mut(stride).zip(adjusted.data.chunks(x1 - x0)).enumerate() {
+                let row = &mut row[x0..x1];
+                let mix = |p: &mut [f32; 4], a: &[f32; 4], k: f32| {
+                    for i in 0..4 {
+                        p[i] += (a[i] - p[i]) * k;
+                    }
+                };
+                match matte {
+                    None => row.iter_mut().zip(adjusted).for_each(|(p, a)| mix(p, a, opacity)),
+                    Some(m) => {
+                        let at = (top + j) * stride;
+                        row.iter_mut().zip(adjusted).zip(&m.data[at + x0..at + x1]).for_each(|((p, a), m)| mix(p, a, m[3] * opacity));
+                    }
+                }
+                if let Some(levels) = self.pipe.levels {
+                    row.iter_mut().for_each(|p| effectcraft_raster::quantize_px(p, levels, 1.0 / levels));
+                }
             }
         });
     }

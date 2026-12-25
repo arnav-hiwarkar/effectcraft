@@ -153,7 +153,7 @@ pub fn composite_warp_reference(dst: &mut Image, src: &Image, m: &Mat3, opts: &W
 
 /// Bilinear blend of four taps (same operation order as [`Image::sample_bilinear`]).
 #[inline(always)]
-fn bilerp(a: Px, b: Px, c: Px, d: Px, tx: f32, ty: f32) -> Px {
+pub(crate) fn bilerp(a: Px, b: Px, c: Px, d: Px, tx: f32, ty: f32) -> Px {
     let mut o = [0.0; 4];
     for i in 0..4 {
         let top = a[i] + (b[i] - a[i]) * tx;

@@ -446,8 +446,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     let mut bytes = 0u64;
     let mut i = 0;
     while i < st.total {
-        // (finished pictures count towards the frames held at once, too)
-        let end = (i + cx.cpu_cap().map_or(batch, |cap| batch.min(cap.max(1) as u64))).min(st.total);
+        // (finished pictures count towards the frames held at once, too; the compositor is chosen
+        // by timing the first frames, which takes all of them)
+        let end = (i + cx.choice().and_then(|_| cx.cpu_cap()).map_or(batch, |cap| batch.min(cap.max(1) as u64))).min(st.total);
         let ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
         let all = ks.clone();
         // Frames that show one picture are one file's bytes, written once per frame. (A strict

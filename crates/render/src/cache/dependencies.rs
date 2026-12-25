@@ -204,6 +204,10 @@ impl Dependencies<'_> {
         if super::time_dependent(layer, true) {
             layer.layer_time(ctx.time).0.hash(self.h);
         }
+        if super::held::may_read_time(layer) {
+            layer.layer_time(ctx.time).0.hash(self.h);
+            ctx.time.0.hash(self.h);
+        }
         match layer.source {
             LayerSource::Solid { item } | LayerSource::Footage { item } | LayerSource::Comp { item } | LayerSource::Model { item } => {
                 let item = match layer.source {
