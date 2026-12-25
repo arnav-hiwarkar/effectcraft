@@ -1,0 +1,63 @@
+cp: cannot stat '/home/runner/work/effectcraft/effectcraft/b/cli-all': No such file or directory
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+done: Main → /home/runner/work/effectcraft/effectcraft/b/out/p-grid.mp4 in 9.79s
+timing: export took 9.79 s for 60 frames (6.13 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 9.64 s, encoder 4.21 s, writing output 0.00 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: H.264, 15000 kbps, built-in software encoder (not a hardware encoder)
+-- grid h264
+    35.70%  render-queue     cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>, rayon::iter::for_each::ForEachConsumer<effectcraft_render::color::quantize_r
+    18.72%  render-queue     cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, rayon::iter::map::MapConsumer<ray
+     7.53%  render-queue     cli-mi                [.] effectcraft_effects::color2::curves::{closure#1}
+     4.67%  render-queue     cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, rayon::iter::for_each::ForEachCon
+     2.86%  render-queue     cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterMutProducer<[f32; 4]>, rayon::iter::for_each::ForEachConsumer<effectcraft_effects::color2::map_ca<effectcraft
+     2.66%  render-queue     cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, rayon::iter::for_each::ForEachCon
+     1.97%  render-queue     cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::chunks::ChunksMutProducer<u8>, rayon::slice::chunks::ChunksProducer<[f32; 4]>>, ray
+     1.79%  render-queue     cli-mi                [.] craft_video::h264::encode::dsp::satd::<u8>
+     1.51%  render-queue     libc.so.6             [.] 0x000000000018984a
+     1.41%  render-queue     libc.so.6             [.] 0x0000000000189168
+     1.17%  render-queue     cli-mi                [.] <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+     1.05%  render-queue     cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer<rayon::slice::chunks::ChunksMutProducer<u8>, rayon::ite
+     1.05%  render-queue     libc.so.6             [.] 0x0000000000189178
+     1.03%  render-queue     [kernel.kallsyms]     [k] kernel_init_pages
+     0.79%  render-queue     cli-mi                [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::encode_mb
+     0.72%  render-queue     cli-mi                [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search::{closure#0}
+     0.67%  render-queue     cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, rayon::iter::map::MapConsumer<ray
+     0.64%  render-queue     cli-mi                [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_chroma
+     0.62%  render-queue     cli-mi                [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search_part
+-- grid h264 by caller
+    35.73%    35.70%  render-queue     cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>, rayon::iter::for_each::ForEachConsumer<effectcraft_render::color::
+    18.82%    18.72%  render-queue     cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, rayon::iter::map::MapCo
+     7.53%     7.53%  render-queue     cli-mi                [.] effectcraft_effects::color2::curves::{closure#1}
+     4.69%     4.67%  render-queue     cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, rayon::iter::for_each::
+     2.88%     2.86%  render-queue     cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterMutProducer<[f32; 4]>, rayon::iter::for_each::ForEachConsumer<effectcraft_effects::color2::map_ca<e
+     2.68%     2.66%  render-queue     cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, rayon::iter::for_each::
+done: Main → /home/runner/work/effectcraft/effectcraft/b/out/s/f_00000.png in 8.48s
+timing: export took 8.48 s for 60 frames (7.07 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing measured together 8.48 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: PNG Sequence, built-in software encoder (not a hardware encoder)
+-- grid png
+    41.59%  render-queue  cli-mi             [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>, rayon::iter::for_each::ForEachConsumer<effectcraft_render::color::quantize_rect::{
+    20.09%  render-queue  cli-mi             [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, rayon::iter::map::MapConsumer<rayon::it
+     8.32%  render-queue  cli-mi             [.] effectcraft_effects::color2::curves::{closure#1}
+     5.10%  render-queue  cli-mi             [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, rayon::iter::for_each::ForEachConsumer<
+     3.58%  render-queue  cli-mi             [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterMutProducer<[f32; 4]>, rayon::iter::for_each::ForEachConsumer<effectcraft_effects::color2::map_ca<effectcraft_effec
+     3.00%  render-queue  cli-mi             [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, rayon::iter::for_each::ForEachConsumer<
+     2.21%  render-queue  cli-mi             [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::chunks::ChunksMutProducer<u8>, rayon::slice::chunks::ChunksProducer<[f32; 4]>>, rayon::it
+     1.95%  render-queue  libc.so.6          [.] 0x000000000018984a
+     1.77%  render-queue  libc.so.6          [.] 0x0000000000189168
+     1.50%  render-queue  [kernel.kallsyms]  [k] kernel_init_pages
+     1.17%  render-queue  libc.so.6          [.] 0x0000000000189178
+     0.78%  render-queue  cli-mi             [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, rayon::iter::map::MapConsumer<rayon::it
+-- grid png by caller
+    41.63%    41.59%  render-queue  cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>, rayon::iter::for_each::ForEachConsumer<effectcraft_render::color::qua
+    20.20%    20.09%  render-queue  cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, rayon::iter::map::MapConsu
+     8.32%     8.32%  render-queue  cli-mi                [.] effectcraft_effects::color2::curves::{closure#1}
+     5.14%     5.10%  render-queue  cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, rayon::iter::for_each::For
+     3.58%     3.58%  render-queue  cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::IterMutProducer<[f32; 4]>, rayon::iter::for_each::ForEachConsumer<effectcraft_effects::color2::map_ca<effe
+     3.00%     3.00%  render-queue  cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, rayon::iter::for_each::For
+     2.21%     2.21%  render-queue  cli-mi                [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::chunks::ChunksMutProducer<u8>, rayon::slice::chunks::ChunksProducer<[f32; 4]
