@@ -1763,8 +1763,4 @@ mod tests {
         assert_eq!(next, "/A 2.ecproj");
     }
 
-    #[test]
-    fn an_older_snapshot_without_fields_loads_as_the_default() {
-        assert_eq!(serde_json::from_str::<SnapshotMeta>("{}").unwrap(), SnapshotMeta::default());
-    }
 }

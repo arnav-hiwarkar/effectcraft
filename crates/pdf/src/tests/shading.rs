@@ -265,20 +265,33 @@ fn corrupt_mesh_data_draws_what_parses() {
 
 #[test]
 fn overlapping_mesh_triangles_stop_at_the_raster_budget() {
-    // 20,000 triangles each covering the whole page would test every sample 20,000 times; the
-    // raster budget stops after about 64 passes, and the shading is still drawn.
+    // 20,000 overlapping triangles would test every covered sample 20,000 times. At 240x240
+    // supersampling the raster budget allows about 69 full bounding-box passes, so later blue
+    // triangles must be cut off before they can overwrite the red interior.
     let mut m = Mesh::default();
-    for _ in 0..20_000 {
-        m.flag(0).pt(0, 0).c(&[255, 0, 0]);
-        m.flag(0).pt(400, 0).c(&[255, 0, 0]);
-        m.flag(0).pt(0, 400).c(&[255, 0, 0]);
+    for i in 0..20_000 {
+        let color = if i < 128 { [255, 0, 0] } else { [0, 0, 255] };
+        m.flag(0).pt(0, 0).c(&color);
+        m.flag(0).pt(30, 0).c(&color);
+        m.flag(0).pt(0, 30).c(&color);
     }
     let sh = format!("<< /ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 16 /BitsPerComponent 8 /BitsPerFlag 8 {RGB_DECODE} >>");
     let bytes = page_pdf("/Sh sh", "/Shading << /Sh 10 0 R >>", vec![(10, sh, Some(m.0))]);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(parse(&bytes)).ok());
     let doc = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the mesh finishes").unwrap();
-    assert!(render(&doc).get(50, 50)[0] > 0.99);
+    let interior = render(&doc).get(5, 5);
+    assert!(interior[0] > 0.99 && interior[2] < 0.01 && interior[3] > 0.99, "{interior:?}");
+
+    let mut below_budget = Mesh::default();
+    for color in [[255, 0, 0], [0, 0, 255]] {
+        below_budget.flag(0).pt(0, 0).c(&color);
+        below_budget.flag(0).pt(30, 0).c(&color);
+        below_budget.flag(0).pt(0, 30).c(&color);
+    }
+    let control = parse(&page_pdf("/Sh sh", "/Shading << /Sh 10 0 R >>", vec![(10, sh, Some(below_budget.0))])).unwrap();
+    let interior = render(&control).get(5, 5);
+    assert!(interior[2] > 0.99 && interior[0] < 0.01 && interior[3] > 0.99, "{interior:?}");
 }
 
 #[test]
