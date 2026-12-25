@@ -43,5 +43,21 @@ def cards(w,h,n=14,d=3.0):
     for i in range(2):
         c+=[('layer.newShape',dict(kind='star',size=[240*s,240*s],fill='#ff6644')),key('transform/position',0,[200*s,(300+400*i)*s,0]),key('transform/position',d,[1700*s,(300+400*i)*s,0]),key('transform/rotation',0,0),key('transform/rotation',d,180)]
     return c
-P=dict(cards=cards(1920,1080),cards4k=cards(3840,2160,14,1.0),title=title(1920,1080),title4k=title(3840,2160),moving=moving(1920,1080),moving4k=moving(3840,2160,12,0.6),titlemb=title(1920,1080,True))
+def nest(inner,w,h,d):
+    # `inner`'s comp as Board, and a new Main to put it in.
+    return [(i,dict(p,name='Board') if i=='comp.new' else p) for i,p in inner]+[comp('Main',w,h,d)]
+def zoom(w,h,d=3.0):
+    # A still board pushed in on slowly, with a blurred copy behind and a moving title over it.
+    still=[x for x in cards(w,h,14,d)]; cut=[i for i,x in enumerate(still) if x[0]=='layer.newShape'][-2]; s=w/1920
+    c=nest(still[:cut],w,h,d)
+    c+=[('layer.addItem',dict(item='Board')),st('transform/scale',[140,140,100]),fx('ec.blur.gaussian'),st('effects/#1/blurriness',30*s)]
+    c+=[('layer.addItem',dict(item='Board')),key('transform/scale',0,[80,80,100]),key('transform/scale',d,[95,95,100])]
+    c+=[('layer.newText',dict(text='Push in',size=int(120*s),fill='#ffcc55')),key('transform/position',0,[w*0.2,h*0.5,0]),key('transform/position',d,[w*0.8,h*0.5,0])]
+    return c
+def grid(w,h,d=2.0):
+    # One moving comp shown nine times.
+    c=nest(moving(w,h,6,d),w,h,d)
+    for i in range(9): c+=[('layer.addItem',dict(item='Board')),st('transform/scale',[32,32,100]),st('transform/position',[w*(i%3+0.5)/3,h*(i//3+0.5)/3,0])]
+    return c
+P=dict(zoom=zoom(1920,1080),zoom4k=zoom(3840,2160,1.0),grid=grid(1920,1080),cards=cards(1920,1080),cards4k=cards(3840,2160,14,1.0),title=title(1920,1080),title4k=title(3840,2160),moving=moving(1920,1080),moving4k=moving(3840,2160,12,0.6),titlemb=title(1920,1080,True))
 for n in sys.argv[2:] or P: build(n,P[n])
