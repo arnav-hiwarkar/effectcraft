@@ -1,0 +1,87 @@
+4
+base moving [20000 8] frames=30 wall=12.215s ms/frame=407.18 bytes=1567296
+new moving [20000 8] frames=30 wall=5.982s ms/frame=199.40 bytes=1567296
+base moving [6000 8] frames=30 wall=18.940s ms/frame=631.34 bytes=714114
+base moving [20000 10] frames=30 wall=20.572s ms/frame=685.73 bytes=1494548
+new moving [6000 8] frames=30 wall=8.288s ms/frame=276.28 bytes=714114
+new moving [20000 10] frames=30 wall=9.591s ms/frame=319.69 bytes=1494548
+base moving [20000 8] frames=30 wall=12.322s ms/frame=410.75 bytes=1567296
+new moving [20000 8] frames=30 wall=5.968s ms/frame=198.95 bytes=1567296
+moving [20000 8] SAME
+base moving [6000 8] frames=30 wall=15.040s ms/frame=501.32 bytes=714114
+base moving [20000 10] frames=30 wall=14.888s ms/frame=496.26 bytes=1494548
+new moving [6000 8] frames=30 wall=5.239s ms/frame=174.64 bytes=714114
+moving [6000 8] SAME
+new moving [20000 10] frames=30 wall=6.066s ms/frame=202.20 bytes=1494548
+moving [20000 10] SAME
+base moving [qp4 10 7] frames=9 wall=6.345s ms/frame=705.03 bytes=428834
+new moving [qp4 10 7] frames=9 wall=3.004s ms/frame=333.76 bytes=428834
+base moving [qp22 8] frames=30 wall=9.734s ms/frame=324.47 bytes=238719
+new moving [qp22 8] frames=30 wall=4.431s ms/frame=147.71 bytes=238719
+base moving [qp32 8] frames=30 wall=15.103s ms/frame=503.43 bytes=74559
+base moving [qp4 10 7] frames=9 wall=6.326s ms/frame=702.90 bytes=428834
+new moving [qp4 10 7] frames=9 wall=3.041s ms/frame=337.90 bytes=428834
+moving [qp4 10 7] SAME
+new moving [qp32 8] frames=30 wall=5.074s ms/frame=169.13 bytes=74559
+base moving [qp22 8] frames=30 wall=9.774s ms/frame=325.81 bytes=238719
+new moving [qp22 8] frames=30 wall=4.425s ms/frame=147.51 bytes=238719
+moving [qp22 8] SAME
+base moving [qp32 8] frames=30 wall=8.717s ms/frame=290.57 bytes=74559
+new moving [qp32 8] frames=30 wall=3.626s ms/frame=120.86 bytes=74559
+moving [qp32 8] SAME
+base moving [qp0 8] frames=6 wall=2.558s ms/frame=426.40 bytes=369140
+new moving [qp0 8] frames=6 wall=1.272s ms/frame=212.02 bytes=369140
+base moving [qp51 8] frames=20 wall=4.834s ms/frame=241.70 bytes=10301
+base moving [qp0 8] frames=6 wall=2.566s ms/frame=427.60 bytes=369140
+new moving [qp51 8] frames=20 wall=2.116s ms/frame=105.79 bytes=10301
+new moving [qp0 8] frames=6 wall=1.273s ms/frame=212.20 bytes=369140
+moving [qp0 8] SAME
+base moving [qp51 8] frames=20 wall=4.826s ms/frame=241.32 bytes=10301
+new moving [qp51 8] frames=20 wall=2.111s ms/frame=105.56 bytes=10301
+moving [qp51 8] SAME
+== profile base
+    16.01%  enc-base  enc-base           [.] craft_video::hevc::encode::frame::satd
+    13.76%  enc-base  enc-base           [.] craft_video::hevc::encode::transform::fdct1d
+     9.38%  enc-base  enc-base           [.] craft_video::hevc::encode::transform::idct1d
+     7.42%  enc-base  enc-base           [.] <craft_video::hevc::encode::frame::FrameCoder>::decide
+     6.75%  enc-base  enc-base           [.] craft_video::hevc::encode::frame::residual_coding::<craft_video::hevc::encode::cabac::Estimator>
+     5.99%  enc-base  enc-base           [.] <craft_video::hevc::encode::frame::FrameCoder>::code_tb
+     3.12%  enc-base  enc-base           [.] <craft_video::hevc::encode::me::MeRef>::new
+     3.01%  enc-base  enc-base           [.] craft_video::hevc::encode::transform::inverse
+     2.94%  enc-base  enc-base           [.] craft_video::hevc::encode::transform::sign_hiding
+     2.74%  enc-base  enc-base           [.] <craft_video::hevc::encode::me::MeRef>::new::{closure#1}
+     2.62%  enc-base  enc-base           [.] craft_video::hevc::encode::intra::predict
+     2.54%  enc-base  enc-base           [.] craft_video::hevc::encode::inter::mc_luma
+     2.42%  enc-base  enc-base           [.] craft_video::hevc::encode::inter::mc_chroma
+     2.15%  enc-base  enc-base           [.] <craft_video::hevc::encode::frame::FrameCoder>::cu_dist
+     2.04%  enc-base  enc-base           [.] <craft_video::hevc::encode::frame::FrameCoder>::predict_inter
+     1.65%  enc-base  enc-base           [.] craft_video::hevc::encode::transform::dequantize
+     1.58%  enc-base  enc-base           [.] craft_video::hevc::encode::transform::forward
+     1.17%  enc-base  enc-base           [.] <craft_video::hevc::encode::me::MeRef>::approx_pred
+     1.15%  enc-base  enc-base           [.] craft_video::hevc::encode::frame::residual_coding::<craft_video::hevc::encode::cabac::CabacEncoder>
+     0.80%  enc-base  enc-base           [.] <craft_video::hevc::encode::cabac::CabacEncoder as craft_video::hevc::encode::cabac::Sink>::decision
+== profile new
+    10.06%  enc-new  enc-new            [.] craft_video::hevc::encode::transform::forward
+     9.82%  enc-new  enc-new            [.] craft_video::hevc::encode::frame::residual_coding::<craft_video::hevc::encode::cabac::Estimator>
+     9.78%  enc-new  enc-new            [.] craft_video::hevc::encode::frame::satd_strip
+     8.54%  enc-new  enc-new            [.] craft_video::hevc::encode::transform::inverse
+     5.67%  enc-new  enc-new            [.] <craft_video::hevc::encode::me::MeRef>::sad::<<craft_video::hevc::encode::frame::FrameCoder>::motion_search::{closure#2}::{closure#1}>
+     4.81%  enc-new  enc-new            [.] craft_video::hevc::encode::transform::sign_hiding
+     4.20%  enc-new  enc-new            [.] craft_video::hevc::encode::inter::mc_luma
+     3.55%  enc-new  enc-new            [.] craft_video::hevc::encode::intra::predict
+     3.07%  enc-new  enc-new            [.] <craft_video::hevc::encode::frame::FrameCoder>::code_tb
+     2.79%  enc-new  enc-new            [.] craft_video::hevc::encode::me::half_samples
+     2.56%  enc-new  enc-new            [.] <craft_video::hevc::encode::me::MeRef>::approx_pred
+     2.38%  enc-new  enc-new            [.] <craft_video::hevc::encode::frame::FrameCoder>::decide
+     1.98%  enc-new  enc-new            [.] <craft_video::hevc::encode::frame::FrameCoder>::try_mode
+     1.75%  enc-new  enc-new            [.] core::array::try_from_fn::<core::ops::try_trait::NeverShortCircuit<i32>, 16, <core::ops::try_trait::NeverShortCircuit<i32>>::wrap_mut_1<usize, craft_video::
+     1.55%  enc-new  enc-new            [.] craft_video::hevc::encode::inter::mc_chroma
+     1.51%  enc-new  enc-new            [.] craft_video::hevc::encode::frame::residual_coding::<craft_video::hevc::encode::cabac::CabacEncoder>
+     1.47%  enc-new  enc-new            [.] <craft_video::hevc::encode::cabac::CabacEncoder as craft_video::hevc::encode::cabac::Sink>::decision
+     1.21%  enc-new  enc-new            [.] craft_video::hevc::encode::transform::quantize
+     0.85%  enc-new  libc.so.6          [.] 0x00000000001a1653
+     0.83%  enc-new  enc-new            [.] <&mut core::array::drain::Drain<[i32; 4], <core::ops::try_trait::NeverShortCircuit<[i32; 4]>>::wrap_mut_1<[i32; 4], craft_video::hevc::encode::transform::pr
+     0.80%  enc-new  enc-new            [.] <craft_media::bitstream::BitWriter>::write_bit
+     0.80%  enc-new  enc-new            [.] <craft_video::hevc::encode::frame::FrameCoder>::search_intra_mode::{closure#0}
+     0.78%  enc-new  enc-new            [.] craft_video::hevc::encode::transform::dequantize
+     0.77%  enc-new  enc-new            [.] craft_video::hevc::encode::inter::put_uni
