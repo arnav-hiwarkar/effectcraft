@@ -13,10 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: base, ref: 10wh/base, flags: '' }
-          - { name: all, ref: 10wh/all, flags: '' }
-          - { name: fast, ref: 10wh/all, flags: '', patch: craft-libs-all }
-          - { name: mi, ref: 10wh/mimalloc, flags: '', patch: craft-libs-all }
+          - { name: all, ref: 10wh/all, flags: '', patch: craft-libs-all }
+          - { name: bands, ref: 10wh/bands, flags: '', patch: craft-libs-all }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -70,7 +68,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [codec-title-hevc, codec-title-webm, codec-title-av1, codec-title-h264, codec-title-prores, codec-cards-hevc, codec-cards-webm, codec-cards-av1, codec-cards-h264, codec-cards-prores, codec-moving-hevc, codec-moving-webm, codec-moving-av1, codec-moving-h264, codec-moving-prores, codec-demo-hevc, codec-demo-webm, codec-demo-av1, codec-demo-h264, codec-demo-prores] }
+      matrix: { part: [bands-demo, bands-grid, bands-title, bands-moving, bands-moving4k, bands-cards, bands-cards4k, bands-zoom] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

@@ -189,7 +189,7 @@ index 0000000000..0f1b439e4f
 +    }
 +}
 diff --git a/crates/video/src/av1/encode/decide.rs b/crates/video/src/av1/encode/decide.rs
-index 7c04365385..cfb2fdfc7a 100644
+index 7c04365385..14dfca22bf 100644
 --- a/crates/video/src/av1/encode/decide.rs
 +++ b/crates/video/src/av1/encode/decide.rs
 @@ -3,13 +3,15 @@
@@ -264,7 +264,7 @@ index 7c04365385..cfb2fdfc7a 100644
              dc_q: dc_qi as f32,
              ac_q: ac_qi as f32,
              dc_qi,
-@@ -218,14 +233,64 @@ impl<'a> Decider<'a> {
+@@ -218,14 +233,66 @@ impl<'a> Decider<'a> {
              dead_zone: [dc_qi, ac_qi].map(|q| [INTER_RND, INTRA_RND].map(|rnd| zero_threshold(q as f32, rnd))),
              lambda,
              lambda_sad: lambda.sqrt(),
@@ -274,17 +274,19 @@ index 7c04365385..cfb2fdfc7a 100644
 -            },
 +            quiet: [0, 1].map(|intra| quiet_ssd([dc_qi, ac_qi].map(|q| zero_threshold(q as f32, [INTER_RND, INTRA_RND][intra])))),
 +            half: Arc::new(HalfPlanes::new(g.width, g.height, bd)),
-+            scratch: None,
-+        }
-+    }
-+
-+    /// Decides the whole picture, a superblock at a time: `[row][column]`.
-+    pub fn picture(&mut self) -> Vec<Vec<Node>> {
+             scratch: None,
+         }
+     }
+ 
++    /// Decides the whole picture. `out` gets the superblocks of each row, from the first row on.
++    pub fn picture(&mut self, mut out: impl FnMut(usize, Vec<Node>) + Send) {
 +        #[cfg(feature = "threads")]
 +        if self.g.sb_rows > 1 && rayon::current_num_threads() > 1 {
-+            return super::wavefront::picture(self);
++            return super::wavefront::picture(self, out);
 +        }
-+        (0..self.g.sb_rows).map(|r| (0..self.g.sb_cols).map(|c| self.superblock(r * 16, c * 16)).collect()).collect()
++        for r in 0..self.g.sb_rows {
++            out(r, (0..self.g.sb_cols).map(|c| self.superblock(r * 16, c * 16)).collect());
++        }
 +    }
 +
 +    /// The decider of just superblock row `sb_row`, which also has room for the line above it: see
@@ -302,11 +304,11 @@ index 7c04365385..cfb2fdfc7a 100644
 +            mv_top: sb_row * 16 - above,
 +            decoded: Box::new([[[false; 35]; 35]; 3]),
 +            half: self.half.clone(),
-             scratch: None,
++            scratch: None,
 +            ..*self
-         }
-     }
- 
++        }
++    }
++
 +    /// The last line of the superblock at `(sb_row, sb_col)`: all that the row below sees of it.
 +    #[cfg(feature = "threads")]
 +    pub fn last_line(&self, sb_row: usize, sb_col: usize) -> LastLine {
@@ -333,7 +335,7 @@ index 7c04365385..cfb2fdfc7a 100644
      /// Decides one 64x64 superblock (reconstruction is written to `rec`).
      pub fn superblock(&mut self, r: usize, c: usize) -> Node {
          // clear_block_decoded_flags( r, c, sbSize4 )
-@@ -282,10 +347,14 @@ impl<'a> Decider<'a> {
+@@ -282,10 +349,14 @@ impl<'a> Decider<'a> {
              let pl = &self.rec[p];
              let mut v = Vec::with_capacity(n * n);
              for y in y0..y0 + n {
@@ -349,7 +351,7 @@ index 7c04365385..cfb2fdfc7a 100644
          let mut decoded = [[[false; 16]; 16]; 3];
          for (p, d) in decoded.iter_mut().enumerate() {
              let (by, bx, step) = Self::decoded_region(p, r, c, n4);
-@@ -293,7 +362,7 @@ impl<'a> Decider<'a> {
+@@ -293,7 +364,7 @@ impl<'a> Decider<'a> {
                  d[i][..step].copy_from_slice(&self.decoded[p][by + i + 1][bx + 1..bx + 1 + step]);
              }
          }
@@ -358,7 +360,7 @@ index 7c04365385..cfb2fdfc7a 100644
      }
  
      fn restore(&mut self, snap: &Snapshot, r: usize, c: usize, n4: usize) {
-@@ -302,13 +371,20 @@ impl<'a> Decider<'a> {
+@@ -302,13 +373,20 @@ impl<'a> Decider<'a> {
              let (x0, y0, n) = ((c * 4) >> s, (r * 4) >> s, (n4 * 4) >> s);
              let pl = &mut self.rec[p];
              for (i, y) in (y0..y0 + n).enumerate() {
@@ -381,7 +383,7 @@ index 7c04365385..cfb2fdfc7a 100644
              }
          }
      }
-@@ -316,7 +392,7 @@ impl<'a> Decider<'a> {
+@@ -316,7 +394,7 @@ impl<'a> Decider<'a> {
      fn set_mvs(&mut self, r: usize, c: usize, n4: usize, mv: [i32; 2]) {
          for y in r..(r + n4).min(self.g.mi_rows) {
              for x in c..(c + n4).min(self.g.mi_cols) {
@@ -390,7 +392,7 @@ index 7c04365385..cfb2fdfc7a 100644
              }
          }
      }
-@@ -336,7 +412,7 @@ impl<'a> Decider<'a> {
+@@ -336,7 +414,7 @@ impl<'a> Decider<'a> {
          if !can_none {
              return self.split(r, c, sub, half, parent_mv);
          }
@@ -399,7 +401,7 @@ index 7c04365385..cfb2fdfc7a 100644
          let (leaf, cost_none) = self.leaf(r, c, bsize, parent_mv);
          let cost_none = cost_none + self.lambda * 1.0;
          if !can_split {
-@@ -347,7 +423,7 @@ impl<'a> Decider<'a> {
+@@ -347,7 +425,7 @@ impl<'a> Decider<'a> {
              return (Node::Leaf(Box::new(leaf)), cost_none);
          }
          let after_none = self.snapshot(r, c, n4);
@@ -408,7 +410,7 @@ index 7c04365385..cfb2fdfc7a 100644
          let pm = if leaf.is_inter { Some(leaf.mv) } else { parent_mv };
          let (node, cost_split) = self.split(r, c, sub, half, pm);
          let cost_split = cost_split + self.lambda * 2.0;
-@@ -376,14 +452,14 @@ impl<'a> Decider<'a> {
+@@ -376,14 +454,14 @@ impl<'a> Decider<'a> {
              self.set_mvs(r, c, n4, [0, 0]);
              return res;
          }
@@ -425,7 +427,7 @@ index 7c04365385..cfb2fdfc7a 100644
          let (intra, cost_intra) = self.intra_leaf(r, c, bsize);
          if cost_intra < cost_inter {
              self.set_mvs(r, c, n4, [0, 0]);
-@@ -421,16 +497,20 @@ impl<'a> Decider<'a> {
+@@ -421,16 +499,20 @@ impl<'a> Decider<'a> {
          let ed = edges(&self.rec[0], &e);
          // modes ranked by SATD, then a rate-distortion choice of mode and transform type among
          // the best three
@@ -452,7 +454,7 @@ index 7c04365385..cfb2fdfc7a 100644
              predict_intra(&ed, &e, mode, &mut pred);
              let mut types = [DCT_DCT; 2];
              let mut n_types = 1;
-@@ -500,14 +580,14 @@ impl<'a> Decider<'a> {
+@@ -500,14 +582,14 @@ impl<'a> Decider<'a> {
          let ced = [edges(&self.rec[1], &ce[0]), edges(&self.rec[2], &ce[1])];
          let mut best_uv = (f64::MAX, DC_PRED);
          for &mode in INTRA_MODES_USED.iter() {
@@ -474,7 +476,7 @@ index 7c04365385..cfb2fdfc7a 100644
              }
          }
          let uv_mode = best_uv.1;
-@@ -586,7 +666,7 @@ impl<'a> Decider<'a> {
+@@ -586,7 +668,7 @@ impl<'a> Decider<'a> {
      fn motion_search(&self, r: usize, c: usize, n: usize, parent_mv: Option<[i32; 2]>) -> ([i32; 2], f64) {
          let g = self.g;
          let Some(refr) = self.refr else { return ([0, 0], 0.0) };
@@ -483,7 +485,7 @@ index 7c04365385..cfb2fdfc7a 100644
          let mut pred_mv = [0, 0];
          let mut cands: Vec<[i32; 2]> = vec![[0, 0]];
          if c > 0 {
-@@ -622,8 +702,13 @@ impl<'a> Decider<'a> {
+@@ -622,8 +704,13 @@ impl<'a> Decider<'a> {
          // callers only accept a strictly lower cost, so the result is unchanged)
          let cost = |m: [i32; 2], bound: f64| -> f64 {
              let lb = self.lambda_sad * mv_bits(m);
@@ -497,7 +499,7 @@ index 7c04365385..cfb2fdfc7a 100644
          // positions already evaluated cannot beat `best` again (costs are deterministic)
          let mut seen: Vec<[i32; 2]> = Vec::with_capacity(64);
          let mut best = ([0, 0], f64::MAX);
-@@ -645,7 +730,7 @@ impl<'a> Decider<'a> {
+@@ -645,7 +732,7 @@ impl<'a> Decider<'a> {
          } else {
              4
          };
@@ -506,7 +508,7 @@ index 7c04365385..cfb2fdfc7a 100644
              let mut moved = true;
              let mut iters = 0;
              while moved && iters < 16 {
-@@ -667,12 +752,24 @@ impl<'a> Decider<'a> {
+@@ -667,12 +754,24 @@ impl<'a> Decider<'a> {
              }
              step >>= 1;
          }
@@ -534,7 +536,7 @@ index 7c04365385..cfb2fdfc7a 100644
          };
          let mut seen_sub: Vec<[i32; 2]> = Vec::with_capacity(24);
          for m in cands {
-@@ -706,77 +803,54 @@ impl<'a> Decider<'a> {
+@@ -706,77 +805,54 @@ impl<'a> Decider<'a> {
  
      /// Approximate luma prediction for motion search: exact at whole and half-sample
      /// positions (precomputed planes), averaged neighbours at quarter-sample positions.
@@ -649,7 +651,7 @@ index 7c04365385..cfb2fdfc7a 100644
          }
      }
  
-@@ -795,7 +869,7 @@ impl<'a> Decider<'a> {
+@@ -795,7 +871,7 @@ impl<'a> Decider<'a> {
              let rr = refp.row((ry + i as i32).clamp(0, ly) as usize);
              if inside {
                  let rrow = &rr[rx as usize..rx as usize + w];
@@ -658,7 +660,7 @@ index 7c04365385..cfb2fdfc7a 100644
              } else {
                  for j in 0..w {
                      let b = rr[(rx + j as i32).clamp(0, lx) as usize];
-@@ -809,95 +883,51 @@ impl<'a> Decider<'a> {
+@@ -809,95 +885,51 @@ impl<'a> Decider<'a> {
          sad
      }
  
@@ -778,7 +780,7 @@ index 7c04365385..cfb2fdfc7a 100644
              pl.data[o..o + n].copy_from_slice(&blk[i * n..i * n + n]);
          }
      }
-@@ -926,39 +956,53 @@ impl<'a> Decider<'a> {
+@@ -926,39 +958,53 @@ impl<'a> Decider<'a> {
          let src = &self.src[p];
          let TxScratch { res, coef, levels, deq, resid, recon } = sc;
          let (res, coef, levels) = (&mut res[..nn], &mut coef[..nn], &mut levels[..nn]);
@@ -847,7 +849,7 @@ index 7c04365385..cfb2fdfc7a 100644
          if dist + self.lambda * bits >= zero_dist + self.lambda {
              levels.fill(0);
              return (TxEval { nonzero: false, dist: zero_dist, bits: 1.0 }, false);
-@@ -990,6 +1034,21 @@ impl<'a> Decider<'a> {
+@@ -990,6 +1036,21 @@ impl<'a> Decider<'a> {
      }
  }
  
@@ -869,7 +871,7 @@ index 7c04365385..cfb2fdfc7a 100644
  /// Smallest `x >= 0` with `(x / q + rnd) as i32 >= 1` in f32 arithmetic. The expression is
  /// monotone in `x`, so a binary search over the bit patterns finds the exact boundary.
  fn zero_threshold(q: f32, rnd: f32) -> f32 {
-@@ -1017,34 +1076,68 @@ fn log2_of(table: &[f64; LOG2_TABLE_LEN], v: usize) -> f64 {
+@@ -1017,34 +1078,68 @@ fn log2_of(table: &[f64; LOG2_TABLE_LEN], v: usize) -> f64 {
      if v < LOG2_TABLE_LEN { table[v] } else { (v as f64).log2() }
  }
  
@@ -959,7 +961,7 @@ index 7c04365385..cfb2fdfc7a 100644
      let lg = log2_table();
      let mut bits = 3.0 + log2_of(lg, eob);
      for &pos in &scan[..eob] {
-@@ -1119,6 +1212,42 @@ mod tests {
+@@ -1119,6 +1214,42 @@ mod tests {
          }
      }
  
@@ -1002,7 +1004,7 @@ index 7c04365385..cfb2fdfc7a 100644
      /// The SATD as it was before the fixed-size version: runtime block size, column gather.
      fn satd_ref(src: &Plane, x: usize, y: usize, n: usize, pred: &[u16]) -> u64 {
          let k = n.min(8);
-@@ -1172,7 +1301,7 @@ mod tests {
+@@ -1172,7 +1303,7 @@ mod tests {
              for n in [4usize, 8, 16, 32] {
                  let pred: Vec<u16> = (0..n * n).map(|_| (next() % (max + 1)) as u16).collect();
                  for (p, x, y) in [(0, 0, 0), (0, 32, 40), (1, 8, 4)] {
@@ -1011,7 +1013,7 @@ index 7c04365385..cfb2fdfc7a 100644
                  }
              }
          }
-@@ -1254,13 +1383,13 @@ mod tests {
+@@ -1254,13 +1385,13 @@ mod tests {
              for (x, y, rx, ry) in [(0usize, 0usize, 0i32, 0i32), (32, 40, 29, 43), (96, 72, 90, 70), (8, 8, -5, -3)] {
                  let full_ref = dec.sad_ref(&refp, [rx, ry], [x, y], n, [0.0, f64::INFINITY]);
                  let pred: Vec<u16> = (0..n * n).map(|_| (next() % 256) as u16).collect();
@@ -1433,7 +1435,7 @@ index 47136418ff..e8cdfc702a 100644
 +    })
 +}
 diff --git a/crates/video/src/av1/encode/mod.rs b/crates/video/src/av1/encode/mod.rs
-index d6632a94dc..6f8b69a5a8 100644
+index d6632a94dc..f85e94faf8 100644
 --- a/crates/video/src/av1/encode/mod.rs
 +++ b/crates/video/src/av1/encode/mod.rs
 @@ -18,6 +18,8 @@ mod pred;
@@ -1481,7 +1483,7 @@ index d6632a94dc..6f8b69a5a8 100644
          let mut dec = Decider::new(g, self.cfg.bit_depth as u32, qidx, key, src, refr);
          let mut tw = TileWriter::new(g, key, qidx, refr.map(|r| &*r.cdfs));
 -        for sbr in 0..g.sb_rows {
-+        for (sbr, row) in dec.picture().iter().enumerate() {
++        dec.picture(|sbr, row| {
              tw.start_sb_row();
 -            for sbc in 0..g.sb_cols {
 -                let node = dec.superblock(sbr * 16, sbc * 16);
@@ -1489,7 +1491,8 @@ index d6632a94dc..6f8b69a5a8 100644
 +            for (sbc, node) in row.iter().enumerate() {
 +                tw.superblock(sbr * 16, sbc * 16, node);
              }
-         }
+-        }
++        });
          let lf_level = self.pick_filter_level(&dec.rec, &tw.lf_info(), src, qidx);
 -        loop_filter(&mut dec.rec, &tw.lf_info(), [lf_level; 4], self.cfg.bit_depth as u32, false, 1);
 +        loop_filter(&mut dec.rec, &tw.lf_info(), [lf_level; 4], self.cfg.bit_depth as u32);
@@ -1523,14 +1526,14 @@ index d6632a94dc..6f8b69a5a8 100644
 +                |pl: &Plane| -> u64 { (sbs.start * 64..h.min(sbs.end * 64)).map(|y| decide::row_ssd(&pl.row(y)[..w], &src[0].row(y)[..w])).sum() };
 +            if level == 0 {
 +                return sse(&rec[0]);
-             }
--            s
++            }
 +            // Filtering them also changes, or reads, the eight rows above.
 +            let top = (sbs.start * 64).saturating_sub(8);
 +            let mut luma = Plane { data: from[top * stride..padded.min(sbs.end * 64) * stride].to_vec(), stride, top };
 +            for pass in 0..2 {
 +                loopfilter::filter(&mut luma.data, top * stride, &loopfilter::edges(info, 0, stride, pass, sbs.clone()), 0, [level; 4], bd);
-+            }
+             }
+-            s
 +            sse(&luma)
          };
 -        let bd = self.cfg.bit_depth as u32;
@@ -2286,15 +2289,15 @@ index ec1b640388..19030da7f3 100644
  }
 diff --git a/crates/video/src/av1/encode/wavefront.rs b/crates/video/src/av1/encode/wavefront.rs
 new file mode 100644
-index 0000000000..5a904f6b8b
+index 0000000000..d7bfaaec97
 --- /dev/null
 +++ b/crates/video/src/av1/encode/wavefront.rs
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,119 @@
 +//! The superblocks of a picture decided side by side. A decision sees only what is decided before
 +//! it to the left, above and above to the right (and nothing of the entropy coder), so a row can
 +//! follow two superblocks behind the one above it, and every decision is what it is in raster order.
 +
-+use std::sync::{Mutex, OnceLock, PoisonError};
++use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 +
 +use crate::av1::encode::decide::{Decider, LastLine, Node};
 +use crate::par;
@@ -2304,14 +2307,46 @@ index 0000000000..5a904f6b8b
 +    nodes: Vec<Node>,
 +}
 +
-+/// Decides all of `whole`'s picture, `[row][column]`, and leaves it as deciding in raster order does.
-+pub(crate) fn picture(whole: &mut Decider) -> Vec<Vec<Node>> {
++/// Hands rows of superblocks on in order, on whichever thread finishes one, while others decide.
++struct InOrder<F> {
++    decided: Vec<Mutex<Option<Vec<Node>>>>,
++    /// The next row to hand on, and to what.
++    next: Mutex<(usize, F)>,
++}
++
++fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
++    m.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++impl<F: FnMut(usize, Vec<Node>)> InOrder<F> {
++    fn decided(&self, r: usize, nodes: Vec<Node>) {
++        *lock(&self.decided[r]) = Some(nodes);
++        // Whoever holds `next` looks for more rows once it has let go of it.
++        while let Ok(mut next) = self.next.try_lock() {
++            let (r, out) = &mut *next;
++            while let Some(nodes) = self.decided.get(*r).and_then(|row| lock(row).take()) {
++                out(*r, nodes);
++                *r += 1;
++            }
++            let r = *r;
++            drop(next);
++            if self.decided.get(r).is_none_or(|row| lock(row).is_none()) {
++                break;
++            }
++        }
++    }
++}
++
++/// Decides all of `whole`'s picture, and leaves it as deciding in raster order does: see
++/// [`Decider::picture`].
++pub(crate) fn picture(whole: &mut Decider, out: impl FnMut(usize, Vec<Node>) + Send) {
 +    let (rows, cols) = (whole.g.sb_rows, whole.g.sb_cols);
 +    let sb_rows: Vec<_> = (0..rows).map(|r| Mutex::new(Row { decider: whole.row(r), nodes: Vec::with_capacity(cols) })).collect();
 +    let last_lines: Vec<OnceLock<LastLine>> = (0..rows * cols).map(|_| OnceLock::new()).collect();
-+    par::wave(rows, cols, true, |r, c| {
++    let in_order = InOrder { decided: (0..rows).map(|_| Mutex::new(None)).collect(), next: Mutex::new((0, out)) };
++    let superblock = |r: usize, c: usize| {
 +        // (never contended: a row's superblocks wait for each other)
-+        let mut row = sb_rows[r].lock().unwrap_or_else(PoisonError::into_inner);
++        let mut row = lock(&sb_rows[r]);
 +        let Row { decider, nodes } = &mut *row;
 +        if r > 0 {
 +            for c in if c == 0 { 0 } else { c + 1 }..(c + 2).min(cols) {
@@ -2324,9 +2359,12 @@ index 0000000000..5a904f6b8b
 +        if r + 1 < rows {
 +            last_lines[r * cols + c].get_or_init(|| decider.last_line(r, c));
 +        }
++    };
++    par::wave(rows, cols, true, superblock, |r| {
++        let nodes = std::mem::take(&mut lock(&sb_rows[r]).nodes);
++        in_order.decided(r, nodes);
 +    });
 +    let (mut planes, mut mvs) = ([const { Vec::new() }; 3], Vec::new());
-+    let mut nodes = Vec::with_capacity(rows);
 +    for (r, row) in sb_rows.into_iter().enumerate() {
 +        let row = row.into_inner().unwrap_or_else(PoisonError::into_inner);
 +        // (without the line above it)
@@ -2335,14 +2373,12 @@ index 0000000000..5a904f6b8b
 +            all.extend_from_slice(&part.data[above * part.stride..]);
 +        }
 +        mvs.extend_from_slice(&row.decider.mvs[above * whole.g.mi_cols..]);
-+        nodes.push(row.nodes);
 +    }
 +    for (plane, data) in whole.rec.iter_mut().zip(planes) {
 +        plane.data = data;
 +    }
 +    mvs.truncate(whole.mvs.len());
 +    whole.mvs = mvs;
-+    nodes
 +}
 +
 +#[cfg(test)]
@@ -4773,10 +4809,10 @@ index 50f4fcdcda..50ffee5e29 100644
  
 diff --git a/crates/video/src/par.rs b/crates/video/src/par.rs
 new file mode 100644
-index 0000000000..0caf199deb
+index 0000000000..156f3d8988
 --- /dev/null
 +++ b/crates/video/src/par.rs
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,112 @@
 +//! Work done side by side with the `threads` feature, one after the other without.
 +
 +/// `f` of every item.
@@ -4801,14 +4837,14 @@ index 0000000000..0caf199deb
 +
 +/// `f(row, column)` of every block of a picture, each after the ones to its left and above, and
 +/// with `corner` also the one above to the right. Blocks that don't wait for each other run side
-+/// by side.
-+pub(crate) fn wave(rows: usize, cols: usize, corner: bool, f: impl Fn(usize, usize) + Sync) {
++/// by side. `row_done(row)` follows a row's last block, and nothing waits for it.
++pub(crate) fn wave(rows: usize, cols: usize, corner: bool, f: impl Fn(usize, usize) + Sync, row_done: impl Fn(usize) + Sync) {
 +    #[cfg(feature = "threads")]
 +    {
 +        use std::sync::atomic::AtomicU8;
 +        if rows > 0 && cols > 0 {
 +            let waits = (0..rows * cols).map(|i| AtomicU8::new((i >= cols) as u8 + !i.is_multiple_of(cols) as u8)).collect();
-+            let wave = Wave { waits, rows, cols, corner, f };
++            let wave = Wave { waits, rows, cols, corner, f, row_done };
 +            rayon::scope(|scope| wave.run(scope, 0, 0));
 +        }
 +    }
@@ -4817,26 +4853,29 @@ index 0000000000..0caf199deb
 +        for c in 0..cols {
 +            f(r, c);
 +        }
++        row_done(r);
 +    }
 +}
 +
 +#[cfg(feature = "threads")]
-+struct Wave<F> {
++struct Wave<F, D> {
 +    /// How many of the blocks that each one (in raster order) waits for are not done yet.
 +    waits: Vec<std::sync::atomic::AtomicU8>,
 +    rows: usize,
 +    cols: usize,
 +    corner: bool,
 +    f: F,
++    row_done: D,
 +}
 +
 +#[cfg(feature = "threads")]
-+impl<F: Fn(usize, usize) + Sync> Wave<F> {
++impl<F: Fn(usize, usize) + Sync, D: Fn(usize) + Sync> Wave<F, D> {
 +    /// Does the block at (r, c), which waits for nothing, and then those that waited for it.
 +    fn run<'s>(&'s self, scope: &rayon::Scope<'s>, mut r: usize, mut c: usize) {
 +        use std::sync::atomic::Ordering;
 +        loop {
 +            (self.f)(r, c);
++            let done = (c + 1 == self.cols).then_some(r);
 +            let right = (c + 1 < self.cols).then_some((r, c + 1));
 +            let lower = r + 1 < self.rows;
 +            // The one below that this one is the last above of.
@@ -4847,11 +4886,14 @@ index 0000000000..0caf199deb
 +                if self.waits[r * self.cols + c].fetch_sub(1, Ordering::AcqRel) > 1 {
 +                    continue;
 +                }
-+                if next.is_none() {
++                if next.is_none() && done.is_none() {
 +                    next = Some((r, c));
 +                } else {
 +                    scope.spawn(move |scope| self.run(scope, r, c));
 +                }
++            }
++            if let Some(row) = done {
++                (self.row_done)(row);
 +            }
 +            let Some(after) = next else { return };
 +            (r, c) = after;
@@ -4861,18 +4903,24 @@ index 0000000000..0caf199deb
 +
 +#[cfg(test)]
 +mod tests {
-+    use std::sync::atomic::{AtomicBool, Ordering};
++    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 +
 +    #[test]
 +    fn a_block_follows_those_it_waits_for() {
 +        for (rows, cols, corner) in [(7usize, 9usize, false), (7, 9, true), (5, 1, true), (1, 5, false), (0, 3, true)] {
 +            let done: Vec<_> = (0..rows * cols).map(|_| AtomicBool::new(false)).collect();
++            let rows_done = AtomicUsize::new(0);
 +            let is_done = |r: usize, c: usize| done[r * cols + c].load(Ordering::Acquire);
-+            super::wave(rows, cols, corner, |r, c| {
++            let block = |r: usize, c: usize| {
 +                assert!(!is_done(r, c) && (c == 0 || is_done(r, c - 1)));
 +                assert!(r == 0 || is_done(r - 1, if corner { (c + 1).min(cols - 1) } else { c }));
 +                done[r * cols + c].store(true, Ordering::Release);
++            };
++            super::wave(rows, cols, corner, block, |r| {
++                assert!(is_done(r, cols - 1));
++                rows_done.fetch_add(1, Ordering::Relaxed);
 +            });
++            assert_eq!(rows_done.into_inner(), rows);
 +            assert!(done.iter().all(|d| d.load(Ordering::Acquire)));
 +        }
 +    }
@@ -5157,10 +5205,19 @@ index 25ba6d43e0..9604f86ebb 100644
              }
          }
 diff --git a/crates/video/src/vp9/encode/mod.rs b/crates/video/src/vp9/encode/mod.rs
-index cbd5a5256e..ac9d381610 100644
+index cbd5a5256e..ae8465d422 100644
 --- a/crates/video/src/vp9/encode/mod.rs
 +++ b/crates/video/src/vp9/encode/mod.rs
-@@ -32,8 +32,9 @@ mod tables;
+@@ -20,6 +20,8 @@
+ 
+ #![allow(clippy::needless_range_loop)]
+ 
++use std::sync::{Mutex, PoisonError};
++
+ use craft_media::bitstream::BitWriter;
+ use craft_media::isobmff::VpcConfig;
+ use craft_media::{CodecId, CodecParams};
+@@ -32,8 +34,9 @@ mod tables;
  mod tile;
  mod transform;
  
@@ -5171,7 +5228,7 @@ index cbd5a5256e..ac9d381610 100644
  use tables::{AC_QLOOKUP, DC_QLOOKUP};
  use transform::Quant;
  
-@@ -107,21 +108,21 @@ pub(crate) struct Plane {
+@@ -107,21 +110,21 @@ pub(crate) struct Plane {
      /// Visible size.
      pub vis_w: usize,
      pub vis_h: usize,
@@ -5200,7 +5257,7 @@ index cbd5a5256e..ac9d381610 100644
      }
  }
  
-@@ -323,7 +324,7 @@ impl Vp9Encoder {
+@@ -323,7 +326,7 @@ impl Vp9Encoder {
              max_log2 += 1;
          }
          max_log2 -= 1;
@@ -5209,7 +5266,7 @@ index cbd5a5256e..ac9d381610 100644
          let quant = Quant { dcq: DC_QLOOKUP[qidx as usize], acq: AC_QLOOKUP[qidx as usize], lossless, round_dc: 0.5, round_ac: 0.38 };
          let step = AC_QLOOKUP[qidx as usize] as f64 / 8.0;
          let lambda_sse = 0.35 * step * step;
-@@ -335,30 +336,34 @@ impl Vp9Encoder {
+@@ -335,30 +338,34 @@ impl Vp9Encoder {
                  .map(|r| std::array::from_fn::<_, 3, _>(|i| mc::RefPlane { data: &r[i].rec, stride: r[i].w, w: r[i].vis_w, h: r[i].vis_h }))
          };
          let prev = (!key && self.mvs.len() == mi_cols * mi_rows).then_some(&self.mvs[..]);
@@ -5267,7 +5324,7 @@ index cbd5a5256e..ac9d381610 100644
          // Uncompressed header.
          let mut bw = BitWriter::new();
          bw.write_bits(2, 2); // frame_marker
-@@ -423,6 +428,9 @@ impl Vp9Encoder {
+@@ -423,6 +430,9 @@ impl Vp9Encoder {
          }
          // State for the next frame.
          self.mvs = mi.iter().map(|m| if m.inter { m.mv } else { Mv::ZERO }).collect();
@@ -5277,7 +5334,7 @@ index cbd5a5256e..ac9d381610 100644
          self.reference = Some(planes);
          self.frames += 1;
          self.since_key = if key { 1 } else { self.since_key + 1 };
-@@ -431,34 +439,46 @@ impl Vp9Encoder {
+@@ -431,74 +441,142 @@ impl Vp9Encoder {
      }
  }
  
@@ -5328,30 +5385,210 @@ index cbd5a5256e..ac9d381610 100644
 -        if s < best.0 {
 -            best = (s, level);
 +    let levels = [guess / 2, guess, (guess as u16 * 3 / 2).min(63) as u8];
-+    let tried = par::map(levels.into_iter().filter(|&level| level > 0).collect(), |level| {
++    // The best so far and its error, level (in order: the first of equals wins) and samples.
++    let best = Mutex::new(((sse(&luma.rec), 0), Vec::new()));
++    par::map(levels.into_iter().filter(|&level| level > 0).collect(), |level| {
 +        let mut rec = luma.rec.clone();
 +        lf::filter_plane(&mut rec, luma.w, 0, mi, grid, level);
-+        (sse(&rec), level, rec)
-+    });
-+    let mut best = (sse(&luma.rec), 0, None);
-+    for (error, level, rec) in tried {
-+        if error < best.0 {
-+            best = (error, level, Some(rec));
++        let tried = (sse(&rec), level);
++        let mut best = best.lock().unwrap_or_else(PoisonError::into_inner);
++        if tried < best.0 {
++            *best = (tried, rec);
          }
++    });
++    let ((_, level), rec) = best.into_inner().unwrap_or_else(PoisonError::into_inner);
++    if level > 0 {
++        luma.rec = rec;
      }
 -    best.1
-+    let (_, level, rec) = best;
-+    if let Some(rec) = rec {
-+        luma.rec = rec;
-+    }
 +    level
  }
  
  // ---------------------------------------------------------------- colour conversion
-@@ -527,4 +547,27 @@ mod tests {
+ 
+-/// BT.709 RGB(A) 8-bit → planar YUV 4:2:0 (limited or full range).
++/// BT.709 RGB(A) 8-bit → planar YUV 4:2:0 (limited or full range). Pixels past the end of `rgba`
++/// are black, those past the right and bottom edges repeat the last ones.
+ pub fn rgba_to_yuv420(rgba: &[u8], w: u32, h: u32, full_range: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+     let (w, h) = (w as usize, h as usize);
+     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+-    let mut y = vec![0u8; w * h];
+-    let mut u = vec![0u8; cw * ch];
+-    let mut v = vec![0u8; cw * ch];
+-    let (ys, yo, cs) = if full_range { (255.0, 0.0, 255.0) } else { (219.0, 16.0, 224.0) };
+-    let px = |x: usize, yy: usize| -> [f32; 3] {
+-        let i = (yy.min(h.saturating_sub(1)) * w + x.min(w.saturating_sub(1))) * 4;
+-        let c = rgba.get(i..i + 3).unwrap_or(&[0, 0, 0]);
+-        [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]
+-    };
+-    let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+-    for yy in 0..h {
+-        for x in 0..w {
+-            y[yy * w + x] = (luma(px(x, yy)) * ys + yo).round().clamp(0.0, 255.0) as u8;
++    let (mut y, mut u, mut v) = (vec![0u8; w * h], vec![0u8; cw * ch], vec![0u8; cw * ch]);
++    if w == 0 || h == 0 {
++        return (y, u, v);
++    }
++    let mut padded = Vec::new();
++    if rgba.len() < w * h * 4 {
++        padded.extend_from_slice(rgba);
++        padded.resize(w * h * 4, 0);
++    }
++    let pixels = if padded.is_empty() { rgba } else { &padded }.as_chunks::<4>().0;
++    let codes = if full_range { Codes { luma: (255.0, 0.0), chroma: 255.0 } } else { Codes { luma: (219.0, 16.0), chroma: 224.0 } };
++    // Bands of 16 rows, each with its 8 rows of chroma.
++    let bands = y.chunks_mut(w * 16).zip(u.chunks_mut(cw * 8).zip(v.chunks_mut(cw * 8))).enumerate().collect();
++    par::map(bands, |(band, (y, (u, v))): (usize, (&mut [u8], (&mut [u8], &mut [u8])))| {
++        let row = |i: usize| &pixels[(band * 16 + i).min(h - 1) * w..][..w];
++        for (i, y) in y.chunks_exact_mut(w).enumerate() {
++            codes.luma_row(row(i), y);
++        }
++        for (i, (u, v)) in u.chunks_exact_mut(cw).zip(v.chunks_exact_mut(cw)).enumerate() {
++            codes.chroma_row([row(2 * i), row(2 * i + 1)], u, v);
++        }
++    });
++    (y, u, v)
++}
++
++/// How BT.709 components become codes: factor and offset of luma, factor of chroma (around 128).
++struct Codes {
++    luma: (f32, f32),
++    chroma: f32,
++}
++
++/// Pixels converted together.
++const LANES: usize = 8;
++
++fn luma_of(r: f32, g: f32, b: f32) -> f32 {
++    0.2126 * r + 0.7152 * g + 0.0722 * b
++}
++
++/// `v.round().clamp(0.0, 255.0) as u8`, in steps that a compiler does for several values at once.
++#[inline(always)]
++fn code(v: f32) -> u8 {
++    // From here up `f32` holds whole numbers only: the sum rounds, ties to even.
++    const WHOLE: f32 = 8_388_608.0;
++    let v = v.clamp(0.0, 255.0);
++    let near = v + WHOLE;
++    // (a tie that went down goes up)
++    (near.to_bits() - WHOLE.to_bits() + u32::from(v - (near - WHOLE) >= 0.5)) as u8
++}
++
++impl Codes {
++    fn luma_row(&self, src: &[[u8; 4]], out: &mut [u8]) {
++        let (scale, offset) = self.luma;
++        let one = |p: &[u8; 4]| code(luma_of(p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0) * scale + offset);
++        let (blocks, rest) = src.as_chunks::<LANES>();
++        let (coded, coded_rest) = out.as_chunks_mut::<LANES>();
++        for (o, block) in coded.iter_mut().zip(blocks) {
++            let [r, g, b]: [[f32; LANES]; 3] = std::array::from_fn(|k| std::array::from_fn(|i| block[i][k] as f32 / 255.0));
++            *o = std::array::from_fn(|i| code(luma_of(r[i], g[i], b[i]) * scale + offset));
++        }
++        for (o, p) in coded_rest.iter_mut().zip(rest) {
++            *o = one(p);
+         }
+     }
+-    for cy in 0..ch {
+-        for cx in 0..cw {
+-            let mut acc = [0.0f32; 3];
+-            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+-                let c = px(cx * 2 + dx, cy * 2 + dy);
+-                for k in 0..3 {
+-                    acc[k] += c[k] / 4.0;
+-                }
+-            }
+-            let l = luma(acc);
+-            let cb = (acc[2] - l) / 1.8556;
+-            let cr = (acc[0] - l) / 1.5748;
+-            u[cy * cw + cx] = (cb * cs + 128.0).round().clamp(0.0, 255.0) as u8;
+-            v[cy * cw + cx] = (cr * cs + 128.0).round().clamp(0.0, 255.0) as u8;
++
++    /// The average of each 2×2 pixels of two rows.
++    fn chroma_row(&self, [top, bottom]: [&[[u8; 4]]; 2], u: &mut [u8], v: &mut [u8]) {
++        let of = |[r, g, b]: [f32; 3]| -> [u8; 2] {
++            let l = luma_of(r, g, b);
++            [(b - l) / 1.8556, (r - l) / 1.5748].map(|c| code(c * self.chroma + 128.0))
++        };
++        // (a quarter of each, added in this order)
++        let sum = |a: u8, b: u8, c: u8, d: u8| [a, b, c, d].iter().fold(0.0f32, |sum, &p| sum + p as f32 / 255.0 / 4.0);
++        let (tops, bottoms) = (top.as_chunks::<{ 2 * LANES }>().0, bottom.as_chunks::<{ 2 * LANES }>().0);
++        let coded = u.as_chunks_mut::<LANES>().0.iter_mut().zip(v.as_chunks_mut::<LANES>().0);
++        for ((t, b), (u, v)) in tops.iter().zip(bottoms).zip(coded) {
++            let rgb: [[f32; LANES]; 3] =
++                std::array::from_fn(|k| std::array::from_fn(|i| sum(t[2 * i][k], t[2 * i + 1][k], b[2 * i][k], b[2 * i + 1][k])));
++            let luma: [f32; LANES] = std::array::from_fn(|i| luma_of(rgb[0][i], rgb[1][i], rgb[2][i]));
++            *u = std::array::from_fn(|i| code((rgb[2][i] - luma[i]) / 1.8556 * self.chroma + 128.0));
++            *v = std::array::from_fn(|i| code((rgb[0][i] - luma[i]) / 1.5748 * self.chroma + 128.0));
++        }
++        for x in tops.len() * LANES..u.len() {
++            let right = (2 * x + 1).min(top.len() - 1);
++            let rgb = std::array::from_fn(|k| sum(top[2 * x][k], top[right][k], bottom[2 * x][k], bottom[right][k]));
++            [u[x], v[x]] = of(rgb);
+         }
+     }
+-    (y, u, v)
+ }
+ 
+ /// The alpha channel as a luma plane (full range) with neutral chroma — the second VP9 stream of
+@@ -527,4 +605,82 @@ mod tests {
          }
          assert!(!enc.encode_frame(&[128; 256], &[128; 64], &[128; 64], true).is_empty());
      }
++
++    /// [`rgba_to_yuv420`] a pixel at a time.
++    fn one_by_one(rgba: &[u8], w: u32, h: u32, full_range: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
++        let (w, h) = (w as usize, h as usize);
++        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
++        let mut y = vec![0u8; w * h];
++        let mut u = vec![0u8; cw * ch];
++        let mut v = vec![0u8; cw * ch];
++        let (ys, yo, cs) = if full_range { (255.0, 0.0, 255.0) } else { (219.0, 16.0, 224.0) };
++        let px = |x: usize, yy: usize| -> [f32; 3] {
++            let i = (yy.min(h.saturating_sub(1)) * w + x.min(w.saturating_sub(1))) * 4;
++            let c = rgba.get(i..i + 3).unwrap_or(&[0, 0, 0]);
++            [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]
++        };
++        let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
++        for yy in 0..h {
++            for x in 0..w {
++                y[yy * w + x] = (luma(px(x, yy)) * ys + yo).round().clamp(0.0, 255.0) as u8;
++            }
++        }
++        for cy in 0..ch {
++            for cx in 0..cw {
++                let mut acc = [0.0f32; 3];
++                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
++                    let c = px(cx * 2 + dx, cy * 2 + dy);
++                    for k in 0..3 {
++                        acc[k] += c[k] / 4.0;
++                    }
++                }
++                let l = luma(acc);
++                let cb = (acc[2] - l) / 1.8556;
++                let cr = (acc[0] - l) / 1.5748;
++                u[cy * cw + cx] = (cb * cs + 128.0).round().clamp(0.0, 255.0) as u8;
++                v[cy * cw + cx] = (cr * cs + 128.0).round().clamp(0.0, 255.0) as u8;
++            }
++        }
++        (y, u, v)
++    }
++
++    #[test]
++    fn colours_convert_as_one_by_one() {
++        let mut seed = 5u32;
++        let mut byte = || {
++            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
++            (seed >> 24) as u8
++        };
++        for (w, h, len) in [(640, 480, 640 * 480), (35, 33, 35 * 33), (1, 1, 1), (2, 17, 34), (49, 2, 60), (18, 18, 0)] {
++            let mut rgba: Vec<u8> = (0..len * 4).map(|_| byte()).collect();
++            // (greys and ties too)
++            rgba.as_chunks_mut::<4>().0.iter_mut().skip(1).step_by(3).for_each(|p| *p = [p[0]; 4]);
++            for full_range in [false, true] {
++                assert!(rgba_to_yuv420(&rgba, w, h, full_range) == one_by_one(&rgba, w, h, full_range), "{w} x {h}");
++            }
++        }
++    }
 +
 +    /// The streams don't depend on the number of threads.
 +    #[cfg(feature = "threads")]
@@ -5437,7 +5674,7 @@ index abf7f78508..09cad0151d 100644
  
  /// The (node, bit) path to `value` in a tree (node = tree index / 2).
 diff --git a/crates/video/src/vp9/encode/tile.rs b/crates/video/src/vp9/encode/tile.rs
-index d5ecec7531..997af74161 100644
+index d5ecec7531..1eabebc09c 100644
 --- a/crates/video/src/vp9/encode/tile.rs
 +++ b/crates/video/src/vp9/encode/tile.rs
 @@ -6,6 +6,9 @@
@@ -5536,7 +5773,7 @@ index d5ecec7531..997af74161 100644
      /// Encoder-side motion hints from the previous frame (by MI position).
      pub prev_mvs: Option<&'a [Mv]>,
      /// Lagrangian multipliers: per bit, in SAD and in squared-error units.
-@@ -256,61 +268,181 @@ pub struct FrameParams<'a> {
+@@ -256,61 +268,182 @@ pub struct FrameParams<'a> {
      pub lambda_sse: f64,
  }
  
@@ -5605,7 +5842,7 @@ index d5ecec7531..997af74161 100644
 +    let (rows, cols) = (f.mi_rows.div_ceil(8), f.mi_cols.div_ceil(8));
 +    let sb_rows: Vec<_> = (0..rows).map(|r| Mutex::new(SbRow::new(f, r))).collect();
 +    let last_lines: Vec<OnceLock<LastLine>> = (0..rows * cols).map(|_| OnceLock::new()).collect();
-+    par::wave(rows, cols, false, |r, c| {
++    let superblock = |r: usize, c: usize| {
 +        // (never contended: a row's superblocks wait for each other)
 +        let mut row = sb_rows[r].lock().unwrap_or_else(PoisonError::into_inner);
 +        if let Some(line) = r.checked_sub(1).and_then(|above| last_lines[above * cols + c].get()) {
@@ -5615,7 +5852,8 @@ index d5ecec7531..997af74161 100644
 +        if r + 1 < rows {
 +            last_lines[r * cols + c].get_or_init(|| row.last_line(c));
 +        }
-+    });
++    };
++    par::wave(rows, cols, false, superblock, |_| ());
 +    let mut rec = std::array::from_fn(|p| Vec::with_capacity(f.planes[p].src.len()));
 +    let mut mi = Vec::with_capacity(f.mi_rows * f.mi_cols);
 +    let mut symbols = Vec::with_capacity(rows);
@@ -5702,7 +5940,7 @@ index d5ecec7531..997af74161 100644
 +        let from = self.mi.len() - 3 * self.f.mi_cols;
 +        for (to, row) in line.mi.iter_mut().zip(self.mi[from..].chunks_exact(self.f.mi_cols)) {
 +            to.iter_mut().zip(&row[c * 8..]).for_each(|(to, m)| *to = *m);
-         }
++        }
 +        for (p, nz) in line.nz.iter_mut().enumerate() {
 +            let n = if p == 0 { 16 } else { 8 };
 +            nz[..n].copy_from_slice(&self.above_nz[p][c * n..][..n]);
@@ -5731,7 +5969,7 @@ index d5ecec7531..997af74161 100644
 +    fn sym(&mut self) -> &mut Writer {
 +        if self.w.is_empty() {
 +            self.w.push(Writer::default());
-+        }
+         }
 +        let last = self.w.len() - 1;
 +        &mut self.w[last]
      }
@@ -5750,7 +5988,7 @@ index d5ecec7531..997af74161 100644
                  }
              }
          }
-@@ -337,7 +469,7 @@ impl<'a> Tile<'a> {
+@@ -337,7 +470,7 @@ impl<'a> Tile<'a> {
          let key = self.f.key;
          let prob = |i: usize| if key { P::Fixed(KF_PARTITION_PROBS[ctx * 3 + i]) } else { P::Ctx((probs::PARTITION + ctx * 3 + i) as u16) };
          if bsize == BLOCK_8X8 {
@@ -5759,7 +5997,7 @@ index d5ecec7531..997af74161 100644
              if key {
                  self.intra_block(r, c);
              } else {
-@@ -351,7 +483,7 @@ impl<'a> Tile<'a> {
+@@ -351,7 +484,7 @@ impl<'a> Tile<'a> {
          }
          if !key && bsize == BLOCK_16X16 && has_rows && has_cols {
              if let Some(mv) = self.decide16(r, c) {
@@ -5768,7 +6006,7 @@ index d5ecec7531..997af74161 100644
                  self.inter_block(r, c, BLOCK_16X16, mv);
                  for i in 0..2 {
                      self.above_part[c + i] = 15 >> 2;
-@@ -364,11 +496,11 @@ impl<'a> Tile<'a> {
+@@ -364,11 +497,11 @@ impl<'a> Tile<'a> {
          }
          // PARTITION_SPLIT.
          if has_rows && has_cols {
@@ -5783,7 +6021,7 @@ index d5ecec7531..997af74161 100644
          }
          let sub = bsize - 3;
          self.partition(r, c, sub);
-@@ -394,13 +526,13 @@ impl<'a> Tile<'a> {
+@@ -394,13 +527,13 @@ impl<'a> Tile<'a> {
              best.1
          };
          // skip = 0 (neighbours never skip in key frames: context 0); tx_size implied (4×4).
@@ -5800,7 +6038,7 @@ index d5ecec7531..997af74161 100644
          self.set_mi(r, c, 1, Mi { inter: false, mode: y_mode, mv: Mv::ZERO, skip: false, size: BLOCK_8X8 });
          // Residual: luma 2×2 transform blocks, then one 4×4 block per chroma plane.
          for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-@@ -413,8 +545,8 @@ impl<'a> Tile<'a> {
+@@ -413,8 +546,8 @@ impl<'a> Tile<'a> {
      }
  
      fn intra_cost(&self, plane: usize, x: usize, y: usize, log2: usize, mode: u8, edges: IntraEdges) -> i64 {
@@ -5811,7 +6049,7 @@ index d5ecec7531..997af74161 100644
          let size = 1 << log2;
          let mut s = 0i64;
          for i in 0..size {
-@@ -447,8 +579,8 @@ impl<'a> Tile<'a> {
+@@ -447,8 +580,8 @@ impl<'a> Tile<'a> {
              self.left_nz[plane][ly] = 0;
              return;
          }
@@ -5822,7 +6060,7 @@ index d5ecec7531..997af74161 100644
          let mut res = [0i32; 16];
          for i in 0..4 {
              for j in 0..4 {
-@@ -461,10 +593,10 @@ impl<'a> Tile<'a> {
+@@ -461,10 +594,10 @@ impl<'a> Tile<'a> {
          let ctx0 = (self.above_nz[plane][x4] + self.left_nz[plane][ly]) as usize;
          self.tokens(plane, false, tx_type, &levels, eob, ctx0);
          let resid = q.residual(&levels, tx_type, eob);
@@ -5835,7 +6073,7 @@ index d5ecec7531..997af74161 100644
              }
          }
          let nz = (eob > 0) as u8;
-@@ -474,7 +606,7 @@ impl<'a> Tile<'a> {
+@@ -474,7 +607,7 @@ impl<'a> Tile<'a> {
  
      fn tokens(&mut self, plane: usize, inter: bool, tx_type: u8, levels: &[i32; 16], eob: usize, ctx0: usize) {
          let sc = scan(tx_type);
@@ -5844,7 +6082,7 @@ index d5ecec7531..997af74161 100644
          let ptype = (plane > 0) as usize;
          let mut tc = [0u8; 16];
          let mut check_eob = true;
-@@ -486,20 +618,20 @@ impl<'a> Tile<'a> {
+@@ -486,20 +619,20 @@ impl<'a> Tile<'a> {
              let o = probs::coef_index(ptype, inter, band, ctx);
              if check_eob {
                  let more = c < eob;
@@ -5868,7 +6106,7 @@ index d5ecec7531..997af74161 100644
              check_eob = true;
              let token = match v {
                  1 => 1,
-@@ -514,9 +646,9 @@ impl<'a> Tile<'a> {
+@@ -514,9 +647,9 @@ impl<'a> Tile<'a> {
                  _ => 10,
              };
              if token == 1 {
@@ -5880,7 +6118,7 @@ index d5ecec7531..997af74161 100644
                  let path: &[(u8, bool)] = match token {
                      2 => &[(0, false), (1, false)],
                      3 => &[(0, false), (1, true), (2, false)],
-@@ -529,17 +661,17 @@ impl<'a> Tile<'a> {
+@@ -529,17 +662,17 @@ impl<'a> Tile<'a> {
                      _ => &[(0, true), (3, true), (5, true), (7, true)],
                  };
                  for &(n, b) in path {
@@ -5901,7 +6139,7 @@ index d5ecec7531..997af74161 100644
              c += 1;
          }
      }
-@@ -610,34 +742,31 @@ impl<'a> Tile<'a> {
+@@ -610,34 +743,31 @@ impl<'a> Tile<'a> {
          (lo_r.max(-lim), hi_r.min(lim), lo_c.max(-lim), hi_c.min(lim))
      }
  
@@ -5955,7 +6193,7 @@ index d5ecec7531..997af74161 100644
      }
  
      /// Motion search for the block at (`r`, `c`): the best vector and its cost
-@@ -651,7 +780,7 @@ impl<'a> Tile<'a> {
+@@ -651,7 +781,7 @@ impl<'a> Tile<'a> {
          let d = &probs_defaults().0;
          let mb: [u32; 4] = std::array::from_fn(|m| tree_cost(&INTER_MODE_TREE, &d[probs::INTER_MODE + mctx * 3..], m as u8));
          let mode_bits = |m: u8| mb[(m - NEARESTMV) as usize];
@@ -5964,7 +6202,7 @@ index d5ecec7531..997af74161 100644
              let bits = if mv == nearest {
                  mode_bits(NEARESTMV)
              } else if mv == Mv::ZERO {
-@@ -661,28 +790,29 @@ impl<'a> Tile<'a> {
+@@ -661,28 +791,29 @@ impl<'a> Tile<'a> {
              } else {
                  mode_bits(NEWMV) + mv_cost(mv.minus(nearest))
              };
@@ -6000,7 +6238,7 @@ index d5ecec7531..997af74161 100644
                  if j < best.1 {
                      best = (cand, j);
                  }
-@@ -694,7 +824,7 @@ impl<'a> Tile<'a> {
+@@ -694,7 +825,7 @@ impl<'a> Tile<'a> {
              // Whole-sample search from the best candidate: a coarse cross, then a small diamond.
              let round8 = |v: i32| (v + 4).div_euclid(8) * 8;
              let mut cur = Mv::new(round8(best.0.row), round8(best.0.col));
@@ -6009,7 +6247,7 @@ index d5ecec7531..997af74161 100644
              if cur_j < best.1 {
                  best = (cur, cur_j);
              } else {
-@@ -711,7 +841,7 @@ impl<'a> Tile<'a> {
+@@ -711,7 +842,7 @@ impl<'a> Tile<'a> {
                          if !inside(cand) {
                              continue;
                          }
@@ -6018,7 +6256,7 @@ index d5ecec7531..997af74161 100644
                          if j < cur_j {
                              cur = cand;
                              cur_j = j;
-@@ -735,7 +865,7 @@ impl<'a> Tile<'a> {
+@@ -735,7 +866,7 @@ impl<'a> Tile<'a> {
                  if !inside(cand) {
                      continue;
                  }
@@ -6027,7 +6265,7 @@ index d5ecec7531..997af74161 100644
                  if j < best.1 {
                      best = (cand, j);
                  }
-@@ -760,13 +890,13 @@ impl<'a> Tile<'a> {
+@@ -760,13 +891,13 @@ impl<'a> Tile<'a> {
              self.pending[k] = (rr, cc, mv);
              // Tentative mode info so the next 8×8 blocks see this one as a candidate.
              self.set_mi(rr, cc, 1, Mi { inter: true, mode: NEWMV, mv, skip: false, size: BLOCK_8X8 });
@@ -6047,7 +6285,7 @@ index d5ecec7531..997af74161 100644
      }
  
      /// Code an inter block with motion vector `mv`.
-@@ -791,11 +921,19 @@ impl<'a> Tile<'a> {
+@@ -791,11 +922,19 @@ impl<'a> Tile<'a> {
              let (row16, col16) = clamp_for_plane(mv, r, c, n8, mi_rows, mi_cols, ch);
              let bn = if ch { n / 2 } else { n };
              let (bx, by) = if ch { (c * 4, r * 4) } else { (c * 8, r * 8) };
@@ -6070,7 +6308,7 @@ index d5ecec7531..997af74161 100644
              }
          }
          // Residual: quantise every 4×4, dropping blocks whose coefficients don't pay for themselves.
-@@ -804,22 +942,26 @@ impl<'a> Tile<'a> {
+@@ -804,22 +943,26 @@ impl<'a> Tile<'a> {
          // with key frames at the same q index).
          let zl = 0.07;
          let tx = DCT_DCT;
@@ -6103,7 +6341,7 @@ index d5ecec7531..997af74161 100644
                      }
                      let mut levels = q.levels(&res, tx);
                      let mut eob = eob_of(&levels, tx);
-@@ -844,7 +986,7 @@ impl<'a> Tile<'a> {
+@@ -844,7 +987,7 @@ impl<'a> Tile<'a> {
          let above = avail_u.then(|| self.mi_at(r - 1, c));
          let left = avail_l.then(|| self.mi_at(r, c - 1));
          let skip_ctx = above.is_some_and(|m| m.skip) as usize + left.is_some_and(|m| m.skip) as usize;
@@ -6112,7 +6350,7 @@ index d5ecec7531..997af74161 100644
          // is_inter context: neighbours are inter (no intra blocks in inter frames).
          let intra = |m: Option<Mi>| m.is_some_and(|m| !m.inter);
          let inter_ctx = match (above, left) {
-@@ -859,7 +1001,7 @@ impl<'a> Tile<'a> {
+@@ -859,7 +1002,7 @@ impl<'a> Tile<'a> {
              (None, Some(_)) => 2 * intra(left) as usize,
              (None, None) => 0,
          };
@@ -6121,7 +6359,7 @@ index d5ecec7531..997af74161 100644
          // single_ref_p1 = 0 (LAST_FRAME); context for single-reference LAST neighbours.
          let ref_ctx = match (above, left) {
              (Some(a), Some(l)) => match (a.inter, l.inter) {
-@@ -877,8 +1019,8 @@ impl<'a> Tile<'a> {
+@@ -877,8 +1020,8 @@ impl<'a> Tile<'a> {
              }
              (None, None) => 2,
          };
@@ -6132,7 +6370,7 @@ index d5ecec7531..997af74161 100644
          if mode == NEWMV {
              self.write_mv(mv.minus(nearest));
          }
-@@ -892,11 +1034,11 @@ impl<'a> Tile<'a> {
+@@ -892,11 +1035,11 @@ impl<'a> Tile<'a> {
                  self.tokens(plane, true, tx, &levels, eob, ctx0);
                  if eob > 0 {
                      let resid = q.residual(&levels, tx, eob);
@@ -6147,7 +6385,7 @@ index d5ecec7531..997af74161 100644
                          }
                      }
                  }
-@@ -909,7 +1051,7 @@ impl<'a> Tile<'a> {
+@@ -909,7 +1052,7 @@ impl<'a> Tile<'a> {
  
      fn write_mv(&mut self, diff: Mv) {
          let joint = (diff.row != 0) as u8 * 2 + (diff.col != 0) as u8;
@@ -6156,7 +6394,7 @@ index d5ecec7531..997af74161 100644
          if diff.row != 0 {
              self.write_mv_component(0, diff.row);
          }
-@@ -922,19 +1064,19 @@ impl<'a> Tile<'a> {
+@@ -922,19 +1065,19 @@ impl<'a> Tile<'a> {
          debug_assert!(v != 0 && v & 1 == 0, "vectors are even without high precision");
          let offset = v.unsigned_abs() - 1;
          let c = mv_class(offset);
