@@ -13,8 +13,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - { name: base, ref: 10wh/base, flags: '' }
           - { name: all, ref: 10wh/all, flags: '' }
-          - { name: mi, ref: 10wh/mimalloc, flags: '' }
+          - { name: h264, ref: 10wh/all, flags: '', patch: craft-libs-h264 }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -33,6 +34,13 @@ jobs:
           restore-keys: |
             bench-${{ matrix.name }}-
             bench-
+      - if: matrix.patch
+        run: |
+          git fetch -q origin ${{ github.sha }}
+          git show ${{ github.sha }}:patches/${{ matrix.patch }}.patch > /tmp/lib.patch
+          mkdir /tmp/lib && cd /tmp/lib && git init -q && git remote add origin https://github.com/storytold/craft-libs
+          git fetch -q --depth 1 origin a754ce614e68eaa6f767c8ede383085666f89264 && git checkout -q FETCH_HEAD && git apply /tmp/lib.patch
+          mkdir -p ~/.cargo && echo 'paths = ["/tmp/lib/crates/video"]' >> ~/.cargo/config.toml
       - run: |
           export RUSTFLAGS="$FLAGS"
           if [ -n "$PGO" ]; then
@@ -61,7 +69,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [mi-a, mi-b, mi-c] }
+      matrix: { part: [head-demo, head-moving, head-moving4k, head-title, head-title4k, head-cards, head-cards4k, head-grid, head-zoom] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

@@ -1,0 +1,252 @@
+diff --git a/crates/video/src/h264/encode/lookahead.rs b/crates/video/src/h264/encode/lookahead.rs
+index 81c47e756e..07097c8613 100644
+--- a/crates/video/src/h264/encode/lookahead.rs
++++ b/crates/video/src/h264/encode/lookahead.rs
+@@ -104,6 +104,11 @@ pub fn complexity(cur: &LowRes, prev: Option<&LowRes>) -> Complexity {
+                     sad(&cur.data[base..], cur.w, &p.data[y as usize * p.w + x as usize..], p.w, 8, 8)
+                 };
+                 let mut bc = cost_at(0, 0);
++                if bc == 0 {
++                    // The block did not change: nothing costs less.
++                    cp += 8;
++                    continue;
++                }
+                 for _ in 0..8 {
+                     let c = bmv;
+                     for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-2, 0), (2, 0), (0, -2), (0, 2)] {
+diff --git a/crates/video/src/h264/encode/slice/residual.rs b/crates/video/src/h264/encode/slice/residual.rs
+index d8e41c9755..6d9b9046c0 100644
+--- a/crates/video/src/h264/encode/slice/residual.rs
++++ b/crates/video/src/h264/encode/slice/residual.rs
+@@ -61,6 +61,17 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+     pub(super) fn code_chroma(&self, src: &Src<P>, pu: &[P; 64], pv: &[P; 64], qp: u8, intra: bool, c: &mut Cand<P>) -> u8 {
+         let qt = self.f.qt;
+         let qpc = chroma_qp_prime(qp as i32, self.f.p.chroma_qp_offset, self.f.p.depth.qp_offset);
++        let quiet = u64::from(qt.quiet_chroma[qpc as usize]);
++        if !intra && ssd(&src.u, 8, pu, 8, 8, 8) <= quiet && ssd(&src.v, 8, pv, 8, 8, 8) <= quiet {
++            // No level can come of it: the prediction is the picture.
++            c.info.dc_cbf &= 1;
++            c.info.nnz_c = [0; 8];
++            c.code.cdc = [[0; 4]; 2];
++            c.code.cac = [[0; 16]; 8];
++            c.ru = *pu;
++            c.rv = *pv;
++            return 0;
++        }
+         let dz = if intra { Deadzone::INTRA } else { Deadzone::INTER };
+         let mut dc_any = false;
+         let mut ac_any = false;
+@@ -143,11 +154,16 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+     }
+ 
+     /// Inter luma residual with the 4x4 transform. Returns luma cbp.
+-    fn code_luma4(&self, src: &[P; 256], pred: &[P; 256], qp: u8, dz: Deadzone, decimate: bool, c: &mut Cand<P>) -> u8 {
++    /// `quiet`: the 8x8 blocks known to have no levels ([`QuantTables::quiet4`]).
++    fn code_luma4(&self, src: &[P; 256], pred: &[P; 256], qp: u8, quiet: [bool; 4], decimate: bool, c: &mut Cand<P>) -> u8 {
+         let qt = self.f.qt;
+         let mut coefs = [[0i32; 16]; 16];
+         let mut score8 = [0u32; 4];
+         for blk in 0..16 {
++            if quiet[blk / 4] {
++                c.code.luma4[blk] = [0; 16];
++                continue;
++            }
+             let (bx, by) = BLK4_XY[blk];
+             let mut d = [0i32; 16];
+             for y in 0..4 {
+@@ -157,7 +173,7 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+                 }
+             }
+             let mut t = fdct4(&d);
+-            quant4(&mut t, qt, qp, dz, false);
++            quant4(&mut t, qt, qp, Deadzone::INTER, false);
+             if self.f.p.cavlc_clamp {
+                 for v in t.iter_mut() {
+                     *v = (*v).clamp(-cavlc::MAX_LEVEL, cavlc::MAX_LEVEL);
+@@ -211,11 +227,16 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+     }
+ 
+     /// Inter luma residual with the 8x8 transform. Returns luma cbp.
+-    fn code_luma8(&self, src: &[P; 256], pred: &[P; 256], qp: u8, dz: Deadzone, decimate: bool, c: &mut Cand<P>) -> u8 {
++    /// `quiet`: the blocks known to have no levels ([`QuantTables::quiet8`]).
++    fn code_luma8(&self, src: &[P; 256], pred: &[P; 256], qp: u8, quiet: [bool; 4], decimate: bool, c: &mut Cand<P>) -> u8 {
+         let qt = self.f.qt;
+         let mut coefs = [[0i32; 64]; 4];
+         let mut score = [0u32; 4];
+         for b8 in 0..4 {
++            if quiet[b8] {
++                c.code.luma8[b8] = [0; 64];
++                continue;
++            }
+             let (ox, oy) = ((b8 & 1) * 8, (b8 >> 1) * 8);
+             let mut d = [0i32; 64];
+             for y in 0..8 {
+@@ -225,7 +246,7 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+                 }
+             }
+             let mut t = fdct8(&d);
+-            quant8(&mut t, qt, qp, dz);
++            quant8(&mut t, qt, qp, Deadzone::INTER);
+             let mut scan = [0i16; 64];
+             for k in 0..64 {
+                 scan[k] = t[ZIGZAG8[k]] as i16;
+@@ -271,15 +292,32 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+     /// Code an inter candidate's residual given its luma/chroma prediction.
+     pub(super) fn code_inter(&self, src: &Src<P>, py: &[P; 256], pu: &[P; 64], pv: &[P; 64], qp: u8, c: &mut Cand<P>) {
+         let t8_allowed = self.f.p.t8x8;
+-        let (use8, cbpl) = if t8_allowed {
++        let (q4, q8) = (self.f.qt.quiet4[qp as usize], self.f.qt.quiet8[qp as usize]);
++        let limit = u64::from(match (t8_allowed, self.f.p.adaptive_t8) {
++            (true, true) => q4.min(q8),
++            (true, false) => q8,
++            (false, _) => q4,
++        });
++        let quiet: [bool; 4] = std::array::from_fn(|b8| {
++            let at = (b8 >> 1) * 8 * 16 + (b8 & 1) * 8;
++            ssd(&src.y[at..], 16, &py[at..], 16, 8, 8) <= limit
++        });
++        let (use8, cbpl) = if quiet == [true; 4] {
++            // No level can come of it, so there is no transform to choose either.
++            c.code.luma4 = [[0; 16]; 16];
++            c.code.luma8 = [[0; 64]; 4];
++            c.info.nnz = [0; 16];
++            c.ry = *py;
++            (t8_allowed, 0)
++        } else if t8_allowed {
+             if self.f.p.adaptive_t8 {
+                 // Compare 4x4 and 8x8 transform by SSD + lambda * (approximate) bits. Neither
+                 // coder reads the fields it writes, so the 4x4 trial is coded into `c` itself
+                 // and the 8x8 trial into a copy that replaces `c` when it wins: the winner is
+                 // not coded a second time.
+                 let mut c8 = c.clone();
+-                let cbp8 = self.code_luma8(&src.y, py, qp, Deadzone::INTER, self.f.p.decimate, &mut c8);
+-                let cbp4 = self.code_luma4(&src.y, py, qp, Deadzone::INTER, self.f.p.decimate, c);
++                let cbp8 = self.code_luma8(&src.y, py, qp, quiet, self.f.p.decimate, &mut c8);
++                let cbp4 = self.code_luma4(&src.y, py, qp, quiet, self.f.p.decimate, c);
+                 let lam = self.f.lam.ssd[qp as usize];
+                 let lb = level_bits_table();
+                 let cost = |cc: &Cand<P>, cbp: u8, eight: bool| {
+@@ -307,10 +345,10 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+                     (false, cbp4)
+                 }
+             } else {
+-                (true, self.code_luma8(&src.y, py, qp, Deadzone::INTER, self.f.p.decimate, c))
++                (true, self.code_luma8(&src.y, py, qp, quiet, self.f.p.decimate, c))
+             }
+         } else {
+-            (false, self.code_luma4(&src.y, py, qp, Deadzone::INTER, self.f.p.decimate, c))
++            (false, self.code_luma4(&src.y, py, qp, quiet, self.f.p.decimate, c))
+         };
+         c.code.t8x8 = use8 && cbpl != 0;
+         c.info.t8x8 = c.code.t8x8;
+diff --git a/crates/video/src/h264/encode/transform.rs b/crates/video/src/h264/encode/transform.rs
+index 032d2b3c79..fb009843a2 100644
+--- a/crates/video/src/h264/encode/transform.rs
++++ b/crates/video/src/h264/encode/transform.rs
+@@ -1,5 +1,6 @@
+ //! Integer transforms, quantisation and the normative inverse transforms/scaling (§8.5.12).
+ 
++use crate::h264::encode::pixel::QP_PRIME_MAX;
+ use crate::h264::encode::tables::{DEQUANT4, DEQUANT8, QUANT4, pos_class4, pos_class8};
+ 
+ /// Forward 4x4 core transform of a residual block (raster order).
+@@ -162,6 +163,21 @@ pub struct QuantTables {
+     pub v4: [[i32; 16]; 6],
+     pub mf8: [[u32; 64]; 6],
+     pub v8: [[i32; 64]; 6],
++    /// By QP': the most squared error an inter block may have for all its levels to be sure to be
++    /// zero, for the 4x4 and the 8x8 transform.
++    pub quiet4: [u32; QP_PRIME_MAX + 1],
++    pub quiet8: [u32; QP_PRIME_MAX + 1],
++    /// The same for an 8x8 chroma block (its DC transform included), by QP'c.
++    pub quiet_chroma: [u32; QP_PRIME_MAX + 1],
++}
++
++/// The largest squared error that leaves no level of `qbits` and factor `m` for a coefficient whose
++/// basis function has the squared norm `norm`: a coefficient is at most the error's norm times it.
++fn quiet(qbits: u32, m: u32, norm: u64) -> u32 {
++    let step = 1u64 << qbits;
++    let f = (step * Deadzone::INTER.f256 as u64) >> 8;
++    let most = (step - f - 1) / u64::from(m);
++    u32::try_from(most * most / norm).unwrap_or(u32::MAX)
+ }
+ 
+ impl QuantTables {
+@@ -183,7 +199,12 @@ impl QuantTables {
+                 mf8[q][i] = ((1u64 << 36) as f64 / (norm8[x] * norm8[y] * v as f64)).round() as u32;
+             }
+         }
+-        QuantTables { mf4, v4, mf8, v8 }
++        let (norm4, norm8) = ([4u64, 10, 4, 10], [512u64, 578, 320, 578, 512, 578, 320, 578]);
++        let least = |of: &dyn Fn(usize) -> u32, n: usize| (0..n).map(of).min().unwrap_or(0);
++        let quiet4 = std::array::from_fn(|qp| least(&|i| quiet(15 + qp as u32 / 6, mf4[qp % 6][i], norm4[i & 3] * norm4[i >> 2]), 16));
++        let quiet8 = std::array::from_fn(|qp| least(&|i| quiet(22 + qp as u32 / 6, mf8[qp % 6][i], norm8[i & 7] * norm8[i >> 3]), 64));
++        let quiet_chroma = std::array::from_fn(|qp| quiet(16 + qp as u32 / 6, mf4[qp % 6][0], 64).min(quiet4[qp]));
++        QuantTables { mf4, v4, mf8, v8, quiet4, quiet8, quiet_chroma }
+     }
+ }
+ 
+@@ -389,6 +410,63 @@ mod tests {
+ 
+     const DEADZONES: [Deadzone; 3] = [Deadzone::INTRA, Deadzone::INTER, Deadzone { f256: 128 }];
+ 
++    /// Blocks at the quiet limits have no levels, whatever their shape: also those shaped like
++    /// the basis functions, which reach the bound.
++    #[test]
++    fn quiet_blocks_quantise_to_nothing() {
++        let qt = QuantTables::new();
++        let a4 = [[1, 1, 1, 1], [2, 1, -1, -2], [1, -1, -1, 1], [1, -2, 2, -1]];
++        let mut seed = 5u32;
++        let mut rnd = || {
++            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
++            (seed >> 16) as i32
++        };
++        // `shape` scaled to the largest whole numbers with a squared error of at most `limit`.
++        let fit = |shape: &[f64], limit: u32| -> Vec<i32> {
++            let norm = shape.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
++            let mut k = f64::from(limit).sqrt() / norm;
++            loop {
++                let d: Vec<i32> = shape.iter().map(|v| (v * k).round() as i32).collect();
++                if d.iter().map(|v| (v * v) as u64).sum::<u64>() <= u64::from(limit) {
++                    return d;
++                }
++                k *= 0.99;
++            }
++        };
++        let mut levels_above = 0;
++        for qp in 0..=QP_PRIME_MAX as u8 {
++            for i in 0..200usize {
++                let noise: Vec<f64> = (0..64).map(|_| f64::from(rnd() % 201 - 100)).collect();
++                let shape = |n: usize, basis: &dyn Fn(usize) -> i32| -> Vec<f64> {
++                    if i < n { (0..n).map(|k| f64::from(basis(k))).collect() } else { noise[..n].to_vec() }
++                };
++                let s8 = shape(64, &|k| A8[i >> 3 & 7][k >> 3] * A8[i & 7][k & 7]);
++                let s4 = shape(16, &|k| a4[i >> 2 & 3][k >> 2] * a4[i & 3][k & 3]);
++                let eight = |limit: u32| {
++                    let d = fit(&s8, limit);
++                    quant8(&mut fdct8(&std::array::from_fn(|k| d[k])), &qt, qp, Deadzone::INTER)
++                };
++                let four = |limit: u32| {
++                    let d = fit(&s4, limit);
++                    quant4(&mut fdct4(&std::array::from_fn(|k| d[k])), &qt, qp, Deadzone::INTER, false)
++                };
++                assert_eq!(eight(qt.quiet8[qp as usize]), 0, "8x8 qp {qp} shape {i}");
++                assert_eq!(four(qt.quiet4[qp as usize]), 0, "4x4 qp {qp} shape {i}");
++                levels_above += eight(qt.quiet8[qp as usize].saturating_mul(2)) + four(qt.quiet4[qp as usize].saturating_mul(2));
++                // Chroma: the four DCs of an 8x8 block go through one more transform.
++                let d = fit(&s8, qt.quiet_chroma[qp as usize]);
++                let mut dc = [0; 4];
++                for (b, dc) in dc.iter_mut().enumerate() {
++                    let mut t = fdct4(&std::array::from_fn(|k| d[((b >> 1) * 4 + (k >> 2)) * 8 + (b & 1) * 4 + (k & 3)]));
++                    *dc = t[0];
++                    assert_eq!(quant4(&mut t, &qt, qp, Deadzone::INTER, true), 0, "chroma qp {qp} shape {i}");
++                }
++                assert_eq!(quant_chroma_dc(&dc, &qt, qp, Deadzone::INTER).1, 0, "chroma DC qp {qp} shape {i}");
++            }
++        }
++        assert!(levels_above > 0, "the limits are far from where levels start");
++    }
++
+     #[test]
+     fn quant4_matches_i64() {
+         let qt = QuantTables::new();
