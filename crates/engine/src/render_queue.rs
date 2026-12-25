@@ -517,6 +517,12 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         s.items_total = w.items.len();
     }
     let caches = RunCaches::new(w.cache_budget);
+    // (a second output draws the same frames again, so what it may reuse is kept)
+    if w.items.iter().map(Vec::len).sum::<usize>() == 1 {
+        for cache in [&caches.gpu, &caches.cpu] {
+            cache.limit_unused(effectcraft_render::LayerCache::UNUSED_IN_EXPORT);
+        }
+    }
     let _run_end = RunEnd(w.accel.as_deref());
     let positions = queue_positions(&w.project.render_queue);
     for (k, modules) in w.items.iter().enumerate() {

@@ -64,6 +64,8 @@ struct Entry {
     used: u64,
     /// What it took to make (its render, or its read from the disk cache), in microseconds.
     cost_us: u64,
+    /// Asked for again since it was kept.
+    reused: bool,
 }
 
 struct Inner {
@@ -85,6 +87,9 @@ struct Inner {
     /// ([`crate::memory::MemoryHolder::refills`]).
     evicted: std::collections::VecDeque<u64>,
     refills: u64,
+    /// What the entries nobody asked for again hold, and may hold ([`LayerCache::limit_unused`]).
+    unused: usize,
+    unused_limit: Option<usize>,
     /// Miss count through which recent refills suggest a scan larger than RAM.
     scan_until: u64,
 }
@@ -125,18 +130,22 @@ impl Inner {
         let Some(e) = self.map.get_mut(&key) else { return };
         self.order.remove(&e.last_use);
         e.last_use = now;
+        if !std::mem::replace(&mut e.reused, true) {
+            self.unused = self.unused.saturating_sub(e.bytes);
+        }
         e.used = crate::memory::tick();
         self.order.insert(now, key);
     }
 
     /// Keep `e` under `key` (replacing what was there).
     fn put(&mut self, key: u64, e: Entry) {
+        self.take(key);
         self.order.insert(e.last_use, key);
         self.bytes = self.bytes.saturating_add(e.bytes);
-        if let Some(old) = self.map.insert(key, e) {
-            self.order.remove(&old.last_use);
-            self.bytes = self.bytes.saturating_sub(old.bytes);
+        if !e.reused {
+            self.unused = self.unused.saturating_add(e.bytes);
         }
+        self.map.insert(key, e);
     }
 
     /// Take the entry under `key` out (its bytes no longer counted).
@@ -144,6 +153,9 @@ impl Inner {
         let e = self.map.remove(&key)?;
         self.order.remove(&e.last_use);
         self.bytes = self.bytes.saturating_sub(e.bytes);
+        if !e.reused {
+            self.unused = self.unused.saturating_sub(e.bytes);
+        }
         Some(e)
     }
 
@@ -156,6 +168,14 @@ impl Inner {
         }
         self.evicted.push_back(key);
         e.bytes
+    }
+
+    /// Drop the oldest entries nobody asked for again until they are within their limit.
+    fn evict_unused(&mut self) {
+        while self.unused_limit.is_some_and(|limit| self.unused > limit) {
+            let Some(k) = self.order.values().copied().find(|k| self.map.get(k).is_some_and(|e| !e.reused)) else { break };
+            self.evict(k);
+        }
     }
 
     /// Drop least recently used entries until at most `bytes` are held, remembering their keys.
@@ -200,12 +220,28 @@ impl LayerCache {
                 missed_at: HashMap::new(),
                 evicted: Default::default(),
                 refills: 0,
+                unused: 0,
+                unused_limit: None,
                 scan_until: 0,
             }),
             disk: Mutex::new(None),
             store: Mutex::new(None),
             virtual_id: Mutex::new(None),
             gate: Mutex::new(None),
+        }
+    }
+
+    /// The limit ([`LayerCache::limit_unused`]) for a cache only one export uses.
+    pub const UNUSED_IN_EXPORT: usize = 256 << 20;
+
+    /// Let buffers nobody has asked for again hold at most `bytes`. An export goes through its
+    /// frames once: what moves is drawn anew for each, and without a limit those buffers fill the
+    /// whole budget. The limit doubles each time a dropped buffer is asked for after all (a comp
+    /// that loops), so such an export soon keeps as much as the budget allows.
+    pub fn limit_unused(&self, bytes: usize) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.unused_limit = Some(bytes);
+            g.evict_unused();
         }
     }
 
@@ -279,6 +315,7 @@ impl LayerCache {
                 if let Some(at) = g.evicted.iter().position(|k| *k == key) {
                     g.evicted.remove(at);
                     g.refills += 1;
+                    g.unused_limit = g.unused_limit.map(|limit| limit.saturating_mul(2));
                     // Revert to normal LRU after one cacheful of unrelated misses.
                     g.scan_until = g.misses.saturating_add(g.map.len().min(EVICTED_KEPT) as u64);
                 }
@@ -433,7 +470,8 @@ impl LayerCache {
                 g.evict(victim);
             }
         }
-        g.put(key, Entry { buf: buf.clone(), files: files.clone(), bytes, last_use: now, used: crate::memory::tick(), cost_us });
+        g.put(key, Entry { buf: buf.clone(), files: files.clone(), bytes, last_use: now, used: crate::memory::tick(), cost_us, reused: false });
+        g.evict_unused();
         if g.bytes > g.budget {
             // Evict least-recently used entries down to 3/4 of the budget.
             let target = g.budget / 4 * 3;
@@ -464,6 +502,7 @@ impl LayerCache {
             g.evicted.clear();
             g.scan_until = 0;
             g.bytes = 0;
+            g.unused = 0;
         }
     }
 
@@ -1227,6 +1266,30 @@ mod shared_insert_tests {
         cache.clear();
         assert_eq!(cache.stats().entries, 0);
         assert_eq!(cache.inner.lock().unwrap().scan_until, 0);
+    }
+
+    #[test]
+    fn buffers_not_asked_for_again_keep_to_their_limit_until_they_are_missed() {
+        let bytes = 4 * 4 * std::mem::size_of::<effectcraft_raster::Px>();
+        let cache = LayerCache::new(64 * bytes);
+        cache.limit_unused(4 * bytes);
+        let draw = |key| {
+            cache.get(key).unwrap_or_else(|| cache.insert(key, Arc::new(Buf { img: Image::new(4, 4), offset: [0.0; 2], scale: 1.0 }), Default::default()))
+        };
+        // A still layer among layers drawn once: it stays, they go.
+        for frame in 1..=30 {
+            draw(0);
+            draw(frame);
+        }
+        assert!(cache.holds(0) && cache.holds(30) && !cache.holds(10));
+        assert!(cache.stats().bytes <= 5 * bytes);
+        // The same frames over and over: soon all of them are kept.
+        for _ in 0..6 {
+            (1..=30).for_each(|frame| drop(draw(frame)));
+        }
+        let hits = cache.stats().hits;
+        (1..=30).for_each(|frame| drop(draw(frame)));
+        assert_eq!(cache.stats().hits, hits + 30);
     }
 
     #[test]
