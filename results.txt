@@ -1,0 +1,50 @@
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+done: Main → /home/runner/work/effectcraft/effectcraft/b/out/s/f_00000.png in 9.79s
+timing: export took 9.77 s for 60 frames (6.14 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing measured together 9.77 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: PNG Sequence, built-in software encoder (not a hardware encoder)
+7481
+main at 0x000000000425e1a0
+    14.08%  lib.rs:78
+     5.55%  lib.rs:77
+     5.44%  f32.rs:1086
+     4.61%  lib.rs:39
+     3.23%  lib.rs:51
+     2.90%  do_user_addr_fault+208
+     2.65%  f32.rs:1059
+     2.58%  warp.rs:0
+     2.39%  color2.rs:148
+     2.18%  warp.rs:492
+     2.04%  f32.rs:1676
+     2.03%  warp.rs:161
+     1.92%  lib.rs:73
+     1.72%  kernel_init_pages+62
+     1.64%  color2.rs:146
+     1.64%  warp.rs:55
+     1.48%  libc.so.6[1a1efa]
+     1.48%  macros.rs:274
+     1.25%  lib.rs:46
+     1.24%  _raw_spin_unlock_irqrestore+33
+     1.19%  lib.rs:135
+     1.02%  warp.rs:249
+     1.01%  hyperv_flush_tlb_multi+699
+     1.00%  color2.rs:0
+     0.98%  libc.so.6[1a1ac9]
+     0.95%  warp.rs:52
+     0.86%  uint_macros.rs:0
+     0.68%  cmp.rs:2353
+     0.62%  libc.so.6[1a1c7b]
+     0.61%  libc.so.6[1a1ad0]
+     0.59%  lib.rs:47
+     0.58%  warp.rs:160
+     0.56%  warp.rs:402
+     0.54%  strips.rs:45
+     0.52%  warp.rs:394
+     0.51%  warp.rs:364
