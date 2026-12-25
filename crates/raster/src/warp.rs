@@ -6,7 +6,7 @@ use effectcraft_color::{BlendMode, blend_pixel};
 use effectcraft_geom::{Mat3, Rect, Vec2, vec2};
 use rayon::prelude::*;
 
-use crate::{Image, Px, hash_noise};
+use crate::{Image, Pack, Px, hash_noise};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sampling {
@@ -552,6 +552,35 @@ pub fn draw_warps<S: AsRef<Image> + Sync>(dst: &mut Image, warps: &[Warp<S>]) {
     });
 }
 
+thread_local! {
+    /// The rows [`pack_warps`] draws on, kept for the next ones.
+    static ROWS: std::cell::Cell<Vec<Px>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// The bytes of a `width` x `height` image, `below` (clear when `None`), after [`draw_warps`]. Only
+/// a few rows of it exist as pixels at any time.
+pub fn pack_warps<S: AsRef<Image> + Sync>((width, height): (u32, u32), below: Option<&Image>, warps: &[Warp<S>], to: Pack) -> Vec<u8> {
+    let w = width as usize;
+    let mut out = vec![0u8; w * height as usize * 4];
+    if out.is_empty() {
+        return out;
+    }
+    out.par_chunks_mut(w * 4 * BAND).enumerate().for_each(|(i, out)| {
+        let mut band = ROWS.take();
+        band.clear();
+        match below {
+            Some(img) => band.extend_from_slice(&img.data[i * BAND * w..][..out.len() / 4]),
+            None => band.resize(out.len() / 4, [0.0; 4]),
+        }
+        for warp in warps {
+            warp.band(i * BAND, &mut band, w);
+        }
+        to.write(&band, out);
+        ROWS.set(band);
+    });
+    out
+}
+
 /// Where a warp lands.
 struct Landing {
     /// Columns of the destination within the warped source's bounds (positions count from the first).
@@ -909,6 +938,13 @@ mod tests {
         draw_warps(&mut got, &later);
         let bits = |img: &Image| img.data.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
         assert!(bits(&got) == bits(&want));
+        // Straight to bytes, from the first warp on and over an image some are drawn on already.
+        let mut below = Image::new(160, 110);
+        draw_warps(&mut below, &later[..2]);
+        for to in [Pack::Straight, Pack::Over([0.2, 0.4, 0.9])] {
+            assert!(pack_warps((160, 110), None, &later, to) == want.packed(to));
+            assert!(pack_warps((160, 110), Some(&below), &later[2..], to) == want.packed(to));
+        }
         // What can't wait says so.
         let stencil = WarpOpts { mode: BlendMode::StencilAlpha, ..Default::default() };
         assert!(matches!(Warp::plan((160, 110), Borrowed(&thin), &turned, &stencil, None), Planned::Now(_)));

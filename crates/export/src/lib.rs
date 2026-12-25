@@ -483,8 +483,8 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         // Frames of 8-bit pixels that change in part take the rest from the frame before.
         let parts = pixel_channels(output).filter(|_| !streamed && reuse.is_none() && cx.draws_parts(comp, w, h));
         let written: Vec<Result<u64>> = if let Some(channels) = parts {
-            let make = |_, img: effectcraft_raster::Image| cx.pixels(&img, comp, channels, w, h);
-            let pixels = cx.shared(comp, all.clone(), &pictures, (channels, w, h), make, async |ks| cx.frames(comp, ks, make).await).await;
+            let image = |_, img: effectcraft_raster::Image| cx.pixels(&img, comp, channels, w, h);
+            let pixels = cx.shared(comp, all.clone(), &pictures, (channels, w, h), |_, px| px, async |ks| cx.frames(comp, ks, image).await).await;
             // Do not open a file for a failed draw.
             check_vector_draw(&cx.vector_failure)?;
             let firsts = all.par_iter().zip(pixels).filter(|(k, _)| !run_of(**k).is_empty());

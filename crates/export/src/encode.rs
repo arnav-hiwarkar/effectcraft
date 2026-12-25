@@ -605,17 +605,15 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         if brand == Brand::Mov && reuse.is_none() { mov_workers(w, h, prores, channels == Channels::Rgba).min(st.total.clamp(1, batch) as usize) } else { 1 };
     let mut encoders = (0..workers).map(|_| make_encoder()).collect::<Result<Vec<_>>>()?;
     let yuv = encoders[0].takes_yuv420();
-    let render = |_: u64, img: effectcraft_raster::Image| -> Pixels {
-        let px = job.pixels(&img, comp, channels, w, h);
-        if yuv { Pixels::Yuv420(Yuv420::from_rgba(&px, w as usize, h as usize)) } else { Pixels::Rgba(px) }
-    };
+    let make = |_: u64, px: Vec<u8>| -> Pixels { if yuv { Pixels::Yuv420(Yuv420::from_rgba(&px, w as usize, h as usize)) } else { Pixels::Rgba(px) } };
+    let render = |k: u64, img: effectcraft_raster::Image| make(k, job.pixels(&img, comp, channels, w, h));
     // H.264 frames the accelerator can convert itself come back as planes (12 MB instead of
     // 133 MB of RGBA f32 read back at 4K); everything else renders and converts as before.
     // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
     let gpu_yuv = yuv && channels == Channels::Rgb && !job.deferred();
     let held = crate::pipeline::Held::new();
     let batch_frames = async |ks: Vec<u64>| -> Vec<Arc<Pixels>> {
-        job.shared(comp, ks, &held, (channels, w, h), render, async |ks| {
+        job.shared(comp, ks, &held, (channels, w, h), make, async |ks| {
             if gpu_yuv { job.h264_frames(comp, ks, w, h, |p| Pixels::Yuv420(Yuv420::Packed(p)), render) } else { job.frames(comp, ks, render).await }
         })
         .await

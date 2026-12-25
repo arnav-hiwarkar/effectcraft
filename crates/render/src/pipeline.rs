@@ -920,11 +920,7 @@ impl<'a> Renderer<'a> {
         if self.depth > 16 {
             return Image::new(w, h);
         }
-        let mut canvas = Canvas::new(w, h);
-        let ctx = self.ctx(comp_id, comp, t);
-        let checks = CycleChecks::default();
-        Renderer { cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
-        let mut canvas = canvas.finish();
+        let mut canvas = self.drawn(comp_id, comp, t, (w, h)).finish();
         self.pipe.quantize_region(&mut canvas, Region::Empty, self.clip);
         if let Some(c) = self.clip.filter(|_| self.depth == 0) {
             canvas = canvas.crop(i64::from(c.x0), i64::from(c.y0), c.x1 - c.x0, c.y1 - c.y0);
@@ -947,6 +943,31 @@ impl<'a> Renderer<'a> {
             self.pipe.quantize(&mut canvas);
         }
         canvas
+    }
+
+    /// All layers of `comp`, on a canvas of their own.
+    fn drawn(&self, comp_id: ItemId, comp: &'a Comp, t: Tick, (w, h): (u32, u32)) -> Canvas {
+        let mut canvas = Canvas::new(w, h);
+        let ctx = self.ctx(comp_id, comp, t);
+        let checks = CycleChecks::default();
+        Renderer { cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
+        canvas
+    }
+
+    /// The bytes of [`Self::comp_frame_cpu`]'s image. Where nothing is done to the whole frame once
+    /// its layers are drawn, the image itself (33 MB at 1080p) need not be made.
+    pub fn comp_frame_cpu_packed(&self, comp_id: ItemId, t: Tick, to: effectcraft_raster::Pack) -> Vec<u8> {
+        let out = self.output_pipe();
+        let as_drawn = self.depth == 0
+            && self.opts.roi.is_none()
+            && self.clip.is_none()
+            && self.pipe.from_blend().is_none()
+            && out.output().is_none()
+            && out.output_hdr().is_none();
+        match self.project.comp(comp_id) {
+            Some(comp) if as_drawn => self.drawn(comp_id, comp, t, frame_size(comp.width, comp.height, self.opts.scale)).pack(to),
+            _ => self.comp_frame_cpu(comp_id, t).packed(to),
+        }
     }
 
     /// Draw a comp's layers (bottom to top) into `canvas` (blending space).

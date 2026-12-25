@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use effectcraft_effects::Buf;
-use effectcraft_raster::Image;
-use effectcraft_raster::warp::{Warp, draw_warps};
+use effectcraft_raster::warp::{Warp, draw_warps, pack_warps};
+use effectcraft_raster::{Image, Pack};
 
 /// A layer's pixels, kept until they are drawn.
 pub(crate) struct Source(pub Arc<Buf>);
@@ -59,6 +59,12 @@ impl Canvas {
         self.waiting.clear();
         self.bytes = 0;
         &mut self.img
+    }
+
+    /// The bytes of [`Canvas::finish`]. The image need not exist for them.
+    pub fn pack(self, to: Pack) -> Vec<u8> {
+        let below = ((self.img.width, self.img.height) == (self.width, self.height)).then_some(&self.img);
+        pack_warps((self.width, self.height), below, &self.waiting, to)
     }
 
     pub fn finish(mut self) -> Image {

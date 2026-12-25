@@ -8,7 +8,7 @@ use effectcraft_project::render_queue::{
     AlphaMode, Channels, CurrentOrOff, EffectsMode, FrameSample, OutputFormat, OutputModule, RenderLog, RenderTiming, ResizeQuality, SwitchOverride, log_path,
 };
 use effectcraft_project::{BitDepth, Comp, Project};
-use effectcraft_raster::Image;
+use effectcraft_raster::{Image, Pack};
 use effectcraft_render::cache::{Damage, DrawnRects};
 use effectcraft_render::color::PxRect;
 use effectcraft_render::{Backend, LayerCache, RenderOpts, Renderer};
@@ -801,8 +801,8 @@ impl<'a> Cx<'a> {
     }
 
     /// Output frames `ks`, `w` × `h`, drawn only where they share little with the frame before
-    /// them: by `make` from their image, or by `render` where frames can't be drawn in part. One frame of each run that shows one picture ([`Cx::runs`]) is made,
-    /// and one that differs from the frame before in a part has that part drawn. `held` has the
+    /// them: by `make` from their [`Cx::pixels`], or by `render` where nothing is known of how they
+    /// are drawn. One frame of each run that shows one picture ([`Cx::runs`]) is made, and one that differs from the frame before in a part has that part drawn. `held` has the
     /// frames before `ks`.
     pub async fn shared<T: Picture>(
         &self,
@@ -810,7 +810,7 @@ impl<'a> Cx<'a> {
         ks: Vec<u64>,
         held: &Held<T>,
         (channels, w, h): (Channels, u32, u32),
-        make: impl Fn(u64, Image) -> T + Sync + Send,
+        make: impl Fn(u64, Vec<u8>) -> T + Sync + Send,
         render: impl AsyncFnOnce(Vec<u64>) -> Vec<T>,
     ) -> Vec<Arc<T>> {
         let t = Instant::now();
@@ -821,13 +821,14 @@ impl<'a> Cx<'a> {
         let before = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().filter(|l| ks.first() == Some(&(l.frame + 1)));
         // Each run's first frame, with what of it is new since the frame before.
         let looks = || held.looks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let renderer = self.part_renderer(comp, w, h).filter(|_| looks().due());
+        let plain = self.part_renderer(comp, w, h);
+        let renderer = plain.as_ref().filter(|_| looks().due());
         let time = |k: u64| match self.job.settings.sample(comp, k) {
             FrameSample::Progressive(t) => Some(t),
             FrameSample::Fields { .. } => None,
         };
         let damage = |i: usize| -> Damage {
-            let (Some((key, run)), Some(r)) = (runs.get(i), &renderer) else { return Damage::Whole };
+            let (Some((key, run)), Some(r)) = (runs.get(i), renderer) else { return Damage::Whole };
             let Some(first) = run.first() else { return Damage::Nothing };
             if i == 0 && before.is_none() {
                 return Damage::Whole;
@@ -855,18 +856,24 @@ impl<'a> Cx<'a> {
         let draw: Vec<(u64, Damage)> =
             runs.iter().zip(&new).filter(|(_, d)| **d != Damage::Nothing).filter_map(|((_, run), d)| Some((*run.first()?, *d))).collect();
         let ks_new: Vec<u64> = draw.iter().map(|(k, _)| *k).collect();
-        let drawn: Vec<Option<Drawn<T>>> = if let Some(r) = &renderer {
+        let drawn: Vec<Option<Drawn<T>>> = if let Some(r) = &plain {
             self.draw_nested(comp, &ks_new);
             // (parts and whole frames side by side: one after the other would leave cores idle)
             let part_of = |k: u64| draw.iter().find_map(|(first, d)| if let Damage::Rect(rect) = d { (*first == k).then_some(*rect) } else { None });
-            let image = |k: u64, on| match part_of(k) {
-                Some(rect) => Some(r.comp_region(self.job.comp, time(k)?, rect)),
-                None => Some(self.frame_on(comp, k, on)),
+            let pixels = |k: u64, on| match part_of(k) {
+                Some(rect) => {
+                    let img = r.comp_region(self.job.comp, time(k)?, rect);
+                    Some(self.pixels(&img, comp, channels, rect.x1 - rect.x0, rect.y1 - rect.y0))
+                }
+                None => Some(match (time(k), self.pack(comp, channels)) {
+                    (Some(t), Some(to)) => r.comp_frame_cpu_packed(self.job.comp, t, to),
+                    _ => self.pixels(&self.frame_on(comp, k, on), comp, channels, w, h),
+                }),
             };
-            let drawn = self.render_frames(ks_new, image, |k, img| {
+            let drawn = self.render_frames(ks_new, pixels, |k, px| {
                 Some(match part_of(k) {
-                    Some(rect) => Drawn::Part(rect, self.pixels(&img?, comp, channels, rect.x1 - rect.x0, rect.y1 - rect.y0)),
-                    None => Drawn::Whole(make(k, img?)),
+                    Some(rect) => Drawn::Part(rect, px?),
+                    None => Drawn::Whole(make(k, px?)),
                 })
             });
             self.phases.add(Stage::Render, t);
@@ -1262,6 +1269,15 @@ impl<'a> Cx<'a> {
     pub fn pixels(&self, img: &Image, comp: &Comp, channels: Channels, w: u32, h: u32) -> Vec<u8> {
         let dither = self.project.settings.bit_depth != BitDepth::Bpc8;
         self.pixels_with(img, comp, channels, w, h, dither)
+    }
+
+    /// How [`Cx::pixels`] makes the bytes of an 8 bpc frame, if it is by one of [`Pack`]'s ways.
+    fn pack(&self, comp: &Comp, channels: Channels) -> Option<Pack> {
+        match (channels, self.job.output.alpha_mode) {
+            (Channels::Rgb, _) => Some(Pack::Over(comp.background)),
+            (Channels::Rgba, AlphaMode::Straight) => Some(Pack::Straight),
+            (Channels::Rgba, AlphaMode::Premultiplied) | (Channels::Alpha, _) => None,
+        }
     }
 
     /// [`Cx::pixels`], dithering the colour or not (a GIF palette gains nothing from dither noise).
