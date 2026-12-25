@@ -143,6 +143,23 @@ impl Image {
         let w = self.width.max(1) as usize;
         self.data.par_chunks_mut(w).enumerate()
     }
+    /// The bilinear sample whose top-left tap is at `(fx, fy)` before rounding down, when all four
+    /// taps are inside the image: most samples of most effects. From 0 up the conversion rounds
+    /// down; x86-64's baseline has no instruction for `floor`, which makes each one a call.
+    #[inline(always)]
+    fn bilinear_inside(&self, fx: f64, fy: f64) -> Option<Px> {
+        if !(fx >= 0.0 && fy >= 0.0) {
+            return None;
+        }
+        let (x, y, w) = (fx as usize, fy as usize, self.width as usize);
+        if x >= w.saturating_sub(1) || y >= (self.height as usize).saturating_sub(1) {
+            return None;
+        }
+        let i = y * w + x;
+        let (top, below) = (self.data.get(i..i + 2)?, self.data.get(i + w..i + w + 2)?);
+        Some(warp::bilerp(top[0], top[1], below[0], below[1], (fx - x as f64) as f32, (fy - y as f64) as f32))
+    }
+
     /// Bilinear sample at continuous pixel coordinates (pixel centres at +0.5); transparent outside.
     #[inline]
     pub fn sample_bilinear(&self, x: f64, y: f64) -> Px {
@@ -151,6 +168,9 @@ impl Image {
         }
         let fx = x - 0.5;
         let fy = y - 0.5;
+        if let Some(p) = self.bilinear_inside(fx, fy) {
+            return p;
+        }
         let x0 = fx.floor();
         let y0 = fy.floor();
         let tx = (fx - x0) as f32;
@@ -173,6 +193,9 @@ impl Image {
     pub fn sample_bilinear_clamped(&self, x: f64, y: f64) -> Px {
         let fx = x - 0.5;
         let fy = y - 0.5;
+        if let Some(p) = self.bilinear_inside(fx, fy) {
+            return p;
+        }
         let x0 = fx.floor();
         let y0 = fy.floor();
         let tx = (fx - x0) as f32;
@@ -644,6 +667,33 @@ mod tests {
                 assert!(a.iter().zip(b).all(|(x, y)| (*x as i32 - *y as i32).abs() <= 1), "{a:?} {b:?}");
             } else {
                 assert!((a[3] as i32 - b[3] as i32).abs() <= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn bilinear_inside_the_image_matches_the_general_sample() {
+        let mut img = Image::new(7, 5);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let v = hash_noise(i as u32, 1, 2);
+            *p = [v * 3.0 - 1.0, v * 0.5, -v, v];
+        }
+        // The same picture inside a transparent margin and one of repeated edges: the general
+        // way reads those where the image ends.
+        let around = |edge: bool, x: f64, y: f64| {
+            let (fx, fy) = (x - 0.5, y - 0.5);
+            let (x0, y0) = (fx.floor(), fy.floor());
+            let at = |dx: i64, dy: i64| {
+                let (x, y) = (x0 as i64 + dx, y0 as i64 + dy);
+                if edge { img.get_clamped(x, y) } else { img.get(x, y) }
+            };
+            warp::bilerp(at(0, 0), at(1, 0), at(0, 1), at(1, 1), (fx - x0) as f32, (fy - y0) as f32)
+        };
+        for j in -20..90 {
+            for i in -20..110 {
+                let (x, y) = (f64::from(i) * 0.0731, f64::from(j) * 0.0667);
+                assert_eq!(img.sample_bilinear(x, y), around(false, x, y), "{x}, {y}");
+                assert_eq!(img.sample_bilinear_clamped(x, y), around(true, x, y), "clamped {x}, {y}");
             }
         }
     }
