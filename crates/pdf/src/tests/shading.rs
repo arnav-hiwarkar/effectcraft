@@ -276,12 +276,12 @@ fn overlapping_mesh_triangles_stop_at_the_raster_budget() {
         m.flag(0).pt(0, 30).c(&color);
     }
     let sh = format!("<< /ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 16 /BitsPerComponent 8 /BitsPerFlag 8 {RGB_DECODE} >>");
-    let bytes = page_pdf("/Sh sh", "/Shading << /Sh 10 0 R >>", vec![(10, sh, Some(m.0))]);
+    let bytes = page_pdf("/Sh sh", "/Shading << /Sh 10 0 R >>", vec![(10, sh.clone(), Some(m.0))]);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(parse(&bytes)).ok());
     let doc = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the mesh finishes").unwrap();
-    let interior = render(&doc).get(5, 5);
-    assert!(interior[0] > 0.99 && interior[2] < 0.01 && interior[3] > 0.99, "{interior:?}");
+    let interior = render(&doc).get(5, 94);
+    assert!(close(interior, [1.0, 0.0, 0.0], 0.01), "{interior:?}");
 
     let mut below_budget = Mesh::default();
     for color in [[255, 0, 0], [0, 0, 255]] {
@@ -290,8 +290,8 @@ fn overlapping_mesh_triangles_stop_at_the_raster_budget() {
         below_budget.flag(0).pt(0, 30).c(&color);
     }
     let control = parse(&page_pdf("/Sh sh", "/Shading << /Sh 10 0 R >>", vec![(10, sh, Some(below_budget.0))])).unwrap();
-    let interior = render(&control).get(5, 5);
-    assert!(interior[2] > 0.99 && interior[0] < 0.01 && interior[3] > 0.99, "{interior:?}");
+    let interior = render(&control).get(5, 94);
+    assert!(close(interior, [0.0, 0.0, 1.0], 0.01), "{interior:?}");
 }
 
 #[test]
