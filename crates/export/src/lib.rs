@@ -440,11 +440,36 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     // All frames in a batch borrow the same previous PNG. Budget a second
     // pair until every write has succeeded and the replacement can take over.
     let mut reuse = reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total);
+    let mut held: Option<(u64, Vec<u8>)> = None;
     let mut bytes = 0u64;
     let mut i = 0;
     while i < st.total {
         let end = (i + batch).min(st.total);
         let ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
+        // Frames that show one picture are one file's bytes, written once per frame. (A strict
+        // job into memory writes as it encodes, each file on its own budget.)
+        let streamed = cx.sink.is_some() && cx.options.strict_footage;
+        let runs = if streamed { ks.iter().map(|k| (None, vec![*k])).collect() } else { cx.runs(comp, &ks) };
+        let write_all = |run: &[u64], data: &[u8]| -> Result<u64> {
+            run.iter().map(|k| cx.write_frame(&cx.place(&sequence_path(cx.path, f0 + *k as i64), data.len() as u64), data)).sum()
+        };
+        let going_on = held.take().filter(|(key, _)| runs.first().is_some_and(|(k, _)| *k == Some(*key)));
+        if let (Some((_, data)), Some((_, run))) = (&going_on, runs.first()) {
+            bytes += write_all(run, data)?;
+        }
+        let runs = &runs[usize::from(going_on.is_some())..];
+        let run_of = |k: u64| runs.iter().find(|(_, run)| run.first() == Some(&k)).map_or(&[] as &[u64], |(_, run)| run);
+        // The bytes of a last run long enough to go on in the next batch.
+        let kept = std::sync::OnceLock::new();
+        let last_run = runs.last().filter(|(_, run)| run.len() > 1).and_then(|(key, run)| Some(((*key)?, *run.first()?)));
+        let keep = |k: u64, data: Vec<u8>| {
+            if let Some((key, first)) = last_run
+                && first == k
+            {
+                let _ = kept.set((key, data));
+            }
+        };
+        let ks: Vec<u64> = runs.iter().filter_map(|(_, run)| run.first().copied()).collect();
         let last = ks.last().copied();
         let hit = std::sync::atomic::AtomicBool::new(false);
         // The last frame's pixels and PNG when it missed (`None` inside: too large to keep).
@@ -466,7 +491,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 }
                 if let Some(slot) = &reuse {
                     let rgba = cx.pixels(&img, comp, channels, w, h);
-                    let write = |data: &[u8]| cx.write_frame(&cx.place(&path, data.len() as u64), data);
+                    let write = |data: &[u8]| write_all(run_of(k), data);
                     if let Some(data) = slot.lookup(&rgba) {
                         let n = write(data)?;
                         hit.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -485,10 +510,12 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 let mut buf = std::io::Cursor::new(Vec::new());
                 write_still(cx, &mut buf, &img, comp, output)?;
                 let data = buf.into_inner();
-                let path = cx.place(&path, data.len() as u64);
-                cx.write_frame(&path, &data)
+                let n = write_all(run_of(k), &data)?;
+                keep(k, data);
+                Ok(n)
             })
             .await;
+        held = kept.into_inner().or_else(|| going_on.filter(|_| runs.is_empty()));
         for r in written {
             bytes += r?;
         }

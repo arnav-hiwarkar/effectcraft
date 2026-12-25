@@ -252,6 +252,16 @@ impl Beside {
     }
 }
 
+/// The last picture a frame loop made, with its key ([`Cx::held_key`]): a held pose that goes on
+/// in the next batch needs no new one.
+pub(crate) struct Held<T>(Mutex<Option<(u64, std::sync::Arc<T>)>>);
+
+impl<T> Held<T> {
+    pub fn new() -> Held<T> {
+        Held(Mutex::new(None))
+    }
+}
+
 /// A job being exported: the job, the project with the Render Settings overrides applied, the
 /// job's layer cache and per-frame timing for the render log.
 pub(crate) struct Cx<'a> {
@@ -625,6 +635,55 @@ impl<'a> Cx<'a> {
             self.render_frames(ks, |k, on| self.frame_on(comp, k, on), f)
         };
         self.phases.add(Stage::Render, t);
+        out
+    }
+
+    /// A key of output frame `i`'s picture ([`Renderer::held_key`]; both fields' when it has
+    /// two). `None`: not known, or the job is still choosing its compositor, which measures
+    /// frames as they come. Neither is it known when a read may fail unnoticed (the picture may
+    /// be a one-off), nor needed when the log times every frame.
+    fn held_key(&self, comp: &Comp, i: u64) -> Option<u64> {
+        if !self.job.options.strict_footage || self.frame_times.is_some() {
+            return None;
+        }
+        let r = self.renderer_on(self.choice()?.renderer);
+        match self.job.settings.sample(comp, i) {
+            FrameSample::Progressive(t) => r.held_key(self.job.comp, t),
+            FrameSample::Fields { first, second, .. } => {
+                let (a, b) = (r.held_key(self.job.comp, first)?, r.held_key(self.job.comp, second)?);
+                Some(effectcraft_render::cache::derive(a, b))
+            }
+        }
+    }
+
+    /// The runs of consecutive frames of `ks` that show one picture, with its key.
+    pub fn runs(&self, comp: &Comp, ks: &[u64]) -> Vec<(Option<u64>, Vec<u64>)> {
+        use rayon::prelude::*;
+        let keys: Vec<Option<u64>> = ks.par_iter().map(|k| self.held_key(comp, *k)).collect();
+        let mut runs: Vec<(Option<u64>, Vec<u64>)> = Vec::with_capacity(ks.len());
+        for (k, key) in ks.iter().zip(keys) {
+            match runs.last_mut() {
+                Some((last, run)) if key.is_some() && *last == key => run.push(*k),
+                _ => runs.push((key, vec![*k])),
+            }
+        }
+        runs
+    }
+
+    /// Output frames `ks` with `render` called for one frame of each run that shows one picture
+    /// ([`Cx::runs`]), and for none of a run that `held` has from the frames before.
+    pub async fn shared<T>(&self, comp: &Comp, ks: Vec<u64>, held: &Held<T>, render: impl AsyncFnOnce(Vec<u64>) -> Vec<T>) -> Vec<std::sync::Arc<T>> {
+        let runs = self.runs(comp, &ks);
+        let last = held.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let going_on = last.filter(|(key, _)| runs.first().is_some_and(|(k, _)| *k == Some(*key)));
+        let new = runs.iter().skip(usize::from(going_on.is_some())).filter_map(|(_, run)| run.first().copied()).collect();
+        let made = render(new).await;
+        let pictures = going_on.map(|(_, p)| p).into_iter().chain(made.into_iter().map(std::sync::Arc::new));
+        let mut out = Vec::with_capacity(ks.len());
+        for ((key, run), picture) in runs.iter().zip(pictures) {
+            out.extend(run.iter().map(|_| picture.clone()));
+            *held.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = key.map(|k| (k, picture));
+        }
         out
     }
 

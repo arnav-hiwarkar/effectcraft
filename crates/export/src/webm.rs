@@ -334,7 +334,8 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
 
     let batch = batch_size();
     let channels = if alpha { Channels::Rgba } else { colour_channels };
-    let render = |ks| job.frames(comp, ks, |_, img| job.pixels(&img, comp, channels, w, h));
+    let held = crate::pipeline::Held::new();
+    let render = |ks| job.shared(comp, ks, &held, async |ks| job.frames(comp, ks, |_, img| job.pixels(&img, comp, channels, w, h)).await);
     let beside = Beside::shared();
     let mut i = 0;
     let mut end = batch.min(total);
