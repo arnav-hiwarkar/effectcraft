@@ -1,0 +1,35 @@
+import json,subprocess,sys,os
+W=os.environ['BENCH']; BIN=sys.argv[1]
+def build(name,c):
+    a=f'{W}/proj/{name}.args'; open(a,'w').write(''.join(f'{i}\n{json.dumps(p)}\n' for i,p in c))
+    r=subprocess.run([BIN,'--empty','run','--args-file',a,'--save-as',f'{W}/proj/{name}.ecproj'],capture_output=True,text=True)
+    print(name,r.returncode,r.stderr[-400:])
+def comp(n,w,h,d): return ('comp.new',dict(name=n,width=w,height=h,frameRate=30,duration=d))
+def key(p,t,v): return ('prop.addKey',dict(path=p,time=t,value=v))
+def st(p,v): return ('prop.set',dict(path=p,value=v))
+def fx(e): return ('effect.apply',dict(effect=e))
+def title(w,h,mb=False,d=6.0):
+    s=w/1920; c=[comp('Main',w,h,d),('layer.newSolid',dict(name='BG',color='#182438'))]
+    for i,(txt,y,sz) in enumerate([('EPISODE ONE',430,150),('The quick brown fox',600,80),('10.12.2026',720,50)]):
+        c.append(('layer.newText',dict(text=txt,size=int(sz*s),fill='#f4f0e8')))
+        a=0.1*i
+        c+= [key('transform/position',a,[w*0.2,y*s,0]),key('transform/position',a+0.7,[w*0.5,y*s,0]),
+             key('transform/position',d-0.7-a,[w*0.5,y*s,0]),key('transform/position',d-a-0.1,[w*0.85,y*s,0]),
+             key('transform/opacity',a,0),key('transform/opacity',a+0.6,100)]
+        c+= [fx('ec.perspective.dropshadow'),st('effects/#1/softness',20*s)]
+        if i==0: c+=[fx('ec.stylize.glow'),st('effects/#2/radius',25*s)]
+        if mb: c.append(('layer.setSwitch',dict(switch='motionBlur',value=True)))
+    if mb: c.append(('comp.setSwitch',dict(switch='motionBlur',value=True)))
+    return c
+def moving(w,h,n=12,d=2.0):
+    s=w/1920; c=[comp('Main',w,h,d),('layer.newSolid',dict(name='BG',color='#202838'))]
+    for i in range(n):
+        x=(i*397)%1920*s; y=(i*211)%1080*s
+        if i%2: c.append(('layer.newText',dict(text=f'Layer {i}',size=int(90*s),fill='#ffcc55')))
+        else: c.append(('layer.newShape',dict(kind=['rect','ellipse','star'][i%3],size=[260*s,260*s],fill='#55aaff')))
+        c+=[key('transform/position',0,[x,y,0]),key('transform/position',d,[w-x,h-y,0]),key('transform/rotation',0,0),key('transform/rotation',d,120)]
+        if i%3==0: c+=[fx('ec.blur.gaussian'),key('effects/#1/blurriness',0,2.0),key('effects/#1/blurriness',d,20*s)]
+        if i%3==1: c+=[fx('ec.perspective.dropshadow'),st('effects/#1/softness',20*s)]
+    c+=[('layer.newAdjustment',dict(name='Grade')),fx('ec.color.curves'),st('effects/#1/rgb','0,0.03 0.5,0.52 1,0.97')]
+    return c
+for n,c in dict(title=title(1920,1080),title4k=title(3840,2160),moving=moving(1920,1080),moving4k=moving(3840,2160,12,0.6),titlemb=title(1920,1080,True)).items(): build(n,c)
