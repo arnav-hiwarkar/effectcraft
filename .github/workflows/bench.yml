@@ -15,7 +15,8 @@ jobs:
         include:
           - { name: base, ref: 10wh/base, flags: '' }
           - { name: all, ref: 10wh/all, flags: '' }
-          - { name: h264, ref: 10wh/all, flags: '', patch: craft-libs-h264 }
+          - { name: fast, ref: 10wh/all, flags: '', patch: craft-libs-all }
+          - { name: mi, ref: 10wh/mimalloc, flags: '', patch: craft-libs-all }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -69,7 +70,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [head-demo, head-moving, head-moving4k, head-title, head-title4k, head-cards, head-cards4k, head-grid, head-zoom] }
+      matrix: { part: [codec-title-hevc, codec-title-webm, codec-title-av1, codec-title-h264, codec-title-prores, codec-cards-hevc, codec-cards-webm, codec-cards-av1, codec-cards-h264, codec-cards-prores, codec-moving-hevc, codec-moving-webm, codec-moving-av1, codec-moving-h264, codec-moving-prores, codec-demo-hevc, codec-demo-webm, codec-demo-av1, codec-demo-h264, codec-demo-prores] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
