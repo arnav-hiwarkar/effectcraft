@@ -1,0 +1,43 @@
+    Updating git repository `https://github.com/storytold/egui.git`
+    Updating git repository `https://github.com/storytold/winit.git`
+    Updating crates.io index
+    Updating git repository `https://github.com/storytold/harfbuzz.git`
+    Updating git repository `https://github.com/storytold/craft-ai-integrations`
+    Updating git repository `https://github.com/storytold/vectorcraft.git`
+    Updating git repository `https://github.com/storytold/acadrust.git`
+    Updating git repository `https://github.com/storytold/indd-utils`
+    Updating git repository `https://github.com/storytold/winprint.rs`
+    Updating git repository `https://github.com/storytold/craft-libs`
+ Downloading crates ...
+  Downloaded quote v1.0.47
+  Downloaded thiserror-impl v2.0.21
+  Downloaded proc-macro2 v1.0.107
+  Downloaded thiserror v2.0.21
+  Downloaded unicode-ident v1.0.26
+  Downloaded syn v3.0.6
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.26
+   Compiling quote v1.0.47
+   Compiling thiserror v2.0.21
+   Compiling syn v3.0.6
+   Compiling thiserror-impl v2.0.21
+    Checking craft-media v0.1.0 (/home/runner/work/effectcraft/effectcraft/lib/crates/media)
+    Checking craft-video v0.1.0 (/home/runner/work/effectcraft/effectcraft/lib/crates/video)
+warning: unused variable: `corner`
+  --> crates/video/src/par.rs:26:46
+   |
+26 | pub(crate) fn wave(rows: usize, cols: usize, corner: bool, f: impl Fn(usize, usize) + Sync, row_done: impl Fn(usize) + Sync) {
+   |                                              ^^^^^^ help: if this is intentional, prefix it with an underscore: `_corner`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `wave` is never used
+  --> crates/video/src/par.rs:26:15
+   |
+26 | pub(crate) fn wave(rows: usize, cols: usize, corner: bool, f: impl Fn(usize, usize) + Sync, row_done: impl Fn(usize) + Sync) {
+   |               ^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `craft-video` (lib) generated 2 warnings (run `cargo fix --lib -p craft-video` to apply 1 suggestion)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 01s
