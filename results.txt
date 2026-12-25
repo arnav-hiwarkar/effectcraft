@@ -1,0 +1,25 @@
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+base           cards     webm   wall   11.07 user   16.74 sys   1.00 rss    426MB flt     388k n1 0.53MB b8527f8499 | export took 10.95 s for 90 frames (8.22 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.61 s, encoder 10
+all            cards     webm   wall   10.15 user   11.18 sys   0.79 rss    466MB flt     350k n1 0.53MB b8527f8499 | export took 10.05 s for 90 frames (8.96 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.70 s, encoder 9.
+fast           cards     webm   wall    4.95 user   12.17 sys   0.67 rss    449MB flt     192k n1 0.53MB b8527f8499 | export took 4.90 s for 90 frames (18.36 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.67 s, encoder 4.
+mi             cards     webm   wall    4.94 user   12.01 sys   0.45 rss    701MB flt      35k n1 0.53MB b8527f8499 | export took 4.88 s for 90 frames (18.43 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.55 s, encoder 4.
+fast           cards     webm   wall    5.77 user   12.42 sys   0.68 rss    473MB flt     192k n1 0.53MB b8527f8499 | export took 5.63 s for 90 frames (15.99 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.86 s, encoder 5.
+mi             cards     webm   wall    4.93 user   12.11 sys   0.40 rss    627MB flt      37k n1 0.53MB b8527f8499 | export took 4.85 s for 90 frames (18.57 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.53 s, encoder 4.
+base           cards     webm   wall   10.87 user   16.95 sys   0.99 rss    451MB flt     399k n1 0.53MB b8527f8499 | export took 10.83 s for 90 frames (8.31 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.41 s, encoder 10
+mi             cards     webm   wall    4.93 user   12.06 sys   0.45 rss    712MB flt      35k n1 0.53MB b8527f8499 | export took 4.86 s for 90 frames (18.53 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.54 s, encoder 4.
+fast           cards     webm   wall    4.95 user   12.22 sys   0.72 rss    448MB flt     209k n1 0.53MB b8527f8499 | export took 4.89 s for 90 frames (18.40 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.68 s, encoder 4.
+base@8000      cards     webm   wall   10.07 user   16.04 sys   1.29 rss    425MB flt     525k n1 1.19MB 443b79c19b | export took 10.00 s for 90 frames (9.00 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.50 s, encoder 9.
+all@8000       cards     webm   wall    9.25 user   10.33 sys   0.76 rss    445MB flt     348k n1 1.19MB 443b79c19b | export took 9.14 s for 90 frames (9.84 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.65 s, encoder 8.9
+fast@8000      cards     webm   wall    4.75 user   10.67 sys   0.62 rss    452MB flt     191k n1 1.19MB 443b79c19b | export took 4.68 s for 90 frames (19.24 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.69 s, encoder 4.
+mi@8000        cards     webm   wall    4.85 user   10.43 sys   0.27 rss    580MB flt      29k n1 1.19MB 443b79c19b | export took 4.78 s for 90 frames (18.82 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.63 s, encoder 4.
+fast@8000      cards     webm   wall    4.55 user   10.66 sys   0.57 rss    436MB flt     187k n1 1.19MB 443b79c19b | export took 4.47 s for 90 frames (20.14 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.65 s, encoder 4.
+mi@8000        cards     webm   wall    4.43 user   10.18 sys   0.30 rss    678MB flt      33k n1 1.19MB 443b79c19b | export took 4.31 s for 90 frames (20.86 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.53 s, encoder 4.
