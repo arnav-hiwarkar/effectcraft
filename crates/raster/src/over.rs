@@ -143,6 +143,29 @@ fn over_part<D: Dot, const FADE: bool>(row: &mut [D], src: &[Px], opacity: f32, 
     }
 }
 
+/// [`crate::quantize_px`] of each pixel of `row`. Runs of all-zero ones (+0.0 in every channel) round
+/// to themselves and are left alone: thin shapes, precomps and glows are mostly empty.
+pub fn quantize_row(row: &mut [Px], levels: f32) {
+    for part in row.chunks_mut(16) {
+        if part.as_flattened().iter().fold(0, |a, v| a | v.to_bits()) != 0 {
+            quantize_part(part, levels);
+        }
+    }
+}
+
+/// (not inlined, as [`over_part`])
+#[inline(never)]
+fn quantize_part(row: &mut [Px], levels: f32) {
+    let inv = 1.0 / levels;
+    let (blocks, rest) = row.as_chunks_mut::<4>();
+    for p in blocks {
+        *p = channels(&steps(&channels(p), levels, inv).map(|c| c.map(|n| n * inv)));
+    }
+    for p in rest {
+        crate::quantize_px(p, levels, inv);
+    }
+}
+
 /// (a NaN alpha is drawn)
 #[inline(always)]
 pub(crate) fn is_clear(p: &Px) -> bool {

@@ -1009,7 +1009,7 @@ impl<'a> Renderer<'a> {
                     }
                 }
                 if let Some(levels) = self.pipe.levels {
-                    row.iter_mut().for_each(|p| effectcraft_raster::quantize_px(p, levels, 1.0 / levels));
+                    effectcraft_raster::quantize_row(row, levels);
                 }
             }
         });
