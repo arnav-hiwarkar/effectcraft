@@ -79,6 +79,9 @@ pub struct Renderer<'a> {
     /// proxy or composition proxy) that gave no frame, shared by the frames and nested
     /// renderers of a strict export. Preview leaves this unset.
     pub vector_failure: Option<&'a std::sync::OnceLock<String>>,
+    /// Set once a frame was made without a picture it needs: it may differ from the next frame
+    /// with nothing in the project telling so ([`Renderer::held_key`]).
+    pub partial: Option<&'a std::sync::atomic::AtomicBool>,
     pub project: &'a Project,
     cycle_checks: Option<&'a pipeline::CycleChecks>,
     pub footage: &'a dyn FootageSource,

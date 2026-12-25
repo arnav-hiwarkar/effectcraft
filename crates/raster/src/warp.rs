@@ -207,12 +207,13 @@ impl ClearTiles {
 /// `step`: the distance from one sample to the next.
 fn same_tile(size: (u32, u32), (x, y): (usize, usize), step: Vec2, max: usize, at: impl Fn(usize) -> Vec2) -> usize {
     let start = at(0);
-    let room = |tap: usize, p: f64, step: f64| {
-        let first = (tap / TILE * TILE) as f64;
-        let edge = if step > 0.0 { first + TILE as f64 } else { first };
+    let room = |tap: usize, size: u32, p: f64, step: f64| {
+        let first = tap / TILE * TILE;
+        // (the last pixel is no top-left tap)
+        let edge = if step > 0.0 { (first + TILE).min(size as usize - 1) } else { first } as f64;
         if step == 0.0 { f64::INFINITY } else { ((edge - p) / step).ceil() - 1.0 }
     };
-    let n = room(x, start.x, step.x).min(room(y, start.y, step.y)).clamp(0.0, max as f64) as usize;
+    let n = room(x, size.0, start.x, step.x).min(room(y, size.1, start.y, step.y)).clamp(0.0, max as f64) as usize;
     // Positions only grow or only shrink along a row, so where the last one is in the tile the
     // ones before it are too, however they were rounded.
     let end = at(n);

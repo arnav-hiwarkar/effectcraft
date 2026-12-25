@@ -270,6 +270,7 @@ impl<'a> Renderer<'a> {
             reads: None,
             object_matte_warning: None,
             vector_failure: None,
+            partial: None,
             profile: None,
             accel: None,
             clip: None,
@@ -365,6 +366,9 @@ impl<'a> Renderer<'a> {
     /// neighbour): noted in [`Renderer::reads`], so neither the buffer being made nor any buffer
     /// made from it is kept ([`ReadFiles::is_partial`]).
     fn note_partial(&self) {
+        if let Some(partial) = self.partial {
+            partial.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(log) = self.reads {
             log.mark_partial();
         }
@@ -1234,6 +1238,8 @@ impl<'a> Renderer<'a> {
                     } else {
                         self.note_picture_failure(self.proxy_for(item).unwrap_or(f));
                     }
+                    // (the file may be back for the next frame)
+                    self.note_partial();
                     return None;
                 };
                 Some(self.footage_buf(img, pf, f.width, f.height, quantized && Self::prequantized_footage(layer)))
@@ -1279,6 +1285,7 @@ impl<'a> Renderer<'a> {
         {
             let Some(img) = self.required(|| self.footage_frame(ctx, layer, item, pf, lt, None)) else {
                 self.note_picture_failure(pf);
+                self.note_partial();
                 return None;
             };
             return Some(self.footage_buf(img, pf, nc.width, nc.height, false));
@@ -1297,7 +1304,12 @@ impl<'a> Renderer<'a> {
             Some(p) => Renderer { project: p, cycle_checks: None, ..base },
             None => base,
         };
-        let sub = Renderer { clip: self.part.filter(|(id, _)| *id == layer.id).map(|(_, part)| part), ..sub };
+        let part = self.part.filter(|(id, _)| *id == layer.id).map(|(_, part)| part);
+        // (none of it is in the part of the frame being drawn)
+        if part.is_some_and(|p| p.x0 >= p.x1 || p.y0 >= p.y1) {
+            return None;
+        }
+        let sub = Renderer { clip: part, ..sub };
         // Frame blending between the nested comp's frames (time-stretched/remapped).
         let mode = frame_blend_mode(ctx, layer);
         if mode != FrameBlend::Off
@@ -1972,6 +1984,7 @@ impl<'a> Renderer<'a> {
             Some(r.apply_effects_timed(ctx, layer, buf, false, usize::MAX, timing.map(|t| &mut t.effects)))
         });
         let files = if nested.is_some() { self.unkeyed(&files) } else { files };
+        self.note_job_key(nested);
         let (buf, files) = self.keep(key, Arc::new(buf?), &files);
         Some((buf, key, files))
     }

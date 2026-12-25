@@ -302,6 +302,12 @@ pub(crate) trait Picture: Send + Sync {
     fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Self;
 }
 
+/// What [`Cx::shared`] drew of a frame: all of it, or the RGBA pixels of a rectangle.
+enum Drawn<T> {
+    Whole(T),
+    Part(PxRect, Vec<u8>),
+}
+
 /// Write the rows of `part` over the `rect` of a frame `w` pixels wide, `bytes` to a pixel.
 pub(crate) fn patch(frame: &mut [u8], part: &[u8], rect: PxRect, w: u32, bytes: usize) {
     let (stride, row) = (w as usize * bytes, (rect.x1 - rect.x0) as usize * bytes);
@@ -323,6 +329,8 @@ impl Picture for Vec<u8> {
 /// job's layer cache and per-frame timing for the render log.
 pub(crate) struct Cx<'a> {
     pub vector_failure: std::sync::OnceLock<String>,
+    /// [`Renderer::partial`]
+    partial: std::sync::atomic::AtomicBool,
     pub job: &'a Job<'a>,
     pub project: Project,
     object_matte_warning: std::sync::Once,
@@ -456,6 +464,14 @@ fn apply_overrides(p: &mut Project, s: &effectcraft_project::render_queue::Rende
     }
 }
 
+impl Drop for Cx<'_> {
+    fn drop(&mut self) {
+        for r in [crate::JobRenderer::Gpu, crate::JobRenderer::Cpu] {
+            self.caches.of(r).forget_job();
+        }
+    }
+}
+
 impl<'a> Cx<'a> {
     pub fn new(job: &'a Job<'a>) -> Cx<'a> {
         let mut project = job.project.clone();
@@ -485,6 +501,7 @@ impl<'a> Cx<'a> {
         }
         let cx = Cx {
             vector_failure: Default::default(),
+            partial: Default::default(),
             job,
             project,
             object_matte_warning: std::sync::Once::new(),
@@ -666,6 +683,7 @@ impl<'a> Cx<'a> {
         if self.job.options.strict_footage {
             r.vector_failure = Some(&self.vector_failure);
         }
+        r.partial = Some(&self.partial);
         r.expr = self.job.expr;
         r.accel = self.job.accel;
         r.cache = Some(self.caches.of(on));
@@ -782,8 +800,8 @@ impl<'a> Cx<'a> {
         (!whole).then(|| self.renderer_on(on))
     }
 
-    /// Output frames `ks`, `w` × `h`, with `render` called only for those that share little with
-    /// the frame before them. One frame of each run that shows one picture ([`Cx::runs`]) is made,
+    /// Output frames `ks`, `w` × `h`, drawn only where they share little with the frame before
+    /// them: by `make` from their image, or by `render` where frames can't be drawn in part. One frame of each run that shows one picture ([`Cx::runs`]) is made,
     /// and one that differs from the frame before in a part has that part drawn. `held` has the
     /// frames before `ks`.
     pub async fn shared<T: Picture>(
@@ -792,6 +810,7 @@ impl<'a> Cx<'a> {
         ks: Vec<u64>,
         held: &Held<T>,
         (channels, w, h): (Channels, u32, u32),
+        make: impl Fn(u64, Image) -> T + Sync + Send,
         render: impl AsyncFnOnce(Vec<u64>) -> Vec<T>,
     ) -> Vec<Arc<T>> {
         let t = Instant::now();
@@ -829,31 +848,41 @@ impl<'a> Cx<'a> {
         if renderer.is_some() && runs.len() > 1 {
             looks().found(new.iter().any(|d| *d != Damage::Whole));
         }
-        let firsts = |want: fn(&Damage) -> bool| -> Vec<u64> {
-            runs.iter().zip(&new).filter(|(_, d)| want(d)).filter_map(|((_, run), _)| run.first().copied()).collect()
+        // What to draw: each run's first frame, or the part of it that is new.
+        let draw: Vec<(u64, Damage)> =
+            runs.iter().zip(&new).filter(|(_, d)| **d != Damage::Nothing).filter_map(|((_, run), d)| Some((*run.first()?, *d))).collect();
+        let ks_new: Vec<u64> = draw.iter().map(|(k, _)| *k).collect();
+        let drawn: Vec<Option<Drawn<T>>> = if let Some(r) = &renderer {
+            self.draw_nested(comp, &ks_new);
+            // (parts and whole frames side by side: one after the other would leave cores idle)
+            let part_of = |k: u64| draw.iter().find_map(|(first, d)| if let Damage::Rect(rect) = d { (*first == k).then_some(*rect) } else { None });
+            let image = |k: u64, on| match part_of(k) {
+                Some(rect) => Some(r.comp_region(self.job.comp, time(k)?, rect)),
+                None => Some(self.frame_on(comp, k, on)),
+            };
+            let drawn = self.render_frames(ks_new, image, |k, img| {
+                Some(match part_of(k) {
+                    Some(rect) => Drawn::Part(rect, self.pixels(&img?, comp, channels, rect.x1 - rect.x0, rect.y1 - rect.y0)),
+                    None => Drawn::Whole(make(k, img?)),
+                })
+            });
+            self.phases.add(Stage::Render, t);
+            drawn
+        } else {
+            self.phases.add(Stage::Render, t);
+            render(ks_new).await.into_iter().map(|picture| Some(Drawn::Whole(picture))).collect()
         };
-        let part_of = |k: u64| -> Option<PxRect> {
-            let i = runs.iter().position(|(_, run)| run.first() == Some(&k))?;
-            if let Damage::Rect(rect) = new[i] { Some(rect) } else { None }
-        };
-        let changed = firsts(|d| matches!(d, Damage::Rect(_)));
-        self.draw_nested(comp, &changed);
-        let parts: Vec<Option<(PxRect, Vec<u8>)>> = self.render_frames(
-            changed,
-            |k, _| Some((part_of(k)?, renderer.as_ref()?.comp_region(self.job.comp, time(k)?, part_of(k)?))),
-            |_, part| part.map(|(rect, img)| (rect, self.pixels(&img, comp, channels, rect.x1 - rect.x0, rect.y1 - rect.y0))),
-        );
-        self.phases.add(Stage::Render, t);
-        let mut wholes = render(firsts(|d| *d == Damage::Whole)).await.into_iter();
-        let mut parts = parts.into_iter();
+        let mut drawn = drawn.into_iter();
         let mut last = before.map(|b| b.picture);
         let mut out = Vec::with_capacity(ks.len());
         for ((_, run), new) in runs.iter().zip(&new) {
-            last = match (new, last) {
-                (Damage::Nothing, last) => last,
-                (Damage::Rect(_), Some(last)) => parts.next().flatten().map(|(rect, part)| Arc::new(last.patched(&part, rect, w))),
-                _ => wholes.next().map(Arc::new),
-            };
+            if *new != Damage::Nothing {
+                last = match (drawn.next().flatten(), last) {
+                    (Some(Drawn::Whole(picture)), _) => Some(Arc::new(picture)),
+                    (Some(Drawn::Part(rect, part)), Some(last)) => Some(Arc::new(last.patched(&part, rect, w))),
+                    _ => None,
+                };
+            }
             out.extend(run.iter().filter_map(|_| last.clone()));
         }
         if let (Some(picture), Some(frame), Some((key, _))) = (last, ks.last(), runs.last()) {

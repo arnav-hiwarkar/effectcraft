@@ -446,7 +446,8 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     let mut bytes = 0u64;
     let mut i = 0;
     while i < st.total {
-        let end = (i + batch).min(st.total);
+        // (finished pictures count towards the frames held at once, too)
+        let end = (i + cx.cpu_cap().map_or(batch, |cap| batch.min(cap.max(1) as u64))).min(st.total);
         let ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
         let all = ks.clone();
         // Frames that show one picture are one file's bytes, written once per frame. (A strict
@@ -481,8 +482,8 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         // Frames of 8-bit pixels that change in part take the rest from the frame before.
         let parts = pixel_channels(output).filter(|_| !streamed && reuse.is_none() && cx.draws_parts(comp, w, h));
         let written: Vec<Result<u64>> = if let Some(channels) = parts {
-            let make = async |ks| cx.frames(comp, ks, |_, img| cx.pixels(&img, comp, channels, w, h)).await;
-            let pixels = cx.shared(comp, all.clone(), &pictures, (channels, w, h), make).await;
+            let make = |_, img: effectcraft_raster::Image| cx.pixels(&img, comp, channels, w, h);
+            let pixels = cx.shared(comp, all.clone(), &pictures, (channels, w, h), make, async |ks| cx.frames(comp, ks, make).await).await;
             // Do not open a file for a failed draw.
             check_vector_draw(&cx.vector_failure)?;
             let firsts = all.par_iter().zip(pixels).filter(|(k, _)| !run_of(**k).is_empty());

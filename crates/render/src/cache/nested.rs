@@ -7,9 +7,10 @@
 use std::collections::HashMap;
 
 use effectcraft_effects::Buf;
-use effectcraft_project::{ItemId, Layer, LayerId, LayerSource};
+use effectcraft_project::{ItemId, Layer, LayerId, LayerSource, Quality};
 use effectcraft_time::Tick;
 
+use super::held::may_read_time;
 use super::{EffectScope, Sources, derive, history_unkeyable, key_any, reads_other_times};
 use crate::Renderer;
 use crate::eval::EvalCtx;
@@ -77,6 +78,12 @@ impl Renderer<'_> {
             return None;
         }
         let (sub, item, t, scale) = self.precomp_source(ctx, layer)?;
+        // (one too large to keep is drawn where it is shown)
+        let nc = self.project.comp(item)?;
+        let (w, h) = crate::frame_size(nc.width, nc.height, scale);
+        if !self.cache?.keeps(w as usize * h as usize) {
+            return None;
+        }
         let shown = sub.held_key(item, t)?;
         // (what the picture depends on beside its comp and time, the same on every frame)
         Some([job, item.0, scale.to_bits(), sub.nested_look(), sub.depth as u64].into_iter().fold(derive(shown, 0x6e65_7374), derive))
@@ -94,7 +101,8 @@ impl Renderer<'_> {
     /// The key to keep [`Renderer::source`] of precomp layer `layer` under, if it is wanted again.
     pub(crate) fn nested_source_key(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u64> {
         let key = self.nested_picture(ctx, layer)?;
-        let twin = |l: &&Layer| l.id != layer.id && l.source == layer.source && l.is_active_at(ctx.time);
+        let time = ctx.nested_time(layer);
+        let twin = |l: &&Layer| l.id != layer.id && l.source == layer.source && l.is_active_at(ctx.time) && ctx.nested_time(l) == time;
         let again = reads_other_times(layer, None)
             || self.stays(ctx, layer, key, |at| self.nested_picture(at, layer))
             || ctx.comp.layers.iter().filter(twin).any(|l| self.nested_picture(ctx, l) == Some(key));
@@ -104,7 +112,7 @@ impl Renderer<'_> {
     /// The key to keep precomp layer `layer` under with its masks and effects drawn, if it holds
     /// still.
     pub(crate) fn nested_content_key(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u64> {
-        if layer.switches.adjustment || history_unkeyable(layer, None) || !matches!(layer.source, LayerSource::Comp { .. }) {
+        if layer.switches.adjustment || may_read_time(layer) || history_unkeyable(layer, None) || !matches!(layer.source, LayerSource::Comp { .. }) {
             return None;
         }
         let key_at = |ctx: &EvalCtx| {
@@ -127,7 +135,9 @@ impl Renderer<'_> {
         }
         let shown = |t: &Tick| -> Vec<(u64, Tick, LayerId)> {
             let ctx = self.ctx(comp, c, *t);
-            let layers = self.visible_layers(&ctx).into_iter().filter(|l| ctx.opacity(l) > 0.0 && self.collapsed(&ctx, l).is_none());
+            // (a wireframe shows no picture, and what it stands for may not be readable)
+            let drawn = |l: &&Layer| ctx.opacity(l) > 0.0 && self.quality(l) != Quality::Wireframe && self.collapsed(&ctx, l).is_none();
+            let layers = self.visible_layers(&ctx).into_iter().filter(drawn);
             layers.filter_map(|l| Some((self.nested_content_key(&ctx, l).or_else(|| self.nested_source_key(&ctx, l))?, *t, l.id))).collect()
         };
         let mut wanted: HashMap<u64, u32> = HashMap::new();
@@ -143,7 +153,12 @@ impl Renderer<'_> {
         if let Some(c) = self.project.comp(comp)
             && let Some(l) = c.layer(layer)
         {
-            self.content_buf(&self.ctx(comp, c, t), l);
+            let ctx = self.ctx(comp, c, t);
+            if self.nested_content_key(&ctx, l).is_some() {
+                self.content_buf(&ctx, l);
+            } else {
+                self.source(&ctx, l);
+            }
         }
     }
 
@@ -156,6 +171,7 @@ impl Renderer<'_> {
             Some((buf, _)) => buf,
             None => {
                 let (buf, files) = Renderer { part: None, ..*self }.recorded(key, make);
+                self.note_job_key(key);
                 self.keep(key, buf?.into(), &self.unkeyed(&files)).0
             }
         };
@@ -168,6 +184,13 @@ impl Renderer<'_> {
         let mut files = files.clone();
         files.mark_unkeyed();
         files.into()
+    }
+
+    /// `key` is of no use after this job ([`super::LayerCache::forget_job`]).
+    pub(crate) fn note_job_key(&self, key: Option<u64>) {
+        if let (Some(cache), Some(key)) = (self.cache, key) {
+            cache.note_job_key(key);
+        }
     }
 
     /// What this render makes has such a buffer in it.

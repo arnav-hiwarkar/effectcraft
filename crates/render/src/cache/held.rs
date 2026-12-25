@@ -31,6 +31,9 @@ impl Renderer<'_> {
     /// A key of the picture `comp` shows at `t`: two times with the same key render the same
     /// pixels with this renderer's project and options. `None`: not known (render the frame).
     pub fn held_key(&self, comp: ItemId, t: Tick) -> Option<u64> {
+        if self.partial.is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed)) {
+            return None;
+        }
         let ctx = self.ctx(comp, self.project.comp(comp)?, t);
         let mut h = KeyHasher(0xcbf2_9ce4_8422_2325);
         Walk::new(self).comp(&mut h, &ctx, self.comp_motion_blur(&ctx), 0)?;
@@ -165,11 +168,11 @@ impl<'r, 'a> Walk<'r, 'a> {
         if self.r.accel.is_some() {
             self.r.layer_is_static(ctx, layer).hash(h);
         }
-        // Another plug-in's effect may read the time without saying so.
-        let foreign =
-            layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled && matches!(&g.kind, GroupKind::Effect { effect } if !effect.starts_with("ec."))));
-        let paint = layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled && effectcraft_effects::paint::is_paint(g)));
-        if foreign || paint || time_dependent(layer, true) || per_character_expressions(layer) {
+        // A LUT file edited on disk changes the picture.
+        for g in layer.effects().iter().flat_map(|fx| fx.groups()).filter(|g| g.enabled) {
+            crate::reads::lut_files(ctx, layer, g).hash(h);
+        }
+        if may_read_time(layer) || time_dependent(layer, true) || per_character_expressions(layer) {
             layer.layer_time(ctx.time).0.hash(h);
             ctx.time.0.hash(h);
         }
@@ -221,6 +224,13 @@ impl<'r, 'a> Walk<'r, 'a> {
         }
         Some(())
     }
+}
+
+/// Has the layer an effect that may read the time without its values saying so: another plug-in's,
+/// or a paint stroke that clones from another time?
+pub(super) fn may_read_time(layer: &Layer) -> bool {
+    let foreign = |g: &PropGroup| matches!(&g.kind, GroupKind::Effect { effect } if !effect.starts_with("ec."));
+    layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled && (foreign(g) || effectcraft_effects::paint::is_paint(g))))
 }
 
 /// The layers `g`'s animated layer pickers choose at the context time.

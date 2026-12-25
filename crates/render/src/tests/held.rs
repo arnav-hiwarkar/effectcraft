@@ -192,7 +192,18 @@ fn frames_patched_from_the_frame_before_match_frames_drawn_whole() {
             comp.layers.push(pre);
         }
     };
-    let scenes = [("plain", &busy as Edit), ("blurred", &blur), ("shadow", &shadow), ("turned", &turned), ("jump", &jump), ("inside", &inside)];
+    // A precomp beside the frame, with motion under its adjustment layer.
+    let beside = |p: &mut Project, comp: &mut Comp, l: &mut Layer| {
+        let mut inner = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        busy(p, &mut inner, l);
+        inner.layers.push(l.clone());
+        let item = p.add_item("Beside", effectcraft_color::Label::Red, None, effectcraft_project::ItemKind::Comp(inner.into()));
+        let mut pre = build::layer(p, comp, "Beside", LayerSource::Comp { item }, (200, 100), None);
+        pre.props.prop_mut("transform/position").unwrap().value = Value::Vec3([400.0, 50.0, 0.0]);
+        comp.layers.push(pre);
+    };
+    let scenes =
+        [("beside", &beside as Edit), ("plain", &busy), ("blurred", &blur), ("shadow", &shadow), ("turned", &turned), ("jump", &jump), ("inside", &inside)];
     for (what, edit) in scenes {
         for (depth, linear) in [(BitDepth::Bpc8, false), (BitDepth::Bpc32, false), (BitDepth::Bpc32, true)] {
             let (mut p, cid) = scene(|p, c, l| edit(p, c, l));

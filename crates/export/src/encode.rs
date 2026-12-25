@@ -615,7 +615,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let gpu_yuv = yuv && channels == Channels::Rgb && !job.deferred();
     let held = crate::pipeline::Held::new();
     let batch_frames = async |ks: Vec<u64>| -> Vec<Arc<Pixels>> {
-        job.shared(comp, ks, &held, (channels, w, h), async |ks| {
+        job.shared(comp, ks, &held, (channels, w, h), render, async |ks| {
             if gpu_yuv { job.h264_frames(comp, ks, w, h, |p| Pixels::Yuv420(Yuv420::Packed(p)), render) } else { job.frames(comp, ks, render).await }
         })
         .await

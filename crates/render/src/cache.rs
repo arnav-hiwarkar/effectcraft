@@ -90,9 +90,17 @@ struct Inner {
     /// What the entries nobody asked for again hold, and may hold ([`LayerCache::limit_unused`]).
     unused: usize,
     unused_limit: Option<usize>,
+    /// Keys dropped for that limit (newest last, at most [`UNUSED_KEPT`]).
+    unused_dropped: std::collections::VecDeque<u64>,
+    /// Keys of one job's own pictures ([`LayerCache::forget_job`]).
+    job_keys: std::collections::HashSet<u64>,
     /// Miss count through which recent refills suggest a scan larger than RAM.
     scan_until: u64,
 }
+
+/// Keys of buffers dropped for [`LayerCache::limit_unused`] remembered: a loop of more buffers
+/// than this is drawn again each time round.
+const UNUSED_KEPT: usize = 1 << 14;
 
 /// Keys of evicted buffers remembered to tell a refill (#3271).
 const EVICTED_KEPT: usize = 256;
@@ -174,7 +182,11 @@ impl Inner {
     fn evict_unused(&mut self) {
         while self.unused_limit.is_some_and(|limit| self.unused > limit) {
             let Some(k) = self.order.values().copied().find(|k| self.map.get(k).is_some_and(|e| !e.reused)) else { break };
-            self.evict(k);
+            self.take(k);
+            if self.unused_dropped.len() >= UNUSED_KEPT {
+                self.unused_dropped.pop_front();
+            }
+            self.unused_dropped.push_back(k);
         }
     }
 
@@ -222,6 +234,8 @@ impl LayerCache {
                 refills: 0,
                 unused: 0,
                 unused_limit: None,
+                unused_dropped: Default::default(),
+                job_keys: Default::default(),
                 scan_until: 0,
             }),
             disk: Mutex::new(None),
@@ -242,6 +256,27 @@ impl LayerCache {
         if let Ok(mut g) = self.inner.lock() {
             g.unused_limit = Some(bytes);
             g.evict_unused();
+        }
+    }
+
+    /// Whether a buffer of `pixels` pixels is small enough to be kept.
+    pub(crate) fn keeps(&self, pixels: usize) -> bool {
+        pixels.saturating_mul(std::mem::size_of::<effectcraft_raster::Px>()) <= self.budget() / 4
+    }
+
+    pub(crate) fn note_job_key(&self, key: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.job_keys.insert(key);
+        }
+    }
+
+    /// Drop the pictures only the job that just ended could use (a Render Queue run keeps its
+    /// cache for the next output).
+    pub fn forget_job(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            for key in std::mem::take(&mut g.job_keys) {
+                g.take(key);
+            }
         }
     }
 
@@ -311,11 +346,14 @@ impl LayerCache {
             None => {
                 let mut g = self.inner.lock().ok()?;
                 g.misses += 1;
+                if let Some(at) = g.unused_dropped.iter().position(|k| *k == key) {
+                    g.unused_dropped.remove(at);
+                    g.unused_limit = g.unused_limit.map(|limit| limit.saturating_mul(2));
+                }
                 // (made again shortly after it was let go of: a refill)
                 if let Some(at) = g.evicted.iter().position(|k| *k == key) {
                     g.evicted.remove(at);
                     g.refills += 1;
-                    g.unused_limit = g.unused_limit.map(|limit| limit.saturating_mul(2));
                     // Revert to normal LRU after one cacheful of unrelated misses.
                     g.scan_until = g.misses.saturating_add(g.map.len().min(EVICTED_KEPT) as u64);
                 }
@@ -1290,6 +1328,18 @@ mod shared_insert_tests {
         let hits = cache.stats().hits;
         (1..=30).for_each(|frame| drop(draw(frame)));
         assert_eq!(cache.stats().hits, hits + 30);
+        // Also a loop longer than the keys kept to tell a refill.
+        let cache = LayerCache::new(1000 * bytes);
+        cache.limit_unused(4 * bytes);
+        let lap = || {
+            (0..400)
+                .filter(|key| cache.get(*key).is_none())
+                .for_each(|key| drop(cache.insert(key, Arc::new(Buf { img: Image::new(4, 4), offset: [0.0; 2], scale: 1.0 }), Default::default())))
+        };
+        (0..3).for_each(|_| lap());
+        let misses = cache.stats().misses;
+        lap();
+        assert_eq!(cache.stats().misses, misses);
     }
 
     #[test]
