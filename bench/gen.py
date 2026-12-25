@@ -32,4 +32,16 @@ def moving(w,h,n=12,d=2.0):
         if i%3==1: c+=[fx('ec.perspective.dropshadow'),st('effects/#1/softness',20*s)]
     c+=[('layer.newAdjustment',dict(name='Grade')),fx('ec.color.curves'),st('effects/#1/rgb','0,0.03 0.5,0.52 1,0.97')]
     return c
-for n,c in dict(title=title(1920,1080),title4k=title(3840,2160),moving=moving(1920,1080),moving4k=moving(3840,2160,12,0.6),titlemb=title(1920,1080,True)).items(): build(n,c)
+def cards(w,h,n=14,d=3.0):
+    # A usual layout: a still background, panels, captions and shadows, with two moving layers on top.
+    s=w/1920; c=[comp('Main',w,h,d),('layer.newSolid',dict(name='BG',color='#203048'))]
+    for i in range(n):
+        x=(200+(i%5)*380)*s; y=(180+(i//5)*340)*s
+        c+=[('layer.newShape',dict(kind='rect',size=[330*s,280*s],fill='#f0ead8' if i%2 else '#c8d8e8')),st('transform/position',[x,y,0])]
+        if i%2: c+=[fx('ec.perspective.dropshadow'),st('effects/#1/softness',24*s)]
+        c+=[('layer.newText',dict(text=f'Caption {i}',size=int(48*s),fill='#202020')),st('transform/position',[x,y,0])]
+    for i in range(2):
+        c+=[('layer.newShape',dict(kind='star',size=[240*s,240*s],fill='#ff6644')),key('transform/position',0,[200*s,(300+400*i)*s,0]),key('transform/position',d,[1700*s,(300+400*i)*s,0]),key('transform/rotation',0,0),key('transform/rotation',d,180)]
+    return c
+P=dict(cards=cards(1920,1080),cards4k=cards(3840,2160,14,1.0),title=title(1920,1080),title4k=title(3840,2160),moving=moving(1920,1080),moving4k=moving(3840,2160,12,0.6),titlemb=title(1920,1080,True))
+for n in sys.argv[2:] or P: build(n,P[n])

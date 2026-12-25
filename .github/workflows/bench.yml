@@ -10,7 +10,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: base, ref: 8d3091a }
+          - { name: base, ref: 10wh/base }
+          - { name: backdrop, ref: 10wh/backdrop }
           - { name: held, ref: 10wh/held-frames }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -41,7 +42,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-        with: { ref: 10wh/held-frames, fetch-depth: 0 }
+        with: { ref: 10wh/backdrop, fetch-depth: 0 }
       - run: |
           sudo apt-get update -q
           sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
@@ -61,9 +62,11 @@ jobs:
         env: { CARGO_PROFILE_DEV_DEBUG: '0' }
   bench:
     needs: build
-    if: always()
+    strategy:
+      fail-fast: false
+      matrix: { part: [profile, held, backdrop, alloc, formats] }
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -75,12 +78,12 @@ jobs:
           sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           chmod +x b/cli-*
           nproc; free -m; lscpu | grep -i 'model name'
-      - run: bash bench/all.sh 2>&1 | tee results.txt
+      - run: bash bench/all.sh ${{ matrix.part }} 2>&1 | tee results.txt
         env: { BENCH: '${{ github.workspace }}/b' }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: results
+          name: results-${{ matrix.part }}
           path: |
             results.txt
             b/perf-*.txt
