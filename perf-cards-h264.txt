@@ -1,0 +1,30 @@
+    32.25%  render-queue     cli-base           [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, rayon::iter::map::MapConsumer<rayon::iter::reduce::ReduceConsumer<effectcraft_raster::warp::union, effectcraft_raster::warp::affine_rows<effectcraft_raster::warp::composite_warp_impl::{closure#2}>::{closure#3}>, effectcraft_raster::warp::affine_rows<effectcraft_raster::warp::composite_warp_impl::{closure#2}>::{closure#2}>>
+    12.28%  render-queue     cli-base           [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer<rayon::slice::chunks::ChunksMutProducer<u8>, rayon::slice::chunks::ChunksProducer<[f32; 4]>>>, rayon::iter::for_each::ForEachConsumer<<effectcraft_raster::Image>::map_rgba8<<effectcraft_raster::Image>::to_rgba8_over::{closure#0}>::{closure#0}>>
+     5.40%  render-queue     cli-base           [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer<rayon::slice::chunks::ChunksMutProducer<u8>, rayon::iter::zip::ZipProducer<rayon::slice::chunks::ChunksMutProducer<u8>, rayon::slice::chunks::ChunksMutProducer<u8>>>>, rayon::iter::for_each::ForEachConsumer<effectcraft_raster::yuv::rgba_to_yuv420::{closure#1}>>
+     4.63%  render-queue     cli-base           [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma4
+     4.59%  render-queue     cli-base           [.] craft_video::h264::encode::dsp::satd::<u8>
+     4.21%  render-queue     cli-base           [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma8
+     3.14%  render-queue     libc.so.6          [.] 0x00000000001a1efa
+     2.88%  render-queue     cli-base           [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_chroma
+     2.22%  render-queue     cli-base           [.] craft_video::h264::encode::transform::fdct8
+     2.12%  render-queue     cli-base           [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::pred_block
+     1.82%  render-queue     cli-base           [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::encode_mb
+     1.70%  render-queue     cli-base           [.] craft_video::h264::encode::lookahead::complexity::{closure#0}::{closure#0}
+     1.62%  render-queue     cli-base           [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer<rayon::iter::zip::ZipProducer<rayon::slice::chunks::ChunksMutProducer<u8>, rayon::slice::chunks::ChunksMutProducer<u8>>, rayon::slice::chunks::ChunksMutProducer<u8>>>, rayon::iter::map_with::MapInitConsumer<rayon::iter::noop::NoopConsumer, <craft_video::h264::encode::picture::HpelScratch<u8> as core::default::Default>::default, craft_video::h264::encode::picture::build_hpel<u8>::{closure#3}>>
+     1.31%  render-queue     cli-base           [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>, rayon::iter::for_each::ForEachConsumer<effectcraft_render::color::quantize_rect::{closure#0}>>
+     1.28%  render-queue     cli-base           [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_inter::{closure#0}
+     1.22%  render-queue     cli-base           [.] <craft_video::h264::encode::picture::RefPic<u8>>::mc_luma
+     1.20%  render-queue     cli-base           [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<f32>>, rayon::iter::for_each::ForEachConsumer<craft_video::h264::encode::lookahead::aq_offsets<u8>::{closure#1}>>
+     1.04%  render-queue     cli-base           [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<u8>>, rayon::iter::for_each::ForEachConsumer<<craft_video::h264::encode::lookahead::LowRes>::new<u8>::{closure#1}>>
+     0.98%  render-queue     [kernel.kallsyms]  [k] smp_call_function_many_cond
+     0.93%  render-queue     cli-base           [.] floor
+     0.80%  render-queue     cli-base           [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, rayon::iter::for_each::ForEachConsumer<effectcraft_raster::blur::box_v_into::{closure#1}>>
+     0.73%  render-queue     cli-base           [.] <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+     0.66%  render-queue     cli-base           [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search::{closure#0}
+     0.59%  render-queue     [kernel.kallsyms]  [k] do_user_addr_fault
+     0.59%  render-queue     cli-base           [.] craft_video::h264::encode::deblock::bs_inter
+     0.56%  render-queue     cli-base           [.] <effectcraft_raster::Image>::sample_bilinear
+     0.49%  render-queue     [kernel.kallsyms]  [k] native_write_msr
+     0.41%  render-queue     cli-base           [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search_part
+
+
