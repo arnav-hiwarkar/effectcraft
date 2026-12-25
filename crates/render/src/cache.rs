@@ -30,8 +30,11 @@ use crate::disk_cache::{EntryFiles, SharedVirtualFileId, VirtualFileId, layer_di
 use crate::eval::EvalCtx;
 use crate::reads::ReadFiles;
 
+mod backdrop;
 mod dependencies;
 mod held;
+
+pub use backdrop::Backdrop;
 
 /// Thread-safe, memory-budgeted cache of processed layer buffers, optionally backed by the
 /// persistent [`DiskCache`](crate::disk_cache::DiskCache): a memory miss reads the disk, and

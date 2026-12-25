@@ -86,6 +86,9 @@ pub struct Renderer<'a> {
     pub opts: RenderOpts,
     /// Processed-layer cache shared across frames (see [`cache`]). `None` renders everything.
     pub cache: Option<&'a LayerCache>,
+    /// Where the comp's still bottom layers are kept between the frames of one unchanged project
+    /// (CPU compositor). `None` draws every layer of every frame.
+    pub backdrop: Option<&'a cache::Backdrop>,
     /// Where the source files this render reads are noted (see [`reads`]): the frame's own,
     /// from the footage source and from the buffers the layer cache serves. `None` records
     /// nothing for the frame (buffers kept in the layer cache still record theirs).

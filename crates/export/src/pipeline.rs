@@ -266,6 +266,8 @@ impl<T> Held<T> {
 /// job's layer cache and per-frame timing for the render log.
 pub(crate) struct Cx<'a> {
     pub vector_failure: std::sync::OnceLock<String>,
+    /// The job's still bottom layers ([`Renderer::backdrop`]).
+    backdrop: effectcraft_render::cache::Backdrop,
     pub job: &'a Job<'a>,
     pub project: Project,
     object_matte_warning: std::sync::Once,
@@ -422,6 +424,7 @@ impl<'a> Cx<'a> {
         }
         let cx = Cx {
             vector_failure: Default::default(),
+            backdrop: Default::default(),
             job,
             project,
             object_matte_warning: std::sync::Once::new(),
@@ -605,6 +608,8 @@ impl<'a> Cx<'a> {
         r.expr = self.job.expr;
         r.accel = self.job.accel;
         r.cache = Some(self.caches.of(on));
+        // (a read that fails unnoticed would stay in the kept layers)
+        r.backdrop = self.job.options.strict_footage.then_some(&self.backdrop);
         r.object_matte_warning = self.job.options.object_matte_warning.or(Some(&self.object_matte_warning));
         r
     }

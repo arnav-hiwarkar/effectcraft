@@ -101,3 +101,35 @@ fn effects_that_read_the_clock_do_not_hold() {
         assert_ne!(at(10), at(11), "{id}");
     }
 }
+
+/// Frames that start from the kept still layers are the ones drawn layer by layer.
+#[test]
+fn frames_over_a_kept_backdrop_match_frames_drawn_whole() {
+    use effectcraft_color::BlendMode;
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
+        let (mut p, cid) = scene(|p, comp, l| {
+            // Above a still background: a layer that follows the moving one, two that stand
+            // still (one matted by the mover), and one that comes in late.
+            let mut child = solid(p, comp, [0.9, 0.5, 0.1], 20, 20);
+            child.parent = Some(l.id);
+            let mut screen = solid(p, comp, [0.3, 0.3, 0.7], 90, 60);
+            screen.blend_mode = BlendMode::Screen;
+            let mut matted = solid(p, comp, [0.1, 0.9, 0.2], 200, 30);
+            matted.track_matte = Some(TrackMatte { layer: l.id, kind: MatteKind::Alpha });
+            let mut late = solid(p, comp, [0.6, 0.1, 0.5], 60, 100);
+            late.in_point = FrameRate::FPS_30.tick_of(12);
+            let still = solid(p, comp, [0.4, 0.4, 0.4], 200, 100);
+            comp.layers.extend([child, matted, late, screen, still]);
+        });
+        p.settings.bit_depth = depth;
+        let backdrop = crate::cache::Backdrop::default();
+        let plain = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let mut kept = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        kept.backdrop = Some(&backdrop);
+        for k in (0..FRAMES).chain([3, 14, 2]) {
+            let t = FrameRate::FPS_30.tick_of(k);
+            assert!(plain.comp_frame(cid, t) == kept.comp_frame(cid, t), "{depth:?}: frame {k}");
+        }
+    }
+}

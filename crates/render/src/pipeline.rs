@@ -267,6 +267,7 @@ impl<'a> Renderer<'a> {
             expr: None,
             opts,
             cache: None,
+            backdrop: None,
             reads: None,
             object_matte_warning: None,
             vector_failure: None,
@@ -945,7 +946,15 @@ impl<'a> Renderer<'a> {
         // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first).
         let visible = self.visible_layers(ctx);
         let mut i = 0;
+        let mut still = if blank { self.still_layers(ctx, &visible, canvas) } else { None };
+        if let Some(s) = still.take_if(|s| self.start_from(s, canvas)) {
+            i = s.layers;
+            blank = false;
+        }
         while i < visible.len() {
+            if let Some(s) = still.take_if(|s| s.layers == i) {
+                self.keep_still(&s, canvas);
+            }
             if visible[i].is_3d() {
                 let mut j = i;
                 while j < visible.len() && visible[j].is_3d() {
