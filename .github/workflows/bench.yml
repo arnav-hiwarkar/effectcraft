@@ -13,13 +13,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: base, ref: 10wh/base }
-          - { name: nested, ref: 10wh/nested }
+          - { name: base, flags: '' }
+          - { name: v3, flags: '-C target-cpu=x86-64-v3' }
+          - { name: pgo, flags: '', pgo: 1 }
+          - { name: v3pgo, flags: '-C target-cpu=x86-64-v3', pgo: 1 }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-        with: { ref: '${{ matrix.ref }}', fetch-depth: 0 }
+        with: { ref: 10wh/base, fetch-depth: 0 }
       - run: |
           sudo apt-get update -q
           sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
@@ -33,45 +35,35 @@ jobs:
           restore-keys: |
             bench-${{ matrix.name }}-
             bench-
-      - run: cargo build --release -p effectcraft-cli
+      - run: |
+          export RUSTFLAGS="$FLAGS"
+          if [ -n "$PGO" ]; then
+            rustup component add llvm-tools
+            git fetch -q origin 10wh/bench-cpu && git archive FETCH_HEAD bench | tar x -C /tmp
+            mkdir -p /tmp/w/proj /tmp/prof
+            RUSTFLAGS="$FLAGS -Cprofile-generate=/tmp/prof" cargo build --release -p effectcraft-cli --target-dir target-gen
+            C=target-gen/release/effectcraft-cli
+            BENCH=/tmp/w python3 /tmp/bench/gen.py $C title moving cards
+            for p in title moving cards; do for f in h264 prores; do
+              e=mp4; [ $f = prores ] && e=mov
+              $C render --project /tmp/w/proj/$p.ecproj --comp Main --out /tmp/w/$p.$e --format $f | tail -1
+            done; done
+            rm -rf target-gen
+            $(find $(rustc --print sysroot) -name llvm-profdata | head -1) merge -o /tmp/all.profdata /tmp/prof
+            export RUSTFLAGS="$FLAGS -Cprofile-use=/tmp/all.profdata"
+          fi
+          cargo build --release -p effectcraft-cli
+        env: { FLAGS: '${{ matrix.flags }}', PGO: '${{ matrix.pgo }}' }
       - run: cp target/release/effectcraft-cli cli-${{ matrix.name }}
       - uses: actions/upload-artifact@v4
         with:
           name: cli-${{ matrix.name }}
           path: cli-${{ matrix.name }}
-  test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-        with: { ref: 10wh/nested, fetch-depth: 0 }
-      - run: |
-          sudo apt-get update -q
-          sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: benchtest-${{ github.sha }}
-          restore-keys: benchtest-
-      - run: cargo fmt --all --check 2>&1 | tee -a test.txt
-      - run: cargo clippy -p effectcraft-raster -p effectcraft-render -p effectcraft-export -p effectcraft-effects --all-targets -- -D warnings 2>&1 | tee -a test.txt
-        if: always()
-      - run: cargo test --no-fail-fast -p effectcraft-raster -p effectcraft-render -p effectcraft-export -p effectcraft-effects 2>&1 | tee -a test.txt
-        if: always()
-        env: { CARGO_PROFILE_DEV_DEBUG: '0' }
-      - run: |
-          git fetch -q origin 10wh/bench && git show FETCH_HEAD:bench/publish.sh > publish.sh
-          bash publish.sh test-nested test.txt
-        if: always()
-        env: { GH_TOKEN: '${{ github.token }}' }
   bench:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [nested-a, nested-b, nested-c] }
+      matrix: { part: [cpu-a, cpu-b, cpu-c] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
