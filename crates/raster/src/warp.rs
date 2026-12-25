@@ -1050,12 +1050,13 @@ mod tests {
             (&mixed, shift(11.0, 9.0), WarpOpts { mode: BlendMode::Screen, ..Default::default() }),
             (&edges, shift(5.0, 60.0), WarpOpts { sampling: Sampling::Bicubic, ..Default::default() }),
         ];
+        let same = Bytes::new(&mixed).unwrap().same;
+        assert!(same.contains(&true) && same.contains(&false), "both kinds of blocks are drawn");
         let mut want = Image::new(160, 110);
         let mut later = Vec::new();
         for (src, m, opts) in &warps {
             composite_warp_changed(&mut want, src, m, opts, Some(255.0));
             let bytes = Bytes::new(src).map(Arc::new);
-            assert_eq!(bytes.is_some(), !std::ptr::eq(*src, &raw const edges));
             let Planned::Later(warp) = Warp::plan((160, 110), Borrowed(src), bytes, m, opts, Some(255.0)) else { panic!("it can wait") };
             later.push(*warp);
         }

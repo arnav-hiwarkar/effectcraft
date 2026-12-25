@@ -99,7 +99,7 @@ impl Canvas {
     pub fn pack(mut self, to: Pack) -> Vec<u8> {
         let packed = self.waiting.iter().all(Warp::draws_bytes);
         if packed {
-            self.to_bytes();
+            self.use_bytes();
             self.draw_waiting(Some(to));
         }
         match self.px.take() {
@@ -110,7 +110,7 @@ impl Canvas {
 
     /// Keep the image in bytes if they hold all of it, for the layers that wait: those are then drawn
     /// faster.
-    fn to_bytes(&mut self) {
+    fn use_bytes(&mut self) {
         if !self.waiting.is_empty()
             && let Some(px) = self.img.as_ref().and_then(exact_bytes)
         {
