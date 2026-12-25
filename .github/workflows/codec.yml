@@ -1,11 +1,11 @@
-name: HEVC lab
+name: Codec lab
 on:
   push:
-    branches: ['10wh/hevc-lab']
+    branches: ['10wh/hevc-lab', '10wh/av1-lab']
 permissions:
   contents: write
   actions: read
-concurrency: { group: hevc-lab, cancel-in-progress: true }
+concurrency: { group: 'lab-${{ github.ref }}', cancel-in-progress: true }
 defaults:
   run: { shell: 'bash -eo pipefail {0}' }
 jobs:
@@ -14,15 +14,20 @@ jobs:
     timeout-minutes: 40
     strategy:
       fail-fast: false
-      matrix: { do: ["fmt -p craft-video -- --check", "clippy -p craft-video --features hevc-encode,hevc-decode,threads --all-targets -- -D warnings", "test --release -p craft-video --features hevc-encode,hevc-decode,threads hevc"] }
-    env: { REV: a754ce614e68eaa6f767c8ede383085666f89264 }
+      matrix: { do: ["fmt -p craft-video -- --check", "clippy -p craft-video --features CODEC-encode,CODEC-decode,threads --all-targets -- -D warnings", "test --release -p craft-video --features CODEC-encode,CODEC-decode,threads CODEC"] }
+    env: { GH_TOKEN: '${{ github.token }}', DO_: '${{ matrix.do }}', REV: a754ce614e68eaa6f767c8ede383085666f89264 }
     steps:
       - uses: actions/checkout@v4
+      - run: |
+          echo CODEC=$(cat bench/codec) >> $GITHUB_ENV
       - run: sudo apt-get update -q && sudo apt-get install -qy ffmpeg
       - run: |
+          DO=${DO_//CODEC/$CODEC}; echo "DO=$DO" >> $GITHUB_ENV
           mkdir lib && cd lib && git init -q && git remote add origin https://github.com/storytold/craft-libs
-          git fetch -q --depth 1 origin $REV && git checkout -q FETCH_HEAD && git apply ../patches/craft-libs-hevc.patch
-          cargo ${{ matrix.do }}
+          git fetch -q --depth 1 origin $REV && git checkout -q FETCH_HEAD && git apply ../patches/craft-libs-$CODEC.patch
+          cargo $DO 2>&1 | tee ../results.txt
+      - run: bash bench/publish.sh check-$CODEC-$(echo $DO | cut -d' ' -f1) results.txt
+        if: always()
   lab:
     strategy:
       fail-fast: false
@@ -32,6 +37,8 @@ jobs:
     env: { GH_TOKEN: '${{ github.token }}', REV: a754ce614e68eaa6f767c8ede383085666f89264 }
     steps:
       - uses: actions/checkout@v4
+      - run: |
+          echo CODEC=$(cat bench/codec) >> $GITHUB_ENV
       - name: Tools
         run: |
           sudo apt-get update -q
@@ -42,11 +49,11 @@ jobs:
         run: |
           mkdir -p b lib && cd lib && git init -q && git remote add origin https://github.com/storytold/craft-libs
           git fetch -q --depth 1 origin $REV && git checkout -q FETCH_HEAD
-          B="cargo build --release -p craft-video --features hevc-encode,threads --example hevc_hevcenc_bench"
-          git apply --include=crates/video/Cargo.toml --include='crates/video/examples/*' ../patches/craft-libs-hevc.patch
-          CARGO_PROFILE_RELEASE_DEBUG=0 $B && cp target/release/examples/hevc_hevcenc_bench ../b/enc-base
-          git apply --exclude=crates/video/Cargo.toml --exclude='crates/video/examples/*' ../patches/craft-libs-hevc.patch
-          CARGO_PROFILE_RELEASE_DEBUG=1 $B && cp target/release/examples/hevc_hevcenc_bench ../b/enc-new
+          B="cargo build --release -p craft-video --features $CODEC-encode,threads --example ${CODEC}_${CODEC}enc_bench"
+          git apply --include=crates/video/Cargo.toml --include='crates/video/examples/*' ../patches/craft-libs-$CODEC.patch
+          CARGO_PROFILE_RELEASE_DEBUG=0 $B && cp target/release/examples/${CODEC}_${CODEC}enc_bench ../b/enc-base
+          git apply --exclude=crates/video/Cargo.toml --exclude='crates/video/examples/*' ../patches/craft-libs-$CODEC.patch
+          CARGO_PROFILE_RELEASE_DEBUG=1 $B && cp target/release/examples/${CODEC}_${CODEC}enc_bench ../b/enc-new
       - name: Frames
         run: |
           gh run download 51848217385 -R $GITHUB_REPOSITORY -n cli-nested -D b && chmod +x b/*
@@ -60,6 +67,6 @@ jobs:
           ffmpeg -v error -pattern_type glob -i 'f/*.png' -vf scale=out_color_matrix=bt709 -pix_fmt yuv420p -f rawvideo in.yuv
           rm -rf f; ls -l in.yuv
       - name: Bench
-        run: bash bench/hevc.sh ${{ matrix.scene }} 2>&1 | tee results.txt
-      - run: bash bench/publish.sh hevc-${{ matrix.scene }} results.txt
+        run: bash bench/codec.sh ${{ matrix.scene }} 2>&1 | tee results.txt
+      - run: bash bench/publish.sh $CODEC-${{ matrix.scene }} results.txt
         if: always()

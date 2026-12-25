@@ -7,9 +7,11 @@ one() {
   for r in 1 2; do for e in base new; do echo "$e $1 [$2] $(b/enc-$e in.yuv 1920 1080 ${3:-45} $e.$4 $2)"; done; done
   cmp base.$4 new.$4 && echo "$1 [$2] SAME" || echo "$1 [$2] DIFFERENT"
 }
-one $1 "20000 8" 45 a & one $1 "6000 8" 45 b & one $1 "20000 10" 45 c & wait
-one $1 "qp22 8" 30 a & one $1 "qp32 8" 30 b & one $1 "qp4 10 7" 12 c & wait
-one $1 "qp51 8" 20 a & one $1 "qp0 8" 6 b & wait
+Q=qp; [ $(cat bench/codec) = av1 ] && Q=q
+q() { [ $Q = q ] && echo q$2 || echo qp$1; }
+one $1 "20000 8" 30 a & one $1 "6000 8" 30 b & one $1 "20000 10" 30 c & wait
+one $1 "$(q 22 70) 8" 30 a & one $1 "$(q 32 130) 8" 30 b & one $1 "$(q 4 15) 10 7" 9 c & wait
+one $1 "$(q 51 255) 8" 20 a & one $1 "$(q 0 1) 8" 6 b & wait
 for e in base new; do
   $P record -q -F 999 -e cpu-clock -o p.data b/enc-$e in.yuv 1920 1080 45 x.265 20000 8 >/dev/null 2>&1
   echo "== profile $e"; $P report -i p.data --no-children --percent-limit 0.7 --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | cut -c1-200 | head -34
