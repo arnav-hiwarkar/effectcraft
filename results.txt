@@ -1,0 +1,385 @@
+    Updating git repository `https://github.com/storytold/egui.git`
+    Updating git repository `https://github.com/storytold/winit.git`
+    Updating crates.io index
+    Updating git repository `https://github.com/storytold/harfbuzz.git`
+    Updating git repository `https://github.com/storytold/craft-ai-integrations`
+    Updating git repository `https://github.com/storytold/vectorcraft.git`
+    Updating git repository `https://github.com/storytold/acadrust.git`
+    Updating git repository `https://github.com/storytold/indd-utils`
+    Updating git repository `https://github.com/storytold/winprint.rs`
+    Updating git repository `https://github.com/storytold/craft-libs`
+ Downloading crates ...
+  Downloaded aligned v0.4.3
+  Downloaded maybe-rayon v0.1.1
+  Downloaded no_std_io2 v0.9.4
+  Downloaded av1-grain v0.2.5
+  Downloaded getrandom v0.4.3
+  Downloaded bitflags v2.13.2
+  Downloaded toml v1.1.8+spec-1.1.0
+  Downloaded equator v0.4.2
+  Downloaded noop_proc_macro v0.3.0
+  Downloaded profiling v1.0.18
+  Downloaded arg_enum_proc_macro v0.3.4
+  Downloaded num-rational v0.4.2
+  Downloaded cfg-if v1.0.5
+  Downloaded errno v0.3.14
+  Downloaded simd_helpers v0.1.0
+  Downloaded either v1.19.0
+  Downloaded toml_writer v1.1.3+spec-1.1.0
+  Downloaded num-integer v0.1.47
+  Downloaded autocfg v1.5.1
+  Downloaded anyhow v1.0.104
+  Downloaded equivalent v1.0.2
+  Downloaded aligned-vec v0.6.4
+  Downloaded thiserror v2.0.21
+  Downloaded log v0.4.34
+  Downloaded as-slice v0.2.1
+  Downloaded bitstream-io v4.10.0
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded new_debug_unreachable v1.0.6
+  Downloaded profiling-procmacros v1.0.18
+  Downloaded stable_deref_trait v1.2.1
+  Downloaded toml_datetime v1.1.2+spec-1.1.0
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded serde_spanned v1.1.2
+  Downloaded equator-macro v0.4.2
+  Downloaded y4m v0.8.0
+  Downloaded memchr v2.8.3
+  Downloaded num-derive v0.4.2
+  Downloaded pastey v0.1.1
+  Downloaded tempfile v3.27.0
+  Downloaded fastrand v2.5.0
+  Downloaded once_cell v1.21.4
+  Downloaded thiserror-impl v2.0.21
+  Downloaded quote v1.0.47
+  Downloaded v_frame v0.3.9
+  Downloaded arrayvec v0.7.8
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded paste v1.0.15
+  Downloaded serde_core v1.0.229
+  Downloaded toml_parser v1.1.5+spec-1.1.0
+  Downloaded unicode-ident v1.0.26
+  Downloaded built v0.8.1
+  Downloaded num-traits v0.2.19
+  Downloaded proc-macro2 v1.0.107
+  Downloaded itertools v0.14.0
+  Downloaded num-bigint v0.4.8
+  Downloaded rayon-core v1.13.0
+  Downloaded av-scenechange v0.14.1
+  Downloaded indexmap v2.14.2
+  Downloaded hashbrown v0.17.1
+  Downloaded nom v8.0.0
+  Downloaded rayon v1.12.0
+  Downloaded winnow v1.0.4
+  Downloaded syn v2.0.119
+  Downloaded syn v3.0.6
+  Downloaded rustix v1.1.6
+  Downloaded libc v0.2.190
+  Downloaded rav1e v0.8.1
+  Downloaded linux-raw-sys v0.12.1
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.26
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.229
+   Compiling crossbeam-utils v0.8.23
+   Compiling libc v0.2.190
+   Compiling crossbeam-epoch v0.9.21
+   Compiling crossbeam-deque v0.8.8
+   Compiling getrandom v0.4.3
+   Compiling rustix v1.1.6
+   Compiling syn v3.0.6
+   Compiling bitflags v2.13.2
+   Compiling linux-raw-sys v0.12.1
+   Compiling rayon-core v1.13.0
+   Compiling winnow v1.0.4
+   Compiling cfg-if v1.0.5
+   Compiling thiserror v2.0.21
+   Compiling toml_parser v1.1.5+spec-1.1.0
+   Compiling toml_datetime v1.1.2+spec-1.1.0
+   Compiling thiserror-impl v2.0.21
+   Compiling serde_spanned v1.1.2
+   Compiling fastrand v2.5.0
+   Compiling once_cell v1.21.4
+   Compiling toml v1.1.8+spec-1.1.0
+   Compiling either v1.19.0
+   Compiling rayon v1.12.0
+   Compiling tempfile v3.27.0
+   Compiling craft-testkit v0.1.0 (/home/runner/work/effectcraft/effectcraft/lib/crates/testkit)
+   Compiling craft-media v0.1.0 (/home/runner/work/effectcraft/effectcraft/lib/crates/media)
+   Compiling craft-media-testkit v0.1.0 (/home/runner/work/effectcraft/effectcraft/lib/crates/media-testkit)
+   Compiling craft-video v0.1.0 (/home/runner/work/effectcraft/effectcraft/lib/crates/video)
+    Finished `release` profile [optimized] target(s) in 1m 18s
+     Running unittests src/lib.rs (target/release/build/craft-video/9a6c513b9db5f5fb/out/craft_video-9a6c513b9db5f5fb)
+
+running 58 tests
+test av1::decode::bits::tests::hostile_lengths_leb128_preserves_terminated_values ... ok
+test av1::decode::decoder::budget_tests::the_axis_maximum_is_over_budget_and_4k_is_not ... ok
+test av1::decode::decoder::shown_limit_tests::a_chunk_may_show_a_bounded_number_of_bytes ... ok
+test av1::decode::decoder::budget_tests::tile_metadata_copies_are_budgeted ... ok
+test av1::decode::decoder::shown_limit_tests::a_chunk_may_show_a_bounded_number_of_pictures ... ok
+test av1::decode::decoder::budget_tests::exact_budget_boundary_and_reference_count ... ok
+test av1::decode::bits::tests::hostile_lengths_leb128_requires_termination ... ok
+test av1::decode::decoder::shown_limit_tests::a_shown_budget_can_lower_the_limit_but_not_raise_it ... ok
+test av1::decode::decoder::tests::a_failed_frame_keeps_its_published_parse_results ... ok
+test av1::decode::decoder::shown_limit_tests::push_shown_refuses_a_chunk_past_either_limit_and_drops_what_it_showed ... ok
+test av1::decode::decoder::tests::a_panicking_frame_job_is_an_error_not_a_hang ... ok
+test av1::decode::decoder::tests::frames_beyond_the_limits_are_refused ... ok
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [version]:	SVT-AV1 Encoder Lib v1.7.0
+Svt[info]: SVT [build]  :	GCC 13.2.0	 64 bit
+Svt[info]: -------------------------------------------
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [version]:	SVT-AV1 Encoder Lib v1.7.0
+Svt[info]: SVT [build]  :	GCC 13.2.0	 64 bit
+Svt[info]: -------------------------------------------
+Svt[info]: Number of logical cores available: 4
+Svt[info]: Number of PPCS 74
+Svt[info]: [asm level on system : up to avx512]
+Svt[info]: [asm level selected : up to avx2]
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [config]: main profile	tier (auto)	level (auto)
+Svt[info]: SVT [config]: width / height / fps numerator / fps denominator 		: 352 / 288 / 25 / 1
+Svt[info]: SVT [config]: bit-depth / color format 					: 8 / YUV420
+Svt[info]: SVT [config]: preset / tune / pred struct 					: 8 / PSNR / random access
+Svt[info]: SVT [config]: gop size / mini-gop size / key-frame type 			: 161 / 32 / key frame
+Svt[info]: SVT [config]: BRC mode / rate factor 					: CRF / 35 
+Svt[info]: -------------------------------------------
+Svt[info]: Number of logical cores available: 4
+Svt[info]: Number of PPCS 74
+Svt[info]: [asm level on system : up to avx512]
+Svt[info]: [asm level selected : up to avx2]
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [config]: main profile	tier (auto)	level (auto)
+Svt[info]: SVT [config]: width / height / fps numerator / fps denominator 		: 352 / 288 / 25 / 1
+Svt[info]: SVT [config]: bit-depth / color format 					: 8 / YUV420
+Svt[info]: SVT [config]: preset / tune / pred struct 					: 8 / PSNR / random access
+Svt[info]: SVT [config]: gop size / mini-gop size / key-frame type 			: 161 / 32 / key frame
+Svt[info]: SVT [config]: BRC mode / rate factor 					: CRF / 35 
+Svt[info]: -------------------------------------------
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [version]:	SVT-AV1 Encoder Lib v1.7.0
+Svt[info]: SVT [build]  :	GCC 13.2.0	 64 bit
+Svt[info]: -------------------------------------------
+Svt[info]: Number of logical cores available: 4
+Svt[info]: Number of PPCS 74
+Svt[info]: [asm level on system : up to avx512]
+Svt[info]: [asm level selected : up to avx2]
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [config]: main profile	tier (auto)	level (auto)
+Svt[info]: SVT [config]: width / height / fps numerator / fps denominator 		: 352 / 288 / 25 / 1
+Svt[info]: SVT [config]: bit-depth / color format 					: 8 / YUV420
+Svt[info]: SVT [config]: preset / tune / pred struct 					: 8 / PSNR / random access
+Svt[info]: SVT [config]: gop size / mini-gop size / key-frame type 			: 161 / 32 / key frame
+Svt[info]: SVT [config]: BRC mode / rate factor 					: CRF / 35 
+Svt[info]: -------------------------------------------
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [version]:	SVT-AV1 Encoder Lib v1.7.0
+Svt[info]: SVT [build]  :	GCC 13.2.0	 64 bit
+Svt[info]: -------------------------------------------
+Svt[info]: Number of logical cores available: 4
+Svt[info]: Number of PPCS 74
+Svt[info]: [asm level on system : up to avx512]
+Svt[info]: [asm level selected : up to avx2]
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [config]: main profile	tier (auto)	level (auto)
+Svt[info]: SVT [config]: width / height / fps numerator / fps denominator 		: 352 / 288 / 25 / 1
+Svt[info]: SVT [config]: bit-depth / color format 					: 8 / YUV420
+Svt[info]: SVT [config]: preset / tune / pred struct 					: 8 / PSNR / random access
+Svt[info]: SVT [config]: gop size / mini-gop size / key-frame type 			: 161 / 32 / key frame
+Svt[info]: SVT [config]: BRC mode / rate factor 					: CRF / 35 
+Svt[info]: -------------------------------------------
+test av1::decode::decoder::tests::dropping_a_busy_decoder_does_not_hang ... ok
+test av1::decode::decoder::tests::frames_up_to_the_level_6_3_limits_are_allowed ... ok
+test av1::decode::decoder::tests::hostile_lengths_obu_mutations_and_truncations ... ok
+test av1::decode::decoder::tests::hostile_lengths_obu_size_does_not_truncate ... ok
+test av1::decode::decoder::tests::hostile_lengths_obu_size_requires_termination ... ok
+test av1::decode::decoder::tests::hostile_lengths_tile_mutations_and_truncations ... ok
+test av1::decode::decoder::tests::hostile_lengths_tile_size_does_not_wrap ... ok
+test av1::decode::decoder::tests::a_reference_panicking_after_publishing_rows_fails_without_a_hang ... ok
+test av1::decode::decoder::tests::progress_wakes_every_waiter_with_the_rows_or_the_failure ... ok
+test av1::decode::decoder::tests::rows_needed_follow_the_motion_vectors ... ok
+test av1::decode::decoder::tests::the_decoder_recovers_at_the_next_key_frame_after_a_panic ... ok
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [version]:	SVT-AV1 Encoder Lib v1.7.0
+Svt[info]: SVT [build]  :	GCC 13.2.0	 64 bit
+Svt[info]: -------------------------------------------
+Svt[warn]: If you are using tiles with the intent of increasing the decoder speed, please also consider using --fast-decode 1, especially if the intended decoder is running with limited multi-threading capabilities.
+Svt[info]: Number of logical cores available: 4
+Svt[info]: Number of PPCS 74
+Svt[info]: [asm level on system : up to avx512]
+Svt[info]: [asm level selected : up to avx2]
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [config]: main profile	tier (auto)	level (auto)
+Svt[info]: SVT [config]: width / height / fps numerator / fps denominator 		: 656 / 376 / 25 / 1
+Svt[info]: SVT [config]: bit-depth / color format 					: 8 / YUV420
+Svt[info]: SVT [config]: preset / tune / pred struct 					: 8 / PSNR / random access
+Svt[info]: SVT [config]: gop size / mini-gop size / key-frame type 			: 161 / 32 / key frame
+Svt[info]: SVT [config]: BRC mode / rate factor 					: CRF / 32 
+Svt[info]: -------------------------------------------
+test av1::decode::decoder::tests::a_flush_mid_stream_keeps_the_pictures ... ok
+test av1::decode::frame::tests::row_bands_never_overlap_or_panic ... ok
+test av1::decode::frame::tests::row_bands_split_whole_rows ... ok
+test av1::decode::grain::tests::equal_scaling_points_do_not_panic ... ok
+test av1::decode::header::tests::film_grain_points_must_strictly_increase ... ok
+test av1::decode::inter::tests::fullpel_copy_matches_filter_path ... ok
+test av1::decode::inter::tests::subpel_phase_zero_is_identity ... ok
+test av1::decode::restoration::tests::stripes_match_per_block_reference ... ok
+test av1::decode::transform::tests::adst_basis_matches_sine ... ok
+test av1::decode::transform::tests::adst_is_close_to_sine_transform ... ok
+test av1::decode::transform::tests::dc_only_matches_full_transform ... ok
+test av1::decode::transform::tests::dct_dc_is_flat ... ok
+test av1::decode::transform::tests::dct_matches_float ... ok
+test av1::encode::decide::tests::bounded_sad_stops_only_once_the_cost_cannot_win ... ok
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [version]:	SVT-AV1 Encoder Lib v1.7.0
+Svt[info]: SVT [build]  :	GCC 13.2.0	 64 bit
+Svt[info]: -------------------------------------------
+Svt[warn]: If you are using tiles with the intent of increasing the decoder speed, please also consider using --fast-decode 1, especially if the intended decoder is running with limited multi-threading capabilities.
+Svt[info]: Number of logical cores available: 4
+Svt[info]: Number of PPCS 74
+Svt[info]: [asm level on system : up to avx512]
+Svt[info]: [asm level selected : up to avx2]
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [config]: main profile	tier (auto)	level (auto)
+Svt[info]: SVT [config]: width / height / fps numerator / fps denominator 		: 656 / 376 / 25 / 1
+Svt[info]: SVT [config]: bit-depth / color format 					: 8 / YUV420
+Svt[info]: SVT [config]: preset / tune / pred struct 					: 8 / PSNR / random access
+Svt[info]: SVT [config]: gop size / mini-gop size / key-frame type 			: 161 / 32 / key frame
+Svt[info]: SVT [config]: BRC mode / rate factor 					: CRF / 32 
+Svt[info]: -------------------------------------------
+test av1::encode::decide::tests::dead_zone_threshold_is_exact ... ok
+test av1::encode::decide::tests::quiet_blocks_have_no_levels ... ok
+test av1::encode::decide::tests::satd_fixed_size_matches_runtime_size ... ok
+test av1::encode::decide::tests::snapshot_restore_brings_back_every_blockdecoded_flag ... ok
+test av1::encode::pred::tests::half_planes_match_subpel_plane ... ok
+test av1::encode::pred::tests::subpel_plane_matches_block_prediction ... ok
+test av1::encode::symbol::tests::round_trip_random_symbols ... ok
+test av1::encode::transform::tests::forward_matches_inverse ... ok
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [version]:	SVT-AV1 Encoder Lib v1.7.0
+Svt[info]: SVT [build]  :	GCC 13.2.0	 64 bit
+Svt[info]: -------------------------------------------
+Svt[info]: Number of logical cores available: 4
+Svt[info]: Number of PPCS 74
+Svt[info]: [asm level on system : up to avx512]
+Svt[info]: [asm level selected : up to avx2]
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [config]: main profile	tier (auto)	level (auto)
+Svt[info]: SVT [config]: width / height / fps numerator / fps denominator 		: 208 / 120 / 25 / 1
+Svt[info]: SVT [config]: bit-depth / color format 					: 8 / YUV420
+Svt[info]: SVT [config]: preset / tune / pred struct 					: 8 / PSNR / random access
+Svt[info]: SVT [config]: gop size / mini-gop size / key-frame type 			: 161 / 32 / key frame
+Svt[info]: SVT [config]: BRC mode / rate factor 					: CRF / 40 
+Svt[info]: -------------------------------------------
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [version]:	SVT-AV1 Encoder Lib v1.7.0
+Svt[info]: SVT [build]  :	GCC 13.2.0	 64 bit
+Svt[info]: -------------------------------------------
+Svt[warn]: TPL will be disabled when super resolution is enabled!
+Svt[info]: Number of logical cores available: 4
+Svt[info]: Number of PPCS 41
+Svt[info]: [asm level on system : up to avx512]
+Svt[info]: [asm level selected : up to avx2]
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [config]: main profile	tier (auto)	level (auto)
+Svt[info]: SVT [config]: width / height / fps numerator / fps denominator 		: 416 / 240 / 25 / 1
+Svt[info]: SVT [config]: bit-depth / color format 					: 8 / YUV420
+Svt[info]: SVT [config]: preset / tune / pred struct 					: 8 / PSNR / random access
+Svt[info]: SVT [config]: gop size / mini-gop size / key-frame type 			: 161 / 32 / key frame
+Svt[info]: SVT [config]: BRC mode / CQP Assignment 					: CQP / 35 
+Svt[info]: -------------------------------------------
+test av1::decode::decoder::tests::frames_over_the_record_limit_decode_in_one_pass ... ok
+test frame::tests::av1_420_rounds_chroma_up ... ok
+test frame::tests::av1_identity_matrix_is_rgb_reordered_to_r_g_b ... ok
+test frame::tests::av1_monochrome_is_gray ... ok
+test track::tests::av1c::a_frame_or_temporal_delimiter_is_refused ... ok
+test track::tests::av1c::a_record_that_is_not_av1c_version_1_is_refused ... ok
+test track::tests::av1c::empty_and_header_only_records_hold_no_obus ... ok
+test track::tests::av1c::hostile_records_do_not_panic ... ok
+test track::tests::av1c::sequence_headers_and_metadata_pass ... ok
+test track::tests::av1c::truncated_obus_are_refused ... ok
+test av1::encode::wavefront::tests::side_by_side_is_raster_order ... ok
+test av1::decode::decoder::tests::the_parse_records_of_all_frames_stay_within_the_decoder_budget ... ok
+test av1::decode::decoder::tests::jittered_wavefront_gives_the_single_thread_pictures ... ok
+
+test result: ok. 58 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 3.77s
+
+     Running tests/it/main.rs (target/release/build/craft-video/b2ea98a2c435006d/out/it-b2ea98a2c435006d)
+
+running 25 tests
+test av1_decode::adhoc::adhoc_compare ... ignored
+test av1_decode::conformance::conformance_vectors_extended ... ignored
+test av1_decode::hostile_dims::block_without_chroma_size_is_an_error_not_a_panic ... ok
+test av1_decode::hostile_dims::frame_over_the_memory_budget_is_refused ... ok
+test av1_decode::hostile_dims::frames_past_the_level_6_limits_are_refused ... ok
+test av1_decode::hostile_dims::huge_frames_are_refused_without_allocating ... ok
+test av1_decode::hostile_dims::very_tall_frame_is_refused ... ok
+test av1_decode::hostile_dims::very_wide_frame_is_refused ... ok
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [version]:	SVT-AV1 Encoder Lib v1.7.0
+Svt[info]: SVT [build]  :	GCC 13.2.0	 64 bit
+Svt[info]: -------------------------------------------
+Svt[info]: Number of logical cores available: 4
+Svt[info]: Number of PPCS 74
+Svt[info]: [asm level on system : up to avx512]
+Svt[info]: [asm level selected : up to avx2]
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [config]: main profile	tier (auto)	level (auto)
+Svt[info]: SVT [config]: width / height / fps numerator / fps denominator 		: 64 / 136 / 25 / 1
+Svt[info]: SVT [config]: bit-depth / color format 					: 8 / YUV420
+Svt[info]: SVT [config]: preset / tune / pred struct 					: 10 / PSNR / random access
+Svt[info]: SVT [config]: gop size / mini-gop size / key-frame type 			: 6 / 32 / key frame
+Svt[info]: SVT [config]: BRC mode / rate factor 					: CRF / 35 
+Svt[info]: -------------------------------------------
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [version]:	SVT-AV1 Encoder Lib v1.7.0
+Svt[info]: SVT [build]  :	GCC 13.2.0	 64 bit
+Svt[info]: -------------------------------------------
+Svt[info]: Number of logical cores available: 4
+Svt[info]: Number of PPCS 74
+Svt[info]: [asm level on system : up to avx512]
+Svt[info]: [asm level selected : up to avx2]
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [config]: main profile	tier (auto)	level (auto)
+Svt[info]: SVT [config]: width / height / fps numerator / fps denominator 		: 64 / 64 / 25 / 1
+Svt[info]: SVT [config]: bit-depth / color format 					: 8 / YUV420
+Svt[info]: SVT [config]: preset / tune / pred struct 					: 10 / PSNR / random access
+Svt[info]: SVT [config]: gop size / mini-gop size / key-frame type 			: 4 / 32 / key frame
+Svt[info]: SVT [config]: BRC mode / rate factor 					: CRF / 35 
+Svt[info]: -------------------------------------------
+test av1_decode::oracle_inter::draft_mode_changes_only_flagged_non_reference_frames ... ok
+test av1_decode::oracle_inter::inter_1080p ... ignored
+test av1_decode::conformance::conformance_vectors ... ok
+test av1_decode::oracle_inter::inter_chroma_444_422 ... ok
+test av1_decode::oracle_inter::inter_superres_and_grain ... ok
+test av1_decode::oracle_inter::inter_gops ... ok
+test av1_decode::oracle_inter::inter_tiles ... ok
+test av1_decode::oracle_intra::intra_no_filters ... ok
+test av1_decode::perf::decode_throughput ... ignored
+test av1_decode::wavefront::dropping_or_flushing_a_busy_decoder_never_hangs ... ok
+test av1_decode::wavefront::every_thread_count_gives_the_single_thread_pictures_repeatedly ... ok
+test av1_decode::wavefront::superblocks_of_128_in_tile_columns_give_the_single_thread_pictures ... ok
+test track::av1::mp4_av1c ... ok
+test av1_decode::oracle_intra::intra_with_filters ... ok
+test track::av1::sequence_header_from_av1c ... ok
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [version]:	SVT-AV1 Encoder Lib v1.7.0
+Svt[info]: SVT [build]  :	GCC 13.2.0	 64 bit
+Svt[info]: -------------------------------------------
+Svt[info]: Number of logical cores available: 4
+Svt[info]: Number of PPCS 74
+Svt[info]: [asm level on system : up to avx512]
+Svt[info]: [asm level selected : up to avx2]
+Svt[info]: -------------------------------------------
+Svt[info]: SVT [config]: main profile	tier (auto)	level (auto)
+Svt[info]: SVT [config]: width / height / fps numerator / fps denominator 		: 64 / 64 / 25 / 1
+Svt[info]: SVT [config]: bit-depth / color format 					: 10 / YUV420
+Svt[info]: SVT [config]: preset / tune / pred struct 					: 10 / PSNR / random access
+Svt[info]: SVT [config]: gop size / mini-gop size / key-frame type 			: 6 / 32 / key frame
+Svt[info]: SVT [config]: BRC mode / rate factor 					: CRF / 35 
+Svt[info]: -------------------------------------------
+test av1_decode::fuzz_hostile::hostile_streams_with_superblock_rows_never_panic ... ok
+test av1_decode::fuzz_hostile::hostile_streams_never_panic ... ok
+
+test result: ok. 21 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 50.11s
+
