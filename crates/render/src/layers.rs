@@ -839,7 +839,7 @@ impl<'a> Renderer<'a> {
     /// Adjustment layer: effects applied to the comp below, limited to the layer's footprint
     /// and its track matte, and blended back in the layer's blend mode.
     fn draw_adjustment(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Image, opacity: f32) -> Region {
-        if self.clip.is_some_and(|c| c.x0 >= c.x1 || c.y0 >= c.y1) {
+        if canvas.data.is_empty() || self.clip.is_some_and(|c| c.x0 >= c.x1 || c.y0 >= c.y1) {
             return Region::Empty;
         }
         let matte = if self.adjusts_all(ctx, layer, canvas) {
@@ -852,8 +852,9 @@ impl<'a> Renderer<'a> {
             self.apply_track_matte(ctx, layer, &mut matte, None, None);
             Some(matte)
         };
-        // (only such layers are drawn in part, see `Renderer::damage`)
-        if self.clip.is_some() || (self.active_accel().is_none() && cache::pointwise(layer)) {
+        // (only such layers are drawn in part, see `Renderer::damage`; a run of 3D layers is rounded
+        // to the project's depth once, after its last)
+        if self.clip.is_some() || (self.active_accel().is_none() && !layer.is_3d() && cache::pointwise(layer)) {
             self.adjust_in_bands(ctx, layer, canvas, matte.as_ref(), opacity);
             return Region::Empty;
         }

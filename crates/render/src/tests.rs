@@ -295,6 +295,28 @@ fn an_adjustment_in_bands_matches_the_whole_frame() {
     }
 }
 
+/// A run of 3D layers is rounded to the project's depth once, also with an adjustment layer in it.
+#[test]
+fn an_adjustment_between_3d_layers_does_not_round_them() {
+    let render = |blur: bool| {
+        let (mut p, cid, comp) = setup();
+        let mut layer = |rgb: [f32; 3], opacity: f64| {
+            let mut l = solid(&mut p, &comp, rgb, 200, 100);
+            l.switches.three_d = true;
+            l.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(opacity);
+            l
+        };
+        let (above, mut adj, below) = (layer([0.0; 3], 30.0), layer([1.0; 3], 100.0), layer([1.0; 3], 50.0));
+        adj.switches.adjustment = true;
+        if blur {
+            add_effect_200(&mut p, &mut adj, "ec.blur.gaussian", &[("blurriness", Value::Scalar(0.0))]);
+        }
+        p.comp_mut(cid).unwrap().layers.extend([above, adj, below]);
+        render_frame(&p, cid, Tick::ZERO, 1.0)
+    };
+    assert!(render(false) == render(true));
+}
+
 /// A blurred hidden stroke map warps the image inside a shape adjustment layer (#5225).
 #[test]
 fn displacement_map_on_shape_adjustment_reads_blurred_hidden_stroke() {
