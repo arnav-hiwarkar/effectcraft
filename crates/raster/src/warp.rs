@@ -1,7 +1,7 @@
 //! Projective warps composited straight into a destination (the layer transform step).
 
 use effectcraft_color::{BlendMode, blend_pixel};
-use effectcraft_geom::{Mat3, Rect, vec2};
+use effectcraft_geom::{Mat3, Rect, Vec2, vec2};
 use rayon::prelude::*;
 
 use crate::{Image, Px, hash_noise};
@@ -202,28 +202,53 @@ impl ClearTiles {
     }
 }
 
-/// Bilinear sample with an unchecked interior fast path; `None` when every interior tap is in a
-/// [`ClearTiles`] tile (the sample would have zero alpha).
+/// How many of the `max` samples after the one with top-left tap `(x, y)` have theirs in the
+/// same tile (or fewer, never more). `at(n)`: where sample `n` after it is, before its floor;
+/// `step`: the distance from one sample to the next.
+fn same_tile(size: (u32, u32), (x, y): (usize, usize), step: Vec2, max: usize, at: impl Fn(usize) -> Vec2) -> usize {
+    let start = at(0);
+    let room = |tap: usize, p: f64, step: f64| {
+        let first = (tap / TILE * TILE) as f64;
+        let edge = if step > 0.0 { first + TILE as f64 } else { first };
+        if step == 0.0 { f64::INFINITY } else { ((edge - p) / step).ceil() - 1.0 }
+    };
+    let n = room(x, start.x, step.x).min(room(y, start.y, step.y)).clamp(0.0, max as f64) as usize;
+    // Positions only grow or only shrink along a row, so where the last one is in the tile the
+    // ones before it are too, however they were rounded.
+    let end = at(n);
+    let inside = |p: f64, tap: usize, size: u32| p >= 0.0 && p as usize / TILE == tap / TILE && p as usize + 1 < size as usize;
+    if inside(end.x, x, size.0) && inside(end.y, y, size.1) { n } else { 0 }
+}
+
+/// A bilinear sample: its colour, or the top-left tap of one whose taps are all in a clear tile.
+enum Tap {
+    Color(Px),
+    Clear(usize, usize),
+}
+
+/// Bilinear sample with an unchecked interior fast path; [`Tap::Clear`] when every interior tap
+/// is in a [`ClearTiles`] tile (the sample would have zero alpha).
 #[inline(always)]
-fn sample_bilinear_fast(img: &Image, clear: &ClearTiles, x: f64, y: f64) -> Option<Px> {
+fn sample_bilinear_fast(img: &Image, clear: &ClearTiles, x: f64, y: f64) -> Tap {
     let fx = x - 0.5;
     let fy = y - 0.5;
-    let x0 = fx.floor();
-    let y0 = fy.floor();
-    let (xi, yi) = (x0 as i64, y0 as i64);
-    let (w, h) = (img.width as i64, img.height as i64);
-    if xi >= 0 && yi >= 0 && xi + 1 < w && yi + 1 < h {
-        if clear.is_clear(xi as usize, yi as usize) {
-            return None;
+    let (w, h) = (img.width as usize, img.height as usize);
+    // (from 0 up the conversion rounds down; x86-64's baseline has no instruction for `floor`)
+    if fx >= 0.0 && fy >= 0.0 {
+        let (xi, yi) = (fx as usize, fy as usize);
+        if xi + 1 < w && yi + 1 < h {
+            if clear.is_clear(xi, yi) {
+                return Tap::Clear(xi, yi);
+            }
+            let tx = (fx - xi as f64) as f32;
+            let ty = (fy - yi as f64) as f32;
+            let i = yi * w + xi;
+            let row0 = &img.data[i..i + 2];
+            let row1 = &img.data[i + w..i + w + 2];
+            return Tap::Color(bilerp(row0[0], row0[1], row1[0], row1[1], tx, ty));
         }
-        let tx = (fx - x0) as f32;
-        let ty = (fy - y0) as f32;
-        let i = yi as usize * w as usize + xi as usize;
-        let row0 = &img.data[i..i + 2];
-        let row1 = &img.data[i + w as usize..i + w as usize + 2];
-        return Some(bilerp(row0[0], row0[1], row1[0], row1[1], tx, ty));
     }
-    Some(img.sample_bilinear(x, y))
+    Tap::Color(img.sample_bilinear(x, y))
 }
 
 /// Index range `[lo, hi)` of `i` in `0..n` for which `p0 + i·s` may lie in `[min, max]`
@@ -342,17 +367,25 @@ fn affine_rows(
                     changed.add(x);
                 }
             } else {
-                for i in lo..hi {
+                let at = |i: usize| vec2(p0.x + step.x * i as f64, p0.y + step.y * i as f64);
+                let mut next = lo;
+                while next < hi {
+                    let i = next;
+                    next += 1;
                     let x = x0 + i;
-                    let p = vec2(p0.x + step.x * i as f64, p0.y + step.y * i as f64);
+                    let p = at(i);
                     if p.x < -1.0 || p.y < -1.0 || p.x > iw + 1.0 || p.y > ih + 1.0 {
                         continue;
                     }
                     let mut s = match (sampling, clear) {
                         (Sampling::Nearest, _) => img.get(p.x.floor() as i64, p.y.floor() as i64),
                         (Sampling::Bilinear, Some(clear)) => match sample_bilinear_fast(img, clear, p.x, p.y) {
-                            Some(s) => s,
-                            None => continue,
+                            Tap::Color(s) => s,
+                            Tap::Clear(tx, ty) => {
+                                let tap = |n: usize| at(i + n) - vec2(0.5, 0.5);
+                                next += same_tile((img.width, img.height), (tx, ty), step, hi - next, tap);
+                                continue;
+                            }
                         },
                         (Sampling::Bilinear, None) => img.sample_bilinear(p.x, p.y),
                         (Sampling::Bicubic, _) => img.sample_bicubic(p.x, p.y),
