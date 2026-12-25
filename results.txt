@@ -1,0 +1,25 @@
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+base           title     h264   wall    9.07 user   26.28 sys   0.91 rss    394MB flt     211k n1 2.01MB 5c0f2f2f10 | export took 8.95 s for 180 frames (20.11 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 6.66 s, encoder 8
+all            title     h264   wall    4.65 user   15.89 sys   0.68 rss    342MB flt     166k n1 2.01MB 5c0f2f2f10 | export took 4.54 s for 180 frames (39.69 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.73 s, encoder 4
+fast           title     h264   wall    2.84 user    8.45 sys   0.70 rss    379MB flt     175k n1 2.01MB 5c0f2f2f10 | export took 2.73 s for 180 frames (65.99 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.69 s, encoder 2
+mi             title     h264   wall    2.83 user    8.09 sys   0.32 rss    564MB flt      14k n1 2.01MB 5c0f2f2f10 | export took 2.75 s for 180 frames (65.39 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.62 s, encoder 2
+fast           title     h264   wall    3.65 user    8.53 sys   0.79 rss    383MB flt     197k n1 2.01MB 5c0f2f2f10 | export took 3.53 s for 180 frames (51.00 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.94 s, encoder 3
+mi             title     h264   wall    3.13 user    8.10 sys   0.27 rss    561MB flt       8k n1 2.01MB 5c0f2f2f10 | export took 3.02 s for 180 frames (59.58 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.65 s, encoder 2
+base           title     h264   wall    7.39 user   26.61 sys   0.87 rss    362MB flt     202k n1 2.01MB 5c0f2f2f10 | export took 7.27 s for 180 frames (24.76 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 4.93 s, encoder 7
+mi             title     h264   wall    2.63 user    8.04 sys   0.30 rss    509MB flt       8k n1 2.01MB 5c0f2f2f10 | export took 2.53 s for 180 frames (71.19 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.54 s, encoder 2
+fast           title     h264   wall    2.84 user    8.39 sys   0.80 rss    390MB flt     184k n1 2.01MB 5c0f2f2f10 | export took 2.76 s for 180 frames (65.25 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.72 s, encoder 2
+base@8000      title     h264   wall    7.39 user   26.54 sys   0.91 rss    362MB flt     202k n1 1.78MB d6e47280a4 | export took 7.26 s for 180 frames (24.80 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 5.01 s, encoder 7
+all@8000       title     h264   wall    4.65 user   15.72 sys   0.72 rss    351MB flt     169k n1 1.78MB d6e47280a4 | export took 4.56 s for 180 frames (39.49 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.74 s, encoder 4
+fast@8000      title     h264   wall    2.84 user    8.44 sys   0.69 rss    343MB flt     167k n1 1.78MB d6e47280a4 | export took 2.74 s for 180 frames (65.73 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.66 s, encoder 2
+mi@8000        title     h264   wall    2.63 user    7.98 sys   0.33 rss    489MB flt      10k n1 1.78MB d6e47280a4 | export took 2.58 s for 180 frames (69.66 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.52 s, encoder 2
+fast@8000      title     h264   wall    2.84 user    8.43 sys   0.73 rss    351MB flt     174k n1 1.78MB d6e47280a4 | export took 2.75 s for 180 frames (65.54 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.67 s, encoder 2
+mi@8000        title     h264   wall    2.62 user    8.01 sys   0.36 rss    616MB flt      10k n1 1.78MB d6e47280a4 | export took 2.55 s for 180 frames (70.57 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.56 s, encoder 2
