@@ -7,6 +7,8 @@ use effectcraft_raster::warp::{Warp, draw_warps, draw_warps_bytes};
 use effectcraft_raster::{Image, Pack, expand_u8, quantize_px_u8};
 use rayon::prelude::*;
 
+use crate::color::PxRect;
+
 /// A layer's pixels, kept until they are drawn.
 pub(crate) struct Source(pub Arc<Buf>);
 
@@ -30,8 +32,10 @@ pub(crate) struct Canvas {
     bytes: usize,
 }
 
-/// Bytes of layers that may wait, in canvases: they would otherwise be freed one by one.
-const WAITING: usize = 1;
+/// Layers that may wait: they hold at most this part of a float canvas, as each would be freed once
+/// it is drawn, and every band of rows looks at all of them.
+const WAITING_PART: usize = 4;
+const WAITING_LAYERS: usize = 512;
 
 impl Canvas {
     /// A clear one.
@@ -49,13 +53,10 @@ impl Canvas {
 
     /// Draw a layer on top, now or later.
     pub fn draw(&mut self, warp: Warp<Source>) {
-        let limit = self.pixels().saturating_mul(size_of::<effectcraft_raster::Px>()).saturating_mul(WAITING);
-        if self.bytes.saturating_add(warp.bytes()) > limit {
-            self.draw_waiting(None);
-        }
         self.bytes = self.bytes.saturating_add(warp.bytes());
         self.waiting.push(warp);
-        if self.bytes > limit {
+        let canvas = self.pixels().saturating_mul(size_of::<effectcraft_raster::Px>());
+        if self.bytes >= canvas / WAITING_PART || self.waiting.len() >= WAITING_LAYERS {
             self.draw_waiting(None);
         }
     }
@@ -116,6 +117,22 @@ impl Canvas {
         {
             (self.px, self.img) = (Some(px), None);
         }
+    }
+
+    /// [`Canvas::finish`], only the pixels of `r`.
+    pub fn finish_part(mut self, r: PxRect) -> Image {
+        self.draw_waiting(None);
+        let Some(px) = self.px.take() else {
+            return self.finish().crop(i64::from(r.x0), i64::from(r.y0), r.x1 - r.x0, r.y1 - r.y0);
+        };
+        let mut img = Image::new(r.x1 - r.x0, r.y1 - r.y0);
+        let (from, to) = (self.width.max(1) as usize, img.width.max(1) as usize);
+        for (to, from) in img.data.chunks_exact_mut(to).zip(px.chunks_exact(from).skip(r.y0 as usize)) {
+            for (to, p) in to.iter_mut().zip(&from[r.x0 as usize..]) {
+                *to = expand_u8(*p);
+            }
+        }
+        img
     }
 
     pub fn finish(mut self) -> Image {

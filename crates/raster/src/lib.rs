@@ -134,9 +134,13 @@ impl Pack {
 impl Pack {
     /// Turn an 8 bpc canvas (premultiplied) into the bytes of its image.
     pub(crate) fn convert(self, px: &mut [[u8; 4]]) {
+        // (an opaque pixel shows no background: the same either way, but 0 x infinity is not 0)
+        let finite = match self {
+            Pack::Straight => true,
+            Pack::Over(bg) => bg.iter().all(|v| v.is_finite()),
+        };
         for px in px.chunks_mut(16) {
-            // (opaque pixels are the same either way)
-            if px.iter().fold(255, |all, p| all & p[3]) == 255 {
+            if finite && px.iter().fold(255, |all, p| all & p[3]) == 255 {
                 continue;
             }
             let mut float = [[0.0; 4]; 16];

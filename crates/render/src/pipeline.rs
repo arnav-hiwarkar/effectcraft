@@ -920,9 +920,11 @@ impl<'a> Renderer<'a> {
         if self.depth > 16 {
             return Image::new(w, h);
         }
-        let mut canvas = self.drawn(comp_id, comp, t, (w, h)).finish();
+        let canvas = self.drawn(comp_id, comp, t, (w, h));
+        let clip = self.clip.filter(|c| self.depth == 0 && c.x0 <= c.x1 && c.y0 <= c.y1 && c.x1 <= w && c.y1 <= h);
+        let mut canvas = if let Some(c) = clip { canvas.finish_part(c) } else { canvas.finish() };
         self.pipe.quantize_region(&mut canvas, Region::Empty, self.clip);
-        if let Some(c) = self.clip.filter(|_| self.depth == 0) {
+        if let Some(c) = self.clip.filter(|_| self.depth == 0 && clip.is_none()) {
             canvas = canvas.crop(i64::from(c.x0), i64::from(c.y0), c.x1 - c.x0, c.y1 - c.y0);
         }
         // The canvas is already quantised after every layer; only re-encoding changes it.

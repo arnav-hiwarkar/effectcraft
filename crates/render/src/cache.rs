@@ -318,11 +318,16 @@ impl LayerCache {
             let mut g = self.inner.lock().ok()?;
             let g = &mut *g;
             let e = g.map.get_mut(&key).filter(|e| Arc::ptr_eq(&e.buf, buf))?;
+            // (the entry may have left and come back meanwhile, and got them from another render)
+            if let Some(Some(whole)) = &e.whole {
+                return Some(whole.clone());
+            }
             e.whole = Some(Some(whole.clone()));
             e.bytes = e.bytes.saturating_add(size);
             g.bytes = g.bytes.saturating_add(size);
             if !e.reused {
                 g.unused = g.unused.saturating_add(size);
+                g.evict_unused();
             }
             if g.bytes > g.budget {
                 let target = g.budget / 4 * 3;

@@ -524,8 +524,16 @@ pub enum Planned<S> {
 
 impl<S: AsRef<Image>> Warp<S> {
     /// [`composite_warp_changed`] onto a `width` x `height` image, for later. Everything it draws is
-    /// quantised as it is there. `bytes`: the source's, where they are known.
-    pub fn plan((width, height): (u32, u32), src: S, bytes: Option<Arc<Bytes>>, m: &Mat3, opts: &WarpOpts, quantize: Option<f32>) -> Planned<S> {
+    /// quantised as it is there. `bytes` gives the source's, where they are known; it is asked only if
+    /// they would be used.
+    pub fn plan(
+        (width, height): (u32, u32),
+        src: S,
+        bytes: impl FnOnce() -> Option<Arc<Bytes>>,
+        m: &Mat3,
+        opts: &WarpOpts,
+        quantize: Option<f32>,
+    ) -> Planned<S> {
         let img = src.as_ref();
         if width == 0 || height == 0 || opts.opacity <= 0.0 {
             return Planned::Nothing;
@@ -541,15 +549,13 @@ impl<S: AsRef<Image>> Warp<S> {
             return Planned::Now(src);
         }
         let clear = (opts.sampling == Sampling::Bilinear && !is_whole_shift(&inv)).then(|| ClearTiles::new(reduced.as_ref().unwrap_or(img)));
-        let bytes = bytes.filter(|b| {
-            let fits = b.width == img.width && b.px.len() == img.data.len();
-            fits && Self::reads_bytes(&inv, opts)
-        });
+        let reads = reduced.is_none() && quantize == Some(255.0) && Self::is_copy(&inv, opts) && opts.sampling != Sampling::Bicubic;
+        let bytes = if reads { bytes().filter(|b| b.width == img.width && b.px.len() == img.data.len()) } else { None };
         Planned::Later(Box::new(Warp { bytes, reduced, clear, inv, opts: *opts, quantize, x, y, cols, src }))
     }
 
-    /// Whether a warp by `m` can take its source's bytes.
-    pub fn reads_bytes(m: &Mat3, opts: &WarpOpts) -> bool {
+    /// Whether a warp by `m` puts its source's pixels over the ones below as they are.
+    pub fn is_copy(m: &Mat3, opts: &WarpOpts) -> bool {
         opts.mode == BlendMode::Normal && opts.opacity >= 1.0 && is_whole_shift(m)
     }
 
@@ -649,16 +655,10 @@ fn draw_bands<D: Dot, S: AsRef<Image> + Sync>(dst: &mut [D], width: usize, warps
     if width == 0 {
         return;
     }
-    // (a band looks only at the warps that land on it: there may be thousands of small ones)
-    let mut on: Vec<Vec<u32>> = vec![Vec::new(); dst.len().div_ceil(width * BAND)];
-    for (i, warp) in warps.iter().enumerate() {
-        for band in on.iter_mut().take(warp.y.end.div_ceil(BAND)).skip(warp.y.start / BAND) {
-            band.push(i as u32);
-        }
-    }
-    dst.par_chunks_mut(width * BAND).zip(on).enumerate().for_each(|(i, (band, on))| {
-        for warp in on {
-            warps[warp as usize].band(i * BAND, band, width);
+    dst.par_chunks_mut(width * BAND).enumerate().for_each(|(i, band)| {
+        let top = i * BAND;
+        for warp in warps.iter().filter(|warp| warp.y.start < top + BAND && top < warp.y.end) {
+            warp.band(top, band, width);
         }
         done(band);
     });
@@ -1011,7 +1011,7 @@ mod tests {
         let mut later = Vec::new();
         for (src, m, opts, quantize) in &warps {
             composite_warp_changed(&mut want, src, m, opts, *quantize);
-            match Warp::plan((160, 110), Borrowed(src), None, m, opts, *quantize) {
+            match Warp::plan((160, 110), Borrowed(src), || None, m, opts, *quantize) {
                 Planned::Later(warp) => later.push(*warp),
                 Planned::Nothing => assert!(m.0[0][2] > 1e3),
                 Planned::Now(_) => panic!("an affine warp can wait"),
@@ -1023,7 +1023,7 @@ mod tests {
         assert!(bits(&got) == bits(&want));
         // What can't wait says so.
         let stencil = WarpOpts { mode: BlendMode::StencilAlpha, ..Default::default() };
-        assert!(matches!(Warp::plan((160, 110), Borrowed(&thin), None, &turned, &stencil, None), Planned::Now(_)));
+        assert!(matches!(Warp::plan((160, 110), Borrowed(&thin), || None, &turned, &stencil, None), Planned::Now(_)));
     }
 
     /// On a canvas of bytes, from float sources and from bytes, 8 bpc warps draw what they draw on a
@@ -1057,14 +1057,14 @@ mod tests {
         for (src, m, opts) in &warps {
             composite_warp_changed(&mut want, src, m, opts, Some(255.0));
             let bytes = Bytes::new(src).map(Arc::new);
-            let Planned::Later(warp) = Warp::plan((160, 110), Borrowed(src), bytes, m, opts, Some(255.0)) else { panic!("it can wait") };
+            let Planned::Later(warp) = Warp::plan((160, 110), Borrowed(src), || bytes, m, opts, Some(255.0)) else { panic!("it can wait") };
             later.push(*warp);
         }
         let mut got = vec![[0; 4]; 160 * 110];
         draw_warps_bytes(&mut got, 160, &later[..3], None);
         draw_warps_bytes(&mut got, 160, &later[3..], None);
         assert!(got.iter().map(|p| crate::expand_u8(*p)).eq(want.data.iter().copied()));
-        for to in [Pack::Straight, Pack::Over([0.2, 0.4, 0.9])] {
+        for to in [Pack::Straight, Pack::Over([0.2, 0.4, 0.9]), Pack::Over([f32::INFINITY, 0.0, 0.0])] {
             let mut packed = vec![[0; 4]; 160 * 110];
             draw_warps_bytes(&mut packed, 160, &later, Some(to));
             assert!(packed.as_flattened() == want.packed(to));

@@ -30,6 +30,7 @@ impl SourceWindow {
 }
 
 /// Blend policy for placing a layer, including optional output-depth quantization.
+#[derive(Clone, Copy)]
 struct PlacementBlend {
     mode: BlendMode,
     opacity: f32,
@@ -685,10 +686,7 @@ impl<'a> Renderer<'a> {
             let blend = PlacementBlend { mode: layer.blend_mode, opacity, quantize };
             // (a profile times each layer's drawing)
             let placed = (!self.has_matte(ctx, layer) && !layer.preserve_transparency && self.profile.is_none()).then(|| self.placement(ctx, layer, &st.body));
-            // Everything the canvas draws later it rounds as well: where the footprint says there is
-            // nothing to round, that changes nothing.
-            let later =
-                placed.as_ref().and_then(|pl| self.later(&st, (canvas.width, canvas.height), pl, PlacementBlend { quantize: self.pipe.levels, ..blend }));
+            let later = placed.as_ref().and_then(|pl| self.later(&st, (canvas.width, canvas.height), pl, blend));
             if let Some(warp) = later {
                 if let Some(warp) = warp {
                     canvas.draw(*warp);
@@ -787,8 +785,10 @@ impl<'a> Renderer<'a> {
         let PlacementBlend { mode, opacity, quantize } = blend;
         let [m] = pl.matrices.as_slice() else { return None };
         let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: self.clip.map(|c| c.to_rect()) };
+        // The footprint has nothing to round where the layer's own rounded pixels are copied onto a
+        // clear canvas. Rounding them again changes nothing, and a canvas of bytes takes them.
+        let quantize = quantize.or(self.pipe.levels.filter(|_| Warp::<Source>::is_copy(m, &opts)));
         let bytes = || self.cache?.bytes_of(st.key?, &st.body);
-        let bytes = if quantize == Some(255.0) && Warp::<Source>::reads_bytes(m, &opts) { bytes() } else { None };
         match Warp::plan(size, Source(st.body.clone()), bytes, m, &opts, quantize) {
             Planned::Later(warp) => Some(Some(warp)),
             Planned::Nothing => Some(None),
