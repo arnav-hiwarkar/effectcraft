@@ -292,3 +292,115 @@ fn nested_pictures_kept_for_a_job_match_ones_drawn_for_every_frame() {
     job.comp_frame(cid, times[12]);
     assert!(cache.stats().hits >= before.hits + 4 && cache.stats().entries <= before.entries + 1, "{before:?} {:?}", cache.stats());
 }
+
+/// A still whose file is away for a while, a LUT file that is edited, a plug-in's effect that reads
+/// the time: a job that keeps nested pictures shows them as they are for each frame.
+#[test]
+fn nested_pictures_follow_what_the_project_does_not_tell() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};
+    use effectcraft_project::{Footage, FootageKind, ItemKind};
+
+    struct Blink(PluginManifest);
+    impl EffectPlugin for Blink {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+        fn render(&self, frame: &mut PluginFrame, _: &PluginParams, time: f64) -> Result<(), String> {
+            let on = ((time * 30.0).round() as i64 % 2) as f32;
+            frame.pixels.iter_mut().for_each(|p| *p = p.map(|v| v * on));
+            Ok(())
+        }
+    }
+    /// One still, not always there, and a movie nobody may read.
+    struct Shelf {
+        still: ItemId,
+        there: AtomicBool,
+    }
+    impl crate::FootageSource for Shelf {
+        fn frame(&self, item: ItemId, f: &Footage, _: Tick) -> Option<Arc<crate::Image>> {
+            assert_eq!(item, self.still, "the wireframe's movie was read");
+            self.there.load(Ordering::Relaxed).then(|| Arc::new(crate::Image::filled(f.width, f.height, [0.0, 0.0, 1.0, 1.0])))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let lut = dir.path().join("look.cube");
+    let write = |level: u8, secs: u64| {
+        std::fs::write(&lut, format!("LUT_1D_SIZE 2\n{level} {level} {level}\n{level} {level} {level}\n")).unwrap();
+        let file = std::fs::File::options().write(true).open(&lut).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+    };
+    write(0, 1_000);
+
+    let (mut p, _, comp) = setup();
+    let picture =
+        |kind| Footage { path: "x".into(), kind, width: 60, height: 60, has_video: true, duration: Tick::from_seconds_f64(2.0), ..Default::default() };
+    let still = p.add_item("Still", effectcraft_color::Label::Aqua, None, ItemKind::Footage(picture(FootageKind::Still)));
+    let movie = p.add_item("Movie", effectcraft_color::Label::Aqua, None, ItemKind::Footage(picture(FootageKind::Video)));
+    let mut outer = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    let mut nest = |p: &mut Project, name: &str, l: Layer| {
+        let mut inner = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        inner.layers.push(l);
+        let item = p.add_item(name, effectcraft_color::Label::Red, None, ItemKind::Comp(inner.into()));
+        let mut pre = build::layer(p, &outer, name, LayerSource::Comp { item }, (200, 100), None);
+        // (it moves: only its comp's picture stays)
+        let x = 100.0 - 60.0 * outer.layers.len() as f64;
+        position(&mut pre, &[(Tick::ZERO, x), (FrameRate::FPS_30.tick_of(FRAMES), x + 90.0)]);
+        outer.layers.push(pre);
+        outer.layers.len() - 1
+    };
+    let l = build::layer(&mut p, &comp, "Still", LayerSource::Footage { item: still }, (60, 60), None);
+    nest(&mut p, "Away", l);
+    let mut l = solid(&mut p, &comp, [1.0; 3], 40, 90);
+    add_effect_200(&mut p, &mut l, "ec.utility.applylut", &[("lut", Value::Str(lut.to_string_lossy().into_owned()))]);
+    nest(&mut p, "Graded", l);
+    let l = solid(&mut p, &comp, [0.9, 0.2, 0.2], 30, 60);
+    let blink = nest(&mut p, "Blinking", l);
+    let l = build::layer(&mut p, &comp, "Movie", LayerSource::Footage { item: movie }, (60, 60), None);
+    let wire = nest(&mut p, "Wire", l);
+    let spec = register_plugin(Arc::new(Blink(PluginManifest {
+        id: "com.example.blink".into(),
+        name: "Blink".into(),
+        api: 1,
+        category: "Stylize".into(),
+        version: String::new(),
+        author: String::new(),
+        description: String::new(),
+        params: vec![],
+    })))
+    .unwrap();
+    let mut next = p.next_id;
+    let g = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut next), spec.name, [200.0, 100.0]);
+    p.next_id = next;
+    outer.layers[blink].props.sub_mut("effects").unwrap().children.push(g.into());
+    outer.layers[blink].props.prop_mut("transform/position").unwrap().keys.clear();
+    outer.layers[wire].switches.quality = effectcraft_project::Quality::Wireframe;
+    let cid = p.add_item("Outer", effectcraft_color::Label::Red, None, ItemKind::Comp(outer.into()));
+
+    let shelf = Shelf { still, there: AtomicBool::new(false) };
+    let plain = Renderer::new(&p, &shelf, RenderOpts::default());
+    let cache = crate::LayerCache::default();
+    let mut job = Renderer::new(&p, &shelf, RenderOpts::default());
+    (job.cache, job.job) = (Some(&cache), Some(1));
+    let times: Vec<Tick> = (0..12).map(|k| FrameRate::FPS_30.tick_of(k)).collect();
+    let mut frames = Vec::new();
+    for (n, batch) in times.chunks(4).enumerate() {
+        shelf.there.store(n > 0, Ordering::Relaxed);
+        if n == 2 {
+            write(1, 2_000);
+        }
+        for shared in job.shared_nested(cid, batch) {
+            job.draw_nested(cid, shared);
+        }
+        for t in batch {
+            let frame = job.comp_frame(cid, *t);
+            assert!(frame == plain.comp_frame(cid, *t), "frame at {t:?}");
+            frames.push(frame);
+        }
+    }
+    let sum = |k: usize, c: usize| frames[k].data.iter().map(|p| p[c]).sum::<f32>();
+    assert!(sum(4, 2) > sum(2, 2) && sum(8, 1) > sum(6, 1) && sum(1, 0) > sum(0, 0), "all three show");
+}
