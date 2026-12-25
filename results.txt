@@ -1,0 +1,88 @@
+4
+base demo [20000 10] frames=30 wall=4.172s ms/frame=139.07 bytes=1609298
+base demo [6000 8] frames=30 wall=4.451s ms/frame=148.37 bytes=735004
+new demo [20000 10] frames=30 wall=2.732s ms/frame=91.06 bytes=1609298
+new demo [6000 8] frames=30 wall=2.893s ms/frame=96.45 bytes=735004
+base demo [20000 10] frames=30 wall=4.161s ms/frame=138.70 bytes=1609298
+base demo [6000 8] frames=30 wall=4.422s ms/frame=147.41 bytes=735004
+new demo [20000 10] frames=30 wall=2.440s ms/frame=81.33 bytes=1609298
+demo [20000 10] SAME
+new demo [6000 8] frames=30 wall=2.428s ms/frame=80.95 bytes=735004
+demo [6000 8] SAME
+base demo [20000 8] cores 4 frames=45 wall=6.132s ms/frame=136.27 bytes=2260211
+new demo [20000 8] cores 4 frames=45 wall=2.594s ms/frame=57.65 bytes=2260211
+base demo [20000 8] cores 4 frames=45 wall=6.120s ms/frame=136.01 bytes=2260211
+new demo [20000 8] cores 4 frames=45 wall=2.490s ms/frame=55.34 bytes=2260211
+base demo [20000 8] cores 1 frames=45 wall=6.152s ms/frame=136.70 bytes=2260211
+new demo [20000 8] cores 1 frames=45 wall=4.268s ms/frame=94.85 bytes=2260211
+base demo [20000 8] cores 1 frames=45 wall=6.115s ms/frame=135.89 bytes=2260211
+new demo [20000 8] cores 1 frames=45 wall=4.268s ms/frame=94.84 bytes=2260211
+demo cores SAME
+base demo [q97 10 7] frames=9 wall=1.315s ms/frame=146.12 bytes=484033
+new demo [q97 10 7] frames=9 wall=0.950s ms/frame=105.50 bytes=484033
+base demo [q97 10 7] frames=9 wall=2.157s ms/frame=239.62 bytes=484033
+base demo [q79 8] frames=30 wall=5.823s ms/frame=194.10 bytes=308130
+new demo [q97 10 7] frames=9 wall=1.226s ms/frame=136.27 bytes=484033
+demo [q97 10 7] SAME
+base demo [q69 8] frames=30 wall=8.303s ms/frame=276.75 bytes=220363
+new demo [q79 8] frames=30 wall=2.610s ms/frame=87.01 bytes=308130
+new demo [q69 8] frames=30 wall=2.402s ms/frame=80.07 bytes=220363
+base demo [q79 8] frames=30 wall=5.317s ms/frame=177.23 bytes=308130
+base demo [q69 8] frames=30 wall=5.360s ms/frame=178.67 bytes=220363
+new demo [q79 8] frames=30 wall=2.115s ms/frame=70.49 bytes=308130
+demo [q79 8] SAME
+new demo [q69 8] frames=30 wall=1.778s ms/frame=59.28 bytes=220363
+demo [q69 8] SAME
+base demo [q100 8] frames=6 wall=0.608s ms/frame=101.39 bytes=498391
+new demo [q100 8] frames=6 wall=0.363s ms/frame=60.46 bytes=498391
+base demo [q100 8] frames=6 wall=0.600s ms/frame=100.07 bytes=498391
+base demo [q50 8] frames=20 wall=3.413s ms/frame=170.66 bytes=80720
+new demo [q100 8] frames=6 wall=0.378s ms/frame=63.01 bytes=498391
+demo [q100 8] SAME
+new demo [q50 8] frames=20 wall=1.170s ms/frame=58.49 bytes=80720
+base demo [q50 8] frames=20 wall=3.270s ms/frame=163.48 bytes=80720
+new demo [q50 8] frames=20 wall=1.203s ms/frame=60.14 bytes=80720
+demo [q50 8] SAME
+== profile base
+    14.51%  enc-base  enc-base           [.] <craft_video::vp9::encode::tile::Tile>::search::{closure#4}
+    12.47%  enc-base  enc-base           [.] craft_video::vp9::encode::mc::filt8
+    11.85%  enc-base  enc-base           [.] craft_video::vp9::encode::lf::filter_frame
+     8.76%  enc-base  enc-base           [.] <craft_video::vp9::encode::transform::Quant>::levels
+     5.67%  enc-base  enc-base           [.] <craft_video::vp9::encode::tile::Tile>::inter_block
+     4.25%  enc-base  [kernel.kallsyms]  [k] _copy_to_iter
+     3.81%  enc-base  enc-base           [.] <craft_video::vp9::encode::Vp9Encoder>::encode_frame
+     3.28%  enc-base  enc-base           [.] <craft_video::vp9::encode::probs::Writer>::emit
+     3.08%  enc-base  [kernel.kallsyms]  [k] do_user_addr_fault
+     2.59%  enc-base  enc-base           [.] <core::iter::adapters::map::Map<core::ops::range::Range<usize>, <craft_video::vp9::encode::mc::PhasePlanes>::new::{closure#2}> as core::iter::traits::itera
+     2.24%  enc-base  [kernel.kallsyms]  [k] kernel_init_pages
+     2.05%  enc-base  [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore
+     2.03%  enc-base  enc-base           [.] <alloc::vec::Vec<u8> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<u8, core::iter::adapters::flatten::FlatMap<core::ops::range::Range<usize>, co
+     1.81%  enc-base  enc-base           [.] <craft_video::vp9::encode::tile::Tile>::tokens
+     1.59%  enc-base  enc-base           [.] <craft_video::vp9::encode::Plane>::new
+     1.37%  enc-base  enc-base           [.] <craft_video::vp9::encode::tile::Tile>::search
+     1.27%  enc-base  [kernel.kallsyms]  [k] do_anonymous_page
+     0.88%  enc-base  [kernel.kallsyms]  [k] __handle_mm_fault
+     0.81%  enc-base  enc-base           [.] craft_video::vp9::encode::mc::predict
+     0.75%  enc-base  enc-base           [.] <craft_video::vp9::encode::tile::Tile>::mv_refs
+== profile new
+    18.41%  enc-new  enc-new            [.] craft_video::vp9::encode::mc::filt8
+    11.81%  enc-new  enc-new            [.] craft_video::vp9::encode::lf::filter_plane
+     8.56%  enc-new  enc-new            [.] <craft_video::vp9::encode::tile::SbRow>::search::{closure#4}
+     8.22%  enc-new  enc-new            [.] <craft_video::vp9::encode::tile::SbRow>::inter_block
+     6.18%  enc-new  [kernel.kallsyms]  [k] _copy_to_iter
+     5.75%  enc-new  enc-new            [.] <craft_video::vp9::encode::tile::SbRow>::cost::{closure#1}
+     4.78%  enc-new  enc-new            [.] craft_video::vp9::encode::probs::emit
+     3.61%  enc-new  enc-new            [.] <craft_video::vp9::encode::transform::Quant>::levels
+     2.54%  enc-new  enc-new            [.] <craft_video::vp9::encode::tile::SbRow>::tokens
+     2.50%  enc-new  libc.so.6          [.] 0x000000000018984a
+     2.24%  enc-new  enc-new            [.] craft_video::vp9::encode::mc::filt8
+     1.84%  enc-new  [kernel.kallsyms]  [k] do_user_addr_fault
+     1.49%  enc-new  [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore
+     1.49%  enc-new  enc-new            [.] <craft_video::vp9::encode::tile::SbRow>::search
+     1.35%  enc-new  [kernel.kallsyms]  [k] kernel_init_pages
+     1.23%  enc-new  enc-new            [.] craft_video::vp9::encode::tile::mv_cost
+     1.21%  enc-new  enc-new            [.] <craft_video::vp9::encode::mc::PhasePlanes>::block
+     1.03%  enc-new  enc-new            [.] <&craft_video::vp9::encode::filter_luma::{closure#2} as core::ops::function::FnMut<(u8,)>>::call_mut
+     0.93%  enc-new  enc-new            [.] craft_video::vp9::encode::write_tiles
+     0.89%  enc-new  enc-new            [.] <craft_video::vp9::encode::tile::SbRow>::mv_refs
+     0.79%  enc-new  enc-new            [.] craft_video::vp9::encode::mc::predict
