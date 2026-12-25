@@ -33,6 +33,7 @@ use crate::reads::ReadFiles;
 mod damage;
 mod dependencies;
 mod held;
+mod nested;
 
 pub use damage::{Damage, DrawnRects};
 
@@ -804,7 +805,7 @@ pub fn layer_key(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bo
     if history_unkeyable(layer, None) {
         return None;
     }
-    key_with(ctx, layer, scale, draft, blur, false)
+    key_with(ctx, layer, scale, draft, blur)
 }
 
 /// Cache key for a layer's *input* at the context time: source → masks → its first `effects`
@@ -814,7 +815,7 @@ pub fn input_key(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bo
     if layer.switches.adjustment || history_unkeyable(layer, Some(effects)) {
         return None;
     }
-    let base = key_any(ctx, layer, scale, draft, blur, true, EffectScope::First(effects))?;
+    let base = key_any(ctx, layer, scale, draft, blur, Sources::Footage, EffectScope::First(effects))?;
     let mut h = KeyHasher(base ^ 0x5bd1_e995_7a3c_11d3);
     effects.hash(&mut h);
     Some(h.finish())
@@ -887,6 +888,17 @@ pub(crate) fn has_expression(g: &PropGroup) -> bool {
     })
 }
 
+/// Which layers get a cache key, beside those whose source is drawn from the project alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sources {
+    /// Those of stills and image sequences ([`cached_footage`]).
+    Stills,
+    /// Those of any footage.
+    Footage,
+    /// A precomp layer, whose picture of its comp has this key.
+    Nested(u64),
+}
+
 /// How far the effect stack reaches into a cache key. [`EffectScope::Footprint`] keys an
 /// adjustment layer's footprint — its source through its masks, without any effects — so the
 /// stack must not reach the key at all (#687).
@@ -907,14 +919,14 @@ pub fn footprint_key(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur
     // effect (Noise on a finishing adjustment layer) must not re-key it every frame (on the GPU,
     // a full-frame re-upload per frame). Shutter, paint, the comp scene and effect dependencies
     // stay out of this key too; a mask still does.
-    Some(derive(key_any(ctx, layer, scale, draft, blur, false, EffectScope::Footprint)?, 0xf007_9417))
+    Some(derive(key_any(ctx, layer, scale, draft, blur, Sources::Stills, EffectScope::Footprint)?, 0xf007_9417))
 }
 
-fn key_with(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, footage: bool) -> Option<u64> {
+fn key_with(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool) -> Option<u64> {
     if layer.switches.adjustment {
         return None;
     }
-    key_any(ctx, layer, scale, draft, blur, footage, EffectScope::All)
+    key_any(ctx, layer, scale, draft, blur, Sources::Stills, EffectScope::All)
 }
 
 // Keep the same Debug representation as cloning the group and removing later effects.
@@ -969,7 +981,7 @@ fn effect_prefix_preserves_debug_key_material() {
 
 /// `blur`: the layer is motion blurred in this render (`Renderer::mb_on`). `effects`: how far
 /// the effect stack reaches into the key (see [`EffectScope`]).
-fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, footage: bool, effects: EffectScope) -> Option<u64> {
+fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, sources: Sources, effects: EffectScope) -> Option<u64> {
     let mut h = KeyHasher(0xcbf2_9ce4_8422_2325);
     ctx.comp.frame_rate.as_f64().to_bits().hash(&mut h);
     ctx.comp.enable_frame_blending.hash(&mut h);
@@ -981,7 +993,7 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
             hash_debug(&mut h, s);
         }
         LayerSource::Text | LayerSource::Shape => {}
-        LayerSource::Footage { item } if footage || cached_footage(ctx, ctx.media_item(layer, *item)) => {
+        LayerSource::Footage { item } if sources == Sources::Footage || cached_footage(ctx, ctx.media_item(layer, *item)) => {
             let item = ctx.media_item(layer, *item);
             let it = ctx.project.item(item)?;
             let ItemKind::Footage(f) = &it.kind else { return None };
@@ -1009,6 +1021,10 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
             ctx.comp.enable_frame_blending.hash(&mut h);
             hash_blend_spans(&mut h, ctx, layer);
         }
+        LayerSource::Comp { .. } => match sources {
+            Sources::Nested(picture) => picture.hash(&mut h),
+            _ => return None,
+        },
         _ => return None,
     }
     // Bit depth and colour management change the pixels.

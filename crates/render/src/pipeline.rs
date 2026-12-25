@@ -273,6 +273,7 @@ impl<'a> Renderer<'a> {
             profile: None,
             accel: None,
             clip: None,
+            job: None,
             depth: 0,
             pipe: color::Pipe::of(&project.settings),
             outer: None,
@@ -1192,55 +1193,7 @@ impl<'a> Renderer<'a> {
                 let px = self.pipe.quantize_px([c[0], c[1], c[2], 1.0]);
                 Some(Buf { img: Image::filled(w, h, px), offset: [0.0; 2], scale: s })
             }
-            LayerSource::Comp { item } => {
-                if self.comp_contains(*item, ctx.comp_id) {
-                    return None;
-                }
-                // A composition proxy (a rendered still or movie) stands in for the comp. It is
-                // decoded like footage: its Separate Fields, Invert Alpha and Interpret As Linear
-                // Light settings and the layer's Frame Blending apply. Nothing before the nested
-                // comp starts or after it ends.
-                let lt = ctx.nested_time(layer);
-                if !self.project.comp(*item).is_some_and(|nc| nc.covers(lt)) {
-                    return None;
-                }
-                if let Some(pf) = self.proxy_for(*item)
-                    && let Some(nc) = self.project.comp(*item)
-                {
-                    let Some(img) = self.required(|| self.footage_frame(ctx, layer, *item, pf, lt, None)) else {
-                        self.note_picture_failure(pf);
-                        return None;
-                    };
-                    return Some(self.footage_buf(img, pf, nc.width, nc.height, false));
-                }
-                // Essential Properties overrides render the nested comp with this instance's
-                // values.
-                let ov = essential_overrides(ctx, layer);
-                let tmp = if ov.is_empty() { None } else { effectcraft_project::essential::with_overrides(self.project, *item, &ov) };
-                // Preserve resolution when nested: drawn at full size even when this comp renders
-                // smaller (the buffer's scale places it).
-                let full = s < 1.0 && self.project.comp(*item).is_some_and(|nc| nc.preserve_resolution);
-                let bs = if full { 1.0 } else { s };
-                let base = self.nested_through(ctx, layer);
-                let base = Renderer { opts: RenderOpts { scale: bs, ..base.opts }, ..base };
-                let sub = match &tmp {
-                    Some(p) => Renderer { project: p, cycle_checks: None, ..base },
-                    None => base,
-                };
-                // Frame blending between the nested comp's frames (time-stretched/remapped).
-                let mode = frame_blend_mode(ctx, layer);
-                if mode != FrameBlend::Off
-                    && let Some(nc) = self.project.comp(*item)
-                {
-                    let (i, w) = frame_position(lt, nc.frame_rate);
-                    if w > 1e-6 {
-                        let a = sub.comp_frame(*item, nc.frame_rate.tick_of(i));
-                        let b = sub.comp_frame(*item, nc.frame_rate.tick_of(i + 1));
-                        return Some(Buf { img: blend_frames(mode, &a, &b, w as f32), offset: [0.0; 2], scale: bs });
-                    }
-                }
-                Some(Buf { img: sub.comp_frame(*item, lt), offset: [0.0; 2], scale: bs })
-            }
+            LayerSource::Comp { item } => self.kept_for_job(self.nested_source_key(ctx, layer), |r| r.nested_source(ctx, layer, *item)),
             LayerSource::Footage { item } => {
                 let item = ctx.media_item(layer, *item);
                 let it = self.project.item(item)?;
@@ -1302,6 +1255,58 @@ impl<'a> Renderer<'a> {
                 .map(|c| self.authored(shapes::render_in(ctx, layer, c, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer)))),
             _ => None,
         }
+    }
+
+    /// The picture precomp layer `layer` takes from comp `item`.
+    fn nested_source(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId) -> Option<Buf> {
+        let s = self.opts.scale;
+        if self.comp_contains(item, ctx.comp_id) {
+            return None;
+        }
+        // A composition proxy (a rendered still or movie) stands in for the comp. It is
+        // decoded like footage: its Separate Fields, Invert Alpha and Interpret As Linear
+        // Light settings and the layer's Frame Blending apply. Nothing before the nested
+        // comp starts or after it ends.
+        let lt = ctx.nested_time(layer);
+        if !self.project.comp(item).is_some_and(|nc| nc.covers(lt)) {
+            return None;
+        }
+        if let Some(pf) = self.proxy_for(item)
+            && let Some(nc) = self.project.comp(item)
+        {
+            let Some(img) = self.required(|| self.footage_frame(ctx, layer, item, pf, lt, None)) else {
+                self.note_picture_failure(pf);
+                return None;
+            };
+            return Some(self.footage_buf(img, pf, nc.width, nc.height, false));
+        }
+        // Essential Properties overrides render the nested comp with this instance's
+        // values.
+        let ov = essential_overrides(ctx, layer);
+        let tmp = if ov.is_empty() { None } else { effectcraft_project::essential::with_overrides(self.project, item, &ov) };
+        // Preserve resolution when nested: drawn at full size even when this comp renders
+        // smaller (the buffer's scale places it).
+        let full = s < 1.0 && self.project.comp(item).is_some_and(|nc| nc.preserve_resolution);
+        let bs = if full { 1.0 } else { s };
+        let base = self.nested_through(ctx, layer);
+        let base = Renderer { opts: RenderOpts { scale: bs, ..base.opts }, ..base };
+        let sub = match &tmp {
+            Some(p) => Renderer { project: p, cycle_checks: None, ..base },
+            None => base,
+        };
+        // Frame blending between the nested comp's frames (time-stretched/remapped).
+        let mode = frame_blend_mode(ctx, layer);
+        if mode != FrameBlend::Off
+            && let Some(nc) = self.project.comp(item)
+        {
+            let (i, w) = frame_position(lt, nc.frame_rate);
+            if w > 1e-6 {
+                let a = sub.comp_frame(item, nc.frame_rate.tick_of(i));
+                let b = sub.comp_frame(item, nc.frame_rate.tick_of(i + 1));
+                return Some(Buf { img: blend_frames(mode, &a, &b, w as f32), offset: [0.0; 2], scale: bs });
+            }
+        }
+        Some(Buf { img: sub.comp_frame(item, lt), offset: [0.0; 2], scale: bs })
     }
 
     /// `read`, a footage read a strict render ([`Renderer::vector_failure`]) requires, tried once
@@ -1937,6 +1942,11 @@ impl<'a> Renderer<'a> {
     ) -> Option<(Arc<Buf>, Option<u64>, Arc<ReadFiles>)> {
         let key = self.cache.and_then(|_| cache::layer_key(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer)));
         let key = self.content_key(ctx, layer, self.clipped_key(ctx, layer, key));
+        let nested = if key.is_none() { self.nested_content_key(ctx, layer) } else { None };
+        let key = key.or(nested);
+        if nested.is_some() {
+            self.note_unkeyed();
+        }
         if let Some((b, files)) = self.cached(key) {
             if let Some(t) = timing.as_deref_mut() {
                 t.cached = true;
@@ -1949,9 +1959,12 @@ impl<'a> Renderer<'a> {
         let (buf, files) = self.recorded(key, |r| {
             // (what expressions read while it is made, at shutter times too, goes to its files)
             let ctx = &r.with_reads(ctx);
-            let buf = r.effect_source(ctx, layer)?;
+            // (the picture a layer that holds still is made of is not wanted again)
+            let source = Renderer { job: r.job.filter(|_| nested.is_none()), ..*r };
+            let buf = source.effect_source(ctx, layer)?;
             Some(r.apply_effects_timed(ctx, layer, buf, false, usize::MAX, timing.map(|t| &mut t.effects)))
         });
+        let files = if nested.is_some() { self.unkeyed(&files) } else { files };
         let (buf, files) = self.keep(key, Arc::new(buf?), &files);
         Some((buf, key, files))
     }

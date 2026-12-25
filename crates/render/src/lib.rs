@@ -98,6 +98,9 @@ pub struct Renderer<'a> {
     pub accel: Option<&'a dyn Accelerator>,
     /// The part of the frame to draw ([`Renderer::comp_region`]).
     clip: Option<color::PxRect>,
+    /// The job this frame is one of, when its frames share the pictures of nested comps: a
+    /// number no other job over the same [`Renderer::cache`] has, for an unchanged project.
+    pub job: Option<u64>,
     /// Current nesting depth (precomp recursion guard).
     depth: usize,
     /// The project's colour pipeline (bit depth, working space, linear blending).

@@ -259,6 +259,28 @@ impl Beside {
 pub(crate) struct Held<T> {
     last: Mutex<Option<Last<T>>>,
     rects: DrawnRects,
+    looks: Mutex<Looks>,
+}
+
+/// Batches looked at for frames that change in part. After some in which none did, only now and
+/// then: a comp that moves all over goes on doing so.
+#[derive(Default)]
+struct Looks {
+    in_vain: u32,
+    skip: u32,
+}
+
+impl Looks {
+    fn due(&mut self) -> bool {
+        let due = self.skip == 0;
+        self.skip = self.skip.saturating_sub(1);
+        due
+    }
+
+    fn found(&mut self, any: bool) {
+        self.in_vain = if any { 0 } else { self.in_vain + 1 };
+        self.skip = if self.in_vain > 2 { (1 << (self.in_vain - 2).min(4)) - 1 } else { 0 };
+    }
 }
 
 struct Last<T> {
@@ -270,7 +292,7 @@ struct Last<T> {
 
 impl<T> Held<T> {
     pub fn new() -> Held<T> {
-        Held { last: Mutex::new(None), rects: DrawnRects::default() }
+        Held { last: Mutex::new(None), rects: DrawnRects::default(), looks: Mutex::default() }
     }
 }
 
@@ -308,6 +330,8 @@ pub(crate) struct Cx<'a> {
     /// and transform-only layers render once per job (the GPU compositor then uploads them
     /// once). One per compositor; the job's own (dropped with it) or a Render Queue run's.
     caches: Caches<'a>,
+    /// This job's own ([`Renderer::job`]).
+    number: u64,
     /// The compositor the job renders on, once chosen ([`Cx::backend`]).
     choice: Mutex<Option<Choice>>,
     /// GPU frames rendered at once and why, once settled ([`Cx::gpu_inflight`]).
@@ -367,6 +391,9 @@ impl Phases {
         (self.used.load(std::sync::atomic::Ordering::Relaxed) & (1 << stage as u8) != 0).then(|| self.seconds(stage))
     }
 }
+
+/// Jobs so far.
+static JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// A job's layer caches: its own, or those of the Render Queue run it belongs to.
 enum Caches<'a> {
@@ -461,6 +488,7 @@ impl<'a> Cx<'a> {
             project,
             object_matte_warning: std::sync::Once::new(),
             caches,
+            number: JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             choice: Mutex::new(None),
             gpu_frames: Mutex::new(None),
             gpu_rendered: Default::default(),
@@ -640,6 +668,8 @@ impl<'a> Cx<'a> {
         r.expr = self.job.expr;
         r.accel = self.job.accel;
         r.cache = Some(self.caches.of(on));
+        // (a read that fails unnoticed may make a picture a one-off)
+        r.job = self.job.options.strict_footage.then_some(self.number);
         r.object_matte_warning = self.job.options.object_matte_warning.or(Some(&self.object_matte_warning));
         r
     }
@@ -667,10 +697,33 @@ impl<'a> Cx<'a> {
             }
             out
         } else {
+            self.draw_nested(comp, &ks);
             self.render_frames(ks, |k, on| self.frame_on(comp, k, on), f)
         };
         self.phases.add(Stage::Render, t);
         out
+    }
+
+    /// Draw once the nested comps that several of the frames `ks`, about to render side by side,
+    /// show alike.
+    fn draw_nested(&self, comp: &Comp, ks: &[u64]) {
+        let Some(on) = self.choice().map(|c| c.renderer).filter(|_| ks.len() > 1) else { return };
+        let r = self.renderer_on(on);
+        let times: Vec<Tick> = ks
+            .iter()
+            .flat_map(|k| match self.job.settings.sample(comp, *k) {
+                FrameSample::Progressive(t) => [Some(t), None],
+                FrameSample::Fields { first, second, .. } => [Some(first), Some(second)],
+            })
+            .flatten()
+            .collect();
+        let shared = r.shared_nested(self.job.comp, &times);
+        let draw = |i: u64| {
+            if let Some(layer) = shared.get(i as usize) {
+                r.draw_nested(self.job.comp, *layer);
+            }
+        };
+        map_frames_while((0..shared.len() as u64).collect(), self.inflight(), || self.job.accel.is_none_or(|a| a.available()), draw, |_, ()| ());
     }
 
     /// A key of output frame `i`'s picture ([`Renderer::held_key`]; both fields' when it has
@@ -739,7 +792,8 @@ impl<'a> Cx<'a> {
         let runs = self.runs(comp, &ks);
         let before = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().filter(|l| ks.first() == Some(&(l.frame + 1)));
         // Each run's first frame, with what of it is new since the frame before.
-        let renderer = self.part_renderer(comp, w, h);
+        let looks = || held.looks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let renderer = self.part_renderer(comp, w, h).filter(|_| looks().due());
         let time = |k: u64| match self.job.settings.sample(comp, k) {
             FrameSample::Progressive(t) => Some(t),
             FrameSample::Fields { .. } => None,
@@ -762,6 +816,9 @@ impl<'a> Cx<'a> {
             let goes_on = |i: usize| i == 0 && runs[0].0.is_some() && before.as_ref().is_some_and(|b| b.key == runs[0].0);
             (0..runs.len()).map(|i| if goes_on(i) { Damage::Nothing } else { Damage::Whole }).collect()
         };
+        if renderer.is_some() && runs.len() > 1 {
+            looks().found(new.iter().any(|d| *d != Damage::Whole));
+        }
         let firsts = |want: fn(&Damage) -> bool| -> Vec<u64> {
             runs.iter().zip(&new).filter(|(_, d)| want(d)).filter_map(|((_, run), _)| run.first().copied()).collect()
         };
@@ -769,8 +826,10 @@ impl<'a> Cx<'a> {
             let i = runs.iter().position(|(_, run)| run.first() == Some(&k))?;
             if let Damage::Rect(rect) = new[i] { Some(rect) } else { None }
         };
+        let changed = firsts(|d| matches!(d, Damage::Rect(_)));
+        self.draw_nested(comp, &changed);
         let parts: Vec<Option<(PxRect, Vec<u8>)>> = self.render_frames(
-            firsts(|d| matches!(d, Damage::Rect(_))),
+            changed,
             |k, _| Some((part_of(k)?, renderer.as_ref()?.comp_region(self.job.comp, time(k)?, part_of(k)?))),
             |_, part| part.map(|(rect, img)| (rect, self.pixels(&img, comp, channels, rect.x1 - rect.x0, rect.y1 - rect.y0))),
         );
@@ -1119,6 +1178,7 @@ impl<'a> Cx<'a> {
     ) -> Vec<T> {
         // As in `frames`: once the GPU has stopped for good, the rest render in parallel.
         let t = Instant::now();
+        self.draw_nested(comp, &ks);
         let out = self.render_frames(
             ks,
             |k, on| match self.yuv420_frame(comp, k, w, h, on) {
