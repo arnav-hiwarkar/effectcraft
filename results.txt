@@ -1,0 +1,86 @@
+4
+base demo [6000 8] frames=30 wall=9.379s ms/frame=312.64 bytes=818407
+base demo [20000 10] frames=30 wall=9.688s ms/frame=322.95 bytes=2672294
+new demo [6000 8] frames=30 wall=5.511s ms/frame=183.70 bytes=818407
+new demo [20000 10] frames=30 wall=5.424s ms/frame=180.79 bytes=2672294
+base demo [6000 8] frames=30 wall=9.487s ms/frame=316.23 bytes=818407
+base demo [20000 10] frames=30 wall=9.840s ms/frame=328.02 bytes=2672294
+new demo [6000 8] frames=30 wall=5.541s ms/frame=184.71 bytes=818407
+demo [6000 8] SAME
+new demo [20000 10] frames=30 wall=5.329s ms/frame=177.64 bytes=2672294
+demo [20000 10] SAME
+base demo [20000 8] cores 4 frames=45 wall=15.761s ms/frame=350.24 bytes=1856994
+new demo [20000 8] cores 4 frames=45 wall=4.930s ms/frame=109.55 bytes=1856994
+base demo [20000 8] cores 4 frames=45 wall=15.544s ms/frame=345.42 bytes=1856994
+new demo [20000 8] cores 4 frames=45 wall=4.919s ms/frame=109.32 bytes=1856994
+base demo [20000 8] cores 1 frames=45 wall=15.602s ms/frame=346.72 bytes=1856994
+new demo [20000 8] cores 1 frames=45 wall=12.524s ms/frame=278.30 bytes=1856994
+base demo [20000 8] cores 1 frames=45 wall=15.591s ms/frame=346.46 bytes=1856994
+new demo [20000 8] cores 1 frames=45 wall=12.450s ms/frame=276.66 bytes=1856994
+demo cores SAME
+base demo [q15 10 7] frames=9 wall=3.959s ms/frame=439.86 bytes=430204
+new demo [q15 10 7] frames=9 wall=2.245s ms/frame=249.46 bytes=430204
+base demo [q130 8] frames=30 wall=10.693s ms/frame=356.42 bytes=47861
+base demo [q15 10 7] frames=9 wall=3.943s ms/frame=438.14 bytes=430204
+base demo [q70 8] frames=30 wall=12.780s ms/frame=426.02 bytes=102092
+new demo [q15 10 7] frames=9 wall=2.651s ms/frame=294.55 bytes=430204
+demo [q15 10 7] SAME
+new demo [q130 8] frames=30 wall=4.719s ms/frame=157.29 bytes=47861
+new demo [q70 8] frames=30 wall=4.067s ms/frame=135.57 bytes=102092
+base demo [q130 8] frames=30 wall=7.143s ms/frame=238.11 bytes=47861
+base demo [q70 8] frames=30 wall=8.921s ms/frame=297.37 bytes=102092
+new demo [q130 8] frames=30 wall=2.798s ms/frame=93.25 bytes=47861
+demo [q130 8] SAME
+new demo [q70 8] frames=30 wall=2.553s ms/frame=85.10 bytes=102092
+demo [q70 8] SAME
+base demo [q1 8] frames=6 wall=2.280s ms/frame=379.92 bytes=365599
+base demo [q255 8] frames=20 wall=3.363s ms/frame=168.13 bytes=5143
+new demo [q1 8] frames=6 wall=0.989s ms/frame=164.77 bytes=365599
+new demo [q255 8] frames=20 wall=1.172s ms/frame=58.58 bytes=5143
+base demo [q1 8] frames=6 wall=2.668s ms/frame=444.63 bytes=365599
+new demo [q1 8] frames=6 wall=0.975s ms/frame=162.56 bytes=365599
+demo [q1 8] SAME
+base demo [q255 8] frames=20 wall=3.481s ms/frame=174.07 bytes=5143
+new demo [q255 8] frames=20 wall=0.911s ms/frame=45.55 bytes=5143
+demo [q255 8] SAME
+== profile base
+    15.21%  enc-base  enc-base           [.] <craft_video::av1::encode::decide::Decider>::try_tx
+    13.73%  enc-base  enc-base           [.] <craft_video::av1::encode::decide::Decider>::motion_search::{closure#4}
+     9.31%  enc-base  enc-base           [.] craft_video::av1::encode::transform::forward_2d
+     6.80%  enc-base  enc-base           [.] craft_video::av1::encode::loopfilter::loop_filter
+     5.45%  enc-base  enc-base           [.] <craft_video::av1::encode::decide::Decider>::motion_search::{closure#3}
+     4.68%  enc-base  enc-base           [.] craft_video::av1::encode::transform::inverse_2d
+     3.81%  enc-base  enc-base           [.] craft_video::av1::encode::pred::predict_inter
+     3.48%  enc-base  enc-base           [.] craft_video::av1::encode::transform::inverse_2d_n::<5>
+     3.24%  enc-base  enc-base           [.] craft_video::av1::encode::pred::predict_inter::{closure#0}
+     2.82%  enc-base  enc-base           [.] <craft_video::av1::encode::decide::Decider>::partition
+     2.81%  enc-base  enc-base           [.] <craft_video::av1::encode::decide::Decider>::satd
+     2.80%  enc-base  enc-base           [.] <craft_video::av1::encode::decide::Decider>::sse
+     2.53%  enc-base  enc-base           [.] <craft_video::av1::encode::decide::Decider>::search_block::{closure#1}
+     2.49%  enc-base  enc-base           [.] craft_video::av1::encode::pred::half_planes
+     1.70%  enc-base  libc.so.6          [.] 0x00000000001a1efa
+     1.66%  enc-base  enc-base           [.] craft_video::av1::encode::pred::predict_intra
+     1.04%  enc-base  enc-base           [.] <craft_video::av1::encode::writer::TileWriter>::coeffs
+     0.91%  enc-base  enc-base           [.] <craft_video::av1::encode::decide::Decider>::snapshot
+     0.80%  enc-base  libc.so.6          [.] malloc
+== profile new
+    18.58%  enc-new  enc-new            [.] <craft_video::av1::encode::decide::Decider>::try_tx
+    13.67%  enc-new  enc-new            [.] <craft_video::av1::encode::decide::Decider>::motion_search::{closure#4}
+    10.19%  enc-new  enc-new            [.] craft_video::av1::encode::pred::predict_inter
+     8.02%  enc-new  enc-new            [.] craft_video::av1::encode::transform::forward_2d
+     5.98%  enc-new  enc-new            [.] <craft_video::av1::encode::decide::Decider>::motion_search::{closure#3}
+     3.31%  enc-new  enc-new            [.] <craft_video::av1::encode::decide::Decider>::sse
+     3.19%  enc-new  enc-new            [.] <craft_video::av1::encode::decide::Decider>::partition
+     2.91%  enc-new  enc-new            [.] <craft_video::av1::encode::pred::HalfPlanes>::band
+     2.56%  enc-new  enc-new            [.] craft_video::av1::encode::transform::inverse_2d_n::<4, 8>
+     2.52%  enc-new  enc-new            [.] craft_video::av1::encode::transform::inverse_2d_n::<5, 8>
+     2.06%  enc-new  enc-new            [.] craft_video::av1::encode::decide::satd8
+     1.68%  enc-new  enc-new            [.] craft_video::av1::encode::pred::predict_intra
+     1.44%  enc-new  enc-new            [.] craft_video::av1::encode::transform::inverse_2d_n::<3, 8>
+     1.19%  enc-new  libc.so.6          [.] 0x00000000001a1efa
+     1.15%  enc-new  enc-new            [.] <craft_video::av1::encode::writer::TileWriter>::coeffs
+     1.10%  enc-new  enc-new            [.] craft_video::av1::encode::loopfilter::filter
+     0.88%  enc-new  libc.so.6          [.] malloc
+     0.81%  enc-new  enc-new            [.] <&mut craft_video::av1::encode::loopfilter::edges::{closure#0}::{closure#0} as core::ops::function::FnMut<(usize,)>>::call_mut
+     0.74%  enc-new  [kernel.kallsyms]  [k] do_user_addr_fault
+     0.74%  enc-new  enc-new            [.] <[&[u16]; 8]>::try_map::<core::ops::try_trait::NeverShortCircuit<&[u16]>, <core::ops::try_trait::NeverShortCircuit<&[u16]>>::wrap_mut_1<&[u16], craft_video:
