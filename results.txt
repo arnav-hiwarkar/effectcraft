@@ -1,0 +1,19 @@
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+base           demo      prores wall   18.35 user   59.21 sys   5.69 rss   3782MB flt    1978k n1 219.78MB ae4b905100 | export took 18.19 s for 300 frames (16.49 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 17.25 s, encoder
+all            demo      prores wall   15.59 user   48.49 sys   5.27 rss   1229MB flt    2560k n1 219.78MB ae4b905100 | export took 15.50 s for 300 frames (19.35 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 14.45 s, encoder
+fast           demo      prores wall   15.49 user   48.22 sys   5.44 rss   1231MB flt    2748k n1 219.78MB ae4b905100 | export took 15.38 s for 300 frames (19.51 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 14.48 s, encoder
+mi             demo      prores wall   14.17 user   47.58 sys   1.54 rss   1409MB flt     249k n1 219.78MB ae4b905100 | export took 14.11 s for 300 frames (21.26 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 13.16 s, encoder
+fast           demo      prores wall   14.08 user   48.38 sys   5.03 rss   1191MB flt    2382k n1 219.78MB ae4b905100 | export took 14.04 s for 300 frames (21.37 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 12.92 s, encoder
+mi             demo      prores wall   12.88 user   47.84 sys   1.41 rss   1359MB flt     235k n1 219.78MB ae4b905100 | export took 12.78 s for 300 frames (23.48 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 11.97 s, encoder
+base           demo      prores wall   16.68 user   59.38 sys   5.26 rss   3925MB flt    1963k n1 219.78MB ae4b905100 | export took 16.54 s for 300 frames (18.14 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 15.54 s, encoder
+mi             demo      prores wall   12.97 user   48.12 sys   1.49 rss   1422MB flt     231k n1 219.78MB ae4b905100 | export took 12.86 s for 300 frames (23.32 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 11.85 s, encoder
+fast           demo      prores wall   14.11 user   48.41 sys   5.04 rss   1236MB flt    2489k n1 219.78MB ae4b905100 | export took 13.99 s for 300 frames (21.45 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 13.00 s, encoder
