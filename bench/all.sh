@@ -36,6 +36,20 @@ all-*)
   for rep in 1 2 3; do for p in $ps; do for f in $fs; do for b in base basev2 all allv3; do $R $b cli-$b $p $f; done; done; done; done;;
 head-*)
   for rep in 1 2 3; do for f in h264 prores png; do for b in base all h264; do $R $b cli-$b ${1#head-} $f; done; done; done;;
+mem-*|where-*)
+  p=${1#*-}; S=(--project $BENCH/proj/$p.ecproj --comp Main); [ $p = demo ] && S=(--demo --comp "EffectCraft Intro")
+  mkdir -p $BENCH/out/s; o="$BENCH/out/s/f_[#####].png"
+  if [ ${1%-*} = mem ]; then
+    heaptrack -o $BENCH/heap $BENCH/cli-all render "${S[@]}" --out "$o" --format png 2>&1 | tail -4
+    heaptrack_print -f $(ls $BENCH/heap*) -p 1 -a 0 -T 0 -l 0 -n 14 -s 1 2>/dev/null | grep -v "rayon\|/rustc/\|^ *in /\|core::\|alloc::" | cut -c1-230 | head -260
+  else
+    P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
+    $P record -q -F 299 -e cpu-clock -o $BENCH/perf.data $BENCH/cli-all render "${S[@]}" --out "$o" --format png 2>&1 | tail -2
+    # source lines (with what is inlined there) of the hottest addresses
+    $P script -i $BENCH/perf.data -F ip,sym,symoff,dso 2>/dev/null | grep cli-all > $BENCH/ips; wc -l < $BENCH/ips
+    B=0x$(nm $BENCH/cli-all | grep -m1 " [tT] main$" | cut -d' ' -f1); echo "main at $B"
+    $P report -i $BENCH/perf.data --no-children --percent-limit 0.5 --stdio -s srcline 2>/dev/null | grep -v '^#' | grep -v '^$' | head -90
+  fi;;
 codec-*)
   IFS=- read -r _ p f <<<$1
   one() { for b in $2; do $R $b cli-$b $p $f $1; done; }

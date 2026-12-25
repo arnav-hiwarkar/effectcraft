@@ -13,10 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: base, ref: 10wh/base, flags: '' }
-          - { name: all, ref: 10wh/all, flags: '' }
-          - { name: fast, ref: 10wh/all, flags: '', patch: craft-libs-all }
-          - { name: mi, ref: 10wh/mimalloc, flags: '', patch: craft-libs-all }
+          - { name: all, ref: 10wh/all, flags: '', patch: craft-libs-all }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -60,7 +57,7 @@ jobs:
             export RUSTFLAGS="$FLAGS -Cprofile-use=/tmp/all.profdata"
           fi
           cargo build --release -p effectcraft-cli
-        env: { FLAGS: '${{ matrix.flags }}', PGO: '${{ matrix.pgo }}' }
+        env: { FLAGS: '${{ matrix.flags }}', PGO: '${{ matrix.pgo }}', CARGO_PROFILE_RELEASE_DEBUG: '1', CARGO_PROFILE_RELEASE_STRIP: 'none' }
       - run: cp target/release/effectcraft-cli cli-${{ matrix.name }}
       - uses: actions/upload-artifact@v4
         with:
@@ -70,7 +67,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [codec-title-hevc, codec-title-webm, codec-title-av1, codec-title-h264, codec-title-prores, codec-cards-hevc, codec-cards-webm, codec-cards-av1, codec-cards-h264, codec-cards-prores, codec-moving-hevc, codec-moving-webm, codec-moving-av1, codec-moving-h264, codec-moving-prores, codec-demo-hevc, codec-demo-webm, codec-demo-av1, codec-demo-h264, codec-demo-prores] }
+      matrix: { part: [mem-demo, mem-grid, where-demo, where-grid] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -79,7 +76,7 @@ jobs:
         with: { path: b, merge-multiple: true }
       - run: |
           sudo apt-get update -q
-          sudo apt-get install -qy libfontconfig1 libasound2t64 libjemalloc2 libmimalloc2.0 libtcmalloc-minimal4t64
+          sudo apt-get install -qy libfontconfig1 libasound2t64 libjemalloc2 libmimalloc2.0 libtcmalloc-minimal4t64 heaptrack
           sudo apt-get install -qy linux-tools-$(uname -r) || sudo apt-get install -qy linux-tools-azure
           sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           chmod +x b/cli-*
