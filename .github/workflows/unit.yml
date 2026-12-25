@@ -12,7 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: gops, ref: 10wh/gops-bitrate, args: '-p effectcraft-export' }
+          - { name: blur, ref: 10wh/blur-strips, args: '-p effectcraft-raster -p effectcraft-render' }
+          - { name: blur-fx, ref: 10wh/blur-strips, args: '-p effectcraft-effects' }
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env: { CARGO_PROFILE_DEV_DEBUG: '0' }
