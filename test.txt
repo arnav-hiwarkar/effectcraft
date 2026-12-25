@@ -1,0 +1,1404 @@
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:11:1
+   |
+11 | repository = "https://github.com/storytold/effectcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 1 warning
+    Updating crates.io index
+warning: profile package spec `filmcraft-av1` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+warning: profile package spec `filmcraft-dnx` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-dng`
+warning: profile package spec `filmcraft-h264` in profile `dev` did not match any packages
+warning: profile package spec `filmcraft-hevc` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-geom`
+warning: profile package spec `filmcraft-vp9` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+   Compiling bytemuck v1.25.2
+   Compiling flate2 v1.1.10
+   Compiling lazy_static v1.5.1
+   Compiling serde_json v1.0.154
+   Compiling paste v1.0.15
+   Compiling num-complex v0.4.6
+   Compiling libm v0.2.16
+   Compiling pulp v0.22.3
+   Compiling raw-cpuid v11.6.0
+   Compiling reborrow v0.5.5
+   Compiling pulp-wasm-simd-flag v0.1.1
+   Compiling zune-inflate v0.2.54
+   Compiling lebe v0.5.3
+   Compiling bit_field v0.10.3
+   Compiling symphonia-core v0.6.1
+   Compiling weezl v0.1.12
+   Compiling quick-error v2.0.1
+   Compiling craft-media v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-geom v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/geom)
+   Compiling fax v0.2.7
+   Compiling regex-lite v0.1.9
+   Compiling exr v1.74.2
+   Compiling symphonia-metadata v0.6.1
+   Compiling tiff v0.11.3
+   Compiling effectcraft-color v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/color)
+   Compiling rustix v1.1.6
+   Compiling craft-exr v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling linux-raw-sys v0.12.1
+   Compiling symphonia-common v0.6.1
+   Compiling bitflags v1.3.2
+   Compiling color_quant v1.1.0
+   Compiling image-webp v0.2.4
+   Compiling tempfile v3.27.0
+   Compiling gif v0.14.2
+   Compiling symphonia-core v0.5.5
+   Compiling png v0.18.1
+   Compiling qoi v0.4.1
+   Compiling font-types v0.12.5
+   Compiling image v0.25.10
+   Compiling effectcraft-keyframe v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/keyframe)
+   Compiling craft-ecproj-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-raster v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/raster)
+   Compiling quick-xml v0.41.0
+   Compiling tiny-skia-path v0.12.0
+   Compiling read-fonts v0.41.0
+   Compiling symphonia-metadata v0.5.5
+   Compiling extended v0.1.0
+   Compiling zip v9.9.0
+   Compiling ndarray v0.17.2
+   Compiling tiny-skia v0.12.0
+   Compiling craft-xml v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling find-msvc-tools v0.1.14
+   Compiling shlex v2.0.1
+   Compiling cc v1.5.1
+   Compiling effectcraft-segment v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/segment)
+   Compiling effectcraft-path v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/path)
+   Compiling craft-zip v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling harfrust v0.12.0
+   Compiling skrifa v0.44.0
+   Compiling effectcraft-project v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/project)
+   Compiling effectcraft-text v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/text)
+   Compiling effectcraft-track v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/track)
+   Compiling blake3 v1.8.7
+   Compiling craft-mesh v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling symphonia-format-riff v0.6.1
+   Compiling symphonia-utils-xiph v0.5.5
+   Compiling symphonia-format-caf v0.6.1
+   Compiling symphonia-codec-vorbis v0.6.1
+   Compiling symphonia-format-isomp4 v0.6.1
+   Compiling symphonia-codec-alac v0.6.1
+   Compiling symphonia-format-ogg v0.6.1
+   Compiling symphonia-bundle-flac v0.6.1
+   Compiling symphonia-format-mkv v0.6.1
+   Compiling symphonia-codec-aac v0.6.1
+   Compiling craft-tiff v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling symphonia-codec-adpcm v0.6.1
+   Compiling symphonia-codec-pcm v0.6.1
+   Compiling symphonia-bundle-mp3 v0.6.1
+   Compiling alloc-no-stdlib v3.0.0
+   Compiling alloc-stdlib v0.3.0
+   Compiling symphonia v0.6.1
+   Compiling effectcraft-model v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/model)
+   Compiling effectcraft-effects v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/effects)
+   Compiling craft-video v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling tinyvec v1.13.3
+   Compiling constant_time_eq v0.4.2
+   Compiling unicode-normalization v0.1.25
+   Compiling craft-audio v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling brotli-decompressor v6.4.0
+   Compiling craft-timeline v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-geom v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-vectorcraft-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-pcraft-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling ruzstd v0.9.1
+   Compiling unicode-properties v0.1.4
+   Compiling stringprep v0.1.5
+   Compiling craft-doc v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-pathops v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling filmcraft-time v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling craft-metadata v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-render v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/render)
+   Compiling craft-raw v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling read-fonts v0.44.0
+   Compiling craft-frame v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-psd v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling filmcraft-color v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling craft-dds v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling roxmltree v0.21.2
+   Compiling craft-tga v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-jpeg v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-y4m v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling ryu v1.0.23
+   Compiling jpeg-encoder v0.7.1
+   Compiling craft-image-codecs v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling pdf-writer v0.15.0
+   Compiling craft-media-source v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-svg v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling filmcraft-frame v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling skrifa v0.47.0
+   Compiling filmcraft-dng v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling hayro-syntax v0.7.2 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling symphonia-bundle-flac v0.5.5
+   Compiling symphonia-codec-vorbis v0.5.5
+   Compiling symphonia-format-ogg v0.5.5
+   Compiling symphonia-format-isomp4 v0.5.5
+   Compiling symphonia-format-riff v0.5.5
+   Compiling symphonia-bundle-mp3 v0.5.5
+   Compiling symphonia-codec-pcm v0.5.5
+   Compiling symphonia-codec-aac v0.5.5
+   Compiling symphonia-codec-alac v0.5.5
+   Compiling craft-hdr v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-dpx v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-sniff v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-eps v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling filmcraft-media v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling craft-ps v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling symphonia v0.5.5
+   Compiling craft-pdf v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-svg v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/svg)
+   Compiling craft-gif v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling filmcraft-matroska v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling filmcraft-isobmff v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling filmcraft-bitstream v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling filmcraft-codecs v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling effectcraft-pdf v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/pdf)
+   Compiling effectcraft-psd v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/psd)
+   Compiling craft-webp v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-docpath v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-media v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/media)
+   Compiling effectcraft-export v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/export)
+    Finished `test` profile [unoptimized] target(s) in 5m 19s
+     Running unittests src/lib.rs (target/debug/build/effectcraft-export/4f55f8fbfe6d637c/out/effectcraft_export-4f55f8fbfe6d637c)
+
+running 119 tests
+test encode::tests::mov_window_keeps_errors_in_place_and_limits_large_frames ... ok
+test encode::tests::mov_batch_holds_to_the_cpu_cap_across_windows ... ok
+test encode::tests::parallel_encodes_take_turns_with_renders_under_a_cpu_cap ... ok
+test encode::tests::prores_samples_match_round_at_every_half_step_and_its_neighbours ... ok
+test encode::tests::mov_window_matches_serial_packets_in_frame_order ... ok
+test encode::tests::yuv_of_primaries ... ok
+test exr_out::tests::chromaticities_are_written_only_when_given ... ok
+test encode::tests::yuv420_matches_the_reference ... ok
+test encode::tests::round_pos_is_round ... ok
+test exr_out::tests::half_clamps_over_range_samples_to_the_largest_half ... ok
+test exr_out::tests::short_data_is_padded_not_a_panic ... ok
+test exr_out::tests::the_default_matches_the_small_lossless_preset_byte_for_byte ... ok
+test hevc_av1::tests::codec_options_map_to_encoder_settings ... ok
+test hevc_av1::tests::full_cells_match_the_same_pixels_with_an_odd_border ... ok
+test hevc_av1::tests::hevc_budget_counts_held_planes_once_and_every_packet ... ok
+test exr_out::tests::every_compression_and_depth_round_trips ... ok
+test hevc_av1::tests::hevc_rejects_unbounded_or_incomplete_groups ... ok
+test hevc_av1::tests::hevc_stop_request_ends_the_replay_of_a_cached_prefix ... ok
+test hevc_av1::tests::ten_bit_half_codes_round_after_scaling ... ok
+test hevc_av1::tests::ten_bit_planes_scale_eight_bit_ones ... ok
+test out::diagnostic_goes_to_a_sink_outside_the_strict_budget ... ok
+test out::diagnostic_preserves_existing_log_access_and_refuses_read_only_logs ... ok
+test out::diagnostic_replaces_a_link_instead_of_writing_through_it ... ok
+test out::diagnostic_replacing_a_hard_linked_log_keeps_its_mode ... ok
+test out::storage::cleanup_tests::cancellation_removes_new_outputs_and_cleanup_directories ... ok
+test out::storage::cleanup_tests::cleanup_preparation_failure_prevents_frame_creation ... ok
+test out::storage::cleanup_tests::cleanup_preserves_an_occupied_recovery_slot ... ok
+test out::storage::cleanup_tests::cleanup_rechecks_the_file_taken_from_the_output_name ... ok
+test out::storage::cleanup_tests::cleanup_reports_each_unverifiable_path ... ok
+test out::storage::cleanup_tests::cleanup_uses_the_reserved_directory_after_a_move ... ok
+test out::storage::cleanup_tests::failed_publication_reports_new_frames_in_a_moved_directory ... ok
+test out::storage::cleanup_tests::failed_return_names_the_retained_successor_in_the_actual_directory ... ok
+test out::storage::cleanup_tests::final_cleanup_keeps_recovery_data_at_the_reported_path ... ok
+test out::storage::cleanup_tests::final_cleanup_leaves_no_reservations_in_shared_outputs_on_the_temp_volume ... ok
+test out::storage::cleanup_tests::final_cleanup_preserves_an_empty_successor_after_verification ... ok
+test out::storage::cleanup_tests::identity_failure_does_not_leave_a_frame_to_skip_on_retry ... ok
+test out::storage::cleanup_tests::identity_failure_does_not_remove_a_successor ... ok
+test out::storage::cleanup_tests::new_frames_reuse_one_private_cleanup_directory_per_folder ... ok
+test out::storage::cleanup_tests::replaced_cleanup_directory_is_never_reused_or_removed ... ok
+test out::storage::cleanup_tests::strict_replacement_refuses_hard_linked_outputs ... ok
+test out::storage::publication_keeps_an_in_place_edit_made_while_rendering ... ok
+test out::storage::publication_leaves_a_locked_file_alone ... ok
+test out::storage::publication_refuses_an_output_whose_name_moved ... ok
+test out::storage::rollback_keeps_an_in_place_edit_of_a_published_frame ... ok
+test encode::tests::an_audio_mux_write_counts_as_writing ... ok
+test out::storage::rollback_never_restores_through_a_hard_link ... ok
+test out::storage::rollback_undoes_a_partial_write_whatever_it_left ... ok
+test out::storage::stop_between_replacements_restores_the_previous_frames ... ok
+test out::storage::rollback_retains_the_original_when_a_writer_holds_the_frame_lock ... ok
+test out::storage::tests::a_folder_alias_reuses_the_lock_the_job_already_holds ... ok
+test out::storage::tests::a_refused_export_cannot_replace_the_owners_log ... ok
+test out::storage::tests::a_strict_job_still_refuses_a_folder_it_cannot_read_or_lock_for_another_reason ... ok
+test out::storage::tests::a_strict_job_keeps_other_exports_out_of_its_folders_until_it_ends ... ok
+test out::storage::tests::cancellation_leaves_a_successor_of_a_new_file_alone ... ok
+test out::storage::tests::cleanup_accepts_shared_directory_modes ... ok
+test out::storage::tests::cleanup_moves_back_a_directory_that_took_the_output_name ... ok
+test out::storage::tests::a_strict_job_still_writes_where_the_filesystem_cannot_lock_directories ... ok
+test out::storage::tests::dropping_a_job_releases_a_folder_lock_even_with_a_duplicate_handle ... ok
+test out::storage::tests::existing_render_log_updates_preserve_its_mode ... ok
+test out::storage::tests::failed_render_log_rollback_does_not_report_a_stale_backup_path ... ok
+test out::storage::tests::failed_render_log_rollback_keeps_a_private_recovery_copy ... ok
+test out::storage::tests::failed_render_log_update_restores_the_same_inode_and_access ... ok
+test out::storage::tests::failed_rollback_keeps_the_original_bytes_after_output_directory_moves ... ok
+test out::storage::tests::failed_staged_log_write_leaves_no_staging_directory ... ok
+test out::storage::tests::later_successor_rolls_back_an_already_published_frame ... ok
+test out::storage::tests::new_and_symlink_replacing_logs_use_capped_creation_permissions ... ok
+test out::storage::tests::new_log_stays_private_while_staged_then_publishes_and_cleans_up ... ok
+test out::storage::tests::plain_exports_share_a_folder_but_keep_strict_jobs_out ... ok
+test out::storage::tests::replacement_preserves_inode_and_permissions_even_for_group_writable_files ... ok
+test out::storage::tests::rollback_reports_a_changed_destination_and_keeps_its_successor ... ok
+test out::strict_sink_budget_counts_unfinished_files_and_only_charges_growth ... ok
+test hevc_av1::tests::hevc_matches_continuous_encoding_across_gop_boundaries ... ok
+test out::tests::sink_budget_charges_growth_across_files_and_refuses_delivery_past_it ... ok
+test pipeline::tests::a_cpu_cap_bounds_the_images_waiting_to_encode ... ok
+test pipeline::tests::a_cap_above_the_frame_count_renders_them_all ... ok
+test pipeline::tests::a_gpu_lost_after_the_start_is_reported_apart_from_the_initial_choice ... ok
+test pipeline::tests::a_failing_frame_does_not_hold_up_the_rest ... ok
+test pipeline::tests::a_job_that_chose_the_cpu_is_not_capped ... ok
+test pipeline::tests::a_job_that_chose_the_cpu_after_measuring_the_gpu_caps_its_frames ... ok
+test pipeline::tests::a_small_first_batch_settles_the_renderer_before_emitting_frames ... ok
+test pipeline::tests::auto_cpu_frames_fit_half_the_free_memory ... ok
+test pipeline::tests::a_one_off_exports_caches_take_the_budget_it_is_given ... ok
+test pipeline::tests::auto_gpu_frames_settle_after_the_first_gpu_frame ... ok
+test pipeline::tests::auto_gpu_frames_follow_the_memory_budget ... ok
+test exr_out::tests::frames_are_scan_lines_with_the_chosen_compression ... ok
+test out::storage::tests::diagnostic_new_log_honors_umask_and_caps_world_write ... ok
+test pipeline::tests::cap_one_on_a_single_thread_does_not_deadlock ... ok
+test pipeline::tests::cpu_inflight_is_off_unless_a_positive_number ... ok
+test pipeline::tests::crop_and_pad ... ok
+test pipeline::tests::crop_resize_dimensions_match_the_output_module ... ok
+test pipeline::tests::crop_resize_zero_and_extreme_sizes_stay_bounded ... ok
+test pipeline::tests::dithered_premultiplied_colour_never_exceeds_alpha ... ok
+test pipeline::tests::cpu_cap_holds_and_combines_with_the_gpu_cap ... ok
+test pipeline::tests::export_shares_exactly_the_layers_whose_switches_stay_the_same ... ok
+test pipeline::tests::frames_render_beside_the_encoder ... ok
+test pipeline::tests::encoding_is_not_capped_with_the_render ... ok
+test pipeline::tests::gpu_frames_come_from_the_environment_the_setting_or_auto ... ok
+test pipeline::tests::capped_frames_keep_their_order ... ok
+test pipeline::tests::gpu_inflight_override_is_a_positive_number_or_ignored ... ok
+test pipeline::tests::high_quality_resize_matches_individual_samples_bit_for_bit ... ok
+test pipeline::tests::layers_render_once_per_job ... ok
+test pipeline::tests::software_only_projects_are_not_capped ... ok
+test pipeline::tests::gpu_frames_in_flight_respect_the_cap ... ok
+test pipeline::tests::the_encoder_description_names_what_is_written ... ok
+test pipeline::tests::the_log_says_why_a_gpu_project_renders_on_the_cpu_and_on_which_adapter ... ok
+test pipeline::tests::weave_reuses_the_first_field_and_keeps_rows_the_second_cannot_supply ... ok
+test reuse::tests::motion_stops_reuse_but_a_hold_between_cuts_resets_it ... ok
+test reuse::tests::reuse_requires_one_worker_and_room_for_both_png_pairs ... ok
+test reuse::tests::unused_vector_capacity_counts_towards_the_pair_limit ... ok
+test tests::fit_crops_and_pads ... ok
+test tests::gif_dimension_limit_keeps_the_existing_unsupported_error ... ok
+test uncompressed::tests::argb_moves_alpha_first ... ok
+test uncompressed::tests::hostile_sizes_are_errors ... ok
+test uncompressed::tests::rgb_rows_are_padded_to_even_bytes ... ok
+test webm::tests::exports_past_4_gib_become_rf64_or_refuse_aiff ... ok
+test webm::tests::vints_and_ids ... ok
+test pipeline::tests::the_cpu_cap_takes_over_once_the_gpu_stops ... ok
+test pipeline::tests::frames_render_in_parallel_once_the_gpu_stops ... ok
+test pipeline::tests::auto_times_the_cpus_h264_frames_with_their_conversion ... ok
+
+test result: ok. 119 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s
+
+     Running tests/it/main.rs (target/debug/build/effectcraft-export/a0e329463b4ff5ef/out/it-a0e329463b4ff5ef)
+
+running 153 tests
+test av1_encoder::bench::bench_1080p_loop ... ignored
+test av1_encoder::bench::bench_intra ... ignored
+test av1_encoder::bench::bench_lavfi ... ignored
+test av1_encoder::bench::bench_rate_control ... ignored
+test av1_encoder::ffmpeg_oracle::libdav1d_decodes_1080p ... ok
+test av1_encoder::ffmpeg_oracle::libdav1d_decodes_bit_exact ... ok
+test av1_encoder::roundtrip::headers ... ok
+test av1_encoder::roundtrip::intra_8bit_smooth_high_quality ... ok
+test av1_encoder::roundtrip::noise_low_q_exact ... ok
+test av1_encoder::roundtrip::odd_size_inter ... ok
+test av1_encoder::roundtrip::odd_sizes_all_intra ... ok
+test av1_encoder::roundtrip::ten_bit_inter ... ok
+test banding::a_16_bpc_gradient_export_is_dithered ... ok
+test banding::the_export_is_the_same_every_time ... ok
+test banding::the_render_color_depth_reaches_the_render ... ok
+test export_timing::a_failed_export_logs_its_timing_line_too ... ok
+test av1_encoder::roundtrip::inter_moving_pattern ... ok
+test export_timing::a_failed_write_keeps_its_time_in_the_log ... ok
+test export_timing::a_movie_export_reports_where_the_time_went ... ok
+test export_timing::a_stopped_export_has_a_summary_without_a_frame_count ... ok
+test export_timing::an_image_sequence_says_the_stages_are_measured_together ... ok
+test export_timing::gif_and_webm_time_the_stages_they_have ... ok
+test exr_scene_linear::eight_bit_stills_are_unchanged ... ok
+test exr_scene_linear::exr_alpha_only_is_raw_alpha ... ok
+test exr_scene_linear::exr_clip_with_srgb_output_is_unchanged ... ok
+test exr_scene_linear::exr_decodes_pq_and_hlg_outputs ... ok
+test exr_scene_linear::exr_decodes_with_the_output_curve ... ok
+test exr_scene_linear::exr_default_is_rec709_chromaticities ... ok
+test exr_scene_linear::exr_holds_scene_linear_values_in_output_primaries ... ok
+test av1_encoder::roundtrip::bitrate_mode_tracks_target ... ok
+test exr_scene_linear::exr_writes_the_output_spaces_chromaticities ... ok
+test frame_reuse::held_frames_match_frames_made_one_by_one ... ok
+test frame_reuse::png_reuse_survives_misses_separated_by_hits ... ok
+test frame_reuse::repeated_pngs_match_fresh_files_across_skips_and_a_cut ... ok
+test frame_reuse::repeated_prores_samples_match_fresh_movies_with_pcm_across_profiles ... ok
+test h264_gpu_yuv::accelerator_planes_encode_like_the_cpu_conversion ... ok
+test h264_gpu_yuv::deferred_accelerators_keep_the_pass_based_path ... ok
+test exr_scene_linear::exr_ignores_compand_and_tone_mapping ... ok
+test h264_gpu_yuv::frames_the_accelerator_cannot_take_fall_back_to_rgba ... ok
+test h264_gpu_yuv::renders_above_8_bpc_skip_the_planes ... ok
+test h264_gpu_yuv::webm_cancellation_discards_one_batch_of_rendered_frames ... ok
+test hevc_av1_roundtrip::av1_mp4_roundtrip ... ok
+test hevc_av1_roundtrip::av1_webm_with_opus ... ok
+test hevc_av1_roundtrip::cancelling_during_repeated_hevc_gops_discards_the_movie ... ok
+test h264_gpu_yuv::frames_after_the_accelerator_stops_render_on_the_cpu ... ok
+test hevc_av1_roundtrip::hevc_main10_bitrate_mode ... ok
+test hevc_av1_roundtrip::hevc_mp4_roundtrip ... ok
+test export_timing::a_slow_sink_counts_as_writing_time_in_both_webm_paths ... ok
+test hevc_encoder::ffprobe_stream_info ... ok
+test hevc_av1_roundtrip::webm_low_bitrate_opus_modes ... ok
+test hevc_encoder::hvcc_layout ... ok
+test hevc_encoder::high_qp_deblocking ... ok
+test hevc_encoder::inter_8bit_moving_pattern ... ok
+test hevc_encoder::intra_8bit_quality_and_decoders ... ok
+test hevc_encoder::main10_round_trip ... ok
+test hevc_encoder::noise_low_qp ... ok
+test hevc_encoder::odd_dimensions_are_rejected ... ok
+test hevc_encoder::odd_multiple_sizes_and_cropping ... ok
+test hevc_encoder::qp_extremes ... ok
+test mov_audio_sample_positions::native_media_mov_pcm_work_area_preserves_44100_positions ... ok
+test mov_audio_sample_positions::native_media_mov_pcm_work_area_preserves_44117_positions ... ok
+test mov_audio_sample_positions::native_media_mov_pcm_work_area_preserves_48000_positions ... ok
+test mov_field_order::field_render_is_flagged_as_interlaced_in_mov_movies ... ok
+test movie_bytes::h264_movie_bytes_are_pinned ... ok
+test movie_bytes::prores_movie_bytes_are_pinned ... ok
+test hevc_encoder::long_gop_poc_wrap ... ok
+test movie_color::mp4_tags_describe_the_frames ... ok
+test ms_rounded_footage::millisecond_rounded_footage_keeps_its_rate_through_comp_and_render ... ok
+test hevc_encoder::bitrate_mode_hits_target ... ok
+test native_audio_sample_positions::native_media_wav_work_area_preserves_44100_positions ... ok
+test native_audio_sample_positions::native_media_wav_work_area_preserves_44117_positions ... ok
+test native_audio_sample_positions::native_media_wav_work_area_preserves_48000_positions ... ok
+test opus_roundtrip::chirp_mono ... ok
+test opus_roundtrip::ffmpeg_oracle_decodes_ogg_opus ... ok
+test ms_rounded_footage::ntsc_and_variable_rate_footage_is_not_pulled_to_a_round_rate ... ok
+test opus_roundtrip::lowpass_noise_mono ... ok
+test opus_roundtrip::signal_after_silence_and_loud_transient ... ok
+test opus_roundtrip::silence_stays_silent ... ok
+test opus_roundtrip::sine_440_mono ... ok
+test opus_roundtrip::stereo_128k_total ... ok
+test opus_roundtrip::stereo_distinct_channels ... ok
+test prores_color::hdr_renders_reimport_with_their_colours ... ok
+test opus_roundtrip::white_noise_mono ... ok
+test prores_color::prores_colr_describes_the_frames ... ok
+test render_settings::a_job_renders_on_one_compositor ... ok
+test ms_rounded_footage::a_clip_that_changes_rate_part_way_imports_at_the_standard_rate_it_starts_at ... ok
+test render_settings::alpha_only_and_premultiplied ... ok
+test render_settings::budgeted_render_log_does_not_replace_a_missing_composition_error ... ok
+test render_settings::budgeted_render_log_refusal_on_a_successful_render_is_reported ... ok
+test render_settings::cancelled_export_removes_only_files_it_opened ... ok
+test render_settings::cancelling_a_staged_movie_keeps_the_file_now_occupying_its_path ... ok
+test render_settings::crop_resize_preserves_pixels_when_the_cropped_size_is_requested ... ok
+test render_settings::crop_roi_and_resize ... ok
+test render_settings::deferred_audio_chooses_storage_after_mixing ... ok
+test render_settings::a_transfer_bound_gpu_job_renders_on_the_cpu ... ok
+test render_settings::failed_or_panicked_export_removes_only_files_it_opened ... ok
+test render_settings::field_render_interleaves_two_times ... ok
+test render_settings::pulldown_follows_the_cadence ... ok
+test render_settings::render_logs ... ok
+test render_settings::renderer_choice_follows_the_measurement ... ok
+test render_settings::skip_existing_keeps_a_frame_in_the_overflow_folder ... ok
+test render_settings::solo_and_guide_layer_overrides ... ok
+test render_settings::storage_overflow_moves_files_to_the_overflow_folder ... ok
+test render_settings::strict_audio_chooses_storage_at_creation ... ok
+test render_settings::strict_export_publishes_replacements_only_after_the_last_draw ... ok
+test render_settings::strict_export_waits_for_success_before_delivering_files_to_a_sink ... ok
+test render_settings::strict_sink_budget_fails_a_module_that_would_hold_more_and_delivers_nothing ... ok
+test render_settings::wav_and_aiff_channels_and_formats ... ok
+test render_settings::wav_and_aiff_headers_are_byte_exact ... ok
+test render_settings::gpu_cpu_and_measured_jobs_write_the_same_frames ... ok
+test roundtrip::cancel_stops_early ... ok
+test render_settings::wav_and_aiff_keep_previous_audio_on_cancel_and_match_the_sink_on_success ... ok
+test roundtrip::exr_sequence_keeps_values_above_one ... ok
+test roundtrip::exr_sequence_values_at_or_below_one_are_unchanged ... ok
+test roundtrip::gif_matches_the_former_encoder_byte_for_byte ... ok
+test roundtrip::gif_rgba_keeps_background_disposal_and_non_looping ... ok
+test roundtrip::gif_roundtrip ... ok
+test roundtrip::h264_mp4_roundtrip ... ok
+test roundtrip::h264_odd_size_is_cropped_even ... ok
+test roundtrip::image_sequences_roundtrip ... ok
+test render_settings::a_gpu_job_that_measures_no_faster_on_the_cpu_stays_on_the_gpu ... ok
+test roundtrip::movies_carry_resampled_footage_audio ... ok
+test roundtrip::mp4_aac_aligned_packet_edit ... ok
+test roundtrip::mp4_aac_omits_empty_sample_spans ... ok
+test roundtrip::movies_carry_audio ... ok
+test roundtrip::prores_4444_with_alpha ... ok
+test roundtrip::prores_alpha_final_run_is_present_in_exported_movies ... ok
+ProRes MOV roundtrip: fixture setup
+ProRes MOV roundtrip: native export
+ProRes MOV roundtrip: native probe
+ProRes MOV roundtrip: native decode frame 0
+ProRes MOV roundtrip: native decode frame 1
+ProRes MOV roundtrip: native decode frame 2
+ProRes MOV roundtrip: native decode frame 3
+ProRes MOV roundtrip: native decode frame 4
+ProRes MOV roundtrip: native decode frame 5
+ProRes MOV roundtrip: native decode frame 6
+ProRes MOV roundtrip: native decode frame 7
+ProRes MOV roundtrip: native decode frame 8
+ProRes MOV roundtrip: native decode frame 9
+ProRes MOV roundtrip: native decode frame 10
+ProRes MOV roundtrip: native decode frame 11
+ProRes MOV roundtrip: FFmpeg decode frame 0
+ProRes MOV roundtrip: ffprobe metadata
+ProRes MOV roundtrip: complete
+test roundtrip::prores_mov_roundtrip ... ok
+test roundtrip::rendered_aiff_imports_back ... ok
+test roundtrip::wav_and_aiff_audio_only ... ok
+test roundtrip::mp4_aac_partial_packet_edit ... ok
+test roundtrip::webm_with_alpha ... ok
+test roundtrip::webm_vp9_opus_roundtrip ... ok
+test targa_sequence::targa_sequence_round_trips_through_targa_import ... ok
+test uncompressed_mov::uncompressed_rgb_odd_width ... ok
+test roundtrip::exr_compressions_and_bit_depths_round_trip ... ok
+test uncompressed_mov::uncompressed_rgba_straight ... ok
+test vp9_roundtrip::bench_720p ... ignored
+test uncompressed_mov::uncompressed_with_pcm_audio ... ok
+test vp9_roundtrip::ffmpeg_decodes_our_stream ... ok
+test targa_sequence::targa_sequence_writes_the_png_sequence_pixels ... ok
+test vp9_roundtrip::ffmpeg_decodes_inter_frames_like_the_encoder ... ok
+test vp9_roundtrip::inter_frames_decode_exactly ... ok
+test vp9_roundtrip::inter_frames_with_tile_columns_decode_exactly ... ok
+test vp9_roundtrip::inter_frames_are_much_smaller_than_intra ... ok
+test vp9_roundtrip::inter_psnr_rises_with_bitrate ... ok
+test vp9_roundtrip::lossless_is_exact_for_odd_sizes ... ok
+test vp9_roundtrip::wide_frames_use_tile_columns ... ok
+test vp9_roundtrip::lossy_quality_and_size ... ok
+test webm_color::webm_red_decodes_red_through_the_labelled_matrix ... ok
+test webm_color::webm_colour_describes_the_frames ... ok
+test vp9_roundtrip::frames_never_end_in_a_superframe_marker ... ok
+test av1_encoder::roundtrip::bitrate_mode_is_accurate_over_many_groups ... ok
+
+test result: ok. 148 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.88s
+
+     Running unittests src/lib.rs (target/debug/build/effectcraft-raster/291af3deb84f694c/out/effectcraft_raster-291af3deb84f694c)
+
+running 76 tests
+test blur::tests::a_non_finite_edge_pixel_outside_every_window_is_not_counted ... ok
+test blur::tests::flat_image_stays_flat_with_repeat ... ok
+test blur::tests::huge_blur_parameters_do_not_overflow ... ok
+test blur::tests::gaussian_preserves_mass ... ok
+test blur::tests::box_windows_count_repeated_edges_and_take_any_radius ... ok
+test blur::tests::radial_blur_zoom_scales_never_cross_the_centre ... ok
+test blur::tests::radii_sane ... ok
+test blur::tests::huge_sigma_radii_are_capped ... ok
+test blur::tests::unbounded_gaussian_at_a_far_shift_is_exactly_transparent ... ok
+test blur::tests::unbounded_gaussian_at_a_shift_matches_blurring_the_moved_image ... ok
+test blur::tests::unbounded_gaussian_takes_any_sigma ... ok
+test blur::tests::vanishing_or_nan_sigma_leaves_the_image_unchanged ... ok
+test channels3d::tests::crypto_floats_are_finite_and_round_trip ... ok
+test channels3d::tests::crypto_id_at_takes_the_top_coverage_and_layers_resolve_by_suffix ... ok
+test channels3d::tests::crypto_layers_differing_in_case_read_their_own_planes ... ok
+test channels3d::tests::crypto_rank_planes_resolve_ranks_in_order ... ok
+test channels3d::tests::lookup_helpers ... ok
+test channels3d::tests::multipart_channels_are_found_by_their_stored_names ... ok
+test channels3d::tests::murmur3_reference_values ... ok
+test channels3d::tests::needs_resolve_as_the_effects_look_up ... ok
+test cuts::tests::a_static_shot_has_no_cuts ... ok
+test blur::tests::gauss_pass_is_bit_identical_to_the_per_pixel_kernel ... ok
+test flow::tests::a_fine_vector_grid_with_a_huge_window_is_made_coarser ... ok
+test blur::tests::unbounded_gaussian_matches_a_buffer_padded_past_its_reach ... ok
+test cuts::tests::finds_synthetic_cuts_exactly ... ok
+test flow::tests::flow_finds_translation ... ok
+test flow::tests::wide_search_keeps_the_first_tie_and_ignores_nonfinite_costs ... ok
+test inpaint::tests::a_secondary_spill_reports_through_the_input_error_slot ... ok
+test inpaint::tests::a_spill_failure_mid_stream_stops_before_the_next_frame ... ok
+test inpaint::tests::a_spill_leaves_no_file_in_its_folder ... ok
+test flow::tests::a_huge_matching_window_is_held_to_the_cap ... ok
+test blur::tests::passes_match_direct_box_filter ... ok
+test inpaint::tests::a_spill_read_failure_is_an_error_and_never_streamed ... ok
+test inpaint::tests::holemask_roundtrip ... ok
+test inpaint::tests::a_spill_that_cannot_create_its_folder_is_an_error ... ok
+test flow::tests::pixel_motion_beats_frame_mix_on_translation ... ok
+test inpaint::tests::membrane_matches_a_linear_ramp ... ok
+test inpaint::tests::holemask_roundtrips_at_word_boundaries ... ok
+test inpaint::tests::lighting_correction_absorbs_a_brightness_change ... ok
+test inpaint::tests::propagation_stops_after_a_spill_failure ... ok
+test inpaint::tests::spilled_samples_match_the_decoded_frame ... ok
+test inpaint::tests::object_fill_recovers_background_and_is_stable ... ok
+test inpaint::tests::patchmatch_beats_the_membrane_on_texture ... ok
+test scopes::tests::histogram_counts_and_clamp ... ok
+test scopes::tests::luma_coefficients_per_standard ... ok
+test scopes::tests::parade_splits_channels_into_thirds ... ok
+test scopes::tests::vectorscope_places_red_on_its_target ... ok
+test scopes::tests::waveform_of_flat_grey_is_one_line ... ok
+test scopes::tests::waveform_rgb_ramps_follow_columns ... ok
+test scopes::tests::yc_waveform_has_chroma_trace ... ok
+test tests::alpha_bounds_found ... ok
+test tests::bilinear_at_centres_is_exact ... ok
+test tests::dither_keeps_exact_codes_and_averages_the_rest ... ok
+test tests::dithered_conversions_match_the_plain_ones_on_exact_codes ... ok
+test tests::from_rgba8_ignores_a_truncated_trailing_pixel ... ok
+test tests::noise_in_range ... ok
+test tests::padded_bounds_hostile_pad_at_the_api ... ok
+test tests::padded_leaves_legit_pads_untouched ... ok
+test tests::rgba8_roundtrip ... ok
+test tests::thumbnail_matches_sampling_straight_alpha_bytes ... ok
+test tests::u8_levels_expand_to_the_quantised_pixel ... ok
+test warp::tests::a_stencil_whose_source_misses_the_canvas_clears_it ... ok
+test inpaint::tests::surface_and_edge_blend_and_references ... ok
+test warp::tests::bicubic_ringing_stays_a_valid_premultiplied_pixel ... ok
+test warp::tests::accumulate_matches_per_sample_images ... ok
+test warp::tests::clear_tiles_hold_only_transparent_taps ... ok
+test inpaint::tests::the_sink_sees_frames_in_order ... ok
+test warp::tests::downscale_preserves_average ... ok
+test warp::tests::changed_rect_covers_the_changed_pixels ... ok
+test warp::tests::identity_warp_copies ... ok
+test warp::tests::quantize_while_blending_matches_quantizing_after ... ok
+test warp::tests::translate_by_integer ... ok
+test yuv::yuv_rounds_half_codes_up_on_single_pixel_edges ... ok
+test warp::tests::shutter_reuses_visible_levels_across_scale_changes ... ok
+test inpaint::tests::a_spilled_range_fills_exactly_like_one_in_memory ... ok
+test warp::tests::fast_path_matches_reference ... ok
+
+test result: ok. 76 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+     Running unittests src/lib.rs (target/debug/build/effectcraft-render/63c57c6291dc60a1/out/effectcraft_render-63c57c6291dc60a1)
+
+running 646 tests
+test audio::tests::a_failed_chunk_after_readable_ones_keeps_the_peaks_that_read ... ok
+test audio::tests::a_plain_precomp_mixes_the_same_audio_as_its_layers ... ok
+test audio::tests::precomp_of_layers_the_mixer_never_reads_is_pruned ... ok
+test audio::tests::audio_found_by_a_short_route_is_not_hidden_by_a_deep_one ... ok
+test audio::tests::audio_detection_answers_each_comp_once ... ok
+test audio::tests::reversed_layers_resample_a_tone_with_small_error ... ok
+test audio::tests::mixes_layers_with_levels_and_in_out ... ok
+test audio::tests::stretched_layers_resample_a_tone_with_small_error ... ok
+test audio::tests::silent_source_still_evaluates_nested_levels ... ok
+test cache::effect_prefix_preserves_debug_key_material ... ok
+test audio::tests::soundtrack_does_not_trigger_mixing_a_shared_silent_tree ... ok
+test cache::shared_insert_tests::a_buffer_held_elsewhere_is_not_offered_to_the_accountant ... ok
+test cache::shared_insert_tests::a_buffer_rendered_across_a_drop_is_not_written ... ok
+test audio::tests::silent_precomp_can_solo_against_a_tone_on_the_same_source ... ok
+test cache::shared_insert_tests::scan_eviction_prefers_expensive_layers_and_returns_to_lru ... ok
+test cache::shared_insert_tests::the_buffer_kept_first_brings_its_files ... ok
+test cache::shared_insert_tests::the_later_insert_does_not_replace_the_stored_buffer ... ok
+test cache::shared_insert_tests::the_prefetch_store_checks_the_files_of_its_entries ... ok
+test color::tests::assigned_linear_profiles_keep_their_behaviour ... ok
+test cache::shared_insert_tests::a_repeated_layer_scan_over_budget_keeps_reusable_pixels ... ok
+test cache::shared_insert_tests::a_buffer_kept_after_the_purge_of_a_reload_is_not_served ... ok
+test color::tests::linear_profile_float_footage_is_converted_from_its_linear_values ... ok
+test color::tests::copy_converted_is_convert_then_quantize ... ok
+test color::tests::quantize_skips_only_zero_runs ... ok
+test disk_cache::entry_files::tests::frames_that_cant_be_checked_are_not_stored ... ok
+test disk_cache::entry_files::tests::lists_round_trip_and_damage_is_caught ... ok
+test disk_cache::tests::a_block_shorter_than_the_size_it_states_is_rejected ... ok
+test disk_cache::tests::a_cache_folder_in_the_temp_folder_is_made_private_and_never_a_link ... ok
+test disk_cache::tests::a_cancelled_purge_keeps_the_count_of_files_it_could_not_delete ... ok
+test color::tests::entering_linear_blend_keeps_unrounded_values_and_signed_zero ... ok
+test cache::damage::tests::pointwise_effects_make_each_pixel_of_that_pixel_alone ... ok
+test disk_cache::tests::a_folder_that_resolves_into_the_temp_folder_is_made_private ... ok
+test disk_cache::tests::a_large_disk_reserves_at_most_ten_gb ... ok
+test disk_cache::tests::a_nightly_profile_root_holds_the_cache_folders ... ok
+test disk_cache::tests::a_large_plane_set_is_written_plane_by_plane ... ok
+test disk_cache::tests::a_drop_while_a_frame_is_linked_publishes_nothing ... ok
+test disk_cache::tests::a_pending_kind_takes_no_writes_until_its_folder_is_gone ... ok
+test disk_cache::tests::a_plane_entry_without_memory_to_seal_is_skipped_and_the_rest_written ... ok
+test disk_cache::tests::a_plane_write_without_memory_for_its_encoder_is_skipped ... ok
+test disk_cache::tests::a_purge_counts_an_entry_folder_it_cannot_reach ... ok
+test disk_cache::tests::a_purge_counts_the_files_it_could_not_delete ... ok
+test disk_cache::tests::a_purge_drops_queued_writes_and_waits_for_the_one_in_progress ... ok
+test disk_cache::tests::a_purge_keeps_and_counts_a_folder_whose_record_it_cannot_read ... ok
+test disk_cache::tests::a_purge_in_a_folder_it_cannot_list_deletes_what_it_moved_and_says_so ... ok
+test disk_cache::tests::a_purge_left_unfinished_is_deleted_at_the_next_open ... ok
+test disk_cache::tests::a_purge_of_a_cache_folder_removed_from_outside_leaves_nothing ... ok
+test disk_cache::tests::a_purge_never_follows_a_link_out_of_the_cache ... ok
+test disk_cache::tests::a_purge_lists_each_folder_once ... ok
+test disk_cache::tests::a_purge_stopped_while_deleting_in_place_serves_nothing_after_a_reopen ... ok
+test disk_cache::tests::a_purge_whose_ownership_record_fails_deletes_in_place_before_it_returns ... ok
+test disk_cache::tests::a_record_whose_folder_is_gone_is_removed_by_the_next_purge ... ok
+test disk_cache::tests::a_recovery_sweep_cannot_remove_an_ownership_record_before_rename ... ok
+test disk_cache::tests::a_sweep_ending_during_a_read_never_makes_a_hit ... ok
+test disk_cache::tests::a_purge_stops_a_reload_footage_sweep_and_ends_its_drop ... ok
+test disk_cache::tests::a_purge_whose_rename_fails_deletes_in_place_before_it_returns ... ok
+test disk_cache::tests::an_entry_stating_a_size_its_dimensions_do_not_need_is_not_decompressed ... ok
+test disk_cache::tests::an_empty_record_left_by_a_crash_is_removed_once_old ... ok
+test disk_cache::tests::an_entry_of_the_other_frame_format_is_a_miss ... ok
+test color::tests::output_lookup_matches_separate_passes_bit_for_bit ... ok
+test disk_cache::tests::checked_reads_keep_other_frame_formats_but_discard_undecodable_bodies ... ok
+test disk_cache::tests::clear_sets_the_entries_aside_and_delete_removes_them ... ok
+test disk_cache::tests::another_instance_on_the_folder_shares_the_purge ... ok
+test disk_cache::tests::damaged_files_are_misses ... ok
+test disk_cache::tests::concurrent_readers_and_writers ... ok
+test disk_cache::tests::entries_of_a_pending_drop_are_misses ... ok
+test disk_cache::tests::entries_are_encoded_on_the_writer_thread ... ok
+test disk_cache::tests::eviction_goes_down_to_ninety_percent_in_lru_order ... ok
+test disk_cache::tests::dropped_files_take_their_entries_with_them ... ok
+test disk_cache::tests::failed_writes_are_counted ... ok
+test disk_cache::tests::frame_entries_round_trip_and_names_parse ... ok
+test disk_cache::tests::entries_made_before_a_drop_are_refused_after_it ... ok
+test disk_cache::tests::flush_returns_when_no_thread_can_delete_an_unfinished_purge ... ok
+test disk_cache::tests::frame_entries_check_their_files ... ok
+test disk_cache::tests::half_float_frames_too_big_to_read_back_are_not_written ... ok
+test disk_cache::tests::hit_miss_and_exact_round_trip ... ok
+test disk_cache::tests::free_disk_space_caps_the_limit ... ok
+test disk_cache::tests::half_float_frames_round_trip ... ok
+test disk_cache::tests::index_evicts_least_recently_used ... ok
+test disk_cache::tests::layer_disk_keys_need_no_files ... ok
+test disk_cache::tests::layer_writes_queue_within_a_byte_budget ... ok
+test disk_cache::tests::layers_too_big_to_read_back_are_not_written ... ok
+test disk_cache::tests::large_pending_snapshots_remember_overlaps_after_duplicate_drops_end ... ok
+test disk_cache::tests::link_frame_with_hard_links_shares_the_file ... ok
+test disk_cache::tests::layer_entries_check_their_files ... ok
+test disk_cache::tests::link_frame_without_hard_links_leaves_every_file_single_linked ... ok
+test disk_cache::tests::link_frame_serves_a_frame_under_a_new_key ... ok
+test disk_cache::tests::lru_eviction_respects_the_limit ... ok
+test disk_cache::tests::memory_that_cannot_be_had_is_a_miss ... ok
+test disk_cache::tests::music_keeps_the_disk_keys ... ok
+test disk_cache::tests::old_mpeg_blends_are_not_reused_after_restart ... ok
+test disk_cache::tests::no_encode_while_the_disk_has_no_room ... ok
+test disk_cache::tests::only_items_dearer_to_make_than_to_read_are_written ... ok
+test disk_cache::tests::only_folders_a_purge_owns_are_deleted_at_open_or_by_a_purge ... ok
+test disk_cache::tests::plane_entries_round_trip_bit_for_bit ... ok
+test disk_cache::tests::persists_across_restarts_and_clears ... ok
+test disk_cache::tests::previous_renderer_frames_are_not_reused ... ok
+test disk_cache::tests::reload_reads_only_a_short_head_of_plane_entries ... ok
+test disk_cache::tests::renaming_a_model_an_expression_reads_changes_the_disk_key ... ok
+test disk_cache::tests::queued_planes_count_what_they_hold_and_are_written_each ... ok
+test disk_cache::tests::segmentations_round_trip_and_reopen ... ok
+test disk_cache::tests::the_next_purge_finishes_a_cancelled_one ... ok
+test disk_cache::tests::sweep_grows_for_incomplete_lists_and_stops_on_invalid_tags ... ok
+test disk_cache::tests::the_shared_temp_folder_itself_is_refused_as_a_cache_folder ... ok
+test disk_cache::tests::the_record_of_dropped_files_is_bounded ... ok
+test disk_cache::tests::two_purges_at_once_each_delete_their_own_folders ... ok
+test disk_cache::tests::virtual_file_bytes_are_checked_by_the_entries_not_the_keys ... ok
+test disk_cache::tests::frames_are_kept_when_layer_writes_fill_the_queue ... ok
+test fx_host::tests::helper_key_times_are_ascending_on_a_reversed_link_target ... ok
+test masks::tests::a_grid_too_big_is_coarsened_and_keeps_its_padding ... ok
+test masks::tests::crop_removes_asymmetric_padding_and_interpolates_coarse_axes ... ok
+test memory::tests::a_balance_asked_for_during_a_growth_check_is_served ... ok
+test memory::tests::a_budget_lowered_during_a_balance_is_kept ... ok
+test masks::tests::a_coarsened_grid_still_feathers_a_mask_outside_the_buffer ... ok
+test memory::tests::a_burst_of_growth_balances_at_once ... ok
+test memory::tests::a_limit_set_during_the_reading_is_not_replaced_by_it ... ok
+test memory::tests::a_poisoned_balance_lock_does_not_stop_balancing ... ok
+test memory::tests::a_reading_without_answer_makes_earlier_refusals_out_of_date ... ok
+test memory::tests::a_recent_costly_plane_outlives_an_old_cheap_preview_frame ... ok
+test memory::tests::a_thrashing_holder_is_protected ... ok
+test memory::tests::an_expensive_item_outlives_a_cheap_one_of_the_same_age ... ok
+test memory::tests::a_request_over_the_floor_is_limited_by_the_systems_memory ... ok
+test memory::tests::holders_are_held_weakly ... ok
+test memory::tests::holdings_by_name_add_up_to_the_total ... ok
+test memory::tests::least_valuable_first_down_to_the_trim_line ... ok
+test memory::tests::one_holder_may_use_the_whole_budget ... ok
+test memory::tests::protected_items_go_last_and_only_a_bounded_way_over ... ok
+test memory::tests::the_layer_cache_is_trimmed_and_tells_refills ... ok
+test memory::tests::the_process_memory_over_its_limit_trims_the_caches ... ok
+test memory::tests::value_falls_with_time_unused ... ok
+test pipeline::blended_frames_distinguish_mpeg_picture_clocks ... ok
+test reads::tests::a_directory_is_not_a_native_file_stamp ... ok
+test reads::tests::a_file_read_with_two_identities_makes_the_list_incomplete ... ok
+test reads::tests::files_are_listed_once_sorted_by_path ... ok
+test reads::tests::incompleteness_carries_over ... ok
+test reads::tests::modification_times_are_kept_whole ... ok
+test reads::tests::partiality_carries_over ... ok
+test reads::tests::repeated_dependencies_still_merge_read_provenance_and_detect_conflicts ... ok
+test memory::tests::halving_a_full_budget_is_quick ... ok
+test shapes::tests::a_new_merge_paths_needs_no_upgrade ... ok
+test reads::tests::the_list_is_bounded ... ok
+test disk_cache::tests::two_deletions_of_one_folder_meet_harmlessly ... ok
+test shapes::tests::fill_blend_mode_multiply ... ok
+test shapes::tests::composite_does_not_promote_parent_paint_over_a_nested_group ... ok
+test shapes::tests::gradient_stroke_paints_gradient_along_stroke ... ok
+test shapes::tests::merge_add_feeds_fill_below_and_drops_paint_above ... ok
+test shapes::tests::composite_is_shared_by_fill_and_gradient_stroke_paint ... ok
+test shapes::tests::long_repeater_stack_with_cleared_copies_renders ... ok
+test shapes::tests::merge_paths_with_no_paint_below_renders_nothing ... ok
+test shapes::tests::merge_subtract_and_intersect ... ok
+test shapes::tests::merge_paths_below_groups_merges_them_in_every_mode ... ok
+test shapes::tests::merge_paths_saved_before_2175_keeps_the_group_paint ... ok
+test shapes::tests::operators_below_repeater_act_on_copies ... ok
+test shapes::tests::miter_corner_still_fits_its_buffer ... ok
+test shapes::tests::offset_paths_grow_and_shrink_fill ... ok
+test disk_cache::tests::long_sweep_lists_reopen_and_stop_before_pixels ... ok
+test shapes::tests::rect_per_corner_roundness_rounds_the_named_corners ... ok
+test shapes::tests::repeater_then_merge_unites_copies ... ok
+test shapes::tests::reversed_path_direction_cuts_hole_under_non_zero ... ok
+test shapes::tests::repeater_copy_opacity_matches_after_effects ... ok
+test shapes::tests::round_corners_clip_corner_pixels ... ok
+test shapes::tests::repeater_draws_match_per_copy_bounds ... ok
+test shapes::tests::stroke_composite_changes_the_render_with_fixed_contents_order ... ok
+test shapes::tests::radial_gradient_highlight_moves_the_focal_point ... ok
+test shapes::tests::stroke_composite_changes_paint_inside_and_after_repeaters ... ok
+test shapes::tests::straight_stroke_buffer_is_not_padded_by_the_miter_limit ... ok
+test shapes::tests::stroke_composite_finds_noncontiguous_previous_paint_in_its_group ... ok
+test shapes::tests::stroke_wave_and_multi_dashes ... ok
+test shapes::tests::stroke_composite_keeps_group_and_layer_transforms ... ok
+test shapes::tests::stroke_composite_preserves_existing_repeater_copy_order ... ok
+test shapes::tests::stroke_taper_narrows_the_ends ... ok
+test shapes::tests::trim_below_stroke_trims_it ... ok
+test shapes::tests::trim_individually_vs_simultaneously ... ok
+test shapes::tests::wiggle_paths_spatial_phase_renders ... ok
+test shapes::tests::wiggle_transform_keeps_a_gradient_over_copies_wiggling_apart ... ok
+test shapes::tests::wiggle_transform_and_repeater_order ... ok
+test shapes::tests::wiggle_paths_vary_over_time_deterministically ... ok
+test shapes::tests::wiggle_transform_moves_the_gradient_with_the_path ... ok
+test shapes::tests::wiggle_transform_moves_a_gradient_shared_by_repeater_copies ... ok
+test shapes::tests::wiggle_transform_keeps_one_fill_over_overlapping_copies ... ok
+test shapes::tests::wiggle_transform_scales_and_rotates ... ok
+test shapes::tests::wiggle_transform_moves_paths_over_time ... ok
+test shapes::tests::zigzag_and_twist_render ... ok
+test tests::a_cached_layer_reading_a_precomp_is_keyed_by_the_nested_switches ... ok
+test tests::a_called_off_render_keeps_nothing_in_the_layer_cache ... ok
+test tests::a_deferred_frame_on_the_cpu_says_whether_the_device_was_lost ... ok
+test tests::a_clip_keyed_on_later_starts_from_its_first_frame ... ok
+test tests::a_clip_reselected_after_none_restarts ... ok
+test tests::a_copy_of_an_overridden_clip_is_not_served_the_keyed_clips_pixels ... ok
+test tests::a_looping_clip_keyed_on_later_loops_from_its_activation ... ok
+test tests::a_reversed_layer_times_its_clip_from_activation_in_layer_time ... ok
+test tests::a_repeated_key_of_the_same_clip_does_not_restart_it ... ok
+test tests::a_text_expression_selector_is_not_served_from_the_disk_cache ... ok
+test tests::a_stretched_layer_times_its_clip_from_activation_in_layer_time ... ok
+test tests::adjustment_footprint_key_ignores_the_effect_stack ... ok
+test tests::a_selected_layer_reading_the_comp_scene_invalidates_its_owner ... ok
+test tests::a_static_clip_plays_on_the_layer_clock ... ok
+test tests::adjustment_layer_blends_in_its_mode ... ok
+test tests::an_environment_light_makes_the_copy_uncached ... ok
+test tests::an_expression_driven_clip_keeps_the_layer_clock ... ok
+test tests::audio_fx::a_reversed_layer_plays_at_its_stretch ... ok
+test tests::audio_fx::a_reversed_layer_plays_its_audio_backwards ... ok
+test tests::audio_fx::a_stretched_block_ends_on_a_blended_sample ... ok
+test tests::an_essential_property_override_of_the_clip_keeps_the_layer_clock ... ok
+test tests::audio_fx::backwards_on_a_reversed_layer_plays_forwards ... ok
+test tests::audio_fx::audio_spectrum_follows_time_through_the_layer_cache ... ok
+test tests::audio_fx::delay_offsets_across_blocks ... ok
+test tests::audio_fx::extreme_stretches_read_bounded_source ... ok
+test tests::audio_fx::peak_summary_bins ... ok
+test tests::an_instance_of_a_model_is_cached_and_follows_the_camera ... ok
+test tests::audio_fx::stretched_layers_join_up_across_blocks ... ok
+test tests::audio_fx::animated_levels_ramp_within_a_block ... ok
+test tests::audio_fx::tone_makes_a_solid_audible_until_its_out_point ... ok
+test tests::audio_fx::blocks_match_one_long_mix ... ok
+test tests::audio_fx::tone_on_a_reversed_layer_joins_up_across_blocks ... ok
+test tests::auto::auto_backend_keeps_fast_accelerators ... ok
+test tests::auto::auto_pick_counts_frames_running_side_by_side ... ok
+test tests::auto::auto_pick_warms_the_gpu_up_one_frame_at_a_time ... ok
+test tests::auto::auto_pick_follows_changing_costs ... ok
+test tests::auto::auto_tickets_end_their_frame_on_every_exit ... ok
+test tests::auto::auto_backend_moves_light_comps_to_the_cpu ... ok
+test tests::auto_backend_sends_3d_comps_to_the_gpu ... ok
+test tests::auto::healthy_gpu_decline_renders_cpu_once_outside_scope ... ok
+test tests::aux_channels::comp_aux_pass_has_depth_ids_and_cryptomatte ... ok
+test tests::auto::failed_gpu_scope_returns_before_cpu_fallback ... ok
+test tests::card_dance_comp_camera_matches_the_default_view ... ok
+test tests::cc_composite_restores_stack_input_on_layers_and_adjustments ... ok
+test tests::cc_smear_trails_text_past_its_bounds ... ok
+test tests::aux_channels::three_d_channel_effects_work_on_a_precomp_of_a_3d_comp ... ok
+test tests::collapse::an_animated_collapsed_text_override_changes_the_nested_layer_cache_key ... ok
+test tests::cached_frames_match_uncached ... ok
+test tests::collapse::collapsed_3d_layers_join_the_parent_scene ... ok
+test tests::collapse::collapsed_precomp_of_another_size_renders_through_the_parent_camera ... ok
+test tests::collapse::effects_on_a_scaled_shape_keep_comp_space_blur ... ok
+test tests::collapse::collapsed_precomp_equals_manual_flattening ... ok
+test tests::collapse::a_collapsed_particle_producer_follows_the_instance_override_history ... ok
+test tests::collapse::proxy_and_frame_blending_keep_a_precomp_on_the_flattened_path ... ok
+test tests::collapse::referenced_layer_overrides_change_the_owner_cache_key ... ok
+test tests::collapse::masks_on_a_collapsed_layer_force_a_flattened_render ... ok
+test tests::collapse::shape_scaled_up_stays_sharp_without_the_switch ... ok
+test tests::collapse::wireframe_quality_draws_the_layer_bounds ... ok
+test tests::collapse::text_scaled_up_stays_sharp_without_the_switch ... ok
+test tests::color::add_clamps_in_8_bpc_but_not_32 ... ok
+test tests::collapse::unscaled_text_rasterises_at_the_output_scale ... ok
+test tests::auto::auto_backend_falls_back_when_the_accelerator_declines ... ok
+test tests::color::footage_profile_is_converted_into_the_working_space ... ok
+test tests::color::float_footage_is_encoded_once_with_the_working_gamma ... ok
+test tests::color::layer_cache_is_keyed_by_colour_settings ... ok
+test tests::color::consecutive_controls_match_individually_quantized_effects ... ok
+test tests::color::media_in_converts_hlg_for_sdr_outputs_only ... ok
+test tests::color::linearized_working_space_blends_linear_and_round_trips_colours ... ok
+test tests::color::output_linear_decodes_with_the_output_curve ... ok
+test tests::color::hlg_footage_converts_on_every_footage_path ... ok
+test tests::color::quantization_steps_per_depth ... ok
+test tests::color::preserve_rgb_footage_is_not_converted ... ok
+test tests::color::wide_working_space_colours_leave_the_display_gamut ... ok
+test tests::comp_frame_ends_the_frame_when_the_render_panics ... ok
+test tests::color::linear_blending_of_red_over_green ... ok
+test tests::default_effect_points_sit_at_the_centre_of_a_shape_layer ... ok
+test tests::color::working_gamma_24_encodes_linear_footage_with_a_power_curve ... ok
+test tests::drop_shadow_cover::drop_shadow_does_not_cover_the_zoomed_layer_rectangle ... ok
+test tests::color::skip_hdr_step_frames_are_the_clip_frames ... ok
+test tests::drop_shadow_cover::drop_shadow_with_glow_stays_local_but_other_effects_keep_cover ... ok
+test tests::displacement_map_on_shape_adjustment_reads_blurred_hidden_stroke ... ok
+test tests::edge_pinning_displaces_all_of_a_centred_shape_layer ... ok
+test tests::drop_shadow_cover::parented_text_and_shape_keep_small_working_images_at_2200_percent ... ok
+test tests::effects_on_text_reach_past_the_text_bounds ... ok
+test tests::effects_read_layer_params ... ok
+test tests::effects_run_in_pipeline ... ok
+test tests::effects_see_layer_masks ... ok
+test tests::elongated_solids_stay_within_the_pixel_cap_after_rounding ... ok
+test tests::fill_cover::feathered_mask_fill_matches_the_covered_reference ... ok
+test tests::fill_cover::fill_does_not_cover_the_zoomed_layer_rectangle ... ok
+test tests::fill_cover::fill_matches_the_covered_reference ... ok
+test tests::fill_cover::inverted_fill_keeps_the_cover ... ok
+test tests::edits_invalidate_cached_layers ... ok
+test tests::footage_size::a_footage_layer_read_by_rows_is_not_the_shared_picture ... ok
+test tests::first_intersect_and_darken_keep_their_rectangle ... ok
+test tests::footage_size::channel_reads_are_called_off_with_the_render ... ok
+test tests::footage_size::a_source_that_reads_whole_frames_keeps_the_layer_cached_under_a_region ... ok
+test tests::footage_size::exr_sequence_layers_are_cached_per_frame ... ok
+test tests::footage_size::footage_kept_as_8_bit_levels_is_noted_as_read ... ok
+test tests::footage_size::reduced_renders_take_8_bit_levels_at_the_size_asked ... ok
+test tests::footage_size::footage_kept_as_8_bit_levels_renders_the_same_pixels ... ok
+test tests::footage_size::rows_under_a_3d_parent_follow_the_projected_layer ... ok
+test tests::drop_shadow_cover::drop_shadow_matches_the_covered_reference ... ok
+test tests::frame_blend::a_called_off_vector_draw_latches_no_failure ... ok
+test tests::frame_blend::a_frame_blended_dependency_keys_how_far_its_source_runs ... ok
+test tests::frame_blend::a_partial_preview_blend_is_not_kept_above_the_blend ... ok
+test tests::footage_size::reduced_renders_take_footage_resampled_by_the_source ... ok
+test tests::frame_blend::frame_mix_blends_footage_frames ... ok
+test tests::frame_blend::frame_mix_averages_every_frame_of_fast_conformed_footage ... ok
+test tests::frame_blend::frame_mix_weights_for_24_to_30_conform ... ok
+test tests::frame_blend::frame_position_survives_degenerate_rates ... ok
+test tests::frame_blend::mix_window_covers_the_source_span_of_one_comp_frame ... ok
+test tests::frame_blend::native_float_footage_moves_unique_pixels_and_isolates_shared_pixels ... ok
+test tests::frame_blend::frame_mix_of_common_footage_is_unchanged ... ok
+test tests::frame_blend::strict_movie_blend_needs_both_neighbours ... ok
+test tests::frame_blend::strict_movie_blend_needs_every_sample_in_a_span ... ok
+test tests::frame_blend::pixel_motion_beats_frame_mix_on_moving_footage ... ok
+test tests::frame_blend::strict_vector_draw_requires_the_selected_ordinary_picture ... ok
+test tests::frame_blend::strict_movie_read_latches_only_a_failure_that_persists ... ok
+test tests::frame_blend::strict_vector_draw_retries_at_render_scale_when_ordinary_size_is_unavailable ... ok
+test tests::footage_size::still_layers_are_cached_across_times_and_movies_are_not ... ok
+test tests::frame_blend::time_stretched_precomp_frame_mixes ... ok
+test tests::frame_blend::time_remap_jumps_stay_crisp ... ok
+test tests::guides::a_guide_precomp_layer_of_the_top_comp_follows_the_guides_option ... ok
+test tests::guides::final_renders_leave_guide_layers_out ... ok
+test tests::grid_stays_inside_the_layer_mask ... ok
+test tests::half_resolution ... ok
+test tests::frame_lookup_matches_parent_walk_across_edits_and_samples ... ok
+test tests::guides::guide_layers_of_a_nested_comp_never_render_in_the_parent ... ok
+test tests::held::effects_that_read_the_clock_do_not_hold ... ok
+test tests::held::a_layer_along_its_path_turns_before_it_moves ... ok
+test tests::held::a_hold_has_one_key_and_moving_frames_have_their_own ... ok
+test tests::earlier_scene_keys_invalidate_birth_textures_of_a_model_layer ... ok
+test tests::layer_dependencies_remain_cacheable_and_invalidate_only_related_edits ... ok
+test tests::layer_masks_at_reads_the_masks_of_that_time ... ok
+test tests::layer_parameters_see_a_whole_shape_layer ... ok
+test tests::mask_blur::mask_motion_blur_follows_the_render_and_the_comp ... ok
+test tests::mask_blur::mask_motion_blur_keys_the_layer_cache_by_time ... ok
+test tests::mask_blur::nested_mask_motion_blur_follows_the_containing_comps_switch ... ok
+test tests::mask_blur::the_mask_motion_blur_gate_keys_the_layer_cache ... ok
+test tests::held::motion_blur_counts_the_motion_its_shutter_sees ... ok
+test tests::mask_expansion::expanded_rect_add_mask_has_round_corners ... ok
+test tests::mask_expansion::expansion_past_the_radius_grows_a_solid_hole ... ok
+test tests::mask_expansion::huge_expansion_cuts_the_whole_frame ... ok
+test tests::mask_expansion::no_expansion_cuts_the_circle ... ok
+test tests::mask_expansion::negative_expansion_shrinks_then_removes_the_hole ... ok
+test tests::mask_feather::a_feathered_mask_larger_than_the_layer_keeps_the_layer_edges ... ok
+test tests::mask_feather::a_feathered_mask_outside_a_solid_reaches_into_it ... ok
+test tests::mask_feather::huge_and_broken_feathers_stay_bounded ... ok
+test tests::mask_feather::the_smooth_feather_falloff_matches_after_effects ... ok
+test tests::mask_feather::case_398_a_feathered_mask_below_an_adjustment_layer_reaches_into_it ... ok
+test tests::motion_tile::adjustment_motion_tile_output_spreads_tiles_past_the_frame ... ok
+test tests::motion_tile::adjustment_motion_tile_output_under_100_crops_the_frame ... ok
+test tests::motion_tile::layer_motion_tile_output_spreads_tiles_past_the_frame ... ok
+test tests::motion_tile::adjustment_motion_tile_matches_the_after_effects_frames ... ok
+test tests::multiply_blend_multiplies_the_layer_below ... ok
+test tests::moving_a_comp_light_invalidates_the_sim_effects_it_lights ... ok
+test tests::nested::a_comp_preserving_its_resolution_renders_full_size_and_lands_in_place ... ok
+test tests::nested::a_comp_preserving_its_frame_rate_shows_only_its_own_frames_when_nested ... ok
+test tests::nested::a_nested_comp_shows_nothing_past_its_end ... ok
+test tests::nested::the_render_queue_keeps_a_preserved_frame_rate ... ok
+test tests::paint::paint_respects_resolution ... ok
+test tests::open_masks_make_no_transparency ... ok
+test tests::paint::puppet_moves_pixels_and_caches ... ok
+test tests::paint::stroke_spans_are_part_of_the_cache_key ... ok
+test tests::particle_playground_with_a_cannon_position_expression_is_not_layer_cached ... ok
+test tests::paint::write_on_keys_animate_end ... ok
+test tests::particle_world_birth_rate_history_with_the_layer_cache_and_time_mapping ... ok
+test tests::particle_systems_ii_and_mr_mercury_keep_a_burst_after_birth_rate_drops_to_zero ... ok
+test tests::particle_world_reads_a_hold_cut_at_its_exact_layer_time_under_any_stretch ... ok
+test tests::particle_world_keeps_a_burst_after_birth_rate_drops_to_zero ... ok
+test tests::plugin_params::plugin_parameters_missing_from_an_old_instance_render_with_their_defaults ... ok
+test tests::position_keyframes_move_layer ... ok
+test tests::precomp_and_3d_render ... ok
+test tests::precomp_cycle_checks_distinguish_direction_and_snapshot ... ok
+test tests::particle_world_with_a_birth_rate_expression_is_not_served_from_the_layer_cache ... ok
+test tests::proxy_cache::shared_layer_cache_separates_proxy_use ... ok
+test tests::precomp_dependencies_hash_nested_sources_and_evaluated_animation ... ok
+test tests::raster_clip::a_slow_move_reuses_the_clipped_raster ... ok
+test tests::raster_clip::animated_text_blur_keeps_offscreen_glyph_pixels_while_panning ... ok
+test tests::raster_clip::fine_clip_cells_have_distinct_cache_keys ... ok
+test tests::held::nested_pictures_kept_for_a_job_match_ones_drawn_for_every_frame ... ok
+test tests::raster_clip::layer_panel_input_reads_the_whole_layer_behind_the_camera ... ok
+test tests::raster_clip::hd_text_close_to_the_camera_stays_within_a_few_frames ... ok
+test tests::raster_clip::layers_with_effects_rasterise_whole ... ok
+test tests::raster_clip::text_close_to_the_camera_rasterises_what_shows ... ok
+test tests::raster_clip::layer_space_reads_get_the_whole_layer ... ok
+test tests::remap::layer_span_is_the_source_duration_in_layer_time ... ok
+test tests::remap::separated_position_drives_the_transform ... ok
+test tests::remap::time_remap_picks_the_source_frame ... ok
+test tests::renderer_labels_parse_in_any_case ... ok
+test tests::roi::extended_region_is_none_inside_the_frame ... ok
+test tests::roi::extended_region_renders_3d_layers_beyond_the_frame ... ok
+test tests::roi::roi_at_half_resolution ... ok
+test tests::roi::roi_render_equals_cropped_full_render ... ok
+test tests::seeking_a_keyed_clip_poses_it_the_same_in_any_order ... ok
+test tests::self_inputs_share_source_semantics_across_effects_and_times ... ok
+test tests::set_channels_cache_key_follows_the_receiver_parent_at_echoed_times ... ok
+test tests::set_channels_keeps_a_3d_source_that_crosses_the_camera_plane ... ok
+test tests::set_channels_keeps_a_source_over_a_3d_receiver_wider_than_its_effect_domain ... ok
+test tests::set_channels_keeps_a_source_that_crosses_a_3d_receivers_horizon ... ok
+test tests::set_channels_on_a_small_adjustment_layer_keeps_comp_coordinates ... ok
+test tests::set_channels_places_a_source_as_finely_as_a_preserve_resolution_precomp ... ok
+test tests::set_channels_places_a_source_as_finely_as_a_text_receivers_buffer ... ok
+test tests::set_channels_samples_a_transformed_shape_in_composition_space ... ok
+test tests::set_channels_stretches_a_text_or_shape_source_into_a_smaller_receiver ... ok
+test tests::set_matte_self_source_and_masks_precede_effects ... ok
+test tests::shape_content_bounds_are_the_visual_edges ... ok
+test tests::shape_effects::bypassed_shape_effects_keep_collapsed_continuous_rasterization ... ok
+test tests::shape_effects::cached_shape_effect_motion_builds_the_masked_source_only_on_a_miss ... ok
+test tests::shape_effects::collapsed_shape_effect_motion_keeps_non_cancelling_blur_with_a_shared_cache ... ok
+test tests::shape_effects::collapsed_shape_effect_motion_pairs_child_and_outer_shutter_times ... ok
+test tests::shape_effects::moving_shape_is_blurred_before_its_composition_effect ... ok
+test tests::shape_effects::paired_shape_effect_density_keeps_effect_traversal_when_transforms_cancel ... ok
+test tests::raster_clip::the_visible_part_renders_the_same_frame_as_the_whole_layer ... ok
+test tests::shape_effects::paired_shape_effect_two_sample_preference_detects_returning_child_and_outer ... ok
+test tests::shape_effects::paired_shape_effect_sampling_covers_fast_child_motion_with_a_slow_parent ... ok
+test tests::shape_effects::returning_shape_effect_nine_sample_preference_reaches_the_explicit_cap ... ok
+test tests::shape_effects::returning_shape_and_parent_transforms_keep_their_effect_motion_blur ... ok
+test tests::shape_effects::shape_effect_keeps_an_animated_masks_motion_blur_off ... ok
+test tests::shape_effects::shape_effect_keeps_partial_off_comp_pixels_moved_into_view ... ok
+test tests::shape_effects::shape_effect_keeps_wholly_off_comp_shadow_and_spread ... ok
+test tests::shape_effects::shape_effect_key_geometry_matches_the_built_motion_blur_window ... ok
+test tests::shape_effects::shape_effect_off_comp_input_and_logical_domain_share_the_allocation_budget ... ok
+test tests::shape_effects::shape_effect_retains_far_off_comp_source_without_a_comp_union_allocation ... ok
+test tests::shape_effects::shape_effect_roi_and_cached_transform_match_the_full_render ... ok
+test tests::shape_effects::shape_effect_stays_anchored_to_comp_when_layer_transform_changes ... ok
+test tests::shape_effects::small_shape_effect_input_keeps_a_sparse_composition_buffer ... ok
+test tests::shape_effects::transformed_shape_masks_opacity_and_cached_pixels_stay_with_the_shape ... ok
+test tests::shape_effects::shape_effect_cache_tracks_returning_shutter_paths_with_the_same_center ... ok
+test tests::shape_effects::unpaired_shape_effect_sampling_adapts_to_travel_and_keeps_the_configured_cap ... ok
+test tests::shape_layer_draws_fill_and_stroke ... ok
+test tests::solid_fills_comp ... ok
+test tests::solo_excludes_other_layers_outside_the_soloed_layers_range ... ok
+test tests::static_and_transform_only_layers_are_reused ... ok
+test tests::stepped_particle_layers_with_a_birth_rate_expression_are_not_layer_cached ... ok
+test tests::stretch_limits::a_file_with_an_extreme_stretch_opens_in_range_draws_and_mixes_with_bounded_reads ... ok
+test tests::stretch_limits::an_in_memory_extreme_stretch_mixes_with_bounded_reads ... ok
+test tests::styles::a_bevel_blends_over_a_blended_outside_stroke_in_its_own_modes ... ok
+test tests::shape_effects::unpaired_shape_effect_two_sample_preference_detects_returning_motion ... ok
+test tests::styles::a_cached_styled_layer_lists_the_files_of_its_cached_buffers ... ok
+test tests::styles::a_blended_stroke_and_its_layer_cover_together_between_pixels ... ok
+test tests::styles::a_moving_dissolve_styled_layer_keeps_its_grain ... ok
+test tests::styles::a_layer_mode_change_never_serves_a_styled_body_made_for_the_other_mode ... ok
+test tests::styles::a_normal_stroke_on_a_rotated_scaled_normal_layer_has_no_seam ... ok
+test tests::raster_clip::a_camera_moving_any_way_renders_every_frame_as_the_whole_layer ... ok
+test tests::styles::a_stroke_and_its_blended_layer_each_blend_with_the_backdrop_between_pixels ... ok
+test tests::styles::a_stencil_or_silhouette_layer_covers_its_stroke_ring ... ok
+test tests::styles::bevel_lights_the_side_facing_the_light ... ok
+test tests::styles::animated_style_properties ... ok
+test tests::styles::colour_overlay_blend_modes ... ok
+test tests::styles::cached_styled_layers_keep_the_stroke_pass_and_its_mode ... ok
+test tests::styles::drop_shadow_offset_colour_and_opacity ... ok
+test tests::styles::dissolve_and_classic_seams_stay_in_range ... ok
+test tests::styles::eye_switch_and_group_switch ... ok
+test tests::styles::global_light_drives_linked_styles ... ok
+test tests::styles::glows_and_inner_shadow ... ok
+test tests::styles::gradient_glow_uses_gradient ... ok
+test tests::styles::gradient_overlay_follows_angle ... ok
+test tests::styles::new_styles_follow_their_own_angle ... ok
+test tests::styles::fill_opacity_knockout_and_channels ... ok
+test tests::styles::satin_shades_inside ... ok
+test tests::styles::soft_shadow_falls_off ... ok
+test tests::styles::overlays_leave_antialiased_edges_clean ... ok
+test tests::styles::stroke_positions ... ok
+test tests::styles::stroke_outside_blends_in_its_mode_and_keeps_normal_edges ... ok
+test tests::styles::styles_respect_render_scale ... ok
+test tests::styles::workers_styling_a_layer_at_once_share_its_buffers ... ok
+test tests::text_layer_renders_glyphs ... ok
+test tests::styles::style_edits_invalidate_the_cache ... ok
+test tests::the_copy_key_covers_the_cameras_depth_of_field ... ok
+test tests::time::abi2_plugin_layers_key_on_layer_time ... ok
+test tests::the_copy_key_covers_an_animated_models_layer_time ... ok
+test tests::time::echo_blends_neighbouring_frames ... ok
+test tests::time::input_keys_ignore_later_effects ... ok
+test tests::styles::a_moving_styled_layer_blurs_as_the_average_of_its_composited_sub_samples ... ok
+test tests::time::time_difference_of_static_layer_is_black ... ok
+test tests::time::time_effects_see_the_effects_before_them ... ok
+test tests::time::timed_layer_source_masks_and_effects_are_distinct ... ok
+test tests::time::timed_reads_of_a_model_layer_give_its_solo_render ... ok
+test tests::time_dependent_effects_rerender_every_frame ... ok
+test tests::timed_source_reads_preserve_other_layer_masks ... ok
+test tests::tint_in_an_srgb_working_space_matches_after_effects_greys ... ok
+test tests::time::posterize_time_holds_frames ... ok
+test tests::track_matte_kinds_keep_and_invert ... ok
+test tests::track_matte_limits_an_adjustment_layer ... ok
+test tests::what_expressions_read_goes_to_the_files_of_the_buffer_they_make ... ok
+test tests::track_matte_bounds_match_full_frame_bits ... ok
+test text::tests::a_caret_beside_a_character_scaled_to_nothing_keeps_its_length ... ok
+test tests::workers_rendering_a_layer_at_once_share_one_buffer ... ok
+test text::tests::a_caret_on_a_blank_line_of_path_text_stays_by_the_path ... ok
+test text::tests::a_caret_sits_on_one_character_beside_a_moved_neighbour ... ok
+test text::tests::a_later_animator_opacity_shows_characters_an_earlier_one_hid ... ok
+test text::tests::a_single_tracked_character_on_a_loop_stays_where_it_is ... ok
+test text::tests::a_trailing_space_does_not_change_the_fit_of_text_on_an_open_path ... ok
+test tests::time::cache_correct_while_scrubbing ... ok
+test text::tests::anchor_grouping_line_rotates_around_line_centre ... ok
+test text::tests::caret_follows_animators_and_path_text ... ok
+test text::tests::carets_among_spaces_on_a_path_stay_on_the_path ... ok
+test text::tests::carets_stay_on_a_curved_path_after_spaces ... ok
+test text::tests::empty_text_on_a_path_puts_its_caret_on_the_path ... ok
+test text::tests::a_click_on_each_caret_picks_its_boundary_where_directions_meet ... ok
+test text::tests::every_character_cell_is_its_own_selection_in_any_layout ... ok
+test text::tests::a_trailing_space_does_not_move_the_anchor_group_of_straight_text ... ok
+test text::tests::every_character_of_a_ligature_on_a_path_takes_clicks ... ok
+test text::tests::faux_bold_under_a_non_uniform_scale ... ok
+test text::tests::forced_kerned_text_on_a_closed_path_closes_with_the_same_gap ... ok
+test text::tests::forced_text_on_a_closed_path_stops_before_the_first_character ... ok
+test text::tests::forced_text_on_a_partial_arc_of_a_loop_puts_its_end_pivots_on_the_margins ... ok
+test text::tests::forced_tracked_text_on_a_closed_path_closes_with_the_same_gap ... ok
+test text::tests::index_units_mark_start_end_and_offset ... ok
+test text::tests::keyframed_selector_animates ... ok
+test text::tests::line_anchor_and_character_offset ... ok
+test text::tests::path_text_follows_a_mask ... ok
+test text::tests::fill_stroke_modes_order_layers ... ok
+test text::tests::per_character_rotation_turns_z_first_as_a_3d_layer ... ok
+test text::tests::pick_padding_is_measured_where_the_character_is_drawn ... ok
+test text::tests::range_bar_drag_values ... ok
+test text::tests::range_based_on_words_and_lines ... ok
+test text::tests::range_start_end_and_offset_are_capped ... ok
+test text::tests::raster_scale_skips_only_redundant_plain_text_bounds ... ok
+test text::tests::render_key_pixels_fill_hue_blur_and_fill_stroke_order ... ok
+test text::tests::selections_and_hits_land_on_the_drawn_characters ... ok
+test text::tests::faux_bold_and_synthetic_bold_thicken_the_glyphs ... ok
+test text::tests::selector_evaluations_are_counted_across_the_layer_not_timed ... ok
+test text::tests::selector_modes_and_randomize ... ok
+test text::tests::per_character_3d_projects_characters ... ok
+test text::tests::text_animator_tracking_amount_uses_pixels_independent_of_font_size ... ok
+test text::tests::text_edited_while_the_layer_draws_other_text_is_laid_out_where_it_stands ... ok
+test text::tests::straight_text_edits_exactly_as_laid_out ... ok
+test text::tests::text_on_a_closed_path_with_no_inside_runs_the_way_it_was_drawn ... ok
+test text::tests::text_runs_inside_a_closed_path_of_either_winding_until_reversed ... ok
+test text::tests::text_scaled_to_nothing_still_takes_clicks_where_it_lies ... ok
+test text::tests::touching_glyphs_join_without_a_seam ... ok
+test text::tests::tracking_grows_from_each_paragraphs_alignment ... ok
+test text::tests::text_notes_the_font_files_it_draws_with ... ok
+test text::tests::selections_on_path_text_ask_the_layout_only_about_line_breaks ... ok
+test text::tests::turned_text_picks_the_character_under_the_pointer_in_any_layout ... ok
+test text::tests::trailing_spaces_leave_forced_text_on_a_loop_where_it_was ... ok
+test text::tests::wiggly_selector_is_deterministic_and_time_dependent ... ok
+test text::tests::trailing_spaces_of_forced_text_on_a_loop_follow_the_tracked_last_character ... ok
+test three_d::adv::dof::tests::triangle_is_not_a_disc ... ok
+test three_d::adv::tests::a_coloured_light_shadows_from_the_region_it_tints ... ok
+test three_d::adv::dof::tests::fringe_brightens_the_rim_and_highlights_bloom ... ok
+test three_d::adv::tests::a_non_finite_environment_has_no_sun_direction ... ok
+test three_d::adv::tests::a_normal_map_does_not_change_the_shadow_bias ... ok
+test three_d::adv::tests::a_normal_mapped_back_face_shades_with_the_front_normal_reversed ... ok
+test three_d::adv::dof::tests::iris_shapes_match_the_classic_kernel ... ok
+test three_d::adv::tests::a_surface_far_off_its_light_s_shadow_map_renders_unshadowed ... ok
+test three_d::adv::tests::a_uniform_environment_casts_no_shadow ... ok
+test three_d::adv::tests::a_failed_environment_source_lights_nothing ... ok
+test three_d::adv::tests::blend_modes_and_occlusion_in_advanced_3d ... ok
+test three_d::adv::tests::brdf_matches_cook_torrance_formula ... ok
+test three_d::adv::tests::cards_and_environment_light ... ok
+test three_d::adv::tests::collapsed_precomps_join_the_advanced_3d_scene ... ok
+test three_d::adv::tests::constant_environment_has_constant_irradiance ... ok
+test three_d::adv::tests::a_red_light_shadows_from_the_red_region_of_a_chromatic_environment ... ok
+test three_d::adv::tests::coverage_is_exact_for_pixel_aligned_quads ... ok
+test three_d::adv::tests::default_environment_keeps_the_level_and_points_up ... ok
+test three_d::adv::tests::depth_buffer_keeps_the_nearest_surface ... ok
+test three_d::adv::tests::diffusion_does_not_lift_a_deep_shadow ... ok
+test three_d::adv::tests::depth_of_field_blurs_out_of_focus_surfaces ... ok
+test three_d::adv::tests::environment_key_strength_tracks_directionality ... ok
+test three_d::adv::tests::encode_applies_the_srgb_curve_to_unpremultiplied_color ... ok
+test three_d::adv::tests::environment_light_without_a_source_lights_the_scene ... ok
+test three_d::adv::tests::accepts_shadows_only_draws_just_the_shadow ... ok
+test three_d::adv::tests::equirect_round_trip_and_env_brdf ... ok
+test three_d::adv::tests::extruded_strokes_render_as_bevelled_meshes ... ok
+test three_d::adv::tests::extruded_text_renders_as_a_mesh ... ok
+test three_d::adv::tests::ggx_distribution_is_normalised ... ok
+test three_d::adv::tests::hard_edges_ramp_over_two_texels ... ok
+test three_d::adv::tests::environment_lights_cast_shadows ... ok
+test three_d::adv::tests::environment_shadows_match_the_after_effects_look ... ok
+test three_d::adv::tests::lit_cube_renders_with_depth_and_shading ... ok
+test three_d::adv::tests::opposing_bright_regions_cancel_to_no_shadow ... ok
+test three_d::adv::tests::pcf_varies_within_a_texel ... ok
+test three_d::adv::tests::penumbra_dithers_along_a_straight_edge ... ok
+test three_d::adv::tests::penumbra_jitter_is_continuous_across_its_lattice ... ok
+test three_d::adv::tests::penumbra_width_is_independent_of_map_resolution ... ok
+test three_d::adv::tests::receivers_far_off_a_shadow_map_with_a_huge_focal_are_unshadowed ... ok
+test three_d::adv::tests::shadow_map_size_tracks_raster_resolution ... ok
+test three_d::adv::tests::shadow_point_faces_are_capped ... ok
+test three_d::adv::tests::shadow_sizes_match_the_halve_largest_rule_and_scale_to_many_lights ... ok
+test three_d::adv::tests::shadow_sizes_stay_within_the_scene_budget ... ok
+test three_d::adv::tests::motion_blur_smears_moving_meshes ... ok
+test three_d::adv::tests::shadows_darken_the_receiver ... ok
+test three_d::adv::tests::stroke_regions_are_rings ... ok
+test three_d::adv::tests::text_animators_colour_the_extruded_surfaces ... ok
+test three_d::adv::tests::textures_sample_bilinear_with_wrap_modes ... ok
+test three_d::adv::tests::shape_surface_items_colour_the_extruded_surfaces ... ok
+test three_d::adv::tests::tilted_receivers_do_not_shadow_themselves ... ok
+test three_d::adv::tests::the_default_environment_casts_shadows ... ok
+test three_d::adv::tests::track_mattes_in_advanced_3d ... ok
+test three_d::adv::tests::wide_penumbrae_are_smooth ... ok
+test three_d::bokeh::tests::diffraction_fringe_brightens_the_rim ... ok
+test three_d::bokeh::tests::highlights_boost_only_above_threshold ... ok
+test three_d::bokeh::tests::kernel_shapes ... ok
+test three_d::bokeh::tests::progressive_blur_follows_the_radius_map ... ok
+test three_d::adv::tests::wide_diffusion_keeps_shadow_depth_and_contact ... ok
+test three_d::compose::coverage_tests::sparse_rows_only_visit_candidates_in_each_span ... ok
+test three_d::tests::a_blurred_plane_leaving_the_frame_keeps_each_samples_share ... ok
+test three_d::bokeh::tests::varying_polygonal_iris_matches_full_level_images ... ok
+test three_d::tests::a_layer_nearer_than_the_near_plane_is_not_under_the_cursor ... ok
+test three_d::tests::camera_tools_never_produce_nan_cameras ... ok
+test three_d::tests::ambient_light_uses_ambient_coefficient ... ok
+test three_d::tests::coplanar_layers_keep_stack_order ... ok
+test three_d::tests::caster_shadows_receiver ... ok
+test three_d::tests::depth_of_field_blurs_out_of_focus_layers ... ok
+test three_d::tests::default_camera_layer_matches_comp_camera ... ok
+test three_d::tests::dof_blur_matches_across_render_resolutions ... ok
+test three_d::tests::dof_blur_is_independent_of_layer_scale ... ok
+test three_d::tests::dof_blur_refuses_a_padded_buffer_longer_than_a_layer ... ok
+test three_d::tests::dof_blur_radius_is_bounded_for_degenerate_inputs ... ok
+test three_d::tests::dof_coc_is_zero_for_non_finite_inputs ... ok
+test three_d::tests::dof_radii_are_zero_where_the_radius_is_nan ... ok
+test three_d::tests::dof_radii_skip_degenerate_planes_and_respect_the_cap ... ok
+test three_d::tests::dolly_to_camera_poi_never_backs_off_when_closer_than_a_pixel ... ok
+test three_d::tests::dolly_towards_and_to_cursor_move_along_the_cursor_ray ... ok
+test three_d::tests::dolly_towards_cursor_keeps_going_past_the_point ... ok
+test three_d::tests::falloff_inverse_square_clamped ... ok
+test three_d::tests::dof_falls_back_when_focus_distance_is_not_finite ... ok
+test three_d::tests::farther_layers_project_smaller ... ok
+test three_d::tests::front_view_is_orthographic ... ok
+test three_d::tests::head_on_point_light_scales_by_diffuse ... ok
+test three_d::tests::fast_rectangle_bokeh_is_a_square_box_and_highlight_gain_brightens_it ... ok
+test three_d::tests::layer_behind_camera_is_clipped ... ok
+test three_d::tests::intersecting_planes_split_per_pixel ... ok
+test three_d::tests::light_behind_layer_needs_transmission ... ok
+test three_d::tests::lights_off_or_not_accepting_lights_render_unlit ... ok
+test three_d::tests::one_node_camera_uses_orientation ... ok
+test three_d::tests::orbit_around_a_pivot_keeps_it_on_screen_and_turns_the_whole_camera ... ok
+test three_d::tests::orbit_around_camera_poi_is_orbit_about_the_poi ... ok
+test three_d::tests::nearer_layer_wins_regardless_of_stack_order ... ok
+test three_d::tests::orientation_for_round_trips ... ok
+test three_d::tests::pan_under_cursor_keeps_the_aim_and_scales_by_depth ... ok
+test three_d::tests::projection_math_matches_camera_state ... ok
+test three_d::tests::positions_activate_without_moving_views ... ok
+test three_d::tests::rig_orbit_keeps_distance_and_pan_moves_both ... ok
+test three_d::tests::repeated_unlit_samples_match_scalar_additions_including_clipped_and_translucent_pixels ... ok
+test three_d::tests::shadow_diffusion_is_a_soft_ramp_not_copies ... ok
+test three_d::tests::shadow_darkness_and_accepts_off ... ok
+test three_d::tests::shutter_follows_animated_parent_and_a_camera_starting_mid_exposure ... ok
+test three_d::tests::specular_highlight_adds_light ... ok
+test three_d::tests::the_point_under_the_cursor_is_on_the_layer_it_hits ... ok
+test three_d::tests::spot_cone_limits_light ... ok
+test three_d::tests::top_view_sees_planes_edge_on ... ok
+test three_d::tests::two_d_layer_breaks_3d_group ... ok
+test three_d::tests::two_node_camera_looks_at_poi ... ok
+test three_d::tests::view_ids_round_trip ... ok
+test three_d::tests::y_rotation_foreshortens_with_correct_perspective ... ok
+test three_d::tests::z0_plane_matches_2d ... ok
+test three_d::tests_orient::camera_parented_to_towards_camera_layer_does_not_recurse ... ok
+test three_d::tests::tilted_layer_blurs_progressively_with_depth ... ok
+test three_d::tests_orient::keyed_orientation_renders_as_after_effects ... ok
+test three_d::tests_orient::layers_parented_to_a_camera_follow_its_rotation ... ok
+test three_d::tests_orient::orient_along_a_curved_expression_path_keeps_the_end_heading ... ok
+test three_d::tests_orient::orient_along_path_2d_follows_motion ... ok
+test three_d::tests_orient::orient_along_path_keeps_the_last_heading_at_and_after_the_end ... ok
+test three_d::tests_orient::orient_along_path_keeps_the_last_heading_when_position_is_an_expression ... ok
+test three_d::tests_orient::orient_towards_camera_faces_the_eye ... ok
+test three_d::tests_orient::rotation_order_matches_after_effects ... ok
+test three_d::tests_orient::layer_cache_is_independent_of_camera_lights_and_view ... ok
+test tests::held::frames_patched_from_the_frame_before_match_frames_drawn_whole ... ok
+test three_d::adv::tests::lit_casters_do_not_shadow_themselves ... ok
+
+test result: ok. 646 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.35s
+
+     Running tests/it/main.rs (target/debug/build/effectcraft-render/ffe6b80b5aaed2e8/out/it-ffe6b80b5aaed2e8)
+
+running 1 test
+test motion_blur_probe::pixel_motion_blur_synthesizes_from_motion_vectors ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Doc-tests effectcraft_export
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Doc-tests effectcraft_raster
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests effectcraft_render
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:11:1
+   |
+11 | repository = "https://github.com/storytold/effectcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 1 warning
+warning: profile package spec `filmcraft-av1` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+warning: profile package spec `filmcraft-dnx` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-dng`
+warning: profile package spec `filmcraft-h264` in profile `dev` did not match any packages
+warning: profile package spec `filmcraft-hevc` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-geom`
+warning: profile package spec `filmcraft-vp9` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+    Checking bytemuck v1.25.2
+    Checking flate2 v1.1.10
+    Checking lazy_static v1.5.1
+    Checking serde_json v1.0.154
+    Checking libm v0.2.16
+    Checking num-complex v0.4.6
+    Checking raw-cpuid v11.6.0
+    Checking pulp-wasm-simd-flag v0.1.1
+    Checking reborrow v0.5.5
+    Checking zune-inflate v0.2.54
+    Checking bit_field v0.10.3
+    Checking lebe v0.5.3
+    Checking symphonia-core v0.6.1
+    Checking weezl v0.1.12
+    Checking regex-lite v0.1.9
+    Checking quick-error v2.0.1
+    Checking craft-media v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking fax v0.2.7
+    Checking tiff v0.11.3
+    Checking pulp v0.22.3
+    Checking symphonia-metadata v0.6.1
+    Checking effectcraft-geom v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/geom)
+    Checking symphonia-common v0.6.1
+    Checking effectcraft-color v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/color)
+    Checking bitflags v1.3.2
+    Checking symphonia-core v0.5.5
+    Checking linux-raw-sys v0.12.1
+    Checking color_quant v1.1.0
+    Checking gif v0.14.2
+    Checking exr v1.74.2
+    Checking rustix v1.1.6
+    Checking image-webp v0.2.4
+    Checking png v0.18.1
+    Checking qoi v0.4.1
+    Checking font-types v0.12.5
+    Checking effectcraft-keyframe v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/keyframe)
+    Checking craft-ecproj-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking quick-xml v0.41.0
+    Checking tempfile v3.27.0
+    Checking symphonia-metadata v0.5.5
+    Checking extended v0.1.0
+    Checking tiny-skia-path v0.12.0
+    Checking craft-xml v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking read-fonts v0.41.0
+    Checking craft-exr v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking image v0.25.10
+    Checking zip v9.9.0
+    Checking effectcraft-raster v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/raster)
+    Checking ndarray v0.17.2
+    Checking tiny-skia v0.12.0
+    Checking craft-zip v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking symphonia-utils-xiph v0.5.5
+    Checking effectcraft-project v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/project)
+    Checking effectcraft-path v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/path)
+    Checking symphonia-format-riff v0.6.1
+    Checking symphonia-format-isomp4 v0.6.1
+    Checking effectcraft-segment v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/segment)
+    Checking symphonia-format-ogg v0.6.1
+    Checking symphonia-bundle-flac v0.6.1
+    Checking symphonia-format-mkv v0.6.1
+    Checking symphonia-codec-vorbis v0.6.1
+    Checking symphonia-codec-aac v0.6.1
+    Checking symphonia-codec-alac v0.6.1
+    Checking symphonia-format-caf v0.6.1
+    Checking craft-tiff v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking symphonia-codec-adpcm v0.6.1
+    Checking symphonia-codec-pcm v0.6.1
+    Checking skrifa v0.44.0
+    Checking harfrust v0.12.0
+    Checking symphonia-bundle-mp3 v0.6.1
+    Checking alloc-no-stdlib v3.0.0
+    Checking alloc-stdlib v0.3.0
+    Checking symphonia v0.6.1
+    Checking effectcraft-track v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/track)
+    Checking craft-mesh v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-video v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking constant_time_eq v0.4.2
+    Checking tinyvec v1.13.3
+    Checking unicode-normalization v0.1.25
+    Checking effectcraft-text v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/text)
+    Checking blake3 v1.8.7
+    Checking effectcraft-effects v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/effects)
+    Checking effectcraft-model v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/model)
+    Checking craft-audio v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking brotli-decompressor v6.4.0
+    Checking craft-timeline v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-geom v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-vectorcraft-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-pcraft-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking ruzstd v0.9.1
+    Checking unicode-properties v0.1.4
+    Checking stringprep v0.1.5
+    Checking craft-doc v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-pathops v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking filmcraft-time v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking craft-metadata v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-raw v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking read-fonts v0.44.0
+    Checking craft-frame v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking filmcraft-color v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking craft-psd v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-dds v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking roxmltree v0.21.2
+    Checking craft-y4m v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-tga v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-jpeg v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking jpeg-encoder v0.7.1
+    Checking ryu v1.0.23
+    Checking craft-image-codecs v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking pdf-writer v0.15.0
+    Checking filmcraft-dng v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking craft-media-source v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-svg v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking filmcraft-frame v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking effectcraft-render v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/render)
+    Checking hayro-syntax v0.7.2 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking symphonia-bundle-flac v0.5.5
+    Checking symphonia-codec-vorbis v0.5.5
+    Checking symphonia-format-ogg v0.5.5
+    Checking skrifa v0.47.0
+    Checking symphonia-format-isomp4 v0.5.5
+    Checking symphonia-format-riff v0.5.5
+    Checking symphonia-bundle-mp3 v0.5.5
+    Checking symphonia-codec-aac v0.5.5
+    Checking symphonia-codec-alac v0.5.5
+    Checking symphonia-codec-pcm v0.5.5
+    Checking craft-dpx v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-hdr v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-eps v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-sniff v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking filmcraft-media v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking symphonia v0.5.5
+    Checking craft-ps v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-pdf v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking effectcraft-svg v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/svg)
+    Checking craft-gif v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking filmcraft-bitstream v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking filmcraft-matroska v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking filmcraft-isobmff v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking effectcraft-psd v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/psd)
+    Checking craft-webp v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking filmcraft-codecs v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking craft-docpath v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking effectcraft-export v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/export)
+    Checking effectcraft-pdf v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/pdf)
+    Checking effectcraft-media v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/media)
+    Finished `dev` profile [unoptimized] target(s) in 31.80s
