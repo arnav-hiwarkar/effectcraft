@@ -36,8 +36,8 @@ all-*)
   for rep in 1 2 3; do for p in $ps; do for f in $fs; do for b in base basev2 all allv3; do $R $b cli-$b $p $f; done; done; done; done;;
 head-*)
   for rep in 1 2 3; do for f in h264 prores png; do for b in base all h264; do $R $b cli-$b ${1#head-} $f; done; done; done;;
-bands-*)
-  for rep in 1 2 3; do for f in png h264 prores; do for b in all bands pack; do $R $b cli-$b ${1#bands-} $f; done; done; done;;
+bytes-*)
+  for rep in 1 2 3; do for f in png h264 prores; do for b in all bytes; do $R $b cli-$b ${1#bytes-} $f; done; done; done;;
 codec-*)
   IFS=- read -r _ p f <<<$1
   one() { for b in $2; do $R $b cli-$b $p $f $1; done; }
