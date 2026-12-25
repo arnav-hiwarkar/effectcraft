@@ -7,8 +7,8 @@ one() {
   for r in 1 2; do for e in base new; do echo "$e $1 [$2] $(b/enc-$e in.yuv 1920 1080 ${3:-45} $e.$4 $2)"; done; done
   cmp base.$4 new.$4 && echo "$1 [$2] SAME" || echo "$1 [$2] DIFFERENT"
 }
-Q=qp; [ $(cat bench/codec) = av1 ] && Q=q
-q() { [ $Q = q ] && echo q$2 || echo qp$1; }
+# (quantizers of each codec; VP9 has a quality from 1 to 100)
+q() { case $(cat bench/codec) in av1) echo q$2;; vp9) echo q$(( $1 ? 101 - $1 : 100 ));; *) echo qp$1;; esac; }
 one $1 "6000 8" 30 b & one $1 "20000 10" 30 c & wait
 # alone, with all cores and with one
 for t in 4 1; do for r in 1 2; do for e in base new; do echo "$e $1 [20000 8] cores $t $(RAYON_NUM_THREADS=$t b/enc-$e in.yuv 1920 1080 45 $e.t$t 20000 8)"; done; done; done

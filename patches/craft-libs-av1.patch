@@ -1,5 +1,5 @@
 diff --git a/crates/video/Cargo.toml b/crates/video/Cargo.toml
-index a1e4dc8ecf..507ec911db 100644
+index a1e4dc8ecf..604ec4d49d 100644
 --- a/crates/video/Cargo.toml
 +++ b/crates/video/Cargo.toml
 @@ -125,6 +125,10 @@ required-features = ["vp8-decode"]
@@ -13,6 +13,17 @@ index a1e4dc8ecf..507ec911db 100644
  [[example]]
  name = "h264_h264dec"
  required-features = ["h264-decode"]
+@@ -138,6 +142,10 @@ test = true
+ name = "hevc_hevcdec"
+ required-features = ["hevc-decode"]
+ 
++[[example]]
++name = "vp9_vp9enc_bench"
++required-features = ["vp9-encode"]
++
+ [[example]]
+ name = "vp9_vp9dec"
+ required-features = ["vp9-decode"]
 diff --git a/crates/video/examples/av1_av1enc_bench.rs b/crates/video/examples/av1_av1enc_bench.rs
 new file mode 100644
 index 0000000000..6e96ea545e
@@ -55,6 +66,56 @@ index 0000000000..6e96ea545e
 +        let (u, v) = c.split_at(w * h / 4);
 +        let packet = enc.encode(&Frame { y, u, v, y_stride: w, uv_stride: w / 2 }).map_err(|e| e.to_string())?;
 +        out.extend_from_slice(&packet.data);
++    }
++    let s = t.elapsed().as_secs_f64();
++    println!("frames={} wall={s:.3}s ms/frame={:.2} bytes={}", frames.len(), s * 1e3 / frames.len().max(1) as f64, out.len());
++    std::fs::write(output, out).map_err(|e| format!("write output: {e}"))
++}
++
++fn main() {
++    let a: Vec<String> = std::env::args().collect();
++    if let Err(e) = run(&a) {
++        eprintln!("{e}");
++        std::process::exit(1);
++    }
++}
+diff --git a/crates/video/examples/vp9_vp9enc_bench.rs b/crates/video/examples/vp9_vp9enc_bench.rs
+new file mode 100644
+index 0000000000..0f1b439e4f
+--- /dev/null
++++ b/crates/video/examples/vp9_vp9enc_bench.rs
+@@ -0,0 +1,44 @@
++//! Development tool: encode a raw yuv420p file (30 fps) as VP9 and report the speed.
++//!
++//! `cargo run --release -p craft-video --features vp9-encode --example vp9_vp9enc_bench -- IN.yuv W H FRAMES OUT.vp9 [rate] [8] [keyint]`
++//! rate: qN (quality, 1 to 100) or kbps. The output is the bare frames, one after the other.
++use craft_video::vp9::{EncoderConfig, Vp9Encoder};
++use std::time::Instant;
++
++fn run(a: &[String]) -> Result<(), String> {
++    let num = |i: usize, d: usize| a.get(i).map_or(Ok(d), |v| v.parse::<usize>().map_err(|e| format!("invalid number {v:?}: {e}")));
++    let (Some(input), Some(output)) = (a.get(1), a.get(5)) else {
++        return Err("usage: vp9enc_bench IN.yuv W H FRAMES OUT.vp9 [qN|kbps] [8] [keyint]".into());
++    };
++    let (w, h) = (num(2, 0)?, num(3, 0)?);
++    if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 || w > 16384 || h > 16384 {
++        return Err("dimensions must be non-zero, even and at most 16384".into());
++    }
++    let mut cfg = EncoderConfig { width: w as u32, height: h as u32, frame_rate: 30.0, keyframe_interval: num(8, 60)? as u32, ..Default::default() };
++    match a.get(6).map(|r| (r, r.strip_prefix('q'))) {
++        Some((_, Some(q))) => cfg.quality = q.parse().map_err(|e| format!("invalid quality: {e}"))?,
++        Some((r, None)) => cfg.target_kbps = Some(r.parse().map_err(|e| format!("invalid rate: {e}"))?),
++        None => cfg.target_kbps = Some(10_000),
++    }
++    let raw = std::fs::read(input).map_err(|e| format!("read input: {e}"))?;
++    let frames: Vec<&[u8]> = raw.chunks_exact(w * h * 3 / 2).take(num(4, 0)?).collect();
++    let mut enc = Vp9Encoder::new(cfg);
++    let mut out = Vec::new();
++    let t = Instant::now();
++    for f in &frames {
++        let (y, c) = f.split_at(w * h);
++        let (u, v) = c.split_at(w * h / 4);
++        out.extend_from_slice(&enc.encode_yuv420(y, u, v));
 +    }
 +    let s = t.elapsed().as_secs_f64();
 +    println!("frames={} wall={s:.3}s ms/frame={:.2} bytes={}", frames.len(), s * 1e3 / frames.len().max(1) as f64, out.len());
@@ -1313,7 +1374,7 @@ index 47136418ff..e8cdfc702a 100644
 +    })
 +}
 diff --git a/crates/video/src/av1/encode/mod.rs b/crates/video/src/av1/encode/mod.rs
-index d6632a94dc..5af989633a 100644
+index d6632a94dc..6f8b69a5a8 100644
 --- a/crates/video/src/av1/encode/mod.rs
 +++ b/crates/video/src/av1/encode/mod.rs
 @@ -18,6 +18,8 @@ mod pred;
@@ -1325,7 +1386,15 @@ index d6632a94dc..5af989633a 100644
  mod writer;
  
  #[cfg(all(feature = "av1-large-encode", not(target_arch = "wasm32")))]
-@@ -32,6 +34,7 @@ use craft_media::{CodecId, CodecParams};
+@@ -25,6 +27,7 @@ mod large;
+ #[cfg(all(feature = "av1-large-encode", not(target_arch = "wasm32")))]
+ pub use large::{BufferedPacket, LargeEncoder};
+ 
++use crate::par::map;
+ use bitw::obu;
+ use craft_media::bitstream::BitWriter;
+ use craft_media::isobmff::Av1Config;
+@@ -32,6 +35,7 @@ use craft_media::{CodecId, CodecParams};
  use decide::{Decider, FrameGeom, RefFrame};
  use loopfilter::{LfInfo, loop_filter};
  use pred::Plane;
@@ -1333,25 +1402,7 @@ index d6632a94dc..5af989633a 100644
  use tables::AC_QLOOKUP;
  use writer::TileWriter;
  
-@@ -158,6 +161,17 @@ fn pick_level(cfg: &EncoderConfig) -> u8 {
-     31
- }
- 
-+/// `f` of every item, side by side where there are threads.
-+fn map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync + Send) -> Vec<R> {
-+    #[cfg(feature = "threads")]
-+    {
-+        use rayon::prelude::*;
-+        items.into_par_iter().map(f).collect()
-+    }
-+    #[cfg(not(feature = "threads"))]
-+    items.into_iter().map(f).collect()
-+}
-+
- /// Frame-level rate control state for `RateControl::Bitrate`.
- struct RateState {
-     /// Bits per frame at the target rate.
-@@ -513,10 +527,11 @@ impl Encoder {
+@@ -513,10 +517,11 @@ impl Encoder {
              for y in 0..ph {
                  let sy = y.min(vh.saturating_sub(1));
                  let src = &data[sy * stride..sy * stride + vw];
@@ -1366,7 +1417,7 @@ index d6632a94dc..5af989633a 100644
              }
              pl
          })
-@@ -528,15 +543,14 @@ impl Encoder {
+@@ -528,15 +533,14 @@ impl Encoder {
          let refr = if key { None } else { self.refr.as_ref() };
          let mut dec = Decider::new(g, self.cfg.bit_depth as u32, qidx, key, src, refr);
          let mut tw = TileWriter::new(g, key, qidx, refr.map(|r| &*r.cdfs));
@@ -1386,10 +1437,11 @@ index d6632a94dc..5af989633a 100644
          let (tile, cdfs) = tw.finish();
          let mut w = BitWriter::new();
          self.frame_header(&mut w, key, qidx, lf_level);
-@@ -555,30 +569,35 @@ impl Encoder {
+@@ -554,31 +558,35 @@ impl Encoder {
+     /// quantizer, on the luma of a subset of the superblock rows).
      fn pick_filter_level(&self, rec: &[Plane; 3], info: &LfInfo, src: &[Plane; 3], qidx: u8) -> u32 {
          let (w, h) = (self.geom.width, self.geom.height);
-         let sb_row_step = if self.geom.sb_rows >= 9 { 3 } else { 1 };
+-        let sb_row_step = if self.geom.sb_rows >= 9 { 3 } else { 1 };
 -        let sse = |pl: &Plane| -> u64 {
 -            let mut s = 0u64;
 -            for y in 0..h {
@@ -1400,6 +1452,9 @@ index d6632a94dc..5af989633a 100644
 -                    let d = *a as i64 - *b as i64;
 -                    s += (d * d) as u64;
 -                }
++        // (every third superblock row of a tall picture stands for all of it)
++        let sb_rows = self.geom.sb_rows;
++        let sampled = sb_rows >= 9;
 +        let padded = self.geom.padded(0).1;
 +        let bd = self.cfg.bit_depth as u32;
 +        let (stride, from) = (rec[0].stride, &rec[0].data);
@@ -1409,14 +1464,14 @@ index d6632a94dc..5af989633a 100644
 +                |pl: &Plane| -> u64 { (sbs.start * 64..h.min(sbs.end * 64)).map(|y| decide::row_ssd(&pl.row(y)[..w], &src[0].row(y)[..w])).sum() };
 +            if level == 0 {
 +                return sse(&rec[0]);
-+            }
+             }
+-            s
 +            // Filtering them also changes, or reads, the eight rows above.
 +            let top = (sbs.start * 64).saturating_sub(8);
 +            let mut luma = Plane { data: from[top * stride..padded.min(sbs.end * 64) * stride].to_vec(), stride, top };
 +            for pass in 0..2 {
 +                loopfilter::filter(&mut luma.data, top * stride, &loopfilter::edges(info, 0, stride, pass, sbs.clone()), 0, [level; 4], bd);
-             }
--            s
++            }
 +            sse(&luma)
          };
 -        let bd = self.cfg.bit_depth as u32;
@@ -1431,11 +1486,8 @@ index d6632a94dc..5af989633a 100644
 -            planes[0].data.copy_from_slice(&rec[0].data);
 -            loop_filter(&mut planes, info, [lvl; 4], bd, true, sb_row_step);
 -            let e = sse(&planes[0]);
-+            let parts = if sb_row_step == 1 {
-+                vec![0..self.geom.sb_rows]
-+            } else {
-+                (0..self.geom.sb_rows).step_by(sb_row_step).map(|sb| sb..sb + 1).collect()
-+            };
++            let parts = (0..sb_rows).step_by(if sampled { 3 } else { sb_rows.max(1) });
++            let parts = parts.map(|sb| sb..if sampled { sb + 1 } else { sb_rows }).collect();
 +            let e = map(parts, |sbs| part(lvl, sbs)).into_iter().sum();
              cache.push((lvl, e));
              e
@@ -2175,45 +2227,48 @@ index ec1b640388..19030da7f3 100644
  }
 diff --git a/crates/video/src/av1/encode/wavefront.rs b/crates/video/src/av1/encode/wavefront.rs
 new file mode 100644
-index 0000000000..1ec78c3330
+index 0000000000..5a904f6b8b
 --- /dev/null
 +++ b/crates/video/src/av1/encode/wavefront.rs
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,86 @@
 +//! The superblocks of a picture decided side by side. A decision sees only what is decided before
 +//! it to the left, above and above to the right (and nothing of the entropy coder), so a row can
 +//! follow two superblocks behind the one above it, and every decision is what it is in raster order.
 +
-+use std::sync::atomic::{AtomicU8, Ordering};
 +use std::sync::{Mutex, OnceLock, PoisonError};
 +
 +use crate::av1::encode::decide::{Decider, LastLine, Node};
++use crate::par;
 +
 +struct Row<'a> {
 +    decider: Decider<'a>,
 +    nodes: Vec<Node>,
 +}
 +
-+struct Wave<'a> {
-+    rows: Vec<Mutex<Row<'a>>>,
-+    cols: usize,
-+    /// How many of the superblocks that each one (in raster order) waits for are not decided yet.
-+    waits: Vec<AtomicU8>,
-+    last_lines: Vec<OnceLock<LastLine>>,
-+}
-+
 +/// Decides all of `whole`'s picture, `[row][column]`, and leaves it as deciding in raster order does.
 +pub(crate) fn picture(whole: &mut Decider) -> Vec<Vec<Node>> {
 +    let (rows, cols) = (whole.g.sb_rows, whole.g.sb_cols);
-+    let wave = Wave {
-+        rows: (0..rows).map(|r| Mutex::new(Row { decider: whole.row(r), nodes: Vec::with_capacity(cols) })).collect(),
-+        cols,
-+        waits: (0..rows * cols).map(|i| AtomicU8::new((i >= cols) as u8 + !i.is_multiple_of(cols) as u8)).collect(),
-+        last_lines: (0..rows * cols).map(|_| OnceLock::new()).collect(),
-+    };
-+    rayon::scope(|scope| wave.run(scope, 0, 0));
++    let sb_rows: Vec<_> = (0..rows).map(|r| Mutex::new(Row { decider: whole.row(r), nodes: Vec::with_capacity(cols) })).collect();
++    let last_lines: Vec<OnceLock<LastLine>> = (0..rows * cols).map(|_| OnceLock::new()).collect();
++    par::wave(rows, cols, true, |r, c| {
++        // (never contended: a row's superblocks wait for each other)
++        let mut row = sb_rows[r].lock().unwrap_or_else(PoisonError::into_inner);
++        let Row { decider, nodes } = &mut *row;
++        if r > 0 {
++            for c in if c == 0 { 0 } else { c + 1 }..(c + 2).min(cols) {
++                if let Some(line) = last_lines[(r - 1) * cols + c].get() {
++                    decider.set_above(c, line);
++                }
++            }
++        }
++        nodes.push(decider.superblock(r * 16, c * 16));
++        if r + 1 < rows {
++            last_lines[r * cols + c].get_or_init(|| decider.last_line(r, c));
++        }
++    });
 +    let (mut planes, mut mvs) = ([const { Vec::new() }; 3], Vec::new());
 +    let mut nodes = Vec::with_capacity(rows);
-+    for (r, row) in wave.rows.into_iter().enumerate() {
++    for (r, row) in sb_rows.into_iter().enumerate() {
 +        let row = row.into_inner().unwrap_or_else(PoisonError::into_inner);
 +        // (without the line above it)
 +        let above = (r > 0) as usize;
@@ -2229,50 +2284,6 @@ index 0000000000..1ec78c3330
 +    mvs.truncate(whole.mvs.len());
 +    whole.mvs = mvs;
 +    nodes
-+}
-+
-+impl Wave<'_> {
-+    /// Decides the superblock at (r, c), which waits for nothing, and then those that waited for it.
-+    fn run<'s>(&'s self, scope: &rayon::Scope<'s>, mut r: usize, mut c: usize) {
-+        loop {
-+            self.decide(r, c);
-+            // The one to the right waited, and those below that see this one above (to the right).
-+            let right = (c + 1 < self.cols).then_some((r, c + 1));
-+            let below = (c > 0 && r + 1 < self.rows.len()).then(|| (r + 1, c - 1));
-+            let corner = (c + 1 == self.cols && r + 1 < self.rows.len()).then_some((r + 1, c));
-+            let mut next = None;
-+            for (r, c) in [right, below, corner].into_iter().flatten() {
-+                if self.waits[r * self.cols + c].fetch_sub(1, Ordering::AcqRel) > 1 {
-+                    continue;
-+                }
-+                if next.is_none() {
-+                    next = Some((r, c));
-+                } else {
-+                    scope.spawn(move |scope| self.run(scope, r, c));
-+                }
-+            }
-+            let Some(after) = next else { return };
-+            (r, c) = after;
-+        }
-+    }
-+
-+    fn decide(&self, r: usize, c: usize) {
-+        // (never contended: a row's superblocks wait for each other)
-+        let mut row = self.rows[r].lock().unwrap_or_else(PoisonError::into_inner);
-+        let Row { decider, nodes } = &mut *row;
-+        if r > 0 {
-+            let seen = if c == 0 { 0 } else { c + 1 }..(c + 2).min(self.cols);
-+            for c in seen {
-+                if let Some(line) = self.last_lines[(r - 1) * self.cols + c].get() {
-+                    decider.set_above(c, line);
-+                }
-+            }
-+        }
-+        nodes.push(decider.superblock(r * 16, c * 16));
-+        if r + 1 < self.rows.len() {
-+            self.last_lines[r * self.cols + c].get_or_init(|| decider.last_line(r, c));
-+        }
-+    }
 +}
 +
 +#[cfg(test)]
@@ -2306,3 +2317,1495 @@ index 0000000000..1ec78c3330
 +        assert!(encode(1) == encode(4));
 +    }
 +}
+diff --git a/crates/video/src/lib.rs b/crates/video/src/lib.rs
+index 50f4fcdcda..50ffee5e29 100644
+--- a/crates/video/src/lib.rs
++++ b/crates/video/src/lib.rs
+@@ -41,6 +41,8 @@
+ pub mod budget;
+ mod error;
+ pub mod frame;
++#[cfg(any(feature = "vp9-encode", feature = "av1-encode"))]
++mod par;
+ 
+ pub use error::VideoError;
+ 
+diff --git a/crates/video/src/par.rs b/crates/video/src/par.rs
+new file mode 100644
+index 0000000000..0caf199deb
+--- /dev/null
++++ b/crates/video/src/par.rs
+@@ -0,0 +1,100 @@
++//! Work done side by side with the `threads` feature, one after the other without.
++
++/// `f` of every item.
++pub(crate) fn map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync + Send) -> Vec<R> {
++    #[cfg(feature = "threads")]
++    {
++        use rayon::prelude::*;
++        items.into_par_iter().map(f).collect()
++    }
++    #[cfg(not(feature = "threads"))]
++    items.into_iter().map(f).collect()
++}
++
++/// Both results.
++#[cfg(feature = "vp9-encode")]
++pub(crate) fn join<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
++    #[cfg(feature = "threads")]
++    return rayon::join(a, b);
++    #[cfg(not(feature = "threads"))]
++    (a(), b())
++}
++
++/// `f(row, column)` of every block of a picture, each after the ones to its left and above, and
++/// with `corner` also the one above to the right. Blocks that don't wait for each other run side
++/// by side.
++pub(crate) fn wave(rows: usize, cols: usize, corner: bool, f: impl Fn(usize, usize) + Sync) {
++    #[cfg(feature = "threads")]
++    {
++        use std::sync::atomic::AtomicU8;
++        if rows > 0 && cols > 0 {
++            let waits = (0..rows * cols).map(|i| AtomicU8::new((i >= cols) as u8 + !i.is_multiple_of(cols) as u8)).collect();
++            let wave = Wave { waits, rows, cols, corner, f };
++            rayon::scope(|scope| wave.run(scope, 0, 0));
++        }
++    }
++    #[cfg(not(feature = "threads"))]
++    for r in 0..rows {
++        for c in 0..cols {
++            f(r, c);
++        }
++    }
++}
++
++#[cfg(feature = "threads")]
++struct Wave<F> {
++    /// How many of the blocks that each one (in raster order) waits for are not done yet.
++    waits: Vec<std::sync::atomic::AtomicU8>,
++    rows: usize,
++    cols: usize,
++    corner: bool,
++    f: F,
++}
++
++#[cfg(feature = "threads")]
++impl<F: Fn(usize, usize) + Sync> Wave<F> {
++    /// Does the block at (r, c), which waits for nothing, and then those that waited for it.
++    fn run<'s>(&'s self, scope: &rayon::Scope<'s>, mut r: usize, mut c: usize) {
++        use std::sync::atomic::Ordering;
++        loop {
++            (self.f)(r, c);
++            let right = (c + 1 < self.cols).then_some((r, c + 1));
++            let lower = r + 1 < self.rows;
++            // The one below that this one is the last above of.
++            let below = if self.corner { (lower && c > 0).then(|| (r + 1, c - 1)) } else { lower.then_some((r + 1, c)) };
++            let last = (lower && self.corner && c + 1 == self.cols).then_some((r + 1, c));
++            let mut next = None;
++            for (r, c) in [right, below, last].into_iter().flatten() {
++                if self.waits[r * self.cols + c].fetch_sub(1, Ordering::AcqRel) > 1 {
++                    continue;
++                }
++                if next.is_none() {
++                    next = Some((r, c));
++                } else {
++                    scope.spawn(move |scope| self.run(scope, r, c));
++                }
++            }
++            let Some(after) = next else { return };
++            (r, c) = after;
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::sync::atomic::{AtomicBool, Ordering};
++
++    #[test]
++    fn a_block_follows_those_it_waits_for() {
++        for (rows, cols, corner) in [(7usize, 9usize, false), (7, 9, true), (5, 1, true), (1, 5, false), (0, 3, true)] {
++            let done: Vec<_> = (0..rows * cols).map(|_| AtomicBool::new(false)).collect();
++            let is_done = |r: usize, c: usize| done[r * cols + c].load(Ordering::Acquire);
++            super::wave(rows, cols, corner, |r, c| {
++                assert!(!is_done(r, c) && (c == 0 || is_done(r, c - 1)));
++                assert!(r == 0 || is_done(r - 1, if corner { (c + 1).min(cols - 1) } else { c }));
++                done[r * cols + c].store(true, Ordering::Release);
++            });
++            assert!(done.iter().all(|d| d.load(Ordering::Acquire)));
++        }
++    }
++}
+diff --git a/crates/video/src/vp9/encode/lf.rs b/crates/video/src/vp9/encode/lf.rs
+index 6b2b4206c5..75b307329a 100644
+--- a/crates/video/src/vp9/encode/lf.rs
++++ b/crates/video/src/vp9/encode/lf.rs
+@@ -4,7 +4,7 @@
+ //! Transform edges inside a skipped inter block are left alone; every 4×4 edge uses the 4-tap
+ //! filter except edges on a 32-sample boundary, which get the 8-tap (flat) filter.
+ 
+-use crate::vp9::encode::{BLOCK_16X16, Mi, Plane};
++use crate::vp9::encode::{BLOCK_16X16, Mi};
+ 
+ #[derive(Clone, Copy)]
+ struct Limits {
+@@ -18,36 +18,34 @@ struct FrameFilter<'a> {
+     mi: &'a [Mi],
+     mi_rows: usize,
+     mi_cols: usize,
++    stride: usize,
+     limits: Limits,
+ }
+ 
+-/// Filter the reconstructed planes (Y, U, V, or a prefix of them) in place at `level` (0 = off;
+-/// sharpness 0).
+-pub fn filter_frame(planes: &mut [Plane], mi: &[Mi], mi_rows: usize, mi_cols: usize, level: u8) {
++/// Filter a reconstructed plane (0..3: Y, U, V) in place at `level` (0 = off; sharpness 0).
++/// Planes don't depend on each other.
++pub fn filter_plane(rec: &mut [u8], stride: usize, plane: usize, mi: &[Mi], (mi_rows, mi_cols): (usize, usize), level: u8) {
+     if level == 0 {
+         return;
+     }
+     let l = level as i32;
+     let limit = l.max(1);
+     let lim = Limits { limit, blimit: 2 * (l + 2) + limit, thresh: l >> 4 };
+-    let filter = FrameFilter { mi, mi_rows, mi_cols, limits: lim };
++    let filter = FrameFilter { mi, mi_rows, mi_cols, stride, limits: lim };
+     for sbr in 0..mi_rows.div_ceil(8) {
+         for sbc in 0..mi_cols.div_ceil(8) {
+-            for (plane, p) in planes.iter_mut().enumerate() {
+-                for pass in 0..2 {
+-                    filter.sb_plane(p, plane, pass, sbr * 8, sbc * 8);
+-                }
++            for pass in 0..2 {
++                filter.sb_plane(rec, plane, pass, sbr * 8, sbc * 8);
+             }
+         }
+     }
+ }
+ 
+ impl FrameFilter<'_> {
+-    fn sb_plane(&self, p: &mut Plane, plane: usize, pass: usize, row: usize, col: usize) {
+-        let Self { mi, mi_rows, mi_cols, limits: lim } = *self;
++    fn sb_plane(&self, rec: &mut [u8], plane: usize, pass: usize, row: usize, col: usize) {
++        let Self { mi, mi_rows, mi_cols, stride, limits: lim } = *self;
+         let (sx, sy) = if plane > 0 { (1, 1) } else { (0, 0) };
+         let (sub, edge_len) = if pass == 0 { (sx, 64 >> sy) } else { (sy, 64 >> sx) };
+-        let stride = p.w;
+         for edge in 0..(16usize >> sub) {
+             let mut i = 0;
+             while i < edge_len {
+@@ -81,9 +79,9 @@ impl FrameFilter<'_> {
+                 if apply.iter().any(|&a| a) {
+                     let pos = py * stride + px;
+                     if pass == 0 {
+-                        filter_group::<false>(&mut p.rec, pos, stride, 1, apply, wide, lim);
++                        filter_group::<false>(rec, pos, stride, 1, apply, wide, lim);
+                     } else {
+-                        filter_group::<true>(&mut p.rec, pos, 1, stride, apply, wide, lim);
++                        filter_group::<true>(rec, pos, 1, stride, apply, wide, lim);
+                     }
+                 }
+                 i += 8;
+diff --git a/crates/video/src/vp9/encode/mc.rs b/crates/video/src/vp9/encode/mc.rs
+index 25ba6d43e0..9604f86ebb 100644
+--- a/crates/video/src/vp9/encode/mc.rs
++++ b/crates/video/src/vp9/encode/mc.rs
+@@ -2,6 +2,8 @@
+ //! the unscaled block inter prediction process (8.5.2.4) with the regular 8-tap filters and
+ //! reference samples clamped to the reference frame's visible area.
+ 
++use std::sync::OnceLock;
++
+ use crate::vp9::encode::tables::SUBPEL_REGULAR;
+ 
+ /// A motion vector in 1/8 luma samples.
+@@ -22,6 +24,7 @@ impl Mv {
+ }
+ 
+ /// A reference plane: `w`×`h` visible samples at `stride`.
++#[derive(Clone, Copy)]
+ pub struct RefPlane<'a> {
+     pub data: &'a [u8],
+     pub stride: usize,
+@@ -70,6 +73,20 @@ pub fn predict(r: &RefPlane, x16: i32, y16: i32, w: usize, h: usize, out: &mut [
+             }
+             return;
+         }
++        // (the filter at fraction 0 copies)
++        if fy == 0 {
++            for (i, o) in out.chunks_exact_mut(w).take(h).enumerate() {
++                let s = row(i + 3);
++                filt8(std::array::from_fn(|t| &s[t..]), fh, o);
++            }
++            return;
++        }
++        if fx == 0 {
++            for (i, o) in out.chunks_exact_mut(w).take(h).enumerate() {
++                filt8(std::array::from_fn(|t| &row(i + t)[3..]), fv, o);
++            }
++            return;
++        }
+         let mut tmp = [0u8; 23 * 16];
+         for i in 0..h + 7 {
+             let s = row(i);
+@@ -112,75 +129,87 @@ pub fn predict(r: &RefPlane, x16: i32, y16: i32, w: usize, h: usize, out: &mut [
+     }
+ }
+ 
++/// A plane's bands of rows, each made when it is first needed.
++type Bands = Vec<OnceLock<Vec<u8>>>;
++
++/// Rows of a phase plane made at a time.
++const BAND: usize = 64;
++/// Rows that the tallest block starting in a band reaches past it.
++const REACH: usize = 15;
++
+ /// The reference luma pre-interpolated at the 16 quarter-sample phases the encoder uses (motion
+ /// vectors are even in 1/8 units: fractions 0, 4, 8, 12 in 1/16), over the visible area plus a
+ /// border. Each phase plane holds exactly what [`predict`] returns at that phase (the decoder's
+-/// separable filter with edge clamping), so motion search reads predictions directly.
+-pub struct PhasePlanes {
++/// separable filter with edge clamping), so motion search reads predictions directly. The planes
++/// are made in bands of rows when a search first looks at them: most of a picture that hardly
++/// moves is only looked at in few phases.
++pub struct PhasePlanes<'a> {
++    r: RefPlane<'a>,
+     border: usize,
+     stride: usize,
+     rows: usize,
+-    planes: Vec<Vec<u8>>,
++    /// By horizontal phase, then band: its rows, also the 3 above and the 4 below that the vertical
++    /// filter needs.
++    across: [Bands; 4],
++    /// By vertical phase (from the second on), horizontal phase, then band.
++    down: [[Bands; 4]; 3],
+ }
+ 
+-impl PhasePlanes {
+-    pub fn new(r: &RefPlane, border: usize) -> PhasePlanes {
+-        const M: usize = 4;
+-        let (pw, ph) = (r.w + 2 * border, r.h + 2 * border);
+-        // Edge-replicated source with M more samples on every side for the filter taps.
+-        let rs = pw + 2 * M;
+-        let rh = ph + 2 * M;
+-        let off = (border + M) as i32;
+-        let mut raw = vec![0u8; rs * rh];
+-        let o = off as usize;
+-        for (y, row) in raw.chunks_exact_mut(rs).enumerate() {
+-            let sy = (y as i32 - off).clamp(0, r.h as i32 - 1) as usize;
+-            let src = &r.data[sy * r.stride..sy * r.stride + r.w];
+-            // Edge replication: src[clamp(x - off, 0, w - 1)].
+-            let (left, rest) = row.split_at_mut(o.min(rs));
+-            left.fill(src[0]);
+-            let n = r.w.min(rest.len());
+-            rest[..n].copy_from_slice(&src[..n]);
+-            rest[n..].fill(src[r.w - 1]);
+-        }
+-        // Horizontal phases over every raw row (inner columns).
+-        let hpass = |fx: usize| -> Vec<u8> {
+-            let f = &SUBPEL_REGULAR[fx];
+-            let mut out = vec![0u8; pw * rh];
+-            for (row, o) in raw.chunks_exact(rs).zip(out.chunks_exact_mut(pw)) {
+-                filt8(std::array::from_fn(|t| &row[M - 3 + t..]), f, o);
++impl<'a> PhasePlanes<'a> {
++    pub fn new(r: RefPlane<'a>, border: usize) -> PhasePlanes<'a> {
++        let (stride, rows) = (r.w + 2 * border, r.h + 2 * border);
++        let bands = || (0..rows.div_ceil(BAND)).map(|_| OnceLock::new()).collect();
++        let across = std::array::from_fn(|_| bands());
++        let down = std::array::from_fn(|_| std::array::from_fn(|_| bands()));
++        PhasePlanes { r, border, stride, rows, across, down }
++    }
++
++    fn across(&self, fx: usize, band: usize) -> &[u8] {
++        self.across[fx][band].get_or_init(|| {
++            let (r, w) = (&self.r, self.stride);
++            let mut out = vec![0u8; w * (BAND + REACH + 7)];
++            // A row with its ends repeated over the border and 4 samples more for the filter taps.
++            let left = self.border + 4;
++            let mut row = vec![0u8; w + 8];
++            for (i, o) in out.chunks_exact_mut(w).enumerate() {
++                let y = (band * BAND + i).saturating_sub(self.border + 3).min(r.h - 1);
++                let src = &r.data[y * r.stride..][..r.w];
++                row[..left].fill(src[0]);
++                row[left..left + r.w].copy_from_slice(src);
++                row[left + r.w..].fill(src[r.w - 1]);
++                if fx == 0 {
++                    o.copy_from_slice(&row[4..4 + w]);
++                } else {
++                    filt8(std::array::from_fn(|t| &row[1 + t..]), &SUBPEL_REGULAR[fx * 4], o);
++                }
+             }
+             out
+-        };
+-        let unfiltered: Vec<u8> = (0..rh).flat_map(|y| raw[y * rs + M..y * rs + M + pw].iter().copied()).collect();
+-        let h: Vec<Vec<u8>> = (0..4).map(|k| if k == 0 { unfiltered.clone() } else { hpass(k * 4) }).collect();
+-        let mut planes = Vec::with_capacity(16);
+-        for fy in 0..4 {
+-            for hp in &h {
+-                if fy == 0 {
+-                    planes.push(hp[M * pw..(M + ph) * pw].to_vec());
+-                    continue;
+-                }
+-                let f = &SUBPEL_REGULAR[fy * 4];
+-                let mut out = vec![0u8; pw * ph];
+-                for (y, o) in out.chunks_exact_mut(pw).enumerate() {
+-                    filt8(std::array::from_fn(|t| &hp[(y + M + t - 3) * pw..]), f, o);
+-                }
+-                planes.push(out);
++        })
++    }
++
++    fn down(&self, fy: usize, fx: usize, band: usize) -> &[u8] {
++        self.down[fy - 1][fx][band].get_or_init(|| {
++            let (across, w) = (self.across(fx, band), self.stride);
++            let mut out = vec![0u8; w * (BAND + REACH)];
++            for (y, o) in out.chunks_exact_mut(w).enumerate() {
++                filt8(std::array::from_fn(|t| &across[(y + t) * w..]), &SUBPEL_REGULAR[fy * 4], o);
+             }
+-        }
+-        PhasePlanes { border, stride: pw, rows: ph, planes }
++            out
++        })
+     }
+ 
+-    /// The prediction of the `n`×`n` block at (`x16`, `y16`) (fractions multiples of 4) as rows of
+-    /// a phase plane: (plane, offset of the first sample, stride). `None` beyond the border.
++    /// The prediction of the `n`×`n` block (at most 16) at (`x16`, `y16`) (fractions multiples of 4)
++    /// as rows: (samples, offset of the first sample, stride). `None` beyond the border.
+     pub fn block(&self, x16: i32, y16: i32, n: usize) -> Option<(&[u8], usize, usize)> {
+         let (x0, y0) = ((x16 >> 4) + self.border as i32, (y16 >> 4) + self.border as i32);
+         let (fx, fy) = ((x16 & 15) as usize, (y16 & 15) as usize);
+         if fx % 4 != 0 || fy % 4 != 0 || x0 < 0 || y0 < 0 || x0 as usize + n > self.stride || y0 as usize + n > self.rows {
+             return None;
+         }
+-        Some((&self.planes[(fy / 4) * 4 + fx / 4], y0 as usize * self.stride + x0 as usize, self.stride))
++        let (x0, y0) = (x0 as usize, y0 as usize);
++        let (band, y) = (y0 / BAND, y0 % BAND);
++        let (rows, y) = if fy == 0 { (self.across(fx / 4, band), y + 3) } else { (self.down(fy / 4, fx / 4, band), y) };
++        Some((rows, y * self.stride + x0, self.stride))
+     }
+ }
+ 
+@@ -233,17 +262,18 @@ fn filt_chunk<const W: usize>(s: &[&[u8]; 8], f: &[i32; 8], out: &mut [u8], x: u
+ mod tests {
+     #[test]
+     fn phase_planes_match_predict() {
+-        let (w, h) = (37usize, 29usize);
++        // (taller than a band)
++        let (w, h) = (37usize, 129usize);
+         let data: Vec<u8> = (0..w * h).map(|i| ((i * 7919) % 251) as u8).collect();
+         let r = RefPlane { data: &data, stride: w, w, h };
+-        let pp = PhasePlanes::new(&r, 24);
+-        let mut out = [0u8; 64];
+-        for y16 in (-20 * 16..(h as i32 + 10) * 16).step_by(4 * 7) {
+-            for x16 in (-20 * 16..(w as i32 + 10) * 16).step_by(4 * 5) {
+-                let Some((p, o, s)) = pp.block(x16, y16, 8) else { continue };
+-                predict(&r, x16, y16, 8, 8, &mut out);
+-                for i in 0..8 {
+-                    assert_eq!(&p[o + i * s..o + i * s + 8], &out[i * 8..i * 8 + 8], "({x16}, {y16}) row {i}");
++        let pp = PhasePlanes::new(r, 24);
++        let mut out = [0u8; 256];
++        for y16 in (-20 * 16..(h as i32 + 10) * 16).step_by(4 * 5) {
++            for x16 in (-20 * 16..(w as i32 + 10) * 16).step_by(4 * 7) {
++                let Some((p, o, s)) = pp.block(x16, y16, 16) else { continue };
++                predict(&r, x16, y16, 16, 16, &mut out);
++                for i in 0..16 {
++                    assert_eq!(&p[o + i * s..][..16], &out[i * 16..][..16], "({x16}, {y16}) row {i}");
+                 }
+             }
+         }
+diff --git a/crates/video/src/vp9/encode/mod.rs b/crates/video/src/vp9/encode/mod.rs
+index cbd5a5256e..ac9d381610 100644
+--- a/crates/video/src/vp9/encode/mod.rs
++++ b/crates/video/src/vp9/encode/mod.rs
+@@ -32,8 +32,9 @@ mod tables;
+ mod tile;
+ mod transform;
+ 
++use crate::par;
+ pub use mc::Mv;
+-use probs::Probs;
++use probs::{Probs, Writer};
+ use tables::{AC_QLOOKUP, DC_QLOOKUP};
+ use transform::Quant;
+ 
+@@ -107,21 +108,21 @@ pub(crate) struct Plane {
+     /// Visible size.
+     pub vis_w: usize,
+     pub vis_h: usize,
++    /// (empty once the picture is coded)
+     pub src: Vec<u8>,
+     pub rec: Vec<u8>,
+ }
+ 
+ impl Plane {
++    /// (`data` holds at least `vw` x `vh` samples)
+     fn new(data: &[u8], vw: usize, vh: usize, w: usize, h: usize, max_x: usize, max_y: usize) -> Plane {
+-        let mut src = vec![0u8; w * h];
++        let mut src = Vec::with_capacity(w * h);
+         for y in 0..h {
+-            let sy = y.min(vh.saturating_sub(1));
+-            for x in 0..w {
+-                let sx = x.min(vw.saturating_sub(1));
+-                src[y * w + x] = data.get(sy * vw + sx).copied().unwrap_or(128);
+-            }
++            let row = &data[y.min(vh - 1) * vw..][..vw];
++            src.extend_from_slice(row);
++            src.resize((y + 1) * w, row[vw - 1]);
+         }
+-        Plane { w, max_x, max_y, vis_w: vw, vis_h: vh, src, rec: vec![0; w * h] }
++        Plane { w, max_x, max_y, vis_w: vw, vis_h: vh, src, rec: Vec::new() }
+     }
+ }
+ 
+@@ -323,7 +324,7 @@ impl Vp9Encoder {
+             max_log2 += 1;
+         }
+         max_log2 -= 1;
+-        let tile_cols = 1usize << min_log2;
++        let tiles = (0..1usize << min_log2).map(|t| (((t * sb_cols) >> min_log2) * 8).min(mi_cols)).collect();
+         let quant = Quant { dcq: DC_QLOOKUP[qidx as usize], acq: AC_QLOOKUP[qidx as usize], lossless, round_dc: 0.5, round_ac: 0.38 };
+         let step = AC_QLOOKUP[qidx as usize] as f64 / 8.0;
+         let lambda_sse = 0.35 * step * step;
+@@ -335,30 +336,34 @@ impl Vp9Encoder {
+                 .map(|r| std::array::from_fn::<_, 3, _>(|i| mc::RefPlane { data: &r[i].rec, stride: r[i].w, w: r[i].vis_w, h: r[i].vis_h }))
+         };
+         let prev = (!key && self.mvs.len() == mi_cols * mi_rows).then_some(&self.mvs[..]);
+-        let phases = refs.as_ref().map(|r| mc::PhasePlanes::new(&r[0], 48));
+-        let fp = tile::FrameParams { key, quant, mi_cols, mi_rows, refs, phases, prev_mvs: prev, lambda_sad: lambda_sse.sqrt(), lambda_sse };
+-        let mut mi = vec![Mi::default(); mi_cols * mi_rows];
+-        let mut writers = vec![];
+-        for t in 0..tile_cols {
+-            let start = (((t * sb_cols) >> min_log2) * 8).min(mi_cols);
+-            let end = ((((t + 1) * sb_cols) >> min_log2) * 8).min(mi_cols);
+-            let mut tile = tile::Tile::new(&fp, &mut planes, &mut mi, start, end);
+-            tile.code();
+-            writers.push(tile.w);
+-        }
+-        // Forward probability updates from this frame's counts.
+-        let defaults = Probs::defaults();
+-        let mut counts = vec![[0u32; 2]; probs::NPROBS];
+-        for wr in &writers {
+-            wr.count(&mut counts);
+-        }
+-        let wanted = probs::plan_updates(&defaults, &counts, !key);
+-        let (compressed, used) = probs::compressed_header(&defaults, &wanted, lossless, !key);
+-        let tiles: Vec<Vec<u8>> = writers.iter().map(|wr| wr.emit(&used)).collect();
++        let phases = refs.as_ref().map(|r| mc::PhasePlanes::new(r[0], 48));
++        let fp = tile::FrameParams {
++            planes: &planes,
++            tiles,
++            key,
++            quant,
++            mi_cols,
++            mi_rows,
++            refs,
++            phases,
++            prev_mvs: prev,
++            lambda_sad: lambda_sse.sqrt(),
++            lambda_sse,
++        };
++        let tile::Coded { rec, mi, symbols } = tile::code(&fp);
++        let tile_count = fp.tiles.len();
+         drop(fp);
+-        // Loop filter: the level with the least error against the source.
+-        let level = if lossless || !self.cfg.loop_filter { 0 } else { choose_level(&mut planes, &mi, mi_rows, mi_cols, qidx, key) };
+-        lf::filter_frame(&mut planes, &mi, mi_rows, mi_cols, level);
++        for (plane, rec) in planes.iter_mut().zip(rec) {
++            plane.rec = rec;
++        }
++        let grid = (mi_rows, mi_cols);
++        let filter = || {
++            let level = if lossless || !self.cfg.loop_filter { 0 } else { filter_luma(&mut planes[0], &mi, grid, qidx, key) };
++            let chroma = planes.iter_mut().enumerate().skip(1).collect();
++            par::map(chroma, |(i, p): (usize, &mut Plane)| lf::filter_plane(&mut p.rec, p.w, i, &mi, grid, level));
++            level
++        };
++        let (level, (compressed, tiles)) = par::join(filter, || write_tiles(&symbols, tile_count, lossless, key));
+         // Uncompressed header.
+         let mut bw = BitWriter::new();
+         bw.write_bits(2, 2); // frame_marker
+@@ -423,6 +428,9 @@ impl Vp9Encoder {
+         }
+         // State for the next frame.
+         self.mvs = mi.iter().map(|m| if m.inter { m.mv } else { Mv::ZERO }).collect();
++        for plane in &mut planes {
++            plane.src = Vec::new();
++        }
+         self.reference = Some(planes);
+         self.frames += 1;
+         self.since_key = if key { 1 } else { self.since_key + 1 };
+@@ -431,34 +439,46 @@ impl Vp9Encoder {
+     }
+ }
+ 
+-/// Try a few loop filter levels on the luma reconstruction; the one closest to the source
+-/// (squared error over the visible area) wins (0 when filtering doesn't help).
+-fn choose_level(planes: &mut [Plane; 3], mi: &[Mi], mi_rows: usize, mi_cols: usize, qidx: u8, key: bool) -> u8 {
++/// The compressed header and the coded tiles of the symbols of each superblock row and tile.
++fn write_tiles(symbols: &[Vec<Writer>], tiles: usize, lossless: bool, key: bool) -> (Vec<u8>, Vec<Vec<u8>>) {
++    // Forward probability updates from this frame's counts.
++    let defaults = Probs::defaults();
++    let mut counts = vec![[0u32; 2]; probs::NPROBS];
++    for wr in symbols.iter().flatten() {
++        wr.count(&mut counts);
++    }
++    let wanted = probs::plan_updates(&defaults, &counts, !key);
++    let (compressed, used) = probs::compressed_header(&defaults, &wanted, lossless, !key);
++    let coded = par::map((0..tiles).collect(), |t| probs::emit(&symbols.iter().filter_map(|row| row.get(t)).collect::<Vec<_>>(), &used));
++    (compressed, coded)
++}
++
++/// Loop filters the luma reconstruction at the level of a few that comes closest to the source
++/// (squared error over the visible area; 0 when filtering doesn't help).
++fn filter_luma(luma: &mut Plane, mi: &[Mi], grid: (usize, usize), qidx: u8, key: bool) -> u8 {
+     let guess = ((qidx as f64 * if key { 0.25 } else { 0.2 }).round() as u8).clamp(1, 63);
+-    let sse = |p: &Plane| -> u64 {
+-        let mut s = 0u64;
+-        for y in 0..p.vis_h {
+-            for x in 0..p.vis_w {
+-                let d = p.src[y * p.w + x] as i64 - p.rec[y * p.w + x] as i64;
+-                s += (d * d) as u64;
+-            }
+-        }
+-        s
++    let sse = |rec: &[u8]| -> u64 {
++        let rows = luma.src.chunks_exact(luma.w).zip(rec.chunks_exact(luma.w)).take(luma.vis_h);
++        // (a row's sum fits: at most 65536 samples)
++        rows.map(|(a, b)| a[..luma.vis_w].iter().zip(&b[..luma.vis_w]).map(|(a, b)| (a.abs_diff(*b) as u32).pow(2)).sum::<u32>() as u64).sum()
+     };
+-    let mut best = (sse(&planes[0]), 0u8);
+-    let saved = planes[0].rec.clone();
+-    for level in [guess / 2, guess, (guess as u16 * 3 / 2).min(63) as u8] {
+-        if level == 0 {
+-            continue;
+-        }
+-        lf::filter_frame(&mut planes[..1], mi, mi_rows, mi_cols, level);
+-        let s = sse(&planes[0]);
+-        planes[0].rec.copy_from_slice(&saved);
+-        if s < best.0 {
+-            best = (s, level);
++    let levels = [guess / 2, guess, (guess as u16 * 3 / 2).min(63) as u8];
++    let tried = par::map(levels.into_iter().filter(|&level| level > 0).collect(), |level| {
++        let mut rec = luma.rec.clone();
++        lf::filter_plane(&mut rec, luma.w, 0, mi, grid, level);
++        (sse(&rec), level, rec)
++    });
++    let mut best = (sse(&luma.rec), 0, None);
++    for (error, level, rec) in tried {
++        if error < best.0 {
++            best = (error, level, Some(rec));
+         }
+     }
+-    best.1
++    let (_, level, rec) = best;
++    if let Some(rec) = rec {
++        luma.rec = rec;
++    }
++    level
+ }
+ 
+ // ---------------------------------------------------------------- colour conversion
+@@ -527,4 +547,27 @@ mod tests {
+         }
+         assert!(!enc.encode_frame(&[128; 256], &[128; 64], &[128; 64], true).is_empty());
+     }
++
++    /// The streams don't depend on the number of threads.
++    #[cfg(feature = "threads")]
++    #[test]
++    fn side_by_side_is_raster_order() {
++        // (partly outside the last superblocks)
++        let (w, h) = (330usize, 270usize);
++        let frame = |t: usize| -> Vec<u8> {
++            let noise = |i: usize| (i as u32).wrapping_mul(0x9e37_79b9).rotate_left(11).wrapping_mul(0x85eb_ca6b) >> 27;
++            let sample = |x: usize, y: usize| (((x + 3 * t) / 9 * 31 + (y + t) / 13 * 57) % 200) as u8 + noise((x + 3 * t) * 991 + y + t) as u8;
++            let plane = |w: usize, h: usize| (0..w * h).map(move |i| sample(i % w, i / w));
++            plane(w, h).chain(plane(w / 2, h / 2)).chain(plane(w / 2, h / 2)).collect()
++        };
++        let frames: Vec<_> = (0..4).map(frame).collect();
++        let encode = |threads: usize| -> Vec<_> {
++            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
++            let cfg = EncoderConfig { width: w as u32, height: h as u32, target_kbps: Some(1500), ..Default::default() };
++            let mut enc = Vp9Encoder::new(cfg);
++            let mut code = |f: &Vec<u8>| enc.encode_frame(&f[..w * h], &f[w * h..w * h * 5 / 4], &f[w * h * 5 / 4..], false).data;
++            pool.install(|| frames.iter().map(&mut code).collect())
++        };
++        assert!(encode(1) == encode(4));
++    }
+ }
+diff --git a/crates/video/src/vp9/encode/probs.rs b/crates/video/src/vp9/encode/probs.rs
+index abf7f78508..09cad0151d 100644
+--- a/crates/video/src/vp9/encode/probs.rs
++++ b/crates/video/src/vp9/encode/probs.rs
+@@ -61,16 +61,11 @@ impl Probs {
+     }
+ }
+ 
+-/// Probabilities of the full token tree (9.3.2) for model probability `p`.
+-pub fn pareto(p: u8) -> [u8; 8] {
++/// Probability of node `n` of the full token tree (9.3.2) for model probability `p`.
++fn pareto(p: u8, n: usize) -> u8 {
+     let p = p.max(1) as usize;
+-    let x = (p - 1) / 2;
+-    let mut t = [0u8; 8];
+-    for n in 0..8 {
+-        t[n] =
+-            if p & 1 == 1 { PARETO_TABLE[x * 8 + n] } else { ((PARETO_TABLE[x * 8 + n] as u32 + PARETO_TABLE[(x + 1) * 8 + n] as u32) >> 1) as u8 };
+-    }
+-    t
++    let at = (p - 1) / 2 * 8 + n;
++    if p & 1 == 1 { PARETO_TABLE[at] } else { ((PARETO_TABLE[at] as u32 + PARETO_TABLE[at + 8] as u32) >> 1) as u8 }
+ }
+ 
+ /// The probability a recorded symbol is coded with.
+@@ -123,21 +118,21 @@ impl Writer {
+             }
+         }
+     }
++}
+ 
+-    /// Entropy code the recorded symbols.
+-    pub fn emit(&self, probs: &Probs) -> Vec<u8> {
+-        let mut bc = BoolEncoder::new();
+-        bc.write(false, 128); // marker bit
+-        for s in &self.syms {
+-            let p = match s.p {
+-                P::Fixed(p) => p,
+-                P::Ctx(i) => probs.0[i as usize],
+-                P::Pareto(i, n) => pareto(probs.0[i as usize])[n as usize],
+-            };
+-            bc.write(s.bit, p);
+-        }
+-        bc.finish()
++/// Entropy codes the symbols of a tile, recorded in parts.
++pub fn emit(parts: &[&Writer], probs: &Probs) -> Vec<u8> {
++    let mut bc = BoolEncoder::new();
++    bc.write(false, 128); // marker bit
++    for s in parts.iter().flat_map(|w| &w.syms) {
++        let p = match s.p {
++            P::Fixed(p) => p,
++            P::Ctx(i) => probs.0[i as usize],
++            P::Pareto(i, n) => pareto(probs.0[i as usize], n as usize),
++        };
++        bc.write(s.bit, p);
+     }
++    bc.finish()
+ }
+ 
+ /// The (node, bit) path to `value` in a tree (node = tree index / 2).
+diff --git a/crates/video/src/vp9/encode/tile.rs b/crates/video/src/vp9/encode/tile.rs
+index d5ecec7531..997af74161 100644
+--- a/crates/video/src/vp9/encode/tile.rs
++++ b/crates/video/src/vp9/encode/tile.rs
+@@ -6,6 +6,9 @@
+ //! syntax this encoder emits: 8×8 and 16×16 blocks, single LAST references, no
+ //! `UsePrevFrameMvs` (inter frames are error resilient), no high-precision vectors.
+ 
++use std::sync::{Mutex, OnceLock, PoisonError};
++
++use crate::par;
+ use crate::vp9::encode::mc::{Mv, PhasePlanes, RefPlane, clamp_for_plane, predict};
+ use crate::vp9::encode::probs::{self, P, Writer, cost, tree_cost};
+ use crate::vp9::encode::tables::{
+@@ -71,6 +74,12 @@ fn scan(tx_type: u8) -> &'static [u16; 16] {
+     }
+ }
+ 
++/// [`neighbors`] by transform type.
++fn neighbor_tables() -> &'static [[(usize, usize); 16]; 4] {
++    static T: OnceLock<[[(usize, usize); 16]; 4]> = OnceLock::new();
++    T.get_or_init(|| std::array::from_fn(|ty| neighbors(ty as u8)))
++}
++
+ /// Coefficient context neighbours (9.3.2) of each scan position.
+ fn neighbors(tx_type: u8) -> [(usize, usize); 16] {
+     let sc = scan(tx_type);
+@@ -114,12 +123,13 @@ fn levels_cost(levels: &[i32; 16], eob: usize) -> u32 {
+ }
+ 
+ /// Intra prediction (8.5.1) of a square block for DC / V / H / TM.
+-fn predict_intra(p: &Plane, x: usize, y: usize, log2: usize, mode: u8, edges: IntraEdges) -> [i32; 64] {
++fn predict_intra(p: &Plane, rec: &Rows, x: usize, y: usize, log2: usize, mode: u8, edges: IntraEdges) -> [i32; 64] {
+     let IntraEdges { left: have_left, above: have_above } = edges;
+     let size = 1usize << log2;
+     let base = 128i32;
+-    let buf = &p.rec;
++    let buf = &rec.data;
+     let w = p.w;
++    let (max_y, y) = (p.max_y - rec.top, y - rec.top);
+     let mut above = [0i32; 8];
+     let mut left = [0i32; 8];
+     if have_above {
+@@ -138,7 +148,7 @@ fn predict_intra(p: &Plane, x: usize, y: usize, log2: usize, mode: u8, edges: In
+     };
+     if have_left {
+         for i in 0..size {
+-            left[i] = buf[(y + i).min(p.max_y) * w + x - 1] as i32;
++            left[i] = buf[(y + i).min(max_y) * w + x - 1] as i32;
+         }
+     } else {
+         left[..size].fill(base + 1);
+@@ -198,7 +208,6 @@ const MV_TABLE: i32 = 8192;
+ 
+ /// Component costs for |v| ≤ MV_TABLE (index v + MV_TABLE) and the four joint costs.
+ fn mv_tables() -> &'static ([Vec<u32>; 2], [u32; 4]) {
+-    use std::sync::OnceLock;
+     static T: OnceLock<([Vec<u32>; 2], [u32; 4])> = OnceLock::new();
+     T.get_or_init(|| {
+         let comp = std::array::from_fn(|i| (-MV_TABLE..=MV_TABLE).map(|v| if v == 0 { 0 } else { mv_component_cost(i, v) }).collect());
+@@ -217,16 +226,15 @@ pub fn mv_cost(diff: Mv) -> u32 {
+ }
+ 
+ fn probs_defaults() -> &'static probs::Probs {
+-    use std::sync::OnceLock;
+     static D: OnceLock<probs::Probs> = OnceLock::new();
+     D.get_or_init(probs::Probs::defaults)
+ }
+ 
+-/// SAD of two N×N blocks: per-column 16-bit sums (at most 16 · 255), summed once.
++/// SAD of two blocks N wide and at most 16 rows: per-column 16-bit sums (at most 16 · 255), summed once.
+ #[inline(always)]
+-fn sad_n<const N: usize>(a: &[u8], sa: usize, b: &[u8], sb: usize) -> u32 {
++fn sad_n<const N: usize>(a: &[u8], sa: usize, b: &[u8], sb: usize, rows: std::ops::Range<usize>) -> u32 {
+     let mut acc = [0u16; N];
+-    for i in 0..N {
++    for i in rows {
+         let (Some(ra), Some(rb)) = (a.get(i * sa..).and_then(|r| r.first_chunk::<N>()), b.get(i * sb..).and_then(|r| r.first_chunk::<N>())) else {
+             return u32::MAX / 4;
+         };
+@@ -241,6 +249,10 @@ fn sad_n<const N: usize>(a: &[u8], sa: usize, b: &[u8], sb: usize) -> u32 {
+ 
+ /// Per-frame coding parameters shared by the tiles.
+ pub struct FrameParams<'a> {
++    /// The source (and where it ends).
++    pub planes: &'a [Plane; 3],
++    /// First mode-info column of each tile.
++    pub tiles: Vec<usize>,
+     pub key: bool,
+     pub quant: Quant,
+     pub mi_cols: usize,
+@@ -248,7 +260,7 @@ pub struct FrameParams<'a> {
+     /// Reference planes (inter frames).
+     pub refs: Option<[RefPlane<'a>; 3]>,
+     /// The reference luma at every quarter-sample phase (motion search).
+-    pub phases: Option<PhasePlanes>,
++    pub phases: Option<PhasePlanes<'a>>,
+     /// Encoder-side motion hints from the previous frame (by MI position).
+     pub prev_mvs: Option<&'a [Mv]>,
+     /// Lagrangian multipliers: per bit, in SAD and in squared-error units.
+@@ -256,61 +268,181 @@ pub struct FrameParams<'a> {
+     pub lambda_sse: f64,
+ }
+ 
+-pub struct Tile<'a> {
+-    pub f: &'a FrameParams<'a>,
+-    pub w: Writer,
+-    pub planes: &'a mut [Plane; 3],
+-    pub mi: &'a mut [Mi],
+-    pub col_start: usize,
+-    pub col_end: usize,
++/// Rows of a plane, from row `top` on.
++#[derive(Default)]
++struct Rows {
++    data: Vec<u8>,
++    top: usize,
++}
++
++/// What a superblock leaves for the one below it.
++#[derive(Default)]
++struct LastLine {
++    luma: [[u8; 32]; 2],
++    chroma: [[u8; 32]; 2],
++    /// Its last three rows of mode info: as far up as motion vector candidates are.
++    mi: [[Mi; 8]; 3],
++    nz: [[u8; 16]; 3],
++    part: [u8; 8],
++}
++
++/// The superblocks of a row, tile after tile. They see only what is coded before them to the left
++/// and above, in their tile.
++struct SbRow<'a> {
++    f: &'a FrameParams<'a>,
++    /// The symbols of each tile, from the first one on.
++    w: Vec<Writer>,
++    /// The reconstruction of the row, and the line above it.
++    rec: [Rows; 3],
++    /// Mode info of the row and the three above it, from row `mi_top` on.
++    mi: Vec<Mi>,
++    mi_top: usize,
++    /// The columns of the tile being coded.
++    col_start: usize,
++    col_end: usize,
+     above_nz: [Vec<u8>; 3],
+-    left_nz: [Vec<u8>; 3],
++    left_nz: [[u8; 16]; 3],
+     above_part: Vec<u8>,
+-    left_part: Vec<u8>,
++    left_part: [u8; 8],
+     /// Motion vectors of the four 8×8 blocks evaluated for the current 16×16 area.
+     pending: [(usize, usize, Mv); 4],
+ }
+ 
+-impl<'a> Tile<'a> {
+-    pub fn new(f: &'a FrameParams<'a>, planes: &'a mut [Plane; 3], mi: &'a mut [Mi], col_start: usize, col_end: usize) -> Tile<'a> {
++/// A coded picture before the loop filter.
++pub struct Coded {
++    pub rec: [Vec<u8>; 3],
++    pub mi: Vec<Mi>,
++    /// By superblock row, then tile.
++    pub symbols: Vec<Vec<Writer>>,
++}
++
++/// Codes a picture: superblock rows side by side, each a superblock behind the one above it, which
++/// decides what raster order does.
++pub fn code(f: &FrameParams) -> Coded {
++    let (rows, cols) = (f.mi_rows.div_ceil(8), f.mi_cols.div_ceil(8));
++    let sb_rows: Vec<_> = (0..rows).map(|r| Mutex::new(SbRow::new(f, r))).collect();
++    let last_lines: Vec<OnceLock<LastLine>> = (0..rows * cols).map(|_| OnceLock::new()).collect();
++    par::wave(rows, cols, false, |r, c| {
++        // (never contended: a row's superblocks wait for each other)
++        let mut row = sb_rows[r].lock().unwrap_or_else(PoisonError::into_inner);
++        if let Some(line) = r.checked_sub(1).and_then(|above| last_lines[above * cols + c].get()) {
++            row.set_above(c, line);
++        }
++        row.superblock(r * 8, c * 8);
++        if r + 1 < rows {
++            last_lines[r * cols + c].get_or_init(|| row.last_line(c));
++        }
++    });
++    let mut rec = std::array::from_fn(|p| Vec::with_capacity(f.planes[p].src.len()));
++    let mut mi = Vec::with_capacity(f.mi_rows * f.mi_cols);
++    let mut symbols = Vec::with_capacity(rows);
++    for (r, row) in sb_rows.into_iter().enumerate() {
++        let row = row.into_inner().unwrap_or_else(PoisonError::into_inner);
++        // (without what is above it)
++        for (all, (part, plane)) in rec.iter_mut().zip(row.rec.iter().zip(f.planes)) {
++            all.extend_from_slice(&part.data[if r > 0 { plane.w } else { 0 }..]);
++        }
++        mi.extend_from_slice(&row.mi[(r * 8 - row.mi_top) * f.mi_cols..]);
++        symbols.push(row.w);
++    }
++    Coded { rec, mi, symbols }
++}
++
++impl<'a> SbRow<'a> {
++    fn new(f: &'a FrameParams<'a>, r: usize) -> SbRow<'a> {
+         let n = f.mi_cols * 2 + 16;
+-        Tile {
++        let above = (r > 0) as usize;
++        let mi_top = (r * 8).saturating_sub(3);
++        SbRow {
+             f,
+-            w: Writer::default(),
+-            planes,
+-            mi,
+-            col_start,
+-            col_end,
+-            above_nz: [vec![0; n], vec![0; n], vec![0; n]],
+-            left_nz: [vec![0; 16], vec![0; 16], vec![0; 16]],
++            w: Vec::with_capacity(f.tiles.len()),
++            rec: std::array::from_fn(|p| {
++                let height = if p == 0 { 64 } else { 32 };
++                Rows { data: vec![0; (above + height) * f.planes[p].w], top: r * height - above }
++            }),
++            mi: vec![Mi::default(); ((r * 8 + 8).min(f.mi_rows) - mi_top) * f.mi_cols],
++            mi_top,
++            col_start: 0,
++            col_end: 0,
++            above_nz: std::array::from_fn(|_| vec![0; n]),
++            left_nz: [[0; 16]; 3],
+             above_part: vec![0; f.mi_cols + 8],
+-            left_part: vec![0; 8],
++            left_part: [0; 8],
+             pending: [(usize::MAX, 0, Mv::ZERO); 4],
+         }
+     }
+ 
+-    /// Code the tile's superblocks.
+-    pub fn code(&mut self) {
+-        for r in (0..self.f.mi_rows).step_by(8) {
+-            for p in 0..3 {
+-                self.left_nz[p].fill(0);
+-            }
+-            self.left_part.fill(0);
+-            for c in (self.col_start..self.col_end).step_by(8) {
+-                self.partition(r, c, 12);
+-            }
++    /// Code the superblock at mode-info position (`r`, `c`).
++    fn superblock(&mut self, r: usize, c: usize) {
++        while let Some(&start) = self.f.tiles.get(self.w.len())
++            && start <= c
++        {
++            self.w.push(Writer::default());
++            self.col_start = start;
++            self.col_end = self.f.tiles.get(self.w.len()).copied().unwrap_or(self.f.mi_cols);
++            self.left_nz = [[0; 16]; 3];
++            self.left_part = [0; 8];
++        }
++        self.partition(r, c, 12);
++    }
++
++    /// What superblock column `c` leaves for the row below. Only for full rows.
++    fn last_line(&self, c: usize) -> LastLine {
++        let mut line = LastLine::default();
++        let end = |p: usize| {
++            let rec = &self.rec[p].data;
++            &rec[rec.len() - self.f.planes[p].w..]
++        };
++        line.luma.as_flattened_mut().copy_from_slice(&end(0)[c * 64..][..64]);
++        for (p, chroma) in line.chroma.iter_mut().enumerate() {
++            chroma.copy_from_slice(&end(p + 1)[c * 32..][..32]);
++        }
++        let from = self.mi.len() - 3 * self.f.mi_cols;
++        for (to, row) in line.mi.iter_mut().zip(self.mi[from..].chunks_exact(self.f.mi_cols)) {
++            to.iter_mut().zip(&row[c * 8..]).for_each(|(to, m)| *to = *m);
+         }
++        for (p, nz) in line.nz.iter_mut().enumerate() {
++            let n = if p == 0 { 16 } else { 8 };
++            nz[..n].copy_from_slice(&self.above_nz[p][c * n..][..n]);
++        }
++        line.part.copy_from_slice(&self.above_part[c * 8..][..8]);
++        line
++    }
++
++    /// Take over what superblock column `c` of the row above left.
++    fn set_above(&mut self, c: usize, line: &LastLine) {
++        self.rec[0].data[c * 64..][..64].copy_from_slice(line.luma.as_flattened());
++        for (rec, chroma) in self.rec[1..].iter_mut().zip(&line.chroma) {
++            rec.data[c * 32..][..32].copy_from_slice(chroma);
++        }
++        for (row, from) in self.mi.chunks_exact_mut(self.f.mi_cols).zip(&line.mi) {
++            row[c * 8..].iter_mut().zip(from).for_each(|(to, m)| *to = *m);
++        }
++        for (p, nz) in line.nz.iter().enumerate() {
++            let n = if p == 0 { 16 } else { 8 };
++            self.above_nz[p][c * n..][..n].copy_from_slice(&nz[..n]);
++        }
++        self.above_part[c * 8..][..8].copy_from_slice(&line.part);
++    }
++
++    /// The symbols of the tile being coded. (Superblocks start their tile first.)
++    fn sym(&mut self) -> &mut Writer {
++        if self.w.is_empty() {
++            self.w.push(Writer::default());
++        }
++        let last = self.w.len() - 1;
++        &mut self.w[last]
+     }
+ 
+     fn mi_at(&self, r: usize, c: usize) -> Mi {
+-        self.mi[r * self.f.mi_cols + c]
++        self.mi[(r - self.mi_top) * self.f.mi_cols + c]
+     }
+ 
+     fn set_mi(&mut self, r: usize, c: usize, n8: usize, m: Mi) {
+         for dr in 0..n8 {
+             for dc in 0..n8 {
+                 if r + dr < self.f.mi_rows && c + dc < self.f.mi_cols {
+-                    self.mi[(r + dr) * self.f.mi_cols + c + dc] = m;
++                    self.mi[(r + dr - self.mi_top) * self.f.mi_cols + c + dc] = m;
+                 }
+             }
+         }
+@@ -337,7 +469,7 @@ impl<'a> Tile<'a> {
+         let key = self.f.key;
+         let prob = |i: usize| if key { P::Fixed(KF_PARTITION_PROBS[ctx * 3 + i]) } else { P::Ctx((probs::PARTITION + ctx * 3 + i) as u16) };
+         if bsize == BLOCK_8X8 {
+-            self.w.put(false, prob(0)); // PARTITION_NONE
++            self.sym().put(false, prob(0)); // PARTITION_NONE
+             if key {
+                 self.intra_block(r, c);
+             } else {
+@@ -351,7 +483,7 @@ impl<'a> Tile<'a> {
+         }
+         if !key && bsize == BLOCK_16X16 && has_rows && has_cols {
+             if let Some(mv) = self.decide16(r, c) {
+-                self.w.put(false, prob(0)); // PARTITION_NONE
++                self.sym().put(false, prob(0)); // PARTITION_NONE
+                 self.inter_block(r, c, BLOCK_16X16, mv);
+                 for i in 0..2 {
+                     self.above_part[c + i] = 15 >> 2;
+@@ -364,11 +496,11 @@ impl<'a> Tile<'a> {
+         }
+         // PARTITION_SPLIT.
+         if has_rows && has_cols {
+-            self.w.tree(&PARTITION_TREE, 3, prob);
++            self.sym().tree(&PARTITION_TREE, 3, prob);
+         } else if has_cols {
+-            self.w.put(true, prob(1));
++            self.sym().put(true, prob(1));
+         } else if has_rows {
+-            self.w.put(true, prob(2));
++            self.sym().put(true, prob(2));
+         }
+         let sub = bsize - 3;
+         self.partition(r, c, sub);
+@@ -394,13 +526,13 @@ impl<'a> Tile<'a> {
+             best.1
+         };
+         // skip = 0 (neighbours never skip in key frames: context 0); tx_size implied (4×4).
+-        self.w.ctx(false, probs::SKIP);
++        self.sym().ctx(false, probs::SKIP);
+         let above_mode = if avail_u { self.mi_at(r - 1, c).mode } else { DC_PRED };
+         let left_mode = if avail_l { self.mi_at(r, c - 1).mode } else { DC_PRED };
+         let o = (above_mode as usize * 10 + left_mode as usize) * 9;
+-        self.w.tree(&INTRA_MODE_TREE, y_mode, |i| P::Fixed(KF_Y_MODE_PROBS[o + i]));
++        self.sym().tree(&INTRA_MODE_TREE, y_mode, |i| P::Fixed(KF_Y_MODE_PROBS[o + i]));
+         let o = y_mode as usize * 9;
+-        self.w.tree(&INTRA_MODE_TREE, uv_mode, |i| P::Fixed(KF_UV_MODE_PROBS[o + i]));
++        self.sym().tree(&INTRA_MODE_TREE, uv_mode, |i| P::Fixed(KF_UV_MODE_PROBS[o + i]));
+         self.set_mi(r, c, 1, Mi { inter: false, mode: y_mode, mv: Mv::ZERO, skip: false, size: BLOCK_8X8 });
+         // Residual: luma 2×2 transform blocks, then one 4×4 block per chroma plane.
+         for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+@@ -413,8 +545,8 @@ impl<'a> Tile<'a> {
+     }
+ 
+     fn intra_cost(&self, plane: usize, x: usize, y: usize, log2: usize, mode: u8, edges: IntraEdges) -> i64 {
+-        let p = &self.planes[plane];
+-        let pred = predict_intra(p, x, y, log2, mode, edges);
++        let p = &self.f.planes[plane];
++        let pred = predict_intra(p, &self.rec[plane], x, y, log2, mode, edges);
+         let size = 1 << log2;
+         let mut s = 0i64;
+         for i in 0..size {
+@@ -447,8 +579,8 @@ impl<'a> Tile<'a> {
+             self.left_nz[plane][ly] = 0;
+             return;
+         }
+-        let p = &self.planes[plane];
+-        let pred = predict_intra(p, x, y, 2, mode, edges);
++        let p = &self.f.planes[plane];
++        let pred = predict_intra(p, &self.rec[plane], x, y, 2, mode, edges);
+         let mut res = [0i32; 16];
+         for i in 0..4 {
+             for j in 0..4 {
+@@ -461,10 +593,10 @@ impl<'a> Tile<'a> {
+         let ctx0 = (self.above_nz[plane][x4] + self.left_nz[plane][ly]) as usize;
+         self.tokens(plane, false, tx_type, &levels, eob, ctx0);
+         let resid = q.residual(&levels, tx_type, eob);
+-        let p = &mut self.planes[plane];
++        let rec = &mut self.rec[plane];
+         for i in 0..4 {
+             for j in 0..4 {
+-                p.rec[(y + i) * p.w + x + j] = (pred[i * 4 + j] + resid[i * 4 + j]).clamp(0, 255) as u8;
++                rec.data[(y + i - rec.top) * p.w + x + j] = (pred[i * 4 + j] + resid[i * 4 + j]).clamp(0, 255) as u8;
+             }
+         }
+         let nz = (eob > 0) as u8;
+@@ -474,7 +606,7 @@ impl<'a> Tile<'a> {
+ 
+     fn tokens(&mut self, plane: usize, inter: bool, tx_type: u8, levels: &[i32; 16], eob: usize, ctx0: usize) {
+         let sc = scan(tx_type);
+-        let nb = neighbors(tx_type);
++        let nb = &neighbor_tables()[tx_type as usize];
+         let ptype = (plane > 0) as usize;
+         let mut tc = [0u8; 16];
+         let mut check_eob = true;
+@@ -486,20 +618,20 @@ impl<'a> Tile<'a> {
+             let o = probs::coef_index(ptype, inter, band, ctx);
+             if check_eob {
+                 let more = c < eob;
+-                self.w.ctx(more, o);
++                self.sym().ctx(more, o);
+                 if !more {
+                     break;
+                 }
+             }
+             let v = levels[pos].unsigned_abs();
+             if v == 0 {
+-                self.w.ctx(false, o + 1);
++                self.sym().ctx(false, o + 1);
+                 tc[pos] = 0;
+                 check_eob = false;
+                 c += 1;
+                 continue;
+             }
+-            self.w.ctx(true, o + 1);
++            self.sym().ctx(true, o + 1);
+             check_eob = true;
+             let token = match v {
+                 1 => 1,
+@@ -514,9 +646,9 @@ impl<'a> Tile<'a> {
+                 _ => 10,
+             };
+             if token == 1 {
+-                self.w.ctx(false, o + 2);
++                self.sym().ctx(false, o + 2);
+             } else {
+-                self.w.ctx(true, o + 2);
++                self.sym().ctx(true, o + 2);
+                 let path: &[(u8, bool)] = match token {
+                     2 => &[(0, false), (1, false)],
+                     3 => &[(0, false), (1, true), (2, false)],
+@@ -529,17 +661,17 @@ impl<'a> Tile<'a> {
+                     _ => &[(0, true), (3, true), (5, true), (7, true)],
+                 };
+                 for &(n, b) in path {
+-                    self.w.put(b, P::Pareto((o + 2) as u16, n));
++                    self.sym().put(b, P::Pareto((o + 2) as u16, n));
+                 }
+                 let (cat, num_extra, base_v) = EXTRA_BITS[token];
+                 let extra = (v - base_v as u32).min((1 << num_extra) - 1);
+                 let cp = CAT_PROBS[cat as usize];
+                 for e in 0..num_extra as usize {
+-                    self.w.fixed((extra >> (num_extra as usize - 1 - e)) & 1 != 0, cp[e]);
++                    self.sym().fixed((extra >> (num_extra as usize - 1 - e)) & 1 != 0, cp[e]);
+                 }
+             }
+             tc[pos] = ENERGY_CLASS[token];
+-            self.w.fixed(levels[pos] < 0, 128);
++            self.sym().fixed(levels[pos] < 0, 128);
+             c += 1;
+         }
+     }
+@@ -610,34 +742,31 @@ impl<'a> Tile<'a> {
+         (lo_r.max(-lim), hi_r.min(lim), lo_c.max(-lim), hi_c.min(lim))
+     }
+ 
+-    /// SAD of the luma prediction at `mv` against the source.
+-    fn sad(&self, r: usize, c: usize, n: usize, mv: Mv) -> u32 {
+-        let p = &self.planes[0];
++    /// Whether the SAD of the luma prediction at `mv` against the source plus `bits` is below
++    /// `limit`: that cost, or infinity.
++    fn cost(&self, (r, c, n): (usize, usize, usize), mv: Mv, bits: f64, limit: f64) -> f64 {
++        let below = |sad: u32| if sad as f64 + bits < limit { sad as f64 + bits } else { f64::INFINITY };
++        if below(0) == f64::INFINITY {
++            return f64::INFINITY;
++        }
++        let p = &self.f.planes[0];
+         let (x16, y16) = (((c * 8) << 4) as i32 + 2 * mv.col, ((r * 8) << 4) as i32 + 2 * mv.row);
+-        let mut s = 0u32;
++        let a = &p.src[(r * 8) * p.w + c * 8..];
++        let sad = |b: &[u8], sb: usize| -> f64 {
++            if n == 8 {
++                return below(sad_n::<8>(a, p.w, b, sb, 0..8));
++            }
++            let half = sad_n::<16>(a, p.w, b, sb, 0..8);
++            if below(half) == f64::INFINITY { f64::INFINITY } else { below(half + sad_n::<16>(a, p.w, b, sb, 8..16)) }
++        };
+         if let Some((pl, o, st)) = self.f.phases.as_ref().and_then(|ph| ph.block(x16, y16, n)) {
+-            let a = &p.src[(r * 8) * p.w + c * 8..];
+-            let b = &pl[o..];
+-            return match n {
+-                8 => sad_n::<8>(a, p.w, b, st),
+-                16 => sad_n::<16>(a, p.w, b, st),
+-                _ => {
+-                    for i in 0..n {
+-                        s += a[i * p.w..][..n].iter().zip(&b[i * st..][..n]).map(|(a, b)| a.abs_diff(*b) as u32).sum::<u32>();
+-                    }
+-                    s
+-                }
+-            };
++            return sad(&pl[o..], st);
+         }
+         // Inter search only runs on frames with a reference.
+-        let Some(refs) = self.f.refs.as_ref() else { return u32::MAX / 4 };
++        let Some(refs) = self.f.refs.as_ref() else { return below(u32::MAX / 4) };
+         let mut pred = [0u8; 256];
+         predict(&refs[0], x16, y16, n, n, &mut pred);
+-        for i in 0..n {
+-            let a = &p.src[(r * 8 + i) * p.w + c * 8..][..n];
+-            s += a.iter().zip(&pred[i * n..i * n + n]).map(|(a, b)| (*a as i32 - *b as i32).unsigned_abs()).sum::<u32>();
+-        }
+-        s
++        sad(&pred, n)
+     }
+ 
+     /// Motion search for the block at (`r`, `c`): the best vector and its cost
+@@ -651,7 +780,7 @@ impl<'a> Tile<'a> {
+         let d = &probs_defaults().0;
+         let mb: [u32; 4] = std::array::from_fn(|m| tree_cost(&INTER_MODE_TREE, &d[probs::INTER_MODE + mctx * 3..], m as u8));
+         let mode_bits = |m: u8| mb[(m - NEARESTMV) as usize];
+-        let cost_raw = |mv: Mv| -> f64 {
++        let cost_raw = |mv: Mv, limit: f64| -> f64 {
+             let bits = if mv == nearest {
+                 mode_bits(NEARESTMV)
+             } else if mv == Mv::ZERO {
+@@ -661,28 +790,29 @@ impl<'a> Tile<'a> {
+             } else {
+                 mode_bits(NEWMV) + mv_cost(mv.minus(nearest))
+             };
+-            self.sad(r, c, n, mv) as f64 + lambda * bits as f64
++            self.cost((r, c, n), mv, lambda * bits as f64, limit)
+         };
+         // The cost is a pure function of the vector: points the search revisits (the centre it
+-        // came from, candidates on the diamond) are looked up instead of predicted again.
++        // came from, candidates on the diamond) are looked up instead of predicted again. A cost that
++        // isn't below `limit` is infinite: the limits only fall, so it would never win later either.
+         let mut seen = [(Mv::ZERO, 0.0f64); 64];
+         let mut nseen = 0usize;
+-        let mut cost = |mv: Mv| -> f64 {
++        let mut cost = |mv: Mv, limit: f64| -> f64 {
+             if let Some(&(_, j)) = seen[..nseen].iter().find(|e| e.0 == mv) {
+                 return j;
+             }
+-            let j = cost_raw(mv);
++            let j = cost_raw(mv, limit);
+             if nseen < seen.len() {
+                 seen[nseen] = (mv, j);
+                 nseen += 1;
+             }
+             j
+         };
+-        let mut best = (Mv::ZERO, cost(Mv::ZERO));
++        let mut best = (Mv::ZERO, cost(Mv::ZERO, f64::INFINITY));
+         let prev = self.f.prev_mvs.map(|p| p[r * self.f.mi_cols + c]);
+         for cand in [Some(nearest), Some(near), prev].into_iter().flatten() {
+             if cand != Mv::ZERO && inside(cand) {
+-                let j = cost(cand);
++                let j = cost(cand, best.1);
+                 if j < best.1 {
+                     best = (cand, j);
+                 }
+@@ -694,7 +824,7 @@ impl<'a> Tile<'a> {
+             // Whole-sample search from the best candidate: a coarse cross, then a small diamond.
+             let round8 = |v: i32| (v + 4).div_euclid(8) * 8;
+             let mut cur = Mv::new(round8(best.0.row), round8(best.0.col));
+-            let mut cur_j = if inside(cur) { cost(cur) } else { f64::MAX };
++            let mut cur_j = if inside(cur) { cost(cur, best.1) } else { f64::MAX };
+             if cur_j < best.1 {
+                 best = (cur, cur_j);
+             } else {
+@@ -711,7 +841,7 @@ impl<'a> Tile<'a> {
+                         if !inside(cand) {
+                             continue;
+                         }
+-                        let j = cost(cand);
++                        let j = cost(cand, cur_j);
+                         if j < cur_j {
+                             cur = cand;
+                             cur_j = j;
+@@ -735,7 +865,7 @@ impl<'a> Tile<'a> {
+                 if !inside(cand) {
+                     continue;
+                 }
+-                let j = cost(cand);
++                let j = cost(cand, best.1);
+                 if j < best.1 {
+                     best = (cand, j);
+                 }
+@@ -760,13 +890,13 @@ impl<'a> Tile<'a> {
+             self.pending[k] = (rr, cc, mv);
+             // Tentative mode info so the next 8×8 blocks see this one as a candidate.
+             self.set_mi(rr, cc, 1, Mi { inter: true, mode: NEWMV, mv, skip: false, size: BLOCK_8X8 });
++            // (the costs still to add aren't negative)
++            if j16 <= j8 {
++                self.pending = [(usize::MAX, 0, Mv::ZERO); 4];
++                return Some(mv16);
++            }
+         }
+-        if j16 <= j8 {
+-            self.pending = [(usize::MAX, 0, Mv::ZERO); 4];
+-            Some(mv16)
+-        } else {
+-            None
+-        }
++        None
+     }
+ 
+     /// Code an inter block with motion vector `mv`.
+@@ -791,11 +921,19 @@ impl<'a> Tile<'a> {
+             let (row16, col16) = clamp_for_plane(mv, r, c, n8, mi_rows, mi_cols, ch);
+             let bn = if ch { n / 2 } else { n };
+             let (bx, by) = if ch { (c * 4, r * 4) } else { (c * 8, r * 8) };
++            let (x16, y16) = (((bx as i32) << 4) + col16, ((by as i32) << 4) + row16);
+             let mut pred = [0u8; 256];
+-            predict(&refs[plane], ((bx as i32) << 4) + col16, ((by as i32) << 4) + row16, bn, bn, &mut pred);
+-            let p = &mut self.planes[plane];
++            let made = if ch { None } else { self.f.phases.as_ref().and_then(|ph| ph.block(x16, y16, bn)) };
++            let (from, stride) = match made {
++                Some((rows, o, stride)) => (&rows[o..], stride),
++                None => {
++                    predict(&refs[plane], x16, y16, bn, bn, &mut pred);
++                    (&pred[..], bn)
++                }
++            };
++            let (rec, w) = (&mut self.rec[plane], self.f.planes[plane].w);
+             for i in 0..bn {
+-                p.rec[(by + i) * p.w + bx..][..bn].copy_from_slice(&pred[i * bn..i * bn + bn]);
++                rec.data[(by + i - rec.top) * w + bx..][..bn].copy_from_slice(&from[i * stride..][..bn]);
+             }
+         }
+         // Residual: quantise every 4×4, dropping blocks whose coefficients don't pay for themselves.
+@@ -804,22 +942,26 @@ impl<'a> Tile<'a> {
+         // with key frames at the same q index).
+         let zl = 0.07;
+         let tx = DCT_DCT;
++        let quiet = q.quiet(tx);
+         let mut blocks: Vec<(usize, usize, usize, [i32; 16], usize)> = Vec::with_capacity(24);
+         let mut any = false;
+         for plane in 0..3 {
+             let ch = plane > 0;
+             let bn = if ch { n / 2 } else { n };
+             let (bx, by) = if ch { (c * 4, r * 4) } else { (c * 8, r * 8) };
+-            let p = &self.planes[plane];
++            let (p, rec) = (&self.f.planes[plane], &self.rec[plane]);
+             for ty in (0..bn).step_by(4) {
+                 for tx4 in (0..bn).step_by(4) {
+                     let (x, y) = (bx + tx4, by + ty);
+                     let mut res = [0i32; 16];
+-                    for i in 0..4 {
+-                        for j in 0..4 {
+-                            let k = (y + i) * p.w + x + j;
+-                            res[i * 4 + j] = p.src[k] as i32 - p.rec[k] as i32;
+-                        }
++                    for (i, res) in res.as_chunks_mut::<4>().0.iter_mut().enumerate() {
++                        let src = &p.src[(y + i) * p.w + x..][..4];
++                        let rec = &rec.data[(y + i - rec.top) * p.w + x..][..4];
++                        *res = std::array::from_fn(|j| src[j] as i32 - rec[j] as i32);
++                    }
++                    if (res.iter().map(|v| v * v).sum::<i32>() as f64) < quiet {
++                        blocks.push((plane, x, y, [0; 16], 0));
++                        continue;
+                     }
+                     let mut levels = q.levels(&res, tx);
+                     let mut eob = eob_of(&levels, tx);
+@@ -844,7 +986,7 @@ impl<'a> Tile<'a> {
+         let above = avail_u.then(|| self.mi_at(r - 1, c));
+         let left = avail_l.then(|| self.mi_at(r, c - 1));
+         let skip_ctx = above.is_some_and(|m| m.skip) as usize + left.is_some_and(|m| m.skip) as usize;
+-        self.w.ctx(skip, probs::SKIP + skip_ctx);
++        self.sym().ctx(skip, probs::SKIP + skip_ctx);
+         // is_inter context: neighbours are inter (no intra blocks in inter frames).
+         let intra = |m: Option<Mi>| m.is_some_and(|m| !m.inter);
+         let inter_ctx = match (above, left) {
+@@ -859,7 +1001,7 @@ impl<'a> Tile<'a> {
+             (None, Some(_)) => 2 * intra(left) as usize,
+             (None, None) => 0,
+         };
+-        self.w.ctx(true, probs::IS_INTER + inter_ctx);
++        self.sym().ctx(true, probs::IS_INTER + inter_ctx);
+         // single_ref_p1 = 0 (LAST_FRAME); context for single-reference LAST neighbours.
+         let ref_ctx = match (above, left) {
+             (Some(a), Some(l)) => match (a.inter, l.inter) {
+@@ -877,8 +1019,8 @@ impl<'a> Tile<'a> {
+             }
+             (None, None) => 2,
+         };
+-        self.w.ctx(false, probs::SINGLE_REF + ref_ctx * 2);
+-        self.w.tree(&INTER_MODE_TREE, mode - NEARESTMV, |i| P::Ctx((probs::INTER_MODE + mctx * 3 + i) as u16));
++        self.sym().ctx(false, probs::SINGLE_REF + ref_ctx * 2);
++        self.sym().tree(&INTER_MODE_TREE, mode - NEARESTMV, |i| P::Ctx((probs::INTER_MODE + mctx * 3 + i) as u16));
+         if mode == NEWMV {
+             self.write_mv(mv.minus(nearest));
+         }
+@@ -892,11 +1034,11 @@ impl<'a> Tile<'a> {
+                 self.tokens(plane, true, tx, &levels, eob, ctx0);
+                 if eob > 0 {
+                     let resid = q.residual(&levels, tx, eob);
+-                    let p = &mut self.planes[plane];
++                    let (rec, w) = (&mut self.rec[plane], self.f.planes[plane].w);
+                     for i in 0..4 {
+                         for j in 0..4 {
+-                            let k = (y + i) * p.w + x + j;
+-                            p.rec[k] = (p.rec[k] as i32 + resid[i * 4 + j]).clamp(0, 255) as u8;
++                            let k = (y + i - rec.top) * w + x + j;
++                            rec.data[k] = (rec.data[k] as i32 + resid[i * 4 + j]).clamp(0, 255) as u8;
+                         }
+                     }
+                 }
+@@ -909,7 +1051,7 @@ impl<'a> Tile<'a> {
+ 
+     fn write_mv(&mut self, diff: Mv) {
+         let joint = (diff.row != 0) as u8 * 2 + (diff.col != 0) as u8;
+-        self.w.tree(&MV_JOINT_TREE, joint, |i| P::Ctx((probs::MV_JOINT + i) as u16));
++        self.sym().tree(&MV_JOINT_TREE, joint, |i| P::Ctx((probs::MV_JOINT + i) as u16));
+         if diff.row != 0 {
+             self.write_mv_component(0, diff.row);
+         }
+@@ -922,19 +1064,19 @@ impl<'a> Tile<'a> {
+         debug_assert!(v != 0 && v & 1 == 0, "vectors are even without high precision");
+         let offset = v.unsigned_abs() - 1;
+         let c = mv_class(offset);
+-        self.w.ctx(v < 0, probs::MV_SIGN + i);
+-        self.w.tree(&MV_CLASS_TREE, c as u8, |k| P::Ctx((probs::MV_CLASS + i * 10 + k) as u16));
++        self.sym().ctx(v < 0, probs::MV_SIGN + i);
++        self.sym().tree(&MV_CLASS_TREE, c as u8, |k| P::Ctx((probs::MV_CLASS + i * 10 + k) as u16));
+         let fr = ((offset >> 1) & 3) as u8;
+         if c == 0 {
+             let b = (offset >> 3) as usize;
+-            self.w.ctx(b == 1, probs::MV_CLASS0_BIT + i);
+-            self.w.tree(&MV_FR_TREE, fr, |k| P::Ctx((probs::MV_CLASS0_FR + i * 6 + b * 3 + k) as u16));
++            self.sym().ctx(b == 1, probs::MV_CLASS0_BIT + i);
++            self.sym().tree(&MV_FR_TREE, fr, |k| P::Ctx((probs::MV_CLASS0_FR + i * 6 + b * 3 + k) as u16));
+         } else {
+             let dd = (offset - (1 << (c + 3))) >> 3;
+             for b in 0..c {
+-                self.w.ctx((dd >> b) & 1 == 1, probs::MV_BITS + i * 10 + b as usize);
++                self.sym().ctx((dd >> b) & 1 == 1, probs::MV_BITS + i * 10 + b as usize);
+             }
+-            self.w.tree(&MV_FR_TREE, fr, |k| P::Ctx((probs::MV_FR + i * 3 + k) as u16));
++            self.sym().tree(&MV_FR_TREE, fr, |k| P::Ctx((probs::MV_FR + i * 3 + k) as u16));
+         }
+     }
+ }
+diff --git a/crates/video/src/vp9/encode/transform.rs b/crates/video/src/vp9/encode/transform.rs
+index 20996d60b5..8b23016763 100644
+--- a/crates/video/src/vp9/encode/transform.rs
++++ b/crates/video/src/vp9/encode/transform.rs
+@@ -154,6 +154,18 @@ fn forward_matrices_t() -> &'static [[[f64; 16]; 16]; 4] {
+     })
+ }
+ 
++/// By type: the length of the first row of [`forward_matrices`], and of the longest other one.
++fn forward_norms() -> &'static [[f64; 2]; 4] {
++    use std::sync::OnceLock;
++    static N: OnceLock<[[f64; 2]; 4]> = OnceLock::new();
++    N.get_or_init(|| {
++        forward_matrices().map(|m| {
++            let norm = m.map(|row| row.iter().map(|v| v * v).sum::<f64>().sqrt());
++            [norm[0], norm[1..].iter().fold(0.0, |a: f64, &b| a.max(b))]
++        })
++    })
++}
++
+ fn invert16(m: [[f64; 16]; 16]) -> [[f64; 16]; 16] {
+     let mut a = m;
+     let mut inv = [[0.0; 16]; 16];
+@@ -196,6 +208,18 @@ pub struct Quant {
+ }
+ 
+ impl Quant {
++    /// A residual whose squares sum to less than this has no levels.
++    pub fn quiet(&self, tx_type: u8) -> f64 {
++        if self.lossless {
++            // (all zero)
++            return 0.5;
++        }
++        // |coefficient| <= |row of the matrix| * |residual|; the margin covers rounding.
++        let [dc, ac] = forward_norms()[tx_type as usize];
++        let least = |step: i32, rnd: f64, norm: f64| ((1.0 - rnd) * step as f64 / norm).powi(2) * 0.999;
++        least(self.dcq, self.round_dc, dc).min(least(self.acq, self.round_ac, ac))
++    }
++
+     /// Quantised levels (raster order) of a residual.
+     pub fn levels(&self, res: &[i32; 16], tx_type: u8) -> [i32; 16] {
+         if self.lossless {
+@@ -255,6 +279,25 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn quiet_residuals_have_no_levels() {
++        let mut s = 3u32;
++        let mut quiet = 0;
++        for case in 0..20_000 {
++            let r: [i32; 16] = std::array::from_fn(|_| {
++                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
++                (s >> 16) as i32 % (case % 19 + 2) - (case % 19 + 1) / 2
++            });
++            let q = Quant { dcq: 8 + case % 90, acq: 8 + case % 70, lossless: case % 10 == 0, round_dc: 0.5, round_ac: 0.42 };
++            let ty = if q.lossless { DCT_DCT } else { (case / 7 % 4) as u8 };
++            if (r.iter().map(|v| v * v).sum::<i32>() as f64) < q.quiet(ty) {
++                quiet += 1;
++                assert_eq!(q.levels(&r, ty), [0; 16]);
++            }
++        }
++        assert!(quiet > 100);
++    }
++
+     #[test]
+     fn forward_transforms_invert_the_decoder() {
+         for ty in 0..4u8 {

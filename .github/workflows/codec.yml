@@ -1,7 +1,7 @@
 name: Codec lab
 on:
   push:
-    branches: ['10wh/hevc-lab', '10wh/av1-lab']
+    branches: ['10wh/hevc-lab', '10wh/av1-lab', '10wh/vp9-lab']
 permissions:
   contents: write
   actions: read
@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 40
     strategy:
       fail-fast: false
-      matrix: { do: ["fmt -p craft-video -- --check", "clippy -p craft-video --features CODEC-encode,CODEC-decode,threads --all-targets -- -D warnings", "test --release -p craft-video --features CODEC-encode,CODEC-decode,threads CODEC"] }
+      matrix: { do: ["fmt -p craft-video -- --check", "clippy -p craft-video --features CODEC-encode,CODEC-decode,threads --all-targets -- -D warnings", "check -p craft-video --features CODEC-encode", "test --release -p craft-video --features CODEC-encode,CODEC-decode,threads CODEC"] }
     env: { GH_TOKEN: '${{ github.token }}', DO_: '${{ matrix.do }}', REV: a754ce614e68eaa6f767c8ede383085666f89264 }
     steps:
       - uses: actions/checkout@v4
