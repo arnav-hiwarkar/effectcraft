@@ -814,6 +814,9 @@ impl<'a> Cx<'a> {
         render: impl AsyncFnOnce(Vec<u64>) -> Vec<T>,
     ) -> Vec<Arc<T>> {
         let t = Instant::now();
+        if let Some(cache) = self.choice().and_then(|c| self.renderer_on(c.renderer).cache) {
+            cache.next_batch();
+        }
         let runs = self.runs(comp, &ks);
         let before = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().filter(|l| ks.first() == Some(&(l.frame + 1)));
         // Each run's first frame, with what of it is new since the frame before.

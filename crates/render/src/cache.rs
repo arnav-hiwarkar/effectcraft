@@ -95,6 +95,8 @@ struct Inner {
     /// most [`UNUSED_KEPT`]).
     unused_dropped: HashMap<u64, u64>,
     unused_order: std::collections::VecDeque<(u64, u64)>,
+    /// The clock's time at the start of the latest batches of frames ([`LayerCache::next_batch`]).
+    batches: std::collections::VecDeque<u64>,
     /// Keys of a job's shared pictures that were too large to keep ([`LayerCache::settled`]).
     too_large: std::collections::HashSet<u64>,
     /// Miss count through which recent refills suggest a scan larger than RAM.
@@ -104,6 +106,10 @@ struct Inner {
 /// Keys of buffers dropped for [`LayerCache::limit_unused`] remembered: a loop of more buffers
 /// than this is drawn again each time round.
 const UNUSED_KEPT: usize = 1 << 16;
+
+/// Batches of frames after which a buffer none of them asked for counts as one nobody asked for
+/// again.
+const BATCHES_KEPT: usize = 4;
 
 /// Keys of evicted buffers remembered to tell a refill (#3271).
 const EVICTED_KEPT: usize = 256;
@@ -243,6 +249,7 @@ impl LayerCache {
                 unused_limit: None,
                 unused_dropped: Default::default(),
                 unused_order: Default::default(),
+                batches: Default::default(),
                 too_large: Default::default(),
                 scan_until: 0,
             }),
@@ -265,6 +272,26 @@ impl LayerCache {
             g.unused_limit = Some(bytes);
             g.evict_unused();
         }
+    }
+
+    /// An export goes on to its next frames. What several of its frames shared some time ago (a
+    /// moving comp shown many times in each) then counts as unused again: see
+    /// [`LayerCache::limit_unused`].
+    pub fn next_batch(&self) {
+        let Ok(mut g) = self.inner.lock() else { return };
+        let g = &mut *g;
+        g.batches.push_back(g.clock);
+        if g.batches.len() <= BATCHES_KEPT {
+            return;
+        }
+        let before = g.batches.pop_front().unwrap_or(0);
+        for key in g.order.range(..=before).map(|(_, key)| key) {
+            if let Some(e) = g.map.get_mut(key).filter(|e| e.reused) {
+                e.reused = false;
+                g.unused = g.unused.saturating_add(e.bytes);
+            }
+        }
+        g.evict_unused();
     }
 
     /// Whether a buffer of `pixels` pixels is small enough to be kept.
@@ -1340,6 +1367,21 @@ mod shared_insert_tests {
         let hits = cache.stats().hits;
         (1..=30).for_each(|frame| drop(draw(frame)));
         assert_eq!(cache.stats().hits, hits + 30);
+        // What a batch of frames shared goes once later batches do without it; what they all use
+        // stays.
+        let cache = LayerCache::new(64 * bytes);
+        cache.limit_unused(4 * bytes);
+        let draw = |key| {
+            cache.get(key).unwrap_or_else(|| cache.insert(key, Arc::new(Buf { img: Image::new(4, 4), offset: [0.0; 2], scale: 1.0 }), Default::default()))
+        };
+        for batch in 1..=30 {
+            cache.next_batch();
+            for _ in 0..3 {
+                draw(0);
+                draw(batch);
+            }
+        }
+        assert!(cache.holds(0) && cache.holds(30) && !cache.holds(10));
         // Also a loop longer than the keys kept to tell a refill.
         let cache = LayerCache::new(1000 * bytes);
         cache.limit_unused(4 * bytes);
