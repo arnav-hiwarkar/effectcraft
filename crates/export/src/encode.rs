@@ -212,7 +212,7 @@ impl Pixels {
 
 /// Write full chroma cells straight into a copy of the previous picture. The source
 /// rows are packed to the patch width, but the destination strides belong to the canvas.
-fn patch_420_8(old: &Planes<u8>, part: &[u8], rect: PxRect, w: u32) -> Option<Planes<u8>> {
+pub(crate) fn patch_420_8(old: &Planes<u8>, part: &[u8], rect: PxRect, w: u32) -> Option<Planes<u8>> {
     let PxRect { x0, y0, x1, y1 } = rect;
     if [x0, y0, x1, y1].iter().any(|n| !n.is_multiple_of(2)) || x0 >= x1 || y0 >= y1 || x1 > w {
         return None;

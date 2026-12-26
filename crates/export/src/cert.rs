@@ -293,6 +293,10 @@ fn hash_rect(hash: &mut Hash128, r: PxRect) {
 }
 
 fn eligible(job: &Job<'_>, comp: &Comp) -> bool {
+    (1..=MAX_LAYERS).contains(&comp.layers.len()) && generated_canvas(job, comp)
+}
+
+fn generated_canvas(job: &Job<'_>, comp: &Comp) -> bool {
     let settings = job.settings;
     let color = &job.project.settings;
     let rate = comp.frame_rate;
@@ -322,7 +326,6 @@ fn eligible(job: &Job<'_>, comp: &Comp) -> bool {
         && rate.num > 0
         && rate.den > 0
         && (effectcraft_project::limits::MIN_FPS..=effectcraft_project::limits::MAX_FPS).contains(&rate.as_f64())
-        && (1..=MAX_LAYERS).contains(&comp.layers.len())
 }
 
 fn native_plan<'a>(job: &'a Job<'_>, comp: &Comp) -> Option<ExportPlan<'a>> {
@@ -515,32 +518,103 @@ impl ExactBatch {
     }
 }
 
-/// Whole-picture equality permits spatial filters, unlike a tile proof.
-/// Only these two built-ins read a fixed local parameter set and no clock,
-/// files or neighbouring frames. Position and opacity are sampled separately.
+/// Independent layers may filter their own artwork before compositing.
+/// Neither of these built-ins reads the clock, files or neighbouring frames.
+fn fixed_filters(fx: &PropGroup) -> bool {
+    fx.children.len() <= MAX_EFFECTS
+        && fx.children.iter().all(|n| {
+            n.as_group().is_some_and(|g| {
+                matches!(&g.kind, GroupKind::Effect { effect } if matches!(effect.as_str(), "ec.perspective.dropshadow" | "ec.stylize.glow"))
+                    && flat_fixed(g)
+            })
+        })
+}
+
+fn fixed(p: &Property) -> bool {
+    p.expr.is_none() && p.keys.is_empty() && !matches!(p.value, Value::Layer(_))
+}
+
+fn flat_fixed(g: &PropGroup) -> bool {
+    g.children.len() <= 24 && g.children.iter().all(|n| n.as_prop().is_some_and(fixed))
+}
+
 fn fixed_title(job: &Job<'_>, comp: &Comp, layer: &Layer) -> bool {
     let (Some(text), Some(fx)) = (layer.props.sub("text"), layer.effects()) else { return false };
-    let fixed = |p: &Property| p.expr.is_none() && p.keys.is_empty() && !matches!(p.value, Value::Layer(_));
-    let flat = |g: &PropGroup| g.children.len() <= 24 && g.children.iter().all(|n| n.as_prop().is_some_and(fixed));
     if text.children.len() != 5
         || !matches!(text.kind, GroupKind::Plain)
         || !text.get("sourceText").is_some_and(fixed)
         || !text.get("perChar3d").is_some_and(|p| fixed(p) && matches!(p.value, Value::Bool(false)))
         || !text.sub("animators").is_some_and(|g| g.children.is_empty())
-        || !text.sub("pathOptions").is_some_and(flat)
-        || !text.sub("moreOptions").is_some_and(flat)
-        || fx.children.len() > MAX_EFFECTS
-        || !fx.children.iter().all(|n| {
-            n.as_group().is_some_and(|g| {
-                matches!(&g.kind, GroupKind::Effect { effect } if matches!(effect.as_str(), "ec.perspective.dropshadow" | "ec.stylize.glow"))
-                    && flat(g)
-            })
-        })
+        || !text.sub("pathOptions").is_some_and(flat_fixed)
+        || !text.sub("moreOptions").is_some_and(flat_fixed)
+        || !fixed_filters(fx)
     {
         return false;
     }
     let ctx = EvalCtx::new(job.project, job.comp, comp, Tick::ZERO);
     effectcraft_render::text::plain_bundled_text(&ctx, layer)
+}
+
+/// The only inputs permitted to vary are the transforms of these shapes.
+/// Every other layer is independent and active for the full composition.
+/// Unlike ExactBatch, this grants no equality at a moving layer's pixels.
+pub(crate) fn card_movers(job: &Job<'_>) -> Option<Vec<effectcraft_project::LayerId>> {
+    let comp = job.project.comp(job.comp)?;
+    let plan = ExportPlan::compile(job).ok()?;
+    let size = (comp.width, comp.height);
+    if !generated_canvas(job, comp)
+        || !(1..=48).contains(&comp.layers.len())
+        || job.project.settings.bit_depth != BitDepth::Bpc8
+        || plan.render_depth() != BitDepth::Bpc8
+        || plan.requested_size() != size
+        || plan.coded_size() != size
+        || job.options.staged_timeline
+        || !job.options.strict_footage
+        || !comp.width.is_multiple_of(2)
+        || !comp.height.is_multiple_of(2)
+    {
+        return None;
+    }
+    let mut movers = Vec::new();
+    let mut rotates = false;
+    for (i, layer) in comp.layers.iter().enumerate() {
+        if cancelled(job.options.stop)
+            || comp.layers.iter().take(i).any(|l| l.id == layer.id)
+            || !independent(layer)
+            || layer.in_point > Tick::ZERO
+            || layer.out_point < comp.duration
+            || layer.start_time != Tick::ZERO
+            || !transform_properties(layer, true, true)
+        {
+            return None;
+        }
+        let tr = layer.transform()?;
+        let moving = tr.any_animated();
+        match layer.source {
+            LayerSource::Shape if fixed_shape(layer.props.sub("contents")?, 8, &mut 256) => {
+                if moving {
+                    if !layer.effects()?.children.is_empty() || movers.len() >= 4 {
+                        return None;
+                    }
+                    movers.push(layer.id);
+                    rotates |= tr.get("rotation")?.is_animated();
+                } else if !fixed_filters(layer.effects()?) {
+                    return None;
+                }
+            }
+            LayerSource::Text if !moving && fixed_title(job, comp, layer) => {}
+            LayerSource::Solid { item } if !moving && layer.effects()?.children.is_empty() => {
+                let source = job.project.item(item)?;
+                let ItemKind::Solid(solid) = &source.kind else { return None };
+                if source.proxy.is_some() || solid.width == 0 || solid.height == 0 || solid.pixel_aspect != 1.0 || !solid.color.iter().all(|c| c.is_finite()) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    // Keep the ordinary whole-pose planner for position/opacity-only jobs.
+    rotates.then_some(movers)
 }
 
 /// Allow only known geometric primitives and paints. A negative list of
@@ -691,6 +765,10 @@ fn keys(p: &Property, valid: impl Fn(&Value) -> bool) -> bool {
 }
 
 fn plain_properties(layer: &Layer, sample_opacity: bool) -> bool {
+    transform_properties(layer, sample_opacity, false)
+}
+
+fn transform_properties(layer: &Layer, sample_opacity: bool, sample_rotation: bool) -> bool {
     let root = &layer.props;
     let content = matches!(layer.source, LayerSource::Shape | LayerSource::Text);
     if !matches!(root.kind, GroupKind::Plain) || root.children.len() != 4 + usize::from(content) {
@@ -716,6 +794,9 @@ fn plain_properties(layer: &Layer, sample_opacity: bool) -> bool {
         }
         if p.match_id == "position" {
             return keys(p, |v| matches!(v, Value::Vec3(x) if x.iter().all(|c| c.is_finite())));
+        }
+        if sample_rotation && p.match_id == "rotation" {
+            return keys(p, |v| matches!(v, Value::Scalar(x) if x.is_finite()));
         }
         if sample_opacity && p.match_id == "opacity" {
             return keys(p, |v| matches!(v, Value::Scalar(x) if (0.0..=100.0).contains(x)));

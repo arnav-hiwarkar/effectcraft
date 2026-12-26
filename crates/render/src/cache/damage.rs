@@ -122,6 +122,33 @@ fn even(r: PxRect, w: u32, h: u32) -> PxRect {
 }
 
 impl<'a> Renderer<'a> {
+    /// Bound every listed shape at both samples, without pruning by cache key.
+    /// The caller must separately establish that the rest of the stack is
+    /// unchanged and cannot spread damage (for instance via an adjustment).
+    pub fn shape_damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, shapes: &[effectcraft_project::LayerId]) -> Option<PxRect> {
+        let comp_ref = self.project.comp(comp)?;
+        let (w, h) = crate::frame_size(comp_ref.width, comp_ref.height, self.opts.scale);
+        if self.opts.roi.is_some() || self.clip.is_some() || self.depth != 0 {
+            return None;
+        }
+        let mut all = None;
+        for time in [before, t] {
+            let ctx = self.ctx(comp, comp_ref, time);
+            for &id in shapes {
+                let layer = comp_ref.layer(id)?;
+                if !matches!(layer.source, LayerSource::Shape) || !layer.is_active_at(time) || layer.switches.motion_blur || !self.bounded(layer) {
+                    return None;
+                }
+                let r = self.drawn_rect(&ctx, layer, 0, None, (w, h))?;
+                if area(r) > 0 {
+                    all = Some(all.map_or(r, |a| crate::layers::join_rect(a, r)));
+                }
+            }
+        }
+        let rect = even(all?, w, h);
+        (area(rect) * 4 < u64::from(w) * u64::from(h) * 3).then_some(rect)
+    }
+
     /// What of `comp`'s frame at `t` differs from its frame at `before`, in canvas pixels grown
     /// to even ones. Only for the CPU compositor.
     pub fn damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects) -> Damage {
