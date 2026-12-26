@@ -54,8 +54,8 @@ fn one_dominated_scene_survives_a_strong_geometric_mean() {
 fn faster_and_smaller_at_every_knot_can_still_cost_more_between_knots() {
     let mut corpus = experiment("kvazaar", true);
     let scene = corpus.scenes.get_mut("footage4k").unwrap();
-    scene.base.sort_by_key(|p| p.kbps);
-    scene.candidate.sort_by_key(|p| p.kbps);
+    scene.base.sort_by_key(|p| p.target);
+    scene.candidate.sort_by_key(|p| p.target);
     scene.base.truncate(4);
     scene.candidate.truncate(4);
     for (point, bytes) in scene.candidate.iter_mut().zip([99, 199, 210, 790]) {
@@ -76,10 +76,10 @@ fn a_tenfold_average_cannot_hide_one_slow_delivery_quality() {
     let mut corpus = experiment("aom-av1", true);
     let scene = corpus.scenes.get_mut("short").unwrap();
     for point in &mut scene.candidate {
-        point.micros = Some(if point.kbps == 400 { 800 } else { 4 });
+        point.micros = Some(if point.target == 400 { 800 } else { 4 });
     }
-    scene.base.sort_by_key(|p| p.kbps);
-    scene.candidate.sort_by_key(|p| p.kbps);
+    scene.base.sort_by_key(|p| p.target);
+    scene.candidate.sort_by_key(|p| p.target);
     let time = scene.compare(0, true).unwrap().time.unwrap();
     assert!((-time.mean_log).exp() > 10.0);
     assert!((time.peak_log.exp() - 2.0).abs() < 1e-10);
