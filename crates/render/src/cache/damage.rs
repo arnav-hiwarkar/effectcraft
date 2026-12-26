@@ -425,18 +425,28 @@ impl<'a> Renderer<'a> {
         // Keep the whole source raster for filtering in both placements.
         if comp.layers.iter().any(|l| l.track_matte.is_some() || l.preserve_transparency) {
             let mut ids = std::collections::HashSet::new();
-            if !comp.layers.iter().all(|l| l.layer_styles().is_none() && ids.insert(l.id))
+            // The separate pointwise adjustment proof below does not cover
+            // an adjustment as a matte provider or as a matted consumer.
+            if !comp.layers.iter().all(|l| !l.switches.adjustment && l.layer_styles().is_none() && ids.insert(l.id))
                 || comp.layers.iter().any(|l| l.track_matte.is_some_and(|tm| tm.layer == l.id || !ids.contains(&tm.layer)))
             {
                 return false;
             }
         }
         let local = |l: &Layer| {
+            let active = l.switches.effects && l.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled));
+            // Only the adjustment band path consumes a clipped backdrop. It has
+            // no halo, even for a finite kernel. Require an unconditional proof
+            // across both fields, never a radius sampled at the first time.
+            let effects_ok = if l.switches.adjustment {
+                active && matches!(l.source, LayerSource::Solid { .. }) && pointwise(l)
+            } else {
+                !active
+            };
             matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text | LayerSource::Null)
-                && !l.switches.adjustment
+                && effects_ok
                 && self.bounded(l)
                 && !cache::has_expression(&l.props)
-                && (!l.switches.effects || l.effects().is_none_or(|fx| fx.groups().all(|g| !g.enabled)))
         };
         if !comp.layers.iter().all(local) {
             return false;
