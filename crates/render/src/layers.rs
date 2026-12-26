@@ -1058,28 +1058,33 @@ impl<'a> Renderer<'a> {
     fn tracked_landing(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32) -> (Image, u32, u32) {
         let mut img = Image::new(size.0, size.1);
         let blend = PlacementBlend { mode: BlendMode::Normal, opacity, quantize: None };
-        if let Some([x, y, right, bottom]) = self.place_changed(pl, buf, &mut img, blend) {
-            if x >= right || y >= bottom {
-                return (Image::new(0, 0), 0, 0);
-            }
-            let (w, h) = (right - x, bottom - y);
-            if w as usize * h as usize <= img.data.len() / 4 {
-                return (img.crop(i64::from(x), i64::from(y), w, h), x, y);
-            }
+        let drawn = self.place_changed(pl, buf, &mut img, blend);
+        Self::tracked_crop(&img, drawn).unwrap_or((img, 0, 0))
+    }
+
+    fn tracked_crop(img: &Image, drawn: Option<[u32; 4]>) -> Option<(Image, u32, u32)> {
+        let [x, y, right, bottom] = drawn?;
+        if x >= right || y >= bottom {
+            return Some((Image::new(0, 0), 0, 0));
         }
-        (img, 0, 0)
+        let (w, h) = (right - x, bottom - y);
+        (w as usize * h as usize <= img.data.len() / 4).then(|| (img.crop(i64::from(x), i64::from(y), w, h), x, y))
     }
 
     /// The provider's video switch does not affect a track matte read.
-    fn matte_landing(&self, ctx: &EvalCtx, m: &Layer, size: (u32, u32)) -> (Image, u32, u32) {
+    fn matte_landing(&self, ctx: &EvalCtx, m: &Layer, size: (u32, u32)) -> (Arc<Image>, u32, u32) {
         if m.is_active_at(ctx.time)
             && let Some(buf) = self.layer_buf(ctx, m)
         {
             let mo = ctx.opacity(m) as f32;
             let pl = self.placement(ctx, m, &buf);
-            self.isolated_crop(size, &pl, &buf, mo, None).unwrap_or_else(|| self.tracked_landing(size, &pl, &buf, mo))
+            let (img, x, y, drawn) = self.placed_matte(ctx, (m.id, &buf), size, pl, mo, None);
+            if let Some((crop, left, top)) = Self::tracked_crop(&img, drawn) {
+                return (Arc::new(crop), left, top);
+            }
+            (img, x, y)
         } else {
-            (Image::new(0, 0), 0, 0)
+            (Arc::new(Image::new(0, 0)), 0, 0)
         }
     }
 
@@ -1230,8 +1235,9 @@ impl<'a> Renderer<'a> {
             let window = SourceWindow { size: [grid.width, grid.height], offset: [0.0; 2], scale: grid.scale };
             let matrix = self.window_matrix(ctx, layer, window);
             if matrix.0[2] == [0.0, 0.0, 1.0] && covers_canvas(&matrix, window.size, size) {
-                let landing = self.matte_landing(ctx, m, size);
-                return Some(Coverage::on_white(landing, kind, size));
+                let (matte, x, y) = self.matte_landing(ctx, m, size);
+                // Converting to coverage must not modify a later consumer's RGBA.
+                return Some(Coverage::on_white((Arc::unwrap_or_clone(matte), x, y), kind, size));
             }
             Some(Placement { matrices: vec![matrix], sampling: self.sampling(layer), seed: layer.id.0 as u32 })
         } else {

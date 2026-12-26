@@ -461,7 +461,12 @@ fn shared_matte_reuses_only_the_same_processed_picture_and_complete_shutter() {
         Keyframe::new(Tick::ZERO, Value::Vec3([5.5, 50.0, 0.0])),
         Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([195.0, 50.0, 0.0])),
     ];
-    let mut fills = Vec::new();
+    let mut whole = solid(&mut p, &comp, [0.25, 0.1, 0.5], 200, 100);
+    whole.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Luma });
+    let mut adjustment = whole.clone();
+    adjustment.switches.adjustment = true;
+    adjustment.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::AlphaInverted });
+    let mut fills = vec![whole];
     for (i, kind) in MatteKind::ALL.into_iter().enumerate() {
         let mut fill = solid(&mut p, &comp, [0.9, 0.3, 0.4], 35, 29);
         fill.props.prop_mut("transform/position").unwrap().value = Value::Vec3([76.0 + 16.0 * i as f64, 50.0, 0.0]);
@@ -481,6 +486,11 @@ fn shared_matte_reuses_only_the_same_processed_picture_and_complete_shutter() {
     let r = Renderer { frame_lookup: Some(&lookup), cache: Some(&cache), ..Renderer::new(&p, &NoFootage, opts) };
     let fresh = Renderer::new(&p, &NoFootage, opts);
     let ctx = r.ctx(cid, c, Tick::from_seconds_f64(0.5));
+    // Prime the unwindowed shutter via an adjustment that mutates its own
+    // coverage. Later large and small fills must still read the original RGBA.
+    let coverage = r.make_adjustment_matte(&ctx, &adjustment, (200, 100)).unwrap();
+    let reference = fresh.make_adjustment_matte(&ctx, &adjustment, (200, 100)).unwrap();
+    assert_eq!(coverage.image, reference.image);
     let mut actual = crate::Image::new(200, 100);
     let mut expected = actual.clone();
     for layer in &c.layers[1..] {
