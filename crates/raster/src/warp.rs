@@ -254,6 +254,7 @@ impl<'a> WarpSource<'a> {
             };
             (at.y.clone(), row, *count)
         }).collect();
+        let mid = left.midpoint(right);
         let stride = dst.width as usize;
         let band = (bottom - top).div_ceil(rayon::current_num_threads().saturating_mul(4));
         dst.data[(top - oy) * stride..(bottom - oy) * stride]
@@ -264,28 +265,38 @@ impl<'a> WarpSource<'a> {
                 || vec![[0.0; 4]; right - left],
                 |scratch, (i, dst)| {
                     let y = top + i;
-                    let mut span = RowSpan::NONE;
+                    // Preserve addition order. Only the final blend can skip the
+                    // gap between distant poses of a stepped animation.
+                    let mut spans = [RowSpan::NONE; 2];
                     for (range, row, count) in &rows {
                         if range.contains(&y) {
                             let touched = row.draw(y, scratch, left, &ShutterSum { weight, count: *count });
-                            span.a = span.a.min(touched.a);
-                            span.b = span.b.max(touched.b);
+                            spans[usize::from(touched.a >= mid)].include(touched);
                         }
                     }
-                    // A rotated strip may span the entire canvas yet touch very few
-                    // columns on this row. Include every filtered tap that wrote,
-                    // even the faintest tails, and leave scratch clear for reuse.
-                    if span.a >= span.b {
-                        return [0; 4];
+                    // Group by start so a wide rotated pose stays intact. A
+                    // crossing can close the gap. Blend overlapping sums once.
+                    let [mut first, mut last] = spans;
+                    if first.b >= last.a {
+                        first.include(last);
+                        last = RowSpan::NONE;
                     }
-                    let sum = &mut scratch[span.a - left..span.b - left];
-                    let out = &mut dst[span.a - ox..span.b - ox];
-                    Image::blend_span(out, sum, (span.a, y), opts.mode, opts.opacity, opts.seed);
-                    if let Some(l) = levels {
-                        crate::quantize_row(out, l);
+                    let mut changed = [0; 4];
+                    for span in [first, last] {
+                        if span.a >= span.b {
+                            continue;
+                        }
+                        // Include even faint filtered tails, then leave scratch clear for reuse.
+                        let sum = &mut scratch[span.a - left..span.b - left];
+                        let out = &mut dst[span.a - ox..span.b - ox];
+                        Image::blend_span(out, sum, (span.a, y), opts.mode, opts.opacity, opts.seed);
+                        if let Some(l) = levels {
+                            crate::quantize_row(out, l);
+                        }
+                        sum.fill([0.0; 4]);
+                        changed = union(changed, [span.a, y, span.b, y + 1]);
                     }
-                    sum.fill([0.0; 4]);
-                    [span.a, y, span.b, y + 1]
+                    changed
                 },
             )
             .reduce(|| [0; 4], union)
@@ -532,6 +543,12 @@ struct RowSpan {
 
 impl RowSpan {
     const NONE: RowSpan = RowSpan { a: usize::MAX, b: 0 };
+
+    fn include(&mut self, other: Self) {
+        self.a = self.a.min(other.a);
+        self.b = self.b.max(other.b);
+    }
+
     #[inline(always)]
     fn add(&mut self, x: usize) {
         self.a = self.a.min(x);
@@ -2009,6 +2026,29 @@ mod tests {
                         assert!((l..r).contains(&x) && (t..b).contains(&y));
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn stepped_shutter_gap_can_close_without_applying_the_blend_twice() {
+        let src = test_image(29, 15, 73);
+        let mut source = WarpSource::new(&src);
+        let a = Mat3::translate(vec2(5.0, 9.0));
+        let b = Mat3::translate(vec2(460.5, 9.25));
+        let crossing = Mat3::translate(vec2(28.0, 4.5)) * Mat3::scale(vec2(16.0, 1.0));
+        for poses in [[a, b, b, a], [a, b, crossing, a]] {
+            let mut sum = Image::new(503, 35);
+            for m in &poses {
+                accumulate_warp(&mut sum, &src, m, Sampling::Bilinear, 1.0 / poses.len() as f32);
+            }
+            for mode in [BlendMode::Screen, BlendMode::Dissolve] {
+                let opts = WarpOpts { mode, opacity: 0.65, seed: 197, ..Default::default() };
+                let mut expected = test_image(503, 35, 31);
+                let mut actual = expected.clone();
+                expected.blend_from(&sum, mode, opts.opacity, opts.seed);
+                assert!(source.blend_shutter(&mut actual, &poses, &opts));
+                assert!(actual.data.iter().zip(&expected.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)), "{mode:?}");
             }
         }
     }
