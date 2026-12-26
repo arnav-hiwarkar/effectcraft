@@ -240,6 +240,7 @@ struct Ladder<'a> {
     seen: u64,
     drained: u64,
     reused_audio_groups: u64,
+    reused_mux_groups: u64,
     scales: Vec<Scale>,
     poses: poses::Poses,
     draws: u64,
@@ -482,7 +483,11 @@ impl Renditions for Ladder<'_> {
                     }
                 }
             };
-            for (copy, rung) in run.iter_mut().enumerate() {
+            // A sound run can span independent rates. Only siblings
+            // borrowing the very same encoded video can share a cluster.
+            let mut first_sound = true;
+            for group in run.chunk_by_mut(|a, b| a.video == b.video && a.writer.len == b.writer.len) {
+                let Some((rung, copies)) = group.split_first_mut() else { break 'runs };
                 let video = match rung.video {
                     Some(slot) => &self.videos[slot].group[..],
                     None => leader,
@@ -490,18 +495,29 @@ impl Renditions for Ladder<'_> {
                 if stopped(job) || !video.iter().any(|b| b.track == 1) {
                     break 'runs;
                 }
-                let result = job.timed(Phase::Write, || match &sound {
-                    Some(track) => rung.writer.write_group(video, track),
-                    None => rung.writer.write_group(video, leader.iter().filter(|b| b.track == 2)),
+                let result = job.timed(Phase::Write, || {
+                    // Borrow only the selected tracks from an interleaved leader.
+                    let video = video.iter().filter(|b| b.track == 1);
+                    let audio = sound.as_deref().unwrap_or(leader).iter().filter(|b| b.track == 2);
+                    let mut blocks: Vec<_> = video.chain(audio).collect();
+                    rung.writer.write_group(copies, |r| &mut r.writer, &mut blocks, |b| b.packet())
                 });
-                if let Err(error) = result {
-                    log::info!("AV1 ladder group refused: {error}");
+                let written = match result {
+                    Ok(n) => n,
+                    Err(error) => {
+                        log::info!("AV1 ladder group refused: {error}");
+                        break 'runs;
+                    }
+                };
+                self.reused_mux_groups += (written - 1) as u64;
+                if sound.as_ref().is_some_and(|packets| !packets.is_empty()) {
+                    self.reused_audio_groups += (written - usize::from(first_sound)) as u64;
+                }
+                first_sound = false;
+                keep += written;
+                if written != group.len() {
                     break 'runs;
                 }
-                if copy > 0 && sound.as_ref().is_some_and(|packets| !packets.is_empty()) {
-                    self.reused_audio_groups += 1;
-                }
-                keep += 1;
             }
         }
         self.truncate(keep);
@@ -608,6 +624,7 @@ async fn run(
         seen: 0,
         drained: 0,
         reused_audio_groups: 0,
+        reused_mux_groups: 0,
         scales: vec![],
         poses: poses::Poses::new(holds, job.options.cache_budget),
         draws: 0,
@@ -631,6 +648,9 @@ async fn run(
     }
     if ladder.reused_audio_groups > 0 {
         report.timing.encoder.push_str(&format!(", {} follower Opus groups reused", ladder.reused_audio_groups));
+    }
+    if ladder.reused_mux_groups > 0 {
+        report.timing.encoder.push_str(&format!(", {} follower WebM groups mirrored", ladder.reused_mux_groups));
     }
     if ladder.draws > 0 {
         report.timing.encoder.push_str(&format!(", {} ladder source draws, {} certified ladder returns", ladder.draws, ladder.poses.hits));

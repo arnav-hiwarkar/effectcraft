@@ -29,6 +29,8 @@ The Rust entry point `export_av1_ladder` returns the first report and a prefix o
 
 - When the first output already has matching Opus, use its audio packets. Otherwise an adjacent run of identical active Opus settings shares its first follower's encoder, even across video rates. Match channel count, application and target bitrate on the common 48 kHz clock. A silent file or changed recipe ends that run. Different runs can encode concurrently. Only a prefix survives a failed write, so no copy can outlive its audio source.
 
+- Within one sound run, consecutive outputs with the same encoded video stream and segment length share cluster assembly. Each keeps its own file, header and trailer patch. The mirrored WebM group count records successful additional writes, including groups abandoned later.
+
 The first report counts staged outputs, outputs reusing AV1 packets, frame indices with parallel follower dispatch, and additional scaled pictures packed. The last counter excludes the first output's resize and unscaled inputs. The follower Opus reuse counter counts each additional file written with a nonempty group from another follower, including work later discarded. Dispatch counts cannot establish simultaneous execution or speedup.
 
 ## Returning generated pictures

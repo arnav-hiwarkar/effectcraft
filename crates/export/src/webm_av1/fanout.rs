@@ -156,11 +156,27 @@ impl Writer {
         Ok(sound)
     }
 
-    fn write_group<'a>(&mut self, video: &'a [Block], sound: impl IntoIterator<Item = &'a Block>) -> Result<()> {
-        // A borrowed leader group is already interleaved. Select its video
-        // alone before adding this file's own (possibly silent) soundtrack.
-        let mut blocks: Vec<_> = video.iter().filter(|b| b.track == 1).chain(sound).collect();
-        write_clusters(&mut self.file, &mut self.len, &mut blocks, |b| b.packet())
+    // The caller groups equal video and audio streams. Write one cluster
+    // layout to independent files, keeping only the successful prefix.
+    fn write_group<C, T>(
+        &mut self,
+        copies: &mut [C],
+        writer: fn(&mut C) -> &mut Self,
+        blocks: &mut [T],
+        packet: impl Fn(&T) -> WebmPacket<'_>,
+    ) -> Result<usize> {
+        if copies.is_empty() {
+            write_clusters(&mut self.file, &mut self.len, blocks, packet)?;
+            return Ok(1);
+        }
+        let mut out = Broadcast { first: &mut self.file, copies: copies.iter_mut().map(|c| &mut writer(c).file).collect() };
+        write_clusters(&mut out, &mut self.len, blocks, packet)?;
+        let copied = out.copies.len();
+        drop(out);
+        for copy in copies.iter_mut().take(copied) {
+            writer(copy).len = self.len;
+        }
+        Ok(1 + copied)
     }
 
     // Split only the container. Audio effects and Opus padding depend on the
@@ -193,15 +209,7 @@ impl Writer {
         for block in &sound[..count] {
             blocks.push(block.packet());
         }
-        // Identical tracks also have identical headers and segment lengths.
-        // Each destination keeps its own file, journal and final seek.
-        let mut out = Broadcast { first: &mut self.file, copies: copies.iter_mut().map(|w| &mut w.file).collect() };
-        write_clusters(&mut out, &mut self.len, &mut blocks, |b| *b)?;
-        let copied = out.copies.len();
-        drop(out);
-        for writer in copies.iter_mut().take(copied) {
-            writer.len = self.len;
-        }
+        let written = self.write_group(copies, |w| w, &mut blocks, |b| *b)?;
         if next_ms.is_some() {
             // Only a pressure split retains audio across sample calls. Bound
             // both payload and descriptors per follower, even at very low fps.
@@ -212,7 +220,7 @@ impl Writer {
             }
             self.pending = Some(sound.split_off(count));
         }
-        Ok(1 + copied)
+        Ok(written)
     }
 
     fn finish(mut self, encoder: String, renderer: &str) -> Result<StagedWebm> {
