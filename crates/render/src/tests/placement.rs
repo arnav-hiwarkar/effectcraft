@@ -777,6 +777,67 @@ fn a_rotating_matte_clipped_to_an_odd_card_matches_a_full_canvas() {
     }
 }
 
+/// The source covers the canvas throughout the shutter. Only a positive
+/// matte can limit the fill, and the output must match independent full
+/// placements even for a hidden, partially offscreen provider.
+#[test]
+fn small_matte_limits_a_large_fill_only_for_positive_modes() {
+    let (mut p, cid, comp) = setup();
+    let moving = |x: f64, y: f64| {
+        vec![
+            Keyframe::new(Tick::ZERO, Value::Vec3([x - 24.0, y - 7.0, 0.0])),
+            Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([x + 24.0, y + 7.0, 0.0])),
+        ]
+    };
+    let mut provider = solid(&mut p, &comp, [0.15, 0.71, 0.34], 19, 13);
+    provider.switches.video = false;
+    provider.switches.motion_blur = true;
+    provider.props.prop_mut("transform/position").unwrap().keys = moving(195.25, 35.75);
+    provider.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(67.0);
+    provider.out_point = Tick::from_seconds_f64(0.75);
+    let mut fill = solid(&mut p, &comp, [0.81, 0.17, 0.48], 280, 160);
+    fill.props.prop_mut("transform/position").unwrap().keys = moving(100.5, 50.25);
+    fill.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(79.0);
+    let provider_id = provider.id;
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.layers.extend([provider, fill]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let backdrop = crate::Image::filled(200, 100, [0.13, 0.25, 0.09, 0.61]);
+    for (time, blur) in [(0.5, false), (0.5, true), (1.0, true)] {
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(time));
+        let mut layer = ctx.comp.layers[1].clone();
+        layer.switches.motion_blur = blur;
+        for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+            layer.track_matte = Some(TrackMatte { layer: provider_id, kind });
+            let inverted = matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted);
+            for (mode, preserve) in [(BlendMode::Normal, false), (BlendMode::Screen, true), (BlendMode::Dissolve, false), (BlendMode::StencilLuma, false)] {
+                layer.blend_mode = mode;
+                layer.preserve_transparency = preserve;
+                let mut iso = crate::Image::new(200, 100);
+                let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+                r.place(&ctx, &layer, &st.body, &mut iso, BlendMode::Normal, 1.0);
+                let (mut actual, mut full) = (backdrop.clone(), backdrop.clone());
+                r.composite_iso(&ctx, &layer, iso, &mut full, ctx.opacity(&layer) as f32);
+                let region = r.draw_layer(&ctx, &layer, &mut actual, false);
+                assert!(
+                    actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
+                    "{kind:?} {mode:?} at {time}, blur {blur}"
+                );
+                if mode == BlendMode::Normal {
+                    assert_eq!(actual.get(20, 50) != backdrop.get(20, 50), inverted);
+                    if !inverted && time == 0.5 {
+                        assert_ne!(actual.get(195, 36), backdrop.get(195, 36));
+                        assert!(matches!(region, crate::color::Region::Rect(r) if r.x0 > 100 && r.y1 < 80));
+                    } else if !inverted {
+                        assert_eq!(region, crate::color::Region::Empty);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// An odd damage tile cuts through the trajectory. Some samples miss the
 /// tile completely. Both direct and isolated draws must preserve their weight.
 #[test]
@@ -807,6 +868,49 @@ fn clipped_shutters_keep_the_full_sampling_grid_and_leave_the_rest_untouched() {
             let inside = (tile.x0..tile.x1).contains(&x) && (tile.y0..tile.y1).contains(&y);
             let want = if inside { expected.data[i] } else { background.data[i] };
             assert_eq!(pixel.map(f32::to_bits), want.map(f32::to_bits), "{x},{y} preserve={preserve}");
+        }
+    }
+}
+
+#[test]
+fn white_adjustment_coverage_matches_full_placement_on_both_sides_of_an_integer_shift() {
+    let (mut p, cid, comp) = setup();
+    let mut provider = solid(&mut p, &comp, [0.9, 0.3, 0.6], 15, 11);
+    provider.switches.video = false;
+    provider.props.prop_mut("transform/position").unwrap().value = Value::Vec3([3.75, 61.5, 0.0]);
+    provider.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(59.0);
+    let provider_id = provider.id;
+    let mut grade = solid(&mut p, &comp, [0.0; 3], 200, 100);
+    grade.switches.adjustment = true;
+    p.comp_mut(cid).unwrap().layers.extend([provider, grade]);
+    let r = Renderer::new(&p, &NoFootage, Default::default());
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let mut layer = ctx.comp.layers[1].clone();
+    let backdrop = crate::Image::filled(200, 100, [0.12, 0.15, 0.27, 0.37]);
+    for x in [100.0, 100.25, 104.0] {
+        layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 50.0, 0.0]);
+        for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+            layer.track_matte = Some(TrackMatte { layer: provider_id, kind });
+            layer.blend_mode = BlendMode::Normal;
+            let foot = r.layer_source(&ctx, &layer).unwrap();
+            let mut placed = crate::Image::new(200, 100);
+            r.place(&ctx, &layer, &foot, &mut placed, BlendMode::Normal, 1.0);
+            let mut coverage = crate::Image::new(200, 100);
+            r.composite_iso(&ctx, &layer, placed, &mut coverage, 1.0);
+            let mut top = backdrop.clone();
+            top.data.iter_mut().zip(&coverage.data).for_each(|(p, m)| *p = p.map(|v| v * m[3]));
+            let mut expected = backdrop.clone();
+            layer.blend_mode = BlendMode::Screen;
+            expected.blend_from(&top, layer.blend_mode, 1.0, layer.id.0 as u32);
+            let mut actual = backdrop.clone();
+            crate::layers::WINDOW_MATRICES.set(0);
+            r.draw_layer(&ctx, &layer, &mut actual, false);
+            assert_eq!(crate::layers::WINDOW_MATRICES.get(), 2, "one placement each even after declining a translated solid");
+            assert_ne!(expected, backdrop);
+            assert!(
+                actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
+                "{kind:?} at {x}"
+            );
         }
     }
 }
