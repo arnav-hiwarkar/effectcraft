@@ -1,0 +1,75 @@
+    Updating git repository `https://github.com/storytold/egui.git`
+    Updating git repository `https://github.com/storytold/winit.git`
+    Updating crates.io index
+    Updating git repository `https://github.com/storytold/harfbuzz.git`
+    Updating git repository `https://github.com/storytold/craft-ai-integrations`
+    Updating git repository `https://github.com/storytold/vectorcraft.git`
+    Updating git repository `https://github.com/storytold/acadrust.git`
+    Updating git repository `https://github.com/storytold/indd-utils`
+    Updating git repository `https://github.com/storytold/winprint.rs`
+    Updating git repository `https://github.com/storytold/craft-libs`
+ Downloading crates ...
+  Downloaded proc-macro2 v1.0.107
+  Downloaded serde_spanned v1.1.2
+  Downloaded equivalent v1.0.2
+  Downloaded errno v0.3.14
+  Downloaded once_cell v1.21.4
+  Downloaded serde_core v1.0.229
+  Downloaded indexmap v2.14.2
+  Downloaded fastrand v2.5.0
+  Downloaded toml_datetime v1.1.2+spec-1.1.0
+  Downloaded bitflags v2.13.2
+  Downloaded tempfile v3.27.0
+  Downloaded libc v0.2.190
+  Downloaded cfg-if v1.0.5
+  Downloaded toml_writer v1.1.3+spec-1.1.0
+  Downloaded winnow v1.0.4
+  Downloaded thiserror-impl v2.0.21
+  Downloaded getrandom v0.4.3
+  Downloaded syn v3.0.6
+  Downloaded quote v1.0.47
+  Downloaded rustix v1.1.6
+  Downloaded linux-raw-sys v0.12.1
+  Downloaded unicode-ident v1.0.26
+  Downloaded toml_parser v1.1.5+spec-1.1.0
+  Downloaded thiserror v2.0.21
+  Downloaded hashbrown v0.17.1
+  Downloaded toml v1.1.8+spec-1.1.0
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.26
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.229
+   Compiling libc v0.2.190
+   Compiling rustix v1.1.6
+   Compiling getrandom v0.4.3
+   Compiling winnow v1.0.4
+   Compiling linux-raw-sys v0.12.1
+   Compiling thiserror v2.0.21
+   Compiling syn v3.0.6
+   Compiling bitflags v2.13.2
+   Compiling cfg-if v1.0.5
+   Compiling toml_parser v1.1.5+spec-1.1.0
+   Compiling serde_spanned v1.1.2
+   Compiling toml_datetime v1.1.2+spec-1.1.0
+   Compiling fastrand v2.5.0
+   Compiling once_cell v1.21.4
+   Compiling toml v1.1.8+spec-1.1.0
+   Compiling thiserror-impl v2.0.21
+   Compiling tempfile v3.27.0
+   Compiling craft-testkit v0.1.0 (/tmp/lib/crates/testkit)
+   Compiling craft-media v0.1.0 (/tmp/lib/crates/media)
+   Compiling craft-video v0.1.0 (/tmp/lib/crates/video)
+   Compiling craft-media-testkit v0.1.0 (/tmp/lib/crates/media-testkit)
+    Finished `test` profile [unoptimized] target(s) in 56.18s
+     Running unittests src/lib.rs (target/debug/build/craft-video/111ebcefa5f61135/out/craft_video-111ebcefa5f61135)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.00s
+
+     Running tests/it/main.rs (target/debug/build/craft-video/f6b435cd7cfb3ac4/out/it-f6b435cd7cfb3ac4)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
