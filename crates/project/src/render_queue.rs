@@ -1347,6 +1347,9 @@ pub enum H264Preset {
     #[default]
     Balanced,
     Quality,
+    /// Accept a configured external encoder, or choose software effort once
+    /// from the scene, nominal rate and available slice workers.
+    Auto,
 }
 
 impl Default for OutputModule {
