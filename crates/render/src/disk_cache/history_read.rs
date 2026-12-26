@@ -33,6 +33,12 @@ pub struct Sources {
 }
 
 impl Sources {
+    /// Match the dependency list of a freshly encoded group, even if
+    /// another export has since replaced its entry under the same key.
+    pub fn matches_files(&self, expected: &EntryFiles) -> bool {
+        &self.files == expected
+    }
+
     /// Budget the entries and paths retained by a buffered replay. The caller
     /// separately bounds the number of snapshots and their fixed overhead.
     pub fn list_bytes(&self) -> usize {

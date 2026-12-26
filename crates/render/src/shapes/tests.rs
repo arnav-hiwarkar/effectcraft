@@ -949,3 +949,22 @@ fn rect_per_corner_roundness_rounds_the_named_corners() {
     let uni = render(false, [0.0; 4], 25.0);
     assert!((coverage(&per) - coverage(&uni)).abs() < 5.0, "{} vs {}", coverage(&per), coverage(&uni));
 }
+
+#[test]
+fn a_shapes_buffer_is_measured_as_it_is_painted() {
+    let measure = |items: fn(&mut Ids) -> Vec<PropGroup>, s: f64| {
+        let (p, cid) = shape_comp(items);
+        let comp = p.comp(cid).unwrap();
+        let layer = &comp.layers[0];
+        let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+        let contents = layer.props.sub("contents").unwrap();
+        let buf = super::render(&ctx, layer, contents, s);
+        assert_eq!(super::render_size(&ctx, layer, contents, s), (buf.img.width, buf.img.height, buf.offset));
+    };
+    for s in [0.5, 1.0, 1.3] {
+        measure(|_| vec![], s);
+        measure(|ids| vec![build::shape_rect(ids, [60.5, 30.25], [3.3, -7.7], 4.0), build::shape_fill(ids, RED)], s);
+        measure(|ids| vec![build::shape_rect(ids, [90_000.0, 10.0], [0.0, 0.0], 0.0), build::shape_fill(ids, RED)], s);
+        measure(|ids| vec![build::shape_rect(ids, [60.0, 30.0], [0.0, 0.0], 0.0), build::shape_stroke(ids, GREEN, 7.5)], s);
+    }
+}

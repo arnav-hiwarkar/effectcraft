@@ -176,3 +176,17 @@ fn failed_tail_restart_exposes_no_partial_group() {
     assert!(job.take_packets().is_err());
     assert!(job.finish().is_err());
 }
+
+#[test]
+fn a_delayed_prefix_packet_still_spends_the_rebuild_budget() {
+    let mut job = replay(request(6), Some(3));
+    let (y, u, v) = ([19; 4096], [92; 1024], [152; 1024]);
+    for _ in 0..4 {
+        job.submit(&y, &u, &v).unwrap();
+        let _ = job.take_packets().unwrap();
+    }
+    // Local delays the one-picture prefix until it sees the mismatch.
+    job.prefix_bytes = 0;
+    assert!(job.submit(&y, &[93; 1024], &v).is_err());
+    assert!(job.take_packets().is_err());
+}

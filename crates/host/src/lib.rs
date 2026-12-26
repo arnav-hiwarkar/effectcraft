@@ -12,7 +12,7 @@ use effectcraft_engine::project::render_queue::OutputFormat;
 use effectcraft_engine::render_queue::{PlannedOutput, Publication};
 use effectcraft_engine::{ExportJob, ExportResult, Exporter, Importer, Session};
 #[cfg(target_os = "linux")]
-pub use effectcraft_export::peak;
+pub use effectcraft_export::{credits, peak};
 use effectcraft_project::Footage;
 pub use effectcraft_script as script;
 

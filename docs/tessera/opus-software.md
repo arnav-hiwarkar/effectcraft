@@ -53,7 +53,11 @@ required for [AV1 random access in MP4](https://aomediacodec.github.io/av1-isobm
 The normal stream and mux checks apply to every emitted packet.
 
 The host keeps at most 24 MiB of source samples and 8 MiB of encoded
-payload per job. These bounds exclude packet metadata, live transport
+payload in the seed. With process or stage accounting enabled the host
+reserves room before opening the trial, including up to another 8 MiB
+for a replay batch. The caller drains after each submission. The rebuilt
+prefix limit includes packets delayed until the final flush. The seed
+bounds exclude packet metadata, live transport
 buffers and mux output. Adjacent identical inputs share storage. Two
 distinct UHD pictures fit, three do not. Each complete candidate group
 must match all three planes of every frame before the host retimes and

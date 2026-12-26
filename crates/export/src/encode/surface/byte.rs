@@ -1,7 +1,8 @@
 //! Finished, opaque RGB bytes from the 8-bpc compositor. The input has already
 //! been flattened over the background. No deep picture may use this path.
 use effectcraft_raster::whole;
-use effectcraft_raster::yuv::{BLOCK, Codes420, luma_chroma};
+use effectcraft_raster::yuv::Codes420;
+use effectcraft_raster::yuv::surface::rgba8_pair;
 use effectcraft_render::color::PxRect;
 use rayon::prelude::*;
 
@@ -43,7 +44,7 @@ impl ByteSurface {
         Some(dst)
     }
 
-    fn pair(self, rows: (&[[u8; 4]], &[[u8; 4]]), y: &mut [u8], uv: &mut [u8], x: usize) {
+    fn pair(self, rows: (&[[u8; 4]], &[[u8; 4]]), y: &mut [u8], uv: &mut [u8], x: usize) -> Option<()> {
         match self {
             Self::Nv12 => write_pair(rows, y, uv, x, |v| [whole(v + 0.5) as u8]),
             // Scale before rounding. Widening a rounded YUV8 code loses information.
@@ -61,24 +62,27 @@ impl ByteSurface {
         let (y, uv) = dst.split_at_mut(len / 3 * 2);
         // Convert one background cell. Repeat its high-aligned words as
         // bytes so P010 and NV12 use the same copy operation at any pitch.
-        let blank = [rows.background(); 2];
+        let fill = rows.background();
+        let blank = [fill; 2];
         let cell_stride = self.stride(2)?;
         let mut template = [0; 12];
         let (bg_y, bg_uv) = template[..3 * cell_stride].split_at_mut(2 * cell_stride);
-        self.pair((&blank, &blank), bg_y, bg_uv, 0);
+        self.pair((&blank, &blank), bg_y, bg_uv, 0)?;
         let bg_y = bg_y.repeat(w as usize / 2);
         let bg_uv = bg_uv.repeat(w as usize / 2);
         let pairs = y.par_chunks_exact_mut(2 * stride).zip(uv.par_chunks_exact_mut(stride));
-        pairs.enumerate().for_each_init(Vec::new, |scratch, (i, (y, uv))| {
+        pairs.enumerate().try_for_each_init(Vec::new, |scratch, (i, (y, uv))| {
             let cols = rows.draw_pair(i, scratch);
+            let cols = crate::encode::rows::trim_pair(scratch, cols, fill);
             if cols.len() != w as usize {
                 y.copy_from_slice(&bg_y);
                 uv.copy_from_slice(&bg_uv);
             }
             if !cols.is_empty() {
-                self.pair(scratch.split_at(cols.len()), y, uv, cols.start);
+                self.pair(scratch.split_at_checked(cols.len())?, y, uv, cols.start)?;
             }
-        });
+            Some(())
+        })?;
         Some(dst)
     }
 
@@ -107,49 +111,53 @@ impl ByteSurface {
             return None;
         }
         let (y, uv) = dst.split_at_mut(dst.len() / 3 * 2);
-        let y = y[top * stride..end * stride].par_chunks_exact_mut(2 * stride);
-        let uv = uv[top / 2 * stride..end / 2 * stride].par_chunks_exact_mut(stride);
-        y.zip(uv).zip(rgba.par_chunks_exact(pair)).for_each(|((y, uv), src)| {
+        let y = &mut y[top * stride..end * stride];
+        let uv = &mut uv[top / 2 * stride..end / 2 * stride];
+        // Only whole rows can copy both pitches. A leading repeat suggests
+        // batching, but each reuse below still requires both rows to match.
+        let (first, rest) = rgba.split_at(pair);
+        if width == w as usize && rest.starts_with(first) {
+            let band = ((end - top) / 2 / rayon::current_num_threads()).min(16);
+            if band > 1 {
+                let bands = y.par_chunks_mut(2 * stride * band).zip(uv.par_chunks_mut(stride * band));
+                bands.zip(rgba.par_chunks(pair * band)).try_for_each(|((y, uv), src)| self.write_band(src, width, y, uv, stride))?;
+                return Some(());
+            }
+        }
+        let pairs = y.par_chunks_exact_mut(2 * stride).zip(uv.par_chunks_exact_mut(stride));
+        pairs.zip(rgba.par_chunks_exact(pair)).try_for_each(|((y, uv), src)| {
             let rows = src.as_chunks::<4>().0.split_at(width);
-            self.pair(rows, y, uv, x);
-        });
+            self.pair(rows, y, uv, x)
+        })
+    }
+
+    fn write_band(self, rgba: &[u8], width: usize, y: &mut [u8], uv: &mut [u8], stride: usize) -> Option<()> {
+        let mut previous: Option<(&[u8], &[u8], &[u8])> = None;
+        let pairs = y.chunks_exact_mut(2 * stride).zip(uv.chunks_exact_mut(stride));
+        for ((y, uv), src) in pairs.zip(rgba.chunks_exact(8 * width)) {
+            if let Some((pixels, luma, chroma)) = previous
+                && pixels == src
+            {
+                y.copy_from_slice(luma);
+                uv.copy_from_slice(chroma);
+                continue;
+            }
+            self.pair(src.as_chunks::<4>().0.split_at(width), y, uv, 0)?;
+            previous = Some((src, y, uv));
+        }
         Some(())
     }
 }
 
 #[inline]
-fn write_pair<const N: usize>(rows: (&[[u8; 4]], &[[u8; 4]]), y: &mut [u8], uv: &mut [u8], x: usize, code: impl Fn(f32) -> [u8; N]) {
+fn write_pair<const N: usize>(rows: (&[[u8; 4]], &[[u8; 4]]), y: &mut [u8], uv: &mut [u8], x: usize, code: impl Fn(f32) -> [u8; N]) -> Option<()> {
     let (a, b) = rows;
-    let end = x + a.len();
-    let (yt, yb) = y.split_at_mut(uv.len());
-    let yt = &mut yt.as_chunks_mut::<N>().0[x..end];
-    let yb = &mut yb.as_chunks_mut::<N>().0[x..end];
-    let uv = &mut uv.as_chunks_mut::<N>().0[x..end];
-    let full = a.len() / BLOCK * BLOCK;
-    blocks::<BLOCK, N>(&a[..full], &b[..full], &mut yt[..full], &mut yb[..full], &mut uv[..full], &code);
-    blocks::<2, N>(&a[full..], &b[full..], &mut yt[full..], &mut yb[full..], &mut uv[full..], &code);
-}
-
-#[inline]
-fn blocks<const B: usize, const N: usize>(
-    top: &[[u8; 4]],
-    bottom: &[[u8; 4]],
-    yt: &mut [[u8; N]],
-    yb: &mut [[u8; N]],
-    uv: &mut [[u8; N]],
-    code: &impl Fn(f32) -> [u8; N],
-) {
-    let rgb = top.as_chunks::<B>().0.iter().zip(bottom.as_chunks::<B>().0);
-    let luma = yt.as_chunks_mut::<B>().0.iter_mut().zip(yb.as_chunks_mut::<B>().0);
-    for (((a, b), (ya, yb)), pairs) in rgb.zip(luma).zip(uv.as_chunks_mut::<B>().0) {
-        let y = |l| code(16.0 + 219.0 * l);
-        let a = luma_chroma(a, ya, y);
-        let b = luma_chroma(b, yb, y);
-        for (i, pair) in pairs.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            let j = 2 * i;
-            *pair = [0, 1].map(|c| code(128.0 + 224.0 * (a[c][j] + a[c][j + 1] + b[c][j] + b[c][j + 1]) / 4.0));
-        }
-    }
+    let end = x.checked_add(a.len())?;
+    let (yt, yb) = y.split_at_mut_checked(uv.len())?;
+    let yt = yt.as_chunks_mut::<N>().0.get_mut(x..end)?;
+    let yb = yb.as_chunks_mut::<N>().0.get_mut(x..end)?;
+    let uv = uv.as_chunks_mut::<N>().0.get_mut(x..end)?;
+    rgba8_pair([a, b], [yt, yb], uv, code).ok()
 }
 
 #[cfg(test)]
@@ -189,6 +197,31 @@ mod tests {
             let Pixels::ByteSurface(_, old) = held else { panic!("missing held surface") };
             assert_eq!(old, reference(layout, &rgba, w, h));
             assert_ne!(bytes, old);
+        }
+    }
+
+    #[test]
+    fn repeated_byte_rows_preserve_exceptions_and_patch_margins() {
+        // A single worker gives several full bands followed by a short band.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let (w, h) = (98usize, 70usize);
+        let pair: Vec<u8> = (0..2 * w).flat_map(|i| [(i % 16) as u8, (i / w * 211) as u8, (i % 8 * 31) as u8, 255]).collect();
+        let mut rgba = pair.repeat(h / 2);
+        // Break the last pixel of a repeated horizontal block, the final
+        // scalar cell, a band boundary and the short last band.
+        for (x, y) in [(47, 5), (97, 31), (0, 32), (17, 69)] {
+            rgba[(y * w + x) * 4] = 255;
+        }
+        let rect = PxRect { x0: 2, y0: 0, x1: w as u32 - 2, y1: h as u32 };
+        let patch = [166, 168, 0, 255].repeat((w - 4) * h);
+        let (w, h) = (w as u32, h as u32);
+        let mut full = rgba.clone();
+        crate::pipeline::patch(&mut full, &patch, rect, w, 4);
+        for layout in [ByteSurface::Nv12, ByteSurface::P010Le] {
+            let old = pool.install(|| layout.pack(&rgba, w, h)).unwrap();
+            assert_eq!(old, reference(layout, &rgba, w, h));
+            let changed = pool.install(|| layout.patch(&old, &patch, rect, w)).unwrap();
+            assert_eq!(changed, reference(layout, &full, w, h));
         }
     }
 
