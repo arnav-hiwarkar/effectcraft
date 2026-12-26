@@ -1,5 +1,5 @@
 //! One software H.264 decision before the first encoder or packet lookup.
-//! Heuristics only. Neither pixel rate nor nominal VBR measures quality or time.
+//! Continuous jobs use heuristics. Certified independent loops report actual trials.
 
 use effectcraft_project::{BitDepth, Comp};
 use effectcraft_time::FrameRate;
@@ -9,25 +9,13 @@ use crate::{Cx, Job};
 
 pub(crate) struct Decision {
     pub preset: H264Preset,
-    scene: &'static str,
-    reason: &'static str,
-    workers: usize,
-    pixels_per_worker: f64,
-    bits_per_pixel: f64,
+    pub detail: String,
 }
 
 impl Decision {
     pub fn summary(&self) -> String {
         let reorder = if self.preset == H264Preset::Speed { ", no B-frames" } else { "" };
-        format!(
-            ", Auto chose {:?}{reorder} ({}, {}, slice worker limit {}, {:.1} MP/s per worker, target {:.3} bits/pixel, heuristic)",
-            self.preset,
-            self.scene,
-            self.reason,
-            self.workers,
-            self.pixels_per_worker / 1e6,
-            self.bits_per_pixel
-        )
+        format!(", Auto chose {:?}{reorder} ({})", self.preset, self.detail)
     }
 }
 
@@ -65,7 +53,8 @@ pub(crate) fn admit(cx: &Cx<'_>, comp: &Comp, size: (u32, u32), rate: FrameRate,
     cx.h264_auto.get_or_init(|| {
         let workers = slices(size.1).min(threads.unwrap_or(usize::MAX)).max(1);
         let pixels = f64::from(size.0) * f64::from(size.1) * rate.as_f64();
-        choose(scene(cx.job, comp, size), pixels, workers, cx.output.bitrate_kbps.max(100), total)
+        let class = if cx.even_groups { Err("no verified repeating group") } else { scene(cx.job, comp, size) };
+        choose(class, pixels, workers, cx.output.bitrate_kbps.max(100), total)
     });
 }
 
@@ -90,7 +79,11 @@ fn choose(motion: Result<bool, &'static str>, pixels: f64, workers: usize, kbps:
     } else {
         (H264Preset::Speed, "high per-worker demand and bitrate headroom")
     };
-    Decision { preset, scene, reason, workers, pixels_per_worker, bits_per_pixel }
+    let detail = format!(
+        "{scene}, {reason}, slice worker limit {workers}, {:.1} MP/s per worker, target {bits_per_pixel:.3} bits/pixel, heuristic",
+        pixels_per_worker / 1e6
+    );
+    Decision { preset, detail }
 }
 
 #[cfg(test)]

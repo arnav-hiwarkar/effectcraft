@@ -5,6 +5,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod aac_worker;
 mod even;
+#[cfg(not(target_arch = "wasm32"))]
+mod matched;
 mod period_packets;
 pub(crate) mod priors;
 mod rows;
@@ -1193,9 +1195,8 @@ struct MovieAudio {
 }
 
 impl MovieTracks {
-    fn add(self, job: &Cx, comp: &Comp, encoder: &dyn VideoEncoder, mux: &mut Writer) -> Result<(usize, MovieAudio)> {
+    fn add(self, job: &Cx, comp: &Comp, mut entry: SampleEntry, delay: Option<i64>, mux: &mut Writer) -> Result<(usize, MovieAudio)> {
         let Self { brand, w, h, total, rate, movie_ts, audio } = self;
-        let mut entry = encoder.sample_entry();
         if brand == Brand::Mov && job.settings.field_render != FieldRender::Off {
             let (fw, fh) = job.settings.output_size(comp);
             let (top, left, bottom, right) = job.output.crop.edges(fw, fh, job.settings.effective_scale(comp));
@@ -1210,7 +1211,7 @@ impl MovieTracks {
             }
         }
         let mut vcfg = TrackConfig::new(entry, rate.num as u32);
-        if let Some(start) = encoder.media_start() {
+        if let Some(start) = delay {
             // An explicit edit: the convenience `media_start` edit would subtract the B-frame delay
             // from the media duration and drop the last frame.
             let frames_ts = u128::from(total) * rate.den as u128;
@@ -1655,6 +1656,13 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     for try_external in [true, false] {
         check_movie_stop(job)?;
         let setup = prepare_movie(job, comp, w, h, st.total, try_external)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if companions.is_none()
+            && let Some(winner) = matched::select(job, comp, &setup).await
+        {
+            return winner.write(job, comp, st, setup);
+        }
+        check_movie_stop(job)?;
         let receipt = setup.external.as_ref().map(crate::hardware::Hardware::receipt);
         let result = movie_attempt(job, comp, st, &mut companions, setup).await;
         let result = match result {
@@ -1791,7 +1799,8 @@ async fn movie_attempt<'a>(
     let mux = Mp4Writer::new(&mut file, opts).map_err(mux_err);
     job.add_time(Stage::Write, t);
     let mut mux: Writer = mux?;
-    let (vt, mut audio) = tracks.add(job, comp, gops.first().as_ref(), &mut mux)?;
+    let first_encoder = gops.first();
+    let (vt, mut audio) = tracks.add(job, comp, first_encoder.sample_entry(), first_encoder.media_start(), &mut mux)?;
 
     if let Some(outputs) = companions.as_deref_mut()
         && let Some(private) = gops.first().webm_private()
