@@ -1,4 +1,5 @@
 pub(crate) mod content;
+mod style_crop;
 
 use rayon::iter::IntoParallelIterator;
 use std::cell::RefCell;
@@ -884,8 +885,7 @@ impl<'a> Renderer<'a> {
             *previous = blur.map(|key| (key, st.body.clone(), st.key));
             self.draw_plain(ctx, layer, (&st.body, st.key), canvas, opacity, blank)
         } else {
-            self.composite_styled(ctx, layer, &st, canvas.image(), opacity);
-            Region::Full
+            self.composite_styled(ctx, layer, &st, canvas.image(), opacity, true)
         };
         if let (Some(prof), Some(mut timing)) = (self.profile, timing) {
             timing.process_ms = (t1 - t0).as_secs_f64() * 1e3;
@@ -905,12 +905,33 @@ impl<'a> Renderer<'a> {
     /// averaged, so the passes and the body cover the layers below together, as they do at each
     /// sub-sample. A Dissolve body is the exception: its sub-samples are averaged first and
     /// dissolved once, as a plain Dissolve layer is, so its grain does not turn into a ramp.
-    fn composite_styled(&self, ctx: &EvalCtx, layer: &Layer, st: &StyledLayer, canvas: &mut Image, opacity: f32) {
+    pub(crate) fn composite_styled(&self, ctx: &EvalCtx, layer: &Layer, st: &StyledLayer, canvas: &mut Image, opacity: f32, allow_crop: bool) -> Region {
         let bl = styles::blending(ctx, layer);
         let pl = self.styled_placement(ctx, layer, st);
         let (w, h) = (canvas.width, canvas.height);
-        let rect = styled_rect(layer, st, &pl, bl.knockout > 0, w, h);
-        let rect = self.clip.map_or(rect, |c| rect.intersect(c));
+        let bounds = styled_rect(layer, st, &pl, bl.knockout > 0, w, h);
+        let rect = self.clip.map_or(bounds, |c| bounds.intersect(c));
+        let matte = self.track_matte(ctx, layer);
+        let isolate = matte.is_some() || layer.preserve_transparency;
+        // The final non-isolated mix writes only this rectangle. Content,
+        // style properties and placement have already been evaluated. An
+        // isolated stack still owes the caller its matte evaluation.
+        if allow_crop && !isolate && (rect.x0 >= rect.x1 || rect.y0 >= rect.y1) {
+            return Region::Empty;
+        }
+        if allow_crop
+            && rect == bounds
+            && (!isolate || self.clip.is_none())
+            && style_crop::eligible(st, &pl, layer.blend_mode, rect, canvas)
+            && (!layer.preserve_transparency || canvas.data.par_iter().all(|p| p[3].is_finite()))
+        {
+            let tmp = style_crop::average(canvas, rect, st, &pl, layer.blend_mode, isolate, bl.knockout > 0);
+            if isolate {
+                return self.blend_matted_crop(ctx, layer, matte, (tmp, rect.x0, rect.y0), canvas, opacity);
+            }
+            mix_styled(canvas, &tmp, rect, (rect.x0, rect.y0), bl.channels, opacity);
+            return Region::Rect(rect);
+        }
         // Scratch for the knockout shape and the body/ring shares, reused across sub-samples
         // and only cleared inside `rect` (the only pixels they are drawn on).
         let beside = st.passes.iter().any(|(_, b)| b.coverage == styles::PassCoverage::BodyGap);
@@ -918,13 +939,12 @@ impl<'a> Renderer<'a> {
             if bl.knockout > 0 || beside { Image::new(w, h) } else { Image::new(0, 0) },
             if beside { Image::new(w, h) } else { Image::new(0, 0) },
         ));
-        let matte = layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some());
-        if matte || layer.preserve_transparency {
+        if isolate {
             let iso = average_samples(&Image::new(w, h), pl.samples, rect, |i, img| {
                 warp_stack(img, st, &pl, i, BlendMode::Normal, rect, &mut scratch.borrow_mut());
             });
             self.composite_iso(ctx, layer, iso, canvas, opacity);
-            return;
+            return Region::Full;
         }
         let knock = |i: usize, img: &mut Image| {
             if bl.knockout > 0 {
@@ -946,18 +966,8 @@ impl<'a> Renderer<'a> {
             })
         };
         // Outside `rect` the stack changed nothing, so the mix is the identity there.
-        let ch = bl.channels;
-        let (cw, x0, x1) = (w as usize, rect.x0 as usize, rect.x1 as usize);
-        canvas.data.par_chunks_mut(cw.max(1)).zip(tmp.data.par_chunks(cw.max(1))).skip(rect.y0 as usize).take((rect.y1 - rect.y0) as usize).for_each(
-            |(row, tmp_row)| {
-                for (c, t) in row[x0..x1].iter_mut().zip(&tmp_row[x0..x1]) {
-                    for i in 0..4 {
-                        let v = if i < 3 && !ch[i] { c[i] } else { t[i] };
-                        c[i] += (v - c[i]) * opacity;
-                    }
-                }
-            },
-        );
+        mix_styled(canvas, &tmp, rect, (0, 0), bl.channels, opacity);
+        Region::Full
     }
 
     /// How to place a plain layer on a canvas of `size` once more layers are ready, when that is all
@@ -1038,7 +1048,15 @@ impl<'a> Renderer<'a> {
     }
 
     /// [`Self::composite_iso`] on the crop; with Preserve Transparency the canvas alpha is finite.
-    fn blend_matted_crop(&self, ctx: &EvalCtx, layer: &Layer, matte: Option<(&Layer, MatteKind)>, crop: (Image, u32, u32), canvas: &mut Image, opacity: f32) {
+    fn blend_matted_crop(
+        &self,
+        ctx: &EvalCtx,
+        layer: &Layer,
+        matte: Option<(&Layer, MatteKind)>,
+        crop: (Image, u32, u32),
+        canvas: &mut Image,
+        opacity: f32,
+    ) -> Region {
         let (mut iso, x, y) = match matte {
             Some(matte) => self.matte_crop(ctx, matte, crop, (canvas.width, canvas.height)),
             None => crop,
@@ -1055,6 +1073,8 @@ impl<'a> Renderer<'a> {
             });
         }
         canvas.blend_from_at(&iso, x, y, layer.blend_mode, opacity, layer.id.0 as u32);
+        // A nonfinite matte can expand the isolation back to canvas size.
+        Region::Rect(color::PxRect { x0: x, y0: y, x1: x + iso.width, y1: y + iso.height })
     }
 
     /// Apply the track matte / preserve transparency to an isolated layer render, then blend.
@@ -1625,6 +1645,21 @@ pub struct StyledPlacement {
     pub passes: Vec<Placement>,
     pub body: Placement,
     pub samples: usize,
+}
+
+/// Fade the composited stack once, after averaging all shutter samples.
+fn mix_styled(canvas: &mut Image, tmp: &Image, rect: color::PxRect, origin: (u32, u32), channels: [bool; 3], opacity: f32) {
+    let (x0, x1) = (rect.x0 as usize, rect.x1 as usize);
+    let rows = canvas.data.par_chunks_mut(canvas.width.max(1) as usize).skip(rect.y0 as usize).take((rect.y1 - rect.y0) as usize);
+    let src = tmp.data.par_chunks(tmp.width.max(1) as usize).skip((rect.y0 - origin.1) as usize);
+    rows.zip(src).for_each(|(row, tmp_row)| {
+        for (c, t) in row[x0..x1].iter_mut().zip(&tmp_row[(rect.x0 - origin.0) as usize..]) {
+            for i in 0..4 {
+                let v = if i < 3 && !channels[i] { c[i] } else { t[i] };
+                c[i] += (v - c[i]) * opacity;
+            }
+        }
+    });
 }
 
 fn warp_sample(target: &mut Image, buf: &Buf, at: &Placement, sample: usize, mode: BlendMode) {
