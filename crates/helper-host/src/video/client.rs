@@ -382,8 +382,11 @@ impl<'a> VideoHelper<'a> {
         stop: Option<&'a AtomicBool>,
         adapter: Option<isolation::Adapter>,
     ) -> Result<Self, VideoError> {
-        let block_id = adapter.as_ref().map_or(BLOCK_ID, isolation::Adapter::launch_id);
-        if blocklist::is_blocked(block_id) {
+        let blocked = match &adapter {
+            Some(adapter) => blocklist::video_blocked(adapter.launch_id()),
+            None => blocklist::is_blocked(BLOCK_ID),
+        };
+        if blocked {
             return Err(VideoError::Helper("the video helper was turned off after it stopped 3 times; retry it in Settings".into()));
         }
         let failed = |what: &str, e: std::io::Error| VideoError::Request(format!("can't {what} the frame exchange file: {e}"));
@@ -1077,8 +1080,14 @@ impl<'a> VideoHelper<'a> {
                 log::warn!("video helper: could not wait for the killed child: {e}");
             }
         }
-        let id = self.active_device.as_deref().or_else(|| self.adapter.as_ref().map(isolation::Adapter::launch_id)).unwrap_or(BLOCK_ID);
-        if count && blocklist::note_crash(id) {
+        if !count {
+            return;
+        }
+        let blocked = match &self.adapter {
+            Some(adapter) => blocklist::note_video_crash(self.active_device.as_deref().unwrap_or_else(|| adapter.launch_id())),
+            None => blocklist::note_crash(BLOCK_ID),
+        };
+        if blocked {
             log::warn!("video helper: stopped {} times, turned off", blocklist::CRASH_LIMIT);
         }
     }
