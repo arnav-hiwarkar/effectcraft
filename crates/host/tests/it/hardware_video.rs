@@ -599,13 +599,17 @@ fn streamed_fallback_keeps_the_previous_movie_on_stop_or_purge() {
         // same boundary as a large movie without requiring a large free disk.
         let cold = export_with_cache(&exporter, &om, &path, None, &mut |_| true, (&project, comp), Some(&cache)).unwrap();
         cache.flush();
-        assert_eq!(cold.timing.unwrap().reused_frames, 0);
+        let initial = cold.timing.unwrap();
+        assert_eq!(initial.reused_frames, 0);
+        assert_eq!(initial.movie.as_ref().unwrap().choice, EncoderChoice::OpenDeclined);
+        assert!(!initial.encoder.contains("streamed complete video from disk"));
         let movie = std::fs::read(&path).unwrap();
         let low = |with: &dyn Exporter, progress: &mut dyn FnMut(u64) -> bool| {
             export_with_budget(with, &om, &path, None, progress, (&project, comp), (Some(&cache), Some(1)))
         };
         let warm = low(&exporter, &mut |_| true).unwrap().timing.unwrap();
         assert_eq!(warm.reused_frames, FRAMES);
+        assert_eq!(warm.movie.as_ref().unwrap().choice, EncoderChoice::CachedVideo);
         assert!(warm.encoder.contains("streamed complete video from disk") && warm.encoder.contains("all encoder sessions are in use"), "{}", warm.encoder);
         assert!(std::fs::read(&path).unwrap() == movie);
         let direct = low(&FileExporter::default(), &mut |_| true).unwrap().timing.unwrap();
