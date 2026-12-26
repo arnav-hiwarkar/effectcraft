@@ -3,7 +3,8 @@ struct ShutterInput {
     levels: f32,
     inv_levels: f32,
     weight: f32,
-    clear_backdrop: u32,
+    // Bit 0 clears the backdrop. Bit i>0 reuses sample i-1 at sample i.
+    flags: u32,
     count: u32,
     preserve: u32,
     matte_kind: u32,
@@ -18,23 +19,24 @@ fn shutter_pixel(pos: vec2<u32>) -> vec4<f32> {
     if (any(pos < shutter.bounds.xy) || any(pos >= shutter.bounds.zw)) {
         return vec4<f32>(0.0);
     }
-    if (shutter.count == 1u) {
-        let shift = shutter.shifts[0];
-        return shutter_sample(pos, shift);
-    }
+    var colour = shutter_sample(pos, shutter.shifts[0]);
+    if (shutter.count == 1u) { return colour; }
     // Include hidden RGB in every sample. Opacity, matte and coverage
     // belong to the accumulated picture, never to individual samples.
-    var sum = vec4<f32>(0.0);
-    for (var i = 0u; i < shutter.count; i++) {
-        let shift = shutter.shifts[i];
-        sum = sum + shutter_sample(pos, shift) * shutter.weight;
+    var sum = vec4<f32>(0.0) + colour * shutter.weight;
+    for (var i = 1u; i < shutter.count; i++) {
+        if ((shutter.flags & (1u << i)) == 0u) {
+            colour = shutter_sample(pos, shutter.shifts[i]);
+        }
+        // Repeat the addition, not a scaled weight, to retain rounding.
+        sum = sum + colour * shutter.weight;
     }
     return sum;
 }
 
 fn canvas_pixel(pos: vec2<u32>) -> vec4<f32> {
     var dst = vec4<f32>(0.0);
-    if (shutter.clear_backdrop == 0u) {
+    if ((shutter.flags & 1u) == 0u) {
         dst = textureLoad(frame, pos, 0);
     }
     var s = shutter_pixel(pos);

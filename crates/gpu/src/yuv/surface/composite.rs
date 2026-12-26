@@ -329,6 +329,7 @@ impl Draw {
         let inv = levels.map_or(0.0, |l| 1.0 / l).to_bits();
         let full = matches!(self.at.sampling, Sampling::Bilinear) && !self.bounded;
         let mut bounds = [size.0, size.1, 0, 0];
+        let mut flags = u32::from(clear);
         for (i, m) in self.at.matrices.iter().enumerate() {
             // Reject the entire sequence on a miss. Never renormalize
             // a subset of the shutter or switch sources between samples.
@@ -360,6 +361,17 @@ impl Draw {
             if left >= right || top >= bottom || right > size.0 || bottom > size.1 {
                 return None;
             }
+            // The foreground and sampler are fixed within this dispatch.
+            // Compare the device records, including filter axes or clip
+            // bounds. Reuse only consecutive poses, never reorder the sum.
+            if i > 0 {
+                let stride = if variant == Variant::Affine { 12 } else { 4 };
+                let base = 12 + stride * i;
+                if words[base - stride..base] == words[base..base + stride] {
+                    flags |= 1u32 << i;
+                    continue;
+                }
+            }
             bounds = [bounds[0].min(left), bounds[1].min(top), bounds[2].max(right), bounds[3].max(bottom)];
             // Count logical taps over each clipped rectangle, including
             // transparent exterior taps and the VP9 repeated edge.
@@ -372,7 +384,7 @@ impl Draw {
         }
         let opacity = if n == 1 && self.matte.is_none() && !self.preserve { self.opacity.min(1.0) } else { self.opacity };
         words[..4].copy_from_slice(&[opacity.to_bits(), q, inv, (1.0 / n as f32).to_bits()]);
-        words[4..8].copy_from_slice(&[u32::from(clear), n as u32, u32::from(self.preserve), matte]);
+        words[4..8].copy_from_slice(&[flags, n as u32, u32::from(self.preserve), matte]);
         words[8..12].copy_from_slice(&bounds);
         Some(Plan { variant, words, loads })
     }
@@ -535,6 +547,61 @@ mod tests {
             if admitted {
                 assert!(new < old, "no intermediate passes removed at {samples} {matte:?}");
             }
+        }
+    }
+
+    #[test]
+    fn held_shutter_poses_skip_reads_but_keep_rounded_additions_and_revisits() {
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let size = (17, 17);
+        let src = g.upload_image(&crate::tests::pattern(5, 16, 16)).unwrap();
+        let backdrop = g.upload_image(&crate::tests::pattern(8, size.0, size.1)).unwrap();
+        for reflected in [false, true] {
+            let mut a = Mat3::IDENTITY;
+            a.0[0][2] = 0.25;
+            let mut b = a;
+            b.0[0][2] = 0.75;
+            if reflected {
+                b.0[0][0] = -1.0;
+                b.0[0][2] += 16.0;
+            }
+            let mut draw = Draw {
+                at: Placement { matrices: vec![a, b], sampling: Sampling::Bilinear, seed: 0 },
+                src: src.clone(),
+                opacity: 0.77,
+                bounded: true,
+                matte: None,
+                preserve: false,
+            };
+            let reads = |draw: &Draw| draw.plan(size, None, false, false).unwrap().loads;
+            let two = reads(&draw);
+            draw.at.matrices = vec![a; 32];
+            draw.at.matrices[11..].fill(b);
+            assert_eq!(reads(&draw), two);
+            let pack = |draw: &Draw, fuse: bool| {
+                crate::yuv::start(&mut Enc::new(g), pipe, size, [0.2; 3], Conversion::Main10, |e| {
+                    if !fuse {
+                        return Some(MovieInput::from(draw.place(e, &backdrop, None)));
+                    }
+                    let plan = draw.plan(size, None, false, false)?;
+                    let pipeline = pipe.composite_pipe(&g.device, Output::Planar, plan.variant)?;
+                    Some(MovieInput { canvas: backdrop.clone(), composite: Some(pipeline.bind(e, draw, &plan)) })
+                })
+                .unwrap()
+                .finish()
+                .unwrap()
+            };
+            assert_eq!(pack(&draw, true), pack(&draw, false));
+            draw.at.matrices[31] = a;
+            let revisit = reads(&draw);
+            assert!(revisit > two);
+            // A one-ULP change in the last origin still costs another read.
+            draw.at.matrices[30] = a;
+            draw.at.matrices[31].0[0][2] = f64::from(0.25_f32.next_up());
+            assert!(reads(&draw) > revisit);
+            assert_eq!(pack(&draw, true), pack(&draw, false));
         }
     }
 
