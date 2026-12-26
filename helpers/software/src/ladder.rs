@@ -70,7 +70,7 @@ fn cut(previous: &[u8], next: &[u8]) -> bool {
     changed > next.len() / 2
 }
 
-fn read_picture(input: &mut File, frame: &mut I420) -> io::Result<()> {
+fn read_picture(input: &mut impl Read, frame: &mut I420) -> io::Result<()> {
     input.read_exact(&mut frame.y)?;
     input.read_exact(&mut frame.u)?;
     input.read_exact(&mut frame.v)
@@ -88,7 +88,7 @@ fn append(runs: &mut Vec<Run>, scene: Run) -> io::Result<()> {
     Ok(())
 }
 
-fn plan(input: &mut File, request: Request, cancel: &AtomicBool) -> io::Result<Vec<Run>> {
+fn plan(input: &mut impl Read, request: Request, cancel: &AtomicBool) -> io::Result<Vec<Run>> {
     let mut slots = ring::Slots::reusable(request, 32 << 20)?;
     let mut frame = slots.free.pop_front().ok_or_else(|| invalid("missing analysis frame"))?;
     let mut previous = slots.free.pop_front().unwrap_or_default().y;
@@ -193,4 +193,69 @@ pub fn encode(
     }
     output.flush()?;
     Ok(runs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schedule(frames: &[(u8, bool)]) -> Vec<Run> {
+        let request = Request {
+            provider: Provider::AomAv1Good6,
+            width: 64,
+            height: 64,
+            fps_num: 30000,
+            fps_den: 1001,
+            frames: frames.len() as u32,
+            target_kbps: 1000,
+            keyint: 2,
+            threads: 1,
+        };
+        // Original in-memory chart. A one-sample chroma mark can be
+        // invisible to a luma-only or subsampled classifier.
+        let mut bytes = Vec::new();
+        for &(y, mark) in frames {
+            bytes.extend([y; 4096]);
+            bytes.extend([128; 2048]);
+            if mark {
+                *bytes.last_mut().unwrap() = 192;
+            }
+        }
+        plan(&mut bytes.as_slice(), request, &AtomicBool::new(false)).unwrap()
+    }
+
+    #[test]
+    fn a_late_chroma_stroke_protects_the_whole_uncut_scene() {
+        let soft = (48, false);
+        let mark = (48, true);
+        let runs = schedule(&[soft, soft, soft, mark]);
+        assert_eq!(runs, [Run { start: 0, frames: 4, denominator: FULL }]);
+    }
+
+    #[test]
+    fn changes_wait_for_aligned_cuts_and_the_final_singleton_keeps_its_own_scale() {
+        let soft = (48, false);
+        let bright = (192, false);
+        let text = (192, true);
+        let runs = schedule(&[soft, soft, bright, text, soft]);
+        assert_eq!(runs.len(), 3);
+        assert!(runs[0].denominator > FULL && runs[2].denominator > FULL);
+        assert_eq!(runs[1], Run { start: 2, frames: 2, denominator: FULL });
+        assert_eq!((runs[2].start, runs[2].frames), (4, 1));
+        // A cut *inside* a group cannot trigger a restart. A second
+        // aligned cut to the same scale needs no extra encoder.
+        assert_eq!(schedule(&[soft, text, bright, bright]).len(), 1);
+        assert_eq!(schedule(&[soft, soft, bright, bright]).len(), 1);
+    }
+
+    #[test]
+    fn dense_texture_and_an_isolated_edge_use_different_guards() {
+        let smooth = [100; 64];
+        let mut ramp = smooth;
+        ramp[32..].fill(110);
+        let texture = [100, 104].repeat(32);
+        assert!(plane_limit(&smooth, 64) > plane_limit(&ramp, 64));
+        assert!(plane_limit(&ramp, 64) > plane_limit(&texture, 64));
+        assert_eq!(plane_limit(&texture, 64), FULL);
+    }
 }
