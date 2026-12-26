@@ -2225,6 +2225,47 @@ struct PacketVideoState {
     warm: WarmBlock,
 }
 
+impl PacketVideoState {
+    // A reset is imminent. Move only already emitted pictures, leaving the
+    // warm block separate from decoder progress and missing-picture fallback.
+    fn park_decoded(&mut self, limit: usize, wanted: impl Fn(i64) -> bool) {
+        let old_len = self.decoded.len();
+        for picture in self.decoded.drain(..).rev() {
+            let bytes = self.warm.bytes.saturating_add(picture.frame.byte_size());
+            if !picture.draft && wanted(picture.pts) && bytes <= limit {
+                self.warm.bytes = bytes;
+                self.warm.frames.push(picture);
+            }
+        }
+        self.cached_bytes = 0;
+        stats::evicted((old_len - self.warm.frames.len()) as u64);
+    }
+
+    // When two time remaps alternate backwards, the next pictures are in
+    // the outgoing preroll. Only keep exact unambiguous stamps from that GOP.
+    fn park_reverse(&mut self, track: &isobmff::Track, last: usize, limit: usize) {
+        let start = self.gop_start_idx;
+        if last <= start || track.entries.len() != 1 || !track.samples[start].is_sync {
+            return;
+        }
+        let tail = &track.samples[start..];
+        let len = tail.iter().take(MAX_CACHED_FRAMES + 1).skip(1).position(|s| s.is_sync).map_or(tail.len(), |i| i + 1);
+        if len > MAX_CACHED_FRAMES || self.next_decode_idx > start + len {
+            return;
+        }
+        let group = &tail[..len];
+        if group.iter().any(|s| s.description_index != 1 || s.pts != s.dts || s.duration == 0)
+            || group.windows(2).any(|pair| pair[0].pts >= pair[1].pts)
+            || self.decoded.windows(2).any(|pair| pair[0].pts >= pair[1].pts)
+        {
+            return;
+        }
+        let first = last.saturating_sub(WARM_FRAMES).max(start);
+        let prior = &track.samples[first..last];
+        self.park_decoded(limit, |stamp| prior.binary_search_by_key(&stamp, |sample| sample.pts).is_ok());
+    }
+}
+
 /// Run one ProRes packet's bands on the dedicated decode pool when it exists. That pool runs
 /// codec parallel work and never lets a worker wait for a picture, so band jobs cannot be
 /// starved by frame jobs holding the `VideoState` lock this decode holds (#4028). Without the
@@ -2387,9 +2428,9 @@ impl CraftMediaSource {
         push_decoded(state, frames, target_pts, want_draft, self.presentation, &self.file, video_idx)
     }
 
-    /// Just before a seek back to a recently visited, advancing GOP, decode ahead
-    /// on the outgoing cursor. The next requests there hit this block while the
-    /// other GOP streams normally. On the next switch their roles reverse.
+    /// When two nearby runs alternate across GOPs, keep a block from the
+    /// outgoing cursor. Forward reads can decode ahead. Reverse reads reuse
+    /// only preroll already present at the reset.
     fn warm_before_reset(&self, state: &mut PacketVideoState, video_idx: usize, sync: usize, target: usize, budget: usize) {
         let previous = state.warm.previous;
         state.warm.clear();
@@ -2409,7 +2450,8 @@ impl CraftMediaSource {
             return;
         }
         state.warm.previous = Some((state.gop_start_idx, last));
-        if !previous.is_some_and(|(gop, index)| gop == sync && target > index && target - index <= WARM_FRAMES + MAX_WORKERS) {
+        let Some((gop, index)) = previous else { return };
+        if gop != sync || target == index || target.abs_diff(index) > WARM_FRAMES + MAX_WORKERS {
             return;
         }
         let Some(frame) = cached_picture(&state.decoded, track.samples[last].pts, false) else { return };
@@ -2420,6 +2462,10 @@ impl CraftMediaSource {
         // Count from the next packet, since several submitted pictures can still
         // be in flight. Bound both the index scan and the extra reads.
         if !(1..=MAX_WORKERS + 1).contains(&state.next_decode_idx.saturating_sub(last)) {
+            return;
+        }
+        if target < index {
+            state.park_reverse(track, last, limit);
             return;
         }
         // Parallel requests can arrive out of order within a batch.
@@ -2449,16 +2495,7 @@ impl CraftMediaSource {
                 return;
             }
         }
-        let old_len = state.decoded.len();
-        for picture in state.decoded.drain(..).rev() {
-            let bytes = state.warm.bytes.saturating_add(picture.frame.byte_size());
-            if !picture.draft && (track.samples[first].pts..=pts).contains(&picture.pts) && bytes <= limit {
-                state.warm.bytes = bytes;
-                state.warm.frames.push(picture);
-            }
-        }
-        state.cached_bytes = 0;
-        stats::evicted((old_len - state.warm.frames.len()) as u64);
+        state.park_decoded(limit, |stamp| (track.samples[first].pts..=pts).contains(&stamp));
     }
 
     fn apv_frame(&self, track: &isobmff::Track, video_idx: usize, cache: &ApvFrameCache, time: Tick) -> Result<Arc<VideoFrame>> {
@@ -6081,6 +6118,42 @@ mod tests {
         for count in &source.reads {
             assert!(count.load(Ordering::Relaxed) < 16, "returning to the other GOP repeatedly read its keyframe");
         }
+    }
+
+    #[test]
+    fn descending_h264_offsets_reuse_exact_preroll_until_the_budget_is_withdrawn() {
+        use std::sync::atomic::Ordering;
+
+        let movie = generated_h264_movie(80, 40, 0);
+        let source = Arc::new(CountingKeyReads {
+            bytes: movie.bytes.clone(),
+            reads: movie.keyframes.iter().map(|_| Default::default()).collect(),
+            keyframes: movie.keyframes,
+        });
+        let media = open_isobmff_with_workers("reverse.mp4", source.clone(), 1).unwrap().unwrap();
+        let reference = [0, 1].map(|_| open_isobmff_with_workers("control.mp4", Arc::new(movie.bytes.clone()), 1).unwrap().unwrap());
+        let read = |index, budget| {
+            let req = FrameRequest::full(Tick::from_units(index, 25));
+            let actual = with_read_ahead(budget, || media.video_frame(req)).unwrap();
+            let expected = reference[usize::from(index >= 40)].video_frame(FrameRequest::full(Tick::from_units(index, 25))).unwrap();
+            assert_eq!(actual.pts, expected.pts);
+            let (PixelData::Yuv8 { planes, .. }, PixelData::Yuv8 { planes: original, .. }) = (&actual.data, &expected.data) else {
+                panic!("expected 8-bit planes");
+            };
+            assert!(planes == original, "reverse remap mismatch at {index}");
+        };
+        let counts = || source.reads.iter().map(|n| n.load(Ordering::Relaxed)).collect::<Vec<_>>();
+        for index in [30, 70, 29] {
+            read(index, 12 << 20);
+        }
+        let before = counts();
+        for index in (16..=28).rev() {
+            read(index + 41, 12 << 20);
+            read(index, 12 << 20);
+        }
+        assert_eq!(counts(), before, "alternating backwards restarted an already decoded GOP");
+        read(56, 0);
+        assert!(counts()[1] > before[1], "zero budget retained a parked picture");
     }
 
     /// Alternate A0, B`ahead`, A1 so the second switch warms the outgoing GOP of the second position.
