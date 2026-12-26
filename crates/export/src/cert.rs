@@ -347,16 +347,25 @@ fn generated_canvas(job: &Job<'_>, comp: &Comp) -> bool {
 }
 
 fn generated_source(job: &Job<'_>, comp: &Comp) -> bool {
-    job.settings.resolution == 1.0 && job.settings.effective_scale(comp) == 1.0 && generated_settings(job, comp)
+    !job.output.crop.enabled && generated_inputs(job, comp)
+}
+
+// Tile geometry is on the native grid. Exposure proofs may instead work
+// at preview scale, but still require an uncropped canvas.
+fn generated_inputs(job: &Job<'_>, comp: &Comp) -> bool {
+    job.settings.resolution == 1.0 && job.settings.effective_scale(comp) == 1.0 && generated_base(job, comp)
 }
 
 fn generated_settings(job: &Job<'_>, comp: &Comp) -> bool {
+    !job.output.crop.enabled && generated_base(job, comp)
+}
+
+fn generated_base(job: &Job<'_>, comp: &Comp) -> bool {
     let settings = job.settings;
     let color = &job.project.settings;
     let rate = comp.frame_rate;
     job.options.hardware.is_none()
         && job.project.item(job.comp).is_some_and(|i| i.proxy.is_none())
-        && !job.output.crop.enabled
         && job.output.channels == Channels::Rgb
         && !job.output.format.is_audio_only()
         && settings.quality == RenderQuality::Best
@@ -486,12 +495,19 @@ fn uniform_stack(layer: &Layer) -> bool {
 pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], reads: Option<&effectcraft_render::reads::ReadLog>) -> Option<Vec<Vec<Card>>> {
     let job = cx.job;
     let comp = cx.comp()?;
-    if job.options.staged_timeline || !eligible(job, comp) || frames.is_empty() || frames.len() > MAX_FRAMES as usize || !job.output.format.is_movie() {
+    if job.options.staged_timeline
+        || !(1..=MAX_LAYERS).contains(&comp.layers.len())
+        || !generated_inputs(job, comp)
+        || frames.is_empty()
+        || frames.len() > MAX_FRAMES as usize
+        || !job.output.format.is_movie()
+    {
         return None;
     }
     let plan = ExportPlan::compile(job).ok()?;
-    let size = (comp.width, comp.height);
-    if plan.requested_size() != size || plan.coded_size() != size || !comp.width.is_multiple_of(2) || !comp.height.is_multiple_of(2) {
+    let aperture = cx.aperture(comp)?;
+    let (w, h) = aperture.size();
+    if plan.coded_size() != (w, h) || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
         return None;
     }
     let canvas = PxRect { x0: 0, y0: 0, x1: comp.width, y1: comp.height };
@@ -547,8 +563,22 @@ pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], r
                         preserve: layer.preserve_transparency,
                         opacity,
                     });
-                    let paint = source.paint(&renderer, &ctx, rect, *color, if isolation.is_some() { 1.0 } else { opacity }, *ramp)?;
-                    pose.push(Card { id: layer.id, visible: layer.has_video(), rect, paint, isolation });
+                    // Validate the complete effect even when it lands outside
+                    // this crop. A strip is indexed from the layer, not the crop.
+                    let mut paint = source.paint(&renderer, &ctx, rect, *color, if isolation.is_some() { 1.0 } else { opacity }, *ramp)?;
+                    let Some((hit, local)) = aperture.intersect(rect) else { continue };
+                    match &mut paint {
+                        Paint::Row(row) => {
+                            row.truncate((hit.x1 - rect.x0) as usize);
+                            row.drain(..(hit.x0 - rect.x0) as usize);
+                        }
+                        Paint::Column(col) => {
+                            col.truncate((hit.y1 - rect.y0) as usize);
+                            col.drain(..(hit.y0 - rect.y0) as usize);
+                        }
+                        Paint::Flat(_) => {}
+                    }
+                    pose.push(Card { id: layer.id, visible: layer.has_video(), rect: local, paint, isolation });
                 }
             }
         }

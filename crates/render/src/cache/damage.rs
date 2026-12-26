@@ -438,13 +438,21 @@ impl<'a> Renderer<'a> {
         // Inspect the whole stack without evaluating it. Stay away from external
         // reads, cross-layer sampling and adjustments that need their neighbours.
         let local = |l: &Layer| {
+            let active = l.switches.effects && l.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled));
+            // Only the adjustment band path consumes a clipped backdrop. It has
+            // no halo, even for a finite kernel. Require an unconditional proof
+            // across both fields, never a radius sampled at the first time.
+            let effects_ok = if l.switches.adjustment {
+                active && matches!(l.source, LayerSource::Solid { .. }) && pointwise(l)
+            } else {
+                !active
+            };
             matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text | LayerSource::Null)
-                && !l.switches.adjustment
+                && effects_ok
                 && l.track_matte.is_none()
                 && !l.preserve_transparency
                 && self.bounded(l)
                 && !cache::has_expression(&l.props)
-                && (!l.switches.effects || l.effects().is_none_or(|fx| fx.groups().all(|g| !g.enabled)))
         };
         if !comp.layers.iter().all(local) {
             return false;
