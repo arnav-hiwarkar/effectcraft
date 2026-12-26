@@ -1433,11 +1433,17 @@ impl GpuContext {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn read_queued<R>(&self, map: QueuedMap, read: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
+        let view = self.queued_view(&map)?;
+        read(&view)
+    }
+
+    /// The view must drop before its owning QueuedMap unmaps the buffer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn queued_view(&self, map: &QueuedMap) -> Result<wgpu::BufferView, String> {
         map.ticket.begin_wait();
         self.wait_mapped(&map.rx)??;
         self.check_health()?;
-        let view = map.buffer.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}"))?;
-        read(&view)
+        map.buffer.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}"))
     }
 
     #[cfg(target_arch = "wasm32")]

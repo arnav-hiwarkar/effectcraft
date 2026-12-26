@@ -1,0 +1,197 @@
+//! Directly mapped encoder input. The mapping is local to this process.
+//! The helper still reads from its negotiated exchange slot.
+
+use std::sync::Mutex;
+
+use effectcraft_project::ItemId;
+use effectcraft_raster::yuv::surface::Format;
+use effectcraft_raster::yuv::{Codes420, Yuv420};
+use effectcraft_render::{Pending420, Renderer, SurfaceLease};
+use effectcraft_time::Tick;
+
+use super::{Buffers, Conversion, Layout, Pending, Slot, Target, YuvPipe};
+use crate::context::{Enc, QueuedMap};
+
+impl Layout {
+    pub(super) fn surface_bytes(self) -> Option<u64> {
+        // No padded rows on the wire. Each shader invocation must own
+        // whole words on both planes, including at the right edge.
+        if self.stride != self.w || !self.w.is_multiple_of(2) || !self.h.is_multiple_of(2) {
+            return None;
+        }
+        let y = u64::from(self.w * self.sample) * u64::from(self.h);
+        Some(y + y / 2)
+    }
+}
+
+impl YuvPipe {
+    fn surface_pipeline(&self, device: &wgpu::Device) -> Option<&wgpu::ComputePipeline> {
+        self.surface
+            .get_or_init(|| {
+                crate::context::init_resource(device, "semiplanar export", || {
+                    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("semiplanar export"),
+                        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/yuv.wgsl").into()),
+                    });
+                    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("semiplanar export"),
+                        bind_group_layouts: &[Some(&self.bgl)],
+                        immediate_size: 0,
+                    });
+                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("semiplanar export"),
+                        layout: Some(&layout),
+                        module: &module,
+                        entry_point: Some("yuv420"),
+                        compilation_options: wgpu::PipelineCompilationOptions { constants: &[("SEMIPLANAR", 1.0)], ..Default::default() },
+                        cache: None,
+                    })
+                })
+                .inspect_err(|e| log::warn!(target: "effectcraft_gpu", "semiplanar export unavailable: {e}"))
+            })
+            .as_ref()
+            .ok()
+    }
+}
+
+// Fields drop in this order. The receiver inside QueuedMap is single-reader.
+// After completion only its unmap guard is needed, never a second receive.
+struct Mapped {
+    view: wgpu::BufferView,
+    _map: Mutex<QueuedMap>,
+    _release: ReturnBuffers,
+}
+
+impl AsRef<[u8]> for Mapped {
+    fn as_ref(&self) -> &[u8] {
+        &self.view
+    }
+}
+
+struct ReturnBuffers(Option<(Slot, Buffers)>);
+
+impl Drop for ReturnBuffers {
+    fn drop(&mut self) {
+        if let Some((slot, buffers)) = self.0.take() {
+            slot.recycle(buffers);
+        }
+    }
+}
+
+impl Pending<'_> {
+    fn lease(self, format: Format) -> Option<SurfaceLease> {
+        let size = self.layout.surface_bytes()?;
+        let view = self.g.queued_view(&self.map).inspect_err(|e| log::error!(target: "effectcraft_gpu", "surface map: {e}")).ok()?;
+        if view.len() as u64 != size || self.g.check_health().is_err() {
+            return None;
+        }
+        let storage = Box::new(Mapped {
+            view,
+            _map: Mutex::new(self.map),
+            _release: ReturnBuffers(Some((self.slot, self.buffers))),
+        });
+        self.pipe.leased(size);
+        Some(SurfaceLease { format, size: (self.layout.w, self.layout.h), storage })
+    }
+}
+
+fn conversion(format: Format) -> Conversion {
+    match format {
+        Format::Nv12 { dither } => Conversion::Rgb8(Yuv420 { codes: Codes420::Eight, dither }),
+        Format::P010Le => Conversion::Main10,
+    }
+}
+
+impl crate::Gpu {
+    pub(crate) fn start_surface(
+        &self,
+        r: &Renderer,
+        comp: ItemId,
+        t: Tick,
+        bg: [f32; 3],
+        format: Format,
+    ) -> Option<Pending420<'_, SurfaceLease>> {
+        let g = &self.ctx;
+        if g.software
+            || Target::movie(&g.device) != Target::Direct
+            || !g.can_readback()
+            || g.deferred.is_some()
+            || r.opts.roi.is_some()
+            || !bg.into_iter().all(f32::is_finite)
+        {
+            return None;
+        }
+        g.check_health().ok()?;
+        let size = crate::walk::frame_size(r, comp, t)?;
+        let pipe = g.yuv_pipe()?;
+        let pipeline = pipe.surface_pipeline(&g.device)?;
+        let pending = super::start_for(&mut Enc::new(g), pipe, size, bg, conversion(format), (Target::Surface, pipeline), |e| {
+            crate::walk::render(e, r, comp, t)
+        })?;
+        Some(Pending420::new(move || pending.lease(format)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::yuv::{start_for, start_image, tests::noise};
+    use effectcraft_raster::yuv::Frame420;
+
+    #[test]
+    fn tight_rows_require_whole_words_without_rounding_the_wire_width() {
+        let bytes = |w, h, codes: Codes420| Layout::new(w, h, codes.into(), &wgpu::Limits::default()).unwrap().movie().surface_bytes();
+        assert!(bytes(66, 34, Codes420::Eight).is_none());
+        assert!(bytes(68, 33, Codes420::Eight).is_none());
+        assert!(bytes(65, 34, Codes420::Ten).is_none());
+        assert_eq!(bytes(66, 34, Codes420::Ten), Some(66 * 34 * 3));
+        assert_eq!(bytes(68, 34, Codes420::Eight), Some(68 * 34 * 3 / 2));
+    }
+
+    #[test]
+    fn direct_surface_matches_planar_codes_and_stays_pinned_through_reuse() {
+        let Some(_) = crate::tests::gpu() else { return };
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let feature = wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+        if !adapter.features().contains(feature) {
+            return;
+        }
+        let mut descriptor = crate::context::device_descriptor(wgpu::Limits::default());
+        descriptor.required_features = feature;
+        let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
+        let gpu = crate::Gpu::new(&adapter, device, queue).unwrap();
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let pipeline = pipe.surface_pipeline(&g.device).unwrap();
+        let bg = [0.24, 0.51, 0.13];
+        for (w, format) in [(68, Format::Nv12 { dither: false }), (68, Format::Nv12 { dither: true }), (66, Format::P010Le)] {
+            let size = (w, 34);
+            let src = g.upload_image(&noise(w, 34, w)).unwrap();
+            let mode = conversion(format);
+            let planar = start_image(&mut Enc::new(g), pipe, &src, bg, mode).unwrap().finish().unwrap();
+            let expected = match planar {
+                Frame420::Bits8(p) => p.y.into_iter().chain(p.u.into_iter().zip(p.v).flat_map(|(u, v)| [u, v])).collect::<Vec<_>>(),
+                Frame420::Bits10(p) => p.y.into_iter().chain(p.u.into_iter().zip(p.v).flat_map(|(u, v)| [u, v])).flat_map(|v| (v << 6).to_le_bytes()).collect(),
+            };
+            let submit = || start_for(&mut Enc::new(g), pipe, size, bg, mode, (Target::Surface, pipeline), |_| Some(src.clone()));
+            let before = g.packed_movie_traffic();
+            let a = submit().unwrap();
+            let first = a.buffers.output.storage.clone();
+            let b = submit().unwrap();
+            let second = b.lease(format).unwrap();
+            let held = a.lease(format).unwrap();
+            assert_eq!(held.bytes(), expected);
+            assert!(submit().is_none());
+            assert_eq!(g.packed_movie_traffic().host_writes, before.host_writes);
+            drop(held);
+            let next = submit().unwrap();
+            assert_eq!(next.buffers.output.storage, first);
+            assert_eq!(second.bytes(), expected);
+            pipe.trim();
+            drop(second);
+            drop(next.lease(format).unwrap());
+            assert!(pipe.pool.lock().unwrap().free.is_empty());
+        }
+    }
+}

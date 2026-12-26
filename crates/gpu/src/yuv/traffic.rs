@@ -28,6 +28,9 @@ pub struct PackedTraffic {
     /// Active bytes read from the mapping and written into owned host planes.
     pub host_reads: u64,
     pub host_writes: u64,
+    /// Completed tight mappings handed to the consumer. No owned host
+    /// plane copy. A held picture may be submitted more than once.
+    pub leased_bytes: u64,
 }
 
 impl crate::GpuContext {
@@ -40,12 +43,11 @@ impl crate::GpuContext {
 }
 
 impl YuvPipe {
-    pub(super) fn submitted(&self, layout: Layout, conversion: Conversion, target: Target) {
+    pub(super) fn submitted(&self, layout: Layout, conversion: Conversion, target: Target, size: u64) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
         let pixels = u64::from(layout.w) * u64::from(layout.h);
         let cells = u64::from(layout.w.div_ceil(2)) * u64::from(layout.h.div_ceil(2));
         let loads = if conversion.output().codes == Codes420::EightMean { cells * 4 } else { pixels };
-        let size = layout.size();
         let active = (pixels + cells * 2) * u64::from(layout.sample);
         t.submissions = t.submissions.saturating_add(1);
         t.texture_reads = t.texture_reads.saturating_add(loads * 16);
@@ -60,6 +62,12 @@ impl YuvPipe {
     pub(super) fn map_requested(&self, size: u64) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
         t.map_bytes = t.map_bytes.saturating_add(size);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn leased(&self, size: u64) {
+        let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
+        t.leased_bytes = t.leased_bytes.saturating_add(size);
     }
 
     pub(super) fn copied(&self, size: u64) {

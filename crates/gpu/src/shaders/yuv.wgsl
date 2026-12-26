@@ -14,6 +14,9 @@ struct YP {
 @group(0) @binding(1) var frame: texture_2d<f32>;
 @group(0) @binding(2) var<storage, read_write> outw: array<u32>;
 
+// Specialize the hardware layout separately so ordinary planar conversions
+// and local consumers keep their existing packing loop.
+override SEMIPLANAR: bool = false;
 const TEN_BIT = 1u;
 const MEAN_COLOUR = 2u;
 const DITHER = 4u;
@@ -84,7 +87,7 @@ fn luma(c: vec3<f32>) -> f32 {
 fn code(v: f32) -> u32 {
     if (has(TEN_BIT)) {
         // Scaling the unrounded code by four gives Y = 64 + 876L and C = 512 + 896C'.
-        return u32(clamp(round_pos(v * 4.0), 4.0, 1019.0));
+        return u32(clamp(round_pos(v * 4.0), 4.0, 1019.0)) << select(0u, 6u, SEMIPLANAR);
     }
     return u32(clamp(round_pos(v), 1.0, 254.0));
 }
@@ -106,7 +109,7 @@ fn yuv420(@builtin(global_invocation_id) gid: vec3<u32>) {
     let words = 8u / per;
     // Two rows of up to 4 words, then up to 2 words of each chroma plane.
     var yw = array<u32, 8>(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-    var uw = array<u32, 2>(0u, 0u);
+    var uw = array<u32, 4>(0u, 0u, 0u, 0u);
     var vw = array<u32, 2>(0u, 0u);
     for (var q = 0u; q < 4u; q++) {
         if (x0 + q * 2u >= w) {
@@ -150,8 +153,15 @@ fn yuv420(@builtin(global_invocation_id) gid: vec3<u32>) {
             cb = 224.0 * a0 * inv;
             cr = 224.0 * a1 * inv;
         }
-        uw[q / per] |= code(128.0 + cb) << (bits * (q % per));
-        vw[q / per] |= code(128.0 + cr) << (bits * (q % per));
+        let u = code(128.0 + cb);
+        let v = code(128.0 + cr);
+        if (SEMIPLANAR) {
+            let lane = q * 2u;
+            uw[lane / per] |= (u | (v << bits)) << (bits * (lane % per));
+        } else {
+            uw[q / per] |= u << (bits * (q % per));
+            vw[q / per] |= v << (bits * (q % per));
+        }
     }
     let row = stride / per;
     let r0 = y0 * row + gid.x * words;
@@ -164,6 +174,13 @@ fn yuv420(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (has_r1) {
             outw[r0 + row + i] = yw[4u + i];
         }
+    }
+    if (SEMIPLANAR) {
+        let uv = row * h + gid.y * row + gid.x * words;
+        for (var i = 0u; i < y_words; i++) {
+            outw[uv + i] = uw[i];
+        }
+        return;
     }
     let c_row = (row + 1u) / 2u;
     let c_x = gid.x * (words / 2u);
