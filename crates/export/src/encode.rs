@@ -95,8 +95,7 @@ pub(crate) enum Input {
     },
     /// Only 8-bpc renders may enter through the packed CPU compositor.
     ByteSurface(ByteSurface),
-    /// Deep renders keep the float path, including dither on 8-bit output.
-    Surface(SurfaceFormat),
+    Surface { format: SurfaceFormat, lease: bool },
     ProRes(ChromaFormat),
 }
 
@@ -114,6 +113,7 @@ pub(crate) enum Pixels {
     Rgba(Vec<u8>),
     ByteSurface(ByteSurface, Vec<u8>),
     Surface(SurfaceFormat, Vec<u8>),
+    Mapped(effectcraft_render::SurfaceLease),
     Yuv420(Yuv420, Frame420),
     /// One packed picture shared by independent encoders in the same GOP scheduler pass.
     Held420(Arc<Frame420>),
@@ -128,8 +128,8 @@ impl Input {
     pub(crate) fn planar(self) -> Self {
         match self {
             Self::ByteSurface(layout) => Self::Yuv420(layout.codes().into()),
-            Self::Surface(SurfaceFormat::Nv12 { .. }) => Self::Yuv420(Yuv420::default()),
-            Self::Surface(SurfaceFormat::P010Le) => Self::Main10 { share_with_gop: false },
+            Self::Surface { format: SurfaceFormat::Nv12 { .. }, .. } => Self::Yuv420(Yuv420::default()),
+            Self::Surface { format: SurfaceFormat::P010Le, .. } => Self::Main10 { share_with_gop: false },
             other => other,
         }
     }
@@ -158,7 +158,7 @@ impl Input {
                     self.of_rgba8(job.pixels(img, comp, channels, w, h), w, h)
                 }
             }
-            Self::Surface(format) => {
+            Self::Surface { format, .. } => {
                 if channels == Channels::Rgb && let Some(bytes) = surface::pack(img, comp.background, format, w, h) {
                     Pixels::Surface(format, bytes)
                 } else {
@@ -204,7 +204,7 @@ impl Pixels {
                 let to = Yuv420::from(if bits > 8 { Codes420::Ten } else { Codes420::Eight });
                 Cow::Owned(to.convert(rgba, w as usize, h as usize))
             }
-            Pixels::ByteSurface(..) | Pixels::Surface(..) | Pixels::Hevc10(_) | Pixels::ProRes(_) => return Err(planes_mismatch()),
+            Pixels::ByteSurface(..) | Pixels::Surface(..) | Pixels::Mapped(_) | Pixels::Hevc10(_) | Pixels::ProRes(_) => return Err(planes_mismatch()),
         };
         if matches!(*frame, Frame420::Bits10(_)) == (bits > 8) { Ok(frame) } else { Err(planes_mismatch()) }
     }
@@ -277,7 +277,7 @@ impl crate::pipeline::Picture for Pixels {
                 };
                 Some(Pixels::Yuv420(*to, patched))
             }
-            Pixels::Held420(_) | Pixels::Surface(..) | Pixels::Hevc10(_) | Pixels::ProRes(_) => None,
+            Pixels::Held420(_) | Pixels::Surface(..) | Pixels::Mapped(_) | Pixels::Hevc10(_) | Pixels::ProRes(_) => None,
         }
     }
 }
