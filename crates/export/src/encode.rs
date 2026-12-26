@@ -261,6 +261,8 @@ fn independent_sample(packets: &[Packet]) -> bool {
 }
 
 mod dirty;
+#[cfg(all(test, target_os = "linux"))]
+mod segments;
 
 struct ProRes {
     // Private to this encoder: dimensions, chroma, alpha and bit depth cannot
