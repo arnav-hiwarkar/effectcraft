@@ -1,0 +1,26 @@
+     9.61%  lab      lab                [.] <&mut craft_video::av1::encode::loopfilter::edges::{closure#0}::{closure#0} as core::ops::function::FnMut<(usize,)>>::call_mut
+     8.52%  lab      lab                [.] <craft_video::av1::encode::pred::HalfPlanes>::band
+     8.45%  lab      lab                [.] craft_video::av1::encode::pred::predict_inter
+     6.39%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::motion_search::{closure#4}
+     5.81%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::motion_search::{closure#3}
+     4.38%  lab      lab                [.] craft_video::av1::encode::loopfilter::filter
+     4.30%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::try_tx
+     3.99%  lab      lab                [.] craft_video::av1::encode::transform::forward_2d
+     3.84%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::sse
+     3.84%  lab      lab                [.] craft_video::av1::encode::decide::satd8
+     3.37%  lab      lab                [.] av1_lab::main
+     2.25%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::partition
+     2.17%  lab      libc.so.6          [.] 0x000000000018984a
+     1.86%  lab      lab                [.] craft_video::av1::encode::pred::predict_intra
+     1.55%  lab      lab                [.] <core::ops::range::Range<usize> as core::iter::traits::iterator::Iterator>::fold::<u64, core::iter::adapters::map::map_fold<usize, u64, u64, <craft_video::av1::encode::Encoder>::pick_filter_level::{closure#0}::{closure#0}::{closure#0}, <u64 as core::iter::traits::accum::Sum>::sum<core::iter::adapters::map::Map<core::ops::range::Range<usize>, <craft_video::av1::encode::Encoder>::pick_filter_level::{closure#0}::{closure#0}::{closure#0}>>::{closure#0}>::{closure#0}>
+     1.39%  lab      lab                [.] craft_video::av1::encode::transform::inverse_2d_n::<4, 8>
+     1.32%  lab      lab                [.] <craft_video::av1::encode::writer::TileWriter>::partition
+     1.28%  lab      [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore
+     1.20%  lab      libc.so.6          [.] 0x0000000000189087
+     1.08%  lab      [kernel.kallsyms]  [k] __schedule
+     1.08%  lab      lab                [.] <core::iter::adapters::flatten::FlatMap<core::iter::adapters::step_by::StepBy<core::ops::range::Range<usize>>, core::iter::adapters::filter_map::FilterMap<core::iter::adapters::step_by::StepBy<core::ops::range::Range<usize>>, craft_video::av1::encode::loopfilter::edges::{closure#0}::{closure#0}>, craft_video::av1::encode::loopfilter::edges::{closure#0}> as core::iter::traits::iterator::Iterator>::next
+     0.93%  lab      [kernel.kallsyms]  [k] _copy_to_iter
+     0.81%  lab      [kernel.kallsyms]  [k] do_user_addr_fault
+     0.81%  lab      [kernel.kallsyms]  [k] kernel_init_pages
+
+
