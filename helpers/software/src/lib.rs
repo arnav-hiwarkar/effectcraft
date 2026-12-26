@@ -177,17 +177,33 @@ pub struct I420 {
     pub v: Vec<u8>,
 }
 
-impl I420 {
-    fn validate(&self, request: Request, index: u32) -> io::Result<()> {
-        let pixels = (request.width * request.height) as usize;
-        if self.pts != u64::from(index) * u64::from(request.fps_den) {
-            return Err(invalid("input PTS off the zero-based frame grid"));
-        }
-        if (self.y.len(), self.u.len(), self.v.len()) != (pixels, pixels / 4, pixels / 4) {
-            return Err(invalid("incorrect I420 plane lengths"));
-        }
-        Ok(())
+/// Ownership stays with the pipe writer until all three tight I420
+/// planes have been written. Views must be stable for the entire handoff.
+pub trait PipeFrame: Send {
+    fn pts(&self) -> u64;
+    fn planes(&self) -> io::Result<[&[u8]; 3]>;
+}
+
+impl PipeFrame for I420 {
+    fn pts(&self) -> u64 {
+        self.pts
     }
+
+    fn planes(&self) -> io::Result<[&[u8]; 3]> {
+        Ok([&self.y, &self.u, &self.v])
+    }
+}
+
+fn checked_planes(frame: &impl PipeFrame, request: Request, index: u32) -> io::Result<[&[u8]; 3]> {
+    let pixels = (request.width * request.height) as usize;
+    if frame.pts() != u64::from(index) * u64::from(request.fps_den) {
+        return Err(invalid("input PTS off the zero-based frame grid"));
+    }
+    let planes = frame.planes()?;
+    if planes.map(<[u8]>::len) != [pixels, pixels / 4, pixels / 4] {
+        return Err(invalid("incorrect I420 plane lengths"));
+    }
+    Ok(planes)
 }
 
 /// A syntax observation only. Random access still needs independent validation.
@@ -266,7 +282,20 @@ pub fn encode_recycling(
     install: Install<'_>,
     sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
     cancelled: &AtomicBool,
-    mut source: impl FnMut(u32, I420) -> io::Result<I420>,
+    source: impl FnMut(u32, I420) -> io::Result<I420>,
+    consume: impl FnMut(Packet) -> io::Result<()>,
+) -> io::Result<DrainReceipt> {
+    encode_frames(request, install, sha256, cancelled, source, consume)
+}
+
+/// As [encode_recycling], with a caller-supplied immutable frame owner.
+/// The first credit is F::default(). Subsequent credits are completed writes.
+pub fn encode_frames<F: PipeFrame + Default>(
+    request: Request,
+    install: Install<'_>,
+    sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
+    cancelled: &AtomicBool,
+    mut source: impl FnMut(u32, F) -> io::Result<F>,
     consume: impl FnMut(Packet) -> io::Result<()>,
 ) -> io::Result<DrainReceipt> {
     request.validate()?;
@@ -275,7 +304,7 @@ pub fn encode_recycling(
         install,
         sha256,
         cancelled,
-        ring::Slots::owned(),
+        ring::Slots::<F>::owned(),
         |index, frame| {
             *frame = source(index, std::mem::take(frame))?;
             Ok(())
@@ -284,13 +313,13 @@ pub fn encode_recycling(
     )
 }
 
-fn run(
+fn run<F: PipeFrame>(
     request: Request,
     install: Install<'_>,
     sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
     cancelled: &AtomicBool,
-    slots: ring::Slots,
-    fill: impl FnMut(u32, &mut I420) -> io::Result<()>,
+    slots: ring::Slots<F>,
+    fill: impl FnMut(u32, &mut F) -> io::Result<()>,
     consume: impl FnMut(Packet) -> io::Result<()>,
 ) -> io::Result<DrainReceipt> {
     process::check_cancel(cancelled)?;
