@@ -406,13 +406,25 @@ impl Image {
         }
         out
     }
-    /// Sub-rectangle copy (clipped).
+    /// Sub-rectangle copy with transparent padding outside the source.
     pub fn crop(&self, x: i64, y: i64, w: u32, h: u32) -> Image {
+        // Clip before indexing. Even a disjoint origin can make origin + size
+        // overflow, and the distance to i64::MIN does not fit in an i64.
+        let overlap = |origin: i64, source: u32, target: u32| {
+            let from = origin.clamp(0, i64::from(source)) as usize;
+            let to = if origin < 0 { origin.unsigned_abs().min(u64::from(target)) as usize } else { 0 };
+            (from, to, (source as usize - from).min(target as usize - to))
+        };
+        let (sx, dx, cols) = overlap(x, self.width, w);
+        let (sy, dy, rows) = overlap(y, self.height, h);
         let mut out = Image::new(w, h);
-        out.rows_mut().for_each(|(oy, row)| {
-            for (ox, px) in row.iter_mut().enumerate() {
-                *px = self.get(x + ox as i64, y + oy as i64);
-            }
+        if cols == 0 || rows == 0 {
+            return out;
+        }
+        let (src, dst) = (self.width as usize, w as usize);
+        let read = self.data[sy * src..(sy + rows) * src].par_chunks_exact(src);
+        out.data[dy * dst..(dy + rows) * dst].par_chunks_exact_mut(dst).zip(read).for_each(|(d, s)| {
+            d[dx..dx + cols].copy_from_slice(&s[sx..sx + cols]);
         });
         out
     }
@@ -773,6 +785,27 @@ mod tests {
                 assert!(a.iter().zip(b).all(|(x, y)| (*x as i32 - *y as i32).abs() <= 1), "{a:?} {b:?}");
             } else {
                 assert!((a[3] as i32 - b[3] as i32).abs() <= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_crops_match_wide_coordinate_reads_including_disjoint_origins() {
+        let mut src = Image::new(7, 5);
+        for (i, p) in src.data.iter_mut().enumerate() {
+            *p = [i as f32, -0.0, f32::from_bits(0x7fc0_0001), 0.0];
+        }
+        for x in [i64::MIN, -9, -2, 0, 3, 6, 7, i64::MAX] {
+            for y in [i64::MIN, -1, 0, 4, 5, i64::MAX] {
+                for (w, h) in [(9, 3), (3, 7), (0, 3), (9, 0)] {
+                    let crop = src.crop(x, y, w, h);
+                    for j in 0..i64::from(h) {
+                        for i in 0..i64::from(w) {
+                            let expected = src.get(x.saturating_add(i), y.saturating_add(j));
+                            assert_eq!(crop.get(i, j).map(f32::to_bits), expected.map(f32::to_bits));
+                        }
+                    }
+                }
             }
         }
     }
