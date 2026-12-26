@@ -76,6 +76,11 @@ impl Opened {
     /// reordered picture needs a fourth packet to exercise the B picture too.
     pub fn confirmed_probe(&self, api: &str, p: &EncodeParams, depth: u8) -> Option<(&'static str, u32)> {
         let bridge = self.bridge.as_ref()?;
+        // Clone modes have their own one-input contract in confirmed_mode.
+        // The ordinary path must have fed each picture it reports.
+        if bridge.probe_inputs.is_some_and(|n| n != bridge.probe_frames) {
+            return None;
+        }
         let mode = bridge.confirmed_request(api, &p.profile, depth, p.bitrate_kbps)?;
         Some((mode, self.live_packets(api, p)?))
     }
@@ -255,6 +260,9 @@ mod tests {
         let confirm = |value, reorder| session(value, reorder).confirmed_probe("NVENC", &params, 10);
         assert_eq!(confirm(receipt.clone(), 0), Some(("VBR", 7)));
         assert!(confirm(receipt.clone(), 1).is_none());
+        let mut contradictory = receipt.clone();
+        contradictory["probe_inputs"] = json!(1);
+        assert!(confirm(contradictory, 0).is_none());
         for (path, value) in [
             ("/nvenc_trial", json!(null)),
             ("/nvenc_trial/observed_future_distance", json!(1)),

@@ -24,6 +24,9 @@ fn check(mut output: impl Read, picture_len: usize) -> Result<()> {
     // Check each plane independently. Sample across the entire frame, including
     // the last row, while keeping the probe cheap on debug and 4K builds.
     let mut bytes = vec![0; picture_len];
+    // Drain the remaining markers even on mismatch so a broken decoder
+    // pipe cannot mask the original sample error.
+    let mut changed = false;
     for [luma, u, v] in MARKERS {
         output.read_exact(&mut bytes)?;
         let (y, uv) = bytes.split_at(picture_len / 3 * 2);
@@ -31,10 +34,11 @@ fn check(mut output: impl Read, picture_len: usize) -> Result<()> {
             let samples = plane.iter().step_by(stride * 31);
             let count = samples.len();
             let error: usize = samples.map(|&code| usize::from(code.abs_diff(expected))).sum();
-            if error > 12 * count {
-                return Err(invalid("D3D11 probe changed picture order or NV12 samples"));
-            }
+            changed |= error > 12 * count;
         }
+    }
+    if changed {
+        return Err(invalid("D3D11 probe changed picture order or NV12 samples"));
     }
     if output.read(&mut [0])? != 0 {
         return Err(invalid("extra D3D11 probe output"));
