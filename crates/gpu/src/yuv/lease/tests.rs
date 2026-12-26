@@ -1,0 +1,164 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use effectcraft_project::BitDepth;
+use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420};
+use effectcraft_render::{Accelerator, Renderer};
+use effectcraft_time::Tick;
+
+use super::{Layout, PackedError, PackedFormat, PackedSubmission};
+use crate::Gpu;
+use crate::tests::{Pattern, Scene, gpu, opts};
+use crate::yuv::tests::{assert_parity, ways};
+
+// Diagnostic consumer only. Return every packed word for independent comparison
+// after the ticket has released the producer buffer.
+const DIAGNOSTIC: &str = r#"
+@group(0) @binding(1) var<storage, read> src: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<u32>;
+
+@compute @workgroup_size(64)
+fn consume(@builtin(workgroup_id) id: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let start = (id.y * groups.x + id.x) * 64u + lane;
+    for (var i = start; i < arrayLength(&src); i += groups.x * groups.y * 64u) {
+        dst[i] = src[i];
+    }
+}
+"#;
+
+fn read_result(g: &Gpu, result: &wgpu::Buffer) -> Vec<u8> {
+    let size = result.size();
+    let staging = g.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("consumer diagnostic"),
+        size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = g.device().create_command_encoder(&Default::default());
+    enc.copy_buffer_to_buffer(result, 0, &staging, 0, size);
+    let submission = g.ctx.submit_counted(enc, 1);
+    g.ctx.read_buffer_after(&staging, Some(submission), size as usize, size as usize, 1).unwrap()
+}
+
+fn finish(g: &Gpu, ticket: &mut PackedSubmission<'_>) -> wgpu::Buffer {
+    g.wait();
+    let result = ticket.try_finish().unwrap().expect("completed consumer");
+    assert!(matches!(ticket.try_finish(), Err(PackedError::AlreadyFinished)));
+    result
+}
+
+fn format(scene: &Scene, conversion: Yuv420) -> PackedFormat {
+    PackedFormat { width: scene.comp.width, height: scene.comp.height, conversion }
+}
+
+fn histogram<T: Copy + Into<usize>>(planes: &Planes<T>) -> Vec<u32> {
+    let mut bins = vec![0; 3 * 1024];
+    for (base, samples) in bins.chunks_mut(1024).zip([&planes.y, &planes.u, &planes.v]) {
+        for &value in samples {
+            base[value.into()] += 1;
+        }
+    }
+    bins
+}
+
+#[test]
+fn packed_consumer_matches_cpu_and_host_planes_without_a_final_readback() {
+    let Some(g) = gpu() else { return };
+    let cancel = AtomicBool::new(false);
+    for (w, h) in [(96, 60), (97, 61)] {
+        let mut s = Scene::new(BitDepth::Bpc8);
+        s.comp.width = w;
+        s.comp.height = h;
+        *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+        let layer = s.solid([0.1, 0.4, 0.9], w - 32, h - 16);
+        s.push(layer);
+        let r = Renderer::new(&s.p, &Pattern, opts());
+        let rgba = r.comp_frame_cpu(s.cid, Tick::ZERO);
+        let bg = [0.8, 0.2, 0.3];
+        for to in ways() {
+            let layout = Layout::new(w, h, to, &g.device().limits()).unwrap();
+            let reader = g.packed_consumer(format(&s, to), DIAGNOSTIC, layout.size()).unwrap();
+            let counter = g.packed_histogram(format(&s, to)).unwrap();
+            let before = g.ctx.transfer_stats();
+            let mut ticket = g.submit_packed(&r, s.cid, Tick::ZERO, bg, &reader, &cancel).unwrap();
+            let mut counts = g.submit_packed(&r, s.cid, Tick::ZERO, bg, &counter, &cancel).unwrap();
+            let bins = finish(g, &mut counts);
+            let result = finish(g, &mut ticket);
+            assert_eq!(before.readbacks, g.ctx.transfer_stats().readbacks);
+
+            let bytes = read_result(g, &result);
+            let (frame, expected_bins) = if to.codes == Codes420::Ten {
+                let planes = layout.read::<u16>(&bytes).unwrap();
+                let bins = histogram(&planes);
+                (Frame420::Bits10(planes), bins)
+            } else {
+                let planes = layout.read::<u8>(&bytes).unwrap();
+                let bins = histogram(&planes);
+                (Frame420::Bits8(planes), bins)
+            };
+            assert_eq!(read_result(g, &bins), bytemuck::cast_slice::<u32, u8>(&expected_bins));
+            let host = g.comp_frame_yuv420(&r, s.cid, Tick::ZERO, bg, to).unwrap().finish().unwrap();
+            assert_eq!(frame, host);
+            assert_parity(g, &frame, &to.over(&rgba, bg), 0.006, "resident consumer");
+        }
+    }
+}
+
+#[test]
+fn completed_inputs_stay_exclusive_until_release_and_trim_invalidates_both_sides() {
+    let Some(g) = gpu() else { return };
+    g.wait();
+    let s = Scene::new(BitDepth::Bpc8);
+    let r = Renderer::new(&s.p, &Pattern, opts());
+    let cancel = AtomicBool::new(false);
+    let reader = g.packed_histogram(format(&s, Default::default())).unwrap();
+    let submit = |bg| g.submit_packed(&r, s.cid, Tick::ZERO, bg, &reader, &cancel);
+    let mut tickets: Vec<_> = (0..crate::yuv::SLOTS).map(|i| submit([0.2 * i as f32; 3]).unwrap()).collect();
+    g.wait();
+    assert!(matches!(submit([0.5; 3]), Err(PackedError::Busy)));
+    let mut last = tickets.pop().unwrap();
+    let storage = last.flight.as_ref().unwrap().buffers.output.storage.clone();
+    let first_result = finish(g, &mut last);
+    let mut next = submit([1.0; 3]).unwrap();
+    assert_eq!(next.flight.as_ref().unwrap().buffers.output.storage, storage);
+    let next_result = finish(g, &mut next);
+    assert_ne!(read_result(g, &first_result), read_result(g, &next_result));
+    let pipe = g.ctx.yuv_pipe().unwrap();
+    pipe.trim();
+    assert!(matches!(submit([0.1; 3]), Err(PackedError::StaleGeneration)));
+    for mut ticket in tickets {
+        assert!(matches!(ticket.try_finish(), Err(PackedError::StaleGeneration)));
+    }
+    assert!(pipe.pool.lock().unwrap().free.is_empty());
+}
+
+#[test]
+fn wrong_context_size_cancellation_and_device_loss_cannot_deliver_results() {
+    let Some(other) = gpu() else { return };
+    let g = Gpu::try_headless().unwrap();
+    let s = Scene::new(BitDepth::Bpc8);
+    let r = Renderer::new(&s.p, &Pattern, opts());
+    let cancel = AtomicBool::new(false);
+    let live = AtomicBool::new(false);
+    let format = format(&s, Default::default());
+    let reader = g.packed_histogram(format).unwrap();
+    let wrong = g.packed_histogram(PackedFormat { width: format.width + 1, ..format }).unwrap();
+    let bg = [0.2; 3];
+    assert!(matches!(other.submit_packed(&r, s.cid, Tick::ZERO, bg, &reader, &live), Err(PackedError::WrongContext)));
+    assert!(matches!(g.submit_packed(&r, s.cid, Tick::ZERO, bg, &wrong, &live), Err(PackedError::Unsupported)));
+    let discarded = g.submit_packed(&r, s.cid, Tick::ZERO, bg, &reader, &live).unwrap();
+    drop(discarded);
+    g.wait();
+    let pipe = g.ctx.yuv_pipe().unwrap();
+    assert_eq!(pipe.bytes(), 0, "abandonment must release the credit without recycling the buffers");
+    let mut abandoned = g.submit_packed(&r, s.cid, Tick::ZERO, bg, &reader, &cancel).unwrap();
+    let mut independent = g.submit_packed(&r, s.cid, Tick::ZERO, bg, &reader, &live).unwrap();
+    cancel.store(true, Ordering::Release);
+    assert!(matches!(abandoned.try_finish(), Err(PackedError::Cancelled)));
+    assert!(matches!(g.submit_packed(&r, s.cid, Tick::ZERO, bg, &reader, &cancel), Err(PackedError::Cancelled)));
+    drop(finish(&g, &mut independent));
+    let mut lost = g.submit_packed(&r, s.cid, Tick::ZERO, bg, &reader, &live).unwrap();
+    g.context().device_failure_notifier()("lost during packed GPU consumption".into());
+    assert!(matches!(lost.try_finish(), Err(PackedError::Device(_))));
+    assert!(matches!(g.submit_packed(&r, s.cid, Tick::ZERO, bg, &reader, &live), Err(PackedError::Device(_))));
+    assert!(g.ctx.yuv_pipe().unwrap().pool.lock().unwrap().free.is_empty());
+}

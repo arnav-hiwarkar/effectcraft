@@ -288,3 +288,6 @@ impl PackedSubmission<'_> {
         Ok(Some(flight.result))
     }
 }
+
+#[cfg(test)]
+mod tests;
