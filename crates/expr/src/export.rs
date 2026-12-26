@@ -108,7 +108,7 @@ impl Graph {
                 let prop = layer.props.prop(path)?;
                 (*pre || foresee::plain(layer, prop)).then(|| property_value(&ctx, layer, prop, *pre))
             }
-            Req::Xform { .. } if self.direct_transform[i] => Some(transform(&ctx, layer)),
+            Req::Xform { .. } if self.direct_transform[i] => Some(transform(ctx.layer_matrices(layer))),
             _ => None,
         }
     }
