@@ -3,7 +3,7 @@
 
 use std::sync::Mutex;
 
-mod composite;
+pub(super) mod composite;
 pub(super) use composite::CompositePipe;
 
 use effectcraft_project::ItemId;
@@ -40,7 +40,7 @@ impl YuvPipe {
                 crate::context::init_resource(device, "semiplanar export", || {
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("semiplanar export"),
-                        source: wgpu::ShaderSource::Wgsl(super::YUV.into()),
+                        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/yuv.wgsl").into()),
                     });
                     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: Some("semiplanar export"),
@@ -146,7 +146,7 @@ impl crate::Gpu {
             if resize.is_some() {
                 return crate::walk::render(e, r, comp, t).map(Into::into);
             }
-            composite::render(e, pipe, r, comp, t, size)
+            composite::render(e, pipe, r, comp, t, size, true)
         })?;
         Some(Pending420::new(move || pending.lease(format)))
     }
@@ -269,8 +269,35 @@ mod tests {
         descriptor.required_features = feature;
         let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
         let gpu = crate::Gpu::new(&adapter, device, queue).unwrap();
-        let g = gpu.context();
+        compare_leases(gpu.context(), false);
+    }
+
+    #[test]
+    fn staged_surface_maps_tight_bytes_and_keeps_both_buffers_pinned() {
+        let Some(gpu) = crate::tests::gpu() else { return };
+        compare_leases(gpu.context(), true);
+    }
+
+    #[test]
+    fn staging_charges_both_buffers_before_admitting_a_surface() {
+        use crate::yuv::{POOL_BYTES, Pool, SLOTS};
+        let pool = std::sync::Arc::new(Mutex::new(Pool::default()));
+        let limit = POOL_BYTES / (SLOTS as u64 + 1);
+        let reserve = |size, staged| Slot::reserve_for(&pool, size, if staged { Target::StagedSurface } else { Target::Surface }, true);
+        assert!(reserve(limit / 2, false).is_some());
+        assert!(reserve(limit / 2, true).is_none(), "the uniform would exceed the slot budget");
+        let uhd = 3840 * 2160 * 3;
+        let (first, _) = reserve(uhd, true).unwrap();
+        let (second, _) = reserve(uhd, true).unwrap();
+        assert!(pool.lock().unwrap().busy_bytes() > 4 * uhd);
+        assert!(reserve(uhd, false).is_none());
+        assert!(Slot::reserve_for(&pool, uhd, Target::Staged, false).is_some());
+        drop((first, second));
+    }
+
+    fn compare_leases(g: &crate::GpuContext, staged: bool) {
         let pipe = g.yuv_pipe().unwrap();
+        pipe.trim();
         let pipeline = pipe.surface_pipeline(&g.device, None).unwrap();
         let bg = [0.24, 0.51, 0.13];
         for (w, format) in [(68, Format::Nv12 { dither: false }), (68, Format::Nv12 { dither: true }), (66, Format::P010Le)] {
@@ -283,24 +310,33 @@ mod tests {
                 Frame420::Bits8(p) => p.y.into_iter().chain(p.u.into_iter().zip(p.v).flat_map(|(u, v)| [u, v])).collect::<Vec<_>>(),
                 Frame420::Bits10(p) => p.y.into_iter().chain(p.u.into_iter().zip(p.v).flat_map(|(u, v)| [u, v])).flat_map(|v| (v << 6).to_le_bytes()).collect(),
             };
-            let submit =
-                || start_for(&mut Enc::new(g), pipe, size, bg, mode, Packing { target: Target::Surface, pipeline, resize: None }, |_| Some(src.clone()));
+            let target = if staged { Target::StagedSurface } else { Target::Surface };
+            let submit = || start_for(&mut Enc::new(g), pipe, size, bg, mode, Packing { target, pipeline, resize: None }, |_| Some(src.clone()));
             let before = g.packed_movie_traffic();
             let a = submit().unwrap();
             let first = a.buffers.output.storage.clone();
+            let mapped = a.buffers.mapped_buffer().clone();
             let b = submit().unwrap();
             let second = b.lease(format).unwrap();
             let held = a.lease(format).unwrap();
             assert_eq!(held.bytes(), expected);
             assert!(submit().is_none());
             let after = g.packed_movie_traffic();
-            assert_eq!(after.copy_bytes(), before.copy_bytes());
+            if staged {
+                let bytes = 2 * expected.len() as u64;
+                assert_eq!(after.staging_reads - before.staging_reads, bytes);
+                assert_eq!(after.staging_writes - before.staging_writes, bytes);
+                assert_eq!(after.copy_bytes() - before.copy_bytes(), 2 * u128::from(bytes));
+            } else {
+                assert_eq!(after.copy_bytes(), before.copy_bytes());
+            }
             assert_eq!(after.leased_bytes - before.leased_bytes, 2 * expected.len() as u64);
             assert_eq!(after.storage_writes - before.storage_writes, after.leased_bytes - before.leased_bytes);
             assert!(before.copy_bytes() > start.copy_bytes());
             drop(held);
             let next = submit().unwrap();
             assert_eq!(next.buffers.output.storage, first);
+            assert_eq!(next.buffers.mapped_buffer(), &mapped);
             assert_eq!(second.bytes(), expected);
             pipe.trim();
             drop(second);
