@@ -4,7 +4,8 @@
 //! Compare png, png-libdeflate, jxl and qoi. Default RGBA, optional -rgb or
 //! -matte suffix, then optional 16 for deep storage (e.g. jxl-matte16).
 //! Generator scenes: moving, fixed, cut, opaque, grain and heavy.
-//! Queue scenes: cards, pulse, covered, title and footage. These exercise
+//! Queue scenes: cards, pulse, shuffle, shuffle-cut, shuffle-title, covered,
+//! title and footage. These exercise
 //! the CPU compositor with shared layer caches and a fresh disk cache.
 //! Fixed and cut keep a 10-bit matte under moving colour. Cut changes only
 //! the last coverage sample in a single frame to catch inexact reuse.
@@ -87,8 +88,14 @@ fn queue(scene: &str, (w, h): (u32, u32), frames: i64, path: &str, output: &Outp
     card.props.prop_mut("transform/position").ok_or("missing position")?.keys = (0..frames)
         .map(|i| {
             let x = match scene {
-                "pulse" if i + 1 == frames => 0.625,
+                "pulse" | "shuffle-cut" if i + 1 == frames => 0.625,
                 "cards" | "pulse" => (i % 3 + 1) as f64 / 4.0,
+                "shuffle" | "shuffle-cut" | "shuffle-title" => {
+                    // Shift twice, with the second jump beyond the first
+                    // classification window in the 100-frame control.
+                    let phase = i + i64::from(i >= 47) + i64::from(i >= 67);
+                    (phase % 3 + 1) as f64 / 4.0
+                }
                 _ => 0.2 + 0.6 * i as f64 / (frames - 1).max(1) as f64,
             };
             Keyframe::new(RATE.tick_of(i), Value::Vec3([x * f64::from(w), f64::from(h) * 0.5, 0.0]))
@@ -96,7 +103,7 @@ fn queue(scene: &str, (w, h): (u32, u32), frames: i64, path: &str, output: &Outp
         .collect();
     comp.layers.push(card);
     match scene {
-        "title" => {
+        "title" | "shuffle-title" => {
             let mut layer = build::layer(&mut project, &comp, "Title", LayerSource::Text, (w, h), None);
             let doc = TextDoc { text: "NORTH".into(), size: f64::from(h) * 0.2, ..Default::default() };
             layer.props.prop_mut("text/sourceText").ok_or("missing text")?.value = Value::Text(Box::new(doc));
@@ -170,7 +177,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::path::PathBuf::from(args.next().ok_or("missing new directory")?);
     let mode = args.next().ok_or("missing mode")?;
     let scene = args.next().unwrap_or_else(|| "moving".into());
-    let cpu = matches!(scene.as_str(), "cards" | "pulse" | "covered" | "title" | "footage");
+    let cpu = matches!(scene.as_str(), "cards" | "pulse" | "shuffle" | "shuffle-cut" | "shuffle-title" | "covered" | "title" | "footage");
     if !cpu && !matches!(scene.as_str(), "moving" | "fixed" | "cut" | "opaque" | "grain" | "heavy") {
         return Err("invalid scene".into());
     }
@@ -182,6 +189,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let frames = match args.next() {
         Some(n) => n.parse::<i64>()?,
+        None if scene.starts_with("shuffle") => 100,
         None if cpu => 31,
         None if size.0 == 3840 => 4,
         None if scene == "fixed" || scene == "opaque" => 24,

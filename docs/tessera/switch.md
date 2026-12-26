@@ -4,7 +4,7 @@
 
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
 file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,
-HEVC period replay, group repeats, sequence repeats, PNG cycles and matte reuse. A feature's own variable wins over it, so
+HEVC period replay, group repeats, sequence repeats, PNG cycles, generated poses and matte reuse. A feature's own variable wins over it, so
 `EFFECTCRAFT_TESSERA=1 EFFECTCRAFT_TESSERA_TILES=0` turns on all but tiles. The list is in
 `crates/export/src/switch.rs`.
 
@@ -24,6 +24,7 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |Exact holds, one stream|Yes, once the job has settled on the CPU. Each reused picture passes on the record of the files it was drawn from.|
 |Exact holds, parallel groups|Yes, on the CPU and on the GPU, for any comp. The frames that one pass asks for are grouped by the renderer's picture key and each picture is drawn once. 4:2:0 encoder input only, so not ProRes or VP9 with alpha.|
 |Tiles, card holds|Yes, on the same terms.|
+|Generated poses|Yes for a cold or absent disk cache after the CPU is selected. Every pose must match a picture in the first eight positions.|
 |Sequence repeats|Yes, for strict CPU image sequences with a disk cache. Each hit needs a file already stored in an earlier batch of this job.|
 |Group repeats|Yes, and only there: they need the disk cache. With a settled CPU renderer or a single GPU encoding lane.|
 |Affine holds|Yes for movies settled on the CPU. The held picture carries its file record across batches.|
@@ -113,6 +114,29 @@ filtering and Up for identical adjacent rows. The two PNG writers keep
 separate disk cache entries even when the output extension matches.
 
 ## Image sequence controls
+
+Use `EFFECTCRAFT_SEQUENCE_POSES=1` for nonperiodic returns to generated
+artwork. This path requires a strict CPU job with native-size 8-bit RGB
+output and no selected files from an earlier export. It accepts PNG,
+libdeflate PNG, QOI, lossless JPEG XL, Targa and TIFF. A supported stack
+can contain solids, fixed shapes or plain bundled titles. Actual footage,
+motion blur, expressions, skipped destinations, per-frame logs, memory
+sinks and a new pose after the first eight frames disable this path.
+
+The classifier compares each window with the same eight prefix frames.
+It examines the entire remaining range (20 to 4096 frames). The prefix
+through the last new pose is rendered normally. There must be at least
+ten runs per prefix frame. A missing source record or a capture beyond
+the 16 MiB limit falls back to ordinary rendering. File delivery still
+checks cancellation and writes independent destinations. The encoder
+report counts successfully replayed files as reused within this sequence.
+
+Compare `sequence_probe` modes `rgb shuffle hd 100`, `qoi-rgb shuffle hd 100`
+and `jxl-rgb shuffle-title hd 100` in separate empty folders, toggling
+only the pose switch. Use `rgb shuffle-cut hd 100` to add a new last pose.
+Disable PNG cycles and disk sequence repeats to isolate the comparison.
+The estimated reduction from 100 to three draws assumes an immediate CPU
+choice and a baseline that draws each position. Timing is unmeasured.
 
 Use `EFFECTCRAFT_PNG_CYCLE=1` to isolate PNG8 cycles. The proof checks every requested
 frame, including a partial final repetition. A missing or incomplete source record on a

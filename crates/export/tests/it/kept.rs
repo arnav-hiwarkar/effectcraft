@@ -1033,3 +1033,75 @@ fn auto_h264_shares_only_the_selected_presets_history() {
     let (replayed, repeat) = run(H264Preset::Speed, Some(cache.as_ref()));
     assert!(replayed == speed && repeat.reused_frames == decision.frames);
 }
+
+#[test]
+fn cold_artwork_returns_across_classification_windows_and_vetoes_a_new_final_pose() {
+    if std::env::var_os("EFFECTCRAFT_COLD_POSES_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "kept::cold_artwork_returns_across_classification_windows_and_vetoes_a_new_final_pose", "--nocapture"])
+            .env("EFFECTCRAFT_COLD_POSES_CHILD", "1")
+            .env("EFFECTCRAFT_SEQUENCE_POSES", "1")
+            .env("EFFECTCRAFT_PNG_CYCLE", "0")
+            .env("EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS", "0")
+            .env("RAYON_NUM_THREADS", "2")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let rate = FrameRate::FPS_25;
+    for novel in [false, true] {
+        let mut project = Project::default();
+        let mut comp = Comp::new(33, 17, rate, rate.tick_of(100));
+        let mut card = build::layer(&mut project, &comp, "Artwork", LayerSource::Shape, (33, 17), None);
+        let ids = &mut build::Ids(&mut project.next_id);
+        let contents = card.props.sub_mut("contents").unwrap();
+        contents.children.push(build::shape_rect(ids, [9.0, 7.0], [0.0; 2], 0.0).into());
+        contents.children.push(build::shape_fill(ids, [0.8, 0.2, 0.1, 1.0]).into());
+        card.props.prop_mut("transform/position").unwrap().keys = (0..100)
+            .map(|k| {
+                let phase = k + i64::from(k >= 47) + i64::from(k >= 67);
+                let x = if novel && k == 99 { 12.0 } else { 8.0 * (1 + phase % 3) as f64 };
+                Keyframe::new(rate.tick_of(k), Value::Vec3([x, 8.0, 0.0]))
+            })
+            .collect();
+        comp.layers.push(card);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        for format in [OutputFormat::PngSequence, OutputFormat::QoiSequence] {
+            let pattern = dir.path().join(format!("pose_[###].{}", format.extension()));
+            let path = pattern.to_str().unwrap();
+            let render = |budget, kept: Option<&DiskCache>| {
+                let job = Job {
+                    project: &project,
+                    footage: &MediaPool::new(),
+                    expr: None,
+                    accel: None,
+                    comp: id,
+                    settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+                    output: &OutputModule::for_format(format),
+                    path,
+                    sink: None,
+                    nested_switches: true,
+                    options: JobOptions { strict_footage: true, cache_budget: Some(budget), kept, ..Default::default() },
+                };
+                let report = export(&job, &mut |_| true).unwrap();
+                assert_eq!(report.frames, 100);
+                assert_eq!(report.timing.reused_frames, 0);
+                let files: Vec<_> = (0..100).map(|i| std::fs::read(sequence_path(path, i)).unwrap()).collect();
+                assert_eq!(report.bytes, files.iter().map(|file| file.len() as u64).sum::<u64>());
+                (files, report.timing.encoder)
+            };
+            let (reference, denied) = render(4096, None);
+            assert!(!denied.contains("files reused within this sequence"));
+            assert_ne!(reference[0], reference[1]);
+            assert_eq!(reference[2] == reference[99], !novel);
+            let cache = DiskCache::open(dir.path().join(format!("cache-{format:?}-{novel}")), 1 << 24).unwrap();
+            for disk in [None, Some(cache.as_ref())] {
+                let (actual, label) = render(1 << 20, disk);
+                assert!(actual == reference, "{format:?} changed bytes across a pose boundary");
+                assert_eq!(label.contains("97 files reused within this sequence"), !novel, "{label}");
+            }
+        }
+    }
+}
