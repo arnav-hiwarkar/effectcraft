@@ -488,6 +488,21 @@ fn a_mostly_empty_precomp_draws_the_same_without_its_margins() {
         }
         layers.push(l);
     }
+    // At the center of this exposure the original and cropped buffers
+    // have the same visible pixels. Their corners trace different arcs.
+    for blur in [None, Some("ec.blur.gaussian"), Some("ec.blur.fastbox")] {
+        let mut l = base.clone();
+        l.switches.motion_blur = true;
+        l.props.prop_mut("transform/rotation").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Scalar(-420.0)), Keyframe::new(end, Value::Scalar(420.0))];
+        l.props.prop_mut("transform/scale").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Vec3([60.0, 170.0, 100.0])), Keyframe::new(end, Value::Vec3([140.0, 30.0, 100.0]))];
+        if let Some(id) = blur {
+            let param = if id == "ec.blur.gaussian" { "blurriness" } else { "radius" };
+            add_effect_200(&mut p, &mut l, id, &[(param, Value::Scalar(3.5))]);
+        }
+        layers.push(l);
+    }
     let c = p.comp_mut(cid).unwrap();
     c.enable_motion_blur = true;
     c.layers.extend(layers);
@@ -497,6 +512,8 @@ fn a_mostly_empty_precomp_draws_the_same_without_its_margins() {
         let full = r.apply_effects(&ctx, layer, r.masked_source(&ctx, layer).unwrap(), false);
         let trimmed = r.content_buf(&ctx, layer).unwrap();
         assert!(trimmed.img.data.len() < full.img.data.len(), "layer {n}");
+        let samples = r.placement(&ctx, layer, &full).matrices.len();
+        assert_eq!(r.placement(&ctx, layer, &trimmed).matrices.len(), samples, "shutter count for layer {n}");
         let mut expected = crate::Image::filled(200, 100, [0.1, 0.2, 0.3, 1.0]);
         let mut actual = expected.clone();
         let blank = expected.clone();

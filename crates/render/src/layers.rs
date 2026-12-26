@@ -483,6 +483,45 @@ impl<'a> Renderer<'a> {
         self.window_samples(ctx, layer, SourceWindow::of(buf))
     }
 
+    /// A transparent margin changes no pixels, but its corners can move much
+    /// farther under rotation or scale. Recover the pre-trim window solely for
+    /// sizing the shutter. Placement still uses the compact buffer and offset.
+    fn untrimmed_shutter_window(&self, ctx: &EvalCtx, layer: &Layer, actual: SourceWindow) -> Option<SourceWindow> {
+        let LayerSource::Comp { item } = layer.source else { return None };
+        if layer.is_3d()
+            || layer.switches.collapse
+            || layer.switches.adjustment
+            || self.part.is_some()
+            || self.proxy_for(item).is_some()
+            || styles::group(layer).is_some()
+            || self.active_accel().is_some()
+        {
+            return None;
+        }
+        let comp = self.project.comp(item)?;
+        let (mut w, mut h) = super::frames::frame_size(comp.width, comp.height, actual.scale);
+        let mut padding = 0;
+        for g in layer.effects().filter(|_| layer.switches.effects).into_iter().flat_map(|fx| fx.groups()).filter(|g| g.enabled) {
+            let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return None };
+            if !matches!(effect.as_str(), "ec.blur.gaussian" | "ec.blur.fastbox") || g.any_prop(&mut |p| p.has_expression()) {
+                return None;
+            }
+            let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
+            let want = effectcraft_effects::blur_padding(effect, &params, actual.scale)?;
+            let pad = effectcraft_effects::pad_within_budget(w, h, want).min(effectcraft_raster::MAX_PADDED_SIDE.saturating_sub(w.max(h)) / 2);
+            padding += pad;
+            w += 2 * pad;
+            h += 2 * pad;
+        }
+        // A different buffer layout (such as a style pass) must not acquire
+        // this window. Trim removes whole grid steps from the left and top.
+        let fits = |axis: usize, full: u32| {
+            let delta = f64::from(padding) - actual.offset[axis];
+            delta >= 0.0 && delta % f64::from(effectcraft_effects::GRID_ALIGN) == 0.0 && delta + f64::from(actual.size[axis]) <= f64::from(full)
+        };
+        (fits(0, w) && fits(1, h)).then_some(SourceWindow { size: [w, h], offset: [f64::from(padding); 2], scale: actual.scale })
+    }
+
     fn window_samples(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> usize {
         if self.paired_effect_source_for(ctx, layer).is_some() || !self.blurred(ctx, layer) {
             return 1;
@@ -491,6 +530,7 @@ impl<'a> Renderer<'a> {
         if self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated()) {
             return 1;
         }
+        let window = self.untrimmed_shutter_window(ctx, layer, window).unwrap_or(window);
         let travel = self.window_shutter_travel(ctx, layer, window);
         if travel < 1e-3 {
             return 1;
