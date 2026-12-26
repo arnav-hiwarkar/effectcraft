@@ -240,10 +240,11 @@ ineligible. Matching QP alone makes no promise about decoded quality.
 The host keeps one complete input and its independent IDR. Only exact
 equality of all Y, U and V samples can avoid an encode. Each hit still
 gets its own sample and time. Each change initially costs a fresh process
-and a new executable pin check. On the third consecutive miss the same
-recipe streams all remaining frames in one process. This limits startup
-cost for continuous motion. Frequent brief holds can still incur many
-starts. Compare alternating pairs and long titles separately. Include
+and a new executable pin check. Two single-frame starts are available at
+first. Every 16 exact hits earns one more start, up to two in reserve.
+A miss with none left streams that picture and all remaining frames in
+one process using the same recipe. Even alternating pairs cannot keep
+restarting the encoder. Compare them and long titles separately. Include
 source rendering, plane comparison, output checks and copying in timing.
 After a successful drain the receipt reports reused IDRs, including zero
 for a dense job. Submissions still count all pictures given to the host.

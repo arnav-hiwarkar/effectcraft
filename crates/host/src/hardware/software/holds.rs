@@ -15,7 +15,9 @@ pub(super) struct Holds {
     pin: [u8; 32],
     next: u32,
     previous: Option<(I420, Vec<u8>)>,
-    misses: u8,
+    // At most two speculative process starts, then one more per 16 hits.
+    // A single repeated picture must not reset the budget for A A B B C C.
+    starts_left: u8,
     reused: u32,
     pending: bool,
 }
@@ -31,7 +33,7 @@ fn invalid(why: &'static str) -> Failure {
 impl Session {
     pub(super) fn start(request: Request, program: PathBuf, pin: [u8; 32]) -> io::Result<Self> {
         if request.provider.fixed_qp().is_some() {
-            return Ok(Self::Held(Box::new(Holds { request, program, pin, next: 0, previous: None, misses: 0, reused: 0, pending: false })));
+            return Ok(Self::Held(Box::new(Holds { request, program, pin, next: 0, previous: None, starts_left: 2, reused: 0, pending: false })));
         }
         Self::pipe(request, program, pin, 0, 0)
     }
@@ -111,14 +113,16 @@ impl Holds {
             return Err(invalid("out-of-sequence held HEVC submission"));
         }
         if self.previous.as_ref().is_some_and(|(old, _)| [old.y.as_slice(), old.u.as_slice(), old.v.as_slice()] == input) {
-            self.misses = 0;
             self.reused += 1;
+            if self.reused.is_multiple_of(16) {
+                self.starts_left = (self.starts_left + 1).min(2);
+            }
         } else {
             self.previous = None;
-            self.misses += 1;
-            if self.misses >= 3 {
+            if self.starts_left == 0 {
                 return Ok(false);
             }
+            self.starts_left -= 1;
             let bytes = encode(self)?;
             self.previous = Some((frame(input), bytes));
         }
@@ -146,20 +150,26 @@ mod tests {
     use super::*;
     use effectcraft_software::Provider;
 
-    #[test]
-    fn exact_holds_advance_the_clock_and_dense_changes_leave_the_next_input_untouched() {
+    fn held_session() -> Holds {
         let request = Request {
             provider: Provider::KvazaarHevcFixed(20),
             width: 64,
             height: 64,
             fps_num: 30000,
             fps_den: 1001,
-            frames: 8,
+            frames: 100,
             target_kbps: 0,
             keyint: 1,
             threads: 2,
         };
-        let Session::Held(mut held) = Session::start(request, PathBuf::new(), [0; 32]).unwrap() else { panic!("expected held pictures") };
+        let Session::Held(held) = Session::start(request, PathBuf::new(), [0; 32]).unwrap() else { panic!("expected held pictures") };
+        *held
+    }
+
+    #[test]
+    fn exact_holds_advance_the_clock_and_chroma_changes_do_not_hit() {
+        let mut held = held_session();
+        let request = held.request;
         let mut calls = 0u8;
         let mut encode = |_: &Holds| {
             calls += 1;
@@ -168,24 +178,41 @@ mod tests {
         let mut y = [96; 4096];
         let mut u = [128; 1024];
         let mut v = [128; 1024];
-        // Change only the last chroma sample twice, separated by a hold.
-        for (index, expected) in [1, 1, 2, 2, 3, 4].into_iter().enumerate() {
+        // Two long holds earn additional starts. Change only the last
+        // sample of each plane and require a fresh picture each time.
+        for index in 0u64..=43 {
+            let expected: u8 = match index {
+                0..=19 => 1,
+                20..=39 => 2,
+                40..=42 => 3,
+                _ => 4,
+            };
             match index {
-                2 => u[1023] += 1,
-                4 => v[1023] -= 1,
-                5 => y[4095] -= 1,
+                20 => u[1023] += 1,
+                40 => v[1023] -= 1,
+                43 => y[4095] -= 1,
                 _ => {}
             }
             assert!(matches!(held.submit([&y, &u, &v], &mut encode), Ok(true)));
             let packet = held.take().unwrap().pop().unwrap();
             assert_eq!(packet.bytes, [expected]);
-            assert_eq!(packet.grid_pts, index as u64 * u64::from(request.fps_den));
+            assert_eq!(packet.grid_pts, index * u64::from(request.fps_den));
             assert!(held.take().unwrap().is_empty());
         }
         assert_eq!(held.reused, held.next - u32::from(calls));
+    }
+
+    #[test]
+    fn short_pairs_switch_to_continuous_encoding_without_consuming_the_next_input() {
+        let mut held = held_session();
+        let c = [128; 1024];
+        for level in [32, 32, 80, 80] {
+            assert!(held.submit([&[level; 4096], &c, &c], |_| Ok(vec![level])).unwrap());
+            assert_eq!(held.take().unwrap()[0].bytes, [level]);
+        }
         let before = held.next;
-        y[4095] -= 1;
-        assert!(matches!(held.submit([&y, &u, &v], |_| panic!("extra child")), Ok(false)));
+        let input: [&[u8]; 3] = [&[160; 4096], &c, &c];
+        assert!(!held.submit(input, |_| panic!("extra child")).unwrap());
         assert_eq!(held.next, before);
         assert!(held.previous.is_none());
     }
