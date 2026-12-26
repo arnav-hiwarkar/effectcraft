@@ -59,7 +59,10 @@ original block against the staged bytes when the lengths match. After the
 backup sync, version and name checks, publication writes coalesced changed
 ranges. An identical movie can retain its old modification time. A different
 length or more than 4096 separated ranges uses the ordinary full copy.
-Cancellation and write errors use the complete original for recovery.
+The destination is synced under lock before the recovery copy is released.
+On cancellation or a write error, equal-length patches restore only the
+planned ranges from the original image in the journal. A no-op retry needs
+no rollback write. Full replacements restore the entire original.
 The existing limitations for uncooperative writers, concurrent readers and
 power loss still apply.
 

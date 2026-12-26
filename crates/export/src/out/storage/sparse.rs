@@ -1,7 +1,7 @@
 //! One raw movie in a fresh journal. The first image is the staged movie,
 //! the second is the entire locked original, including logical zeroes.
-//! Only the successful in-place copy may skip equal blocks. Rollback can
-//! always restore the complete second image with the ordinary copier.
+//! Both publication and rollback may skip equal blocks. The complete
+//! second image remains available if recovery fails.
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
@@ -79,9 +79,13 @@ pub(super) fn backup(dst: &mut File, spool: &File, staged: u64) -> io::Result<(O
 }
 
 pub(super) fn install(dst: &mut File, spool: &mut File, changes: Vec<Range<u64>>) -> io::Result<()> {
+    copy_ranges(dst, spool, 0, changes)
+}
+
+pub(super) fn copy_ranges(dst: &mut File, spool: &mut File, base: u64, changes: Vec<Range<u64>>) -> io::Result<()> {
     for range in changes {
         dst.seek(SeekFrom::Start(range.start))?;
-        spool.seek(SeekFrom::Start(range.start))?;
+        spool.seek(SeekFrom::Start(base.checked_add(range.start).ok_or(io::ErrorKind::FileTooLarge)?))?;
         let len = range.end - range.start;
         if io::copy(&mut (&mut *spool).take(len), dst)? != len {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short movie patch"));
@@ -212,6 +216,30 @@ mod tests {
             assert_eq!(result.is_err(), edit);
             assert!(fs::read(path).unwrap() == if edit { new } else { old });
         }
+    }
+
+    #[test]
+    fn cancelling_an_identical_retry_never_rewrites_the_locked_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unchanged.mov");
+        let (old, _) = images();
+        let mut files = stage(&path, &old, &old);
+        let stop = AtomicBool::new(false);
+        let stamp = std::time::SystemTime::UNIX_EPOCH;
+        let result = files.publish_using(
+            Some(&stop),
+            |_| {},
+            |dst, spool, plan| {
+                assert!(matches!(&plan, Install::Changes(ranges) if ranges.is_empty()));
+                publish(dst, spool, plan)?;
+                dst.set_modified(stamp)?;
+                stop.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(crate::ExportError::Cancelled)));
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), stamp);
+        assert!(fs::read(path).unwrap() == old);
     }
 
     #[test]
