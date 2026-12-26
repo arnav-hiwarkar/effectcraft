@@ -1,42 +1,59 @@
 name: Unit
 on:
   push:
-    branches: ['10wh/unit*']
+    branches: ['10wh/unit-stack']
 permissions:
-  contents: write
+  contents: read
 defaults:
   run: { shell: 'bash -eo pipefail {0}' }
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: stack-raster, ref: 10wh/stack, cmd: 'cargo test --no-fail-fast -p effectcraft-raster -p effectcraft-color -p effectcraft-effects' }
-          - { name: stack-render, ref: 10wh/stack, cmd: 'cargo test --no-fail-fast -p effectcraft-render' }
-          - { name: stack-export, ref: 10wh/stack, cmd: 'cargo test --no-fail-fast -p effectcraft-export' }
-          - { name: stack-clippy, ref: 10wh/stack, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-raster -p effectcraft-color -p effectcraft-render -p effectcraft-effects -p effectcraft-export --all-targets -- -D warnings' }
-          - { name: stack-wasm, ref: 10wh/stack, cmd: 'rustup target add wasm32-unknown-unknown && cargo check -p effectcraft-export --target wasm32-unknown-unknown' }
+  stack:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    env: { CARGO_PROFILE_DEV_DEBUG: '0' }
+    env:
+      STACK_SHA: 689016fb906b9dfdd963f0e490007de41e7a83f2
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
-        with: { ref: '${{ matrix.ref }}', fetch-depth: 0 }
-      - run: |
+        with:
+          ref: ${{ env.STACK_SHA }}
+          persist-credentials: false
+      - name: Verify source and record inputs
+        id: source
+        run: |
+          test "$(git rev-parse HEAD)" = "$STACK_SHA"
+          mkdir evidence
+          {
+            git rev-parse HEAD
+            sha256sum Cargo.lock
+            rustc -Vv
+            cargo -V
+          } | tee evidence/source.txt
+      - name: Install build dependencies
+        id: deps
+        run: |
           sudo apt-get update -q
           sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
-      - uses: Swatinem/rust-cache@v2
-      - if: matrix.patch
+      # Keep one target directory on one runner. Run remaining suites even after a test failure.
+      - name: stack-raster
+        run: cargo test --no-fail-fast -p effectcraft-raster -p effectcraft-color -p effectcraft-effects 2>&1 | tee evidence/raster.txt
+      - name: stack-render
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: cargo test --no-fail-fast -p effectcraft-render 2>&1 | tee evidence/render.txt
+      - name: stack-export
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: cargo test --no-fail-fast -p effectcraft-export 2>&1 | tee evidence/export.txt
+      - name: stack-clippy
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         run: |
-          git fetch -q origin ${{ github.sha }}
-          git show ${{ github.sha }}:patches/${{ matrix.patch }}.patch > /tmp/lib.patch
-          mkdir /tmp/lib && cd /tmp/lib && git init -q && git remote add origin https://github.com/storytold/craft-libs
-          git fetch -q --depth 1 origin a754ce614e68eaa6f767c8ede383085666f89264 && git checkout -q FETCH_HEAD && git apply /tmp/lib.patch
-          mkdir -p ~/.cargo && echo 'paths = ["/tmp/lib/crates/video"]' >> ~/.cargo/config.toml
-      - run: (${{ matrix.cmd }}) 2>&1 | tee -a test.txt
-      - run: |
-          git fetch -q origin 10wh/unit && git show FETCH_HEAD:bench/publish.sh > publish.sh
-          bash publish.sh unit-${{ matrix.name }} test.txt
+          (cargo fmt --all --check && cargo clippy -p effectcraft-raster -p effectcraft-color -p effectcraft-render -p effectcraft-effects -p effectcraft-export --all-targets -- -D warnings) 2>&1 | tee evidence/clippy.txt
+      - name: stack-wasm
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: |
+          (rustup target add wasm32-unknown-unknown && cargo check -p effectcraft-export --target wasm32-unknown-unknown) 2>&1 | tee evidence/wasm.txt
+      - uses: actions/upload-artifact@v4
         if: always()
-        env: { GH_TOKEN: '${{ github.token }}' }
+        with:
+          name: unit-stack-${{ env.STACK_SHA }}
+          path: evidence/*.txt
+          if-no-files-found: error
