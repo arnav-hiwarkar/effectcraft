@@ -204,12 +204,13 @@ pub fn blend_beside(e: &mut Enc, backdrop: &GpuImage, body: &GpuImage, ring: &Gp
 }
 
 /// Styled-layer finish: move `canvas` toward `tmp` by `opacity` on the enabled channels.
-pub fn channel_mix(e: &mut Enc, canvas: &GpuImage, tmp: &GpuImage, channels: [bool; 3], opacity: f32) -> GpuImage {
+pub fn channel_mix(e: &mut Enc, canvas: &GpuImage, tmp: &GpuImage, channels: [bool; 3], opacity: f32, levels: Option<f32>) -> GpuImage {
     let mut p = Params::default();
     p.u[0] = [channels[0] as u32, channels[1] as u32, channels[2] as u32, 0];
-    p.f[0][0] = opacity;
-    let out = e.scratch(canvas.width, canvas.height);
+    p.f[0] = [opacity, levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0];
+    let mut out = e.scratch(canvas.width, canvas.height);
     e.pixels("channel_mix", &p, canvas, Some(tmp), &out, None);
+    out.levels = levels;
     out
 }
 

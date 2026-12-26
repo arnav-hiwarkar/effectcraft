@@ -1324,7 +1324,7 @@ impl<'a> Renderer<'a> {
 
     /// Does the adjustment layer cover every canvas pixel fully? The usual one does: a solid of
     /// the comp's size that was not moved, masked or matted.
-    fn adjusts_all(&self, ctx: &EvalCtx, layer: &Layer, (width, height): (u32, u32)) -> bool {
+    pub fn adjusts_all(&self, ctx: &EvalCtx, layer: &Layer, (width, height): (u32, u32)) -> bool {
         let LayerSource::Solid { item } = &layer.source else { return false };
         let Some(ItemKind::Solid(solid)) = self.project.item(*item).map(|i| &i.kind) else { return false };
         let masked = layer.masks().is_some_and(|m| {

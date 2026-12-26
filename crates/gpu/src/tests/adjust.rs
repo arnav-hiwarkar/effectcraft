@@ -383,4 +383,12 @@ fn adjustment_finish_rounds_like_a_separate_depth_pass() {
         assert_eq!(got.levels, Some(levels));
         assert_eq!(e.download(&got).unwrap(), e.download(&want).unwrap());
     }
+    let white = g.upload_image(&Image::filled(img.width, img.height, [1.0; 4])).unwrap();
+    for levels in [None, Some(255.0), Some(32768.0)] {
+        for opacity in [0.73, 1.0] {
+            let reference = ops::adjust_mix(&mut e, &canvas, &adjusted, (&white, [0, 0]), opacity, levels);
+            let direct = ops::channel_mix(&mut e, &canvas, &adjusted, [true; 3], opacity, levels);
+            assert_eq!(e.download(&direct).unwrap(), e.download(&reference).unwrap());
+        }
+    }
 }

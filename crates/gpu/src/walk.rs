@@ -389,7 +389,7 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
             warp_stack(e, img, &passes, &body, i, layer.blend_mode)
         })
     };
-    *canvas = ops::channel_mix(e, canvas, &tmp, bl.channels, opacity);
+    *canvas = ops::channel_mix(e, canvas, &tmp, bl.channels, opacity, None);
     Some(())
 }
 
@@ -628,12 +628,20 @@ fn draw_precomp(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas:
 /// the layer's blend mode when that isn't Normal. `None` = draw it on the CPU.
 fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut GpuImage) -> Option<()> {
     let opacity = r.layer_opacity(ctx, layer);
-    let Some(foot) = r.adjustment_footprint(ctx, layer) else { return Some(()) };
-    let window = adjustment::Window::prepare(e, r, ctx, layer, &foot, canvas)?;
-    let (mut below, [left, top]) = window.backdrop(e, canvas);
+    let size = (canvas.width, canvas.height);
+    let window = if adjustment::uniform(r, ctx, layer, size) {
+        None
+    } else {
+        let Some(foot) = r.adjustment_footprint(ctx, layer) else { return Some(()) };
+        Some(adjustment::Window::prepare(e, r, ctx, layer, &foot, canvas)?)
+    };
+    let (mut below, [left, top]) = match &window {
+        Some(win) => win.backdrop(e, canvas),
+        None => (canvas.clone(), [0, 0]),
+    };
     let (w, h) = (below.width, below.height);
-    let origin = window.origin;
-    let matte = window.matte;
+    let origin = window.as_ref().map_or([0, 0], |win| win.origin);
+    let covered = window.as_ref().map_or(size, |win| (win.matte.width, win.matte.height));
     let start = [-f64::from(left), -f64::from(top)];
     let pipe = r.pipe();
     // Effects run in the working space, not the linear blending space.
@@ -645,9 +653,7 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
     let (mut adjusted, offset, scale) = fx.finish()?;
     // A local stack must preserve its grid. Refuse any unexpected expansion
     // instead of interpreting its changed coordinates as canvas coordinates.
-    if (matte.width, matte.height) != (canvas.width, canvas.height)
-        && (offset != start || scale != r.opts.scale || (adjusted.width, adjusted.height) != (w, h))
-    {
+    if covered != size && (offset != start || scale != r.opts.scale || (adjusted.width, adjusted.height) != (w, h)) {
         return None;
     }
     // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
@@ -657,8 +663,8 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
     if adjusted.width != w || adjusted.height != h {
         return None;
     }
-    if (w, h) != (matte.width, matte.height) {
-        adjusted = e.crop(&adjusted, i64::from(origin[0] - left), i64::from(origin[1] - top), matte.width, matte.height);
+    if (w, h) != covered {
+        adjusted = e.crop(&adjusted, i64::from(origin[0] - left), i64::from(origin[1] - top), covered.0, covered.1);
     }
     if let Some(c) = pipe.to_blend() {
         adjusted = ops::convert(e, &adjusted, &c);
@@ -666,10 +672,17 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
     // draw_layers rounds after each 2D layer, but only after the entire 3D run.
     let levels = if layer.is_3d() { None } else { pipe.levels };
     *canvas = if layer.blend_mode == BlendMode::Normal {
-        ops::adjust_mix(e, canvas, &adjusted, (&matte, origin), opacity, levels)
+        match window {
+            Some(win) => ops::adjust_mix(e, canvas, &adjusted, (&win.matte, origin), opacity, levels),
+            // Keep c + (a - c) * opacity even at 100% for float rounding.
+            None => ops::channel_mix(e, canvas, &adjusted, [true; 3], opacity, levels),
+        }
     } else {
         // The adjusted comp is a layer in that mode over the comp below (#2618).
-        let iso = ops::matte(e, &adjusted, &matte, effectcraft_project::MatteKind::Alpha);
+        let iso = match window {
+            Some(win) => ops::matte(e, &adjusted, &win.matte, effectcraft_project::MatteKind::Alpha),
+            None => adjusted,
+        };
         ops::blend_at(e, canvas, (&iso, origin), layer.blend_mode, opacity, layer.id.0 as u32, levels)
     };
     Some(())

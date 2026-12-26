@@ -5,6 +5,19 @@ use effectcraft_project::GroupKind;
 
 use super::{Arc, BlendMode, Buf, Enc, EvalCtx, GpuImage, Layer, Renderer, ops, place_uploaded, track_matte};
 
+/// Share the CPU solid-grid proof. A failed probe must not run a stateful
+/// placement expression twice, including through parents or collapsed comps.
+pub(super) fn uniform(r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> bool {
+    r.depth() == 0
+        && r.opts.roi.is_none()
+        && r.opts.scale.is_finite()
+        && r.opts.scale > 0.0
+        && !layer.is_3d()
+        && layer.parent.is_none()
+        && !layer.props.any_prop(&mut |p| p.has_expression())
+        && r.adjusts_all(ctx, layer, size)
+}
+
 /// The same parameters and dimensions as effects::gaussian. A running box
 /// sum depends on the entire prefix through rounding, even beyond its taps.
 fn reach(ctx: &EvalCtx, layer: &Layer, scale: f64) -> Option<[u32; 2]> {
@@ -123,6 +136,24 @@ mod tests {
     use crate::tests::{Pattern, Scene, check, compare_at, gpu, n, opts, set, v3};
 
     #[test]
+    fn uniform_solid_rejects_fractional_edges_and_track_mattes() {
+        let mut scene = Scene::new(BitDepth::Bpc32);
+        let mut layer = scene.solid([0.1; 3], 97, 61);
+        layer.switches.adjustment = true;
+        let track = scene.footage(9, 7);
+        let id = scene.push(track);
+        let r = Renderer::new(&scene.p, &Pattern, opts());
+        let ctx = r.eval_ctx(scene.cid, Tick::ZERO).unwrap();
+        set(&mut layer, "transform/position", v3(48.5, 30.5));
+        assert!(uniform(&r, &ctx, &layer, (97, 61)));
+        set(&mut layer, "transform/position", v3(48.75, 30.5));
+        assert!(!uniform(&r, &ctx, &layer, (97, 61)));
+        set(&mut layer, "transform/position", v3(48.5, 30.5));
+        layer.track_matte = Some(TrackMatte { layer: id, kind: MatteKind::AlphaInverted });
+        assert!(!uniform(&r, &ctx, &layer, (97, 61)));
+    }
+
+    #[test]
     fn sampled_halos_add_along_each_axis_and_running_sums_decline() {
         let mut scene = Scene::new(BitDepth::Bpc32);
         let mut layer = scene.solid([1.0; 3], 15, 9);
@@ -170,7 +201,7 @@ mod tests {
             layer.switches.adjustment = true;
             layer.track_matte = Some(TrackMatte { layer: id, kind });
             layer.blend_mode = mode;
-            set(&mut layer, "transform/position", v3(92.25, 56.5));
+            set(&mut layer, "transform/position", v3(92.25, 31.5));
             set(&mut layer, "transform/opacity", n(73.0));
             scene.effect(&mut layer, "ec.blur.gaussian", &[("blurriness", n(3.5))]);
             scene.effect(&mut layer, "ec.color.tint", &[("amount", n(73.0))]);

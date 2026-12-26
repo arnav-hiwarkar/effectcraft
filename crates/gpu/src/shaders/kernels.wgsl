@@ -242,7 +242,7 @@ fn blend_beside(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // Styled layer finish: canvas `src` moves toward `aux` by the opacity, per enabled channel.
-// u[0].xyz = R/G/B switches; f[0].x = opacity.
+// u[0].xyz = R/G/B switches; f[0] = (opacity, levels, 1/levels, _).
 @compute @workgroup_size(16, 16)
 fn channel_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
@@ -263,7 +263,7 @@ fn channel_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (P.u[0].z == 0u) {
         v.z = c.z;
     }
-    textureStore(out, p, c + (v - c) * op);
+    store_q(p, c + (v - c) * op, P.f[0].y, P.f[0].z);
 }
 
 // 8/16 bpc: clamp premultiplied pixels to 0..1 (colour ≤ alpha) and round. f[0].x = levels.
