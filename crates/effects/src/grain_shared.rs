@@ -219,7 +219,7 @@ pub(crate) const MASKING_MODES: [&str; 4] = ["Luminance", "Inverted Luminance", 
 /// If Mask Size Differs options.
 pub(crate) const MASK_SIZE: [&str; 2] = ["Center", "Stretch to Fit"];
 
-const MASK_LAYER: &str = "blendWithOriginal/maskingLayer/maskLayer";
+pub(crate) const MASK_LAYER: &str = "blendWithOriginal/maskingLayer/maskLayer";
 
 /// The Blend with Original group, in Effect Controls order.
 pub(crate) fn blend_params() -> Vec<ParamSpec> {

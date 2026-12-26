@@ -92,17 +92,21 @@ impl GrainLook {
         .with_preset(pr.e("preset"))
     }
 
-    /// Apply Add Grain's Preset (a film-stock look on top of the controls).
-    fn with_preset(mut self, preset: u32) -> GrainLook {
-        // (intensity ×, size ×, softness +, saturation ×, monochrome)
-        let (ki, ks, soft, ksat, mono) = match preset {
+    // (intensity ×, size ×, softness +, saturation ×, monochrome)
+    fn preset(preset: u32) -> Option<(f32, f32, f64, f32, bool)> {
+        Some(match preset {
             1 => (0.6, 0.7, 0.2, 0.6, false),
             2 => (1.3, 1.8, 0.4, 0.8, false),
             3 => (1.8, 2.5, 0.8, 0.5, false),
             4 => (1.0, 0.6, 0.0, 1.0, false),
             5 => (1.6, 1.4, 0.3, 1.0, true),
-            _ => return self,
-        };
+            _ => return None,
+        })
+    }
+
+    /// Apply Add Grain's Preset (a film-stock look on top of the controls).
+    fn with_preset(mut self, preset: u32) -> GrainLook {
+        let Some((ki, ks, soft, ksat, mono)) = Self::preset(preset) else { return self };
         self.intensity *= ki;
         self.size *= ks;
         self.softness += soft;
@@ -132,9 +136,9 @@ impl GrainLook {
     /// Keep the outer softness gate before aspect scaling. A positive sigma
     /// can still choose three width-one boxes. Each such box copies its
     /// input and the two vertical transposes cancel exactly.
-    fn smoothing(&self, scale: f64) -> Option<(f64, f64)> {
-        let y = self.softness * scale;
-        let x = y * self.aspect as f64;
+    fn smoothing(softness: f64, aspect: f32, scale: f64) -> Option<(f64, f64)> {
+        let y = softness * scale;
+        let x = y * aspect as f64;
         let active = |sigma| sigma > 0.05 && box_radii(sigma, 3).into_iter().any(|r| r != 0);
         (y > 0.05 && (active(x) || active(y))).then_some((x, y))
     }
@@ -143,7 +147,7 @@ impl GrainLook {
     /// channel's size), softened by Softness, stretched by Aspect Ratio.
     pub(crate) fn planes(&self, w: usize, h: usize, size: f32, scale: f64, salt: u32) -> Vec<Plane> {
         let nch = if self.mono { 1 } else { 3 };
-        let smoothing = self.smoothing(scale);
+        let smoothing = Self::smoothing(self.softness, self.aspect, scale);
         (0..nch)
             .map(|k| {
                 let mut pl = Plane::new(w, h);
@@ -412,6 +416,33 @@ impl GrainGrid {
     }
 }
 
+/// These CPU effects depend on position, so they cannot share results by
+/// colour. They can render a subrectangle if given its original pixel grid.
+pub fn noise_accepts_window(id: &str, params: &crate::Params, scale: f64) -> bool {
+    match id {
+        "ec.noise.noise" | "ec.noise.noisealpha" | "ec.noise.noisehls" | "ec.noise.noisehlsauto" => true,
+        "ec.noise.addgrain" => {
+            // Preview edges, a fitted mask and blurred mattes keep the full canvas.
+            if params.get("viewingMode").is_some_and(|v| v.as_enum() != 2) {
+                return false;
+            }
+            if params.f("blendWithOriginal/amount") > 0.0
+                && (params.get(crate::grain_shared::MASK_LAYER).and_then(Value::as_layer).is_some() || params.f("blendWithOriginal/blurMatte") > 0.0)
+            {
+                return false;
+            }
+            let softness = params.f("tweaking/softness") + GrainLook::preset(params.e("preset")).map_or(0.0, |p| p.2);
+            let aspect = params.f("tweaking/aspectRatio").max(0.05) as f32;
+            GrainLook::smoothing(softness, aspect, scale).is_none()
+        }
+        _ => false,
+    }
+}
+
+fn noise_origin(ctx: &EffectCtx) -> (usize, usize) {
+    ctx.env.adjustment_window.map_or((0, 0), |r| (r.x as usize, r.y as usize))
+}
+
 fn add_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let look = GrainLook::from_params(ctx);
     // Viewing Mode (Final Output for projects saved before it existed).
@@ -444,11 +475,12 @@ fn add_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     // A real filter needs the entire noise field if even one pixel takes
     // grain. A fully restored or transparent frame consumes no samples.
     // Preserve the blend below even on hidden RGB and nonfinite weights.
-    let filtered = look.smoothing(b.scale).is_some()
+    let filtered = GrainLook::smoothing(look.softness, look.aspect, b.scale).is_some()
         && b.img.data.par_iter().enumerate().any(|(i, px)| px[3] > 0.0 && !matches!(keep_at(i), Some(t) if t >= 1.0));
     // Keep the dense fallback's zero fill for malformed plane lengths.
     let planes = (!rectangular || filtered).then(|| look.planes(w, h, size, b.scale, 101));
     let grid = GrainGrid::new(&look, size);
+    let (left, top) = noise_origin(ctx);
     let apply = |px: &mut Px, x: usize, y: usize| {
         let i = y * w.max(1) + x;
         let keep = keep_at(i);
@@ -460,6 +492,7 @@ fn add_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
             if let Some(planes) = &planes {
                 return planes[k].data.get(i).copied().unwrap_or(0.0);
             }
+            let (x, y) = (left + x, top + y);
             match grid {
                 Some(grid) => grid.sample(x, y, look.seed.wrapping_add(k as u32 * 101)),
                 None => look.noise_at(k, size, 101, x, y),
@@ -846,8 +879,11 @@ fn noise_alpha(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let seed = (ctx.params.f("randomSeed") as i64 as u32) ^ ctx.seed.wrapping_mul(0x2f1);
     let phase = ctx.params.f("noisePhase") as f32 / 360.0 + if kind >= 2 { ctx.time as f32 } else { 0.0 };
     let cycle = if ctx.params.b("noiseOptions/cycleNoise") { ctx.params.f("noiseOptions/cycle").round().max(1.0) as i64 } else { 0 };
+    let (left, top) = noise_origin(ctx);
     b.img.rows_mut().for_each(|(y, row)| {
+        let y = top + y;
         for (x, px) in row.iter_mut().enumerate() {
+            let x = left + x;
             let ph = if kind >= 2 { phase } else { phase.floor() };
             let mut n = phased_cycle(x as u32, y as u32, seed, ph, cycle);
             if kind % 2 == 1 {
@@ -897,8 +933,11 @@ fn noise_hls_core(ctx: &EffectCtx, mut b: Buf, phase: f32) -> Buf {
     let kind = ctx.params.e("noise");
     let gs = (ctx.params.f("grainSize") * b.scale).max(0.1) as f32;
     let seed = ctx.seed.wrapping_mul(0x51f3);
+    let (left, top) = noise_origin(ctx);
     b.img.rows_mut().for_each(|(y, row)| {
+        let y = top + y;
         for (x, px) in row.iter_mut().enumerate() {
+            let x = left + x;
             let (c, a) = unpremul(*px);
             if a <= 0.0 {
                 continue;
@@ -1119,6 +1158,71 @@ mod tests {
         assert_eq!(a.img, b.img);
         assert_ne!(a.img, c.img);
         assert!(a.img.data.iter().all(|p| (0.0..=1.0).contains(&p[0])));
+    }
+
+    #[test]
+    fn adjustment_windows_preserve_the_full_raster_noise_field() {
+        let mut source = Image::new(37, 23);
+        for (i, px) in source.data.iter_mut().enumerate() {
+            let a = ((i * 67) % 1024) as f32 / 1023.0;
+            *px = [0.21 * a, 0.57 * a, 0.9 * a, a];
+        }
+        for (id, controls) in [
+            ("ec.noise.noise", vec![("amount", num(23.0)), ("color", Value::Bool(true))]),
+            ("ec.noise.noisealpha", vec![("amount", num(29.0)), ("noise", Value::Enum(3))]),
+            ("ec.noise.noisehls", vec![("lightness", num(33.0)), ("noise", Value::Enum(1))]),
+            ("ec.noise.noisehlsauto", vec![("hue", num(52.0)), ("noise", Value::Enum(2)), ("grainSize", num(1.7))]),
+            ("ec.noise.addgrain", vec![("tweaking/size", num(2.0))]),
+            ("ec.noise.addgrain", vec![("preset", Value::Enum(2)), ("blendWithOriginal/amount", num(43.0))]),
+        ] {
+            let spec = crate::find(id).unwrap();
+            let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+            for (key, value) in controls {
+                params.values.insert(key.into(), value);
+            }
+            let scale = 0.5;
+            assert!(noise_accepts_window(id, &params, scale));
+            let render = |img, offset, adjustment_window| {
+                let env = crate::EffectEnv { adjustment_window, ..Default::default() };
+                let ctx = EffectCtx { params: &params, time: 0.173, layer_size: [74.0, 46.0], seed: 947, adjustment: true, env };
+                crate::apply(spec, &ctx, Buf { img, offset, scale }).img
+            };
+            // Fractional ROI offsets must not leak into the integer raster coordinates.
+            let full = render(source.clone(), [-3.25, -2.5], None);
+            assert_ne!(full, source, "{id}");
+            for (x, y) in [(0, 0), (11, 7), (24, 14)] {
+                let window = crate::AdjustmentWindow { x, y, canvas_width: source.width };
+                let crop = |img: &Image| img.crop(i64::from(x), i64::from(y), 13, 9);
+                let got = render(crop(&source), [-3.25 - f64::from(x), -2.5 - f64::from(y)], Some(window));
+                let expected = crop(&full);
+                assert_eq!(got.data.len(), expected.data.len());
+                for (a, b) in got.data.iter().zip(expected.data) {
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{id} at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grain_windows_decline_spatial_filters_preview_and_layer_reads() {
+        let id = "ec.noise.addgrain";
+        let spec = crate::find(id).unwrap();
+        let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+        params.values.insert("preset".into(), Value::Enum(3));
+        assert!(!noise_accepts_window(id, &params, 1.0));
+        assert!(noise_accepts_window(id, &params, 0.5));
+        params.values.insert("tweaking/aspectRatio".into(), num(2.0));
+        assert!(!noise_accepts_window(id, &params, 0.5));
+        params.values.insert("preset".into(), Value::Enum(0));
+        params.values.insert("viewingMode".into(), Value::Enum(0));
+        assert!(!noise_accepts_window(id, &params, 1.0));
+        params.values.insert("viewingMode".into(), Value::Enum(2));
+        params.values.insert("blendWithOriginal/amount".into(), num(60.0));
+        params.values.insert("blendWithOriginal/blurMatte".into(), num(2.0));
+        assert!(!noise_accepts_window(id, &params, 1.0));
+        params.values.insert("blendWithOriginal/blurMatte".into(), num(0.0));
+        params.values.insert(crate::grain_shared::MASK_LAYER.into(), Value::Layer(Some(7)));
+        assert!(!noise_accepts_window(id, &params, 1.0));
     }
 
     #[test]

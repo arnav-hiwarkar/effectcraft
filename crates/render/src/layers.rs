@@ -1209,7 +1209,12 @@ impl<'a> Renderer<'a> {
         if let Some(c) = self.pipe.from_blend() {
             color::convert(&mut below.img, &c);
         }
-        let mut adjusted = self.apply_effects(ctx, layer, below, true);
+        let mut adjusted = if seen == whole {
+            self.apply_effects(ctx, layer, below, true)
+        } else {
+            let window = effectcraft_effects::AdjustmentWindow { x: seen.x0, y: seen.y0, canvas_width: size.0 };
+            self.adjust_window(ctx, layer, below, window)
+        };
         // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
         if let Some((dx, dy)) =
             effectcraft_effects::adjustment_crop(adjusted.offset, o, (adjusted.img.width, adjusted.img.height), (width, height))
@@ -1266,15 +1271,24 @@ impl<'a> Renderer<'a> {
         if self.active_accel().is_some() || fx.any_prop(&mut |p| p.has_expression()) {
             return None;
         }
-        // Each effect reads what the one before it made.
-        fx.groups().filter(|g| g.enabled).try_fold(0u32, |reach, g| {
+        // Each effect reads what the one before it made. Noise needs the
+        // canvas coordinates even though it reads no neighbouring pixels.
+        let mut noise = false;
+        let reach = fx.groups().filter(|g| g.enabled).try_fold(0u32, |reach, g| {
             let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return None };
             if cache::pointwise_effect(effect) {
                 return Some(reach);
             }
             let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
+            if effectcraft_effects::noise_accepts_window(effect, &params, self.opts.scale) {
+                noise = true;
+                return Some(reach);
+            }
             Some(reach.saturating_add(effectcraft_effects::blur_reach(effect, &params, self.opts.scale)?))
-        })
+        })?;
+        // Do not introduce a different running-sum start into a formerly
+        // full-canvas blur mixed with grain.
+        (!noise || reach == 0).then_some(reach)
     }
 
     /// Does the adjustment layer cover every canvas pixel fully? The usual one does: a solid of
