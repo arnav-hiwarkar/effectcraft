@@ -233,12 +233,13 @@ impl Headers {
     }
 }
 
-/// At most one B between anchors. Seeing the next anchor early incurs
-/// exactly one debt, payable on the very next packet, even at drain.
+/// At most one B between anchors. If an anchor arrives early the next
+/// packet must contain the skipped picture, even during drain.
 #[derive(Default)]
 struct Order {
     missing: Option<u64>,
     saw_b: bool,
+    last_key: u64,
 }
 
 impl Order {
@@ -246,6 +247,9 @@ impl Order {
         let shown = u64::try_from(pts).map_err(|_| invalid("negative presentation time"))?;
         if (forced && !key) || (key && (shown != index || self.missing.is_some())) {
             return Err(invalid("missing or crossed IDR boundary"));
+        }
+        if key {
+            self.last_key = index;
         }
         if let Some(missing) = self.missing.take() {
             if !b || shown != missing {
@@ -293,7 +297,10 @@ impl Job {
         let preroll = install.preroll();
         let mut encoder = Encoder::start(install, &plan)?;
         let mut picture = Picture::black(&plan);
-        for _ in 0..preroll {
+        for index in 0..preroll {
+            if reorder {
+                picture.probe_motion(&plan, index);
+            }
             picture.bytes = encoder.write(picture.bytes, by)?;
         }
         let mut headers = if plan.codec == Codec::Hevc {
@@ -355,7 +362,12 @@ impl Job {
             let index = self.received;
             self.received += 1;
             let frame = index.checked_sub(self.preroll);
-            let forced = frame.is_some_and(|n| n.is_multiple_of(u64::from(self.plan.keyint)));
+            // Preserve the existing maximum-gap policy for zero-B jobs.
+            // Reordered jobs also require every scheduled cut at its exact PTS.
+            let interval = u64::from(self.plan.keyint);
+            let forced = frame.is_some_and(|n| {
+                n == 0 || index - self.order.last_key >= interval || (self.reorder && n.is_multiple_of(interval))
+            });
             self.order.accept(index, packet.pts, sample.key, sample.b, forced)?;
             if frame.is_none() {
                 continue;
