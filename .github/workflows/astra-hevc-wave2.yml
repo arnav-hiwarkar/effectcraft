@@ -33,6 +33,7 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --all-targets
+      - run: cargo clippy --example hevc_parallel --no-deps -- -D warnings
       - run: cargo build --release --example hevc_parallel
       - name: Decode parallel elementary streams independently
         run: |
@@ -42,4 +43,5 @@ jobs:
             kvazaar --version
             mkdir /tmp/movies
             /work/target/release/examples/hevc_parallel /usr/bin/kvazaar /tmp/movies
-            bash /work/examples/check-hevc-parallel.sh /tmp/movies'
+            bash /work/examples/check-hevc-parallel.sh /tmp/movies
+            /work/target/release/examples/hevc_parallel /usr/bin/kvazaar /tmp/movies /work/examples/check-hevc-parallel.sh measure'
