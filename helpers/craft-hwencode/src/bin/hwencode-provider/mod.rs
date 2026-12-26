@@ -454,16 +454,15 @@ pub fn run() -> Result<()> {
                         say(json!({"op":"encode.opened","job":id,"codec_config":config,
                             "delay":DELAY,"reorder":u32::from(job.reorder),"hardware":true,
                             "provider":install.api,"probe_frames":job.preroll,
-                            "profile":job.plan.profile,"bit_depth":job.plan.bit_depth,
-                            "requested_rate":install.rate.receipt(&job.plan),
                             // Only Job::open has validated both IDRs and checked that
                             // the same encoder is still running. Buffered input is
                             // not evidence of that many checked output packets.
                             "live_probe":{"kind":"forced_idr","codec":job.plan.codec_name(),
                                 "width":job.plan.width,"height":job.plan.height,
                                 "rate":job.plan.rate,"keyint":job.plan.keyint,
-                                "checked_packets":job.received}
-                        }))?;
+                                "checked_packets":job.received},
+                            "profile":job.plan.profile,"bit_depth":job.plan.bit_depth,
+                            "requested_rate":install.rate.receipt(&job.plan)}))?;
                         active = Some(job);
                     }
                     Err(e) => say(json!({"op":"error","job":id,"code":"unsupported","message":e.to_string()}))?,

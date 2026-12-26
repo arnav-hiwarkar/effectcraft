@@ -158,12 +158,12 @@ impl Input<'_> {
 /// Rate request prepared by the operator's bridge. This is not a driver measurement.
 #[derive(serde::Deserialize)]
 pub struct BridgeReceipt {
+    live_probe: Option<probe::LiveProbe>,
     provider: String,
     profile: String,
     bit_depth: u8,
     probe_frames: u32,
     requested_rate: BridgeRate,
-    live_probe: Option<probe::LiveProbe>,
 }
 
 #[derive(serde::Deserialize)]

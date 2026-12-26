@@ -416,7 +416,8 @@ impl VideoHelperEncoder {
                         r.bitrate_kbps
                     )
                 } else {
-                    if let Some(bridge) = &opened.bridge
+                    if params.bitrate_kbps > 0
+                        && let Some(bridge) = &opened.bridge
                         && bridge.confirmed_request(provider.name(), profile, r.bit_depth, params.bitrate_kbps).is_none()
                     {
                         return Err(HardwareRefusal::Declined("inconsistent provider rate receipt".into()));
@@ -430,10 +431,9 @@ impl VideoHelperEncoder {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }
             let description = if let Some(p) = plan {
-                let mode = adapter
-                    .provider
-                    .and_then(|provider| opened.bridge.as_ref()?.confirmed_request(provider.name(), profile, r.bit_depth, p.average))
-                    .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent provider rate receipt".into()))?;
+                let mode = adapter.provider.and_then(|provider| {
+                    opened.bridge.as_ref()?.confirmed_request(provider.name(), profile, r.bit_depth, p.average)
+                }).ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent provider rate receipt".into()))?;
                 format!("{description}, {}-bit, {mode} request {} kbps, 5% video size guard, driver controls unverified", r.bit_depth, p.average)
             } else {
                 description
@@ -463,10 +463,10 @@ impl HardwareJob for Job<'_> {
         self.description.clone()
     }
     fn on_hardware(&self) -> bool {
-        self.opened.hardware
+        self.opened.hardware && self.opened.bridge.is_none()
     }
-    fn hardware_execution_unverified(&self) -> bool {
-        self.opened.bridge.is_some()
+    fn uses_hardware_api(&self) -> bool {
+        self.opened.hardware
     }
     fn quality_point(&self) -> Option<(&'static str, u16)> {
         self.opened.vt_quality_permille.map(|q| ("VT quality", q))
