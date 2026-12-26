@@ -117,3 +117,66 @@ This covers filter semantics only. Driver latency, encoder output,
 quality and whole-job speed remain unmeasured. Recheck on each target
 installation, including whether output appears before another input is
 needed, and include refused attempts in short-job timings.
+
+## Skip encoder submissions during an immutable hold
+
+Insert `hold-` before an AMF or QSV preset in a fixed-QP trial, for example
+`qsv-hold-lp7-cqp` or `amf-hold-speed-cqp`. Use HEVC Main or Main10 and
+a key interval from 2 through 240. Keep the original bitrate fallback
+and project quality. This trial cannot be combined with `clone-` or VBR.
+Compare against the same selector without `hold-`, with
+`EFFECTCRAFT_RETAIN_SURFACE=1` in both runs to isolate encoder work.
+The trial itself enables retained input. No helper protocol change is needed.
+
+The ordinary repeat request avoids a host upload while the encoder still
+processes each frame. The trial can skip that request too. It requires
+consecutive submissions of the same immutable semiplanar allocation.
+A fresh upload, planar picture or change of allocation ends the hold.
+There is no image similarity threshold, hash match or cross-job cache.
+
+[HEVC random access in RFC 7798](https://www.rfc-editor.org/rfc/rfc7798.html#section-1.1.2)
+distinguishes IDR boundaries from open-GOP access points. The host collects
+one complete group beginning with an IDR and waits for an actual second
+IDR before replay. It admits one base-layer IDR or TRAIL slice per sample
+with an optional leading delimiter. Extra data such as timing SEI, a
+discard-prior flag, or more than 8 MiB of group and parked packet payload
+prevents that splice. The verified fixed-QP session has zero reorder.
+
+The second IDR and any following packets in that reply batch stay pending.
+Every new repeat takes one packet from the first group, starting at its IDR
+and cycling in decode order. On a change or flush, release the pending IDR
+first, even halfway through a cycle. All submitted pictures behind it at
+the moment replay started had the same input. The helper keeps its own
+physical clock. Check each physical timestamp before shifting by the exact
+number of added samples. Movie timestamps advance in the original rational
+time base. The frame count, slice checks, key interval and 5% byte guard
+cover the resulting movie, including replay. A static image can easily
+undershoot that budget and fail publication.
+
+The final receipt reports the subset of retained frames that avoided an
+encoder submission. Never add that subset to the retained total. For a
+movie with N frames and R replayed, the submission ratio including preroll
+is (N + 11) / (N − R + 11). Count declined sessions and failed exports
+separately. No throughput, quality or successful admission is established.
+
+| Illustrative input | Key interval | Replayed | Submission ratio |
+| --- | ---: | ---: | ---: |
+| 600-frame still | 30 | 560 | 11.98× |
+| 600-frame still | 60 | 530 | 7.54× |
+| 180 frames with a 126-frame hold starting at 27 | 30 | 83 | 1.77× |
+| Same hold | 60 | 23 | 1.14× |
+| 300 distinct frames | 30 | 0 | 1.00× |
+
+These are queue calculations assuming a clean IDR every interval, eight
+frames of lag, replies in pairs, perfect surface retention and no other
+refusals. The still is a positive control. Even there, reaching 10× wall
+speed at 11.98× fewer submissions would require over 98% of baseline time
+to scale with submissions, before accounting for the cost of replay.
+
+For device validation, include a one-frame pulse between long holds, cuts
+at every phase of replay, a mid-cycle end, fractional frame rates and
+nonrepeating audio. Decode and seek from every inserted and resumed IDR.
+Compare each held reconstruction against its corresponding original group
+sample, then check the transition frame and audio alignment. Reject stale
+pixels, a dropped pulse, timestamp drift, byte-budget failure or a quality
+regression. Measure through publication, including startup and drain.
