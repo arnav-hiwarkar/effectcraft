@@ -2410,12 +2410,13 @@ impl MediaPool {
 fn same_movie(path: &str, movie: &[u8]) -> bool {
     use std::io::Read;
 
-    let fits = |m: std::fs::Metadata| m.is_file() && m.len() == movie.len() as u64;
-    if !std::fs::metadata(path).is_ok_and(fits) {
+    let fits = |m: &std::fs::Metadata| m.is_file() && m.len() == movie.len() as u64;
+    if !std::fs::metadata(path).as_ref().is_ok_and(fits) {
         return false;
     }
     let Ok(mut file) = std::fs::File::open(path) else { return false };
-    if !file.metadata().is_ok_and(fits) {
+    let Ok(before) = file.metadata() else { return false };
+    if !fits(&before) {
         return false;
     }
     let mut buf = vec![0; 64 * 1024];
@@ -2425,7 +2426,7 @@ fn same_movie(path: &str, movie: &[u8]) -> bool {
             return false;
         }
     }
-    matches!(file.read(&mut buf[..1]), Ok(0))
+    matches!(file.read(&mut buf[..1]), Ok(0)) && FileStamp::native(path) == Some(FileStamp::of_metadata(&before))
 }
 
 impl FootageSource for MediaPool {
@@ -2433,13 +2434,15 @@ impl FootageSource for MediaPool {
         if footage.kind != FootageKind::Video || footage.missing || footage.has_audio {
             return false;
         }
+        if !crate::probe::probe_bytes(&footage.path, movie.clone()).is_ok_and(|native| native == *footage) {
+            return false;
+        }
         // In-memory media shadows a disk file of the same name, just as in read_file.
         let supplied = lock(&self.inner.files).get(&footage.path).cloned();
-        let same = match supplied {
+        match supplied {
             Some(bytes) => Arc::ptr_eq(&bytes, movie) || bytes == *movie,
-            None => same_movie(&footage.path, movie),
-        };
-        same && crate::probe::probe_bytes(&footage.path, movie.clone()).is_ok_and(|native| native == *footage)
+            None => same_movie(&footage.path, movie) && !lock(&self.inner.files).contains_key(&footage.path),
+        }
     }
 
     fn set_conform_folder(&self, folder: Option<std::path::PathBuf>) {

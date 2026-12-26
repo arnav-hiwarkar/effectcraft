@@ -123,7 +123,9 @@ impl ProResIntermediate {
         }
         let mut expected = Comp::new(w, h, self.rate, f.duration);
         let mut project = Project { next_id: layer.id.0, ..Default::default() };
-        expected.layers.push(build::layer(&mut project, &expected, &layer.name, layer.source.clone(), self.size, None));
+        let mut plain = build::layer(&mut project, &expected, &layer.name, layer.source.clone(), self.size, None);
+        plain.label = source.label;
+        expected.layers.push(plain);
         *comp == expected && job.footage.matches_movie(item, f, &self.movie)
     }
 
