@@ -167,13 +167,16 @@ impl<'a> WarpSource<'a> {
                 return false;
             }
             let Some(mut inv) = m.inverse().filter(affine) else { return false };
-            let Some(at) = Landing::new((dst.width, dst.height), self.src, m, None) else { continue };
+            let Some(mut at) = Landing::new((dst.width, dst.height), self.src, m, None) else { continue };
             if at.cols.is_empty() || at.y.is_empty() {
                 continue;
             }
-            let depth = warp_level(m, &mut inv, self.src.width, self.src.height);
+            let (depth, level) = level_geometry(m, &mut inv, self.src.width, self.src.height);
             if !affine(&inv) {
                 return false;
+            }
+            if depth > 0 && !at.tighten(&inv, level, (dst.width, dst.height), false) {
+                continue;
             }
             let (img, tiles) = self.level_at(depth);
             let skip_clear = opts.sampling == Sampling::Bilinear && !is_whole_shift(&inv);
@@ -423,7 +426,7 @@ impl Steps {
         // Positions only grow or only shrink along a row, so where the last one is in the square the
         // ones before it are too, however they were rounded.
         let end = at(n);
-        let inside = |p: f64, tap: usize, size: u32| p >= 0.0 && p as usize / side == tap / side && p as usize + 1 < size as usize;
+        let inside = |p: f64, tap: usize, size: u32| p >= 0.0 && p < f64::from(size) - 1.0 && p as usize / side == tap / side;
         if inside(end.x, x, size.0) && inside(end.y, y, size.1) { n } else { 0 }
     }
 }
@@ -438,7 +441,7 @@ fn sample_bilinear_fast(img: &Image, clear: &ClearTiles, x: f64, y: f64) -> Opti
     // (from 0 up the conversion rounds down; x86-64's baseline has no instruction for `floor`)
     if fx >= 0.0 && fy >= 0.0 {
         let (xi, yi) = (fx as usize, fy as usize);
-        if xi + 1 < w && yi + 1 < h {
+        if xi < w.saturating_sub(1) && yi < h.saturating_sub(1) {
             if clear.is_clear(img, xi, yi) {
                 return None;
             }
@@ -826,14 +829,21 @@ impl<S: AsRef<Image>> Warp<S> {
             return Planned::Nothing;
         }
         let Some(mut inv) = m.inverse().filter(|_| !opts.mode.is_stencil() && !img.is_empty()) else { return Planned::Now(src) };
-        let Some(Landing { x, y, cols }) = Landing::new((width, height), img, m, opts.clip) else { return Planned::Nothing };
-        let mut reduced = None;
-        for _ in 0..warp_level(m, &mut inv, img.width, img.height) {
-            reduced = Some(half(reduced.as_ref().unwrap_or(img)));
-        }
+        let Some(mut at) = Landing::new((width, height), img, m, opts.clip) else { return Planned::Nothing };
+        let (depth, level) = level_geometry(m, &mut inv, img.width, img.height);
         // (once the inverse is the smaller size's: an extreme one may overflow on the way)
-        if !inv.is_affine() {
+        if !inv.is_affine() || !inv.0.iter().flatten().all(|v| v.is_finite()) {
             return Planned::Now(src);
+        }
+        // A clipped diagonal can have an empty footprint even with a large
+        // bounding box. Establish that before filtering any source pixels.
+        if depth > 0 && !at.tighten(&inv, level, (width, height), opts.clip.is_some()) {
+            return Planned::Nothing;
+        }
+        let Landing { x, y, cols } = at;
+        let mut reduced = None;
+        for _ in 0..depth {
+            reduced = Some(half(reduced.as_ref().unwrap_or(img)));
         }
         let clear = (opts.sampling == Sampling::Bilinear && !is_whole_shift(&inv)).then(|| match &reduced {
             Some(small) => Arc::new(ClearTiles::new(small)),
@@ -1777,6 +1787,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_diagonal_miss_does_not_build_levels_or_change_the_weight_of_a_visible_pose() {
+        let src = test_image(2049, 17, 5);
+        let size = (129, 97);
+        let turn = Mat3::rotate_deg(45.0) * Mat3::scale(vec2(0.25, 0.25));
+        let miss = Mat3::translate(vec2(-133.5, -12.25)) * turn;
+        let visible = Mat3::translate(vec2(-133.5, -61.25)) * turn;
+        let opts = WarpOpts { mode: BlendMode::Screen, opacity: 0.7, ..Default::default() };
+        let known = || Known { bytes: || None, clear: || None };
+        let mut got = test_image(size.0, size.1, 8);
+        let original = got.clone();
+        let mut source = WarpSource::new(&src);
+        HALF_CALLS.set(0);
+        assert!(matches!(Warp::plan(size, Borrowed(&src), known(), &miss, &opts, None), Planned::Nothing));
+        assert!(source.blend_shutter(&mut got, &[miss, miss], &opts));
+        assert_eq!(HALF_CALLS.get(), 0);
+        assert_eq!(got, original);
+
+        let poses = [miss, visible, miss];
+        assert!(source.blend_shutter(&mut got, &poses, &opts));
+        assert!(HALF_CALLS.get() > 0);
+        let mut sum = Image::new(size.0, size.1);
+        for m in &poses {
+            accumulate_warp(&mut sum, &src, m, opts.sampling, 1.0 / poses.len() as f32);
+        }
+        let mut expected = original.clone();
+        expected.blend_from(&sum, opts.mode, opts.opacity, opts.seed);
+        assert_ne!(expected, original);
+        assert_eq!(got, expected);
+
+        let Planned::Later(warp) = Warp::plan(size, Borrowed(&src), known(), &visible, &opts, None) else { panic!("visible diagonal") };
+        let mut deferred = original.clone();
+        draw_warps(&mut deferred, &[*warp]);
+        let mut direct = original;
+        composite_warp(&mut direct, &src, &visible, &opts);
+        assert_eq!(deferred, direct);
     }
 
     #[test]
