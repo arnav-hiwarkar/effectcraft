@@ -590,7 +590,8 @@ pub(crate) struct Cx<'a> {
     /// [`Renderer::partial`]
     partial: std::sync::atomic::AtomicBool,
     pub job: &'a Job<'a>,
-    pub project: Project,
+    pub project: Arc<Project>,
+    pub(crate) planned_expr: std::sync::OnceLock<Option<Box<dyn effectcraft_render::ExprHost>>>,
     object_matte_warning: std::sync::Once,
     /// Processed layer buffers shared by the job's frames, as the viewer's layer cache: static
     /// and transform-only layers render once per job (the GPU compositor then uploads them
@@ -809,7 +810,8 @@ impl<'a> Cx<'a> {
             vector_failure: Default::default(),
             partial: Default::default(),
             job,
-            project,
+            project: Arc::new(project),
+            planned_expr: Default::default(),
             object_matte_warning: std::sync::Once::new(),
             caches,
             previews: job.options.kept.and_then(|cache| cache.previews.as_ref()),
@@ -1175,7 +1177,10 @@ impl<'a> Cx<'a> {
             r.vector_failure = Some(&self.vector_failure);
         }
         r.partial = Some(&self.partial);
-        r.expr = self.job.expr;
+        r.expr = match self.planned_expr.get() {
+            Some(Some(host)) => Some(host.as_ref()),
+            _ => self.job.expr,
+        };
         r.accel = self.job.accel;
         r.cache = Some(self.caches.of(on));
         // (a read that fails unnoticed may make a picture a one-off)
