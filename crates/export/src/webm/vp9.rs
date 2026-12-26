@@ -68,6 +68,26 @@ impl Lane {
         }
     }
 
+    /// CPU RGBA can have changing colour and stationary coverage. Borrow the
+    /// saved luma only after comparing every alpha byte, including odd edges.
+    pub(super) fn encode_coverage(&mut self, rgba: &[u8], neutral: &[u8]) -> Result<EncodedFrame> {
+        let cfg = self.encoder.config();
+        let count = (cfg.width as usize).checked_mul(cfg.height as usize).ok_or_else(|| ExportError::Encode("VP9 coverage size overflow".into()))?;
+        let pixels = rgba.as_chunks::<4>().0.get(..count).ok_or_else(|| ExportError::Encode("short VP9 coverage input".into()))?;
+        let saved = self.prefix.as_ref().map(|prefix| &prefix.source).or(match &self.sample {
+            Some(Sample::Stable { source, .. }) => Some(source),
+            _ => None,
+        });
+        if let Some(source) = saved
+            && pixels.iter().map(|p| p[3]).eq(source[0].iter().copied())
+        {
+            let source = Arc::clone(source);
+            return self.encode(&source[0], neutral, neutral);
+        }
+        let y: Vec<_> = pixels.iter().map(|p| p[3]).collect();
+        self.encode(&y, neutral, neutral)
+    }
+
     pub(super) fn encode(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<EncodedFrame> {
         if !self.enabled {
             return Ok(self.encoder.encode_frame(y, u, v, false));
@@ -293,6 +313,27 @@ mod tests {
         }
         lane.prefix.as_mut().unwrap().packets[0].data[0] ^= 1;
         assert!(matches!(lane.encode(&[16; 256], &c, &c), Err(ExportError::Encode(_))));
+    }
+
+    #[test]
+    fn varying_rgb_and_last_pixel_coverage_follow_the_reference_alpha_stream() {
+        let cfg = EncoderConfig { width: 17, height: 9, quality: 100, keyframe_interval: 6, ..Default::default() };
+        let mut serial = Vp9Encoder::new(cfg.clone());
+        let mut lane = Lane::new(&cfg, true);
+        let mut rgba = [255; 17 * 9 * 4];
+        for i in 0..14 {
+            for p in rgba.as_chunks_mut::<4>().0 {
+                p[0] = i * 9;
+            }
+            if i == 7 {
+                *rgba.last_mut().unwrap() = 0;
+            }
+            let (y, u, v) = craft_video::vp9::alpha_to_yuv420(&rgba, 17, 9);
+            let expected = serial.encode_frame(&y, &u, &v, false);
+            let actual = lane.encode_coverage(&rgba, &[128; 9 * 5]).unwrap();
+            assert_eq!((actual.key, actual.data), (expected.key, expected.data));
+        }
+        assert!(lane.hits > 0);
     }
 
     #[test]
