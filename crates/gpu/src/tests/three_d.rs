@@ -243,6 +243,43 @@ fn the_gpu_draws_classic_3d_runs_itself() {
 }
 
 #[test]
+fn packed_matte_windows_match_dense_gpu_planes_including_empty_and_inverted() {
+    let Some(g) = gpu() else { return };
+    if !g.context().has_kernel("classic3d") {
+        return;
+    }
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        let mut s = scene(depth);
+        for (i, kind) in [MatteKind::Alpha, MatteKind::LumaInverted, MatteKind::AlphaInverted, MatteKind::Luma].into_iter().enumerate() {
+            let x = 20.0 + 40.0 * i as f64;
+            let mut mask = s.solid([0.2, 0.7, 0.3], 11 + i as u32, 17);
+            mask.switches.video = false;
+            mask.switches.three_d = i % 2 == 0;
+            let mx = if i == 2 { -70.0 } else { x + 2.25 };
+            set(&mut mask, "transform/position", Value::Vec3([mx, 48.5, 0.0]));
+            let mut fill = three_d(s.solid([0.8, 0.2, 0.4], 36, 65), [x, 50.0, 0.0], 0.0);
+            fill.track_matte = Some(TrackMatte { layer: s.push(mask), kind });
+            s.push(fill);
+        }
+        let r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
+        let run = r.visible_layers(&ctx);
+        let compact = r.prepare_3d_run_windowed(&ctx, &run, (W, H)).unwrap();
+        let dense = r.prepare_3d_run(&ctx, &run, (W, H)).unwrap();
+        let stored = compact.planes.iter().map(|p| p.matte.as_ref().unwrap().values.len()).sum::<usize>();
+        assert!(stored > 0 && stored < (W * H) as usize);
+        let mut e = crate::context::Enc::new(g.context());
+        let canvas = e.image(W, H);
+        let actual = crate::classic3d::draw_run(&mut e, &compact, &canvas).expect("compact run fits the GPU");
+        let reference = crate::classic3d::draw_run(&mut e, &dense, &canvas).expect("dense run fits the GPU");
+        let a = e.download(&actual).unwrap();
+        let b = e.download(&reference).unwrap();
+        assert!(b.data.iter().any(|p| p[3] > 0.0));
+        assert_eq!(a.data, b.data, "{depth:?}");
+    }
+}
+
+#[test]
 fn moving_text_reuses_only_submitted_atlases_and_repaints_changed_ink() {
     let Some(g) = gpu() else { return };
     let device = g.context().without_kernel("pointwise");

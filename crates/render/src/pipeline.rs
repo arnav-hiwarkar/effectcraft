@@ -20,6 +20,8 @@ use super::{
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_project::LayerId;
 
+mod marks;
+
 /// Coordinate space and stack range shared by CPU and accelerated effect evaluation.
 #[derive(Clone, Copy)]
 pub(crate) struct EffectStack {
@@ -2481,6 +2483,11 @@ impl<'a> Renderer<'a> {
                 let mut out = r.effect_space_stack(ctx, layer, Arc::unwrap_or_clone(input), stack, None);
                 out.rebase([-origin[0], -origin[1]]);
                 return Some(out);
+            }
+            if timing.is_none()
+                && let Some(buf) = r.solid_marks(ctx, layer)
+            {
+                return Some(buf);
             }
             // (the picture a layer that holds still is made of is not wanted again)
             let source = if nested.is_some() { Renderer { job: None, part: None, ..*r } } else { Renderer { ..*r } };
