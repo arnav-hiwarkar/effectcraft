@@ -375,9 +375,9 @@ pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut
         // provider that still needs placement. Inversion keeps its exterior.
         let matte3d = solo_matte(ctx, l).map(|(solo, active)| {
             let mask = if active { layer_window(r, ctx, &[&solo], out) } else { None };
-            mask.unwrap_or_else(|| Resolved::clear((0, 0))).coverage()
+            mask.unwrap_or_else(|| Resolved::clear((0, 0))).landing()
         });
-        r.composite_projected(ctx, l, iso.coverage(), canvas, matte3d);
+        r.composite_projected(ctx, l, iso.landing(), canvas, matte3d);
     }
 }
 

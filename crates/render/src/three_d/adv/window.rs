@@ -3,7 +3,6 @@
 //! infinite depth. Keep that exterior implicit through the shutter sum.
 
 use super::{Image, Scene, Target, raster, resolve};
-use crate::layers::Coverage;
 use rayon::prelude::*;
 
 pub(super) struct Resolved {
@@ -43,8 +42,8 @@ impl Resolved {
         full
     }
 
-    pub fn coverage(self) -> Coverage {
-        Coverage::at(self.image, self.x, self.y)
+    pub fn landing(self) -> (Image, u32, u32) {
+        (self.image, self.x, self.y)
     }
 
     /// The main scene remains in canvas coordinates. Outside this window
