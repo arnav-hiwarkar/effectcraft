@@ -6,6 +6,9 @@ Preparation trims transparent margins after masking, before the first blur,
 using the same pixel grid as an ordinary render. Even when the first radius
 animates, the mask can be shared. Placement and its shutter samples stay live.
 Small solids are budgeted against their own dimensions even on a UHD canvas.
+A visible fill may read a hidden track matte. Directly referenced masked blur
+providers participate once, even if several fills use the same provider.
+They remain outside the visible layer stack.
 
 Set `EFFECTCRAFT_TESSERA_LICM=1` for the broader experiments below or
 `EFFECTCRAFT_TESSERA_LICM=0` to disable all preparation. If that variable is

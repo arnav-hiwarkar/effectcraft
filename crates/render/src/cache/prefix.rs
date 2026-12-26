@@ -259,7 +259,24 @@ impl Renderer<'_> {
                 let _ = plan.backdrop.set(backdrop);
             }
         }
-        for layer in visible {
+        // A hidden track matte is absent from visible_layers but its
+        // consumer still calls layer_buf. Only follow direct references,
+        // never add providers to the backdrop or evaluate fill expressions.
+        let mut candidates = visible;
+        let shown = candidates.len();
+        for i in 0..shown {
+            let fill = candidates[i];
+            if !fill.is_3d()
+                && fill.is_active_at(*b)
+                && let Some((provider, _)) = self.track_matte(&ctx, fill)
+                && provider.is_active_at(*a)
+                && masked_blur_candidate(provider)
+                && !candidates.iter().any(|&other| std::ptr::eq(other, provider))
+            {
+                candidates.push(provider);
+            }
+        }
+        for (i, layer) in candidates.into_iter().enumerate() {
             if attempts == MAX_ATTEMPTS || room == 0 || started.elapsed() >= PLAN_WINDOW {
                 break;
             }
@@ -270,7 +287,7 @@ impl Renderer<'_> {
             {
                 continue;
             }
-            let masked_only = masked_only || room < estimate;
+            let masked_only = masked_only || room < estimate || i >= shown;
             if masked_only && !masked_blur_candidate(layer) {
                 continue;
             }

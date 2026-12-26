@@ -186,6 +186,42 @@ fn a_moving_solid_can_share_the_static_mask_before_its_first_animated_blur() {
 }
 
 #[test]
+fn two_visible_fills_share_a_hidden_masked_blur_without_drawing_it_as_a_layer() {
+    use effectcraft_project::{MatteKind, TrackMatte};
+
+    let (mut p, id) = sparse_blur();
+    let comp = p.comp(id).unwrap().clone();
+    let provider = &comp.layers[0];
+    let t = comp.frame_duration();
+    p.comp_mut(id).unwrap().layers[0].switches.video = false;
+    for kind in [MatteKind::Alpha, MatteKind::LumaInverted] {
+        let solid = Solid { color: [0.9, 0.4, 0.1], width: 41, height: 29, pixel_aspect: 1.0 };
+        let item = p.add_item("Fill", Label::Red, None, ItemKind::Solid(solid));
+        let mut fill = build::layer(&mut p, &comp, "Fill", LayerSource::Solid { item }, (41, 29), None);
+        fill.track_matte = Some(TrackMatte { layer: provider.id, kind });
+        p.comp_mut(id).unwrap().layers.push(fill);
+    }
+    let plan = EffectPlan::masked_blurs(p.comp(id).unwrap()).unwrap();
+    let cache = LayerCache::default();
+    let r = renderer(&p, &cache, &plan);
+    let ctx = r.eval_ctx(id, t).unwrap();
+    let times = [Tick::ZERO, t];
+    MASKED_SOURCE_BUILDS.set(0);
+    r.prepare_effects(id, &times);
+    assert_eq!(MASKED_SOURCE_BUILDS.get(), 1, "one source shared by both fills");
+    let matte = &ctx.comp.layers[0];
+    assert!(r.planned_input(&ctx, matte).is_some());
+    r.layer_buf(&ctx, matte).unwrap();
+    assert_eq!(MASKED_SOURCE_BUILDS.get(), 1, "the matte read must use the prepared mask");
+    let reference = Renderer::new(&p, &NoFootage, r.opts);
+    let frames = times.map(|at| r.comp_frame_cpu(id, at));
+    assert_ne!(frames[0], frames[1]);
+    for (frame, at) in frames.iter().zip(times) {
+        assert_eq!(frame, &reference.comp_frame_cpu(id, at));
+    }
+}
+
+#[test]
 fn eviction_never_pins_or_rebuilds_a_speculative_input() {
     let (p, id) = scene("ec.noise.noise");
     let (cache, plan) = (LayerCache::default(), EffectPlan::default());
