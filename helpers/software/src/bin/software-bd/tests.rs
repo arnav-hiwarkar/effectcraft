@@ -51,6 +51,27 @@ fn one_dominated_scene_survives_a_strong_geometric_mean() {
 }
 
 #[test]
+fn faster_and_smaller_at_every_knot_can_still_cost_more_between_knots() {
+    let mut corpus = experiment("kvazaar", true);
+    let scene = corpus.scenes.get_mut("footage4k").unwrap();
+    scene.base.sort_by_key(|p| p.kbps);
+    scene.candidate.sort_by_key(|p| p.kbps);
+    scene.base.truncate(4);
+    scene.candidate.truncate(4);
+    for (point, bytes) in scene.candidate.iter_mut().zip([99, 199, 210, 790]) {
+        point.bytes = 20 * bytes;
+        point.micros = Some(40);
+    }
+    assert!(scene.candidate.iter().zip(&scene.base).all(|(b, a)| b.bytes < a.bytes));
+    let delta = curve::compare(&scene.base, &scene.candidate, 0).unwrap();
+    assert!(delta.log_rate < 0.0);
+    // Independent SciPy PchipInterpolator of log bytes, maximized on [30, 33].
+    assert!((100.0 * delta.peak.log_rate.exp_m1() - 11.669842675282446).abs() < 1e-9);
+    assert!((delta.peak.quality - 30.57534969).abs() < 1e-6);
+    assert_eq!(evaluate(corpus, Mode::Promotion), Verdict::Hold);
+}
+
+#[test]
 fn fallback_and_unpaired_measurements_cannot_enter_a_curve() {
     let args = ["aom-av1".into(), "a".repeat(40), "b".repeat(64)];
     let run = Run::parse(&args).unwrap();
@@ -99,6 +120,16 @@ fn a_single_perceptual_regression_vetoes_equal_psnr_without_timing_claims() {
         }
         assert_eq!(evaluate(worse, run.mode), Verdict::Regression);
     }
+    // A single local VMAF loss at a measured knot amid wins on both sides.
+    let mut crossing = corpus.clone();
+    let scene = crossing.scenes.get_mut("moving").unwrap();
+    for (point, shift) in scene.candidate.iter_mut().zip([0.0, 0.4, -0.1, 0.4, 0.4, 0.0]) {
+        point.quality[3] += shift;
+    }
+    let delta = curve::compare(&scene.base, &scene.candidate, 3).unwrap();
+    assert!(delta.log_rate < 0.0 && delta.peak.log_rate > 0.0);
+    assert_eq!(evaluate(crossing, run.mode), Verdict::Hold);
+
     corpus.scenes.get_mut("moving4k").unwrap().base.truncate(3);
     assert_eq!(evaluate(corpus, run.mode), Verdict::Hold);
 }

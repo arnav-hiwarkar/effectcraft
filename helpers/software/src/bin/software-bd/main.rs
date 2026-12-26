@@ -199,6 +199,7 @@ fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
     let mut kill = false;
     let mut excessive_rate = false;
     let mut complete = true;
+    let mut local_regression = false;
     let mut cases = BTreeSet::new();
     let mut rate_sum = [0.0; 5];
     let mut speed_sum = [0.0; 5];
@@ -236,7 +237,13 @@ fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
                     continue;
                 }
             };
-            let curve::Delta { low, high, log_rate, log_speed } = delta;
+            let curve::Delta { low, high, log_rate, peak, log_speed } = delta;
+            let penalty = peak.log_rate.exp_m1() * 100.0;
+            println!("{scene} {plane} peak fitted rate {penalty:+.6}% at quality {:.6}", peak.quality);
+            if peak.log_rate > EPS && log_rate <= EPS {
+                eprintln!("HOLD {scene} {plane} local rate penalty despite nonpositive BD-rate, sample near {:.6}", peak.quality);
+                local_regression = true;
+            }
             rate_sum[i] += log_rate;
             worst_rate[i] = worst_rate[i].max(log_rate);
             let rate = log_rate.exp_m1() * 100.0;
@@ -259,7 +266,7 @@ fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
             }
         }
     }
-    let mut pass = complete;
+    let mut pass = complete && !local_regression;
     if complete {
         let n = SCENES.len() as f64;
         for (i, plane) in metrics[..count].iter().enumerate() {
