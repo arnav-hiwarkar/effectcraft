@@ -1,0 +1,20 @@
+movinglong 0 
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+EffectCraft Intro → /home/runner/work/effectcraft/effectcraft/b/ref.mov (1920×1080, 300 frames, Apple ProRes 422 HQ · RGB)
+done: EffectCraft Intro → /home/runner/work/effectcraft/effectcraft/b/ref.mov in 10.09s
+timing: export took 10.09 s for 300 frames (29.74 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 8.44 s, encoder 9.52 s, writing output 0.07 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: QuickTime (ProRes), profile Apple ProRes 422 HQ, built-in software encoder (not a hardware encoder)
+fast           demo      av1    wall   34.67 user  124.45 sys   3.74 rss   1068MB flt     699k n1 11.47MB 1e4efe3dbe | export took 34.58 s for 300 frames (8.67 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 9.04 s, encoder 3
+limit          demo      av1    wall   34.07 user  118.03 sys   4.05 rss   1220MB flt     651k n1 11.47MB 1e4efe3dbe | export took 33.97 s for 300 frames (8.83 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 8.99 s, encoder 3
+fast           demo      av1    wall   34.16 user  123.02 sys   3.52 rss   1066MB flt     654k n1 11.47MB 1e4efe3dbe | export took 34.04 s for 300 frames (8.81 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 8.56 s, encoder 3
+limit          demo      av1    wall   32.95 user  118.23 sys   3.69 rss   1069MB flt     628k n1 11.47MB 1e4efe3dbe | export took 32.81 s for 300 frames (9.14 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 8.68 s, encoder 3
+fast           demo      av1    wall   34.37 user  123.84 sys   3.77 rss   1090MB flt     730k n1 11.47MB 1e4efe3dbe | export took 34.28 s for 300 frames (8.75 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 8.84 s, encoder 3
+limit          demo      av1    wall   33.04 user  117.96 sys   3.93 rss   1124MB flt     682k n1 11.47MB 1e4efe3dbe | export took 32.88 s for 300 frames (9.12 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 8.62 s, encoder 3
