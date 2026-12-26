@@ -611,8 +611,14 @@ impl<'a> Renderer<'a> {
 
     /// [`Self::place_changed`] where the layer is known to land.
     fn place_at(&self, buf: &Buf, target: &mut Image, pl: &Placement, blend: PlacementBlend) -> Option<[u32; 4]> {
+        self.place_at_clip(buf, target, pl, blend, self.clip)
+    }
+
+    /// [`Self::place_at`] into a target whose origin is not the canvas's: `clip` is in
+    /// target coordinates.
+    fn place_at_clip(&self, buf: &Buf, target: &mut Image, pl: &Placement, blend: PlacementBlend, clip: Option<color::PxRect>) -> Option<[u32; 4]> {
         let PlacementBlend { mode, opacity, quantize } = blend;
-        let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: self.clip.map(|c| c.to_rect()) };
+        let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: clip.map(|c| c.to_rect()) };
         if let [m] = pl.matrices.as_slice() {
             return composite_warp_changed(target, &buf.img, m, &opts, quantize);
         }
@@ -623,7 +629,7 @@ impl<'a> Renderer<'a> {
             color::PxRect { x0: 0, y0: 0, x1: target.width, y1: target.height }
         } else {
             let r = land_rect(pl, buf, target.width, target.height);
-            self.clip.map_or(r, |c| r.intersect(c.clamp_to(target.width, target.height)))
+            clip.map_or(r, |c| r.intersect(c.clamp_to(target.width, target.height)))
         };
         if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
             return None;
@@ -815,7 +821,22 @@ impl<'a> Renderer<'a> {
         if !matte && !layer.preserve_transparency {
             return self.place_changed(ctx, layer, buf, canvas, PlacementBlend { mode: layer.blend_mode, opacity, quantize });
         }
-        // Render in isolation, then matte / preserve transparency, then blend.
+        // Render in isolation, then matte / preserve transparency, then blend. A Normal layer
+        // that lands affinely is isolated only where it lands, not on a whole canvas: outside
+        // that rectangle the isolated picture is transparent and blends to nothing.
+        if layer.blend_mode == BlendMode::Normal {
+            let pl = self.placement(ctx, layer, buf);
+            if pl.matrices.iter().all(|m| m.is_affine()) {
+                let rect = land_rect(&pl, buf, canvas.width, canvas.height);
+                if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
+                    return None;
+                }
+                if rect.x1 - rect.x0 < canvas.width || rect.y1 - rect.y0 < canvas.height {
+                    self.composite_layer_rect(ctx, layer, buf, canvas, opacity, &pl, rect);
+                    return None;
+                }
+            }
+        }
         let mut iso = Image::new(canvas.width, canvas.height);
         let drawn = self.place_changed(ctx, layer, buf, &mut iso, PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None });
         if matte && layer.blend_mode == BlendMode::Normal && let Some(bounds) = drawn
@@ -842,6 +863,61 @@ impl<'a> Renderer<'a> {
             self.composite_iso(ctx, layer, iso, canvas, opacity);
         }
         None
+    }
+
+    /// [`Self::composite_layer`] for a Normal layer, isolated in `rect` (where it lands)
+    /// instead of a whole canvas. The track matte is drawn into the same rectangle.
+    fn composite_layer_rect(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, canvas: &mut Image, opacity: f32, pl: &Placement, rect: color::PxRect) {
+        let (rw, rh) = (rect.x1 - rect.x0, rect.y1 - rect.y0);
+        let shift = Mat3::translate(vec2(-f64::from(rect.x0), -f64::from(rect.y0)));
+        let shifted = |pl: &Placement| Placement { matrices: pl.matrices.iter().map(|m| shift * *m).collect(), sampling: pl.sampling, seed: pl.seed };
+        let clip = self.clip.map(|c| {
+            let c = c.intersect(rect);
+            color::PxRect { x0: c.x0.saturating_sub(rect.x0), y0: c.y0.saturating_sub(rect.y0), x1: c.x1.saturating_sub(rect.x0), y1: c.y1.saturating_sub(rect.y0) }
+        });
+        let mut iso = Image::new(rw, rh);
+        self.place_at_clip(buf, &mut iso, &shifted(pl), PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None }, clip);
+        if let Some((m, kind)) = layer.track_matte.and_then(|tm| ctx.comp.layer(tm.layer).filter(|m| m.id != layer.id).map(|m| (m, tm.kind))) {
+            let mut mimg = Image::new(rw, rh);
+            if m.is_active_at(ctx.time)
+                && let Some(mb) = self.layer_buf(ctx, m)
+            {
+                let mpl = shifted(&self.placement(ctx, m, &mb));
+                self.place_at_clip(&mb, &mut mimg, &mpl, PlacementBlend { mode: BlendMode::Normal, opacity: ctx.opacity(m) as f32, quantize: None }, clip);
+            }
+            iso.data.par_iter_mut().zip(mimg.data.par_iter()).for_each(|(p, q)| {
+                let k = match kind {
+                    MatteKind::Alpha => q[3],
+                    MatteKind::AlphaInverted => 1.0 - q[3],
+                    MatteKind::Luma => effectcraft_color::luminance(q[0], q[1], q[2]),
+                    MatteKind::LumaInverted => 1.0 - effectcraft_color::luminance(q[0], q[1], q[2]),
+                }
+                .clamp(0.0, 1.0);
+                for c in p.iter_mut() {
+                    *c *= k;
+                }
+            });
+        }
+        let (w, x0) = (canvas.width as usize, rect.x0 as usize);
+        canvas.data.par_chunks_mut(w.max(1)).skip(rect.y0 as usize).take(rh as usize).zip(iso.data.par_chunks(rw.max(1) as usize)).for_each(
+            |(dst_row, src_row)| {
+                for (dst, src) in dst_row[x0..x0 + rw as usize].iter_mut().zip(src_row) {
+                    let mut sp = *src;
+                    if layer.preserve_transparency {
+                        for c in &mut sp {
+                            *c *= dst[3];
+                        }
+                    }
+                    if sp[3] <= 0.0 {
+                        continue;
+                    }
+                    for c in &mut sp {
+                        *c *= opacity;
+                    }
+                    *dst = effectcraft_color::blend_pixel(BlendMode::Normal, *dst, sp, 0.5);
+                }
+            },
+        );
     }
 
     /// Apply the track matte / preserve transparency to an isolated layer render, then blend.
