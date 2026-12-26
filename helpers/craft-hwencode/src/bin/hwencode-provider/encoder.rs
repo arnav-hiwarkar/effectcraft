@@ -38,6 +38,12 @@ impl Rate {
     }
 
     pub fn receipt(self, p: &Open) -> Value {
+        if let Some(qp) = p.hevc_cqp {
+            return json!({
+                "mode":"cqp", "hevc_cqp":qp, "average_kbps":0, "peak_kbps":0,
+                "buffer_kbits":0, "driver_readback":false
+            });
+        }
         let peak = self.peak(p.bitrate_kbps);
         json!({
             "mode":match self { Self::Cbr => "cbr", Self::Vbr => "vbr" },
@@ -66,9 +72,25 @@ impl Rate {
     }
 }
 
+// Request the same luma QP for IDR and P. No bitrate, VBV, B pictures
+// or ROI. These switches are candidates only. The host checks the stream.
+fn apply_cqp(c: &mut Command, api: &str, qp: u8) -> Result<()> {
+    let q = qp.to_string();
+    c.args(["-b:v", "0", "-i_qfactor", "1", "-i_qoffset", "0"]);
+    match api {
+        "nvenc" => c.args(["-rc", "constqp", "-qp:v", &q]),
+        "amf" => c.args(["-rc", "cqp", "-qp_i", &q, "-qp_p", &q]),
+        "qsv" => c.args(["-q:v", &q]),
+        "vaapi" => c.args(["-rc_mode", "CQP", "-qp:v", &q]),
+        _ => return Err(invalid("no fixed-QP translation for this API")),
+    };
+    Ok(())
+}
+
 pub(super) struct Install {
     pub api: &'static str,
     pub rate: Rate,
+    pub allow_cqp: bool,
     #[cfg(unix)]
     file: File,
     #[cfg(unix)]
@@ -133,6 +155,8 @@ impl Install {
         Ok(Self {
             api,
             rate,
+            // An explicit operator VBR/CBR override excludes fixed QP.
+            allow_cqp: env::var_os("EFFECTCRAFT_HW_RATE").is_none(),
             #[cfg(unix)]
             file,
             #[cfg(unix)]
@@ -185,7 +209,14 @@ impl Install {
             c.args(["-vf", "hwupload=extra_hw_frames=16"]);
         }
         c.args(["-c:v", &format!("{codec}_{}", self.api), "-profile:v", profile, "-bf", "0", "-g", &p.keyint.to_string()]);
-        self.rate.apply(&mut c, self.api, p.bitrate_kbps);
+        if let Some(qp) = p.hevc_cqp {
+            if !self.allow_cqp {
+                return Err(invalid("fixed QP conflicts with the operator bitrate mode"));
+            }
+            apply_cqp(&mut c, self.api, qp)?;
+        } else {
+            self.rate.apply(&mut c, self.api, p.bitrate_kbps);
+        }
         // Exercise forced intra behavior during probe, at movie start and
         // every movie GOP. Validate actual IDR NALs independently.
         let force = format!("expr:eq(n,{FORCED_PROBE})+gte(n,{PREROLL})*eq(mod(n-{PREROLL},{}),0)", p.keyint);

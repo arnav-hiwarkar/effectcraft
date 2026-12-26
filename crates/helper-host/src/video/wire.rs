@@ -141,6 +141,9 @@ pub struct EncodeOpen {
     pub height: u32,
     pub rate: [u32; 2],
     pub bitrate_kbps: u32,
+    /// HEVC fixed luma QP requires separate advertisement and probe samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hevc_cqp: Option<u8>,
     /// Experimental VT quality replaces bitrate. A quality job puts zero in bitrate_kbps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vt_quality_permille: Option<u16>,
@@ -363,6 +366,7 @@ mod tests {
             height: 1080,
             rate: [30, 1],
             bitrate_kbps: 15_000,
+            hevc_cqp: None,
             vt_quality_permille: None,
             profile: "high".into(),
             bit_depth: 8,
