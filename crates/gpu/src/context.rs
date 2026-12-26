@@ -871,6 +871,29 @@ pub(crate) fn device_descriptor(required_limits: wgpu::Limits) -> wgpu::DeviceDe
     wgpu::DeviceDescriptor { label: Some("effectcraft gpu"), required_limits, memory_hints: wgpu::MemoryHints::MemoryUsage, ..Default::default() }
 }
 
+/// A native map requested at submission. Dropping the consumer must also cancel its
+/// ticket, even if nothing ever polls the device again.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct QueuedMap {
+    buffer: wgpu::Buffer,
+    mapping: Arc<crate::readback::Mapping>,
+    ticket: crate::readback::Ticket,
+    rx: std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for QueuedMap {
+    fn drop(&mut self) {
+        if self.ticket.active() {
+            self.ticket.clone().complete(Err("GPU readback cancelled".into()));
+        }
+        self.mapping.unmap(|| self.buffer.unmap());
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct QueuedMap;
+
 impl GpuContext {
     /// [`buffer_init`] on this context's device.
     pub(crate) fn buffer_init(&self, label: Option<&str>, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -1321,28 +1344,37 @@ impl GpuContext {
     /// (which runs during a device poll) would.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn read_mapped<R>(&self, buffer: &wgpu::Buffer, read: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
+        self.read_queued(self.queue_map(buffer)?, read)
+    }
+
+    /// Start the map now so any intervening submission or poll can deliver the callback.
+    /// Only signal readiness there. The consumer copies the planes outside the poll lock.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn queue_map(&self, buffer: &wgpu::Buffer) -> Result<QueuedMap, String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let ticket = self.readbacks.start(move |r| {
+        let ticket = self.readbacks.queue(move |r| {
             let _ = tx.send(r);
         })?;
-        if !ticket.active() {
-            return Err("GPU readback cancelled".into());
-        }
-        // Mapped: the waiting thread reads the rows and unmaps (an empty vector = mapped).
-        let mapping = map_for_read(buffer, ticket, |_, _| Ok(Vec::new()));
-        // A timeout can cancel a pending map while its callback is being dispatched. The shared
-        // guard makes sure the callback and waiter cannot both unmap the same buffer.
-        let fail = |e: String| {
-            mapping.unmap(|| buffer.unmap());
-            e
-        };
-        self.wait_mapped(&rx).map_err(fail)?.map_err(fail)?;
-        let result = {
-            let view = buffer.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}"));
-            view.and_then(|view| read(&view))
-        };
-        mapping.unmap(|| buffer.unmap());
-        result
+        let mapping = self.readbacks.run_device(|| map_for_read(buffer, ticket.clone(), |_, _| Ok(Vec::new())))?;
+        Ok(QueuedMap { buffer: buffer.clone(), mapping, ticket, rx })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn read_queued<R>(&self, map: QueuedMap, read: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
+        map.ticket.begin_wait();
+        self.wait_mapped(&map.rx)??;
+        let view = map.buffer.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}"))?;
+        read(&view)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn queue_map(&self, _buffer: &wgpu::Buffer) -> Result<QueuedMap, String> {
+        Err("synchronous GPU readback is unavailable in the browser".into())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn read_queued<R>(&self, _map: QueuedMap, _read: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
+        Err("synchronous GPU readback is unavailable in the browser".into())
     }
 
     /// Poll until `rx` reports the mapping (see [`Self::read_mapped`]), pausing in between

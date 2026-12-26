@@ -116,7 +116,7 @@ impl Layout {
 
 /// A frame whose planes the device is making.
 pub(crate) struct Pending {
-    staging: wgpu::Buffer,
+    map: crate::context::QueuedMap,
     layout: Layout,
 }
 
@@ -125,7 +125,7 @@ impl Pending {
     pub(crate) fn finish(self, g: &crate::GpuContext) -> Option<Frame420> {
         let l = self.layout;
         g.transfers.count(false, l.size() as usize);
-        g.read_mapped(&self.staging, |view| Ok(if l.sample == 2 { Frame420::Bits10(l.read(view)?) } else { Frame420::Bits8(l.read(view)?) }))
+        g.read_queued(self.map, |view| Ok(if l.sample == 2 { Frame420::Bits10(l.read(view)?) } else { Frame420::Bits8(l.read(view)?) }))
             .map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}"))
             .ok()
     }
@@ -201,7 +201,8 @@ pub(crate) fn start(e: &mut Enc, yp: &YuvPipe, img: &GpuImage, bg: [f32; 3], to:
     }
     e.submit();
     *g.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = g.work_done();
-    Some(Pending { staging: stg, layout })
+    let map = g.queue_map(&stg).map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 map: {err}")).ok()?;
+    Some(Pending { map, layout })
 }
 
 #[cfg(test)]
