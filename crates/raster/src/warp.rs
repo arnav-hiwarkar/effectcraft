@@ -859,6 +859,66 @@ pub fn draw_byte_pair<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, scratch: &
     cells
 }
 
+/// Enclose all pixels that differ from `fill` in two equal length rows,
+/// retaining at least `required`. Stop at the first occupied block on each
+/// side. Every skipped block must match on both rows, including a short tail.
+pub fn byte_pair_content(pair: &[[u8; 4]], fill: [u8; 4], required: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    const RUN: usize = 16;
+    let width = pair.len() / 2;
+    let (a, b) = pair.split_at(width);
+    let blank = [fill; RUN];
+    let mut changed = a.chunks(RUN).zip(b.chunks(RUN)).enumerate().filter_map(|(i, (top, bottom))| {
+        let x = i * RUN;
+        let active = x < required.end && required.start < x + top.len();
+        let bg = &blank[..top.len()];
+        (active || top != bg || bottom != bg).then_some(x)
+    });
+    let Some(first) = changed.next() else { return 0..0 };
+    let last = changed.next_back().unwrap_or(first);
+    first..(last + RUN).min(width)
+}
+
+/// Like [`draw_byte_pair_over`], but leave uniform margins in the destination's
+/// precomputed fill. Compare the unmodified base before copying or packing.
+/// All landing intervals and the two source rows refer to the same even width.
+pub fn draw_sparse_byte_pair_over<S: AsRef<Image>>(
+    warps: &[Warp<S>],
+    top: usize,
+    base: &[[u8; 4]],
+    fill: [u8; 4],
+    scratch: &mut Vec<[u8; 4]>,
+) -> std::ops::Range<usize> {
+    scratch.clear();
+    let width = base.len() / 2;
+    if width == 0 || !base.len().is_multiple_of(4) {
+        return 0..0;
+    }
+    // If both edges already differ, no pending footprint can narrow
+    // the raw span. Dense footage needs only the original warp traversal.
+    if (base[0] != fill || base[width] != fill) && (base[width - 1] != fill || base[2 * width - 1] != fill) {
+        scratch.extend_from_slice(base);
+        draw_byte_pair_over(warps, top, scratch);
+        return 0..width;
+    }
+    let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end);
+    let pending = active.clone().map(|warp| warp.cols.clone()).reduce(|a, b| a.start.min(b.start)..a.end.max(b.end));
+    let cols = byte_pair_content(base, fill, pending.unwrap_or(0..0));
+    if cols.is_empty() {
+        return cols;
+    }
+    if cols.len() == width {
+        scratch.extend_from_slice(base);
+    } else {
+        let (a, b) = base.split_at(width);
+        scratch.extend_from_slice(&a[cols.clone()]);
+        scratch.extend_from_slice(&b[cols.clone()]);
+    }
+    for warp in active {
+        warp.band(top, cols.start, scratch, cols.len());
+    }
+    cols
+}
+
 /// Composite deferred byte warps onto two already populated rows, starting
 /// at canvas row `top`. As for [`draw_byte_pair`], all warps must draw bytes
 /// and each row must span the original canvas width.
@@ -1377,6 +1437,21 @@ mod tests {
         let base = [37, 61, 80, 119];
         let mut over = vec![base; 160 * 32];
         draw_warps_bytes(&mut over, 160, &layers, None);
+        // Reconstruct in reverse to catch stale scratch on a blank pair.
+        // The moving copy and seeded blend both start at a nonzero column.
+        let mut compact = Vec::new();
+        for (pair, expected) in over.chunks_exact(320).enumerate().rev() {
+            let cols = draw_sparse_byte_pair_over(&layers, pair * 2, &[base; 320], base, &mut compact);
+            assert_eq!(compact.len(), 2 * cols.len());
+            assert!(cols.len() < 160);
+            let mut restored = [base; 320];
+            if !cols.is_empty() {
+                for (row, src) in restored.chunks_exact_mut(160).zip(compact.chunks_exact(cols.len())) {
+                    row[cols.clone()].copy_from_slice(src);
+                }
+            }
+            assert_eq!(restored.as_slice(), expected);
+        }
         for (y, row) in over.chunks_exact(160).enumerate() {
             for cols in [0..10, 53..79, 77..82, 86..131, 139..160] {
                 let mut span = vec![base; cols.len()];

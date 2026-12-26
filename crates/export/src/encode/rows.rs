@@ -30,24 +30,16 @@ pub(super) fn pack(input: Input, rows: &ByteRows<'_>, (w, h): (u32, u32)) -> Opt
 /// BOTH rows. On dense images the first and last blocks usually differ
 /// immediately, so there is no interior scan or extra copy.
 pub(super) fn trim_pair(scratch: &mut Vec<[u8; 4]>, cols: std::ops::Range<usize>, fill: [u8; 4]) -> std::ops::Range<usize> {
-    const BLOCK: usize = 16;
     let width = cols.len();
-    if width < BLOCK {
+    if width < 16 {
         return cols;
     }
-    let (a, b) = scratch.split_at(width);
-    let blank = [fill; BLOCK];
-    let mut changed = a.chunks(BLOCK).zip(b.chunks(BLOCK)).enumerate().filter_map(|(i, (top, bottom))| {
-        let bg = &blank[..top.len()];
-        (top != bg || bottom != bg).then_some(i)
-    });
-    let Some(first) = changed.next() else {
+    let changed = effectcraft_raster::warp::byte_pair_content(scratch, fill, 0..0);
+    if changed.is_empty() {
         scratch.clear();
         return 0..0;
-    };
-    let last = changed.next_back().unwrap_or(first);
-    let start = first * BLOCK;
-    let end = ((last + 1) * BLOCK).min(width);
+    }
+    let (start, end) = (changed.start, changed.end);
     let len = end - start;
     // Limit relocation to at most the number of pixels saved.
     if len > width / 2 {
@@ -71,7 +63,7 @@ fn planar<T: Default + Copy + Send + Sync>(rows: &ByteRows<'_>, code: impl Fn(f3
     let mut p = Planes { y: vec![luma[0]; n], u: vec![cb[0]; n / 4], v: vec![cr[0]; n / 4] };
     let pairs = p.y.par_chunks_exact_mut(2 * w).zip(p.u.par_chunks_exact_mut(w / 2)).zip(p.v.par_chunks_exact_mut(w / 2));
     pairs.enumerate().for_each_init(Vec::new, |scratch, (i, ((y, u), v))| {
-        let cols = rows.draw_pair(i, scratch);
+        let cols = rows.draw_sparse_pair(i, scratch);
         let cols = trim_pair(scratch, cols, fill);
         if !cols.is_empty() {
             let uv = cols.start / 2..cols.end / 2;

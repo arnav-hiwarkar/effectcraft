@@ -72,7 +72,7 @@ impl ByteSurface {
         let bg_uv = bg_uv.repeat(w as usize / 2);
         let pairs = y.par_chunks_exact_mut(2 * stride).zip(uv.par_chunks_exact_mut(stride));
         pairs.enumerate().try_for_each_init(Vec::new, |scratch, (i, (y, uv))| {
-            let cols = rows.draw_pair(i, scratch);
+            let cols = rows.draw_sparse_pair(i, scratch);
             let cols = crate::encode::rows::trim_pair(scratch, cols, fill);
             if cols.len() != w as usize {
                 y.copy_from_slice(&bg_y);

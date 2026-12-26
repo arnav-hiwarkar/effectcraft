@@ -45,9 +45,8 @@ impl ByteRows<'_> {
         (self.canvas.width, self.canvas.height)
     }
 
-    /// Fill colour for omitted columns. With a populated base draw_pair
-    /// supplies every column. Its first pixel is only a candidate for
-    /// consumers that verify constant margins after drawing.
+    /// Fill colour for omitted columns. With a populated base the first
+    /// pixel proposes a fill, verified on both rows before omitting pixels.
     pub fn background(&self) -> [u8; 4] {
         let base = self.canvas.shared.as_deref().or(self.canvas.px.as_ref());
         let mut px = [base.and_then(|pixels| pixels.first().copied()).unwrap_or_default()];
@@ -58,19 +57,33 @@ impl ByteRows<'_> {
     /// Two tightly packed rows covering just the returned luma columns.
     /// The sides are even for 4:2:0. Other cells use [`Self::background`].
     pub fn draw_pair(&self, pair: usize, scratch: &mut Vec<[u8; 4]>) -> std::ops::Range<usize> {
+        self.draw(pair, scratch, false)
+    }
+
+    /// Like [`Self::draw_pair`], but also omit verified flat margins of
+    /// retained or flushed backgrounds. Use [`Self::background`] outside
+    /// the returned columns, even when scratch is empty.
+    pub fn draw_sparse_pair(&self, pair: usize, scratch: &mut Vec<[u8; 4]>) -> std::ops::Range<usize> {
+        self.draw(pair, scratch, true)
+    }
+
+    fn draw(&self, pair: usize, scratch: &mut Vec<[u8; 4]>, sparse: bool) -> std::ops::Range<usize> {
         let (w, h) = self.size();
-        if pair >= h as usize / 2 || !w.is_multiple_of(2) {
+        if pair >= h as usize / 2 || w == 0 || !w.is_multiple_of(2) {
             scratch.clear();
             return 0..0;
         }
         let cols = if let Some(base) = self.canvas.shared.as_deref().or(self.canvas.px.as_ref()) {
-            // A retained adjustment or earlier byte flush can populate every column.
-            // Composite into both complete rows and pack only after blending.
             let stride = 2 * w as usize;
-            scratch.clear();
-            scratch.extend_from_slice(&base[pair * stride..(pair + 1) * stride]);
-            effectcraft_raster::warp::draw_byte_pair_over(&self.canvas.waiting, 2 * pair, scratch);
-            0..w as usize
+            let pixels = &base[pair * stride..(pair + 1) * stride];
+            if sparse {
+                effectcraft_raster::warp::draw_sparse_byte_pair_over(&self.canvas.waiting, 2 * pair, pixels, base[0], scratch)
+            } else {
+                scratch.clear();
+                scratch.extend_from_slice(pixels);
+                effectcraft_raster::warp::draw_byte_pair_over(&self.canvas.waiting, 2 * pair, scratch);
+                0..w as usize
+            }
         } else {
             effectcraft_raster::warp::draw_byte_pair(&self.canvas.waiting, 2 * pair, scratch)
         };
@@ -270,4 +283,36 @@ pub(crate) fn exact_bytes(img: &Image) -> Option<Vec<[u8; 4]>> {
         same
     });
     same.then_some(px)
+}
+
+#[test]
+fn sparse_rows_reconstruct_flushed_and_shared_translucent_bases() {
+    let width = 130;
+    let mut pixels = vec![[37, 61, 80, 119]; 6 * width];
+    pixels[2 * width + 65][0] += 1;
+    pixels[6 * width - 1][3] += 1;
+    let shared = Canvas::shared(width as u32, 6, Arc::new(pixels.clone())).unwrap();
+    let mut flushed = Canvas::new(width as u32, 6);
+    flushed.px = Some(pixels);
+    for canvas in [shared, flushed] {
+        for to in [Pack::Over([0.1, 0.8, 0.3]), Pack::Premultiplied, Pack::Alpha] {
+            let rows = canvas.byte_rows(to).unwrap();
+            let mut full = Vec::new();
+            let mut sparse = Vec::new();
+            for pair in [2, 0, 1, 2] {
+                rows.draw_pair(pair, &mut full);
+                let cols = rows.draw_sparse_pair(pair, &mut sparse);
+                assert_eq!(sparse.len(), 2 * cols.len());
+                assert_eq!(cols.is_empty(), pair == 0);
+                assert!(cols.len() < width && cols.start.is_multiple_of(2) && cols.end.is_multiple_of(2));
+                let mut restored = vec![rows.background(); 2 * width];
+                if !cols.is_empty() {
+                    for (row, src) in restored.chunks_exact_mut(width).zip(sparse.chunks_exact(cols.len())) {
+                        row[cols.clone()].copy_from_slice(src);
+                    }
+                }
+                assert_eq!(restored, full);
+            }
+        }
+    }
 }
