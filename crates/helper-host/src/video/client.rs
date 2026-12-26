@@ -753,6 +753,10 @@ impl<'a> VideoHelper<'a> {
         let tuned_amf_qsv = hardware
             && patch_api
             && opened.bridge.as_ref().is_some_and(|b| b.requested_mode.is_some() && b.provider.eq_ignore_ascii_case(&p.device));
+        let mf_patch = process_bridge
+            && mf
+            && opened.mf_patch_surface()
+            && (opened.confirmed_probe("mf", p, 8).is_some() || opened.confirmed_compact_mf(p).is_some());
         let sparse = if self.vt_sparse_input && videotoolbox && hardware && surface && in_len >= 1 << 20 {
             slots.iter().map(|_| sparse::Slot::default()).collect()
         } else {
@@ -771,7 +775,7 @@ impl<'a> VideoHelper<'a> {
                 picture,
                 surface,
                 repeat_surface,
-                surface_patch: repeat_surface && tuned_amf_qsv && opened.bridge.as_ref().is_some_and(|b| b.surface_patch_v1),
+                surface_patch: repeat_surface && (mf_patch || (tuned_amf_qsv && opened.bridge.as_ref().is_some_and(|b| b.surface_patch_v1))),
                 previous_surface: None,
                 slots,
                 flush,

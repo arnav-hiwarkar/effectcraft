@@ -78,7 +78,13 @@ fn main() -> io::Result<()> {
             codes.swap(1, 2);
         }
         if index >= start {
-            assert_eq!(codes, [0, 0, 0]);
+            if has("-g", "32") && index > start {
+                assert_eq!(&frame[..2], &[55, 56]);
+                assert_eq!(&frame[16384..16386], &[95, 160]);
+                assert!(frame[2..16384].iter().chain(&frame[16386..]).all(|&v| v == 0));
+            } else {
+                assert_eq!(codes, [0, 0, 0]);
+            }
             codes = [16, 128, 128];
         }
         packet.extend_from_slice(&codes);

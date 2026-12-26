@@ -987,7 +987,13 @@ impl HardwareJob for Job<'_> {
         (self.video.is_some() || self.opened.held_mf_surface()) && self.opened.surface && self.helper.supports_surface_repeat(self.opened.job)
     }
     fn accepts_surface_changes(&self) -> bool {
-        self.hold.is_none() && self.helper.supports_surface_patch(self.opened.job) && std::env::var("EFFECTCRAFT_AMF_QSV_PATCH").is_ok_and(|v| v == "1")
+        if self.hold.is_some() || !self.helper.supports_surface_patch(self.opened.job) {
+            return false;
+        }
+        if self.opened.mf_patch_surface() {
+            return std::env::var_os("EFFECTCRAFT_RETAIN_SURFACE").is_none_or(|v| v == "1");
+        }
+        std::env::var("EFFECTCRAFT_AMF_QSV_PATCH").is_ok_and(|v| v == "1")
     }
     fn submit_surface_changes(&mut self, previous: u64, prior: &[u8], bytes: &[u8]) -> Result<Option<u64>, ExportError> {
         if self.hold.is_some() {

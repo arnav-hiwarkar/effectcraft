@@ -13,9 +13,16 @@ fn only_a_matching_d3d11_round_trip_can_release_movie_input() {
     let status = Command::new("rustc").args(["--edition=2024", "tests/it/mf/peer.rs", "-o"]).arg(&peer).status().unwrap();
     assert!(status.success());
     let frames = root.join("frames");
-    std::fs::write(&frames, [0u8; 32768]).unwrap();
+    let mut exchange = vec![0u8; 65536];
+    // Only two spans in the second slot are valid. Copying the entire slot
+    // instead of patching the retained movie picture poisons its exterior.
+    exchange[32768..57344].fill(235);
+    exchange[32768..32770].copy_from_slice(&[55, 56]);
+    exchange[49152..49154].copy_from_slice(&[95, 160]);
+    std::fs::write(&frames, exchange).unwrap();
     for (mode, accepted, compact, count) in [
         ("vbr", true, false, 1),
+        ("vbr", true, false, 3),
         ("cbr", false, false, 1),
         ("vbr", true, true, 1),
         ("cbr", false, true, 1),
@@ -26,7 +33,12 @@ fn only_a_matching_d3d11_round_trip_can_release_movie_input() {
         ("b1-ignored", false, false, 1),
     ] {
         let reorder = mode.starts_with("b1");
-        let keyint = if mode == "b1-ignored" { 31 } else { 30 };
+        let patch = count == 3;
+        let keyint = if mode == "b1-ignored" { 31 } else if patch { 32 } else { 30 };
+        let mut slots = vec![json!({"in":{"offset":0,"len":24576},"out":{"offset":24576,"len":4096}})];
+        if patch {
+            slots.push(json!({"in":{"offset":32768,"len":24576},"out":{"offset":57344,"len":4096}}));
+        }
         let mut child = Command::new(env!("CARGO_BIN_EXE_hwencode-provider"))
             .arg("--effectcraft-helper")
             .args(compact.then_some(if count > 1 { "--mf-hold=40" } else { "--mf-compact" }))
@@ -45,20 +57,23 @@ fn only_a_matching_d3d11_round_trip_can_release_movie_input() {
             json!({"op":"encode.open","job":1,"device":"mf","codec":"h264","profile":"high",
                     "width":128,"height":128,"rate":[30,1],"bitrate_kbps":1024,"keyint":keyint,
                     "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
-                    "slots":[{"in":{"offset":0,"len":24576},"out":{"offset":24576,"len":4096}}]}),
+                    "slots":slots}),
             json!({"op":"encode.surface","job":1,"slot":0,"frame":0,"layout":"nv12"}),
         ] {
             writeln!(requests, "{request}").unwrap();
         }
         for frame in 1..count {
-            let request = if frame == 2 {
+            let request = if patch && frame == 1 {
+                json!({"op":"encode.surface_patch","job":1,"slot":1,"frame":1,"previous":0,"spans":[[0,2],[16384,16386]]})
+            } else if !patch && frame == 2 {
                 json!({"op":"encode.surface","job":1,"slot":0,"frame":frame,"layout":"nv12"})
             } else {
                 json!({"op":"encode.repeat_surface","job":1,"slot":0,"frame":frame,"previous":frame-1})
             };
             writeln!(requests, "{request}").unwrap();
         }
-        let flush = json!({"op":"encode.flush","job":1,"out":{"offset":28672,"len":4096}});
+        let offset = if patch { 61440 } else { 28672 };
+        let flush = json!({"op":"encode.flush","job":1,"out":{"offset":offset,"len":4096}});
         writeln!(requests, "{flush}").unwrap();
         writeln!(requests, "{}", json!({"op":"shutdown"})).unwrap();
         // Drain responses while sending. A full movie can exceed the
@@ -77,6 +92,7 @@ fn only_a_matching_d3d11_round_trip_can_release_movie_input() {
         }
         if accepted {
             assert_eq!(replies[1]["op"], "encode.opened", "{replies:?}");
+            assert_eq!(replies[1]["surface_patch_v1"] == true, !reorder && (count == 1 || patch));
             if reorder {
                 assert_eq!(replies[1]["mf_b_pts"], 1);
                 let samples = replies[1]["b1_probe"].as_array().unwrap();
@@ -94,6 +110,12 @@ fn only_a_matching_d3d11_round_trip_can_release_movie_input() {
                 assert!(replies[1].get("mf_b_pts").is_none());
                 assert!(replies[1].get("b1_probe").is_none());
                 assert_eq!(replies[1]["d3d11va_verified_frames"], 3);
+            }
+            if patch {
+                assert_eq!(replies[5]["packets"].as_array().unwrap().len(), count);
+                assert_eq!(replies[6]["op"], "encode.flushed");
+                assert_eq!(replies[6]["frames"], count);
+                continue;
             }
             if count > 1 {
                 assert_eq!(replies[1]["mf_compact"], json!({"inputs":4,"readback":[32,32],"hold_frames":40}));

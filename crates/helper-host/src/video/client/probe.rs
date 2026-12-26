@@ -328,6 +328,17 @@ impl Opened {
         self.compact_mf(p, None)
     }
 
+    /// Select the MF transfer policy only after a matching live probe.
+    /// The client also requires a negotiated repeatable surface.
+    pub fn mf_patch_surface(&self) -> bool {
+        self.surface
+            && self.hardware
+            && self.reorder == 0
+            && self.bridge.as_ref().is_some_and(|b| {
+                b.surface_patch_v1 && b.provider.eq_ignore_ascii_case("mf") && b.mf_compact.as_ref().is_none_or(|probe| probe.hold_frames.is_none())
+            })
+    }
+
     /// Only use this after the held MF open has been confirmed. Surface
     /// repeats also need their own negotiated capability on the live job.
     pub fn held_mf_surface(&self) -> bool {
@@ -864,6 +875,9 @@ mod tests {
         assert!(full.matches_mf_rate(None, &params));
         assert!(!full.matches_mf_rate(Some("cbr".as_ref()), &params));
         assert!(full.confirmed_probe("MF", &params, 8).is_some());
+        assert!(!full.mf_patch_surface());
+        receipt["surface_patch_v1"] = json!(true);
+        assert!(session(&receipt).mf_patch_surface());
         assert!(full.take_mf_b1_probe(&params).is_none());
         let mut paired = receipt.clone();
         paired["mf_b_pts"] = json!(1);
@@ -875,6 +889,7 @@ mod tests {
         assert!(reordered(&paired).take_mf_b1_probe(&params).is_none());
         paired["b1_probe"] = json!([[0,-1,"AQ=="],[2,0,"Ag=="],[1,1,"Aw=="],[3,2,"BA=="]]);
         let mut opened = reordered(&paired);
+        assert!(!opened.mf_patch_surface());
         assert!(opened.take_mf_b1_probe(&params).is_some());
         assert!(opened.b1_requested());
         assert!(opened.take_mf_b1_probe(&params).is_none());
@@ -901,12 +916,14 @@ mod tests {
         assert!(session(&receipt).confirmed_compact_mf(&params).is_none());
         receipt["mf_compact"] = json!({"inputs":4,"readback":[480,270]});
         assert!(session(&receipt).confirmed_compact_mf(&params).is_some());
+        assert!(session(&receipt).mf_patch_surface());
         assert!(session(&receipt).confirmed_held_mf(&params, 40).is_none());
         assert!(!session(&receipt).held_mf_surface());
         let mut held = receipt.clone();
         held["mf_compact"]["hold_frames"] = json!(40);
         assert!(session(&held).confirmed_held_mf(&params, 40).is_some());
         assert!(session(&held).held_mf_surface());
+        assert!(!session(&held).mf_patch_surface());
         let planar = Opened { surface: false, ..session(&held) };
         assert!(!planar.held_mf_surface());
         assert!(session(&held).confirmed_held_mf(&params, 39).is_none());

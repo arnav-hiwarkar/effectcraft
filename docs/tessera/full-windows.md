@@ -104,6 +104,23 @@ counts movie samples whose position
 differs between decode and presentation order. An exchanged P/B pair moves
 two samples. A constant timestamp offset alone moves none.
 
+### Moving artwork over a stable picture
+
+With matching host and provider versions, `mf-probe` and `mf-compact-probe`
+can update a retained NV12 picture in the helper. This requires both the
+repeatable surface capability and a `surface_patch_v1` receipt on a verified
+low-delay open. Set `EFFECTCRAFT_RETAIN_SURFACE=0` to disable this optimization.
+The finite hold and B-picture trials keep their own input contracts.
+
+Only consecutive, owned surfaces with identical layouts qualify. The host
+compares all bytes in 4 KiB blocks and sends at most 128 changed spans
+covering at most a quarter of the picture. An unchanged picture uses a repeat.
+Dense changes, a missing baseline, or an unavailable retention budget use the
+ordinary upload. The helper reconstructs against the previous submitted
+picture, never against old contents of an exchange slot. Every movie tick
+still writes a complete picture to the codec pipe. Reduced exchange traffic
+does not establish a wall-time gain.
+
 ### Smaller startup transfer experiment
 
 Use `mf-compact-probe` in place of `mf-probe` to test an installation with

@@ -686,6 +686,13 @@ pub fn run() -> Result<()> {
         _ => return Err(invalid("unexpected helper arguments")),
     };
     let install = Install::load(tuning)?;
+    // Only ordinary low-delay sessions can update the previous pipe
+    // allocation. A held movie has already closed its input after frame 0.
+    let surface_patches = match install.api {
+        "mf" => !install.reorder && install.tail.is_none(),
+        "amf" | "qsv" => matches!(install.modes, modes::Modes::Tuned { .. }),
+        _ => false,
+    };
     let mut input = io::stdin().lock();
     let Some(Request::Hello { version: 1, video: 1, frames }) = request(&mut input)? else {
         return Err(invalid("expected video helper v1 hello"));
@@ -723,10 +730,10 @@ pub fn run() -> Result<()> {
                         if let Some(len) = job.plan.flush_reuse_bytes() {
                             reply["flush_reuse_bytes"] = json!(len);
                         }
+                        if surface_patches {
+                            reply["surface_patch_v1"] = json!(true);
+                        }
                         if let Some(mode) = install.modes.label() {
-                            if matches!(install.api, "amf" | "qsv") {
-                                reply["surface_patch_v1"] = json!(true);
-                            }
                             reply["requested_mode"] = json!(mode);
                             reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
                         }
@@ -796,9 +803,7 @@ pub fn run() -> Result<()> {
                     Request::Frame { frame, slot, planes, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Planar(&planes))),
                     Request::Surface { frame, slot, layout, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Surface(layout))),
                     Request::Repeat { frame, slot, previous, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Repeat { previous, frame })),
-                    Request::Patch { frame, slot, previous, spans, .. }
-                        if matches!(install.api, "amf" | "qsv") && matches!(install.modes, modes::Modes::Tuned { .. }) =>
-                    {
+                    Request::Patch { frame, slot, previous, spans, .. } if surface_patches => {
                         (Some(frame), j.frame(&file, frame, slot, Input::Patch { previous, frame, spans: &spans }))
                     }
                     Request::Flush { out, .. } => (None, j.flush(&file, out)),
