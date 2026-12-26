@@ -38,6 +38,15 @@ struct Vp9Pair {
     _permit: Option<crate::credits::Permit>,
 }
 
+impl Drop for Vp9Pair {
+    fn drop(&mut self) {
+        self.color.report("colour");
+        if let Some(alpha) = &self.alpha {
+            alpha.report("alpha");
+        }
+    }
+}
+
 impl Vp9Pair {
     fn new(cfg: &craft_video::vp9::EncoderConfig, alpha: bool, reuse: bool) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
