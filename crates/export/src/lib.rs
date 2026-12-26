@@ -607,6 +607,8 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     let matte = if cycle.is_none() { sequence_matte::Matte::new(cx, (w, h), st.total) } else { None };
     let mut reuse = if cycle.is_none() { reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames) } else { None };
     let mut held: Option<reuse::HeldFile> = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut replay = kept::RepeatFile::default();
     let mut previous_single = None;
     let stream = kept::Stream::new(cx, comp, kept::StreamPlan::independent(st.total), || png.description());
     let earlier: std::collections::HashMap<u64, kept::Piece> =
@@ -643,6 +645,14 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         if let Some(stream) = stream.as_ref().filter(|_| !earlier.is_empty()) {
             // Files an earlier export kept are written as they are.
             let taken: Vec<Option<Result<u64>>> = cx.timed(pipeline::Stage::Render, || {
+                let write = |k: u64, data: &[u8]| {
+                    let place = cx.place(&sequence_path(cx.path, f0 + k as i64), data.len() as u64);
+                    Some(cx.write_frame(&place, data))
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(data) = replay.batch(stream, &ks, &earlier) {
+                    return ks.par_iter().map(|&k| write(k, data)).collect();
+                }
                 let mut pending = ks.as_slice();
                 let mut results = Vec::with_capacity(ks.len());
                 while !pending.is_empty() {
@@ -651,9 +661,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                     pending = rest;
                     let writes = frames.par_iter().zip(batch.into_par_iter()).map(|(k, read)| {
                         let unit = stream.read(read?)?;
-                        let data = &unit.packets.first()?.data;
-                        let place = cx.place(&sequence_path(cx.path, f0 + *k as i64), data.len() as u64);
-                        Some(cx.write_frame(&place, data))
+                        write(*k, &unit.packets.first()?.data)
                     });
                     results.extend(writes.collect::<Vec<_>>());
                 }

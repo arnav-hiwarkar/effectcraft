@@ -21,20 +21,26 @@ impl Proofs {
     }
 
     /// Parallel readers must book their proof before releasing the packets.
-    /// Failure here is still an ordinary miss.
-    pub(super) fn retain(&mut self, sources: Sources) -> Option<()> {
+    /// The returned index stays valid until publication. A held sequence
+    /// rechecks this exact list even if the cache overwrites its entry.
+    pub(super) fn retain(&mut self, sources: Sources) -> Option<usize> {
         // Even different pictures can depend on the same footage. Compare
         // every stamp and both generations, never just a path or cache key.
         if self.snapshots.last() == Some(&sources) {
-            return Some(());
+            return self.snapshots.len().checked_sub(1);
         }
         let bytes = sources.list_bytes() as u64;
         if !self.reserve(bytes) {
             return None;
         }
         self.charged += bytes;
+        let index = self.snapshots.len();
         self.snapshots.push(sources);
-        Some(())
+        Some(index)
+    }
+
+    pub(super) fn unchanged(&self, index: usize, cache: &super::DiskCache) -> bool {
+        self.snapshots.get(index).is_some_and(|sources| sources.unchanged(cache))
     }
 
     pub(super) fn valid(&self, cache: &super::DiskCache) -> bool {

@@ -29,6 +29,10 @@ use crate::{Cx, Job, JobRenderer};
 mod merkle;
 #[cfg(not(target_arch = "wasm32"))]
 mod segment;
+#[cfg(not(target_arch = "wasm32"))]
+mod sequence;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use sequence::RepeatFile;
 
 /// Changes with how pieces are cut and put together.
 const VERSION: &str = "export-2";
