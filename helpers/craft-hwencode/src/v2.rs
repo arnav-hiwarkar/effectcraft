@@ -4,7 +4,7 @@ mod mock;
 mod probe;
 mod session;
 
-pub use crate::{caps::*, plan::*, rate::*, Refusal};
+pub use crate::{Refusal, caps::*, plan::*, rate::*};
 pub use mock::*;
 pub use probe::*;
 pub use session::*;

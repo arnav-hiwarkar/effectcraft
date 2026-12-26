@@ -7,6 +7,42 @@ use crate::color::Pipe;
 use crate::layers::Colours;
 use crate::{Buf, FxStep, Image};
 
+/// One sample represents the entire layer. A full-resolution solid already
+/// covers its bounds, so neither alignment nor a larger transparent surround
+/// is needed. Only construct this target for unconditional pointwise stacks.
+struct Uniform(Option<Buf>);
+
+impl crate::FxTarget for Uniform {
+    fn gpu(&mut self, _: &[FxStep]) -> bool {
+        false
+    }
+
+    fn cpu(&mut self, f: &mut dyn FnMut(Buf) -> Buf) {
+        self.0 = self.0.take().map(f);
+    }
+
+    fn cover(&mut self, _: [f64; 2]) {}
+    fn align(&mut self, _: [f64; 2]) {}
+}
+
+impl crate::Renderer<'_> {
+    /// Apply the layer's CPU effects to one already quantized uniform input.
+    /// The caller establishes the solid's extent, placement and lack of masks.
+    /// Keep the ordinary stack's time, seed, parameters and per-effect rounding.
+    pub fn uniform_effect_pixel(&self, ctx: &crate::EvalCtx, layer: &effectcraft_project::Layer, pixel: Px) -> Option<Px> {
+        if self.active_accel().is_some() || !crate::cache::pointwise(layer) {
+            return None;
+        }
+        let mut target = Uniform(Some(Buf { img: Image::filled(1, 1, pixel), offset: [0.0; 2], scale: 1.0 }));
+        let origin = self.run_layer_effects_on(ctx, layer, &mut target);
+        let buf = target.0?;
+        if origin != [0.0; 2] || buf.offset != origin || buf.scale != 1.0 || (buf.img.width, buf.img.height) != (1, 1) {
+            return None;
+        }
+        buf.img.data.first().copied()
+    }
+}
+
 /// Additional CPU-only runs after evaluating this frame's parameters. Never
 /// use these predicates for damage: other frames may read neighbours, masks,
 /// files or the host. A rejected step keeps its live host and original geometry.

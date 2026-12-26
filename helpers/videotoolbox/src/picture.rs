@@ -20,11 +20,7 @@ pub struct Picture {
 impl From<VtConfig> for Picture {
     fn from(config: VtConfig) -> Self {
         // VtConfig bounds both even dimensions by MAX_SIDE (8192).
-        Self {
-            width: config.width as usize,
-            height: config.height as usize,
-            ten_bit: config.codec == VtCodec::HevcMain10,
-        }
+        Self { width: config.width as usize, height: config.height as usize, ten_bit: config.codec == VtCodec::HevcMain10 }
     }
 }
 
@@ -41,13 +37,7 @@ impl Picture {
         if self.ten_bit { "p010le" } else { "nv12" }
     }
 
-    pub fn input<'a>(
-        self,
-        request: &Value,
-        offset: u64,
-        file: &'a mut (impl Read + Seek),
-        surface_offered: bool,
-    ) -> Result<Input<'a>, String> {
+    pub fn input<'a>(self, request: &Value, offset: u64, file: &'a mut (impl Read + Seek), surface_offered: bool) -> Result<Input<'a>, String> {
         match request["op"].as_str() {
             Some("encode.surface") => {
                 if !surface_offered || request["layout"] != self.surface_format() {
@@ -143,9 +133,7 @@ impl Picture {
         }
         let row = self.row_bytes();
         read_rows(*reader, dst, stride, row).map_err(|e| format!("cannot read surface plane {index}: {e}"))?;
-        if self.ten_bit && dst.chunks_exact(stride).any(|line| {
-            line[..row].as_chunks::<2>().0.iter().any(|word| word[0] & 0x3f != 0)
-        }) {
+        if self.ten_bit && dst.chunks_exact(stride).any(|line| line[..row].as_chunks::<2>().0.iter().any(|word| word[0] & 0x3f != 0)) {
             return Err(format!("expected high-aligned P010LE samples in plane {index}"));
         }
         Ok(())
@@ -275,10 +263,9 @@ mod tests {
         let eight = Picture { ten_bit: false, ..TEN };
         assert!(TEN.input(&request, 8, &mut file, false).is_err());
         assert!(eight.input(&request, 8, &mut file, true).is_err());
-        for (key, value) in [
-            ("layout", json!("nv12")), ("layout", Value::Null), ("planes", Value::Null),
-            ("stride", json!(8)), ("colour", json!({"range":"full"})),
-        ] {
+        for (key, value) in
+            [("layout", json!("nv12")), ("layout", Value::Null), ("planes", Value::Null), ("stride", json!(8)), ("colour", json!({"range":"full"}))]
+        {
             let mut bad = request.clone();
             bad[key] = value;
             assert!(TEN.input(&bad, 8, &mut file, true).is_err());

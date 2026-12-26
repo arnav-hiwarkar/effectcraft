@@ -102,7 +102,7 @@ impl Headers {
         let sps = hevc::params::Sps::parse(&parameter_set(nal, 33)?).map_err(|e| e.to_string())?;
         let p = &sps.ptl;
         if (c.general_profile_space, c.general_profile_idc, c.general_tier_flag, c.general_level_idc) != (p.profile_space, p.profile_idc, p.tier, p.level_idc)
-            || (c.chroma_format_idc, c.bit_depth_luma, c.bit_depth_chroma) != (1, r.bit_depth.into(), r.bit_depth.into())
+            || (c.chroma_format_idc, c.bit_depth_luma, c.bit_depth_chroma) != (1, r.bit_depth, r.bit_depth)
             || p.interlaced_source
         {
             return Err("hvcC or the SPS contradicts the negotiated progressive Main stream".into());
@@ -135,13 +135,7 @@ impl Headers {
         self.parse(rest, output, cqp, false).map(drop)
     }
 
-    pub(super) fn parse(
-        &self,
-        mut rest: &[u8],
-        output: &mut Readback,
-        cqp: Option<u8>,
-        keep_prior: bool,
-    ) -> Result<Option<hevc::slice::SliceHeader>, String> {
+    pub(super) fn parse(&self, mut rest: &[u8], output: &mut Readback, cqp: Option<u8>, keep_prior: bool) -> Result<Option<hevc::slice::SliceHeader>, String> {
         if cqp.is_some() && !matches!(self, Self::Hevc { .. }) {
             return Err("fixed luma QP requires HEVC".into());
         }
@@ -207,8 +201,12 @@ impl Headers {
                     if let Some(wanted) = cqp {
                         // A matching slice base can conceal arbitrary local QP
                         // changes. Require the syntax to rule those out.
-                        if pps.cu_qp_delta_enabled || pps.transquant_bypass || sps.pcm || slice.dependent
-                            || slice.is_b() || slice.is_intra() != matches!(header.nal_type, 19 | 20)
+                        if pps.cu_qp_delta_enabled
+                            || pps.transquant_bypass
+                            || sps.pcm
+                            || slice.dependent
+                            || slice.is_b()
+                            || slice.is_intra() != matches!(header.nal_type, 19 | 20)
                         {
                             return Err("cannot verify fixed luma QP for this HEVC stream".into());
                         }

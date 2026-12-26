@@ -109,10 +109,8 @@ impl Gpu {
                 ],
             });
             let desc = wgpu::PipelineLayoutDescriptor { label: Some("packed consumer"), bind_group_layouts: &[Some(&bindings)], immediate_size: 0 };
-            let module = g.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("packed consumer"),
-                source: wgpu::ShaderSource::Wgsl(shader.into()),
-            });
+            let module =
+                g.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("packed consumer"), source: wgpu::ShaderSource::Wgsl(shader.into()) });
             let pipeline = g.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("packed consumer"),
                 layout: Some(&g.device.create_pipeline_layout(&desc)),
@@ -185,7 +183,7 @@ impl Gpu {
                 consumer.validate(pipe, cancel)?;
                 let params = super::parameters(layout, bg, super::Conversion::Rgb8(consumer.conversion));
                 let buffers = Buffers::prepare(&g.device, layout.size(), params, cached, target).map_err(PackedError::Device)?;
-                let enc = super::record(&mut e, pipe, &img, layout, &buffers.output, &pipe.pipe);
+                let enc = super::record(&mut e, pipe, &img, layout, &buffers.output, &pipe.pipe, None);
                 let result = consumer.record(enc, &buffers);
                 let done = Arc::new(AtomicBool::new(false));
                 let signal = Arc::clone(&done);

@@ -5,11 +5,7 @@ use std::os::unix::fs::MetadataExt;
 
 use crate::{HevcParallelism, Install, Provider, Request, invalid};
 
-pub(super) fn pinned(
-    provider: Provider,
-    install: &Install<'_>,
-    sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
-) -> io::Result<File> {
+pub(super) fn pinned(provider: Provider, install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {
     let name = match provider {
         Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 => "SvtAv1EncApp",
         Provider::AomAv1Realtime8 => "aomenc",
@@ -18,11 +14,7 @@ pub(super) fn pinned(
     pinned_program(name, install, sha256)
 }
 
-pub(super) fn pinned_program(
-    name: &str,
-    install: &Install<'_>,
-    sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
-) -> io::Result<File> {
+pub(super) fn pinned_program(name: &str, install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {
     let path = install.executable;
     if !path.is_absolute() || path.file_name() != Some(OsStr::new(name)) {
         return Err(invalid("expected the absolute path of the selected encoder"));
@@ -88,12 +80,25 @@ impl Request {
                 ("--color-range", "0"),
             ]),
             Provider::AomAv1Realtime8 => {
-                args.extend([
-                    "--codec=av1", "--ivf", "--i420", "--bit-depth=8", "--input-bit-depth=8",
-                    "--passes=1", "--rt", "--cpu-used=8", "--lag-in-frames=0", "--end-usage=cbr",
-                    "--color-primaries=bt709", "--transfer-characteristics=bt709",
-                    "--matrix-coefficients=bt709", "--row-mt=1",
-                ].map(String::from));
+                args.extend(
+                    [
+                        "--codec=av1",
+                        "--ivf",
+                        "--i420",
+                        "--bit-depth=8",
+                        "--input-bit-depth=8",
+                        "--passes=1",
+                        "--rt",
+                        "--cpu-used=8",
+                        "--lag-in-frames=0",
+                        "--end-usage=cbr",
+                        "--color-primaries=bt709",
+                        "--transfer-characteristics=bt709",
+                        "--matrix-coefficients=bt709",
+                        "--row-mt=1",
+                    ]
+                    .map(String::from),
+                );
                 args.extend([
                     format!("--width={width}"),
                     format!("--height={height}"),
@@ -105,7 +110,9 @@ impl Request {
                     format!("--threads={threads}"),
                     // log2. Row threads alone cannot fill many cores at low picture heights.
                     format!("--tile-columns={}", u32::from(width >= 1280) + u32::from(width >= 2560)),
-                    "-o".into(), "-".into(), "-".into(),
+                    "-o".into(),
+                    "-".into(),
+                    "-".into(),
                 ]);
             }
             Provider::KvazaarHevcFast | Provider::KvazaarHevcB8 | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles => {

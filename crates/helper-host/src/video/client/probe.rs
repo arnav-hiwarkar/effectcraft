@@ -14,7 +14,7 @@ pub(super) enum LiveProbe {
 // receipt first with typed deserialization so duplicate fields also fail.
 pub(super) fn claims_bridge(json: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json)
-        .is_ok_and(|v| ["requested_rate", "probe_frames", "live_probe", "d3d11va_verified_frames"].iter().any(|key| v.get(key).is_some()))
+        .is_ok_and(|v| ["requested_rate", "probe_frames", "live_probe", "requested_mode", "d3d11va_verified_frames"].iter().any(|key| v.get(key).is_some()))
 }
 
 impl Opened {
@@ -23,13 +23,31 @@ impl Opened {
     /// reordered picture needs a fourth packet to exercise the B picture too.
     pub fn confirmed_probe(&self, api: &str, p: &EncodeParams, depth: u8) -> Option<(&'static str, u32)> {
         let bridge = self.bridge.as_ref()?;
-        let &LiveProbe::ForcedIdr { codec, width, height, rate, keyint, checked_packets } = bridge.live_probe.as_ref()?;
         let mode = bridge.confirmed_request(api, &p.profile, depth, p.bitrate_kbps)?;
-        // The MF bridge always round-trips the complete zero-reorder probe.
-        // Never accept a generic IDR receipt or credit the decode to another API.
-        let mf = api.eq_ignore_ascii_case("mf");
-        if bridge.d3d11va_verified_frames != mf.then_some(checked_packets)
-            || (mf && (self.reorder != 0 || depth != 8 || bridge.requested_intel.is_some()))
+        if api.eq_ignore_ascii_case("mf") && (depth != 8 || self.reorder != 0 || bridge.requested_intel.is_some() || bridge.requested_mode.is_some()) {
+            return None;
+        }
+        Some((mode, self.live_packets(api, p)?))
+    }
+
+    /// Validate the operator selection after open. For CQP the caller must
+    /// also use open_cqp_encoder_bounded to verify the three actual samples.
+    pub fn confirmed_mode(&self, api: &str, p: &EncodeParams, depth: u8, mode: &str, qp: Option<u8>) -> bool {
+        let Some(bridge) = &self.bridge else { return false };
+        if self.reorder != 0 || self.live_packets(api, p) != Some(3) || bridge.requested_intel.is_some() || bridge.requested_mode.as_deref() != Some(mode) {
+            return false;
+        }
+        match qp {
+            Some(qp) => mode.ends_with("-cqp") && p.codec == Codec::Hevc && p.bitrate_kbps == 0 && bridge.matches_cqp(api, &p.profile, depth, qp),
+            None => mode.ends_with("-vbr") && bridge.confirmed_request(api, &p.profile, depth, p.bitrate_kbps) == Some("VBR"),
+        }
+    }
+
+    fn live_packets(&self, api: &str, p: &EncodeParams) -> Option<u32> {
+        let bridge = self.bridge.as_ref()?;
+        let &LiveProbe::ForcedIdr { codec, width, height, rate, keyint, checked_packets } = bridge.live_probe.as_ref()?;
+        // Only MF verifies the actual probe packets through D3D11VA.
+        if bridge.d3d11va_verified_frames != api.eq_ignore_ascii_case("mf").then_some(checked_packets)
             || !self.hardware
             || p.vt_quality_permille.is_some()
             || !p.device.eq_ignore_ascii_case(api)
@@ -40,7 +58,7 @@ impl Opened {
         {
             return None;
         }
-        Some((mode, checked_packets))
+        Some(checked_packets)
     }
 }
 
@@ -49,6 +67,55 @@ mod tests {
     use super::*;
     use crate::video::wire::{Colour, ColourRange};
     use serde_json::json;
+
+    #[test]
+    fn tuned_mode_requires_the_live_tuple_and_exact_rate_even_after_cqp_samples_are_released() {
+        let mut p = EncodeParams {
+            device: "qsv".into(),
+            codec: Codec::Hevc,
+            width: 3840,
+            height: 2160,
+            rate: [30, 1],
+            bitrate_kbps: 0,
+            vt_quality_permille: None,
+            profile: "main10".into(),
+            keyint: 60,
+            colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
+        };
+        let mut receipt = json!({
+            "provider":"qsv","profile":"main10","bit_depth":10,"probe_frames":11, "requested_mode":"lp7-cqp",
+            "requested_rate":{"mode":"cqp","average_kbps":0,"peak_kbps":0,"buffer_kbits":0,"hevc_cqp":22,"driver_readback":false},
+            "live_probe":{"kind":"forced_idr","codec":"hevc","width":3840,"height":2160,"rate":[30,1],"keyint":60,"checked_packets":3}
+        });
+        let session = |r: &serde_json::Value| Opened {
+            bridge: Some(serde_json::from_value(r.clone()).unwrap()),
+            job: 1,
+            surface: true,
+            codec_config: vec![],
+            delay: 8,
+            reorder: 0,
+            hardware: true,
+            vt_quality_permille: None,
+        };
+        let opened = session(&receipt);
+        assert!(opened.confirmed_mode("QSV", &p, 10, "lp7-cqp", Some(22)));
+        assert!(!opened.confirmed_mode("QSV", &p, 10, "std7-cqp", Some(22)));
+        assert!(!opened.confirmed_mode("QSV", &p, 10, "lp7-cqp", Some(23)));
+        assert!(!opened.confirmed_mode("QSV", &p, 10, "lp7-cqp", None));
+        for (key, value) in [("requested_mode", json!(null)), ("requested_intel", json!("lp7")), ("probe_frames", json!(12)), ("live_probe", json!(null))] {
+            let mut altered = receipt.clone();
+            altered[key] = value;
+            assert!(!session(&altered).confirmed_mode("QSV", &p, 10, "lp7-cqp", Some(22)));
+        }
+        p.bitrate_kbps = 4000;
+        receipt["requested_mode"] = json!("lp7-vbr");
+        receipt["requested_rate"] = json!({"mode":"cbr","average_kbps":4000,"peak_kbps":4000,"buffer_kbits":4000,"driver_readback":false});
+        assert!(!session(&receipt).confirmed_mode("QSV", &p, 10, "lp7-vbr", None));
+        receipt["requested_rate"] = json!({"mode":"vbr","average_kbps":4000,"peak_kbps":8000,"buffer_kbits":8000,"driver_readback":false});
+        assert!(session(&receipt).confirmed_mode("QSV", &p, 10, "lp7-vbr", None));
+        p.keyint += 1;
+        assert!(!session(&receipt).confirmed_mode("QSV", &p, 10, "lp7-vbr", None));
+    }
 
     #[test]
     fn live_probe_binds_main10_and_counts_only_packets_checked_before_open() {

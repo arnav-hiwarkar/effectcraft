@@ -5,9 +5,11 @@ mod hevc;
 mod intel;
 #[cfg(any(windows, test))]
 mod mf;
+mod modes;
 mod nvenc;
 mod packets;
 mod picture;
+mod vaapi;
 #[cfg(windows)]
 mod windows;
 
@@ -133,6 +135,9 @@ struct Open {
     keyint: u32,
     colour: Colour,
     slots: Vec<Slot>,
+    // Chosen locally after validation, never accepted from the wire.
+    #[serde(skip)]
+    vaapi_queue: Option<vaapi::Queue>,
 }
 
 fn eight() -> u8 {
@@ -307,8 +312,9 @@ struct Job {
 }
 
 impl Job {
-    fn open(install: &Install, plan: Open, file: &File) -> Result<Self> {
+    fn open(install: &Install, mut plan: Open, file: &File) -> Result<Self> {
         let end = plan.validate(install.api, file.metadata()?.len())?;
+        plan.vaapi_queue = vaapi::Queue::negotiate(&plan, install.reorder, std::env::var_os("EFFECTCRAFT_VAAPI_ASYNC").as_deref())?;
         let by = Instant::now() + Duration::from_secs(15);
         let reorder = install.reorder;
         if reorder && plan.keyint < 3 {
@@ -481,16 +487,16 @@ fn say(reply: Value) -> Result<()> {
 fn hello(install: &Install) -> Result<()> {
     let api = install.api;
     let encode: Vec<_> = formats(api)
-        .map(|(codec, profile, depth)| {
-            let mut modes = vec!["bitrate"];
-            if codec == Codec::Hevc && install.allow_cqp {
-                modes.push("hevc_cqp");
+        .filter_map(|(codec, profile, depth)| {
+            let modes = install.modes.controls(codec);
+            if modes.is_empty() {
+                return None;
             }
-            json!({
+            Some(json!({
                 "codec":codec, "profiles":[profile], "bit_depths":[depth],
                 "surface_formats":[Surface::for_depth(depth)],
                 "min_size":[128,128], "max_size":[4096,2160], "rate_control":modes
-            })
+            }))
         })
         .collect();
     say(json!({
@@ -524,7 +530,7 @@ pub fn run() -> Result<()> {
     let trial = args.next();
     let tuning = match trial.as_deref() {
         None => None,
-        Some(arg) if args.next().is_none() => Some(arg.to_str().and_then(|s| s.strip_prefix("--intel-tune=")).ok_or_else(|| invalid("invalid encoder trial"))?),
+        Some(arg) if args.next().is_none() => Some(arg.to_str().ok_or_else(|| invalid("invalid encoder trial"))?),
         _ => return Err(invalid("unexpected helper arguments")),
     };
     let install = Install::load(tuning)?;
@@ -565,8 +571,14 @@ pub fn run() -> Result<()> {
                         if install.api == "mf" {
                             reply["d3d11va_verified_frames"] = json!(job.received);
                         }
+                        if let Some(mode) = install.modes.label() {
+                            reply["requested_mode"] = json!(mode);
+                        }
                         if let Some(receipt) = install.trial.receipt() {
                             reply["nvenc_trial"] = receipt;
+                        }
+                        if let Some(queue) = job.plan.vaapi_queue {
+                            reply["requested_vaapi"] = queue.receipt(&job.plan);
                         }
                         if job.plan.hevc_cqp.is_some() {
                             reply["cqp_probe"] = json!(std::mem::take(&mut job.cqp_probe));

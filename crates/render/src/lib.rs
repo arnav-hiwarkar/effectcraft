@@ -12,6 +12,7 @@ pub mod audio;
 pub mod auto;
 pub mod cache;
 mod canvas;
+pub use canvas::ByteRows;
 pub mod color;
 pub mod disk_cache;
 use color::Region;

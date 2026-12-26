@@ -54,9 +54,7 @@ impl PackedTraffic {
 impl crate::GpuContext {
     /// A snapshot across all jobs using this context. Does not create a pipe.
     pub fn packed_movie_traffic(&self) -> PackedTraffic {
-        self.yuv.get().and_then(|p| p.as_ref().ok()).map_or_else(PackedTraffic::default, |p| {
-            *p.traffic.lock().unwrap_or_else(PoisonError::into_inner)
-        })
+        self.yuv.get().and_then(|p| p.as_ref().ok()).map_or_else(PackedTraffic::default, |p| *p.traffic.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 

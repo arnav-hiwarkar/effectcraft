@@ -43,6 +43,40 @@ impl ByteSurface {
         Some(dst)
     }
 
+    fn pair(self, rows: (&[[u8; 4]], &[[u8; 4]]), y: &mut [u8], uv: &mut [u8], x: usize) {
+        match self {
+            Self::Nv12 => write_pair(rows, y, uv, x, |v| [whole(v + 0.5) as u8]),
+            // Scale before rounding. Widening a rounded YUV8 code loses information.
+            Self::P010Le => write_pair(rows, y, uv, x, |v| ((whole(4.0 * v + 0.5) as u16) << 6).to_le_bytes()),
+        }
+    }
+
+    pub(in crate::encode) fn pack_rows(self, rows: &effectcraft_render::ByteRows<'_>) -> Option<Vec<u8>> {
+        let (w, h) = rows.size();
+        let stride = self.stride(w)?;
+        let len = self.byte_len(w, h)?;
+        let mut dst = Vec::new();
+        dst.try_reserve_exact(len).ok()?;
+        dst.resize(len, 0);
+        let (y, uv) = dst.split_at_mut(len / 3 * 2);
+        // Use the same pair kernel for the template and for active rows.
+        let width = w as usize;
+        let blank = vec![rows.background(); width];
+        let mut template = vec![0; 3 * stride];
+        let (bg_y, bg_uv) = template.split_at_mut(2 * stride);
+        self.pair((&blank, &blank), bg_y, bg_uv, 0);
+        let pairs = y.par_chunks_exact_mut(2 * stride).zip(uv.par_chunks_exact_mut(stride));
+        pairs.enumerate().for_each_init(Vec::new, |scratch, (i, (y, uv))| {
+            if rows.draw_pair(i, scratch) {
+                self.pair(scratch.split_at(width), y, uv, 0);
+            } else {
+                y.copy_from_slice(bg_y);
+                uv.copy_from_slice(bg_uv);
+            }
+        });
+        Some(dst)
+    }
+
     pub(in crate::encode) fn patch(self, old: &[u8], rgba: &[u8], rect: PxRect, w: u32) -> Option<Vec<u8>> {
         // Earlier held frames may still be queued for submission.
         let mut dst = old.to_vec();
@@ -72,11 +106,7 @@ impl ByteSurface {
         let uv = uv[top / 2 * stride..end / 2 * stride].par_chunks_exact_mut(stride);
         y.zip(uv).zip(rgba.par_chunks_exact(pair)).for_each(|((y, uv), src)| {
             let rows = src.as_chunks::<4>().0.split_at(width);
-            match self {
-                Self::Nv12 => write_pair(rows, y, uv, x, |v| [whole(v + 0.5) as u8]),
-                // Scale before rounding. Widening a rounded YUV8 code loses information.
-                Self::P010Le => write_pair(rows, y, uv, x, |v| ((whole(4.0 * v + 0.5) as u16) << 6).to_le_bytes()),
-            }
+            self.pair(rows, y, uv, x);
         });
         Some(())
     }
@@ -106,7 +136,7 @@ fn blocks<const B: usize, const N: usize>(
 ) {
     let rgb = top.as_chunks::<B>().0.iter().zip(bottom.as_chunks::<B>().0);
     let luma = yt.as_chunks_mut::<B>().0.iter_mut().zip(yb.as_chunks_mut::<B>().0);
-    for (((a, b), (ya, yb)), pairs) in rgb.zip(luma).zip(uv.chunks_exact_mut(B)) {
+    for (((a, b), (ya, yb)), pairs) in rgb.zip(luma).zip(uv.as_chunks_mut::<B>().0) {
         let y = |l| code(16.0 + 219.0 * l);
         let a = luma_chroma(a, ya, y);
         let b = luma_chroma(b, yb, y);
@@ -128,12 +158,9 @@ mod tests {
         let to = Yuv420::from(layout.codes());
         match to.convert(rgba, w as usize, h as usize) {
             Frame420::Bits8(p) => p.y.into_iter().chain(p.u.into_iter().zip(p.v).flat_map(|(u, v)| [u, v])).collect(),
-            Frame420::Bits10(p) => p
-                .y
-                .into_iter()
-                .chain(p.u.into_iter().zip(p.v).flat_map(|(u, v)| [u, v]))
-                .flat_map(|word| (word << 6).to_le_bytes())
-                .collect(),
+            Frame420::Bits10(p) => {
+                p.y.into_iter().chain(p.u.into_iter().zip(p.v).flat_map(|(u, v)| [u, v])).flat_map(|word| (word << 6).to_le_bytes()).collect()
+            }
         }
     }
 
@@ -142,9 +169,8 @@ mod tests {
         let (w, h) = (38, 8);
         let rect = PxRect { x0: 4, y0: 2, x1: w, y1: 6 };
         let rgba: Vec<_> = (0..w * h).flat_map(|i| [i as u8, (i * 7) as u8, (i * 13) as u8, 255]).collect();
-        let patch: Vec<_> = (0..(rect.x1 - rect.x0) * (rect.y1 - rect.y0))
-            .flat_map(|i| if i % 3 == 0 { [166, 168, 0, 255] } else { [0, i as u8, 255, 255] })
-            .collect();
+        let patch: Vec<_> =
+            (0..(rect.x1 - rect.x0) * (rect.y1 - rect.y0)).flat_map(|i| if i % 3 == 0 { [166, 168, 0, 255] } else { [0, i as u8, 255, 255] }).collect();
         let mut full = rgba.clone();
         crate::pipeline::patch(&mut full, &patch, rect, w, 4);
         for layout in [ByteSurface::Nv12, ByteSurface::P010Le] {

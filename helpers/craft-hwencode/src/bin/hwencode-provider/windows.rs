@@ -67,8 +67,7 @@ impl Program {
 
     pub fn command(&self) -> Command {
         let mut command = Command::new(&self.path);
-        command.env_clear().env("SystemRoot", &self.root).env("WINDIR", &self.root)
-            .current_dir(&self.root).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command.env_clear().env("SystemRoot", &self.root).env("WINDIR", &self.root).current_dir(&self.root).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         command
     }
 }

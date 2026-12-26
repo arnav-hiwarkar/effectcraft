@@ -152,11 +152,7 @@ mod tests {
 
     // Hand-written header prefixes for these tests only, without slice data.
     // Progressive 8-bit 128x128, POC mode 2, parameter sets zero.
-    const PROBE: &[u8] = &[
-        0, 0, 0, 1, 0x67, 100, 0, 30, 0xac, 0xb4, 0x10, 0x23, 0x20,
-        0, 0, 1, 0x68, 0xe0,
-        0, 0, 1, 0x65, 0xb8, 1, 2, 3,
-    ];
+    const PROBE: &[u8] = &[0, 0, 0, 1, 0x67, 100, 0, 30, 0xac, 0xb4, 0x10, 0x23, 0x20, 0, 0, 1, 0x68, 0xe0, 0, 0, 1, 0x65, 0xb8, 1, 2, 3];
 
     #[test]
     fn annex_b_keeps_configuration_out_of_movie_samples() {

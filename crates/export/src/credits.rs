@@ -92,16 +92,7 @@ pub(crate) struct Pool {
 impl Pool {
     pub(crate) const fn new(limit: usize) -> Self {
         Self {
-            state: Mutex::new(Receipt {
-                limit,
-                live: 0,
-                peak: 0,
-                grants: 0,
-                denied: 0,
-                busy: 0,
-                fallbacks: 0,
-                stages: [StageReceipt::EMPTY; COUNT],
-            }),
+            state: Mutex::new(Receipt { limit, live: 0, peak: 0, grants: 0, denied: 0, busy: 0, fallbacks: 0, stages: [StageReceipt::EMPTY; COUNT] }),
             busy: AtomicUsize::new(0),
             fallbacks: AtomicUsize::new(0),
         }

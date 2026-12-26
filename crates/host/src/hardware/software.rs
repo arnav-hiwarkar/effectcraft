@@ -153,9 +153,7 @@ impl Software {
         let Trial { config, frames, samples, groups } = self.trial(request, sha256, r, by, stop)?;
         let stream = Stream::start(request, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
         let verified = if self.pin.is_some() { "pinned" } else { "not pinned" };
-        let timing = groups.as_ref().map_or_else(String::new, |g| {
-            format!(", decode lead {} frames, IDR every {} frames", g.order.reorder(), g.interval)
-        });
+        let timing = groups.as_ref().map_or_else(String::new, |g| format!(", decode lead {} frames, IDR every {} frames", g.order.reorder(), g.interval));
         let parallel = request.hevc_parallelism().map_or_else(String::new, |layout| {
             let mode = match layout {
                 HevcParallelism::Wavefront { .. } => "WPP".to_owned(),
@@ -172,14 +170,7 @@ impl Software {
         Ok(Box::new(Job { stream, config, stop, description, den: i64::from(request.fps_den), samples, groups, rejected: false }))
     }
 
-    fn trial(
-        &self,
-        whole: Request,
-        sha256: [u8; 32],
-        r: &HardwareRequest,
-        by: Instant,
-        stop: Option<&AtomicBool>,
-    ) -> Result<Trial, HardwareRefusal> {
+    fn trial(&self, whole: Request, sha256: [u8; 32], r: &HardwareRequest, by: Instant, stop: Option<&AtomicBool>) -> Result<Trial, HardwareRefusal> {
         let declined = |why: String| HardwareRefusal::Declined(why);
         let failed = |e: Failure| match e {
             Failure::Stopped => HardwareRefusal::Stopped,
@@ -600,7 +591,8 @@ mod tests {
     fn film_grain_requires_explicit_pinned_av1_and_rejects_a_plain_trial() {
         let parse = |name| Software::parse(name, "/opt/SvtAv1EncApp").unwrap();
         assert!(parse("svt-av1-grain8").is_err());
-        let grain = parse(&format!("svt-av1-grain8@sha256:{}", "ab".repeat(32))).unwrap();
+        let pinned = format!("svt-av1-grain8@sha256:{}", "ab".repeat(32));
+        let grain = parse(&pinned).unwrap();
         let av1 = request(HardwareCodec::Av1);
         for bad in [
             HardwareRequest { bit_depth: 10, ..av1 },

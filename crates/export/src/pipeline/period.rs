@@ -48,9 +48,7 @@ fn position(layer: &Layer) -> Option<&Property> {
         let plain = match g.match_id.as_str() {
             "masks" | "effects" => g.children.is_empty(),
             "materialOptions" => g.children.len() <= 9 && g.children.iter().all(|n| n.as_prop().is_some_and(|p| p.expr.is_none() && !p.is_animated())),
-            "transform" => {
-                std::ptr::eq(g, tr) && g.children.len() <= 8 && g.children.iter().all(|n| n.as_prop().is_some_and(|p| transform_input(p, pos)))
-            }
+            "transform" => std::ptr::eq(g, tr) && g.children.len() <= 8 && g.children.iter().all(|n| n.as_prop().is_some_and(|p| transform_input(p, pos))),
             _ => false,
         };
         if !plain {
@@ -145,10 +143,17 @@ pub(crate) fn image_period(job: &Cx<'_>, comp: &Comp, total: u64, mut room: usiz
 /// fresh groups can be sources, so there are no chains of replay decisions.
 fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: usize) -> Option<Vec<Hit>> {
     let k = u64::from(keyint);
-    if !job.exact_holds || k == 0 || k > MAX_SEED.min(total / 2) || total > MAX_FRAMES
-        || !running(job) || job.settings.frame_count(comp) != total
-        || job.options.staged_timeline || !std::ptr::eq(job.comp()?, comp)
-        || !job.options.strict_footage || job.frame_times.is_some() || job.kept.is_some()
+    if !job.exact_holds
+        || k == 0
+        || k > MAX_SEED.min(total / 2)
+        || total > MAX_FRAMES
+        || !running(job)
+        || job.settings.frame_count(comp) != total
+        || job.options.staged_timeline
+        || !std::ptr::eq(job.comp()?, comp)
+        || !job.options.strict_footage
+        || job.frame_times.is_some()
+        || job.kept.is_some()
         || job.choice()?.renderer != crate::JobRenderer::Cpu
     {
         return None;
@@ -393,14 +398,21 @@ mod tests {
         let contents = layer.props.sub_mut("contents").unwrap();
         contents.children.push(build::shape_rect(ids, [13.0, 7.0], [0.0; 2], 0.0).into());
         contents.children.push(build::shape_fill(ids, [1.0, 0.0, 0.0, 1.0]).into());
-        layer.props.prop_mut("transform/opacity").unwrap().keys = [(6, 100.0), (7, 0.0), (8, 100.0)]
-            .into_iter().map(|(i, v)| Keyframe::new(rate.tick_of(i), Value::Scalar(v))).collect();
+        layer.props.prop_mut("transform/opacity").unwrap().keys =
+            [(6, 100.0), (7, 0.0), (8, 100.0)].into_iter().map(|(i, v)| Keyframe::new(rate.tick_of(i), Value::Scalar(v))).collect();
         comp.layers.push(layer);
         let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
         let job = crate::Job {
-            project: &project, footage: &NoFootage, expr: None, accel: None, comp: id,
-            settings: &RenderSettings::default(), output: &OutputModule::for_format(OutputFormat::Hevc),
-            path: "card.mp4", sink: None, nested_switches: true,
+            project: &project,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::Hevc),
+            path: "card.mp4",
+            sink: None,
+            nested_switches: true,
             options: crate::JobOptions { strict_footage: true, ..Default::default() },
         };
         let mut cx = Cx::new(&job);
@@ -428,11 +440,8 @@ mod tests {
         let solid = Solid { color: [1.0, 0.0, 0.0], width: 8, height: 8, pixel_aspect: 1.0 };
         let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
         let mut moving = build::layer(&mut project, &comp, "Moving", LayerSource::Solid { item }, (8, 8), None);
-        moving.props.prop_mut("transform/position").unwrap().keys = motion
-            .iter()
-            .enumerate()
-            .map(|(i, &x)| Keyframe::new(rate.tick_of(i as i64 + 1), Value::Vec3([f64::from(x), 32.0, 0.0])))
-            .collect();
+        moving.props.prop_mut("transform/position").unwrap().keys =
+            motion.iter().enumerate().map(|(i, &x)| Keyframe::new(rate.tick_of(i as i64 + 1), Value::Vec3([f64::from(x), 32.0, 0.0]))).collect();
         comp.layers.push(moving);
         let mut trimmed = build::layer(&mut project, &comp, "Trimmed", LayerSource::Solid { item }, (8, 8), None);
         trimmed.out_point = rate.tick_of(1 + 19);
@@ -461,5 +470,6 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod audio;

@@ -1,11 +1,13 @@
-//! Opt-in whole-movie reuse. Only a completed export can mint an intermediate.
+//! Opt-in whole-movie and frame-range reuse. Only a completed export can mint an intermediate.
 //! Keep its exact settings alongside its bytes: a MOV cannot tell us, for example,
 //! the working depth of the composition that produced it.
 
 use std::io::Write;
+use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
+use craft_media::isobmff::{self, Brand, Mp4Writer, Sample, TrackConfig, TrackKind, WriteSample, WriterOptions};
 use effectcraft_project::{Comp, ItemKind, LayerSource, Project, ProjectSettings, build};
 use effectcraft_time::{FrameRate, Tick};
 
@@ -66,11 +68,21 @@ impl ProResIntermediate {
     }
 
     /// Export an imported intermediate. A strict job with an untouched source
-    /// and identical output can preserve all its original compressed samples.
+    /// and identical output can preserve the original compressed samples of
+    /// the entire movie or a frame-aligned work area or custom span.
     /// Any miss uses the ordinary export pipeline. The timing receipt identifies
     /// passthrough separately from an encode or a disk-cache hit.
     pub async fn export(&self, job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
-        crate::export_with_setup(job, progress, crate::kept::RateReuse::Whole, false, Default::default(), |cx| cx.intermediate = Some(Box::new(self.clone())), |_| {}).await
+        crate::export_with_setup(
+            job,
+            progress,
+            crate::kept::RateReuse::Whole,
+            false,
+            Default::default(),
+            |cx| cx.intermediate = Some(Box::new(self.clone())),
+            |_| {},
+        )
+        .await
     }
 
     fn matches(&self, job: &Job<'_>, comp: &Comp) -> bool {
@@ -80,7 +92,7 @@ impl ProResIntermediate {
             || job.options.hardware.is_some()
             || job.options.log == RenderLog::PlusPerFrameInfo
             || *job.output != self.output
-            || *job.settings != self.settings
+            || *job.settings != (RenderSettings { time_span: job.settings.time_span, ..self.settings.clone() })
             || job.project.settings != self.project
             || job.nested_switches != self.nested_switches
             || self.project.working_space.is_some()
@@ -126,35 +138,98 @@ impl ProResIntermediate {
         let mut plain = build::layer(&mut project, &expected, &layer.name, layer.source.clone(), self.size, None);
         plain.label = source.label;
         expected.layers.push(plain);
+        // The work area selects samples but cannot alter this plain layer.
+        expected.work_area = comp.work_area;
         *comp == expected && job.footage.matches_movie(item, f, &self.movie)
     }
 
-    pub(crate) fn try_copy(&self, cx: &Cx<'_>, comp: &Comp, st: &mut State<'_>) -> Result<Option<Report>> {
-        if st.total != self.frames || !self.matches(cx.job, comp) {
+    fn payload(&self, sample: &Sample) -> Option<&[u8]> {
+        let start = usize::try_from(sample.offset).ok()?;
+        self.movie.get(start..start.checked_add(sample.size as usize)?)
+    }
+
+    // Only our own progressive, constant-rate output can reach here. Check the
+    // actual table before opening a destination so an unexpected edit, delay
+    // or sample description change falls back to ordinary rendering.
+    fn remux(&self, cx: &Cx<'_>, path: &str, range: Range<usize>) -> Result<Option<u64>> {
+        let Ok(movie) = isobmff::open(self.movie.as_ref()) else { return Ok(None) };
+        let [track] = movie.tracks.as_slice() else { return Ok(None) };
+        let [entry] = track.entries.as_slice() else { return Ok(None) };
+        let Some(samples) = track.samples.get(range.clone()) else { return Ok(None) };
+        if track.kind != TrackKind::Video
+            || !track.edits.is_empty()
+            || i64::from(track.timescale) != self.rate.num
+            || track.samples.len() as u64 != self.frames
+            || range.zip(samples).any(|(index, s)| {
+                !s.is_sync
+                    || s.description_index != 1
+                    || s.size == 0
+                    || i64::from(s.duration) != self.rate.den
+                    || s.pts != s.dts
+                    || (index as i64).checked_mul(self.rate.den) != Some(s.dts)
+                    || self.payload(s).is_none()
+            })
+        {
             return Ok(None);
         }
-        let stopped = || cx.options.stop.is_some_and(|flag| flag.load(Ordering::Relaxed));
+
+        // The source movie clock may fit its total duration but round the
+        // shorter cut. The native track clock represents every frame exactly.
+        let mut opts = WriterOptions::new(Brand::Mov);
+        opts.movie_timescale = track.timescale;
+        let mut file = cx.create(path)?;
+        let mut mux = Mp4Writer::new(&mut file, opts).map_err(io)?;
+        let video = mux.add_track(TrackConfig::new(entry.clone(), track.timescale)).map_err(io)?;
+        for sample in samples {
+            if stopped(cx) {
+                return Err(ExportError::Cancelled);
+            }
+            let data = self.payload(sample).ok_or_else(|| io("Missing intermediate sample"))?;
+            mux.write_sample(video, WriteSample { data, duration: sample.duration, composition_offset: 0, is_sync: true }).map_err(io)?;
+        }
+        mux.finish().map_err(io)?;
+        file.finish().map(Some)
+    }
+
+    pub(crate) fn try_copy(&self, cx: &Cx<'_>, comp: &Comp, st: &mut State<'_>) -> Result<Option<Report>> {
+        // A zero-length or sub-frame span can still plan one output frame.
+        // Require both boundaries to map exactly to retained sample indices.
+        let Ok(first) = u64::try_from(cx.settings.first_frame(comp)) else { return Ok(None) };
+        let Some(end) = first.checked_add(st.total).filter(|&end| end <= self.frames) else { return Ok(None) };
+        if cx.settings.span(comp) != (cx.settings.frame_time(comp, 0), cx.settings.frame_time(comp, st.total)) || !self.matches(cx.job, comp) {
+            return Ok(None);
+        }
         let (w, h) = self.size;
         let path = cx.place_stream(w, h, st.total, self.rate.as_f64(), false);
+        let whole = st.total == self.frames;
         let bytes = cx.timed(Stage::Write, || {
+            if !whole {
+                let (Ok(start), Ok(end)) = (usize::try_from(first), usize::try_from(end)) else { return Ok(None) };
+                return self.remux(cx, &path, start..end);
+            }
             let mut file = cx.create(&path)?;
             file.check_size(self.movie.len() as u64)?;
             for part in self.movie.chunks(1 << 20) {
-                if stopped() {
+                if stopped(cx) {
                     return Err(ExportError::Cancelled);
                 }
                 file.write_all(part).map_err(io)?;
             }
-            file.finish()
+            file.finish().map(Some)
         })?;
-        st.advance(self.frames)?;
-        if stopped() {
+        let Some(bytes) = bytes else { return Ok(None) };
+        st.advance(st.total)?;
+        if stopped(cx) {
             return Err(ExportError::Cancelled);
         }
         if !self.matches(cx.job, comp) {
             return Err(io("Source changed while copying the intermediate"));
         }
-        let _ = cx.passed_through.set(());
+        let _ = cx.passed_through.set(if whole { "original MOV bytes" } else { "remuxed original samples" });
         Ok(Some(Report { path, bytes, ..Default::default() }))
     }
+}
+
+fn stopped(cx: &Cx<'_>) -> bool {
+    cx.options.stop.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }

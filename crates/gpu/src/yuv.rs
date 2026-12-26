@@ -22,7 +22,11 @@ mod movie8;
 mod traffic;
 pub use traffic::PackedTraffic;
 
+const YUV: &str = concat!(include_str!("shaders/yuv.wgsl"), "\nfn canvas_pixel(pos: vec2<u32>) -> vec4<f32> { return filtered(pos); }\n");
+
 pub(crate) struct YuvPipe {
+    #[cfg(not(target_arch = "wasm32"))]
+    composite: std::sync::OnceLock<Option<surface::CompositePipe>>,
     bgl: wgpu::BindGroupLayout,
     pipe: wgpu::ComputePipeline,
     movie8: std::sync::OnceLock<Option<wgpu::ComputePipeline>>,
@@ -35,10 +39,7 @@ pub(crate) struct YuvPipe {
 impl YuvPipe {
     pub(crate) fn new(device: &wgpu::Device) -> Result<YuvPipe, String> {
         crate::context::init_resource(device, "yuv420", || {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("yuv420"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("shaders/yuv.wgsl").into()),
-            });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("yuv420"), source: wgpu::ShaderSource::Wgsl(YUV.into()) });
             let storage =
                 wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None };
             let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -78,6 +79,8 @@ impl YuvPipe {
                 pipe,
                 #[cfg(not(target_arch = "wasm32"))]
                 surface: Default::default(),
+                #[cfg(not(target_arch = "wasm32"))]
+                composite: Default::default(),
                 movie8: Default::default(),
                 pool: Arc::default(),
                 traffic: Mutex::default(),
@@ -166,11 +169,7 @@ impl Layout {
             Ok::<_, String>(samples)
         };
         let (cw, ch) = (self.w.div_ceil(2), self.h.div_ceil(2));
-        Ok(Planes {
-            y: plane(0, y, self.w, row as usize, self.h)?,
-            u: plane(y, c, cw, chroma as usize, ch)?,
-            v: plane(y + c, c, cw, chroma as usize, ch)?,
-        })
+        Ok(Planes { y: plane(0, y, self.w, row as usize, self.h)?, u: plane(y, c, cw, chroma as usize, ch)?, v: plane(y + c, c, cw, chroma as usize, ch)? })
     }
 }
 
@@ -192,11 +191,7 @@ enum Target {
 
 impl Target {
     fn movie(device: &wgpu::Device) -> Self {
-        if device.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS) {
-            Self::Direct
-        } else {
-            Self::Staged
-        }
+        if device.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS) { Self::Direct } else { Self::Staged }
     }
 
     fn usage(self) -> wgpu::BufferUsages {
@@ -259,12 +254,7 @@ impl Buffers {
             if let Some((storage, staging)) = cached {
                 return Self { output: Output { storage, uniform, params }, staging };
             }
-            let storage = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("yuv420 out"),
-                size,
-                usage: target.usage(),
-                mapped_at_creation: false,
-            });
+            let storage = device.create_buffer(&wgpu::BufferDescriptor { label: Some("yuv420 out"), size, usage: target.usage(), mapped_at_creation: false });
             let staging = (target == Target::Staged).then(|| {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("yuv420 staging"),
@@ -390,11 +380,7 @@ impl Pending<'_> {
     pub(crate) fn finish(self) -> Option<Frame420> {
         let l = self.layout;
         self.finish_with(|view, copied| {
-            Ok(if l.sample == 2 {
-                Frame420::Bits10(l.read_counted(view, copied)?)
-            } else {
-                Frame420::Bits8(l.read_counted(view, copied)?)
-            })
+            Ok(if l.sample == 2 { Frame420::Bits10(l.read_counted(view, copied)?) } else { Frame420::Bits8(l.read_counted(view, copied)?) })
         })
     }
 
@@ -477,7 +463,15 @@ fn parameters(layout: Layout, bg: [f32; 3], conversion: Conversion) -> [u8; 32] 
     params
 }
 
-fn record<'e>(e: &'e mut Enc<'_>, yp: &YuvPipe, img: &GpuImage, layout: Layout, output: &Output, pipeline: &wgpu::ComputePipeline) -> &'e mut wgpu::CommandEncoder {
+fn record<'e>(
+    e: &'e mut Enc<'_>,
+    yp: &YuvPipe,
+    img: &GpuImage,
+    layout: Layout,
+    output: &Output,
+    pipeline: &wgpu::ComputePipeline,
+    extra: Option<&wgpu::BindGroup>,
+) -> &'e mut wgpu::CommandEncoder {
     let g = e.g;
     let view = img.texture.create_view(&Default::default());
     let group = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -494,6 +488,9 @@ fn record<'e>(e: &'e mut Enc<'_>, yp: &YuvPipe, img: &GpuImage, layout: Layout, 
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("yuv420"), timestamp_writes: None });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
+        if let Some(extra) = extra {
+            pass.set_bind_group(1, extra, &[]);
+        }
         let (x, y) = layout.groups();
         pass.dispatch_workgroups(x, y, 1);
     }
@@ -524,14 +521,14 @@ struct Packing<'a> {
     resize: Option<SurfaceResize>,
 }
 
-fn start_for<'a>(
+fn start_for<'a, I: Into<MovieInput>>(
     e: &mut Enc<'a>,
     yp: &'a YuvPipe,
     (w, h): (u32, u32),
     bg: [f32; 3],
     conversion: Conversion,
     Packing { target, pipeline, resize }: Packing,
-    render: impl FnOnce(&mut Enc<'a>) -> Option<GpuImage>,
+    render: impl FnOnce(&mut Enc<'a>) -> Option<I>,
 ) -> Option<Pending<'a>> {
     let g = e.g;
     if !g.can_wait() {
@@ -562,6 +559,23 @@ fn start_for<'a>(
     submit(e, yp, kernel, target, render)
 }
 
+struct MovieInput {
+    canvas: GpuImage,
+    composite: Option<Composite>,
+}
+
+struct Composite {
+    pipeline: wgpu::ComputePipeline,
+    group: wgpu::BindGroup,
+    loads: u64,
+}
+
+impl From<GpuImage> for MovieInput {
+    fn from(canvas: GpuImage) -> Self {
+        Self { canvas, composite: None }
+    }
+}
+
 struct MovieKernel<'a> {
     input_size: (u32, u32),
     pipe: &'a wgpu::ComputePipeline,
@@ -572,12 +586,12 @@ struct MovieKernel<'a> {
     loads: u64,
 }
 
-fn submit<'a>(
+fn submit<'a, I: Into<MovieInput>>(
     e: &mut Enc<'a>,
     yp: &'a YuvPipe,
     kernel: MovieKernel<'_>,
     target: Target,
-    render: impl FnOnce(&mut Enc<'a>) -> Option<GpuImage>,
+    render: impl FnOnce(&mut Enc<'a>) -> Option<I>,
 ) -> Option<Pending<'a>> {
     let g = e.g;
     let MovieKernel { pipe, layout, params, size, active, loads, input_size } = kernel;
@@ -587,7 +601,7 @@ fn submit<'a>(
         g.poll_readbacks(wgpu::PollType::Poll).ok()?;
         Slot::reserve_for(&yp.pool, size, target, true)
     })?;
-    let img = render(e)?;
+    let MovieInput { canvas: img, composite } = render(e)?.into();
     if (img.width, img.height) != input_size || !g.can_wait() {
         return None;
     }
@@ -600,10 +614,13 @@ fn submit<'a>(
         }
     }
     let reused = cached.is_some();
-    let buffers = Buffers::prepare(&g.device, size, params, cached, target)
-        .map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}"))
-        .ok()?;
-    let encoder = record(e, yp, &img, layout, &buffers.output, pipe);
+    let buffers =
+        Buffers::prepare(&g.device, size, params, cached, target).map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}")).ok()?;
+    let (pipe, extra, loads) = match &composite {
+        Some(c) => (&c.pipeline, Some(&c.group), loads + c.loads),
+        None => (pipe, None, loads),
+    };
+    let encoder = record(e, yp, &img, layout, &buffers.output, pipe, extra);
     if let Some(staging) = &buffers.staging {
         encoder.copy_buffer_to_buffer(&buffers.output.storage, 0, staging, 0, size);
     }
@@ -612,9 +629,7 @@ fn submit<'a>(
     yp.submitted(size, active, loads, u64::from(w) * u64::from(h), target);
     // queue_map installs the queue pin independently of the map callback.
     // The reservation also stays live through the host reader's unmap.
-    let map = g.queue_map(buffers.mapped_buffer(), Arc::clone(&slot.pin))
-        .map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 map: {err}"))
-        .ok()?;
+    let map = g.queue_map(buffers.mapped_buffer(), Arc::clone(&slot.pin)).map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 map: {err}")).ok()?;
     g.transfers.count(false, size as usize);
     yp.map_requested(size);
     let done = g.work_done()?;
@@ -740,11 +755,7 @@ pub(crate) mod tests {
         let Frame420::Bits10(p) = got else { panic!("Main10 lost depth") };
         let words = |bytes: &[u8]| u16::from_le_bytes([bytes[0], bytes[1]]) >> 6;
         let tolerance = u16::from(!g.ctx.software);
-        for (name, plane, bytes, stride, max) in [
-            ("Y", &p.y, y.as_slice(), 2, 940),
-            ("U", &p.u, uv.as_slice(), 4, 960),
-            ("V", &p.v, &uv[2..], 4, 960),
-        ] {
+        for (name, plane, bytes, stride, max) in [("Y", &p.y, y.as_slice(), 2, 940), ("U", &p.u, uv.as_slice(), 4, 960), ("V", &p.v, &uv[2..], 4, 960)] {
             for (i, (&code, src)) in plane.iter().zip(bytes.chunks(stride)).enumerate() {
                 let want = words(src);
                 assert!((64..=max).contains(&code) && code.abs_diff(want) <= tolerance, "{name}[{i}] got {code}, expected {want}");
@@ -853,9 +864,9 @@ pub(crate) mod tests {
         assert!(live.iter().all(|(p, _)| !p.slot.overflow));
         let (overflow, want) = submit(31, Codes420::Ten.into(), [0.3; 3]);
         assert!(overflow.slot.overflow);
-        assert!(super::start(&mut Enc::new(&g.ctx), &yp, (97, 61), [0.0; 3], Conversion::Rgb8(eight), |_| {
-            panic!("a rejected frame must not render")
-        }).is_none());
+        assert!(
+            super::start(&mut Enc::new(&g.ctx), &yp, (97, 61), [0.0; 3], Conversion::Rgb8(eight), |_| { panic!("a rejected frame must not render") }).is_none()
+        );
         assert_parity(g, &overflow.finish().unwrap(), &want, 0.0005, "one-shot packed read");
 
         // Finishing the last frame first also delivers the earlier callbacks. Their

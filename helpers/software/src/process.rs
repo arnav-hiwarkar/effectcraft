@@ -60,12 +60,7 @@ fn disconnected<T>(_: mpsc::SendError<T>) -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "encoder worker disconnected")
 }
 
-fn write_frames(
-    mut stdin: ChildStdin,
-    frames: mpsc::Receiver<I420>,
-    events: &Events,
-    started: &AtomicU32,
-) -> io::Result<Event> {
+fn write_frames(mut stdin: ChildStdin, frames: mpsc::Receiver<I420>, events: &Events, started: &AtomicU32) -> io::Result<Event> {
     for frame in frames {
         // A packet may arrive before write_all returns, but a frame parked
         // in the channel or still being filled never grants output credit.
@@ -122,15 +117,7 @@ pub(super) fn stream(
             let _ = output.send(result.map(|()| Event::Eof));
         })?;
 
-        let result = pump(
-            input,
-            || next_event(&events, &mut child.0, cancel),
-            receipt,
-            cancel,
-            free,
-            fill,
-            consume,
-        );
+        let result = pump(input, || next_event(&events, &mut child.0, cancel), receipt, cancel, free, fill, consume);
         drop(events);
         let result = result.and_then(|()| wait_for_exit(&mut child.0, cancel));
         drop(child);
@@ -180,9 +167,7 @@ fn pump(
             let sender = input.as_ref().ok_or_else(|| io::Error::other("input closed early"))?;
             sender.try_send(frame).map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => io::Error::other("writer credit lost"),
-                mpsc::TrySendError::Disconnected(_) => {
-                    io::Error::new(io::ErrorKind::BrokenPipe, "encoder writer stopped")
-                }
+                mpsc::TrySendError::Disconnected(_) => io::Error::new(io::ErrorKind::BrokenPipe, "encoder writer stopped"),
             })?;
             sent += 1;
             receipt.peak_outstanding = receipt.peak_outstanding.max(sent - receipt.packets);
@@ -204,11 +189,7 @@ fn pump(
                 receipt.input_bytes += (frame.y.len() + frame.u.len() + frame.v.len()) as u64;
                 // Owned callers supply a new allocation. Release the
                 // previous one before invoking their source again.
-                free.push_back(if receipt.ring.is_some() {
-                    frame
-                } else {
-                    I420::default()
-                });
+                free.push_back(if receipt.ring.is_some() { frame } else { I420::default() });
             }
             Event::InputClosed => {
                 if receipt.frames_written != request.frames {
@@ -218,10 +199,7 @@ fn pump(
             }
             Event::Packet(packet, started) => {
                 if packet.index != receipt.packets || packet.index >= started {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "unsolicited or out-of-order packet",
-                    ));
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "unsolicited or out-of-order packet"));
                 }
                 check_cancel(cancel)?;
                 if packet.index == 0 {
@@ -233,10 +211,7 @@ fn pump(
             }
             Event::Eof => {
                 if receipt.packets != request.frames {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "incomplete encoder output",
-                    ));
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete encoder output"));
                 }
                 eof = true;
             }
@@ -257,11 +232,7 @@ fn wait_for_exit(child: &mut Child, cancel: &AtomicBool) -> io::Result<()> {
     }
 }
 
-fn next_event(
-    events: &mpsc::Receiver<io::Result<Event>>,
-    child: &mut Child,
-    cancel: &AtomicBool,
-) -> io::Result<Event> {
+fn next_event(events: &mpsc::Receiver<io::Result<Event>>, child: &mut Child, cancel: &AtomicBool) -> io::Result<Event> {
     let start = Instant::now();
     loop {
         poll(start, cancel)?;

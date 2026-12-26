@@ -154,19 +154,10 @@ impl Speculator {
     /// Try one aligned group beginning at output frame `start`. A refusal or
     /// preemption returns Ok(false). A codec or I/O failure is returned to the
     /// caller. Either way the foreground export is still available.
-    pub fn prepare(
-        &mut self,
-        job: &Job<'_>,
-        start: u64,
-        revision: Revision,
-        allow_battery: bool,
-        mut sample: impl FnMut() -> Conditions,
-    ) -> Result<bool> {
+    pub fn prepare(&mut self, job: &Job<'_>, start: u64, revision: Revision, allow_battery: bool, mut sample: impl FnMut() -> Conditions) -> Result<bool> {
         self.try_prepare(job, start, revision, |admit| {
             let state = sample();
-            state.permits(allow_battery)
-                && (!admit || (state.spare_memory >= 512 << 20 && state.spare_disk >= SPOOL))
-                && !crate::qos::foreground_active()
+            state.permits(allow_battery) && (!admit || (state.spare_memory >= 512 << 20 && state.spare_disk >= SPOOL)) && !crate::qos::foreground_active()
         })
     }
 
@@ -264,12 +255,7 @@ fn eligible(job: &Job<'_>, start: u64) -> Option<Range<u64>> {
     (!job.project.comps().any(|(_, c)| c.layers.iter().any(effects))).then_some(start..end)
 }
 
-fn private<'a>(
-    job: &Job<'a>,
-    cache: &'a DiskCache,
-    settings: &'a RenderSettings,
-    output: &'a crate::render_queue::OutputModule,
-) -> Job<'a> {
+fn private<'a>(job: &Job<'a>, cache: &'a DiskCache, settings: &'a RenderSettings, output: &'a crate::render_queue::OutputModule) -> Job<'a> {
     Job {
         project: job.project,
         footage: job.footage,
