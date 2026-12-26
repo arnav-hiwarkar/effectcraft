@@ -402,3 +402,54 @@ fn signed_grade_filters_virtual_margins_and_preserves_the_box_fallback() {
         assert_eq!(actual.planes(10, w, h).unwrap(), expected.planes(10, w, h).unwrap());
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn continuous_export_reports_real_deep_crop_writes_and_matches_staged_movie() {
+    use effectcraft_project::render_queue::{AudioOutput, CodecProfile};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut project, id) = artwork();
+    project.settings.bit_depth = BitDepth::Bpc32;
+    project.settings.gpu_acceleration = false;
+    let comp = project.comp_mut(id).unwrap();
+    comp.duration = FrameRate::FPS_25.tick_of(3);
+    comp.work_area = (Tick::ZERO, comp.duration);
+    let settings = RenderSettings::default();
+    let crop = Crop { enabled: true, top: 5, left: -1, bottom: 20, right: 34, ..Default::default() };
+    for (format, channels, extension) in [(OutputFormat::ProRes, Channels::Rgba, "mov"), (OutputFormat::Hevc, Channels::Rgb, "mp4")] {
+        let mut output = OutputModule { channels, crop, audio: AudioOutput::Off, ..OutputModule::for_format(format) };
+        if format == OutputFormat::Hevc {
+            output.codec.profile = CodecProfile::Main10;
+        }
+        let path = dir.path().join(format!("actual.{extension}"));
+        let control = dir.path().join(format!("staged.{extension}"));
+        let mut job = job(&project, id, &settings, &output);
+        job.path = path.to_str().unwrap();
+        job.options.strict_footage = true;
+        // Use the same public entry point as FileExporter, with no Cx overrides.
+        let report = block_on(crate::export_continuous_async(&job, &mut |_| true)).unwrap();
+        let enabled = std::env::var_os("EFFECTCRAFT_TESSERA_SINK")
+            .or_else(|| std::env::var_os("EFFECTCRAFT_TESSERA"))
+            .is_none_or(|v| v == "1");
+        assert_eq!(report.timing.encoder.contains("direct CPU crop packing"), enabled, "{}", report.timing.encoder);
+        job.path = control.to_str().unwrap();
+        let staged = block_on(crate::export_with_setup(
+            &job,
+            &mut |_| true,
+            crate::kept::RateReuse::Whole,
+            false,
+            Default::default(),
+            |cx| {
+                cx.clip_crop = false;
+                cx.cpu_sink = false;
+                cx.deep_crop_sink = false;
+            },
+            |_| {},
+        ))
+        .unwrap();
+        assert!(!staged.timing.encoder.contains("direct CPU crop packing"));
+        assert_eq!(report.frames, staged.frames);
+        assert!(std::fs::read(&path).unwrap() == std::fs::read(&control).unwrap(), "{format:?} {channels:?}");
+    }
+}

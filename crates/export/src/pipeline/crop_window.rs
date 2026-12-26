@@ -85,8 +85,15 @@ impl Window {
 }
 
 impl Cx<'_> {
+    /// Count successful plane writes, never requests, holds or a failed plan.
+    pub(super) fn note_deep_crop(&self) {
+        if self.output.crop.enabled {
+            self.deep_crop_pictures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn use_master_crop(&self) -> bool {
-        self.cpu_sink
+        (self.cpu_sink || self.deep_crop_sink)
             && self.output.format == OutputFormat::ProRes
             && self.output.crop.enabled
             && !self.output.resize.enabled
@@ -116,7 +123,11 @@ impl Cx<'_> {
             }
             let crop = Crop { img: &img, origin, visible };
             let source = Source { img: &crop, channels, mode: self.output.alpha_mode, bg: comp.background };
-            Pixels::ProRes(source.prores(w, h, chroma))
+            let frame = source.prores(w, h, chroma);
+            if frame.is_ok() {
+                self.note_deep_crop();
+            }
+            Pixels::ProRes(frame)
         };
         self.timed(Stage::Render, || {
             self.draw_nested(comp, &ks);

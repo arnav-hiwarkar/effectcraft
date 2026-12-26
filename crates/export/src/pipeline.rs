@@ -645,6 +645,8 @@ pub(crate) struct Cx<'a> {
     sparse_tiles: bool,
     clip_crop: bool,
     cpu_sink: bool,
+    deep_crop_sink: bool,
+    deep_crop_pictures: std::sync::atomic::AtomicU64,
     gpu_fused_resize: bool,
     gpu_planar_resize: bool,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
@@ -801,6 +803,11 @@ impl<'a> Cx<'a> {
         // Render Settings ▸ Color Depth overrides the project's depth for the whole render (every
         // layer and effect quantises at it), not just the finished frame (#2022).
         project.settings.bit_depth = job.settings.color_depth.resolve(project.settings.bit_depth);
+        let sink = std::env::var_os("EFFECTCRAFT_TESSERA_SINK").map(|v| v == "1");
+        let deep_crop_sink = !cfg!(target_arch = "wasm32")
+            && job.output.crop.enabled
+            && project.settings.bit_depth != BitDepth::Bpc8
+            && sink.unwrap_or_else(|| std::env::var_os("EFFECTCRAFT_TESSERA").is_none_or(|v| v == "1"));
         let frame_times = (job.options.log == RenderLog::PlusPerFrameInfo).then(|| Mutex::new(Vec::new()));
         let caches = match job.options.caches {
             Some(c) => Caches::Run(c),
@@ -858,7 +865,9 @@ impl<'a> Cx<'a> {
             exact_holds: crate::switch::Exact::Holds.on(),
             gpu_planar_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_PLANAR_RESIZE").is_ok_and(|v| v == "1"),
             gpu_fused_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_FUSED_RESIZE").is_ok_and(|v| v == "1"),
-            cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
+            cpu_sink: !cfg!(target_arch = "wasm32") && sink == Some(true),
+            deep_crop_sink,
+            deep_crop_pictures: Default::default(),
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
@@ -996,6 +1005,10 @@ impl<'a> Cx<'a> {
                 if self.job.output.format == OutputFormat::ProRes {
                     label.push_str(", ");
                     label.push_str(&self.master_description());
+                }
+                let packed = self.deep_crop_pictures.load(std::sync::atomic::Ordering::Relaxed);
+                if packed != 0 {
+                    label.push_str(&format!(", direct CPU crop packing ({packed} pictures)"));
                 }
                 if let Some(level) = self.pcm_level.get() {
                     label.push_str(&format!(", {level}"));
@@ -2808,7 +2821,7 @@ impl<'a> Cx<'a> {
     /// Admit only a settled CPU job. Leave Auto measurements, deferred passes,
     /// per-frame render timings and non-RGB channel policies on the original path.
     fn use_cpu_sink(&self, channels: Channels, input: Input) -> bool {
-        self.cpu_sink
+        (self.cpu_sink || (self.deep_crop_sink && matches!(input, Input::Main10 { .. })))
             && channels == Channels::Rgb
             && self.frame_times.is_none()
             && !self.deferred()
@@ -2836,6 +2849,7 @@ impl<'a> Cx<'a> {
             let Some(p) = window.main10(&img, comp.background, self.job.output.resize, visible, size) else {
                 return Err(Sample::Cropped { visible, img: window.finish(img) });
             };
+            self.note_deep_crop();
             return Ok(if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) });
         }
         if on == crate::JobRenderer::Cpu
@@ -2885,6 +2899,7 @@ impl<'a> Cx<'a> {
                     Sample::Cropped { img, visible } => crate::deep::sink::main10_region(img, comp.background, om.resize, (0, 0, 0, 0), *visible, (w, h)),
                 };
                 if let Some(p) = planes {
+                    self.note_deep_crop();
                     return if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) };
                 }
             }
