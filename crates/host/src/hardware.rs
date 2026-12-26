@@ -71,6 +71,7 @@ pub struct VideoAdapter {
     provider: Option<VideoProvider>,
     command: Box<dyn Fn() -> Command + Send + Sync>,
     intel: Option<intel::Trial>,
+    mode: Option<String>,
     vt_points: Option<Vec<Point>>,
     policy: RatePolicy,
     /// Run this encoder program itself instead of a helper.
@@ -95,6 +96,7 @@ impl VideoAdapter {
             provider: None,
             command: Box::new(command),
             intel: None,
+            mode: None,
             vt_points: None,
             policy: RatePolicy::Plain,
             #[cfg(target_os = "linux")]
@@ -155,6 +157,8 @@ impl VideoAdapter {
             VideoError::Stopped => return HardwareRefusal::Stopped,
             e if self.provider.is_none() => e.to_string(),
             VideoError::Job { code, .. } => format!("refused ({code:?})"),
+            VideoError::DeviceBlocked => "device blocked after repeated helper failures, retry in Settings".into(),
+            VideoError::CachedUnsupported => "recent probe refused the same settings (Unsupported)".into(),
             VideoError::Helper(_) => "blocked, stopped or invalid reply".into(),
             VideoError::Request(_) => "could not start or reserve exchange space".into(),
         };
@@ -188,6 +192,27 @@ impl std::str::FromStr for VideoAdapter {
         }
         if api.eq_ignore_ascii_case("vt-rate-v1") {
             return Self::calibrated_vt(path);
+        }
+        // A mode fixes both the speed control and the rate policy. Keep
+        // older, bitrate-only Intel selectors and generic CQP independent.
+        if let Some((name, mode)) = api.split_once('-')
+            && let Some((preset, control)) = mode.split_once('-')
+            && let Some(provider @ (VideoProvider::Qsv | VideoProvider::Amf)) = VideoProvider::advertised(name)
+        {
+            let valid = match provider {
+                VideoProvider::Qsv => intel::Trial::parse(preset).is_some(),
+                VideoProvider::Amf => matches!(preset, "speed" | "balanced" | "quality"),
+                _ => false,
+            };
+            if !valid {
+                return Err("expected QSV lp1..lp7 or std1..std7, or AMF speed, balanced or quality".into());
+            }
+            let policy = match control {
+                "vbr" => RatePolicy::Intent,
+                "cqp" => RatePolicy::FixedQp,
+                _ => return Err("expected vbr or cqp after the encoder preset".into()),
+            };
+            return Ok(Self { mode: Some(mode.into()), policy, ..Self::at(provider, path.into())? });
         }
         if let Some((name, suffix)) = api.split_once('-')
             && matches!(VideoProvider::advertised(name), Some(VideoProvider::Qsv | VideoProvider::Vaapi))
@@ -366,6 +391,9 @@ impl VideoHelperEncoder {
         if adapter.provider.is_none() && r.bit_depth != 8 {
             return Err(HardwareRefusal::Declined("the unpinned example helper is 8-bit only".into()));
         }
+        if adapter.mode.is_some() && adapter.policy == RatePolicy::Intent && r.quality.is_some() {
+            return Err(HardwareRefusal::Declined("VBR trials require an explicit bitrate".into()));
+        }
         if adapter.intel.is_some() && r.quality.is_some() {
             return Err(HardwareRefusal::Declined("low-power trials require an explicit bitrate".into()));
         }
@@ -391,10 +419,13 @@ impl VideoHelperEncoder {
         if let Some(trial) = adapter.intel {
             command.arg(trial.argument());
         }
+        if let Some(mode) = &adapter.mode {
+            command.arg(format!("--encode-mode={mode}"));
+        }
         if let Some(q) = self.vt_quality_permille {
             command.arg(format!("--vt-quality-permille={q}"));
         }
-        if (adapter.probe || adapter.intel.is_some())
+        if (adapter.probe || adapter.intel.is_some() || adapter.mode.is_some())
             && let Some(provider) = adapter.provider
         {
             command.env("EFFECTCRAFT_HW_PROVIDER", provider.name().to_ascii_lowercase());
@@ -444,7 +475,7 @@ impl VideoHelperEncoder {
                 Err(VideoError::Job { .. }) if cqp.is_some() && !helper.is_running() => {
                     return Err(HardwareRefusal::Declined("could not verify the fixed-QP receipt and IDR/P/IDR probe".into()));
                 }
-                Err(e @ VideoError::Job { .. }) if helper.is_running() => {
+                Err(e @ (VideoError::Job { .. } | VideoError::DeviceBlocked | VideoError::CachedUnsupported)) if helper.is_running() => {
                     why = adapter.refusal(e);
                     continue;
                 }
@@ -468,7 +499,12 @@ impl VideoHelperEncoder {
                     helper.reject(&reason);
                     return Err(HardwareRefusal::Declined("invalid codec configuration or reorder depth".into()));
                 }
-                if adapter.probe {
+                if let Some(mode) = &adapter.mode {
+                    if !opened.confirmed_mode(provider.name(), &params, r.bit_depth, mode, cqp) {
+                        return Err(HardwareRefusal::Declined("missing or inconsistent live encoder mode receipt".into()));
+                    }
+                    format!("{} (device #{}, {mode} requested, three probe packets checked, bytes may change)", provider.name(), index + 1)
+                } else if adapter.probe {
                     let (mode, packets) = opened
                         .confirmed_probe(provider.name(), &params, r.bit_depth)
                         .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent live probe".into()))?;
@@ -659,5 +695,41 @@ fn intel_trials_need_a_supported_api_and_explicit_bitrate() {
         trial.command = Box::new(|| panic!("a quality request must decline before starting the helper"));
         let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
         assert!(matches!(encoder.open(&r, None), Err(HardwareRefusal::Declined(why)) if why.contains("explicit bitrate")));
+    }
+}
+
+#[test]
+fn tuned_sessions_decline_incompatible_rate_or_format_before_launch() {
+    let path = std::env::current_exe().unwrap();
+    let adapter = |name: &str| format!("{name}={}", path.display()).parse::<VideoAdapter>();
+    for bad in ["qsv-speed-vbr", "qsv-lp0-cqp", "vaapi-lp4-cqp", "amf-lp7-vbr", "amf-quality-cbr", "amf-speed-cqp-vbr", "nvenc-speed-cqp"] {
+        assert!(adapter(bad).is_err(), "{bad}");
+    }
+    let base = HardwareRequest {
+        codec: HardwareCodec::Hevc,
+        bit_depth: 10,
+        quality: Some(70),
+        frames: 300,
+        width: 3840,
+        height: 2160,
+        rate: [30, 1],
+        bitrate_kbps: 12000,
+        keyint: 60,
+        primaries: 1,
+        transfer: 1,
+        matrix: 1,
+    };
+    for preset in ["qsv-lp7", "qsv-std1", "amf-speed", "amf-balanced", "amf-quality"] {
+        for (mode, request) in [
+            ("vbr", base),
+            ("cqp", HardwareRequest { quality: None, ..base }),
+            ("cqp", HardwareRequest { keyint: 1, ..base }),
+            ("cqp", HardwareRequest { codec: HardwareCodec::H264, bit_depth: 8, ..base }),
+        ] {
+            let mut trial = adapter(&format!("{preset}-{mode}")).unwrap();
+            trial.command = Box::new(|| panic!("ineligible mode started a helper"));
+            let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
+            assert!(matches!(encoder.open(&request, None), Err(HardwareRefusal::Declined(_))));
+        }
     }
 }

@@ -20,7 +20,7 @@ use crate::webm::cluster::{Packet as WebmPacket, write_clusters};
 use crate::webm::{OpusTrack, finish_segment, frame_ms, video_track, webm_head};
 use crate::{Cx, Report, Result, State, io};
 
-struct Block {
+pub(crate) struct Block {
     ms: i64,
     track: u64,
     key: bool,
@@ -46,14 +46,14 @@ fn keep(stream: &Option<Stream<'_, '_>>, p: &Packet) {
 pub(crate) trait Renditions {
     fn open(&mut self, job: &Cx);
     fn picture(&mut self, job: &Cx, index: u64, image: &effectcraft_raster::Image, pixels: &crate::encode::Pixels, packets: &[Packet]);
-    fn drain(&mut self, job: &Cx, until: Tick, last: bool);
+    fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block]);
 }
 
 pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>, mut ladder: Option<&mut dyn Renditions>) -> Result<Report> {
     let rate = job.settings.rate(comp);
     let codes = crate::encode::output_codes(&job.project.settings, job.output.channels);
     let keyint = job.output.keyint(rate.as_f64());
-    let new_gops = |frames| crate::gop::Gops::new(job, keyint, w, h, frames, || crate::hevc_av1::Av1::new(w, h, rate, job.output, codes));
+    let new_gops = |frames| crate::gop::Gops::new(job, keyint, w, h, frames, || crate::hevc_av1::Av1::for_job(job, w, h, rate, codes));
     let mut gops = new_gops(0..st.total)?;
     let (span_start, span_end) = job.settings.span(comp);
     let mut audio = OpusTrack::new(job, span_start, span_end)?;
@@ -81,7 +81,6 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let flush_blocks = |blocks: &mut Vec<Block>, file: &mut crate::out::Out, seg_len: &mut u64| -> Result<()> {
         if !blocks.is_empty() {
             write_clusters(file, seg_len, blocks, Block::packet)?;
-            blocks.clear();
         }
         Ok(())
     };
@@ -171,8 +170,9 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
             job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut blocks, end >= total))?;
             job.timed(Stage::Write, || flush_blocks(&mut blocks, &mut file, &mut seg_len))?;
             if let Some(rungs) = &mut ladder {
-                rungs.drain(job, t_end, end >= total);
+                rungs.drain(job, t_end, end >= total, &blocks);
             }
+            blocks.clear();
         }
         if !parallel {
             st.advance(end - i)?;

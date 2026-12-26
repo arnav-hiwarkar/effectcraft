@@ -2,6 +2,8 @@
 //! movie writer (`hvc1` / `av01` sample entries) and AV1 in WebM, configured from the Output
 //! Module's [`VideoCodecOptions`].
 
+mod hold;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -62,6 +64,8 @@ type StockResult = std::result::Result<(Vec<u8>, bool, Option<usize>), String>;
 /// is linked, Rust prefers its inherent method for nonempty proposals. Use
 /// the ordinary entry point explicitly for empty input and cache catch-up.
 trait StockHevc {
+    const RENDER_HINTS: bool = false;
+
     fn encode_with_render_hints(&mut self, frame: &craft_video::hevc::Frame<'_>, regions: &[Region]) -> StockResult;
 }
 
@@ -69,6 +73,12 @@ impl StockHevc for craft_video::hevc::Encoder {
     fn encode_with_render_hints(&mut self, frame: &craft_video::hevc::Frame<'_>, _: &[Region]) -> StockResult {
         self.encode(frame).map(|p| (p.data, p.keyframe, None)).map_err(|e| e.to_string())
     }
+}
+
+/// The optional codec advertises the same capability alongside its inherent
+/// encode method. Never build a per-picture search plane for the stock pin.
+pub(crate) fn render_hints_available() -> bool {
+    craft_video::hevc::Encoder::RENDER_HINTS
 }
 
 fn encode_hevc(p: &Planes<u16>, enc: &mut craft_video::hevc::Encoder, w: usize, regions: &[Region]) -> Result<Packet> {
@@ -296,6 +306,7 @@ pub(crate) struct Av1 {
     bits: u8,
     codes: Codes,
     planes: Words,
+    hold: Option<hold::Hold>,
 }
 
 /// The AV1 encoder settings for an output module.
@@ -319,7 +330,15 @@ impl Av1 {
         (cfg.color_primaries, cfg.transfer_characteristics, cfg.matrix_coefficients) = (codes.primaries, codes.transfer, codes.matrix);
         let bits = cfg.bit_depth;
         let enc = craft_video::av1::Encoder::new(cfg).map_err(enc_err)?;
-        Ok(Av1 { enc, w, h, bits, codes, planes: Words::default() })
+        Ok(Av1 { enc, w, h, bits, codes, planes: Words::default(), hold: None })
+    }
+
+    pub(crate) fn for_job(job: &crate::Cx<'_>, w: u32, h: u32, rate: FrameRate, codes: Codes) -> Result<Self> {
+        let mut av1 = Self::new(w, h, rate, job.output, codes)?;
+        if !cfg!(target_arch = "wasm32") && job.kept.is_none() && std::env::var("EFFECTCRAFT_AV1_HOLDS").as_deref() == Ok("1") {
+            av1.hold = hold::Hold::new(&av1.enc, job.options.cache_budget);
+        }
+        Ok(av1)
     }
     /// The `av1C` record (also the WebM CodecPrivate).
     pub(crate) fn av1c(&self) -> Vec<u8> {
@@ -345,11 +364,19 @@ impl VideoEncoder for Av1 {
     }
     fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
         let frame = pixels.planes(self.bits, self.w, self.h)?;
+        if let Some(hold) = &mut self.hold
+            && let Some(packet) = hold.display(&mut self.enc, index, &frame, &self.planes.buf)?
+        {
+            return Ok(vec![packet]);
+        }
         let w = self.w as usize;
         let shared = hints.and_then(|h| h.shared(pixels, index, (self.w, self.h)));
         let p = self.planes.prepare(&frame, shared);
-        let frame = craft_video::av1::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w.div_ceil(2) };
-        let pk = self.enc.encode(&frame).map_err(enc_err)?;
+        let input = craft_video::av1::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w.div_ceil(2) };
+        let pk = self.enc.encode(&input).map_err(enc_err)?;
+        if let Some(hold) = &mut self.hold {
+            hold.observe(index, &pk, &frame, &mut self.planes.buf);
+        }
         Ok(vec![Packet { data: pk.data, key: pk.keyframe, cto: 0 }])
     }
     fn flush(&mut self) -> Result<Vec<Packet>> {

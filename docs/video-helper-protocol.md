@@ -221,6 +221,21 @@ and the helper carries on; it does not count.
 - **EffectCraft stops the helper** when it exits, closes stdout, sends a line that does not parse
   or does not fit, breaks the rules above, or misses a timeout. After 3 stops it is turned off and
   listed in `helper_blocklist.txt` until the user retries in Settings, as for effect helpers.
+  For a named adapter, failures before device selection count against the installation and
+  selected provider. From `encode.open` through close, they count against that installation,
+  helper version, API, device id and driver. A blocked device is skipped after hello, leaving
+  siblings available. Only opaque identifiers are persisted. Installation changes include
+  the helper and configured encoder executable paths, sizes and modification times, render
+  node and optional `EFFECTCRAFT_HW_DRIVER_REVISION`. Change that revision after a driver
+  upgrade when the bridge advertises only “operator installation”, or retry in Settings.
+- **Repeated unsupported probes.** Named adapters still run a fresh child and hello.
+  After a clean `unsupported` open refusal and successful cancellation and close, the host
+  skips another identical open for five seconds. This saves the exchange reservation and
+  vendor probe. The in-memory cache holds up to 128 entries and includes the device identity,
+  capabilities, complete open settings apart from job id, helper arguments and bridge rate,
+  reorder and trial options. Retry clears it. Resource errors, cancellation and broken
+  replies are never cached as unsupported. A bridge that maps transient errors to
+  `unsupported` can delay recovery until expiry. Each accepted session still needs a live open.
 - **A stopped helper's exchange file is never reused.** A child of the helper can map the exchange
   file too, and on Unix it can leave the process group (`setsid`), so EffectCraft does not try to
   prove that every such process has exited. After a stop it drops the exchange file and gives the
@@ -228,8 +243,8 @@ and the helper carries on; it does not count.
   reused only inside one helper process that is still running, after `encode.flushed` or
   `cancelled`.
 - **Stopping the helper is bounded.** EffectCraft kills the helper process and waits for it to
-  exit for at most 5 s. If it is stuck (for example in an uninterruptible driver call), EffectCraft
-  gives up waiting, logs it, and the export fails with an error instead of hanging. Processes the
+  exit for at most 5 s and only within the remaining startup budget during a probe. If the child
+  is still running, a background thread waits to reap it so the next adapter can start. Processes the
   helper started are not tracked or killed: the rule above is what keeps their writes harmless.
 
 What EffectCraft does with a failure:
