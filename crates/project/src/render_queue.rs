@@ -1744,6 +1744,19 @@ pub struct MovieReceipt {
     pub forecast: Option<WallForecast>,
 }
 
+/// CPU isolation requests during one compositor's work. Multiple requests
+/// can belong to a single frame, for example the layer and its track matte.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuIsolation {
+    pub attempts: u64,
+    pub accepted: u64,
+    pub shutter_attempts: u64,
+    pub nested_attempts: u64,
+    /// Areas sum only over accepted requests, including empty crops.
+    pub canvas_pixels: u64,
+    pub crop_pixels: u64,
+}
+
 /// Where one export's time went, and what it ran on (the render log's summary line, #3713).
 /// The stages overlap (the encoder works on one batch while the next renders), so the
 /// `*_seconds` are each stage's busy time and not a sum; none of them is more than `wall_seconds`.
@@ -1788,6 +1801,8 @@ pub struct RenderTiming {
     pub packet_replay: Option<PacketReplay>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub movie: Option<Box<MovieReceipt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_isolation: Option<Box<CpuIsolation>>,
     /// The encoder: name, software or hardware, codec settings.
     pub encoder: String,
 }
@@ -1797,6 +1812,12 @@ impl RenderTiming {
     pub fn summary(&self) -> String {
         let head = format!("export took {:.2} s for {} frames ({:.2} frames/s)", self.wall_seconds, self.frames, self.frames_per_second);
         let mut line = self.line(&head);
+        if let Some(crop) = &self.cpu_isolation {
+            line.push_str(&format!(
+                ". CPU isolation accepted {} of {} requests ({} shutter, {} nested), returned {} of {} canvas pixels on accepted requests",
+                crop.accepted, crop.attempts, crop.shutter_attempts, crop.nested_attempts, crop.crop_pixels, crop.canvas_pixels
+            ));
+        }
         if let Some(movie) = &self.movie {
             line.push_str(". ");
             line.push_str(movie.choice.explanation());

@@ -79,6 +79,35 @@ pub use pipeline::{Collapsed, FootagePicture, MediaOverride, PropertyOverride, S
 /// with Collapse Transformations in a comp nested deeper than this is rendered flattened.
 pub const MAX_COLLAPSE_DEPTH: usize = 12;
 
+/// Per-export counters for CPU isolation, independent of layer profiling.
+/// Profiling itself changes which drawing paths are available.
+#[derive(Default)]
+pub struct IsolationStats {
+    attempts: std::sync::atomic::AtomicU64,
+    accepted: std::sync::atomic::AtomicU64,
+    shutters: std::sync::atomic::AtomicU64,
+    nested: std::sync::atomic::AtomicU64,
+    canvas: std::sync::atomic::AtomicU64,
+    pixels: std::sync::atomic::AtomicU64,
+}
+
+impl IsolationStats {
+    /// Read after the render workers have returned.
+    pub fn snapshot(&self) -> Option<Box<effectcraft_project::render_queue::CpuIsolation>> {
+        let attempts = self.attempts.load(Ordering::Relaxed);
+        (attempts != 0).then(|| {
+            Box::new(effectcraft_project::render_queue::CpuIsolation {
+                attempts,
+                accepted: self.accepted.load(Ordering::Relaxed),
+                shutter_attempts: self.shutters.load(Ordering::Relaxed),
+                nested_attempts: self.nested.load(Ordering::Relaxed),
+                canvas_pixels: self.canvas.load(Ordering::Relaxed),
+                crop_pixels: self.pixels.load(Ordering::Relaxed),
+            })
+        })
+    }
+}
+
 pub struct Renderer<'a> {
     frame_lookup: Option<&'a eval::FrameLookup<'a>>,
     /// Keep exportable previews separate from ordinary mixed CPU/GPU layer buffers.
@@ -105,6 +134,7 @@ pub struct Renderer<'a> {
     pub object_matte_warning: Option<&'a std::sync::Once>,
     /// Optional per-layer timing sink (`frame --bench` / perf readouts).
     pub profile: Option<&'a std::sync::Mutex<Vec<LayerTiming>>>,
+    pub isolation: Option<&'a IsolationStats>,
     /// GPU backend used when [`RenderOpts::backend`] asks for it.
     pub accel: Option<&'a dyn Accelerator>,
     /// The part of the frame to draw ([`Renderer::comp_region`]).

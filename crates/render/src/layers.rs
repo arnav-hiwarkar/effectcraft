@@ -1045,13 +1045,30 @@ impl<'a> Renderer<'a> {
             (Some(a), Some(b)) => Some(a.intersect(b)),
             (a, b) => a.or(b),
         };
-        if pl.matrices.len() != 1 {
-            return WarpSource::new(&buf.img).isolated_shutter_window(
-                size, &pl.matrices, pl.sampling, opacity, clip.map(|r| r.to_rect()),
-            );
+        let clip = clip.map(|r| r.to_rect());
+        let mut source = WarpSource::new(&buf.img);
+        let crop = if pl.matrices.len() == 1 {
+            let opts = WarpOpts { sampling: pl.sampling, opacity, clip, ..Default::default() };
+            source.isolated(size, &pl.matrices, &opts)
+        } else {
+            source.isolated_shutter_window(size, &pl.matrices, pl.sampling, opacity, clip)
+        };
+        if let Some(stats) = self.isolation {
+            use std::sync::atomic::Ordering::Relaxed;
+            stats.attempts.fetch_add(1, Relaxed);
+            if pl.matrices.len() > 1 {
+                stats.shutters.fetch_add(1, Relaxed);
+            }
+            if self.depth > 0 {
+                stats.nested.fetch_add(1, Relaxed);
+            }
+            if let Some((image, _, _)) = &crop {
+                stats.accepted.fetch_add(1, Relaxed);
+                stats.canvas.fetch_add(u64::from(size.0) * u64::from(size.1), Relaxed);
+                stats.pixels.fetch_add(image.data.len() as u64, Relaxed);
+            }
         }
-        let opts = WarpOpts { sampling: pl.sampling, opacity, clip: clip.map(|c| c.to_rect()), ..Default::default() };
-        WarpSource::new(&buf.img).isolated(size, &pl.matrices, &opts)
+        crop
     }
 
     /// A canvas-sized buffer can still contain a tiny visible shape. Keep

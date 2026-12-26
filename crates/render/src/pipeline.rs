@@ -351,6 +351,7 @@ impl<'a> Renderer<'a> {
             vector_failure: None,
             partial: None,
             profile: None,
+            isolation: None,
             accel: None,
             clip: None,
             part: None,

@@ -370,6 +370,18 @@ one eighth of the frames. Compare `forecast.predicted_seconds` with
 `elapsed_seconds` at prediction time. Staged publications omit frame times.
 Earlier successful receipts survive a later failure in the same item.
 
+### CPU isolation during export
+
+For each output, `receipt.timing.cpu_isolation` (CLI `rendered[].timing.cpu_isolation`)
+reports calls to the CPU layer isolation helper on the chosen compositor.
+It is absent when no such call was observed. A GPU job can include CPU
+fallback work. The discarded compositor's trial is excluded. Warmups and
+retries on the chosen side count. `shutter_attempts` and `nested_attempts`
+can overlap. Compare `accepted` with `attempts`. For accepted requests only,
+`crop_pixels` sums returned image areas, including empty crops, and
+`canvas_pixels` sums corresponding full areas. These counts do not measure
+frames, filter input area, GPU shader work or elapsed time saved.
+
 ### Movie timing and encoder choice
 
 For MP4, MOV and WebM exports, read `last_outputs[].receipt.timing.movie`

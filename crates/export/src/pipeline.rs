@@ -625,6 +625,8 @@ pub(crate) struct Cx<'a> {
     /// Frames asked of the GPU compositor that ended with the GPU unavailable: they fell back
     /// to the CPU after the job started.
     gpu_fallback_frames: std::sync::atomic::AtomicU64,
+    // Keep the losing compositor's warmup and trial draws out of the receipt.
+    isolation: [effectcraft_render::IsolationStats; 2],
     /// Auto's CPU frames in flight once settled ([`Cx::auto_cpu_frames`]; `Some(None)`: not
     /// capped).
     cpu_frames: Mutex<Option<Option<usize>>>,
@@ -844,6 +846,7 @@ impl<'a> Cx<'a> {
             gpu_rendered: Default::default(),
             slow_planes: std::sync::atomic::AtomicBool::new(true),
             gpu_fallback_frames: Default::default(),
+            isolation: Default::default(),
             cpu_frames: Mutex::new(None),
             free: Default::default(),
             gop_holds: Default::default(),
@@ -962,6 +965,7 @@ impl<'a> Cx<'a> {
 
     /// Where the job's time went, for the render log and the [`crate::Report`].
     pub(crate) fn timing(&self, wall: f64, frames: u64) -> RenderTiming {
+        let choice = self.choice().filter(|_| self.passed_through.get().is_none());
         let reused_frames = self.kept.get().map_or(0, |k| k.reused.load(std::sync::atomic::Ordering::Relaxed));
         let group_repeats = self.repeat_plan.get().map(|&planned_frames| GroupRepeats {
             planned_frames,
@@ -983,12 +987,13 @@ impl<'a> Cx<'a> {
             audio_seconds: self.phases.measured(Stage::Audio),
             frames,
             frames_per_second: if wall > 0.0 { frames as f64 / wall } else { 0.0 },
-            renderer: self.choice().filter(|_| self.passed_through.get().is_none()).map_or_else(|| "none was needed".to_string(), |c| self.describe(&c)),
+            renderer: choice.map_or_else(|| "none was needed".to_string(), |c| self.describe(&c)),
             gpu_fallback_frames: self.gpu_fallback_frames.load(std::sync::atomic::Ordering::Relaxed),
             reused_frames,
             group_repeats,
             packet_replay,
             movie: None,
+            cpu_isolation: choice.and_then(|c| self.isolation[usize::from(c.renderer == crate::JobRenderer::Gpu)].snapshot()),
             encoder: if let Some(method) = self.passed_through.get() {
                 format!("{}, intermediate passthrough ({method})", self.master_description())
             } else {
@@ -1243,6 +1248,7 @@ impl<'a> Cx<'a> {
             _ => self.job.expr,
         };
         r.accel = self.job.accel;
+        r.isolation = Some(&self.isolation[usize::from(on == crate::JobRenderer::Gpu)]);
         r.cache = Some(self.caches.of(on));
         // (a read that fails unnoticed may make a picture a one-off)
         r.job = self.job.options.strict_footage.then_some(self.number);
@@ -4118,6 +4124,51 @@ mod tests {
         fn available(&self) -> bool {
             !self.lost.load(Ordering::Relaxed)
         }
+    }
+
+    #[test]
+    fn isolation_counts_gpu_fallback_but_excludes_a_discarded_cpu_trial() {
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        use effectcraft_project::{ItemKind, LayerSource, MatteKind, Solid, TrackMatte, build};
+
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = true;
+        let mut comp = Comp::new(64, 48, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(0.2));
+        let solid = Solid { color: [1.0; 3], width: 9, height: 7, pixel_aspect: 1.0 };
+        let item = p.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+        let mut matte = build::layer(&mut p, &comp, "Matte", LayerSource::Solid { item }, (9, 7), None);
+        let mut fill = build::layer(&mut p, &comp, "Fill", LayerSource::Solid { item }, (9, 7), None);
+        matte.switches.video = false;
+        fill.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
+        comp.layers.push(matte);
+        comp.layers.push(fill);
+        let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let accel = LostWhileRendering { lost: AtomicBool::new(false), gpu_until: Tick::ZERO };
+        let shared = Mutex::new(Some(Backend::Gpu));
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: Some(&accel),
+            comp: cid,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::PngSequence),
+            path: "/l/f_[#####].png",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { renderer: Some(&shared), ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let trial = cx.frame_on(comp, 0, crate::JobRenderer::Cpu);
+        assert!(cx.isolation[0].snapshot().is_some());
+        assert!(cx.timing(1.0, 1).cpu_isolation.is_none());
+        let fallback = cx.frame(comp, 0);
+        assert_eq!(trial.data, fallback.data);
+        let timing = cx.timing(1.0, 1);
+        assert!(timing.gpu_fallback_frames > 0);
+        assert!(timing.cpu_isolation.is_some_and(|stats| stats.accepted > 0));
     }
 
     /// #3732 review: a GPU job whose device becomes unavailable after it started keeps its

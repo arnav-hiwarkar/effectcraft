@@ -190,12 +190,27 @@ fn moving_alpha_matte_with_shutter_samples_matches_the_png_sequence() {
 
     let output = OutputModule { channels: Channels::Rgba, ..OutputModule::for_format(OutputFormat::Uncompressed) };
     let path = dir.path().join("matte.mov");
-    run(&p, cid, &NoFootage, &output, &path);
+    let report = run(&p, cid, &NoFootage, &output, &path);
+    let crops = report.timing.cpu_isolation.as_ref().expect("short CPU movie reached matte isolation");
+    assert!(crops.attempts >= crops.accepted && crops.accepted > 0);
+    assert!(crops.crop_pixels < crops.canvas_pixels);
+    assert!(report.timing.movie.is_some());
     let actual = stored_frames(&path, true);
     let expected = reference_frames(&p, cid, &NoFootage, &output, dir.path());
     assert!(expected.windows(2).all(|pair| pair[0] != pair[1]));
     assert!(expected.iter().any(|f| f.chunks_exact(4).any(|px| (1..255).contains(&px[3]))));
     assert_eq!(actual, expected);
+
+    // Run the same scene through a nested render at a higher working depth.
+    // The receipt belongs to the outer export even when the child is cached.
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc16;
+    let mut outer = Comp::new(W, H, FrameRate::new(10, 1), p.comp(cid).unwrap().duration);
+    let child = build::layer(&mut p, &outer, "Child", LayerSource::Comp { item: cid }, (W, H), None);
+    outer.layers.push(child);
+    let outer_id = p.add_item("Outer", Label::Sandstone, None, ItemKind::Comp(outer.into()));
+    let nested = run(&p, outer_id, &NoFootage, &output, &dir.path().join("nested.mov"));
+    let observations = nested.timing.cpu_isolation.expect("nested CPU isolation");
+    assert!(observations.nested_attempts > 0 && observations.accepted > 0);
 }
 
 #[test]
