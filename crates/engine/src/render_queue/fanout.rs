@@ -27,7 +27,8 @@ pub(super) fn enabled(work: &Work) -> bool {
 
 /// A separate opt-in from disk history. MP4 companions use exactly the
 /// samples accepted by the leader, including validated cached samples.
-/// A WebM ladder still needs the live source images for its own encoders.
+/// With retained history the WebM exporter can share the leader's packets,
+/// but cannot start other encoders that would need the skipped images.
 pub(super) struct Stages {
     packets: bool,
     ladder: bool,
@@ -70,7 +71,7 @@ impl Stages {
         let enabled = match job.item.output.format {
             OutputFormat::Av1 => self.packets,
             OutputFormat::Wav | OutputFormat::Aiff => self.pcm,
-            OutputFormat::WebM => self.ladder && job.kept.is_none() && job.item.output.webm_codec == WebmVideoCodec::Av1,
+            OutputFormat::WebM => self.ladder && job.item.output.webm_codec == WebmVideoCodec::Av1,
             _ => false,
         };
         if !enabled || !job.strict_footage {
