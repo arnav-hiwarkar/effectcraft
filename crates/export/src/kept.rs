@@ -482,6 +482,7 @@ fn repeat_preflight_preserves_every_position_across_holds_misses_and_cuts() {
                 let hit = match piece {
                     Piece::Make { .. } => None,
                     Piece::Kept { key, .. } => Some(key),
+                    Piece::Again { .. } => panic!("repeat before in-movie planning"),
                 };
                 assert_eq!(hit, (key >= 2).then_some(key as u128));
             }

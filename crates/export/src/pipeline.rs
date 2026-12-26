@@ -4954,7 +4954,7 @@ mod tests {
             };
             // (the reusing pass first: the other one leaves a record for every frame)
             let (reused, once) = pass(&mut cx, true);
-            if let Some(kept) = &cx.kept {
+            if let Some(kept) = cx.kept.get() {
                 assert!(ks.iter().all(|&k| kept.files(k).is_some()), "a frame has no record of its files");
             }
             let (every, all) = pass(&mut cx, false);
