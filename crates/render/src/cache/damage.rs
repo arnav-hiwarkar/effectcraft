@@ -165,7 +165,11 @@ impl<'a> Renderer<'a> {
         let (w, h) = crate::frame_size(now.comp.width, now.comp.height, self.opts.scale);
         let blurred = self.opts.motion_blur && self.comp_motion_blur(&now);
         let (above, below) = (self.visible_layers(&now), self.visible_layers(&then));
-        if self.opts.roi.is_some() || !above.iter().chain(&below).all(|l| self.bounded(l)) {
+        // Changes above a fixed backdrop cannot feed back through its blur.
+        // A miss at either time leaves the full stack subject to bounded().
+        let start = self.shared_backdrop_end(&now, &then, &above, &below).unwrap_or(0);
+        let (above, below) = (&above[start..], &below[start..]);
+        if self.opts.roi.is_some() || !above.iter().chain(below).all(|l| self.bounded(l)) {
             return None;
         }
         // (a layer is found by its id)
@@ -182,7 +186,7 @@ impl<'a> Renderer<'a> {
             // Copying the rest costs about as much as drawing it.
             all.is_none_or(|a| area(a) * 4 < u64::from(w) * u64::from(h) * 3).then_some(())
         };
-        for l in &above {
+        for l in above {
             let key = walk_now.alone(&now, l, blurred)?;
             let old = if below.iter().any(|b| b.id == l.id) { Some(walk_then.alone(&then, l, blurred)?) } else { None };
             // A blurred layer shows its motion around the time, which its key does not hold.

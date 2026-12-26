@@ -109,7 +109,13 @@ fn storage<T>(count: usize, room: &mut usize) -> Option<Vec<T>> {
     Some(v)
 }
 
-fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool) -> Option<u64> {
+#[derive(Clone, Copy, PartialEq)]
+enum Unit {
+    Image,
+    Gop,
+}
+
+fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Option<u64> {
     let k = u64::from(keyint);
     if k == 0 || k > MAX_SEED.min(total / 2) || total > MAX_FRAMES || !running(job) {
         return None;
@@ -117,8 +123,6 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice:
     if !std::ptr::eq(job.comp()?, comp)
         || job.settings.frame_count(comp) != total
         || job.choice()?.renderer != crate::JobRenderer::Cpu
-        || (!splice && (job.kept.is_some() || job.options.caches.is_some()))
-        || (splice && job.options.staged_timeline)
         || comp.renderer != Renderer::Classic3D
         || comp.essential.is_some()
         || !(1..=MAX_LAYERS).contains(&comp.layers.len())
@@ -134,8 +138,8 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice:
 /// Independent images need just the shortest period, without a packet index.
 /// Scratch space belongs to the caller's reservation and is freed before capture.
 pub(crate) fn image_period(job: &Cx<'_>, comp: &Comp, total: u64, mut room: usize) -> Option<u64> {
-    let interval = eligible_interval(job, comp, total, 1, false)?;
-    let period = seed_frames(job, comp, total, interval, &mut room)?;
+    let interval = eligible_interval(job, comp, total, 1)?;
+    let period = seed_frames(job, comp, total, interval, Unit::Image, &mut room)?;
     running(job).then_some(period)
 }
 
@@ -215,18 +219,22 @@ fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: 
 /// An ordered list of complete groups to replay. Gaps (including any short tail)
 /// are made normally. No entry can name a picture in a future fresh run.
 pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool, mut room: usize) -> Option<Vec<Hit>> {
-    let Some(k) = eligible_interval(job, comp, total, keyint, splice) else {
+    let Some(k) = eligible_interval(job, comp, total, keyint) else {
         return if splice { certified_runs(job, comp, total, keyint, room) } else { None };
     };
     let mut hits = storage::<Hit>((total / k) as usize, &mut room)?;
     if splice {
         // Compare entire groups, frame-major then layer-major, including inactive layers.
-        // Append a candidate after the dictionary. Only a miss consumes a permanent slot.
+        // Append a candidate after the dictionary. Only a miss advances the window.
         let layers = comp.layers.len();
         let width = (k as usize).checked_mul(layers)?;
+        // The proof window can wrap independently of the packet dictionary.
+        // A hit recorded before eviction must still name the original fresh
+        // mux offset. Replaying a group neither advances nor refreshes a slot.
         let slots = (MAX_SEED / k) as usize;
-        let mut inputs = storage::<Sample>(width.checked_mul(slots + 1)?, &mut room)?;
-        let mut fresh_groups = 0usize;
+        let mut sources = storage::<usize>(slots, &mut room)?;
+        let mut inputs = storage::<Sample>((slots + 1).checked_mul(width)?, &mut room)?;
+        let mut fresh = 0;
         for group in 0..total / k {
             let at = group * k;
             let start = inputs.len();
@@ -240,22 +248,22 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
             }
             let (dictionary, candidate) = inputs.split_at(start);
             if let Some(slot) = dictionary.chunks_exact(width).position(|prior| prior == candidate) {
-                // Slot s holds the most recent fresh group congruent to s.
-                // Freeze the absolute offset now, before a later eviction.
-                let age = (fresh_groups - 1 - slot) % slots;
-                let source = (fresh_groups - 1 - age) * k as usize;
-                hits.push(Hit { at, source, captured: fresh_groups * k as usize });
+                hits.push(Hit { at, source: sources[slot], captured: fresh });
+                inputs.truncate(start);
+                continue;
+            }
+            if sources.len() == slots {
+                let slot = (fresh / k as usize) % slots;
+                sources[slot] = fresh;
+                inputs.copy_within(start.., slot * width);
                 inputs.truncate(start);
             } else {
-                if fresh_groups >= slots {
-                    inputs.copy_within(start.., (fresh_groups % slots) * width);
-                    inputs.truncate(start);
-                }
-                fresh_groups += 1;
+                sources.push(fresh);
             }
+            fresh += k as usize;
         }
     } else {
-        let period = seed_frames(job, comp, total, k, &mut room)?;
+        let period = seed_frames(job, comp, total, k, Unit::Gop, &mut room)?;
         for at in (period..total).step_by(k as usize) {
             hits.push(Hit { at, source: (at % period) as usize, captured: period as usize });
         }
@@ -263,14 +271,15 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
     (running(job) && !hits.is_empty()).then_some(hits)
 }
 
-/// Preserve the original experiment's shortest whole-GOP divisor requirement.
-fn seed_frames(job: &Cx<'_>, comp: &Comp, total: u64, k: u64, room: &mut usize) -> Option<u64> {
+/// Movies still require a whole-GOP divisor. An image sequence can stop
+/// mid-loop, but every frame of that suffix must match the prefix too.
+fn seed_frames(job: &Cx<'_>, comp: &Comp, total: u64, k: u64, unit: Unit, room: &mut usize) -> Option<u64> {
     if !total.is_multiple_of(k) {
         return None;
     }
     let limit = MAX_SEED.min(total / 2);
     let mut periods = storage::<u64>((limit / k) as usize, room)?;
-    periods.extend((1..=limit / k).map(|n| n * k).filter(|&p| total.is_multiple_of(p)));
+    periods.extend((1..=limit / k).map(|n| n * k).filter(|&p| unit == Unit::Image || total.is_multiple_of(p)));
 
     let mut prefix = storage::<Sample>(limit as usize, room)?;
     for layer in &comp.layers {
@@ -430,29 +439,29 @@ mod tests {
         assert!(plan(&cx, comp, 11, 3, false, 1 << 20).is_none());
         // Simulate an interrupted mux. Neither planning nor replay is a disk hit.
         cx.plan_replay(3);
-        cx.wrote_replay();
+        cx.wrote_replay(1);
         let receipt = cx.timing(1.0, 4);
         assert!(receipt.encoder.contains("planned 3 frames, muxed 1"));
         assert_eq!(receipt.reused_frames, 0);
     }
 
     #[test]
-    fn late_cards_survive_solid_dictionary_wrap_without_retargeting_earlier_hits() {
-        // Two complete groups fit. The third unique one evicts A. The later
-        // A is fresh, even though the first A still supplies a pending hit.
-        let rate = FrameRate::FPS_25;
-        let k = 100;
-        let total = 8 * k + 1;
+    fn solid_splice_survives_a_long_intro_and_keeps_absolute_fresh_offsets() {
+        // Four whole 60-frame groups fit. E evicts A. After the two hits,
+        // A evicts B, so B must be fresh before it can be replayed again.
+        let order = b"ABCDEEBABBB";
+        let k = 60;
+        let total = (order.len() - 1) * k + 2;
         let mut project = Project::default();
-        let mut comp = Comp::new(128, 64, rate, rate.tick_of(total));
+        let rate = FrameRate::FPS_25;
+        let mut comp = Comp::new(128, 64, rate, rate.tick_of(total as i64));
         let solid = Solid { color: [1.0, 0.0, 0.0], width: 8, height: 8, pixel_aspect: 1.0 };
-        let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
-        let mut layer = build::layer(&mut project, &comp, "Cards", LayerSource::Solid { item }, (8, 8), None);
+        let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+        let mut layer = build::layer(&mut project, &comp, "Moving", LayerSource::Solid { item }, (8, 8), None);
         layer.props.prop_mut("transform/position").unwrap().keys = (0..total)
             .map(|i| {
-                let pose = b"AABCBACAA"[(i / k) as usize];
-                let x = if i % k == k - 1 { f64::from(pose) } else { 32.0 };
-                Keyframe::new(rate.tick_of(i), Value::Vec3([x, 32.0, 0.0]))
+                let x = if i % k == k / 2 { order[i / k] } else { b'A' };
+                Keyframe::new(rate.tick_of(i as i64), Value::Vec3([f64::from(x), 32.0, 0.0]))
             })
             .collect();
         comp.layers.push(layer);
@@ -465,15 +474,15 @@ mod tests {
             comp: id,
             settings: &RenderSettings::default(),
             output: &OutputModule::for_format(OutputFormat::Hevc),
-            path: "cards.mp4",
+            path: "movie.mp4",
             sink: None,
             nested_switches: true,
             options: crate::JobOptions { strict_footage: true, ..Default::default() },
         };
         let cx = Cx::new(&job);
         let hits = plan(&cx, cx.comp().unwrap(), total as u64, k as u32, true, 1 << 20).unwrap();
-        let offsets: Vec<_> = hits.iter().map(|h| (h.at, h.source, h.captured)).collect();
-        assert_eq!(offsets, [(100, 0, 100), (400, 100, 300), (600, 200, 400), (700, 300, 400)]);
+        let offsets: Vec<_> = hits.iter().map(|h| (h.at as usize, h.source, h.captured)).collect();
+        assert_eq!(offsets, [(5 * k, 4 * k, 5 * k), (6 * k, k, 5 * k), (9 * k, 6 * k, 7 * k)]);
     }
 
     #[test]

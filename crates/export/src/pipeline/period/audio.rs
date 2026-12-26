@@ -185,55 +185,144 @@ fn repeated_pictures_keep_one_gapless_aac_track() {
 }
 
 #[test]
-fn cold_splices_leave_fresh_disk_groups_at_their_real_destinations() {
-    use effectcraft_render::disk_cache::DiskCache;
+fn main10_replays_the_same_timed_samples_across_an_interior_edit() {
+    use craft_media::isobmff::CodecConfig;
+    use effectcraft_project::render_queue::CodecProfile;
+    use effectcraft_render::{LayerCache, disk_cache::DiskCache};
 
     let dir = tempfile::tempdir().unwrap();
-    let cache = DiskCache::open(dir.path().join("cache"), 1 << 26).unwrap();
+    let disk = DiskCache::open(dir.path().join("ten-cache"), 32 << 20).unwrap();
     let (mut project, id, _) = scene();
-    // Keep the pulse at frame 10. It follows two replayed groups and must
-    // still land under its own cache key. No external media is needed.
+    project.settings.gpu_acceleration = false;
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.profile = CodecProfile::Main10;
+    output.codec.rate_control = RateControlMode::Quality;
+    output.keyframe_interval = GROUP;
+    output.audio = AudioOutput::Off;
+    let settings = RenderSettings::default();
+    let export = |splice, queued| {
+        let path = dir.path().join(format!("ten-{splice}-{queued}.mp4"));
+        let layers = LayerCache::new(1 << 20);
+        let mut job = job(&project, id, &settings, &output, path.to_str().unwrap());
+        if queued {
+            job.accel = Some(&crate::pipeline::tests::NoAccel);
+            job.options.caches = Some(crate::JobCaches { cpu: &layers, gpu: &layers });
+            job.options.kept = Some(disk.as_ref());
+        }
+        let report = effectcraft_render::passes::block_on(export_with_setup(
+            &job,
+            &mut |_| true,
+            RateReuse::Whole,
+            false,
+            Default::default(),
+            |cx| {
+                cx.exact_holds = true;
+                cx.splice_replay = splice;
+            },
+            |_| {},
+        ))
+        .unwrap();
+        assert_eq!(report.timing.encoder.contains("planned 9 frames, muxed 9"), splice, "{}", report.timing.encoder);
+        let bytes = std::fs::read(path).unwrap();
+        let movie = open(bytes.as_slice()).unwrap();
+        let [track] = movie.tracks.as_slice() else { panic!("expected video only") };
+        let Some(CodecConfig::Hevc(config)) = track.codec() else { panic!("expected HEVC") };
+        assert_eq!((config.bit_depth_luma, config.bit_depth_chroma), (10, 10));
+        assert_eq!(track.samples.len() as u64, FRAMES);
+        let samples = track
+            .samples
+            .iter()
+            .map(|s| {
+                let data = bytes[s.offset as usize..][..s.size as usize].to_vec();
+                (s.pts, s.dts, s.duration, s.is_sync, data)
+            })
+            .collect::<Vec<_>>();
+        (config.to_bytes(), samples)
+    };
+    let reference = export(false, false);
+    assert_eq!(reference, export(true, false));
+    assert_eq!(reference, export(true, true));
+}
+
+#[test]
+fn cold_solid_replay_with_app_caches_resumes_disk_capture_after_the_seam() {
+    use effectcraft_project::render_queue::TimeSpan;
+    use effectcraft_render::{LayerCache, disk_cache::DiskCache};
+
+    let (mut project, id, _) = scene();
+    project.settings.gpu_acceleration = false;
     project.comp_mut(id).unwrap().layers.truncate(1);
     let mut output = OutputModule::for_format(OutputFormat::Hevc);
     output.codec.rate_control = RateControlMode::Quality;
     output.keyframe_interval = GROUP;
     output.audio = AudioOutput::Off;
-    let settings = RenderSettings::default();
-    let export = |name: &str, retained: bool| {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = DiskCache::open(dir.path().join("cache"), 32 << 20).unwrap();
+    let export = |name: &str, cached: bool, time_span| {
+        let settings = RenderSettings { time_span, ..Default::default() };
         let path = dir.path().join(name);
-        let mut request = job(&project, id, &settings, &output, path.to_str().unwrap());
-        if retained {
-            request.options.kept = Some(&cache);
+        let layers = LayerCache::new(1 << 20);
+        let mut job = job(&project, id, &settings, &output, path.to_str().unwrap());
+        if cached {
+            job.accel = Some(&crate::pipeline::tests::NoAccel);
+            job.options.caches = Some(crate::JobCaches { cpu: &layers, gpu: &layers });
+            job.options.kept = Some(disk.as_ref());
         }
         let report = effectcraft_render::passes::block_on(export_with_setup(
-            &request,
+            &job,
             &mut |_| true,
             RateReuse::Whole,
             false,
             Default::default(),
-            |cx| cx.splice_replay = retained,
+            |cx| cx.splice_replay = cached,
             |_| {},
         ))
         .unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-        let movie = open(bytes.as_slice()).unwrap();
-        let video = movie.tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap();
-        let samples = video
-            .samples
-            .iter()
-            .map(|s| (s.pts, s.duration, bytes[s.offset as usize..][..s.size as usize].to_vec()))
-            .collect::<Vec<_>>();
-        assert_eq!(samples.len() as u64, FRAMES);
-        (samples, report.timing)
+        disk.flush();
+        (std::fs::read(path).unwrap(), report.timing)
     };
-    let (reference, _) = export("fresh.mp4", false);
-    let (cold, first) = export("cold.mp4", true);
+    let (reference, _) = export("reference.mp4", false, TimeSpan::WorkArea);
+    let (cold, first) = export("cold.mp4", true, TimeSpan::WorkArea);
+    assert!(reference == cold);
     assert_eq!(first.reused_frames, 0);
     assert!(first.encoder.contains("planned 9 frames, muxed 9"), "{}", first.encoder);
-    assert!(cold == reference);
-    cache.flush();
-    let (warm, second) = export("warm.mp4", true);
-    assert!(second.reused_frames >= FRAMES - 9);
-    assert!(!second.encoder.contains("in-movie replay"));
-    assert!(warm == reference);
+
+    // Four identical A groups could satisfy a warm hit count even if
+    // capture never resumed for B or the tail. Request each in isolation
+    // before a full warm export can repair a missing entry.
+    let samples = |bytes: &[u8]| {
+        let movie = open(bytes).unwrap();
+        let [track] = movie.tracks.as_slice() else { panic!("expected video only") };
+        track
+            .samples
+            .iter()
+            .map(|s| (s.pts, s.dts, s.duration, s.is_sync, bytes[s.offset as usize..][..s.size as usize].to_vec()))
+            .collect::<Vec<_>>()
+    };
+    let original = samples(&reference);
+    let k = GROUP as usize;
+    assert_eq!(original.len(), FRAMES as usize);
+    assert!(original[3 * k + 1].4 != original[1].4, "pulse indistinguishable from the repeated card");
+    for (name, range) in [("pulse.mp4", 3 * k..4 * k), ("tail.mp4", 5 * k..original.len())] {
+        // The work area begins one frame into the comp.
+        let start = RATE.tick_of(1 + range.start as i64);
+        let end = RATE.tick_of(1 + range.end as i64);
+        let (bytes, receipt) = export(name, true, TimeSpan::Custom { start, end });
+        let expected = &original[range];
+        assert_eq!(receipt.reused_frames, expected.len() as u64, "{name}");
+        assert!(!receipt.encoder.contains("in-movie replay"), "{}", receipt.encoder);
+        let actual = samples(&bytes);
+        assert_eq!(actual.len(), expected.len());
+        for (got, want) in actual.iter().zip(expected) {
+            assert_eq!(got.0, want.0 - expected[0].0, "{name} PTS");
+            assert_eq!(got.1, want.1 - expected[0].1, "{name} DTS");
+            assert_eq!((got.2, got.3), (want.2, want.3), "{name} duration and sync");
+            assert!(got.4 == want.4, "{name} sample changed");
+        }
+    }
+
+    let (warm, second) = export("warm.mp4", true, TimeSpan::WorkArea);
+    assert!(reference == warm);
+    assert!(second.reused_frames > 2 * u64::from(GROUP));
+    assert!(!second.encoder.contains("in-movie replay"), "{}", second.encoder);
 }

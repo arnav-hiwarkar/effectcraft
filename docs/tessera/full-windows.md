@@ -60,3 +60,28 @@ The 11-picture preroll, second process and transfers make short clips a
 poor candidate. Compare long software-bound exports to the best available
 vendor path at matched quality and bytes, including startup and drain. No
 zero-copy path connects footage to the compositor or the encoder.
+
+### Smaller startup transfer experiment
+
+Use `mf-compact-probe` in place of `mf-probe` to test an installation with
+the [loop filter](https://ffmpeg.org/ffmpeg-filters.html#loop) on D3D11 surfaces
+and `scale_d3d11`. This requires a matching helper. The full probe remains
+available separately.
+
+The encoder takes the same three markers, then one black surface. The filter
+repeats that surface seven more times. Only its input write earns the extra
+packet credits. Movie frame zero still requires an IDR at stream index 11.
+Every movie frame still needs its own submit, timestamp and validated packet.
+
+The probe decoder scales each uniform marker to a quarter of each dimension,
+rounded up to even, before download. It checks every downloaded code with the
+same per-plane mean error limit. The host checks the helper's four-input
+receipt and reduced dimensions against the original request. Downscaling may
+hide local defects. Neither marker probe assesses movie quality.
+
+For 3840×2160 NV12 this models 52,099,200 raw bytes across the two startup
+pipes instead of 174,182,400. The readback portion alone falls by a factor
+of 16. The model excludes all other traffic, startup latency and GPU work.
+No speed measurement. Compare first-frame delay and wall through drain,
+check every decoded frame and seek, and discard the experiment if driver
+compatibility, colour, ordering or end-to-end performance suffers.
