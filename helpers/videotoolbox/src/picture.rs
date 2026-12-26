@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 use std::io::{self, IoSliceMut, Read, Seek, SeekFrom};
 
 pub enum Input<'a> {
-    Planar(Vec<u8>),
+    /// Tight Y, U, V in the exchange slot. Main10 codes are low aligned.
+    Planar(&'a mut dyn Read),
     /// Positioned at the first active byte. Consume Y and then UV under the buffer lock.
     Surface(&'a mut dyn Read),
     Repeat,
@@ -69,16 +70,15 @@ impl Picture {
             }
             Some("encode.frame") => {
                 self.validate_planes(&request["planes"], offset)?;
-                let mut data = vec![0; self.wire_bytes()];
-                file.seek(SeekFrom::Start(offset)).and_then(|_| file.read_exact(&mut data)).map_err(|e| e.to_string())?;
-                Ok(Input::Planar(data))
+                file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+                Ok(Input::Planar(file))
             }
             _ => Err("expected a picture request".into()),
         }
     }
 
     // The protocol gives sizes in samples, strides and lengths in bytes.
-    // Validate every field before doing a single contiguous read of the slot.
+    // Validate every field before reading any part of the slot.
     pub fn validate_planes(self, planes: &Value, offset: u64) -> Result<(), String> {
         let planes = planes.as_array().filter(|p| p.len() == 3).ok_or("expected Y, U, V planes")?;
         let mut at = offset;
@@ -138,22 +138,63 @@ impl Picture {
     }
 
     pub fn fill_plane(self, index: usize, stride: usize, dst: &mut [u8], input: &mut Input<'_>) -> Result<(), String> {
-        let reader = match input {
-            Input::Planar(data) => return self.pack(index, stride, dst, data),
-            Input::Surface(reader) => reader,
-            Input::Repeat => return Err("cannot write a retained surface".into()),
-        };
         if self.plane_bytes(index, stride)? != dst.len() {
             return Err("incorrect destination plane length".into());
         }
         let row = self.row_bytes();
-        read_rows(*reader, dst, stride, row).map_err(|e| format!("cannot read surface plane {index}: {e}"))?;
+        let reader = match input {
+            Input::Planar(reader) => return self.read_planar(*reader, index, stride, dst),
+            Input::Surface(reader) => reader,
+            Input::Repeat => return Err("cannot write a retained surface".into()),
+        };
+        read_rows(*reader, dst, stride, 0..row).map_err(|e| format!("cannot read surface plane {index}: {e}"))?;
         if self.ten_bit && dst.chunks_exact(stride).any(|line| line[..row].as_chunks::<2>().0.iter().any(|word| word[0] & 0x3f != 0)) {
             return Err(format!("expected high-aligned P010LE samples in plane {index}"));
         }
         Ok(())
     }
 
+    // The mapping is already checked and exclusively locked. Place U in
+    // the first half of every active chroma row, then V in the second.
+    // Neither the wire layout nor the mapping needs a second picture.
+    fn read_planar(self, reader: &mut dyn Read, index: usize, stride: usize, dst: &mut [u8]) -> Result<(), String> {
+        let row = self.row_bytes();
+        if index == 0 {
+            read_rows(reader, dst, stride, 0..row).map_err(|e| format!("cannot read Y: {e}"))?;
+            if self.ten_bit {
+                for line in dst.chunks_exact_mut(stride) {
+                    for word in line[..row].as_chunks_mut::<2>().0 {
+                        *word = p010(*word)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let half = row / 2;
+        read_rows(reader, dst, stride, 0..half).map_err(|e| format!("cannot read U: {e}"))?;
+        read_rows(reader, dst, stride, half..row).map_err(|e| format!("cannot read V: {e}"))?;
+        let mut scratch = vec![0; row];
+        for line in dst.chunks_exact_mut(stride) {
+            let active = &mut line[..row];
+            scratch.copy_from_slice(active);
+            let (cb, cr) = scratch.split_at(half);
+            if self.ten_bit {
+                for ((pair, u), v) in active.as_chunks_mut::<4>().0.iter_mut().zip(cb.as_chunks::<2>().0).zip(cr.as_chunks::<2>().0) {
+                    pair[..2].copy_from_slice(&p010(*u)?);
+                    pair[2..].copy_from_slice(&p010(*v)?);
+                }
+            } else {
+                for ((pair, &u), &v) in active.as_chunks_mut::<2>().0.iter_mut().zip(cb).zip(cr) {
+                    *pair = [u, v];
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Independent whole-picture reference for the streaming path.
+    #[cfg(test)]
     pub fn pack(self, index: usize, stride: usize, dst: &mut [u8], input: &[u8]) -> Result<(), String> {
         let row = self.row_bytes();
         if self.plane_bytes(index, stride)? != dst.len() || input.len() != self.wire_bytes() {
@@ -189,17 +230,16 @@ impl Picture {
     }
 }
 
-/// The two active extents together consume exactly wire_bytes(). For padded
-/// planes, batch disjoint row prefixes without staging or reading into padding.
-fn read_rows(reader: &mut dyn Read, dst: &mut [u8], stride: usize, row: usize) -> io::Result<()> {
-    if stride == row {
+/// Read the selected range in each row, skipping all other bytes and padding.
+fn read_rows(reader: &mut dyn Read, dst: &mut [u8], stride: usize, active: std::ops::Range<usize>) -> io::Result<()> {
+    if active == (0..stride) {
         return reader.read_exact(dst);
     }
     const BATCH: usize = 64;
     let mut slices = Vec::with_capacity(BATCH);
     for batch in dst.chunks_mut(stride.saturating_mul(BATCH)) {
         slices.clear();
-        slices.extend(batch.chunks_exact_mut(stride).map(|line| IoSliceMut::new(&mut line[..row])));
+        slices.extend(batch.chunks_exact_mut(stride).map(|line| IoSliceMut::new(&mut line[active.clone()])));
         let mut rest = slices.as_mut_slice();
         while !rest.is_empty() {
             match reader.read_vectored(rest) {
@@ -268,6 +308,58 @@ mod tests {
                 }
                 assert_eq!(file.position(), 64 + picture.wire_bytes() as u64);
             }
+        }
+    }
+
+    #[test]
+    fn planar_reads_cross_batches_without_consuming_padding_or_the_next_slot() {
+        struct Fragments<'a>(&'a [u8]);
+        impl Read for Fragments<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                let n = dst.len().min(7);
+                self.0.read(&mut dst[..n])
+            }
+        }
+
+        for ten_bit in [false, true] {
+            let picture = Picture { width: 66, height: 134, ten_bit };
+            let bytes = picture.wire_bytes();
+            let mut data: Vec<u8> = if ten_bit {
+                (0..bytes / 2).flat_map(|i| ((i * 37 % 1024) as u16).to_le_bytes()).collect()
+            } else {
+                (0..bytes).map(|i| i.wrapping_mul(37) as u8).collect()
+            };
+            data.extend_from_slice(&[0xde, 0xad]);
+            for padding in [0, 10] {
+                let mut reader = Fragments(&data);
+                let mut input = Input::Planar(&mut reader);
+                for index in 0..2 {
+                    let stride = picture.row_bytes() + padding * (index + 1);
+                    let mut actual = vec![0xa5; picture.plane_bytes(index, stride).unwrap()];
+                    let mut expected = actual.clone();
+                    picture.pack(index, stride, &mut expected, &data[..bytes]).unwrap();
+                    picture.fill_plane(index, stride, &mut actual, &mut input).unwrap();
+                    assert_eq!(actual, expected);
+                }
+                assert_eq!(reader.0, &data[bytes..]);
+            }
+        }
+    }
+
+    #[test]
+    fn planar_failures_in_each_component_stop_before_submission() {
+        let y = TEN.row_bytes() * TEN.height;
+        let chroma = (TEN.wire_bytes() - y) / 2;
+        for end in [y, y + chroma, y + 2 * chroma] {
+            let mut wire = TEN.grey();
+            let plane = usize::from(end > y);
+            let start = if plane == 0 { 0 } else { y };
+            let mut dst = vec![0; TEN.plane_bytes(plane, 10).unwrap()];
+            let mut short = &wire[start..end - 1];
+            assert!(TEN.fill_plane(plane, 10, &mut dst, &mut Input::Planar(&mut short)).is_err());
+            wire[end - 2..end].copy_from_slice(&1024_u16.to_le_bytes());
+            let mut invalid = &wire[start..];
+            assert!(TEN.fill_plane(plane, 10, &mut dst, &mut Input::Planar(&mut invalid)).is_err());
         }
     }
 

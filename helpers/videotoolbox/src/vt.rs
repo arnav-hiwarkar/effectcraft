@@ -885,7 +885,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(id(&recycled), free_id);
-        fill(&recycled, config, Some(Input::Planar(Picture::from(config).grey()))).unwrap();
+        fill(&recycled, config, Some(Input::Planar(&mut Picture::from(config).grey().as_slice()))).unwrap();
         assert!(take().unwrap().is_none());
         assert_ne!(id(&held), id(&recycled));
 
