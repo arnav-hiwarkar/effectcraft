@@ -1389,6 +1389,19 @@ fn replay_groups(
     Ok(total)
 }
 
+/// The last AAC packets, which must cover the selected edit exactly.
+fn finish_aac(job: &Cx, mux: &mut Writer, audio: &mut MovieAudio, samples: u64) -> Result<()> {
+    let Some((Audio::Aac(e), at)) = audio.track.as_mut() else { return Ok(()) };
+    audio_step(job, mux, *at, || {
+        let tail = e.flush();
+        let expected = (samples + u64::from(e.priming_samples())).div_ceil(u64::from(AAC_FRAME));
+        if e.stats().frames != expected {
+            return Err(enc("AAC drain does not cover the selected edit and priming exactly"));
+        }
+        Ok(tail.into_iter().map(|au| (au, AAC_FRAME)).collect())
+    })
+}
+
 pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>, mut companions: Option<&mut dyn Av1Muxes>) -> Result<Report> {
     let total = st.total;
     let fmt = job.output.format;
@@ -1584,13 +1597,10 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         Ok(())
     };
     write_video(&mut audio, &mut mux, &pending, first_end, &mut capture)?;
-    reuse = match (reuse, seed) {
-        (Some(slot), Some(rgba)) => pending.pop().and_then(|packet| {
-            let capacity = packet.data.capacity();
-            slot.replacement(rgba, packet, capacity)
-        }),
-        _ => None,
-    };
+    reuse = reuse.zip(seed).zip(pending.pop()).and_then(|((slot, rgba), packet)| {
+        let capacity = packet.data.capacity();
+        slot.replacement(rgba, packet, capacity)
+    });
     drop(pending);
     audio_after(&mut audio, &mut mux, first_end, &mut cursor)?;
     let mut i = first_end;
@@ -1729,16 +1739,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     audio.until(job, &mut mux, span_end, &mut cursor)?;
     audio.drain(job, &mut mux)?;
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
-    if let Some((Audio::Aac(e), at)) = audio.track.as_mut() {
-        audio_step(job, &mut mux, *at, || {
-            let tail = e.flush();
-            let expected = (samples + u64::from(e.priming_samples())).div_ceil(u64::from(AAC_FRAME));
-            if e.stats().frames != expected {
-                return Err(enc("AAC drain does not cover the selected edit and priming exactly"));
-            }
-            Ok(tail.into_iter().map(|au| (au, AAC_FRAME)).collect())
-        })?;
-    }
+    finish_aac(job, &mut mux, &mut audio, samples)?;
     let t = Instant::now();
     let finished = mux.finish().map_err(mux_err).and_then(|out| out.flush().map_err(mux_err));
     job.add_time(Stage::Write, t);
