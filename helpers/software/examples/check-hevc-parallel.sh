@@ -10,7 +10,9 @@ check_layout() {
     check_field() {
         local field=$1 expected=$2
         awk -v key="$field" -v wanted="$expected" '
-            { gsub(/\[0\]/, "") }
+            # A higher sublayer may supply the inferred values for lower
+            # sublayers. Check every index actually present in the stream.
+            { gsub(/\[[0-9]+\]/, "") }
             index($0, " " key " ") { seen++; if ($NF != wanted) exit 1 }
             END { if (!seen) exit 1 }' "$name.trace" || {
             echo "Incorrect or absent $field in $name" >&2
