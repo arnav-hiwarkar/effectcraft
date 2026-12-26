@@ -18,6 +18,7 @@ use effectcraft_raster::yuv::{Codes420, Frame420, Yuv420};
 use effectcraft_raster::{Image, Pack};
 use effectcraft_render::cache::{Damage, DrawnRects, EffectPlan};
 use effectcraft_render::color::PxRect;
+use effectcraft_render::disk_cache::{PreviewCache, PreviewFrame};
 use effectcraft_render::reads::{ReadFiles, ReadLog};
 use effectcraft_render::{Backend, LayerCache, MovieBytes, MoviePack, Pending420, RenderOpts, Renderer, SurfaceResize};
 use effectcraft_time::Tick;
@@ -544,6 +545,7 @@ pub(crate) struct Cx<'a> {
     /// and transform-only layers render once per job (the GPU compositor then uploads them
     /// once). One per compositor; the job's own (dropped with it) or a Render Queue run's.
     caches: Caches<'a>,
+    previews: Option<&'a PreviewCache>,
     effect_plan: Option<EffectPlan>,
     /// This job's own ([`Renderer::job`]).
     number: u64,
@@ -666,6 +668,11 @@ fn apply_overrides(p: &mut Project, s: &effectcraft_project::render_queue::Rende
         EffectsMode::AllOff => Some(false),
     };
     let clear_solo = s.solo == CurrentOrOff::AllOff;
+    // Keep the original composition snapshots for an unmodified render.
+    // Even requesting comp_mut would detach every shared Arc.
+    if effects.is_none() && !clear_solo && s.frame_blending == SwitchOverride::Current && s.motion_blur_override() == SwitchOverride::Current {
+        return;
+    }
     let ids: Vec<_> = p.comps().map(|(i, _)| *i).collect();
     for id in ids {
         let Some(c) = p.comp_mut(id) else { continue };
@@ -745,6 +752,7 @@ impl<'a> Cx<'a> {
             project,
             object_matte_warning: std::sync::Once::new(),
             caches,
+            previews: job.options.kept.and_then(|cache| cache.previews.as_ref()),
             effect_plan: (!cfg!(target_arch = "wasm32") && job.options.strict_footage && frame_times.is_none() && crate::switch::Exact::EffectPlan.on())
                 .then(EffectPlan::default),
             number: JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -1050,10 +1058,47 @@ impl<'a> Cx<'a> {
         r
     }
 
+    /// Only settled CPU jobs may borrow viewer pixels. Keep the Auto probe,
+    /// per-frame profiling and strict export failures independent of cache warmth.
+    fn preview(&self, r: &Renderer, t: Tick) -> Option<PreviewFrame> {
+        let cache = self.previews?;
+        if r.opts.backend != Backend::Cpu
+            || !self.job.options.strict_footage
+            || self.frame_times.is_some()
+            || self.deferred()
+            || self.choice()?.renderer != crate::JobRenderer::Cpu
+            || !self.can_hold()
+        {
+            return None;
+        }
+        let hit = cache.get(r, self.job.comp, t)?;
+        log::debug!(target: "effectcraft_export", "Reused CPU preview at tick {}", t.0);
+        Some(hit)
+    }
+
+    /// Keep packed draws in bytes. A preview has already been composited,
+    /// so it takes the ordinary complete-buffer branch of the row consumer.
+    fn packed_with<T>(&self, r: &Renderer, t: Tick, to: Pack, consume: impl FnOnce(&effectcraft_render::ByteRows<'_>) -> Option<T>) -> Result<T, Vec<u8>> {
+        if let Some(hit) = self.preview(r, t) {
+            return Err(hit.packed(to));
+        }
+        r.comp_frame_cpu_packed_with(self.job.comp, t, to, consume)
+    }
+
+    fn packed_cpu(&self, r: &Renderer, t: Tick, to: Pack) -> Vec<u8> {
+        self.packed_with(r, t, to, |_| None).unwrap_or_else(std::convert::identity)
+    }
+
     /// A frame at `t`, and whether the CPU rendered it because the GPU was lost meanwhile.
     async fn render_at(&self, t: Tick, on: crate::JobRenderer, reads: Option<&ReadLog>) -> (Image, bool) {
         let mut r = self.renderer_on(on);
         r.reads = reads;
+        if let Some(hit) = self.preview(&r, t) {
+            // Like the normal pass, retire a frame even on an attached but
+            // idle accelerator. The caller records the empty source log.
+            let _end = r.accel.map(effectcraft_render::passes::FrameEnd);
+            return (hit.expanded(), false);
+        }
         // With deferred GPU readbacks (a browser worker) the frame renders in passes.
         effectcraft_render::passes::comp_frame_noting_gpu_loss(&r, self.job.comp, t).await
     }
@@ -1205,8 +1250,7 @@ impl<'a> Cx<'a> {
             let FrameSample::Progressive(t) = self.job.settings.sample(comp, first) else { return None };
             let to = self.pack(comp, Channels::Rgb);
             let size = (comp.width, comp.height);
-            let draw =
-                |_, _| renderer.comp_frame_cpu_packed_with(self.job.comp, t, to, |rows| if self.cpu_sink { T::from_rows(input, rows, size) } else { None });
+            let draw = |_, _| self.packed_with(renderer, t, to, |rows| if self.cpu_sink { T::from_rows(input, rows, size) } else { None });
             Arc::new(self.render_frames(vec![first], draw, |_, px| px.unwrap_or_else(|bytes| T::from_bytes(input, bytes, size))).pop()?)
         };
         if !self.can_hold() {
@@ -1313,7 +1357,7 @@ impl<'a> Cx<'a> {
                     Some(t) => {
                         let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
                         logged(k, &|r| {
-                            r.comp_frame_cpu_packed_with(self.job.comp, t, self.pack(comp, channels), |rows| {
+                            self.packed_with(r, t, self.pack(comp, channels), |rows| {
                                 if self.cpu_sink && channels == Channels::Rgb && on == crate::JobRenderer::Cpu {
                                     T::from_rows(input, rows, (w, h))
                                 } else {
@@ -2188,7 +2232,7 @@ impl<'a> Cx<'a> {
         let draw = |k, _| {
             let FrameSample::Progressive(t) = self.job.settings.sample(comp, k) else { return None };
             let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
-            Some(self.drawn_noting(k, &renderer, |r| r.comp_frame_cpu_packed(self.job.comp, t, Pack::Over(comp.background))))
+            Some(self.drawn_noting(k, &renderer, |r| self.packed_cpu(r, t, Pack::Over(comp.background))))
         };
         let drawn = batch.draw.clone();
         let mut pictures = Vec::with_capacity(batch.draw.len() + usize::from(carry.is_some()));
@@ -4904,6 +4948,62 @@ mod tests {
         let gpu = settled(crate::JobRenderer::Gpu);
         assert!(crate::cert::ExactBatch::for_pass(&gpu, None, &[2, 3]).is_none(), "a GPU picture is not a CPU one");
         assert!(crate::cert::ExactBatch::for_splice(&cx, &[2, 3]).is_none(), "replayed packets have no records");
+    }
+
+    #[test]
+    fn resident_preview_supplies_float_and_packed_draws_until_eviction() {
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_project::{ItemKind, LayerSource, Solid, build};
+        use effectcraft_render::{NoFootage, disk_cache::DiskCache, passes::block_on};
+        use effectcraft_time::FrameRate;
+
+        let mut project = Project::default();
+        project.settings.gpu_acceleration = false;
+        let mut comp = Comp::new(33, 19, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let solid = Solid { color: [0.1, 0.7, 0.3], width: 13, height: 9, pixel_aspect: 1.0 };
+        let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+        let layer = build::layer(&mut project, &comp, "Solid", LayerSource::Solid { item }, (13, 9), None);
+        comp.layers.push(layer);
+        let id = project.add_item("Comp", Label::Red, None, ItemKind::Comp(comp.into()));
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::open(dir.path(), 1 << 20).unwrap();
+        let job = Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::PngSequence),
+            path: "preview_[#####].png",
+            expr: None,
+            footage: &NoFootage,
+            accel: Some(&NoAccel),
+            nested_switches: true,
+            sink: None,
+            options: crate::JobOptions { strict_footage: true, kept: Some(&disk), ..Default::default() },
+        };
+        let previews = PreviewCache::default();
+        let reads = ReadLog::new();
+        let mut r = Renderer::new(&project, &NoFootage, RenderOpts { backend: Backend::Auto, guides: true, ..Default::default() });
+        r.reads = Some(&reads);
+        r.accel = job.accel;
+        let live = previews.render(&r, id, Tick::ZERO, |img| Arc::new(img.packed(Pack::Premultiplied)), Vec::as_slice).unwrap();
+        let mut cx = Cx::new(&job);
+        cx.previews = Some(&previews);
+        let comp = cx.comp().unwrap();
+        let expected = r.comp_frame(id, Tick::ZERO);
+        let stats = || cx.caches.of(crate::JobRenderer::Cpu).stats();
+        let before = stats();
+        assert_eq!(cx.frame(comp, 0).data, expected.data);
+        let held = Held::<Vec<u8>>::new();
+        let size = (Channels::Rgba, comp.width, comp.height);
+        let packed = block_on(cx.shared(comp, vec![0], &held, size, (), async |_| Vec::new()));
+        assert_eq!(packed[0].as_ref(), &expected.packed(cx.pack(comp, Channels::Rgba)));
+        assert_eq!(stats(), before, "neither path drew a layer");
+        let files = cx.kept.as_ref().unwrap().files(0).unwrap();
+        assert!(files.is_empty() && files.is_complete() && files.since().is_some());
+        drop(live);
+        assert_eq!(cx.frame(comp, 0).data, expected.data);
+        assert!(stats().misses > before.misses, "a cold frame renders normally");
     }
 
     #[test]
