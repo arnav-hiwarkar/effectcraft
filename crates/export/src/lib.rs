@@ -728,7 +728,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         let output = StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality, png, parallel };
         // Frames of 8-bit pixels that change in part take the rest from the frame before.
         let parts = pixel_channels(output).filter(|_| !streamed && reuse.is_none() && cx.draws_parts(comp, w, h));
-        let compress = |k: u64, img: Image| {
+        let compress = |_: u64, img: Image| {
             check_vector_draw(&cx.vector_failure)?;
             let encode = |img| {
                 let mut buf = std::io::Cursor::new(Vec::new());
@@ -736,7 +736,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 Ok(buf.into_inner())
             };
             match &matte {
-                Some(slot) => slot.encode(k, img, &cx.matte_hits, encode),
+                // This borrows only encoded bytes. The current render still supplies
+                // its own read log to write_all / Stream::put_file, even on a hit.
+                Some(slot) => slot.encode(img, &cx.matte_hits, encode),
                 None => encode(img).map(std::borrow::Cow::Owned),
             }
         };
