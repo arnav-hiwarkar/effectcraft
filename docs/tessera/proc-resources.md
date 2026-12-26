@@ -41,3 +41,28 @@ Reject any stall, partial grant, admission over a current limit, early
 release, leaked reservation, or failure reported as success. Compare
 actual workers with reservations before claiming a system-wide gain.
 No builds, tests or performance runs in this lane.
+
+## Native integration
+
+Set `EFFECTCRAFT_PROCESS_RESOURCES=1` to opt movie encoding into admission.
+The native `resources::try_acquire(workers, bytes, sessions)` API always
+charges explicit requests. One atomic compare-exchange covers the vector.
+A concurrent change can cause a conservative refusal. Dropping the unique
+grant releases the vector together. The limits are available parallelism,
+the smaller of the current render accountant budget and 512 MiB of
+estimated encoder memory, and one session by default. Override the latter
+with `EFFECTCRAFT_PROCESS_SESSIONS`, including zero to decline all sessions.
+Hardware open and its session ownership belong to the host integration.
+This lane adds only the optional overlapping render charge for that path.
+
+The movie owns its reservation before software encoder creation through
+final destruction. It tries narrower H.264 pools or MOV windows, then
+tries without render overlap. For MP4 GOPs it reserves an upper bound for
+the whole run or uses a single encoder. The bound follows the scheduler's
+16-lane and 320 MiB limits and ignores temporary per-job frame caps.
+Keep these estimates in sync if the scheduler changes. Replacement runs
+drop their old encoders first. Debug logs give requested and selected width
+limits, overlap and the reserved vector. These are ceilings, not measured
+worker use. A complete refusal uses one encode lane with no overlap and no
+charge. Rendering, codec-internal parallelism, WebM, and independent memory
+and packet controls retain their existing policies.
