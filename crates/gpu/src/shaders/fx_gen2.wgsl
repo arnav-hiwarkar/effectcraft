@@ -48,15 +48,9 @@ fn fg2_in_bounds(p: vec2<i32>, at: u32, stride: u32) -> bool {
 // bit k of u[1].x selects Advanced Lightning's linear core (clamp(r − d + 0.5, 0, 1)) instead.
 // u[0] = (items at, stride, tiles x, variants).
 
-@compute @workgroup_size(16, 16)
-fn fg2_segs(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let p = vec2<i32>(gid.xy);
-    if (!fg2_inside(p)) {
-        return;
-    }
+fn fg2_coverage(p: vec2<i32>, rg: vec2<u32>) -> vec4<f32> {
     let stride = P.u[0].y;
     let nv = P.u[0].w;
-    let rg = fg2_tile(p, P.u[0].z);
     let px = f32(p.x) + 0.5;
     let py = f32(p.y) + 0.5;
     var o = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
@@ -102,7 +96,16 @@ fn fg2_segs(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
-    textureStore(out, p, vec4<f32>(o[0], o[1], o[2], o[3]));
+    return vec4<f32>(o[0], o[1], o[2], o[3]);
+}
+
+@compute @workgroup_size(16, 16)
+fn fg2_segs(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let p = vec2<i32>(gid.xy);
+    if (!fg2_inside(p)) {
+        return;
+    }
+    textureStore(out, p, fg2_coverage(p, fg2_tile(p, P.u[0].z)));
 }
 
 // ---------------------------------------------------------------- convex polygons (generate3::raster_convex)
@@ -193,18 +196,18 @@ fn fg2_paint(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(out, p, o);
 }
 
-// generate3::draw_marks: aux = (core, halo); u[0].x = composite; f[0] = inside, f[1] = outside.
+// generate3::draw_marks: direct (core, halo) coverage, u[2].x = composite, f[4] = inside, f[5] = outside.
 @compute @workgroup_size(16, 16)
 fn fg2_marks(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = vec2<i32>(gid.xy);
     if (!fg2_inside(p)) {
         return;
     }
-    let cv = textureLoad(aux, p, 0);
+    let cv = fg2_coverage(p, fg2_tile(p, P.u[0].z));
     let c = cv.x;
     let a = max(c, cv.y);
     var base = vec4<f32>(0.0);
-    if (P.u[0].x != 0u) {
+    if (P.u[2].x != 0u) {
         base = textureLoad(src, p, 0);
     }
     if (a <= 0.0) {
@@ -212,7 +215,7 @@ fn fg2_marks(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let t = c / a;
-    let col = P.f[1].xyz + (P.f[0].xyz - P.f[1].xyz) * t;
+    let col = P.f[5].xyz + (P.f[4].xyz - P.f[5].xyz) * t;
     textureStore(out, p, fg2_over(base, vec4<f32>(col * a, a)));
 }
 

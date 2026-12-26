@@ -152,6 +152,23 @@ fn fills() {
 #[test]
 fn audio() {
     let a = || ("audioLayer", layer(9));
+    for id in ["ec.generate.audiospectrum", "ec.generate.audiowaveform"] {
+        for overlay in [off(), on()] {
+            env_case(
+                id,
+                &[
+                    a(),
+                    ("startPoint", pt(15.875, 18.125)),
+                    ("endPoint", pt(32.25, 18.5)),
+                    ("maximumHeight", n(4.0)),
+                    ("thickness", n(1.5)),
+                    ("softness", n(74.0)),
+                    ("compositeOnOriginal", overlay),
+                ],
+            );
+        }
+        env_case(id, &[a(), ("startPoint", pt(-500.0, 21.0)), ("endPoint", pt(-300.0, 20.0)), ("maximumHeight", n(2.0))]);
+    }
     env_case("ec.generate.audiospectrum", &[a()]);
     env_case("ec.generate.audiospectrum", &[a(), ("displayOptions", e(1)), ("sideOptions", e(2)), ("compositeOnOriginal", on())]);
     env_case("ec.generate.audiospectrum", &[a(), ("displayOptions", e(2)), ("path", n(3.0)), ("softness", n(0.0))]);

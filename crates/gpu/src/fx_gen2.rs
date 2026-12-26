@@ -173,9 +173,9 @@ impl Variant {
     }
 }
 
-/// Rasterise segments (a, b, radius, value) into up to four coverages (x, y, z, w), one per
-/// variant, max-combined as raster_segs.
-fn raster_segs(e: &mut Enc, w: u32, h: u32, segs: impl Iterator<Item = ([f64; 2], [f64; 2], f64, f32)>, variants: &[Variant]) -> Option<GpuImage> {
+/// The coverage kernel and the direct paint kernels share identical
+/// tile membership, segment ordering, bounds and variant arithmetic.
+fn segment_table(w: u32, h: u32, segs: impl Iterator<Item = ([f64; 2], [f64; 2], f64, f32)>, variants: &[Variant]) -> Option<(Vec<f32>, Params)> {
     let mut items = Items::new(10, w, h);
     for (a, z, r, v) in segs {
         let pad = variants.iter().map(|k| k.radius(r)).fold(f64::NEG_INFINITY, f64::max) + 1.0;
@@ -183,13 +183,20 @@ fn raster_segs(e: &mut Enc, w: u32, h: u32, segs: impl Iterator<Item = ([f64; 2]
         items.push(bb, &[a[0] as f32, a[1] as f32, z[0] as f32, z[1] as f32, r as f32, v]);
     }
     let (data, items_at, tx) = items.data()?;
-    let buf = e.data(&data);
     let mut p = Params::default();
     p.u[0] = [items_at, 10, tx, variants.len() as u32];
     for (k, v) in variants.iter().enumerate() {
         p.f[k] = [v.mul as f32, v.add as f32, v.min as f32, v.hard as f32];
         p.u[1][0] |= (v.linear as u32) << k;
     }
+    Some((data, p))
+}
+
+/// Rasterise segments (a, b, radius, value) into up to four coverages (x, y, z, w), one per
+/// variant, max-combined as raster_segs.
+fn raster_segs(e: &mut Enc, w: u32, h: u32, segs: impl Iterator<Item = ([f64; 2], [f64; 2], f64, f32)>, variants: &[Variant]) -> Option<GpuImage> {
+    let (data, p) = segment_table(w, h, segs, variants)?;
+    let buf = e.data(&data);
     let out = e.scratch(w, h);
     let dummy = e.zeros(1, 1);
     e.pixels("fg2_segs", &p, &dummy, None, &out, Some(&buf));
@@ -257,12 +264,12 @@ fn marks(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let Some(m) = effectcraft_effects::marks_plan(id, ctx, &cpu) else { return Some(b) };
     let core = Variant::plain(1.0);
     let halo = if m.softness > 0.0 { Variant { add: m.thickness * m.softness.max(0.0) + 0.5, ..Variant::plain(0.0) } } else { core };
-    let cov = raster_segs(e, b.img.width, b.img.height, m.segs.iter().map(|s| (s.a, s.b, s.r, s.v)), &[core, halo])?;
-    let mut p = Params::default();
-    p.u[0][0] = m.composite as u32;
-    p.f[0] = m.inside;
-    p.f[1] = m.outside;
-    run(e, "fg2_marks", &p, b, Some(&cov), None)
+    let (data, mut p) = segment_table(b.img.width, b.img.height, m.segs.iter().map(|s| (s.a, s.b, s.r, s.v)), &[core, halo])?;
+    let buf = e.data(&data);
+    p.u[2][0] = m.composite as u32;
+    p.f[4] = m.inside;
+    p.f[5] = m.outside;
+    run(e, "fg2_marks", &p, b, None, Some(&buf))
 }
 
 // Lightning / Advanced Lightning
