@@ -2283,6 +2283,28 @@ impl DiskCache {
         self.index.lock().ok()?.map.get(&(Kind::Encoded, key)).map(|entry| entry.bytes)
     }
 
+    /// Whether the encoded piece `key` is stored, waiting at most `limit` for one still queued or
+    /// being written.
+    pub fn settle_encoded(&self, key: u128, limit: std::time::Duration) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (m, cv) = &*self.queue;
+            let started = std::time::Instant::now();
+            // (the index is never looked at with the queue locked)
+            while !self.contains(Kind::Encoded, key) {
+                let Ok(q) = m.lock() else { break };
+                let queued = q.busy || q.jobs.iter().any(|j| matches!(j, Job::Write(Kind::Encoded, k, ..) if *k == key));
+                let Some(left) = limit.checked_sub(started.elapsed()).filter(|left| queued && !left.is_zero()) else { break };
+                if cv.wait_timeout(q, left).is_err() {
+                    break;
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = limit;
+        self.contains(Kind::Encoded, key)
+    }
+
     /// Read within a batch's file allowance. Validate the expected packet
     /// count and total payload before allocating any packet buffers.
     pub fn get_encoded_with_limits(&self, key: u128, max_file: u64, packets: usize, max_payload: usize) -> Option<EncodedUnit> {

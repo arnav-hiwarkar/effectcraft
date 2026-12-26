@@ -96,6 +96,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let plan = StreamPlan::closed(job.output.codec.rate_control, keyint, total);
     let stream = Stream::new(job, comp, plan, || format!("{codes:?}{:?}", gops.first().av1c()));
     let mut runs = Runs::new(stream.as_ref(), total, 1);
+    runs.repeat(gops.encoders().len());
     if let Some(rungs) = &mut ladder {
         rungs.open(job);
     }

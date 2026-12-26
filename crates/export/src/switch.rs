@@ -22,6 +22,8 @@ pub(crate) enum Exact {
     ParallelAac,
     /// HEVC groups that repeat are written again without encoding them.
     PeriodReplay,
+    /// Closed groups that repeat in a movie are read back from the disk cache.
+    GroupRepeats,
     /// PNG files that repeat are written again without encoding them.
     PngCycle,
     /// An alpha matte that does not change is encoded once.
@@ -38,6 +40,7 @@ impl Exact {
             Self::EffectPlan => "EFFECTCRAFT_TESSERA_LICM",
             Self::ParallelAac => "EFFECTCRAFT_PARALLEL_AAC",
             Self::PeriodReplay => "EFFECTCRAFT_PERIOD_REPLAY",
+            Self::GroupRepeats => "EFFECTCRAFT_TESSERA_REPEATS",
             Self::PngCycle => "EFFECTCRAFT_PNG_CYCLE",
             Self::MatteReuse => "EFFECTCRAFT_SEQUENCE_MATTE_REUSE",
         }

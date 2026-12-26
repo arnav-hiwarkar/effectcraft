@@ -6,6 +6,9 @@
 //! ([`effectcraft_render::Renderer::frame_key`]), the output module and the stream it is part of.
 //! Its entry lists the source files the pictures were drawn from, looked at before it is used.
 //! What isn't known for sure is neither kept nor looked for, and rendered as ever.
+//!
+//! A closed group's key does not say where in the movie it is, so a group that shows what an
+//! earlier one of the same movie does can be read back too ([`Runs::repeat`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -368,17 +371,33 @@ fn only_reusable_streams_request_a_description_and_rate_control_binds_the_piece_
     }
 }
 
+/// How long to wait for the cache to store a group that this movie shows again.
+const WRITE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// A part of the output, in order.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Piece {
-    Make { start: u64, end: u64 },
-    Kept { start: u64, end: u64, key: u128 },
+    Make {
+        start: u64,
+        end: u64,
+    },
+    Kept {
+        start: u64,
+        end: u64,
+        key: u128,
+    },
+    /// A group that shows what an earlier one of this output does. It has no key yet: that goes by
+    /// the compositor, which the job may still have to choose.
+    Again {
+        start: u64,
+        end: u64,
+    },
 }
 
 impl Piece {
     pub fn range(&self) -> Range<u64> {
         match *self {
-            Piece::Make { start, end } | Piece::Kept { start, end, .. } => start..end,
+            Piece::Make { start, end } | Piece::Kept { start, end, .. } | Piece::Again { start, end } => start..end,
         }
     }
 }
@@ -833,6 +852,49 @@ impl<'c, 'a> Stream<'c, 'a> {
         }
     }
 
+    /// `pieces` with the groups to make that show what an earlier one does set apart, to be taken
+    /// from the cache once that one is in it. `lanes`: the groups encoded side by side.
+    fn with_repeats(&self, pieces: Vec<Piece>, lanes: usize) -> Vec<Piece> {
+        let Grid::Every(n) = self.grid else { return pieces };
+        // (what a private or staged job stores is not for itself)
+        if !self.independent() || self.total <= n || self.total > MAX_FRAMES || self.cx.job.sink.is_some() || self.cx.job.options.staged_timeline {
+            return pieces;
+        }
+        // Groups that are alike on one compositor are planned to be so on the other. What is taken
+        // goes by the key on the one chosen ([`Stream::again`]).
+        let on = self.cx.backend();
+        let made;
+        let keys = match self.keys.get().filter(|keys| keys.on == on) {
+            Some(keys) => &keys.frames,
+            None => {
+                made = FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp);
+                &made
+            }
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            let Piece::Make { start, end } = piece else {
+                out.push(piece);
+                continue;
+            };
+            let groups: Vec<Option<u128>> =
+                (start / n..end.div_ceil(n)).into_par_iter().map(|g| self.piece_key(g * n..((g + 1) * n).min(end), keys, on)).collect();
+            let again: Vec<bool> = groups.into_iter().map(|key| key.is_some_and(|key| !seen.insert(key))).collect();
+            cut_repeats(start..end, n, &again, lanes, &mut out);
+        }
+        out
+    }
+
+    /// The piece an earlier group of this output left for `frames`, if it is stored by now.
+    fn again(&self, frames: Range<u64>) -> Option<Piece> {
+        let on = self.cx.choice()?.renderer;
+        let keys = self.keys.get().filter(|keys| keys.on == on)?;
+        let key = self.piece_key(frames.clone(), &keys.frames, on)?;
+        let stored = lock(&self.kept.done).contains(&key);
+        (stored && self.kept.cache.settle_encoded(key, WRITE_WAIT)).then_some(Piece::Kept { start: frames.start, end: frames.end, key })
+    }
+
     /// The output cut into the pieces of `have` and the rest.
     fn cut(&self, frames: &[Option<u128>], have: &HashSet<u128>) -> Vec<Piece> {
         // Each renderer gets its own allowance, even if the first one found nothing.
@@ -1125,6 +1187,28 @@ impl<'c, 'a> Stream<'c, 'a> {
     }
 }
 
+/// Cut `range`, groups of `n` frames to make, at the runs of groups that are there `again`.
+/// Taking `r` groups out of a run made `lanes` at a time leaves two runs, each with a last round
+/// that may not be full. With `r + 1 >= lanes`, or at an end of the run, that is never more rounds
+/// than before. Shorter runs of repeats are made as ever.
+fn cut_repeats(range: Range<u64>, n: u64, again: &[bool], lanes: usize, out: &mut Vec<Piece>) {
+    let (mut make, mut at) = (range.start, range.start);
+    for run in again.chunk_by(|a, b| a == b) {
+        let end = (at + run.len() as u64 * n).min(range.end);
+        if run.first() == Some(&true) && (at == range.start || end == range.end || run.len() + 1 >= lanes) {
+            if make < at {
+                out.push(Piece::Make { start: make, end: at });
+            }
+            out.extend((at / n..end.div_ceil(n)).map(|g| Piece::Again { start: g * n, end: ((g + 1) * n).min(end) }));
+            make = end;
+        }
+        at = end;
+    }
+    if make < range.end {
+        out.push(Piece::Make { start: make, end: range.end });
+    }
+}
+
 enum History {
     Memory(EncodedUnit),
     #[cfg(not(target_arch = "wasm32"))]
@@ -1232,6 +1316,24 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
         }
     }
 
+    /// Take groups that show what an earlier one of this output does from the cache too, where that
+    /// is on. `lanes`: the groups encoded side by side.
+    pub fn repeat(&mut self, lanes: usize) {
+        if crate::switch::Exact::GroupRepeats.on() {
+            self.plan_repeats(lanes);
+        }
+    }
+
+    fn plan_repeats(&mut self, lanes: usize) {
+        let Some(stream) = self.stream else { return };
+        let pieces = std::mem::take(&mut self.pieces).into();
+        self.pieces = stream.cx.timed(crate::pipeline::Stage::Render, || stream.with_repeats(pieces, lanes)).into();
+        let frames: u64 = self.pieces.iter().filter(|p| matches!(p, Piece::Again { .. })).map(|p| p.range().end - p.range().start).sum();
+        if frames > 0 {
+            stream.cx.plan_replay(frames);
+        }
+    }
+
     fn uses_file(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1266,13 +1368,23 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
             self.now = piece.range();
             // Release the last group before a refill allocates the next.
             self.unit = None;
-            if !self.uses_file() && matches!(piece, Piece::Kept { .. }) {
+            if !self.uses_file() && !matches!(piece, Piece::Make { .. }) {
                 self.unit = self.stream.and_then(|s| self.take(s, &piece));
             }
             fresh = self.unit.is_none() && !self.uses_file();
+            let again = matches!(piece, Piece::Again { .. });
+            // The earlier group was not kept, and those after it may not be either: make them all
+            // in one run, side by side, as without the plan.
+            while again
+                && fresh
+                && let Some(next) = self.pieces.pop_front_if(|p| !matches!(p, Piece::Kept { .. }))
+            {
+                self.now.end = next.range().end;
+            }
             self.making = fresh;
             match (self.stream, fresh) {
                 (Some(stream), true) => stream.begin(self.now.start),
+                (Some(stream), false) if again => stream.cx.wrote_replay(self.now.end - self.now.start),
                 (Some(stream), false) if !self.uses_file() => stream.reused(self.now.end - self.now.start),
                 _ => {}
             }
@@ -1293,9 +1405,17 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
     }
 
     fn take(&mut self, stream: &Stream, piece: &Piece) -> Option<EncodedUnit> {
+        let again = matches!(piece, Piece::Again { .. });
+        let piece = &match *piece {
+            Piece::Again { start, end } => stream.again(start..end)?,
+            piece => piece,
+        };
         #[cfg(not(target_arch = "wasm32"))]
         if stream.independent() && !stream.cx.job.options.staged_timeline {
             let read = stream.group_read(*piece)?;
+            if again && read.bytes > MAX_PIECE as u64 {
+                return None;
+            }
             if read.bytes > MAX_PIECE as u64 && stream.segment_spill() {
                 self.segment = Some(stream.segment(read)?);
                 return None;
