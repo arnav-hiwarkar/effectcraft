@@ -727,19 +727,22 @@ fn same_job_sequence_replay_preserves_irregular_poses_and_a_single_frame_edit() 
             Keyframe::new(at(k as i64), Value::Vec3([x, 24.0, 0.0]))
         })
         .collect();
+    let mut generated = p.clone();
+    generated.comp_mut(comp).unwrap().layers.truncate(2);
     let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
     let path = dir.join("out_[#####].png");
     let path = path.to_str().unwrap();
-    for format in [OutputFormat::PngSequence, OutputFormat::TargaSequence] {
+    let cases = [("footage", &p, cfg!(unix)), ("generated", &generated, true)];
+    for ((name, p, expect_repeat), format) in cases.into_iter().flat_map(|case| [OutputFormat::PngSequence, OutputFormat::TargaSequence].map(|f| (case, f))) {
         let mut om = OutputModule::for_format(format);
         om.channels = Channels::Rgba;
-        let cold = run_with_policy(dir, (&p, comp), &om, None, Policy::Default).0;
+        let cold = run_with_policy(dir, (p, comp), &om, None, Policy::Default).0;
         assert_eq!(cold[16], cold[18]);
         assert_ne!(cold[17], cold[2]);
         assert_eq!(cold[2], cold[12]);
-        let cache = DiskCache::open(dir.join(format!("{format:?}-cache")), 1 << 28).unwrap();
+        let cache = DiskCache::open(dir.join(format!("{name}-{format:?}-cache")), 1 << 28).unwrap();
         let job = Job {
-            project: &p,
+            project: p,
             footage: &MediaPool::new(),
             expr: None,
             accel: None,
@@ -758,13 +761,84 @@ fn same_job_sequence_replay_preserves_irregular_poses_and_a_single_frame_edit() 
         })
         .unwrap();
         assert_eq!(report.timing.reused_frames, 0);
-        assert!(report.timing.encoder.contains("files reused within this sequence"), "{}", report.timing.encoder);
+        assert_eq!(report.timing.encoder.contains("files reused within this sequence"), expect_repeat, "{name} {}", report.timing.encoder);
         assert_eq!(report.bytes, cold.iter().map(|data| data.len() as u64).sum::<u64>());
         for (k, expected) in cold.iter().enumerate() {
             assert_eq!(&std::fs::read(sequence_path(path, k as i64)).unwrap(), expected, "{format:?} frame {k}");
         }
-        assert!(run_with_policy(dir, (&p, comp), &om, Some(&cache), Policy::Default) == (cold, FRAMES));
+        assert!(run_with_policy(dir, (p, comp), &om, Some(&cache), Policy::Default) == (cold, FRAMES));
     }
+    alternating_files_after_reopen(dir, &mut p, comp);
+}
+
+fn alternating_files_after_reopen(dir: &Path, project: &mut Project, comp: ItemId) {
+    let layers = &mut project.comp_mut(comp).unwrap().layers;
+    layers.remove(0);
+    layers[0].props.prop_mut("transform/position").unwrap().keys = (0..FRAMES)
+        .map(|k| Keyframe::new(at(k as i64), Value::Vec3([if k % 2 == 0 { 6.0 } else { 53.0 }, 24.0, 0.0])))
+        .collect();
+    let output = OutputModule::for_format(OutputFormat::PngSequence);
+    let cold = run(dir, (project, comp), &output, None).0;
+    assert_ne!(cold[0], cold[1]);
+    let open = || DiskCache::open(dir.join("loop-cache"), 1 << 28).unwrap();
+    let cache = open();
+    assert!(run(dir, (project, comp), &output, Some(&cache)) == (cold.clone(), 0));
+    drop(cache);
+    let cache = open();
+    let path = dir.join("loop_[#####].png");
+    let path = path.to_str().unwrap();
+    for k in [8, 9] {
+        std::fs::write(sequence_path(path, k), b"keep").unwrap();
+    }
+    let job = Job {
+        project,
+        footage: &MediaPool::new(),
+        expr: None,
+        accel: None,
+        comp,
+        settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, skip_existing: true, ..Default::default() },
+        output: &output,
+        path,
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { strict_footage: true, kept: Some(&cache), ..Default::default() },
+    };
+    let before = cache.stats().hits;
+    let report = export(&job, &mut |_| true).unwrap();
+    assert_eq!(report.timing.reused_frames, FRAMES - 2);
+    assert_eq!(cache.stats().hits - before, 2, "one verified payload per pose across the skipped window");
+    for (k, data) in cold.iter().enumerate() {
+        let expected: &[u8] = if matches!(k, 8 | 9) { b"keep" } else { data };
+        assert_eq!(std::fs::read(sequence_path(path, k as i64)).unwrap(), expected, "frame {k}");
+    }
+
+    // The first envelope fits by itself. The second cannot be retained
+    // beside it. Releasing the set must leave regular reads available.
+    let size = cache.keys(effectcraft_render::disk_cache::Kind::Encoded).into_iter().map(|key| cache.encoded_bytes(key).unwrap()).max().unwrap();
+    let mut replacement = Job {
+        settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+        options: JobOptions { strict_footage: true, kept: Some(&cache), cache_budget: Some(size as usize), ..Default::default() },
+        ..job
+    };
+    let before = cache.stats().hits;
+    assert_eq!(export(&replacement, &mut |_| true).unwrap().timing.reused_frames, FRAMES);
+    assert!(cache.stats().hits - before > 2, "the aggregate budget must force ordinary reads");
+    for (k, data) in cold.iter().enumerate() {
+        assert_eq!(&std::fs::read(sequence_path(path, k as i64)).unwrap(), data);
+    }
+
+    // A purge at the last callback must still protect an existing output.
+    replacement.options.cache_budget = None;
+    let marker = sequence_path(path, 1);
+    std::fs::write(&marker, b"previous export").unwrap();
+    let result = export(&replacement, &mut |progress| {
+        if progress.done == FRAMES {
+            let _ = cache.clear();
+        }
+        true
+    });
+    assert!(result.unwrap_err().to_string().contains("source changed while replaying"));
+    assert_eq!(std::fs::read(marker).unwrap(), b"previous export");
 }
 
 #[test]

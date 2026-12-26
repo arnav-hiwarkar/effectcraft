@@ -262,19 +262,34 @@ fn color_distance(using: u32, c: [f32; 3], m: [f32; 3]) -> f32 {
     .clamp(0.0, 1.0)
 }
 
+/// Keep a uniform blend scalar until a consumer actually needs a plane.
+pub(crate) enum OriginalWeight {
+    Uniform(f32),
+    Matte(Plane),
+}
+
+pub(crate) fn original_weight(ctx: &EffectCtx, b: &Buf, orig: &Image) -> Option<Plane> {
+    match blend_weights(ctx, b, orig)? {
+        OriginalWeight::Uniform(amount) => {
+            let (w, h) = (b.img.width as usize, b.img.height as usize);
+            Some(Plane { w, h, data: vec![amount; w * h] })
+        }
+        OriginalWeight::Matte(plane) => Some(plane),
+    }
+}
+
 /// How much of the original each pixel of `b` takes back (Amount × the matte, 0..1), or
 /// `None` when Amount is 0. The matte is the Color Matching selection of `orig`'s colours
 /// (active once Matching Tolerance or Softness is above 0, or Invert Match is on) and the Mask
 /// Layer (when one is chosen), combined by Combine Match and Mask Using and blurred by Blur
 /// Matte; with neither, the original is blended uniformly.
-pub(crate) fn original_weight(ctx: &EffectCtx, b: &Buf, orig: &Image) -> Option<Plane> {
+pub(crate) fn blend_weights(ctx: &EffectCtx, b: &Buf, orig: &Image) -> Option<OriginalWeight> {
     let pr = ctx.params;
     let val = |id: &str, d: f64| pr.get(id).map(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(d);
     let amount = (val("blendWithOriginal/amount", 0.0) / 100.0).clamp(0.0, 1.0) as f32;
     if amount <= 0.0 || orig.data.len() != b.img.data.len() {
         return None;
     }
-    let (w, h) = (b.img.width as usize, b.img.height as usize);
     let tol = (val("blendWithOriginal/colorMatching/matchingTolerance", 0.0) / 100.0).clamp(0.0, 1.0) as f32;
     let soft = (val("blendWithOriginal/colorMatching/matchingSoftness", 0.0) / 100.0).clamp(0.0, 1.0) as f32;
     let invert = pr.get("blendWithOriginal/colorMatching/invertMatch").is_some_and(Value::as_bool);
@@ -317,13 +332,13 @@ pub(crate) fn original_weight(ctx: &EffectCtx, b: &Buf, orig: &Image) -> Option<
         (c, m) => c.or(m),
     };
     let Some(mut matte) = matte else {
-        return Some(Plane { w, h, data: vec![amount; w * h] });
+        return Some(OriginalWeight::Uniform(amount));
     };
     let blur = val("blendWithOriginal/blurMatte", 0.0).max(0.0) * b.scale;
     if blur > 0.05 {
         matte = gauss_plane(&matte, blur, blur);
     }
-    Some(matte.map(|v| v.clamp(0.0, 1.0) * amount))
+    Some(OriginalWeight::Matte(matte.map(|v| v.clamp(0.0, 1.0) * amount)))
 }
 
 /// Blend `orig` back into `b` by the [`original_weight`] `k` (nothing when `None`).

@@ -354,7 +354,7 @@ pub(crate) trait VideoEncoder: Send {
     /// This encoder will see at most one complete group on the scheduled grid.
     fn single_gop(&mut self, _keyint: u64) {}
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>>;
-    /// Preserve allocation identity through serial hardware submissions.
+    /// Preserve allocation identity through serial submissions.
     fn encode_shared(&mut self, pixels: &Arc<Pixels>, index: u64, hints: Option<&priors::Priors>) -> Result<Vec<Packet>> {
         match hints {
             Some(_) => self.encode_with_priors(pixels, index, hints),
@@ -1515,24 +1515,30 @@ fn replay_groups(
     mut emit: impl FnMut(&Packet, u64) -> Result<()>,
 ) -> Result<u64> {
     let Some(mut store) = capture.take() else { return Ok(total) };
-    // No draw means no new source-file record. Seal the last fresh group,
-    // leave this replay out of disk history, then resume at the actual
-    // timeline index, even when a storage refusal ends replay early.
+    // No draw means no new source-file record. Seal the fresh group and
+    // resume at the actual timeline index, even after a storage refusal.
     if let Some(stream) = stream {
         stream.finish();
     }
     let mut end = total;
-    while job.sound()
-        && job.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
-        && let Some(next) = store.next_hit()
-    {
+    loop {
+        if !job.sound() || job.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu) {
+            if store.has_pending() {
+                let _ = job.replay_miss.set(crate::render_queue::ReplayMiss::RenderState);
+            }
+            break;
+        }
+        let Some(next) = store.next_hit() else { break };
         if next > *at {
             // Keep the dictionary across fresh groups, e.g. C in A B A C A.
             *capture = Some(store);
             end = next;
             break;
         }
-        let Some(packets) = store.take_group(*at) else { break };
+        let Some(packets) = store.take_group(*at) else {
+            let _ = job.replay_miss.set(crate::render_queue::ReplayMiss::GroupUnavailable);
+            break;
+        };
         let start = *at;
         for packet in packets {
             check_movie_stop(job)?;
@@ -1602,7 +1608,7 @@ impl MovieEncoders {
         }
         Ok(match fmt {
             OutputFormat::H264 => Box::new(h264()?),
-            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, om, codes, end, job.job.options.stop)?),
+            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::for_job(job, w, h, rate, codes, end)?),
             OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::for_job(job, w, h, rate, codes)?),
             OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
             _ => Box::new(ProRes::new(w, h, om.effective_prores_profile(), channels, prores_colr(codes))),
@@ -1817,6 +1823,7 @@ async fn movie_attempt<'a>(
         audio.drain(job, mux)?;
         job.timed(Stage::Write, || {
             let mut emit = |sample: WriteSample<'_>| -> Result<()> {
+                job.verify_master(sample.data, (w, h))?;
                 mux.write_sample(vt, sample).map_err(mux_err)?;
                 if let Some(outputs) = companions.as_deref_mut() {
                     outputs.sample(job, sample, &window);
@@ -1834,7 +1841,7 @@ async fn movie_attempt<'a>(
                 emit(WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.cto, is_sync: p.key })?;
             }
             if let Some(store) = recording {
-                store.capture(ps);
+                store.capture(job, ps);
             }
             Ok(())
         })

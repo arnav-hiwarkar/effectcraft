@@ -39,7 +39,7 @@ impl Cx<'_> {
             let picture = if let Some((before, Frame420::Bits8(old))) = reference
                 && let Some(rect) = renderer.shape_damage(self.job.comp, before, t, movers)
             {
-                let part = self.drawn_noting(k, &renderer, |r| r.comp_region_packed(self.job.comp, t, rect, pack));
+                let part = self.drawn_noting(k, &renderer, |r| self.packed_region(r, t, rect, pack));
                 // The rest of the picture comes from the one held.
                 if let Some(kept) = self.kept.get() {
                     match (kept.files(k), previous.as_ref().and_then(|p| p.files.as_ref())) {

@@ -258,9 +258,9 @@ impl Ranking<'_> {
         if gain == 0 {
             return None;
         }
-        let plan = layout.allocate(&forecast.curves, self.video).ok()?;
-        let cost = Duration::from_micros(plan.estimate.encode_us).checked_add(forecast.overhead)?.checked_add(forecast.margin)?.max(minimum);
-        let point = delivery::Point { slot, distortion: plan.estimate.distortion, bits: plan.estimate.bits, cost, expires: forecast.expires };
+        let estimate = layout.estimate_fixed(&forecast.curves, self.video).ok()?;
+        let cost = Duration::from_micros(estimate.encode_us).checked_add(forecast.overhead)?.checked_add(forecast.margin)?.max(minimum);
+        let point = delivery::Point { slot, distortion: estimate.distortion, bits: estimate.bits, cost, expires: forecast.expires };
         Some((point, losses, gain))
     }
 }
