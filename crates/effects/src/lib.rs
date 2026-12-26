@@ -129,7 +129,7 @@ pub use keying2::{InnerOuterPlan, inner_outer_plan};
 pub use noise::remove_grain_level;
 pub use noise3::{FractalGpu, NOISE_CELL, OCTAVE_SCALE_MAX, fractal_gpu, noise_offset_px, sub_scaling_ratio};
 pub use stylize3::{BumpLight, HexTile, block_reveal_passes, block_reveal_size, bump_layer_id};
-pub use textfx::{TextLayer, text_layer};
+pub use textfx::{TextLayer, text_layer, text_layer_window};
 pub use time_fx::{PixelMotion, TimewarpPlan, TwStep, pmb_plan, posterized_time, time_frames, timewarp_crop, timewarp_plan};
 // effectcraft-gpu fx_tone.
 pub use ocio::color_stabilizer_maps;

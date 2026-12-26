@@ -535,18 +535,36 @@ pub struct TextLayer {
 /// [`TextLayer`] of Numbers (`ec.text.numbers`) or Timecode (`ec.text.timecode`) on a buffer
 /// of `b`'s geometry.
 pub fn text_layer(id: &str, ctx: &EffectCtx, b: &Buf) -> Option<TextLayer> {
+    text_layer_at(id, ctx, b, false).map(|(layer, _)| layer)
+}
+
+/// As [`text_layer`], with a compact glyph upload and its top-left pixel
+/// in the input. Outside that rectangle both coverages are zero. The box
+/// remains in the input coordinate system and can extend past the glyphs.
+pub fn text_layer_window(id: &str, ctx: &EffectCtx, b: &Buf) -> Option<(TextLayer, [u32; 2])> {
+    text_layer_at(id, ctx, b, true)
+}
+
+fn text_layer_at(id: &str, ctx: &EffectCtx, b: &Buf, crop: bool) -> Option<(TextLayer, [u32; 2])> {
     let plan = match id {
         "ec.text.numbers" => numbers_plan(ctx, b),
         "ec.text.timecode" => timecode_plan(ctx, b),
         _ => return None,
     };
-    let (fill, ring) = text_coverage(GlyphWindow::full(&b.img), &plan.polys, plan.r, &plan.look);
     let op = plan.look.opacity;
-    let mut coverage = Image::new(b.img.width, b.img.height);
+    // Omitted samples must really be +0 after opacity multiplication.
+    let window = if crop && op.is_finite() && op.is_sign_positive() {
+        GlyphWindow::clipped(&b.img, &plan.polys, plan.r, &plan.look)
+    } else {
+        GlyphWindow::full(&b.img)
+    };
+    let (fill, ring) = text_coverage(window, &plan.polys, plan.r, &plan.look);
+    let mut coverage = Image::new(window.w as u32, window.h as u32);
     coverage.data.par_iter_mut().enumerate().for_each(|(i, px)| {
         *px = [fill.data[i] * op, ring.as_ref().map(|r| r.data[i]).unwrap_or(0.0) * op, 0.0, 0.0];
     });
-    Some(TextLayer { coverage, display: plan.look.display, fill: plan.look.fill, stroke: plan.look.stroke, keep: plan.keep, boxed: plan.boxed })
+    let layer = TextLayer { coverage, display: plan.look.display, fill: plan.look.fill, stroke: plan.look.stroke, keep: plan.keep, boxed: plan.boxed };
+    Some((layer, window.origin.map(|v| v as u32)))
 }
 
 // Timecode
@@ -1245,6 +1263,50 @@ mod tests {
         }
         // Extremes don't overflow (i128 intermediates).
         let _ = (super::date_from_days(i64::MAX), super::date_from_days(i64::MIN));
+    }
+
+    #[test]
+    fn compact_upload_and_cpu_paint_match_full_coverage_including_the_box() {
+        let b = Buf { img: Image::filled(317, 149, [0.25, 1.3, -0.0, 0.7]), offset: [-9.25, 3.75], scale: 0.5 };
+        let size = [634.0, 298.0];
+        for id in ["ec.text.numbers", "ec.text.timecode"] {
+            let spec = crate::find(id).unwrap();
+            let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, size))).collect() };
+            if id == "ec.text.numbers" {
+                params.values.insert("fillAndStroke/displayOptions".into(), Value::Enum(3));
+                params.values.insert("fillAndStroke/strokeWidth".into(), num(3.75));
+                params.values.insert("size".into(), num(18.0));
+                params.values.insert("compositeOnOriginal".into(), Value::Bool(false));
+            } else {
+                params.values.insert("textSize".into(), num(20.0));
+                params.values.insert("textPosition".into(), Value::Vec2([321.125, 131.75]));
+                params.values.insert("opacity".into(), num(67.0));
+                params.values.insert("showBox".into(), Value::Bool(true));
+            }
+            let ctx = EffectCtx { params: &params, time: 0.875, layer_size: size, seed: 3, adjustment: false, env: Default::default() };
+            let full = text_layer(id, &ctx, &b).unwrap();
+            let (small, [left, top]) = text_layer_window(id, &ctx, &b).unwrap();
+            assert!(left > 0 && top > 0 && small.coverage.data.len() < full.coverage.data.len() / 4);
+            assert_eq!(full.boxed, small.boxed);
+            let actual = crate::apply(spec, &ctx, b.clone());
+            let look = TextLook { display: full.display, fill: full.fill, stroke: full.stroke, stroke_w: 0.0, on_original: true, opacity: 1.0 };
+            let mut box_outside = false;
+            for (i, cov) in full.coverage.data.iter().enumerate() {
+                let (x, y) = (i % b.img.width as usize, i / b.img.width as usize);
+                let (u, v) = (x as i64 - i64::from(left), y as i64 - i64::from(top));
+                assert_eq!(small.coverage.get(u, v).map(f32::to_bits), cov.map(f32::to_bits), "{id} coverage {x},{y}");
+                let base = if full.keep { b.img.data[i] } else { [0.0; 4] };
+                let under = full.boxed.map_or(base, |bx| box_px(base, x, y, bx));
+                if u < 0 || v < 0 || u >= i64::from(small.coverage.width) || v >= i64::from(small.coverage.height) {
+                    box_outside |= under != base;
+                }
+                let expected = text_px(under, cov[0], cov[1], &look);
+                assert_eq!(actual.img.data[i].map(f32::to_bits), expected.map(f32::to_bits), "{id} pixel {x},{y}");
+            }
+            if full.boxed.is_some() {
+                assert!(box_outside, "the box must exercise pixels outside the upload");
+            }
+        }
     }
 
     #[test]
