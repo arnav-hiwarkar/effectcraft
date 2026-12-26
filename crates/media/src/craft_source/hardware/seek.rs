@@ -65,6 +65,11 @@ impl Batch {
 }
 
 impl Route {
+    pub(super) fn mac_transfer(&self, target: usize, pool: bool) -> Transfer {
+        let transfer = Transfer::surface(self.first, self.frames.len(), self.used, target);
+        if pool && !(self.forward && matches!(transfer, Transfer::SequentialSurface)) { Transfer::PooledSurface } else { transfer }
+    }
+
     pub(super) fn parked_contains(&self, target: usize) -> bool {
         self.parked.iter().any(|window| window.contains(target))
     }
@@ -200,6 +205,37 @@ mod tests {
         check(track, 31, &consumer);
         drop(consumer);
         assert!(last.upgrade().is_none());
+    }
+
+    #[test]
+    fn mac_pool_preserves_contiguous_growth_and_reuses_disjoint_offsets_only_when_enabled() {
+        let movie = generated_h264_movie(48, 16, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        for pool in [false, true] {
+            let mut route = Route::default();
+            let demand = |route: &mut Route, target| {
+                let transfer = route.mac_transfer(target, pool);
+                let batch = route.demand(format, track, target, WINDOW_LIMIT, 64, transfer).unwrap();
+                publish(route, track, batch, target)
+            };
+            let original = demand(&mut route, 0);
+            let first_len = route.frames.len();
+            demand(&mut route, 32);
+            let returned = route.cached(0);
+            assert_eq!(returned.is_some(), pool);
+            if let Some((hit, predict)) = returned {
+                assert!(!predict && Arc::ptr_eq(&original, &hit));
+            }
+            route.clear();
+            demand(&mut route, 0);
+            for target in 1..first_len {
+                check(track, target, &route.cached(target).unwrap().0);
+            }
+            demand(&mut route, first_len);
+            assert!(route.frames.len() > first_len);
+        }
     }
 
     #[test]
