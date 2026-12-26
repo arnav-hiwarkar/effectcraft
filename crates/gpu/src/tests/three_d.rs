@@ -405,6 +405,21 @@ fn bokeh_refuses_a_padding_the_device_cannot_hold() {
     assert!(!blurred((1, max - 1), 1), "a padded height of {} is refused", max + 1);
 }
 
+#[test]
+fn bokeh_declines_missing_passes_only_when_needed() {
+    let Some(g) = gpu() else { return };
+    for missing in ["bokeh_prefix", "bokeh_gather", "bokeh_boost"] {
+        let ctx = g.context().without_kernel(missing);
+        let mut e = crate::context::Enc::new(&ctx);
+        let src = e.image(4, 4);
+        let mut d = PlaneDof { pad: 0, iris: Default::default(), highlight: Default::default(), radius: Arc::new(vec![1.0; 16]), levels: vec![1.0] };
+        d.highlight.gain = 0.0;
+        assert_eq!(crate::bokeh::apply(&mut e, &src, &d).is_some(), missing == "bokeh_boost");
+        d.highlight.gain = 1.0;
+        assert!(crate::bokeh::apply(&mut e, &src, &d).is_none());
+    }
+}
+
 /// A 2D layer whose track matte is a 3D layer: the matte is drawn through the camera on the
 /// GPU walk as on the CPU.
 #[test]
