@@ -330,32 +330,36 @@ impl Job {
             return Err(invalid("NVENC trial needs a GOP longer than the probe cut"));
         }
         if matches!(install.trial, Trial::Off | Trial::Control) {
-            return Self::probe(install, plan, end, by, install.trial, false).map(|(job, _)| job);
+            return Self::probe(install, plan, end, by, install.trial, false, None).map(|(job, _)| job);
         }
+        let mut recycled = None;
         let expected = install.trial.reference(|trial, alternate| {
-            let (mut job, trace) = Self::probe(install, plan.clone(), end, by, trial, alternate)?;
+            let (mut job, trace) = Self::probe(install, plan.clone(), end, by, trial, alternate, recycled.take())?;
             // No movie input exists. Validate the trailing preroll and exit
             // without reserving or writing any exchange output.
             job.encoder.close_input(by)?;
             job.deliver(file, Region { offset: 0, len: 0 }, 0, by)?;
             job.encoder.finish(by)?;
+            // No movie input or retained surface has touched this picture.
+            // Frame zero restores all luma. UV and P010 padding stay neutral.
+            recycled = Some(job.picture);
             Ok(trace)
         })?;
-        let (job, live) = Self::probe(install, plan, end, by, install.trial, false)?;
+        let (job, live) = Self::probe(install, plan, end, by, install.trial, false, recycled)?;
         if live != expected {
             return Err(invalid("live NVENC probe did not reproduce the trial"));
         }
         Ok(job)
     }
 
-    fn probe(install: &Install, plan: Open, end: u64, by: Instant, trial: Trial, alternate: bool) -> Result<(Self, Trace)> {
+    fn probe(install: &Install, plan: Open, end: u64, by: Instant, trial: Trial, alternate: bool, recycled: Option<Picture>) -> Result<(Self, Trace)> {
         if Instant::now() >= by {
             return Err(invalid("encoder probe deadline exceeded"));
         }
         let reorder = install.reorder;
         let preroll = install.preroll();
         let mut encoder = Encoder::start(install, &plan, trial)?;
-        let mut picture = Picture::black(&plan);
+        let mut picture = recycled.unwrap_or_else(|| Picture::black(&plan));
         for frame in 0..preroll {
             #[cfg(windows)]
             if install.api == "mf" {
