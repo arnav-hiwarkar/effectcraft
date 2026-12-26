@@ -723,6 +723,32 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn group_owners_distinguish_sparse_patches_on_the_same_base() {
+        let mut cfg = craft_video::hevc::EncoderConfig::new(64, 32, 30, 1);
+        cfg.rate = craft_video::hevc::RateControl::ConstantQp(20);
+        cfg.keyint = 4;
+        let mut cache = GopCache::new(&cfg, 8).unwrap();
+        let picture = |v| {
+            let mut p = Planes { y: vec![16; 64 * 32], u: vec![128; 32 * 16], v: vec![128; 32 * 16] };
+            p.v[511] = v;
+            Arc::new(p)
+        };
+        let (a, b, c) = (picture(128), picture(129), picture(130));
+        let owner = |p: &Arc<Planes<u16>>| still::Source::Deep(Arc::downgrade(p));
+        for (i, p) in [&a, &b, &b, &c].into_iter().enumerate() {
+            let packet = Packet { data: vec![i as u8], key: i == 0, cto: 0 };
+            assert!(cache.remember(HevcPlanes::Shared(p), &packet, 3 * 64 * 32 * 3, Some(owner(p))));
+        }
+        assert!(cache.frames[1..].iter().all(|slot| slot.changes.is_some() && Arc::ptr_eq(&slot.input, &a)));
+        assert!(cache.known_hit(4, &owner(&c)).is_none());
+        assert!(cache.known_hit(5, &owner(&a)).is_none());
+        assert_eq!(cache.known_hit(6, &owner(&b)).unwrap().data, cache.frames[2].packet.data);
+        assert!(cache.known_hit(7, &owner(&b)).is_none());
+        assert!(cache.known_hit(7, &owner(&c)).is_some());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn sparse_gop_replay_and_chroma_divergence_match_continuous_packets() {
         let mut om = OutputModule::for_format(effectcraft_project::render_queue::OutputFormat::Hevc);
         om.codec.rate_control = RateControlMode::Quality;
