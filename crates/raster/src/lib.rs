@@ -130,8 +130,8 @@ impl Pack {
                 [byte(p[0] * inv), byte(p[1] * inv), byte(p[2] * inv), byte(p[3])]
             }),
             Pack::Over(bg) => pack(px, out, |p| {
-                let k = 1.0 - p[3].clamp(0.0, 1.0);
-                [byte(p[0] + bg[0] * k), byte(p[1] + bg[1] * k), byte(p[2] + bg[2] * k), 255]
+                let [r, g, b, _] = over_background(p, bg);
+                [byte(r), byte(g), byte(b), 255]
             }),
         }
     }
@@ -173,6 +173,12 @@ fn pack(px: &[Px], out: &mut [u8], f: impl Fn(&Px) -> [u32; 4]) {
     for (o, p) in rest_bytes.as_chunks_mut::<4>().0.iter_mut().zip(rest) {
         *o = f(p).map(|v| v as u8);
     }
+}
+
+#[inline(always)]
+fn over_background(p: &Px, bg: [f32; 3]) -> Px {
+    let k = 1.0 - p[3].clamp(0.0, 1.0);
+    [p[0] + bg[0] * k, p[1] + bg[1] * k, p[2] + bg[2] * k, 1.0]
 }
 
 /// The bytes of a row of pixels whose colour is dithered ([`dither_u8`]) by its place in the row and
@@ -514,10 +520,7 @@ impl Image {
     }
     /// [`Image::to_rgba8_over`] with the colour dithered ([`dither_u8`]).
     pub fn to_rgba8_over_dithered(&self, bg: [f32; 3]) -> Vec<u8> {
-        self.dithered(|p| {
-            let k = 1.0 - p[3].clamp(0.0, 1.0);
-            [p[0] + bg[0] * k, p[1] + bg[1] * k, p[2] + bg[2] * k, 1.0]
-        })
+        self.dithered(|p| over_background(p, bg))
     }
     /// 8-bit RGBA, row-parallel.
     pub fn packed(&self, to: Pack) -> Vec<u8> {

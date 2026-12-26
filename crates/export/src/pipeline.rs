@@ -1221,9 +1221,6 @@ impl<'a> Cx<'a> {
         if !self.takes_planes(comp, size) {
             return None;
         }
-        // Above 8 bpc the colour is dithered on its way to 8 bits, as in `Cx::pixels` (#2022). The
-        // project's depth already includes Render Settings ▸ Color Depth.
-        let to = Yuv420 { dither: self.project.settings.bit_depth != BitDepth::Bpc8, ..to };
         let r = self.renderer_on(on);
         r.active_accel()?.comp_frame_yuv420(&r, self.job.comp, t, comp.background, to)
     }
@@ -1355,8 +1352,14 @@ impl<'a> Cx<'a> {
         (channels, w, h): (Channels, u32, u32),
         yuv: Option<Yuv420>,
     ) -> Vec<Arc<Pixels>> {
+        // Use the same dither on the accelerator and on float frames packed on the CPU.
+        // The project's depth already includes Render Settings ▸ Color Depth (#2022).
+        let yuv = yuv.map(|to| Yuv420 { dither: self.project.settings.bit_depth != BitDepth::Bpc8, ..to });
         let make = |_: u64, px: Vec<u8>| Pixels::of(px, w, h, yuv);
-        let render = |k: u64, img: Image| make(k, self.pixels(&img, comp, channels, w, h));
+        let render = |k: u64, img: Image| match yuv {
+            Some(to) if channels == Channels::Rgb => Pixels::Yuv420(to, to.over_at_size(&img, comp.background, w, h)),
+            _ => make(k, self.pixels(&img, comp, channels, w, h)),
+        };
         self.shared(comp, ks, held, (channels, w, h), make, async |ks| match yuv {
             // Frames the accelerator can convert itself come back as planes (12 MB, 25 at 10 bits,
             // instead of 133 MB of RGBA f32 read back at 4K); everything else renders and converts.
@@ -1704,6 +1707,44 @@ mod tests {
     use super::*;
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn movie_planes_fit_the_codec_size_after_compositing() {
+        let bg = [0.9, 0.03, 0.17];
+        let mut img = Image::new(19, 13);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            *p = [0.0, (i % 19) as f32 / 40.0, (i / 19) as f32 / 26.0, 0.5];
+        }
+        // Crop, pad, and do both in one frame. Padding must stay black even
+        // across a partial chroma cell and when reusing a pair of scratch rows.
+        for (w, h) in [(18, 12), (20, 16), (17, 15), (23, 10)] {
+            let fitted = crate::fit(img.to_rgba8_over_dithered(bg), img.width, img.height, w, h);
+            for codes in [Codes420::Eight, Codes420::EightMean, Codes420::Ten] {
+                let to = Yuv420 { codes, dither: true };
+                assert_eq!(to.over_at_size(&img, bg, w, h), to.convert(&fitted, w as usize, h as usize), "{w}x{h} {codes:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn patching_an_odd_edge_matches_packing_the_changed_frame() {
+        let bg = [0.1, 0.7, 0.9];
+        let before = Image::filled(35, 11, [0.25, 0.0, 0.5, 0.5]);
+        let mut after = before.clone();
+        let rect = PxRect { x0: 16, y0: 8, x1: after.width, y1: after.height };
+        for y in rect.y0..rect.y1 {
+            for x in rect.x0..rect.x1 {
+                after.set(x, y, [x as f32 / 40.0, y as f32 / 12.0, 0.0, 1.0]);
+            }
+        }
+        let part = after.crop(rect.x0.into(), rect.y0.into(), rect.x1 - rect.x0, rect.y1 - rect.y0).to_rgba8_over(bg);
+        for codes in [Codes420::Eight, Codes420::EightMean, Codes420::Ten] {
+            let to = Yuv420::from(codes);
+            let previous = Pixels::Yuv420(to, to.over(&before, bg));
+            let Pixels::Yuv420(_, patched) = previous.patched(&part, rect, before.width) else { panic!("expected planes") };
+            assert_eq!(patched, to.over(&after, bg), "{codes:?}");
+        }
+    }
 
     #[test]
     fn export_shares_exactly_the_layers_whose_switches_stay_the_same() {
