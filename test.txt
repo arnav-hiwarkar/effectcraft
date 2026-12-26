@@ -1,0 +1,160 @@
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:11:1
+   |
+11 | repository = "https://github.com/storytold/effectcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 1 warning
+    Updating crates.io index
+warning: profile package spec `filmcraft-av1` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+warning: profile package spec `filmcraft-dnx` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-dng`
+warning: profile package spec `filmcraft-h264` in profile `dev` did not match any packages
+warning: profile package spec `filmcraft-hevc` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-geom`
+warning: profile package spec `filmcraft-vp9` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.229
+   Compiling typenum v1.20.1
+   Compiling generic-array v0.14.7
+   Compiling crossbeam-utils v0.8.23
+   Compiling serde v1.0.229
+   Compiling crossbeam-epoch v0.9.21
+   Compiling cfg-if v1.0.5
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling digest v0.10.7
+   Compiling crossbeam-deque v0.8.8
+   Compiling libc v0.2.189
+   Compiling rayon-core v1.13.0
+   Compiling syn v3.0.6
+   Compiling either v1.18.0
+   Compiling md-5 v0.10.6
+   Compiling rayon v1.12.0
+   Compiling serde_json v1.0.154
+   Compiling getrandom v0.4.3
+   Compiling rustix v1.1.6
+   Compiling zmij v1.0.23
+   Compiling linux-raw-sys v0.12.1
+   Compiling itoa v1.0.18
+   Compiling bitflags v2.13.2
+   Compiling memchr v2.8.3
+   Compiling craft-cms v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling once_cell v1.21.4
+   Compiling fastrand v2.5.0
+   Compiling tempfile v3.27.0
+   Compiling serde_derive v1.0.229
+   Compiling craft-color v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-geom v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/geom)
+   Compiling craft-exr v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-color-transform v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-color v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/color)
+   Compiling effectcraft-raster v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/raster)
+    Finished `test` profile [unoptimized] target(s) in 34.74s
+     Running unittests src/lib.rs (target/debug/build/effectcraft-raster/0f05bb11c8c7048b/out/effectcraft_raster-0f05bb11c8c7048b)
+
+running 86 tests
+test blur::tests::flat_image_stays_flat_with_repeat ... ok
+test blur::tests::a_non_finite_edge_pixel_outside_every_window_is_not_counted ... ok
+test blur::tests::box_windows_count_repeated_edges_and_take_any_radius ... ok
+test blur::tests::huge_sigma_radii_are_capped ... ok
+test blur::tests::gaussian_preserves_mass ... ok
+test blur::tests::radial_blur_zoom_scales_never_cross_the_centre ... ok
+test blur::tests::huge_blur_parameters_do_not_overflow ... ok
+test blur::tests::radii_sane ... ok
+test blur::tests::unbounded_gaussian_at_a_far_shift_is_exactly_transparent ... ok
+test blur::tests::gauss_pass_is_bit_identical_to_the_per_pixel_kernel ... ok
+test blur::tests::unbounded_gaussian_at_a_shift_matches_blurring_the_moved_image ... ok
+test blur::tests::unbounded_gaussian_takes_any_sigma ... ok
+test blur::tests::vanishing_or_nan_sigma_leaves_the_image_unchanged ... ok
+test channels3d::tests::crypto_floats_are_finite_and_round_trip ... ok
+test channels3d::tests::crypto_id_at_takes_the_top_coverage_and_layers_resolve_by_suffix ... ok
+test channels3d::tests::crypto_layers_differing_in_case_read_their_own_planes ... ok
+test channels3d::tests::crypto_rank_planes_resolve_ranks_in_order ... ok
+test channels3d::tests::lookup_helpers ... ok
+test channels3d::tests::multipart_channels_are_found_by_their_stored_names ... ok
+test channels3d::tests::murmur3_reference_values ... ok
+test channels3d::tests::needs_resolve_as_the_effects_look_up ... ok
+test cuts::tests::a_static_shot_has_no_cuts ... ok
+test blur::tests::strips_are_bit_identical_to_whole_passes ... ok
+test flow::tests::a_fine_vector_grid_with_a_huge_window_is_made_coarser ... ok
+test cuts::tests::finds_synthetic_cuts_exactly ... ok
+test blur::tests::unbounded_gaussian_matches_a_buffer_padded_past_its_reach ... ok
+test flow::tests::flow_finds_translation ... ok
+test flow::tests::wide_search_keeps_the_first_tie_and_ignores_nonfinite_costs ... ok
+test inpaint::tests::a_secondary_spill_reports_through_the_input_error_slot ... ok
+test blur::tests::passes_match_direct_box_filter ... ok
+test inpaint::tests::a_spill_leaves_no_file_in_its_folder ... ok
+test inpaint::tests::a_spill_failure_mid_stream_stops_before_the_next_frame ... ok
+test inpaint::tests::a_spill_that_cannot_create_its_folder_is_an_error ... ok
+test inpaint::tests::a_spill_read_failure_is_an_error_and_never_streamed ... ok
+test inpaint::tests::holemask_roundtrip ... ok
+test inpaint::tests::holemask_roundtrips_at_word_boundaries ... ok
+test flow::tests::pixel_motion_beats_frame_mix_on_translation ... ok
+test inpaint::tests::membrane_matches_a_linear_ramp ... ok
+test inpaint::tests::object_fill_recovers_background_and_is_stable ... ok
+test flow::tests::a_huge_matching_window_is_held_to_the_cap ... ok
+test inpaint::tests::lighting_correction_absorbs_a_brightness_change ... ok
+test inpaint::tests::spilled_samples_match_the_decoded_frame ... ok
+test inpaint::tests::propagation_stops_after_a_spill_failure ... ok
+test inpaint::tests::the_sink_sees_frames_in_order ... ok
+test over::tests::lanes_match_single_pixels ... ok
+test inpaint::tests::a_spilled_range_fills_exactly_like_one_in_memory ... ok
+test scopes::tests::histogram_counts_and_clamp ... ok
+test scopes::tests::luma_coefficients_per_standard ... ok
+test scopes::tests::parade_splits_channels_into_thirds ... ok
+test scopes::tests::vectorscope_places_red_on_its_target ... ok
+test scopes::tests::waveform_of_flat_grey_is_one_line ... ok
+test scopes::tests::waveform_rgb_ramps_follow_columns ... ok
+test scopes::tests::yc_waveform_has_chroma_trace ... ok
+test tests::alpha_bounds_found ... ok
+test tests::bilinear_at_centres_is_exact ... ok
+test tests::bilinear_inside_the_image_matches_the_general_sample ... ok
+test inpaint::tests::patchmatch_beats_the_membrane_on_texture ... ok
+test inpaint::tests::surface_and_edge_blend_and_references ... ok
+test tests::dither_keeps_exact_codes_and_averages_the_rest ... ok
+test tests::from_rgba8_ignores_a_truncated_trailing_pixel ... ok
+test tests::dithered_conversions_match_the_plain_ones_on_exact_codes ... ok
+test tests::noise_in_range ... ok
+test tests::padded_bounds_hostile_pad_at_the_api ... ok
+test tests::padded_leaves_legit_pads_untouched ... ok
+test tests::u8_levels_expand_to_the_quantised_pixel ... ok
+test tests::rgba8_roundtrip ... ok
+test over::tests::whole_numbers_round_as_floats_do ... ok
+test warp::tests::a_stencil_whose_source_misses_the_canvas_clears_it ... ok
+test tests::thumbnail_matches_sampling_straight_alpha_bytes ... ok
+test warp::tests::bicubic_ringing_stays_a_valid_premultiplied_pixel ... ok
+test warp::tests::accumulate_matches_per_sample_images ... ok
+test warp::tests::a_thin_ring_is_drawn_whole_around_its_large_clear_middle ... ok
+test warp::tests::byte_canvases_match_float_ones ... ok
+test warp::tests::clear_tiles_hold_only_transparent_taps ... ok
+test warp::tests::byte_images_draw_as_their_images ... ok
+test warp::tests::downscale_preserves_average ... ok
+test warp::tests::identity_warp_copies ... ok
+test warp::tests::changed_rect_covers_the_changed_pixels ... ok
+test warp::tests::rows_far_off_the_source_draw_nothing ... ok
+test warp::tests::shutter_reuses_visible_levels_across_scale_changes ... ok
+test warp::tests::quantize_while_blending_matches_quantizing_after ... ok
+test warp::tests::translate_by_integer ... ok
+test warp::tests::warps_drawn_together_match_one_after_the_other ... ok
+test yuv::yuv_rounds_half_codes_up_on_single_pixel_edges ... ok
+test warp::tests::fast_path_matches_reference ... ok
+test tests::whole_numbers_are_the_same_as_a_cast ... ok
+
+test result: ok. 86 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.66s
+
+   Doc-tests effectcraft_raster
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
