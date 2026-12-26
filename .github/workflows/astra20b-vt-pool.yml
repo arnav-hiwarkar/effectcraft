@@ -1,0 +1,20 @@
+name: VT pool lane
+on:
+  push:
+    branches: [10wh/astra20b-vt-async-pool]
+permissions:
+  contents: read
+jobs:
+  helper:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: macos-15
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: helpers/videotoolbox
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test -- --nocapture
+      - run: cargo clippy --all-targets
