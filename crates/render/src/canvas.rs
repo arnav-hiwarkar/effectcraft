@@ -264,6 +264,25 @@ impl Canvas {
         if self.window != clip {
             self.expand_window();
         }
+        // Shared bytes normally become floats before the pending warps
+        // draw. Preserve that order, but expand only the requested window
+        // when all pending writes are already bounded by the same clip.
+        if let (Some(base), Some(r)) = (&self.shared, clip)
+            && Self::clipped(self.width, self.height, r).window.is_some()
+            && self.waiting.iter().all(|warp| warp.writes_inside([r.x0, r.y0, r.x1, r.y1]))
+        {
+            let stride = self.width as usize;
+            let mut img = Image::new(r.x1 - r.x0, r.y1 - r.y0);
+            img.rows_mut().for_each(|(y, row)| {
+                let start = (r.y0 as usize + y) * stride + r.x0 as usize;
+                for (dst, src) in row.iter_mut().zip(&base[start..]) {
+                    *dst = expand_u8(*src);
+                }
+            });
+            self.shared = None;
+            self.img = Some(img);
+            self.window = Some(r);
+        }
         self.draw_waiting(None);
         let rect = self.window.unwrap_or(PxRect { x0: 0, y0: 0, x1: self.width, y1: self.height });
         // Preserve the ordinary writable path's conversion for shared bases.

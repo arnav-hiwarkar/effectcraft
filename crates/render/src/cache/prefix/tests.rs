@@ -616,4 +616,16 @@ fn a_grade_outside_the_repair_keeps_the_backdrop_and_mover_in_bytes() {
     let want = reference.crop(5, 7, 28, 22).packed(Pack::Straight);
     assert_eq!(canvas.pack_part(rect, Pack::Straight), want);
     assert_eq!(r.comp_region_packed(id, Tick::ZERO, rect, Pack::Straight), want);
+
+    // Intersect both the moved accent and the grade. The shared bytes
+    // must become floats before blending, but only inside this window.
+    let rect = PxRect { x0: 43, y0: 17, x1: 65, y1: 42 };
+    let ctx = r.eval_ctx(id, t + t).unwrap();
+    let visible = r.visible_layers(&ctx);
+    let clipped = Renderer { clip: Some(rect), ..r };
+    let (mut canvas, end) = clipped.planned_backdrop(&ctx, &visible).unwrap();
+    clipped.draw_visible(&ctx, &mut canvas, &visible[end..], false, false);
+    assert_eq!(canvas.pointwise_pixels(Some(rect)).0, rect);
+    let reference = Renderer::new(&p, &NoFootage, r.opts).comp_frame(id, t + t);
+    assert_eq!(canvas.pack_part(rect, Pack::Straight), reference.crop(43, 17, 22, 25).packed(Pack::Straight));
 }
