@@ -257,11 +257,15 @@ impl<'a> Hevc<'a> {
     pub(crate) fn for_job(job: &crate::Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Codes, end: u64) -> Result<Self> {
         let mut movie = Self::new(w, h, rate, job.output, codes, end, job.job.options.stop)?;
         if !cfg!(target_arch = "wasm32")
-            && job.kept.is_none()
+            && job.options.kept.is_none()
+            && job.options.hardware.is_none()
             && job.output.channels == effectcraft_project::render_queue::Channels::Rgb
             && std::env::var("EFFECTCRAFT_HEVC_STILLS").as_deref() == Ok("1")
         {
             movie.still = still::Still::new(&movie.enc, job.options.cache_budget);
+            if movie.still.is_none() {
+                log::debug!(target: "effectcraft_export", "HEVC fixed reference replay declined=configuration");
+            }
         }
         Ok(movie)
     }
@@ -303,8 +307,8 @@ impl VideoEncoder for Hevc<'_> {
 
 impl Hevc<'_> {
     fn picture(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>, serial: Option<&Arc<Pixels>>) -> Result<Vec<Packet>> {
-        // A replay hit returns before installing any predecessor. Rebuilding
-        // the prefix on a miss also proceeds without display-time proposals.
+        // A whole-group cache hit leaves a gap in this lane. A fixed-point
+        // replay instead preserves the live filtered reference for the next P.
         let previous = self.previous.take();
         let source = self.still.as_ref().and_then(|_| still::Source::new(pixels, serial));
         let adjacent = previous.and_then(|i| i.checked_add(1)) == Some(index);
