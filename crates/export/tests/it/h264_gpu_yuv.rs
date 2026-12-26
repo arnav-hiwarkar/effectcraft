@@ -324,3 +324,67 @@ fn webm_cancellation_discards_one_batch_of_rendered_frames() {
         assert_eq!(accel.frame_ends.load(Ordering::SeqCst) as u64, 2 * done, "{codec:?}");
     }
 }
+
+/// Reuse the CPU-backed accelerator to exercise the actual GPU scheduling path
+/// without relying on a device. A hole before the cut must not shift later files.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn image_sequence_capped_windows_preserve_files_across_resume_and_a_short_tail() {
+    use effectcraft_export::render_queue::{ExrBitDepth, StillBitDepth, sequence_path};
+    let (mut p, cid) = project();
+    let comp = p.comp_mut(cid).unwrap();
+    comp.width += 1;
+    comp.height += 1;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, skip_existing: true, ..Default::default() };
+    let run = |output: &OutputModule, cap| {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("test_[###].frame").to_string_lossy().into_owned();
+        std::fs::write(sequence_path(&path, 1), b"existing").unwrap();
+        let renderer = std::sync::Mutex::new(Some(effectcraft_render::Backend::Gpu));
+        let accel = Fake::new(false, false, usize::MAX);
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: Some(&accel),
+            comp: cid,
+            settings: &settings,
+            output,
+            path: &path,
+            sink: None,
+            options: effectcraft_export::JobOptions { renderer: Some(&renderer), gpu_frames: Some(cap), ..Default::default() },
+            nested_switches: true,
+        };
+        let mut progress = Vec::new();
+        let report = pool
+            .install(|| {
+                export(&job, &mut |p| {
+                    progress.push(p.done);
+                    true
+                })
+            })
+            .unwrap();
+        let files: Vec<_> = (0..report.frames).map(|i| std::fs::read(sequence_path(&path, i as i64)).unwrap()).collect();
+        assert_eq!(files[1], b"existing");
+        assert_ne!(files[0], files[2]);
+        assert_eq!(report.bytes, files.iter().enumerate().filter(|(i, _)| *i != 1).map(|(_, bytes)| bytes.len() as u64).sum::<u64>());
+        if std::env::var_os("EFFECTCRAFT_SEQUENCE_PARALLEL").is_some_and(|v| v == "1")
+            && std::env::var_os("EFFECTCRAFT_GPU_INFLIGHT").is_none()
+            && std::env::var_os("EFFECTCRAFT_CPU_INFLIGHT").is_none()
+            && progress.windows(2).any(|pair| pair[1] - pair[0] >= 3)
+        {
+            assert_eq!(report.timing.encoder.contains("overlapping compression"), cap == 1);
+        }
+        files
+    };
+    for format in [OutputFormat::PngSequence, OutputFormat::ExrSequence] {
+        let mut output = OutputModule { channels: Channels::Rgba, ..OutputModule::for_format(format) };
+        for _ in 0..2 {
+            let reference = run(&output, 4);
+            assert!(reference == run(&output, 1), "file identity changed for {format:?}");
+            output.still_bit_depth = StillBitDepth::Bpc16;
+            output.exr_bit_depth = ExrBitDepth::Half;
+        }
+    }
+}
