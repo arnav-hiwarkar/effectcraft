@@ -1382,8 +1382,10 @@ mod tests {
             100.. => p[3] = 1.0,
             _ => {}
         });
-        img.quantize(255.0);
-        let bytes: Arc<dyn ByteImage> = Arc::new(Texture(img.data.iter().map(|p| crate::quantize_px_u8(*p)).collect()));
+        let px: Vec<_> = img.data.iter().map(|p| crate::quantize_px_u8(*p)).collect();
+        // (the picture a render makes of them; `Image::quantize` divides by 255, one bit off)
+        img.data = px.iter().map(|p| crate::expand_u8(*p)).collect();
+        let bytes: Arc<dyn ByteImage> = Arc::new(Texture(px));
         let shift = |x, y| Mat3::translate(vec2(x, y));
         let sized = |x, y| Mat3::scale(vec2(x, y));
         let turned = shift(80.0, 60.0) * Mat3::rotate_deg(33.0) * shift(-70.0, -45.0);
