@@ -1,0 +1,21 @@
+name: NVENC provider trial
+on:
+  push:
+    branches: [10wh/astra20b-nvenc-lookahead-aq]
+permissions:
+  contents: read
+jobs:
+  helper:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test standalone hardware provider
+        working-directory: helpers/craft-hwencode
+        run: cargo test --bin hwencode-provider
+      - name: Check all standalone helper targets
+        working-directory: helpers/craft-hwencode
+        run: cargo check --all-targets
