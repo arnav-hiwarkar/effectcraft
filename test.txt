@@ -1,0 +1,70 @@
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:11:1
+   |
+11 | repository = "https://github.com/storytold/effectcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 1 warning
+    Updating crates.io index
+warning: profile package spec `filmcraft-av1` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+warning: profile package spec `filmcraft-dnx` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-dng`
+warning: profile package spec `filmcraft-h264` in profile `dev` did not match any packages
+warning: profile package spec `filmcraft-hevc` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-geom`
+warning: profile package spec `filmcraft-vp9` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+   Compiling num-traits v0.2.19
+   Compiling bytemuck v1.25.2
+   Compiling smallvec v1.16.2
+   Compiling lazy_static v1.5.1
+   Compiling flate2 v1.1.10
+   Compiling serde_json v1.0.154
+   Compiling half v2.7.1
+   Compiling paste v1.0.15
+   Compiling libm v0.2.16
+   Compiling pulp v0.22.3
+   Compiling num-complex v0.4.6
+   Compiling symphonia-core v0.6.1
+   Compiling raw-cpuid v11.6.0
+   Compiling pulp-wasm-simd-flag v0.1.1
+   Compiling reborrow v0.5.5
+   Compiling zune-inflate v0.2.54
+   Compiling lebe v0.5.3
+   Compiling bit_field v0.10.3
+   Compiling chrono v0.4.45
+   Compiling regex-lite v0.1.9
+   Compiling weezl v0.1.12
+   Compiling symphonia-metadata v0.6.1
+   Compiling exr v1.74.2
+   Compiling once_cell v1.21.4
+   Compiling quick-error v2.0.1
+   Compiling craft-media v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling fax v0.2.7
+   Compiling symphonia-common v0.6.1
+   Compiling bitflags v1.3.2
+   Compiling symphonia-core v0.5.5
+   Compiling tiff v0.11.3
+   Compiling effectcraft-geom v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/geom)
+   Compiling kurbo v0.13.1
+   Compiling effectcraft-color v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/color)
+   Compiling quick-xml v0.41.0
+   Compiling color_quant v1.1.0
+   Compiling rustix v1.1.6
+   Compiling gif v0.14.2
+   Compiling moxcms v0.8.1
+   Compiling image-webp v0.2.4
+   Compiling png v0.18.1
+   Compiling craft-exr v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling font-types v0.12.5
+   Compiling qoi v0.4.1
+   Compiling linux-raw-sys v0.12.1
+   Compiling image v0.25.10
+   Compiling effectcraft-keyframe v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/keyframe)
