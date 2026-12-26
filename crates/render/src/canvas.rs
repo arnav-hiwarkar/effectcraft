@@ -169,6 +169,21 @@ impl Canvas {
         self.px.as_deref_mut()
     }
 
+    /// A local 8 bpc adjustment needs a writable backdrop. Detach a shared
+    /// backing once, keeping deferred draws in bytes when each rounds to 8 bpc.
+    /// Never round a float backdrop or an outstanding full-precision draw.
+    pub fn adjustment_bytes(&mut self) -> Option<&mut [[u8; 4]]> {
+        if self.img.is_some() || !self.waiting.iter().all(Warp::draws_bytes) {
+            return None;
+        }
+        if let Some(shared) = self.shared.take() {
+            self.px = Some(Arc::unwrap_or_clone(shared));
+        }
+        self.draw_waiting(None);
+        let pixels = self.pixels();
+        Some(self.px.get_or_insert_with(|| vec![[0; 4]; pixels]))
+    }
+
     /// The image with all that was drawn so far.
     pub fn image(&mut self) -> &mut Image {
         self.draw_waiting(None);

@@ -1224,34 +1224,38 @@ impl<'a> Renderer<'a> {
             color::PxRect { x0: covered.x0.saturating_sub(rx), y0: covered.y0.saturating_sub(ry), x1, y1 }.clamp_to(size.0, size.1)
         });
         let (width, height) = (seen.x1 - seen.x0, seen.y1 - seen.y0);
-        let canvas = canvas.image();
-        let (ox, oy) = self.out_offset();
-        let o = [-ox - f64::from(seen.x0), -oy - f64::from(seen.y0)];
-        let img = if seen == whole { canvas.clone() } else { canvas.crop(i64::from(seen.x0), i64::from(seen.y0), width, height) };
-        let mut below = Buf { img, offset: o, scale: self.opts.scale };
-        // Effects run in the working space, not the linear blending space.
-        if let Some(c) = self.pipe.from_blend() {
-            color::convert(&mut below.img, &c);
-        }
-        let mut adjusted = self.apply_effects(ctx, layer, below, true);
-        // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
-        if let Some((dx, dy)) =
-            effectcraft_effects::adjustment_crop(adjusted.offset, o, (adjusted.img.width, adjusted.img.height), (width, height))
+        // A small blur must not promote an entire byte canvas to floats.
+        // Dissolve needs absolute coordinates. A 3D run rounds only at its end.
+        if seen != whole
+            && self.pipe.levels == Some(255.0)
+            && self.clip.is_none()
+            && !layer.is_3d()
+            && !matches!(layer.blend_mode, BlendMode::Dissolve | BlendMode::DancingDissolve)
+            && let Some(coverage) = matte.as_deref()
+            && let Some(pixels) = canvas.adjustment_bytes()
         {
-            adjusted.img = adjusted.img.crop(dx, dy, width, height);
+            let stride = size.0 as usize;
+            let mut input = Image::new(width, height);
+            input.rows_mut().for_each(|(j, row)| {
+                let start = (seen.y0 as usize + j) * stride + seen.x0 as usize;
+                for (p, &byte) in row.iter_mut().zip(&pixels[start..]) {
+                    *p = effectcraft_raster::expand_u8(byte);
+                }
+            });
+            let Some(adjusted) = self.adjusted_image(ctx, layer, input, seen) else { return Region::Full };
+            coverage.mix_bytes(pixels, stride, &adjusted, seen, layer.blend_mode, opacity);
+            // The only modified pixels have already been rounded.
+            return Region::Empty;
         }
-        if let Some(c) = self.pipe.to_blend() {
-            color::convert(&mut adjusted.img, &c);
-        }
-        if adjusted.img.width != width || adjusted.img.height != height {
-            return Region::Full;
-        }
+        let canvas = canvas.image();
+        let img = if seen == whole { canvas.clone() } else { canvas.crop(i64::from(seen.x0), i64::from(seen.y0), width, height) };
+        let Some(adjusted) = self.adjusted_image(ctx, layer, img, seen) else { return Region::Full };
         // The adjusted pixel of the first covered one.
         let (left, top) = (covered.x0 - seen.x0, covered.y0 - seen.y0);
         if layer.blend_mode != BlendMode::Normal {
             // The adjusted comp is a layer in that mode over the comp below, as in After Effects:
             // an adjustment layer with no effects in Screen screens the comp with itself (#2618).
-            let mut iso = adjusted.img;
+            let mut iso = adjusted;
             if covered != seen {
                 iso = iso.crop(i64::from(left), i64::from(top), covered.x1 - covered.x0, covered.y1 - covered.y0);
             }
@@ -1268,7 +1272,7 @@ impl<'a> Renderer<'a> {
         let (stride, from) = (size.0 as usize, width as usize);
         let cols = covered.x0 as usize..covered.x1 as usize;
         canvas.data[covered.y0 as usize * stride..covered.y1 as usize * stride].par_chunks_mut(stride).enumerate().for_each(|(j, row)| {
-            let adjusted = &adjusted.img.data[(top as usize + j) * from + left as usize..];
+            let adjusted = &adjusted.data[(top as usize + j) * from + left as usize..];
             let matte = matte.as_ref().map(|m| &m.image.data[j * m.image.width as usize..]);
             for (x, (c, a)) in row[cols.clone()].iter_mut().zip(adjusted).enumerate() {
                 let k = matte.map_or(1.0, |m| m[x][3]) * opacity;
@@ -1278,6 +1282,30 @@ impl<'a> Renderer<'a> {
             }
         });
         Region::Rect(covered)
+    }
+
+    /// Evaluate the stack at the original composition coordinates for both
+    /// byte-backed crops and float canvases, including the colour round trip.
+    fn adjusted_image(&self, ctx: &EvalCtx, layer: &Layer, img: Image, seen: color::PxRect) -> Option<Image> {
+        let (width, height) = (img.width, img.height);
+        let (ox, oy) = self.out_offset();
+        let o = [-ox - f64::from(seen.x0), -oy - f64::from(seen.y0)];
+        let mut below = Buf { img, offset: o, scale: self.opts.scale };
+        // Effects run in the working space, not the linear blending space.
+        if let Some(c) = self.pipe.from_blend() {
+            color::convert(&mut below.img, &c);
+        }
+        let mut adjusted = self.apply_effects(ctx, layer, below, true);
+        // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
+        if let Some((dx, dy)) =
+            effectcraft_effects::adjustment_crop(adjusted.offset, o, (adjusted.img.width, adjusted.img.height), (width, height))
+        {
+            adjusted.img = adjusted.img.crop(dx, dy, width, height);
+        }
+        if let Some(c) = self.pipe.to_blend() {
+            color::convert(&mut adjusted.img, &c);
+        }
+        (adjusted.img.width == width && adjusted.img.height == height).then_some(adjusted.img)
     }
 
     /// Horizontal and vertical input margins beyond each covered pixel.
@@ -1323,7 +1351,8 @@ impl<'a> Renderer<'a> {
 
     fn adjust_canvas(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], canvas: &mut Canvas, matte: Option<&Coverage>) {
         let size = (canvas.width, canvas.height);
-        match canvas.bytes() {
+        let bytes = if matte.is_some() && self.pipe.levels == Some(255.0) && self.clip.is_none() { canvas.adjustment_bytes() } else { canvas.bytes() };
+        match bytes {
             Some(px) => self.adjust_in_bands(ctx, run, (px, size), matte),
             None => self.adjust_in_bands(ctx, run, (&mut canvas.image().data, size), matte),
         }
@@ -1434,6 +1463,22 @@ pub(crate) struct Coverage {
 impl Coverage {
     fn rect(&self) -> color::PxRect {
         color::PxRect { x0: self.x, y0: self.y, x1: self.x + self.image.width, y1: self.y + self.image.height }
+    }
+
+    /// Read the interior of the effect result, leaving its input margins
+    /// untouched. Preserve the same blend and single rounding as a grade.
+    fn mix_bytes(&self, canvas: &mut [[u8; 4]], stride: usize, adjusted: &Image, seen: color::PxRect, mode: BlendMode, opacity: f32) {
+        let left = (self.x - seen.x0) as usize;
+        let top = (self.y - seen.y0) as usize;
+        let width = self.image.width as usize;
+        let rows = canvas[self.y as usize * stride..].par_chunks_mut(stride);
+        rows.zip(self.image.data.par_chunks(width)).enumerate().for_each(|(j, (row, matte))| {
+            let start = (top + j) * adjusted.width as usize + left;
+            for ((p, m), &a) in row[self.x as usize..].iter_mut().zip(matte).zip(&adjusted.data[start..]) {
+                let mixed = mix_adjustment(effectcraft_raster::expand_u8(*p), a, mode, opacity, m[3]);
+                *p = effectcraft_raster::quantize_px_u8(mixed);
+            }
+        });
     }
 
     /// Without the rows and columns that cover nothing (a mask on a solid of the comp's size

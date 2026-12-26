@@ -497,6 +497,100 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
     }
 }
 
+/// A moving stack on a cached 8 bpc backdrop must leave that backdrop reusable
+/// and the final canvas directly consumable by the movie row packer.
+#[test]
+fn spatial_adjustments_keep_byte_rows_and_match_float_composition() {
+    use crate::canvas::Canvas;
+    use effectcraft_raster::{Pack, expand_u8};
+    use std::sync::Arc;
+
+    let (mut p, cid, mut comp) = setup();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    comp.enable_motion_blur = true;
+    let matte = solid(&mut p, &comp, [0.4, 0.7, 0.5], 25, 13);
+    let matte_id = matte.id;
+    comp.layers.push(matte);
+    for i in 0..5 {
+        let mut adj = solid(&mut p, &comp, [1.0; 3], 33, 17);
+        adj.switches.adjustment = true;
+        adj.blend_mode = if i % 2 == 0 { BlendMode::Normal } else { BlendMode::Screen };
+        adj.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(63.0);
+        if i == 0 {
+            adj.props.prop_mut("transform/position").unwrap().value = Value::Vec3([2.5, 3.5, 0.0]);
+        } else if i == 1 {
+            adj.switches.motion_blur = true;
+            adj.props.prop_mut("transform/position").unwrap().keys = vec![
+                Keyframe::new(Tick::ZERO, Value::Vec3([25.0, 30.0, 0.0])),
+                Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([175.0, 70.0, 0.0])),
+            ];
+            adj.track_matte = Some(TrackMatte { layer: matte_id, kind: MatteKind::Luma });
+        }
+        if i == 2 {
+            add_effect_200(&mut p, &mut adj, "ec.blur.fastbox", &[("radius", Value::Scalar(2.5)), ("dimensions", Value::Enum(2))]);
+        } else if i != 3 {
+            add_effect_200(&mut p, &mut adj, "ec.blur.gaussian", &[("blurriness", Value::Scalar(4.0)), ("dimensions", Value::Enum(1))]);
+        }
+        add_effect_200(&mut p, &mut adj, "ec.channel.invert", &[]);
+        comp.layers.push(adj);
+    }
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = r.ctx(cid, &comp, Tick::from_seconds_f64(0.5));
+    let make_pixels = || {
+        (0..200 * 100)
+            .map(|i| {
+                let a = (i * 37) as u8;
+                [a / 2, a, a / 3, a]
+            })
+            .collect::<Vec<_>>()
+    };
+    let base = Arc::new(make_pixels());
+    let mut bytes = Canvas::shared(200, 100, base.clone()).unwrap();
+    let data = base.iter().copied().map(expand_u8).collect();
+    let mut floats = Canvas::of(crate::Image { width: 200, height: 100, data });
+    for layer in comp.layers.iter().skip(1) {
+        r.draw_visible(&ctx, &mut floats, &[layer], false, false);
+        r.draw_visible(&ctx, &mut bytes, &[layer], false, false);
+        assert!(bytes.byte_rows(Pack::Premultiplied).is_some());
+        let got = bytes.bytes().unwrap();
+        assert!(got.iter().copied().map(expand_u8).eq(floats.image().data.iter().copied()), "layer {:?}", layer.id);
+        assert!(got.iter().ne(base.iter()));
+    }
+    assert_eq!(base.as_slice(), make_pixels().as_slice());
+    assert_eq!(bytes.pack(Pack::Straight), floats.pack(Pack::Straight));
+}
+
+#[test]
+fn an_unbounded_adjustment_keeps_the_full_backdrop() {
+    use crate::canvas::Canvas;
+    use effectcraft_raster::{Pack, expand_u8};
+    use std::sync::Arc;
+
+    let (mut p, cid, mut comp) = setup();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    let mut layer = solid(&mut p, &comp, [1.0; 3], 12, 8);
+    layer.switches.adjustment = true;
+    add_effect_200(&mut p, &mut layer, "ec.stylize.glow", &[("radius", Value::Scalar(20.0))]);
+    comp.layers.push(layer);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let ctx = r.ctx(cid, &comp, Tick::ZERO);
+    let mut pixels = vec![[0, 0, 0, 255]; 200 * 100];
+    // Bright columns end outside the adjustment. Their glow reaches its interior.
+    for row in pixels.chunks_exact_mut(200) {
+        row[80..93].fill([255; 4]);
+    }
+    let data = pixels.iter().copied().map(expand_u8).collect();
+    let mut canvas = Canvas::shared(200, 100, Arc::new(pixels)).unwrap();
+    let layer = &comp.layers[0];
+    let full = r.apply_effects(&ctx, layer, crate::Buf { img: crate::Image { width: 200, height: 100, data }, offset: [0.0; 2], scale: 1.0 }, true);
+    r.draw_visible(&ctx, &mut canvas, &[layer], false, false);
+    assert!(canvas.byte_rows(Pack::Premultiplied).is_none());
+    let actual = canvas.finish();
+    assert!(full.img.get(95, 50)[0] > 0.0);
+    assert_eq!(actual.get(95, 50), full.img.get(95, 50));
+    assert_eq!(actual.get(93, 50), [0.0, 0.0, 0.0, 1.0]);
+}
+
 /// A precomp's transparent margins are left out before its effects, motion blur and matte.
 #[test]
 fn a_mostly_empty_precomp_draws_the_same_without_its_margins() {
