@@ -2,10 +2,25 @@
 # One part of the measurements: exports with each build or allocator interleaved, or profiles.
 D=$(dirname "$0"); mkdir -p $BENCH/proj $BENCH/out; L=/usr/lib/x86_64-linux-gnu
 R="timeout 900 python3 $D/run.py"
-[ -e $BENCH/cli-base ] || cp $BENCH/cli-skip $BENCH/cli-base
-case $1 in flow*) sudo apt-get install -qy ffmpeg >/dev/null; bash $D/clips.sh;; esac
+[ -e $BENCH/cli-base ] || cp $BENCH/cli-all $BENCH/cli-base
+case $1 in kern) rustc -O --edition 2024 -o $BENCH/kern $D/kern.rs && $BENCH/kern; exit;; conv*|cores*) sudo apt-get install -qy ffmpeg >/dev/null; bash $D/clips.sh;; esac
 python3 $D/gen.py $BENCH/cli-base
 case $1 in
+cores-*)
+  p=${1#*-}; S=(--project $BENCH/proj/$p.ecproj --comp Main); P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
+  fs='h264 prores png'; case $p in clip|cards16) fs="$fs webm av1 hevc";; esac
+  for f in $fs; do for c in 0 0,1 0-3 busy; do
+    case $c in busy) case $f in h264|png) ;; *) continue;; esac; for i in 1 2 3 4; do (while :; do :; done) & done; T=(taskset -c 0-3);; *) T=(taskset -c $c);; esac
+    case $f in h264|hevc|av1) o=$BENCH/out/x.mp4;; prores) o=$BENCH/out/x.mov;; webm) o=$BENCH/out/x.webm;; *) mkdir -p $BENCH/out/s; o="$BENCH/out/s/x_[#####].png";; esac
+    echo "#### $p $f cpus $c"
+    "${T[@]}" $P record -q -F 999 -g -e cpu-clock -o $BENCH/perf.data $BENCH/cli-count render "${S[@]}" --out "$o" --format $f 2>&1 | grep timing | cut -c1-160
+    [ $c = busy ] && kill $(jobs -p)
+    $P script -i $BENCH/perf.data -F tid,time,ip,sym 2>/dev/null | c++filt | python3 $D/phases.py
+  done; done;;
+conv-*)
+  p=${1#*-}
+  for rep in 1 2 3 4 5; do for f in png h264; do for b in all convert; do $R $b cli-$b $p $f; done; done; done
+  for rep in 1 2 3; do for f in prores webm; do for b in all convert; do $R $b cli-$b $p $f; done; done; done;;
 flow-*)
   p=${1#*-}; S=(--project $BENCH/proj/$p.ecproj --comp Main); P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
   for rep in 1 2 3; do for f in h264 prores hevc png; do for b in base all; do [ $rep != 1 ] && [ $f = hevc ] && continue; $R $b cli-$b $p $f; done; done; done

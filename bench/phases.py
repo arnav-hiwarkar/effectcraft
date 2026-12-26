@@ -5,7 +5,7 @@ STEP=[('decode',r'craft_video::(h264|hevc|prores|av1|vp9)::(?!enc)|craft_video::
  ('footage: YUV to RGB',r'effectcraft_media::convert'),
  ('footage: RGBA8 to f32 / copies',r'footage_buf|footage_layout|copy_converted'),
  ('RGB to YUV',r'rgba_to_yuv|raster::yuv|luma_row|chroma_row|yuv420_row_pair|rgb.*to_yuv'),
- ('pack RGBA8',r'Pack|map_rgba8|to_rgba8|raster::pack'),
+ ('pack RGBA8',r'Pack|map_rgba8|dither|to_rgba8|raster::pack'),
  ('encode',r'craft_video::.*(enc|Enc)|craft_video::par'),
  ('PNG',r'png|flate|zlib|deflate'),
  ('patch',r'pipeline::patch'),

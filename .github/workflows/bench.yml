@@ -13,9 +13,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: base, ref: 10wh/base, flags: '' }
+          - { name: convert, ref: 10wh/convert, flags: '', patch: craft-libs-all }
           - { name: all, ref: 10wh/all, flags: '', patch: craft-libs-all }
-          - { name: count, ref: 10wh/flow-count, flags: '-Cforce-frame-pointers=yes', patch: craft-libs-all }
+          - { name: count, ref: 10wh/all, flags: '-Cforce-frame-pointers=yes', patch: craft-libs-all }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -65,11 +65,21 @@ jobs:
         with:
           name: cli-${{ matrix.name }}
           path: cli-${{ matrix.name }}
+  kern:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && lscpu | grep 'Model name' | tee results.txt && mkdir -p b && bash bench/all.sh kern 2>&1 | tee -a results.txt
+        env: { BENCH: '${{ github.workspace }}/b' }
+      - run: bash bench/publish.sh convert-kern results.txt
+        if: always()
+        env: { GH_TOKEN: '${{ github.token }}' }
   bench:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [flow-clip, flow-clippr, flow-clip10, flow-clip4k, flow-edit, flow-edit16, flow-pr16, flow-pip] }
+      matrix: { part: [cores-clip, cores-clip4k, cores-edit16, cores-cards16, conv-clip, conv-clip4k, conv-clip10, conv-clippr, conv-edit16, conv-pr16, conv-cards16, conv-cards164k, conv-moving16, conv-moving32] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -85,6 +95,6 @@ jobs:
           nproc; free -m; lscpu | grep -i 'model name'
       - run: bash bench/all.sh ${{ matrix.part }} 2>&1 | tee results.txt
         env: { BENCH: '${{ github.workspace }}/b' }
-      - run: bash bench/publish.sh ${{ matrix.part }} results.txt b/perf-*.txt
+      - run: bash bench/publish.sh convert-${{ matrix.part }} results.txt b/perf-*.txt
         if: always()
         env: { GH_TOKEN: '${{ github.token }}' }
