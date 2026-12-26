@@ -4,7 +4,7 @@
 mod copies;
 mod ladder;
 pub use copies::export_av1_copies;
-pub use ladder::export_av1_ladder;
+pub use ladder::{export_av1_ladder, export_av1_superres_ladder};
 
 use std::io::Write;
 use std::path::Path;

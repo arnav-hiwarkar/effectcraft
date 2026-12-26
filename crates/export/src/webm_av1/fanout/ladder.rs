@@ -1,6 +1,8 @@
 //! One cropped CPU image per clock tick. Never resize from another rendition
 //! or restart a bitrate controller at a cluster or keyframe boundary.
 
+mod reconstruct;
+
 use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{RateControlMode, ResizeQuality, WebmVideoCodec};
 use effectcraft_raster::Image;
@@ -16,14 +18,15 @@ use crate::webm::OpusMix;
 use crate::webm_av1::Renditions;
 use crate::{Channels, Cx, ExportError, Fanout, Job, OutputFormat, OutputModule, Progress, Report, Result};
 
+fn rated(output: &OutputModule) -> bool {
+    output.format == OutputFormat::WebM
+        && output.webm_codec == WebmVideoCodec::Av1
+        && output.codec.rate_control == RateControlMode::Bitrate
+        && output.bitrate_kbps >= 50
+        && output.channels != Channels::Rgba
+}
+
 fn compatible(leader: &OutputModule, other: &OutputModule) -> bool {
-    let rated = |output: &OutputModule| {
-        output.format == OutputFormat::WebM
-            && output.webm_codec == WebmVideoCodec::Av1
-            && output.codec.rate_control == RateControlMode::Bitrate
-            && output.bitrate_kbps >= 50
-            && output.channels != Channels::Rgba
-    };
     if !rated(leader) || !rated(other) {
         return false;
     }
@@ -76,7 +79,8 @@ impl Rung {
             Some(_) => 1,
         };
         let scratch = surfaces * 16 * u64::from(w) * u64::from(h);
-        if leader.0 > width || leader.1 > height || w > width || h > height || work + scratch > *room {
+        let supported = |size: (u32, u32)| (size.0 <= width && size.1 <= height) || reconstruct::enlargement((width, height), size);
+        if !supported(leader) || !supported((w, h)) || work + scratch > *room {
             return Err(ExportError::Unsupported("AV1 ladder dimensions or encoder budget exceeded".into()));
         }
         let permit = if credits::enabled() {
@@ -192,6 +196,9 @@ struct Ladder<'a> {
     scales: Vec<Scale>,
     packs: u64,
     parallel_pictures: u64,
+    superres: bool,
+    reconstruct_leader: bool,
+    reconstructions: u64,
     workers: Option<crate::resources::Grant>,
     active: Vec<Rung>,
     ready: Vec<StagedWebm>,
@@ -228,19 +235,35 @@ impl Renditions for Ladder<'_> {
     }
 
     fn needs_image(&self) -> bool {
-        !self.scales.is_empty()
+        self.reconstruct_leader || !self.scales.is_empty()
     }
 
-    fn prepare(&mut self, job: &Cx, comp: &Comp, image: &Image, input: Input) {
+    fn prepare(&mut self, job: &Cx, comp: &Comp, image: Image, input: Input, size: (u32, u32)) -> Image {
         for scale in &mut self.scales {
             scale.pixels = None;
             if stopped(job) {
                 continue;
             }
             let (w, h) = scale.size;
-            let scaled = scale.quality.map(|quality| resize_output(image, w, h, quality));
-            scale.pixels = Some(input.pack(job, comp, scaled.as_ref().unwrap_or(image), job.output.channels, w, h));
+            let mut scaled = scale.quality.map(|quality| resize_output(&image, w, h, quality));
+            if self.superres
+                && scale.quality == Some(ResizeQuality::High)
+                && reconstruct::enlargement((image.width, image.height), scale.size)
+                && let Some(output) = &mut scaled
+            {
+                reconstruct::refine(&image, output);
+                self.reconstructions += 1;
+            }
+            scale.pixels = Some(input.pack(job, comp, scaled.as_ref().unwrap_or(&image), job.output.channels, w, h));
             self.packs += u64::from(scaled.is_some());
+        }
+        if self.reconstruct_leader {
+            let mut output = resize_output(&image, size.0, size.1, ResizeQuality::High);
+            reconstruct::refine(&image, &mut output);
+            self.reconstructions += 1;
+            output
+        } else {
+            job.resize_cropped(image, size.0, size.1)
         }
     }
 
@@ -360,14 +383,25 @@ fn stopped(job: &Cx) -> bool {
 }
 
 /// Render a bitrate-controlled AV1 WebM and a prefix of WebM renditions.
-/// Each output may downsize directly from the same cropped source and choose
+/// Each output may resize directly from the same cropped source and choose
 /// its own bitrate and audio. Publish in order, then export any suffix normally.
 pub async fn export_av1_ladder(
     job: &Job<'_>,
     followers: &[(&OutputModule, &str)],
     progress: &mut dyn FnMut(&Progress) -> bool,
 ) -> Result<(Report, Vec<StagedWebm>)> {
-    run(job, followers, progress, credits::enabled().then_some(&credits::SHARED)).await
+    run(job, followers, progress, credits::enabled().then_some(&credits::SHARED), false).await
+}
+
+/// Like [`export_av1_ladder`], with one pre-encode back-projection pass for
+/// High RGB enlargements up to 2× per axis. Pass an empty follower slice for
+/// a standalone reference or a declined suffix. AV1 still codes the full size.
+pub async fn export_av1_superres_ladder(
+    job: &Job<'_>,
+    followers: &[(&OutputModule, &str)],
+    progress: &mut dyn FnMut(&Progress) -> bool,
+) -> Result<(Report, Vec<StagedWebm>)> {
+    run(job, followers, progress, credits::enabled().then_some(&credits::SHARED), true).await
 }
 
 async fn run(
@@ -375,11 +409,29 @@ async fn run(
     followers: &[(&OutputModule, &str)],
     progress: &mut dyn FnMut(&Progress) -> bool,
     pool: Option<&'static credits::Pool>,
+    superres: bool,
 ) -> Result<(Report, Vec<StagedWebm>)> {
     let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
     let total = job.settings.frame_count(comp);
     let targets = targets(job, followers, total, compatible);
-    if targets.is_empty() {
+    // Use identical reconstruction for a leader, a follower and its solo
+    // retry. Never look up ordinary encoded history for reconstructed frames.
+    let superres = superres
+        && rated(job.output)
+        && job.output.channels == Channels::Rgb
+        && job.options.strict_footage
+        && job.options.kept.is_none()
+        && job.options.hardware.is_none()
+        && !job.options.staged_timeline
+        && job.options.log == crate::RenderLog::ErrorsOnly
+        && job.sink.is_none()
+        && job.accel.is_none();
+    let reconstruct_leader = superres && job.output.resize.enabled && job.output.resize.quality == ResizeQuality::High && {
+        let mut source = job.output.clone();
+        source.resize.enabled = false;
+        reconstruct::enlargement(source.output_size(comp, job.settings), job.output.output_size(comp, job.settings))
+    };
+    if targets.is_empty() && !reconstruct_leader {
         return crate::export_continuous_async(job, progress).await.map(|report| (report, vec![]));
     }
     let mut ladder = Ladder {
@@ -390,6 +442,9 @@ async fn run(
         scales: vec![],
         packs: 0,
         parallel_pictures: 0,
+        superres,
+        reconstruct_leader,
+        reconstructions: 0,
         workers: None,
         active: vec![],
         ready: vec![],
@@ -398,6 +453,9 @@ async fn run(
     };
     let outputs = Fanout { ladder: Some(&mut ladder), ..Default::default() };
     let mut report = crate::export_with_setup(job, progress, crate::kept::RateReuse::Whole, false, outputs, |_| {}, |_| {}).await?;
+    if ladder.reconstructions > 0 {
+        report.timing.encoder.push_str(&format!(", {} pre-encode back-projections", ladder.reconstructions));
+    }
     report.timing.encoder.push_str(&format!(
         ", staged {} of {} AV1 ladder outputs, {} pictures dispatched in parallel, {} scaled pictures packed",
         ladder.ready.len(),
@@ -466,7 +524,7 @@ mod tests {
             }
             true
         };
-        let (_, stages) = block_on(run(&job, &targets, &mut pressure, Some(&POOL))).unwrap();
+        let (_, stages) = block_on(run(&job, &targets, &mut pressure, Some(&POOL), false)).unwrap();
         assert!(held.is_some() && POOL.receipt().denied > 0);
         assert!(stages.is_empty() && !first.exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);

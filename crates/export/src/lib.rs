@@ -79,7 +79,7 @@ mod webm_av1;
 #[cfg(not(target_arch = "wasm32"))]
 pub use webm::pcm::export_pcm_fanout;
 #[cfg(not(target_arch = "wasm32"))]
-pub use webm_av1::fanout::{StagedFile, StagedMovie, StagedWebm, export_av1_copies, export_av1_fanout, export_av1_ladder};
+pub use webm_av1::fanout::{StagedFile, StagedMovie, StagedWebm, export_av1_copies, export_av1_fanout, export_av1_ladder, export_av1_superres_ladder};
 
 #[derive(Default)]
 struct Fanout<'a> {
