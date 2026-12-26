@@ -197,7 +197,9 @@ pub trait Accelerator: Send + Sync {
     fn effects(&self, chain: &[FxStep], buf: &Buf, levels: Option<f32>) -> Option<Buf>;
     /// Return the number of completed steps and their pixels. A shorter prefix means
     /// the next step declined its settings and must run on the CPU. None means no progress.
-    fn effects_prefix(&self, chain: &[FxStep], buf: &Buf, levels: Option<f32>) -> Option<(usize, Buf)> {
+    /// With `original_input`, the upload is also the original for every composite
+    /// in this run. A resumed run must take its original from the effect host.
+    fn effects_prefix(&self, chain: &[FxStep], buf: &Buf, levels: Option<f32>, _original_input: bool) -> Option<(usize, Buf)> {
         self.effects(chain, buf, levels).map(|out| (chain.len(), out))
     }
     /// Rasterise and shade an Advanced 3D scene at its raster size (depth buffer, PBR, image
@@ -291,7 +293,8 @@ pub trait FxTarget {
     fn gpu(&mut self, steps: &[FxStep]) -> bool;
     /// Commit the completed prefix. If shorter than the run, the next effect declined.
     /// Targets that only support atomic runs leave their input unchanged on failure.
-    fn gpu_prefix(&mut self, steps: &[FxStep]) -> usize {
+    /// `original_input` has the same meaning as in [`Accelerator::effects_prefix`].
+    fn gpu_prefix(&mut self, steps: &[FxStep], _original_input: bool) -> usize {
         if self.gpu(steps) { steps.len() } else { 0 }
     }
     /// Run one CPU effect: `f` maps the buffer.
@@ -349,9 +352,9 @@ impl FxTarget for CpuFx<'_> {
             None => false,
         }
     }
-    fn gpu_prefix(&mut self, steps: &[FxStep]) -> usize {
+    fn gpu_prefix(&mut self, steps: &[FxStep], original_input: bool) -> usize {
         let (Some(a), Some(b)) = (self.accel, &self.buf) else { return 0 };
-        let Some((done, out)) = a.effects_prefix(steps, b, self.levels) else { return 0 };
+        let Some((done, out)) = a.effects_prefix(steps, b, self.levels, original_input) else { return 0 };
         self.buf = Some(out);
         done
     }

@@ -210,16 +210,29 @@ fn original_survives_padding_reuse_and_cpu_fallback() {
             s.effect(&mut layer, "ec.utility.growbounds", &[("pixels", n(4.0))]);
             let top = Value::Layer(fallback.then_some(u64::MAX));
             s.effect(&mut layer, "ec.channel.cccomposite", &[("topLayer", top), ("opacity", n(60.0))]);
+            // If a GPU run resumes here, its input differs from the stack original.
+            s.effect(&mut layer, "ec.channel.cccomposite", &[("opacity", n(50.0))]);
             s.push(layer);
             let r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() }).with_accel(Some(g));
             let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
             let layer = ctx.comp.layers.iter().next().unwrap();
             let cpu = r.with_accel(None).layer_input(&ctx, layer, usize::MAX).unwrap();
+            let kernels = g.ctx.has_kernel("pointwise") && g.ctx.has_kernel("fp2_point");
+            let before = g.ctx.transfer_stats();
+            let host = r.layer_input(&ctx, layer, usize::MAX).unwrap();
+            let after = g.ctx.transfer_stats();
+            if kernels && !fallback {
+                assert_eq!((after.uploads - before.uploads, after.readbacks - before.readbacks), (1, 1));
+            }
+            assert_eq!((host.img.width, host.img.height, host.offset, host.scale), (cpu.img.width, cpu.img.height, cpu.offset, cpu.scale));
+            let mut d = diff(&cpu.img, &host.img, tolerance(depth));
+            d.quantized = depth != BitDepth::Bpc32;
+            check(&format!("host original {depth:?} fallback={fallback}"), Some(d), 0.0);
+
             let input = r.layer_input(&ctx, layer, 0).unwrap();
             let src = g.ctx.upload_image(&input.img).unwrap();
             let mut e = crate::context::Enc::new(&g.ctx);
             let mut fx = crate::effects::GpuFx::new(&mut e, src, input.offset, input.scale, r.pipe().levels);
-            let kernels = g.ctx.has_kernel("pointwise") && g.ctx.has_kernel("fp2_point");
             if kernels && !fallback {
                 fx.require_resident();
             }
