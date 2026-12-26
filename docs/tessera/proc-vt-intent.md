@@ -182,3 +182,42 @@ checks above for every depth. Reject a depth for pool starvation, timeout,
 order or quality failure, or no whole-export gain. A producer already
 slower than the encoder may see no gain. The queue test uses simulated
 ticks and cannot establish a hardware speedup.
+
+## Calibrate a scalar quality point
+
+Use one measured software video payload per source, device, queue depth
+and export setting. The following numbers are illustrative. The optional
+list selects independent quality trials. Omitting the list keeps the
+offline average and maximum QP sweep.
+
+```sh
+cargo run -p effectcraft-helper-host --example vt_sweep -- /absolute/path/to/helper \
+  '{"codec":"hevc","profile":"main10","bit_depth":10,"width":3840,"height":2160,"rate":[30000,1001],"frames":60,"keyint":60,"fallback_kbps":15000,"project_quality":70,"match_video_bytes":3003001,"max_kbps":54000}' \
+  --quality-permille=750,800,825,850,900
+```
+
+Each output line is one complete argument to pass after `--video-helper`.
+Use one line per run. A row with no frame count cannot substitute for a
+guarded row with the same lookup key after a trim. Recalibrate edits even
+if their duration is unchanged. The key cannot identify the source pixels
+or device. The sweep checks inputs and generates trials only. It cannot
+measure or select a winner. Reject software fallback, compare successful
+points against the original planes, and refine around the best measured
+match. A nonmonotonic response can defeat a binary search.
+
+Rebuild the standalone helper for exact quality rows and quality-mode
+`vt-intent`. At open and flush it must return `hardware: true`, the matching
+`vt_rate_v1` object and `vt_quality_permille`, and two additional fields.
+`vt_quality_f64_bits` is the unsigned integer bit pattern of the numeric
+[Quality](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_quality)
+readback converted to binary64. The host permits the requested double and
+its exact binary32 round trip. `vt_average_bps` must confirm the inactive
+[average bitrate](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_averagebitrate)
+of zero. A missing property, a competing average, a changed cap or nonzero
+reordering disqualifies the trial. An older helper missing the evidence at
+open declines before submission. Failure at drain aborts publication even
+with matching sample totals. The diagnostic legacy point stays separate.
+
+These are endpoint checks. They cannot prove the quality of individual
+frames, rule out temporary drift or establish equivalence to another
+encoder's quality scale. The automatic intent estimate is still unmeasured.

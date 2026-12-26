@@ -991,7 +991,8 @@ impl Written {
     /// destination appeared after planning, never take a replacement spool.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn fresh_stream(&mut self, path: &str) -> Result<Out<'static>> {
-        self.open(path, Policy::Strict)?.ok_or_else(|| export_io("output already exists"))
+        let out = self.open(path, Policy::Strict)?.ok_or_else(|| export_io("output already exists"))?;
+        Ok(self.movie_writer(path, out))
     }
 
     pub fn stream(&mut self, path: &str, policy: impl Into<Policy>) -> Result<Out<'static>> {
@@ -1001,14 +1002,21 @@ impl Written {
             None => Out::File(BufWriter::new(self.spool(path)?.try_clone().map_err(export_io)?)),
         };
         #[cfg(not(target_arch = "wasm32"))]
-        if policy == Policy::Strict
-            && std::env::var("EFFECTCRAFT_ASYNC_IO").is_ok_and(|v| v == "1")
+        if policy == Policy::Strict {
+            return Ok(self.movie_writer(path, out));
+        }
+        Ok(out)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn movie_writer(&mut self, path: &str, out: Out<'static>) -> Out<'static> {
+        if std::env::var("EFFECTCRAFT_ASYNC_IO").is_ok_and(|v| v == "1")
             && let Some(ext) = Path::new(path).extension().and_then(|ext| ext.to_str())
             && ["mp4", "mov", "webm"].iter().any(|kind| ext.eq_ignore_ascii_case(kind))
         {
-            return Ok(self.start_writer(out, super::worker::Writer::start));
+            return self.start_writer(out, super::worker::Writer::start);
         }
-        Ok(out)
+        out
     }
 
     #[cfg(not(target_arch = "wasm32"))]
