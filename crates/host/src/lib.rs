@@ -99,7 +99,11 @@ impl Exporter for FileExporter {
             let pending = stages
                 .into_iter()
                 .map(|stage| -> Publication {
-                    Box::new(move |stop| stage.publish(Some(stop)).map(export_result).map_err(export_error))
+                    Box::new(move |slot| {
+                        let exporter = FileExporter::default();
+                        let current = exporter.file_job(slot, None, None);
+                        stage.publish_for(&current).map(export_result).map_err(export_error)
+                    })
                 })
                 .collect();
             (export_result(leader), pending)

@@ -139,7 +139,7 @@ pub struct ExportResult {
 /// A finished private file. Only invoke at the corresponding queue checkpoint.
 /// Dropping the callback must clean up the stage without publishing it.
 #[cfg(not(target_arch = "wasm32"))]
-pub type Publication = Box<dyn FnOnce(&AtomicBool) -> Result<ExportResult, String> + Send>;
+pub type Publication = Box<dyn FnOnce(&ExportJob<'_>) -> Result<ExportResult, String> + Send>;
 
 /// Encodes render queue items (implemented by the export layer).
 pub trait Exporter: Send + Sync {
@@ -836,7 +836,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 !shared.cancel.load(Ordering::Relaxed)
             };
             #[cfg(not(target_arch = "wasm32"))]
-            let staged = stages.run(&w, &job, &modules[mi..], &shared.cancel, &mut progress);
+            let staged = stages.run(&w, &job, &modules[mi..], &mut progress);
             #[cfg(target_arch = "wasm32")]
             let staged = None;
             let rr = match staged {
