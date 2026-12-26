@@ -7,6 +7,25 @@ use crate::color::Pipe;
 use crate::layers::Colours;
 use crate::{Buf, FxStep, Image};
 
+/// Keep the full cover's pixel phase, even for fractional glyph bearings.
+/// Decline if the two additions on either axis would round differently
+/// from the original cover, in effect space or on returning to layer space.
+pub(crate) fn align_paint(buf: &mut Buf, size: [f64; 2], origin: [f64; 2]) {
+    let Some((dx, dy, _, _)) = effectcraft_effects::cover_plan(buf.offset, buf.scale, size, buf.img.width, buf.img.height) else { return };
+    let [left, top] = [dx, dy].map(|n| n % effectcraft_effects::GRID_ALIGN);
+    for (axis, full, kept) in [(0, dx, left), (1, dy, top)] {
+        let covered = buf.offset[axis] + f64::from(full);
+        let aligned = buf.offset[axis] + f64::from(kept);
+        let shift = f64::from(full - kept);
+        let back = origin[axis] * buf.scale;
+        if (-aligned).ceil().max(0.0) != shift || aligned + shift != covered || (aligned - back) + shift != covered - back {
+            buf.cover(size);
+            return;
+        }
+    }
+    buf.grow_left_top(left, top);
+}
+
 /// A full-resolution solid already covers its bounds. Use a smaller target
 /// only after proving which dimensions cannot influence the output.
 struct Samples(Option<Buf>);
@@ -25,6 +44,51 @@ impl crate::FxTarget for Samples {
 }
 
 impl crate::Renderer<'_> {
+    /// Can the whole CPU stack run on just the painted text or shape?
+    /// A pointwise effect alone is insufficient: Levels, for example, can
+    /// lift zero alpha. These grades only map straight RGB under coverage.
+    /// The ramp additionally reconstructs its full-grid coordinates.
+    pub(crate) fn compact_paint(&self, ctx: &crate::EvalCtx, layer: &effectcraft_project::Layer) -> bool {
+        use effectcraft_project::{GroupKind, LayerSource};
+
+        if !matches!(layer.source, LayerSource::Shape | LayerSource::Text)
+            || !layer.switches.effects
+            || layer.switches.adjustment
+            || layer.is_3d()
+            || self.outer.is_some()
+            || layer.layer_styles().is_some()
+        {
+            return false;
+        }
+        // Shape motion is already in the effect input. Text placement can
+        // instead choose the shutter sample count from the output corners.
+        match layer.source {
+            LayerSource::Shape if ctx.effects_in_comp(layer) => {}
+            LayerSource::Text if !layer.switches.motion_blur => {}
+            _ => return false,
+        }
+        let Some(fx) = layer.effects() else { return false };
+        let mut active = false;
+        for group in fx.groups().filter(|g| g.enabled) {
+            let GroupKind::Effect { effect } = &group.kind else { return false };
+            if !matches!(
+                effect.as_str(),
+                "ec.generate.gradientramp"
+                    | "ec.color.tint"
+                    | "ec.color.tritone"
+                    | "ec.color.brightnesscontrast"
+                    | "ec.color.huesaturation"
+                    | "ec.color.exposure"
+                    | "ec.color.blackwhite"
+                    | "ec.color.vibrance"
+            ) {
+                return false;
+            }
+            active = true;
+        }
+        active && self.active_accel().is_none()
+    }
+
     /// Apply the layer's CPU effects to one already quantized uniform input.
     /// The caller establishes the solid's extent, placement and lack of masks.
     /// Keep the ordinary stack's time, seed, parameters and per-effect rounding.
