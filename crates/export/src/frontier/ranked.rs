@@ -1,5 +1,7 @@
 #![doc = include_str!("arena-10.md")]
 
+mod delivery;
+
 use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -213,6 +215,14 @@ impl Score {
 
 impl Ranking<'_> {
     fn score(&mut self, slot: usize, request: Request<'_, '_>, layout: &ShotLayout<'_>, current: &[u64], minimum: Duration) -> Option<Score> {
+        let (point, losses, gain) = self.evaluate(request, layout, current, minimum)?;
+        let gain = u64::try_from(gain).ok()?;
+        let nanos = u64::try_from(point.cost.as_nanos()).ok()?;
+        Some(Score { slot, gain, nanos, expires: point.expires, losses })
+    }
+
+    fn evaluate(&mut self, request: Request<'_, '_>, layout: &ShotLayout<'_>, current: &[u64], minimum: Duration) -> Option<(delivery::Point, Vec<u64>, u128)> {
+        let slot = request.index;
         let setting = request.setting;
         let start = Instant::now();
         let forecast = (self.predict)(request)?;
@@ -229,14 +239,14 @@ impl Ranking<'_> {
         // Never let the allocator synthesize a cheaper, unrealizable hybrid.
         // Check every shot's floor before adding losses across the movie.
         let mut losses = Vec::with_capacity(current.len());
-        let mut gain = 0_u64;
+        let mut gain = 0_u128;
         for ((curve, floor), &previous) in forecast.curves.iter().zip(self.shots).zip(current) {
             let [point] = curve.alternatives.as_slice() else { return None };
             let loss = point.estimated_distortion;
             if (point.qp_base, point.preset) != setting.codes() || point.estimated_encode_us == 0 || loss > floor.max_loss {
                 return None;
             }
-            gain = gain.checked_add(previous.checked_sub(loss)?)?;
+            gain += u128::from(previous.checked_sub(loss)?);
             losses.push(loss);
         }
         if gain == 0 {
@@ -244,8 +254,8 @@ impl Ranking<'_> {
         }
         let plan = layout.allocate(&forecast.curves, self.video).ok()?;
         let cost = Duration::from_micros(plan.estimate.encode_us).checked_add(forecast.overhead)?.checked_add(forecast.margin)?.max(minimum);
-        let nanos = u64::try_from(cost.as_nanos()).ok()?;
-        Some(Score { slot, gain, nanos, expires: forecast.expires, losses })
+        let point = delivery::Point { slot, distortion: plan.estimate.distortion, bits: plan.estimate.bits, cost, expires: forecast.expires };
+        Some((point, losses, gain))
     }
 }
 
@@ -431,4 +441,79 @@ async fn schedule<'a>(
         Err(status) => status,
     };
     run.finish(status, delivery_index, published)
+}
+
+/// Result of explicitly allowing the software H.264 preset (and hence bytes
+/// and picture reordering) to change. A selection is not proof of publication.
+#[derive(Debug)]
+#[must_use]
+pub struct Tuned {
+    pub selected: Option<H264Preset>,
+    pub outcome: Outcome,
+}
+
+/// Choose one continuous delivery, preserving bitrate, timing and render
+/// settings. Supply current per-shot forecasts for each supported preset
+/// using the same squared-error scale and limits as [export_audited_async].
+/// The pass estimate is a common lower bound, independent of preset. Include
+/// staged decode in overhead. No candidate means no file. Slots 0, 1 and 2
+/// identify Speed, Balanced and Quality throughout prediction and publication.
+///
+/// For eligible silent generated CPU movies only. The same strict path,
+/// unchanged-input and cancellation requirements as [super::export_frontier_async]
+/// apply. All forecasts consume the deadline. We minimize predicted distortion,
+/// then video bits, then time. Actual shot and payload limits are checked before
+/// publication. No observed comparison with unencoded alternatives is implied.
+pub async fn export_autotuned_async(
+    delivery: Pass<'_>,
+    mut ranking: Ranking<'_>,
+    audit: Audit<'_>,
+    budget: Duration,
+    cancel: &Cancellation,
+    notify: &mut dyn FnMut(Event<'_>) -> bool,
+) -> Tuned {
+    let mut run = Run { start: Instant::now(), budget, cancel, notify };
+    let mut published = Vec::new();
+    let mut selected = None;
+    let mut index = 0;
+    let result = async {
+        run.remaining(&delivery.job)?;
+        let destination = preflight(&delivery, &delivery.job).map_err(|error| Status::Invalid { index, error })?;
+        let unsupported =
+            || Status::Invalid { index: 0, error: invalid("preset tuning requires an auditable silent CPU H.264 movie and complete shot limits") };
+        if delivery.job.output.format != OutputFormat::H264 || crate::wants_audio(&delivery.job) || audit.max_error.len() != ranking.shots.len() {
+            return Err(unsupported());
+        }
+        let layout = layout(&delivery.job, ranking.shots, ranking.groups).ok_or_else(unsupported)?;
+        let pictures = Pictures::new(&delivery.job, audit.cache_bytes, true).ok_or_else(unsupported)?;
+        let original = Setting::read(delivery.job.output).ok_or_else(unsupported)?.codes().1;
+        let outputs =
+            [H264Preset::Speed, H264Preset::Balanced, H264Preset::Quality].map(|h264_preset| OutputModule { h264_preset, ..delivery.job.output.clone() });
+        let current: Vec<_> = ranking.shots.iter().map(|s| s.missing_loss).collect();
+        let mut job = Job { output: &outputs[0], ..delivery.job };
+        let mut points = Vec::with_capacity(outputs.len());
+        for (slot, output) in outputs.iter().enumerate() {
+            job.output = output;
+            let setting = Setting::read(output).ok_or_else(unsupported)?;
+            let request = Request { index: slot, job: &job, setting, published: &[], remaining: run.remaining(&job)? };
+            if let Some((point, _, _)) = ranking.evaluate(request, &layout, &current, delivery.estimate) {
+                points.push(point);
+            }
+        }
+        let remaining = run.remaining(&job)?;
+        let pick = delivery::select(&points, Instant::now(), remaining, usize::from(original)).map_err(|cost| match cost {
+            Some(estimate) => Status::NotAdmitted { estimate, remaining },
+            None => Status::Failed(invalid("no current H.264 preset forecast satisfies the shot and video limits")),
+        })?;
+        index = pick.slot;
+        job.output = &outputs[index];
+        selected = Some(job.output.h264_preset);
+        let review = Review { floors: ranking.shots, groups: ranking.groups, budget: ranking.video, limits: audit.max_error, previous: None };
+        let pass = Pass { job, estimate: pick.cost };
+        let receipt = run.export(index, pass, &destination, Some(pick.expires), Some(&pictures), Some(review)).await?;
+        run.record(receipt, &mut published, true)
+    }
+    .await;
+    let status = result.err().unwrap_or(Status::Delivered);
+    Tuned { selected, outcome: run.finish(status, index, published) }
 }
