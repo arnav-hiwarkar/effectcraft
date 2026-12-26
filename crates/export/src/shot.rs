@@ -2,6 +2,7 @@
 //!
 //! Build a [`ShotLayout`] from the compiled timeline and caller-supplied cuts and
 //! GOP limits. Supply a [`ShotCurve`] for each [`Shot`], then call [`ShotLayout::allocate`].
+//! For guarded constant-quality HEVC forecasts, use [`HevcGuard`] instead.
 //! All alternatives are predictions, even if fitted to real probe encodes.
 //! Neither a cut nor a budget match authorizes a keyframe, splice or controller reset.
 
@@ -212,6 +213,7 @@ impl<'a> ShotLayout<'a> {
 
     /// Ranked passes supply exactly one setting per shot. Check the same
     /// budgets without building a frontier, backtracking or cloning spans.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn estimate_fixed(&self, curves: &[ShotCurve], budget: Budget) -> Result<Estimate, ShotError> {
         self.validate(curves)?;
         let mut total = Estimate::default();
@@ -234,6 +236,9 @@ impl<'a> ShotLayout<'a> {
         'a: 'b,
     {
         self.validate(curves)?;
+        if let Some(winners) = self.independent(curves, budget, units, &cost) {
+            return Ok(winners);
+        }
         let mut layers: Vec<Vec<State>> = Vec::with_capacity(self.shots.len());
         let mut work = MAX_WORK;
         let mut room = MAX_RETAINED;
@@ -256,6 +261,40 @@ impl<'a> ShotLayout<'a> {
         }
         selections.reverse();
         Ok((ShotPlan { selections, budget, estimate }, spent))
+    }
+
+    // If each shot's best legal point fits alongside every other winner,
+    // their sum attains the unconstrained lower bound. No frontier is needed.
+    // A miss proves nothing about feasibility. Retry with the full search.
+    fn independent<'b>(
+        &self,
+        curves: &'b [ShotCurve],
+        budget: Budget,
+        units: u64,
+        cost: &impl Fn(usize, &RdPoint) -> Option<u64>,
+    ) -> Option<(ShotPlan<'b>, u64)>
+    where
+        'a: 'b,
+    {
+        let mut estimate = Estimate::default();
+        let mut spent = 0_u64;
+        let mut selections = Vec::with_capacity(self.shots.len());
+        for (index, (shot, curve)) in self.shots.iter().zip(curves).enumerate() {
+            let (_, bits, _, charge, alternative) = curve
+                .alternatives
+                .iter()
+                .enumerate()
+                .filter_map(|(i, point)| {
+                    let bits = point.bits_within_caps(shot.gops)?;
+                    Some((point.estimated_distortion, bits, point.estimated_encode_us, cost(index, point)?, i))
+                })
+                .min()?;
+            let point = &curve.alternatives[alternative];
+            estimate = estimate.extend(bits, point, budget)?;
+            spent = spent.checked_add(charge).filter(|&sum| sum <= units)?;
+            selections.push(Selection { shot: shot.clone(), alternative, point });
+        }
+        Some((ShotPlan { selections, budget, estimate }, spent))
     }
 
     // Validate all curves first, including those beyond an infeasible prefix.

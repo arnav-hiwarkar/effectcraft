@@ -2,9 +2,10 @@ use effectcraft_project::{BitDepth, Comp};
 use effectcraft_raster::yuv::{Frame420, Planes};
 use effectcraft_time::FrameRate;
 
-use super::*;
+use super::{Budget, GopCap, GuardError, HevcGuard, RdPoint, Shot, ShotCurve, ShotError, ShotLayout};
 use crate::jnd::{self, Approximation, Backend, Block, Boundary, Class, Decline, FrameKey, Scene, Viewing};
-use crate::render_queue::{CodecProfile, OutputModule, RateControlMode, RenderSettings, TimeSpan, VideoCodecOptions};
+use crate::plan::ExportPlan;
+use crate::render_queue::{CodecProfile, OutputFormat, OutputModule, RateControlMode, RenderSettings, TimeSpan, VideoCodecOptions};
 
 fn point(qp_base: u8, bits: u64, estimated_encode_us: u64, estimated_distortion: u64) -> RdPoint {
     RdPoint { qp_base, preset: 0, estimated_gop_bits: vec![bits], estimated_encode_us, estimated_distortion }
@@ -120,4 +121,65 @@ fn motion_credit_reaches_the_next_sample_after_a_hold_but_never_crosses_a_cut() 
     let plan = guard.allocate(&curves, VIDEO, &mut jnd::Budget::new(100)).unwrap();
     assert!(plan.selections[0].point.qp_base > base);
     assert_eq!(plan.selections[1].point.qp_base, base);
+}
+
+#[test]
+fn loose_budget_attains_the_lower_bound_without_expanding_exponential_tradeoffs() {
+    // Every subset exchanges distinct powers of two of payload for loss.
+    // No two prefixes dominate each other before the old search hits its limit.
+    let caps: Vec<_> = (1..=20).map(|end| GopCap { end, max_bits: u64::MAX }).collect();
+    let shots = caps.iter().map(|cap| Shot { frames: cap.end - 1..cap.end, gops: std::slice::from_ref(cap) }).collect();
+    let layout = ShotLayout { shots };
+    let curves: Vec<_> = layout
+        .shots()
+        .iter()
+        .map(|shot| {
+            let weight = 1 << shot.frames.start;
+            ShotCurve { frames: shot.frames.clone(), alternatives: vec![point(21, 1, 1, weight), point(20, weight + 1, 1, 0)] }
+        })
+        .collect();
+    let budget = Budget { max_bits: u64::MAX, max_encode_us: u64::MAX };
+    let plan = layout.allocate(&curves, budget).unwrap();
+    assert!(plan.selections.iter().all(|selection| selection.point.estimated_distortion == 0));
+}
+
+#[test]
+fn guarded_optimum_matches_enumeration_across_three_competing_budgets() {
+    let caps = [1, 2, 3].map(|end| GopCap { end, max_bits: 10 });
+    let (mut guard, base) = guard(CodecProfile::Main, &[1, 2], &caps);
+    let picture = textured();
+    for index in 0..3 {
+        guard.observe(&picture, scene(index, &[BACKGROUND; 2])).unwrap();
+    }
+    let curves = [
+        ShotCurve { frames: 0..1, alternatives: vec![point(base, 8, 4, 2), point(base + 1, 5, 3, 4), point(base + 2, 2, 1, 6)] },
+        ShotCurve { frames: 1..2, alternatives: vec![point(base, 7, 6, 1), point(base + 1, 2, 7, 3), point(base + 2, 1, 2, 9)] },
+        ShotCurve { frames: 2..3, alternatives: vec![point(base, 9, 2, 3), point(base + 1, 6, 1, 3), point(base + 2, 4, 3, 4)] },
+    ];
+    let mut triples = Vec::new();
+    for a in &curves[0].alternatives {
+        for b in &curves[1].alternatives {
+            for c in &curves[2].alternatives {
+                let choices = [a, b, c];
+                let loss: u128 = choices.iter().map(|p| u128::from(p.estimated_distortion)).sum();
+                let bits: u64 = choices.iter().map(|p| p.estimated_gop_bits[0]).sum();
+                let time: u64 = choices.iter().map(|p| p.estimated_encode_us).sum();
+                let spend: u64 = choices.iter().map(|p| 2 * u64::from(p.qp_base - base)).sum();
+                triples.push((loss, bits, time, spend));
+            }
+        }
+    }
+    for max_bits in [7, 10, 15, 21, 24] {
+        for max_encode_us in [4, 7, 11, 15] {
+            for units in 0..=12 {
+                let expected = triples.iter().copied().filter(|&(_, b, t, q)| b <= max_bits && t <= max_encode_us && q <= units).min();
+                let mut ledger = jnd::Budget::new(units);
+                let actual = guard.allocate(&curves, Budget { max_bits, max_encode_us }, &mut ledger).map(|plan| {
+                    let e = plan.estimate;
+                    (e.distortion, e.bits, e.encode_us, ledger.spent_on_qp())
+                });
+                assert_eq!(actual, expected.ok_or(GuardError::Allocation(ShotError::Infeasible)));
+            }
+        }
+    }
 }
