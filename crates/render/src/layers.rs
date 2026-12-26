@@ -1,4 +1,5 @@
 pub(crate) mod content;
+mod stencil;
 
 use rayon::iter::IntoParallelIterator;
 use std::cell::RefCell;
@@ -747,6 +748,15 @@ impl<'a> Renderer<'a> {
         if matte.is_some() || layer.preserve_transparency {
             let canvas = canvas.image();
             let size = (canvas.width, canvas.height);
+            // A stencil needs the exterior too, but it does not need to
+            // allocate either isolated picture at the size of the canvas.
+            if layer.blend_mode.is_stencil()
+                && opacity.is_finite()
+                && let Some((image, x, y)) = self.isolated_crop(size, &pl, buf, 1.0)
+            {
+                let provider = matte.map(|(m, kind)| (self.placed_matte(ctx, m, size).0, kind));
+                return stencil::blend(canvas, Coverage { image, x, y }, provider, layer.blend_mode, opacity, layer.preserve_transparency);
+            }
             // Zero times a nonfinite alpha can change even untouched pixels.
             let finite = !layer.preserve_transparency || canvas.data.par_iter().all(|p| p[3].is_finite());
             // (a stencil's transparent pixels act on the canvas too)
@@ -975,26 +985,32 @@ impl<'a> Renderer<'a> {
         WarpSource::new(&buf.img).isolated(size, &pl.matrices, &opts)
     }
 
+    /// Retain the actual matte pixels, including RGB at zero alpha.
+    /// A declined crop reuses the evaluated buffer and shutter transforms.
+    fn placed_matte(&self, ctx: &EvalCtx, m: &Layer, size: (u32, u32)) -> (Coverage, Option<[u32; 4]>) {
+        if m.is_active_at(ctx.time)
+            && let Some(buf) = self.layer_buf(ctx, m)
+        {
+            let mo = ctx.opacity(m) as f32;
+            let pl = self.placement(ctx, m, &buf);
+            if let Some((image, x, y)) = self.isolated_crop(size, &pl, &buf, mo) {
+                (Coverage { image, x, y }, None)
+            } else {
+                let mut image = Image::new(size.0, size.1);
+                let drawn = self.place_changed(&pl, &buf, &mut image, PlacementBlend { mode: BlendMode::Normal, opacity: mo, quantize: None });
+                (Coverage { image, x: 0, y: 0 }, drawn)
+            }
+        } else {
+            (Coverage { image: Image::new(0, 0), x: 0, y: 0 }, None)
+        }
+    }
+
     /// [`Self::apply_track_matte`] on a layer drawn alone at an origin of a canvas of `size`.
     /// Keep the two landings independent. The matte may extend beyond the layer,
     /// and an inverted matte still acts where its own picture is transparent.
     fn matte_crop(&self, ctx: &EvalCtx, (m, kind): (&Layer, MatteKind), crop: (Image, u32, u32), size: (u32, u32)) -> (Image, u32, u32) {
         let (mut iso, mut x, mut y) = crop;
-        let (matte, mx, my, drawn) = if m.is_active_at(ctx.time)
-            && let Some(buf) = self.layer_buf(ctx, m)
-        {
-            let mo = ctx.opacity(m) as f32;
-            let pl = self.placement(ctx, m, &buf);
-            if let Some((img, left, top)) = self.isolated_crop(size, &pl, &buf, mo) {
-                (img, left, top, None)
-            } else {
-                let mut img = Image::new(size.0, size.1);
-                let drawn = self.place_changed(&pl, &buf, &mut img, PlacementBlend { mode: BlendMode::Normal, opacity: mo, quantize: None });
-                (img, 0, 0, drawn)
-            }
-        } else {
-            (Image::new(0, 0), 0, 0, None)
-        };
+        let (Coverage { image: matte, x: mx, y: my }, drawn) = self.placed_matte(ctx, m, size);
         let bounds = [x.saturating_sub(mx), y.saturating_sub(my), (x + iso.width).saturating_sub(mx), (y + iso.height).saturating_sub(my)];
         if !matte_bounds_safe(&matte, drawn, bounds) {
             // A nonfinite matte can change even transparent pixels outside the
