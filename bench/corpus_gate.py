@@ -11,11 +11,11 @@ import tempfile
 import time
 from pathlib import Path
 
-from movie_gate import inspect_movie, require
+from movie_gate import VIDEO_KEYS, inspect_movie, rational, require
 
 
-CLASSES = {"demo", "title", "cards", "moving", "footage", "fractal", "3d", "mattes",
-           "motion-blur", "4k", "alpha", "10-bit", "odd"}
+CLASSES = {"demo", "title", "cards", "moving", "grid", "footage", "fractal", "three",
+           "mattes", "mblur", "moving4k", "cards4k", "alpha", "deep", "odd"}
 SIDES = ("base", "head")
 REPS = range(1, 6)
 
@@ -55,13 +55,33 @@ def validate(plan):
         for side in SIDES:
             require(re.fullmatch("[a-f0-9]{64}", scene["recon"][side]),
                     f"{side} reconstruction digest")
-        require(scene["frames"] > 1, f"empty scene {name}")
-    large = scenes["4k"]
-    require(min(large["width"], large["height"]) >= 2160
-            and max(large["width"], large["height"]) >= 3840, "4K dimensions")
-    require(scenes["odd"]["width"] % 2 or scenes["odd"]["height"] % 2, "odd dimensions")
+        for field in ("frames", "width", "height", "source_width", "source_height"):
+            require(type(scene[field]) is int and scene[field] > 0, f"{name} {field}")
+        for field in (*VIDEO_KEYS, "format", "comp", "extension"):
+            require(scene[field] not in (None, "", "unknown", "unspecified", "N/A"),
+                    f"missing {name} {field}")
+        require(re.fullmatch("[a-z0-9]+", scene["extension"]), "extension")
+        require(isinstance(scene["options"], list) and all(
+            isinstance(opt, str) and opt.split("=")[0] not in
+            {"--out", "--project", "--format", "--comp", "--demo", "--empty"}
+            for opt in scene["options"]), "option overrides plan")
+        require(rational(scene["fps"]) > 0, "fps")
+        require(isinstance(scene["media"], dict) and all(
+            re.fullmatch("[a-f0-9]{64}", sha) for sha in scene["media"].values()), "media")
+        audio = scene["audio"]
+        if audio is not None:
+            require(audio["codec_name"] and int(audio["sample_rate"]) > 0
+                    and audio["channels"] > 0 and audio["samples"] > 0, "audio plan")
+            rational(audio["start"])
+    require(scenes["footage"]["media"] and scenes["footage"]["audio"], "footage with audio")
+    for name in ("moving4k", "cards4k"):
+        large = scenes[name]
+        require(min(large["width"], large["height"]) >= 2160
+                and max(large["width"], large["height"]) >= 3840, "4K dimensions")
+    odd = scenes["odd"]
+    require(odd["source_width"] % 2 or odd["source_height"] % 2, "odd source dimensions")
     require(scenes["alpha"]["pix_fmt"].startswith(("yuva", "rgba", "gbrap")), "missing alpha")
-    require("10" in scenes["10-bit"]["pix_fmt"], "missing 10-bit")
+    require("10" in scenes["deep"]["pix_fmt"], "missing 10-bit")
     return digest(plan)
 
 
@@ -71,13 +91,15 @@ def measure(plan, scene_name, rep, source, base, head, recon):
             == plan["run"], "wrong CI run")
     require(rep in REPS, "repetition")
     scene = plan["scenes"][scene_name]
-    require(file_hash(source) == scene["source"], "source differs from plan")
-    for asset, expected in scene["media"].items():
-        require(file_hash(source.parent / asset) == expected, "media differs from plan")
+    def verify_sources():
+        require(file_hash(source) == scene["source"], "source differs from plan")
+        for asset, expected in scene["media"].items():
+            require(file_hash(source.parent / asset) == expected, "media differs from plan")
+
+    verify_sources()
     binaries = {"base": base, "head": head}
     for side in SIDES:
         require(file_hash(binaries[side]) == plan[side]["binary"], "wrong binary")
-        require(file_hash(recon[side]) == scene["recon"][side], "wrong reconstruction")
     pair = {"scene": scene_name, "rep": rep, "manifest": manifest}
     with tempfile.TemporaryDirectory() as tmp:
         out = {}
@@ -96,9 +118,12 @@ def measure(plan, scene_name, rep, source, base, head, recon):
         # Decode only after both timed runs. Reference hashes must come from independent
         # reconstruction captures for the same source/settings, never from the decoder.
         for side in SIDES:
-            video, audio = inspect_movie(out[side], scene, recon[side])
-            pair[side].update(file=file_hash(out[side]), video=digest(video), audio=digest(audio))
-    require(file_hash(source) == scene["source"], "project changed while measuring")
+            sha = scene["recon"][side]
+            _, audio = inspect_movie(out[side], scene, recon[side], sha)
+            # Every decoded frame matched the corresponding raw bytes and their joint
+            # hash. Use that raw hash directly so the summary can validate this binding.
+            pair[side].update(file=file_hash(out[side]), video=sha, audio=digest(audio))
+    verify_sources()
     return pair
 
 
@@ -116,6 +141,10 @@ def summarize(plan, rows):
                 require(type(value) is int and 0 < value < 2**63, f"invalid {metric}")
             for field in ("file", "video", "audio"):
                 require(re.fullmatch("[a-f0-9]{64}", row[side][field]), f"invalid {field}")
+            scene = plan["scenes"][name]
+            require(row[side]["video"] == scene["recon"][side], f"{name} wrong reconstruction")
+            require((row[side]["audio"] == digest(None)) == (scene["audio"] is None),
+                    f"{name} audio presence")
         require(row["base"]["audio"] == row["head"]["audio"], f"{name} audio changed")
         groups[name][rep] = row
 

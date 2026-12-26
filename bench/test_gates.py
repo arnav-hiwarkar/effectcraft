@@ -1,5 +1,6 @@
 """Fork CI smoke and negative controls. All temporary pixels are generated here."""
 
+import hashlib
 import subprocess
 import tempfile
 import unittest
@@ -20,18 +21,26 @@ class Movie(unittest.TestCase):
             pixels = b"".join(bytes([16 + i]) * (64 * 64) + bytes([128]) * 2048
                               for i in range(12))
             raw.write_bytes(pixels)
+            audio = root / "tone.pcm"
+            audio.write_bytes(b"\x00\x20\x00\xe0" * 1920)
             subprocess.run([
                 "ffmpeg", "-nostdin", "-v", "error", "-f", "rawvideo", "-pixel_format",
                 "yuv420p", "-video_size", "64x64", "-framerate", "25", "-i", raw,
-                "-vf", "setsar=1", "-c:v", "ffv1", "-g", "3", "-color_range", "tv",
+                "-f", "s16le", "-ar", "8000", "-ac", "1", "-i", audio,
+                "-c:a", "flac", "-vf", "setsar=1", "-c:v", "ffv1", "-g", "3", "-color_range", "tv",
                 "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace",
                 "bt709", movie,
             ], check=True)
             plan = dict(codec_name="ffv1", width=64, height=64, frames=12, fps="25",
                         color_range="tv", color_primaries="bt709", color_transfer="bt709",
                         color_space="bt709", sample_aspect_ratio="1:1", pix_fmt="yuv420p",
-                        audio=None)
-            frames, _ = inspect_movie(movie, plan, raw)
+                        audio=dict(codec_name="flac", sample_rate="8000", start="0",
+                                   channels=1, samples=3840))
+            frames, _ = inspect_movie(movie, plan, raw, hashlib.sha256(pixels).hexdigest())
+            with self.assertRaisesRegex(Rejected, "wrong reconstruction"):
+                inspect_movie(movie, plan, raw, digest("other"))
+            with self.assertRaisesRegex(Rejected, "audio duration"):
+                inspect_movie(movie, dict(plan, audio=dict(plan["audio"], samples=3839)))
             self.assertNotEqual(frames[0], frames[-1])
             raw.write_bytes(bytes([pixels[0] + 1]) + pixels[1:])
             with self.assertRaisesRegex(Rejected, "reconstruction mismatch at frame 0"):
@@ -47,20 +56,35 @@ class Movie(unittest.TestCase):
 
 class Aggregate(unittest.TestCase):
     def test_incomplete_or_mixed_pairs_cannot_hide_regression(self):
-        scenes = {name: dict(source=digest(name), frames=12, width=64, height=64,
-                             pix_fmt="yuv420p", recon={"base": digest(1), "head": digest(2)})
+        scenes = {name: dict(source=digest(name), source_width=64, source_height=64,
+                             frames=12, width=64, height=64, fps="25", comp="Main",
+                             format="h264", extension="mp4", codec_name="h264", options=[],
+                             color_range="tv", color_primaries="bt709", color_transfer="bt709",
+                             color_space="bt709", sample_aspect_ratio="1:1", audio=None,
+                             media={}, pix_fmt="yuv420p", recon=dict.fromkeys(("base", "head"), digest("v")))
                   for name in CLASSES}
-        scenes["4k"].update(width=3840, height=2160)
-        scenes["odd"].update(width=65)
+        for name in ("moving4k", "cards4k"):
+            scenes[name].update(width=3840, height=2160, source_width=3840, source_height=2160)
+        scenes["odd"].update(source_width=65)
+        scenes["footage"].update(media={"clip.mp4": digest("source")},
+                                 audio=dict(codec_name="aac", sample_rate="48000", channels=2,
+                                            samples=23040, start="0"))
         scenes["alpha"].update(pix_fmt="yuva444p12le")
-        scenes["10-bit"].update(pix_fmt="yuv420p10le")
+        scenes["deep"].update(pix_fmt="yuv420p10le")
         plan = dict(run="123.1", base=dict(commit="a"*40, binary=digest("base")),
                     head=dict(commit="b"*40, binary=digest("head")), scenes=scenes)
         manifest = validate(plan)
+        for bad in (dict(fps=25.0), dict(options=["--out=unsafe"]), dict(options=["--project"])):
+            with self.assertRaises(Rejected):
+                validate(dict(plan, scenes=dict(scenes, title=dict(scenes["title"], **bad))))
         metric = dict(ns=100, kib=200, file=digest("f"), video=digest("v"), audio=digest(None))
         rows = [dict(manifest=manifest, scene=name, rep=rep, base=metric,
                      head=dict(metric, ns=110 if name == "fractal" else 50, file=digest("new")))
                 for name in sorted(scenes) for rep in REPS]
+        for row in rows:
+            if row["scene"] == "footage":
+                for side in ("base", "head"):
+                    row[side] = dict(row[side], audio=digest("PCM"))
         report = summarize(plan, rows)
         self.assertGreater(report["speedup"]["geomean"], 1)
         self.assertLess(report["speedup"]["worst_ratio"], 1)
@@ -68,6 +92,8 @@ class Aggregate(unittest.TestCase):
         self.assertTrue(report["scenes"]["fractal"]["changed_bytes"])
         for case in (rows[1:], rows + [rows[0]], rows[5:],
                      [dict(rows[0], manifest=digest("wrong"))] + rows[1:],
+                     [dict(row, base=dict(row["base"], video=digest("wrong")),
+                           head=dict(row["head"], video=digest("wrong"))) for row in rows],
                      [dict(rows[0], base=dict(metric, ns=float("nan")))] + rows[1:],
                      [dict(rows[0], head=dict(metric, audio=digest(42)))] + rows[1:]):
             with self.assertRaises(Rejected):
