@@ -221,3 +221,31 @@ with matching sample totals. The diagnostic legacy point stays separate.
 These are endpoint checks. They cannot prove the quality of individual
 frames, rule out temporary drift or establish equivalence to another
 encoder's quality scale. The automatic intent estimate is still unmeasured.
+
+### Stop an impossible scalar trial early
+
+The host checks the copied packet lengths independently of the helper.
+For a capped scalar point it verifies the one-second
+[DataRateLimits](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_dataratelimits)
+budget against every rolling second, including bursts split across replies
+and the delayed tail. Each packet counts at its decode timestamp. With
+zero reorder and uniform spacing, a half-open second contains at most
+`ceil(rate[0] / rate[1])` packet starts. A packet exactly one second old
+expires before the next enters the sum. Capped scalar points requiring
+more than 65,536 retained sample lengths are unsupported.
+
+For a guarded point, reject as soon as the total exceeds 105% of the
+reference. With a peak, group the remaining packets by the same window
+length and allow even the last partial group the full one-second budget.
+If this optimistic total falls below 95%, no suffix can recover. This
+also catches impossible tables before launch. At 30000/1001 fps, 31
+pictures with a 1000-byte peak and a 2000-byte reference can still fit
+after a 900-byte opening picture. An 899-byte opener leaves at most
+1899 bytes, so the rest of this trial can be discarded. This arithmetic
+example omits real codec overhead.
+
+Budget misses end the trial without counting a helper crash. After input,
+the export fails and the staged movie is discarded. On success, all the
+usual drain, byte, timestamp and readback checks still apply. Early exit
+can save work on rejected candidates only. Measure the full sweep and
+report any in-flight rendering or encoding separately.
