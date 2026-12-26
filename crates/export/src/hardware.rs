@@ -17,7 +17,7 @@ mod planar;
 pub(crate) use obu::next as next_obu;
 
 pub use hevc_order::HevcOrder;
-pub use planar::SharedI420;
+pub use planar::{SharedI420, WeakI420};
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -575,7 +575,7 @@ impl InputTraffic {
         }
         let shared = self.shared_i420.load(Ordering::Relaxed);
         if shared != 0 {
-            summary.push_str(&format!(", {shared} shared I420 inputs ({} staging bytes avoided, pipe transfer remains)", u128::from(shared) * bytes));
+            summary.push_str(&format!(", {shared} shared I420 inputs ({} shared bytes, pipe traffic depends on replay)", u128::from(shared) * bytes));
         }
         if mapped != 0 {
             summary.push_str(&format!(", {mapped} from GPU mappings ({} bytes borrowed, helper transfer remains)", u128::from(mapped) * bytes));

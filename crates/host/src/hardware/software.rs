@@ -261,7 +261,7 @@ impl Software {
             format!(", trial signalled 8/{d}, coded {coded_width}×{}, output {}×{}", r.height, r.width, r.height)
         });
         let rate = match request.provider.fixed_qp() {
-            Some(qp) => format!("fixed luma QP {qp}, exact adjacent holds eligible"),
+            Some(qp) => format!("fixed luma QP {qp}, up to two exact picture states eligible"),
             None => format!("{} kbps requested", request.target_kbps),
         };
         let description = format!(
@@ -707,7 +707,11 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
-    fn packets(&mut self, from: Vec<Packet>) -> Result<Vec<HardwarePacket>, ExportError> {
+    fn packets(&mut self, batch: holds::Batch) -> Result<Vec<HardwarePacket>, ExportError> {
+        let from = match batch {
+            holds::Batch::Encoded(packets) => packets,
+            holds::Batch::Converted(packets) => return Ok(packets),
+        };
         let mut out = Vec::with_capacity(from.len());
         for packet in from {
             let (data, key) =
@@ -763,20 +767,17 @@ impl HardwareJob for Job<'_> {
         self.groups.as_ref().map_or(0, |g| g.order.reorder())
     }
     fn accepts_shared_i420(&self) -> bool {
-        self.samples.provider.is_hevc() && matches!(self.stream, holds::Session::Pipe { .. })
+        self.samples.provider.is_hevc()
     }
     fn submit_shared_i420(&mut self, picture: SharedI420) -> Result<(), ExportError> {
         self.usable()?;
-        let holds::Session::Pipe { stream, .. } = &mut self.stream else {
-            return Err(ExportError::Encode("cannot stage a shared picture in a held IDR session".into()));
-        };
-        stream.queue(Limits { stop: self.stop, by: None }, |_| Upload::Shared(picture, 0))?;
+        self.stream.submit(holds::Input::Shared(&picture), Limits { stop: self.stop, by: None }, &mut self.samples)?;
         Ok(())
     }
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
         self.usable()?;
         let limits = Limits { stop: self.stop, by: None };
-        Ok(self.stream.submit([y, u, v], limits)?)
+        Ok(self.stream.submit(holds::Input::Planes([y, u, v]), limits, &mut self.samples)?)
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.usable()?;

@@ -317,18 +317,31 @@ The host checks the trial IDRs and the exporter checks every output slice
 for the requested luma QP. Parameter sets allowing local QP changes are
 ineligible. Matching QP alone makes no promise about decoded quality.
 
-The host keeps one complete input and its independent IDR. Only exact
-equality of all Y, U and V samples can avoid an encode. Each hit still
-gets its own sample and time. Each change initially costs a fresh process
-and a new executable pin check. Two single-frame starts are available at
-first. Every 16 exact hits earns one more start, up to two in reserve.
-A miss with none left streams that picture and all remaining frames in
-one process using the same recipe. Even alternating pairs cannot keep
-restarting the encoder. Compare them and long titles separately. Include
-source rendering, plane comparison, output checks and copying in timing.
-After a successful drain the receipt reports reused IDRs, including zero
-for a dense job. Submissions still count all pictures given to the host.
-The all-intra bitrate recipe never reuses a packet.
+The host keeps one complete input and can retain a second state for
+blinking titles, alternating cards and two-pose loops. The extra state
+must fit 16 MiB including the input planes and MP4 sample capacities.
+When process or stage accounting is enabled, a failed reservation leaves
+one slot. The exporter never waits for a second slot. This cache belongs
+to one request and one fixed QP.
+
+Both live allocation identities are checked before any full comparison.
+Different owners require equality of every Y, U and V sample. Each new
+IDR must carry the trial parameter sets before conversion to MP4. A hit
+copies that converted sample with fresh timestamps, preserving every
+seek point, clock check and slice QP check. There are two single-picture
+starts initially. Every 16 exact hits earns one more start, up to two in
+reserve. A miss with none left streams that picture and all remaining
+frames in one process. The all-intra bitrate recipe never reuses a packet.
+
+For a 300-picture A/B alternation that fits, expect 298 reused IDRs after
+drain and two live encodes. Include two trial pictures in the work count.
+For A/B/C with three distinct pictures, expect a fresh continuous suffix
+starting on C and zero reuse. Compare independent decodes at every frame
+against fresh same-QP inputs. Change the final chroma byte, alternate
+separately allocated copies and deny the extra slot. Include starts,
+rendering, plane comparisons, packet copies, output validation, audio and
+mux in cold timings. Neither the work count nor the hit count establishes
+a wall-time gain. All two-state results are unmeasured.
 
 For `software-bd kvazaar-holds HEAD MANIFEST_SHA256` the two route IDs are
 `craft-hevc-holds` and `kvazaar-holds`. Use the same quality settings

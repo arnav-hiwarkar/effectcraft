@@ -9,6 +9,16 @@ use super::{Arc, Frame420, Pixels, Weak};
 #[derive(Clone)]
 pub struct SharedI420(Arc<Pixels>);
 
+/// A non-owning identity for exact comparisons across a bounded group.
+/// Holding this token alone cannot keep the plane allocations alive.
+pub struct WeakI420(Identity);
+
+impl WeakI420 {
+    pub fn matches(&self, current: &SharedI420) -> bool {
+        Identity::new(&current.0).is_some_and(|input| self.0.same(&input))
+    }
+}
+
 impl SharedI420 {
     pub(super) fn new(pixels: &Arc<Pixels>, width: u32, height: u32) -> Option<Self> {
         let planes = Self::packed(pixels)?;
@@ -32,6 +42,17 @@ impl SharedI420 {
         };
         let Frame420::Bits8(planes) = frame else { return None };
         Some(planes)
+    }
+
+    pub fn downgrade(&self) -> Option<WeakI420> {
+        Identity::new(&self.0).map(WeakI420)
+    }
+
+    /// A positive result proves identical immutable Y, U and V storage.
+    /// Different owners can still have equal samples.
+    pub fn same_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || matches!((&*self.0, &*other.0), (Pixels::Held420(a), Pixels::Held420(b)) if Arc::ptr_eq(a, b))
     }
 
     /// Y, U and V in display row order, with no row padding.
@@ -158,13 +179,21 @@ mod tests {
         for (actual, expected) in lease.planes().unwrap().into_iter().zip([&planes.y, &planes.u, &planes.v]) {
             assert!(std::ptr::eq(actual, expected.as_slice()));
         }
+        let identity = lease.downgrade().unwrap();
+        let other = Arc::new(Pixels::Held420(Arc::clone(&frame)));
+        assert!(identity.matches(&SharedI420::new(&other, 64, 64).unwrap()));
+        assert!(lease.same_storage(&SharedI420::new(&other, 64, 64).unwrap()));
+        drop(other);
         drop(held);
         let Frame420::Bits8(now) = Arc::make_mut(&mut frame) else { unreachable!() };
         now.v[1023] += 1;
         assert_ne!(lease.planes().unwrap()[2][1023], now.v[1023]);
+        let edited = Arc::new(Pixels::Held420(Arc::clone(&frame)));
+        assert!(!lease.same_storage(&SharedI420::new(&edited, 64, 64).unwrap()));
         assert!(original.upgrade().is_some());
         drop(lease);
         assert!(original.upgrade().is_none());
+        assert!(!identity.matches(&SharedI420::new(&edited, 64, 64).unwrap()));
     }
 
     #[test]
@@ -179,6 +208,98 @@ mod tests {
         assert!(lease(Frame420::Bits8(planes)).is_none());
         assert!(lease(Frame420::Bits10(Planes { y: vec![128; 4096], u: vec![360; 1024], v: vec![600; 1024] })).is_none());
         assert!(SharedI420::new(&Arc::new(Pixels::Rgba(vec![0; 16384])), 64, 64).is_none());
+    }
+
+    #[test]
+    fn mixed_shared_and_staged_inputs_follow_one_checked_hevc_clock() {
+        use super::super::{BitDepth, Codes, Hardware, HardwareCodec, HardwareJob, HardwarePacket, HardwareRequest, Result, VideoEncoder};
+        use craft_video::hevc;
+
+        struct Writer {
+            encoder: hevc::Encoder,
+            config: Vec<u8>,
+            original: Weak<Pixels>,
+            queued: Vec<HardwarePacket>,
+            next: i64,
+        }
+        impl HardwareJob for Writer {
+            fn description(&self) -> String {
+                "test".into()
+            }
+            fn on_hardware(&self) -> bool {
+                false
+            }
+            fn codec_config(&self) -> &[u8] {
+                &self.config
+            }
+            fn reorder(&self) -> u32 {
+                0
+            }
+            fn accepts_shared_i420(&self) -> bool {
+                true
+            }
+            fn submit_shared_i420(&mut self, picture: SharedI420) -> Result<()> {
+                assert!(self.original.ptr_eq(&Arc::downgrade(&picture.0)));
+                let [y, u, v] = picture.planes().unwrap();
+                self.submit(y, u, v)
+            }
+            fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<()> {
+                assert_eq!(v[1023], if self.next == 1 { 171 } else { 150 });
+                let words = |p: &[u8]| p.iter().copied().map(u16::from).collect::<Vec<_>>();
+                let frame = hevc::Frame { y: &words(y), u: &words(u), v: &words(v), y_stride: 64, uv_stride: 32 };
+                let packet = self.encoder.encode(&frame).unwrap();
+                let at = self.next * 1001;
+                self.queued.push(HardwarePacket { data: packet.data, key: packet.keyframe, pts: at, dts: at });
+                self.next += 1;
+                Ok(())
+            }
+            fn take_packets(&mut self) -> Result<Vec<HardwarePacket>> {
+                Ok(self.queued.drain(..self.queued.len().saturating_sub(1)).collect())
+            }
+            fn finish(&mut self) -> Result<Vec<HardwarePacket>> {
+                Ok(std::mem::take(&mut self.queued))
+            }
+            fn reject(&mut self, why: &str) {
+                panic!("{why}")
+            }
+        }
+
+        let r = HardwareRequest {
+            codec: HardwareCodec::Hevc,
+            bit_depth: 8,
+            quality: None,
+            frames: 3,
+            width: 64,
+            height: 64,
+            rate: [30000, 1001],
+            bitrate_kbps: 1000,
+            keyint: 2,
+            primaries: 1,
+            transfer: 1,
+            matrix: 1,
+        };
+        let mut cfg = hevc::EncoderConfig::new(64, 64, 30000, 1001);
+        cfg.keyint = 2;
+        cfg.profile = hevc::Profile::Main;
+        (cfg.colour_primaries, cfg.transfer_characteristics, cfg.matrix_coeffs) = (1, 1, 1);
+        let encoder = hevc::Encoder::new(cfg).unwrap();
+        let mut p = Planes { y: vec![32; 4096], u: vec![90; 1024], v: vec![150; 1024] };
+        let shared = Arc::new(Pixels::Yuv420(Yuv420::default(), Frame420::Bits8(p.clone())));
+        p.v[1023] = 171;
+        p.v.reserve(1);
+        let staged = Arc::new(Pixels::Yuv420(Yuv420::default(), Frame420::Bits8(p)));
+        let job = Writer { config: encoder.hvcc(), encoder, original: Arc::downgrade(&shared), queued: Vec::new(), next: 0 };
+        let mut hw = Hardware::new(Box::new(job), &r, Codes { primaries: 1, transfer: 1, matrix: 1 }, BitDepth::Bpc8).unwrap();
+        assert!(hw.encode_shared(&shared, 1, None).is_err());
+        let mut packets = Vec::new();
+        for (i, picture) in [&shared, &staged, &shared].into_iter().enumerate() {
+            packets.extend(hw.encode_shared(picture, i as u64, None).unwrap());
+        }
+        packets.extend(hw.flush().unwrap());
+        assert_eq!(packets.len() as u64, r.frames);
+        assert_eq!(hw.traffic.shared_i420.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(hw.traffic.planar.load(std::sync::atomic::Ordering::Relaxed), r.frames);
+        assert!(packets.iter().all(|packet| packet.cto == 0));
     }
 
     #[test]
