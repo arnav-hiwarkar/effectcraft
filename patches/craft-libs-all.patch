@@ -5500,6 +5500,182 @@ index 0000000000..156f3d8988
 +        }
 +    }
 +}
+diff --git a/crates/video/src/prores/encode.rs b/crates/video/src/prores/encode.rs
+index f21d37ed50..3ff78a2b23 100644
+--- a/crates/video/src/prores/encode.rs
++++ b/crates/video/src/prores/encode.rs
+@@ -386,27 +386,81 @@ impl Probes<'_> {
+     }
+ }
+
+-/// The smallest quantiser in `Q_MIN..=Q_MAX` whose frame fits `budget` (`Q_MAX` when none does).
+-/// Check candidates in order because entropy-coded slice sizes are not monotonic in the quantiser.
+-fn smallest_fitting(total: &mut impl FnMut(u8) -> u64, budget: u64) -> u8 {
+-    for q in Q_MIN..=Q_MAX {
++/// Find a tested fit, or the coarsest setting if the target is impossible.
++/// Entropy sizes can wobble. Try the fine end in order, then bracket and
++/// bisect: a narrow earlier dip can be missed, but a guessed size is never
++/// accepted. Even a noisy Proxy frame needs at most 17 rounds, not 224.
++fn probe_quantiser(total: &mut impl FnMut(u8) -> u64, budget: u64) -> u8 {
++    for q in Q_MIN..=4 {
+         if total(q) <= budget {
+             return q;
+         }
+     }
+-    Q_MAX
++    let mut lo = 4u8;
++    loop {
++        let hi = lo.saturating_mul(2).min(Q_MAX);
++        if total(hi) <= budget || hi == Q_MAX {
++            return refine(total, budget, lo, hi);
++        }
++        lo = hi;
++    }
+ }
+
+-/// Frame-level rate control: the smallest uniform quantiser whose frame fits the budget, then
+-/// one step finer on as many slices as the remaining budget allows. Uniform quantisation
+-/// approximately minimises frame MSE for a given size. Returns the slices' quantisers.
++/// The low endpoint missed and the high endpoint fits or is the fallback.
++fn refine(total: &mut impl FnMut(u8) -> u64, budget: u64, mut lo: u8, mut hi: u8) -> u8 {
++    while hi - lo > 1 {
++        let q = lo + (hi - lo) / 2;
++        if total(q) <= budget {
++            hi = q;
++        } else {
++            lo = q;
++        }
++    }
++    hi
++}
++
++const SAMPLE: usize = 32;
++
++fn sample_indices(n: usize) -> impl Iterator<Item = usize> {
++    (0..SAMPLE).map(move |i| (i * n + ((i * 13 + 7) % SAMPLE) * n / SAMPLE) / SAMPLE)
++}
++
++/// Start with a small spread of slices. Check the prediction and its
++/// neighbour on the whole frame; even a badly biased sample only changes
++/// where we start looking. Avoid a stride aligned with the row width.
++fn frame_quantiser(probes: &mut Probes<'_>, budget: u64) -> u8 {
++    let n = probes.slices.len();
++    if n < SAMPLE * 4 {
++        return probe_quantiser(&mut |q| probes.total(q), budget);
++    }
++    let sample: Vec<_> = sample_indices(n).map(|i| &probes.slices[i]).collect();
++    let threads = probes.threads;
++    let mut estimate = |q| par_map(threads, &sample, |sd| slice_bits(sd, q)).iter().sum::<u64>() * n as u64 / SAMPLE as u64;
++    let guess = probe_quantiser(&mut estimate, budget);
++    let mut total = |q| probes.total(q);
++    if total(guess) <= budget {
++        if guess == Q_MIN || total(guess - 1) > budget {
++            return guess;
++        }
++        refine(&mut total, budget, 0, guess - 1)
++    } else if guess == Q_MAX {
++        Q_MAX
++    } else if total(guess + 1) <= budget {
++        guess + 1
++    } else {
++        refine(&mut total, budget, guess + 1, Q_MAX)
++    }
++}
++
++/// Frame-level rate control: a measured uniform quantiser, then one step
++/// finer on as many slices as the remaining budget allows.
+ fn choose_quantisers(slices: &[SliceData], src: &Source, total_mbs: usize, threads: bool) -> Vec<u8> {
+     let n = slices.len();
+     let hsize = slices.first().map_or(6, SliceData::header_size);
+     let fixed = 8 * (8 + 20 + 8 + n * (2 + hsize)) as u64;
+     let budget = (src.bits_per_mb as u64 * total_mbs as u64).saturating_sub(fixed);
+     let mut probes = Probes { slices, threads, tried: Vec::new() };
+-    let qg = smallest_fitting(&mut |q| probes.total(q), budget);
++    let qg = frame_quantiser(&mut probes, budget);
+     let mut qs = vec![qg; n];
+     let mut cur = probes.take(qg);
+     let total = cur.iter().sum::<u64>();
+@@ -423,12 +477,17 @@ fn choose_quantisers(slices: &[SliceData], src: &Source, total_mbs: usize, threa
+             }
+         }
+     }
+-    // Keep every slice within its 16-bit size fields.
+-    for ((sd, q), c) in slices.iter().zip(qs.iter_mut()).zip(cur.iter_mut()) {
+-        while *c > sd.limit_bits() && *q < Q_MAX {
+-            *q += 1;
+-            *c = slice_bits(sd, *q);
+-        }
++    // Oversize slices are independent. Bound their search too, retaining
++    // the same 16-bit payload limit after subtracting the alpha stream.
++    if slices.iter().zip(&cur).any(|(sd, &bits)| bits > sd.limit_bits()) {
++        let items: Vec<_> = slices.iter().zip(qs).zip(cur).collect();
++        return par_map(
++            threads,
++            &items,
++            |&((sd, q), bits)| {
++                if bits <= sd.limit_bits() { q } else { refine(&mut |q| slice_bits(sd, q), sd.limit_bits(), q, Q_MAX) }
++            },
++        );
+     }
+     qs
+ }
+@@ -534,7 +593,7 @@ mod rate_tests {
+
+     #[test]
+     fn search_does_not_assume_quantiser_sizes_are_monotonic() {
+-        let got = smallest_fitting(
++        let got = probe_quantiser(
+             &mut |q| match q {
+                 1 => 70,
+                 2 => 40,
+@@ -547,6 +606,47 @@ mod rate_tests {
+         assert_eq!(got, 2);
+     }
+
++    #[test]
++    fn noisy_frames_do_not_probe_every_quantiser() {
++        for first_fit in Q_MIN..=Q_MAX + 1 {
++            let mut tried = Vec::new();
++            let found = probe_quantiser(
++                &mut |q| {
++                    tried.push(q);
++                    u64::from(q < first_fit)
++                },
++                0,
++            );
++            assert_eq!(found, first_fit.min(Q_MAX));
++            assert!(tried.len() <= 17);
++        }
++    }
++
++    #[test]
++    fn a_misleading_slice_sample_cannot_exceed_the_frame_budget() {
++        let w = 16 * 128;
++        let f = Frame::new(w, 16, ChromaFormat::Yuv422, 10, false).unwrap();
++        let src = Source { frame: &f, w: w as usize, h: 16, cw: w as usize / 2, chroma444: false, scale: 4.0, alpha: false, bits_per_mb: 640 };
++        let slices: Vec<_> = (0..128)
++            .map(|i| {
++                let mut sd = prepare_slice(&src, i, 0, 1);
++                if !sample_indices(128).any(|sample| sample == i) {
++                    for block in &mut sd.comps[0] {
++                        block[1..].fill(80.0);
++                    }
++                }
++                sd
++            })
++            .collect();
++        let qs = choose_quantisers(&slices, &src, 128, true);
++        assert_eq!(qs, choose_quantisers(&slices, &src, 128, false));
++        let bytes = |qs: &[u8]| 36 + 2 * slices.len() + slices.iter().zip(qs).map(|(sd, &q)| write_slice(sd, q).len()).sum::<usize>();
++        let target = src.bits_per_mb as usize * 128 / 8;
++        assert!(bytes(&[Q_MIN; 128]) > target);
++        assert!(bytes(&qs) <= target);
++        assert!(qs.iter().any(|&q| q < Q_MAX));
++    }
++
+     /// Two frames, the second encoded after very different content: the encoder's memory of the
+     /// previous quantiser changes the work, not the stream.
+     #[test]
 diff --git a/crates/video/src/vp9/encode/lf.rs b/crates/video/src/vp9/encode/lf.rs
 index 6b2b4206c5..75b307329a 100644
 --- a/crates/video/src/vp9/encode/lf.rs
