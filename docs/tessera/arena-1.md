@@ -28,7 +28,7 @@ Use the existing native opt-in `EFFECTCRAFT_ENCODER_PRIORS=1`. Generate
 advice only at fresh submissions with the absolute display index, including
 held inputs and GOP lanes after cache gaps. Leave replay, packet counts,
 timestamps, progress, cancellation, deadlines, drain and publication alone.
-No new cache identity is justified unless all bytes stay identical.
+Keep the existing cache identity only while all bytes stay identical.
 
 * For VP9, require complete byte equality of final RGBA row pairs within
   one even-height picture before repeating their mean-colour conversion.
@@ -63,3 +63,23 @@ No new cache identity is justified unless all bytes stay identical.
   memory, actual bytes and Y/U/V BD-rate. Count refusals at their real cost.
   Kill below 1.3× broad geometric mean encode speed or above +2% BD-rate
   on any scene. Measure whole exports separately. Hold until proven.
+
+## Reading the implementation
+
+Enable debug logging for `effectcraft_export` to see per-input receipts.
+Trace logging includes the generated solid advice. A cached packet or a
+frame without advice generates no receipt. Parallel messages can arrive out
+of order. The Arena A counterexample is a one-pixel rightward step at a GOP
+start. The resulting (−4, 0) quarter-pixel suggestion points to a display
+sample that this worker might never have encoded.
+
+* WebM AV1 passes the advice to the default movie trait implementation.
+  AV1 and VP9 decline search advice. VP9 reports verified row count and
+  converted row count on a conversion hit. Only packed RGBA with at least
+  two identical complete pairs can hit. Prepared planes bypass this work.
+* `HardwareJob::submit_with_priors` is an in-process hook for analytic
+  advice. The opened job supplies dimensions. Zero motion means predicted
+  stillness, missing motion means unknown, and a cut can lack a visible
+  region. A false return consumes the picture and declines the advice.
+  A true return is a provider claim only. Existing jobs call ordinary
+  submit once and return false. No bundled hardware consumer uses advice.
