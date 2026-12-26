@@ -45,6 +45,45 @@ one-picture mapped-plane channel. Deferred readbacks, denied overlap and
 a single worker retain serial scheduling. The helper's asynchronous depth,
 exchange slots and [rate checks](proc-vt-intent.md) remain independent.
 
+## Exchange capacity at high resolution
+
+The bounded host normally requests two transport slots. If two aligned
+slots plus the estimated drain exceed the exchange budget, the host asks
+VT for one slot. It uses the child process's queue setting for planning
+only. After open, the host reserves a separate region for the reported
+delay plus one full output slot. A larger actual delay can still cause a
+refusal before dispatch. No output slot overlaps a picture or another slot.
+
+The helper copies each fresh input into its own pixel buffer before
+acknowledging the frame. The single exchange slot can then receive the
+next picture while the encoder still owes packets. This costs an
+acknowledgement before each new upload. The VT queue depth and its memory
+limits stay unchanged.
+
+For a calibrated scalar with an enforced one-second peak, every individual
+packet must fit within that peak. The host caps the usual per-slot output
+allowance at that many bytes. At least one legal packet can fit on each
+reply. Further delayed packets have the same full drain allowance per
+picture. Average requests, offline QP jobs and uncapped points retain the
+ordinary output size. Readback and rolling byte checks still apply.
+
+For 7680×4320 P010LE an input takes 99,532,800 bytes. The ordinary output
+allowance is 24,883,200 bytes. At delay four the following file sizes
+include the five-output drain and slot alignment.
+
+| Layout | Exchange bytes | Fits 256 MiB |
+| --- | ---: | --- |
+| Two ordinary slots | 373,248,000 | No |
+| One ordinary slot | 248,832,000 | Yes |
+| Two slots with a 20 Mbit/s scalar peak | 216,565,664 | Yes |
+
+These are calculated sizes. The peak is an illustration, not a recommended
+quality setting. Auto depth independently requires two active pictures
+within 128 MiB and will still refuse this geometry. Hardware support,
+encoder memory, software fallback and complete export times need separate
+measurement. Compare the debug exchange log with the selected provider,
+actual delay, host waits and final packet and quality receipts.
+
 ## Equal pictures
 
 When the VT helper advertises both the requested surface format and
