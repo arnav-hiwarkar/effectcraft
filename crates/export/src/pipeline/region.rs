@@ -49,6 +49,7 @@ fn strict_styled_movie_consumes_the_finished_float_image_without_a_byte_canvas()
 
     let (mut project, id) = artwork();
     project.settings.bit_depth = BitDepth::Bpc8;
+    project.settings.gpu_acceleration = true;
     let mut next = project.next_id;
     let comp = project.comp_mut(id).unwrap();
     comp.width = 130;
@@ -57,10 +58,10 @@ fn strict_styled_movie_consumes_the_finished_float_image_without_a_byte_canvas()
     project.next_id = next;
     let settings = RenderSettings::default();
     let output = OutputModule::for_format(OutputFormat::Hevc);
+    let choice = Mutex::new(Some(Backend::Cpu));
     let mut job = job(&project, id, &settings, &output);
     job.options.strict_footage = true;
     job.accel = Some(&super::tests::NoAccel);
-    let choice = Mutex::new(Some(Backend::Cpu));
     job.options.renderer = Some(&choice);
     let mut cx = Cx::new(&job);
     cx.cpu_sink = false;
