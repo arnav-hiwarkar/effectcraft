@@ -538,6 +538,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn zero_spare_mux_bytes_keep_the_leader_copies_before_a_failed_new_rate() {
+        static POOL: credits::Pool = credits::Pool::new(1);
+        let held = POOL.acquire(&[(Stage::Mux, 1)], 1).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let rate = FrameRate::FPS_30;
+        let mut project = Project::default();
+        let comp = Comp::new(33, 25, rate, rate.tick_of(9));
+        let id = project.add_item("Copies", Default::default(), None, ItemKind::Comp(comp.into()));
+        let output = OutputModule {
+            webm_codec: WebmVideoCodec::Av1,
+            audio: AudioOutput::Off,
+            keyframe_interval: 3,
+            bitrate_kbps: 500,
+            ..OutputModule::for_format(OutputFormat::WebM)
+        };
+        let other = OutputModule { bitrate_kbps: 100, ..output.clone() };
+        let master = dir.path().join("master.webm");
+        let paths: Vec<_> = (0..13).map(|i| dir.path().join(format!("copy-{i}.webm"))).collect();
+        let targets: Vec<_> = paths.iter().enumerate().map(|(i, p)| (if i == 11 { &other } else { &output }, p.to_str().unwrap())).collect();
+        let job = Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &output,
+            path: master.to_str().unwrap(),
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: None,
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let workers = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        workers.install(|| {
+            let (_, stages) = block_on(run(&job, &targets, &mut |_| true, Some(&POOL), false)).unwrap();
+            assert!(POOL.receipt().denied > 0);
+            assert_eq!(stages.len(), 11);
+            let reference = fs::read(&master).unwrap();
+            for (stage, path) in stages.into_iter().zip(&paths) {
+                stage.publish(None).unwrap();
+                assert!(fs::read(path).unwrap() == reference);
+            }
+        });
+        drop(held);
+        assert_eq!(POOL.receipt().live, 0);
+        assert!(!paths[11].exists() && !paths[12].exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 12);
+    }
+
+    #[test]
     fn single_worker_mux_refusal_after_a_complete_group_abandons_private_files() {
         // The worker owns the permit until export returns. Waiting for space
         // instead of declining would deadlock. Bound that failure in CI.
