@@ -873,7 +873,12 @@ impl<'a> Renderer<'a> {
         let shifted = |pl: &Placement| Placement { matrices: pl.matrices.iter().map(|m| shift * *m).collect(), sampling: pl.sampling, seed: pl.seed };
         let clip = self.clip.map(|c| {
             let c = c.intersect(rect);
-            color::PxRect { x0: c.x0.saturating_sub(rect.x0), y0: c.y0.saturating_sub(rect.y0), x1: c.x1.saturating_sub(rect.x0), y1: c.y1.saturating_sub(rect.y0) }
+            color::PxRect {
+                x0: c.x0.saturating_sub(rect.x0),
+                y0: c.y0.saturating_sub(rect.y0),
+                x1: c.x1.saturating_sub(rect.x0),
+                y1: c.y1.saturating_sub(rect.y0),
+            }
         });
         let mut iso = Image::new(rw, rh);
         self.place_at_clip(buf, &mut iso, &shifted(pl), PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None }, clip);

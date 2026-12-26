@@ -14,7 +14,7 @@
 //! with a penumbra that grows with the distance between caster and receiver.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use effectcraft_color::{BlendMode, blend_pixel};
 use effectcraft_effects::Buf;
@@ -70,6 +70,9 @@ pub(crate) struct Item<'a> {
     bbox: [i64; 4],
     /// Depth of field left to an accelerator (`buf` is then unblurred and unpadded).
     dof: Option<PlaneDof>,
+    /// Box-halved copies of `buf` for shadow penumbras, built on first use: a wide diffusion
+    /// otherwise samples the caster up to 15 x 15 times per receiver pixel.
+    mips: OnceLock<Vec<Image>>,
 }
 
 /// Depth of field of a plane for an accelerator to apply ([`Plane3d::dof`]): pad the buffer by
@@ -85,7 +88,54 @@ pub struct PlaneDof {
     pub levels: Vec<f32>,
 }
 
+/// Box-halving with transparent edges (outside the image is nothing, not the edge repeated).
+fn half_transparent(src: &Image) -> Image {
+    let (w, h) = (src.width.div_ceil(2).max(1), src.height.div_ceil(2).max(1));
+    let mut out = Image::new(w, h);
+    out.rows_mut().for_each(|(y, row)| {
+        for (x, px) in row.iter_mut().enumerate() {
+            let mut acc = [0.0f32; 4];
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let p = src.get(2 * x as i64 + dx, 2 * y as i64 + dy);
+                    for c in 0..4 {
+                        acc[c] += p[c];
+                    }
+                }
+            }
+            *px = acc.map(|v| v * 0.25);
+        }
+    });
+    out
+}
+
 impl Item<'_> {
+    /// The caster's average colour over a square of side about `side` buffer pixels at layer
+    /// `(u, v)`, from a box-halved copy: what the penumbra's grid of samples averages, in one
+    /// sample. `None` for a buffer too large to halve (the grid then runs as before).
+    fn texel_box(&self, u: f64, v: f64, side: f64) -> Option<Px> {
+        if self.buf.img.data.len() > 8_000_000 {
+            return None;
+        }
+        let mips = self.mips.get_or_init(|| {
+            let mut levels = Vec::new();
+            let mut cur = &self.buf.img;
+            while levels.len() < 6 && cur.width > 1 && cur.height > 1 {
+                levels.push(half_transparent(cur));
+                cur = levels.last().unwrap();
+            }
+            levels
+        });
+        if mips.is_empty() {
+            return None;
+        }
+        let level = (side.log2().floor() as usize).clamp(1, mips.len());
+        let b = (1usize << level) as f64;
+        let x = (u * self.buf.scale + self.buf.offset[0]) / b;
+        let y = (v * self.buf.scale + self.buf.offset[1]) / b;
+        Some(mips[level - 1].sample_bilinear(x, y))
+    }
+
     #[inline]
     fn texel(&self, u: f64, v: f64) -> Px {
         let x = u * self.buf.scale + self.buf.offset[0];
@@ -352,6 +402,7 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
         bounds,
         bbox,
         dof: plane_dof,
+        mips: OnceLock::new(),
     })
 }
 
@@ -866,6 +917,10 @@ fn occlusion(c: &Item, p: Vec3, l: &LightState) -> [f32; 3] {
     let mut px = [0.0f32; 4];
     if r * c.buf.scale < 0.5 {
         px = c.texel(hit.x, hit.y);
+    } else if r * c.buf.scale >= 3.0
+        && let Some(avg) = c.texel_box(hit.x, hit.y, 2.0 * r * c.buf.scale)
+    {
+        px = avg;
     } else {
         // Box filter over the penumbra square: n × n cell centres, dense enough that a wide
         // diffusion blurs the caster instead of stamping copies of it (#2444).
