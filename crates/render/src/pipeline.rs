@@ -6,6 +6,7 @@ std::thread_local! {
 
 use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
 use super::canvas::Canvas;
+use super::disk_cache::Frame8;
 use super::footage::{FootageSource, RenderRead, continuously_rasterised};
 use super::frames::{blend_frames, cineon_frame, content_bounds, field_frame, frame_blend_mode, frame_position, frame_size, interpret_pixels, roi_inside};
 use super::fx_host::{FxHost, essential_overrides, has_essential_overrides, instance_controls};
@@ -1661,7 +1662,7 @@ impl<'a> Renderer<'a> {
                     }
                 }
                 // 8 bpc plain footage: made from the footage's 8-bit levels, no float frame.
-                if quantized && let Some(buf) = self.footage_buf8(ctx, layer, item, self.proxy_for(item).unwrap_or(f), f, ctx.source_time(layer)) {
+                if quantized && let Some(buf) = self.footage_buf8(ctx, layer, item, f) {
                     return Some(buf);
                 }
                 let Some((img, pf)) = self.required(|| self.footage_picture_of(ctx, layer, item, f)) else {
@@ -1820,8 +1821,16 @@ impl<'a> Renderer<'a> {
     // ponytail: the media pool keeps the 8-bit and the float frame as separate entries, so a
     // movie shown by both a plain and a masked layer in one 8 bpc comp is decoded twice per
     // frame; derive one from the other in the pool if a comp like that turns out common.
-    #[allow(clippy::too_many_arguments)]
-    fn footage_buf8(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId, pf: &Footage, f: &Footage, t: Tick) -> Option<Buf> {
+    fn footage_buf8(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId, f: &Footage) -> Option<Buf> {
+        let (fr, scale) = self.footage_levels(ctx, layer, item, f)?;
+        use rayon::prelude::*;
+        let data = fr.rgba.as_chunks::<4>().0.par_iter().map(|&p| effectcraft_raster::expand_u8(p)).collect();
+        Some(Buf { img: Image { width: fr.width, height: fr.height, data }, offset: [0.0; 2], scale })
+    }
+
+    fn footage_levels(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId, f: &Footage) -> Option<(Arc<Frame8>, f64)> {
+        let pf = self.proxy_for(item).unwrap_or(f);
+        let t = ctx.source_time(layer);
         let plain = self.pipe.levels == Some(255.0)
             && Self::prequantized_footage(layer)
             && self.pipe.media_in(pf).is_none()
@@ -1847,9 +1856,35 @@ impl<'a> Renderer<'a> {
         if px.len() != n {
             return None;
         }
-        use rayon::prelude::*;
-        let data = px.par_iter().map(|&p| effectcraft_raster::expand_u8(p)).collect();
-        Some(Buf { img: Image { width: fr.width, height: fr.height, data }, offset: [0.0; 2], scale })
+        Some((fr, scale))
+    }
+
+    /// A movie's native premultiplied levels before CPU expansion, and the
+    /// scale of its layer buffer. Leave cached, interpreted and partial inputs
+    /// to the normal layer path. The read still belongs to this frame's log.
+    pub fn movie_levels(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(Arc<Frame8>, f64)> {
+        let LayerSource::Footage { item } = &layer.source else { return None };
+        if self.pipe.levels != Some(255.0)
+            || self.opts.roi.is_some()
+            || ctx.effects_in_comp(layer)
+            || !Self::prequantized_footage(layer)
+            || layer.props.get("timeRemap").is_some_and(|p| p.has_expression())
+        {
+            return None;
+        }
+        let item = ctx.media_item(layer, *item);
+        let ItemKind::Footage(f) = &self.project.item(item)?.kind else { return None };
+        if !f.has_video || f.kind != FootageKind::Video || self.proxy_for(item).is_some() || self.layer_is_static(ctx, layer) {
+            return None;
+        }
+        if let Some(cache) = self.cache {
+            let (scale, draft, blur) = (self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer));
+            let content = self.content_key(ctx, layer, cache::layer_key(ctx, layer, scale, draft, blur));
+            if content.is_some_and(|key| cache.holds(key)) || self.whole_layer_input_key(ctx, layer, 0).is_some_and(|key| cache.holds(key)) {
+                return None;
+            }
+        }
+        self.footage_levels(ctx, layer, item, f)
     }
 
     /// The layer's source is footage that [`Renderer::source`] hands over already quantised

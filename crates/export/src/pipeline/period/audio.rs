@@ -606,3 +606,80 @@ fn cold_solid_replay_with_app_caches_resumes_disk_capture_after_the_seam() {
     assert!(second.reused_frames > 2 * u64::from(GROUP));
     assert!(!second.encoder.contains("in-movie replay"), "{}", second.encoder);
 }
+
+#[test]
+fn eleven_pose_loop_replays_after_a_full_phase_rotation_and_seeks_into_the_tail() {
+    use effectcraft_project::{Keyframe, Value};
+
+    // A doubled intro earns one ordinary hit. Then every group starts at
+    // a new phase until eleven 30-picture groups have elapsed.
+    const K: u32 = 30;
+    const PASS: u64 = 11 * K as u64;
+    const INTRO: u64 = 2 * K as u64;
+    const PHASE_HIT: u64 = INTRO + PASS;
+    const TAIL: u64 = PHASE_HIT + PASS;
+    let mut project = Project::default();
+    project.settings.gpu_acceleration = false;
+    let mut comp = Comp::new(32, 16, RATE, RATE.tick_of(TAIL as i64 + 1));
+    let solid = Solid { color: [1.0, 0.0, 0.0], width: 8, height: 8, pixel_aspect: 1.0 };
+    let item = project.add_item("Tile", Default::default(), None, ItemKind::Solid(solid));
+    let mut layer = build::layer(&mut project, &comp, "Tile", LayerSource::Solid { item }, (8, 8), None);
+    layer.props.prop_mut("transform/position").unwrap().keys = (0..=TAIL)
+        .map(|i| {
+            let x = if i < INTRO || i == TAIL { 28 } else { 4 + (i - INTRO) % 11 * 2 };
+            Keyframe::new(RATE.tick_of(i as i64), Value::Vec3([x as f64, 8.0, 0.0]))
+        })
+        .collect();
+    comp.layers.push(layer);
+    let id = project.add_item("Phase", Default::default(), None, ItemKind::Comp(comp.into()));
+    let settings = RenderSettings::default();
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.keyframe_interval = K;
+    output.audio = AudioOutput::Off;
+    let dir = tempfile::tempdir().unwrap();
+    // A smaller budget admits the ordinary dictionary but not the suffix.
+    let small = job(&project, id, &settings, &output, "small.mp4");
+    let cx = Cx::new(&small);
+    let limited = super::plan(&cx, cx.comp().unwrap(), TAIL + 1, K, true, 16 << 10).unwrap();
+    assert_eq!(limited.iter().map(|h| h.at).collect::<Vec<_>>(), [u64::from(K)]);
+    let export = |splice| {
+        let path = dir.path().join(format!("phase-{splice}.mp4"));
+        let job = job(&project, id, &settings, &output, path.to_str().unwrap());
+        let report = effectcraft_render::passes::block_on(export_with_setup(
+            &job,
+            &mut |_| true,
+            RateReuse::Whole,
+            false,
+            Default::default(),
+            |cx| {
+                cx.splice_replay = splice;
+                cx.exact_holds = false;
+            },
+            |cx| {
+                let expected = splice.then_some(PASS + u64::from(K));
+                assert_eq!(cx.replay_plan.get().copied(), expected);
+                assert_eq!(cx.replay_written.load(std::sync::atomic::Ordering::Relaxed), expected.unwrap_or_default());
+            },
+        ))
+        .unwrap();
+        assert_eq!(report.frames, TAIL + 1);
+        let bytes = std::fs::read(&path).unwrap();
+        let movie = open(bytes.as_slice()).unwrap();
+        let [track] = movie.tracks.as_slice() else { panic!("expected video only") };
+        let samples = track
+            .samples
+            .iter()
+            .map(|s| (s.pts, s.dts, s.duration, s.is_sync, bytes[s.offset as usize..][..s.size as usize].to_vec()))
+            .collect::<Vec<_>>();
+        (samples, effectcraft_media::probe(&path).unwrap())
+    };
+    let (fresh, reference) = export(false);
+    let (reused, replay) = export(true);
+    assert_eq!(fresh.len() as u64, TAIL + 1);
+    assert!(fresh == reused);
+    for i in [INTRO - 1, INTRO, PHASE_HIT - 1, PHASE_HIT, PHASE_HIT + 1, TAIL - 1, TAIL] {
+        let t = RATE.tick_of(i as i64);
+        assert!(MediaPool::new().frame_at(&reference, t).unwrap() == MediaPool::new().frame_at(&replay, t).unwrap(), "seek at {i}");
+    }
+}
