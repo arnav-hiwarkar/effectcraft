@@ -148,7 +148,14 @@ impl<'a> WarpSource<'a> {
     /// Accumulate an affine shutter in row scratch and blend each row once.
     /// A refusal leaves the target unchanged. The caller still owns quantisation.
     pub fn blend_shutter(&mut self, dst: &mut Image, matrices: &[Mat3], opts: &WarpOpts) -> bool {
-        if matrices.len() < 2 || opts.mode.is_stencil() || opts.clip.is_some() || self.src.is_empty() {
+        opts.clip.is_none() && self.blend_shutter_region(dst, matrices, opts)
+    }
+
+    /// As [`Self::blend_shutter`], allowing a partial destination. Each sample
+    /// keeps its unclipped sampling origin even when only a few columns show.
+    /// A sample missing the clip still contributes its weight as transparent black.
+    pub fn blend_shutter_region(&mut self, dst: &mut Image, matrices: &[Mat3], opts: &WarpOpts) -> bool {
+        if matrices.len() < 2 || opts.mode.is_stencil() || self.src.is_empty() {
             return false;
         }
         // Finish planning every sample before touching the destination. A late
@@ -161,7 +168,7 @@ impl<'a> WarpSource<'a> {
                 return false;
             }
             let Some(mut inv) = m.inverse().filter(affine) else { return false };
-            let Some(at) = Landing::new((dst.width, dst.height), self.src, m, None) else { continue };
+            let Some(at) = Landing::new((dst.width, dst.height), self.src, m, opts.clip) else { continue };
             if at.cols.is_empty() || at.y.is_empty() {
                 continue;
             }
@@ -210,13 +217,21 @@ impl<'a> WarpSource<'a> {
             || vec![[0.0; 4]; right - left],
             |scratch, (i, dst)| {
                 let y = top + i;
-                scratch.fill([0.0; 4]);
+                let mut span = RowSpan::NONE;
                 for (range, row, count) in &rows {
                     if range.contains(&y) {
-                        row.draw(y, scratch, left, &ShutterSum { weight: k, count: *count });
+                        let run = row.draw(y, scratch, left, &ShutterSum { weight: k, count: *count });
+                        span.a = span.a.min(run.a);
+                        span.b = span.b.max(run.b);
                     }
                 }
-                Image::blend_span(&mut dst[left..right], scratch, (left, y), opts.mode, opts.opacity, opts.seed);
+                // A diagonal sweep can cross the frame yet touch only a few
+                // pixels on this row. Return scratch to zero only where written.
+                if span.a < span.b {
+                    let sum = &mut scratch[span.a - left..span.b - left];
+                    Image::blend_span(&mut dst[span.a..span.b], sum, (span.a, y), opts.mode, opts.opacity, opts.seed);
+                    sum.fill([0.0; 4]);
+                }
             },
         );
         true
@@ -1790,6 +1805,35 @@ mod tests {
                     assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
                         "{mode:?} {sampling:?} {w}x{h}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_shutter_keeps_intermediate_rotations_mip_levels_and_global_noise() {
+        let src = test_image(97, 45, 21);
+        let miss = Mat3::translate(vec2(-120.0, 50.0));
+        let middle = Mat3::translate(vec2(65.75, 12.25)) * Mat3::rotate_deg(68.0);
+        let small = Mat3::translate(vec2(56.0, 35.0)) * Mat3::scale(vec2(-0.24, 0.24));
+        let poses = [miss, middle, middle, small, Mat3::translate(vec2(112.0, 50.0))];
+        let original = test_image(109, 81, 13);
+        let mut source = WarpSource::new(&src);
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            let mut sum = Image::new(109, 81);
+            for m in &poses {
+                accumulate_warp(&mut sum, &src, m, sampling, 1.0 / poses.len() as f32);
+            }
+            for mode in [BlendMode::Screen, BlendMode::Dissolve] {
+                let opts = WarpOpts { sampling, mode, opacity: 0.73, seed: 43, clip: Some(Rect::new(41.0, 24.0, 68.0, 61.0)) };
+                let mut expected = original.clone();
+                let patch = sum.crop(41, 24, 27, 37);
+                expected.blend_from_at(&patch, 41, 24, mode, opts.opacity, opts.seed);
+                assert_ne!(expected, original);
+                let mut actual = original.clone();
+                assert!(source.blend_shutter_region(&mut actual, &poses, &opts));
+                assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+                assert!(!source.blend_shutter_region(&mut actual, &[middle, Mat3::scale(vec2(0.0, 1.0))], &opts));
+                assert_eq!(actual, expected);
             }
         }
     }

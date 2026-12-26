@@ -656,12 +656,12 @@ impl<'a> Renderer<'a> {
         }
         // Sub-samples sum straight into one buffer (each warp is row-parallel).
         let mut source = WarpSource::new(&buf.img);
-        if source.blend_shutter(target, &pl.matrices, &opts) {
+        if source.blend_shutter_region(target, &pl.matrices, &opts) {
             return None;
         }
         // Like the whole shutter below, average all samples before applying opacity,
         // blend mode and the caller's eventual quantisation.
-        let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
+        let sum = WarpOpts { sampling: pl.sampling, clip: self.clip.map(|c| c.to_rect()), ..Default::default() };
         if !mode.is_stencil()
             && let Some((acc, x, y)) = source.isolated((target.width, target.height), &pl.matrices, &sum)
         {
@@ -965,7 +965,7 @@ impl<'a> Renderer<'a> {
     fn isolated_crop(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32) -> Option<(Image, u32, u32)> {
         if pl.matrices.len() != 1 {
             // A shutter's weighted sum is blended after it, once.
-            let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
+            let sum = WarpOpts { sampling: pl.sampling, clip: self.clip.map(|c| c.to_rect()), ..Default::default() };
             let (acc, x, y) = WarpSource::new(&buf.img).isolated(size, &pl.matrices, &sum)?;
             let mut img = Image::new(acc.width, acc.height);
             img.blend_from(&acc, BlendMode::Normal, opacity, 0);
