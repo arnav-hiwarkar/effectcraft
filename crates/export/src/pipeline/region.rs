@@ -65,13 +65,17 @@ fn rotated_odd_crop_agrees_with_full_canvas_before_and_after_packing() {
         let comp = clipped.comp().unwrap();
         let (w, h) = output.output_size(comp, &settings);
         let expected = full.frame(full.comp().unwrap(), 3);
-        let Sample::Output(actual) = block_on(clipped.render_sample(comp, 3, crate::JobRenderer::Cpu)) else { panic!("crop declined") };
+        let sample = block_on(clipped.render_sample(comp, 3, crate::JobRenderer::Cpu));
+        let Sample::Cropped { img, visible } = &sample else { panic!("crop declined") };
+        assert_eq!(*visible, (expected.width, expected.height));
+        let source = full.ladder_source(full.comp().unwrap(), 3).unwrap();
+        assert!(img == &source, "the plane writer needs the original crop before resizing");
+        let actual = sample.finish(&clipped);
         assert!(expected.data.iter().any(|p| p[3] > 0.0 && p[3] < 1.0));
         assert!(actual == expected, "{depth:?} {field_render:?} {resize:?}");
         let (input, bits) = if depth == BitDepth::Bpc8 { (Input::Yuv420(Yuv420::default()), 8) } else { (Input::Main10 { share_with_gop: false }, 10) };
         // A ladder must share the original crop, even when its leader
         // resizes to a different aspect ratio before encoding.
-        let source = full.ladder_source(full.comp().unwrap(), 3).unwrap();
         let shared = clipped.ladder_source(comp, 3).unwrap();
         assert!(shared == source, "ladder crop changed with clipping");
         assert!(clipped.resize_cropped(shared, expected.width, expected.height) == expected);
@@ -128,7 +132,10 @@ fn signed_deep_crop_weaves_source_rows_before_padding_and_packing() {
         assert!(shared.data.iter().any(|p| p[3] > 0.0 && p[3] < 1.0));
         let (w, h) = output.frame_size(comp.width, comp.height, 1.0);
         let expected = full.resize_cropped(reference, w, h);
-        let Sample::Output(actual) = block_on(clipped.render_sample(comp, 3, crate::JobRenderer::Cpu)) else { panic!("declined {edges:?}") };
+        let sample = block_on(clipped.render_sample(comp, 3, crate::JobRenderer::Cpu));
+        let Sample::Cropped { visible, .. } = &sample else { panic!("declined {edges:?}") };
+        assert_eq!(*visible, (w, h));
+        let actual = sample.finish(&clipped);
         assert_eq!((actual.width, actual.height), (w, h));
         for (a, b) in actual.data.iter().zip(&expected.data) {
             assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{depth:?} {field_render:?} {edges:?}");
@@ -149,6 +156,58 @@ fn signed_deep_crop_weaves_source_rows_before_padding_and_packing() {
                 };
                 let Frame420::Bits10(expected) = reference.planes(10, cw, ch).unwrap().into_owned() else { panic!("wrong depth") };
                 assert_eq!(&*planes, &expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn cropped_damage_reuses_misses_and_repaints_both_edges_on_the_output_grid() {
+    let (mut project, id) = artwork();
+    project.settings.bit_depth = BitDepth::Bpc8;
+    let layer = &mut project.comp_mut(id).unwrap().layers[0];
+    layer.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([32.0, 25.0, 100.0]);
+    layer.props.prop_mut("transform/position").unwrap().keys = [4.0, 10.0, 35.0, 48.0, 65.0, 80.0]
+        .into_iter()
+        .enumerate()
+        .map(|(k, x)| Keyframe::new(FrameRate::FPS_25.tick_of(k as i64), Value::Vec3([x, 26.5, 0.0])))
+        .collect();
+    let settings = RenderSettings::default();
+    for format in [OutputFormat::Av1, OutputFormat::Hevc] {
+        let crop = Crop { enabled: true, top: 13, left: 33, right: 31, bottom: 43, ..Default::default() };
+        let output = OutputModule { crop, ..OutputModule::for_format(format) };
+        let mut job = job(&project, id, &settings, &output);
+        job.options.strict_footage = true;
+        let mut full = Cx::new(&job);
+        full.clip_crop = false;
+        let mut cx = Cx::new(&job);
+        cx.clip_crop = true;
+        cx.sparse_tiles = false;
+        cx.exact_holds = false;
+        let comp = cx.comp().unwrap();
+        let (w, h) = output.output_size(comp, &settings);
+        assert!(cx.draws_parts(comp, w, h));
+        assert!(cx.part_renderer(comp, w, h).is_none());
+        let view = cx.aperture(comp).unwrap();
+        let edge = PxRect { x0: 64, y0: 28, x1: 70, y1: 34 };
+        let Damage::Rect(local) = view.damage(Damage::Rect(edge)) else { panic!("missing corner") };
+        assert_eq!((local.x0, local.y0, local.x1, local.y1), (30, 14, w, h));
+        assert_eq!(view.canvas(local), PxRect { x0: 63, y0: 27, x1: 33 + w, y1: 13 + h });
+
+        for codes in [Codes420::Eight, Codes420::EightMean, Codes420::Ten] {
+            let input = Input::Yuv420(codes.into());
+            let held = Held::new();
+            let batch = |ks| block_on(cx.movie_frames(comp, ks, &held, (Channels::Rgb, w, h), input));
+            let mut frames = batch(vec![0]);
+            frames.extend(batch(vec![1, 2, 3]));
+            frames.extend(batch(vec![4, 5]));
+            assert_eq!(frames.len(), 6);
+            assert!(Arc::ptr_eq(&frames[0], &frames[1]), "both poses are outside the crop");
+            let bits = if codes == Codes420::Ten { 10 } else { 8 };
+            for (k, actual) in frames.iter().enumerate() {
+                let image = full.frame(full.comp().unwrap(), k as u64);
+                let expected = input.pack(&full, full.comp().unwrap(), &image, Channels::Rgb, w, h);
+                assert_eq!(actual.planes(bits, w, h).unwrap(), expected.planes(bits, w, h).unwrap(), "{format:?} {codes:?} frame {k}");
             }
         }
     }
@@ -195,6 +254,80 @@ fn padded_regions_still_require_a_small_nonempty_local_draw() {
         cx.clip_crop = true;
         let sample = block_on(cx.render_sample(cx.comp().unwrap(), 3, crate::JobRenderer::Cpu));
         assert!(matches!(sample, Sample::Full(_)), "{crop:?} adjustment {adjustment}");
+    }
+}
+
+fn graded_artwork(middle: &str, enabled: bool) -> (Project, ItemId) {
+    let (mut p, id) = artwork();
+    let comp = p.comp(id).unwrap().clone();
+    let solid = Solid { width: 97, height: 73, color: [1.0; 3], pixel_aspect: 1.0 };
+    let item = p.add_item("Grade", Label::Red, None, ItemKind::Solid(solid));
+    let mut layer = build::layer(&mut p, &comp, "Grade", LayerSource::Solid { item }, (97, 73), None);
+    layer.switches.adjustment = true;
+    layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(71.0);
+    for (i, effect) in ["ec.channel.invert", middle, "ec.color.exposure"].into_iter().enumerate() {
+        let mut ids = build::Ids(&mut p.next_id);
+        let mut group = if effect == "unknown.effect" {
+            let mut g = ids.group(effect, effect);
+            g.kind = effectcraft_project::GroupKind::Effect { effect: effect.into() };
+            g
+        } else {
+            let spec = effectcraft_effects::find(effect).unwrap();
+            effectcraft_effects::instantiate(spec, &mut ids, spec.name, [97.0, 73.0])
+        };
+        group.enabled = i != 1 || enabled;
+        if i == 2 {
+            group.prop_mut("master/exposure").unwrap().value = Value::Scalar(0.53);
+        }
+        layer.props.sub_mut("effects").unwrap().children.push(group.into());
+    }
+    p.comp_mut(id).unwrap().layers.insert(0, layer);
+    (p, id)
+}
+
+#[test]
+fn clipped_grade_preserves_odd_field_order_alpha_and_packed_planes() {
+    let (mut project, id) = graded_artwork("ec.stylize.glow", false);
+    let crop = Crop { enabled: true, top: 13, left: 17, right: 47, bottom: 39, ..Default::default() };
+    let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+    for (depth, field_render, input, bits) in [
+        (BitDepth::Bpc8, FieldRender::UpperFirst, Input::Yuv420(Yuv420::default()), 8),
+        (BitDepth::Bpc32, FieldRender::LowerFirst, Input::Main10 { share_with_gop: false }, 10),
+    ] {
+        project.settings.bit_depth = depth;
+        let settings = RenderSettings { field_render, ..Default::default() };
+        let job = job(&project, id, &settings, &output);
+        let mut full = Cx::new(&job);
+        full.clip_crop = false;
+        let mut clipped = Cx::new(&job);
+        clipped.clip_crop = true;
+        let comp = clipped.comp().unwrap();
+        let expected = full.frame(comp, 3);
+        let Sample::Cropped { img: actual, .. } = block_on(clipped.render_sample(comp, 3, crate::JobRenderer::Cpu)) else { panic!("grade declined") };
+        assert!(expected.data.iter().any(|p| p[3] > 0.0 && p[3] < 1.0));
+        assert!(actual == expected, "{depth:?} {field_render:?}");
+        let (w, h) = output.output_size(comp, &settings);
+        let reference = input.pack(&full, comp, &expected, Channels::Rgb, w, h);
+        let packed = clipped.cpu_sink_frames(comp, vec![3], (w, h), input);
+        assert_eq!(packed[0].planes(bits, w, h).unwrap(), reference.planes(bits, w, h).unwrap());
+    }
+}
+
+#[test]
+fn a_spatial_step_between_grades_never_reads_a_clipped_backdrop() {
+    let settings = RenderSettings::default();
+    let crop = Crop { enabled: true, top: 13, left: 17, right: 47, bottom: 39, ..Default::default() };
+    let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+    let spatial = effectcraft_effects::registry()
+        .iter()
+        .map(|s| s.id)
+        .filter(|id| id.starts_with("ec.blur.") || id.contains("glow") || id.contains("displac"));
+    for effect in spatial.chain(["ec.time.echo", "unknown.effect"]) {
+        let (project, id) = graded_artwork(effect, true);
+        let job = job(&project, id, &settings, &output);
+        let mut cx = Cx::new(&job);
+        cx.clip_crop = true;
+        assert!(cx.clip_output(&mut cx.renderer_on(crate::JobRenderer::Cpu)).is_none(), "{effect}");
     }
 }
 
