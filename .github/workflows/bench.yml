@@ -1,30 +1,44 @@
 name: Bench
 on:
   push:
-    branches: ['10wh/bench-hw*']
+    branches: ['10wh/bench-hw-vt']
 permissions:
   contents: write
 defaults:
   run: { shell: 'bash -eo pipefail {0}' }
 jobs:
-  handoff:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
         with: { ref: 10wh/hw-encode, fetch-depth: 0 }
-      - run: |
-          sudo apt-get update -q
-          sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
       - uses: Swatinem/rust-cache@v2
-        with: { prefix-key: hw-release }
+        with: { prefix-key: hw-mac, workspaces: ". -> target\nhelpers/videotoolbox -> target" }
+      # (the helper first: it fails fast and is all that is new)
+      - run: cd helpers/videotoolbox && cargo clippy --all-targets -- -D warnings && cargo build --release
       - run: |
           git fetch -q origin ${{ github.sha }}
           mkdir /tmp/b && git archive ${{ github.sha }} hw bench | tar x -C /tmp/b
           cp /tmp/b/hw/null_helper.rs crates/host/examples/
           cargo build --release -p effectcraft-cli
           cargo build --release -p effectcraft-host --examples
-      - run: bash /tmp/b/hw/run.sh 2>&1 | tee results.txt
+      - run: bash /tmp/b/hw/mac.sh 2>&1 | tee results.txt
       - if: always()
-        run: bash /tmp/b/bench/publish.sh hw-handoff results.txt
+        run: bash /tmp/b/bench/publish.sh hw-vt-export results.txt
+        env: { GH_TOKEN: '${{ github.token }}' }
+      - uses: actions/upload-artifact@v4
+        with: { name: movies, path: /tmp/w/keep }
+  quality:
+    needs: mac
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: movies, path: m }
+      - run: sudo apt-get update -q && sudo apt-get install -qy ffmpeg
+      - run: bash hw/quality.sh m 2>&1 | tee quality.txt
+      - if: always()
+        run: bash bench/publish.sh hw-vt-quality quality.txt
         env: { GH_TOKEN: '${{ github.token }}' }
