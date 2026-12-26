@@ -13,7 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: lab, ref: 10wh/all, flags: '-Cdebuginfo=line-tables-only -Cstrip=none', patch: tails-lab }
+          - { name: all, ref: 10wh/all, flags: '', patch: all }
+          - { name: tails, ref: 10wh/tails, flags: '', patch: tails }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -67,7 +68,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [tails-demo, tails-title, tails-moving, tails-cards, tails-moving4k] }
+      matrix: { part: [tailsx-demo, tailsx-title, tailsx-moving, tailsx-cards] }
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -76,12 +77,12 @@ jobs:
         with: { path: b, merge-multiple: true }
       - run: |
           sudo apt-get update -q
-          sudo apt-get install -qy ffmpeg llvm libfontconfig1 libasound2t64 libjemalloc2 libmimalloc2.0 libtcmalloc-minimal4t64
+          sudo apt-get install -qy libfontconfig1 libasound2t64 libjemalloc2 libmimalloc2.0 libtcmalloc-minimal4t64
           sudo apt-get install -qy linux-tools-$(uname -r) || sudo apt-get install -qy linux-tools-azure
           sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           chmod +x b/cli-*
           nproc; free -m; lscpu | grep -i 'model name'
-      - run: bash bench/tails.sh $(echo ${{ matrix.part }} | cut -d- -f2) 2>&1 | tee results.txt
+      - run: mkdir -p b/proj; (python3 bench/gen.py b/cli-all; python3 bench/tails_run.py $(echo ${{ matrix.part }} | cut -d- -f2)) 2>&1 | tee results.txt
         env: { BENCH: '${{ github.workspace }}/b' }
       - run: bash bench/publish.sh ${{ matrix.part }} results.txt b/perf-*.txt
         if: always()
