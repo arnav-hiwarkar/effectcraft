@@ -26,7 +26,7 @@ jobs:
           git show "$PATCH_REF":patches/allfast.patch > /tmp/lib.patch
           echo 'c9d6cddcd02a171e05dc8a2bc8856c00246c833e8d14e3b9a0b95352ecfef98d  /tmp/lib.patch' | shasum -a 256 -c -
           # Use the existing pinned Cargo dependency as the base. Verify the active override.
-          cargo fetch --locked
+          cargo fetch --locked --target "$(rustc -vV | awk '/^host:/ {print $2}')"
           mkdir /tmp/lib
           git -C "$HOME"/.cargo/git/checkouts/craft-libs-*/a754ce6 archive a754ce614e68eaa6f767c8ede383085666f89264 | tar x -C /tmp/lib
           (cd /tmp/lib && git apply /tmp/lib.patch)

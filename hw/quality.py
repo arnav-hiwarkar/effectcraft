@@ -3,6 +3,7 @@ from fractions import Fraction
 import gzip
 import hashlib
 import json
+import math
 from pathlib import Path
 import statistics
 import subprocess
@@ -42,7 +43,26 @@ def inspect(path, codec, spec, depth=8):
         raise RuntimeError(f"{path.name} expected {count} pictures starting with a keyframe")
     if any(frame["pts"] * tb != n / rate for n, frame in enumerate(frames)):
         raise RuntimeError(f"{path.name} presentation timeline differs from the source")
+    keys = [n for n, frame in enumerate(frames) if frame["key_frame"]]
+    if count > math.ceil(rate * 2) and len(keys) == 1:
+        raise RuntimeError(f"{path.name} missing the periodic sync sample")
+    if len(keys) > 1:
+        seek_check(path, keys[len(keys) // 2], rate, count)
     return stream
+
+def seek_check(path, index, rate, count):
+    # Seek to a declared sync point and compare the following decoded pictures
+    # against linear decoding. The timestamp is rounded up to a microsecond.
+    when = math.ceil(index * 1_000_000 / rate)
+    def hashes(args):
+        data = run(["ffmpeg", "-nostdin", "-v", "warning", "-xerror", "-err_detect", "explode",
+                    *args, "-i", path, "-map", "0:v", "-fps_mode", "passthrough", "-f", "framehash", "-"])
+        return [line.split(",")[-1].strip() for line in data.splitlines() if not line.startswith("#")]
+    linear = hashes([])
+    seek = hashes(["-ss", f"{when}us", "-noaccurate_seek"])
+    if len(linear) != count or seek != linear[index:]:
+        raise RuntimeError(f"{path.name} keyframe {index} is not independently seekable")
+    print(path.name, "seeked from frame", index, "matches linear decode")
 
 def quality(scene, codec, mode, raw, directory):
     movie = root / f"{scene}-{mode}-{codec}.mp4"
