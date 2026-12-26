@@ -17,6 +17,32 @@ pub(crate) enum Capture {
     Poses,
 }
 
+/// Reject ordinary moving media and non-candidates before reserving the
+/// capture budget. Auto may still be timing the first native batch.
+pub(crate) fn candidate(cx: &Cx<'_>, comp: &Comp, total: u64) -> bool {
+    use effectcraft_project::LayerSource;
+    (4..=4096).contains(&total)
+        && cx.options.strict_footage
+        && cx.frame_times.is_none()
+        && cx.sink.is_none()
+        && !cx.deferred()
+        && !cx.settings.skip_existing
+        && !cx.options.staged_timeline
+        && cx.output.output_bits() == 8
+        && cx.choice().is_none_or(|choice| choice.renderer == crate::JobRenderer::Cpu)
+        && matches!(
+            cx.output.format,
+            OutputFormat::PngSequence
+                | OutputFormat::PngLibdeflateSequence
+                | OutputFormat::QoiSequence
+                | OutputFormat::JxlSequence
+                | OutputFormat::TiffSequence
+                | OutputFormat::TargaSequence
+        )
+        && (1..=crate::cert::MAX_LAYERS).contains(&comp.layers.len())
+        && comp.layers.iter().all(|l| matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text))
+}
+
 /// The classification numbers are local to one batch. Present the same
 /// prefix alongside every window and store the absolute first appearance
 /// relative to the start. A new pose even at the last frame vetoes replay.
@@ -85,14 +111,7 @@ pub(crate) struct Cycle {
 
 impl Cycle {
     pub fn new(cx: &Cx<'_>, comp: &Comp, total: u64, start: u64, capture: Capture) -> Option<Self> {
-        if cfg!(target_arch = "wasm32")
-            || !std::ptr::eq(cx.comp()?, comp)
-            || cx.sink.is_some()
-            || cx.deferred()
-            || cx.settings.skip_existing
-            || cx.options.staged_timeline
-            || cx.output.output_bits() != 8
-        {
+        if cfg!(target_arch = "wasm32") || !std::ptr::eq(cx.comp()?, comp) || !candidate(cx, comp, total) {
             return None;
         }
         let budget = cx.options.cache_budget;
@@ -103,15 +122,7 @@ impl Cycle {
         let reservation = Reservation::admit(bytes, budget)?;
         let (frames, poses) = match capture {
             Capture::Period if cx.output.format == OutputFormat::PngSequence => (pipeline::period::image_period(cx, comp, total, bytes)?, None),
-            Capture::Poses if matches!(
-                cx.output.format,
-                OutputFormat::PngSequence
-                    | OutputFormat::PngLibdeflateSequence
-                    | OutputFormat::QoiSequence
-                    | OutputFormat::JxlSequence
-                    | OutputFormat::TiffSequence
-                    | OutputFormat::TargaSequence
-            ) => {
+            Capture::Poses => {
                 let (frames, map) = poses(cx, total, start, bytes)?;
                 (frames, Some(map))
             }

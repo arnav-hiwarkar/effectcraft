@@ -655,8 +655,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     // exclusive. Otherwise keep the normal per-batch slot and hold behavior.
     // Preserve the cache's selected files, including when only part of the
     // sequence is warm. A cold cache can capture the proven repeats.
-    let try_cycle = fmt == OutputFormat::PngSequence && earlier.is_empty() && switch::Exact::PngCycle.on();
-    let try_poses = earlier.is_empty() && channels == Channels::Rgb && switch::Exact::SequencePoses.on();
+    let candidate = earlier.is_empty() && png_cycle::candidate(cx, comp, st.total);
+    let try_cycle = candidate && fmt == OutputFormat::PngSequence && switch::Exact::PngCycle.on();
+    let try_poses = candidate && st.total >= 20 && switch::Exact::SequencePoses.on();
     let capture = |start, total| {
         use png_cycle::{Capture, Cycle};
         let cycle = if try_cycle { Cycle::new(cx, comp, total, start, Capture::Period) } else { None };
@@ -664,8 +665,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     };
     let mut after_probe = (try_cycle || try_poses) && cx.choice().is_none();
     let mut cycle = if after_probe { None } else { capture(0, st.total) };
-    let matte = if cycle.is_none() { sequence_matte::Matte::new(cx, (w, h), st.total, png) } else { None };
-    let mut reuse = if cycle.is_none() { reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames) } else { None };
+    let new_matte = |total| sequence_matte::Matte::new(cx, (w, h), total, png);
+    let mut matte = if !after_probe && cycle.is_none() { new_matte(st.total) } else { None };
+    let mut reuse = if !after_probe && cycle.is_none() { reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames) } else { None };
     let mut held: Option<reuse::HeldFile> = None;
     #[cfg(not(target_arch = "wasm32"))]
     let mut replay = kept::RepeatFile::default();
@@ -674,12 +676,14 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     let mut bytes = 0u64;
     let mut i = 0;
     while i < st.total {
-        // Auto may have chosen CPU in the last batch. Start one capture
-        // at the next requested frame without disturbing another cache.
+        // Auto may have chosen CPU in the last batch. Select a single
+        // reservation now that the renderer is known.
         if after_probe && cx.choice().is_some() {
             after_probe = false;
-            if matte.is_none() && reuse.is_none() {
-                cycle = capture(i, st.total);
+            cycle = capture(i, st.total);
+            if cycle.is_none() {
+                matte = new_matte(st.total - i);
+                reuse = reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total - i, window.frames);
             }
         }
         if let Some(seed) = cycle.take_if(|store| i == store.end())

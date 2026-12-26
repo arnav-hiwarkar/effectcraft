@@ -360,13 +360,14 @@ fn generated_settings(job: &Job<'_>, comp: &Comp) -> bool {
 }
 
 fn generated_base(job: &Job<'_>, comp: &Comp) -> bool {
+    job.options.hardware.is_none() && job.output.channels == Channels::Rgb && generated_artwork(job, comp)
+}
+
+fn generated_artwork(job: &Job<'_>, comp: &Comp) -> bool {
     let settings = job.settings;
     let color = &job.project.settings;
     let rate = comp.frame_rate;
-    // A movie provider attached to a still job never owns its pixels.
-    (job.options.hardware.is_none() || job.output.format.is_sequence())
-        && job.project.item(job.comp).is_some_and(|i| i.proxy.is_none())
-        && job.output.channels == Channels::Rgb
+    job.project.item(job.comp).is_some_and(|i| i.proxy.is_none())
         && !job.output.format.is_audio_only()
         && settings.quality == RenderQuality::Best
         && settings.field_render == FieldRender::Off
@@ -397,6 +398,10 @@ fn movie_plan<'a>(job: &'a Job<'_>, comp: &Comp) -> Option<ExportPlan<'a>> {
     if job.project.settings.bit_depth != BitDepth::Bpc8 || !eligible(job, comp) {
         return None;
     }
+    native_geometry(job, comp)
+}
+
+fn native_geometry<'a>(job: &'a Job<'_>, comp: &Comp) -> Option<ExportPlan<'a>> {
     let plan = ExportPlan::compile(job).ok()?;
     let size = (comp.width, comp.height);
     (plan.requested_size() == size && plan.coded_size() == size && plan.render_depth() == BitDepth::Bpc8).then_some(plan)
@@ -571,10 +576,18 @@ impl ExactBatch {
         Self::classify(job, comp, native_plan(job, comp)?, previous, frames, MovieProof::Planes)
     }
 
-    /// Compare full, native-size RGB pictures only. Independent stills
-    /// supply no audio exception, retained canvas or affine approximation.
+    /// Compare complete native-size pictures. Still files never go through
+    /// the attached movie provider or receive an audio exception.
     pub(crate) fn for_sequence(cx: &crate::Cx<'_>, frames: &[u64]) -> Option<Self> {
+        let comp = cx.comp()?;
         if !cx.output.format.is_sequence()
+            || !(1..=MAX_LAYERS).contains(&comp.layers.len())
+            || cx.job.project.settings.bit_depth != BitDepth::Bpc8
+            || cx.output.resize.enabled
+            || cx.output.crop.enabled
+            || cx.settings.resolution != 1.0
+            || cx.settings.effective_scale(comp) != 1.0
+            || !generated_artwork(cx.job, comp)
             || !cx.options.strict_footage
             || cx.options.staged_timeline
             || cx.frame_times.is_some()
@@ -584,8 +597,7 @@ impl ExactBatch {
         {
             return None;
         }
-        let comp = cx.comp()?;
-        Self::classify(cx.job, comp, movie_plan(cx.job, comp)?, None, frames, MovieProof::Planes)
+        Self::classify(cx.job, comp, native_geometry(cx.job, comp)?, None, frames, MovieProof::Planes)
     }
 
     /// A queue attaches layer caches and an expression host even to generated
@@ -710,7 +722,10 @@ impl ExactBatch {
         }
         // A hidden provider still determines the consumer's mask. Preserve
         // Transparency and Screen also depend on the accumulated backdrop.
-        let hidden = if linked || kind == MovieProof::CycleCenters { vec![0; times.len()] } else { visibility::hidden_positions(job, comp, &times)? };
+        // Keep every position for stills carrying coverage. A proof about
+        // visible RGB alone cannot authorize substituting another matte.
+        let all_positions = linked || kind == MovieProof::CycleCenters || (sequence && job.output.channels != Channels::Rgb);
+        let hidden = if all_positions { vec![0; times.len()] } else { visibility::hidden_positions(job, comp, &times)? };
         let mut slots = vec![0; times.len()];
         let mut distinct = Vec::with_capacity(times.len());
         for (bit, layer, position, opacity, tint, rotation) in inputs {
@@ -742,7 +757,7 @@ impl ExactBatch {
                         None => 0,
                     };
                     let alpha = percent(opacity)?;
-                    let keep_position = linked || kind == MovieProof::CycleCenters || (covered & bit == 0 && alpha != 0.0f64.to_bits());
+                    let keep_position = all_positions || (covered & bit == 0 && alpha != 0.0f64.to_bits());
                     Some((keep_position.then(|| p.map(f64::to_bits)), alpha, amount, angle))
                 } else {
                     None
