@@ -696,8 +696,7 @@ impl<'a> Renderer<'a> {
         let Some((sub, nctx)) = self.collapse_into(ctx, layer, collapsed, 1.0) else { return Region::Empty };
         let mut iso = Canvas::new(canvas.width, canvas.height);
         sub.draw_comp(&nctx, &mut iso, true);
-        self.composite_collapsed(ctx, layer, iso, canvas, opacity);
-        Region::Full
+        self.composite_collapsed(ctx, layer, iso, canvas, opacity)
     }
 
     /// Whether `layer`'s processed buffer (source → masks → effects) is cached and the same as

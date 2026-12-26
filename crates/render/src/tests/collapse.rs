@@ -129,7 +129,6 @@ fn cropped_collapsed_children_match_full_isolation_under_a_parented_shutter_matt
     outer.enable_motion_blur = true;
     outer.layers.extend([group, matte, parent]);
     let cid = p.add_item("Outer", Label::Sandstone, None, ItemKind::Comp(outer.into()));
-    let background = Image::filled(w, h, [0.08, 0.13, 0.22, 0.57]);
     for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
         p.settings.bit_depth = depth;
         for (mode, kind) in [
@@ -157,13 +156,23 @@ fn cropped_collapsed_children_match_full_isolation_under_a_parented_shutter_matt
             // pixels leave the queue, its empty extent must not hide them.
             let _ = iso.image();
             assert!(iso.deferred_crop().is_none());
+            let mut background = Image::filled(w, h, [0.08, 0.13, 0.22, 0.57]);
+            r.pipe.quantize(&mut background);
             let mut full = background.clone();
             r.composite_iso(&ctx, layer, iso.finish(), &mut full, ctx.opacity(layer) as f32);
             assert_ne!(full, background);
             let mut actual = Canvas::of(background.clone());
-            r.draw_collapsed(&ctx, layer, &collapsed, &mut actual, false);
-            let actual = actual.finish();
+            let changed = r.draw_collapsed(&ctx, layer, &collapsed, &mut actual, false);
+            if mode.is_stencil() {
+                assert_eq!(changed, crate::color::Region::Full);
+            } else {
+                assert_eq!(changed, crate::color::Region::Rect(rect));
+            }
+            let mut actual = actual.finish();
             assert!(actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{depth:?} {mode:?}");
+            r.pipe.quantize_region(&mut actual, changed, None);
+            r.pipe.quantize(&mut full);
+            assert_eq!(actual, full, "{depth:?} {mode:?} after quantization");
         }
     }
 }
