@@ -51,6 +51,25 @@ dependency. A physical spill above 64 MiB still needs exercise on a real disk.
 
 ## Cold replay and memory
 
+With `EFFECTCRAFT_SPLICE_REPLAY=1`, check the disk plan first. Only a
+single fresh run covering the whole movie can use the local packet
+dictionary. A foreground software HEVC Main constant-QP export can have
+an attached GPU and disk cache if the CPU choice is already settled.
+Unresolved renderer selection, mixed disk plans and private idle spools
+stay on the original schedule. This does not enable splice replay by default.
+
+Finish the disk group before emitting a local hit. Local packets go to
+the mux without a disk write or a synthetic source record. Resume fresh
+capture at the actual next picture. A later export can still find the
+original fresh group by content. If the cache keys differ, the replayed
+position may need fresh work on a later export.
+
+The solid proof compares up to 256 fresh pictures in whole groups. On a
+miss after the window fills, overwrite the oldest group and continue
+looking through the existing 4096-frame limit. A hit records its source
+in absolute fresh order. Replacing a comparison slot cannot retarget a
+pending hit or release its packets.
+
 For hit number j, with j starting at zero and group length K, require
 
     destination = fresh_count + j * K

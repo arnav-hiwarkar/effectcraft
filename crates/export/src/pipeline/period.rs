@@ -109,7 +109,7 @@ fn storage<T>(count: usize, room: &mut usize) -> Option<Vec<T>> {
     Some(v)
 }
 
-fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Option<u64> {
+fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool) -> Option<u64> {
     let k = u64::from(keyint);
     if k == 0 || k > MAX_SEED.min(total / 2) || total > MAX_FRAMES || !running(job) {
         return None;
@@ -117,8 +117,8 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Opti
     if !std::ptr::eq(job.comp()?, comp)
         || job.settings.frame_count(comp) != total
         || job.choice()?.renderer != crate::JobRenderer::Cpu
-        || job.kept.is_some()
-        || job.options.caches.is_some()
+        || (!splice && (job.kept.is_some() || job.options.caches.is_some()))
+        || (splice && job.options.staged_timeline)
         || comp.renderer != Renderer::Classic3D
         || comp.essential.is_some()
         || !(1..=MAX_LAYERS).contains(&comp.layers.len())
@@ -134,7 +134,7 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Opti
 /// Independent images need just the shortest period, without a packet index.
 /// Scratch space belongs to the caller's reservation and is freed before capture.
 pub(crate) fn image_period(job: &Cx<'_>, comp: &Comp, total: u64, mut room: usize) -> Option<u64> {
-    let interval = eligible_interval(job, comp, total, 1)?;
+    let interval = eligible_interval(job, comp, total, 1, false)?;
     let period = seed_frames(job, comp, total, interval, &mut room)?;
     running(job).then_some(period)
 }
@@ -153,7 +153,6 @@ fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: 
         || !std::ptr::eq(job.comp()?, comp)
         || !job.options.strict_footage
         || job.frame_times.is_some()
-        || job.kept.is_some()
         || job.choice()?.renderer != crate::JobRenderer::Cpu
     {
         return None;
@@ -216,7 +215,7 @@ fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: 
 /// An ordered list of complete groups to replay. Gaps (including any short tail)
 /// are made normally. No entry can name a picture in a future fresh run.
 pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool, mut room: usize) -> Option<Vec<Hit>> {
-    let Some(k) = eligible_interval(job, comp, total, keyint) else {
+    let Some(k) = eligible_interval(job, comp, total, keyint, splice) else {
         return if splice { certified_runs(job, comp, total, keyint, room) } else { None };
     };
     let mut hits = storage::<Hit>((total / k) as usize, &mut room)?;

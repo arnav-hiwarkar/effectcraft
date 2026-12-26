@@ -485,8 +485,9 @@ impl ExactBatch {
             return None;
         }
         let job = cx.job;
-        // Replayed packets would leave the disk cache without their pictures' records.
-        if (splice && !detached(job)) || cx.choice()?.renderer != crate::JobRenderer::Cpu {
+        // Splice replay bypasses disk capture entirely for the skipped
+        // pictures. Only freshly rendered groups contribute source records.
+        if cx.choice()?.renderer != crate::JobRenderer::Cpu {
             return None;
         }
         let comp = job.project.comp(job.comp)?;

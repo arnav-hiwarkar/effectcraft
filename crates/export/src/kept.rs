@@ -704,6 +704,19 @@ impl<'c, 'a> Stream<'c, 'a> {
             && matches!(self.cx.output.format, OutputFormat::Hevc | OutputFormat::Av1)
     }
 
+    /// A local hit leaves a gap in disk capture. Only a foreground stream
+    /// with independent groups can restart beyond it without a rate history.
+    pub(crate) fn allows_local_splice(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.segment_spill() && self.even.is_none() && self.kept.revision.is_none()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
     fn history_fits(&self) -> bool {
         self.total > 0 && self.total <= MAX_HISTORY_PACKETS / self.per_frame as u64
     }

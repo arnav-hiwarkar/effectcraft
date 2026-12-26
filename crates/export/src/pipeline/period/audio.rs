@@ -183,3 +183,57 @@ fn repeated_pictures_keep_one_gapless_aac_track() {
         }
     }
 }
+
+#[test]
+fn cold_splices_leave_fresh_disk_groups_at_their_real_destinations() {
+    use effectcraft_render::disk_cache::DiskCache;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = DiskCache::open(dir.path().join("cache"), 1 << 26).unwrap();
+    let (mut project, id, _) = scene();
+    // Keep the pulse at frame 10. It follows two replayed groups and must
+    // still land under its own cache key. No external media is needed.
+    project.comp_mut(id).unwrap().layers.truncate(1);
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.keyframe_interval = GROUP;
+    output.audio = AudioOutput::Off;
+    let settings = RenderSettings::default();
+    let export = |name: &str, retained: bool| {
+        let path = dir.path().join(name);
+        let mut request = job(&project, id, &settings, &output, path.to_str().unwrap());
+        if retained {
+            request.options.kept = Some(&cache);
+        }
+        let report = effectcraft_render::passes::block_on(export_with_setup(
+            &request,
+            &mut |_| true,
+            RateReuse::Whole,
+            false,
+            Default::default(),
+            |cx| cx.splice_replay = retained,
+            |_| {},
+        ))
+        .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let movie = open(bytes.as_slice()).unwrap();
+        let video = movie.tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap();
+        let samples = video
+            .samples
+            .iter()
+            .map(|s| (s.pts, s.duration, bytes[s.offset as usize..][..s.size as usize].to_vec()))
+            .collect::<Vec<_>>();
+        assert_eq!(samples.len() as u64, FRAMES);
+        (samples, report.timing)
+    };
+    let (reference, _) = export("fresh.mp4", false);
+    let (cold, first) = export("cold.mp4", true);
+    assert_eq!(first.reused_frames, 0);
+    assert!(first.encoder.contains("planned 9 frames, muxed 9"), "{}", first.encoder);
+    assert!(cold == reference);
+    cache.flush();
+    let (warm, second) = export("warm.mp4", true);
+    assert!(second.reused_frames >= FRAMES - 9);
+    assert!(!second.encoder.contains("in-movie replay"));
+    assert!(warm == reference);
+}
