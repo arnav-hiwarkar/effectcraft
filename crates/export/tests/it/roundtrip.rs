@@ -745,12 +745,36 @@ fn mp4_aac_parallel_preserves_interleave_and_sample_positions() {
     let (start, end) = (boundary(1), boundary(1 + frames));
     let samples = (end - start) as usize;
     if let Some(path) = std::env::var_os(CHILD) {
+        // Prove the opt-in actually handed off multiple groups. A serial
+        // fallback would otherwise pass the file comparison trivially.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static GROUPS: AtomicUsize = AtomicUsize::new(0);
+        struct Counter;
+        impl log::Log for Counter {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                metadata.target() == "effectcraft_export::aac_worker"
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                if self.enabled(record.metadata()) {
+                    GROUPS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            fn flush(&self) {}
+        }
+        log::set_logger(&Counter).unwrap();
+        log::set_max_level(log::LevelFilter::Debug);
         let path = PathBuf::from(path);
         let (project, cid) = project(Some(&path.with_extension("wav")));
         let om = OutputModule { audio: AudioOutput::On, audio_sample_rate: sr, ..OutputModule::for_format(OutputFormat::H264) };
         let time_span = TimeSpan::Custom { start: rate.tick_of(1), end: rate.tick_of(1 + frames) };
         let settings = RenderSettings { time_span, frame_rate: Some(rate), ..settings() };
         assert!(run_span(&project, cid, &MediaPool::new(), &om, &path, frames as u64, &settings).audio);
+        let groups = GROUPS.load(Ordering::Relaxed);
+        if std::env::var("EFFECTCRAFT_PARALLEL_AAC").unwrap() == "1" && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+            assert!(groups > 1, "worker never processed consecutive audio groups");
+        } else {
+            assert_eq!(groups, 0);
+        }
         return;
     }
 
