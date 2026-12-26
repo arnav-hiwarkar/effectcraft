@@ -384,6 +384,38 @@ fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
     }
 }
 
+#[test]
+fn adjustment_support_is_additive_and_an_unknown_stage_invalidates_the_crop() {
+    let (mut p, cid, comp) = setup();
+    let mut layer = solid(&mut p, &comp, [1.0; 3], 11, 7);
+    layer.switches.adjustment = true;
+    add_effect_200(&mut p, &mut layer, "ec.blur.gaussian", &[("dimensions", Value::Enum(1)), ("blurriness", Value::Scalar(4.0))]);
+    let reach = |p: &Project, layer: &effectcraft_project::Layer, scale| {
+        let r = Renderer::new(p, &NoFootage, RenderOpts { scale, ..Default::default() });
+        r.adjustment_reach(&r.ctx(cid, &comp, Tick::ZERO), layer)
+    };
+    let [horizontal, y] = reach(&p, &layer, 1.0).unwrap();
+    assert!(horizontal > 0 && y == 0);
+    add_effect_200(&mut p, &mut layer, "ec.channel.invert", &[]);
+    let vertical = [("dimensions", Value::Enum(2)), ("radius", Value::Scalar(2.5)), ("iterations", Value::Scalar(3.0))];
+    add_effect_200(&mut p, &mut layer, "ec.blur.fastbox", &vertical);
+    let [x, y] = reach(&p, &layer, 1.0).unwrap();
+    assert_eq!(x, horizontal);
+    assert_eq!(y, 3 * 3, "each fractional pass also reads the next integer radius");
+    add_effect_200(&mut p, &mut layer, "ec.stylize.findedges", &[]);
+    assert_eq!(reach(&p, &layer, 1.0), Some([x + 1, y + 1]));
+    let [half_x, half_y] = reach(&p, &layer, 0.5).unwrap();
+    assert!(half_x < x + 1 && half_y < y + 1);
+    for id in ["ec.blur.radial", "ec.blur.compound", "ec.blur.cameralens", "ec.stylize.glow", "ec.distort.displacementmap"] {
+        let mut mixed = layer.clone();
+        add_effect_200(&mut p, &mut mixed, id, &[]);
+        add_effect_200(&mut p, &mut mixed, "ec.channel.invert", &[]);
+        assert_eq!(reach(&p, &mixed, 1.0), None, "{id} must see the original canvas");
+    }
+    layer.props.prop_mut("effects/#1/blurriness").unwrap().expr = Some(effectcraft_project::Expression { text: "time".into(), enabled: true });
+    assert_eq!(reach(&p, &layer, 1.0), None);
+}
+
 /// Only what an adjustment layer covers, and what its blur reads around that, is worked out.
 #[test]
 fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
@@ -405,6 +437,8 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
         (vec![], 0.0),
         (vec![("ec.channel.invert", vec![])], 0.0),
         (vec![blur(4.0), ("ec.channel.invert", vec![]), blur(5.0)], 0.0),
+        (vec![("ec.blur.gaussian", vec![("blurriness", Value::Scalar(4.0)), ("dimensions", Value::Enum(1))]), ("ec.stylize.findedges", vec![])], 0.0),
+        (vec![("ec.blur.fastbox", vec![("radius", Value::Scalar(2.5)), ("iterations", Value::Scalar(3.0)), ("dimensions", Value::Enum(2))])], 1e-5),
         (vec![blur(14.0), ("ec.blur.fastbox", vec![("radius", Value::Scalar(2.5)), ("iterations", Value::Scalar(3.0))])], 1e-5),
     ];
     let mut layers = Vec::new();

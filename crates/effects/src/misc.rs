@@ -75,9 +75,16 @@ fn box_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
 /// How many buffer pixels around a pixel a blur of an adjustment layer reads, in a buffer of
 /// `scale`. `None` for every other effect: it may read anywhere, or depend on where it is.
 pub fn blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
     let reach = match id {
         "ec.blur.gaussian" => {
-            let s = blur_sigma(params.f("blurriness")) * scale;
+            let blurriness = params.f("blurriness");
+            let s = blur_sigma(blurriness) * scale;
+            if !blurriness.is_finite() || !s.is_finite() {
+                return None;
+            }
             if s <= 0.0 {
                 0.0
             } else if effectcraft_raster::gaussian_is_exact(s, s) {
@@ -87,10 +94,32 @@ pub fn blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
             }
         }
         // (a fraction of a pixel blends in the next radius)
-        "ec.blur.fastbox" => (params.f("radius") * scale).max(0.0).ceil() * params.f("iterations").round().clamp(1.0, 50.0),
+        "ec.blur.fastbox" => {
+            let radius = params.f("radius") * scale;
+            let iterations = params.f("iterations");
+            if !radius.is_finite() || !iterations.is_finite() {
+                return None;
+            }
+            radius.max(0.0).ceil() * iterations.round().clamp(1.0, 50.0)
+        }
         _ => return None,
     };
     reach.is_finite().then_some(reach as u32)
+}
+
+/// Per-axis margins for CPU adjustment effects with known, translation-invariant
+/// sampling. Unknown effects (including Glow, radial blur and displacement) need
+/// the full input. Never infer a bound from a parameter name alone.
+pub fn adjustment_margins(id: &str, params: &crate::Params, scale: f64) -> Option<[u32; 2]> {
+    match id {
+        "ec.stylize.findedges" => Some([1, 1]), // clamped 3×3 Sobel taps
+        "ec.blur.gaussian" | "ec.blur.fastbox" => {
+            let radius = blur_reach(id, params, scale)?;
+            let (x, y) = dims_xy(params.e("dimensions"));
+            Some([x, y].map(|axis| if axis == 0.0 { 0 } else { radius }))
+        }
+        _ => None,
+    }
 }
 
 fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -1078,6 +1107,19 @@ pub fn specs() -> Vec<EffectSpec> {
 mod tests {
     use super::*;
     use crate::{EffectEnv, run_fx};
+
+    #[test]
+    fn a_nonfinite_blur_has_no_crop_proof() {
+        let mut params = crate::Params::default();
+        for (id, key) in [("ec.blur.gaussian", "blurriness"), ("ec.blur.fastbox", "radius"), ("ec.blur.fastbox", "iterations")] {
+            for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                params.values.insert(key.into(), Value::Scalar(value));
+                assert!(adjustment_margins(id, &params, 1.0).is_none());
+                params.values.clear();
+            }
+        }
+        assert!(adjustment_margins("unknown", &params, 1.0).is_none());
+    }
 
     /// White left half, black right half (one vertical edge at x = 20).
     fn edge() -> effectcraft_raster::Image {

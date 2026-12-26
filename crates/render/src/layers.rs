@@ -1219,9 +1219,9 @@ impl<'a> Renderer<'a> {
             return Region::Empty;
         }
         // Effects that read around a pixel need the comp below beyond the layer as well.
-        let seen = self.adjustment_reach(ctx, layer).map_or(whole, |r| {
-            let (x1, y1) = (covered.x1.saturating_add(r), covered.y1.saturating_add(r));
-            color::PxRect { x0: covered.x0.saturating_sub(r), y0: covered.y0.saturating_sub(r), x1, y1 }.clamp_to(size.0, size.1)
+        let seen = self.adjustment_reach(ctx, layer).map_or(whole, |[rx, ry]| {
+            let (x1, y1) = (covered.x1.saturating_add(rx), covered.y1.saturating_add(ry));
+            color::PxRect { x0: covered.x0.saturating_sub(rx), y0: covered.y0.saturating_sub(ry), x1, y1 }.clamp_to(size.0, size.1)
         });
         let (width, height) = (seen.x1 - seen.x0, seen.y1 - seen.y0);
         let canvas = canvas.image();
@@ -1280,24 +1280,26 @@ impl<'a> Renderer<'a> {
         Region::Rect(covered)
     }
 
-    /// How many pixels of the comp below, around each it changes, the adjustment layer's effects
-    /// read. `None`: any, or it matters where they are. (An accelerator's blurs have their own reach.)
-    fn adjustment_reach(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u32> {
-        if cache::pointwise(layer) {
-            return Some(0);
-        }
-        let Some(fx) = layer.effects().filter(|_| layer.switches.effects) else { return Some(0) };
-        if self.active_accel().is_some() || fx.any_prop(&mut |p| p.has_expression()) {
+    /// Horizontal and vertical input margins beyond each covered pixel.
+    /// None means the full canvas. Accelerator kernels need their own proof.
+    pub(crate) fn adjustment_reach(&self, ctx: &EvalCtx, layer: &Layer) -> Option<[u32; 2]> {
+        let Some(fx) = layer.effects().filter(|_| layer.switches.effects) else { return Some([0; 2]) };
+        if fx.any_prop(&mut |p| p.has_expression()) || !self.opts.scale.is_finite() || self.opts.scale <= 0.0 {
             return None;
         }
-        // Each effect reads what the one before it made.
-        fx.groups().filter(|g| g.enabled).try_fold(0u32, |reach, g| {
+        if self.active_accel().is_some() {
+            return cache::pointwise(layer).then_some([0; 2]);
+        }
+        // Every stage reads the preceding result. One unknown stage invalidates
+        // the entire crop, even between two coordinate-independent grades.
+        fx.groups().filter(|g| g.enabled).try_fold([0u32; 2], |[x, y], g| {
             let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return None };
             if cache::pointwise_effect(effect) {
-                return Some(reach);
+                return Some([x, y]);
             }
             let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
-            Some(reach.saturating_add(effectcraft_effects::blur_reach(effect, &params, self.opts.scale)?))
+            let [rx, ry] = effectcraft_effects::adjustment_margins(effect, &params, self.opts.scale)?;
+            Some([x.checked_add(rx)?, y.checked_add(ry)?])
         })
     }
 
