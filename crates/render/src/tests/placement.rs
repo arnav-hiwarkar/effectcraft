@@ -384,6 +384,58 @@ fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
     }
 }
 
+/// Pre-place the matte on the entire canvas for the reference. This avoids
+/// sharing either the compact provider or its overlap logic with draw_layer.
+#[test]
+fn a_large_fill_and_small_moving_matte_match_independent_full_placements() {
+    let (mut p, cid, comp) = setup();
+    let mut matte = solid(&mut p, &comp, [0.12, 0.64, 0.33], 19, 11);
+    matte.switches.video = false;
+    matte.switches.motion_blur = true;
+    matte.in_point = Tick::from_seconds_f64(0.1);
+    matte.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(67.0);
+    matte.props.prop_mut("transform/position").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Vec3([-60.5, 48.25, 0.0])),
+        Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([189.5, 48.25, 0.0])),
+    ];
+    let mut fill = solid(&mut p, &comp, [0.7, 0.21, 0.58], 201, 101);
+    fill.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.5, 50.5, 0.0]);
+    fill.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(83.0);
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.layers.extend([matte, fill]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let backdrop = crate::Image::filled(200, 100, [0.08, 0.14, 0.32, 0.63]);
+    // Inactive, entirely offscreen, clipped at the left edge, then inside.
+    for time in [0.0, 0.12, 0.24, 0.7] {
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(time));
+        let provider = &ctx.comp.layers[0];
+        let mut mask = crate::Image::new(200, 100);
+        if provider.is_active_at(ctx.time) {
+            let buf = r.layer_buf(&ctx, provider).unwrap();
+            r.place(&ctx, provider, &buf, &mut mask, BlendMode::Normal, ctx.opacity(provider) as f32);
+        }
+        let mut layer = ctx.comp.layers[1].clone();
+        let mut body = crate::Image::new(200, 100);
+        let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+        r.place(&ctx, &layer, &st.body, &mut body, BlendMode::Normal, 1.0);
+        for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+            layer.track_matte = Some(TrackMatte { layer: provider.id, kind });
+            for (mode, preserve) in [(BlendMode::Normal, false), (BlendMode::Screen, true), (BlendMode::Dissolve, false), (BlendMode::StencilAlpha, false)] {
+                layer.blend_mode = mode;
+                layer.preserve_transparency = preserve;
+                let (mut full, mut actual) = (backdrop.clone(), backdrop.clone());
+                r.composite_iso_with(&ctx, &layer, body.clone(), &mut full, ctx.opacity(&layer) as f32, Some(mask.clone()));
+                r.draw_layer(&ctx, &layer, &mut actual, false);
+                assert!(
+                    actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
+                    "{kind:?} {mode:?} at {time}"
+                );
+            }
+        }
+    }
+}
+
 /// Only what an adjustment layer covers, and what its blur reads around that, is worked out.
 #[test]
 fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
