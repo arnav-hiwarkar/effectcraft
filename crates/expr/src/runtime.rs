@@ -9,7 +9,7 @@ use boa_engine::object::builtins::JsArray;
 use boa_engine::{Context, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction, Script, Source, js_string};
 use effectcraft_keyframe::Value;
 
-use crate::host::{Key, KeySource, Req, Resp, secs};
+use crate::host::{Key, KeyRead, KeySource, Req, Resp, secs};
 use crate::noise;
 
 const PRELUDE: &str = include_str!("prelude.js");
@@ -170,14 +170,22 @@ fn native_host(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
     let op = num(args, 0, ctx)? as i64;
     // A timeline or indexed key is part of the existing PropInfo answer.
     // It must not consume a separate script run or prediction budget.
-    let key_index = if op == 19 { Some(id(args, 4, ctx)? as usize) } else { None };
+    let key_read = match op {
+        19 => Some(match id(args, 4, ctx)? as usize {
+            0 => KeyRead::Timeline,
+            n => KeyRead::Pair(n - 1),
+        }),
+        20 => Some(KeyRead::Time(id(args, 4, ctx)? as usize)),
+        21 => Some(KeyRead::Nearest(num(args, 4, ctx)?)),
+        _ => None,
+    };
     let req = match op {
         0 => Req::CompInfo { comp: id(args, 1, ctx)? },
         1 => Req::CompByName { name: string(args, 1, ctx)? },
         2 => Req::LayerLookup { comp: id(args, 1, ctx)?, key: key(args, 2, ctx)? },
         3 => Req::LayerInfo { comp: id(args, 1, ctx)?, layer: id(args, 2, ctx)? },
         4 => Req::Child { comp: id(args, 1, ctx)?, layer: id(args, 2, ctx)?, group: string(args, 3, ctx)?, key: key(args, 4, ctx)? },
-        5 | 19 => Req::PropInfo { comp: id(args, 1, ctx)?, layer: id(args, 2, ctx)?, path: string(args, 3, ctx)? },
+        5 | 19..=21 => Req::PropInfo { comp: id(args, 1, ctx)?, layer: id(args, 2, ctx)?, path: string(args, 3, ctx)? },
         6 => Req::Value {
             comp: id(args, 1, ctx)?,
             layer: id(args, 2, ctx)?,
@@ -233,8 +241,8 @@ fn native_host(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
                     RUNS.with(|r| r.set(r.get().saturating_add(1)));
                 }
                 a.asked = true;
-                Some(match key_index {
-                    Some(index) => a.keys.as_ref().and_then(|k| k.read(index)).unwrap_or(Resp::Null),
+                Some(match key_read {
+                    Some(read) => a.keys.as_ref().and_then(|k| k.read(read)).unwrap_or(Resp::Null),
                     None => a.resp.clone(),
                 })
             }

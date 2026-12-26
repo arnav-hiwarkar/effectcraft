@@ -18,7 +18,8 @@ var selectorValue = [100, 100, 100];
 
 // Request ops (must match runtime.rs).
 var __COMP = 0, __COMPNAME = 1, __LAYER = 2, __LINFO = 3, __CHILD = 4, __PINFO = 5, __VALUE = 6, __XFORM = 7, __RECT = 8, __MARKERS = 9, __DOC = 10;
-var __FOOT = 11, __FDATA = 12, __SAMPLE = 13, __PROJ = 14, __SOURCE = 15, __ANCESTOR = 16, __DOCLAYOUT = 17, __SRCTIME = 18, __PKEY = 19;
+var __FOOT = 11, __FDATA = 12, __SAMPLE = 13, __PROJ = 14, __SOURCE = 15, __ANCESTOR = 16, __DOCLAYOUT = 17, __SRCTIME = 18;
+var __PKEY = 19, __PTIME = 20, __PNEAREST = 21;
 
 // `ev` numbers the evaluation: a run again after the host answered some requests (a retry) has the
 // same one, where a later evaluation has another.
@@ -929,21 +930,21 @@ function __avg(vals) {
 
 function __loop(p, out, type, n, dur) {
   type = type === undefined ? 'cycle' : String(type).toLowerCase();
-  var times = p.__keyTimes, N = times.length, t = time;
+  var N = p.numKeys, t = time;
   if (N === 0) return p.value;
   var tStart, tEnd, h = 1e-3, k, ph;
   if (out) {
-    tEnd = times[N - 1];
+    tEnd = p.__keyTime(N - 1);
     if (t <= tEnd) return p.value;
     if (dur !== undefined && dur > 0) tStart = tEnd - dur;
-    else if (n > 0 && N - 1 - n >= 0) tStart = times[N - 1 - n];
-    else tStart = times[0];
+    else if (n > 0 && N - 1 - n >= 0) tStart = p.__keyTime(N - 1 - n);
+    else tStart = p.__keyTime(0);
   } else {
-    tStart = times[0];
+    tStart = p.__keyTime(0);
     if (t >= tStart) return p.value;
     if (dur !== undefined && dur > 0) tEnd = tStart + dur;
-    else if (n > 0 && n < N) tEnd = times[n];
-    else tEnd = times[N - 1];
+    else if (n > 0 && n < N) tEnd = p.__keyTime(n);
+    else tEnd = p.__keyTime(N - 1);
   }
   var d = tEnd - tStart;
   if (type === 'continue') {
@@ -987,6 +988,11 @@ Prop.prototype = {
     if (typeof info[4] !== 'number') return info[4];
     return info.__times || (info.__times = __h(__PKEY, this.__c, this.__l, this.__p, 0));
   },
+  __keyTime: function (i) {
+    // Keep array property coercion for non-numeric loop arguments.
+    if (typeof this.__info[4] !== 'number' || !Number.isInteger(i)) return this.__keyTimes[i];
+    return __h(__PTIME, this.__c, this.__l, this.__p, i);
+  },
   get propertyIndex() { return this.__info[7]; },
   get matchName() { return this.__info[8]; },
   propertyGroup: function (n) { return __ancestor(this.__c, this.__l, this.__p, n); },
@@ -1023,6 +1029,10 @@ Prop.prototype = {
     return { time: pair[0], value: this.__wrap(pair[1]), index: n };
   },
   nearestKey: function (t) {
+    if (typeof t === 'number' && typeof this.__info[4] === 'number') {
+      var index = __h(__PNEAREST, this.__c, this.__l, this.__p, t);
+      if (index !== null) return this.key(index);
+    }
     var times = this.__keyTimes;
     if (times.length === 0) __err('Property has no keyframes');
     var best = 0;

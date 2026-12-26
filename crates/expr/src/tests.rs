@@ -1292,7 +1292,7 @@ fn keyed_wiggle_and_dynamic_key_reads_only_convert_requested_values() {
 
 #[test]
 fn predicted_properties_use_current_key_histories_and_reversed_times() {
-    use crate::host::KEY_VALUES;
+    use crate::host::{KEY_TIMELINES, KEY_VALUES};
     let mut f = fx();
     let layer = f.layer_mut(f.a);
     layer.start_time = secs(2.0);
@@ -1302,11 +1302,27 @@ fn predicted_properties_use_current_key_histories_and_reversed_times() {
     assert_close!(read(&f), 1190.0);
     f.layer_mut(f.a).props.prop_mut(ROT).unwrap().keys[1].value = Value::Scalar(53.0);
     KEY_VALUES.set(0);
+    KEY_TIMELINES.set(0);
     assert_close!(read(&f), 1153.0);
     assert_eq!(KEY_VALUES.get(), 2, "nearest key keeps the first key on a tie");
     KEY_VALUES.set(0);
     f.num("loopOut()", 3.0);
-    assert_eq!(KEY_VALUES.get(), 0, "loop endpoints need times, not every key value");
+    assert_eq!(KEY_VALUES.get(), 0, "loop endpoints need only times");
+    assert_eq!(KEY_TIMELINES.get(), 0, "numeric nearest and loop reads need no timeline array");
+    assert_close!(f.num("nearestKey('1.2').value", 0.0), 53.0);
+    assert_close!(f.num("nearestKey(1.2).value", 0.0), 53.0);
+}
+
+#[test]
+fn nested_expressions_keep_their_own_history_across_retries() {
+    let mut f = fx();
+    f.layer_mut(f.b).props.prop_mut(OPA).unwrap().keys =
+        vec![Keyframe::new(secs(0.0), Value::Scalar(13.0)), Keyframe::new(secs(2.0), Value::Scalar(31.0))];
+    f.set_expr(f.b, OPA, "key(1).value + key(numKeys).value");
+    let text = "key(2).value + thisComp.layer('B').opacity.value + key(1).value";
+    assert_close!(f.num(text, 0.25), 134.0);
+    f.layer_mut(f.b).props.prop_mut(OPA).unwrap().keys[0].value = Value::Scalar(23.0);
+    assert_close!(f.num(text, 0.25), 144.0);
 }
 
 #[test]

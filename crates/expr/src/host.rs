@@ -230,12 +230,28 @@ pub fn value_resp(v: &Value, dims: usize) -> Resp {
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static KEY_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static KEY_TIMELINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn key_value(value: &Value, dims: usize) -> Resp {
     #[cfg(test)]
     KEY_VALUES.with(|n| n.set(n.get() + 1));
     value_resp(value, dims)
+}
+
+fn key_times(layer: &Layer, prop: &Property) -> Resp {
+    #[cfg(test)]
+    if !prop.keys.is_empty() {
+        KEY_TIMELINES.with(|n| n.set(n.get() + 1));
+    }
+    Resp::nums(prop.keys.iter().map(|k| layer.comp_time(k.time).seconds()))
+}
+
+pub(crate) enum KeyRead {
+    Timeline,
+    Pair(usize),
+    Time(usize),
+    Nearest(f64),
 }
 
 /// An immutable property history pinned only for the current evaluation.
@@ -254,15 +270,33 @@ impl KeySource {
         Some(Self { layer: Arc::clone(owner), uid: prop.uid })
     }
 
-    /// Zero requests just the timeline. A one-based index requests one
-    /// time/value pair in the original key order, including reversed layers.
-    pub(crate) fn read(&self, index: usize) -> Option<Resp> {
+    /// Keep the original order, even for reversed layers and tied times.
+    pub(crate) fn read(&self, request: KeyRead) -> Option<Resp> {
         let p = self.layer.props.find(self.uid)?;
-        if index == 0 {
-            return Some(Resp::nums(p.keys.iter().map(|k| self.layer.comp_time(k.time).seconds())));
-        }
-        let key = p.keys.get(index - 1)?;
-        Some(Resp::List(vec![Resp::Num(self.layer.comp_time(key.time).seconds()), key_value(&key.value, prop_dims(&self.layer, p))]))
+        let seconds = |time| self.layer.comp_time(time).seconds();
+        Some(match request {
+            KeyRead::Timeline => key_times(&self.layer, p),
+            KeyRead::Pair(index) => {
+                let key = p.keys.get(index)?;
+                Resp::List(vec![Resp::Num(seconds(key.time)), key_value(&key.value, prop_dims(&self.layer, p))])
+            }
+            KeyRead::Time(index) => Resp::Num(seconds(p.keys.get(index)?.time)),
+            KeyRead::Nearest(t) => {
+                // Leave oversized searches to the original guarded JS loop.
+                if p.keys.len() as u64 > crate::runtime::LOOP_LIMIT {
+                    return None;
+                }
+                let mut best = 0;
+                let mut distance = (seconds(p.keys.first()?.time) - t).abs();
+                for (i, k) in p.keys.iter().enumerate().skip(1) {
+                    let d = (seconds(k.time) - t).abs();
+                    if d < distance {
+                        (best, distance) = (i, d);
+                    }
+                }
+                Resp::Num((best + 1) as f64)
+            }
+        })
     }
 }
 
@@ -542,7 +576,7 @@ impl<'a> Resolver<'a> {
                     *slot = Some(source);
                     (Resp::Num(p.keys.len() as f64), Resp::Null)
                 } else {
-                    let times = Resp::nums(effective.keys.iter().map(|k| l.comp_time(k.time).seconds()));
+                    let times = key_times(l, &effective);
                     let values = Resp::List(effective.keys.iter().map(|k| key_value(&k.value, dims)).collect());
                     (times, values)
                 };
