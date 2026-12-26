@@ -57,7 +57,13 @@ Constant-quality HEVC and AV1 can also reuse independent groups. For example, an
 in the last group can leave the earlier groups intact. The ordinary software cache checks
 the encoder settings, sample description, frame keys and source records. The host still
 handles audio, track setup and staged publication. The receipt retains the refusal and
-distinguishes partial and complete cache hits. Warm and cold wall time remain unmeasured.
+distinguishes partial and complete cache hits.
+
+On a cold constant-quality HEVC fallback, the existing `EFFECTCRAFT_SPLICE_REPLAY=1`
+option can reuse equal groups of generated solids in the same CPU export. The packet
+planner still checks the input proof, rate mode and closed samples. An earlier disk hit
+takes precedence. The receipt counts packets muxed from this movie separately from
+frames loaded from disk. Warm and cold wall time remain unmeasured.
 
 ## Standalone fleet policy
 

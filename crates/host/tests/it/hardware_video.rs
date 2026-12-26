@@ -673,6 +673,49 @@ fn quality_fallback_remakes_only_the_changed_tail_of_a_matted_movie() {
 }
 
 #[test]
+fn declined_hevc_can_replay_a_cold_hold_then_use_disk_history() {
+    let name = "declined_hevc_can_replay_a_cold_hold_then_use_disk_history";
+    let env = [
+        ("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0"),
+        ("EFFECTCRAFT_TESSERA_REPEATS", "0"),
+        ("EFFECTCRAFT_SPLICE_REPLAY", "1"),
+    ];
+    isolated(name, None, &env, || {
+        let (dir, path) = earlier();
+        let cache = DiskCache::open(dir.path().join("cache"), 1 << 26).unwrap();
+        let (mut project, comp) = project();
+        project.comp_mut(comp).unwrap().layers.truncate(1);
+        let mut om = module(OutputFormat::Hevc);
+        om.keyframe_interval = 5;
+        om.codec.rate_control = RateControlMode::Quality;
+        let run = |enabled: bool| {
+            let mut provider = helper("ok");
+            provider.fallback_history = enabled;
+            let exporter = HardwareExporter::new(provider);
+            let result = export_with_cache(&exporter, &om, &path, None, &mut |_| true, (&project, comp), Some(&cache)).unwrap();
+            cache.flush();
+            (std::fs::read(&path).unwrap(), result.timing.unwrap())
+        };
+
+        let (reference, off) = run(false);
+        assert!(off.packet_replay.is_none() && off.reused_frames == 0);
+        let (cold, first) = run(true);
+        assert!(cold == reference);
+        assert_eq!(first.reused_frames, 0);
+        let replay = first.packet_replay.expect("one fresh group and thirteen equal groups");
+        assert_eq!(replay.muxed_frames, FRAMES - u64::from(om.keyframe_interval));
+        assert_eq!(replay.planned_frames, replay.muxed_frames);
+        assert!(replay.first_miss.is_none());
+
+        // Disk hits own the next schedule. Do not count or emit them twice.
+        let (warm, second) = run(true);
+        assert!(warm == reference);
+        assert!(second.packet_replay.is_none());
+        assert_eq!(second.reused_frames, FRAMES);
+    });
+}
+
+#[test]
 fn incompatible_module_never_starts_the_helper() {
     let (dir, path) = earlier();
     let exporter = HardwareExporter::new(VideoHelperEncoder::new(|| panic!("incompatible request reached the helper")));

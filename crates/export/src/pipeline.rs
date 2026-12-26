@@ -909,6 +909,18 @@ impl<'a> Cx<'a> {
         self.repeat_loaded.fetch_add(frames, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// A configured provider can decline before any picture is drawn.
+    /// Only that path can install Kept for an external HEVC request.
+    /// The refusal alone is insufficient: a local first-submit failure
+    /// is also recorded as a refusal, after speculative rendering.
+    pub(crate) fn allows_builtin_replay(&self) -> bool {
+        self.job.options.hardware.is_none()
+            || (self.output.format == OutputFormat::Hevc
+                && self.output.codec.rate_control == crate::render_queue::RateControlMode::Quality
+                && self.kept.get().is_some()
+                && matches!(self.hardware.get(), Some(Err(_))))
+    }
+
     pub(crate) fn plan_replay(&self, frames: u64) {
         let _ = self.replay_plan.set(frames);
     }
@@ -2344,7 +2356,7 @@ impl<'a> Cx<'a> {
     fn gop_hold_source(&self, comp: &Comp) -> bool {
         use effectcraft_project::{AutoOrient, FrameBlend, GroupKind, ItemKind, LayerSource, Node};
         // (the caller checks that the CPU draws: an attached GPU does not matter)
-        self.job.options.hardware.is_none()
+        self.allows_builtin_replay()
             && self.job.options.strict_footage
             && self.frame_times.is_none()
             && self.project.settings.bit_depth == BitDepth::Bpc8
