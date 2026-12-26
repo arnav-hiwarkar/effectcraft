@@ -207,16 +207,42 @@ impl<'a> WarpSource<'a> {
         let stride = dst.width as usize;
         let band = (bottom - top).div_ceil(rayon::current_num_threads().saturating_mul(4));
         dst.data[top * stride..bottom * stride].par_chunks_mut(stride).enumerate().with_min_len(band).for_each_init(
-            || vec![[0.0; 4]; right - left],
-            |scratch, (i, dst)| {
+            || (vec![[0.0; 4]; right - left], Vec::<RowSpan>::new()),
+            |(scratch, spans), (i, dst)| {
                 let y = top + i;
-                scratch.fill([0.0; 4]);
+                let mut changed = RowSpan::NONE;
                 for (range, row, count) in &rows {
                     if range.contains(&y) {
-                        row.draw(y, scratch, left, &ShutterSum { weight: k, count: *count });
+                        let writes = row.draw(y, scratch, left, &ShutterSum { weight: k, count: *count });
+                        if !changed.include(writes) {
+                            spans.push(changed);
+                            changed = writes;
+                        }
                     }
                 }
-                Image::blend_span(&mut dst[left..right], scratch, (left, y), opts.mode, opts.opacity, opts.seed);
+                // The scratch starts clear. Every write lies inside a returned
+                // span, so clearing those same spans leaves it clear for reuse.
+                // A late pose can bridge two earlier spans. Merge before blending
+                // so even a non-Normal mode is applied only once per pixel.
+                let mut finish = |RowSpan { a, b }| {
+                    let sum = &mut scratch[a - left..b - left];
+                    Image::blend_span(&mut dst[a..b], sum, (a, y), opts.mode, opts.opacity, opts.seed);
+                    sum.fill([0.0; 4]);
+                };
+                if !spans.is_empty() {
+                    spans.push(changed);
+                    spans.sort_unstable_by_key(|s| s.a);
+                    changed = RowSpan::NONE;
+                    for next in spans.drain(..) {
+                        if !changed.include(next) {
+                            finish(changed);
+                            changed = next;
+                        }
+                    }
+                }
+                if changed.a < changed.b {
+                    finish(changed);
+                }
             },
         );
         true
@@ -462,6 +488,19 @@ struct RowSpan {
 
 impl RowSpan {
     const NONE: RowSpan = RowSpan { a: usize::MAX, b: 0 };
+    /// Absorb an empty, touching or overlapping span. Leave a gap to the caller.
+    fn include(&mut self, other: Self) -> bool {
+        if other.a >= other.b {
+            return true;
+        }
+        if self.a < self.b && (self.b < other.a || other.b < self.a) {
+            return false;
+        }
+        self.a = self.a.min(other.a);
+        self.b = self.b.max(other.b);
+        true
+    }
+
     #[inline(always)]
     fn add(&mut self, x: usize) {
         self.a = self.a.min(x);
@@ -1783,6 +1822,35 @@ mod tests {
                     assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
                         "{mode:?} {sampling:?} {w}x{h}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn disjoint_and_bridged_shutter_spans_match_a_full_odd_canvas() {
+        let src = test_image(27, 9, 51);
+        let pose = |x, y, angle, sx| Mat3::translate(vec2(x, y)) * Mat3::rotate_deg(angle) * Mat3::scale(vec2(sx, 1.0));
+        let poses = [
+            pose(60.0, 5.0, 0.0, 1.0),
+            pose(16.0, 5.0, 0.0, 1.0),
+            pose(38.0, 5.0, 0.0, 1.0), // joins the two earlier runs
+            pose(183.5, 9.75, 89.999999, 1.0),
+            pose(145.5, 45.25, 37.0, -1.5),
+            pose(199.0, 82.5, -17.0, 0.2),
+            pose(-50.0, -30.0, 0.0, 1.0),
+        ];
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            let mut sum = Image::new(201, 87);
+            for m in &poses {
+                accumulate_warp(&mut sum, &src, m, sampling, 1.0 / poses.len() as f32);
+            }
+            for mode in [BlendMode::Screen, BlendMode::Dissolve] {
+                let opts = WarpOpts { sampling, mode, opacity: 0.78, seed: 29, clip: None };
+                let mut expected = test_image(201, 87, 71);
+                let mut actual = expected.clone();
+                expected.blend_from(&sum, mode, opts.opacity, opts.seed);
+                assert!(WarpSource::new(&src).blend_shutter(&mut actual, &poses, &opts));
+                assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{mode:?} {sampling:?}");
             }
         }
     }
