@@ -90,8 +90,21 @@ impl Route {
         if pool && !(self.forward && matches!(transfer, Transfer::SequentialSurface)) { Transfer::PooledSurface } else { transfer }
     }
 
-    pub(super) fn parked_contains(&self, target: usize) -> bool {
-        self.parked.iter().any(|window| window.contains(target))
+    pub(super) fn prediction(&self, format: Format, track: &Track, room: usize, slots: usize) -> Option<Batch> {
+        if !self.descending {
+            let batch = Batch::ahead(format, track, self.first, self.frames.len(), room, slots)?;
+            return (!self.parked.iter().any(|window| window.contains(batch.target))).then_some(batch);
+        }
+        // Predict the same run a completed reverse window would earn. Never
+        // split it to fit speculation or evict another layer's seek history.
+        if !self.parked.is_empty() {
+            return None;
+        }
+        let batch = Batch::reverse(format, track, self.first.checked_sub(1)?, room, slots, true)?;
+        let kept = batch.end - batch.target;
+        let combined = self.frames.len() + kept;
+        let bytes = format.bytes();
+        (combined <= slots && combined * bytes <= room.min(4 * WINDOW_LIMIT) && kept * bytes <= 2 * WINDOW_LIMIT).then_some(batch)
     }
 
     // Most recently visited first. Charge the incoming window before keeping
@@ -99,12 +112,44 @@ impl Route {
     fn fit_parked(&mut self, batch: Batch, room: usize, slots: usize) {
         let capacity = slots.min(room.min(4 * WINDOW_LIMIT) / batch.format.bytes());
         let mut free = capacity.saturating_sub(batch.end - batch.target);
-        self.parked.truncate(MAX_PARKED);
+        // Reserve at most one window for a proven short loop. Ties prefer
+        // the most recent position. Keep the list in its original order so
+        // an expired preference cannot manufacture recency on the next miss.
+        let preferred = self
+            .parked
+            .iter()
+            .enumerate()
+            .filter(|(_, window)| window.frames.len() <= free)
+            .filter_map(|(i, window)| Some((self.scrub.reuse_distance(window.first, window.used)?, i)))
+            .min()
+            .map(|(_, i)| i);
+        let mut remaining = MAX_PARKED;
+        if let Some(i) = preferred {
+            free -= self.parked[i].frames.len();
+            remaining -= 1;
+        }
+        let mut index = 0;
         self.parked.retain(|window| {
-            let Some(left) = free.checked_sub(window.frames.len()) else { return false };
-            free = left;
+            let protected = Some(index) == preferred;
+            index += 1;
+            if protected {
+                return true;
+            }
+            if remaining == 0 || window.frames.len() > free {
+                return false;
+            }
+            remaining -= 1;
+            free -= window.frames.len();
             true
         });
+    }
+
+    pub(super) fn lookup(&mut self, target: usize, pool: bool) -> Option<(Arc<VideoFrame>, bool)> {
+        let moved = pool && self.scrub.observe(target);
+        let (hit, forward) = self.cached(target)?;
+        let len = self.frames.len();
+        let reverse = moved && self.descending && len >= 4 && self.used.count_ones() as usize == (len * 3).div_ceil(4);
+        Some((hit, forward || reverse))
     }
 
     pub(super) fn cached(&mut self, target: usize) -> Option<(Arc<VideoFrame>, bool)> {
@@ -183,7 +228,8 @@ impl Route {
     // Called on a demand miss after the old prediction has been retired.
     pub(super) fn demand(&mut self, format: Format, track: &Track, target: usize, room: usize, slots: usize, transfer: Transfer) -> Option<Batch> {
         let pool = matches!(transfer, Transfer::PooledSurface);
-        let reverse = pool && !self.frames.is_empty() && target + 1 == self.first;
+        let stride = pool && self.scrub.reverse_stride(format, room, slots);
+        let reverse = pool && !self.frames.is_empty() && target < self.first && (target + 1 == self.first || stride);
         let batch = if matches!(transfer, Transfer::SingleGopSurface) {
             // Leave the forward suffix available on the first step back, so
             // scrubbing once in either direction can still reuse that window.
@@ -197,7 +243,7 @@ impl Route {
                 Batch::plan(format, track, target, room, slots, transfer)?
             }
         } else if reverse {
-            let sustained = self.descending && self.used.count_ones() as usize == self.frames.len();
+            let sustained = stride || (self.descending && self.used.count_ones() as usize == self.frames.len());
             Batch::reverse(format, track, target, room, slots, sustained)?
         } else {
             let keep = if pool && self.scattered(target) { slots.min(1) } else { slots };
@@ -242,7 +288,7 @@ impl Route {
 #[cfg(test)]
 mod tests {
     use super::{Arc, Batch, Format, Route, Tick, Track, Transfer, VideoFrame, WINDOW_LIMIT};
-    use crate::craft_source::hardware::{Codec, INPUT_LIMIT, isobmff, output};
+    use crate::craft_source::hardware::{Codec, INPUT_LIMIT, isobmff, output, prefetch::Pending};
     use crate::craft_source::tests::generated_h264_movie;
     use craft_frame::PixelData;
 
@@ -483,6 +529,47 @@ mod tests {
     }
 
     #[test]
+    fn repeated_scrub_anchor_survives_a_short_scan_then_ages_out() {
+        let movie = generated_h264_movie(96, 16, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let read = |route: &mut Route, target| {
+            let frame = if let Some((hit, _)) = route.lookup(target, true) {
+                hit
+            } else {
+                let batch = route.demand(format, track, target, WINDOW_LIMIT, 64, Transfer::PooledSurface).unwrap();
+                publish(route, track, batch, target)
+            };
+            check(track, target, &frame);
+            frame
+        };
+        let mut route = Route::default();
+        let anchor = Arc::downgrade(&read(&mut route, 0));
+        read(&mut route, 16);
+        read(&mut route, 0);
+        for target in [32, 48, 64, 80] {
+            read(&mut route, target);
+        }
+        assert!(Arc::ptr_eq(&anchor.upgrade().unwrap(), &read(&mut route, 0)));
+
+        // Visiting distinct pictures, even within one cached run, ages the
+        // old loop. The extra slot must return to ordinary recency order.
+        for target in (48..64).chain([32, 16, 64]) {
+            read(&mut route, target);
+        }
+        assert!(anchor.upgrade().is_none());
+
+        // A hold alone does not demonstrate a return from another position.
+        route.clear();
+        let held = Arc::downgrade(&read(&mut route, 0));
+        for target in [0, 0, 16, 32, 48, 64] {
+            read(&mut route, target);
+        }
+        assert!(held.upgrade().is_none());
+    }
+
+    #[test]
     fn scattered_seeks_stop_downloading_unused_tails_and_recover_on_the_next_step() {
         let movie = generated_h264_movie(80, 16, 0);
         let file = isobmff::open(movie.bytes.as_ref()).unwrap();
@@ -528,6 +615,69 @@ mod tests {
             check(track, target, &frame);
         }
         assert!(hits > track.samples.len() / 2);
+    }
+
+    #[test]
+    fn reverse_prediction_fits_both_windows_and_retires_on_a_turn() {
+        let movie = generated_h264_movie(32, 1, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let bytes = format.bytes();
+        let mut route = Route { descending: true, ..Route::default() };
+        let active = Batch { format, start: 16, download: 16, target: 16, end: 24 };
+        publish(&mut route, track, active, 23);
+        for target in (18..23).rev() {
+            let (frame, predict) = route.lookup(target, true).unwrap();
+            check(track, target, &frame);
+            assert_eq!(predict, target == 18);
+        }
+        let batch = route.prediction(format, track, 24 * bytes, 24).unwrap();
+        let demand = Batch::reverse(format, track, 15, 24 * bytes, 24, true).unwrap();
+        assert_eq!((batch.start, batch.download, batch.end), (demand.start, demand.download, demand.end));
+        assert!(route.prediction(format, track, 24 * bytes - 1, 24).is_none());
+        assert!(route.prediction(format, track, 24 * bytes, 23).is_none());
+        let job = Pending::start(batch, true, |_| Ok(Vec::new())).unwrap();
+        assert!(!job.matches(batch.target, 24 * bytes, 24));
+        assert!(job.matches(15, 24 * bytes, 24));
+        assert!(!job.matches(15, 15 * bytes, 24));
+        route.pending = Some(job);
+        for target in [18, 17, 16] {
+            assert!(!route.lookup(target, true).unwrap().1);
+            assert!(route.pending.is_some());
+        }
+        assert!(!route.lookup(17, true).unwrap().1);
+        assert!(route.pending.is_none());
+    }
+
+    #[test]
+    fn reverse_retime_groups_skipped_pictures_and_a_turn_resumes_forward_reads() {
+        let movie = generated_h264_movie(96, 1, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        let mut starts = 0;
+        let mut requests = 0;
+        for target in (0..96).rev().step_by(2) {
+            requests += 1;
+            let frame = if let Some((hit, predict)) = route.lookup(target, true) {
+                assert!(!predict);
+                hit
+            } else {
+                starts += 1;
+                let batch = route.demand(format, track, target, 4 * WINDOW_LIMIT, 64, Transfer::PooledSurface).unwrap();
+                publish(&mut route, track, batch, target)
+            };
+            check(track, target, &frame);
+            let (held, predict) = route.lookup(target, true).unwrap();
+            assert!(!predict && Arc::ptr_eq(&held, &frame));
+        }
+        assert!(starts * 10 <= requests);
+        assert!(route.lookup(50, true).is_none());
+        let turn = route.demand(format, track, 50, WINDOW_LIMIT, 64, Transfer::PooledSurface).unwrap();
+        assert_eq!(turn.download, 50);
+        assert!(turn.end > 51);
     }
 
     #[test]
