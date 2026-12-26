@@ -7,7 +7,7 @@ use std::sync::Arc;
 use effectcraft_project::render_queue::Channels;
 use effectcraft_project::{BitDepth, Comp};
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420};
-use effectcraft_raster::{Image, over_pixel};
+use effectcraft_raster::{Image, dither_over_at, over_pixel, uniform_dither_over};
 use effectcraft_render::color::Pipe;
 
 use super::{Cx, Last, Proof};
@@ -19,6 +19,7 @@ use crate::encode::{Input, Pixels};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Bytes(Yuv420),
+    Dithered(Yuv420),
     Main10(bool),
 }
 
@@ -26,6 +27,7 @@ impl Mode {
     fn new(depth: BitDepth, input: Input) -> Option<Self> {
         match (depth, input) {
             (BitDepth::Bpc8, Input::Yuv420(to)) if !to.dither => Some(Self::Bytes(to)),
+            (BitDepth::Bpc16 | BitDepth::Bpc32, Input::Yuv420(to)) => Some(Self::Dithered(to)),
             (BitDepth::Bpc16 | BitDepth::Bpc32, Input::Main10 { share_with_gop }) => Some(Self::Main10(share_with_gop)),
             _ => None,
         }
@@ -33,7 +35,7 @@ impl Mode {
 
     fn accepts(self, pixels: &Pixels, w: u32, h: u32) -> bool {
         match (self, pixels) {
-            (Self::Bytes(to), Pixels::Yuv420(mode, frame)) => {
+            (Self::Bytes(to) | Self::Dithered(to), Pixels::Yuv420(mode, frame)) => {
                 to == *mode && (to.codes == Codes420::Ten) == matches!(frame, Frame420::Bits10(_)) && frame.fits(w, h)
             }
             (Self::Main10(false), Pixels::Yuv420(mode, Frame420::Bits10(p))) => *mode == Yuv420::from(Codes420::Ten) && p.fits(w, h),
@@ -84,6 +86,78 @@ impl Grid {
             }
         }
         img
+    }
+
+    /// A coordinate-dependent byte in any phase requires individual cells.
+    /// Split both axes of that tile. Include the previous pose: an old dither
+    /// pattern can agree at the origin and still need erasing elsewhere.
+    fn refine(&mut self, current: &Image, previous: Option<&Image>, bg: [f32; 3]) -> Option<bool> {
+        let mut split_x = vec![false; self.x.len() - 1];
+        let mut split_y = vec![false; self.y.len() - 1];
+        let stride = current.width as usize;
+        for img in previous.into_iter().chain([current]) {
+            for (index, &p) in img.data.iter().enumerate() {
+                if !uniform_dither_over(p, bg) {
+                    split_x[index % stride / 2] = true;
+                    split_y[index / stride / 2] = true;
+                }
+            }
+        }
+        let count = |axis: &[usize], split: &[bool]| -> usize {
+            axis.windows(2).zip(split).map(|(pair, &all)| if all { pair[1] - pair[0] } else { 1 }).sum()
+        };
+        let cols = count(&self.x, &split_x);
+        let rows = count(&self.y, &split_y);
+        // Cap the Cartesian product before allocating, even for disjoint
+        // one-pixel strips. Dense dither belongs on the regular renderer.
+        let canvas = self.x.last()?.checked_mul(*self.y.last()?)?;
+        if cols.checked_mul(rows)? > (canvas / 4).min(16_641) {
+            return None;
+        }
+        if cols == split_x.len() && rows == split_y.len() {
+            return Some(false);
+        }
+        let cuts = |axis: &[usize], split: &[bool]| {
+            let mut result = vec![0];
+            for (pair, &all) in axis.windows(2).zip(split) {
+                if all {
+                    result.extend(pair[0] + 1..pair[1]);
+                }
+                result.push(pair[1]);
+            }
+            result
+        };
+        self.x = cuts(&self.x, &split_x);
+        self.y = cuts(&self.y, &split_y);
+        Some(true)
+    }
+
+    fn dithered(&self, img: &Image, bg: [f32; 3]) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(img.data.len() * 4);
+        for (j, row) in img.data.chunks_exact(img.width as usize).enumerate() {
+            let y = (2 * self.y[j / 2] + j % 2) as u32;
+            for (i, &pixel) in row.iter().enumerate() {
+                let x = (2 * self.x[i / 2] + i % 2) as u32;
+                rgba.extend(dither_over_at(pixel, bg, x, y));
+            }
+        }
+        rgba
+    }
+
+    fn convert(cx: &Cx<'_>, comp: &Comp, old: Option<&[Card]>, now: &[Card], mode: Mode, input: Input) -> Option<(Self, Pixels)> {
+        let pipe = Pipe::of(&cx.project.settings);
+        let mut grid = Self::new(comp.width, comp.height, old.unwrap_or_default(), now);
+        let mut img = grid.image(now, pipe);
+        let small = if matches!(mode, Mode::Dithered(_)) {
+            let prior = old.map(|cards| grid.image(cards, pipe));
+            if grid.refine(&img, prior.as_ref(), comp.background)? {
+                img = grid.image(now, pipe);
+            }
+            input.of_rgba8(grid.dithered(&img, comp.background), img.width, img.height)
+        } else {
+            input.pack(cx, comp, &img, Channels::Rgb, img.width, img.height)
+        };
+        mode.accepts(&small, img.width, img.height).then_some((grid, small))
     }
 
     /// Only the first differing code requires a private copy. On a complete
@@ -225,7 +299,6 @@ impl Cx<'_> {
         // Every pose of the pass is worked out here, the one held before it too.
         let log = self.kept.as_ref().map(|k| k.log());
         let poses = cards(self, tail.as_ref().map(|b| b.frame), ks, log.as_ref())?;
-        let pipe = Pipe::of(&self.project.settings);
         let mut old = if tail.is_some() { Some(poses.first()?.as_slice()) } else { None };
         let mut picture = tail.map(|b| b.picture);
         let mut out = Vec::with_capacity(ks.len());
@@ -236,13 +309,8 @@ impl Cx<'_> {
                 return None;
             }
             if old != Some(now.as_slice()) {
-                let grid = Grid::new(w, h, old.unwrap_or_default(), now);
-                let img = grid.image(now, pipe);
-                let small = input.pack(self, comp, &img, channels, img.width, img.height);
-                if !mode.accepts(&small, img.width, img.height) {
-                    return None;
-                }
-                converted += img.data.len() / 4;
+                let (grid, small) = Grid::convert(self, comp, old, now, mode, input)?;
+                converted += (grid.x.len() - 1) * (grid.y.len() - 1);
                 let next = grid.picture(small, picture.as_ref())?;
                 held += usize::from(picture.as_ref().is_some_and(|p| Arc::ptr_eq(p, &next)));
                 picture = Some(next);
