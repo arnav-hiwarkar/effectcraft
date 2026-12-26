@@ -127,6 +127,7 @@ pub(super) fn claims_bridge(json: &str) -> bool {
             "probe_frames",
             "probe_inputs",
             "b1_probe",
+            "surface_patch_v1",
             "nvenc_cq_probe",
             "live_probe",
             "requested_mode",

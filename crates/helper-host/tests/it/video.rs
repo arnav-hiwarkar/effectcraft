@@ -77,7 +77,7 @@ impl Fake {
     }
 
     fn paired(&self) -> bool {
-        matches!(self.scenario.as_str(), "bounded" | "main10" | "nv12" | "p010le" | "vt_sparse")
+        matches!(self.scenario.as_str(), "bounded" | "main10" | "nv12" | "p010le" | "vt_sparse" | "patch")
     }
 
     fn read_byte(&mut self, at: u64) -> u8 {
@@ -116,7 +116,7 @@ impl Fake {
                 rate_control: vec!["vt_quality_permille".into()],
                 ..caps
             }],
-            "nv12" | "vt_sparse" => vec![caps, EncodeCaps { repeat_surface: true, ..nv12 }],
+            "nv12" | "vt_sparse" | "patch" => vec![caps, EncodeCaps { repeat_surface: true, ..nv12 }],
             "surface_refused" => vec![nv12],
             "p010le" => {
                 vec![EncodeCaps {
@@ -158,6 +158,8 @@ impl Fake {
             ("vt:0", "VideoToolbox")
         } else if self.is("vt_sparse") {
             ("videotoolbox:0", "VideoToolbox")
+        } else if self.is("patch") {
+            ("qsv", "qsv")
         } else if self.scenario.starts_with("drain_") {
             ("nvenc", "nvenc")
         } else {
@@ -237,7 +239,7 @@ impl Fake {
         if self.is("surface_refused") {
             return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::DeviceLost, message: "surface lost".into() });
         }
-        let valid = matches!((self.scenario.as_str(), layout), ("nv12" | "vt_sparse", SurfaceLayout::Nv12) | ("p010le", SurfaceLayout::P010le));
+        let valid = matches!((self.scenario.as_str(), layout), ("nv12" | "vt_sparse" | "patch", SurfaceLayout::Nv12) | ("p010le", SurfaceLayout::P010le));
         let input = self.slots.get(slot as usize).map(|s| s.input);
         let Some(bytes) = input.filter(|_| valid).and_then(|region| self.read_input(region)) else {
             return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Encoder, message: "bad surface request".into() });
@@ -413,6 +415,18 @@ impl Fake {
                 self.slots = open.slots;
                 capped_receipt(open.job, false);
             }
+            VideoRequest::EncodeOpen(open) if self.is("patch") => {
+                self.slots = open.slots;
+                let reply = serde_json::json!({
+                    "op":"encode.opened","job":open.job,"codec_config":"AQID","delay":1,"reorder":0,"hardware":true,
+                    "provider":"qsv","profile":"high","bit_depth":8,"probe_frames":4,"requested_mode":"lp7-vbr","surface_patch_v1":true,
+                    "live_probe":{"kind":"forced_idr","codec":"h264","width":open.width,"height":open.height,"rate":open.rate,"keyint":30,"checked_packets":3},
+                    "requested_rate":{"mode":"vbr","average_kbps":5000,"peak_kbps":10000,"buffer_kbits":10000,"driver_readback":false}
+                });
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{MAGIC}{reply}");
+                let _ = out.flush();
+            }
             VideoRequest::EncodeOpen(open) => {
                 self.slots = open.slots;
                 self.held = None;
@@ -428,6 +442,17 @@ impl Fake {
             }
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, planes),
             VideoRequest::EncodeSurface { job, frame, slot, layout } => self.surface(job, frame, slot, layout),
+            VideoRequest::SurfacePatch { job, frame, slot, previous, spans } => {
+                assert!(self.is("patch"));
+                let (index, mut bytes) = self.held.clone().unwrap();
+                assert_eq!((previous, frame), (index, index + 1));
+                let input = self.slots[slot as usize].input;
+                for [lo, hi] in spans {
+                    let region = Region { offset: input.offset + u64::from(lo), len: u64::from(hi - lo) };
+                    bytes[lo as usize..hi as usize].copy_from_slice(&self.read_input(region).unwrap());
+                }
+                self.answer(job, frame, slot, bytes);
+            }
             VideoRequest::RepeatSurface { job, frame, slot, previous } => {
                 let (index, bytes) = self.held.clone().expect("expected a retained picture");
                 assert_eq!(index, previous);
@@ -690,6 +715,41 @@ fn sparse_vt(exe: &Path) -> Result<bool, VideoError> {
             };
             p.pts == i as i64 && p.dts == p.pts && p.data.last() == Some(&marker)
         }))
+}
+
+// The fake withholds each even reply until the odd request arrives.
+// Neither alternating slot contains a trustworthy complete predecessor.
+fn patched_surfaces(h: &mut VideoHelper) -> Result<bool, VideoError> {
+    let p = EncodeParams { device: "qsv".into(), width: 256, height: 128, ..params() };
+    let job = h.open_encoder_bounded(&p, 8 << 20)?.job;
+    let y = (p.width * p.height) as usize;
+    let base = vec![16; y * 3 / 2];
+    let mut pulse = base.clone();
+    pulse[0] ^= 64;
+    pulse[y + 1] ^= 128;
+    let dense = vec![222; base.len()];
+    let mut tail = dense.clone();
+    *tail.last_mut().unwrap() ^= 1;
+    h.submit_surface(job, &base)?;
+    if !h.supports_surface_patch(job) || h.submit_surface_changes(job, 1, &base, &pulse)?.is_some() {
+        return Ok(false);
+    }
+    for (previous, before, after) in [(0, &base, &pulse), (1, &pulse, &pulse), (2, &pulse, &base)] {
+        let Some(written) = h.submit_surface_changes(job, previous, before, after)? else { return Ok(false) };
+        if (written == 0) != (before == after) || written >= base.len() as u64 {
+            return Ok(false);
+        }
+    }
+    if h.submit_surface_changes(job, 3, &base, &dense)?.is_some() {
+        return Ok(false);
+    }
+    h.submit_surface(job, &dense)?;
+    if h.submit_surface_changes(job, 4, &dense, &tail)?.is_none() {
+        return Ok(false);
+    }
+    let expected = [&base, &pulse, &pulse, &base, &dense, &tail];
+    let output = h.finish(job)?;
+    Ok(output.len() == expected.len() && output.iter().zip(expected).enumerate().all(|(i, (p, data))| p.pts == i as i64 && &p.data == data))
 }
 
 fn mixed_surfaces(h: &mut VideoHelper, ten: bool) -> Result<bool, VideoError> {
@@ -1068,6 +1128,8 @@ pub fn run_checks(exe: &Path) -> bool {
         let result = start(exe, scenario, 5_000).map(|mut h| mixed_surfaces(&mut h, scenario == "p010le"));
         all &= check(&format!("video: mixed {scenario} and planar frames preserve bytes and order through flush"), matches!(result, Ok(Ok(true))), &result);
     }
+    let patch = start(exe, "patch", 5_000).map(|mut h| patched_surfaces(&mut h));
+    all &= check("video: sparse two-slot updates survive a pulse, repeat, full replacement and drain", matches!(patch, Ok(Ok(true))), &patch);
     let refusal = start(exe, "surface_refused", 5_000).map(|mut h| surface_refusal(&mut h));
     all &= check("video: a surface refusal ends the correct job and leaves the helper usable", matches!(refusal, Ok(Ok(true))), &refusal);
 

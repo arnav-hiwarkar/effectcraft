@@ -12,6 +12,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel}
 use std::time::{Duration, Instant};
 
 mod isolation;
+mod patch;
 mod pressure;
 mod probe;
 mod reservation;
@@ -133,6 +134,7 @@ enum Input<'a> {
     Ten([&'a [u16]; 3]),
     Surface(&'a [u8]),
     Repeat(u64),
+    Patch { previous: u64, bytes: &'a [u8], changes: patch::Changes },
 }
 
 // The length check in validate precedes this scan. OR preserves every
@@ -161,6 +163,22 @@ impl Input<'_> {
             Self::Ten(data) => (10, data.map(|p| p.len() as u64)),
             Self::Repeat(previous) => {
                 return if state.previous_surface == Some(*previous) { Ok(()) } else { Err(VideoError::Request("no matching retained surface".into())) };
+            }
+            Self::Patch { previous, bytes, changes } => {
+                if !state.surface_patch || state.previous_surface != Some(*previous) || bytes.len() as u64 != layout.len {
+                    return Err(VideoError::Request("no matching surface for patch".into()));
+                }
+                // Unchanged words came from a validated surface. Recheck
+                // every changed word, including the final chroma pair.
+                if layout.surface_layout() == SurfaceLayout::P010le {
+                    for &[lo, hi] in &changes.spans {
+                        let part = bytes.get(lo as usize..hi as usize).ok_or_else(|| VideoError::Request("invalid patch extent".into()))?;
+                        if part.chunks_exact(2).any(|word| word[0] & 0x3f != 0) {
+                            return Err(VideoError::Request("a P010LE patch has nonzero low six bits".into()));
+                        }
+                    }
+                }
+                return Ok(());
             }
             Self::Surface(bytes) => {
                 let format = layout.surface_layout();
@@ -216,6 +234,8 @@ pub struct BridgeReceipt {
     /// Optional operator-selected speed trial. Effective settings are unknown.
     pub requested_intel: Option<String>,
     requested_mode: Option<String>,
+    #[serde(default)]
+    surface_patch_v1: bool,
     #[serde(default, deserialize_with = "probe::named_object")]
     requested_vaapi: Option<probe::VaapiQueue>,
     probe_inputs: Option<u32>,
@@ -367,6 +387,7 @@ struct JobState {
     picture: PictureLayout,
     surface: bool,
     repeat_surface: bool,
+    surface_patch: bool,
     previous_surface: Option<u64>,
     slots: Vec<Slot>,
     flush: Region,
@@ -642,6 +663,7 @@ impl<'a> VideoHelper<'a> {
         let process_bridge = self.adapter.is_some()
             && device.api.eq_ignore_ascii_case(&p.device)
             && matches!(p.device.as_str(), "nvenc" | "qsv" | "vaapi" | "amf" | "mf");
+        let patch_api = device.api.eq_ignore_ascii_case("amf") || device.api.eq_ignore_ascii_case("qsv");
         let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &build(0), self.start_wait())).transpose()?;
         let over_budget =
             || VideoError::Job { code: ErrorCode::Unsupported, message: format!("the video job needs more than {max_exchange_bytes} bytes of exchange space") };
@@ -725,6 +747,10 @@ impl<'a> VideoHelper<'a> {
                 picture,
                 surface,
                 repeat_surface,
+                surface_patch: repeat_surface
+                    && hardware
+                    && patch_api
+                    && opened.bridge.as_ref().is_some_and(|b| b.surface_patch_v1 && b.requested_mode.is_some() && b.provider.eq_ignore_ascii_case(&p.device)),
                 previous_surface: None,
                 slots,
                 flush,
@@ -776,6 +802,30 @@ impl<'a> VideoHelper<'a> {
         self.state.get(&job).is_some_and(|state| state.repeat_surface)
     }
 
+    pub fn supports_surface_patch(&self, job: u64) -> bool {
+        self.state.get(&job).is_some_and(|state| state.surface_patch)
+    }
+
+    /// The caller retains the exact immutable input submitted at `previous`.
+    /// Some returns actual slot bytes written, including zero for a repeat.
+    /// None consumes nothing. A write or dispatch error is terminal.
+    pub fn submit_surface_changes(&mut self, job: u64, previous: u64, prior: &[u8], bytes: &[u8]) -> Result<Option<u64>, VideoError> {
+        // submit_input drains replies and rechecks the same generation.
+        self.alive()?;
+        let state = self.state.get(&job).ok_or_else(|| VideoError::Request("no such video job".into()))?;
+        if !state.surface_patch || state.previous_surface != Some(previous) || bytes.len() as u64 != state.picture.len {
+            return Ok(None);
+        }
+        let Some(changes) = patch::compare(prior, bytes) else { return Ok(None) };
+        let written = changes.bytes;
+        if changes.spans.is_empty() {
+            self.submit_input(job, Input::Repeat(previous))?;
+        } else {
+            self.submit_input(job, Input::Patch { previous, bytes, changes })?;
+        }
+        Ok(Some(written))
+    }
+
     /// Submit another display tick for the last surface. False means the caller
     /// must upload the picture normally. A dispatched request is never retried.
     pub fn repeat_surface(&mut self, job: u64) -> Result<bool, VideoError> {
@@ -801,7 +851,7 @@ impl<'a> VideoHelper<'a> {
                 Err(e) => return Err(VideoError::Request(e.to_string())),
             }
         };
-        let surface = matches!(input, Input::Surface(_) | Input::Repeat(_));
+        let surface = matches!(input, Input::Surface(_) | Input::Repeat(_) | Input::Patch { .. });
         let upload = !matches!(input, Input::Repeat(_));
         let start = Instant::now();
         let sent = self.write_picture(job, frame, slot, input).and_then(|(request, written)| {
@@ -1311,6 +1361,13 @@ impl<'a> VideoHelper<'a> {
         }
         match input {
             Input::Repeat(previous) => return Ok((VideoRequest::RepeatSurface { job, frame, slot, previous }, 0)),
+            Input::Patch { previous, bytes, changes } => {
+                for &[lo, hi] in &changes.spans {
+                    let part = bytes.get(lo as usize..hi as usize).ok_or_else(|| VideoError::Request("surface patch out of range".into()))?;
+                    self.write_at(planes[0].offset + u64::from(lo), part)?;
+                }
+                return Ok((VideoRequest::SurfacePatch { job, frame, slot, previous, spans: changes.spans }, changes.bytes));
+            }
             Input::Surface(bytes) => {
                 let Some(shared) = self.shared.as_mut() else { return Err(VideoError::Helper("the video helper has stopped".into())) };
                 let offset = planes[0].offset;

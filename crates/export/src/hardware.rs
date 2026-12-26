@@ -12,6 +12,7 @@ mod b1;
 mod headers;
 mod hevc_order;
 mod obu;
+mod patch;
 mod planar;
 pub(crate) use obu::next as next_obu;
 
@@ -351,6 +352,15 @@ pub trait HardwareJob: Send {
     fn submit_surface(&mut self, _bytes: &[u8]) -> Result<()> {
         Err(ExportError::Unsupported("no semiplanar transport".into()))
     }
+    /// Can the helper reconstruct changes against the previous surface?
+    fn accepts_surface_changes(&self) -> bool {
+        false
+    }
+    /// Some consumes one frame and reports the actual exchange payload.
+    /// Zero means identical bytes. None asks for a normal full submission.
+    fn submit_surface_changes(&mut self, _previous: u64, _prior: &[u8], _bytes: &[u8]) -> Result<Option<u64>> {
+        Ok(None)
+    }
     /// Submit the preceding immutable surface again at the next display
     /// index. False consumes nothing and requests a normal upload.
     fn repeat_surface(&mut self) -> Result<bool> {
@@ -501,6 +511,8 @@ pub(crate) struct InputTraffic {
     repeated: AtomicU64,
     patch_saved: AtomicU64,
     equal_surfaces: AtomicU64,
+    patches: AtomicU64,
+    surface_saved: AtomicU64,
     expected: u64,
     pixels: u64,
     samples: u64,
@@ -523,7 +535,9 @@ impl InputTraffic {
         let surface = self.surface.load(Ordering::Relaxed);
         let mapped = self.mapped.load(Ordering::Relaxed);
         let repeated = self.repeated.load(Ordering::Relaxed);
-        let saved = self.patch_saved.load(Ordering::Relaxed);
+        let planar_saved = self.patch_saved.load(Ordering::Relaxed);
+        let surface_saved = self.surface_saved.load(Ordering::Relaxed);
+        let saved = planar_saved.saturating_add(surface_saved);
         let accepted = u128::from(planar) + u128::from(surface);
         let (layout, bpp, bytes) = if self.depth == 10 { ("P010LE", "3", u128::from(self.samples) * 2) } else { ("NV12", "1.5", u128::from(self.samples)) };
         let density = if self.samples * 2 == self.pixels * 3 { format!("{bpp} B/px") } else { "ceil-sized chroma".into() };
@@ -540,8 +554,12 @@ impl InputTraffic {
             self.expected,
             self.depth
         );
-        if saved != 0 {
-            summary.push_str(&format!(", {saved} input bytes avoided by planar patches"));
+        if planar_saved != 0 {
+            summary.push_str(&format!(", {planar_saved} input bytes avoided by planar patches"));
+        }
+        if surface_saved != 0 {
+            let count = self.patches.load(Ordering::Relaxed);
+            summary.push_str(&format!(", {count} partial surface uploads ({surface_saved} exchange bytes avoided)"));
         }
         if repeated != 0 {
             let all = accepted + u128::from(repeated);
@@ -631,6 +649,7 @@ pub(crate) struct Hardware<'a> {
     previous: Option<Weak<Pixels>>,
     compare: Option<PackedComparison>,
     planar: Option<planar::Pair>,
+    baseline: Option<patch::Baseline>,
     traffic: Arc<InputTraffic>,
     bit_depth: u8,
     width: u32,
@@ -710,6 +729,11 @@ impl<'a> Hardware<'a> {
             b1: job.b1_vbr().then(b1::Output::default),
             previous: (surfaces && (compare || enabled || job.replayed_surfaces().is_some())).then(Weak::new),
             compare: compare.then(PackedComparison::default),
+            baseline: if surfaces && job.accepts_surface_changes() {
+                patch::Baseline::new(r)
+            } else {
+                None
+            },
             planar: (r.bit_depth == 8 && !job.accepts_surface() && job.retains_planar_pair()).then(planar::Pair::default),
             traffic: Arc::new(InputTraffic { probe: job.encoder_probe(), ..InputTraffic::new(r, job.accepts_surface(), render) }),
             job,
@@ -741,7 +765,10 @@ impl Hardware<'_> {
         } else {
             "external encoder (it does not say that it is hardware)"
         };
-        let description = format!("{what}: {}", self.job.description());
+        let mut description = format!("{what}: {}", self.job.description());
+        if self.baseline.is_some() {
+            description.push_str(", exact surface patch comparison enabled");
+        }
         Receipt { description, traffic: self.traffic.clone(), quality_point: self.job.quality_point() }
     }
 
@@ -879,6 +906,34 @@ impl VideoEncoder for Hardware<'_> {
             let packets = self.job.take_packets()?;
             return self.checked(packets, false);
         }
+        if let Some(baseline) = &self.baseline
+            && index == self.samples.submitted
+            && baseline.accepts(pixels)
+        {
+            let written = if let Some((source, prior, bytes)) = baseline.pair(pixels, index) {
+                self.job.submit_surface_changes(source, prior, bytes)?
+            } else {
+                None
+            };
+            let packets = match written {
+                None => self.encode_with_priors(pixels, index, hints)?,
+                Some(0) => self.retained()?,
+                Some(n) => {
+                    let bytes = self.traffic.pixels * 3 / if self.bit_depth == 10 { 1 } else { 2 };
+                    let saved = bytes.checked_sub(n).ok_or_else(|| ExportError::Encode("invalid surface patch byte count".into()))?;
+                    self.traffic.surface.fetch_add(1, Ordering::Relaxed);
+                    self.traffic.patches.fetch_add(1, Ordering::Relaxed);
+                    self.traffic.surface_saved.fetch_add(saved, Ordering::Relaxed);
+                    self.samples.submitted += 1;
+                    let packets = self.job.take_packets()?;
+                    self.checked(packets, false)?
+                }
+            };
+            if let Some(state) = &mut self.baseline {
+                state.record(pixels, index);
+            }
+            return Ok(packets);
+        }
         if let Some(pair) = &self.planar
             && index == self.samples.submitted
             && let Some(input) = planar::Identity::new(pixels)
@@ -927,6 +982,9 @@ impl VideoEncoder for Hardware<'_> {
     }
     fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
         // A planar or unshared submission also breaks the chain.
+        if let Some(state) = &mut self.baseline {
+            state.clear();
+        }
         if let Some(previous) = &mut self.previous {
             *previous = Weak::new();
         }
