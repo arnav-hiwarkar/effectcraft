@@ -223,7 +223,7 @@ fn frames_patched_from_the_frame_before_match_frames_drawn_whole() {
                     Damage::Rect(c) => {
                         parts += 1;
                         let part = r.comp_region(cid, at(k), c);
-                        for to in [Pack::Straight, Pack::Over([0.2, 0.5, 0.7])] {
+                        for to in [Pack::Straight, Pack::Premultiplied, Pack::Alpha, Pack::Over([0.2, 0.5, 0.7])] {
                             assert!(r.comp_region_packed(cid, at(k), c, to) == part.packed(to), "{what} {depth:?} linear {linear}: bytes of frame {k}");
                         }
                         for (y, row) in part.data.chunks(part.width as usize).enumerate() {
