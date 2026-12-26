@@ -530,6 +530,67 @@ impl OctaveGrid {
         let n = l(slice(0), slice(1), self.fz);
         if noise_type == NOISE_SOFT_LINEAR { 0.5 + (n - 0.5) * SOFT_LINEAR_GAIN } else { n }
     }
+
+    /// The x-filter of every lattice row a band of output rows `y0..y1` reads, both z slices:
+    /// `[dz][lattice row][x]`, from lattice row `first`. The same row filter serves every
+    /// output row in the cell, so a band filters ~1 row per octave instead of one per pixel.
+    fn band_rows(&self, y0: usize, y1: usize, noise_type: u32) -> (Vec<f32>, i32) {
+        let (dy_lo, dy_hi) = match noise_type {
+            0 => (0, 0),
+            1 => (0, 1),
+            NOISE_SOFT_LINEAR => (-1, 1),
+            _ => (-1, 2),
+        };
+        let iys = &self.ys[y0..y1];
+        let first = iys.iter().map(|p| p.0).min().unwrap_or(0) + dy_lo;
+        let last = iys.iter().map(|p| p.0).max().unwrap_or(0) + dy_hi;
+        let rows = (last - first + 1).max(0) as usize;
+        let w = self.xs.len();
+        let mut out = vec![0.0f32; 2 * rows * w];
+        for dz in 0..2 {
+            for r in 0..rows {
+                let gy = (first + r as i32).wrapping_sub(self.gy0) as usize;
+                let src = &self.grid[(dz * self.gh + gy) * self.gw..(dz * self.gh + gy) * self.gw + self.gw];
+                let dst = &mut out[(dz * rows + r) * w..(dz * rows + r) * w + w];
+                for (x, &(ix, tx)) in self.xs.iter().enumerate() {
+                    let c = |dx: i32| src[(ix.wrapping_add(dx).wrapping_sub(self.gx0)) as usize];
+                    dst[x] = match noise_type {
+                        0 => c(0),
+                        1 => c(0) + (c(1) - c(0)) * tx,
+                        NOISE_SOFT_LINEAR => {
+                            let wx = bspline(tx);
+                            wx[0] * c(-1) + wx[1] * c(0) + wx[2] * c(1)
+                        }
+                        _ => catmull(c(-1), c(0), c(1), c(2), tx),
+                    };
+                }
+            }
+        }
+        (out, first)
+    }
+
+    /// [`OctaveGrid::at`] from [`OctaveGrid::band_rows`]: the y-filter and z mix, same order.
+    #[inline]
+    fn at_band(&self, rows: &[f32], first: i32, x: usize, y: usize, noise_type: u32) -> f32 {
+        let (iy, ty) = self.ys[y];
+        let w = self.xs.len();
+        let nrows = rows.len() / (2 * w.max(1));
+        let l = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let slice = |dz: usize| -> f32 {
+            let row = |dy: i32| rows[(dz * nrows + (iy + dy - first) as usize) * w + x];
+            match noise_type {
+                0 => row(0),
+                1 => l(row(0), row(1), ty),
+                NOISE_SOFT_LINEAR => {
+                    let wy = bspline(ty);
+                    wy[0] * row(-1) + wy[1] * row(0) + wy[2] * row(1)
+                }
+                _ => catmull(row(-1), row(0), row(1), row(2), ty),
+            }
+        };
+        let n = l(slice(0), slice(1), self.fz);
+        if noise_type == NOISE_SOFT_LINEAR { 0.5 + (n - 0.5) * SOFT_LINEAR_GAIN } else { n }
+    }
 }
 
 /// The octaves of `fr` over a `width` x `height` picture as lattice grids, when the noise is
@@ -582,6 +643,10 @@ fn octave_grids(fr: &Fractal, width: usize, height: usize) -> Option<Vec<OctaveG
     Some(out)
 }
 
+fn fr_height(grids: &[OctaveGrid]) -> usize {
+    grids.first().map_or(0, |g| g.ys.len())
+}
+
 fn render(ctx: &EffectCtx, mut b: Buf, turbulent: bool) -> Buf {
     let fr = Fractal::from_params(ctx, &b, turbulent);
     let opacity = (ctx.params.f("opacity") as f32 / 100.0).clamp(0.0, 1.0);
@@ -589,18 +654,25 @@ fn render(ctx: &EffectCtx, mut b: Buf, turbulent: bool) -> Buf {
     let blend = ctx.params.f("blend") as f32 / 100.0;
     if let Some(grids) = octave_grids(&fr, b.img.width as usize, b.img.height as usize) {
         let norm: f32 = grids.iter().map(|g| g.amp * g.w).sum();
-        b.img.rows_mut().for_each(|(y, row)| {
-            for (x, px) in row.iter_mut().enumerate() {
-                let (mut sum, mut best) = (0.0f32, 0.0f32);
-                for g in &grids {
-                    let n = shape(fr.kind, g.at(x, y as usize, fr.noise_type));
-                    if fr.kind == 7 {
-                        best = best.max(n * g.amp);
+        let w = b.img.width.max(1) as usize;
+        b.img.data.par_chunks_mut(w * 32).enumerate().for_each(|(band, rows)| {
+            let y0 = band * 32;
+            let y1 = (y0 + rows.len() / w).min(fr_height(&grids));
+            let bands: Vec<_> = grids.iter().map(|g| g.band_rows(y0, y1, fr.noise_type)).collect();
+            for (dy, row) in rows.chunks_mut(w).enumerate() {
+                let y = y0 + dy;
+                for (x, px) in row.iter_mut().enumerate() {
+                    let (mut sum, mut best) = (0.0f32, 0.0f32);
+                    for (g, (brows, first)) in grids.iter().zip(&bands) {
+                        let n = shape(fr.kind, g.at_band(brows, *first, x, y, fr.noise_type));
+                        if fr.kind == 7 {
+                            best = best.max(n * g.amp);
+                        }
+                        sum += n * g.amp * g.w;
                     }
-                    sum += n * g.amp * g.w;
+                    let v = fr.finish(if fr.kind == 7 { best } else { sum / norm.max(1e-6) });
+                    *px = composite(*px, v, opacity, mode, blend);
                 }
-                let v = fr.finish(if fr.kind == 7 { best } else { sum / norm.max(1e-6) });
-                *px = composite(*px, v, opacity, mode, blend);
             }
         });
         return b;
@@ -703,6 +775,10 @@ mod tests {
                         }
                         let got = if kind == 7 { best } else { sum / norm.max(1e-6) };
                         assert_eq!(got.to_bits(), fr.raw(x as f32 + 0.5, y as f32 + 0.5).to_bits(), "type {noise_type} kind {kind} at ({x}, {y})");
+                        for g in &grids {
+                            let (rows, first) = g.band_rows(y / 32 * 32, (y / 32 * 32 + 32).min(180), noise_type);
+                            assert_eq!(g.at_band(&rows, first, x, y, noise_type).to_bits(), g.at(x, y, noise_type).to_bits(), "band type {noise_type} at ({x}, {y})");
+                        }
                     }
                 }
             }
