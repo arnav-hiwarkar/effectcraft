@@ -100,10 +100,16 @@ pub fn whole(v: f32) -> u32 {
 }
 
 /// A colour or alpha value as a byte, rounded half up (NaN → 0).
-#[allow(clippy::manual_clamp)] // max/min map NaN to 0; clamp would keep NaN
 #[inline(always)]
 fn byte(v: f32) -> u32 {
-    whole(v.max(0.0).min(1.0) * 255.0 + 0.5)
+    byte_with(v, 0.5)
+}
+
+/// A colour or alpha value as a byte, rounded down after adding `up`, 0 to below 1 (NaN → 0).
+#[allow(clippy::manual_clamp)] // max/min map NaN to 0; clamp would keep NaN
+#[inline(always)]
+fn byte_with(v: f32, up: f32) -> u32 {
+    whole(v.max(0.0).min(1.0) * 255.0 + up)
 }
 
 /// How pixels become 8-bit RGBA.
@@ -166,6 +172,41 @@ fn pack(px: &[Px], out: &mut [u8], f: impl Fn(&Px) -> [u32; 4]) {
     }
     for (o, p) in rest_bytes.as_chunks_mut::<4>().0.iter_mut().zip(rest) {
         *o = f(p).map(|v| v as u8);
+    }
+}
+
+/// The bytes of a row of pixels whose colour is dithered ([`dither_u8`]) by its place in the row and
+/// `y`, and whose alpha is rounded (NaN → 0). `f` gives the straight values to write.
+#[inline(always)]
+fn dither_row(px: &[Px], out: &mut [u8], y: u32, f: impl Fn(&Px) -> Px) {
+    let (out, _) = out.as_chunks_mut::<4>();
+    let blocks = px.len() / DITHERED * DITHERED;
+    let ((px, px_rest), (out, out_rest)) = (px.split_at(blocks), out.split_at_mut(blocks));
+    dither_blocks::<DITHERED>(px, out, [0, y], &f);
+    dither_blocks::<1>(px_rest, out_rest, [blocks as u32, y], &f);
+}
+
+/// Pixels dithered together.
+const DITHERED: usize = 8;
+
+/// [`dither_row`] in blocks of `N` pixels, from `(x, y)` on.
+#[inline(always)]
+fn dither_blocks<const N: usize>(px: &[Px], out: &mut [[u8; 4]], [x, y]: [u32; 2], f: &impl Fn(&Px) -> Px) {
+    for ((x, px), out) in (x..).step_by(N).zip(px.as_chunks::<N>().0).zip(out.as_chunks_mut::<N>().0) {
+        let mut up = [0.0; N];
+        for (i, up) in up.iter_mut().enumerate() {
+            *up = dither_threshold(x + i as u32, y);
+        }
+        let mut codes = [[0; 4]; N];
+        for ((codes, p), up) in codes.iter_mut().zip(px).zip(up) {
+            let (v, up) = (f(p), [up, up, up, 0.5]);
+            for c in 0..4 {
+                codes[c] = byte_with(v[c], up[c]);
+            }
+        }
+        for (out, codes) in out.as_flattened_mut().iter_mut().zip(codes.as_flattened()) {
+            *out = *codes as u8;
+        }
     }
 }
 
@@ -462,13 +503,9 @@ impl Image {
     }
     /// [`Image::to_rgba8`] with the colour dithered ([`dither_u8`]); alpha is rounded.
     pub fn to_rgba8_dithered(&self) -> Vec<u8> {
-        self.map_rgba8(|o, p, x, y| {
-            let a = p[3].clamp(0.0, 1.0);
-            let inv = if a > 0.0 { 1.0 / p[3] } else { 0.0 };
-            for c in 0..3 {
-                o[c] = dither_u8(p[c] * inv, x, y);
-            }
-            o[3] = (a * 255.0 + 0.5) as u8;
+        self.dithered(|p| {
+            let inv = if p[3] > 0.0 { 1.0 / p[3] } else { 0.0 };
+            [p[0] * inv, p[1] * inv, p[2] * inv, p[3]]
         })
     }
     /// Composite over an opaque background colour and return opaque 8-bit RGBA.
@@ -477,12 +514,9 @@ impl Image {
     }
     /// [`Image::to_rgba8_over`] with the colour dithered ([`dither_u8`]).
     pub fn to_rgba8_over_dithered(&self, bg: [f32; 3]) -> Vec<u8> {
-        self.map_rgba8(|o, p, x, y| {
+        self.dithered(|p| {
             let k = 1.0 - p[3].clamp(0.0, 1.0);
-            for c in 0..3 {
-                o[c] = dither_u8(p[c] + bg[c] * k, x, y);
-            }
-            o[3] = 255;
+            [p[0] + bg[0] * k, p[1] + bg[1] * k, p[2] + bg[2] * k, 1.0]
         })
     }
     /// 8-bit RGBA, row-parallel.
@@ -492,15 +526,11 @@ impl Image {
         out.par_chunks_mut(w * 4).zip(self.data.par_chunks(w)).for_each(|(o, row)| to.write(row, o));
         out
     }
-    /// 8-bit RGBA with each pixel written by `f` (given its x and y), row-parallel.
-    fn map_rgba8(&self, f: impl Fn(&mut [u8; 4], &Px, u32, u32) + Sync) -> Vec<u8> {
+    /// 8-bit RGBA of the straight values `f` makes of each pixel ([`dither_row`]), row-parallel.
+    fn dithered(&self, f: impl Fn(&Px) -> Px + Sync) -> Vec<u8> {
         let mut out = vec![0u8; self.data.len() * 4];
         let w = self.width.max(1) as usize;
-        out.par_chunks_mut(w * 4).zip(self.data.par_chunks(w)).enumerate().for_each(|(y, (o, row))| {
-            for (x, (o, p)) in o.as_chunks_mut::<4>().0.iter_mut().zip(row).enumerate() {
-                f(o, p, x as u32, y as u32);
-            }
-        });
+        out.par_chunks_mut(w * 4).zip(self.data.par_chunks(w)).enumerate().for_each(|(y, (o, row))| dither_row(row, o, y as u32, &f));
         out
     }
     /// From straight-alpha 8-bit RGBA. If `rgba` is shorter than `width * height * 4`, the
@@ -585,9 +615,14 @@ const DITHER_SEED: u32 = 0x5bd1_e995;
 #[inline]
 pub fn dither_u8(v: f32, x: u32, y: u32) -> u8 {
     let s = v.clamp(0.0, 1.0) * 255.0;
-    // The threshold stays inside (1e-4, 1 - 1e-4) so float error on an exact code can't flip it.
-    let t = hash_noise(x, y, DITHER_SEED) * (1.0 - 2e-4) + 1e-4;
-    (s + t).floor() as u8
+    (s + dither_threshold(x, y)).floor() as u8
+}
+
+/// What [`dither_u8`] adds to a value before rounding it down. It stays inside (1e-4, 1 - 1e-4) so
+/// float error on an exact code can't flip it.
+#[inline(always)]
+fn dither_threshold(x: u32, y: u32) -> f32 {
+    hash_noise(x, y, DITHER_SEED) * (1.0 - 2e-4) + 1e-4
 }
 
 /// A single-channel coverage mask.
@@ -693,6 +728,38 @@ mod tests {
         let img = Image::from_rgba8(2, 2, &src);
         assert_eq!(img.to_rgba8_dithered(), img.to_rgba8());
         assert_eq!(img.to_rgba8_over_dithered([0.0; 3]), img.to_rgba8_over([0.0; 3]));
+    }
+
+    /// The dithered rows hold the bytes [`dither_u8`] gives one value at a time, whatever the values.
+    #[test]
+    fn dithered_rows_match_single_values() {
+        let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 0.0, 1.0, 1.0 + f32::EPSILON, -1e-9, 1e-40, 3e38, 0.5 / 255.0, 254.99999 / 255.0];
+        let mut n = 0;
+        let mut value = || {
+            n += 1;
+            let v = hash_noise(n, 1, 7);
+            match hash_noise(n, 2, 7) {
+                k if k < 0.1 => odd[(v * odd.len() as f32) as usize],
+                k if k < 0.3 => (v * 255.0).round() / 255.0,
+                k if k < 0.4 => v * 4.0 - 2.0,
+                _ => v,
+            }
+        };
+        for (w, h) in [(1, 1), (3, 5), (8, 2), (31, 9), (257, 40)] {
+            let mut img = Image::new(w, h);
+            img.data.fill_with(|| [value(), value(), value(), value()]);
+            for bg in [[0.0; 3], [0.2, 1.0, 0.7], [f32::NAN, f32::INFINITY, -1.0]] {
+                let (over, straight) = (img.to_rgba8_over_dithered(bg), img.to_rgba8_dithered());
+                for (i, p) in img.data.iter().enumerate() {
+                    let (x, y) = (i as u32 % w, i as u32 / w);
+                    let (a, inv) = (p[3].clamp(0.0, 1.0), if p[3] > 0.0 { 1.0 / p[3] } else { 0.0 });
+                    let want = |c: usize| if c < 3 { dither_u8(p[c] + bg[c] * (1.0 - a), x, y) } else { 255 };
+                    assert_eq!(over[i * 4..][..4], [0, 1, 2, 3].map(want), "{p:?} over {bg:?} at ({x}, {y})");
+                    let want = |c: usize| if c < 3 { dither_u8(p[c] * inv, x, y) } else { (a * 255.0 + 0.5) as u8 };
+                    assert_eq!(straight[i * 4..][..4], [0, 1, 2, 3].map(want), "{p:?} at ({x}, {y})");
+                }
+            }
+        }
     }
 
     #[test]
