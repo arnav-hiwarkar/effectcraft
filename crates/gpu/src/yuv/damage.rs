@@ -231,6 +231,19 @@ mod tests {
             assert!(cropped.texture_reads - after.texture_reads < after.texture_reads - before.texture_reads);
             assert_eq!(submit(times[1]).finish().unwrap(), want[1]);
             assert!(tiled.ctx.packed_movie_traffic().held_pixels > cropped.held_pixels);
+
+            // Lose all compositor history while the returned slot still contains B.
+            // The old and new card bounds both fit the final 64×16 group, clipped
+            // to 33×13 luma pixels and 17×7 chroma cells at the odd corner.
+            *tiled.ctx.damage.as_ref().unwrap().lock().unwrap() = None;
+            let lost = tiled.ctx.packed_movie_traffic();
+            assert_eq!(submit(times[2]).finish().unwrap(), want[2]);
+            let recovered = tiled.ctx.packed_movie_traffic();
+            let written = recovered.storage_writes - lost.storage_writes;
+            let padding = recovered.padding - lost.padding;
+            let sample_bytes = if codes == Codes420::Ten { 2 } else { 1 };
+            assert_eq!(written - padding, sample_bytes * (33 * 13 + 2 * 17 * 7));
+            assert_eq!(recovered.map_bytes - lost.map_bytes, mapped);
             assert_eq!(b.finish().unwrap(), want[1]);
         }
     }
