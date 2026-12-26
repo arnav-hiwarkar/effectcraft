@@ -171,6 +171,9 @@ pub enum VideoRequest {
     /// Same immutable source as the immediately preceding surface. Only the output slot is used.
     #[serde(rename = "encode.repeat_surface")]
     RepeatSurface { job: u64, frame: u64, slot: u32, previous: u64 },
+    /// Sorted byte ranges relative to the start of the current input slot.
+    #[serde(rename = "encode.surface_patch")]
+    SurfacePatch { job: u64, frame: u64, slot: u32, previous: u64, spans: Vec<[u32; 2]> },
     #[serde(rename = "encode.flush")]
     EncodeFlush { job: u64, out: Region },
     #[serde(rename = "encode.close")]

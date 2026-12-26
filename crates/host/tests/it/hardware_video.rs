@@ -101,7 +101,9 @@ impl StandIn {
             VideoRequest::Hello { frames, .. } => self.hello(&frames),
             VideoRequest::EncodeOpen(open) => self.open(open),
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, &planes),
-            VideoRequest::EncodeSurface { job, frame, .. } | VideoRequest::RepeatSurface { job, frame, .. } => {
+            VideoRequest::EncodeSurface { job, frame, .. }
+            | VideoRequest::SurfacePatch { job, frame, .. }
+            | VideoRequest::RepeatSurface { job, frame, .. } => {
                 say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Unsupported, message: "only planar input was advertised".into() });
             }
             VideoRequest::EncodeFlush { job, out } => self.flush(job, out),

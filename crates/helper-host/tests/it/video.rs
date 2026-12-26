@@ -296,6 +296,7 @@ impl Fake {
             }
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, planes),
             VideoRequest::EncodeSurface { job, frame, slot, layout } => self.surface(job, frame, slot, layout),
+            VideoRequest::SurfacePatch { .. } => panic!("this helper did not negotiate patch input"),
             VideoRequest::RepeatSurface { job, frame, slot, previous } => {
                 let (index, bytes) = self.held.clone().expect("expected a retained picture");
                 assert_eq!(index, previous);
