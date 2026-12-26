@@ -78,10 +78,13 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let mut blocks = vec![];
     // RGB, or the alpha matte alone (Channels: Alpha); AV1 in WebM carries no alpha track.
     let channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
+    let held = crate::pipeline::Held::places(gops.places());
+    let image = |_, img: effectcraft_raster::Image| job.pixels(&img, comp, channels, w, h);
+    let render = async |ks| job.shared(comp, ks, &held, (channels, w, h), |_, px| px, async |ks| job.frames(comp, ks, image).await).await;
     let mut i = 0;
     while i < total {
         let end = (i + batch).min(total);
-        let packets = gops.batch(job, comp, i..end, |_, img| job.pixels(&img, comp, channels, w, h), |enc, px, k| encode_gop_frame(enc, px, k)).await?;
+        let packets = gops.batch(job, i..end, &render, |enc, px, k| encode_gop_frame(enc, px, k)).await?;
         for (k, p) in (i..end).zip(packets) {
             blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
         }

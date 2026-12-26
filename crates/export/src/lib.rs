@@ -431,6 +431,7 @@ fn first_frame_number(job: &Job, comp: &Comp) -> i64 {
 }
 
 async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
+    use rayon::prelude::*;
     let f0 = first_frame_number(cx, comp);
     let fmt = cx.output.format;
     let channels = match cx.output.channels {
@@ -441,21 +442,70 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     // All frames in a batch borrow the same previous PNG. Budget a second
     // pair until every write has succeeded and the replacement can take over.
     let mut reuse = reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total);
+    let mut held: Option<(u64, Vec<u8>)> = None;
+    let pictures = pipeline::Held::new();
     let mut bytes = 0u64;
     let mut i = 0;
     while i < st.total {
-        let end = (i + batch).min(st.total);
+        // (finished pictures count towards the frames held at once, too; the compositor is chosen
+        // by timing the first frames, which takes all of them)
+        let end = (i + cx.choice().and_then(|_| cx.cpu_cap()).map_or(batch, |cap| batch.min(cap.max(1) as u64))).min(st.total);
         let ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
+        let all = ks.clone();
+        // Frames that show one picture are one file's bytes, written once per frame. (A strict
+        // job into memory writes as it encodes, each file on its own budget.)
+        let streamed = cx.sink.is_some() && cx.options.strict_footage;
+        let runs = if streamed { ks.iter().map(|k| (None, vec![*k])).collect() } else { cx.timed(pipeline::Stage::Render, || cx.runs(comp, &ks)) };
+        let write_all = |run: &[u64], data: &[u8]| -> Result<u64> {
+            run.iter().map(|k| cx.write_frame(&cx.place(&sequence_path(cx.path, f0 + *k as i64), data.len() as u64), data)).sum()
+        };
+        let going_on = held.take().filter(|(key, _)| runs.first().is_some_and(|(k, _)| *k == Some(*key)));
+        if let (Some((_, data)), Some((_, run))) = (&going_on, runs.first()) {
+            bytes += cx.timed(pipeline::Stage::Render, || write_all(run, data))?;
+        }
+        let runs = &runs[usize::from(going_on.is_some())..];
+        let run_of = |k: u64| runs.iter().find(|(_, run)| run.first() == Some(&k)).map_or(&[] as &[u64], |(_, run)| run);
+        // The bytes of a last run long enough to go on in the next batch.
+        let kept = std::sync::OnceLock::new();
+        let last_run = runs.last().filter(|(_, run)| run.len() > 1).and_then(|(key, run)| Some(((*key)?, *run.first()?)));
+        let keep = |k: u64, data: Vec<u8>| {
+            if let Some((key, first)) = last_run
+                && first == k
+            {
+                let _ = kept.set((key, data));
+            }
+        };
+        let ks: Vec<u64> = runs.iter().filter_map(|(_, run)| run.first().copied()).collect();
         let last = ks.last().copied();
         let hit = std::sync::atomic::AtomicBool::new(false);
         // The last frame's pixels and PNG when it missed (`None` inside: too large to keep).
         let staged = std::sync::OnceLock::new();
-        let written: Vec<Result<u64>> = cx
-            .frames(comp, ks, |k, img| {
+        let output = StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality };
+        // Frames of 8-bit pixels that change in part take the rest from the frame before.
+        let parts = pixel_channels(output).filter(|_| !streamed && reuse.is_none() && cx.draws_parts(comp, w, h));
+        let written: Vec<Result<u64>> = if let Some(channels) = parts {
+            let image = |_, img: effectcraft_raster::Image| cx.pixels(&img, comp, channels, w, h);
+            let pixels = cx.shared(comp, all.clone(), &pictures, (channels, w, h), |_, px| px, async |ks| cx.frames(comp, ks, image).await).await;
+            // Do not open a file for a failed draw.
+            check_vector_draw(&cx.vector_failure)?;
+            let firsts = all.par_iter().zip(pixels).filter(|(k, _)| !run_of(**k).is_empty());
+            cx.timed(pipeline::Stage::Render, || {
+                firsts
+                    .map(|(k, px)| {
+                        let mut buf = std::io::Cursor::new(Vec::new());
+                        write_pixels(&mut buf, std::sync::Arc::unwrap_or_clone(px), output)?;
+                        let data = buf.into_inner();
+                        let n = write_all(run_of(*k), &data)?;
+                        keep(*k, data);
+                        Ok(n)
+                    })
+                    .collect()
+            })
+        } else {
+            cx.frames(comp, ks, |k, img| {
                 // Do not open a file for a failed draw.
                 check_vector_draw(&cx.vector_failure)?;
                 let path = sequence_path(cx.path, f0 + k as i64);
-                let output = StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality };
                 if cx.sink.is_some() && cx.options.strict_footage {
                     // Charge parallel encoders as they grow, before holding a complete frame.
                     let mut file = cx.create(&path)?;
@@ -467,7 +517,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 }
                 if let Some(slot) = &reuse {
                     let rgba = cx.pixels(&img, comp, channels, w, h);
-                    let write = |data: &[u8]| cx.write_frame(&cx.place(&path, data.len() as u64), data);
+                    let write = |data: &[u8]| write_all(run_of(k), data);
                     if let Some(data) = slot.lookup(&rgba) {
                         let n = write(data)?;
                         hit.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -486,10 +536,13 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 let mut buf = std::io::Cursor::new(Vec::new());
                 write_still(cx, &mut buf, &img, comp, output)?;
                 let data = buf.into_inner();
-                let path = cx.place(&path, data.len() as u64);
-                cx.write_frame(&path, &data)
+                let n = write_all(run_of(k), &data)?;
+                keep(k, data);
+                Ok(n)
             })
-            .await;
+            .await
+        };
+        held = kept.into_inner().or_else(|| going_on.filter(|_| runs.is_empty()));
         for r in written {
             bytes += r?;
         }
@@ -524,6 +577,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     })
 }
 
+#[derive(Clone, Copy)]
 struct StillOutput {
     format: OutputFormat,
     channels: Channels,
@@ -537,8 +591,7 @@ fn write_png(file: impl std::io::Write, data: &[u8], w: u32, h: u32, ct: image::
 }
 
 fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: &Image, comp: &Comp, output: StillOutput) -> Result<()> {
-    let StillOutput { format: fmt, channels, size: (w, h), quality } = output;
-    use image::{ExtendedColorType, ImageEncoder};
+    let StillOutput { format: fmt, channels, size: (w, h), .. } = output;
     match fmt {
         OutputFormat::ExrSequence => {
             // Linear light, premultiplied (the EXR convention); RGB keeps alpha = 1 over the background.
@@ -577,15 +630,35 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: &I
             exr_out::write_rgba(file, &data, (w as usize, h as usize), (om.exr_compression, om.exr_bit_depth), chroma)
                 .map_err(|e| ExportError::Encode(e.to_string()))
         }
+        _ => {
+            let channels = pixel_channels(output).ok_or_else(|| ExportError::Unsupported(format!("{} is not a still format", fmt.label())))?;
+            write_pixels(file, cx.pixels(img, comp, channels, w, h), output)
+        }
+    }
+}
+
+/// The channels of the 8-bit pixels an image file is written from, `None` for formats that keep
+/// finer values.
+fn pixel_channels(output: StillOutput) -> Option<Channels> {
+    match output.format {
+        OutputFormat::JpegSequence if output.channels != Channels::Alpha => Some(Channels::Rgb),
+        OutputFormat::JpegSequence | OutputFormat::PngSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => Some(output.channels),
+        _ => None,
+    }
+}
+
+/// Write one image file from its pixels ([`pixel_channels`]).
+fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: Vec<u8>, output: StillOutput) -> Result<()> {
+    let StillOutput { format: fmt, channels, size: (w, h), quality } = output;
+    use image::{ExtendedColorType, ImageEncoder};
+    match fmt {
         OutputFormat::JpegSequence => {
-            let px = cx.pixels(img, comp, if channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb }, w, h);
             let rgb: Vec<u8> = px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
             image::codecs::jpeg::JpegEncoder::new_with_quality(file, quality.clamp(1, 100))
                 .write_image(&rgb, w, h, ExtendedColorType::Rgb8)
                 .map_err(|e| ExportError::Encode(e.to_string()))
         }
         OutputFormat::PngSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => {
-            let px = cx.pixels(img, comp, channels, w, h);
             let (data, ct) = match channels {
                 Channels::Rgba => (px, ExtendedColorType::Rgba8),
                 Channels::Alpha => (px.as_chunks::<4>().0.iter().map(|p| p[0]).collect(), ExtendedColorType::L8),

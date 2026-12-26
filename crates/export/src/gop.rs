@@ -7,11 +7,10 @@ mod rate;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{Channels, OutputFormat, OutputModule, RateControlMode, WebmVideoCodec};
-use effectcraft_raster::Image;
 use rayon::prelude::*;
 
 use crate::pipeline::{Beside, Stage, catch_encode};
@@ -77,7 +76,7 @@ pub(crate) trait Restart {
 struct Lane<E, P> {
     encoder: E,
     ready: VecDeque<(P, usize)>,
-    probe: Vec<Vec<u8>>,
+    probe: Vec<Arc<Vec<u8>>>,
     stats: Stats,
 }
 
@@ -89,7 +88,7 @@ impl<E: Restart, P> Lane<E, P> {
     fn encode(
         &mut self,
         job: &Cx<'_>,
-        frame: Vec<u8>,
+        frame: Arc<Vec<u8>>,
         index: u64,
         probe: Option<(Plan, u64)>,
         encode: &impl Fn(&mut E, &[u8], u64) -> Result<(P, usize)>,
@@ -163,7 +162,7 @@ pub(crate) struct Gops<E, P> {
     lanes: Vec<Lane<E, P>>,
     keyint: u64,
     total: u64,
-    ahead: BTreeMap<u64, Vec<u8>>,
+    ahead: BTreeMap<u64, Arc<Vec<u8>>>,
     buffered: usize,
     rate: Option<Rate>,
 }
@@ -196,6 +195,11 @@ impl<E: Restart + Send, P: Send> Gops<E, P> {
     /// Frames to take at a time: one after the other they render side by side, one per core.
     pub fn mux_batch(&self) -> u64 {
         if self.active() { MUX_BATCH } else { crate::batch_size() }
+    }
+
+    /// The places in the movie that advance side by side.
+    pub fn places(&self) -> usize {
+        self.lanes.len()
     }
 
     pub fn first(&self) -> &E {
@@ -243,15 +247,14 @@ impl<E: Restart + Send, P: Send> Gops<E, P> {
     async fn advance(
         &mut self,
         job: &Cx<'_>,
-        comp: &Comp,
         k: u64,
         i: usize,
-        render: &(impl Fn(u64, Image) -> Vec<u8> + Send + Sync),
+        render: &impl AsyncFn(Vec<u64>) -> Vec<Arc<Vec<u8>>>,
         encode: &(impl Fn(&mut E, &[u8], u64) -> Result<(P, usize)> + Sync),
     ) -> Result<()> {
         let Schedule { work, missing, next } = self.schedule(k, i);
         if !missing.is_empty() {
-            let pixels = job.frames(comp, missing.clone(), render).await;
+            let pixels = render(missing.clone()).await;
             self.ahead.extend(missing.into_iter().zip(pixels));
             check_stop(job)?;
         }
@@ -263,7 +266,7 @@ impl<E: Restart + Send, P: Send> Gops<E, P> {
         }
         let lanes = &mut self.lanes[i..];
         let (charges, pixels) = job
-            .beside(Beside::shared(), job.frames(comp, next.clone(), render), || {
+            .beside(Beside::shared(), render(next.clone()), || {
                 job.timed(Stage::Encode, || {
                     lanes
                         .par_iter_mut()
@@ -291,9 +294,8 @@ impl<E: Restart + Send, P: Send> Gops<E, P> {
     pub async fn batch(
         &mut self,
         job: &Cx<'_>,
-        comp: &Comp,
         range: Range<u64>,
-        render: impl Fn(u64, Image) -> Vec<u8> + Send + Sync,
+        render: impl AsyncFn(Vec<u64>) -> Vec<Arc<Vec<u8>>>,
         encode: impl Fn(&mut E, &[u8], u64) -> Result<(P, usize)> + Sync,
     ) -> Result<Vec<P>> {
         let count = self.lanes.len() as u64;
@@ -302,7 +304,7 @@ impl<E: Restart + Send, P: Send> Gops<E, P> {
         if job.choice().is_none() && range.start == 0 {
             check_stop(job)?;
             let ks = 0..self.total.min(5);
-            let pixels = job.frames(comp, ks.clone().collect(), &render).await;
+            let pixels = render(ks.clone().collect()).await;
             self.ahead.extend(ks.zip(pixels));
         }
         for k in range {
@@ -311,7 +313,7 @@ impl<E: Restart + Send, P: Send> Gops<E, P> {
             let i = (g % count) as usize;
             while self.lanes[i].ready.is_empty() || !self.lanes[i].probe.is_empty() {
                 check_stop(job)?;
-                self.advance(job, comp, k, i, &render, &encode).await?;
+                self.advance(job, k, i, &render, &encode).await?;
             }
             let (packet, bytes) = self.lanes[i].ready.pop_front().ok_or_else(|| ExportError::Encode("missing GOP packet".into()))?;
             self.buffered -= bytes;
@@ -368,8 +370,8 @@ mod tests {
         }
     }
 
-    fn with_job(mode: RateControlMode, run: impl FnOnce(&Cx<'_>, &Comp, &std::sync::atomic::AtomicBool)) {
-        use effectcraft_project::{ItemKind, Project, render_queue::RenderSettings};
+    fn with_job(mode: RateControlMode, run: impl FnOnce(&Cx<'_>, &std::sync::atomic::AtomicBool)) {
+        use effectcraft_project::{Comp, ItemKind, Project, render_queue::RenderSettings};
         use effectcraft_render::NoFootage;
         use effectcraft_time::{FrameRate, Tick};
 
@@ -394,13 +396,13 @@ mod tests {
             options: crate::JobOptions { stop: Some(&stop), ..Default::default() },
         };
         let cx = Cx::new(&job);
-        run(&cx, cx.comp().unwrap(), &stop);
+        run(&cx, &stop);
     }
 
     #[test]
     fn large_packets_pause_lookahead_and_worker_errors_reach_the_caller() {
         use effectcraft_render::passes::block_on;
-        with_job(RateControlMode::Quality, |cx, comp, _| {
+        with_job(RateControlMode::Quality, |cx, _| {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
             let mut gops = pool.install(|| Gops::new(cx, 4, 16, 16, 13, || Ok(Vec::new()))).unwrap();
             let encode = |seen: &mut Vec<u64>, _: &[u8], k| {
@@ -410,11 +412,11 @@ mod tests {
                 seen.push(k);
                 Ok((k, 128 << 20)) // Charge a large packet without allocating it.
             };
-            let render = |_, _| vec![];
-            assert_eq!(block_on(gops.batch(cx, comp, 0..4, render, encode)).unwrap(), [0, 1, 2, 3]);
+            let render = async |ks: Vec<u64>| ks.iter().map(|_| Arc::default()).collect();
+            assert_eq!(block_on(gops.batch(cx, 0..4, render, encode)).unwrap(), [0, 1, 2, 3]);
             assert_eq!(gops.lanes[1].encoder, [4], "stop after the first oversized packet");
-            assert_eq!(block_on(gops.batch(cx, comp, 4..8, render, encode)).unwrap(), [4, 5, 6, 7]);
-            let err = block_on(gops.batch(cx, comp, 8..9, render, encode));
+            assert_eq!(block_on(gops.batch(cx, 4..8, render, encode)).unwrap(), [4, 5, 6, 7]);
+            let err = block_on(gops.batch(cx, 8..9, render, encode));
             assert!(matches!(err, Err(crate::ExportError::Encode(e)) if e == "last GOP failed"));
         });
     }
@@ -429,7 +431,7 @@ mod tests {
                 Ok(())
             }
         }
-        with_job(RateControlMode::Bitrate, |cx, comp, stop| {
+        with_job(RateControlMode::Bitrate, |cx, stop| {
             // The first probe is on budget. The next two pictures cost
             // more, so a later GOP should get a coarser quantiser.
             let encode = |enc: &mut Mock, px: &[u8], k| {
@@ -438,12 +440,12 @@ mod tests {
                 let bytes = 250. * scale * ((10. - f64::from(enc.0)) / 6.).exp2();
                 Ok(((k, enc.0), bytes.round() as usize))
             };
-            let render = |k, _| vec![k as u8];
+            let render = async |ks: Vec<u64>| ks.iter().map(|k| Arc::new(vec![*k as u8])).collect();
             let run = |n| {
                 let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap();
                 pool.install(|| {
                     let mut gops = Gops::new(cx, 5, 16, 16, 37, || Ok(Mock(0))).unwrap();
-                    block_on(gops.batch(cx, comp, 0..37, render, encode)).unwrap()
+                    block_on(gops.batch(cx, 0..37, render, encode)).unwrap()
                 })
             };
             let one = run(1);
@@ -452,7 +454,7 @@ mod tests {
             assert!(one.iter().take(20).all(|p| p.1 == one[0].1));
             assert!(one[20].1 > one[0].1);
             let mut gops = Gops::new(cx, 5, 16, 16, 37, || Ok(Mock(0))).unwrap();
-            let result = block_on(gops.batch(cx, comp, 0..1, render, |_, _, k| {
+            let result = block_on(gops.batch(cx, 0..1, render, |_, _, k| {
                 stop.store(true, Ordering::Relaxed);
                 Ok((k, 100))
             }));

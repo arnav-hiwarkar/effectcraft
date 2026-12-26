@@ -1,12 +1,15 @@
 use rayon::iter::IntoParallelIterator;
 use std::cell::RefCell;
 
+use effectcraft_raster::warp::{Planned, Warp};
+
+use super::canvas::{Canvas, Source};
 use super::frames::adaptive_samples;
 use super::opts::{LayerTiming, Through};
 use super::{
-    Arc, BlendMode, Buf, Comp, EvalCtx, Image, IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, Layer, LayerSource, Mat3,
-    MatteKind, ParallelIterator, ParallelSlice, ParallelSliceMut, Quality, Region, Renderer, Sampling, Tick, WarpOpts, cache, color, composite_warp_changed,
-    masks, styles, vec2,
+    Arc, BlendMode, Buf, Comp, EvalCtx, Image, IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, ItemKind, Layer, LayerSource,
+    Mat3, MatteKind, ParallelIterator, ParallelSlice, ParallelSliceMut, Quality, Region, Renderer, Sampling, Tick, WarpOpts, cache, color,
+    composite_warp_changed, masks, styles, vec2,
 };
 
 /// Bounded path probes shared by ordinary placement and paired effect-domain travel.
@@ -27,6 +30,7 @@ impl SourceWindow {
 }
 
 /// Blend policy for placing a layer, including optional output-depth quantization.
+#[derive(Clone, Copy)]
 struct PlacementBlend {
     mode: BlendMode,
     opacity: f32,
@@ -606,9 +610,13 @@ impl<'a> Renderer<'a> {
     /// [`Self::place`], returning the target pixels it changed when the warp tracked them (then
     /// also quantised to `quantize` levels; see [`composite_warp_changed`]).
     fn place_changed(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, target: &mut Image, blend: PlacementBlend) -> Option<[u32; 4]> {
+        self.place_at(buf, target, &self.placement(ctx, layer, buf), blend)
+    }
+
+    /// [`Self::place_changed`] where the layer is known to land.
+    fn place_at(&self, buf: &Buf, target: &mut Image, pl: &Placement, blend: PlacementBlend) -> Option<[u32; 4]> {
         let PlacementBlend { mode, opacity, quantize } = blend;
-        let pl = self.placement(ctx, layer, buf);
-        let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: None };
+        let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: self.clip.map(|c| c.to_rect()) };
         if let [m] = pl.matrices.as_slice() {
             return composite_warp_changed(target, &buf.img, m, &opts, quantize);
         }
@@ -623,21 +631,30 @@ impl<'a> Renderer<'a> {
         None
     }
 
-    /// Draw a 2D layer into `canvas`; returns the region it may have changed.
-    pub(crate) fn draw_layer(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Image, blank: bool) -> Region {
+    /// [`Self::draw_layer_on`] an image.
+    pub(crate) fn draw_layer(&self, ctx: &EvalCtx, layer: &Layer, image: &mut Image, blank: bool) -> Region {
+        let mut canvas = Canvas::of(std::mem::replace(image, Image::new(0, 0)));
+        let changed = self.draw_layer_on(ctx, layer, &mut canvas, blank);
+        *image = canvas.finish();
+        changed
+    }
+
+    /// Draw a 2D layer on `canvas`; returns the region it may have changed that is left to
+    /// re-quantise.
+    pub(crate) fn draw_layer_on(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Canvas, blank: bool) -> Region {
         let opacity = ctx.opacity(layer) as f32 * self.opacity_mul;
         if self.quality(layer) == Quality::Wireframe && !layer.switches.adjustment {
-            self.draw_wireframe(ctx, layer, canvas);
+            self.draw_wireframe(ctx, layer, canvas.image());
             return Region::Full;
         }
         if opacity <= 0.0 && !layer.switches.adjustment {
             return Region::Empty;
         }
         if layer.switches.adjustment {
-            self.draw_adjustment(ctx, layer, canvas, opacity);
-            return Region::Full;
+            return self.draw_adjustment(ctx, layer, canvas.image(), opacity);
         }
         if self.paired_effect_motion(ctx, layer) {
+            let canvas = canvas.image();
             let backdrop = canvas.clone();
             let mut accumulated = Image::new(canvas.width, canvas.height);
             let mut sample_canvas = backdrop.clone();
@@ -658,7 +675,7 @@ impl<'a> Renderer<'a> {
         }
         let mut timing = self.profile.map(|_| LayerTiming { depth: self.depth, layer: layer.name.clone(), ..Default::default() });
         let t0 = web_time::Instant::now();
-        let Some(st) = self.styled(ctx, layer, timing.as_mut()) else { return Region::Empty };
+        let Some(st) = self.for_part(ctx, layer).styled(ctx, layer, timing.as_mut()) else { return Region::Empty };
         let st = self.styled_to_blend(st);
         let t1 = web_time::Instant::now();
         let changed = if st.plain {
@@ -666,12 +683,27 @@ impl<'a> Renderer<'a> {
             // footprint is still needed when it doesn't, or when no pixel needs quantising.
             let footprint = self.footprint(ctx, layer, &st.body, opacity, blank);
             let quantize = if footprint == Region::Empty { None } else { self.pipe.levels };
-            match self.composite_layer(ctx, layer, &st.body, canvas, opacity, quantize) {
-                Some(_) if quantize.is_some() => Region::Empty,
-                drawn => narrow(footprint, drawn),
+            let blend = PlacementBlend { mode: layer.blend_mode, opacity, quantize };
+            // (a profile times each layer's drawing)
+            let placed = (!self.has_matte(ctx, layer) && !layer.preserve_transparency && self.profile.is_none()).then(|| self.placement(ctx, layer, &st.body));
+            let later = placed.as_ref().and_then(|pl| self.later(&st, (canvas.width, canvas.height), pl, blend));
+            if let Some(warp) = later {
+                if let Some(warp) = warp {
+                    canvas.draw(*warp);
+                }
+                Region::Empty
+            } else {
+                let drawn = match &placed {
+                    Some(pl) => self.place_at(&st.body, canvas.image(), pl, blend),
+                    None => self.composite_layer(ctx, layer, &st.body, canvas.image(), opacity, quantize),
+                };
+                match drawn {
+                    Some(_) if quantize.is_some() => Region::Empty,
+                    drawn => narrow(footprint, drawn),
+                }
             }
         } else {
-            self.composite_styled(ctx, layer, &st, canvas, opacity);
+            self.composite_styled(ctx, layer, &st, canvas.image(), opacity);
             Region::Full
         };
         if let (Some(prof), Some(mut timing)) = (self.profile, timing) {
@@ -697,6 +729,7 @@ impl<'a> Renderer<'a> {
         let pl = self.styled_placement(ctx, layer, st);
         let (w, h) = (canvas.width, canvas.height);
         let rect = styled_rect(layer, st, &pl, bl.knockout > 0, w, h);
+        let rect = self.clip.map_or(rect, |c| rect.intersect(c));
         // Scratch for the knockout shape and the body/ring shares, reused across sub-samples
         // and only cleared inside `rect` (the only pixels they are drawn on).
         let beside = st.passes.iter().any(|(_, b)| b.coverage == styles::PassCoverage::BodyGap);
@@ -744,6 +777,27 @@ impl<'a> Renderer<'a> {
                 }
             },
         );
+    }
+
+    /// How to place a plain layer on a canvas of `size` once more layers are ready, when that is all
+    /// there is to it. `Some(None)`: there is nothing to draw.
+    fn later(&self, st: &StyledLayer, size: (u32, u32), pl: &Placement, blend: PlacementBlend) -> Option<Option<Box<Warp<Source>>>> {
+        let PlacementBlend { mode, opacity, quantize } = blend;
+        let [m] = pl.matrices.as_slice() else { return None };
+        let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: self.clip.map(|c| c.to_rect()) };
+        // The footprint has nothing to round where the layer's own rounded pixels are copied onto a
+        // clear canvas. Rounding them again changes nothing, and a canvas of bytes takes them.
+        let quantize = quantize.or(self.pipe.levels.filter(|_| Warp::<Source>::is_copy(m, &opts)));
+        let bytes = || self.cache?.bytes_of(st.key?, &st.body);
+        match Warp::plan(size, Source(st.body.clone()), bytes, m, &opts, quantize) {
+            Planned::Later(warp) => Some(Some(warp)),
+            Planned::Nothing => Some(None),
+            Planned::Now(_) => None,
+        }
+    }
+
+    fn has_matte(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some())
     }
 
     /// Composite a plain layer; returns the canvas pixels it changed when they are known (then
@@ -838,12 +892,26 @@ impl<'a> Renderer<'a> {
 
     /// Adjustment layer: effects applied to the comp below, limited to the layer's footprint
     /// and its track matte, and blended back in the layer's blend mode.
-    fn draw_adjustment(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Image, opacity: f32) {
-        let Some(mut foot) = self.source(ctx, layer) else { return };
-        let _ = masks::apply(ctx, layer, &mut foot, self.mask_blur(ctx, layer));
-        let mut matte = Image::new(canvas.width, canvas.height);
-        self.place(ctx, layer, &foot, &mut matte, BlendMode::Normal, 1.0);
-        self.apply_track_matte(ctx, layer, &mut matte, None, None);
+    fn draw_adjustment(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Image, opacity: f32) -> Region {
+        if canvas.data.is_empty() || self.clip.is_some_and(|c| c.x0 >= c.x1 || c.y0 >= c.y1) {
+            return Region::Empty;
+        }
+        let matte = if self.adjusts_all(ctx, layer, canvas) {
+            None
+        } else {
+            let Some(mut foot) = self.source(ctx, layer) else { return Region::Full };
+            let _ = masks::apply(ctx, layer, &mut foot, self.mask_blur(ctx, layer));
+            let mut matte = Image::new(canvas.width, canvas.height);
+            self.place(ctx, layer, &foot, &mut matte, BlendMode::Normal, 1.0);
+            self.apply_track_matte(ctx, layer, &mut matte, None, None);
+            Some(matte)
+        };
+        // (only such layers are drawn in part, see `Renderer::damage`; a run of 3D layers is rounded
+        // to the project's depth once, after its last)
+        if self.clip.is_some() || (self.active_accel().is_none() && !layer.is_3d() && cache::pointwise(layer)) {
+            self.adjust_in_bands(ctx, layer, canvas, matte.as_ref(), opacity);
+            return Region::Empty;
+        }
         let o = self.roi_offset().map(|(x, y, _, _)| [-x, -y]).unwrap_or([0.0; 2]);
         let mut below = Buf { img: canvas.clone(), offset: o, scale: self.opts.scale };
         // Effects run in the working space, not the linear blending space.
@@ -861,24 +929,88 @@ impl<'a> Renderer<'a> {
             color::convert(&mut adjusted.img, &c);
         }
         if adjusted.img.width != canvas.width || adjusted.img.height != canvas.height {
-            return;
+            return Region::Full;
         }
         if layer.blend_mode != BlendMode::Normal {
             // The adjusted comp is a layer in that mode over the comp below, as in After Effects:
             // an adjustment layer with no effects in Screen screens the comp with itself (#2618).
             let mut iso = adjusted.img;
-            iso.data.par_iter_mut().zip(matte.data.par_iter()).for_each(|(p, m)| {
-                for c in p.iter_mut() {
-                    *c *= m[3];
-                }
-            });
+            if let Some(matte) = &matte {
+                iso.data.par_iter_mut().zip(matte.data.par_iter()).for_each(|(p, m)| {
+                    for c in p.iter_mut() {
+                        *c *= m[3];
+                    }
+                });
+            }
             canvas.blend_from(&iso, layer.blend_mode, opacity, layer.id.0 as u32);
-            return;
+            return Region::Full;
         }
-        canvas.data.par_iter_mut().zip(adjusted.img.data.par_iter()).zip(matte.data.par_iter()).for_each(|((c, a), m)| {
-            let k = m[3] * opacity;
+        let covered = |i: usize| matte.as_ref().map_or(1.0, |m| m.data[i][3]);
+        canvas.data.par_iter_mut().zip(adjusted.img.data.par_iter()).enumerate().for_each(|(at, (c, a))| {
+            let k = covered(at) * opacity;
             for i in 0..4 {
                 c[i] += (a[i] - c[i]) * k;
+            }
+        });
+        Region::Full
+    }
+
+    /// Does the adjustment layer cover every canvas pixel fully? The usual one does: a solid of
+    /// the comp's size that was not moved, masked or matted.
+    fn adjusts_all(&self, ctx: &EvalCtx, layer: &Layer, canvas: &Image) -> bool {
+        let LayerSource::Solid { item } = &layer.source else { return false };
+        let Some(ItemKind::Solid(solid)) = self.project.item(*item).map(|i| &i.kind) else { return false };
+        if layer.masks().is_some_and(|m| m.groups().any(|g| g.enabled)) || layer.track_matte.is_some() || self.blurred(ctx, layer) {
+            return false;
+        }
+        let (scale, w, h) = super::pipeline::solid_size(solid.width, solid.height, self.opts.scale);
+        let m = self.window_matrix(ctx, layer, SourceWindow { size: [w, h], offset: [0.0; 2], scale });
+        let spans = |at: f64, size: u32, canvas: u32| at == at.round() && at <= 0.0 && at + f64::from(size) >= f64::from(canvas);
+        let k = &m.0;
+        m.is_affine() && [k[0][0], k[0][1], k[1][0], k[1][1]] == [1.0, 0.0, 0.0, 1.0] && spans(k[0][2], w, canvas.width) && spans(k[1][2], h, canvas.height)
+    }
+
+    /// An adjustment layer whose effects make each pixel of that pixel alone (`cache::pointwise`),
+    /// over the drawn part of `canvas`, rounded to the project's depth: a band of rows at a time,
+    /// from the copy of what is below to the rounding, so that it all stays in the cache.
+    fn adjust_in_bands(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Image, matte: Option<&Image>, opacity: f32) {
+        let r = self.clip.unwrap_or(color::PxRect { x0: 0, y0: 0, x1: canvas.width, y1: canvas.height });
+        let [x0, y0, x1, y1] = [r.x0, r.y0, r.x1, r.y1].map(|v| v as usize);
+        let origin = self.roi_offset().map_or([0.0; 2], |(x, y, _, _)| [-x, -y]);
+        let stride = canvas.width as usize;
+        let band = (y1 - y0).div_ceil(4 * rayon::current_num_threads()).max(32);
+        canvas.data[y0 * stride..y1 * stride].par_chunks_mut(band * stride).enumerate().for_each(|(b, rows)| {
+            let top = y0 + b * band;
+            let mut below = Image { width: r.x1 - r.x0, height: (rows.len() / stride) as u32, data: Vec::with_capacity(rows.len()) };
+            for row in rows.chunks(stride) {
+                below.data.extend_from_slice(&row[x0..x1]);
+            }
+            // Effects run in the working space, not the linear blending space.
+            if let Some(c) = self.pipe.from_blend() {
+                color::convert(&mut below, &c);
+            }
+            let below = Buf { img: below, offset: [origin[0] - x0 as f64, origin[1] - top as f64], scale: self.opts.scale };
+            let mut adjusted = self.apply_effects(ctx, layer, below, true).img;
+            if let Some(c) = self.pipe.to_blend() {
+                color::convert(&mut adjusted, &c);
+            }
+            for (j, (row, adjusted)) in rows.chunks_mut(stride).zip(adjusted.data.chunks(x1 - x0)).enumerate() {
+                let row = &mut row[x0..x1];
+                let mix = |p: &mut [f32; 4], a: &[f32; 4], k: f32| {
+                    for i in 0..4 {
+                        p[i] += (a[i] - p[i]) * k;
+                    }
+                };
+                match matte {
+                    None => row.iter_mut().zip(adjusted).for_each(|(p, a)| mix(p, a, opacity)),
+                    Some(m) => {
+                        let at = (top + j) * stride;
+                        row.iter_mut().zip(adjusted).zip(&m.data[at + x0..at + x1]).for_each(|((p, a), m)| mix(p, a, m[3] * opacity));
+                    }
+                }
+                if let Some(levels) = self.pipe.levels {
+                    effectcraft_raster::quantize_row(row, levels);
+                }
             }
         });
     }
@@ -1027,7 +1159,7 @@ fn knock_out(img: &mut Image, content: &Buf, at: &Placement, sample: usize, k: &
 /// The canvas pixels a styled layer's stack can change at any sub-sample: the union of where its
 /// buffers land (the content too, when it knocks out). A stencil mode clears what lies outside
 /// the layer, so then the whole canvas.
-fn styled_rect(layer: &Layer, st: &StyledLayer, pl: &StyledPlacement, knockout: bool, w: u32, h: u32) -> color::PxRect {
+pub(crate) fn styled_rect(layer: &Layer, st: &StyledLayer, pl: &StyledPlacement, knockout: bool, w: u32, h: u32) -> color::PxRect {
     let full = color::PxRect { x0: 0, y0: 0, x1: w, y1: h };
     if layer.blend_mode.is_stencil() || st.passes.iter().any(|(_, b)| b.mode.is_stencil()) {
         return full;
@@ -1043,7 +1175,7 @@ fn styled_rect(layer: &Layer, st: &StyledLayer, pl: &StyledPlacement, knockout: 
 }
 
 /// Canvas pixels (of `w` × `h`) that `buf` may cover at any of `at`'s sub-samples.
-fn land_rect(at: &Placement, buf: &Buf, w: u32, h: u32) -> color::PxRect {
+pub(crate) fn land_rect(at: &Placement, buf: &Buf, w: u32, h: u32) -> color::PxRect {
     let empty = color::PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
     let (bw, bh) = (buf.img.width as f64, buf.img.height as f64);
     let mut r = empty;
@@ -1062,7 +1194,7 @@ fn land_rect(at: &Placement, buf: &Buf, w: u32, h: u32) -> color::PxRect {
 }
 
 /// The bounding rectangle of two rectangles (an empty one adds nothing).
-fn join_rect(a: color::PxRect, b: color::PxRect) -> color::PxRect {
+pub(crate) fn join_rect(a: color::PxRect, b: color::PxRect) -> color::PxRect {
     if a.x0 >= a.x1 || a.y0 >= a.y1 {
         return b;
     }

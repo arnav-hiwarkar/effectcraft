@@ -11,6 +11,7 @@
 pub mod audio;
 pub mod auto;
 pub mod cache;
+mod canvas;
 pub mod color;
 pub mod disk_cache;
 use color::Region;
@@ -79,6 +80,9 @@ pub struct Renderer<'a> {
     /// proxy or composition proxy) that gave no frame, shared by the frames and nested
     /// renderers of a strict export. Preview leaves this unset.
     pub vector_failure: Option<&'a std::sync::OnceLock<String>>,
+    /// Set once a frame was made without a picture it needs: it may differ from the next frame
+    /// with nothing in the project telling so ([`Renderer::held_key`]).
+    pub partial: Option<&'a std::sync::atomic::AtomicBool>,
     pub project: &'a Project,
     cycle_checks: Option<&'a pipeline::CycleChecks>,
     pub footage: &'a dyn FootageSource,
@@ -96,6 +100,13 @@ pub struct Renderer<'a> {
     pub profile: Option<&'a std::sync::Mutex<Vec<LayerTiming>>>,
     /// GPU backend used when [`RenderOpts::backend`] asks for it.
     pub accel: Option<&'a dyn Accelerator>,
+    /// The part of the frame to draw ([`Renderer::comp_region`]).
+    clip: Option<color::PxRect>,
+    /// Only this part of the picture of this precomp layer is needed.
+    part: Option<(effectcraft_project::LayerId, color::PxRect)>,
+    /// The job this frame is one of, when its frames share the pictures of nested comps: a
+    /// number no other job over the same [`Renderer::cache`] has, for an unchanged project.
+    pub job: Option<u64>,
     /// Current nesting depth (precomp recursion guard).
     depth: usize,
     /// The project's colour pipeline (bit depth, working space, linear blending).

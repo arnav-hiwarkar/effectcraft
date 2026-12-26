@@ -25,12 +25,19 @@ use std::sync::{Arc, Mutex};
 use effectcraft_effects::Buf;
 use effectcraft_keyframe::Value;
 use effectcraft_project::{FootageKind, ItemKind, Layer, LayerSource, Node, PropGroup};
+use effectcraft_raster::Bytes;
 
 use crate::disk_cache::{EntryFiles, SharedVirtualFileId, VirtualFileId, layer_disk_key};
 use crate::eval::EvalCtx;
 use crate::reads::ReadFiles;
 
+mod damage;
 mod dependencies;
+mod held;
+mod nested;
+
+pub(crate) use damage::pointwise;
+pub use damage::{Damage, DrawnRects};
 
 /// Thread-safe, memory-budgeted cache of processed layer buffers, optionally backed by the
 /// persistent [`DiskCache`](crate::disk_cache::DiskCache): a memory miss reads the disk, and
@@ -59,6 +66,10 @@ struct Entry {
     used: u64,
     /// What it took to make (its render, or its read from the disk cache), in microseconds.
     cost_us: u64,
+    /// Asked for again since it was kept.
+    reused: bool,
+    /// Its pixels in bytes, once somebody asked ([`LayerCache::bytes_of`]).
+    whole: Option<Option<Arc<Bytes>>>,
 }
 
 struct Inner {
@@ -80,9 +91,28 @@ struct Inner {
     /// ([`crate::memory::MemoryHolder::refills`]).
     evicted: std::collections::VecDeque<u64>,
     refills: u64,
+    /// What the entries nobody asked for again hold, and may hold ([`LayerCache::limit_unused`]).
+    unused: usize,
+    unused_limit: Option<usize>,
+    /// Keys dropped for that limit with the clock's time then, and the same in that order (at
+    /// most [`UNUSED_KEPT`]).
+    unused_dropped: HashMap<u64, u64>,
+    unused_order: std::collections::VecDeque<(u64, u64)>,
+    /// The clock's time at the start of the latest batches of frames ([`LayerCache::next_batch`]).
+    batches: std::collections::VecDeque<u64>,
+    /// Keys of a job's shared pictures that were too large to keep ([`LayerCache::settled`]).
+    too_large: std::collections::HashSet<u64>,
     /// Miss count through which recent refills suggest a scan larger than RAM.
     scan_until: u64,
 }
+
+/// Keys of buffers dropped for [`LayerCache::limit_unused`] remembered: a loop of more buffers
+/// than this is drawn again each time round.
+const UNUSED_KEPT: usize = 1 << 16;
+
+/// Batches of frames after which a buffer none of them asked for counts as one nobody asked for
+/// again.
+const BATCHES_KEPT: usize = 4;
 
 /// Keys of evicted buffers remembered to tell a refill (#3271).
 const EVICTED_KEPT: usize = 256;
@@ -120,18 +150,22 @@ impl Inner {
         let Some(e) = self.map.get_mut(&key) else { return };
         self.order.remove(&e.last_use);
         e.last_use = now;
+        if !std::mem::replace(&mut e.reused, true) {
+            self.unused = self.unused.saturating_sub(e.bytes);
+        }
         e.used = crate::memory::tick();
         self.order.insert(now, key);
     }
 
     /// Keep `e` under `key` (replacing what was there).
     fn put(&mut self, key: u64, e: Entry) {
+        self.take(key);
         self.order.insert(e.last_use, key);
         self.bytes = self.bytes.saturating_add(e.bytes);
-        if let Some(old) = self.map.insert(key, e) {
-            self.order.remove(&old.last_use);
-            self.bytes = self.bytes.saturating_sub(old.bytes);
+        if !e.reused {
+            self.unused = self.unused.saturating_add(e.bytes);
         }
+        self.map.insert(key, e);
     }
 
     /// Take the entry under `key` out (its bytes no longer counted).
@@ -139,6 +173,9 @@ impl Inner {
         let e = self.map.remove(&key)?;
         self.order.remove(&e.last_use);
         self.bytes = self.bytes.saturating_sub(e.bytes);
+        if !e.reused {
+            self.unused = self.unused.saturating_sub(e.bytes);
+        }
         Some(e)
     }
 
@@ -151,6 +188,22 @@ impl Inner {
         }
         self.evicted.push_back(key);
         e.bytes
+    }
+
+    /// Drop the oldest entries nobody asked for again until they are within their limit.
+    fn evict_unused(&mut self) {
+        while self.unused_limit.is_some_and(|limit| self.unused > limit) {
+            let Some(k) = self.order.values().copied().find(|k| self.map.get(k).is_some_and(|e| !e.reused)) else { break };
+            self.take(k);
+            if self.unused_order.len() >= UNUSED_KEPT
+                && let Some((old, at)) = self.unused_order.pop_front()
+                && self.unused_dropped.get(&old) == Some(&at)
+            {
+                self.unused_dropped.remove(&old);
+            }
+            self.unused_dropped.insert(k, self.clock);
+            self.unused_order.push_back((k, self.clock));
+        }
     }
 
     /// Drop least recently used entries until at most `bytes` are held, remembering their keys.
@@ -195,12 +248,110 @@ impl LayerCache {
                 missed_at: HashMap::new(),
                 evicted: Default::default(),
                 refills: 0,
+                unused: 0,
+                unused_limit: None,
+                unused_dropped: Default::default(),
+                unused_order: Default::default(),
+                batches: Default::default(),
+                too_large: Default::default(),
                 scan_until: 0,
             }),
             disk: Mutex::new(None),
             store: Mutex::new(None),
             virtual_id: Mutex::new(None),
             gate: Mutex::new(None),
+        }
+    }
+
+    /// The limit ([`LayerCache::limit_unused`]) for a cache only one export uses.
+    pub const UNUSED_IN_EXPORT: usize = 256 << 20;
+
+    /// Let buffers nobody has asked for again hold at most `bytes`. An export goes through its
+    /// frames once: what moves is drawn anew for each, and without a limit those buffers fill the
+    /// whole budget. The limit doubles each time a dropped buffer is asked for after all (a comp
+    /// that loops), so such an export soon keeps as much as the budget allows.
+    pub fn limit_unused(&self, bytes: usize) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.unused_limit = Some(bytes);
+            g.evict_unused();
+        }
+    }
+
+    /// An export goes on to its next frames. What several of its frames shared some time ago (a
+    /// moving comp shown many times in each) then counts as unused again: see
+    /// [`LayerCache::limit_unused`].
+    pub fn next_batch(&self) {
+        let Ok(mut g) = self.inner.lock() else { return };
+        let g = &mut *g;
+        g.batches.push_back(g.clock);
+        if g.batches.len() <= BATCHES_KEPT {
+            return;
+        }
+        let before = g.batches.pop_front().unwrap_or(0);
+        for key in g.order.range(..=before).map(|(_, key)| key) {
+            if let Some(e) = g.map.get_mut(key).filter(|e| e.reused) {
+                e.reused = false;
+                g.unused = g.unused.saturating_add(e.bytes);
+            }
+        }
+        g.evict_unused();
+    }
+
+    /// The pixels of `buf`, kept under `key`, in bytes. `None` for a buffer nobody asked for again
+    /// (it would take as long to make them as they save), and one that bytes don't hold.
+    pub(crate) fn bytes_of(&self, key: u64, buf: &Arc<Buf>) -> Option<Arc<Bytes>> {
+        {
+            let mut g = self.inner.lock().ok()?;
+            let e = g.map.get_mut(&key).filter(|e| Arc::ptr_eq(&e.buf, buf))?;
+            if let Some(whole) = &e.whole {
+                return whole.clone();
+            }
+            if !e.reused {
+                return None;
+            }
+            // (one render makes them; others meanwhile do without)
+            e.whole = Some(None);
+        }
+        let whole = Arc::new(Bytes::new(&buf.img)?);
+        let size = whole.size();
+        {
+            let mut g = self.inner.lock().ok()?;
+            let g = &mut *g;
+            let e = g.map.get_mut(&key).filter(|e| Arc::ptr_eq(&e.buf, buf))?;
+            // (the entry may have left and come back meanwhile, and got them from another render)
+            if let Some(Some(whole)) = &e.whole {
+                return Some(whole.clone());
+            }
+            e.whole = Some(Some(whole.clone()));
+            e.bytes = e.bytes.saturating_add(size);
+            g.bytes = g.bytes.saturating_add(size);
+            if !e.reused {
+                g.unused = g.unused.saturating_add(size);
+                g.evict_unused();
+            }
+            if g.bytes > g.budget {
+                let target = g.budget / 4 * 3;
+                g.evict_to(target);
+            }
+        }
+        crate::memory::Accountant::global().note_growth(size);
+        Some(whole)
+    }
+
+    /// Whether a buffer of `pixels` pixels is small enough to be kept.
+    pub(crate) fn keeps(&self, pixels: usize) -> bool {
+        pixels.saturating_mul(std::mem::size_of::<effectcraft_raster::Px>()) <= self.budget() / 4
+    }
+
+    /// Drop the pictures only the job that just ended could use, and all made of them (a Render
+    /// Queue run keeps its cache for the next output).
+    pub fn forget_job(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            let keys: Vec<u64> = g.map.iter().filter(|(_, e)| e.files.is_unkeyed()).map(|(k, _)| *k).collect();
+            for key in keys {
+                g.take(key);
+            }
+            g.too_large.clear();
         }
     }
 
@@ -270,6 +421,9 @@ impl LayerCache {
             None => {
                 let mut g = self.inner.lock().ok()?;
                 g.misses += 1;
+                if g.unused_dropped.remove(&key).is_some() {
+                    g.unused_limit = g.unused_limit.map(|limit| limit.saturating_mul(2));
+                }
                 // (made again shortly after it was let go of: a refill)
                 if let Some(at) = g.evicted.iter().position(|k| *k == key) {
                     g.evicted.remove(at);
@@ -351,6 +505,12 @@ impl LayerCache {
         self.kept(key, false).is_some()
     }
 
+    /// Is there nothing to gain from making `key`'s buffer ahead: it is held, or it was made and
+    /// is too large to be?
+    pub(crate) fn settled(&self, key: u64) -> bool {
+        self.holds(key) || self.inner.lock().is_ok_and(|g| g.too_large.contains(&key))
+    }
+
     fn kept(&self, key: u64, hit: bool) -> Option<(Arc<Buf>, Arc<ReadFiles>)> {
         let found = {
             let mut g = self.inner.lock().ok()?;
@@ -402,6 +562,9 @@ impl LayerCache {
         );
         let Ok(mut g) = self.inner.lock() else { return (buf, files) };
         if bytes > g.budget / 4 {
+            if files.is_unkeyed() {
+                g.too_large.insert(key);
+            }
             return (buf, files);
         }
         g.clock += 1;
@@ -428,7 +591,8 @@ impl LayerCache {
                 g.evict(victim);
             }
         }
-        g.put(key, Entry { buf: buf.clone(), files: files.clone(), bytes, last_use: now, used: crate::memory::tick(), cost_us });
+        g.put(key, Entry { buf: buf.clone(), files: files.clone(), bytes, last_use: now, used: crate::memory::tick(), cost_us, reused: false, whole: None });
+        g.evict_unused();
         if g.bytes > g.budget {
             // Evict least-recently used entries down to 3/4 of the budget.
             let target = g.budget / 4 * 3;
@@ -459,6 +623,7 @@ impl LayerCache {
             g.evicted.clear();
             g.scan_until = 0;
             g.bytes = 0;
+            g.unused = 0;
         }
     }
 
@@ -800,7 +965,7 @@ pub fn layer_key(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bo
     if history_unkeyable(layer, None) {
         return None;
     }
-    key_with(ctx, layer, scale, draft, blur, false)
+    key_with(ctx, layer, scale, draft, blur)
 }
 
 /// Cache key for a layer's *input* at the context time: source → masks → its first `effects`
@@ -810,7 +975,7 @@ pub fn input_key(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bo
     if layer.switches.adjustment || history_unkeyable(layer, Some(effects)) {
         return None;
     }
-    let base = key_any(ctx, layer, scale, draft, blur, true, EffectScope::First(effects))?;
+    let base = key_any(ctx, layer, scale, draft, blur, Sources::Footage, EffectScope::First(effects))?;
     let mut h = KeyHasher(base ^ 0x5bd1_e995_7a3c_11d3);
     effects.hash(&mut h);
     Some(h.finish())
@@ -883,6 +1048,17 @@ pub(crate) fn has_expression(g: &PropGroup) -> bool {
     })
 }
 
+/// Which layers get a cache key, beside those whose source is drawn from the project alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sources {
+    /// Those of stills and image sequences ([`cached_footage`]).
+    Stills,
+    /// Those of any footage.
+    Footage,
+    /// A precomp layer, whose picture of its comp has this key.
+    Nested(u64),
+}
+
 /// How far the effect stack reaches into a cache key. [`EffectScope::Footprint`] keys an
 /// adjustment layer's footprint — its source through its masks, without any effects — so the
 /// stack must not reach the key at all (#687).
@@ -903,14 +1079,14 @@ pub fn footprint_key(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur
     // effect (Noise on a finishing adjustment layer) must not re-key it every frame (on the GPU,
     // a full-frame re-upload per frame). Shutter, paint, the comp scene and effect dependencies
     // stay out of this key too; a mask still does.
-    Some(derive(key_any(ctx, layer, scale, draft, blur, false, EffectScope::Footprint)?, 0xf007_9417))
+    Some(derive(key_any(ctx, layer, scale, draft, blur, Sources::Stills, EffectScope::Footprint)?, 0xf007_9417))
 }
 
-fn key_with(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, footage: bool) -> Option<u64> {
+fn key_with(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool) -> Option<u64> {
     if layer.switches.adjustment {
         return None;
     }
-    key_any(ctx, layer, scale, draft, blur, footage, EffectScope::All)
+    key_any(ctx, layer, scale, draft, blur, Sources::Stills, EffectScope::All)
 }
 
 // Keep the same Debug representation as cloning the group and removing later effects.
@@ -965,7 +1141,7 @@ fn effect_prefix_preserves_debug_key_material() {
 
 /// `blur`: the layer is motion blurred in this render (`Renderer::mb_on`). `effects`: how far
 /// the effect stack reaches into the key (see [`EffectScope`]).
-fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, footage: bool, effects: EffectScope) -> Option<u64> {
+fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, sources: Sources, effects: EffectScope) -> Option<u64> {
     let mut h = KeyHasher(0xcbf2_9ce4_8422_2325);
     ctx.comp.frame_rate.as_f64().to_bits().hash(&mut h);
     ctx.comp.enable_frame_blending.hash(&mut h);
@@ -977,7 +1153,7 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
             hash_debug(&mut h, s);
         }
         LayerSource::Text | LayerSource::Shape => {}
-        LayerSource::Footage { item } if footage || cached_footage(ctx, ctx.media_item(layer, *item)) => {
+        LayerSource::Footage { item } if sources == Sources::Footage || cached_footage(ctx, ctx.media_item(layer, *item)) => {
             let item = ctx.media_item(layer, *item);
             let it = ctx.project.item(item)?;
             let ItemKind::Footage(f) = &it.kind else { return None };
@@ -1005,6 +1181,10 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
             ctx.comp.enable_frame_blending.hash(&mut h);
             hash_blend_spans(&mut h, ctx, layer);
         }
+        LayerSource::Comp { .. } => match sources {
+            Sources::Nested(picture) => picture.hash(&mut h),
+            _ => return None,
+        },
         _ => return None,
     }
     // Bit depth and colour management change the pixels.
@@ -1181,6 +1361,24 @@ mod shared_insert_tests {
     use effectcraft_effects::Buf;
     use effectcraft_raster::Image;
 
+    /// Bytes are made for a picture that is used again, are counted, and leave with it.
+    #[test]
+    fn pictures_used_again_are_kept_in_bytes_too() {
+        let cache = LayerCache::new(1 << 20);
+        let mut img = Image::new(40, 4);
+        img.set(3, 2, [0.2, 0.4, 0.0, 1.0]);
+        let buf = Arc::new(Buf { img, offset: [0.0; 2], scale: 1.0 });
+        cache.insert(7, buf.clone(), Default::default());
+        assert!(cache.bytes_of(7, &buf).is_none(), "nobody asked for it again");
+        let before = cache.stats().bytes;
+        cache.get(7);
+        assert!(cache.bytes_of(7, &Arc::new((*buf).clone())).is_none(), "another picture");
+        let bytes = cache.bytes_of(7, &buf).expect("it holds whole steps");
+        assert_eq!(cache.stats().bytes, before + bytes.size());
+        cache.set_budget(0);
+        assert_eq!(cache.stats().bytes, 0);
+    }
+
     #[test]
     fn a_repeated_layer_scan_over_budget_keeps_reusable_pixels() {
         let bytes = 4 * 4 * std::mem::size_of::<effectcraft_raster::Px>();
@@ -1207,6 +1405,57 @@ mod shared_insert_tests {
         cache.clear();
         assert_eq!(cache.stats().entries, 0);
         assert_eq!(cache.inner.lock().unwrap().scan_until, 0);
+    }
+
+    #[test]
+    fn buffers_not_asked_for_again_keep_to_their_limit_until_they_are_missed() {
+        let bytes = 4 * 4 * std::mem::size_of::<effectcraft_raster::Px>();
+        let cache = LayerCache::new(64 * bytes);
+        cache.limit_unused(4 * bytes);
+        let draw = |key| {
+            cache.get(key).unwrap_or_else(|| cache.insert(key, Arc::new(Buf { img: Image::new(4, 4), offset: [0.0; 2], scale: 1.0 }), Default::default()))
+        };
+        // A still layer among layers drawn once: it stays, they go.
+        for frame in 1..=30 {
+            draw(0);
+            draw(frame);
+        }
+        assert!(cache.holds(0) && cache.holds(30) && !cache.holds(10));
+        assert!(cache.stats().bytes <= 5 * bytes);
+        // The same frames over and over: soon all of them are kept.
+        for _ in 0..6 {
+            (1..=30).for_each(|frame| drop(draw(frame)));
+        }
+        let hits = cache.stats().hits;
+        (1..=30).for_each(|frame| drop(draw(frame)));
+        assert_eq!(cache.stats().hits, hits + 30);
+        // What a batch of frames shared goes once later batches do without it; what they all use
+        // stays.
+        let cache = LayerCache::new(64 * bytes);
+        cache.limit_unused(4 * bytes);
+        let draw = |key| {
+            cache.get(key).unwrap_or_else(|| cache.insert(key, Arc::new(Buf { img: Image::new(4, 4), offset: [0.0; 2], scale: 1.0 }), Default::default()))
+        };
+        for batch in 1..=30 {
+            cache.next_batch();
+            for _ in 0..3 {
+                draw(0);
+                draw(batch);
+            }
+        }
+        assert!(cache.holds(0) && cache.holds(30) && !cache.holds(10));
+        // Also a loop longer than the keys kept to tell a refill.
+        let cache = LayerCache::new(1000 * bytes);
+        cache.limit_unused(4 * bytes);
+        let lap = || {
+            (0..400)
+                .filter(|key| cache.get(*key).is_none())
+                .for_each(|key| drop(cache.insert(key, Arc::new(Buf { img: Image::new(4, 4), offset: [0.0; 2], scale: 1.0 }), Default::default())))
+        };
+        (0..3).for_each(|_| lap());
+        let misses = cache.stats().misses;
+        lap();
+        assert_eq!(cache.stats().misses, misses);
     }
 
     #[test]

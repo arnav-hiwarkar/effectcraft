@@ -347,36 +347,34 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     };
 
     let batch = gops.mux_batch();
+    let channels = if alpha { Channels::Rgba } else { colour_channels };
+    let held = crate::pipeline::Held::places(gops.places());
+    let image = |_, img: effectcraft_raster::Image| job.pixels(&img, comp, channels, w, h);
+    let render = async |ks| job.shared(comp, ks, &held, (channels, w, h), |_, px| px, async |ks| job.frames(comp, ks, image).await).await;
     let mut i = 0;
     while i < total {
         let end = (i + batch).min(total);
         let mut frames = gops
-            .batch(
-                job,
-                comp,
-                i..end,
-                |_, img| job.pixels(&img, comp, if alpha { Channels::Rgba } else { colour_channels }, w, h),
-                |(color_enc, alpha_enc), px, k| {
-                    let (color, a) = rayon::join(
-                        || {
-                            let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(px, w, h, false);
-                            color_enc.encode_frame(&y, &u, &vv, false)
-                        },
-                        || {
-                            alpha_enc.as_mut().map(|ea| {
-                                let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
-                                ea.encode_frame(&y, &u, &vv, false)
-                            })
-                        },
-                    );
-                    if color.is_empty() || a.as_ref().is_some_and(|a| a.is_empty() || a.key != color.key) {
-                        return Err(ExportError::Encode("missing or misaligned VP9 frame".into()));
-                    }
-                    let a = a.map(|a| a.data);
-                    let bytes = color.data.len() + a.as_ref().map_or(0, Vec::len);
-                    Ok((Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a }, bytes))
-                },
-            )
+            .batch(job, i..end, &render, |(color_enc, alpha_enc), px, k| {
+                let (color, a) = rayon::join(
+                    || {
+                        let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(px, w, h, false);
+                        color_enc.encode_frame(&y, &u, &vv, false)
+                    },
+                    || {
+                        alpha_enc.as_mut().map(|ea| {
+                            let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
+                            ea.encode_frame(&y, &u, &vv, false)
+                        })
+                    },
+                );
+                if color.is_empty() || a.as_ref().is_some_and(|a| a.is_empty() || a.key != color.key) {
+                    return Err(ExportError::Encode("missing or misaligned VP9 frame".into()));
+                }
+                let a = a.map(|a| a.data);
+                let bytes = color.data.len() + a.as_ref().map_or(0, Vec::len);
+                Ok((Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a }, bytes))
+            })
             .await?;
         let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
         job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;

@@ -41,7 +41,7 @@ fn packets<E: Restart + Send>(
         return (0..N).map(|k| encode(&mut enc, &pixels(k), k).unwrap().0).collect();
     }
     let mut gops = Gops::new(cx, cx.output.keyframe_interval, W, H, N, make).unwrap();
-    block_on(gops.batch(cx, cx.comp().unwrap(), 0..N, |k, _| pixels(k), encode)).unwrap()
+    block_on(gops.batch(cx, 0..N, async |ks: Vec<u64>| ks.iter().map(|k| std::sync::Arc::new(pixels(*k))).collect(), encode)).unwrap()
 }
 
 fn measure(output: &OutputModule, serial: bool) -> (f64, f64) {

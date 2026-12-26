@@ -1,0 +1,297 @@
+//! What changed between two frames of one unchanged project (an export): only that part of the
+//! second one has to be drawn, the rest is the first one's.
+//!
+//! A layer draws inside a rectangle of the canvas known from its buffers and placement, and
+//! blends pixel by pixel with what lies below. So a pixel outside the rectangles of every layer
+//! that changed, at both times, has the same layers in the same state under it and is the same.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
+
+use effectcraft_effects::Buf;
+use effectcraft_project::{GroupKind, Layer, LayerSource, Quality};
+use effectcraft_time::Tick;
+
+use super::held::Walk;
+use super::{mask_motion_blur, reads_comp_scene};
+use crate::color::PxRect;
+use crate::eval::EvalCtx;
+use crate::{Image, Renderer, cache, styles};
+
+/// The part of a frame that differs from another frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Damage {
+    Nothing,
+    Rect(PxRect),
+    /// All of it, or not known.
+    Whole,
+}
+
+/// Where layers were drawn, by what they showed (the frame before a frame is mostly looked at
+/// already, when its own damage was found).
+#[derive(Default)]
+pub struct DrawnRects(Mutex<HashMap<u64, PxRect>>);
+
+const MAX_RECTS: usize = 1 << 14;
+
+/// Colour effects that make each pixel of that pixel alone.
+const POINTWISE: &[&str] = &[
+    "ec.color.brightnesscontrast",
+    "ec.color.channelmixer",
+    "ec.color.colorbalance",
+    "ec.color.curves",
+    "ec.color.exposure",
+    "ec.color.huesaturation",
+    "ec.color.levels",
+    "ec.color.levelsic",
+    "ec.color.photofilter",
+    "ec.color.tint",
+    "ec.color.tritone",
+    "ec.color.vibrance",
+];
+
+/// Does the adjustment layer change each pixel by that pixel alone? (Not with expressions: each
+/// part of the picture would run them again, and they may keep state.)
+pub fn pointwise(layer: &Layer) -> bool {
+    layer.blend_mode == effectcraft_color::BlendMode::Normal
+        && layer.effects().is_none_or(|fx| {
+            !layer.switches.effects
+                || !fx.any_prop(&mut |p| p.has_expression())
+                    && fx.groups().all(|g| !g.enabled || matches!(&g.kind, GroupKind::Effect { effect } if POINTWISE.contains(&effect.as_str())))
+        })
+}
+
+fn area(r: PxRect) -> u64 {
+    u64::from(r.x1.saturating_sub(r.x0)) * u64::from(r.y1.saturating_sub(r.y0))
+}
+
+/// `r` grown to even pixels (whole 4:2:0 chroma cells) inside `w` × `h`.
+fn even(r: PxRect, w: u32, h: u32) -> PxRect {
+    PxRect { x0: r.x0 & !1, y0: r.y0 & !1, x1: r.x1.next_multiple_of(2).min(w), y1: r.y1.next_multiple_of(2).min(h) }
+}
+
+impl<'a> Renderer<'a> {
+    /// What of `comp`'s frame at `t` differs from its frame at `before`, in canvas pixels grown
+    /// to even ones. Only for the CPU compositor.
+    pub fn damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects) -> Damage {
+        self.find_damage(comp, before, t, rects).unwrap_or(Damage::Whole)
+    }
+
+    fn find_damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects) -> Option<Damage> {
+        // (the frame before may lack a picture that can be read by now)
+        if self.partial.is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed)) {
+            return None;
+        }
+        let now = self.ctx(comp, self.project.comp(comp)?, t);
+        let then = now.at(before);
+        let (w, h) = crate::frame_size(now.comp.width, now.comp.height, self.opts.scale);
+        let blurred = self.opts.motion_blur && self.comp_motion_blur(&now);
+        let (above, below) = (self.visible_layers(&now), self.visible_layers(&then));
+        if self.opts.roi.is_some() || !above.iter().chain(&below).all(|l| self.bounded(l)) {
+            return None;
+        }
+        // (a layer is found by its id)
+        let mut ids = std::collections::HashSet::new();
+        if !now.comp.layers.iter().all(|l| ids.insert(l.id)) {
+            return None;
+        }
+        let (mut walk_now, mut walk_then) = (Walk::between_frames(self), Walk::between_frames(self));
+        let mut all: Option<PxRect> = None;
+        let mut add = |r: PxRect| -> Option<()> {
+            if area(r) > 0 {
+                all = Some(all.map_or(r, |a| crate::layers::join_rect(a, r)));
+            }
+            // Copying the rest costs about as much as drawing it.
+            all.is_none_or(|a| area(a) * 4 < u64::from(w) * u64::from(h) * 3).then_some(())
+        };
+        for l in &above {
+            let key = walk_now.alone(&now, l, blurred)?;
+            let old = if below.iter().any(|b| b.id == l.id) { Some(walk_then.alone(&then, l, blurred)?) } else { None };
+            // A blurred layer shows its motion around the time, which its key does not hold.
+            let moving = blurred && (l.switches.motion_blur || mask_motion_blur(l, true)) && animated(&now, l);
+            if old == Some(key) && !moving {
+                continue;
+            }
+            if l.switches.adjustment {
+                return None;
+            }
+            if old.is_some()
+                && !moving
+                && let Some(r) = self.changed_inside(&then, &now, l, rects)
+            {
+                add(r)?;
+                continue;
+            }
+            // (nothing is kept under a blurred layer's key)
+            let store = (!moving).then_some(rects);
+            add(self.drawn_rect(&now, l, key, store, (w, h))?)?;
+            if let Some(old) = old {
+                add(self.drawn_rect(&then, l, old, store, (w, h))?)?;
+            }
+        }
+        for l in below.iter().filter(|b| !above.iter().any(|a| a.id == b.id)) {
+            if l.switches.adjustment {
+                return None;
+            }
+            let moving = blurred && (l.switches.motion_blur || mask_motion_blur(l, true));
+            let key = walk_then.alone(&then, l, blurred)?;
+            add(self.drawn_rect(&then, l, key, (!moving).then_some(rects), (w, h))?)?;
+        }
+        Some(all.map_or(Damage::Nothing, |r| Damage::Rect(even(r, w, h))))
+    }
+
+    /// The canvas pixels that change with the comp shown by a precomp layer that is otherwise the
+    /// same and plainly placed at both times.
+    fn changed_inside(&self, then: &EvalCtx<'a>, now: &EvalCtx<'a>, layer: &'a Layer, rects: &DrawnRects) -> Option<PxRect> {
+        let (a, b) = (self.plain_nested(then, layer)?, self.plain_nested(now, layer)?);
+        if a.item != b.item || a.at != b.at || then.opacity(layer) != now.opacity(layer) {
+            return None;
+        }
+        let r = match b.sub.find_damage(b.item, a.time, b.time, rects)? {
+            Damage::Nothing => PxRect { x0: 0, y0: 0, x1: 0, y1: 0 },
+            Damage::Rect(r) => r,
+            Damage::Whole => return None,
+        };
+        let (w, h) = crate::frame_size(now.comp.width, now.comp.height, self.opts.scale);
+        let on = |v: u32, by: i64, most: u32| (i64::from(v) + by).clamp(0, i64::from(most)) as u32;
+        let seen = PxRect { x0: on(r.x0, b.at.0, w), y0: on(r.y0, b.at.1, h), x1: on(r.x1, b.at.0, w), y1: on(r.y1, b.at.1, h) };
+        (area(r) == 0 || area(seen) > 0 || !self.must_read(b.item)).then_some(seen)
+    }
+
+    /// Is there footage in the comp that fails the export when it can't be read? Then the comp is
+    /// drawn (with the whole frame) even when what changed in it is out of sight.
+    fn must_read(&self, comp: effectcraft_project::ItemId) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut todo = vec![comp];
+        while let Some(comp) = todo.pop().filter(|_| self.vector_failure.is_some()) {
+            for l in self.project.comp(comp).iter().flat_map(|c| &c.layers) {
+                match l.source {
+                    LayerSource::Footage { .. } => return true,
+                    LayerSource::Comp { item } if seen.insert(item) => todo.push(item),
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    /// Is what `layer` draws bounded by its rectangle, and all it depends on in its key?
+    pub(super) fn bounded(&self, layer: &Layer) -> bool {
+        !layer.is_3d()
+            && !layer.switches.collapse
+            && !layer.blend_mode.is_stencil()
+            && !reads_comp_scene(layer)
+            && self.quality(layer) != Quality::Wireframe
+            && (!layer.switches.adjustment || pointwise(layer))
+    }
+
+    /// The canvas pixels `layer` may change at the context time.
+    fn drawn_rect(&self, ctx: &EvalCtx<'a>, layer: &'a Layer, key: u64, rects: Option<&DrawnRects>, (w, h): (u32, u32)) -> Option<PxRect> {
+        // (a comp may be shown at several scales, and a copy of one may have its layers' ids)
+        let key = [ctx.comp_id.0, self.opts.scale.to_bits()].into_iter().fold(key, cache::derive);
+        if let Some(r) = rects.and_then(|r| r.0.lock().unwrap_or_else(PoisonError::into_inner).get(&key).copied()) {
+            return Some(r);
+        }
+        let nothing = PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
+        // (not looked at any further, as when it is drawn: what it reads may be missing)
+        if ctx.opacity(layer) as f32 <= 0.0 {
+            return Some(nothing);
+        }
+        if self.paired_effect_motion(ctx, layer) {
+            return None;
+        }
+        let dressed = styles::active(ctx, layer) || (layer.switches.effects && layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled)));
+        let r = match layer.source {
+            // A movie's or sequence's picture has the size its file gives it.
+            LayerSource::Footage { .. } if cache::layer_key(ctx, layer, 1.0, false, false).is_none() => return None,
+            // Drawn at its comp's size: placed as its picture is, without drawing that.
+            LayerSource::Comp { item } if !dressed => {
+                let nc = self.project.comp(item)?;
+                if !nc.covers(ctx.nested_time(layer)) {
+                    return Some(nothing);
+                }
+                // (a proxy, frame blending, Essential Properties: another picture than the comp's)
+                let (_, _, _, scale) = self.precomp_source(ctx, layer)?;
+                let (width, height) = crate::frame_size(nc.width, nc.height, scale);
+                let buf = Buf { img: Image { width, height, data: vec![] }, offset: [0.0; 2], scale };
+                let r = crate::layers::land_rect(&self.placement(ctx, layer, &buf), &buf, w, h);
+                if area(r) == 0 && self.must_read(item) {
+                    return None;
+                }
+                r
+            }
+            // (not kept, it would be drawn for this alone)
+            LayerSource::Comp { .. } if self.nested_content_key(ctx, layer).is_none() => return None,
+            _ => match self.styled(ctx, layer, None) {
+                None => nothing,
+                Some(st) => {
+                    let at = self.styled_placement(ctx, layer, &st);
+                    crate::layers::styled_rect(layer, &st, &at, styles::blending(ctx, layer).knockout > 0, w, h)
+                }
+            },
+        };
+        if let Some(rects) = rects {
+            let mut kept = rects.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if kept.len() >= MAX_RECTS {
+                kept.clear();
+            }
+            kept.insert(key, r);
+        }
+        Some(r)
+    }
+
+    /// The pixels of `rect` of `comp`'s frame at `t`, as [`Renderer::comp_frame`] renders them.
+    /// For a rectangle [`Renderer::damage`] gave.
+    pub fn comp_region(&self, comp: effectcraft_project::ItemId, t: Tick, rect: PxRect) -> Image {
+        Renderer { clip: Some(rect), ..*self }.comp_frame_cpu(comp, t)
+    }
+}
+
+/// Can the layer or a layer it hangs on move at all?
+fn animated(ctx: &EvalCtx, layer: &Layer) -> bool {
+    let mut l = Some(layer);
+    for _ in 0..=ctx.comp.layers.len() {
+        let Some(at) = l else { return false };
+        let mut moves = false;
+        at.props.visit_props(&mut |p| moves |= !p.keys.is_empty() || p.has_expression());
+        if moves {
+            return true;
+        }
+        l = at.parent.and_then(|p| ctx.comp.layer(p));
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use effectcraft_effects::{EffectCtx, Params};
+
+    use super::*;
+
+    /// An effect of the list gives a part of a picture what it gives that part of the whole.
+    #[test]
+    fn pointwise_effects_make_each_pixel_of_that_pixel_alone() {
+        let mut img = Image::new(48, 40);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let v = |k: usize| ((i * k) % 256) as f32 / 255.0;
+            let a = if i % 7 == 0 { v(5) } else { 1.0 };
+            *p = [v(13) * a, v(31) * a, v(57) * a, a];
+        }
+        for id in POINTWISE {
+            let spec = effectcraft_effects::find(id).unwrap_or_else(|| panic!("{id} is not an effect"));
+            // (away from the defaults, which may do nothing)
+            let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+            for v in params.values.values_mut() {
+                if let effectcraft_keyframe::Value::Scalar(s) = v {
+                    *s = *s * 0.9 + 0.1;
+                }
+            }
+            let run = |img: Image, offset: [f64; 2]| {
+                let ctx = EffectCtx { params: &params, time: 0.5, layer_size: [48.0, 40.0], seed: 3, adjustment: true, env: Default::default() };
+                effectcraft_effects::apply(spec, &ctx, Buf { img, offset, scale: 1.0 }).img
+            };
+            let part = run(img.crop(8, 10, 24, 16), [-8.0, -10.0]);
+            assert!(part == run(img.clone(), [0.0; 2]).crop(8, 10, 24, 16), "{id}");
+        }
+    }
+}

@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use super::cdl::{Cdl, parse_cdl_xml};
 use super::{Arc, Lut, parse_cube};
 use crate::file_cache::{self, Registered};
@@ -8,7 +10,12 @@ use crate::file_cache::{self, Registered};
 #[derive(Clone, Debug)]
 pub enum FileXform {
     /// A lattice/1D LUT with an optional per-channel piecewise-linear shaper (cineSpace pre-LUT).
-    Lut { lut: Arc<Lut>, shaper: Option<Arc<[Vec<(f32, f32)>; 3]>> },
+    Lut {
+        lut: Arc<Lut>,
+        shaper: Option<Arc<[Vec<(f32, f32)>; 3]>>,
+        /// The way back through a 1D LUT, made when first asked for (every pixel asks).
+        inverse: Arc<OnceLock<Inverse1d>>,
+    },
     /// CDL corrections by id (in file order).
     Cdl(Vec<(String, Cdl)>),
     /// A matrix with offset (Sony Imageworks `.spimtx`), as a MatrixTransform's.
@@ -182,9 +189,27 @@ fn shape(curve: &[(f32, f32)], x: f32) -> f32 {
     a.1 + (b.1 - a.1) * t
 }
 
-fn shape_inv(curve: &[(f32, f32)], y: f32) -> f32 {
-    let flipped: Vec<(f32, f32)> = curve.iter().map(|&(a, b)| (b, a)).collect();
-    shape(&flipped, y)
+/// The way back through a 1D LUT and its shaper, as curves to look values up in.
+#[derive(Debug)]
+pub struct Inverse1d {
+    /// Table value → input, per channel (`None`: no table).
+    table: Option<[Vec<(f32, f32)>; 3]>,
+    shaper: Option<[Vec<(f32, f32)>; 3]>,
+}
+
+impl Inverse1d {
+    fn new(lut: &Lut, shaper: Option<&[Vec<(f32, f32)>; 3]>) -> Inverse1d {
+        let input = |i: usize, k: usize| lut.dmin[i] + (lut.dmax[i] - lut.dmin[i]) * k as f32 / (lut.n1 - 1) as f32;
+        Inverse1d {
+            table: (lut.n1 > 1).then(|| [0, 1, 2].map(|i| (0..lut.n1).map(|k| (lut.d1[k][i], input(i, k))).collect())),
+            shaper: shaper.map(|s| [0, 1, 2].map(|i| s[i].iter().map(|&(a, b)| (b, a)).collect())),
+        }
+    }
+
+    /// Invert each channel exactly through the (monotone) tables.
+    fn apply(&self, c: [f32; 3]) -> [f32; 3] {
+        [&self.table, &self.shaper].into_iter().flatten().fold(c, |c, curves| [0, 1, 2].map(|i| shape(&curves[i], c[i])))
+    }
 }
 
 /// Parse transform text by its format (detected from `ext` or the content).
@@ -195,21 +220,21 @@ pub fn parse_file(text: &str, ext: &str) -> Option<FileXform> {
         return (!v.is_empty()).then_some(FileXform::Cdl(v));
     }
     if ext == "csp" || text.trim_start().starts_with("CSPLUTV100") {
-        return parse_csp(text).map(|(lut, s)| FileXform::Lut { lut: Arc::new(lut), shaper: Some(Arc::new(s)) });
+        return parse_csp(text).map(|(lut, s)| FileXform::of_lut(lut, Some(s)));
     }
     if ext == "spimtx" {
         return parse_spimtx(text);
     }
     if ext == "spi1d" || text.trim_start().starts_with("Version") {
-        return parse_spi1d(text).map(|lut| FileXform::Lut { lut: Arc::new(lut), shaper: None });
+        return parse_spi1d(text).map(|lut| FileXform::of_lut(lut, None));
     }
     if ext == "spi3d" || text.trim_start().starts_with("SPILUT") {
-        return parse_spi3d(text).map(|lut| FileXform::Lut { lut: Arc::new(lut), shaper: None });
+        return parse_spi3d(text).map(|lut| FileXform::of_lut(lut, None));
     }
     if ext == "cube" || text.contains("LUT_3D_SIZE") || text.contains("LUT_1D_SIZE") {
-        return parse_cube(text).map(|lut| FileXform::Lut { lut: Arc::new(lut), shaper: None });
+        return parse_cube(text).map(|lut| FileXform::of_lut(lut, None));
     }
-    parse_3dl(text).map(|lut| FileXform::Lut { lut: Arc::new(lut), shaper: None })
+    parse_3dl(text).map(|lut| FileXform::of_lut(lut, None))
 }
 
 /// [`load_file`]'s cache, by parameter text (bounded like [`crate::load_lut`]'s).
@@ -237,8 +262,12 @@ pub fn load_file(src: &str) -> Option<Arc<FileXform>> {
         }
         .map(Arc::new);
         let bytes = match parsed.as_deref() {
-            Some(FileXform::Lut { lut, shaper }) => crate::utility::lut_bytes(lut)
-                .saturating_add(shaper.as_ref().map_or(0, |s| s.iter().map(Vec::len).sum::<usize>().saturating_mul(std::mem::size_of::<(f32, f32)>()))),
+            // (with room for the inverse of a 1D LUT)
+            Some(FileXform::Lut { lut, shaper, .. }) => {
+                let curves = shaper.as_ref().map_or(0, |s| s.iter().map(Vec::len).sum::<usize>());
+                let entries = curves.saturating_mul(2).saturating_add(lut.d1.len().saturating_mul(3));
+                crate::utility::lut_bytes(lut).saturating_add(entries.saturating_mul(std::mem::size_of::<(f32, f32)>()))
+            }
             Some(FileXform::Cdl(c)) => c.len().saturating_mul(std::mem::size_of::<(String, Cdl)>()),
             Some(FileXform::Matrix { .. }) | None => 0,
         };
@@ -247,6 +276,10 @@ pub fn load_file(src: &str) -> Option<Arc<FileXform>> {
 }
 
 impl FileXform {
+    fn of_lut(lut: Lut, shaper: Option<[Vec<(f32, f32)>; 3]>) -> FileXform {
+        FileXform::Lut { lut: Arc::new(lut), shaper: shaper.map(Arc::new), inverse: Arc::default() }
+    }
+
     pub fn apply(&self, c: [f32; 3], interp: u32, inverse: bool, ccc_id: &str) -> [f32; 3] {
         match self {
             FileXform::Cdl(list) => {
@@ -256,7 +289,7 @@ impl FileXform {
                 o.map(|v| v as f32)
             }
             FileXform::Matrix { m, offset } => crate::ocio_config::matrix_apply(m, offset, c.map(|v| v as f64), inverse).map(|v| v as f32),
-            FileXform::Lut { lut, shaper } => {
+            FileXform::Lut { lut, shaper, inverse: back } => {
                 let fwd = |c: [f32; 3]| {
                     let c = match shaper {
                         Some(s) => [shape(&s[0], c[0]), shape(&s[1], c[1]), shape(&s[2], c[2])],
@@ -268,19 +301,7 @@ impl FileXform {
                     return fwd(c);
                 }
                 if lut.n3 == 0 {
-                    // 1D: invert each channel exactly through the (monotone) tables.
-                    let mut x = c;
-                    if lut.n1 > 1 {
-                        x = [0, 1, 2].map(|i| {
-                            let curve: Vec<(f32, f32)> =
-                                (0..lut.n1).map(|k| (lut.d1[k][i], lut.dmin[i] + (lut.dmax[i] - lut.dmin[i]) * k as f32 / (lut.n1 - 1) as f32)).collect();
-                            shape(&curve, c[i])
-                        });
-                    }
-                    if let Some(s) = shaper {
-                        x = [shape_inv(&s[0], x[0]), shape_inv(&s[1], x[1]), shape_inv(&s[2], x[2])];
-                    }
-                    return x;
+                    return back.get_or_init(|| Inverse1d::new(lut, shaper.as_deref())).apply(c);
                 }
                 // 3D: damped fixed-point (Newton with an identity Jacobian) from the target.
                 let mut x = c;

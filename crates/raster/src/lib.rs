@@ -10,15 +10,18 @@ pub mod channels3d;
 pub mod cuts;
 pub mod flow;
 pub mod inpaint;
+mod over;
 pub mod scopes;
 pub mod warp;
 pub mod yuv;
+
+pub use over::{Bytes, quantize_row};
 
 use effectcraft_color::{BlendMode, blend_pixel};
 use rayon::prelude::*;
 
 pub use blur::{
-    RADIAL_BLUR_SAMPLES, box_blur, directional_blur, gaussian_blur, gaussian_blur_exact, gaussian_blur_unbounded, gaussian_blur_unbounded_at,
+    RADIAL_BLUR_SAMPLES, box_blur, box_blur_mask, directional_blur, gaussian_blur, gaussian_blur_exact, gaussian_blur_unbounded, gaussian_blur_unbounded_at,
     gaussian_is_exact, radial_blur, radial_blur_spin_degrees, radial_blur_zoom_scale,
 };
 pub use channels3d::AuxChannels;
@@ -66,12 +69,104 @@ pub fn expand_u8(n: [u8; 4]) -> Px {
     n.map(|v| f32::from(v) * (1.0 / 255.0))
 }
 
-/// `v` (0..=65 535) rounded half up. The same either way; the fastest on each target: x86-64's
-/// baseline converts to integers in one instruction but has no `floor` (SSE4.1), while in wasm
-/// `floor` is one instruction and converting back from `u32` several (about 1.5× faster there).
+/// `v` (0..=65 535) rounded half up. The same either way; the fastest on each target: wasm has
+/// `floor` in one instruction, x86-64's baseline has not (see [`whole`]).
 #[inline(always)]
 fn round_half_up(v: f32) -> f32 {
-    if cfg!(target_arch = "wasm32") { (v + 0.5).floor() } else { (v + 0.5) as u32 as f32 }
+    let v = v + 0.5;
+    if cfg!(target_arch = "wasm32") {
+        v.floor()
+    } else if cfg!(target_arch = "x86_64") {
+        let n = (v + WHOLE) - WHOLE;
+        n - if n > v { 1.0 } else { 0.0 }
+    } else {
+        v as u32 as f32
+    }
+}
+
+/// From here up `f32` holds whole numbers only.
+const WHOLE: f32 = 8_388_608.0;
+
+/// `v as u32` for `0 <= v < 2^23`. On x86-64 `as` checks its range one value at a time, which
+/// keeps loops from working on several pixels at once. There the sum below leaves the nearest
+/// whole number in the low bits, one too many where that was above `v`.
+#[inline(always)]
+pub fn whole(v: f32) -> u32 {
+    if !cfg!(target_arch = "x86_64") {
+        return v as u32;
+    }
+    let near = v + WHOLE;
+    (near.to_bits() - WHOLE.to_bits()).wrapping_sub(u32::from(near - WHOLE > v))
+}
+
+/// A colour or alpha value as a byte, rounded half up (NaN → 0).
+#[allow(clippy::manual_clamp)] // max/min map NaN to 0; clamp would keep NaN
+#[inline(always)]
+fn byte(v: f32) -> u32 {
+    whole(v.max(0.0).min(1.0) * 255.0 + 0.5)
+}
+
+/// How pixels become 8-bit RGBA.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pack {
+    /// Straight alpha ([`Image::to_rgba8`]).
+    Straight,
+    /// Opaque, over a background colour ([`Image::to_rgba8_over`]).
+    Over([f32; 3]),
+}
+
+impl Pack {
+    /// Write the bytes of `px` to `out`.
+    pub(crate) fn write(self, px: &[Px], out: &mut [u8]) {
+        match self {
+            Pack::Straight => pack(px, out, |p| {
+                let inv = if p[3] > 0.0 { 1.0 / p[3] } else { 0.0 };
+                [byte(p[0] * inv), byte(p[1] * inv), byte(p[2] * inv), byte(p[3])]
+            }),
+            Pack::Over(bg) => pack(px, out, |p| {
+                let k = 1.0 - p[3].clamp(0.0, 1.0);
+                [byte(p[0] + bg[0] * k), byte(p[1] + bg[1] * k), byte(p[2] + bg[2] * k), 255]
+            }),
+        }
+    }
+}
+
+impl Pack {
+    /// Turn an 8 bpc canvas (premultiplied) into the bytes of its image.
+    pub(crate) fn convert(self, px: &mut [[u8; 4]]) {
+        // (an opaque pixel shows no background: the same either way, but 0 x infinity is not 0)
+        let finite = match self {
+            Pack::Straight => true,
+            Pack::Over(bg) => bg.iter().all(|v| v.is_finite()),
+        };
+        for px in px.chunks_mut(16) {
+            if finite && px.iter().fold(255, |all, p| all & p[3]) == 255 {
+                continue;
+            }
+            let mut float = [[0.0; 4]; 16];
+            for (f, p) in float.iter_mut().zip(px.iter()) {
+                *f = expand_u8(*p);
+            }
+            self.write(&float[..px.len()], px.as_flattened_mut());
+        }
+    }
+}
+
+/// Each pixel's bytes from `f`. Four pixels at a time, so their sixteen values are computed and
+/// packed together.
+#[inline(always)]
+fn pack(px: &[Px], out: &mut [u8], f: impl Fn(&Px) -> [u32; 4]) {
+    let (blocks, rest) = px.as_chunks::<4>();
+    let (block_bytes, rest_bytes) = out.split_at_mut(blocks.len() * 16);
+    for (o, block) in block_bytes.as_chunks_mut::<16>().0.iter_mut().zip(blocks) {
+        let values = [f(&block[0]), f(&block[1]), f(&block[2]), f(&block[3])];
+        for (o, v) in o.iter_mut().zip(values.as_flattened()) {
+            *o = *v as u8;
+        }
+    }
+    for (o, p) in rest_bytes.as_chunks_mut::<4>().0.iter_mut().zip(rest) {
+        *o = f(p).map(|v| v as u8);
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -114,6 +209,23 @@ impl Image {
         let w = self.width.max(1) as usize;
         self.data.par_chunks_mut(w).enumerate()
     }
+    /// The bilinear sample whose top-left tap is at `(fx, fy)` before rounding down, when all four
+    /// taps are inside the image: most samples of most effects. From 0 up the conversion rounds
+    /// down; x86-64's baseline has no instruction for `floor`, which makes each one a call.
+    #[inline(always)]
+    fn bilinear_inside(&self, fx: f64, fy: f64) -> Option<Px> {
+        if !(fx >= 0.0 && fy >= 0.0) {
+            return None;
+        }
+        let (x, y, w) = (fx as usize, fy as usize, self.width as usize);
+        if x >= w.saturating_sub(1) || y >= (self.height as usize).saturating_sub(1) {
+            return None;
+        }
+        let i = y * w + x;
+        let (top, below) = (self.data.get(i..i + 2)?, self.data.get(i + w..i + w + 2)?);
+        Some(warp::bilerp(top[0], top[1], below[0], below[1], (fx - x as f64) as f32, (fy - y as f64) as f32))
+    }
+
     /// Bilinear sample at continuous pixel coordinates (pixel centres at +0.5); transparent outside.
     #[inline]
     pub fn sample_bilinear(&self, x: f64, y: f64) -> Px {
@@ -122,6 +234,9 @@ impl Image {
         }
         let fx = x - 0.5;
         let fy = y - 0.5;
+        if let Some(p) = self.bilinear_inside(fx, fy) {
+            return p;
+        }
         let x0 = fx.floor();
         let y0 = fy.floor();
         let tx = (fx - x0) as f32;
@@ -144,6 +259,9 @@ impl Image {
     pub fn sample_bilinear_clamped(&self, x: f64, y: f64) -> Px {
         let fx = x - 0.5;
         let fy = y - 0.5;
+        if let Some(p) = self.bilinear_inside(fx, fy) {
+            return p;
+        }
         let x0 = fx.floor();
         let y0 = fy.floor();
         let tx = (fx - x0) as f32;
@@ -323,14 +441,7 @@ impl Image {
     }
     /// Straight-alpha 8-bit RGBA (sRGB-encoded values as stored).
     pub fn to_rgba8(&self) -> Vec<u8> {
-        self.map_rgba8(|o, p, _, _| {
-            let a = p[3].clamp(0.0, 1.0);
-            let inv = if a > 0.0 { 1.0 / p[3] } else { 0.0 };
-            for c in 0..3 {
-                o[c] = ((p[c] * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            }
-            o[3] = (a * 255.0 + 0.5) as u8;
-        })
+        self.packed(Pack::Straight)
     }
     /// Dimensions and straight-alpha bytes sampled from the origin at an integer stride
     /// chosen to fit the longer side within `max_px` (at least one).
@@ -362,13 +473,7 @@ impl Image {
     }
     /// Composite over an opaque background colour and return opaque 8-bit RGBA.
     pub fn to_rgba8_over(&self, bg: [f32; 3]) -> Vec<u8> {
-        self.map_rgba8(|o, p, _, _| {
-            let k = 1.0 - p[3].clamp(0.0, 1.0);
-            for c in 0..3 {
-                o[c] = ((p[c] + bg[c] * k).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            }
-            o[3] = 255;
-        })
+        self.packed(Pack::Over(bg))
     }
     /// [`Image::to_rgba8_over`] with the colour dithered ([`dither_u8`]).
     pub fn to_rgba8_over_dithered(&self, bg: [f32; 3]) -> Vec<u8> {
@@ -379,6 +484,13 @@ impl Image {
             }
             o[3] = 255;
         })
+    }
+    /// 8-bit RGBA, row-parallel.
+    pub fn packed(&self, to: Pack) -> Vec<u8> {
+        let mut out = vec![0u8; self.data.len() * 4];
+        let w = self.width.max(1) as usize;
+        out.par_chunks_mut(w * 4).zip(self.data.par_chunks(w)).for_each(|(o, row)| to.write(row, o));
+        out
     }
     /// 8-bit RGBA with each pixel written by `f` (given its x and y), row-parallel.
     fn map_rgba8(&self, f: impl Fn(&mut [u8; 4], &Px, u32, u32) + Sync) -> Vec<u8> {
@@ -500,6 +612,23 @@ impl Mask {
 
 #[cfg(test)]
 mod tests {
+    /// Every value the 8 and 16 bpc conversions can round, against the plain cast.
+    #[test]
+    fn whole_numbers_are_the_same_as_a_cast() {
+        let mut v = 0.0f32;
+        while v < 65_536.0 {
+            assert_eq!(super::whole(v), v as u32, "{v}");
+            // (rounding comes with half a unit added, so values below that are only sampled)
+            v = f32::from_bits(v.to_bits() + if v < 0.5 { 9_973 } else { 1 });
+        }
+        for n in 0..=65_535u32 {
+            let half = n as f32 + 0.5;
+            for v in [half.next_down(), half, half.next_up()] {
+                assert_eq!(super::round_half_up(v), (v + 0.5).floor(), "{v}");
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -585,6 +714,33 @@ mod tests {
                 assert!(a.iter().zip(b).all(|(x, y)| (*x as i32 - *y as i32).abs() <= 1), "{a:?} {b:?}");
             } else {
                 assert!((a[3] as i32 - b[3] as i32).abs() <= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn bilinear_inside_the_image_matches_the_general_sample() {
+        let mut img = Image::new(7, 5);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let v = hash_noise(i as u32, 1, 2);
+            *p = [v * 3.0 - 1.0, v * 0.5, -v, v];
+        }
+        // The same picture inside a transparent margin and one of repeated edges: the general
+        // way reads those where the image ends.
+        let around = |edge: bool, x: f64, y: f64| {
+            let (fx, fy) = (x - 0.5, y - 0.5);
+            let (x0, y0) = (fx.floor(), fy.floor());
+            let at = |dx: i64, dy: i64| {
+                let (x, y) = (x0 as i64 + dx, y0 as i64 + dy);
+                if edge { img.get_clamped(x, y) } else { img.get(x, y) }
+            };
+            warp::bilerp(at(0, 0), at(1, 0), at(0, 1), at(1, 1), (fx - x0) as f32, (fy - y0) as f32)
+        };
+        for j in -20..90 {
+            for i in -20..110 {
+                let (x, y) = (f64::from(i) * 0.0731, f64::from(j) * 0.0667);
+                assert_eq!(img.sample_bilinear(x, y), around(false, x, y), "{x}, {y}");
+                assert_eq!(img.sample_bilinear_clamped(x, y), around(true, x, y), "clamped {x}, {y}");
             }
         }
     }

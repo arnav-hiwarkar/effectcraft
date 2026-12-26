@@ -1,0 +1,205 @@
+//! Pictures of nested comps kept for the frames of one job (an export) that show them again: a
+//! precomp that holds still, one nested several times, one whose frames an effect reads again.
+//!
+//! [`Renderer::held_key`] tells such a picture from the others of an unchanged project only, so
+//! its key carries the job's number and what is made of it stays in memory.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use effectcraft_effects::Buf;
+use effectcraft_project::{ItemId, Layer, LayerId, LayerSource, Quality};
+use effectcraft_time::Tick;
+
+use super::held::may_read_time;
+use super::{EffectScope, Sources, derive, history_unkeyable, key_any, reads_other_times};
+use crate::Renderer;
+use crate::eval::EvalCtx;
+
+/// Other layers of the same comp looked at for one that shows the same time of it.
+const MAX_TWINS: usize = 16;
+
+/// A precomp layer whose picture lands on whole pixels as it is: no masks, effects, styles, matte,
+/// scaling or blur.
+pub(super) struct Plain<'a> {
+    pub sub: Renderer<'a>,
+    pub item: ItemId,
+    pub time: Tick,
+    /// Where the picture's corner lands (canvas pixels), and its size.
+    pub at: (i64, i64),
+    size: (u32, u32),
+}
+
+impl<'a> Renderer<'a> {
+    pub(super) fn plain_nested(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Plain<'a>> {
+        let masked = layer.masks().is_some_and(|m| !m.children.is_empty());
+        if !matches!(layer.source, LayerSource::Comp { .. })
+            || layer.is_3d()
+            || layer.switches.collapse
+            || layer.track_matte.is_some()
+            || masked
+            || (layer.switches.effects && layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled)))
+            || crate::styles::active(ctx, layer)
+        {
+            return None;
+        }
+        let (sub, item, time, scale) = self.precomp_source(ctx, layer)?;
+        let nc = self.project.comp(item)?;
+        let size = crate::frame_size(nc.width, nc.height, scale);
+        let buf = Buf { img: crate::Image { width: size.0, height: size.1, data: vec![] }, offset: [0.0; 2], scale };
+        let placed = self.placement(ctx, layer, &buf);
+        let [m] = placed.matrices.as_slice() else { return None };
+        let k = &m.0;
+        let whole = |v: f64| v == v.round() && v.abs() < 1e6;
+        let as_it_is = m.is_affine() && k[0][0] == 1.0 && k[1][1] == 1.0 && k[0][1] == 0.0 && k[1][0] == 0.0 && whole(k[0][2]) && whole(k[1][2]);
+        as_it_is.then(|| Plain { sub, item, time, at: (k[0][2] as i64, k[1][2] as i64), size })
+    }
+
+    /// This renderer for drawing `layer` where it is only drawn in part ([`Renderer::clip`]): the
+    /// comp of a plainly placed precomp is then drawn in part too.
+    pub(crate) fn for_part(&self, ctx: &EvalCtx, layer: &Layer) -> Renderer<'a> {
+        let part = self.clip.and_then(|clip| {
+            let p = self.plain_nested(ctx, layer)?;
+            let inside = p.sub.ctx(p.item, self.project.comp(p.item)?, p.time);
+            if !p.sub.visible_layers(&inside).iter().all(|l| p.sub.bounded(l)) {
+                return None;
+            }
+            let on = |v: u32, by: i64, most: u32| (i64::from(v) - by).clamp(0, i64::from(most)) as u32;
+            let (x0, x1) = (on(clip.x0, p.at.0, p.size.0), on(clip.x1, p.at.0, p.size.0));
+            let (y0, y1) = (on(clip.y0, p.at.1, p.size.1), on(clip.y1, p.at.1, p.size.1));
+            Some((layer.id, crate::color::PxRect { x0, y0, x1, y1 }))
+        });
+        Renderer { part, ..*self }
+    }
+}
+
+impl Renderer<'_> {
+    /// The key of the picture precomp layer `layer` takes from its comp, whether or not it is
+    /// worth keeping. `None`: not known, or an accelerator draws nested comps its own way.
+    fn nested_picture(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u64> {
+        let job = self.job?;
+        if self.cache.is_none() || self.active_accel().is_some() {
+            return None;
+        }
+        let (sub, item, t, scale) = self.precomp_source(ctx, layer)?;
+        // (one too large to keep is drawn where it is shown)
+        let nc = self.project.comp(item)?;
+        let (w, h) = crate::frame_size(nc.width, nc.height, scale);
+        if !self.cache?.keeps(w as usize * h as usize) {
+            return None;
+        }
+        let shown = sub.held_key(item, t)?;
+        // (what the picture depends on beside its comp and time, the same on every frame)
+        Some([job, item.0, scale.to_bits(), sub.nested_look(), sub.depth as u64].into_iter().fold(derive(shown, 0x6e65_7374), derive))
+    }
+
+    /// Is `key`, a key of `layer` at the context time, also its key one frame earlier or later?
+    fn stays(&self, ctx: &EvalCtx, layer: &Layer, key: u64, key_at: impl Fn(&EvalCtx) -> Option<u64>) -> bool {
+        let frame = ctx.comp.frame_rate.frame_duration().0;
+        [-frame, frame].into_iter().any(|d| {
+            let at = ctx.at(Tick(ctx.time.0 + d));
+            layer.is_active_at(at.time) && key_at(&at) == Some(key)
+        })
+    }
+
+    /// The key to keep [`Renderer::source`] of precomp layer `layer` under, if it is wanted again.
+    pub(crate) fn nested_source_key(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u64> {
+        let key = self.nested_picture(ctx, layer)?;
+        let time = ctx.nested_time(layer);
+        let twin = |l: &&Layer| l.id != layer.id && l.source == layer.source && l.is_active_at(ctx.time);
+        let twins = ctx.comp.layers.iter().filter(twin).take(MAX_TWINS).filter(|l| ctx.nested_time(l) == time);
+        let again = reads_other_times(layer, None)
+            || self.stays(ctx, layer, key, |at| self.nested_picture(at, layer))
+            || twins.into_iter().any(|l| self.nested_picture(ctx, l) == Some(key));
+        again.then_some(key)
+    }
+
+    /// The key to keep precomp layer `layer` under with its masks and effects drawn, if it holds
+    /// still.
+    pub(crate) fn nested_content_key(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u64> {
+        if layer.switches.adjustment || may_read_time(layer) || history_unkeyable(layer, None) || !matches!(layer.source, LayerSource::Comp { .. }) {
+            return None;
+        }
+        let key_at = |ctx: &EvalCtx| {
+            let source = Sources::Nested(self.nested_picture(ctx, layer)?);
+            let key = key_any(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer), source, EffectScope::All);
+            self.content_key(ctx, layer, self.clipped_key(ctx, layer, key))
+        };
+        let key = key_at(ctx)?;
+        self.stays(ctx, layer, key, key_at).then_some(key)
+    }
+
+    /// The precomp layers of `comp` that several of its frames at `times` show alike and that are
+    /// not kept yet: each once, with a time to draw it at ([`Renderer::draw_nested`]). Frames
+    /// drawn side by side don't wait for each other, so each would draw them.
+    pub fn shared_nested(&self, comp: ItemId, times: &[Tick]) -> Vec<(Tick, LayerId)> {
+        use rayon::prelude::*;
+        let (Some(_), Some(cache), Some(c)) = (self.job, self.cache, self.project.comp(comp)) else { return vec![] };
+        if !c.layers.iter().any(|l| matches!(l.source, LayerSource::Comp { .. })) {
+            return vec![];
+        }
+        let shown = |t: &Tick| -> Vec<(u64, Tick, LayerId)> {
+            let ctx = self.ctx(comp, c, *t);
+            // (a wireframe shows no picture, and what it stands for may not be readable)
+            let drawn = |l: &&Layer| ctx.opacity(l) as f32 > 0.0 && self.quality(l) != Quality::Wireframe && self.collapsed(&ctx, l).is_none();
+            let layers = self.visible_layers(&ctx).into_iter().filter(drawn);
+            layers.filter_map(|l| Some((self.nested_content_key(&ctx, l).or_else(|| self.nested_source_key(&ctx, l))?, *t, l.id))).collect()
+        };
+        let mut wanted: HashMap<u64, u32> = HashMap::new();
+        let shown: Vec<_> = times.par_iter().flat_map_iter(shown).collect();
+        for (key, ..) in &shown {
+            *wanted.entry(*key).or_default() += 1;
+        }
+        shown.into_iter().filter(|(key, ..)| wanted.remove(key).is_some_and(|n| n > 1) && !cache.settled(*key)).map(|(_, t, l)| (t, l)).collect()
+    }
+
+    /// Draw (and keep) a layer [`Renderer::shared_nested`] named.
+    pub fn draw_nested(&self, comp: ItemId, (t, layer): (Tick, LayerId)) {
+        if let Some(c) = self.project.comp(comp)
+            && let Some(l) = c.layer(layer)
+        {
+            let ctx = self.ctx(comp, c, t);
+            if self.nested_content_key(&ctx, l).is_some() {
+                self.content_buf(&ctx, l);
+            } else if let LayerSource::Comp { item } = l.source {
+                self.shared_for_job(self.nested_source_key(&ctx, l), |r| r.nested_source(&ctx, l, item));
+            }
+        }
+    }
+
+    /// `make`'s buffer, kept under `key` ([`Renderer::nested_source_key`]) for the job.
+    pub(crate) fn kept_for_job(&self, key: Option<u64>, make: impl FnOnce(&Renderer<'_>) -> Option<Buf>) -> Option<Buf> {
+        if key.is_none() {
+            return make(self);
+        }
+        let buf = self.shared_for_job(key, make)?;
+        Some(Arc::try_unwrap(buf).unwrap_or_else(|kept| (*kept).clone()))
+    }
+
+    fn shared_for_job(&self, key: Option<u64>, make: impl FnOnce(&Renderer<'_>) -> Option<Buf>) -> Option<Arc<Buf>> {
+        let buf = match self.cached(key) {
+            Some((buf, _)) => buf,
+            None => {
+                let (buf, files) = Renderer { part: None, ..*self }.recorded(key, make);
+                self.keep(key, buf?.into(), &self.unkeyed(&files)).0
+            }
+        };
+        self.note_unkeyed();
+        Some(buf)
+    }
+
+    /// `files` of a buffer whose key holds within this job only: it is not stored on disk, and
+    /// dropped with what is made of it when the job ends ([`super::LayerCache::forget_job`]).
+    pub(crate) fn unkeyed(&self, files: &crate::reads::ReadFiles) -> Arc<crate::reads::ReadFiles> {
+        let mut files = files.clone();
+        files.mark_unkeyed();
+        files.into()
+    }
+
+    /// What this render makes has such a buffer in it.
+    pub(crate) fn note_unkeyed(&self) {
+        if let Some(log) = self.reads {
+            log.mark_unkeyed();
+        }
+    }
+}

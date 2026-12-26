@@ -1,0 +1,431 @@
+//! [`Renderer::held_key`]: frames with one key show one picture, and a hold has one key.
+
+use effectcraft_keyframe::{Keyframe, Value};
+use effectcraft_project::{AutoOrient, Comp, ItemId, Layer, LayerSource, Project, build};
+use effectcraft_time::{FrameRate, Tick};
+
+use super::{add_effect_200, setup, solid};
+use crate::cache::{Damage, DrawnRects};
+use crate::{NoFootage, RenderOpts, Renderer};
+
+const FRAMES: i64 = 30;
+
+/// The frames' keys, after checking that equal keys mean equal pixels.
+fn keys(p: &Project, comp: ItemId, what: &str) -> Vec<Option<u64>> {
+    let r = Renderer::new(p, &NoFootage, RenderOpts::default());
+    let times = (0..FRAMES).map(|k| FrameRate::FPS_30.tick_of(k));
+    let frames: Vec<_> = times.map(|t| (r.held_key(comp, t), r.comp_frame(comp, t))).collect();
+    for (k, w) in frames.windows(2).enumerate() {
+        assert!(w[0].0.is_none() || w[0].0 != w[1].0 || w[0].1 == w[1].1, "{what}: frames {k} and {} differ under one key", k + 1);
+    }
+    assert!(frames.iter().any(|f| f.1 != frames[0].1), "{what}: nothing changes in the scene");
+    frames.into_iter().map(|f| f.0).collect()
+}
+
+fn position(l: &mut Layer, keys: &[(Tick, f64)]) {
+    l.props.prop_mut("transform/position").unwrap().keys = keys.iter().map(|(t, x)| Keyframe::new(*t, Value::Vec3([*x, 50.0, 0.0]))).collect();
+}
+
+/// A square that moves over frames 0 to 5 and 20 to 25, holding between.
+fn slide(p: &mut Project, comp: &Comp) -> Layer {
+    let mut l = solid(p, comp, [0.2, 0.6, 0.9], 40, 40);
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    position(&mut l, &[(at(0), 30.0), (at(5), 100.0), (at(20), 100.0), (at(25), 170.0)]);
+    l
+}
+
+fn scene(edit: impl FnOnce(&mut Project, &mut Comp, &mut Layer)) -> (Project, ItemId) {
+    let (mut p, cid, mut comp) = setup();
+    let mut l = slide(&mut p, &comp);
+    edit(&mut p, &mut comp, &mut l);
+    comp.layers.insert(0, l);
+    *p.comp_mut(cid).unwrap() = comp;
+    (p, cid)
+}
+
+#[test]
+fn a_hold_has_one_key_and_moving_frames_have_their_own() {
+    let (p, cid) = scene(|_, _, _| {});
+    let k = keys(&p, cid, "slide");
+    assert!(k[5].is_some() && k[5..=20].iter().all(|x| *x == k[5]));
+    assert!(k[..6].windows(2).all(|w| w[0] != w[1]));
+
+    let (mut p, inner) = scene(|_, _, _| {});
+    let outer = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    let cid = p.add_item("Outer", effectcraft_color::Label::Red, None, effectcraft_project::ItemKind::Comp(outer.clone().into()));
+    let l = build::layer(&mut p, &outer, "Inner", LayerSource::Comp { item: inner }, (200, 100), None);
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let k = keys(&p, cid, "nested slide");
+    assert!(k[5].is_some() && k[5..=20].iter().all(|x| *x == k[5]));
+}
+
+#[test]
+fn motion_blur_counts_the_motion_its_shutter_sees() {
+    let blur = |_: &mut Project, c: &mut Comp, l: &mut Layer| {
+        c.enable_motion_blur = true;
+        l.switches.motion_blur = true;
+    };
+    let (p, cid) = scene(blur);
+    let k = keys(&p, cid, "blurred slide");
+    assert!(k[10].is_some() && k[10] == k[14], "the middle of the hold is still");
+
+    // A jump away and back within one shutter, between any even steps of it.
+    let (p, cid) = scene(|p, c, l| {
+        blur(p, c, l);
+        let (at, frame) = (FrameRate::FPS_30.tick_of(10).0, FrameRate::FPS_30.tick_of(1).0);
+        let hold = |t: i64, x: f64| Keyframe::new(Tick(t), Value::Vec3([x, 50.0, 0.0])).hold();
+        let pos = l.props.prop_mut("transform/position").unwrap();
+        pos.keys = vec![hold(0, 30.0), hold(at + frame / 60, 170.0), hold(at + frame / 9, 30.0)];
+    });
+    keys(&p, cid, "blurred blink");
+}
+
+#[test]
+fn a_layer_along_its_path_turns_before_it_moves() {
+    let (p, cid) = scene(|_, _, l| l.auto_orient = AutoOrient::AlongPath);
+    keys(&p, cid, "along path");
+}
+
+/// These read the clock only with settings away from their defaults, which the effects' own
+/// check of the list renders with.
+#[test]
+fn effects_that_read_the_clock_do_not_hold() {
+    let on = |v: f64| Value::Scalar(v);
+    for (id, vals) in [
+        ("ec.distort.ccripplepulse", vec![("pulseLevel", on(100.0)), ("amplitude", on(100.0))]),
+        ("ec.noise.matchgrain", vec![]),
+        ("ec.noise.noise", vec![("amount", on(50.0))]),
+    ] {
+        let (p, cid) = scene(|p, _, l| add_effect_200(p, l, id, &vals));
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let at = |k| r.held_key(cid, FrameRate::FPS_30.tick_of(k));
+        assert_ne!(at(10), at(11), "{id}");
+    }
+}
+
+/// The part [`Renderer::damage`] finds, drawn alone, over the frame before is the frame drawn whole.
+#[test]
+fn frames_patched_from_the_frame_before_match_frames_drawn_whole() {
+    use effectcraft_color::BlendMode;
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+    let busy = |p: &mut Project, comp: &mut Comp, l: &mut Layer| {
+        l.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(20.0);
+        let mut child = solid(p, comp, [0.9, 0.5, 0.1], 20, 20);
+        child.parent = Some(l.id);
+        let mut screen = solid(p, comp, [0.3, 0.3, 0.7], 90, 60);
+        screen.blend_mode = BlendMode::Screen;
+        screen.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(7.0);
+        let mut matted = solid(p, comp, [0.1, 0.9, 0.2], 200, 30);
+        matted.track_matte = Some(TrackMatte { layer: l.id, kind: MatteKind::Alpha });
+        let mut late = solid(p, comp, [0.6, 0.1, 0.5], 60, 60);
+        late.blend_mode = BlendMode::Dissolve;
+        late.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(60.0);
+        late.in_point = FrameRate::FPS_30.tick_of(12);
+        late.out_point = FrameRate::FPS_30.tick_of(18);
+        let mut grade = solid(p, comp, [1.0; 3], 200, 100);
+        grade.switches.adjustment = true;
+        add_effect_200(p, &mut grade, "ec.color.brightnesscontrast", &[("brightness", Value::Scalar(20.0))]);
+        let still = solid(p, comp, [0.4, 0.4, 0.4], 200, 100);
+        comp.layers.extend([child, grade, matted, late, screen, still]);
+    };
+    let blur = |p: &mut Project, comp: &mut Comp, l: &mut Layer| {
+        busy(p, comp, l);
+        comp.enable_motion_blur = true;
+        l.switches.motion_blur = true;
+        // (a blurred layer that others hang on is not followed)
+        comp.layers.iter_mut().for_each(|l| (l.track_matte, l.parent) = (None, None));
+    };
+    let shadow = |p: &mut Project, comp: &mut Comp, l: &mut Layer| {
+        busy(p, comp, l);
+        add_effect_200(p, l, "ec.perspective.dropshadow", &[("softness", Value::Scalar(9.0))]);
+    };
+    type Edit<'e> = &'e dyn Fn(&mut Project, &mut Comp, &mut Layer);
+    // A 2D child of a 3D null that turns to the moving camera.
+    let turned = |p: &mut Project, comp: &mut Comp, _: &mut Layer| {
+        let mut cam = build::layer(p, comp, "Camera", LayerSource::Camera, (200, 100), None);
+        let at = |k| FrameRate::FPS_30.tick_of(k);
+        cam.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(at(0), Value::Vec3([-200.0, 50.0, -300.0])), Keyframe::new(at(29), Value::Vec3([500.0, 50.0, -300.0]))];
+        let mut null = build::layer(p, comp, "Null", LayerSource::Null, (100, 100), None);
+        null.switches.three_d = true;
+        null.auto_orient = AutoOrient::TowardsCamera;
+        let mut child = solid(p, comp, [0.9, 0.5, 0.1], 30, 30);
+        child.parent = Some(null.id);
+        child.props.prop_mut("transform/position").unwrap().value = Value::Vec3([70.0, 40.0, 0.0]);
+        comp.layers.extend([cam, null, child]);
+    };
+    // A small precomp that grows and, for a moment inside one shutter, is far away.
+    let jump = |p: &mut Project, comp: &mut Comp, _: &mut Layer| {
+        let mut inner = Comp::new(10, 10, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        inner.layers.push(solid(p, comp, [0.2, 0.9, 0.4], 10, 10));
+        let item = p.add_item("Small", effectcraft_color::Label::Red, None, effectcraft_project::ItemKind::Comp(inner.into()));
+        let mut pre = build::layer(p, comp, "Small", LayerSource::Comp { item }, (10, 10), None);
+        pre.switches.motion_blur = true;
+        let frame = FrameRate::FPS_30.tick_of(1).0 as f64;
+        let near = |f: f64, x: f64| Keyframe::new(Tick(((12.0 + f) * frame) as i64), Value::Vec3([x, 30.0, 0.0]));
+        pre.props.prop_mut("transform/position").unwrap().keys = vec![near(0.48, 40.0), near(0.49, 140.0), near(0.51, 140.0), near(0.52, 40.0)];
+        pre.props.prop_mut("transform/scale").unwrap().keys =
+            [(0.0, 100.0), (1.0, 134.0)].map(|(f, v)| Keyframe::new(Tick(((12.0 + f) * frame) as i64), Value::Vec3([v, v, 100.0]))).to_vec();
+        comp.enable_motion_blur = true;
+        comp.shutter_angle = 360.0;
+        comp.shutter_phase = 0.0;
+        comp.motion_blur_samples = 2;
+        comp.layers.push(pre);
+    };
+    // The same busy layers in a precomp shifted by whole pixels, with others above and below, one
+    // of them a precomp that blurs what is under its adjustment layer.
+    let inside = |p: &mut Project, comp: &mut Comp, l: &mut Layer| {
+        let mut inner = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        busy(p, &mut inner, l);
+        inner.layers.insert(0, l.clone());
+        l.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(0.0);
+        let mut soft = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        let mut blurs = solid(p, &soft, [1.0; 3], 200, 100);
+        blurs.switches.adjustment = true;
+        add_effect_200(p, &mut blurs, "ec.blur.gaussian", &[("blurriness", Value::Scalar(12.0))]);
+        let dot = solid(p, &soft, [0.9, 0.8, 0.1], 30, 90);
+        soft.layers.extend([blurs, dot]);
+        for (name, c, x) in [("Soft", soft, 60.0), ("Busy", inner, 113.0)] {
+            let item = p.add_item(name, effectcraft_color::Label::Red, None, effectcraft_project::ItemKind::Comp(c.into()));
+            let mut pre = build::layer(p, comp, name, LayerSource::Comp { item }, (200, 100), None);
+            pre.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 57.0, 0.0]);
+            comp.layers.push(pre);
+        }
+    };
+    // A precomp beside the frame, with motion under its adjustment layer.
+    let beside = |p: &mut Project, comp: &mut Comp, l: &mut Layer| {
+        let mut inner = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        busy(p, &mut inner, l);
+        inner.layers.push(l.clone());
+        let item = p.add_item("Beside", effectcraft_color::Label::Red, None, effectcraft_project::ItemKind::Comp(inner.into()));
+        let mut pre = build::layer(p, comp, "Beside", LayerSource::Comp { item }, (200, 100), None);
+        pre.props.prop_mut("transform/position").unwrap().value = Value::Vec3([400.0, 50.0, 0.0]);
+        comp.layers.push(pre);
+    };
+    let scenes =
+        [("beside", &beside as Edit), ("plain", &busy), ("blurred", &blur), ("shadow", &shadow), ("turned", &turned), ("jump", &jump), ("inside", &inside)];
+    for (what, edit) in scenes {
+        for (depth, linear) in [(BitDepth::Bpc8, false), (BitDepth::Bpc32, false), (BitDepth::Bpc32, true)] {
+            let (mut p, cid) = scene(|p, c, l| edit(p, c, l));
+            p.settings.bit_depth = depth;
+            p.settings.blend_linear = linear;
+            let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            let rects = DrawnRects::default();
+            let at = |k| FrameRate::FPS_30.tick_of(k);
+            let mut last = r.comp_frame(cid, at(0));
+            let mut parts = 0;
+            for k in 1..FRAMES {
+                let whole = r.comp_frame(cid, at(k));
+                match r.damage(cid, at(k - 1), at(k), &rects) {
+                    Damage::Whole => last = whole.clone(),
+                    Damage::Nothing => {}
+                    Damage::Rect(c) => {
+                        parts += 1;
+                        let part = r.comp_region(cid, at(k), c);
+                        for (y, row) in part.data.chunks(part.width as usize).enumerate() {
+                            let i = (c.y0 as usize + y) * last.width as usize + c.x0 as usize;
+                            last.data[i..i + row.len()].copy_from_slice(row);
+                        }
+                    }
+                }
+                assert!(last == whole, "{what} {depth:?} linear {linear}: frame {k}");
+            }
+            assert!(parts > 0 || what == "turned", "{what} {depth:?} linear {linear}: every frame was drawn whole");
+        }
+    }
+}
+
+/// A frame drawn without a picture that may be there by now, or through a file that may have been
+/// edited since, is not what the next one is patched from.
+#[test]
+fn frames_that_may_be_out_of_date_are_not_patched() {
+    let dir = tempfile::tempdir().unwrap();
+    let lut = dir.path().join("look.cube");
+    std::fs::write(&lut, "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n").unwrap();
+    let missing = std::sync::atomic::AtomicBool::new(false);
+    let damage = |graded: bool| {
+        let (p, cid) = scene(|p, comp, _| {
+            let mut still = solid(p, comp, [1.0; 3], 40, 90);
+            if graded {
+                add_effect_200(p, &mut still, "ec.utility.applylut", &[("lut", Value::Str(lut.to_string_lossy().into_owned()))]);
+            }
+            comp.layers.push(still);
+        });
+        let r = Renderer { partial: Some(&missing), ..Renderer::new(&p, &NoFootage, RenderOpts::default()) };
+        r.damage(cid, FrameRate::FPS_30.tick_of(1), FrameRate::FPS_30.tick_of(2), &DrawnRects::default())
+    };
+    assert!(matches!(damage(false), Damage::Rect(_)));
+    assert_eq!(damage(true), Damage::Whole);
+    missing.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(damage(false), Damage::Whole);
+}
+
+/// Precomps that hold still for a time, come twice, are blurred, tinted or echoed: frames of one
+/// job, which keep the nested pictures they share, are the ones drawn without keeping any.
+#[test]
+fn nested_pictures_kept_for_a_job_match_ones_drawn_for_every_frame() {
+    let (mut p, inner) = scene(|p, c, l| {
+        // (blurred in its own comp, and only while it moves)
+        c.enable_motion_blur = true;
+        l.switches.motion_blur = true;
+        let back = solid(p, c, [0.3, 0.1, 0.5], 200, 60);
+        c.layers.push(back);
+    });
+    let mut outer = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    let nest = |p: &mut Project, outer: &mut Comp, edit: &dyn Fn(&mut Project, &mut Layer)| {
+        let mut l = build::layer(p, outer, "Inner", LayerSource::Comp { item: inner }, (200, 100), None);
+        l.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([45.0, 45.0, 100.0]);
+        l.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(80.0);
+        edit(p, &mut l);
+        outer.layers.push(l);
+    };
+    let ends = |a: Value, b: Value| vec![Keyframe::new(Tick::ZERO, a), Keyframe::new(FrameRate::FPS_30.tick_of(FRAMES), b)];
+    nest(&mut p, &mut outer, &|_, l| l.props.prop_mut("transform/rotation").unwrap().keys = ends(Value::Scalar(0.0), Value::Scalar(90.0)));
+    nest(&mut p, &mut outer, &|_, l| l.props.prop_mut("transform/position").unwrap().value = Value::Vec3([50.0, 30.0, 0.0]));
+    nest(&mut p, &mut outer, &|p, l| {
+        l.props.prop_mut("transform/position").unwrap().value = Value::Vec3([150.0, 30.0, 0.0]);
+        add_effect_200(p, l, "ec.blur.gaussian", &[("blurriness", Value::Scalar(8.0))]);
+    });
+    nest(&mut p, &mut outer, &|p, l| {
+        l.props.prop_mut("transform/position").unwrap().value = Value::Vec3([50.0, 70.0, 0.0]);
+        add_effect_200(p, l, "ec.color.brightnesscontrast", &[]);
+        l.props.prop_mut("effects/#1/brightness").unwrap().keys = ends(Value::Scalar(-40.0), Value::Scalar(60.0));
+    });
+    nest(&mut p, &mut outer, &|p, l| {
+        l.props.prop_mut("transform/position").unwrap().value = Value::Vec3([150.0, 70.0, 0.0]);
+        l.start_time = FrameRate::FPS_30.tick_of(-3);
+        add_effect_200(p, l, "ec.time.echo", &[]);
+    });
+    let cid = p.add_item("Outer", effectcraft_color::Label::Red, None, effectcraft_project::ItemKind::Comp(outer.into()));
+
+    let plain = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let cache = crate::LayerCache::default();
+    let mut job = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    (job.cache, job.job) = (Some(&cache), Some(1));
+    let times: Vec<Tick> = (0..FRAMES).map(|k| FrameRate::FPS_30.tick_of(k)).collect();
+    for batch in times.chunks(4) {
+        for shared in job.shared_nested(cid, batch) {
+            job.draw_nested(cid, shared);
+        }
+        assert!(job.shared_nested(cid, batch).is_empty(), "drawn once");
+        for t in batch {
+            assert!(job.comp_frame(cid, *t) == plain.comp_frame(cid, *t), "frame at {t:?}");
+        }
+    }
+    // The hold in the middle is one picture for every layer that shows it as it is.
+    let before = cache.stats();
+    job.comp_frame(cid, times[12]);
+    assert!(cache.stats().hits >= before.hits + 4 && cache.stats().entries <= before.entries + 1, "{before:?} {:?}", cache.stats());
+}
+
+/// A still whose file is away for a while, a LUT file that is edited, a plug-in's effect that reads
+/// the time: a job that keeps nested pictures shows them as they are for each frame.
+#[test]
+fn nested_pictures_follow_what_the_project_does_not_tell() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};
+    use effectcraft_project::{Footage, FootageKind, ItemKind};
+
+    struct Blink(PluginManifest);
+    impl EffectPlugin for Blink {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+        fn render(&self, frame: &mut PluginFrame, _: &PluginParams, time: f64) -> Result<(), String> {
+            let on = ((time * 30.0).round() as i64 % 2) as f32;
+            frame.pixels.iter_mut().for_each(|p| *p = p.map(|v| v * on));
+            Ok(())
+        }
+    }
+    /// One still, not always there, and a movie nobody may read.
+    struct Shelf {
+        still: ItemId,
+        there: AtomicBool,
+    }
+    impl crate::FootageSource for Shelf {
+        fn frame(&self, item: ItemId, f: &Footage, _: Tick) -> Option<Arc<crate::Image>> {
+            assert_eq!(item, self.still, "the wireframe's movie was read");
+            self.there.load(Ordering::Relaxed).then(|| Arc::new(crate::Image::filled(f.width, f.height, [0.0, 0.0, 1.0, 1.0])))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let lut = dir.path().join("look.cube");
+    let write = |level: u8, secs: u64| {
+        std::fs::write(&lut, format!("LUT_1D_SIZE 2\n{level} {level} {level}\n{level} {level} {level}\n")).unwrap();
+        let file = std::fs::File::options().write(true).open(&lut).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+    };
+    write(0, 1_000);
+
+    let (mut p, _, comp) = setup();
+    let picture =
+        |kind| Footage { path: "x".into(), kind, width: 60, height: 60, has_video: true, duration: Tick::from_seconds_f64(2.0), ..Default::default() };
+    let still = p.add_item("Still", effectcraft_color::Label::Aqua, None, ItemKind::Footage(picture(FootageKind::Still)));
+    let movie = p.add_item("Movie", effectcraft_color::Label::Aqua, None, ItemKind::Footage(picture(FootageKind::Video)));
+    let mut outer = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    let mut nest = |p: &mut Project, name: &str, l: Layer| {
+        let mut inner = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        inner.layers.push(l);
+        let item = p.add_item(name, effectcraft_color::Label::Red, None, ItemKind::Comp(inner.into()));
+        let mut pre = build::layer(p, &outer, name, LayerSource::Comp { item }, (200, 100), None);
+        // (it moves: only its comp's picture stays)
+        let x = 100.0 - 60.0 * outer.layers.len() as f64;
+        position(&mut pre, &[(Tick::ZERO, x), (FrameRate::FPS_30.tick_of(FRAMES), x + 90.0)]);
+        outer.layers.push(pre);
+        outer.layers.len() - 1
+    };
+    let l = build::layer(&mut p, &comp, "Still", LayerSource::Footage { item: still }, (60, 60), None);
+    nest(&mut p, "Away", l);
+    let mut l = solid(&mut p, &comp, [1.0; 3], 40, 90);
+    add_effect_200(&mut p, &mut l, "ec.utility.applylut", &[("lut", Value::Str(lut.to_string_lossy().into_owned()))]);
+    nest(&mut p, "Graded", l);
+    let l = solid(&mut p, &comp, [0.9, 0.2, 0.2], 30, 60);
+    let blink = nest(&mut p, "Blinking", l);
+    let l = build::layer(&mut p, &comp, "Movie", LayerSource::Footage { item: movie }, (60, 60), None);
+    let wire = nest(&mut p, "Wire", l);
+    let spec = register_plugin(Arc::new(Blink(PluginManifest {
+        id: "com.example.blink".into(),
+        name: "Blink".into(),
+        api: 1,
+        category: "Stylize".into(),
+        version: String::new(),
+        author: String::new(),
+        description: String::new(),
+        params: vec![],
+    })))
+    .unwrap();
+    let mut next = p.next_id;
+    let g = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut next), spec.name, [200.0, 100.0]);
+    p.next_id = next;
+    outer.layers[blink].props.sub_mut("effects").unwrap().children.push(g.into());
+    outer.layers[blink].props.prop_mut("transform/position").unwrap().keys.clear();
+    outer.layers[wire].switches.quality = effectcraft_project::Quality::Wireframe;
+    let cid = p.add_item("Outer", effectcraft_color::Label::Red, None, ItemKind::Comp(outer.into()));
+
+    let shelf = Shelf { still, there: AtomicBool::new(false) };
+    let plain = Renderer::new(&p, &shelf, RenderOpts::default());
+    let cache = crate::LayerCache::default();
+    let mut job = Renderer::new(&p, &shelf, RenderOpts::default());
+    (job.cache, job.job) = (Some(&cache), Some(1));
+    let times: Vec<Tick> = (0..12).map(|k| FrameRate::FPS_30.tick_of(k)).collect();
+    let mut frames = Vec::new();
+    for (n, batch) in times.chunks(4).enumerate() {
+        shelf.there.store(n > 0, Ordering::Relaxed);
+        if n == 2 {
+            write(1, 2_000);
+        }
+        for shared in job.shared_nested(cid, batch) {
+            job.draw_nested(cid, shared);
+        }
+        for t in batch {
+            let frame = job.comp_frame(cid, *t);
+            assert!(frame == plain.comp_frame(cid, *t), "frame at {t:?}");
+            frames.push(frame);
+        }
+    }
+    let sum = |k: usize, c: usize| frames[k].data.iter().map(|p| p[c]).sum::<f32>();
+    assert!(sum(4, 2) > sum(2, 2) && sum(8, 1) > sum(6, 1) && sum(1, 0) > sum(0, 0), "all three show");
+}

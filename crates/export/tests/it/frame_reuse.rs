@@ -4,7 +4,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
 
 use effectcraft_color::Label;
-use effectcraft_export::render_queue::{AudioOutput, Channels, OutputFormat, OutputModule, ProResProfile, RenderSettings, TimeSpan, sequence_path};
+use effectcraft_export::render_queue::{
+    AudioOutput, Channels, OutputFormat, OutputModule, ProResProfile, RateControlMode, RenderSettings, TimeSpan, sequence_path,
+};
 use effectcraft_export::{Job, JobOptions, REUSE_HITS, export};
 use effectcraft_project::{Comp, ItemKind, LayerSource, Solid, build};
 use effectcraft_render::NoFootage;
@@ -15,6 +17,10 @@ use super::support::project;
 static HITS: Mutex<()> = Mutex::new(());
 
 fn render(output: &OutputModule, budget: Option<usize>) -> (Vec<Vec<u8>>, Vec<u64>, u64) {
+    render_with(output, JobOptions { strict_footage: true, cache_budget: budget, ..Default::default() })
+}
+
+fn render_with(output: &OutputModule, options: JobOptions) -> (Vec<Vec<u8>>, Vec<u64>, u64) {
     // The solid starts mid-batch after a hold. Another hold follows the cut.
     let (project, comp) = project(None);
     let dir = tempfile::tempdir().unwrap();
@@ -39,7 +45,7 @@ fn render(output: &OutputModule, budget: Option<usize>) -> (Vec<Vec<u8>>, Vec<u6
         nested_switches: true,
         sink: None,
         path,
-        options: JobOptions { strict_footage: true, cache_budget: budget, ..Default::default() },
+        options,
     };
     let mut progress = Vec::new();
     let report = export(&job, &mut |p| {
@@ -136,6 +142,38 @@ fn repeated_prores_samples_match_fresh_movies_with_pcm_across_profiles() {
             let actual = render(&output, None);
             assert!(REUSE_HITS.load(Ordering::Relaxed) > hits, "{profile:?} reuse never engaged");
             assert!(actual == render(&output, Some(0)), "{profile:?} MOV, progress or byte count changed");
+        }
+    });
+}
+
+/// Held frames are rendered and encoded once whatever the worker count. A job that may miss
+/// footage makes every frame anew, so its files are the reference.
+#[test]
+fn held_frames_match_frames_made_one_by_one() {
+    let _hits = HITS.lock().unwrap_or_else(PoisonError::into_inner);
+    rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap().install(|| {
+        for format in [OutputFormat::PngSequence, OutputFormat::ProRes, OutputFormat::Uncompressed, OutputFormat::H264] {
+            let output = OutputModule { audio: AudioOutput::On, ..OutputModule::for_format(format) };
+            let held = render_with(&output, JobOptions { strict_footage: true, ..Default::default() });
+            let fresh = render_with(&output, JobOptions::default());
+            assert!(held == fresh, "{format:?}: files, progress or byte count changed");
+        }
+    });
+}
+
+/// Groups of pictures that render and encode side by side each go on from their own last frame.
+#[test]
+fn held_frames_match_in_groups_of_pictures_side_by_side() {
+    let _hits = HITS.lock().unwrap_or_else(PoisonError::into_inner);
+    rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap().install(|| {
+        for format in [OutputFormat::Hevc, OutputFormat::Av1, OutputFormat::WebM] {
+            for rate_control in [RateControlMode::Quality, RateControlMode::Bitrate] {
+                let mut output = OutputModule { audio: AudioOutput::On, keyframe_interval: 2, ..OutputModule::for_format(format) };
+                output.codec.rate_control = rate_control;
+                let held = render_with(&output, JobOptions { strict_footage: true, ..Default::default() });
+                let fresh = render_with(&output, JobOptions::default());
+                assert!(held == fresh, "{format:?} {rate_control:?}: files, progress or byte count changed");
+            }
         }
     });
 }
