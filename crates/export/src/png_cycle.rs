@@ -35,17 +35,17 @@ impl Cycle {
         {
             return None;
         }
-        let frames = pipeline::period::seed_frames(cx, comp, total, 1)?;
-        // The existing adjacent hold path covers a single picture.
-        if !(2..=256).contains(&frames) || frames >= total || !total.is_multiple_of(frames) {
-            return None;
-        }
         let budget = cx.options.cache_budget;
         let bytes = budget.unwrap_or(MAX_BYTES).min(MAX_BYTES);
         if cx.free_memory().is_some_and(|free| bytes as u64 > free / 2) {
             return None;
         }
         let reservation = Reservation::admit(bytes, budget)?;
+        let frames = pipeline::period::image_period(cx, comp, total, bytes)?;
+        // The existing adjacent hold path covers a single picture.
+        if !(2..=256).contains(&frames) || frames >= total || !total.is_multiple_of(frames) {
+            return None;
+        }
         let mut slots = Vec::new();
         slots.try_reserve_exact(frames as usize).ok()?;
         let slots_bytes = slots.capacity().checked_mul(size_of::<Slot>())?;

@@ -111,9 +111,7 @@ fn storage<T>(count: usize, room: &mut usize) -> Option<Vec<T>> {
     Some(v)
 }
 
-/// An ordered list of complete groups to replay. Gaps (including any short tail)
-/// are made normally. No entry can name a picture in a future fresh run.
-pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool, mut room: usize) -> Option<Vec<Hit>> {
+fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Option<u64> {
     let k = u64::from(keyint);
     if k == 0 || k > MAX_SEED.min(total / 2) || total > MAX_FRAMES || !running(job) {
         return None;
@@ -132,6 +130,21 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
         return None;
     }
 
+    Some(k)
+}
+
+/// Independent images need just the shortest period, without a packet index.
+/// Scratch space belongs to the caller's reservation and is freed before capture.
+pub(crate) fn image_period(job: &Cx<'_>, comp: &Comp, total: u64, mut room: usize) -> Option<u64> {
+    let interval = eligible_interval(job, comp, total, 1)?;
+    let period = seed_frames(job, comp, total, interval, &mut room)?;
+    running(job).then_some(period)
+}
+
+/// An ordered list of complete groups to replay. Gaps (including any short tail)
+/// are made normally. No entry can name a picture in a future fresh run.
+pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool, mut room: usize) -> Option<Vec<Hit>> {
+    let k = eligible_interval(job, comp, total, keyint)?;
     let mut hits = storage::<Hit>((total / k) as usize, &mut room)?;
     if splice {
         // Compare entire groups, frame-major then layer-major, including inactive layers.

@@ -179,3 +179,11 @@ The [CPU tile certifier](docs/tessera/cert.md) can inspect a bounded range of op
 * [Direct NV12 and P010LE packing](docs/tessera/arena-4.md) writes into caller-owned pitched planes. This is a raster API. An opaque float canvas alone requires 16 bytes per pixel of logical input. With even dimensions, writing NV12 makes the minimum 17.5 bytes per pixel, or 19 for P010. Achieving 12–16 requires avoiding the intermediate float canvas or changing its representation.
 
 All counts and byte estimates in this section describe algorithms. There are no measurements of this combination.
+
+### Repeated groups and helper transport
+
+* [Closed-group replay](docs/tessera/arena-2.md) with `EFFECTCRAFT_SPLICE_REPLAY=1` compares every interior sample of eligible generated solids. In A B A C A, both later A groups can use previously emitted packets. The renderer and encoder stop prefetch at each boundary. Missing packets, uncertain identity or invalid slice order resume fresh encoding. Only complete closed groups of silent software HEVC Main constant quality are candidates. This is within one cold export. A short tail stays fresh. PNG shares eligibility and reserves its period analysis memory before scanning.
+* [VideoToolbox controls](docs/tessera/arena-5.md) in the standalone helper distinguish average rate from quality, read back requested properties and can reject a final video byte count outside a requested tolerance. The host does not yet request the new plan. Matching bytes alone cannot establish visual quality.
+* [Software producer ring](docs/tessera/arena-6.md) reuses two I420 slots across threads with separate write and packet credits. The provider process still receives pipes. Installed binary compatibility, cross-process shared memory and ordinary export routing remain open.
+
+These changes have no combined runtime, quality or memory measurements.
