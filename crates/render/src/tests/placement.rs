@@ -1346,6 +1346,43 @@ fn an_expression_host_keeps_only_unseen_layers_that_could_use_it() {
     }
 }
 
+/// A strict export fails on a movie it can't read, not on a still: only a comp with a movie, its own or a
+/// proxy's, is drawn where nothing of it shows.
+#[test]
+fn a_strict_export_leaves_out_an_unseen_comp_of_stills_but_not_of_movies() {
+    use effectcraft_project::{Footage, FootageKind, Proxy};
+    for (kind, proxy, left_out) in [(FootageKind::Still, false, true), (FootageKind::Video, false, false), (FootageKind::Still, true, false)] {
+        let (mut p, cid, comp) = setup();
+        let clip = |path: &str, kind| Footage {
+            path: path.into(),
+            kind,
+            has_video: true,
+            width: 40,
+            height: 30,
+            duration: comp.duration,
+            frame_rate: comp.frame_rate,
+            ..Default::default()
+        };
+        let photo = p.add_item("Photo", Label::Aqua, None, ItemKind::Footage(clip("photo", kind)));
+        let mut inner = Comp::new(40, 30, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        inner.layers.push(build::layer(&mut p, &comp, "Photo", LayerSource::Footage { item: photo }, (40, 30), None));
+        let item = p.add_item("Inner", Label::Red, None, ItemKind::Comp(inner.into()));
+        if proxy {
+            p.item_mut(photo).unwrap().proxy = Some(Box::new(Proxy { footage: clip("proxy.mp4", FootageKind::Video), enabled: true }));
+        }
+        let mut pre = build::layer(&mut p, &comp, "Pre", LayerSource::Comp { item }, (40, 30), None);
+        pre.props.prop_mut("transform/position").unwrap().value = Value::Vec3([-900.0, 50.0, 0.0]);
+        p.comp_mut(cid).unwrap().layers.push(pre);
+        let failure = Default::default();
+        let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        r.vector_failure = Some(&failure);
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+        assert_eq!(r.out_of_sight(&ctx, &ctx.comp.layers[0], (200, 100)), left_out, "{kind:?}, proxy: {proxy}");
+        r.comp_frame_cpu(cid, Tick::ZERO);
+        assert_eq!(failure.get().is_none(), left_out, "{kind:?}, proxy: {proxy}");
+    }
+}
+
 /// A full-canvas clip forces an independently placed white adjustment foot.
 /// Compare it with the compact inverse, including rows wholly above/below
 /// the stored pixels and the first unmasked pixel to the right.

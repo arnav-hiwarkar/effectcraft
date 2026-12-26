@@ -3,7 +3,7 @@
 //! around them.
 
 use effectcraft_geom::Vec2;
-use effectcraft_project::{AlphaMode, FootageKind, GroupKind, ItemId, ItemKind};
+use effectcraft_project::{AlphaMode, GroupKind, ItemId, ItemKind};
 use effectcraft_raster::Sampling;
 
 use super::{BlendMode, EvalCtx, Layer, LayerSource, Quality, Renderer, SourceWindow, styles, vec2};
@@ -115,9 +115,7 @@ impl Renderer<'_> {
         }
         for layer in hidden {
             let LayerSource::Footage { item } = layer.source else { continue };
-            let Some(ItemKind::Footage(f)) = self.project.item(item).map(|i| &i.kind) else { continue };
-            let required = f.kind == FootageKind::Video || crate::is_vector_footage(f) || self.proxy_for(item).is_some();
-            if !required || self.layer_opacity(ctx, layer) <= 0.0 {
+            if !self.fails_unread(item) || self.layer_opacity(ctx, layer) <= 0.0 {
                 continue;
             }
             // The decoded frame is enough. Without one, the usual read tries again and notes the failure.
@@ -196,9 +194,10 @@ impl Renderer<'_> {
         spans(w, width) && spans(h, height)
     }
 
+    /// Does `layer` show footage that a strict export must read?
     fn reads_footage(&self, layer: &Layer) -> bool {
         match layer.source {
-            LayerSource::Footage { .. } => true,
+            LayerSource::Footage { item } => self.fails_unread(item),
             LayerSource::Comp { item } => self.must_read(item),
             _ => false,
         }
