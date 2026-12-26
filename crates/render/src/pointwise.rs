@@ -206,7 +206,7 @@ impl Channels {
 }
 
 /// As on the canvas, work on each distinct colour once if there is enough repetition.
-fn by_colour(run: impl FnOnce(Vec<Px>) -> Vec<Px>, pixels: &mut [Px]) {
+pub(crate) fn by_colour(run: impl FnOnce(Vec<Px>) -> Vec<Px>, pixels: &mut [Px]) {
     let n = pixels.len();
     if n == 0 {
         return;
