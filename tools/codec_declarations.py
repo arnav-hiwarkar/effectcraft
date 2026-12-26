@@ -6,6 +6,7 @@ Use only trusted, immutable installations on an isolated runner.
 
 import argparse
 import base64
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -61,6 +62,7 @@ def capture(fd, flag, cwd):
         "exit": status,
         "streams": {
             name: {
+                "bytes": len(raw),
                 "sha256": hashlib.sha256(raw).hexdigest(),
                 "base64": base64.b64encode(raw).decode("ascii"),
                 "option_lines": [
@@ -101,7 +103,13 @@ def collect(args):
                 raise ValueError("executable changed during capture")
     return {
         "schema": "codec-declarations-v1",
+        "recorded_utc": datetime.now(timezone.utc).isoformat(),
+        "recorder_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "system": sys.platform,
+        "machine": os.uname().machine,
         "requested_cli": args.cli,
+        "expected_sha256": args.sha256.lower(),
+        "executable_bytes": identity[1],
         "executable_sha256": identity[0],
         "observations": records,
         "runtime_library": "unverified",
@@ -120,7 +128,10 @@ def main():
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         parser.error(str(error))
     print(json.dumps(result, ensure_ascii=True, indent=2))
-    return int(any(record["exit"] != 0 for record in result["observations"]))
+    return int(any(
+        record["exit"] != 0 or not any(stream["bytes"] for stream in record["streams"].values())
+        for record in result["observations"]
+    ))
 
 
 if __name__ == "__main__":

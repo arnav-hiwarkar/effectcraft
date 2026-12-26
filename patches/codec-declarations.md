@@ -6,7 +6,7 @@ Use the capture tool only in an isolated Linux fork lab with Python 3.11 or newe
     python3 tools/codec_declarations.py kvazaar /absolute/path/to/kvazaar "$KVAZAAR_SHA256"
     python3 tools/codec_declarations.py aomenc /absolute/path/to/aomenc "$AOM_SHA256"
 
-Retain the JSON on stdout even when a CLI flag returns nonzero. An exit code of zero means both commands returned zero. The CLI label comes from the caller. Review the actual banners and full raw streams. Option lines are a convenience and may omit multiline or unusual declarations. A printed option can be ignored in a particular rate mode. A missing option does not establish that the library lacks it. The executable digest does not identify dynamically linked libraries. The tool runs the CLI through its open descriptor, with a clean environment and a temporary working directory. It is not a sandbox.
+Retain the JSON on stdout even when a CLI flag returns nonzero. An exit code of zero means both commands returned zero with nonempty output. Keep the original pin provenance alongside the receipt. The CLI label comes from the caller. Review the actual banners and full raw streams. Option lines are a convenience and may omit multiline or unusual declarations. A printed option can be ignored in a particular rate mode. A missing option does not establish that the library lacks it. The executable digest does not identify dynamically linked libraries. The tool runs the CLI through its open descriptor, with a clean environment and a temporary working directory. It is not a sandbox.
 
 ## Admission remains closed
 
