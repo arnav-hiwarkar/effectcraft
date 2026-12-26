@@ -17,7 +17,7 @@ use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use rayon::prelude::*;
 
-use crate::generate::{LatticePoint, scaled_lattice_coordinate};
+use crate::generate::{LatticePoint, lattice, lattice_coordinate, scaled_lattice_coordinate};
 use crate::noise::spec;
 use crate::{Buf, EffectCtx, EffectSpec, ParamSpec, num, p, popup, slider};
 
@@ -366,7 +366,11 @@ impl Fractal {
 
     /// Final grey value: contrast, brightness, overflow and invert applied.
     pub(crate) fn value(&self, x: f32, y: f32) -> f32 {
-        let v = (self.raw(x, y) - 0.5) * self.contrast + 0.5 + self.brightness;
+        self.finish(self.raw(x, y))
+    }
+
+    fn finish(&self, raw: f32) -> f32 {
+        let v = (raw - 0.5) * self.contrast + 0.5 + self.brightness;
         let v = overflow(v, self.overflow);
         if self.invert { 1.0 - v } else { v }
     }
@@ -478,11 +482,129 @@ pub(crate) fn composite(orig: [f32; 4], val: f32, opacity: f32, mode: Option<Ble
     [0, 1, 2, 3].map(|c| orig[c] * blend_orig + out[c] * orig[3] * k)
 }
 
+/// One octave's lattice values over a whole picture, hashed once each. Per pixel the noise
+/// otherwise re-hashes the same lattice points: at the default scale an octave's cell is
+/// 66 px, then 37, 21, ... so a 1080p frame hashes ~100 values per pixel for ~450k distinct
+/// lattice points. The interpolation arithmetic is [`typed_noise`]'s, in its order.
+struct OctaveGrid {
+    /// Per output x / y: lattice cell and fraction (the Soft Linear half-cell shift in).
+    xs: Vec<(i32, f32)>,
+    ys: Vec<(i32, f32)>,
+    /// `[z slice][y][x]` lattice values from `(gx0, gy0)`.
+    grid: Vec<f32>,
+    gx0: i32,
+    gy0: i32,
+    gw: usize,
+    gh: usize,
+    fz: f32,
+    amp: f32,
+    w: f32,
+}
+
+impl OctaveGrid {
+    #[inline]
+    fn at(&self, x: usize, y: usize, noise_type: u32) -> f32 {
+        let (ix, tx) = self.xs[x];
+        let (iy, ty) = self.ys[y];
+        let l = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let slice = |dz: usize| -> f32 {
+            let c = |dx: i32, dy: i32| {
+                let gx = (ix.wrapping_add(dx).wrapping_sub(self.gx0)) as usize;
+                let gy = (iy.wrapping_add(dy).wrapping_sub(self.gy0)) as usize;
+                self.grid[(dz * self.gh + gy) * self.gw + gx]
+            };
+            match noise_type {
+                0 => c(0, 0),
+                1 => l(l(c(0, 0), c(1, 0), tx), l(c(0, 1), c(1, 1), tx), ty),
+                NOISE_SOFT_LINEAR => {
+                    let (wx, wy) = (bspline(tx), bspline(ty));
+                    let row = |dy: i32| wx[0] * c(-1, dy) + wx[1] * c(0, dy) + wx[2] * c(1, dy);
+                    wy[0] * row(-1) + wy[1] * row(0) + wy[2] * row(1)
+                }
+                _ => {
+                    let row = |dy: i32| catmull(c(-1, dy), c(0, dy), c(1, dy), c(2, dy), tx);
+                    catmull(row(-1), row(0), row(1), row(2), ty)
+                }
+            }
+        };
+        let n = l(slice(0), slice(1), self.fz);
+        if noise_type == NOISE_SOFT_LINEAR { 0.5 + (n - 0.5) * SOFT_LINEAR_GAIN } else { n }
+    }
+}
+
+/// The octaves of `fr` over a `width` x `height` picture as lattice grids, when the noise is
+/// axis-aligned (no rotation, no domain warp, no Cycle Evolution) and the grids are smaller
+/// than the picture. `None` keeps the per-pixel path.
+fn octave_grids(fr: &Fractal, width: usize, height: usize) -> Option<Vec<OctaveGrid>> {
+    if fr.rot != (0.0, 1.0) || fr.sub_rotation != 0.0 || (4..=6).contains(&fr.kind) || fr.cycle.is_some() || width == 0 || height == 0 {
+        return None;
+    }
+    let h = if fr.noise_type == NOISE_SOFT_LINEAR { 0.5 } else { 0.0 };
+    let axis = |c: f32| {
+        let c = lattice_coordinate(c);
+        let c0 = c.floor();
+        (c0 as i32, c - c0)
+    };
+    let n_oct = fr.octaves.ceil() as usize;
+    let frac = fr.octaves - fr.octaves.floor();
+    let (mut amp, mut f, mut depth) = (1.0f32, 1.0f32, 1.0f32);
+    let mut out = Vec::with_capacity(n_oct);
+    let mut points = 0usize;
+    for o in 0..n_oct {
+        let w = if o + 1 == n_oct && frac > 0.0 { frac } else { 1.0 };
+        let of = o as f32;
+        let org = fr.octave_origin(of, depth);
+        let xs: Vec<_> = (0..width).map(|x| axis(scaled_lattice_coordinate((x as f32 + 0.5 - org[0]) / fr.size[0], f) + h)).collect();
+        let ys: Vec<_> = (0..height).map(|y| axis(scaled_lattice_coordinate((y as f32 + 0.5 - org[1]) / fr.size[1], f) + h)).collect();
+        let (xlo, xhi) = (xs.iter().map(|p| p.0).min()?, xs.iter().map(|p| p.0).max()?);
+        let (ylo, yhi) = (ys.iter().map(|p| p.0).min()?, ys.iter().map(|p| p.0).max()?);
+        // Taps reach one cell before and two after.
+        let (gx0, gy0) = (xlo.wrapping_sub(1), ylo.wrapping_sub(1));
+        let gw = (xhi as i64 - xlo as i64 + 4) as usize;
+        let gh = (yhi as i64 - ylo as i64 + 4) as usize;
+        points += gw.checked_mul(gh)?.checked_mul(2)?;
+        if points > width * height {
+            return None;
+        }
+        let (iz, fz) = axis(fr.evolution * (1.0 + fr.turbulence * of) + of * 7.31);
+        let seed = fr.seed.wrapping_add(o as u32);
+        let grid: Vec<f32> = (0..2 * gh * gw)
+            .into_par_iter()
+            .map(|i| {
+                let (dz, gy, gx) = (i / (gh * gw), (i / gw) % gh, i % gw);
+                lattice(gx0.wrapping_add(gx as i32), gy0.wrapping_add(gy as i32), iz.wrapping_add(dz as i32), seed)
+            })
+            .collect();
+        out.push(OctaveGrid { xs, ys, grid, gx0, gy0, gw, gh, fz, amp, w });
+        amp *= fr.influence;
+        (f, depth) = next_octave(f, depth, fr.sub_scaling);
+    }
+    Some(out)
+}
+
 fn render(ctx: &EffectCtx, mut b: Buf, turbulent: bool) -> Buf {
     let fr = Fractal::from_params(ctx, &b, turbulent);
     let opacity = (ctx.params.f("opacity") as f32 / 100.0).clamp(0.0, 1.0);
     let mode = blend_mode(ctx.params.get("blendingMode").map(Value::as_enum).unwrap_or(BLEND_NONE));
     let blend = ctx.params.f("blend") as f32 / 100.0;
+    if let Some(grids) = octave_grids(&fr, b.img.width as usize, b.img.height as usize) {
+        let norm: f32 = grids.iter().map(|g| g.amp * g.w).sum();
+        b.img.rows_mut().for_each(|(y, row)| {
+            for (x, px) in row.iter_mut().enumerate() {
+                let (mut sum, mut best) = (0.0f32, 0.0f32);
+                for g in &grids {
+                    let n = shape(fr.kind, g.at(x, y as usize, fr.noise_type));
+                    if fr.kind == 7 {
+                        best = best.max(n * g.amp);
+                    }
+                    sum += n * g.amp * g.w;
+                }
+                let v = fr.finish(if fr.kind == 7 { best } else { sum / norm.max(1e-6) });
+                *px = composite(*px, v, opacity, mode, blend);
+            }
+        });
+        return b;
+    }
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
             let v = fr.value(x as f32 + 0.5, y as f32 + 0.5);
@@ -536,6 +658,52 @@ mod tests {
                 assert!((f * depth - 1.0).abs() < 1e-3, "{s}: {f} × {depth}");
                 if s <= 1.0 {
                     assert_eq!((f, depth), (f0, d0), "{s}");
+                }
+            }
+        }
+    }
+
+    /// The lattice grids give the per-pixel noise to the bit, for every Noise Type.
+    #[test]
+    fn octave_grids_match_the_per_pixel_noise() {
+        for noise_type in [0, 1, 2, 3] {
+            for kind in [0, 1, 7] {
+                let fr = Fractal {
+                    kind,
+                    noise_type,
+                    contrast: 1.0,
+                    brightness: 0.0,
+                    overflow: 3,
+                    invert: false,
+                    rot: (0.0, 1.0),
+                    size: [66.7, 41.3],
+                    origin: [123.4, -56.7],
+                    center: [160.0, 90.0],
+                    perspective: false,
+                    octaves: 5.5,
+                    influence: 0.7,
+                    sub_scaling: 0.56,
+                    sub_rotation: 0.0,
+                    sub_offset: [3.0, -2.0],
+                    center_subscale: false,
+                    evolution: 0.37,
+                    cycle: None,
+                    turbulence: 0.5,
+                    seed: 42,
+                };
+                let grids = octave_grids(&fr, 320, 180).expect("axis-aligned grids");
+                let norm: f32 = grids.iter().map(|g| g.amp * g.w).sum();
+                for y in (0..180).step_by(17) {
+                    for x in (0..320).step_by(13) {
+                        let (mut sum, mut best) = (0.0f32, 0.0f32);
+                        for g in &grids {
+                            let n = shape(fr.kind, g.at(x, y, fr.noise_type));
+                            best = best.max(n * g.amp);
+                            sum += n * g.amp * g.w;
+                        }
+                        let got = if kind == 7 { best } else { sum / norm.max(1e-6) };
+                        assert_eq!(got.to_bits(), fr.raw(x as f32 + 0.5, y as f32 + 0.5).to_bits(), "type {noise_type} kind {kind} at ({x}, {y})");
+                    }
                 }
             }
         }
