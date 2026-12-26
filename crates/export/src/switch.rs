@@ -59,21 +59,20 @@ impl Exact {
     }
 
     pub fn on(self) -> bool {
-        self.configured().unwrap_or(false)
+        let read = |name| std::env::var_os(name).map(|v| v == "1");
+        !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA"))
     }
 
-    /// A caller with a narrower default can still honor explicit opt-outs.
-    pub(crate) fn configured(self) -> Option<bool> {
-        if cfg!(target_arch = "wasm32") {
-            return Some(false);
-        }
+    /// For a part of the feature that relies on nothing but what every export relies on already: on,
+    /// unless the feature or all of them are turned off.
+    pub fn allowed(self) -> bool {
         let read = |name| std::env::var_os(name).map(|v| v == "1");
-        decide(read(self.variable()), read("EFFECTCRAFT_TESSERA"))
+        !cfg!(target_arch = "wasm32") && read(self.variable()).or(read("EFFECTCRAFT_TESSERA")).unwrap_or(true)
     }
 }
 
-fn decide(own: Option<bool>, all: Option<bool>) -> Option<bool> {
-    own.or(all)
+fn decide(own: Option<bool>, all: Option<bool>) -> bool {
+    own.or(all).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -82,10 +81,9 @@ mod tests {
 
     #[test]
     fn a_features_own_variable_wins_over_the_switch_for_all() {
-        assert_eq!(decide(None, None), None);
-        assert_eq!(decide(None, Some(true)), Some(true));
-        assert_eq!(decide(None, Some(false)), Some(false));
-        assert_eq!(decide(Some(false), Some(true)), Some(false));
-        assert_eq!(decide(Some(true), Some(false)), Some(true));
+        assert!(!decide(None, None));
+        assert!(decide(None, Some(true)));
+        assert!(!decide(Some(false), Some(true)));
+        assert!(decide(Some(true), Some(false)));
     }
 }

@@ -36,6 +36,12 @@ pub(crate) struct Canvas {
     bytes: usize,
 }
 
+/// Writable rows of the current backing store, after pending draws.
+pub(super) enum PointPixels<'a> {
+    Bytes(&'a mut [[u8; 4]]),
+    Floats(&'a mut [[f32; 4]]),
+}
+
 /// A byte canvas and any deferred layers above it. Consumers can finish
 /// row pairs without expanding to float. Valid only during the render call.
 pub struct ByteRows<'a> {
@@ -110,13 +116,16 @@ impl<'a> ByteRows<'a> {
     /// Empty spans take no storage. Fill all omitted cells with [`Self::background`].
     pub fn draw_pair_runs(&self, pair: usize, scratch: &mut Vec<[u8; 4]>) -> [std::ops::Range<usize>; 2] {
         let (w, h) = self.size();
-        if w >= 256
-            && w.is_multiple_of(2)
-            && pair < h as usize / 2
-            && self.waiting.len() >= 2
-            && self.base.is_none()
-        {
-            let spans = effectcraft_raster::warp::draw_byte_pair_runs(self.waiting, 2 * pair, w as usize, scratch);
+        if w >= 256 && w.is_multiple_of(2) && pair < h as usize / 2 {
+            let spans = if let Some(base) = self.base {
+                let stride = 2 * w as usize;
+                let pixels = &base[pair * stride..(pair + 1) * stride];
+                effectcraft_raster::warp::draw_byte_pair_runs_over(self.waiting, 2 * pair, pixels, base[0], scratch)
+            } else if self.waiting.len() >= 2 {
+                effectcraft_raster::warp::draw_byte_pair_runs(self.waiting, 2 * pair, w as usize, scratch)
+            } else {
+                return [self.draw_pair_compact(pair, scratch), 0..0];
+            };
             self.to.convert(scratch);
             return spans;
         }
@@ -267,6 +276,21 @@ impl Canvas {
             }
             img
         })
+    }
+
+    /// A pointwise operation reads exactly the pixels it will replace.
+    /// Retain the tile only when the caller uses the same canvas clip.
+    pub(super) fn point_pixels(&mut self, clip: Option<PxRect>) -> (Option<PxRect>, PointPixels<'_>) {
+        if self.window != clip {
+            self.expand_window();
+        }
+        self.draw_waiting(None);
+        let window = self.window;
+        let pixels = match self {
+            Self { px: Some(px), .. } => PointPixels::Bytes(px),
+            other => PointPixels::Floats(&mut other.as_image().data),
+        };
+        (window, pixels)
     }
 
     /// All that was drawn so far, if it is kept in bytes.
@@ -544,6 +568,53 @@ fn sparse_rows_reconstruct_flushed_and_shared_translucent_bases() {
                 }
                 assert_eq!(restored, full);
             }
+        }
+    }
+}
+
+#[test]
+fn backed_runs_keep_both_rows_and_a_single_deferred_layer_across_a_wide_gap() {
+    use effectcraft_color::BlendMode;
+    use effectcraft_geom::{Mat3, vec2};
+    use effectcraft_raster::WarpOpts;
+    use effectcraft_raster::warp::{Known, Planned};
+
+    // The half-width is odd. Include a change at the end of the short
+    // block on row two and a dense pair between two sparse draws.
+    let width = 1026;
+    let mut base = vec![[21, 17, 59, 101]; width * 8];
+    base[7][0] += 1;
+    base[2 * width - 1][3] += 1;
+    base[2 * width..4 * width].fill([15, 14, 23, 60]);
+    base[5 * width + 13][2] += 1;
+    let size = (width as u32, 8);
+    let mut canvas = Canvas::shared(size.0, size.1, Arc::new(base)).unwrap();
+    let source = Arc::new(Buf { img: Image::filled(13, 3, [0.35, 0.08, 0.25, 0.63]), scale: 1.0, offset: [0.0; 2] });
+    let opts = WarpOpts { mode: BlendMode::Dissolve, seed: 457, opacity: 0.85, ..Default::default() };
+    let at = Mat3::translate(vec2(992.5, 3.25)) * Mat3::rotate_deg(9.0);
+    let known = Known { bytes: || None, clear: || None };
+    let Planned::Later(warp) = Warp::plan(size, Source(source), known, &at, &opts, Some(255.0)) else { panic!("expected deferred placement") };
+    canvas.draw(*warp);
+    for to in [Pack::Premultiplied, Pack::Alpha, Pack::Over([0.8, 0.1, 0.3])] {
+        let rows = canvas.byte_rows(to).unwrap();
+        let (mut full, mut scratch) = (Vec::new(), Vec::new());
+        for pair in [2, 1, 0, 3, 2] {
+            rows.draw_pair(pair, &mut full);
+            let [a, b] = rows.draw_pair_runs(pair, &mut scratch);
+            if pair == 0 || pair == 2 {
+                assert!(!a.is_empty() && !b.is_empty() && a.end < b.start);
+                assert!(scratch.len() * 10 < full.len());
+            }
+            let (left, right) = scratch.split_at(2 * a.len());
+            let mut restored = vec![rows.background(); 2 * width];
+            for (cols, pixels) in [(a, left), (b, right)] {
+                assert!(cols.start.is_multiple_of(2) && cols.end.is_multiple_of(2));
+                assert_eq!(pixels.len(), 2 * cols.len());
+                for (dst, src) in restored.chunks_exact_mut(width).zip(pixels.chunks_exact(cols.len().max(1))) {
+                    dst[cols.clone()].copy_from_slice(src);
+                }
+            }
+            assert_eq!(restored, full);
         }
     }
 }

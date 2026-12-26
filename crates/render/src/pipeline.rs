@@ -1448,8 +1448,14 @@ impl<'a> Renderer<'a> {
                 _ => None,
             })
         };
+        let compact_paint = first == 0 && !adjustment && limit == usize::MAX && self.compact_paint(ctx, layer);
         if first == 0 && !adjustment && video().next().is_some() {
-            if video().all(|(s, g)| self.skips_cover(s, || self.effect_params(ctx, layer, g))) {
+            if compact_paint {
+                target.cpu(&mut |mut buf| {
+                    crate::pointwise::align_paint(&mut buf, layer_size, origin);
+                    buf
+                });
+            } else if video().all(|(s, g)| self.skips_cover(s, || self.effect_params(ctx, layer, g))) {
                 target.align(layer_size);
             } else {
                 target.cover(layer_size);
@@ -1524,7 +1530,11 @@ impl<'a> Renderer<'a> {
             // Expression controls pass pixels through. Only the first needs to round off-grid inputs.
             let control = step.spec.id.starts_with("ec.control.");
             target.cpu(&mut |buf| {
-                let mut buf = effectcraft_effects::apply(step.spec, &step.ctx, buf);
+                let mut buf = if compact_paint && step.spec.id == "ec.generate.gradientramp" {
+                    effectcraft_effects::gradient_ramp_window(&step.ctx, buf)
+                } else {
+                    effectcraft_effects::apply(step.spec, &step.ctx, buf)
+                };
                 if !control || !previous_control {
                     self.pipe.quantize(&mut buf.img);
                 }
@@ -2431,7 +2441,7 @@ impl<'a> Renderer<'a> {
         if let Some((b, files)) = self.cached(key) {
             return Some((b, key, files));
         }
-        let flat = Arc::new(styles::Styled { passes: st.passes.iter().map(|(b, m)| ((**b).clone(), *m)).collect(), body: (*st.body).clone() }.flatten());
+        let flat = Arc::new(styles::flatten_passes(&st.body, &st.passes));
         let (flat, files) = self.keep(key, flat, &st.files);
         Some((flat, key, files))
     }

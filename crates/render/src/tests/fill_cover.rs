@@ -122,3 +122,56 @@ fn feathered_mask_fill_matches_the_covered_reference() {
         }
     }
 }
+
+#[test]
+fn fractional_text_bearings_keep_the_logical_gradient_grid() {
+    for scale in [0.5, 1.0, 4.0] {
+        let (mut p, cid, comp) = setup();
+        let mut layer = build::layer(&mut p, &comp, "Title", LayerSource::Text, (0, 0), None);
+        add_effect_200(&mut p, &mut layer, "ec.color.tint", &[("amount", Value::Scalar(45.0))]);
+        add_effect_200(
+            &mut p,
+            &mut layer,
+            "ec.generate.gradientramp",
+            &[
+                ("start", Value::Vec2([80.125, 40.25])),
+                ("end", Value::Vec2([130.375, 61.875])),
+                ("blend", Value::Scalar(30.0)),
+                ("scatter", Value::Scalar(175.0)),
+            ],
+        );
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let ctx = EvalCtx::new(&p, cid, &comp, Tick::ZERO);
+        let (size, origin) = ctx.effect_bounds(&layer);
+        let mut input = source(scale);
+        input.offset = [7.25, -3.5];
+        input.img.set(4, 5, [0.25, 0.125, 0.0, 0.5]);
+        let covered = |mut b: Buf| {
+            b.rebase(origin);
+            b.cover(size);
+            b.rebase([-origin[0], -origin[1]]);
+            b
+        };
+        let full = r.apply_effects(&ctx, &layer, covered(input.clone()), false);
+        let small = r.apply_effects(&ctx, &layer, input, false);
+        if scale > 1.0 {
+            assert!(small.img.data.len() * 10 < full.img.data.len());
+        }
+        let restored = covered(small);
+        assert_eq!(restored.offset, full.offset);
+        assert!(restored.img == full.img, "fractional text origin at scale {scale}");
+    }
+}
+
+#[test]
+fn an_alpha_grade_after_a_ramp_can_paint_the_empty_margin() {
+    let (mut p, cid, comp) = setup();
+    let mut layer = build::layer(&mut p, &comp, "Title", LayerSource::Text, (0, 0), None);
+    add_effect_200(&mut p, &mut layer, "ec.generate.gradientramp", &[]);
+    add_effect_200(&mut p, &mut layer, "ec.color.levels", &[("alphaOutBlack", Value::Scalar(0.25))]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let ctx = EvalCtx::new(&p, cid, &comp, Tick::ZERO);
+    let out = r.apply_effects(&ctx, &layer, source(1.0), false);
+    let (x, y) = out.to_px([-90.0, -40.0]);
+    assert!(out.img.get(x as i64, y as i64)[3] > 0.0);
+}

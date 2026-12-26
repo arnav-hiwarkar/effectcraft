@@ -187,6 +187,29 @@ mod tests {
     }
 
     #[test]
+    fn static_card_checks_actual_sync_positions_inside_the_requested_maximum() {
+        use super::super::{HardwarePacket, Samples};
+
+        let mut encoder = encoder(64, 64, |_| ());
+        let [key, inter] = two_samples(&mut encoder);
+        let request = HardwareRequest { frames: 5, ..request(64, 64) };
+        let check = |sync: &[i64]| {
+            let mut samples = Samples::new(&request, 0);
+            samples.card_period = Some(2);
+            samples.submitted = request.frames;
+            for n in 0..5 {
+                let starts = sync.contains(&n);
+                let data = if starts { key.clone() } else { inter.clone() };
+                samples.one(HardwarePacket { data, key: starts, pts: n, dts: n })?;
+            }
+            samples.complete()
+        };
+        assert!(check(&[0, 2, 4]).is_ok());
+        assert!(check(&[0, 2]).is_err());
+        assert!(check(&[0, 1, 2, 4]).is_err());
+    }
+
+    #[test]
     fn a_real_stream_gives_the_encoders_own_configuration() {
         // The larger picture needs a level that has a tier bit.
         for (w, h) in [(64, 64), (127, 81), (1920, 1088)] {
