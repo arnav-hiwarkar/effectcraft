@@ -167,7 +167,7 @@ fn certified_prefix(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room
                 pair[i] = offset + i as u64;
                 pair[count + i] = at + pair[i];
             }
-            let Some(batch) = crate::cert::ExactBatch::new(job.job, None, &pair[..2 * count]) else {
+            let Some(batch) = crate::cert::ExactBatch::for_pass(job, None, &pair[..2 * count]) else {
                 break 'group;
             };
             if batch.slots.len() != 2 * count || batch.slots[..count] != batch.slots[count..] {

@@ -552,7 +552,7 @@ pub fn substitute(ch: char, x: &CharXf) -> Option<char> {
 /// Whether measuring this text can be skipped without losing expression
 /// reads or font dependencies. The bundled regular face covers printable
 /// ASCII. Other characters, style runs and substitutions may use fallback.
-pub(crate) fn plain_bundled_text(ctx: &EvalCtx, layer: &Layer) -> bool {
+pub fn plain_bundled_text(ctx: &EvalCtx, layer: &Layer) -> bool {
     use effectcraft_text::fonts;
     if layer.is_3d() || !ctx.property_overrides.is_empty() || !ctx.media_overrides.is_empty() || crate::cache::has_expression(&layer.props) {
         return false;

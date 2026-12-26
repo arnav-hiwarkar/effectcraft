@@ -1916,7 +1916,7 @@ impl<'a> Cx<'a> {
     /// A pass can request A, B, A at unrelated display indices. Restore the
     /// requested order with shared immutable planes, preserving all submissions.
     async fn exact_gop(&self, comp: &Comp, ks: &[u64], to: Yuv420) -> Option<Vec<Pixels>> {
-        let batch = self.timed(Stage::Render, || crate::cert::ExactBatch::new(self.job, None, ks))?;
+        let batch = self.timed(Stage::Render, || crate::cert::ExactBatch::for_pass(self, None, ks))?;
         if batch.draw.len() == ks.len() || !self.can_hold() {
             return None;
         }
