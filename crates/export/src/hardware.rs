@@ -294,8 +294,8 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
     Ok(HardwareRequest { codec, bit_depth, quality, frames, width: w, height: h, rate: [num, den], bitrate_kbps, keyint, primaries, transfer, matrix })
 }
 
-/// Count successful input submissions. Payload does not measure host copies,
-/// device reads, driver bandwidth or packet bytes.
+/// Count successful submissions and attach separate output totals only
+/// after a validated drain. Neither measures copies or driver bandwidth.
 #[derive(Default)]
 pub(crate) struct InputTraffic {
     planar: AtomicU64,
@@ -822,7 +822,7 @@ mod tests {
             let (_, [_, wrong, _]) = encode(qp + 1);
             probe[1] = wrong;
             assert!(request.validate_cqp_probe(&config, &probe).unwrap_err().contains("slice luma QP"));
-            let (_, headers) = request.configuration(&config, 0).unwrap();
+            let (_, mut headers) = request.configuration(&config, 0).unwrap();
             let mut observed = Readback::default();
             for packet in &probe {
                 headers.validate(packet, &mut observed, None).unwrap();
@@ -831,6 +831,13 @@ mod tests {
             assert!(summary.contains(&format!("{qp}..{}", qp + 1)));
             let bytes: usize = probe.iter().map(Vec::len).sum();
             assert!(summary.contains(&format!("{} bit/s", bytes * 8 * 10)));
+
+            // Even an exact slice match is insufficient when the active
+            // PPS permits localized changes below the slice header.
+            let Headers::Hevc { sets, .. } = &mut headers else { panic!("expected HEVC") };
+            let pps = Arc::get_mut(sets.values_mut().next().unwrap()).unwrap();
+            pps.cu_qp_delta_enabled = true;
+            assert!(headers.validate(&probe[0], &mut Readback::default(), Some(qp)).is_err());
         }
     }
 

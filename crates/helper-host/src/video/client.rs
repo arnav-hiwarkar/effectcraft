@@ -183,7 +183,7 @@ impl BridgeReceipt {
 
     /// Bind the requested control to this open. The caller must still parse
     /// the three length-prefixed samples and enforce QP throughout the job.
-    pub fn cqp_probe(&self, api: &str, profile: &str, depth: u8, qp: u8) -> Option<[Vec<u8>; 3]> {
+    fn cqp_probe(&self, api: &str, profile: &str, depth: u8, qp: u8) -> Option<[Vec<u8>; 3]> {
         let rate = &self.requested_rate;
         if !self.matches_session(api, profile, depth) || !matches!((profile, depth), ("main", 8) | ("main10", 10))
             || !(1..=51).contains(&qp) || rate.mode != "cqp" || rate.hevc_cqp != Some(qp)
@@ -424,10 +424,28 @@ impl<'a> VideoHelper<'a> {
         self.open_with_limits(&params, 2, max_exchange_bytes, Some(vt::Trial::new(point)), None)
     }
 
-    /// The caller must check the returned bridge receipt and actual coded
-    /// probe samples before submitting input.
-    pub fn open_cqp_encoder_bounded(&mut self, p: &EncodeParams, qp: u8, max_exchange_bytes: u64) -> Result<Opened, VideoError> {
-        self.open_with_limits(p, 2, max_exchange_bytes, None, Some(qp))
+    /// Refuse the session before returning a usable job unless the bridge
+    /// receipt matches and the caller verifies the coded samples against hvcC.
+    pub fn open_cqp_encoder_bounded(
+        &mut self,
+        p: &EncodeParams,
+        qp: u8,
+        max_exchange_bytes: u64,
+        verify: impl FnOnce(&[u8], &[Vec<u8>; 3]) -> bool,
+    ) -> Result<Opened, VideoError> {
+        let mut opened = self.open_with_limits(p, 2, max_exchange_bytes, None, Some(qp))?;
+        let probe = opened.bridge.take().and_then(|receipt| {
+            let device = self.devices.iter().find(|device| device.id == p.device)?;
+            let depth = if p.profile == "main10" { 10 } else { 8 };
+            receipt.cqp_probe(&device.api, &p.profile, depth, qp)
+        });
+        if !opened.hardware || opened.reorder != 0 || !probe.is_some_and(|samples| verify(&opened.codec_config, &samples)) {
+            // A valid stream with adaptive QP is unsupported here. Do not
+            // count a policy refusal as a helper crash.
+            self.stop(false);
+            return Err(VideoError::Job { code: ErrorCode::Unsupported, message: "unverified HEVC fixed-QP session".into() });
+        }
+        Ok(opened)
     }
 
     fn open_with_limits(

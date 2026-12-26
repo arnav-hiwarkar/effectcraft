@@ -356,11 +356,16 @@ impl VideoHelperEncoder {
                 colour: Colour { primaries: r.primaries.into(), transfer: r.transfer.into(), matrix: r.matrix.into(), range: ColourRange::Limited },
             };
             let result = match cqp {
-                Some(qp) => helper.open_cqp_encoder_bounded(&params, qp, MAX_EXCHANGE),
+                Some(qp) => helper.open_cqp_encoder_bounded(&params, qp, MAX_EXCHANGE, |config, samples| {
+                    r.validate_cqp_probe(config, samples).is_ok()
+                }),
                 None => helper.open_encoder_bounded(&params, MAX_EXCHANGE),
             };
-            let mut opened = match result {
+            let opened = match result {
                 Ok(opened) => opened,
+                Err(VideoError::Job { .. }) if cqp.is_some() && !helper.is_running() => {
+                    return Err(HardwareRefusal::Declined("could not verify the fixed-QP receipt and IDR/P/IDR probe".into()));
+                }
                 Err(e @ VideoError::Job { .. }) if helper.is_running() => {
                     why = adapter.refusal(e);
                     continue;
@@ -379,7 +384,7 @@ impl VideoHelperEncoder {
                 return Err(HardwareRefusal::Declined(reason));
             }
             let description = if let Some(provider) = adapter.provider {
-                if let Err(reason) = r.validate_configuration(&opened.codec_config, opened.reorder) {
+                if cqp.is_none() && let Err(reason) = r.validate_configuration(&opened.codec_config, opened.reorder) {
                     helper.reject(&reason);
                     return Err(HardwareRefusal::Declined("invalid codec configuration or reorder depth".into()));
                 }
@@ -388,13 +393,6 @@ impl VideoHelperEncoder {
                 format!("{} ({}, {}), helper {}", device.api, device.name, device.driver, helper.version())
             };
             let description = if let (Some(p), Some(qp)) = (plan, cqp) {
-                let probe = adapter.provider.and_then(|provider| {
-                    opened.bridge.take()?.cqp_probe(provider.name(), profile, r.bit_depth, qp)
-                }).ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent fixed-QP probe receipt".into()))?;
-                if opened.reorder != 0 || r.validate_cqp_probe(&opened.codec_config, &probe).is_err() {
-                    helper.reject("unverified fixed-QP probe");
-                    return Err(HardwareRefusal::Declined("could not verify fixed luma QP in IDR/P/IDR probe".into()));
-                }
                 format!("{description}, fixed luma QP {qp} requested and observed in probe, 5% size guard around {} estimated video bytes, no ROI requested, driver controls unverified", p.bytes)
             } else if let Some(p) = plan {
                 let mode = adapter.provider.and_then(|provider| {
