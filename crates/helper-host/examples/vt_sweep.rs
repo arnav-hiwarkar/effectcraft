@@ -1,0 +1,106 @@
+//! Print independent vt-rate-v1 arguments for one measured software reference.
+//! No helper is started. See docs/tessera/proc-vt-intent.md.
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() -> Result<(), String> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let [program, reference] = &args[..] else {
+        return Err("usage: vt_sweep ABSOLUTE_HELPER_PATH REFERENCE_JSON".into());
+    };
+    let program = program.to_str().filter(|p| std::path::Path::new(p).is_absolute()).ok_or("expected an absolute helper path")?;
+    let reference = reference.to_str().ok_or("expected a JSON reference row")?;
+    let rows = sweep(program, reference)?;
+    let mut out = std::io::stdout().lock();
+    use std::io::Write;
+    for row in rows {
+        writeln!(out, "{row}").map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() -> Result<(), String> {
+    Err("the video helper requires a native host".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sweep(program: &str, reference: &str) -> Result<Vec<String>, String> {
+    use effectcraft_helper_host::video::vt::Point;
+    use serde_json::{Value, json};
+
+    let mut row: Value = serde_json::from_str(reference).map_err(|e| e.to_string())?;
+    if !row.is_object() || ["bitrate_kbps", "max_frame_qp", "vt_quality_permille"].iter().any(|&k| row.get(k).is_some()) {
+        return Err("provide one reference row without encoder targets".into());
+    }
+    let [num, den]: [u32; 2] = serde_json::from_value(row["rate"].clone()).map_err(|_| "expected rate [num, den]")?;
+    let count = |key: &str| row[key].as_u64().filter(|n| *n > 0).map(u128::from).ok_or_else(|| format!("expected positive {key}"));
+    let frames = count("frames")?;
+    let bytes = count("match_video_bytes")?;
+    if num == 0 || den == 0 {
+        return Err("expected positive frame rate".into());
+    }
+
+    // Exact kbps is bytes * num / (125 * frames * den). Round inward at
+    // the endpoints so a valid point cannot exceed either hard limit.
+    let base = bytes * u128::from(num);
+    let unit = frames * 125 * u128::from(den);
+    let min = base.div_ceil(unit);
+    let max = base * 3 / (2 * unit);
+    if min > max {
+        return Err("no whole kbps lies inside the software byte window".into());
+    }
+    let mut rates = Vec::new();
+    for percent in [100_u128, 110, 120, 125, 135, 150] {
+        let rounded = (base * percent + 50 * unit) / (100 * unit);
+        rates.push(u32::try_from(rounded.clamp(min, max)).map_err(|_| "bitrate exceeds u32")?);
+    }
+    rates.dedup();
+
+    // Keep peak, source, GOP and project intent fixed. One table per trial
+    // avoids duplicate rows with the same lookup key. Validate before printing.
+    let mut tables = Vec::new();
+    for qp in [30, 26, 22, 18] {
+        row["max_frame_qp"] = json!(qp);
+        for &kbps in &rates {
+            row["bitrate_kbps"] = json!(kbps);
+            let point: Point = serde_json::from_value(row.clone()).map_err(|e| e.to_string())?;
+            point.argument()?;
+            let table = json!({"program":program, "points":[row]});
+            tables.push(format!("vt-rate-v1={table}"));
+        }
+    }
+    Ok(tables)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use effectcraft_helper_host::video::vt::Calibration;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn short_fractional_reference_preserves_keys_and_rounds_inward() -> Result<(), String> {
+        let mut row = json!({
+            "codec":"hevc", "profile":"main10", "bit_depth":10, "width":3840, "height":2160,
+            "rate":[30000,1001], "frames":60, "keyint":60, "fallback_kbps":15000,
+            "project_quality":70, "match_video_bytes":3_003_001, "max_kbps":54000
+        });
+        let mut rates = std::collections::BTreeSet::new();
+        for arg in sweep("helper", &row.to_string())? {
+            let raw = arg.strip_prefix("vt-rate-v1=").ok_or("missing selector")?;
+            let table: Calibration = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            let [point] = table.points.as_slice() else { return Err("ambiguous table".into()) };
+            assert_eq!(point.project_quality, Some(70));
+            assert_eq!(point.fallback_kbps, 15000);
+            let value: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            let p = &value["points"][0];
+            assert!(rates.insert((p["max_frame_qp"].as_u64(), p["bitrate_kbps"].as_u64().ok_or("missing average")?)));
+        }
+        assert!(rates.iter().any(|&(_, n)| n == 12001));
+        assert!(rates.iter().any(|&(_, n)| n == 18000));
+        assert!(rates.iter().all(|&(_, n)| (12001..=18000).contains(&n)));
+        row["match_video_bytes"] = json!(1);
+        assert!(sweep("helper", &row.to_string()).is_err());
+        Ok(())
+    }
+}
