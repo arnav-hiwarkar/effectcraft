@@ -12,12 +12,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: wait-old, ref: 10wh/gpu-wait-old, cmd: 'for i in $(seq 20); do echo round $i; cargo test -q -p effectcraft-gpu --lib -- waits_survive --nocapture 2>&1 | tee one.txt | grep -aE "test result|panicked|current submission index" | cut -c1-230 || true; done' }
-          - { name: wait-new, ref: 10wh/gpu-wait, cmd: 'for i in $(seq 20); do echo round $i; cargo test -q -p effectcraft-gpu --lib -- waits_survive --nocapture 2>&1 | tee one.txt | grep -aE "test result|panicked|current submission index" | cut -c1-230 || true; done' }
-          - { name: wait-gpu, ref: 10wh/gpu-wait, cmd: 'cargo test --no-fail-fast -p effectcraft-gpu' }
-          - { name: wait-export, ref: 10wh/gpu-wait, cmd: 'cargo test --no-fail-fast -p effectcraft-export' }
-          - { name: wait-clippy, ref: 10wh/gpu-wait, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-gpu --all-targets -- -D warnings' }
-          - { name: wait-wasm, ref: 10wh/gpu-wait, cmd: 'rustup target add wasm32-unknown-unknown && cargo check -p effectcraft-gpu -p effectcraft-web --target wasm32-unknown-unknown' }
+          - { name: wait-old, ref: 10wh/gpu-wait-old, cmd: 'for i in $(seq 20); do echo round $i; cargo test -q -p effectcraft-gpu --lib -- waits_survive --nocapture 2>&1 | tee one.txt | grep -aE "test result|panicked|^error|current submission index" | cut -c1-230 || true; done' }
+          - { name: wait-clippy, ref: 10wh/gpu-wait, cmd: 'cargo clippy -p effectcraft-gpu --all-targets -- -D warnings' }
+          - { name: ring-gpu, ref: 10wh/gpu-ring-check, cmd: 'cargo test --no-fail-fast -p effectcraft-gpu' }
+          - { name: ring-export, ref: 10wh/gpu-ring-check, cmd: 'cargo test --no-fail-fast -p effectcraft-export' }
+          - { name: ring-clippy, ref: 10wh/gpu-ring-check, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-render -p effectcraft-gpu -p effectcraft-export --all-targets -- -D warnings; cargo xtask layers' }
+          - { name: ring-wasm, ref: 10wh/gpu-ring-check, cmd: 'rustup target add wasm32-unknown-unknown && cargo check -p effectcraft-export -p effectcraft-gpu -p effectcraft-web --target wasm32-unknown-unknown' }
+          - { name: ring-float, ref: 10wh/gpu-ring-check, cmd: 'sed -i "s/if r.opts.roi.is_some() || !self.ctx.can_readback() || self.ctx.deferred/if true || r.opts.roi.is_some() || self.ctx.deferred/" crates/gpu/src/lib.rs && git diff --stat && ! cargo test -p effectcraft-gpu --lib -- packed_exports' }
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env: { CARGO_PROFILE_DEV_DEBUG: '0', EFFECTCRAFT_REQUIRE_GPU: '1' }
