@@ -262,8 +262,9 @@ fn matched_h264_replays_only_pictures_over_a_changing_soundtrack() {
     (layer.in_point, layer.out_point) = comp.work_area;
     let dir = tempfile::tempdir().unwrap();
     let settings = RenderSettings::default();
-    let run = |h264_preset| {
-        let path = dir.path().join(format!("{h264_preset:?}.mp4"));
+    let disk = effectcraft_render::disk_cache::DiskCache::open(dir.path().join("h264-cache"), 32 << 20).unwrap();
+    let run = |h264_preset, cached| {
+        let path = dir.path().join(format!("{h264_preset:?}-{cached}.mp4"));
         let output = OutputModule {
             h264_preset,
             keyframe_interval: 2,
@@ -273,16 +274,22 @@ fn matched_h264_replays_only_pictures_over_a_changing_soundtrack() {
         };
         let mut job = job(&project, id, &settings, &output, path.to_str().unwrap());
         job.options.cache_budget = None;
+        if cached {
+            job.options.kept = Some(disk.as_ref());
+        }
         let report = effectcraft_render::passes::block_on(crate::export_even_groups_async(&job, &mut |_| true)).unwrap();
+        assert_eq!(report.timing.reused_frames, 0);
         assert!(report.audio);
         assert_eq!(report.frames, FRAMES);
         assert_eq!(report.timing.packet_replay.is_some(), h264_preset == H264Preset::Auto);
         audio_track(&path, output.audio_sample_rate)
     };
-    let (reference, fresh) = run(H264Preset::Balanced);
-    let (packets, pcm) = run(H264Preset::Auto);
-    assert!(reference == packets, "AAC samples changed during H.264 replay");
-    assert!(fresh == pcm, "decoded soundtrack changed during H.264 replay");
+    let (reference, fresh) = run(H264Preset::Balanced, false);
+    for cached in [false, true] {
+        let (packets, pcm) = run(H264Preset::Auto, cached);
+        assert!(reference == packets, "AAC samples changed during H.264 replay");
+        assert!(fresh == pcm, "decoded soundtrack changed during H.264 replay");
+    }
 }
 
 #[test]

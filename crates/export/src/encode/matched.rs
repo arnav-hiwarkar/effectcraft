@@ -25,8 +25,7 @@ fn repeated(job: &Cx, total: u64, interval: u64) -> Option<ExactBatch> {
     if !(2..=64).contains(&interval) || total > MAX_FRAMES || total / interval < 8 || !total.is_multiple_of(interval) {
         return None;
     }
-    let soundtrack = job.comp()?.layers.iter().any(|layer| matches!(layer.source, LayerSource::Footage { .. }));
-    let classify = |indices: &[u64]| if soundtrack { ExactBatch::for_splice(job, indices) } else { ExactBatch::for_pass(job, None, indices) };
+    let classify = |indices: &[u64]| ExactBatch::for_private_track(job, indices);
     let first = classify(&(0..interval).collect::<Vec<_>>())?;
     // Slots from different classifications cannot be compared. Include
     // the seed in each proof, even for a pulse in the final group.
@@ -279,7 +278,16 @@ async fn pictures(job: &Cx<'_>, comp: &Comp, setup: &MovieSetup<'_>, proof: Exac
     for indices in proof.draw.chunks(setup.window.frames.max(1) as usize) {
         check_movie_stop(job).ok()?;
         let batch = job.movie_frames(comp, indices.to_vec(), &Held::new(), (Channels::Rgb, w, h), input).await;
-        if batch.len() != indices.len() || !job.sound() {
+        if let Some(kept) = job.kept.get() {
+            let clean = indices.iter().all(|&k| kept.self_contained(k));
+            for &k in indices {
+                kept.forget(k);
+            }
+            if !clean {
+                return None;
+            }
+        }
+        if batch.len() != indices.len() || !job.sound() || job.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu) {
             return None;
         }
         unique.extend(batch);

@@ -36,11 +36,9 @@ impl Schedule {
             return None;
         }
         check_movie_stop(job).ok()?;
-        // This stream is entirely private. Generated titles can use the
-        // queue's CPU proof even with an attached disk cache. Soundtracks
-        // still need the stricter independent audio-only layer proof.
-        let soundtrack = comp.layers.iter().any(|layer| matches!(layer.source, LayerSource::Footage { .. }));
-        let classify = |indices: &[u64]| if soundtrack { ExactBatch::for_splice(job, indices) } else { ExactBatch::for_pass(job, None, indices) };
+        // Private packets cannot enter a later job's cache. The private
+        // track proof permits only independent audio-only footage.
+        let classify = |indices: &[u64]| ExactBatch::for_private_track(job, indices);
         let hits = if comp.layers.iter().all(|layer| matches!(layer.source, LayerSource::Solid { .. })) {
             period::plan(job, comp, total, keyint, true, 1 << 20)
         } else {
