@@ -1802,6 +1802,41 @@ mod tests {
     }
 
     #[test]
+    fn odd_matte_window_keeps_off_crop_weight_and_global_mip_sampling() {
+        let src = test_image(27, 17, 53);
+        let large = Mat3::layer_2d(vec2(13.5, 8.5), vec2(157.5, 90.5), vec2(-570.0, 840.0), -33.0);
+        let small = Mat3::layer_2d(vec2(13.5, 8.5), vec2(163.25, 90.5), vec2(29.0, 37.0), 47.0);
+        let poses = [Mat3::IDENTITY, large, large, small, Mat3::translate(vec2(-60.0, 0.0))];
+        let size = (171, 99);
+        let clip = Some(Rect::new(150.0, 78.0, 171.0, 99.0));
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            let mut full = Image::new(size.0, size.1);
+            for m in &poses {
+                accumulate_warp(&mut full, &src, m, sampling, 1.0 / poses.len() as f32);
+            }
+            let opts = WarpOpts { sampling, clip, ..Default::default() };
+            let (crop, x, y) = WarpSource::new(&src).isolated(size, &poses, &opts).unwrap();
+            assert_eq!((x, y, crop.width, crop.height), (150, 78, 21, 21));
+            let expected = full.crop(150, 78, 21, 21);
+            assert!(expected.data.iter().any(|p| p[3] > 0.0));
+            assert!(crop.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{sampling:?}");
+        }
+    }
+
+    #[test]
+    fn whole_shift_can_end_at_the_last_addressable_canvas_edge() {
+        let src = Image::filled(13, 7, [1.0; 4]);
+        let edge = u32::MAX;
+        let (left, top) = (edge - 9, edge - 5);
+        let m = Mat3::translate(vec2(f64::from(left), f64::from(top)));
+        let clip = Some(Rect::new(f64::from(left), f64::from(top), f64::from(edge), f64::from(edge)));
+        let opts = WarpOpts { clip, ..Default::default() };
+        let (crop, x, y) = WarpSource::new(&src).isolated((edge, edge), &[m], &opts).unwrap();
+        assert_eq!((x, y), (left, top));
+        assert_eq!(crop, src.crop(0, 0, 9, 5));
+    }
+
+    #[test]
     fn cropped_warps_keep_canvas_sampling_and_dissolve_coordinates() {
         let src = test_image(39, 27, 13);
         let mats = [
