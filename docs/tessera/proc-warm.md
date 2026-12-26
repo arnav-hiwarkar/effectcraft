@@ -50,3 +50,21 @@ IDs, a stalled handshake, parent loss, child crash and failure after drain.
 Reject any stale output, access difference, wrong receipt, replay, stuck exit
 or surviving worker. A killed process may leave staging files. A hard deadline
 can interrupt a legitimate slow export. No throughput or isolation claim yet.
+
+## Bounds and receipts
+
+Use at most 32 groups and 64 KiB of arguments after the optional batch
+`--json`. The last queued item must be the sole request and have one output
+and at most 4,096 frames. The protocol checks the package, protocol version,
+executable file identity, starting index and command-line checksum. Linux
+executes `/proc/self/exe`. Other Unix systems require a trusted, unchanged
+installation at the current executable path. The checksum detects accidental
+disagreement. The private pipe and the fixed command line control admission.
+
+Each message is at most 256 KiB, with a 15-second idle deadline and a
+30-minute reply deadline per export. Closing the parent pipe requests
+cancellation in the render loop. On failure the parent allows 15 seconds
+for exit before forced termination. The JSON report lists acknowledged
+jobs in order with worker PID and normal render result. An error makes the
+batch fail even if a previous job succeeded. If output publication preceded
+a lost or oversized reply, inspect the destination before a manual retry.
