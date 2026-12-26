@@ -20,7 +20,7 @@ cores-*)
 conv-*)
   p=${1#*-}
   for rep in 1 2 3 4 5; do for f in png h264; do for b in all convert; do $R $b cli-$b $p $f; done; done; done
-  for rep in 1 2 3; do for f in prores webm; do for b in all convert; do $R $b cli-$b $p $f; done; done; done;;
+  for rep in 1 2 3; do for f in prores; do for b in all convert; do $R $b cli-$b $p $f; done; done; done;;
 flow-*)
   p=${1#*-}; S=(--project $BENCH/proj/$p.ecproj --comp Main); P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
   for rep in 1 2 3; do for f in h264 prores hevc png; do for b in base all; do [ $rep != 1 ] && [ $f = hevc ] && continue; $R $b cli-$b $p $f; done; done; done

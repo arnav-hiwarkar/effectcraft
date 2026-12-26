@@ -79,7 +79,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [cores-clip, cores-clip4k, cores-edit16, cores-cards16, conv-clip, conv-clip4k, conv-clip10, conv-clippr, conv-edit16, conv-pr16, conv-cards16, conv-cards164k, conv-moving16, conv-moving32] }
+      matrix: { part: [cores-clip, cores-cards16, conv-clip, conv-clip4k, conv-edit16, conv-cards16] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
