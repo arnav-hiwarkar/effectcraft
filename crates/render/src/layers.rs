@@ -1,5 +1,6 @@
 pub(crate) mod content;
 mod style_crop;
+mod unseen;
 
 use std::cell::RefCell;
 
@@ -294,14 +295,22 @@ impl<'a> Renderer<'a> {
             return None;
         }
         let sh = self.shutter(ctx);
-        if sh.angle <= 0.0 || (self.independent_2d(ctx, layer) && cache::static_content(layer)) {
+        let independent = self.independent_2d(ctx, layer);
+        if sh.angle <= 0.0 || (independent && cache::static_content(layer)) {
             return None;
         }
         let n = if self.opts.draft { 4 } else { (sh.samples as usize).clamp(2, 64) };
         let times: Vec<Tick> = (0..n).map(|i| self.outer_at(ctx, sh.offset(i, n)).1).collect();
-        let key = |t: Tick| cache::layer_key(&ctx.at(t), layer, 1.0, false, false);
-        let k0 = key(*times.first()?)?;
-        let moves = [times.get(n / 2), times.last()].into_iter().flatten().any(|t| key(*t) != Some(k0));
+        let values = if independent { cache::shutter_values(layer) } else { None };
+        let key = |t: Tick| match &values {
+            Some(values) => Some(values(&ctx.at(t))),
+            None => cache::layer_key(&ctx.at(t), layer, 1.0, false, false),
+        };
+        // A brief excursion can return before the midpoint. The unblurred
+        // fallback draws at frame time, which can be outside the shutter.
+        let first = *times.first()?;
+        let k0 = key(first)?;
+        let moves = times.iter().copied().chain([ctx.time]).any(|t| t != first && key(t) != Some(k0));
         moves.then_some(times)
     }
 
@@ -318,6 +327,10 @@ impl<'a> Renderer<'a> {
         }
         let content = self.content_times(ctx, layer);
         if !ctx.effects_in_comp(layer) || !self.mb_on(ctx, layer) {
+            return content;
+        }
+        // Content can still animate independently of the baked transform.
+        if self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated()) {
             return content;
         }
         let sh = self.shutter(ctx);
@@ -429,6 +442,11 @@ impl<'a> Renderer<'a> {
         // comps above pass down, motion blur on) change those pixels, not just the layers' own.
         let k = if cache::reads_layers(ctx, layer) { cache::derive(k, self.nested_look()) } else { k };
         let Some(times) = self.effect_source_times(ctx, layer) else { return Some(k) };
+        if self.independent_2d(ctx, layer)
+            && let Some(values) = cache::shutter_values(layer)
+        {
+            return Some(times.iter().fold(cache::derive(k, 0x6d62_7673), |d, t| cache::derive(d, values(&ctx.at(*t)))));
+        }
         times.iter().try_fold(cache::derive(k, 0x6d62_6c72), |d, t| Some(cache::derive(d, cache::layer_key(&ctx.at(*t), layer, 1.0, false, false)?)))
     }
 
@@ -838,7 +856,7 @@ impl<'a> Renderer<'a> {
         let blend = PlacementBlend { mode: layer.blend_mode, opacity, quantize };
         // (a profile times each layer's drawing)
         if self.profile.is_none()
-            && let Some(warp) = self.later((buf, key), (canvas.width, canvas.height), &pl, blend)
+            && let Some(warp) = self.later((buf, key), canvas, &pl, blend, footprint)
         {
             if let Some(warp) = warp {
                 canvas.draw(*warp);
@@ -889,6 +907,9 @@ impl<'a> Renderer<'a> {
         }
         if layer.switches.adjustment {
             return self.draw_adjustment(ctx, layer, canvas, opacity);
+        }
+        if self.out_of_sight(ctx, layer, (canvas.width, canvas.height)) {
+            return Region::Empty;
         }
         if self.paired_effect_motion(ctx, layer) {
             let canvas = canvas.image();
@@ -986,13 +1007,14 @@ impl<'a> Renderer<'a> {
         }
         // Scratch for the knockout shape and the body/ring shares, reused across sub-samples
         // and only cleared inside `rect` (the only pixels they are drawn on).
-        let beside = st.passes.iter().any(|(_, b)| b.coverage == styles::PassCoverage::BodyGap);
+        let split = !isolate && matches!(layer.blend_mode, BlendMode::Dissolve | BlendMode::DancingDissolve);
+        let beside = !split && st.passes.iter().any(|(_, b)| b.coverage == styles::PassCoverage::BodyGap);
         let scratch = RefCell::new((
-            if bl.knockout > 0 || beside { Image::new(w, h) } else { Image::new(0, 0) },
+            if (!isolate && bl.knockout > 0) || beside { Image::new(w, h) } else { Image::new(0, 0) },
             if beside { Image::new(w, h) } else { Image::new(0, 0) },
         ));
         if isolate {
-            let iso = average_samples(&Image::new(w, h), pl.samples, rect, |i, img| {
+            let iso = average_samples(Backdrop::Clear(w, h), pl.samples, rect, |i, img| {
                 warp_stack(img, st, &pl, i, BlendMode::Normal, rect, &mut scratch.borrow_mut());
             });
             self.composite_iso(ctx, layer, iso, canvas, opacity);
@@ -1003,16 +1025,16 @@ impl<'a> Renderer<'a> {
                 knock_out(img, &st.content, &pl.content, i, &mut scratch.borrow_mut().0, rect);
             }
         };
-        let tmp = if matches!(layer.blend_mode, BlendMode::Dissolve | BlendMode::DancingDissolve) {
-            let mut below = average_samples(canvas, pl.samples, rect, |i, img| {
+        let tmp = if split {
+            let mut below = average_samples(Backdrop::Canvas(canvas), pl.samples, rect, |i, img| {
                 knock(i, img);
                 warp_passes(img, st, &pl, i);
             });
-            let body = average_samples(&Image::new(w, h), pl.samples, rect, |i, img| warp_sample(img, &st.body, &pl.body, i, BlendMode::Normal));
+            let body = average_samples(Backdrop::Clear(w, h), pl.samples, rect, |i, img| warp_sample(img, &st.body, &pl.body, i, BlendMode::Normal));
             below.blend_from(&body, layer.blend_mode, 1.0, pl.body.seed);
             below
         } else {
-            average_samples(canvas, pl.samples, rect, |i, img| {
+            average_samples(Backdrop::Canvas(canvas), pl.samples, rect, |i, img| {
                 knock(i, img);
                 warp_stack(img, st, &pl, i, layer.blend_mode, rect, &mut scratch.borrow_mut());
             })
@@ -1024,15 +1046,61 @@ impl<'a> Renderer<'a> {
 
     /// How to place a plain layer on a canvas of `size` once more layers are ready, when that is all
     /// there is to it. `Some(None)`: there is nothing to draw.
-    fn later(&self, (buf, key): (&Arc<Buf>, Option<u64>), size: (u32, u32), pl: &Placement, blend: PlacementBlend) -> Option<Option<Box<Warp<Source>>>> {
+    fn later(
+        &self,
+        (buf, key): (&Arc<Buf>, Option<u64>),
+        canvas: &Canvas,
+        pl: &Placement,
+        blend: PlacementBlend,
+        footprint: Region,
+    ) -> Option<Option<Box<Warp<Source>>>> {
         let PlacementBlend { mode, opacity, quantize } = blend;
-        let [m] = pl.matrices.as_slice() else { return None };
+        let size = (canvas.width, canvas.height);
+        let [m] = pl.matrices.as_slice() else {
+            return self.later_shutter(buf, canvas, pl, blend, footprint);
+        };
         let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: self.clip.map(|c| c.to_rect()) };
         // The footprint has nothing to round where the layer's own rounded pixels are copied onto a
         // clear canvas. Rounding them again changes nothing, and a canvas of bytes takes them.
         let quantize = quantize.or(self.pipe.levels.filter(|_| Warp::<Source>::is_copy(m, &opts)));
         let known = Known { bytes: || self.cache?.bytes_of(key?, buf), clear: || self.cache?.clear_tiles_of(key?, buf) };
         match Warp::plan(size, Source(buf.clone()), known, m, &opts, quantize) {
+            Planned::Later(warp) => Some(Some(warp)),
+            Planned::Nothing => Some(None),
+            Planned::Now(_) => None,
+        }
+    }
+
+    /// A small shutter does not need to expand a byte backdrop to floats.
+    /// Keep its unrounded coverage and colour until the final layer blend.
+    fn later_shutter(&self, buf: &Buf, canvas: &Canvas, pl: &Placement, blend: PlacementBlend, footprint: Region) -> Option<Option<Box<Warp<Source>>>> {
+        let Region::Rect(rect) = footprint else { return None };
+        let PlacementBlend { mode, opacity, quantize } = blend;
+        let size = (canvas.width, canvas.height);
+        let area = u64::from(rect.x1 - rect.x0) * u64::from(rect.y1 - rect.y0);
+        if quantize != Some(255.0)
+            || self.clip.is_some()
+            || mode.is_stencil()
+            || !(0.0..=1.0).contains(&opacity)
+            || area > u64::from(size.0) * u64::from(size.1) / 8
+            || canvas.byte_rows(effectcraft_raster::Pack::Premultiplied).is_none()
+        {
+            return None;
+        }
+        let (img, x, y) = self.isolated_crop(size, pl, buf, 1.0, None)?;
+        if img.is_empty() {
+            return Some(None);
+        }
+        if !img.data.iter().flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        // Only translate the finished sum. No second filter, source-byte
+        // shortcut or layer cache key is valid for this intermediate.
+        let source = Source(Arc::new(Buf { img, offset: [0.0; 2], scale: 1.0 }));
+        let m = Mat3::translate(vec2(f64::from(x), f64::from(y)));
+        let opts = WarpOpts { sampling: effectcraft_raster::Sampling::Nearest, opacity, mode, seed: pl.seed, clip: None };
+        let known = Known { bytes: || None, clear: || None };
+        match Warp::plan(size, source, known, &m, &opts, quantize) {
             Planned::Later(warp) => Some(Some(warp)),
             Planned::Nothing => Some(None),
             Planned::Now(_) => None,
@@ -1259,7 +1327,7 @@ impl<'a> Renderer<'a> {
             let mut image = Image::new(size.0, size.1);
             self.place_changed(&placement, &foot, &mut image, PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None });
             self.apply_track_matte(ctx, layer, &mut image, None);
-            Coverage { image, x: 0, y: 0 }
+            Coverage::placed(image, 0, 0)
         };
         // A stencil also acts where the layer covers nothing.
         if layer.blend_mode.is_stencil() {
@@ -1272,7 +1340,7 @@ impl<'a> Renderer<'a> {
                 crop
             }
         };
-        Some(Coverage { image, x, y }.trimmed())
+        Some(Coverage::placed(image, x, y).trimmed())
     }
 
     /// Consecutive full-canvas adjustments can share the same colour index.
@@ -1392,17 +1460,88 @@ impl<'a> Renderer<'a> {
         // reach below. Keep the empty fast path for expression-free stacks.
         if empty {
             let stateful = layer.switches.effects && layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled && cache::has_expression(g)));
-            if !stateful {
-                return Region::Empty;
+            if stateful {
+                let _ = self.adjusted_backdrop(ctx, layer, canvas.image(), whole);
             }
+            return Region::Empty;
         }
+        let canvas = canvas.image();
+        let Some((mut adjusted, seen)) = self.adjusted_backdrop(ctx, layer, canvas, covered) else { return Region::Full };
+        // The adjusted pixel of the first covered one.
+        let (left, top) = (covered.x0 - seen.x0, covered.y0 - seen.y0);
+        if let Some(c) = self.pipe.to_blend() {
+            // The return transform is pixel-local even when the stack was
+            // unbounded. Its coordinates are relative to the effect input.
+            let output = color::PxRect { x0: left, y0: top, x1: covered.x1 - seen.x0, y1: covered.y1 - seen.y0 };
+            color::convert_rect(&mut adjusted, output, &c);
+        }
+        if layer.blend_mode != BlendMode::Normal {
+            // The adjusted comp is a layer in that mode over the comp below, as in After Effects:
+            // an adjustment layer with no effects in Screen screens the comp with itself (#2618).
+            let mut iso = adjusted;
+            if covered != seen {
+                iso = iso.crop(i64::from(left), i64::from(top), covered.x1 - covered.x0, covered.y1 - covered.y0);
+            }
+            if let Some(matte) = &matte {
+                matte.multiply(&mut iso);
+            }
+            canvas.blend_from_at(&iso, covered.x0, covered.y0, layer.blend_mode, opacity, layer.id.0 as u32);
+            return Region::Rect(covered);
+        }
+        let (stride, from) = (size.0 as usize, adjusted.width as usize);
+        let cols = covered.x0 as usize..covered.x1 as usize;
+        canvas.data[covered.y0 as usize * stride..covered.y1 as usize * stride].par_chunks_mut(stride).enumerate().for_each(|(j, row)| {
+            let adjusted = &adjusted.data[(top as usize + j) * from + left as usize..];
+            let mask = matte.as_deref().map(|m| (m, covered.y0 as usize + j));
+            mix_covered_row(&mut row[cols.clone()], adjusted, mask, cols.start, |c, a, coverage| {
+                let k = coverage * opacity;
+                for i in 0..4 {
+                    c[i] += (a[i] - c[i]) * k;
+                }
+            });
+        });
+        Region::Rect(covered)
+    }
+
+    /// One directional kernel reads the unchanged backdrop. Without a
+    /// colour conversion it can borrow even a whole-canvas input.
+    fn directional_backdrop(&self, ctx: &EvalCtx, layer: &Layer, canvas: &Image, covered: color::PxRect) -> Option<Image> {
+        let fx = layer.effects().filter(|_| layer.switches.effects)?;
+        let mut enabled = fx.groups().filter(|g| g.enabled);
+        let g = enabled.next()?;
+        if !matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect } if effect == "ec.blur.directional")
+            || enabled.next().is_some()
+            || self.active_accel().is_some()
+            || self.pipe.from_blend().is_some()
+            || !self.opts.scale.is_finite()
+            || self.opts.scale <= 0.0
+            || fx.any_prop(&mut |p| p.has_expression())
+        {
+            return None;
+        }
+        let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
+        let output = [covered.x0, covered.y0, covered.x1, covered.y1];
+        let length = params.f("length") * self.opts.scale;
+        let mut img = effectcraft_raster::directional_blur_region(canvas, params.f("direction"), length, [0; 2], output)?;
+        // Match run_effect_stack before opacity, matte and blend.
+        self.pipe.quantize(&mut img);
+        Some(img)
+    }
+
+    /// Return working-space pixels and the exact rectangle they occupy in the canvas.
+    fn adjusted_backdrop(&self, ctx: &EvalCtx, layer: &Layer, canvas: &Image, covered: color::PxRect) -> Option<(Image, color::PxRect)> {
+        if let Some(img) = self.directional_backdrop(ctx, layer, canvas, covered) {
+            return Some((img, covered));
+        }
+        let size = (canvas.width, canvas.height);
+        let whole = color::PxRect { x0: 0, y0: 0, x1: size.0, y1: size.1 };
         // Effects that read around a pixel need the comp below beyond the layer as well.
-        let seen = self.adjustment_reach(ctx, layer).map_or(whole, |[rx, ry]| {
+        let reach = self.adjustment_reach(ctx, layer);
+        let seen = reach.map_or(whole, |[rx, ry]| {
             let (x1, y1) = (covered.x1.saturating_add(rx), covered.y1.saturating_add(ry));
             color::PxRect { x0: covered.x0.saturating_sub(rx), y0: covered.y0.saturating_sub(ry), x1, y1 }.clamp_to(size.0, size.1)
         });
         let (width, height) = (seen.x1 - seen.x0, seen.y1 - seen.y0);
-        let canvas = canvas.image();
         let (ox, oy) = self.out_offset();
         let o = [-ox - f64::from(seen.x0), -oy - f64::from(seen.y0)];
         let img = if seen == whole { canvas.clone() } else { canvas.crop(i64::from(seen.x0), i64::from(seen.y0), width, height) };
@@ -1411,14 +1550,22 @@ impl<'a> Renderer<'a> {
         if let Some(c) = self.pipe.from_blend() {
             color::convert(&mut below.img, &c);
         }
-        let mut adjusted = if seen == whole {
+        // Even when a long blur needs the whole canvas as input, its
+        // final outputs need only cover the adjustment matte.
+        let (left, top) = (covered.x0 - seen.x0, covered.y0 - seen.y0);
+        let output = (reach.is_some() && covered != seen).then_some([left, top, covered.x1 - seen.x0, covered.y1 - seen.y0]);
+        let mut adjusted = if seen == whole && output.is_none() {
             self.apply_effects(ctx, layer, below, true)
         } else {
-            let window = effectcraft_effects::AdjustmentWindow { x: seen.x0, y: seen.y0, canvas_width: size.0 };
+            let window = effectcraft_effects::AdjustmentWindow { x: seen.x0, y: seen.y0, canvas_width: size.0, output };
             self.adjust_window(ctx, layer, below, window)
         };
-        if empty {
-            return Region::Empty;
+        // Accept a compact result only on the exact requested grid. All
+        // other effects keep the usual frame-change and crop handling.
+        let compact_offset = [o[0] - f64::from(left), o[1] - f64::from(top)];
+        let compact_size = (covered.x1 - covered.x0, covered.y1 - covered.y0);
+        if output.is_some() && adjusted.offset == compact_offset && (adjusted.img.width, adjusted.img.height) == compact_size {
+            return Some((adjusted.img, covered));
         }
         // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
         if let Some((dx, dy)) =
@@ -1427,46 +1574,9 @@ impl<'a> Renderer<'a> {
             adjusted.img = adjusted.img.crop(dx, dy, width, height);
         }
         if adjusted.img.width != width || adjusted.img.height != height {
-            return Region::Full;
+            return None;
         }
-        // The adjusted pixel of the first covered one.
-        let (left, top) = (covered.x0 - seen.x0, covered.y0 - seen.y0);
-        if let Some(c) = self.pipe.to_blend() {
-            // The return transform is pixel-local even when the stack was
-            // unbounded. Its coordinates are relative to the effect input.
-            let output = color::PxRect { x0: left, y0: top, x1: covered.x1 - seen.x0, y1: covered.y1 - seen.y0 };
-            color::convert_rect(&mut adjusted.img, output, &c);
-        }
-        if layer.blend_mode != BlendMode::Normal {
-            // The adjusted comp is a layer in that mode over the comp below, as in After Effects:
-            // an adjustment layer with no effects in Screen screens the comp with itself (#2618).
-            let mut iso = adjusted.img;
-            if covered != seen {
-                iso = iso.crop(i64::from(left), i64::from(top), covered.x1 - covered.x0, covered.y1 - covered.y0);
-            }
-            if let Some(matte) = &matte {
-                iso.data.par_iter_mut().zip(matte.image.data.par_iter()).for_each(|(p, m)| {
-                    for c in p.iter_mut() {
-                        *c *= m[3];
-                    }
-                });
-            }
-            canvas.blend_from_at(&iso, covered.x0, covered.y0, layer.blend_mode, opacity, layer.id.0 as u32);
-            return Region::Rect(covered);
-        }
-        let (stride, from) = (size.0 as usize, width as usize);
-        let cols = covered.x0 as usize..covered.x1 as usize;
-        canvas.data[covered.y0 as usize * stride..covered.y1 as usize * stride].par_chunks_mut(stride).enumerate().for_each(|(j, row)| {
-            let adjusted = &adjusted.img.data[(top as usize + j) * from + left as usize..];
-            let matte = matte.as_ref().map(|m| &m.image.data[j * m.image.width as usize..]);
-            for (x, (c, a)) in row[cols.clone()].iter_mut().zip(adjusted).enumerate() {
-                let k = matte.map_or(1.0, |m| m[x][3]) * opacity;
-                for i in 0..4 {
-                    c[i] += (a[i] - c[i]) * k;
-                }
-            }
-        });
-        Region::Rect(covered)
+        Some((adjusted.img, seen))
     }
 
     /// How many pixels of the comp below, around each it changes, the adjustment layer's effects
@@ -1487,7 +1597,7 @@ impl<'a> Renderer<'a> {
         });
         // Each effect reads what the one before it made. Noise needs the
         // canvas coordinates even though it reads no neighbouring pixels.
-        let mut noise = false;
+        let (mut uses_origin, mut other_spatial) = (false, false);
         let reach = fx.groups().filter(|g| g.enabled).try_fold([0_u32; 2], |reach, g| {
             let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return None };
             if cache::pointwise_effect(effect) || effectcraft_effects::audio_fx::is_audio_effect(effect) {
@@ -1495,7 +1605,7 @@ impl<'a> Renderer<'a> {
             }
             let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
             if effectcraft_effects::noise_accepts_window(effect, &params, self.opts.scale) {
-                noise = true;
+                uses_origin = true;
                 return Some(reach);
             }
             let [x, y] = if edge_sensitive {
@@ -1503,11 +1613,16 @@ impl<'a> Renderer<'a> {
             } else {
                 effectcraft_effects::blur_reach_xy(effect, &params, self.opts.scale)?
             };
+            if effect == "ec.blur.directional" {
+                uses_origin = true;
+            } else {
+                other_spatial |= x != 0 || y != 0;
+            }
             Some([reach[0].checked_add(x)?, reach[1].checked_add(y)?])
         })?;
-        // Do not introduce a different running-sum start into a formerly
-        // full-canvas blur mixed with grain.
-        (!noise || reach == [0; 2]).then_some(reach)
+        // Keep the full-canvas running-sum start when combined with
+        // a previously unbounded origin-dependent effect.
+        (!(uses_origin && other_spatial)).then_some(reach)
     }
 
     /// Does the adjustment layer cover every canvas pixel fully? The usual one does: a solid of
@@ -1569,10 +1684,7 @@ impl<'a> Renderer<'a> {
                 colours.spread(rows, stride, x0..x1);
                 return;
             }
-            let matte = matte.map(|m| {
-                let w = m.image.width as usize;
-                (&m.image.data[(top - m.y as usize) * w + x0 - m.x as usize..], w)
-            });
+            let matte = matte.map(|m| (m, top));
             for &(layer, opacity) in run {
                 self.adjust_band(ctx, layer, rows, Band { stride, cols: x0..x1, matte, grade: grade.as_ref() }, opacity);
             }
@@ -1618,27 +1730,51 @@ impl<'a> Renderer<'a> {
             let mix = |p: &mut [f32; 4], a: &[f32; 4], coverage: f32| {
                 *p = mix_adjustment(*p, *a, layer.blend_mode, opacity, coverage);
             };
-            match matte {
-                None => row.iter_mut().zip(adjusted).for_each(|(p, a)| mix(p, a, 1.0)),
-                Some((m, w)) => row.iter_mut().zip(adjusted).zip(&m[j * w..]).for_each(|((p, a), m)| mix(p, a, m[3])),
-            }
+            mix_covered_row(&mut row, adjusted, matte.map(|(m, top)| (m, top + j)), cols.start, mix);
             P::write(stored, &row, self.pipe.levels);
         }
     }
 }
 
-/// Where an adjustment layer acts: the alpha of `image`, at its origin on the canvas, and
-/// nowhere else.
+/// Mix the full covered row, including both opaque margins of an inverted
+/// patch. A dense matte always spans the requested interval.
+fn mix_covered_row(
+    dst: &mut [[f32; 4]],
+    adjusted: &[[f32; 4]],
+    mask: Option<(&Coverage, usize)>,
+    x: usize,
+    mix: impl Fn(&mut [f32; 4], &[f32; 4], f32),
+) {
+    let (left, alpha) = mask.map_or((0, &[][..]), |(m, y)| m.row(y, x, dst.len()));
+    let mut pairs = dst.iter_mut().zip(adjusted);
+    for (p, a) in pairs.by_ref().take(left) {
+        mix(p, a, 1.0);
+    }
+    // Drive zip from the mask so its end cannot consume a trailing pixel.
+    for (m, (p, a)) in alpha.iter().zip(pairs.by_ref()) {
+        mix(p, a, m[3]);
+    }
+    for (p, a) in pairs {
+        mix(p, a, 1.0);
+    }
+}
+
+/// Coverage stored at a canvas origin. Ordinarily only the stored area
+/// participates. A small inverted patch over white has a unit exterior.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Coverage {
     pub(crate) image: Image,
     x: u32,
     y: u32,
+    opaque_extent: Option<color::PxRect>,
 }
 
 impl Coverage {
-    /// The provider itself can become the coverage buffer. Only inverted
-    /// mattes need an extra opaque exterior when the provider is small.
+    fn placed(image: Image, x: u32, y: u32) -> Self {
+        Self { image, x, y, opaque_extent: None }
+    }
+
+    /// The provider itself can become the coverage buffer.
     fn on_white((mut image, x, y): (Image, u32, u32), kind: MatteKind, size: (u32, u32)) -> Self {
         image.data.par_iter_mut().for_each(|q| {
             let mut p = [1.0; 4];
@@ -1646,40 +1782,97 @@ impl Coverage {
             *q = p;
         });
         if matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted) && (image.width, image.height) != size {
-            let mut full = Image::filled(size.0, size.1, [1.0; 4]);
-            full.rows_mut().skip(y as usize).zip(image.data.par_chunks(image.width.max(1) as usize)).for_each(|((_, dst), src)| {
-                dst[x as usize..][..src.len()].copy_from_slice(src);
-            });
-            // Only a provider spanning a complete axis can remove
-            // an entire row or column of the opaque exterior.
-            let coverage = Coverage { image: full, x: 0, y: 0 };
-            return if image.width == size.0 || image.height == size.1 { coverage.trimmed() } else { coverage };
+            let mut patch = Self::placed(image, x, y);
+            patch.opaque_extent = Some(patch.inverse_extent(size));
+            return patch;
         }
-        Coverage { image, x, y }.trimmed()
+        Self::placed(image, x, y).trimmed()
+    }
+
+    /// Match trimming a canvas of ones with the stored rectangle pasted
+    /// into it. Only a stripe spanning a complete axis can remove an edge.
+    fn inverse_extent(&self, (width, height): (u32, u32)) -> color::PxRect {
+        let whole = color::PxRect { x0: 0, y0: 0, x1: width, y1: height };
+        let (w, h) = (self.image.width, self.image.height);
+        let vertical = h == height && (self.x == 0 || self.x + w == width);
+        let horizontal = w == width && (self.y == 0 || self.y + h == height);
+        let area = u64::from(width) * u64::from(height);
+        if !(vertical || horizontal) || u64::from(w) * u64::from(h) < area / 4 {
+            return whole;
+        }
+        // A fully masked stripe has no surviving pixel within its bounds.
+        let [l, t, r, b] = self.nonzero_bounds().unwrap_or([w, h, 0, 0]);
+        let mut kept = whole;
+        if vertical {
+            if self.x == 0 {
+                kept.x0 = l;
+            } else {
+                kept.x1 = self.x + r;
+            }
+        } else if self.y == 0 {
+            kept.y0 = t;
+        } else {
+            kept.y1 = self.y + b;
+        }
+        let remaining = u64::from(kept.x1 - kept.x0) * u64::from(kept.y1 - kept.y0);
+        if remaining > area - area / 4 { whole } else { kept }
     }
 
     fn rect(&self) -> color::PxRect {
-        color::PxRect { x0: self.x, y0: self.y, x1: self.x + self.image.width, y1: self.y + self.image.height }
+        self.opaque_extent.unwrap_or(color::PxRect { x0: self.x, y0: self.y, x1: self.x + self.image.width, y1: self.y + self.image.height })
     }
 
-    /// Without the rows and columns that cover nothing (a mask on a solid of the comp's size
-    /// leaves many), when they are worth a copy. NaN is not nothing.
-    fn trimmed(self) -> Self {
+    /// Stored portion of a covered row and its offset in the requested span.
+    fn row(&self, y: usize, x: usize, width: usize) -> (usize, &[effectcraft_raster::Px]) {
+        let (left, top) = (self.x as usize, self.y as usize);
+        let stride = self.image.width as usize;
+        let (start, end) = (x.max(left), (x + width).min(left + stride));
+        if y < top || y >= top + self.image.height as usize || start >= end {
+            return (0, &[]);
+        }
+        let first = (y - top) * stride + (start - left);
+        (start - x, &self.image.data[first..first + (end - start)])
+    }
+
+    /// Non-Normal blends receive the adjusted image at rect()'s origin.
+    /// Its opaque exterior is already correct without a multiply pass.
+    fn multiply(&self, iso: &mut Image) {
+        let extent = self.rect();
+        let top = self.y.max(extent.y0);
+        let bottom = (self.y + self.image.height).min(extent.y1);
+        if top >= bottom {
+            return;
+        }
+        iso.rows_mut().skip((top - extent.y0) as usize).take((bottom - top) as usize).for_each(|(j, row)| {
+            let (x, masks) = self.row(extent.y0 as usize + j, extent.x0 as usize, row.len());
+            for (p, m) in row[x..].iter_mut().zip(masks) {
+                for c in p {
+                    *c *= m[3];
+                }
+            }
+        });
+    }
+
+    /// NaN is not empty, and even subnormal nonzero coverage matters.
+    fn nonzero_bounds(&self) -> Option<[u32; 4]> {
         let covers = |p: &effectcraft_raster::Px| p[3] != 0.0;
-        let bounds = self
-            .image
+        self.image
             .data
             .par_chunks(self.image.width.max(1) as usize)
             .enumerate()
             .filter_map(|(y, row)| Some([row.iter().position(covers)? as u32, y as u32, row.iter().rposition(covers)? as u32 + 1, y as u32 + 1]))
-            .reduce_with(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
-        let Some([x0, y0, x1, y1]) = bounds else { return Coverage { image: Image::new(0, 0), x: 0, y: 0 } };
+            .reduce_with(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+    }
+
+    /// Drop clear margins only when the smaller image is worth a copy.
+    fn trimmed(self) -> Self {
+        let Some([x0, y0, x1, y1]) = self.nonzero_bounds() else { return Self::placed(Image::new(0, 0), 0, 0) };
         let (w, h) = (x1 - x0, y1 - y0);
         let area = self.image.data.len();
         if w as usize * h as usize > area - area / 4 {
             return self;
         }
-        Coverage { image: self.image.crop(i64::from(x0), i64::from(y0), w, h), x: self.x + x0, y: self.y + y0 }
+        Self::placed(self.image.crop(i64::from(x0), i64::from(y0), w, h), self.x + x0, self.y + y0)
     }
 }
 
@@ -1719,8 +1912,8 @@ struct Band<'a> {
     cols: std::ops::Range<usize>,
     /// Optional channel table up to the layer blend.
     grade: Option<&'a Channels>,
-    /// The layer's, from the first of those pixels on, and its own pixels to a row.
-    matte: Option<(&'a [effectcraft_raster::Px], usize)>,
+    /// Coverage and the first canvas row of this band.
+    matte: Option<(&'a Coverage, usize)>,
 }
 
 /// The colours of some rows. Where a pixel is made of that pixel alone, equal ones become equal
@@ -2017,42 +2210,63 @@ pub(crate) fn join_rect(a: color::PxRect, b: color::PxRect) -> color::PxRect {
     color::PxRect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) }
 }
 
-/// The average of `draw`'s result over `samples` motion-blur sub-samples of `backdrop`. `draw`
-/// changes pixels only inside `rect`, so outside it every sample is the backdrop, and so is the
-/// average. Inside it each sample is drawn on the backdrop and summed plainly (a sum keeps the
-/// colour of a pixel whose alpha is zero, which an accumulating warp would drop).
-fn average_samples(backdrop: &Image, samples: usize, rect: color::PxRect, draw: impl Fn(usize, &mut Image)) -> Image {
-    let mut out = backdrop.clone();
+#[derive(Clone, Copy)]
+enum Backdrop<'a> {
+    Canvas(&'a Image),
+    Clear(u32, u32),
+}
+
+/// Draw a complete pose directly for a still. For a shutter, accumulate
+/// only the requested rectangle into the result, leaving the original
+/// backdrop outside it even if a warp draws past the damage clip.
+fn average_samples(backdrop: Backdrop<'_>, samples: usize, rect: color::PxRect, draw: impl Fn(usize, &mut Image)) -> Image {
+    let mut sample = match backdrop {
+        Backdrop::Canvas(img) => img.clone(),
+        Backdrop::Clear(w, h) => Image::new(w, h),
+    };
     if samples <= 1 {
-        draw(0, &mut out);
-        return out;
+        draw(0, &mut sample);
+        return sample;
     }
     if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
-        return out;
+        return sample;
     }
-    let w = backdrop.width as usize;
-    let (cols, rows) = (rect.x0 as usize..rect.x1 as usize, rect.y0 as usize..rect.y1 as usize);
-    let mut sample = backdrop.clone();
-    let mut acc = vec![[0.0f32; 4]; cols.len() * rows.len()];
+    let w = sample.width as usize;
+    let cols = rect.x0 as usize..rect.x1 as usize;
+    let rows = rect.y0 as usize * w..rect.y1 as usize * w;
+    let mut out = Image::new(sample.width, sample.height);
+    if let Backdrop::Canvas(img) = backdrop {
+        out.data[..rows.start].copy_from_slice(&img.data[..rows.start]);
+        out.data[rows.end..].copy_from_slice(&img.data[rows.end..]);
+        if cols.len() < w {
+            out.data[rows.clone()].par_chunks_mut(w).zip(img.data[rows.clone()].par_chunks(w)).for_each(|(dst, src)| {
+                dst[..cols.start].copy_from_slice(&src[..cols.start]);
+                dst[cols.end..].copy_from_slice(&src[cols.end..]);
+            });
+        }
+    }
     let k = 1.0 / samples as f32;
     for i in 0..samples {
-        for y in rows.clone() {
-            let span = y * w + cols.start..y * w + cols.end;
-            sample.data[span.clone()].copy_from_slice(&backdrop.data[span]);
-        }
         draw(i, &mut sample);
-        acc.par_chunks_mut(cols.len()).enumerate().for_each(|(j, acc_row)| {
-            let span = (rows.start + j) * w + cols.start..(rows.start + j) * w + cols.end;
-            acc_row.iter_mut().zip(&sample.data[span]).for_each(|(a, p)| {
+        out.data[rows.clone()].par_chunks_mut(w).zip(sample.data[rows.clone()].par_chunks_mut(w)).enumerate().for_each(|(j, (dst, src))| {
+            let span = &mut src[cols.clone()];
+            // Plain summation retains colour under zero alpha. Restore
+            // the pose buffer while its row is hot, except after the last.
+            for (a, p) in dst[cols.clone()].iter_mut().zip(span.iter()) {
                 for c in 0..4 {
                     a[c] += p[c] * k;
                 }
-            });
+            }
+            if i + 1 < samples {
+                match backdrop {
+                    Backdrop::Canvas(img) => {
+                        let start = rows.start + j * w + cols.start;
+                        span.copy_from_slice(&img.data[start..start + cols.len()]);
+                    }
+                    Backdrop::Clear(..) => span.fill([0.0; 4]),
+                }
+            }
         });
-    }
-    for (j, y) in rows.enumerate() {
-        let span = y * w + cols.start..y * w + cols.end;
-        out.data[span].copy_from_slice(&acc[j * cols.len()..(j + 1) * cols.len()]);
     }
     out
 }
@@ -2108,5 +2322,44 @@ fn empty_positive_matte_must_still_multiply_nonfinite_source_alpha() {
         let (img, x, y) = draw(&source);
         assert!(img.get(38 - i64::from(x), 19 - i64::from(y))[3].is_nan());
         source.img.set(38, 19, [1.0; 4]);
+    }
+}
+
+#[test]
+fn inverse_edge_stripes_match_expanded_coverage_and_trim_before_mixing() {
+    let size = (19, 13);
+    for (x, y, w, h) in [(0, 0, 8, 13), (11, 0, 8, 13), (0, 0, 19, 7), (0, 6, 19, 7), (3, 0, 8, 13), (0, 12, 19, 1)] {
+        for residual in [None, Some(0.75), Some(f32::NAN)] {
+            let mut provider = Image::filled(w, h, [1.0; 4]);
+            if let Some(a) = residual {
+                let i = if x == 0 { w - 1 } else { 0 };
+                let j = if y == 0 { h - 1 } else { 0 };
+                provider.set(i.into(), j.into(), [a; 4]);
+            }
+            let mut full = Image::filled(size.0, size.1, [1.0; 4]);
+            for j in 0..h {
+                for i in 0..w {
+                    let q = provider.get(i.into(), j.into());
+                    full.set((x + i).into(), (y + j).into(), [1.0 - q[3]; 4]);
+                }
+            }
+            let expected = Coverage::placed(full, 0, 0).trimmed();
+            let sparse = Coverage::on_white((provider, x, y), MatteKind::AlphaInverted, size);
+            let r = expected.rect();
+            assert_eq!(sparse.rect(), r);
+            assert_eq!(sparse.image.data.len(), (w * h) as usize);
+            let mut scaled = Image::filled(r.x1 - r.x0, r.y1 - r.y0, [1.0; 4]);
+            sparse.multiply(&mut scaled);
+            let mut mixed = Image::new(scaled.width, scaled.height);
+            for (j, row) in mixed.data.chunks_mut(mixed.width as usize).enumerate() {
+                let source = vec![[1.0; 4]; row.len()];
+                mix_covered_row(row, &source, Some((&sparse, r.y0 as usize + j)), r.x0 as usize, |p, a, k| *p = a.map(|v| v * k));
+            }
+            for actual in [&mixed, &scaled] {
+                for (p, q) in actual.data.iter().zip(&expected.image.data) {
+                    assert!(p[3] == q[3] || (p[3].is_nan() && q[3].is_nan()), "{x} {y} {w} {h} {residual:?}");
+                }
+            }
+        }
     }
 }
