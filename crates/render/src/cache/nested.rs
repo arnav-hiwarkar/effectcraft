@@ -19,6 +19,13 @@ use crate::eval::EvalCtx;
 /// Other layers of the same comp looked at for one that shows the same time of it.
 const MAX_TWINS: usize = 16;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PictureUse {
+    Whole,
+    PlanCompact,
+    ReadCompact,
+}
+
 /// A precomp layer whose picture lands on whole pixels as it is: no masks, effects, styles, matte,
 /// scaling or blur.
 pub(super) struct Plain<'a> {
@@ -77,25 +84,28 @@ impl Renderer<'_> {
     /// The key of the picture precomp layer `layer` takes from its comp, whether or not it is
     /// worth keeping. `None`: not known, or an accelerator draws nested comps its own way.
     fn nested_picture(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u64> {
-        self.picture_key(ctx, layer, false)
+        self.picture_key(ctx, layer, PictureUse::Whole)
     }
 
     // Only compact temporal inputs can retain a blended result. Other users
     // (including direct placement) still require a single source picture.
-    fn picture_key(&self, ctx: &EvalCtx, layer: &Layer, temporal: bool) -> Option<u64> {
+    fn picture_key(&self, ctx: &EvalCtx, layer: &Layer, usage: PictureUse) -> Option<u64> {
         let job = self.job?;
         if self.cache.is_none() || self.active_accel().is_some() || layer.props.get("timeRemap").is_some_and(|p| p.has_expression()) {
             return None;
         }
         let mode = crate::frames::frame_blend_mode(ctx, layer);
-        if !temporal && mode != FrameBlend::Off {
+        if usage == PictureUse::Whole && mode != FrameBlend::Off {
             return None;
         }
         let (sub, item, t, scale) = self.precomp_sample(ctx, layer)?;
-        // (one too large to keep is drawn where it is shown)
         let nc = self.project.comp(item)?;
         let (w, h) = crate::frame_size(nc.width, nc.height, scale);
-        if !self.cache?.keeps(w as usize * h as usize) {
+        // Never schedule a separate draw on the assumption it will shrink. On
+        // demand the trim is unknown, so require space for at least one pixel
+        // and check the actual result before insertion.
+        let pixels = if usage == PictureUse::ReadCompact { 1 } else { (w as usize).saturating_mul(h as usize) };
+        if !self.cache?.keeps(pixels) {
             return None;
         }
         // Both complete inputs matter, even when one currently has empty bounds.
@@ -108,7 +118,8 @@ impl Renderer<'_> {
             sub.held_key(item, t)?
         };
         // (what the picture depends on beside its comp and time, the same on every frame)
-        Some([job, item.0, scale.to_bits(), sub.nested_look(), sub.depth as u64].into_iter().fold(derive(shown, 0x6e65_7374), derive))
+        let key = [job, item.0, scale.to_bits(), sub.nested_look(), sub.depth as u64].into_iter().fold(derive(shown, 0x6e65_7374), derive);
+        Some(if usage == PictureUse::Whole { key } else { derive(key, 0x7219) })
     }
 
     /// Is `key`, a key of `layer` at the context time, also its key one frame earlier or later?
@@ -177,8 +188,11 @@ impl Renderer<'_> {
             layers
                 .filter_map(|l| {
                     let key = self.nested_content_key(&ctx, l).or_else(|| {
-                        let r = Renderer { compact: self.compact_for(&ctx, l), ..*self };
-                        r.nested_buf_key(&ctx, l)
+                        if self.compact_for(&ctx, l).is_some() {
+                            self.picture_key(&ctx, l, PictureUse::PlanCompact)
+                        } else {
+                            self.nested_source_key(&ctx, l)
+                        }
                     })?;
                     Some((key, *t, l.id))
                 })
@@ -221,7 +235,7 @@ impl Renderer<'_> {
     pub(crate) fn nested_buf_key(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u64> {
         if self.compacts(ctx, layer) {
             // compact_for already established a temporal reader. No twin/hold probe needed.
-            return Some(derive(self.picture_key(ctx, layer, true)?, 0x7219));
+            return self.picture_key(ctx, layer, PictureUse::ReadCompact);
         }
         self.nested_source_key(ctx, layer)
     }
@@ -249,7 +263,14 @@ impl Renderer<'_> {
             Some((buf, _)) => buf,
             None => {
                 let (buf, files) = Renderer { part: None, ..*self }.recorded(key, make);
-                self.keep(key, buf?.into(), &self.unkeyed(&files)).0
+                let buf = buf?;
+                // Oversize compact reads were never speculative. Don't accumulate
+                // a "too large" planner entry for every dense frame in a long movie.
+                if self.compact.is_some() && self.cache.is_some_and(|cache| !cache.keeps(buf.img.data.len())) {
+                    Arc::new(buf)
+                } else {
+                    self.keep(key, buf.into(), &self.unkeyed(&files)).0
+                }
             }
         };
         self.note_unkeyed();

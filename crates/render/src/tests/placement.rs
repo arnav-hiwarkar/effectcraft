@@ -587,3 +587,40 @@ fn echoed_precomp_reuses_remapped_blends_without_reusing_old_bounds() {
         }
     }
 }
+
+#[test]
+fn echo_keeps_a_small_crop_on_demand_when_the_canvas_exceeds_the_entry_limit() {
+    let (mut p, cid, comp) = setup();
+    let mut inner = comp.clone();
+    let mut dot = solid(&mut p, &inner, [0.8, 0.1, 0.3], 9, 7);
+    dot.props.prop_mut("transform/position").unwrap().value = Value::Vec3([30.0, 30.0, 0.0]);
+    let mut dense = solid(&mut p, &inner, [0.3, 0.6, 0.1], inner.width, inner.height);
+    let cut = FrameRate::FPS_30.tick_of(1);
+    dense.in_point = cut;
+    inner.layers.extend([dot, dense]);
+    let item = p.add_item("Inner", Label::Red, None, ItemKind::Comp(inner.into()));
+    let mut pre = build::layer(&mut p, &comp, "Pre", LayerSource::Comp { item }, (200, 100), None);
+    add_effect_200(&mut p, &mut pre, "ec.time.echo", &[("numberOfEchoes", Value::Scalar(1.0)), ("echoTime", Value::Scalar(-1.0 / 30.0))]);
+    p.comp_mut(cid).unwrap().layers.push(pre);
+    let cache = crate::LayerCache::new(512 << 10);
+    assert!(!cache.keeps(200 * 100));
+    let mut job = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    job.cache = Some(&cache);
+    job.job = Some(1);
+    let outer = p.comp(cid).unwrap();
+    let layer = &outer.layers[0];
+    let key = |t| {
+        let ctx = job.ctx(cid, outer, t);
+        let r = Renderer { compact: job.compact_for(&ctx, layer), ..job };
+        r.nested_buf_key(&ctx, layer).unwrap()
+    };
+    let plain = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    assert!(job.shared_nested(cid, &[Tick::ZERO, Tick::ZERO]).is_empty(), "speculated before seeing the crop");
+    assert!(job.comp_frame(cid, Tick::ZERO) == plain.comp_frame(cid, Tick::ZERO));
+    assert!(cache.holds(key(Tick::ZERO)), "discarded the cropped source");
+    assert!(job.comp_frame(cid, cut) == plain.comp_frame(cid, cut));
+    assert!(!cache.holds(key(cut)), "kept the oversized frame");
+    assert!(job.comp_frame(cid, Tick::ZERO) == plain.comp_frame(cid, Tick::ZERO));
+    cache.forget_job();
+    assert!(!cache.holds(key(Tick::ZERO)));
+}
