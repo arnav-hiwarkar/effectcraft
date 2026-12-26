@@ -82,13 +82,21 @@ impl Fake {
             max_size: if self.is("huge_caps") { [u32::MAX, u32::MAX] } else { [4096, 4096] },
             rate_control: vec!["bitrate".into()],
             surface_formats: vec![],
+            repeat_surface: false,
         };
         let nv12 = EncodeCaps { surface_formats: vec!["nv12".into()], ..caps.clone() };
         let encode = match self.scenario.as_str() {
-            "nv12" => vec![caps, nv12],
+            "nv12" => vec![caps, EncodeCaps { repeat_surface: true, ..nv12 }],
             "surface_refused" => vec![nv12],
             "p010le" => {
-                vec![EncodeCaps { codec: "hevc".into(), profiles: vec!["main10".into()], bit_depths: vec![10], surface_formats: vec!["p010le".into()], ..caps }]
+                vec![EncodeCaps {
+                    codec: "hevc".into(),
+                    profiles: vec!["main10".into()],
+                    bit_depths: vec![10],
+                    surface_formats: vec!["p010le".into()],
+                    repeat_surface: true,
+                    ..caps
+                }]
             }
             "split_surface" => vec![
                 EncodeCaps { codec: "hevc".into(), ..nv12.clone() },
@@ -288,6 +296,12 @@ impl Fake {
             }
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, planes),
             VideoRequest::EncodeSurface { job, frame, slot, layout } => self.surface(job, frame, slot, layout),
+            VideoRequest::RepeatSurface { job, frame, slot, previous } => {
+                let (index, bytes) = self.held.clone().expect("expected a retained picture");
+                assert_eq!(index, previous);
+                assert_eq!(frame, previous + 1);
+                self.answer(job, frame, slot, bytes);
+            }
             VideoRequest::EncodeFlush { job, out } => self.flush(job, out),
             VideoRequest::Cancel { job } if self.is("cancel_spam") => {
                 let started = Instant::now();
@@ -483,6 +497,9 @@ fn mixed_surfaces(h: &mut VideoHelper, ten: bool) -> Result<bool, VideoError> {
     if !opened.surface || !matches!(h.submit_surface(planar.job, &vec![0; len]), Err(VideoError::Request(_))) {
         return Ok(false);
     }
+    if h.repeat_surface(job)? {
+        return Ok(false);
+    }
     for size in [len - 1, len + 1] {
         if !matches!(h.submit_surface(job, &vec![0; size]), Err(VideoError::Request(_))) {
             return Ok(false);
@@ -515,6 +532,9 @@ fn mixed_surfaces(h: &mut VideoHelper, ten: bool) -> Result<bool, VideoError> {
                 h.submit(job, &Picture { y: &y, u: &u, v: &v })?;
                 want.push(expected(frame));
             }
+            if h.repeat_surface(job)? {
+                return Ok(false);
+            }
         } else {
             let bytes: Vec<u8> = if ten {
                 (0..len / 2).flat_map(|i| (((i as u16).wrapping_add(u16::from(frame)) & 1023) << 6).to_le_bytes()).collect()
@@ -528,6 +548,13 @@ fn mixed_surfaces(h: &mut VideoHelper, ten: bool) -> Result<bool, VideoError> {
             }
             want.push(bytes);
         }
+    }
+    // Chain repeats across both slots, including a delayed packet at flush.
+    for _ in 0..4 {
+        if !h.repeat_surface(job)? {
+            return Ok(false);
+        }
+        want.push(want.last().unwrap().clone());
     }
     let packets = h.finish(job)?;
     Ok(packets.len() == want.len()
@@ -707,13 +734,26 @@ fn check_probe_refusals(exe: &Path) -> bool {
         let result = probe(exe, scenario, &request);
         all &= check("video: a changed device, capability or plan probes again", result.is_ok(), &result);
     }
-    let mut cmd = command(exe, "ok");
-    cmd.env("EFFECTCRAFT_HW_RATE", "cbr");
-    let changed = named(cmd).and_then(|mut h| h.open_encoder_bounded(&params(), u64::MAX).map(|_| ()));
-    all &= check("video: changing bridge rate mode invalidates a refusal", changed.is_ok(), &changed);
     blocklist::clear();
     let retry = probe(exe, "ok", &params());
     all &= check("video: retry forgets cached refusals", retry.is_ok(), &retry);
+    for (setting, value) in [("EFFECTCRAFT_HW_RATE", "cbr"), ("EFFECTCRAFT_VAAPI_ASYNC", "4"), ("EFFECTCRAFT_VT_ASYNC_DEPTH", "2")] {
+        blocklist::clear();
+        let open = |scenario, value: &str| {
+            let mut cmd = command(exe, scenario);
+            cmd.env(setting, value);
+            named(cmd).and_then(|mut h| h.open_encoder_bounded(&params(), u64::MAX).map(|_| ()))
+        };
+        let initial = if setting == "EFFECTCRAFT_HW_RATE" { "vbr" } else { "1" };
+        let refusal = open("open_unsupported", initial);
+        let changed = open("ok", value);
+        all &= check(
+            "video: a new rate mode or upload queue retries a refused probe",
+            matches!(refusal, Err(VideoError::Job { code: ErrorCode::Unsupported, .. })) && changed.is_ok(),
+            (setting, &refusal, &changed),
+        );
+    }
+    blocklist::clear();
     all
 }
 

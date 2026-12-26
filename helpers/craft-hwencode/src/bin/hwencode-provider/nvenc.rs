@@ -38,6 +38,7 @@ impl Trial {
             Some("lookahead") => Ok(Self::Lookahead),
             Some("spatial") => Ok(Self::Spatial),
             Some("temporal") => Ok(Self::Temporal),
+            Some("roi") => Err(invalid("NVENC ROI requires per-picture maps and regional QP verification")),
             Some("split") => Err(invalid("cannot verify split encoding with a single-slice provider")),
             _ => Err(invalid("expected control, lookahead, spatial or temporal for the NVENC trial")),
         }
@@ -68,18 +69,25 @@ impl Trial {
         // Interleave the arms so a change after the first pair of opens
         // cannot masquerade as a repeatable difference.
         let tuned = run(self, false)?;
-        if run(Self::Control, false)? != control {
-            return Err(invalid("unstable NVENC control probe"));
-        }
+        // Equal traces are already disqualifying. Avoid a third full
+        // encoder launch on a silent no-op, even for a 4K Main10 job.
         if control == tuned {
             return Err(invalid("no observable NVENC trial effect"));
+        }
+        if run(Self::Control, false)? != control {
+            return Err(invalid("unstable NVENC control probe"));
         }
         if self == Self::Lookahead {
             let a = run(Self::Control, true)?;
             let b = run(self, true)?;
-            let last = PREFIX - DEPTH;
-            if a[..PREFIX] != control[..PREFIX] || b[..=last] == tuned[..=last] {
+            // A one-picture response is insufficient. An even earlier
+            // response could be a deeper preset or unrelated noise.
+            let boundary = PREFIX - DEPTH;
+            if a[..PREFIX] != control[..PREFIX] || b[..boundary] != tuned[..boundary] || b[boundary] == tuned[boundary] {
                 return Err(invalid("NVENC lookahead did not isolate a future-frame effect"));
+            }
+            if run(Self::Control, true)? != a || run(self, true)? != b {
+                return Err(invalid("unstable NVENC alternate probe"));
             }
         }
         Ok(tuned)
@@ -96,8 +104,9 @@ impl Trial {
         Some(json!({
             "requested": requested,
             "requested_lookahead": self.depth(),
-            "probe_sessions": match self { Self::Control => 1, Self::Lookahead => 6, _ => 4 },
+            "probe_sessions": match self { Self::Control => 1, Self::Lookahead => 8, _ => 4 },
             "evidence": if self == Self::Control { "control_only" } else { "repeatable_slice_length_change" },
+            "observed_future_distance": (self == Self::Lookahead).then_some(DEPTH),
             "driver_readback": false,
             "quality_verified": false
         }))
@@ -110,19 +119,39 @@ impl Trial {
 pub(super) fn paint(bytes: &mut [u8], p: &Open, frame: usize, alternate: bool) {
     let step = p.sample_bytes() as usize;
     let width = p.width as usize;
-    let edge = width / 2 + frame % 8 * (width / 32);
-    let y = &mut bytes[..width * p.height as usize * step];
-    for (row, line) in y.chunks_exact_mut(width * step).enumerate() {
-        for (x, value) in line.iter_mut().skip(step - 1).step_by(step).enumerate() {
-            *value = if alternate && frame >= PREFIX {
-                96
-            } else if x < width / 2 {
-                32 + (((x * 37) ^ (row * 73) ^ (x * row)) % 192) as u8
-            } else if x < edge {
-                210
-            } else {
-                48
-            };
+    let half = width / 2;
+    let stride = width * step;
+    let y = &mut bytes[..stride * p.height as usize];
+    // The pipe writer returns the same buffer, unchanged, after each
+    // submission. Calls are consecutive from zero within one session.
+    let fill = |row: &mut [u8], code| {
+        if step == 1 {
+            row.fill(code);
+        } else {
+            for word in row.chunks_exact_mut(2) {
+                word[1] = code;
+            }
+        }
+    };
+    if frame == 0 {
+        for (row, line) in y.chunks_exact_mut(stride).enumerate() {
+            let (texture, background) = line.split_at_mut(half * step);
+            for (x, value) in texture.iter_mut().skip(step - 1).step_by(step).enumerate() {
+                *value = 32 + (((x * 37) ^ (row * 73) ^ (x * row)) % 192) as u8;
+            }
+            fill(background, 48);
+        }
+    } else if alternate && frame >= PREFIX {
+        if frame == PREFIX {
+            fill(y, 96);
+        }
+    } else {
+        let phase = frame % 8;
+        let delta = width / 32;
+        let (start, end, code) = if phase == 0 { (0, 7, 48) } else { (phase - 1, phase, 210) };
+        let span = (half + start * delta) * step..(half + end * delta) * step;
+        for line in y.chunks_exact_mut(stride) {
+            fill(&mut line[span.clone()], code);
         }
     }
 }
@@ -134,7 +163,7 @@ mod tests {
 
     #[test]
     fn refuses_ambiguous_or_unobservable_trials_without_changing_other_providers() {
-        for name in ["", "spatial,temporal", "split", "auto"] {
+        for name in ["", "spatial,temporal", "split", "roi", "auto"] {
             assert!(Trial::parse(Some(name.as_ref()), "nvenc", Rate::Vbr, false).is_err());
         }
         let value = Some(OsStr::new("temporal"));
@@ -205,7 +234,27 @@ mod tests {
         assert!(run(false, 0).is_err());
         assert!(run(false, DEPTH - 1).is_err());
         assert!(run(true, DEPTH).is_err());
+        assert!(run(false, DEPTH + 1).is_err());
         assert!(run(false, DEPTH).is_ok());
+    }
+
+    #[test]
+    fn alternate_control_and_treatment_must_both_repeat() {
+        for noisy in [Trial::Control, Trial::Lookahead] {
+            let mut seen = false;
+            let result = Trial::Lookahead.reference(|arm, alternate| {
+                let tuned = arm == Trial::Lookahead;
+                let mut lengths = [100 + usize::from(tuned); CUT + 1];
+                if alternate {
+                    lengths[PREFIX - DEPTH] += usize::from(tuned);
+                    if arm == noisy && std::mem::replace(&mut seen, true) {
+                        lengths[PREFIX] += 1;
+                    }
+                }
+                Ok(lengths)
+            });
+            assert!(result.is_err());
+        }
     }
 
     #[test]
@@ -213,25 +262,46 @@ mod tests {
         for depth in [8, 10] {
             let plan: Open = serde_json::from_value(json!({
                 "job":1,"device":"nvenc","codec":"hevc","profile":if depth == 8 {"main"} else {"main10"},
-                "bit_depth":depth,"width":128,"height":128,"rate":[30,1],"bitrate_kbps":1000,"keyint":30,
+                "bit_depth":depth,"width":158,"height":128,"rate":[30,1],"bitrate_kbps":1000,"keyint":30,
                 "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[]
             }))
             .unwrap();
             let black = Picture::black(&plan).bytes;
             let mut a = black.clone();
             let mut b = black.clone();
-            for i in 0..=CUT {
+            for i in 0..=CUT + crate::provider::DELAY as usize {
                 paint(&mut a, &plan, i, false);
                 paint(&mut b, &plan, i, true);
                 assert_eq!(a == b, i < PREFIX);
-                for frame in [&a, &b] {
+                for (frame, alternate) in [(&a, false), (&b, true)] {
                     let y_len = frame.len() * 2 / 3;
                     assert_eq!(frame[y_len..], black[y_len..]);
+                    let step = plan.sample_bytes() as usize;
+                    let width = plan.width as usize;
+                    let edge = width / 2 + i % 8 * (width / 32);
+                    for (row, line) in frame[..y_len].chunks_exact(width * step).enumerate() {
+                        let luma = |x: usize| line[(x + 1) * step - 1];
+                        if alternate && i >= PREFIX {
+                            assert!((0..width).all(|x| luma(x) == 96));
+                        } else {
+                            assert!((0..width / 2).all(|x| luma(x) == 32 + (((x * 37) ^ (row * 73) ^ (x * row)) % 192) as u8));
+                            assert!((width / 2..edge).all(|x| luma(x) == 210));
+                            assert!((edge..width).all(|x| luma(x) == 48));
+                        }
+                    }
                     if depth == 10 {
                         assert!(frame.iter().step_by(2).all(|v| v & 63 == 0));
                     }
                 }
             }
+            // A fully flat alternate suffix and a moving suffix must
+            // both reset to the very same first picture in the next arm.
+            let mut fresh = black;
+            paint(&mut fresh, &plan, 0, false);
+            paint(&mut a, &plan, 0, true);
+            paint(&mut b, &plan, 0, false);
+            assert_eq!(fresh, a);
+            assert_eq!(fresh, b);
         }
     }
 }

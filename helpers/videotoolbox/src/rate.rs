@@ -177,6 +177,18 @@ pub fn confirmed(actual: Option<f64>, expected: f64) -> bool {
     actual == Some(expected) || actual == Some(f64::from(expected as f32))
 }
 
+/// Keep the observed precision across JSON. A rounded permille echo alone
+/// cannot distinguish a nearby driver setting or an active average target.
+pub fn quality_bits(q: u16, actual: Option<f64>, average: Option<f64>) -> Result<u64, String> {
+    if average != Some(0.0) {
+        return Err(format!("VT quality requires an inactive average bitrate (read back {average:?})"));
+    }
+    actual
+        .filter(|&n| confirmed(Some(n), f64::from(q) / 1000.0))
+        .map(f64::to_bits)
+        .ok_or_else(|| format!("VT quality {q}/1000 unconfirmed (read back {actual:?})"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Launch {
     Legacy(Option<u16>),
@@ -237,6 +249,13 @@ impl Launch {
             _ => return Err("provide both frames and match_video_bytes".into()),
         };
         Ok(Self::Exact(config, guard))
+    }
+
+    pub fn exact_quality(self) -> Option<u16> {
+        match self {
+            Self::Exact(VtConfig { target: Target::QualityPermille(q), .. }, _) => Some(q),
+            _ => None,
+        }
     }
 
     pub fn probe(self, codec: VtCodec) -> Option<VtConfig> {
@@ -481,6 +500,8 @@ mod tests {
         let mut plan = open.clone();
         plan["max_kbps"] = json!(20001);
         let capped = exact(&plan).unwrap();
+        assert_eq!(capped.exact_quality().map(u64::from), open["vt_quality_permille"].as_u64());
+        assert!(legacy.exact_quality().is_none());
         let (c, _) = capped.open(&open).unwrap();
         assert_eq!(uncapped.target, c.target);
         assert_eq!(c.receipt()["data_rate_limits"], json!([20001 * 1000 / 8, 1]));
@@ -520,6 +541,19 @@ mod tests {
             assert!(!confirmed(Some(point + 1e-8), point));
             assert!(!confirmed(Some(point - 0.001), point));
             assert!(!confirmed(None, point));
+        }
+    }
+
+    #[test]
+    fn quality_evidence_preserves_precision_and_requires_an_inactive_average() {
+        for actual in [0.825, f64::from(0.825_f32)] {
+            assert_eq!(quality_bits(825, Some(actual), Some(0.0)), Ok(actual.to_bits()));
+            for average in [None, Some(1.0), Some(f64::NAN)] {
+                assert!(quality_bits(825, Some(actual), average).is_err());
+            }
+        }
+        for actual in [None, Some(0.82501), Some(f64::NAN)] {
+            assert!(quality_bits(825, actual, Some(0.0)).is_err());
         }
     }
 
