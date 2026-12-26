@@ -103,9 +103,17 @@ A GOP draw that needs a float canvas returns that image to the float sink.
 File dependencies, including those of reused references, remain attached
 to the corresponding display indices.
 
-* On a clear canvas, enclose the pending layers' clipped horizontal spans
-  per row pair. Round out to whole chroma cells. Preserve canvas coordinates
-  for sampling and dissolve noise. Disjoint spans still include their gap.
+* On a clear canvas at least 256 columns wide with multiple layers still
+  deferred, group their clipped landing intervals by which half contains
+  the first column. Enclose each group in whole 2×2 cells. A gap of at
+  least 128 columns keeps the groups separate. Otherwise draw one span.
+  Each warp is drawn once in its original order, including warps crossing
+  the midpoint. Sampling and dissolve noise retain canvas coordinates.
+  No layers on either row means no second traversal of the stack.
+* Both spans fit in one row-pair scratch allocation. Trim them independently.
+  Planar output leaves the initialized middle intact. NV12 and P010 fill
+  each gap once as they advance left to right. A fully trimmed left span
+  therefore cannot leave a hole or overwrite the surviving right span.
 * On a populated canvas, scan both raw premultiplied rows inward in
   16-pixel blocks, including the short tail. A uniform pair already uses
   the original fill beneath deferred layers. For a nonuniform pair with
@@ -181,6 +189,15 @@ margin inspection and encoder work remain. With fully opaque pixels,
 budgeting Q + R = 1, no relocation and A = C = 1/12, the planar
 estimate is about 8.2 or 11.3 B/px. A full-width pending warp erases
 the copy saving. Uniform pairs were already narrow on the integration base.
+
+Two 96-column landing intervals at opposite edges of a 3840-pixel clear
+canvas leave 3648 columns between them. A touched pair needs 1536 bytes
+of active RGBA scratch instead of 30,720. This is a 20× reduction in
+initialized pixels for that pair. Capacity can stay high after a dense
+pair. The planar output still has a full background fill, and semiplanar
+output still writes every destination cell. The two groups can each
+contain gaps. Compare dense stacks, short gaps, midpoint crossings and
+one-sided rows to catch extra dispatch and grouping costs.
 
 For comparison, a deferred clear canvas with 184 occupied rows and a
 324-pixel covered span at 3840×2160 already needed at most 59,620 matrix

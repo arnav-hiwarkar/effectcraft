@@ -987,14 +987,18 @@ pub fn draw_byte_pair_on<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, fill: [
 /// crossing the midpoint can close the gap. The canvas width must be even.
 pub fn draw_byte_pair_runs<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, width: usize, scratch: &mut Vec<[u8; 4]>) -> [std::ops::Range<usize>; 2] {
     let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end && !warp.cols.is_empty());
-    let mut runs = [0..0, 0..0];
+    let mut runs = [0usize..0, 0..0];
     for warp in active.clone() {
         let cols = &mut runs[usize::from(warp.cols.start >= width / 2)];
         let start = warp.cols.start & !1;
         cols.start = if cols.is_empty() { start } else { cols.start.min(start) };
         cols.end = cols.end.max(warp.cols.end.next_multiple_of(2));
     }
+    scratch.clear();
     let [mut left, mut right] = runs;
+    if left.is_empty() && right.is_empty() {
+        return [left, right];
+    }
     if left.is_empty() {
         std::mem::swap(&mut left, &mut right);
     } else if right.start.saturating_sub(left.end) < 128 {
@@ -1002,7 +1006,6 @@ pub fn draw_byte_pair_runs<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, width
         left.end = left.end.max(right.end);
         right = 0..0;
     }
-    scratch.clear();
     scratch.resize(2 * (left.len() + right.len()), [0; 4]);
     let (a, b) = scratch.split_at_mut(2 * left.len());
     for warp in active {
