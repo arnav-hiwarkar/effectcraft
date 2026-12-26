@@ -10,3 +10,5 @@ Next: read lab, pick winners -> whole-export bench vs 10wh/all; Astra prove-wron
 - rav1e oracle cards: s10 133-157ms/fr, s8 252-361, s6 471-609 vs craft 56-94ms/fr; s10 bytes far larger at q60-140. rav1e is SLOWER than current craft AV1 here (PSNR lines missing: ffmpeg psnr grep failed, fix -f av1). Negative result stands on speed+size.
 - Opus prove-wrong: Claude 5h limit, resets 11:30 UTC. Astra codex: model_not_found.
 - Next: other scenes; tune G threshold (0.5/1/2 per px), combo variants (drop C, B-only); whole-export verify winner; fix rav1e PSNR.
+- Opus 5.6 prove-wrong (lanes/encode2-opus.md): E exact; L no-split 15.9 exact interior but rest charged Out children at edges (1080p counterexample) - FIXED in libs (in-picture count, intra floor 6.9/29.9, E coded case 8+bits). G most dangerous (absolute SAD, sparse text, subpel skip, 10-bit unscaled); C pops/fade pulsing; partition-reuse across frames = biggest next (est 1.5-2.5x detailed), shared motion search 1.3-2x. No 10x.
+- Lab av1c run 51941795363 queued (G tuning g/W/G, combos, rav1e PSNR fix, 4 scenes). av1b remaining scenes queued behind other lanes.
