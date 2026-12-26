@@ -1,0 +1,256 @@
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+#### all
+timing: export took 14.73 s for 300 frames (20.36 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 12.77 s, encoder 13.08 s, writing output 0.01 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: H.264, 15000 kbps, built-in software encoder (not a hardware encoder)
+wall 14.81 user 43.03 sys 5.79 rss 1063184
+## own time
+    16.12%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, ra
+     5.19%  [.] craft_video::h264::encode::dsp::satd::<u8>
+     4.76%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::zip::ZipProducer<rayon::slice::chunks::ChunksMutProducer<u8>, rayon::slice::chunks:
+     3.57%  [.] 0x000000000018984a
+     3.53%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, ra
+     3.41%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma4
+     3.14%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_chroma
+     2.61%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::encode_mb
+     2.60%  [.] <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+     2.51%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer<rayon::slice::chunks::Ch
+     2.49%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>>, ra
+     2.35%  [k] do_user_addr_fault
+     2.00%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma8
+     1.65%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>, rayon::iter::for_each::ForEachConsumer<effect
+     1.63%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::range::IterProducer<usize>, rayon::iter::flat_map_iter::FlatMapIterConsumer<rayon::iter::
+     1.62%  [k] kernel_init_pages
+     1.54%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer<rayon::iter::zip::ZipPro
+     1.46%  [.] <craft_video::h264::encode::picture::RefPic<u8>>::mc_luma
+     1.41%  [k] _raw_spin_unlock_irqrestore
+     1.27%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_inter::{closure#1}
+     1.23%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search::{closure#0}
+     1.23%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<f32>>, rayon::
+     1.15%  [.] craft_video::h264::encode::transform::fdct8
+     1.06%  [.] craft_video::h264::encode::dsp::block_var::<u8, 8>
+     1.01%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::pred_block
+     0.98%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search_part
+     0.97%  [.] craft_video::h264::encode::cabac_mb::write_residual::<craft_video::h264::encode::cabac::CabacEncoder>
+     0.87%  [k] finish_task_switch.isra.0
+     0.85%  [.] <&craft_video::h264::encode::lookahead::complexity::{closure#0} as core::ops::function::FnMut<(usize,)>>::call_mut
+     0.75%  [.] effectcraft_render::shapes::paint::<effectcraft_render::shapes::render_in::{closure#7}>::{closure#0}
+     0.67%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::cand_inter_info
+     0.67%  [.] craft_video::h264::encode::deblock::bs_inter
+     0.61%  [k] do_anonymous_page
+## with callees
+    99.99%     0.00%  [.] 0x00007f2d06129e8c
+    99.98%     0.00%  [.] <std::sys::thread::unix::Thread>::new::thread_start
+    99.98%     0.00%  [.] 0x00007f2d0609cb64
+    37.25%     0.00%  [.] <effectcraft_render::Renderer>::comp_frame_cpu
+    35.32%     0.00%  [.] <effectcraft_render::Renderer>::comp_region
+    33.39%     0.25%  [.] <craft_video::h264::encode::Core<u8>>::encode_slices::{closure#7}
+    31.63%     2.61%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::encode_mb
+    24.53%     0.00%  [.] <effectcraft_render::Renderer>::draw_comp
+    24.53%     0.00%  [.] <effectcraft_render::Renderer>::draw_layer
+    22.23%     0.00%  [.] <effectcraft_render::Renderer>::composite_layer
+    22.23%     0.00%  [.] <effectcraft_render::Renderer>::place_changed
+    22.23%     0.00%  [.] effectcraft_raster::warp::composite_warp_changed
+    22.22%     0.00%  [.] effectcraft_raster::warp::composite_warp_impl
+    17.38%     0.00%  [.] effectcraft_raster::warp::affine_rows::<effectcraft_raster::warp::composite_warp_impl::{closure#3}>
+    13.47%     0.00%  [.] 0x00007f2d0618984a
+    11.86%     0.50%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_inter
+    11.37%     0.00%  [.] asm_exc_page_fault
+    11.35%     0.00%  [.] exc_page_fault
+    11.33%     2.35%  [.] do_user_addr_fault
+    10.54%     0.00%  [.] <effectcraft_render::Renderer>::styled
+    10.53%     0.00%  [.] <effectcraft_render::Renderer>::content_buf_timed
+     8.54%     0.34%  [.] handle_mm_fault
+     8.53%     0.00%  [.] <craft_video::h264::encode::Core<u8>>::encode_slices::{closure#8}
+     8.50%     0.00%  [.] <effectcraft_render::Renderer>::content_buf_timed::{closure#2}
+     8.28%     0.01%  [.] <effectcraft_render::Renderer>::find_damage
+     8.28%     0.00%  [.] <effectcraft_export::pipeline::Cx>::shared::<alloc::vec::Vec<u8>, effectcraft_export::sequence::{closure#0}::{closure#14}, effectcraft_export::sequence::{closure#0}
+     8.26%     0.00%  [.] <effectcraft_render::Renderer>::drawn_rect
+     8.02%     0.48%  [.] __handle_mm_fault
+     7.56%     0.17%  [.] handle_pte_fault
+     6.84%     0.98%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search_part
+     6.47%     0.61%  [.] do_anonymous_page
+     5.35%     0.00%  [.] <effectcraft_render::Renderer>::masked_source
+     5.20%     5.19%  [.] craft_video::h264::encode::dsp::satd::<u8>
+     4.92%     0.00%  [.] effectcraft_raster::warp::affine_rows::<effectcraft_raster::warp::composite_warp_impl::{closure#5}>
+     4.60%     0.30%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search::{closure#1}
+     4.34%     0.00%  [.] <effectcraft_export::pipeline::Cx>::shared::<effectcraft_export::encode::Pixels, effectcraft_export::encode::movie::{closure#0}::{closure#2}, effectcraft_export::en
+     4.16%     0.06%  [.] do_syscall_64
+     4.16%     0.00%  [.] entry_SYSCALL_64_after_hwframe
+     4.06%     0.01%  [.] x64_sys_call
+     4.04%     0.20%  [.] alloc_anon_folio
+     3.69%     0.18%  [.] craft_video::h264::encode::cabac_mb::write_mb::<craft_video::h264::encode::cabac::CabacEncoder>
+     3.61%     0.00%  [.] <effectcraft_render::Renderer>::source_with
+     3.57%     3.57%  [.] 0x000000000018984a
+     3.43%     3.41%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma4
+     3.40%     2.00%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma8
+     3.30%     0.00%  [.] <effectcraft_export::pipeline::Cx>::pixels_with
+     3.22%     3.14%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_chroma
+     3.21%     0.00%  [.] effectcraft_render::shapes::render_in
+     3.15%     0.00%  [.] <effectcraft_render::Renderer>::effect_space_stack
+     3.15%     0.00%  [.] <effectcraft_render::Renderer>::run_effect_stack
+     3.08%     0.97%  [.] craft_video::h264::encode::cabac_mb::write_residual::<craft_video::h264::encode::cabac::CabacEncoder>
+     3.07%     0.00%  [.] <effectcraft_raster::Image>::to_rgba8_over
+     3.03%     0.00%  [.] <effectcraft_render::Renderer>::run_effect_stack::{closure#17}
+     3.03%     0.00%  [.] <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu
+     3.00%     0.17%  [.] vma_alloc_folio_noprof
+     2.77%     0.09%  [.] alloc_pages_mpol
+     2.63%     2.60%  [.] <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+     2.61%     0.09%  [.] __alloc_frozen_pages_noprof
+     2.53%     0.34%  [.] get_page_from_freelist
+     2.44%     0.00%  [.] <effectcraft_render::Renderer>::comp_frame_noting_gpu_loss
+     2.16%     0.00%  [.] effectcraft_effects::misc::glow
+     2.08%     0.00%  [.] <effectcraft_raster::Image>::crop
+     1.92%     0.10%  [.] cfree
+     1.92%     0.00%  [.] <effectcraft_export::pipeline::Cx>::frame_async_on::{closure#0}
+     1.92%     0.00%  [.] <effectcraft_export::pipeline::Cx>::frame_on
+     1.92%     0.00%  [.] <effectcraft_export::pipeline::Cx>::render_at::{closure#0}
+     1.90%     1.01%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::pred_block
+     1.72%     0.00%  [.] 0x00007f2d060ab4fa
+     1.68%     0.10%  [.] post_alloc_hook
+     1.68%     0.00%  [.] <effectcraft_raster::warp::ClearTiles>::new
+     1.65%     0.00%  [.] effectcraft_render::shapes::draw_coverage
+     1.64%     0.00%  [.] effectcraft_path::stroke_coverage
+     1.64%     0.00%  [.] effectcraft_render::shapes::draw_coverage::{closure#0}
+     1.62%     1.62%  [k] kernel_init_pages
+     1.59%     0.00%  [.] do_vmi_align_munmap
+     1.57%     0.00%  [.] unmap_region
+     1.57%     0.00%  [.] vms_complete_munmap_vmas
+#### bytes
+timing: export took 13.36 s for 300 frames (22.45 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 10.95 s, encoder 12.61 s, writing output 0.01 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: H.264, 15000 kbps, built-in software encoder (not a hardware encoder)
+wall 13.50 user 41.39 sys 2.87 rss 1034436
+## own time
+    13.01%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<[u8; 4]>>, ray
+     5.92%  [.] craft_video::h264::encode::dsp::satd::<u8>
+     4.92%  [.] <effectcraft_raster::Pack>::write
+     4.18%  [.] <effectcraft_raster::warp::ClearTiles>::look
+     3.97%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_chroma
+     3.89%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma4
+     3.30%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::encode_mb
+     2.85%  [.] 0x000000000018984a
+     2.79%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer<rayon::slice::chunks::Ch
+     2.66%  [.] <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+     2.63%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma8
+     1.75%  [.] <effectcraft_render::Renderer>::comp_frame_cpu
+     1.74%  [.] <craft_video::h264::encode::picture::RefPic<u8>>::mc_luma
+     1.73%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::iter::zip::ZipProducer<rayon::iter::zip::ZipPro
+     1.58%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_inter::{closure#1}
+     1.58%  [.] effectcraft_raster::over::over_part::<[u8; 4], false>
+     1.55%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<f32>>, rayon::
+     1.35%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search::{closure#0}
+     1.27%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::pred_block
+     1.25%  [.] craft_video::h264::encode::cabac_mb::write_residual::<craft_video::h264::encode::cabac::CabacEncoder>
+     1.18%  [.] craft_video::h264::encode::dsp::block_var::<u8, 8>
+     1.13%  [.] <effectcraft_raster::warp::AffineRow>::draw::<[u8; 4], effectcraft_raster::warp::Each<<effectcraft_raster::warp::Warp<effectcraft_render::canvas::Source>>
+     1.12%  [.] craft_video::h264::encode::transform::fdct8
+     1.10%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search_part
+     0.97%  [.] <&craft_video::h264::encode::lookahead::complexity::{closure#0} as core::ops::function::FnMut<(usize,)>>::call_mut
+     0.88%  [k] finish_task_switch.isra.0
+     0.83%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::enumerate::EnumerateProducer<rayon::slice::chunks::ChunksMutProducer<u8>>, rayon::i
+     0.79%  [.] craft_video::h264::encode::deblock::bs_inter
+     0.79%  [.] effectcraft_render::shapes::paint::<effectcraft_render::shapes::render_in::{closure#7}>::{closure#0}
+     0.73%  [.] <effectcraft_raster::warp::AffineRow>::draw::<[u8; 4], effectcraft_raster::warp::Over>::{closure#0}
+     0.73%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::slice::chunks::ChunksMutProducer<[f32; 4]>, rayon::iter::for_each::ForEachConsumer<effect
+     0.70%  [.] effectcraft_raster::warp::bytes_row
+     0.66%  [.] rayon::iter::plumbing::bridge_producer_consumer::helper::<rayon::iter::len::MinLenProducer<rayon::iter::zip::ZipProducer<rayon::slice::IterMutProducer<[f3
+     0.64%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_inter
+     0.63%  [.] craft_video::h264::encode::lookahead::complexity::{closure#0}::{closure#1}
+     0.62%  [k] do_user_addr_fault
+     0.61%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::cand_inter_info
+## with callees
+    99.98%     0.00%  [.] <std::sys::thread::unix::Thread>::new::thread_start
+    99.98%     0.00%  [.] 0x00007f98d7e9cb64
+    99.98%     0.00%  [.] 0x00007f98d7f29e8c
+    39.32%     0.24%  [.] <craft_video::h264::encode::Core<u8>>::encode_slices::{closure#7}
+    37.39%     3.30%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::encode_mb
+    31.99%     0.00%  [.] <effectcraft_export::pipeline::Cx>::shared::<alloc::vec::Vec<u8>, effectcraft_export::webm::webm::{closure#0}::{closure#6}::{closure#0}, effectcraft_export::webm::w
+    27.53%     1.75%  [.] <effectcraft_render::Renderer>::comp_frame_cpu
+    27.13%     0.00%  [.] <effectcraft_render::Renderer>::comp_region
+    21.60%     0.00%  [.] <effectcraft_render::Renderer>::draw_comp
+    21.60%     0.00%  [.] <effectcraft_render::Renderer>::drawn
+    21.59%     0.00%  [.] <effectcraft_render::Renderer>::draw_layer_on
+    21.51%     0.00%  [.] <effectcraft_render::canvas::Canvas>::draw_waiting
+    18.29%     0.00%  [.] <effectcraft_render::canvas::Canvas>::draw
+    14.47%     0.64%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_inter
+    11.69%     0.00%  [.] <effectcraft_render::Renderer>::content_buf_timed
+    11.64%     0.00%  [.] <effectcraft_render::Renderer>::styled
+    10.30%     0.00%  [.] <craft_video::h264::encode::Core<u8>>::encode_slices::{closure#8}
+     9.19%     0.00%  [.] <effectcraft_export::pipeline::Cx>::shared::<alloc::vec::Vec<u8>, effectcraft_export::webm::webm::{closure#0}::{closure#6}::{closure#0}, effectcraft_export::webm::w
+     9.19%     0.00%  [.] <effectcraft_render::Renderer>::content_buf_timed::{closure#2}
+     9.19%     0.00%  [.] <effectcraft_render::Renderer>::find_damage
+     9.16%     0.00%  [.] <effectcraft_render::Renderer>::drawn_rect
+     7.82%     1.10%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search_part
+     6.02%     0.00%  [.] <effectcraft_render::Renderer>::masked_source
+     5.95%     5.92%  [.] craft_video::h264::encode::dsp::satd::<u8>
+     5.24%     0.28%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search::{closure#1}
+     4.92%     4.92%  [.] <effectcraft_raster::Pack>::write
+     4.69%     0.00%  [.] 0x00007f98d7f8984a
+     4.22%     3.97%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_chroma
+     4.18%     4.18%  [.] <effectcraft_raster::warp::ClearTiles>::look
+     4.16%     0.14%  [.] craft_video::h264::encode::cabac_mb::write_mb::<craft_video::h264::encode::cabac::CabacEncoder>
+     4.11%     0.00%  [.] <effectcraft_render::Renderer>::source_with
+     3.98%     2.63%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma8
+     3.89%     3.89%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma4
+     3.56%     0.00%  [.] effectcraft_render::shapes::render_in
+     3.50%     1.25%  [.] craft_video::h264::encode::cabac_mb::write_residual::<craft_video::h264::encode::cabac::CabacEncoder>
+     3.45%     0.00%  [.] <effectcraft_export::pipeline::Cx>::pixels_with
+     3.40%     0.00%  [.] entry_SYSCALL_64_after_hwframe
+     3.37%     0.06%  [.] do_syscall_64
+     3.31%     0.02%  [.] x64_sys_call
+     3.24%     0.00%  [.] <effectcraft_raster::Image>::packed
+     3.22%     0.00%  [.] <effectcraft_render::Renderer>::effect_space_stack
+     3.21%     0.00%  [.] <effectcraft_render::Renderer>::run_effect_stack
+     3.14%     0.00%  [.] <effectcraft_render::Renderer>::run_effect_stack::{closure#17}
+     3.14%     0.00%  [.] <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu
+     3.13%     0.62%  [.] do_user_addr_fault
+     3.13%     0.00%  [.] asm_exc_page_fault
+     3.13%     0.00%  [.] exc_page_fault
+     2.85%     2.85%  [.] 0x000000000018984a
+     2.70%     2.66%  [.] <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+     2.60%     0.73%  [.] <effectcraft_raster::warp::AffineRow>::draw::<[u8; 4], effectcraft_raster::warp::Over>::{closure#0}
+     2.40%     0.08%  [.] handle_mm_fault
+     2.37%     0.00%  [.] effectcraft_effects::misc::glow
+     2.33%     1.27%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::pred_block
+     2.27%     0.07%  [.] __handle_mm_fault
+     2.20%     0.02%  [.] handle_pte_fault
+     1.91%     0.00%  [.] effectcraft_render::shapes::draw_coverage
+     1.90%     0.00%  [.] effectcraft_path::stroke_coverage
+     1.90%     0.00%  [.] effectcraft_render::shapes::draw_coverage::{closure#0}
+     1.87%     1.58%  [.] effectcraft_raster::over::over_part::<[u8; 4], false>
+     1.83%     0.21%  [.] do_anonymous_page
+     1.74%     1.74%  [.] <craft_video::h264::encode::picture::RefPic<u8>>::mc_luma
+     1.72%     0.00%  [.] <effectcraft_render::Renderer>::keep
+     1.72%     0.00%  [.] <effectcraft_render::cache::LayerCache>::insert
+     1.72%     0.00%  [.] <effectcraft_render::canvas::Canvas>::as_image
+     1.71%     0.37%  [.] effectcraft_path::fill_coverage
+     1.67%     0.00%  [.] <effectcraft_render::memory::Accountant>::balance
+     1.67%     0.00%  [.] alloc::io::read::default_read_to_end::<std::fs::File>
+     1.67%     0.00%  [.] effectcraft_engine::system::sysinfo::process_memory
+     1.67%     0.00%  [.] memory_stats::memory_stats
+     1.67%     0.00%  [.] std::fs::read_to_string::inner
+     1.66%     0.58%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::analyse_intra
+     1.66%     0.00%  [.] <effectcraft_render::cache::LayerCache>::insert_mem
+     1.66%     0.00%  [.] __x64_sys_read
+     1.66%     0.00%  [.] ksys_read
+     1.66%     0.00%  [.] read
+     1.66%     0.00%  [.] seq_read
+     1.66%     0.00%  [.] seq_read_iter
+     1.66%     0.00%  [.] vfs_read
+     1.65%     0.02%  [.] show_smap
+     1.63%     0.00%  [.] effectcraft_raster::blur::gaussian_blur
+     1.59%     0.01%  [.] walk_p4d_range
+     1.59%     0.00%  [.] __walk_page_range
+     1.59%     0.00%  [.] smap_gather_stats.part.0
+     1.59%     0.00%  [.] walk_page_vma
+     1.58%     1.58%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_inter::{closure#1}
+     1.58%     0.00%  [.] walk_pgd_range
+     1.58%     0.00%  [.] walk_pmd_range
+     1.58%     0.00%  [.] walk_pud_range.isra.0
+     1.51%     0.18%  [k] smaps_pte_range
