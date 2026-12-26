@@ -222,3 +222,40 @@ fn a_stopped_export_has_a_summary_without_a_frame_count() {
     // (#3732 review) the frames that fell back are counted without a total the stop doesn't know
     assert!(line.contains("Later GPU fallback: 3 frames rendered on the CPU after the GPU became unavailable"), "{line}");
 }
+
+#[test]
+fn auto_h264_preserves_the_provider_refusal_and_explains_the_fallback() {
+    use std::sync::atomic::AtomicBool;
+
+    use effectcraft_export::render_queue::H264Preset;
+    use effectcraft_export::{HardwareJob, HardwareRefusal, HardwareRequest, HardwareVideo};
+
+    struct Decline;
+
+    impl HardwareVideo for Decline {
+        fn open<'a>(&'a self, _: &HardwareRequest, _: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+            Err(HardwareRefusal::Declined("provider busy".into()))
+        }
+    }
+
+    let (p, comp) = project();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fallback.mp4");
+    let job = Job {
+        project: &p,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp,
+        settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+        output: &OutputModule { h264_preset: H264Preset::Auto, ..OutputModule::for_format(OutputFormat::H264) },
+        path: path.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { hardware: Some(&Decline), ..Default::default() },
+    };
+    let receipt = export(&job, &mut |_| true).unwrap().timing.encoder;
+    for cause in ["provider busy", "Auto chose Balanced", "low per-worker demand"] {
+        assert!(receipt.contains(cause), "{receipt}");
+    }
+}

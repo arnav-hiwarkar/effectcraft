@@ -7,11 +7,11 @@ fn experiment(helper: &str, with_controls: bool) -> Corpus {
     for (i, scene) in SCENES.into_iter().enumerate() {
         let prefix = format!("{}\t{}\t{scene}\t{i:064x}", run.head, run.manifest);
         for level in (0..5).rev() {
-            let kbps = 100 << level;
+            let target = if helper == "kvazaar-holds" { 30 + level * 15 } else { 100 << level };
             let q = 30 + level;
             for (name, bytes, us) in [(run.baseline, 2000 << level, 400), (helper, 1000 << level, 100)] {
                 // Two outliers must not move the median of the five cold runs.
-                let row = format!("{prefix}\t{name}\tverified\t{kbps}\t{bytes}\t{q}\t{q}\t{q}\t{us}\t900\t{us}\t10\t{us}");
+                let row = format!("{prefix}\t{name}\tverified\t{target}\t{bytes}\t{q}\t{q}\t{q}\t{us}\t900\t{us}\t10\t{us}");
                 corpus.add(&run, &row).unwrap();
             }
         }
@@ -54,8 +54,8 @@ fn one_dominated_scene_survives_a_strong_geometric_mean() {
 fn faster_and_smaller_at_every_knot_can_still_cost_more_between_knots() {
     let mut corpus = experiment("kvazaar", true);
     let scene = corpus.scenes.get_mut("footage4k").unwrap();
-    scene.base.sort_by_key(|p| p.kbps);
-    scene.candidate.sort_by_key(|p| p.kbps);
+    scene.base.sort_by_key(|p| p.target);
+    scene.candidate.sort_by_key(|p| p.target);
     scene.base.truncate(4);
     scene.candidate.truncate(4);
     for (point, bytes) in scene.candidate.iter_mut().zip([99, 199, 210, 790]) {
@@ -76,10 +76,10 @@ fn a_tenfold_average_cannot_hide_one_slow_delivery_quality() {
     let mut corpus = experiment("aom-av1", true);
     let scene = corpus.scenes.get_mut("short").unwrap();
     for point in &mut scene.candidate {
-        point.micros = Some(if point.kbps == 400 { 800 } else { 4 });
+        point.micros = Some(if point.target == 400 { 800 } else { 4 });
     }
-    scene.base.sort_by_key(|p| p.kbps);
-    scene.candidate.sort_by_key(|p| p.kbps);
+    scene.base.sort_by_key(|p| p.target);
+    scene.candidate.sort_by_key(|p| p.target);
     let time = scene.compare(0, true).unwrap().time.unwrap();
     assert!((-time.mean_log).exp() > 10.0);
     assert!((time.peak_log.exp() - 2.0).abs() < 1e-10);
@@ -199,4 +199,16 @@ fn crowded_av1_points_cannot_hide_a_chroma_tail() {
     // Four shared points remain, but they describe only a small part of V.
     scene.candidate[0].quality[2] += 15.0;
     assert_eq!(evaluate(corpus, Mode::Promotion), Verdict::Hold);
+}
+
+#[test]
+fn held_proxy_sweeps_use_quality_targets_and_require_shared_delivery_coverage() {
+    let mut corpus = experiment("kvazaar-holds", true);
+    assert_eq!(evaluate(corpus.clone(), Mode::Intra), Verdict::Pass);
+    corpus.scenes.get_mut("cards4k").unwrap().candidate[0].quality[0] += 12.0;
+    assert_eq!(evaluate(corpus, Mode::Intra), Verdict::Hold);
+    let args = ["kvazaar-holds".into(), "a".repeat(40), "b".repeat(64)];
+    let run = Run::parse(&args).unwrap();
+    let row = format!("{}\t{}\tdemo\t{}\tkvazaar-holds\tverified\t8000\t400\t30\t31\t32\t1\t2\t3\t4\t5", run.head, run.manifest, "c".repeat(64));
+    assert!(Corpus::new(&run).add(&run, &row).is_err());
 }

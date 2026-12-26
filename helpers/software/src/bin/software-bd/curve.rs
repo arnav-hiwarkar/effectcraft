@@ -3,7 +3,7 @@
 
 #[derive(Clone)]
 pub(super) struct Point {
-    pub kbps: u32,
+    pub target: u32,
     pub bytes: u64,
     pub quality: Vec<f64>,
     pub micros: Option<u64>,
@@ -27,14 +27,14 @@ pub(super) struct Ratio {
 }
 
 pub(super) fn compare(base: &[Point], candidate: &[Point], plane: usize) -> Result<Delta, &'static str> {
-    // Both ladders are in increasing requested bitrate order. Do not sort
+    // Both ladders are in increasing sweep target order. Do not sort
     // by quality, remove inconvenient points or extrapolate either tail.
     let qualities = |points: &[Point]| -> Result<Vec<f64>, &'static str> {
         let q: Vec<_> = points.iter().map(|p| p.quality.get(plane).copied()).collect::<Option<_>>().ok_or("missing quality metric")?;
         if q.len() < 4 || q.iter().any(|v| !v.is_finite() || (plane < 3 && *v <= 0.0)) {
             return Err("need four finite scores per curve and positive PSNR");
         }
-        if points.windows(2).any(|w| w[0].kbps >= w[1].kbps || w[0].bytes >= w[1].bytes) || q.windows(2).any(|w| w[0] >= w[1]) {
+        if points.windows(2).any(|w| w[0].target >= w[1].target || w[0].bytes >= w[1].bytes) || q.windows(2).any(|w| w[0] >= w[1]) {
             return Err("repeated or reversed target, actual bytes or quality");
         }
         Ok(q)
@@ -192,7 +192,7 @@ mod tests {
     use super::*;
 
     fn ladder(indices: &[u32], bytes: u64, micros: u64) -> Vec<Point> {
-        indices.iter().map(|&i| Point { kbps: 100 + i, bytes: bytes << i, quality: vec![30.0 + f64::from(i); 3], micros: Some(micros) }).collect()
+        indices.iter().map(|&i| Point { target: 100 + i, bytes: bytes << i, quality: vec![30.0 + f64::from(i); 3], micros: Some(micros) }).collect()
     }
 
     #[test]
@@ -231,7 +231,7 @@ mod tests {
             q.iter()
                 .zip(r)
                 .enumerate()
-                .map(|(i, (&score, &bytes))| Point { kbps: 100 + i as u32, bytes, quality: vec![30.0, 31.0, 32.0, 85.0, f64::from(score)], micros: None })
+                .map(|(i, (&score, &bytes))| Point { target: 100 + i as u32, bytes, quality: vec![30.0, 31.0, 32.0, 85.0, f64::from(score)], micros: None })
                 .collect()
         };
         let a = points(&[-12, 8, 21, 33, 49, 62], &[90, 170, 330, 540, 790, 1110]);

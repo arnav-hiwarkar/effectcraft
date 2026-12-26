@@ -37,12 +37,13 @@ fn digest(s: &str, length: usize) -> bool {
 impl<'a> Run<'a> {
     fn parse(args: &'a [String]) -> Result<Self, &'static str> {
         let (mode, baseline, helper, head, manifest) = match args {
+            [helper, head, manifest] if helper == "kvazaar-holds" => (Mode::Intra, "craft-hevc-holds", helper, head, manifest),
             [helper, head, manifest] if helper == "kvazaar-intra" => (Mode::Intra, "craft-hevc-intra", helper, head, manifest),
             [helper, head, manifest] => {
                 let baseline = match helper.as_str() {
                     "aom-av1" | "aom-av1-rt10" | "aom-av1-rt10-loop" | "aom-av1-good6" => "craft-av1",
                     "kvazaar" => "craft-hevc",
-                    _ => return Err("expected aom-av1, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, kvazaar or kvazaar-intra"),
+                    _ => return Err("expected aom-av1, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, kvazaar, kvazaar-intra or kvazaar-holds"),
                 };
                 (Mode::Promotion, baseline, helper, head, manifest)
             }
@@ -54,10 +55,13 @@ impl<'a> Run<'a> {
             }
             _ => {
                 return Err(
-                    "usage: software-bd (AV1_RECIPE|kvazaar|kvazaar-intra|--quality BASE CANDIDATE) HEAD MANIFEST_SHA256 < results.tsv",
+                    "usage: software-bd (AV1_RECIPE|kvazaar|kvazaar-intra|kvazaar-holds|--quality BASE CANDIDATE) HEAD MANIFEST_SHA256 < results.tsv",
                 );
             }
         };
+        if (baseline == "craft-hevc-holds") != (helper == "kvazaar-holds") || baseline == "kvazaar-holds" || helper == "craft-hevc-holds" {
+            return Err("expected craft-hevc-holds and kvazaar-holds for the fixed-QP comparison");
+        }
         if !digest(head, 40) || !digest(manifest, 64) {
             return Err("need a full commit and paired experiment manifest SHA-256");
         }
@@ -74,18 +78,18 @@ struct Scene {
 }
 
 impl Scene {
-    fn compare(&self, plane: usize, av1: bool) -> Result<curve::Delta, &'static str> {
-        if av1 && self.base.iter().map(|p| p.kbps).ne(self.candidate.iter().map(|p| p.kbps)) {
-            return Err("unpaired AV1 bitrate targets");
+    fn compare(&self, plane: usize, paired: bool) -> Result<curve::Delta, &'static str> {
+        if paired && self.base.iter().map(|p| p.target).ne(self.candidate.iter().map(|p| p.target)) {
+            return Err("unpaired sweep targets");
         }
         let delta = curve::compare(&self.base, &self.candidate, plane)?;
-        if av1 {
+        if paired {
             // Four clustered knots can cover a tiny tail of the delivery range.
             // compare already checked both curves have at least four points.
             for ladder in [&self.base, &self.candidate] {
                 let span = ladder[ladder.len() - 1].quality[plane] - ladder[0].quality[plane];
                 if delta.high - delta.low < span * 0.5 {
-                    return Err("less than half the AV1 quality range overlaps");
+                    return Err("less than half the quality range overlaps");
                 }
             }
         }
@@ -95,7 +99,7 @@ impl Scene {
 
 #[derive(Clone, Default)]
 struct Corpus {
-    av1: bool,
+    paired: bool,
     scenes: BTreeMap<String, Scene>,
     refused: BTreeMap<String, String>,
 }
@@ -106,7 +110,8 @@ fn positive(s: &str) -> Result<u64, &'static str> {
 
 impl Corpus {
     fn new(run: &Run<'_>) -> Self {
-        Self { av1: run.mode == Mode::Promotion && run.baseline == "craft-av1", scenes: BTreeMap::new(), refused: BTreeMap::new() }
+        let paired = (run.mode == Mode::Promotion && run.baseline == "craft-av1") || run.mode == Mode::Intra || run.helper == "kvazaar-holds";
+        Self { paired, ..Self::default() }
     }
 
     fn add(&mut self, run: &Run<'_>, row: &str) -> Result<(), &'static str> {
@@ -143,9 +148,10 @@ impl Corpus {
             return Err("wrong codec or encoder");
         };
         let [target, bytes, evidence @ ..] = rest else {
-            return Err("expected kbps and video bytes");
+            return Err("expected sweep target and video bytes");
         };
-        let kbps = target.parse::<u32>().ok().filter(|n| (50..=100_000).contains(n)).ok_or("invalid target")?;
+        let (range, unit) = if run.helper == "kvazaar-holds" { (1..=100, "quality") } else { (50..=100_000, "kbps") };
+        let target = target.parse::<u32>().ok().filter(|n| range.contains(n)).ok_or("invalid target")?;
         let bytes = positive(bytes)?;
         let (quality, micros) = match run.mode {
             Mode::Promotion | Mode::Intra => {
@@ -169,12 +175,12 @@ impl Corpus {
                     return Err("changed reference path, dimensions or frame count");
                 }
                 let scores = score(&source, distorted)?;
-                println!("{scene} {actual} {kbps} kbps {bytes} bytes Y U V VMAF SSIMULACRA2 {scores:?}");
+                println!("{scene} {actual} {target} {unit} {bytes} bytes Y U V VMAF SSIMULACRA2 {scores:?}");
                 pair.source = Some(source);
                 (scores, None)
             }
         };
-        ladder.push(Point { kbps, bytes, quality, micros });
+        ladder.push(Point { target, bytes, quality, micros });
         Ok(())
     }
 }
@@ -221,15 +227,10 @@ fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
             eprintln!("HOLD {scene} repeated case");
             complete = false;
         }
-        pair.base.sort_unstable_by_key(|p| p.kbps);
-        pair.candidate.sort_unstable_by_key(|p| p.kbps);
-        if mode == Mode::Intra && pair.base.iter().map(|p| p.kbps).ne(pair.candidate.iter().map(|p| p.kbps)) {
-            eprintln!("HOLD {scene} unpaired all-intra bitrate targets");
-            complete = false;
-            continue;
-        }
+        pair.base.sort_unstable_by_key(|p| p.target);
+        pair.candidate.sort_unstable_by_key(|p| p.target);
         for (i, plane) in metrics[..count].iter().enumerate() {
-            let delta = match pair.compare(i, corpus.av1) {
+            let delta = match pair.compare(i, corpus.paired) {
                 Ok(delta) => delta,
                 Err(why) => {
                     eprintln!("HOLD {scene} {plane} {why}");

@@ -293,3 +293,78 @@ fn twelve_scaled_av1_rates_read_one_movie_and_match_continuous_encodes_across_a_
     });
     assert!(fs::read(paths.first().unwrap()).unwrap() != fs::read(paths.last().unwrap()).unwrap());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn enlarged_ladder_reconstructs_once_per_geometry_and_advances_each_rate_across_a_keyframe() {
+    use std::fs;
+
+    use effectcraft_export::render_queue::{CodecProfile, ColorDepth, Resize, ResizeQuality, TimeSpan};
+    use effectcraft_export::{JobOptions, export_av1_superres_ladder};
+    use effectcraft_render::passes::block_on;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (project, comp) = project(FootageKind::Video, Shape::Layer);
+    let movie = Moving::default();
+    let mut high = module(OutputFormat::WebM, WebmVideoCodec::Av1);
+    high.codec.rate_control = RateControlMode::Bitrate;
+    high.codec.profile = CodecProfile::Main10;
+    high.crop.enabled = true;
+    high.crop.right = 1;
+    high.crop.bottom = 1;
+    high.resize = Resize { enabled: true, width: 95, height: 71, lock_aspect: false, quality: ResizeQuality::High };
+    let wide = Resize { width: 125, height: H - 1, ..high.resize };
+    let low = Resize { quality: ResizeQuality::Low, ..high.resize };
+    let small = Resize { width: 35, height: 27, ..high.resize };
+    let refused = Resize { width: 2 * (W - 1) + 1, ..wide };
+    let modules = [(50, wide), (75, low), (100, high.resize), (150, small), (600, wide), (800, refused), (900, wide)]
+        .map(|(bitrate_kbps, resize)| OutputModule { bitrate_kbps, resize, ..high.clone() });
+    let paths = modules.each_ref().map(|m| dir.path().join(format!("{}.webm", m.bitrate_kbps)));
+    let targets: Vec<_> = modules.iter().zip(&paths).map(|(m, p)| (m, p.to_str().unwrap())).collect();
+    let settings = RenderSettings {
+        color_depth: ColorDepth::Bpc16,
+        time_span: TimeSpan::Custom { start: Tick::ZERO, end: rate().tick_of(i64::from(KEYINT) + 3) },
+        ..Default::default()
+    };
+    let leader_path = dir.path().join("leader.webm");
+    let make = |output, path| Job {
+        project: &project,
+        footage: &movie,
+        expr: None,
+        accel: None,
+        comp,
+        settings: &settings,
+        output,
+        path,
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { strict_footage: true, ..Default::default() },
+    };
+    let references = paths.each_ref().map(|p| p.with_extension("solo.webm"));
+    let solo_leader = leader_path.with_extension("solo.webm");
+    let workers = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    workers.install(|| {
+        let leader = make(&high, leader_path.to_str().unwrap());
+        let cancelled = block_on(export_av1_superres_ladder(&leader, &targets, &mut |p| p.done < p.total));
+        assert!(matches!(cancelled, Err(ExportError::Cancelled)));
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+        movie.0.lock().unwrap().clear();
+        let (report, stages) = block_on(export_av1_superres_ladder(&leader, &targets, &mut |_| true)).unwrap();
+        assert_eq!(stages.len(), 5);
+        assert!(paths.iter().all(|p| !p.exists()));
+        assert_eq!(*movie.0.lock().unwrap(), (0..report.frames).collect::<Vec<_>>());
+        assert!(report.timing.encoder.contains(&format!(", {} pre-encode back-projections,", 2 * report.frames)));
+        let solo = make(&high, solo_leader.to_str().unwrap());
+        block_on(export_av1_superres_ladder(&solo, &[], &mut |_| true)).unwrap();
+        assert!(fs::read(&leader_path).unwrap() == fs::read(&solo_leader).unwrap());
+        for ((stage, &(module, path)), reference) in stages.into_iter().zip(&targets).zip(&references) {
+            let delivered = stage.publish_for(&make(module, path)).unwrap();
+            assert_eq!((delivered.width, delivered.height), (module.resize.width, module.resize.height));
+            let solo = make(module, reference.to_str().unwrap());
+            block_on(export_av1_superres_ladder(&solo, &[], &mut |_| true)).unwrap();
+            assert!(fs::read(path).unwrap() == fs::read(reference).unwrap(), "rate history changed at {path}");
+        }
+    });
+    assert!(fs::read(&paths[0]).unwrap() != fs::read(&paths[4]).unwrap());
+    assert!(!paths[5].exists() && !paths[6].exists());
+}
