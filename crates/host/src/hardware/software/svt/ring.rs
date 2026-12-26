@@ -37,11 +37,38 @@ impl Ring {
         if self.full() || self.sent >= self.frames || (y.len(), u.len(), v.len()) != (n, n / 4, n / 4) {
             return Err(bad("unexpected SVT input or plane size"));
         }
+        self.store([(0, y), (0, u), (0, v)])
+    }
+
+    fn released_generation(&self, source: u64) -> io::Result<()> {
+        if self.full() || self.sent >= self.frames || self.sent.checked_sub(SLOTS).map(u64::from) != Some(source) {
+            return Err(bad("unexpected SVT slot generation or missing credit"));
+        }
+        Ok(())
+    }
+
+    pub fn patch(&mut self, source: u64, changes: [(usize, &[u8]); 3]) -> io::Result<u32> {
+        self.released_generation(source)?;
+        self.store(changes)
+    }
+
+    // Validate every plane before touching any bytes. An I/O failure after
+    // a partial write is terminal via Job::send, never a replay opportunity.
+    fn store(&mut self, changes: [(usize, &[u8]); 3]) -> io::Result<u32> {
+        let n = self.pixels;
+        let sizes = [n, n / 4, n / 4];
+        for ((start, bytes), len) in changes.into_iter().zip(sizes) {
+            if start > len || bytes.len() > len - start {
+                return Err(bad("SVT patch extends outside its plane"));
+            }
+        }
         let index = self.sent;
         let mut offset = u64::from(index % SLOTS) * (n + n / 2) as u64;
-        for plane in [y, u, v] {
-            self.file.write_all_at(plane, offset)?;
-            offset += plane.len() as u64;
+        for ((start, bytes), len) in changes.into_iter().zip(sizes) {
+            if !bytes.is_empty() {
+                self.file.write_all_at(bytes, offset + start as u64)?;
+            }
+            offset += len as u64;
         }
         self.sent += 1;
         Ok(index)
@@ -50,9 +77,7 @@ impl Ring {
     // The previous occupant has been imported. No later write has been
     // made to this slot. Advertise a fresh ordinal on the same SVT1 wire.
     pub fn reuse(&mut self, source: u64) -> io::Result<u32> {
-        if self.full() || self.sent >= self.frames || self.sent.checked_sub(SLOTS).map(u64::from) != Some(source) {
-            return Err(bad("unexpected SVT slot generation or missing credit"));
-        }
+        self.released_generation(source)?;
         let index = self.sent;
         self.sent += 1;
         Ok(index)
@@ -86,6 +111,45 @@ impl Ring {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patches_wait_for_import_and_packet_credits_and_never_touch_the_other_slot() -> io::Result<()> {
+        let mut ring = Ring::new(64, 64, WINDOW + 1)?;
+        for value in [20, 80] {
+            ring.write(&[value; 4096], &[value; 1024], &[value; 1024])?;
+        }
+        let edits: [(usize, &[u8]); 3] = [(4095, &[1]), (0, &[]), (1023, &[2])];
+        assert!(ring.patch(0, edits).is_err());
+        ring.release(0)?;
+        assert!(ring.patch(1, edits).is_err());
+        assert!(ring.patch(0, [(1, &[3]), (0, &[]), (usize::MAX, &[2])]).is_err());
+        assert_eq!(ring.patch(0, edits)?, 2);
+        let mut bytes = vec![0; 6144 * 2];
+        ring.file.read_exact_at(&mut bytes, 0)?;
+        let mut expected = vec![20; 6144];
+        expected[4095] = 1;
+        expected[6143] = 2;
+        assert_eq!(&bytes[..6144], expected.as_slice());
+        assert!(bytes[6144..].iter().all(|&byte| byte == 80));
+        for i in 1..WINDOW {
+            ring.release(i)?;
+            if ring.sent < WINDOW {
+                ring.reuse(u64::from(i))?;
+            }
+        }
+        let source = u64::from(WINDOW - SLOTS);
+        assert!(ring.patch(source, edits).is_err());
+        ring.packet(0)?;
+        assert!(ring.patch(0, edits).is_err());
+        assert_eq!(ring.patch(source, edits)?, WINDOW);
+        assert!(!ring.drained(WINDOW + 1));
+        ring.release(WINDOW)?;
+        for i in 1..=WINDOW {
+            ring.packet(i)?;
+        }
+        assert!(ring.drained(WINDOW + 1));
+        Ok(())
+    }
 
     #[test]
     fn retained_input_advances_ordinals_without_overwriting_or_bypassing_credits() -> io::Result<()> {
