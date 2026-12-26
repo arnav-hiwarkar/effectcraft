@@ -478,6 +478,10 @@ impl Accelerator for Gpu {
         self.start_surface(r, comp, t, bg, format, Some(resize))
     }
 
+    fn comp_frame_master(&self, r: &Renderer, comp: ItemId, t: Tick, to: MoviePack, dst: effectcraft_render::MasterPlanes<'_>) -> Option<()> {
+        self.render_master(r, comp, t, to, dst)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn comp_frame_resized_surface_copy(
         &self,

@@ -30,6 +30,13 @@ mod fanout;
 mod finished;
 mod receipt;
 
+/// Whether the native queue requested pre-encode reconstruction for High
+/// AV1 WebM enlargements, including individual retries of declined stages.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn superres_ladder() -> bool {
+    std::env::var("EFFECTCRAFT_AV1_LADDER").is_ok_and(|v| v == "1") && std::env::var("EFFECTCRAFT_AV1_LADDER_SUPERRES").is_ok_and(|v| v == "1")
+}
+
 /// Stack size of the render-queue worker. A template render that evaluates expressions looking up
 /// compositions by name needs a little over the 2 MiB default in a debug build, which aborted the process (#4982).
 const RENDER_THREAD_STACK: usize = 8 << 20;
