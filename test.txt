@@ -1,0 +1,260 @@
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:11:1
+   |
+11 | repository = "https://github.com/storytold/effectcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 1 warning
+    Updating crates.io index
+warning: profile package spec `filmcraft-av1` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+warning: profile package spec `filmcraft-dnx` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-dng`
+warning: profile package spec `filmcraft-h264` in profile `dev` did not match any packages
+warning: profile package spec `filmcraft-hevc` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-geom`
+warning: profile package spec `filmcraft-vp9` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.229
+   Compiling serde v1.0.229
+   Compiling autocfg v1.5.1
+   Compiling thiserror v2.0.21
+   Compiling libm v0.2.16
+   Compiling syn v3.0.6
+   Compiling num-traits v0.2.19
+   Compiling libc v0.2.189
+   Compiling foldhash v0.2.0
+   Compiling once_cell v1.21.4
+   Compiling syn v2.0.119
+   Compiling equivalent v1.0.2
+   Compiling rustversion v1.0.23
+   Compiling crypto-common v0.1.7
+   Compiling memchr v2.8.3
+   Compiling digest v0.10.7
+   Compiling hashbrown v0.17.1
+   Compiling log v0.4.34
+   Compiling cfg_aliases v0.2.2
+   Compiling serde_json v1.0.154
+   Compiling simd-adler32 v0.3.10
+   Compiling indexmap v2.14.2
+   Compiling adler2 v2.0.1
+   Compiling miniz_oxide v0.9.1
+   Compiling md-5 v0.10.6
+   Compiling scopeguard v1.2.0
+   Compiling craft-cms v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling getrandom v0.4.3
+   Compiling crc32fast v1.5.2
+   Compiling zerocopy v0.8.59
+   Compiling libloading v0.8.9
+   Compiling rustc-hash v1.1.0
+   Compiling flate2 v1.1.10
+   Compiling naga v30.0.1
+   Compiling constant_time_eq v0.6.2
+   Compiling matrixmultiply v0.3.11
+   Compiling unicode-width v0.2.2
+   Compiling parking_lot_core v0.9.12
+   Compiling ash v0.38.0+1.3.281
+   Compiling pkg-config v0.3.34
+   Compiling serde_derive v1.0.229
+   Compiling thiserror-impl v2.0.21
+   Compiling bytemuck_derive v1.12.1
+   Compiling naga-types v30.0.1
+   Compiling bit-vec v0.9.1
+   Compiling bit-set v0.10.0
+   Compiling wayland-sys v0.31.11
+   Compiling codespan-reporting v0.13.1
+   Compiling encoding_rs v0.8.42
+   Compiling spirv v0.4.0+sdk-1.4.341.0
+   Compiling arrayvec v0.7.8
+   Compiling smallvec v1.16.2
+   Compiling craft-color v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-color-transform v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling zerocopy-derive v0.8.59
+   Compiling effectcraft-geom v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/geom)
+   Compiling effectcraft-color v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/color)
+   Compiling craft-time v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-keyframe v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/keyframe)
+   Compiling bytemuck v1.25.2
+   Compiling zeroize_derive v1.5.0
+   Compiling allocator-api2 v0.2.21
+   Compiling raw-window-handle v0.6.2
+   Compiling khronos-egl v6.0.0
+   Compiling rawpointer v0.2.1
+   Compiling static_assertions v1.1.0
+   Compiling wgpu-types v30.0.1
+   Compiling tempfile v3.27.0
+   Compiling hashbrown v0.16.1
+   Compiling font-types v0.12.5
+   Compiling polycool v0.4.0
+   Compiling craft-exr v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling zeroize v1.9.1
+   Compiling dlib v0.5.3
+   Compiling lock_api v0.4.14
+   Compiling wgpu-hal v30.0.1
+   Compiling num-integer v0.1.47
+   Compiling num-complex v0.4.6
+   Compiling multiversion_no_op v1.0.0
+   Compiling typed-path v0.13.0
+   Compiling presser v0.3.1
+   Compiling simdutf8 v0.1.5
+   Compiling core_detect v1.0.0
+   Compiling cpufeatures v0.2.17
+   Compiling sha2 v0.10.9
+   Compiling zip v9.9.0
+   Compiling gpu-allocator v0.28.0
+   Compiling half v2.7.1
+   Compiling ndarray v0.17.2
+   Compiling parking_lot v0.12.5
+   Compiling effectcraft-raster v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/raster)
+   Compiling kurbo v0.13.1
+   Compiling read-fonts v0.41.0
+   Compiling craft-ecproj-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-media v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling wgpu-naga-bridge v30.0.1
+   Compiling miniz_oxide v0.8.9
+   Compiling fdeflate v0.3.7
+   Compiling chrono v0.4.45
+   Compiling ordered-float v5.5.0
+   Compiling zune-core v0.5.3
+   Compiling renderdoc-sys v1.1.0
+   Compiling strict-num v0.1.1
+   Compiling arrayref v0.3.9
+   Compiling craft-codepage v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling pxfm v0.1.30
+   Compiling profiling v1.0.18
+   Compiling glow v0.17.0
+   Compiling moxcms v0.8.1
+   Compiling craft-mime v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling tiny-skia-path v0.12.0
+   Compiling zune-jpeg v0.5.15
+   Compiling png v0.18.1
+   Compiling effectcraft-project v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/project)
+   Compiling effectcraft-segment v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/segment)
+   Compiling craft-zip v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling wgpu-core v30.0.1
+   Compiling litrs v1.0.0
+   Compiling byteorder-lite v0.1.0
+   Compiling web-time v1.1.0
+   Compiling rustc-hash v2.1.3
+   Compiling zlib-rs v0.6.8
+   Compiling document-features v0.2.12
+   Compiling linesweeper v0.5.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-track v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/track)
+   Compiling image v0.25.10
+   Compiling craft-mesh v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling tiny-skia v0.12.0
+   Compiling wgpu-core-deps-windows-linux-android v30.0.1
+   Compiling harfrust v0.12.0
+   Compiling skrifa v0.44.0
+   Compiling wgpu v30.0.1
+   Compiling unicode-bidi v0.3.18
+   Compiling unicode-linebreak v0.1.5
+   Compiling effectcraft-text v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/text)
+   Compiling effectcraft-path v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/path)
+   Compiling effectcraft-model v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/model)
+   Compiling effectcraft-effects v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/effects)
+   Compiling craft-texture v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling lz4_flex v0.14.0
+   Compiling pollster v1.0.1
+   Compiling effectcraft-render v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/render)
+   Compiling effectcraft-gpu v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/gpu)
+    Finished `test` profile [unoptimized] target(s) in 4m 32s
+     Running unittests src/lib.rs (target/debug/build/effectcraft-gpu/cd6c57921f5a72bf/out/effectcraft_gpu-cd6c57921f5a72bf)
+
+running 5 tests
+effectcraft-gpu tests: adapter llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan), median Software2
+test yuv::accel_tests::comp_frame_yuv420_falls_back_when_pipeline_init_failed ... ok
+Y tie pixels: 206, chroma tie blocks: 203
+test yuv::tests::sizes_exceeding_buffer_limits_are_declined ... ok
+comp frame 96x60 Yuv420 { codes: Eight, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8640 codes differ (max 0)
+comp frame 96x60 Yuv420 { codes: Eight, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8640 codes differ (max 0)
+comp frame 96x60 Yuv420 { codes: Eight, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8640 codes differ (max 0)
+comp frame 96x60 Yuv420 { codes: Eight, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8640 codes differ (max 0)
+comp frame 96x60 Yuv420 { codes: EightMean, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8640 codes differ (max 0)
+comp frame 96x60 Yuv420 { codes: EightMean, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8640 codes differ (max 0)
+comp frame 96x60 Yuv420 { codes: EightMean, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8640 codes differ (max 0)
+comp frame 96x60 Yuv420 { codes: EightMean, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8640 codes differ (max 0)
+comp frame 96x60 Yuv420 { codes: Ten, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8640 codes differ (max 0)
+comp frame 96x60 Yuv420 { codes: Ten, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8640 codes differ (max 0)
+comp frame 96x60 Yuv420 { codes: Ten, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8640 codes differ (max 0)
+comp frame 96x60 Yuv420 { codes: Ten, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8640 codes differ (max 0)
+comp frame 97x61 Yuv420 { codes: Eight, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8955 codes differ (max 0)
+comp frame 97x61 Yuv420 { codes: Eight, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8955 codes differ (max 0)
+comp frame 97x61 Yuv420 { codes: Eight, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8955 codes differ (max 0)
+comp frame 97x61 Yuv420 { codes: Eight, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8955 codes differ (max 0)
+comp frame 97x61 Yuv420 { codes: EightMean, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8955 codes differ (max 0)
+comp frame 97x61 Yuv420 { codes: EightMean, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8955 codes differ (max 0)
+comp frame 97x61 Yuv420 { codes: EightMean, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8955 codes differ (max 0)
+comp frame 97x61 Yuv420 { codes: EightMean, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8955 codes differ (max 0)
+comp frame 97x61 Yuv420 { codes: Ten, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8955 codes differ (max 0)
+comp frame 97x61 Yuv420 { codes: Ten, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8955 codes differ (max 0)
+comp frame 97x61 Yuv420 { codes: Ten, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8955 codes differ (max 0)
+comp frame 97x61 Yuv420 { codes: Ten, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 8955 codes differ (max 0)
+test yuv::accel_tests::comp_frame_yuv420_is_the_cpu_conversion_of_comp_frame ... ok
+noise 264x150 Yuv420 { codes: Eight, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 59400 codes differ (max 0)
+noise 264x150 Yuv420 { codes: Eight, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 59400 codes differ (max 0)
+noise 264x150 Yuv420 { codes: EightMean, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 59400 codes differ (max 0)
+noise 264x150 Yuv420 { codes: EightMean, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 59400 codes differ (max 0)
+noise 264x150 Yuv420 { codes: Ten, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 59400 codes differ (max 0)
+noise 264x150 Yuv420 { codes: Ten, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 59400 codes differ (max 0)
+noise 8x2 Yuv420 { codes: Eight, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 24 codes differ (max 0)
+noise 8x2 Yuv420 { codes: Eight, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 24 codes differ (max 0)
+noise 8x2 Yuv420 { codes: EightMean, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 24 codes differ (max 0)
+noise 8x2 Yuv420 { codes: EightMean, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 24 codes differ (max 0)
+noise 8x2 Yuv420 { codes: Ten, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 24 codes differ (max 0)
+noise 8x2 Yuv420 { codes: Ten, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 24 codes differ (max 0)
+noise 1928x6 Yuv420 { codes: Eight, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 17352 codes differ (max 0)
+noise 1928x6 Yuv420 { codes: Eight, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 17352 codes differ (max 0)
+noise 1928x6 Yuv420 { codes: EightMean, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 17352 codes differ (max 0)
+noise 1928x6 Yuv420 { codes: EightMean, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 17352 codes differ (max 0)
+noise 1928x6 Yuv420 { codes: Ten, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 17352 codes differ (max 0)
+noise 1928x6 Yuv420 { codes: Ten, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 17352 codes differ (max 0)
+noise 1x1 Yuv420 { codes: Eight, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 3 codes differ (max 0)
+noise 1x1 Yuv420 { codes: Eight, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 3 codes differ (max 0)
+noise 1x1 Yuv420 { codes: EightMean, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 3 codes differ (max 0)
+noise 1x1 Yuv420 { codes: EightMean, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 3 codes differ (max 0)
+noise 1x1 Yuv420 { codes: Ten, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 3 codes differ (max 0)
+noise 1x1 Yuv420 { codes: Ten, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 3 codes differ (max 0)
+noise 2x3 Yuv420 { codes: Eight, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 10 codes differ (max 0)
+noise 2x3 Yuv420 { codes: Eight, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 10 codes differ (max 0)
+noise 2x3 Yuv420 { codes: EightMean, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 10 codes differ (max 0)
+noise 2x3 Yuv420 { codes: EightMean, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 10 codes differ (max 0)
+noise 2x3 Yuv420 { codes: Ten, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 10 codes differ (max 0)
+noise 2x3 Yuv420 { codes: Ten, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 10 codes differ (max 0)
+noise 130x34 Yuv420 { codes: Eight, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 6630 codes differ (max 0)
+noise 130x34 Yuv420 { codes: Eight, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 6630 codes differ (max 0)
+noise 130x34 Yuv420 { codes: EightMean, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 6630 codes differ (max 0)
+noise 130x34 Yuv420 { codes: EightMean, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 6630 codes differ (max 0)
+noise 130x34 Yuv420 { codes: Ten, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 6630 codes differ (max 0)
+noise 130x34 Yuv420 { codes: Ten, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 6630 codes differ (max 0)
+noise 257x131 Yuv420 { codes: Eight, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 50695 codes differ (max 0)
+noise 257x131 Yuv420 { codes: Eight, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 50695 codes differ (max 0)
+noise 257x131 Yuv420 { codes: EightMean, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 50695 codes differ (max 0)
+noise 257x131 Yuv420 { codes: EightMean, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 50695 codes differ (max 0)
+noise 257x131 Yuv420 { codes: Ten, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 50695 codes differ (max 0)
+noise 257x131 Yuv420 { codes: Ten, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 50695 codes differ (max 0)
+test yuv::tests::yuv420_matches_cpu ... ok
+Y ties Yuv420 { codes: Eight, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 3072 codes differ (max 0)
+Y ties Yuv420 { codes: Eight, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 3072 codes differ (max 0)
+Y ties Yuv420 { codes: EightMean, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 3072 codes differ (max 0)
+Y ties Yuv420 { codes: EightMean, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 3072 codes differ (max 0)
+Y ties Yuv420 { codes: Ten, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 3072 codes differ (max 0)
+Y ties Yuv420 { codes: Ten, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 3072 codes differ (max 0)
+chroma ties Yuv420 { codes: Eight, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 3072 codes differ (max 0)
+chroma ties Yuv420 { codes: Eight, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 3072 codes differ (max 0)
+chroma ties Yuv420 { codes: EightMean, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 3072 codes differ (max 0)
+chroma ties Yuv420 { codes: EightMean, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 3072 codes differ (max 0)
+chroma ties Yuv420 { codes: Ten, dither: false } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 3072 codes differ (max 0)
+chroma ties Yuv420 { codes: Ten, dither: true } on llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan): 0 of 3072 codes differ (max 0)
+test yuv::tie_tests::rounding_ties_match_cpu ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 412 filtered out; finished in 7.07s
+
