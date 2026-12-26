@@ -68,3 +68,31 @@ impl Drop for Worker {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_audio::aac::EncoderConfig;
+
+    #[test]
+    fn aac_handoff_keeps_history_across_partial_packets_and_stop() {
+        let make = || Box::new(Encoder::new(EncoderConfig::cbr(48_000, 1, 96_000)).unwrap());
+        let worker = Worker::start(1).expect("one AAC worker");
+        let (mut serial, mut parallel) = (make(), make());
+        let mut i = 0;
+        for count in [7, 1017, 1601, 1602, 2049, 1] {
+            let pcm: Vec<_> = (i..i + count).map(|k| ((k % 173) as f32 - 86.0) / 128.0).collect();
+            i += count;
+            worker.submit(parallel, pcm.clone()).unwrap();
+            let expected = encode_aac(&mut serial, &pcm, 1);
+            let (encoder, packets, _) = worker.receive().unwrap();
+            assert_eq!(packets, expected);
+            parallel = encoder;
+        }
+        assert_eq!(parallel.flush(), serial.flush());
+        // Cancellation can leave the only result unread. Joining must not
+        // require the mux owner to visit another video boundary.
+        worker.submit(make(), vec![0.0; 2048]).unwrap();
+        drop(worker);
+    }
+}
