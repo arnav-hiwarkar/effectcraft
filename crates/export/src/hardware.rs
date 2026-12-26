@@ -16,6 +16,7 @@ mod planar;
 pub(crate) use obu::next as next_obu;
 
 pub use hevc_order::HevcOrder;
+pub use planar::SharedI420;
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -119,6 +120,35 @@ impl HardwareRequest {
         obu::configuration(key_sample, self, false).map(|c| c.to_bytes())
     }
 
+    /// Check all trial pictures against the requested aperture before opening
+    /// the live pipe. Only explicitly scaled recipes supply a denominator.
+    /// Returns the MP4 configuration and the horizontal coding grid width.
+    pub fn av1_trial<'a>(
+        &self,
+        mut samples: impl Iterator<Item = &'a [u8]>,
+        grain: bool,
+        fixed_denom: Option<u8>,
+    ) -> std::result::Result<(Vec<u8>, u32), String> {
+        let first = samples.next().ok_or("missing AV1 trial")?;
+        if !obu::picture(first)? {
+            return Err("expected an AV1 trial starting with a key".into());
+        }
+        let denom = match fixed_denom {
+            None => 8,
+            Some(d @ 9..=16) => d,
+            Some(_) => return Err("expected a fixed AV1 denominator in 9..16".into()),
+        };
+        let c = obu::configured(first, self, grain, denom)?;
+        let geometry = obu::geometry::Geometry::new(&c.config_obus, (self.width, self.height), denom)?;
+        geometry.sample(first)?;
+        for sample in samples {
+            obu::picture(sample)?;
+            obu::validate(&c.config_obus, sample)?;
+            geometry.sample(sample)?;
+        }
+        Ok((c.to_bytes(), obu::geometry::coded_width(self.width, denom)?))
+    }
+
     /// For an explicitly selected software denoise and synthesis trial only.
     /// Require the sequence flag. Individual frames may still omit grain.
     pub fn av1_grain_configuration(&self, key_sample: &[u8]) -> std::result::Result<Vec<u8>, String> {
@@ -182,7 +212,7 @@ impl HardwareRequest {
         if grain && (self.codec != HardwareCodec::Av1 || reorder != 0) {
             return Err("film grain requires a low-delay AV1 stream".into());
         }
-        sample_entry(config, self, grain)
+        sample_entry(config, self, grain, 8)
     }
 }
 
@@ -204,8 +234,14 @@ pub enum HardwareRefusal {
 }
 
 pub trait HardwareVideo: Send + Sync {
-    /// Permit strict file exports to retain and reuse whole built-in bitrate
-    /// streams after open declines. An accepted session stays isolated.
+    /// Only planar AV1 adapters with independent ceil-sized chroma strides.
+    fn accepts_odd_av1(&self) -> bool {
+        false
+    }
+
+    /// Permit strict file exports to reuse built-in video after open declines.
+    /// Bitrate streams stay whole. Constant-quality HEVC and AV1 may reuse
+    /// independent groups. An accepted session stays isolated.
     fn fallback_history(&self) -> bool {
         false
     }
@@ -257,6 +293,10 @@ pub trait HardwareJob: Send {
     fn av1_film_grain(&self) -> bool {
         false
     }
+    /// Explicit fixed horizontal AV1 coding scale, never inferred from output.
+    fn av1_superres_denom(&self) -> Option<u8> {
+        None
+    }
     /// A provider-specific scale label and a confirmed control value in thousandths.
     /// This is a requested control, not a measure of reconstructed quality.
     fn quality_point(&self) -> Option<(&'static str, u16)> {
@@ -288,6 +328,11 @@ pub trait HardwareJob: Send {
     fn reused_idrs(&self) -> Option<u32> {
         None
     }
+    /// Complete groups replayed from the first closed group by an
+    /// installed software recipe. Excludes the seed and any rebuilt tail.
+    fn replayed_groups(&self) -> Option<u32> {
+        None
+    }
     /// Tight NV12 or P010LE at the negotiated depth. A job accepting
     /// surfaces must continue to accept ordinary planar pictures.
     fn accepts_surface(&self) -> bool {
@@ -305,6 +350,14 @@ pub trait HardwareJob: Send {
     /// submissions were fulfilled without sending a picture to the encoder.
     fn replayed_surfaces(&self) -> Option<u64> {
         None
+    }
+    /// Accept an immutable owner in place of copying a packed picture.
+    /// An accepting job explicitly declines optional search advice.
+    fn accepts_shared_i420(&self) -> bool {
+        false
+    }
+    fn submit_shared_i420(&mut self, _picture: SharedI420) -> Result<()> {
+        Err(ExportError::Unsupported("no shared I420 transport".into()))
     }
     /// Whether this provider retains the two most recent planar inputs.
     fn retains_planar_pair(&self) -> bool {
@@ -405,7 +458,9 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
     if codes != (Codes { primaries: 1, transfer: 1, matrix: 1 }) {
         return Err("hardware encoding is for Rec. 709 colour only".into());
     }
-    if w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) || w > u32::from(u16::MAX) || h > u32::from(u16::MAX) {
+    let odd = !w.is_multiple_of(2) || !h.is_multiple_of(2);
+    let supported = codec == HardwareCodec::Av1 && cx.job.options.hardware.is_some_and(|hook| hook.accepts_odd_av1());
+    if w == 0 || h == 0 || (odd && !supported) || w > u32::from(u16::MAX) || h > u32::from(u16::MAX) {
         return Err(format!("hardware encoding cannot take a {w}×{h} picture"));
     }
     let (Ok(num), Ok(den)) = (u32::try_from(rate.num), u32::try_from(rate.den)) else {
@@ -428,12 +483,14 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
 #[derive(Default)]
 pub(crate) struct InputTraffic {
     planar: AtomicU64,
+    shared_i420: AtomicU64,
     surface: AtomicU64,
     mapped: AtomicU64,
     repeated: AtomicU64,
     patch_saved: AtomicU64,
     expected: u64,
     pixels: u64,
+    samples: u64,
     depth: u8,
     direct: bool,
     output: OnceLock<String>,
@@ -443,7 +500,9 @@ pub(crate) struct InputTraffic {
 
 impl InputTraffic {
     fn new(r: &HardwareRequest, direct: bool, render: BitDepth) -> Self {
-        Self { expected: r.frames, pixels: u64::from(r.width) * u64::from(r.height), depth: r.bit_depth, direct, render, ..Self::default() }
+        let pixels = u64::from(r.width) * u64::from(r.height);
+        let samples = pixels + 2 * u64::from(r.width.div_ceil(2)) * u64::from(r.height.div_ceil(2));
+        Self { expected: r.frames, pixels, samples, depth: r.bit_depth, direct, render, ..Self::default() }
     }
 
     fn summary(&self) -> String {
@@ -453,18 +512,18 @@ impl InputTraffic {
         let repeated = self.repeated.load(Ordering::Relaxed);
         let saved = self.patch_saved.load(Ordering::Relaxed);
         let accepted = u128::from(planar) + u128::from(surface);
-        let (layout, bpp, bytes) =
-            if self.depth == 10 { ("P010LE", "3", u128::from(self.pixels) * 3) } else { ("NV12", "1.5", u128::from(self.pixels) * 3 / 2) };
+        let (layout, bpp, bytes) = if self.depth == 10 { ("P010LE", "3", u128::from(self.samples) * 2) } else { ("NV12", "1.5", u128::from(self.samples)) };
+        let density = if self.samples * 2 == self.pixels * 3 { format!("{bpp} B/px") } else { "ceil-sized chroma".into() };
         let offered = if self.direct { "planar or semiplanar" } else { "planar" };
         let source = if self.depth == 10 && self.render == BitDepth::Bpc8 { "8 bpc render, byte-derived 10-bit codes" } else { self.render.label() };
         let transferred = (accepted * bytes).saturating_sub(u128::from(saved));
         let density = if saved == 0 {
-            bpp.to_owned()
+            density
         } else {
-            format!("{:.3}", transferred as f64 / (accepted * u128::from(self.pixels)) as f64)
+            format!("{:.3} B/px", transferred as f64 / (accepted * u128::from(self.pixels)) as f64)
         };
         let mut summary = format!(
-            "planned {} frames at {} bits ({offered}, source {source}), submitted {planar} planar and {surface} {layout}, {transferred} input bytes ({density} B/px)",
+            "planned {} frames at {} bits ({offered}, source {source}), submitted {planar} planar and {surface} {layout}, {transferred} input bytes ({density})",
             self.expected,
             self.depth
         );
@@ -478,6 +537,10 @@ impl InputTraffic {
                 ", {repeated} additional retained submissions ({} input bytes avoided, {avg:.3} B/px across all submissions)",
                 u128::from(repeated) * bytes
             ));
+        }
+        let shared = self.shared_i420.load(Ordering::Relaxed);
+        if shared != 0 {
+            summary.push_str(&format!(", {shared} shared I420 inputs ({} staging bytes avoided, pipe transfer remains)", u128::from(shared) * bytes));
         }
         if mapped != 0 {
             summary.push_str(&format!(", {mapped} from GPU mappings ({} bytes borrowed, helper transfer remains)", u128::from(mapped) * bytes));
@@ -512,7 +575,8 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
         // separately bounds packet and drain space. Driver memory is external.
         #[cfg(not(target_arch = "wasm32"))]
         let grant = if crate::resources::enabled() {
-            let bytes = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(if request.bit_depth == 10 { 6 } else { 3 }));
+            let samples = u64::from(w) * u64::from(h) + 2 * u64::from(w.div_ceil(2)) * u64::from(h.div_ceil(2));
+            let bytes = usize::try_from(samples * if request.bit_depth == 10 { 4 } else { 2 }).ok();
             let reserved = bytes.and_then(|n| crate::resources::try_acquire(1, n, 1));
             Some(reserved.ok_or_else(|| HardwareRefusal::Declined("hardware session or exchange budget unavailable".into()))?)
         } else {
@@ -602,7 +666,15 @@ impl<'a> Hardware<'a> {
             job.reject(why);
             return Err(why.into());
         }
-        let (mut entry, headers) = match r.configuration(job.codec_config(), reorder, grain) {
+        let config = match job.av1_superres_denom() {
+            Some(d @ 9..=16) if !job.uses_hardware_api() && !job.accepts_surface() && r.codec == HardwareCodec::Av1 && reorder == 0 && !grain => {
+                sample_entry(job.codec_config(), r, false, d)
+            }
+            Some(_) => Err("fixed AV1 super-resolution requires a low-delay planar software recipe".into()),
+            None if !r.width.is_multiple_of(2) || !r.height.is_multiple_of(2) => Err("odd input requires the planar super-resolution recipe".into()),
+            None => r.configuration(job.codec_config(), reorder, grain),
+        };
+        let (mut entry, headers) = match config {
             Ok(entry) => entry,
             Err(e) => {
                 let why = format!("the hardware encoder's codec configuration is not usable: {e}");
@@ -691,6 +763,19 @@ impl Hardware<'_> {
                         }
                         observed.push_str(&format!(", helper reported {reused} repeated IDRs served without encoding"));
                     }
+                    if let Some(groups) = self.job.replayed_groups() {
+                        let period = self.samples.keyint as u64;
+                        if self.job.uses_hardware_api()
+                            || self.samples.reorder != 0
+                            || !(2..=300).contains(&period)
+                            || self.samples.submitted / period < 2
+                            || u64::from(groups) >= self.samples.submitted / period
+                        {
+                            return Err("invalid software group replay count".into());
+                        }
+                        let frames = u64::from(groups) * period;
+                        observed.push_str(&format!(", helper reported {groups} replayed groups ({frames} frames)"));
+                    }
                     let _ = self.traffic.output.set(observed);
                 }
             }
@@ -754,6 +839,23 @@ impl VideoEncoder for Hardware<'_> {
         self.encode_with_priors(pixels, index, None)
     }
     fn encode_shared(&mut self, pixels: &Arc<Pixels>, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
+        if self.bit_depth == 8
+            && index == self.samples.submitted
+            && self.previous.is_none()
+            && self.planar.is_none()
+            && self.job.accepts_shared_i420()
+            && let Some(input) = SharedI420::new(pixels, self.width, self.height)
+        {
+            if hints.is_some() {
+                log::debug!(target: "effectcraft_export", "hardware prior index={index} declined=shared-software-input");
+            }
+            self.job.submit_shared_i420(input)?;
+            self.traffic.planar.fetch_add(1, Ordering::Relaxed);
+            self.traffic.shared_i420.fetch_add(1, Ordering::Relaxed);
+            self.samples.submitted += 1;
+            let packets = self.job.take_packets()?;
+            return self.checked(packets, false);
+        }
         if let Some(pair) = &self.planar
             && index == self.samples.submitted
             && let Some(input) = planar::Identity::new(pixels)
@@ -872,19 +974,20 @@ impl VideoEncoder for Hardware<'_> {
 }
 
 /// The sample entry of a configuration that shows the picture asked for.
-fn sample_entry(config: &[u8], r: &HardwareRequest, grain: bool) -> std::result::Result<(SampleEntry, Headers), String> {
+fn sample_entry(config: &[u8], r: &HardwareRequest, grain: bool, denom: u8) -> std::result::Result<(SampleEntry, Headers), String> {
     if !matches!((r.codec, r.bit_depth), (_, 8) | (HardwareCodec::Hevc | HardwareCodec::Av1, 10)) {
         return Err("unsupported hardware profile depth".into());
     }
     if r.codec == HardwareCodec::Av1 {
         let c = Av1Config::parse(config).map_err(|e| e.to_string())?;
-        let own = obu::configuration(&c.config_obus, r, grain)?;
+        let own = obu::configured(&c.config_obus, r, grain, denom)?;
         if c != own {
             return Err("av1C and its sequence header disagree".into());
         }
         let sequence = c.config_obus.clone();
+        let geometry = obu::geometry::Geometry::new(&sequence, (r.width, r.height), denom)?;
         let entry = SampleEntry::video(FourCc(*b"av01"), CodecConfig::Av1(c), r.width as u16, r.height as u16);
-        return Ok((entry, Headers::Av1 { sequence }));
+        return Ok((entry, Headers::Av1 { sequence, geometry }));
     }
     if config.first() != Some(&1) {
         return Err("unknown codec configuration version".into());

@@ -147,7 +147,13 @@ impl VideoAdapter {
             "aom-av1-rt10",
             "aom-av1-rt10-loop",
             "aom-av1-good6",
+            "aom-av1-rt8-screen",
+            "aom-av1-rt10-screen",
+            "aom-av1-rt10-auto",
+            "aom-av1-good6-screen",
             "kvazaar",
+            "kvazaar-screen",
+            "kvazaar-screen-loop",
             "kvazaar-intra",
             "kvazaar-holds",
             "kvazaar-b8",
@@ -161,7 +167,12 @@ impl VideoAdapter {
         ]
         .iter()
         .any(|n| n.eq_ignore_ascii_case(name));
-        known.then(|| Err("installed software encoders run on Linux only".into()))
+        (known || name.to_ascii_lowercase().starts_with("aom-av1-sr")).then(|| Err("installed software encoders run on Linux only".into()))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn accepts_odd_av1(&self) -> bool {
+        self.software.as_ref().and_then(software::Software::fixed_denom).is_some()
     }
 
     /// What the log calls it. `None` for the protocol example's helper, which has no name.
@@ -296,7 +307,7 @@ impl std::str::FromStr for VideoAdapter {
             VideoProvider::VideoToolbox
         } else {
             VideoProvider::advertised(api).ok_or(
-                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, aom-av1, aom-av1-luma-grain, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, kvazaar, kvazaar-intra, kvazaar-holds, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
+                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, aom-av1, aom-av1-luma-grain, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, aom-av1-sr9..16, aom-av1-rt8-screen, aom-av1-rt10-screen, aom-av1-rt10-auto, aom-av1-good6-screen, kvazaar, kvazaar-screen, kvazaar-screen-loop, kvazaar-intra, kvazaar-holds, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
             )?
         };
         if provider == VideoProvider::MediaFoundation {
@@ -316,7 +327,8 @@ pub struct VideoHelperEncoder {
     pub options: Options,
     /// Opt in to the VT helper experiment. The original bitrate remains the software fallback.
     pub vt_quality_permille: Option<u16>,
-    /// Allow complete cached software video after a pre-render open refusal.
+    /// Allow cached software video after a pre-render open refusal, including
+    /// independent HEVC and AV1 groups in constant-quality mode.
     pub fallback_history: bool,
     /// Shared across every startup attempt for this movie.
     pub start_timeout: Duration,
@@ -365,6 +377,11 @@ fn failure(e: VideoError) -> ExportError {
 }
 
 impl HardwareVideo for VideoHelperEncoder {
+    #[cfg(target_os = "linux")]
+    fn accepts_odd_av1(&self) -> bool {
+        self.adapters.iter().any(VideoAdapter::accepts_odd_av1)
+    }
+
     fn fallback_history(&self) -> bool {
         self.fallback_history
     }
@@ -379,8 +396,16 @@ impl HardwareVideo for VideoHelperEncoder {
         stop: Option<&'a AtomicBool>,
         one_picture: &dyn Fn(Duration) -> bool,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
-        self.open_scene(r, stop, nvenc::Scene::Unknown, one_picture)
+        self.open_scene(r, stop, nvenc::Scene::Unknown, false, one_picture)
     }
+}
+
+#[derive(Clone, Copy)]
+struct SceneHints<'a> {
+    one_picture: &'a dyn Fn(Duration) -> bool,
+    nvenc: nvenc::Scene,
+    #[cfg(target_os = "linux")]
+    graphics: bool,
 }
 
 impl VideoHelperEncoder {
@@ -389,6 +414,7 @@ impl VideoHelperEncoder {
         r: &HardwareRequest,
         stop: Option<&'a AtomicBool>,
         scene: nvenc::Scene,
+        _graphics: bool,
         one_picture: &dyn Fn(Duration) -> bool,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         running(stop)?;
@@ -399,10 +425,21 @@ impl VideoHelperEncoder {
             return Err(HardwareRefusal::Declined("invalid video helper startup timeout".into()));
         };
         let mut declined = Vec::new();
-        let eligible = self.adapters.iter().filter(|a| self.vt_quality_permille.is_none() || a.takes_vt_quality());
+        let eligible = self.adapters.iter().filter(|a| {
+            #[cfg(target_os = "linux")]
+            if !r.width.is_multiple_of(2) || !r.height.is_multiple_of(2) {
+                return self.vt_quality_permille.is_none() && r.codec == HardwareCodec::Av1 && a.accepts_odd_av1();
+            }
+            self.vt_quality_permille.is_none() || a.takes_vt_quality()
+        });
         let mut left = eligible.clone().count() as u32;
         if left == 0 {
-            return Err(HardwareRefusal::Declined("VT quality requires a VideoToolbox helper".into()));
+            let why = if self.vt_quality_permille.is_some() {
+                "VT quality requires a VideoToolbox helper"
+            } else {
+                "no video helper accepts this picture geometry"
+            };
+            return Err(HardwareRefusal::Declined(why.into()));
         }
         for adapter in eligible {
             running(stop)?;
@@ -416,6 +453,12 @@ impl VideoHelperEncoder {
                 break;
             }
             let by = now + budget;
+            let hints = SceneHints {
+                nvenc: scene,
+                one_picture,
+                #[cfg(target_os = "linux")]
+                graphics: _graphics,
+            };
             if adapter.movie_hold {
                 let vaapi = adapter.provider == Some(VideoProvider::Vaapi);
                 let api = if vaapi { "VAAPI" } else { "MF" };
@@ -428,7 +471,7 @@ impl VideoHelperEncoder {
                     declined.push(format!("{api} hold requires 2 to 600 supported H.264 or HEVC bitrate frames"));
                     continue;
                 }
-                if !one_picture(by.saturating_duration_since(Instant::now())) {
+                if !(hints.one_picture)(by.saturating_duration_since(Instant::now())) {
                     declined.push(format!("{api} hold could not establish one static CPU picture"));
                     continue;
                 }
@@ -439,11 +482,7 @@ impl VideoHelperEncoder {
                 }
             }
             let earlier = if declined.is_empty() { String::new() } else { format!(", earlier attempts declined ({})", declined.join(", ")) };
-            #[cfg(target_os = "linux")]
-            let installed = adapter.software.as_ref().map(|software| software.open(r, by, stop, &earlier, one_picture));
-            #[cfg(not(target_os = "linux"))]
-            let installed = None;
-            let result = installed.unwrap_or_else(|| self.try_any(adapter, r, by, stop, &earlier, scene));
+            let result = self.try_any(adapter, r, by, stop, &earlier, hints);
             running(stop)?;
             match result {
                 Ok(job) => return Ok(job),
@@ -466,9 +505,13 @@ impl VideoHelperEncoder {
         by: Instant,
         stop: Option<&'a AtomicBool>,
         earlier: &str,
-        scene: nvenc::Scene,
+        hints: SceneHints<'_>,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
-        let selection = if adapter.nvenc_auto { Some(scene.select(r)?) } else { None };
+        #[cfg(target_os = "linux")]
+        if let Some(software) = &adapter.software {
+            return software.open(r, by, stop, earlier, hints.graphics, hints.one_picture);
+        }
+        let selection = if adapter.nvenc_auto { Some(hints.nvenc.select(r)?) } else { None };
         let mut job = self.try_adapter(adapter, r, by, stop, selection)?;
         if let Some(trial) = adapter.intel {
             let receipt = job.opened.bridge.as_ref().and_then(|b| b.requested_intel.as_deref());
@@ -974,11 +1017,15 @@ impl Exporter for HardwareExporter {
         effectcraft_engine::render::passes::block_on(self.export_async(job, progress))
     }
     fn export_async<'a>(&'a self, job: &'a ExportJob<'a>, progress: &'a mut dyn FnMut(u64, u64) -> bool) -> LocalFuture<'a, Result<ExportResult, String>> {
-        if !self.hardware.adapters.iter().any(|adapter| adapter.nvenc_auto) {
+        #[cfg(target_os = "linux")]
+        let auto_screen = self.hardware.adapters.iter().any(|a| a.software.as_ref().is_some_and(|s| s.auto_screen));
+        #[cfg(not(target_os = "linux"))]
+        let auto_screen = false;
+        if !auto_screen && !self.hardware.adapters.iter().any(|adapter| adapter.nvenc_auto) {
             return self.files.export_with(job, None, Some(&self.hardware), progress);
         }
         Box::pin(async move {
-            let movie = nvenc::Movie::new(&self.hardware, job);
+            let movie = nvenc::Movie::new(&self.hardware, job, auto_screen);
             self.files.export_with(job, None, Some(&movie), progress).await
         })
     }
