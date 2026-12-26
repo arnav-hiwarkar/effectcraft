@@ -74,26 +74,36 @@ def svt_args(exe, p, kbps):
 def verify_trace(lines, d, frames):
     # Only non-show-existing frames carry superres_params. Verify all coded
     # pictures, including hidden references. No reliance on the encoder argv.
-    fields = re.compile(r"\b(enable_superres|use_superres|coded_denom|show_existing_frame)\s+.*?=\s*(\d+)\s*$")
-    enabled = used = denoms = coded = shown_again = 0
+    fields = re.compile(r"\b(enable_superres|use_superres|coded_denom|show_existing_frame|show_frame)\s+.*?=\s*(\d+)\s*$")
+    enabled = coded = displayed = 0
+    pending = set()
     for line in lines:
         match = fields.search(line)
         if not match:
             continue
         name, value = match[1], int(match[2])
-        if name == "show_existing_frame":
+        if name == "enable_superres":
+            require(not pending and value == int(d != 8), "unexpected sequence configuration")
+            enabled += 1
+        elif name == "show_existing_frame":
+            require(enabled and not pending and value in (0, 1), "incomplete AV1 picture evidence")
             coded += value == 0
-            shown_again += value == 1
-        elif name == "coded_denom":
-            require(d != 8 and value + 9 == d, "wrong coded denominator")
-            denoms += 1
+            displayed += value
+            if not value:
+                pending.add("show_frame")
+                if d != 8:
+                    pending.update(("use_superres", "coded_denom"))
         else:
-            require(value == int(d != 8), f"unexpected {name} flag")
-            enabled += name == "enable_superres"
-            used += name == "use_superres"
-    require(enabled and coded and coded + shown_again >= frames, "missing AV1 header evidence")
-    if d != 8:
-        require(coded == used == denoms, "not every coded picture uses fixed super-resolution")
+            require(name in pending, f"unexpected or repeated {name}")
+            pending.remove(name)
+            if name == "show_frame":
+                require(value in (0, 1), "invalid show_frame")
+                displayed += value
+            elif name == "coded_denom":
+                require(value + 9 == d, "wrong coded denominator")
+            else:
+                require(value == 1, "fixed super-resolution was disabled")
+    require(coded and not pending and displayed == frames, "missing AV1 header evidence")
     return coded
 
 
@@ -108,17 +118,18 @@ def verify_movie(args, p, cwd):
     info = json.loads(subprocess.check_output([
         args.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
         "stream=codec_name,width,height,pix_fmt,time_base,color_range,color_space,color_transfer,color_primaries:"
-        "frame=pts,width,height,key_frame:packet=size", "-of", "json", movie], cwd=cwd, timeout=args.timeout))
+        "frame=pts,width,height,key_frame", "-of", "json", movie], cwd=cwd, timeout=args.timeout))
     stream, = info["streams"]
     size = p["width"], p["height"]
     require(stream["codec_name"] == "av1" and stream["pix_fmt"] == "yuv420p"
             and (stream["width"], stream["height"]) == size, "wrong AV1 output geometry or format")
     require(stream["color_range"] == "tv" and all(stream[k] == "bt709" for k in
             ("color_space", "color_transfer", "color_primaries")), "wrong colour or range")
-    # ffprobe interleaves these sections when both are requested.
-    entries = info["packets_and_frames"]
-    frames = [e for e in entries if e["type"] == "frame"]
-    payload = sum(int(e["size"]) for e in entries if e["type"] == "packet")
+    frames = info["frames"]
+    packets = json.loads(subprocess.check_output([
+        args.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+        "packet=size", "-of", "json", movie], cwd=cwd, timeout=args.timeout))
+    payload = sum(int(e["size"]) for e in packets["packets"])
     require(payload > 0 and len(frames) == p["frames"] and frames[0]["key_frame"], "incomplete decode")
     clock = Fraction(stream["time_base"])
     for i, f in enumerate(frames):
@@ -163,6 +174,17 @@ def trial(args, sdk, d, cwd):
     return dict(plan, render_encode_mux_ns=mux_ns, video_bytes=payload, coded_frames=coded, vmaf=score)
 
 
+def compare(baseline, row):
+    row["speed"] = baseline["render_encode_mux_ns"] / row["render_encode_mux_ns"]
+    row["payload_ratio"] = row["video_bytes"] / baseline["video_bytes"]
+    matched = abs(row["video_bytes"] - baseline["video_bytes"]) * 20 <= baseline["video_bytes"]
+    row["status"] = "hold"
+    if baseline["vmaf"] is not None and row["vmaf"] is not None:
+        row["vmaf_loss"] = baseline["vmaf"] - row["vmaf"]
+        if matched and row["vmaf_loss"] <= 2 and row["speed"] > 1:
+            row["status"] = "review"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("renderer", "encoder", "ffmpeg", "ffprobe", "project", "output"):
@@ -198,12 +220,7 @@ def main():
                     baseline = row
                     row["status"] = "control"
                 else:
-                    row["speed"] = baseline["render_encode_mux_ns"] / row["render_encode_mux_ns"]
-                    row["payload_ratio"] = row["video_bytes"] / baseline["video_bytes"]
-                    matched = abs(row["payload_ratio"] - 1) <= .05
-                    if model:
-                        row["vmaf_loss"] = baseline["vmaf"] - row["vmaf"]
-                    row["status"] = "review" if matched and model and row["vmaf_loss"] <= 2 and row["speed"] > 1 else "hold"
+                    compare(baseline, row)
                 # No trial can replace a prior output. A failed child or check
                 # leaves its candidate private in the temporary directory.
                 os.link(cwd / "delivery.mp4", args.output / f"d{d}.mp4")
