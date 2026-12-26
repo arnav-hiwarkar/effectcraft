@@ -511,11 +511,13 @@ impl Line<'_> {
         let clear = self.clear?;
         let tap = |n: usize| self.place(at + n) - vec2(0.5, 0.5);
         let (p, size) = (tap(0), (self.img.width, self.img.height));
-        if !(p.x >= 0.0 && p.y >= 0.0) {
+        // (a stretched layer's rows may run far off the source: compared before they are whole)
+        let (right, bottom) = (f64::from(size.0) - 1.0, f64::from(size.1) - 1.0);
+        if !(p.x >= 0.0 && p.y >= 0.0 && p.x < right && p.y < bottom) {
             return None;
         }
         let (x, y) = (p.x as usize, p.y as usize);
-        if x + 1 >= size.0 as usize || y + 1 >= size.1 as usize || !clear.is_clear(self.img, x, y) {
+        if !clear.is_clear(self.img, x, y) {
             return None;
         }
         let side = clear.clear_side(self.img, x, y);
@@ -1090,6 +1092,17 @@ mod tests {
             assert_eq!(differ, None, "turned {angle}, scaled {scale}");
             assert!(want.data.iter().any(|p| p[3] > 0.5));
         }
+    }
+
+    #[test]
+    fn rows_far_off_the_source_draw_nothing() {
+        let src = Image { width: 2, height: 2, data: vec![[1.0; 4]; 4] };
+        let far = 66f64.exp2();
+        let m = Mat3([[1.0 / far, 0.0, 0.0], [0.0, far, -far], [0.0, 0.0, 1.0]]);
+        let (mut got, mut want) = (Image::new(2, 2), Image::new(2, 2));
+        composite_warp(&mut got, &src, &m, &WarpOpts::default());
+        composite_warp_reference(&mut want, &src, &m, &WarpOpts::default());
+        assert_eq!(got.data, want.data);
     }
 
     /// Warps drawn together leave the bits they leave one after the other.
