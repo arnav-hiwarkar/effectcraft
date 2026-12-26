@@ -1203,3 +1203,90 @@ fn cold_artwork_returns_across_classification_windows_and_vetoes_a_new_final_pos
         }
     }
 }
+
+#[test]
+fn queue_stills_replay_by_default_with_an_unused_movie_provider() {
+    use std::sync::{Mutex, atomic::AtomicBool};
+
+    use effectcraft_export::{HardwareJob, HardwareRefusal, HardwareRequest, HardwareVideo, JobCaches};
+    use effectcraft_render::{Backend, LayerCache};
+
+    if std::env::var_os("EFFECTCRAFT_QUEUE_STILLS_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "kept::queue_stills_replay_by_default_with_an_unused_movie_provider", "--nocapture"])
+            .env("EFFECTCRAFT_QUEUE_STILLS_CHILD", "1")
+            .env_remove("EFFECTCRAFT_TESSERA")
+            .env_remove("EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS")
+            .env_remove("EFFECTCRAFT_PNG_CYCLE")
+            .env_remove("EFFECTCRAFT_SEQUENCE_POSES")
+            .env_remove("EFFECTCRAFT_SEQUENCE_MATTE_REUSE")
+            .env("RAYON_NUM_THREADS", "2")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    struct MovieOnly;
+    impl HardwareVideo for MovieOnly {
+        fn open<'a>(&'a self, _: &HardwareRequest, _: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+            panic!("an independent image opened a movie session")
+        }
+    }
+
+    let rate = FrameRate::FPS_25;
+    let cases = [(Channels::Rgb, false, false), (Channels::Rgba, true, false), (Channels::Alpha, true, false), (Channels::Alpha, true, true)];
+    for (channels, shuffled, novel) in cases {
+        let mut project = Project::default();
+        let mut comp = Comp::new(33, 17, rate, rate.tick_of(40));
+        let solid = Solid { color: [0.5, 0.2, 0.1], width: 8, height: 8, pixel_aspect: 1.0 };
+        let item = project.add_item("Card", Label::Sandstone, None, ItemKind::Solid(solid));
+        let mut layer = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (8, 8), None);
+        layer.props.prop_mut("transform/position").unwrap().keys = (0..40)
+            .map(|k| {
+                let phase = k + i64::from(shuffled && k >= 17);
+                let x = if novel && k == 39 { 12.0 } else { 8.0 * (1 + phase % 3) as f64 };
+                Keyframe::new(rate.tick_of(k), Value::Vec3([x, 8.0, 0.0]))
+            })
+            .collect();
+        comp.layers.push(layer);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let render = |budget| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("queue_[###].png");
+            let layers = LayerCache::new(1 << 20);
+            let renderer = Mutex::new(Some(Backend::Cpu));
+            let job = Job {
+                project: &project,
+                footage: &MediaPool::new(),
+                expr: None,
+                accel: None,
+                comp: id,
+                settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+                output: &OutputModule { channels, ..OutputModule::for_format(OutputFormat::PngSequence) },
+                path: path.to_str().unwrap(),
+                sink: None,
+                nested_switches: true,
+                options: JobOptions {
+                    strict_footage: true,
+                    hardware: Some(&MovieOnly),
+                    caches: Some(JobCaches { cpu: &layers, gpu: &layers }),
+                    renderer: Some(&renderer),
+                    cache_budget: Some(budget),
+                    ..Default::default()
+                },
+            };
+            let report = export(&job, &mut |_| true).unwrap();
+            let files: Vec<_> = (0..40).map(|i| std::fs::read(sequence_path(job.path, i)).unwrap()).collect();
+            (files, report.timing.encoder)
+        };
+        let (reference, denied) = render(1);
+        assert!(!denied.contains("PNG cycle planned") && !denied.contains("files reused within this sequence"));
+        assert_ne!(reference[0], reference[1]);
+        assert_eq!(reference[39] == reference[1], shuffled && !novel);
+        let (files, label) = render(1 << 20);
+        assert!(files == reference, "{channels:?} output changed with replay");
+        assert_eq!(label.contains("PNG cycle planned 37 frames, wrote 37"), !shuffled, "{label}");
+        assert_eq!(label.contains("37 files reused within this sequence"), shuffled && !novel, "{label}");
+    }
+}

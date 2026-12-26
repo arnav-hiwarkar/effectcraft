@@ -1,6 +1,9 @@
 # One switch for the exact features
 
-**Unmeasured. No speed claim.** Off by default.
+**Unmeasured. No speed claim.** Native exports enable sequence repeats,
+PNG cycles, generated sequence poses and matte reuse by default.
+`EFFECTCRAFT_TESSERA=0` disables these defaults. A feature's own switch
+still has priority.
 
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
 file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,
@@ -11,7 +14,7 @@ HEVC and AV1 period replay, group repeats, sequence repeats, PNG cycles, generat
 Not in it, on purpose:
 
 * the CPU sink (`EFFECTCRAFT_TESSERA_SINK`), which can run alongside card holds but still needs paired measurements
-* parallel image sequences, which lost on 16-bit PNG and have no wide measurement
+* parallel image sequences, controlled independently by `EFFECTCRAFT_SEQUENCE_PARALLEL`
 * splice replay, even groups, encoder priors, saliency, AV1 holds and PNG levels, which change the file
 * GPU switches and the memory and process budgets, which need their own trials
 
@@ -131,13 +134,21 @@ separate disk cache entries even when the output extension matches.
 
 ## Image sequence controls
 
+Strict native file exports can overlap a limited GPU render queue with
+compression for PNG8, libdeflate PNG8, JPEG XL8, QOI and EXR or packing
+for Targa. Set `EFFECTCRAFT_SEQUENCE_PARALLEL=0` to opt out. CPU frames
+already run in parallel. PNG16 stays excluded after a negative trial.
+
 Use `EFFECTCRAFT_SEQUENCE_POSES=1` for nonperiodic returns to generated
-artwork. This path requires a strict CPU job with native-size 8-bit RGB
+artwork. This path requires a strict CPU job with native-size 8-bit
 output and no selected files from an earlier export. It accepts PNG,
 libdeflate PNG, QOI, lossless JPEG XL, Targa and TIFF. A supported stack
 can contain solids, fixed shapes or plain bundled titles. Actual footage,
 motion blur, expressions, skipped destinations, per-frame logs, memory
 sinks and a new pose after the first eight frames disable this path.
+RGBA and alpha-only files compare every active layer's position, including
+covered artwork. The desktop queue's attached movie provider never encodes
+these stills and does not veto their reuse.
 
 The classifier compares each window with the same eight prefix frames.
 It examines the entire remaining range (20 to 4096 frames). The prefix
