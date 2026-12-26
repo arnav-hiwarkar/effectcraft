@@ -134,7 +134,7 @@ fn preflight_checks_even_the_names_a_large_budget_would_skip() {
 
 #[test]
 fn late_link_does_not_displace_the_movie_available_at_the_deadline() {
-    let receipt = |index, elapsed| Publication { index, elapsed, report: Report::default(), shared_frames: 0, observations: Vec::new() };
+    let receipt = |index, elapsed| Publication { index, elapsed, report: Report::default(), shared_frames: 0, cycle_frames: 0, observations: Vec::new() };
     let published = vec![receipt(0, WINDOW / 2), receipt(1, WINDOW)];
     let outcome = Outcome { status: Status::Deadline, delivery_index: 1, published, elapsed: WINDOW, deadline_missed: true };
     assert!(outcome.available_before(WINDOW / 2).is_none());
@@ -217,4 +217,222 @@ fn half_rate_refuses_misaligned_start_odd_tail_or_a_forced_source_clock_before_w
         assert!(matches!(result.status, Status::Invalid { .. }));
         assert!(dir.path().read_dir().unwrap().next().is_none());
     }
+}
+
+// The only animated input is a matte source with its video switch off.
+// Frame 56 introduces a third pose exactly where classification restarts.
+fn matte_loop() -> (Project, ItemId) {
+    use effectcraft_project::{Keyframe, MatteKind, TrackMatte, Value};
+
+    let (mut project, id) = scene(0, 165);
+    let comp = project.comp(id).unwrap().clone();
+    let mut matte = build::layer(&mut project, &comp, "Window", comp.layers[0].source.clone(), (32, 32), None);
+    matte.switches.video = false;
+    matte.props.prop_mut("transform/position").unwrap().keys = (0..120)
+        .map(|i| {
+            let x = if i == 56 { 108.5 } else if i % 2 == 0 { 64.5 } else { 80.5 };
+            Keyframe::new(RATE.tick_of(i), Value::Vec3([x, 48.5, 0.0]))
+        })
+        .collect();
+    let comp = project.comp_mut(id).unwrap();
+    comp.background = [0.0; 3];
+    comp.layers[0].track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
+    comp.layers.insert(0, matte);
+    (project, id)
+}
+
+#[test]
+fn recurring_matte_proxy_keeps_every_raw_sample_including_a_one_tick_exception() {
+    let dir = tempfile::tempdir().unwrap();
+    let [proxy, reference, target] = ["loop.mov", "control.mov", "requested.mov"].map(|name| dir.path().join(name).to_string_lossy().into_owned());
+    let scene = matte_loop();
+    let output = OutputModule::for_format(OutputFormat::Uncompressed);
+    let settings = RenderSettings { time_span: TimeSpan::Custom { start: RATE.tick_of(0), end: RATE.tick_of(120) }, ..Default::default() };
+    let control = RenderSettings { resolution: 0.5, ..settings.clone() };
+    crate::export(&pass(&scene, &control, &output, &reference).job, &mut |_| true).unwrap();
+    let mut delivery = pass(&scene, &settings, &output, &target);
+    delivery.estimate = Duration::MAX;
+    let result = block_on(export_adaptive_async(&[&proxy], COST, delivery, WINDOW, &Cancellation::default(), &mut |_| true));
+    assert!(matches!(result.status, Status::NotAdmitted { .. }), "{result:?}");
+    let receipt = result.frontier().unwrap();
+    assert!(receipt.cycle_frames > receipt.report.frames / 2);
+    assert!(!std::path::Path::new(&target).exists());
+
+    let (a, b) = (File::open(proxy).unwrap(), File::open(reference).unwrap());
+    let (actual, expected) = (open(&a).unwrap(), open(&b).unwrap());
+    let (x, y) = (&actual.tracks[0], &expected.tracks[0]);
+    assert_eq!((x.width, x.height, x.timescale, x.samples.len()), (y.width, y.height, y.timescale, y.samples.len()));
+    for (i, (p, q)) in x.samples.iter().zip(&y.samples).enumerate() {
+        assert_eq!((p.pts, p.duration), (q.pts, q.duration));
+        assert_eq!(actual.read_sample(&a, 0, i).unwrap(), expected.read_sample(&b, 0, i).unwrap(), "frame {i}");
+    }
+    let at = |i| actual.read_sample(&a, 0, i).unwrap();
+    assert_ne!(at(54), at(55));
+    assert_ne!(at(54), at(56));
+    assert_eq!(at(54), at(58));
+}
+
+#[test]
+fn sparse_proxy_windows_share_planes_only_with_the_same_pose_and_packing() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::encode::Input;
+    use crate::frontier::Cycle;
+    use crate::pipeline::Held;
+    use effectcraft_raster::yuv::Yuv420;
+
+    let scene = matte_loop();
+    let settings = RenderSettings { resolution: 0.5, time_span: TimeSpan::Custom { start: RATE.tick_of(0), end: RATE.tick_of(120) }, ..Default::default() };
+    let output = OutputModule::for_format(OutputFormat::H264);
+    let stop = AtomicBool::new(false);
+    let mut request = pass(&scene, &settings, &output, "loop.mp4");
+    request.job.options.stop = Some(&stop);
+    let cx = crate::Cx::new(&request.job);
+    let comp = cx.comp().unwrap();
+    let (w, h) = crate::output_size(comp, &settings, &output);
+    let size = (Channels::Rgb, w, h);
+    let input = Input::Yuv420(Yuv420::default());
+    let cache = Cycle::new(&cx, || true).unwrap();
+    let first = block_on(cache.batch(&cx, &[0], size, input)).unwrap();
+    let keys = [55, 56, 57, 58, 118];
+    let later = block_on(cache.batch(&cx, &keys, size, input)).unwrap();
+    assert!(Arc::ptr_eq(&first[0], &later[3]) && Arc::ptr_eq(&later[0], &later[2]));
+    assert!(!Arc::ptr_eq(&first[0], &later[1]));
+    for (k, picture) in keys.into_iter().zip(later) {
+        let single = block_on(cx.movie_frames(comp, vec![k], &Held::new(), size, input));
+        assert_eq!(picture.planes(8, w, h).unwrap(), single[0].planes(8, w, h).unwrap(), "frame {k}");
+    }
+    assert!(block_on(cache.batch(&cx, &[0], size, Input::Rgba8)).is_none());
+    assert!(block_on(cache.batch(&cx, &[0], (Channels::Rgb, w + 2, h), input)).is_none());
+    stop.store(true, Ordering::Release);
+    assert!(block_on(cache.batch(&cx, &[0], size, input)).is_none());
+}
+
+#[test]
+fn raw_replay_requires_the_actual_cached_picture_at_every_tick() {
+    use crate::encode::Input;
+    use crate::frontier::Cycle;
+
+    let scene = matte_loop();
+    let settings = RenderSettings { resolution: 0.5, ..Default::default() };
+    let output = OutputModule::for_format(OutputFormat::Uncompressed);
+    let request = pass(&scene, &settings, &output, "loop.mov");
+    let cx = crate::Cx::new(&request.job);
+    let (w, h) = crate::output_size(cx.comp().unwrap(), &settings, &output);
+    let cache = Cycle::new(&cx, || true).unwrap();
+    let frames = block_on(cache.batch(&cx, &[0, 1, 2], (Channels::Rgb, w, h), Input::Rgba8)).unwrap();
+    let cells = cache.raw_slots(0, &frames).unwrap();
+    assert!(std::ptr::eq(cells[0], cells[2]));
+    assert!(!std::ptr::eq(cells[0], cells[1]));
+    assert!(cache.raw_slots(1, &frames).is_none());
+    let other = Cycle::new(&cx, || true).unwrap();
+    let fresh = block_on(other.batch(&cx, &[0, 1, 2], (Channels::Rgb, w, h), Input::Rgba8)).unwrap();
+    assert!(cache.raw_slots(0, &fresh).is_none());
+}
+
+#[test]
+fn recurring_proxy_declines_motion_blur_broken_mattes_and_unfunded_retention() {
+    use crate::frontier::Cycle;
+
+    let mut scene = matte_loop();
+    let output = OutputModule::for_format(OutputFormat::Uncompressed);
+    let settings = RenderSettings { resolution: 0.5, ..Default::default() };
+    let eligible = |scene, budget| {
+        let mut request = pass(scene, &settings, &output, "loop.mov");
+        request.job.options.cache_budget = budget;
+        Cycle::new(&crate::Cx::new(&request.job), || true).is_some()
+    };
+    assert!(eligible(&scene, None));
+    assert!(!eligible(&scene, Some(1)));
+    scene.0.comp_mut(scene.1).unwrap().layers[0].switches.motion_blur = true;
+    assert!(!eligible(&scene, None));
+    let comp = scene.0.comp_mut(scene.1).unwrap();
+    comp.layers[0].switches.motion_blur = false;
+    comp.layers.remove(0);
+    assert!(!eligible(&scene, None));
+}
+
+// All centers and both shutter endpoints match. Only the motion within
+// the exposure changes. Frame 56 creates a third motion at a proof seam.
+fn exposure_loop() -> (Project, ItemId) {
+    use effectcraft_project::{Keyframe, Value};
+    use effectcraft_time::Tick;
+
+    let mut scene = matte_loop();
+    let comp = scene.0.comp_mut(scene.1).unwrap();
+    comp.enable_motion_blur = true;
+    comp.shutter_phase = 0.0;
+    comp.shutter_angle = 180.0;
+    comp.motion_blur_samples = 4;
+    comp.motion_blur_adaptive_limit = 64;
+    comp.layers[0].props.prop_mut("transform/position").unwrap().keys.clear();
+    let card = &mut comp.layers[1];
+    card.switches.motion_blur = true;
+    let keys = &mut card.props.prop_mut("transform/position").unwrap().keys;
+    let quarter = RATE.tick_of(1).0 / 4;
+    for i in 0..72 {
+        let t = RATE.tick_of(i);
+        let center = Value::Vec3([64.5, 48.5, 0.0]);
+        let excursion = match i {
+            56 => 96.5,
+            _ if i % 2 == 0 => 72.5,
+            _ => 80.5,
+        };
+        keys.push(Keyframe::new(t, center.clone()));
+        keys.push(Keyframe::new(Tick(t.0 + quarter), Value::Vec3([excursion, 48.5, 0.0])));
+        keys.push(Keyframe::new(Tick(t.0 + 2 * quarter), center));
+    }
+    scene
+}
+
+#[test]
+fn equal_frame_centers_and_shutter_endpoints_cannot_erase_a_mid_exposure_matte_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let [proxy, final_path, half, full] = ["proxy.mov", "final.mov", "half.mov", "full.mov"].map(|name| dir.path().join(name).to_string_lossy().into_owned());
+    let scene = exposure_loop();
+    let settings = RenderSettings { time_span: TimeSpan::Custom { start: RATE.tick_of(0), end: RATE.tick_of(72) }, ..Default::default() };
+    let output = OutputModule::for_format(OutputFormat::Uncompressed);
+    let delivery = pass(&scene, &settings, &output, &final_path);
+    let result = block_on(export_adaptive_async(&[&proxy], COST, delivery, WINDOW, &Cancellation::default(), &mut |_| true));
+    assert!(result.delivery_fulfilled(), "{result:?}");
+    let [small, requested] = result.published.as_slice() else { panic!("expected both movies") };
+    assert!(small.report.width < requested.report.width);
+    for (receipt, path, resolution) in [(small, half, 0.5), (requested, full, 1.0)] {
+        assert!(receipt.cycle_frames > receipt.report.frames / 2);
+        let control = RenderSettings { resolution, ..settings.clone() };
+        crate::export(&pass(&scene, &control, &output, &path).job, &mut |_| true).unwrap();
+        let (a, b) = (File::open(&receipt.report.path).unwrap(), File::open(path).unwrap());
+        let (actual, expected) = (open(&a).unwrap(), open(&b).unwrap());
+        let (x, y) = (&actual.tracks[0], &expected.tracks[0]);
+        assert_eq!((x.width, x.height, x.timescale, x.samples.len()), (y.width, y.height, y.timescale, y.samples.len()));
+        let at = |i| actual.read_sample(&a, 0, i).unwrap();
+        assert_ne!(at(54), at(55));
+        assert_ne!(at(54), at(56));
+        assert_ne!(at(55), at(56));
+        assert_eq!(at(54), at(58));
+        for (i, (p, q)) in x.samples.iter().zip(&y.samples).enumerate() {
+            assert_eq!((p.pts, p.duration), (q.pts, q.duration));
+            assert_eq!(at(i), expected.read_sample(&b, 0, i).unwrap(), "scale {resolution}, frame {i}");
+        }
+    }
+}
+
+#[test]
+fn shutter_proof_can_stop_before_the_window_finishes() {
+    use crate::frontier::Cycle;
+    use std::cell::Cell;
+
+    let scene = exposure_loop();
+    let settings = RenderSettings { resolution: 0.5, ..Default::default() };
+    let output = OutputModule::for_format(OutputFormat::H264);
+    let request = pass(&scene, &settings, &output, "loop.mp4");
+    let cx = crate::Cx::new(&request.job);
+    let calls = Cell::new(0);
+    let cache = Cycle::new(&cx, || {
+        calls.set(calls.get() + 1);
+        calls.get() < 12
+    });
+    assert!(cache.is_none());
+    assert!(calls.get() > 1);
 }
