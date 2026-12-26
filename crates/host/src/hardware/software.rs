@@ -213,7 +213,7 @@ impl Software {
             format!(", trial signalled {mode}, {} workers requested, output bytes may change", layout.workers())
         });
         let rate = match request.provider.fixed_qp() {
-            Some(qp) => format!("fixed luma QP {qp}, exact adjacent holds eligible"),
+            Some(qp) => format!("fixed luma QP {qp}, up to two exact picture states eligible"),
             None => format!("{} kbps requested", request.target_kbps),
         };
         let description = format!(

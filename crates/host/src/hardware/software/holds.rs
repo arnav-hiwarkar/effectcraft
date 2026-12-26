@@ -1,6 +1,7 @@
-//! Single-picture fixed-QP sessions for held artwork. An input change
-//! starts a new IDR. Dense changes switch once to a continuous session.
+//! Independent fixed-QP IDRs for held artwork and alternating states.
+//! Dense changes switch once to a continuous session.
 use super::{Failure, HardwarePacket, I420, InputPicture, Limits, Packet, PathBuf, Request, Samples, SharedI420, Stream, Upload, io};
+use effectcraft_export::resources::{self, Grant};
 use effectcraft_software::Picture;
 use std::sync::atomic::Ordering;
 
@@ -16,12 +17,56 @@ pub(super) enum Session {
     Held(Box<Holds>),
 }
 
+// Keep the optional second entry within one UHD picture plus a small
+// compressed IDR. Charge actual heap capacities before retaining either.
+const EXTRA_BYTES: usize = 16 << 20;
+
+struct Entry {
+    input: Upload,
+    sample: Vec<u8>,
+}
+
+struct Alternate {
+    entry: Entry,
+    // Return the credit only after dropping its picture and sample.
+    _grant: Option<Grant>,
+}
+
+impl Alternate {
+    fn retain(entry: Entry, limit: usize) -> Option<Self> {
+        let raw = match &entry.input {
+            Upload::Owned(frame) => [frame.y.capacity(), frame.u.capacity(), frame.v.capacity()],
+            // SharedI420 admission requires exact plane capacities.
+            Upload::Shared(frame, _) => frame.planes()?.map(<[u8]>::len),
+        };
+        let bytes = raw.into_iter().try_fold(entry.sample.capacity(), usize::checked_add)?;
+        if bytes > limit {
+            return None;
+        }
+        let grant = if resources::enabled() || effectcraft_export::credits::enabled() {
+            Some(resources::try_acquire(0, bytes, 0)?)
+        } else {
+            None
+        };
+        Some(Self { entry, _grant: grant })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Slot {
+    Primary,
+    Alternate,
+}
+
 pub(super) struct Holds {
     request: Request,
     program: PathBuf,
     pin: [u8; 32],
     next: u32,
-    previous: Option<(Upload, Vec<u8>)>,
+    primary: Option<Entry>,
+    alternate: Option<Alternate>,
+    // Changing the selection never swaps the byte charge to a larger IDR.
+    selected: Slot,
     // At most two speculative process starts, then one more per 16 hits.
     // A single repeated picture must not reset the budget for A A B B C C.
     starts_left: u8,
@@ -48,12 +93,11 @@ impl Input<'_> {
         }
     }
 
+    fn same_storage(self, previous: &Upload) -> bool {
+        matches!((self, previous), (Self::Shared(current), Upload::Shared(old, _)) if current.same_storage(old))
+    }
+
     fn matches(self, previous: &Upload) -> Result<bool, Failure> {
-        if let (Self::Shared(current), Upload::Shared(old, _)) = (self, previous)
-            && current.same_storage(old)
-        {
-            return Ok(true);
-        }
         let planes = match self {
             Self::Planes(planes) => planes,
             Self::Shared(picture) => picture.planes().ok_or_else(|| invalid("missing held HEVC input"))?,
@@ -69,7 +113,18 @@ fn invalid(why: &'static str) -> Failure {
 impl Session {
     pub(super) fn start(request: Request, program: PathBuf, pin: [u8; 32]) -> io::Result<Self> {
         if request.provider.fixed_qp().is_some() {
-            return Ok(Self::Held(Box::new(Holds { request, program, pin, next: 0, previous: None, starts_left: 2, reused: 0, pending: false })));
+            return Ok(Self::Held(Box::new(Holds {
+                request,
+                program,
+                pin,
+                next: 0,
+                primary: None,
+                alternate: None,
+                selected: Slot::Primary,
+                starts_left: 2,
+                reused: 0,
+                pending: false,
+            })));
         }
         Self::pipe(request, program, pin, 0, 0)
     }
@@ -151,26 +206,73 @@ impl Holds {
         Ok(data)
     }
 
+    fn entry(&self, slot: Slot) -> Option<&Entry> {
+        match slot {
+            Slot::Primary => self.primary.as_ref(),
+            Slot::Alternate => self.alternate.as_ref().map(|a| &a.entry),
+        }
+    }
+
+    fn lookup(&self, input: Input<'_>) -> Result<Option<Slot>, Failure> {
+        let order = match self.selected {
+            Slot::Primary => [Slot::Primary, Slot::Alternate],
+            Slot::Alternate => [Slot::Alternate, Slot::Primary],
+        };
+        // A blink can differ in the very last chroma byte. Check both
+        // identities before scanning even one full canvas.
+        for slot in order {
+            if self.entry(slot).is_some_and(|entry| input.same_storage(&entry.input)) {
+                return Ok(Some(slot));
+            }
+        }
+        for slot in order {
+            if let Some(entry) = self.entry(slot)
+                && input.matches(&entry.input)?
+            {
+                return Ok(Some(slot));
+            }
+        }
+        Ok(None)
+    }
+
     /// False leaves this picture unconsumed for the continuous encoder.
     fn submit(&mut self, input: Input<'_>, encode: impl FnOnce(&Self) -> Result<Vec<u8>, Failure>) -> Result<bool, Failure> {
+        self.submit_with(input, encode, |entry| Alternate::retain(entry, EXTRA_BYTES))
+    }
+
+    fn submit_with(
+        &mut self,
+        input: Input<'_>,
+        encode: impl FnOnce(&Self) -> Result<Vec<u8>, Failure>,
+        retain: impl FnOnce(Entry) -> Option<Alternate>,
+    ) -> Result<bool, Failure> {
         if self.pending || self.next >= self.request.frames {
             return Err(invalid("out-of-sequence held HEVC submission"));
         }
-        if let Some((old, _)) = &self.previous
-            && input.matches(old)?
-        {
+        if let Some(slot) = self.lookup(input)? {
+            self.selected = slot;
             self.reused += 1;
             if self.reused.is_multiple_of(16) {
                 self.starts_left = (self.starts_left + 1).min(2);
             }
         } else {
-            self.previous = None;
             if self.starts_left == 0 {
+                self.primary = None;
+                self.alternate = None;
                 return Ok(false);
             }
+            // Evict the less recent picture. Keep an already selected
+            // alternate in its charged slot, even when a new IDR is larger.
+            if matches!(self.selected, Slot::Primary) {
+                self.alternate = None;
+                self.alternate = self.primary.take().and_then(retain);
+            } else {
+                self.primary = None;
+            }
+            self.selected = Slot::Primary;
             self.starts_left -= 1;
-            let bytes = encode(self)?;
-            self.previous = Some((input.upload(I420::default()), bytes));
+            let sample = encode(self)?;
+            self.primary = Some(Entry { input: input.upload(I420::default()), sample });
         }
         self.pending = true;
         self.next += 1;
@@ -181,13 +283,13 @@ impl Holds {
         if !self.pending {
             return Ok(Vec::new());
         }
-        let (_, bytes) = self.previous.as_ref().ok_or_else(|| invalid("missing held HEVC picture"))?;
+        let data = self.entry(self.selected).ok_or_else(|| invalid("missing held HEVC picture"))?.sample.clone();
         let index = self.next - 1;
         self.pending = false;
         // Parameter sets were checked against the trial when this immutable
         // sample entered the cache. Retiming never changes the slice data.
         let at = i64::from(index) * i64::from(self.request.fps_den);
-        Ok(vec![HardwarePacket { data: bytes.clone(), pts: at, dts: at, key: true }])
+        Ok(vec![HardwarePacket { data, pts: at, dts: at, key: true }])
     }
 }
 
@@ -267,6 +369,58 @@ mod tests {
     }
 
     #[test]
+    fn alternating_last_chroma_byte_reuses_two_independent_idrs_then_rebuilds_a_third_state() {
+        let mut held = held_session();
+        let mut calls = 0;
+        let y = [96; 4096];
+        let u = [128; 1024];
+        // A and B alternate for long enough to earn a fresh start. After
+        // C, the most recently selected A must survive in the extra slot.
+        for (index, level) in (0..35).map(|i| 128 + (i % 2) as u8).chain([130, 128, 130]).enumerate() {
+            let mut v = [128; 1024];
+            v[1023] = level;
+            let input = Input::Planes([&y, &u, &v]);
+            let accepted = held.submit_with(
+                input,
+                |_| {
+                    calls += 1;
+                    Ok(vec![level])
+                },
+                |entry| Some(Alternate { entry, _grant: None }),
+            );
+            assert!(accepted.unwrap());
+            let mut packet = held.take().unwrap().pop().unwrap();
+            let time = index as i64 * i64::from(held.request.fps_den);
+            assert_eq!((packet.pts, packet.dts), (time, time));
+            assert_eq!(packet.data, [level]);
+            assert!(packet.key);
+            // Mutating a delivered sample cannot poison a later hit.
+            packet.data[0] = 0;
+        }
+        assert_eq!(calls, 3);
+        assert_eq!(held.reused, held.next - calls);
+    }
+
+    #[test]
+    fn refused_extra_storage_never_loses_the_first_unmatched_picture() {
+        let mut held = held_session();
+        let c = [128; 1024];
+        for level in [32, 80] {
+            let y = [level; 4096];
+            let input = Input::Planes([&y, &c, &c]);
+            // The raw picture fits but there is no room for its MP4 sample.
+            assert!(held.submit_with(input, |_| Ok(vec![level]), |entry| Alternate::retain(entry, 6144)).unwrap());
+            assert!(held.alternate.is_none());
+            assert_eq!(held.take().unwrap()[0].data, [level]);
+        }
+        let input = Input::Planes([&[32; 4096], &c, &c]);
+        let before = held.next;
+        assert!(!held.submit(input, |_| panic!("exceeded restart budget")).unwrap());
+        assert_eq!(held.next, before);
+        assert!(held.take().unwrap().is_empty());
+    }
+
+    #[test]
     fn short_pairs_switch_to_continuous_encoding_without_consuming_the_next_input() {
         let mut held = held_session();
         let c = [128; 1024];
@@ -278,6 +432,6 @@ mod tests {
         let input: [&[u8]; 3] = [&[160; 4096], &c, &c];
         assert!(!held.submit(Input::Planes(input), |_| panic!("extra child")).unwrap());
         assert_eq!(held.next, before);
-        assert!(held.previous.is_none());
+        assert!(held.primary.is_none() && held.alternate.is_none());
     }
 }
