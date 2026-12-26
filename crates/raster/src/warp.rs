@@ -236,6 +236,12 @@ impl<'a> WarpSource<'a> {
                 return None;
             }
             let inv = m.inverse().filter(Mat3::is_affine)?;
+            // Allow headroom for both coordinates, translation and row
+            // stepping. Finite inputs alone do not ensure a finite inverse.
+            let limit = f64::MAX / (4.0 * f64::from(u32::MAX));
+            if !inv.0.iter().flatten().all(|v| v.abs() <= limit) {
+                return None;
+            }
             if let Some(at) = Landing::new(size, self.src, m, opts.clip)
                 && !at.cols.is_empty()
                 && !at.y.is_empty()
@@ -253,7 +259,13 @@ impl<'a> WarpSource<'a> {
         if w as u64 * h as u64 > area - area / 4 {
             return None;
         }
-        let mut dst = Image::new(w as u32, h as u32);
+        // A small fraction of a virtual canvas can still overflow the
+        // pixel count on 32-bit targets or the byte layout on 64-bit ones.
+        let pixels = w.checked_mul(h)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(pixels).ok()?;
+        data.resize(pixels, [0.0; 4]);
+        let mut dst = Image { width: w as u32, height: h as u32, data };
         let k = 1.0 / matrices.len() as f32;
         for (m, mut inv, Landing { x, y, cols }, count) in samples {
             let (img, tiles) = self.level(m, &mut inv);
@@ -598,13 +610,14 @@ impl AffineRow<'_> {
     fn shifted(&self, y: usize) -> Option<(std::ops::Range<usize>, usize)> {
         let (lo, hi) = self.visible(y);
         let m = self.inv.0;
-        let (width, sy, dx) = (self.img.width as i64, y as i64 + m[1][2] as i64, m[0][2] as i64);
-        if lo >= hi || sy < 0 || sy >= self.img.height as i64 {
+        let (width, dx) = (i64::from(self.img.width), m[0][2] as i64);
+        let sy = (y as i64).checked_add(m[1][2] as i64)?;
+        if lo >= hi || sy < 0 || sy >= i64::from(self.img.height) {
             return None;
         }
-        let from = ((self.x0 + lo) as i64).max(-dx).max(0);
-        let to = ((self.x0 + hi) as i64).min(width - dx);
-        (from < to).then(|| (from as usize..to as usize, (sy * width + from + dx) as usize))
+        let from = ((self.x0 + lo) as i64).max(dx.saturating_neg());
+        let to = ((self.x0 + hi) as i64).min(width.saturating_sub(dx));
+        (from < to).then(|| (from as usize..to as usize, sy as usize * width as usize + (from + dx) as usize))
     }
 
     /// Blend the visible source samples into destination row `y`; the columns changed.
@@ -1695,6 +1708,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn isolated_declines_unaddressable_crop_and_inverse_but_keeps_a_small_clip() {
+        let src = Image::filled(1, 1, [1.0; 4]);
+        let mut source = WarpSource::new(&src);
+        let size = (u32::MAX, u32::MAX);
+        let huge = Mat3::scale(vec2(2147483648.0, 2147483648.0));
+        assert!(source.isolated(size, &[huge], &WarpOpts::default()).is_none());
+        let opts = WarpOpts { clip: Some(Rect::new(3.0, 7.0, 20.0, 16.0)), ..Default::default() };
+        let (img, x, y) = source.isolated(size, &[huge], &opts).unwrap();
+        assert_eq!((x, y, img.width, img.height), (3, 7, 17, 9));
+        assert!(img.data.iter().all(|p| p[3] > 0.0));
+        let overflow = Mat3([[1e-299, 0.0, 1e30], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert!(source.isolated((103, 55), &[overflow], &opts).is_none());
     }
 
     #[test]
