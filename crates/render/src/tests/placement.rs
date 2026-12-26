@@ -567,3 +567,34 @@ fn echoes_of_a_mostly_empty_precomp_match_and_take_less_memory() {
     assert!(worst <= 1e-4, "{worst}");
     assert!(some < all, "{some} of {all} bytes");
 }
+
+#[test]
+fn a_partial_shutter_keeps_canvas_phase_and_leaves_the_other_tiles_untouched() {
+    let (mut project, id, mut comp) = setup();
+    comp.enable_motion_blur = true;
+    let mut layer = solid(&mut project, &comp, [0.7, 0.2, 0.4], 181, 83);
+    layer.switches.motion_blur = true;
+    layer.blend_mode = effectcraft_color::BlendMode::Screen;
+    super::held::position(&mut layer, &[(Tick::ZERO, 60.25), (comp.frame_rate.tick_of(3), 150.75)]);
+    let ctx = EvalCtx::new(&project, id, &comp, comp.frame_rate.tick_of(1));
+    let r = Renderer::new(&project, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let clip = crate::color::PxRect { x0: 7, y0: 18, x1: 41, y1: 57 };
+    let part = Renderer { clip: Some(clip), ..r };
+    for preserve in [false, true] {
+        layer.preserve_transparency = preserve;
+        let before = [0.2, 0.3, 0.1, 0.5];
+        let mut full = crate::Image::filled(comp.width, comp.height, before);
+        let mut tile = full.clone();
+        r.draw_layer(&ctx, &layer, &mut full, false);
+        part.draw_layer(&ctx, &layer, &mut tile, false);
+        assert_ne!(full.get(30, 25), before);
+        for y in 0..comp.height {
+            for x in 0..comp.width {
+                let inside = (clip.x0..clip.x1).contains(&x) && (clip.y0..clip.y1).contains(&y);
+                let (x, y) = (i64::from(x), i64::from(y));
+                let expected = if inside { full.get(x, y) } else { before };
+                assert_eq!(tile.get(x, y).map(f32::to_bits), expected.map(f32::to_bits), "{x},{y} preserve={preserve}");
+            }
+        }
+    }
+}

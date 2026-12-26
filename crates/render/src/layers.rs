@@ -680,7 +680,7 @@ impl<'a> Renderer<'a> {
         }
         // Like the whole shutter below, average all samples before applying opacity,
         // blend mode and the caller's eventual quantisation.
-        let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
+        let sum = WarpOpts { sampling: pl.sampling, clip: opts.clip, ..Default::default() };
         if !mode.is_stencil()
             && let Some((acc, x, y)) = source.isolated((target.width, target.height), &pl.matrices, &sum)
         {
@@ -984,7 +984,9 @@ impl<'a> Renderer<'a> {
     fn isolated_crop(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32) -> Option<(Image, u32, u32)> {
         if pl.matrices.len() != 1 {
             // A shutter's weighted sum is blended after it, once.
-            let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
+            // Landing keeps the unclipped sampling origin. Samples outside
+            // this part still count towards the full shutter's denominator.
+            let sum = WarpOpts { sampling: pl.sampling, clip: self.clip.map(|c| c.to_rect()), ..Default::default() };
             let (acc, x, y) = WarpSource::new(&buf.img).isolated(size, &pl.matrices, &sum)?;
             let mut img = Image::new(acc.width, acc.height);
             img.blend_from(&acc, BlendMode::Normal, opacity, 0);
@@ -1742,8 +1744,13 @@ pub(crate) fn styled_rect(layer: &Layer, st: &StyledLayer, pl: &StyledPlacement,
 
 /// Canvas pixels (of `w` × `h`) that `buf` may cover at any of `at`'s sub-samples.
 pub(crate) fn land_rect(at: &Placement, buf: &Buf, w: u32, h: u32) -> color::PxRect {
+    placement_rect(at, (buf.img.width, buf.img.height), w, h)
+}
+
+/// Same conservative coverage when only the source grid is needed.
+pub(crate) fn placement_rect(at: &Placement, (width, height): (u32, u32), w: u32, h: u32) -> color::PxRect {
     let empty = color::PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
-    let (bw, bh) = (buf.img.width as f64, buf.img.height as f64);
+    let (bw, bh) = (width as f64, height as f64);
     let mut r = empty;
     for m in &at.matrices {
         let c = [(0.0, 0.0), (bw, 0.0), (0.0, bh), (bw, bh)].map(|(x, y)| m.apply(vec2(x, y)));
