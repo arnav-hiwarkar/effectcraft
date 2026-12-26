@@ -3,6 +3,7 @@
 //! the Output Module's crop and resize, alpha handling, storage overflow and the render log.
 
 mod cards;
+mod limited;
 mod master;
 pub(crate) mod period;
 #[cfg(test)]
@@ -492,13 +493,7 @@ fn valid_surface_bytes(bytes: &[u8], format: SurfaceFormat, (w, h): (u32, u32)) 
     // Preserve the planar Main10 precision and video-range guard. A
     // low-aligned picture has the same byte length as a P010 surface.
     let (y, uv) = bytes.split_at(pixels as usize * 2);
-    let valid = |plane: &[u8], max| {
-        plane.as_chunks::<2>().0.iter().all(|word| {
-            let v = u16::from_le_bytes([word[0], word[1]]);
-            v & 63 == 0 && (64..=max).contains(&(v >> 6))
-        })
-    };
-    valid(y, 940) && valid(uv, 960)
+    limited::p010(y, uv)
 }
 
 impl PlaneSource {
@@ -522,7 +517,7 @@ impl PlaneSource {
         match (self.planar(), frame) {
             (Self::Main10, Frame420::Bits10(p)) => {
                 // Reject full-range or high-aligned samples before the encoder sees them.
-                p.y.iter().all(|y| (64..=940).contains(y)) && p.u.iter().chain(&p.v).all(|c| (64..=960).contains(c))
+                limited::planar(&p.y, &p.u, &p.v)
             }
             (Self::Main10 | Self::Surface(_), _) => false,
             (Self::Rgb8(to), _) => matches!(frame, Frame420::Bits10(_)) == (to.codes == Codes420::Ten),
@@ -657,6 +652,8 @@ pub(crate) struct Cx<'a> {
     pending: out::Pending,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
+    /// Set before admission, even when Kept awaits a hardware refusal.
+    pub(crate) rate_reuse: crate::kept::RateReuse,
     /// What earlier exports encoded, and this one ([`crate::kept`]).
     /// External requests leave this empty until an eligible open refusal.
     pub(crate) kept: std::sync::OnceLock<crate::kept::Kept<'a>>,
@@ -869,6 +866,7 @@ impl<'a> Cx<'a> {
             passed_through: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             frontier_pictures: None,
+            rate_reuse: crate::kept::RateReuse::Whole,
             // Only built-in encoders may inspect or publish cached packets.
             kept: if job.options.log == RenderLog::PlusPerFrameInfo || (job.options.hardware.is_some() && crate::hardware::takes(job.output.format)) {
                 Default::default()
@@ -928,6 +926,19 @@ impl<'a> Cx<'a> {
         self.repeat_loaded.fetch_add(frames, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// A configured provider can decline before any picture is drawn.
+    /// Only that path can install Kept for an external HEVC request.
+    /// The refusal alone is insufficient: a local first-submit failure
+    /// is also recorded as a refusal, after speculative rendering.
+    pub(crate) fn allows_builtin_replay(&self, comp: &Comp) -> bool {
+        self.job.options.hardware.is_none()
+            || (self.output.format == OutputFormat::Hevc
+                && self.output.codec.rate_control == crate::render_queue::RateControlMode::Quality
+                && self.kept.get().is_some()
+                && matches!(self.hardware.get(), Some(Err(_)))
+                && period::fallback_sources(comp))
+    }
+
     pub(crate) fn plan_replay(&self, frames: u64) {
         let _ = self.replay_plan.set(frames);
     }
@@ -985,6 +996,10 @@ impl<'a> Cx<'a> {
                     } else if reused_frames < frames {
                         label.push_str(&format!(", cached software groups reused for {reused_frames} of {frames} frames"));
                     }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if frames > 0 && self.kept.get().is_some_and(crate::kept::Kept::streamed_history) {
+                    label.push_str(", streamed complete video from disk");
                 }
                 if let Some(choice) = self.h264_auto.get() {
                     label.push_str(&choice.summary());
@@ -1391,6 +1406,24 @@ impl<'a> Cx<'a> {
         let Some(comp) = self.comp() else { return false };
         let Some(key) = self.held_key(comp, 0) else { return false };
         (1..frames).all(|i| ready() && self.held_key(comp, i) == Some(key)) && ready()
+    }
+
+    /// Count the final contiguous run only. A preceding uncertain or
+    /// different picture remains a real input. Never use a key comparison
+    /// alone as permission to publish a repeated picture.
+    pub(crate) fn movie_tail(&self, frames: u64, budget: std::time::Duration) -> u64 {
+        let start = Instant::now();
+        let ready = || self.can_hold() && start.elapsed() < budget;
+        if frames < 2 || self.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu) || !ready() {
+            return 0;
+        }
+        let Some(comp) = self.comp() else { return 0 };
+        let Some(key) = self.held_key(comp, frames - 1) else { return 0 };
+        let mut held = 1;
+        while held < frames.min(600) && ready() && self.held_key(comp, frames - 1 - held) == Some(key) {
+            held += 1;
+        }
+        if held >= 2 && ready() { held } else { 0 }
     }
 
     /// The runs of consecutive frames of `ks` that show one picture, with its key.
@@ -2412,7 +2445,7 @@ impl<'a> Cx<'a> {
     fn generated_gop_source(&self, comp: &Comp, solid_splice: bool) -> bool {
         use effectcraft_project::{AutoOrient, FrameBlend, GroupKind, ItemKind, LayerSource, Node};
         // (the caller checks that the CPU draws: an attached GPU does not matter)
-        self.job.options.hardware.is_none()
+        self.allows_builtin_replay(comp)
             && self.job.options.strict_footage
             && self.frame_times.is_none()
             && !self.job.output.crop.enabled
@@ -5766,6 +5799,13 @@ mod tests {
         assert!(cx.one_movie_picture(4, std::time::Duration::MAX));
         assert!(!cx.one_movie_picture(7, std::time::Duration::MAX));
         assert!(!cx.one_movie_picture(4, std::time::Duration::ZERO));
+        // Equal endpoints must never absorb the middle pulse. At frame
+        // five the new run is only one picture long.
+        assert_eq!(cx.movie_tail(4, std::time::Duration::MAX), 4);
+        assert_eq!(cx.movie_tail(6, std::time::Duration::MAX), 0);
+        assert_eq!(cx.movie_tail(7, std::time::Duration::MAX), 2);
+        assert_eq!(cx.movie_tail(7, std::time::Duration::ZERO), 0);
+        assert_eq!(settled(crate::JobRenderer::Gpu).movie_tail(7, std::time::Duration::MAX), 0);
         let comp = cx.comp().unwrap();
         let size = (Channels::Rgb, comp.width, comp.height);
         let to = Yuv420::default();
