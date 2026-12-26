@@ -867,7 +867,7 @@ impl<'a> Cx<'a> {
             gpu_fallback_frames: self.gpu_fallback_frames.load(std::sync::atomic::Ordering::Relaxed),
             reused_frames,
             encoder: if let Some(method) = self.passed_through.get() {
-                format!("{}, intermediate passthrough ({method})", self.job.output.prores_profile.label())
+                format!("{}, intermediate passthrough ({method})", self.job.output.effective_prores_profile().label())
             } else {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
                 if frames > 0 && reused_frames == frames && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {

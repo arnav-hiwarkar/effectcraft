@@ -22,11 +22,21 @@ compressing it again. Normal exports keep their existing behaviour.
 
 ## Conditions for preserving the MOV
 
-The destination must be a progressive, square-pixel, even-sized
-422 movie with RGB output and unmanaged colour. Capture with the default
-render settings using Work Area or Length of Comp. A proxy
+Use progressive, square-pixel video with unmanaged colour. Capture with
+the default render settings using Work Area or Length of Comp. A proxy
 profile is a codec choice. A project item with an alternate proxy attached
 is excluded. A change from Proxy to HQ always requires a fresh encode.
+
+- The 422 profiles require even dimensions and RGB output.
+- The 4444 and 4444 XQ profiles accept even or odd dimensions, with RGB
+  or straight RGB + Alpha. The importer must interpret the alpha as straight.
+  Premultiplied captures and alpha-only mattes take the normal render path.
+
+Requesting RGB + Alpha with a saved 422 profile selects 4444. The queue
+reports `effective_prores_profile` and `chroma_subsampling` on each ProRes
+module alongside the saved `prores_profile`. Use the same saved settings for
+capture and delivery. Copying preserves the original compressed samples,
+including their existing colour and alpha precision.
 
 The exporter checks the destination composition and compares each layer
 against a fresh footage layer, including transforms, animation and switches.
