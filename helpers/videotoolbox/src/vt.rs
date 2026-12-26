@@ -11,7 +11,7 @@
 //! asynchronously; its output callback runs on its own thread, under `catch_unwind`.
 
 use crate::picture::{Input, Picture};
-use crate::queue::{Queue, acquire};
+use crate::queue::{Queue, acquire, ticks as frame_ticks, validate_batch};
 use crate::rate::{MAX_SIDE, Target, VtCodec, VtConfig, confirmed};
 use std::ffi::{c_int, c_void};
 use std::panic::AssertUnwindSafe;
@@ -129,6 +129,7 @@ struct Session {
     session: CFRetained<VTCompressionSession>,
     /// Pointed to by the session's callback: must outlive `session`.
     shared: Arc<Shared>,
+    drained: bool,
 }
 
 // SAFETY: a VTCompressionSession and the CoreMedia / CoreVideo objects it uses may be used from
@@ -142,7 +143,9 @@ impl Drop for Session {
         // flight finish; invalidating guarantees none runs afterwards, so `shared` can be freed
         // when this function returns.
         unsafe {
-            let _ = self.session.complete_frames(invalid_time());
+            if !self.drained {
+                let _ = self.session.complete_frames(invalid_time());
+            }
             self.session.invalidate();
         }
     }
@@ -496,7 +499,7 @@ impl VtEncoder {
         };
         let session = NonNull::new(out).filter(|_| status == 0).ok_or_else(|| format!("VTCompressionSessionCreate failed ({status})"))?;
         // SAFETY: a created session is returned retained (+1); `CFRetained` takes that reference over.
-        let session = Session { session: unsafe { CFRetained::from_raw(session) }, shared };
+        let session = Session { session: unsafe { CFRetained::from_raw(session) }, shared, drained: false };
         Self::configure(&session.session, &config)?;
         // SAFETY: the session is valid. Preparing allocates the encoder's resources now, so a
         // configuration the hardware cannot take fails here and not on the first frame.
@@ -713,12 +716,13 @@ impl VtEncoder {
     fn new_buffer(&self) -> Result<CFRetained<CVImageBuffer>, String> {
         if let Some(pool) = &self.pool {
             return acquire(
-                self.pending(),
+                self.returned..self.submitted,
                 || pooled_buffer(pool, self.limit.as_deref()),
-                || {
-                    // No callback lock or source reference is held across completion.
-                    // SAFETY: this is the live session. An invalid time drains all submitted frames.
-                    require(unsafe { self.session.session.complete_frames(invalid_time()) }, "to relieve IOSurface pool pressure")
+                || self.ready(),
+                |index| {
+                    let until = index.map(|i| self.timestamp(i)).transpose()?.unwrap_or_else(invalid_time);
+                    // SAFETY: this is the live session. No callback lock or source reference is held.
+                    require(unsafe { self.session.session.complete_frames(until) }, "to relieve IOSurface pool pressure")
                 },
             );
         }
@@ -739,21 +743,35 @@ impl VtEncoder {
         unsafe { created_buffer(status, raw) }
     }
 
+    fn ready(&self) -> u64 {
+        self.session.shared.out.lock().unwrap_or_else(PoisonError::into_inner).len() as u64
+    }
+
+    fn timestamp(&self, index: u64) -> Result<CMTime, String> {
+        Ok(cm_time(frame_ticks(index, self.config.frame_duration)?, self.config.timescale))
+    }
+
     /// Submit picture number `index` and return the compressed frames that came out meanwhile.
     pub fn encode(&mut self, index: u64, input: Input<'_>) -> Result<Vec<VtPacket>, String> {
+        if self.session.drained {
+            return Err("cannot submit after VideoToolbox drain".into());
+        }
         if index != self.submitted {
             return Err(format!("expected input frame {}, got {index}", self.submitted));
         }
         let buffer = self.new_buffer()?;
         fill(&buffer, self.config, Some(input))?;
-        let step = i64::from(self.config.frame_duration);
-        let time = |i: u64| i64::try_from(i).ok().and_then(|i| i.checked_mul(step)).ok_or("frame index out of range");
-        let (pts, duration) = (cm_time(time(index)?, self.config.timescale), cm_time(step, self.config.timescale));
+        let pts = self.timestamp(index)?;
+        let duration = cm_time(i64::from(self.config.frame_duration), self.config.timescale);
+        let mut flags = VTEncodeInfoFlags(0);
         // SAFETY: the session and buffer are valid (VideoToolbox retains the buffer as long as it
-        // needs it); no frame properties, refcon or info-flags out-pointer.
-        let status = unsafe { self.session.session.encode_frame(&buffer, pts, duration, None, std::ptr::null_mut(), std::ptr::null_mut()) };
+        // needs it). The flags out-pointer is writable for the duration of the call.
+        let status = unsafe { self.session.session.encode_frame(&buffer, pts, duration, None, std::ptr::null_mut(), &mut flags) };
         if status != 0 {
             return Err(format!("VTCompressionSessionEncodeFrame failed ({status})"));
+        }
+        if flags.contains(VTEncodeInfoFlags::FrameDropped) {
+            return Err(format!("VideoToolbox dropped frame {index} at submission"));
         }
         // VT retains the source for as long as it needs it. Never write it
         // again unless CoreVideo hands it out on a fresh pool acquisition.
@@ -761,13 +779,9 @@ impl VtEncoder {
         self.submitted += 1;
         // Count callbacks before deciding to block. A failure in the queue
         // will be reported by drain. Never hold this mutex across a VT call.
-        let ready = if self.limit.is_some() && self.queue.required(self.submitted).is_some() {
-            self.session.shared.out.lock().unwrap_or_else(PoisonError::into_inner).len() as u64
-        } else {
-            0
-        };
+        let ready = if self.limit.is_some() && self.queue.required(self.submitted).is_some() { self.ready() } else { 0 };
         if let Some(i) = self.queue.force_through(self.submitted, self.returned + ready) {
-            let until = cm_time(time(i)?, self.config.timescale);
+            let until = self.timestamp(i)?;
             // SAFETY: the session is valid.
             require(unsafe { self.session.session.complete_frames(until) }, "to finish earlier frames")?;
         }
@@ -781,13 +795,13 @@ impl VtEncoder {
 
     /// Finish every pending frame and return them.
     pub fn flush(&mut self) -> Result<Vec<VtPacket>, String> {
+        if self.session.drained {
+            return Err("VideoToolbox session already drained".into());
+        }
         // SAFETY: the session is valid; an invalid time means "all pending frames".
         require(unsafe { self.session.session.complete_frames(invalid_time()) }, "to finish the pending frames")?;
-        let packets = self.drain()?;
-        if self.returned != self.submitted {
-            return Err(format!("VideoToolbox returned {} samples for {} pictures after drain", self.returned, self.submitted));
-        }
-        Ok(packets)
+        self.session.drained = true;
+        self.drain()
     }
 
     fn drain(&mut self) -> Result<Vec<VtPacket>, String> {
@@ -799,7 +813,8 @@ impl VtEncoder {
                 Output::Failed(why) => return Err(why),
             }
         }
-        self.returned += packets.len() as u64;
+        self.returned =
+            validate_batch(self.returned..self.submitted, self.config.frame_duration, packets.iter().map(|p| (p.pts, p.dts, p.key)), self.session.drained)?;
         Ok(packets)
     }
 
@@ -818,34 +833,70 @@ mod tests {
     #[test]
     fn only_recycle_released_iosurfaces_under_pressure() {
         for codec in [VtCodec::H264, VtCodec::HevcMain10] {
-            let mut config = Launch::Legacy(None).probe(codec).unwrap();
-            (config.width, config.height) = (128, 72);
-            let attrs = source_attributes(config);
-            let mut raw = std::ptr::null_mut();
-            // SAFETY: the attributes contain the same CF types used to create a session.
-            // The out-pointer stays writable throughout pool creation.
-            let status = unsafe { CVPixelBufferPool::create(None, None, Some(attrs.as_ref()), NonNull::from(&mut raw)) };
-            assert_eq!(status, 0);
-            // SAFETY: a successful Create returns a retained pool.
-            let pool = unsafe { CFRetained::from_raw(NonNull::new(raw).unwrap()) };
-            let queue = Queue::parse(Some("1")).unwrap();
-            let limit = pool_limit(queue.threshold().unwrap());
-            let take = || pooled_buffer(&pool, Some(&limit));
-            let id = |buffer: &CVImageBuffer| CVPixelBufferGetIOSurface(Some(buffer)).unwrap().id();
-            let held = take().unwrap().unwrap();
-            let next = take().unwrap().unwrap();
-            let free_id = id(&next);
-            assert_ne!(id(&held), free_id);
-            assert!(take().unwrap().is_none());
-            let recycled = acquire(1, take, || {
-                drop(next);
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!(id(&recycled), free_id);
-            fill(&recycled, config, Some(Input::Planar(Picture::from(config).grey()))).unwrap();
-            assert!(take().unwrap().is_none());
-            assert_ne!(id(&held), id(&recycled));
+            for (width, height) in [(128, 72), (3840, 2160)] {
+                exercise_pool(codec, width, height);
+            }
         }
+    }
+
+    fn exercise_pool(codec: VtCodec, width: u32, height: u32) {
+        let mut config = Launch::Legacy(None).probe(codec).unwrap();
+        (config.width, config.height) = (width, height);
+        let attrs = source_attributes(config);
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the attributes contain the same CF types used to create a session.
+        // The out-pointer stays writable throughout pool creation.
+        let status = unsafe { CVPixelBufferPool::create(None, None, Some(attrs.as_ref()), NonNull::from(&mut raw)) };
+        assert_eq!(status, 0);
+        // SAFETY: a successful Create returns a retained pool.
+        let pool = unsafe { CFRetained::from_raw(NonNull::new(raw).unwrap()) };
+        let queue = Queue::parse(Some("1")).unwrap();
+        let limit = pool_limit(queue.threshold().unwrap());
+        let take = || pooled_buffer(&pool, Some(&limit));
+        let id = |buffer: &CVImageBuffer| CVPixelBufferGetIOSurface(Some(buffer)).unwrap().id();
+        let held = take().unwrap().unwrap();
+        let next = take().unwrap().unwrap();
+        let free_id = id(&next);
+        assert_ne!(id(&held), free_id);
+        assert!(take().unwrap().is_none());
+        let mut next = Some(next);
+        let recycled = acquire(
+            0..1,
+            take,
+            || 0,
+            |_| {
+                drop(next.take().unwrap());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(id(&recycled), free_id);
+        fill(&recycled, config, Some(Input::Planar(Picture::from(config).grey()))).unwrap();
+        assert!(take().unwrap().is_none());
+        assert_ne!(id(&held), id(&recycled));
+
+        // A third source lets us simulate a retained surface plus two
+        // pending inputs. Only the older input may be recycled.
+        let limit = pool_limit(Queue::parse(Some("2")).unwrap().threshold().unwrap());
+        let take = || pooled_buffer(&pool, Some(&limit));
+        let younger = take().unwrap().unwrap();
+        let mut oldest = Some(recycled);
+        let fresh = acquire(
+            8..10,
+            take,
+            || 0,
+            |until| {
+                assert_eq!(until, Some(8));
+                drop(oldest.take().unwrap());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(oldest.is_none());
+        assert_eq!(id(&fresh), free_id);
+        assert_ne!(id(&fresh), id(&younger));
+        assert_ne!(id(&fresh), id(&held));
+        assert!(take().unwrap().is_none());
+        eprintln!("CoreVideo {codec:?} {width}x{height} recycled only the released surface");
     }
 }

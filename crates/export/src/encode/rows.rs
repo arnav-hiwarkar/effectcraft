@@ -1,0 +1,101 @@
+//! Only for complete 8-bpc CPU canvases. Wait until the shape and input
+//! are known before drawing even one row or allocating the destination.
+use effectcraft_raster::whole;
+use effectcraft_raster::yuv::{Codes420, Frame420, Planes, yuv420_row_pair};
+use effectcraft_render::ByteRows;
+use rayon::prelude::*;
+
+use super::{Input, Pixels};
+
+pub(super) fn pack(input: Input, rows: &ByteRows<'_>, (w, h): (u32, u32)) -> Option<Pixels> {
+    if rows.size() != (w, h) || w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+        return None;
+    }
+    match input {
+        Input::ByteSurface(layout) => Some(Pixels::ByteSurface(layout, layout.pack_rows(rows)?)),
+        Input::Yuv420(to) if !to.dither => {
+            let frame = match to.codes {
+                Codes420::Eight => Frame420::Bits8(planar(rows, |v| whole(v + 0.5) as u8)?),
+                Codes420::Ten => Frame420::Bits10(planar(rows, |v| whole(4.0 * v + 0.5) as u16)?),
+                Codes420::EightMean => return None,
+            };
+            Some(Pixels::Yuv420(to, frame))
+        }
+        _ => None,
+    }
+}
+
+fn planar<T: Default + Copy + Send + Sync>(rows: &ByteRows<'_>, code: impl Fn(f32) -> T + Sync) -> Option<Planes<T>> {
+    let (w, h) = rows.size();
+    let w = w as usize;
+    let n = w.checked_mul(h as usize)?;
+    let mut p = Planes { y: vec![T::default(); n], u: vec![T::default(); n / 4], v: vec![T::default(); n / 4] };
+    // Convert one actual 2×2 cell, including the four chroma additions.
+    let (mut luma, mut cb, mut cr) = ([T::default(); 4], [T::default()], [T::default()]);
+    yuv420_row_pair([rows.background(); 4].as_flattened(), &mut luma, &mut cb, &mut cr, &code);
+    let pairs = p.y.par_chunks_exact_mut(2 * w).zip(p.u.par_chunks_exact_mut(w / 2)).zip(p.v.par_chunks_exact_mut(w / 2));
+    pairs.enumerate().for_each_init(Vec::new, |scratch, (i, ((y, u), v))| {
+        if rows.draw_pair(i, scratch) {
+            yuv420_row_pair(scratch.as_flattened(), y, u, v, &code);
+        } else {
+            y.fill(luma[0]);
+            u.fill(cb[0]);
+            v.fill(cr[0]);
+        }
+    });
+    Some(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::ByteSurface;
+    use effectcraft_color::Label;
+    use effectcraft_project::{Comp, ItemKind, LayerSource, Project, Solid, Value, build};
+    use effectcraft_raster::Pack;
+    use effectcraft_render::{NoFootage, RenderOpts, Renderer};
+    use effectcraft_time::{FrameRate, Tick};
+
+    #[test]
+    fn deferred_card_and_blank_pairs_match_full_draw_at_both_depths() {
+        let mut project = Project::default();
+        let (w, h) = (66, 50);
+        let mut comp = Comp::new(w, h, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let bg = [166.0 / 255.0, 168.0 / 255.0, 0.0];
+        let solid = Solid { width: 20, height: 7, color: [0.1, 0.4, 1.0], pixel_aspect: 1.0 };
+        let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+        let mut layer = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (20, 7), None);
+        layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(63.0);
+        comp.layers.push(layer);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+        let rgba = renderer.comp_frame_cpu_packed(id, Tick::ZERO, Pack::Over(bg));
+        assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[2] > 0));
+        for input in [
+            Input::Yuv420(Codes420::Eight.into()),
+            Input::Yuv420(Codes420::Ten.into()),
+            Input::ByteSurface(ByteSurface::Nv12),
+            Input::ByteSurface(ByteSurface::P010Le),
+        ] {
+            let result = renderer.comp_frame_cpu_packed_with(id, Tick::ZERO, Pack::Over(bg), |rows| pack(input, rows, (w, h)));
+            let expected = input.of_rgba8(rgba.clone(), w, h);
+            match (result.unwrap(), expected) {
+                (Pixels::Yuv420(_, actual), Pixels::Yuv420(_, full)) => assert_eq!(actual, full),
+                (Pixels::ByteSurface(layout, actual), Pixels::ByteSurface(_, full)) => {
+                    assert_eq!(actual, full);
+                    if layout == ByteSurface::P010Le {
+                        let y = u16::from_le_bytes([actual[0], actual[1]]);
+                        // Y8 rounds up at this tie. Rounding in ten-bit units retains two extra codes.
+                        assert_eq!(y, 598 << 6);
+                        assert!(actual.as_chunks::<2>().0.iter().all(|word| word[0] & 63 == 0));
+                    }
+                }
+                _ => panic!("changed plane layout"),
+            }
+        }
+        for input in [Input::Main10 { share_with_gop: false }, Input::Yuv420(Codes420::EightMean.into())] {
+            let result = renderer.comp_frame_cpu_packed_with(id, Tick::ZERO, Pack::Over(bg), |rows| pack(input, rows, (w, h)));
+            assert!(matches!(result, Err(bytes) if bytes == rgba));
+        }
+    }
+}

@@ -1,0 +1,121 @@
+"""Exercise the real paired loop, JSON reader, verdict and exit code without a Rust build."""
+import contextlib
+import hashlib
+import io
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import ci_gate
+from ci_gate import census
+from corpus import FRAMES, expected_plan
+from corpus_report import read
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+class GateTest(unittest.TestCase):
+    def trial(self, change, *, plan_for=expected_plan, receipt_for=None):
+        # Use the pinned producer, substituting only the expensive subprocesses.
+        sources = {name + ".ecproj": digest(name) for name in FRAMES}
+        sources.update({"scene.mp4": digest("audio"), "photo.png": digest("photo")})
+        count = {}
+
+        def export(plan, root, side):
+            scene = plan["scene"]
+            key = (scene, side)
+            i = count[key] = count.get(key, 0) + 1
+            row = dict(ns=100_000 + i * 100, kib=1000, bytes=500, digest=digest(scene + "out"),
+                       cache=0, timing=dict(frames=plan["frames"],
+                                            encoder="built-in software encoder (not a hardware encoder)",
+                                            renderer="Software Rendering (CPU)"))
+            change(scene, side, i, row)
+            return row
+
+        receipt = dict(decoded=digest("decoded"), pcm_sha256=digest("audio"),
+                       alpha_range=[0, 120], first_frame_luma_levels=512)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            stack.enter_context(patch.multiple(census, REPORT=Path(tmp), plan_for=plan_for,
+                                               inputs=lambda: sources, export=export,
+                                               check_output=receipt_for or (lambda *_: receipt)))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            code = ci_gate.run()
+            return code, read(Path(tmp) / "gate.json")
+
+    def test_seeded_slowdown_survives_improvements_elsewhere(self):
+        def seed(scene, side, i, row):
+            if side == "plain":
+                row["ns"] = row["ns"] * (125 if scene == "moving4k" else 50) // 100
+
+        code, report = self.trial(seed)
+        self.assertEqual(code, 1)
+        self.assertGreater(report["including_held"]["ns"]["geomean"], 1)
+        self.assertEqual(list(report["held"]), ["moving4k"])
+        self.assertIn("ns regression", report["held"]["moving4k"][0])
+
+    def test_isolated_outlier_and_exact_boundary_pass(self):
+        def noise(scene, side, i, row):
+            if side == "plain":
+                row["kib"] = 1200
+                if i == 1:
+                    row["ns"] *= 4
+
+        code, report = self.trial(noise)
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["scenes"].keys(), FRAMES.keys())
+
+    def test_memory_majority_and_correctness_holds(self):
+        def corrupt(scene, side, i, row):
+            if side == "plain":
+                if scene == "cards" and i >= 3:
+                    row["kib"] *= 2
+                if scene == "alpha":
+                    row["digest"] = digest("different")
+                if scene == "odd":
+                    row["timing"]["reused_frames"] = 1
+                if scene == "demo":
+                    row["timing"]["gpu_fallback_frames"] = 1
+
+        code, report = self.trial(corrupt)
+        self.assertEqual(code, 1)
+        self.assertEqual(set(report["held"]), {"cards", "alpha", "odd", "demo"})
+
+    def test_partial_run_bad_frame_count_and_wrong_renderer_never_score(self):
+        def broken(scene, side, i, row):
+            if scene == "title" and i == 5:
+                raise RuntimeError("interrupted export")
+            if scene == "moving":
+                row["timing"]["frames"] -= 1
+            if scene == "deep":
+                row["timing"]["renderer"] = "GPU Acceleration"
+
+        code, report = self.trial(broken)
+        self.assertEqual(code, 2)
+        self.assertEqual(set(report["errors"]), {"title", "moving", "deep"})
+        self.assertNotIn("including_held", report)
+
+    def test_incorrect_plan_and_unverified_output_have_no_score(self):
+        def wrong_plan(scene):
+            plan = expected_plan(scene)
+            if scene == "odd":
+                plan["requested"] = [1920, 1080]
+            return plan
+
+        def check(plan, path):
+            if plan["scene"] == "deep":
+                raise ValueError("bad 10-bit decode")
+            return dict(decoded=digest("decoded"), pcm_sha256=digest("audio"),
+                        alpha_range=[0, 120], first_frame_luma_levels=512)
+
+        code, report = self.trial(lambda *_: None, plan_for=wrong_plan, receipt_for=check)
+        self.assertEqual(code, 2)
+        self.assertEqual(set(report["errors"]), {"odd", "deep"})
+        self.assertIn("bad 10-bit decode", report["errors"]["deep"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

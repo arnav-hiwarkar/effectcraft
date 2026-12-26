@@ -115,7 +115,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parallel_pack_matches_ordinary_files_for_deep_odd_alpha_and_rgb() -> Result<()> {
+    fn parallel_pack_matches_ordinary_files_for_deep_odd_alpha_and_rgb() -> std::result::Result<(), Box<dyn std::error::Error>> {
         use crate::{Channels, Comp, Cx, Job, OutputModule, Project, StillOutput, write_still};
         use effectcraft_time::{FrameRate, Tick};
 
@@ -130,9 +130,14 @@ mod tests {
         let mut comp = Comp::new(size.0, size.1, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
         comp.background = [0.1, 0.6, 0.3];
         let id = project.add_item("test", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
-        for (format, channels) in
-            [(OutputFormat::PngSequence, Channels::Alpha), (OutputFormat::PngSequence, Channels::Rgb), (OutputFormat::ExrSequence, Channels::Rgba)]
-        {
+        for (format, channels) in [
+            (OutputFormat::PngSequence, Channels::Alpha),
+            (OutputFormat::PngSequence, Channels::Rgb),
+            (OutputFormat::ExrSequence, Channels::Rgba),
+            (OutputFormat::TargaSequence, Channels::Alpha),
+            (OutputFormat::TargaSequence, Channels::Rgb),
+            (OutputFormat::TargaSequence, Channels::Rgba),
+        ] {
             let output = OutputModule { channels, ..OutputModule::for_format(format) };
             let job = Job {
                 project: &project,
@@ -154,7 +159,13 @@ mod tests {
                 write_still(&cx, &mut buf, img.clone(), cx.comp().ok_or(ExportError::NoComp)?, still)?;
                 Ok(buf.into_inner())
             };
-            assert!(encode(false)? == encode(true)?, "different bytes for {format:?} {channels:?}");
+            let packed = encode(true)?;
+            assert!(encode(false)? == packed, "different bytes for {format:?} {channels:?}");
+            if format == OutputFormat::TargaSequence && channels == Channels::Alpha {
+                let decoded = image::load_from_memory_with_format(&packed, image::ImageFormat::Tga)?.into_luma8();
+                assert_eq!(decoded.dimensions(), size);
+                assert!(decoded.into_raw().iter().zip(&img.data).all(|(&v, p)| v == (p[3] * 255.0).round() as u8));
+            }
         }
         Ok(())
     }

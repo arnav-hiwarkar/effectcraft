@@ -5,6 +5,12 @@ use std::process::ExitCode;
 
 use serde_json::Value;
 
+// Use exactly the decoded software ladder's cubic integrator and overlap policy.
+// This example also runs on platforms where the Linux provider is unavailable.
+#[path = "../../../helpers/software/src/bin/software-bd/curve.rs"]
+mod curve;
+use curve::Point;
+
 const SCENES: [(&str, u64); 12] = [
     ("demo", 300),
     ("title", 180),
@@ -30,18 +36,11 @@ fn hash(v: &Value) -> Result<&str> {
     v.as_str().filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).ok_or("missing SHA-256")
 }
 
-fn median(v: &Value) -> Result<f64> {
+fn median(v: &Value) -> Result<u64> {
     let times = v.as_array().filter(|a| a.len() == 5).ok_or("expected five cold wall times")?;
     let mut ns = times.iter().map(positive).collect::<Result<Vec<_>>>()?;
     ns.sort_unstable();
-    Ok(ns[2] as f64)
-}
-
-struct Point {
-    kbps: u64,
-    log_bytes: f64,
-    log_wall: f64,
-    db: [f64; 3],
+    Ok(ns[2])
 }
 
 fn point(v: &Value, backend: &str, source: &str) -> Result<Point> {
@@ -52,37 +51,42 @@ fn point(v: &Value, backend: &str, source: &str) -> Result<Point> {
     for (out, key) in db.iter_mut().zip(["y", "u", "v"]) {
         *out = v[key].as_f64().filter(|&x| x > 0. && x <= 200.).ok_or("expected finite pooled plane PSNR")?;
     }
-    Ok(Point { kbps: positive(&v["kbps"])?, log_bytes: (positive(&v["video_bytes"])? as f64).ln(), log_wall: median(&v["wall_ns"])?.ln(), db })
+    let kbps = positive(&v["kbps"])?;
+    if !(50..=100_000).contains(&kbps) {
+        return Err("target outside the shared encoder range");
+    }
+    Ok(Point {
+        kbps: kbps as u32,
+        bytes: positive(&v["video_bytes"])?,
+        // Both integrators use only ratios. Keep the same nanosecond scale on
+        // both sides instead of rounding sub-microsecond timing differences.
+        micros: Some(median(&v["wall_ns"])?),
+        quality: db.to_vec(),
+    })
 }
 
 fn curve(v: &Value, backend: &str, source: &str) -> Result<Vec<Point>> {
     let rows = v.as_array().filter(|a| a.len() >= 4).ok_or("need four or more rate points")?;
-    let points = rows.iter().map(|v| point(v, backend, source)).collect::<Result<Vec<_>>>()?;
-    for pair in points.windows(2) {
-        let (a, b) = (&pair[0], &pair[1]);
-        if a.kbps >= b.kbps || a.log_bytes >= b.log_bytes || (0..3).any(|i| a.db[i] >= b.db[i]) {
-            return Err("duplicate, flat or nonmonotone curve");
-        }
-    }
-    Ok(points)
+    rows.iter().map(|v| point(v, backend, source)).collect()
 }
 
 // Integrate piecewise linear log payload and log wall time, clipped to the
 // same quality interval. Identical durations make video bytes a rate proxy.
-fn means(points: &[Point], plane: usize, lo: f64, hi: f64) -> [f64; 2] {
+fn means(points: &[Point], plane: usize, lo: f64, hi: f64) -> Result<[f64; 2]> {
     let mut total = [0.; 2];
     for pair in points.windows(2) {
         let (a, b) = (&pair[0], &pair[1]);
-        let (x, y) = (a.db[plane], b.db[plane]);
+        let (x, y) = (a.quality[plane], b.quality[plane]);
         let (l, h) = (x.max(lo), y.min(hi));
         if l < h {
             let t = ((l - x) + (h - x)) / (2. * (y - x));
             let weight = (h - l) / (hi - lo);
-            total[0] += weight * (a.log_bytes + t * (b.log_bytes - a.log_bytes));
-            total[1] += weight * (a.log_wall + t * (b.log_wall - a.log_wall));
+            let interpolate = |a: u64, b: u64| (1. - t) * (a as f64).ln() + t * (b as f64).ln();
+            total[0] += weight * interpolate(a.bytes, b.bytes);
+            total[1] += weight * interpolate(a.micros.ok_or("missing time")?, b.micros.ok_or("missing time")?);
         }
     }
-    total
+    Ok(total)
 }
 
 // Log speed (conservative across planes) and log rate ratios Y/U/V.
@@ -92,16 +96,18 @@ fn compare(base: &[Point], svt: &[Point]) -> Result<[f64; 4]> {
     }
     let mut result = [f64::INFINITY; 4];
     for plane in 0..3 {
-        let span = |curve: &[Point]| (curve[0].db[plane], curve[curve.len() - 1].db[plane]);
+        let span = |curve: &[Point]| (curve[0].quality[plane], curve[curve.len() - 1].quality[plane]);
+        let cubic = curve::compare(base, svt, plane)?;
+        let (lo, hi) = (cubic.low, cubic.high);
         let ((a, b), (c, d)) = (span(base), span(svt));
-        let (lo, hi) = (a.max(c), b.min(d));
         if hi - lo < 0.5 * (b - a).max(d - c) {
             return Err("insufficient quality overlap");
         }
-        let [bytes, time] = means(base, plane, lo, hi);
-        let [new_bytes, new_time] = means(svt, plane, lo, hi);
-        result[0] = result[0].min(time - new_time);
-        result[plane + 1] = new_bytes - bytes;
+        let [bytes, time] = means(base, plane, lo, hi)?;
+        let [new_bytes, new_time] = means(svt, plane, lo, hi)?;
+        // Take the worse result per scene and plane before aggregation.
+        result[0] = result[0].min(time - new_time).min(cubic.log_speed.ok_or("missing cubic time")?);
+        result[plane + 1] = (new_bytes - bytes).max(cubic.log_rate);
     }
     Ok(result)
 }
@@ -112,7 +118,7 @@ fn scene(v: &Value, name: &str, frames: u64, backend: &str) -> Result<[f64; 4]> 
     if v["width"] != w || v["height"] != h || v["frames"] != frames {
         return Err("wrong geometry or duration");
     }
-    if uhd && median(&v["helper_encode_ns"])? > 1.1 * median(&v["direct_encode_ns"])? {
+    if uhd && u128::from(median(&v["helper_encode_ns"])?) * 10 > u128::from(median(&v["direct_encode_ns"])?) * 11 {
         return Err("4K transport overhead exceeds 10%");
     }
     let source = hash(&v["source"])?;
@@ -130,7 +136,7 @@ fn gate(input: &Value) -> Result<bool> {
     let preset = input["preset"].as_u64().filter(|&p| matches!(p, 4 | 6 | 8 | 10)).ok_or("unknown preset")?;
     let backend = format!("svt-shm-p{preset}@sha256:{}", hash(&input["helper"])?);
     println!("{} on app {} with evidence {}", backend, hash(&input["app"])?, hash(&input["evidence"])?);
-    for key in ["decode", "seek", "metadata", "audio", "faults", "effective_settings", "paired_cold"] {
+    for key in ["decode", "seek", "metadata", "audio", "faults", "effective_settings", "paired_cold", "slot_reuse"] {
         if input["proof"][key] != true {
             return Err("incomplete or failed independent validation");
         }
@@ -191,14 +197,14 @@ mod tests {
         let backend = format!("svt-shm-p8@sha256:{pin}");
         let mut input = json!({
             "preset":8, "helper":pin, "app":"cd".repeat(32), "evidence":"ef".repeat(32),
-            "proof":{"decode":true,"seek":true,"metadata":true,"audio":true,"faults":true,"effective_settings":true,"paired_cold":true},
+            "proof":{"decode":true,"seek":true,"metadata":true,"audio":true,"faults":true,"effective_settings":true,"paired_cold":true,"slot_reuse":true},
             "controls":{"alpha":"declined","deep":"verified-fallback","odd":"declined"}, "scenes":{}
         });
         for (index, (name, frames)) in SCENES.into_iter().enumerate() {
             let uhd = name.ends_with("4k");
             let source = format!("{index:064x}");
             let points = |provider: &str, ns: u64, size: u64| {
-                (1u64..=4)
+                (1u64..=5)
                     .map(|i| {
                         json!({
                             "source":source,"backend":provider,"verified":true,"kbps":i*1000,"video_bytes":size*i,
@@ -242,6 +248,32 @@ mod tests {
             }
             assert_eq!(gate(&input), Ok(false));
         }
+    }
+
+    #[test]
+    fn holds_on_sparse_overlap_or_missing_slot_ownership_proof() {
+        let mut input = evidence();
+        input["proof"]["slot_reuse"] = json!(false);
+        assert!(gate(&input).is_err());
+        let mut input = evidence();
+        for p in input["scenes"]["moving"]["svt"].as_array_mut().unwrap() {
+            // More than half the span overlaps, but only three samples per curve.
+            p["u"] = json!(p["u"].as_f64().unwrap() + 1.1);
+        }
+        assert!(gate(&input).is_err());
+    }
+
+    #[test]
+    fn cubic_rate_can_veto_a_linear_pass() {
+        let mut input = evidence();
+        for (name, _) in SCENES {
+            for (i, p) in input["scenes"][name]["svt"].as_array_mut().unwrap().iter_mut().enumerate() {
+                // The linear log ratio is ln(1.08)/4, just inside the 2% budget.
+                // The cubic endpoint slope increases the area of this bump.
+                p["video_bytes"] = json!(if i == 1 { 2160 } else { 1000 * (i + 1) });
+            }
+        }
+        assert_eq!(gate(&input), Ok(false));
     }
 
     #[test]
