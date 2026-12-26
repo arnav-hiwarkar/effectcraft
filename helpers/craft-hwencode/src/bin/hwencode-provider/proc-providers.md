@@ -47,7 +47,8 @@ no separate vendor property readback or proof of physical execution.
 The helper advertises candidate formats separately. Only a successful live
 probe establishes support for a particular request. All formats require
 progressive limited Rec. 709, even dimensions from 128×128 through 4096×2160
-and a positive bitrate or a negotiated HEVC fixed QP. For `encode.frame`, supply tightly packed Y, U and V
+and a positive bitrate, negotiated HEVC fixed QP or capped HEVC target quality.
+For `encode.frame`, supply tightly packed Y, U and V
 planes in order, with sample dimensions and byte strides. The helper
 interleaves U and V.
 
@@ -79,6 +80,31 @@ checks actual probe and movie slice headers. For NVENC the fixed-QP
 command explicitly disables spatial and temporal AQ alongside lookahead.
 An NVENC `roi` trial is refused. The pipe has no per-picture map or
 independent regional QP evidence. No ROI is requested.
+
+For experimental HEVC target quality, keep the trusted `EFFECTCRAFT_HW_FFMPEG`
+setting above. Leave `EFFECTCRAFT_HW_RATE`, `EFFECTCRAFT_HW_BFRAMES` and
+`EFFECTCRAFT_NVENC_TRIAL` unset. The host pins the provider. Example render options
+for a Main10 project are
+
+```text
+--video-helper nvenc-cq=/absolute/path/to/hwencode-provider --format hevc --profile main10 --rate-control quality --video-quality 70 --keyint 60
+```
+
+The host uses the project HEVC curve as an uncalibrated starting target for VBR
+and requests a peak of 2.5 times the estimated average rate, rounded up. It sends
+no average target. The output may vary in QP. The existing frame count and 5%
+video size checks still gate publication. Static titles may undershoot, noisy
+footage may overshoot, and a late miss aborts the job.
+
+This mode needs the [tpad filter](https://ffmpeg.org/ffmpeg-filters.html#tpad).
+Four sequential encoder sessions compare two targets at the same peak. Each
+receives one textured raw picture expanded into eleven before encoding. The
+first three slice lengths must repeat exactly for each target, including the
+retained session, with more total bytes at the lower target number. Discard
+the probe and require a fresh IDR at movie frame zero. See the
+[wire checks](../../../../../docs/video-helper-protocol.md). A flat or unstable
+response declines the route. Four process starts can dominate short jobs.
+Visual equivalence, actual peak enforcement and export throughput are unmeasured.
 
 The independent candidate planner in `vendor.rs` targets VBR quality
 with positive CQ values. Zero would select automatic quality. Its I/P
