@@ -14,7 +14,7 @@
 //! with a penumbra that grows with the distance between caster and receiver.
 
 use std::collections::HashSet;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use effectcraft_color::{BlendMode, blend_pixel};
 use effectcraft_effects::Buf;
@@ -70,9 +70,10 @@ pub(crate) struct Item<'a> {
     bbox: [i64; 4],
     /// Depth of field left to an accelerator (`buf` is then unblurred and unpadded).
     dof: Option<PlaneDof>,
-    /// Box-halved copies of `buf` for shadow penumbras, built on first use: a wide diffusion
-    /// otherwise samples the caster up to 15 x 15 times per receiver pixel.
-    mips: OnceLock<Vec<Image>>,
+    /// Which 4x4 tiles of `buf` are all clear / all opaque, for shadow penumbras: a wide
+    /// diffusion otherwise samples the caster up to 15 x 15 times per receiver pixel, mostly
+    /// wholly inside or wholly outside it. Built before compositing when a light diffuses.
+    flat: Option<FlatMap>,
 }
 
 /// Depth of field of a plane for an accelerator to apply ([`Plane3d::dof`]): pad the buffer by
@@ -88,54 +89,69 @@ pub struct PlaneDof {
     pub levels: Vec<f32>,
 }
 
-/// Box-halving with transparent edges (outside the image is nothing, not the edge repeated).
-fn half_transparent(src: &Image) -> Image {
-    let (w, h) = (src.width.div_ceil(2).max(1), src.height.div_ceil(2).max(1));
-    let mut out = Image::new(w, h);
-    out.rows_mut().for_each(|(y, row)| {
-        for (x, px) in row.iter_mut().enumerate() {
-            let mut acc = [0.0f32; 4];
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let p = src.get(2 * x as i64 + dx, 2 * y as i64 + dy);
-                    for c in 0..4 {
-                        acc[c] += p[c];
+/// 4x4 tiles of a caster buffer: 1 = every alpha 0, 2 = every alpha 1, 0 = mixed.
+struct FlatMap {
+    cols: usize,
+    tiles: Vec<u8>,
+    /// Every colour channel finite (a solid tile's colour is then never read).
+    finite_rgb: bool,
+}
+
+impl FlatMap {
+    fn new(img: &Image) -> FlatMap {
+        let (w, h) = (img.width as usize, img.height as usize);
+        let cols = w.div_ceil(4);
+        let tiles = (0..cols * h.div_ceil(4))
+            .into_par_iter()
+            .map(|t| {
+                let (tx, ty) = (t % cols * 4, t / cols * 4);
+                let (mut clear, mut solid) = (true, true);
+                for y in ty..(ty + 4).min(h) {
+                    for p in &img.data[y * w + tx..y * w + (tx + 4).min(w)] {
+                        clear &= p[3] == 0.0;
+                        solid &= p[3] == 1.0;
                     }
                 }
-            }
-            *px = acc.map(|v| v * 0.25);
+                if clear {
+                    1
+                } else if solid {
+                    2
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let finite_rgb = img.data.par_iter().all(|p| p[..3].iter().all(|c| c.is_finite()));
+        FlatMap { cols, tiles, finite_rgb }
+    }
+
+    /// 1 / 2 when every tile touching texels `[x0, x1) x [y0, y1)` is clear / solid. Outside
+    /// the buffer is clear, never solid.
+    fn over(&self, img: &Image, x0: i64, y0: i64, x1: i64, y1: i64) -> u8 {
+        let (w, h) = (img.width as i64, img.height as i64);
+        if x1 <= 0 || y1 <= 0 || x0 >= w || y0 >= h {
+            return 1;
         }
-    });
-    out
+        let solid_possible = x0 >= 0 && y0 >= 0 && x1 <= w && y1 <= h;
+        let (mut clear, mut solid) = (true, solid_possible);
+        for ty in (y0.max(0) / 4)..=((y1.min(h) - 1) / 4) {
+            for tx in (x0.max(0) / 4)..=((x1.min(w) - 1) / 4) {
+                let t = self.tiles[ty as usize * self.cols + tx as usize];
+                clear &= t == 1;
+                solid &= t == 2;
+            }
+        }
+        if clear {
+            1
+        } else if solid {
+            2
+        } else {
+            0
+        }
+    }
 }
 
 impl Item<'_> {
-    /// The caster's average colour over a square of side about `side` buffer pixels at layer
-    /// `(u, v)`, from a box-halved copy: what the penumbra's grid of samples averages, in one
-    /// sample. `None` for a buffer too large to halve (the grid then runs as before).
-    fn texel_box(&self, u: f64, v: f64, side: f64) -> Option<Px> {
-        if self.buf.img.data.len() > 8_000_000 {
-            return None;
-        }
-        let mips = self.mips.get_or_init(|| {
-            let mut levels = Vec::new();
-            let mut cur = &self.buf.img;
-            while levels.len() < 6 && cur.width > 1 && cur.height > 1 {
-                levels.push(half_transparent(cur));
-                cur = levels.last().unwrap();
-            }
-            levels
-        });
-        if mips.is_empty() {
-            return None;
-        }
-        let level = (side.log2().floor() as usize).clamp(1, mips.len());
-        let b = (1usize << level) as f64;
-        let x = (u * self.buf.scale + self.buf.offset[0]) / b;
-        let y = (v * self.buf.scale + self.buf.offset[1]) / b;
-        Some(mips[level - 1].sample_bilinear(x, y))
-    }
-
     #[inline]
     fn texel(&self, u: f64, v: f64) -> Px {
         let x = u * self.buf.scale + self.buf.offset[0];
@@ -402,7 +418,7 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
         bounds,
         bbox,
         dof: plane_dof,
-        mips: OnceLock::new(),
+        flat: None,
     })
 }
 
@@ -597,7 +613,12 @@ pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut
         return;
     }
     let out = (canvas.width, canvas.height);
-    let g = gather(r, ctx, run, out);
+    let mut g = gather(r, ctx, run, out);
+    if r.opts.shadows() && g.lights.iter().any(|l| l.casts_shadows && l.shadow_diffusion > 0.0) {
+        g.items.par_iter_mut().chain(g.extra.par_iter_mut()).filter(|i| i.mat.casts_shadows != 0 && !i.geos.is_empty()).for_each(|i| {
+            i.flat = Some(FlatMap::new(&i.buf.img));
+        });
+    }
     let casters: Vec<&Item> = g.items.iter().chain(g.extra.iter()).filter(|i| r.opts.shadows() && i.mat.casts_shadows != 0 && !i.geos.is_empty()).collect();
     composite(canvas, &g.items, &g.lights, &casters, run[0].id.0 as u32);
     for l in run.iter().filter(|l| r.quality(l) == effectcraft_project::Quality::Wireframe) {
@@ -891,6 +912,39 @@ pub(crate) fn shadow_taps(r_px: f64) -> u32 {
     n | 1
 }
 
+/// The penumbra grid's average alpha when every sample lands on clear or on opaque caster:
+/// `Some(None)` clear, `Some(Some(a))` opaque with the grid's own summed alpha, `None` mixed
+/// (the grid runs). Bit-identical to the grid: clear samples are exactly transparent, opaque
+/// ones exactly alpha 1, and the sum repeats the grid's additions. A transmitting caster's
+/// colour is read, so only clear is taken there; bicubic's wider footprint only for clear.
+fn flat_penumbra(c: &Item, flat: &FlatMap, hx: f64, hy: f64, r: f64) -> Option<Option<f32>> {
+    let n = shadow_taps(r * c.buf.scale);
+    let step = 2.0 * r / n as f64;
+    let h = (n / 2) as i32;
+    // Buffer texels the samples can read: sample centres from hit - h*step to hit + h*step,
+    // each reading the texels beside its centre (two beside it for bicubic), grown by one.
+    let grow = if c.bicubic { 3 } else { 2 };
+    let rect = |hit: f64, offset: f64| {
+        let lo = (hit - f64::from(h) * step) * c.buf.scale + offset;
+        let hi = (hit + f64::from(h) * step) * c.buf.scale + offset;
+        ((lo - 0.5).floor() as i64 - grow, (hi - 0.5).floor() as i64 + 1 + grow)
+    };
+    let (x0, x1) = rect(hx, c.buf.offset[0]);
+    let (y0, y1) = rect(hy, c.buf.offset[1]);
+    match flat.over(&c.buf.img, x0, y0, x1, y1) {
+        1 => Some(None),
+        2 if !c.bicubic && c.mat.light_transmission == 0.0 && flat.finite_rgb => {
+            let w = 1.0 / (n * n) as f32;
+            let mut a = 0.0f32;
+            for _ in 0..n * n {
+                a += w;
+            }
+            Some(Some(a))
+        }
+        _ => None,
+    }
+}
+
 /// RGB transmittance of light `l` reaching `p` past caster `c` (1 = unoccluded).
 fn occlusion(c: &Item, p: Vec3, l: &LightState) -> [f32; 3] {
     const FAR: f64 = 1.0e6;
@@ -917,10 +971,13 @@ fn occlusion(c: &Item, p: Vec3, l: &LightState) -> [f32; 3] {
     let mut px = [0.0f32; 4];
     if r * c.buf.scale < 0.5 {
         px = c.texel(hit.x, hit.y);
-    } else if r * c.buf.scale >= 3.0
-        && let Some(avg) = c.texel_box(hit.x, hit.y, 2.0 * r * c.buf.scale)
+    } else if let Some(flat) = &c.flat
+        && let Some(avg) = flat_penumbra(c, flat, hit.x, hit.y, r)
     {
-        px = avg;
+        match avg {
+            None => return [1.0; 3],
+            Some(a) => px = [0.0, 0.0, 0.0, a],
+        }
     } else {
         // Box filter over the penumbra square: n × n cell centres, dense enough that a wide
         // diffusion blurs the caster instead of stamping copies of it (#2444).
