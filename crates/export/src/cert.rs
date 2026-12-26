@@ -477,6 +477,17 @@ impl ExactBatch {
     }
 
     pub(crate) fn for_splice(cx: &crate::Cx<'_>, frames: &[u64]) -> Option<Self> {
+        use effectcraft_project::render_queue::{OutputFormat, RateControlMode};
+
+        // Only the HEVC mux path can suspend disk capture while emitting
+        // an undrawn group. Other callers must still be detached.
+        let queued_hevc = cx.splice_replay
+            && cx.output.format == OutputFormat::Hevc
+            && cx.output.codec.rate_control == RateControlMode::Quality
+            && cx.job.sink.is_none();
+        if !queued_hevc && !detached(cx.job) {
+            return None;
+        }
         Self::for_movie(cx, None, frames, true)
     }
 
@@ -485,8 +496,7 @@ impl ExactBatch {
             return None;
         }
         let job = cx.job;
-        // Replayed packets would leave the disk cache without their pictures' records.
-        if (splice && !detached(job)) || cx.choice()?.renderer != crate::JobRenderer::Cpu {
+        if cx.choice()?.renderer != crate::JobRenderer::Cpu {
             return None;
         }
         let comp = job.project.comp(job.comp)?;

@@ -23,7 +23,7 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |---|---|
 |Exact holds|Yes, once the job has settled on the CPU. Each reused picture passes on the record of the files it was drawn from.|
 |Tiles, card holds|Yes, on the same terms.|
-|HEVC period and splice replay|Generated solids only, once the CPU is selected and the disk cache has no reusable part of this movie. See [closed groups](m5-loop.md).|
+|HEVC period and splice replay|Eligible generated artwork, once the CPU is selected and the disk cache has no reusable part of this movie. See [closed groups](m5-loop.md).|
 |Affine holds|No. They need a job with no GPU and no disk cache.|
 |PNG cycles, matte reuse|No. They need a job with no disk cache.|
 |Effect plan, AAC worker|Neither condition stops them.|
