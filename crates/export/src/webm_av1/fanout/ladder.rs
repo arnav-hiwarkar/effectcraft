@@ -12,7 +12,7 @@ use effectcraft_raster::Image;
 use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::{IndexedParallelIterator, IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
 
-use super::{Block, MAX_GROUP_BYTES, StagedWebm, Writer, frame_ms, same_picture, targets, video_track};
+use super::{Block, MAX_GROUP_BYTES, StagedWebm, Writer, file_targets, frame_ms, same_picture, video_track};
 use crate::credits::{self, Permit, Stage};
 use crate::encode::{Input, Packet, Pixels, VideoEncoder, output_codes};
 use crate::hevc_av1::Av1;
@@ -30,7 +30,7 @@ fn rated(output: &OutputModule) -> bool {
     webm_av1(output) && output.codec.rate_control == RateControlMode::Bitrate && output.bitrate_kbps >= 50
 }
 
-fn compatible(leader: &OutputModule, other: &OutputModule, retained: bool) -> bool {
+fn compatible(leader: &OutputModule, other: &OutputModule, copies_only: bool) -> bool {
     // Parallel quality GOPs and cache hits can bypass picture() entirely.
     // Only exact video copies can consume their completed groups.
     if leader.codec.rate_control == RateControlMode::Quality {
@@ -39,7 +39,7 @@ fn compatible(leader: &OutputModule, other: &OutputModule, retained: bool) -> bo
     if !rated(leader) || !rated(other) {
         return false;
     }
-    if retained {
+    if copies_only {
         return same_picture(leader, other);
     }
     let projected = OutputModule { bitrate_kbps: other.bitrate_kbps, resize: other.resize, ..leader.clone() };
@@ -331,10 +331,19 @@ impl Ladder<'_> {
 }
 
 impl Renditions for Ladder<'_> {
-    fn open(&mut self, job: &Cx, video_track: &[u8]) {
+    fn open(&mut self, job: &Cx, video_track: &[u8], live: bool) {
         let mut room = job.free_memory().map_or(320 << 20, |bytes| (bytes / 4).min(320 << 20));
         for index in 0..self.targets.len() {
             if stopped(job) {
+                break;
+            }
+            let output = self.targets[index].0;
+            if !live && !same_picture(job.output, output) {
+                log::info!("AV1 ladder stopped at a different video recipe during leader replay");
+                break;
+            }
+            if job.output.resize != output.resize && !job.ladder_resize_compatible(output) {
+                log::info!("AV1 ladder kept the device conversion for a different resize");
                 break;
             }
             match self.open_rung(job, video_track, index, &mut room) {
@@ -356,7 +365,7 @@ impl Renditions for Ladder<'_> {
     fn prepare(&mut self, job: &Cx, comp: &Comp, first: u64, input: Input, size: (u32, u32)) -> Result<Arc<Pixels>> {
         let pose = self.poses.representative(job, first, self.total);
         if let Some(owner) = pose
-            && let Some(leader) = self.poses.restore(owner, &mut self.scales)
+            && let Some(leader) = self.poses.restore(job, owner, first, &mut self.scales)
         {
             return Ok(leader);
         }
@@ -370,7 +379,7 @@ impl Renditions for Ladder<'_> {
             && job.sound()
             && !stopped(job)
         {
-            self.poses.save(owner, first, &leader, &self.scales);
+            self.poses.save(job, owner, first, &leader, &self.scales);
         }
         Ok(leader)
     }
@@ -573,7 +582,14 @@ async fn run(
 ) -> Result<(Report, Vec<StagedWebm>)> {
     let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
     let total = job.settings.frame_count(comp);
-    let targets = targets(job, followers, total, |leader, other| compatible(leader, other, job.options.kept.is_some()));
+    // A native queue shares the renderer decision across output modules.
+    // Keep the packet-only contract for isolated calls with disk history.
+    let copies_only = job.options.kept.is_some() && job.options.renderer.is_none();
+    let targets = if effectcraft_render::passes::is_deferred(job.accel) || (job.options.storage.is_some() && job.settings.storage_overflow) {
+        Vec::new()
+    } else {
+        file_targets(job, followers, total, |leader, other| compatible(leader, other, copies_only))
+    };
     // Use identical reconstruction for a leader, a follower and its solo
     // retry. Never look up ordinary encoded history for reconstructed frames.
     let superres = superres

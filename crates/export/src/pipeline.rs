@@ -3141,8 +3141,38 @@ impl<'a> Cx<'a> {
         self.comp().map(|c| self.job.settings.effective_scale(c)).unwrap_or_else(|| self.job.settings.resolution.clamp(0.01, 4.0))
     }
 
+    /// A scaled ladder branches from the float canvas. Do not silently replace
+    /// direct GPU plane conversion or a device resize with the CPU packer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn ladder_resize_compatible(&self, other: &OutputModule) -> bool {
+        let Some(comp) = self.comp() else { return false };
+        if self.choice().is_none() {
+            // Match the first single-frame ladder draw. The normal probe sets
+            // the queue's shared choice, including its short-job GPU rule.
+            self.timed(Stage::Render, || {
+                let draw = |k, on| effectcraft_render::passes::block_on(self.render_region(comp, k, on));
+                drop(self.probe(&[0], &draw));
+            });
+        }
+        if self.backend() == crate::JobRenderer::Cpu || self.job.accel.is_none() {
+            return true;
+        }
+        if self.output.channels != Channels::Rgb || self.settings.field_render != FieldRender::Off {
+            return true;
+        }
+        // Both recipes have the same crop, depth and profile. Match the
+        // exclusions in takes_planes, plane_source and packed_resize.
+        let scale = self.output_scale();
+        let (w, h) = effectcraft_render::frame_size(comp.width, comp.height, scale);
+        let logged = self.kept.get().is_some();
+        let deep = self.project.settings.bit_depth != BitDepth::Bpc8 && self.output.codec.profile == effectcraft_project::render_queue::CodecProfile::Main10;
+        self.output.crop.edges(w, h, scale) != (0, 0, 0, 0)
+            || (deep && logged)
+            || (self.output.resize.enabled && other.resize.enabled && (!self.gpu_planar_resize || logged))
+    }
+
     /// Software ladders need the woven, cropped image before any output
-    /// resize. Their admission excludes accelerators and per-frame logging.
+    /// resize. Their admission excludes deferred readback and per-frame logging.
     pub(crate) fn ladder_source(&self, comp: &Comp, i: u64) -> Option<Image> {
         self.timed(Stage::Render, || {
             let render = |k, on| effectcraft_render::passes::block_on(self.render_region(comp, k, on));

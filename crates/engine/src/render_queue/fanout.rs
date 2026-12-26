@@ -27,8 +27,8 @@ pub(super) fn enabled(work: &Work) -> bool {
 
 /// A separate opt-in from disk history. MP4 companions use exactly the
 /// samples accepted by the leader, including validated cached samples.
-/// With retained history the WebM exporter can share the leader's packets,
-/// but cannot start other encoders that would need the skipped images.
+/// WebM decides whether images will be available after looking up the
+/// leader's complete bitrate history. The queue shares its renderer choice.
 pub(super) struct Stages {
     packets: bool,
     ladder: bool,
@@ -84,7 +84,7 @@ impl Stages {
         if job.item.output.format == OutputFormat::Av1 && needs_reconstruction(job.project, next) {
             return None;
         }
-        if next.item.output.format == OutputFormat::Av1 {
+        if next.item.output.format == OutputFormat::Av1 || job.item.output.format == OutputFormat::WebM {
             // Only the leader renders. Never block on deferred GPU readback
             // or bypass quota-based routing for an independent destination.
             if effectcraft_render::passes::is_deferred(job.accel) || (job.storage.is_some() && job.item.settings.storage_overflow) {

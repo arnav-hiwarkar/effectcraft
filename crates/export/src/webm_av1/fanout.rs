@@ -377,7 +377,7 @@ fn file_targets<'a>(
         && !job.settings.skip_existing
         && !options.staged_timeline
         && options.hardware.is_none()
-        // The WebM ladder restricts retained jobs to exact video matches.
+        // The WebM ladder gates independent rates on a fully live stream.
         && (options.kept.is_none() || matches!(job.output.format, OutputFormat::Av1 | OutputFormat::WebM) || job.output.format.is_audio_only())
         && job.sink.is_none()
         && fresh(job.path)
