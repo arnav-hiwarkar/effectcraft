@@ -94,3 +94,46 @@ pub(super) fn append(
     }
     Some(columns as u32)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{SIDE, append};
+
+    #[test]
+    fn odd_frame_cells_keep_the_direct_loop_order_and_caster_prefix() {
+        let (w, h) = (193, 97);
+        let mut planes = vec![(1, [-2, -5, 204, 120]), (3, [192, 96, 193, 97]), (4, [0, 0, 16, 16]), (5, [16, 16, 32, 32])];
+        // Gaps in the plane ids stand for non-drawing shadow casters.
+        for i in 0..80 {
+            let (x, y) = (i * 53 % 201 - 4, i * 29 % 101 - 2);
+            planes.push((7 + i as usize * 2, [x, y, x + 9, y + 6]));
+        }
+        let prefix = [0u32, 2, 6];
+        let mut bytes: Vec<_> = prefix.into_iter().flat_map(u32::to_le_bytes).collect();
+        let original = bytes.clone();
+        let columns = append(&mut bytes, (w, h), planes.iter().copied(), u64::MAX).unwrap();
+        let words: Vec<_> = bytes.chunks_exact(4).map(|v| u32::from_le_bytes(v.try_into().unwrap())).collect();
+        assert_eq!(&words[..prefix.len()], &prefix);
+        for ty in 0..h.div_ceil(SIDE) {
+            for tx in 0..columns {
+                let x = i64::from(tx * SIDE);
+                let y = i64::from(ty * SIDE);
+                let right = i64::from(((tx + 1) * SIDE).min(w));
+                let bottom = i64::from(((ty + 1) * SIDE).min(h));
+                let expected: Vec<_> = planes
+                    .iter()
+                    .filter(|(_, b)| b[0] < right && x < b[2] && b[1] < bottom && y < b[3])
+                    .map(|(i, _)| *i as u32)
+                    .collect();
+                let at = prefix.len() + (ty * columns + tx) as usize;
+                assert_eq!(&words[words[at] as usize..words[at + 1] as usize], expected.as_slice());
+            }
+        }
+        let mut short = original.clone();
+        assert!(append(&mut short, (w, h), planes.iter().copied(), bytes.len() as u64 - 1).is_none());
+        assert_eq!(short, original);
+        let dense = (0..20).map(|i| (i, [0, 0, i64::from(w), i64::from(h)]));
+        assert!(append(&mut short, (w, h), dense, u64::MAX).is_none());
+        assert_eq!(short, original);
+    }
+}

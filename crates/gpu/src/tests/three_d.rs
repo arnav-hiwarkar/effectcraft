@@ -473,3 +473,45 @@ fn classic_3d_runs_render_on_the_cpu_without_the_kernel() {
         check(&format!("classic 3D without its kernel {depth:?}"), Some(d), 0.0);
     }
 }
+
+#[test]
+fn sparse_cards_over_a_background_stay_on_gpu_and_match_direct_subruns() {
+    let Some(g) = gpu() else { return };
+    if !g.context().has_kernel("classic3d") {
+        return;
+    }
+    let mut s = scene(BitDepth::Bpc32);
+    let background = three_d(s.solid([0.1, 0.2, 0.3], W, H), [80.0, 50.0, 0.0], 0.0);
+    s.push(background);
+    for j in 0..5 {
+        for i in 0..8 {
+            let pos = [10.0 + 20.0 * i as f64, 10.0 + 20.0 * j as f64, 0.0];
+            let mut card = three_d(s.solid([0.9, 0.4, 0.3], 8, 8), pos, 0.0);
+            set(&mut card, "transform/opacity", Value::Scalar(75.0));
+            if i % 2 != 0 {
+                card.blend_mode = BlendMode::Dissolve;
+            }
+            s.push(card);
+        }
+    }
+    let r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+    let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
+    let mut run = r.prepare_3d_run_windowed(&ctx, &r.visible_layers(&ctx), (W, H)).unwrap();
+    assert!(run.planes.len() > 32 && run.lights.is_empty());
+    // Leave a non-empty caster prefix before the tile offsets.
+    run.casters = vec![0];
+    let mut e = crate::context::Enc::new(g.context());
+    let blank = e.image(W, H);
+    let indexed = crate::classic3d::draw_run(&mut e, &run, &blank).expect("only two planes can overlap");
+    let a = e.download(&indexed).unwrap();
+    // Coplanar stack order, no lights and no intermediate quantisation.
+    // Short subruns exercise the direct shader loop with the same seed.
+    let mut canvas = blank;
+    for batch in run.planes.chunks(6) {
+        let part = effectcraft_render::three_d::Run3d { planes: batch.to_vec(), lights: vec![], casters: vec![], seed: run.seed };
+        canvas = crate::classic3d::draw_run(&mut e, &part, &canvas).unwrap();
+    }
+    let b = e.download(&canvas).unwrap();
+    assert!(b.get(10, 10)[0] > b.get(0, 0)[0]);
+    assert_eq!(a.data, b.data);
+}
