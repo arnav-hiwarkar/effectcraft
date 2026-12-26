@@ -242,6 +242,61 @@ fn the_gpu_draws_classic_3d_runs_itself() {
     assert!(d.over * 200 <= d.total, "{d:?}");
 }
 
+#[test]
+fn moving_text_reuses_only_submitted_atlases_and_repaints_changed_ink() {
+    let Some(g) = gpu() else { return };
+    let device = g.context().without_kernel("pointwise");
+    if !device.has_kernel("classic3d") {
+        return;
+    }
+    device.set_upload_budget(16 << 20);
+    let cache = effectcraft_render::LayerCache::new(8 << 20);
+    let mut s = scene(BitDepth::Bpc32);
+    let mut title = build::layer(&mut s.p, &s.comp, "Title", LayerSource::Text, (W, H), None);
+    let mut doc = effectcraft_keyframe::TextDoc { text: "AB".into(), size: 32.0, fill: [1.0, 0.3, 0.0, 0.75], ..Default::default() };
+    set(&mut title, "text/sourceText", Value::Text(Box::new(doc.clone())));
+    set(&mut title, "text/perChar3d", Value::Bool(true));
+    s.push(three_d(title, [40.0, 55.0, 0.0], 0.0));
+
+    let prepare = |s: &Scene, cached: bool| {
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: false, ..Default::default() });
+        r.cache = cached.then_some(&cache);
+        let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
+        r.prepare_3d_run(&ctx, &r.visible_layers(&ctx), (W, H)).unwrap()
+    };
+    let render = |run: &effectcraft_render::three_d::Run3d| {
+        let mut e = crate::context::Enc::new(&device);
+        let canvas = e.image(W, H);
+        let out = crate::classic3d::draw_run(&mut e, run, &canvas).unwrap();
+        e.download(&out).unwrap()
+    };
+    let first = prepare(&s, true);
+    assert!(first.planes.len() > 1);
+    {
+        let mut abandoned = crate::context::Enc::new(&device);
+        let canvas = abandoned.image(W, H);
+        crate::classic3d::draw_run(&mut abandoned, &first, &canvas).unwrap();
+        assert!(abandoned.atlas.is_some());
+    }
+    assert!(device.plane_atlas().is_none());
+    let original = render(&first);
+    let atlas = device.plane_atlas().unwrap();
+    let uploads = device.transfer_stats().uploads;
+    set(&mut s.p.comp_mut(s.cid).unwrap().layers[0], "transform/position", Value::Vec3([56.5, 60.0, 0.0]));
+    let moved = render(&prepare(&s, true));
+    assert_ne!(original.data, moved.data);
+    assert!(Arc::ptr_eq(&atlas, &device.plane_atlas().unwrap()));
+    assert_eq!(uploads, device.transfer_stats().uploads);
+    doc.fill = [0.1, 0.25, 1.0, 0.5];
+    set(&mut s.p.comp_mut(s.cid).unwrap().layers[0], "text/sourceText", Value::Text(Box::new(doc)));
+    let recoloured = render(&prepare(&s, true));
+    assert_ne!(moved.data, recoloured.data);
+    assert!(!Arc::ptr_eq(&atlas, &device.plane_atlas().unwrap()));
+    device.clear_uploads();
+    assert!(device.plane_atlas().is_none());
+    assert_eq!(recoloured.data, render(&prepare(&s, false)).data);
+}
+
 /// Classic 3D bokeh depth of field runs on the GPU: iris shapes, highlights, fringe, Fast
 /// Rectangle and a tilted plane (progressive blur) match the CPU.
 #[test]
