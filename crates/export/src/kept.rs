@@ -27,6 +27,8 @@ use rayon::prelude::*;
 use crate::{Cx, Job, JobRenderer};
 
 mod merkle;
+#[cfg(not(target_arch = "wasm32"))]
+mod segment;
 
 /// Changes with how pieces are cut and put together.
 const VERSION: &str = "export-2";
@@ -70,6 +72,8 @@ pub(crate) struct Kept<'a> {
     replay_sources: OnceLock<Sources>,
     #[cfg(not(target_arch = "wasm32"))]
     epoch: history::Epoch,
+    #[cfg(not(target_arch = "wasm32"))]
+    segments: Mutex<segment::Proofs>,
     cache: &'a DiskCache,
     build: u128,
     started: SystemTime,
@@ -126,6 +130,8 @@ impl<'a> Kept<'a> {
             replay_sources: OnceLock::new(),
             #[cfg(not(target_arch = "wasm32"))]
             epoch: cache.history_epoch(),
+            #[cfg(not(target_arch = "wasm32"))]
+            segments: Mutex::default(),
             cache,
             build: build()?,
             started: SystemTime::now(),
@@ -137,8 +143,13 @@ impl<'a> Kept<'a> {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn replay_valid_revision(&self) -> bool {
+        self.revision.as_ref().is_none_or(crate::speculate::Revision::current)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn replay_valid(&self) -> bool {
-        self.revision.as_ref().is_none_or(crate::speculate::Revision::current) && self.replay_sources.get().is_none_or(|sources| sources.unchanged(self.cache))
+        self.replay_sources.get().is_none_or(|sources| sources.unchanged(self.cache)) && lock(&self.segments).valid(self.cache) && self.replay_valid_revision()
     }
 
     /// Where a frame notes the files it reads.
@@ -1013,12 +1024,14 @@ pub(crate) struct Part<'r> {
     pub unit: Option<&'r mut EncodedUnit>,
     #[cfg(not(target_arch = "wasm32"))]
     file: Option<&'r mut HistoryReader>,
+    #[cfg(not(target_arch = "wasm32"))]
+    segment: Option<segment::Delivery<'r>>,
 }
 
 impl Part<'_> {
     pub fn replay(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.file.is_some() {
+        if self.file.is_some() || self.segment.is_some() {
             return true;
         }
         self.unit.is_some()
@@ -1027,6 +1040,10 @@ impl Part<'_> {
     /// MP4 and MOV consume the whole part in decode order. Never replace a
     /// partial replay with newly encoded samples after a late failure.
     pub fn write_packets(&mut self, mut write: impl FnMut(u64, &EncodedPacket) -> crate::Result<()>) -> crate::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(segment) = self.segment.take() {
+            return segment.write(write);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(reader) = self.file.as_mut() {
             for i in 0..self.end - self.start {
@@ -1054,6 +1071,8 @@ pub(crate) struct Runs<'s, 'c, 'a> {
     unit: Option<EncodedUnit>,
     #[cfg(not(target_arch = "wasm32"))]
     file: Option<Box<HistoryReader>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    segment: Option<Box<segment::Segment>>,
     /// Frames of the run at `now` are still to make.
     making: bool,
 }
@@ -1089,6 +1108,8 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
             unit: None,
             #[cfg(not(target_arch = "wasm32"))]
             file,
+            #[cfg(not(target_arch = "wasm32"))]
+            segment: None,
             making: false,
         }
     }
@@ -1096,7 +1117,7 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
     fn uses_file(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.file.is_some()
+            self.file.is_some() || self.segment.is_some()
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -1106,6 +1127,9 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn finish_file(&mut self) -> crate::Result<()> {
+        if self.segment.is_some() {
+            return Err(crate::io("incomplete cached segment replay"));
+        }
         if let Some(reader) = self.file.take() {
             let stream = self.stream.ok_or_else(|| crate::io("missing cached history"))?;
             let sources = reader.finish(stream.kept.cache).map_err(crate::io)?;
@@ -1142,10 +1166,25 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
             unit: self.unit.as_mut(),
             #[cfg(not(target_arch = "wasm32"))]
             file: self.file.as_deref_mut(),
+            #[cfg(not(target_arch = "wasm32"))]
+            segment: if self.segment.is_some() {
+                self.stream.map(|s| segment::Delivery { slot: &mut self.segment, kept: s.kept })
+            } else {
+                None
+            },
         }
     }
 
     fn take(&mut self, stream: &Stream, piece: &Piece) -> Option<EncodedUnit> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if stream.independent() && !stream.cx.job.options.staged_timeline {
+            let segment = stream.segment(*piece)?;
+            if segment.large() && stream.segment_spill() {
+                self.segment = Some(segment);
+                return None;
+            }
+            return segment.buffered(stream.kept);
+        }
         if self.read.is_empty() {
             let next = self.pieces.iter().take_while(|p| matches!(p, Piece::Kept { .. })).take(self.ahead - 1);
             let batch = stream.schedule(std::iter::once(piece).chain(next).copied().map(Some));
