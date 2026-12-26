@@ -44,20 +44,31 @@ pub(crate) fn main10_region(
         return None;
     }
     let (top, left, _, _) = edges;
+    let extent = crate::pipeline::crop_extent(img, edges);
+    if !resize.enabled || extent == (w, h) {
+        return unscaled(img, bg, (left, top), (w, h), coded);
+    }
+    if resize.quality != ResizeQuality::High || crate::pipeline::needs_box(extent, (w, h)) {
+        return None;
+    }
+    // A float zoom may need to release the original image before making
+    // its destination. This writer retains only the final coded planes.
+    // Compare the live pixel buffers, including odd chroma dimensions.
+    let pixels = |(x, y): (u32, u32)| u128::from(x) * u128::from(y);
+    if pixels((img.width, img.height)) > pixels((w, h)) && pixels(extent) < pixels((w, h)) {
+        let words = pixels(coded) + 2 * pixels((coded.0.div_ceil(2), coded.1.div_ceil(2)));
+        if words * size_of::<u16>() as u128 > pixels(extent) * size_of::<effectcraft_raster::Px>() as u128 {
+            return None;
+        }
+    }
     let over = over_background(bg);
     let inside = |x: usize, y: usize| x < w as usize && y < h as usize;
     // Blend only after filtering premultiplied RGBA. Taps outside the
     // crop see transparent black even if the original canvas continues.
-    if resize.enabled && (edges != (0, 0, 0, 0) || (w, h) != (img.width, img.height)) {
-        if resize.quality != ResizeQuality::High {
-            return None;
-        }
-        let plan = crate::pipeline::cropped_bicubic(img, edges, (w, h))?;
-        let active = |row| plan.active_columns(row);
-        let margins = Margins::new((w, h), over([0.0; 4]), &active);
-        return planes(coded, Some(margins), |x, y| if inside(x, y) { over(plan.sample(x, y)) } else { [0.0; 3] });
-    }
-    unscaled(img, bg, (left, top), (w, h), coded)
+    let plan = img.bicubic_crop_sampler((left, top), extent, (w, h))?;
+    let active = |row| plan.active_columns(row);
+    let margins = Margins::new((w, h), over([0.0; 4]), &active);
+    planes(coded, Some(margins), |x, y| if inside(x, y) { over(plan.sample(x, y)) } else { [0.0; 3] })
 }
 
 /// Source coordinates of visible pixel (0, 0) can be negative when the
@@ -194,6 +205,35 @@ mod tests {
     use super::*;
     use crate::deep::Source;
     use effectcraft_project::render_queue::{AlphaMode, Channels};
+
+    #[test]
+    fn identity_and_bounded_zoom_use_the_cropped_grid_before_codec_fit() {
+        let mut src = Image::filled(111, 77, [4.0, 0.0, 0.0, 1.0]);
+        let bg = [0.4, 0.3, 0.1];
+        for y in 9..30 {
+            for x in 8..39 {
+                // Filtering an identity would clamp negative red before
+                // background compositing, even at exact pixel centres.
+                src.set(x, y, [-0.1, 0.65, 0.2, (x + y) as f32 / 80.0]);
+            }
+        }
+        let crop = src.crop(8, 9, 31, 21);
+        let pack = |width, height| {
+            let resize = Resize { enabled: true, width, height, lock_aspect: false, quality: ResizeQuality::High };
+            main10_region(&src, bg, resize, (9, 8, 47, 72), (width, height), (width + 1, height + 1))
+        };
+        for (w, h) in [(31, 21), (61, 39)] {
+            let actual = pack(w, h).expect("coded planes fit within the omitted crop");
+            let staged = if (w, h) == (crop.width, crop.height) { crop.clone() } else { crop.resize_bicubic(w, h) };
+            let source = Source { img: &staged, channels: Channels::Rgb, mode: AlphaMode::Straight, bg };
+            let mut y = vec![0; ((w + 1) * (h + 1)) as usize];
+            let mut u = vec![0; y.len() / 4];
+            let mut v = u.clone();
+            source.pack::<2, 2>((w + 1) as usize, &mut y, &mut u, &mut v);
+            assert_eq!((actual.y, actual.u, actual.v), (y, u, v));
+        }
+        assert!(pack(99, 69).is_none(), "release the large source before a disproportionate zoom");
+    }
 
     #[test]
     fn unscaled_main10_distinguishes_transparent_margins_from_black_codec_blocks() {

@@ -1689,7 +1689,14 @@ fn movie_runs(job: &Cx, comp: &Comp, tracks: &MovieTracks, keyint: u32, encoder:
     // Keep the boundary even if storage is abandoned before reaching it.
     let mut fresh_end = total;
     let mut capture = None;
-    let splice = job.splice_replay;
+    // Native fallback defaults to the generated-solid proof. Explicit
+    // replay controls retain their ordinary precedence. This local choice
+    // does not opt the job into wider certificate or other codec paths.
+    let splice = job.splice_replay
+        || (job.fallback_replay_allowed()
+            && std::env::var_os("EFFECTCRAFT_SPLICE_REPLAY").is_none()
+            && std::env::var_os("EFFECTCRAFT_PERIOD_REPLAY").is_none()
+            && std::env::var_os("EFFECTCRAFT_TESSERA").is_none());
     // One independently decodable sample per frame. Never mix this
     // in-job packet index with the persistent history's source records.
     if fmt == OutputFormat::ProRes
@@ -1941,6 +1948,9 @@ async fn movie_attempt<'a>(
     let workers = limits.mov;
     let encoders = MovieEncoders { w, h, rate, codes, channels, keyint, even, threads: limits.h264, gop_pool: limits.gop_pool };
     let opening = encoders.start(job, &tracks, workers, external)?;
+    if !using_external && fmt == OutputFormat::Hevc {
+        job.admit_hevc_rows(comp, (w, h));
+    }
     let (plan, stream) = movie_stream(job, comp, &tracks, keyint, even, opening.first()?.as_ref());
     check_movie_stop(job)?;
     let mut runs = Runs::new(stream.as_ref(), total, plan.ahead(window.frames));

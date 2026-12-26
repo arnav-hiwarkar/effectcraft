@@ -4,17 +4,28 @@ Experimental and off by default. This produces separate WebM files. Segmentation
 
 ## Queue setup
 
-Set `EFFECTCRAFT_AV1_LADDER=1` for a native software queue. Use adjacent AV1 WebM modules on one item, strict footage, Errors Only logging and fresh absolute paths in one directory. Keep the same clock, crop, channels, profile, keyframe interval and other video settings. RGB and alpha-only are eligible. Leave split output, Skip Existing, even groups, hardware encoding, GPU rendering, storage quotas and overflow folders off.
+Set `EFFECTCRAFT_AV1_LADDER=1` for a native queue using software AV1 encoding. Use adjacent AV1 WebM modules on one item, Errors Only logging and fresh absolute paths in one directory. Keep the same clock, crop, channels, profile, keyframe interval and other video settings. RGB and alpha-only are eligible. Split output, Skip Existing, even groups, hardware encoding, deferred device readbacks and active storage quota routing remain excluded. An overflow directory alone cannot redirect a file without an active quota provider.
 
 | Video mode | What can vary |
 | --- | --- |
-| Target bitrate of at least 50 kbps, no retained history | Bitrate, output resize and soundtrack |
-| Constant quality | Soundtrack only |
-| Retained history with either eligible mode | Soundtrack only, including on a cold cache |
+| Target bitrate of at least 50 kbps, live timeline | Bitrate, compatible output resize and soundtrack |
+| Constant quality or replayed bitrate history | Soundtrack only |
+| Standalone call with retained history and no shared renderer choice | Soundtrack only |
 
-All modes allow distinct delivery names and paths. Quality-mode and cached jobs stop sharing at the first different video recipe. Those jobs may have no live image to give a second encoder.
+All modes allow distinct delivery names and paths. A queue with a disk cache checks the first actual range before starting a second bitrate controller. A complete fresh range starting at zero supplies all the inputs. A replay can only feed copies of the same video. Stop at the first incompatible module and retry the suffix in order. Only the leader records a new persistent video history. Its scaled path submits every packet and carries the original file-read record across adjacent holds. A certified returning pose must have a complete, self-contained record to be saved when logging reads.
 
 The Rust entry point `export_av1_ladder` returns the first report and a prefix of private stages. Publish each stage at its own queue slot. Export any remaining suffix normally. Check both the staged count and actual publications, including when Stop or a late destination collision prevents delivery.
+
+## Native caller audit
+
+The queue creates `fanout::Stages` for each item. Its ladder switch is separate from the temporary history switch. The host's `FileExporter::export_fanout` forwards the shared renderer decision, caches, accelerator, output list and stop flag. The WebM exporter makes the final admission decision. The ordinary desktop Render action requests strict footage. The automation command defaults to allowing missing media. That setting remains unchanged.
+
+- A queue allowing missing media can share simultaneous outputs only after a walk of the reachable generated graph. Inspect hidden layers and nested compositions too. Refuse proxies, footage including audio, expressions, essential overrides, text, unrecognized effects and over 4096 visited layers. Allowed effects are Fast Box Blur, Glow and Drop Shadow. This exception grants no cross-time reuse or persistent history.
+- An attached accelerator can coexist with CPU selection. When a resize differs and Auto has not settled, use the existing first-frame probe. Under 12 frames Auto chooses the project's renderer without timing. A CPU selection permits the normal scaled path.
+- A GPU selection can share identical video and same-resize rates through ordinary device conversion. A different resize requires both paths to use float images. Examples include actual crops, woven fields and logged deep Main10. Two enabled resizes also qualify when device scaling is unavailable. Stop before changing a direct planar or device-filtered output into CPU conversion.
+- Nested compositions and deep sources can share a live draw across outputs. The narrower proof for recurring poses still applies separately. Pre-encode reconstruction retains its original CPU-only, no-history conditions.
+
+For diagnosis, inspect staged versus requested outputs and actual publication. A warm leader can legitimately stage fewer files than a cold leader. Log messages identify the first replay or device conversion mismatch. Compare each result against a continuous solo run using the same renderer and conversion policy.
 
 ## What is shared
 
@@ -94,3 +105,10 @@ The enlarged moving-footage control uses an odd crop, Main10, a large first outp
 The moving-footage test uses a resized first output followed by twelve larger rates. The admission test interleaves filters under a memory limit that only accommodates the third follower if the first conversion is shared. Both compare standalone files. Neither test has been run on this change.
 
 The [one-input, multiple-output examples in NVIDIA's transcoding guide](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.1/ffmpeg-with-nvidia-gpu/) illustrate separate encoders sharing an input. The [Rayon parallel iterator documentation](https://docs.rs/rayon/latest/rayon/iter/trait.ParallelIterator.html) describes the worker operations used here. Neither source supplies performance evidence for this exporter.
+
+
+## Queue admission experiment
+
+Compare twelve separate exports with the same twelve rates on one queue item, first with a cold disk cache and then with a warm cache and an edited source. Charge all preparation, probe renders, declined suffixes, audio, cache writes and publication. For twelve equal-cost exports, a twelvefold reduction confined to common work needs at least 98.2% of baseline time in that work to reach 10× overall. Reject a 10× claim above one tenth of matched end-to-end time. Report each regime independently, including one-output and unique-size controls.
+
+The added source regressions cover cold, warm and edited histories with a copied prefix, an independent resized rate and a later copy. A six-frame nested composition uses an attached synthetic accelerator with CPU and GPU selection, a 16-bit render and both Main and Main10. An unrelated file becomes a hidden nested dependency in the permissive automation case. Reject byte differences, stale replay, a missing frame, changed device conversion, output publication out of order or any cache hit substituted for a new controller. These tests have not run. The synthetic accelerator cannot establish physical GPU parity or speed.

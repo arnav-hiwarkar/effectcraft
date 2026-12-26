@@ -655,6 +655,61 @@ fn intermediate_matte_size_changes_work_but_keeps_the_same_screen_pixels() {
 }
 
 #[test]
+fn adaptive_parent_motion_keeps_the_masked_matte_blur_tail_local() {
+    let Some(g) = gpu() else { return };
+    let mut s = Scene::new(BitDepth::Bpc32);
+    s.comp = Comp::new(321, 181, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    s.comp.enable_motion_blur = true;
+    s.comp.shutter_angle = 360.0;
+    s.comp.shutter_phase = -180.0;
+    s.comp.motion_blur_adaptive_limit = 96;
+    *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+
+    // Neither the frame time nor the shutter endpoints show the excursion.
+    let t = Tick::from_seconds_f64(0.5);
+    let mut parent = build::layer(&mut s.p, &s.comp, "Parent", LayerSource::Null, (100, 100), None);
+    set(&mut parent, "transform/anchor", v3(0.0, 0.0));
+    parent.props.prop_mut("transform/position").unwrap().keys = [-0.5, -0.25, 0.0, 0.25, 0.5]
+        .into_iter()
+        .zip([0.0, 28.0, 0.0, -28.0, 0.0])
+        .map(|(f, x)| Keyframe::new(t + Tick::from_seconds_f64(f / 30.0), v3(x, 0.0)))
+        .collect();
+    let pid = s.push(parent);
+
+    let mut m = s.solid([0.75, 0.4, 0.2], 90, 52);
+    m.switches.video = false;
+    set(&mut m, "transform/position", v3(145.0, 93.0));
+    let path = ShapePath::ellipse([45.0, 26.0], 90.0, 52.0);
+    let mask = build::mask(&mut Ids(&mut s.p.next_id), "Ellipse", path, MaskMode::Add, [255, 255, 0]);
+    m.props.sub_mut("masks").unwrap().children.push(mask.into());
+    s.effect(&mut m, "ec.blur.gaussian", &[("blurriness", Value::Scalar(6.0)), ("repeatEdge", Value::Bool(false))]);
+    let mut body = s.solid([0.9, 0.6, 0.3], 21, 13);
+    body.parent = Some(pid);
+    body.switches.motion_blur = true;
+    body.blend_mode = BlendMode::Screen;
+    body.track_matte = Some(TrackMatte { layer: s.push(m), kind: MatteKind::Alpha });
+    set(&mut body, "transform/position", v3(182.0, 93.0));
+    let id = s.push(body);
+
+    let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+    r.accel = Some(g);
+    let ctx = r.eval_ctx(s.cid, t).unwrap();
+    let layer = ctx.comp.layer(id).unwrap();
+    let buf = r.layer_buf(&ctx, layer).unwrap();
+    assert!(r.placement(&ctx, layer, &buf).matrices.len() > 64);
+    let before = crate::ops::MATTE_PIXELS.with(std::cell::Cell::get);
+    let result = g.render(&r, s.cid, t).unwrap();
+    let pixels = crate::ops::MATTE_PIXELS.with(std::cell::Cell::get) - before;
+    assert!(pixels > 0 && pixels < result.data.len() as u64);
+    // The provider ends at x=190 before blur. To the left, the child at
+    // frame time cannot reach x=160 without its parent's shutter motion.
+    assert!(result.get(192, 93)[3] > 0.0);
+    assert!(result.get(160, 93)[3] > 0.0);
+    let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, t);
+    check("parent shutter and padded matte", Some(diff(&cpu, &result, tolerance(BitDepth::Bpc32))), 0.0);
+}
+
+#[test]
 fn motion_blur_accumulates_like_the_cpu() {
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
         let mut s = Scene::new(depth);
@@ -1299,6 +1354,30 @@ fn gpu_box_radii_for_a_huge_sigma_match_cpu() {
     for sigma in [10.0, 1e9, f64::INFINITY, f64::NAN] {
         assert_eq!(effectcraft_raster::blur::box_radii(sigma, 3), effectcraft_effects::util::box_radii(sigma, 3), "sigma {sigma}");
     }
+}
+
+#[test]
+fn directional_blur_keeps_odd_layer_edges_and_clear_margins() {
+    // A nonzero texel on each extreme makes a clipped first/last tap visible.
+    // Rotate through the same pooled extent to exercise clearing on reuse.
+    for angle in [0.0, 90.0, -37.25, 179.99] {
+        effect_direct_on("ec.blur.directional", &[("direction", n(angle)), ("length", n(71.5))], false, |_, _| {
+            let mut img = pattern(7, 31, 19);
+            for x in [0, 30] {
+                for y in [0, 18] {
+                    img.set(x, y, [1.5, 0.25, 0.0, 0.75]);
+                }
+            }
+            img
+        });
+    }
+}
+
+#[test]
+fn long_oblique_blur_preserves_sparse_taps_and_adjustment_normalization() {
+    // Both projections cross the source, with opposite signs and a capped
+    // tap count at full scale. Also cover rotation and depth conversion.
+    effect_case("ec.blur.directional", &[("direction", n(41.125)), ("length", n(157.75))]);
 }
 
 #[test]

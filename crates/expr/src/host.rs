@@ -329,6 +329,11 @@ pub(crate) fn transform((m3, m4): (Mat3, Mat4)) -> Resp {
     Resp::List(vec![mat3(&m3), mat3(&m3.inverse().unwrap_or_default()), mat4(&m4), mat4(&m4.inverse().unwrap_or_default())])
 }
 
+pub(crate) fn source_dimensions(ctx: &EvalCtx<'_>, layer: &Layer) -> [f64; 4] {
+    let (w, h) = ctx.source_size(layer);
+    [0.0, 0.0, f64::from(w), f64::from(h)]
+}
+
 fn compact(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
 }
@@ -666,10 +671,7 @@ impl<'a> Resolver<'a> {
                             [2.0 - offset[1], 2.0 - offset[0], w as f64 - 4.0, h as f64 - 4.0]
                         }
                     }
-                    _ => {
-                        let (w, h) = ctx.source_size(l);
-                        [0.0, 0.0, w as f64, h as f64]
-                    }
+                    _ => source_dimensions(&ctx, l),
                 };
                 Resp::nums(r)
             }
