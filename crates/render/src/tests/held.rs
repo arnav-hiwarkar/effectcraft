@@ -9,7 +9,7 @@ use super::{add_effect_200, setup, solid};
 use crate::cache::{Damage, DrawnRects};
 use crate::{NoFootage, RenderOpts, Renderer};
 
-const FRAMES: i64 = 30;
+pub(super) const FRAMES: i64 = 30;
 
 /// The frames' keys, after checking that equal keys mean equal pixels.
 fn keys(p: &Project, comp: ItemId, what: &str) -> Vec<Option<u64>> {
@@ -23,7 +23,7 @@ fn keys(p: &Project, comp: ItemId, what: &str) -> Vec<Option<u64>> {
     frames.into_iter().map(|f| f.0).collect()
 }
 
-fn position(l: &mut Layer, keys: &[(Tick, f64)]) {
+pub(super) fn position(l: &mut Layer, keys: &[(Tick, f64)]) {
     l.props.prop_mut("transform/position").unwrap().keys = keys.iter().map(|(t, x)| Keyframe::new(*t, Value::Vec3([*x, 50.0, 0.0]))).collect();
 }
 
@@ -35,7 +35,7 @@ fn slide(p: &mut Project, comp: &Comp) -> Layer {
     l
 }
 
-fn scene(edit: impl FnOnce(&mut Project, &mut Comp, &mut Layer)) -> (Project, ItemId) {
+pub(super) fn scene(edit: impl FnOnce(&mut Project, &mut Comp, &mut Layer)) -> (Project, ItemId) {
     let (mut p, cid, mut comp) = setup();
     let mut l = slide(&mut p, &comp);
     edit(&mut p, &mut comp, &mut l);

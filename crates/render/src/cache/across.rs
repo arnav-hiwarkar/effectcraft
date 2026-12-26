@@ -1,0 +1,215 @@
+//! Keys of a comp's pictures that also hold after an edit and in another session, for what an
+//! export keeps on disk.
+//!
+//! [`Renderer::held_key`] compares the frames of one unchanged project, so it leaves out what is the
+//! same at every time. [`Renderer::frame_key`] is the same walk with that put back: each layer a
+//! frame can depend on is hashed whole, but for keyframed properties, which count with their value
+//! at the frame's time. So an edit elsewhere in time keeps a frame's key. Where a picture depends on
+//! other times (motion in the shutter, echoes, paths a layer turns along) their values are not
+//! known here: such a frame's key holds the whole content of the comp instead
+//! ([`comp_content_key`]), and any edit changes it.
+//!
+//! What is left out is named here, field by field; everything else counts through its `Debug`
+//! form, a field added later too.
+
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::{OnceLock, PoisonError, RwLock};
+
+use effectcraft_effects::{object_matte, roto};
+use effectcraft_keyframe::Value;
+use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, Layers, Node, Project, PropGroup};
+use effectcraft_time::Tick;
+
+use super::held::Walk;
+use super::{KeyState, hash_debug};
+use crate::Renderer;
+use crate::disk_cache::{Hash128, RENDER_VERSION, comp_content_key};
+use crate::eval::EvalCtx;
+
+/// Changes with what a frame's key is made of.
+const VERSION: &str = "frame-key-1";
+
+/// A 128-bit [`KeyState`]: these keys are kept on disk, where many come together.
+#[derive(Default)]
+struct WideHasher(Hash128);
+
+impl Hasher for WideHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.write(bytes);
+    }
+    fn finish(&self) -> u64 {
+        let k = self.0.finish();
+        (k ^ (k >> 64)) as u64
+    }
+}
+
+impl std::fmt::Write for WideHasher {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
+}
+
+impl KeyState for WideHasher {
+    type Key = u128;
+    fn start() -> Self {
+        Self::default()
+    }
+    fn key(&self) -> u128 {
+        self.0.finish()
+    }
+}
+
+fn wide(write: impl FnOnce(&mut WideHasher)) -> u128 {
+    let mut h = WideHasher::start();
+    write(&mut h);
+    h.key()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Part {
+    Comp(ItemId),
+    Layer(ItemId, u64),
+    Item(ItemId),
+}
+
+/// The parts of [`Renderer::frame_key`] that are the same for every frame of one comp in one
+/// unchanged project, kept from the first frame that needs them.
+pub struct FrameKeys {
+    comp: ItemId,
+    /// The renderer: its options, the project's settings.
+    base: u128,
+    /// The whole content of the comp ([`comp_content_key`]).
+    whole: OnceLock<u128>,
+    parts: RwLock<HashMap<Part, u128>>,
+}
+
+impl FrameKeys {
+    /// For frames of `comp` by `r`, or a renderer with the same project and options.
+    pub fn new(r: &Renderer, comp: ItemId) -> FrameKeys {
+        let base = wide(|h| {
+            VERSION.hash(h);
+            RENDER_VERSION.hash(h);
+            env!("CARGO_PKG_VERSION").hash(h);
+            comp.0.hash(h);
+            hash_debug(h, &r.project.settings);
+            hash_debug(h, &r.opts);
+            r.expr.is_some().hash(h);
+            r.active_accel().map(|a| a.name()).hash(h);
+        });
+        FrameKeys { comp, base, whole: OnceLock::new(), parts: RwLock::default() }
+    }
+
+    fn part(&self, part: Part, make: impl FnOnce(&mut WideHasher)) -> u128 {
+        if let Some(k) = self.parts.read().unwrap_or_else(PoisonError::into_inner).get(&part) {
+            return *k;
+        }
+        let k = wide(make);
+        self.parts.write().unwrap_or_else(PoisonError::into_inner).insert(part, k);
+        k
+    }
+
+    /// The comp but for its layers, with what a layer that is off still changes: whether any is
+    /// soloed, and whether any reads pixels.
+    pub(super) fn comp(&self, ctx: &EvalCtx) -> u128 {
+        self.part(Part::Comp(ctx.comp_id), |h| {
+            ctx.comp_id.0.hash(h);
+            let bare = Comp { layers: Layers::new(), ..ctx.comp.clone() };
+            hash_debug(h, &bare.pixel_form_with(false, &|_| false));
+            (ctx.comp.any_solo(), crate::pipeline::comp_reads_pixels(ctx.comp)).hash(h);
+        })
+    }
+
+    /// `layer` with its keyframes left out: the walk hashes the values they give.
+    pub(super) fn layer(&self, ctx: &EvalCtx, layer: &Layer) -> u128 {
+        self.part(Part::Layer(ctx.comp_id, layer.id.0), |h| {
+            let mut form = layer.picture_form(false).unwrap_or_else(|| layer.clone());
+            // (read by expressions alone, whose values count)
+            form.markers.clear();
+            leave_out_keys(&mut form.props);
+            hash_debug(h, &form);
+        })
+    }
+
+    /// The item a layer shows. (What is in a comp is walked.)
+    pub(super) fn item(&self, project: &Project, id: ItemId) -> u128 {
+        self.part(Part::Item(id), |h| {
+            id.0.hash(h);
+            let Some(item) = project.item(id) else { return };
+            hash_debug(h, &item.proxy);
+            if !matches!(item.kind, ItemKind::Comp(_)) {
+                hash_debug(h, &item.kind);
+            }
+        })
+    }
+}
+
+/// Without the keyframes of `g`'s properties, but for whether there are none, one or more: some
+/// content is drawn another way when it may move.
+fn leave_out_keys(g: &mut PropGroup) {
+    for c in &mut g.children {
+        match c {
+            Node::Prop(p) => {
+                if !p.keys.is_empty() {
+                    p.value = Value::Scalar(p.keys.len().min(2) as f64);
+                    p.keys.clear();
+                }
+            }
+            Node::Group(sub) => leave_out_keys(sub),
+        }
+    }
+}
+
+/// The part of a [`Walk`] that makes a key hold after an edit.
+pub(super) struct Across<'r> {
+    pub keys: &'r FrameKeys,
+    /// The picture depends on other times than its own.
+    pub other_times: bool,
+}
+
+impl<'r> Across<'r> {
+    pub fn new(keys: &'r FrameKeys) -> Self {
+        Across { keys, other_times: false }
+    }
+}
+
+fn enabled_effects(layer: &Layer) -> impl Iterator<Item = &str> {
+    layer.effects().into_iter().flat_map(|fx| fx.groups()).filter(|g| g.enabled).filter_map(|g| match &g.kind {
+        GroupKind::Effect { effect } => Some(effect.as_str()),
+        _ => None,
+    })
+}
+
+/// Has the layer an effect that looks at one other time whatever the frame's is (so it doesn't
+/// count as reading the clock), or at the numbers of the comp's layers?
+pub(super) fn looks_elsewhere(layer: &Layer) -> bool {
+    enabled_effects(layer).any(|e| effectcraft_effects::reads_fixed_time(e) || e.starts_with("ec.3d."))
+}
+
+/// Has the layer an effect of another plug-in, or one that a separately installed model draws?
+/// Either may give other pixels in the next session.
+pub(super) fn made_by_others(layer: &Layer) -> bool {
+    enabled_effects(layer).any(|e| !e.starts_with("ec.") || e == roto::ID || e == object_matte::ID)
+}
+
+impl Renderer<'_> {
+    /// A key of the picture `comp` shows at `t` that holds after edits and in later sessions, as
+    /// long as the files the picture is made of stay the same: with the same key the same pixels.
+    /// `keys` is this comp's ([`FrameKeys::new`]). `None`: not known (render the frame).
+    pub fn frame_key(&self, comp: ItemId, t: Tick, keys: &FrameKeys) -> Option<u128> {
+        if comp != keys.comp || self.partial.is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed)) {
+            return None;
+        }
+        let ctx = self.ctx(comp, self.project.comp(comp)?, t);
+        let mut h = WideHasher::start();
+        keys.base.hash(&mut h);
+        let mut walk = Walk::across(self, keys);
+        walk.comp(&mut h, &ctx, self.comp_motion_blur(&ctx), 0)?;
+        if walk.other_times() {
+            t.0.hash(&mut h);
+            keys.whole.get_or_init(|| comp_content_key(self.project, comp)).hash(&mut h);
+        }
+        Some(h.key())
+    }
+}

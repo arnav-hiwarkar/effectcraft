@@ -2137,7 +2137,7 @@ fn effects_margin(ctx: &EvalCtx, layer: &Layer) -> Option<f64> {
 
 /// Does anything in the comp read layers' pixels where it likes: an enabled effect with a layer
 /// parameter set, or an expression (`sampleImage`).
-fn comp_reads_pixels(comp: &Comp) -> bool {
+pub(crate) fn comp_reads_pixels(comp: &Comp) -> bool {
     fn group(g: &effectcraft_project::PropGroup, effects: bool) -> bool {
         g.children.iter().any(|c| match c {
             effectcraft_project::Node::Prop(p) => p.has_expression() || (effects && matches!(p.value, effectcraft_keyframe::Value::Layer(Some(_)))),

@@ -14,7 +14,8 @@ use effectcraft_keyframe::Value;
 use effectcraft_project::{AutoOrient, FootageKind, FrameBlend, GroupKind, ItemId, ItemKind, Layer, LayerSource, Node, PropGroup};
 use effectcraft_time::Tick;
 
-use super::{KeyHasher, hash_values, mask_motion_blur, per_character_expressions, reads_comp_scene, time_dependent};
+use super::across::{Across, FrameKeys};
+use super::{KeyHasher, KeyState, hash_values, mask_motion_blur, per_character_expressions, reads_comp_scene, time_dependent};
 use crate::Renderer;
 use crate::eval::EvalCtx;
 
@@ -35,9 +36,9 @@ impl Renderer<'_> {
             return None;
         }
         let ctx = self.ctx(comp, self.project.comp(comp)?, t);
-        let mut h = KeyHasher(0xcbf2_9ce4_8422_2325);
+        let mut h = KeyHasher::start();
         Walk::new(self).comp(&mut h, &ctx, self.comp_motion_blur(&ctx), 0)?;
-        Some(std::hash::Hasher::finish(&h))
+        Some(h.key())
     }
 }
 
@@ -45,11 +46,32 @@ pub(super) struct Walk<'r, 'a> {
     r: &'r Renderer<'a>,
     visits: usize,
     between_frames: bool,
+    /// The key also holds after an edit ([`Renderer::frame_key`]).
+    across: Option<Across<'r>>,
 }
 
 impl<'r, 'a> Walk<'r, 'a> {
     pub fn new(r: &'r Renderer<'a>) -> Self {
-        Walk { r, visits: MAX_VISITS, between_frames: false }
+        Walk { r, visits: MAX_VISITS, between_frames: false, across: None }
+    }
+
+    /// For keys that also hold after an edit ([`Renderer::frame_key`]).
+    pub fn across(r: &'r Renderer<'a>, keys: &'r FrameKeys) -> Self {
+        Walk { across: Some(Across::new(keys)), ..Walk::new(r) }
+    }
+
+    /// Whether what was walked depends on other times than the one it was walked at.
+    pub fn other_times(&self) -> bool {
+        self.across.as_ref().is_some_and(|a| a.other_times)
+    }
+
+    /// The picture depends on more than the values at `t`: no other time has its key. After an
+    /// edit it may differ though nothing at `t` does.
+    fn reads_times(&mut self, h: &mut impl KeyState, t: Tick) {
+        t.0.hash(h);
+        if let Some(a) = &mut self.across {
+            a.other_times = true;
+        }
     }
 
     /// For comparing a frame with one drawn some time ago. A file read now for both does not tell
@@ -63,7 +85,7 @@ impl<'r, 'a> Walk<'r, 'a> {
     /// more than its own values: a 3D one is seen through the camera, a blurred one at the
     /// shutter's times.
     pub fn alone(&mut self, ctx: &EvalCtx<'a>, layer: &'a Layer, blurred: bool) -> Option<u64> {
-        let mut h = KeyHasher(0xcbf2_9ce4_8422_2325);
+        let mut h = KeyHasher::start();
         let mut todo = vec![layer.id.0];
         let mut next = 0;
         while let Some(&id) = todo.get(next) {
@@ -85,18 +107,18 @@ impl<'r, 'a> Walk<'r, 'a> {
                 }
             }
         }
-        Some(std::hash::Hasher::finish(&h))
+        Some(h.key())
     }
 
     /// The comp at the context time. `blurred`: Enable Motion Blur is on here or in a comp around
     /// it. A comp with motion-blurred layers also shows the times around this one: unless nothing
     /// can move there, its picture is this time's alone.
-    fn comp(&mut self, h: &mut KeyHasher, ctx: &EvalCtx<'a>, blurred: bool, depth: usize) -> Option<()> {
-        let now = self.layers(ctx, blurred, depth)?;
+    pub fn comp<H: KeyState>(&mut self, h: &mut H, ctx: &EvalCtx<'a>, blurred: bool, depth: usize) -> Option<()> {
+        let now = self.layers::<H>(ctx, blurred, depth)?;
         now.hash(h);
         let blur = self.r.opts.motion_blur && blurred && ctx.comp.layers.iter().any(|l| l.switches.motion_blur || mask_motion_blur(l, true));
-        if blur && (depth > 0 || !self.still_around(ctx, now, blurred)?) {
-            ctx.time.0.hash(h);
+        if blur && (depth > 0 || !self.still_around::<H>(ctx, now, blurred)?) {
+            self.reads_times(h, ctx.time);
         }
         Some(())
     }
@@ -106,7 +128,7 @@ impl<'r, 'a> Walk<'r, 'a> {
     /// looked at is the same throughout; keyframes and layer ends inside the reach, expressions
     /// and nested comps (whose times the shutter reaches through their own mapping) count as
     /// moving.
-    fn still_around(&mut self, ctx: &EvalCtx<'a>, now: u64, blurred: bool) -> Option<bool> {
+    fn still_around<H: KeyState>(&mut self, ctx: &EvalCtx<'a>, now: H::Key, blurred: bool) -> Option<bool> {
         let frame = ctx.comp.frame_rate.frame_duration().0;
         let (from, to) = (Tick(ctx.time.0 - SHUTTER_REACH * frame), Tick(ctx.time.0 + SHUTTER_REACH * frame));
         let inside = |t: Tick| t >= from && t <= to;
@@ -123,7 +145,7 @@ impl<'r, 'a> Walk<'r, 'a> {
         }
         for i in 1..=SHUTTER_REACH * SHUTTER_STEPS {
             for d in [-i, i] {
-                if self.layers(&ctx.at(Tick(ctx.time.0 + d * frame / SHUTTER_STEPS)), blurred, 0)? != now {
+                if self.layers::<H>(&ctx.at(Tick(ctx.time.0 + d * frame / SHUTTER_STEPS)), blurred, 0)? != now {
                     return Some(false);
                 }
             }
@@ -132,11 +154,22 @@ impl<'r, 'a> Walk<'r, 'a> {
     }
 
     /// What the comp's layers show at the context time, motion blur aside.
-    fn layers(&mut self, ctx: &EvalCtx<'a>, blurred: bool, depth: usize) -> Option<u64> {
+    fn layers<H: KeyState>(&mut self, ctx: &EvalCtx<'a>, blurred: bool, depth: usize) -> Option<H::Key> {
         if depth > MAX_DEPTH {
             return None;
         }
-        let mut h = KeyHasher(0xcbf2_9ce4_8422_2325);
+        let mut h = H::start();
+        if let Some(a) = &self.across {
+            // (layers that are off and that nothing looks at leave no trace: they may come, go and
+            // change)
+            a.keys.comp(ctx).hash(&mut h);
+            let seen = seen_layers(ctx);
+            for l in ctx.comp.layers.iter().filter(|l| seen.contains(&l.id.0)) {
+                self.visits = self.visits.checked_sub(1)?;
+                self.layer(&mut h, ctx, l, blurred, depth, true)?;
+            }
+            return Some(h.key());
+        }
         let mut read = Vec::new();
         for l in &ctx.comp.layers {
             read.extend(l.referenced_layers().iter().map(|id| id.0));
@@ -146,15 +179,23 @@ impl<'r, 'a> Walk<'r, 'a> {
             self.visits = self.visits.checked_sub(1)?;
             self.layer(&mut h, ctx, l, blurred, depth, read.contains(&l.id.0))?;
         }
-        Some(std::hash::Hasher::finish(&h))
+        Some(h.key())
     }
 
-    fn layer(&mut self, h: &mut KeyHasher, ctx: &EvalCtx<'a>, layer: &'a Layer, blurred: bool, depth: usize, read: bool) -> Option<()> {
+    fn layer<H: KeyState>(&mut self, h: &mut H, ctx: &EvalCtx<'a>, layer: &'a Layer, blurred: bool, depth: usize, read: bool) -> Option<()> {
         let on = layer.is_active_at(ctx.time);
         (on, read).hash(h);
         // Orients to its path: reads its positions around the time.
         if layer.auto_orient == AutoOrient::AlongPath {
-            ctx.time.0.hash(h);
+            self.reads_times(h, ctx.time);
+        }
+        if let Some(a) = &mut self.across {
+            a.keys.layer(ctx, layer).hash(h);
+            a.other_times |= super::across::looks_elsewhere(layer);
+            // (made with code or a model that may be another one next time)
+            if super::across::made_by_others(layer) {
+                return None;
+            }
         }
         // An expression sees other layers through its own value, and a child sees its parents'
         // transforms at any time; everything else of a layer that is off is not drawn, unless
@@ -185,7 +226,10 @@ impl<'r, 'a> Walk<'r, 'a> {
         }
         if may_read_time(layer) || time_dependent(layer, true) || per_character_expressions(layer) {
             layer.layer_time(ctx.time).0.hash(h);
-            ctx.time.0.hash(h);
+            self.reads_times(h, ctx.time);
+        }
+        if let (Some(a), Some(item)) = (&self.across, layer.source.item()) {
+            a.keys.item(self.r.project, ctx.media_item(layer, item)).hash(h);
         }
         match &layer.source {
             LayerSource::Solid { .. }
@@ -196,15 +240,17 @@ impl<'r, 'a> Walk<'r, 'a> {
             | LayerSource::Light { .. }
             | LayerSource::Primitive { .. } => {}
             // (an animation clip plays on the layer's time)
-            LayerSource::Model { .. } => layer.layer_time(ctx.time).0.hash(h),
+            LayerSource::Model { .. } => self.reads_times(h, layer.layer_time(ctx.time)),
             LayerSource::Footage { item } => {
                 let it = self.r.project.item(ctx.media_item(layer, *item))?;
                 let ItemKind::Footage(f) = &it.kind else { return None };
                 let still = matches!(f.kind, FootageKind::Still | FootageKind::Data) && it.proxy.is_none();
                 if f.has_video && !still {
                     ctx.source_time(layer).0.hash(h);
-                    // Analyses are kept by frame, and frame blending looks at the times around.
-                    if layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled)) || crate::frames::frame_blend_mode(ctx, layer) != FrameBlend::Off {
+                    // Frame blending looks at the times around, and analyses are kept by frame.
+                    if crate::frames::frame_blend_mode(ctx, layer) != FrameBlend::Off {
+                        self.reads_times(h, ctx.time);
+                    } else if layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled)) {
                         ctx.time.0.hash(h);
                     }
                 }
@@ -223,18 +269,32 @@ impl<'r, 'a> Walk<'r, 'a> {
                     || !crate::fx_host::essential_overrides(ctx, layer).is_empty()
                 {
                     t.0.hash(h);
-                    ctx.time.0.hash(h);
+                    self.reads_times(h, ctx.time);
                     return Some(());
                 }
                 // Collapsed, its layers are blurred by the outermost comp's shutter.
                 if layer.switches.collapse && (blurred || comp.enable_motion_blur) {
-                    ctx.time.0.hash(h);
+                    self.reads_times(h, ctx.time);
                 }
                 self.comp(h, &self.r.ctx(*item, comp, t), blurred || comp.enable_motion_blur, depth + 1)?;
             }
         }
         Some(())
     }
+}
+
+/// The layers of the comp a picture at the context time can depend on: the ones that are on, and
+/// what they and those look at (parents, mattes, layers picked in effects). Cameras and lights
+/// count throughout: a comp that has any is drawn another way.
+fn seen_layers(ctx: &EvalCtx) -> std::collections::HashSet<u64> {
+    let mut todo: Vec<&Layer> = ctx.comp.layers.iter().filter(|l| l.is_active_at(ctx.time) || l.is_camera() || l.is_light()).collect();
+    let mut seen: std::collections::HashSet<u64> = todo.iter().map(|l| l.id.0).collect();
+    while let Some(l) = todo.pop() {
+        let mut read: Vec<u64> = l.referenced_layers().iter().map(|id| id.0).collect();
+        layer_refs(ctx, l, &l.props, &mut read);
+        todo.extend(read.into_iter().filter(|id| seen.insert(*id)).filter_map(|id| ctx.comp.layer(effectcraft_project::LayerId(id))));
+    }
+    seen
 }
 
 /// Has the layer an effect that may read the time without its values saying so: another plug-in's,

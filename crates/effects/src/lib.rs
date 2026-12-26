@@ -1440,6 +1440,12 @@ pub fn reads_param_history(id: &str) -> bool {
     matches!(id, "ec.sim.ccparticleworld" | "ec.sim.ccparticlesystems2" | "ec.sim.ccmrmercury" | "ec.sim.particleplayground")
 }
 
+/// Does effect `id` look at its layer at a time of its own, the same for every frame? A key of
+/// the values at a frame's time then misses an edit at that time.
+pub fn reads_fixed_time(id: &str) -> bool {
+    id == "ec.color.colorstabilizer"
+}
+
 /// Run an effect on a buffer.
 pub fn apply(spec: &EffectSpec, ctx: &EffectCtx, buf: Buf) -> Buf {
     (spec.render)(ctx, buf)
@@ -1684,6 +1690,69 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "these depend on time but are not in TIME_DEPENDENT: {missing:?}");
+    }
+
+    /// A host that notes when an effect looks at its layer or its parameters at another time.
+    #[derive(Default)]
+    struct TimeHost(std::sync::atomic::AtomicBool);
+    impl TimeHost {
+        fn note(&self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    impl EffectHost for TimeHost {
+        fn layer(&self, _: u64, _: bool) -> Option<LayerPixels> {
+            None
+        }
+        fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+            self.note();
+            None
+        }
+        fn self_at(&self, _: f64, _: usize) -> Option<Buf> {
+            self.note();
+            None
+        }
+        fn layer_at(&self, _: u64, _: f64, _: bool) -> Option<LayerPixels> {
+            self.note();
+            None
+        }
+        fn layer_source_at(&self, _: u64, _: f64) -> Option<LayerPixels> {
+            self.note();
+            None
+        }
+        fn layer_masks_at(&self, _: u64, _: f64) -> Option<LayerPixels> {
+            self.note();
+            None
+        }
+        fn params_at(&self, _: f64) -> Option<Params> {
+            self.note();
+            None
+        }
+        fn param_at(&self, _: usize, _: &str, _: f64) -> Option<Value> {
+            self.note();
+            None
+        }
+    }
+
+    /// An effect that looks at other times must be declared, or a frame kept across an edit at one
+    /// of them shows the picture from before it.
+    #[test]
+    fn effects_that_look_at_other_times_are_declared() {
+        let img = Image::filled(24, 16, [0.5, 0.3, 0.2, 1.0]);
+        let missing: Vec<&str> = registry()
+            .iter()
+            .filter(|s| {
+                let mut params = Params { values: s.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+                params.values.values_mut().filter(|v| matches!(v, Value::Layer(_))).for_each(|v| *v = Value::Layer(Some(3)));
+                let host = TimeHost::default();
+                let env = EffectEnv { host: Some(&host), comp_time: 1.37, frame_rate: 30.0, ..Default::default() };
+                let ctx = EffectCtx { params: &params, time: 1.37, layer_size: [24.0, 16.0], seed: 7, adjustment: false, env };
+                apply(s, &ctx, Buf { img: img.clone(), offset: [0.0, 0.0], scale: 1.0 });
+                host.0.into_inner() && !is_time_dependent(s.id) && !reads_fixed_time(s.id)
+            })
+            .map(|s| s.id)
+            .collect();
+        assert!(missing.is_empty(), "these look at other times: {missing:?}");
     }
 
     /// A host that tags the returned pixels with the requested mode (R = 0 source, 0.5 masks,

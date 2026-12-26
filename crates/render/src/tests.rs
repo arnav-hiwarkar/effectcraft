@@ -15,6 +15,7 @@ mod drop_shadow_cover;
 mod fill_cover;
 mod footage_size;
 mod frame_blend;
+mod frame_key;
 mod guides;
 mod held;
 mod mask_blur;

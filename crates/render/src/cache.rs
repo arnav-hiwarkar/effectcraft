@@ -32,11 +32,13 @@ use crate::disk_cache::{EntryFiles, SharedVirtualFileId, VirtualFileId, layer_di
 use crate::eval::EvalCtx;
 use crate::reads::ReadFiles;
 
+mod across;
 mod damage;
 mod dependencies;
 mod held;
 mod nested;
 
+pub use across::FrameKeys;
 pub(crate) use damage::pointwise;
 pub use damage::{Damage, DrawnRects};
 
@@ -868,8 +870,26 @@ impl LayerStore for PrefetchStore {
     }
 }
 
+/// A hasher of cache keys, also fed by `Debug` output.
+trait KeyState: Hasher + std::fmt::Write {
+    /// The key it ends in.
+    type Key: std::hash::Hash + Copy + PartialEq;
+    fn start() -> Self;
+    fn key(&self) -> Self::Key;
+}
+
 /// FNV-1a style 64-bit hasher fed by `Debug` output (exact float formatting) and raw values.
 struct KeyHasher(u64);
+
+impl KeyState for KeyHasher {
+    type Key = u64;
+    fn start() -> Self {
+        KeyHasher(0xcbf2_9ce4_8422_2325)
+    }
+    fn key(&self) -> u64 {
+        self.0
+    }
+}
 
 impl Hasher for KeyHasher {
     fn finish(&self) -> u64 {
@@ -890,10 +910,9 @@ impl std::fmt::Write for KeyHasher {
     }
 }
 
-fn hash_debug(h: &mut KeyHasher, v: &impl std::fmt::Debug) {
-    use std::fmt::Write;
+fn hash_debug<H: KeyState>(h: &mut H, v: &impl std::fmt::Debug) {
     let _ = write!(h, "{v:?}");
-    Hasher::write_u8(h, 0xff);
+    h.write_u8(0xff);
 }
 
 /// A sufficient condition for identical shape/text keys across the shutter. Only
@@ -989,7 +1008,7 @@ fn hash_overrides(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer) {
     }
 }
 
-fn hash_values(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer, g: &PropGroup) {
+fn hash_values<H: KeyState>(h: &mut H, ctx: &EvalCtx, layer: &Layer, g: &PropGroup) {
     for c in &g.children {
         match c {
             Node::Prop(p) => {
