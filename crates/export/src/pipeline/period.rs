@@ -225,8 +225,9 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
         // Append a candidate after the dictionary. Only a miss consumes a permanent slot.
         let layers = comp.layers.len();
         let width = (k as usize).checked_mul(layers)?;
-        let limit = (MAX_SEED as usize).checked_mul(layers)?;
-        let mut inputs = storage::<Sample>(limit.checked_add(width)?, &mut room)?;
+        let slots = (MAX_SEED / k) as usize;
+        let mut inputs = storage::<Sample>(width.checked_mul(slots + 1)?, &mut room)?;
+        let mut fresh_groups = 0usize;
         for group in 0..total / k {
             let at = group * k;
             let start = inputs.len();
@@ -240,11 +241,18 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
             }
             let (dictionary, candidate) = inputs.split_at(start);
             if let Some(slot) = dictionary.chunks_exact(width).position(|prior| prior == candidate) {
-                hits.push(Hit { at, source: slot * k as usize, captured: start / layers });
+                // Slot s holds the most recent fresh group congruent to s.
+                // Freeze the absolute offset now, before a later eviction.
+                let age = (fresh_groups - 1 - slot) % slots;
+                let source = (fresh_groups - 1 - age) * k as usize;
+                hits.push(Hit { at, source, captured: fresh_groups * k as usize });
                 inputs.truncate(start);
-            } else if inputs.len() > limit {
-                // Stop looking. All later frames, including this miss, stay fresh.
-                break;
+            } else {
+                if fresh_groups >= slots {
+                    inputs.copy_within(start.., (fresh_groups % slots) * width);
+                    inputs.truncate(start);
+                }
+                fresh_groups += 1;
             }
         }
     } else {
@@ -427,6 +435,46 @@ mod tests {
         let receipt = cx.timing(1.0, 4);
         assert!(receipt.encoder.contains("planned 3 frames, muxed 1"));
         assert_eq!(receipt.reused_frames, 0);
+    }
+
+    #[test]
+    fn late_cards_survive_solid_dictionary_wrap_without_retargeting_earlier_hits() {
+        // Two complete groups fit. The third unique one evicts A. The later
+        // A is fresh, even though the first A still supplies a pending hit.
+        let rate = FrameRate::FPS_25;
+        let k = 100;
+        let total = 8 * k + 1;
+        let mut project = Project::default();
+        let mut comp = Comp::new(128, 64, rate, rate.tick_of(total));
+        let solid = Solid { color: [1.0, 0.0, 0.0], width: 8, height: 8, pixel_aspect: 1.0 };
+        let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+        let mut layer = build::layer(&mut project, &comp, "Cards", LayerSource::Solid { item }, (8, 8), None);
+        layer.props.prop_mut("transform/position").unwrap().keys = (0..total)
+            .map(|i| {
+                let pose = b"AABCBACAA"[(i / k) as usize];
+                let x = if i % k == k - 1 { f64::from(pose) } else { 32.0 };
+                Keyframe::new(rate.tick_of(i), Value::Vec3([x, 32.0, 0.0]))
+            })
+            .collect();
+        comp.layers.push(layer);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let job = crate::Job {
+            project: &project,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::Hevc),
+            path: "cards.mp4",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        let hits = plan(&cx, cx.comp().unwrap(), total as u64, k as u32, true, 1 << 20).unwrap();
+        let offsets: Vec<_> = hits.iter().map(|h| (h.at, h.source, h.captured)).collect();
+        assert_eq!(offsets, [(100, 0, 100), (400, 100, 300), (600, 200, 400), (700, 300, 400)]);
     }
 
     #[test]
