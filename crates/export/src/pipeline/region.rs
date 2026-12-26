@@ -1,0 +1,92 @@
+//! Compare against drawing the entire canvas and cropping after weaving.
+
+use super::*;
+use effectcraft_color::Label;
+use effectcraft_project::render_queue::{Crop, RenderSettings, Resize};
+use effectcraft_project::{ItemId, ItemKind, Keyframe, LayerSource, Solid, Value, build};
+use effectcraft_render::NoFootage;
+use effectcraft_render::passes::block_on;
+use effectcraft_time::FrameRate;
+
+fn artwork() -> (Project, ItemId) {
+    let mut p = Project::default();
+    let rate = FrameRate::FPS_25;
+    let mut comp = Comp::new(97, 73, rate, rate.tick_of(20));
+    comp.background = [0.15, 0.02, 0.31];
+    let solid = Solid { width: 13, height: 32, color: [0.2, 0.7, 1.0], pixel_aspect: 1.0 };
+    let item = p.add_item("Ink", Label::Red, None, ItemKind::Solid(solid));
+    let mut bar = build::layer(&mut p, &comp, "Bar", LayerSource::Solid { item }, (13, 32), None);
+    bar.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([20.0, 23.5, 0.0])), Keyframe::new(rate.tick_of(8), Value::Vec3([60.0, 23.5, 0.0]))];
+    bar.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(33.0);
+    bar.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([67.0, 145.0, 100.0]);
+    bar.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(63.0);
+    comp.layers.push(bar);
+    let id = p.add_item("Moving bar", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    (p, id)
+}
+
+fn job<'a>(project: &'a Project, comp: ItemId, settings: &'a RenderSettings, output: &'a OutputModule) -> Job<'a> {
+    Job {
+        project,
+        comp,
+        settings,
+        output,
+        path: "crop.mp4",
+        expr: None,
+        footage: &NoFootage,
+        accel: None,
+        nested_switches: true,
+        sink: None,
+        options: Default::default(),
+    }
+}
+
+#[test]
+fn rotated_odd_crop_agrees_with_full_canvas_before_and_after_packing() {
+    let (mut project, id) = artwork();
+    let edges = Crop { enabled: true, top: 13, left: 17, right: 47, bottom: 39, ..Default::default() };
+    let roi = Crop { enabled: true, use_roi: true, roi: Some([17.0, 13.0, 33.0, 21.0]), ..Default::default() };
+    let resize = |quality| Resize { enabled: true, width: 11, height: 29, lock_aspect: false, quality };
+    for (depth, field_render, crop, resolution, resize) in [
+        (BitDepth::Bpc8, FieldRender::Off, edges, 1.0, Resize::default()),
+        (BitDepth::Bpc8, FieldRender::UpperFirst, roi, 1.0, resize(ResizeQuality::Low)),
+        (BitDepth::Bpc32, FieldRender::LowerFirst, edges, 1.0, resize(ResizeQuality::High)),
+        (BitDepth::Bpc32, FieldRender::UpperFirst, roi, 0.5, Resize::default()),
+    ] {
+        project.settings.bit_depth = depth;
+        let settings = RenderSettings { field_render, resolution, ..Default::default() };
+        let output = OutputModule { crop, resize, ..OutputModule::for_format(OutputFormat::Hevc) };
+        let job = job(&project, id, &settings, &output);
+        let mut full = Cx::new(&job);
+        full.clip_crop = false;
+        let mut clipped = Cx::new(&job);
+        clipped.clip_crop = true;
+        let comp = clipped.comp().unwrap();
+        let (w, h) = output.output_size(comp, &settings);
+        let expected = full.frame(full.comp().unwrap(), 3);
+        let Sample::Output(actual) = block_on(clipped.render_sample(comp, 3, crate::JobRenderer::Cpu)) else { panic!("crop declined") };
+        assert!(expected.data.iter().any(|p| p[3] > 0.0 && p[3] < 1.0));
+        assert!(actual == expected, "{depth:?} {field_render:?} {resize:?}");
+        let (input, bits) = if depth == BitDepth::Bpc8 { (Input::Yuv420(Yuv420::default()), 8) } else { (Input::Main10 { share_with_gop: false }, 10) };
+        let reference = input.pack(&full, comp, &expected, Channels::Rgb, w, h);
+        let packed = clipped.cpu_sink_frames(comp, vec![3], (w, h), input);
+        assert_eq!(packed[0].planes(bits, w, h).unwrap(), reference.planes(bits, w, h).unwrap());
+    }
+}
+
+#[test]
+fn padding_and_adjustment_layers_keep_full_canvas_sampling() {
+    let (mut project, id) = artwork();
+    let settings = RenderSettings::default();
+    for adjustment in [false, true] {
+        project.comp_mut(id).unwrap().layers[0].switches.adjustment = adjustment;
+        let crop = Crop { enabled: true, top: 13, left: if adjustment { 1 } else { -1 }, right: 65, bottom: 39, ..Default::default() };
+        let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::PngSequence) };
+        let job = job(&project, id, &settings, &output);
+        let mut cx = Cx::new(&job);
+        cx.clip_crop = true;
+        let sample = block_on(cx.render_sample(cx.comp().unwrap(), 3, crate::JobRenderer::Cpu));
+        assert!(matches!(sample, Sample::Full(_)));
+    }
+}

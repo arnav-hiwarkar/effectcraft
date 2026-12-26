@@ -4,6 +4,8 @@
 
 mod cards;
 pub(crate) mod period;
+#[cfg(test)]
+mod region;
 mod tiles;
 
 use std::sync::{Arc, Mutex};
@@ -584,6 +586,7 @@ pub(crate) struct Cx<'a> {
     exact_holds: bool,
     pub(crate) splice_replay: bool,
     sparse_tiles: bool,
+    clip_crop: bool,
     cpu_sink: bool,
     gpu_fused_resize: bool,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
@@ -770,6 +773,7 @@ impl<'a> Cx<'a> {
             free: Default::default(),
             gop_holds: Default::default(),
             sparse_tiles: crate::switch::Exact::Tiles.on(),
+            clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.on(),
             retained_gop_picture: Mutex::default(),
             card_movers: Default::default(),
             splice_replay: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1"),
@@ -1054,7 +1058,7 @@ impl<'a> Cx<'a> {
     /// optimizations that clipping disables.
     fn clip_output(&self, r: &mut Renderer<'_>) -> Option<PxRect> {
         let crop = &self.job.output.crop;
-        if !crop.enabled || r.opts.backend != Backend::Cpu || self.deferred() {
+        if !self.clip_crop || !crop.enabled || r.opts.backend != Backend::Cpu || self.deferred() {
             return None;
         }
         let comp = self.comp()?;
