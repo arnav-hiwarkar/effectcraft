@@ -86,8 +86,16 @@ impl Cx<'_> {
         accel.comp_frame_master(&r, self.job.comp, time, to, dst)?;
         // As with Main 10, reject shifted words, impossible levels and
         // incomplete colour planes before any encoder sees this picture.
-        let valid = |plane: &[u16], high: u16| plane.iter().all(|&v| (64 * scale..=high * scale).contains(&v));
-        if !valid(&frame.y, 940) || !valid(&frame.cb, 960) || !valid(&frame.cr, 960) || frame.alpha.as_ref().is_some_and(|a| a.iter().any(|&v| v > 4095)) {
+        // Use a reduction inside each block so a valid UHD frame does not
+        // need an early-exit branch for each of its 33 million samples.
+        let valid = |plane: &[u16], low: u16, high: u16| {
+            plane.chunks(4096).all(|words| words.iter().fold(true, |ok, &v| ok & (low..=high).contains(&v)))
+        };
+        if !valid(&frame.y, 64 * scale, 940 * scale)
+            || !valid(&frame.cb, 64 * scale, 960 * scale)
+            || !valid(&frame.cr, 64 * scale, 960 * scale)
+            || frame.alpha.as_ref().is_some_and(|a| !valid(a, 0, 4095))
+        {
             return None;
         }
         accel.frame_end();
@@ -107,9 +115,9 @@ impl Cx<'_> {
             Channels::Alpha => "matte only, no alpha channel",
             Channels::Rgba => "16-bit alpha coding",
         };
-        let storage = format!("{}, {grid}, {}-bit colour, {alpha}", profile.label(), om.output_bits());
+        let storage = format!("{grid}, {}-bit colour, {alpha}", om.output_bits());
         if self.passed_through.get().is_some() {
-            return storage;
+            return format!("{}, {storage}", profile.label());
         }
         // A 4444 bitstream can originate in the byte path. Alpha coding
         // precision is distinct from the precision of the source samples.
@@ -123,7 +131,16 @@ impl Cx<'_> {
         let checked = self.master.checked.load(Ordering::Relaxed);
         let packed = self.master.packed.load(Ordering::Relaxed);
         let retried = self.master.retried.load(Ordering::Relaxed);
-        let mut label = format!("{storage}, {input}, {checked} sample headers checked");
+        let mut label = format!("{storage}, {input}");
+        if om.channels == Channels::Rgba {
+            let bits = if self.project.settings.bit_depth == BitDepth::Bpc8 { 8 } else { 12 };
+            let mode = match om.alpha_mode {
+                effectcraft_project::render_queue::AlphaMode::Straight => "straight",
+                effectcraft_project::render_queue::AlphaMode::Premultiplied => "premultiplied",
+            };
+            label.push_str(&format!(", {bits}-bit coverage before coding, {mode}"));
+        }
+        label.push_str(&format!(", {checked} sample headers checked"));
         if packed + retried > 0 {
             let device = self.job.accel.map_or_else(String::new, |a| a.name());
             label.push_str(&format!(", deep GPU packing ({device}): {packed} pictures accepted, {retried} float retries"));
@@ -161,7 +178,7 @@ mod tests {
     use crate::pipeline::Held;
 
     #[test]
-    fn a_valid_frame_cannot_be_relabelled_as_another_grid_or_alpha_mode() {
+    fn the_mux_rejects_a_valid_frame_with_the_wrong_grid_or_an_unexpected_alpha_channel() {
         use craft_video::prores::{Encoder, EncoderConfig, Profile};
 
         let mut cfg = EncoderConfig::new(Profile::P4444, 16, 16);
@@ -266,6 +283,7 @@ mod tests {
             }
         }
         let receipt = cx.master_description();
+        assert!(receipt.contains("12-bit coverage before coding, straight"), "{receipt}");
         assert!(receipt.contains("2 pictures accepted, 2 float retries"), "{receipt}");
     }
 }

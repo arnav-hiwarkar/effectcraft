@@ -921,11 +921,11 @@ impl<'a> Cx<'a> {
             encoder: if let Some(method) = self.passed_through.get() {
                 format!("{}, intermediate passthrough ({method})", self.master_description())
             } else {
-                let mut label = if self.job.output.format == OutputFormat::ProRes {
-                    format!("QuickTime (ProRes), {}, built-in software encoder", self.master_description())
-                } else {
-                    describe_encoder(self.job.output, self.hardware.get())
-                };
+                let mut label = describe_encoder(self.job.output, self.hardware.get());
+                if self.job.output.format == OutputFormat::ProRes {
+                    label.push_str(", ");
+                    label.push_str(&self.master_description());
+                }
                 if frames > 0 && reused_frames == frames && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
                     label.push_str(", complete cached software video reused");
                 }
