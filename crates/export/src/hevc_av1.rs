@@ -7,6 +7,7 @@ mod hold;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod ladder;
 mod recurrent;
+mod static_group;
 mod still;
 
 use changes::Changes;
@@ -477,7 +478,7 @@ impl Hevc<'_> {
     }
 }
 
-pub(crate) struct Av1 {
+pub(crate) struct Av1<'a> {
     enc: craft_video::av1::Encoder,
     w: u32,
     h: u32,
@@ -485,6 +486,7 @@ pub(crate) struct Av1 {
     codes: Codes,
     planes: Words,
     hold: Option<hold::Hold>,
+    replay: Option<static_group::Replay<'a>>,
     #[cfg(not(target_arch = "wasm32"))]
     widened_at: Option<u64>,
 }
@@ -504,8 +506,8 @@ pub(crate) fn av1_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule) -> 
     cfg
 }
 
-impl Av1 {
-    pub(crate) fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes) -> Result<Av1> {
+impl<'a> Av1<'a> {
+    pub(crate) fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes) -> Result<Self> {
         let mut cfg = av1_config(w, h, rate, om);
         (cfg.color_primaries, cfg.transfer_characteristics, cfg.matrix_coefficients) = (codes.primaries, codes.transfer, codes.matrix);
         let bits = cfg.bit_depth;
@@ -518,15 +520,21 @@ impl Av1 {
             codes,
             planes: Words::default(),
             hold: None,
+            replay: None,
             #[cfg(not(target_arch = "wasm32"))]
             widened_at: None,
         })
     }
 
-    pub(crate) fn for_job(job: &crate::Cx<'_>, w: u32, h: u32, rate: FrameRate, codes: Codes) -> Result<Self> {
+    pub(crate) fn for_job(job: &crate::Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Codes) -> Result<Self> {
         let mut av1 = Self::new(w, h, rate, job.output, codes)?;
         if let Some(displays) = job.av1_holds() {
             av1.hold = hold::Hold::new(&av1.enc, job.options.cache_budget, Arc::clone(displays));
+        } else if !cfg!(target_arch = "wasm32")
+            && std::env::var("EFFECTCRAFT_AV1_GROUP_REPLAY").is_ok_and(|v| v == "1")
+            && let Some(comp) = job.comp()
+        {
+            av1.replay = static_group::Replay::new(&av1.enc, job.settings.frame_count(comp), job.options.cache_budget, job.options.stop);
         }
         Ok(av1)
     }
@@ -536,10 +544,15 @@ impl Av1 {
     }
 }
 
-impl VideoEncoder for Av1 {
+impl VideoEncoder for Av1<'_> {
     fn shorten_unstarted(&mut self, _end: u64) -> bool {
-        // Neither the encoder nor its hold policy takes a run length.
+        // Replay admission uses length only as a cost heuristic.
         true
+    }
+    fn single_gop(&mut self, keyint: u64) {
+        if u64::from(self.enc.config().keyint) == keyint {
+            self.replay = None;
+        }
     }
     fn webm_private(&self) -> Option<Vec<u8>> {
         Some(self.av1c())
@@ -587,8 +600,9 @@ impl VideoEncoder for Av1 {
     }
 }
 
-impl Av1 {
-    fn picture(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>, owner: Option<&Arc<Pixels>>) -> Result<Vec<Packet>> {
+impl Av1<'_> {
+    fn picture(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>, serial: Option<&Arc<Pixels>>) -> Result<Vec<Packet>> {
+        use static_group::Decision;
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.widened_at = None;
@@ -600,9 +614,21 @@ impl Av1 {
             },
             None => pixels.planes(self.bits, self.w, self.h)?,
         };
+        // A late miss must rebuild from the previous input before prepare
+        // overwrites the widened eight-bit planes.
+        let decision = match &mut self.replay {
+            Some(replay) => replay.probe(&mut self.enc, &frame, &mut self.planes, still::Source::new(pixels, serial))?,
+            None => Decision::Fresh,
+        };
         let w = self.w as usize;
-        let shared = hints.and_then(|h| h.shared(pixels, index, (self.w, self.h)));
-        let p = self.planes.prepare(&frame, shared);
+        let p = match decision {
+            Decision::Replay(pk) => return Ok(vec![Packet { data: pk.data, key: pk.keyframe, cto: 0 }]),
+            Decision::Widened => &self.planes.buf,
+            Decision::Fresh => {
+                let shared = hints.and_then(|h| h.shared(pixels, index, (self.w, self.h)));
+                self.planes.prepare(&frame, shared)
+            }
+        };
         let input = craft_video::av1::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w.div_ceil(2) };
         let pk = self.enc.encode(&input).map_err(enc_err)?;
         #[cfg(not(target_arch = "wasm32"))]
@@ -610,7 +636,9 @@ impl Av1 {
             self.widened_at = Some(index);
         }
         if let Some(hold) = &mut self.hold {
-            hold.observe(index, &pk, frame, &mut self.planes.buf, owner);
+            hold.observe(index, &pk, frame, &mut self.planes.buf, serial);
+        } else if let Some(replay) = &mut self.replay {
+            replay.observe(&frame, &pk);
         }
         Ok(vec![Packet { data: pk.data, key: pk.keyframe, cto: 0 }])
     }
