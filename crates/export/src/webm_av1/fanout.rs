@@ -1,0 +1,265 @@
+//! One continuous AV1 encode, multiple private WebM stages. Only a successful
+//! MP4 export can hand stages to the queue. Each still needs its own commit.
+
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use effectcraft_project::render_queue::WebmVideoCodec;
+use effectcraft_time::{FrameRate, Tick};
+
+use super::Block;
+use crate::admission::Window;
+use crate::encode::{Av1Muxes, Packet, output_codes};
+use crate::out::{Out, Written};
+use crate::webm::cluster::write_clusters;
+use crate::webm::{OpusTrack, finish_segment, frame_ms, video_track, webm_head};
+use crate::{Channels, Cx, ExportError, Job, OutputFormat, OutputModule, Progress, RenderLog, Report, Result, io};
+
+// Bound file handles and independent Opus states. Video payload is shared
+// across all of them for at most one admission group.
+const MAX_FOLLOWERS: usize = 15;
+const MAX_GROUP_BYTES: usize = 64 << 20;
+
+fn compatible(leader: &OutputModule, other: &OutputModule) -> bool {
+    if leader.format != OutputFormat::Av1
+        || leader.channels == Channels::Rgba
+        || other.format != OutputFormat::WebM
+        || other.webm_codec != WebmVideoCodec::Av1
+    {
+        return false;
+    }
+    // Omit only the container, delivery name and audio. New output controls
+    // fail closed until accounted for. Both formats use av1_config and leave
+    // the requested dimensions intact, including odd dimensions.
+    let projected = OutputModule {
+        output: other.output.clone(),
+        name: other.name.clone(),
+        format: other.format,
+        webm_codec: other.webm_codec,
+        audio: other.audio,
+        audio_sample_rate: other.audio_sample_rate,
+        audio_channels: other.audio_channels,
+        audio_format: other.audio_format,
+        opus_bitrate_kbps: other.opus_bitrate_kbps,
+        opus_application: other.opus_application,
+        ..leader.clone()
+    };
+    projected == *other
+}
+
+fn fresh(path: &str) -> bool {
+    let path = Path::new(path);
+    path.is_absolute() && path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// A private, complete file. Dropping it abandons the stage. No public name
+/// is created until the owner reaches this output in the queue.
+#[must_use]
+pub struct StagedWebm {
+    written: Written,
+    report: Option<Report>,
+}
+
+impl StagedWebm {
+    /// Commit just this file. A late arrival at the destination wins.
+    pub fn publish(mut self, stop: Option<&AtomicBool>) -> Result<Report> {
+        if let Err(error) = self.written.publish(stop) {
+            let cleanup = self.written.remove();
+            self.report = None;
+            return Err(match cleanup {
+                Some(why) => error.with_unremoved(&why),
+                None => error,
+            });
+        }
+        self.report.take().ok_or_else(|| io("missing WebM report"))
+    }
+}
+
+impl Drop for StagedWebm {
+    fn drop(&mut self) {
+        if self.report.is_some()
+            && let Some(why) = self.written.remove()
+        {
+            log::warn!("queue fanout could not remove a private WebM stage: {why}");
+        }
+    }
+}
+
+struct Writer {
+    // Close before the stage guard attempts removal, including during unwind.
+    file: Out<'static>,
+    stage: StagedWebm,
+    audio: OpusTrack,
+    size_pos: u64,
+    len: u64,
+}
+
+impl Writer {
+    fn new(job: &Cx, output: &OutputModule, path: &str, video: &[u8], rate: FrameRate, total: u64) -> Result<Self> {
+        let comp = job.comp().ok_or(ExportError::NoComp)?;
+        let (start, end) = job.settings.span(comp);
+        let audio = OpusTrack::for_output(job, output, start, end)?;
+        let (head, size_pos, start) = webm_head(audio.duration_ms(rate, total), video, &audio);
+        let (width, height) = output.output_size(comp, job.settings);
+        let report = Report { path: path.into(), width, height, frames: total, audio: audio.enabled(), ..Default::default() };
+        let mut stage = StagedWebm { written: Written::default(), report: Some(report) };
+        let mut file = stage.written.fresh_stream(path)?;
+        file.write_all(&head).map_err(io)?;
+        Ok(Self { file, stage, audio, size_pos, len: head.len() as u64 - start })
+    }
+
+    fn group(&mut self, job: &Cx, video: &[Block], until: Tick, last: bool) -> Result<()> {
+        let mut sound = Vec::new();
+        self.audio.until(job, until, last, |ms, data, discard_ns| sound.push(Block { ms, track: 2, key: true, data, discard_ns }))?;
+        // Sorting the borrowed list cannot affect another track's interleave.
+        let mut blocks: Vec<_> = video.iter().chain(&sound).collect();
+        write_clusters(&mut self.file, &mut self.len, &mut blocks, |b| b.packet())
+    }
+
+    fn finish(mut self, job: &Cx) -> Result<StagedWebm> {
+        let bytes = finish_segment(job, self.file, self.size_pos, self.len)?;
+        let report = self.stage.report.as_mut().ok_or_else(|| io("missing WebM stage"))?;
+        report.bytes = bytes;
+        report.timing.frames = report.frames;
+        Ok(self.stage)
+    }
+}
+
+struct Batch<'a> {
+    targets: Vec<(&'a OutputModule, &'a str)>,
+    rate: FrameRate,
+    total: u64,
+    seen: u64,
+    bytes: usize,
+    group: Vec<Block>,
+    active: Vec<Writer>,
+    ready: Vec<StagedWebm>,
+}
+
+impl Av1Muxes for Batch<'_> {
+    fn open(&mut self, job: &Cx, av1c: &[u8]) {
+        let Some(comp) = job.comp() else { return };
+        if av1c.is_empty() || !job.sound() {
+            return;
+        }
+        let (w, h) = job.output.output_size(comp, job.settings);
+        let codes = output_codes(&job.project.settings, job.output.channels);
+        let video = video_track("V_AV1", Some(av1c), self.rate, w, h, false, codes);
+        for &(output, path) in &self.targets {
+            match Writer::new(job, output, path, &video, self.rate, self.total) {
+                Ok(writer) => self.active.push(writer),
+                Err(e) => {
+                    log::info!("queue fanout declined WebM staging: {e}");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn sample(&mut self, job: &Cx, packet: &Packet, window: &Window<'_>) {
+        if self.seen >= self.total {
+            self.ready.clear();
+            return;
+        }
+        if self.active.is_empty() {
+            return;
+        }
+        if packet.cto != 0
+            || packet.data.is_empty()
+            || (self.seen == 0 && !packet.key)
+            || packet.data.len() > MAX_GROUP_BYTES - self.bytes
+            || !job.sound()
+            || job.options.stop.is_some_and(|s| s.load(Ordering::Relaxed))
+        {
+            self.active.clear();
+            self.group.clear();
+            return;
+        }
+        let ms = frame_ms(self.rate, self.seen);
+        self.bytes += packet.data.len();
+        self.group.push(Block { ms, track: 1, key: packet.key, data: packet.data.clone(), discard_ns: 0 });
+        self.seen += 1;
+        if !window.ends_group(self.seen, self.total) {
+            return;
+        }
+        let Some(comp) = job.comp() else {
+            self.active.clear();
+            return;
+        };
+        let last = self.seen == self.total;
+        let until = if last { job.settings.span(comp).1 } else { job.settings.frame_time(comp, self.seen) };
+        // All writes are synchronous. Never enqueue work on the encoder pool
+        // and wait for that same pool to drain it. Keep only a contiguous
+        // prefix so the queue can resume ordinary exports at the first miss.
+        for (index, writer) in self.active.iter_mut().enumerate() {
+            if let Err(e) = writer.group(job, &self.group, until, last) {
+                log::info!("queue fanout abandoned a WebM group: {e}");
+                self.active.truncate(index);
+                break;
+            }
+        }
+        self.bytes = 0;
+        self.group.clear();
+        if last {
+            for writer in self.active.drain(..) {
+                match writer.finish(job) {
+                    Ok(stage) => self.ready.push(stage),
+                    Err(e) => {
+                        log::info!("queue fanout abandoned a WebM trailer: {e}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Export one native AV1 MP4 and stage a compatible prefix of WebM companions
+/// from the same snapshot. Every companion inherits the leader's composition,
+/// render settings and clock. The caller must run any unstaged suffix normally.
+/// Stage work is charged to the leader. A staged report has no separate encode
+/// or cache-hit time. Only request fresh, distinct destinations in one folder.
+pub async fn export_av1_fanout(
+    job: &Job<'_>,
+    followers: &[(&OutputModule, &str)],
+    progress: &mut dyn FnMut(&Progress) -> bool,
+) -> Result<(Report, Vec<StagedWebm>)> {
+    let options = &job.options;
+    let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
+    let total = job.settings.frame_count(comp);
+    let mut targets: Vec<(&OutputModule, &str)> = Vec::new();
+    if total > 0
+        && job.output.format == OutputFormat::Av1
+        && options.strict_footage
+        && options.log == RenderLog::ErrorsOnly
+        && !job.settings.skip_existing
+        && !options.staged_timeline
+        && options.hardware.is_none()
+        && options.kept.is_none()
+        && options.storage.is_none()
+        && options.overflow.is_empty()
+        && job.sink.is_none()
+        && job.accel.is_none()
+        && fresh(job.path)
+    {
+        for &(output, path) in followers.iter().take(MAX_FOLLOWERS) {
+            if !compatible(job.output, output)
+                || Path::new(job.path).parent() != Path::new(path).parent()
+                || job.path.eq_ignore_ascii_case(path)
+                || targets.iter().any(|&(_, prior)| prior.eq_ignore_ascii_case(path))
+                || !fresh(path)
+            {
+                break;
+            }
+            targets.push((output, path));
+        }
+    }
+    if targets.is_empty() {
+        return crate::export_continuous_async(job, progress).await.map(|report| (report, vec![]));
+    }
+    let rate = job.settings.rate(comp);
+    let mut batch = Batch { targets, rate, total, seen: 0, bytes: 0, group: vec![], active: vec![], ready: vec![] };
+    let report = crate::export_with_policy(job, progress, crate::kept::RateReuse::Whole, false, Some(&mut batch), |_| {}).await?;
+    Ok((report, batch.ready))
+}

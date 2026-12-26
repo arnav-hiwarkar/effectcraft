@@ -261,7 +261,17 @@ impl crate::pipeline::Picture for Pixels {
     }
 }
 
+/// Only the software AV1 encoder exposes its WebM CodecPrivate. The muxes
+/// observe samples in MP4 write order, never in parallel GOP completion order.
+pub(crate) trait Av1Muxes: Send {
+    fn open(&mut self, job: &Cx, av1c: &[u8]);
+    fn sample(&mut self, job: &Cx, packet: &Packet, window: &crate::admission::Window<'_>);
+}
+
 pub(crate) trait VideoEncoder: Send {
+    fn webm_private(&self) -> Option<Vec<u8>> {
+        None
+    }
     fn sample_entry(&self) -> SampleEntry;
     fn input(&self, depth: BitDepth) -> Input;
     /// Only immediate, closed groups with no rate history may be replayed in this movie.
@@ -670,8 +680,12 @@ fn deinterleave(buf: &[f32], channels: usize) -> Vec<Vec<f32>> {
 /// The comp's audio over `n` samples from `start`, interleaved with the module's channel count
 /// (mono = the average of left and right).
 pub(crate) fn mix(cx: &Cx, start: effectcraft_time::Tick, n: usize, sr: u32) -> Vec<f32> {
+    mix_channels(cx, start, n, sr, cx.output.audio_channels)
+}
+
+pub(crate) fn mix_channels(cx: &Cx, start: Tick, n: usize, sr: u32, channels: u8) -> Vec<f32> {
     let st = effectcraft_render::audio::mix_comp(&cx.project, cx.footage, cx.expr, cx.comp, start, n, sr);
-    if cx.output.audio_channels == 1 { st.as_chunks::<2>().0.iter().map(|p| (p[0] + p[1]) * 0.5).collect() } else { st }
+    if channels == 1 { st.as_chunks::<2>().0.iter().map(|p| (p[0] + p[1]) * 0.5).collect() } else { st }
 }
 
 /// PCM bytes of samples in `fmt` (little or big endian).
@@ -1119,7 +1133,14 @@ fn encode_reusing(
     Ok(())
 }
 
-pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
+pub(crate) async fn movie(
+    job: &Cx<'_>,
+    comp: &Comp,
+    w: u32,
+    h: u32,
+    st: &mut State<'_>,
+    mut companions: Option<&mut dyn Av1Muxes>,
+) -> Result<Report> {
     let rate = job.settings.rate(comp);
     let fmt = job.output.format;
     let channels = match job.output.channels {
@@ -1347,13 +1368,21 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let tracks = MovieTracks { brand, w, h, total, rate, movie_ts, audio: prepared };
     let (vt, mut audio) = tracks.add(job, comp, gops.first().as_ref(), &mut mux)?;
 
+    if let Some(outputs) = &mut companions
+        && let Some(private) = gops.first().webm_private()
+    {
+        outputs.open(job, &private);
+    }
     // `taken`: the frames given to the encoder by then ([`Stream::add`]).
-    let write_video = |mux: &mut Writer, ps: &[Packet], taken: u64, recording: &mut Option<period_packets::PeriodPackets>| -> Result<()> {
+    let mut write_video = |mux: &mut Writer, ps: &[Packet], taken: u64, recording: &mut Option<period_packets::PeriodPackets>| -> Result<()> {
         for p in ps {
             if let Some(stream) = &stream {
                 stream.add(&p.data, None, p.key, p.cto, taken);
             }
             mux.write_sample(vt, WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.cto, is_sync: p.key }).map_err(mux_err)?;
+            if let Some(outputs) = &mut companions {
+                outputs.sample(job, p, &window);
+            }
         }
         if let Some(store) = recording {
             store.capture(ps);
