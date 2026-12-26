@@ -371,7 +371,8 @@ impl Run<'_> {
                 limits: policy.max_error,
                 previous: published.last().map(|p| p.observations.as_slice()),
             });
-            let receipt = self.export(index, pass, &destination, Some(expires), pictures.as_ref(), review).await?;
+            let sharing = pictures.as_ref().map(super::Sharing::Across);
+            let receipt = self.export(index, pass, &destination, Some(expires), sharing, review).await?;
             current = if audit.is_some() {
                 // A completed decode replaces the prediction, including its expiry.
                 Reference { losses: receipt.observations.iter().map(|o| o.loss).collect(), expires: None }
@@ -516,7 +517,8 @@ pub async fn export_autotuned_async(
         selected = Some(job.output.h264_preset);
         let review = Review { floors: ranking.shots, groups: ranking.groups, budget: ranking.video, limits: audit.max_error, previous: None };
         let pass = Pass { job, estimate: pick.cost };
-        let receipt = run.export(index, pass, &destination, Some(pick.expires), Some(&pictures), Some(review)).await?;
+        let sharing = Some(super::Sharing::Across(&pictures));
+        let receipt = run.export(index, pass, &destination, Some(pick.expires), sharing, Some(review)).await?;
         run.record(receipt, &mut published, true)
     }
     .await;
