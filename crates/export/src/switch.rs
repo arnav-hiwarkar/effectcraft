@@ -24,7 +24,7 @@ pub(crate) enum Exact {
     EffectPlan,
     /// AAC is encoded beside the video.
     ParallelAac,
-    /// Repeated closed HEVC or independently rate-controlled AVC groups.
+    /// Repeated closed HEVC, AV1 or independently rate-controlled AVC groups.
     PeriodReplay,
     /// Closed groups that repeat in a movie are read back from the disk cache.
     GroupRepeats,

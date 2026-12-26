@@ -810,6 +810,8 @@ impl Hardware<'_> {
                     .map_err(|why| format!("invalid video slice header: {why}"))?;
                 if let Some(b1) = &mut self.b1 {
                     b1.observe(packet, slice.as_ref(), self.rate)?;
+                } else if self.job.uses_hardware_api() {
+                    self.readback.delivery(packet.data.len(), packet.cto, self.samples.reorder, self.rate);
                 }
             }
             if self.traffic.probe.is_some() {
@@ -1393,6 +1395,34 @@ mod tests {
         let weak = Arc::downgrade(&a);
         drop(a);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn held_surfaces_require_a_live_equal_picture_and_an_enabled_comparison() {
+        let owned = |last| {
+            let mut bytes = vec![16; 6144];
+            bytes[6143] = last;
+            Arc::new(Pixels::ByteSurface(ByteSurface::Nv12, bytes))
+        };
+        let (mut held, r) = delayed_surface_job(5, true);
+        let first = owned(128);
+        let next = owned(128);
+        held.encode_shared(&first, 0, None).unwrap();
+        held.encode_shared(&next, 1, None).unwrap();
+        drop(first);
+        held.encode_shared(&next, 2, None).unwrap();
+        // A changed final chroma byte and then an expired reference both
+        // require fresh uploads, even though the latter has equal bytes.
+        held.encode_shared(&owned(129), 3, None).unwrap();
+        held.encode_shared(&owned(129), 4, None).unwrap();
+        assert_eq!(held.traffic.surface.load(Ordering::Relaxed), 3);
+        assert_eq!(held.traffic.repeated.load(Ordering::Relaxed), 2);
+        assert_eq!(held.samples.submitted, r.frames);
+        let (mut ordinary, _) = delayed_surface_job(2, true);
+        ordinary.compare = None;
+        ordinary.encode_shared(&next, 0, None).unwrap();
+        ordinary.encode_shared(&owned(128), 1, None).unwrap();
+        assert_eq!(ordinary.traffic.repeated.load(Ordering::Relaxed), 0);
     }
 
     #[test]

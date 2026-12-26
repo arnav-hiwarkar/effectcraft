@@ -48,9 +48,7 @@ struct Seed {
 /// Count *all* fresh packets, including unretained intros and gaps, to keep
 /// offsets in the planner's coordinate system.
 struct Dictionary {
-    /// Present only for independent software AVC groups, including B pictures.
-    avc: Option<TrackClock>,
-    accepts: fn(&Packet, usize) -> bool,
+    codec: ReplayCodec,
     // Fresh start and last destination. Packet slots stay stable even
     // after their payloads have been released.
     sources: Vec<(usize, u64)>,
@@ -71,31 +69,20 @@ enum Refusal {
 }
 
 impl PeriodPackets {
-    pub(super) fn new(
-        job: &crate::Cx<'_>,
-        comp: &effectcraft_project::Comp,
-        total: u64,
-        keyint: u32,
-        splice: bool,
-        avc: Option<TrackClock>,
-    ) -> Option<Self> {
-        let master = job.output.format == OutputFormat::ProRes;
-        if master && (keyint != 1 || !period::master_candidate(job, comp, total)) {
-            return None;
-        }
+    pub(super) fn new(job: &crate::Cx<'_>, comp: &effectcraft_project::Comp, total: u64, keyint: u32, splice: bool, codec: ReplayCodec) -> Option<Self> {
+        let master = match (job.output.format, &codec) {
+            (OutputFormat::ProRes, ReplayCodec::ProRes) if keyint == 1 && period::master_candidate(job, comp, total) => true,
+            (OutputFormat::H264, ReplayCodec::Avc(_)) if job.even_groups && keyint >= 2 => false,
+            (OutputFormat::Hevc, ReplayCodec::Hevc) | (OutputFormat::Av1, ReplayCodec::Av1(_)) => false,
+            _ => return None,
+        };
         let budget = job.options.cache_budget;
         let bytes = budget.unwrap_or(MAX_SEED_BYTES).min(MAX_SEED_BYTES);
         let claim = Claim::new(bytes)?;
         let reservation = Reservation::admit(bytes, budget)?;
         let mut hits = if master { period::master_hits(job, comp, total, bytes)? } else { period::plan(job, comp, total, keyint, splice, bytes)? };
         let remaining = bytes.checked_sub(hits.capacity().checked_mul(size_of::<Hit>())?)?;
-        let mut dictionary = Dictionary::new(&hits, keyint as usize, remaining)?;
-        dictionary.avc = avc;
-        if master {
-            // write_video has already checked every ProRes header against
-            // the output module. The first batch may contain several samples.
-            dictionary.accepts = |p, ordinal| ordinal == 0 && super::independent_sample(std::slice::from_ref(p)) && !p.data.is_empty();
-        }
+        let dictionary = Dictionary::new(&hits, keyint as usize, remaining, codec)?;
         job.plan_replay(u64::try_from(hits.len()).ok()?.checked_mul(u64::from(keyint))?);
         hits.reverse();
         let seed = Seed { hits, dictionary, _reservation: reservation, _claim: claim };
@@ -141,7 +128,57 @@ impl PeriodPackets {
     }
 }
 
-// The pinned software HEVC encoder emits one length-prefixed slice, layer and
+/// The encoder supplies the admission proof, including the exact sequence
+/// OBU every AV1 sync sample must carry. Only fresh encoder output enters here.
+pub(crate) enum ReplayCodec {
+    ProRes,
+    Hevc,
+    Av1(Vec<u8>),
+    Avc(TrackClock),
+}
+
+impl ReplayCodec {
+    fn accepts(&self, packet: &Packet, ordinal: usize) -> bool {
+        match self {
+            // The writer already verified the full ProRes header against
+            // the output module, including alpha and depth.
+            Self::ProRes => ordinal == 0 && super::independent_sample(std::slice::from_ref(packet)) && !packet.data.is_empty(),
+            Self::Hevc => closed_sample(packet, ordinal),
+            Self::Avc(_) => avc_sample(packet, ordinal),
+            Self::Av1(sequence) => closed_av1(packet, ordinal, sequence),
+        }
+    }
+}
+
+fn closed_av1(packet: &Packet, ordinal: usize, sequence: &[u8]) -> bool {
+    if packet.key != (ordinal == 0) || packet.cto != 0 {
+        return false;
+    }
+    let mut rest = packet.data.as_slice();
+    if packet.key {
+        let Some(frame) = rest.strip_prefix(sequence) else { return false };
+        rest = frame;
+    }
+    // Exactly one sized OBU_FRAME without extension. Reject display-only
+    // headers, hidden pictures, metadata and extra temporal units.
+    if rest.first() != Some(&0x32) {
+        return false;
+    }
+    let Ok((6, payload)) = crate::hardware::next_obu(&mut rest) else { return false };
+    if !rest.is_empty() || payload.len() < 6 {
+        return false;
+    }
+    if packet.key {
+        // Shown KEY_FRAME, no size override or CDF flags.
+        payload[0] == 0x10
+    } else {
+        // Pinned single-layer INTER_FRAME, shown, primary LAST, refresh
+        // slot zero, all seven references in slot zero and no size change.
+        payload.starts_with(&[0x30, 0, 0x40, 0, 0])
+    }
+}
+
+// The pinned software encoder emits one length-prefixed slice, layer and
 // temporal id zero, PPS 0. Check the first-slice flag and the slice type too.
 pub(super) fn closed_sample(packet: &Packet, ordinal: usize) -> bool {
     let Some((length, nal)) = packet.data.split_first_chunk::<4>() else { return false };
@@ -176,7 +213,11 @@ fn avc_clock(clock: TrackClock, packets: &[Packet]) -> bool {
 }
 
 impl Dictionary {
-    fn new(hits: &[Hit], keyint: usize, room: usize) -> Option<Self> {
+    fn new(hits: &[Hit], keyint: usize, room: usize, codec: ReplayCodec) -> Option<Self> {
+        let room = match &codec {
+            ReplayCodec::Hevc | ReplayCodec::ProRes | ReplayCodec::Avc(_) => room,
+            ReplayCodec::Av1(sequence) => room.checked_sub(sequence.capacity())?,
+        };
         // A long still can replay the same source thousands of times. Only
         // its final destination matters for payload retirement. Count runs
         // before reserving so repeated hits cannot crowd out their own seed.
@@ -212,7 +253,7 @@ impl Dictionary {
         let mut packets = Vec::new();
         packets.try_reserve_exact(frames).ok()?;
         let remaining = room.checked_sub(packets.capacity().checked_mul(size_of::<Packet>())?)?;
-        Some(Self { avc: None, accepts: closed_sample, sources, retired: None, keyint, fresh: 0, bypass: 0, remaining, packets })
+        Some(Self { codec, sources, retired: None, keyint, fresh: 0, bypass: 0, remaining, packets })
     }
 
     // The caller borrows the group until muxing finishes. Only the next
@@ -252,7 +293,7 @@ impl Dictionary {
         let slot = self.sources.binary_search_by_key(&hit.source, |s| s.0).ok()?;
         let start = slot.checked_mul(self.keyint)?;
         let group = self.packets.get(start..start.checked_add(self.keyint)?)?;
-        if group.iter().any(|p| p.data.is_empty()) || self.avc.is_some_and(|clock| !avc_clock(clock, group)) {
+        if group.iter().any(|p| p.data.is_empty()) || matches!(&self.codec, ReplayCodec::Avc(clock) if !avc_clock(*clock, group)) {
             return None;
         }
         if self.sources[slot].1 == hit.at {
@@ -268,18 +309,17 @@ impl Dictionary {
             return Err(Refusal::Invalid);
         }
         let mut result = Ok(());
-        let valid = if self.avc.is_some() { avc_sample } else { self.accepts };
         for packet in packets {
             if self.bypass != 0 {
                 let ordinal = (self.keyint - self.bypass % self.keyint) % self.keyint;
-                if !valid(packet, ordinal) {
+                if !self.codec.accepts(packet, ordinal) {
                     return Err(Refusal::Invalid);
                 }
                 self.bypass -= 1;
                 continue;
             }
             let ordinal = self.fresh % self.keyint;
-            if !valid(packet, ordinal) {
+            if !self.codec.accepts(packet, ordinal) {
                 return Err(Refusal::Invalid);
             }
             let source = self.fresh - ordinal;
@@ -322,6 +362,28 @@ impl Dictionary {
 mod tests {
     use super::*;
 
+    #[test]
+    fn av1_replay_declines_changed_sequences_delays_and_extra_units() {
+        use craft_video::av1::{Encoder, EncoderConfig, Frame};
+
+        let mut encoder = Encoder::new(EncoderConfig::new(16, 16, 30, 1)).unwrap();
+        let sequence = encoder.sequence_header_obu();
+        let mut next = || {
+            let frame = Frame { y: &[96; 256], u: &[128; 64], v: &[128; 64], y_stride: 16, uv_stride: 8 };
+            let p = encoder.encode(&frame).unwrap();
+            Packet { data: p.data, key: p.keyframe, cto: 0 }
+        };
+        let (mut key, mut inter) = (next(), next());
+        assert!(closed_av1(&key, 0, &sequence) && closed_av1(&inter, 1, &sequence));
+        key.data[sequence.len() - 1] ^= 1;
+        assert!(!closed_av1(&key, 0, &sequence));
+        inter.cto = 1;
+        assert!(!closed_av1(&inter, 1, &sequence));
+        inter.cto = 0;
+        inter.data.extend_from_within(..);
+        assert!(!closed_av1(&inter, 1, &sequence));
+    }
+
     // Original synthetic length-prefixed slice headers, used only at the
     // dictionary boundary. The encoder test below checks actual packets.
     fn idr(byte: u8, size: usize) -> Packet {
@@ -341,11 +403,7 @@ mod tests {
         let b = sample(false, 0, vec![0, 0, 0, 2, 0x01, 0x80]);
         let hit = Hit { at: 3, source: 0, captured: 3 };
         let clock = crate::kept::StreamPlan::even(3, 6, 1001, 1001).even;
-        let dictionary = |room| {
-            let mut d = Dictionary::new(std::slice::from_ref(&hit), 3, room).unwrap();
-            d.avc = clock;
-            d
-        };
+        let dictionary = |room| Dictionary::new(std::slice::from_ref(&hit), 3, room, ReplayCodec::Avc(clock.unwrap())).unwrap();
         let mut group = [idr, anchor, b];
         let mut good = dictionary(4096);
         good.append(&group[..1], 3).unwrap();
@@ -374,20 +432,20 @@ mod tests {
         let mut hits = (1..=1024).map(|at| Hit { at, source: 0, captured: 1 }).collect::<Vec<_>>();
         // The caller has paid for the hit list. Only a single seed and a
         // small source index fit in the rest of the reservation.
-        let mut dict = Dictionary::new(&hits, 1, 512).unwrap();
+        let mut dict = Dictionary::new(&hits, 1, 512, ReplayCodec::Hevc).unwrap();
         dict.append(&[idr(b'A', 256)], 1).unwrap();
         for hit in &hits {
             assert_eq!(dict.group(hit).unwrap()[0].data[7], b'A');
         }
         hits[500].at += 1;
-        assert!(Dictionary::new(&hits, 1, 512).is_none());
+        assert!(Dictionary::new(&hits, 1, 512, ReplayCodec::Hevc).is_none());
     }
 
     #[test]
     fn disjoint_loops_share_payload_room_only_after_the_final_borrow() {
         let hits = [Hit { at: 1, source: 0, captured: 1 }, Hit { at: 3, source: 1, captured: 2 }, Hit { at: 4, source: 0, captured: 2 }];
         for again in [false, true] {
-            let mut dict = Dictionary::new(&hits[..if again { 3 } else { 2 }], 1, 1024).unwrap();
+            let mut dict = Dictionary::new(&hits[..if again { 3 } else { 2 }], 1, 1024, ReplayCodec::Hevc).unwrap();
             dict.append(&[idr(b'A', 640)], 1).unwrap();
             assert_eq!(dict.group(&hits[0]).unwrap()[0].data[7], b'A');
             let second = dict.append(&[idr(b'B', 640)], 2);
@@ -407,7 +465,7 @@ mod tests {
     fn a_large_intro_and_gap_do_not_displace_later_replayed_groups() {
         // Fresh X A, replay A, fresh Y B, replay B A. Only A and B fit.
         let hits = [Hit { at: 2, source: 1, captured: 2 }, Hit { at: 5, source: 3, captured: 4 }, Hit { at: 6, source: 1, captured: 4 }];
-        let mut dict = Dictionary::new(&hits, 1, 1024).unwrap();
+        let mut dict = Dictionary::new(&hits, 1, 1024, ReplayCodec::Hevc).unwrap();
         dict.append(&[idr(b'X', 2048)], 2).unwrap();
         assert!(dict.group(&hits[0]).is_none());
         dict.append(&[idr(b'A', 8)], 2).unwrap();
@@ -417,11 +475,11 @@ mod tests {
         assert_eq!(dict.group(&hits[1]).unwrap()[0].data[7], b'B');
         assert_eq!(dict.group(&hits[2]).unwrap()[0].data[7], b'A');
 
-        let mut bad = Dictionary::new(&hits, 1, 1024).unwrap();
+        let mut bad = Dictionary::new(&hits, 1, 1024, ReplayCodec::Hevc).unwrap();
         let mut intro = idr(b'X', 2048);
         intro.key = false;
         assert_eq!(bad.append(&[intro], 2), Err(Refusal::Invalid));
-        let mut full = Dictionary::new(&hits, 1, 1024).unwrap();
+        let mut full = Dictionary::new(&hits, 1, 1024, ReplayCodec::Hevc).unwrap();
         assert_eq!(full.append(&[idr(b'X', 8), idr(b'A', 2048)], 2), Err(Refusal::Overflow));
         assert!(full.group(&hits[0]).is_none());
     }
@@ -445,7 +503,7 @@ mod tests {
             Hit { at: 10, source: 0, captured: 4 },
             Hit { at: 12, source: 2, captured: 4 },
         ];
-        let mut dict = Dictionary::new(&hits, 2, 1100).unwrap();
+        let mut dict = Dictionary::new(&hits, 2, 1100, ReplayCodec::Hevc).unwrap();
         hits.reverse();
         let room = dict.remaining;
         dict.append(&a[..1], 2).unwrap();
@@ -496,7 +554,7 @@ mod tests {
             samples.iter().map(|&u| picture(&mut encoder, u)).collect::<Vec<_>>()
         };
         let hits = [Hit { at: 6, source: 3, captured: 6 }, Hit { at: 12, source: 6, captured: 9 }, Hit { at: 15, source: 3, captured: 9 }];
-        let mut dict = Dictionary::new(&hits, 3, 1 << 20).unwrap();
+        let mut dict = Dictionary::new(&hits, 3, 1 << 20, ReplayCodec::Hevc).unwrap();
         let mut movie = Vec::new();
         let mut write = |packets: &[Packet]| movie.extend(packets.iter().map(|p| p.data.clone()));
         let intro = fresh(&chroma[..6]);
@@ -515,9 +573,9 @@ mod tests {
         // Keep A live across B with room for exactly A. The same coded
         // movie must result when B is refused, then made again at its
         // destination. A must survive both the refusal and that fresh run.
-        let overhead = (1 << 20) - Dictionary::new(&hits, 3, 1 << 20).unwrap().remaining;
+        let overhead = (1 << 20) - Dictionary::new(&hits, 3, 1 << 20, ReplayCodec::Hevc).unwrap().remaining;
         let room = intro[3..].iter().map(|p| p.data.len()).sum::<usize>();
-        let mut tight = Dictionary::new(&hits, 3, overhead + room).unwrap();
+        let mut tight = Dictionary::new(&hits, 3, overhead + room, ReplayCodec::Hevc).unwrap();
         let mut queue = Vec::from(hits);
         queue.reverse();
         tight.append(&intro, 6).unwrap();

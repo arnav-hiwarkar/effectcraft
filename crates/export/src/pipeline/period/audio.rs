@@ -433,9 +433,9 @@ fn boundary(frame: i64, sr: u32) -> i64 {
     frame * RATE.den * i64::from(sr) / RATE.num
 }
 
-fn render(path: &Path, sr: u32, splice: bool) -> (Vec<Vec<u8>>, Vec<f32>) {
+fn render(path: &Path, sr: u32, splice: bool, format: OutputFormat) -> (Vec<Vec<u8>>, Vec<f32>) {
     let (project, id, _) = scene();
-    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    let mut output = OutputModule::for_format(format);
     output.codec.rate_control = RateControlMode::Quality;
     output.keyframe_interval = GROUP;
     output.audio = AudioOutput::On;
@@ -451,6 +451,7 @@ fn render(path: &Path, sr: u32, splice: bool) -> (Vec<Vec<u8>>, Vec<f32>) {
         |cx| {
             cx.exact_holds = true;
             cx.splice_replay = splice;
+            cx.av1_displays = None;
         },
         |_| {},
     ))
@@ -458,8 +459,13 @@ fn render(path: &Path, sr: u32, splice: bool) -> (Vec<Vec<u8>>, Vec<f32>) {
     assert!(report.audio);
     assert_eq!(report.frames, FRAMES);
     if splice {
+        let replay = report.timing.packet_replay.unwrap();
+        assert_eq!(replay.planned_frames, 3 * u64::from(GROUP));
+        assert_eq!(replay.muxed_frames, replay.planned_frames);
+        assert!(replay.first_miss.is_none());
         assert!(report.timing.encoder.contains("planned 9 frames, muxed 9"), "{}", report.timing.encoder);
     } else {
+        assert!(report.timing.packet_replay.is_none());
         assert!(!report.timing.encoder.contains("in-movie replay"));
     }
 
@@ -541,8 +547,8 @@ fn matched_h264_replays_only_pictures_over_a_changing_soundtrack() {
 fn repeated_pictures_keep_one_gapless_aac_track() {
     let dir = tempfile::tempdir().unwrap();
     for sr in [44_100, 48_000] {
-        let (reference, fresh) = render(&dir.path().join(format!("fresh-{sr}.mp4")), sr, false);
-        let (packets, pcm) = render(&dir.path().join(format!("splice-{sr}.mp4")), sr, true);
+        let (reference, fresh) = render(&dir.path().join(format!("fresh-{sr}.mp4")), sr, false, OutputFormat::Hevc);
+        let (packets, pcm) = render(&dir.path().join(format!("splice-{sr}.mp4")), sr, true, OutputFormat::Hevc);
         assert!(reference == packets, "AAC payload changed at {sr} Hz");
         assert!(fresh == pcm, "decoded waveform changed at {sr} Hz");
         for frame in (u64::from(GROUP)..FRAMES).step_by(GROUP as usize) {
@@ -558,6 +564,46 @@ fn repeated_pictures_keep_one_gapless_aac_track() {
             let energy = (seam - 256..seam + 256).map(|i| wave(i, sr).powi(2)).sum::<f32>();
             let best = (-4_i64..=4).min_by(|&a, &b| error(a).total_cmp(&error(b))).unwrap();
             assert!(best.abs() <= 1 && error(best) < energy / 4.0, "bad seam at frame {frame}, {sr} Hz, offset {best}");
+        }
+    }
+}
+
+#[test]
+fn av1_replay_preserves_fresh_samples_seeks_and_live_audio_across_a_cut() {
+    use craft_video::av1::decode::Decoder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fresh = dir.path().join("fresh.mp4");
+    let replay = dir.path().join("replay.mp4");
+    let sound = render(&fresh, 48_000, false, OutputFormat::Av1);
+    assert!(sound == render(&replay, 48_000, true, OutputFormat::Av1));
+
+    let video = |path: &Path| {
+        let bytes = std::fs::read(path).unwrap();
+        let movie = open(bytes.as_slice()).unwrap();
+        let track = movie.tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap();
+        assert_eq!(track.samples.len() as u64, FRAMES);
+        track
+            .samples
+            .iter()
+            .map(|s| {
+                let data = bytes[s.offset as usize..][..s.size as usize].to_vec();
+                (s.pts, s.duration, s.is_sync, data)
+            })
+            .collect::<Vec<_>>()
+    };
+    let packets = video(&replay);
+    assert!(packets == video(&fresh));
+    let mut continuous = Decoder::with_threads(1);
+    for group in packets.chunks(GROUP as usize) {
+        let mut seek = Decoder::with_threads(1);
+        for (i, (_, _, sync, data)) in group.iter().enumerate() {
+            assert_eq!(*sync, i == 0);
+            let decoded = continuous.decode(data).unwrap();
+            let sought = seek.decode(data).unwrap();
+            assert_eq!(decoded.len(), 1);
+            assert_eq!(sought.len(), 1);
+            assert_eq!(sought[0].planes, decoded[0].planes);
         }
     }
 }
@@ -624,13 +670,28 @@ fn main10_replays_the_same_timed_samples_across_an_interior_edit() {
 
 #[test]
 fn cold_solid_replay_with_app_caches_resumes_disk_capture_after_the_seam() {
+    cold_replay(OutputFormat::Hevc);
+}
+
+#[test]
+fn av1_cold_replay_keeps_the_edited_group_at_its_own_disk_address() {
+    cold_replay(OutputFormat::Av1);
+}
+
+fn cold_replay(format: OutputFormat) {
     use effectcraft_project::render_queue::TimeSpan;
     use effectcraft_render::{LayerCache, disk_cache::DiskCache};
 
     let (mut project, id, _) = scene();
     project.settings.gpu_acceleration = false;
     project.comp_mut(id).unwrap().layers.truncate(1);
-    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    if format == OutputFormat::Av1 {
+        // Non-opaque input forces the general exact-pose proof instead of
+        // the opaque solid loop. Only the middle picture of B changes.
+        let pulse = &mut project.comp_mut(id).unwrap().layers[0];
+        pulse.props.prop_mut("transform/opacity").unwrap().value = effectcraft_project::Value::Scalar(71.0);
+    }
+    let mut output = OutputModule::for_format(format);
     output.codec.rate_control = RateControlMode::Quality;
     output.keyframe_interval = GROUP;
     output.audio = AudioOutput::Off;
@@ -652,7 +713,13 @@ fn cold_solid_replay_with_app_caches_resumes_disk_capture_after_the_seam() {
             RateReuse::Whole,
             false,
             Default::default(),
-            |cx| cx.splice_replay = cached,
+            |cx| {
+                cx.splice_replay = cached;
+                cx.av1_displays = None;
+                if format == OutputFormat::Av1 {
+                    cx.exact_holds = true;
+                }
+            },
             |_| {},
         ))
         .unwrap();
@@ -664,6 +731,11 @@ fn cold_solid_replay_with_app_caches_resumes_disk_capture_after_the_seam() {
     assert!(reference == cold);
     assert_eq!(first.reused_frames, 0);
     assert!(first.encoder.contains("planned 9 frames, muxed 9"), "{}", first.encoder);
+
+    let replay = first.packet_replay.unwrap();
+    assert_eq!(replay.muxed_frames, 3 * u64::from(GROUP));
+    assert_eq!(replay.planned_frames, replay.muxed_frames);
+    assert!(replay.first_miss.is_none());
 
     // Four identical A groups could satisfy a warm hit count even if
     // capture never resumed for B or the tail. Request each in isolation
@@ -685,7 +757,13 @@ fn cold_solid_replay_with_app_caches_resumes_disk_capture_after_the_seam() {
         // The work area begins one frame into the comp.
         let start = RATE.tick_of(1 + range.start as i64);
         let end = RATE.tick_of(1 + range.end as i64);
-        let (bytes, receipt) = export(name, true, TimeSpan::Custom { start, end });
+        let span = TimeSpan::Custom { start, end };
+        let (bytes, receipt) = export(name, true, span);
+        assert!(receipt.packet_replay.is_none());
+        if format == OutputFormat::Av1 {
+            let (fresh, _) = export(&format!("fresh-{name}"), false, span);
+            assert!(fresh == bytes);
+        }
         let expected = &original[range];
         assert_eq!(receipt.reused_frames, expected.len() as u64, "{name}");
         assert!(!receipt.encoder.contains("in-movie replay"), "{}", receipt.encoder);
@@ -702,6 +780,7 @@ fn cold_solid_replay_with_app_caches_resumes_disk_capture_after_the_seam() {
     let (warm, second) = export("warm.mp4", true, TimeSpan::WorkArea);
     assert!(reference == warm);
     assert!(second.reused_frames > 2 * u64::from(GROUP));
+    assert!(second.packet_replay.is_none());
     assert!(!second.encoder.contains("in-movie replay"), "{}", second.encoder);
 }
 
@@ -781,3 +860,5 @@ fn eleven_pose_loop_replays_after_a_full_phase_rotation_and_seeks_into_the_tail(
         assert!(MediaPool::new().frame_at(&reference, t).unwrap() == MediaPool::new().frame_at(&replay, t).unwrap(), "seek at {i}");
     }
 }
+
+mod matte;
