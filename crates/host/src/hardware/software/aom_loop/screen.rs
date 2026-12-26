@@ -45,6 +45,10 @@ impl Screens {
             self.base = Some(I420 { pts: 0, y: y.to_vec(), u: u.to_vec(), v: v.to_vec() });
             return true;
         };
+        if owner.is_some_and(|picture| self.same_owner(0, picture)) {
+            self.patches.push(Box::default());
+            return true;
+        }
         // Stop scanning dense motion early. Count before allocating to
         // avoid growing an oversized table or charging only its used part.
         let limit = (*left).min(size / 8) / size_of::<Change>();
