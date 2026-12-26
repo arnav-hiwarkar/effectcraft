@@ -11,6 +11,7 @@ mod matched;
 mod period_packets;
 pub(crate) mod priors;
 mod prores_slices;
+mod raw_holds;
 mod rows;
 mod surface;
 mod vfr;
@@ -371,6 +372,11 @@ pub(crate) trait VideoEncoder: Send {
     /// This encoder will see at most one complete group on the scheduled grid.
     fn single_gop(&mut self, _keyint: u64) {}
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>>;
+    /// Independent samples only. Take the input storage if it can become
+    /// the packet itself. A refusal must leave the picture intact.
+    fn take_sample(&self, _pixels: &mut Arc<Pixels>) -> Option<Packet> {
+        None
+    }
     /// Preserve allocation identity through serial submissions.
     fn encode_shared(&mut self, pixels: &Arc<Pixels>, index: u64, hints: Option<&priors::Priors>) -> Result<Vec<Packet>> {
         match hints {
@@ -972,10 +978,10 @@ fn window_cap(workers: usize, batch: usize, cpu_cap: Option<usize>) -> Option<us
 }
 
 // Indexed collect preserves frame order, including which error the writer encounters first.
-fn encode_window<T: Sync>(
+fn encode_window<T: Send>(
     encoders: &mut [Box<dyn VideoEncoder + '_>],
-    frames: &[T],
-    submit: impl Fn(&mut dyn VideoEncoder, &T, usize) -> Result<Vec<Packet>> + Sync,
+    frames: &mut [T],
+    submit: impl Fn(&mut dyn VideoEncoder, &mut T, usize) -> Result<Vec<Packet>> + Sync,
 ) -> Vec<Result<Vec<Packet>>> {
     debug_assert!(frames.len() <= encoders.len());
     encoders.par_iter_mut().zip(frames).enumerate().map(|(k, (v, px))| submit(v.as_mut(), px, k)).collect()
@@ -983,28 +989,28 @@ fn encode_window<T: Sync>(
 
 // Packets reach `emit` in frame order. A window holds at most one frame per encoder and no more
 // than `cap` (CPU frames in flight, #1615), so at most that many are encoded at once.
-fn encode_batch<T: Sync>(
+fn encode_batch<T: Send>(
     encoders: &mut [Box<dyn VideoEncoder + '_>],
-    frames: &[T],
-    submit: impl Fn(&mut dyn VideoEncoder, &T, usize) -> Result<Vec<Packet>> + Sync,
+    frames: &mut [T],
+    submit: impl Fn(&mut dyn VideoEncoder, &mut T, usize) -> Result<Vec<Packet>> + Sync,
     cap: Option<usize>,
     encoded: impl Fn(Instant),
-    mut emit: impl FnMut(Vec<Packet>) -> Result<()>,
+    mut emit: impl FnMut(&T, Vec<Packet>) -> Result<()>,
 ) -> Result<()> {
     let len = cap.unwrap_or(usize::MAX).min(encoders.len()).max(1);
-    for (i, window) in frames.chunks(len).enumerate() {
+    for (i, window) in frames.chunks_mut(len).enumerate() {
         let offset = i * len;
         let t = Instant::now();
         if let [px] = window {
             // Stateful MP4 encoders always use this serial path.
             let packets = submit(encoders[0].as_mut(), px, offset);
             encoded(t);
-            emit(packets?)?;
+            emit(px, packets?)?;
         } else {
             let results = encode_window(encoders, window, |v, px, k| submit(v, px, offset + k));
             encoded(t);
-            for packets in results {
-                emit(packets?)?;
+            for (px, packets) in window.iter().zip(results) {
+                emit(px, packets?)?;
             }
         }
     }
@@ -1093,10 +1099,16 @@ impl ProResComparison {
 
 /// Only the actual last allocation can continue by pointer into the next batch.
 /// A run of equal pictures can contain several different allocations.
-fn continuing_picture(frames: &[Arc<Pixels>]) -> Option<Arc<Pixels>> {
-    let last = frames.last()?;
-    let here = frames.iter().filter(|p| Arc::ptr_eq(p, last)).count();
-    (Arc::strong_count(last) > here).then(|| Arc::clone(last))
+fn continuing_picture(run: &[Arc<Pixels>], batch_refs: usize) -> Option<Arc<Pixels>> {
+    let last = run.last()?;
+    (Arc::strong_count(last) > batch_refs).then(|| Arc::clone(last))
+}
+
+/// Only fresh encoder output can extend retained streams and period captures.
+/// A ready sample already carries its own duration (replay or a raw MOV hold).
+enum Video<'a> {
+    Encoded(&'a [Packet], u64),
+    Ready(WriteSample<'a>),
 }
 
 /// The first batch waits for track setup. Keep a held MOV sample once even
@@ -1182,7 +1194,7 @@ impl Repeats<'_> {
     fn encode(
         &mut self,
         encoders: &mut [Box<dyn VideoEncoder + '_>],
-        frames: &[Arc<Pixels>],
+        frames: &mut [Arc<Pixels>],
         start: u64,
         cap: Option<usize>,
         encoded: impl Fn(Instant),
@@ -1190,7 +1202,7 @@ impl Repeats<'_> {
     ) -> Result<()> {
         let producer = self.producer;
         if !self.independent {
-            return encode_batch(encoders, frames, |v, px, k| priors::submit_shared(producer, v, px, start + k as u64), cap, encoded, |ps| {
+            return encode_batch(encoders, frames, |v, px, k| priors::submit_shared(producer, v, px, start + k as u64), cap, encoded, |_, ps| {
                 emit(PacketRun::Once(ps))
             });
         }
@@ -1210,41 +1222,49 @@ impl Repeats<'_> {
                 })
         };
         let carry = self.last.take().and_then(|(picture, packet)| equal(&picture, frames.first()?).then_some(packet));
-        let mut runs = frames.chunk_by(equal).peekable();
-        if let (Some(packet), Some(run)) = (carry, runs.peek()) {
+        // Count before splitting. Check external ownership only at emission
+        // so render-ahead can release the tail while encoding runs.
+        let batch_refs = frames.last().map_or(0, |last| frames.iter().filter(|p| Arc::ptr_eq(p, last)).count());
+        let mut runs = frames.chunk_by_mut(equal).peekable();
+        if let Some(packet) = carry
+            && let Some(run) = runs.next()
+        {
             emit(PacketRun::Held(Arc::clone(&packet), run.len()))?;
             next += run.len() as u64;
-            runs.next();
             if runs.peek().is_none() {
-                self.last = continuing_picture(frames).map(|p| (p, packet));
+                self.last = continuing_picture(run, batch_refs).map(|p| (p, packet));
                 return Ok(());
             }
         }
         // A collapsed run still starts at its real display index, even after a carried hold.
-        let runs: Vec<_> = runs
+        let mut runs: Vec<_> = runs
             .map(|run| {
                 let index = next;
                 next += run.len() as u64;
                 (index, run)
             })
             .collect();
-        let mut done = 0;
+        let mut remaining = runs.len();
         encode_batch(
             encoders,
-            &runs,
-            |v, (index, run), _| priors::submit(producer, v, &run[0], *index),
+            &mut runs,
+            |v, (index, run), _| {
+                if let Some(packet) = v.take_sample(&mut run[0]) {
+                    return Ok(vec![packet]);
+                }
+                priors::submit(producer, v, &run[0], *index)
+            },
             cap,
             encoded,
-            |mut packets| {
-                let run = runs[done].1;
-                done += 1;
+            |(_, run), mut packets| {
+                remaining -= 1;
                 if !independent_sample(&packets) {
                     if run.len() > 1 {
                         return Err(enc("cannot repeat a dependent movie sample"));
                     }
                     return emit(PacketRun::Once(packets));
                 }
-                let carry = if done == runs.len() { continuing_picture(frames) } else { None };
+                let carry = if remaining == 0 { continuing_picture(run, batch_refs) } else { None };
                 if run.len() == 1 && carry.is_none() {
                     return emit(PacketRun::Once(packets));
                 }
@@ -1882,13 +1902,13 @@ async fn movie_attempt<'a>(
         let packets = gops.batch(job, 0..first_end, render, cq, |n| st.advance(n)).await?;
         (vec![PacketRun::Once(packets.into_iter().flatten().collect())], Vec::new(), None)
     } else {
-        let first: Vec<Arc<Pixels>> = batch_frames((0..first_end).collect()).await;
+        let mut first: Vec<Arc<Pixels>> = batch_frames((0..first_end).collect()).await;
         let next_end = if streaming().is_some() { first_end } else { window.movie_end(first_end, opening_end) };
         let cap = encode_cap();
         let (pending, ready) = job
             .beside(beside, next_frames((first_end..next_end).collect()), || -> Result<Vec<PacketRun>> {
                 let mut pending = Vec::new();
-                repeats.encode(gops.encoders(), &first, 0, cap, encoded, |run| {
+                repeats.encode(gops.encoders(), &mut first, 0, cap, encoded, |run| {
                     // This closure is the slot's only user and runs batches sequentially,
                     // whatever pool it lands in; admission already required one render worker.
                     if reuse.is_some() && !independent_sample(run.packets()) {
@@ -1934,12 +1954,11 @@ async fn movie_attempt<'a>(
     {
         outputs.open(job, &private);
     }
-    // Both paths must feed the same successful MP4 samples to WebM. Only
-    // packets from the encoder can extend the history or period capture.
-    enum Video<'a> {
-        Encoded(&'a [Packet], u64), // frames taken so far (Stream::add)
-        Cached(WriteSample<'a>),
-    }
+    let mut holds = if stream.is_none() && companions.is_none() && !using_external && reuse.is_none() && capture.is_none() {
+        raw_holds::Holds::new(job, rate)
+    } else {
+        raw_holds::Holds::default()
+    };
     let mut write_video = |audio: &mut MovieAudio, mux: &mut Writer, video: Video<'_>, recording: &mut Option<period_packets::PeriodPackets>| -> Result<()> {
         audio.drain(job, mux)?;
         job.timed(Stage::Write, || {
@@ -1952,7 +1971,7 @@ async fn movie_attempt<'a>(
                 Ok(())
             };
             let (ps, taken) = match video {
-                Video::Cached(sample) => return emit(sample),
+                Video::Ready(sample) => return emit(sample),
                 Video::Encoded(ps, taken) => (ps, taken),
             };
             for p in ps {
@@ -1977,8 +1996,8 @@ async fn movie_attempt<'a>(
         }
         Ok(())
     };
-    for ps in pending.iter().flat_map(PacketRun::samples) {
-        write_video(&mut audio, &mut mux, Video::Encoded(ps, first_end), &mut capture)?;
+    for run in &pending {
+        holds.write(run, first_end, |video| write_video(&mut audio, &mut mux, video, &mut capture))?;
     }
     reuse = reuse.zip(seed).and_then(|(slot, rgba)| {
         let packet = pending.pop()?.into_last()?;
@@ -1990,6 +2009,7 @@ async fn movie_attempt<'a>(
     let mut i = first_end;
     loop {
         if runs.ended(i) {
+            holds.flush(|video| write_video(&mut audio, &mut mux, video, &mut capture))?;
             let tail = job.timed(Stage::Encode, || gops.first().flush())?;
             write_video(&mut audio, &mut mux, Video::Encoded(&tail, if i == total { u64::MAX } else { i + 1 }), &mut capture)?;
             if let Some(stream) = &stream {
@@ -2005,7 +2025,7 @@ async fn movie_attempt<'a>(
             fresh_end = replay_groups(job, &mut i, total, &mut capture, stream.as_ref(), |packet, taken| {
                 // Replayed packets already have a source and must never re-enter either capture.
                 let sample = WriteSample { data: &packet.data, duration: rate.den as u32, composition_offset: packet.cto, is_sync: packet.key };
-                write_video(&mut audio, &mut mux, Video::Cached(sample), &mut None)?;
+                write_video(&mut audio, &mut mux, Video::Ready(sample), &mut None)?;
                 job.wrote_replay(1);
                 audio_after(&mut audio, &mut mux, taken, &mut cursor)?;
                 st.advance(1)
@@ -2036,7 +2056,7 @@ async fn movie_attempt<'a>(
                 let taken = if p.after == u32::MAX { end } else { (start + u64::from(p.after)).saturating_sub(1) };
                 audio_after(&mut audio, &mut mux, taken.min(total), &mut cursor)?;
                 let sample = WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.offset, is_sync: p.key };
-                write_video(&mut audio, &mut mux, Video::Cached(sample), &mut None)?;
+                write_video(&mut audio, &mut mux, Video::Ready(sample), &mut None)?;
                 // A complete cached stream may be much longer than a GOP.
                 let written = index + 1;
                 if written - advanced == 64 && i + written < end {
@@ -2099,7 +2119,7 @@ async fn movie_attempt<'a>(
             if ready.is_empty() {
                 ready = batch_frames((i..end).collect()).await;
             }
-            let frames = std::mem::take(&mut ready);
+            let mut frames = std::mem::take(&mut ready);
             let cap = encode_cap();
             let (done, next) = job
                 .beside(beside, next_frames((end..next_end).collect()), || -> Result<()> {
@@ -2108,8 +2128,8 @@ async fn movie_attempt<'a>(
                             write_video(&mut audio, &mut mux, Video::Encoded(ps, end), &mut capture)
                         })?;
                     } else {
-                        repeats.encode(gops.encoders(), &frames, i, cap, encoded, |run| {
-                            run.samples().try_for_each(|ps| write_video(&mut audio, &mut mux, Video::Encoded(ps, end), &mut capture))
+                        repeats.encode(gops.encoders(), &mut frames, i, cap, encoded, |run| {
+                            holds.write(&run, end, |video| write_video(&mut audio, &mut mux, video, &mut capture))
                         })?;
                     }
                     audio_after(&mut audio, &mut mux, end, &mut cursor)
@@ -2131,6 +2151,11 @@ async fn movie_attempt<'a>(
     #[cfg(not(target_arch = "wasm32"))]
     runs.finish_file()?;
     let bytes = job.timed(Stage::Write, || file.first.finish())?;
+    if holds.saved > 0
+        && let Some(stats) = &job.raw_mov_vfr
+    {
+        let _ = stats.set(holds.saved);
+    }
     if let Some(outputs) = companions {
         job.timed(Stage::Write, || outputs.finish_copies(file.copies, bytes));
     }
@@ -2261,7 +2286,7 @@ mod tests {
 
     #[test]
     fn mov_window_matches_serial_packets_in_frame_order() {
-        let frames: Vec<_> = (0..3).map(|k| Pixels::Rgba((0..32 * 16 * 4).map(|i| (i + k * 37) as u8).collect())).collect();
+        let mut frames: Vec<_> = (0..3).map(|k| Pixels::Rgba((0..32 * 16 * 4).map(|i| (i + k * 37) as u8).collect())).collect();
         for raw in [false, true] {
             let make = || -> Box<dyn VideoEncoder> {
                 if raw {
@@ -2272,7 +2297,7 @@ mod tests {
             };
             let mut serial = make();
             let mut workers: Vec<_> = (0..frames.len()).map(|_| make()).collect();
-            let packets = encode_window(&mut workers, &frames, |v, px, k| v.encode(px, k as u64));
+            let packets = encode_window(&mut workers, &mut frames, |v, px, k| v.encode(px, k as u64));
             assert_eq!(packets.len(), frames.len());
             for (k, actual) in packets.into_iter().enumerate() {
                 let expected = serial.encode(&frames[k], k as u64).unwrap();
@@ -2294,8 +2319,8 @@ mod tests {
         assert!(workers < mov_workers(2560, 1600, Some(ProResProfile::Hq), false));
         // Only the second worker requires a longer row. Reusing the first encoder would hide the error.
         let mut workers: Vec<Box<dyn VideoEncoder>> = (1..=3).map(|w| Box::new(crate::uncompressed::Raw::new(w, 1, false).unwrap()) as _).collect();
-        let frames = [Pixels::Rgba(vec![1; 4]), Pixels::Rgba(vec![2; 4])];
-        let results = encode_window(&mut workers, &frames, |v, px, k| v.encode(px, 5 + k as u64));
+        let mut frames = [Pixels::Rgba(vec![1; 4]), Pixels::Rgba(vec![2; 4])];
+        let results = encode_window(&mut workers, &mut frames, |v, px, k| v.encode(px, 5 + k as u64));
         assert!(matches!(results.as_slice(), [Ok(_), Err(ExportError::Encode(_))]));
     }
 
@@ -2334,14 +2359,68 @@ mod tests {
     }
 
     #[test]
+    fn raw_argb_transfers_moving_pictures_but_preserves_a_held_renderer_tail() {
+        let (w, h) = (129, 71);
+        let make = || crate::uncompressed::Raw::new(w, h, true).unwrap();
+        for cap in [Some(1), None] {
+            let mut encoders: Vec<Box<dyn VideoEncoder>> = (0..3).map(|_| Box::new(make()) as _).collect();
+            let mut reference = make();
+            let mut repeats = Repeats::new(OutputFormat::Uncompressed, BitDepth::Bpc8, true, 3);
+            let mut frames = Vec::new();
+            let mut pointers = Vec::new();
+            let mut expected = Vec::new();
+            for k in 0..12 {
+                let mut rgba = vec![0; (w * h * 4) as usize];
+                let at = (w as usize * 31 + k) * 4;
+                rgba[at..at + 4].copy_from_slice(&[11, 22, 33, k as u8]);
+                // A lone straight red component in the last partial block.
+                rgba[(w * h * 4) as usize - 4] = 99;
+                pointers.push(rgba.as_ptr());
+                let frame = Arc::new(Pixels::Rgba(rgba));
+                expected.extend(reference.encode(&frame, k as u64).unwrap());
+                frames.push(frame);
+            }
+            let tail = Arc::clone(frames.last().unwrap());
+            frames.push(Arc::clone(&tail));
+            expected.extend(reference.encode(&tail, 12).unwrap());
+            let mut pending = Vec::new();
+            repeats
+                .encode(
+                    &mut encoders,
+                    &mut frames,
+                    0,
+                    cap,
+                    |_| {},
+                    |run| {
+                        run.stage(&mut pending);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            let got: Vec<_> = pending.iter().flat_map(PacketRun::samples).flatten().collect();
+            assert_eq!(got.len(), expected.len());
+            for (packet, oracle) in got.iter().zip(&expected) {
+                assert_eq!((&packet.data, packet.key, packet.cto), (&oracle.data, oracle.key, oracle.cto));
+            }
+            for (packet, pointer) in got.iter().zip(&pointers[..11]) {
+                assert_eq!(packet.data.as_ptr(), *pointer);
+            }
+            assert_ne!(got[11].data.as_ptr(), pointers[11]);
+            assert_eq!(got[11].data.as_ptr(), got[12].data.as_ptr());
+            assert_eq!(reference.encode(&tail, 13).unwrap()[0].data, expected[11].data);
+        }
+    }
+
+    #[test]
     fn held_mov_samples_share_the_staged_payload_across_batches_and_keep_the_cut_index() {
         let mut encoders: Vec<Box<dyn VideoEncoder>> = vec![Box::new(Numbered(0))];
         let mut repeats = Repeats::new(OutputFormat::Uncompressed, BitDepth::Bpc8, true, 1);
         let pose = Arc::new(Pixels::Rgba(vec![42; 4]));
-        let first = vec![pose.clone(); 12];
-        let second = [pose.clone(), pose, Arc::new(Pixels::Rgba(vec![17; 4]))];
+        let mut first = vec![pose.clone(); 12];
+        let mut second = [pose.clone(), pose, Arc::new(Pixels::Rgba(vec![17; 4]))];
         let mut pending = Vec::new();
-        for (start, frames) in [(0, first.as_slice()), (first.len() as u64, second.as_slice())] {
+        let second_start = first.len() as u64;
+        for (start, frames) in [(0, first.as_mut_slice()), (second_start, second.as_mut_slice())] {
             repeats
                 .encode(
                     &mut encoders,
@@ -2366,7 +2445,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn prores_equal_inputs_share_workers_and_carry_only_the_last_allocation() {
-        let workers = |repeats: &mut Repeats, frames: &[Arc<Pixels>]| {
+        let workers = |repeats: &mut Repeats, frames: &mut [Arc<Pixels>]| {
             let mut encoders: Vec<Box<dyn VideoEncoder>> = (0..3).map(|id| Box::new(Numbered(id)) as _).collect();
             let mut ids = Vec::new();
             repeats
@@ -2388,11 +2467,11 @@ mod tests {
         let mut repeats = Repeats::new(OutputFormat::ProRes, BitDepth::Bpc8, true, 3);
         let last = picture(4);
         // Two distinct equal allocations followed by a run mixing equality and pointer identity.
-        let first = [picture(3), picture(3), picture(4), last.clone(), last.clone()];
-        assert_eq!(workers(&mut repeats, &first), [0, 0, 1, 1, 1]);
+        let mut first = [picture(3), picture(3), picture(4), last.clone(), last.clone()];
+        assert_eq!(workers(&mut repeats, &mut first), [0, 0, 1, 1, 1]);
         let next = picture(4);
-        assert_eq!(workers(&mut repeats, &[last, picture(4), next.clone()]), [1, 1, 1]);
-        assert_eq!(workers(&mut repeats, &[next]), [1]);
+        assert_eq!(workers(&mut repeats, &mut [last, picture(4), next.clone()]), [1, 1, 1]);
+        assert_eq!(workers(&mut repeats, &mut [next]), [1]);
         assert!(repeats.last.is_none());
         for (format, depth, strict, threads) in [
             (OutputFormat::Uncompressed, BitDepth::Bpc8, true, 3),
@@ -2401,7 +2480,7 @@ mod tests {
             (OutputFormat::ProRes, BitDepth::Bpc8, true, 1),
             (OutputFormat::ProRes, BitDepth::Bpc8, false, 3),
         ] {
-            assert_eq!(workers(&mut Repeats::new(format, depth, strict, threads), &[picture(1), picture(1)]), [0, 1]);
+            assert_eq!(workers(&mut Repeats::new(format, depth, strict, threads), &mut [picture(1), picture(1)]), [0, 1]);
         }
     }
 
@@ -2420,11 +2499,11 @@ mod tests {
             // The renderer owns the tail past this encode, but each frame
             // comes from a distinct allocation, including the last change.
             let tail = Arc::new(Pixels::Rgba(bytes));
-            let frames = [Arc::clone(&tail)];
+            let mut frames = [Arc::clone(&tail)];
             repeats
                 .encode(
                     &mut encoders,
-                    &frames,
+                    &mut frames,
                     index,
                     None,
                     |_| {},
@@ -2451,7 +2530,7 @@ mod tests {
             let mut changed = pixels.clone();
             // One component in the last row, outside the cheap probes.
             changed[15 * 32 * 4 + if profile.is_4444() { 3 } else { 0 }] = 0;
-            let frames = [pixels.clone(), pixels, changed].map(|p| Arc::new(Pixels::Rgba(p)));
+            let mut frames = [pixels.clone(), pixels, changed].map(|p| Arc::new(Pixels::Rgba(p)));
             let mut reference = make();
             let expected: Vec<_> = frames.iter().enumerate().map(|(i, p)| reference.encode(p, i as u64).unwrap().remove(0)).collect();
             for cap in [None, Some(1)] {
@@ -2461,7 +2540,7 @@ mod tests {
                 repeats
                     .encode(
                         &mut encoders,
-                        &frames,
+                        &mut frames,
                         0,
                         cap,
                         |_| {},
@@ -2592,18 +2671,18 @@ mod tests {
 
     #[test]
     fn mov_batch_holds_to_the_cpu_cap_across_windows() {
-        let frames: Vec<_> = (0..7).map(|_| Pixels::Rgba(vec![0; 4])).collect();
+        let mut frames: Vec<_> = (0..7).map(|_| Pixels::Rgba(vec![0; 4])).collect();
         // A window's frames go to the first encoders, one each: none past the cap is used.
         for (cap, used) in [(None, 3), (Some(8), 3), (Some(2), 2), (Some(1), 1)] {
             let mut encoders: Vec<Box<dyn VideoEncoder>> = (0..3).map(|id| Box::new(Numbered(id)) as _).collect();
             let mut got = Vec::new();
             encode_batch(
                 &mut encoders,
-                &frames,
+                &mut frames,
                 |v, px, k| v.encode(px, 10 + k as u64),
                 cap,
                 |_| {},
-                |ps| {
+                |_, ps| {
                     got.extend(ps.into_iter().map(|p| (p.data[0], p.data[1])));
                     Ok(())
                 },

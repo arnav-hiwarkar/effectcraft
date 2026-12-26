@@ -633,6 +633,8 @@ pub(crate) struct Cx<'a> {
     /// Opt-in only. Filled after a completed variable-duration MP4 with
     /// (actual IDR encodes, written video samples).
     pub(crate) hevc_vfr: Option<std::sync::OnceLock<(u64, u64)>>,
+    /// Opt-in raw MOV. Counts full video payloads omitted on successful finish.
+    pub(crate) raw_mov_vfr: Option<std::sync::OnceLock<u64>>,
     pub(crate) splice_replay: bool,
     sparse_tiles: bool,
     clip_crop: bool,
@@ -842,6 +844,7 @@ impl<'a> Cx<'a> {
             retained_gop_picture: Mutex::default(),
             card_movers: Default::default(),
             av1_displays: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_AV1_HOLDS").is_ok_and(|v| v == "1")).then(Default::default),
+            raw_mov_vfr: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_RAW_MOV_VFR").is_ok_and(|v| v == "1")).then(Default::default),
             hevc_vfr: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_HEVC_VFR").is_ok_and(|v| v == "1")).then(Default::default),
             splice_replay: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1"),
             exact_holds: crate::switch::Exact::Holds.on(),
@@ -993,6 +996,9 @@ impl<'a> Cx<'a> {
                 }
                 if let Some(png @ crate::sequence_encode::Png::Level(_)) = self.png.get() {
                     label.push_str(&format!(", {}", png.description()));
+                }
+                if let Some(saved) = self.raw_mov_vfr.as_ref().and_then(|v| v.get()) {
+                    label.push_str(&format!(", raw MOV VFR, {saved} duplicate samples omitted"));
                 }
                 if let Some((encodes, samples)) = self.hevc_vfr.as_ref().and_then(|v| v.get()) {
                     label.push_str(&format!(", VFR, {encodes} IDR encodes, {samples} video samples"));
