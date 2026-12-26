@@ -100,13 +100,24 @@ buffers, encoder working sets and render batches add to peak memory.
 Call `frontier::ranked::export_audited_async` with a `frontier::Audit`
 after the ranking. If delivery fits, the scheduler goes straight to the
 ordinary requested delivery. Otherwise it considers silent CPU H.264
-previews with room for a distinct picture at every time. Use the existing
+previews with a complete input reference for every display time. Use the existing
 ranker's complete shot partition, semantic exclusions and one concrete
 setting per movie. Price verification in the forecast overhead. Set every
 loss, including the loss of no movie, in units of summed squared 8-bit
 Y, Cb and Cr code differences across all samples in that shot. Each shot
 also needs a caller-calibrated maximum absolute code error for any sample.
 Zero requires an exact decode. No masking credit is inferred.
+
+If a separate allocation for every time would exceed the cap, the audit
+can plan fewer allocations for eligible generated solids and shapes. It
+classifies poses in windows of 64 pictures, carrying only the last pose
+into the next window. The reservation covers the full reference table,
+one additional 16-bit index per picture and all planned plane sets.
+During capture every repeated pose must use the same immutable allocation
+as its representative or match every byte of its Y, Cb and Cr planes.
+A single discrepancy invalidates the cache. The first encode always uses
+its actual inputs. A later audited pass must consume a cached input for
+every picture.
 
 After writer drain, reopen the private MP4 and check its single video track,
 sample clock, presentation edit, dimensions, colour, planned sync boundaries,
@@ -177,16 +188,23 @@ This order excludes a slower, larger point at equal predicted distortion.
 Preset names and nominal bitrate do not imply a rate or quality ordering.
 
 For repeated exports of one immutable job, the optional
-`ranked::calibration::calibrate_async` runs three private, independent
-exports and measures wall time, encode work, actual GOP payload bits,
-decoded sample error and peak error. Supply the most restrictive class in
-the entire composition. Declare one shot per GOP for delivery, including the
-short tail. A predictor can then call
+`ranked::calibration::calibrate_async` renders and packs the input once.
+After the Speed trial passes its audit, Balanced and Quality reuse its
+complete input set. All three private trials encode and decode independently
+and measure wall time, encode work, actual GOP payload bits, decoded sample
+error and peak error. `profile.shared_frames` counts reused encoder inputs.
+Supply the most restrictive class in the entire composition. Declare one
+shot per GOP for delivery, including the short tail. A predictor can call
 `profile.forecast(request, valid_for, margin, audit.max_error)`.
 Lifetime starts at the first trial. Keep the project, machine, storage and
 load stable. The profile checks project identity, settings, span and rate.
 Only total encoder work is timed. The split across GOPs serves the additive
 work budget. No per-GOP timing inference is used to switch presets.
+
+The later trials measure warm wall time. For a fresh delivery, forecasts
+include cache setup time for each preset and add the first trial's render
+busy time to the two warm trials. This estimate can overprice work that
+overlaps encoding. It is not a cold delivery measurement.
 
 Calibration is optional and expensive. Charge `profile.elapsed` even when
 all candidates miss. For calibration cost C, direct wall time D and tuned
@@ -216,7 +234,9 @@ audit too. Report abstentions separately from wins.
   whenever the source or semantic proof fails. No forecasts for unknown,
   logo, face or text classes.
 - At 4K, 256 MiB fits at most 21 distinct UHD 4:2:0 pictures before overhead.
-  Test the memory boundary and a short eligible span separately.
+  Compare 120 held pictures with 120 distinct poses. One packed plane set
+  takes 12,441,600 bytes, while 120 take 1,492,992,000 bytes. These figures
+  exclude the index, encoder, decoder and render batches.
 - Alpha, true 10-bit delivery, padded odd dimensions, audio and hardware
   routes are out of scope. Require explicit refusal and no output.
 

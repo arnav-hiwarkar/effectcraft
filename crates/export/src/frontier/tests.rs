@@ -467,3 +467,73 @@ fn unsupported_content_and_insufficient_uhd_memory_never_start_trials() -> std::
     }
     Ok(())
 }
+
+#[test]
+fn compact_calibration_matches_fresh_delivery_for_each_preset() -> std::io::Result<()> {
+    use effectcraft_project::{LayerSource, Solid, build};
+
+    use super::ranked::{calibration::calibrate_async, export_autotuned_async};
+
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::default();
+    let rate = FrameRate::FPS_25;
+    let mut comp = Comp::new(64, 64, rate, rate.tick_of(12));
+    let solid = Solid { color: [0.8, 0.25, 0.4], width: 32, height: 32, pixel_aspect: 1.0 };
+    let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+    let layer = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (32, 32), None);
+    comp.layers.push(layer);
+    let id = project.add_item("Movie", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let output = OutputModule { keyframe_interval: 1, ..Default::default() };
+    let path = dir.path().join("private.mp4").to_string_lossy().into_owned();
+    let source = Job {
+        project: &project,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp: id,
+        settings: &settings,
+        output: &output,
+        path: &path,
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { strict_footage: true, ..Default::default() },
+    };
+    let cancel = Cancellation::default();
+    // Twelve 6 KiB pictures cannot fit separately in this reservation.
+    let profile = block_on(calibrate_async(&source, Class::Background, 8192, WINDOW, &cancel)).unwrap();
+    let groups: Vec<_> = (1..=12).map(|end| GopCap { end, max_bits: u64::MAX }).collect();
+    assert_eq!(profile.shared_frames, 2 * groups.len() as u64);
+    assert!(dir.path().read_dir()?.next().is_none());
+    let shots: Vec<_> = groups
+        .iter()
+        .map(|g| Floor { frames: g.end - 1..g.end, class: Class::Background, missing_loss: u64::MAX, max_loss: u64::MAX })
+        .collect();
+    let audit = super::Audit { cache_bytes: 1 << 20, max_error: &[255; 12] };
+    for slot in 0..3 {
+        let mut expected = Vec::new();
+        let mut predict = |request: Request<'_, '_>| {
+            if request.index != slot {
+                return None;
+            }
+            let price = profile.forecast(request, WINDOW, Duration::from_millis(1), audit.max_error)?;
+            for curve in &price.curves {
+                let point = &curve.alternatives[0];
+                expected.push((point.estimated_distortion, point.estimated_gop_bits[0]));
+            }
+            Some(price)
+        };
+        let video = Budget { max_bits: u64::MAX, max_encode_us: u64::MAX };
+        let ranking = Ranking { shots: &shots, groups: &groups, video, predict: &mut predict };
+        let fresh = dir.path().join(format!("fresh-{slot}.mp4")).to_string_lossy().into_owned();
+        let job = Job { path: &fresh, options: JobOptions { strict_footage: true, ..Default::default() }, ..source };
+        let pass = Pass { job, estimate: Duration::from_millis(1) };
+        let tuned = block_on(export_autotuned_async(pass, ranking, audit, WINDOW, &cancel, &mut |_| true));
+        assert!(tuned.outcome.delivery_fulfilled(), "{:?}", tuned.outcome);
+        let actual = &tuned.outcome.published[0];
+        assert_eq!(actual.shared_frames, 0);
+        assert_eq!(expected.len(), groups.len());
+        assert!(actual.observations.iter().map(|o| (o.loss, o.video_bits)).eq(expected));
+    }
+    Ok(())
+}
