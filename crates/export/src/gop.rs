@@ -50,7 +50,7 @@ impl<E: Send, P: Send> Gops<E, P> {
         // Each lane holds a frame while it encodes, so the CPU frames-in-flight cap (#1615)
         // bounds the lanes too.
         let threads = rayon::current_num_threads().min(job.cpu_cap().unwrap_or(usize::MAX));
-        let n = if job.deferred() || job.draws_movies() { 1 } else { workers(job.output, w, h, keyint, total, threads) };
+        let n = if threads > 0 { 1 } else if job.deferred() || job.draws_movies() { 1 } else { workers(job.output, w, h, keyint, total, threads) };
         let encoders: Vec<E> = (0..n).map(|_| make()).collect::<Result<_>>()?;
         Ok(Self { ready: encoders.iter().map(|_| VecDeque::new()).collect(), encoders, keyint: keyint.max(1), total, buffered: 0, closed: n > 1 })
     }
