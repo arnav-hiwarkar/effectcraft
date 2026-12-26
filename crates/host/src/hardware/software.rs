@@ -616,28 +616,31 @@ mod tests {
 
     #[test]
     fn film_grain_requires_explicit_pinned_av1_and_rejects_a_plain_trial() {
-        let parse = |name| Software::parse(name, "/opt/SvtAv1EncApp").unwrap();
-        assert!(parse("svt-av1-grain8").is_err());
-        let pinned = format!("svt-av1-grain8@sha256:{}", "ab".repeat(32));
-        let grain = parse(&pinned).unwrap();
         let av1 = request(HardwareCodec::Av1);
-        for bad in [
-            HardwareRequest { bit_depth: 10, ..av1 },
-            HardwareRequest { height: 81, ..av1 },
-            HardwareRequest { quality: Some(80), ..av1 },
-            HardwareRequest { transfer: 16, ..av1 },
-            HardwareRequest { codec: HardwareCodec::Hevc, ..av1 },
-        ] {
-            assert!(grain.request(&bad).is_err());
-        }
         let mut cfg = craft_video::av1::EncoderConfig::new(av1.width, av1.height, 30, 1);
         (cfg.color_primaries, cfg.transfer_characteristics, cfg.matrix_coefficients) = (1, 1, 1);
         let mut enc = craft_video::av1::Encoder::new(cfg).unwrap();
         let frame = craft_video::av1::Frame { y: &[96; 128 * 80], u: &[128; 64 * 40], v: &[128; 64 * 40], y_stride: 128, uv_stride: 64 };
         let key = enc.encode(&frame).unwrap().data;
-        let plain = parse("svt-av1").unwrap();
-        assert!(Samples::new(plain.request(&av1).unwrap().provider).configuration(&key, &av1).is_ok());
-        assert!(Samples::new(grain.request(&av1).unwrap().provider).configuration(&key, &av1).is_err());
+        for (plain, grain, path) in [("svt-av1", "svt-av1-grain8", "/opt/SvtAv1EncApp"), ("aom-av1", "aom-av1-luma-grain", "/opt/aomenc")] {
+            assert!(Software::parse(grain, path).unwrap().is_err());
+            let pin = "ab".repeat(32);
+            let parse = |api: &str| Software::parse(&format!("{api}@sha256:{pin}"), path).unwrap().unwrap();
+            let grain = parse(grain);
+            for bad in [
+                HardwareRequest { bit_depth: 10, ..av1 },
+                HardwareRequest { height: 81, ..av1 },
+                HardwareRequest { quality: Some(80), ..av1 },
+                HardwareRequest { transfer: 16, ..av1 },
+                HardwareRequest { codec: HardwareCodec::Hevc, ..av1 },
+            ] {
+                assert!(grain.request(&bad).is_err());
+            }
+            for encoder in [Software::parse(plain, path).unwrap().unwrap(), parse(plain)] {
+                assert!(Samples::new(encoder.request(&av1).unwrap().provider).configuration(&key, &av1).is_ok());
+            }
+            assert!(Samples::new(grain.request(&av1).unwrap().provider).configuration(&key, &av1).is_err());
+        }
     }
 
     #[test]

@@ -102,3 +102,28 @@ fn queued_input_does_not_authorize_a_packet() -> io::Result<()> {
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     Ok(())
 }
+
+#[test]
+fn only_clean_master_synthesis_supplies_a_reopenable_private_table() -> io::Result<()> {
+    let receipt = |provider| DrainReceipt::new(Request { provider, ..request(2) }, [0; 32], None);
+    for provider in [Provider::AomAv1Realtime8, Provider::AomAv1Realtime10, Provider::AomAv1Good6, Provider::SvtAv1P10Grain8] {
+        let mut plain = receipt(provider);
+        let args = plain.argv.clone();
+        assert!(grain::attach(&mut plain)?.is_none());
+        assert_eq!(plain.argv, args);
+    }
+    let open = || -> io::Result<_> {
+        let mut job = receipt(Provider::AomAv1LumaGrain);
+        let file = grain::attach(&mut job)?.expect("grain table");
+        let path = job.argv.iter().find_map(|arg| arg.strip_prefix("--film-grain-table=")).expect("table argument").to_owned();
+        Ok((file, path))
+    };
+    let (trial, first) = open()?;
+    let (_movie, second) = open()?;
+    assert_ne!(first, second);
+    let bytes = std::fs::read(&first)?;
+    assert!(bytes.starts_with(b"filmgrn1\n"));
+    drop(trial);
+    assert_eq!(std::fs::read(&second)?, bytes);
+    Ok(())
+}
