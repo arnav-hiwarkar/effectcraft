@@ -133,6 +133,56 @@ impl<'a> WarpSource<'a> {
         (img, clear)
     }
 
+    /// A small affine placement on transparent black and its canvas origin. One
+    /// matrix uses Normal blending. Several use the shutter's weighted sum before
+    /// opacity and blend. Return None to keep the whole-image path.
+    pub fn isolated(&mut self, size: (u32, u32), matrices: &[Mat3], opts: &WarpOpts) -> Option<(Image, u32, u32)> {
+        if self.src.is_empty() || matrices.is_empty() || opts.mode != BlendMode::Normal || opts.opacity <= 0.0 {
+            return None;
+        }
+        let mut bounds = [0; 4];
+        let mut samples = Vec::with_capacity(matrices.len());
+        for m in matrices {
+            if !m.is_affine() || !m.0.iter().flatten().all(|v| v.is_finite()) {
+                return None;
+            }
+            let inv = m.inverse().filter(Mat3::is_affine)?;
+            if let Some(at) = Landing::new(size, self.src, m, opts.clip)
+                && !at.cols.is_empty()
+                && !at.y.is_empty()
+            {
+                bounds = union(bounds, [at.cols.start, at.y.start, at.cols.end, at.y.end]);
+                samples.push((m, inv, at));
+            }
+        }
+        let [left, top, right, bottom] = bounds;
+        let (w, h) = (right - left, bottom - top);
+        if w == 0 || h == 0 {
+            return Some((Image::new(0, 0), 0, 0));
+        }
+        let area = u64::from(size.0) * u64::from(size.1);
+        if w as u64 * h as u64 > area - area / 4 {
+            return None;
+        }
+        let mut dst = Image::new(w as u32, h as u32);
+        let k = 1.0 / matrices.len() as f32;
+        for (m, mut inv, Landing { x, y, cols }) in samples {
+            let (img, tiles) = self.level(m, &mut inv);
+            if !inv.is_affine() {
+                return None;
+            }
+            let opacity = if matrices.len() == 1 { opts.opacity } else { 1.0 };
+            let rows = AffineRows { sampling: opts.sampling, opacity, quantize: None, bounds: [x.start, x.end, y.start, y.end], cols };
+            if matrices.len() == 1 {
+                affine_rows_at(&mut dst, (left, top), img, tiles, &inv, rows, &Over);
+            } else {
+                let add = Each(|d: Px, s: Px, _: u32, _: u32| [d[0] + s[0] * k, d[1] + s[1] * k, d[2] + s[2] * k, d[3] + s[3] * k]);
+                affine_rows_at(&mut dst, (left, top), img, tiles, &inv, rows, &add);
+            }
+        }
+        Some((dst, left as u32, top as u32))
+    }
+
     /// Like [`accumulate_warp`], reusing levels across samples of this source.
     pub fn accumulate(&mut self, dst: &mut Image, m: &Mat3, sampling: Sampling, weight: f32) {
         let opts = WarpOpts { sampling, ..Default::default() };
@@ -442,12 +492,12 @@ impl AffineRow<'_> {
 
     /// Blend the visible source samples into destination row `y`; the columns changed.
     #[inline(always)]
-    fn draw<D: Dot>(&self, y: usize, row: &mut [D], mix: &impl Mix) -> RowSpan {
+    fn draw<D: Dot>(&self, y: usize, row: &mut [D], left: usize, mix: &impl Mix) -> RowSpan {
         let mut changed = RowSpan::NONE;
         let mut run = |x: usize, samples: &[Px]| {
             let Some(first) = samples.iter().position(|s| !is_clear(s)) else { return };
             let last = samples.iter().rposition(|s| !is_clear(s)).unwrap_or(first);
-            mix.run(&mut row[x + first..=x + last], &samples[first..=last], (x + first, y), self.opacity, self.levels);
+            mix.run(&mut row[x - left + first..=x - left + last], &samples[first..=last], (x + first, y), self.opacity, self.levels);
             changed.add(x + first);
             changed.add(x + last);
         };
@@ -551,6 +601,20 @@ impl Line<'_> {
 
 /// Blend visible source samples and return the rectangle of changed pixels.
 fn affine_rows(dst: &mut Image, img: &Image, tiles: &mut Option<ClearTiles>, inv: &Mat3, rows: AffineRows, mix: &impl Mix) -> [usize; 4] {
+    affine_rows_at(dst, (0, 0), img, tiles, inv, rows, mix)
+}
+
+// Subtract the crop origin only when indexing storage. Moving the matrix instead
+// changes inverse rounding at half-pixel boundaries, even for nearest sampling.
+fn affine_rows_at(
+    dst: &mut Image,
+    (left, top): (usize, usize),
+    img: &Image,
+    tiles: &mut Option<ClearTiles>,
+    inv: &Mat3,
+    rows: AffineRows,
+    mix: &impl Mix,
+) -> [usize; 4] {
     let AffineRows { sampling, opacity, quantize, bounds: [x0, x1, y0, y1], cols } = rows;
     let levels = quantize.map(|l| (l, 1.0 / l));
     let w = dst.width as usize;
@@ -562,10 +626,11 @@ fn affine_rows(dst: &mut Image, img: &Image, tiles: &mut Option<ClearTiles>, inv
     dst.data
         .par_chunks_mut(w)
         .enumerate()
-        .skip(y0)
+        .skip(y0 - top)
         .take(y1 - y0)
-        .map(|(y, row)| {
-            let changed = warp.draw(y, row, mix);
+        .map(|(i, row)| {
+            let y = i + top;
+            let changed = warp.draw(y, row, left, mix);
             if changed.a < changed.b { [changed.a, y, changed.b, y + 1] } else { empty }
         })
         .reduce(|| empty, union)
@@ -688,7 +753,7 @@ impl<S: AsRef<Image>> Warp<S> {
             match (&self.bytes, D::bytes(row)) {
                 (Some(bytes), Some(row)) => bytes_row(&warp, bytes, top + i, row),
                 _ => {
-                    warp.draw(top + i, row, mix);
+                    warp.draw(top + i, row, 0, mix);
                 }
             }
         }
@@ -1272,6 +1337,40 @@ mod tests {
                         assert_eq!(p.map(f32::to_bits), q.map(f32::to_bits), "{mode:?} {levels} px {i}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn cropped_warps_keep_canvas_sampling_and_dissolve_coordinates() {
+        let src = test_image(39, 27, 13);
+        let mats = [
+            Mat3::translate(vec2(70.5, 40.5)) * Mat3::scale(vec2(1.5, 1.5)),
+            Mat3::translate(vec2(60.0, 55.0)),
+            Mat3::translate(vec2(40.75, 50.5)) * Mat3::rotate_deg(13.0) * Mat3::scale(vec2(0.25, 0.25)),
+            Mat3::translate(vec2(-100.0, 0.0)),
+        ];
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            for matrices in [&mats[..1], &mats[..]] {
+                let clip = (matrices.len() == 1).then(|| Rect::new(81.0, 44.0, 120.0, 98.0));
+                let opts = WarpOpts { sampling, clip, ..Default::default() };
+                let mut full = Image::new(200, 120);
+                if let [m] = matrices {
+                    composite_warp(&mut full, &src, m, &opts);
+                } else {
+                    for m in matrices {
+                        accumulate_warp(&mut full, &src, m, sampling, 1.0 / matrices.len() as f32);
+                    }
+                }
+                let (crop, x, y) = WarpSource::new(&src).isolated((full.width, full.height), matrices, &opts).unwrap();
+                assert!(x > 0 && y > 0 && crop.data.len() < full.data.len());
+                let expanded = crop.crop(-i64::from(x), -i64::from(y), full.width, full.height);
+                assert!(full.data.iter().zip(&expanded.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+                let mut a = test_image(full.width, full.height, 7);
+                let mut b = a.clone();
+                a.blend_from(&full, BlendMode::Dissolve, 0.73, 19);
+                b.blend_from_at(&crop, x, y, BlendMode::Dissolve, 0.73, 19);
+                assert_eq!(a, b);
             }
         }
     }

@@ -2,7 +2,7 @@ use rayon::iter::IntoParallelIterator;
 use std::cell::RefCell;
 
 use effectcraft_raster::Stored;
-use effectcraft_raster::warp::{Known, Planned, Warp};
+use effectcraft_raster::warp::{Known, Planned, Warp, WarpSource};
 
 use super::canvas::{Canvas, Source};
 use super::frames::adaptive_samples;
@@ -664,9 +664,18 @@ impl<'a> Renderer<'a> {
             return composite_warp_changed(target, &buf.img, m, &opts, quantize);
         }
         // Sub-samples sum straight into one buffer (each warp is row-parallel).
+        let mut source = WarpSource::new(&buf.img);
+        // Like the whole shutter below, average all samples before applying opacity,
+        // blend mode and the caller's eventual quantisation.
+        let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
+        if !mode.is_stencil()
+            && let Some((acc, x, y)) = source.isolated((target.width, target.height), &pl.matrices, &sum)
+        {
+            target.blend_from_at(&acc, x, y, mode, opacity, pl.seed);
+            return None;
+        }
         let mut acc = Image::new(target.width, target.height);
         let k = 1.0 / pl.matrices.len() as f32;
-        let mut source = effectcraft_raster::warp::WarpSource::new(&buf.img);
         for m in &pl.matrices {
             source.accumulate(&mut acc, m, opts.sampling, k);
         }
