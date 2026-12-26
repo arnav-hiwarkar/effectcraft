@@ -863,8 +863,11 @@ impl<'a> Cx<'a> {
             let pixels = |k: u64, on| match part_of(k) {
                 Some(rect) => {
                     let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
-                    let img = r.comp_region(self.job.comp, time(k)?, rect);
-                    Some(self.pixels(&img, comp, channels, rect.x1 - rect.x0, rect.y1 - rect.y0))
+                    let t = time(k)?;
+                    Some(match self.pack(comp, channels) {
+                        Some(to) => r.comp_region_packed(self.job.comp, t, rect, to),
+                        None => self.pixels(&r.comp_region(self.job.comp, t, rect), comp, channels, rect.x1 - rect.x0, rect.y1 - rect.y0),
+                    })
                 }
                 None => Some(match (time(k), self.pack(comp, channels)) {
                     (Some(t), Some(to)) => {

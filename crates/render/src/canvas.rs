@@ -115,6 +115,19 @@ impl Canvas {
         }
     }
 
+    /// The bytes of [`Canvas::finish_part`].
+    pub fn pack_part(mut self, r: PxRect, to: Pack) -> Vec<u8> {
+        self.draw_waiting(None);
+        let Some(px) = self.px.take() else { return self.finish_part(r).packed(to) };
+        let (from, width) = (self.width.max(1) as usize, (r.x1 - r.x0) as usize);
+        let mut part = vec![[0; 4]; width * (r.y1 - r.y0) as usize];
+        part.par_chunks_mut(width.max(1)).zip(px.par_chunks_exact(from).skip(r.y0 as usize)).for_each(|(part, row)| {
+            part.copy_from_slice(&row[r.x0 as usize..][..width]);
+            to.convert(part);
+        });
+        part.into_flattened()
+    }
+
     /// Keep the image in bytes if they hold all of it, for the layers that wait: those are then drawn
     /// faster.
     fn use_bytes(&mut self) {

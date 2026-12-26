@@ -245,6 +245,11 @@ impl<'a> Renderer<'a> {
     pub fn comp_region(&self, comp: effectcraft_project::ItemId, t: Tick, rect: PxRect) -> Image {
         Renderer { clip: Some(rect), ..*self }.comp_frame_cpu(comp, t)
     }
+
+    /// The bytes of [`Self::comp_region`]'s image.
+    pub fn comp_region_packed(&self, comp: effectcraft_project::ItemId, t: Tick, rect: PxRect, to: effectcraft_raster::Pack) -> Vec<u8> {
+        Renderer { clip: Some(rect), ..*self }.comp_frame_cpu_packed(comp, t, to)
+    }
 }
 
 /// Can the layer or a layer it hangs on move at all?

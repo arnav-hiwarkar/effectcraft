@@ -133,7 +133,7 @@ impl Pack {
 
 impl Pack {
     /// Turn an 8 bpc canvas (premultiplied) into the bytes of its image.
-    pub(crate) fn convert(self, px: &mut [[u8; 4]]) {
+    pub fn convert(self, px: &mut [[u8; 4]]) {
         // (an opaque pixel shows no background: the same either way, but 0 x infinity is not 0)
         let finite = match self {
             Pack::Straight => true,

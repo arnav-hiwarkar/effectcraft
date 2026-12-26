@@ -2,6 +2,7 @@
 
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_project::{AutoOrient, Comp, ItemId, Layer, LayerSource, Project, build};
+use effectcraft_raster::Pack;
 use effectcraft_time::{FrameRate, Tick};
 
 use super::{add_effect_200, setup, solid};
@@ -222,6 +223,9 @@ fn frames_patched_from_the_frame_before_match_frames_drawn_whole() {
                     Damage::Rect(c) => {
                         parts += 1;
                         let part = r.comp_region(cid, at(k), c);
+                        for to in [Pack::Straight, Pack::Over([0.2, 0.5, 0.7])] {
+                            assert!(r.comp_region_packed(cid, at(k), c, to) == part.packed(to), "{what} {depth:?} linear {linear}: bytes of frame {k}");
+                        }
                         for (y, row) in part.data.chunks(part.width as usize).enumerate() {
                             let i = (c.y0 as usize + y) * last.width as usize + c.x0 as usize;
                             last.data[i..i + row.len()].copy_from_slice(row);

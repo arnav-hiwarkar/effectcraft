@@ -921,7 +921,7 @@ impl<'a> Renderer<'a> {
             return Image::new(w, h);
         }
         let canvas = self.drawn(comp_id, comp, t, (w, h));
-        let clip = self.clip.filter(|c| self.depth == 0 && c.x0 <= c.x1 && c.y0 <= c.y1 && c.x1 <= w && c.y1 <= h);
+        let clip = self.clip.filter(|c| self.depth == 0 && c.within(w, h));
         let mut canvas = if let Some(c) = clip { canvas.finish_part(c) } else { canvas.finish() };
         self.pipe.quantize_region(&mut canvas, Region::Empty, self.clip);
         if let Some(c) = self.clip.filter(|_| self.depth == 0 && clip.is_none()) {
@@ -960,14 +960,16 @@ impl<'a> Renderer<'a> {
     /// its layers are drawn, the image itself (33 MB at 1080p) need not be made.
     pub fn comp_frame_cpu_packed(&self, comp_id: ItemId, t: Tick, to: effectcraft_raster::Pack) -> Vec<u8> {
         let out = self.output_pipe();
-        let as_drawn = self.depth == 0
-            && self.opts.roi.is_none()
-            && self.clip.is_none()
-            && self.pipe.from_blend().is_none()
-            && out.output().is_none()
-            && out.output_hdr().is_none();
+        let as_drawn = self.depth == 0 && self.opts.roi.is_none() && self.pipe.from_blend().is_none() && out.output().is_none() && out.output_hdr().is_none();
         match self.project.comp(comp_id) {
-            Some(comp) if as_drawn => self.drawn(comp_id, comp, t, frame_size(comp.width, comp.height, self.opts.scale)).pack(to),
+            Some(comp) if as_drawn => {
+                let (w, h) = frame_size(comp.width, comp.height, self.opts.scale);
+                match self.clip {
+                    None => self.drawn(comp_id, comp, t, (w, h)).pack(to),
+                    Some(c) if c.within(w, h) => self.drawn(comp_id, comp, t, (w, h)).pack_part(c, to),
+                    Some(_) => self.comp_frame_cpu(comp_id, t).packed(to),
+                }
+            }
             _ => self.comp_frame_cpu(comp_id, t).packed(to),
         }
     }
