@@ -132,8 +132,10 @@ impl Pack {
                 [byte(p[0] + bg[0] * k), byte(p[1] + bg[1] * k), byte(p[2] + bg[2] * k), 255]
             }),
             Pack::Premultiplied => pack(px, out, |p| {
-                let a = p[3].clamp(0.0, 1.0);
-                [byte(p[0].max(0.0).min(a)), byte(p[1].max(0.0).min(a)), byte(p[2].max(0.0).min(a)), byte(a)]
+                // Rounding is monotone. Clamp to the final alpha code so
+                // non-finite coverage follows byte()'s NaN -> 0 rule too.
+                let a = byte(p[3]);
+                [byte(p[0]).min(a), byte(p[1]).min(a), byte(p[2]).min(a), a]
             }),
             Pack::Alpha => pack(px, out, |p| {
                 let a = byte(p[3]);
@@ -505,6 +507,12 @@ impl Image {
         self.map_rgba8(|o, p, x, y| {
             let a = p[3].clamp(0.0, 1.0);
             o[3] = (a * 255.0 + 0.5) as u8;
+            // Transparent pixels need no noise. This also keeps NaN out
+            // of the colour clamp's upper bound.
+            if o[3] == 0 {
+                *o = [0; 4];
+                return;
+            }
             for c in 0..3 {
                 // Dither may round up past the rounded alpha; premultiplied colour never exceeds it.
                 o[c] = dither_u8(p[c].clamp(0.0, a), x, y).min(o[3]);
@@ -715,6 +723,23 @@ mod tests {
                 let mut want = p;
                 quantize_px(&mut want, 255.0, 1.0 / 255.0);
                 assert_eq!(expand_u8(quantize_px_u8(p)).map(f32::to_bits), want.map(f32::to_bits), "{p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn premultiplied_output_bounds_hostile_colours_by_rounded_coverage() {
+        let mut img = Image::new(7, 4);
+        for (i, pixel) in img.data.iter_mut().enumerate() {
+            let a = [f32::NAN, f32::NEG_INFINITY, 0.1 / 255.0, 0.5, 0.99, 1.1, f32::INFINITY][i % 7];
+            *pixel = [f32::INFINITY, 0.2, f32::NAN, a];
+        }
+        for bytes in [img.packed(Pack::Premultiplied), img.to_rgba8_premultiplied_dithered()] {
+            for (p, &[r, g, b, a]) in img.data.iter().zip(bytes.as_chunks::<4>().0) {
+                assert_eq!(a, (p[3] * 255.0).round() as u8);
+                assert_eq!(b, 0);
+                assert!(r <= a && g <= a);
+                assert_eq!(g, 51.min(a));
             }
         }
     }
