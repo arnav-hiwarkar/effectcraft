@@ -115,3 +115,43 @@ fn device_adjustment_matches_cpu_shutter_and_matte_and_keeps_the_shared_backdrop
         }
     }
 }
+
+#[test]
+fn only_a_private_working_canvas_can_take_a_patch_in_place() {
+    let Some(g) = gpu() else { return };
+    let mut enc = Enc::new(&g.ctx);
+    let foreign = Enc::new(&g.ctx);
+    let patch = g.ctx.upload_image(&Image::filled(5, 3, [1.0; 4])).unwrap();
+    let blank = Image::new(19, 11);
+    let mut expected = blank.clone();
+    for y in 8..11 {
+        for x in 14..19 {
+            expected.set(x, y, [1.0; 4]);
+        }
+    }
+    for state in ["private", "shared", "escaped", "upload", "foreign use", "clear"] {
+        let mut canvas = match state {
+            "upload" => g.ctx.upload_image(&blank).unwrap(),
+            "clear" => enc.zeros(19, 11),
+            _ => enc.image(19, 11),
+        };
+        let sibling = (state == "shared").then(|| canvas.clone());
+        if state == "escaped" {
+            canvas.escape();
+        }
+        if state == "foreign use" {
+            foreign.uses(&canvas);
+        }
+        let prior = enc.crop(&canvas, 0, 0, 19, 11);
+        let texture = canvas.texture.clone();
+        canvas.levels = Some(255.0);
+        enc.patch_canvas(&mut canvas, &patch, 14, 8);
+        assert_eq!(texture == canvas.texture, state == "private", "{state}");
+        assert_eq!(canvas.levels, None);
+        assert!(enc.download(&prior).unwrap().data == blank.data);
+        assert!(enc.download(&canvas).unwrap().data == expected.data);
+        if let Some(held) = sibling {
+            assert!(enc.download(&held).unwrap().data == blank.data);
+        }
+    }
+}

@@ -2511,7 +2511,29 @@ impl<'g> Enc<'g> {
         self.dispatch_ext(entry, p, KernelImages { src, aux: None, out }, Some(data), groups, Some([tables.unwrap_or(dummy), dummy, dummy, dummy]));
     }
 
-    /// Copy `src` into a larger zeroed image at (`x`, `y`) (Buf::pad).
+    /// Commit a finished patch inside the compositor walk. Earlier reads of
+    /// a private working texture are ordered before this copy on the same
+    /// encoder. Never write through a cache entry, detached image or upload.
+    pub(crate) fn patch_canvas(&mut self, canvas: &mut GpuImage, patch: &GpuImage, x: u32, y: u32) {
+        let private = self.owner != UPLOAD_OWNER
+            && canvas.texture != patch.texture
+            && canvas._lease.as_mut().and_then(Arc::get_mut).is_some_and(|lease| {
+                lease.owner == self.owner
+                    && std::ptr::eq(lease.pool.as_ptr(), Arc::as_ptr(&self.g.pool))
+                    && lease.texture == canvas.texture
+                    && !*lease.escaped.get_mut()
+            });
+        let levels = canvas.levels.filter(|&level| patch.levels == Some(level));
+        if !private {
+            let out = self.scratch(canvas.width, canvas.height);
+            self.copy_into(canvas, &out, 0, 0);
+            *canvas = out;
+        }
+        self.copy_into(patch, canvas, x, y);
+        canvas.levels = levels;
+    }
+
+    /// Copy `src` into a larger image at (`x`, `y`).
     pub fn copy_into(&mut self, src: &GpuImage, dst: &GpuImage, x: u32, y: u32) {
         let enc = self.record(&[src, dst]);
         enc.copy_texture_to_texture(

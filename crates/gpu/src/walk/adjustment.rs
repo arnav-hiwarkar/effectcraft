@@ -69,15 +69,11 @@ pub(super) fn draw(
     let mut patch = mix(e, r, layer, &body, adjusted, &matte, opacity);
     // The canvas may be shared with a cache or an earlier shutter sample.
     // Only tag the result rounded when both the old and new pixels are.
-    let mut out = e.scratch(canvas.width, canvas.height);
     if let Some(levels) = r.pipe().levels.filter(|&levels| canvas.levels == Some(levels)) {
         patch = ops::quantize(e, &patch, levels);
-        out.levels = Some(levels);
     }
-    e.copy_into(canvas, &out, 0, 0);
-    e.copy_into(&patch, &out, covered.x0, covered.y0);
+    e.patch_canvas(canvas, &patch, covered.x0, covered.y0);
     log::trace!(target: "effectcraft_gpu", "adjustment CPU coverage {covered:?}, GPU input {input:?} on {}x{}", canvas.width, canvas.height);
-    *canvas = out;
     Some(())
 }
 
