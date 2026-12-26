@@ -31,7 +31,8 @@ fn master_pair(a: f32, b: f32) -> u32 {
 }
 
 @compute @workgroup_size(8, 8)
-fn master(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn master(@builtin(global_invocation_id) local_id: vec3<u32>) {
+    let gid = movie_invocation(local_id);
     let w = Y.size.x;
     let h = Y.size.y;
     let pitch = Y.size.z / 2u;
