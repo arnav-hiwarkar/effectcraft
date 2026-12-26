@@ -83,6 +83,7 @@ pub(super) enum Headers {
     /// The sequence header unit of the configuration.
     Av1 {
         sequence: Vec<u8>,
+        geometry: obu::geometry::Geometry,
     },
 }
 
@@ -176,8 +177,9 @@ impl Headers {
             return Err("fixed luma QP requires HEVC".into());
         }
         output.bytes = output.bytes.checked_add(rest.len() as u64).ok_or("video sample size overflow")?;
-        if let Self::Av1 { sequence } = self {
-            return obu::validate(sequence, rest).map(|()| None);
+        if let Self::Av1 { sequence, geometry } = self {
+            obu::validate(sequence, rest)?;
+            return geometry.sample(rest).map(|()| None);
         }
         // Never allocate a second packet-sized buffer for a slice. Larger headers fail closed.
         let prefix = |bytes: &[u8]| unescape_rbsp(&bytes[..bytes.len().min(256 * 1024)]);

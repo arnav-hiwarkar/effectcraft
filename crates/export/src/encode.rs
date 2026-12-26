@@ -9,6 +9,7 @@ mod period_packets;
 pub(crate) mod priors;
 mod rows;
 mod surface;
+mod vfr;
 
 use std::borrow::Cow;
 use std::io::Write;
@@ -1207,9 +1208,8 @@ struct MovieAudio {
 }
 
 impl MovieTracks {
-    fn add(self, job: &Cx, comp: &Comp, encoder: &dyn VideoEncoder, mux: &mut Writer) -> Result<(usize, MovieAudio)> {
+    fn add(self, job: &Cx, comp: &Comp, mut entry: SampleEntry, media_start: Option<i64>, mux: &mut Writer) -> Result<(usize, MovieAudio)> {
         let Self { brand, w, h, total, rate, movie_ts, audio } = self;
-        let mut entry = encoder.sample_entry();
         if brand == Brand::Mov && job.settings.field_render != FieldRender::Off {
             let (fw, fh) = job.settings.output_size(comp);
             let (top, left, bottom, right) = job.output.crop.edges(fw, fh, job.settings.effective_scale(comp));
@@ -1224,7 +1224,7 @@ impl MovieTracks {
             }
         }
         let mut vcfg = TrackConfig::new(entry, rate.num as u32);
-        if let Some(start) = encoder.media_start() {
+        if let Some(start) = media_start {
             // An explicit edit: the convenience `media_start` edit would subtract the B-frame delay
             // from the media duration and drop the last frame.
             let frames_ts = u128::from(total) * rate.den as u128;
@@ -1701,6 +1701,13 @@ async fn movie_attempt<'a>(
     companions: &mut Option<&mut dyn Av1Muxes>,
     setup: MovieSetup<'a>,
 ) -> Result<Option<Report>> {
+    if companions.is_none()
+        && job.hevc_vfr.is_some()
+        && let Some(holds) = job.timed(Stage::Render, || vfr::plan(job, &setup))
+    {
+        return holds.write(job, comp, st, setup).await.map(Some);
+    }
+    check_movie_stop(job)?;
     let fmt = job.output.format;
     let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, mut reuse, even, beside, limits, window } = setup;
     let MovieTracks { rate, brand, movie_ts, total, w, h, .. } = tracks;
@@ -1816,7 +1823,8 @@ async fn movie_attempt<'a>(
     let mux = Mp4Writer::new(&mut file, opts).map_err(mux_err);
     job.add_time(Stage::Write, t);
     let mut mux: Writer = mux?;
-    let (vt, mut audio) = tracks.add(job, comp, gops.first().as_ref(), &mut mux)?;
+    let first = gops.first();
+    let (vt, mut audio) = tracks.add(job, comp, first.sample_entry(), first.media_start(), &mut mux)?;
 
     if let Some(outputs) = companions.as_deref_mut()
         && let Some(private) = gops.first().webm_private()
