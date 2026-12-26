@@ -105,7 +105,7 @@
      /// Decides one 64x64 superblock (reconstruction is written to `rec`).
      pub fn superblock(&mut self, r: usize, c: usize) -> Node {
          // clear_block_decoded_flags( r, c, sbSize4 )
-@@ -399,6 +474,87 @@
+@@ -399,6 +474,112 @@
          }
      }
 
@@ -113,12 +113,15 @@
 +    /// a forced split has at least one visible descendant. All distortions,
 +    /// coefficient costs and motion-vector prices are nonnegative.
 +    fn quadrant_floor(&self) -> f64 {
-+        let mode = if self.intra_only { MODE_BITS_INTRA + 2.0 } else { 1.5 };
++        let mode = if self.intra_only { MODE_BITS_INTRA + 2.0 } else { Self::inter_mode_bits([0, 0], 1.0) };
 +        self.lambda * (mode + 1.0 + 1.0)
 +    }
 +
-+    /// The first candidate in motion_search is zero; its rate is minimal
-+    /// precisely when the predictor is also zero.
++    fn inter_mode_bits(mv: [i32; 2], mv_bits: f64) -> f64 {
++        if mv == [0, 0] { 1.5 } else { 2.0 + mv_bits }
++    }
++
++    /// The integer predictor is always a candidate, including zero on the left edge.
 +    fn motion_predictor(&self, r: usize, c: usize) -> [i32; 2] {
 +        if c == 0 { [0, 0] } else { self.mvs[(r - self.mv_top) * self.g.mi_cols + c - 1] }
 +    }
@@ -144,8 +147,20 @@
 +        if (c + n4) * 4 > self.g.width || (r + n4) * 4 > self.g.height {
 +            return false;
 +        }
-+        if !self.intra_only && self.motion_predictor(r, c) != [0, 0] {
-+            return false;
++        let (mut rx, mut ry) = (c * 4, r * 4);
++        if !self.intra_only {
++            // An even-pixel translation is phase zero on Y and both 4:2:0
++            // chroma planes. Reject any extrapolated reference sample.
++            let [dy, dx] = self.motion_predictor(r, c);
++            if (dy | dx) & 15 != 0 {
++                return false;
++            }
++            let Some(x) = rx.checked_add_signed((dx / 8) as isize) else { return false };
++            let Some(y) = ry.checked_add_signed((dy / 8) as isize) else { return false };
++            if x + n4 * 4 > self.g.width || y + n4 * 4 > self.g.height {
++                return false;
++            }
++            (rx, ry) = (x, y);
 +        }
 +        (0..3).all(|p| {
 +            let scale = if p == 0 { 4 } else { 2 };
@@ -155,9 +170,11 @@
 +                // and UV, then a zero DCT residual wins luma distortion + rate.
 +                self.exact_dc(p, x, y, n)
 +            } else {
-+                // Zero MV wins at minimum SAD + rate. Both chroma planes must
-+                // also match for the residual and distortion to be zero.
-+                self.refr.is_some_and(|rf| (y..y + n).all(|i| self.src[p].row(i)[x..x + n] == rf.planes[p].row(i)[x..x + n]))
++                // The predictor wins with zero SAD and the unique minimum
++                // vector rate. Chroma must independently have zero residual.
++                let shift = (p > 0) as usize;
++                let (sx, sy) = (rx >> shift, ry >> shift);
++                self.refr.is_some_and(|rf| (0..n).all(|i| self.src[p].row(y + i)[x..x + n] == rf.planes[p].row(sy + i)[sx..sx + n]))
 +            }
 +        })
 +    }
@@ -176,28 +193,37 @@
 +            }
 +            self.mark_decoded(p, r, c, n4);
 +        }
-+        self.set_mvs(r, c, n4, [0, 0]);
++        let mv = if self.intra_only { [0, 0] } else { self.motion_predictor(r, c) };
++        self.set_mvs(r, c, n4, mv);
 +        let leaf = Leaf {
 +            bsize,
 +            is_inter: !self.intra_only,
 +            y_mode: if self.intra_only { DC_PRED } else { NEWMV },
 +            uv_mode: DC_PRED,
 +            tx_type_y: DCT_DCT,
-+            mv: [0, 0],
++            mv,
 +            skip: true,
 +            coefs: Default::default(),
 +        };
-+        (Node::Leaf(Box::new(leaf)), self.quadrant_floor())
++        // A nonzero predictor still pays for NEWMV. Both component deltas
++        // are zero, so the vector itself costs 0.5 + 0.5 estimated bits.
++        let price = if self.intra_only {
++            self.quadrant_floor()
++        } else {
++            self.lambda * (Self::inter_mode_bits(mv, 1.0) + 1.0) + self.lambda
++        };
++        (Node::Leaf(Box::new(leaf)), price)
 +    }
 +
      /// The best coding of the block and its cost. Where that is `limit` or more, it may be another
      /// one that also costs as much: the caller has something better.
      fn partition(&mut self, r: usize, c: usize, bsize: usize, parent_mv: Option<[i32; 2]>, limit: f64) -> (Node, f64) {
-@@ -416,21 +572,29 @@
+@@ -416,21 +597,30 @@
          if !can_none {
              return self.split(r, c, sub, half, parent_mv, limit);
          }
-+        // A legal leaf at the floor cannot lose to four visible children.
++        // Even a translated exact leaf costs only five bits versus at
++        // least sixteen for an inter split. Intra DC reaches its floor.
 +        if self.exact_prediction(r, c, n4) {
 +            return self.commit_exact(r, c, bsize);
 +        }
@@ -226,7 +252,7 @@
          let (node, cost_split) = self.split(r, c, sub, half, pm, most - self.lambda * 2.0 + most * 1e-12);
          let cost_split = cost_split + self.lambda * 2.0;
          if cost_split < cost_none {
-@@ -445,12 +609,20 @@
+@@ -445,12 +635,20 @@
      /// The block as four, given up at an infinite cost once those tried cost `limit`.
      fn split(&mut self, r: usize, c: usize, sub: usize, half: usize, pm: Option<[i32; 2]>, limit: f64) -> (Node, f64) {
          let mut cost = 0.0;
@@ -249,7 +275,7 @@
              *node = coded;
              cost += more;
          }
-@@ -473,18 +645,41 @@
+@@ -473,18 +671,41 @@
          }
          let after_inter = self.snapshot(r, c, n4);
          self.restore_flags(&before, r, c, n4);
@@ -298,7 +324,7 @@
          let n4 = NUM_4X4_BLOCKS_WIDE[bsize] as usize;
          let log2 = (n4 * 4).trailing_zeros();
          let (sbr, sbc) = ((r & 15) as isize, (c & 15) as isize);
-@@ -524,6 +719,11 @@
+@@ -524,6 +745,11 @@
          let mut best: Option<(f64, usize, usize, TxEval, bool)> = None;
          let mut sc = self.scratch.take().unwrap_or_default();
          for &(_, mode) in &ranked {
@@ -310,7 +336,7 @@
              predict_intra(&ed, &e, mode, &mut pred);
              let mut types = [DCT_DCT; 2];
              let mut n_types = 1;
-@@ -542,7 +742,6 @@
+@@ -542,7 +768,6 @@
                  } else {
                      2.0
                  };
@@ -318,7 +344,7 @@
                  let cost = res.dist + self.lambda * (res.bits + type_bits + mode_bits);
                  if best.as_ref().is_none_or(|b| cost < b.0) {
                      best_pred[..n * n].copy_from_slice(&pred[..n * n]);
-@@ -555,21 +754,14 @@
+@@ -555,21 +780,14 @@
              }
          }
          self.scratch = Some(sc);
@@ -348,7 +374,7 @@
          self.put(0, c * 4, r * 4, n, if has_recon { &best_recon[..n * n] } else { &best_pred[..n * n] });
          let ty = TxResult { levels: best_levels[..n * n].to_vec(), nonzero: ty.nonzero, dist: ty.dist, bits: ty.bits };
          let tx_type_y = if ty.nonzero { tx_type_y } else { DCT_DCT };
-@@ -601,6 +793,9 @@
+@@ -601,6 +819,9 @@
              });
              if let Some(sad) = sad {
                  best_uv = (sad as f64 + bits, mode);
@@ -358,7 +384,7 @@
              }
          }
          let uv_mode = best_uv.1;
-@@ -616,9 +811,10 @@
+@@ -616,9 +837,10 @@
          let v = code_uv(1);
          let skip = !ty.nonzero && !u.nonzero && !v.nonzero;
          let dist = ty.dist + u.dist + v.dist;
@@ -371,7 +397,16 @@
      }
 
      fn inter_leaf(&mut self, r: usize, c: usize, bsize: usize, parent_mv: Option<[i32; 2]>) -> (Leaf, f64) {
-@@ -680,10 +876,9 @@
+@@ -652,7 +874,7 @@
+             }
+             self.mark_decoded(p, r, c, n4);
+         }
+-        let mode_bits = if mv == [0, 0] { 1.5 } else { 2.0 + mv_bits };
++        let mode_bits = Self::inter_mode_bits(mv, mv_bits);
+         if bsize == BLOCK_64X64 {
+             let leaf = Leaf { bsize, is_inter: true, y_mode: NEWMV, uv_mode: DC_PRED, tx_type_y: DCT_DCT, mv, skip: true, coefs: Default::default() };
+             return (leaf, dist + self.lambda * (mode_bits + 1.0));
+@@ -680,10 +902,9 @@
          let g = self.g;
          let Some(refr) = self.refr else { return ([0, 0], 0.0) };
          let mi = |rr: usize, cc: usize| self.mvs[(rr - self.mv_top) * g.mi_cols + cc];
@@ -383,7 +418,74 @@
              cands.push(pred_mv);
          }
          if r > 0 {
-@@ -1178,6 +1373,180 @@
+@@ -707,10 +928,14 @@
+             dx >= lim_x.0 && dx <= lim_x.1 && dy >= lim_y.0 && dy <= lim_y.1
+         };
+         let lg = log2_table();
+-        let mv_bits = |m: [i32; 2]| -> f64 {
+-            let comp = |d: i32| if d == 0 { 0.5 } else { 2.0 + 2.0 * log2_of(lg, (d.abs() / 8) as usize + 1) };
+-            comp(m[0] - pred_mv[0]) + comp(m[1] - pred_mv[1])
+-        };
++        let comp = |d: i32| if d == 0 { 0.5 } else { 2.0 + 2.0 * log2_of(lg, (d.abs() / 8) as usize + 1) };
++        let mv_bits = |m: [i32; 2]| comp(m[0] - pred_mv[0]) + comp(m[1] - pred_mv[1]);
++        // Once the predictor itself leads, every challenger must change
++        // at least one component. The integer diamond changes it by at
++        // least eight units, subpixel refinement by at least one. Even
++        // zero SAD cannot win a tie. A rounded predictor is insufficient.
++        let integer_floor = self.lambda_sad * (comp(0) + comp(8));
++        let other_floor = self.lambda_sad * (comp(0) + comp(1));
+         // `bound` is the cost to beat: the SAD stops early once the cost cannot be below it (the
+         // callers only accept a strictly lower cost, so the result is unchanged)
+         let cost = |m: [i32; 2], bound: f64| -> f64 {
+@@ -720,8 +945,6 @@
+             }
+             self.sad_ref(&refr.planes[0], [x0 + (m[1] >> 3), y0 + (m[0] >> 3)], [c * 4, r * 4], n, [lb, bound]) as f64 + lb
+         };
+-        // no vector costs less than a perfect match at the predicted one
+-        let least = self.lambda_sad * mv_bits(pred_mv);
+         // positions already evaluated cannot beat `best` again (costs are deterministic)
+         let mut seen: Vec<[i32; 2]> = Vec::with_capacity(64);
+         let mut best = ([0, 0], f64::MAX);
+@@ -734,6 +957,9 @@
+             let cst = cost(m, best.1);
+             if cst < best.1 {
+                 best = (m, cst);
++                if m == pred_mv && cst <= other_floor {
++                    return (m, mv_bits(m));
++                }
+             }
+         }
+         let mut step = 8 * if n >= 32 {
+@@ -743,7 +969,7 @@
+         } else {
+             4
+         };
+-        while step >= 8 && best.1 > least {
++        while step >= 8 && (best.0 != pred_mv || best.1 > integer_floor) {
+             let mut moved = true;
+             let mut iters = 0;
+             while moved && iters < 16 {
+@@ -765,9 +991,6 @@
+             }
+             step >>= 1;
+         }
+-        if best.1 <= least {
+-            return (best.0, mv_bits(best.0));
+-        }
+         // half- then quarter-sample refinement (plus the exact neighbour candidates)
+         let mut buf = vec![0u16; n * n];
+         let sub_cost = |m: [i32; 2], buf: &mut [u16], bound: f64| -> f64 {
+@@ -793,6 +1016,9 @@
+                     let cst = sub_cost(m, &mut buf, best.1);
+                     if cst < best.1 {
+                         best = (m, cst);
++                        if m == pred_mv && cst <= other_floor {
++                            return (m, mv_bits(m));
++                        }
+                     }
+                 }
+             }
+@@ -1178,6 +1404,239 @@
      use super::*;
      use crate::av1::encode::tables::{AC_QLOOKUP, DC_QLOOKUP};
 
@@ -482,6 +584,65 @@
 +        assert!(Decider::new(&g, 8, 90, true, &src, None).replay_column(1, 2).is_none());
 +    }
 +
++    #[test]
++    fn translated_skip_matches_normal_rate_motion_and_reconstruction() {
++        use crate::av1::encode::tables::BLOCK_32X32;
++
++        let g = FrameGeom::new(128, 128);
++        let mut src = [Plane::new(128, 128), Plane::new(64, 64), Plane::new(64, 64)];
++        let mut rf = reference(&g, src.clone());
++        for (p, plane) in src.iter_mut().enumerate() {
++            let unit = if p == 0 { 2 } else { 1 };
++            for y in 16 * unit..32 * unit {
++                for x in 16 * unit..32 * unit {
++                    let value = ((x * 5 + y * 71 + p) % 977) as u16;
++                    plane.data[y * plane.stride + x] = value;
++                    rf.planes[p].data[(y + unit) * plane.stride + x - unit] = value;
++                }
++            }
++        }
++        let make = || {
++            let mut d = Decider::new(&g, 10, 100, false, &src, Some(&rf));
++            d.mvs[8 * g.mi_cols + 7] = [16, -16];
++            d
++        };
++        let (mut quick, mut full) = (make(), make());
++        assert!(quick.exact_prediction(8, 8, 8));
++        let (_, price) = quick.partition(8, 8, BLOCK_32X32, None, f64::INFINITY);
++        let (expected, cost) = full.leaf(8, 8, BLOCK_32X32, None);
++        assert!(expected.skip);
++        assert_eq!(price, cost + full.lambda);
++        assert_eq!(quick.mvs, full.mvs);
++        for (a, b) in quick.rec.iter().zip(&full.rec) {
++            assert_eq!(a.data, b.data);
++        }
++        quick.mvs[8 * g.mi_cols + 7] = [16, -272];
++        assert!(!quick.exact_prediction(8, 8, 8));
++        rf.planes[2].data[32 * 64 + 30] ^= 1;
++        let mut edited = Decider::new(&g, 10, 100, false, &src, Some(&rf));
++        edited.mvs[8 * g.mi_cols + 7] = [16, -16];
++        assert!(!edited.exact_prediction(8, 8, 8));
++    }
++
++    #[test]
++    fn fractional_predictor_can_beat_its_integer_seed_at_the_challenger_floor() {
++        let g = FrameGeom::new(64, 64);
++        let mut src = [Plane::new(64, 64), Plane::new(32, 32), Plane::new(32, 32)];
++        for p in &mut src {
++            p.data.fill(128);
++        }
++        let rf = reference(&g, src.clone());
++        // An exact match at zero costs more than the fractional predictor.
++        let mut dec = Decider::new(&g, 8, 100, false, &src, Some(&rf));
++        dec.mvs[1] = [0, 2];
++        assert_eq!(dec.motion_search(0, 2, 8, None).0, [0, 2]);
++        // A nonzero SAD can still make the actual integer predictor unbeatable.
++        src[0].data[8] += 1;
++        let mut dec = Decider::new(&g, 8, 100, false, &src, Some(&rf));
++        dec.mvs[1] = [0, 8];
++        assert_eq!(dec.motion_search(0, 2, 8, None).0, [0, 8]);
++    }
++
 +    fn reference(g: &FrameGeom, planes: [Plane; 3]) -> RefFrame {
 +        RefFrame {
 +            planes,
@@ -547,7 +708,7 @@
 +        assert!(inter.exact_prediction(0, 0, 16));
 +        assert!(!inter.exact_prediction(0, 16, 16)); // padded right edge
 +        inter.mvs[7] = [0, 8];
-+        assert!(!inter.exact_prediction(0, 8, 8)); // zero is no longer cheapest
++        assert!(!inter.exact_prediction(0, 8, 8)); // odd-pixel shift needs chroma filtering
 +        rf.planes[2].data[31 * 64 + 31] ^= 1;
 +        let changed = Decider::new(&g, 10, 100, false, &src, Some(&rf));
 +        assert!(!changed.exact_prediction(0, 0, 16));
