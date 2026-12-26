@@ -1264,7 +1264,8 @@ impl GpuContext {
         let staging: u64 = self.staging.lock().map(|s| s.iter().map(|(k, v)| k * v.len() as u64).sum()).unwrap_or(0);
         let zeros: u64 = self.zeros.lock().map(|z| z.keys().map(|&(w, h)| w as u64 * h as u64 * 16).sum()).unwrap_or(0);
         let luts = self.lut_tables.lock().map(|t| t.bytes()).unwrap_or_default();
-        pool + staging + self.upload_staging.bytes() + zeros + luts
+        let planes = self.yuv.get().and_then(|p| p.as_ref().ok()).map_or(0, crate::yuv::YuvPipe::bytes);
+        pool + staging + planes + self.upload_staging.bytes() + zeros + luts
     }
 
     #[cfg(test)]
@@ -1905,6 +1906,9 @@ impl GpuContext {
             *tables = Default::default();
         }
         self.upload_staging.clear();
+        if let Some(Ok(pipe)) = self.yuv.get() {
+            pipe.trim();
+        }
     }
 
     /// Entries in the layer upload cache.
@@ -1971,6 +1975,9 @@ impl GpuContext {
             *tables = Default::default();
         }
         self.upload_staging.clear();
+        if let Some(Ok(pipe)) = self.yuv.get() {
+            pipe.trim();
+        }
         if let Ok(mut p) = self.pool.lock() {
             p.clear();
         }

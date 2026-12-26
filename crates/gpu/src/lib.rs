@@ -413,6 +413,10 @@ impl Accelerator for Gpu {
         img
     }
 
+    fn yuv420_slots(&self, w: u32, h: u32, to: Yuv420, budget: u64) -> usize {
+        yuv::Layout::new(w, h, to, &self.ctx.device.limits()).map_or(0, |l| l.slots(budget))
+    }
+
     fn comp_frame_yuv420(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], to: Yuv420) -> Option<Pending420<'_>> {
         self.ctx.check_health().ok()?;
         // The encoder expects the full frame dimensions, including both chroma planes.
@@ -421,13 +425,13 @@ impl Accelerator for Gpu {
         }
         // Sizes the kernel can't take fall back before any GPU work, not after a render.
         let (w, h) = walk::frame_size(r, comp, t)?;
-        yuv::Layout::new(w, h, to, &self.ctx.device.limits())?;
-        let yp = self.ctx.yuv_pipe()?;
+        let layout = yuv::Layout::new(w, h, to, &self.ctx.device.limits())?;
+        let slot = self.ctx.yuv_pipe()?.reserve(layout)?;
         // The encoder goes before the wait: its textures return to the pool for the next frame.
         let planes = {
             let mut e = Enc::new(&self.ctx);
             let img = walk::render(&mut e, r, comp, t)?;
-            yuv::start(&mut e, yp, &img, bg, to)?
+            yuv::start(&mut e, slot, &img, bg, to)?
         };
         Some(Pending420::new(move || {
             let planes = planes.finish(&self.ctx)?;
