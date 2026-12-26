@@ -100,6 +100,9 @@ impl StandIn {
             VideoRequest::Hello { frames, .. } => self.hello(&frames),
             VideoRequest::EncodeOpen(open) => self.open(open),
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, &planes),
+            VideoRequest::EncodeSurface { job, frame, .. } => {
+                say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Unsupported, message: "only planar input was advertised".into() });
+            }
             VideoRequest::EncodeFlush { job, out } => self.flush(job, out),
             VideoRequest::Cancel { .. } if self.is("device_lost_then_crash") => std::process::exit(3),
             VideoRequest::Cancel { job } => say(&VideoReply::Cancelled { job }),
@@ -123,6 +126,7 @@ impl StandIn {
             min_size: [16, 16],
             max_size: if self.is("small_only") { [32, 32] } else { [8192, 8192] },
             rate_control: vec!["bitrate".into()],
+            surface_formats: vec![],
         };
         let encode = vec![caps("h264", "high"), caps("hevc", "main")];
         let device = Device {

@@ -1,7 +1,7 @@
 //! The video helper protocol end to end: a stand-in helper and the gate tests. The stand-in is
 //! this binary again, started with `--effectcraft-helper` and `EC_FAKE_VIDEO=<scenario>`; it
 //! "encodes" with a delay of one frame and answers each frame with a packet that holds the first
-//! sample of each plane of the picture it read. The Main10 scenario echoes every byte.
+//! sample of each plane of the picture it read. Main10 and surface requests echo every byte.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -14,7 +14,7 @@ use effectcraft_helper_host::blocklist;
 use effectcraft_helper_host::protocol::HELPER_ARG;
 use effectcraft_helper_host::video::client::{EncodeParams, EncodedPacket, Options, Picture, VideoError, VideoHelper};
 use effectcraft_helper_host::video::wire::{
-    Codec, Colour, ColourRange, Device, EncodeCaps, ErrorCode, MAGIC, PacketRef, Plane, Region, Slot, VideoHello, VideoReply, VideoRequest,
+    Codec, Colour, ColourRange, Device, EncodeCaps, ErrorCode, MAGIC, PacketRef, Plane, Region, Slot, SurfaceLayout, VideoHello, VideoReply, VideoRequest,
 };
 
 use super::check;
@@ -52,6 +52,10 @@ impl Fake {
         self.scenario == name
     }
 
+    fn paired(&self) -> bool {
+        matches!(self.scenario.as_str(), "bounded" | "main10" | "nv12" | "p010le")
+    }
+
     fn read_byte(&mut self, at: u64) -> u8 {
         let mut b = [0u8];
         if let Some(f) = self.file.as_mut() {
@@ -77,8 +81,27 @@ impl Fake {
             min_size: [64, 64],
             max_size: if self.is("huge_caps") { [u32::MAX, u32::MAX] } else { [4096, 4096] },
             rate_control: vec!["bitrate".into()],
+            surface_formats: vec![],
         };
+        let nv12 = EncodeCaps { surface_formats: vec!["nv12".into()], ..caps.clone() };
         let encode = match self.scenario.as_str() {
+            "nv12" => vec![caps, nv12],
+            "surface_refused" => vec![nv12],
+            "p010le" => vec![EncodeCaps {
+                codec: "hevc".into(),
+                profiles: vec!["main10".into()],
+                bit_depths: vec![10],
+                surface_formats: vec!["p010le".into()],
+                ..caps
+            }],
+            "split_surface" => vec![
+                EncodeCaps { codec: "hevc".into(), ..nv12.clone() },
+                EncodeCaps { profiles: vec!["main".into()], ..nv12.clone() },
+                EncodeCaps { bit_depths: vec![10], ..nv12.clone() },
+                EncodeCaps { max_size: [64, 64], ..nv12.clone() },
+                EncodeCaps { rate_control: vec!["vt_quality_permille".into()], ..nv12 },
+                EncodeCaps { surface_formats: vec!["future".into(), "p010le".into()], ..caps },
+            ],
             "main10" => vec![EncodeCaps { codec: "hevc".into(), profiles: vec!["main10".into()], bit_depths: vec![10], ..caps }],
             "split_main10" => vec![
                 EncodeCaps { codec: "hevc".into(), profiles: vec!["main10".into()], ..caps.clone() },
@@ -120,6 +143,13 @@ impl Fake {
         if at != input.end()? {
             return None;
         }
+        // The same bytes fit both layouts. A P010 surface sent as a planar frame
+        // would otherwise pass an echo test despite using the wrong operation.
+        let bytes = self.read_input(input)?;
+        bytes.iter().skip(1).step_by(2).all(|high| *high < 4).then_some(bytes)
+    }
+
+    fn read_input(&mut self, input: Region) -> Option<Vec<u8>> {
         let mut bytes = vec![0; input.len as usize];
         let file = self.file.as_mut()?;
         file.seek(SeekFrom::Start(input.offset)).ok()?;
@@ -141,7 +171,7 @@ impl Fake {
             ("slow", _) => std::thread::sleep(Duration::from_millis(100)),
             _ => {}
         }
-        let mine = if self.is("main10") {
+        let mine = if self.is("main10") || self.is("p010le") {
             let Some(bytes) = self.read_main10(slot, planes) else {
                 return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Encoder, message: "bad Main10 layout".into() });
             };
@@ -150,6 +180,25 @@ impl Fake {
             let first = planes.map(|p| self.read_byte(p.offset));
             vec![0, 0, 0, 4, frame as u8, first[0], first[1], first[2]]
         };
+        self.answer(job, frame, slot, mine);
+    }
+
+    fn surface(&mut self, job: u64, frame: u64, slot: u32, layout: SurfaceLayout) {
+        if self.is("surface_refused") {
+            return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::DeviceLost, message: "surface lost".into() });
+        }
+        let valid = matches!((self.scenario.as_str(), layout), ("nv12", SurfaceLayout::Nv12) | ("p010le", SurfaceLayout::P010le));
+        let input = self.slots.get(slot as usize).map(|s| s.input);
+        let Some(bytes) = input.filter(|_| valid).and_then(|region| self.read_input(region)) else {
+            return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Encoder, message: "bad surface request".into() });
+        };
+        if layout == SurfaceLayout::P010le && bytes.iter().step_by(2).any(|low| low & 63 != 0) {
+            return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Encoder, message: "bad P010 padding".into() });
+        }
+        self.answer(job, frame, slot, bytes);
+    }
+
+    fn answer(&mut self, job: u64, frame: u64, slot: u32, mine: Vec<u8>) {
         let Some(out) = self.slots.get(slot as usize).map(|s| s.out) else { return };
         let mut packets = vec![];
         if let Some((pts, bytes)) = self.held.replace((frame, mine)) {
@@ -158,7 +207,7 @@ impl Fake {
             packets.push(PacketRef { offset, len: bytes.len() as u64, pts: pts as i64, dts: pts as i64, key: pts == 0 });
         }
         let reply = VideoReply::EncodePackets { job, frame: Some(frame), packets };
-        if (self.is("bounded") || self.is("main10")) && frame.is_multiple_of(2) {
+        if self.paired() && frame.is_multiple_of(2) {
             self.unsent = Some(reply);
             return;
         }
@@ -195,11 +244,12 @@ impl Fake {
                 say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Unsupported, message: "no".into() });
             }
             VideoRequest::EncodeOpen(open)
-                if self.is("main10") && (open.codec != Codec::Hevc || open.profile != "main10" || open.bit_depth != 10 || [open.width, open.height] != TEN_SIZE) =>
+                if (self.is("main10") || self.is("p010le"))
+                    && (open.codec != Codec::Hevc || open.profile != "main10" || open.bit_depth != 10 || [open.width, open.height] != TEN_SIZE) =>
             {
                 say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Encoder, message: "wrong Main10 request".into() });
             }
-            VideoRequest::EncodeOpen(open) if (self.is("bounded") || self.is("main10")) && (open.slots.len() != 2 || !self.slots.is_empty()) => {
+            VideoRequest::EncodeOpen(open) if self.paired() && (open.slots.len() != 2 || !self.slots.is_empty()) => {
                 say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Encoder, message: "wrong slot count or previous job still open".into() });
             }
             VideoRequest::EncodeOpen(open) => {
@@ -216,6 +266,7 @@ impl Fake {
                 });
             }
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, planes),
+            VideoRequest::EncodeSurface { job, frame, slot, layout } => self.surface(job, frame, slot, layout),
             VideoRequest::EncodeFlush { job, out } => self.flush(job, out),
             VideoRequest::Cancel { job } if self.is("cancel_spam") => {
                 let started = Instant::now();
@@ -237,6 +288,13 @@ pub fn serve_fake() -> Result<(), String> {
     for line in std::io::stdin().lock().lines() {
         let line = line.map_err(|e| e.to_string())?;
         let request: VideoRequest = serde_json::from_str(&line).map_err(|e| format!("bad request {line}: {e}"))?;
+        if let VideoRequest::EncodeSurface { layout, .. } = &request {
+            let raw: serde_json::Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+            let format = if *layout == SurfaceLayout::Nv12 { "nv12" } else { "p010le" };
+            if raw["op"] != "encode.surface" || raw["layout"] != format || raw.get("planes").is_some() {
+                return Err("invalid surface wire format".into());
+            }
+        }
         if !fake.handle(request) {
             break;
         }
@@ -384,6 +442,90 @@ fn main10_job(h: &mut VideoHelper) -> Result<bool, VideoError> {
     Ok(packets.len() == expected.len() && packets.iter().zip(expected).enumerate().all(|(i, (packet, bytes))| packet.pts == i as i64 && packet.data == bytes))
 }
 
+fn mixed_surfaces(h: &mut VideoHelper, ten: bool) -> Result<bool, VideoError> {
+    let mut p = if ten { main10_params() } else { params() };
+    let pixels = (p.width * p.height) as usize;
+    let len = if ten { pixels * 3 } else { pixels * 3 / 2 };
+    let budget = 2 * (len as u64).next_multiple_of(64) + (4 << 20);
+    let transfer = std::mem::replace(&mut p.colour.transfer, 16);
+    let planar = h.open_encoder_bounded(&p, budget)?;
+    if planar.surface || !matches!(h.submit_surface(planar.job, &vec![0; len]), Err(VideoError::Request(_))) {
+        return Ok(false);
+    }
+    h.cancel(planar.job)?;
+    p.colour.transfer = transfer;
+    let opened = h.open_encoder_bounded(&p, budget)?;
+    let job = opened.job;
+    if !opened.surface || !matches!(h.submit_surface(planar.job, &vec![0; len]), Err(VideoError::Request(_))) {
+        return Ok(false);
+    }
+    for size in [len - 1, len + 1] {
+        if !matches!(h.submit_surface(job, &vec![0; size]), Err(VideoError::Request(_))) {
+            return Ok(false);
+        }
+    }
+    if ten {
+        let mut invalid = vec![0; len];
+        invalid[len - 2] = 0x20; // Last V word, highest forbidden bit.
+        if !matches!(h.submit_surface(job, &invalid), Err(VideoError::Request(_))) {
+            return Ok(false);
+        }
+    }
+
+    // Every pair must be in flight together. Swap which slot carries a surface,
+    // then end on a surface so its packet has to come through the flush region.
+    let mut want = Vec::new();
+    for frame in 0..6u8 {
+        if frame == 1 || frame == 4 {
+            if ten {
+                let y = vec![u16::from(frame); pixels];
+                let u = vec![257; pixels / 4];
+                let v = vec![1023; pixels / 4];
+                h.submit10(job, &y, &u, &v)?;
+                want.push(y.into_iter().chain(u).chain(v).flat_map(u16::to_le_bytes).collect());
+            } else {
+                let (y, u, v) = picture(frame);
+                h.submit(job, &Picture { y: &y, u: &u, v: &v })?;
+                want.push(expected(frame));
+            }
+        } else {
+            let bytes: Vec<u8> = if ten {
+                (0..len / 2).flat_map(|i| (((i as u16).wrapping_add(u16::from(frame)) & 1023) << 6).to_le_bytes()).collect()
+            } else {
+                (0..len).map(|i| (i as u8).wrapping_add(frame)).collect()
+            };
+            h.submit_surface(job, &bytes)?;
+            want.push(bytes);
+        }
+    }
+    let packets = h.finish(job)?;
+    Ok(packets.len() == want.len() && packets.iter().zip(want).enumerate().all(|(i, (packet, bytes))| {
+        packet.pts == i as i64 && packet.dts == packet.pts && packet.key == (i == 0) && packet.data == bytes
+    }))
+}
+
+fn planar_only(h: &mut VideoHelper) -> Result<bool, VideoError> {
+    let opened = h.open_encoder(&params())?;
+    let (y, u, v) = picture(0);
+    if opened.surface || !matches!(h.submit_surface(opened.job, &vec![0; y.len() + u.len() + v.len()]), Err(VideoError::Request(_))) {
+        return Ok(false);
+    }
+    h.submit(opened.job, &Picture { y: &y, u: &u, v: &v })?;
+    let packets = h.finish(opened.job)?;
+    Ok(matches!(packets.as_slice(), [packet] if packet.data == expected(0)))
+}
+
+fn surface_refusal(h: &mut VideoHelper) -> Result<bool, VideoError> {
+    let job = h.open_encoder(&params())?.job;
+    let bytes = vec![0; (WIDTH * HEIGHT * 3 / 2) as usize];
+    h.submit_surface(job, &bytes)?;
+    if !matches!(h.submit_surface(0, &bytes), Err(VideoError::Request(_))) {
+        return Ok(false);
+    }
+    let error = h.finish(job).err();
+    Ok(matches!(error, Some(VideoError::Job { code: ErrorCode::DeviceLost, .. })) && encode(h, 1)?.len() == 1)
+}
+
 fn failure(exe: &Path, scenario: &str, frame_timeout_ms: u64) -> Option<(VideoError, bool)> {
     let mut h = start(exe, scenario, frame_timeout_ms).ok()?;
     let e = encode(&mut h, 6).err()?;
@@ -469,6 +611,17 @@ pub fn run_checks(exe: &Path) -> bool {
 
     let main10 = start(exe, "main10", 5_000).map(|mut h| main10_job(&mut h));
     all &= check("video: bounded Main10 preserves every Y, U and V word through slot reuse and drain", matches!(main10, Ok(Ok(true))), &main10);
+
+    for scenario in ["ok", "split_surface"] {
+        let result = start(exe, scenario, 5_000).map(|mut h| planar_only(&mut h));
+        all &= check(&format!("video: {scenario} preserves planar frame zero after an unnegotiated surface"), matches!(result, Ok(Ok(true))), &result);
+    }
+    for scenario in ["nv12", "p010le"] {
+        let result = start(exe, scenario, 5_000).map(|mut h| mixed_surfaces(&mut h, scenario == "p010le"));
+        all &= check(&format!("video: mixed {scenario} and planar frames preserve bytes and order through flush"), matches!(result, Ok(Ok(true))), &result);
+    }
+    let refusal = start(exe, "surface_refused", 5_000).map(|mut h| surface_refusal(&mut h));
+    all &= check("video: a surface refusal ends the correct job and leaves the helper usable", matches!(refusal, Ok(Ok(true))), &refusal);
 
     all &= check_capabilities(exe);
 

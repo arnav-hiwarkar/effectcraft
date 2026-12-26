@@ -63,6 +63,23 @@ pub enum Codec {
     Hevc,
 }
 
+/// Tight Y followed by interleaved UV. P010 words are little-endian with six low zero bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SurfaceLayout {
+    Nv12,
+    P010le,
+}
+
+impl SurfaceLayout {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Nv12 => "nv12",
+            Self::P010le => "p010le",
+        }
+    }
+}
+
 /// Tightly packed Y, U, V in one input slot. Offsets here are relative to its start.
 #[derive(Clone, Copy)]
 pub(super) struct PictureLayout {
@@ -92,6 +109,10 @@ impl PictureLayout {
 
     pub fn samples(&self) -> [u64; 3] {
         self.planes.map(|p| u64::from(p.size[0]) * u64::from(p.size[1]))
+    }
+
+    pub fn surface_layout(&self) -> SurfaceLayout {
+        if self.bit_depth == 10 { SurfaceLayout::P010le } else { SurfaceLayout::Nv12 }
     }
 
     pub fn at(&self, input: Region) -> Option<[Plane; 3]> {
@@ -124,7 +145,7 @@ pub struct EncodeOpen {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vt_quality_permille: Option<u16>,
     pub profile: String,
-    /// Original v1 requests omit this field. Main10 uses low-aligned little-endian u16 samples.
+    /// Original v1 requests omit this field. Planar Main10 uses low-aligned little-endian u16 samples.
     #[serde(default = "default_depth", skip_serializing_if = "is_default_depth")]
     pub bit_depth: u8,
     pub keyint: u32,
@@ -141,6 +162,8 @@ pub enum VideoRequest {
     EncodeOpen(EncodeOpen),
     #[serde(rename = "encode.frame")]
     EncodeFrame { job: u64, frame: u64, slot: u32, planes: [Plane; 3] },
+    #[serde(rename = "encode.surface")]
+    EncodeSurface { job: u64, frame: u64, slot: u32, layout: SurfaceLayout },
     #[serde(rename = "encode.flush")]
     EncodeFlush { job: u64, out: Region },
     #[serde(rename = "encode.close")]
@@ -184,6 +207,9 @@ pub struct EncodeCaps {
     pub max_size: [u32; 2],
     #[serde(default)]
     pub rate_control: Vec<String>,
+    /// Optional per-picture layouts. Unknown formats leave planar input usable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surface_formats: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
