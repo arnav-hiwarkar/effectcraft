@@ -210,18 +210,8 @@ impl<'a> WarpSource<'a> {
     // Apply the storage limit to the part of each rotated pose that the
     // sampler can actually visit. Missing poses still count in plan.weight.
     fn isolated_plan(&self, size: (u32, u32), matrices: &[Mat3], sampling: Sampling, clip: Option<Rect>) -> Option<(ShutterPlan, Image)> {
-        let mut plan = self.plan_affine(size, matrices, sampling, clip)?;
-        let mut bounds = [0; 4];
-        plan.poses.retain_mut(|pose| {
-            let at = &mut pose.at;
-            if !at.trim_corner(size, clip, &pose.inv, self.src, pose.depth) {
-                return false;
-            }
-            bounds = union(bounds, [at.cols.start, at.y.start, at.cols.end, at.y.end]);
-            true
-        });
-        plan.bounds = bounds;
-        let [left, top, right, bottom] = bounds;
+        let plan = self.plan_affine(size, matrices, sampling, clip)?;
+        let [left, top, right, bottom] = plan.bounds;
         let (w, h) = (right - left, bottom - top);
         let area = u64::from(size.0) * u64::from(size.1);
         if w as u64 * h as u64 > area - area / 4 {
@@ -253,13 +243,16 @@ impl<'a> WarpSource<'a> {
             if !inv.0.iter().flatten().all(|v| v.abs() <= limit) {
                 return None;
             }
-            let Some(at) = Landing::new(size, self.src, m, clip) else { continue };
+            let Some(mut at) = Landing::new(size, self.src, m, clip) else { continue };
             if at.cols.is_empty() || at.y.is_empty() {
                 continue;
             }
             let depth = warp_level(m, &mut inv, self.src.width, self.src.height);
             if !finite_affine(&inv) {
                 return None;
+            }
+            if !at.trim_corner(size, clip, &inv, self.src, depth) {
+                continue;
             }
             let skip_clear = sampling == Sampling::Bilinear && !is_whole_shift(&inv);
             bounds = union(bounds, [at.cols.start, at.y.start, at.cols.end, at.y.end]);
@@ -940,14 +933,19 @@ impl<S: AsRef<Image>> Warp<S> {
             return Planned::Nothing;
         }
         let Some(mut inv) = m.inverse().filter(|_| !opts.mode.is_stencil() && !img.is_empty()) else { return Planned::Now(src) };
-        let Some(Landing { x, y, cols }) = Landing::new((width, height), img, m, opts.clip) else { return Planned::Nothing };
-        let mut reduced = None;
-        for _ in 0..warp_level(m, &mut inv, img.width, img.height) {
-            reduced = Some(half(reduced.as_ref().unwrap_or(img)));
-        }
+        let Some(mut at) = Landing::new((width, height), img, m, opts.clip) else { return Planned::Nothing };
+        let depth = warp_level(m, &mut inv, img.width, img.height);
         // (once the inverse is the smaller size's: an extreme one may overflow on the way)
         if !finite_affine(&inv) {
             return Planned::Now(src);
+        }
+        if !at.trim_corner((width, height), opts.clip, &inv, img, depth) {
+            return Planned::Nothing;
+        }
+        let Landing { x, y, cols } = at;
+        let mut reduced = None;
+        for _ in 0..depth {
+            reduced = Some(half(reduced.as_ref().unwrap_or(img)));
         }
         let clear = (opts.sampling == Sampling::Bilinear && !is_whole_shift(&inv)).then(|| match &reduced {
             Some(small) => Arc::new(ClearTiles::new(small)),
@@ -2168,6 +2166,12 @@ mod tests {
         let mut source = WarpSource::new(&src);
         let (empty, _, _) = source.isolated(size, &[miss], &WarpOpts::default()).unwrap();
         assert!(empty.is_empty() && source.reduced.is_empty());
+        let plan = |m: &Mat3, opts: &WarpOpts| Warp::plan(size, Borrowed(&src), Known { bytes: || None, clear: || None }, m, opts, None);
+        HALF_CALLS.set(0);
+        assert!(matches!(plan(&miss, &WarpOpts::default()), Planned::Nothing));
+        let mut untouched = Image::new(size.0, size.1);
+        assert_eq!(source.blend_shutter_changed(&mut untouched, &[miss, miss], &WarpOpts::default(), None), Some([0; 4]));
+        assert_eq!(HALF_CALLS.get(), 0);
         let poses = [small, miss, large, large, small];
         for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
             let opts = WarpOpts { sampling, opacity: 0.73, ..Default::default() };
@@ -2180,6 +2184,10 @@ mod tests {
                 assert!(expanded.data.iter().zip(&expected.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)), "{sampling:?}");
             };
             compare(source.isolated(size, &[small], &opts).unwrap(), &full);
+            let Planned::Later(hit) = plan(&small, &opts) else { panic!("visible corner lost") };
+            let mut deferred = Image::new(size.0, size.1);
+            draw_warps(&mut deferred, &[*hit]);
+            assert_eq!(deferred, full);
 
             let mut sum = Image::new(size.0, size.1);
             for m in &poses {
