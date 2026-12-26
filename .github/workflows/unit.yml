@@ -1,0 +1,24 @@
+name: Unit
+on:
+  push:
+    branches: ['10wh/astra20b-qsv-vaapi-lowpower']
+permissions:
+  contents: read
+jobs:
+  low-power:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Host trial and receipt checks in isolation
+        run: |
+          printf '%s\n' '#[path="crates/host/src/hardware/intel.rs"] mod intel;' > trial_test.rs
+          rustc --edition 2024 --test trial_test.rs -o "$RUNNER_TEMP/host-trial"
+          "$RUNNER_TEMP/host-trial"
+      - name: Standalone provider and hardware policy suite
+        run: cargo test --manifest-path helpers/craft-hwencode/Cargo.toml --all-targets
+      - name: Provider clippy
+        run: cargo clippy --manifest-path helpers/craft-hwencode/Cargo.toml --all-targets
