@@ -363,7 +363,8 @@ fn generated_base(job: &Job<'_>, comp: &Comp) -> bool {
     let settings = job.settings;
     let color = &job.project.settings;
     let rate = comp.frame_rate;
-    job.options.hardware.is_none()
+    // A movie provider attached to a still job never owns its pixels.
+    (job.options.hardware.is_none() || job.output.format.is_sequence())
         && job.project.item(job.comp).is_some_and(|i| i.proxy.is_none())
         && job.output.channels == Channels::Rgb
         && !job.output.format.is_audio_only()

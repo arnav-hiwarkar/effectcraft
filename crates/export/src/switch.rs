@@ -63,7 +63,10 @@ impl Exact {
 
     pub fn on(self) -> bool {
         let read = |name| std::env::var_os(name).map(|v| v == "1");
-        !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA"))
+        // Independent files retain their own placement, provenance and
+        // cancellation checks. Both explicit switches still take priority.
+        let automatic = matches!(self, Self::SequenceRepeats | Self::PngCycle | Self::SequencePoses | Self::MatteReuse);
+        !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA").or(automatic.then_some(true)))
     }
 }
 

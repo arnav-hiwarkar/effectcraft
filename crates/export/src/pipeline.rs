@@ -2488,7 +2488,10 @@ impl<'a> Cx<'a> {
     fn generated_gop_source(&self, comp: &Comp, solid_splice: bool) -> bool {
         use effectcraft_project::{AutoOrient, FrameBlend, GroupKind, ItemKind, LayerSource, Node};
         // (the caller checks that the CPU draws: an attached GPU does not matter)
-        self.allows_builtin_replay(comp)
+        // The desktop queue attaches its movie provider to every module.
+        // Image files always go through the built-in still writer, even
+        // when note_format reports the unused video provider.
+        (self.job.output.format.is_sequence() || self.allows_builtin_replay(comp))
             && self.job.options.strict_footage
             && self.frame_times.is_none()
             && !self.job.output.crop.enabled

@@ -643,7 +643,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     let parallel = !cfg!(target_arch = "wasm32")
         && (matches!(fmt, OutputFormat::ExrSequence | OutputFormat::TargaSequence | OutputFormat::QoiSequence)
             || (matches!(fmt, OutputFormat::PngSequence | OutputFormat::PngLibdeflateSequence | OutputFormat::JxlSequence) && cx.output.output_bits() == 8))
-        && std::env::var_os("EFFECTCRAFT_SEQUENCE_PARALLEL").is_some_and(|v| v == "1");
+        && std::env::var_os("EFFECTCRAFT_SEQUENCE_PARALLEL").map_or(cx.sink.is_none() && cx.options.strict_footage && !cx.options.staged_timeline, |v| v == "1");
     let png = sequence_encode::Png::for_format(fmt)?;
     let _ = cx.png.set(png);
     cx.check_replacement_room(f0, st.total)?;
