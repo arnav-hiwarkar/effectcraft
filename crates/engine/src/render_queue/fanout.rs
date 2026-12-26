@@ -73,11 +73,17 @@ impl Stages {
             OutputFormat::WebM => self.ladder && job.kept.is_none() && job.item.output.webm_codec == WebmVideoCodec::Av1,
             _ => false,
         };
-        if !enabled || !job.strict_footage || job.accel.is_some() || job.storage.is_some() || !job.project.render_prefs.overflow_folders.is_empty() {
+        if !enabled || !job.strict_footage {
             return None;
         }
         let followers = companions(remaining);
-        if followers.is_empty() {
+        if followers.first()?.item.output.format == OutputFormat::Av1 {
+            // Only the leader renders. Never block on deferred GPU readback
+            // or bypass quota-based routing for an independent destination.
+            if effectcraft_render::passes::is_deferred(job.accel) || (job.storage.is_some() && job.item.settings.storage_overflow) {
+                return None;
+            }
+        } else if job.accel.is_some() || job.storage.is_some() || !job.project.render_prefs.overflow_folders.is_empty() {
             return None;
         }
         let result = work.exporter.export_fanout(job, followers, progress)?;
@@ -103,6 +109,9 @@ fn companions(outputs: &[PlannedOutput]) -> &[PlannedOutput] {
     if first.segment != 1 || item.settings.skip_existing || item.log != RenderLog::ErrorsOnly {
         return &[];
     }
+    // A batch either mirrors MP4 bytes or muxes WebM packets. Never skip
+    // over an intervening module to find a later match.
+    let copies = item.output.format == OutputFormat::Av1 && rest.first().is_some_and(|next| next.item.output.format == OutputFormat::Av1);
     let mut count = 0;
     for (index, next) in rest.iter().take(15).enumerate() {
         if first.module.checked_add(index + 1) != Some(next.module)
@@ -112,7 +121,8 @@ fn companions(outputs: &[PlannedOutput]) -> &[PlannedOutput] {
             || next.item.comp != item.comp
             || next.item.settings != item.settings
             || next.item.log != RenderLog::ErrorsOnly
-            || !compatible_format(&item.output, &next.item.output)
+            || (copies && next.item.output.format != OutputFormat::Av1)
+            || (!copies && !compatible_format(&item.output, &next.item.output))
         {
             break;
         }

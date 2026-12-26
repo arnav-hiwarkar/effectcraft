@@ -1,7 +1,9 @@
-//! Private WebM stages from shared packets or independent ladder encoders.
+//! Private movie stages from identical MP4s, shared packets or independent ladder encoders.
 //! Only a successful leader can hand stages to the queue.
 
+mod copies;
 mod ladder;
+pub use copies::export_av1_copies;
 pub use ladder::export_av1_ladder;
 
 use std::io::Write;
@@ -62,25 +64,27 @@ fn fresh(path: &str) -> bool {
 /// A private, complete file. Dropping it abandons the stage. No public name
 /// is created until the owner reaches this output in the queue.
 #[must_use]
-pub struct StagedFile {
+pub struct StagedMovie {
+    recipe: Option<Box<OutputModule>>,
     written: Written,
     report: Option<Report>,
 }
 
 /// Existing name for the AV1 WebM staging API.
-pub use StagedFile as StagedWebm;
+pub use StagedMovie as StagedFile;
+pub use StagedMovie as StagedWebm;
 
-impl StagedFile {
+impl StagedMovie {
     pub(crate) fn open(report: Report) -> Result<(Out<'static>, Self)> {
         let path = report.path.clone();
-        let mut stage = Self { written: Written::default(), report: Some(report) };
+        let mut stage = Self { recipe: None, written: Written::default(), report: Some(report) };
         let file = stage.written.fresh_stream(&path)?;
         Ok((file, stage))
     }
 
     /// Use the queue slot's stop flag and ordinary failure diagnostic.
     pub fn publish_for(self, job: &Job<'_>) -> Result<Report> {
-        if self.report.as_ref().is_none_or(|r| r.path != job.path) || job.sink.is_some() {
+        if self.report.as_ref().is_none_or(|r| r.path != job.path) || self.recipe.as_deref().is_some_and(|output| output != job.output) || job.sink.is_some() {
             return Err(io("staged destination does not match the queue slot"));
         }
         let start = web_time::Instant::now();
@@ -101,11 +105,11 @@ impl StagedFile {
                 None => error,
             });
         }
-        self.report.take().ok_or_else(|| io("missing staged output report"))
+        self.report.take().ok_or_else(|| io("missing movie report"))
     }
 }
 
-impl Drop for StagedFile {
+impl Drop for StagedMovie {
     fn drop(&mut self) {
         if self.report.is_some()
             && let Some(why) = self.written.remove()
@@ -344,6 +348,18 @@ pub(crate) fn targets<'a>(
     total: u64,
     compatible: impl Fn(&OutputModule, &OutputModule) -> bool,
 ) -> Vec<(&'a OutputModule, &'a str)> {
+    if job.options.storage.is_some() || !job.options.overflow.is_empty() || job.accel.is_some() {
+        return Vec::new();
+    }
+    file_targets(job, followers, total, compatible)
+}
+
+fn file_targets<'a>(
+    job: &Job<'_>,
+    followers: &[(&'a OutputModule, &'a str)],
+    total: u64,
+    compatible: impl Fn(&OutputModule, &OutputModule) -> bool,
+) -> Vec<(&'a OutputModule, &'a str)> {
     let options = &job.options;
     let mut targets: Vec<(&OutputModule, &str)> = Vec::new();
     if total > 0
@@ -354,12 +370,9 @@ pub(crate) fn targets<'a>(
         && options.hardware.is_none()
         // Cached MP4 samples also reach the packet muxes. A ladder needs
         // actual source images, which a cached WebM leader can skip.
-        // Kept::new never replays video for an audio-only job.
+        // Audio-only jobs never read encoded video from the attached cache.
         && (options.kept.is_none() || job.output.format == OutputFormat::Av1 || job.output.format.is_audio_only())
-        && options.storage.is_none()
-        && options.overflow.is_empty()
         && job.sink.is_none()
-        && job.accel.is_none()
         && fresh(job.path)
     {
         for &(output, path) in followers.iter().take(MAX_FOLLOWERS) {
