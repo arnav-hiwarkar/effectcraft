@@ -750,14 +750,19 @@ impl VtEncoder {
         // again unless CoreVideo hands it out on a fresh pool acquisition.
         drop(buffer);
         self.submitted += 1;
-        // The first compressed frame carries the parameter sets; later ones may wait their turn.
-        let mut packets = self.drain()?;
-        if let Some(i) = self.queue.force_through(self.submitted, self.returned) {
+        // Count callbacks before deciding to block. A failure in the queue
+        // will be reported by drain. Never hold this mutex across a VT call.
+        let ready = if self.limit.is_some() && self.queue.required(self.submitted).is_some() {
+            self.session.shared.out.lock().unwrap_or_else(PoisonError::into_inner).len() as u64
+        } else {
+            0
+        };
+        if let Some(i) = self.queue.force_through(self.submitted, self.returned + ready) {
             let until = cm_time(time(i)?, self.config.timescale);
             // SAFETY: the session is valid.
             require(unsafe { self.session.session.complete_frames(until) }, "to finish earlier frames")?;
-            packets.extend(self.drain()?);
         }
+        let packets = self.drain()?;
         self.queue.check(self.submitted, self.returned)?;
         if self.submitted == 1 {
             self.confirm()?;

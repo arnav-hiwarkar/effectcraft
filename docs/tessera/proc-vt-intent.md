@@ -143,3 +143,30 @@ five whole exports per pair, with startup, probe, drain and publication.
 Report calibration cost separately, cold and warm medians, geometric mean,
 worst regression and refusals. Retain software if the whole export loses.
 No device result or speedup is claimed here.
+
+## Testing asynchronous input depth
+
+The standalone Mac helper reads `EFFECTCRAFT_VT_ASYNC_DEPTH` at startup.
+Leave it unset for the existing four-picture control. Set an integer from
+1 through 8 for the experiment. For example, set it to 4 to isolate the
+pool and callback policy before trying 8 on the same calibrated job.
+This is the maximum number of pictures still owed after a frame reply.
+The helper reports it in `encode.opened.delay`. Reordering remains zero.
+
+The experiment requires a session pool with IOSurface backing. CoreVideo
+can recycle a buffer once its owners release it. The helper requests a
+fresh allocation only below a threshold of depth plus one. If the pool
+refuses because it reached the threshold and pictures are outstanding,
+the helper drains once and retries once. Persistent exhaustion fails the
+job. Frame zero still has to supply the announced configuration. Check
+hardware acceptance and final sample totals, including the flush.
+
+A depth of 8 allows nine sources during submission. At 3840×2160 their
+active planes alone occupy about 112 MB for NV12 or 224 MB for P010.
+Driver storage, pitch, packets and the host exchange file are additional.
+This path still transfers the input through the exchange file. Scheduling
+can change compressed bytes. Repeat the matched-size and decoded-quality
+checks above for every depth. Reject a depth for pool starvation, timeout,
+order or quality failure, or no whole-export gain. A producer already
+slower than the encoder may see no gain. The queue test uses simulated
+ticks and cannot establish a hardware speedup.

@@ -300,6 +300,45 @@ mod helper {
         record(config.codec, trial.parameter_sets())
     }
 
+    // A VM can have CoreVideo pools but no VT hardware. Exercise every
+    // profile that passes the unchanged control probe and report refusals.
+    #[test]
+    fn asynchronous_streams_preserve_the_control_profiles_and_frame_order() -> Result<(), String> {
+        let control = Queue::parse(None)?;
+        let queue = Queue::parse(Some("8"))?;
+        for codec in VtCodec::ALL {
+            let config = Launch::Legacy(None).probe(codec).unwrap();
+            if let Err(reason) = trial_record(config, control) {
+                eprintln!("{codec:?} hardware control unavailable: {reason}");
+                continue;
+            }
+            let announced = trial_record(config, queue)?;
+            let mut encoder = VtEncoder::new(config, queue)?;
+            let mut packets = Vec::new();
+            let picture = Picture::from(config);
+            let count = 3 * queue.delay() + 1;
+            for index in 0..count {
+                let mut plane = picture.grey();
+                plane[0] = 64 + index as u8;
+                packets.extend(encoder.encode(index, Input::Planar(plane))?);
+                if index == 0 {
+                    assert_eq!(record(codec, encoder.parameter_sets())?, announced);
+                }
+                assert!(encoder.pending() <= queue.delay());
+            }
+            packets.extend(encoder.flush()?);
+            encoder.confirm()?;
+            assert_eq!(packets.len() as u64, count);
+            assert!(packets[0].key);
+            for (index, packet) in packets.iter().enumerate() {
+                assert_eq!(packet.pts, index as i64 * i64::from(config.frame_duration));
+                assert_eq!(packet.pts, packet.dts);
+            }
+            eprintln!("{codec:?} hardware streamed and drained {count} pictures");
+        }
+        Ok(())
+    }
+
     /// The `avcC` or `hvcC` record.
     fn record(codec: VtCodec, sets: Option<ParamSets>) -> Result<Vec<u8>, String> {
         let sets = sets.ok_or("VideoToolbox gave no parameter sets")?;
