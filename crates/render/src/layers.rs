@@ -1226,7 +1226,7 @@ impl<'a> Renderer<'a> {
             return Region::Empty;
         }
         // Effects that read around a pixel need the comp below beyond the layer as well.
-        let seen = self.adjustment_reach(ctx, layer).map_or(whole, |r| adjustment_input(covered, r, size));
+        let seen = self.adjustment_reach(ctx, layer, true).map_or(whole, |r| adjustment_input(covered, r, size));
         let (width, height) = (seen.x1 - seen.x0, seen.y1 - seen.y0);
         let canvas = canvas.image();
         let (ox, oy) = self.out_offset();
@@ -1292,7 +1292,7 @@ impl<'a> Renderer<'a> {
     /// Shared with accelerators implementing the same pointwise, Gaussian and
     /// box kernels as the CPU. Only prepare coverage for small generated
     /// sources. No backdrop read or effect execution during admission.
-    pub fn adjustment_window(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<AdjustmentWindow> {
+    pub fn adjustment_window(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<AdjustmentRegion> {
         // Check the provider as well. A tiny adjustment can otherwise bring
         // a full-resolution matte back to the CPU just to save a small mix.
         let small_solid = |l: &Layer| {
@@ -1327,17 +1327,19 @@ impl<'a> Renderer<'a> {
         // This also preserves CPU shutter weights, mask trimming and matte
         // inversion outside the provider's own support.
         let cpu = self.with_accel(None);
-        let reach = cpu.adjustment_reach(ctx, layer)?;
+        // The GPU stack has no canvas origin for procedural noise. Keep
+        // those effects on its ordinary full-size input.
+        let reach = cpu.adjustment_reach(ctx, layer, false)?;
         let matte = cpu.adjustment_matte(ctx, layer, size)?;
         let covered = matte.rect();
         let input = adjustment_input(covered, reach, size);
         let alpha = matte.image.data.iter().map(|p| p[3]).collect();
-        Some(AdjustmentWindow { covered, input, alpha })
+        Some(AdjustmentRegion { covered, input, alpha })
     }
 
     /// How many pixels of the comp below, around each it changes, the adjustment layer's effects
     /// read. `None`: any, or it matters where they are. (An accelerator's blurs have their own reach.)
-    fn adjustment_reach(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u32> {
+    fn adjustment_reach(&self, ctx: &EvalCtx, layer: &Layer, windowed_noise: bool) -> Option<u32> {
         if cache::pointwise(layer) {
             return Some(0);
         }
@@ -1354,7 +1356,7 @@ impl<'a> Renderer<'a> {
                 return Some(reach);
             }
             let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
-            if effectcraft_effects::noise_accepts_window(effect, &params, self.opts.scale) {
+            if windowed_noise && effectcraft_effects::noise_accepts_window(effect, &params, self.opts.scale) {
                 noise = true;
                 return Some(reach);
             }
@@ -1486,7 +1488,7 @@ impl<'a> Renderer<'a> {
 
 /// A Normal adjustment's output coverage and the backdrop it needs. Both
 /// rectangles are in canvas pixels. Alpha is tightly packed over `covered`.
-pub struct AdjustmentWindow {
+pub struct AdjustmentRegion {
     pub covered: color::PxRect,
     pub input: color::PxRect,
     pub alpha: Vec<f32>,

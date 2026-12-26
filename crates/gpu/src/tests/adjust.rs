@@ -50,6 +50,9 @@ fn adjustment_halos_add_at_the_clipped_edge_and_decline_spatial_remapping() {
     assert_eq!((twice.input.x1, twice.input.y1), (97, 61));
     let unsupported = edge_adjustment(BitDepth::Bpc32, &[("ec.distort.rollingshutterrepair", vec![])]);
     assert!(plan(&unsupported).is_none());
+    // Only the CPU stack carries a canvas origin for its noise generator.
+    let noise = edge_adjustment(BitDepth::Bpc32, &[("ec.noise.noise", vec![("amount", n(30.0))])]);
+    assert!(plan(&noise).is_none());
     let mut screen = edge_adjustment(BitDepth::Bpc32, &[]);
     let adj = screen.p.comp_mut(screen.cid).unwrap().layers.find_mut(|l| l.switches.adjustment).unwrap();
     adj.blend_mode = effectcraft_color::BlendMode::Screen;

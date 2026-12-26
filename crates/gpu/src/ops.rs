@@ -223,7 +223,7 @@ pub(crate) fn adjust_window(
     e: &mut Enc,
     canvas: &GpuImage,
     adjusted: &GpuImage,
-    window: &effectcraft_render::AdjustmentWindow,
+    window: &effectcraft_render::AdjustmentRegion,
     opacity: f32,
     levels: Option<f32>,
 ) -> GpuImage {
