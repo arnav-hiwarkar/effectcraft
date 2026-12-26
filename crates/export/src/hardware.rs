@@ -17,9 +17,11 @@ use craft_media::isobmff::{AvcConfig, HevcConfig, HevcSps, SampleEntry};
 use effectcraft_project::BitDepth;
 use effectcraft_project::render_queue::{Channels, CodecProfile, FieldRender, H264Preset, OutputFormat, RateControlMode};
 use effectcraft_raster::yuv::{Frame420, Yuv420};
+use effectcraft_render::color::PxRect;
 use effectcraft_time::FrameRate;
 
 use self::headers::Headers;
+use crate::encode::priors::{Confidence, Priors, SolidPrior, Transition};
 use crate::encode::{Codes, Input, Packet, Pixels, VideoEncoder, planes_mismatch, tag_nclx_limited};
 use crate::{Cx, ExportError, Result};
 
@@ -106,6 +108,27 @@ pub trait HardwareJob: Send {
     /// `pts >= dts` (0: decoded in presentation order).
     fn reorder(&self) -> u32;
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<()>;
+    /// Submit Y/U/V once with optional analytic advice for this display index.
+    /// Both success values consume the frame. Return true only for actual use
+    /// of advice. An error ends the job, even if input was already consumed.
+    ///
+    /// Region is half-open in the opened picture. Motion points to the preceding
+    /// display sample in quarter pixels (right/down positive, `[0, 0]` for still).
+    /// That sample may be absent from the reference list. Keep advice bound to
+    /// the input through reorder. Never force a key, reference, QP or skip.
+    /// Preserve ordinary decisions and decline unless the provider supports it.
+    fn submit_with_priors(
+        &mut self,
+        [y, u, v]: [&[u8]; 3],
+        _index: u64,
+        _region: Option<PxRect>,
+        _motion_qpel: Option<[i16; 2]>,
+        _possible_cut: bool,
+        _qp_delta: Option<i8>,
+    ) -> Result<bool> {
+        self.submit(y, u, v)?;
+        Ok(false)
+    }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>>;
     /// End the stream and return the rest of it.
     fn finish(&mut self) -> Result<Vec<HardwarePacket>>;
@@ -264,6 +287,28 @@ impl Hardware<'_> {
     }
 }
 
+/// Only the analytic model describes prepared planes. A sampled RGBA
+/// prefix is never evidence about a hardware reference or its chroma.
+fn analytic_prior(hints: &Priors, index: u64, size: (u32, u32)) -> Option<SolidPrior> {
+    let source = hints.source?;
+    if hints.index != index || hints.size != size || !matches!(source.confidence, Confidence::Analytic) || (index == 0 && source.transition.is_some()) {
+        return None;
+    }
+    if let Some(r) = source.region {
+        if r.x0 >= r.x1 || r.y0 >= r.y1 || r.x1 > size.0 || r.y1 > size.1 || source.qp_delta.is_some_and(|q| q != -1) {
+            return None;
+        }
+    } else if source.qp_delta.is_some() || source.transition != Some(Transition::PossibleCut) {
+        return None;
+    }
+    if let Some(Transition::Motion { dx, dy }) = source.transition
+        && ((dx, dy) == (0, 0) || dx.unsigned_abs() > 256 || dy.unsigned_abs() > 256)
+    {
+        return None;
+    }
+    Some(source)
+}
+
 impl VideoEncoder for Hardware<'_> {
     fn sample_entry(&self) -> SampleEntry {
         self.entry.clone()
@@ -272,6 +317,9 @@ impl VideoEncoder for Hardware<'_> {
         Input::Yuv420(Yuv420::default())
     }
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
+        self.encode_with_priors(pixels, index, None)
+    }
+    fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
         // Even on a held frame the helper must receive its own picture and timestamp.
         if index != self.samples.submitted {
             return Err(ExportError::Encode("hardware stream skipped or repeated a frame index".into()));
@@ -279,7 +327,22 @@ impl VideoEncoder for Hardware<'_> {
         let frame = pixels.planes(8, self.width, self.height)?;
         let Frame420::Bits8(p) = &*frame else { return Err(planes_mismatch()) };
         self.samples.submitted += 1;
-        self.job.submit(&p.y, &p.u, &p.v)?;
+        if let Some(source) = hints.and_then(|h| analytic_prior(h, index, (self.width, self.height))) {
+            let motion = match source.transition {
+                Some(Transition::Motion { dx, dy }) => Some([dx, dy]),
+                Some(Transition::Still) => Some([0, 0]),
+                _ => None,
+            };
+            let cut = source.transition == Some(Transition::PossibleCut);
+            let used = self.job.submit_with_priors([&p.y, &p.u, &p.v], index, source.region, motion, cut, source.qp_delta)?;
+            let outcome = if used { "provider-reported use" } else { "declined by provider" };
+            log::debug!(target: "effectcraft_export", "hardware prior index={index} {outcome}");
+        } else {
+            if hints.is_some() {
+                log::debug!(target: "effectcraft_export", "hardware prior index={index} declined=invalid-or-unsupported");
+            }
+            self.job.submit(&p.y, &p.u, &p.v)?;
+        }
         let packets = self.job.take_packets()?;
         self.checked(packets, false)
     }
@@ -463,6 +526,33 @@ fn picture(codec: HardwareCodec, sample: &[u8]) -> std::result::Result<bool, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_advice_is_bound_to_the_input_and_a_representable_transition() {
+        let size = (64, 48);
+        let region = PxRect { x0: 1, y0: 2, x1: 64, y1: 48 };
+        let solid = SolidPrior {
+            layer: effectcraft_project::LayerId(1),
+            region: Some(region),
+            transition: Some(Transition::Motion { dx: -4, dy: 0 }),
+            qp_delta: Some(-1),
+            confidence: Confidence::Analytic,
+        };
+        let prior = |source, index| Priors { index, size, source: Some(source), repeated_rows: None };
+        let hints = prior(solid, 8);
+        assert_eq!(analytic_prior(&hints, 8, size).and_then(|s| s.transition), solid.transition);
+        assert!(analytic_prior(&hints, 9, size).is_none());
+        assert!(analytic_prior(&hints, 8, (128, 48)).is_none());
+        assert!(analytic_prior(&prior(solid, 0), 0, size).is_none());
+        for invalid in [
+            SolidPrior { region: Some(PxRect { x1: 65, ..region }), ..solid },
+            SolidPrior { transition: Some(Transition::Motion { dx: i16::MIN, dy: 0 }), ..solid },
+            SolidPrior { region: None, ..solid },
+            SolidPrior { confidence: Confidence::Sampled, ..solid },
+        ] {
+            assert!(analytic_prior(&prior(invalid, 8), 8, size).is_none());
+        }
+    }
 
     fn sample(nals: &[&[u8]]) -> Vec<u8> {
         nals.iter().flat_map(|n| (n.len() as u32).to_be_bytes().into_iter().chain(n.iter().copied())).collect()
