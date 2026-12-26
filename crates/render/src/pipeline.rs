@@ -152,7 +152,7 @@ const MAX_SOLID_LAYERS: usize = u64::BITS as usize;
 // These two built-in effects read only their own pixels. In particular,
 // accepting an arbitrary effect here could hide a required footage error.
 // The caller rejects animated properties and expressions on the whole layer.
-fn local_solid_blurs(layer: &Layer) -> bool {
+pub(super) fn local_blur_stack(layer: &Layer) -> bool {
     use effectcraft_project::{GroupKind, Node};
 
     let Some(effects) = layer.effects() else { return true };
@@ -1147,7 +1147,7 @@ impl<'a> Renderer<'a> {
                     || layer.layer_styles().is_some()
                     || layer.masks().is_some_and(|m| !m.children.is_empty())
                     || layer.props.any_animated()
-                    || (layer.effects().is_some_and(|fx| !fx.children.is_empty()) && !(allow_local_blurs && local_solid_blurs(layer)))
+                    || (layer.effects().is_some_and(|fx| !fx.children.is_empty()) && !(allow_local_blurs && local_blur_stack(layer)))
                     || !s.color.iter().all(|v| v.to_bits() <= 1.0f32.to_bits())
                 {
                     return false;
