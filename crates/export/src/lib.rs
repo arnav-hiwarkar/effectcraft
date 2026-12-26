@@ -51,6 +51,7 @@ pub mod lattice;
 mod out;
 mod pipeline;
 pub mod plan;
+mod png_cycle;
 mod prior;
 mod reuse;
 #[doc(hidden)]
@@ -524,9 +525,10 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     };
     cx.check_replacement_room(f0, st.total)?;
     let window = admission::admit(cx, comp, st.total);
-    // All frames in a batch borrow the same previous PNG. Budget a second
-    // pair until every write has succeeded and the replacement can take over.
-    let mut reuse = reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames);
+    // A certified multi-picture period and the adjacent RGBA slot are mutually
+    // exclusive. Otherwise keep the normal per-batch slot and hold behavior.
+    let mut cycle = png_cycle::Cycle::new(cx, comp, st.total);
+    let mut reuse = if cycle.is_none() { reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames) } else { None };
     let mut held: Option<reuse::HeldFile> = None;
     let mut previous_single = None;
     let stream = kept::Stream::new(cx, comp, kept::StreamPlan::independent(st.total), String::new);
@@ -536,9 +538,30 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     let mut bytes = 0u64;
     let mut i = 0;
     while i < st.total {
-        // (finished pictures count towards the frames held at once, too; the compositor is chosen
-        // by timing the first frames, which takes all of them)
-        let end = (i + cx.choice().and_then(|_| cx.cpu_cap()).map_or(window.frames, |cap| window.frames.min(cap.max(1) as u64))).min(st.total);
+        if cycle.as_ref().is_some_and(|store| i == store.frames()) {
+            let seed = cycle.take();
+            if cx.sound()
+                && let Some(files) = seed.as_ref().and_then(png_cycle::Cycle::complete)
+            {
+                while i < st.total {
+                    for data in &files {
+                        if cx.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
+                            return Err(ExportError::Cancelled);
+                        }
+                        let path = sequence_path(cx.path, f0 + i as i64);
+                        bytes += cx.timed(pipeline::Stage::Render, || cx.write_frame(&cx.place(&path, data.len() as u64), data))?;
+                        st.advance(1)?;
+                        i += 1;
+                    }
+                }
+                break;
+            }
+            // No complete seed. Leave the frames already delivered in place
+            // and resume at the first missing output without retaining bytes.
+        }
+        // Auto settles after the initial batch. Never render past the seed boundary.
+        let limit = cycle.as_ref().map_or(st.total, png_cycle::Cycle::frames);
+        let end = (i + cx.choice().and_then(|_| cx.cpu_cap()).map_or(window.frames, |cap| window.frames.min(cap.max(1) as u64))).min(limit);
         let mut ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
         if let Some(stream) = stream.as_ref().filter(|_| !earlier.is_empty()) {
             // Files an earlier export kept are written as they are.
@@ -610,6 +633,10 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         let kept = std::sync::OnceLock::new();
         let last_run = runs.last().filter(|(_, run)| run.len() > 1 || seed).and_then(|(key, run)| Some(((*key)?, *run.first()?)));
         let keep = |k: u64, data: Vec<u8>| {
+            if let Some(store) = &cycle {
+                store.keep(run_of(k), data);
+                return;
+            }
             if let Some((key, first)) = last_run
                 && first == k
                 && let Some(file) = reuse::HeldFile::new(key, data, seed, cx)
