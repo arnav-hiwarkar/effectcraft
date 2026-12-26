@@ -12,8 +12,8 @@
 //! effectcraft-cli get <comp> <layer> <path> [--time S]        read a property
 //! effectcraft-cli set <comp> <layer> <path> <value> [--time S] [--expression E]
 //! effectcraft-cli render-frame [--comp C] [--time S|--frame N] [--max-side PX|--scale K] [--out F.png] [--transparent]
-//! effectcraft-cli render [--comp C] --out FILE [--format h264|hevc|av1|prores|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff] [--start S] [--end S]
-//!     [--work-area] [--fps N] [--resolution full|half|third|quarter|K] [--quality best|draft] [--channels rgb|rgba]
+//! effectcraft-cli render [--comp C] --out FILE [--format h264|hevc|av1|prores|uncompressed|webm|png|png-libdeflate|qoi|jxl|jpeg|tiff|exr|tga|gif|wav|aiff] [--start S] [--end S]
+//!     [--work-area] [--fps N] [--resolution full|half|third|quarter|K] [--quality best|draft] [--channels rgb|rgba|alpha] [--still-depth 8|16]
 //!     [--video-helper API=ABSOLUTE_PATH]... [--vt-quality-permille 1..1000]
 //!     [--jpeg-quality N] [--bitrate KBPS] [--prores proxy|lt|standard|hq|4444|4444xq] [--audio auto|on|off]
 //!     [--profile main|main10] [--level auto|4.1] [--rate-control bitrate|quality] [--video-quality 1-100]
@@ -126,18 +126,19 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
   set <comp> <layer> <path> <value> [--time S] [--expression E]
   render-frame [--comp C] [--time S | --frame N] [--max-side PX | --scale K] [--out F.png] [--transparent]
   render [--comp C] --out FILE [--format F] [--start S] [--end S] [--work-area] [--fps N]
-         [--resolution full|half|third|quarter|K] [--quality best|draft] [--channels rgb|rgba]
+         [--resolution full|half|third|quarter|K] [--quality best|draft] [--channels rgb|rgba|alpha] [--still-depth 8|16]
          [--video-helper API=ABSOLUTE_PATH]... [--vt-quality-permille 1..1000]
          [--jpeg-quality N] [--bitrate KBPS] [--prores PROFILE] [--audio auto|on|off]
          [--profile main|main10] [--level auto|4.1] [--rate-control bitrate|quality] [--video-quality N]
          [--keyint FRAMES] [--webm-codec vp9|av1] [--audio-bitrate KBPS] [--opus-app audio|voice]
          [--exr-compression C] [--exr-depth half|float] [--allow-missing] [--disk-cache DIR] | --queue
-                                           (formats h264|hevc|av1|prores|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff;
+                                           (formats h264|hevc|av1|prores|uncompressed|webm|png|png-libdeflate|qoi|jxl|jpeg|tiff|exr|tga|gif|wav|aiff;
                                            --profile..--video-quality: HEVC / AV1, --keyint: H.264 / HEVC / AV1 / WebM;
                                            --audio-bitrate/--opus-app: WebM Opus only (MP4 AAC targets 160 kbps per channel);
                                            --exr-compression none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab
                                            (default zip; pxr24 on float, b44/b44a on half and dwaa/dwab are lossy),
-                                           --exr-depth (default float): OpenEXR)
+                                           --exr-depth (default float): OpenEXR,
+                                           --still-depth (default 8): PNG, JPEG XL and TIFF)
                                            a relative --out is relative to the working directory
                                            --allow-missing: render an item whose footage is missing or unreadable
                                            anyway (it fails with exit 1 otherwise)
@@ -278,6 +279,7 @@ const VALUED: &[&str] = &[
     "--opus-app",
     "--exr-compression",
     "--exr-depth",
+    "--still-depth",
     "--disk-cache",
     // mcp
     "--automation-read-root",
@@ -1244,6 +1246,9 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
             if let Some(v) = args.opt(flag) {
                 p[key] = json!(v);
             }
+        }
+        if let Some(depth) = args.opt("--still-depth") {
+            p["stillBitDepth"] = json!(depth.parse::<u32>().map_err(|_| Failure::Error("--still-depth expects 8 or 16".into()))?);
         }
         if let Some(v) = args.num("--jpeg-quality")? {
             p["quality"] = json!(v);

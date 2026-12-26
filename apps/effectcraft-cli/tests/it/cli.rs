@@ -516,7 +516,7 @@ fn render_errors_name_the_cli_command_and_keep_the_format_choices() {
     let (code, result) = run_json(&args);
     assert_eq!(code, 1);
     let message = result["error"].as_str().unwrap();
-    assert_eq!(message, "render: invalid parameters: format: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff");
+    assert_eq!(message, "render: invalid parameters: format: h264|hevc|av1|prores|uncompressed|webm|png|png-libdeflate|qoi|jxl|jpeg|tiff|exr|tga|gif|wav|aiff");
     let plain = bin().env_remove("EFFECTCRAFT_HELPERS").args(args).output().unwrap();
     assert_eq!(plain.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&plain.stderr);
@@ -1636,6 +1636,45 @@ fn render_disk_cache_reuses_an_earlier_export() {
     let (first, frames, reused) = render();
     assert_eq!(reused, 0);
     assert!(render() == (first, frames, frames));
+}
+
+#[test]
+fn render_lossless_sequences_keep_the_requested_writer_and_depth() {
+    let root = tmp("lossless-sequences");
+    std::fs::create_dir_all(&root).unwrap();
+    let render = |format: &str, extension: &str, depth: Option<&str>| {
+        let path = root.join(format!("{format}_[#####].{extension}"));
+        let mut args = vec![
+            "render",
+            "--demo",
+            "--resolution",
+            "quarter",
+            "--end",
+            "0.01",
+            "--channels",
+            "rgba",
+            "--format",
+            format,
+            "--out",
+            path.to_str().unwrap(),
+        ];
+        if let Some(bits) = depth {
+            args.extend(["--still-depth", bits]);
+        }
+        let reply = ok_json(&args);
+        assert_eq!(reply["rendered"].as_array().unwrap().len(), 1);
+        std::fs::read(root.join(format!("{format}_00000.{extension}"))).unwrap()
+    };
+    let ordinary = render("png", "png", Some("16"));
+    let native = render("png-libdeflate", "png", Some("16"));
+    let expected = image::load_from_memory(&ordinary).unwrap();
+    let decoded = image::load_from_memory(&native).unwrap();
+    assert_eq!(decoded.color(), image::ColorType::Rgba16);
+    assert_eq!((decoded.width(), decoded.height()), (expected.width(), expected.height()));
+    assert!(decoded.as_bytes() == expected.as_bytes());
+    assert!(render("qoi", "qoi", None).starts_with(b"qoif"));
+    assert!(render("jxl", "jxl", Some("16")).starts_with(&[0xff, 0x0a]));
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// `render --exr-compression C --exr-depth half` writes OpenEXR frames with that compression and

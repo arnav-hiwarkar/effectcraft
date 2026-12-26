@@ -1,6 +1,8 @@
 //! Compare identical image sequence exports in fresh processes with
 //! one feature switched off and on. The generator models a device on CPU.
-//! Usage: sequence_probe <new directory> <mode> [scene] [4k]
+//! Usage: sequence_probe <new directory> <mode> [scene] [odd|hd|4k] [frames]
+//! Compare png, png-libdeflate, jxl and qoi. Default RGBA, optional -rgb or
+//! -matte suffix, then optional 16 for deep storage (e.g. jxl-matte16).
 //! Generator scenes: moving, fixed, cut, opaque, grain and heavy.
 //! Queue scenes: cards, pulse, covered, title and footage. These exercise
 //! the CPU compositor with shared layer caches and a fresh disk cache.
@@ -68,26 +70,26 @@ impl Accelerator for Generator {
     }
 }
 
-/// Thirty-one frames exercise ten complete 3-pose periods and one extra
+/// The default thirty-one frames exercise ten complete 3-pose periods and one extra
 /// frame. A one-frame exception at the very end must defeat the proof.
 /// The plate is generated here and decoded by the normal media pool.
-fn queue(scene: &str, (w, h): (u32, u32), path: &str, output: &OutputModule) -> Result<effectcraft_export::Report, Box<dyn std::error::Error>> {
+fn queue(scene: &str, (w, h): (u32, u32), frames: i64, path: &str, output: &OutputModule) -> Result<effectcraft_export::Report, Box<dyn std::error::Error>> {
     let scratch = tempfile::tempdir()?;
     let layers = LayerCache::new(64 << 20);
     let disk = DiskCache::open(scratch.path().join("cache"), 128 << 20)?;
     let mut project = Project::default();
     project.settings.bit_depth = BitDepth::Bpc8;
-    let mut comp = Comp::new(w, h, RATE, RATE.tick_of(31));
+    let mut comp = Comp::new(w, h, RATE, RATE.tick_of(frames));
     let size = (w / 4, h / 3);
     let solid = Solid { color: [0.95, 0.3, 0.1], width: size.0, height: size.1, pixel_aspect: 1.0 };
     let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
     let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, size, None);
-    card.props.prop_mut("transform/position").ok_or("missing position")?.keys = (0..31)
+    card.props.prop_mut("transform/position").ok_or("missing position")?.keys = (0..frames)
         .map(|i| {
             let x = match scene {
-                "pulse" if i == 30 => 0.625,
+                "pulse" if i + 1 == frames => 0.625,
                 "cards" | "pulse" => (i % 3 + 1) as f64 / 4.0,
-                _ => 0.2 + 0.02 * i as f64,
+                _ => 0.2 + 0.6 * i as f64 / (frames - 1).max(1) as f64,
             };
             Keyframe::new(RATE.tick_of(i), Value::Vec3([x * f64::from(w), f64::from(h) * 0.5, 0.0]))
         })
@@ -172,29 +174,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !cpu && !matches!(scene.as_str(), "moving" | "fixed" | "cut" | "opaque" | "grain" | "heavy") {
         return Err("invalid scene".into());
     }
-    let (size, frames) = match args.next().as_deref() {
-        Some("4k") => ((3840, 2160), 4),
-        None => ((641, 359), if scene == "fixed" || scene == "opaque" { 24 } else { 8 }),
-        _ => return Err("expected 4k or no size argument".into()),
+    let size = match args.next().as_deref() {
+        Some("4k") => (3840, 2160),
+        Some("hd") => (1920, 1080),
+        Some("odd") | None => (641, 359),
+        _ => return Err("expected odd, hd or 4k".into()),
     };
-    let (format, channels, extension) = match mode.as_str() {
-        "rgb" => (OutputFormat::PngSequence, Channels::Rgb, "png"),
-        "matte" | "matte16" => (OutputFormat::PngSequence, Channels::Alpha, "png"),
-        "deep" => (OutputFormat::PngSequence, Channels::Rgba, "png"),
-        "exr" => (OutputFormat::ExrSequence, Channels::Rgba, "exr"),
-        "exr-matte" => (OutputFormat::ExrSequence, Channels::Alpha, "exr"),
-        "tga" => (OutputFormat::TargaSequence, Channels::Rgba, "tga"),
-        "tga-rgb" => (OutputFormat::TargaSequence, Channels::Rgb, "tga"),
-        "tga-matte" => (OutputFormat::TargaSequence, Channels::Alpha, "tga"),
-        _ => return Err("invalid output mode".into()),
+    let frames = match args.next() {
+        Some(n) => n.parse::<i64>()?,
+        None if cpu => 31,
+        None if size.0 == 3840 => 4,
+        None if scene == "fixed" || scene == "opaque" => 24,
+        None => 8,
     };
+    if !(1..=4096).contains(&frames) || args.next().is_some() {
+        return Err("expected a frame count from 1 to 4096".into());
+    }
+    let token = mode.strip_suffix("16").unwrap_or(&mode);
+    let (format, channels) = match token {
+        "rgb" => (OutputFormat::PngSequence, Channels::Rgb),
+        "matte" => (OutputFormat::PngSequence, Channels::Alpha),
+        "deep" => (OutputFormat::PngSequence, Channels::Rgba),
+        base => {
+            let (name, channels) = if let Some(name) = base.strip_suffix("-matte") {
+                (name, Channels::Alpha)
+            } else if let Some(name) = base.strip_suffix("-rgb") {
+                (name, Channels::Rgb)
+            } else {
+                (base, Channels::Rgba)
+            };
+            let format = OutputFormat::from_name(name).filter(|f| f.is_sequence()).ok_or("invalid output mode")?;
+            (format, channels)
+        }
+    };
+    let extension = format.extension();
+    let deep = token != mode || mode == "deep";
+    if deep && !format.integer_still_depth() {
+        return Err("this mode has no 16-bit integer writer".into());
+    }
     std::fs::create_dir(&dir)?;
     let path = dir.join(format!("frame_[####].{extension}")).to_string_lossy().into_owned();
     let mut output = OutputModule { channels, ..OutputModule::for_format(format) };
-    if mode == "deep" || mode == "matte16" {
+    if deep {
         output.still_bit_depth = StillBitDepth::Bpc16;
     }
-    let report = if cpu { queue(&scene, size, &path, &output)? } else { generated(scene, size, frames, &path, &output)? };
+    let report = if cpu { queue(&scene, size, frames, &path, &output)? } else { generated(scene, size, frames, &path, &output)? };
     let timing = report.timing;
     println!("{mode} {} {} {:.9} {}", report.frames, report.bytes, timing.wall_seconds, timing.encoder);
     Ok(())

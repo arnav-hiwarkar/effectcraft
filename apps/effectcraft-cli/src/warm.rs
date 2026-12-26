@@ -71,6 +71,7 @@ fn job(raw: &[String]) -> Result<Args, String> {
             | "--opus-app"
             | "--exr-compression"
             | "--exr-depth"
+            | "--still-depth"
             | "--gpu"
             | "--progress"
             | "--vt-quality-permille" => {}
