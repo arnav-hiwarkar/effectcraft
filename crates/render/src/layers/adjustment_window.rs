@@ -1,0 +1,86 @@
+//! Coverage for a bounded adjustment on a device-resident backdrop.
+//! Placement and matte sampling use the very same raster path as draw_adjustment.
+use effectcraft_project::GroupKind;
+
+use super::{BlendMode, Buf, EvalCtx, Image, Layer, LayerSource, Placement, Renderer, cache, color::PxRect};
+
+impl Renderer<'_> {
+    /// The trimmed coverage image, its absolute rectangle, and the rectangle
+    /// of backdrop pixels needed by the GPU effect stack. An empty image means
+    /// that no pixel is covered. None requests ordinary whole-canvas rendering.
+    pub fn adjustment_window(
+        &self,
+        ctx: &EvalCtx,
+        layer: &Layer,
+        size: (u32, u32),
+        foot: &Buf,
+        placement: &Placement,
+    ) -> Option<(Image, PxRect, PxRect)> {
+        let independent = |l: &Layer| {
+            matches!(l.source, LayerSource::Solid { .. }) && self.independent_2d(ctx, l) && !l.props.any_prop(&mut |p| p.has_expression())
+        };
+        if !layer.switches.adjustment
+            || !matches!(layer.blend_mode, BlendMode::Normal | BlendMode::Screen)
+            || self.depth != 0
+            || self.clip.is_some()
+            || self.opts.roi.is_some()
+            || self.part.is_some()
+            || !independent(layer)
+            || !self.opts.scale.is_finite()
+            || self.opts.scale <= 0.0
+        {
+            return None;
+        }
+        // A provider with its own effects could trigger another device pass
+        // while preparing the coverage. Leave those on the existing route.
+        if let Some((m, _)) = self.track_matte(ctx, layer)
+            && (!independent(m) || m.switches.adjustment || (m.switches.effects && m.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled))))
+        {
+            return None;
+        }
+        let reach = self.device_adjustment_reach(ctx, layer)?;
+        if reach >= size.0.max(size.1) {
+            return None;
+        }
+        let crop = self.isolated_crop(size, placement, foot, 1.0)?;
+        let matte = self.trim_adjustment(ctx, layer, crop, size);
+        let covered = matte.rect();
+        let input = PxRect {
+            x0: covered.x0.saturating_sub(reach),
+            y0: covered.y0.saturating_sub(reach),
+            x1: covered.x1.saturating_add(reach).min(size.0),
+            y1: covered.y1.saturating_add(reach).min(size.1),
+        };
+        // The hybrid path uploads a fresh RGBA32F mask. Keep that transfer
+        // under 8 MiB and leave large sweeps on resident device placement.
+        let pixels = u64::from(input.x1 - input.x0) * u64::from(input.y1 - input.y0);
+        if pixels > u64::from(size.0) * u64::from(size.1) / 2 || matte.image.data.len() > 512 * 1024 {
+            return None;
+        }
+        Some((matte.image, covered, input))
+    }
+
+    /// The GPU uses the same sampled Gaussian and three box radii as
+    /// the rasterizer. Only accept their shared two-axis case. In particular
+    /// a fractional Fast Box needs a CPU interpolation between two radii.
+    fn device_adjustment_reach(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u32> {
+        let Some(fx) = layer.effects().filter(|_| layer.switches.effects) else { return Some(0) };
+        let scale = self.opts.scale;
+        fx.groups().filter(|g| g.enabled).try_fold(0u32, |sum, g| {
+            let GroupKind::Effect { effect } = &g.kind else { return None };
+            if cache::pointwise_effect(effect) {
+                return Some(sum);
+            }
+            let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
+            if params.e("dimensions") != 0 {
+                return None;
+            }
+            match effect.as_str() {
+                "ec.blur.gaussian" if (params.f("blurriness") * scale).is_finite() => {}
+                "ec.blur.fastbox" if (params.f("radius") * scale).fract() == 0.0 && params.f("iterations").is_finite() => {}
+                _ => return None,
+            }
+            sum.checked_add(effectcraft_effects::blur_reach(effect, &params, scale)?)
+        })
+    }
+}

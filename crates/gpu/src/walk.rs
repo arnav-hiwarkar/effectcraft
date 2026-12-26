@@ -17,6 +17,8 @@ use effectcraft_time::Tick;
 use crate::context::{Enc, GpuImage};
 use crate::ops;
 
+mod adjustment;
+
 /// Full output dimensions for the YUV encoder, which only accepts whole frames.
 pub(crate) fn frame_size(r: &Renderer, comp_id: ItemId, t: Tick) -> Option<(u32, u32)> {
     let ctx = r.eval_ctx(comp_id, t)?;
@@ -574,17 +576,23 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
     let opacity = r.layer_opacity(ctx, layer);
     let Some(foot) = r.adjustment_footprint(ctx, layer) else { return Some(()) };
     let (w, h) = (canvas.width, canvas.height);
-    let matte = place(e, r, ctx, layer, &foot, &e.zeros(w, h), BlendMode::Normal, 1.0, None)?;
-    let matte = track_matte(e, r, ctx, layer, matte, None)?;
-    let pipe = r.pipe();
-    // Effects run in the working space, not the linear blending space.
-    let below = match pipe.from_blend() {
-        Some(c) => ops::convert(e, canvas, &c),
-        None => canvas.clone(),
+    let matte = if foot.img.is_empty() {
+        e.zeros(w, h)
+    } else {
+        // Keep one placement even on refusal. A transform may read an expression.
+        let at = r.placement(ctx, layer, &foot);
+        if !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_ADJUST_CROP").is_ok_and(|v| v == "1") {
+            if let Some(window) = r.adjustment_window(ctx, layer, (w, h), &foot, &at) {
+                return adjustment::draw(e, r, ctx, layer, canvas, opacity, window);
+            }
+            log::trace!(target: "effectcraft_gpu", "adjustment crop declined, using full canvas");
+        }
+        let src = e.g.upload_buf(&foot)?;
+        let clear = e.zeros(w, h);
+        place_uploaded(e, &clear, &src, &at, BlendMode::Normal, 1.0, None)
     };
-    let mut fx = crate::effects::GpuFx::new(e, below, [0.0; 2], r.opts.scale, pipe.levels);
-    r.run_effects_on(ctx, layer, true, &mut fx);
-    let (mut adjusted, offset, _) = fx.finish()?;
+    let matte = track_matte(e, r, ctx, layer, matte, None)?;
+    let (mut adjusted, offset, _) = adjustment::effects(e, r, ctx, layer, canvas, [0.0; 2])?;
     // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
     if let Some((dx, dy)) = effectcraft_effects::adjustment_crop(offset, [0.0; 2], (adjusted.width, adjusted.height), (w, h)) {
         adjusted = e.crop(&adjusted, dx, dy, w, h);
@@ -592,16 +600,7 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
     if adjusted.width != w || adjusted.height != h {
         return Some(());
     }
-    if let Some(c) = pipe.to_blend() {
-        adjusted = ops::convert(e, &adjusted, &c);
-    }
-    *canvas = if layer.blend_mode == BlendMode::Normal {
-        ops::adjust_mix(e, canvas, &adjusted, &matte, opacity)
-    } else {
-        // The adjusted comp is a layer in that mode over the comp below (#2618).
-        let iso = ops::matte(e, &adjusted, &matte, effectcraft_project::MatteKind::Alpha);
-        ops::blend_full(e, canvas, &iso, layer.blend_mode, opacity, layer.id.0 as u32, None)
-    };
+    *canvas = adjustment::mix(e, r, layer, canvas, adjusted, &matte, opacity);
     Some(())
 }
 

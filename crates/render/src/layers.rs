@@ -1,3 +1,4 @@
+mod adjustment_window;
 pub(crate) mod content;
 
 use rayon::iter::IntoParallelIterator;
@@ -1096,12 +1097,15 @@ impl<'a> Renderer<'a> {
             return Some(whole());
         }
         let Some(crop) = self.isolated_crop(size, &placement, &foot, 1.0) else { return Some(whole().trimmed()) };
-        let matte = layer.track_matte.and_then(|tm| ctx.comp.layer(tm.layer).filter(|m| m.id != layer.id).map(|m| (m, tm.kind)));
-        let (image, x, y) = match matte {
+        Some(self.trim_adjustment(ctx, layer, crop, size))
+    }
+
+    fn trim_adjustment(&self, ctx: &EvalCtx, layer: &Layer, crop: (Image, u32, u32), size: (u32, u32)) -> Coverage {
+        let (image, x, y) = match self.track_matte(ctx, layer) {
             Some(matte) => self.matte_crop(ctx, matte, crop, size),
             None => crop,
         };
-        Some(Coverage { image, x, y }.trimmed())
+        Coverage { image, x, y }.trimmed()
     }
 
     /// Consecutive full-canvas adjustments can share the same colour index.
