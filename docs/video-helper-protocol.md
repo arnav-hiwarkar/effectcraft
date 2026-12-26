@@ -167,7 +167,10 @@ Without this capability the host sends each picture in full.
   the aligned input, output and flush regions per job. If the reported delay makes the flush
   exceed that budget, the host cancels and closes the job before sending any pictures.
 - **Replies are in frame order,** `error` replies included.
-- **Control lines** are at most 1 MiB. Pictures and packets never go through the pipe.
+- **Control lines** are at most 1 MiB including any stdout prefix and the final newline.
+  The host rejects an overlong stdout line before reading its suffix as a new record.
+  The reply after the marker must be UTF-8. A driver can print other bytes before the
+  marker. EOF cannot complete an unterminated reply. Pictures and packets never go through the pipe.
 
 ### A normal job
 
@@ -244,11 +247,16 @@ dedicated to that export can instead be stopped immediately, dropping the whole 
   the `out` region), `encoder`. All of them are job errors.
 - **EffectCraft stops the helper** when it exits, closes stdout, sends a line that does not parse
   or does not fit, breaks the rules above, or misses a timeout. After 3 stops it is turned off and
-  listed in `helper_blocklist.txt` until the user retries in Settings, as for effect helpers.
+  listed in `helper_blocklist.txt`. Settings Retry clears all blocks immediately. Effect helpers
+  and the unnamed example stay blocked until Retry. A named video block expires after one
+  hour and clears its strike count. The next export must still open a fresh session.
+  An adjacent comment records the expiry for restarts. Older plain video ids acquire a
+  deadline on the first matching named lookup. The running app uses elapsed time, and the
+  remaining time restored after a clock change is capped at one hour.
   For a named adapter, failures before device selection count against the installation and
   selected provider. From `encode.open` through close, they count against that installation,
   helper version, API, device id and driver. A blocked device is skipped after hello, leaving
-  siblings available. Only opaque identifiers are persisted. Installation changes include
+  siblings available. The file holds opaque video identifiers and expiry times. Installation changes include
   the helper and configured encoder executable paths, sizes and modification times, render
   node and optional `EFFECTCRAFT_HW_DRIVER_REVISION`. Change that revision after a driver
   upgrade when the bridge advertises only “operator installation”, or retry in Settings.

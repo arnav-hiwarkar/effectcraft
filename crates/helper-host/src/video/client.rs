@@ -20,7 +20,7 @@ use super::jobs::{Jobs, MAX_BYTES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, SendError, Ve
 use super::vt;
 use super::wire::{
     Codec, Colour, ColourRange, Device, EncodeOpen, ErrorCode, HELPER_ARG, MAX_LINE, NvencCq, PictureLayout, Region, Slot, SurfaceLayout, VIDEO_VERSION,
-    VideoReply, VideoRequest, parse_with_json, request_line,
+    VideoReply, VideoRequest, parse_stdout, request_line,
 };
 use crate::blocklist;
 use crate::frames::Exchange;
@@ -399,8 +399,11 @@ impl<'a> VideoHelper<'a> {
         stop: Option<&'a AtomicBool>,
         adapter: Option<isolation::Adapter>,
     ) -> Result<Self, VideoError> {
-        let block_id = adapter.as_ref().map_or(BLOCK_ID, isolation::Adapter::launch_id);
-        if blocklist::is_blocked(block_id) {
+        let blocked = match &adapter {
+            Some(adapter) => blocklist::video_blocked(adapter.launch_id()),
+            None => blocklist::is_blocked(BLOCK_ID),
+        };
+        if blocked {
             return Err(VideoError::Helper("the video helper was turned off after it stopped 3 times; retry it in Settings".into()));
         }
         let failed = |what: &str, e: std::io::Error| VideoError::Request(format!("can't {what} the frame exchange file: {e}"));
@@ -1162,8 +1165,14 @@ impl<'a> VideoHelper<'a> {
                 log::warn!("video helper: could not wait for the killed child: {e}");
             }
         }
-        let id = self.active_device.as_deref().or_else(|| self.adapter.as_ref().map(isolation::Adapter::launch_id)).unwrap_or(BLOCK_ID);
-        if count && blocklist::note_crash(id) {
+        if !count {
+            return;
+        }
+        let blocked = match &self.adapter {
+            Some(adapter) => blocklist::note_video_crash(self.active_device.as_deref().unwrap_or_else(|| adapter.launch_id())),
+            None => blocklist::note_crash(BLOCK_ID),
+        };
+        if blocked {
             log::warn!("video helper: stopped {} times, turned off", blocklist::CRASH_LIMIT);
         }
     }
@@ -1308,24 +1317,22 @@ fn spawn(cmd: &mut Command) -> Result<Conn, String> {
                     let _ = tx.send(Line::Closed);
                     return;
                 }
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buf);
-                    match parse_with_json(&line) {
-                        Some(reply) => {
-                            let reply = reply.map(|(reply, json)| {
-                                let receipt = match &reply {
-                                    VideoReply::EncodeOpened { .. } | VideoReply::EncodeFlushed { .. } => json.to_owned(),
-                                    _ => String::new(),
-                                };
-                                Incoming { reply, receipt }
-                            });
-                            if tx.send(Line::Reply(reply)).is_err() {
-                                return;
-                            }
+                Ok(_) => match parse_stdout(&buf) {
+                    Some(reply) => {
+                        let reply = reply.map(|(reply, json)| {
+                            let receipt = match &reply {
+                                VideoReply::EncodeOpened { .. } | VideoReply::EncodeFlushed { .. } => json.to_owned(),
+                                _ => String::new(),
+                            };
+                            Incoming { reply, receipt }
+                        });
+                        let broken = reply.is_err();
+                        if tx.send(Line::Reply(reply)).is_err() || broken {
+                            return;
                         }
-                        None => log::info!("video helper: {}", line.trim_end()),
                     }
-                }
+                    None => log::info!("video helper: {}", String::from_utf8_lossy(&buf).trim_end()),
+                },
             }
         }
     });

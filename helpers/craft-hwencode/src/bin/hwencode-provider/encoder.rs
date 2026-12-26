@@ -654,6 +654,51 @@ mod tests {
     }
 
     #[test]
+    fn malformed_packet_after_the_checked_prefix_beats_a_ready_write_without_consuming_the_tail() {
+        let header = b"#tb 0: 1/30\n#codec_id 0: h264\n#dimensions 0: 128x128\n0,0,0,1,3,0x000a0006\n1,1,1,1,3,0x000a0006\n";
+        let third = b"0,2,2,1,3,0x000a0006\n";
+        let exercise = |suffix: &[u8], payload: &[u8], kind| {
+            let meta = [header.as_slice(), suffix].concat();
+            let data = [&[1, 2, 3, 1, 2, 3][..], payload].concat();
+            let mut packets = Packets::new(meta.as_slice(), data.as_slice(), false);
+            let (reader, output) = mpsc::channel();
+            let (writer, written) = mpsc::channel();
+            let terminal = ReaderEnd::default();
+            for _ in 0..2 {
+                let packet = packets.next([128, 128], [30, 1], "h264");
+                assert!(!terminal.observe(&packet));
+                reader.send(packet).unwrap();
+            }
+            let failure = packets.next([128, 128], [30, 1], "h264");
+            assert!(terminal.observe(&failure));
+            reader.send(failure).unwrap();
+            writer.send(Ok(Some(vec![42]))).unwrap();
+            let by = Instant::now() + Duration::from_secs(1);
+            let mut pending = 0..1;
+            let err = probe_write(&written, &output, &terminal, by, &mut pending, |_, packet| {
+                assert_eq!(packet.pts, 0);
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), kind);
+            assert!(pending.is_empty());
+            assert_eq!(output.try_recv().unwrap().unwrap().unwrap().pts, 1);
+        };
+        exercise(&[], &[], io::ErrorKind::UnexpectedEof);
+        for cut in 1..third.len() {
+            exercise(&third[..cut], &[1, 2, 3], io::ErrorKind::InvalidData);
+        }
+        for cut in 0..3 {
+            exercise(third, &[1, 2, 3][..cut], io::ErrorKind::UnexpectedEof);
+        }
+        for bit in 0..24 {
+            let mut bytes = [1, 2, 3];
+            bytes[bit / 8] ^= 1 << (bit % 8);
+            exercise(third, &bytes, io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
     fn delayed_probe_checks_resume_in_order_and_leave_the_drain_tail_queued() {
         let (writer, written) = mpsc::channel();
         let (reader, output) = mpsc::channel();
