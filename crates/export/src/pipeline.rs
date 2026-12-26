@@ -532,6 +532,7 @@ pub(crate) struct Cx<'a> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) frontier_pictures: Option<Arc<crate::frontier::Pictures>>,
     sequence_overlap: std::sync::atomic::AtomicU64,
+    pub(crate) sequence_repeats: std::sync::atomic::AtomicU64,
     pub(crate) matte_hits: std::sync::atomic::AtomicU64,
     pub png: std::sync::OnceLock<crate::sequence_encode::Png>,
     pub vector_failure: std::sync::OnceLock<String>,
@@ -740,6 +741,7 @@ impl<'a> Cx<'a> {
         }
         let cx = Cx {
             sequence_overlap: Default::default(),
+            sequence_repeats: Default::default(),
             matte_hits: Default::default(),
             png: Default::default(),
             vector_failure: Default::default(),
@@ -885,6 +887,10 @@ impl<'a> Cx<'a> {
                 if let Some(planned) = self.repeat_plan.get() {
                     let loaded = self.repeat_loaded.load(std::sync::atomic::Ordering::Relaxed);
                     label.push_str(&format!(", repeated groups planned {planned} frames, loaded {loaded}"));
+                }
+                let repeats = self.sequence_repeats.load(std::sync::atomic::Ordering::Relaxed);
+                if repeats > 0 {
+                    label.push_str(&format!(", {repeats} files reused within this sequence"));
                 }
                 if let Some(planned) = self.replay_plan.get() {
                     let written = self.replay_written.load(std::sync::atomic::Ordering::Relaxed);
