@@ -71,7 +71,7 @@ impl HardwareRequest {
     /// A host with multiple candidates can discard an unusable session while it still
     /// has alternatives. Export independently validates the selected job at the boundary.
     pub fn validate_configuration(&self, config: &[u8], reorder: u32) -> std::result::Result<(), String> {
-        self.configuration(config, reorder).map(drop)
+        self.configuration(config, reorder, false).map(drop)
     }
 
     /// Use the same HEVC luma QP as the built-in encoder. A bitrate
@@ -86,7 +86,7 @@ impl HardwareRequest {
     /// against the same configuration and QP policy as the movie.
     pub fn validate_cqp_probe(&self, config: &[u8], probe: &[Vec<u8>; 3]) -> std::result::Result<(), String> {
         let qp = self.hevc_cqp().ok_or("expected an HEVC quality request")?;
-        let (_, headers) = self.configuration(config, 0)?;
+        let (_, headers) = self.configuration(config, 0, false)?;
         let mut readback = Readback::default();
         for (sample, idr) in probe.iter().zip([true, false, true]) {
             if picture(self.codec, sample)? != idr {
@@ -99,7 +99,13 @@ impl HardwareRequest {
 
     /// The `av1C` record of a stream that starts with `key_sample`, checked against this request.
     pub fn av1_configuration(&self, key_sample: &[u8]) -> std::result::Result<Vec<u8>, String> {
-        obu::configuration(key_sample, self).map(|c| c.to_bytes())
+        obu::configuration(key_sample, self, false).map(|c| c.to_bytes())
+    }
+
+    /// For an explicitly selected software denoise and synthesis trial only.
+    /// Require the sequence flag. Individual frames may still omit grain.
+    pub fn av1_grain_configuration(&self, key_sample: &[u8]) -> std::result::Result<Vec<u8>, String> {
+        obu::configuration(key_sample, self, true).map(|c| c.to_bytes())
     }
 
     /// The `hvcC` record for these parameter sets (NAL units without start codes), checked against
@@ -130,13 +136,16 @@ impl HardwareRequest {
         self.validate_configuration(&config, 0).map(|()| config)
     }
 
-    fn configuration(&self, config: &[u8], reorder: u32) -> std::result::Result<(SampleEntry, Headers), String> {
+    fn configuration(&self, config: &[u8], reorder: u32, grain: bool) -> std::result::Result<(SampleEntry, Headers), String> {
         // A sample's time offset is at most two such leads, and MP4 has 31 bits for it.
         let lead = u64::from(reorder) * u64::from(self.rate[1]);
         if reorder > MAX_REORDER || lead > i32::MAX as u64 / 2 {
             return Err(format!("it reorders {reorder} frames"));
         }
-        sample_entry(config, self)
+        if grain && (self.codec != HardwareCodec::Av1 || reorder != 0) {
+            return Err("film grain requires a low-delay AV1 stream".into());
+        }
+        sample_entry(config, self, grain)
     }
 }
 
@@ -169,6 +178,11 @@ pub trait HardwareJob: Send {
     fn description(&self) -> String;
     /// Whether the encoder itself says that this job runs on video hardware.
     fn on_hardware(&self) -> bool;
+    /// True only for an explicit software recipe requiring grain signaling.
+    /// Never infer this permission from the encoder's bytes.
+    fn av1_film_grain(&self) -> bool {
+        false
+    }
     /// A provider-specific scale label and a confirmed control value in thousandths.
     /// This is a requested control, not a measure of reconstructed quality.
     fn quality_point(&self) -> Option<(&'static str, u16)> {
@@ -437,7 +451,13 @@ impl<'a> Hardware<'a> {
             return Err(why.into());
         }
         let reorder = job.reorder();
-        let (mut entry, headers) = match r.configuration(job.codec_config(), reorder) {
+        let grain = job.av1_film_grain();
+        if grain && job.on_hardware() {
+            let why = "film grain requires an explicit software recipe";
+            job.reject(why);
+            return Err(why.into());
+        }
+        let (mut entry, headers) = match r.configuration(job.codec_config(), reorder, grain) {
             Ok(entry) => entry,
             Err(e) => {
                 let why = format!("the hardware encoder's codec configuration is not usable: {e}");
@@ -603,13 +623,13 @@ impl VideoEncoder for Hardware<'_> {
 }
 
 /// The sample entry of a configuration that shows the picture asked for.
-fn sample_entry(config: &[u8], r: &HardwareRequest) -> std::result::Result<(SampleEntry, Headers), String> {
+fn sample_entry(config: &[u8], r: &HardwareRequest, grain: bool) -> std::result::Result<(SampleEntry, Headers), String> {
     if !matches!((r.codec, r.bit_depth), (_, 8) | (HardwareCodec::Hevc | HardwareCodec::Av1, 10)) {
         return Err("unsupported hardware profile depth".into());
     }
     if r.codec == HardwareCodec::Av1 {
         let c = Av1Config::parse(config).map_err(|e| e.to_string())?;
-        let own = obu::configuration(&c.config_obus, r)?;
+        let own = obu::configuration(&c.config_obus, r, grain)?;
         if c != own {
             return Err("av1C and its sequence header disagree".into());
         }
@@ -854,7 +874,7 @@ mod tests {
             let (_, [_, wrong, _]) = encode(qp + 1);
             probe[1] = wrong;
             assert!(request.validate_cqp_probe(&config, &probe).unwrap_err().contains("slice luma QP"));
-            let (_, headers) = request.configuration(&config, 0).unwrap();
+            let (_, headers) = request.configuration(&config, 0, false).unwrap();
             let mut observed = Readback::default();
             for packet in &probe {
                 headers.validate(packet, &mut observed, None).unwrap();
