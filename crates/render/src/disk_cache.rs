@@ -47,6 +47,7 @@ use effectcraft_raster::Image;
 
 use crate::reads::ReadFiles;
 
+mod encoded_read;
 #[cfg(test)]
 mod encoded_tests;
 mod entry_files;
@@ -1062,8 +1063,13 @@ impl Hash128 {
     }
 }
 
+const CHECKSUM_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
 fn checksum(data: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    checksum_extend(CHECKSUM_SEED, data)
+}
+
+fn checksum_extend(mut h: u64, data: &[u8]) -> u64 {
     for &b in data {
         h ^= b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -1635,7 +1641,7 @@ impl DiskCache {
 
     /// An entry's payload and its header's format byte.
     fn read_entry(&self, kind: Kind, key: u128) -> Option<(u8, Vec<u8>)> {
-        let entry = self.load(kind, key, &mut Vec::new(), None).map(|(format, payload)| (format, payload.to_vec()));
+        let entry = self.load(kind, key, &mut Vec::new()).map(|(format, payload)| (format, payload.to_vec()));
         match &entry {
             Some(_) => self.hit(kind, key),
             None => _ = self.misses.fetch_add(1, Ordering::Relaxed),
@@ -1647,17 +1653,13 @@ impl DiskCache {
     /// pieces, a damaged file is deleted and a missing one forgotten.
     /// Borrow the verified payload from the caller's buffer so checked reads can
     /// decode directly, without copying the compressed frame and dependency list.
-    fn load<'a>(&self, kind: Kind, key: u128, data: &'a mut Vec<u8>, max_bytes: Option<u64>) -> Option<(u8, &'a [u8])> {
+    fn load<'a>(&self, kind: Kind, key: u128, data: &'a mut Vec<u8>) -> Option<(u8, &'a [u8])> {
         if !self.contains(kind, key) {
             return None;
         }
         let path = self.path(kind, key);
         let t0 = web_time::Instant::now();
-        let bytes = match max_bytes {
-            Some(limit) => read_bounded(&path, limit),
-            None => std::fs::read(&path).ok(),
-        };
-        let Some(bytes) = bytes else {
+        let Ok(bytes) = std::fs::read(&path) else {
             if kind != Kind::Encoded {
                 self.forget(kind, key);
             }
@@ -1697,18 +1699,6 @@ impl DiskCache {
         virtual_id: Option<VirtualFileId<'_>>,
         decode: impl FnOnce(&[u8]) -> Option<T>,
     ) -> Option<(T, ReadFiles)> {
-        self.get_checked_with_limit(kind, key, format, virtual_id, None, decode)
-    }
-
-    fn get_checked_with_limit<T>(
-        &self,
-        kind: Kind,
-        key: u128,
-        format: u8,
-        virtual_id: Option<VirtualFileId<'_>>,
-        max_bytes: Option<u64>,
-        decode: impl FnOnce(&[u8]) -> Option<T>,
-    ) -> Option<(T, ReadFiles)> {
         let miss = || {
             self.misses.fetch_add(1, Ordering::Relaxed);
             None
@@ -1717,7 +1707,7 @@ impl DiskCache {
         // check below, and a drop may start meanwhile)
         let drops = self.drops_now();
         let mut data = Vec::new();
-        let Some((found, payload)) = self.load(kind, key, &mut data, max_bytes) else { return miss() };
+        let Some((found, payload)) = self.load(kind, key, &mut data) else { return miss() };
         if found != format {
             let other_frame_format = kind == Kind::Frame && (found == FORMAT_RGBA8_FILES || found == FORMAT_F16_FILES);
             if !other_frame_format {
@@ -2253,16 +2243,26 @@ impl DiskCache {
     /// Read within a batch's file allowance. Validate the expected packet
     /// count and total payload before allocating any packet buffers.
     pub fn get_encoded_with_limits(&self, key: u128, max_file: u64, packets: usize, max_payload: usize) -> Option<EncodedUnit> {
-        self.get_checked_with_limit(Kind::Encoded, key, FORMAT_ENCODED_FILES, None, Some(max_file), |body| {
-            let bytes = body.strip_prefix(&key.to_le_bytes())?;
-            let count = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
-            let headers = packets.checked_mul(13)?.checked_add(4)?;
-            if count != packets || bytes.len().checked_sub(headers)? > max_payload || *bytes.get(8)? != 1 {
-                return None;
-            }
-            decode_unit(bytes)
-        })
-        .map(|(unit, _)| unit)
+        let miss = || {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            None
+        };
+        let kind = Kind::Encoded;
+        let drops = self.drops_now();
+        if !self.contains(kind, key) {
+            return miss();
+        }
+        let t0 = web_time::Instant::now();
+        let Some((unit, files, bytes)) = encoded_read::load(&self.path(kind, key), key, max_file, packets, max_payload) else {
+            return miss();
+        };
+        self.note_read(bytes, u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        self.file_checks.fetch_add(files.len() as u64, Ordering::Relaxed);
+        if self.made_of_dropped(&files, &drops) || !files.unchanged(None) {
+            return miss();
+        }
+        self.hit(kind, key);
+        Some(unit)
     }
 
     /// Whether [`DiskCache::get_encoded`] has a piece, by the head of its entry: its source files
@@ -2614,56 +2614,9 @@ fn encode_unit(out: &mut Vec<u8>, unit: EncodedUnit) {
     }
 }
 
-/// Charge the actual file before allocation. Detect both short reads and
-/// growth without ever extending the buffer beyond the scheduled amount.
-fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > limit {
-        return None;
-    }
-    let len = usize::try_from(meta.len()).ok()?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len).ok()?;
-    bytes.resize(len, 0);
-    file.read_exact(&mut bytes).ok()?;
-    (file.read(&mut [0]).ok()? == 0).then_some(bytes)
-}
-
-/// The piece [`encode_unit`] wrote; `None` when it is damaged.
+/// The piece [`encode_unit`] wrote, if the entire slice is well formed.
 fn decode_unit(p: &[u8]) -> Option<EncodedUnit> {
-    fn take<'a>(p: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-        let (head, rest) = p.split_at_checked(n)?;
-        *p = rest;
-        Some(head)
-    }
-    fn number(p: &mut &[u8]) -> Option<u32> {
-        Some(u32::from_le_bytes(take(p, 4)?.try_into().ok()?))
-    }
-    let mut p = p;
-    let count = number(&mut p)? as usize;
-    if count > p.len() / 13 {
-        return None;
-    }
-    let mut packets = Vec::new();
-    packets.try_reserve_exact(count).ok()?;
-    for _ in 0..count {
-        let len = number(&mut p)? as usize;
-        let key = match take(&mut p, 1)? {
-            [0] => false,
-            [1] => true,
-            _ => return None,
-        };
-        let offset = number(&mut p)? as i32;
-        let after = number(&mut p)?;
-        let payload = take(&mut p, len)?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(len).ok()?;
-        data.extend_from_slice(payload);
-        packets.push(EncodedPacket { data, key, offset, after });
-    }
-    (p.is_empty() && !packets.is_empty()).then_some(EncodedUnit { packets })
+    encoded_read::packets(p, p.len(), None)
 }
 
 /// The disk key of a segmentation: its chain key and scale.
