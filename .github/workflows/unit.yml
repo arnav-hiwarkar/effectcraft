@@ -12,11 +12,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: tiles-raster, ref: 10wh/tiles, cmd: 'cargo test --no-fail-fast -p effectcraft-raster' }
-          - { name: tiles-render, ref: 10wh/tiles, cmd: 'cargo test --no-fail-fast -p effectcraft-render' }
-          - { name: tiles-export, ref: 10wh/tiles, cmd: 'cargo test --no-fail-fast -p effectcraft-export' }
-          - { name: tiles-clippy, ref: 10wh/tiles, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-raster -p effectcraft-render -p effectcraft-effects -p effectcraft-export --all-targets -- -D warnings' }
-          - { name: tiles-wasm, ref: 10wh/tiles, cmd: 'rustup target add wasm32-unknown-unknown && cargo check -p effectcraft-export --target wasm32-unknown-unknown' }
+          - { name: parts-raster, ref: 10wh/parts, cmd: 'cargo test --no-fail-fast -p effectcraft-raster' }
+          - { name: parts-render, ref: 10wh/parts, cmd: 'cargo test --no-fail-fast -p effectcraft-render' }
+          - { name: parts-export, ref: 10wh/parts, cmd: 'cargo test --no-fail-fast -p effectcraft-export' }
+          - { name: parts-clippy, ref: 10wh/parts, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-raster -p effectcraft-render -p effectcraft-effects -p effectcraft-export --all-targets -- -D warnings' }
+          - { name: parts-wasm, ref: 10wh/parts, cmd: 'rustup target add wasm32-unknown-unknown && cargo check -p effectcraft-export --target wasm32-unknown-unknown' }
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env: { CARGO_PROFILE_DEV_DEBUG: '0' }
