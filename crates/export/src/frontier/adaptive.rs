@@ -103,8 +103,9 @@ impl Run<'_> {
         loop {
             let Level { index, pass, destination, samples } = levels.remove(0);
             let started = self.start.elapsed();
-            let sharing = (!levels.is_empty()).then_some(super::Sharing::Proxy);
-            let receipt = self.export(index, pass, &destination, None, sharing, None).await?;
+            // Each level proves its own poses and shutter sample counts.
+            // Nothing drawn at a smaller scale can supply the delivery.
+            let receipt = self.export(index, pass, &destination, None, Some(super::Sharing::WithinMovie), None).await?;
             let cost = receipt.elapsed.saturating_sub(started);
             let delivered = levels.is_empty();
             self.record(receipt, published, delivered)?;

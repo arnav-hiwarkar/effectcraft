@@ -352,3 +352,87 @@ fn recurring_proxy_declines_motion_blur_broken_mattes_and_unfunded_retention() {
     comp.layers.remove(0);
     assert!(!eligible(&scene, None));
 }
+
+// All centers and both shutter endpoints match. Only the motion within
+// the exposure changes. Frame 56 creates a third motion at a proof seam.
+fn exposure_loop() -> (Project, ItemId) {
+    use effectcraft_project::{Keyframe, Value};
+    use effectcraft_time::Tick;
+
+    let mut scene = matte_loop();
+    let comp = scene.0.comp_mut(scene.1).unwrap();
+    comp.enable_motion_blur = true;
+    comp.shutter_phase = 0.0;
+    comp.shutter_angle = 180.0;
+    comp.motion_blur_samples = 4;
+    comp.motion_blur_adaptive_limit = 64;
+    comp.layers[0].props.prop_mut("transform/position").unwrap().keys.clear();
+    let card = &mut comp.layers[1];
+    card.switches.motion_blur = true;
+    let keys = &mut card.props.prop_mut("transform/position").unwrap().keys;
+    let quarter = RATE.tick_of(1).0 / 4;
+    for i in 0..72 {
+        let t = RATE.tick_of(i);
+        let center = Value::Vec3([64.5, 48.5, 0.0]);
+        let excursion = match i {
+            56 => 96.5,
+            _ if i % 2 == 0 => 72.5,
+            _ => 80.5,
+        };
+        keys.push(Keyframe::new(t, center.clone()));
+        keys.push(Keyframe::new(Tick(t.0 + quarter), Value::Vec3([excursion, 48.5, 0.0])));
+        keys.push(Keyframe::new(Tick(t.0 + 2 * quarter), center));
+    }
+    scene
+}
+
+#[test]
+fn equal_frame_centers_and_shutter_endpoints_cannot_erase_a_mid_exposure_matte_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let [proxy, final_path, half, full] = ["proxy.mov", "final.mov", "half.mov", "full.mov"].map(|name| dir.path().join(name).to_string_lossy().into_owned());
+    let scene = exposure_loop();
+    let settings = RenderSettings { time_span: TimeSpan::Custom { start: RATE.tick_of(0), end: RATE.tick_of(72) }, ..Default::default() };
+    let output = OutputModule::for_format(OutputFormat::Uncompressed);
+    let delivery = pass(&scene, &settings, &output, &final_path);
+    let result = block_on(export_adaptive_async(&[&proxy], COST, delivery, WINDOW, &Cancellation::default(), &mut |_| true));
+    assert!(result.delivery_fulfilled(), "{result:?}");
+    let [small, requested] = result.published.as_slice() else { panic!("expected both movies") };
+    assert!(small.report.width < requested.report.width);
+    for (receipt, path, resolution) in [(small, half, 0.5), (requested, full, 1.0)] {
+        assert!(receipt.cycle_frames > receipt.report.frames / 2);
+        let control = RenderSettings { resolution, ..settings.clone() };
+        crate::export(&pass(&scene, &control, &output, &path).job, &mut |_| true).unwrap();
+        let (a, b) = (File::open(&receipt.report.path).unwrap(), File::open(path).unwrap());
+        let (actual, expected) = (open(&a).unwrap(), open(&b).unwrap());
+        let (x, y) = (&actual.tracks[0], &expected.tracks[0]);
+        assert_eq!((x.width, x.height, x.timescale, x.samples.len()), (y.width, y.height, y.timescale, y.samples.len()));
+        let at = |i| actual.read_sample(&a, 0, i).unwrap();
+        assert_ne!(at(54), at(55));
+        assert_ne!(at(54), at(56));
+        assert_ne!(at(55), at(56));
+        assert_eq!(at(54), at(58));
+        for (i, (p, q)) in x.samples.iter().zip(&y.samples).enumerate() {
+            assert_eq!((p.pts, p.duration), (q.pts, q.duration));
+            assert_eq!(at(i), expected.read_sample(&b, 0, i).unwrap(), "scale {resolution}, frame {i}");
+        }
+    }
+}
+
+#[test]
+fn shutter_proof_can_stop_before_the_window_finishes() {
+    use crate::frontier::Cycle;
+    use std::cell::Cell;
+
+    let scene = exposure_loop();
+    let settings = RenderSettings { resolution: 0.5, ..Default::default() };
+    let output = OutputModule::for_format(OutputFormat::H264);
+    let request = pass(&scene, &settings, &output, "loop.mp4");
+    let cx = crate::Cx::new(&request.job);
+    let calls = Cell::new(0);
+    let cache = Cycle::new(&cx, || {
+        calls.set(calls.get() + 1);
+        calls.get() < 12
+    });
+    assert!(cache.is_none());
+    assert!(calls.get() > 1);
+}

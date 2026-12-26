@@ -54,7 +54,7 @@ pub struct Publication {
     /// Exact encoder inputs borrowed from a previous pass in this request.
     /// Separate from disk packet hits and in-movie replay.
     pub shared_frames: u64,
-    /// Encoder submissions supplied by recurring poses within this proxy.
+    /// Encoder submissions supplied by recurring poses within this movie.
     pub cycle_frames: u64,
     /// Only audited previews carry measured data, in shot order.
     pub observations: Vec<Observation>,
@@ -131,7 +131,7 @@ struct Run<'a> {
 
 #[derive(Clone, Copy)]
 enum Sharing<'a> {
-    Proxy,
+    WithinMovie,
     Across(&'a Arc<Pictures>),
 }
 
@@ -208,7 +208,7 @@ impl Run<'_> {
             Default::default(),
             |cx| {
                 cx.frontier_pictures = pictures.cloned();
-                if matches!(sharing, Some(Sharing::Proxy)) {
+                if matches!(sharing, Some(Sharing::WithinMovie)) {
                     let ready = || start.elapsed() < budget && !cancel.stopped.load(Ordering::Acquire);
                     cx.frontier_cycle = cx.timed(crate::pipeline::Stage::Render, || Cycle::new(cx, ready));
                 }

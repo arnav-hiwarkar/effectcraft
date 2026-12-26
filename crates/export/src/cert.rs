@@ -1,6 +1,8 @@
 //! Job-local proofs about opaque CPU canvas pixels, before packing or encoding.
 //! Missing proof means render. Never use the closure hash as evidence of equality.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod exposure;
 pub mod saliency;
 mod visibility;
 #[cfg(test)]
@@ -524,34 +526,14 @@ enum MovieProof {
     Planes,
     Splice,
     Durations,
-    Proxy,
+    // Incomplete until exposure::for_cycle refines every shutter.
+    CycleCenters,
 }
 
 impl ExactBatch {
     pub fn new(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
         let comp = job.project.comp(job.comp)?;
         Self::classify(job, comp, native_plan(job, comp)?, previous, frames, MovieProof::Planes)
-    }
-
-    /// Only for comparing whole frames within one reduced-scale CPU movie.
-    /// Geometry proofs in full-resolution pixels cannot survive rasterization
-    /// on another grid. Compare all inputs instead, even behind opaque layers.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn for_proxy(job: &Job<'_>, frames: &[u64]) -> Option<Self> {
-        let comp = job.project.comp(job.comp)?;
-        if !(1..=MAX_LAYERS).contains(&comp.layers.len())
-            || !(0.01..1.0).contains(&job.settings.resolution)
-            || job.output.resize.enabled
-            || job.project.settings.bit_depth != BitDepth::Bpc8
-            || !generated_settings(job, comp)
-        {
-            return None;
-        }
-        let plan = ExportPlan::compile(job).ok()?;
-        if plan.render_depth() != BitDepth::Bpc8 {
-            return None;
-        }
-        Self::classify(job, comp, plan, None, frames, MovieProof::Proxy)
     }
 
     /// A queue attaches layer caches and an expression host even to generated
@@ -625,7 +607,7 @@ impl ExactBatch {
             if matches!(kind, MovieProof::Splice | MovieProof::Durations) && soundtrack(job, layer) {
                 continue;
             }
-            let supported = if kind == MovieProof::Proxy { proxy_layer(comp, layer) } else { independent(layer) };
+            let supported = if kind == MovieProof::CycleCenters { cycle_layer(comp, layer) } else { independent(layer) };
             if !supported || !plain_properties(layer, true) {
                 return None;
             }
@@ -662,7 +644,7 @@ impl ExactBatch {
             }
             times.push(t);
         }
-        let hidden = if kind == MovieProof::Proxy { vec![0; times.len()] } else { visibility::hidden_positions(job, comp, &times)? };
+        let hidden = if kind == MovieProof::CycleCenters { vec![0; times.len()] } else { visibility::hidden_positions(job, comp, &times)? };
         let mut slots = vec![0; times.len()];
         let mut distinct = Vec::with_capacity(times.len());
         for (bit, layer, position, opacity, tint) in inputs {
@@ -689,7 +671,7 @@ impl ExactBatch {
                     // A fully hidden or zero-opacity layer cannot contribute
                     // its position. Keep activity, opacity and tint distinct.
                     let alpha = percent(opacity)?;
-                    let visible = kind == MovieProof::Proxy || (covered & bit == 0 && alpha != 0.0f64.to_bits());
+                    let visible = kind == MovieProof::CycleCenters || (covered & bit == 0 && alpha != 0.0f64.to_bits());
                     Some((visible.then(|| p.map(f64::to_bits)), alpha, amount))
                 } else {
                     None
@@ -862,13 +844,22 @@ fn independent(layer: &Layer) -> bool {
 }
 
 fn independent_settings(layer: &Layer) -> bool {
-    layer.track_matte.is_none() && standalone_settings(layer)
+    layer.track_matte.is_none() && !layer.switches.motion_blur && standalone_settings(layer)
 }
 
 // A matte can be sampled with its video switch off. Require its own
 // independently evaluated pose in the same tuple and refuse chains.
-fn proxy_layer(comp: &Comp, layer: &Layer) -> bool {
+fn cycle_layer(comp: &Comp, layer: &Layer) -> bool {
+    // A blurred layer must have a constant, unfiltered source. A hidden
+    // matte provider still needs a separate proof for its own shutter.
+    let can_sample = || {
+        layer.has_video()
+            && matches!(layer.source, LayerSource::Solid { .. })
+            && layer.effects().is_some_and(|fx| fx.children.is_empty())
+            && layer.transform().and_then(|tr| tr.get("opacity")).is_some_and(fixed)
+    };
     standalone_settings(layer)
+        && (!layer.switches.motion_blur || can_sample())
         && (layer.has_video() || comp.layers.iter().any(|l| l.track_matte.is_some_and(|m| m.layer == layer.id)))
         && layer.track_matte.is_none_or(|m| m.layer != layer.id && comp.layer(m.layer).is_some_and(|source| source.track_matte.is_none()))
 }
@@ -879,7 +870,6 @@ fn standalone_settings(layer: &Layer) -> bool {
         && !sw.guide
         && !sw.collapse
         && !sw.adjustment
-        && !sw.motion_blur
         && sw.frame_blend == FrameBlend::Off
         && sw.quality == Quality::Best
         && sw.sampling == Sampling::Bilinear

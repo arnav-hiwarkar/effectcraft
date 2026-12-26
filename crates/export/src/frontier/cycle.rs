@@ -1,4 +1,4 @@
-//! A small dictionary of recurring poses in one deadline preview. Only
+//! A small dictionary of recurring poses in one deadline movie. Only
 //! uncompressed MOV can also reuse packets. Every tick still goes to the mux.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -53,7 +53,7 @@ impl Cycle {
             let prefix = representatives.len();
             let mut frames = representatives.clone();
             frames.extend((base as u64)..(count.min(base + WINDOW) as u64));
-            let batch = ExactBatch::for_proxy(job, &frames)?;
+            let batch = ExactBatch::for_cycle(cx, &frames, LIMIT, &ready)?;
             if batch.draw.len() > LIMIT || !batch.draw.starts_with(&representatives) {
                 return None;
             }
