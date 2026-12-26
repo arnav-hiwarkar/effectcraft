@@ -27,6 +27,8 @@ use effectcraft_project::ParamUi;
 use crate::util::passthrough;
 use crate::{EffectSpec, Params, num, p, popup, slider};
 
+mod reverb;
+
 fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>) -> EffectSpec {
     EffectSpec { id, name, category: "Audio", params, render: passthrough, gpu: false, float: true }
 }
@@ -308,7 +310,7 @@ pub fn process(id: &str, params: &Params, buf: &mut [f32], rate: u32, start: f64
         "ec.audio.gate" => gate(params, buf, sr),
         "ec.audio.flangechorus" => flange_chorus(params, buf, sr, start),
         "ec.audio.modulator" => modulator(params, buf, sr, start),
-        "ec.audio.reverb" => reverb(params, buf, sr),
+        "ec.audio.reverb" => reverb::process(params, buf, sr),
         "ec.audio.stereomixer" => stereo_mixer(params, buf),
         "ec.audio.tone" => tone(params, buf, sr, start),
         _ => {}
@@ -753,43 +755,6 @@ fn reverb_params(params: &Params) -> (f64, f64, f64, f64) {
     let ap = 0.3 + 0.4 * (params.f("diffusion") / 100.0).clamp(0.0, 1.0);
     let pre = params.f("reverbTime").max(0.0) / 1000.0;
     (fb, damp, ap, pre)
-}
-
-fn reverb(params: &Params, buf: &mut [f32], sr: f64) {
-    const COMBS: [usize; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
-    const ALLPASS: [usize; 4] = [556, 441, 341, 225];
-    const SPREAD: usize = 23;
-    let (fb, damp, apg, pre) = reverb_params(params);
-    let dry = (params.f("dryOut") / 100.0) as f32;
-    let wet = (params.f("wetOut") / 100.0) as f32;
-    let k = sr / 44100.0;
-    let pre_n = (pre * sr).round() as usize;
-    let n = buf.len() / 2;
-    let src = buf.to_vec();
-    for ch in 0..2 {
-        let spread = if ch == 1 { SPREAD } else { 0 };
-        let mut combs: Vec<(Vec<f64>, usize, f64)> = COMBS.iter().map(|&l| (vec![0.0; (((l + spread) as f64 * k) as usize).max(1)], 0, 0.0)).collect();
-        let mut aps: Vec<(Vec<f64>, usize)> = ALLPASS.iter().map(|&l| (vec![0.0; (((l + spread) as f64 * k) as usize).max(1)], 0)).collect();
-        for i in 0..n {
-            let x = if i >= pre_n { (src[(i - pre_n) * 2] as f64 + src[(i - pre_n) * 2 + 1] as f64) * 0.5 * 0.03 } else { 0.0 };
-            let mut out = 0.0;
-            for (line, pos, filt) in combs.iter_mut() {
-                let y = line[*pos];
-                *filt = y * (1.0 - damp) + *filt * damp;
-                line[*pos] = x + *filt * fb;
-                *pos = (*pos + 1) % line.len();
-                out += y;
-            }
-            for (line, pos) in aps.iter_mut() {
-                let b = line[*pos];
-                let y = -out + b;
-                line[*pos] = out + b * apg;
-                *pos = (*pos + 1) % line.len();
-                out = y;
-            }
-            buf[i * 2 + ch] = src[i * 2 + ch] * dry + out as f32 * wet * 3.0;
-        }
-    }
 }
 
 fn stereo_mixer(params: &Params, buf: &mut [f32]) {
