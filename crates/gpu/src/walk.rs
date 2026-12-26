@@ -17,6 +17,8 @@ use effectcraft_time::Tick;
 use crate::context::{Enc, GpuImage};
 use crate::ops;
 
+mod adjustment;
+
 /// Full output dimensions for the YUV encoder, which only accepts whole frames.
 pub(crate) fn frame_size(r: &Renderer, comp_id: ItemId, t: Tick) -> Option<(u32, u32)> {
     let ctx = r.eval_ctx(comp_id, t)?;
@@ -627,24 +629,36 @@ fn draw_precomp(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas:
 fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut GpuImage) -> Option<()> {
     let opacity = r.layer_opacity(ctx, layer);
     let Some(foot) = r.adjustment_footprint(ctx, layer) else { return Some(()) };
-    let (w, h) = (canvas.width, canvas.height);
-    let matte = place(e, r, ctx, layer, &foot, &e.zeros(w, h), BlendMode::Normal, 1.0, None)?;
-    let matte = track_matte(e, r, ctx, layer, matte, None)?;
+    let window = adjustment::Window::prepare(e, r, ctx, layer, &foot, canvas)?;
+    let (mut below, [left, top]) = window.backdrop(e, canvas);
+    let (w, h) = (below.width, below.height);
+    let origin = window.origin;
+    let matte = window.matte;
+    let start = [-f64::from(left), -f64::from(top)];
     let pipe = r.pipe();
     // Effects run in the working space, not the linear blending space.
-    let below = match pipe.from_blend() {
-        Some(c) => ops::convert(e, canvas, &c),
-        None => canvas.clone(),
-    };
-    let mut fx = crate::effects::GpuFx::new(e, below, [0.0; 2], r.opts.scale, pipe.levels);
+    if let Some(c) = pipe.from_blend() {
+        below = ops::convert(e, &below, &c);
+    }
+    let mut fx = crate::effects::GpuFx::new(e, below, start, r.opts.scale, pipe.levels);
     r.run_effects_on(ctx, layer, true, &mut fx);
-    let (mut adjusted, offset, _) = fx.finish()?;
+    let (mut adjusted, offset, scale) = fx.finish()?;
+    // A local stack must preserve its grid. Refuse any unexpected expansion
+    // instead of interpreting its changed coordinates as canvas coordinates.
+    if (matte.width, matte.height) != (canvas.width, canvas.height)
+        && (offset != start || scale != r.opts.scale || (adjusted.width, adjusted.height) != (w, h))
+    {
+        return None;
+    }
     // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
-    if let Some((dx, dy)) = effectcraft_effects::adjustment_crop(offset, [0.0; 2], (adjusted.width, adjusted.height), (w, h)) {
+    if let Some((dx, dy)) = effectcraft_effects::adjustment_crop(offset, start, (adjusted.width, adjusted.height), (w, h)) {
         adjusted = e.crop(&adjusted, dx, dy, w, h);
     }
     if adjusted.width != w || adjusted.height != h {
-        return Some(());
+        return None;
+    }
+    if (w, h) != (matte.width, matte.height) {
+        adjusted = e.crop(&adjusted, i64::from(origin[0] - left), i64::from(origin[1] - top), matte.width, matte.height);
     }
     if let Some(c) = pipe.to_blend() {
         adjusted = ops::convert(e, &adjusted, &c);
@@ -652,11 +666,11 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
     // draw_layers rounds after each 2D layer, but only after the entire 3D run.
     let levels = if layer.is_3d() { None } else { pipe.levels };
     *canvas = if layer.blend_mode == BlendMode::Normal {
-        ops::adjust_mix(e, canvas, &adjusted, &matte, opacity, levels)
+        ops::adjust_mix(e, canvas, &adjusted, (&matte, origin), opacity, levels)
     } else {
         // The adjusted comp is a layer in that mode over the comp below (#2618).
         let iso = ops::matte(e, &adjusted, &matte, effectcraft_project::MatteKind::Alpha);
-        ops::blend_full(e, canvas, &iso, layer.blend_mode, opacity, layer.id.0 as u32, levels)
+        ops::blend_at(e, canvas, (&iso, origin), layer.blend_mode, opacity, layer.id.0 as u32, levels)
     };
     Some(())
 }

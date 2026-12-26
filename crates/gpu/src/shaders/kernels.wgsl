@@ -1060,7 +1060,8 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // Adjustment layer finish (Renderer::draw_adjustment): canvas `src` moves toward the adjusted
 // comp `aux` by the footprint's alpha × opacity. The footprint is `data` (RGBA f32 rows of
-// u[0].x pixels); f[0] = (opacity, levels, 1/levels, _).
+// u[0].x pixels); u[0].yz is the canvas origin of both local inputs.
+// f[0] = (opacity, levels, 1/levels, _).
 @compute @workgroup_size(16, 16)
 fn adjust_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
@@ -1069,8 +1070,13 @@ fn adjust_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let c = textureLoad(src, p, 0);
-    let a = textureLoad(aux, p, 0);
-    let k = data[(gid.y * P.u[0].x + gid.x) * 4u + 3u] * P.f[0].x;
+    let q = p - vec2<i32>(P.u[0].yz);
+    if (any(q < vec2<i32>(0)) || any(q >= vec2<i32>(textureDimensions(aux)))) {
+        store_q(p, c, P.f[0].y, P.f[0].z);
+        return;
+    }
+    let a = textureLoad(aux, q, 0);
+    let k = data[(u32(q.y) * P.u[0].x + u32(q.x)) * 4u + 3u] * P.f[0].x;
     store_q(p, c + (a - c) * k, P.f[0].y, P.f[0].z);
 }
 

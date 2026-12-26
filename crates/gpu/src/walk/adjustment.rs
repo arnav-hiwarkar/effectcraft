@@ -1,0 +1,206 @@
+//! A small adjustment writes inside its warped footprint and reads a possibly
+//! larger part of the backdrop. Keep both rectangles in canvas coordinates.
+
+use effectcraft_project::GroupKind;
+
+use super::{Arc, BlendMode, Buf, Enc, EvalCtx, GpuImage, Layer, Renderer, ops, place_uploaded, track_matte};
+
+/// The same parameters and dimensions as effects::gaussian. A running box
+/// sum depends on the entire prefix through rounding, even beyond its taps.
+fn reach(ctx: &EvalCtx, layer: &Layer, scale: f64) -> Option<[u32; 2]> {
+    if !scale.is_finite() || scale <= 0.0 || layer.is_3d() || layer.blend_mode.is_stencil() {
+        return None;
+    }
+    let Some(fx) = layer.effects().filter(|_| layer.switches.effects) else { return Some([0; 2]) };
+    if fx.any_prop(&mut |p| p.has_expression()) {
+        return None;
+    }
+    fx.groups().filter(|g| g.enabled).try_fold([0u32; 2], |[x, y], group| {
+        let GroupKind::Effect { effect } = &group.kind else { return None };
+        if effectcraft_render::cache::pointwise_effect(effect) {
+            return Some([x, y]);
+        }
+        if effect != "ec.blur.gaussian" {
+            return None;
+        }
+        let params = effectcraft_effects::flatten_params(group, &mut |p| ctx.value(layer, p));
+        let amount = params.f("blurriness");
+        let sigma = amount.max(0.0) * 0.5 * scale;
+        let (kx, ky) = crate::effects::dims_xy(params.e("dimensions"));
+        let (sx, sy) = (sigma * kx, sigma * ky);
+        if !amount.is_finite() || !sigma.is_finite() || !effectcraft_raster::gaussian_is_exact(sx, sy) {
+            return None;
+        }
+        Some([x.checked_add((3.0 * sx).ceil() as u32)?, y.checked_add((3.0 * sy).ceil() as u32)?])
+    })
+}
+
+pub(super) struct Window {
+    pub matte: GpuImage,
+    pub origin: [u32; 2],
+    halo: [u32; 2],
+}
+
+impl Window {
+    /// The original placement is reused on refusal. In particular, don't
+    /// evaluate expressions in the layer transform twice.
+    pub(super) fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, foot: &Arc<Buf>, canvas: &GpuImage) -> Option<Self> {
+        let body = if foot.img.is_empty() {
+            e.zeros(canvas.width, canvas.height)
+        } else {
+            let src = e.g.upload_buf(foot)?;
+            let at = r.placement(ctx, layer, foot);
+            if r.opts.roi.is_none()
+                && let Some(body) = ops::Isolation::new(canvas, &src, &at, 1.0)
+                && let Some(halo) = reach(ctx, layer, r.opts.scale)
+            {
+                let (origin, (w, h)) = body.window();
+                let clear = e.image(w, h);
+                let mut matte = body.draw(e, &clear, origin);
+                if let Some((m, kind)) = r.track_matte(ctx, layer) {
+                    let mask = track_window(e, r, ctx, m, canvas, &clear, origin)?;
+                    matte = ops::matte(e, &matte, &mask, kind);
+                }
+                log::trace!(target: "effectcraft_gpu", "adjustment {w}x{h} at {origin:?}, halo {halo:?} on {}x{}", canvas.width, canvas.height);
+                return Some(Self { matte, origin, halo });
+            }
+            let clear = e.zeros(canvas.width, canvas.height);
+            place_uploaded(e, &clear, &src, &at, BlendMode::Normal, 1.0, None)
+        };
+        let matte = track_matte(e, r, ctx, layer, body, None)?;
+        Some(Self { matte, origin: [0; 2], halo: [0; 2] })
+    }
+
+    pub(super) fn backdrop(&self, e: &mut Enc, canvas: &GpuImage) -> (GpuImage, [u32; 2]) {
+        let [x, y] = self.origin;
+        let [rx, ry] = self.halo;
+        let (left, top) = (x.saturating_sub(rx), y.saturating_sub(ry));
+        let w = (x + self.matte.width).saturating_add(rx).min(canvas.width) - left;
+        let h = (y + self.matte.height).saturating_add(ry).min(canvas.height) - top;
+        let input = if (w, h) == (canvas.width, canvas.height) { canvas.clone() } else { e.crop(canvas, i64::from(left), i64::from(top), w, h) };
+        (input, [left, top])
+    }
+}
+
+/// Inversion can keep the entire body, including where the track is absent.
+/// Render the track at its own shutter times into the body's window.
+fn track_window(
+    e: &mut Enc,
+    r: &Renderer,
+    ctx: &EvalCtx,
+    m: &Layer,
+    canvas: &GpuImage,
+    clear: &GpuImage,
+    origin: [u32; 2],
+) -> Option<GpuImage> {
+    if !m.is_active_at(ctx.time) {
+        return Some(clear.clone());
+    }
+    let Some(buf) = r.layer_buf(ctx, m) else { return Some(clear.clone()) };
+    let opacity = ctx.opacity(m) as f32;
+    if buf.img.is_empty() || opacity <= 0.0 {
+        return Some(clear.clone());
+    }
+    let src = e.g.upload_buf(&buf)?;
+    let at = r.placement(ctx, m, &buf);
+    if let Some(track) = ops::Isolation::track(canvas, &src, &at, opacity) {
+        return Some(track.draw(e, clear, origin));
+    }
+    let blank = e.zeros(canvas.width, canvas.height);
+    let full = place_uploaded(e, &blank, &src, &at, BlendMode::Normal, opacity, None);
+    Some(e.crop(&full, i64::from(origin[0]), i64::from(origin[1]), clear.width, clear.height))
+}
+
+#[cfg(test)]
+mod tests {
+    use effectcraft_keyframe::{Keyframe, Value};
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+    use effectcraft_raster::Image;
+    use effectcraft_render::{Backend, RenderOpts};
+    use effectcraft_time::Tick;
+
+    use super::*;
+    use crate::tests::{Pattern, Scene, check, compare_at, gpu, n, opts, set, v3};
+
+    #[test]
+    fn sampled_halos_add_along_each_axis_and_running_sums_decline() {
+        let mut scene = Scene::new(BitDepth::Bpc32);
+        let mut layer = scene.solid([1.0; 3], 15, 9);
+        layer.switches.adjustment = true;
+        let support = |scene: &Scene, layer: &Layer, scale| {
+            let r = Renderer::new(&scene.p, &Pattern, opts());
+            reach(&r.eval_ctx(scene.cid, Tick::ZERO).unwrap(), layer, scale)
+        };
+        let horizontal = [("blurriness", n(4.0)), ("dimensions", Value::Enum(1))];
+        scene.effect(&mut layer, "ec.blur.gaussian", &horizontal);
+        let [x, y] = support(&scene, &layer, 1.0).unwrap();
+        assert!(x > 0 && y == 0);
+        scene.effect(&mut layer, "ec.color.tint", &[]);
+        scene.effect(&mut layer, "ec.blur.gaussian", &horizontal);
+        scene.effect(&mut layer, "ec.blur.gaussian", &[("blurriness", n(4.0)), ("dimensions", Value::Enum(2))]);
+        assert_eq!(support(&scene, &layer, 1.0), Some([x * 2, x]));
+        assert_eq!(support(&scene, &layer, 1.5), None);
+        layer.blend_mode = BlendMode::StencilAlpha;
+        assert_eq!(support(&scene, &layer, 1.0), None);
+        layer.blend_mode = BlendMode::Normal;
+        scene.effect(&mut layer, "ec.stylize.glow", &[]);
+        assert_eq!(support(&scene, &layer, 1.0), None);
+    }
+
+    #[test]
+    fn clipped_adjustment_with_a_moving_matte_matches_dense_gpu_and_cpu() {
+        let Some(device) = gpu() else { return };
+        let mut e = Enc::new(device.context());
+        let time = Tick::from_seconds_f64(0.25);
+        for (mode, kind, depth) in [
+            (BlendMode::Normal, MatteKind::LumaInverted, BitDepth::Bpc32),
+            (BlendMode::Screen, MatteKind::Alpha, BitDepth::Bpc8),
+        ] {
+            let mut scene = Scene::new(depth);
+            scene.p.comp_mut(scene.cid).unwrap().enable_motion_blur = true;
+            let bg = scene.footage(97, 61);
+            scene.push(bg);
+            let mut track = scene.footage(97, 61);
+            track.switches.video = false;
+            track.switches.motion_blur = true;
+            track.props.prop_mut("transform/position").unwrap().keys =
+                vec![Keyframe::new(Tick::ZERO, v3(45.0, 30.0)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(52.0, 31.0))];
+            let id = scene.push(track);
+            let mut layer = scene.solid([1.0; 3], 15, 9);
+            layer.switches.adjustment = true;
+            layer.track_matte = Some(TrackMatte { layer: id, kind });
+            layer.blend_mode = mode;
+            set(&mut layer, "transform/position", v3(92.25, 56.5));
+            set(&mut layer, "transform/opacity", n(73.0));
+            scene.effect(&mut layer, "ec.blur.gaussian", &[("blurriness", n(3.5))]);
+            scene.effect(&mut layer, "ec.color.tint", &[("amount", n(73.0))]);
+            scene.effect(&mut layer, "ec.blur.gaussian", &[("blurriness", n(5.0))]);
+            let id = scene.push(layer);
+            let mut img = Image::new(97, 61);
+            for (i, px) in img.data.iter_mut().enumerate() {
+                let a = (i % 19) as f32 / 18.0;
+                *px = [a * (i % 7) as f32 / 6.0, a * 0.35, a * 0.9, a];
+            }
+            let input = device.context().upload_image(&img).unwrap();
+            let mut draw = |roi| {
+                let mut r = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Gpu, roi, ..opts() });
+                r.accel = Some(device);
+                let ctx = r.eval_ctx(scene.cid, time).unwrap();
+                let adj = ctx.comp.layer(id).unwrap();
+                let foot = r.adjustment_footprint(&ctx, adj).unwrap();
+                let window = Window::prepare(&mut e, &r, &ctx, adj, &foot, &input).unwrap();
+                assert_eq!(window.origin != [0, 0], roi.is_none());
+                let mut canvas = input.clone();
+                super::super::draw_adjustment(&mut e, &r, &ctx, adj, &mut canvas).unwrap();
+                e.download(&canvas).unwrap()
+            };
+            // A full-size ROI disables just the local admission here. The
+            // backdrop, sample coordinates and layer time are unchanged.
+            let local = draw(None);
+            let dense = draw(Some([0.0, 0.0, 97.0, 61.0]));
+            assert_ne!(local, img);
+            assert_eq!(local, dense);
+            check("small adjustment with moving matte", compare_at(&scene, opts(), time), 0.0);
+        }
+    }
+}

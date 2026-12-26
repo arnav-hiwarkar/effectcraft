@@ -136,7 +136,15 @@ pub fn blend_full(e: &mut Enc, dst: &GpuImage, src: &GpuImage, mode: BlendMode, 
     blend_at(e, dst, (src, [0, 0]), mode, opacity, seed, levels)
 }
 
-fn blend_at(e: &mut Enc, dst: &GpuImage, (src, origin): (&GpuImage, [u32; 2]), mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) -> GpuImage {
+pub(crate) fn blend_at(
+    e: &mut Enc,
+    dst: &GpuImage,
+    (src, origin): (&GpuImage, [u32; 2]),
+    mode: BlendMode,
+    opacity: f32,
+    seed: u32,
+    levels: Option<f32>,
+) -> GpuImage {
     let mut p = Params::default();
     p.u[0] = [mode_id(mode), 0, seed, 0];
     if (src.width, src.height) != (dst.width, dst.height) {
@@ -206,10 +214,10 @@ pub fn channel_mix(e: &mut Enc, canvas: &GpuImage, tmp: &GpuImage, channels: [bo
 }
 
 /// Adjustment layer finish: move `canvas` toward `adjusted` by `matte`'s alpha × `opacity`.
-pub fn adjust_mix(e: &mut Enc, canvas: &GpuImage, adjusted: &GpuImage, matte: &GpuImage, opacity: f32, levels: Option<f32>) -> GpuImage {
+pub fn adjust_mix(e: &mut Enc, canvas: &GpuImage, adjusted: &GpuImage, (matte, origin): (&GpuImage, [u32; 2]), opacity: f32, levels: Option<f32>) -> GpuImage {
     let (rows, stride) = e.image_rows(matte);
     let mut p = Params::default();
-    p.u[0][0] = stride;
+    p.u[0] = [stride, origin[0], origin[1], 0];
     p.f[0] = [opacity, levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0];
     let mut out = e.scratch(canvas.width, canvas.height);
     e.pixels("adjust_mix", &p, canvas, Some(adjusted), &out, Some(&rows));

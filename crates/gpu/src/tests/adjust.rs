@@ -376,10 +376,10 @@ fn adjustment_finish_rounds_like_a_separate_depth_pass() {
     let adjusted = g.upload_image(&img).unwrap();
     img.data.rotate_left(13);
     let mask = g.upload_image(&img).unwrap();
-    let raw = ops::adjust_mix(&mut e, &canvas, &adjusted, &mask, 0.75, None);
+    let raw = ops::adjust_mix(&mut e, &canvas, &adjusted, (&mask, [0, 0]), 0.75, None);
     for levels in [255.0, 32768.0] {
         let want = ops::quantize(&mut e, &raw, levels);
-        let got = ops::adjust_mix(&mut e, &canvas, &adjusted, &mask, 0.75, Some(levels));
+        let got = ops::adjust_mix(&mut e, &canvas, &adjusted, (&mask, [0, 0]), 0.75, Some(levels));
         assert_eq!(got.levels, Some(levels));
         assert_eq!(e.download(&got).unwrap(), e.download(&want).unwrap());
     }

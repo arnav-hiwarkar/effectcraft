@@ -13,6 +13,10 @@ struct Shutter {
 }
 
 fn plan(dst: (u32, u32), src: (u32, u32), placement: &Placement, opacity: f32) -> Option<Shutter> {
+    plan_warps(dst, src, placement, opacity, true)
+}
+
+fn plan_warps(dst: (u32, u32), src: (u32, u32), placement: &Placement, opacity: f32, limit_area: bool) -> Option<Shutter> {
     let count = placement.matrices.len();
     // The renderer caps shutter sampling at 64. Below 2^23 every
     // half-integer pixel centre has an exact f32 representation.
@@ -47,7 +51,7 @@ fn plan(dst: (u32, u32), src: (u32, u32), placement: &Placement, opacity: f32) -
         right = right.max(x1.next_multiple_of(16).min(dst.0));
         bottom = bottom.max(y1.next_multiple_of(16).min(dst.1));
         let area = u64::from(right - left) * u64::from(bottom - top);
-        if area * 2 >= u64::from(dst.0) * u64::from(dst.1) {
+        if limit_area && area * 2 >= u64::from(dst.0) * u64::from(dst.1) {
             return None;
         }
         if plans.is_empty() {
@@ -114,7 +118,18 @@ impl<'a> Isolation<'a> {
         Some(Self { src, at, opacity, crop })
     }
 
-    fn draw(self, e: &mut Enc, clear: &GpuImage, origin: [u32; 2]) -> GpuImage {
+    /// When the body already limits writes, even a comp-sized track matte
+    /// only has to be sampled inside that body. Keep full-canvas matrices.
+    pub(crate) fn track(dst: &GpuImage, src: &'a GpuImage, at: &'a Placement, opacity: f32) -> Option<Self> {
+        let crop = plan_warps((dst.width, dst.height), (src.width, src.height), at, opacity, false)?;
+        Some(Self { src, at, opacity, crop })
+    }
+
+    pub(crate) fn window(&self) -> ([u32; 2], (u32, u32)) {
+        (self.crop.origin, self.crop.size)
+    }
+
+    pub(crate) fn draw(self, e: &mut Enc, clear: &GpuImage, origin: [u32; 2]) -> GpuImage {
         let local = local_warps(e, self.src, self.crop.plans, origin, clear.clone());
         if self.at.matrices.len() == 1 {
             return local;
