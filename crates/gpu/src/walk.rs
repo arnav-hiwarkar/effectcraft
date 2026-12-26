@@ -67,8 +67,8 @@ pub(crate) fn render<'g>(e: &mut Enc<'g>, r: &Renderer, comp_id: ItemId, t: Tick
     render_with_tail(e, r, comp_id, t, |_, _, _, _, _| false)
 }
 
-/// A movie sink may consume the last 2D draw itself. Offer it only after
-/// damage reuse declines and when no colour transform follows that draw.
+/// A movie sink may consume the last 2D draw itself when it lies above the
+/// reusable prefix and no colour transform follows that draw.
 /// The sink is responsible for the final layer's bit-depth quantization.
 /// Pass the actual first-draw status and any picture already read to prove
 /// that lower layers are hidden. Only the root starts on a blank canvas.
@@ -88,25 +88,26 @@ pub(crate) fn render_with_tail<'a>(
     if r.depth() > 16 || !e.g.fits(w, h) {
         return None;
     }
-    let mut canvas = match crate::damage::draw(e, r, &ctx, (w, h)) {
-        Some(result) => result?,
-        None => {
-            let mut canvas = e.zeros(w, h);
-            let mut deferred = false;
-            draw_layers(e, r, &ctx, &mut canvas, |e, layer, first, cover| {
-                deferred = r.depth() == 0
-                    && r.pipe().from_blend().is_none()
-                    && r.output_pipe().output().is_none()
-                    && r.output_pipe().output_hdr().is_none()
-                    && defer(e, &ctx, layer, first, cover);
-                deferred
-            })?;
-            if deferred {
-                return Some(canvas);
-            }
-            canvas
-        }
+    let visible = r.visible_layers(&ctx);
+    // Resolve hidden reads first. A cached prefix is a real backdrop even
+    // when the next layer is the first one the walk draws this frame.
+    let (first, cover) = first_seen(r, &ctx, &visible, (w, h));
+    let (start, mut canvas, clear) = match crate::damage::draw(e, r, &ctx, (w, h), &visible[first..]) {
+        Some((count, result)) => ((first + count, None), result?, false),
+        None => ((first, cover), e.zeros(w, h), true),
     };
+    let mut deferred = false;
+    draw_layers(e, r, &ctx, &mut canvas, &visible, start, |e, layer, first_draw, picture| {
+        deferred = r.depth() == 0
+            && r.pipe().from_blend().is_none()
+            && r.output_pipe().output().is_none()
+            && r.output_pipe().output_hdr().is_none()
+            && defer(e, &ctx, layer, clear && first_draw, picture);
+        deferred
+    })?;
+    if deferred {
+        return Some(canvas);
+    }
     let pipe = r.pipe();
     if let Some(c) = pipe.from_blend() {
         canvas = ops::convert(e, &canvas, &c);
@@ -143,7 +144,9 @@ fn on_cpu(e: &mut Enc, canvas: &mut GpuImage, f: impl FnOnce(&mut Image)) -> Opt
 }
 
 fn draw_comp<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, canvas: &mut GpuImage) -> Option<()> {
-    draw_layers(e, r, ctx, canvas, |_, _, _, _| false)
+    let visible = r.visible_layers(ctx);
+    let start = first_seen(r, ctx, &visible, (canvas.width, canvas.height));
+    draw_layers(e, r, ctx, canvas, &visible, start, |_, _, _, _| false)
 }
 
 /// Keep the proof picture alive through placement. Asking the source again
@@ -188,11 +191,11 @@ fn draw_layers<'a>(
     r: &Renderer<'a>,
     ctx: &EvalCtx<'a>,
     canvas: &mut GpuImage,
+    visible: &[&'a Layer],
+    (first, mut cover): (usize, Option<Cover>),
     mut defer: impl FnMut(&mut Enc, &'a Layer, bool, Option<&Cover>) -> bool,
 ) -> Option<()> {
-    let visible = r.visible_layers(ctx);
     let levels = r.pipe().levels;
-    let (first, mut cover) = first_seen(r, ctx, &visible, (canvas.width, canvas.height));
     let mut i = first;
     while i < visible.len() {
         let verified = cover.take();
@@ -262,7 +265,7 @@ fn draw_3d<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Laye
         }
         return Some(());
     }
-    match r.prepare_3d_run(ctx, run, (canvas.width, canvas.height)).and_then(|prep| crate::classic3d::draw_run(e, &prep, canvas)) {
+    match r.prepare_3d_run_windowed(ctx, run, (canvas.width, canvas.height)).and_then(|prep| crate::classic3d::draw_run(e, &prep, canvas)) {
         Some(img) => *canvas = img,
         None => on_cpu(e, canvas, |img| r.draw_3d_run(ctx, run, img))?,
     }

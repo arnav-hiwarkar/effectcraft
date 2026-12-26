@@ -15,6 +15,12 @@ pub struct Seg {
 /// Rasterise segments into a coverage plane (max-combined). `hardness` (0..1) is the fraction
 /// of the radius that is fully opaque; the rest falls off smoothly.
 pub(crate) fn raster_segs(w: usize, h: usize, segs: &[Seg], hardness: f64) -> Plane {
+    raster_segs_at(w, h, [0, 0], segs, hardness)
+}
+
+/// Clip bucket and output indices, keeping the original sample centers
+/// and segment endpoints for subpixel strokes near a window boundary.
+pub(crate) fn raster_segs_at(w: usize, h: usize, [left, top]: [usize; 2], segs: &[Seg], hardness: f64) -> Plane {
     let mut out = Plane::new(w, h);
     if w == 0 || h == 0 || segs.is_empty() {
         return out;
@@ -23,28 +29,28 @@ pub(crate) fn raster_segs(w: usize, h: usize, segs: &[Seg], hardness: f64) -> Pl
     for (i, s) in segs.iter().enumerate() {
         let pad = s.r + 1.0;
         let y0 = (s.a[1].min(s.b[1]) - pad).floor().max(0.0) as usize;
-        let y1 = (s.a[1].max(s.b[1]) + pad).ceil().min(h as f64);
-        if y1 <= 0.0 || y0 >= h {
+        let y1 = (s.a[1].max(s.b[1]) + pad).ceil().min((top + h) as f64);
+        if y1 <= top as f64 || y0 >= top + h {
             continue;
         }
-        for row in buckets.iter_mut().take(y1 as usize).skip(y0) {
+        for row in buckets.iter_mut().take(y1 as usize - top).skip(y0.saturating_sub(top)) {
             row.push(i as u32);
         }
     }
     let hard = hardness.clamp(0.0, 1.0);
     out.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        let py = y as f64 + 0.5;
+        let py = (top + y) as f64 + 0.5;
         for &i in &buckets[y] {
             let s = segs[i as usize];
             let pad = s.r + 1.0;
             let x0 = (s.a[0].min(s.b[0]) - pad).floor().max(0.0) as usize;
-            let x1 = ((s.a[0].max(s.b[0]) + pad).ceil().max(0.0) as usize).min(w);
+            let x1 = (s.a[0].max(s.b[0]) + pad).ceil().max(0.0) as usize;
             let (dx, dy) = (s.b[0] - s.a[0], s.b[1] - s.a[1]);
             let l2 = dx * dx + dy * dy;
             let inner = s.r * hard - 0.5;
             let outer = s.r + 0.5;
-            for (x, o) in row.iter_mut().enumerate().take(x1).skip(x0) {
-                let px = x as f64 + 0.5;
+            for (x, o) in row.iter_mut().enumerate().take(x1.saturating_sub(left)).skip(x0.saturating_sub(left)) {
+                let px = (left + x) as f64 + 0.5;
                 let t = if l2 > 1e-12 { (((px - s.a[0]) * dx + (py - s.a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
                 let d = ((px - s.a[0] - dx * t).powi(2) + (py - s.a[1] - dy * t).powi(2)).sqrt();
                 if d >= outer {

@@ -19,7 +19,7 @@
 //! math defeats double-f32 emulation); in f32, orbits near the set escape at other iterations
 //! on 0.3–1.5 % of the pixels even at low magnification.
 
-use effectcraft_effects::{Buf, Coverage, EffectCtx};
+use effectcraft_effects::{Buf, Coverage, EffectCtx, TextPass};
 use effectcraft_raster::Image;
 
 use crate::context::{Enc, GpuImage, Params};
@@ -91,6 +91,7 @@ struct Items {
     h: i32,
     tiles: Vec<Vec<u32>>,
     tx: i32,
+    remaining: usize,
 }
 
 impl Items {
@@ -98,22 +99,27 @@ impl Items {
         let (w, h) = (w as i32, h as i32);
         let tx = (w + TILE - 1) / TILE;
         let ty = (h + TILE - 1) / TILE;
-        Items { stride, recs: vec![], w, h, tiles: vec![vec![]; (tx * ty).max(0) as usize], tx }
+        let count = (tx * ty).max(0) as usize;
+        Items { stride, recs: vec![], w, h, tiles: vec![vec![]; count], tx, remaining: MAX_FLOATS.saturating_sub(count + 1) }
     }
 
     /// Add an item (`rec` = its fields, without the bounds) covering float bounds `bb`
     /// ([x0, y0, x1, y1]).
-    fn push(&mut self, bb: [f64; 4], rec: &[f32]) {
+    fn push(&mut self, bb: [f64; 4], rec: &[f32]) -> Option<()> {
         if !bb.iter().all(|v| v.is_finite()) {
-            return;
+            return Some(());
         }
         let x0 = bb[0].floor().max(0.0) as i32;
         let y0 = bb[1].floor().max(0.0) as i32;
         let x1 = (bb[2].ceil().min(self.w as f64 - 1.0)) as i32;
         let y1 = (bb[3].ceil().min(self.h as f64 - 1.0)) as i32;
         if x1 < x0 || y1 < y0 || bb[2] < 0.0 || bb[3] < 0.0 {
-            return;
+            return Some(());
         }
+        // Charge the record and its references before growing the bins.
+        let cols = (x1 / TILE - x0 / TILE + 1) as usize;
+        let rows = (y1 / TILE - y0 / TILE + 1) as usize;
+        self.remaining = self.remaining.checked_sub(self.stride)?.checked_sub(cols.checked_mul(rows)?)?;
         let i = (self.recs.len() / self.stride) as u32;
         let start = self.recs.len();
         self.recs.extend_from_slice(rec);
@@ -124,6 +130,7 @@ impl Items {
                 self.tiles[(ty * self.tx + tx) as usize].push(i);
             }
         }
+        Some(())
     }
 
     /// Kernel data (tile offsets, item indices, items), the items' offset and the tile count
@@ -173,23 +180,35 @@ impl Variant {
     }
 }
 
-/// Rasterise segments (a, b, radius, value) into up to four coverages (x, y, z, w), one per
-/// variant, max-combined as raster_segs.
-fn raster_segs(e: &mut Enc, w: u32, h: u32, segs: impl Iterator<Item = ([f64; 2], [f64; 2], f64, f32)>, variants: &[Variant]) -> Option<GpuImage> {
+/// The coverage kernel and the direct paint kernels share identical
+/// tile membership, segment ordering, bounds and variant arithmetic.
+fn segment_table(w: u32, h: u32, segs: impl Iterator<Item = ([f64; 2], [f64; 2], f64, f32)>, variants: &[Variant]) -> Option<(Vec<f32>, Params)> {
     let mut items = Items::new(10, w, h);
     for (a, z, r, v) in segs {
         let pad = variants.iter().map(|k| k.radius(r)).fold(f64::NEG_INFINITY, f64::max) + 1.0;
         let bb = [a[0].min(z[0]) - pad, a[1].min(z[1]) - pad, a[0].max(z[0]) + pad, a[1].max(z[1]) + pad];
-        items.push(bb, &[a[0] as f32, a[1] as f32, z[0] as f32, z[1] as f32, r as f32, v]);
+        items.push(bb, &[a[0] as f32, a[1] as f32, z[0] as f32, z[1] as f32, r as f32, v])?;
     }
+    finish_segments(items, variants)
+}
+
+fn finish_segments(items: Items, variants: &[Variant]) -> Option<(Vec<f32>, Params)> {
+    let stride = items.stride as u32;
     let (data, items_at, tx) = items.data()?;
-    let buf = e.data(&data);
     let mut p = Params::default();
-    p.u[0] = [items_at, 10, tx, variants.len() as u32];
+    p.u[0] = [items_at, stride, tx, variants.len() as u32];
     for (k, v) in variants.iter().enumerate() {
         p.f[k] = [v.mul as f32, v.add as f32, v.min as f32, v.hard as f32];
         p.u[1][0] |= (v.linear as u32) << k;
     }
+    Some((data, p))
+}
+
+/// Rasterise segments (a, b, radius, value) into up to four coverages (x, y, z, w), one per
+/// variant, max-combined as raster_segs.
+fn raster_segs(e: &mut Enc, w: u32, h: u32, segs: impl Iterator<Item = ([f64; 2], [f64; 2], f64, f32)>, variants: &[Variant]) -> Option<GpuImage> {
+    let (data, p) = segment_table(w, h, segs, variants)?;
+    let buf = e.data(&data);
     let out = e.scratch(w, h);
     let dummy = e.zeros(1, 1);
     e.pixels("fg2_segs", &p, &dummy, None, &out, Some(&buf));
@@ -216,7 +235,7 @@ fn coverage(e: &mut Enc, w: u32, h: u32, cov: &Coverage) -> Option<GpuImage> {
                     rec.extend([q[0] as f32, q[1] as f32]);
                     bb = [bb[0].min(q[0]), bb[1].min(q[1]), bb[2].max(q[0]), bb[3].max(q[1])];
                 }
-                items.push(bb, &rec);
+                items.push(bb, &rec)?;
             }
             let (data, items_at, tx) = items.data()?;
             let buf = e.data(&data);
@@ -257,12 +276,12 @@ fn marks(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let Some(m) = effectcraft_effects::marks_plan(id, ctx, &cpu) else { return Some(b) };
     let core = Variant::plain(1.0);
     let halo = if m.softness > 0.0 { Variant { add: m.thickness * m.softness.max(0.0) + 0.5, ..Variant::plain(0.0) } } else { core };
-    let cov = raster_segs(e, b.img.width, b.img.height, m.segs.iter().map(|s| (s.a, s.b, s.r, s.v)), &[core, halo])?;
-    let mut p = Params::default();
-    p.u[0][0] = m.composite as u32;
-    p.f[0] = m.inside;
-    p.f[1] = m.outside;
-    run(e, "fg2_marks", &p, b, Some(&cov), None)
+    let (data, mut p) = segment_table(b.img.width, b.img.height, m.segs.iter().map(|s| (s.a, s.b, s.r, s.v)), &[core, halo])?;
+    let buf = e.data(&data);
+    p.u[2][0] = m.composite as u32;
+    p.f[4] = m.inside;
+    p.f[5] = m.outside;
+    run(e, "fg2_marks", &p, b, None, Some(&buf))
 }
 
 // Lightning / Advanced Lightning
@@ -310,23 +329,81 @@ fn text(e: &mut Enc, id: &str, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let cpu = cpu_buf(e, &b, false)?;
     let passes = effectcraft_effects::text_passes(id, ctx, &cpu)?;
     let (w, h) = (b.img.width, b.img.height);
-    for pass in passes {
-        let look = pass.look;
-        let mut segs = Vec::new();
-        for pl in &pass.polys {
-            effectcraft_effects::poly_segs(pl, false, pass.r, 1.0, &mut segs);
-        }
-        let sw = look.stroke_w.max(0.0);
-        let at = |add: f64| Variant { add, min: 0.05, ..Variant::plain(1.0) };
-        let cov = raster_segs(e, w, h, segs.iter().map(|s| (s.a, s.b, s.r, s.v)), &[at(0.0), at(sw * 0.5), at(-sw * 0.5)])?;
-        let mut p = Params::default();
-        p.u[0] = [look.display, look.on_original as u32, (look.display != 0 && sw > 0.0) as u32, (pass.r - sw * 0.5 > 0.05) as u32];
-        p.f[0] = look.fill;
-        p.f[1] = look.stroke;
-        p.f[2][0] = look.opacity;
-        b = run(e, "fg2_text", &p, b, Some(&cov), None)?;
+    let mut rest = passes.as_slice();
+    let mut batch = 64;
+    while !rest.is_empty() {
+        let mut count = rest.len().min(batch);
+        let (data, p) = loop {
+            if let Some(table) = text_table(w, h, &rest[..count]) {
+                break table;
+            }
+            if count == 1 {
+                return None;
+            }
+            // A rejected batch has recorded no work. Preserve the original
+            // single-pass capacity and retry the remaining groups in order.
+            batch = 1;
+            count = 1;
+        };
+        let buf = e.data(&data);
+        b = run(e, "fg2_text", &p, b, None, Some(&buf))?;
+        rest = &rest[count..];
     }
     Some(b)
+}
+
+/// A fade changes only the opacity of successive groups. Each tile's list
+/// is already in pass order. Keep the ordinal even for identical opacities:
+/// coverage is a maximum within a group, source-over between groups.
+fn text_table(w: u32, h: u32, passes: &[TextPass]) -> Option<(Vec<f32>, Params)> {
+    let (first, rest) = passes.split_first()?;
+    let look = first.look;
+    let grouped = !rest.is_empty();
+    if grouped {
+        let ordinary = |v: f32| v.is_sign_positive() && v <= 1.0;
+        if !look.fill.into_iter().chain(look.stroke).chain([look.opacity]).all(ordinary)
+            || rest.iter().any(|pass| {
+                let next = pass.look;
+                !next.on_original
+                    || !ordinary(next.opacity)
+                    || next.fill.map(f32::to_bits) != look.fill.map(f32::to_bits)
+                    || next.stroke.map(f32::to_bits) != look.stroke.map(f32::to_bits)
+                    || next.display != look.display
+                    || next.stroke_w != look.stroke_w
+                    || pass.r != first.r
+            })
+        {
+            return None;
+        }
+    }
+    let sw = look.stroke_w.max(0.0);
+    let at = |add: f64| Variant { add, min: 0.05, ..Variant::plain(1.0) };
+    let variants = [at(0.0), at(sw * 0.5), at(-sw * 0.5)];
+    let mut items = Items::new(if grouped { 12 } else { 10 }, w, h);
+    if grouped {
+        // Bound speculative combined records and bin references to 4 MiB.
+        items.remaining = items.remaining.min(1 << 20);
+    }
+    let mut segs = Vec::new();
+    for (group, pass) in passes.iter().enumerate() {
+        let pad = variants.iter().map(|k| k.radius(pass.r)).fold(f64::NEG_INFINITY, f64::max) + 1.0;
+        for pl in &pass.polys {
+            segs.clear();
+            effectcraft_effects::poly_segs(pl, false, pass.r, 1.0, &mut segs);
+            for seg in &segs {
+                let (a, z) = (seg.a, seg.b);
+                let bb = [a[0].min(z[0]) - pad, a[1].min(z[1]) - pad, a[0].max(z[0]) + pad, a[1].max(z[1]) + pad];
+                let rec = [a[0] as f32, a[1] as f32, z[0] as f32, z[1] as f32, seg.r as f32, seg.v, group as f32, pass.look.opacity];
+                items.push(bb, &rec[..items.stride - 4])?;
+            }
+        }
+    }
+    let (data, mut p) = finish_segments(items, &variants)?;
+    p.u[2] = [look.display, look.on_original as u32, (look.display != 0 && sw > 0.0) as u32, (first.r - sw * 0.5 > 0.05) as u32];
+    p.f[4] = look.fill;
+    p.f[5] = look.stroke;
+    p.f[6][0] = look.opacity;
+    Some((data, p))
 }
 
 fn radio_waves(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -545,4 +622,56 @@ fn eyedropper(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     p.f[0] = fill;
     p.f[1][0] = (ctx.params.f("blendWithOriginal") / 100.0) as f32;
     run(e, "fg2_eyedropper", &p, b, None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touching_fades_keep_distinct_coverage_groups_in_each_tile() {
+        let look = effectcraft_effects::TextLook {
+            display: 2,
+            fill: [1.0; 4],
+            stroke: [0.5; 4],
+            stroke_w: 2.0,
+            on_original: false,
+            opacity: 0.25,
+        };
+        let pass = |x, opacity| TextPass {
+            polys: vec![vec![[x, 7.0], [x + 3.0, 7.0], [x, 10.0]]],
+            r: 0.875,
+            look: effectcraft_effects::TextLook { opacity, on_original: true, ..look },
+        };
+        let mut passes = [pass(-50.0, 0.25), pass(4.0, 0.5), pass(21.0, 0.75), pass(4.0, 0.5)];
+        passes[0].look.on_original = false;
+        let (data, p) = text_table(47, 15, &passes).unwrap();
+        let [start, stride, _, _] = p.u[0];
+        let groups = |tile: usize| {
+            data[data[tile] as usize..data[tile + 1] as usize]
+                .iter()
+                .map(|&idx| {
+                    let at = (start + stride * idx as u32) as usize;
+                    (data[at + 6] as usize, data[at + 7])
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(groups(0), [(1, 0.5), (1, 0.5), (3, 0.5), (3, 0.5)]);
+        assert_eq!(groups(1), [(2, 0.75), (2, 0.75)]);
+        assert!(groups(2).is_empty());
+        passes[2].look.on_original = false;
+        assert!(text_table(47, 15, &passes).is_none(), "a later replacement must start a new draw");
+        assert!(text_table(47, 15, &passes[2..3]).is_some());
+    }
+
+    #[test]
+    fn item_budget_counts_every_tile_before_appending_the_record() {
+        let mut items = Items::new(10, 49, 35);
+        let rec = [1.0; 6];
+        items.push([0.0, 0.0, 1.0, 1.0], &rec).unwrap();
+        let before = (items.tiles.clone(), items.recs.clone());
+        items.remaining = 10 + 4 * 3 - 1;
+        assert!(items.push([0.0, 0.0, 48.0, 34.0], &rec).is_none());
+        assert_eq!((items.tiles, items.recs), before);
+    }
 }
