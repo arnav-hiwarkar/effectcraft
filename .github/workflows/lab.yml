@@ -4,7 +4,7 @@ permissions: { contents: write, actions: read }
 defaults: { run: { shell: 'bash -eo pipefail {0}' } }
 jobs:
   lab:
-    strategy: { fail-fast: false, matrix: { scene: [demo, moving, title, cards, texture, pops, parts] } }
+    strategy: { fail-fast: false, matrix: { scene: [demo, moving, title, parts] } }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -48,6 +48,6 @@ jobs:
           CARGO_PROFILE_RELEASE_DEBUG=1 cargo build --release -p craft-video --features av1-large-encode,threads --example av1_lab --example rav1e_lab
           cp target/release/examples/av1_lab $GITHUB_WORKSPACE/lab && cp target/release/examples/rav1e_lab $GITHUB_WORKSPACE/rav1e_lab
       - run: bash bench/lab.sh ${{ matrix.scene }} 2>&1 | tee results.txt
-      - run: bash bench/publish.sh labav1b-${{ matrix.scene }} results.txt prof*.txt
+      - run: bash bench/publish.sh labav1c-${{ matrix.scene }} results.txt prof*.txt
         if: always()
         env: { GH_TOKEN: '${{ github.token }}' }

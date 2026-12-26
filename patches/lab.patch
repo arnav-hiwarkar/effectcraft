@@ -268,7 +268,7 @@ index 0000000000..0f1b439e4f
 +    }
 +}
 diff --git a/crates/video/src/av1/encode/decide.rs b/crates/video/src/av1/encode/decide.rs
-index 7c04365385..2983cc2d36 100644
+index 7c04365385..3cde993b27 100644
 --- a/crates/video/src/av1/encode/decide.rs
 +++ b/crates/video/src/av1/encode/decide.rs
 @@ -3,13 +3,15 @@
@@ -671,17 +671,18 @@ index 7c04365385..2983cc2d36 100644
          // positions already evaluated cannot beat `best` again (costs are deterministic)
          let mut seen: Vec<[i32; 2]> = Vec::with_capacity(64);
          let mut best = ([0, 0], f64::MAX);
-@@ -638,6 +761,9 @@ impl<'a> Decider<'a> {
+@@ -638,6 +761,10 @@ impl<'a> Decider<'a> {
                  best = (m, cst);
              }
          }
-+        if on('G') && best.1 <= least + 2.0 * (n * n) as f64 {
++        let good = if on('G') { 2.0 } else if on('W') { 1.0 } else if on('g') { 0.5 } else { 0.0 };
++        if good > 0.0 && best.1 <= least + good * (n * n) as f64 {
 +            return (best.0, mv_bits(best.0));
 +        }
          let mut step = 8 * if n >= 32 {
              16
          } else if n == 16 {
-@@ -645,7 +771,10 @@ impl<'a> Decider<'a> {
+@@ -645,7 +772,10 @@ impl<'a> Decider<'a> {
          } else {
              4
          };
@@ -693,7 +694,7 @@ index 7c04365385..2983cc2d36 100644
              let mut moved = true;
              let mut iters = 0;
              while moved && iters < 16 {
-@@ -667,12 +796,24 @@ impl<'a> Decider<'a> {
+@@ -667,12 +797,24 @@ impl<'a> Decider<'a> {
              }
              step >>= 1;
          }
@@ -721,7 +722,7 @@ index 7c04365385..2983cc2d36 100644
          };
          let mut seen_sub: Vec<[i32; 2]> = Vec::with_capacity(24);
          for m in cands {
-@@ -706,77 +847,54 @@ impl<'a> Decider<'a> {
+@@ -706,77 +848,54 @@ impl<'a> Decider<'a> {
  
      /// Approximate luma prediction for motion search: exact at whole and half-sample
      /// positions (precomputed planes), averaged neighbours at quarter-sample positions.
@@ -836,7 +837,7 @@ index 7c04365385..2983cc2d36 100644
          }
      }
  
-@@ -795,7 +913,7 @@ impl<'a> Decider<'a> {
+@@ -795,7 +914,7 @@ impl<'a> Decider<'a> {
              let rr = refp.row((ry + i as i32).clamp(0, ly) as usize);
              if inside {
                  let rrow = &rr[rx as usize..rx as usize + w];
@@ -845,7 +846,7 @@ index 7c04365385..2983cc2d36 100644
              } else {
                  for j in 0..w {
                      let b = rr[(rx + j as i32).clamp(0, lx) as usize];
-@@ -809,95 +927,51 @@ impl<'a> Decider<'a> {
+@@ -809,95 +928,51 @@ impl<'a> Decider<'a> {
          sad
      }
  
@@ -965,7 +966,7 @@ index 7c04365385..2983cc2d36 100644
              pl.data[o..o + n].copy_from_slice(&blk[i * n..i * n + n]);
          }
      }
-@@ -926,39 +1000,53 @@ impl<'a> Decider<'a> {
+@@ -926,39 +1001,53 @@ impl<'a> Decider<'a> {
          let src = &self.src[p];
          let TxScratch { res, coef, levels, deq, resid, recon } = sc;
          let (res, coef, levels) = (&mut res[..nn], &mut coef[..nn], &mut levels[..nn]);
@@ -1034,7 +1035,7 @@ index 7c04365385..2983cc2d36 100644
          if dist + self.lambda * bits >= zero_dist + self.lambda {
              levels.fill(0);
              return (TxEval { nonzero: false, dist: zero_dist, bits: 1.0 }, false);
-@@ -990,6 +1078,21 @@ impl<'a> Decider<'a> {
+@@ -990,6 +1079,21 @@ impl<'a> Decider<'a> {
      }
  }
  
@@ -1056,7 +1057,7 @@ index 7c04365385..2983cc2d36 100644
  /// Smallest `x >= 0` with `(x / q + rnd) as i32 >= 1` in f32 arithmetic. The expression is
  /// monotone in `x`, so a binary search over the bit patterns finds the exact boundary.
  fn zero_threshold(q: f32, rnd: f32) -> f32 {
-@@ -1017,34 +1120,68 @@ fn log2_of(table: &[f64; LOG2_TABLE_LEN], v: usize) -> f64 {
+@@ -1017,34 +1121,68 @@ fn log2_of(table: &[f64; LOG2_TABLE_LEN], v: usize) -> f64 {
      if v < LOG2_TABLE_LEN { table[v] } else { (v as f64).log2() }
  }
  
@@ -1146,7 +1147,7 @@ index 7c04365385..2983cc2d36 100644
      let lg = log2_table();
      let mut bits = 3.0 + log2_of(lg, eob);
      for &pos in &scan[..eob] {
-@@ -1119,6 +1256,42 @@ mod tests {
+@@ -1119,6 +1257,42 @@ mod tests {
          }
      }
  
@@ -1189,7 +1190,7 @@ index 7c04365385..2983cc2d36 100644
      /// The SATD as it was before the fixed-size version: runtime block size, column gather.
      fn satd_ref(src: &Plane, x: usize, y: usize, n: usize, pred: &[u16]) -> u64 {
          let k = n.min(8);
-@@ -1172,7 +1345,7 @@ mod tests {
+@@ -1172,7 +1346,7 @@ mod tests {
              for n in [4usize, 8, 16, 32] {
                  let pred: Vec<u16> = (0..n * n).map(|_| (next() % (max + 1)) as u16).collect();
                  for (p, x, y) in [(0, 0, 0), (0, 32, 40), (1, 8, 4)] {
@@ -1198,7 +1199,7 @@ index 7c04365385..2983cc2d36 100644
                  }
              }
          }
-@@ -1254,13 +1427,13 @@ mod tests {
+@@ -1254,13 +1428,13 @@ mod tests {
              for (x, y, rx, ry) in [(0usize, 0usize, 0i32, 0i32), (32, 40, 29, 43), (96, 72, 90, 70), (8, 8, -5, -3)] {
                  let full_ref = dec.sad_ref(&refp, [rx, ry], [x, y], n, [0.0, f64::INFINITY]);
                  let pred: Vec<u16> = (0..n * n).map(|_| (next() % 256) as u16).collect();
