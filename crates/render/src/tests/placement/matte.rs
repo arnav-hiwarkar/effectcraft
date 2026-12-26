@@ -12,7 +12,16 @@ fn compare(r: &Renderer<'_>, ctx: &EvalCtx<'_>, layer: &Layer, backdrop: &Image)
     let mut iso = Image::new(full.width, full.height);
     let body = r.styled_to_blend(r.styled(ctx, layer, None).unwrap()).body;
     r.place(ctx, layer, &body, &mut iso, BlendMode::Normal, 1.0);
-    r.composite_iso(ctx, layer, iso, &mut full, ctx.opacity(layer) as f32);
+    let mask = r.track_matte(ctx, layer).map(|(m, _)| {
+        let mut placed = Image::new(full.width, full.height);
+        if m.is_active_at(ctx.time)
+            && let Some(buf) = r.layer_buf(ctx, m)
+        {
+            r.place(ctx, m, &buf, &mut placed, BlendMode::Normal, ctx.opacity(m) as f32);
+        }
+        placed
+    });
+    r.composite_iso_with(ctx, layer, iso, &mut full, ctx.opacity(layer) as f32, mask);
     let changed = r.draw_layer(ctx, layer, &mut actual, false);
     for (i, (p, q)) in actual.data.iter().zip(&full.data).enumerate() {
         assert_eq!(p.map(f32::to_bits), q.map(f32::to_bits), "pixel {i}, {:?}, {:?}", layer.track_matte, layer.blend_mode);

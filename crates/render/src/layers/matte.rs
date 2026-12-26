@@ -1,6 +1,6 @@
 //! Effective track matte support and compositing of resolved camera windows.
 
-use super::{EvalCtx, Image, Layer, MatteKind, Region, Renderer, color::PxRect, matte_factor};
+use super::{Coverage, EvalCtx, Image, Layer, MatteKind, Region, Renderer, color::PxRect, matte_factor, stencil};
 use rayon::prelude::*;
 
 type Landing = (Image, u32, u32);
@@ -10,11 +10,22 @@ impl Renderer<'_> {
     /// occlusion. Its provider can be another camera window or a 2D warp.
     pub(crate) fn composite_projected(&self, ctx: &EvalCtx, layer: &Layer, mut fill: Landing, canvas: &mut Image, projected: Option<Landing>) -> Region {
         let size = (canvas.width, canvas.height);
-        let whole = layer.blend_mode.is_stencil() || (layer.preserve_transparency && !canvas.data.par_iter().all(|p| p[3].is_finite()));
+        let track = self.track_matte(ctx, layer);
+        if layer.blend_mode.is_stencil() {
+            // The camera already applied opacity. Synthesize transparent
+            // source spans even outside both landed rectangles.
+            let provider = track.map(|(m, kind)| {
+                let (image, x, y) = projected.unwrap_or_else(|| self.matte_landing(ctx, m, size));
+                (Coverage::placed(image, x, y), kind)
+            });
+            let source = Coverage::placed(fill.0, fill.1, fill.2);
+            return stencil::blend(canvas, source, provider, layer.blend_mode, 1.0, layer.preserve_transparency);
+        }
+        let whole = layer.preserve_transparency && !canvas.data.par_iter().all(|p| p[3].is_finite());
         if whole && (fill.0.width, fill.0.height) != size {
             fill = (fill.0.crop(-i64::from(fill.1), -i64::from(fill.2), size.0, size.1), 0, 0);
         }
-        if let Some((m, kind)) = self.track_matte(ctx, layer) {
+        if let Some((m, kind)) = track {
             // For a small fill, let the existing 2D warp clip a large
             // provider. For a large fill, try the opposite direction.
             let large = fill.0.data.len() > canvas.data.len() / 2;

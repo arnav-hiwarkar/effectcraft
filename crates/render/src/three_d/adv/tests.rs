@@ -1304,13 +1304,28 @@ fn projected_layers_keep_canvas_coordinates_for_2d_and_3d_mattes() {
         assert_eq!(crop.x > 0 && crop.y > 0, !large);
         for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
             layer.track_matte = Some(TrackMatte { layer: ctx.comp.layers[0].id, kind });
-            for mode in [BlendMode::Screen, BlendMode::Dissolve, BlendMode::StencilAlpha] {
+            for mode in [
+                BlendMode::Screen,
+                BlendMode::Dissolve,
+                BlendMode::StencilAlpha,
+                BlendMode::StencilLuma,
+                BlendMode::SilhouetteAlpha,
+                BlendMode::SilhouetteLuma,
+            ] {
                 layer.blend_mode = mode;
-                layer.preserve_transparency = mode == BlendMode::Screen;
+                layer.preserve_transparency = matches!(mode, BlendMode::Screen | BlendMode::StencilLuma | BlendMode::SilhouetteAlpha);
                 let mut actual = Image::filled(size.0, size.1, [0.15, 0.1, 0.25, 0.6]);
                 let mut expected = actual.clone();
-                let mask = solo_matte(&ctx, &layer).map(|(solo, _)| full(&solo));
-                r.composite_iso_with(&ctx, &layer, full(&layer), &mut expected, 1.0, mask);
+                let mask = match solo_matte(&ctx, &layer) {
+                    Some((solo, _)) => full(&solo),
+                    None => {
+                        let m = &ctx.comp.layers[0];
+                        let mut placed = Image::new(size.0, size.1);
+                        r.place(&ctx, m, &r.layer_buf(&ctx, m).unwrap(), &mut placed, BlendMode::Normal, ctx.opacity(m) as f32);
+                        placed
+                    }
+                };
+                r.composite_iso_with(&ctx, &layer, full(&layer), &mut expected, 1.0, Some(mask));
                 draw_run(&r, &ctx, &[&layer], &mut actual, false);
                 for (i, (a, b)) in actual.data.iter().zip(&expected.data).enumerate() {
                     assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "projected {projected}, large {large}, {kind:?} {mode:?} at {i}");
