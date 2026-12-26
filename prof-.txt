@@ -1,0 +1,21 @@
+    20.34%  lab      lab                [.] craft_video::hevc::encode::frame::satd_strip
+    11.69%  lab      lab                [.] craft_video::hevc::encode::transform::forward
+    11.41%  lab      lab                [.] <craft_video::hevc::encode::me::MeRef>::sad::<<craft_video::hevc::encode::frame::FrameCoder>::motion_search::{closure#2}::{closure#1}>
+     7.72%  lab      lab                [.] craft_video::hevc::encode::me::half_samples
+     7.69%  lab      lab                [.] craft_video::hevc::encode::transform::inverse
+     3.79%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::code_tb
+     3.43%  lab      lab                [.] <craft_video::hevc::encode::me::MeRef>::approx_pred
+     2.57%  lab      lab                [.] craft_video::hevc::encode::transform::quantize
+     2.54%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::try_mode
+     2.36%  lab      lab                [.] craft_video::hevc::encode::intra::predict
+     2.18%  lab      lab                [.] hevc_lab::main
+     2.00%  lab      lab                [.] craft_video::hevc::encode::frame::residual_coding::<craft_video::hevc::encode::cabac::Estimator>
+     1.36%  lab      lab                [.] <alloc::vec::Vec<u16> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<u16, core::iter::adapters::copied::Copied<core::iter::adapters::flatten::FlatMap<core::iter::adapters::take::Take<core::slice::iter::Chunks<u16>>, &[u16], <craft_video::hevc::encode::Encoder>::last_reconstruction::{closure#0}::{closure#0}>>>>::from_iter
+     1.18%  lab      libc.so.6          [.] 0x00000000001a1efa
+     1.14%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::decide
+     1.14%  lab      libc.so.6          [.] 0x00000000001a1653
+     1.00%  lab      lab                [.] craft_video::hevc::encode::inter::mc_luma
+     0.93%  lab      lab                [.] <craft_video::hevc::encode::Encoder>::encode_at
+     0.79%  lab      libc.so.6          [.] 0x00000000001a1668
+
+
