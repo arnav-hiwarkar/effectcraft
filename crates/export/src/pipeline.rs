@@ -2012,8 +2012,8 @@ impl<'a> Cx<'a> {
     /// attribute to another frame, temporal effects, shutter samples or expression evaluation.
     fn gop_hold_source(&self, comp: &Comp) -> bool {
         use effectcraft_project::{AutoOrient, FrameBlend, GroupKind, ItemKind, LayerSource, Node};
-        self.job.accel.is_none()
-            && self.job.options.hardware.is_none()
+        // (the caller checks that the CPU draws: an attached GPU does not matter)
+        self.job.options.hardware.is_none()
             && self.job.options.strict_footage
             && self.frame_times.is_none()
             && self.project.settings.bit_depth == BitDepth::Bpc8
@@ -2119,6 +2119,19 @@ impl<'a> Cx<'a> {
         .then_some(to)
     }
 
+    /// `draw` with the CPU `renderer`, noting what frame `k` was drawn from in a job that keeps
+    /// what it encodes.
+    fn drawn_noting<T>(&self, k: u64, renderer: &Renderer<'_>, draw: impl FnOnce(&Renderer<'_>) -> T) -> T {
+        let Some(log) = self.kept.as_ref().map(|k| k.log()) else { return draw(renderer) };
+        let out = {
+            let mut own = self.renderer_on(crate::JobRenderer::Cpu);
+            own.reads = Some(&log);
+            draw(&own)
+        };
+        self.note_reads(k, Some(log));
+        out
+    }
+
     /// What each slot of an exact batch was drawn from: the carried picture, then the frames drawn.
     fn slot_files(&self, carried: Option<Option<ReadFiles>>, drawn: &[u64]) -> Vec<Option<ReadFiles>> {
         carried.into_iter().chain(drawn.iter().map(|&k| self.kept.as_ref()?.files(k))).collect()
@@ -2159,17 +2172,7 @@ impl<'a> Cx<'a> {
         let draw = |k, _| {
             let FrameSample::Progressive(t) = self.job.settings.sample(comp, k) else { return None };
             let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
-            let to = Pack::Over(comp.background);
-            let Some(log) = self.kept.as_ref().map(|k| k.log()) else {
-                return Some(renderer.comp_frame_cpu_packed(self.job.comp, t, to));
-            };
-            let px = {
-                let mut own = self.renderer_on(crate::JobRenderer::Cpu);
-                own.reads = Some(&log);
-                own.comp_frame_cpu_packed(self.job.comp, t, to)
-            };
-            self.note_reads(k, Some(log));
-            Some(px)
+            Some(self.drawn_noting(k, &renderer, |r| r.comp_frame_cpu_packed(self.job.comp, t, Pack::Over(comp.background))))
         };
         let drawn = batch.draw.clone();
         let mut pictures = Vec::with_capacity(batch.draw.len() + usize::from(carry.is_some()));
@@ -3311,7 +3314,7 @@ mod tests {
     }
 
     /// An accelerator that renders nothing itself (the tests only check whether frames are capped).
-    struct NoAccel;
+    pub(super) struct NoAccel;
     impl effectcraft_render::Accelerator for NoAccel {
         fn name(&self) -> String {
             "none".into()

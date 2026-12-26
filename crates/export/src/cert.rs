@@ -391,17 +391,12 @@ fn uniform_stack(layer: &Layer) -> bool {
         })
 }
 
-pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Vec<Vec<Card>>> {
+/// `reads` notes the files the poses are worked out from, if any.
+pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], reads: Option<&effectcraft_render::reads::ReadLog>) -> Option<Vec<Vec<Card>>> {
     let job = cx.job;
     let comp = cx.comp()?;
-    if job.expr.is_some()
-        || job.options.caches.is_some()
-        || !detached(job)
-        || !eligible(job, comp)
-        || frames.is_empty()
-        || frames.len() > MAX_FRAMES as usize
-        || !job.output.format.is_movie()
-    {
+    // The caller checks that the CPU draws. No admitted layer has an expression.
+    if !eligible(job, comp) || frames.is_empty() || frames.len() > MAX_FRAMES as usize || !job.output.format.is_movie() {
         return None;
     }
     let plan = ExportPlan::compile(job).ok()?;
@@ -410,7 +405,11 @@ pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -
         return None;
     }
     let canvas = PxRect { x0: 0, y0: 0, x1: comp.width, y1: comp.height };
-    let renderer = cx.renderer_on(crate::JobRenderer::Cpu);
+    let mut renderer = cx.renderer_on(crate::JobRenderer::Cpu);
+    renderer.reads = reads;
+    // Keep one-pixel effect results out of a queue's caches and this job's effect plan.
+    renderer.cache = None;
+    renderer.effect_plan = None;
     let pipe = Pipe::of(&cx.project.settings);
     let mut sources = Vec::with_capacity(comp.layers.len());
     for (i, layer) in comp.layers.iter().enumerate() {
@@ -634,8 +633,7 @@ pub(crate) fn card_movers(job: &Job<'_>) -> Option<Vec<effectcraft_project::Laye
     let comp = job.project.comp(job.comp)?;
     let plan = ExportPlan::compile(job).ok()?;
     let size = (comp.width, comp.height);
-    if !detached(job)
-        || !generated_canvas(job, comp)
+    if !generated_canvas(job, comp)
         || !(1..=48).contains(&comp.layers.len())
         || job.project.settings.bit_depth != BitDepth::Bpc8
         || plan.render_depth() != BitDepth::Bpc8
