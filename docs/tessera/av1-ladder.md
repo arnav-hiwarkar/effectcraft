@@ -11,11 +11,21 @@ The Rust entry point `export_av1_ladder` returns the first report and a prefix o
 ## What is shared
 
 - For rates with the same picture as the first output, the normal movie pipeline retains its held pictures and render-ahead. Each encoder borrows the packed picture.
-- With different pictures, sample and weave fields once, then crop once. Resize every output directly from that crop. A smaller first output can precede a larger one. Neither may exceed the crop. A matching size with a different active filter needs its own conversion.
+- With different pictures, sample and weave fields once, then crop once. Resize every output directly from that crop. A smaller first output can precede a larger one. An enlargement may reach twice the cropped width and height. A resize that shrinks one axis while enlarging the other ends the shared run. A matching size with a different active filter needs its own conversion.
 - A distinct follower size and filter gets one set of packed planes, even when other rates intervene. Adjacent frames with the same known renderer key keep the packed inputs across batch boundaries. An unknown key requires fresh rendering.
 - Each bitrate has one continuous AV1 encoder. Every presentation tick advances every surviving encoder, including on a hold or keyframe. The first output encodes before its followers. Followers can run concurrently on existing Rayon workers. The owner accepts packets in queue order, verifies keyframe alignment and handles the original audio and WebM group boundaries.
 
 The first report counts staged outputs, frame indices with parallel follower dispatch, and additional scaled pictures packed. The last counter excludes the first output's resize and unscaled inputs. Dispatch counts cannot establish simultaneous execution or speedup.
+
+## Opt-in single-image super-resolution
+
+Set both `EFFECTCRAFT_AV1_LADDER=1` and `EFFECTCRAFT_AV1_LADDER_SUPERRES=1` for the native software queue. Choose the render resolution explicitly. For example, render a 1920×1080 comp at half resolution, then request 640×360, 960×540 and several High 1920×1080 rates. The common draw remains 960×540. The exporter never reduces the requested render resolution itself. For 4K, put the largest output first to avoid charging its encoder to the additional follower budget.
+
+For a High RGB enlargement of up to 2× in either or both axes, start from the ordinary bicubic result. Project it back to the cropped source pixel centres with a bilinear filter. Apply one damped correction in raster order, bounding each corrected RGB component by the local source range. Leave alpha and taps with partial coverage alone. The correction reuses the current output image and needs no residual frame. Matching rates borrow the same packed result. Every output encodes its full requested dimensions. This is pre-encode reconstruction. AV1's separate [in-loop super-resolution syntax](https://aomediacodec.github.io/av1-spec/#superres-params-syntax) stays unchanged.
+
+Use `export_av1_superres_ladder` with an empty follower slice to reproduce an individual output. The host does this on a declined suffix. The queue keeps enlargements requiring reconstruction out of ordinary MP4 packet sharing and temporary packet history. An attached disk cache, external encoder, GPU, sink, timeline stage, non-strict job, other logging mode or non-bitrate request disables reconstruction. Low resizes, reductions and alpha-only outputs retain their usual filters. The ordinary `export_av1_ladder` API shares eligible enlargements with their original filters.
+
+Count pre-encode back-projection passes in the first report. A pass can leave flat or transparent pictures unchanged. Compare every rate to its own solo export across keyframes. Compare reconstructed output to a full-render reference and ordinary bicubic separately. [Single-image reconstruction research](https://ieeexplore.ieee.org/abstract/document/6767267) discusses edge ringing. Inspect text, fine linework, transparent edges, motion and cuts. Reject on worse projection error, visible ringing, softer text or a VMAF loss over two points versus the full render at the same bitrate. No quality result is available yet.
 
 ## Bounds and fallback
 
@@ -37,7 +47,11 @@ Twelve rates at one additional resolution can reduce twelve follower conversions
 | Odd sizes, 10-bit, matte | Cross both filters at one size. Compare full files and independently decoded planes, timing, colour and keyframes. |
 | Audio | Mix silent, identical and distinct Opus recipes at fractional frame rates. Check end trim and interleave. |
 | Failure controls | Exercise one worker, denied mux credits, Stop, short writes and destination collisions. Check cleanup and publication order. |
-| Ineligible or unique sizes | Verify ordinary fallback on upscales, incompatible settings or unsupported paths. Include one output and a pair as overhead controls. |
+| Ineligible or unique sizes | Verify ordinary fallback beyond 2×, on mixed-axis shrink and growth, incompatible settings or unsupported paths. Include one output and a pair as overhead controls. |
+
+For the enlargement case, compare twelve serial reconstructed exports against the same twelve outputs sharing a draw. Only expensive common rendering and reconstruction can plausibly yield a 10× total win. With equal serial costs, the added eleven encoders and writes must fit in 20% of a single pass. Measure the normal ladder with the same image sizes separately. A full-size AV1 encoder still processes every tick.
+
+The enlarged moving-footage control uses an odd crop, Main10, a large first output, mixed filters and nonadjacent rates with a common width-only enlargement. It checks source requests, reconstruction count, independent files against solo exports, cancellation and a declined oversized suffix. The separate projection control exercises an HDR edge and fractional coverage. Neither control has run.
 
 The moving-footage test uses a resized first output followed by twelve larger rates. The admission test interleaves filters under a memory limit that only accommodates the third follower if the first conversion is shared. Both compare standalone files. Neither test has been run on this change.
 

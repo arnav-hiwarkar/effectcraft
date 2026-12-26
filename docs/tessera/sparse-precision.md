@@ -74,10 +74,14 @@ submission order, audio or timestamps.
 5. Start with a full expansion. For a later picture, the previous cell at
    the tile origin represents every previous cell there by steps 2–4. Compare
    all four Y values and both chroma codes at full precision. Equal codes
-   leave the tile in place. For a full-width grid with only one row of
-   chroma cells, compare the entire packed row pair and repeat it directly
-   on a change. In other grids the first difference clones the previous
-   planes once. Fill each differing rectangle with its new pattern. Equal ordered
+   across the grid keep the previous allocation. For a full-width grid
+   with only one row of chroma cells, compare the entire packed row pair.
+   On a miss with a shared predecessor, expand the current representatives
+   directly into new planes. Each horizontal interval repeats a pair of Y
+   codes per luma row and a single code per chroma plane. Copy the complete
+   two-row Y pattern and single-row U and V patterns within each band until
+   its last row, including any partial final doubling. This avoids cloning
+   the previous planes before overwriting the changed rectangles. Equal ordered
    card lists can skip the compact draw entirely. Even when distinct sources
    round to the same output, the next partition uses the latest geometry.
 6. A movie tail must come from this path, job, conversion, size and immediately
