@@ -77,6 +77,26 @@ before the request selects the last one. The limit remains 16 pictures, 64 MiB
 and the available source slots and bytes. Holds keep the direction unchanged.
 A jump, forward step or cache clear resets the reverse sequence.
 
+Two equal backward steps of 2–16 source pictures also establish a reverse
+scan. The synchronous VAAPI reader decodes every reference from the IDR
+through the requested picture. It trims the prefix and uses the
+[select filter](https://ffmpeg.org/ffmpeg-filters.html#select_002c-aselect)
+before download to keep only pictures at that spacing. For example, after
+requests 31, 28 and 25 in a GOP starting at 16, the last request downloads
+16, 19, 22 and 25 in ascending order. The receipt must carry fragment times
+0, 3, 6 and 9. A later request for 24 misses this window. A hold keeps the
+current spacing. A turn or changed step must establish its own cadence.
+The same byte and slot limits apply to the selected pictures. Compressed
+input limits still apply to the entire prefix. Pooled prefetch is separate.
+
+With 16 available slots and one 120-picture GOP, requesting every other
+picture from 119 down to 1 plans six launches and 62 downloads instead of
+60 launches and 896 downloads. These are modeled counts. Compare cold
+and warm wall time through drain, especially at UHD where only two P010
+pictures fit. A one-slot cache or all-IDR input cannot amortize launches
+this way. Verify that the driver accepts selection on hardware surfaces,
+and that missing or renumbered pictures cause a refusal.
+
 For a scan of consecutive IDRs, the reader can group independent pictures after
 the previous window was fully used and the next request is adjacent. A group
 stops at the first non-sync sample, 16 pictures, 16 MiB of compressed input,
