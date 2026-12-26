@@ -124,8 +124,8 @@ fn storage<T>(count: usize, room: &mut usize) -> Option<Vec<T>> {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Unit {
-    Image,
-    Gop,
+    PartialCycle,
+    WholeCycle,
 }
 
 /// Keep open-refusal replay to the original hidden alpha case. The
@@ -169,7 +169,7 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice:
 /// Scratch space belongs to the caller's reservation and is freed before capture.
 pub(crate) fn image_period(job: &Cx<'_>, comp: &Comp, total: u64, mut room: usize) -> Option<u64> {
     let interval = eligible_interval(job, comp, total, 1, false)?;
-    let period = seed_frames(job, comp, total, interval, Unit::Image, &mut room)?;
+    let period = seed_frames(job, comp, total, interval, Unit::PartialCycle, &mut room)?;
     running(job).then_some(period)
 }
 
@@ -344,9 +344,17 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
     if splice {
         return splice_hits(job, comp, total, k, room, |layer, i| sample(job, comp, layer, i));
     }
-    let mut hits = storage::<Hit>((total / k) as usize, &mut room)?;
-    let period = seed_frames(job, comp, total, k, Unit::Gop, &mut room)?;
-    for at in (period..total).step_by(k as usize) {
+    // HEVC's closed groups restart at an IDR. End the proof at the last
+    // complete group and let the ordinary fresh run encode any short tail.
+    // A final partial *cycle* can still contain complete, reusable groups.
+    let (end, unit) = if job.output.format == crate::OutputFormat::Hevc {
+        (total - total % k, Unit::PartialCycle)
+    } else {
+        (total, Unit::WholeCycle)
+    };
+    let mut hits = storage::<Hit>((end / k) as usize, &mut room)?;
+    let period = seed_frames(job, comp, end, k, unit, &mut room)?;
+    for at in (period..end).step_by(k as usize) {
         hits.push(Hit { at, source: (at % period) as usize, captured: period as usize });
     }
     (running(job) && !hits.is_empty()).then_some(hits)
@@ -465,15 +473,15 @@ fn splice_hits<T: Copy + PartialEq>(
     (running(job) && !hits.is_empty()).then_some(hits)
 }
 
-/// Movies still require a whole-GOP divisor. An image sequence can stop
-/// mid-loop, but every frame of that suffix must match the prefix too.
+/// Each candidate contains whole units. When a partial final cycle is
+/// allowed, every frame in that suffix must still match the prefix.
 fn seed_frames(job: &Cx<'_>, comp: &Comp, total: u64, k: u64, unit: Unit, room: &mut usize) -> Option<u64> {
     if !total.is_multiple_of(k) {
         return None;
     }
     let limit = MAX_SEED.min(total / 2);
     let mut periods = storage::<u64>((limit / k) as usize, room)?;
-    periods.extend((1..=limit / k).map(|n| n * k).filter(|&p| unit == Unit::Image || total.is_multiple_of(p)));
+    periods.extend((1..=limit / k).map(|n| n * k).filter(|&p| unit == Unit::PartialCycle || total.is_multiple_of(p)));
 
     let mut prefix = storage::<Sample>(limit as usize, room)?;
     for layer in &comp.layers {

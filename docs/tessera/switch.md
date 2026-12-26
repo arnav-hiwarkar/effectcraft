@@ -1,6 +1,13 @@
 # One switch for the exact features
 
-**Unmeasured. No speed claim.** Off by default.
+**Unmeasured. No speed claim.** The umbrella switch is off by default.
+
+Native software HEVC tries exact period replay automatically for strict, silent
+constant-QP movies of eligible generated solids on a settled CPU. An explicit
+`EFFECTCRAFT_PERIOD_REPLAY=0` disables that attempt. An explicit
+`EFFECTCRAFT_TESSERA=0` also disables it unless the feature is separately enabled.
+Unresolved Auto, external encoder requests, encoder priors and the experimental
+HEVC still mode do not get this automatic choice. General splice replay remains opt-in.
 
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
 file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,

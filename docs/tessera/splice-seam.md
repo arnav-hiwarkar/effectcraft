@@ -59,6 +59,17 @@ only when widening the same byte-rendered input.
 Unresolved renderer selection, mixed disk plans and private idle spools
 stay on the original schedule. This does not enable splice replay by default.
 
+The narrower period path runs automatically for eligible silent HEVC jobs on
+the native software encoder. A strict CPU export of ordinary generated solids
+can stop after any complete group in a cycle. For example, in A B A B A
+followed by a single picture, the first two groups are fresh. The next three
+can reuse them only if every picture matches, including the last A. The
+single picture always goes through fresh encoding. An edited middle picture
+invalidates the proposed period even when both endpoints still agree.
+Compare with `EFFECTCRAFT_PERIOD_REPLAY=0` and an empty disk cache on each
+side. Check the actual muxed count in the packet replay receipt separately
+from published wall time. No elapsed gain has been measured.
+
 Finish the disk group before emitting a local hit. Local packets go to
 the mux without a disk write or a synthetic source record. Resume fresh
 capture at the actual next picture. A later export can still find the

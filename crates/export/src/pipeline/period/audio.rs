@@ -70,6 +70,63 @@ fn job<'a>(project: &'a Project, comp: ItemId, settings: &'a RenderSettings, out
 }
 
 #[test]
+fn ordinary_hevc_export_replays_complete_cycles_and_encodes_the_final_cut() {
+    use effectcraft_project::{Keyframe, Value};
+
+    // A B A B A | tail. Only the center distinguishes A from B. The
+    // singleton is a completely different pose, never part of the proof.
+    let centers = [16, 24, 48, 16, 40, 48, 16, 24, 48, 16, 40, 48, 16, 24, 48, 32];
+    let (mut project, id, _) = scene();
+    project.settings.gpu_acceleration = false;
+    let comp = project.comp_mut(id).unwrap();
+    comp.layers.truncate(1);
+    let layer = &mut comp.layers[0];
+    (layer.in_point, layer.out_point) = comp.work_area;
+    layer.props.prop_mut("transform/position").unwrap().keys = centers
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| Keyframe::new(RATE.tick_of(i as i64 + 1), Value::Vec3([f64::from(x), 24.0, 0.0])))
+        .collect();
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.keyframe_interval = GROUP;
+    output.audio = AudioOutput::Off;
+    let settings = RenderSettings::default();
+    let dir = tempfile::tempdir().unwrap();
+    let render = |project: &Project, name: &str, strict| {
+        let path = dir.path().join(name);
+        let mut job = job(project, id, &settings, &output, path.to_str().unwrap());
+        job.options.strict_footage = strict;
+        let mut done = 0;
+        // Exercise the public queue entry without setting internal planner flags.
+        let report = crate::export(&job, &mut |p| {
+            assert!(p.done >= done && p.done <= FRAMES);
+            done = p.done;
+            true
+        })
+        .unwrap();
+        assert_eq!((report.frames, done), (FRAMES, FRAMES));
+        (std::fs::read(path).unwrap(), report.timing.packet_replay)
+    };
+    let (reference, cold) = render(&project, "reference.mp4", false);
+    assert!(cold.is_none());
+    let (actual, receipt) = render(&project, "loop.mp4", true);
+    assert!(reference == actual);
+    let receipt = receipt.unwrap();
+    assert_eq!(receipt.planned_frames, 3 * u64::from(GROUP));
+    assert_eq!(receipt.muxed_frames, receipt.planned_frames);
+    assert!(receipt.first_miss.is_none());
+
+    // Break only the middle of the last full group. It must also be
+    // checked even though the final cycle never reaches B.
+    let layer = &mut project.comp_mut(id).unwrap().layers[0];
+    layer.props.prop_mut("transform/position").unwrap().keys[13] = Keyframe::new(RATE.tick_of(14), Value::Vec3([32.0, 24.0, 0.0]));
+    let (edited, _) = render(&project, "edited.mp4", true);
+    assert!(edited != actual);
+    assert!(edited == render(&project, "edited-reference.mp4", false).0);
+}
+
+#[test]
 fn cold_hevc_seeks_cross_replayed_groups_and_the_fresh_tail() {
     use effectcraft_project::{Keyframe, Value};
 

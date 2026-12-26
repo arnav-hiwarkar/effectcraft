@@ -1665,10 +1665,19 @@ fn movie_runs(job: &Cx, comp: &Comp, tracks: &MovieTracks, keyint: u32, encoder:
         fresh_end = end;
         capture = Some(store);
     }
+    // A fixed CPU choice lets the native constant-QP encoder replay exact
+    // solid cycles without the wider, explicitly requested splice planner.
+    // Do not change Auto's measurement window or provider negotiation.
+    let automatic_period = fmt == OutputFormat::Hevc
+        && job.options.hardware.is_none()
+        && job.options.strict_footage
+        && job.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
+        && !std::env::var("EFFECTCRAFT_ENCODER_PRIORS").is_ok_and(|v| v == "1")
+        && !std::env::var("EFFECTCRAFT_HEVC_STILLS").is_ok_and(|v| v == "1");
     if matches!(fmt, OutputFormat::Hevc | OutputFormat::Av1)
         && keyint > 0
         && !cfg!(target_arch = "wasm32")
-        && (splice || crate::switch::Exact::PeriodReplay.on())
+        && (splice || crate::switch::Exact::PeriodReplay.on_or(automatic_period))
         && (1..=i64::from(u32::MAX)).contains(&rate.num)
         && (1..=i64::from(u32::MAX)).contains(&rate.den)
         && u16::try_from(w).is_ok()
