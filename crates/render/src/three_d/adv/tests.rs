@@ -218,11 +218,11 @@ fn quad_scene(w: u32, h: u32, quads: &[([f32; 4], f32, [f32; 4])]) -> Scene {
 
 #[test]
 fn sparse_camera_windows_match_full_color_and_depth_across_a_shutter() {
-    let out = (103, 67);
+    let out = (103, 93);
     for ssaa in [1, 2] {
-        let mut actual = Resolved::clear(out);
+        let mut actual = Resolved::clear((0, 0));
         let mut reference = Resolved::clear(out);
-        let shifts = [0.0, 160.0, -26.75, 69.625];
+        let shifts = [160.0, 0.0, -3.25, -26.75, 69.625, 160.0];
         let k = 1.0 / shifts.len() as f32;
         for dx in shifts {
             let rect = |x: f32, y: f32, w: f32, h: f32| [x + dx, y, x + dx + w, y + h].map(|v| v * ssaa as f32);
@@ -241,9 +241,12 @@ fn sparse_camera_windows_match_full_color_and_depth_across_a_shutter() {
             scene.materials[1].alpha_mode = 1;
             scene.materials[1].base[3] = 0.0;
             let sample = Resolved::raster(&scene, None);
-            assert!(sample.image.data.len() < actual.image.data.len());
+            assert!(sample.image.data.len() < reference.image.data.len());
             let (color, depth) = render_cpu(&scene);
-            sample.write(&mut actual, Some(k));
+            actual.accumulate(&sample, out, k);
+            if dx == 0.0 {
+                assert!(actual.x > 0 && actual.y > 0 && actual.image.data.len() < reference.image.data.len());
+            }
             let expanded = sample.expand(out);
             assert_eq!(expanded.image, color);
             assert_eq!(expanded.depth, depth);
@@ -258,6 +261,7 @@ fn sparse_camera_windows_match_full_color_and_depth_across_a_shutter() {
         }
         assert!(reference.image.data.iter().any(|p| p[3] > 0.0));
         assert!(reference.depth.iter().any(|z| z.is_finite()));
+        let actual = actual.expand(out);
         for (a, b) in actual.image.data.iter().zip(&reference.image.data) {
             assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
         }

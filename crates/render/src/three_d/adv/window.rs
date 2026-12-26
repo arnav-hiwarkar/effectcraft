@@ -65,16 +65,38 @@ impl Resolved {
         });
     }
 
+    /// Grow only when a shutter pose crosses the saved bounds. Keep
+    /// previously accumulated floats unchanged when the origin moves.
+    pub fn accumulate(&mut self, pose: &Self, out: (u32, u32), weight: f32) {
+        if pose.image.is_empty() {
+            return;
+        }
+        let (x, w) = grow_axis(self.x, self.image.width, pose.x, pose.image.width, out.0);
+        let (y, h) = grow_axis(self.y, self.image.height, pose.y, pose.image.height, out.1);
+        if (w, h) != (self.image.width, self.image.height) {
+            // Bound the old storage still live during a later growth.
+            let mut next = if u64::from(w) * u64::from(h) > u64::from(out.0) * u64::from(out.1) / 4 {
+                Self::clear(out)
+            } else {
+                Self { x, y, ..Self::clear((w, h)) }
+            };
+            self.write(&mut next, None);
+            *self = next;
+        }
+        pose.write(self, Some(weight));
+    }
+
     /// A single exposure must copy even signed zero and nonfinite depths
     /// unchanged. A shutter instead sums weighted colors and takes the
     /// nearest depth. Missing poses still count in the caller's weight.
-    pub fn write(&self, full: &mut Self, weight: Option<f32>) {
+    fn write(&self, full: &mut Self, weight: Option<f32>) {
         let (w, stride) = (self.image.width as usize, full.image.width as usize);
         if self.image.is_empty() {
             return;
         }
-        let start = self.y as usize * stride;
-        let cols = self.x as usize..self.x as usize + w;
+        let start = (self.y - full.y) as usize * stride;
+        let left = (self.x - full.x) as usize;
+        let cols = left..left + w;
         full.image.data[start..]
             .par_chunks_mut(stride)
             .zip(full.depth[start..].par_chunks_mut(stride))
@@ -96,4 +118,20 @@ impl Resolved {
                 }
             });
     }
+}
+
+/// Double a crossed axis so a one-pixel pan does not copy the sum once
+/// per pose. Centre spare capacity around the union, inside the canvas.
+fn grow_axis(start: u32, len: u32, other: u32, span: u32, limit: u32) -> (u32, u32) {
+    if len == 0 {
+        return (other, span);
+    }
+    let lo = start.min(other);
+    let hi = (start + len).max(other + span);
+    let needed = hi - lo;
+    if needed == len {
+        return (start, len);
+    }
+    let size = needed.max(len.saturating_mul(2)).min(limit);
+    (lo.saturating_sub((size - needed) / 2).min(limit - size), size)
 }

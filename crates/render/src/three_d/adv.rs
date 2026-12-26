@@ -183,7 +183,7 @@ fn render_window(p: &Prepared) -> Option<Resolved> {
         }
         raster_resolved(r, &s)
     } else {
-        let mut acc = Resolved::clear(out);
+        let mut acc = Resolved::clear((0, 0));
         let mut any = false;
         let k = 1.0 / n as f32;
         for i in 0..n {
@@ -192,7 +192,7 @@ fn render_window(p: &Prepared) -> Option<Resolved> {
                 continue;
             }
             any = true;
-            raster_resolved(r, &s).write(&mut acc, Some(k));
+            acc.accumulate(&raster_resolved(r, &s), out, k);
         }
         if !any {
             return None;
