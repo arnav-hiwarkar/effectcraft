@@ -1,0 +1,326 @@
+Optional HEVC lab delta for arnav-hiwarkar/effectcraft at 0d7c824e9d25273d1d20a1fc829fc53750afd1ea.
+Apply only AFTER patches/lab.patch (SHA-256 ea33d01a50998695a9a81f27ffabb8ac223080cc7b166ff024c4a465031b3318)
+on a754ce614e68eaa6f767c8ede383085666f89264. No application or dependency changes by default.
+For a paired sample use bench/oracle.sh with a matching isolated build receipt.
+
+diff --git a/crates/video/src/hevc/encode/frame.rs b/crates/video/src/hevc/encode/frame.rs
+--- a/crates/video/src/hevc/encode/frame.rs
++++ b/crates/video/src/hevc/encode/frame.rs
+@@ -67,6 +67,45 @@
+ pub struct LastLine {
+     rec: [Vec<u16>; 3],
+     blk: Vec<Blk>,
++}
++
++/// One private picture, indexed in picture coordinates even when row coders
++/// share the same local y. Only the paired lab call can transfer it.
++pub(super) struct Trace {
++    cells: Vec<Slot>,
++    pub(super) replay: bool,
++    invalid: std::sync::OnceLock<()>,
++}
++
++#[derive(Default)]
++struct Slot {
++    decisions: std::sync::OnceLock<Vec<CuDec>>,
++    used: std::sync::OnceLock<()>,
++}
++
++impl Trace {
++    pub(super) fn new(w: usize, h: usize) -> Self {
++        let side = 1usize << LOG2_CTB;
++        let count = w.div_ceil(side) * h.div_ceil(side);
++        Self { cells: (0..count).map(|_| Default::default()).collect(), replay: false, invalid: Default::default() }
++    }
++
++    pub(super) fn payload(&self) -> Option<usize> {
++        if self.invalid.get().is_some() {
++            return None;
++        }
++        self.cells.iter().map(|cell| {
++            if cell.used.get().is_some() != self.replay {
++                return None;
++            }
++            let decisions = cell.decisions.get()?;
++            (!decisions.is_empty()).then(|| std::mem::size_of_val(decisions.as_slice()))
++        }).sum()
++    }
++
++    fn reject(&self) {
++        self.invalid.get_or_init(|| ());
++    }
+ }
+ 
+ /// Where a CTU row goes in the picture.
+@@ -156,6 +195,7 @@
+     /// Block state of the picture before.
+     before: Option<&'a [Blk]>,
+     rest: bool,
++    pub(super) trace: Option<&'a Trace>,
+     /// Coded luma samples in forced leaves that bypassed search in this row or picture.
+     pub rested: usize,
+     /// The depth from which a CTU's blocks are looked for: [`Self::least_depth`].
+@@ -243,6 +283,7 @@
+             me,
+             before,
+             rest,
++            trace: None,
+             rested: 0,
+             least_depth: 0,
+             found: [None; 4],
+@@ -412,6 +453,22 @@
+     /// Codes the CTU at column `c` of the last row here into `enc`, without what ends it.
+     pub fn code_ctu(&mut self, c: usize, enc: &mut CabacEncoder) {
+         let node = TreeNode { x: c << LOG2_CTB, y: (self.hctb - 1) << LOG2_CTB, log2: LOG2_CTB, depth: 0 };
++        let slot = self.trace.map(|trace| {
++            let r = (self.top + node.y) >> LOG2_CTB;
++            (trace, &trace.cells[r * self.wctb + c])
++        });
++        if let Some((trace, cell)) = slot.filter(|(t, _)| t.replay) {
++            if let Some(decs) = cell.decisions.get() {
++                let mut idx = 0;
++                self.write_cq(enc, node, decs, &mut idx);
++                if idx != decs.len() || cell.used.set(()).is_err() {
++                    trace.reject();
++                }
++                return;
++            }
++            // Never account a fallback as an oracle hit.
++            trace.reject();
++        }
+         self.least_depth = self.least_depth(node.x, node.y);
+         self.found = [None; 4];
+         let mut est = Estimator::new(enc.ctx);
+@@ -421,6 +478,11 @@
+         self.write_cq(enc, node, &decs, &mut idx);
+         debug_assert_eq!(idx, decs.len());
+         debug_assert_eq!(est.ctx, enc.ctx);
++        if let Some((trace, cell)) = slot
++            && (idx != decs.len() || cell.decisions.set(decs).is_err())
++        {
++            trace.reject();
++        }
+     }
+ 
+     /// The samples and block state of a picture yet to be coded.
+@@ -479,14 +541,26 @@
+         }
+         if leaf {
+             *idx += 1;
+-            if let CuMode::Skip { idx } = d.mode {
++            let replay = self.trace.filter(|t| t.replay);
++            if let CuMode::Skip { idx } = d.mode
++                && replay.is_none()
++            {
+                 // The decision left its samples and block state in place; only the syntax is missing.
+                 enc.decision(CU_SKIP + self.skip_ctx(x, y), 1);
+                 write_merge_idx(enc, idx as usize);
+                 return;
+             }
+             let coded = self.encode_cu(enc, node, d.mode, |_| false);
+-            debug_assert_eq!(coded.map(|c| c.0), Some(d.mode));
++            // Replay has no trial reconstruction. Rebuild even skip CUs
++            // from live neighbours, and reject a changed effective mode.
++            let effective = coded.map(|c| c.0);
++            if let Some(trace) = replay {
++                if effective != Some(d.mode) {
++                    trace.reject();
++                }
++            } else {
++                debug_assert_eq!(effective, Some(d.mode));
++            }
+         } else {
+             for child in node.children() {
+                 self.write_cq(enc, child, decs, idx);
+diff --git a/crates/video/src/hevc/encode/mod.rs b/crates/video/src/hevc/encode/mod.rs
+--- a/crates/video/src/hevc/encode/mod.rs
++++ b/crates/video/src/hevc/encode/mod.rs
+@@ -267,6 +267,8 @@
+     blk: Vec<frame::Blk>,
+     rest: bool,
+     repeat: Option<Repeat>,
++    trace: Option<frame::Trace>,
++    last_qp: i32,
+     repeated: u64,
+     rested: u64,
+     /// `reference` without its padding, made when asked for.
+@@ -340,6 +342,8 @@
+             blk: Vec::new(),
+             rest: false,
+             repeat: None,
++            trace: None,
++            last_qp: 0,
+             repeated: 0,
+             rested: 0,
+             recon: Default::default(),
+@@ -349,6 +353,60 @@
+ 
+     pub fn config(&self) -> &EncoderConfig {
+         &self.cfg
++    }
++
++    /// One lab picture. Three continuous encoders see the same borrowed
++    /// input. Never share a reference, packet, reconstruction or rate state.
++    /// On any error discard the entire trial and all three encoders.
++    #[doc(hidden)]
++    pub fn oracle_pair(
++        &mut self,
++        recorder: &mut Self,
++        replay: &mut Self,
++        frame: &Frame,
++        replay_first: bool,
++    ) -> Result<(Packet, [std::time::Duration; 3], usize), Error> {
++        let number = self.frames;
++        let mismatch = || Error::InvalidFrame(format!("HEVC oracle mismatch at picture {number}"));
++        for other in [&*recorder, &*replay] {
++            if self.rest || other.rest || self.frames != other.frames || self.parameter_sets() != other.parameter_sets()
++                || self.reference != other.reference || self.blk != other.blk
++            {
++                return Err(mismatch());
++            }
++        }
++        let timed = |e: &mut Self| {
++            let start = std::time::Instant::now();
++            let packet = e.encode(frame);
++            (packet, start.elapsed())
++        };
++        recorder.trace = Some(frame::Trace::new(recorder.seq.coded_width as usize, recorder.seq.coded_height as usize));
++        let (recorded, record_time) = timed(recorder);
++        let mut trace = recorder.trace.take().ok_or_else(mismatch)?;
++        let recorded = recorded?;
++        let payload = trace.payload().ok_or_else(mismatch)?;
++        trace.replay = true;
++        replay.trace = Some(trace);
++        let (a, b) = if replay_first {
++            let b = timed(replay);
++            (timed(self), b)
++        } else {
++            (timed(self), timed(replay))
++        };
++        let trace = replay.trace.take().ok_or_else(mismatch)?;
++        let (base, candidate) = (a.0?, b.0?);
++        if trace.payload() != Some(payload) {
++            return Err(mismatch());
++        }
++        for (other, packet) in [(&*recorder, &recorded), (&*replay, &candidate)] {
++            if (base.pts, base.dts, base.keyframe) != (packet.pts, packet.dts, packet.keyframe)
++                || base.data != packet.data || self.poc != other.poc || self.last_qp != other.last_qp
++                || self.reference != other.reference || self.blk != other.blk
++            {
++                return Err(mismatch());
++            }
++        }
++        Ok((base, [record_time, a.1, b.1], payload))
+     }
+ 
+     /// Lab switch for differential measurements against normal search.
+@@ -532,6 +590,8 @@
+             self.rest,
+         );
+ 
++        self.last_qp = qp;
++        fc.trace = self.trace.as_ref();
+         let init = cabac::init_contexts(qp, if idr { 0 } else { 1 });
+         let substreams: Vec<_> = wavefront::picture(&mut fc, init).iter().map(|bytes| escape_rbsp(bytes)).collect();
+         fc.deblock();
+diff --git a/crates/video/examples/still_lab.rs b/crates/video/examples/still_lab.rs
+--- a/crates/video/examples/still_lab.rs
++++ b/crates/video/examples/still_lab.rs
+@@ -2,6 +2,7 @@
+ //! changed, size, and for HEVC the PSNR and a digest of the reconstruction.
+ //! hevc10 reads yuv420p10le. Optional RECON writes the raw HEVC reconstruction
+ //! for comparison with an independent decoder, outside the encode timer.
++//! LAB=oracle-ab or oracle-ba pairs full search (A) with decision replay (B).
+ use craft_video::{av1, h264, hevc, vp9};
+ use std::io::{Read, Write};
+ 
+@@ -33,7 +34,8 @@
+     let bytes = if ten { 2 } else { 1 };
+     let mut recon = std::env::var_os("RECON").map(|path| std::io::BufWriter::new(std::fs::File::create(path).unwrap()));
+     let mut raw = Vec::new();
+-    let mut hevc_enc = (ten || a[1] == "hevc").then(|| {
++    let lab = std::env::var("LAB").unwrap_or_default();
++    let make_hevc = || {
+         let mut c = hevc::EncoderConfig::new(fw, fh, 30, 1);
+         if ten {
+             c.profile = hevc::Profile::Main10;
+@@ -41,9 +43,31 @@
+         c.keyint = 60;
+         c.rate = if rate <= 51 { hevc::RateControl::ConstantQp(rate as u8) } else { hevc::RateControl::Bitrate { kbps: rate as u32 } };
+         let mut enc = hevc::Encoder::new(c).unwrap();
+-        enc.set_rest_enabled(std::env::var("LAB").unwrap_or_default().contains('S'));
++        enc.set_rest_enabled(lab.contains('S'));
+         enc
+-    });
++    };
++    let mut hevc_enc = (ten || a[1] == "hevc").then(make_hevc);
++    let mut oracle = match lab.as_str() {
++        "oracle-ab" | "oracle-ba" if hevc_enc.is_some() && count > 0 => {
++            let expected = w.checked_mul(h).and_then(|n| n.checked_mul(3))
++                .and_then(|n| (n / 2).checked_mul(bytes)).and_then(|n| n.checked_mul(count));
++            if w != fw as usize || h != fh as usize || rate > u32::MAX as usize
++                || !w.is_multiple_of(2) || !h.is_multiple_of(2) || expected.is_none()
++                || file.get_ref().metadata().map(|m| m.len()).ok() != expected.map(|n| n as u64)
++            {
++                eprintln!("Incomplete or mismatched HEVC oracle input");
++                std::process::exit(2);
++            }
++            Some((make_hevc(), make_hevc()))
++        }
++        name if name.starts_with("oracle") => {
++            eprintln!("Expected oracle-ab or oracle-ba with nonempty HEVC input");
++            std::process::exit(2);
++        }
++        _ => None,
++    };
++    let mut times = [std::time::Duration::ZERO; 3];
++    let mut peak_payload = 0;
+     if let Some(e) = &hevc_enc {
+         for set in e.parameter_sets() {
+             out.extend([0, 0, 0, 1]);
+@@ -102,8 +126,23 @@
+         if let Some(e) = &mut hevc_enc {
+             let (y, c) = wide.split_at(w * h);
+             let (u, v) = c.split_at(w * h / 4);
+-            let p = e.encode(&hevc::Frame { y, u, v, y_stride: w, uv_stride: w / 2 }).unwrap();
+-            ms[k] += t.elapsed().as_secs_f64() * 1e3;
++            let frame = hevc::Frame { y, u, v, y_stride: w, uv_stride: w / 2 };
++            let p = if let Some((recorder, replay)) = &mut oracle {
++                let (packet, elapsed, payload) = e.oracle_pair(recorder, replay, &frame, lab == "oracle-ba").unwrap_or_else(|err| {
++                    eprintln!("{err}");
++                    std::process::exit(1);
++                });
++                for (total, duration) in times.iter_mut().zip(elapsed) {
++                    *total += duration;
++                }
++                peak_payload = peak_payload.max(payload);
++                ms[k] += elapsed[1].as_secs_f64() * 1e3;
++                packet
++            } else {
++                let packet = e.encode(&frame).unwrap();
++                ms[k] += t.elapsed().as_secs_f64() * 1e3;
++                packet
++            };
+             out.extend([0, 0, 0, 1]);
+             out.extend(&p.data[4..]);
+             let last = sq[0];
+@@ -159,7 +198,6 @@
+     }
+     let peak: f64 = if ten { 1023.0 } else { 255.0 };
+     let psnr = |s: f64, px: usize| 10.0 * (peak.powi(2) * (px * frames) as f64 / s.max(1e-9)).log10();
+-    let lab = std::env::var("LAB").unwrap_or_default();
+     println!("{} {rate} [{lab}] {total:.3} ms, {} bytes, {frames} pictures", a[1], out.len());
+     for (k, name) in ["none", "<=5%", "<=20%", "<=50%", "more"].iter().enumerate().filter(|(k, _)| !reordered && n[*k] > 0) {
+         let c = n[k] as f64;
+@@ -184,4 +222,11 @@
+     if let Some(p) = a.get(7) {
+         std::fs::File::create(p).unwrap().write_all(&out).unwrap();
+     }
++    if oracle.is_some() {
++        let [record, base, replay] = times.map(|d| d.as_nanos());
++        println!(
++            "ORACLE {} {lab} {w}x{h} frames={frames} rate={rate} bytes={} record_ns={record} base_ns={base} replay_ns={replay} peak_decision_bytes={peak_payload}",
++            a[1], out.len()
++        );
++    }
+ }
