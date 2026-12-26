@@ -110,6 +110,8 @@ pub struct Renderer<'a> {
     clip: Option<color::PxRect>,
     /// Only this part of the picture of this precomp layer is needed.
     part: Option<(effectcraft_project::LayerId, color::PxRect)>,
+    /// The pictures of this layer of this comp are wanted (and kept) without transparent margins.
+    compact: Option<(effectcraft_project::ItemId, effectcraft_project::LayerId)>,
     /// The job this frame is one of, when its frames share the pictures of nested comps: a
     /// number no other job over the same [`Renderer::cache`] has, for an unchanged project.
     pub job: Option<u64>,
