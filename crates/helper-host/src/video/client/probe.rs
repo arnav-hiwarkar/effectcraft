@@ -43,6 +43,14 @@ impl NvencTrial {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct NvencTail {
+    frames: u64,
+    held: u64,
+    movie_inputs: u64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct CqEvidence {
     comparison_quality: u8,
     comparison: [u32; 3],
@@ -128,10 +136,11 @@ pub(super) fn claims_bridge(json: &str) -> bool {
             "probe_inputs",
             "b1_probe",
             "surface_patch_v1",
-            "nvenc_cq_probe",
             "live_probe",
             "requested_mode",
             "nvenc_trial",
+            "nvenc_cq_probe",
+            "nvenc_tail",
             "d3d11va_verified_frames",
             "mf_compact",
             "requested_vaapi",
@@ -151,6 +160,41 @@ impl Opened {
         }
         self.live_packets(&p.device, p)?;
         Some(bytes)
+    }
+
+    pub(super) fn matches_nvenc_tail(&self, requested: Option<&str>, p: &EncodeParams, depth: u8) -> bool {
+        let reported = self.bridge.as_ref().and_then(|bridge| bridge.nvenc_tail.as_ref());
+        match (requested, reported) {
+            (None, None) => true,
+            (Some(arg), Some(tail)) => arg == format!("{}:{}", tail.frames, tail.held) && self.confirmed_nvenc_tail(p, depth).is_some(),
+            _ => false,
+        }
+    }
+
+    /// One black raw input feeds the probe. The held span includes its
+    /// first real movie picture, so only held - 1 writes may be omitted.
+    pub fn confirmed_nvenc_tail(&self, p: &EncodeParams, depth: u8) -> Option<(&'static str, u32)> {
+        let bridge = self.bridge.as_ref()?;
+        let tail = bridge.nvenc_tail.as_ref()?;
+        if !(2..=600).contains(&tail.held)
+            || !(tail.held..=u64::from(u32::MAX)).contains(&tail.frames)
+            || tail.movie_inputs != tail.frames - tail.held + 1
+            || bridge.probe_inputs != Some(1)
+            || self.delay != 8
+            || self.reorder != 0
+            || p.keyint < 2
+            || !matches!((p.codec, p.profile.as_str(), depth), (Codec::H264, "high", 8) | (Codec::Hevc, "main", 8) | (Codec::Hevc, "main10", 10))
+            || bridge.requested_mode.is_some()
+            || bridge.requested_intel.is_some()
+            || bridge.nvenc_trial.is_some()
+            || bridge.b1_probe.is_some()
+            || bridge.nvenc_cq_probe.is_some()
+            || bridge.requested_rate.nvenc_cq.is_some()
+            || bridge.confirmed_request("nvenc", &p.profile, depth, p.bitrate_kbps) != Some("VBR")
+        {
+            return None;
+        }
+        Some(("VBR", self.live_packets("nvenc", p)?))
     }
 
     pub(super) fn matches_nvenc_cq(&self, target: Option<NvencCq>, p: &EncodeParams, depth: u8) -> bool {
@@ -210,7 +254,11 @@ impl Opened {
     pub fn confirmed_probe(&self, api: &str, p: &EncodeParams, depth: u8) -> Option<(&'static str, u32)> {
         let bridge = self.bridge.as_ref()?;
         // Compact and cloned probes have separate input contracts.
-        if bridge.b1_probe.is_some() || bridge.mf_compact.is_some() || bridge.probe_inputs.is_some_and(|n| n != bridge.probe_frames) {
+        if bridge.b1_probe.is_some()
+            || bridge.mf_compact.is_some()
+            || bridge.nvenc_tail.is_some()
+            || bridge.probe_inputs.is_some_and(|n| n != bridge.probe_frames)
+        {
             return None;
         }
         let mode = bridge.confirmed_request(api, &p.profile, depth, p.bitrate_kbps)?;
@@ -386,6 +434,55 @@ mod tests {
     use super::*;
     use crate::video::wire::{Colour, ColourRange};
     use serde_json::json;
+
+    #[test]
+    fn tail_receipt_binds_physical_input_count_to_the_exact_movie_and_final_run() {
+        let p = EncodeParams {
+            device: "nvenc".into(),
+            codec: Codec::Hevc,
+            width: 3840,
+            height: 2160,
+            rate: [30000, 1001],
+            bitrate_kbps: 16000,
+            vt_quality_permille: None,
+            profile: "main10".into(),
+            keyint: 60,
+            colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
+        };
+        let receipt = json!({
+            "provider":"nvenc","profile":"main10","bit_depth":10,"probe_frames":11,"probe_inputs":1,
+            "requested_rate":{"mode":"vbr","average_kbps":16000,"peak_kbps":32000,"buffer_kbits":32000,"driver_readback":false},
+            "live_probe":{"kind":"forced_idr","codec":"hevc","width":3840,"height":2160,"rate":[30000,1001],"keyint":60,"checked_packets":3},
+            "nvenc_tail":{"frames":300,"held":282,"movie_inputs":19}
+        });
+        let session = |value| Opened {
+            bridge: Some(serde_json::from_value(value).unwrap()),
+            job: 1,
+            surface: true,
+            codec_config: vec![],
+            delay: 8,
+            reorder: 0,
+            hardware: true,
+            vt_quality_permille: None,
+        };
+        let opened = session(receipt.clone());
+        assert!(opened.matches_nvenc_tail(Some("300:282"), &p, 10));
+        assert!(!opened.matches_nvenc_tail(Some("300:281"), &p, 10));
+        assert!(!opened.matches_nvenc_tail(Some("301:282"), &p, 10));
+        assert!(!opened.matches_nvenc_tail(None, &p, 10));
+        assert!(opened.confirmed_probe("nvenc", &p, 10).is_none());
+        for (path, bad) in [
+            ("/nvenc_tail", json!(null)),
+            ("/nvenc_tail/movie_inputs", json!(18)),
+            ("/probe_inputs", json!(11)),
+            ("/live_probe/checked_packets", json!(1)),
+            ("/requested_rate/mode", json!("cbr")),
+        ] {
+            let mut changed = receipt.clone();
+            *changed.pointer_mut(path).unwrap() = bad;
+            assert!(!session(changed).matches_nvenc_tail(Some("300:282"), &p, 10), "{path}");
+        }
+    }
 
     #[test]
     fn vaapi_hold_cannot_be_substituted_for_a_live_or_tuned_session() {
