@@ -230,7 +230,7 @@ mod tests {
             let bytes = cycle.replay(&cx, Some(&stream), &mut state, -2).unwrap();
             assert_eq!(state.done, state.total);
             let tail: Vec<_> = (2..6).map(|n| std::fs::read(sequence_path(&path, n)).unwrap()).collect();
-            assert_eq!(bytes, Some(tail.iter().map(|file| file.len() as u64).sum()));
+            assert_eq!(bytes, Some(tail.iter().map(|file| file.len() as u64).sum::<u64>()));
             assert_eq!(&tail[..3], originals.as_slice());
             assert_eq!(tail[3], originals[0]);
             assert!(!std::path::Path::new(&sequence_path(&path, 6)).exists());

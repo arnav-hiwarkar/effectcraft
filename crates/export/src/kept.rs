@@ -198,6 +198,12 @@ impl<'a> Kept<'a> {
         lock(&self.reads).get(&k).cloned()
     }
 
+    /// A held buffer carries no source stamps of its own. Only a known
+    /// self-contained draw can safely cross a progress callback this way.
+    pub fn self_contained(&self, k: u64) -> bool {
+        lock(&self.reads).get(&k).is_some_and(|files| files.is_complete() && files.is_empty() && !files.is_partial() && !files.is_unkeyed())
+    }
+
     /// The files of all `frames`, no longer needed here. `None`: not known of one.
     fn take_files(&self, frames: impl Iterator<Item = u64>) -> Option<ReadFiles> {
         let mut reads = lock(&self.reads);

@@ -616,7 +616,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     #[cfg(not(target_arch = "wasm32"))]
     let mut replay = kept::RepeatFile::default();
     let mut previous_single = None;
-    let pictures = pipeline::Held::new();
+    let mut pictures = pipeline::Held::new();
     let mut bytes = 0u64;
     let mut i = 0;
     while i < st.total {
@@ -689,8 +689,19 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         // job into memory writes as it encodes, each file on its own budget.)
         let streamed = cx.sink.is_some() && cx.options.strict_footage;
         let runs = if streamed { ks.iter().map(|k| (None, vec![*k])).collect() } else { cx.timed(pipeline::Stage::Render, || cx.runs(comp, &ks)) };
+        // A cache hit between two equal poses can make them neighbours
+        // in runs. Keep neither encoded bytes nor pixels across a callback
+        // without a self-contained final draw. Inspect before put_file
+        // consumes the log. File-backed hits have their own validated path.
+        let carry = std::sync::atomic::AtomicBool::new(stream.is_none());
         let write_all = |run: &[u64], data: &[u8]| -> Result<u64> {
             if let Some(stream) = &stream {
+                if run.last().is_some_and(|k| k.checked_add(1) == Some(end))
+                    && let Some(&first) = run.first()
+                    && cx.kept.get().is_some_and(|kept| kept.self_contained(first))
+                {
+                    carry.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 if let Some(store) = &cycle {
                     store.note_reads(cx, run);
                 }
@@ -841,7 +852,12 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
             })
             .await
         };
-        held = kept.into_inner().or_else(|| going_on.filter(|_| runs.is_empty()));
+        held = if carry.into_inner() {
+            kept.into_inner().or_else(|| going_on.filter(|_| runs.is_empty()))
+        } else {
+            pictures = pipeline::Held::new();
+            None
+        };
         for r in written {
             bytes += r?;
         }

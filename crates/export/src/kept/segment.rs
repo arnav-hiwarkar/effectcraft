@@ -392,6 +392,23 @@ mod tests {
     }
 
     #[test]
+    fn held_bytes_cannot_outlive_a_missing_or_external_read_record() {
+        with_stream(|stream, source| {
+            let kept = stream.kept;
+            assert!(!kept.self_contained(0));
+            kept.note(0, ReadFiles::default());
+            assert!(kept.self_contained(0));
+            let file = ReadFile::new(source, FileStamp::native(source).unwrap());
+            kept.note(0, [file].into_iter().collect());
+            assert!(!kept.self_contained(0));
+            let mut unknown = ReadFiles::default();
+            unknown.mark_unkeyed();
+            kept.note(0, unknown);
+            assert!(!kept.self_contained(0));
+        });
+    }
+
+    #[test]
     fn a_first_export_can_revisit_a_file_but_cannot_adopt_another_exports_sources() {
         with_stream(|original, source| {
             let cache = original.kept.cache;
