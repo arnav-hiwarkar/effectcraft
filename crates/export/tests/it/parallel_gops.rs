@@ -198,6 +198,57 @@ impl FootageSource for Moving {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn quality_webm_copies_keep_parallel_gops_and_stop_at_the_first_different_quantizer() {
+    use effectcraft_export::{JobOptions, export_av1_ladder};
+    use effectcraft_render::passes::block_on;
+    use std::fs;
+
+    let (project, comp) = project(FootageKind::Sequence, Shape::Layer);
+    let output = module(OutputFormat::WebM, WebmVideoCodec::Av1);
+    let mut other = output.clone();
+    other.codec.quality = 25;
+    for threads in [1, THREADS as usize] {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        pool.install(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let master = dir.path().join("master.webm");
+            let paths: Vec<_> = (0..13).map(|i| dir.path().join(format!("copy-{i}.webm"))).collect();
+            let targets: Vec<_> = paths.iter().enumerate().map(|(i, p)| (if i == 11 { &other } else { &output }, p.to_str().unwrap())).collect();
+            let source = Moving::default();
+            let job = Job {
+                project: &project,
+                footage: &source,
+                expr: None,
+                accel: None,
+                comp,
+                settings: &RenderSettings::default(),
+                output: &output,
+                path: master.to_str().unwrap(),
+                sink: None,
+                nested_switches: true,
+                options: JobOptions { strict_footage: true, ..Default::default() },
+            };
+            let (_, stages) = block_on(export_av1_ladder(&job, &targets, &mut |_| true)).unwrap();
+            let mut reads = source.0.into_inner().unwrap();
+            if threads > 1 {
+                assert!(reads.windows(2).any(|w| w[0].abs_diff(w[1]) >= u64::from(KEYINT)), "serialized GOPs: {reads:?}");
+            }
+            reads.sort_unstable();
+            assert_eq!(reads, (0..FRAMES).collect::<Vec<_>>());
+            assert_eq!(stages.len(), 11);
+            assert!(paths.iter().all(|p| !p.exists()));
+            let bytes = fs::read(master).unwrap();
+            for (stage, path) in stages.into_iter().zip(&paths) {
+                stage.publish(None).unwrap();
+                assert!(fs::read(path).unwrap() == bytes);
+            }
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 12);
+        });
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn av1_ladder_reads_each_moving_picture_once_and_preserves_independent_bitrate_debt() {
     use effectcraft_export::{JobOptions, export_av1_ladder};
     use effectcraft_render::passes::block_on;
