@@ -1,5 +1,43 @@
 # Scene tuning for software H.264
 
+## Reusing closed groups in a single export
+
+This experiment works independently of scene tuning. It requires the existing
+`EFFECTCRAFT_TESSERA_EVEN_GROUPS=1` rate policy in the native host. The
+comparison baseline **must also enable even groups**. Giving each group a
+fresh VBR controller can change quality compared with a continuous export.
+
+| Additional switch | What the planner looks for |
+| --- | --- |
+| `EFFECTCRAFT_PERIOD_REPLAY=1` | Whole repeating periods of eligible generated solids aligned to group boundaries |
+| `EFFECTCRAFT_SPLICE_REPLAY=1` | Repeated complete groups after an intro or between edits, with a fresh partial tail |
+
+Splice planning takes precedence. Enabling exact holds also lets the splice
+planner compare supported generated shapes and bundled titles. Keep both
+replay switches off for the comparison run, including when using the
+umbrella Tessera switch.
+
+The built-in software encoder must use Speed, Balanced or Quality with
+silent, 8-bit RGB output, a settled CPU renderer and independent groups of
+2–256 frames. Planning covers at most 4096 pictures. It declines active disk
+replay, staged output, hardware providers and unproven scenes. The ordinary
+movie path still writes a sample at every tick.
+
+Each encoder drains before the next group. A replay requires matching input
+at every frame, a complete set of samples starting with an IDR, and a
+permutation of the group's display ticks under the original track edit.
+The IDR closes prediction references. The separate encoder resets rate
+history. Neither condition alone suffices. The in-memory dictionary shares
+the bounded reservation used by HEVC. A refused group is encoded fresh.
+Disk capture resumes at the next fresh input.
+
+Compare `packet_replay.planned_frames` with `packet_replay.muxed_frames` in
+the timing receipt. Disk hits are counted separately in `reused_frames`.
+The proposed 60-group hold case could avoid 59 group encodes. That is an
+operation count. No end-to-end acceleration has been measured.
+
+## Choosing a recipe
+
 **Experimental, off by default, unmeasured.** Set `EFFECTCRAFT_H264_SCENE_TUNE=1`
 for a native file export through the host. Unset it for the baseline. The log
 target `effectcraft_export` records the selected recipe. Direct callers can use
