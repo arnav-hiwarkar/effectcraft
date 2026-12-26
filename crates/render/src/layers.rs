@@ -981,12 +981,9 @@ impl<'a> Renderer<'a> {
         (img, 0, 0)
     }
 
-    /// [`Self::apply_track_matte`] on a layer drawn alone at an origin of a canvas of `size`.
-    /// Keep the two landings independent. The matte may extend beyond the layer,
-    /// and an inverted matte still acts where its own picture is transparent.
-    fn matte_crop(&self, ctx: &EvalCtx, (m, kind): (&Layer, MatteKind), pl: &Placement, buf: &Buf, size: (u32, u32)) -> (Image, u32, u32) {
-        let crop = self.isolated_crop(size, pl, buf, 1.0);
-        let (matte, mx, my) = if m.is_active_at(ctx.time)
+    /// The provider's video switch does not affect a track matte read.
+    fn matte_landing(&self, ctx: &EvalCtx, m: &Layer, size: (u32, u32)) -> (Image, u32, u32) {
+        if m.is_active_at(ctx.time)
             && let Some(buf) = self.layer_buf(ctx, m)
         {
             let mo = ctx.opacity(m) as f32;
@@ -994,7 +991,15 @@ impl<'a> Renderer<'a> {
             self.isolated_crop(size, &pl, &buf, mo).unwrap_or_else(|| self.tracked_landing(size, &pl, &buf, mo))
         } else {
             (Image::new(0, 0), 0, 0)
-        };
+        }
+    }
+
+    /// [`Self::apply_track_matte`] on a layer drawn alone at an origin of a canvas of `size`.
+    /// Keep the two landings independent. The matte may extend beyond the layer,
+    /// and an inverted matte still acts where its own picture is transparent.
+    fn matte_crop(&self, ctx: &EvalCtx, (m, kind): (&Layer, MatteKind), pl: &Placement, buf: &Buf, size: (u32, u32)) -> (Image, u32, u32) {
+        let crop = self.isolated_crop(size, pl, buf, 1.0);
+        let (matte, mx, my) = self.matte_landing(ctx, m, size);
         // A small positive matte can bound even a canvas-sized fill. An
         // inverted matte leaves that same fill visible beyond the overlap.
         let inverted = matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted);
@@ -1090,10 +1095,31 @@ impl<'a> Renderer<'a> {
 
     /// Coverage alone, before the frame's effects, opacity and blend with the canvas.
     pub(crate) fn make_adjustment_matte(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<Coverage> {
+        let track = self.track_matte(ctx, layer);
+        // An unmasked adjustment solid is white in every channel. Prove
+        // coverage using the source grid before allocating its pixel plane.
+        // Reuse even a failed placement so expressions run just once.
+        let prepared = if let Some((m, kind)) = track
+            && layer.switches.adjustment
+            && !layer.blend_mode.is_stencil()
+            && self.clip.is_none()
+            && layer.masks().is_none_or(|masks| masks.children.is_empty())
+            && !self.blurred(ctx, layer)
+            && let Some(grid) = self.solid_grid(layer)
+        {
+            let window = SourceWindow { size: [grid.width, grid.height], offset: [0.0; 2], scale: grid.scale };
+            let matrix = self.window_matrix(ctx, layer, window);
+            if matrix.0[2] == [0.0, 0.0, 1.0] && covers_canvas(&matrix, window.size, size) {
+                let landing = self.matte_landing(ctx, m, size);
+                return Some(Coverage::on_white(landing, kind, size));
+            }
+            Some(Placement { matrices: vec![matrix], sampling: self.sampling(layer), seed: layer.id.0 as u32 })
+        } else {
+            None
+        };
         let mut foot = self.source(ctx, layer)?;
         let _ = masks::apply(ctx, layer, &mut foot, self.mask_blur(ctx, layer));
-        // A declined crop must not evaluate a stateful transform a second time.
-        let placement = self.placement(ctx, layer, &foot);
+        let placement = prepared.unwrap_or_else(|| self.placement(ctx, layer, &foot));
         let whole = || {
             let mut image = Image::new(size.0, size.1);
             self.place_changed(&placement, &foot, &mut image, PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None });
@@ -1104,7 +1130,7 @@ impl<'a> Renderer<'a> {
         if layer.blend_mode.is_stencil() {
             return Some(whole());
         }
-        let (image, x, y) = match self.track_matte(ctx, layer) {
+        let (image, x, y) = match track {
             Some(matte) => self.matte_crop(ctx, matte, &placement, &foot, size),
             None => {
                 let Some(crop) = self.isolated_crop(size, &placement, &foot, 1.0) else { return Some(whole().trimmed()) };
@@ -1324,9 +1350,7 @@ impl<'a> Renderer<'a> {
         }
         let (scale, w, h) = super::pipeline::solid_size(solid.width, solid.height, self.opts.scale);
         let m = self.window_matrix(ctx, layer, SourceWindow { size: [w, h], offset: [0.0; 2], scale });
-        let spans = |at: f64, size: u32, canvas: u32| at == at.round() && at <= 0.0 && at + f64::from(size) >= f64::from(canvas);
-        let k = &m.0;
-        m.is_affine() && [k[0][0], k[0][1], k[1][0], k[1][1]] == [1.0, 0.0, 0.0, 1.0] && spans(k[0][2], w, width) && spans(k[1][2], h, height)
+        covers_canvas(&m, [w, h], (width, height))
     }
 
     fn adjust_canvas(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], canvas: &mut Canvas, matte: Option<&Coverage>) {
@@ -1440,6 +1464,27 @@ pub(crate) struct Coverage {
 }
 
 impl Coverage {
+    /// The provider itself can become the coverage buffer. Only inverted
+    /// mattes need an extra opaque exterior when the provider is small.
+    fn on_white((mut image, x, y): (Image, u32, u32), kind: MatteKind, size: (u32, u32)) -> Self {
+        image.data.par_iter_mut().for_each(|q| {
+            let mut p = [1.0; 4];
+            apply_matte_pixel(&mut p, *q, kind);
+            *q = p;
+        });
+        if matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted) && (image.width, image.height) != size {
+            let mut full = Image::filled(size.0, size.1, [1.0; 4]);
+            full.rows_mut().skip(y as usize).zip(image.data.par_chunks(image.width.max(1) as usize)).for_each(|((_, dst), src)| {
+                dst[x as usize..][..src.len()].copy_from_slice(src);
+            });
+            // Only a provider spanning a complete axis can remove
+            // an entire row or column of the opaque exterior.
+            let coverage = Coverage { image: full, x: 0, y: 0 };
+            return if image.width == size.0 || image.height == size.1 { coverage.trimmed() } else { coverage };
+        }
+        Coverage { image, x, y }.trimmed()
+    }
+
     fn rect(&self) -> color::PxRect {
         color::PxRect { x0: self.x, y0: self.y, x1: self.x + self.image.width, y1: self.y + self.image.height }
     }
@@ -1781,6 +1826,12 @@ fn average_samples(backdrop: &Image, samples: usize, rect: color::PxRect, draw: 
         out.data[span].copy_from_slice(&acc[j * cols.len()..(j + 1) * cols.len()]);
     }
     out
+}
+
+/// A whole-pixel translation covering every destination sample.
+fn covers_canvas(m: &Mat3, [w, h]: [u32; 2], (width, height): (u32, u32)) -> bool {
+    let spans = |at: f64, size: u32, canvas: u32| at <= 0.0 && at + f64::from(size) >= f64::from(canvas);
+    m.is_affine() && whole_pixel_shift(m) && spans(m.0[0][2], w, width) && spans(m.0[1][2], h, height)
 }
 
 /// A move by whole pixels and nothing else.

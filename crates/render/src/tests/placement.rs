@@ -604,3 +604,46 @@ fn small_matte_limits_a_large_fill_only_for_positive_modes() {
         }
     }
 }
+
+#[test]
+fn white_adjustment_coverage_matches_full_placement_on_both_sides_of_an_integer_shift() {
+    let (mut p, cid, comp) = setup();
+    let mut provider = solid(&mut p, &comp, [0.9, 0.3, 0.6], 15, 11);
+    provider.switches.video = false;
+    provider.props.prop_mut("transform/position").unwrap().value = Value::Vec3([3.75, 61.5, 0.0]);
+    provider.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(59.0);
+    let provider_id = provider.id;
+    let mut grade = solid(&mut p, &comp, [0.0; 3], 200, 100);
+    grade.switches.adjustment = true;
+    p.comp_mut(cid).unwrap().layers.extend([provider, grade]);
+    let r = Renderer::new(&p, &NoFootage, Default::default());
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let mut layer = ctx.comp.layers[1].clone();
+    let backdrop = crate::Image::filled(200, 100, [0.12, 0.15, 0.27, 0.37]);
+    for x in [100.0, 100.25, 104.0] {
+        layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 50.0, 0.0]);
+        for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+            layer.track_matte = Some(TrackMatte { layer: provider_id, kind });
+            layer.blend_mode = BlendMode::Normal;
+            let foot = r.layer_source(&ctx, &layer).unwrap();
+            let mut placed = crate::Image::new(200, 100);
+            r.place(&ctx, &layer, &foot, &mut placed, BlendMode::Normal, 1.0);
+            let mut coverage = crate::Image::new(200, 100);
+            r.composite_iso(&ctx, &layer, placed, &mut coverage, 1.0);
+            let mut top = backdrop.clone();
+            top.data.iter_mut().zip(&coverage.data).for_each(|(p, m)| *p = p.map(|v| v * m[3]));
+            let mut expected = backdrop.clone();
+            layer.blend_mode = BlendMode::Screen;
+            expected.blend_from(&top, layer.blend_mode, 1.0, layer.id.0 as u32);
+            let mut actual = backdrop.clone();
+            crate::layers::WINDOW_MATRICES.set(0);
+            r.draw_layer(&ctx, &layer, &mut actual, false);
+            assert_eq!(crate::layers::WINDOW_MATRICES.get(), 2, "one placement each even after declining a translated solid");
+            assert_ne!(expected, backdrop);
+            assert!(
+                actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
+                "{kind:?} at {x}"
+            );
+        }
+    }
+}
