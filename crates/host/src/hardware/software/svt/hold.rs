@@ -33,7 +33,7 @@ impl Plan {
         Ok(Self { request: r, remaining, _grant: grant })
     }
 
-    pub(super) fn start(self, job: Job<'_>) -> Hold<'_> {
+    pub(super) fn start<'a>(self, job: Job<'a>) -> Hold<'a> {
         Hold { plan: self, job, submitted: 0, seed: Vec::new(), ready: Vec::new(), ended: false }
     }
 }
@@ -161,8 +161,7 @@ enum Input<'a> {
 
 impl HardwareJob for Hold<'_> {
     fn description(&self) -> String {
-        let r = self.plan.request;
-        format!("{}, static delivery, {} encoded + {} replayed on success, rate history resets, quality may change", self.job.description, r.keyint, r.frames - r.keyint)
+        format!("{}, static delivery, repeated closed groups, rate history resets, quality may change", self.job.description)
     }
 
     fn on_hardware(&self) -> bool {
@@ -177,6 +176,10 @@ impl HardwareJob for Hold<'_> {
         0
     }
 
+    fn replayed_groups(&self) -> Option<u32> {
+        Some((self.submitted / self.plan.request.keyint).saturating_sub(1))
+    }
+
     fn retains_planar_pair(&self) -> bool {
         true
     }
@@ -186,7 +189,17 @@ impl HardwareJob for Hold<'_> {
         Ok(true)
     }
 
-    // Decline sparse patches. A fresh allocation must prove all three planes.
+    // Three empty spans mean the exporter already compared every byte with
+    // the exact i−2 occupant. Avoid reading the same picture again from tmpfs.
+    // Declining a nonempty patch asks for full input, never a partial write.
+    fn patch_planar(&mut self, source: u64, changes: [(usize, &[u8]); 3]) -> Result<bool> {
+        self.active()?;
+        if changes.iter().any(|(_, bytes)| !bytes.is_empty()) {
+            return Ok(false);
+        }
+        self.repeat_planar(source)
+    }
+
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<()> {
         self.accept(Input::Upload([y, u, v]))
     }

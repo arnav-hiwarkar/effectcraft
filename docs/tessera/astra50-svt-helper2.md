@@ -213,3 +213,37 @@ compare independent decoded groups, verify fractional timestamps and audio.
 Challenge late chroma pulses, unknown preflight, moving cards, demo, footage,
 alpha, deep or odd outputs. Declines do not count as wins. Reject promotion
 on any incorrect frame or if the existing rate and quality gates fail.
+
+### Trying static delivery
+
+For a Linux AV1 MP4 bitrate job, select
+`--video-helper svt-shm-p8-hold@sha256:HEX=/opt/enc/effectcraft-svt`
+with the full digest of the trusted SVT1 binary. Compare with
+`svt-shm-p8` using the same pin. This changes the encoded stream.
+Use a strict CPU render with one unchanging composition, no per-frame
+timing capture, even dimensions and limited-range Rec.709 I420. For
+example, request 600 frames and key spacing 24. A successful run should
+report 24 replayed groups (576 frames) in addition to the original group.
+The startup hint scans at most 600 frames. Missing proof, partial groups
+and incompatible requests decline before opening this helper. Normal
+adapter selection can then continue. No changes to the existing presets.
+
+The host sends the original key interval as the SVT1 frame count and
+checks the same probe and display geometry as P8. It reads fresh input
+against the first slot in small chunks. Once both slots contain the same
+verified picture they stay unchanged. A retained lease or three completely
+compared empty spans also prove equality at exactly i−2. A nonempty
+patch requests a full comparison. During the first group the existing
+release and packet credits apply. Only after successful exit may the host
+replay. The exporter validates all output, including the replay count and
+each repeated header. After input begins, a mismatch, a failed drain or
+an over-budget group fails the staged export. There is no midstream
+switch. The rate cap is a group average on MP4 video payload. It cannot
+establish quality, peak bitrate or decoder buffer behavior.
+
+The Rust socket cases use native AV1 samples with delayed delivery,
+fractional timestamps, fresh decoder seeks, missing drain receipt,
+insufficient budget, stale generation and a last-byte chroma change.
+The independent SVT wire exercise compares concatenated closed groups
+with separate libdav1d decodes. Both are source additions only. Actual
+SVT output, end-to-end wall, playback, audio sync and BD remain unmeasured.

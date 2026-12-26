@@ -64,11 +64,15 @@ fn only_one_group_crosses_the_wire_and_each_copy_decodes_from_its_key() -> io::R
     let mut packets = Vec::new();
     for i in 2..9u64 {
         if i == 4 {
+            assert!(!hold.patch_planar(i - 2, [(0, &[]), (0, &[120]), (0, &[])]).unwrap());
             hold.submit(&Y, &U, &V).unwrap();
+        } else if i == 5 {
+            assert!(hold.patch_planar(i - 2, [(4096, &[]), (1024, &[]), (1024, &[])]).unwrap());
         } else {
             assert!(hold.repeat_planar(i - 2).unwrap());
         }
         packets.extend(hold.take_packets().unwrap());
+        assert_eq!(hold.replayed_groups(), Some(((i + 1) as u32 / 3) - 1));
     }
     packets.extend(hold.finish().unwrap());
     drop(hold);
