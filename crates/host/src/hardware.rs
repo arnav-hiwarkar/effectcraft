@@ -122,6 +122,7 @@ impl VideoAdapter {
         let name = api.split('@').next().unwrap_or(api);
         let known = [
             "svt-av1",
+            "svt-av1-scene",
             "svt-av1-grain8",
             "aom-av1",
             "aom-av1-rt10",
@@ -255,7 +256,7 @@ impl std::str::FromStr for VideoAdapter {
             VideoProvider::VideoToolbox
         } else {
             VideoProvider::advertised(api).ok_or(
-                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, aom-av1, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, kvazaar, kvazaar-intra, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
+                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-scene, svt-av1-grain8, aom-av1, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, kvazaar, kvazaar-intra, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
             )?
         };
         if provider == VideoProvider::MediaFoundation {
@@ -338,6 +339,16 @@ impl HardwareVideo for VideoHelperEncoder {
         stop: Option<&'a AtomicBool>,
         one_picture: &dyn Fn(Duration) -> bool,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        self.open_with_scene_hints(r, stop, one_picture, &|| false)
+    }
+
+    fn open_with_scene_hints<'a>(
+        &'a self,
+        r: &HardwareRequest,
+        stop: Option<&'a AtomicBool>,
+        one_picture: &dyn Fn(Duration) -> bool,
+        screen_graphics: &dyn Fn() -> bool,
+    ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         running(stop)?;
         if self.vt_quality_permille.is_some_and(|q| !(1..=1000).contains(&q)) {
             return Err(HardwareRefusal::Declined("VT quality must be from 1 to 1000".into()));
@@ -379,7 +390,7 @@ impl HardwareVideo for VideoHelperEncoder {
                 }
             }
             let earlier = if declined.is_empty() { String::new() } else { format!(", earlier attempts declined ({})", declined.join(", ")) };
-            let result = self.try_any(adapter, r, by, stop, &earlier);
+            let result = self.try_any(adapter, r, by, stop, &earlier, screen_graphics);
             running(stop)?;
             match result {
                 Ok(job) => return Ok(job),
@@ -404,10 +415,11 @@ impl VideoHelperEncoder {
         by: Instant,
         stop: Option<&'a AtomicBool>,
         earlier: &str,
+        _screen_graphics: &dyn Fn() -> bool,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         #[cfg(target_os = "linux")]
         if let Some(software) = &adapter.software {
-            return software.open(r, by, stop, earlier);
+            return software.open(r, by, stop, earlier, _screen_graphics);
         }
         let mut job = self.try_adapter(adapter, r, by, stop)?;
         if let Some(trial) = adapter.intel {

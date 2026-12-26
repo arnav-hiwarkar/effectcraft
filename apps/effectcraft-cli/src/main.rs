@@ -157,6 +157,9 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            restarts bitrate control and may change the output. Experimental.
                                            Linux kvazaar-intra@sha256:HEX requires --keyint 1 and requests
                                            experimental ultrafast all-intra HEVC for proxies. Output bytes may change.
+                                           Linux svt-av1-scene@sha256:HEX requests palette and intra block copy
+                                           for simple graphics spans, otherwise standard P10. Experimental.
+                                           Encoded bytes may change. The installed preset controls actual tool use.
                                            Linux svt-av1-grain8@sha256:HEX requests experimental denoise and
                                            AV1 film grain for noisy footage. This changes pixels and encoded bytes.
                                            Add -intent to the API name (e.g. vt-intent) to try an uncalibrated

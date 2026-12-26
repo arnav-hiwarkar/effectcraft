@@ -59,7 +59,7 @@ fn pin(text: &str) -> Result<[u8; 32], String> {
 }
 
 impl Software {
-    /// The experimental grain recipe and shared SVT presets require a pin.
+    /// Experimental SVT recipes and shared presets require a pin.
     pub fn parse(api: &str, program: &str) -> Option<Result<Self, String>> {
         let (name, digest) = api.split_once('@').map_or((api, None), |(name, digest)| (name, Some(digest)));
         let name = name.to_ascii_lowercase();
@@ -68,7 +68,7 @@ impl Software {
         if loop_seed && digest.is_none() {
             return Some(Err("the experimental libaom loop helper requires @sha256:HEX".into()));
         }
-        if (shared.is_some() || name == "svt-av1-grain8") && digest.is_none() {
+        if (shared.is_some() || matches!(name.as_str(), "svt-av1-grain8" | "svt-av1-scene")) && digest.is_none() {
             return Some(Err("the experimental SVT helper requires @sha256:HEX".into()));
         }
         if name == "kvazaar-intra" && digest.is_none() {
@@ -78,6 +78,7 @@ impl Software {
             // Share the existing SVT input validation. Only the CLI uses its argv.
             _ if shared.is_some() => Provider::SvtAv1P10,
             "svt-av1" => Provider::SvtAv1P10,
+            "svt-av1-scene" => Provider::SvtAv1P10Screen,
             "svt-av1-grain8" => Provider::SvtAv1P10Grain8,
             "aom-av1" => Provider::AomAv1Realtime8,
             "aom-av1-rt10" | "aom-av1-rt10-loop" => Provider::AomAv1Realtime10,
@@ -105,6 +106,7 @@ impl Software {
         }
         match self.provider {
             Provider::SvtAv1P10 => "SVT-AV1",
+            Provider::SvtAv1P10Screen => "SVT-AV1 P10 (experimental scene selection)",
             Provider::SvtAv1P10Grain8 => "SVT-AV1 P10 (experimental denoise + film grain 8 requested, changes pixels)",
             Provider::AomAv1Realtime8 => "libaom (realtime 8 requested)",
             Provider::AomAv1Realtime10 => "libaom (realtime 10 requested)",
@@ -151,6 +153,21 @@ impl Software {
         Ok(request)
     }
 
+    /// Resolve once, before making the trial from the movie request. An
+    /// unknown graph uses the installed encoder's ordinary P10 defaults.
+    fn scene_request(&self, r: &HardwareRequest, screen_graphics: &dyn Fn() -> bool) -> Result<(Request, &'static str), String> {
+        let mut request = self.request(r)?;
+        if request.provider != Provider::SvtAv1P10Screen {
+            return Ok((request, ""));
+        }
+        if screen_graphics() {
+            Ok((request, ", graphics span, palette and intra block copy requested, tool use unverified, bytes may change"))
+        } else {
+            request.provider = Provider::SvtAv1P10;
+            Ok((request, ", no graphics hint, standard P10 settings"))
+        }
+    }
+
     /// Run the trial and start the encoder for the whole movie.
     pub fn open<'a>(
         &self,
@@ -158,9 +175,10 @@ impl Software {
         by: Instant,
         stop: Option<&'a AtomicBool>,
         earlier: &str,
+        screen_graphics: &dyn Fn() -> bool,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         let declined = HardwareRefusal::Declined;
-        let request = self.request(r).map_err(declined)?;
+        let (request, scene) = self.scene_request(r, screen_graphics).map_err(declined)?;
         if let Some(preset) = self.shared {
             let expected_sha256 = self.pin.ok_or_else(|| declined("missing SVT helper pin".into()))?;
             let install = Install { executable: &self.program, expected_sha256 };
@@ -185,7 +203,7 @@ impl Software {
             format!(", trial signalled {mode}, {} workers requested, output bytes may change", layout.workers())
         });
         let description = format!(
-            "{} (installed software encoder, sha256 {} {verified}), {} kbps requested, trial of {frames} frames passed{timing}{parallel}{earlier}",
+            "{} (installed software encoder, sha256 {} {verified}), {} kbps requested, trial of {frames} frames passed{timing}{parallel}{scene}{earlier}",
             self.name(),
             hex(&sha256),
             request.target_kbps,
@@ -669,6 +687,32 @@ mod tests {
             primaries: 1,
             transfer: 1,
             matrix: 1,
+        }
+    }
+
+    #[test]
+    fn only_a_pinned_scene_recipe_queries_graphics_and_the_trial_follows_the_movie() {
+        let parse = |name| Software::parse(name, "/opt/SvtAv1EncApp").unwrap();
+        assert!(parse("svt-av1-scene").is_err());
+        let scene = parse(&format!("svt-av1-scene@sha256:{}", "ab".repeat(32))).unwrap();
+        let plain = parse("svt-av1").unwrap();
+        let av1 = request(HardwareCodec::Av1);
+        let unused = || -> bool { panic!("unexpected graph query") };
+        let (baseline, _) = plain.scene_request(&av1, &unused).unwrap();
+        let (ordinary, _) = scene.scene_request(&av1, &|| false).unwrap();
+        let (graphics, _) = scene.scene_request(&av1, &|| true).unwrap();
+        assert_eq!(ordinary.provider, baseline.provider);
+        assert_ne!(graphics.provider, baseline.provider);
+        assert_eq!(trial_request(graphics).provider, graphics.provider);
+        assert_eq!(trial_request(ordinary).provider, baseline.provider);
+        for bad in [
+            HardwareRequest { bit_depth: 10, ..av1 },
+            HardwareRequest { width: 127, ..av1 },
+            HardwareRequest { quality: Some(80), ..av1 },
+            HardwareRequest { transfer: 16, ..av1 },
+            HardwareRequest { codec: HardwareCodec::Hevc, ..av1 },
+        ] {
+            assert!(scene.scene_request(&bad, &unused).is_err());
         }
     }
 

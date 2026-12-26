@@ -7,7 +7,7 @@ use crate::{HevcParallelism, Install, Provider, Request, invalid};
 
 pub(super) fn pinned(provider: Provider, install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {
     let name = match provider {
-        Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 => "SvtAv1EncApp",
+        Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 => "SvtAv1EncApp",
         Provider::AomAv1Realtime8 | Provider::AomAv1Realtime10 | Provider::AomAv1Good6 => "aomenc",
         Provider::KvazaarHevcFast | Provider::KvazaarHevcIntra | Provider::KvazaarHevcB8 | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles => "kvazaar",
     };
@@ -54,7 +54,7 @@ impl Request {
             }
         };
         match provider {
-            Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 => pairs(&[
+            Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 => pairs(&[
                 ("-i", "stdin"),
                 ("-b", "/dev/stdout"),
                 ("--progress", "0"),
@@ -158,6 +158,10 @@ impl Request {
                 }
             }
         }
+        if provider == Provider::SvtAv1P10Screen {
+            // The installed preset still decides which tools and partitions to try.
+            args.extend(["--scm", "1"].map(String::from));
+        }
         if provider == Provider::SvtAv1P10Grain8 {
             // Defaults differ across SVT releases. Always remove estimated
             // noise before coding to avoid layering grain over coded noise.
@@ -173,6 +177,16 @@ mod tests {
 
     fn request(provider: Provider, width: u32, height: u32, threads: u32) -> Request {
         Request { provider, width, height, fps_num: 30000, fps_den: 1001, frames: 120, target_kbps: 4000, keyint: 60, threads }
+    }
+
+    #[test]
+    fn screen_search_keeps_the_plain_rate_colour_and_prediction_recipe() {
+        let plain = request(Provider::SvtAv1P10, 3840, 2160, 8);
+        let screen = Request { provider: Provider::SvtAv1P10Screen, ..plain };
+        let mut expected = plain.argv();
+        assert!(!expected.iter().any(|arg| arg == "--scm"));
+        expected.extend(["--scm", "1"].map(String::from));
+        assert_eq!(screen.argv(), expected);
     }
 
     #[test]
