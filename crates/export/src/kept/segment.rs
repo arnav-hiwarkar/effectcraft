@@ -392,6 +392,43 @@ mod tests {
     }
 
     #[test]
+    fn a_first_export_can_revisit_a_file_but_cannot_adopt_another_exports_sources() {
+        with_stream(|original, source| {
+            let cache = original.kept.cache;
+            let output = OutputModule::for_format(OutputFormat::PngSequence);
+            let job = Job {
+                output: &output,
+                options: JobOptions { strict_footage: true, kept: Some(cache), ..Default::default() },
+                ..*original.cx.job
+            };
+            let cx = Cx::new(&job);
+            let mut stream = Stream::new(&cx, cx.comp().unwrap(), StreamPlan::independent(5), || "test".into()).unwrap();
+            stream.sequence_generation = Some(cache.drop_generation());
+            let file = ReadFile::new(source, FileStamp::native(source).unwrap());
+            stream.kept.note(0, [file].into_iter().collect());
+            stream.put_file(&[0], &[7, 8]);
+            cache.flush();
+            let recent = stream.recent_files(&[2, 4], &Default::default());
+            let Piece::Kept { key, .. } = recent[&2] else { panic!() };
+            let probe = || {
+                let read = stream.schedule(std::iter::once(Some(recent[&4]))).pop().flatten()?;
+                stream.read_file(read, true)
+            };
+            let mut replacement = probe().unwrap();
+            assert_eq!(replacement.packets[0].data, [7, 8]);
+            replacement.packets[0].data[0] ^= 1;
+            assert!(cache.put_encoded(key, replacement, &ReadFiles::default(), cache.drop_generation(), std::time::SystemTime::now()));
+            cache.flush();
+            assert!(cache.holds_encoded(key));
+            assert!(probe().is_none());
+            assert!(stream.kept.replay_valid());
+            cache.drop_files([source]);
+            assert!(!stream.can_repeat_files());
+            assert!(!stream.kept.replay_valid(), "the first hit must keep its own evidence");
+        });
+    }
+
+    #[test]
     fn repeats_are_set_apart_only_where_no_round_of_groups_is_added() {
         let rounds = |pieces: &[Piece], lanes: u64| -> u64 {
             pieces.iter().filter(|p| matches!(p, Piece::Make { .. })).map(|p| (p.range().end - p.range().start).div_ceil(2).div_ceil(lanes)).sum()

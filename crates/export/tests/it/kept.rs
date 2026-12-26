@@ -697,6 +697,77 @@ fn av1_fanout_interleaves_cached_and_fresh_groups_with_live_opus() {
 }
 
 #[test]
+fn same_job_sequence_replay_preserves_irregular_poses_and_a_single_frame_edit() {
+    // Isolate the switch and make the admission windows smaller than the
+    // irregular pattern. No global process settings change in the parent.
+    if std::env::var_os("EFFECTCRAFT_SEQUENCE_REPEAT_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "kept::same_job_sequence_replay_preserves_irregular_poses_and_a_single_frame_edit", "--nocapture"])
+            .env("EFFECTCRAFT_SEQUENCE_REPEAT_CHILD", "1")
+            .env("EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS", "1")
+            .env("EFFECTCRAFT_PNG_CYCLE", "0")
+            .env("RAYON_NUM_THREADS", "2")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (mut p, comp) = project(dir);
+    let scene = p.comp_mut(comp).unwrap();
+    scene.width -= 1;
+    scene.height -= 1;
+    scene.layers[3].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(43.0);
+    // A and B return after different gaps. A single other pose between
+    // matching neighbours must survive even when all earlier poses hit.
+    scene.layers[1].props.prop_mut("transform/position").unwrap().keys = (0..FRAMES)
+        .map(|k| {
+            let x = if k == 17 { 29.0 } else { [6.0, 53.0, 6.0, 53.0, 41.0][k as usize % 5] };
+            Keyframe::new(at(k as i64), Value::Vec3([x, 24.0, 0.0]))
+        })
+        .collect();
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let path = dir.join("out_[#####].png");
+    let path = path.to_str().unwrap();
+    for format in [OutputFormat::PngSequence, OutputFormat::TargaSequence] {
+        let mut om = OutputModule::for_format(format);
+        om.channels = Channels::Rgba;
+        let cold = run_with_policy(dir, (&p, comp), &om, None, Policy::Default).0;
+        assert_eq!(cold[16], cold[18]);
+        assert_ne!(cold[17], cold[2]);
+        assert_eq!(cold[2], cold[12]);
+        let cache = DiskCache::open(dir.join(format!("{format:?}-cache")), 1 << 28).unwrap();
+        let job = Job {
+            project: &p,
+            footage: &MediaPool::new(),
+            expr: None,
+            accel: None,
+            comp,
+            settings: &settings,
+            output: &om,
+            path,
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, kept: Some(&cache), ..Default::default() },
+        };
+        let report = export(&job, &mut |_| {
+            // Make the asynchronous writer deterministic only in this test.
+            cache.flush();
+            true
+        })
+        .unwrap();
+        assert_eq!(report.timing.reused_frames, 0);
+        assert!(report.timing.encoder.contains("files reused within this sequence"), "{}", report.timing.encoder);
+        assert_eq!(report.bytes, cold.iter().map(|data| data.len() as u64).sum::<u64>());
+        for (k, expected) in cold.iter().enumerate() {
+            assert_eq!(&std::fs::read(sequence_path(path, k as i64)).unwrap(), expected, "{format:?} frame {k}");
+        }
+        assert!(run_with_policy(dir, (&p, comp), &om, Some(&cache), Policy::Default) == (cold, FRAMES));
+    }
+}
+
+#[test]
 fn repeat_sequence_shares_one_verified_file_across_batches_and_respects_interior_cuts() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
