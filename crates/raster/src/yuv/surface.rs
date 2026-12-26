@@ -139,6 +139,8 @@ impl Surface<'_> {
         }
 
         let (w, h) = (self.width as usize, self.height as usize);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let dither = matches!(self.format, Format::Nv12 { dither: true });
         let (ys, uvs) = (self.y.stride, self.uv.stride);
         let uv_samples = w.div_ceil(2) * 2;
         let y = self.y.rows(w, h, N).ok_or(WriteError::InvalidLumaPlane)?;
@@ -159,7 +161,7 @@ impl Surface<'_> {
                 let (top, bottom) = src.split_at(w);
                 let (yt, yb) = luma.split_at_mut(ys);
                 let dst = [yt.as_chunks_mut::<N>().0, yb.as_chunks_mut::<N>().0];
-                native::run(cpu, [top, bottom], dst, uv, (2 * cy) as u32, &rgb, &code);
+                native::run(cpu, [top, bottom], dst, uv, dither.then_some((2 * cy) as u32), &rgb, &code);
                 w / native::WIDTH * native::WIDTH
             } else {
                 start
