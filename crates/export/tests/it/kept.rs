@@ -635,6 +635,37 @@ fn repeat_movie_will_not_substitute_eight_bit_groups_for_main10() {
 }
 
 #[test]
+fn webm_quality_reopens_only_the_edited_first_or_short_last_group() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    pool.install(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let (mut original, comp) = project(dir);
+        let mut video = OutputModule {
+            webm_codec: WebmVideoCodec::Av1,
+            keyframe_interval: KEYINT,
+            audio: AudioOutput::Off,
+            ..OutputModule::for_format(OutputFormat::WebM)
+        };
+        video.codec.rate_control = RateControlMode::Quality;
+        let interval = u64::from(KEYINT);
+        for start in [0, FRAMES / interval * interval] {
+            let square = &mut original.comp_mut(comp).unwrap().layers[0];
+            square.in_point = at(start as i64);
+            square.out_point = at(start as i64 + 2);
+            let cache = DiskCache::open(dir.join(format!("edge-{start}")), 1 << 28).unwrap();
+            let before = run_with_policy(dir, (&original, comp), &video, Some(&cache), Policy::Continuous);
+            let changed = edited(&original, comp);
+            let mixed = run_with_policy(dir, (&changed, comp), &video, Some(&cache), Policy::Continuous);
+            assert_eq!(mixed.1, FRAMES - interval.min(FRAMES - start));
+            assert!(before.0 != mixed.0);
+            assert!(mixed.0 == run_with_policy(dir, (&changed, comp), &video, None, Policy::Continuous).0);
+            assert!(run_with_policy(dir, (&changed, comp), &video, Some(&cache), Policy::Continuous) == (mixed.0, FRAMES));
+        }
+    });
+}
+
+#[test]
 fn webm_soundtrack_variants_follow_exact_replay_and_refuse_an_independent_rate() {
     use effectcraft_export::export_av1_ladder;
     use effectcraft_render::passes::block_on;
