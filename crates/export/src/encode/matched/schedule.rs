@@ -27,8 +27,7 @@ impl Schedule {
             return None;
         }
         let count = (total / k) as usize;
-        // The single-group proof also accepts queue-attached titles that
-        // cannot participate in general splicing.
+        // One repeated seed needs no lookup table during classification.
         if let Some(seed) = repeated(job, total, k) {
             let order = (0..count).map(|i| Group { slot: 0, replay: i != 0 }).collect();
             return Some(Self { seeds: vec![seed], order });
@@ -37,12 +36,20 @@ impl Schedule {
             return None;
         }
         check_movie_stop(job).ok()?;
-        let hits = period::plan(job, comp, total, keyint, true, 1 << 20)?;
+        // This stream is entirely private. Generated titles can use the
+        // queue's CPU proof even with an attached disk cache. Soundtracks
+        // still need the stricter independent audio-only layer proof.
+        let soundtrack = comp.layers.iter().any(|layer| matches!(layer.source, LayerSource::Footage { .. }));
+        let classify = |indices: &[u64]| if soundtrack { ExactBatch::for_splice(job, indices) } else { ExactBatch::for_pass(job, None, indices) };
+        let hits = if comp.layers.iter().all(|layer| matches!(layer.source, LayerSource::Solid { .. })) {
+            period::plan(job, comp, total, keyint, true, 1 << 20)
+        } else {
+            period::certified_runs(job, comp, total, keyint, 1 << 20, classify)
+        }?;
         let fresh = count.checked_sub(hits.len())?;
         if !(2..=MAX_UNIQUE).contains(&fresh) || fresh * 8 > count {
             return None;
         }
-        let soundtrack = comp.layers.iter().any(|layer| matches!(layer.source, LayerSource::Footage { .. }));
         let mut hits = hits.into_iter().peekable();
         let mut seeds = Vec::with_capacity(fresh);
         let mut order = Vec::with_capacity(count);
@@ -60,7 +67,7 @@ impl Schedule {
                     return None;
                 }
                 let indices = (at..at + k).collect::<Vec<_>>();
-                let seed = if soundtrack { ExactBatch::for_splice(job, &indices) } else { ExactBatch::for_pass(job, None, &indices) }?;
+                let seed = classify(&indices)?;
                 order.push(Group { slot: seeds.len(), replay: false });
                 seeds.push(seed);
             }

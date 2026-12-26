@@ -145,10 +145,17 @@ pub(crate) fn image_period(job: &Cx<'_>, comp: &Comp, total: u64, mut room: usiz
 
 /// A loop can begin after an intro or return after an interruption. Only
 /// fresh groups can be sources, so there are no chains of replay decisions.
-fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: usize) -> Option<Vec<Hit>> {
+/// The caller selects the proof appropriate to its own storage policy.
+pub(crate) fn certified_runs(
+    job: &Cx<'_>,
+    comp: &Comp,
+    total: u64,
+    keyint: u32,
+    mut room: usize,
+    classify: impl Fn(&[u64]) -> Option<crate::cert::ExactBatch>,
+) -> Option<Vec<Hit>> {
     let k = u64::from(keyint);
-    if !job.exact_holds
-        || k == 0
+    if k == 0
         || k > MAX_SEED.min(total / 2)
         || total > MAX_FRAMES
         || !running(job)
@@ -190,7 +197,7 @@ fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: 
                     *frame = start + offset + i as u64;
                 }
             }
-            let Some(batch) = crate::cert::ExactBatch::for_splice(job, frames) else { break 'group };
+            let Some(batch) = classify(frames) else { break 'group };
             if expired() || batch.slots.len() != frames.len() {
                 break 'group;
             }
@@ -220,7 +227,10 @@ fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: 
 /// are made normally. No entry can name a picture in a future fresh run.
 pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool, mut room: usize) -> Option<Vec<Hit>> {
     let Some(k) = eligible_interval(job, comp, total, keyint) else {
-        return if splice { certified_runs(job, comp, total, keyint, room) } else { None };
+        if !splice || !job.exact_holds {
+            return None;
+        }
+        return certified_runs(job, comp, total, keyint, room, |frames| crate::cert::ExactBatch::for_splice(job, frames));
     };
     let mut hits = storage::<Hit>((total / k) as usize, &mut room)?;
     if splice {
