@@ -2056,6 +2056,13 @@ impl<'a> Cx<'a> {
         (channels, w, h): (Channels, u32, u32),
         input: Input,
     ) -> Vec<Arc<Pixels>> {
+        // A surface request may still be waiting for GPU admission when Auto
+        // chooses the CPU. Its owned NV12 retry must accept subsequent damage,
+        // just like a picture that started on the packed byte compositor.
+        let cpu_input = match (input, input.planar(), self.project.settings.bit_depth) {
+            (Input::Surface { .. }, Input::Yuv420(to), BitDepth::Bpc8) if to.codes == Codes420::Eight => Input::ByteSurface(crate::encode::ByteSurface::Nv12),
+            _ => input,
+        };
         // The generic partial-draw fallback also consumes this tail. Never
         // let it patch or carry a certified reference from another conversion.
         if self.exact_holds || held.certify {
@@ -2063,7 +2070,7 @@ impl<'a> Cx<'a> {
             if let Some(b) = last.as_ref()
                 && let Some(job) = b.certified_job
             {
-                let compatible = match (input, b.picture.as_ref()) {
+                let compatible = match (cpu_input, b.picture.as_ref()) {
                     (Input::Yuv420(to), Pixels::Yuv420(mode, planes)) => to == *mode && planes.fits(w, h),
                     (Input::ByteSurface(to), Pixels::ByteSurface(mode, bytes)) => to == *mode && to.byte_len(w, h) == Some(bytes.len()),
                     (Input::Rgba8, Pixels::Rgba(_)) => true,
@@ -2080,8 +2087,8 @@ impl<'a> Cx<'a> {
         {
             return out;
         }
-        let make = |_: u64, px: Vec<u8>| input.of_rgba8(px, w, h);
-        let render = |_: u64, img: Image| input.pack(self, comp, &img, channels, w, h);
+        let make = |_: u64, px: Vec<u8>| cpu_input.of_rgba8(px, w, h);
+        let render = |_: u64, img: Image| cpu_input.pack(self, comp, &img, channels, w, h);
         self.shared(comp, ks, held, (channels, w, h), make, async |ks| match self.plane_source(input) {
             _ if self.use_cpu_sink(channels, input) => self.cpu_sink_frames(comp, ks, (w, h), input),
             // Frames the accelerator can convert itself come back as planes (12 MB, 25 at 10 bits,
