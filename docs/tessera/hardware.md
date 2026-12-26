@@ -67,8 +67,9 @@ The device API must match the following wire name, ignoring ASCII case.
 
 The [Windows bridge](full-windows.md) and [Linux bridge](../../helpers/craft-hwencode/src/bin/hwencode-provider/proc-providers.md)
 require a trusted external encoder with a hardware-only implementation.
-Each selects one API per launch environment. The example above requires separate
-HEVC adapters. No provider executable ships with the application. The Mac
+With plain API names each selects one API per launch environment. The example
+above requires separate HEVC adapters. The live bitrate probe below can bind
+a different API on each launch of the same bridge. No provider executable ships with the application. The Mac
 [calibration table](proc-vt-intent.md) is a separate, exclusive mode.
 Adapters must speak its v1 protocol, report only actual prepared hardware
 sessions, and refuse settings they cannot apply exactly. They receive a private
@@ -81,7 +82,7 @@ paths at each attempt. Unused time carries forward. Child cleanup has its own
 bounded wait. OS process creation and blocking filesystem calls can take longer.
 Each attempt gets a fresh process and exchange, at most two input slots and
 256 MiB of exchange regions including drain. Crash accounting is keyed by
-executable path. A clean device refusal can advance to another matching device
+executable path and, for a bridge bound by the host, the chosen API. A clean device refusal can advance to another matching device
 on the same helper. Invalid replies or headers discard that process. Only the
 selected job reaches the movie writer. It has no access to the list of alternatives.
 
@@ -102,3 +103,44 @@ records earlier refusals or explains software fallback. Successful completion
 alone says nothing about hardware use. The host integration scenarios use
 synthetic replies and software pictures. This revision has no build, runtime,
 hardware, quality or performance results.
+
+## Live bitrate probes
+
+Append `-probe` to each hardware API to require evidence for the actual bitrate
+job. A plain API entry still accepts a legacy v1 helper. Use only probe entries
+to require this evidence throughout the ladder. For example, on Linux with a
+trusted bridge and an accessible Intel render node, try the following.
+
+```sh
+EFFECTCRAFT_HW_FFMPEG=/opt/video/ffmpeg EFFECTCRAFT_HW_RENDER_NODE=/dev/dri/renderD128 \
+effectcraft-cli render shot.ecproj --comp Main --out movie.mp4 --format hevc --bitrate 15000 \
+  --video-helper nvenc-probe=/opt/video/hwencode-provider \
+  --video-helper qsv-probe=/opt/video/hwencode-provider \
+  --video-helper vaapi-probe=/opt/video/hwencode-provider --json
+```
+
+The host sets `EFFECTCRAFT_HW_PROVIDER` in each bridge child. The render node
+and trusted FFmpeg installation retain the [bridge installation requirements](../../helpers/craft-hwencode/src/bin/hwencode-provider/proc-providers.md).
+No executable or GPU is discovered by scanning. The first accepted session wins.
+Unused candidates are untested. The host does not cache success across exports.
+
+| Probe | Required evidence | Limit of the receipt |
+| --- | --- | --- |
+| `nvenc-probe`, `amf-probe` | Named hardware-only encoder, validated packets through the second IDR in the same process | NVENC GPU zero or AMF default requested |
+| `qsv-probe`, `vaapi-probe` | Same packet trial with hardware upload and explicit device selection | QSV hardware device requested, VAAPI Linux only |
+| `vt-probe` | Exact VT rate-v1 trial, prepared hardware and settings reported by helper, final sample totals | macOS helper and driver readback trusted |
+
+Bridge `encode.opened` includes a `live_probe` object with `kind=forced_idr`,
+codec, width, height, rational rate, key interval and checked packet count.
+The host checks it against the job, including the separate profile, depth and
+rate fields. The count excludes frames still buffered. Missing evidence, a
+software response, bad headers or an incompatible capability allows the next
+candidate before input. The strict path supports bitrate only. Keep raw VT
+quality and calibrated experiments separate.
+
+A bridge can check packets without querying which implementation produced
+them. Its receipt says **hardware execution unverified**, even on a successful
+live trial. A built-in fallback names the refused attempts. Inspect
+`rendered[].timing.encoder` before counting any hardware result. Changing
+encoders can change bytes and quality. No hardware throughput, quality or
+physical device result follows from the software stand-in tests.
