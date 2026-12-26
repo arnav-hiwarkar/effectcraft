@@ -20,11 +20,11 @@ const ENTRIES: &[&str] = &[
     "convert",
     "half",
     "adjust_mix",
-    "bokeh_boost",
-    "bokeh_prefix",
-    "bokeh_gather",
     "fill",
 ];
+
+/// Depth of field shares the base module but only Classic 3D runs use these pipelines.
+const BOKEH_ENTRIES: &[&str] = &["bokeh_boost", "bokeh_prefix", "bokeh_gather"];
 
 /// Effect entry points in `kernels.wgsl`. Like the `fx_*` kernels, they are built on first use
 /// (building all ~200 up front kept Chrome's GPU process busy past its watchdog, #1590, and
@@ -53,6 +53,8 @@ const MEDIAN_FAMILY: &str = "fx_noise";
 /// kernel kept Chrome's GPU process busy past its watchdog (#1590). Family 0 is the base module.
 const FAMILIES: &[(&str, &[&str], &[&str])] = &[
     ("kernels", &[], EFFECT_ENTRIES),
+    ("classic3d", &[include_str!("shaders/classic3d.wgsl")], EXT_ENTRIES),
+    ("sky", &[include_str!("shaders/sky.wgsl")], crate::adv3d::SKY_KERNELS),
     ("fx_gaussian", &[include_str!("shaders/fx_gaussian.wgsl")], &["gaussian_sampled"]),
     ("fx_color", &[include_str!("shaders/fx_lut.wgsl"), include_str!("shaders/fx_color.wgsl")], crate::fx_color::KERNELS),
     ("fx_distort", &[include_str!("shaders/fx_distort.wgsl")], crate::fx_distort::KERNELS),
@@ -775,12 +777,11 @@ pub struct GpuContext {
     modules: Vec<std::sync::OnceLock<Result<wgpu::ShaderModule, String>>>,
     layout: wgpu::PipelineLayout,
     layout_ext: wgpu::PipelineLayout,
-    /// The compositor's own kernels and Classic 3D (built up front).
+    /// The 2D compositor's required kernels (built up front).
     pipelines: HashMap<&'static str, wgpu::ComputePipeline>,
-    /// Kernels built up front that failed to build, and why (Classic 3D renders on the CPU).
+    /// Failures injected for required kernels in CPU fallback tests.
     unavailable: Vec<(&'static str, String)>,
-    /// Effect kernels, built on first dispatch (`GpuContext::pipeline`); one that doesn't build
-    /// leaves its effects to the CPU.
+    /// Effect and 3D kernels, built on demand with a CPU fallback.
     effect_pipelines: EffectPipelines,
     display_bgl: wgpu::BindGroupLayout,
     display: wgpu::ComputePipeline,
@@ -967,6 +968,18 @@ impl GpuContext {
     /// Preserves the host's device handlers. The host must forward failures using
     /// [`Self::device_failure_notifier`] for immediate readback cancellation.
     pub fn new(adapter: &wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue) -> Result<GpuContext, String> {
+        let ctx = Self::compositor(adapter, device, queue)?;
+        // Shared devices keep their startup validation and first-interaction latency.
+        for entry in BOKEH_ENTRIES.iter().chain(crate::adv3d::SKY_KERNELS) {
+            if !ctx.has_kernel(entry) {
+                return Err(format!("GPU initialization ({entry}): {:?}", ctx.unavailable_kernels()));
+            }
+        }
+        let _ = ctx.has_kernel("classic3d"); // Optional even on a shared device (#613).
+        Ok(ctx)
+    }
+
+    fn compositor(adapter: &wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue) -> Result<GpuContext, String> {
         let info = adapter.get_info();
         let median_kernel = crate::fx_noise::MedianKernel::for_adapter(info.backend, info.device_type);
         #[cfg(test)]
@@ -1060,38 +1073,24 @@ impl GpuContext {
                 immediate_size: 0,
             })
         })?;
-        // The compositor's own kernels are required and built now. A Classic 3D kernel that
-        // doesn't build is left out (its 3D runs render on the CPU), and effect kernels are built
-        // on first use (`GpuContext::pipeline`); one that doesn't build leaves its effects to the
-        // CPU (see `Enc::take_missing`).
-        let sky = kernel_module(&device, "effectcraft sky", &[include_str!("shaders/sky.wgsl")])?;
-        let mut pipelines = ENTRIES
-            .iter()
-            .map(|e| (e, &module))
-            .chain(crate::adv3d::SKY_KERNELS.iter().map(|e| (e, &sky)))
-            .map(|(e, module)| Ok((*e, build_pipeline(&device, module, &layout, e)?)))
-            .collect::<Result<HashMap<_, _>, String>>()?;
-        let mut unavailable = vec![];
-        let classic3d = kernel_module(&device, "effectcraft classic3d", &[include_str!("shaders/classic3d.wgsl")]);
-        for e in EXT_ENTRIES {
-            match classic3d.as_ref().map_err(Clone::clone).and_then(|m| build_pipeline(&device, m, &layout_ext, e)) {
-                Ok(p) => {
-                    pipelines.insert(*e, p);
-                }
-                Err(why) => {
-                    log::warn!("gpu {name}: kernel {e} unavailable, its 3D layers render on the CPU: {why}");
-                    unavailable.push((*e, why));
-                }
-            }
-        }
+        // Native headless exports need only the 2D compositor until a 3D run
+        // actually requests a pipeline. Bokeh uses the already-built base module.
+        let pipelines = ENTRIES.iter().map(|e| Ok((*e, build_pipeline(&device, &module, &layout, e)?))).collect::<Result<HashMap<_, _>, String>>()?;
         #[cfg(test)]
-        {
+        let pipelines = {
+            let mut pipelines = pipelines;
             // The numerical probe (tests) calls `fx_stylize.wgsl` helpers.
             let probe = kernel_module(&device, "effectcraft math probe", &[include_str!("shaders/fx_stylize.wgsl"), crate::tests::MATH_PROBE_SHADER])?;
             pipelines.insert("math_probe", build_pipeline(&device, &probe, &layout, "math_probe")?);
-        }
-        let effect_pipelines =
-            FAMILIES.iter().enumerate().flat_map(|(family, (_, _, kernels))| kernels.iter().map(move |e| (*e, (family, std::sync::OnceLock::new())))).collect();
+            pipelines
+        };
+        let effect_pipelines = FAMILIES
+            .iter()
+            .enumerate()
+            .flat_map(|(family, (_, _, kernels))| kernels.iter().map(move |e| (*e, family)))
+            .chain(BOKEH_ENTRIES.iter().map(|e| (*e, 0)))
+            .map(|(entry, family)| (entry, (family, std::sync::OnceLock::new())))
+            .collect();
         let modules = std::iter::once(std::sync::OnceLock::from(Ok(module))).chain(FAMILIES.iter().skip(1).map(|_| std::sync::OnceLock::new())).collect();
         let dmodule = init_resource(&device, "display shader module", || {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1158,7 +1157,7 @@ impl GpuContext {
             layout,
             layout_ext,
             pipelines,
-            unavailable,
+            unavailable: Vec::new(),
             effect_pipelines,
             display_bgl,
             display,
@@ -1595,7 +1594,10 @@ impl GpuContext {
             true => format!("no device on {} (picked by WGPU_ADAPTER_NAME): {e}", adapter.get_info().name),
             false => format!("no device: {e}"),
         })?;
-        let context = GpuContext::new(&adapter, device, queue)?;
+        #[cfg(target_arch = "wasm32")]
+        let context = Self::new(&adapter, device, queue)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let context = Self::compositor(&adapter, device, queue)?;
         // This path owns the device; install handlers only after construction succeeds.
         crate::readback::install(&context.device, &context.readbacks);
         Ok(context)
@@ -1611,7 +1613,7 @@ impl GpuContext {
     /// Readbacks (GPU → CPU) are possible: waited for natively, or deferred (a browser
     /// worker, [`crate::deferred`]). Impossible on the browser's main thread.
     /// Kernels the device couldn't build so far, with why: their effects render on the CPU.
-    /// Effect kernels are built on first use, so one not used yet isn't listed.
+    /// On-demand kernels that have not been requested yet aren't listed.
     pub fn unavailable_kernels(&self) -> Vec<(&'static str, String)> {
         let mut out: Vec<_> = self
             .unavailable
@@ -1645,10 +1647,10 @@ impl GpuContext {
             return None;
         };
         let built = cell.get_or_init(|| {
-            let layout = if matches!(*e, "fxl_point" | "fxc_lumetri") { &self.layout_ext } else { &self.layout };
+            let layout = if EXT_ENTRIES.contains(e) || matches!(*e, "fxl_point" | "fxc_lumetri") { &self.layout_ext } else { &self.layout };
             let built = self.family_module(*family).and_then(|module| build_pipeline(&self.device, module, layout, e));
             if let Err(why) = &built {
-                log::warn!("gpu {}: kernel {e} unavailable, its effects render on the CPU: {why}", self.name);
+                log::warn!("gpu {}: kernel {e} unavailable, falling back to the CPU: {why}", self.name);
             }
             built
         });
@@ -1670,7 +1672,7 @@ impl GpuContext {
         .map_err(Clone::clone)
     }
 
-    /// Build every effect kernel not built yet (tests; and a host that would rather pay the
+    /// Build every effect and 3D kernel not built yet (tests; and a host that would rather pay the
     /// compile time up front than on first use).
     pub fn build_all_kernels(&self) {
         for e in self.effect_pipelines.keys() {
