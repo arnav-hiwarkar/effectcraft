@@ -73,9 +73,17 @@ impl YuvPipe {
         }
         let mut params = parameters(layout, bg, Conversion::Main10);
         params[12] |= mode | (u8::from(full) << 4);
-        let pipe = self.master_pipe(device)?;
-        let path = if full { super::Path::Master444 } else { super::Path::Master422 };
-        Some(MovieKernel { path, pipe, layout, params, size, active, loads: pixels, input_size: dst.size, patch_codes: None })
+        Some(MovieKernel {
+            path: if full { super::Path::Master444 } else { super::Path::Master422 },
+            pipe: self.master_pipe(device)?,
+            layout,
+            params,
+            size,
+            active,
+            loads: pixels,
+            input_size: dst.size,
+            patch: Some(super::damage::Footprint::Master { full, alpha }),
+        })
     }
 }
 
