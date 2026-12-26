@@ -1263,6 +1263,65 @@ fn keys_and_nearest_key() {
 }
 
 #[test]
+fn keyed_wiggle_and_dynamic_key_reads_only_convert_requested_values() {
+    use crate::host::KEY_VALUES;
+    use crate::runtime::{RUNS, SCRIPT_RUNS};
+
+    let mut f = fx();
+    let n = 10_000;
+    f.layer_mut(f.a).props.prop_mut(POS).unwrap().keys =
+        (0..n).map(|i| Keyframe::new(secs(f64::from(i) / 1000.0), Value::Vec3([f64::from(i), 40.0, 0.0]))).collect();
+    KEY_VALUES.set(0);
+    let a = f.pos("wiggle(2, 3)", 0.25);
+    assert_eq!(a, f.pos("wiggle(2, 3, 1, 0.5, time)", 0.25));
+    assert_close!(f.pos("[numKeys, 0]", 0.25)[0], f64::from(n));
+    assert_eq!(KEY_VALUES.get(), 0, "metadata and the current value do not need historical values");
+
+    let before = SCRIPT_RUNS.get();
+    let read = "var p = thisProperty; var k = p['ke' + 'y'](numKeys); [k.value[0], p.key(numKeys).value[0]]";
+    let last = f.pos(read, 0.25);
+    assert_eq!([last[0], last[1]], [f64::from(n - 1); 2]);
+    assert_eq!(KEY_VALUES.get(), 1, "both reads share a single converted key");
+    assert_eq!(SCRIPT_RUNS.get() - before, 1, "no host retry for an indexed key");
+    assert_eq!(RUNS.get(), 1);
+
+    let changed = f.pos("var k = key(1); k.value[0] = 17; key(1).value", 0.25);
+    assert_close!(changed[0], 17.0);
+    assert_close!(f.pos("key(1).value", 0.25)[0], 0.0);
+}
+
+#[test]
+fn predicted_properties_use_current_key_histories_and_reversed_times() {
+    use crate::host::KEY_VALUES;
+    let mut f = fx();
+    let layer = f.layer_mut(f.a);
+    layer.start_time = secs(2.0);
+    layer.stretch = -100.0;
+    let text = "var p = thisComp.layer('A').rotation; p.nearestKey(1.5).index * 1000 + p.key(2).time * 100 + p.key(2).value";
+    let read = |f: &Fx| f.ev(f.b, ROT, text, 0.0).unwrap().as_f64();
+    assert_close!(read(&f), 1190.0);
+    f.layer_mut(f.a).props.prop_mut(ROT).unwrap().keys[1].value = Value::Scalar(53.0);
+    KEY_VALUES.set(0);
+    assert_close!(read(&f), 1153.0);
+    assert_eq!(KEY_VALUES.get(), 2, "nearest key keeps the first key on a tie");
+    KEY_VALUES.set(0);
+    f.num("loopOut()", 3.0);
+    assert_eq!(KEY_VALUES.get(), 0, "loop endpoints need times, not every key value");
+}
+
+#[test]
+fn detached_property_history_wins_over_a_matching_project_uid() {
+    let f = fx();
+    let comp = f.p.comp(f.cid).unwrap();
+    let layer = comp.layer(f.a).unwrap();
+    let mut prop = layer.props.prop(ROT).unwrap().clone();
+    prop.keys = vec![Keyframe::new(secs(0.5), Value::Scalar(27.0))];
+    let ctx = EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO);
+    let v = crate::evaluate(&Expressions, &ctx, layer, &prop, &prop.value, "key(numKeys).value").unwrap();
+    assert_close!(v.as_f64(), 27.0);
+}
+
+#[test]
 fn loop_out_cycle() {
     let f = fx();
     assert_close!(f.num("loopOut('cycle')", 1.25), 22.5);

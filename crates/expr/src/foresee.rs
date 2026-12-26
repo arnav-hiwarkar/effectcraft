@@ -87,8 +87,8 @@ pub fn answer(resolver: &Resolver, text: &str, now: Secs, frame: &mut Frame) {
             *t = now;
         }
         if !frame.memo.contains_key(req) && safe(resolver, req, now) {
-            let resp = resolver.resolve(req);
-            frame.memo.insert(req.clone(), Answer { resp, asked: false, foreseen: true });
+            let (resp, keys) = resolver.for_frame(req);
+            frame.memo.insert(req.clone(), Answer { resp, keys, asked: false, foreseen: true });
         }
     }
     asked.now = now;
