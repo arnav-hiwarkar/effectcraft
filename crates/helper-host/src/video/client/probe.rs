@@ -140,7 +140,7 @@ impl Opened {
             || self.reorder != 1
             || self.delay != 8
             || bridge.mf_compact.is_some()
-            || bridge.probe_inputs.is_some_and(|n| n != bridge.probe_frames)
+            || bridge.probe_inputs != Some(bridge.probe_frames)
             || bridge.confirmed_request("mf", &p.profile, 8, p.bitrate_kbps)? != "VBR"
         {
             return None;
@@ -343,12 +343,20 @@ mod tests {
         let mut paired = receipt.clone();
         paired["mf_b_pts"] = json!(1);
         paired["probe_frames"] = json!(12);
+        paired["probe_inputs"] = json!(12);
         paired["live_probe"]["checked_packets"] = json!(4);
         paired["d3d11va_verified_frames"] = json!(4);
-        let reordered = |value| Opened { reorder: 1, ..session(value) };
+        let reordered = |value: &serde_json::Value| Opened { reorder: 1, ..session(value) };
         assert!(reordered(&paired).confirmed_b1_mf(&params).is_some());
         assert!(reordered(&paired).confirmed_probe("MF", &params, 8).is_none());
-        for (field, value) in [("mf_b_pts", json!(null)), ("mf_b_pts", json!(2)), ("d3d11va_verified_frames", json!(3)), ("probe_frames", json!(11))] {
+        for (field, value) in [
+            ("mf_b_pts", json!(null)),
+            ("mf_b_pts", json!(2)),
+            ("d3d11va_verified_frames", json!(3)),
+            ("probe_frames", json!(11)),
+            ("probe_inputs", json!(null)),
+            ("probe_inputs", json!(4)),
+        ] {
             let mut bad = paired.clone();
             bad[field] = value;
             assert!(reordered(&bad).confirmed_b1_mf(&params).is_none());

@@ -630,6 +630,7 @@ pub fn run() -> Result<()> {
                             reply["d3d11va_verified_frames"] = json!(job.received);
                             if let Some(pts) = job.order.first_b_pts {
                                 reply["mf_b_pts"] = json!(pts);
+                                reply["probe_inputs"] = json!(install.probe_inputs());
                             }
                             #[cfg(windows)]
                             if install.mf_compact {

@@ -79,6 +79,7 @@ fn only_a_matching_d3d11_round_trip_can_release_movie_input() {
             assert_eq!(replies[1]["op"], "encode.opened", "{replies:?}");
             if reorder {
                 assert_eq!(replies[1]["mf_b_pts"], 1);
+                assert_eq!(replies[1]["probe_inputs"], replies[1]["probe_frames"]);
                 assert_eq!(replies[1]["d3d11va_verified_frames"], 4);
                 assert_eq!(replies[1]["reorder"], 1);
                 assert_eq!(replies[3]["packets"][0]["dts"], -1);

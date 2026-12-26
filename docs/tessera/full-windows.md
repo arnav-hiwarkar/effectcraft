@@ -32,7 +32,7 @@ unsupported hardware, and paths containing spaces. No build or execution.
 For a Windows CLI render, set `EFFECTCRAFT_HW_FFMPEG` to a trusted absolute
 drive path to `ffmpeg.exe`. Supply `--video-helper "mf-probe=C:\Tools\hwencode-provider.exe"`.
 The host binds the child to `mf`. Use `EFFECTCRAFT_HW_RATE=vbr` (default,
-peak constrained) or `cbr`. Leave B pictures disabled. For eligible source
+peak constrained) or `cbr`. Leave B pictures disabled for this selector. For eligible source
 footage, `EFFECTCRAFT_HW_DECODE=d3d11va` independently enables the existing
 [download path](full-decode.md). The encoder checks the decoder even when
 footage decoding is off. No executable is shipped or looked up on PATH.
@@ -60,6 +60,45 @@ The 11-picture preroll, second process and transfers make short clips a
 poor candidate. Compare long software-bound exports to the best available
 vendor path at matched quality and bytes, including startup and drain. No
 zero-copy path connects footage to the compositor or the encoder.
+
+### H.264 B-picture trial
+
+Use `--video-helper "mf-b1-probe=C:\Tools\hwencode-provider.exe"` to
+request one B picture between anchors. Leave `EFFECTCRAFT_HW_BFRAMES`
+unset so that a following `mf-probe` can try zero B pictures if open fails.
+This selector requires VBR, H.264 High, 8-bit NV12 and a key interval of at
+least three. It uses the full-size probe. HEVC, compact and held sessions
+retain their zero-B policy.
+
+The [Microsoft H.264 encoder](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-encoder)
+describes a maximum B-picture count. An installed wrapper or hardware
+encoder may ignore the request. The retained encoder must first return
+IDR, P, B, IDR in decode order, with display indices 0, 2, 1, 3 and decode
+indices −1, 0, 1, 2. Four ramp markers must then emerge from D3D11VA in
+display order through EOF. The host requires `mf_b_pts` equal to 1, four
+checked packets, four verified pictures, a one-frame decode lead, eight
+frames of allowed delay and twelve preroll inputs. It treats the B picture
+as a helper observation confined to that probe. The movie starts with a
+new IDR at index twelve. No P-only session can satisfy the trial.
+
+### Rate and movie observations
+
+Each MF receipt must agree with the child’s requested VBR or CBR mode,
+average rate, peak and buffer. This process bridge cannot inspect native
+[codec properties](https://learn.microsoft.com/en-us/windows/win32/api/strmif/nf-strmif-icodecapi-getvalue).
+The receipt keeps driver readback unverified.
+
+On a successful hardware API drain, the host reports the largest video
+sample bitrate across complete sliding windows in decode order. Each window
+contains the frame rate rounded up to a whole number of samples, up to
+240. The calculation uses the exact duration at the rational frame rate.
+Shorter clips have only the whole-movie average. These figures exclude
+audio, container overhead, configuration and probe packets. They cannot
+establish buffer compliance or a driver’s chosen rate mode.
+
+For jobs with a decode lead the host counts movie samples whose position
+differs between decode and presentation order. An exchanged P/B pair moves
+two samples. A constant timestamp offset alone moves none.
 
 ### Smaller startup transfer experiment
 
