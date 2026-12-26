@@ -62,6 +62,13 @@ pub fn gaussian_blur(img: &Image, sigma_x: f64, sigma_y: f64, repeat: bool) -> I
     box_passes(img, &rx, &ry, repeat)
 }
 
+/// [`gaussian_blur`] with transparent edges, for a mask: what that gives each channel of an image.
+pub fn gaussian_blur_mask(mask: &Mask, sigma_x: f64, sigma_y: f64) -> Mask {
+    let radii = |sigma: f64| if sigma > 0.05 { box_radii(sigma, 3) } else { vec![] };
+    let (w, h) = (mask.width as usize, mask.height as usize);
+    Mask { data: strips::boxes(mask.data.as_chunks::<1>().0, w, h, &radii(sigma_x), &radii(sigma_y), false).into_flattened(), ..*mask }
+}
+
 /// [`gaussian_blur`] with transparent edges, as if the image went on with transparency on
 /// every side: what a box pass spreads past the edge still feeds the passes after it, where
 /// [`gaussian_blur`] drops it. For blurs that reach past the buffer holding them (an effect's
