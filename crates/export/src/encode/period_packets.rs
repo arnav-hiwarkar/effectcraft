@@ -35,12 +35,21 @@ pub(super) struct PeriodPackets {
 
 struct Seed {
     hits: Vec<Hit>,
-    keyint: usize,
-    remaining: usize,
-    packets: Vec<Packet>,
+    dictionary: Dictionary,
     // Drop the packet storage before releasing either reservation.
     _reservation: Arc<dyn MemoryHolder>,
     _claim: Claim,
+}
+
+/// Only a source named by a later hit needs to occupy the packet budget.
+/// Count *all* fresh packets, including unretained intros and gaps, to keep
+/// offsets in the planner's coordinate system.
+struct Dictionary {
+    sources: Vec<usize>,
+    keyint: usize,
+    fresh: usize,
+    remaining: usize,
+    packets: Vec<Packet>,
 }
 
 impl PeriodPackets {
@@ -50,17 +59,11 @@ impl PeriodPackets {
         let claim = Claim::new(bytes)?;
         let reservation = Reservation::admit(bytes, budget)?;
         let mut hits = period::plan(job, comp, total, keyint, splice, bytes)?;
-        let frames = hits.last()?.captured;
         let remaining = bytes.checked_sub(hits.capacity().checked_mul(size_of::<Hit>())?)?;
-        if frames.checked_mul(size_of::<Packet>())? > remaining {
-            return None;
-        }
-        let mut packets = Vec::new();
-        packets.try_reserve_exact(frames).ok()?;
-        let remaining = remaining.checked_sub(packets.capacity().checked_mul(size_of::<Packet>())?)?;
+        let dictionary = Dictionary::new(&hits, keyint as usize, remaining)?;
         job.plan_replay(u64::try_from(hits.len()).ok()?.checked_mul(u64::from(keyint))?);
         hits.reverse();
-        let seed = Seed { hits, keyint: keyint as usize, remaining, packets, _reservation: reservation, _claim: claim };
+        let seed = Seed { hits, dictionary, _reservation: reservation, _claim: claim };
         Some(Self { seed: Some(seed) })
     }
 
@@ -70,7 +73,7 @@ impl PeriodPackets {
 
     pub(super) fn capture(&mut self, packets: &[Packet]) {
         if let Some(seed) = &mut self.seed
-            && seed.append(packets).is_none()
+            && seed.hits.last().and_then(|hit| seed.dictionary.append(packets, hit.captured)).is_none()
         {
             log::debug!(target: "effectcraft_export", "Abandoned HEVC replay after a packet or storage refusal");
             self.seed = None;
@@ -81,10 +84,10 @@ impl PeriodPackets {
     pub(super) fn take_group(&mut self, at: u64) -> Option<&[Packet]> {
         let seed = self.seed.as_mut()?;
         let hit = seed.hits.last()?;
-        if hit.at != at || seed.packets.len() != hit.captured || !hit.source.is_multiple_of(seed.keyint) {
+        if hit.at != at {
             return None;
         }
-        let group = seed.packets.get(hit.source..hit.source.checked_add(seed.keyint)?)?;
+        let group = seed.dictionary.group(hit)?;
         seed.hits.pop();
         Some(group)
     }
@@ -108,14 +111,61 @@ fn closed_sample(packet: &Packet, ordinal: usize) -> bool {
     }
 }
 
-impl Seed {
-    fn append(&mut self, packets: &[Packet]) -> Option<()> {
-        if packets.len() > self.hits.last()?.captured.checked_sub(self.packets.len())? {
+impl Dictionary {
+    fn new(hits: &[Hit], keyint: usize, room: usize) -> Option<Self> {
+        if keyint == 0 || hits.is_empty() || hits.len().checked_mul(size_of::<usize>())? > room {
+            return None;
+        }
+        let mut sources = Vec::new();
+        sources.try_reserve_exact(hits.len()).ok()?;
+        let room = room.checked_sub(sources.capacity().checked_mul(size_of::<usize>())?)?;
+        for (i, hit) in hits.iter().enumerate() {
+            // A hit at output index N must follow exactly N minus the
+            // previously replayed pictures in fresh mux order.
+            if !hit.source.is_multiple_of(keyint)
+                || !hit.captured.is_multiple_of(keyint)
+                || hit.source.checked_add(keyint)? > hit.captured
+                || hit.captured.checked_add(i.checked_mul(keyint)?)? != usize::try_from(hit.at).ok()?
+            {
+                return None;
+            }
+            sources.push(hit.source);
+        }
+        sources.sort_unstable();
+        sources.dedup();
+        let frames = sources.len().checked_mul(keyint)?;
+        if frames.checked_mul(size_of::<Packet>())? > room {
+            return None;
+        }
+        let mut packets = Vec::new();
+        packets.try_reserve_exact(frames).ok()?;
+        let remaining = room.checked_sub(packets.capacity().checked_mul(size_of::<Packet>())?)?;
+        Some(Self { sources, keyint, fresh: 0, remaining, packets })
+    }
+
+    fn group(&self, hit: &Hit) -> Option<&[Packet]> {
+        if self.fresh != hit.captured {
+            return None;
+        }
+        let start = self.sources.binary_search(&hit.source).ok()?.checked_mul(self.keyint)?;
+        self.packets.get(start..start.checked_add(self.keyint)?)
+    }
+
+    fn append(&mut self, packets: &[Packet], expected: usize) -> Option<()> {
+        if packets.len() > expected.checked_sub(self.fresh)? {
             return None;
         }
         for packet in packets {
-            let ordinal = self.packets.len() % self.keyint;
-            if packet.data.len() > self.remaining || !closed_sample(packet, ordinal) {
+            let ordinal = self.fresh % self.keyint;
+            if !closed_sample(packet, ordinal) {
+                return None;
+            }
+            let source = self.fresh - ordinal;
+            self.fresh += 1;
+            if self.sources.binary_search(&source).is_err() {
+                continue;
+            }
+            if packet.data.len() > self.remaining {
                 return None;
             }
             let mut data = Vec::new();
@@ -131,6 +181,35 @@ impl Seed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_intro_and_gap_do_not_displace_later_replayed_groups() {
+        // Fresh X A, replay A, fresh Y B, replay B A. Only A and B fit.
+        let hits = [Hit { at: 2, source: 1, captured: 2 }, Hit { at: 5, source: 3, captured: 4 }, Hit { at: 6, source: 1, captured: 4 }];
+        let mut dict = Dictionary::new(&hits, 1, 1024).unwrap();
+        let idr = |byte, size: usize| {
+            let mut data = vec![byte; size];
+            data[..4].copy_from_slice(&((size - 4) as u32).to_be_bytes());
+            data[4..7].copy_from_slice(&[40, 1, 0b10101100]);
+            Packet { data, key: true, cto: 0 }
+        };
+        dict.append(&[idr(b'X', 2048)], 2).unwrap();
+        assert!(dict.group(&hits[0]).is_none());
+        dict.append(&[idr(b'A', 8)], 2).unwrap();
+        assert!(dict.append(&[idr(b'Y', 8)], 2).is_none());
+        assert_eq!(dict.group(&hits[0]).unwrap()[0].data[7], b'A');
+        dict.append(&[idr(b'Y', 2048), idr(b'B', 8)], 4).unwrap();
+        assert_eq!(dict.group(&hits[1]).unwrap()[0].data[7], b'B');
+        assert_eq!(dict.group(&hits[2]).unwrap()[0].data[7], b'A');
+
+        let mut bad = Dictionary::new(&hits, 1, 1024).unwrap();
+        let mut intro = idr(b'X', 2048);
+        intro.key = false;
+        assert!(bad.append(&[intro], 2).is_none());
+        let mut full = Dictionary::new(&hits, 1, 1024).unwrap();
+        assert!(full.append(&[idr(b'X', 8), idr(b'A', 2048)], 2).is_none());
+        assert!(full.group(&hits[0]).is_none());
+    }
 
     #[test]
     fn sync_flags_alone_cannot_authorize_reordered_or_non_idr_groups() {
