@@ -1,0 +1,115 @@
+//! Stationary, aligned interior of two admitted patches. Decide the entire
+//! conversion set before cloning anything so every miss can use the dense path.
+
+use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420, rgba_to_yuv420_pair};
+use effectcraft_render::color::PxRect;
+
+use crate::pipeline::patch;
+
+const WIDTH: u32 = 64;
+const HEIGHT: u32 = 16;
+const MAX_DIRTY: usize = 32;
+const SAMPLES: u32 = 16;
+
+pub(super) struct Plan {
+    dirty: Vec<PxRect>,
+    pub(super) dirty_px: u64,
+}
+
+fn area(rect: PxRect) -> u64 {
+    u64::from(rect.x1 - rect.x0) * u64::from(rect.y1 - rect.y0)
+}
+
+/// The input is tightly packed to the band, while both rectangles use canvas coordinates.
+fn rows(rgba: &[u8], band: PxRect, tile: PxRect) -> impl Iterator<Item = &[u8]> {
+    let stride = (band.x1 - band.x0) as usize * 4;
+    let top = (tile.y0 - band.y0) as usize * stride;
+    let end = (tile.y1 - band.y0) as usize * stride;
+    let left = (tile.x0 - band.x0) as usize * 4;
+    let right = (tile.x1 - band.x0) as usize * 4;
+    rgba[top..end].chunks_exact(stride).map(move |row| &row[left..right])
+}
+
+impl Plan {
+    pub(super) fn between(old: &[u8], new: &[u8], band: PxRect) -> Option<Self> {
+        let cols = (band.x1 - band.x0).div_ceil(WIDTH);
+        let count = cols.checked_mul((band.y1 - band.y0).div_ceil(HEIGHT))?;
+        if !(SAMPLES..=4096).contains(&count) {
+            return None;
+        }
+        // The final clipped tile is still even in each dimension.
+        let tile = |i: u32| {
+            let x0 = band.x0 + i % cols * WIDTH;
+            let y0 = band.y0 + i / cols * HEIGHT;
+            PxRect { x0, y0, x1: x0.saturating_add(WIDTH).min(band.x1), y1: y0.saturating_add(HEIGHT).min(band.y1) }
+        };
+
+        // Reject dense video cheaply. No sampled match goes into the proof.
+        let mut misses = 0;
+        for i in 0..SAMPLES {
+            // Include both ends so a grid with 16 columns does not always
+            // sample the first column when the number of rows is also 16.
+            let t = tile(i * (count - 1) / (SAMPLES - 1));
+            let n = ((t.x1 - t.x0) as usize * 4).min(64);
+            if rows(old, band, t).next()?[..n] != rows(new, band, t).next()?[..n] {
+                misses += 1;
+                if misses == 4 {
+                    return None;
+                }
+            }
+        }
+
+        let mut dirty = Vec::new();
+        dirty.try_reserve_exact(MAX_DIRTY).ok()?;
+        let mut dirty_px = 0;
+        for t in (0..count).map(tile) {
+            if rows(old, band, t).eq(rows(new, band, t)) {
+                continue;
+            }
+            dirty_px += area(t);
+            if dirty.len() == MAX_DIRTY || dirty_px > area(band) / 4 {
+                return None;
+            }
+            dirty.push(t);
+        }
+        // The edge scan already handled a wholly identical stationary patch.
+        (!dirty.is_empty()).then_some(Self { dirty, dirty_px })
+    }
+
+    pub(super) fn apply(&self, to: Yuv420, old: &Frame420, rgba: &[u8], band: PxRect, w: u32) -> Option<Frame420> {
+        let mut out = old.clone();
+        let mut scratch = [0; (WIDTH * HEIGHT * 4) as usize];
+        for &t in &self.dirty {
+            let (width, height) = ((t.x1 - t.x0) as usize, (t.y1 - t.y0) as usize);
+            let packed = &mut scratch[..width * height * 4];
+            for (src, dst) in rows(rgba, band, t).zip(packed.chunks_exact_mut(width * 4)) {
+                dst.copy_from_slice(src);
+            }
+            // Keep the direct Eight kernel and its raster-order chroma sum.
+            if let (Codes420::Eight, Frame420::Bits8(dst)) = (to.codes, &mut out) {
+                let cw = w.div_ceil(2) as usize;
+                let w = w as usize;
+                for (i, pair) in packed.chunks_exact(width * 8).enumerate() {
+                    let y = (t.y0 as usize + 2 * i) * w + t.x0 as usize;
+                    let c = ((t.y0 / 2) as usize + i) * cw + (t.x0 / 2) as usize;
+                    rgba_to_yuv420_pair(pair, &mut dst.y[y..], w, &mut dst.u[c..], &mut dst.v[c..]);
+                }
+            } else {
+                // Mean chroma and ten-bit rounding belong to the current converter.
+                match (&mut out, to.convert(packed, width, height)) {
+                    (Frame420::Bits8(dst), Frame420::Bits8(src)) => place(dst, &src, t, w),
+                    (Frame420::Bits10(dst), Frame420::Bits10(src)) => place(dst, &src, t, w),
+                    _ => return None,
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
+fn place<T: Copy>(dst: &mut Planes<T>, src: &Planes<T>, t: PxRect, w: u32) {
+    let half = PxRect { x0: t.x0 / 2, y0: t.y0 / 2, x1: t.x1 / 2, y1: t.y1 / 2 };
+    patch(&mut dst.y, &src.y, t, w, 1);
+    patch(&mut dst.u, &src.u, half, w.div_ceil(2), 1);
+    patch(&mut dst.v, &src.v, half, w.div_ceil(2), 1);
+}

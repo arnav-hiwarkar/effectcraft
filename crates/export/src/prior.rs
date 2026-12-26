@@ -1,17 +1,26 @@
-//! Damage origins suggest a translation. Only equal, complete RGBA row pairs
+//! Damage origins suggest a translation. Only equal, complete RGBA cells
 //! from the immediately preceding partial draw can authorize reuse of Y/U/V.
+
+mod sparse;
 
 use std::sync::{Arc, Weak};
 
-use effectcraft_raster::yuv::{Frame420, Planes};
+use effectcraft_raster::yuv::{Codes420, Frame420, Planes};
 use effectcraft_render::color::PxRect;
 
 use crate::encode::Pixels;
 use crate::pipeline::Picture;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Off,
+    Edges,
+    Sparse,
+}
+
 #[derive(Default)]
 pub(crate) struct Probe {
-    enabled: Option<bool>,
+    mode: Option<Mode>,
     previous: Option<Previous>,
 }
 
@@ -29,10 +38,11 @@ struct Edges {
     from: PxRect,
     top: u32,
     bottom: u32,
+    tiles: Option<sparse::Plan>,
 }
 
 impl Previous {
-    fn verify(self, picture: &Arc<Pixels>, part: &[u8], rect: PxRect, w: u32, k: u64) -> Result<Edges, &'static str> {
+    fn verify(self, picture: &Arc<Pixels>, part: &[u8], rect: PxRect, w: u32, k: u64, sparse: bool) -> Result<Edges, &'static str> {
         if self.k.checked_add(1) != Some(k) || self.w != w || !self.picture.upgrade().is_some_and(|old| Arc::ptr_eq(&old, picture)) {
             return Err("discontinuity");
         }
@@ -46,28 +56,45 @@ impl Previous {
         let pairs = || self.part.chunks_exact(pair).zip(part.chunks_exact(pair));
         let top = pairs().take_while(|(a, b)| a == b).count() as u32 * 2;
         let bottom = if top == height { 0 } else { pairs().rev().take_while(|(a, b)| a == b).count() as u32 * 2 };
-        (top + bottom > 0).then_some(Edges { from, top, bottom }).ok_or("pixels")
+        // Only stationary tiles can inherit the samples already at their destination.
+        // A translated edge still needs a copy from the immutable source below.
+        let tiles = if sparse && from == rect && top + bottom < height {
+            let middle = PxRect { y0: rect.y0 + top, y1: rect.y1 - bottom, ..rect };
+            let band = top as usize * (pair / 2)..part.len() - bottom as usize * (pair / 2);
+            sparse::Plan::between(&self.part[band.clone()], &part[band], middle)
+        } else {
+            None
+        };
+        (top + bottom > 0 || tiles.is_some()).then_some(Edges { from, top, bottom, tiles }).ok_or("pixels")
     }
 }
 
 impl Probe {
     pub(crate) fn enabled(&mut self) -> bool {
-        *self.enabled.get_or_insert_with(|| std::env::var_os("EFFECTCRAFT_PRIOR_PROBE").as_deref() == Some(std::ffi::OsStr::new("1")))
+        *self.mode.get_or_insert_with(|| match std::env::var("EFFECTCRAFT_PRIOR_PROBE").as_deref() {
+            Ok("1") => Mode::Edges,
+            Ok("sparse") => Mode::Sparse,
+            _ => Mode::Off,
+        }) != Mode::Off
     }
 
     pub(crate) fn patch(&mut self, picture: &Arc<Pixels>, part: Vec<u8>, rect: PxRect, (w, h): (u32, u32), k: u64) -> Option<Arc<Pixels>> {
         let previous = self.previous.take();
         let Pixels::Yuv420(to, frame) = picture.as_ref() else { return None };
+        if !matches!((to.codes, frame), (Codes420::Eight | Codes420::EightMean, Frame420::Bits8(_)) | (Codes420::Ten, Frame420::Bits10(_))) {
+            return None;
+        }
         let width = rect.x1.checked_sub(rect.x0)?;
         let height = rect.y1.checked_sub(rect.y0)?;
         let stride = (width as usize).checked_mul(4)?;
+        (w as usize).checked_mul(h as usize)?;
         if width == 0 || height == 0 || rect.x1 > w || rect.y1 > h || !frame.fits(w, h) || stride.checked_mul(height as usize)? != part.len() {
             return None;
         }
         let aligned = [rect.x0, rect.y0, width, height].iter().all(|n| n.is_multiple_of(2));
         let retain = aligned && part.capacity() <= 8 * 1024 * 1024;
         let edges = if aligned {
-            previous.ok_or("cold").and_then(|p| p.verify(picture, &part, rect, w, k))
+            previous.ok_or("cold").and_then(|p| p.verify(picture, &part, rect, w, k, self.mode == Some(Mode::Sparse)))
         } else {
             drop(previous);
             Err("chroma_alignment")
@@ -79,16 +106,20 @@ impl Probe {
         }
         let rows = middle.y1 - middle.y0;
         let moved = edges.as_ref().is_ok_and(|e| e.from != rect);
+        let tiles = edges.as_ref().ok().and_then(|e| e.tiles.as_ref());
+        let start = (middle.y0 - rect.y0) as usize * stride;
+        let band = &part[start..][..rows as usize * stride];
         let out = if rows == 0 && !moved {
             Arc::clone(picture)
+        } else if let Some(plan) = tiles {
+            Arc::new(Pixels::Yuv420(*to, plan.apply(*to, frame, band, middle, w)?))
         } else {
             // Misses and residual bands both go through the ordinary patcher,
             // including direct placement into the cloned picture for Eight.
             let mut next = if rows == 0 {
                 Pixels::Yuv420(*to, frame.clone())
             } else {
-                let start = (middle.y0 - rect.y0) as usize * stride;
-                picture.patched(&part[start..][..rows as usize * stride], middle, w)?
+                picture.patched(band, middle, w)?
             };
             if let Ok(e) = &edges
                 && moved
@@ -105,12 +136,14 @@ impl Probe {
         if retain {
             self.previous = Some(Previous { picture: Arc::downgrade(&out), k, w, rect, part });
         }
-        let reused = u64::from(width) * u64::from(height - rows);
+        let band_px = u64::from(width) * u64::from(rows);
+        let converted = tiles.map_or(band_px, |plan| plan.dirty_px);
+        let tile_px = band_px - converted;
+        let reused = u64::from(width) * u64::from(height - rows) + tile_px;
         let (still, translated) = if moved { (0, reused) } else { (reused, 0) };
         let result = edges.as_ref().err().copied().unwrap_or("verified");
-        let converted = u64::from(width) * u64::from(rows);
         log::debug!(target: "effectcraft_export",
-            "prior420 rect={rect:?} result={result} still_px={still} translated_px={translated} converted_px={converted} retained={retain}");
+            "prior420 rect={rect:?} result={result} still_px={still} translated_px={translated} converted_px={converted} retained={retain} tile_px={tile_px}");
         Some(out)
     }
 }
@@ -153,7 +186,7 @@ mod tests {
         for codes in [Codes420::Eight, Codes420::EightMean, Codes420::Ten] {
             let to = Yuv420::from(codes);
             let blank = Arc::new(Pixels::Yuv420(to, to.convert(&[0; 11 * 9 * 4], 11, 9)));
-            let mut probe = Probe { enabled: Some(true), previous: None };
+            let mut probe = Probe { mode: Some(Mode::Edges), previous: None };
             let first = blank.patch_frame(part.clone(), a, size, 1, &mut probe).unwrap();
             let still = first.patch_frame(part.clone(), a, size, 2, &mut probe).unwrap();
             assert!(Arc::ptr_eq(&first, &still));
