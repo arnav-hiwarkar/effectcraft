@@ -295,14 +295,37 @@ impl<'a> Renderer<'a> {
         {
             return Some(empty);
         }
-        let mut changed = empty;
-        for (opacity, at) in [a, b].into_iter().flatten() {
-            if !opacity.is_finite() || !at.matrices.iter().all(|m| m.is_affine() && m.0.iter().flatten().all(|v| v.is_finite())) {
-                return None;
+        // A translated wipe can cover nearly the entire canvas in both
+        // frames. The shared interior has the same multiplier (including
+        // inversion) only when the sampled matte pixel is identical.
+        let edge = if let (Some((oa, old)), Some((ob, new))) = (&a, &b)
+            && oa.to_bits() == ob.to_bits()
+            && (0.0..=1.0).contains(oa)
+            && self.depth == 0
+            && self.pipe.space.is_none()
+            && self.pipe.to_blend().is_none()
+            && let Some(from) = Self::solid_span(old, grid, window)
+            && let Some(to) = Self::solid_span(new, grid, window)
+            && self.plain_matte_solid(now, fill)
+            && self.plain_matte_solid(now, matte)
+        {
+            matte::moving_edge(from, to)
+        } else {
+            None
+        };
+        let changed = if let Some(strip) = edge {
+            strip
+        } else {
+            let mut bounds = empty;
+            for (opacity, at) in [a, b].into_iter().flatten() {
+                if !opacity.is_finite() || !at.matrices.iter().all(|m| m.is_affine() && m.0.iter().flatten().all(|v| v.is_finite())) {
+                    return None;
+                }
+                let r = crate::layers::checked_grid_landing(&at, (grid.width, grid.height), window)?;
+                bounds = crate::layers::join_rect(bounds, r);
             }
-            let r = crate::layers::checked_grid_landing(&at, (grid.width, grid.height), window)?;
-            changed = crate::layers::join_rect(changed, r);
-        }
+            bounds
+        };
         // A large provider must not enlarge the old small-fill bound.
         let body = self.solid_grid(fill)?;
         let at = self.solid_grid_placement(now, fill, body);

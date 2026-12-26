@@ -23,8 +23,7 @@ impl Renderer<'_> {
 
     /// Only the single-pose integer copy has a sharp half-open edge. Compute
     /// both edges before saturating to canvas coordinates for negative shifts.
-    fn solid_span(&self, ctx: &EvalCtx, layer: &Layer, grid: crate::SolidGrid, rect: PxRect) -> Option<PxRect> {
-        let placement = self.solid_grid_placement(ctx, layer, grid);
+    pub(crate) fn solid_span(placement: &crate::Placement, grid: crate::SolidGrid, rect: PxRect) -> Option<PxRect> {
         let [m] = placement.matrices.as_slice() else { return None };
         if m.0[2] != [0.0, 0.0, 1.0] || !whole_pixel_shift(m) || !grid.pixel.iter().all(|v| v.is_finite()) {
             return None;
@@ -40,7 +39,8 @@ impl Renderer<'_> {
 
     /// A copied foreground must cover even the padding added for chroma.
     pub(crate) fn covering_pixel(&self, ctx: &EvalCtx, layer: &Layer, grid: crate::SolidGrid, rect: PxRect) -> Option<[f32; 4]> {
-        (self.solid_span(ctx, layer, grid, rect)? == rect).then_some(grid.pixel)
+        let at = self.solid_grid_placement(ctx, layer, grid);
+        (Self::solid_span(&at, grid, rect)? == rect).then_some(grid.pixel)
     }
 
     /// Normal placement over transparent black applies opacity to all
@@ -65,7 +65,8 @@ impl Renderer<'_> {
             return None;
         }
         let grid = self.solid_grid(matte)?;
-        let span = self.solid_span(ctx, matte, grid, area)?;
+        let at = self.solid_grid_placement(ctx, matte, grid);
+        let span = Self::solid_span(&at, grid, area)?;
         Some((span, grid.pixel.map(|v| v * opacity)))
     }
 }

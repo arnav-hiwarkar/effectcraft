@@ -872,3 +872,46 @@ fn moving_card_tiles_rebuild_the_exterior_of_an_inverted_matte() {
         }
     }
 }
+
+#[test]
+fn a_sliding_solid_wipe_dirties_one_strip_until_its_opacity_changes() {
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    for (kind, dx, dy) in [
+        (MatteKind::Alpha, 1.0, 0.0),
+        (MatteKind::Luma, -1.0, 0.0),
+        (MatteKind::AlphaInverted, 0.0, 1.0),
+        (MatteKind::LumaInverted, 0.0, -1.0),
+    ] {
+        let (mut p, id, mut comp) = setup();
+        p.settings.bit_depth = BitDepth::Bpc8;
+        let mut matte = solid(&mut p, &comp, [0.1, 0.8, 0.65], 200, 100);
+        matte.switches.video = false;
+        matte.props.prop_mut("transform/position").unwrap().keys = [5.0, 7.0, 9.0]
+            .into_iter()
+            .enumerate()
+            .map(|(k, d)| Keyframe::new(at(k as i64), Value::Vec3([100.0 + dx * d, 50.0 + dy * d, 0.0])))
+            .collect();
+        matte.props.prop_mut("transform/opacity").unwrap().keys = vec![Keyframe::new(at(1), Value::Scalar(66.0)), Keyframe::new(at(2), Value::Scalar(31.0))];
+        let mut fill = solid(&mut p, &comp, [0.4, 0.8, 0.32], 200, 100);
+        fill.track_matte = Some(TrackMatte { layer: matte.id, kind });
+        comp.layers.extend([matte, fill]);
+        *p.comp_mut(id).unwrap() = comp;
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let rects = DrawnRects::default();
+        let Damage::Rect(c) = r.damage(id, at(0), at(1), &rects) else { panic!("lost the moving edge of {kind:?}") };
+        let mut last = r.comp_frame_cpu(id, at(0));
+        let next = r.comp_frame_cpu(id, at(1));
+        assert_ne!(last, next);
+        assert!(if dx != 0.0 { c.x1 - c.x0 < last.width / 8 } else { c.y1 - c.y0 < last.height / 8 });
+        let strip = r.comp_region(id, at(1), c);
+        for (j, row) in strip.data.chunks_exact(strip.width as usize).enumerate() {
+            let i = (j + c.y0 as usize) * last.width as usize + c.x0 as usize;
+            last.data[i..i + row.len()].copy_from_slice(row);
+        }
+        assert_eq!(last, next, "{kind:?}");
+        assert_ne!(next.get(100, 50), r.comp_frame_cpu(id, at(2)).get(100, 50));
+        assert_eq!(r.damage(id, at(1), at(2), &rects), Damage::Whole);
+    }
+}

@@ -11,6 +11,29 @@ use crate::{EvalCtx, Image, Placement, Renderer};
 
 const EMPTY: PxRect = PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
 
+/// If three visible boundaries coincide, the symmetric difference is
+/// just one strip. Otherwise retain the ordinary union of both landings.
+pub(super) fn moving_edge(a: PxRect, b: PxRect) -> Option<PxRect> {
+    let strip = |lo: u32, hi: u32, other_lo: u32, other_hi: u32| {
+        if lo == other_lo {
+            Some((hi.min(other_hi), hi.max(other_hi)))
+        } else if hi == other_hi {
+            Some((lo.min(other_lo), lo.max(other_lo)))
+        } else {
+            None
+        }
+    };
+    if (a.y0, a.y1) == (b.y0, b.y1) {
+        let (x0, x1) = strip(a.x0, a.x1, b.x0, b.x1)?;
+        Some(PxRect { x0, x1, ..a })
+    } else if (a.x0, a.x1) == (b.x0, b.x1) {
+        let (y0, y1) = strip(a.y0, a.y1, b.y0, b.y1)?;
+        Some(PxRect { y0, y1, ..a })
+    } else {
+        None
+    }
+}
+
 struct Landing {
     rect: PxRect,
     placement: Placement,
