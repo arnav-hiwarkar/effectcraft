@@ -1,6 +1,8 @@
 //! Job-local proofs about opaque CPU canvas pixels, before packing or encoding.
 //! Missing proof means render. Never use the closure hash as evidence of equality.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod exposure;
 pub mod saliency;
 pub(crate) mod still;
 mod visibility;
@@ -344,6 +346,10 @@ fn generated_canvas(job: &Job<'_>, comp: &Comp) -> bool {
 }
 
 fn generated_source(job: &Job<'_>, comp: &Comp) -> bool {
+    job.settings.resolution == 1.0 && job.settings.effective_scale(comp) == 1.0 && generated_settings(job, comp)
+}
+
+fn generated_settings(job: &Job<'_>, comp: &Comp) -> bool {
     let settings = job.settings;
     let color = &job.project.settings;
     let rate = comp.frame_rate;
@@ -355,8 +361,6 @@ fn generated_source(job: &Job<'_>, comp: &Comp) -> bool {
         && settings.quality == RenderQuality::Best
         && settings.field_render == FieldRender::Off
         && settings.effects == EffectsMode::Current
-        && settings.resolution == 1.0
-        && settings.effective_scale(comp) == 1.0
         && color.working_space.is_none()
         && color.output_space.is_none()
         && !color.blend_linear
@@ -523,12 +527,14 @@ enum MovieProof {
     Planes,
     Splice,
     PrivateTrack,
+    // Incomplete until exposure::for_cycle refines every shutter.
+    CycleCenters,
 }
 
 impl ExactBatch {
     pub fn new(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
         let comp = job.project.comp(job.comp)?;
-        Self::classify(job, comp, native_plan(job, comp)?, previous, frames, false)
+        Self::classify(job, comp, native_plan(job, comp)?, previous, frames, MovieProof::Planes)
     }
 
     /// A queue attaches layer caches and an expression host even to generated
@@ -556,13 +562,13 @@ impl ExactBatch {
     pub(crate) fn for_splice(cx: &crate::Cx<'_>, frames: &[u64]) -> Option<Self> {
         use effectcraft_project::render_queue::{OutputFormat, RateControlMode};
 
-        // Only the HEVC mux path can suspend disk capture while emitting
-        // an undrawn group. Other callers must still be detached.
-        let queued_hevc = cx.splice_replay
-            && cx.output.format == OutputFormat::Hevc
+        // The shared MP4 loop seals disk capture before emitting undrawn
+        // groups. It checks stream independence and codec state before planning.
+        let queued_movie = cx.splice_replay
+            && matches!(cx.output.format, OutputFormat::Hevc | OutputFormat::Av1)
             && cx.output.codec.rate_control == RateControlMode::Quality
             && cx.job.sink.is_none();
-        if !queued_hevc && !detached(cx.job) {
+        if !queued_movie && !detached(cx.job) {
             return None;
         }
         Self::for_movie(cx, None, frames, MovieProof::Splice)
@@ -593,23 +599,27 @@ impl ExactBatch {
         } else {
             movie_plan(job, comp)?
         };
-        Self::classify(job, comp, plan, previous, frames, proof != MovieProof::Planes)
+        Self::classify(job, comp, plan, previous, frames, proof)
     }
 
-    fn classify(job: &Job<'_>, comp: &Comp, plan: ExportPlan<'_>, previous: Option<u64>, frames: &[u64], allow_audio: bool) -> Option<Self> {
+    fn classify(job: &Job<'_>, comp: &Comp, plan: ExportPlan<'_>, previous: Option<u64>, frames: &[u64], kind: MovieProof) -> Option<Self> {
         if frames.is_empty() || frames.len() > MAX_FRAMES as usize || !job.output.format.is_movie() {
             return None;
         }
+        // Only whole-group replay can use this proof. No individual layer
+        // is eligible for reuse based on its own position or coverage.
+        let linked = kind == MovieProof::Splice && comp.layers.iter().any(|l| l.track_matte.is_some() || l.preserve_transparency);
         let mut inputs = Vec::new();
         inputs.try_reserve_exact(comp.layers.len()).ok()?;
         for (i, layer) in comp.layers.iter().enumerate() {
             if cancelled(job.options.stop) || comp.layers.iter().take(i).any(|l| l.id == layer.id) {
                 return None;
             }
-            if allow_audio && soundtrack(job, layer) {
+            if matches!(kind, MovieProof::Splice | MovieProof::PrivateTrack) && soundtrack(job, layer) {
                 continue;
             }
-            if !independent(layer) || !plain_properties(layer, true) {
+            let supported = if kind == MovieProof::CycleCenters { cycle_layer(comp, layer) } else if linked { linked_layer(comp, layer) } else { independent(layer) };
+            if !supported || !transform_properties(layer, true, linked) {
                 return None;
             }
             let tint = match layer.source {
@@ -628,7 +638,8 @@ impl ExactBatch {
             let tr = layer.transform()?;
             // Use the original stack index even if splice omitted an audio layer.
             let bit = 1u64 << (comp.layers.len() - 1 - i);
-            inputs.push((bit, layer, tr.get("position")?, tr.get("opacity")?, tint));
+            let rotation = if linked { tr.get("rotation").filter(|p| p.is_animated()) } else { None };
+            inputs.push((bit, layer, tr.get("position")?, tr.get("opacity")?, tint, rotation));
         }
 
         if inputs.is_empty() {
@@ -645,10 +656,12 @@ impl ExactBatch {
             }
             times.push(t);
         }
-        let hidden = visibility::hidden_positions(job, comp, &times)?;
+        // A hidden provider still determines the consumer's mask. Preserve
+        // Transparency and Screen also depend on the accumulated backdrop.
+        let hidden = if linked || kind == MovieProof::CycleCenters { vec![0; times.len()] } else { visibility::hidden_positions(job, comp, &times)? };
         let mut slots = vec![0; times.len()];
         let mut distinct = Vec::with_capacity(times.len());
-        for (bit, layer, position, opacity, tint) in inputs {
+        for (bit, layer, position, opacity, tint, rotation) in inputs {
             distinct.clear();
             for ((&t, slot), &covered) in times.iter().zip(&mut slots).zip(&hidden) {
                 if cancelled(job.options.stop) {
@@ -669,11 +682,16 @@ impl ExactBatch {
                         Some(prop) => percent(prop)?,
                         None => 0,
                     };
-                    // A fully hidden or zero-opacity layer cannot contribute
-                    // its position. Keep activity, opacity and tint distinct.
+                    let angle = match rotation {
+                        Some(prop) => match ctx.value(layer, prop) {
+                            Value::Scalar(v) if v.is_finite() => v.to_bits(),
+                            _ => return None,
+                        },
+                        None => 0,
+                    };
                     let alpha = percent(opacity)?;
-                    let visible = covered & bit == 0 && alpha != 0.0f64.to_bits();
-                    Some((visible.then(|| p.map(f64::to_bits)), alpha, amount))
+                    let keep_position = linked || kind == MovieProof::CycleCenters || (covered & bit == 0 && alpha != 0.0f64.to_bits());
+                    Some((keep_position.then(|| p.map(f64::to_bits)), alpha, amount, angle))
                 } else {
                     None
                 };
@@ -845,21 +863,60 @@ fn independent(layer: &Layer) -> bool {
 }
 
 fn independent_settings(layer: &Layer) -> bool {
+    layer.track_matte.is_none() && !layer.switches.motion_blur && standalone_settings(layer)
+}
+
+// A matte can be sampled with its video switch off. Require its own
+// independently evaluated pose in the same tuple and refuse chains.
+fn cycle_layer(comp: &Comp, layer: &Layer) -> bool {
+    // A blurred layer must have a constant, unfiltered source. A hidden
+    // matte provider still needs a separate proof for its own shutter.
+    let can_sample = || {
+        layer.has_video()
+            && matches!(layer.source, LayerSource::Solid { .. })
+            && layer.effects().is_some_and(|fx| fx.children.is_empty())
+            && layer.transform().and_then(|tr| tr.get("opacity")).is_some_and(fixed)
+    };
+    standalone_settings(layer)
+        && (!layer.switches.motion_blur || can_sample())
+        && (layer.has_video() || comp.layers.iter().any(|l| l.track_matte.is_some_and(|m| m.layer == layer.id)))
+        && layer.track_matte.is_none_or(|m| m.layer != layer.id && comp.layer(m.layer).is_some_and(|source| source.track_matte.is_none()))
+}
+
+fn standalone_settings(layer: &Layer) -> bool {
+    layer.blend_mode == WarpOpts::default().mode && !layer.preserve_transparency && simple_2d(layer)
+}
+
+/// Every provider is classified in the same pass as its consumers, even
+/// when its video switch is off. Refuse chains and audio-only providers
+/// before the soundtrack exception can omit an input from the proof.
+fn linked_layer(comp: &Comp, layer: &Layer) -> bool {
+    use effectcraft_color::BlendMode;
+
+    !layer.switches.motion_blur
+        && simple_2d(layer)
+        && matches!(layer.blend_mode, BlendMode::Normal | BlendMode::Screen)
+        && (layer.has_video() || comp.layers.iter().any(|l| l.track_matte.is_some_and(|m| m.layer == layer.id)))
+        && layer.track_matte.is_none_or(|m| {
+            m.layer != layer.id
+                && comp.layer(m.layer).is_some_and(|source| {
+                    source.track_matte.is_none() && matches!(source.source, LayerSource::Solid { .. } | LayerSource::Shape)
+                })
+        })
+}
+
+fn simple_2d(layer: &Layer) -> bool {
     let sw = &layer.switches;
     !sw.solo
         && !sw.guide
         && !sw.collapse
         && !sw.adjustment
-        && !sw.motion_blur
         && sw.frame_blend == FrameBlend::Off
         && sw.quality == Quality::Best
         && sw.sampling == Sampling::Bilinear
         && !layer.is_3d()
         && layer.parent.is_none()
-        && layer.track_matte.is_none()
         && layer.auto_orient == AutoOrient::Off
-        && layer.blend_mode == WarpOpts::default().mode
-        && !layer.preserve_transparency
         && !layer.environment
         && !layer.environment_background
         && layer.stretch == 100.0
