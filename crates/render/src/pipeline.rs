@@ -1134,9 +1134,11 @@ impl<'a> Renderer<'a> {
         // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first).
         let mut visible = self.visible_layers(ctx);
         let blank_start = blank;
-        let mut skip_adjustments = None;
-        let mut previous_blur = None;
-        let mut i = 0;
+        if blank && let Some((image, end)) = self.planned_backdrop(ctx, &visible) {
+            *canvas = Canvas::of(image);
+            // A spatial adjustment has already consumed and rounded the canvas.
+            return self.draw_visible(ctx, canvas, &visible[end..], false, false);
+        }
         if blank && let Some(mut writers) = self.required_solids(ctx, &visible, canvas) {
             // Only the original bottom layer may skip first-layer rounding.
             blank = writers & 1 != 0;
@@ -1146,8 +1148,15 @@ impl<'a> Renderer<'a> {
                 keep
             });
         }
+        self.draw_visible(ctx, canvas, &visible, blank, blank_start);
+    }
+
+    pub(crate) fn draw_visible(&self, ctx: &EvalCtx<'a>, canvas: &mut Canvas, visible: &[&'a Layer], mut blank: bool, blank_start: bool) {
+        let mut skip_adjustments = None;
+        let mut previous_blur = None;
+        let mut i = 0;
         while i < visible.len() {
-            if visible[i].switches.adjustment && *skip_adjustments.get_or_insert_with(|| blank_start && self.identity_adjustments(ctx, &visible)) {
+            if visible[i].switches.adjustment && *skip_adjustments.get_or_insert_with(|| blank_start && self.identity_adjustments(ctx, visible)) {
                 blank = false;
                 i += 1;
                 continue;
