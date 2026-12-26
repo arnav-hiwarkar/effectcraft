@@ -15,18 +15,19 @@ use crate::kept::{Runs, Stream, StreamPlan};
 use crate::pipeline::{Beside, Stage};
 use crate::webm::cluster::{Packet as WebmPacket, write_cluster};
 use crate::webm::{OpusTrack, finish_segment, frame_ms, video_track, webm_head};
-use crate::{Cx, Report, Result, State, io, wants_audio};
+use crate::{Cx, Report, Result, State, io};
 
 struct Block {
     ms: i64,
     track: u64,
     key: bool,
     data: Vec<u8>,
+    discard_ns: u32,
 }
 
 impl Block {
     fn packet(&self) -> WebmPacket<'_> {
-        WebmPacket { ms: self.ms, track: self.track, key: self.key, prev_ms: None, data: &self.data, alpha: None }
+        WebmPacket { ms: self.ms, track: self.track, key: self.key, prev_ms: None, data: &self.data, alpha: None, discard_ns: self.discard_ns }
     }
 }
 
@@ -43,12 +44,12 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let keyint = job.output.keyint(rate.as_f64());
     let new_gops = |frames| crate::gop::Gops::new(job, keyint, w, h, frames, || crate::hevc_av1::Av1::new(w, h, rate, job.output, codes));
     let mut gops = new_gops(0..st.total)?;
-    let with_audio = wants_audio(job);
     let (span_start, span_end) = job.settings.span(comp);
-    let mut audio = OpusTrack::new(job, with_audio, span_start)?;
+    let mut audio = OpusTrack::new(job, span_start, span_end)?;
+    let with_audio = audio.enabled();
     let total = st.total;
     let frame_ms = |k: u64| frame_ms(rate, k);
-    let duration_ms = frame_ms(total) as f64;
+    let duration_ms = audio.duration_ms(rate, total);
 
     let path = job.place_stream(w, h, total, rate.as_f64(), with_audio);
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
@@ -61,8 +62,9 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     job.timed(Stage::Write, || file.write_all(&head).map_err(io))?;
     let mut seg_len = head.len() as u64 - seg_start;
 
-    let mut audio_until =
-        |until: Tick, blocks: &mut Vec<Block>, finish: bool| audio.until(job, until, finish, |ms, data| blocks.push(Block { ms, track: 2, key: true, data }));
+    let mut audio_until = |until: Tick, blocks: &mut Vec<Block>, finish: bool| {
+        audio.until(job, until, finish, |ms, data, discard_ns| blocks.push(Block { ms, track: 2, key: true, data, discard_ns }))
+    };
 
     let window = crate::admission::admit(job, comp, st.total);
     let flush_blocks = |blocks: &mut Vec<Block>, file: &mut crate::out::Out, seg_len: &mut u64| -> Result<()> {
@@ -97,7 +99,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         let parallel = gops.parallel() || part.unit.is_some();
         if let Some(unit) = part.unit {
             for (k, p) in (i..end).zip(unit.packets.iter_mut().skip((i - part.start) as usize)) {
-                blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: std::mem::take(&mut p.data) });
+                blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, discard_ns: 0, data: std::mem::take(&mut p.data) });
             }
             st.advance(end - i)?;
         } else if parallel {
@@ -105,7 +107,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
             for (k, ps) in (i..end).zip(packets) {
                 for p in ps {
                     keep(&stream, &p);
-                    blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
+                    blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, discard_ns: 0, data: p.data });
                 }
             }
         } else {
@@ -121,7 +123,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
                     let k = i + j as u64;
                     for p in job.timed(Stage::Encode, || priors::submit_av1(producer.as_ref(), venc, &px, k))? {
                         keep(&stream, &p);
-                        blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
+                        blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, discard_ns: 0, data: p.data });
                     }
                 }
                 Ok(())

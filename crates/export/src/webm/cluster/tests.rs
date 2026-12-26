@@ -14,9 +14,14 @@ fn staged(frames: &[Frame]) -> Vec<u8> {
         let rel = (i128::from(f.ms) - i128::from(base)).clamp(-32768, 32767) as i16;
         let mut block = vint(f.track);
         block.extend_from_slice(&rel.to_be_bytes());
-        block.push(if f.alpha.is_none() && f.key { 0x80 } else { 0 });
+        block.push(if f.alpha.is_none() && f.discard_ns == 0 && f.key { 0x80 } else { 0 });
         block.extend_from_slice(&f.data);
-        if let Some(alpha) = &f.alpha {
+        if f.discard_ns != 0 {
+            let mut group = vec![];
+            el(&mut group, 0xA1, &block);
+            el(&mut group, 0x75A2, &f.discard_ns.to_be_bytes());
+            el(&mut body, 0xA0, &group);
+        } else if let Some(alpha) = &f.alpha {
             let mut group = vec![];
             el(&mut group, 0xA1, &block);
             if let (false, Some(prev)) = (f.key, f.prev_ms) {
@@ -40,11 +45,11 @@ fn staged(frames: &[Frame]) -> Vec<u8> {
 }
 
 fn video(ms: i64, data: Vec<u8>, alpha: Option<Vec<u8>>, prev_ms: Option<i64>) -> Frame {
-    Frame { ms, track: 1, key: prev_ms.is_none(), prev_ms, data, alpha }
+    Frame { ms, track: 1, key: prev_ms.is_none(), prev_ms, data, alpha, discard_ns: 0 }
 }
 
 fn audio(ms: i64) -> Frame {
-    Frame { ms, track: 2, key: true, prev_ms: None, data: vec![0xAB], alpha: None }
+    Frame { ms, track: 2, key: true, prev_ms: None, data: vec![0xAB], alpha: None, discard_ns: 0 }
 }
 
 fn compare(mut frames: Vec<Frame>) {
@@ -61,6 +66,7 @@ fn nested_sizes_match_staging_across_vint_boundaries() {
     // Cross the outer Cluster, BlockGroup and each child at different offsets.
     for n in (95..=128).chain(16_345..=16_384) {
         compare(vec![video(0, vec![1; n], None, None)]);
+        compare(vec![Frame { discard_ns: 15_000_000, data: vec![4; n], ..audio(0) }]);
         compare(vec![video(0, vec![1; n], Some(vec![]), None)]);
         compare(vec![video(0, vec![2], Some(vec![3; n]), Some(0))]);
     }
@@ -138,7 +144,7 @@ impl Write for Short {
 
 #[test]
 fn partial_writes_do_not_commit_a_partial_cluster() {
-    let mut frames = [video(30, vec![1; 11], Some(vec![2; 13]), Some(0)), audio(40)];
+    let mut frames = [video(30, vec![1; 11], Some(vec![2; 13]), Some(0)), audio(40), Frame { discard_ns: 19_000_000, ..audio(60) }];
     let expected = staged(&frames);
     for stop in 0..=expected.len() {
         for zero in [true, false] {

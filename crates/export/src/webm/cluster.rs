@@ -14,6 +14,8 @@ pub(crate) struct Packet<'a> {
     pub prev_ms: Option<i64>,
     pub data: &'a [u8],
     pub alpha: Option<&'a [u8]>,
+    /// Positive tail discard on the last Opus packet, in nanoseconds.
+    pub discard_ns: u32,
 }
 
 fn too_large() -> ExportError {
@@ -74,7 +76,7 @@ fn prefix(out: &mut impl Write, fill: impl FnOnce(&mut &mut [u8]) -> io::Result<
     out.write_all(&buf[..buf.len() - remaining]).map_err(crate::io)
 }
 
-struct Group<'a> {
+struct AlphaGroup<'a> {
     outer: Element,
     reference: Option<i16>,
     additions: Element,
@@ -83,7 +85,7 @@ struct Group<'a> {
     alpha: &'a [u8],
 }
 
-impl<'a> Group<'a> {
+impl<'a> AlphaGroup<'a> {
     fn new(block: &Element, reference: Option<i16>, alpha: &'a [u8]) -> Result<Self> {
         let additional = Element::new(0xA5, alpha.len() as u64)?;
         // BlockAddID is always EE 81 01. ReferenceBlock is FB 82 and a signed i16.
@@ -111,6 +113,32 @@ impl<'a> Group<'a> {
     }
 }
 
+enum Group<'a> {
+    Alpha(AlphaGroup<'a>),
+    Tail { outer: Element, discard_ns: i32 },
+}
+
+impl Group<'_> {
+    fn outer(&self) -> &Element {
+        match self {
+            Self::Alpha(group) => &group.outer,
+            Self::Tail { outer, .. } => outer,
+        }
+    }
+
+    fn write_tail(&self, out: &mut impl Write) -> Result<()> {
+        match self {
+            Self::Alpha(group) => group.write_tail(out),
+            Self::Tail { discard_ns, .. } => prefix(out, |dst| {
+                // DiscardPadding is signed. A fixed four-byte positive value
+                // also keeps the size pass independent of the high bit.
+                dst.write_all(&[0x75, 0xA2, 0x84])?;
+                dst.write_all(&discard_ns.to_be_bytes())
+            }),
+        }
+    }
+}
+
 struct Layout<'a> {
     track: u64,
     block: Element,
@@ -122,10 +150,15 @@ impl<'a> Packet<'a> {
         let track = marked(self.track)?;
         let fields = significant(&track.to_be_bytes()).len() as u64 + 3;
         let body = fields.checked_add(self.data.len() as u64).ok_or_else(too_large)?;
-        let block = Element::new(if self.alpha.is_some() { 0xA1 } else { 0xA3 }, body)?;
-        let group = if let Some(alpha) = self.alpha {
+        let block = Element::new(if self.alpha.is_some() || self.discard_ns != 0 { 0xA1 } else { 0xA3 }, body)?;
+        let group = if self.discard_ns != 0 {
+            if self.track != 2 || self.alpha.is_some() || self.discard_ns >= 20_000_000 {
+                return Err(ExportError::Encode("Invalid WebM Opus tail discard".into()));
+            }
+            Some(Group::Tail { outer: Element::new(0xA0, block.total + 7)?, discard_ns: self.discard_ns as i32 })
+        } else if let Some(alpha) = self.alpha {
             let reference = self.prev_ms.filter(|_| !self.key).map(|p| p.saturating_sub(self.ms).clamp(i64::from(i16::MIN), -1) as i16);
-            Some(Group::new(&block, reference, alpha)?)
+            Some(Group::Alpha(AlphaGroup::new(&block, reference, alpha)?))
         } else {
             None
         };
@@ -137,7 +170,7 @@ impl<'a> Packet<'a> {
         let relative = self.ms.saturating_sub(base).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
         prefix(out, |dst| {
             if let Some(group) = &layout.group {
-                group.outer.header(dst)?;
+                group.outer().header(dst)?;
             }
             layout.block.header(dst)?;
             dst.write_all(significant(&layout.track.to_be_bytes()))?;
@@ -167,7 +200,7 @@ pub(crate) fn write_cluster<T>(out: &mut impl Write, seg_len: &mut u64, frames: 
     let mut body = time.total;
     for frame in frames.iter() {
         let layout = packet(frame).layout()?;
-        let len = layout.group.map_or(layout.block.total, |group| group.outer.total);
+        let len = layout.group.map_or(layout.block.total, |group| group.outer().total);
         body = body.checked_add(len).ok_or_else(too_large)?;
     }
     let cluster = Element::new(CLUSTER, body)?;
