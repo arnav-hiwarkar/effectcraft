@@ -1323,6 +1323,22 @@ impl<'a> Renderer<'a> {
             .collect();
         let accel = self.active_accel();
         let mut k = 0;
+        let run_cpu = |target: &mut dyn FxTarget, step: &FxStep, previous_control: bool, timing: Option<&mut Vec<(String, f64)>>| {
+            let t0 = web_time::Instant::now();
+            // Expression controls pass pixels through. Only the first needs to round off-grid inputs.
+            let control = step.spec.id.starts_with("ec.control.");
+            target.cpu(&mut |buf| {
+                let mut buf = effectcraft_effects::apply(step.spec, &step.ctx, buf);
+                if !control || !previous_control {
+                    self.pipe.quantize(&mut buf.img);
+                }
+                buf
+            });
+            if let Some(v) = timing {
+                v.push((step.spec.id.to_string(), t0.elapsed().as_secs_f64() * 1e3));
+            }
+            control
+        };
         let mut previous_control = false;
         let mut pending = None;
         let fuse = accel.is_none() && timing.is_none();
@@ -1353,16 +1369,27 @@ impl<'a> Renderer<'a> {
                         },
                     })
                     .collect();
-                let t0 = web_time::Instant::now();
-                if target.gpu(&steps) {
-                    if let Some(v) = timing.as_deref_mut() {
-                        let ms = t0.elapsed().as_secs_f64() * 1e3 / run.len() as f64;
-                        v.extend(run.iter().map(|(_, _, s)| (format!("{} (gpu)", s.id), ms)));
+                // A late parameter or kernel decline must not replay every shorter suffix.
+                // Keep the quantised prefix, then use the already evaluated parameters for
+                // exactly the declined effect before trying the remainder.
+                let mut rest = steps.as_slice();
+                while !rest.is_empty() {
+                    let t0 = web_time::Instant::now();
+                    let done = target.gpu_prefix(rest).min(rest.len());
+                    if done > 0 {
+                        if let Some(v) = timing.as_deref_mut() {
+                            let ms = t0.elapsed().as_secs_f64() * 1e3 / done as f64;
+                            v.extend(rest[..done].iter().map(|s| (format!("{} (gpu)", s.spec.id), ms)));
+                        }
+                        previous_control = false;
+                        rest = &rest[done..];
                     }
-                    previous_control = false;
-                    k += run.len();
-                    continue;
+                    let Some((step, tail)) = rest.split_first() else { break };
+                    previous_control = run_cpu(target, step, previous_control, timing.as_deref_mut());
+                    rest = tail;
                 }
+                k += run.len();
+                continue;
             }
             // Scan until the first barrier, including runs either side of spatial
             // adjustment effects. Evaluate conditional settings only
@@ -1417,22 +1444,7 @@ impl<'a> Renderer<'a> {
             let host = FxHost { index: i, ..host };
             let env = EffectEnv { host: Some(&host), effect_index: i, ..env };
             let ectx = EffectCtx { params: &params, time: lt.seconds(), layer_size, seed: g.uid as u32, adjustment, env };
-            let t0 = web_time::Instant::now();
-            // Built-in expression controls pass pixels through. Keep the first integer
-            // conversion (the input may be off-grid), then reuse it until the run ends.
-            let control = spec.id.starts_with("ec.control.");
-            let quantize = !(control && previous_control);
-            previous_control = control;
-            target.cpu(&mut |buf| {
-                let mut buf = effectcraft_effects::apply(spec, &ectx, buf);
-                if quantize {
-                    self.pipe.quantize(&mut buf.img);
-                }
-                buf
-            });
-            if let Some(v) = timing.as_deref_mut() {
-                v.push((spec.id.to_string(), t0.elapsed().as_secs_f64() * 1e3));
-            }
+            previous_control = run_cpu(target, &FxStep { spec, ctx: ectx }, previous_control, timing.as_deref_mut());
         }
     }
 
