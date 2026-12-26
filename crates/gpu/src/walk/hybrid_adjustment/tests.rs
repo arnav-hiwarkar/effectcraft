@@ -33,9 +33,7 @@ fn scene(depth: BitDepth, mode: BlendMode, kind: MatteKind) -> Scene {
 }
 
 fn window(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<(Image, PxRect, PxRect)> {
-    let foot = r.adjustment_footprint(ctx, layer)?;
-    let at = r.placement(ctx, layer, &foot);
-    r.adjustment_window(ctx, layer, (ctx.comp.width, ctx.comp.height), &foot, &at).ok()
+    r.adjustment_window(ctx, layer, (ctx.comp.width, ctx.comp.height)).ok()
 }
 
 #[test]
@@ -197,5 +195,48 @@ fn contained_copies_and_padded_crops_overwrite_reused_texture_contents() {
         let image = enc.crop(&up, x, y, 23, 17);
         let actual = enc.download(&image).unwrap();
         assert!(actual.data == src.crop(x, y, 23, 17).data, "crop at {x},{y}");
+    }
+}
+
+#[test]
+fn full_white_adjustment_uses_only_positive_matte_landings() {
+    for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+        let mut scene = Scene::new(BitDepth::Bpc32);
+        let mut m = scene.solid([0.9, 0.35, 0.2], 13, 9);
+        m.switches.video = false;
+        m.in_point = Tick::from_seconds_f64(0.25);
+        set(&mut m, "transform/position", v3(94.25, 40.5));
+        set(&mut m, "transform/rotation", n(17.0));
+        set(&mut m, "transform/opacity", n(62.0));
+        let provider = scene.push(m);
+        let mut layer = scene.solid([0.0; 3], 97, 61);
+        layer.switches.adjustment = true;
+        layer.track_matte = Some(TrackMatte { layer: provider, kind });
+        scene.effect(&mut layer, "ec.channel.invert", &[]);
+        scene.push(layer);
+        let r = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() });
+        for time in [Tick::ZERO, Tick::from_seconds_f64(0.5)] {
+            let ctx = r.eval_ctx(scene.cid, time).unwrap();
+            let layer = &ctx.comp.layers[0];
+            let planned = window(&r, &ctx, layer);
+            if matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted) {
+                assert!(planned.is_none());
+                continue;
+            }
+            let (mask, area, input) = planned.unwrap();
+            assert_eq!(mask.is_empty(), time == Tick::ZERO);
+            assert_eq!(area, input);
+            if !mask.is_empty() {
+                assert!(area.x0 > 0 && area.y0 > 0 && area.x1 == ctx.comp.width);
+            }
+            let mut expected = Image::filled(ctx.comp.width, ctx.comp.height, [0.0, 0.0, 0.0, 1.0]);
+            r.draw_layer_cpu(&ctx, layer, &mut expected);
+            for y in 0..expected.height {
+                for x in 0..expected.width {
+                    let k = mask.get(i64::from(x) - i64::from(area.x0), i64::from(y) - i64::from(area.y0))[3];
+                    assert!((expected.get(x.into(), y.into())[0] - k).abs() < 1e-6, "{kind:?} at {x},{y}");
+                }
+            }
+        }
     }
 }

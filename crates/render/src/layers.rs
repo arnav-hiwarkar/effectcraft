@@ -1203,7 +1203,7 @@ impl<'a> Renderer<'a> {
                 crop
             }
         };
-        Some(Coverage { image, x, y }.trimmed())
+        Some(Coverage::placed(image, x, y).trimmed())
     }
 
     /// Consecutive full-canvas adjustments can share the same colour index.
@@ -1548,6 +1548,10 @@ pub(crate) struct Coverage {
 }
 
 impl Coverage {
+    fn placed(image: Image, x: u32, y: u32) -> Self {
+        Self { image, x, y }
+    }
+
     /// The provider itself can become the coverage buffer. Only inverted
     /// mattes need an extra opaque exterior when the provider is small.
     fn on_white((mut image, x, y): (Image, u32, u32), kind: MatteKind, size: (u32, u32)) -> Self {
