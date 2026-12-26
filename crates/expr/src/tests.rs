@@ -1043,6 +1043,34 @@ fn an_expression_needing_its_own_value_fails_fast() {
 }
 
 #[test]
+fn what_an_expression_read_last_time_is_answered_before_it_runs_again() {
+    use crate::runtime::{RUNS, SCRIPT_RUNS};
+    let mut f = fx();
+    let text = "thisComp.layer('A').effect('Slider Control')('Slider') + thisComp.layer('A').transform.position[0] + time";
+    f.set_expr(f.b, ROT, text);
+    let run = |f: &Fx, t: f64| {
+        let before = SCRIPT_RUNS.with(|n| n.get());
+        let value = eval_property(&f.p, f.cid, f.b, ROT, t).unwrap().as_f64();
+        (value, SCRIPT_RUNS.with(|n| n.get()) - before, RUNS.with(|n| n.get()))
+    };
+    let (first, cold, cold_budget) = run(&f, 0.0);
+    assert_close!(first, 92.0);
+    assert!(cold > 1);
+    let (later, warm, warm_budget) = run(&f, 1.0);
+    assert_close!(later, 93.0);
+    assert_eq!(warm, 1, "every read is known");
+    assert_eq!(warm_budget, cold_budget, "the limits do not depend on what the thread ran before");
+    // Only the requests are kept: an edit shows at once.
+    f.layer_mut(f.a).props.prop_mut(POS).unwrap().value = Value::Vec3([10.0, 40.0, 0.0]);
+    assert_close!(run(&f, 1.0).0, 53.0);
+    // A value that has an expression by now is evaluated when it is asked for.
+    f.set_expr(f.a, POS, "[time, 0]");
+    assert_close!(run(&f, 2.0).0, 46.0);
+    f.layer_mut(f.a).name = "Gone".into();
+    assert!(eval_property(&f.p, f.cid, f.b, ROT, 1.0).unwrap_err().contains("does not exist"));
+}
+
+#[test]
 fn fanning_out_reads_stop_at_a_budget() {
     // Two layers reading each other twice at other times: no cycle (the times differ), but
     // 2^16 evaluations at `MAX_DEPTH`; the evaluation stops after `MAX_RUNS` script runs.
