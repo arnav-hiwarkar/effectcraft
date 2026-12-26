@@ -23,6 +23,7 @@ use crate::{Cx, ExportError, Job, JobOptions, Progress, Report, Result};
 const SPOOL: u64 = 64 << 20;
 const MOVIE: u64 = 16 << 20;
 const MAX_GROUPS: usize = 16;
+const WINDOW_PIXELS: u64 = 8 << 20;
 const MAX_AGE: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
@@ -59,6 +60,40 @@ pub struct Conditions {
 impl Conditions {
     fn permits(self, allow_battery: bool) -> bool {
         self.idle && (self.power == Power::External || (allow_battery && self.power == Power::Battery))
+    }
+}
+
+fn grants(allow_battery: bool, mut sample: impl FnMut() -> Conditions) -> impl FnMut(bool) -> bool {
+    move |admit| {
+        let state = sample();
+        state.permits(allow_battery) && (!admit || (state.spare_memory >= 512 << 20 && state.spare_disk >= SPOOL)) && !crate::qos::foreground_active()
+    }
+}
+
+// A longer group may spend more idle time, but it must not raise the
+// number of pictures in memory between progress checks.
+pub(crate) fn render_window((w, h): (u32, u32), total: u64, requested: u64) -> u64 {
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels.saturating_mul(total) > WINDOW_PIXELS { 1 } else { requested }
+}
+
+struct Plan {
+    groups: usize,
+    pixels: u64,
+}
+
+impl Plan {
+    const ONE: Self = Self { groups: 1, pixels: WINDOW_PIXELS };
+
+    fn ahead(groups: usize) -> Self {
+        Self { groups: groups.min(MAX_GROUPS), pixels: WINDOW_PIXELS * MAX_GROUPS as u64 }
+    }
+
+    // The horizon bounds work across all groups. A partial final group
+    // is eligible only if it is also the movie's real final tail.
+    fn horizon(&self, (w, h): (u32, u32), start: u64, total: u64) -> u64 {
+        let pixels = u64::from(w) * u64::from(h);
+        total.min(start.saturating_add(self.pixels / pixels.max(1)))
     }
 }
 
@@ -239,10 +274,12 @@ impl Speculator {
 
     /// Try one aligned group beginning at output frame `start`.
     pub fn prepare(&mut self, job: &Job<'_>, start: u64, revision: Revision, allow_battery: bool, sample: impl FnMut() -> Conditions) -> Result<bool> {
-        self.prepare_ahead(job, start, 1, revision, allow_battery, sample)
+        self.try_prepare(job, start, Plan::ONE, revision, &credits::SHARED, grants(allow_battery, sample))
     }
 
     /// Visit at most `groups` consecutive aligned groups (capped at 16).
+    /// The total allowance is 128 Mi pixels across all visits. Groups
+    /// larger than the single-call allowance use one-frame render batches.
     /// Returns true if any verified work is ready, even if the next group
     /// was preempted. A revision change, stop or error retires the whole
     /// prediction. Every call replaces the previous prediction.
@@ -253,19 +290,16 @@ impl Speculator {
         groups: usize,
         revision: Revision,
         allow_battery: bool,
-        mut sample: impl FnMut() -> Conditions,
+        sample: impl FnMut() -> Conditions,
     ) -> Result<bool> {
-        self.try_prepare(job, start, groups, revision, &credits::SHARED, |admit| {
-            let state = sample();
-            state.permits(allow_battery) && (!admit || (state.spare_memory >= 512 << 20 && state.spare_disk >= SPOOL)) && !crate::qos::foreground_active()
-        })
+        self.try_prepare(job, start, Plan::ahead(groups), revision, &credits::SHARED, grants(allow_battery, sample))
     }
 
     fn try_prepare(
         &mut self,
         job: &Job<'_>,
         start: u64,
-        groups: usize,
+        plan: Plan,
         revision: Revision,
         pool: &'static Pool,
         mut granted: impl FnMut(bool) -> bool,
@@ -280,7 +314,7 @@ impl Speculator {
             ok
         };
         let mut batch = Batch::default();
-        let result = batch.run(job, start, groups.min(MAX_GROUPS), &revision, pool, &mut permitted);
+        let result = batch.run(job, start, plan, &revision, pool, &mut permitted);
         let cost = started.elapsed();
         self.receipt.idle += cost;
         self.receipt.interrupted += u64::from(interrupted);
@@ -341,19 +375,23 @@ impl Batch {
         &mut self,
         job: &Job<'_>,
         mut start: u64,
-        groups: usize,
+        plan: Plan,
         revision: &Revision,
         pool: &'static Pool,
         permitted: &mut dyn FnMut(bool) -> bool,
     ) -> Result<Option<Spool>> {
         let mut began = Instant::now();
-        if groups == 0 || !permitted(true) {
+        if plan.groups == 0 || !permitted(true) {
             return Ok(None);
         }
         let Some(first) = eligible(job, start) else { return Ok(None) };
-        let Some(spool) = Spool::open(revision)? else { return Ok(None) };
         let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
         let total = job.settings.frame_count(comp);
+        let horizon = plan.horizon(job.settings.output_size(comp), start, total);
+        if first.end > horizon {
+            return Ok(None);
+        }
+        let Some(spool) = Spool::open(revision)? else { return Ok(None) };
         // Later groups have the same geometry and at most the admitted
         // length. A short first group is already the final tail.
         let width = first.end - first.start;
@@ -364,9 +402,9 @@ impl Batch {
             let probe = private(job, &spool.cache, job.settings, job.output);
             let cx = Cx::new(&probe);
             let Some(stream) = descriptor(&cx)? else { return Ok(None) };
-            for i in 0..groups {
+            for i in 0..plan.groups {
                 if i != 0 {
-                    if start == total || !permitted(true) {
+                    if start == total || (start + width).min(total) > horizon || !permitted(true) {
                         break;
                     }
                     began = Instant::now();
@@ -416,7 +454,7 @@ fn eligible(job: &Job<'_>, start: u64) -> Option<Range<u64>> {
     }
     let end = start.saturating_add(interval).min(total);
     let (w, h) = job.settings.output_size(comp);
-    if end - start > 64 || u64::from(w).saturating_mul(h.into()).saturating_mul(end - start) > 8 << 20 {
+    if end - start > 64 || u64::from(w) * u64::from(h) > WINDOW_PIXELS {
         return None;
     }
     // LUT dependencies may appear only in the frame-key walk, including

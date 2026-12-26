@@ -55,7 +55,7 @@ fn only_a_current_matching_group_survives_the_handoff_to_the_movie_writer() {
     let mut worker = Speculator::default();
     // Inject an isolated grant so concurrent foreground tests cannot preempt us.
     static POOL: Pool = Pool::new(usize::MAX);
-    let warm = |worker: &mut Speculator, job: Job<'_>, start| worker.try_prepare(&job, start, 1, revision.clone(), &POOL, |_| true).unwrap();
+    let warm = |worker: &mut Speculator, job: Job<'_>, start| worker.try_prepare(&job, start, Plan::ONE, revision.clone(), &POOL, |_| true).unwrap();
     assert!(!warm(&mut worker, job(&rated), 0));
     assert!(!warm(&mut worker, job(&output), 1));
     assert!(warm(&mut worker, job(&output), 3));
@@ -82,7 +82,7 @@ fn only_a_current_matching_group_survives_the_handoff_to_the_movie_writer() {
     assert!(worker.receipt().misses > worker.receipt().hits);
 
     let next = Revision { clock: revision.clock.clone(), expected: revision.clock.load(Ordering::Acquire) };
-    assert!(worker.try_prepare(&job(&output), 3, 1, next, &POOL, |_| true).unwrap());
+    assert!(worker.try_prepare(&job(&output), 3, Plan::ONE, next, &POOL, |_| true).unwrap());
     let before = std::fs::read(&path).unwrap();
     let late = worker.export(job(&output), &mut |p| {
         if p.done == p.total {
@@ -96,14 +96,14 @@ fn only_a_current_matching_group_survives_the_handoff_to_the_movie_writer() {
 
 #[test]
 fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_handoff() {
+    use effectcraft_project::{Keyframe, LayerSource, Solid, Value, build};
+
     let _idle = IDLE.lock().unwrap();
     static POOL: Pool = Pool::new(MOVIE as usize);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("groups.mp4");
     let rate = FrameRate::FPS_25;
     let mut project = Project::default();
-    use effectcraft_project::{Keyframe, LayerSource, Solid, Value, build};
-
     let mut comp = Comp::new(64, 48, rate, rate.tick_of(5));
     let solid = Solid { width: 8, height: 8, color: [0.0, 1.0, 0.0], pixel_aspect: 1.0 };
     let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
@@ -133,7 +133,7 @@ fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_hando
     let revision = Revision { clock: Arc::new(AtomicU64::new(1)), expected: 1 };
     let mut worker = Speculator::default();
     let held = POOL.acquire(&[(Stage::Write, 1)], usize::MAX).unwrap();
-    assert!(!worker.try_prepare(&job(), 0, 2, revision.clone(), &POOL, |_| true).unwrap());
+    assert!(!worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, |_| true).unwrap());
     assert_eq!(POOL.receipt().live, held.bytes(Stage::Write));
     drop(held);
 
@@ -144,7 +144,7 @@ fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_hando
         interrupted |= cache.is_some_and(|c| c.keys(effectcraft_render::disk_cache::Kind::Encoded).len() > 1);
         !interrupted
     };
-    assert!(worker.try_prepare(&job(), 0, 2, revision.clone(), &POOL, grant).unwrap());
+    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, grant).unwrap());
     assert!(interrupted && !path.exists());
     assert_eq!(POOL.receipt().live, 0);
     let partial = worker.export(job(), &mut |_| true).unwrap();
@@ -154,17 +154,34 @@ fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_hando
     // A shorter export consumes just the first group. Only the unused
     // tail should count as waste, even though publication succeeds.
     let waste = worker.receipt().wasted_frames;
-    assert!(worker.try_prepare(&job(), 0, 2, revision.clone(), &POOL, |_| true).unwrap());
+    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, |_| true).unwrap());
     let short = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(0), end: rate.tick_of(3) }, ..settings.clone() };
     let clipped = worker.export(Job { settings: &short, ..job() }, &mut |_| true).unwrap();
     assert_eq!(clipped.timing.reused_frames, clipped.frames);
     assert_eq!(worker.receipt().wasted_frames - waste, partial.frames - clipped.frames);
 
     let prior = worker.receipt();
-    assert!(worker.try_prepare(&job(), 0, 2, revision, &POOL, |_| true).unwrap());
+    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision, &POOL, |_| true).unwrap());
     let full = worker.export(job(), &mut |_| true).unwrap();
     assert_eq!(full.timing.reused_frames, full.frames);
     assert!(full.timing.reused_frames > partial.timing.reused_frames);
     assert_eq!(worker.receipt().wasted_frames, prior.wasted_frames);
     assert_eq!(POOL.receipt().live, 0);
+}
+
+#[test]
+fn a_long_hd_group_fits_idle_work_without_expanding_the_render_window() {
+    let rate = FrameRate::FPS_25;
+    let output = OutputModule::for_format(OutputFormat::Hevc);
+    let interval = u64::from(output.keyint(rate.as_f64()));
+    let size = (1920, 1080);
+    let start = interval;
+    let total = start + 2 * interval;
+    let end = start + interval;
+    assert!(Plan::ONE.horizon(size, start, total) < end);
+    let ahead = Plan::ahead(2);
+    let horizon = ahead.horizon(size, start, total);
+    assert!(end <= horizon && horizon < total);
+    assert!(ahead.horizon((3840, 2160), start, total) < end);
+    assert!(render_window(size, interval, 4) < render_window((320, 180), interval, 4));
 }
