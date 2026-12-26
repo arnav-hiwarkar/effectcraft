@@ -2,7 +2,7 @@
 # One part of the measurements: exports with each build or allocator interleaved, or profiles.
 D=$(dirname "$0"); mkdir -p $BENCH/proj $BENCH/out; L=/usr/lib/x86_64-linux-gnu
 R="timeout 900 python3 $D/run.py"
-[ -e $BENCH/cli-base ] || cp $BENCH/cli-skip $BENCH/cli-base
+[ -e $BENCH/cli-base ] || cp $BENCH/cli-all $BENCH/cli-base
 python3 $D/gen.py $BENCH/cli-base
 case $1 in
 profile)
@@ -20,6 +20,9 @@ held|backdrop)
 damage-*)
   ps='title titlemb title4k moving'; [ $1 = damage-b ] && ps='cards cards4k demo'
   for rep in 1 2 3; do for p in $ps; do for f in h264 prores png webm; do for b in base damage; do $R $b cli-$b $p $f; done; done; done; done;;
+main-*)
+  IFS=- read -r _ p g <<<$1; fs='h264 png prores'; [ $g = b ] && fs='webm hevc'
+  for rep in 1 2 3; do for f in $fs; do for b in up all main serial; do [ $b = serial ] && [ $f != webm ] && continue; $R $b cli-$b $p $f; done; done; done;;
 alloc)
   for rep in 1 2 3; do for p in moving moving4k demo; do for f in h264 prores; do
     $R glibc cli-base $p $f
