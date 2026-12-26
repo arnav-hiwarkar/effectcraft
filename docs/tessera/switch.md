@@ -56,8 +56,16 @@ that line up with the keyframe interval, for any layer type the disk cache can n
 
 The timing label separates frames planned for repeated groups from frames loaded after
 packet and source validation. Another writer may have published the same key. Loaded frames
-can still be cancelled before delivery. Only the separate HEVC and AV1 packet replay path counts
+can still be cancelled before delivery. The separate in-memory packet replay count covers
 samples handed to the muxer.
+
+## Repeating matte animation in MP4
+
+Use `EFFECTCRAFT_SPLICE_REPLAY=1` and `EFFECTCRAFT_TESSERA_HOLDS=1` with strict CPU rendering and native-size RGB output. Choose software AV1 Main 8-bit or HEVC in quality mode. The repeating animation must line up with complete keyframe groups. An independent soundtrack keeps advancing during replay.
+
+For generated artwork with a track matte or Preserve Transparency, the planner can compare the complete stack, including hidden solid or fixed-shape matte providers. Every active layer contributes position, opacity, keyed 2D rotation and any supported tint control. The comparison keeps the backdrop for Screen and Preserve Transparency. It ignores no position on the basis of coverage. This proof declines nested mattes, adjustment layers, expressions, motion blur, external pictures and unsupported effects. A separate solid-only planner can handle some shutter samples.
+
+To isolate this path, set `EFFECTCRAFT_TESSERA_REPEATS=0` and `EFFECTCRAFT_AV1_HOLDS=0`. Start each trial with an empty cache. Repeat a 30-frame animated matte twenty times at a 30-frame key interval. Compare the file against an export with splice replay off. With full admission, 570 of 600 pictures can come from the first group. Change only the matte opacity halfway through one later group. That group must encode fresh, leaving at most 540 replayed pictures. Seek across the changed exposure and compare the decoded frames in both directions. Record wall time through publication, peak memory and actual mux counts. The pose planner can stop early under its time budget, and the packet budget can refuse a source. These counts are predictions, not measurements.
 
 ## Sequence repeats
 
@@ -117,7 +125,7 @@ separately.
   `first_miss` gives the zero-based destination `frame` within this segment and
   the `stage` that declined reuse. One miss can send several groups back to the encoder.
 * `packet_replay` compares `planned_frames` with `muxed_frames`. Its optional
-  `first_miss` names the first HEVC or AV1 replay refusal. A short count alone cannot identify a cause.
+  `first_miss` names the first observed packet replay refusal. A short count alone cannot identify a cause.
 * For multiple outputs or segments, the CLI adds `rendered[].repeatSummary` if
   either route was planned. It totals the two routes separately and locates
   each first miss by one-based module and segment. A null miss means none
@@ -129,7 +137,7 @@ separately.
 |`Admission`, `BufferLimit`|Check the group boundary, cache revision and entry metadata, or the buffered group size limit.|
 |`CacheChanged`, `Read`, `PacketTiming`|Check invalidation during the read, entry and dependency validation, or sample order and timing.|
 |`OriginalMissing`, `SourcesDiffer`, `ProofBudget`|Check original stamp availability, changed dependencies, or the snapshot retention budget.|
-|`Storage`, `Capture`, `RenderState`, `GroupUnavailable`|Check HEVC or AV1 packet storage, captured packet layout, continued CPU render eligibility, or completeness of the selected group.|
+|`Storage`, `Capture`, `RenderState`, `GroupUnavailable`|Check movie packet storage, captured packet layout, continued CPU render eligibility, or completeness of the selected group.|
 
 ## To compare
 
