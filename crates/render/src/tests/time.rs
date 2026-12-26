@@ -300,3 +300,62 @@ fn timed_reads_of_a_model_layer_give_its_solo_render() {
         assert_eq!(centre(read), solo);
     }
 }
+
+/// Identical fractional source times do not imply identical Echo inputs. The
+/// blur runs on the outer clock and must remain distinct across reverse seeks.
+#[test]
+fn echo_reuses_the_processed_picture_only_at_the_requested_job_tick() {
+    use crate::pipeline::MASKED_SOURCE_BUILDS;
+    use effectcraft_effects::EffectHost;
+    use effectcraft_project::FrameBlend;
+
+    let (mut p, cid, comp) = super::setup();
+    let rate = FrameRate::FPS_30;
+    let at = |n| rate.tick_of(n);
+    let mut inner = Comp::new(513, 257, rate, comp.duration);
+    let mut dot = super::solid(&mut p, &inner, [0.9, 0.4, 0.2], 10, 8);
+    dot.props.prop_mut("transform/position").unwrap().keys = vec![
+        Keyframe::new(at(0), Value::Vec3([220.0, 96.0, 0.0])),
+        Keyframe::new(at(1), Value::Vec3([238.0, 96.0, 0.0])),
+    ];
+    inner.layers.push(dot);
+    let item = p.add_item("Inner", Label::Red, None, ItemKind::Comp(inner.into()));
+    let mut pre = build::layer(&mut p, &comp, "Held", LayerSource::Comp { item }, (513, 257), None);
+    pre.switches.frame_blend = FrameBlend::FrameMix;
+    let remap = Ids(&mut p.next_id).prop("timeRemap", "Time Remap", Value::Scalar(0.5 / 30.0));
+    pre.props.children.push(remap.into());
+    super::add_effect_200(&mut p, &mut pre, "ec.blur.gaussian", &[]);
+    pre.props.prop_mut("effects/#1/blurriness").unwrap().keys =
+        vec![Keyframe::new(at(3), Value::Scalar(1.0)), Keyframe::new(at(4), Value::Scalar(6.0))];
+    super::add_effect_200(&mut p, &mut pre, "ec.time.echo", &[("echoTime", Value::Scalar(-1.0 / 30.0))]);
+    p.comp_mut(cid).unwrap().layers.push(pre);
+
+    let cache = crate::LayerCache::default();
+    let reference = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
+    let mut r = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
+    r.job = Some(5);
+    r.cache = Some(&cache);
+    let read = |renderer: &crate::Renderer<'_>, n| {
+        let ctx = renderer.ctx(cid, renderer.project.comp(cid).unwrap(), at(4));
+        let layer = &ctx.comp.layers[0];
+        let host = crate::FxHost { r: renderer, ctx: &ctx, layer, origin: [0.0; 2], index: 1, original: None, aux: &Default::default() };
+        MASKED_SOURCE_BUILDS.set(0);
+        let picture = host.self_at(at(n).seconds(), usize::MAX).unwrap();
+        (picture, MASKED_SOURCE_BUILDS.get())
+    };
+    let (first, cold) = read(&r, 3);
+    let (second, changed) = read(&r, 4);
+    assert!(cold > 0 && changed > 0);
+    assert_ne!(first.img, second.img);
+    let (again, warm) = read(&r, 3);
+    assert!(warm < cold);
+    assert_eq!(again.offset, first.offset);
+    assert_eq!(again.img, first.img);
+    for n in [4, 3, 5, 4] {
+        assert_eq!(r.comp_frame(cid, at(n)), reference.comp_frame(cid, at(n)));
+    }
+    cache.forget_job();
+    assert!(read(&r, 3).1 > warm);
+    r.job = Some(6);
+    assert!(read(&r, 3).1 > warm);
+}
