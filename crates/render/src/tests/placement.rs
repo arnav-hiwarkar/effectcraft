@@ -1629,6 +1629,40 @@ fn a_layer_out_of_sight_is_left_out_unless_its_effects_or_motion_reach_the_frame
 }
 
 #[test]
+fn a_still_grade_joins_the_run_but_a_shutter_crossing_the_same_pose_needs_coverage() {
+    use crate::canvas::Canvas;
+
+    let (mut p, cid, mut comp) = setup();
+    comp.enable_motion_blur = true;
+    comp.shutter_angle = 360.0;
+    comp.shutter_phase = 0.0;
+    let mut grade = solid(&mut p, &comp, [1.0; 3], 200, 100);
+    grade.switches.adjustment = true;
+    grade.switches.motion_blur = true;
+    add_effect_200(&mut p, &mut grade, "ec.channel.invert", &[]);
+    let mut moving = grade.clone();
+    moving.props.prop_mut("transform/position").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Vec3([100.0, 50.0, 0.0])),
+        Keyframe::new(comp.frame_duration(), Value::Vec3([124.0, 50.0, 0.0])),
+    ];
+    comp.layers.push(grade.clone());
+    *p.comp_mut(cid).unwrap() = comp;
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let below = crate::Image::filled(200, 100, [0.2, 0.3, 0.4, 1.0]);
+    let mut canvas = Canvas::of(below.clone());
+    assert_eq!(r.draw_adjustment_run(&ctx, &[&grade, &moving], &mut canvas), 1);
+    let mut expected = below.clone();
+    grade.switches.motion_blur = false;
+    r.draw_layer(&ctx, &grade, &mut expected, false);
+    assert_ne!(expected, below);
+    assert_eq!(canvas.finish(), expected);
+    let mut crossed = below;
+    r.draw_layer(&ctx, &moving, &mut crossed, false);
+    assert_ne!(crossed.get(0, 50), expected.get(0, 50));
+}
+
+#[test]
 fn pointwise_adjustment_keeps_a_tile_and_samples_coverage_in_canvas_coordinates() {
     use crate::canvas::{Canvas, PointPixels};
 

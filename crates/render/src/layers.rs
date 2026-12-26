@@ -331,7 +331,7 @@ impl<'a> Renderer<'a> {
             return content;
         }
         // Content can still animate independently of the baked transform.
-        if self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated()) {
+        if self.stationary_transform(ctx, layer) {
             return content;
         }
         let sh = self.shutter(ctx);
@@ -502,6 +502,11 @@ impl<'a> Renderer<'a> {
             && ctx.media_overrides.is_empty()
     }
 
+    /// Only placement is constant. Source animation and mask blur sample independently.
+    fn stationary_transform(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated())
+    }
+
     /// Motion-blur sub-samples for a layer buffer (1 = no motion blur). As in After Effects, a 2D
     /// layer gets about one sample per output pixel its corners travel during the shutter,
     /// at least Samples Per Frame and at most the comp's Adaptive Sample Limit; a layer that
@@ -510,8 +515,7 @@ impl<'a> Renderer<'a> {
         if self.paired_effect_source_for(ctx, layer).is_some() || !self.blurred(ctx, layer) {
             return 1;
         }
-        // Only placement is constant. Source animation and mask blur sample independently.
-        if self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated()) {
+        if self.stationary_transform(ctx, layer) {
             return 1;
         }
         // The temporal grid belongs to the original layer. A transparent
@@ -1731,7 +1735,9 @@ impl<'a> Renderer<'a> {
         let masked = layer.masks().is_some_and(|m| {
             m.groups().any(|g| g.enabled && !matches!(g.kind, effectcraft_project::GroupKind::Mask { mode: effectcraft_project::MaskMode::None, .. }))
         });
-        if masked || layer.track_matte.is_some() || self.blurred(ctx, layer) {
+        // Match mb_samples without probing any animated transform ahead
+        // of the layer's draw. A moving shutter still needs its footprint.
+        if masked || layer.track_matte.is_some() || (self.blurred(ctx, layer) && !self.stationary_transform(ctx, layer)) {
             return false;
         }
         let (scale, w, h) = super::pipeline::solid_size(solid.width, solid.height, self.opts.scale);
