@@ -519,6 +519,48 @@ fn a_mostly_empty_precomp_draws_the_same_without_its_margins() {
     }
 }
 
+#[test]
+fn a_trimmed_rotating_precomp_keeps_the_untrimmed_shutter_grid_and_blur_reach() {
+    let (mut p, cid, comp) = setup();
+    let end = Tick::from_seconds_f64(1.0);
+    let mut inner = Comp::new(513, 257, FrameRate::FPS_30, end);
+    let mut dot = solid(&mut p, &inner, [0.3, 0.6, 0.9], 17, 13);
+    dot.props.prop_mut("transform/position").unwrap().value = Value::Vec3([279.0, 146.0, 0.0]);
+    inner.layers.push(dot);
+    let item = p.add_item("Spinning", Label::Red, None, ItemKind::Comp(inner.into()));
+    let mut layer = build::layer(&mut p, &comp, "Pre", LayerSource::Comp { item }, (513, 257), None);
+    layer.switches.motion_blur = true;
+    layer.props.prop_mut("transform/rotation").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(end, Value::Scalar(360.0))];
+    layer.props.prop_mut("transform/scale").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([68.0, 90.0, 100.0])), Keyframe::new(end, Value::Vec3([153.0, 115.0, 100.0]))];
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.motion_blur_samples = 2;
+    for pass in 0..3 {
+        if pass == 1 {
+            add_effect_200(&mut p, &mut layer, "ec.blur.gaussian", &[("blurriness", Value::Scalar(4.0)), ("repeatEdge", Value::Bool(false))]);
+        } else if pass == 2 {
+            let params = [("radius", Value::Scalar(3.5)), ("iterations", Value::Scalar(3.0)), ("repeatEdge", Value::Bool(false))];
+            add_effect_200(&mut p, &mut layer, "ec.blur.fastbox", &params);
+        }
+        let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+        let full = r.apply_effects(&ctx, &layer, r.masked_source(&ctx, &layer).unwrap(), false);
+        let trimmed = r.content_buf(&ctx, &layer).unwrap();
+        assert!(trimmed.img.data.len() < full.img.data.len());
+        let expected = r.placement(&ctx, &layer, &full);
+        assert!(expected.matrices.len() > ctx.comp.motion_blur_samples as usize);
+        assert_eq!(r.placement(&ctx, &layer, &trimmed).matrices.len(), expected.matrices.len());
+        let mut reference = crate::Image::new(200, 100);
+        r.place(&ctx, &layer, &full, &mut reference, BlendMode::Normal, 1.0);
+        assert!(reference.alpha_bounds().is_some());
+        let mut actual = crate::Image::new(200, 100);
+        r.draw_layer(&ctx, &layer, &mut actual, true);
+        let worst = actual.data.iter().flatten().zip(reference.data.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(worst <= 1e-4, "pass {pass}: {worst}");
+    }
+}
+
 /// Echo keeps a precomp's picture for each time it reads, without the margins too.
 #[test]
 fn echoes_of_a_mostly_empty_precomp_match_and_take_less_memory() {

@@ -38,21 +38,52 @@ fn gaussian(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-fn box_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let radius = (ctx.params.f("radius") * b.scale).max(0.0);
+fn box_kernel(params: &crate::Params, scale: f64) -> (usize, f32, usize) {
+    let radius = (params.f("radius") * scale).max(0.0);
     let r = radius.floor() as usize;
     let frac = (radius - r as f64) as f32;
-    // Fractional radius: blend the two neighbouring integer radii so the result changes continuously (#1939).
-    let frac = if frac < 1e-4 { 0.0 } else { frac };
+    let it = params.f("iterations").round().clamp(1.0, 50.0) as usize;
+    (r, if frac < 1e-4 { 0.0 } else { frac }, it)
+}
+
+fn box_pad(r: usize, frac: f32, it: usize) -> u32 {
+    if r == 0 && frac == 0.0 {
+        return 0;
+    }
+    let reach = r.saturating_add(usize::from(frac > 0.0));
+    reach.saturating_mul(it).saturating_add(1).min(u32::MAX as usize) as u32
+}
+
+/// Growth on each side of a full, untrimmed source. Placement samples use
+/// this extent even when the CPU filters only the nonempty part of the source.
+/// Unlike the adjustment read halo, this includes the box filter's extra pixel.
+pub fn blur_padding(id: &str, params: &crate::Params, scale: f64, size: [u32; 2]) -> Option<u32> {
+    let requested = match id {
+        "ec.blur.gaussian" => (blur_sigma(params.f("blurriness")) * scale * 3.0).ceil() as u32,
+        "ec.blur.fastbox" => {
+            let (r, frac, it) = box_kernel(params, scale);
+            box_pad(r, frac, it)
+        }
+        _ => return None,
+    };
+    if params.b("repeatEdge") {
+        return Some(0);
+    }
+    let [width, height] = size;
+    let extent = Image { width, height, data: Vec::new() };
+    Some(extent.effective_pad(crate::pad_within_budget(width, height, requested)))
+}
+
+fn box_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
+    // Fractional radius blends the two neighbouring integer radii (#1939).
+    let (r, frac, it) = box_kernel(ctx.params, b.scale);
     if r == 0 && frac == 0.0 {
         return b;
     }
-    let it = ctx.params.f("iterations").round().clamp(1.0, 50.0) as usize;
     let (kx, ky) = dims_xy(ctx.params.e("dimensions"));
     let repeat = ctx.params.b("repeatEdge");
     if !repeat && !ctx.adjustment {
-        let reach = if frac > 0.0 { r + 1 } else { r };
-        b.pad((reach * it) as u32 + 1);
+        b.pad(box_pad(r, frac, it));
     } else if repeat && !ctx.adjustment {
         // The edge it repeats is the layer's, not the painted content's (#1205).
         b.cover(ctx.layer_size);
