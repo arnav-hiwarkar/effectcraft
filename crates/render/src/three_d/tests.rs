@@ -17,7 +17,7 @@ fn setup() -> (Project, ItemId, Comp) {
 }
 
 /// [`setup`] with a `w`×`h` comp.
-fn setup_sized(w: u32, h: u32) -> (Project, ItemId, Comp) {
+pub(super) fn setup_sized(w: u32, h: u32) -> (Project, ItemId, Comp) {
     let mut p = Project::default();
     // Exact float maths; 8/16 bpc quantisation has its own tests (tests_color).
     p.settings.bit_depth = effectcraft_project::BitDepth::Bpc32;
@@ -27,7 +27,7 @@ fn setup_sized(w: u32, h: u32) -> (Project, ItemId, Comp) {
 }
 
 /// A 3D solid of `w`×`h` centred at `pos`.
-fn solid3(p: &mut Project, comp: &Comp, color: [f32; 3], w: u32, h: u32, pos: [f64; 3]) -> Layer {
+pub(super) fn solid3(p: &mut Project, comp: &Comp, color: [f32; 3], w: u32, h: u32, pos: [f64; 3]) -> Layer {
     let sid = p.add_item("Solid", Label::Red, None, ItemKind::Solid(Solid { color, width: w, height: h, pixel_aspect: 1.0 }));
     let mut l = build::layer(p, comp, "Solid", LayerSource::Solid { item: sid }, (w, h), None);
     l.switches.three_d = true;
@@ -558,6 +558,30 @@ fn depth_of_field_blurs_out_of_focus_layers() {
     let e = b.get(70, 50)[3];
     assert!(e > 0.1 && e < 0.9, "soft edge {e}");
     assert!(b.get(66, 50)[3] > 0.01);
+}
+
+#[test]
+fn accelerator_matte_includes_the_projected_providers_soft_edge() {
+    use effectcraft_project::{MatteKind, TrackMatte};
+
+    let (mut p, cid) = dof_scene(zoom() * 0.5, (60, 60), 100.0);
+    let comp = p.comp(cid).unwrap().clone();
+    let mut fill = solid3(&mut p, &comp, [1.0; 3], W, H, [100.0, 50.0, 0.0]);
+    fill.track_matte = Some(TrackMatte { layer: comp.layers[1].id, kind: MatteKind::Alpha });
+    push(&mut p, cid, fill);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let mut expected = effectcraft_raster::Image::new(W, H);
+    super::compose::draw_run(&r, &ctx, &[&ctx.comp.layers[1]], &mut expected);
+    assert!(expected.get(66, 50)[3] > 0.01);
+    let prepared = super::compose::gpu_run(&r, &ctx, &[&ctx.comp.layers[2]], (W, H)).unwrap();
+    let plane = &prepared.planes[0];
+    assert!(plane.dof.is_some(), "the consumer still defers its own blur");
+    let factors = plane.matte.as_ref().unwrap();
+    assert_eq!(factors.len(), expected.data.len());
+    for (k, pixel) in factors.iter().zip(expected.data) {
+        assert_eq!(k.to_bits(), pixel[3].clamp(0.0, 1.0).to_bits());
+    }
 }
 
 /// A non-finite Focus Distance doesn't reach the blur: the camera focuses on the property's
