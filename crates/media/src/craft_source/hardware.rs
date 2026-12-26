@@ -302,6 +302,7 @@ pub(super) struct Route {
     ready: Option<(Format, Arc<process::Install>)>,
     pending: Option<prefetch::Pending>,
     parked: Vec<seek::Window>,
+    sync_scan: Option<seek::Scan>,
     forward: bool,
     descending: bool,
     first: usize,
@@ -311,6 +312,7 @@ pub(super) struct Route {
 
 impl Route {
     pub(super) fn clear(&mut self) {
+        self.sync_scan = None;
         self.parked.clear();
         self.clear_active();
     }

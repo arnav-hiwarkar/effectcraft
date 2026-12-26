@@ -58,6 +58,14 @@ The original fragment ordinals must survive trimming and every downloaded pictur
 must match its receipt. If the driver or helper rejects the graph, the reader
 uses its independent software cursor.
 
+A single step backward keeps the usual forward suffix for a quick return.
+After two successive steps backward, the next miss on that scan retains the
+requested picture and as many earlier pictures as fit back to its IDR. The
+decoder still works forward. Each verified picture gets its original timestamp
+before the request selects the last one. The limit remains 16 pictures, 64 MiB
+and the available source slots and bytes. Holds keep the direction unchanged.
+A jump, forward step or cache clear resets the reverse sequence.
+
 For a scan of consecutive IDRs, the reader can group independent pictures after
 the previous window was fully used and the next request is adjacent. A group
 stops at the first non-sync sample, 16 pictures, 16 MiB of compressed input,
