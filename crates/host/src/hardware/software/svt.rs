@@ -271,3 +271,42 @@ impl HardwareJob for Job<'_> {
         let _ = self.peer.child.kill();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Simulate replies left in the socket by a helper that exited cleanly.
+    // A successful process exit by itself must never publish a partial movie.
+    fn session() -> io::Result<(Job<'static>, UnixStream)> {
+        let (wire, other) = UnixStream::pair()?;
+        wire.set_read_timeout(Some(POLL))?;
+        let child = Command::new("/bin/true").spawn()?;
+        let peer = Peer { child, wire, stop: None };
+        let ring = Ring::new(64, 64, 1)?;
+        Ok((Job { peer, ring, config: Vec::new(), description: String::new(), den: 1001, ready: Vec::new(), ended: false }, other))
+    }
+
+    #[test]
+    fn clean_exit_with_bad_or_incomplete_replies_is_terminal() -> io::Result<()> {
+        for words in [
+            &[0, 0, 2, 1][..], // release then EOS without a packet
+            &[1, 0, 1],        // packet before consumption
+            &[0, 0, 1, 0, 0], // empty packet
+            &[0, 0, 1, 0, 8], // truncated packet
+            &[0, 0, 1, 0, u32::MAX],
+        ] {
+            let (mut job, mut wire) = session()?;
+            job.submit(&[16; 4096], &[128; 1024], &[128; 1024]).unwrap();
+            let mut command = [0; 4];
+            wire.read_exact(&mut command)?;
+            for word in words {
+                wire.write_all(&word.to_le_bytes())?;
+            }
+            drop(wire);
+            assert!(job.finish().is_err());
+            assert!(job.take_packets().is_err());
+        }
+        Ok(())
+    }
+}

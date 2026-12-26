@@ -223,6 +223,19 @@ mod tests {
     }
 
     #[test]
+    fn small_losses_across_all_scenes_can_fail_the_corpus_budget() {
+        for (field, value) in [("video_bytes", 1030), ("wall_ns", 101)] {
+            let mut input = evidence();
+            for (name, _) in SCENES {
+                for (i, point) in input["scenes"][name]["svt"].as_array_mut().unwrap().iter_mut().enumerate() {
+                    point[field] = if field == "video_bytes" { json!(value * (i + 1)) } else { json!(vec![value; 5]) };
+                }
+            }
+            assert_eq!(gate(&input), Ok(false));
+        }
+    }
+
+    #[test]
     fn rejects_fallback_mixed_pins_and_extrapolation() {
         let mut input = evidence();
         input["controls"]["odd"] = json!("accelerated");
