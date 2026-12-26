@@ -6,6 +6,43 @@ use std::sync::PoisonError;
 
 use super::YuvPipe;
 
+/// A producer path on one GPU context. A map is an address span. Staging
+/// and host copy payloads count one side each, even for partial updates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PackedPathTraffic {
+    pub frames: u64,
+    pub pixels: u64,
+    pub texture_reads: u64,
+    pub storage_writes: u64,
+    pub staging_payload: u64,
+    pub map_bytes: u64,
+    pub host_payload: u64,
+}
+
+impl PackedPathTraffic {
+    /// Logical bytes read and written by explicit copies. Never add map spans.
+    pub fn copy_bytes(&self) -> u128 {
+        2 * (u128::from(self.staging_payload) + u128::from(self.host_payload))
+    }
+
+    pub fn bytes_per_pixel(&self) -> Option<f64> {
+        let bytes = u128::from(self.texture_reads) + u128::from(self.storage_writes) + self.copy_bytes();
+        (self.pixels != 0).then(|| bytes as f64 / self.pixels as f64)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Path {
+    Planar,
+    ResizedPlanar,
+    #[cfg(not(target_arch = "wasm32"))]
+    Surface,
+    #[cfg(not(target_arch = "wasm32"))]
+    TemporarySurface,
+    Rgba,
+    Vp9Alpha,
+}
+
 /// Cumulative byte counts for packed movie conversions on one context.
 /// Command bytes reflect submitted work, not measured memory bus traffic.
 /// Excludes local compute consumers, driver internals and downstream encoders.
@@ -41,9 +78,30 @@ pub struct PackedTraffic {
     /// are already included in both host_reads and host_writes.
     pub copied_surface_bytes: u64,
     pub copied_surface_frames: u64,
+    /// Disjoint subsets of the totals. The requested route includes
+    /// abandoned maps, even when no picture reaches the encoder.
+    pub planar: PackedPathTraffic,
+    pub resized_planar: PackedPathTraffic,
+    pub surface: PackedPathTraffic,
+    pub temporary_surface: PackedPathTraffic,
+    pub rgba: PackedPathTraffic,
+    pub vp9_alpha: PackedPathTraffic,
 }
 
 impl PackedTraffic {
+    fn path(&mut self, path: Path) -> &mut PackedPathTraffic {
+        match path {
+            Path::Planar => &mut self.planar,
+            Path::ResizedPlanar => &mut self.resized_planar,
+            #[cfg(not(target_arch = "wasm32"))]
+            Path::Surface => &mut self.surface,
+            #[cfg(not(target_arch = "wasm32"))]
+            Path::TemporarySurface => &mut self.temporary_surface,
+            Path::Rgba => &mut self.rgba,
+            Path::Vp9Alpha => &mut self.vp9_alpha,
+        }
+    }
+
     /// Explicit copy traffic on the producer side only. Count both ends
     /// of each copy. A map or lease is an address range, never a copy.
     pub fn copy_bytes(&self) -> u128 {
@@ -67,7 +125,7 @@ impl crate::GpuContext {
 }
 
 impl YuvPipe {
-    pub(super) fn submitted(&self, size: u64, active: u64, loads: u64, pixels: u64, staged: u64) {
+    pub(super) fn submitted(&self, path: Path, size: u64, active: u64, loads: u64, pixels: u64, staged: u64) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
         t.submissions = t.submissions.saturating_add(1);
         t.submitted_pixels = t.submitted_pixels.saturating_add(pixels);
@@ -76,16 +134,27 @@ impl YuvPipe {
         t.padding = t.padding.saturating_add(size - active);
         t.staging_reads = t.staging_reads.saturating_add(staged);
         t.staging_writes = t.staging_writes.saturating_add(staged);
+        let route = t.path(path);
+        route.frames = route.frames.saturating_add(1);
+        route.pixels = route.pixels.saturating_add(pixels);
+        route.texture_reads = route.texture_reads.saturating_add(loads * 16);
+        route.storage_writes = route.storage_writes.saturating_add(size);
+        route.staging_payload = route.staging_payload.saturating_add(staged);
     }
 
-    pub(super) fn held(&self, pixels: u64) {
+    pub(super) fn held(&self, path: Path, pixels: u64) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
         t.held_pixels = t.held_pixels.saturating_add(pixels);
+        let route = t.path(path);
+        route.frames = route.frames.saturating_add(1);
+        route.pixels = route.pixels.saturating_add(pixels);
     }
 
-    pub(super) fn map_requested(&self, size: u64) {
+    pub(super) fn map_requested(&self, path: Path, size: u64) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
         t.map_bytes = t.map_bytes.saturating_add(size);
+        let route = t.path(path);
+        route.map_bytes = route.map_bytes.saturating_add(size);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -102,10 +171,12 @@ impl YuvPipe {
         t.copied_surface_frames = t.copied_surface_frames.saturating_add(1);
     }
 
-    pub(super) fn copied(&self, size: u64, elapsed: std::time::Duration) {
+    pub(super) fn copied(&self, path: Path, size: u64, elapsed: std::time::Duration) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
         t.host_copy_ns = t.host_copy_ns.saturating_add(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
         t.host_reads = t.host_reads.saturating_add(size);
         t.host_writes = t.host_writes.saturating_add(size);
+        let route = t.path(path);
+        route.host_payload = route.host_payload.saturating_add(size);
     }
 }

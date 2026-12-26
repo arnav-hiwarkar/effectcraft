@@ -336,6 +336,9 @@ pub(crate) struct Transfers {
     up_bytes: std::sync::atomic::AtomicU64,
     downs: std::sync::atomic::AtomicU64,
     down_bytes: std::sync::atomic::AtomicU64,
+    float_payload: std::sync::atomic::AtomicU64,
+    float_map_bytes: std::sync::atomic::AtomicU64,
+    frame_payload: std::sync::atomic::AtomicU64,
 }
 
 /// A snapshot of [`GpuContext::transfer_stats`].
@@ -345,6 +348,13 @@ pub struct TransferStats {
     pub upload_bytes: u64,
     pub readbacks: u64,
     pub readback_bytes: u64,
+    /// Completed synchronous RGBA32F image downloads, including intermediate
+    /// layers. Each payload is copied to staging and then into an owned Image.
+    pub float_payload: u64,
+    /// Pitched address span of those maps, including row padding.
+    pub float_map_bytes: u64,
+    /// Active subset returned by top-level synchronous Gpu::render calls.
+    pub frame_payload: u64,
 }
 
 /// `WGPU_ADAPTER_NAME` trimmed; empty or whitespace-only counts as unset (an empty
@@ -416,6 +426,10 @@ async fn adapter_by_name(_: &wgpu::Instance) -> Option<Result<wgpu::Adapter, Str
 }
 
 impl Transfers {
+    pub(crate) fn frame_downloaded(&self, image: &Image) {
+        self.frame_payload.fetch_add(std::mem::size_of_val(image.data.as_slice()) as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn count(&self, up: bool, bytes: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         let (n, b) = if up { (&self.ups, &self.up_bytes) } else { (&self.downs, &self.down_bytes) };
@@ -1873,6 +1887,9 @@ impl GpuContext {
             upload_bytes: t.up_bytes.load(Relaxed),
             readbacks: t.downs.load(Relaxed),
             readback_bytes: t.down_bytes.load(Relaxed),
+            float_payload: t.float_payload.load(Relaxed),
+            float_map_bytes: t.float_map_bytes.load(Relaxed),
+            frame_payload: t.frame_payload.load(Relaxed),
         }
     }
 
@@ -2514,6 +2531,9 @@ impl<'g> Enc<'g> {
             log::error!("gpu image readback size mismatch");
             return None;
         }
+        let transfers = &self.g.transfers;
+        transfers.float_payload.fetch_add(layout.len as u64, std::sync::atomic::Ordering::Relaxed);
+        transfers.float_map_bytes.fetch_add(layout.size, std::sync::atomic::Ordering::Relaxed);
         Some(Image { width, height, data })
     }
 
