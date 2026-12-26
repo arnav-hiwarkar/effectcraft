@@ -16,6 +16,8 @@ pub(crate) enum Exact {
     CardHolds,
     /// Only the changed cells of a stack of solids are drawn again.
     Tiles,
+    /// Clip CPU artwork to a small output crop before compositing.
+    Crop,
     /// A picture covered by a still, opaque layer is drawn once.
     Affine,
     /// Effect settings that do not change are worked out once.
@@ -39,6 +41,7 @@ impl Exact {
             Self::SequenceRepeats => "EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS",
             Self::CardHolds => "EFFECTCRAFT_TESSERA_CARD_HOLDS",
             Self::Tiles => "EFFECTCRAFT_TESSERA_TILES",
+            Self::Crop => "EFFECTCRAFT_TESSERA_CROP",
             Self::Affine => "EFFECTCRAFT_TESSERA_AFFINE",
             Self::EffectPlan => "EFFECTCRAFT_TESSERA_LICM",
             Self::ParallelAac => "EFFECTCRAFT_PARALLEL_AAC",

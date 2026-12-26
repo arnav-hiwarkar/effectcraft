@@ -258,6 +258,16 @@ impl Launch {
         }
     }
 
+    /// Profile names are unique among the three supported configurations.
+    /// An exact launch already binds the codec and ignores inherited hints.
+    pub fn probes(self, profile: Option<&str>) -> impl Iterator<Item = VtConfig> {
+        let selected = match self {
+            Self::Exact(config, _) => Some(config.codec),
+            Self::Legacy(_) => VtCodec::ALL.into_iter().find(|codec| Some(codec.names().1) == profile),
+        };
+        VtCodec::ALL.into_iter().filter(move |&codec| selected.is_none_or(|wanted| wanted == codec)).filter_map(move |codec| self.probe(codec))
+    }
+
     pub fn probe(self, codec: VtCodec) -> Option<VtConfig> {
         match self {
             Self::Exact(c, _) => (c.codec == codec).then_some(c),
@@ -389,6 +399,18 @@ mod tests {
 
     fn exact(plan: &Value) -> Result<Launch, String> {
         Launch::parse(&format!("--vt-rate-v1={plan}"))
+    }
+
+    #[test]
+    fn scoped_discovery_preserves_the_selected_probe_and_exact_plan() {
+        let legacy = Launch::Legacy(Some(825));
+        let full: Vec<_> = legacy.probes(None).collect();
+        assert_eq!(full.len(), VtCodec::ALL.len());
+        for config in full {
+            let selected = legacy.probes(Some(config.codec.names().1));
+            assert!(selected.eq([config]));
+            assert!(Launch::Exact(config, None).probes(Some("high")).eq([config]));
+        }
     }
 
     #[test]

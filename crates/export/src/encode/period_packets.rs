@@ -5,6 +5,7 @@ use std::cmp::Reverse;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use effectcraft_project::render_queue::ReplayMiss;
 use effectcraft_render::memory::MemoryHolder;
 
 use super::Packet;
@@ -86,13 +87,21 @@ impl PeriodPackets {
         seed.dictionary.next_hit(&mut seed.hits)
     }
 
-    pub(super) fn capture(&mut self, packets: &[Packet]) {
+    pub(super) fn has_pending(&self) -> bool {
+        self.seed.as_ref().is_some_and(|seed| !seed.hits.is_empty())
+    }
+
+    pub(super) fn capture(&mut self, job: &crate::Cx<'_>, packets: &[Packet]) {
         let Some(seed) = &mut self.seed else { return };
         let result = seed.hits.last().ok_or(Refusal::Invalid).and_then(|hit| seed.dictionary.append(packets, hit.captured));
         match result {
             Ok(()) => {}
-            Err(Refusal::Overflow) => log::debug!(target: "effectcraft_export", "Closed group exceeded replay storage, encoding its repeats fresh"),
+            Err(Refusal::Overflow) => {
+                let _ = job.replay_miss.set(ReplayMiss::Storage);
+                log::debug!(target: "effectcraft_export", "Closed group exceeded replay storage, encoding its repeats fresh");
+            }
             Err(Refusal::Invalid) => {
+                let _ = job.replay_miss.set(ReplayMiss::Capture);
                 log::debug!(target: "effectcraft_export", "Abandoned group replay after a packet refusal");
                 self.seed = None;
             }

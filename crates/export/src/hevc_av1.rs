@@ -4,6 +4,7 @@
 
 mod changes;
 mod hold;
+mod still;
 
 use changes::Changes;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -218,6 +219,7 @@ pub(crate) struct Hevc<'a> {
     codes: Codes,
     planes: Words,
     gop: Option<GopCache>,
+    still: Option<still::Still>,
     /// Absolute display index of the last fresh submission on this lane.
     previous: Option<u64>,
     /// The job's stop request ([`crate::JobOptions::stop`]).
@@ -249,7 +251,23 @@ impl<'a> Hevc<'a> {
         let bits = cfg.profile.bit_depth();
         let enc = craft_video::hevc::Encoder::new(cfg).map_err(enc_err)?;
         let gop = GopCache::new(enc.config(), total);
-        Ok(Hevc { enc, w, h, bits, codes, planes: Words::default(), gop, previous: None, stop })
+        Ok(Hevc { enc, w, h, bits, codes, planes: Words::default(), gop, still: None, previous: None, stop })
+    }
+
+    pub(crate) fn for_job(job: &crate::Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Codes, end: u64) -> Result<Self> {
+        let mut movie = Self::new(w, h, rate, job.output, codes, end, job.job.options.stop)?;
+        if !cfg!(target_arch = "wasm32")
+            && job.options.kept.is_none()
+            && job.options.hardware.is_none()
+            && job.output.channels == effectcraft_project::render_queue::Channels::Rgb
+            && std::env::var("EFFECTCRAFT_HEVC_STILLS").as_deref() == Ok("1")
+        {
+            movie.still = still::Still::new(&movie.enc, job.options.cache_budget);
+            if movie.still.is_none() {
+                log::debug!(target: "effectcraft_export", "HEVC fixed reference replay declined=configuration");
+            }
+        }
+        Ok(movie)
     }
 }
 
@@ -271,6 +289,12 @@ impl VideoEncoder for Hevc<'_> {
         let covered = self.bits == 8 || (self.bits == 10 && depth == BitDepth::Bpc8);
         (covered && cfg.keyint == keyint && matches!(cfg.rate, craft_video::hevc::RateControl::ConstantQp(_))).then_some(ReplayCodec::Hevc)
     }
+    fn shorten_unstarted(&mut self, end: u64) -> bool {
+        // Only the optional picture cache depends on the movie length.
+        // Resolve it before selecting Main10 shared input for this run.
+        self.gop = GopCache::new(self.enc.config(), end);
+        true
+    }
     fn single_gop(&mut self, keyint: u64) {
         // The cache interval comes from the effective encoder configuration.
         if self.gop.as_ref().is_some_and(|cache| cache.interval == keyint) {
@@ -281,9 +305,31 @@ impl VideoEncoder for Hevc<'_> {
         self.encode_with_priors(pixels, index, None)
     }
     fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
-        // A replay hit returns before installing any predecessor. Rebuilding
-        // the prefix on a miss also proceeds without display-time proposals.
+        self.picture(pixels, index, hints, None)
+    }
+    fn encode_shared(&mut self, pixels: &Arc<Pixels>, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
+        self.picture(pixels, index, hints, Some(pixels))
+    }
+    fn flush(&mut self) -> Result<Vec<Packet>> {
+        Ok(vec![])
+    }
+}
+
+impl Hevc<'_> {
+    fn picture(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>, serial: Option<&Arc<Pixels>>) -> Result<Vec<Packet>> {
+        // A whole-group cache hit leaves a gap in this lane. A fixed-point
+        // replay instead preserves the live filtered reference for the next P.
         let previous = self.previous.take();
+        let source = self.still.as_ref().and_then(|_| still::Source::new(pixels, serial));
+        let adjacent = previous.and_then(|i| i.checked_add(1)) == Some(index);
+        if adjacent
+            && self.gop.is_none()
+            && let Some(still) = &mut self.still
+            && let Some(packet) = still.replay(source.as_ref(), self.enc.config().keyint)?
+        {
+            self.previous = Some(index);
+            return Ok(vec![packet]);
+        }
         let frame;
         let picture = match pixels {
             Pixels::Hevc10(p) if self.bits == 10 => HevcPlanes::Shared(p),
@@ -293,7 +339,6 @@ impl VideoEncoder for Hevc<'_> {
                 HevcPlanes::Borrowed(self.planes.prepare(&frame, shared))
             }
         };
-        let w = self.w as usize;
         let p = picture.planes();
         // CQ IDRs reset picture order and references. With no lookahead, an exact
         // prefix can go straight to the mux on its usual schedule. Only a whole GOP
@@ -315,7 +360,7 @@ impl VideoEncoder for Hevc<'_> {
                     if self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
                         return Err(ExportError::Cancelled);
                     }
-                    encode_hevc(f.reconstruct(&mut scratch), &mut self.enc, w, &[])?;
+                    still::submit(self.still.as_mut(), &mut self.enc, f.reconstruct(&mut scratch), &[], None, false)?;
                 }
                 gop.frames.truncate(pos);
                 gop.misses += 1;
@@ -325,7 +370,7 @@ impl VideoEncoder for Hevc<'_> {
             }
         }
         let regions = hints.map_or(&[][..], |h| h.regions((self.w, self.h), index, previous, self.enc.config().keyint));
-        let packet = encode_hevc(p, &mut self.enc, w, regions)?;
+        let packet = still::submit(self.still.as_mut(), &mut self.enc, p, regions, source, adjacent)?;
         self.previous = Some(index);
         if let Some(gop) = &mut self.gop
             && !gop.remember(picture, &packet, GopCache::MAX_BYTES)
@@ -333,9 +378,6 @@ impl VideoEncoder for Hevc<'_> {
             self.gop = None;
         }
         Ok(vec![packet])
-    }
-    fn flush(&mut self) -> Result<Vec<Packet>> {
-        Ok(vec![])
     }
 }
 
@@ -387,6 +429,10 @@ impl Av1 {
 }
 
 impl VideoEncoder for Av1 {
+    fn shorten_unstarted(&mut self, _end: u64) -> bool {
+        // Neither the encoder nor its hold policy takes a run length.
+        true
+    }
     fn webm_private(&self) -> Option<Vec<u8>> {
         Some(self.av1c())
     }
@@ -600,6 +646,26 @@ mod tests {
                 assert!(Arc::ptr_eq(&cached[0].input, &cached[1].input));
                 assert!(!Arc::ptr_eq(&cached[i % 3].input, shared), "hit replaced the retained input");
             }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shortening_the_unsubmitted_hevc_run_matches_fresh_main10_sharing() {
+        let mut om = OutputModule::for_format(effectcraft_project::render_queue::OutputFormat::Hevc);
+        om.codec.profile = CodecProfile::Main10;
+        om.codec.rate_control = RateControlMode::Quality;
+        om.keyframe_interval = 3;
+        let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+        let make = |end| Hevc::new(16, 16, FrameRate::new(30, 1), &om, codes, end, None).unwrap();
+        let shares = |encoder: &Hevc<'_>| matches!(encoder.input(BitDepth::Bpc32), Input::Main10 { share_with_gop: true });
+        for end in [3, 7] {
+            let mut initial = make(12);
+            assert!(shares(&initial));
+            assert!(initial.shorten_unstarted(end));
+            let fresh = make(end);
+            assert_eq!(shares(&initial), shares(&fresh));
+            assert_eq!(initial.gop.map(|g| g.end), fresh.gop.map(|g| g.end));
         }
     }
 
