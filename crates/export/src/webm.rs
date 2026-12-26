@@ -27,6 +27,9 @@ use crate::kept::{Runs, Stream, StreamPlan};
 use crate::pipeline::{Beside, Stage};
 use crate::{Cx, ExportError, Report, Result, State, io, wants_audio};
 
+pub(crate) mod cluster;
+use cluster::{Packet, write_cluster};
+
 // Element ids (with their length markers).
 pub(crate) const EBML: u32 = 0x1A45_DFA3;
 pub(crate) const SEGMENT: u32 = 0x1853_8067;
@@ -91,15 +94,6 @@ pub(crate) fn el_str(out: &mut Vec<u8>, id: u32, s: &str) {
     el(out, id, s.as_bytes());
 }
 
-/// A block payload: track number, timestamp relative to the cluster, flags, frame.
-fn block(track: u64, rel: i16, flags: u8, data: &[u8]) -> Vec<u8> {
-    let mut b = vint(track);
-    b.extend_from_slice(&rel.to_be_bytes());
-    b.push(flags);
-    b.extend_from_slice(data);
-    b
-}
-
 struct Frame {
     ms: i64,
     track: u64,
@@ -111,36 +105,10 @@ struct Frame {
     alpha: Option<Vec<u8>>,
 }
 
-fn cluster(frames: &mut [Frame]) -> Vec<u8> {
-    frames.sort_by_key(|f| (f.ms, f.track));
-    let base = frames.first().map_or(0, |f| f.ms);
-    let mut body = vec![];
-    el_uint(&mut body, 0xE7, base.max(0) as u64);
-    for f in frames.iter() {
-        let rel = (f.ms - base).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-        match &f.alpha {
-            None => el(&mut body, 0xA3, &block(f.track, rel, if f.key { 0x80 } else { 0x00 }, &f.data)),
-            Some(a) => {
-                let mut g = vec![];
-                el(&mut g, 0xA1, &block(f.track, rel, 0x00, &f.data));
-                if let (false, Some(p)) = (f.key, f.prev_ms) {
-                    // ReferenceBlock: a signed timestamp relative to this block (an inter frame).
-                    let d = (p - f.ms).clamp(i16::MIN as i64, -1) as i16;
-                    el(&mut g, 0xFB, &d.to_be_bytes());
-                }
-                let mut more = vec![];
-                el_uint(&mut more, 0xEE, 1);
-                el(&mut more, 0xA5, a);
-                let mut adds = vec![];
-                el(&mut adds, 0xA6, &more);
-                el(&mut g, 0x75A1, &adds);
-                el(&mut body, 0xA0, &g);
-            }
-        }
+impl Frame {
+    fn packet(&self) -> Packet<'_> {
+        Packet { ms: self.ms, track: self.track, key: self.key, prev_ms: self.prev_ms, data: &self.data, alpha: self.alpha.as_deref() }
     }
-    let mut out = vec![];
-    el(&mut out, CLUSTER, &body);
-    out
 }
 
 /// The Opus encoder of a WebM output: the module's channel count, bitrate and application.
@@ -236,9 +204,7 @@ pub(crate) fn webm_head(duration_ms: f64, video: &[u8], audio: &OpusTrack) -> (V
 }
 
 pub(crate) fn finish_segment(job: &Cx, mut file: crate::out::Out<'_>, size_pos: u64, seg_len: u64) -> Result<u64> {
-    let mut size = [0u8; 8];
-    size[0] = 0x01;
-    size[1..].copy_from_slice(&seg_len.to_be_bytes()[1..]);
+    let size = cluster::segment_size(seg_len)?;
     job.timed(Stage::Write, || -> Result<u64> {
         file.seek(SeekFrom::Start(size_pos)).map_err(io)?;
         file.write_all(&size).map_err(io)?;
@@ -439,12 +405,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         if window.ends_group(end, total) {
             let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
             job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
-            job.timed(Stage::Write, || -> Result<()> {
-                let c = cluster(&mut frames);
-                file.write_all(&c).map_err(io)?;
-                seg_len += c.len() as u64;
-                Ok(())
-            })?;
+            job.timed(Stage::Write, || write_cluster(&mut file, &mut seg_len, &mut frames, Frame::packet))?;
             frames.clear();
         }
         if !parallel {
@@ -455,12 +416,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     if total == 0 {
         job.timed_if(with_audio, Stage::Audio, || audio_until(span_end, &mut frames, true))?;
         if !frames.is_empty() {
-            job.timed(Stage::Write, || -> Result<()> {
-                let c = cluster(&mut frames);
-                file.write_all(&c).map_err(io)?;
-                seg_len += c.len() as u64;
-                Ok(())
-            })?;
+            job.timed(Stage::Write, || write_cluster(&mut file, &mut seg_len, &mut frames, Frame::packet))?;
         }
     }
     let bytes = finish_segment(job, file, size_pos, seg_len)?;
