@@ -358,4 +358,24 @@ fn echo_reuses_the_processed_picture_only_at_the_requested_job_tick() {
     assert!(read(&r, 3).1 > warm);
     r.job = Some(6);
     assert!(read(&r, 3).1 > warm);
+
+    // A nested instance can substitute an edited project while keeping
+    // every ID, the job number and the visit tick. Never serve its parent's
+    // cached blur or let it displace that blur on the return visit.
+    r.job = None;
+    r.set_generated_echo_job(7);
+    let nested = r.nested();
+    let (original, builds) = read(&nested, 3);
+    assert!(builds > read(&nested, 3).1);
+    let mut replacement = p.clone();
+    let radius = replacement.comp_mut(cid).unwrap().layers[0].props.prop_mut("effects/#1/blurriness").unwrap();
+    radius.keys.clear();
+    radius.value = Value::Scalar(8.0);
+    let edited = crate::Renderer { project: &replacement, ..nested };
+    let (different, rebuilt) = read(&edited, 3);
+    assert!(rebuilt > warm);
+    assert_ne!(different.img, original.img);
+    let (restored, return_builds) = read(&nested, 3);
+    assert_eq!(restored.img, original.img);
+    assert!(return_builds < builds);
 }
