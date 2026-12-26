@@ -122,14 +122,16 @@ impl Plan {
     }
 }
 
+pub(super) const PAIR_WIDTH: u32 = 256;
+
 /// Stage just one row pair while testing equality. After the first miss the
 /// same kernel can write directly into the private copy, even within a tile.
-fn apply_eight(out: &mut Cow<'_, Frame420>, packed: &[u8], t: PxRect, w: u32) -> Option<()> {
+pub(super) fn apply_eight(out: &mut Cow<'_, Frame420>, packed: &[u8], t: PxRect, w: u32) -> Option<()> {
     let (stride, cw) = (w as usize, w.div_ceil(2) as usize);
     let width = (t.x1 - t.x0) as usize;
-    let mut luma = [0; 2 * WIDTH as usize];
-    let mut u = [0; WIDTH as usize / 2];
-    let mut v = [0; WIDTH as usize / 2];
+    let mut luma = [0; 2 * PAIR_WIDTH as usize];
+    let mut u = [0; PAIR_WIDTH as usize / 2];
+    let mut v = [0; PAIR_WIDTH as usize / 2];
     for (i, pair) in packed.chunks_exact(width * 8).enumerate() {
         let y = (t.y0 as usize + 2 * i) * stride + t.x0 as usize;
         let c = ((t.y0 / 2) as usize + i) * cw + (t.x0 / 2) as usize;

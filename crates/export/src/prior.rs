@@ -42,6 +42,25 @@ struct Edges {
     tiles: Option<sparse::Plan>,
 }
 
+/// Called only after checking alignment, source length and all three plane
+/// bounds. A small draw can have no effect after flattening or quantization.
+/// Use the same pair kernel as an ordinary patch. Clone on the first changed
+/// code, then finish directly in that copy without converting any pair twice.
+pub(crate) fn patch_small_avc(picture: &mut Arc<Pixels>, part: &[u8], rect: PxRect, w: u32) -> bool {
+    let Pixels::Yuv420(to, frame) = picture.as_ref() else { return false };
+    if rect.x1 - rect.x0 > sparse::PAIR_WIDTH || part.len() > 64 * 1024 {
+        return false;
+    }
+    let mut out = Cow::Borrowed(frame);
+    if sparse::apply_eight(&mut out, part, rect, w).is_none() {
+        return false;
+    }
+    if let Cow::Owned(next) = out {
+        *picture = Arc::new(Pixels::Yuv420(*to, next));
+    }
+    true
+}
+
 impl Previous {
     fn verify(self, picture: &Arc<Pixels>, part: &[u8], rect: PxRect, w: u32, k: u64, sparse: bool) -> Result<Edges, &'static str> {
         if self.k.checked_add(1) != Some(k) || self.w != w || !self.picture.upgrade().is_some_and(|old| Arc::ptr_eq(&old, picture)) {

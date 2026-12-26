@@ -424,6 +424,12 @@ pub(crate) trait Picture: Send + Sync + Sized {
         self.patched(&part, rect, w).map(Arc::new)
     }
 
+    /// Try to consume the last software H.264 picture. On refusal the old
+    /// picture must remain intact for the ordinary partial redraw.
+    fn patch_avc(self: &mut Arc<Self>, _part: &[u8], _rect: PxRect, _size: (u32, u32), _history: &mut Self::History) -> bool {
+        false
+    }
+
     /// This `w`-pixel wide frame with `rect` replaced by the RGBA pixels `part`; `None` for frames
     /// of finer values, which are never drawn in part.
     fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self>;
@@ -1550,7 +1556,13 @@ impl<'a> Cx<'a> {
             if *new != Damage::Nothing {
                 last = match (drawn.next().flatten(), last) {
                     (Some(Drawn::Whole(picture)), _) => Some(Arc::new(picture)),
-                    (Some(Drawn::Part(rect, part)), Some(last)) => run.first().and_then(|&k| last.patch_frame(part, rect, (w, h), k, &mut history)),
+                    (Some(Drawn::Part(rect, part)), Some(mut last)) => run.first().and_then(|&k| {
+                        if self.output.format == OutputFormat::H264 && self.options.hardware.is_none() && last.patch_avc(&part, rect, (w, h), &mut history) {
+                            Some(last)
+                        } else {
+                            last.patch_frame(part, rect, (w, h), k, &mut history)
+                        }
+                    }),
                     _ => None,
                 };
             }

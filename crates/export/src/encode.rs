@@ -253,26 +253,36 @@ impl Pixels {
 /// Write full chroma cells straight into a copy of the previous picture. The source
 /// rows are packed to the patch width, but the destination strides belong to the canvas.
 pub(crate) fn patch_420_8(old: &Planes<u8>, part: &[u8], rect: PxRect, w: u32) -> Option<Planes<u8>> {
+    valid_patch_420(old, part, rect, w)?;
+    let mut out = old.clone();
+    write_patch_420(&mut out, part, rect, w);
+    Some(out)
+}
+
+fn valid_patch_420(old: &Planes<u8>, part: &[u8], rect: PxRect, w: u32) -> Option<()> {
     let PxRect { x0, y0, x1, y1 } = rect;
     if [x0, y0, x1, y1].iter().any(|n| !n.is_multiple_of(2)) || x0 >= x1 || y0 >= y1 || x1 > w {
         return None;
     }
     let (w, cw) = (w as usize, w.div_ceil(2) as usize);
-    let (x, pw) = (x0 as usize, (x1 - x0) as usize);
-    let (top, end) = (y0 as usize, y1 as usize);
-    let bytes = pw.checked_mul(8)?;
-    if part.len() != bytes.checked_mul((end - top) / 2)? || end.checked_mul(w)? > old.y.len() {
-        return None;
-    }
-    let mut out = old.clone();
+    let bytes = ((x1 - x0) as usize).checked_mul(8)?;
+    let end = y1 as usize;
+    let chroma = (end / 2).checked_mul(cw)?;
+    (part.len() == bytes.checked_mul((end - y0 as usize) / 2)? && end.checked_mul(w)? <= old.y.len() && chroma <= old.u.len().min(old.v.len())).then_some(())
+}
+
+/// All three extents and the packed input are validated before the first write.
+fn write_patch_420(out: &mut Planes<u8>, part: &[u8], rect: PxRect, w: u32) {
+    let (w, cw) = (w as usize, w.div_ceil(2) as usize);
+    let (top, end) = (rect.y0 as usize, rect.y1 as usize);
+    let (x, bytes) = (rect.x0 as usize, (rect.x1 - rect.x0) as usize * 8);
     let y = out.y[top * w..end * w].par_chunks_exact_mut(2 * w);
     let chroma = top / 2 * cw..end / 2 * cw;
-    let u = out.u.get_mut(chroma.clone())?.par_chunks_exact_mut(cw);
-    let v = out.v.get_mut(chroma)?.par_chunks_exact_mut(cw);
+    let u = out.u[chroma.clone()].par_chunks_exact_mut(cw);
+    let v = out.v[chroma].par_chunks_exact_mut(cw);
     y.zip(u.zip(v)).zip(part.par_chunks_exact(bytes)).for_each(|((y, (u, v)), rgba)| {
         effectcraft_raster::yuv::rgba_to_yuv420_pair(rgba, &mut y[x..], w, &mut u[x / 2..], &mut v[x / 2..]);
     });
-    Some(out)
 }
 
 impl crate::pipeline::Picture for Pixels {
@@ -285,6 +295,26 @@ impl crate::pipeline::Picture for Pixels {
 
     fn from_rows(input: Input, rows: &effectcraft_render::ByteRows<'_>, size: (u32, u32)) -> Option<Self> {
         rows::pack(input, rows, size)
+    }
+
+    fn patch_avc(self: &mut Arc<Self>, part: &[u8], rect: PxRect, (w, h): (u32, u32), history: &mut Self::History) -> bool {
+        let Pixels::Yuv420(to, Frame420::Bits8(old)) = self.as_ref() else { return false };
+        if to.codes != Codes420::Eight
+            || rect.y1 > h
+            || (w as usize).checked_mul(h as usize).is_none()
+            || !old.fits(w, h)
+            || history.enabled()
+            || valid_patch_420(old, part, rect, w).is_none()
+        {
+            return false;
+        }
+        // At a window seam, the encoder can already have released its input.
+        // A queued display tick or even a weak identity witness forbids mutation.
+        if let Some(Pixels::Yuv420(_, Frame420::Bits8(dst))) = Arc::get_mut(self) {
+            write_patch_420(dst, part, rect, w);
+            return true;
+        }
+        crate::prior::patch_small_avc(self, part, rect, w)
     }
 
     fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, size: (u32, u32), k: u64, history: &mut Self::History) -> Option<Arc<Self>> {
