@@ -39,7 +39,7 @@ impl Pending {
     }
 
     pub(super) fn matches(&self, target: usize, room: usize, slots: usize) -> bool {
-        let count = self.batch.end - self.batch.target;
+        let count = self.batch.retained().len();
         // The helper always emits ascending ordinals. Reverse playback
         // must enter at the verified tail, never at the first wire picture.
         let entry = if self.reverse { self.batch.end - 1 } else { self.batch.target };
@@ -76,7 +76,7 @@ mod tests {
     use craft_media_source::cancel::with_cancel;
 
     fn batch() -> Batch {
-        Batch { format: Format { width: 2, height: 2, codec: Codec::Avc, ten: false }, start: 0, target: 4, download: 4, end: 5 }
+        Batch { format: Format { width: 2, height: 2, codec: Codec::Avc, ten: false }, start: 0, target: 4, download: 4, end: 5, step: 1 }
     }
 
     #[test]
