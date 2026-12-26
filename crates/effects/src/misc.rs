@@ -38,10 +38,21 @@ fn gaussian(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+// Leave room for the outer tap and let Buf::pad enforce the image budget.
+// Saturate before narrowing, including on 32-bit targets.
+fn blur_pad(radius: usize, passes: usize) -> u32 {
+    u32::try_from(radius.saturating_mul(passes)).unwrap_or(u32::MAX).saturating_add(1)
+}
+
 fn box_kernel(params: &crate::Params, scale: f64) -> (usize, f32, usize) {
     let radius = (params.f("radius") * scale).max(0.0);
-    let r = radius.floor() as usize;
-    let frac = (radius - r as f64) as f32;
+    if !radius.is_finite() {
+        return (0, 0.0, 0);
+    }
+    // Bound the raster kernel width 2r + 1. Take the fraction before
+    // saturating to the platform index range.
+    let r = (radius.floor() as usize).min(usize::MAX / 2);
+    let frac = radius.fract() as f32;
     let it = params.f("iterations").round().clamp(1.0, 50.0) as usize;
     (r, if frac < 1e-4 { 0.0 } else { frac }, it)
 }
@@ -51,7 +62,7 @@ fn box_pad(r: usize, frac: f32, it: usize) -> u32 {
         return 0;
     }
     let reach = r.saturating_add(usize::from(frac > 0.0));
-    reach.saturating_mul(it).saturating_add(1).min(u32::MAX as usize) as u32
+    blur_pad(reach, it)
 }
 
 /// Growth on each side of a full, untrimmed source. Placement samples use
@@ -94,7 +105,8 @@ fn box_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
         b.img = lo;
         return b;
     }
-    let hi = effectcraft_raster::box_blur(&b.img, (r + 1) * kx as usize, (r + 1) * ky as usize, it, edge);
+    let next = (r + 1).min(usize::MAX / 2);
+    let hi = effectcraft_raster::box_blur(&b.img, next * kx as usize, next * ky as usize, it, edge);
     for ((l, h), o) in lo.data.iter().zip(hi.data.iter()).zip(b.img.data.iter_mut()) {
         for c in 0..4 {
             o[c] = l[c] + (h[c] - l[c]) * frac;
@@ -146,21 +158,10 @@ pub fn blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
 /// transform affects coverage only. Filters run on the untransformed backdrop.
 pub fn blur_reach_xy(id: &str, params: &crate::Params, scale: f64) -> Option<[u32; 2]> {
     if id == "ec.blur.directional" {
-        let length = params.f("length") * scale;
-        let angle = params.f("direction").to_radians();
-        if !scale.is_finite() || scale <= 0.0 || !length.is_finite() || !angle.is_finite() {
+        if !scale.is_finite() || scale <= 0.0 {
             return None;
         }
-        if length < 0.5 {
-            return Some([0; 2]);
-        }
-        // directional_blur samples from -length/2 through +length/2.
-        // Include the neighbouring bilinear tap at either end of the segment.
-        let margin = |axis: f64| {
-            let reach = (axis.abs() * length * 0.5).ceil();
-            (reach < f64::from(u32::MAX)).then(|| reach as u32 + 1)
-        };
-        return Some([margin(angle.sin())?, margin(angle.cos())?]);
+        return effectcraft_raster::directional_reach(params.f("direction"), params.f("length") * scale).filter(|r| !r.contains(&u32::MAX));
     }
     let radius = blur_reach(id, params, scale)?;
     let (x, y) = dims_xy(params.e("dimensions"));
@@ -169,13 +170,24 @@ pub fn blur_reach_xy(id: &str, params: &crate::Params, scale: f64) -> Option<[u3
 
 fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let len = ctx.params.f("length") * b.scale;
-    if len < 0.5 {
+    let angle = ctx.params.f("direction");
+    if !len.is_finite() || len < 0.5 || !angle.is_finite() {
         return b;
     }
     if !ctx.adjustment {
-        b.pad(len.ceil() as u32 + 1);
+        b.pad(blur_pad(len.ceil() as usize, 1));
     }
-    b.img = effectcraft_raster::directional_blur(&b.img, ctx.params.f("direction"), len);
+    let origin = ctx.env.adjustment_window.map_or([0; 2], |r| [r.x, r.y]);
+    if ctx.adjustment
+        && let Some(output) = ctx.env.adjustment_window.and_then(|r| r.output)
+        && let Some(img) = effectcraft_raster::directional_blur_region(&b.img, angle, len, origin, output)
+    {
+        b.img = img;
+        b.offset[0] -= f64::from(output[0]);
+        b.offset[1] -= f64::from(output[1]);
+    } else {
+        b.img = effectcraft_raster::directional_blur_at(&b.img, angle, len, origin);
+    }
     b
 }
 
@@ -350,7 +362,7 @@ fn glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let cb = ctx.params.color("colorB");
     let (kx, ky) = dims_xy(ctx.params.e("glowDimensions"));
     if !ctx.adjustment {
-        b.pad((radius * 1.5).ceil() as u32 + 2);
+        b.pad(((radius * 1.5).ceil() as u32).saturating_add(2));
     }
     // Bright pass.
     let mut bright = b.img.clone();
@@ -1192,6 +1204,36 @@ mod tests {
         assert!(blur_reach_xy(id, &params, 1.0).is_none());
     }
 
+    #[test]
+    fn invalid_blur_inputs_cannot_authorize_a_partial_backdrop() {
+        for (id, key) in [("ec.blur.gaussian", "blurriness"), ("ec.blur.fastbox", "radius"), ("ec.blur.fastbox", "iterations")] {
+            let mut params = crate::Params::default();
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                params.values.insert(key.into(), num(bad));
+                assert!(blur_reach(id, &params, 1.0).is_none(), "{id} {key} {bad}");
+            }
+            params.values.insert(key.into(), num(4.0));
+            assert!(blur_reach(id, &params, 1.0).is_some());
+            for scale in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+                assert!(blur_reach(id, &params, scale).is_none(), "{id} {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn huge_filter_margins_keep_the_clamped_origin_on_an_odd_strip() {
+        // Keep one side near the limit so even an unbounded margin costs a few rows.
+        let w = effectcraft_raster::MAX_PADDED_SIDE - 3;
+        let mut input = Image::new(w, 1);
+        input.set(w / 2, 0, [1.0; 4]);
+        for (id, key) in [("ec.blur.directional", "length"), ("ec.stylize.glow", "radius")] {
+            let out = run_fx(id, &[(key, num(1e30))], input.clone(), 0.0, EffectEnv::default());
+            assert!(out.img.width > w && out.img.height > 1);
+            assert_eq!(out.offset, [f64::from(out.img.width - w) / 2.0, f64::from(out.img.height - 1) / 2.0]);
+            assert!(out.img.data.iter().flatten().all(|v| v.is_finite()));
+        }
+    }
+
     /// White left half, black right half (one vertical edge at x = 20).
     fn edge() -> effectcraft_raster::Image {
         let mut img = effectcraft_raster::Image::filled(40, 8, [0.0, 0.0, 0.0, 1.0]);
@@ -1375,6 +1417,19 @@ mod tests {
             let got = f64::from(out.img.get(at(out.offset[0], w / 2), at(out.offset[1], h / 2))[3]);
             assert!((0.85..1.02).contains(&(got / want)), "softness {softness}: centre alpha {got}, Gaussian {want}");
         }
+    }
+
+    #[test]
+    fn hostile_blur_reach_never_wraps_to_a_smaller_margin() {
+        let large = blur_pad(u32::MAX as usize - 1, 1);
+        assert!(blur_pad(usize::MAX, 1) >= large);
+        assert!(blur_pad(usize::MAX, 50) >= large);
+        // A radius beyond usize has no fractional part. Mixing it as
+        // infinity would turn even two identical output channels into NaNs.
+        let settings = [("radius", num(1e100)), ("repeatEdge", Value::Bool(true))];
+        let out = run_fx("ec.blur.fastbox", &settings, edge(), 0.0, EffectEnv::default());
+        assert!(out.img.data.iter().flatten().all(|v| v.is_finite()));
+        assert!(out.img.data.iter().all(|p| (p[3] - 1.0).abs() < 1e-4));
     }
 
     /// #3460: Blurriness goes up to After Effects' 30000. There the padding stays within the

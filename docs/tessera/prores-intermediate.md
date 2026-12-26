@@ -109,11 +109,27 @@ size, dimensions, chroma and alpha against the export. The frame header
 cannot establish source precision or straight versus premultiplied colour.
 Those details come from the render and packing settings.
 
+For a 16 or 32 bpc job settled on the CPU, `EFFECTCRAFT_TESSERA_SINK=1`
+lets the plane writer read a crop directly from the woven frame. Leave
+Resize and per-frame logging off. This avoids storing the cropped RGBA
+float image. A crop of 3840 × 2160 has about 126.6 MiB of float pixels.
+That is an allocation estimate. Export time and peak memory are unmeasured.
+
+With `EFFECTCRAFT_TESSERA_CROP=1`, small local artwork can also render
+only the intersecting source rectangle. The renderer chooses fields by
+original row number. The writer starts chroma pairs at the left edge of
+the output, even with an odd cut or pad. Negative edges add transparent
+pixels. RGB shows the composition background there, while RGBA retains
+zero coverage. Compare both switches independently with the same source,
+alpha mode and profile. Compare the plane words and encoded samples for
+each frame, including the last column of odd-width 422 output.
+
 On GPU renders, including Vulkan, eligible deep jobs can pack those planes
 on the compositor device. Compression still uses the built-in software
-encoder. This path requires progressive frames at the requested dimensions
-with no crop or resize, synchronous readback and no active persistent
-packet cache. A refused or invalid picture goes back through the float
+encoder. This path requires progressive frames, Resize off, synchronous
+readback and no active persistent packet cache. A device that supports
+cropped packing receives the source size and signed crop origin.
+A refused or invalid picture goes back through the float
 path at the same time. The receipt counts accepted GPU pictures and float
 retries separately. A held picture can supply multiple samples, so these
 counts can differ from the number of sample headers checked.
