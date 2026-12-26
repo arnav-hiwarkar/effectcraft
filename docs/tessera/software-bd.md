@@ -119,3 +119,62 @@ geometric mean and worst case. No aggregate is issued for partial coverage.
   least 3×, no scene slower than baseline and no positive scene BD-rate.
   The three refusals are required and excluded from the means. This result
   alone cannot qualify a provider for release or general format coverage.
+
+## Quality-only comparison for two named routes
+
+Use this mode to screen byte-changing experiments before spending time on
+a cold speed sweep. It runs the metric tools offline. It makes no speed
+decision and leaves the original promotion gate above unchanged.
+
+From the repository root, with operator-supplied FFmpeg (including
+`libvmaf`, `colorspace` and PNG support) and JPEG XL `ssimulacra2` on PATH,
+run the following command with your two actual route identifiers.
+
+```sh
+cargo run --manifest-path helpers/software/Cargo.toml --bin software-bd -- \
+  --quality baseline candidate "$HEAD_SHA" "$MANIFEST_SHA256" < quality.tsv
+```
+
+Each headerless TSV positive row has these 13 fields in order.
+
+```text
+head  manifest_sha256  scene  case_sha256  route  verified  kbps  video_bytes  width  height  frames  reference.i420  decoded.i420
+```
+
+Use the same ten scene labels and six-field candidate refusal rows as
+above. The three 4K labels denote 3840×2160 UHD. Both routes need the
+same immutable pre-encode reference path, dimensions and frame count
+within each scene. Use regular files containing tightly packed, opaque,
+even-sized, 8-bit I420 with limited-range BT.709 colour. Decode into
+presentation order with no frame-rate conversion. Paths are relative to
+the working directory or absolute. The tool checks exact file lengths.
+The experimenter still attests to alignment, hashes, declared video
+bytes, route, colour and decode correctness. Include the exact tool
+builds, filter settings and reference digests in the manifest. Run only
+on trusted local experiment inputs. Budget temporary space for two PNG
+sequences at one sweep point, especially for UHD.
+
+* Y, U and V use all samples in each plane, pooled before converting
+  mean square error to dB with peak 255. A lossless plane holds the run
+  because infinite PSNR cannot define an ordinary curve.
+* VMAF uses native-resolution distorted then reference frames with
+  `vmaf_v0.6.1`. The arithmetic mean requires every index exactly once.
+  This fixed model is a consistent comparison, not a UHD viewing study.
+* SSIMULACRA2 uses reference then distorted RGB PNGs after the same
+  BT.709 to sRGB conversion on both sides. Average the signed frame
+  scores. Neither perceptual metric substitutes for the chroma checks.
+
+The report prints the five scores per point, then the shared interval
+and BD-rate per scene and metric. Use raw quality axes and the same
+overlap and monotonicity requirements as above. **KILL** (2) flags any
+positive BD-rate beyond 1e-10 in mean log ratio, even if other scenes
+win. **HOLD** (1) covers insufficient evidence, tool failures or invalid
+input. **PASS** (0) needs complete coverage with no regression. Check
+temporal outliers separately before promoting a route.
+
+For a live reference check, build the binary with `cargo build --manifest-path
+helpers/software/Cargo.toml --bin software-bd`, then run
+`python3 helpers/software/tests/quality_reference.py`. It generates three
+small frames and compares the point against direct PSNR arithmetic,
+libvmaf JSON and separate per-frame SSIMULACRA2 calls. The incomplete
+single-point experiment must hold.
