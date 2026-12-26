@@ -2068,6 +2068,29 @@ mod tests {
     }
 
     #[test]
+    fn h264_scene_recipes_reach_both_encoders_without_changing_rate_or_reordering() {
+        let rate = FrameRate::new(30, 1);
+        let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+        for preset in [H264Preset::Speed, H264Preset::Balanced, H264Preset::Quality] {
+            let om = OutputModule { h264_preset: preset, ..OutputModule::for_format(OutputFormat::H264) };
+            for even in [false, true] {
+                let open = |tune| {
+                    let encoder = if even { H264::one_group } else { H264::new };
+                    encoder(160, 144, rate, &om, codes, Some(1), tune).expect("encoder").enc.config().clone()
+                };
+                let standard = open(Tune::Standard);
+                let animation = open(Tune::Animation);
+                let still = open(Tune::StillImage);
+                assert!(animation.aq_strength < standard.aq_strength && standard.aq_strength < still.aq_strength);
+                assert_eq!(animation.aq_strength == 0.0, preset == H264Preset::Speed);
+                for tuned in [animation, still] {
+                    assert_eq!((tuned.rate, tuned.bframes, tuned.keyint, tuned.scenecut), (standard.rate, standard.bframes, standard.keyint, standard.scenecut));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn h264_worker_limit_keeps_the_automatic_picture_layout() {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
