@@ -1,17 +1,18 @@
-//! H.264 export with an accelerator that converts frames to 4:2:0 itself
+//! Movie exports with an accelerator that converts frames to 4:2:0 itself
 //! (`Accelerator::comp_frame_yuv420`): the file is the same as the CPU conversion's, and frames
-//! the accelerator can't take (odd sizes, crop) fall back to the RGBA path.
+//! the accelerator can't take (another size than the codec's, crop) fall back to the RGBA path.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::support::out_dir;
 use effectcraft_color::Label;
-use effectcraft_export::render_queue::{ColorDepth, OutputFormat, OutputModule, RenderSettings, TimeSpan};
+use effectcraft_export::render_queue::{Channels, CodecProfile, ColorDepth, OutputFormat, OutputModule, RenderSettings, TimeSpan, WebmVideoCodec};
 use effectcraft_export::{Job, export};
 use effectcraft_project::{Comp, ItemId, ItemKind, LayerSource, Project, Solid, build};
 use effectcraft_raster::Image;
-use effectcraft_render::{Accelerator, NoFootage, Renderer};
+use effectcraft_raster::yuv::{Codes420, Yuv420};
+use effectcraft_render::{Accelerator, NoFootage, Pending420, Renderer};
 use effectcraft_time::{FrameRate, Tick};
 
 /// Renders on the CPU; converts to 4:2:0 with the export's own function when `yuv` is set.
@@ -27,6 +28,10 @@ struct Fake {
     most_after_stop: AtomicUsize,
     /// `Accelerator::frame_end` calls: one per rendered comp frame, planes or not.
     frame_ends: AtomicUsize,
+    /// Planes started and not waited for, the most at once, and the way they were last asked for.
+    pending: AtomicUsize,
+    most_pending: AtomicUsize,
+    asked: std::sync::Mutex<Option<Yuv420>>,
 }
 
 impl Fake {
@@ -39,6 +44,9 @@ impl Fake {
             asking: AtomicUsize::new(0),
             most_after_stop: AtomicUsize::new(0),
             frame_ends: AtomicUsize::new(0),
+            pending: AtomicUsize::new(0),
+            most_pending: AtomicUsize::new(0),
+            asked: Default::default(),
         }
     }
 }
@@ -50,7 +58,7 @@ impl Accelerator for Fake {
     fn comp_frame(&self, r: &Renderer, comp: ItemId, t: Tick) -> Option<Image> {
         Some(r.comp_frame_cpu(comp, t))
     }
-    fn comp_frame_yuv420(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3]) -> Option<Vec<u8>> {
+    fn comp_frame_yuv420(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], to: Yuv420) -> Option<Pending420<'_>> {
         if !self.yuv {
             return None;
         }
@@ -63,7 +71,14 @@ impl Accelerator for Fake {
             self.asking.fetch_sub(1, Ordering::SeqCst);
             return None;
         }
-        Some(effectcraft_raster::yuv::yuv420_over(&r.comp_frame_cpu(comp, t), bg))
+        *self.asked.lock().unwrap() = Some(to);
+        let planes = to.over(&r.comp_frame_cpu(comp, t), bg);
+        let now = self.pending.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most_pending.fetch_max(now, Ordering::SeqCst);
+        Some(Pending420::new(move || {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            Some(planes)
+        }))
     }
     fn frame_end(&self) {
         self.frame_ends.fetch_add(1, Ordering::SeqCst);
@@ -96,7 +111,11 @@ fn project() -> (Project, ItemId) {
 }
 
 fn run(p: &Project, cid: ItemId, accel: Option<&dyn Accelerator>, s: &RenderSettings, path: &Path) -> Vec<u8> {
-    let om = OutputModule { bitrate_kbps: 4000, ..OutputModule::for_format(OutputFormat::H264) };
+    run_as(p, cid, accel, s, &OutputModule::for_format(OutputFormat::H264), path)
+}
+
+fn run_as(p: &Project, cid: ItemId, accel: Option<&dyn Accelerator>, s: &RenderSettings, om: &OutputModule, path: &Path) -> Vec<u8> {
+    let om = OutputModule { bitrate_kbps: 4000, ..om.clone() };
     let path = path.to_string_lossy().to_string();
     // These tests are about the accelerator's own path: no measuring against the CPU (#3335).
     let gpu = std::sync::Mutex::new(Some(effectcraft_render::Backend::Gpu));
@@ -159,18 +178,55 @@ fn frames_the_accelerator_cannot_take_fall_back_to_rgba() {
     assert!(a == c);
 }
 
-/// Above 8 bpc the colour is dithered on its way to 8 bits, which the accelerator's planes
-/// don't do: those frames take the RGBA path, so an H.264 export doesn't band (#2022).
+/// Above 8 bpc the colour is dithered on its way to 8 bits, so an H.264 export doesn't band
+/// (#2022): the accelerator is asked to dither too, and the file is the CPU's.
 #[test]
-fn renders_above_8_bpc_skip_the_planes() {
+fn planes_above_8_bpc_are_dithered() {
     let d = out_dir("h264-gpu-yuv-16bpc");
     let (p, cid) = project();
     let s = RenderSettings { time_span: TimeSpan::LengthOfComp, color_depth: ColorDepth::Bpc16, ..Default::default() };
     let yuv = Fake::new(true, false, usize::MAX);
     let a = run(&p, cid, Some(&yuv), &s, &d.join("yuv.mp4"));
     let c = run(&p, cid, None, &s, &d.join("cpu.mp4"));
-    assert_eq!(yuv.yuv_frames.load(Ordering::SeqCst), 0, "no planes asked for above 8 bpc");
+    assert_eq!(*yuv.asked.lock().unwrap(), Some(Yuv420 { codes: Codes420::Eight, dither: true }));
     assert!(a == c);
+}
+
+/// Every encoder of 4:2:0 frames gets the accelerator's planes in its own codes, one frame
+/// started while another is waited for, and writes the file it writes from CPU frames. An alpha
+/// track needs the RGBA frames. WebM frames may have odd sides.
+#[test]
+fn every_420_encoder_takes_the_accelerators_planes() {
+    let d = out_dir("gpu-yuv-formats");
+    let (mut p, cid) = project();
+    let s = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let of = |format, profile, webm_codec, channels| {
+        let mut om = OutputModule { webm_codec, channels, ..OutputModule::for_format(format) };
+        om.codec.profile = profile;
+        om
+    };
+    use {CodecProfile as P, OutputFormat as F, WebmVideoCodec as W};
+    // Enough threads for batches of more than two frames wherever the machine runs it.
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    for (name, om, codes) in [
+        ("hevc8.mp4", of(F::Hevc, P::Main, W::Vp9, Channels::Rgb), Some(Codes420::Eight)),
+        ("hevc10.mp4", of(F::Hevc, P::Main10, W::Vp9, Channels::Rgb), Some(Codes420::Ten)),
+        ("av1-8.mp4", of(F::Av1, P::Main, W::Vp9, Channels::Rgb), Some(Codes420::Eight)),
+        ("av1-10.mp4", of(F::Av1, P::Main10, W::Vp9, Channels::Rgb), Some(Codes420::Ten)),
+        ("vp9.webm", of(F::WebM, P::Main, W::Vp9, Channels::Rgb), Some(Codes420::EightMean)),
+        ("vp9-alpha.webm", of(F::WebM, P::Main, W::Vp9, Channels::Rgba), None),
+        ("av1-10.webm", of(F::WebM, P::Main10, W::Av1, Channels::Rgb), Some(Codes420::Ten)),
+    ] {
+        let side = if om.format == F::WebM { 63 } else { 64 };
+        p.comp_mut(cid).unwrap().width = side;
+        let yuv = Fake::new(true, false, usize::MAX);
+        let a = pool.install(|| run_as(&p, cid, Some(&yuv), &s, &om, &d.join(name)));
+        let c = run_as(&p, cid, None, &s, &om, &d.join(format!("cpu-{name}")));
+        assert!(a == c, "{name}: the files differ");
+        assert_eq!(*yuv.asked.lock().unwrap(), codes.map(Yuv420::from), "{name}");
+        assert_eq!(yuv.frame_ends.load(Ordering::SeqCst), 6, "{name}: every frame ends once");
+        assert_eq!(yuv.most_pending.load(Ordering::SeqCst), if codes.is_some() { 2 } else { 0 }, "{name}");
+    }
 }
 
 /// With deferred readbacks the export keeps rendering frames in passes (`Cx::frames`), never
@@ -208,7 +264,6 @@ fn frames_after_the_accelerator_stops_render_on_the_cpu() {
 #[test]
 fn webm_cancellation_discards_one_batch_of_rendered_frames() {
     use effectcraft_export::ExportError;
-    use effectcraft_export::render_queue::WebmVideoCodec;
 
     let (mut p, cid) = project();
     p.comp_mut(cid).unwrap().duration = Tick::from_seconds_f64(4.0);

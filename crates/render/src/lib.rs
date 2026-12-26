@@ -49,7 +49,7 @@ mod layers;
 mod opts;
 mod pipeline;
 
-pub use accel::{Accelerator, Backend, FrameMemory, FxStep, FxTarget};
+pub use accel::{Accelerator, Backend, FrameMemory, FxStep, FxTarget, Pending420};
 pub use footage::{
     CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, RenderRead, continuously_rasterised, is_vector_footage,
     missing_item_problem, vector_fit,

@@ -2,7 +2,7 @@
 //! → MP4 (+ AAC), ProRes and uncompressed `raw ` → MOV (+ PCM), muxed by
 //! craft-media's ISO BMFF / QuickTime writer.
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::io::Write;
 use std::sync::Arc;
 
@@ -10,6 +10,7 @@ use craft_media::isobmff::{Brand, CodecConfig, ColorInfo, FieldInfo, FourCc, Mp4
 use craft_video::prores::{ChromaFormat, Frame};
 use effectcraft_project::render_queue::{AudioFormat, Channels, FieldRender, H264Preset, OutputFormat, OutputModule, ProResProfile, ResizeQuality};
 use effectcraft_project::{BitDepth, Comp, ProjectSettings};
+use effectcraft_raster::yuv::{BLOCK, Codes420, Frame420, Planes, Yuv420, luma_chroma};
 use effectcraft_render::color::PxRect;
 use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
@@ -29,7 +30,7 @@ fn mux_err(e: impl std::fmt::Display) -> ExportError {
 
 /// What a render's frames are, as ITU-T H.273 code points, for the `colr` box and the encoders'
 /// own colour description. The matrix is BT.709, the one every encoder here converts with
-/// (`rgba_to_yuv420`, `rgba_to_yuv_10` and `rgba_to_yuv420_bits` all use the 0.2126/0.7152/0.0722
+/// (`Yuv420::convert` and `rgba_to_yuv_10` use the 0.2126/0.7152/0.0722
 /// luma). Primaries and transfer follow the render path (`Pipe::output`): only a working space
 /// converts to the output space, so unmanaged frames pass through. sRGB output keeps transfer 1
 /// rather than 13 (#340), and an alpha matte is not in the output space.
@@ -78,7 +79,9 @@ pub(crate) struct Packet {
 #[derive(Clone, Copy)]
 pub(crate) enum Input {
     Rgba8,
-    Yuv420,
+    /// 4:2:0 planes, converted on the render threads or by the accelerator.
+    Yuv420(Yuv420),
+    /// 10-bit 4:2:0 planes straight from a deep render.
     Main10,
     ProRes(ChromaFormat),
 }
@@ -89,10 +92,10 @@ pub(crate) fn encode_gop_frame(enc: &mut dyn VideoEncoder, px: &Pixels, k: u64) 
     Ok((packets, bytes))
 }
 
+/// A frame for the movie encoder.
 pub(crate) enum Pixels {
     Rgba(Vec<u8>),
-    Yuv420(Yuv420),
-    Main10(Planes),
+    Yuv420(Yuv420, Frame420),
     ProRes(craft_video::prores::Result<Frame>),
 }
 
@@ -100,8 +103,14 @@ impl Input {
     pub(crate) fn pack(self, job: &Cx, comp: &Comp, img: &effectcraft_raster::Image, channels: Channels, w: u32, h: u32) -> Pixels {
         let source = crate::deep::Source { img, channels, mode: job.output.alpha_mode, bg: comp.background };
         match self {
-            Self::Rgba8 | Self::Yuv420 => self.of_rgba8(job.pixels(img, comp, channels, w, h), w, h),
-            Self::Main10 => Pixels::Main10(Planes::main10(&source, w as usize, h as usize)),
+            Self::Rgba8 | Self::Yuv420(_) => self.of_rgba8(job.pixels(img, comp, channels, w, h), w, h),
+            Self::Main10 => {
+                let (w, h) = (w as usize, h as usize);
+                let chroma = w.div_ceil(2) * h.div_ceil(2);
+                let mut p = Planes { y: vec![0; w * h], u: vec![0; chroma], v: vec![0; chroma] };
+                source.pack::<2, 2>(w, &mut p.y, &mut p.u, &mut p.v);
+                Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p))
+            }
             Self::ProRes(chroma) => Pixels::ProRes(source.prores(w, h, chroma)),
         }
     }
@@ -109,7 +118,7 @@ impl Input {
     /// The input made from finished 8-bit pixels.
     pub(crate) fn of_rgba8(self, px: Vec<u8>, w: u32, h: u32) -> Pixels {
         match self {
-            Self::Yuv420 => Pixels::Yuv420(Yuv420::from_rgba(&px, w as usize, h as usize)),
+            Self::Yuv420(to) => Pixels::Yuv420(to, to.convert(&px, w as usize, h as usize)),
             _ => Pixels::Rgba(px),
         }
     }
@@ -127,60 +136,47 @@ impl Pixels {
             Ok(_) => None,
         }
     }
+
+    /// The 4:2:0 planes of a `w`×`h` frame for an encoder of `bits` (8 or 10).
+    pub(crate) fn planes(&self, bits: u8, w: u32, h: u32) -> Result<Cow<'_, Frame420>> {
+        let frame = match self {
+            Pixels::Yuv420(_, frame) => Cow::Borrowed(frame),
+            Pixels::Rgba(rgba) => {
+                let to = Yuv420::from(if bits > 8 { Codes420::Ten } else { Codes420::Eight });
+                Cow::Owned(to.convert(rgba, w as usize, h as usize))
+            }
+            Pixels::ProRes(_) => return Err(planes_mismatch()),
+        };
+        if matches!(*frame, Frame420::Bits10(_)) == (bits > 8) { Ok(frame) } else { Err(planes_mismatch()) }
+    }
 }
 
 impl crate::pipeline::Picture for Pixels {
     fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self> {
+        /// `frame` with `new` in place of `rect` (which covers whole chroma cells).
+        fn planes<T: Copy>(frame: &Planes<T>, new: &Planes<T>, rect: PxRect, w: u32) -> Planes<T> {
+            let half = PxRect { x0: rect.x0 / 2, y0: rect.y0 / 2, x1: rect.x1.div_ceil(2), y1: rect.y1.div_ceil(2) };
+            let plane = |old: &[T], new: &[T], rect, w| {
+                let mut out = old.to_vec();
+                crate::pipeline::patch(&mut out, new, rect, w, 1);
+                out
+            };
+            let cw = w.div_ceil(2);
+            Planes { y: plane(&frame.y, &new.y, rect, w), u: plane(&frame.u, &new.u, half, cw), v: plane(&frame.v, &new.v, half, cw) }
+        }
         match self {
             Pixels::Rgba(rgba) => rgba.patched(part, rect, w).map(Pixels::Rgba),
-            Pixels::Yuv420(frame) => {
-                // (the rectangle covers whole chroma cells)
-                let (pw, ph) = ((rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
-                let new = Yuv420::from_rgba(part, pw, ph);
-                let (ny, nu, nv) = new.slices(pw, ph);
-                let half = PxRect { x0: rect.x0 / 2, y0: rect.y0 / 2, x1: rect.x1.div_ceil(2), y1: rect.y1.div_ceil(2) };
-                let (y, u, v) = frame.slices(w as usize, frame.height(w as usize));
-                let (mut y, mut u, mut v) = (y.to_vec(), u.to_vec(), v.to_vec());
-                crate::pipeline::patch(&mut y, ny, rect, w, 1);
-                crate::pipeline::patch(&mut u, nu, half, w.div_ceil(2), 1);
-                crate::pipeline::patch(&mut v, nv, half, w.div_ceil(2), 1);
-                Some(Pixels::Yuv420(Yuv420::Planes { y, u, v }))
+            Pixels::Yuv420(to, frame) => {
+                let new = to.convert(part, (rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
+                let patched = match (frame, &new) {
+                    (Frame420::Bits8(old), Frame420::Bits8(new)) => Frame420::Bits8(planes(old, new, rect, w)),
+                    (Frame420::Bits10(old), Frame420::Bits10(new)) => Frame420::Bits10(planes(old, new, rect, w)),
+                    // (`to` made both)
+                    (old, _) => old.clone(),
+                };
+                Some(Pixels::Yuv420(*to, patched))
             }
-            Pixels::Main10(_) | Pixels::ProRes(_) => None,
-        }
-    }
-}
-
-/// BT.709 limited-range 8-bit 4:2:0 planes ([`rgba_to_yuv420`], or Y then U and V from the
-/// accelerator).
-pub(crate) enum Yuv420 {
-    Planes { y: Vec<u8>, u: Vec<u8>, v: Vec<u8> },
-    Packed(Vec<u8>),
-}
-
-impl Yuv420 {
-    fn from_rgba(rgba: &[u8], w: usize, h: usize) -> Yuv420 {
-        let (mut y, mut u, mut v) = (vec![], vec![], vec![]);
-        rgba_to_yuv420(rgba, w, h, &mut y, &mut u, &mut v);
-        Yuv420::Planes { y, u, v }
-    }
-    /// Rows of a frame `w` pixels wide.
-    fn height(&self, w: usize) -> usize {
-        match self {
-            Yuv420::Planes { y, .. } => y.len() / w.max(1),
-            // (coded 4:2:0 frames have even sides)
-            Yuv420::Packed(p) => p.len() * 2 / 3 / w.max(1),
-        }
-    }
-    fn slices(&self, w: usize, h: usize) -> (&[u8], &[u8], &[u8]) {
-        match self {
-            Yuv420::Planes { y, u, v } => (y, u, v),
-            Yuv420::Packed(p) => {
-                let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-                let (y, uv) = p.split_at(w * h);
-                let (u, v) = uv.split_at(cw * ch);
-                (y, u, v)
-            }
+            Pixels::ProRes(_) => None,
         }
     }
 }
@@ -254,15 +250,13 @@ impl VideoEncoder for H264 {
         entry
     }
     fn input(&self, _: BitDepth) -> Input {
-        Input::Yuv420
+        Input::Yuv420(Yuv420::default())
     }
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
-        let Pixels::Yuv420(p) = pixels else {
-            return Err(enc("H.264 requires 8-bit 4:2:0 planes"));
-        };
+        let frame = pixels.planes(8, self.w, self.h)?;
+        let Frame420::Bits8(p) = &*frame else { return Err(planes_mismatch()) };
         let (w, cw) = (self.w as usize, (self.w as usize).div_ceil(2));
-        let (y, u, v) = p.slices(w, self.h as usize);
-        let frame = craft_video::h264::YuvFrame { y, u, v, y_stride: w, uv_stride: cw };
+        let frame = craft_video::h264::YuvFrame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: cw };
         let ps = self.enc.try_encode(&frame, index as i64 * self.rate.den).map_err(enc)?;
         Ok(self.packets(ps))
     }
@@ -275,8 +269,10 @@ impl VideoEncoder for H264 {
     }
 }
 
-pub(crate) use effectcraft_raster::yuv::rgba_to_yuv420;
-use effectcraft_raster::yuv::{BLOCK, luma_chroma};
+/// An encoder was handed planes of another depth than it asked for.
+pub(crate) fn planes_mismatch() -> ExportError {
+    ExportError::Unsupported("this encoder takes 4:2:0 frames of another depth".into())
+}
 
 /// Mark a QuickTime sample entry when its rows still represent two fields. An odd top crop or
 /// padding swaps the field at the first stored row because the frames are woven before Crop.
@@ -669,18 +665,8 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     };
     let input = gops.first().input(job.project.settings.bit_depth);
     let render = |_: u64, img: effectcraft_raster::Image| input.pack(job, comp, &img, channels, w, h);
-    // H.264 frames the accelerator can convert itself come back as planes (12 MB instead of
-    // 133 MB of RGBA f32 read back at 4K); everything else renders and converts as before.
-    // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
-    let gpu_yuv = matches!(input, Input::Yuv420) && channels == Channels::Rgb && !job.deferred();
     let held = crate::pipeline::Held::new();
-    let make = |_: u64, px: Vec<u8>| input.of_rgba8(px, w, h);
-    let batch_frames = async |ks: Vec<u64>| -> Vec<Arc<Pixels>> {
-        job.shared(comp, ks, &held, (channels, w, h), make, async |ks| {
-            if gpu_yuv { job.h264_frames(comp, ks, w, h, |p| Pixels::Yuv420(Yuv420::Packed(p)), render) } else { job.frames(comp, ks, render).await }
-        })
-        .await
-    };
+    let batch_frames = async |ks: Vec<u64>| job.movie_frames(comp, ks, &held, (channels, w, h), input).await;
     // Read as each batch is encoded: Auto's CPU cap settles only once frames have rendered.
     let encode_cap = || if workers > 1 { window_cap(workers, window.frames as usize, job.cpu_cap()) } else { None };
     let encoded = |t| job.add_time(Stage::Encode, t);
@@ -914,7 +900,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
 
 #[cfg(test)]
 mod tests {
-    use effectcraft_raster::yuv::{UNIT8, round_pos};
+    use effectcraft_raster::yuv::{UNIT8, rgba_to_yuv420, round_pos};
 
     use super::*;
 
@@ -1203,7 +1189,7 @@ mod tests {
         let frame = src.prores(3, 3, ChromaFormat::Yuv422).unwrap();
         assert_eq!((&frame.y, &frame.cb, &frame.cr), (&y, &u, &v));
 
-        crate::hevc_av1::rgba_to_yuv420_bits(&rgba, 3, 3, 10, &mut y, &mut u, &mut v);
+        effectcraft_raster::yuv::rgba_to_yuv420_bits(&rgba, 3, 3, 10, &mut y, &mut u, &mut v);
         let (mut luma, mut cb, mut cr) = ([0; 9], [0; 4], [0; 4]);
         src.pack::<2, 2>(3, &mut luma, &mut cb, &mut cr);
         assert_eq!((luma.as_slice(), cb.as_slice(), cr.as_slice()), (y.as_slice(), u.as_slice(), v.as_slice()));

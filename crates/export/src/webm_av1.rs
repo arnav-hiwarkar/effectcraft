@@ -55,7 +55,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     let mut file = job.timed(Stage::Write, || job.create(&path))?;
     // The codes the encoder is configured with and writes in its sequence header (`hevc_av1::Av1`).
-    // Its pixel conversion, `rgba_to_yuv420_bits`, is BT.709 whatever the codes, matching their
+    // Its pixel conversion, `Yuv420::convert`, is BT.709 whatever the codes, matching their
     // matrix 1; a change to either has to keep the two in step.
     let v = video_track("V_AV1", Some(&gops.first().av1c()), rate, w, h, false, codes);
     let (head, size_pos, seg_start) = webm_head(duration_ms, &v, &audio);
@@ -81,8 +81,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let input = gops.first().input(job.project.settings.bit_depth);
     let render = |_: u64, img: effectcraft_raster::Image| input.pack(job, comp, &img, channels, w, h);
     let held = crate::pipeline::Held::new();
-    let make = |_: u64, px: Vec<u8>| input.of_rgba8(px, w, h);
-    let batch_frames = |ks| job.shared(comp, ks, &held, (channels, w, h), make, async |ks| job.frames(comp, ks, render).await);
+    let batch_frames = |ks| job.movie_frames(comp, ks, &held, (channels, w, h), input);
     let beside = Beside::shared();
     // Parallel GOPs render their own frames; a single stream renders one batch ahead.
     let parallel = gops.parallel();

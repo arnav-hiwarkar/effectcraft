@@ -1,3 +1,5 @@
+use effectcraft_raster::yuv::{Frame420, Yuv420};
+
 use super::frames::content_bounds;
 use super::fx_host::MAX_FX_DEPTH;
 use super::layers::StyledLayer;
@@ -56,6 +58,21 @@ pub struct FxStep<'x> {
     pub ctx: EffectCtx<'x>,
 }
 
+/// A frame of 4:2:0 planes an accelerator works on ([`Accelerator::comp_frame_yuv420`]): its
+/// commands are with the device, so the caller can start another frame before it waits for this one.
+pub struct Pending420<'a>(Box<dyn FnOnce() -> Option<Frame420> + Send + 'a>);
+
+impl<'a> Pending420<'a> {
+    /// A frame that `finish` waits for.
+    pub fn new(finish: impl FnOnce() -> Option<Frame420> + Send + 'a) -> Self {
+        Pending420(Box::new(finish))
+    }
+    /// Wait for the planes. `None`: the frame failed (render it on the CPU).
+    pub fn finish(self) -> Option<Frame420> {
+        (self.0)()
+    }
+}
+
 /// A GPU (or other hardware) backend for the compositor. The CPU [`Renderer`] stays the
 /// reference: an accelerator renders what it supports and returns `None` for the rest, which
 /// then runs on the CPU. Implemented by `effectcraft-gpu`.
@@ -65,12 +82,12 @@ pub trait Accelerator: Send + Sync {
     /// Render a top-level comp frame (what [`Renderer::comp_frame`] returns). `None` = not
     /// handled (the CPU renders it).
     fn comp_frame(&self, r: &Renderer, comp: ItemId, t: Tick) -> Option<Image>;
-    /// Render a top-level comp frame like [`Self::comp_frame`], composite it over `bg` and
-    /// convert it to the H.264 export's 8-bit BT.709 limited-range 4:2:0 (Y plane, then U and V
-    /// at half size; see `effectcraft_raster::yuv`). Every byte is within one level of the CPU
-    /// conversion of the same frame (a driver's arithmetic may move a value near a rounding
-    /// boundary). `None` = not handled (the caller renders and converts on the CPU).
-    fn comp_frame_yuv420(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _bg: [f32; 3]) -> Option<Vec<u8>> {
+    /// Start a top-level comp frame like [`Self::comp_frame`], composited over `bg` and converted
+    /// to an encoder's 4:2:0 planes (`to.over`). Every code is within one level of the CPU
+    /// conversion of the same frame, or four at 10 bits, where one 8-bit step of a colour is that
+    /// many codes (a driver's arithmetic may move a value near a rounding boundary). `None` = not
+    /// handled (the caller renders and converts on the CPU).
+    fn comp_frame_yuv420(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _bg: [f32; 3], _to: Yuv420) -> Option<Pending420<'_>> {
         None
     }
     /// The accelerator implements effect `id` with the CPU effect's semantics.
