@@ -16,25 +16,43 @@ use super::{Block, MAX_GROUP_BYTES, StagedWebm, Writer, frame_ms, same_picture, 
 use crate::credits::{self, Permit, Stage};
 use crate::encode::{Input, Packet, Pixels, VideoEncoder, output_codes};
 use crate::hevc_av1::Av1;
+use crate::hevc_av1::ladder::{Input as LadderInput, Scaled};
 use crate::pipeline::{Stage as Phase, resize_output};
 use crate::webm::OpusMix;
 use crate::webm_av1::Renditions;
 use crate::{Channels, Cx, ExportError, Fanout, Job, OutputFormat, OutputModule, Progress, Report, Result};
 
-fn rated(output: &OutputModule) -> bool {
-    output.format == OutputFormat::WebM
-        && output.webm_codec == WebmVideoCodec::Av1
-        && output.codec.rate_control == RateControlMode::Bitrate
-        && output.bitrate_kbps >= 50
-        && output.channels != Channels::Rgba
+fn webm_av1(output: &OutputModule) -> bool {
+    output.format == OutputFormat::WebM && output.webm_codec == WebmVideoCodec::Av1 && output.channels != Channels::Rgba
 }
 
-fn compatible(leader: &OutputModule, other: &OutputModule) -> bool {
+fn rated(output: &OutputModule) -> bool {
+    webm_av1(output) && output.codec.rate_control == RateControlMode::Bitrate && output.bitrate_kbps >= 50
+}
+
+fn compatible(leader: &OutputModule, other: &OutputModule, retained: bool) -> bool {
+    // Parallel quality GOPs and cache hits can bypass picture() entirely.
+    // Only exact video copies can consume their completed groups.
+    if leader.codec.rate_control == RateControlMode::Quality {
+        return webm_av1(leader) && webm_av1(other) && same_picture(leader, other);
+    }
     if !rated(leader) || !rated(other) {
         return false;
     }
+    if retained {
+        return same_picture(leader, other);
+    }
     let projected = OutputModule { bitrate_kbps: other.bitrate_kbps, resize: other.resize, ..leader.clone() };
     same_picture(&projected, other)
+}
+
+// A mux group can span GOPs or end mid-GOP. Only the start of the movie
+// must be a keyframe. Opus blocks may have the same timestamps as video.
+fn complete_group(rate: FrameRate, start: u64, end: u64, blocks: &[Block]) -> bool {
+    let mut video = blocks.iter().filter(|b| b.track == 1);
+    start < end
+        && (start..end).all(|k| video.next().is_some_and(|b| b.ms == frame_ms(rate, k) && (k != 0 || b.key) && !b.data.is_empty() && b.discard_ns == 0))
+        && video.next().is_none()
 }
 
 // Admission fixes the crop, channel selection, depth, colour and AV1 input
@@ -42,7 +60,7 @@ fn compatible(leader: &OutputModule, other: &OutputModule) -> bool {
 struct Scale {
     size: (u32, u32),
     quality: Option<ResizeQuality>,
-    pixels: Option<Arc<Pixels>>,
+    pixels: Arc<Scaled>,
 }
 
 struct Rung {
@@ -53,6 +71,12 @@ struct Rung {
 }
 
 impl Rung {
+    // Only a suffix can disappear. The first track in an adjacent run
+    // therefore keeps its codec history as long as any copy needs it.
+    fn same_sound(&self, other: &Self) -> bool {
+        self.share_opus == other.share_opus && self.writer.soundtrack == other.writer.soundtrack
+    }
+
     fn open(job: &Cx, output: &OutputModule, path: &str, rate: FrameRate, total: u64, track: &[u8], video: Option<usize>) -> Result<Self> {
         let writer = Writer::new(job, output, path, track, rate, total)?;
         // All rungs share a snapshot, span and admission clock. Opus always
@@ -126,7 +150,7 @@ impl Video {
             Some(slot)
         } else {
             let slot = scales.len();
-            scales.push(Scale { size: (w, h), quality, pixels: None });
+            scales.push(Scale { size: (w, h), quality, pixels: Arc::default() });
             Some(slot)
         };
         Ok(Self {
@@ -142,14 +166,13 @@ impl Video {
         })
     }
 
-    fn encode(&mut self, scales: &[Scale], pixels: &Pixels, index: u64, key: bool, limit: usize) -> Option<Packet> {
+    fn encode(&mut self, scales: &[Scale], pixels: LadderInput<'_>, index: u64, key: bool, limit: usize) -> Option<Packet> {
         let input = match self.scale {
-            Some(slot) => scales.get(slot)?.pixels.as_deref()?,
+            Some(slot) => scales.get(slot)?.pixels.input()?,
             None => pixels,
         };
-        let mut output = self.encoder.encode(input, index).ok()?;
-        let packet = output.pop()?;
-        if !output.is_empty() || packet.key != key || packet.cto != 0 || packet.data.is_empty() || packet.data.capacity() > limit {
+        let packet = self.encoder.encode_rendition(input, index)?;
+        if packet.key != key || packet.cto != 0 || packet.data.is_empty() || packet.data.capacity() > limit {
             return None;
         }
         Some(packet)
@@ -167,7 +190,7 @@ struct EncodedAudio {
 impl EncodedAudio {
     fn prepare(job: &Cx, rungs: &mut [Rung], until: Tick, last: bool, mix: &mut OpusMix) -> Option<Self> {
         let independent = |r: &Rung| !r.share_opus && r.writer.audio.enabled();
-        let count = rungs.iter().filter(|r| independent(r)).count();
+        let count = rungs.chunk_by(Rung::same_sound).filter(|run| run.first().is_some_and(independent)).count();
         if count < 2 || stopped(job) {
             return None;
         }
@@ -185,7 +208,13 @@ impl EncodedAudio {
             return None;
         }
         let mix = &*mix;
-        let tracks: Vec<_> = rungs.iter_mut().map(|r| independent(r).then_some(&mut r.writer.audio)).collect();
+        // Keep one result slot per audio run, including the leader's
+        // soundtrack and silent runs, so drain can use the same indices.
+        let tracks: Vec<_> = rungs
+            .chunk_by_mut(Rung::same_sound)
+            .filter_map(|run| run.first_mut())
+            .map(|r| independent(r).then_some(&mut r.writer.audio))
+            .collect();
         let packets = job.timed(Phase::Audio, || {
             tracks
                 .into_par_iter()
@@ -209,6 +238,8 @@ struct Ladder<'a> {
     rate: FrameRate,
     total: u64,
     seen: u64,
+    drained: u64,
+    reused_audio_groups: u64,
     scales: Vec<Scale>,
     poses: poses::Poses,
     draws: u64,
@@ -247,7 +278,12 @@ impl Ladder<'_> {
 
     fn resize(&mut self, job: &Cx, comp: &Comp, image: Image, input: Input, size: (u32, u32)) -> Image {
         for scale in &mut self.scales {
-            scale.pixels = None;
+            // Reuse the widening buffer unless a returning pose owns it.
+            if Arc::get_mut(&mut scale.pixels).is_none() {
+                scale.pixels = Arc::default();
+            }
+            let Some(packed) = Arc::get_mut(&mut scale.pixels) else { continue };
+            packed.clear();
             if stopped(job) {
                 continue;
             }
@@ -261,7 +297,8 @@ impl Ladder<'_> {
                 reconstruct::refine(&image, output);
                 self.reconstructions += 1;
             }
-            scale.pixels = Some(Arc::new(input.pack(job, comp, scaled.as_ref().unwrap_or(&image), job.output.channels, w, h)));
+            let pixels = input.pack(job, comp, scaled.as_ref().unwrap_or(&image), job.output.channels, w, h);
+            packed.set(pixels, scale.size);
             self.packs += u64::from(scaled.is_some());
         }
         if self.reconstruct_leader {
@@ -338,7 +375,10 @@ impl Renditions for Ladder<'_> {
         Ok(leader)
     }
 
-    fn picture(&mut self, job: &Cx, index: u64, pixels: &Pixels, packets: &[Packet]) {
+    fn picture(&mut self, job: &Cx, index: u64, encoder: &Av1, pixels: &Pixels, packets: &[Packet]) {
+        if self.videos.is_empty() {
+            return;
+        }
         let [leader] = packets else {
             self.truncate(0);
             return;
@@ -357,6 +397,7 @@ impl Renditions for Ladder<'_> {
             }
         }
         let width = self.workers.as_ref().map_or(1, |g| g.reserved().workers);
+        let pixels = encoder.ladder_input(pixels, index);
         let scales = &self.scales;
         let mut keep = 0;
         let mut parallel = false;
@@ -407,32 +448,59 @@ impl Renditions for Ladder<'_> {
         self.keep_videos(keep);
     }
 
-    fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block], mix: &mut OpusMix) {
+    fn drain(&mut self, job: &Cx, until: Tick, end: u64, leader: &[Block], mix: &mut OpusMix) {
         self.workers = None;
+        if self.active.is_empty() {
+            return;
+        }
+        // Observe the ordered stream after every producer, including replay.
+        // A refused rate can leave only leader copies partway through a group.
+        if end > self.total || (!self.videos.is_empty() && self.seen != end) || !job.sound() || !complete_group(self.rate, self.drained, end, leader) {
+            self.truncate(0);
+            return;
+        }
+        self.drained = end;
+        let last = end == self.total;
         let mut prepared = EncodedAudio::prepare(job, &mut self.active, until, last, mix);
         let mut keep = 0;
-        for rung in &mut self.active {
-            let video = match rung.video {
-                Some(slot) => &self.videos[slot].group[..],
-                None => leader,
-            };
-            if stopped(job) || !video.iter().any(|b| b.track == 1) {
+        'runs: for (index, run) in self.active.chunk_by_mut(Rung::same_sound).enumerate() {
+            if stopped(job) {
                 break;
             }
-            let result = if rung.share_opus {
-                // The leader has already sorted its cluster. Borrow only
-                // audio, including the one final DiscardPadding, in order.
-                job.timed(Phase::Write, || rung.writer.write_group(video, leader.iter().filter(|b| b.track == 2)))
-            } else if let Some(result) = prepared.as_mut().and_then(|batch| batch.packets.get_mut(keep)).and_then(Option::take) {
-                result.and_then(|sound| job.timed(Phase::Write, || rung.writer.write_group(video, &sound)))
+            let Some(first) = run.first_mut() else { break };
+            let sound = if first.share_opus {
+                None
             } else {
-                rung.writer.group(job, video, until, last, mix)
+                let encoded = prepared.as_mut().and_then(|batch| batch.packets.get_mut(index)).and_then(Option::take);
+                match encoded.unwrap_or_else(|| first.writer.audio_group(job, until, last, mix)) {
+                    Ok(sound) => Some(sound),
+                    Err(error) => {
+                        log::info!("AV1 ladder audio refused: {error}");
+                        break;
+                    }
+                }
             };
-            if let Err(error) = result {
-                log::info!("AV1 ladder group refused: {error}");
-                break;
+            for (copy, rung) in run.iter_mut().enumerate() {
+                let video = match rung.video {
+                    Some(slot) => &self.videos[slot].group[..],
+                    None => leader,
+                };
+                if stopped(job) || !video.iter().any(|b| b.track == 1) {
+                    break 'runs;
+                }
+                let result = job.timed(Phase::Write, || match &sound {
+                    Some(track) => rung.writer.write_group(video, track),
+                    None => rung.writer.write_group(video, leader.iter().filter(|b| b.track == 2)),
+                });
+                if let Err(error) = result {
+                    log::info!("AV1 ladder group refused: {error}");
+                    break 'runs;
+                }
+                if copy > 0 && sound.as_ref().is_some_and(|packets| !packets.is_empty()) {
+                    self.reused_audio_groups += 1;
+                }
+                keep += 1;
             }
-            keep += 1;
         }
         self.truncate(keep);
         // Keep each borrowed payload and its permit through the last writer.
@@ -441,7 +509,7 @@ impl Renditions for Ladder<'_> {
             video.mux.clear();
         }
         self.remaining = MAX_GROUP_BYTES;
-        if last && self.seen == self.total && job.sound() {
+        if last && job.sound() {
             self.poses.clear();
             self.scales.clear();
             if let Some(failed) = self.videos.iter_mut().position(|v| stopped(job) || !v.encoder.flush().is_ok_and(|tail| tail.is_empty())) {
@@ -453,7 +521,10 @@ impl Renditions for Ladder<'_> {
                 }
                 let shared = rung.video.is_none_or(|slot| self.videos[slot].first != index);
                 let kind = if shared { "shared" } else { "independent" };
-                let label = format!("AV1 ladder, {kind} {} kbps target", self.targets[index].0.bitrate_kbps);
+                let label = match job.output.codec.rate_control {
+                    RateControlMode::Quality => format!("AV1 ladder, {kind} constant quality"),
+                    RateControlMode::Bitrate => format!("AV1 ladder, {kind} {} kbps target", self.targets[index].0.bitrate_kbps),
+                };
                 match job.timed(Phase::Write, || rung.writer.finish(label, "shared WebM source")) {
                     Ok(stage) => self.ready.push(stage),
                     Err(error) => {
@@ -470,9 +541,9 @@ fn stopped(job: &Cx) -> bool {
     job.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// Render a bitrate-controlled AV1 WebM and a prefix of WebM renditions.
-/// Each output may resize directly from the same cropped source and choose
-/// its own bitrate and audio. Publish in order, then export any suffix normally.
+/// Render an AV1 WebM and a prefix of WebM renditions with independent audio.
+/// Live bitrate jobs may also vary resize and bitrate. Quality and retained
+/// jobs require identical video. Publish in order, then export any suffix normally.
 pub async fn export_av1_ladder(
     job: &Job<'_>,
     followers: &[(&OutputModule, &str)],
@@ -502,7 +573,7 @@ async fn run(
 ) -> Result<(Report, Vec<StagedWebm>)> {
     let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
     let total = job.settings.frame_count(comp);
-    let targets = targets(job, followers, total, compatible);
+    let targets = targets(job, followers, total, |leader, other| compatible(leader, other, job.options.kept.is_some()));
     // Use identical reconstruction for a leader, a follower and its solo
     // retry. Never look up ordinary encoded history for reconstructed frames.
     let superres = superres
@@ -530,6 +601,8 @@ async fn run(
         rate: job.settings.rate(comp),
         total,
         seen: 0,
+        drained: 0,
+        reused_audio_groups: 0,
         scales: vec![],
         poses: poses::Poses::new(holds, job.options.cache_budget),
         draws: 0,
@@ -553,6 +626,9 @@ async fn run(
     }
     if ladder.draws > 0 {
         report.timing.encoder.push_str(&format!(", {} ladder source draws, {} certified ladder returns", ladder.draws, ladder.poses.hits));
+    }
+    if ladder.reused_audio_groups > 0 {
+        report.timing.encoder.push_str(&format!(", {} follower Opus groups reused", ladder.reused_audio_groups));
     }
     if ladder.reconstructions > 0 {
         report.timing.encoder.push_str(&format!(", {} pre-encode back-projections", ladder.reconstructions));
@@ -657,6 +733,23 @@ mod tests {
         let (refused, draws, packs, hits) = export(true, 1);
         assert!(refused == reference);
         assert_eq!((draws, packs, hits), (full, packed, 0));
+    }
+
+    #[test]
+    fn borrowed_group_requires_one_video_per_tick_even_with_interleaved_opus() {
+        let rate = FrameRate::FPS_29_97;
+        let block = |k, track| Block { ms: frame_ms(rate, k), track, key: k == 0, data: vec![1], discard_ns: 0 };
+        let mut group = [block(0, 1), block(0, 2), block(1, 1), block(2, 1)];
+        assert!(complete_group(rate, 0, 3, &group));
+        assert!(complete_group(rate, 1, 3, &group[1..]));
+        assert!(!complete_group(rate, 0, 3, &group[..3]));
+        assert!(!complete_group(rate, 0, 2, &group));
+        group[0].key = false;
+        assert!(!complete_group(rate, 0, 3, &group));
+        group[2].ms = group[3].ms;
+        assert!(!complete_group(rate, 1, 3, &group[1..]));
+        group[3].data.clear();
+        assert!(!complete_group(rate, 2, 3, &group[3..]));
     }
 
     #[test]
