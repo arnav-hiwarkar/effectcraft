@@ -654,6 +654,8 @@ pub(crate) struct Cx<'a> {
     pub overflowed: Mutex<Vec<String>>,
     written: Mutex<out::Written>,
     hardware: std::sync::OnceLock<Result<crate::hardware::Receipt, String>>,
+    /// Set only for an eligible open refusal, never on a local submit failure.
+    pub(crate) fallback_replay: std::sync::OnceLock<()>,
     // Intra-movie replay has no relationship to the disk cache hit counter.
     repeat_plan: std::sync::OnceLock<u64>,
     repeat_loaded: std::sync::atomic::AtomicU64,
@@ -879,6 +881,7 @@ impl<'a> Cx<'a> {
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
             hardware: Default::default(),
+            fallback_replay: Default::default(),
             repeat_plan: Default::default(),
             repeat_loaded: Default::default(),
             repeat_miss: Default::default(),
@@ -955,15 +958,13 @@ impl<'a> Cx<'a> {
         self.repeat_loaded.fetch_add(frames, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// A configured provider can decline before any picture is drawn.
-    /// Only that path can install Kept for an external HEVC request.
-    /// The refusal alone is insufficient: a local first-submit failure
-    /// is also recorded as a refusal, after speculative rendering.
+    /// A refusal receipt alone is insufficient. A local first-submit
+    /// failure also produces one, after speculative rendering.
     pub(crate) fn allows_builtin_replay(&self, comp: &Comp) -> bool {
         self.job.options.hardware.is_none()
-            || (self.output.format == OutputFormat::Hevc
+            || (self.fallback_replay.get().is_some()
+                && matches!(self.output.format, OutputFormat::Hevc | OutputFormat::Av1)
                 && self.output.codec.rate_control == crate::render_queue::RateControlMode::Quality
-                && self.kept.get().is_some()
                 && matches!(self.hardware.get(), Some(Err(_)))
                 && period::fallback_sources(comp))
     }

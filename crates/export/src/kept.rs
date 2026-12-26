@@ -70,21 +70,29 @@ fn build() -> Option<u128> {
     })
 }
 
-/// Only an open refusal can arm the ordinary built-in MP4 cache.
-/// Kept::new requires strict footage and a non-deferred renderer.
+/// Only an open refusal can arm built-in MP4 reuse. A strict file job
+/// can reuse its own closed groups without a persistent cache.
 pub(crate) fn enable_fallback_history(cx: &Cx<'_>) {
     use effectcraft_project::render_queue::RenderLog;
 
-    if cx.even_groups || cx.sink.is_some() || cx.options.staged_timeline || cx.options.log == RenderLog::PlusPerFrameInfo {
+    if cfg!(target_arch = "wasm32")
+        || !crate::hardware::takes(cx.output.format)
+        || !cx.options.strict_footage
+        || cx.even_groups
+        || cx.sink.is_some()
+        || cx.options.staged_timeline
+        || cx.options.log == RenderLog::PlusPerFrameInfo
+        || effectcraft_render::passes::is_deferred(cx.job.accel)
+    {
         return;
     }
-    // The job already owns its policy, including any permission to
-    // stream complete bitrate histories from disk.
-    if crate::hardware::takes(cx.output.format)
-        && let Some(kept) = Kept::new(cx.job)
-    {
+    // A configured store keeps its own admission and spill policy. If it
+    // declines, don't use diskless replay to bypass that decision.
+    if cx.options.kept.is_some() {
+        let Some(kept) = Kept::new(cx.job) else { return };
         let _ = cx.kept.set(kept);
     }
+    let _ = cx.fallback_replay.set(());
 }
 
 /// A job's side of the cache: the source files its frames were drawn from, and counts.

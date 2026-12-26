@@ -1648,7 +1648,14 @@ fn movie_runs(job: &Cx, comp: &Comp, tracks: &MovieTracks, keyint: u32, encoder:
     // Keep the boundary even if storage is abandoned before reaching it.
     let mut fresh_end = total;
     let mut capture = None;
-    let splice = job.splice_replay;
+    // Native fallback defaults to the generated-solid proof. Explicit
+    // replay controls retain their ordinary precedence. This local choice
+    // does not opt the job into wider certificate or other codec paths.
+    let splice = job.splice_replay
+        || (job.fallback_replay.get().is_some()
+            && std::env::var_os("EFFECTCRAFT_SPLICE_REPLAY").is_none()
+            && std::env::var_os("EFFECTCRAFT_PERIOD_REPLAY").is_none()
+            && std::env::var_os("EFFECTCRAFT_TESSERA").is_none());
     // One independently decodable sample per frame. Never mix this
     // in-job packet index with the persistent history's source records.
     if fmt == OutputFormat::ProRes

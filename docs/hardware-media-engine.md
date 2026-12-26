@@ -50,7 +50,7 @@ before rendering can enable the existing software video cache. A provider that o
 successfully cannot read or populate it, even if the first frame fails locally before
 dispatch. Cancellation and uncertain writes never trigger cache replay.
 
-This applies to strict file exports with a configured disk cache. Even groups, staged
+Reuse across exports requires strict file exports with a configured disk cache. Even groups, staged
 timelines, deferred readbacks and per-frame logs stay out. H.264 and bitrate-controlled
 HEVC or AV1 require a complete matching built-in video history. A miss encodes that
 whole video in software.
@@ -81,9 +81,14 @@ the encoder settings, sample description, frame keys and source records. The hos
 handles audio, track setup and staged publication. The receipt retains the refusal and
 distinguishes partial and complete cache hits.
 
-On a cold constant-quality HEVC fallback, the existing `EFFECTCRAFT_SPLICE_REPLAY=1`
-option can reuse equal groups of generated solids in the same CPU export. This includes
-a hidden solid used directly as an alpha matte. Every sample in the group must match
+On a strict constant-quality HEVC or AV1 fallback, the CPU exporter can reuse equal
+groups of generated solids within the same movie, even without a disk cache. With
+the replay controls unset, this proof runs automatically after an eligible open
+refusal. Setting `EFFECTCRAFT_SPLICE_REPLAY`, `EFFECTCRAFT_PERIOD_REPLAY` or
+`EFFECTCRAFT_TESSERA` restores the explicitly selected replay policy. AV1 requires
+8-bit even-sized output with no hold encoder and matching sequence headers.
+
+The proof covers a hidden solid used directly as an alpha matte. Every sample in the group must match
 the source group in layer activity and position, including the hidden matte. The proof
 excludes shutter sampling, expressions, adjustments and nested mattes. The packet
 planner still checks the rate mode and closed samples. An earlier disk hit

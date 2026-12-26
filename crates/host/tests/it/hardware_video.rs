@@ -383,7 +383,16 @@ fn isolated(name: &str, kib: Option<u32>, env: &[(&str, &str)], test: impl FnOnc
             sh
         }
     };
-    child.env_remove("EFFECTCRAFT_FALLBACK_HISTORY").envs(env.iter().copied());
+    for key in [
+        "EFFECTCRAFT_FALLBACK_HISTORY",
+        "EFFECTCRAFT_SPLICE_REPLAY",
+        "EFFECTCRAFT_PERIOD_REPLAY",
+        "EFFECTCRAFT_TESSERA",
+        "EFFECTCRAFT_AV1_HOLDS",
+    ] {
+        child.env_remove(key);
+    }
+    child.envs(env.iter().copied());
     let config = tempfile::tempdir().expect("settings folder");
     let out = child.args(args).env(ALONE, name).env("EFFECTCRAFT_CONFIG_DIR", config.path()).output().expect("start the test again");
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -452,7 +461,7 @@ fn export_with_cache(
     (project, comp): (&Project, ItemId),
     kept: Option<&DiskCache>,
 ) -> Result<ExportResult, String> {
-    export_with_budget(with, om, path, stop, progress, (project, comp), (kept, None))
+    export_with_budget(with, om, path, stop, progress, (project, comp), (kept, None, kept.is_some()))
 }
 
 fn export_with_budget(
@@ -462,14 +471,14 @@ fn export_with_budget(
     stop: Option<&AtomicBool>,
     progress: &mut dyn FnMut(u64) -> bool,
     (project, comp): (&Project, ItemId),
-    (kept, cache_budget): (Option<&DiskCache>, Option<usize>),
+    (kept, cache_budget, strict_footage): (Option<&DiskCache>, Option<usize>, bool),
 ) -> Result<ExportResult, String> {
     let settings = RenderSettings { time_span: effectcraft_engine::project::render_queue::TimeSpan::LengthOfComp, ..Default::default() };
     let mut item = RenderQueueItem::new(1, comp);
     (item.settings, item.output, item.log) = (settings, om.clone(), RenderLog::ErrorsOnly);
     let path = path.to_string_lossy();
     let job = ExportJob {
-        strict_footage: kept.is_some(),
+        strict_footage,
         stop,
         project,
         footage: &effectcraft_engine::render::NoFootage,
@@ -605,7 +614,7 @@ fn streamed_fallback_keeps_the_previous_movie_on_stop_or_purge() {
         assert!(!initial.encoder.contains("streamed complete video from disk"));
         let movie = std::fs::read(&path).unwrap();
         let low = |with: &dyn Exporter, progress: &mut dyn FnMut(u64) -> bool| {
-            export_with_budget(with, &om, &path, None, progress, (&project, comp), (Some(&cache), Some(1)))
+            export_with_budget(with, &om, &path, None, progress, (&project, comp), (Some(&cache), Some(1), true))
         };
         let warm = low(&exporter, &mut |_| true).unwrap().timing.unwrap();
         assert_eq!(warm.reused_frames, FRAMES);
@@ -786,6 +795,43 @@ fn quality_fallback_remakes_only_the_changed_tail_of_a_matted_movie() {
             om.codec.rate_control = RateControlMode::Bitrate;
             assert_eq!(run(&original, &om, true).1.reused_frames, 0);
             assert_eq!(run(&changed, &om, true).1.reused_frames, 0);
+        }
+    });
+}
+
+#[test]
+fn strict_diskless_refusal_replays_only_closed_quality_groups_by_default() {
+    let name = "strict_diskless_refusal_replays_only_closed_quality_groups_by_default";
+    isolated(name, None, &[("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0")], || {
+        let (_dir, path) = earlier();
+        let (mut project, comp) = project();
+        project.comp_mut(comp).unwrap().layers.truncate(1);
+        for format in [OutputFormat::Hevc, OutputFormat::Av1] {
+            let mut om = module(format);
+            om.keyframe_interval = 5;
+            om.codec.rate_control = RateControlMode::Quality;
+            let run = |with: &dyn Exporter, strict: bool| {
+                let result = export_with_budget(with, &om, &path, None, &mut |_| true, (&project, comp), (None, None, strict)).unwrap();
+                (std::fs::read(&path).unwrap(), result.timing.unwrap())
+            };
+            let (reference, fresh) = run(&FileExporter::default(), true);
+            assert!(fresh.packet_replay.is_none());
+            let encoder = VideoHelperEncoder::from_adapters(vec![adapter(VideoProvider::Vaapi, "vaapi", "refuses")]).unwrap();
+            let exporter = HardwareExporter::new(encoder);
+            let (movie, timing) = run(&exporter, true);
+            assert!(movie == reference, "{format:?} changed the fallback movie");
+            assert_eq!(timing.movie.unwrap().choice, EncoderChoice::OpenDeclined);
+            assert_eq!(timing.reused_frames, 0);
+            let replay = timing.packet_replay.expect("diskless fallback should replay the hold");
+            assert_eq!(replay.muxed_frames, FRAMES - u64::from(om.keyframe_interval));
+            assert!(replay.first_miss.is_none());
+
+            let (loose, timing) = run(&exporter, false);
+            assert!(loose == reference && timing.packet_replay.is_none());
+            let mut disabled = helper("refuses");
+            disabled.fallback_history = false;
+            let (off, timing) = run(&HardwareExporter::new(disabled), true);
+            assert!(off == reference && timing.packet_replay.is_none());
         }
     });
 }
