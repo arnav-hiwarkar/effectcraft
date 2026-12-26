@@ -1,0 +1,30 @@
+name: Fused surface checks
+on:
+  push:
+    branches: [10wh/astra20b-gpu-convert-fused]
+permissions:
+  contents: read
+jobs:
+  surfaces:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      EFFECTCRAFT_REQUIRE_GPU: '1'
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install software Vulkan and native headers
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy mesa-vulkan-drivers libegl1 libgl1-mesa-dev libfontconfig1-dev libfreetype-dev libasound2-dev libxkbcommon-dev libwayland-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: GPU shader and direct mapping
+        run: cargo test -p effectcraft-gpu --lib yuv:: -- --nocapture
+      - name: Export admission and fallback
+        if: success() || failure()
+        run: cargo test -p effectcraft-export --lib packed_frames_overlap_in_order_and_shrink_to_one_under_pressure -- --nocapture
