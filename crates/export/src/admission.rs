@@ -192,6 +192,14 @@ pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'sta
     let frame = cost.legacy();
     let requested = rayon::current_num_threads().clamp(2, 16) as u64;
     let requested = requested.min(total).max(1);
+    // Only the private idle writer can have both a sink and a Kept
+    // stream. Its foreground reader retains ordinary mux boundaries.
+    #[cfg(not(target_arch = "wasm32"))]
+    let requested = if job.sink.is_some() && job.kept.is_some() {
+        crate::speculate::render_window(job.settings.output_size(comp), total, requested)
+    } else {
+        requested
+    };
     // A system query can start a subprocess. A single frame must run anyway.
     let free = if requested > 1 { job.free_memory() } else { None };
     // Free RAM already excludes resident caches. Leave half for their growth

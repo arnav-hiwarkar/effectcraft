@@ -206,7 +206,10 @@ points against the original planes, and refine around the best measured
 match. A nonmonotonic response can defeat a binary search.
 
 Rebuild the standalone helper for exact quality rows and quality-mode
-`vt-intent`. At open and flush it must return `hardware: true`, the matching
+`vt-intent`. Before advertising or reusing a disposable probe, the helper
+reads quality and the inactive average after that probe drains. It checks
+both again after the first live IDR, before returning the packet.
+At open and flush it must return `hardware: true`, the matching
 `vt_rate_v1` object and `vt_quality_permille`, and two additional fields.
 `vt_quality_f64_bits` is the unsigned integer bit pattern of the numeric
 [Quality](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_quality)
@@ -218,6 +221,37 @@ reordering disqualifies the trial. An older helper missing the evidence at
 open declines before submission. Failure at drain aborts publication even
 with matching sample totals. The diagnostic legacy point stays separate.
 
-These are endpoint checks. They cannot prove the quality of individual
+These are point-in-time checks. They cannot prove the quality of individual
 frames, rule out temporary drift or establish equivalence to another
 encoder's quality scale. The automatic intent estimate is still unmeasured.
+
+### Stop an impossible scalar trial early
+
+The host checks the copied packet lengths independently of the helper.
+For a capped scalar point it verifies the one-second
+[DataRateLimits](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_dataratelimits)
+budget against every rolling second, including bursts split across replies
+and the delayed tail. Each packet counts at its decode timestamp. With
+zero reorder and uniform spacing, a half-open second contains at most
+`ceil(rate[0] / rate[1])` packet starts. A packet exactly one second old
+expires before the next enters the sum. Capped scalar points requiring
+more than 65,536 retained sample lengths are unsupported.
+
+For a guarded point, reject as soon as the total exceeds 105% of the
+reference. With a peak, group the remaining packets by the same window
+length and allow even the last partial group the full one-second budget.
+If this optimistic total falls below 95%, no suffix can recover. This
+also catches impossible tables before launch. At 30000/1001 fps, 31
+pictures with a 1000-byte peak and a 2000-byte reference can still fit
+after a 900-byte opening picture. An 899-byte opener leaves at most
+1899 bytes, so the rest of this trial can be discarded. This arithmetic
+example omits real codec overhead.
+
+An early host refusal reports the observed prefix in samples and bytes,
+the quality point, and any requested reference and peak. Do not treat
+this prefix as a completed file. Budget misses end the trial without
+counting a helper crash. After input,
+the export fails and the staged movie is discarded. On success, all the
+usual drain, byte, timestamp and readback checks still apply. Early exit
+can save work on rejected candidates only. Measure the full sweep and
+report any in-flight rendering or encoding separately.

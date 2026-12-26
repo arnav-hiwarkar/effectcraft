@@ -119,7 +119,8 @@ Commands (CLI, MCP, control channel):
   default, like the 768 MiB of a 2 GiB card, stays; `EFFECTCRAFT_GPU_UPLOAD_MB` sets the budget
   in whole MiB, 0 = default, and a budget set there is kept). It
   renders one frame at a time where the memory can't be measured (Metal, WebGPU, GL, or the
-  cap turned off) and once frames have had to wait for memory. The render log names the count.
+  cap turned off) and once the job's frames have had to wait for memory (what the viewer or an
+  earlier job needed does not count). The render log names the count.
   `EFFECTCRAFT_GPU_INFLIGHT` overrides it. CPU renders have no such setting. A job on GPU
   Acceleration that renders on the CPU (it measured the CPU faster, or the GPU stopped) fits
   its CPU frames in flight into half the memory the system has free, at the size a GPU frame
