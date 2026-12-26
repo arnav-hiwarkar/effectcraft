@@ -381,22 +381,37 @@ fn main10_replays_the_same_timed_samples_across_an_interior_edit() {
 
 #[test]
 fn cold_solid_replay_with_app_caches_resumes_disk_capture_after_the_seam() {
+    cold_replay(OutputFormat::Hevc);
+}
+
+#[test]
+fn av1_cold_replay_keeps_the_edited_group_at_its_own_disk_address() {
+    cold_replay(OutputFormat::Av1);
+}
+
+fn cold_replay(format: OutputFormat) {
     use effectcraft_render::{LayerCache, disk_cache::DiskCache};
 
     let (mut project, id, _) = scene();
     project.settings.gpu_acceleration = false;
     project.comp_mut(id).unwrap().layers.truncate(1);
-    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    if format == OutputFormat::Av1 {
+        // Non-opaque input forces the general exact-pose proof instead of
+        // the opaque solid loop. Only the middle picture of B changes.
+        let pulse = &mut project.comp_mut(id).unwrap().layers[0];
+        pulse.props.prop_mut("transform/opacity").unwrap().value = effectcraft_project::Value::Scalar(71.0);
+    }
+    let mut output = OutputModule::for_format(format);
     output.codec.rate_control = RateControlMode::Quality;
     output.keyframe_interval = GROUP;
     output.audio = AudioOutput::Off;
     let settings = RenderSettings::default();
     let dir = tempfile::tempdir().unwrap();
     let disk = DiskCache::open(dir.path().join("cache"), 32 << 20).unwrap();
-    let export = |name: &str, cached: bool| {
+    let export = |name: &str, cached: bool, settings: &RenderSettings| {
         let path = dir.path().join(name);
         let layers = LayerCache::new(1 << 20);
-        let mut job = job(&project, id, &settings, &output, path.to_str().unwrap());
+        let mut job = job(&project, id, settings, &output, path.to_str().unwrap());
         if cached {
             job.accel = Some(&crate::pipeline::tests::NoAccel);
             job.options.caches = Some(crate::JobCaches { cpu: &layers, gpu: &layers });
@@ -408,23 +423,45 @@ fn cold_solid_replay_with_app_caches_resumes_disk_capture_after_the_seam() {
             RateReuse::Whole,
             false,
             Default::default(),
-            |cx| cx.splice_replay = cached,
+            |cx| {
+                cx.splice_replay = cached;
+                cx.av1_displays = None;
+                if format == OutputFormat::Av1 {
+                    cx.exact_holds = true;
+                }
+            },
             |_| {},
         ))
         .unwrap();
         disk.flush();
         (std::fs::read(path).unwrap(), report.timing)
     };
-    let (reference, _) = export("reference.mp4", false);
-    let (cold, first) = export("cold.mp4", true);
+    let (reference, _) = export("reference.mp4", false, &settings);
+    let (cold, first) = export("cold.mp4", true, &settings);
     assert!(reference == cold);
     assert_eq!(first.reused_frames, 0);
     assert!(first.encoder.contains("planned 9 frames, muxed 9"), "{}", first.encoder);
 
+    let replay = first.packet_replay.unwrap();
+    assert_eq!(replay.muxed_frames, 3 * u64::from(GROUP));
+    assert_eq!(replay.planned_frames, replay.muxed_frames);
+    assert!(replay.first_miss.is_none());
+
     // The distinct pulse follows two replayed groups and must be available
     // at its own key on a warm run. A disk hit precludes a second schedule.
-    let (warm, second) = export("warm.mp4", true);
+    if format == OutputFormat::Av1 {
+        use effectcraft_project::render_queue::TimeSpan;
+
+        let pulse = RenderSettings { time_span: TimeSpan::Custom { start: RATE.tick_of(10), end: RATE.tick_of(13) }, ..Default::default() };
+        let (expected, _) = export("pulse-fresh.mp4", false, &pulse);
+        let (actual, isolated) = export("pulse-warm.mp4", true, &pulse);
+        assert_eq!(isolated.reused_frames, u64::from(GROUP));
+        assert!(isolated.packet_replay.is_none());
+        assert!(expected == actual);
+    }
+    let (warm, second) = export("warm.mp4", true, &settings);
     assert!(reference == warm);
     assert!(second.reused_frames >= 2 * u64::from(GROUP));
+    assert!(second.packet_replay.is_none());
     assert!(!second.encoder.contains("in-movie replay"), "{}", second.encoder);
 }

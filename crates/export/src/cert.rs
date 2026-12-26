@@ -535,13 +535,13 @@ impl ExactBatch {
     pub(crate) fn for_splice(cx: &crate::Cx<'_>, frames: &[u64]) -> Option<Self> {
         use effectcraft_project::render_queue::{OutputFormat, RateControlMode};
 
-        // Only the HEVC mux path can suspend disk capture while emitting
-        // an undrawn group. Other callers must still be detached.
-        let queued_hevc = cx.splice_replay
-            && cx.output.format == OutputFormat::Hevc
+        // The shared MP4 loop seals disk capture before emitting undrawn
+        // groups. It checks stream independence and codec state before planning.
+        let queued_movie = cx.splice_replay
+            && matches!(cx.output.format, OutputFormat::Hevc | OutputFormat::Av1)
             && cx.output.codec.rate_control == RateControlMode::Quality
             && cx.job.sink.is_none();
-        if !queued_hevc && !detached(cx.job) {
+        if !queued_movie && !detached(cx.job) {
             return None;
         }
         Self::for_movie(cx, None, frames, true)

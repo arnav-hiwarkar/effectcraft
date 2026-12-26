@@ -1509,7 +1509,7 @@ fn movie_runs(job: &Cx, comp: &Comp, tracks: &MovieTracks, keyint: u32, encoder:
         && job.output.channels == Channels::Rgb
         && !job.options.staged_timeline
         && job.sink.is_none()
-        && (job.options.kept.is_none() || (fmt == OutputFormat::Hevc && runs.allows_local_splice()))
+        && (job.options.kept.is_none() || runs.allows_local_splice())
         && job.options.hardware.is_none()
         && let Some(codec) = encoder.replay_codec(keyint, job.project.settings.bit_depth)
         && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice, codec))
