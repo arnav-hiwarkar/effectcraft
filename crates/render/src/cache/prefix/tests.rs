@@ -72,6 +72,100 @@ fn planned_blur_is_shared_but_wipe_and_clock_noise_still_move() {
     }
 }
 
+fn sparse_blur() -> (Project, ItemId) {
+    let (mut p, id) = scene("ec.blur.fastbox");
+    let item = p.comp(id).unwrap().layers[0].source.item().unwrap();
+    let ItemKind::Solid(solid) = &mut p.item_mut(item).unwrap().kind else { panic!("solid") };
+    (solid.width, solid.height) = (513, 257);
+    let comp = p.comp_mut(id).unwrap();
+    let t = comp.frame_duration();
+    let layer = &mut comp.layers[0];
+    layer.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([277.5, 149.0, 0.0]);
+    layer.props.prop_mut("masks/#1/path").unwrap().value = Value::Path(ShapePath::rect([277.5, 149.0], 25.0, 13.0));
+    for path in ["effects/#1/repeatEdge", "effects/#2/repeatEdge"] {
+        layer.props.prop_mut(path).unwrap().value = Value::Bool(false);
+    }
+    layer.props.prop_mut("effects/#2/radius").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.5)), Keyframe::new(t, Value::Scalar(4.25))];
+    (p, id)
+}
+
+#[test]
+fn prepared_blur_keeps_only_the_mask_window_and_the_static_filter_margin() {
+    let (p, id) = sparse_blur();
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let r = renderer(&p, &cache, &plan);
+    let ctx = r.eval_ctx(id, Tick::ZERO).unwrap();
+    let layer = &ctx.comp.layers[0];
+    let times = [ctx.time, ctx.comp.frame_duration()];
+    r.prepare_effects(id, &times);
+    let (buf, first) = r.planned_input(&ctx, layer).unwrap();
+    let reference = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let complete = reference.layer_input(&ctx, layer, first).unwrap();
+    assert!(buf.img.data.len() * 4 < complete.img.data.len());
+    assert!(buf.offset[0] < complete.offset[0] && buf.offset[1] < complete.offset[1]);
+    let frames = times.map(|at| r.comp_frame_cpu(id, at));
+    assert_ne!(frames[0], frames[1]);
+    for (frame, at) in frames.iter().zip(times) {
+        assert_eq!(frame, &reference.comp_frame_cpu(id, at));
+    }
+}
+
+#[test]
+fn a_moving_solid_can_share_the_static_mask_before_its_first_animated_blur() {
+    let (mut p, id) = sparse_blur();
+    let comp = p.comp_mut(id).unwrap();
+    comp.enable_motion_blur = true;
+    let t = comp.frame_duration();
+    let layer = &mut comp.layers[0];
+    layer.switches.motion_blur = true;
+    layer.props.sub_mut("effects").unwrap().children.truncate(1);
+    layer.props.prop_mut("effects/#1/blurriness").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Scalar(1.5)), Keyframe::new(t + t, Value::Scalar(10.0))];
+    layer.props.prop_mut("transform/rotation").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Scalar(-8.0)), Keyframe::new(t + t, Value::Scalar(17.0))];
+    layer.props.prop_mut("transform/scale").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([110.0, 75.0, 100.0])), Keyframe::new(t + t, Value::Vec3([80.0, 130.0, 100.0]))];
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let r = renderer(&p, &cache, &plan);
+    let ctx = r.eval_ctx(id, t).unwrap();
+    let layer = &ctx.comp.layers[0];
+    let times = [Tick::ZERO, t];
+    r.prepare_effects(id, &times);
+    let (input, _) = r.planned_input(&ctx, layer).unwrap();
+    assert!(input.img.data.len() < 513 * 257 / 4);
+    assert!(r.placement(&ctx, layer, &input).matrices.len() > 1);
+    drop(input);
+
+    let rect = crate::color::PxRect { x0: 21, y0: 13, x1: 52, y1: 38 };
+    MASKED_SOURCE_BUILDS.set(0);
+    let clipped = r.comp_region(id, t, rect);
+    let frames = times.map(|at| r.comp_frame_cpu(id, at));
+    assert_eq!(MASKED_SOURCE_BUILDS.get(), 0, "neither the clip nor the full frames should rasterize the mask again");
+    assert_ne!(frames[0], frames[1]);
+    let reference = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    for (frame, at) in frames.iter().zip(times) {
+        assert_eq!(frame, &reference.comp_frame_cpu(id, at));
+    }
+    assert_eq!(clipped, frames[1].crop(21, 13, 31, 25));
+    cache.clear();
+    assert!(r.planned_input(&ctx, layer).is_none());
+    assert_eq!(r.comp_frame_cpu(id, t + t), reference.comp_frame_cpu(id, t + t));
+
+    // An animated mask cannot be baked, even with equal endpoint values.
+    let path = p.comp_mut(id).unwrap().layers[0].props.prop_mut("masks/#1/path").unwrap();
+    let moved = Value::Path(ShapePath::rect([289.0, 140.0], 25.0, 13.0));
+    path.keys = vec![Keyframe::new(Tick::ZERO, path.value.clone()), Keyframe::new(t, moved), Keyframe::new(t + t, path.value.clone())];
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let r = renderer(&p, &cache, &plan);
+    MASKED_SOURCE_BUILDS.set(0);
+    r.prepare_effects(id, &[Tick::ZERO, t + t]);
+    assert_eq!(MASKED_SOURCE_BUILDS.get(), 0, "reject a moving mask before speculative rasterization");
+    let ctx = r.eval_ctx(id, t).unwrap();
+    assert!(r.planned_input(&ctx, &ctx.comp.layers[0]).is_none());
+    assert_eq!(r.comp_frame_cpu(id, t), Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame_cpu(id, t));
+}
+
 #[test]
 fn eviction_never_pins_or_rebuilds_a_speculative_input() {
     let (p, id) = scene("ec.noise.noise");

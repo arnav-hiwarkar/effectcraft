@@ -188,7 +188,7 @@ pub trait Accelerator: Send + Sync {
         if !rect.within(img.width, img.height) || (img.width as usize).checked_mul(img.height as usize) != Some(img.data.len()) {
             return None;
         }
-        Some(img.crop(i64::from(rect.x0), i64::from(rect.y0), rect.x1 - rect.x0, rect.y1 - rect.y0))
+        Some(img.into_crop(i64::from(rect.x0), i64::from(rect.y0), rect.x1 - rect.x0, rect.y1 - rect.y0))
     }
 
     /// How many pending 4:2:0 frames fit in `budget` bytes of device buffers.

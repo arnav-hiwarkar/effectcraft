@@ -101,7 +101,7 @@ mod tests {
         image.set(3, 1, [0.0001, 0.0, 0.0, 0.0002]);
         image.set(132, 6, [0.7, f32::NAN, -0.1, 0.93]);
         image.set(131, 6, [0.1, 0.9, 0.4, f32::NAN]);
-        let cropped = crate::pipeline::crop(&image, 1, 3, 2, 2);
+        let cropped = image.crop(3, 1, 130, 6);
         let bg = [0.71, 0.09, 0.31];
         for layout in [ByteSurface::Nv12, ByteSurface::P010Le] {
             let input = Input::ByteSurface(layout);

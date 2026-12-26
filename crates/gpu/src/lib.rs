@@ -238,9 +238,10 @@ impl Gpu {
             return None;
         }
         self.ctx.check_health().map_err(|e| log::error!("gpu display: {e}")).ok()?;
+        let display = self.ctx.display_pipelines().ok()?;
         let mut e = Enc::new(&self.ctx);
         let img = walk::render(&mut e, r, comp, t)?;
-        let texture = e.display(&img);
+        let texture = e.display(&img, display);
         e.submit();
         // Reject failures observed during rendering/submission before publishing the frame.
         // A later device fault still requires the presentation host's lifecycle handling.
