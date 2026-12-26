@@ -117,13 +117,15 @@ impl Pending<'_> {
 
     fn lease(self, format: Format) -> Option<SurfaceLease> {
         let size = self.layout.surface_bytes()?;
+        let waiting = web_time::Instant::now();
         let view = self.g.queued_view(&self.map).inspect_err(|e| log::error!(target: "effectcraft_gpu", "surface map: {e}")).ok()?;
+        let wait = waiting.elapsed();
         if view.len() as u64 != size || self.g.check_health().is_err() {
             return None;
         }
         let owner = self.map.owner.clone();
         let storage = Box::new(Mapped { view, _map: Mutex::new(self.map), _release: ReturnBuffers { buffers: Some((self.slot, self.buffers)), owner } });
-        self.pipe.leased(size);
+        self.pipe.leased(size, wait);
         Some(SurfaceLease { format, size: (self.layout.w, self.layout.h), storage })
     }
 }
@@ -378,6 +380,7 @@ mod tests {
             } else {
                 assert_eq!(after.copy_bytes(), before.copy_bytes());
             }
+            assert_eq!(after.acquired_views - before.acquired_views, after.leased_frames - before.leased_frames);
             assert_eq!(after.leased_bytes - before.leased_bytes, 2 * expected.len() as u64);
             assert_eq!(after.storage_writes - before.storage_writes, after.leased_bytes - before.leased_bytes);
             assert!(before.copy_bytes() > start.copy_bytes());

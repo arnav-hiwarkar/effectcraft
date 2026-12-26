@@ -147,6 +147,8 @@ mod tests {
             assert_eq!(after.storage_writes, before.storage_writes);
             assert_eq!(after.staging_writes, before.staging_writes);
             assert!(after.map_bytes > before.map_bytes && after.held_pixels > before.held_pixels);
+            assert_eq!(after.map_requests - before.map_requests, 1);
+            assert_eq!(after.acquired_views - before.acquired_views, 1);
             let samples = 97 * 61 + 2 * 49 * 31;
             let bytes = if codes == Codes420::Ten { 2 * samples } else { samples };
             assert_eq!(after.host_reads - before.host_reads, bytes);

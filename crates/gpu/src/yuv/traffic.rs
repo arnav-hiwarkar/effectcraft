@@ -27,6 +27,13 @@ pub struct PackedTraffic {
     /// Address range requested for mapping, including abandoned maps.
     /// Do not count this as another copy.
     pub map_bytes: u64,
+    /// Maps queued, including holds and maps abandoned before consumption.
+    pub map_requests: u64,
+    /// Mapped views reached by the host copier or surface lease consumer.
+    pub acquired_views: u64,
+    /// Summed consumer time from asking for a queued view to obtaining it.
+    /// Includes polling and view creation, excludes earlier overlap and host copying.
+    pub view_wait_ns: u64,
     /// Active bytes read from the mapping and written into owned host planes.
     pub host_reads: u64,
     pub host_writes: u64,
@@ -44,6 +51,11 @@ pub struct PackedTraffic {
 }
 
 impl PackedTraffic {
+    fn acquired(&mut self, wait: std::time::Duration) {
+        self.acquired_views = self.acquired_views.saturating_add(1);
+        self.view_wait_ns = self.view_wait_ns.saturating_add(u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX));
+    }
+
     /// Explicit copy traffic on the producer side only. Count both ends
     /// of each copy. A map or lease is an address range, never a copy.
     pub fn copy_bytes(&self) -> u128 {
@@ -85,13 +97,15 @@ impl YuvPipe {
 
     pub(super) fn map_requested(&self, size: u64) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
+        t.map_requests = t.map_requests.saturating_add(1);
         t.map_bytes = t.map_bytes.saturating_add(size);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn leased(&self, size: u64) {
+    pub(super) fn leased(&self, size: u64, wait: std::time::Duration) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
         t.leased_bytes = t.leased_bytes.saturating_add(size);
+        t.acquired(wait);
         t.leased_frames = t.leased_frames.saturating_add(1);
     }
 
@@ -102,9 +116,10 @@ impl YuvPipe {
         t.copied_surface_frames = t.copied_surface_frames.saturating_add(1);
     }
 
-    pub(super) fn copied(&self, size: u64, elapsed: std::time::Duration) {
+    pub(super) fn copied(&self, size: u64, elapsed: std::time::Duration, wait: std::time::Duration) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
         t.host_copy_ns = t.host_copy_ns.saturating_add(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
+        t.acquired(wait);
         t.host_reads = t.host_reads.saturating_add(size);
         t.host_writes = t.host_writes.saturating_add(size);
     }

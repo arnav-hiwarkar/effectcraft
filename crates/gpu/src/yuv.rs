@@ -410,11 +410,13 @@ impl Pending<'_> {
     }
 
     fn finish_with<T>(self, read: impl FnOnce(&[u8], &mut u64) -> Result<T, String>) -> Option<T> {
+        let waiting = web_time::Instant::now();
         let result = self.g.read_queued(self.map, |view| {
+            let wait = waiting.elapsed();
             let mut copied = 0;
             let start = web_time::Instant::now();
             let output = read(view, &mut copied);
-            self.pipe.copied(copied, start.elapsed());
+            self.pipe.copied(copied, start.elapsed(), wait);
             output
         });
         let planes = result.map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}")).ok()?;
@@ -1139,6 +1141,8 @@ mod accel_tests {
             drop(submit());
             let cancelled = g.context().packed_movie_traffic();
             assert!(cancelled.map_bytes > before.map_bytes);
+            assert!(cancelled.map_requests > before.map_requests);
+            assert_eq!(cancelled.acquired_views, before.acquired_views);
             assert_eq!(cancelled.host_reads, before.host_reads);
             let frame = submit().finish().unwrap();
             super::tests::assert_main10(g, &frame, &img, bg);
