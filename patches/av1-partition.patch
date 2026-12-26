@@ -1,0 +1,63 @@
+--- a/crates/video/src/av1/encode/decide.rs
++++ b/crates/video/src/av1/encode/decide.rs
+@@ -399,6 +399,14 @@
+         }
+     }
+
++    /// Minimum price of one visible quadrant, including its NONE bit. Even
++    /// a forced split has at least one visible descendant. All distortions,
++    /// coefficient costs and motion-vector prices are nonnegative.
++    fn quadrant_floor(&self) -> f64 {
++        let mode = if self.intra_only { MODE_BITS_INTRA + 2.0 } else { 1.5 };
++        self.lambda * (mode + 1.0 + 1.0)
++    }
++
+     /// The best coding of the block and its cost. Where that is `limit` or more, it may be another
+     /// one that also costs as much: the caller has something better.
+     fn partition(&mut self, r: usize, c: usize, bsize: usize, parent_mv: Option<[i32; 2]>, limit: f64) -> (Node, f64) {
+@@ -422,15 +430,19 @@
+         if !can_split {
+             return (Node::Leaf(Box::new(leaf)), cost_none);
+         }
+-        // a cheap skip block rarely gains from splitting
+-        if leaf.skip && cost_none < self.lambda * 8.0 {
++        // NONE was legal, so all four child origins are visible. Even a
++        // perfect split must pay for them and the two-bit SPLIT symbol.
++        // These floors are exact binary fractions (lambda = ac_qi² / 256).
++        // Ties already go to NONE. If the caller has a tighter bound, a
++        // losing NONE is also a valid result under the partition contract.
++        let most = cost_none.min(limit);
++        if most <= 4.0 * self.quadrant_floor() + self.lambda * 2.0 {
+             return (Node::Leaf(Box::new(leaf)), cost_none);
+         }
+         let after_none = self.snapshot(r, c, n4);
+         self.restore_flags(&before, r, c, n4);
+         let pm = if leaf.is_inter { Some(leaf.mv) } else { parent_mv };
+         // (a little more than what the split may cost, for the rounding of the sums)
+-        let most = cost_none.min(limit);
+         let (node, cost_split) = self.split(r, c, sub, half, pm, most - self.lambda * 2.0 + most * 1e-12);
+         let cost_split = cost_split + self.lambda * 2.0;
+         if cost_split < cost_none {
+@@ -445,12 +457,20 @@
+     /// The block as four, given up at an infinite cost once those tried cost `limit`.
+     fn split(&mut self, r: usize, c: usize, sub: usize, half: usize, pm: Option<[i32; 2]>, limit: f64) -> (Node, f64) {
+         let mut cost = 0.0;
++        // Only reserve siblings when every origin is in bounds. A forced
++        // edge split may contain Out nodes which cost nothing.
++        let floor = if r + half < self.g.mi_rows && c + half < self.g.mi_cols { self.quadrant_floor() } else { 0.0 };
++        let mut reserve = 4.0 * floor;
+         let mut nodes = [const { Node::Out }; 4];
+         for (node, (dr, dc)) in nodes.iter_mut().zip([(0, 0), (0, half), (half, 0), (half, half)]) {
+-            if cost >= limit {
++            // Keep the existing rounding slack on the original limit,
++            // before subtracting the remaining siblings' minimum prices.
++            let remaining = limit - cost + limit.abs() * 1e-12;
++            if cost >= limit || remaining <= reserve {
+                 return (Node::Out, f64::INFINITY);
+             }
+-            let (coded, more) = self.partition(r + dr, c + dc, sub, pm, limit - cost + limit.abs() * 1e-12);
++            reserve -= floor;
++            let (coded, more) = self.partition(r + dr, c + dc, sub, pm, remaining - reserve);
+             *node = coded;
+             cost += more;
+         }
