@@ -400,7 +400,7 @@ impl Steps {
             }
             let first = tap / side * side;
             // (the last pixel is no top-left tap)
-            let edge = if step > 0.0 { (first + side).min(size as usize - 1) } else { first };
+            let edge = if step > 0.0 { first.saturating_add(side).min(size as usize - 1) } else { first };
             let n = (edge as f64 - p) * inv;
             // (one that lands on the edge is in the next square)
             let whole = n as usize;
@@ -410,7 +410,7 @@ impl Steps {
         // Positions only grow or only shrink along a row, so where the last one is in the square the
         // ones before it are too, however they were rounded.
         let end = at(n);
-        let inside = |p: f64, tap: usize, size: u32| p >= 0.0 && p as usize / side == tap / side && p as usize + 1 < size as usize;
+        let inside = |p: f64, tap: usize, size: u32| p >= 0.0 && p as usize / side == tap / side && (p as usize) < size.saturating_sub(1) as usize;
         if inside(end.x, x, size.0) && inside(end.y, y, size.1) { n } else { 0 }
     }
 }
@@ -425,7 +425,7 @@ fn sample_bilinear_fast(img: &Image, clear: &ClearTiles, x: f64, y: f64) -> Opti
     // (from 0 up the conversion rounds down; x86-64's baseline has no instruction for `floor`)
     if fx >= 0.0 && fy >= 0.0 {
         let (xi, yi) = (fx as usize, fy as usize);
-        if xi + 1 < w && yi + 1 < h {
+        if xi < w.saturating_sub(1) && yi < h.saturating_sub(1) {
             if clear.is_clear(img, xi, yi) {
                 return None;
             }
@@ -443,8 +443,14 @@ fn sample_bilinear_fast(img: &Image, clear: &ClearTiles, x: f64, y: f64) -> Opti
 /// Index range `[lo, hi)` of `i` in `0..n` for which `p0 + i·s` may lie in `[min, max]`
 /// (conservative by one step on each side; callers still check per pixel).
 fn span(p0: f64, s: f64, min: f64, max: f64, n: usize) -> (usize, usize) {
+    if !p0.is_finite() || !s.is_finite() {
+        return (0, n);
+    }
     if s.abs() < 1e-12 {
-        return if p0 >= min - 1e-9 && p0 <= max + 1e-9 { (0, n) } else { (0, 0) };
+        // Nearly vertical transforms can cross the sampling edge many
+        // columns from the origin. Use the same arithmetic as Line::place.
+        let last = p0 + s * n.saturating_sub(1) as f64;
+        return if p0.max(last) < min || p0.min(last) > max { (0, 0) } else { (0, n) };
     }
     let (a, b) = ((min - p0) / s, (max - p0) / s);
     let (a, b) = if a < b { (a, b) } else { (b, a) };
@@ -598,13 +604,18 @@ impl AffineRow<'_> {
     fn shifted(&self, y: usize) -> Option<(std::ops::Range<usize>, usize)> {
         let (lo, hi) = self.visible(y);
         let m = self.inv.0;
-        let (width, sy, dx) = (self.img.width as i64, y as i64 + m[1][2] as i64, m[0][2] as i64);
+        let sy = (y as i64).checked_add(m[1][2] as i64)?;
+        let (width, dx) = (self.img.width as i64, m[0][2] as i64);
         if lo >= hi || sy < 0 || sy >= self.img.height as i64 {
             return None;
         }
-        let from = ((self.x0 + lo) as i64).max(-dx).max(0);
-        let to = ((self.x0 + hi) as i64).min(width - dx);
-        (from < to).then(|| (from as usize..to as usize, (sy * width + from + dx) as usize))
+        let from = ((self.x0 + lo) as i64).max(dx.checked_neg()?);
+        let to = ((self.x0 + hi) as i64).min(width.saturating_sub(dx));
+        if from >= to {
+            return None;
+        }
+        let start = (sy as usize).checked_mul(self.img.width as usize)?.checked_add((from + dx) as usize)?;
+        Some((from as usize..to as usize, start))
     }
 
     /// Blend the visible source samples into destination row `y`; the columns changed.
@@ -1264,6 +1275,42 @@ pub fn resample(src: &Image, w: u32, h: u32) -> Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn near_vertical_rows_can_enter_the_filter_at_the_far_edge() {
+        let n = 4097;
+        for (origin, step) in [(-1.0 - 2e-9, 8e-13), (18.0 + 2e-9, -8e-13)] {
+            let (lo, hi) = span(origin, step, -1.0, 18.0, n);
+            for i in 0..n {
+                let p = origin + step * i as f64;
+                if (-1.0..=18.0).contains(&p) {
+                    assert!((lo..hi).contains(&i), "lost column {i} at {p}");
+                }
+            }
+            let (lo, hi) = span(origin, -step, -1.0, 18.0, n);
+            assert!(lo >= hi, "a row moving away never enters");
+        }
+    }
+
+    #[test]
+    fn saturated_inverse_translations_miss_without_wrapping_into_a_crop() {
+        let img = Image::new(19, 11);
+        for (dx, dy) in [(0.0, 1e30), (0.0, -1e30), (1e30, 0.0), (-1e30, 0.0)] {
+            let inv = Mat3::translate(vec2(dx, dy));
+            let row = AffineRow {
+                img: &img,
+                clear: None,
+                inv: &inv,
+                sampling: Sampling::Nearest,
+                opacity: 1.0,
+                levels: None,
+                x0: 1,
+                x1: 17,
+                cols: 3..15,
+            };
+            assert!(row.shifted(7).is_none());
+        }
+    }
 
     #[test]
     fn identity_warp_copies() {
