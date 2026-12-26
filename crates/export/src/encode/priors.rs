@@ -233,7 +233,10 @@ impl<'a> Producer<'a> {
             _ => None,
         };
         let mut search = search::plane(self, index, source.zip(before));
-        if index > 0 && search.is_empty() && let Some(plan) = &self.saliency {
+        if index > 0
+            && search.is_empty()
+            && let Some(plan) = &self.saliency
+        {
             search::protect(plan, pixels, self.size, index, &mut search);
         }
         let hints = Priors { index, size: self.size, source, repeated_rows, search };

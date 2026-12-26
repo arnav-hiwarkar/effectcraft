@@ -76,6 +76,7 @@ impl<'a> Plan<'a> {
                 }
                 _ => return None,
             }
+            Tick::ZERO.0.checked_sub(layer.start_time.0)?;
             let rect @ [l, t, r, b] = content_bounds(&ctx, layer)?;
             if !rect.iter().all(|n| n.is_finite()) || l >= r || t >= b {
                 return None;
@@ -267,6 +268,25 @@ mod tests {
             assert!(plan.propose(key(i), pic).unwrap().deltas(key(i)).unwrap().iter().all(|&v| v == 0));
         }
         assert!(plan.propose(key(10), &left).is_none());
+    }
+
+    #[test]
+    fn clipped_4k_bounds_preserve_text_across_overlaps_in_either_order() {
+        let key = FrameKey { index: 0, width: 3841, height: 2161 };
+        let (cols, rows) = key.grid().unwrap();
+        let text = PxRect { x0: 3839, y0: 2159, x1: 3850, y1: 2170 };
+        let card = PxRect { x0: 3808, y0: 2144, x1: 3841, y1: 2161 };
+        let mut d = vec![0; (cols * rows) as usize];
+        mark(&mut d, key, text, -2);
+        mark(&mut d, key, card, -1);
+        let mut reverse = vec![0; d.len()];
+        mark(&mut reverse, key, card, -1);
+        mark(&mut reverse, key, text, -2);
+        assert_eq!(d, reverse);
+        let last = d.len() - 1;
+        assert!(d[last] < d[last - 2] && d[last - 2] < 0 && d[last - 3] == 0);
+        assert!(d[last - cols as usize - 1] == d[last]);
+        assert!(d[..(cols * (rows - 2)) as usize].iter().all(|&q| q == 0));
     }
 
     #[test]
