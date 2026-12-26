@@ -47,7 +47,18 @@ impl<'a> HevcGuard<'a> {
     /// A shot start resets motion credit even when the caller marks it
     /// continuous. A rejected picture can be retried at the same index.
     pub fn observe(&mut self, picture: &Frame420, scene: Scene<'_>) -> Result<(), GuardError> {
+        self.observe_hold(picture, scene, 1)
+    }
+
+    /// Submit a run of identical coded pictures and identical scene evidence
+    /// starting at scene.key.index. The caller must establish identity across
+    /// the entire run, including boundary labels. Matching endpoints do not
+    /// establish a hold. Split runs at shot boundaries and evidence changes.
+    pub fn observe_hold(&mut self, picture: &Frame420, scene: Scene<'_>, frames: u64) -> Result<(), GuardError> {
         let span = self.layout.shots.get(self.shot).ok_or(GuardError::Coverage)?;
+        if frames == 0 || frames > span.frames.end - self.next.index {
+            return Err(GuardError::Coverage);
+        }
         let depth = match picture {
             Frame420::Bits8(_) => 8,
             Frame420::Bits10(_) => 10,
@@ -57,8 +68,14 @@ impl<'a> HevcGuard<'a> {
         }
         let transitions = if scene.key.index == span.frames.start || scene.boundary != Boundary::Continuous { 0 } else { self.transitions.saturating_add(1) };
         self.caps[self.shot] = scene.uniform_cap(picture, self.caps[self.shot], transitions).map_err(GuardError::Evidence)?;
-        self.transitions = transitions;
-        self.next.index += 1;
+        // Only motion credit can change within the run. It cannot decrease
+        // after the first sample, so the first cap bounds the entire run.
+        self.transitions = if scene.boundary == Boundary::Continuous {
+            transitions.saturating_add(u8::try_from(frames - 1).unwrap_or(u8::MAX))
+        } else {
+            0
+        };
+        self.next.index += frames;
         if self.next.index == span.frames.end {
             self.shot += 1;
         }
