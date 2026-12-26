@@ -136,3 +136,37 @@ fn precomp_graphics_follow_parent_trim_and_decline_retiming() {
     assert!(!retimed.at(7).unwrap().screen_only());
     assert!(retimed.at(9).unwrap().screen_only());
 }
+
+#[test]
+fn selected_proxy_replaces_child_labels_and_cancellation_returns_no_advice() {
+    use effectcraft_project::Proxy;
+    use effectcraft_project::render_queue::ProxyUse;
+    use std::sync::atomic::AtomicBool;
+
+    let rate = FrameRate::FPS_25;
+    let mut project = Project::default();
+    let size = (1920, 1080);
+    let mut child = Comp::new(size.0, size.1, rate, rate.tick_of(10));
+    let title = build::layer(&mut project, &child, "Title", LayerSource::Text, size, None);
+    child.layers.push(title);
+    let item = project.add_item("Child", Label::Red, None, ItemKind::Comp(child.into()));
+    let footage = Footage { has_video: true, width: 320, height: 180, ..Default::default() };
+    project.item_mut(item).unwrap().proxy = Some(Box::new(Proxy { footage, enabled: false }));
+    let mut parent = Comp::new(size.0, size.1, rate, rate.tick_of(10));
+    let layer = build::layer(&mut project, &parent, "Insert", LayerSource::Comp { item }, size, None);
+    parent.layers.push(layer);
+    let id = project.add_item("Parent", Label::Red, None, ItemKind::Comp(parent.into()));
+    let output = OutputModule::for_format(OutputFormat::Av1);
+    let mut settings = RenderSettings { proxy_use: ProxyUse::CurrentSettings, ..Default::default() };
+    let original = Timeline::compile(&job(&project, id, &settings, &output)).unwrap();
+    assert!(original.at(0).unwrap().contains(Class::Text));
+    settings.proxy_use = ProxyUse::UseCompOnly;
+    let stop = AtomicBool::new(false);
+    let mut source = job(&project, id, &settings, &output);
+    source.options.stop = Some(&stop);
+    let proxy = Timeline::compile(&source).unwrap().at(0).unwrap();
+    assert!(proxy.contains(Class::Footage));
+    assert!(!proxy.contains(Class::Text));
+    stop.store(true, Ordering::Relaxed);
+    assert!(Timeline::compile(&source).is_none());
+}

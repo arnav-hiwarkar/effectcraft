@@ -84,6 +84,10 @@ impl Timeline {
     /// picture size and movie length. Decline audio, cancellation, arithmetic
     /// overflow and graphs over the traversal budget without returning a prefix.
     pub fn compile(job: &Job<'_>) -> Option<Self> {
+        let cancelled = || job.options.stop.is_some_and(|stop| stop.load(Ordering::Relaxed));
+        if cancelled() {
+            return None;
+        }
         let plan = ExportPlan::compile(job).ok()?;
         let fields = matches!(plan.sample(0)?, FrameSample::Fields { .. });
         let comp = job.project.comp(job.comp)?;
@@ -103,7 +107,7 @@ impl Timeline {
             }
         }
         timeline.emit(start..walk.plan.frames(), counts);
-        Some(timeline)
+        (!cancelled()).then_some(timeline)
     }
 
     fn emit(&mut self, frames: Range<u64>, counts: [i32; ALL.len()]) {
@@ -178,7 +182,8 @@ impl Walk<'_, '_> {
             let mid = lo + (hi - lo) / 2;
             let sample = match self.plan.sample(mid)? {
                 FrameSample::Progressive(t) => t,
-                FrameSample::Fields { first, second, .. } => if second_field { second } else { first },
+                FrameSample::Fields { second, .. } if second_field => second,
+                FrameSample::Fields { first, .. } => first,
             };
             if sample < t {
                 lo = mid + 1;
@@ -299,9 +304,9 @@ impl Walk<'_, '_> {
     }
 
     fn generators(&mut self, layer: &Layer, classes: &mut Classes) -> Option<()> {
-        if let Some(styles) = layer.layer_styles().filter(|g| g.enabled) {
+        if let Some(styles) = layer.layer_styles().filter(|g| g.enabled && layer.can_have_styles()) {
             self.nodes = self.nodes.checked_sub(styles.children.len())?;
-            for style in styles.groups().filter(|g| g.enabled) {
+            for style in styles.groups().filter(|g| g.enabled && g.match_id != effectcraft_project::styles::BLENDING) {
                 classes.insert(if style.match_id == "gradientOverlay" { Class::Gradient } else { Class::Unknown });
             }
         }
