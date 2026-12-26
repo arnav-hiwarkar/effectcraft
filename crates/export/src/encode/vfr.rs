@@ -74,7 +74,7 @@ pub(super) fn plan<'a>(job: &Cx<'a>, setup: &MovieSetup<'_>) -> Option<Holds<'a>
 /// Preserve the native grid for readers that estimate it from the median
 /// sample duration. Both edges are one frame, including the final sample.
 /// The centre carries all the remaining time in one stts delta.
-fn spans(length: u8) -> [u8; 3] {
+pub(super) fn spans(length: u8) -> [u8; 3] {
     match length {
         0 | 1 => [length, 0, 0],
         2 => [1, 1, 0],

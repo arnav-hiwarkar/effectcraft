@@ -7,6 +7,7 @@ mod aac_worker;
 mod even;
 mod period_packets;
 pub(crate) mod priors;
+mod raw_holds;
 mod rows;
 mod surface;
 mod vfr;
@@ -1053,6 +1054,13 @@ fn continuing_picture(run: &[Arc<Pixels>], batch_refs: usize) -> Option<Arc<Pixe
     (Arc::strong_count(last) > batch_refs).then(|| Arc::clone(last))
 }
 
+/// Only fresh encoder output can extend retained streams and period captures.
+/// A ready sample already carries its own duration (replay or a raw MOV hold).
+enum Video<'a> {
+    Encoded(&'a [Packet], u64),
+    Ready(WriteSample<'a>),
+}
+
 /// The first batch waits for track setup. Keep a held MOV sample once even
 /// there, then borrow it once per display tick when the writer is ready.
 enum PacketRun {
@@ -1860,12 +1868,11 @@ async fn movie_attempt<'a>(
     {
         outputs.open(job, &private);
     }
-    // Both paths must feed the same successful MP4 samples to WebM. Only
-    // packets from the encoder can extend the history or period capture.
-    enum Video<'a> {
-        Encoded(&'a [Packet], u64), // frames taken so far (Stream::add)
-        Cached(WriteSample<'a>),
-    }
+    let mut holds = if stream.is_none() && companions.is_none() && !using_external && reuse.is_none() && capture.is_none() {
+        raw_holds::Holds::new(job, rate)
+    } else {
+        raw_holds::Holds::default()
+    };
     let mut write_video = |audio: &mut MovieAudio, mux: &mut Writer, video: Video<'_>, recording: &mut Option<period_packets::PeriodPackets>| -> Result<()> {
         audio.drain(job, mux)?;
         job.timed(Stage::Write, || {
@@ -1878,7 +1885,7 @@ async fn movie_attempt<'a>(
                 Ok(())
             };
             let (ps, taken) = match video {
-                Video::Cached(sample) => return emit(sample),
+                Video::Ready(sample) => return emit(sample),
                 Video::Encoded(ps, taken) => (ps, taken),
             };
             for p in ps {
@@ -1903,8 +1910,8 @@ async fn movie_attempt<'a>(
         }
         Ok(())
     };
-    for ps in pending.iter().flat_map(PacketRun::samples) {
-        write_video(&mut audio, &mut mux, Video::Encoded(ps, first_end), &mut capture)?;
+    for run in &pending {
+        holds.write(run, first_end, |video| write_video(&mut audio, &mut mux, video, &mut capture))?;
     }
     reuse = reuse.zip(seed).and_then(|(slot, rgba)| {
         let packet = pending.pop()?.into_last()?;
@@ -1916,6 +1923,7 @@ async fn movie_attempt<'a>(
     let mut i = first_end;
     loop {
         if runs.ended(i) {
+            holds.flush(|video| write_video(&mut audio, &mut mux, video, &mut capture))?;
             let tail = job.timed(Stage::Encode, || gops.first().flush())?;
             write_video(&mut audio, &mut mux, Video::Encoded(&tail, if i == total { u64::MAX } else { i + 1 }), &mut capture)?;
             if let Some(stream) = &stream {
@@ -1931,7 +1939,7 @@ async fn movie_attempt<'a>(
             fresh_end = replay_groups(job, &mut i, total, &mut capture, stream.as_ref(), |packet, taken| {
                 // Replayed packets already have a source and must never re-enter either capture.
                 let sample = WriteSample { data: &packet.data, duration: rate.den as u32, composition_offset: packet.cto, is_sync: packet.key };
-                write_video(&mut audio, &mut mux, Video::Cached(sample), &mut None)?;
+                write_video(&mut audio, &mut mux, Video::Ready(sample), &mut None)?;
                 job.wrote_replay(1);
                 audio_after(&mut audio, &mut mux, taken, &mut cursor)?;
                 st.advance(1)
@@ -1958,7 +1966,7 @@ async fn movie_attempt<'a>(
                 let taken = if p.after == u32::MAX { end } else { (start + u64::from(p.after)).saturating_sub(1) };
                 audio_after(&mut audio, &mut mux, taken.min(total), &mut cursor)?;
                 let sample = WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.offset, is_sync: p.key };
-                write_video(&mut audio, &mut mux, Video::Cached(sample), &mut None)?;
+                write_video(&mut audio, &mut mux, Video::Ready(sample), &mut None)?;
                 // A complete cached stream may be much longer than a GOP.
                 let written = index + 1;
                 if written - advanced == 64 && i + written < end {
@@ -2031,7 +2039,7 @@ async fn movie_attempt<'a>(
                         })?;
                     } else {
                         repeats.encode(gops.encoders(), &mut frames, i, cap, encoded, |run| {
-                            run.samples().try_for_each(|ps| write_video(&mut audio, &mut mux, Video::Encoded(ps, end), &mut capture))
+                            holds.write(&run, end, |video| write_video(&mut audio, &mut mux, video, &mut capture))
                         })?;
                     }
                     audio_after(&mut audio, &mut mux, end, &mut cursor)
@@ -2053,6 +2061,11 @@ async fn movie_attempt<'a>(
     #[cfg(not(target_arch = "wasm32"))]
     runs.finish_file()?;
     let bytes = job.timed(Stage::Write, || file.first.finish())?;
+    if holds.saved > 0
+        && let Some(stats) = &job.raw_mov_vfr
+    {
+        let _ = stats.set(holds.saved);
+    }
     if let Some(outputs) = companions {
         job.timed(Stage::Write, || outputs.finish_copies(file.copies, bytes));
     }
