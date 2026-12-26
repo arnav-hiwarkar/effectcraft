@@ -4,12 +4,15 @@
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [program, reference] = &args[..] else {
-        return Err("usage: vt_sweep ABSOLUTE_HELPER_PATH REFERENCE_JSON".into());
+    let usage = "usage: vt_sweep ABSOLUTE_HELPER_PATH REFERENCE_JSON [--quality-permille=700,800,...]";
+    let (program, reference, quality) = match &args[..] {
+        [program, reference] => (program, reference, None),
+        [program, reference, opt] => (program, reference, Some(opt.to_str().and_then(|s| s.strip_prefix("--quality-permille=")).ok_or(usage)?)),
+        _ => return Err(usage.into()),
     };
     let program = program.to_str().filter(|p| std::path::Path::new(p).is_absolute()).ok_or("expected an absolute helper path")?;
     let reference = reference.to_str().ok_or("expected a JSON reference row")?;
-    let rows = sweep(program, reference)?;
+    let rows = sweep(program, reference, quality)?;
     let mut out = std::io::stdout().lock();
     use std::io::Write;
     for row in rows {
@@ -24,7 +27,7 @@ fn main() -> Result<(), String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn sweep(program: &str, reference: &str) -> Result<Vec<String>, String> {
+fn sweep(program: &str, reference: &str, quality: Option<&str>) -> Result<Vec<String>, String> {
     use effectcraft_helper_host::video::vt::Point;
     use serde_json::{Value, json};
 
@@ -38,6 +41,31 @@ fn sweep(program: &str, reference: &str) -> Result<Vec<String>, String> {
     let bytes = count("match_video_bytes")?;
     if num == 0 || den == 0 {
         return Err("expected positive frame rate".into());
+    }
+
+    let table = |row: &Value| -> Result<String, String> {
+        let point: Point = serde_json::from_value(row.clone()).map_err(|e| e.to_string())?;
+        point.argument()?;
+        let table = json!({"program":program, "points":[row]});
+        Ok(format!("vt-rate-v1={table}"))
+    };
+
+    if let Some(list) = quality {
+        // Never infer Quality from the measured size. Keep each candidate
+        // isolated so the host cannot select a different point on refusal.
+        let mut seen = std::collections::BTreeSet::new();
+        row["bitrate_kbps"] = json!(0);
+        return list
+            .split(',')
+            .map(|value| {
+                let q = value.parse::<u16>().map_err(|_| "expected comma-separated VT quality points")?;
+                if !seen.insert(q) {
+                    return Err("duplicate VT quality point".into());
+                }
+                row["vt_quality_permille"] = json!(q);
+                table(&row)
+            })
+            .collect();
     }
 
     // Exact kbps is bytes * num / (125 * frames * den). Round inward at
@@ -63,10 +91,7 @@ fn sweep(program: &str, reference: &str) -> Result<Vec<String>, String> {
         row["max_frame_qp"] = json!(qp);
         for &kbps in &rates {
             row["bitrate_kbps"] = json!(kbps);
-            let point: Point = serde_json::from_value(row.clone()).map_err(|e| e.to_string())?;
-            point.argument()?;
-            let table = json!({"program":program, "points":[row]});
-            tables.push(format!("vt-rate-v1={table}"));
+            tables.push(table(&row)?);
         }
     }
     Ok(tables)
@@ -79,6 +104,36 @@ mod tests {
     use serde_json::{Value, json};
 
     #[test]
+    fn quality_candidates_keep_the_reference_and_never_mix_rate_modes() -> Result<(), String> {
+        let mut row = json!({
+            "codec":"hevc", "profile":"main10", "bit_depth":10, "width":3840, "height":2160,
+            "rate":[30000,1001], "frames":60, "keyint":60, "fallback_kbps":15000,
+            "project_quality":70, "match_video_bytes":3_003_001, "max_kbps":54000
+        });
+        let args = sweep("helper", &row.to_string(), Some("795,825"))?;
+        assert_eq!(args.len(), 2);
+        for (arg, q) in args.iter().zip([795, 825]) {
+            let raw = arg.strip_prefix("vt-rate-v1=").ok_or("missing selector")?;
+            let table: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            let mut exact = row.clone();
+            exact["bitrate_kbps"] = json!(0);
+            exact["vt_quality_permille"] = json!(q);
+            assert_eq!(table["points"], json!([exact]));
+        }
+        for invalid in ["", "0", "700,1001", "825,825", "700,"] {
+            assert!(sweep("helper", &row.to_string(), Some(invalid)).is_err());
+        }
+        for (key, value) in [("width", json!(3839)), ("bit_depth", json!(8)), ("alpha", json!(true)), ("max_frame_qp", json!(28))] {
+            let mut bad = row.clone();
+            bad[key] = value;
+            assert!(sweep("helper", &bad.to_string(), Some("825")).is_err(), "{key}");
+        }
+        row.as_object_mut().ok_or("expected object")?.remove("match_video_bytes");
+        assert!(sweep("helper", &row.to_string(), Some("825")).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn short_fractional_reference_preserves_keys_and_rounds_inward() -> Result<(), String> {
         let mut row = json!({
             "codec":"hevc", "profile":"main10", "bit_depth":10, "width":3840, "height":2160,
@@ -86,7 +141,7 @@ mod tests {
             "project_quality":70, "match_video_bytes":3_003_001, "max_kbps":54000
         });
         let mut rates = std::collections::BTreeSet::new();
-        for arg in sweep("helper", &row.to_string())? {
+        for arg in sweep("helper", &row.to_string(), None)? {
             let raw = arg.strip_prefix("vt-rate-v1=").ok_or("missing selector")?;
             let table: Calibration = serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let [point] = table.points.as_slice() else { return Err("ambiguous table".into()) };
@@ -100,7 +155,7 @@ mod tests {
         assert!(rates.iter().any(|&(_, n)| n == 18000));
         assert!(rates.iter().all(|&(_, n)| (12001..=18000).contains(&n)));
         row["match_video_bytes"] = json!(1);
-        assert!(sweep("helper", &row.to_string()).is_err());
+        assert!(sweep("helper", &row.to_string(), None).is_err());
         Ok(())
     }
 }

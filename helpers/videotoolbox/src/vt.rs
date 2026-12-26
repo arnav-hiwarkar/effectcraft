@@ -430,13 +430,16 @@ pub struct VtEncoder {
     attrs: CFRetained<CFDictionary<CFString, CFType>>,
     queue: Queue,
     limit: Option<CFRetained<CFDictionary<CFString, CFType>>>,
+    // Immutable while retained. Release before the next pool acquisition.
+    previous: Option<CFRetained<CVImageBuffer>>,
     submitted: u64,
     returned: u64,
 }
 
 // SAFETY: the session and its callback state are `Send` (see `Session`); the dictionary of source
 // buffer attributes is never mutated after creation and CoreFoundation dictionaries and
-// CoreVideo pixel buffer pools are thread-safe; the encoder is used by one thread at a time
+// CoreVideo pixel buffer pools are thread-safe. A retained source has no active base-address
+// lock and is only submitted for reading. The encoder is used by one thread at a time
 // (`&mut self`), so moving it to another thread (the export job's) is sound.
 unsafe impl Send for VtEncoder {}
 
@@ -510,7 +513,7 @@ impl VtEncoder {
         if limit.is_some() && pool.is_none() {
             return Err("the requested VT queue requires a session pixel buffer pool".into());
         }
-        let encoder = VtEncoder { session, config, pool, attrs, queue, limit, submitted: 0, returned: 0 };
+        let encoder = VtEncoder { session, config, pool, attrs, queue, limit, previous: None, submitted: 0, returned: 0 };
         encoder.confirm()?;
         let buffer = encoder.new_buffer()?;
         fill(&buffer, config, None)?;
@@ -659,6 +662,15 @@ impl VtEncoder {
         Ok(())
     }
 
+    /// Exact quality jobs must also prove that no average took precedence.
+    /// Legacy diagnostic launches only require the original Quality check.
+    pub fn quality_readback(&self, q: u16) -> Result<u64, String> {
+        let number = |key: &CFString| self.property(key).and_then(|v| v.downcast_ref::<CFNumber>()?.as_f64());
+        // SAFETY: reading an immutable framework constant.
+        let average = unsafe { kVTCompressionPropertyKey_AverageBitRate };
+        crate::rate::quality_bits(q, number(&quality_key()), number(average))
+    }
+
     fn colour_properties() -> [(&'static CFString, &'static CFString, &'static str); 3] {
         // BT.709, like the pictures we convert: written to the stream's VUI
         // SAFETY: reading immutable framework constants.
@@ -750,8 +762,18 @@ impl VtEncoder {
         if index != self.submitted {
             return Err(format!("expected input frame {}, got {index}", self.submitted));
         }
-        let buffer = self.new_buffer()?;
-        fill(&buffer, self.config, Some(input))?;
+        let retain = !matches!(input, Input::Planar(_));
+        let buffer = match input {
+            Input::Repeat => self.previous.take().ok_or("no retained surface in this job")?,
+            fresh => {
+                // Holding the last reference through new_buffer could exhaust
+                // a bounded pool even after completing every pending frame.
+                self.previous = None;
+                let buffer = self.new_buffer()?;
+                fill(&buffer, self.config, Some(fresh))?;
+                buffer
+            }
+        };
         let pts = self.timestamp(index)?;
         let duration = cm_time(i64::from(self.config.frame_duration), self.config.timescale);
         let mut flags = VTEncodeInfoFlags(0);
@@ -766,7 +788,7 @@ impl VtEncoder {
         }
         // VT retains the source for as long as it needs it. Never write it
         // again unless CoreVideo hands it out on a fresh pool acquisition.
-        drop(buffer);
+        self.previous = retain.then_some(buffer);
         self.submitted += 1;
         // Count callbacks before deciding to block. A failure in the queue
         // will be reported by drain. Never hold this mutex across a VT call.
@@ -789,6 +811,7 @@ impl VtEncoder {
         if self.session.drained {
             return Err("VideoToolbox session already drained".into());
         }
+        self.previous = None;
         // SAFETY: the session is valid; an invalid time means "all pending frames".
         require(unsafe { self.session.session.complete_frames(invalid_time()) }, "to finish the pending frames")?;
         self.session.drained = true;

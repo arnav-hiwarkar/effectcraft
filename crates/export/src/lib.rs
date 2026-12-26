@@ -67,6 +67,7 @@ pub mod resources;
 mod reuse;
 mod sequence_encode;
 mod sequence_matte;
+mod switch;
 #[doc(hidden)]
 pub use reuse::REUSE_HITS;
 pub mod shot;
