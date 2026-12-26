@@ -6,6 +6,8 @@
 //! Neither a cut nor a budget match authorizes a keyframe, splice or controller reset.
 
 mod guard;
+#[cfg(test)]
+mod tests;
 pub use guard::{GuardError, HevcGuard};
 
 use std::collections::BTreeMap;
@@ -206,6 +208,19 @@ impl<'a> ShotLayout<'a> {
         'a: 'b,
     {
         self.solve(curves, budget, 0, |_, _| Some(0)).map(|(plan, _)| plan)
+    }
+
+    /// Ranked passes supply exactly one setting per shot. Check the same
+    /// budgets without building a frontier, backtracking or cloning spans.
+    pub(crate) fn estimate_fixed(&self, curves: &[ShotCurve], budget: Budget) -> Result<Estimate, ShotError> {
+        self.validate(curves)?;
+        let mut total = Estimate::default();
+        for (shot, (span, curve)) in self.shots.iter().zip(curves).enumerate() {
+            let [point] = curve.alternatives.as_slice() else { return Err(ShotError::InvalidCurve { shot }) };
+            let bits = point.bits_within_caps(span.gops).ok_or(ShotError::Infeasible)?;
+            total = total.extend(bits, point, budget).ok_or(ShotError::Infeasible)?;
+        }
+        Ok(total)
     }
 
     fn solve<'b>(
