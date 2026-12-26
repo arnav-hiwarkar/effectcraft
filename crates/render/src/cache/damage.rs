@@ -343,6 +343,36 @@ impl<'a> Renderer<'a> {
         Some(r)
     }
 
+    /// Limit CPU composition to a fixed output crop, keeping the original canvas
+    /// coordinates for placement and sampling. Unlike damage, this has to hold
+    /// even on the first frame, and across both times of a field render.
+    pub fn clip_output(&mut self, comp: effectcraft_project::ItemId, rect: PxRect) -> bool {
+        if self.opts.backend != crate::Backend::Cpu || self.opts.roi.is_some() || self.clip.is_some() || self.depth != 0 {
+            return false;
+        }
+        let Some(comp) = self.project.comp(comp) else { return false };
+        let (w, h) = crate::frame_size(comp.width, comp.height, self.opts.scale);
+        if !rect.within(w, h) || area(rect) == 0 {
+            return false;
+        }
+        // Inspect the whole stack without evaluating it. Stay away from external
+        // reads, cross-layer sampling and adjustments that need their neighbours.
+        let local = |l: &Layer| {
+            matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text | LayerSource::Null)
+                && !l.switches.adjustment
+                && l.track_matte.is_none()
+                && !l.preserve_transparency
+                && self.bounded(l)
+                && !cache::has_expression(&l.props)
+                && (!l.switches.effects || l.effects().is_none_or(|fx| fx.groups().all(|g| !g.enabled)))
+        };
+        if !comp.layers.iter().all(local) {
+            return false;
+        }
+        self.clip = Some(rect);
+        true
+    }
+
     /// The pixels of `rect` of `comp`'s frame at `t`, as [`Renderer::comp_frame`] renders them.
     /// For a rectangle [`Renderer::damage`] gave.
     pub fn comp_region(&self, comp: effectcraft_project::ItemId, t: Tick, rect: PxRect) -> Image {

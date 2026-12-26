@@ -520,6 +520,21 @@ impl PlaneSource {
     }
 }
 
+/// Only a full canvas may enter a sink that applies the output crop itself.
+enum Sample {
+    Full(Image),
+    Output(Image),
+}
+
+impl Sample {
+    fn finish(self, cx: &Cx<'_>) -> Image {
+        match self {
+            Self::Full(img) => cx.crop_resize(img),
+            Self::Output(img) => img,
+        }
+    }
+}
+
 /// A job being exported: the job, the project with the Render Settings overrides applied, the
 /// job's layer cache and per-frame timing for the render log.
 pub(crate) struct Cx<'a> {
@@ -1035,12 +1050,28 @@ impl<'a> Cx<'a> {
         r
     }
 
-    /// A frame at `t`, and whether the CPU rendered it because the GPU was lost meanwhile.
-    async fn render_at(&self, t: Tick, on: crate::JobRenderer, reads: Option<&ReadLog>) -> (Image, bool) {
-        let mut r = self.renderer_on(on);
-        r.reads = reads;
-        // With deferred GPU readbacks (a browser worker) the frame renders in passes.
-        effectcraft_render::passes::comp_frame_noting_gpu_loss(&r, self.job.comp, t).await
+    /// Small in-bounds crops only. Padding and collapsed crops need the full
+    /// path's transparent exterior. Keep larger draws eligible for whole-canvas
+    /// optimizations that clipping disables.
+    fn clip_output(&self, r: &mut Renderer<'_>) -> Option<PxRect> {
+        let crop = &self.job.output.crop;
+        if !crop.enabled || r.opts.backend != Backend::Cpu || self.deferred() {
+            return None;
+        }
+        let comp = self.comp()?;
+        let (w, h) = self.job.settings.output_size(comp);
+        let (t, l, b, right) = crop.edges(w, h, r.opts.scale);
+        let rect = PxRect {
+            x0: l.try_into().ok()?,
+            y0: t.try_into().ok()?,
+            x1: w.checked_sub(right.try_into().ok()?)?,
+            y1: h.checked_sub(b.try_into().ok()?)?,
+        };
+        let area = u64::from(rect.x1.checked_sub(rect.x0)?) * u64::from(rect.y1.checked_sub(rect.y0)?);
+        if area > u64::from(w) * u64::from(h) / 4 {
+            return None;
+        }
+        r.clip_output(self.job.comp, rect).then_some(rect)
     }
 
     /// Whether frames render in passes (an accelerator with deferred readbacks).
@@ -1637,7 +1668,7 @@ impl<'a> Cx<'a> {
 
     async fn frame_async_on(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> Image {
         let t0 = Instant::now();
-        let img = self.crop_resize(self.render_sample(comp, i, on).await);
+        let img = self.render_sample(comp, i, on).await.finish(self);
         if let Some(ft) = &self.frame_times {
             ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, t0.elapsed().as_secs_f64()));
         }
@@ -1645,18 +1676,25 @@ impl<'a> Cx<'a> {
     }
 
     /// Keep field weaving and dependency accounting common to both output paths.
-    async fn render_sample(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> Image {
+    async fn render_sample(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> Sample {
         let gpu = on == crate::JobRenderer::Gpu && self.job.accel.is_some();
         let log = self.kept.as_ref().map(|k| k.log());
+        let mut r = self.renderer_on(on);
+        r.reads = log.as_ref();
+        let region = self.clip_output(&mut r);
+        let draw = |t| effectcraft_render::passes::comp_frame_noting_gpu_loss(&r, self.job.comp, t);
         let (img, lost) = match self.job.settings.sample(comp, i) {
-            FrameSample::Progressive(t) => self.render_at(t, on, log.as_ref()).await,
+            FrameSample::Progressive(t) => draw(t).await,
             FrameSample::Fields { first, second, upper_first } => {
-                let (a, lost) = self.render_at(first, on, log.as_ref()).await;
+                let (a, lost) = draw(first).await;
                 if second == first {
                     (a, lost)
                 } else {
-                    let (b, lost_b) = self.render_at(second, on, log.as_ref()).await;
-                    (interleave(a, &b, upper_first), lost || lost_b)
+                    let (b, lost_b) = draw(second).await;
+                    // Preserve the source row's field even when the first
+                    // retained row is the second field's local row zero.
+                    let odd_top = region.is_some_and(|rect| !rect.y0.is_multiple_of(2));
+                    (interleave(a, &b, upper_first ^ odd_top), lost || lost_b)
                 }
             }
         };
@@ -1670,7 +1708,13 @@ impl<'a> Cx<'a> {
         if lost && chose_gpu {
             self.gpu_fallback_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        img
+        if region.is_some() {
+            let (w, h) = self.job.settings.output_size(comp);
+            let size = self.job.output.frame_size(w, h, self.output_scale());
+            Sample::Output(self.resize_cropped(img, size))
+        } else {
+            Sample::Full(img)
+        }
     }
 
     /// Output frame `i` was drawn from the files of `log`.
@@ -2276,16 +2320,18 @@ impl<'a> Cx<'a> {
             (w, h),
         );
         let draw = |k, on| {
-            let img = effectcraft_render::passes::block_on(self.render_sample(comp, k, on));
-            if let Some(pixels) = program.as_ref().and_then(|p| p.run(&img, comp.background)) {
-                return pixels;
+            let sample = effectcraft_render::passes::block_on(self.render_sample(comp, k, on));
+            if let Sample::Full(img) = &sample {
+                if let Some(pixels) = program.as_ref().and_then(|p| p.run(img, comp.background)) {
+                    return pixels;
+                }
+                if let Input::Main10 { share_with_gop } = input
+                    && let Some(p) = crate::deep::sink::main10(img, comp.background, self.job.output, self.output_scale(), (w, h))
+                {
+                    return if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) };
+                }
             }
-            if let Input::Main10 { share_with_gop } = input
-                && let Some(p) = crate::deep::sink::main10(&img, comp.background, self.job.output, self.output_scale(), (w, h))
-            {
-                return if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) };
-            }
-            let img = self.crop_resize(img);
+            let img = sample.finish(self);
             if let Input::Yuv420(to) = input
                 && (img.width, img.height) == (w, h)
             {
@@ -2497,10 +2543,12 @@ impl<'a> Cx<'a> {
         let (w, h) = om.frame_size(img.width, img.height, scale);
         let (t, l, b, r) = om.crop.edges(img.width, img.height, scale);
         let img = if (t, l, b, r) == (0, 0, 0, 0) { img } else { crop(&img, t, l, b, r) };
-        if !om.resize.enabled {
-            return img;
-        }
-        if (w, h) == (img.width, img.height) {
+        self.resize_cropped(img, (w, h))
+    }
+
+    fn resize_cropped(&self, img: Image, (w, h): (u32, u32)) -> Image {
+        let om = self.job.output;
+        if !om.resize.enabled || (w, h) == (img.width, img.height) {
             return img;
         }
         resize_output(&img, w, h, om.resize.quality)
