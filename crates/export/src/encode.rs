@@ -31,6 +31,7 @@ use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
 use web_time::Instant;
 
+pub(crate) use period_packets::ReplayCodec;
 pub(crate) use surface::ByteSurface;
 
 use crate::kept::{Runs, Stream, StreamPlan};
@@ -361,7 +362,7 @@ pub(crate) trait VideoEncoder: Send {
     fn sample_entry(&self) -> SampleEntry;
     fn input(&self, depth: BitDepth) -> Input;
     /// Only immediate, closed groups with no rate history may be replayed in this movie.
-    fn repeatable_interval(&self, _depth: BitDepth) -> Option<u32> {
+    fn replay_codec(&self, _keyint: u32, _depth: BitDepth) -> Option<ReplayCodec> {
         None
     }
     /// Only before any submission. Opt in if the encoder can be made
@@ -1643,7 +1644,7 @@ fn movie_runs(job: &Cx, comp: &Comp, tracks: &MovieTracks, keyint: u32, encoder:
     // Keep the boundary even if storage is abandoned before reaching it.
     let mut fresh_end = total;
     let mut capture = None;
-    let splice = fmt == OutputFormat::Hevc && job.splice_replay;
+    let splice = job.splice_replay;
     // One independently decodable sample per frame. Never mix this
     // in-job packet index with the persistent history's source records.
     if fmt == OutputFormat::ProRes
@@ -1654,13 +1655,13 @@ fn movie_runs(job: &Cx, comp: &Comp, tracks: &MovieTracks, keyint: u32, encoder:
         && job.options.hardware.is_none()
         && !job.output.resize.enabled
         && std::env::var_os("EFFECTCRAFT_PRORES_REPLAY").is_none_or(|v| v != "0")
-        && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, 1, true))
+        && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, 1, true, ReplayCodec::ProRes))
         && let Some(end) = store.next_hit()
     {
         fresh_end = end;
         capture = Some(store);
     }
-    if fmt == OutputFormat::Hevc
+    if matches!(fmt, OutputFormat::Hevc | OutputFormat::Av1)
         && keyint > 0
         && !cfg!(target_arch = "wasm32")
         && (splice || crate::switch::Exact::PeriodReplay.on())
@@ -1675,8 +1676,8 @@ fn movie_runs(job: &Cx, comp: &Comp, tracks: &MovieTracks, keyint: u32, encoder:
         && job.sink.is_none()
         && (job.options.kept.is_none() || runs.allows_local_splice())
         && job.allows_builtin_replay(comp)
-        && encoder.repeatable_interval(job.project.settings.bit_depth) == Some(keyint)
-        && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice))
+        && let Some(codec) = encoder.replay_codec(keyint, job.project.settings.bit_depth)
+        && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice, codec))
         && let Some(end) = store.next_hit()
     {
         fresh_end = end;
@@ -2083,8 +2084,8 @@ async fn movie_attempt<'a>(
             break;
         }
         if i == fresh_end {
-            // Both eligible encoders emit immediately. No queued pictures
-            // straddle this boundary, and no delayed samples need draining.
+            // No queued pictures straddle this closed group. Admitted encoders
+            // have no delayed samples to drain at an intermediate seam.
             fresh_end = replay_groups(job, &mut i, total, &mut capture, stream.as_ref(), |packet, taken| {
                 // Replayed packets already have a source and must never re-enter either capture.
                 let sample = WriteSample { data: &packet.data, duration: rate.den as u32, composition_offset: packet.cto, is_sync: packet.key };
