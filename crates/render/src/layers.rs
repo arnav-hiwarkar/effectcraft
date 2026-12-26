@@ -1239,7 +1239,10 @@ impl<P: Stored> Colours<P> {
                 }
                 of.push(at);
             }
-            if of.len() >= all / 8 && each.len() > of.len() / 4 * 3 {
+            // Don't fill an eighth of a large band on noise. Keep the
+            // longer trial for images already showing some repetition.
+            let tried = of.len();
+            if (tried >= 1024 && each.len() > tried - tried / 64) || (tried >= all / 8 && each.len() > tried / 4 * 3) {
                 return None;
             }
         }

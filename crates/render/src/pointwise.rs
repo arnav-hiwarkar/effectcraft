@@ -90,15 +90,15 @@ pub(crate) fn independent_channels(id: &str, channel: impl FnOnce() -> u32) -> b
 fn evaluate(pipe: Pipe, steps: &[FxStep], data: Vec<Px>) -> Vec<Px> {
     let img = Image { width: data.len() as u32, height: 1, data };
     let input = Buf { img, offset: [0.0; 2], scale: 1.0 };
-    steps
-        .iter()
-        .fold(input, |part, step| {
-            let mut part = effectcraft_effects::apply(step.spec, &step.ctx, part);
-            pipe.quantize(&mut part.img);
-            part
-        })
-        .img
-        .data
+    evaluate_buf(pipe, steps, input).img.data
+}
+
+fn evaluate_buf(pipe: Pipe, steps: &[FxStep], input: Buf) -> Buf {
+    steps.iter().fold(input, |part, step| {
+        let mut part = effectcraft_effects::apply(step.spec, &step.ctx, part);
+        pipe.quantize(&mut part.img);
+        part
+    })
 }
 
 /// All opaque input codes in one ramp. A grey pixel carries three independent
@@ -343,6 +343,19 @@ pub(crate) fn apply(pipe: Pipe, steps: &[FxStep], mut buf: Buf) -> Buf {
     let split = steps.iter().position(reduces).map(|i| i + 1).filter(|&i| steps.len() - i >= 2 && !steps[i..].iter().all(independent)).unwrap_or(steps.len());
     let head = stages(pipe, &steps[..split], pixels);
     let tail = stages(pipe, &steps[split..], pixels);
+    // A single non-table effect on high-diversity footage gains nothing
+    // from copying every pixel out of and back into the layer. Probe a
+    // few small spans, then give the kernel its original allocation.
+    if steps.len() == 1
+        && matches!(head.as_slice(), [Stage { table: None, .. }])
+        && pixels.len() >= 16 * 1024
+        // Keep effects with image-sized scratch (e.g. key mattes) in bands.
+        && !steps[0].spec.id.starts_with("ec.key.")
+        && crate::cache::pointwise_effect(steps[0].spec.id)
+        && pixels.chunks_exact(pixels.len() / 4).all(|part| Colours::of(&part[..1024], 1024, 0..1024).is_none())
+    {
+        return evaluate_buf(pipe, steps, buf);
+    }
     pixels.par_chunks_mut(32 * 1024).for_each(|chunk| {
         run_stages(pipe, &head, chunk);
         if !tail.is_empty() {
