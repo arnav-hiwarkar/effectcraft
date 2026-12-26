@@ -10,9 +10,13 @@ planar transport. This experiment connects those paths.
 
 Use a native CLI render with `--gpu` and an explicit trusted
 `--video-helper`. Use a GPU-enabled project and confirm which renderer
-actually ran. Set `EFFECTCRAFT_GPU_DIRECT_MAP=1` before creating the
-headless device and `EFFECTCRAFT_GPU_SURFACE_LEASE=1` for the export.
-A supplied device must already enable MAPPABLE_PRIMARY_BUFFERS.
+actually ran. Set `EFFECTCRAFT_GPU_SURFACE_LEASE=1` for the export.
+Devices without MAPPABLE_PRIMARY_BUFFERS copy tight packed storage into
+a readback buffer and lend that mapping to the helper. To request direct
+storage mapping on a supported headless device, also set
+`EFFECTCRAFT_GPU_DIRECT_MAP=1` before device creation. Compare both
+routes on discrete GPUs. [wgpu's feature guide](https://docs.rs/wgpu/latest/wgpu/struct.Features.html#associatedconstant.MAPPABLE_PRIMARY_BUFFERS)
+warns that mapping primary buffers can be expensive on separate memory.
 The standalone host example alone does not attach a GPU.
 
 The job must report hardware use and accept the exact semiplanar layout.
@@ -35,7 +39,9 @@ view, unmaps once and only then returns the buffers to the matching pool
 generation. Cancellation discards pending buffers. A trim invalidates
 recycling without revoking an already completed picture. The common
 256 MiB pool admits at most two such slots, each charged at most 64 MiB
-including parameters. Keep room for planar input under backpressure.
+including parameters and any staging allocation. Two staged UHD P010
+pictures each need 49,766,400 bytes plus parameters. Keep room for
+planar input under backpressure.
 The opt-in queue caps lookahead at two. Record any lost overlap.
 
 The v1 host borrows the map for a synchronous exchange-file write. The
@@ -55,17 +61,23 @@ be 1.5 B/px for NV12 or 3 B/px for P010LE. At UHD those are 12,441,600
 and 24,883,200 bytes. Each full copy costs 2A. Map span, lifetime and
 held capacity add no copy by themselves.
 
-| Logical stage | Staged planar | Direct planar | Direct lease |
-|---|---:|---:|---:|
-| RGBA32F texture read | 16 | 16 | 16 |
-| Packed storage write | A | A | A |
-| Explicit staging | 2A | 0 | 0 |
-| Owned host plane copy | 2A | 2A | 0 |
-| Producer subtotal, 8-bit / 10-bit | 23.5 / 31 | 20.5 / 25 | 17.5 / 19 |
-| Host to file | 2A | 2A | 2A |
-| File to VT input or scratch | 2A | 2A | 2A |
-| VT planar scratch to CoreVideo | 2A | 2A | 0 |
-| Through VT input, 8-bit / 10-bit | 32.5 / 49 | 29.5 / 43 | 23.5 / 31 |
+| Logical stage | Staged planar | Direct planar | Staged lease | Direct lease |
+|---|---:|---:|---:|---:|
+| RGBA32F texture read | 16 | 16 | 16 | 16 |
+| Packed storage write | A | A | A | A |
+| Explicit staging | 2A | 0 | 2A | 0 |
+| Owned host plane copy | 2A | 2A | 0 | 0 |
+| Producer subtotal, 8-bit / 10-bit | 23.5 / 31 | 20.5 / 25 | 20.5 / 25 | 17.5 / 19 |
+| Host to file | 2A | 2A | 2A | 2A |
+| File to VT input or scratch | 2A | 2A | 2A | 2A |
+| VT planar scratch to CoreVideo | 2A | 2A | 0 | 0 |
+| Through VT input, 8-bit / 10-bit | 32.5 / 49 | 29.5 / 43 | 26.5 / 37 | 23.5 / 31 |
+
+For the final pixel-aligned Normal draw, compare the whole sequence
+from the backdrop onward. Both routes read the backdrop and visible
+foreground. Fusing this draw into the lease kernel also removes the
+full float canvas write and subsequent read, 32 logical bytes per pixel.
+The table assumes an already rendered canvas and excludes this saving.
 
 These are logical payload passes for the bundled VT helper. Exclude
 allocation zeroing, validation scans, control traffic, padding, driver
@@ -87,7 +99,7 @@ canvas write 5.5, canvas read and final plane write 5.5, encoder read
 
 ## Prove it wrong
 
-Compare staged planar, direct planar and direct lease on the same host
+Compare planar output and leases with and without staging on the same host
 and adapter. Alternate order for at least five cold pairs per scene.
 Keep depth, encoder, GOP, rate, quality, audio, concurrency and delivery
 settings fixed. Include startup, drain, validation and publication.
