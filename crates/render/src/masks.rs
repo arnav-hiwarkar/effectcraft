@@ -166,19 +166,33 @@ impl Axis {
 
 /// Resamples a grid coverage (`gw` wide) back to the `w x h` buffer: bilinear between the grid
 /// pixel centres (an exact copy when both steps are 1).
-fn crop(grid: &Mask, ax: Axis, ay: Axis, w: u32, h: u32) -> Mask {
+fn crop(mut grid: Mask, ax: Axis, ay: Axis, w: u32, h: u32) -> Mask {
     let (gw, gh) = (grid.width as usize, grid.height as usize);
-    let mut out = Mask::new(w, h, 0.0);
     if w == 0 || h == 0 {
-        return out;
+        return Mask::new(w, h, 0.0);
     }
     if ax.step == 1 && ay.step == 1 && ax.len(w) == Some(gw) && ay.len(h) == Some(gh) {
+        let width = w as usize;
+        let len = width * h as usize;
+        // Each destination starts at or before its source and ends before
+        // the next source row. A shutter can hold on to this allocation, so
+        // keep only modest padding and release disproportionately large grids.
+        if grid.data.capacity() <= len.saturating_add(len / 4) {
+            for y in 0..h as usize {
+                let start = (y + ay.pad) * gw + ax.pad;
+                grid.data.copy_within(start..start + width, y * width);
+            }
+            grid.data.truncate(len);
+            return Mask { width: w, height: h, data: grid.data };
+        }
+        let mut out = Mask::new(w, h, 0.0);
         let rows = grid.data.chunks_exact(gw).skip(ay.pad);
         for (dst, src) in out.data.chunks_exact_mut(w as usize).zip(rows) {
             dst.copy_from_slice(&src[ax.pad..ax.pad + dst.len()]);
         }
         return out;
     }
+    let mut out = Mask::new(w, h, 0.0);
     let at = |x: usize, y: usize| grid.data.get(y.saturating_mul(gw).saturating_add(x)).copied().unwrap_or(0.0);
     // Grid coordinate of a buffer pixel centre, as (index, fraction) on that axis.
     let map = |i: u32, a: Axis, n: usize| -> (usize, usize, f32) {
@@ -268,7 +282,7 @@ fn feathered(sp: &effectcraft_keyframe::ShapePath, m: &Mat3, (w, h): (u32, u32),
         cov = feather_mask(cov, gx.radii, gy.radii);
     }
     if grid.is_some() {
-        cov = crop(&cov, gx, gy, w, h);
+        cov = crop(cov, gx, gy, w, h);
     }
     cov
 }
@@ -355,6 +369,31 @@ mod tests {
     use effectcraft_keyframe::ShapePath;
 
     #[test]
+    fn sparse_off_layer_feather_matches_the_untrimmed_padded_passes() {
+        let (w, h) = (303, 317);
+        let sp = ShapePath::rect([-3.25, 153.75], 5.0, 29.0);
+        let path = effectcraft_path::to_kurbo(&sp);
+        // With no vertical pad the first source row overlaps its destination.
+        for feather in [[12.0, 0.0], [12.0, 4.0]] {
+            let gx = Axis::new(feather[0], false, false);
+            let gy = Axis::new(feather[1], false, false);
+            let (gw, gh) = (w + 2 * gx.pad as u32, h + 2 * gy.pad as u32);
+            let m = Mat3::translate(vec2(gx.pad as f64, gy.pad as f64));
+            let mut full = effectcraft_path::fill_coverage(std::slice::from_ref(&path), &m, gw, gh, FillRule::NonZero);
+            for (rx, ry) in gx.radii.into_iter().zip(gy.radii) {
+                full = effectcraft_raster::box_blur_mask(&full, rx, ry);
+            }
+            let actual = feathered(&sp, &Mat3::IDENTITY, (w, h), 0.0, feather, false, MAX_GRID_PX);
+            assert_eq!((actual.width, actual.height), (w, h));
+            assert!(actual.data.iter().any(|v| *v > 0.0));
+            for (y, row) in actual.data.chunks_exact(w as usize).enumerate() {
+                let start = (y + gy.pad) * gw as usize + gx.pad;
+                assert!(row.iter().zip(&full.data[start..]).all(|(a, b)| a.to_bits() == b.to_bits()), "row {y}, feather {feather:?}");
+            }
+        }
+    }
+
+    #[test]
     fn crop_removes_asymmetric_padding_and_interpolates_coarse_axes() {
         let ax = Axis { step: 1, pad: 2, radii: [0; 3] };
         let ay = Axis { pad: 1, ..ax };
@@ -362,10 +401,10 @@ mod tests {
         for (i, v) in grid.data.iter_mut().enumerate() {
             *v = i as f32 / 32.0;
         }
-        assert_eq!(crop(&grid, ax, ay, 3, 2).data, [&grid.data[9..12], &grid.data[16..19]].concat());
-        assert!(crop(&grid, ax, ay, 0, 2).data.is_empty());
-        assert!(crop(&grid, ax, ay, 3, 0).data.is_empty());
-        let coarse = crop(&grid, Axis { step: 2, ..ax }, ay, 6, 2);
+        assert_eq!(crop(grid.clone(), ax, ay, 3, 2).data, [&grid.data[9..12], &grid.data[16..19]].concat());
+        assert!(crop(grid.clone(), ax, ay, 0, 2).data.is_empty());
+        assert!(crop(grid.clone(), ax, ay, 3, 0).data.is_empty());
+        let coarse = crop(grid.clone(), Axis { step: 2, ..ax }, ay, 6, 2);
         assert_eq!(coarse.data[0], 0.25 * grid.data[8] + 0.75 * grid.data[9]);
     }
 
