@@ -555,6 +555,7 @@ pub(crate) struct ExactBatch {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MovieProof {
     Planes,
+    AvcPictures,
     Splice,
     PrivateTrack,
     // Incomplete until exposure::for_cycle refines every shutter.
@@ -574,6 +575,15 @@ impl ExactBatch {
     /// caller notes what each reused picture was drawn from.
     pub(crate) fn for_pass(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
         Self::for_movie(cx, previous, frames, MovieProof::Planes)
+    }
+
+    /// The continuous software AVC writer mixes audio separately at every
+    /// original tick. Only its picture classes may omit a proven soundtrack.
+    pub(crate) fn for_avc_movie(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
+        if cx.output.format != effectcraft_project::render_queue::OutputFormat::H264 || cx.even_groups || cx.output.resize.enabled {
+            return None;
+        }
+        Self::for_movie(cx, previous, frames, MovieProof::AvcPictures)
     }
 
     /// A complete private track never captures or consumes persistent
@@ -647,7 +657,7 @@ impl ExactBatch {
             if cancelled(job.options.stop) || comp.layers.iter().take(i).any(|l| l.id == layer.id) {
                 return None;
             }
-            if matches!(kind, MovieProof::Splice | MovieProof::PrivateTrack) && soundtrack(job, layer) {
+            if matches!(kind, MovieProof::Splice | MovieProof::PrivateTrack | MovieProof::AvcPictures) && soundtrack(job, layer) {
                 continue;
             }
             let supported = if kind == MovieProof::CycleCenters { cycle_layer(comp, layer) } else if linked { linked_layer(comp, layer) } else { independent(layer) };
@@ -668,7 +678,7 @@ impl ExactBatch {
                 _ => return None,
             };
             let tr = layer.transform()?;
-            // Use the original stack index even if splice omitted an audio layer.
+            // Use the original stack index even if the proof omitted an audio layer.
             let bit = 1u64 << (comp.layers.len() - 1 - i);
             let rotation = if linked { tr.get("rotation").filter(|p| p.is_animated()) } else { None };
             inputs.push((bit, layer, tr.get("position")?, tr.get("opacity")?, tint, rotation));

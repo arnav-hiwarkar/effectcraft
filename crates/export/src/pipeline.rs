@@ -2734,7 +2734,14 @@ impl<'a> Cx<'a> {
                 .filter(|b| matches!(b.picture.as_ref(), Pixels::Yuv420(mode, Frame420::Bits8(p)) if *mode == to && p.fits(w, h)))
                 .map(|b| (b.frame, Arc::clone(&b.picture), b.files.clone()))
         };
-        let batch = self.timed(Stage::Render, || crate::cert::ExactBatch::for_pass(self, carry.as_ref().map(|c| c.0), ks))?;
+        let batch = self.timed(Stage::Render, || {
+            let previous = carry.as_ref().map(|c| c.0);
+            if self.avc_recurrence && !self.even_groups {
+                crate::cert::ExactBatch::for_avc_movie(self, previous, ks)
+            } else {
+                crate::cert::ExactBatch::for_pass(self, previous, ks)
+            }
+        })?;
         // Consecutive holds already share one picture per run in shared().
         // Only replace its damage walk by default when recurring poses
         // eliminate at least one in three such draws. Slots are numbered

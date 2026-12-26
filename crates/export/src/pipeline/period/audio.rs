@@ -407,11 +407,15 @@ fn assert_seeks(project: &Project, id: ItemId, frames: usize, exact_holds: bool,
 fn sound_cannot_hide_picture_dependencies() {
     let (project, id, item) = scene();
     let settings = RenderSettings::default();
-    let output = OutputModule::for_format(OutputFormat::Hevc);
     let eligible = |p: &Project| {
-        let job = job(p, id, &settings, &output, "test.mp4");
-        let cx = Cx::new(&job);
-        crate::cert::ExactBatch::for_splice(&cx, &[0, 3]).is_some()
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let hevc = job(p, id, &settings, &output, "test.mp4");
+        let splice = crate::cert::ExactBatch::for_splice(&Cx::new(&hevc), &[0, 3]).is_some();
+        let output = OutputModule::for_format(OutputFormat::H264);
+        let avc = job(p, id, &settings, &output, "avc.mp4");
+        let pictures = crate::cert::ExactBatch::for_avc_movie(&Cx::new(&avc), None, &[0, 3]).is_some();
+        assert_eq!(splice, pictures);
+        splice
     };
     assert!(eligible(&project));
     let mut solo = project.clone();
@@ -501,6 +505,63 @@ fn audio_track(path: &Path, sr: u32) -> (Vec<Vec<u8>>, Vec<f32>) {
     let pcm = MediaPool::new().try_audio_samples(&footage, Tick::ZERO, samples as usize, sr).unwrap();
     assert_eq!(pcm.len(), samples as usize * 2);
     (packets, pcm)
+}
+
+#[test]
+fn continuous_avc_shares_a_returning_picture_without_repeating_the_sweep() {
+    use effectcraft_raster::yuv::Yuv420;
+    use effectcraft_render::passes::block_on;
+
+    use crate::encode::Input;
+    use crate::pipeline::Held;
+
+    let (mut project, id, _) = scene();
+    project.settings.gpu_acceleration = false;
+    let settings = RenderSettings::default();
+    let mut output = OutputModule::for_format(OutputFormat::H264);
+    output.audio = AudioOutput::On;
+    output.audio_sample_rate = 48_000;
+    let j = job(&project, id, &settings, &output, "movie.mp4");
+    let mut cx = Cx::new(&j);
+    cx.exact_holds = false;
+    cx.avc_recurrence = true;
+    let comp = cx.comp().unwrap();
+    let size = (effectcraft_project::render_queue::Channels::Rgb, comp.width, comp.height);
+    let pictures = block_on(cx.movie_frames(comp, (0..FRAMES).collect(), &Held::new(), size, Input::Yuv420(Yuv420::default())));
+    assert_eq!(pictures.len() as u64, FRAMES);
+    assert!(Arc::ptr_eq(&pictures[0], pictures.last().unwrap()));
+    assert!(pictures.iter().any(|p| !Arc::ptr_eq(p, &pictures[0])));
+
+    let dir = tempfile::tempdir().unwrap();
+    let render = |enabled| {
+        let path = dir.path().join(format!("avc-{enabled}.mp4"));
+        let j = job(&project, id, &settings, &output, path.to_str().unwrap());
+        let report = block_on(export_with_setup(
+            &j,
+            &mut |_| true,
+            RateReuse::Whole,
+            false,
+            Default::default(),
+            |cx| {
+                cx.exact_holds = false;
+                cx.avc_recurrence = enabled;
+            },
+            |_| {},
+        ))
+        .unwrap();
+        assert!(report.audio && report.timing.packet_replay.is_none());
+        assert_eq!(report.frames, FRAMES);
+        let bytes = std::fs::read(&path).unwrap();
+        let movie = open(bytes.as_slice()).unwrap();
+        let track = movie.tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap();
+        let video = track
+            .samples
+            .iter()
+            .map(|s| (s.pts, s.duration, s.is_sync, bytes[s.offset as usize..][..s.size as usize].to_vec()))
+            .collect::<Vec<_>>();
+        (track.timescale, track.edit_offset, video, audio_track(&path, 48_000))
+    };
+    assert!(render(false) == render(true), "AVC samples, presentation times or live audio changed");
 }
 
 #[test]

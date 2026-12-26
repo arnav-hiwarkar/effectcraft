@@ -10,6 +10,10 @@ for strict, settled CPU jobs with native 8-bit RGB output and no resize,
 crop, hardware provider or per-frame log. The automatic path considers
 3–64 frames and requires a returning pose that removes at least a third
 of the separate runs. Consecutive holds alone stay on the damage path.
+A plain, independent audio-only layer may accompany the artwork. Its
+audio is mixed at the original times, even for identical pictures. Video,
+proxies, solo switches and dependencies that can affect other layers
+disqualify the soundtrack exception.
 
 Set `EFFECTCRAFT_TESSERA_HOLDS=0` to disable this proof. An explicit
 `EFFECTCRAFT_TESSERA=0` also disables it unless the individual switch
