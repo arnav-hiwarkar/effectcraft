@@ -13,7 +13,7 @@ use super::opts::{Collapse3d, LayerTiming, MAX_THROUGH, RenderOpts, Through};
 use super::reads::{ReadFiles, ReadLog};
 use super::{
     Arc, AutoKey, AutoPick, AutoTicket, BlendMode, Buf, Comp, EffectCtx, EffectEnv, EvalCtx, Footage, FootageKind, FrameBlend, FrameRate, GroupKind, Image,
-    ItemId, ItemKind, Layer, LayerCache, LayerSource, Params, Project, Quality, Region, Renderer, Tick, cache, color, masks, shapes, styles, text, three_d,
+    ItemId, ItemKind, Layer, LayerCache, LayerSource, Params, Project, Quality, Region, Renderer, Tick, cache, color, masks, styles, text, three_d,
     vec2,
 };
 use effectcraft_keyframe::{Keyframe, Value};
@@ -1617,24 +1617,7 @@ impl<'a> Renderer<'a> {
                 };
                 Some(self.footage_buf(img, pf, f.width, f.height, quantized && Self::prequantized_footage(layer)))
             }
-            // (the font files go to this render's log, which `ctx` may not carry: see
-            // [`Renderer::with_reads`])
-            LayerSource::Text => {
-                // An Expression Selector evaluates per character: its results at other characters
-                // than the first are not in the layer's cache key (an amount reading a footage
-                // item's size by name, `textIndex == 1 ? 0 : footage("ref.png").width`), so the
-                // buffer is kept in memory only, never on disk (the frame's key covers them).
-                if cache::per_character_expressions(layer)
-                    && let Some(log) = self.reads
-                {
-                    log.mark_unkeyed();
-                }
-                Some(self.authored(text::render_in(&self.with_reads(ctx), layer, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer))))
-            }
-            LayerSource::Shape => layer
-                .props
-                .sub("contents")
-                .map(|c| self.authored(shapes::render_in(ctx, layer, c, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer)))),
+            LayerSource::Text | LayerSource::Shape => self.content_sample(ctx, layer, false).map(|sample| self.authored(sample.render())),
             _ => None,
         }
     }
@@ -1894,7 +1877,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// Authored colours into the working space (linear working spaces).
-    fn authored(&self, mut buf: Buf) -> Buf {
+    pub(crate) fn authored(&self, mut buf: Buf) -> Buf {
         if let Some(c) = self.pipe.authored_in() {
             color::convert(&mut buf.img, &c);
         }
