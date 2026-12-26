@@ -101,7 +101,6 @@ impl Renderer<'_> {
             || layer.track_matte.is_some()
             || self.opts.backend != Backend::Cpu
             || self.opts.roi.is_some()
-            || self.clip.is_some()
             || self.part.is_some()
             || self.depth != 0
             || !self.independent_2d(ctx, layer)
@@ -127,8 +126,9 @@ impl Renderer<'_> {
                 m.cost.used = crate::memory::tick();
                 return Some(Plan::Ready(m.image.clone()));
             }
-            // (only what the layer covers is kept: how much is known once it is drawn)
-            if !g.room_for_matte(0) {
+            // A tile may read a complete coverage image. Never publish a
+            // clipped draw under the key for the whole canvas.
+            if self.clip.is_some() || !g.room_for_matte(0) {
                 return None;
             }
         }
@@ -137,6 +137,13 @@ impl Renderer<'_> {
         }
         let owner = ctx.comp.layers.as_arcs().iter().take(256).find(|l| std::ptr::eq(Arc::as_ptr(l), layer))?;
         Some(Plan::Prepare(inputs, Arc::downgrade(owner)))
+    }
+
+    /// A previous full draw proved the coverage of this immutable layer.
+    /// Damage planning must not build the mask just to discover its extent.
+    pub(super) fn prepared_coverage_rect(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<crate::color::PxRect> {
+        let Plan::Ready(matte) = self.matte_plan(self.cache?, ctx, layer, size)? else { return None };
+        Some(matte.rect())
     }
 
     pub(crate) fn adjustment_matte(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<Arc<Coverage>> {

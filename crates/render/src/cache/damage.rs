@@ -289,15 +289,14 @@ impl<'a> Renderer<'a> {
         if layer.switches.adjustment {
             // bounded() has proved that the grade reads only the pixel below.
             // Bound its coverage, never its graded input (the whole backdrop).
-            // Use the same white source grid as make_adjustment_matte, including
-            // every shutter placement, without allocating or grading the solid.
-            if !self.independent_2d(ctx, layer)
-                || layer.track_matte.is_some()
-                || layer.masks().is_some_and(|m| !m.children.is_empty())
-                || cache::has_expression(&layer.props)
-            {
+            if !self.independent_2d(ctx, layer) || layer.track_matte.is_some() || cache::has_expression(&layer.props) {
                 return None;
             }
+            if layer.masks().is_some_and(|m| !m.children.is_empty()) {
+                return self.prepared_coverage_rect(ctx, layer, (w, h));
+            }
+            // Use the same white source grid as make_adjustment_matte, including
+            // every shutter placement, without allocating or grading the solid.
             let grid = self.solid_grid(layer)?;
             let img = Image { width: grid.width, height: grid.height, data: vec![] };
             let foot = Buf { img, scale: grid.scale, offset: [0.0; 2] };

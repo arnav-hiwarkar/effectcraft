@@ -1430,7 +1430,7 @@ pub(crate) struct Coverage {
 }
 
 impl Coverage {
-    fn rect(&self) -> color::PxRect {
+    pub(crate) fn rect(&self) -> color::PxRect {
         color::PxRect { x0: self.x, y0: self.y, x1: self.x + self.image.width, y1: self.y + self.image.height }
     }
 

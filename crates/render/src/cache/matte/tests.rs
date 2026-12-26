@@ -139,3 +139,47 @@ fn deferred_passes_jobs_and_memory_pressure_bound_reuse() {
     assert_eq!(r.adjustment_matte(&ctx, l, SIZE).unwrap(), second);
     assert_eq!(cache.bytes(), 0);
 }
+
+#[test]
+fn clipped_grades_read_complete_coverage_but_never_seed_it_from_a_tile() {
+    use crate::cache::{Damage, DrawnRects};
+    use crate::color::PxRect;
+
+    let (mut p, id) = scene();
+    let grade = &mut p.comp_mut(id).unwrap().layers[0];
+    grade.props.prop_mut("masks/#1/path").unwrap().value = Value::Path(ShapePath::rect([44.0, 24.0], 14.0, 16.0));
+    grade.props.prop_mut("masks/#1/feather").unwrap().value = Value::Vec2([2.0, 2.0]);
+    let solid = Solid { width: SIZE.0, height: SIZE.1, color: [0.3, 0.4, 0.7], pixel_aspect: 1.0 };
+    let item = p.add_item("Floor", Label::Red, None, ItemKind::Solid(solid));
+    let comp = p.comp(id).unwrap().clone();
+    let floor = build::layer(&mut p, &comp, "Floor", LayerSource::Solid { item }, SIZE, None);
+    p.comp_mut(id).unwrap().layers.push(floor);
+    let cache = LayerCache::default();
+    let r = renderer(&p, &cache);
+    let c = p.comp(id).unwrap();
+    let layer = &c.layers[0];
+    let ctx = r.ctx(id, c, Tick::ZERO);
+    let next = c.frame_duration();
+    let tile = PxRect { x0: 42, y0: 18, x1: 54, y1: 30 };
+    let clipped = Renderer { clip: Some(tile), ..r };
+    let partial = clipped.adjustment_matte(&ctx, layer, SIZE).unwrap();
+    let damage = || r.damage(id, Tick::ZERO, next, &DrawnRects::default());
+    assert_eq!(damage(), Damage::Whole);
+    let full = r.adjustment_matte(&ctx, layer, SIZE).unwrap();
+    assert_ne!(partial, full);
+    assert!(Arc::ptr_eq(&full, &clipped.adjustment_matte(&ctx.at(next), layer, SIZE).unwrap()));
+    let Damage::Rect(rect) = damage() else { panic!("expected a bounded masked adjustment") };
+    let reference = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let mut patched = reference.comp_frame(id, Tick::ZERO);
+    let whole = reference.comp_frame(id, next);
+    assert_ne!(patched, whole);
+    let part = r.comp_region(id, next, rect);
+    for (y, row) in part.data.chunks(part.width as usize).enumerate() {
+        let i = (rect.y0 as usize + y) * patched.width as usize + rect.x0 as usize;
+        patched.data[i..i + row.len()].copy_from_slice(row);
+    }
+    assert_eq!(patched, whole);
+    cache.forget_job();
+    assert_eq!(damage(), Damage::Whole);
+    assert_eq!(r.comp_region(id, next, rect), part);
+}
