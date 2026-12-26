@@ -116,19 +116,39 @@ impl Trial {
 pub(super) fn paint(bytes: &mut [u8], p: &Open, frame: usize, alternate: bool) {
     let step = p.sample_bytes() as usize;
     let width = p.width as usize;
-    let edge = width / 2 + frame % 8 * (width / 32);
-    let y = &mut bytes[..width * p.height as usize * step];
-    for (row, line) in y.chunks_exact_mut(width * step).enumerate() {
-        for (x, value) in line.iter_mut().skip(step - 1).step_by(step).enumerate() {
-            *value = if alternate && frame >= PREFIX {
-                96
-            } else if x < width / 2 {
-                32 + (((x * 37) ^ (row * 73) ^ (x * row)) % 192) as u8
-            } else if x < edge {
-                210
-            } else {
-                48
-            };
+    let half = width / 2;
+    let stride = width * step;
+    let y = &mut bytes[..stride * p.height as usize];
+    // The pipe writer returns the same buffer, unchanged, after each
+    // submission. Calls are consecutive from zero within one session.
+    let fill = |row: &mut [u8], code| {
+        if step == 1 {
+            row.fill(code);
+        } else {
+            for word in row.chunks_exact_mut(2) {
+                word[1] = code;
+            }
+        }
+    };
+    if frame == 0 {
+        for (row, line) in y.chunks_exact_mut(stride).enumerate() {
+            let (texture, background) = line.split_at_mut(half * step);
+            for (x, value) in texture.iter_mut().skip(step - 1).step_by(step).enumerate() {
+                *value = 32 + (((x * 37) ^ (row * 73) ^ (x * row)) % 192) as u8;
+            }
+            fill(background, 48);
+        }
+    } else if alternate && frame >= PREFIX {
+        if frame == PREFIX {
+            fill(y, 96);
+        }
+    } else {
+        let phase = frame % 8;
+        let delta = width / 32;
+        let (start, end, code) = if phase == 0 { (0, 7, 48) } else { (phase - 1, phase, 210) };
+        let span = (half + start * delta) * step..(half + end * delta) * step;
+        for line in y.chunks_exact_mut(stride) {
+            fill(&mut line[span.clone()], code);
         }
     }
 }
@@ -239,20 +259,33 @@ mod tests {
         for depth in [8, 10] {
             let plan: Open = serde_json::from_value(json!({
                 "job":1,"device":"nvenc","codec":"hevc","profile":if depth == 8 {"main"} else {"main10"},
-                "bit_depth":depth,"width":128,"height":128,"rate":[30,1],"bitrate_kbps":1000,"keyint":30,
+                "bit_depth":depth,"width":158,"height":128,"rate":[30,1],"bitrate_kbps":1000,"keyint":30,
                 "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[]
             }))
             .unwrap();
             let black = Picture::black(&plan).bytes;
             let mut a = black.clone();
             let mut b = black.clone();
-            for i in 0..=CUT {
+            for i in 0..=CUT + crate::provider::DELAY as usize {
                 paint(&mut a, &plan, i, false);
                 paint(&mut b, &plan, i, true);
                 assert_eq!(a == b, i < PREFIX);
-                for frame in [&a, &b] {
+                for (frame, alternate) in [(&a, false), (&b, true)] {
                     let y_len = frame.len() * 2 / 3;
                     assert_eq!(frame[y_len..], black[y_len..]);
+                    let step = plan.sample_bytes() as usize;
+                    let width = plan.width as usize;
+                    let edge = width / 2 + i % 8 * (width / 32);
+                    for (row, line) in frame[..y_len].chunks_exact(width * step).enumerate() {
+                        let luma = |x: usize| line[(x + 1) * step - 1];
+                        if alternate && i >= PREFIX {
+                            assert!((0..width).all(|x| luma(x) == 96));
+                        } else {
+                            assert!((0..width / 2).all(|x| luma(x) == 32 + (((x * 37) ^ (row * 73) ^ (x * row)) % 192) as u8));
+                            assert!((width / 2..edge).all(|x| luma(x) == 210));
+                            assert!((edge..width).all(|x| luma(x) == 48));
+                        }
+                    }
                     if depth == 10 {
                         assert!(frame.iter().step_by(2).all(|v| v & 63 == 0));
                     }
