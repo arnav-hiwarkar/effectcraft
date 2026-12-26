@@ -15,7 +15,7 @@ pub mod scopes;
 pub mod warp;
 pub mod yuv;
 
-pub use over::{Bytes, quantize_row};
+pub use over::{Bytes, Stored, quantize_row};
 
 use effectcraft_color::{BlendMode, blend_pixel};
 use rayon::prelude::*;
