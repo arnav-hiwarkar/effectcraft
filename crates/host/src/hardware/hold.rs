@@ -159,3 +159,97 @@ impl Hold {
         Ok(batch)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Synthetic NAL prefixes with a marker byte for tracking picture order.
+    // No codec or device is involved in these queue tests.
+    fn packet(index: i64, key: bool, marker: u8) -> EncodedPacket {
+        let pts = index * 1001;
+        EncodedPacket { data: vec![0, 0, 0, 4, if key { 38 } else { 2 }, 1, 0x80, marker], pts, dts: pts, key }
+    }
+
+    fn run(n: u32) -> Hold {
+        let mut hold = Hold::new(2, 1001);
+        hold.uploaded(true).unwrap();
+        for _ in 1..n {
+            hold.submitted().unwrap();
+        }
+        hold
+    }
+
+    #[test]
+    fn cut_mid_replay_keeps_the_parked_idr_and_all_delayed_pictures_before_the_new_surface() {
+        let mut hold = run(6);
+        let mut output = hold.receive(vec![packet(0, true, 0), packet(1, false, 1)], false).unwrap();
+        assert!(!hold.repeat().unwrap());
+        output.extend(hold.receive(vec![packet(2, true, 2), packet(3, false, 3)], false).unwrap());
+        for _ in 0..5 {
+            assert!(hold.repeat().unwrap());
+            output.push(hold.take_ready().unwrap());
+        }
+        hold.uploaded(true).unwrap();
+        output.extend(hold.receive(vec![packet(4, true, 4), packet(5, false, 5)], false).unwrap());
+        assert!(!hold.repeat().unwrap());
+        output.extend(hold.receive(vec![packet(6, true, 6)], true).unwrap());
+        let markers: Vec<_> = output.iter().map(|p| p.data[7]).collect();
+        assert_eq!(markers, [0, 1, 0, 1, 0, 1, 0, 2, 3, 4, 5, 6]);
+        for (i, packet) in output.iter().enumerate() {
+            assert_eq!((packet.pts, packet.dts), (i as i64 * 1001, i as i64 * 1001));
+            assert_eq!(packet.key, packet.data[7].is_multiple_of(2));
+        }
+    }
+
+    #[test]
+    fn flush_during_a_hold_returns_the_real_tail_once() {
+        let mut hold = run(4);
+        let batch = hold.receive(vec![packet(0, true, 0), packet(1, false, 1), packet(2, true, 2)], false).unwrap();
+        assert!(hold.repeat().unwrap());
+        let replay = hold.take_ready().unwrap();
+        let tail = hold.receive(vec![packet(3, false, 3)], true).unwrap();
+        assert_eq!(replay.data, batch[0].data);
+        assert!(tail[0].key);
+        assert_eq!(tail[0].pts, replay.pts + 1001);
+        assert_eq!(batch.len() + tail.len() + hold.replayed() as usize, 5);
+    }
+
+    #[test]
+    fn upload_before_delayed_idr_blocks_replay_even_when_the_old_packets_arrive_together() {
+        for surface in [false, true] {
+            let mut hold = run(3);
+            hold.uploaded(surface).unwrap();
+            let batch = hold.receive(vec![packet(0, true, 0), packet(1, false, 1), packet(2, true, 2)], false).unwrap();
+            assert_eq!(batch.len(), 3);
+            assert!(!hold.repeat().unwrap());
+        }
+    }
+
+    #[test]
+    fn unsafe_return_points_leave_the_stream_unmodified() {
+        let mut extra = packet(2, true, 2);
+        extra.data.extend_from_slice(&[0, 0, 0, 3, 80, 1, 0x80]);
+        let mut cra = packet(2, true, 2);
+        cra.data[4] = 42;
+        let mut discard = packet(2, true, 2);
+        discard.data[6] |= 0x40;
+        for idr in [extra, cra, discard] {
+            let mut hold = run(3);
+            let batch = hold.receive(vec![packet(0, true, 0), packet(1, false, 1), idr], false).unwrap();
+            assert_eq!(batch.len(), 3);
+            assert!(!hold.repeat().unwrap());
+        }
+    }
+
+    #[test]
+    fn retiming_cannot_conceal_a_missing_or_mistimed_physical_sample() {
+        for bad in [vec![], vec![packet(4, false, 3)]] {
+            let mut hold = run(4);
+            hold.receive(vec![packet(0, true, 0), packet(1, false, 1), packet(2, true, 2)], false).unwrap();
+            assert!(hold.repeat().unwrap());
+            hold.take_ready().unwrap();
+            assert!(hold.receive(bad, true).is_err());
+        }
+    }
+}

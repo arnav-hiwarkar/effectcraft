@@ -818,6 +818,17 @@ fn tuned_sessions_decline_incompatible_rate_or_format_before_launch() {
         transfer: 1,
         matrix: 1,
     };
+    for bad in ["qsv-hold-lp7-vbr", "amf-hold-speed-vbr", "qsv-hold-clone-lp7-cqp", "amf-clone-hold-speed-cqp"] {
+        assert!(adapter(bad).is_err(), "{bad}");
+    }
+    for name in ["qsv-hold-lp7-cqp", "amf-hold-speed-cqp"] {
+        for request in [HardwareRequest { keyint: 241, ..base }, HardwareRequest { quality: None, ..base }] {
+            let mut trial = adapter(name).unwrap();
+            trial.command = Box::new(|| panic!("ineligible replay started a helper"));
+            let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
+            assert!(matches!(encoder.open(&request, None), Err(HardwareRefusal::Declined(_))));
+        }
+    }
     for preset in ["qsv-lp7", "qsv-std1", "amf-speed", "amf-balanced", "amf-quality", "qsv-clone-lp7", "amf-clone-speed"] {
         for (mode, request) in [
             ("vbr", base),
