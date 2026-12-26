@@ -650,18 +650,20 @@ fn track_matte(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, img: Gpu
     let Some((m, kind)) = r.track_matte(ctx, layer) else { return Some(img) };
     let mimg = match matte_img.filter(|i| (i.width, i.height) == (img.width, img.height)) {
         Some(i) => i,
-        None => {
-            let mut mimg = e.zeros(img.width, img.height);
-            if m.is_active_at(ctx.time)
-                && let Some(mb) = r.layer_buf(ctx, m)
-            {
-                let mo = ctx.opacity(m) as f32;
-                mimg = place(e, r, ctx, m, &mb, &mimg, BlendMode::Normal, mo, None)?;
-            }
-            mimg
-        }
+        None => placed_matte(e, r, ctx, m, (img.width, img.height))?,
     };
     Some(ops::matte(e, &img, &mimg, kind))
+}
+
+/// The movie packer can apply the placed matte while blending the final layer.
+pub(crate) fn placed_matte(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, m: &Layer, (w, h): (u32, u32)) -> Option<GpuImage> {
+    let blank = e.zeros(w, h);
+    if m.is_active_at(ctx.time)
+        && let Some(mb) = r.layer_buf(ctx, m)
+    {
+        return place(e, r, ctx, m, &mb, &blank, BlendMode::Normal, ctx.opacity(m) as f32, None);
+    }
+    Some(blank)
 }
 
 /// A styled layer's buffer on the GPU (none when empty) and where it lands.
