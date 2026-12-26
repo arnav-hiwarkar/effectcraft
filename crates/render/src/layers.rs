@@ -825,8 +825,9 @@ impl<'a> Renderer<'a> {
     /// under the clip. Do not populate a whole-layer cache entry with a piece.
     fn draw_clipped_solid(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Canvas, opacity: f32, blank: bool) -> Option<Region> {
         let r = self.clip?;
-        if self.job.is_none()
-            || self.depth != 0
+        // This draw constructs a private grid and neither reads media nor
+        // stores a partial result in the job cache. A job key is unnecessary.
+        if self.depth != 0
             || self.profile.is_some()
             || self.opts.backend != crate::Backend::Cpu
             || self.whole_raster
@@ -841,7 +842,7 @@ impl<'a> Renderer<'a> {
             || layer.masks().is_some_and(|m| !m.children.is_empty())
             || layer.effects().is_some_and(|fx| !fx.children.is_empty())
             || !self.independent_2d(ctx, layer)
-            || self.blurred(ctx, layer)
+            || !self.single_placement(ctx, layer)
             || cache::has_expression(&layer.props)
             || self.pipe.to_blend().is_some()
         {

@@ -1038,14 +1038,19 @@ fn an_integral_solid_builds_only_its_visible_source_and_fractional_edges_keep_th
         for (x, y, full_source) in [(100.0, 50.0, false), (156.0, 81.0, false), (-40.0, -18.0, false), (190.0, 50.0, false), (156.25, 81.5, true)] {
             let layer = &mut p.comp_mut(cid).unwrap().layers[0];
             layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, y, 0.0]);
-            let mut renderer = Renderer::new(&p, &NoFootage, RenderOpts::default());
-            let reference = renderer.comp_frame_cpu(cid, Tick::ZERO).crop(41, 23, 33, 17);
-            renderer.job = Some(1);
-            assert!(renderer.clip_output(cid, r));
-            MASKED_SOURCE_BUILDS.set(0);
-            let crop = renderer.comp_frame_cpu(cid, Tick::ZERO);
-            assert_eq!(MASKED_SOURCE_BUILDS.get() != 0, full_source, "{depth:?} {x} {y}");
-            assert!(crop == reference, "{depth:?} {x} {y}");
+            for (job, shutter) in [(Some(1), false), (None, false), (None, true)] {
+                let c = p.comp_mut(cid).unwrap();
+                c.enable_motion_blur = shutter;
+                c.layers[0].switches.motion_blur = shutter;
+                let mut renderer = Renderer::new(&p, &NoFootage, RenderOpts::default());
+                let reference = renderer.comp_frame_cpu(cid, Tick::ZERO).crop(41, 23, 33, 17);
+                renderer.job = job;
+                assert!(renderer.clip_output(cid, r));
+                MASKED_SOURCE_BUILDS.set(0);
+                let crop = renderer.comp_frame_cpu(cid, Tick::ZERO);
+                assert_eq!(MASKED_SOURCE_BUILDS.get() != 0, full_source, "{depth:?} {x} {y} {job:?} {shutter}");
+                assert!(crop == reference, "{depth:?} {x} {y} {job:?} {shutter}");
+            }
         }
     }
 }
