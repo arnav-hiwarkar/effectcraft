@@ -5,7 +5,7 @@ use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{RateControlMode, ResizeQuality, WebmVideoCodec};
 use effectcraft_raster::Image;
 use effectcraft_time::{FrameRate, Tick};
-use rayon::prelude::{IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
+use rayon::prelude::{IndexedParallelIterator, IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
 
 use super::{Block, MAX_GROUP_BYTES, StagedWebm, Writer, frame_ms, same_picture, targets, video_track};
 use crate::credits::{self, Permit, Stage};
@@ -169,6 +169,9 @@ impl EncodedAudio {
         let packets = job.timed(Phase::Audio, || {
             tracks
                 .into_par_iter()
+                // Reserving a width does not constrain Rayon's shared pool.
+                // Complete one indexed block before starting the next.
+                .by_uniform_blocks(width)
                 .map(|track| {
                     let mut sound = Vec::new();
                     let push = |ms, data, discard_ns| sound.push(Block { ms, track: 2, key: true, data, discard_ns });
