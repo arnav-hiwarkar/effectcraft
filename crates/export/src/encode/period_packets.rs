@@ -314,6 +314,44 @@ mod tests {
     }
 
     #[test]
+    fn avc_replay_requires_an_idr_and_one_display_per_tick() {
+        // Synthetic length-prefixed AVC headers. The IDR has a leading SEI
+        // and two slices. Decode order is IDR, future anchor, B picture.
+        let sample = |key, cto, data| Packet { key, cto, data };
+        let idr = sample(true, 1001, vec![0, 0, 0, 2, 6, 0x80, 0, 0, 0, 2, 0x65, 0x80, 0, 0, 0, 2, 0x65, 0x40]);
+        let anchor = sample(false, 2002, vec![0, 0, 0, 2, 0x41, 0x80]);
+        let b = sample(false, 0, vec![0, 0, 0, 2, 0x01, 0x80]);
+        let hit = Hit { at: 3, source: 0, captured: 3 };
+        let clock = crate::kept::StreamPlan::even(3, 6, 1001, 1001).even;
+        let dictionary = |room| {
+            let mut d = Dictionary::new(std::slice::from_ref(&hit), 3, room).unwrap();
+            d.avc = clock;
+            d
+        };
+        let mut group = [idr, anchor, b];
+        let mut good = dictionary(4096);
+        good.append(&group[..1], 3).unwrap();
+        assert!(good.group(&hit).is_none());
+        good.append(&group[1..], 3).unwrap();
+        assert_eq!(good.group(&hit).unwrap().len(), group.len());
+        let mut tiny = dictionary(4096 - dictionary(4096).remaining);
+        assert_eq!(tiny.append(&group, 3), Err(Refusal::Overflow));
+        assert!(tiny.group(&hit).is_none());
+        for bad in [1, 1001, 3003, -1001] {
+            group[2].cto = bad;
+            let mut invalid = dictionary(4096);
+            invalid.append(&group, 3).unwrap();
+            assert!(invalid.group(&hit).is_none(), "accepted invalid CTO {bad}");
+        }
+        group[2].cto = 0;
+        group[0].data[10] = 0x41;
+        assert_eq!(dictionary(4096).append(&group, 3), Err(Refusal::Invalid));
+        group[0].data[10] = 0x65;
+        group[1].data.pop();
+        assert_eq!(dictionary(4096).append(&group, 3), Err(Refusal::Invalid));
+    }
+
+    #[test]
     fn disjoint_loops_share_payload_room_only_after_the_final_borrow() {
         let hits = [Hit { at: 1, source: 0, captured: 1 }, Hit { at: 3, source: 1, captured: 2 }, Hit { at: 4, source: 0, captured: 2 }];
         for again in [false, true] {

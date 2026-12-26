@@ -70,6 +70,65 @@ fn job<'a>(project: &'a Project, comp: ItemId, settings: &'a RenderSettings, out
 }
 
 #[test]
+fn fixed_avc_groups_replay_between_edits_and_drain_a_singleton_tail() {
+    use effectcraft_project::render_queue::H264Preset;
+    use effectcraft_project::{Keyframe, Value};
+    use effectcraft_render::{disk_cache::DiskCache, passes::block_on};
+
+    // A B A C A | tail. All full groups have the same endpoints. A test
+    // comparing only those would incorrectly replace both interior edits.
+    let centers = [16, 24, 48, 16, 40, 48, 16, 24, 48, 16, 32, 48, 16, 24, 48, 32];
+    let (mut project, id, _) = scene();
+    project.settings.gpu_acceleration = false;
+    let comp = project.comp_mut(id).unwrap();
+    comp.layers.truncate(1);
+    let layer = &mut comp.layers[0];
+    (layer.in_point, layer.out_point) = comp.work_area;
+    layer.props.prop_mut("transform/position").unwrap().keys = centers
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| Keyframe::new(RATE.tick_of(i as i64 + 1), Value::Vec3([f64::from(x), 24.0, 0.0])))
+        .collect();
+    let settings = RenderSettings::default();
+    let dir = tempfile::tempdir().unwrap();
+    for preset in [H264Preset::Speed, H264Preset::Balanced, H264Preset::Quality] {
+        let mut output = OutputModule::for_format(OutputFormat::H264);
+        output.h264_preset = preset;
+        output.keyframe_interval = GROUP;
+        output.audio = AudioOutput::Off;
+        let disk = DiskCache::open(dir.path().join(format!("cache-{preset:?}")), 32 << 20).unwrap();
+        let render = |name: &str, even, splice, cached: bool| {
+            let path = dir.path().join(format!("{name}-{preset:?}.mp4"));
+            let mut j = job(&project, id, &settings, &output, path.to_str().unwrap());
+            j.options.kept = cached.then_some(disk.as_ref());
+            let report = block_on(export_with_setup(&j, &mut |_| true, RateReuse::Whole, even, Default::default(), |cx| cx.splice_replay = splice, |_| {}))
+                .unwrap();
+            assert_eq!(report.frames, FRAMES);
+            disk.flush();
+            (std::fs::read(path).unwrap(), report.timing)
+        };
+        let (reference, plain) = render("fresh", true, false, false);
+        assert!(plain.packet_replay.is_none());
+        let (cold, timing) = render("cold", true, true, true);
+        assert!(reference == cold, "{preset:?} changed a sample or the container clock");
+        let receipt = timing.packet_replay.unwrap();
+        assert_eq!(receipt.muxed_frames, 2 * u64::from(GROUP));
+        assert_eq!(receipt.planned_frames, receipt.muxed_frames);
+        assert_eq!(timing.reused_frames, 0);
+        let movie = open(cold.as_slice()).unwrap();
+        let [track] = movie.tracks.as_slice() else { panic!("expected one video track") };
+        let mut shown: Vec<_> = track.samples.iter().map(|s| s.pts + track.edit_offset).collect();
+        shown.sort_unstable();
+        assert!(shown.into_iter().eq((0..FRAMES as i64).map(|i| i * RATE.den)));
+        let (warm, timing) = render("warm", true, true, true);
+        assert!(reference == warm);
+        assert!(timing.reused_frames >= 3 * u64::from(GROUP));
+        assert!(timing.packet_replay.is_none());
+        assert!(render("continuous", false, true, false).1.packet_replay.is_none());
+    }
+}
+
+#[test]
 fn cold_hevc_seeks_cross_replayed_groups_and_the_fresh_tail() {
     use effectcraft_project::{Keyframe, Value};
 
