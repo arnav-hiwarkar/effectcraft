@@ -144,13 +144,16 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            --video-helper: run trusted executables in order for one H.264, HEVC or
                                            AV1 output (up to five). vt uses the separate macOS prototype. nvenc, amf,
                                            qsv and vaapi need external video protocol adapters. On Linux, svt-av1,
-                                           aom-av1 (AV1) and kvazaar (HEVC) run an installed SvtAv1EncApp, aomenc
-                                           or kvazaar at the --bitrate, 8-bit; add @sha256:HEX to the name to pin
+                                           aom-av1 (realtime 8), aom-av1-rt10 and aom-av1-good6 (AV1) and kvazaar
+                                           (HEVC) run an installed SvtAv1EncApp, aomenc or kvazaar at the --bitrate,
+                                           8-bit. Add @sha256:HEX to the name to pin
                                            the program. Their speed and quality are unmeasured. Software fallback
                                            is possible only before input. Check timing.encoder for the actual choice.
                                            Add -probe to vt, nvenc, amf, qsv or vaapi for a live bitrate trial.
                                            Each bridge receives its own API selection. Probe packets alone cannot
                                            confirm hardware execution. See docs/tessera/hardware.md.
+                                           Linux kvazaar-intra@sha256:HEX requires --keyint 1 and requests
+                                           experimental ultrafast all-intra HEVC for proxies. Output bytes may change.
                                            Linux svt-av1-grain8@sha256:HEX requests experimental denoise and
                                            AV1 film grain for noisy footage. This changes pixels and encoded bytes.
                                            Add -intent to the API name (e.g. vt-intent) to try an uncalibrated

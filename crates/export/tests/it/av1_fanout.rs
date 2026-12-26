@@ -15,7 +15,13 @@ use effectcraft_time::FrameRate;
 
 use crate::support::{project, write_tone};
 
-fn job<'a>(source: (&'a Project, ItemId), pool: &'a MediaPool, settings: &'a RenderSettings, output: &'a OutputModule, path: &'a Path) -> Job<'a> {
+fn job<'a>(
+    source: (&'a Project, ItemId),
+    pool: &'a dyn effectcraft_render::FootageSource,
+    settings: &'a RenderSettings,
+    output: &'a OutputModule,
+    path: &'a Path,
+) -> Job<'a> {
     Job {
         project: source.0,
         footage: pool,
@@ -172,4 +178,174 @@ fn ladder_matches_each_standalone_rate_resize_audio_and_odd_main10_matte() {
             assert!(fs::read(&path).unwrap() == fs::read(reference).unwrap(), "{path:?} diverged");
         }
     }
+}
+
+#[test]
+fn ladder_shares_one_opus_mix_across_rates_but_keeps_distinct_recipes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use effectcraft_export::export_av1_ladder;
+    use effectcraft_export::render_queue::{Resize, ResizeQuality};
+    use effectcraft_project::Footage;
+    use effectcraft_raster::Image;
+    use effectcraft_render::FootageSource;
+    use effectcraft_time::Tick;
+
+    struct Reads {
+        pool: MediaPool,
+        frames: AtomicUsize,
+    }
+    impl FootageSource for Reads {
+        fn frame(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<Image>> {
+            self.pool.frame(item, footage, t)
+        }
+        fn audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Option<Vec<f32>> {
+            self.frames.fetch_add(frames, Ordering::Relaxed);
+            self.pool.audio(item, footage, t, frames, rate)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let tone = dir.path().join("input.wav");
+    write_tone(&tone, 1.2);
+    let source = project(Some(&tone));
+    let reads = Reads { pool: MediaPool::new(), frames: AtomicUsize::new(0) };
+    let rate = FrameRate::FPS_29_97;
+    let settings = RenderSettings {
+        frame_rate: Some(rate),
+        time_span: TimeSpan::Custom { start: rate.tick_of(1), end: rate.tick_of(8) + Tick::from_units(17, 48_000) },
+        color_depth: ColorDepth::Bpc16,
+        ..Default::default()
+    };
+    let mut master = webm(&OutputModule::for_format(OutputFormat::Av1));
+    master.audio = AudioOutput::On;
+    master.codec.profile = CodecProfile::Main10;
+    let low = OutputModule {
+        audio: AudioOutput::Auto,
+        audio_sample_rate: 44_100,
+        resize: Resize { enabled: true, width: 23, height: 17, lock_aspect: false, quality: ResizeQuality::Low },
+        ..master.clone()
+    };
+    let mut outputs: Vec<_> = (0..11).map(|i| OutputModule { bitrate_kbps: 100 + i * 10, ..low.clone() }).collect();
+    outputs.extend([
+        OutputModule { opus_application: OpusApplication::Audio, ..low.clone() },
+        OutputModule { opus_bitrate_kbps: 24, ..low.clone() },
+        OutputModule { audio_channels: 2, ..low.clone() },
+        OutputModule { audio: AudioOutput::Off, ..low },
+    ]);
+    let paths: Vec<_> = (0..outputs.len()).map(|i| dir.path().join(format!("rung-{i}.webm"))).collect();
+    let targets: Vec<_> = outputs.iter().zip(&paths).map(|(o, path)| (o, path.to_str().unwrap())).collect();
+    let path = dir.path().join("leader.webm");
+    let leader = job((&source.0, source.1), &reads, &settings, &master, &path);
+    let reference = dir.path().join("single.webm");
+    export(&job((&source.0, source.1), &reads, &settings, &master, &reference), &mut |_| true).unwrap();
+    let one = reads.frames.swap(0, Ordering::Relaxed);
+    assert!(one > 0);
+    let (_, stages) = block_on(export_av1_ladder(&leader, &targets, &mut |_| true)).unwrap();
+    assert_eq!(stages.len(), targets.len());
+    assert_eq!(fs::read(&path).unwrap(), fs::read(&reference).unwrap());
+    let mixed = reads.frames.load(Ordering::Relaxed);
+    eprintln!("ladder audio source frames: single={one} mixed={mixed} outputs={}", targets.len() + 1);
+    // The leader and eleven resized outputs share one mix. Changing any
+    // single active Opus input must use its own history. Off reads nothing.
+    assert_eq!(mixed, one * 4);
+    for (stage, (output, path)) in stages.into_iter().zip(targets) {
+        stage.publish(None).unwrap();
+        let reference = Path::new(path).with_extension("solo.webm");
+        export(&job((&source.0, source.1), &reads.pool, &settings, output, &reference), &mut |_| true).unwrap();
+        assert!(fs::read(path).unwrap() == fs::read(&reference).unwrap(), "Opus or picture mismatch for {path}");
+    }
+}
+
+fn same_packets(delivery: &Path, reference: &Path) {
+    let bytes = fs::read(delivery).unwrap();
+    let solo = fs::read(reference).unwrap();
+    let actual = craft_media::matroska::open(bytes.as_slice()).unwrap();
+    let expected = craft_media::matroska::open(solo.as_slice()).unwrap();
+    assert!(actual.clusters.len() > expected.clusters.len(), "expected an early drain");
+    assert_eq!(actual.tracks.len(), expected.tracks.len());
+    for (i, (a, b)) in actual.tracks.iter().zip(&expected.tracks).enumerate() {
+        assert_eq!(a.codec_private, b.codec_private);
+        assert_eq!(a.samples.len(), b.samples.len());
+        for (k, (x, y)) in a.samples.iter().zip(&b.samples).enumerate() {
+            assert_eq!((x.pts, x.duration, x.keyframe), (y.pts, y.duration, y.keyframe));
+            assert_eq!(actual.read_sample(&bytes, i, k).unwrap(), expected.read_sample(&solo, i, k).unwrap());
+        }
+        // The last Opus payload in this movie ends in a BlockGroup whose
+        // remaining bytes carry DiscardPadding. The demuxer omits that field.
+        if a.kind == craft_media::matroska::TrackKind::Audio {
+            let end = |s: &craft_media::matroska::Sample| s.offset as usize + s.size as usize;
+            let tail = &solo[end(b.samples.last().unwrap())..];
+            assert!(!tail.is_empty());
+            assert_eq!(&bytes[end(a.samples.last().unwrap())..], tail);
+        }
+    }
+}
+
+#[test]
+fn zero_mux_headroom_preserves_the_whole_prefix_and_opus_tail() {
+    use effectcraft_export::credits::{self, Stage};
+
+    // Isolate the global credit limits and async I/O switch from other tests.
+    if std::env::var_os("EFFECTCRAFT_FANOUT_PRESSURE_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "av1_fanout::zero_mux_headroom_preserves_the_whole_prefix_and_opus_tail", "--nocapture"])
+            .env("EFFECTCRAFT_FANOUT_PRESSURE_CHILD", "1")
+            .env("EFFECTCRAFT_STAGE_CREDITS", "1")
+            .env("EFFECTCRAFT_ASYNC_IO", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    credits::set_stage_limit(Stage::Mux, 0);
+    let dir = tempfile::tempdir().unwrap();
+    let tone = dir.path().join("tone.wav");
+    write_tone(&tone, 1.2);
+    let (source, id) = project(Some(&tone));
+    let pool = MediaPool::new();
+    let settings = RenderSettings { frame_rate: Some(FrameRate::FPS_29_97), color_depth: ColorDepth::Bpc16, ..Default::default() };
+    let mut mp4 = OutputModule::for_format(OutputFormat::Av1);
+    mp4.audio = AudioOutput::Off;
+    mp4.codec.profile = CodecProfile::Main10;
+    mp4.crop.enabled = true;
+    mp4.crop.right = 1;
+    mp4.crop.bottom = 1;
+    let mono = OutputModule { audio: AudioOutput::On, ..webm(&mp4) };
+    let silent = webm(&mp4);
+    let master = dir.path().join("master.mp4");
+    let leader = job((&source, id), &pool, &settings, &mp4, &master);
+    let paths: Vec<_> = (0..11).map(|i| dir.path().join(format!("{i}.webm"))).collect();
+    let targets: Vec<_> = paths.iter().enumerate().map(|(i, path)| (if i == 0 { &mono } else { &silent }, path.to_str().unwrap())).collect();
+    rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| {
+        let cancelled = block_on(export_av1_fanout(&leader, &targets, &mut |p| p.done < p.total));
+        assert!(matches!(cancelled, Err(ExportError::Cancelled)));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(credits::receipt().live, 0);
+        let start = std::time::Instant::now();
+        let (report, stages) = block_on(export_av1_fanout(&leader, &targets, &mut |_| true)).unwrap();
+        assert_eq!(stages.len(), paths.len());
+        assert!(paths.iter().all(|p| !p.exists()));
+        for stage in stages {
+            assert_eq!(stage.publish(None).unwrap().frames, report.frames);
+        }
+        let shared = start.elapsed();
+        let receipt = credits::receipt();
+        assert!(receipt.stage(Stage::Mux).denied > 0 && receipt.stage(Stage::Write).peak > 0);
+        assert_eq!(receipt.live, 0);
+        let reference = dir.path().join("solo.mp4");
+        let start = std::time::Instant::now();
+        export(&job((&source, id), &pool, &settings, &mp4, &reference), &mut |_| true).unwrap();
+        let mut independent = start.elapsed();
+        assert_eq!(fs::read(&master).unwrap(), fs::read(reference).unwrap());
+        for (i, (output, path)) in targets.iter().enumerate() {
+            let reference = dir.path().join(format!("solo-{i}.webm"));
+            let start = std::time::Instant::now();
+            export(&job((&source, id), &pool, &settings, output, &reference), &mut |_| true).unwrap();
+            independent += start.elapsed();
+            same_packets(Path::new(path), &reference);
+        }
+        eprintln!("one worker, zero mux headroom, {} frames, MP4 + {} WebMs, shared {shared:?}, independent {independent:?}", report.frames, paths.len());
+    });
 }

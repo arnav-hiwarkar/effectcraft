@@ -62,17 +62,21 @@ fresh order. The sorted lookup table records each source's last destination.
 After that borrow ends, the next mutable access releases the payload and
 returns its actual capacity to the same budget. Slots remain stable. The
 plan, lookup table, packet descriptors and live payload capacities are
-charged. A missing picture, malformed slice, overfull live set or allocation
-refusal abandons replay at a closed boundary. Sound always advances on the
-destination clock.
+charged. Missing pictures and malformed slices abandon replay at a closed
+boundary. If one source exceeds the remaining payload budget or its copy
+cannot be allocated, refund its entire prefix and leave its precharged
+slots empty. Encode its references fresh. Check those extra pictures for
+closed order without advancing the planned fresh offsets. Sound always
+advances on the destination clock.
 
 For X A A B B only A and B need storage and their payload lifetimes are
-disjoint. In X A A B B A they overlap. If only one fits, the second case
-must revert to fresh encoding. The authored decoder case uses original
+disjoint. In X A A B B A they overlap. If only A fits, make both copies of B
+fresh and keep A for its final destination. The decoder case uses original
 16×16 planes, a split input batch, groups differing only at an interior
 chroma sample, consecutive hits and a one-frame tail. It compares a full
 decode and seeks starting at every group to continuous reconstructions.
-This uses the project decoder and does not exercise container edits or audio.
+It also compares the compressed sequence under a budget that forces B
+to be made twice with the sequence when both groups fit. This uses the project decoder and does not exercise container edits or audio.
 
 ## Where to look for a speedup
 
