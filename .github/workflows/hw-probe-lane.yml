@@ -18,10 +18,9 @@ jobs:
           persist-credentials: false
       - name: Standalone hardware encoder bridge
         run: cargo test --manifest-path helpers/craft-hwencode/Cargo.toml --bin hwencode-provider
-      - name: Isolate the nested software workspace for this test checkout
+      - name: Install native test dependencies
         if: always()
         run: |
-          sed -i 's|^exclude = \["helpers/\*"\]$|exclude = ["helpers"]|' Cargo.toml
           sudo apt-get update -q
           sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
       - name: Host protocol and live receipt checks
