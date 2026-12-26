@@ -33,7 +33,7 @@ For a single H.264 picture the mux path now compensates for the track edit even 
 
 The four export paths derive an immutable stream plan from the actual output settings. The plan records packet multiplicity, group boundaries, timeline placement and duration. It defers the initial encoder description until cache eligibility is known. The muxer still obtains the final track description independently.
 
-The cache writer calculates the sealed length, reserves once and appends each packet directly. The reader budgets twice the indexed file length plus packet descriptors for each occurrence. It schedules up to 128 MiB at once and lets one larger request proceed alone. A sealed entry above 96 MiB or a group above 64 MiB of payload becomes a miss. The reader checks the opened file, exact packet count, key, source stamps, first sync flag, payload length and checksum. A replacement that exceeds its reservation also becomes a miss.
+The cache writer calculates the sealed length, reserves once and appends each packet directly. The export reader takes one bounded handle and fills the final packet buffers directly while checking the file. A buffered prefix holds the dependency list and may include some of the first packets. Those bytes enter the checksum once. The reader requires an exact footer and EOF before exposing the unit. It still budgets twice the indexed file length plus packet descriptors for each occurrence, leaving room for source-list parsing. It schedules up to 128 MiB at once and lets one larger request proceed alone. A sealed entry above 96 MiB or a group above 64 MiB of payload becomes a miss. The reader checks the opened file, exact packet count, key, source stamps, first sync flag, payload length and checksum. A replacement that exceeds its reservation also becomes a miss.
 
 The budget applies per refill. Header preflight, source lists, allocator overhead, concurrent exports and other application allocations can raise RSS above it. None of these limits changes the disk format or authorizes deletion on a failed read.
 
@@ -46,6 +46,18 @@ For buffers of at least 512 bytes, five 64-byte probes can reject a mismatch ear
 For example, at exactly 30 input pictures per second sampled at 60 without interpolation, an aligned batch of four can contain A A B B. With separate allocations this needs two compressions instead of four. Shifting the start by one output sample gives A B B C and three compressions. At a batch size of one there is no new saving. These are conditional work counts. Existing held pictures may already share allocations, and compression can overlap rendering.
 
 Measure fresh exports with repeated and changing footage, shifted spans, fractional rates, single-pixel changes near the end of the buffer and moving overlays. Compare actual compressions, complete MOV bytes, timeline and PCM against fresh independent encodes for 4:2:2 and 4:4:4:4. Include deep renders and raw MOV as controls. The disk reuse counter does not measure this optimization. No timing, memory or correctness result is available for this change.
+
+## Additional first-export paths
+
+| Change | Eligible work | Cost or risk |
+|---|---|---|
+| PNG carry, `7494b33ba` | Known holds across one-frame batches on strict native disk output without persistent or byte reuse. A successful first-frame seed can serve the entire hold. | Up to 12 MiB of charged compressed storage. Later holds wait for repetition. Every destination still needs a write. |
+| ProRes, `2529b6912` | Equal adjacent packed RGBA8 pictures in one multicore batch. | Full byte comparisons after cheap rejects. Backoff can miss repeats. |
+| [Sparse conversion](docs/sparse-convert.md), `98aad6fc2` | Aligned 8-bit chroma cells go directly into the copied destination planes. | Copying the old picture remains. Odd boundaries and other code modes take the existing conversion. |
+| [Deep HEVC](docs/deep-sink.md), `aa3431e17` | Share the immutable Main10 packing result with the CPU GOP cache. | A distinct 1080p picture has 6,220,800 bytes of planar samples. This is a potential copy saving per admission. Sharing itself adds bookkeeping. |
+| [Packed GPU readback](docs/parallel-gop-readback.md), `4b6e38383` | Experiment with `EFFECTCRAFT_GPU_GOP_PLANES=1` on eligible parallel quality-mode exports with the GPU already chosen. | Disabled for persistent reuse and the initial Auto decision. Confirm real multi-worker admission, fallback, range, precision and device loss before relying on it. |
+
+These changes have no integrated runtime evidence. The bounded reader comes from `00c6374a7`. The sealed writer limit and the continuous-rate host policy come from `1144cf2d8` and `f2bcb78c9`. Neither a changed cache policy nor a lower allocation count establishes a wall-time or peak-memory win.
 
 ## What would establish a result
 
