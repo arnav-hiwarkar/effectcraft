@@ -1,11 +1,21 @@
 # Replaying a stable HEVC P picture
 
-Experimental and off by default. No timing or decode result is available.
-Set `EFFECTCRAFT_HEVC_STILLS=1` for the built-in native HEVC encoder with
-RGB output and constant QP. The [encoder priors](hint-oracle.md) switch is
-independent. The experiment does not need a patched codec. Requesting
-hardware or retained output rules it out, including a fallback from a
-hardware request. It is outside the combined export switch.
+Native built-in HEVC exports with RGB output and constant QP now try a
+guarded form automatically on the stock encoder. No timing or decode result
+is available for this change. Set `EFFECTCRAFT_HEVC_STILLS=0` to disable it.
+An unset switch requires the input to match the full filtered reference
+before and after encoding and **two consecutive ordinary P pictures** to
+match byte for byte except for their validated picture-order fields. Only
+the next matching input can bypass encoding. There is no reference snapshot
+in this mode. An independent lane can establish equality from all three
+planes even when its picture allocation changes.
+
+`EFFECTCRAFT_HEVC_STILLS=1` explicitly selects the broader experiment below.
+It permits a snapshot and a single stabilizing P picture. Both modes run
+only on fresh software submissions, including fresh groups in retained jobs
+and a software fallback after a hardware request. Hardware samples and
+packets served by the disk cache bypass this constructor. The
+[encoder priors](hint-oracle.md) switch remains independent.
 
 ## When a hold pays
 
@@ -79,11 +89,11 @@ and measure wall time, peak memory, and dense regressions separately.
 | Odd or padded | Respect normal output sizing. A cropped reconstruction cannot establish equality of hidden coded samples |
 | Alpha and hardware | Use the ordinary path |
 
-A 60-picture hold with one IDR and one stabilizing P could avoid 58 encoder
-calls. That count assumes convergence at the first opportunity and a
-continuously shared source. Even at equal per-picture cost, a tenfold
-encode gain needs the remaining 58 submissions together to cost no more
-than four ordinary encodes. Rendering, audio and output remain. No speedup
+An automatic 60-picture hold with one IDR and two confirmed P pictures
+could avoid 57 encoder calls. The explicit experiment could avoid 58.
+Both counts assume convergence at the first opportunity. Even at equal
+per-picture cost, a tenfold automatic encode gain needs the 57 bypasses
+together to cost no more than three ordinary encodes. Rendering, audio and output remain. No speedup
 or broad-corpus quality result is claimed.
 
 ## Immutable inputs in the built-in HEVC group cache

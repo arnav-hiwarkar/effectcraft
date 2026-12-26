@@ -43,6 +43,7 @@ impl Source {
 
 struct Stable {
     packet: Packet,
+    confirmed: bool,
     _reservation: Arc<dyn MemoryHolder>,
 }
 
@@ -54,10 +55,30 @@ pub(super) struct Still {
     // Only a fresh uncached Main submission binds the widening buffer.
     widened: Option<u64>,
     stable: Option<Stable>,
+    // By default require an input-exact reference and two matching ordinary
+    // P packets. The explicit experiment can also snapshot lossy references.
+    automatic: bool,
     budget: Option<usize>,
 }
 
 impl Still {
+    pub(super) fn for_export(enc: &Encoder, budget: Option<usize>, setting: Option<&std::ffi::OsStr>) -> Option<Self> {
+        let automatic = match setting {
+            None => true,
+            Some(v) if v == "1" => false,
+            Some(_) => return None,
+        };
+        if automatic && (super::render_hints_available() || enc.config().keyint < 4) {
+            return None;
+        }
+        let Some(mut state) = Self::new(enc, budget) else {
+            log::debug!(target: "effectcraft_export", "HEVC fixed reference replay declined=configuration");
+            return None;
+        };
+        state.automatic = automatic;
+        Some(state)
+    }
+
     pub(super) fn new(enc: &Encoder, budget: Option<usize>) -> Option<Self> {
         let cfg = enc.config();
         if !matches!(cfg.rate, RateControl::ConstantQp(_)) || !(3..=256).contains(&cfg.keyint) {
@@ -89,7 +110,7 @@ impl Still {
         {
             return None;
         }
-        Some(Self { shown: 0, coded: 0, previous: None, widened: None, stable: None, budget })
+        Some(Self { shown: 0, coded: 0, previous: None, widened: None, stable: None, automatic: false, budget })
     }
 
     fn repeated(&self, source: Option<&Source>) -> bool {
@@ -120,7 +141,7 @@ impl Still {
         if self.shown == 0 || self.shown >= keyint {
             return Ok(None);
         }
-        let Some(stable) = &mut self.stable else { return Ok(None) };
+        let Some(stable) = self.stable.as_mut().filter(|s| s.confirmed) else { return Ok(None) };
         retime(&mut stable.packet, self.shown - 1, self.shown)?;
         log::debug!(target: "effectcraft_export", "HEVC fixed reference replay poc={}", self.shown);
         self.shown += 1;
@@ -149,8 +170,17 @@ impl Still {
             self.previous = source;
             return Ok(packet);
         }
+        let candidate = self.stable.take().filter(|s| repeat && !s.confirmed);
         self.begin(enc, source)?;
-        let before = if repeat { snapshot(enc, p, self.budget) } else { None };
+        let before = if !repeat {
+            None
+        } else if self.automatic {
+            // No speculative full-frame copy on the ordinary export path.
+            let input = Reference::Input(p);
+            enc.last_reconstruction().filter(|old| input.matches(old)).map(|_| input)
+        } else {
+            snapshot(enc, p, self.budget)
+        };
         let width = enc.config().width as usize;
         let mut packet = encode_hevc(p, enc, width, regions)?;
         if self.coded != self.shown {
@@ -164,8 +194,11 @@ impl Still {
             && packet.data.len() <= 1 << 20
         {
             drop(reference);
+            // Both headers passed has_poc. Only their two POC-containing
+            // bytes may differ. A mismatch starts another pair of probes.
+            let confirmed = !self.automatic || candidate.is_some_and(|old| old.packet.data[8..] == packet.data[8..]);
             if let Some(reservation) = Reservation::admit(packet.data.len(), self.budget) {
-                self.stable = Some(Stable { packet: packet.clone(), _reservation: reservation });
+                self.stable = Some(Stable { packet: packet.clone(), confirmed, _reservation: reservation });
             }
         }
         self.shown += 1;
@@ -190,7 +223,16 @@ pub(super) fn submit(
     if !adjacent {
         state.previous = None;
     }
-    state.encode(enc, p, regions, source, false)
+    // Parallel lanes and group capture need not preserve an Arc. Exact
+    // equality with the current filtered reference is sufficient here:
+    // an automatic candidate was itself proven equal to that reference.
+    let exact = adjacent
+        && state.automatic
+        && state.shown != 0
+        && state.shown < enc.config().keyint
+        && !state.repeated(source.as_ref())
+        && enc.last_reconstruction().is_some_and(|old| Reference::Input(p).matches(old));
+    state.encode(enc, p, regions, source, exact)
 }
 
 // The source outlives this synchronous encode and is never mutated by it.
@@ -284,6 +326,83 @@ mod tests {
         let ([a], [b]) = (actual.as_slice(), expected.as_slice()) else { panic!("expected one sample") };
         assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto), "display index {index}");
         assert_eq!(trial.enc.last_reconstruction(), plain.enc.last_reconstruction());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_job_verifies_two_pictures_before_replay_even_with_a_retained_store() {
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_project::{Comp, ItemKind, Project};
+        use effectcraft_render::{NoFootage, disk_cache::DiskCache};
+
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::open(dir.path().join("cache"), 1 << 20).unwrap();
+        let mut project = Project::default();
+        let rate = FrameRate::FPS_25;
+        let item = Comp::new(16, 16, rate, rate.tick_of(16));
+        let comp = project.add_item("Hold", Default::default(), None, ItemKind::Comp(item.into()));
+        let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+        for profile in [CodecProfile::Main, CodecProfile::Main10] {
+            let mut output = OutputModule::for_format(OutputFormat::Hevc);
+            output.channels = effectcraft_project::render_queue::Channels::Rgb;
+            output.codec.rate_control = RateControlMode::Quality;
+            output.codec.profile = profile;
+            output.keyframe_interval = 12;
+            let job = crate::Job {
+                project: &project,
+                comp,
+                settings: &RenderSettings::default(),
+                output: &output,
+                path: "hold.mp4",
+                expr: None,
+                footage: &NoFootage,
+                accel: None,
+                nested_switches: true,
+                sink: None,
+                options: crate::JobOptions { strict_footage: true, kept: Some(&disk), ..Default::default() },
+            };
+            let cx = crate::Cx::new(&job);
+            let mut plain = Hevc::job_encoder(&cx, (16, 16), rate, codes, 16, Some("0".as_ref())).unwrap();
+            let mut trial = Hevc::job_encoder(&cx, (16, 16), rate, codes, 16, None).unwrap();
+            assert!(plain.still.is_none());
+            if super::super::render_hints_available() {
+                assert!(trial.still.is_none());
+                continue;
+            }
+            for i in 0..16 {
+                // Fresh allocations include the last chroma sample at the
+                // transition. Resume ordinary P encoding, then cross the IDR.
+                compare(&mut trial, &mut plain, &input(profile, if i == 8 { 96 } else { 0 }), i);
+                let state = trial.still.as_ref().unwrap();
+                if i < 3 || i == 12 {
+                    assert_eq!(state.coded, state.shown);
+                }
+                if i == 7 {
+                    assert!(state.coded < state.shown);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_probe_cannot_promote_a_different_normalized_payload() {
+        let mut trial = movie(CodecProfile::Main, 12, 10);
+        let mut plain = movie(CodecProfile::Main, 12, 10);
+        let mut state = Still::new(&trial.enc, None).unwrap();
+        state.automatic = true;
+        trial.still = Some(state);
+        let flat = input(CodecProfile::Main, 0);
+        compare(&mut trial, &mut plain, &flat, 0);
+        compare(&mut trial, &mut plain, &flat, 1);
+        let candidate = trial.still.as_mut().unwrap().stable.as_mut().unwrap();
+        assert!(!candidate.confirmed);
+        *candidate.packet.data.last_mut().unwrap() ^= 1;
+        compare(&mut trial, &mut plain, &flat, 2);
+        assert!(!trial.still.as_ref().unwrap().stable.as_ref().unwrap().confirmed);
+        compare(&mut trial, &mut plain, &flat, 3);
+        let state = trial.still.as_ref().unwrap();
+        assert_eq!(state.coded, state.shown);
+        assert!(state.stable.as_ref().unwrap().confirmed);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

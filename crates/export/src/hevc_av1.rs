@@ -308,17 +308,17 @@ impl<'a> Hevc<'a> {
     }
 
     pub(crate) fn for_job(job: &crate::Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Codes, end: u64) -> Result<Self> {
+        let setting = std::env::var_os("EFFECTCRAFT_HEVC_STILLS");
+        Self::job_encoder(job, (w, h), rate, codes, end, setting.as_deref())
+    }
+
+    fn job_encoder(job: &crate::Cx<'a>, (w, h): (u32, u32), rate: FrameRate, codes: Codes, end: u64, setting: Option<&std::ffi::OsStr>) -> Result<Self> {
         let mut movie = Self::new(w, h, rate, job.output, codes, end, job.job.options.stop)?;
-        if !cfg!(target_arch = "wasm32")
-            && job.options.kept.is_none()
-            && job.options.hardware.is_none()
-            && job.output.channels == effectcraft_project::render_queue::Channels::Rgb
-            && std::env::var("EFFECTCRAFT_HEVC_STILLS").as_deref() == Ok("1")
-        {
-            movie.still = still::Still::new(&movie.enc, job.options.cache_budget);
-            if movie.still.is_none() {
-                log::debug!(target: "effectcraft_export", "HEVC fixed reference replay declined=configuration");
-            }
+        // This constructor is reached only for the built-in encoder.
+        // A supplied disk cache or available hardware does not mean this
+        // fresh group will be read from disk or submitted to a device.
+        if !cfg!(target_arch = "wasm32") && job.output.channels == effectcraft_project::render_queue::Channels::Rgb {
+            movie.still = still::Still::for_export(&movie.enc, job.options.cache_budget, setting);
         }
         Ok(movie)
     }
