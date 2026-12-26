@@ -2,6 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
+use effectcraft_color::BlendMode;
 use effectcraft_project::render_queue::FrameSample;
 use effectcraft_project::{Comp, GroupKind, ItemKind, Layer, LayerSource, Property, Renderer, Value};
 use effectcraft_render::EvalCtx;
@@ -58,7 +59,7 @@ fn position(layer: &Layer) -> Option<&Property> {
     Some(pos)
 }
 
-fn solid(job: &Cx<'_>, layer: &Layer) -> bool {
+fn solid(job: &Cx<'_>, layer: &Layer, splice: bool) -> bool {
     let LayerSource::Solid { item } = layer.source else { return false };
     let Some(ItemKind::Solid(s)) = job.project.item(item).map(|i| &i.kind) else { return false };
     s.width > 0
@@ -66,8 +67,8 @@ fn solid(job: &Cx<'_>, layer: &Layer) -> bool {
         && s.pixel_aspect.is_finite()
         && s.pixel_aspect > 0.0
         && s.color.iter().all(|c| (0.0..=1.0).contains(c))
-        && layer.blend_mode == Default::default() // Normal, excluding time-dependent dissolve.
-        && !layer.preserve_transparency
+        && (layer.blend_mode == BlendMode::Normal || (splice && layer.blend_mode == BlendMode::Screen))
+        && (splice || !layer.preserve_transparency)
         && !layer.switches.collapse
         && !layer.environment
         && !layer.environment_background
@@ -115,7 +116,7 @@ enum Unit {
     Gop,
 }
 
-fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Option<u64> {
+fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool) -> Option<u64> {
     let k = u64::from(keyint);
     if k == 0 || k > MAX_SEED.min(total / 2) || total > MAX_FRAMES || !running(job) {
         return None;
@@ -126,8 +127,8 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Opti
         || comp.renderer != Renderer::Classic3D
         || comp.essential.is_some()
         || !(1..=MAX_LAYERS).contains(&comp.layers.len())
-        || !comp.layers.iter().all(|layer| solid(job, layer) && position(layer).is_some())
-        || !job.gop_hold_source(comp)
+        || !comp.layers.iter().all(|layer| solid(job, layer, splice) && position(layer).is_some())
+        || !job.generated_gop_source(comp, splice)
     {
         return None;
     }
@@ -138,7 +139,7 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Opti
 /// Independent images need just the shortest period, without a packet index.
 /// Scratch space belongs to the caller's reservation and is freed before capture.
 pub(crate) fn image_period(job: &Cx<'_>, comp: &Comp, total: u64, mut room: usize) -> Option<u64> {
-    let interval = eligible_interval(job, comp, total, 1)?;
+    let interval = eligible_interval(job, comp, total, 1, false)?;
     let period = seed_frames(job, comp, total, interval, Unit::Image, &mut room)?;
     running(job).then_some(period)
 }
@@ -216,10 +217,42 @@ fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: 
     (running(job) && !hits.is_empty()).then_some(hits)
 }
 
+/// Frame centers have already matched across the entire stack. Only the animated
+/// solid transforms can change during exposure. Include hidden matte providers.
+/// A stream of unequal shutters with identical centers can otherwise make this
+/// search quadratic. Stop discovering hits when the comparison budget runs out.
+fn same_shutters(
+    job: &Cx<'_>,
+    comp: &Comp,
+    renderer: &effectcraft_render::Renderer<'_>,
+    source: u64,
+    at: u64,
+    k: u64,
+    remaining: &mut u64,
+) -> Option<bool> {
+    for offset in 0..k {
+        if !running(job) {
+            return None;
+        }
+        let FrameSample::Progressive(a) = job.settings.sample(comp, source + offset) else { return None };
+        let FrameSample::Progressive(b) = job.settings.sample(comp, at + offset) else { return None };
+        let ctx = EvalCtx::new(&job.project, job.job.comp, comp, a);
+        for layer in &comp.layers {
+            if layer.switches.motion_blur && layer.transform()?.get("position")?.is_animated() {
+                *remaining = remaining.checked_sub(1)?;
+                if !renderer.same_solid_placement(&ctx, layer, b) {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    Some(true)
+}
+
 /// An ordered list of complete groups to replay. Gaps (including any short tail)
 /// are made normally. No entry can name a picture in a future fresh run.
 pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool, mut room: usize) -> Option<Vec<Hit>> {
-    let Some(k) = eligible_interval(job, comp, total, keyint) else {
+    let Some(k) = eligible_interval(job, comp, total, keyint, splice) else {
         return if splice { certified_runs(job, comp, total, keyint, room) } else { None };
     };
     let mut hits = storage::<Hit>((total / k) as usize, &mut room)?;
@@ -232,10 +265,14 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
         // A hit recorded before eviction must still name the original fresh
         // mux offset. Replaying a group neither advances nor refreshes a slot.
         let slots = (MAX_SEED / k) as usize;
-        let mut sources = storage::<usize>(slots, &mut room)?;
+        // A shutter must be evaluated on the source timeline. Packet offsets
+        // alone lose that time as soon as an earlier group was replayed.
+        let mut sources = storage::<(usize, u64)>(slots, &mut room)?;
         let mut inputs = storage::<Sample>((slots + 1).checked_mul(width)?, &mut room)?;
+        let shutter = comp.layers.iter().any(|l| l.switches.motion_blur).then(|| job.renderer_on(crate::JobRenderer::Cpu));
+        let mut remaining = 2 * MAX_FRAMES;
         let mut fresh = 0;
-        for group in 0..total / k {
+        'groups: for group in 0..total / k {
             let at = group * k;
             let start = inputs.len();
             for i in at..at + k {
@@ -247,18 +284,28 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
                 }
             }
             let (dictionary, candidate) = inputs.split_at(start);
-            if let Some(slot) = dictionary.chunks_exact(width).position(|prior| prior == candidate) {
-                hits.push(Hit { at, source: sources[slot], captured: fresh });
+            for (&(source, time), prior) in sources.iter().zip(dictionary.chunks_exact(width)) {
+                if prior != candidate {
+                    continue;
+                }
+                if let Some(renderer) = &shutter {
+                    match same_shutters(job, comp, renderer, time, at, k, &mut remaining) {
+                        Some(true) => {}
+                        Some(false) => continue,
+                        None => break 'groups,
+                    }
+                }
+                hits.push(Hit { at, source, captured: fresh });
                 inputs.truncate(start);
-                continue;
+                continue 'groups;
             }
             if sources.len() == slots {
                 let slot = (fresh / k as usize) % slots;
-                sources[slot] = fresh;
+                sources[slot] = (fresh, at);
                 inputs.copy_within(start.., slot * width);
                 inputs.truncate(start);
             } else {
-                sources.push(fresh);
+                sources.push((fresh, at));
             }
             fresh += k as usize;
         }
