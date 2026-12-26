@@ -807,14 +807,13 @@ impl<'a> Cx<'a> {
             audio_seconds: self.phases.measured(Stage::Audio),
             frames,
             frames_per_second: if wall > 0.0 { frames as f64 / wall } else { 0.0 },
-            renderer: self.choice().map_or_else(|| "none was needed".to_string(), |c| self.describe(&c)),
+            renderer: self.choice().filter(|_| self.passed_through.get().is_none()).map_or_else(|| "none was needed".to_string(), |c| self.describe(&c)),
             gpu_fallback_frames: self.gpu_fallback_frames.load(std::sync::atomic::Ordering::Relaxed),
             reused_frames: self.kept.as_ref().map_or(0, |k| k.reused.load(std::sync::atomic::Ordering::Relaxed)),
-            encoder: {
+            encoder: if self.passed_through.get().is_some() {
+                format!("{}, intermediate passthrough (original MOV bytes)", self.job.output.prores_profile.label())
+            } else {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
-                if self.passed_through.get().is_some() {
-                    label.push_str(", intermediate passthrough (original MOV bytes)");
-                }
                 if let Some(planned) = self.replay_plan.get() {
                     let written = self.replay_written.load(std::sync::atomic::Ordering::Relaxed);
                     label.push_str(&format!(", in-movie replay planned {planned} frames, muxed {written}"));
@@ -2548,7 +2547,7 @@ impl<'a> Cx<'a> {
             Ok(r) => s.push_str(&format!("Result: Done ({} frames, {}×{}, {} bytes) in {seconds:.2} s\n", r.frames, r.width, r.height, r.bytes)),
             Err(e) => s.push_str(&format!("Result: Failed\nError: {e}\n")),
         }
-        if let Some(c) = self.choice() {
+        if let Some(c) = self.choice().filter(|_| self.passed_through.get().is_none()) {
             s.push_str(&format!("Renderer: {}\n", describe_choice(&c)));
         }
         if let Some(t) = timing {
