@@ -286,6 +286,17 @@ mod tests {
         parse_reply(&format!("{MAGIC}{json}")).unwrap().unwrap()
     }
 
+    #[test]
+    fn picture_layout_refuses_unrepresentable_byte_strides_lengths_and_offsets() {
+        let wide = u32::MAX - 1;
+        assert!(PictureLayout::new(Codec::Hevc, "main10", wide, 2).is_err());
+        assert!(PictureLayout::new(Codec::Hevc, "main10", wide / 2 - 1, wide).is_err());
+        let picture = PictureLayout::new(Codec::Hevc, "main10", 130, 66).unwrap();
+        let last = u64::MAX - picture.len;
+        assert!(picture.at(Region { offset: last, len: picture.len }).is_some());
+        assert!(picture.at(Region { offset: last + 1, len: picture.len }).is_none());
+    }
+
     /// The examples on `docs/video-helper-protocol.md` must parse: the page is the contract.
     #[test]
     fn the_documented_messages_parse() {
