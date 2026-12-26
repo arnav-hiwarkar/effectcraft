@@ -1,0 +1,135 @@
+//! tee emits framecrc first, then the corresponding raw H.264 bytes. Pair
+//! by size and checksum, never by pipe read boundaries or apparent AUDs.
+use std::io::{BufRead, Read};
+
+use super::{Result, invalid};
+
+const MAX_PACKET: usize = 4 << 20;
+
+pub(super) struct Packets<M, B> {
+    meta: M,
+    bytes: B,
+    index: u64,
+}
+
+impl<M: BufRead, B: Read> Packets<M, B> {
+    pub fn new(meta: M, bytes: B) -> Self {
+        Self { meta, bytes, index: 0 }
+    }
+
+    pub fn next(&mut self, size: [u32; 2], rate: [u32; 2]) -> Result<Option<Vec<u8>>> {
+        let mut tb = false;
+        let mut codec = false;
+        let mut dimensions = false;
+        for _ in 0..32 {
+            let mut line = String::new();
+            if self.meta.by_ref().take(4097).read_line(&mut line)? == 0 {
+                if self.bytes.read(&mut [0])? != 0 {
+                    return Err(invalid("unframed encoder output"));
+                }
+                return Ok(None);
+            }
+            if line.len() > 4096 || !line.ends_with('\n') {
+                return Err(invalid("oversized or truncated packet metadata"));
+            }
+            if line.starts_with('#') && self.index == 0 {
+                if let Some(value) = line.strip_prefix("#tb 0:") {
+                    let (n, d) = value.trim().split_once('/').ok_or_else(|| invalid("missing time base"))?;
+                    let (n, d) = (number(n)?, number(d)?);
+                    if tb || n == 0 || d == 0 || u128::from(n) * u128::from(rate[0]) != u128::from(d) * u128::from(rate[1]) {
+                        return Err(invalid("wrong packet time base"));
+                    }
+                    tb = true;
+                } else if let Some(value) = line.strip_prefix("#codec_id 0:") {
+                    if codec || value.trim() != "h264" {
+                        return Err(invalid("unexpected packet codec"));
+                    }
+                    codec = true;
+                } else if let Some(value) = line.strip_prefix("#dimensions 0:") {
+                    if dimensions || value.trim() != format!("{}x{}", size[0], size[1]) {
+                        return Err(invalid("unexpected packet dimensions"));
+                    }
+                    dimensions = true;
+                }
+                continue;
+            }
+            if self.index == 0 && !(tb && codec && dimensions) {
+                return Err(invalid("incomplete framecrc header"));
+            }
+            let (len, checksum) = descriptor(&line, self.index)?;
+            let mut packet = vec![0; len];
+            self.bytes.read_exact(&mut packet)?;
+            if adler(&packet) != checksum {
+                return Err(invalid("packet payload disagrees with metadata"));
+            }
+            self.index = self.index.checked_add(1).ok_or_else(|| invalid("too many pictures"))?;
+            return Ok(Some(packet));
+        }
+        Err(invalid("too many metadata lines"))
+    }
+}
+
+fn number(field: &str) -> Result<u64> {
+    field.trim().parse().map_err(|_| invalid("invalid packet metadata"))
+}
+
+fn descriptor(line: &str, index: u64) -> Result<(usize, u32)> {
+    let mut fields = line.split(',').map(str::trim);
+    let mut read = || number(fields.next().unwrap_or_default());
+    if read()? != 0 || read()? != index || read()? != index || read()? != 1 {
+        return Err(invalid("reordered, missing or mistimed packet"));
+    }
+    let len = read()?;
+    if !(1..=MAX_PACKET as u64).contains(&len) {
+        return Err(invalid("invalid packet size"));
+    }
+    let hex = fields.next().and_then(|f| f.strip_prefix("0x")).ok_or_else(|| invalid("missing packet checksum"))?;
+    let sum = u32::from_str_radix(hex, 16).map_err(|_| invalid("invalid packet checksum"))?;
+    // Additional fields can contain per-packet side-data lengths. Fail on
+    // corrupt, discarded or unknown flags. The NAL itself determines IDR.
+    for field in fields {
+        if field.starts_with("F=") && !matches!(field, "F=0x0" | "F=0x1") {
+            return Err(invalid("unsupported packet flags"));
+        }
+    }
+    Ok((len as usize, sum))
+}
+
+// The framecrc muxer starts both Adler accumulators at zero.
+fn adler(bytes: &[u8]) -> u32 {
+    let (mut a, mut b) = (0u32, 0u32);
+    for chunk in bytes.chunks(4096) {
+        for &byte in chunk {
+            a += u32::from(byte);
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    (b << 16) | a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reordered_dts_and_duplicate_pts_are_not_relabelled() {
+        assert!(descriptor("0,0,1,1,4,0x00000000", 1).is_err());
+        assert!(descriptor("0,1,0,1,4,0x00000000", 1).is_err());
+        assert!(descriptor("0,1,1,1,4294967296,0x00000000", 1).is_err());
+    }
+
+    #[test]
+    fn metadata_must_cover_both_pipes_exactly() {
+        let header = "#tb 0: 1001/30000\n#codec_id 0: h264\n#dimensions 0: 128x128\n";
+        let meta = format!("{header}0,0,0,1,3,0x000a0006\n");
+        let next = |p: &mut Packets<&[u8], &[u8]>| p.next([128, 128], [30000, 1001]);
+        for bad in [&[1u8, 2][..], &[1, 2, 4]] {
+            assert!(next(&mut Packets::new(meta.as_bytes(), bad)).is_err());
+        }
+        let mut p = Packets::new(meta.as_bytes(), &[1, 2, 3, 4][..]);
+        assert_eq!(next(&mut p).unwrap(), Some(vec![1, 2, 3]));
+        assert!(next(&mut p).is_err());
+    }
+}
