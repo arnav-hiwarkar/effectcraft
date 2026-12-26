@@ -1172,6 +1172,11 @@ impl<'c, 'a> Stream<'c, 'a> {
             let (Some(held), frames) = &mut rest[0] else { continue };
             let Some(&k) = frames.first() else { continue };
             let Some(key) = self.piece_key(k..k + 1, &plan.frames, on) else { continue };
+            // Adjacent holds may span skips. Every destination we attach
+            // must independently admit the representative's file key.
+            if frames.iter().skip(1).any(|&k| self.piece_key(k..k + 1, &plan.frames, on) != Some(key)) {
+                continue;
+            }
             let slot = *first.entry((*held, key)).or_insert(i);
             if let Some((_, previous)) = before.get_mut(slot) {
                 joined += frames.len() as u64;

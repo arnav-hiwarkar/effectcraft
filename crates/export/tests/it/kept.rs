@@ -792,18 +792,18 @@ fn av1_fanout_interleaves_cached_and_fresh_groups_with_live_opus() {
 fn cold_generated_sequence_groups_returns_before_the_first_progress_callback() {
     const CHILD: &str = "EFFECTCRAFT_COLD_SEQUENCE_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        for off in ["", "EFFECTCRAFT_TESSERA", "EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS"] {
+        for off in [None, Some("EFFECTCRAFT_TESSERA"), Some("EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS")] {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child
                 .args(["--exact", "kept::cold_generated_sequence_groups_returns_before_the_first_progress_callback", "--nocapture"])
-                .env(CHILD, off)
+                .env(CHILD, off.unwrap_or("default"))
                 .env_remove("EFFECTCRAFT_TESSERA")
                 .env_remove("EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS")
                 .env_remove("EFFECTCRAFT_SEQUENCE_PARALLEL")
                 .env("EFFECTCRAFT_PNG_CYCLE", "0")
                 .env("EFFECTCRAFT_CPU_INFLIGHT", "6")
                 .env("RAYON_NUM_THREADS", "6");
-            if !off.is_empty() {
+            if let Some(off) = off {
                 child.env(off, "0");
             }
             assert!(child.status().unwrap().success());
@@ -847,7 +847,7 @@ fn cold_generated_sequence_groups_returns_before_the_first_progress_callback() {
     assert_ne!(fresh[2], fresh[3]);
     let (actual, label) = run(true);
     assert_eq!(actual, fresh);
-    assert_eq!(label.contains("3 files reused within this sequence"), std::env::var_os(CHILD).unwrap().is_empty(), "{label}");
+    assert_eq!(label.contains("3 files reused within this sequence"), std::env::var_os(CHILD).unwrap() == "default", "{label}");
 }
 
 #[test]
