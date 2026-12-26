@@ -411,6 +411,33 @@ impl Picture for Vec<u8> {
     }
 }
 
+/// Byte and float RGB can have the same output layout but need different rounding.
+#[derive(Clone, Copy)]
+enum PlaneSource {
+    Rgb8(Yuv420),
+    Main10,
+}
+
+impl PlaneSource {
+    fn output(self) -> Yuv420 {
+        match self {
+            Self::Rgb8(to) => to,
+            Self::Main10 => Codes420::Ten.into(),
+        }
+    }
+
+    fn accepts(self, frame: &Frame420) -> bool {
+        match (self, frame) {
+            (Self::Main10, Frame420::Bits10(p)) => {
+                // Reject full-range or high-aligned samples before the encoder sees them.
+                p.y.iter().all(|y| (64..=940).contains(y)) && p.u.iter().chain(&p.v).all(|c| (64..=960).contains(c))
+            }
+            (Self::Main10, _) => false,
+            (Self::Rgb8(to), _) => matches!(frame, Frame420::Bits10(_)) == (to.codes == Codes420::Ten),
+        }
+    }
+}
+
 /// A job being exported: the job, the project with the Render Settings overrides applied, the
 /// job's layer cache and per-frame timing for the render log.
 pub(crate) struct Cx<'a> {
@@ -1489,19 +1516,33 @@ impl<'a> Cx<'a> {
             && om.crop.edges(w, h, scale) == (0, 0, 0, 0)
     }
 
+    /// Keep persistent Main10 encodes on the existing CPU conversion. Their key
+    /// does not distinguish the rounding at a GPU half-code boundary.
+    fn plane_source(&self, input: Input) -> Option<PlaneSource> {
+        match input {
+            Input::Yuv420(to) => Some(PlaneSource::Rgb8(to)),
+            Input::Main10 { .. } if self.project.settings.bit_depth != BitDepth::Bpc8 && self.kept.is_none() && self.job.accel.is_some() => {
+                Some(PlaneSource::Main10)
+            }
+            _ => None,
+        }
+    }
+
     /// Start output frame `i` as the encoder's 4:2:0 planes at `size`, rendered and converted by
-    /// the accelerator ([`effectcraft_render::Accelerator::comp_frame_yuv420`]). `None`: render it
-    /// with [`Cx::frame`].
-    fn start_yuv420(&self, comp: &Comp, i: u64, size: (u32, u32), to: Yuv420, on: crate::JobRenderer) -> Option<Pending420<'_>> {
+    /// the accelerator. A decline takes the normal render and CPU conversion path.
+    fn start_yuv420(&self, comp: &Comp, i: u64, size: (u32, u32), source: PlaneSource, on: crate::JobRenderer) -> Option<Pending420<'_>> {
         let FrameSample::Progressive(t) = self.job.settings.sample(comp, i) else { return None };
         if !self.takes_planes(comp, size) {
             return None;
         }
+        let r = self.renderer_on(on);
+        let accel = r.active_accel()?;
+        let PlaneSource::Rgb8(to) = source else {
+            return accel.comp_frame_main10(&r, self.job.comp, t, comp.background);
+        };
         // Above 8 bpc the colour is dithered on its way to 8 bits, as in `Cx::pixels` (#2022). The
         // project's depth already includes Render Settings ▸ Color Depth.
         let to = Yuv420 { dither: self.project.settings.bit_depth != BitDepth::Bpc8, ..to };
-        let r = self.renderer_on(on);
-        let accel = r.active_accel()?;
         let Some(log) = self.kept.as_ref().map(|k| k.log()) else { return accel.comp_frame_yuv420(&r, self.job.comp, t, comp.background, to) };
         let planes = {
             let mut r = self.renderer_on(on);
@@ -1513,8 +1554,8 @@ impl<'a> Cx<'a> {
     }
 
     /// Wait for the planes [`Cx::start_yuv420`] started at `t0`.
-    fn finish_yuv420(&self, i: u64, (w, h): (u32, u32), to: Yuv420, t0: Instant, planes: Pending420) -> Option<Frame420> {
-        let planes = planes.finish().filter(|p| p.fits(w, h) && matches!(p, Frame420::Bits10(_)) == (to.codes == Codes420::Ten))?;
+    fn finish_yuv420(&self, i: u64, (w, h): (u32, u32), source: PlaneSource, t0: Instant, planes: Pending420) -> Option<Frame420> {
+        let planes = planes.finish().filter(|p| p.fits(w, h) && source.accepts(p))?;
         // A frame rendered off `passes::comp_frame` ends here; on a `None` the fallback renders and ends it.
         if let Some(a) = self.job.accel {
             a.frame_end();
@@ -1534,21 +1575,21 @@ impl<'a> Cx<'a> {
     /// CPU's frames with their conversion when the accelerator's planes included theirs (#3725);
     /// when it gave none, both would pay for the same conversion, which would only hide which
     /// compositor is faster.
-    pub(crate) fn yuv420_frames<T: Send>(
+    fn yuv420_frames<T: Send>(
         &self,
         comp: &Comp,
         ks: Vec<u64>,
         size: (u32, u32),
-        to: Yuv420,
+        source: PlaneSource,
         planes: impl Fn(Frame420) -> T + Sync + Send,
         fallback: impl Fn(u64, Image) -> T + Sync + Send,
     ) -> Vec<T> {
         // As in `frames`: once the GPU has stopped for good, the rest render in parallel.
         let t = Instant::now();
         self.draw_nested(comp, &ks);
-        let start = |k, on| (Instant::now(), self.start_yuv420(comp, k, size, to, on));
+        let start = |k, on| (Instant::now(), self.start_yuv420(comp, k, size, source, on));
         let gave_planes = std::sync::atomic::AtomicBool::new(false);
-        let finish = |k, on, (t0, started): (Instant, Option<Pending420>)| match started.and_then(|p| self.finish_yuv420(k, size, to, t0, p)) {
+        let finish = |k, on, (t0, started): (Instant, Option<Pending420>)| match started.and_then(|p| self.finish_yuv420(k, size, source, t0, p)) {
             Some(p) => {
                 gave_planes.store(true, std::sync::atomic::Ordering::Relaxed);
                 Ok(planes(p))
@@ -1576,7 +1617,7 @@ impl<'a> Cx<'a> {
                     out.extend(whole(std::mem::replace(&mut ks, rest)));
                 }
                 let before = out.len();
-                for (k, frame) in self.queued_planes(comp, &ks, size, to) {
+                for (k, frame) in self.queued_planes(comp, &ks, size, source) {
                     out.push(match frame {
                         Some(p) => planes(p),
                         None => fallback(k, self.frame_on(comp, k, on)),
@@ -1595,10 +1636,16 @@ impl<'a> Cx<'a> {
 
     /// Fill before returning the oldest frame. The producer never needs an acknowledgement
     /// from the encoder to finish a map. Dropping the iterator cancels outstanding maps.
-    fn queued_planes<'s>(&'s self, comp: &'s Comp, mut rest: &'s [u64], size: (u32, u32), to: Yuv420) -> impl Iterator<Item = (u64, Option<Frame420>)> + 's {
-        let (depth, workers) = self.plane_window(size, to);
+    fn queued_planes<'s>(
+        &'s self,
+        comp: &'s Comp,
+        mut rest: &'s [u64],
+        size: (u32, u32),
+        source: PlaneSource,
+    ) -> impl Iterator<Item = (u64, Option<Frame420>)> + 's {
+        let (depth, workers) = self.plane_window(size, source.output());
         let mut pending = std::collections::VecDeque::with_capacity(depth);
-        let submit = move |&k: &u64| (k, Instant::now(), self.start_yuv420(comp, k, size, to, crate::JobRenderer::Gpu));
+        let submit = move |&k: &u64| (k, Instant::now(), self.start_yuv420(comp, k, size, source, crate::JobRenderer::Gpu));
         std::iter::from_fn(move || {
             while !rest.is_empty() && self.job.accel.is_some_and(|a| a.available()) {
                 let slow = self.slow_planes.load(std::sync::atomic::Ordering::Relaxed);
@@ -1616,7 +1663,7 @@ impl<'a> Cx<'a> {
                 rest = tail;
             }
             let (k, t0, started) = pending.pop_front()?;
-            Some((k, started.and_then(|p| self.finish_yuv420(k, size, to, t0, p))))
+            Some((k, started.and_then(|p| self.finish_yuv420(k, size, source, t0, p))))
         })
     }
 
@@ -1670,7 +1717,7 @@ impl<'a> Cx<'a> {
             .map(|l| l.picture.clone());
         let draw: Vec<_> = runs.iter().skip(usize::from(continued.is_some())).filter_map(|(_, run)| run.first().copied()).collect();
         self.draw_nested(comp, &draw);
-        let mut queue = self.queued_planes(comp, &draw, (w, h), to);
+        let mut queue = self.queued_planes(comp, &draw, (w, h), PlaneSource::Rgb8(to));
         self.add_time(Stage::Render, t);
         for (key, run) in runs {
             if self.job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -1850,7 +1897,7 @@ impl<'a> Cx<'a> {
         let render = |_: u64, img: Image| input.pack(self, comp, &img, channels, w, h);
         if packed
             && self.job.options.kept.is_none()
-            && let Input::Yuv420(to) = input
+            && let Some(source) = self.plane_source(input)
             && channels == Channels::Rgb
             && self.takes_planes(comp, (w, h))
             && self.job.accel.is_some_and(|a| a.available())
@@ -1859,9 +1906,9 @@ impl<'a> Cx<'a> {
             self.draw_nested(comp, &ks);
             let draw = |k, on| {
                 let start = Instant::now();
-                self.start_yuv420(comp, k, (w, h), to, on)
-                    .and_then(|p| self.finish_yuv420(k, (w, h), to, start, p))
-                    .map_or_else(|| render(k, self.frame_on(comp, k, on)), |p| Pixels::Yuv420(to, p))
+                self.start_yuv420(comp, k, (w, h), source, on)
+                    .and_then(|p| self.finish_yuv420(k, (w, h), source, start, p))
+                    .map_or_else(|| render(k, self.frame_on(comp, k, on)), |p| Pixels::Yuv420(source.output(), p))
             };
             let frames = self.render_frames(ks, draw, |_, pixels| pixels);
             self.phases.add(Stage::Render, t);
@@ -1883,12 +1930,14 @@ impl<'a> Cx<'a> {
     ) -> Vec<Arc<Pixels>> {
         let make = |_: u64, px: Vec<u8>| input.of_rgba8(px, w, h);
         let render = |_: u64, img: Image| input.pack(self, comp, &img, channels, w, h);
-        self.shared(comp, ks, held, (channels, w, h), make, async |ks| match input {
+        self.shared(comp, ks, held, (channels, w, h), make, async |ks| match self.plane_source(input) {
             _ if self.use_cpu_sink(channels, input) => self.cpu_sink_frames(comp, ks, (w, h), input),
             // Frames the accelerator can convert itself come back as planes (12 MB, 25 at 10 bits,
             // instead of 133 MB of RGBA f32 read back at 4K); everything else renders and converts.
             // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
-            Input::Yuv420(to) if channels == Channels::Rgb && !self.deferred() => self.yuv420_frames(comp, ks, (w, h), to, |p| Pixels::Yuv420(to, p), render),
+            Some(source) if channels == Channels::Rgb && !self.deferred() => {
+                self.yuv420_frames(comp, ks, (w, h), source, |p| Pixels::Yuv420(source.output(), p), render)
+            }
             _ => self.frames(comp, ks, render).await,
         })
         .await
@@ -3084,6 +3133,114 @@ mod tests {
         }
     }
 
+    /// A bad packed frame must go back through the float converter at the same time.
+    /// A byte RGB retry would lose the two adjacent greys in the fallback picture.
+    #[test]
+    fn deep_movie_and_gop_frames_retry_only_invalid_main10_planes() {
+        use effectcraft_project::render_queue::{CodecProfile, RenderSettings};
+        use effectcraft_raster::yuv::Planes;
+        use effectcraft_render::{Accelerator, NoFootage, passes::block_on};
+        use effectcraft_time::FrameRate;
+
+        #[derive(Default)]
+        struct Device {
+            ended: AtomicUsize,
+            retries: Mutex<Vec<u64>>,
+        }
+        impl Accelerator for Device {
+            fn name(&self) -> String {
+                "Main10".into()
+            }
+            fn comp_frame(&self, _: &Renderer, _: effectcraft_project::ItemId, t: Tick) -> Option<Image> {
+                self.retries.lock().unwrap().push(FrameRate::FPS_25.frame_at(t) as u64);
+                let mut img = Image::filled(16, 8, [0.500, 0.500, 0.500, 1.0]);
+                img.data[1] = [0.501, 0.501, 0.501, 1.0];
+                Some(img)
+            }
+            fn comp_frame_yuv420(&self, _: &Renderer, _: effectcraft_project::ItemId, _: Tick, _: [f32; 3], _: Yuv420) -> Option<Pending420<'_>> {
+                panic!("deep input must never request byte RGB")
+            }
+            fn comp_frame_main10(&self, _: &Renderer, _: effectcraft_project::ItemId, t: Tick, _: [f32; 3]) -> Option<Pending420<'_>> {
+                let k = FrameRate::FPS_25.frame_at(t);
+                if k == 1 {
+                    return None;
+                }
+                Some(Pending420::new(move || {
+                    let mut p = Planes { y: vec![90 + k as u16; 128], u: vec![512; 32], v: vec![512; 32] };
+                    match k {
+                        2 => return None,
+                        3 => return Some(Frame420::Bits8(Planes { y: vec![16; 128], u: vec![128; 32], v: vec![128; 32] })),
+                        4 => p.u.clear(),
+                        5 => p.y[127] = 941,
+                        6 => p.v[31] = 63,
+                        _ => {}
+                    }
+                    Some(Frame420::Bits10(p))
+                }))
+            }
+            fn frame_end(&self) {
+                self.ended.fetch_add(1, Ordering::Relaxed);
+            }
+            fn supports_effect(&self, _: &str) -> bool {
+                false
+            }
+            fn effects(&self, _: &[effectcraft_render::FxStep], _: &effectcraft_effects::Buf, _: Option<f32>) -> Option<effectcraft_effects::Buf> {
+                None
+            }
+        }
+
+        let mut project = Project::default();
+        project.settings.gpu_acceleration = true;
+        project.settings.bit_depth = BitDepth::Bpc32;
+        let comp = Comp::new(16, 8, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let id = project.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let mut output = OutputModule::for_format(OutputFormat::Hevc);
+        output.codec.profile = CodecProfile::Main10;
+        let device = Device::default();
+        let gpu = Mutex::new(Some(Backend::Gpu));
+        let job = Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &output,
+            path: "out.mp4",
+            expr: None,
+            footage: &NoFootage,
+            accel: Some(&device),
+            nested_switches: true,
+            sink: None,
+            options: crate::JobOptions { renderer: Some(&gpu), ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let size = (Channels::Rgb, 16, 8);
+        let input = Input::Main10 { share_with_gop: false };
+        let check = |picture: &Pixels, k: u64| {
+            let Pixels::Yuv420(to, Frame420::Bits10(p)) = picture else { panic!("lost depth") };
+            assert!(!to.dither);
+            if (1..=6).contains(&k) {
+                assert!(p.y[0] < p.y[1]);
+            } else {
+                assert_eq!(p.y[0], 90 + k as u16);
+            }
+        };
+        let frames = block_on(cx.movie_frames(comp, (0..8).collect(), &Held::new(), size, input));
+        assert_eq!(frames.len(), 8);
+        for (k, p) in frames.iter().enumerate() {
+            check(p, k as u64);
+        }
+        let indices = [0, 2, 5, 7];
+        let gop = block_on(cx.gop_frames(comp, indices.to_vec(), size, input, true));
+        assert_eq!(gop.len(), indices.len());
+        for (p, k) in gop.iter().zip(indices) {
+            check(p, k);
+        }
+        let mut retries = device.retries.lock().unwrap();
+        retries.sort_unstable();
+        assert_eq!(*retries, [1, 2, 2, 3, 4, 5, 5, 6]);
+        assert_eq!(device.ended.load(Ordering::Relaxed), frames.len() + gop.len());
+    }
+
     /// A map can fail with later frames already submitted. Their planes still belong to
     /// those frames, and only the failed one should take the ordinary rendering path.
     #[test]
@@ -3156,7 +3313,7 @@ mod tests {
                 comp,
                 (0..12).collect(),
                 (16, 8),
-                Yuv420::default(),
+                PlaneSource::Rgb8(Yuv420::default()),
                 |p| {
                     let Frame420::Bits8(p) = p else { panic!("wrong depth") };
                     p.y[0]
@@ -3250,7 +3407,7 @@ mod tests {
             convert(&cx);
             false
         };
-        let out = cx.yuv420_frames(&comp, (0..12).collect(), (16, 8), Yuv420::default(), |_| true, fallback);
+        let out = cx.yuv420_frames(&comp, (0..12).collect(), (16, 8), PlaneSource::Rgb8(Yuv420::default()), |_| true, fallback);
         (cx.choice().expect("measured"), out)
     }
 
