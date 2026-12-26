@@ -70,7 +70,7 @@ pub struct Answer {
     pub resp: Resp,
     /// The script asked for it.
     pub asked: bool,
-    /// It was given before the script asked ([`crate::foresee`]).
+    /// Forecast or answered directly. Charge its saved run on first use.
     pub foreseen: bool,
 }
 

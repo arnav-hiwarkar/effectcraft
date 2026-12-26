@@ -87,3 +87,17 @@ fn a_parent_with_expression_driven_separated_position_stays_on_the_resolver() {
     assert_eq!(actual.2, expected.2);
     assert!(actual.1 > 1, "the nested scripts must still run");
 }
+
+#[test]
+fn a_late_miss_cannot_reset_the_logical_pass_limit() {
+    let mut f = fx();
+    let text = format!("var x = 0; for (var i = 1; i <= {}; i++) x += valueAtTime(time - i / 10000); x", crate::MAX_PASSES);
+    f.set_expr(f.a, ROT, &text);
+    let p = Arc::new(f.p);
+    let planned = Expressions.for_export(&p, f.cid).unwrap();
+    let ctx = EvalCtx::new(&p, f.cid, p.comp(f.cid).unwrap(), secs(0.5));
+    let owner = ctx.comp.layer(f.a).unwrap();
+    let prop = owner.props.prop(ROT).unwrap();
+    let error = planned.eval(&ctx, owner, prop, &prop.value_at(ctx.time)).unwrap_err();
+    assert!(error.contains("too many property reads"), "{error}");
+}
