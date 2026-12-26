@@ -87,9 +87,9 @@ impl Stages {
             OutputFormat::WebM => self.ladder && job.item.output.webm_codec == WebmVideoCodec::Av1,
             _ => false,
         };
-        // The WebM exporter can prove a generated queue has no media to
+        // The movie exporter can prove a generated queue has no media to
         // omit. Keep the caller's missing-footage policy unchanged.
-        if !enabled || (!job.strict_footage && job.item.output.format != OutputFormat::WebM) {
+        if !enabled || (!job.strict_footage && job.item.output.format.is_audio_only()) {
             return None;
         }
         let followers = companions(remaining);

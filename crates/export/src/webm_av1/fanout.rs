@@ -370,17 +370,18 @@ pub(crate) fn targets<'a>(
     if (job.options.storage.is_some() && job.settings.storage_overflow) || effectcraft_render::passes::is_deferred(job.accel) {
         return Vec::new();
     }
+    // Cached and fresh MP4 samples both reach the same mux writer. Only
+    // the WebM ladder needs a live-range check for independent rates.
     let options = &job.options;
     let mut targets: Vec<(&OutputModule, &str)> = Vec::new();
     if total > 0
-        && (options.strict_footage || ladder::generated_queue(job))
+        && !followers.is_empty()
         && options.log == RenderLog::ErrorsOnly
         && !job.settings.skip_existing
         && !options.staged_timeline
         && options.hardware.is_none()
-        // The WebM ladder gates independent rates on a fully live stream.
-        && (options.kept.is_none() || matches!(job.output.format, OutputFormat::Av1 | OutputFormat::WebM) || job.output.format.is_audio_only())
         && job.sink.is_none()
+        && (options.strict_footage || ladder::generated_queue(job))
         && fresh(job.path)
     {
         for &(output, path) in followers.iter().take(MAX_FOLLOWERS) {

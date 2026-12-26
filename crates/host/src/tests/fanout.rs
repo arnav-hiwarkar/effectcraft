@@ -34,7 +34,10 @@ fn pair(dir: &Path, leader: &str, follower: &str, overflow: bool, grouped: bool)
     session.execute("renderQueue.add", params).unwrap();
     let next = if leader == follower { json!({"output": second}) } else { output(follower, &second) };
     session.execute("render.addOutputModule", next).unwrap();
-    session.execute("renderQueue.render", json!({"wait": true, "allowMissing": false})).unwrap();
+    // Also exercise the command default on a generated MP4. The strict
+    // CLI and menu paths supply allowMissing=false explicitly.
+    let render = if leader == "h264" { json!({}) } else { json!({"wait": true, "allowMissing": false}) };
+    session.execute("renderQueue.render", render).unwrap();
     session.poll_render();
     let slots = &session.project.render_queue[0].last_outputs;
     let delivery: Vec<_> = slots.iter().map(|slot| slot.receipt.as_ref().unwrap().delivery).collect();

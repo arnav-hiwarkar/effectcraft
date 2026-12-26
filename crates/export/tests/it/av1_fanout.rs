@@ -678,7 +678,7 @@ fn twelve_h264_deliveries_mix_once_and_stop_at_a_new_video_recipe() {
     let (project, id) = project(Some(&tone));
     let settings = RenderSettings::default();
     let reads = Reads::default();
-    let master = OutputModule { audio: AudioOutput::On, ..OutputModule::for_format(OutputFormat::H264) };
+    let master = OutputModule { audio: AudioOutput::On, keyframe_interval: 5, ..OutputModule::for_format(OutputFormat::H264) };
     let edited = OutputModule { bitrate_kbps: master.bitrate_kbps + 100, ..master.clone() };
     let reference = dir.path().join("solo.mp4");
     export(&job((&project, id), &reads, &settings, &master, &reference), &mut |_| true).unwrap();
@@ -686,7 +686,9 @@ fn twelve_h264_deliveries_mix_once_and_stop_at_a_new_video_recipe() {
     assert!(once > 0);
 
     let path = dir.path().join("leader.mp4");
-    let leader = job((&project, id), &reads, &settings, &master, &path);
+    let cache = effectcraft_render::disk_cache::DiskCache::open(dir.path().join("cache"), 1 << 28).unwrap();
+    let mut leader = job((&project, id), &reads, &settings, &master, &path);
+    leader.options.kept = Some(&cache);
     let paths: Vec<_> = (0..13).map(|n| dir.path().join(format!("{n}.mp4"))).collect();
     let targets: Vec<_> = paths.iter().enumerate().map(|(n, p)| (if n == 11 { &edited } else { &master }, p.to_str().unwrap())).collect();
     let (_, stages) = block_on(effectcraft_export::export_mp4_copies(&leader, &targets, &mut |_| true)).unwrap();
@@ -700,4 +702,41 @@ fn twelve_h264_deliveries_mix_once_and_stop_at_a_new_video_recipe() {
         assert!(fs::read(target).unwrap() == expected);
     }
     assert!(!paths[11].exists() && !paths[12].exists());
+
+    cache.flush();
+    let replay = dir.path().join("replay.mp4");
+    let warm = Job { path: replay.to_str().unwrap(), ..leader };
+    let targets = [(&master, paths[12].to_str().unwrap())];
+    let (report, mut stages) = block_on(effectcraft_export::export_mp4_copies(&warm, &targets, &mut |_| true)).unwrap();
+    assert_eq!(report.timing.reused_frames, report.frames);
+    stages.pop().unwrap().publish(None).unwrap();
+    assert!(fs::read(replay).unwrap() == expected && fs::read(&paths[12]).unwrap() == expected);
+}
+
+#[test]
+fn permissive_mp4_queue_requires_a_generated_snapshot_even_for_a_silent_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let tone = dir.path().join("tone.wav");
+    write_tone(&tone, 1.2);
+    let settings = RenderSettings::default();
+    let module = OutputModule { audio: AudioOutput::Off, ..OutputModule::for_format(OutputFormat::H264) };
+    let pool = MediaPool::new();
+    for (name, audio, queued, grouped) in [
+        ("generated", None, true, true),
+        ("unused-audio", Some(tone.as_path()), true, false),
+        ("standalone", None, false, false),
+    ] {
+        let (project, id) = project(audio);
+        let path = dir.path().join(format!("{name}.mp4"));
+        let copy = dir.path().join(format!("{name}-copy.mp4"));
+        let renderer = std::sync::Mutex::new(None);
+        let mut leader = job((&project, id), &pool, &settings, &module, &path);
+        leader.options.strict_footage = false;
+        leader.options.renderer = queued.then_some(&renderer);
+        let targets = [(&module, copy.to_str().unwrap())];
+        let (_, stages) = block_on(effectcraft_export::export_mp4_copies(&leader, &targets, &mut |_| true)).unwrap();
+        assert_eq!(stages.len(), usize::from(grouped), "{name}");
+        drop(stages);
+        assert!(path.exists() && !copy.exists());
+    }
 }

@@ -26,15 +26,16 @@ fn webm_av1(output: &OutputModule) -> bool {
     output.format == OutputFormat::WebM && output.webm_codec == WebmVideoCodec::Av1 && output.channels != Channels::Rgba
 }
 
-/// The command API allows missing footage by default. Share a live frame
-/// across rates only when no visual or audio input can be a file. Walk even
+/// The command API allows missing footage by default. Share a movie or
+/// live frame only when no visual or audio input can be a file. Walk even
 /// hidden layers and matte providers. This grants no cross-time reuse.
 pub(super) fn generated_queue(job: &Job<'_>) -> bool {
     use std::collections::HashSet;
 
     use effectcraft_project::{GroupKind, ItemKind, LayerSource, Node};
 
-    if !webm_av1(job.output) || job.options.renderer.is_none() {
+    let mp4 = matches!(job.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1);
+    if job.options.renderer.is_none() || !(mp4 || webm_av1(job.output)) {
         return false;
     }
     let mut seen = HashSet::from([job.comp]);
