@@ -51,6 +51,24 @@ fn one_unbounded_step_in_the_middle_requires_the_full_backdrop() {
 }
 
 #[test]
+fn source_composite_crops_only_a_pixel_aligned_original() {
+    let (mut p, cid, comp) = setup();
+    let mut layer = solid(&mut p, &comp, [1.0; 3], 23, 17);
+    layer.switches.adjustment = true;
+    add_effect_200(&mut p, &mut layer, "ec.channel.invert", &[]);
+    add_effect_200(&mut p, &mut layer, "ec.channel.cccomposite", &[]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let ctx = r.ctx(cid, &comp, Tick::ZERO);
+    let small = backdrop(&r, &ctx, &layer);
+    assert!(small.0 < 200 && small.1 < 100);
+    let scaled = Renderer::new(&p, &NoFootage, RenderOpts { scale: 0.75, ..Default::default() });
+    assert_eq!(backdrop(&scaled, &scaled.ctx(cid, &comp, Tick::ZERO), &layer), (200, 100));
+    // Even a missing reference could resolve on a later render.
+    layer.props.prop_mut("effects/#2/topLayer").unwrap().value = Value::Layer(Some(999));
+    assert_eq!(backdrop(&r, &ctx, &layer), (200, 100));
+}
+
+#[test]
 fn a_key_can_be_local_for_only_one_sample_or_instance() {
     let (mut p, cid, comp) = setup();
     let mut layer = solid(&mut p, &comp, [1.0; 3], 23, 17);

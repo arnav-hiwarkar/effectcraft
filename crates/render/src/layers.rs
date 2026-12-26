@@ -1306,6 +1306,16 @@ impl<'a> Renderer<'a> {
                 return Some(reach);
             }
             let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
+            // Source Composite samples the saved stack input on this same grid.
+            // Keep a halo for the bilinear taps, even those with zero weight.
+            // It still needs the real host, so it must stay out of CPU fusion.
+            if effect == "ec.channel.cccomposite"
+                && matches!(params.get("topLayer"), Some(effectcraft_keyframe::Value::Layer(None)))
+                && self.opts.scale == 1.0
+                && self.out_offset() == (0.0, 0.0)
+            {
+                return reach.checked_add(1);
+            }
             // Use the same live parameter predicates as CPU effect fusion.
             // One spatial or host-dependent step invalidates the entire crop.
             if crate::pointwise::conditional_adjustment(effect, has_masks).is_some_and(|accept| accept(&params)) {
