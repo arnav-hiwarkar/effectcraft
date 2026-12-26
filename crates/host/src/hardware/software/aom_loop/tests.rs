@@ -280,3 +280,53 @@ fn sparse_motion_replays_under_two_picture_budget_then_rebuilds_the_exact_change
         assert_eq!(packet.data, bytes, "first differing picture {i}");
     }
 }
+
+#[test]
+fn retained_input_needs_both_the_exact_generation_and_the_right_seed_phase() {
+    let r = request(7);
+    let mut job = replay(r, Some(1));
+    let (a, b, u, v) = ([77; 4096], [160; 4096], [100; 1024], [150; 1024]);
+    // The seed is A A B. A pair match with B at ordinal 4 must not
+    // authorize replay of A, even though B is itself in the seed.
+    for y in [&a, &a, &b] {
+        job.submit(y, &u, &v).unwrap();
+        let _ = job.take_packets().unwrap();
+    }
+    assert!(!job.repeat_planar(0).unwrap());
+    assert!(job.repeat_planar(1).unwrap());
+    assert!(job.take_packets().unwrap().is_empty());
+    assert!(!job.repeat_planar(2).unwrap());
+    job.submit(&a, &u, &v).unwrap();
+    assert!(job.take_packets().unwrap().is_empty());
+    job.submit(&b, &u, &v).unwrap();
+    assert_eq!(job.take_packets().unwrap().len(), r.keyint as usize);
+    // The next phase and previous generation both contain A, but the
+    // movie has less than a full group remaining.
+    assert!(!job.repeat_planar(4).unwrap());
+    job.submit(&a, &u, &v).unwrap();
+    assert_eq!(job.take_packets().unwrap().len() + job.finish().unwrap().len(), 1);
+}
+
+#[test]
+fn retained_holds_release_only_complete_groups_and_renumber_their_packets() {
+    let r = request(9);
+    let mut job = replay(r, None);
+    let (y, u, v) = ([88; 4096], [101; 1024], [131; 1024]);
+    for _ in 0..r.keyint {
+        job.submit(&y, &u, &v).unwrap();
+        let _ = job.take_packets().unwrap();
+    }
+    for i in r.keyint..r.frames {
+        assert!(job.repeat_planar(u64::from(i - 2)).unwrap());
+        let packets = job.take_packets().unwrap();
+        if (i + 1).is_multiple_of(r.keyint) {
+            assert_eq!(packets.len(), r.keyint as usize);
+            assert!(packets[0].key);
+            assert_eq!(packets.last().unwrap().pts, i64::from(i) * i64::from(r.fps_den));
+        } else {
+            assert!(packets.is_empty());
+        }
+    }
+    assert!(job.finish().unwrap().is_empty());
+    assert_eq!(job.repeated, r.frames - r.keyint);
+}

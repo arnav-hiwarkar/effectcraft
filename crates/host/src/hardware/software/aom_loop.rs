@@ -188,23 +188,30 @@ impl<'a> Replay<'a> {
         Ok(())
     }
 
+    fn matched(&mut self, proof: impl FnOnce(&pictures::Pictures, usize) -> bool) -> Result<bool> {
+        let period = self.request.keyint;
+        let index = self.submitted % period;
+        let start = self.submitted - index;
+        let Some(seed) = &self.seed else { return Ok(false) };
+        if self.request.frames - start < period || !proof(&seed.pictures, index as usize) {
+            return Ok(false);
+        }
+        if index + 1 == period {
+            self.append(start, seed.packets.clone())?;
+            self.repeated += period;
+        }
+        Ok(true)
+    }
+
     fn next(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<()> {
         let period = self.request.keyint;
         if self.submitted < period {
             return self.record(y, u, v);
         }
-        let index = self.submitted % period;
-        let start = self.submitted - index;
-        if let Some(seed) = &self.seed
-            && self.request.frames - start >= period
-            && seed.pictures.matches(index as usize, [y, u, v])
-        {
-            if index + 1 == period {
-                self.append(start, seed.packets.clone())?;
-                self.repeated += period;
-            }
+        if self.matched(|pictures, index| pictures.matches(index, [y, u, v]))? {
             return Ok(());
         }
+        let start = self.submitted - self.submitted % period;
         if self.tail_at.is_none() {
             self.start_tail(start)?;
         }
@@ -230,6 +237,32 @@ impl HardwareJob for Replay<'_> {
     fn reorder(&self) -> u32 {
         // The replay recipe accepts only presentation-order AV1 samples.
         0
+    }
+
+    fn retains_planar_pair(&self) -> bool {
+        true
+    }
+
+    fn repeat_planar(&mut self, source: u64) -> Result<bool> {
+        self.check()?;
+        let period = self.request.keyint;
+        if !self.ready.is_empty()
+            || self.submitted < period
+            || self.submitted >= self.request.frames
+            || source.checked_add(2) != Some(u64::from(self.submitted))
+        {
+            return Ok(false);
+        }
+        // The caller proves immutable input identity with this generation.
+        // Every accepted input since the seed matched its own phase. Require
+        // that phase to have exactly the same stored bytes as today's phase.
+        // No packets leave until the last picture proves the complete group.
+        let previous = (source % u64::from(period)) as usize;
+        if !self.matched(|pictures, index| pictures.same_entry(previous, index))? {
+            return Ok(false);
+        }
+        self.submitted += 1;
+        Ok(true)
     }
 
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<()> {

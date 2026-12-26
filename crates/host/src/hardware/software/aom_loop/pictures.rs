@@ -109,10 +109,18 @@ impl Pictures {
             let Some(v) = Plane::record(&self.base.v, v, &mut remaining) else { return false };
             [y, u, v]
         };
+        if !self.order.is_empty() && stored.iter().all(|plane| matches!(plane, Plane::Base)) {
+            self.order.push(0);
+            return true;
+        }
         *left = remaining;
         self.order.push(self.distinct.len());
         self.distinct.push(stored);
         true
+    }
+
+    pub(super) fn same_entry(&self, a: usize, b: usize) -> bool {
+        matches!((self.order.get(a), self.order.get(b)), (Some(x), Some(y)) if x == y)
     }
 
     pub(super) fn matches(&self, index: usize, [y, u, v]: [&[u8]; 3]) -> bool {
