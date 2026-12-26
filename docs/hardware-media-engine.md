@@ -88,9 +88,11 @@ refusal. Setting `EFFECTCRAFT_SPLICE_REPLAY`, `EFFECTCRAFT_PERIOD_REPLAY` or
 `EFFECTCRAFT_TESSERA` restores the explicitly selected replay policy. AV1 requires
 8-bit even-sized output with no hold encoder and matching sequence headers.
 
-The proof covers a hidden solid used directly as an alpha matte. Every sample in the group must match
-the source group in layer activity and position, including the hidden matte. The proof
-excludes shutter sampling, expressions, adjustments and nested mattes. The packet
+The proof covers a hidden solid used directly as an alpha matte. Every sample in
+the group must match the source group in layer activity and position, including
+the hidden matte. For moving visible solids the renderer also compares adaptive
+sample counts and every shutter placement. Blurred hidden providers, expressions,
+adjustments and nested mattes remain ineligible for this proof. The packet
 planner still checks the rate mode and closed samples. An earlier disk hit
 takes precedence. The receipt counts packets muxed from this movie separately from
 frames loaded from disk. Warm and cold wall time remain unmeasured.

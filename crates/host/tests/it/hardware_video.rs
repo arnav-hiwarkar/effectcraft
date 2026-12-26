@@ -880,6 +880,66 @@ fn declined_hevc_can_replay_a_cold_hold_then_use_disk_history() {
 }
 
 #[test]
+fn fallback_compares_exposures_of_a_moving_solid_under_a_static_matte() {
+    use effectcraft_project::{Keyframe, MatteKind, TrackMatte, Value};
+    use effectcraft_time::Tick;
+
+    let name = "fallback_compares_exposures_of_a_moving_solid_under_a_static_matte";
+    isolated(name, None, &[("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0")], || {
+        let (_dir, path) = earlier();
+        let (mut project, comp) = project();
+        let mut om = module(OutputFormat::Hevc);
+        om.codec.rate_control = RateControlMode::Quality;
+        om.keyframe_interval = 5;
+        let group = u64::from(om.keyframe_interval);
+        let scene = project.comp_mut(comp).unwrap();
+        scene.layers.truncate(2);
+        scene.enable_motion_blur = true;
+        scene.shutter_angle = 270.0;
+        scene.shutter_phase = 0.0;
+        scene.layers[0].switches.video = false;
+        let matte = scene.layers[0].id;
+        let rate = scene.frame_rate;
+        let ink = &mut scene.layers[1];
+        ink.in_point = Tick(0);
+        ink.track_matte = Some(TrackMatte { layer: matte, kind: MatteKind::Alpha });
+        ink.switches.motion_blur = true;
+        // Every center is identical. Groups 7 and 9 move the other way
+        // during exposure, with the same travel and adaptive sample count.
+        let pose = |t, x| Keyframe::new(Tick(t), Value::Vec3([x, 40.0, 0.0])).hold();
+        let frame = rate.tick_of(1).0;
+        let mut keys = vec![pose(0, 64.0)];
+        for g in 0..FRAMES / group {
+            let at = rate.tick_of((g * group + 2) as i64).0;
+            let x = if matches!(g, 7 | 9) { 86.0 } else { 42.0 };
+            keys.extend([pose(at + frame / 8, x), pose(at + 5 * frame / 8, 64.0)]);
+        }
+        ink.props.prop_mut("transform/position").unwrap().keys = keys;
+        let exporter = HardwareExporter::new(helper("refuses"));
+        let run = |with: &dyn Exporter, source: &Project, progress: &mut dyn FnMut(u64) -> bool| {
+            export_with_budget(with, &om, &path, None, progress, (source, comp), (None, None, true))
+        };
+        let stopped = run(&exporter, &project, &mut |done| done <= group);
+        assert_eq!(stopped.unwrap_err(), CANCELLED);
+        assert_eq!(std::fs::read(&path).unwrap(), EARLIER);
+
+        let mut still = project.clone();
+        still.comp_mut(comp).unwrap().enable_motion_blur = false;
+        let fresh = |source: &Project| {
+            run(&FileExporter::default(), source, &mut |_| true).unwrap();
+            std::fs::read(&path).unwrap()
+        };
+        let reference = fresh(&project);
+        assert!(reference != fresh(&still), "the motion between centers must affect the movie");
+        let timing = run(&exporter, &project, &mut |_| true).unwrap().timing.unwrap();
+        assert!(std::fs::read(&path).unwrap() == reference);
+        let replay = timing.packet_replay.unwrap();
+        assert_eq!(replay.muxed_frames, FRAMES - 2 * group);
+        assert!(replay.first_miss.is_none());
+    });
+}
+
+#[test]
 fn a_hidden_alpha_matte_pulse_interrupts_fallback_replay() {
     use effectcraft_project::{MatteKind, TrackMatte};
 

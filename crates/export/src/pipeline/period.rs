@@ -128,13 +128,13 @@ enum Unit {
     Gop,
 }
 
-/// Keep open-refusal replay to the original hidden alpha case. The
-/// software-only splice planner also understands shutter samples, but a
-/// declined external request has not opted into that wider regime.
+/// A visible solid may move during the exposure. Only the splice planner
+/// compares all its shutter placements. A hidden alpha provider must
+/// still be unblurred and directly referenced.
 pub(super) fn fallback_sources(comp: &Comp) -> bool {
     comp.layers.len() <= MAX_LAYERS
         && comp.layers.iter().all(|layer| {
-            !layer.switches.motion_blur
+            (!layer.switches.motion_blur || layer.switches.video)
                 && layer.track_matte.is_none_or(|matte| {
                     let mut sources = comp.layers.iter().filter(|source| source.id == matte.layer);
                     matte.kind == effectcraft_project::MatteKind::Alpha
@@ -336,7 +336,9 @@ fn same_shutters(
 /// are made normally. No entry can name a picture in a future fresh run.
 pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool, mut room: usize) -> Option<Vec<Hit>> {
     let Some(k) = eligible_interval(job, comp, total, keyint, splice) else {
-        if !splice || !job.exact_holds {
+        // After an open refusal, a blurred solid must pass the dedicated
+        // shutter proof below. Never substitute a center-only certificate.
+        if !splice || !job.exact_holds || (job.fallback_replay.get().is_some() && comp.layers.iter().any(|l| l.switches.motion_blur)) {
             return None;
         }
         return certified_runs(job, comp, total, keyint, room, |frames| crate::cert::ExactBatch::for_splice(job, frames));
