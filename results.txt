@@ -1,0 +1,14 @@
+movinglong 0 
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+short          title     av1    wall    6.55 user   18.18 sys   0.37 rss    378MB flt     156k n1 1.39MB 8dfe1787da | export took 6.48 s for 180 frames (27.76 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.36 s, encoder 6
+timing: export took 6.61 s for 180 frames (27.24 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.33 s, encoder 6.52 s, writing output 0.00 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: AV1, profile Main, 10000 kbps, built-in software encoder (not a hardware encoder)
+no samples
