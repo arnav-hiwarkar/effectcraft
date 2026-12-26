@@ -24,11 +24,32 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |Exact holds|Yes, once the job has settled on the CPU. Each reused picture passes on the record of the files it was drawn from.|
 |Tiles, card holds|Yes, on the same terms.|
 |Affine holds, period and splice replay|No. They need a job with no GPU and no disk cache.|
-|PNG cycles, matte reuse|No. They need a job with no disk cache.|
+|PNG cycles|Yes for proven loops of generated solids on the CPU when the disk cache supplies no frames. The first full period can start after Auto chooses the CPU.|
+|Matte reuse|Yes for native PNG and EXR alpha-only files. Each newly rendered frame keeps its own source record.|
 |Effect plan, AAC worker|Neither condition stops them.|
 
 So for most of these features a gain measured in a headless run without a GPU or a disk cache says
 nothing about the app. Measure both. A job that settles on the GPU uses none of the CPU holds.
+
+## Image sequence controls
+
+Use `EFFECTCRAFT_PNG_CYCLE=1` to isolate PNG8 cycles. The proof checks every requested
+frame, including a partial final repetition. A missing or incomplete source record on a
+cached job cancels replay. The encoder description reports planned and written repeats
+separately from files reused from an earlier export.
+
+Use `EFFECTCRAFT_SEQUENCE_MATTE_REUSE=1` to isolate alpha-only compression reuse. PNG8
+compares every final gray sample, including partial CPU draws. PNG16 and EXR compare
+the rendered float coverage bits. Workers can encode independently while the first
+file is still being prepared. The encoder description counts actual matches. These
+jobs still render the source and write each requested file.
+
+The `sequence_probe` example accepts a new output directory, output mode, scene and
+optional `4k` size. Compare `rgb cards` with `rgb pulse` for a 31-frame loop and a
+changed last frame. Compare `matte covered`, `matte footage` and `matte title` for
+moving color over an opaque solid, a decoded generated PNG and text. Each uses the
+CPU compositor and a fresh disk cache. The reported export time excludes setup and
+the final cache flush. Check whole-process time as well as file identity.
 
 ## To compare
 
