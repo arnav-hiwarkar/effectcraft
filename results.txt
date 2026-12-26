@@ -1,0 +1,14 @@
+movinglong 0 
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+short          moving    webm   wall    4.45 user   14.90 sys   0.91 rss    952MB flt     303k n1 1.05MB 8d71f7a693 | export took 4.32 s for 60 frames (13.90 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 3.12 s, encoder 4.
+timing: export took 4.85 s for 60 frames (12.37 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 3.30 s, encoder 4.68 s, writing output 0.00 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: WebM (VP9 + Opus), Vp9, built-in software encoder (not a hardware encoder)
+no samples: []
