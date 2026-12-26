@@ -28,6 +28,8 @@ pub(crate) struct Canvas {
     px: Option<Vec<[u8; 4]>>,
     img: Option<Image>,
     waiting: Vec<Later<Source>>,
+    /// Is each layer rounded to the comp's depth before the next is drawn?
+    pub rounded: bool,
     /// Bytes of the layers that wait.
     bytes: usize,
 }
@@ -40,11 +42,12 @@ const WAITING_LAYERS: usize = 512;
 impl Canvas {
     /// A clear one.
     pub fn new(width: u32, height: u32) -> Canvas {
-        Canvas { width, height, px: None, img: None, waiting: Vec::new(), bytes: 0 }
+        Canvas { width, height, px: None, img: None, waiting: Vec::new(), rounded: true, bytes: 0 }
     }
 
+    /// An image. Who draws on it may round it later: the moments of a shutter are added up first.
     pub fn of(img: Image) -> Canvas {
-        Canvas { width: img.width, height: img.height, px: None, img: Some(img), waiting: Vec::new(), bytes: 0 }
+        Canvas { width: img.width, height: img.height, px: None, img: Some(img), waiting: Vec::new(), rounded: false, bytes: 0 }
     }
 
     fn pixels(&self) -> usize {

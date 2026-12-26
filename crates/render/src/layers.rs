@@ -689,8 +689,10 @@ impl<'a> Renderer<'a> {
             let size = (canvas.width, canvas.height);
             let matte = self.has_matte(ctx, layer);
             let placed = (!layer.preserve_transparency && self.profile.is_none()).then(|| self.placement(ctx, layer, &st.body));
+            let moves = placed.as_ref().is_some_and(|pl| pl.matrices.len() > 1);
             let later = match &placed {
-                Some(pl) if matte || pl.matrices.len() > 1 => self.mixed(ctx, layer, &st, size, pl, blend).map(|mixed| Some(Later::Mixed(Box::new(mixed)))),
+                Some(_) if (matte || moves) && !canvas.rounded => None,
+                Some(pl) if matte || moves => self.mixed(ctx, layer, &st, size, pl, blend).map(|mixed| Some(Later::Mixed(Box::new(mixed)))),
                 Some(pl) => self.later(&st, size, pl, blend).map(|warp| warp.map(Later::Warp)),
                 None => None,
             };
@@ -808,6 +810,11 @@ impl<'a> Renderer<'a> {
     /// [`Self::later`] does. `None`: it takes whole pictures.
     fn mixed(&self, ctx: &EvalCtx, layer: &Layer, st: &StyledLayer, size: (u32, u32), pl: &Placement, blend: PlacementBlend) -> Option<Mixed<Source>> {
         let PlacementBlend { mode, opacity, .. } = blend;
+        // (rows leave out an opacity of one or more; whole pictures multiply by it)
+        let fades = |opacity: f32| (0.0..=1.0).contains(&opacity);
+        if !fades(opacity) {
+            return None;
+        }
         let clip = self.clip.map(|c| c.to_rect());
         let place = |buf: &Arc<Buf>, key: Option<u64>, pl: &Placement| {
             Placed::new(size, Source(buf.clone()), || self.cache?.clear_tiles_of(key?, buf), &pl.matrices, pl.sampling, clip)
@@ -819,6 +826,11 @@ impl<'a> Renderer<'a> {
                 // (a matte that is not finite spreads where it is not on the layer; a rounded one is)
                 self.pipe.levels?;
                 let matte = ctx.comp.layer(tm.layer)?;
+                let shown = ctx.opacity(matte) as f32;
+                // (styles are not rounded, so theirs may not be finite)
+                if !fades(shown) || styles::active(ctx, matte) {
+                    return None;
+                }
                 let (buf, key, _) = if matte.is_active_at(ctx.time) { self.layer_buf_keyed(ctx, matte)? } else { return None };
                 let how = match tm.kind {
                     MatteKind::Alpha => Matte::Alpha,
@@ -826,7 +838,7 @@ impl<'a> Renderer<'a> {
                     MatteKind::Luma => Matte::Luma,
                     MatteKind::LumaInverted => Matte::LumaInverted,
                 };
-                Some((place(&buf, key, &self.placement(ctx, matte, &buf))?, how, ctx.opacity(matte) as f32))
+                Some((place(&buf, key, &self.placement(ctx, matte, &buf))?, how, shown))
             }
         };
         let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip };
