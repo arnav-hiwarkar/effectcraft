@@ -1,0 +1,20 @@
+movinglong 0 
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+Main → /home/runner/work/effectcraft/effectcraft/b/ref.mov (1920×1080, 240 frames, Apple ProRes 422 HQ · RGB)
+done: Main → /home/runner/work/effectcraft/effectcraft/b/ref.mov in 10.34s
+timing: export took 10.34 s for 240 frames (23.22 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 10.06 s, encoder 7.82 s, writing output 0.02 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: QuickTime (ProRes), profile Apple ProRes 422 HQ, built-in software encoder (not a hardware encoder)
+fast           movinglong av1    wall   22.46 user   63.16 sys   1.50 rss   1004MB flt     312k n1 8.02MB edbfa780ab | export took 22.35 s for 240 frames (10.74 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 8.18 s, encoder 
+limit          movinglong av1    wall   23.15 user   62.85 sys   1.63 rss   1115MB flt     377k n1 8.02MB edbfa780ab | export took 23.08 s for 240 frames (10.40 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 8.52 s, encoder 
+fast           movinglong av1    wall   22.06 user   62.26 sys   1.52 rss    998MB flt     307k n1 8.02MB edbfa780ab | export took 22.02 s for 240 frames (10.90 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 8.09 s, encoder 
+limit          movinglong av1    wall   22.14 user   62.24 sys   1.52 rss    980MB flt     310k n1 8.02MB edbfa780ab | export took 22.06 s for 240 frames (10.88 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 8.01 s, encoder 
+fast           movinglong av1    wall   22.05 user   62.20 sys   1.58 rss   1030MB flt     345k n1 8.02MB edbfa780ab | export took 21.96 s for 240 frames (10.93 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 7.97 s, encoder 
+limit          movinglong av1    wall   22.05 user   62.18 sys   1.53 rss   1014MB flt     335k n1 8.02MB edbfa780ab | export took 21.94 s for 240 frames (10.94 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 8.17 s, encoder 
