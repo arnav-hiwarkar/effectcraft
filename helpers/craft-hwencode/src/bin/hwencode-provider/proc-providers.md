@@ -47,7 +47,7 @@ no separate vendor property readback or proof of physical execution.
 The helper advertises candidate formats separately. Only a successful live
 probe establishes support for a particular request. All formats require
 progressive limited Rec. 709, even dimensions from 128×128 through 4096×2160
-and a positive bitrate. For `encode.frame`, supply tightly packed Y, U and V
+and a positive bitrate or a negotiated HEVC fixed QP. For `encode.frame`, supply tightly packed Y, U and V
 planes in order, with sample dimensions and byte strides. The helper
 interleaves U and V.
 
@@ -73,10 +73,11 @@ target as the peak, and one second of peak-rate buffering. Use `cbr` for
 equal minimum, average and peak. QSV selects the mode from the rates. The
 other backends also receive an explicit mode. The `encode.opened` extension
 `requested_rate` records these arguments in kbit/s and kbits. There is no
-rate-property readback. The v1 adapter receives the host’s bitrate target
-and cannot independently select constant QP or interpret a software CRF.
+rate-property readback. For a separate [HEVC fixed-QP trial](../../../../../docs/tessera/astra20-cqp-roi.md),
+leave `EFFECTCRAFT_HW_RATE` unset and use the host's `-cqp` selector. The host
+checks actual probe and movie slice headers. No ROI is requested.
 
-Startup writes eleven black frames and checks the first three, including
+By default startup writes eleven black frames and checks the first three, including
 a forced IDR on the third. Remaining probe packets are validated and discarded
 as output arrives. Require another IDR at movie frame zero, a single I-IDR or
 P slice per picture, matching frame timing and stable in-band parameter sets.
@@ -85,6 +86,12 @@ level and depth from the SPS and puts VPS/SPS/PPS in hvcC. It accepts one
 layer and one temporal level with no reordering. The host validates the full
 configuration before input. An open refusal permits host fallback. Failures
 after submission abort the export. The helper never selects software.
+
+For the opt-in VBR experiment, set `EFFECTCRAFT_HW_BFRAMES=1`. A moving
+probe must demonstrate a reordered pair before a second forced IDR.
+The provider reports a one-frame decode lead and an eight-frame output
+delay. See the [timing and rejection procedure](../../../../../docs/tessera/bframes.md)
+for the required packet order, controls and limitations.
 
 One reusable picture and, from the first planar frame, one reusable chroma
 buffer, at most 17 queued packet
@@ -101,7 +108,7 @@ Compatibility, actual bitrate, quality and performance remain unmeasured.
 On Linux or Windows, set `EFFECTCRAFT_NVENC_TRIAL` in the provider environment
 only for an explicit, byte-changing experiment. Unset it to retain the existing
 command and black preroll. Other providers ignore this variable. Request VBR,
-no B pictures and a key interval of at least seven. The regular format, device,
+no B pictures, no fixed QP and a key interval of at least seven. The regular format, device,
 rate, exchange and IDR checks still apply.
 
 | Value | Request | Sequential sessions including the movie |

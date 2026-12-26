@@ -2610,6 +2610,7 @@ fn describe_encoder(om: &OutputModule, hardware: Option<&Result<crate::hardware:
     use effectcraft_project::render_queue::WebmVideoCodec;
     let rate = |om: &OutputModule| match om.codec.rate_control {
         effectcraft_project::render_queue::RateControlMode::Bitrate => format!("{} kbps", om.bitrate_kbps),
+        effectcraft_project::render_queue::RateControlMode::Quality if matches!(hardware, Some(Ok(_))) => format!("requested quality {}", om.codec.quality),
         effectcraft_project::render_queue::RateControlMode::Quality => format!("constant quality {}", om.codec.quality),
     };
     let mut label = om.format.label().to_string();

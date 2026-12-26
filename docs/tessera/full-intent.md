@@ -34,6 +34,10 @@ strict CBR, native CRF or ROI. An explicit average translation can reject
 even a visually excellent static clip. Use a measured reference table where
 available. No estimate is evidence of equivalence to software.
 
+For the separate [fixed HEVC luma QP trial](astra20-cqp-roi.md), the host
+checks emitted slice QPs before and during export. Native driver controls
+remain unverified.
+
 The Linux provider returns the profile, depth, adapter, preroll and requested
 rate in its open reply. Require that receipt for translated average jobs,
 including the matching one-second buffer and provider VBR or CBR relation.

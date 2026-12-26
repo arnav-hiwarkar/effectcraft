@@ -8,13 +8,13 @@ probe, file exchange, planar conversion, pipe traffic and upload.
 bits, or emits a CRA after the discarded pictures. A successful launch and a
 key flag cannot establish either profile or a fresh decoding boundary. Require
 matching parameter sets in the same running session and a genuine movie IDR.
-The helper must refuse invalid layouts, changed sets, reordered pictures and
+The helper must refuse invalid layouts, changed sets, unnegotiated reordering and
 failed drain. Only an open refusal permits software fallback.
 
 **Limits.** Trust the explicit installed hardware encoder and its drivers.
 No device attestation or vendor rate-property readback. The host supplies the
 bitrate target, including any quality mapping. Byte rate alone cannot certify
-quality. One layer, progressive limited Rec. 709, no B frames, bounded packet
+quality. One layer, progressive limited Rec. 709, [optional B frames](bframes.md), bounded packet
 delay, no cross-process surface sharing. Support depends on the selected
 installation, hardware and driver.
 

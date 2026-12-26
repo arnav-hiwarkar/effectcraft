@@ -161,6 +161,7 @@ pub struct BridgeReceipt {
     bit_depth: u8,
     probe_frames: u32,
     requested_rate: BridgeRate,
+    cqp_probe: Option<[String; 3]>,
 }
 
 #[derive(serde::Deserialize)]
@@ -171,14 +172,39 @@ struct BridgeRate {
     peak_kbps: u32,
     buffer_kbits: u32,
     driver_readback: bool,
+    hevc_cqp: Option<u8>,
 }
 
 impl BridgeReceipt {
+    fn matches_session(&self, api: &str, profile: &str, depth: u8) -> bool {
+        self.provider.eq_ignore_ascii_case(api) && self.profile == profile && self.bit_depth == depth
+            && (3..=128).contains(&self.probe_frames) && !self.requested_rate.driver_readback
+    }
+
+    /// Bind the requested control to this open. The caller must still parse
+    /// the three length-prefixed samples and enforce QP throughout the job.
+    fn cqp_probe(&self, api: &str, profile: &str, depth: u8, qp: u8) -> Option<[Vec<u8>; 3]> {
+        let rate = &self.requested_rate;
+        if !self.matches_session(api, profile, depth) || !matches!((profile, depth), ("main", 8) | ("main10", 10))
+            || !(1..=51).contains(&qp) || rate.mode != "cqp" || rate.hevc_cqp != Some(qp)
+            || (rate.average_kbps, rate.peak_kbps, rate.buffer_kbits) != (0, 0, 0)
+        {
+            return None;
+        }
+        let decode = |s: &String| {
+            if s.is_empty() || s.len() > 256 * 1024 {
+                return None;
+            }
+            base64_decode(s).filter(|sample| !sample.is_empty())
+        };
+        let [first, predicted, forced] = self.cqp_probe.as_ref()?;
+        Some([decode(first)?, decode(predicted)?, decode(forced)?])
+    }
+
     pub fn confirmed_request(&self, api: &str, profile: &str, depth: u8, average: u32) -> Option<&'static str> {
         let rate = &self.requested_rate;
-        if !self.provider.eq_ignore_ascii_case(api) || self.profile != profile || self.bit_depth != depth
-            || !(3..=128).contains(&self.probe_frames) || rate.average_kbps != average || average == 0
-            || rate.buffer_kbits != rate.peak_kbps || rate.driver_readback
+        if !self.matches_session(api, profile, depth) || rate.average_kbps != average || average == 0
+            || rate.buffer_kbits != rate.peak_kbps || rate.hevc_cqp.is_some() || self.cqp_probe.is_some()
         {
             return None;
         }
@@ -381,24 +407,50 @@ impl<'a> VideoHelper<'a> {
     /// cancelled, so every job's error reaches its own caller. Settings the device can't do are
     /// refused here too, before anything is opened.
     pub fn open_encoder(&mut self, p: &EncodeParams) -> Result<Opened, VideoError> {
-        self.open_with_limits(p, MAX_FRAMES_IN_FLIGHT, u64::MAX, None)
+        self.open_with_limits(p, MAX_FRAMES_IN_FLIGHT, u64::MAX, None, None)
     }
 
     /// For helpers that acknowledge copied inputs promptly, even when buffering output.
     /// Use at most two slots and bound this job's exchange regions, including flush space.
     /// This does not shrink an exchange file grown by a previous job.
     pub fn open_encoder_bounded(&mut self, p: &EncodeParams, max_exchange_bytes: u64) -> Result<Opened, VideoError> {
-        self.open_with_limits(p, 2, max_exchange_bytes, None)
+        self.open_with_limits(p, 2, max_exchange_bytes, None, None)
     }
 
     /// Require the exact probe, prepared properties and final sample totals for
     /// the same point passed to the executable with [`vt::Point::argument`].
     pub fn open_vt_encoder_bounded(&mut self, point: &vt::Point, max_exchange_bytes: u64) -> Result<Opened, VideoError> {
         let params = point.params(&self.devices).map_err(|why| VideoError::Job { code: ErrorCode::Unsupported, message: why.into() })?;
-        self.open_with_limits(&params, 2, max_exchange_bytes, Some(vt::Trial::new(point)))
+        self.open_with_limits(&params, 2, max_exchange_bytes, Some(vt::Trial::new(point)), None)
     }
 
-    fn open_with_limits(&mut self, p: &EncodeParams, max_slots: usize, max_exchange_bytes: u64, vt: Option<vt::Trial>) -> Result<Opened, VideoError> {
+    /// Refuse the session before returning a usable job unless the bridge
+    /// receipt matches and the caller verifies the coded samples against hvcC.
+    pub fn open_cqp_encoder_bounded(
+        &mut self,
+        p: &EncodeParams,
+        qp: u8,
+        max_exchange_bytes: u64,
+        verify: impl FnOnce(&[u8], &[Vec<u8>; 3]) -> bool,
+    ) -> Result<Opened, VideoError> {
+        let mut opened = self.open_with_limits(p, 2, max_exchange_bytes, None, Some(qp))?;
+        let probe = opened.bridge.take().and_then(|receipt| {
+            let device = self.devices.iter().find(|device| device.id == p.device)?;
+            let depth = if p.profile == "main10" { 10 } else { 8 };
+            receipt.cqp_probe(&device.api, &p.profile, depth, qp)
+        });
+        if !opened.hardware || opened.reorder != 0 || !probe.is_some_and(|samples| verify(&opened.codec_config, &samples)) {
+            // A valid stream with adaptive QP is unsupported here. Do not
+            // count a policy refusal as a helper crash.
+            self.stop(false);
+            return Err(VideoError::Job { code: ErrorCode::Unsupported, message: "unverified HEVC fixed-QP session".into() });
+        }
+        Ok(opened)
+    }
+
+    fn open_with_limits(
+        &mut self, p: &EncodeParams, max_slots: usize, max_exchange_bytes: u64, vt: Option<vt::Trial>, hevc_cqp: Option<u8>,
+    ) -> Result<Opened, VideoError> {
         self.alive()?;
         if !self.state.is_empty() {
             return Err(VideoError::Request("a video job is already open on this helper: finish or cancel it first".into()));
@@ -420,6 +472,7 @@ impl<'a> VideoHelper<'a> {
             height: p.height,
             rate: p.rate,
             bitrate_kbps: p.bitrate_kbps,
+            hevc_cqp,
             vt_quality_permille: p.vt_quality_permille,
             profile: p.profile.clone(),
             bit_depth: picture.bit_depth,
@@ -429,7 +482,7 @@ impl<'a> VideoHelper<'a> {
         };
         // A request that can't be written is found before the job, the ids and the regions exist.
         request_line(&VideoRequest::EncodeOpen(build(self.jobs.next_id()))).map_err(VideoError::Request)?;
-        let surface = self.negotiate_input(p, picture)?;
+        let surface = self.negotiate_input(p, picture, hevc_cqp)?;
         let over_budget =
             || VideoError::Job { code: ErrorCode::Unsupported, message: format!("the video job needs more than {max_exchange_bytes} bytes of exchange space") };
         if end > max_exchange_bytes {
@@ -580,7 +633,7 @@ impl<'a> VideoHelper<'a> {
     }
 
     /// Reject unsupported jobs, otherwise report whether this job also accepts surfaces.
-    fn negotiate_input(&self, p: &EncodeParams, picture: PictureLayout) -> Result<bool, VideoError> {
+    fn negotiate_input(&self, p: &EncodeParams, picture: PictureLayout, hevc_cqp: Option<u8>) -> Result<bool, VideoError> {
         let depth = picture.bit_depth;
         let refuse = |why: String| Err(VideoError::Job { code: ErrorCode::Unsupported, message: why });
         let codec = match p.codec {
@@ -593,10 +646,11 @@ impl<'a> VideoHelper<'a> {
         if p.rate.contains(&0) || p.keyint == 0 {
             return refuse("the frame rate and keyframe interval must be positive".into());
         }
-        let control = match (p.vt_quality_permille, p.bitrate_kbps) {
-            (None, 1..) => "bitrate",
-            (Some(1..=1000), 0) => "vt_quality_permille",
-            _ => return refuse("choose a positive bitrate or a VT quality point from 1 to 1000".into()),
+        let control = match (p.vt_quality_permille, p.bitrate_kbps, hevc_cqp) {
+            (None, 1.., None) => "bitrate",
+            (Some(1..=1000), 0, None) => "vt_quality_permille",
+            (None, 0, Some(1..=51)) if p.codec == Codec::Hevc && p.keyint >= 2 => "hevc_cqp",
+            _ => return refuse("choose one supported bitrate, VT quality or HEVC fixed-QP setting".into()),
         };
         if p.colour.range != ColourRange::Limited {
             return refuse("the video helper requires limited range".into());
@@ -1085,6 +1139,24 @@ mod tests {
         receipt.requested_rate.peak_kbps = 4000;
         receipt.requested_rate.buffer_kbits = 4000;
         assert!(receipt.confirmed_request("VAAPI", "main10", 10, 4000).is_some());
+    }
+
+    #[test]
+    fn a_fixed_qp_echo_cannot_replace_probe_samples_or_claim_driver_readback() {
+        let mut receipt: BridgeReceipt = serde_json::from_value(serde_json::json!({
+            "provider":"nvenc", "profile":"main", "bit_depth":8, "probe_frames":11,
+            "requested_rate":{"mode":"cqp","hevc_cqp":21,"average_kbps":0,"peak_kbps":0,"buffer_kbits":0,"driver_readback":false}
+        })).unwrap();
+        let probe = |r: &BridgeReceipt| r.cqp_probe("NVENC", "main", 8, 21);
+        assert!(probe(&receipt).is_none());
+        receipt.cqp_probe = Some(["AQ==".into(), "Ag==".into(), "Aw==".into()]);
+        assert!(probe(&receipt).is_some());
+        assert!(receipt.cqp_probe("NVENC", "main", 8, 20).is_none());
+        receipt.requested_rate.driver_readback = true;
+        assert!(probe(&receipt).is_none());
+        receipt.requested_rate.driver_readback = false;
+        receipt.requested_rate.average_kbps = 1000;
+        assert!(probe(&receipt).is_none());
     }
 
     #[test]

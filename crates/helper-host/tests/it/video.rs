@@ -108,6 +108,9 @@ impl Fake {
                 EncodeCaps { codec: "hevc".into(), profiles: vec!["main".into()], bit_depths: vec![10], ..caps.clone() },
                 EncodeCaps { profiles: vec!["main10".into()], bit_depths: vec![8, 10], ..caps },
             ],
+            "cqp" => vec![EncodeCaps {
+                codec: "hevc".into(), profiles: vec!["main".into()], rate_control: vec!["hevc_cqp".into()], ..caps
+            }],
             "vt_quality" => vec![EncodeCaps { rate_control: vec!["vt_quality_permille".into()], ..caps }],
             "split_caps" => vec![
                 EncodeCaps { bit_depths: vec![10], ..caps.clone() },
@@ -240,6 +243,20 @@ impl Fake {
     fn handle(&mut self, request: VideoRequest) -> bool {
         match request {
             VideoRequest::Hello { frames, .. } => self.hello(&frames),
+            VideoRequest::EncodeOpen(open) if self.is("cqp") => {
+                // Opaque synthetic config and probe bytes. Echo the actual wire
+                // values so a lost QP or a leaked bitrate fails negotiation.
+                let reply = serde_json::json!({
+                    "op":"encode.opened", "job":open.job, "codec_config":"AQID", "delay":1, "reorder":0, "hardware":true,
+                    "provider":"nvenc", "profile":open.profile, "bit_depth":open.bit_depth, "probe_frames":11,
+                    "requested_rate":{"mode":"cqp", "hevc_cqp":open.hevc_cqp, "average_kbps":open.bitrate_kbps,
+                                      "peak_kbps":0, "buffer_kbits":0, "driver_readback":false},
+                    "cqp_probe":["AQ==","Ag==","Aw=="]
+                });
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{MAGIC}{reply}");
+                let _ = out.flush();
+            }
             VideoRequest::EncodeOpen(open) if self.is("open_unsupported") => {
                 say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Unsupported, message: "no".into() });
             }
@@ -576,6 +593,23 @@ fn check_capabilities(exe: &Path) -> bool {
     let after = h.as_mut().map(|h| encode(h, 3).map(|p| p.len()));
     all &= check("video: invalid settings leave a later matching capability usable", refused && matches!(after, Some(Ok(3))), &after);
     drop(h);
+
+    for accept in [true, false] {
+        let mut h = start(exe, "cqp", 20_000).ok();
+        let point = EncodeParams { codec: Codec::Hevc, profile: "main".into(), bitrate_kbps: 0, ..params() };
+        let mut seen = false;
+        let result = h.as_mut().map(|h| {
+            h.open_cqp_encoder_bounded(&point, 22, 16 << 20, |config, samples| {
+                seen = config == [1, 2, 3] && samples == &[vec![1], vec![2], vec![3]];
+                accept
+            }).map(|job| job.hardware)
+        });
+        let outcome = match accept {
+            true => matches!(result, Some(Ok(true))),
+            false => matches!(result, Some(Err(VideoError::Job { code: ErrorCode::Unsupported, .. }))),
+        };
+        all &= check("video: a matching CQP echo still requires acceptance of the actual probe", seen && outcome, &result);
+    }
 
     let mut h = start(exe, "vt_quality", 20_000).ok();
     let invalid = [

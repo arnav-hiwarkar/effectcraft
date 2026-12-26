@@ -54,11 +54,18 @@ helper answers with the usual fields plus a `video` object:
   it can `encode` and `decode`. Two GPUs that both offer H.264 are both listed; EffectCraft picks
   one and its render log says which. The rule for choosing is still open in RFC-0031.
 - A single `encode` entry on the chosen device must cover the codec, size, profile, requested
-  depth and `bitrate` rate control. An omitted list advertises no support. Both frame rate
-  components, the bitrate and the keyframe interval must be positive.
-  The [experimental VT extension](vt-rate.md) replaces `bitrate` with
-  `vt_quality_permille` in that entry. Only this mode sends zero bitrate alongside
-  a quality point and requires the same point and hardware confirmation in the reply.
+  depth and selected rate control. An omitted list advertises no support. Both frame rate
+  components and the keyframe interval must be positive. Choose exactly one control.
+  Ordinary `bitrate` jobs send a positive bitrate. The [experimental VT extension](vt-rate.md)
+  sends zero bitrate with `vt_quality_permille` and requires the same point and hardware confirmation.
+- The [fixed HEVC luma QP trial](tessera/astra20-cqp-roi.md) requires `hevc_cqp` in the entry,
+  zero `bitrate_kbps`, integer `hevc_cqp` from 1 to 51 and a key interval of at least two.
+  The matching `encode.opened` must report hardware, zero reorder, provider, profile, bit depth,
+  probe frame count and `requested_rate` with mode `cqp`, matching `hevc_cqp`, zero
+  `average_kbps`, `peak_kbps`, `buffer_kbits` and false `driver_readback`.
+  Only this extension includes `cqp_probe`, three base64 strings holding complete disposable
+  length-prefixed IDR/P/IDR samples, each at most 192 KiB decoded. Movie packets stay in the
+  exchange file. The host parses both probe and movie headers against the returned hvcC.
 - The helper answers `describe` with no effects.
 - **Start-up order.** The helper starts its hardware APIs (CUDA, VA-API and others) on one thread,
   in a fixed order, before it answers `hello`. Starting NVENC and VA-API on two threads at once
@@ -91,7 +98,7 @@ encode.open → encode.opened → ((encode.frame | encode.surface) → encode.pa
 
 | Request | Reply | |
 |---|---|---|
-| `{"op":"encode.open","job":1,"device":"nvenc:0","codec":"h264","width":1920,"height":1080,"rate":[30,1],"bitrate_kbps":15000,"profile":"high","keyint":60,"colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[{"in":{"offset":0,"len":3110400},"out":{"offset":3110400,"len":1048576}},…]}` | `{"op":"encode.opened","job":1,"codec_config":"<base64 avcC>","delay":2}` | `job` is chosen by EffectCraft and is never reused. `slots` is the memory the helper may use, decided by EffectCraft. `codec_config` is the `avcC` (H.264) or `hvcC` (HEVC) record for the MP4 sample entry. `delay` is the number of frames the encoder holds back (B-frames), at most 64; a larger `delay` is a protocol break. The optional `reorder` (default: `delay`, and never more) is how many frames early every `dts` is; an encoder that only buffers and never reorders says 0. `hardware` (default false) is true only when the encoder's own API reports, for this job, that it runs on hardware; the render log says "hardware encoder" only then. |
+| `{"op":"encode.open","job":1,"device":"nvenc:0","codec":"h264","width":1920,"height":1080,"rate":[30,1],"bitrate_kbps":15000,"profile":"high","keyint":60,"colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[{"in":{"offset":0,"len":3110400},"out":{"offset":3110400,"len":1048576}},…]}` | `{"op":"encode.opened","job":1,"codec_config":"<base64 avcC>","delay":2}` | `job` is chosen by EffectCraft and is never reused. `slots` is the memory the helper may use, decided by EffectCraft. `codec_config` is the `avcC` (H.264) or `hvcC` (HEVC) record for the MP4 sample entry. `delay` is the maximum number of frames the encoder can hold back, at most 64; a larger `delay` is a protocol break. The optional `reorder` (default: `delay`, and never more) is how many frames early every `dts` is; an encoder that only buffers and never reorders says 0. `hardware` (default false) is true only when the encoder's own API reports, for this job, that it runs on hardware; the render log says "hardware encoder" only then. |
 | `{"op":"encode.frame","job":1,"frame":0,"slot":0,"planes":[{"offset":0,"stride":1920,"size":[1920,1080],"len":2073600},{"offset":2073600,"stride":960,"size":[960,540],"len":518400},{"offset":2592000,"stride":960,"size":[960,540],"len":518400}]}` | `{"op":"encode.packets","job":1,"frame":0,"packets":[{"offset":0,"len":41230,"pts":0,"dts":-2,"key":true}]}` | The picture is in `slots[0].in`. `planes` lists Y, U and V: `offset` is from the start of the file, `size` is in samples, `len` is `stride × height` bytes. EffectCraft sets them, and the helper reads only them. The reply means the slot may be reused and says where the packets are, inside `slots[0].out`. It may hold no packets (the encoder is still holding frames) or several. |
 | `{"op":"encode.flush","job":1,"out":{"offset":…,"len":…}}` | `{"op":"encode.packets","job":1,"frame":null,"packets":[…]}` then `{"op":"encode.flushed","job":1}` | EffectCraft sends it only after every `encode.frame` has been answered, and after it sends only `cancel` or `encode.close`. The helper answers with exactly one `encode.packets` with `"frame":null` (its `packets` may be empty), then exactly one `encode.flushed`. The packets are the rest of the stream, inside `out`, and their offsets are counted from it. EffectCraft sizes `out` for the frames the encoder still holds: at least `(delay + 1)` times the length of a slot's `out` region. If the encoder's output still does not fit, the helper answers `error` with code `packet_too_large`. |
 
@@ -120,7 +127,10 @@ extension transfers bytes through the exchange file. It carries no GPU handle.
   Ranges may be adjacent or in any order. EffectCraft reads packets in reply order.
 - **Timestamps** are in units of 1 / `rate[0]` seconds, so frame `i` has `pts = i × rate[1]`.
   Packets come in decoding order, and packet `n` has
-  `dts = (n - reorder) × rate[1]`.
+  `dts = (n - reorder) × rate[1]`. Preserve negative initial decoding times.
+  A sync sample at n must show frame n and all earlier display frames must
+  already have arrived. Reordered pictures cannot cross a sync boundary.
+  See [closed B pictures](tessera/bframes.md) for the opt-in provider modes.
 - **Who owns what.** EffectCraft decides every offset. The helper reads only the slot it is told
   to and writes only that slot's `out` region (or the `out` region of `encode.flush`). EffectCraft
   checks every offset and length it gets back with checked arithmetic against the regions it gave
