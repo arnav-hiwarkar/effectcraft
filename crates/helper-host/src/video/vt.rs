@@ -1,6 +1,8 @@
 //! Exact VideoToolbox v1 trials. The operator binds a launch plan to one
 //! software request. No interpolation across codecs, sizes, cadence or rates.
 
+mod budget;
+
 use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -110,7 +112,7 @@ impl Point {
             return Ok(());
         }
         match (self.bitrate_kbps, self.vt_quality_permille) {
-            (0, Some(1..=1000)) => Ok(()),
+            (0, Some(1..=1000)) => budget::Budget::new(self).validate(),
             (n, None) if n == self.fallback_kbps && n <= i32::MAX as u32 / 1000 => Ok(()),
             _ => Err("request the original average or VT quality 1..1000 with zero bitrate"),
         }
@@ -247,40 +249,61 @@ struct Delivered {
     vt_video_bytes: u64,
 }
 
+#[derive(Debug)]
+pub(super) enum Rejection {
+    Protocol(&'static str),
+    Budget(&'static str),
+}
+
+impl From<&'static str> for Rejection {
+    fn from(why: &'static str) -> Self {
+        Self::Protocol(why)
+    }
+}
+
 /// The client has one active job. Only accepted, copied packet batches enter
 /// these counters, including the batch with frame=null during finish.
 pub(super) struct Trial {
     expected: Receipt,
+    budget: Option<budget::Budget>,
     frames: u64,
     bytes: u64,
 }
 
 impl Trial {
     pub(super) fn new(point: &Point) -> Self {
-        Self { expected: point.receipt(), frames: 0, bytes: 0 }
+        Self { expected: point.receipt(), budget: point.vt_quality_permille.map(|_| budget::Budget::new(point)), frames: 0, bytes: 0 }
     }
 
-    pub(super) fn observe(&mut self, verdict: &Verdict, json: &str) -> Result<(), &'static str> {
+    pub(super) fn observe(&mut self, verdict: &Verdict, json: &str) -> Result<(), Rejection> {
         match verdict {
             Verdict::Opened { hardware, reorder, .. } => {
                 if !*hardware {
-                    return Err("VT hardware unconfirmed");
+                    return Err(Rejection::Protocol("VT hardware unconfirmed"));
                 }
                 if *reorder != 0 {
-                    return Err("VT calibration requires zero frame reordering");
+                    return Err(Rejection::Protocol("VT calibration requires zero frame reordering"));
                 }
                 self.confirm(json)?;
             }
             Verdict::Packets { packets, .. } => {
-                self.frames = self.frames.checked_add(packets.len() as u64).ok_or("VT frame count overflow")?;
                 for packet in packets {
+                    let index = self.frames;
+                    self.frames = index.checked_add(1).ok_or("VT frame count overflow")?;
                     self.bytes = self.bytes.checked_add(packet.len).ok_or("VT video byte count overflow")?;
+                    if let Some(budget) = &mut self.budget {
+                        let time = i128::from(index) * i128::from(self.expected.rate[1]);
+                        if i128::from(packet.dts) != time || packet.pts != packet.dts {
+                            return Err(Rejection::Protocol("VT quality sample does not match the calibrated decode timeline"));
+                        }
+                        budget.observe(packet.len, self.frames, self.bytes).map_err(Rejection::Budget)?;
+                    }
                 }
             }
             Verdict::Flushed { .. } => {
                 let done: Delivered = serde_json::from_str(json).map_err(|_| "missing or invalid VT flush totals")?;
                 if (done.vt_frames, done.vt_video_bytes) != (self.frames, self.bytes) {
-                    return Err("VT flush totals differ from delivered video samples");
+                    return Err(Rejection::Protocol("VT flush totals differ from delivered video samples"));
                 }
                 if self.expected.max_frame_qp.is_some() || self.expected.vt_quality_permille.is_some() {
                     self.confirm(json)?;
@@ -290,13 +313,28 @@ impl Trial {
                 } else if let (Some(frames), Some(bytes)) = (self.expected.frames, self.expected.match_video_bytes)
                     && (self.frames != frames || u128::from(self.bytes.abs_diff(bytes)) * 20 > u128::from(bytes))
                 {
-                    return Err("VT delivered the wrong frame count or missed the video size target by more than 5%");
+                    let why = "VT delivered the wrong frame count or missed the video size target by more than 5%";
+                    return Err(if self.budget.is_some() { Rejection::Budget(why) } else { Rejection::Protocol(why) });
                 }
                 log::info!("VT rate v1 validated {} video bytes in {} frames", self.bytes, self.frames);
             }
             _ => {}
         }
         Ok(())
+    }
+
+    pub(super) fn budget_message(&self, reason: &str) -> String {
+        let mut detail = format!("{reason} after {} video bytes in {} samples", self.bytes, self.frames);
+        if let Some(q) = self.expected.vt_quality_permille {
+            detail.push_str(&format!(", quality {q}/1000"));
+        }
+        if let (Some(frames), Some(bytes)) = (self.expected.frames, self.expected.match_video_bytes) {
+            detail.push_str(&format!(", reference {bytes} bytes in {frames} frames"));
+        }
+        if let Some([limit, _]) = self.expected.data_rate_limits {
+            detail.push_str(&format!(", peak {limit} bytes per second"));
+        }
+        detail
     }
 
     fn confirm(&self, json: &str) -> Result<(), &'static str> {

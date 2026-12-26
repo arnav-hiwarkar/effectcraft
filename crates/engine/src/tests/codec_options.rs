@@ -13,6 +13,34 @@ fn session() -> Session {
 }
 
 #[test]
+fn explicit_profiles_and_alpha_follow_the_final_writer() {
+    let mut s = session();
+    let add = "renderQueue.add";
+    let set = "renderQueue.setOutputModule";
+    let item = s.execute(add, json!({"format":"prores","channels":"rgba","proresProfile":"4444xq"})).unwrap();
+    let id = &item["item"];
+    let before = s.project.render_queue.clone();
+    for edit in [
+        json!({"item":id,"output":"clip.mp4","channels":"rgba"}),
+        json!({"item":id,"output":"clip.mp4","proresProfile":"4444"}),
+        json!({"item":id,"output":"clip.webm","webmCodec":"vp9","profile":"main10"}),
+        json!({"item":id,"format":"h264","profile":"main10"}),
+    ] {
+        assert!(s.execute(set, edit).is_err());
+        assert_eq!(s.project.render_queue, before);
+    }
+    let web = s.execute(set, json!({"item":id,"output":"clip.webm","webmCodec":"av1","profile":"main10","channels":"alpha"})).unwrap();
+    assert_eq!(web["outputBits"], 10);
+    s.execute(set, json!({"item":id,"webmCodec":"vp9"})).unwrap();
+    s.execute(set, json!({"item":id,"webmCodec":"av1"})).unwrap();
+    let output = &s.project.render_queue[0].output;
+    assert_eq!(output.channels, Channels::Alpha);
+    assert_eq!(output.codec.profile, CodecProfile::Main10);
+    let mov = s.execute(set, json!({"item":id,"output":"clip.mov","channels":"rgba"})).unwrap();
+    assert_eq!(mov["outputBits"], 12);
+}
+
+#[test]
 fn h264_preset_checks_the_final_output_format() {
     use effectcraft_project::render_queue::H264Preset;
     let mut s = session();

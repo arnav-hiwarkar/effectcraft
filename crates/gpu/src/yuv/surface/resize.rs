@@ -25,10 +25,12 @@ fn packed(g: &crate::GpuContext, img: &Image, format: Format, resize: SurfaceRes
     let pipe = g.yuv_pipe().unwrap();
     let src = g.upload_image(img).unwrap();
     let pipeline = pipe.surface_pipeline(&g.device, Some(resize)).unwrap();
-    let packing = Packing { target: Target::Staged, pipeline, resize: Some(resize) };
+    let packing = Packing { target: Target::StagedSurface, pipeline, resize: Some(resize) };
     let pending = start_for(&mut Enc::new(g), pipe, size, BG, conversion(format), packing, |_| Some(src)).unwrap();
     let n = pending.layout.surface_bytes().unwrap() as usize;
-    g.read_queued(pending.map, |view| Ok(view[..n].to_vec())).unwrap()
+    let lease = pending.lease(format).unwrap();
+    assert_eq!(lease.bytes().len(), n);
+    lease.bytes().to_vec()
 }
 
 fn codes(bytes: &[u8], format: Format) -> Vec<u16> {

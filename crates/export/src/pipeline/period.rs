@@ -109,6 +109,12 @@ fn storage<T>(count: usize, room: &mut usize) -> Option<Vec<T>> {
     Some(v)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Unit {
+    Image,
+    Gop,
+}
+
 fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Option<u64> {
     let k = u64::from(keyint);
     if k == 0 || k > MAX_SEED.min(total / 2) || total > MAX_FRAMES || !running(job) {
@@ -117,8 +123,6 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Opti
     if !std::ptr::eq(job.comp()?, comp)
         || job.settings.frame_count(comp) != total
         || job.choice()?.renderer != crate::JobRenderer::Cpu
-        || job.kept.get().is_some()
-        || job.options.caches.is_some()
         || comp.renderer != Renderer::Classic3D
         || comp.essential.is_some()
         || !(1..=MAX_LAYERS).contains(&comp.layers.len())
@@ -135,7 +139,7 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Opti
 /// Scratch space belongs to the caller's reservation and is freed before capture.
 pub(crate) fn image_period(job: &Cx<'_>, comp: &Comp, total: u64, mut room: usize) -> Option<u64> {
     let interval = eligible_interval(job, comp, total, 1)?;
-    let period = seed_frames(job, comp, total, interval, &mut room)?;
+    let period = seed_frames(job, comp, total, interval, Unit::Image, &mut room)?;
     running(job).then_some(period)
 }
 
@@ -153,7 +157,6 @@ fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: 
         || !std::ptr::eq(job.comp()?, comp)
         || !job.options.strict_footage
         || job.frame_times.is_some()
-        || job.kept.get().is_some()
         || job.choice()?.renderer != crate::JobRenderer::Cpu
     {
         return None;
@@ -222,11 +225,16 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
     let mut hits = storage::<Hit>((total / k) as usize, &mut room)?;
     if splice {
         // Compare entire groups, frame-major then layer-major, including inactive layers.
-        // Append a candidate after the dictionary. Only a miss consumes a permanent slot.
+        // Append a candidate after the dictionary. Only a miss advances the window.
         let layers = comp.layers.len();
         let width = (k as usize).checked_mul(layers)?;
-        let limit = (MAX_SEED as usize).checked_mul(layers)?;
-        let mut inputs = storage::<Sample>(limit.checked_add(width)?, &mut room)?;
+        // The proof window can wrap independently of the packet dictionary.
+        // A hit recorded before eviction must still name the original fresh
+        // mux offset. Replaying a group neither advances nor refreshes a slot.
+        let slots = (MAX_SEED / k) as usize;
+        let mut sources = storage::<usize>(slots, &mut room)?;
+        let mut inputs = storage::<Sample>((slots + 1).checked_mul(width)?, &mut room)?;
+        let mut fresh = 0;
         for group in 0..total / k {
             let at = group * k;
             let start = inputs.len();
@@ -240,15 +248,22 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
             }
             let (dictionary, candidate) = inputs.split_at(start);
             if let Some(slot) = dictionary.chunks_exact(width).position(|prior| prior == candidate) {
-                hits.push(Hit { at, source: slot * k as usize, captured: start / layers });
+                hits.push(Hit { at, source: sources[slot], captured: fresh });
                 inputs.truncate(start);
-            } else if inputs.len() > limit {
-                // Stop looking. All later frames, including this miss, stay fresh.
-                break;
+                continue;
             }
+            if sources.len() == slots {
+                let slot = (fresh / k as usize) % slots;
+                sources[slot] = fresh;
+                inputs.copy_within(start.., slot * width);
+                inputs.truncate(start);
+            } else {
+                sources.push(fresh);
+            }
+            fresh += k as usize;
         }
     } else {
-        let period = seed_frames(job, comp, total, k, &mut room)?;
+        let period = seed_frames(job, comp, total, k, Unit::Gop, &mut room)?;
         for at in (period..total).step_by(k as usize) {
             hits.push(Hit { at, source: (at % period) as usize, captured: period as usize });
         }
@@ -256,14 +271,15 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
     (running(job) && !hits.is_empty()).then_some(hits)
 }
 
-/// Preserve the original experiment's shortest whole-GOP divisor requirement.
-fn seed_frames(job: &Cx<'_>, comp: &Comp, total: u64, k: u64, room: &mut usize) -> Option<u64> {
+/// Movies still require a whole-GOP divisor. An image sequence can stop
+/// mid-loop, but every frame of that suffix must match the prefix too.
+fn seed_frames(job: &Cx<'_>, comp: &Comp, total: u64, k: u64, unit: Unit, room: &mut usize) -> Option<u64> {
     if !total.is_multiple_of(k) {
         return None;
     }
     let limit = MAX_SEED.min(total / 2);
     let mut periods = storage::<u64>((limit / k) as usize, room)?;
-    periods.extend((1..=limit / k).map(|n| n * k).filter(|&p| total.is_multiple_of(p)));
+    periods.extend((1..=limit / k).map(|n| n * k).filter(|&p| unit == Unit::Image || total.is_multiple_of(p)));
 
     let mut prefix = storage::<Sample>(limit as usize, room)?;
     for layer in &comp.layers {
@@ -423,10 +439,50 @@ mod tests {
         assert!(plan(&cx, comp, 11, 3, false, 1 << 20).is_none());
         // Simulate an interrupted mux. Neither planning nor replay is a disk hit.
         cx.plan_replay(3);
-        cx.wrote_replay();
+        cx.wrote_replay(1);
         let receipt = cx.timing(1.0, 4);
         assert!(receipt.encoder.contains("planned 3 frames, muxed 1"));
         assert_eq!(receipt.reused_frames, 0);
+    }
+
+    #[test]
+    fn solid_splice_survives_a_long_intro_and_keeps_absolute_fresh_offsets() {
+        // Four whole 60-frame groups fit. E evicts A. After the two hits,
+        // A evicts B, so B must be fresh before it can be replayed again.
+        let order = b"ABCDEEBABBB";
+        let k = 60;
+        let total = (order.len() - 1) * k + 2;
+        let mut project = Project::default();
+        let rate = FrameRate::FPS_25;
+        let mut comp = Comp::new(128, 64, rate, rate.tick_of(total as i64));
+        let solid = Solid { color: [1.0, 0.0, 0.0], width: 8, height: 8, pixel_aspect: 1.0 };
+        let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+        let mut layer = build::layer(&mut project, &comp, "Moving", LayerSource::Solid { item }, (8, 8), None);
+        layer.props.prop_mut("transform/position").unwrap().keys = (0..total)
+            .map(|i| {
+                let x = if i % k == k / 2 { order[i / k] } else { b'A' };
+                Keyframe::new(rate.tick_of(i as i64), Value::Vec3([f64::from(x), 32.0, 0.0]))
+            })
+            .collect();
+        comp.layers.push(layer);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let job = crate::Job {
+            project: &project,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::Hevc),
+            path: "movie.mp4",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        let hits = plan(&cx, cx.comp().unwrap(), total as u64, k as u32, true, 1 << 20).unwrap();
+        let offsets: Vec<_> = hits.iter().map(|h| (h.at as usize, h.source, h.captured)).collect();
+        assert_eq!(offsets, [(5 * k, 4 * k, 5 * k), (6 * k, k, 5 * k), (9 * k, 6 * k, 7 * k)]);
     }
 
     #[test]

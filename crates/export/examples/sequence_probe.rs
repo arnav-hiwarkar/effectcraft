@@ -1,16 +1,20 @@
 //! Compare identical image sequence exports in fresh processes with
-//! EFFECTCRAFT_SEQUENCE_PARALLEL=0 and =1. The device is modelled on CPU.
-//! Usage: sequence_probe <new directory> <mode> [moving|fixed|cut|opaque|grain|heavy] [4k]
+//! one feature switched off and on. The generator models a device on CPU.
+//! Usage: sequence_probe <new directory> <mode> [scene] [4k]
+//! Generator scenes: moving, fixed, cut, opaque, grain and heavy.
+//! Queue scenes: cards, pulse, covered, title and footage. These exercise
+//! the CPU compositor with shared layer caches and a fresh disk cache.
 //! Fixed and cut keep a 10-bit matte under moving colour. Cut changes only
 //! the last coverage sample in a single frame to catch inexact reuse.
 use std::sync::Mutex;
 
 use effectcraft_color::Label;
 use effectcraft_export::render_queue::{Channels, OutputFormat, OutputModule, RenderSettings, StillBitDepth, TimeSpan};
-use effectcraft_export::{Job, JobOptions, export};
-use effectcraft_project::{BitDepth, Comp, ItemId, ItemKind, Project};
+use effectcraft_export::{Job, JobCaches, JobOptions, export};
+use effectcraft_keyframe::{Keyframe, TextDoc, Value};
+use effectcraft_project::{BitDepth, Comp, ItemId, ItemKind, LayerSource, Project, Solid, build};
 use effectcraft_raster::Image;
-use effectcraft_render::{Accelerator, Backend, NoFootage, Renderer};
+use effectcraft_render::{Accelerator, Backend, LayerCache, NoFootage, Renderer, disk_cache::DiskCache};
 use effectcraft_time::{FrameRate, Tick};
 
 const RATE: FrameRate = FrameRate::FPS_25;
@@ -64,12 +68,108 @@ impl Accelerator for Generator {
     }
 }
 
+/// Thirty-one frames exercise ten complete 3-pose periods and one extra
+/// frame. A one-frame exception at the very end must defeat the proof.
+/// The plate is generated here and decoded by the normal media pool.
+fn queue(scene: &str, (w, h): (u32, u32), path: &str, output: &OutputModule) -> Result<effectcraft_export::Report, Box<dyn std::error::Error>> {
+    let scratch = tempfile::tempdir()?;
+    let layers = LayerCache::new(64 << 20);
+    let disk = DiskCache::open(scratch.path().join("cache"), 128 << 20)?;
+    let mut project = Project::default();
+    project.settings.bit_depth = BitDepth::Bpc8;
+    let mut comp = Comp::new(w, h, RATE, RATE.tick_of(31));
+    let size = (w / 4, h / 3);
+    let solid = Solid { color: [0.95, 0.3, 0.1], width: size.0, height: size.1, pixel_aspect: 1.0 };
+    let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+    let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, size, None);
+    card.props.prop_mut("transform/position").ok_or("missing position")?.keys = (0..31)
+        .map(|i| {
+            let x = match scene {
+                "pulse" if i == 30 => 0.625,
+                "cards" | "pulse" => (i % 3 + 1) as f64 / 4.0,
+                _ => 0.2 + 0.02 * i as f64,
+            };
+            Keyframe::new(RATE.tick_of(i), Value::Vec3([x * f64::from(w), f64::from(h) * 0.5, 0.0]))
+        })
+        .collect();
+    comp.layers.push(card);
+    match scene {
+        "title" => {
+            let mut layer = build::layer(&mut project, &comp, "Title", LayerSource::Text, (w, h), None);
+            let doc = TextDoc { text: "NORTH".into(), size: f64::from(h) * 0.2, ..Default::default() };
+            layer.props.prop_mut("text/sourceText").ok_or("missing text")?.value = Value::Text(Box::new(doc));
+            layer.props.prop_mut("transform/position").ok_or("missing position")?.value = Value::Vec3([0.15 * f64::from(w), 0.5 * f64::from(h), 0.0]);
+            comp.layers.push(layer);
+        }
+        "covered" | "footage" => {
+            let source = if scene == "footage" {
+                let file = scratch.path().join("plate.png");
+                image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([x as u8, y as u8, (x ^ y) as u8, 255])).save(&file)?;
+                let item = project.add_item("Plate", Label::Red, None, ItemKind::Footage(effectcraft_media::probe(&file)?));
+                LayerSource::Footage { item }
+            } else {
+                let solid = Solid { color: [0.1, 0.25, 0.5], width: w, height: h, pixel_aspect: 1.0 };
+                let item = project.add_item("Panel", Label::Red, None, ItemKind::Solid(solid));
+                LayerSource::Solid { item }
+            };
+            comp.layers.push(build::layer(&mut project, &comp, "Background", source, (w, h), None));
+        }
+        _ => {}
+    }
+    let id = project.add_item("Queue", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let job = Job {
+        project: &project,
+        comp: id,
+        output,
+        footage: &effectcraft_media::MediaPool::new(),
+        settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+        expr: None,
+        accel: None,
+        path,
+        sink: None,
+        nested_switches: true,
+        options: JobOptions {
+            strict_footage: true,
+            caches: Some(JobCaches { cpu: &layers, gpu: &layers }),
+            kept: Some(disk.as_ref()),
+            ..Default::default()
+        },
+    };
+    let report = export(&job, &mut |_| true)?;
+    disk.flush();
+    Ok(report)
+}
+
+fn generated(scene: String, size: (u32, u32), frames: i64, path: &str, output: &OutputModule) -> effectcraft_export::Result<effectcraft_export::Report> {
+    let mut project = Project::default();
+    project.settings.gpu_acceleration = true;
+    project.settings.bit_depth = BitDepth::Bpc32;
+    let comp = Comp::new(size.0, size.1, RATE, RATE.tick_of(frames));
+    let id = project.add_item("Sequence", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let renderer = Mutex::new(Some(Backend::Gpu));
+    let job = Job {
+        project: &project,
+        comp: id,
+        output,
+        footage: &NoFootage,
+        settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+        expr: None,
+        accel: Some(&Generator { size, scene }),
+        path,
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { renderer: Some(&renderer), gpu_frames: Some(1), ..Default::default() },
+    };
+    export(&job, &mut |_| true)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let dir = std::path::PathBuf::from(args.next().ok_or("missing new directory")?);
     let mode = args.next().ok_or("missing mode")?;
     let scene = args.next().unwrap_or_else(|| "moving".into());
-    if !matches!(scene.as_str(), "moving" | "fixed" | "cut" | "opaque" | "grain" | "heavy") {
+    let cpu = matches!(scene.as_str(), "cards" | "pulse" | "covered" | "title" | "footage");
+    if !cpu && !matches!(scene.as_str(), "moving" | "fixed" | "cut" | "opaque" | "grain" | "heavy") {
         return Err("invalid scene".into());
     }
     let (size, frames) = match args.next().as_deref() {
@@ -90,30 +190,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     std::fs::create_dir(&dir)?;
     let path = dir.join(format!("frame_[####].{extension}")).to_string_lossy().into_owned();
-    let mut project = Project::default();
-    project.settings.gpu_acceleration = true;
-    project.settings.bit_depth = BitDepth::Bpc32;
-    let comp = Comp::new(size.0, size.1, RATE, RATE.tick_of(frames));
-    let id = project.add_item("Sequence", Label::Sandstone, None, ItemKind::Comp(comp.into()));
-    let renderer = Mutex::new(Some(Backend::Gpu));
     let mut output = OutputModule { channels, ..OutputModule::for_format(format) };
     if mode == "deep" || mode == "matte16" {
         output.still_bit_depth = StillBitDepth::Bpc16;
     }
-    let job = Job {
-        project: &project,
-        comp: id,
-        output: &output,
-        footage: &NoFootage,
-        settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
-        expr: None,
-        accel: Some(&Generator { size, scene }),
-        path: &path,
-        sink: None,
-        nested_switches: true,
-        options: JobOptions { renderer: Some(&renderer), gpu_frames: Some(1), ..Default::default() },
-    };
-    let report = export(&job, &mut |_| true)?;
+    let report = if cpu { queue(&scene, size, &path, &output)? } else { generated(scene, size, frames, &path, &output)? };
     let timing = report.timing;
     println!("{mode} {} {} {:.9} {}", report.frames, report.bytes, timing.wall_seconds, timing.encoder);
     Ok(())
