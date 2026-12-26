@@ -1,8 +1,8 @@
 diff --git a/crates/video/Cargo.toml b/crates/video/Cargo.toml
-index a1e4dc8ecf..7738547b91 100644
+index a1e4dc8ecf..5a0e41e914 100644
 --- a/crates/video/Cargo.toml
 +++ b/crates/video/Cargo.toml
-@@ -125,10 +125,18 @@ required-features = ["vp8-decode"]
+@@ -125,10 +125,22 @@ required-features = ["vp8-decode"]
  name = "av1_av1dec"
  required-features = ["av1-decode"]
  
@@ -18,10 +18,14 @@ index a1e4dc8ecf..7738547b91 100644
 +name = "still_lab"
 +required-features = ["h264-encode", "hevc-encode", "vp9-encode", "av1-encode"]
 +
++[[example]]
++name = "still264_lab"
++required-features = ["h264-encode"]
++
  [[example]]
  name = "h264_h264enc_bench"
  required-features = ["h264-encode"]
-@@ -138,6 +146,14 @@ test = true
+@@ -138,6 +150,14 @@ test = true
  name = "hevc_hevcdec"
  required-features = ["hevc-decode"]
  
@@ -144,6 +148,87 @@ index 0000000000..8cd103d5a6
 +    if let Err(e) = run(&a) {
 +        eprintln!("{e}");
 +        std::process::exit(1);
++    }
++}
+diff --git a/crates/video/examples/still264_lab.rs b/crates/video/examples/still264_lab.rs
+new file mode 100644
+index 0000000000..3295e154e1
+--- /dev/null
++++ b/crates/video/examples/still264_lab.rs
+@@ -0,0 +1,75 @@
++//! Lab only: IN.yuv W H FRAMES KBPS|CRF [OUT]: H.264 time by how much of the source changed, and size.
++//! The pictures of a mini-GOP are coded together: they count as the one of them that changed most.
++use craft_video::h264::{Encoder, EncoderConfig, RateControl, YuvFrame};
++use std::io::{Read, Write};
++use std::time::Instant;
++
++fn main() {
++    let a: Vec<String> = std::env::args().collect();
++    let num = |i: usize| a[i].parse::<usize>().unwrap();
++    let (w, h, count, rate) = (num(2), num(3), num(4), num(5));
++    let mut file = std::io::BufReader::with_capacity(1 << 22, std::fs::File::open(&a[1]).unwrap());
++    let mut c = EncoderConfig::new(w as u32, h as u32, 30, 1);
++    c.rate = if rate <= 51 { RateControl::Crf(rate as f32) } else { RateControl::Vbr { target_kbps: rate as u32, max_kbps: rate as u32 * 3 / 2 } };
++    let mut e = Encoder::new(c).unwrap();
++    let (mut now, mut before) = (vec![0u8; w * h * 3 / 2], vec![0u8; w * h * 3 / 2]);
++    let limits = [0.0, 0.05, 0.2, 0.5, 1.0];
++    let (mut n, mut ms, mut size) = ([0usize; 5], [0f64; 5], [0usize; 5]);
++    let (mut out, mut qps) = (Vec::new(), Vec::new());
++    let (mut most, mut wait, mut held) = (0.0f64, 0.0f64, 0usize);
++    let mut frames = 0;
++    while frames < count && file.read_exact(&mut now).is_ok() {
++        // the share of 16-sample squares of luma that changed
++        let changed =
++            |x: usize, y: usize| (y..(y + 16).min(h)).any(|r| now[r * w + x..r * w + (x + 16).min(w)] != before[r * w + x..r * w + (x + 16).min(w)]);
++        let squares = (0..h).step_by(16).flat_map(|y| (0..w).step_by(16).map(move |x| (x, y)));
++        let part = squares.filter(|&(x, y)| changed(x, y)).count() as f64 / (w.div_ceil(16) * h.div_ceil(16)) as f64;
++        most = most.max(if frames == 0 {
++            1.0
++        } else if now == before {
++            0.0
++        } else {
++            part.max(1e-9)
++        });
++        let (y, c) = now.split_at(w * h);
++        let (u, v) = c.split_at(w * h / 4);
++        let t = Instant::now();
++        let packets = e.encode(&YuvFrame { y, u, v, y_stride: w, uv_stride: w / 2 }, frames as i64).unwrap();
++        wait += t.elapsed().as_secs_f64() * 1e3;
++        held += 1;
++        if !packets.is_empty() {
++            let k = limits.iter().position(|&l| most <= l).unwrap_or(4);
++            n[k] += held;
++            ms[k] += wait;
++            size[k] += packets.iter().map(|p| p.data.len()).sum::<usize>();
++            (most, wait, held) = (0.0, 0.0, 0);
++        }
++        qps.extend(packets.iter().map(|p| p.qp));
++        out.extend(packets.into_iter().flat_map(|p| p.data));
++        frames += 1;
++        std::mem::swap(&mut now, &mut before);
++    }
++    let t = Instant::now();
++    let rest = e.flush();
++    wait += t.elapsed().as_secs_f64() * 1e3;
++    qps.extend(rest.iter().map(|p| p.qp));
++    out.extend(rest.into_iter().flat_map(|p| p.data));
++    let all = ms.iter().sum::<f64>() + wait;
++    println!("h264 {rate} [{}] {all:.0} ms, {} bytes, {frames} pictures", std::env::var("LAB").unwrap_or_default(), out.len());
++    for (k, name) in ["none", "<=5%", "<=20%", "<=50%", "more"].iter().enumerate().filter(|(k, _)| n[*k] > 0) {
++        let c = n[k] as f64;
++        println!(
++            "    changed {name:>5}: {:>4} pictures {:>7.2} ms each {:>5.1}% of the time {:>8.0} bytes each",
++            n[k],
++            ms[k] / c,
++            100.0 * ms[k] / all,
++            size[k] as f64 / c
++        );
++    }
++    if std::env::var("QPS").is_ok() {
++        println!("    qp {qps:?}");
++    }
++    if let Some(p) = a.get(6) {
++        std::fs::File::create(p).unwrap().write_all(&out).unwrap();
 +    }
 +}
 diff --git a/crates/video/examples/still_lab.rs b/crates/video/examples/still_lab.rs
