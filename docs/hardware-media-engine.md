@@ -44,7 +44,7 @@ historical quality deficit and the unperformed equal-size screen.
 
 Native helpers allow software history by default. Set `EFFECTCRAFT_FALLBACK_HISTORY=0`
 before creating the exporter to disable it. An explicit value other than `1` disables it.
-This does not create a disk cache or enable larger temporary files.
+This does not create a disk cache.
 The exporter still negotiates the requested session on every job. Only an open refusal
 before rendering can enable the existing software video cache. A provider that opens
 successfully cannot read or populate it, even if the first frame fails locally before
@@ -55,11 +55,12 @@ timelines, deferred readbacks and per-frame logs stay out. H.264 and bitrate-con
 HEVC or AV1 require a complete matching built-in video history. A miss encodes that
 whole video in software.
 
-For a strict native file export, set `EFFECTCRAFT_CONTINUOUS_SPILL=1` to allow
-larger, complete H.264 and bitrate-controlled HEVC or AV1 MP4 histories. This also
-works with the built-in exporter alone. A configured helper must still decline at
-open and allow fallback history. The two switches are independent. A successful
-helper continues to supply every packet.
+On Unix a strict native helper export with a disk cache also allows larger,
+complete H.264 and bitrate-controlled HEVC or AV1 MP4 histories by default.
+Set `EFFECTCRAFT_CONTINUOUS_SPILL=0` to keep only buffered histories or
+`EFFECTCRAFT_CONTINUOUS_SPILL=1` to enable streaming for direct software
+exports too. A configured helper must still decline at open and allow fallback
+history. A successful helper continues to supply every packet.
 
 On Unix, capture moves to a private file once the video payload exceeds the smaller
 of 64 MiB and the job's cache budget. The disk cache must have room for capture,

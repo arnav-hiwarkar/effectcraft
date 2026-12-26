@@ -819,7 +819,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             && matches!(self.cx.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
     }
 
-    // Only opt-in continuous streams can reduce the buffered prefix.
+    // Only spill-enabled continuous streams can reduce the buffered prefix.
     // This is a payload threshold, not a bound on a single mux sample.
     fn buffer_limit(&self) -> usize {
         #[cfg(not(target_arch = "wasm32"))]
