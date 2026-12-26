@@ -625,6 +625,64 @@ mod tests {
     }
 
     #[test]
+    fn held_export_backdrop_does_not_freeze_a_moving_matte_or_movie_tail() {
+        use effectcraft_project::{MatteKind, TrackMatte};
+
+        let Some(g) = gpu() else { return };
+        let mut ctx = g.ctx.without_kernel("pointwise");
+        ctx.damage = Some(Default::default());
+        ctx.damage_export_only = true;
+        let tiled = Gpu::from_context(ctx);
+        let dense = Gpu::from_context(g.ctx.without_kernel("warp_tiles"));
+        let history = || tiled.ctx.damage.as_ref().unwrap().lock().unwrap().clone().unwrap();
+        for matte in [false, true] {
+            let mut s = scene(BitDepth::Bpc16);
+            let comp = s.p.comp_mut(s.cid).unwrap();
+            comp.enable_motion_blur = true;
+            set(&mut comp.layers[0], "transform/opacity", Value::Scalar(51.0));
+            for layer in &mut comp.layers {
+                layer.switches.motion_blur = true;
+                layer.props.prop_mut("transform/position").unwrap().keys.clear();
+            }
+            // A skipped draw is still part of the prefix. Resuming by the
+            // number of warps would draw the translucent cover twice.
+            let mut hidden = s.solid([0.4, 0.1, 0.7], 7, 7);
+            set(&mut hidden, "transform/position", v3(-40.0, -40.0));
+            s.p.comp_mut(s.cid).unwrap().layers.insert(1, hidden);
+            let mut top = s.footage(19, 13);
+            top.props.prop_mut("transform/position").unwrap().keys =
+                vec![Keyframe::new(Tick::ZERO, v3(15.0, 13.0)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(75.0, 41.0))];
+            if matte {
+                let mut mask = s.solid([0.7, 0.2, 0.4], 17, 15);
+                mask.switches.video = false;
+                top.track_matte = Some(TrackMatte { layer: s.push(mask), kind: MatteKind::LumaInverted });
+                top.switches.motion_blur = true;
+                top.blend_mode = BlendMode::Screen;
+            }
+            s.push(top);
+            let cache = LayerCache::new(8 << 20);
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: true, ..Default::default() });
+            r.cache = Some(&cache);
+            r.gpu_export = true;
+            r.job = Some(17);
+            let render = |time| {
+                let t = Tick::from_seconds_f64(time);
+                let pack = |device: &Gpu| device.comp_frame_main10(&r, s.cid, t, [0.2, 0.4, 0.9]).unwrap().finish().unwrap();
+                let result = pack(&tiled);
+                assert_eq!(result, pack(&dense));
+                result
+            };
+            let start = render(0.1);
+            let base = history();
+            let before = tiled.ctx.packed_movie_traffic();
+            assert_ne!(start, render(0.4));
+            assert!(Arc::ptr_eq(&base, &history()));
+            assert_eq!(before.held_pixels, tiled.ctx.packed_movie_traffic().held_pixels);
+            assert_eq!(start, render(0.1));
+        }
+    }
+
+    #[test]
     fn returned_movie_slot_holds_only_the_identical_pack() {
         let Some(g) = gpu() else { return };
         let mut ctx = g.ctx.without_kernel("pointwise");
