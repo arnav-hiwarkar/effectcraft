@@ -470,6 +470,7 @@ pub(crate) struct Cx<'a> {
     free: std::sync::OnceLock<Option<u64>>,
     /// Static eligibility only. Each GOP pass still checks the renderer and its own frame keys.
     gop_holds: std::sync::OnceLock<bool>,
+    exact_holds: bool,
     cpu_sink: bool,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
@@ -643,6 +644,7 @@ impl<'a> Cx<'a> {
             cpu_frames: Mutex::new(None),
             free: Default::default(),
             gop_holds: Default::default(),
+            exact_holds: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_HOLDS").is_ok_and(|v| v == "1"),
             cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
             frame_times,
             overflowed: Mutex::new(vec![]),
@@ -1001,15 +1003,14 @@ impl<'a> Cx<'a> {
         renderer: &Renderer<'_>,
         make: &(impl Fn(u64, Vec<u8>) -> T + Sync),
     ) -> Option<Last<T>> {
-        let running = || self.sound() && !self.job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
-        if !running() || self.kept.is_some() || !std::ptr::eq(comp, self.comp()?) || self.choice()?.renderer != crate::JobRenderer::Cpu {
+        if !self.can_hold() || self.kept.is_some() || !std::ptr::eq(comp, self.comp()?) || self.choice()?.renderer != crate::JobRenderer::Cpu {
             return None;
         }
         let first = *ks.first()?;
         let frame = *ks.last()?;
         let carry = before.filter(|b| b.certified_job == Some(self.number));
         let reference = carry.map_or(first, |b| b.frame);
-        if !crate::cert::Certifier::holds_batch(self.job, reference, ks) || !running() {
+        if !crate::cert::Certifier::holds_batch(self.job, reference, ks) || !self.can_hold() {
             return None;
         }
         let picture = if let Some(previous) = carry {
@@ -1022,7 +1023,7 @@ impl<'a> Cx<'a> {
             let draw = |_, _| renderer.comp_frame_cpu_packed(self.job.comp, t, to);
             Arc::new(self.render_frames(vec![first], draw, make).pop()?)
         };
-        if !running() {
+        if !self.can_hold() {
             return None;
         }
         let shared = ks.len() - usize::from(carry.is_none());
@@ -1825,6 +1826,98 @@ impl<'a> Cx<'a> {
         (out.len() == ks.len()).then_some(out)
     }
 
+    fn can_hold(&self) -> bool {
+        self.sound() && !self.job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn exact_input(&self, comp: &Comp, (channels, w, h): (Channels, u32, u32), input: Input) -> Option<Yuv420> {
+        let Input::Yuv420(to) = input else { return None };
+        (self.can_hold()
+            && self.job.options.strict_footage
+            && self.frame_times.is_none()
+            && self.kept.is_none()
+            && self.choice()?.renderer == crate::JobRenderer::Cpu
+            && std::ptr::eq(comp, self.comp()?)
+            && (w, h) == (comp.width, comp.height)
+            && channels == Channels::Rgb
+            && !to.dither
+            && matches!(to.codes, Codes420::Eight | Codes420::EightMean))
+        .then_some(to)
+    }
+
+    /// Draw whole references through the same packed CPU path as shared().
+    /// Only the previous completed movie tail can occupy slot zero without a draw.
+    fn exact_movie(&self, comp: &Comp, ks: &[u64], held: &Held<Pixels>, to: Yuv420) -> Option<Vec<Arc<Pixels>>> {
+        let (&first, &frame) = ks.first().zip(ks.last())?;
+        let (w, h) = (comp.width, comp.height);
+        let renderer = self.part_renderer(comp, w, h)?;
+        let carry = {
+            let last = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            last.as_ref()
+                .filter(|b| b.certified_job == Some(self.number) && b.frame.checked_add(1) == Some(first))
+                .filter(|b| matches!(b.picture.as_ref(), Pixels::Yuv420(mode, Frame420::Bits8(p)) if *mode == to && p.fits(w, h)))
+                .map(|b| (b.frame, Arc::clone(&b.picture)))
+        };
+        let batch = crate::cert::ExactBatch::new(self.job, carry.as_ref().map(|c| c.0), ks)?;
+        // Keep partial redraws for moving batches. A cold singleton can seed
+        // the next window even under a one-frame admission cap.
+        if (batch.draw.len() == ks.len() && (ks.len() > 1 || carry.is_some())) || !self.can_hold() {
+            return None;
+        }
+        self.caches.of(crate::JobRenderer::Cpu).next_batch();
+        let draw = |k, _| {
+            let FrameSample::Progressive(t) = self.job.settings.sample(comp, k) else { return None };
+            Some(renderer.comp_frame_cpu_packed(self.job.comp, t, Pack::Over(comp.background)))
+        };
+        let mut pictures = Vec::with_capacity(batch.draw.len() + usize::from(carry.is_some()));
+        if let Some((_, picture)) = carry {
+            pictures.push(picture);
+        }
+        let made = self.render_frames(batch.draw, draw, |_, rgba| {
+            let rgba = rgba?;
+            let planes = to.convert(&rgba, w as usize, h as usize);
+            planes.fits(w, h).then(|| Arc::new(Pixels::Yuv420(to, planes)))
+        });
+        for picture in made {
+            pictures.push(picture?);
+        }
+        if !self.can_hold() {
+            return None;
+        }
+        let out = batch.slots.iter().map(|&i| pictures.get(i).cloned()).collect::<Option<Vec<_>>>()?;
+        let last = Last { frame, certified_job: Some(self.number), key: None, picture: Arc::clone(out.last()?), files: None };
+        *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(last);
+        Some(out)
+    }
+
+    /// A pass can request A, B, A at unrelated display indices. Restore the
+    /// requested order with shared immutable planes, preserving all submissions.
+    async fn exact_gop(&self, comp: &Comp, ks: &[u64], to: Yuv420) -> Option<Vec<Pixels>> {
+        let batch = self.timed(Stage::Render, || crate::cert::ExactBatch::new(self.job, None, ks))?;
+        if batch.draw.len() == ks.len() || !self.can_hold() {
+            return None;
+        }
+        let (w, h) = (comp.width, comp.height);
+        let input = Input::Yuv420(to);
+        let pictures = if self.use_cpu_sink(Channels::Rgb, input) {
+            self.cpu_sink_frames(comp, batch.draw, (w, h), input)
+        } else {
+            self.frames(comp, batch.draw, |_, img| input.pack(self, comp, &img, Channels::Rgb, w, h)).await
+        };
+        if !self.can_hold() {
+            return None;
+        }
+        let mut planes = Vec::with_capacity(pictures.len());
+        for picture in pictures {
+            let Pixels::Yuv420(mode, frame @ Frame420::Bits8(_)) = picture else { return None };
+            if mode != to || !frame.fits(w, h) {
+                return None;
+            }
+            planes.push(Arc::new(frame));
+        }
+        batch.slots.into_iter().map(|i| planes.get(i).cloned().map(Pixels::Held420)).collect()
+    }
+
     /// Admit only a settled CPU job. Leave Auto measurements, deferred passes,
     /// per-frame render timings and non-RGB channel policies on the original path.
     fn use_cpu_sink(&self, channels: Channels, input: Input) -> bool {
@@ -1883,7 +1976,16 @@ impl<'a> Cx<'a> {
     /// GPU rounding may differ, so leave jobs configured to keep encoded pictures on their
     /// original path. The cache key does not distinguish the two conversions.
     pub(crate) async fn gop_frames(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), input: Input, packed: bool) -> Vec<Pixels> {
-        if !packed
+        if self.exact_holds
+            && !packed
+            && ks.len() > 1
+            && let Some(to) = self.exact_input(comp, (channels, w, h), input)
+            && let Some(pictures) = self.exact_gop(comp, &ks, to).await
+        {
+            return pictures;
+        }
+        if !self.exact_holds
+            && !packed
             && ks.len() > 1
             && channels == Channels::Rgb
             && matches!(input, Input::Yuv420(Yuv420 { codes: Codes420::Eight | Codes420::EightMean, dither: false }))
@@ -1931,6 +2033,29 @@ impl<'a> Cx<'a> {
         (channels, w, h): (Channels, u32, u32),
         input: Input,
     ) -> Vec<Arc<Pixels>> {
+        // The generic partial-draw fallback also consumes this tail. Never
+        // let it patch or carry a certified reference from another conversion.
+        if self.exact_holds || held.certify {
+            let mut last = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(b) = last.as_ref()
+                && let Some(job) = b.certified_job
+            {
+                let compatible = match (input, b.picture.as_ref()) {
+                    (Input::Yuv420(to), Pixels::Yuv420(mode, planes)) => to == *mode && planes.fits(w, h),
+                    (Input::Rgba8, Pixels::Rgba(_)) => true,
+                    _ => false,
+                };
+                if job != self.number || channels != Channels::Rgb || (w, h) != (comp.width, comp.height) || !compatible {
+                    *last = None;
+                }
+            }
+        }
+        if self.exact_holds
+            && let Some(to) = self.exact_input(comp, (channels, w, h), input)
+            && let Some(out) = self.timed(Stage::Render, || self.exact_movie(comp, &ks, held, to))
+        {
+            return out;
+        }
         let make = |_: u64, px: Vec<u8>| input.of_rgba8(px, w, h);
         let render = |_: u64, img: Image| input.pack(self, comp, &img, channels, w, h);
         self.shared(comp, ks, held, (channels, w, h), make, async |ks| match self.plane_source(input) {
@@ -3964,6 +4089,75 @@ mod tests {
             let Pixels::Yuv420(_, actual) = picture.as_ref() else { panic!("missing movie planes") };
             assert_eq!(actual, &expected, "frame {k}");
         }
+    }
+
+    #[test]
+    fn exact_movie_and_sparse_gop_share_returning_poses_without_losing_the_pulse() {
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_project::{ItemKind, Keyframe, LayerSource, Value, build};
+        use effectcraft_render::{NoFootage, passes::block_on};
+        use effectcraft_time::FrameRate;
+
+        let rate = FrameRate::FPS_25;
+        let mut project = Project::default();
+        let mut comp = Comp::new(32, 16, rate, Tick::from_seconds_f64(1.0));
+        let mut shape = build::layer(&mut project, &comp, "Card", LayerSource::Shape, (32, 16), None);
+        let ids = &mut build::Ids(&mut project.next_id);
+        let rect = build::shape_rect(ids, [13.0, 7.0], [0.0; 2], 0.0);
+        let fill = build::shape_fill(ids, [1.0, 0.0, 0.0, 1.0]);
+        let contents = shape.props.sub_mut("contents").unwrap();
+        contents.children.push(rect.into());
+        contents.children.push(fill.into());
+        shape.props.prop_mut("transform/opacity").unwrap().keys = [(3, 100.0), (4, 0.0), (5, 100.0)]
+            .into_iter()
+            .map(|(k, v)| Keyframe::new(rate.tick_of(k), Value::Scalar(v)))
+            .collect();
+        comp.layers.push(shape);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let job = Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::H264),
+            path: "out.mp4",
+            expr: None,
+            footage: &NoFootage,
+            accel: None,
+            nested_switches: true,
+            sink: None,
+            options: crate::JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let mut cx = Cx::new(&job);
+        cx.exact_holds = true;
+        let comp = cx.comp().unwrap();
+        let size = (Channels::Rgb, comp.width, comp.height);
+        let held = Held::new();
+        let to = Yuv420::default();
+        let movie = |ks, mode| block_on(cx.movie_frames(comp, ks, &held, size, Input::Yuv420(mode)));
+        let first = movie(vec![2], to);
+        let window = movie(vec![3, 4, 5], to);
+        assert!(Arc::ptr_eq(&first[0], &window[0]) && Arc::ptr_eq(&window[0], &window[2]));
+        assert!(!Arc::ptr_eq(&window[0], &window[1]));
+        let indices = [8, 4, 0];
+        let gop = block_on(cx.gop_frames(comp, indices.to_vec(), size, Input::Yuv420(to), false));
+        let [Pixels::Held420(a), Pixels::Held420(b), Pixels::Held420(c)] = gop.as_slice() else { panic!("missing GOP pictures") };
+        assert!(Arc::ptr_eq(a, c));
+        assert_ne!(a, b);
+        let mut full = cx.renderer();
+        full.cache = None;
+        for (k, px) in (3..=5).zip(window.iter().map(Arc::as_ref)).chain(indices.into_iter().zip(&gop)) {
+            let img = full.comp_frame(id, rate.tick_of(k as i64));
+            let expected = to.convert(&img.to_rgba8_over(comp.background), comp.width as usize, comp.height as usize);
+            assert_eq!(*px.planes(8, comp.width, comp.height).unwrap(), expected, "frame {k}");
+        }
+        let mean = Yuv420::from(Codes420::EightMean);
+        let repacked = movie(vec![6], mean);
+        assert!(matches!(repacked[0].as_ref(), Pixels::Yuv420(mode, _) if *mode == mean));
+        let mut other = Cx::new(&job);
+        other.exact_holds = true;
+        let next = block_on(other.movie_frames(other.comp().unwrap(), vec![7], &held, size, Input::Yuv420(mean)));
+        assert!(!Arc::ptr_eq(&repacked[0], &next[0]));
     }
 
     #[test]
