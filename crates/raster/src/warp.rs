@@ -230,6 +230,30 @@ impl<'a> WarpSource<'a> {
         Some(self.draw_shutter(dst, (x as usize, y as usize), plan, &opts, levels))
     }
 
+    /// Composite a single stencil onto a backdrop holding exactly its clip.
+    /// False leaves the backdrop untouched. The caller owns quantisation.
+    pub fn stencil_at(&mut self, dst: &mut Image, size: (u32, u32), (x, y): (u32, u32), m: &Mat3, opts: &WarpOpts) -> bool {
+        let (Some(right), Some(bottom)) = (x.checked_add(dst.width), y.checked_add(dst.height)) else { return false };
+        let storage = Rect::new(f64::from(x), f64::from(y), f64::from(right), f64::from(bottom));
+        if right > size.0 || bottom > size.1 || opts.clip != Some(storage) || !opts.mode.is_stencil() || !finite_affine(m) {
+            return false;
+        }
+        let Some(mut inv) = m.inverse().filter(finite_affine) else { return false };
+        if dst.is_empty() || opts.opacity <= 0.0 {
+            return true;
+        }
+        if !self.src.is_empty()
+            && let Some(at) = Landing::new(size, self.src, m, opts.clip)
+        {
+            let (img, _) = self.level(m, &mut inv);
+            sampled_rows_at(dst, (x as usize, y as usize), img, &inv, at, opts);
+        } else {
+            // The entire local image lies inside the requested clip.
+            let _ = miss(dst, opts.mode, None);
+        }
+        true
+    }
+
     /// Render a moving layer or matte over transparent black. Keep only the
     /// final crop and one row of weighted sums per parallel job.
     pub fn isolated_shutter(&mut self, size: (u32, u32), matrices: &[Mat3], sampling: Sampling, opacity: f32) -> Option<(Image, u32, u32)> {
@@ -1534,7 +1558,6 @@ fn composite_warp_impl(
     let Some(Landing { x, y, cols }) = Landing::new((dst.width, dst.height), src, m, opts.clip) else { return miss(dst, opts.mode, opts.clip) };
     let (x0, x1, y0, y1) = (x.start, x.end, y.start, y.end);
     let (img, tiles) = source.level(m, &mut inv);
-    let w = dst.width as usize;
     let affine = inv.is_affine();
     let mode = opts.mode;
     let op = opts.opacity;
@@ -1584,11 +1607,24 @@ fn composite_warp_impl(
         };
         return changed(r);
     }
-    dst.data.par_chunks_mut(w).enumerate().skip(y0).take(y1 - y0).for_each(|(y, row)| {
+    sampled_rows_at(dst, (0, 0), img, &inv, Landing { x, y, cols }, opts);
+    None
+}
+
+// Only storage is local. In particular, the affine additions before the clip
+// must still happen in order, even when the row starts outside the tile.
+fn sampled_rows_at(dst: &mut Image, (ox, oy): (usize, usize), img: &Image, inv: &Mat3, at: Landing, opts: &WarpOpts) {
+    let Landing { x, y, cols } = at;
+    let (x0, y0, y1) = (x.start, y.start, y.end);
+    let (mode, op) = (opts.mode, opts.opacity);
+    let affine = inv.is_affine();
+    let w = dst.width as usize;
+    dst.data.par_chunks_mut(w).enumerate().skip(y0 - oy).take(y1 - y0).for_each(|(i, row)| {
+        let y = i + oy;
         let fy = y as f64 + 0.5;
         let mut sp = inv.apply(vec2(x0 as f64 + 0.5, fy));
         let step = inv.apply_vec(vec2(1.0, 0.0));
-        for x in x0..x1 {
+        for x in x0..cols.end {
             let p = if affine {
                 let p = sp;
                 sp += step;
@@ -1601,7 +1637,7 @@ fn composite_warp_impl(
             }
             if p.x < -1.0 || p.y < -1.0 || p.x > img.width as f64 + 1.0 || p.y > img.height as f64 + 1.0 {
                 if mode.is_stencil() {
-                    row[x] = blend_pixel(mode, row[x], [0.0; 4], 0.5);
+                    row[x - ox] = blend_pixel(mode, row[x - ox], [0.0; 4], 0.5);
                 }
                 continue;
             }
@@ -1619,23 +1655,24 @@ fn composite_warp_impl(
                 }
             }
             let n = if matches!(mode, BlendMode::Dissolve | BlendMode::DancingDissolve) { hash_noise(x as u32, y as u32, opts.seed) } else { 0.5 };
-            row[x] = blend_pixel(mode, row[x], s, n);
+            row[x - ox] = blend_pixel(mode, row[x - ox], s, n);
         }
     });
     // A static stencil clears the exterior of the layer within the same
     // destination window. Do not scan or overwrite unrelated canvas pixels.
     if matches!(mode, BlendMode::StencilAlpha | BlendMode::StencilLuma) {
-        let [left, top, right, bottom] = destination_bounds((dst.width, dst.height), opts.clip);
-        dst.data.par_chunks_mut(w).enumerate().skip(top).take(bottom - top).for_each(|(y, row)| {
-            if y < y0 || y >= y1 {
+        let size = (ox as u32 + dst.width, oy as u32 + dst.height);
+        let [left, top, right, bottom] = destination_bounds(size, opts.clip);
+        let (left, right) = (left - ox, right - ox);
+        dst.data.par_chunks_mut(w).enumerate().skip(top - oy).take(bottom - top).for_each(|(i, row)| {
+            if i + oy < y0 || i + oy >= y1 {
                 row[left..right].fill([0.0; 4]);
             } else {
-                row[left..cols.start].fill([0.0; 4]);
-                row[cols.end..right].fill([0.0; 4]);
+                row[left..cols.start - ox].fill([0.0; 4]);
+                row[cols.end - ox..right].fill([0.0; 4]);
             }
         });
     }
-    None
 }
 
 /// Resize with bilinear filtering (box pre-filter when shrinking).
@@ -2916,6 +2953,35 @@ mod tests {
         assert!(empty.is_empty());
         assert!(source.blend_shutter(&mut dst, &[miss, miss], &WarpOpts::default()));
         assert_eq!(original, dst);
+    }
+
+    #[test]
+    fn single_stencil_tiles_match_full_rows_including_misses_and_reduced_sources() {
+        let src = test_image(89, 45, 8);
+        let mut source = WarpSource::new(&src);
+        let base = test_image(113, 61, 17);
+        let tile = base.crop(43, 13, 29, 21);
+        let clip = Some(Rect::new(43.0, 13.0, 72.0, 34.0));
+        let across = Mat3::translate(vec2(0.25, 5.5)) * Mat3::rotate_deg(11.0);
+        let reduced = Mat3::translate(vec2(61.5, 15.75)) * Mat3::scale(vec2(-0.19, 0.19));
+        let outside = Mat3::translate(vec2(81.0, 4.0));
+        for mode in [BlendMode::StencilAlpha, BlendMode::StencilLuma, BlendMode::SilhouetteAlpha, BlendMode::SilhouetteLuma] {
+            for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+                let opts = WarpOpts { mode, sampling, opacity: 0.71, ..Default::default() };
+                for pose in [across, reduced, outside] {
+                    let mut dense = base.clone();
+                    composite_warp(&mut dense, &src, &pose, &opts);
+                    let mut actual = tile.clone();
+                    assert!(source.stencil_at(&mut actual, (113, 61), (43, 13), &pose, &WarpOpts { clip, ..opts }));
+                    assert_eq!(actual, dense.crop(43, 13, 29, 21), "{mode:?} {sampling:?}");
+                }
+            }
+        }
+        let opts = WarpOpts { clip, mode: BlendMode::StencilAlpha, ..Default::default() };
+        let mut unchanged = tile.clone();
+        assert!(!source.stencil_at(&mut unchanged, (113, 61), (44, 13), &across, &opts));
+        assert!(!source.stencil_at(&mut unchanged, (113, 61), (43, 13), &Mat3::scale(vec2(0.0, 1.0)), &opts));
+        assert_eq!(unchanged, tile);
     }
 
     #[test]

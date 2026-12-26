@@ -1041,6 +1041,18 @@ fn a_moving_layer_keeps_the_backdrop_in_its_export_window() {
     let (_, img) = canvas.window_image(Some(rect)).expect("shutter expanded to the whole canvas");
     assert!(img.data.len() * 10 < (comp.width * comp.height) as usize);
     assert!(img.data.iter().any(|p| p[3] > 0.0));
+
+    // A single pose cannot use the deferred affine queue for stencil modes.
+    // The settled layer must still consume only the retained backdrop.
+    let before = img.clone();
+    layer.switches.motion_blur = false;
+    layer.blend_mode = effectcraft_color::BlendMode::StencilLuma;
+    layer.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(23.0);
+    renderer.draw_layer_reusing(&ctx, &layer, &mut canvas, false, &mut None);
+    let (_, img) = canvas.window_image(Some(rect)).expect("settled stencil expanded the canvas");
+    assert_eq!(img.data.len(), before.data.len());
+    assert!(img.data.iter().any(|p| p[3] > 0.0));
+    assert!(img.data.iter().zip(&before.data).any(|(after, before)| after[3] < before[3]));
 }
 
 #[test]
