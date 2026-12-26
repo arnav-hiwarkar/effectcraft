@@ -20,7 +20,7 @@ compressing it again. Normal exports keep their existing behaviour.
    description for `intermediate passthrough`. An ordinary software encode
    or a packet cache hit is a different result.
 
-## Conditions for preserving the MOV
+## Conditions for preserving compressed frames
 
 Use progressive, square-pixel video with unmanaged colour. Capture with
 the default render settings using Work Area or Length of Comp. A proxy
