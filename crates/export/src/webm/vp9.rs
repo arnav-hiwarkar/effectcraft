@@ -7,6 +7,10 @@
 //! encoding the same input again gives the same packet AND the same next state.
 //! Recheck these assumptions on codec upgrades. Never apply this to rate debt.
 
+pub(super) mod cycles;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) mod shared;
+
 use std::sync::Arc;
 
 use craft_video::vp9::{EncodedFrame, EncoderConfig, Vp9Encoder};
@@ -325,7 +329,7 @@ mod tests {
             let regular = Tracks::new(cfg.clone(), true, false, false);
             let tracks = Tracks::new(cfg, true, true, false);
             assert_ne!(regular.description(&()), tracks.description(&()));
-            let mut pair = super::super::Vp9Pair::new(&tracks, false);
+            let mut pair = super::super::Vp9Pair::new(&tracks, false, false);
             let mut decoder = Decoder::with_threads(1);
             let neutral = [128; 9 * 5];
             for k in 0..11u64 {
