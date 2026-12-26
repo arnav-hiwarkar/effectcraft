@@ -37,7 +37,7 @@ impl Drop for Permit {
 
 pub(super) struct Install {
     executable: File,
-    api: &'static str,
+    pub(super) api: &'static str,
     pub(super) prefetch: bool,
     #[cfg(target_os = "linux")]
     device: String,
