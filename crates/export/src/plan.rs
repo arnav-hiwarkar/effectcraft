@@ -89,6 +89,11 @@ impl<'a> ExportPlan<'a> {
         self.frames
     }
 
+    pub(crate) fn hevc_base_qp(&self) -> Option<u8> {
+        (self.format() == OutputFormat::Hevc && self.output.codec.rate_control == crate::render_queue::RateControlMode::Quality)
+            .then(|| self.output.codec.hevc_qp())
+    }
+
     pub fn span(&self) -> (Tick, Tick) {
         self.settings.span(self.comp)
     }

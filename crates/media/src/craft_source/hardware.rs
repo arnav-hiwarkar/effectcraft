@@ -203,8 +203,8 @@ fn picture(codec: Codec, mut data: &[u8], sync: bool) -> bool {
 #[derive(Clone, Copy)]
 enum Transfer {
     Full,
-    // Synchronous VAAPI can discard device preroll without asking for
-    // prediction or decoding into the next independent GOP.
+    // Synchronous VAAPI trims device preroll. Only a proven scan of
+    // consecutive IDRs can group independent pictures in one request.
     SingleGopSurface,
     Surface,
     PooledSurface,
@@ -302,6 +302,7 @@ pub(super) struct Route {
     ready: Option<(Format, Arc<process::Install>)>,
     pending: Option<prefetch::Pending>,
     parked: Vec<seek::Window>,
+    sync_scan: Option<seek::Scan>,
     forward: bool,
     descending: bool,
     first: usize,
@@ -311,6 +312,7 @@ pub(super) struct Route {
 
 impl Route {
     pub(super) fn clear(&mut self) {
+        self.sync_scan = None;
         self.parked.clear();
         self.clear_active();
     }
