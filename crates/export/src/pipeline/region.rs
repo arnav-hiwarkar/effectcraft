@@ -96,3 +96,37 @@ fn padding_and_adjustment_layers_keep_full_canvas_sampling() {
         assert!(matches!(sample, Sample::Full(_)));
     }
 }
+
+#[test]
+fn odd_byte_canvas_packs_moving_premultiplied_edges_and_transparent_extension_in_output_pairs() {
+    use crate::encode::ByteSurface;
+
+    let (mut project, id) = artwork();
+    project.settings.bit_depth = BitDepth::Bpc8;
+    let settings = RenderSettings::default();
+    for (top, left, bottom, right) in [(13, 17, 10, 10), (-3, -1, 26, 28), (25, 33, -2, -6), (1, 97, 22, -70)] {
+        let crop = Crop { enabled: true, top, left, bottom, right, ..Default::default() };
+        let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+        let job = job(&project, id, &settings, &output);
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let size = output.output_size(comp, &settings);
+        let mut full = cx.renderer_on(crate::JobRenderer::Cpu);
+        full.cache = None;
+        for k in [0, 3, 8] {
+            let image = full.comp_frame_cpu(id, FrameRate::FPS_25.tick_of(k));
+            let cropped = super::crop(&image, top, left, bottom, right);
+            assert_eq!(size, (cropped.width, cropped.height));
+            for layout in [ByteSurface::Nv12, ByteSurface::P010Le] {
+                let input = Input::ByteSurface(layout);
+                let expected = input.of_rgba8(cropped.to_rgba8_over(comp.background), size.0, size.1);
+                let Pixels::ByteSurface(_, bytes) = expected else { panic!("missing reference") };
+                let direct = cx.cpu_sink_sample(comp, k as u64, crate::JobRenderer::Cpu, size, input);
+                let Ok(Pixels::ByteSurface(actual, packed)) = direct else { panic!("expected direct crop rows") };
+                assert_eq!(actual, layout);
+                assert_eq!(packed, bytes, "{layout:?}, frame {k}, {crop:?}");
+            }
+        }
+        assert!(cx.byte_crop_origin(comp, (size.0 + 2, size.1)).is_none());
+    }
+}

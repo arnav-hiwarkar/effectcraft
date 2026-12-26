@@ -65,6 +65,32 @@ impl<'a> ByteRows<'a> {
         px[0]
     }
 
+    /// Finish a row of an output crop. Pixels beyond the canvas are transparent
+    /// before packing, even if the canvas itself has an opaque backdrop.
+    pub fn draw_crop_row(&self, left: i32, y: i64, row: &mut [[u8; 4]]) {
+        let (w, h) = self.size;
+        let skip = (left.min(0).unsigned_abs() as usize).min(row.len());
+        let x = left.max(0) as usize;
+        let n = (w as usize).saturating_sub(x).min(row.len() - skip);
+        if n == 0 || !(0..i64::from(h)).contains(&y) {
+            row.fill([0; 4]);
+        } else {
+            let y = y as usize;
+            let (before, rest) = row.split_at_mut(skip);
+            let (span, after) = rest.split_at_mut(n);
+            before.fill([0; 4]);
+            after.fill([0; 4]);
+            if let Some(base) = self.base {
+                let start = y * w as usize + x;
+                span.copy_from_slice(&base[start..start + n]);
+            } else {
+                span.fill([0; 4]);
+            }
+            effectcraft_raster::warp::draw_byte_span_over(self.waiting, y, x, span);
+        }
+        self.to.convert(row);
+    }
+
     /// Two tightly packed rows covering just the returned luma columns.
     /// The sides are even for 4:2:0. Other cells use [`Self::background`].
     pub fn draw_pair(&self, pair: usize, scratch: &mut Vec<[u8; 4]>) -> std::ops::Range<usize> {
@@ -84,11 +110,10 @@ impl<'a> ByteRows<'a> {
         if w >= 256
             && w.is_multiple_of(2)
             && pair < h as usize / 2
-            && self.canvas.waiting.len() >= 2
-            && self.canvas.px.is_none()
-            && self.canvas.shared.is_none()
+            && self.waiting.len() >= 2
+            && self.base.is_none()
         {
-            let spans = effectcraft_raster::warp::draw_byte_pair_runs(&self.canvas.waiting, 2 * pair, w as usize, scratch);
+            let spans = effectcraft_raster::warp::draw_byte_pair_runs(self.waiting, 2 * pair, w as usize, scratch);
             self.to.convert(scratch);
             return spans;
         }
@@ -404,6 +429,18 @@ fn packed_damage_keeps_the_backdrop_and_dissolve_phase_across_odd_edges() {
         };
         for backdrop in 0..=2 {
             let full = draw(backdrop).finish();
+            if levels.is_some() {
+                let canvas = draw(backdrop);
+                for to in [Pack::Over([0.8, 0.1, 0.3]), Pack::Premultiplied, Pack::Alpha, Pack::Straight] {
+                    let rows = canvas.byte_rows(to).unwrap();
+                    let mut row = [[255; 4]; 32];
+                    for (left, y) in [(89, 57), (-3, 11), (99, 62), (99, 63), (0, -1), (i32::MIN, 0)] {
+                        rows.draw_crop_row(left, y, &mut row);
+                        let expected = full.crop(i64::from(left), y, row.len() as u32, 1).packed(to);
+                        assert_eq!(row.as_flattened(), expected.as_slice(), "origin ({left}, {y}), backdrop {backdrop}");
+                    }
+                }
+            }
             for r in [PxRect { x0: 95, y0: 51, x1: 113, y1: 63 }, PxRect { x0: 5, y0: 3, x1: 12, y1: 8 }] {
                 let part = full.crop(i64::from(r.x0), i64::from(r.y0), r.x1 - r.x0, r.y1 - r.y0);
                 for to in [Pack::Straight, Pack::Premultiplied, Pack::Alpha, Pack::Over([0.8, 0.1, 0.3])] {

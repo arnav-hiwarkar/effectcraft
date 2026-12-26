@@ -59,6 +59,29 @@ impl ByteSurface {
         }
     }
 
+    /// Finish an output crop from premultiplied rows. Pairing starts at
+    /// the output origin, even when it cuts across source chroma cells.
+    pub(crate) fn pack_crop(self, rows: &effectcraft_render::ByteRows<'_>, (left, top): (i32, i32), (w, h): (u32, u32)) -> Option<Vec<u8>> {
+        let stride = self.stride(w)?;
+        let len = self.byte_len(w, h)?;
+        let mut dst = Vec::new();
+        dst.try_reserve_exact(len).ok()?;
+        dst.resize(len, 0);
+        let (y, uv) = dst.split_at_mut(len / 3 * 2);
+        let pairs = y.par_chunks_exact_mut(2 * stride).zip(uv.par_chunks_exact_mut(stride));
+        pairs.enumerate().try_for_each_init(
+            || vec![[0; 4]; 2 * w as usize],
+            |scratch, (i, (y, uv))| {
+                let sy = i64::from(top) + 2 * i as i64;
+                let (a, b) = scratch.split_at_mut(w as usize);
+                rows.draw_crop_row(left, sy, a);
+                rows.draw_crop_row(left, sy + 1, b);
+                self.pair((a, b), y, uv, 0)
+            },
+        )?;
+        Some(dst)
+    }
+
     // One horizontal cell is two Y samples or a CbCr pair, in storage bytes.
     fn pack_cells<const CELL: usize>(self, rows: &effectcraft_render::ByteRows<'_>) -> Option<Vec<u8>> {
         let (w, h) = rows.size();

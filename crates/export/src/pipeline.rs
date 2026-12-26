@@ -2769,21 +2769,41 @@ impl<'a> Cx<'a> {
     /// Admit only a settled CPU job. Leave Auto measurements, deferred passes,
     /// per-frame render timings and non-RGB channel policies on the original path.
     fn use_cpu_sink(&self, channels: Channels, input: Input) -> bool {
-        let surface_crop = matches!(input, Input::Surface { .. })
-            && self.project.settings.bit_depth != BitDepth::Bpc8
-            && self.job.output.crop.enabled
-            && !self.job.output.resize.enabled;
+        let byte = self.project.settings.bit_depth == BitDepth::Bpc8;
+        let surface_crop = self.job.output.crop.enabled
+            && !self.job.output.resize.enabled
+            && matches!((input, byte), (Input::Surface { .. }, false) | (Input::ByteSurface(_), true));
         (self.cpu_sink || surface_crop)
             && channels == Channels::Rgb
             && self.frame_times.is_none()
             && !self.deferred()
             && self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
             && match input {
-                Input::Surface { .. } => surface_crop,
+                Input::Surface { .. } | Input::ByteSurface(_) => surface_crop,
                 Input::Main10 { .. } => self.project.settings.bit_depth != BitDepth::Bpc8,
                 Input::Yuv420(to) => to.codes == Codes420::Eight || (to.codes == Codes420::Ten && self.project.settings.bit_depth == BitDepth::Bpc8),
                 _ => false,
             }
+    }
+
+    /// Admit only actual crops matching the negotiated output. Leave small
+    /// interior windows to the earlier renderer clip, which can also save
+    /// work on layers that need float processing.
+    fn byte_crop_origin(&self, comp: &Comp, size: (u32, u32)) -> Option<(i32, i32)> {
+        let om = self.job.output;
+        if self.project.settings.bit_depth != BitDepth::Bpc8 || !om.crop.enabled || om.resize.enabled {
+            return None;
+        }
+        let (w, h) = self.job.settings.output_size(comp);
+        let scale = self.output_scale();
+        let (t, l, b, r) = om.crop.edges(w, h, scale);
+        if (t, l, b, r) == (0, 0, 0, 0) || om.frame_size(w, h, scale) != size {
+            return None;
+        }
+        if self.clip_crop && [t, l, b, r].iter().all(|&v| v >= 0) && u64::from(size.0) * u64::from(size.1) <= u64::from(w) * u64::from(h) / 4 {
+            return None;
+        }
+        Some((l, t))
     }
 
     /// GOP requests can bypass shared(), including sparse and reordered
@@ -2791,6 +2811,33 @@ impl<'a> Cx<'a> {
     /// as render_sample. A decline returns the already rendered float image.
     fn cpu_sink_sample(&self, comp: &Comp, k: u64, on: crate::JobRenderer, size: (u32, u32), input: Input) -> Result<Pixels, Sample> {
         let (w, h) = size;
+        if on == crate::JobRenderer::Cpu
+            && let Input::ByteSurface(layout) = input
+            && layout.byte_len(w, h).is_some()
+            && let FrameSample::Progressive(t) = self.job.settings.sample(comp, k)
+            && let Some(origin) = self.byte_crop_origin(comp, size)
+        {
+            let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
+            let source = self.job.settings.output_size(comp);
+            let pack = |rows: &effectcraft_render::ByteRows<'_>| {
+                if rows.size() != source {
+                    return None;
+                }
+                Some(Pixels::ByteSurface(layout, layout.pack_crop(rows, origin, size)?))
+            };
+            return self
+                .drawn_noting(k, &self.renderer_on(on), |r| {
+                    if let Some(hit) = self.preview(r, t) {
+                        // The preview row adapter accepts even source pictures only.
+                        if !source.0.is_multiple_of(2) || !source.1.is_multiple_of(2) {
+                            return Err(hit.expanded());
+                        }
+                        return hit.packed_with(Pack::Over(comp.background), pack).map_err(|_| hit.expanded());
+                    }
+                    r.comp_frame_cpu_over_with(self.job.comp, t, comp.background, pack)
+                })
+                .map_err(Sample::Full);
+        }
         if on == crate::JobRenderer::Cpu
             && matches!(input, Input::Yuv420(Yuv420 { codes: Codes420::Eight | Codes420::Ten, dither: false }))
             && w.is_multiple_of(2)
