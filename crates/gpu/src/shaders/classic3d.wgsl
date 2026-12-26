@@ -9,6 +9,7 @@
 // Bindings: group 0 as every kernel (P, src = atlas, aux = canvas, out, data = track mattes);
 // group 1 = planes, geometries, lights, caster indices.
 // P.u[0] = (planes, lights, casters, indexed workgroup columns or zero)
+// P.f[0].xy = final quantization levels and reciprocal, zero for intermediate runs
 
 struct Plane {
     // Atlas rectangle (x, y, w, h) in texels.
@@ -489,5 +490,5 @@ fn classic3d(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_i
         }
         d = blend_pixel(mode, d, s, n);
     }
-    textureStore(out, pix, d);
+    store_q(pix, d, P.f[0].x, P.f[0].y);
 }

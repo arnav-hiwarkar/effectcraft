@@ -282,7 +282,7 @@ fn plane_textures<M>(e: &mut Enc, run: &Run3d<M>) -> Option<(GpuImage, Vec<Regio
 
 /// Composite a prepared Classic 3D run over `canvas`. `None` when it cannot run here (the
 /// caller draws it on the CPU).
-pub(crate) fn draw_run<M: Matte>(e: &mut Enc, run: &Run3d<M>, canvas: &GpuImage) -> Option<GpuImage> {
+pub(crate) fn draw_run<M: Matte>(e: &mut Enc, run: &Run3d<M>, canvas: &GpuImage, levels: Option<f32>) -> Option<GpuImage> {
     // FXC (DirectX 12) may fail to build the kernel (#613): the caller renders the run on the CPU.
     if !e.g.has_kernel("classic3d") {
         return None;
@@ -369,7 +369,8 @@ pub(crate) fn draw_run<M: Matte>(e: &mut Enc, run: &Run3d<M>, canvas: &GpuImage)
     let mb = e.data(mattes);
     let mut p = Params::default();
     p.u[0] = [run.planes.len() as u32, run.lights.len() as u32, run.casters.len() as u32, columns];
-    let out = e.scratch(w, h);
+    p.f[0] = [levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0, 0.0];
+    let mut out = e.scratch(w, h);
     e.dispatch_ext(
         "classic3d",
         &p,
@@ -378,6 +379,7 @@ pub(crate) fn draw_run<M: Matte>(e: &mut Enc, run: &Run3d<M>, canvas: &GpuImage)
         (w.div_ceil(tiles::SIDE), h.div_ceil(tiles::SIDE)),
         Some([&pb, &gb, &lb, &cb]),
     );
+    out.levels = levels;
     Some(out)
 }
 

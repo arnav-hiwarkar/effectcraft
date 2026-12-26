@@ -181,7 +181,7 @@ fn draw_layers<'a>(
             while j < visible.len() && visible[j].is_3d() {
                 j += 1;
             }
-            draw_3d(e, r, ctx, &visible[i..j], canvas)?;
+            draw_3d(e, r, ctx, &visible[i..j], canvas, levels)?;
             i = j;
         } else {
             match r.collapsed(ctx, visible[i]) {
@@ -202,7 +202,7 @@ fn draw_layers<'a>(
 /// A run of consecutive 3D layers: Classic 3D on the GPU (`classic3d`), with 3D adjustment
 /// layers splitting the run as on the CPU; Advanced 3D, wireframes and runs the kernel cannot
 /// hold draw on the CPU.
-fn draw_3d<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], canvas: &mut GpuImage) -> Option<()> {
+fn draw_3d<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], canvas: &mut GpuImage, levels: Option<f32>) -> Option<()> {
     // Environment Light Background layers: the sky behind the rest of the run (drawn first, as
     // `three_d::compose::draw_run` does).
     if run.iter().any(|l| l.environment_background) {
@@ -212,12 +212,14 @@ fn draw_3d<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Laye
             }
         }
         let rest: Vec<&'a Layer> = run.iter().copied().filter(|l| !l.environment_background).collect();
-        return draw_3d(e, r, ctx, &rest, canvas);
+        return draw_3d(e, r, ctx, &rest, canvas, levels);
     }
     if let Some(k) = run.iter().position(|l| l.switches.adjustment) {
-        draw_3d(e, r, ctx, &run[..k], canvas)?;
+        // The intermediate is read by the adjustment before the walk
+        // rounds the completed 3D run. Only the final suffix may fuse it.
+        draw_3d(e, r, ctx, &run[..k], canvas, None)?;
         draw_layer(e, r, ctx, run[k], canvas)?;
-        return draw_3d(e, r, ctx, &run[k + 1..], canvas);
+        return draw_3d(e, r, ctx, &run[k + 1..], canvas, levels);
     }
     if run.is_empty() {
         return Some(());
@@ -239,7 +241,7 @@ fn draw_3d<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Laye
         }
         return Some(());
     }
-    match r.prepare_3d_run_windowed(ctx, run, (canvas.width, canvas.height)).and_then(|prep| crate::classic3d::draw_run(e, &prep, canvas)) {
+    match r.prepare_3d_run_windowed(ctx, run, (canvas.width, canvas.height)).and_then(|prep| crate::classic3d::draw_run(e, &prep, canvas, levels)) {
         Some(img) => *canvas = img,
         None => on_cpu(e, canvas, |img| r.draw_3d_run(ctx, run, img))?,
     }

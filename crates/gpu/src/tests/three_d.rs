@@ -232,7 +232,7 @@ fn the_gpu_draws_classic_3d_runs_itself() {
         // FXC (DirectX 12) can't build the kernel (#613); the CPU fallback is tested below.
         return;
     }
-    let out = crate::classic3d::draw_run(&mut e, &prep, &canvas).expect("the kernel draws the run");
+    let out = crate::classic3d::draw_run(&mut e, &prep, &canvas, None).expect("the kernel draws the run");
     let img = e.download(&out).unwrap();
     let mut cpu = effectcraft_raster::Image::new(W, H);
     r.draw_3d_run(&ctx, &run, &mut cpu);
@@ -270,8 +270,8 @@ fn packed_matte_windows_match_dense_gpu_planes_including_empty_and_inverted() {
         assert!(stored > 0 && stored < (W * H) as usize);
         let mut e = crate::context::Enc::new(g.context());
         let canvas = e.image(W, H);
-        let actual = crate::classic3d::draw_run(&mut e, &compact, &canvas).expect("compact run fits the GPU");
-        let reference = crate::classic3d::draw_run(&mut e, &dense, &canvas).expect("dense run fits the GPU");
+        let actual = crate::classic3d::draw_run(&mut e, &compact, &canvas, None).expect("compact run fits the GPU");
+        let reference = crate::classic3d::draw_run(&mut e, &dense, &canvas, None).expect("dense run fits the GPU");
         let a = e.download(&actual).unwrap();
         let b = e.download(&reference).unwrap();
         assert!(b.data.iter().any(|p| p[3] > 0.0));
@@ -304,7 +304,7 @@ fn moving_text_reuses_only_submitted_atlases_and_repaints_changed_ink() {
     let render = |context: &crate::GpuContext, run: &effectcraft_render::three_d::Run3d| {
         let mut e = crate::context::Enc::new(context);
         let canvas = e.image(W, H);
-        let out = crate::classic3d::draw_run(&mut e, run, &canvas).unwrap();
+        let out = crate::classic3d::draw_run(&mut e, run, &canvas, None).unwrap();
         e.download(&out).unwrap()
     };
     let first = prepare(&s, true);
@@ -312,7 +312,7 @@ fn moving_text_reuses_only_submitted_atlases_and_repaints_changed_ink() {
     {
         let mut abandoned = crate::context::Enc::new(&device);
         let canvas = abandoned.image(W, H);
-        crate::classic3d::draw_run(&mut abandoned, &first, &canvas).unwrap();
+        crate::classic3d::draw_run(&mut abandoned, &first, &canvas, None).unwrap();
         assert!(abandoned.atlas.is_some());
     }
     assert!(device.plane_atlas().is_none());
@@ -373,7 +373,7 @@ fn bokeh_depth_of_field_runs_on_the_gpu() {
                 let mut e = crate::context::Enc::new(g.context());
                 let canvas = e.image(W, H);
                 if g.context().has_kernel("classic3d") {
-                    assert!(crate::classic3d::draw_run(&mut e, &prep, &canvas).is_some(), "{label}: drawn on the GPU");
+                    assert!(crate::classic3d::draw_run(&mut e, &prep, &canvas, None).is_some(), "{label}: drawn on the GPU");
                 }
             }
         }
@@ -502,16 +502,42 @@ fn sparse_cards_over_a_background_stay_on_gpu_and_match_direct_subruns() {
     run.casters = vec![0];
     let mut e = crate::context::Enc::new(g.context());
     let blank = e.image(W, H);
-    let indexed = crate::classic3d::draw_run(&mut e, &run, &blank).expect("only two planes can overlap");
+    let indexed = crate::classic3d::draw_run(&mut e, &run, &blank, None).expect("only two planes can overlap");
     let a = e.download(&indexed).unwrap();
     // Coplanar stack order, no lights and no intermediate quantisation.
     // Short subruns exercise the direct shader loop with the same seed.
     let mut canvas = blank;
     for batch in run.planes.chunks(6) {
         let part = effectcraft_render::three_d::Run3d { planes: batch.to_vec(), lights: vec![], casters: vec![], seed: run.seed };
-        canvas = crate::classic3d::draw_run(&mut e, &part, &canvas).unwrap();
+        canvas = crate::classic3d::draw_run(&mut e, &part, &canvas, None).unwrap();
     }
     let b = e.download(&canvas).unwrap();
     assert!(b.get(10, 10)[0] > b.get(0, 0)[0]);
     assert_eq!(a.data, b.data);
+}
+
+#[test]
+fn terminal_classic_rounding_matches_the_separate_quantize_kernel() {
+    let Some(g) = gpu() else { return };
+    if !g.context().has_kernel("classic3d") {
+        return;
+    }
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16] {
+        let s = crossing(depth, BlendMode::Screen);
+        let r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
+        let run: Vec<_> = r.visible_layers(&ctx).into_iter().filter(|l| l.is_3d()).collect();
+        let prep = r.prepare_3d_run_windowed(&ctx, &run, (W, H)).unwrap();
+        let mut e = crate::context::Enc::new(g.context());
+        let canvas = e.image(W, H);
+        let levels = r.pipe().levels.unwrap();
+        let raw = crate::classic3d::draw_run(&mut e, &prep, &canvas, None).unwrap();
+        assert!(raw.levels.is_none());
+        let reference = crate::ops::quantize(&mut e, &raw, levels);
+        let fused = crate::classic3d::draw_run(&mut e, &prep, &canvas, Some(levels)).unwrap();
+        assert_eq!(fused.levels, Some(levels));
+        let expected = e.download(&reference).unwrap();
+        let actual = e.download(&fused).unwrap();
+        assert_eq!(actual.data, expected.data, "{depth:?}");
+    }
 }
