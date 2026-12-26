@@ -244,6 +244,17 @@ fn mat4(m: &Mat4) -> Resp {
     Resp::nums(m.0.iter().flatten().copied())
 }
 
+pub(crate) fn property_value(ctx: &EvalCtx<'_>, layer: &Layer, prop: &Property, pre: bool) -> Resp {
+    let v = if pre { ctx.effective_property(layer, prop).value_at(layer.layer_time(ctx.time)) } else { ctx.value(layer, prop) };
+    value_resp(&v, prop_dims(layer, prop))
+}
+
+pub(crate) fn transform(ctx: &EvalCtx<'_>, layer: &Layer) -> Resp {
+    let (m3, _) = ctx.layer_to_comp(layer);
+    let m4 = ctx.world_matrix(layer);
+    Resp::List(vec![mat3(&m3), mat3(&m3.inverse().unwrap_or_default()), mat4(&m4), mat4(&m4.inverse().unwrap_or_default())])
+}
+
 fn compact(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
 }
@@ -512,8 +523,7 @@ impl<'a> Resolver<'a> {
                 let (l, p) = self.prop(*comp, *layer, path)?;
                 let t = f64::from_bits(*t);
                 let ctx = self.ctx_at(*comp, t)?;
-                let v = if *pre { ctx.effective_property(l, p).value_at(l.layer_time(Tick::from_seconds_f64(t))) } else { ctx.value(l, p) };
-                value_resp(&v, prop_dims(l, p))
+                property_value(&ctx, l, p, *pre)
             }
             Req::Doc { comp, layer, path, t, pre } | Req::DocLayout { comp, layer, path, t, pre } => {
                 let (l, p) = self.prop(*comp, *layer, path)?;
@@ -532,9 +542,7 @@ impl<'a> Resolver<'a> {
             Req::Xform { comp, layer, t } => {
                 let l = self.layer(*comp, *layer)?;
                 let ctx = self.ctx_at(*comp, f64::from_bits(*t))?;
-                let (m3, _) = ctx.layer_to_comp(l);
-                let m4 = ctx.world_matrix(l);
-                Resp::List(vec![mat3(&m3), mat3(&m3.inverse().unwrap_or_default()), mat4(&m4), mat4(&m4.inverse().unwrap_or_default())])
+                transform(&ctx, l)
             }
             Req::SourceTime { comp, layer, t } => {
                 let l = self.layer(*comp, *layer)?;
