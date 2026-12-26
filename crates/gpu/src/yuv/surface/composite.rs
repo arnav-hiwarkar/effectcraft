@@ -1,26 +1,28 @@
-//! Consume a final pixel-aligned Normal layer in the surface packer. This
+//! Consume a final pixel-aligned Normal layer in the 4:2:0 packer. This
 //! removes the intermediate RGBA32F write and read, even with a complex
 //! backdrop. Keep the ordinary walk available on every admission failure.
 
 use effectcraft_color::BlendMode;
 use effectcraft_effects::Buf;
 use effectcraft_project::{ItemId, Layer, LayerSource, Quality};
+use effectcraft_raster::yuv::Codes420;
 use effectcraft_raster::{Image, Sampling};
 use effectcraft_render::{EvalCtx, Placement, Renderer, styles};
 use effectcraft_time::Tick;
 
 use crate::context::{Enc, GpuImage, init_resource};
 use crate::walk;
-use crate::yuv::{Composite, MovieInput, YuvPipe};
+use crate::yuv::{Composite, Conversion, MovieInput, YuvPipe};
 
 pub(in crate::yuv) struct CompositePipe {
+    semiplanar: bool,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
 }
 
 impl YuvPipe {
-    fn composite_pipe(&self, device: &wgpu::Device) -> Option<&CompositePipe> {
-        self.composite
+    fn composite_pipe(&self, device: &wgpu::Device, semiplanar: bool) -> Option<&CompositePipe> {
+        self.composite[usize::from(semiplanar)]
             .get_or_init(|| {
                 init_resource(device, "surface composite", || {
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -60,10 +62,13 @@ impl YuvPipe {
                         layout: Some(&bindings),
                         module: &module,
                         entry_point: Some("composite420"),
-                        compilation_options: wgpu::PipelineCompilationOptions { constants: &[("SEMIPLANAR", 1.0)], ..Default::default() },
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &[("SEMIPLANAR", if semiplanar { 1.0 } else { 0.0 })],
+                            ..Default::default()
+                        },
                         cache: None,
                     });
-                    CompositePipe { layout, pipeline }
+                    CompositePipe { semiplanar, layout, pipeline }
                 })
                 .map_err(|err| log::warn!(target: "effectcraft_gpu", "surface composite unavailable: {err}"))
                 .ok()
@@ -72,7 +77,31 @@ impl YuvPipe {
     }
 }
 
-pub(super) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: ItemId, t: Tick, size: (u32, u32)) -> Option<MovieInput> {
+/// The planar encoder still accepts odd sizes and mean-colour chroma.
+/// Those need edge replication or a different averaging rule, so leave
+/// them on the original renderer before attempting to fetch a layer.
+pub(in crate::yuv) fn planar(
+    e: &mut Enc,
+    pipe: &YuvPipe,
+    r: &Renderer,
+    comp: ItemId,
+    t: Tick,
+    (w, h): (u32, u32),
+    conversion: Conversion,
+) -> Option<MovieInput> {
+    let codes = conversion.output().codes;
+    let columns = if codes == Codes420::Ten { 32 } else { 64 };
+    if !w.is_multiple_of(2)
+        || !h.is_multiple_of(2)
+        || codes == Codes420::EightMean
+        || w.div_ceil(columns) > e.g.device.limits().max_compute_workgroups_per_dimension
+    {
+        return walk::render(e, r, comp, t).map(MovieInput::from);
+    }
+    render(e, pipe, r, comp, t, (w, h), false)
+}
+
+pub(super) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: ItemId, t: Tick, size: (u32, u32), semiplanar: bool) -> Option<MovieInput> {
     let mut tail = None;
     let mut canvas = walk::render_with_tail(e, r, comp, t, |e, ctx, layer, first| {
         tail = prepare(e, r, ctx, layer).map(|draw| (draw, first));
@@ -82,7 +111,7 @@ pub(super) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: ItemId, t:
     let levels = r.pipe().levels;
     let composite = origin(&at, &src, size).and_then(|origin| {
         let layer = LayerInput { origin, opacity: opacity.min(1.0), levels, clear };
-        pipe.composite_pipe(&e.g.device)?.bind(e, &src, size, layer)
+        pipe.composite_pipe(&e.g.device, semiplanar)?.bind(e, &src, size, layer)
     });
     if composite.is_none() {
         // A fractional transform or unavailable pipeline must not cause
@@ -192,7 +221,7 @@ impl CompositePipe {
         };
         let backdrop = if clear { 0 } else { u64::from(size.0) * u64::from(size.1) };
         let loads = backdrop + span(x, src.width, size.0) * span(y, src.height, size.1);
-        Some(Composite { pipeline: self.pipeline.clone(), group, loads })
+        Some(Composite { semiplanar: self.semiplanar, pipeline: self.pipeline.clone(), group, loads })
     }
 }
 
@@ -251,12 +280,12 @@ mod tests {
                 let source = Counted::default();
                 let mut r = Renderer::new(&s.p, &source, RenderOpts { backend: Backend::Gpu, ..opts() });
                 r.accel = Some(gpu);
-                let pack = |fuse| {
+                let pack = |fuse: bool| {
                     // Exercise the same shader on adapters without direct mapping.
                     let packing = Packing { target: Target::StagedSurface, pipeline, resize: None };
                     let pending = start_for(&mut Enc::new(g), pipe, (w, 34), bg, conversion(format), packing, |e| {
                         if fuse {
-                            let input = render(e, pipe, &r, s.cid, Tick::ZERO, (w, 34))?;
+                            let input = render(e, pipe, &r, s.cid, Tick::ZERO, (w, 34), true)?;
                             assert_eq!(input.composite.is_some(), admitted, "{depth:?} at {x}");
                             Some(input)
                         } else {
@@ -277,6 +306,51 @@ mod tests {
                 }
                 assert_eq!(source.0.load(Ordering::Relaxed), requests, "repeated source read at {x}");
                 assert_eq!(got, expected, "{depth:?} at {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn planar_fusion_matches_two_pass_words_including_row_padding() {
+        use effectcraft_raster::yuv::Yuv420;
+
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let bg = [0.17, 0.41, 0.83];
+        // Exercise a partial luma word, a partial chroma word, a full
+        // workgroup and both odd-axis fallbacks on translucent footage.
+        for (w, h) in [(66, 18), (70, 18), (128, 32), (67, 18), (68, 17)] {
+            let mut s = Scene::new(BitDepth::Bpc32);
+            s.comp.width = w;
+            s.comp.height = h;
+            *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+            let top = s.footage(w, h);
+            s.push(top);
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(gpu);
+            for mode in [
+                Conversion::Rgb8(Yuv420 { codes: Codes420::Eight, dither: true }),
+                Conversion::Rgb8(Codes420::Ten.into()),
+                Conversion::Main10,
+                Conversion::Rgb8(Codes420::EightMean.into()),
+            ] {
+                let pack = |fuse: bool| {
+                    let pending = crate::yuv::start(&mut Enc::new(g), pipe, (w, h), bg, mode, |e| {
+                        if !fuse {
+                            return walk::render(e, &r, s.cid, Tick::ZERO).map(MovieInput::from);
+                        }
+                        let input = planar(e, pipe, &r, s.cid, Tick::ZERO, (w, h), mode)?;
+                        let admitted = w.is_multiple_of(2) && h.is_multiple_of(2) && mode.output().codes != Codes420::EightMean;
+                        assert_eq!(input.composite.is_some(), admitted);
+                        Some(input)
+                    })
+                    .unwrap();
+                    // Compare storage before the reader strips padding.
+                    pending.finish_with(|view, _| Ok(view.to_vec())).unwrap()
+                };
+                let expected = pack(false);
+                assert_eq!(pack(true), expected, "{w}x{h} {:?}", mode.output());
             }
         }
     }

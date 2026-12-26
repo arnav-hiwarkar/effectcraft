@@ -24,7 +24,7 @@ pub use traffic::PackedTraffic;
 
 pub(crate) struct YuvPipe {
     #[cfg(not(target_arch = "wasm32"))]
-    composite: std::sync::OnceLock<Option<surface::CompositePipe>>,
+    composite: [std::sync::OnceLock<Option<surface::CompositePipe>>; 2],
     bgl: wgpu::BindGroupLayout,
     pipe: wgpu::ComputePipeline,
     movie8: std::sync::OnceLock<Option<wgpu::ComputePipeline>>,
@@ -125,9 +125,10 @@ impl Layout {
         (self.w.div_ceil(64), self.h.div_ceil(16))
     }
 
-    /// composite420 writes a single 32-bit word per row per invocation.
-    fn composite_groups(self) -> (u32, u32) {
-        (self.w.div_ceil(32 / self.sample), self.h.div_ceil(16))
+    /// One chroma word per plane. Separate U and V span twice as many pixels as UV.
+    fn composite_groups(self, semiplanar: bool) -> (u32, u32) {
+        let columns = if semiplanar { 32 } else { 64 };
+        (self.w.div_ceil(columns / self.sample), self.h.div_ceil(16))
     }
 
     fn movie(mut self) -> Self {
@@ -457,7 +458,13 @@ impl crate::Gpu {
         // The encoder goes before the wait: its textures return to the pool for the next frame.
         let planes = {
             let mut e = Enc::new(&self.ctx);
-            start(&mut e, yp, (w, h), bg, conversion, |e| walk::render(e, r, comp, t))?
+            start(&mut e, yp, (w, h), bg, conversion, |e| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if !e.g.software {
+                    return surface::composite::planar(e, yp, r, comp, t, (w, h), conversion);
+                }
+                walk::render(e, r, comp, t).map(MovieInput::from)
+            })?
         };
         Some(Pending420::new(move || {
             let planes = planes.finish()?;
@@ -495,7 +502,7 @@ fn record<'e>(
     layout: Layout,
     output: &Output,
     pipeline: &wgpu::ComputePipeline,
-    extra: Option<&wgpu::BindGroup>,
+    extra: Option<&Composite>,
 ) -> &'e mut wgpu::CommandEncoder {
     let g = e.g;
     let view = img.texture.create_view(&Default::default());
@@ -514,8 +521,8 @@ fn record<'e>(
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
         let (x, y) = if let Some(layer) = extra {
-            pass.set_bind_group(1, layer, &[]);
-            layout.composite_groups()
+            pass.set_bind_group(1, &layer.group, &[]);
+            layout.composite_groups(layer.semiplanar)
         } else {
             layout.groups()
         };
@@ -526,7 +533,7 @@ fn record<'e>(
 
 #[cfg(test)]
 fn start_image<'a>(e: &mut Enc<'a>, yp: &'a YuvPipe, img: &GpuImage, bg: [f32; 3], conversion: Conversion) -> Option<Pending<'a>> {
-    start(e, yp, (img.width, img.height), bg, conversion, |_| Some(img.clone()))
+    start(e, yp, (img.width, img.height), bg, conversion, |_| Some(img.clone().into()))
 }
 
 /// Reserve before rendering so a full pool can decline without a wasted walk.
@@ -536,7 +543,7 @@ pub(crate) fn start<'a>(
     (w, h): (u32, u32),
     bg: [f32; 3],
     conversion: Conversion,
-    render: impl FnOnce(&mut Enc<'a>) -> Option<GpuImage>,
+    render: impl FnOnce(&mut Enc<'a>) -> Option<MovieInput>,
 ) -> Option<Pending<'a>> {
     let target = Target::movie(&e.g.device);
     start_for(e, yp, (w, h), bg, conversion, Packing { target, pipeline: &yp.pipe, resize: None }, render)
@@ -566,7 +573,7 @@ fn start_for<'a, I: Into<MovieInput>>(
     let size = match target {
         #[cfg(not(target_arch = "wasm32"))]
         Target::Surface | Target::StagedSurface => {
-            if resize.is_none() && layout.composite_groups().0 > g.device.limits().max_compute_workgroups_per_dimension {
+            if resize.is_none() && layout.composite_groups(true).0 > g.device.limits().max_compute_workgroups_per_dimension {
                 return None;
             }
             layout.surface_bytes()?
@@ -591,12 +598,13 @@ fn start_for<'a, I: Into<MovieInput>>(
     submit(e, yp, kernel, target, render)
 }
 
-struct MovieInput {
+pub(crate) struct MovieInput {
     canvas: GpuImage,
     composite: Option<Composite>,
 }
 
 struct Composite {
+    semiplanar: bool,
     pipeline: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
     loads: u64,
@@ -649,7 +657,7 @@ fn submit<'a, I: Into<MovieInput>>(
     let mut buffers =
         Buffers::prepare(&g.device, size, params, cached, target).map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}")).ok()?;
     let (pipe, extra, loads) = match &composite {
-        Some(c) => (&c.pipeline, Some(&c.group), c.loads),
+        Some(c) => (&c.pipeline, Some(c), c.loads),
         None => (pipe, None, loads),
     };
     // A fused layer contributes more than the canvas. Never stamp it.

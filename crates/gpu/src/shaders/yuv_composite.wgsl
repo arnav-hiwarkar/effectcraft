@@ -34,46 +34,70 @@ fn canvas_pixel(pos: vec2<u32>) -> vec4<f32> {
     return dst;
 }
 
-// Surface admission guarantees whole words and even height. Each invocation
-// owns one word on each Y row and one word on the UV row. Adjacent invocations
-// store adjacent words, without private arrays or partial-word writes.
+// Both routes admit only complete 2x2 cells. A thread owns one chroma
+// word per plane, hence one Y word per row for UV and two for separate
+// U and V. The last planar invocation may own only one Y word. Padding
+// lanes stay zero even when the storage buffer came from another layout.
 @compute @workgroup_size(8, 8)
 fn composite420(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bits = select(8u, 16u, has(TEN_BIT));
     let per = 32u / bits;
-    let row = Y.size.x / per;
+    let words = select(2u, 1u, SEMIPLANAR);
+    let row = Y.size.z / per;
+    let col = gid.x * words;
     let y0 = gid.y * 2u;
-    if (gid.x >= row || y0 >= Y.size.y) {
+    if (col >= row || y0 >= Y.size.y) {
         return;
     }
-    var top = 0u;
-    var bottom = 0u;
-    var uv = 0u;
-    // Two chroma cells for NV12, one for P010. Accumulate each in raster order.
-    for (var i = 0u; i < per; i += 2u) {
-        var cb = 0.0;
-        var cr = 0.0;
-        for (var j = 0u; j < 4u; j++) {
-            let lane = i + (j % 2u);
-            let x = gid.x * per + lane;
-            let y = y0 + j / 2u;
-            let c = rgb_over(canvas_pixel(vec2<u32>(x, y)), x, y);
-            let l = luma(c);
-            let packed_y = code(16.0 + 219.0 * l) << (bits * lane);
-            if (j < 2u) {
-                top |= packed_y;
-            } else {
-                bottom |= packed_y;
-            }
-            cb += (c.z - l) / 1.8556;
-            cr += (c.x - l) / 1.5748;
+    var u_word = 0u;
+    var v_word = 0u;
+    for (var word = 0u; word < words; word++) {
+        if (col + word >= row) {
+            break;
         }
-        let u = code(128.0 + 224.0 * cb * 0.25);
-        let v = code(128.0 + 224.0 * cr * 0.25);
-        uv |= (u | (v << bits)) << (bits * i);
+        let x0 = (col + word) * per;
+        var top = 0u;
+        var bottom = 0u;
+        for (var i = 0u; i < per; i += 2u) {
+            if (x0 + i >= Y.size.x) {
+                break;
+            }
+            var cb = 0.0;
+            var cr = 0.0;
+            // Match yuv420's raster order and rounding before subsampling.
+            for (var j = 0u; j < 4u; j++) {
+                let lane = i + (j % 2u);
+                let x = x0 + lane;
+                let y = y0 + j / 2u;
+                let c = rgb_over(canvas_pixel(vec2<u32>(x, y)), x, y);
+                let l = luma(c);
+                let packed_y = code(16.0 + 219.0 * l) << (bits * lane);
+                if (j < 2u) {
+                    top |= packed_y;
+                } else {
+                    bottom |= packed_y;
+                }
+                cb += (c.z - l) / 1.8556;
+                cr += (c.x - l) / 1.5748;
+            }
+            let u = code(128.0 + 224.0 * cb * 0.25);
+            let v = code(128.0 + 224.0 * cr * 0.25);
+            if (SEMIPLANAR) {
+                u_word |= (u | (v << bits)) << (bits * i);
+            } else {
+                let shift = bits * ((word * per + i) / 2u);
+                u_word |= u << shift;
+                v_word |= v << shift;
+            }
+        }
+        let first = y0 * row + col + word;
+        outw[first] = top;
+        outw[first + row] = bottom;
     }
-    let first = y0 * row + gid.x;
-    outw[first] = top;
-    outw[first + row] = bottom;
-    outw[(Y.size.y + gid.y) * row + gid.x] = uv;
+    let chroma_row = (row + words - 1u) / words;
+    let offset = Y.size.y * row + gid.y * chroma_row + gid.x;
+    outw[offset] = u_word;
+    if (!SEMIPLANAR) {
+        outw[offset + chroma_row * (Y.size.y / 2u)] = v_word;
+    }
 }

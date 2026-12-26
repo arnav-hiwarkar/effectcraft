@@ -3,7 +3,7 @@
 
 use std::sync::Mutex;
 
-mod composite;
+pub(super) mod composite;
 pub(super) use composite::CompositePipe;
 
 use effectcraft_project::ItemId;
@@ -146,7 +146,7 @@ impl crate::Gpu {
             if resize.is_some() {
                 return crate::walk::render(e, r, comp, t).map(Into::into);
             }
-            composite::render(e, pipe, r, comp, t, size)
+            composite::render(e, pipe, r, comp, t, size, true)
         })?;
         Some(Pending420::new(move || pending.lease(format)))
     }
