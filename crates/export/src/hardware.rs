@@ -144,10 +144,7 @@ impl HardwareRequest {
         for pps in sets.values() {
             let matches = match tiles {
                 None => pps.entropy_coding_sync && !pps.tiles_enabled,
-                Some(grid) => {
-                    pps.tiles_enabled && !pps.entropy_coding_sync && pps.uniform_spacing
-                        && grid == [pps.num_tile_columns, pps.num_tile_rows]
-                }
+                Some(grid) => pps.tiles_enabled && !pps.entropy_coding_sync && pps.uniform_spacing && grid == [pps.num_tile_columns, pps.num_tile_rows],
             };
             if !matches {
                 return Err("the HEVC parameter sets do not signal the requested parallel layout".into());

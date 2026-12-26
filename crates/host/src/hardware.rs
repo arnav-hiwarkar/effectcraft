@@ -159,7 +159,9 @@ impl std::str::FromStr for VideoAdapter {
         let provider = if api.eq_ignore_ascii_case("vt") {
             VideoProvider::VideoToolbox
         } else {
-            VideoProvider::advertised(api).ok_or("expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, aom-av1, kvazaar, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper")?
+            VideoProvider::advertised(api).ok_or(
+                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, aom-av1, kvazaar, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
+            )?
         };
         let mut adapter = Self::at(provider, path.into())?;
         adapter.translate = base.is_some();

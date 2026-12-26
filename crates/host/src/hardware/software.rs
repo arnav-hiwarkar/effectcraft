@@ -98,6 +98,11 @@ impl Software {
     }
 
     fn request(&self, r: &HardwareRequest) -> Result<Request, String> {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16) as u32;
+        self.request_with_budget(r, threads)
+    }
+
+    fn request_with_budget(&self, r: &HardwareRequest, threads: u32) -> Result<Request, String> {
         let codec = if self.provider.is_hevc() { HardwareCodec::Hevc } else { HardwareCodec::Av1 };
         if r.codec != codec {
             return Err("does not make this format".into());
@@ -108,7 +113,6 @@ impl Software {
         if (r.primaries, r.transfer, r.matrix) != (1, 1, 1) {
             return Err("takes Rec. 709 pictures only".into());
         }
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16) as u32;
         let request = Request {
             provider: self.provider,
             width: r.width,
@@ -202,7 +206,9 @@ impl Software {
 fn trial_request(whole: Request) -> Request {
     // For a single group there is no second key deadline to probe. Keep
     // the real period and exercise an inter picture if the movie has one.
-    if matches!(whole.provider, Provider::AomAv1Realtime8 | Provider::KvazaarHevcFast | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles) && whole.frames <= whole.keyint {
+    if matches!(whole.provider, Provider::AomAv1Realtime8 | Provider::KvazaarHevcFast | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles)
+        && whole.frames <= whole.keyint
+    {
         return Request { frames: whole.frames.min(2), ..whole };
     }
     // A B trial always needs one full reordered group and the next IDR.
@@ -645,17 +651,22 @@ mod tests {
     }
 
     #[test]
-    fn parallel_modes_keep_hevc_refusals() {
-        let r = request(HardwareCodec::Hevc);
+    fn parallel_modes_keep_hevc_refusals_and_the_live_layout_in_short_trials() {
+        let r = HardwareRequest { width: 1920, height: 1080, ..request(HardwareCodec::Hevc) };
         for api in ["kvazaar-wpp", "kvazaar-tiles"] {
             let encoder = Software::parse(api, "/opt/kvazaar").unwrap().unwrap();
+            assert!(encoder.request_with_budget(&r, 1).is_err());
+            let whole = encoder.request_with_budget(&r, 4).unwrap();
+            let trial = trial_request(whole);
+            assert!(trial.frames < whole.frames);
+            assert_eq!(trial.hevc_parallelism(), whole.hevc_parallelism());
             for bad in [
                 HardwareRequest { bit_depth: 10, ..r },
                 HardwareRequest { width: 1025, ..r },
                 HardwareRequest { codec: HardwareCodec::Av1, ..r },
                 HardwareRequest { quality: Some(80), ..r },
             ] {
-                assert!(encoder.request(&bad).is_err());
+                assert!(encoder.request_with_budget(&bad, 4).is_err());
             }
         }
     }
