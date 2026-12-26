@@ -600,6 +600,30 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
 }
 
 #[test]
+fn a_moving_layer_keeps_the_backdrop_in_its_export_window() {
+    use crate::canvas::Canvas;
+    use crate::color::PxRect;
+
+    let (mut p, id, mut comp) = setup();
+    comp.enable_motion_blur = true;
+    let mut layer = solid(&mut p, &comp, [0.7, 0.1, 0.4], 43, 27);
+    layer.switches.motion_blur = true;
+    layer.props.prop_mut("transform/position").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Vec3([27.5, 21.5, 0.0])),
+        Keyframe::new(comp.frame_rate.tick_of(2), Value::Vec3([87.5, 31.5, 0.0])),
+    ];
+    let rect = PxRect { x0: 41, y0: 23, x1: 74, y1: 40 };
+    let ctx = EvalCtx::new(&p, id, &comp, comp.frame_rate.tick_of(1));
+    let mut renderer = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    renderer.clip = Some(rect);
+    let mut canvas = Canvas::clipped(comp.width, comp.height, rect);
+    renderer.draw_layer_reusing(&ctx, &layer, &mut canvas, true, &mut None);
+    let (_, img) = canvas.window_image(Some(rect)).expect("shutter expanded to the whole canvas");
+    assert!(img.data.len() * 10 < (comp.width * comp.height) as usize);
+    assert!(img.data.iter().any(|p| p[3] > 0.0));
+}
+
+#[test]
 fn an_integral_solid_builds_only_its_visible_source_and_fractional_edges_keep_the_filter() {
     use crate::color::PxRect;
     use crate::pipeline::MASKED_SOURCE_BUILDS;

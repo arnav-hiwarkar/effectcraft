@@ -187,8 +187,32 @@ impl<'a> WarpSource<'a> {
     /// of writes. When the canvas is already quantised to `levels`, restore that
     /// invariant after blending each row. Never quantise the individual samples.
     pub fn blend_shutter_changed(&mut self, dst: &mut Image, matrices: &[Mat3], opts: &WarpOpts, levels: Option<f32>) -> Option<[u32; 4]> {
-        let plan = self.plan_shutter((dst.width, dst.height), matrices, opts.sampling, opts.clip)?;
-        Some(self.draw_shutter(dst, (0, 0), plan, opts, levels))
+        let size = (dst.width, dst.height);
+        self.blend_shutter_at(dst, size, (0, 0), matrices, opts, levels)
+    }
+
+    /// Blend into a compact backdrop at a canvas origin. The returned bounds,
+    /// inverse sampling grid, clip and dissolve seed all use canvas coordinates.
+    pub fn blend_shutter_at(
+        &mut self,
+        dst: &mut Image,
+        size: (u32, u32),
+        (x, y): (u32, u32),
+        matrices: &[Mat3],
+        opts: &WarpOpts,
+        levels: Option<f32>,
+    ) -> Option<[u32; 4]> {
+        let (right, bottom) = (x.checked_add(dst.width)?, y.checked_add(dst.height)?);
+        if right > size.0 || bottom > size.1 {
+            return None;
+        }
+        let mut opts = *opts;
+        if (dst.width, dst.height) != size {
+            let storage = Rect::new(f64::from(x), f64::from(y), f64::from(right), f64::from(bottom));
+            opts.clip = Some(opts.clip.map_or(storage, |c| c.intersect(&storage)));
+        }
+        let plan = self.plan_shutter(size, matrices, opts.sampling, opts.clip)?;
+        Some(self.draw_shutter(dst, (x as usize, y as usize), plan, &opts, levels))
     }
 
     /// Render a moving layer or matte over transparent black. Keep only the
@@ -266,7 +290,14 @@ impl<'a> WarpSource<'a> {
         // zero times a non-finite opacity produces NaN. Keep blend_span's
         // actual arithmetic for signed zero, over-range and non-finite pixels.
         let exterior = matches!(opts.mode, BlendMode::StencilAlpha | BlendMode::StencilLuma) || (opts.mode.is_stencil() && !opts.opacity.is_finite());
-        let [left, top, right, bottom] = if exterior { destination_bounds(dst, opts.clip) } else { bounds };
+        let [left, top, right, bottom] = if exterior {
+            let mut area = destination_bounds((ox as u32 + dst.width, oy as u32 + dst.height), opts.clip);
+            area[0] = area[0].max(ox);
+            area[1] = area[1].max(oy);
+            area
+        } else {
+            bounds
+        };
         if left >= right || top >= bottom {
             return [0; 4];
         }
@@ -1405,8 +1436,8 @@ impl Landing {
     }
 }
 
-fn destination_bounds(dst: &Image, clip: Option<Rect>) -> [usize; 4] {
-    let (w, h) = (dst.width as f64, dst.height as f64);
+fn destination_bounds(size: (u32, u32), clip: Option<Rect>) -> [usize; 4] {
+    let (w, h) = (size.0 as f64, size.1 as f64);
     let area = clip.map_or(Rect::from_size(w, h), |c| c.intersect(&Rect::from_size(w, h)));
     let x0 = area.x0.clamp(0.0, w) as usize;
     let x1 = (area.x1.clamp(0.0, w) as usize).max(x0);
@@ -1420,7 +1451,7 @@ fn destination_bounds(dst: &Image, clip: Option<Rect>) -> [usize; 4] {
 /// changes the whole destination (`None`); any other mode keeps the destination.
 fn miss(dst: &mut Image, mode: BlendMode, clip: Option<Rect>) -> Option<[u32; 4]> {
     if matches!(mode, BlendMode::StencilAlpha | BlendMode::StencilLuma) {
-        let [x0, y0, x1, y1] = destination_bounds(dst, clip);
+        let [x0, y0, x1, y1] = destination_bounds((dst.width, dst.height), clip);
         let stride = dst.width as usize;
         dst.data.par_chunks_mut(stride.max(1)).enumerate().skip(y0).take(y1.saturating_sub(y0)).for_each(|(_, row)| {
             row[x0..x1].fill([0.0; 4]);
@@ -1538,15 +1569,18 @@ fn composite_warp_impl(
             row[x] = blend_pixel(mode, row[x], s, n);
         }
     });
-    // Stencil modes also clear everything outside the layer bounds.
-    if mode.is_stencil() && matches!(mode, BlendMode::StencilAlpha | BlendMode::StencilLuma) {
-        for (y, row) in dst.data.chunks_mut(w).enumerate() {
-            for (x, px) in row.iter_mut().enumerate() {
-                if x < x0 || x >= x1 || y < y0 || y >= y1 {
-                    *px = [0.0; 4];
-                }
+    // A static stencil clears the exterior of the layer within the same
+    // destination window. Do not scan or overwrite unrelated canvas pixels.
+    if matches!(mode, BlendMode::StencilAlpha | BlendMode::StencilLuma) {
+        let [left, top, right, bottom] = destination_bounds((dst.width, dst.height), opts.clip);
+        dst.data.par_chunks_mut(w).enumerate().skip(top).take(bottom - top).for_each(|(y, row)| {
+            if y < y0 || y >= y1 {
+                row[left..right].fill([0.0; 4]);
+            } else {
+                row[left..cols.start].fill([0.0; 4]);
+                row[cols.end..right].fill([0.0; 4]);
             }
-        }
+        });
     }
     None
 }

@@ -845,6 +845,18 @@ impl<'a> Renderer<'a> {
             }
             return Region::Empty;
         }
+        // Keep a fixed export crop compact across a moving layer. Only the
+        // backing storage moves, never the placement or its sampling grid.
+        let size = (canvas.width, canvas.height);
+        if pl.matrices.len() > 1
+            && let Some((rect, dst)) = canvas.window_image(self.clip)
+        {
+            let opts = WarpOpts { sampling: pl.sampling, opacity, mode: layer.blend_mode, seed: pl.seed, clip: Some(rect.to_rect()) };
+            if WarpSource::new(&buf.img).blend_shutter_at(dst, size, (rect.x0, rect.y0), &pl.matrices, &opts, quantize).is_some() {
+                // The final row blend already rounded integer destinations.
+                return Region::Empty;
+            }
+        }
         match self.place_changed(&pl, buf, canvas.image(), blend) {
             Some(_) if quantize.is_some() => Region::Empty,
             drawn => narrow(footprint, drawn),
