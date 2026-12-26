@@ -16,16 +16,44 @@ pub struct BicubicCrop<'a> {
     spans: Option<Vec<Range<usize>>>,
 }
 
+/// A coverage-only plan. Its skipped columns can contain hidden RGB,
+/// so they must never be used to trim a colour render.
+pub struct BicubicCoverage<'a>(BicubicCrop<'a>);
+
+impl BicubicCoverage<'_> {
+    /// Coverage is zero outside this span. Like the colour plan, a dense
+    /// fallback is valid when no support table could be allocated.
+    pub fn active_columns(&self, row: usize) -> Range<usize> {
+        self.0.active_columns(row)
+    }
+
+    #[inline]
+    pub fn sample(&self, col: usize, row: usize) -> f32 {
+        self.0.sample(col, row)[3]
+    }
+}
+
 impl Image {
     /// Sample a bicubic resize of a virtual crop. Coordinates and weights
     /// belong to the cropped image. A tap must lie inside both the crop and
     /// the original image to contribute, including when the crop adds padding.
     /// The caller handles large reductions requiring a prefilter.
-    pub fn bicubic_crop_sampler(
+    pub fn bicubic_crop_sampler(&self, origin: (i32, i32), crop: (u32, u32), size: (u32, u32)) -> Option<BicubicCrop<'_>> {
+        self.bicubic_plan(origin, crop, size, |p| *p != [0.0; 4])
+    }
+
+    /// Use only for a matte. A nonzero alpha, however small, keeps its
+    /// neighbourhood. NaN and negative coverage also need the original taps.
+    pub fn bicubic_coverage_sampler(&self, origin: (i32, i32), crop: (u32, u32), size: (u32, u32)) -> Option<BicubicCoverage<'_>> {
+        self.bicubic_plan(origin, crop, size, |p| p[3] != 0.0).map(BicubicCoverage)
+    }
+
+    fn bicubic_plan(
         &self,
         (left, top): (i32, i32),
         (cw, ch): (u32, u32),
         (w, h): (u32, u32),
+        live: impl Fn(&Px) -> bool + Copy + Sync,
     ) -> Option<BicubicCrop<'_>> {
         if [cw, ch, w, h].contains(&0) || self.data.len() != (self.width as usize).checked_mul(self.height as usize)? {
             return None;
@@ -45,7 +73,7 @@ impl Image {
         let rows = axis(ch, h, t)?;
         let xs = l.max(0)..(l + i64::from(cw)).min(i64::from(self.width));
         let ys = t.max(0)..(t + i64::from(ch)).min(i64::from(self.height));
-        let spans = active_spans(self, &xs, &ys, &columns, &rows);
+        let spans = active_spans(self, &xs, &ys, &columns, &rows, live);
         Some(BicubicCrop { image: self, columns, rows, xs, ys, spans })
     }
 
@@ -115,9 +143,15 @@ impl BicubicCrop<'_> {
 }
 
 /// For each output row, find the columns whose four source taps can hit
-/// any nonzero component in any of the four input rows. Do not threshold
-/// alpha or assume zero coverage means zero RGB in a float effect buffer.
-fn active_spans(img: &Image, xs: &Range<i64>, ys: &Range<i64>, columns: &[Taps], rows: &[Taps]) -> Option<Vec<Range<usize>>> {
+/// any live sample in any of the four input rows.
+fn active_spans(
+    img: &Image,
+    xs: &Range<i64>,
+    ys: &Range<i64>,
+    columns: &[Taps],
+    rows: &[Taps],
+    live: impl Fn(&Px) -> bool + Copy + Sync,
+) -> Option<Vec<Range<usize>>> {
     let (w, h) = (columns.len(), rows.len());
     if w.saturating_mul(h) < 4096 || xs.end - xs.start > 4 * w as i64 || ys.end - ys.start > 4 * h as i64 {
         return None;
@@ -132,7 +166,6 @@ fn active_spans(img: &Image, xs: &Range<i64>, ys: &Range<i64>, columns: &[Taps],
     let count = (ys.end - ys.start) as usize;
     bounds.try_reserve_exact(count).ok()?;
     bounds.resize(count, None);
-    let live = |p: &Px| *p != [0.0; 4];
     bounds.par_iter_mut().enumerate().for_each(|(i, bound)| {
         let start = (ys.start as usize + i) * img.width as usize;
         let row = &img.data[start + xs.start as usize..start + xs.end as usize];
@@ -165,6 +198,32 @@ fn active_spans(img: &Image, xs: &Range<i64>, ys: &Range<i64>, columns: &[Taps],
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_spans_ignore_hidden_rgb_but_keep_the_whole_alpha_footprint() -> Result<(), &'static str> {
+        let mut src = Image::filled(199, 117, [2.0, 0.0, 0.75, 0.0]);
+        for (x, y, a) in [(0, 4, 0.7), (61, 30, -0.1), (64, 31, 0.8), (67, 33, f32::NAN), (181, 91, 1.0e-13)] {
+            src.set(x, y, [0.0, f32::NAN, 0.0, a]);
+        }
+        let (w, h) = (159, 91);
+        let colour = src.bicubic_crop_sampler((-1, 3), (195, 111), (w, h)).ok_or("missing colour plan")?;
+        let matte = src.bicubic_coverage_sampler((-1, 3), (195, 111), (w, h)).ok_or("missing coverage plan")?;
+        let staged = src.crop(-1, 3, 195, 111);
+        let (sx, sy) = (195.0 / f64::from(w), 111.0 / f64::from(h));
+        let (mut dense, mut active) = (0, 0);
+        for y in 0..h as usize {
+            let span = matte.active_columns(y);
+            dense += colour.active_columns(y).len();
+            active += span.len();
+            for x in 0..w as usize {
+                let expected = staged.sample_bicubic((x as f64 + 0.5) * sx, (y as f64 + 0.5) * sy)[3].min(1.0);
+                let actual = if span.contains(&x) { matte.sample(x, y) } else { 0.0 };
+                assert_eq!(actual.to_bits(), expected.to_bits(), "at {x},{y}");
+            }
+        }
+        assert!(active > 0 && active * 10 < dense);
+        Ok(())
+    }
 
     #[test]
     fn sparse_crops_preserve_subpixel_taps_and_hidden_colour() -> Result<(), &'static str> {

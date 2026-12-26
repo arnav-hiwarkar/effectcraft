@@ -39,13 +39,13 @@ pub(crate) fn matte(
     if !valid(img, coded) {
         return None;
     }
-    let (top, left, bottom, right) = edges;
-    let extent = |side: u32, a, b| (side as i32).saturating_sub(a).saturating_sub(b).max(1) as u32;
-    let plan = if resize.enabled && visible != (extent(img.width, left, right), extent(img.height, top, bottom)) {
-        if resize.quality != ResizeQuality::High {
+    let (top, left, _, _) = edges;
+    let extent = crate::pipeline::crop_extent(img, edges);
+    let plan = if resize.enabled && visible != extent {
+        if resize.quality != ResizeQuality::High || !crate::pipeline::direct_bicubic(img, extent, visible) {
             return None;
         }
-        Some(crate::pipeline::cropped_bicubic(img, edges, visible)?)
+        Some(img.bicubic_coverage_sampler((left, top), extent, visible)?)
     } else {
         None
     };
@@ -59,7 +59,7 @@ pub(crate) fn matte(
             let span = plan.active_columns(y);
             let active = span.start.min(w)..span.end.min(w);
             for (x, dst) in active.clone().zip(&mut row[active]) {
-                *dst = luma(plan.sample(x, y)[3]);
+                *dst = luma(plan.sample(x, y));
             }
         } else if ys.contains(&y) && !xs.is_empty() {
             let start = (y as i64 + i64::from(top)) as usize * img.width as usize + (xs.start as i64 + i64::from(left)) as usize;

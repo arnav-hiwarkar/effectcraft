@@ -21,7 +21,7 @@ pub use over::{Bytes, Stored, over as over_pixel, quantize_row};
 use effectcraft_color::{BlendMode, blend_pixel};
 use rayon::prelude::*;
 
-pub use bicubic::BicubicCrop;
+pub use bicubic::{BicubicCoverage, BicubicCrop};
 pub use blur::{
     RADIAL_BLUR_SAMPLES, box_blur, box_blur_mask, box_radii, directional_blur, directional_blur_at, directional_blur_region, directional_reach, gaussian_blur,
     gaussian_blur_exact, gaussian_blur_mask, gaussian_blur_unbounded, gaussian_blur_unbounded_at, gaussian_is_exact, radial_blur, radial_blur_spin_degrees,

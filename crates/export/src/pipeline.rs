@@ -3596,29 +3596,36 @@ pub(crate) fn interleave(first: Image, second: &Image, upper_first: bool) -> Ima
     out
 }
 
-/// Remove `t`/`l`/`b`/`r` pixels from the edges (negative values add transparent pixels).
-fn crop(img: Image, t: i32, l: i32, b: i32, r: i32) -> Image {
+/// The virtual and materialized crops must agree even when an axis collapses.
+pub(crate) fn crop_extent(img: &Image, (t, l, b, r): (i32, i32, i32, i32)) -> (u32, u32) {
     let w = (img.width as i32).saturating_sub(l).saturating_sub(r).max(1) as u32;
     let h = (img.height as i32).saturating_sub(t).saturating_sub(b).max(1) as u32;
+    (w, h)
+}
+
+/// Remove `t`/`l`/`b`/`r` pixels from the edges (negative values add transparent pixels).
+fn crop(img: Image, t: i32, l: i32, b: i32, r: i32) -> Image {
+    let (w, h) = crop_extent(&img, (t, l, b, r));
     img.into_crop(i64::from(l), i64::from(t), w, h)
 }
 
 /// The crop's extent controls the prefilter and the interpolation phase.
 /// Keep a materialized small crop for zooms so its larger source can die
 /// before the destination is allocated. Identity resizes never filter.
-pub(crate) fn cropped_bicubic(
-    img: &Image,
-    edges: (i32, i32, i32, i32),
-    (w, h): (u32, u32),
-) -> Option<effectcraft_raster::BicubicCrop<'_>> {
-    let (t, l, b, r) = edges;
-    let extent = |side: u32, a: i32, z: i32| u32::try_from((i64::from(side) - i64::from(a) - i64::from(z)).max(1)).ok();
-    let (cw, ch) = (extent(img.width, l, r)?, extent(img.height, t, b)?);
+pub(crate) fn direct_bicubic(img: &Image, (cw, ch): (u32, u32), (w, h): (u32, u32)) -> bool {
     let area = |x: u32, y: u32| u64::from(x) * u64::from(y);
-    if (cw, ch) == (w, h) || (cw > w.saturating_mul(2) && ch > h.saturating_mul(2)) || area(cw, ch) < area(img.width, img.height).min(area(w, h)) {
+    (cw, ch) != (w, h)
+        && (cw <= w.saturating_mul(2) || ch <= h.saturating_mul(2))
+        && area(cw, ch) >= area(img.width, img.height).min(area(w, h))
+}
+
+pub(crate) fn cropped_bicubic(img: &Image, edges: (i32, i32, i32, i32), size: (u32, u32)) -> Option<effectcraft_raster::BicubicCrop<'_>> {
+    let (top, left, _, _) = edges;
+    let extent = crop_extent(img, edges);
+    if !direct_bicubic(img, extent, size) {
         return None;
     }
-    img.bicubic_crop_sampler((l, t), (cw, ch), (w, h))
+    img.bicubic_crop_sampler((left, top), extent, size)
 }
 
 /// Always resize from the cropped source, including each independent ladder rung.
