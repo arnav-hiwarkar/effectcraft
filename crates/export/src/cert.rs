@@ -2,8 +2,9 @@
 //! Missing proof means render. Never use the closure hash as evidence of equality.
 
 pub mod saliency;
+mod visibility;
 #[cfg(test)]
-mod visibility_tests;
+pub(crate) mod visibility_tests;
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -149,12 +150,15 @@ impl<'a> Certifier<'a> {
     /// Use a singleton range for independent motion, or a longer range for a hold.
     /// An unsupported layer invalidates the entire walk, including damage.
     pub fn new(job: &'a Job<'_>, reference: u64, valid_frames: Range<u64>) -> Option<Self> {
-        let count = valid_frames.end.checked_sub(valid_frames.start)?;
         let comp = job.project.comp(job.comp)?;
+        Self::prepare(job, comp, native_plan(job, comp)?, reference, valid_frames)
+    }
+
+    fn prepare(job: &'a Job<'_>, comp: &Comp, plan: ExportPlan<'_>, reference: u64, valid_frames: Range<u64>) -> Option<Self> {
+        let count = valid_frames.end.checked_sub(valid_frames.start)?;
         if !(1..=MAX_FRAMES).contains(&count) {
             return None;
         }
-        let plan = native_plan(job, comp)?;
         let size = (comp.width, comp.height);
         let canvas = PxRect { x0: 0, y0: 0, x1: size.0, y1: size.1 };
         let mut hash = Hash128::default();
@@ -224,13 +228,21 @@ impl<'a> Certifier<'a> {
 
     /// Prove one picture at unchanged canvas coordinates for this entire batch.
     /// The caller must supply a completed reference from the same job and packer.
-    pub(crate) fn holds_batch(job: &'a Job<'_>, reference: u64, frames: &[u64]) -> bool {
+    pub(crate) fn holds_batch(cx: &'a crate::Cx<'_>, reference: u64, frames: &[u64]) -> bool {
         let Some(&first) = frames.first() else { return false };
         if frames.len() > MAX_FRAMES as usize || frames.windows(2).any(|pair| pair[0].checked_add(1) != Some(pair[1])) {
             return false;
         }
         let Some(end) = first.checked_add(frames.len() as u64) else { return false };
-        let Some(proof) = Self::new(job, reference, first..end) else { return false };
+        let job = cx.job;
+        if !job.options.strict_footage || job.options.staged_timeline || cx.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu) {
+            return false;
+        }
+        // Only the settled movie path can carry the reference's read record
+        // through an attached queue. Keep the public tile proof detached.
+        let Some(comp) = job.project.comp(job.comp) else { return false };
+        let plan = if job.output.format.is_movie() { movie_plan(job, comp) } else { native_plan(job, comp) };
+        let Some(proof) = plan.and_then(|plan| Self::prepare(job, comp, plan, reference, first..end)) else { return false };
         // Decline every changed Tint, even one behind a fixed cover.
         if proof.planes.iter().any(|p| p.changed_tint.is_some()) {
             return false;
@@ -549,7 +561,9 @@ impl ExactBatch {
                 _ => return None,
             };
             let tr = layer.transform()?;
-            inputs.push((layer, tr.get("position")?, tr.get("opacity")?, tint));
+            // Use the original stack index even if splice omitted an audio layer.
+            let bit = 1u64 << (comp.layers.len() - 1 - i);
+            inputs.push((bit, layer, tr.get("position")?, tr.get("opacity")?, tint));
         }
 
         if inputs.is_empty() {
@@ -566,11 +580,12 @@ impl ExactBatch {
             }
             times.push(t);
         }
+        let hidden = visibility::hidden_positions(job, comp, &times)?;
         let mut slots = vec![0; times.len()];
         let mut distinct = Vec::with_capacity(times.len());
-        for (layer, position, opacity, tint) in inputs {
+        for (bit, layer, position, opacity, tint) in inputs {
             distinct.clear();
-            for (&t, slot) in times.iter().zip(&mut slots) {
+            for ((&t, slot), &covered) in times.iter().zip(&mut slots).zip(&hidden) {
                 if cancelled(job.options.stop) {
                     return None;
                 }
@@ -589,7 +604,11 @@ impl ExactBatch {
                         Some(prop) => percent(prop)?,
                         None => 0,
                     };
-                    Some((p.map(f64::to_bits), percent(opacity)?, amount))
+                    // A fully hidden or zero-opacity layer cannot contribute
+                    // its position. Keep activity, opacity and tint distinct.
+                    let alpha = percent(opacity)?;
+                    let visible = covered & bit == 0 && alpha != 0.0f64.to_bits();
+                    Some((visible.then(|| p.map(f64::to_bits)), alpha, amount))
                 } else {
                     None
                 };
@@ -852,12 +871,17 @@ impl<'a> Source<'a> {
         Some((rect, ctx.opacity(layer)))
     }
 
-    fn sample(&self, ctx: &EvalCtx<'_>, canvas: PxRect, hash: &mut Hash128) -> Option<(PxRect, f64)> {
+    fn opaque_rect(&self, ctx: &EvalCtx<'_>, canvas: PxRect) -> Option<PxRect> {
         let (rect, opacity) = self.placement(ctx, canvas)?;
         // Affine copies require complete local support at both poses.
         if opacity != 1.0 || !inside(rect, canvas) || (rect.x1 - rect.x0, rect.y1 - rect.y0) != self.size {
             return None;
         }
+        Some(rect)
+    }
+
+    fn sample(&self, ctx: &EvalCtx<'_>, canvas: PxRect, hash: &mut Hash128) -> Option<(PxRect, f64)> {
+        let rect = self.opaque_rect(ctx, canvas)?;
         let layer = self.layer;
         let amount = match self.amount {
             Some(p) => match ctx.value(layer, p) {
@@ -1133,7 +1157,7 @@ mod tests {
                 sink: None,
                 options: crate::JobOptions { strict_footage: true, stop: Some(&stop), ..Default::default() },
             };
-            Certifier::holds_batch(&job, reference, frames)
+            Certifier::holds_batch(&crate::Cx::new(&job), reference, frames)
         };
         assert!(holds(&project, 0, &[1, 2]));
         assert!(!holds(&project, 0, &[1, 3]), "gaps");

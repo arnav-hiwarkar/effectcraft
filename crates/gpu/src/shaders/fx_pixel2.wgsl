@@ -456,7 +456,12 @@ fn fp2_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         // u[0] = (_, composite original, mode, rgb only); f[0].x = opacity.
         default: {
             var source = px;
-            if (P.u[1].x != 0u) { source = textureLoad(aux, p, 0); }
+            if (P.u[1].x == 1u) {
+                source = textureLoad(aux, p, 0);
+            } else if (P.u[1].x == 2u) {
+                // The pre-effect texture can be smaller than the padded result.
+                source = tex_get(aux, p.x + bitcast<i32>(P.u[1].y), p.y + bitcast<i32>(P.u[1].z));
+            }
             let orig = source * P.f[0].x;
             if (P.u[0].y == 1u) {
                 o = blend_pixel(P.u[0].z, orig, px, 0.5);
