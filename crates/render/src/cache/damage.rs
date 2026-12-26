@@ -187,8 +187,15 @@ impl<'a> Renderer<'a> {
             all.is_none_or(|a| area(a) * 4 < u64::from(w) * u64::from(h) * 3).then_some(())
         };
         for l in above {
+            let was_visible = below.iter().any(|b| b.id == l.id);
+            // The generic walk rejects shutter motion in a dependency. For
+            // a fixed solid we can instead bound every matte sample directly.
+            if was_visible && let Some(r) = self.matte_damage(&then, &now, l, (w, h)) {
+                add(r)?;
+                continue;
+            }
             let key = walk_now.alone(&now, l, blurred)?;
-            let old = if below.iter().any(|b| b.id == l.id) { Some(walk_then.alone(&then, l, blurred)?) } else { None };
+            let old = if was_visible { Some(walk_then.alone(&then, l, blurred)?) } else { None };
             // A blurred layer shows its motion around the time, which its key does not hold.
             let moving = blurred && (l.switches.motion_blur || mask_motion_blur(l, true)) && animated(&now, l);
             if old == Some(key) && !moving {
@@ -220,6 +227,64 @@ impl<'a> Renderer<'a> {
             add(self.drawn_rect(&then, l, key, (!moving).then_some(rects), (w, h))?)?;
         }
         Some(all.map_or(Damage::Nothing, |r| Damage::Rect(even(r, w, h))))
+    }
+
+    /// A fixed fill sees transparent black outside both matte footprints.
+    /// This also holds for inverted mattes (full coverage at both times).
+    /// Changes to its backdrop are already counted by the other layers.
+    fn matte_damage(&self, then: &EvalCtx<'a>, now: &EvalCtx<'a>, fill: &'a Layer, (w, h): (u32, u32)) -> Option<PxRect> {
+        let (matte, _) = self.track_matte(now, fill)?;
+        if self.depth != 0
+            || self.clip.is_some()
+            || self.pipe.levels.is_none()
+            || matte.has_video()
+            || matte.track_matte.is_some()
+            || matte.preserve_transparency
+            || !matches!(fill.blend_mode, effectcraft_color::BlendMode::Normal | effectcraft_color::BlendMode::Screen)
+            || fill.props.any_animated()
+        {
+            return None;
+        }
+        // Bypass the dependency walk only for two self-contained sources.
+        // Inspect the entire graph even if a trim hides the matte this time.
+        for l in [fill, matte] {
+            let LayerSource::Solid { item } = l.source else { return None };
+            if self.project.item(item)?.proxy.is_some()
+                || !self.independent_2d(now, l)
+                || !self.bounded(l)
+                || l.switches.adjustment
+                || styles::group(l).is_some()
+                || !l.effects()?.children.is_empty()
+                || !l.masks()?.children.is_empty()
+                || cache::has_expression(&l.props)
+            {
+                return None;
+            }
+        }
+        // As in drawn_rect for a precomp, placement needs the resolved
+        // dimensions and offset only. No frame or matte pixels are drawn.
+        let grid = self.solid_grid(matte)?;
+        let buf = Buf { img: Image { width: grid.width, height: grid.height, data: Vec::new() }, offset: [0.0; 2], scale: grid.scale };
+        let sample = |ctx: &EvalCtx| matte.is_active_at(ctx.time).then(|| (ctx.opacity(matte) as f32, self.placement(ctx, matte, &buf)));
+        let (old, new) = (sample(then), sample(now));
+        for (opacity, placement) in old.iter().chain(&new) {
+            if !opacity.is_finite() || placement.matrices.iter().any(|m| !m.is_affine() || !m.0.iter().flatten().all(|v| v.is_finite())) {
+                return None;
+            }
+        }
+        let empty = PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
+        if let (Some((a, before)), Some((b, after))) = (&old, &new)
+            && a.to_bits() == b.to_bits()
+            && before.matrices.len() == after.matrices.len()
+            && before.matrices.iter().zip(&after.matrices).all(|(x, y)| x.0 == y.0)
+        {
+            return Some(empty);
+        }
+        let mut changed = empty;
+        for (_, placement) in [old, new].into_iter().flatten() {
+            changed = crate::layers::join_rect(changed, crate::layers::land_rect(&placement, &buf, w, h));
+        }
+        Some(changed)
     }
 
     /// The canvas pixels that change with the comp shown by a precomp layer that is otherwise the
