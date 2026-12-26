@@ -658,8 +658,20 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
                 screen::graphics(comp, first, last)
             })
         });
-        let suffix = std::cell::OnceCell::new();
-        let tail = |budget| *suffix.get_or_init(|| cx.movie_tail(request.frames, budget));
+        // A speculative scan can have much less time than a later
+        // explicit provider. A timeout says nothing about that ending.
+        let suffix = std::cell::Cell::new(None);
+        let tail = |budget| {
+            if let Some(held) = suffix.get() {
+                return held;
+            }
+            let start = web_time::Instant::now();
+            let held = cx.movie_tail(request.frames, budget);
+            if held > 0 || start.elapsed() < budget {
+                suffix.set(Some(held));
+            }
+            held
+        };
         let job = hook.open_with_scene_hints(&request, cx.job.options.stop, &one_picture, &tail, &|| *screen_graphics)?;
         let hardware = Hardware::new(job, &request, codes, cx.project.settings.bit_depth).map_err(HardwareRefusal::Declined)?;
         #[cfg(not(target_arch = "wasm32"))]

@@ -1015,6 +1015,54 @@ fn live_probe_rejects_false_evidence_and_never_certifies_software_packets_as_har
     });
 }
 
+#[test]
+fn an_expired_tail_scan_cannot_hide_the_last_card_from_the_next_adapter() {
+    struct EndsAtOpen(AtomicBool);
+    impl HardwareVideo for EndsAtOpen {
+        fn open<'a>(&'a self, _: &HardwareRequest, _: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+            panic!("the movie was opened without a picture hint")
+        }
+
+        fn open_with_picture_hints<'a>(
+            &'a self,
+            request: &HardwareRequest,
+            _: Option<&'a AtomicBool>,
+            one_picture: &dyn Fn(Duration) -> bool,
+            tail: &dyn Fn(Duration) -> u64,
+        ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+            assert!(!one_picture(Duration::MAX));
+            assert_eq!(tail(Duration::ZERO), 0);
+            // The third bar enters at frame 31. All pictures after that
+            // transition have the same strict CPU render key.
+            assert_eq!(tail(Duration::MAX), request.frames - 31);
+            self.0.store(true, Ordering::Release);
+            Err(HardwareRefusal::Stopped)
+        }
+    }
+    alone("an_expired_tail_scan_cannot_hide_the_last_card_from_the_next_adapter", None, || {
+        let (mut project, comp) = project();
+        project.comp_mut(comp).unwrap().layers.truncate(3);
+        let provider = EndsAtOpen(AtomicBool::new(false));
+        let (dir, path) = earlier();
+        let job = effectcraft_export::Job {
+            project: &project,
+            footage: &effectcraft_engine::render::NoFootage,
+            expr: None,
+            accel: None,
+            comp,
+            settings: &RenderSettings { time_span: effectcraft_engine::project::render_queue::TimeSpan::LengthOfComp, ..Default::default() },
+            output: &module(OutputFormat::H264),
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: effectcraft_export::JobOptions { hardware: Some(&provider), strict_footage: true, log: RenderLog::PlusSettings, ..Default::default() },
+        };
+        assert!(matches!(effectcraft_export::export(&job, &mut |_| true), Err(ExportError::Cancelled)));
+        assert!(provider.0.load(Ordering::Acquire));
+        only_the_earlier_render(dir.path(), &path, "stopped before the first movie frame");
+    });
+}
+
 /// Exercise the real helper client's local rejection deterministically. A
 /// subprocess exit after open could race the first write and test either side
 /// of the boundary. Shorten the first plane instead, before any pipe write.
