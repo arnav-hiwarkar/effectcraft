@@ -150,6 +150,11 @@ impl Opened {
         }
     }
 
+    /// Identify the trial even after the bounded probe payload is released.
+    pub fn b1_requested(&self) -> bool {
+        self.bridge.as_ref().is_some_and(|bridge| bridge.b1_probe.is_some() || bridge.requested_mode.as_deref().is_some_and(|m| m.starts_with("b1-")))
+    }
+
     /// Release all four samples after binding the signed framecrc clock to
     /// the selected session. The caller must verify the slice types and
     /// configuration before it submits a movie frame.
