@@ -176,7 +176,9 @@ enum HevcRate {
 #[derive(serde::Deserialize)]
 pub struct BridgeReceipt {
     live_probe: Option<probe::LiveProbe>,
+    #[serde(default, deserialize_with = "super::wire::nvenc_object")]
     nvenc_trial: Option<probe::NvencTrial>,
+    #[serde(default, deserialize_with = "super::wire::nvenc_object")]
     nvenc_cq_probe: Option<probe::CqEvidence>,
     provider: String,
     profile: String,
@@ -202,6 +204,7 @@ struct BridgeRate {
     buffer_kbits: u32,
     driver_readback: bool,
     hevc_cqp: Option<u8>,
+    #[serde(default, deserialize_with = "super::wire::nvenc_object")]
     nvenc_cq: Option<NvencCq>,
 }
 

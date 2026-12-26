@@ -133,6 +133,32 @@ fn is_default_depth(depth: &u8) -> bool {
     *depth == default_depth()
 }
 
+// Derived struct deserializers can also accept positional arrays. Require
+// named units for NVENC controls while preserving absent v1 extensions.
+pub(super) fn nvenc_object<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = Option<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a named NVENC object")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+    d.deserialize_any(Object(std::marker::PhantomData))
+}
+
 /// Positive NVENC HEVC target quality with a separate peak. No average
 /// bitrate is implied and zero (automatic) is never a target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,7 +180,7 @@ pub struct EncodeOpen {
     /// HEVC fixed luma QP requires separate advertisement and probe samples.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hevc_cqp: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "nvenc_object", skip_serializing_if = "Option::is_none")]
     pub nvenc_cq: Option<NvencCq>,
     /// Experimental VT quality replaces bitrate. A quality job puts zero in bitrate_kbps.
     #[serde(default, skip_serializing_if = "Option::is_none")]

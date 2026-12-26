@@ -271,6 +271,14 @@ mod tests {
             hardware: true,
             vt_quality_permille: None,
         };
+        for (path, array) in [
+            ("/requested_rate/nvenc_cq", json!([18,30000])),
+            ("/nvenc_cq_probe", json!([49,[101,15,100],[450,21,443]])),
+        ] {
+            let mut changed = receipt.clone();
+            *changed.pointer_mut(path).unwrap() = array;
+            assert!(serde_json::from_value::<super::super::BridgeReceipt>(changed).is_err());
+        }
         let opened = session(receipt.clone());
         assert!(opened.matches_nvenc_cq(Some(target), &p, 10));
         assert!(!opened.matches_nvenc_cq(None, &p, 10));

@@ -13,6 +13,23 @@ pub(super) struct Target {
     pub peak_kbps: u32,
 }
 
+// A pair of numbers without field names cannot identify the peak units.
+pub(super) fn target_object<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Target>, D::Error> {
+    struct Object;
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = Option<Target>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an NVENC target with quality and peak_kbps")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
+            Target::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+    d.deserialize_map(Object)
+}
+
 #[derive(Serialize)]
 pub(super) struct Evidence {
     comparison_quality: u8,
@@ -83,14 +100,16 @@ mod tests {
 
     #[test]
     fn target_quality_is_exclusive_and_requires_positive_quality_and_peak() {
-        let mut plan: Open = serde_json::from_value(serde_json::json!({
+        let mut request = serde_json::json!({
             "job":1,"device":"nvenc","codec":"hevc","profile":"main10","bit_depth":10,
             "width":3840,"height":2160,"rate":[30000,1001],"bitrate_kbps":0,"keyint":60,
             "nvenc_cq":{"quality":18,"peak_kbps":25000},
             "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
             "slots":[{"in":{"offset":0,"len":24883200},"out":{"offset":24883200,"len":4096}}]
-        }))
-        .unwrap();
+        });
+        let mut plan: Open = serde_json::from_value(request.clone()).unwrap();
+        request["nvenc_cq"] = serde_json::json!([18,25000]);
+        assert!(serde_json::from_value::<Open>(request).is_err());
         assert!(plan.validate("nvenc", 256 << 20).is_ok());
         plan.hevc_cqp = Some(18);
         assert!(plan.validate("nvenc", 256 << 20).is_err());

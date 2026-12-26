@@ -134,6 +134,7 @@ struct Open {
     rate: [u32; 2],
     bitrate_kbps: u32,
     hevc_cqp: Option<u8>,
+    #[serde(default, deserialize_with = "nvenc_cq::target_object")]
     nvenc_cq: Option<nvenc_cq::Target>,
     keyint: u32,
     colour: Colour,
@@ -369,8 +370,8 @@ impl Job {
     // status before reusing just the input picture in the next session.
     fn drain_probe(mut self, file: &File, by: Instant) -> Result<Picture> {
         let drain = self.encoder.close_input(by).and_then(|()| self.deliver(file, Region { offset: 0, len: 0 }, 0, by));
-        drain.map_err(|error| self.encoder.probe_error(error))?;
-        self.encoder.finish(by)?;
+        let result = drain.and_then(|_| self.encoder.finish(by));
+        result.map_err(|error| self.encoder.probe_error(error))?;
         Ok(self.picture)
     }
 
@@ -486,6 +487,9 @@ impl Job {
             // Preserve the existing maximum-gap policy for zero-B jobs.
             // Reordered jobs also require every scheduled cut at its exact PTS.
             let interval = u64::from(self.plan.keyint);
+            if frame.is_none() && self.plan.nvenc_cq.is_some() && sample.key && index - self.order.last_key != interval {
+                return Err(invalid("unexpected IDR in trailing NVENC target quality probe"));
+            }
             let forced = frame.is_some_and(|n| n == 0 || index - self.order.last_key >= interval || (self.reorder && n.is_multiple_of(interval)));
             self.order.accept(index, packet.pts, sample.key, sample.b, forced)?;
             if frame.is_none() {
