@@ -406,10 +406,21 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
         (vec![("ec.channel.invert", vec![])], 0.0),
         (vec![blur(4.0), ("ec.channel.invert", vec![]), blur(5.0)], 0.0),
         (vec![blur(14.0), ("ec.blur.fastbox", vec![("radius", Value::Scalar(2.5)), ("iterations", Value::Scalar(3.0))])], 1e-5),
+        (
+            vec![
+                ("ec.blur.gaussian", vec![("blurriness", Value::Scalar(4.5)), ("dimensions", Value::Enum(1))]),
+                ("ec.blur.fastbox", vec![("radius", Value::Scalar(1.25)), ("iterations", Value::Scalar(3.0)), ("dimensions", Value::Enum(2))]),
+            ],
+            1e-5,
+        ),
+        (vec![("ec.blur.directional", vec![("length", Value::Scalar(27.5)), ("direction", Value::Scalar(63.0))]), blur(3.0)], 1e-5),
     ];
     let mut layers = Vec::new();
+    let mut spinning = small.clone();
+    spinning.props.prop_mut("transform/rotation").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(-240.0)), Keyframe::new(end, Value::Scalar(310.0))];
+    spinning.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([160.0, 65.0, 100.0]);
     for (stack, tolerance) in &stacks {
-        for base in [&small, &masked] {
+        for base in [&small, &masked, &spinning] {
             let mut layer = base.clone();
             layer.switches.adjustment = true;
             for (id, params) in stack {

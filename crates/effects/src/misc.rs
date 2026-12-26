@@ -93,6 +93,27 @@ pub fn blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
     reach.is_finite().then_some(reach as u32)
 }
 
+/// Input halo in canvas pixels per axis for an adjustment. The layer's
+/// transform affects coverage only. Filters run on the untransformed backdrop.
+pub fn blur_reach_xy(id: &str, params: &crate::Params, scale: f64) -> Option<[u32; 2]> {
+    if id == "ec.blur.directional" {
+        let length = params.f("length") * scale;
+        let angle = params.f("direction").to_radians();
+        if !length.is_finite() || !angle.is_finite() {
+            return None;
+        }
+        if length < 0.5 {
+            return Some([0; 2]);
+        }
+        // directional_blur samples from -length/2 through +length/2.
+        // Include the neighbouring bilinear tap at either end of the segment.
+        return Some([angle.sin(), angle.cos()].map(|axis| ((axis.abs() * length * 0.5).ceil() as u32).saturating_add(1)));
+    }
+    let radius = blur_reach(id, params, scale)?;
+    let (x, y) = dims_xy(params.e("dimensions"));
+    Some([x, y].map(|axis| if axis == 0.0 { 0 } else { radius }))
+}
+
 fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let len = ctx.params.f("length") * b.scale;
     if len < 0.5 {
