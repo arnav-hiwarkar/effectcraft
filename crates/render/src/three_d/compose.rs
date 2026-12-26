@@ -13,6 +13,9 @@
 //! alpha-shaped and coloured shadows through Light Transmission); Shadow Diffusion softens them
 //! with a penumbra that grows with the distance between caster and receiver.
 
+mod shadows;
+
+use shadows::Shadows;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -682,6 +685,7 @@ fn index_row<T: Copy>(active: &[T], width: usize, bounds: impl Fn(T) -> [i64; 2]
 
 /// Per-pixel depth-sorted compositing of prepared planes.
 fn composite(canvas: &mut Image, items: &[Item], lights: &[LightState], casters: &[&Item], seed: u32) {
+    let shadows = Shadows::new(lights, casters);
     let w = canvas.width as usize;
     canvas.rows_mut().for_each_init(
         || (Vec::new(), Vec::new(), Vec::new()),
@@ -706,7 +710,7 @@ fn composite(canvas: &mut Image, items: &[Item], lights: &[LightState], casters:
                         if xi < it.bbox[0] || xi >= it.bbox[2] {
                             continue;
                         }
-                        if let Some((z, px)) = fragment(it, x as f64 + 0.5, y as f64 + 0.5, lights, casters) {
+                        if let Some((z, px)) = fragment(it, x as f64 + 0.5, y as f64 + 0.5, lights, &shadows) {
                             let px = match &it.matte {
                                 Some(m) => {
                                     let f = m[y * w + x];
@@ -760,7 +764,7 @@ fn before(a: &(f64, usize, Px, usize), b: &(f64, usize, Px, usize)) -> bool {
 }
 
 /// Shaded premultiplied fragment of a plane at an output pixel centre, with its depth.
-fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], casters: &[&Item]) -> Option<(f64, Px)> {
+fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], shadows: &Shadows) -> Option<(f64, Px)> {
     // Each requested sub-sample weighs 1/n, including those dropped for having no geometry.
     let n = it.samples.max(it.geos.len());
     let mut acc = [0.0f32; 4];
@@ -786,7 +790,7 @@ fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], casters: &[&Item
                 continue;
             }
             depth.get_or_insert(z);
-            let px = shade_texel(it, g, u, v, t, lights, casters);
+            let px = shade_texel(it, g, u, v, t, lights, shadows);
             for c in 0..4 {
                 acc[c] += px[c];
             }
@@ -802,7 +806,7 @@ fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], casters: &[&Item
     Some((depth, acc))
 }
 
-fn shade_texel(it: &Item, g: &Geo, u: f64, v: f64, t: Px, lights: &[LightState], casters: &[&Item]) -> Px {
+fn shade_texel(it: &Item, g: &Geo, u: f64, v: f64, t: Px, lights: &[LightState], shadows: &Shadows) -> Px {
     if lights.is_empty() || !it.mat.accepts_lights {
         if it.mat.accepts_shadows == 2 {
             return [0.0; 4];
@@ -812,20 +816,7 @@ fn shade_texel(it: &Item, g: &Geo, u: f64, v: f64, t: Px, lights: &[LightState],
     let a = t[3];
     let rgb = [t[0] / a, t[1] / a, t[2] / a];
     let p = g.world.apply(vec3(u, v, 0.0));
-    let shadow = |li: usize, p: Vec3| -> [f32; 3] {
-        let l = &lights[li];
-        let mut tr = [1.0f32; 3];
-        for c in casters {
-            if std::ptr::eq(*c, it) || c.layer.id == it.layer.id {
-                continue;
-            }
-            let o = occlusion(c, p, l);
-            for k in 0..3 {
-                tr[k] *= o[k];
-            }
-        }
-        tr
-    };
+    let shadow = |li: usize, p: Vec3| shadows.transmission(it, li, &lights[li], p);
     let (lit, shadow_amt) = shade(rgb, p, g.normal, g.cam.to_viewer(p), &it.mat, lights, &shadow);
     if it.mat.accepts_shadows == 2 {
         return [0.0, 0.0, 0.0, a * shadow_amt];
