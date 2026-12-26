@@ -385,7 +385,7 @@ pub(crate) fn cards(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Opt
                     return None;
                 }
                 let opacity = opacity as f32;
-                if opacity > 0.0 {
+                if opacity > 0.0 && inside(rect, canvas) {
                     pose.push(Card { rect, pixel: pixel.map(|v| v * opacity) });
                 }
             }
@@ -587,23 +587,29 @@ impl<'a> Source<'a> {
         let x = matrix.0[0][2];
         let y = matrix.0[1][2];
         if matrix.0 != [[1.0, 0.0, x], [0.0, 1.0, y], [0.0, 0.0, 1.0]]
-            || !(0.0..=f64::from(canvas.x1)).contains(&x)
-            || !(0.0..=f64::from(canvas.y1)).contains(&y)
+            || !(-f64::from(self.size.0)..=f64::from(canvas.x1)).contains(&x)
+            || !(-f64::from(self.size.1)..=f64::from(canvas.y1)).contains(&y)
+            || x.fract() != 0.0
+            || y.fract() != 0.0
             || !Warp::<Box<Image>>::is_copy(&inv, &WarpOpts::default())
         {
             return None;
         }
-        let (x0, y0) = (x as u32, y as u32);
-        let rect = PxRect { x0, y0, x1: x0.checked_add(self.size.0)?, y1: y0.checked_add(self.size.1)? };
-        if !inside(rect, canvas) {
-            return None;
-        }
+        // Clip after translating both ends. Clipping the origin before
+        // adding the extent would invent pixels on the trailing edge.
+        let rect = PxRect {
+            x0: x.max(0.0) as u32,
+            y0: y.max(0.0) as u32,
+            x1: (x + f64::from(self.size.0)).min(f64::from(canvas.x1)) as u32,
+            y1: (y + f64::from(self.size.1)).min(f64::from(canvas.y1)) as u32,
+        };
         Some((rect, ctx.opacity(layer)))
     }
 
     fn sample(&self, ctx: &EvalCtx<'_>, canvas: PxRect, hash: &mut Hash128) -> Option<(PxRect, f64)> {
         let (rect, opacity) = self.placement(ctx, canvas)?;
-        if opacity != 1.0 {
+        // Affine copies require complete local support at both poses.
+        if opacity != 1.0 || !inside(rect, canvas) || (rect.x1 - rect.x0, rect.y1 - rect.y0) != self.size {
             return None;
         }
         let layer = self.layer;
