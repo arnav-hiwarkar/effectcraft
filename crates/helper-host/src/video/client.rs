@@ -482,7 +482,11 @@ impl<'a> VideoHelper<'a> {
     fn unexpected(&mut self, job: u64, v: Verdict) -> Result<(), VideoError> {
         let Verdict::JobError { job: failed, code, message, .. } = v else { return Ok(()) };
         if self.jobs.cancel(failed).is_ok() {
-            self.cancel_sent(failed)?;
+            match self.cancel_sent(failed) {
+                // (the first error says what went wrong, even when the helper then breaks down)
+                Err(e) if failed != job || matches!(e, VideoError::Stopped) => return Err(e),
+                _ => {}
+            }
         }
         if failed == job { Err(VideoError::Job { code, message }) } else { Ok(()) }
     }
