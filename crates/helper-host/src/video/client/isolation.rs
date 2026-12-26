@@ -8,7 +8,7 @@ use std::process::Command;
 use super::{BLOCK_ID, Device, EncodeOpen, VideoError};
 use crate::blocklist;
 
-fn setting(cmd: &Command, name: &str) -> Option<OsString> {
+pub(super) fn setting(cmd: &Command, name: &str) -> Option<OsString> {
     match cmd.get_envs().find(|(key, _)| *key == name) {
         Some((_, value)) => value.map(OsString::from),
         None => std::env::var_os(name),

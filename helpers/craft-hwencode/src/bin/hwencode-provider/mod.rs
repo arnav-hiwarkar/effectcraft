@@ -330,32 +330,36 @@ impl Job {
             return Err(invalid("NVENC trial needs a GOP longer than the probe cut"));
         }
         if matches!(install.trial, Trial::Off | Trial::Control) {
-            return Self::probe(install, plan, end, by, install.trial, false).map(|(job, _)| job);
+            return Self::probe(install, plan, end, by, install.trial, false, None).map(|(job, _)| job);
         }
+        let mut recycled = None;
         let expected = install.trial.reference(|trial, alternate| {
-            let (mut job, trace) = Self::probe(install, plan.clone(), end, by, trial, alternate)?;
+            let (mut job, trace) = Self::probe(install, plan.clone(), end, by, trial, alternate, recycled.take())?;
             // No movie input exists. Validate the trailing preroll and exit
             // without reserving or writing any exchange output.
             let drain = job.encoder.close_input(by).and_then(|()| job.deliver(file, Region { offset: 0, len: 0 }, 0, by));
             drain.map_err(|error| job.encoder.probe_error(error))?;
             job.encoder.finish(by)?;
+            // No movie input or retained surface has touched this picture.
+            // Frame zero restores all luma. UV and P010 padding stay neutral.
+            recycled = Some(job.picture);
             Ok(trace)
         })?;
-        let (job, live) = Self::probe(install, plan, end, by, install.trial, false)?;
+        let (job, live) = Self::probe(install, plan, end, by, install.trial, false, recycled)?;
         if live != expected {
             return Err(invalid("live NVENC probe did not reproduce the trial"));
         }
         Ok(job)
     }
 
-    fn probe(install: &Install, plan: Open, end: u64, by: Instant, trial: Trial, alternate: bool) -> Result<(Self, Trace)> {
+    fn probe(install: &Install, plan: Open, end: u64, by: Instant, trial: Trial, alternate: bool, recycled: Option<Picture>) -> Result<(Self, Trace)> {
         if Instant::now() >= by {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "encoder probe deadline exceeded"));
         }
         let reorder = install.reorder;
         let preroll = install.preroll();
         let mut encoder = Encoder::start(install, &plan, trial)?;
-        let mut picture = Picture::black(&plan);
+        let mut picture = recycled.unwrap_or_else(|| Picture::black(&plan));
         let mut headers = if plan.codec == Codec::Hevc { Headers::Hevc(hevc::Headers::new(reorder)) } else { Headers::Avc(avc::Headers::new(reorder)) };
         // Probe a second, forced IDR before accepting user input. A driver
         // that emits an ordinary I picture or CRA cannot start this movie.
@@ -367,7 +371,7 @@ impl Job {
         let mut annex_b = Vec::new();
         let result = encoder.preroll(
             &mut picture,
-            preroll,
+            install.probe_inputs(),
             received,
             by,
             |picture, frame| {
@@ -410,7 +414,7 @@ impl Job {
         }
         #[cfg(windows)]
         if install.api == "mf" {
-            mf::verify(install.program.command(), &plan, annex_b, by)?;
+            mf::verify(install.program.command(), &plan, annex_b, install.mf_compact, by)?;
         }
         encoder.active()?;
         Ok((Self { plan, end, encoder, headers, picture, cqp_probe, sent: 0, received, preroll, reorder, order, bytes: 0 }, trace))
@@ -596,9 +600,17 @@ pub fn run() -> Result<()> {
                             "requested_rate":install.rate.receipt(&job.plan)});
                         if let Some(mode) = install.modes.label() {
                             reply["requested_mode"] = json!(mode);
+                            reply["probe_inputs"] = json!(install.probe_inputs());
                         }
                         if install.api == "mf" {
                             reply["d3d11va_verified_frames"] = json!(job.received);
+                            #[cfg(windows)]
+                            if install.mf_compact {
+                                reply["mf_compact"] = json!({
+                                    "inputs":install.probe_inputs(),
+                                    "readback":mf::readback(job.plan.width, job.plan.height)
+                                });
+                            }
                         }
                         if let Some(receipt) = install.trial.receipt() {
                             reply["nvenc_trial"] = receipt;

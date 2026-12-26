@@ -146,7 +146,7 @@ fn repeat_dag_plans_match_ordered_picture_lists_even_after_unknowns() {
                         assert!(fixed.index(&range).is_some());
                         Some(key)
                     }
-                    Piece::Make { .. } => None,
+                    Piece::Make { .. } | Piece::Again { .. } => None,
                 };
                 for start in (range.start..range.end).step_by(width) {
                     let end = (start + width as u64).min(fixed.total);
