@@ -189,7 +189,7 @@ index 0000000000..0f1b439e4f
 +    }
 +}
 diff --git a/crates/video/src/av1/encode/decide.rs b/crates/video/src/av1/encode/decide.rs
-index 7c04365385..14dfca22bf 100644
+index 7c04365385..c8c9c5d150 100644
 --- a/crates/video/src/av1/encode/decide.rs
 +++ b/crates/video/src/av1/encode/decide.rs
 @@ -3,13 +3,15 @@
@@ -264,7 +264,7 @@ index 7c04365385..14dfca22bf 100644
              dc_q: dc_qi as f32,
              ac_q: ac_qi as f32,
              dc_qi,
-@@ -218,14 +233,66 @@ impl<'a> Decider<'a> {
+@@ -218,12 +233,64 @@ impl<'a> Decider<'a> {
              dead_zone: [dc_qi, ac_qi].map(|q| [INTER_RND, INTRA_RND].map(|rnd| zero_threshold(q as f32, rnd))),
              lambda,
              lambda_sad: lambda.sqrt(),
@@ -274,10 +274,10 @@ index 7c04365385..14dfca22bf 100644
 -            },
 +            quiet: [0, 1].map(|intra| quiet_ssd([dc_qi, ac_qi].map(|q| zero_threshold(q as f32, [INTER_RND, INTRA_RND][intra])))),
 +            half: Arc::new(HalfPlanes::new(g.width, g.height, bd)),
-             scratch: None,
-         }
-     }
- 
++            scratch: None,
++        }
++    }
++
 +    /// Decides the whole picture. `out` gets the superblocks of each row, from the first row on.
 +    pub fn picture(&mut self, mut out: impl FnMut(usize, Vec<Node>) + Send) {
 +        #[cfg(feature = "threads")]
@@ -304,7 +304,7 @@ index 7c04365385..14dfca22bf 100644
 +            mv_top: sb_row * 16 - above,
 +            decoded: Box::new([[[false; 35]; 35]; 3]),
 +            half: self.half.clone(),
-+            scratch: None,
+             scratch: None,
 +            ..*self
 +        }
 +    }
@@ -328,13 +328,20 @@ index 7c04365385..14dfca22bf 100644
 +    pub fn set_above(&mut self, sb_col: usize, line: &LastLine) {
 +        for (pl, line) in self.rec.iter_mut().zip(&line.planes) {
 +            pl.data[sb_col * line.len()..][..line.len()].copy_from_slice(line);
-+        }
+         }
 +        self.mvs[sb_col * 16..][..line.mvs.len()].copy_from_slice(&line.mvs);
-+    }
-+
+     }
+ 
      /// Decides one 64x64 superblock (reconstruction is written to `rec`).
-     pub fn superblock(&mut self, r: usize, c: usize) -> Node {
-         // clear_block_decoded_flags( r, c, sbSize4 )
+@@ -242,7 +309,7 @@ impl<'a> Decider<'a> {
+             }
+             bd[(16 >> s) + 1][0] = false;
+         }
+-        self.partition(r, c, BLOCK_64X64, None).0
++        self.partition(r, c, BLOCK_64X64, None, f64::INFINITY).0
+     }
+ 
+     fn decoded_at(&self, plane: usize, y: isize, x: isize) -> bool {
 @@ -282,10 +349,14 @@ impl<'a> Decider<'a> {
              let pl = &self.rec[p];
              let mut v = Vec::with_capacity(n * n);
@@ -383,7 +390,7 @@ index 7c04365385..14dfca22bf 100644
              }
          }
      }
-@@ -316,7 +394,7 @@ impl<'a> Decider<'a> {
+@@ -316,12 +394,14 @@ impl<'a> Decider<'a> {
      fn set_mvs(&mut self, r: usize, c: usize, n4: usize, mv: [i32; 2]) {
          for y in r..(r + n4).min(self.g.mi_rows) {
              for x in c..(c + n4).min(self.g.mi_cols) {
@@ -392,25 +399,67 @@ index 7c04365385..14dfca22bf 100644
              }
          }
      }
-@@ -336,7 +414,7 @@ impl<'a> Decider<'a> {
+ 
+-    fn partition(&mut self, r: usize, c: usize, bsize: usize, parent_mv: Option<[i32; 2]>) -> (Node, f64) {
++    /// The best coding of the block and its cost. Where that is `limit` or more, it may be another
++    /// one that also costs as much: the caller has something better.
++    fn partition(&mut self, r: usize, c: usize, bsize: usize, parent_mv: Option<[i32; 2]>, limit: f64) -> (Node, f64) {
+         let g = self.g;
+         if r >= g.mi_rows || c >= g.mi_cols {
+             return (Node::Out, 0.0);
+@@ -334,9 +414,9 @@ impl<'a> Decider<'a> {
+         let can_split = bsize > BLOCK_8X8;
+         let sub = PARTITION_SUBSIZE[PARTITION_SPLIT][bsize] as usize;
          if !can_none {
-             return self.split(r, c, sub, half, parent_mv);
+-            return self.split(r, c, sub, half, parent_mv);
++            return self.split(r, c, sub, half, parent_mv, limit);
          }
 -        let before = self.snapshot(r, c, n4);
 +        let before = self.decoded_flags(r, c, n4);
          let (leaf, cost_none) = self.leaf(r, c, bsize, parent_mv);
          let cost_none = cost_none + self.lambda * 1.0;
          if !can_split {
-@@ -347,7 +425,7 @@ impl<'a> Decider<'a> {
+@@ -347,9 +427,11 @@ impl<'a> Decider<'a> {
              return (Node::Leaf(Box::new(leaf)), cost_none);
          }
          let after_none = self.snapshot(r, c, n4);
 -        self.restore(&before, r, c, n4);
 +        self.restore_flags(&before, r, c, n4);
          let pm = if leaf.is_inter { Some(leaf.mv) } else { parent_mv };
-         let (node, cost_split) = self.split(r, c, sub, half, pm);
+-        let (node, cost_split) = self.split(r, c, sub, half, pm);
++        // (a little more than what the split may cost, for the rounding of the sums)
++        let most = cost_none.min(limit);
++        let (node, cost_split) = self.split(r, c, sub, half, pm, most - self.lambda * 2.0 + most * 1e-12);
          let cost_split = cost_split + self.lambda * 2.0;
-@@ -376,14 +454,14 @@ impl<'a> Decider<'a> {
+         if cost_split < cost_none {
+             (node, cost_split)
+@@ -360,12 +442,19 @@ impl<'a> Decider<'a> {
+         }
+     }
+ 
+-    fn split(&mut self, r: usize, c: usize, sub: usize, half: usize, pm: Option<[i32; 2]>) -> (Node, f64) {
+-        let (n0, c0) = self.partition(r, c, sub, pm);
+-        let (n1, c1) = self.partition(r, c + half, sub, pm);
+-        let (n2, c2) = self.partition(r + half, c, sub, pm);
+-        let (n3, c3) = self.partition(r + half, c + half, sub, pm);
+-        (Node::Split(Box::new([n0, n1, n2, n3])), c0 + c1 + c2 + c3)
++    /// The block as four, given up at an infinite cost once those tried cost `limit`.
++    fn split(&mut self, r: usize, c: usize, sub: usize, half: usize, pm: Option<[i32; 2]>, limit: f64) -> (Node, f64) {
++        let mut cost = 0.0;
++        let mut nodes = [const { Node::Out }; 4];
++        for (node, (dr, dc)) in nodes.iter_mut().zip([(0, 0), (0, half), (half, 0), (half, half)]) {
++            if cost >= limit {
++                return (Node::Out, f64::INFINITY);
++            }
++            let (coded, more) = self.partition(r + dr, c + dc, sub, pm, limit - cost + limit.abs() * 1e-12);
++            *node = coded;
++            cost += more;
++        }
++        (Node::Split(Box::new(nodes)), cost)
+     }
+ 
+     /// Best coding of the block as a single (NONE partition) block.
+@@ -376,14 +465,14 @@ impl<'a> Decider<'a> {
              self.set_mvs(r, c, n4, [0, 0]);
              return res;
          }
@@ -427,7 +476,7 @@ index 7c04365385..14dfca22bf 100644
          let (intra, cost_intra) = self.intra_leaf(r, c, bsize);
          if cost_intra < cost_inter {
              self.set_mvs(r, c, n4, [0, 0]);
-@@ -421,16 +499,20 @@ impl<'a> Decider<'a> {
+@@ -421,16 +510,20 @@ impl<'a> Decider<'a> {
          let ed = edges(&self.rec[0], &e);
          // modes ranked by SATD, then a rate-distortion choice of mode and transform type among
          // the best three
@@ -454,7 +503,7 @@ index 7c04365385..14dfca22bf 100644
              predict_intra(&ed, &e, mode, &mut pred);
              let mut types = [DCT_DCT; 2];
              let mut n_types = 1;
-@@ -500,14 +582,14 @@ impl<'a> Decider<'a> {
+@@ -500,14 +593,14 @@ impl<'a> Decider<'a> {
          let ced = [edges(&self.rec[1], &ce[0]), edges(&self.rec[2], &ce[1])];
          let mut best_uv = (f64::MAX, DC_PRED);
          for &mode in INTRA_MODES_USED.iter() {
@@ -476,7 +525,7 @@ index 7c04365385..14dfca22bf 100644
              }
          }
          let uv_mode = best_uv.1;
-@@ -586,7 +668,7 @@ impl<'a> Decider<'a> {
+@@ -586,7 +679,7 @@ impl<'a> Decider<'a> {
      fn motion_search(&self, r: usize, c: usize, n: usize, parent_mv: Option<[i32; 2]>) -> ([i32; 2], f64) {
          let g = self.g;
          let Some(refr) = self.refr else { return ([0, 0], 0.0) };
@@ -485,7 +534,7 @@ index 7c04365385..14dfca22bf 100644
          let mut pred_mv = [0, 0];
          let mut cands: Vec<[i32; 2]> = vec![[0, 0]];
          if c > 0 {
-@@ -622,8 +704,13 @@ impl<'a> Decider<'a> {
+@@ -622,8 +715,13 @@ impl<'a> Decider<'a> {
          // callers only accept a strictly lower cost, so the result is unchanged)
          let cost = |m: [i32; 2], bound: f64| -> f64 {
              let lb = self.lambda_sad * mv_bits(m);
@@ -499,7 +548,7 @@ index 7c04365385..14dfca22bf 100644
          // positions already evaluated cannot beat `best` again (costs are deterministic)
          let mut seen: Vec<[i32; 2]> = Vec::with_capacity(64);
          let mut best = ([0, 0], f64::MAX);
-@@ -645,7 +732,7 @@ impl<'a> Decider<'a> {
+@@ -645,7 +743,7 @@ impl<'a> Decider<'a> {
          } else {
              4
          };
@@ -508,7 +557,7 @@ index 7c04365385..14dfca22bf 100644
              let mut moved = true;
              let mut iters = 0;
              while moved && iters < 16 {
-@@ -667,12 +754,24 @@ impl<'a> Decider<'a> {
+@@ -667,12 +765,24 @@ impl<'a> Decider<'a> {
              }
              step >>= 1;
          }
@@ -536,7 +585,7 @@ index 7c04365385..14dfca22bf 100644
          };
          let mut seen_sub: Vec<[i32; 2]> = Vec::with_capacity(24);
          for m in cands {
-@@ -706,77 +805,54 @@ impl<'a> Decider<'a> {
+@@ -706,77 +816,54 @@ impl<'a> Decider<'a> {
  
      /// Approximate luma prediction for motion search: exact at whole and half-sample
      /// positions (precomputed planes), averaged neighbours at quarter-sample positions.
@@ -651,7 +700,7 @@ index 7c04365385..14dfca22bf 100644
          }
      }
  
-@@ -795,7 +871,7 @@ impl<'a> Decider<'a> {
+@@ -795,7 +882,7 @@ impl<'a> Decider<'a> {
              let rr = refp.row((ry + i as i32).clamp(0, ly) as usize);
              if inside {
                  let rrow = &rr[rx as usize..rx as usize + w];
@@ -660,7 +709,7 @@ index 7c04365385..14dfca22bf 100644
              } else {
                  for j in 0..w {
                      let b = rr[(rx + j as i32).clamp(0, lx) as usize];
-@@ -809,95 +885,51 @@ impl<'a> Decider<'a> {
+@@ -809,95 +896,51 @@ impl<'a> Decider<'a> {
          sad
      }
  
@@ -780,7 +829,7 @@ index 7c04365385..14dfca22bf 100644
              pl.data[o..o + n].copy_from_slice(&blk[i * n..i * n + n]);
          }
      }
-@@ -926,39 +958,53 @@ impl<'a> Decider<'a> {
+@@ -926,39 +969,53 @@ impl<'a> Decider<'a> {
          let src = &self.src[p];
          let TxScratch { res, coef, levels, deq, resid, recon } = sc;
          let (res, coef, levels) = (&mut res[..nn], &mut coef[..nn], &mut levels[..nn]);
@@ -849,7 +898,7 @@ index 7c04365385..14dfca22bf 100644
          if dist + self.lambda * bits >= zero_dist + self.lambda {
              levels.fill(0);
              return (TxEval { nonzero: false, dist: zero_dist, bits: 1.0 }, false);
-@@ -990,6 +1036,21 @@ impl<'a> Decider<'a> {
+@@ -990,6 +1047,21 @@ impl<'a> Decider<'a> {
      }
  }
  
@@ -871,7 +920,7 @@ index 7c04365385..14dfca22bf 100644
  /// Smallest `x >= 0` with `(x / q + rnd) as i32 >= 1` in f32 arithmetic. The expression is
  /// monotone in `x`, so a binary search over the bit patterns finds the exact boundary.
  fn zero_threshold(q: f32, rnd: f32) -> f32 {
-@@ -1017,34 +1078,68 @@ fn log2_of(table: &[f64; LOG2_TABLE_LEN], v: usize) -> f64 {
+@@ -1017,34 +1089,68 @@ fn log2_of(table: &[f64; LOG2_TABLE_LEN], v: usize) -> f64 {
      if v < LOG2_TABLE_LEN { table[v] } else { (v as f64).log2() }
  }
  
@@ -915,10 +964,8 @@ index 7c04365385..14dfca22bf 100644
 +    for (y, m) in m.iter_mut().enumerate() {
 +        for ((m, &a), &b) in m.iter_mut().zip(&src[y * ss..][..8]).zip(&pred[y * ps..][..8]) {
 +            *m = a as i16 - b as i16;
-         }
-     }
--    if eob == 0 {
--        return 1.0;
++        }
++    }
 +    butterfly(&mut m, 1);
 +    butterfly(&mut m, 2);
 +    butterfly(&mut m, 4);
@@ -930,7 +977,7 @@ index 7c04365385..14dfca22bf 100644
 +        for k in 0..8 {
 +            sum += m[i][k].unsigned_abs().max(m[i + 4][k].unsigned_abs()) as u32;
 +        }
-     }
++    }
 +    sum / 2
 +}
 +
@@ -940,8 +987,10 @@ index 7c04365385..14dfca22bf 100644
 +    for (y, m) in m.iter_mut().enumerate() {
 +        for ((m, &a), &b) in m.iter_mut().zip(&src[y * ss..][..4]).zip(&pred[y * ps..][..4]) {
 +            *m = a as i32 - b as i32;
-+        }
-+    }
+         }
+     }
+-    if eob == 0 {
+-        return 1.0;
 +    for _ in 0..2 {
 +        // both stages down the columns, then the same across
 +        let [a, b, c, d] = m;
@@ -949,7 +998,7 @@ index 7c04365385..14dfca22bf 100644
 +            let (s, t, u, v) = (a[k] + b[k], a[k] - b[k], c[k] + d[k], c[k] - d[k]);
 +            m[k] = [s + u, t + v, s - u, t - v];
 +        }
-+    }
+     }
 +    m.iter().flatten().map(|v| v.unsigned_abs()).sum::<u32>() / 2
 +}
 +
@@ -961,7 +1010,7 @@ index 7c04365385..14dfca22bf 100644
      let lg = log2_table();
      let mut bits = 3.0 + log2_of(lg, eob);
      for &pos in &scan[..eob] {
-@@ -1119,6 +1214,42 @@ mod tests {
+@@ -1119,6 +1225,42 @@ mod tests {
          }
      }
  
@@ -1004,7 +1053,7 @@ index 7c04365385..14dfca22bf 100644
      /// The SATD as it was before the fixed-size version: runtime block size, column gather.
      fn satd_ref(src: &Plane, x: usize, y: usize, n: usize, pred: &[u16]) -> u64 {
          let k = n.min(8);
-@@ -1172,7 +1303,7 @@ mod tests {
+@@ -1172,7 +1314,7 @@ mod tests {
              for n in [4usize, 8, 16, 32] {
                  let pred: Vec<u16> = (0..n * n).map(|_| (next() % (max + 1)) as u16).collect();
                  for (p, x, y) in [(0, 0, 0), (0, 32, 40), (1, 8, 4)] {
@@ -1013,7 +1062,7 @@ index 7c04365385..14dfca22bf 100644
                  }
              }
          }
-@@ -1254,13 +1385,13 @@ mod tests {
+@@ -1254,13 +1396,13 @@ mod tests {
              for (x, y, rx, ry) in [(0usize, 0usize, 0i32, 0i32), (32, 40, 29, 43), (96, 72, 90, 70), (8, 8, -5, -3)] {
                  let full_ref = dec.sad_ref(&refp, [rx, ry], [x, y], n, [0.0, f64::INFINITY]);
                  let pred: Vec<u16> = (0..n * n).map(|_| (next() % 256) as u16).collect();
