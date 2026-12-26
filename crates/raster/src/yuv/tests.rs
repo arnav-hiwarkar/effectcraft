@@ -105,3 +105,28 @@ fn converted_patch_preserves_neighbours_at_every_block_remainder() {
         }
     }
 }
+
+#[test]
+fn repeated_planar_pairs_keep_both_rows_and_late_changes_at_both_depths() {
+    let (w, h) = (258, 70);
+    let mut rgba = picture(w, 2).repeat(h / 2);
+    // A changed bottom-right pixel, a different top-left pixel at the
+    // band boundary, a restored pair and an edit in the short last band.
+    for (x, y) in [(w - 1, 9), (0, 32), (127, 67)] {
+        rgba[4 * (y * w + x)] ^= 255;
+    }
+    for scale in [1.0, 4.0] {
+        let expected = scalar(&rgba, w, h, scale);
+        let mut actual = Planes { y: vec![0; w * h], u: vec![0; w * h / 4], v: vec![0; w * h / 4] };
+        // Exercise reuse even when many workers would split this small picture.
+        let code = |x: f32| crate::whole(scale * x + 0.5) as u16;
+        super::convert_band(&rgba, w, [&mut actual.y, &mut actual.u, &mut actual.v], &code);
+        assert_eq!(actual, expected);
+    }
+    let mut bytes = Planes::default();
+    rgba_to_yuv420(&rgba, w, h, &mut bytes.y, &mut bytes.u, &mut bytes.v);
+    let expected = scalar(&rgba, w, h, 1.0);
+    for (got, plane) in [(bytes.y, expected.y), (bytes.u, expected.u), (bytes.v, expected.v)] {
+        assert!(got.into_iter().map(u16::from).eq(plane));
+    }
+}
