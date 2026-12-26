@@ -77,6 +77,14 @@ writes. The earlier-export count stays separate. Compare both a recurring
 scene and continuous motion. Each new address can cost an extra key walk and
 source checks, and replay still pays for disk reads and destination writes.
 
+On a fully warm CPU sequence the same switch also recognizes two to eight
+distinct files when the number of runs is at least ten times the number of
+files. Every position must name a complete file. The planner checks each
+distinct header once and the reader loads each file on its first use. The
+set shares a 64 MiB limit and respects smaller job budgets. Each batch
+rechecks the original source snapshots of the files it uses. If the set
+does not fit, ordinary cache reads resume. Destination files stay independent.
+
 ## To compare
 
 Export the same project twice in new processes with separate, empty disk caches, once with the
