@@ -433,6 +433,73 @@ fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
     }
 }
 
+/// A static child transform can have a moving landing. The mask bounds alone
+/// also underestimate its coverage once the layer's Gaussian has run.
+#[test]
+fn parented_masked_shutter_keeps_its_halo_over_a_moving_fill() {
+    let (mut p, cid, comp) = setup();
+    let sweep = |from, to| {
+        vec![
+            Keyframe::new(Tick::ZERO, Value::Vec3([from, 50.0, 0.0])),
+            Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([to, 50.0, 0.0])),
+        ]
+    };
+    let mut parent = solid(&mut p, &comp, [1.0; 3], 200, 100);
+    parent.switches.video = false;
+    parent.props.prop_mut("transform/position").unwrap().keys = sweep(20.0, 180.0);
+    let mut matte = solid(&mut p, &comp, [0.2, 0.7, 0.3], 32, 24);
+    matte.parent = Some(parent.id);
+    matte.switches.video = false;
+    matte.switches.motion_blur = true;
+    matte.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(61.0);
+    let mask = build::mask(&mut Ids(&mut p.next_id), "Window", ShapePath::rect([16.0, 12.0], 12.0, 8.0), MaskMode::Add, [255, 0, 0]);
+    matte.props.sub_mut("masks").unwrap().children.push(mask.into());
+    add_effect(&mut p, &mut matte, "ec.blur.gaussian", [32.0, 24.0], &[("blurriness", Value::Scalar(6.0))]);
+    let mut fill = solid(&mut p, &comp, [0.9, 0.5, 0.1], 51, 35);
+    fill.switches.motion_blur = true;
+    fill.props.prop_mut("transform/position").unwrap().keys = sweep(170.5, 40.0);
+    fill.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(73.0);
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.layers.extend([parent, matte, fill]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+    let matte = &ctx.comp.layers[1];
+    let buf = r.layer_buf(&ctx, matte).unwrap();
+    let pl = r.placement(&ctx, matte, &buf);
+    assert!(pl.matrices.len() > 1, "motion inherited from parent");
+    let mo = ctx.opacity(matte) as f32;
+    let (crop, x, y) = r.isolated_crop((200, 100), &pl, &buf, mo).unwrap();
+    let mut provider = crate::Image::new(200, 100);
+    r.place(&ctx, matte, &buf, &mut provider, BlendMode::Normal, mo);
+    assert!(crop.data.len() < provider.data.len() && x > 0 && y > 0);
+    assert!(provider.get(100, 55)[3] > 0.0, "blur reaches below the hard mask");
+    assert!(provider.get(100, 50)[3] > provider.get(100, 55)[3], "mask still limits the blur");
+    let expanded = crop.crop(-i64::from(x), -i64::from(y), 200, 100);
+    assert!(expanded.data.iter().zip(&provider.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+
+    let mut layer = ctx.comp.layers[2].clone();
+    let backdrop = crate::Image::filled(200, 100, [0.11, 0.04, 0.23, 0.63]);
+    for kind in [MatteKind::Alpha, MatteKind::LumaInverted] {
+        layer.track_matte = Some(TrackMatte { layer: matte.id, kind });
+        for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve] {
+            layer.blend_mode = mode;
+            layer.preserve_transparency = mode == BlendMode::Screen;
+            let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+            let pl = r.placement(&ctx, &layer, &st.body);
+            assert!(pl.matrices.len() > 1 && r.isolated_crop((200, 100), &pl, &st.body, 1.0).is_some());
+            let mut iso = crate::Image::new(200, 100);
+            r.place(&ctx, &layer, &st.body, &mut iso, BlendMode::Normal, 1.0);
+            let mut full = backdrop.clone();
+            r.composite_iso_with(&ctx, &layer, iso, &mut full, ctx.opacity(&layer) as f32, Some(provider.clone()));
+            let mut actual = backdrop.clone();
+            r.draw_layer(&ctx, &layer, &mut actual, false);
+            assert_ne!(full.data, backdrop.data);
+            assert!(actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?} {mode:?}");
+        }
+    }
+}
+
 /// Only what an adjustment layer covers, and what its blur reads around that, is worked out.
 #[test]
 fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
