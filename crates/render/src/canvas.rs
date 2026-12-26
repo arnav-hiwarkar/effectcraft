@@ -89,6 +89,12 @@ impl Canvas {
         })
     }
 
+    /// All that was drawn so far, if it is kept in bytes.
+    pub fn bytes(&mut self) -> Option<&mut [[u8; 4]]> {
+        self.draw_waiting(None);
+        self.px.as_deref_mut()
+    }
+
     /// The image with all that was drawn so far.
     pub fn image(&mut self) -> &mut Image {
         self.draw_waiting(None);

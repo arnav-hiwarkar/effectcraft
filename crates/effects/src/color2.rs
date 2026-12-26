@@ -9,7 +9,7 @@ use effectcraft_raster::Image;
 use rayon::prelude::*;
 
 use crate::color_fx::spec;
-use crate::util::{Plane, gauss_plane, lerp3, premul, unpremul};
+use crate::util::{Plane, by_step, gauss_plane, lerp3, premul, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 fn pct() -> ParamUi {
@@ -196,11 +196,9 @@ fn curves(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if m.is_none() && r.is_none() && g.is_none() && bl.is_none() && a.is_none() {
         return b;
     }
-    let chans = [r, g, bl];
-    map_ca(&mut b.img, |c, al| {
-        let o = [0, 1, 2].map(|i| ev(&chans[i], ev(&m, c[i])));
-        (o, ev(&a, al))
-    });
+    let m = &m;
+    let [r, g, bl] = [r, g, bl].map(|c| by_step(&b.img, move |v| ev(&c, ev(m, v))));
+    map_ca(&mut b.img, |c, al| ([r(c[0]), g(c[1]), bl(c[2])], ev(&a, al)));
     b
 }
 
@@ -272,7 +270,8 @@ fn levels_ic(ctx: &EffectCtx, mut b: Buf) -> Buf {
     // Each channel's own controls first, then the RGB controls: After Effects 2026 with RGB
     // (0.1, 0.9, gamma 1.5, 0.05, 0.95) and Green Input White 0.8 maps grey 32/255 to green
     // 52/255 (RGB first would give 45).
-    map_ca(&mut b.img, |c, a| ([0, 1, 2].map(|i| lv[0].apply(lv[i + 1].apply(c[i], clip), clip)), lv[4].apply(a, clip).clamp(0.0, 1.0)));
+    let [r, g, bl] = [1, 2, 3].map(|i| by_step(&b.img, move |v| lv[0].apply(lv[i].apply(v, clip), clip)));
+    map_ca(&mut b.img, |c, a| ([r(c[0]), g(c[1]), bl(c[2])], lv[4].apply(a, clip).clamp(0.0, 1.0)));
     b
 }
 
