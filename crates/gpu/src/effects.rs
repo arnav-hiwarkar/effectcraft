@@ -110,7 +110,7 @@ impl GBuf {
 fn advance(e: &mut Enc, chain: &[FxStep], b: &mut GBuf, levels: Option<f32>, resident_only: bool, original: Option<&GBuf>) -> usize {
     e.take_missing();
     for (i, step) in chain.iter().enumerate() {
-        let run = |e: &mut Enc| apply(e, step.spec.id, &step.ctx, b.clone(), original);
+        let run = |e: &mut Enc| apply(e, step.spec.id, &step.ctx, b.clone(), original, levels);
         let next = if resident_only { e.without_downloads(run) } else { run(e) };
         let Some(mut next) = next else {
             e.take_missing();
@@ -324,7 +324,7 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     }
 }
 
-fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, original: Option<&GBuf>) -> Option<GBuf> {
+fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, original: Option<&GBuf>, levels: Option<f32>) -> Option<GBuf> {
     // Controls the kernels do not implement render on the CPU.
     if !effectcraft_effects::catalog::gpu_supported(id, ctx) {
         return None;
@@ -339,7 +339,7 @@ fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, original: Option<&GBuf
         "ec.stylize.glow" => glow(e, ctx, b),
         "ec.perspective.dropshadow" => drop_shadow(e, ctx, b),
         "ec.distort.transform" => transform(e, ctx, b),
-        "ec.color.curves" => curves(e, ctx, b),
+        "ec.color.curves" => curves(e, ctx, b, levels),
         "ec.color.huesaturation" if !effectcraft_effects::huesat_ranges_identity(ctx) => crate::fx_tone::hue_saturation(e, ctx, b),
         "ec.color.levels" if !effectcraft_effects::levels_channels_identity(ctx) => crate::fx_tone::levels(e, ctx, b),
         "ec.channel.invert" if (4..=11).contains(&ctx.params.e("channel")) => crate::fx_tone::invert(e, ctx, b),
@@ -347,7 +347,7 @@ fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, original: Option<&GBuf
         _ if id.starts_with("ec.control.") => Some(b),
         _ => match MODULES.iter().find(|(ids, _)| ids.contains(&id)) {
             Some((_, run)) => run(e, id, ctx, b),
-            None => pointwise(e, id, ctx, b),
+            None => pointwise(e, id, ctx, b, levels),
         },
     }
 }
@@ -610,7 +610,16 @@ fn transform(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 
 // per-pixel
 
-fn curves(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+/// Round in the same pass that writes the effect. The normal post-step
+/// quantizer recognises the result, including on a later prefix decline.
+fn point_output(e: &mut Enc, mut b: GBuf, mut p: Params, data: Option<&wgpu::Buffer>, levels: Option<f32>) -> GBuf {
+    p.f[4] = [levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0, 0.0];
+    b.img = kernel(e, "pointwise", &p, &b.img, None, data);
+    b.img.levels = levels;
+    b
+}
+
+fn curves(e: &mut Enc, ctx: &EffectCtx, b: GBuf, levels: Option<f32>) -> Option<GBuf> {
     let parsed = ["rgb", "red", "green", "blue", "alpha"].map(|id| effectcraft_effects::Curve::parse_natural(ctx.params.s(id)));
     if parsed.iter().all(Option::is_none) {
         return Some(b);
@@ -632,9 +641,7 @@ fn curves(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     p.u[0][0] = 8;
     p.f[0] = [offs[0], offs[1], offs[2], offs[3]];
     p.f[1][0] = offs[4];
-    let out = e.scratch(b.img.width, b.img.height);
-    e.pixels("pointwise", &p, &b.img, None, &out, Some(&buf));
-    Some(GBuf { img: out, ..b })
+    Some(point_output(e, b, p, Some(&buf), levels))
 }
 
 pub(crate) fn rgb(c: [f32; 4]) -> [f32; 4] {
@@ -647,7 +654,7 @@ pub(crate) fn op(code: u32) -> Params {
     p
 }
 
-fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, levels: Option<f32>) -> Option<GBuf> {
     let f = |k: &str| ctx.params.f(k);
     let mut p = Params::default();
     match id {
@@ -774,7 +781,5 @@ fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         }
         _ => return None,
     }
-    let out = e.scratch(b.img.width, b.img.height);
-    e.pixels("pointwise", &p, &b.img, None, &out, None);
-    Some(GBuf { img: out, ..b })
+    Some(point_output(e, b, p, None, levels))
 }

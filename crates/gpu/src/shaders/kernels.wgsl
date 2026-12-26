@@ -726,6 +726,7 @@ fn straight(px: vec4<f32>) -> vec3<f32> {
     return unpremul_rgb(px.xyz, px.w);
 }
 
+// f[4].xy = (levels, reciprocal), both zero for float output.
 // u[0].x = op:
 //  1 Tint            f[0] = black, f[1] = white, f[2].x = amount
 //  2 Bright/Contrast f[0] = (brightness, k)
@@ -1029,7 +1030,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         default: {}
     }
-    textureStore(out, p, px);
+    store_q(p, px, P.f[4].x, P.f[4].y);
 }
 
 // Adjustment layer finish (Renderer::draw_adjustment): canvas `src` moves toward the adjusted
