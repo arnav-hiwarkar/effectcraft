@@ -2,6 +2,8 @@
 //! guide layers, frame blending, motion blur), field rendering with 3:2 pulldown, colour depth,
 //! the Output Module's crop and resize, alpha handling, storage overflow and the render log.
 
+pub(crate) mod period;
+
 use std::sync::{Arc, Mutex};
 
 use effectcraft_project::render_queue::{

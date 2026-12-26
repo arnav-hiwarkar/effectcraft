@@ -172,6 +172,10 @@ impl VideoEncoder for Hevc<'_> {
     fn input(&self, depth: BitDepth) -> Input {
         if self.bits == 10 && depth != BitDepth::Bpc8 { Input::Main10 { share_with_gop: self.gop.is_some() } } else { Input::Yuv420(planes_of(self.bits)) }
     }
+    fn repeatable_interval(&self) -> Option<u32> {
+        let cfg = self.enc.config();
+        (self.bits == 8 && matches!(cfg.rate, craft_video::hevc::RateControl::ConstantQp(_))).then_some(cfg.keyint)
+    }
     fn single_gop(&mut self, keyint: u64) {
         // The cache interval comes from the effective encoder configuration.
         if self.gop.as_ref().is_some_and(|cache| cache.interval == keyint) {

@@ -2,6 +2,8 @@
 //! → MP4 (+ AAC), ProRes and uncompressed `raw ` → MOV (+ PCM), muxed by
 //! craft-media's ISO BMFF / QuickTime writer.
 
+mod period_packets;
+
 use std::borrow::{Borrow, Cow};
 use std::io::Write;
 use std::sync::Arc;
@@ -236,6 +238,10 @@ impl crate::pipeline::Picture for Pixels {
 pub(crate) trait VideoEncoder: Send {
     fn sample_entry(&self) -> SampleEntry;
     fn input(&self, depth: BitDepth) -> Input;
+    /// Only immediate, closed groups with no rate history may be replayed in this movie.
+    fn repeatable_interval(&self) -> Option<u32> {
+        None
+    }
     /// This encoder will see at most one complete group on the scheduled grid.
     fn single_gop(&mut self, _keyint: u64) {}
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>>;
@@ -946,7 +952,28 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
         return Err(ExportError::Cancelled);
     }
-    let first_run = Some(runs.next(0)).filter(|part| !part.replay()).map(|part| part.end);
+    // Limit both encoder lookahead and the render window, even if capture is abandoned mid-group.
+    let mut fresh_end = total;
+    let mut capture = None;
+    if fmt == OutputFormat::Hevc
+        && keyint > 0
+        && !cfg!(target_arch = "wasm32")
+        && std::env::var("EFFECTCRAFT_PERIOD_REPLAY").is_ok_and(|v| v == "1")
+        && !wants_audio(job)
+        && stream.is_none()
+        && job.options.kept.is_none()
+        && job.options.hardware.is_none()
+        && gops.first().repeatable_interval() == Some(keyint)
+        && let Some(period) = crate::pipeline::period::seed_frames(job, comp, total, keyint)
+        && (1..total).contains(&period)
+        && period.is_multiple_of(u64::from(keyint))
+        && total.is_multiple_of(period)
+        && let Some(store) = period_packets::PeriodPackets::new(job, period, keyint)
+    {
+        fresh_end = period;
+        capture = Some(store);
+    }
+    let first_run = Some(runs.next(0)).filter(|part| !part.replay()).map(|part| part.end.min(fresh_end));
     match first_run {
         Some(end) if end < total && brand == Brand::Mp4 => gops = new_gops(0..end)?,
         Some(_) => {}
@@ -1036,12 +1063,15 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let (vt, mut audio) = tracks.add(job, comp, gops.first().as_ref(), &mut mux)?;
 
     // `taken`: the frames given to the encoder by then ([`Stream::add`]).
-    let write_video = |mux: &mut Writer, ps: &[Packet], taken: u64| -> Result<()> {
+    let write_video = |mux: &mut Writer, ps: &[Packet], taken: u64, recording: &mut Option<period_packets::PeriodPackets>| -> Result<()> {
         for p in ps {
             if let Some(stream) = &stream {
                 stream.add(&p.data, None, p.key, p.cto, taken);
             }
             mux.write_sample(vt, WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.cto, is_sync: p.key }).map_err(mux_err)?;
+        }
+        if let Some(store) = recording {
+            store.capture(ps);
         }
         Ok(())
     };
@@ -1055,7 +1085,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         }
         Ok(())
     };
-    job.timed(Stage::Write, || write_video(&mut mux, &pending, first_end))?;
+    job.timed(Stage::Write, || write_video(&mut mux, &pending, first_end, &mut capture))?;
     reuse = match (reuse, seed) {
         (Some(slot), Some(rgba)) => pending.pop().and_then(|packet| {
             let capacity = packet.data.capacity();
@@ -1069,13 +1099,38 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     loop {
         if runs.ended(i) {
             let tail = job.timed(Stage::Encode, || gops.first().flush())?;
-            job.timed(Stage::Write, || write_video(&mut mux, &tail, if i == total { u64::MAX } else { i + 1 }))?;
+            job.timed(Stage::Write, || write_video(&mut mux, &tail, if i == total { u64::MAX } else { i + 1 }, &mut capture))?;
             if let Some(stream) = &stream {
                 stream.finish();
             }
         }
         if i >= total {
             break;
+        }
+        if i == fresh_end {
+            let seed = capture.take();
+            fresh_end = total;
+            if job.sound()
+                && let Some(packets) = seed.as_ref().and_then(|store| store.complete())
+            {
+                // Whole aligned periods only. Preserve the ordinary track clock and cancellation
+                // boundary. The normal final flush and file publication still run after the loop.
+                while i < total {
+                    for packet in packets {
+                        if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+                            return Err(ExportError::Cancelled);
+                        }
+                        job.timed(Stage::Write, || write_video(&mut mux, std::slice::from_ref(packet), i + 1, &mut capture))?;
+                        i += 1;
+                        st.advance(1)?;
+                    }
+                }
+                continue;
+            }
+            // Seed refused. No prefetch crossed this IDR and this encoder has no delayed packets.
+            drop(seed);
+            gops = new_gops(i..total)?;
+            trim_gop_caches(fmt, gops.encoders(), i..total, keyint);
         }
         let mut part = runs.next(i);
         if part.replay() {
@@ -1109,12 +1164,12 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
             gops = new_gops(part.start..part.end)?;
             trim_gop_caches(fmt, gops.encoders(), part.start..part.end, keyint);
         }
-        let run_end = part.end;
+        let run_end = part.end.min(fresh_end);
         let end = window.movie_end(i, run_end);
         if gops.parallel() {
             let packets = gops.batch(job, i..end, render, cq, |n| st.advance(n)).await?;
             for ps in packets {
-                job.timed(Stage::Write, || write_video(&mut mux, &ps, end))?;
+                job.timed(Stage::Write, || write_video(&mut mux, &ps, end, &mut capture))?;
             }
             audio_after(&mut mux, end, &mut cursor)?;
         } else {
@@ -1127,9 +1182,9 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
             let (done, next) = job
                 .beside(beside, next_frames((end..next_end).collect()), || -> Result<()> {
                     if reuse.is_some() {
-                        encode_reusing(job, gops.first().as_mut(), &mut reuse, frames, i, |ps| write_video(&mut mux, ps, end))?;
+                        encode_reusing(job, gops.first().as_mut(), &mut reuse, frames, i, |ps| write_video(&mut mux, ps, end, &mut capture))?;
                     } else {
-                        repeats.encode(gops.encoders(), &frames, i, cap, encoded, |ps| job.timed(Stage::Write, || write_video(&mut mux, &ps, end)))?;
+                        repeats.encode(gops.encoders(), &frames, i, cap, encoded, |ps| job.timed(Stage::Write, || write_video(&mut mux, &ps, end, &mut capture)))?;
                     }
                     audio_after(&mut mux, end, &mut cursor)
                 })
