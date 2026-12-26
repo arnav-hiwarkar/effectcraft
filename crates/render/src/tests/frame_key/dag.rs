@@ -47,6 +47,7 @@ fn edit(p: &mut Project, nodes: &[ItemId], (op, index, n): (u8, usize, i64)) {
         4 => p.comp_mut(branch).unwrap().layers.swap(0, 1),
         5 => {
             let id = layer(p, branch, 1).id;
+            layer(p, branch, 1).track_matte = None;
             layer(p, branch, 0).track_matte = Some(TrackMatte { layer: id, kind: MatteKind::AlphaInverted });
         }
         6 => p.comp_mut(branch).unwrap().enable_frame_blending = n % 2 == 0,
