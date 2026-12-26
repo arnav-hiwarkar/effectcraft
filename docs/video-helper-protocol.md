@@ -66,6 +66,18 @@ helper answers with the usual fields plus a `video` object:
   Only this extension includes `cqp_probe`, three base64 strings holding complete disposable
   length-prefixed IDR/P/IDR samples, each at most 192 KiB decoded. Movie packets stay in the
   exchange file. The host parses both probe and movie headers against the returned hvcC.
+- The experimental `nvenc_cq` control requires its own HEVC entry, Main or Main10, key interval
+  at least two, zero `bitrate_kbps` and an `nvenc_cq` object with integer `quality` from 1 to 51
+  and `peak_kbps` from 1 to 1,250,000. Omit `hevc_cqp` and `vt_quality_permille`. The bridge
+  echoes the object in `requested_rate`, with mode `vbr_cq`, zero `average_kbps`, matching
+  `peak_kbps`, one second of `buffer_kbits` and false `driver_readback`. Require hardware,
+  matching session and forced-IDR parameters, zero reorder, delay eight, `probe_inputs` one,
+  `probe_frames` eleven and three checked packets at open. The `nvenc_cq_probe` object holds
+  `comparison_quality` (49 for targets below 26, otherwise 4), plus `comparison` and `requested`
+  arrays of three IDR/P/IDR slice byte lengths each. The bridge repeats each trial, retaining
+  the last requested session. The host requires a higher total for the lower target number.
+  This evidence describes a size response. It cannot establish visual quality or read back
+  the device's rate controls.
 - The helper answers `describe` with no effects.
 - **Start-up order.** The helper starts its hardware APIs (CUDA, VA-API and others) on one thread,
   in a fixed order, before it answers `hello`. Starting NVENC and VA-API on two threads at once
@@ -155,7 +167,10 @@ Without this capability the host sends each picture in full.
   the aligned input, output and flush regions per job. If the reported delay makes the flush
   exceed that budget, the host cancels and closes the job before sending any pictures.
 - **Replies are in frame order,** `error` replies included.
-- **Control lines** are at most 1 MiB. Pictures and packets never go through the pipe.
+- **Control lines** are at most 1 MiB including any stdout prefix and the final newline.
+  The host rejects an overlong stdout line before reading its suffix as a new record.
+  The reply after the marker must be UTF-8. A driver can print other bytes before the
+  marker. EOF cannot complete an unterminated reply. Pictures and packets never go through the pipe.
 
 ### A normal job
 
@@ -188,7 +203,8 @@ it stays ended. An id EffectCraft has not sent is **never issued**.
 ### What EffectCraft does with each reply
 
 A **protocol break** stops the helper and counts towards the 3 stops. A **job error** ends one job
-and the helper carries on; it does not count.
+without counting as a crash. A reusable helper carries on. After input dispatch a helper
+dedicated to that export can instead be stopped immediately, dropping the whole exchange.
 
 | Reply | EffectCraft |
 |---|---|
@@ -201,7 +217,7 @@ and the helper carries on; it does not count.
 | `encode.packets` or `error` for an open job with a `frame` that was never sent, already answered, or not the oldest outstanding; or `error` without `frame` when no `encode.open` or `encode.flush` is outstanding | Protocol break. |
 | `encode.packets` with an empty packet, overlapping packets or a packet outside its region | Protocol break. |
 | `encode.opened` with a `delay` over 64 | Protocol break. |
-| `error` without `frame` while an `encode.open` or `encode.flush` is outstanding (for a flush, instead of the batch or of `encode.flushed`) | Job error: EffectCraft sends `cancel`, then `encode.close`. |
+| `error` without `frame` while an `encode.open` or `encode.flush` is outstanding (for a flush, instead of the batch or of `encode.flushed`) | Job error. A surviving helper receives `cancel`, then `encode.close`. |
 | `error` with `packet_too_large`: the helper says the encoder's output does not fit the `out` region it was given, and it did not write past it | Job error. |
 | `cancelled` for a job EffectCraft sent `cancel` for | Accepts it; the job's frames are over. |
 | `cancelled` for an open job | Protocol break. |
@@ -223,18 +239,24 @@ and the helper carries on; it does not count.
   timeout; `cancelled` is due within the same 30 s, or EffectCraft stops the helper.
 - **`{"op":"error","job":1,"frame":3,"code":"…","message":"…"}`** answers one request. `frame` is
   there when it answers an `encode.frame` (it ends that frame's timeout) and absent for
-  `encode.open` and `encode.flush`. The helper process carries on, but the job is over: EffectCraft
+  `encode.open` and `encode.flush`. The job is over. For a dedicated export after input dispatch,
+  EffectCraft stops the process without waiting for a cancellation acknowledgement. Otherwise it
   sends `cancel`, then `encode.close` once `cancelled` arrives. Frames sent before the error are not
   answered; a late reply for one is dropped. Codes: `unsupported` (the settings are declined),
   `device_lost`, `out_of_memory`, `packet_too_large` (the encoder's output for a frame does not fit
   the `out` region), `encoder`. All of them are job errors.
 - **EffectCraft stops the helper** when it exits, closes stdout, sends a line that does not parse
   or does not fit, breaks the rules above, or misses a timeout. After 3 stops it is turned off and
-  listed in `helper_blocklist.txt` until the user retries in Settings, as for effect helpers.
+  listed in `helper_blocklist.txt`. Settings Retry clears all blocks immediately. Effect helpers
+  and the unnamed example stay blocked until Retry. A named video block expires after one
+  hour and clears its strike count. The next export must still open a fresh session.
+  An adjacent comment records the expiry for restarts. Older plain video ids acquire a
+  deadline on the first matching named lookup. The running app uses elapsed time, and the
+  remaining time restored after a clock change is capped at one hour.
   For a named adapter, failures before device selection count against the installation and
   selected provider. From `encode.open` through close, they count against that installation,
   helper version, API, device id and driver. A blocked device is skipped after hello, leaving
-  siblings available. Only opaque identifiers are persisted. Installation changes include
+  siblings available. The file holds opaque video identifiers and expiry times. Installation changes include
   the helper and configured encoder executable paths, sizes and modification times, render
   node and optional `EFFECTCRAFT_HW_DRIVER_REVISION`. Change that revision after a driver
   upgrade when the bridge advertises only “operator installation”, or retry in Settings.
@@ -333,6 +355,31 @@ The hook is whole-request-or-nothing, and the choice of encoder is made once, be
   `encode.opened`, and checks the real first frame gives the same configuration (else `error`
   for frame 0, which is after frame 1 was submitted, so the export fails rather than falling
   back; that is the price of the check and it is stated here, not hidden).
+
+### VideoToolbox queue receipt
+
+For fixed or automatic bounded depth, the VideoToolbox helper adds an
+optional `vt_queue_v1` object beside `vt_frames` in `encode.flushed`.
+The unset control and older helpers may omit it. Only the zero-reorder
+hardware session on a VideoToolbox device reports this data to the export.
+The host verifies the frame count, open delay and observed packet backlog.
+A packet may wait for room in an exchange slot after its callback. Thus
+the callback backlog and tail may be smaller than the host's counts.
+
+| Fields | Meaning |
+|---|---|
+| `auto`, `cap`, `target`, `trial` | Automatic mode, hard delay, final soft target and whether its comparison is outstanding |
+| `peak`, `tail` | Maximum callbacks owed after submission processing and callbacks owed at entry to flush |
+| `submit_ns` | Time inside live frame submission calls after the initial IDR |
+| `forced`, `forced_ns` | Count and elapsed time of reply-window completion calls after the initial IDR |
+| `pool_prefix`, `pool_full`, `pool_ns` | Counts of selective and full completion calls for allocation pressure and their combined duration |
+| `drain_ns` | Final encoder drain duration before writing the tail to the exchange |
+| `windows`, `sampled_depth`, `sampled_mfps`, `baseline_mfps` | Completed sizing windows, latest sampled depth and throughput in thousandths of a frame per second, plus its comparison rate when available. Zero windows means no sample. |
+
+The host times waits for full exchange slots separately. The exporter
+attaches the summary after validating the last sample batch. Helper
+measurements are self-reported and may overlap host waits. The receipt
+grants no new capability and cannot waive rate or bitstream checks.
 
 ## Protocol v2
 
