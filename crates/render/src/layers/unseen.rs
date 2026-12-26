@@ -4,7 +4,7 @@
 use effectcraft_geom::Vec2;
 use effectcraft_project::GroupKind;
 
-use super::{BlendMode, Buf, EvalCtx, Image, Layer, LayerSource, Quality, Renderer, styles, vec2};
+use super::{BlendMode, EvalCtx, Layer, LayerSource, Quality, Renderer, SourceWindow, styles, vec2};
 use crate::frames::content_bounds;
 
 /// Can where the layer lies and what it shows be asked for ahead of drawing it? An expression may keep
@@ -137,20 +137,21 @@ impl Renderer<'_> {
         {
             return false;
         }
-        let Some((picture, w, h)) = settled(ctx, layer).then(|| self.painted(ctx, layer)).flatten() else { return false };
+        let Some(painted) = settled(ctx, layer).then(|| self.painted(ctx, layer)).flatten() else { return false };
+        let [w, h] = painted.size.map(f64::from);
         let outside = |samples: usize| {
-            let at = self.placement_at(ctx, layer, &picture, samples);
+            let at = self.placement_at(ctx, layer, painted, samples);
             let corners = at.matrices.iter().flat_map(|m| [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| m.apply(vec2(x, y))));
             bounds(corners).is_some_and(|[x0, y0, x1, y1]| {
                 x1 < -SLACK || y1 < -SLACK || x0 > f64::from(size.0) + SLACK || y0 > f64::from(size.1) + SLACK
             })
         };
         // One in sight at the frame's own time is drawn, without a look at the rest of its shutter.
-        outside(1) && (!self.blurred(ctx, layer) || outside(self.mb_samples(ctx, layer, &picture)))
+        outside(1) && (!self.blurred(ctx, layer) || outside(self.mb_samples(ctx, layer, painted)))
     }
 
-    /// The most `layer` paints before it is placed: a buffer without pixels, with its width and height.
-    fn painted(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(Buf, f64, f64)> {
+    /// The most `layer` paints before it is placed.
+    fn painted(&self, ctx: &EvalCtx, layer: &Layer) -> Option<SourceWindow> {
         let around = 2.0 * self.spread(ctx, layer)?;
         let mut area = content_bounds(ctx, layer)?;
         if ctx.effects_in_comp(layer) {
@@ -162,8 +163,6 @@ impl Renderer<'_> {
         let [x0, y0, x1, y1] = area;
         let (w, h) = ((x1 - x0 + 2.0 * around).ceil(), (y1 - y0 + 2.0 * around).ceil());
         let known = [x0, y0, w, h].iter().all(|v| v.is_finite()) && w.max(h) < f64::from(u32::MAX);
-        // Placing only reads the buffer's size, offset and scale.
-        let img = Image { width: w as u32, height: h as u32, data: vec![] };
-        known.then(|| (Buf { img, offset: [around - x0, around - y0], scale: 1.0 }, w, h))
+        known.then(|| SourceWindow { size: [w as u32, h as u32], offset: [around - x0, around - y0], scale: 1.0 })
     }
 }
