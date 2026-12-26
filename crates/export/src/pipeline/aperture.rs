@@ -11,8 +11,16 @@ pub(crate) struct Aperture {
 
 impl Cx<'_> {
     pub(crate) fn aperture(&self, comp: &Comp) -> Option<Aperture> {
+        if self.job.output.crop.enabled && !self.clip_crop {
+            return None;
+        }
+        self.output_aperture(comp)
+    }
+
+    /// Geometry only. The caller has already chosen its crop policy.
+    pub(super) fn output_aperture(&self, comp: &Comp) -> Option<Aperture> {
         let output = self.job.output;
-        if output.resize.enabled || (output.crop.enabled && !self.clip_crop) {
+        if output.resize.enabled {
             return None;
         }
         let settings = self.job.settings;

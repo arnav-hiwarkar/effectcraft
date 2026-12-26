@@ -59,13 +59,21 @@ impl Exact {
     }
 
     pub fn on(self) -> bool {
+        self.configured().unwrap_or(false)
+    }
+
+    /// A caller with a narrower default can still honor explicit opt-outs.
+    pub(crate) fn configured(self) -> Option<bool> {
+        if cfg!(target_arch = "wasm32") {
+            return Some(false);
+        }
         let read = |name| std::env::var_os(name).map(|v| v == "1");
-        !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA"))
+        decide(read(self.variable()), read("EFFECTCRAFT_TESSERA"))
     }
 }
 
-fn decide(own: Option<bool>, all: Option<bool>) -> bool {
-    own.or(all).unwrap_or(false)
+fn decide(own: Option<bool>, all: Option<bool>) -> Option<bool> {
+    own.or(all)
 }
 
 #[cfg(test)]
@@ -74,9 +82,10 @@ mod tests {
 
     #[test]
     fn a_features_own_variable_wins_over_the_switch_for_all() {
-        assert!(!decide(None, None));
-        assert!(decide(None, Some(true)));
-        assert!(!decide(Some(false), Some(true)));
-        assert!(decide(Some(true), Some(false)));
+        assert_eq!(decide(None, None), None);
+        assert_eq!(decide(None, Some(true)), Some(true));
+        assert_eq!(decide(None, Some(false)), Some(false));
+        assert_eq!(decide(Some(false), Some(true)), Some(false));
+        assert_eq!(decide(Some(true), Some(false)), Some(true));
     }
 }

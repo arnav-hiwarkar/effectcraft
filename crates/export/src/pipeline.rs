@@ -651,6 +651,7 @@ pub(crate) struct Cx<'a> {
     pub(crate) splice_replay: bool,
     sparse_tiles: bool,
     clip_crop: bool,
+    surface_crop: bool,
     cpu_sink: bool,
     gpu_fused_resize: bool,
     gpu_planar_resize: bool,
@@ -843,6 +844,7 @@ impl<'a> Cx<'a> {
         for r in [crate::JobRenderer::Gpu, crate::JobRenderer::Cpu] {
             caches.of(r).set_gate(job.accel.and_then(|a| a.miss_gate()));
         }
+        let crop = crate::switch::Exact::Crop.configured();
         let cx = Cx {
             sequence_overlap: Default::default(),
             sequence_repeats: Default::default(),
@@ -870,7 +872,8 @@ impl<'a> Cx<'a> {
             free: Default::default(),
             gop_holds: Default::default(),
             sparse_tiles: crate::switch::Exact::Tiles.on(),
-            clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.on(),
+            clip_crop: job.output.crop.enabled && crop.unwrap_or(false),
+            surface_crop: job.output.crop.enabled && crop.unwrap_or(true),
             retained_gop_picture: Mutex::default(),
             card_movers: Default::default(),
             av1_displays: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_AV1_HOLDS").is_ok_and(|v| v == "1")).then(Default::default),
@@ -1281,8 +1284,15 @@ impl<'a> Cx<'a> {
     /// Clip only the source intersection. The output can also contain transparent
     /// padding, which belongs after field weaving and before the first resize.
     fn clip_output(&self, r: &mut Renderer<'_>) -> Option<crop_window::Window> {
+        if !self.clip_crop {
+            return None;
+        }
+        self.local_crop(r)
+    }
+
+    fn local_crop(&self, r: &mut Renderer<'_>) -> Option<crop_window::Window> {
         let crop = &self.job.output.crop;
-        if !self.clip_crop || !crop.enabled || r.opts.backend != Backend::Cpu || self.deferred() {
+        if !crop.enabled || r.opts.backend != Backend::Cpu || self.deferred() {
             return None;
         }
         let comp = self.comp()?;
@@ -1469,7 +1479,7 @@ impl<'a> Cx<'a> {
 
     /// Whether [`Cx::shared`] may draw frames in part.
     pub fn draws_parts(&self, comp: &Comp, w: u32, h: u32) -> bool {
-        self.shared_renderer(comp, w, h, true).is_some()
+        self.shared_renderer(comp, w, h, self.clip_crop).is_some()
     }
 
     /// Certified references and card patches rely on identical placement and output coordinates.
@@ -1505,16 +1515,16 @@ impl<'a> Cx<'a> {
         if canvas == (w, h) && om.crop.edges(w, h, scale) == (0, 0, 0, 0) {
             return Some((self.renderer_on(on), None));
         }
-        if !crops || !self.clip_crop || on != crate::JobRenderer::Cpu || self.settings.field_render != FieldRender::Off || !self.can_hold() {
+        if !crops || on != crate::JobRenderer::Cpu || self.settings.field_render != FieldRender::Off || !self.can_hold() {
             return None;
         }
-        let view = self.aperture(comp)?;
+        let view = self.output_aperture(comp)?;
         if view.size() != (w, h) || canvas != self.settings.output_size(comp) {
             return None;
         }
         // The same admission as a cold crop excludes external reads,
         // expressions and cross-layer effects before dismissing off-crop motion.
-        self.clip_output(&mut self.renderer_on(on))?;
+        self.local_crop(&mut self.renderer_on(on))?;
         Some((self.renderer_on(on), Some(view)))
     }
 
@@ -1591,7 +1601,11 @@ impl<'a> Cx<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .filter(|l| !matches!(l.proof, Some(Proof::Tiles(..))) && ks.first().is_some_and(|&first| l.frame.checked_add(1) == Some(first)));
-        let (plain, crop) = self.shared_renderer(comp, w, h, T::crop_patches(input, (w, h))).unzip();
+        // Only the negotiated, opaque byte surface defaults to patching
+        // cropped frames. Keep strict reads and the full local-stack proof.
+        let surface = self.surface_crop && channels == Channels::Rgb && T::surface_rows(input);
+        let crops = (self.clip_crop || surface) && T::crop_patches(input, (w, h));
+        let (plain, crop) = self.shared_renderer(comp, w, h, crops).unzip();
         let crop = crop.flatten();
         if crop.is_none()
             && held.certify

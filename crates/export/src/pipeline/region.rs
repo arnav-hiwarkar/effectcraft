@@ -198,12 +198,19 @@ fn cropped_damage_reuses_misses_and_repaints_both_edges_on_the_output_grid() {
 
         if w.is_multiple_of(2) && h.is_multiple_of(2) {
             use crate::encode::ByteSurface;
+            // The hardware surface path is independent of general CPU clipping.
+            let mut hardware = Cx::new(&job);
+            hardware.clip_crop = false;
+            hardware.surface_crop = true;
+            hardware.sparse_tiles = false;
+            hardware.exact_holds = false;
+            let comp = hardware.comp().unwrap();
             for input in [
                 Input::ByteSurface(ByteSurface::P010Le),
                 Input::Surface { format: SurfaceFormat::Nv12 { dither: false }, lease: true },
             ] {
                 let held = Held::new();
-                let batch = |ks| block_on(cx.movie_frames(comp, ks, &held, (Channels::Rgb, w, h), input));
+                let batch = |ks| block_on(hardware.movie_frames(comp, ks, &held, (Channels::Rgb, w, h), input));
                 let mut frames = batch(vec![0]);
                 frames.extend(batch(vec![1, 2, 3]));
                 frames.extend(batch(vec![4, 5]));
