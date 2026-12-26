@@ -606,6 +606,73 @@ fn only_a_declined_open_can_reuse_a_complete_software_history() {
 }
 
 #[test]
+fn quality_fallback_remakes_only_the_changed_tail_of_a_matted_movie() {
+    use effectcraft_project::render_queue::CodecProfile;
+    use effectcraft_project::{MatteKind, TrackMatte};
+
+    let name = "quality_fallback_remakes_only_the_changed_tail_of_a_matted_movie";
+    let env = [
+        ("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0"),
+        ("EFFECTCRAFT_TESSERA_REPEATS", "0"),
+        ("EFFECTCRAFT_SPLICE_REPLAY", "0"),
+        ("EFFECTCRAFT_PERIOD_REPLAY", "0"),
+    ];
+    isolated(name, None, &env, || {
+        let (dir, path) = earlier();
+        let (mut original, comp) = project();
+        let scene = original.comp_mut(comp).unwrap();
+        scene.layers[0].switches.video = false;
+        let matte = scene.layers[0].id;
+        scene.layers[1].track_matte = Some(TrackMatte { layer: matte, kind: MatteKind::Alpha });
+        // The last solid becomes visible midway through a short final group.
+        scene.layers[3].in_point = scene.frame_rate.tick_of(FRAMES as i64 - 2);
+        let LayerSource::Solid { item } = scene.layers[3].source else { panic!() };
+        let mut changed = original.clone();
+        let ItemKind::Solid(bar) = &mut changed.items.get_mut(&item).unwrap().kind else { panic!() };
+        bar.color = [0.0, 1.0, 0.0];
+
+        for (format, profile) in [(OutputFormat::Hevc, CodecProfile::Main10), (OutputFormat::Av1, CodecProfile::Main)] {
+            let cache = DiskCache::open(dir.path().join(format!("{format:?}")), 1 << 26).unwrap();
+            let mut om = module(format);
+            om.keyframe_interval = 6;
+            om.codec.rate_control = RateControlMode::Quality;
+            om.codec.profile = profile;
+            let run = |project: &Project, om: &OutputModule, enabled: bool| {
+                // The plain helper cannot negotiate either quality request.
+                let mut provider = helper("ok");
+                provider.fallback_history = enabled;
+                let exporter = HardwareExporter::new(provider);
+                let result = export_with_cache(&exporter, om, &path, None, &mut |_| true, (project, comp), Some(&cache)).unwrap();
+                cache.flush();
+                (std::fs::read(&path).unwrap(), result.timing.unwrap())
+            };
+            let fresh = |project: &Project| {
+                export_with_cache(&FileExporter::default(), &om, &path, None, &mut |_| true, (project, comp), None).unwrap();
+                std::fs::read(&path).unwrap()
+            };
+            let (seed, cold) = run(&original, &om, true);
+            assert_eq!(cold.reused_frames, 0);
+            assert!(seed == fresh(&original));
+            let reference = fresh(&changed);
+            assert!(reference != seed, "{format:?} must show the edit");
+            let (edited, partial) = run(&changed, &om, true);
+            assert!(edited == reference, "{format:?} retained stale output");
+            let interval = u64::from(om.keyframe_interval);
+            assert_eq!(partial.reused_frames, FRAMES / interval * interval);
+            assert!(partial.encoder.contains("cached software groups") && partial.encoder.contains("hardware encoding was not used"), "{}", partial.encoder);
+            let (again, warm) = run(&changed, &om, true);
+            assert!(again == reference && warm.reused_frames == FRAMES);
+            assert_eq!(run(&changed, &om, false).1.reused_frames, 0);
+
+            // The same pictures at a target bitrate require one continuous history.
+            om.codec.rate_control = RateControlMode::Bitrate;
+            assert_eq!(run(&original, &om, true).1.reused_frames, 0);
+            assert_eq!(run(&changed, &om, true).1.reused_frames, 0);
+        }
+    });
+}
+
+#[test]
 fn incompatible_module_never_starts_the_helper() {
     let (dir, path) = earlier();
     let exporter = HardwareExporter::new(VideoHelperEncoder::new(|| panic!("incompatible request reached the helper")));
