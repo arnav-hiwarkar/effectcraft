@@ -24,3 +24,11 @@ wrong colour, seek error, audio gap, wrong duration, delayed packet or
 post-cancel publication. Compare against ordinary export with non-periodic
 sound, odd tails, high motion and long GOPs. Retire the rule if it misses
 the target on repeating cards or regresses ordinary exports materially.
+
+## Reporting
+
+Count planned replay after admitting the packet buffer. Count a replayed
+picture after the mux accepts the sample. Keep this count separate from
+disk hits in the render log and queue timing, even if a later storage
+refusal makes the rest of the movie fresh. A planned hit never proves
+that the file was delivered. Final status determines publication.

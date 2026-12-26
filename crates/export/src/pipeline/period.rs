@@ -287,6 +287,12 @@ mod tests {
         let hits = plan(&cx, comp, 11, 3, true, 1 << 20).unwrap();
         assert_eq!(hits.iter().map(|hit| hit.at).collect::<Vec<_>>(), [3]);
         assert!(plan(&cx, comp, 11, 3, false, 1 << 20).is_none());
+        // Simulate an interrupted mux. Neither planning nor replay is a disk hit.
+        cx.plan_replay(3);
+        cx.wrote_replay();
+        let receipt = cx.timing(1.0, 4);
+        assert!(receipt.encoder.contains("planned 3 frames, muxed 1"));
+        assert_eq!(receipt.reused_frames, 0);
     }
 
     #[test]

@@ -1416,6 +1416,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                             return Err(ExportError::Cancelled);
                         }
                         job.timed(Stage::Write, || write_video(&mut mux, std::slice::from_ref(packet), i + 1, &mut capture))?;
+                        job.wrote_replay();
                         i += 1;
                         // Sound is never replayed. Use the same destination
                         // boundaries as fresh pictures, including the final tail.

@@ -213,7 +213,7 @@ pub struct JobOptions<'a> {
     /// delivered. If rendering already failed, a diagnostic that does not fit is omitted
     /// without replacing that error. File-system jobs ignore the budget.
     pub sink_budget: Option<&'a SinkBudget>,
-    /// Explicit host hook for one external H.264 or HEVC stream. Normal jobs leave this unset.
+    /// Explicit host hook for one external H.264, HEVC or AV1 stream. Normal jobs leave this unset.
     /// Encoded packet storage is disabled for the whole request, including pre-input fallback.
     pub hardware: Option<&'a dyn HardwareVideo>,
 }

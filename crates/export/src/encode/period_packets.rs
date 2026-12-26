@@ -58,6 +58,7 @@ impl PeriodPackets {
         let mut packets = Vec::new();
         packets.try_reserve_exact(frames).ok()?;
         let remaining = remaining.checked_sub(packets.capacity().checked_mul(size_of::<Packet>())?)?;
+        job.plan_replay(u64::try_from(hits.len()).ok()?.checked_mul(u64::from(keyint))?);
         hits.reverse();
         let seed = Seed { hits, keyint: keyint as usize, remaining, packets, _reservation: reservation, _claim: claim };
         Some(Self { seed: Some(seed) })

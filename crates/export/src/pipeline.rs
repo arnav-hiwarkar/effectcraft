@@ -480,6 +480,9 @@ pub(crate) struct Cx<'a> {
     pub overflowed: Mutex<Vec<String>>,
     written: Mutex<out::Written>,
     hardware: std::sync::OnceLock<Result<crate::hardware::Receipt, String>>,
+    // Intra-movie replay has no relationship to the disk cache hit counter.
+    replay_plan: std::sync::OnceLock<u64>,
+    replay_written: std::sync::atomic::AtomicU64,
     pending: out::Pending,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
@@ -652,6 +655,8 @@ impl<'a> Cx<'a> {
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
             hardware: Default::default(),
+            replay_plan: Default::default(),
+            replay_written: Default::default(),
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
             even_groups: false,
@@ -700,6 +705,14 @@ impl<'a> Cx<'a> {
         self.phases.add(stage, since);
     }
 
+    pub(crate) fn plan_replay(&self, frames: u64) {
+        let _ = self.replay_plan.set(frames);
+    }
+
+    pub(crate) fn wrote_replay(&self) {
+        self.replay_written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Where the job's time went, for the render log and the [`crate::Report`].
     pub(crate) fn timing(&self, wall: f64, frames: u64) -> RenderTiming {
         RenderTiming {
@@ -714,7 +727,14 @@ impl<'a> Cx<'a> {
             renderer: self.choice().map_or_else(|| "none was needed".to_string(), |c| self.describe(&c)),
             gpu_fallback_frames: self.gpu_fallback_frames.load(std::sync::atomic::Ordering::Relaxed),
             reused_frames: self.kept.as_ref().map_or(0, |k| k.reused.load(std::sync::atomic::Ordering::Relaxed)),
-            encoder: describe_encoder(self.job.output, self.hardware.get()),
+            encoder: {
+                let mut label = describe_encoder(self.job.output, self.hardware.get());
+                if let Some(planned) = self.replay_plan.get() {
+                    let written = self.replay_written.load(std::sync::atomic::Ordering::Relaxed);
+                    label.push_str(&format!(", in-movie replay planned {planned} frames, muxed {written}"));
+                }
+                label
+            },
         }
     }
 
