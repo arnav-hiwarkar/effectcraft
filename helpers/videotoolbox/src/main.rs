@@ -13,6 +13,8 @@
 //! All `unsafe` code is in `vt`. A picture is copied out of the exchange file before its reply, so
 //! its slot is free again although VideoToolbox still works on it.
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod engine;
 #[cfg(any(target_os = "macos", test))]
 mod picture;
 #[cfg(any(target_os = "macos", test))]
@@ -46,6 +48,7 @@ mod helper {
 
     use serde_json::{Value, json};
 
+    use crate::engine::VideoLease;
     use crate::picture::{Input, Picture};
     use crate::probe::Probes;
     use crate::queue::Queue;
@@ -81,6 +84,9 @@ mod helper {
         video_bytes: u64,
         /// It reported an error: only `cancel` is answered now.
         failed: bool,
+        // Session::drop completes callbacks and invalidates the encoder
+        // before field drop order releases the cross-process lease.
+        _lease: VideoLease,
     }
 
     impl Job {
@@ -147,6 +153,7 @@ mod helper {
             let request: Value = serde_json::from_str(&line.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
             let op = request["op"].as_str().unwrap_or_default();
             match op {
+                "hello" if job.is_some() => return Err("session still open".into()),
                 "hello" => {
                     let path = request["frames"].as_str().ok_or("no exchange file")?;
                     file = Some(File::options().read(true).write(true).open(path).map_err(|e| e.to_string())?);
@@ -156,6 +163,10 @@ mod helper {
                 }
                 "encode.open" => {
                     let id = number(&request, "job")?;
+                    if job.is_some() {
+                        say(&json!({"op":"error", "job":id, "code":"encoder", "message":"VT video engine already reserved"}))?;
+                        continue;
+                    }
                     match open(id, &request, mode, queue, &mut offered) {
                         Ok(new) => {
                             let hardware = new.encoder.uses_hardware();
@@ -210,10 +221,17 @@ mod helper {
                 "cancel" => {
                     let id = number(&request, "job")?;
                     // (ends the session: nothing touches the job's regions after the reply)
-                    job = None;
+                    if job.as_ref().is_some_and(|active| active.id == id) {
+                        job = None;
+                    }
                     say(&json!({"op": "cancelled", "job": id}))?;
                 }
-                "encode.close" => job = None,
+                "encode.close" => {
+                    let id = number(&request, "job")?;
+                    if job.as_ref().is_some_and(|active| active.id == id) {
+                        job = None;
+                    }
+                }
                 "shutdown" => break,
                 "describe" => say(&json!({"op": "effects", "effects": []}))?,
                 other => return Err(format!("unknown request {other}")),
@@ -224,10 +242,35 @@ mod helper {
 
     /// Codecs that open a hardware session on this machine, not a list of what might.
     fn hello(mode: Launch, queue: Queue) -> (Value, Probes) {
+        // An idle client must not monopolise the engine between hello
+        // and open. The latter can decline if a different export won.
+        let (encode, offered) = match VideoLease::acquire() {
+            Ok(lease) => probe_codecs(mode, queue, lease),
+            Err(why) => {
+                eprintln!("{why}");
+                (Vec::new(), Probes::default())
+            }
+        };
+        let devices = if encode.is_empty() {
+            json!([])
+        } else {
+            let system = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output();
+            let system = system.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+            json!([{"id": "videotoolbox:0", "name": "Apple video encoder", "api": "VideoToolbox", "driver": format!("macOS {system}"), "encode": encode, "decode": []}])
+        };
+        let reply = json!({
+            "op": "hello", "version": 1, "name": "VideoToolbox (prototype)", "helper_version": env!("CARGO_PKG_VERSION"), "loads": [],
+            "video": {"version": 1, "app_min": "0.27.0", "devices": devices},
+        });
+        (reply, offered)
+    }
+
+    fn probe_codecs(mode: Launch, queue: Queue, _lease: VideoLease) -> (Vec<Value>, Probes) {
         let mut encode = vec![];
         let mut offered = Probes::default();
-        for codec in VtCodec::ALL {
-            let Some(probe) = mode.probe(codec) else { continue };
+        let profile = std::env::var("EFFECTCRAFT_VT_PROBE_PROFILE").ok();
+        for probe in mode.probes(profile.as_deref()) {
+            let codec = probe.codec;
             let (name, profile) = codec.names();
             let size = [probe.width, probe.height];
             let (min, max) = match mode {
@@ -247,18 +290,7 @@ mod helper {
                 Err(e) => eprintln!("no hardware {name} {profile}: {e}"),
             }
         }
-        let devices = if encode.is_empty() {
-            json!([])
-        } else {
-            let system = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output();
-            let system = system.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-            json!([{"id": "videotoolbox:0", "name": "Apple video encoder", "api": "VideoToolbox", "driver": format!("macOS {system}"), "encode": encode, "decode": []}])
-        };
-        let reply = json!({
-            "op": "hello", "version": 1, "name": "VideoToolbox (prototype)", "helper_version": env!("CARGO_PKG_VERSION"), "loads": [],
-            "video": {"version": 1, "app_min": "0.27.0", "devices": devices},
-        });
-        (reply, offered)
+        (encode, offered)
     }
 
     fn open(id: u64, r: &Value, mode: Launch, queue: Queue, offered: &mut Probes) -> Result<Job, Refusal> {
@@ -290,11 +322,15 @@ mod helper {
             checked.push(Slot { input, out });
         }
         let slots = checked;
+        let surface_offered = offered.offered(config.codec);
+        if !surface_offered {
+            return Err(unsupported("codec was not advertised in hello".into()));
+        }
+        // Contention is transient. Unsupported settings are cached by the host.
+        let lease = VideoLease::acquire().map_err(encoder_error)?;
         let record = offered.open_record(config, || trial_record(config, queue, mode)).map_err(unsupported)?;
         let encoder = VtEncoder::new(config, queue).map_err(unsupported)?;
-        // Launch::open already binds the rate mode and size to this probe.
-        let surface_offered = offered.offered(config.codec);
-        Ok(Job { id, encoder, config, surface_offered, record, slots, ready: VecDeque::new(), guard, frames: 0, video_bytes: 0, failed: false })
+        Ok(Job { id, encoder, config, surface_offered, record, slots, ready: VecDeque::new(), guard, frames: 0, video_bytes: 0, failed: false, _lease: lease })
     }
 
     // Only advertise a profile after a real hardware frame at the selected

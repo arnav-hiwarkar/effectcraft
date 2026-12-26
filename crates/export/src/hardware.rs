@@ -227,6 +227,11 @@ pub trait HardwareVideo: Send + Sync {
 
 /// An encode job. Dropping it before [`HardwareJob::finish`] ends it at once.
 pub trait HardwareJob: Send {
+    /// Start the session with one picture while rendering the next batch.
+    /// Honoured only when a separate render budget was admitted.
+    fn prefers_early_submit(&self) -> bool {
+        false
+    }
     /// For the render log, e.g. "VA-API (Intel Iris Xe Graphics), helper 0.1.0".
     fn description(&self) -> String;
     /// Whether the encoder itself says that this job runs on video hardware.
@@ -592,6 +597,10 @@ impl<'a> Hardware<'a> {
 }
 
 impl Hardware<'_> {
+    pub(crate) fn prefers_early_submit(&self) -> bool {
+        self.job.prefers_early_submit()
+    }
+
     pub(crate) fn receipt(&self) -> Receipt {
         let what = if self.job.on_hardware() {
             "hardware encoder"
