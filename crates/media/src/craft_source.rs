@@ -56,6 +56,7 @@ use craft_video::{TrackDecoder, TrackDecoderOptions, VideoError, prores};
 use effectcraft_time::{FrameRate, Tick};
 use filmcraft_codecs::ColorCodes;
 
+mod mpeg_seek;
 mod raw_avi;
 use raw_avi::RawAvi;
 
@@ -295,7 +296,7 @@ enum ContainerFile {
     Isobmff(Mp4File),
     Matroska(Box<MkvFile>),
     Avi(Box<AviFile>),
-    Mpeg { file: Box<mpegts::File>, origin_pts: i64 },
+    Mpeg { file: Box<mpegts::File>, origin_pts: i64, pictures: mpeg_seek::PictureIndex },
     Mxf(Box<MxfFile>),
 }
 
@@ -344,18 +345,10 @@ impl ContainerFile {
                 let idx = usize::try_from(d).ok()?;
                 Some((idx, d))
             }
-            ContainerFile::Mpeg { file, origin_pts } => {
-                let s = file.streams.get(track_idx)?;
+            ContainerFile::Mpeg { file, origin_pts, pictures } => {
+                let stream = file.streams.get(track_idx)?;
                 let t_90k = tick_to_units(time, 90_000).saturating_add(*origin_pts);
-                let (idx, pts) = s
-                    .units
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, u)| u.pts.map(|p| (i, p)))
-                    .filter(|&(_, p)| p <= t_90k)
-                    .max_by_key(|&(_, p)| p)
-                    .or_else(|| s.units.iter().enumerate().find_map(|(i, u)| u.pts.map(|p| (i, p))))?;
-                Some((idx, pts))
+                pictures.target(track_idx, &stream.units, t_90k)
             }
             ContainerFile::Mxf(f) => {
                 let track = f.tracks.get(track_idx)?;
@@ -732,7 +725,7 @@ fn compute_audio_starts(container: &ContainerFile, track_idx: usize, codec: Code
             };
             AudioStarts::complete(contiguous_starts(stamps.into_iter().map(|stamp| PacketTime { stamp, stamped: true, samples: Some(frame) }), frame / 2))
         }
-        ContainerFile::Mpeg { file, origin_pts } => {
+        ContainerFile::Mpeg { file, origin_pts, .. } => {
             let Some(s) = file.streams.get(track_idx) else { return AudioStarts::complete(Vec::new()) };
             let mut last_stamp = 0i64;
             let stamps: Vec<i64> = s
@@ -2102,7 +2095,8 @@ fn open_mpeg(
         (None, duration)
     };
 
-    let opened = finish_container_source(name, fmt.name(), source, ContainerFile::Mpeg { file: Box::new(file), origin_pts }, video, duration, audio_candidates);
+    let container = ContainerFile::Mpeg { file: Box::new(file), origin_pts, pictures: Default::default() };
+    let opened = finish_container_source(name, fmt.name(), source, container, video, duration, audio_candidates);
     if !timing.requested && matches!(opened, Some(Err(MediaError::Io(_)))) {
         return None;
     }
@@ -2223,6 +2217,47 @@ struct PacketVideoState {
     /// Last successfully decoded full-size target in the active GOP.
     last_target: Option<usize>,
     warm: WarmBlock,
+}
+
+impl PacketVideoState {
+    // A reset is imminent. Move only already emitted pictures, leaving the
+    // warm block separate from decoder progress and missing-picture fallback.
+    fn park_decoded(&mut self, limit: usize, wanted: impl Fn(i64) -> bool) {
+        let old_len = self.decoded.len();
+        for picture in self.decoded.drain(..).rev() {
+            let bytes = self.warm.bytes.saturating_add(picture.frame.byte_size());
+            if !picture.draft && wanted(picture.pts) && bytes <= limit {
+                self.warm.bytes = bytes;
+                self.warm.frames.push(picture);
+            }
+        }
+        self.cached_bytes = 0;
+        stats::evicted((old_len - self.warm.frames.len()) as u64);
+    }
+
+    // When two time remaps alternate backwards, the next pictures are in
+    // the outgoing preroll. Only keep exact unambiguous stamps from that GOP.
+    fn park_reverse(&mut self, track: &isobmff::Track, last: usize, limit: usize) {
+        let start = self.gop_start_idx;
+        if last <= start || track.entries.len() != 1 || !track.samples[start].is_sync {
+            return;
+        }
+        let tail = &track.samples[start..];
+        let len = tail.iter().take(MAX_CACHED_FRAMES + 1).skip(1).position(|s| s.is_sync).map_or(tail.len(), |i| i + 1);
+        if len > MAX_CACHED_FRAMES || self.next_decode_idx > start + len {
+            return;
+        }
+        let group = &tail[..len];
+        if group.iter().any(|s| s.description_index != 1 || s.pts != s.dts || s.duration == 0)
+            || group.windows(2).any(|pair| pair[0].pts >= pair[1].pts)
+            || self.decoded.windows(2).any(|pair| pair[0].pts >= pair[1].pts)
+        {
+            return;
+        }
+        let first = last.saturating_sub(WARM_FRAMES).max(start);
+        let prior = &track.samples[first..last];
+        self.park_decoded(limit, |stamp| prior.binary_search_by_key(&stamp, |sample| sample.pts).is_ok());
+    }
 }
 
 /// Run one ProRes packet's bands on the dedicated decode pool when it exists. That pool runs
@@ -2387,9 +2422,9 @@ impl CraftMediaSource {
         push_decoded(state, frames, target_pts, want_draft, self.presentation, &self.file, video_idx)
     }
 
-    /// Just before a seek back to a recently visited, advancing GOP, decode ahead
-    /// on the outgoing cursor. The next requests there hit this block while the
-    /// other GOP streams normally. On the next switch their roles reverse.
+    /// When two nearby runs alternate across GOPs, keep a block from the
+    /// outgoing cursor. Forward reads can decode ahead. Reverse reads reuse
+    /// only preroll already present at the reset.
     fn warm_before_reset(&self, state: &mut PacketVideoState, video_idx: usize, sync: usize, target: usize, budget: usize) {
         let previous = state.warm.previous;
         state.warm.clear();
@@ -2409,7 +2444,8 @@ impl CraftMediaSource {
             return;
         }
         state.warm.previous = Some((state.gop_start_idx, last));
-        if !previous.is_some_and(|(gop, index)| gop == sync && target > index && target - index <= WARM_FRAMES + MAX_WORKERS) {
+        let Some((gop, index)) = previous else { return };
+        if gop != sync || target == index || target.abs_diff(index) > WARM_FRAMES + MAX_WORKERS {
             return;
         }
         let Some(frame) = cached_picture(&state.decoded, track.samples[last].pts, false) else { return };
@@ -2420,6 +2456,10 @@ impl CraftMediaSource {
         // Count from the next packet, since several submitted pictures can still
         // be in flight. Bound both the index scan and the extra reads.
         if !(1..=MAX_WORKERS + 1).contains(&state.next_decode_idx.saturating_sub(last)) {
+            return;
+        }
+        if target < index {
+            state.park_reverse(track, last, limit);
             return;
         }
         // Parallel requests can arrive out of order within a batch.
@@ -2449,16 +2489,7 @@ impl CraftMediaSource {
                 return;
             }
         }
-        let old_len = state.decoded.len();
-        for picture in state.decoded.drain(..).rev() {
-            let bytes = state.warm.bytes.saturating_add(picture.frame.byte_size());
-            if !picture.draft && (track.samples[first].pts..=pts).contains(&picture.pts) && bytes <= limit {
-                state.warm.bytes = bytes;
-                state.warm.frames.push(picture);
-            }
-        }
-        state.cached_bytes = 0;
-        stats::evicted((old_len - state.warm.frames.len()) as u64);
+        state.park_decoded(limit, |stamp| (track.samples[first].pts..=pts).contains(&stamp));
     }
 
     fn apv_frame(&self, track: &isobmff::Track, video_idx: usize, cache: &ApvFrameCache, time: Tick) -> Result<Arc<VideoFrame>> {
@@ -5930,7 +5961,7 @@ mod tests {
         ts.write_frame(0, &mpegts::mux::Frame { data: &[0x00, 0x00, 0x00, 0x01, 0x41, 0x9A], pts: 99_000, dts: None, key: false }).expect("ts f3");
         let ts_bytes = ts.finish().expect("finish ts");
         let ts_file = mpegts::open(ts_bytes.as_slice()).expect("open ts");
-        let ts_container = ContainerFile::Mpeg { file: Box::new(ts_file), origin_pts: 90_000 };
+        let ts_container = ContainerFile::Mpeg { file: Box::new(ts_file), origin_pts: 90_000, pictures: Default::default() };
         assert!(ts_container.target_sample(0, Tick::ZERO).is_some());
         let _ = ts_container.sync_sample_before(0, 1);
         assert_eq!(ts_container.sample_pts(0, 0), 90_000);
@@ -6081,6 +6112,42 @@ mod tests {
         for count in &source.reads {
             assert!(count.load(Ordering::Relaxed) < 16, "returning to the other GOP repeatedly read its keyframe");
         }
+    }
+
+    #[test]
+    fn descending_h264_offsets_reuse_exact_preroll_until_the_budget_is_withdrawn() {
+        use std::sync::atomic::Ordering;
+
+        let movie = generated_h264_movie(80, 40, 0);
+        let source = Arc::new(CountingKeyReads {
+            bytes: movie.bytes.clone(),
+            reads: movie.keyframes.iter().map(|_| Default::default()).collect(),
+            keyframes: movie.keyframes,
+        });
+        let media = open_isobmff_with_workers("reverse.mp4", source.clone(), 1).unwrap().unwrap();
+        let reference = [0, 1].map(|_| open_isobmff_with_workers("control.mp4", Arc::new(movie.bytes.clone()), 1).unwrap().unwrap());
+        let read = |index, budget| {
+            let req = FrameRequest::full(Tick::from_units(index, 25));
+            let actual = with_read_ahead(budget, || media.video_frame(req)).unwrap();
+            let expected = reference[usize::from(index >= 40)].video_frame(FrameRequest::full(Tick::from_units(index, 25))).unwrap();
+            assert_eq!(actual.pts, expected.pts);
+            let (PixelData::Yuv8 { planes, .. }, PixelData::Yuv8 { planes: original, .. }) = (&actual.data, &expected.data) else {
+                panic!("expected 8-bit planes");
+            };
+            assert!(planes == original, "reverse remap mismatch at {index}");
+        };
+        let counts = || source.reads.iter().map(|n| n.load(Ordering::Relaxed)).collect::<Vec<_>>();
+        for index in [30, 70, 29] {
+            read(index, 12 << 20);
+        }
+        let before = counts();
+        for index in (16..=28).rev() {
+            read(index + 41, 12 << 20);
+            read(index, 12 << 20);
+        }
+        assert_eq!(counts(), before, "alternating backwards restarted an already decoded GOP");
+        read(56, 0);
+        assert!(counts()[1] > before[1], "zero budget retained a parked picture");
     }
 
     /// Alternate A0, B`ahead`, A1 so the second switch warms the outgoing GOP of the second position.
@@ -6578,6 +6645,31 @@ mod tests {
             let source = crate::stream::open_bytes("damaged-tail.ts", bytes.into()).unwrap();
             let crate::stream::MediaSource::Craft(source) = source else { panic!("existing shared route") };
             assert_eq!(source.info().duration, Tick(effectcraft_time::TICKS_PER_SECOND / 25));
+        }
+    }
+
+    #[test]
+    fn mpeg_reverse_lookup_keeps_decode_order_ties_and_before_start_fallback() {
+        let bytes = generated_two_frame_ts();
+        let parsed = mpegts::open(bytes.as_slice()).unwrap();
+        let unit = parsed.streams[0].units[0];
+        for stamps in [
+            [Some(-2), Some(0), Some(0), Some(4), Some(8)],
+            [None, Some(4), Some(0), Some(4), Some(-2)],
+            [None, None, None, None, None],
+        ] {
+            let mut units = [unit; 5];
+            for (u, pts) in units.iter_mut().zip(stamps) {
+                u.pts = pts;
+            }
+            let index = mpeg_seek::PictureIndex::default();
+            for time in [i64::MAX, 8, 5, 4, 3, 0, -1, -2, i64::MIN, 4] {
+                let stamped = || stamps.iter().enumerate().filter_map(|(i, &pts)| pts.map(|p| (i, p)));
+                let expected = stamped().filter(|&(_, pts)| pts <= time).max_by_key(|&(_, pts)| pts).or_else(|| stamped().next());
+                assert_eq!(index.target(0, &units, time), expected);
+            }
+            // A different track in the same file cannot borrow these ordinals.
+            assert_eq!(index.target(1, &[unit], i64::MAX), Some((0, unit.pts.unwrap())));
         }
     }
 

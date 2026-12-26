@@ -1,6 +1,8 @@
 //! BT.709 limited-range 4:2:0, the input of the H.264, HEVC, AV1 and VP9 exports. Shared by the
 //! export and by the GPU compositor's tests, which hold its kernel to these functions.
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod dispatch;
 pub mod surface;
 
 #[cfg(test)]
@@ -40,7 +42,7 @@ pub fn luma_chroma<T, const N: usize>(rgba: &[[u8; 4]; N], luma: &mut [T; N], co
 // Split 1/255 into an exact leading term and a small residual. A single
 // rounded reciprocal changes some half codes. The split matches division
 // for every byte and lets SIMD lanes normalize without indexed loads.
-#[cfg(any(test, target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(test, target_arch = "x86_64"))]
 #[inline(always)]
 fn unit(x: u8) -> f32 {
     let t = f32::from(x) * (1.0 / 256.0);
@@ -101,35 +103,25 @@ pub fn yuv420_row_pair_strided<T>(rgba: &[u8], y: &mut [T], stride: usize, u: &m
 }
 
 fn complete_cells<T>([top, bottom]: [&[[u8; 4]]; 2], [yt, yb]: [&mut [T]; 2], [u, v]: [&mut [T]; 2], quantize: &impl Fn(f32) -> T) {
-    let whole = top.len() / BLOCK * BLOCK;
-    if whole != 0 {
-        let src = [&top[..whole], &bottom[..whole]];
-        let dst = [&mut yt[..whole], &mut yb[..whole]];
-        let uv = [&mut u[..whole / 2], &mut v[..whole / 2]];
-        blocks(src, dst, uv, quantize);
-    }
+    let whole = blocks([top, bottom], [&mut *yt, &mut *yb], [&mut *u, &mut *v], quantize);
     let tail = [&top[whole..], &bottom[whole..]];
     let dst = [&mut yt[whole..], &mut yb[whole..]];
     rows::<T, 2>(tail, dst, [&mut u[whole / 2..], &mut v[whole / 2..]], quantize, |x| UNIT8[x as usize]);
 }
 
+/// Return the number of columns actually converted. The source rows bound
+/// every zip even for a patch inside a wider luma destination.
 #[inline]
-fn blocks<T>(src: [&[[u8; 4]]; 2], dst: [&mut [T]; 2], uv: [&mut [T]; 2], quantize: &impl Fn(f32) -> T) {
-    // Pulp caches detection and enters a target-feature function once for
-    // the entire run. Only loops inlined inside that boundary use AVX2/NEON.
+fn blocks<T>(src: [&[[u8; 4]]; 2], dst: [&mut [T]; 2], uv: [&mut [T]; 2], quantize: &impl Fn(f32) -> T) -> usize {
+    let width = src[0].len();
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    {
-        let arch = pulp::Arch::new();
-        if !matches!(arch, pulp::Arch::Scalar) {
-            // One vector of chroma per block, two vectors of luma per row.
-            const WIDTH: usize = if cfg!(target_arch = "aarch64") { BLOCK / 2 } else { BLOCK };
-            return arch.dispatch(
-                #[inline(always)]
-                || rows::<T, WIDTH>(src, dst, uv, quantize, unit),
-            );
-        }
+    if let Some(cpu) = dispatch::detect(width) {
+        return dispatch::planar(cpu, src, dst, uv, quantize);
     }
-    rows::<T, BLOCK>(src, dst, uv, quantize, |x| UNIT8[x as usize]);
+    if width >= BLOCK {
+        rows::<T, BLOCK>(src, dst, uv, quantize, |x| UNIT8[x as usize]);
+    }
+    width / BLOCK * BLOCK
 }
 
 /// [`yuv420_row_pair`] in blocks of `N` pixels (even).
@@ -159,13 +151,16 @@ pub fn rgba_to_yuv420(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut 
 /// BT.709 limited-range 4:2:0 planes at `bits` (8 or 10) from RGBA8 (2×2 chroma average;
 /// alpha ignored). Chroma planes are `ceil(w/2)` × `ceil(h/2)`.
 pub fn rgba_to_yuv420_bits(rgba: &[u8], w: usize, h: usize, bits: u8, y: &mut Vec<u16>, u: &mut Vec<u16>, v: &mut Vec<u16>) {
-    let scale = (1u32 << (bits - 8)) as f32;
-    if matches!(bits, 8 | 10) {
-        // Scale before rounding. Limited range stays inside both code spaces.
-        convert(rgba, w, h, y, u, v, |x| crate::whole(x * scale + 0.5) as u16);
-    } else {
-        let (lo, hi) = (scale, 254.0 * scale + (scale - 1.0));
-        convert(rgba, w, h, y, u, v, |x| (x * scale + 0.5).clamp(lo, hi) as u16);
+    // Keep the two movie scales constant inside each target-feature loop.
+    // Limited-range codes fit both depths. Scale before rounding.
+    match bits {
+        8 => convert(rgba, w, h, y, u, v, |x| crate::whole(x + 0.5) as u16),
+        10 => convert(rgba, w, h, y, u, v, |x| crate::whole(4.0 * x + 0.5) as u16),
+        _ => {
+            let scale = (1u32 << (bits - 8)) as f32;
+            let (lo, hi) = (scale, 254.0 * scale + (scale - 1.0));
+            convert(rgba, w, h, y, u, v, |x| (x * scale + 0.5).clamp(lo, hi) as u16);
+        }
     }
 }
 
@@ -327,11 +322,7 @@ fn over_pairs<T: Default + Copy + Send>(img: &crate::Image, bg: [f32; 3], dither
                 let src = &pair[start..start + len];
                 if dither {
                     for (i, (pixel, out)) in src.iter().zip(dst.as_chunks_mut::<4>().0).enumerate() {
-                        let k = 1.0 - pixel[3].clamp(0.0, 1.0);
-                        for c in 0..3 {
-                            out[c] = crate::dither_u8(pixel[c] + bg[c] * k, (x + i) as u32, (2 * cy + dy) as u32);
-                        }
-                        out[3] = 255;
+                        *out = crate::dither_over_at(*pixel, bg, (x + i) as u32, (2 * cy + dy) as u32);
                     }
                 } else {
                     crate::Pack::Over(bg).write(src, dst);
@@ -358,13 +349,27 @@ pub fn rgba_to_yuv420_mean(rgba: &[u8], w: usize, h: usize) -> Planes<u8> {
     let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     // (limited-range codes are in 16..=240, where adding half and truncating rounds)
     let code = |x: f32| crate::whole(x + 0.5) as u8;
-    p.y.par_chunks_mut(w * 2).zip(p.u.par_chunks_mut(cw).zip(p.v.par_chunks_mut(cw))).zip(px.par_chunks(w * 2)).for_each(|((yr, (ur, vr)), src)| {
+    // Each Rayon job can borrow its last converted pair. Output chunks are
+    // disjoint. The borrows end with the job. A single trailing row must
+    // form its own chroma even when it matches the preceding top row.
+    type Pair<'a> = (&'a [[u8; 4]], &'a [u8], &'a [u8], &'a [u8]);
+    let pairs = p.y.par_chunks_mut(w * 2).zip(p.u.par_chunks_mut(cw).zip(p.v.par_chunks_mut(cw))).zip(px.par_chunks(w * 2));
+    pairs.for_each_init(Option::<Pair<'_>>::default, |previous, ((yr, (ur, vr)), src)| {
+        if let Some((last, y, u, v)) = *previous
+            && yr.len() == y.len()
+            && src == last
+        {
+            yr.copy_from_slice(y);
+            ur.copy_from_slice(u);
+            vr.copy_from_slice(v);
+            return;
+        }
         for (y, p) in yr.iter_mut().zip(src) {
             *y = code(16.0 + 219.0 * luma(colour(p)));
         }
         let (top, bottom) = src.split_at(w);
         let bottom = if bottom.is_empty() { top } else { bottom };
-        for ((a, b), (u, v)) in top.chunks(2).zip(bottom.chunks(2)).zip(ur.iter_mut().zip(vr)) {
+        for ((a, b), (u, v)) in top.chunks(2).zip(bottom.chunks(2)).zip(ur.iter_mut().zip(vr.iter_mut())) {
             let mut mean = [0f32; 3];
             for p in [a.first(), a.last(), b.first(), b.last()].into_iter().flatten() {
                 for (m, c) in mean.iter_mut().zip(colour(p)) {
@@ -375,6 +380,7 @@ pub fn rgba_to_yuv420_mean(rgba: &[u8], w: usize, h: usize) -> Planes<u8> {
             *u = code(128.0 + 224.0 * ((mean[2] - l) / 1.8556));
             *v = code(128.0 + 224.0 * ((mean[0] - l) / 1.5748));
         }
+        *previous = Some((src, yr, ur, vr));
     });
     p
 }

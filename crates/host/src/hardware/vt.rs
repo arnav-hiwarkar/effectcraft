@@ -5,6 +5,28 @@ use effectcraft_helper_host::video::vt::Calibration;
 
 use super::*;
 
+// H.264, HEVC and Main10 compete for the same video engine. This limit
+// also covers probes, before a job exists. A nested export must never
+// wait for the outer export to release its session.
+static VIDEO_BUSY: AtomicBool = AtomicBool::new(false);
+
+pub(super) struct VideoPermit;
+
+impl VideoPermit {
+    pub(super) fn acquire() -> Result<Self, HardwareRefusal> {
+        VIDEO_BUSY
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map(|_| Self)
+            .map_err(|_| HardwareRefusal::Declined("VideoToolbox video engine already reserved".into()))
+    }
+}
+
+impl Drop for VideoPermit {
+    fn drop(&mut self) {
+        VIDEO_BUSY.store(false, Ordering::Release);
+    }
+}
+
 impl VideoAdapter {
     /// Parse the operator's inline JSON after `--video-helper vt-rate-v1=`.
     /// See `docs/tessera/proc-vt-intent.md` for the table format.
@@ -78,6 +100,7 @@ impl VideoHelperEncoder {
         }
         let point = select(points, r)?;
         let argument = point.argument().map_err(HardwareRefusal::Declined)?;
+        let permit = VideoPermit::acquire()?;
         let mut command = (adapter.command)();
         command.arg(&argument);
         let mut helper = VideoHelper::start_adapter(command, self.options, by, stop).map_err(|e| adapter.refusal(e))?;
@@ -109,8 +132,8 @@ impl VideoHelperEncoder {
         } else {
             format!("VideoToolbox (hardware and VT rate v1 settings reported by helper, prepared {plan})")
         };
-        let probe = Some(super::EncoderProbe { checked_packets: None, delay_bound_frames: opened.delay });
-        Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: None, probe })
+        let probe = Some(EncoderProbe { checked_packets: None, delay_bound_frames: opened.delay });
+        Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: None, probe, hold: None, video: Some(permit) })
     }
 }
 
@@ -119,6 +142,18 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn nested_video_reservation_declines_and_teardown_returns_it() -> Result<(), String> {
+        let outer = VideoPermit::acquire().unwrap();
+        let mut trial = adapter(json!([calibration()]))?;
+        trial.command = Box::new(|| panic!("a nested export started a second VT probe"));
+        let encoder = VideoHelperEncoder::from_adapters(vec![trial])?;
+        assert!(matches!(encoder.open(&request(), None), Err(HardwareRefusal::Declined(why)) if why.contains("already reserved")));
+        drop(outer);
+        assert!(VideoPermit::acquire().is_ok());
+        Ok(())
+    }
 
     fn request() -> HardwareRequest {
         HardwareRequest {
