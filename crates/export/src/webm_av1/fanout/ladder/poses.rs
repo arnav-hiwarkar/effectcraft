@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use effectcraft_raster::yuv::{Frame420, Planes};
 use effectcraft_render::memory::MemoryHolder;
+use effectcraft_render::reads::ReadFiles;
 
-use super::{Cx, Phase, LadderInput, Pixels, Scale, Scaled, stopped};
+use super::{Cx, LadderInput, Phase, Pixels, Scale, Scaled, stopped};
 use crate::cert::ExactBatch;
 use crate::reuse::Reservation;
 
@@ -16,6 +17,7 @@ const MAX_BYTES: usize = 32 << 20;
 
 struct Saved {
     frame: u64,
+    files: Option<ReadFiles>,
     leader: Arc<Pixels>,
     scales: Vec<Arc<Scaled>>,
     bytes: usize,
@@ -79,8 +81,11 @@ impl Poses {
         self.owners.get((first - self.start) as usize).copied()
     }
 
-    pub(super) fn restore(&mut self, owner: u64, scales: &mut [Scale]) -> Option<Arc<Pixels>> {
+    pub(super) fn restore(&mut self, job: &Cx, owner: u64, first: u64, scales: &mut [Scale]) -> Option<Arc<Pixels>> {
         let saved = self.saved.iter().find(|s| s.frame == owner && s.scales.len() == scales.len())?;
+        if let Some(kept) = job.kept.get() {
+            kept.note(first, saved.files.clone()?);
+        }
         // Scale order is immutable. The only layout change is suffix removal,
         // which clears the entire dictionary before releasing its permits.
         for (scale, pixels) in scales.iter_mut().zip(&saved.scales) {
@@ -90,11 +95,18 @@ impl Poses {
         Some(Arc::clone(&saved.leader))
     }
 
-    pub(super) fn save(&mut self, owner: u64, first: u64, leader: &Arc<Pixels>, scales: &[Scale]) {
+    pub(super) fn save(&mut self, job: &Cx, owner: u64, first: u64, leader: &Arc<Pixels>, scales: &[Scale]) {
         let next = (first - self.start) as usize + 1;
         if self.saved.len() == LIMIT || !self.owners[next..].contains(&owner) {
             return;
         }
+        // Only a known, complete generated draw can stand in for a later
+        // logged frame. Preserve the original cache generation on every hit.
+        let files = match job.kept.get() {
+            Some(kept) if kept.self_contained(first) => kept.files(first),
+            Some(_) => return,
+            None => None,
+        };
         let followers: Vec<_> = scales.iter().map(|s| Arc::clone(&s.pixels)).collect();
         let overhead = size_of::<Saved>() + followers.capacity() * size_of::<Arc<Scaled>>();
         let Some(initial) = storage(leader).and_then(|bytes| bytes.checked_add(overhead)) else { return };
@@ -107,7 +119,7 @@ impl Poses {
         }) else { return };
         let used: usize = self.saved.iter().map(|s| s.bytes).sum();
         let Some(grant) = Reservation::admit(bytes, Some(self.budget.saturating_sub(used))) else { return };
-        self.saved.push(Saved { frame: owner, leader: Arc::clone(leader), scales: followers, bytes, _grant: grant });
+        self.saved.push(Saved { frame: owner, files, leader: Arc::clone(leader), scales: followers, bytes, _grant: grant });
     }
 }
 

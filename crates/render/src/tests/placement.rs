@@ -1628,7 +1628,170 @@ fn a_layer_out_of_sight_is_left_out_unless_its_effects_or_motion_reach_the_frame
     }
 }
 
-/// A full-canvas clip forces an independently placed white adjustment foot.
+/// Exports always have an expression host. What is left out goes by whether an unseen comp or matte has
+/// an expression, not by the host.
+#[test]
+fn an_expression_host_keeps_only_unseen_layers_that_could_use_it() {
+    struct Same;
+    impl crate::ExprHost for Same {
+        fn eval(&self, _: &EvalCtx, _: &effectcraft_project::Layer, _: &effectcraft_project::Property, value: &Value) -> Result<Value, String> {
+            Ok(value.clone())
+        }
+    }
+    let expression = |l: &mut effectcraft_project::Layer| {
+        let text = "value".into();
+        l.props.prop_mut("transform/opacity").unwrap().expr = Some(effectcraft_project::Expression { text, enabled: true });
+    };
+    for (in_comp, in_matte) in [(false, false), (true, false), (false, true)] {
+        let (mut p, cid, comp) = setup();
+        let mut deepest = Comp::new(40, 30, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        let mut card = solid(&mut p, &comp, [0.2, 0.9, 0.4], 40, 30);
+        if in_comp {
+            expression(&mut card);
+        }
+        deepest.layers.push(card);
+        let item = p.add_item("Deepest", Label::Red, None, ItemKind::Comp(deepest.into()));
+        let mut inner = Comp::new(40, 30, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        inner.layers.push(build::layer(&mut p, &comp, "Deepest", LayerSource::Comp { item }, (40, 30), None));
+        let item = p.add_item("Inner", Label::Red, None, ItemKind::Comp(inner.into()));
+        let mut matte = solid(&mut p, &comp, [1.0; 3], 20, 20);
+        matte.switches.video = false;
+        if in_matte {
+            expression(&mut matte);
+        }
+        let mut pre = build::layer(&mut p, &comp, "Pre", LayerSource::Comp { item }, (40, 30), None);
+        pre.track_matte = Some(effectcraft_project::TrackMatte { layer: matte.id, kind: effectcraft_project::MatteKind::Alpha });
+        let mut far = pre.clone();
+        far.id = effectcraft_project::LayerId(p.next_id);
+        p.next_id += 1;
+        far.props.prop_mut("transform/position").unwrap().value = Value::Vec3([-900.0, 50.0, 0.0]);
+        let cover = solid(&mut p, &comp, [0.25, 0.5, 0.75], 200, 100);
+        p.comp_mut(cid).unwrap().layers.extend([matte, far, cover, pre]);
+        let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        r.expr = Some(&Same);
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+        let left_out = !in_comp && !in_matte;
+        assert_eq!(r.covered_below(&ctx, &r.visible_layers(&ctx), (200, 100)), usize::from(left_out), "{in_comp} {in_matte}");
+        assert_eq!(r.out_of_sight(&ctx, &ctx.comp.layers[1], (200, 100)), left_out, "{in_comp} {in_matte}");
+        assert_eq!(r.comp_frame_cpu(cid, Tick::ZERO).data, every_layer_drawn(&p, cid, Tick::ZERO).data);
+    }
+}
+
+/// A strict export fails on a movie it can't read, not on a still: only a comp with a movie, its own or a
+/// proxy's, is drawn where nothing of it shows.
+#[test]
+fn a_strict_export_leaves_out_an_unseen_comp_of_stills_but_not_of_movies() {
+    use effectcraft_project::{Footage, FootageKind, Proxy};
+    for (kind, proxy, left_out) in [(FootageKind::Still, false, true), (FootageKind::Video, false, false), (FootageKind::Still, true, false)] {
+        let (mut p, cid, comp) = setup();
+        let clip = |path: &str, kind| Footage {
+            path: path.into(),
+            kind,
+            has_video: true,
+            width: 40,
+            height: 30,
+            duration: comp.duration,
+            frame_rate: comp.frame_rate,
+            ..Default::default()
+        };
+        let photo = p.add_item("Photo", Label::Aqua, None, ItemKind::Footage(clip("photo", kind)));
+        let mut inner = Comp::new(40, 30, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        inner.layers.push(build::layer(&mut p, &comp, "Photo", LayerSource::Footage { item: photo }, (40, 30), None));
+        let item = p.add_item("Inner", Label::Red, None, ItemKind::Comp(inner.into()));
+        if proxy {
+            p.item_mut(photo).unwrap().proxy = Some(Box::new(Proxy { footage: clip("proxy.mp4", FootageKind::Video), enabled: true }));
+        }
+        let mut pre = build::layer(&mut p, &comp, "Pre", LayerSource::Comp { item }, (40, 30), None);
+        pre.props.prop_mut("transform/position").unwrap().value = Value::Vec3([-900.0, 50.0, 0.0]);
+        p.comp_mut(cid).unwrap().layers.push(pre);
+        let failure = Default::default();
+        let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        r.vector_failure = Some(&failure);
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+        assert_eq!(r.out_of_sight(&ctx, &ctx.comp.layers[0], (200, 100)), left_out, "{kind:?}, proxy: {proxy}");
+        r.comp_frame_cpu(cid, Tick::ZERO);
+        assert_eq!(failure.get().is_none(), left_out, "{kind:?}, proxy: {proxy}");
+    }
+}
+
+#[test]
+fn a_still_grade_joins_the_run_but_a_shutter_crossing_the_same_pose_needs_coverage() {
+    use crate::canvas::Canvas;
+
+    let (mut p, cid, mut comp) = setup();
+    comp.enable_motion_blur = true;
+    comp.shutter_angle = 360.0;
+    comp.shutter_phase = 0.0;
+    let mut grade = solid(&mut p, &comp, [1.0; 3], 200, 100);
+    grade.switches.adjustment = true;
+    grade.switches.motion_blur = true;
+    add_effect_200(&mut p, &mut grade, "ec.channel.invert", &[]);
+    let mut moving = grade.clone();
+    moving.props.prop_mut("transform/position").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Vec3([100.0, 50.0, 0.0])),
+        Keyframe::new(comp.frame_duration(), Value::Vec3([124.0, 50.0, 0.0])),
+    ];
+    comp.layers.push(grade.clone());
+    *p.comp_mut(cid).unwrap() = comp;
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let below = crate::Image::filled(200, 100, [0.2, 0.3, 0.4, 1.0]);
+    let mut canvas = Canvas::of(below.clone());
+    assert_eq!(r.draw_adjustment_run(&ctx, &[&grade, &moving], &mut canvas), 1);
+    let mut expected = below.clone();
+    grade.switches.motion_blur = false;
+    r.draw_layer(&ctx, &grade, &mut expected, false);
+    assert_ne!(expected, below);
+    assert_eq!(canvas.finish(), expected);
+    let mut crossed = below;
+    r.draw_layer(&ctx, &moving, &mut crossed, false);
+    assert_ne!(crossed.get(0, 50), expected.get(0, 50));
+}
+
+#[test]
+fn pointwise_adjustment_keeps_a_tile_and_samples_coverage_in_canvas_coordinates() {
+    use crate::canvas::{Canvas, PointPixels};
+
+    let (mut p, cid, comp) = setup();
+    let mut provider = solid(&mut p, &comp, [0.2, 0.65, 0.4], 13, 9);
+    provider.switches.video = false;
+    provider.props.prop_mut("transform/position").unwrap().value = Value::Vec3([127.25, 34.75, 0.0]);
+    let id = provider.id;
+    let mut grade = solid(&mut p, &comp, [0.0; 3], 200, 100);
+    grade.switches.adjustment = true;
+    grade.switches.motion_blur = true;
+    add_effect_200(&mut p, &mut grade, "ec.channel.invert", &[]);
+    p.comp_mut(cid).unwrap().enable_motion_blur = true;
+    p.comp_mut(cid).unwrap().layers.extend([grade.clone(), provider]);
+    let clip = crate::color::PxRect { x0: 107, y0: 21, x1: 154, y1: 54 };
+    let full = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let partial = Renderer { clip: Some(clip), ..full };
+    let ctx = full.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let mut backdrop = crate::Image::new(200, 100);
+    for (i, px) in backdrop.data.iter_mut().enumerate() {
+        *px = [(i % 97) as f32 / 200.0, 0.2, 0.4, 0.7];
+    }
+    let base = backdrop.crop(107, 21, 47, 33);
+    for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+        grade.track_matte = Some(TrackMatte { layer: id, kind });
+        let coverage = partial.make_adjustment_matte(&ctx, &grade, (200, 100)).unwrap();
+        assert!(coverage.image.data.len() < base.data.len() / 2);
+        let mut expected = backdrop.clone();
+        full.draw_layer(&ctx, &grade, &mut expected, false);
+        let expected = expected.crop(107, 21, 47, 33);
+        assert_ne!(expected, base);
+        let mut tile = Canvas::clipped(200, 100, clip);
+        let (_, PointPixels::Floats(rows)) = tile.point_pixels(Some(clip)) else { panic!("expected float rows") };
+        rows.copy_from_slice(&base.data);
+        partial.draw_layer_reusing(&ctx, &grade, &mut tile, false, &mut None);
+        assert_eq!(tile.point_pixels(Some(clip)).0, Some(clip));
+        let got = tile.finish_part(clip);
+        assert_eq!(got.data.len(), expected.data.len());
+        assert!(got.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?}");
+    }
+}
+
+/// An inert mask forces an independently placed white adjustment foot.
 /// Compare it with the compact inverse, including rows wholly above/below
 /// the stored pixels and the first unmasked pixel to the right.
 #[test]
@@ -1645,9 +1808,11 @@ fn inverted_adjustment_patch_keeps_both_opaque_margins_without_a_canvas_allocati
     let mut spatial = point.clone();
     add_effect_200(&mut p, &mut point, "ec.channel.invert", &[]);
     add_effect_200(&mut p, &mut spatial, "ec.blur.gaussian", &[("blurriness", Value::Scalar(4.0))]);
+    let inert = build::mask(&mut Ids(&mut p.next_id), "Mask", ShapePath::rect([4.0, 6.0], 2.0, 3.0), MaskMode::None, [0; 3]);
+    p.comp_mut(cid).unwrap().enable_motion_blur = true;
     p.comp_mut(cid).unwrap().layers.extend([provider, point.clone()]);
-    let compact = Renderer::new(&p, &NoFootage, Default::default());
-    let full = Renderer { clip: Some(crate::color::PxRect { x0: 0, y0: 0, x1: 200, y1: 100 }), ..Renderer::new(&p, &NoFootage, Default::default()) };
+    let compact = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let full = Renderer { clip: Some(crate::color::PxRect { x0: 0, y0: 0, x1: 200, y1: 100 }), ..compact };
     let mut backdrop = crate::Image::new(200, 100);
     for (i, p) in backdrop.data.iter_mut().enumerate() {
         let v = (i * 73 % 1024) as f32 / 1023.0;
@@ -1658,8 +1823,11 @@ fn inverted_adjustment_patch_keeps_both_opaque_margins_without_a_canvas_allocati
         for kind in [MatteKind::AlphaInverted, MatteKind::LumaInverted] {
             for layer in [&mut point, &mut spatial] {
                 layer.track_matte = Some(TrackMatte { layer: id, kind });
+                layer.switches.motion_blur = true;
+                let mut reference = layer.clone();
+                reference.props.sub_mut("masks").unwrap().children.push(inert.clone().into());
                 let sparse = compact.make_adjustment_matte(&ctx, layer, (200, 100)).unwrap();
-                let dense = full.make_adjustment_matte(&ctx, layer, (200, 100)).unwrap();
+                let dense = full.make_adjustment_matte(&ctx, &reference, (200, 100)).unwrap();
                 assert_eq!(dense.image.data.len(), backdrop.data.len());
                 assert!(sparse.image.data.capacity() < dense.image.data.len() / 10);
                 assert_eq!(sparse.image.is_empty(), time != Tick::ZERO);
@@ -1667,7 +1835,8 @@ fn inverted_adjustment_patch_keeps_both_opaque_margins_without_a_canvas_allocati
                     layer.blend_mode = mode;
                     let (mut actual, mut expected) = (backdrop.clone(), backdrop.clone());
                     compact.draw_layer(&ctx, layer, &mut actual, false);
-                    full.draw_layer(&ctx, layer, &mut expected, false);
+                    reference.blend_mode = mode;
+                    full.draw_layer(&ctx, &reference, &mut expected, false);
                     assert_ne!(expected, backdrop);
                     assert!(
                         actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),

@@ -21,9 +21,37 @@ fn put(px: &mut Px, g: [f32; 3], ga: f32, blend_orig: f32) {
     }
 }
 
-fn gradient_ramp(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let s = b.to_px(ctx.params.v2("start"));
-    let e = b.to_px(ctx.params.v2("end"));
+fn gradient_ramp(ctx: &EffectCtx, b: Buf) -> Buf {
+    ramp_at(ctx, b, [0, 0])
+}
+
+/// Apply the same ramp as on a covered layer, omitting only transparent
+/// margins. The caller keeps the cover's grid phase and exact offset.
+pub fn gradient_ramp_window(ctx: &EffectCtx, mut b: Buf) -> Buf {
+    let Some((x, y, _, _)) = crate::cover_plan(b.offset, b.scale, ctx.layer_size, b.img.width, b.img.height) else {
+        return gradient_ramp(ctx, b);
+    };
+    // Leave ample headroom for squared distances, colour differences and
+    // blends. Inf * 0 in an omitted margin would not be transparent black.
+    let p = ctx.params;
+    let safe = ["start", "end"].iter().all(|id| p.v2(id).iter().all(|v| (v * b.scale).abs() <= 1e100))
+        && ["startColor", "endColor"].iter().all(|id| p.color(id).iter().all(|v| v.abs() <= 1e15))
+        && p.f("blend").abs() <= 1e15
+        && p.f("scatter").abs() <= 1e15;
+    if !safe {
+        b.cover(ctx.layer_size);
+        return gradient_ramp(ctx, b);
+    }
+    ramp_at(ctx, b, [x, y])
+}
+
+fn ramp_at(ctx: &EffectCtx, mut b: Buf, [left, top]: [u32; 2]) -> Buf {
+    // Form the covered offset before adding the scaled endpoint, exactly
+    // as Buf::cover followed by Buf::to_px does. Scatter uses that grid too.
+    let offset = [b.offset[0] + f64::from(left), b.offset[1] + f64::from(top)];
+    let point = |[x, y]: [f64; 2]| (x * b.scale + offset[0], y * b.scale + offset[1]);
+    let s = point(ctx.params.v2("start"));
+    let e = point(ctx.params.v2("end"));
     let c0 = ctx.params.color("startColor");
     let c1 = ctx.params.color("endColor");
     let radial = ctx.params.e("shape") == 1;
@@ -34,10 +62,11 @@ fn gradient_ramp(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let seed = ctx.seed;
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
-            let (vx, vy) = (x as f64 + 0.5 - s.0, y as f64 + 0.5 - s.1);
+            let (x, y) = (x as u32 + left, y as u32 + top);
+            let (vx, vy) = (f64::from(x) + 0.5 - s.0, f64::from(y) + 0.5 - s.1);
             let mut t = if radial { ((vx * vx + vy * vy) / len2).sqrt() } else { (vx * dx + vy * dy) / len2 } as f32;
             if scatter > 0.0 {
-                t += (effectcraft_raster::hash_noise(x as u32, y as u32, seed) - 0.5) * scatter;
+                t += (effectcraft_raster::hash_noise(x, y, seed) - 0.5) * scatter;
             }
             let t = t.clamp(0.0, 1.0);
             let c = [c0[0] + (c1[0] - c0[0]) * t, c0[1] + (c1[1] - c0[1]) * t, c0[2] + (c1[2] - c0[2]) * t];

@@ -73,6 +73,7 @@ impl Renderer<'_> {
     pub fn can_clip_solid_matte(&self, id: ItemId) -> bool {
         let Some(comp) = self.project.comp(id) else { return false };
         if !(2..=3).contains(&comp.layers.len())
+            || self.proxy_for(id).is_some()
             || self.opts.backend != crate::Backend::Cpu
             || self.clip.is_some()
             || self.part.is_some()
@@ -215,6 +216,7 @@ impl Renderer<'_> {
         let comp = self.project.comp(id)?;
         if !(2..=3).contains(&comp.layers.len())
             || !comp.layers.iter().any(|l| l.track_matte.is_some())
+            || self.proxy_for(id).is_some()
             || self.clip.is_some()
             || self.part.is_some()
             || self.profile.is_some()

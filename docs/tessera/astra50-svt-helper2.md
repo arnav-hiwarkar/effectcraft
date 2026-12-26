@@ -220,13 +220,13 @@ For a Linux AV1 MP4 bitrate job, select
 `--video-helper svt-shm-p8-hold@sha256:HEX=/opt/enc/effectcraft-svt`
 with the full digest of the trusted SVT1 binary. Compare with
 `svt-shm-p8` using the same pin. This changes the encoded stream.
-Use a strict CPU render with one unchanging composition, no per-frame
-timing capture, even dimensions and limited-range Rec.709 I420. For
+Use strict footage with one unchanging composition, even dimensions
+and limited-range Rec.709 I420. For
 example, request 600 frames and key spacing 24. A successful run should
 report 24 replayed groups (576 frames) in addition to the original group.
-The startup hint scans at most 600 frames. Missing proof, partial groups
-and incompatible requests decline before opening this helper. Normal
-adapter selection can then continue. No changes to the existing presets.
+The startup hint scans at most 600 frames per candidate renderer.
+Missing proof, partial groups and incompatible requests decline before
+opening the whole-group helper. Normal adapter selection can then continue.
 
 The host sends the original key interval as the SVT1 frame count and
 checks the same probe and display geometry as P8. It reads fresh input
@@ -247,3 +247,34 @@ insufficient budget, stale generation and a last-byte chroma change.
 The independent SVT wire exercise compares concatenated closed groups
 with separate libdav1d decodes. Both are source additions only. Actual
 SVT output, end-to-end wall, playback, audio sync and BD remain unmeasured.
+
+### Short or uneven static cards
+
+Select `--video-helper svt-shm-p8-card@sha256:HEX=/opt/enc/effectcraft-svt`
+for 4–600 frames at key spacing of at least two. This opt-in uses the same
+pinned SVT1 binary. It can insert more keys and reset rate history more
+often, so compare quality and size with ordinary P8. It caps the group at
+24 pictures, the requested maximum spacing and half the movie length,
+whichever is shortest. It prefers the largest divisor above half that cap.
+Without one, it uses the cap and takes a prefix of the drained group for
+the last few displayed pictures. An 11-frame card at automatic spacing
+and 30 fps uses two groups of five and a final key. A 599-frame card
+uses a seed of 24, 23 complete replays and 23 prefix frames. Counting
+the startup probe, that second case models 25 encoder inputs versus 600.
+
+The payload check counts the actual repeated prefix, including the extra
+key. A seed can fit its budget and still fail this second check. A failure
+after submission aborts the staged file. Check the reported interval,
+complete replays and prefix length against the sync table. Seek every
+group, especially a one-picture tail. The independent wire exercise
+compares the last group with a cold decoder and the original seed.
+
+Both static recipes open before the automatic compositor timing probe.
+For a settled renderer, check all progressive samples with that renderer.
+Short undecided jobs use the GPU candidate selected by the ordinary
+under-12-frame rule. Longer undecided jobs must pass separately on both
+possible winners. No preflight commits the choice or skips frame logging.
+The host verifies final packed planes regardless of renderer. Nested
+compositions still need valid picture keys through their dependencies.
+A 16- or 32-bpc project may deliver 8-bit output. True 10-bit output,
+alpha, odd dimensions and unverified footage remain outside this recipe.
