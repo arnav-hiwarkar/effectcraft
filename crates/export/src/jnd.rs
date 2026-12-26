@@ -30,6 +30,7 @@ pub enum Decline {
     Allocation,
     UnknownCost,
     InsufficientBudget,
+    AlreadyAllocated,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +158,7 @@ pub struct Budget {
     rewrites: u64,
     affine: u64,
     qp: u64,
+    whole_movie: bool,
     previous: Option<FrameKey>,
     continuous: u8,
 }
@@ -164,7 +166,7 @@ pub struct Budget {
 impl Budget {
     /// One unit buys one QP step in one block of one output frame.
     pub fn new(units: u64) -> Self {
-        Self { remaining: units, rewrites: 0, affine: 0, qp: 0, previous: None, continuous: 0 }
+        Self { remaining: units, rewrites: 0, affine: 0, qp: 0, whole_movie: false, previous: None, continuous: 0 }
     }
 
     pub fn remaining(&self) -> u64 {
@@ -203,6 +205,9 @@ impl Budget {
             Backend::Analysis => {}
             Backend::VideoToolbox | Backend::Other => return Err(Decline::Unsupported(backend)),
             Backend::CraftSoftware | Backend::SvtAv1 | Backend::LibAom | Backend::Nvenc => return Err(Decline::UnvalidatedMapping(backend)),
+        }
+        if self.whole_movie {
+            return Err(Decline::AlreadyAllocated);
         }
         let (cols, rows) = key.grid()?;
         let count = (cols * rows) as usize;
@@ -288,5 +293,47 @@ fn apportion(deltas: &mut [i8], cost: u64, requested: u64) {
         let next = prefix * cost / requested;
         *delta = (next - assigned) as i8;
         assigned = next;
+    }
+}
+
+// A shot setting reaches every block. Once one block vetoes the increase,
+// only structural and sample validation remain necessary for that shot.
+impl Scene<'_> {
+    pub(crate) fn uniform_cap(&self, picture: &Frame420, previous_cap: u8, transitions: u8) -> Result<u8, Decline> {
+        let key = self.key;
+        let (cols, rows) = key.grid()?;
+        if self.blocks.len() != (cols * rows) as usize {
+            return Err(Decline::IncompleteScene);
+        }
+        if !picture.fits(key.width, key.height) {
+            return Err(Decline::InvalidPlane);
+        }
+        if let Frame420::Bits10(p) = picture
+            && p.y.iter().chain(&p.u).chain(&p.v).any(|&sample| sample > 1023)
+        {
+            return Err(Decline::InvalidPlane);
+        }
+        let mut cap = previous_cap;
+        for (i, block) in self.blocks.iter().enumerate() {
+            if cap == 0 || block.class.cap() == 0 {
+                return Ok(0);
+            }
+            let variance = luma_variance(picture, key, i as u32 % cols * BLOCK, i as u32 / cols * BLOCK)?;
+            cap = cap.min(block.delta(variance, self.viewing, transitions >= CUT_GUARD) as u8);
+        }
+        Ok(cap)
+    }
+}
+
+impl Budget {
+    // Whole-movie selection and individual frame proposals are exclusive.
+    pub(crate) fn reserve_movie(&mut self, cost: u64) -> Result<(), Decline> {
+        if self.whole_movie || self.previous.is_some() {
+            return Err(Decline::AlreadyAllocated);
+        }
+        self.remaining = self.remaining.checked_sub(cost).ok_or(Decline::InsufficientBudget)?;
+        self.qp += cost;
+        self.whole_movie = true;
+        Ok(())
     }
 }
