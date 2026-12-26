@@ -76,3 +76,25 @@ fn choose(motion: Result<bool, &'static str>, pixels: f64, workers: usize, kbps:
     };
     Decision { preset, scene, reason, workers, pixels_per_worker, bits_per_pixel }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_worker_capacity_and_rate_can_each_veto_speed() {
+        let hd = 1920.0 * 1080.0 * 30.0;
+        let cards = |moving, workers, kbps| choose(Ok(moving), hd, workers, kbps, 180).preset;
+        assert_eq!(cards(false, 2, 10_000), H264Preset::Speed);
+        assert_eq!(cards(false, 8, 10_000), H264Preset::Balanced);
+        assert_eq!(cards(false, 2, 2_000), H264Preset::Balanced);
+        assert_eq!(cards(true, 2, 10_000), H264Preset::Balanced);
+        assert_eq!(cards(true, 2, 20_000), H264Preset::Speed);
+        assert_eq!(cards(true, 4, 20_000), H264Preset::Balanced);
+
+        let uhd = hd * 4.0;
+        assert_eq!(choose(Ok(false), uhd, 8, 40_000, 180).preset, H264Preset::Speed);
+        assert_eq!(choose(Err("title"), uhd, 1, 100_000, 180).preset, H264Preset::Balanced);
+        assert_eq!(choose(Ok(false), uhd, 1, 100_000, 1).preset, H264Preset::Balanced);
+    }
+}

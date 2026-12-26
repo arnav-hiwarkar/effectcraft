@@ -633,3 +633,49 @@ fn repeat_movie_will_not_substitute_eight_bit_groups_for_main10() {
         assert!(render(Some(&cache)) == (reference, FRAMES));
     }
 }
+
+#[test]
+fn auto_h264_shares_only_the_selected_presets_history() {
+    use effectcraft_export::render_queue::H264Preset;
+
+    // One slice even on a large runner. Enough pixels per second to
+    // exercise Speed without encoding a long movie or mocking the pool.
+    let (mut p, comp) = crate::support::project(None);
+    let scene = p.comp_mut(comp).unwrap();
+    scene.width = 4096;
+    scene.height = 64;
+    scene.layers[0].in_point = Tick::ZERO;
+    let rate = FrameRate::new(60, 1);
+    let time_span = TimeSpan::Custom { start: Tick::ZERO, end: rate.tick_of(5) };
+    let settings = RenderSettings { time_span, frame_rate: Some(rate), ..Default::default() };
+    let dir = tempfile::tempdir().unwrap();
+    let cache = DiskCache::open(dir.path().join("cache"), 1 << 26).unwrap();
+    let path = dir.path().join("result.mp4");
+    let run = |h264_preset, kept| {
+        let output = OutputModule { h264_preset, bitrate_kbps: 8000, ..OutputModule::for_format(OutputFormat::H264) };
+        let job = Job {
+            project: &p,
+            footage: &MediaPool::new(),
+            expr: None,
+            accel: None,
+            comp,
+            settings: &settings,
+            output: &output,
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, kept, ..Default::default() },
+        };
+        let report = export(&job, &mut |_| true).unwrap();
+        cache.flush();
+        (std::fs::read(&path).unwrap(), report.timing)
+    };
+    let (speed, _) = run(H264Preset::Speed, None);
+    let (balanced, _) = run(H264Preset::Balanced, Some(cache.as_ref()));
+    let (auto, decision) = run(H264Preset::Auto, Some(cache.as_ref()));
+    assert!(decision.encoder.contains("Auto chose Speed") && decision.encoder.contains("no B-frames"), "{decision:?}");
+    assert_eq!(decision.reused_frames, 0);
+    assert!(auto == speed && auto != balanced);
+    let (replayed, repeat) = run(H264Preset::Speed, Some(cache.as_ref()));
+    assert!(replayed == speed && repeat.reused_frames == decision.frames);
+}
