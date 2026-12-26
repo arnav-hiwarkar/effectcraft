@@ -29,7 +29,8 @@ pub struct Slot {
     pub out: Region,
 }
 
-/// `offset` is from the start of the file, `size` is in samples, `len` is `stride × size[1]` bytes.
+/// `offset` is from the start of the file, `size` is in samples, `stride` is in bytes per row.
+/// `len` is `stride × size[1]` bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plane {
     pub offset: u64,
@@ -62,6 +63,54 @@ pub enum Codec {
     Hevc,
 }
 
+/// Tightly packed Y, U, V in one input slot. Offsets here are relative to its start.
+#[derive(Clone, Copy)]
+pub(super) struct PictureLayout {
+    pub bit_depth: u8,
+    pub len: u64,
+    planes: [Plane; 3],
+}
+
+impl PictureLayout {
+    pub fn new(codec: Codec, profile: &str, width: u32, height: u32) -> Result<Self, String> {
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(format!("{width}×{height} is not an even size"));
+        }
+        let (bit_depth, bytes) = match (codec, profile) {
+            (Codec::Hevc, "main10") => (10, 2),
+            (Codec::H264, "main10") => return Err("the main10 profile requires HEVC".into()),
+            _ => (8, 1),
+        };
+        let stride = width.checked_mul(bytes).ok_or("the picture stride is too large")?;
+        let luma = u64::from(stride) * u64::from(height);
+        let len = luma.checked_add(luma / 2).ok_or("the picture is too large")?;
+        let y = Plane { offset: 0, stride, size: [width, height], len: luma };
+        let u = Plane { offset: luma, stride: stride / 2, size: [width / 2, height / 2], len: luma / 4 };
+        let v = Plane { offset: luma + u.len, ..u };
+        Ok(Self { bit_depth, len, planes: [y, u, v] })
+    }
+
+    pub fn samples(&self) -> [u64; 3] {
+        self.planes.map(|p| u64::from(p.size[0]) * u64::from(p.size[1]))
+    }
+
+    pub fn at(&self, input: Region) -> Option<[Plane; 3]> {
+        input.end()?;
+        if self.len > input.len {
+            return None;
+        }
+        Some(self.planes.map(|p| Plane { offset: input.offset + p.offset, ..p }))
+    }
+}
+
+fn default_depth() -> u8 {
+    8
+}
+
+fn is_default_depth(depth: &u8) -> bool {
+    *depth == default_depth()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EncodeOpen {
     pub job: u64,
@@ -75,6 +124,9 @@ pub struct EncodeOpen {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vt_quality_permille: Option<u16>,
     pub profile: String,
+    /// Original v1 requests omit this field. Main10 uses low-aligned little-endian u16 samples.
+    #[serde(default = "default_depth", skip_serializing_if = "is_default_depth")]
+    pub bit_depth: u8,
     pub keyint: u32,
     pub colour: Colour,
     pub slots: Vec<Slot>,
@@ -276,11 +328,13 @@ mod tests {
             bitrate_kbps: 15_000,
             vt_quality_permille: None,
             profile: "high".into(),
+            bit_depth: 8,
             keyint: 60,
             colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
             slots: vec![slot],
         });
         let line = request_line(&open).unwrap();
+        assert!(!line.contains("bit_depth"));
         for part in [r#""op":"encode.open""#, r#""codec":"h264""#, r#""range":"limited""#, r#""in":{"offset":0,"len":3110400}"#] {
             assert!(line.contains(part), "{part} missing from {line}");
         }

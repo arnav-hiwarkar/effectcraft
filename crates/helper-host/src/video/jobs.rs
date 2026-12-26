@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
-use super::wire::{EncodeOpen, ErrorCode, PacketRef, Region, Slot, VideoReply};
+use super::wire::{EncodeOpen, ErrorCode, PacketRef, PictureLayout, Region, Slot, VideoReply};
 
 pub const MAX_FRAMES_IN_FLIGHT: usize = 8;
 
@@ -141,6 +141,13 @@ impl Jobs {
         let id = self.next;
         let msg = make(id);
         check_slots(&msg.slots)?;
+        let picture = PictureLayout::new(msg.codec, &msg.profile, msg.width, msg.height).map_err(SendError::BadRegion)?;
+        if picture.bit_depth != msg.bit_depth {
+            return Err(SendError::BadRegion("the bit depth does not match the encoder profile".into()));
+        }
+        if msg.slots.iter().any(|slot| picture.at(slot.input).is_none()) {
+            return Err(SendError::BadRegion("an input slot cannot hold the whole picture".into()));
+        }
         self.next = id.checked_add(1).ok_or_else(|| SendError::BadRegion("job ids are used up".into()))?;
         let job = Job {
             phase: Phase::Opening,
@@ -425,6 +432,7 @@ mod tests {
             bitrate_kbps: 15_000,
             vt_quality_permille: None,
             profile: "high".into(),
+            bit_depth: 8,
             keyint: 60,
             colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
             slots,
@@ -678,6 +686,22 @@ mod tests {
         let (mut jobs, id) = ready(1, 0);
         let err = VideoReply::Error { job: id, frame: None, code: ErrorCode::Encoder, message: String::new() };
         assert!(is_break(&jobs.receive(&err)));
+    }
+
+    #[test]
+    fn main10_needs_the_matching_depth_and_room_for_both_bytes_of_every_sample() {
+        let mut jobs = Jobs::new(1);
+        let mut msg = open_msg(1, slots(1));
+        msg.codec = Codec::Hevc;
+        msg.profile = "main10".into();
+        let full = Slot { input: Region { offset: 0, len: 2 * PICTURE }, out: Region { offset: 2 * PICTURE, len: OUT } };
+        msg.slots = vec![full];
+        assert!(matches!(jobs.open(|_| msg.clone()), Err(SendError::BadRegion(_))));
+        msg.bit_depth = 10;
+        msg.slots[0].input.len -= 1;
+        assert!(matches!(jobs.open(|_| msg.clone()), Err(SendError::BadRegion(_))));
+        msg.slots[0] = full;
+        assert_eq!(jobs.open(|_| msg).unwrap().job, 1);
     }
 
     #[test]
