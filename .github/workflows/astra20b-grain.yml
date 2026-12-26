@@ -1,0 +1,38 @@
+name: AV1 synthesis lab
+on:
+  push:
+    branches: [10wh/astra20b-av1-film-grain]
+permissions:
+  contents: read
+jobs:
+  decode:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --manifest-path helpers/software/Cargo.toml
+      - run: sudo apt-get update -qq && sudo apt-get install -qy svt-av1 ffmpeg
+      - name: Compare decoded pictures with synthesis enabled and disabled
+        run: |
+          exe=$(command -v SvtAv1EncApp)
+          pin=$(sha256sum "$exe" | cut -d' ' -f1)
+          "$exe" --version
+          echo "$pin"
+          for scene in noise clean; do
+            for mode in grain plain; do
+              file="$scene-$mode"
+              cargo run --manifest-path helpers/software/Cargo.toml --example grain_probe -- "$exe" "$pin" "$mode" "$scene" > "$file.obu"
+              for grain in 0 1; do
+                ffmpeg -v error -c:v libdav1d -filmgrain "$grain" -f obu -i "$file.obu" -pix_fmt yuv420p -f rawvideo "$file.$grain"
+                test "$(stat -c %s "$file.$grain")" = $((640 * 360 * 3 / 2 * 18))
+              done
+              if [[ $file == noise-grain ]]; then
+                if cmp -s "$file.0" "$file.1"; then echo 'No synthesis on noisy input'; exit 1; fi
+              else
+                cmp "$file.0" "$file.1"
+              fi
+            done
+          done
