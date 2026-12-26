@@ -188,6 +188,36 @@ mod tests {
     }
 
     #[test]
+    fn host_driven_spectrum_and_waveform_match_the_plane_renderer() {
+        use crate::generate3::tests::{Tone, square_mask};
+        use crate::{EffectCtx, EffectEnv, Params};
+        use effectcraft_keyframe::Value;
+
+        let masks = square_mask();
+        let host = Tone;
+        let env = EffectEnv { host: Some(&host), masks: &masks, comp_time: 0.75, ..Default::default() };
+        let size = [226.0, 114.0];
+        for id in ["ec.generate.audiospectrum", "ec.generate.audiowaveform"] {
+            let spec = crate::find(id).unwrap();
+            let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, size))).collect() };
+            params.values.insert("audioLayer".into(), Value::Layer(Some(1)));
+            for display in 0..3 {
+                params.values.insert("displayOptions".into(), Value::Enum(display));
+                params.values.insert("usePolarPath".into(), Value::Bool(display == 1));
+                params.values.insert("path".into(), crate::num(if display == 2 { 1.0 } else { 0.0 }));
+                params.values.insert("compositeOnOriginal".into(), Value::Bool(display != 0));
+                let ctx = EffectCtx { params: &params, time: 0.75, layer_size: size, seed: 3, adjustment: false, env };
+                let mut reference = source();
+                let marks = crate::marks_plan(id, &ctx, &reference).unwrap();
+                assert!(!marks.segs.is_empty());
+                draw_planes(&mut reference, &marks);
+                let actual = crate::apply(spec, &ctx, source());
+                same_bits(&actual, &reference);
+            }
+        }
+    }
+
+    #[test]
     fn row_pairs_match_both_planes_for_clipped_crossing_and_disjoint_marks() {
         let shapes = vec![
             Seg { a: [-80.2, 3.5], b: [123.9, 47.0], r: 1.625, v: 1.0 },
