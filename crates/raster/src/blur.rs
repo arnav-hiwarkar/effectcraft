@@ -407,37 +407,8 @@ pub fn radial_blur_zoom_scale(i: usize, amount: f64) -> f64 {
     (t + 0.5) * (1.0 + amount.abs() / 2.0)
 }
 
-/// Radial blur around `center`: `spin` (degrees) or zoom (`amount` as a fraction of distance).
-pub fn radial_blur(img: &Image, center: (f64, f64), amount: f64, zoom: bool) -> Image {
-    if amount.abs() < 1e-6 {
-        return img.clone();
-    }
-    let n = RADIAL_BLUR_SAMPLES;
-    let mut out = Image::new(img.width, img.height);
-    out.rows_mut().for_each(|(y, row)| {
-        for (x, px) in row.iter_mut().enumerate() {
-            let (vx, vy) = (x as f64 + 0.5 - center.0, y as f64 + 0.5 - center.1);
-            let mut acc = [0.0f32; 4];
-            for i in 0..n {
-                let (sx, sy) = if zoom {
-                    let k = radial_blur_zoom_scale(i, amount);
-                    (center.0 + vx * k, center.1 + vy * k)
-                } else {
-                    let (s, c) = radial_blur_spin_degrees(i, amount).to_radians().sin_cos();
-                    (center.0 + vx * c - vy * s, center.1 + vx * s + vy * c)
-                };
-                // Samples outside the image repeat its edge: After Effects' Radial Blur keeps a
-                // layer's edges (cases 713, 829) instead of fading them toward transparency.
-                let p = img.sample_bilinear(sx.clamp(0.5, (img.width as f64 - 0.5).max(0.5)), sy.clamp(0.5, (img.height as f64 - 0.5).max(0.5)));
-                for ch in 0..4 {
-                    acc[ch] += p[ch];
-                }
-            }
-            *px = acc.map(|v| v / n as f32);
-        }
-    });
-    out
-}
+mod radial;
+pub use radial::radial_blur;
 
 #[cfg(test)]
 mod tests {
