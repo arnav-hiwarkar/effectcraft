@@ -178,7 +178,7 @@ mod helper {
                         Err((code, message)) => say(&json!({"op": "error", "job": id, "code": code, "message": message}))?,
                     }
                 }
-                "encode.frame" | "encode.surface" | "encode.flush" => {
+                "encode.frame" | "encode.surface" | "encode.repeat_surface" | "encode.flush" => {
                     let file = file.as_mut().ok_or("no exchange file")?;
                     let id = number(&request, "job")?;
                     let job = job.as_mut().filter(|j| j.id == id).ok_or("no such job")?;
@@ -241,6 +241,7 @@ mod helper {
                         "codec": name, "profiles": [profile], "bit_depths": [codec.depth()], "min_size": min,
                         "max_size": max, "rate_control": [probe.target.mode()],
                         "surface_formats": [Picture::from(probe).surface_format()],
+                        "repeat_surface": true,
                     }));
                 }
                 Err(e) => eprintln!("no hardware {name} {profile}: {e}"),
