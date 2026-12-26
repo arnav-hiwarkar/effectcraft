@@ -178,3 +178,38 @@ movies with and without sparse writes. Its bands are known by construction.
 The Rust regression cases separately cover the block scanner, both lease
 representations, geometry, cross-plane bounds, release and packet credit,
 and write failure. All new cases are unexecuted.
+
+## Static AV1 delivery hypothesis after 1fb7026f9
+
+The fork now preflights a single CPU picture for some hardware adapters.
+The current SVT lease and sparse uploads still import and encode every
+tick. The libaom loop retains raw pictures and restarts on change. For
+a verified static movie we can use the SVT ring itself as the comparison
+source and close the codec after one group. A 600-frame title with 24
+frames per key interval would encode 24 real pictures plus the existing
+probe, instead of 600 plus the probe. That is an analytic 24× reduction
+in encode calls including the probe. The cold wall target of 10× still
+needs nearly all baseline time in encoding and a cheap render and mux.
+
+The [AV1 specification](https://aomediacodec.github.io/av1-spec/) defines
+a fresh coded sequence at a shown key. The [AV1 MP4 binding](https://aomediacodec.github.io/av1-isobmff/)
+requires a sequence header before the first shown key in a sync sample.
+Use only a complete closed low-delay group starting there. Preserve the
+original key spacing, one sample per tick, timestamps and audio. No arbitrary
+inter-packet substitution, show-existing rewrite or SDK change.
+
+Challenge an explicit pinned P8 experiment with 2–600 frames, at least
+two complete groups and no partial tail. Require a static CPU hint before
+open. Independently prove final I420 equality by retained generation or
+full plane comparison against immutable slot zero. Abort on any change,
+bad release, sequence disagreement, missing EOS, cancellation, excess
+group bytes or truncated movie. Recheck every emitted packet in the usual
+export validator. Limit group payload to its requested bitrate budget
+and 8 MiB. Repetition restarts rate history and may change quality.
+
+Disprove on cold matched-quality wall and bytes vs ordinary P8 for long
+titles, single cards, static heavy compositions and UHD. Seek each key,
+compare independent decoded groups, verify fractional timestamps and audio.
+Challenge late chroma pulses, unknown preflight, moving cards, demo, footage,
+alpha, deep or odd outputs. Declines do not count as wins. Reject promotion
+on any incorrect frame or if the existing rate and quality gates fail.
