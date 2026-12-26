@@ -47,9 +47,17 @@ pub struct Point {
     pub frames: Option<u64>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     match_video_bytes: Option<u64>,
+    /// Opt in to the offline average trial. The reference is measured SW video
+    /// payload, never the nominal fallback bitrate or whole container length.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    max_frame_qp: Option<u8>,
 }
 
 impl Point {
+    pub fn offline(&self) -> bool {
+        self.max_frame_qp.is_some()
+    }
+
     fn validate(&self) -> Result<(), &'static str> {
         let profile = match (self.codec, self.bit_depth) {
             (Codec::H264, 8) => "high",
@@ -69,23 +77,39 @@ impl Point {
         if self.fallback_kbps == 0 {
             return Err("VT rate v1 needs a positive fallback bitrate");
         }
-        match (self.bitrate_kbps, self.vt_quality_permille) {
-            (0, Some(1..=1000)) => {}
-            (n, None) if n == self.fallback_kbps && n <= i32::MAX as u32 / 1000 => {}
-            _ => return Err("request the original average or VT quality 1..1000 with zero bitrate"),
-        }
         if self.max_kbps.is_some_and(|n| n == 0 || n < self.bitrate_kbps || n > i32::MAX as u32 / 125) {
             return Err("invalid VT rate v1 maximum bitrate");
         }
+        match (self.frames, self.match_video_bytes) {
+            (None, None) => {}
+            (Some(n @ 1..), Some(1..)) if n <= i64::MAX as u64 / u64::from(self.rate[1]) => {}
+            _ => return Err("VT rate v1 needs both a valid frame count and positive matched video bytes, or neither"),
+        }
         if let Some(q) = self.project_quality
-            && (!(1..=100).contains(&q) || self.codec != Codec::Hevc || self.frames.is_none() || self.max_kbps.is_none() || self.vt_quality_permille.is_none())
+            && (!(1..=100).contains(&q) || self.codec != Codec::Hevc || self.frames.is_none() || self.max_kbps.is_none()
+                || (!self.offline() && self.vt_quality_permille.is_none()))
         {
             return Err("HEVC quality translation requires a VT point, peak and matched video budget");
         }
-        match (self.frames, self.match_video_bytes) {
-            (None, None) => Ok(()),
-            (Some(n @ 1..), Some(1..)) if n <= i64::MAX as u64 / u64::from(self.rate[1]) => Ok(()),
-            _ => Err("VT rate v1 needs both a valid frame count and positive matched video bytes, or neither"),
+        if let Some(qp) = self.max_frame_qp {
+            if qp > 51 || self.max_kbps.is_none() || self.vt_quality_permille.is_some() || !(1..=i32::MAX as u32 / 1000).contains(&self.bitrate_kbps) {
+                return Err("offline VT requires maximum frame QP 0..51, an average and a peak without a quality scalar");
+            }
+            let (Some(frames), Some(bytes)) = (self.frames, self.match_video_bytes) else {
+                return Err("offline VT requires a measured software video size and exact frame count");
+            };
+            let [num, den] = self.rate.map(u128::from);
+            let target = u128::from(self.bitrate_kbps) * 125 * u128::from(frames) * den;
+            let reference = u128::from(bytes) * num;
+            if target < reference || target * 2 > reference * 3 {
+                return Err("offline VT average must target 1.0 to 1.5 times software video bytes");
+            }
+            return Ok(());
+        }
+        match (self.bitrate_kbps, self.vt_quality_permille) {
+            (0, Some(1..=1000)) => Ok(()),
+            (n, None) if n == self.fallback_kbps && n <= i32::MAX as u32 / 1000 => Ok(()),
+            _ => Err("request the original average or VT quality 1..1000 with zero bitrate"),
         }
     }
 
@@ -101,6 +125,18 @@ impl Point {
         let size = [self.width, self.height];
         if !device.api.eq_ignore_ascii_case("VideoToolbox") || device.id.trim().is_empty() || caps.min_size != size || caps.max_size != size {
             return Err("missing exact VT probe for the requested picture");
+        }
+        let codec = match self.codec {
+            Codec::H264 => "h264",
+            Codec::Hevc => "hevc",
+        };
+        if self.offline()
+            && (caps.codec != codec
+                || caps.profiles.as_slice() != std::slice::from_ref(&self.profile)
+                || caps.bit_depths.as_slice() != [u32::from(self.bit_depth)]
+                || !matches!(caps.rate_control.as_slice(), [mode] if mode == "bitrate"))
+        {
+            return Err("offline VT probe must report only the requested codec, profile, depth and average mode");
         }
         // The ordinary open path also checks codec, profile, depth and rate
         // control together against this one capability.
@@ -132,6 +168,9 @@ impl Point {
             data_rate_limits: self.max_kbps.map(|n| [n * 125, 1]),
             frames: self.frames,
             match_video_bytes: self.match_video_bytes,
+            max_frame_qp: self.max_frame_qp,
+            real_time: self.offline().then_some(false),
+            prioritize_speed: self.offline().then_some(false),
         }
     }
 }
@@ -156,6 +195,12 @@ struct Receipt {
     frames: Option<u64>,
     #[serde(default, deserialize_with = "present")]
     match_video_bytes: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    max_frame_qp: Option<u8>,
+    #[serde(default, deserialize_with = "present")]
+    real_time: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    prioritize_speed: Option<bool>,
 }
 
 // Serde also accepts positional sequences for a derived struct. The prepared
@@ -207,11 +252,14 @@ impl Trial {
 
     pub(super) fn observe(&mut self, verdict: &Verdict, json: &str) -> Result<(), &'static str> {
         match verdict {
-            Verdict::Opened { hardware, .. } => {
-                let prepared: Prepared = serde_json::from_str(json).map_err(|_| "missing or invalid VT rate v1 receipt")?;
-                if !*hardware || prepared.vt_rate_v1 != self.expected || prepared.vt_quality_permille != self.expected.vt_quality_permille {
-                    return Err("VT hardware or prepared rate v1 receipt differs from request");
+            Verdict::Opened { hardware, reorder, .. } => {
+                if !*hardware {
+                    return Err("VT hardware unconfirmed");
                 }
+                if self.expected.max_frame_qp.is_some() && *reorder != 0 {
+                    return Err("offline VT calibration requires zero frame reordering");
+                }
+                self.confirm(json)?;
             }
             Verdict::Packets { packets, .. } => {
                 self.frames = self.frames.checked_add(packets.len() as u64).ok_or("VT frame count overflow")?;
@@ -224,7 +272,10 @@ impl Trial {
                 if (done.vt_frames, done.vt_video_bytes) != (self.frames, self.bytes) {
                     return Err("VT flush totals differ from delivered video samples");
                 }
-                if let (Some(frames), Some(bytes)) = (self.expected.frames, self.expected.match_video_bytes)
+                if self.expected.max_frame_qp.is_some() {
+                    self.confirm(json)?;
+                    self.confirm_offline_bytes()?;
+                } else if let (Some(frames), Some(bytes)) = (self.expected.frames, self.expected.match_video_bytes)
                     && (self.frames != frames || u128::from(self.bytes.abs_diff(bytes)) * 20 > u128::from(bytes))
                 {
                     return Err("VT delivered the wrong frame count or missed the video size target by more than 5%");
@@ -232,6 +283,33 @@ impl Trial {
                 log::info!("VT rate v1 validated {} video bytes in {} frames", self.bytes, self.frames);
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn confirm(&self, json: &str) -> Result<(), &'static str> {
+        let prepared: Prepared = serde_json::from_str(json).map_err(|_| "missing or invalid VT rate v1 receipt")?;
+        if prepared.vt_rate_v1 != self.expected || prepared.vt_quality_permille != self.expected.vt_quality_permille {
+            return Err("VT rate v1 receipt differs from request");
+        }
+        Ok(())
+    }
+
+    fn confirm_offline_bytes(&self) -> Result<(), &'static str> {
+        let (Some(frames), Some(reference), Some(bps)) = (self.expected.frames, self.expected.match_video_bytes, self.expected.average_bps) else {
+            return Err("incomplete offline VT budget");
+        };
+        let [num, den] = self.expected.rate.map(u128::from);
+        let delivered = u128::from(self.bytes);
+        let reference = u128::from(reference);
+        if self.frames != frames || delivered < reference || delivered * 2 > reference * 3 {
+            return Err("offline VT missed frame count or the 1.0 to 1.5 times software video byte range");
+        }
+        // Compare in bits scaled by the timebase numerator. Never round the
+        // expected payload or apply tolerance to the hard software limits.
+        let target = u128::from(bps) * u128::from(frames) * den;
+        if (delivered * 8 * num).abs_diff(target) * 20 > target {
+            return Err("offline VT missed its requested average bitrate by more than 5%");
         }
         Ok(())
     }
@@ -362,6 +440,71 @@ mod tests {
         reply["vt_rate_v1"].as_object_mut().unwrap().remove("average_bps");
         reply.as_object_mut().unwrap().remove("vt_quality_permille");
         assert!(accept(&reply).is_err());
+    }
+
+    #[test]
+    fn offline_average_is_bounded_by_measured_payload_not_fallback_kbps() {
+        let mut row = average();
+        row["frames"] = json!(60);
+        row["project_quality"] = json!(75);
+        row["match_video_bytes"] = json!(3_003_000);
+        row["max_frame_qp"] = json!(28);
+        for kbps in [11999, 12000, 17000, 18000, 18001] {
+            row["bitrate_kbps"] = json!(kbps);
+            assert_eq!(point(row.clone()).argument().is_ok(), (12000..=18000).contains(&kbps));
+        }
+        row["bitrate_kbps"] = json!(17000);
+        for (key, value) in [
+            ("project_quality", json!(0)),
+            ("vt_quality_permille", json!(750)),
+            ("max_frame_qp", json!(52)),
+            ("max_kbps", json!(16000)),
+            ("frames", json!(u64::MAX)),
+        ] {
+            let mut bad = row.clone();
+            bad[key] = value;
+            assert!(point(bad).argument().is_err(), "{key}");
+        }
+        row["max_frame_qp"] = Value::Null;
+        assert!(serde_json::from_value::<Point>(row).is_err());
+    }
+
+    #[test]
+    fn offline_readback_and_actual_bytes_are_required_through_drain() {
+        let row = json!({
+            "codec":"hevc", "profile":"main10", "bit_depth":10, "width":3840, "height":2160,
+            "rate":[25,1], "keyint":50, "fallback_kbps":15000, "project_quality":70,
+            "bitrate_kbps":18000, "max_kbps":54000, "frames":2, "match_video_bytes":120000, "max_frame_qp":24
+        });
+        let p = point(row);
+        p.argument().unwrap();
+        let receipt = json!({
+            "codec":"hevc", "profile":"main10", "bit_depth":10, "width":3840, "height":2160,
+            "rate":[25,1], "keyint":50, "average_bps":18000000, "data_rate_limits":[6750000,1],
+            "frames":2, "match_video_bytes":120000, "max_frame_qp":24, "real_time":false, "prioritize_speed":false
+        });
+        let run = |prepared: &Value, final_plan: &Value, total: u64| {
+            let mut trial = Trial::new(&p);
+            trial.observe(&opened(None), &json!({"vt_rate_v1":prepared}).to_string())?;
+            for (frame, len) in [(Some(0), 1000), (None, total - 1000)] {
+                let packets = vec![Packet { offset: 0, len, pts: 0, dts: 0, key: true }];
+                trial.observe(&Verdict::Packets { job: 1, frame, slot: frame.map(|_| 0), packets }, "")?;
+            }
+            let done = json!({"vt_frames":2, "vt_video_bytes":total, "vt_rate_v1":final_plan});
+            trial.observe(&Verdict::Flushed { job: 1 }, &done.to_string())
+        };
+        for total in [170999, 171000, 180000, 180001] {
+            assert_eq!(run(&receipt, &receipt, total).is_ok(), (171000..=180000).contains(&total));
+        }
+        for (key, value) in [("max_frame_qp", json!(25)), ("real_time", json!(true)), ("prioritize_speed", json!(true))] {
+            let mut changed = receipt.clone();
+            changed[key] = value;
+            assert!(run(&changed, &receipt, 180000).is_err());
+            assert!(run(&receipt, &changed, 180000).is_err());
+            changed.as_object_mut().unwrap().remove(key);
+            assert!(run(&receipt, &changed, 180000).is_err());
+        }
+        assert!(run(&receipt, &Value::Null, 180000).is_err());
     }
 
     #[test]
