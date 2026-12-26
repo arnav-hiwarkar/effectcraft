@@ -1,6 +1,6 @@
 --- a/crates/video/src/av1/encode/decide.rs
 +++ b/crates/video/src/av1/encode/decide.rs
-@@ -399,6 +399,14 @@
+@@ -399,6 +399,87 @@
          }
      }
 
@@ -12,10 +12,93 @@
 +        self.lambda * (mode + 1.0 + 1.0)
 +    }
 +
++    /// The first candidate in motion_search is zero; its rate is minimal
++    /// precisely when the predictor is also zero.
++    fn motion_predictor(&self, r: usize, c: usize) -> [i32; 2] {
++        if c == 0 { [0, 0] } else { self.mvs[(r - self.mv_top) * self.g.mi_cols + c - 1] }
++    }
++
++    /// Sufficient condition for DC to predict the whole plane block. If an
++    /// edge is present it must be constant, including its last sample.
++    fn exact_dc(&self, p: usize, x: usize, y: usize, n: usize) -> bool {
++        let value = self.src[p].at(x, y);
++        if x == 0 && y == 0 && value != 1 << (self.bd - 1) {
++            return false;
++        }
++        let row = [value; 32];
++        let expected = &row[..n];
++        if y > 0 && &self.rec[p].row(y - 1)[x..x + n] != expected {
++            return false;
++        }
++        (y..y + n).all(|i| (x == 0 || self.rec[p].at(x - 1, i) == value) && &self.src[p].row(i)[x..x + n] == expected)
++    }
++
++    /// Called only for legal NONE candidates. Never compare padded input to
++    /// reference padding: phase-zero prediction would clamp to visible edges.
++    fn exact_prediction(&self, r: usize, c: usize, n4: usize) -> bool {
++        if (c + n4) * 4 > self.g.width || (r + n4) * 4 > self.g.height {
++            return false;
++        }
++        if !self.intra_only && self.motion_predictor(r, c) != [0, 0] {
++            return false;
++        }
++        (0..3).all(|p| {
++            let scale = if p == 0 { 4 } else { 2 };
++            let (x, y, n) = (c * scale, r * scale, n4 * scale);
++            if self.intra_only {
++                // DC has the lowest mode price. Zero SATD wins the shortlist
++                // and UV, then a zero DCT residual wins luma distortion + rate.
++                self.exact_dc(p, x, y, n)
++            } else {
++                // Zero MV wins at minimum SAD + rate. Both chroma planes must
++                // also match for the residual and distortion to be zero.
++                self.refr.is_some_and(|rf| (y..y + n).all(|i| self.src[p].row(i)[x..x + n] == rf.planes[p].row(i)[x..x + n]))
++            }
++        })
++    }
++
++    /// Commit only after every plane matched. The syntax writer reads no
++    /// coefficients for skip. Later siblings still need all prediction state.
++    fn commit_exact(&mut self, r: usize, c: usize, bsize: usize) -> (Node, f64) {
++        let n4 = NUM_4X4_BLOCKS_WIDE[bsize] as usize;
++        for p in 0..3 {
++            let scale = if p == 0 { 4 } else { 2 };
++            let (x, y, n) = (c * scale, r * scale, n4 * scale);
++            let rec = &mut self.rec[p];
++            for i in y..y + n {
++                let start = rec.index(x, i);
++                rec.data[start..start + n].copy_from_slice(&self.src[p].row(i)[x..x + n]);
++            }
++            self.mark_decoded(p, r, c, n4);
++        }
++        self.set_mvs(r, c, n4, [0, 0]);
++        let leaf = Leaf {
++            bsize,
++            is_inter: !self.intra_only,
++            y_mode: if self.intra_only { DC_PRED } else { NEWMV },
++            uv_mode: DC_PRED,
++            tx_type_y: DCT_DCT,
++            mv: [0, 0],
++            skip: true,
++            coefs: Default::default(),
++        };
++        (Node::Leaf(Box::new(leaf)), self.quadrant_floor())
++    }
++
      /// The best coding of the block and its cost. Where that is `limit` or more, it may be another
      /// one that also costs as much: the caller has something better.
      fn partition(&mut self, r: usize, c: usize, bsize: usize, parent_mv: Option<[i32; 2]>, limit: f64) -> (Node, f64) {
-@@ -422,15 +430,19 @@
+@@ -416,21 +497,29 @@
+         if !can_none {
+             return self.split(r, c, sub, half, parent_mv, limit);
+         }
++        // A legal leaf at the floor cannot lose to four visible children.
++        if self.exact_prediction(r, c, n4) {
++            return self.commit_exact(r, c, bsize);
++        }
+         let before = self.decoded_flags(r, c, n4);
+         let (leaf, cost_none) = self.leaf(r, c, bsize, parent_mv);
+         let cost_none = cost_none + self.lambda * 1.0;
          if !can_split {
              return (Node::Leaf(Box::new(leaf)), cost_none);
          }
@@ -38,7 +121,7 @@
          let (node, cost_split) = self.split(r, c, sub, half, pm, most - self.lambda * 2.0 + most * 1e-12);
          let cost_split = cost_split + self.lambda * 2.0;
          if cost_split < cost_none {
-@@ -445,12 +457,20 @@
+@@ -445,12 +534,20 @@
      /// The block as four, given up at an infinite cost once those tried cost `limit`.
      fn split(&mut self, r: usize, c: usize, sub: usize, half: usize, pm: Option<[i32; 2]>, limit: f64) -> (Node, f64) {
          let mut cost = 0.0;
@@ -61,3 +144,101 @@
              *node = coded;
              cost += more;
          }
+@@ -680,10 +777,9 @@
+         let g = self.g;
+         let Some(refr) = self.refr else { return ([0, 0], 0.0) };
+         let mi = |rr: usize, cc: usize| self.mvs[(rr - self.mv_top) * g.mi_cols + cc];
+-        let mut pred_mv = [0, 0];
++        let pred_mv = self.motion_predictor(r, c);
+         let mut cands: Vec<[i32; 2]> = vec![[0, 0]];
+         if c > 0 {
+-            pred_mv = mi(r, c - 1);
+             cands.push(pred_mv);
+         }
+         if r > 0 {
+@@ -1178,6 +1274,85 @@
+     use super::*;
+     use crate::av1::encode::tables::{AC_QLOOKUP, DC_QLOOKUP};
+
++    fn reference(g: &FrameGeom, planes: [Plane; 3]) -> RefFrame {
++        RefFrame {
++            planes,
++            mvs: vec![[0, 0]; g.mi_cols * g.mi_rows],
++            lf_level: 0,
++            cdfs: crate::av1::encode::cdf::Cdfs::new(100),
++        }
++    }
++
++    #[test]
++    fn exact_leaf_agrees_with_normal_search_and_reconstruction() {
++        use crate::av1::encode::tables::BLOCK_32X32;
++
++        let g = FrameGeom::new(128, 128);
++        for bd in [8, 10] {
++            for key in [true, false] {
++                let src = std::array::from_fn(|p| {
++                    let (w, h) = g.padded(p);
++                    let mut plane = Plane::new(w, h);
++                    for (i, sample) in plane.data.iter_mut().enumerate() {
++                        *sample = if key { (1 << (bd - 1)) + p as u16 } else { (i % 239) as u16 };
++                    }
++                    plane
++                });
++                let rf = reference(&g, src.clone());
++                let bsize = if key { BLOCK_32X32 } else { BLOCK_64X64 };
++                let make = || {
++                    let mut d = Decider::new(&g, bd, 100, key, &src, (!key).then_some(&rf));
++                    // Nonzero origin, two available edges and stale child MVs.
++                    for (p, plane) in d.rec.iter_mut().enumerate() {
++                        plane.data.fill(src[p].at(0, 0));
++                    }
++                    d.mvs[16 * g.mi_cols + 16] = [8, 0];
++                    d
++                };
++                let (mut quick, mut full) = (make(), make());
++                let n4 = NUM_4X4_BLOCKS_WIDE[bsize] as usize;
++                assert!(quick.exact_prediction(16, 16, n4));
++                let (node, cost) = quick.partition(16, 16, bsize, None, f64::INFINITY);
++                let Node::Leaf(actual) = node else { panic!("split at the leaf floor") };
++                let (expected, price) = full.leaf(16, 16, bsize, None);
++                assert_eq!(cost, price + full.lambda);
++                let modes = |b: &Leaf| (b.bsize, b.is_inter, b.y_mode, b.uv_mode, b.tx_type_y, b.mv, b.skip);
++                assert_eq!(modes(&actual), modes(&expected));
++                assert_eq!(quick.mvs, full.mvs);
++                assert_eq!(quick.decoded, full.decoded);
++                for (a, b) in quick.rec.iter().zip(&full.rec) {
++                    assert_eq!(a.data, b.data);
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn exact_leaf_rejects_false_matches_before_writing() {
++        let g = FrameGeom::new(127, 64);
++        let mut src = [Plane::new(128, 64), Plane::new(64, 32), Plane::new(64, 32)];
++        for p in &mut src {
++            p.data.fill(512);
++        }
++        let mut rf = reference(&g, src.clone());
++        let mut inter = Decider::new(&g, 10, 100, false, &src, Some(&rf));
++        assert!(inter.exact_prediction(0, 0, 16));
++        assert!(!inter.exact_prediction(0, 16, 16)); // padded right edge
++        inter.mvs[7] = [0, 8];
++        assert!(!inter.exact_prediction(0, 8, 8)); // zero is no longer cheapest
++        rf.planes[2].data[31 * 64 + 31] ^= 1;
++        let changed = Decider::new(&g, 10, 100, false, &src, Some(&rf));
++        assert!(!changed.exact_prediction(0, 0, 16));
++        let mut key = Decider::new(&g, 10, 100, true, &src, None);
++        assert!(key.exact_prediction(0, 0, 8));
++        for p in &mut key.rec {
++            p.data.fill(512);
++        }
++        assert!(key.exact_prediction(8, 8, 8));
++        key.rec[2].data[31 * 64 + 15] ^= 1;
++        assert!(!key.exact_prediction(8, 8, 8));
++    }
++
+     /// The quantiser as it was before the dead-zone threshold and the truncation.
+     fn quant_ref(cf: f32, q: f32, rnd: f32) -> i32 {
+         (cf.abs() / q + rnd).floor() as i32

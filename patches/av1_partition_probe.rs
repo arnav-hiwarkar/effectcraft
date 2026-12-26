@@ -33,7 +33,8 @@ fn sample(scene: &str, x: usize, y: usize, t: usize, plane: usize) -> u16 {
                 48
             }
         }
-        "moving" | "alpha" => {
+        "alpha" => (16 + (z.abs_diff(70) + y.abs_diff(48)).min(73) * 3) as u16,
+        "moving" => {
             if moving {
                 235
             } else {
