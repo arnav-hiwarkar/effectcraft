@@ -69,13 +69,21 @@ stretch, second source or effect sends the job through normal rendering.
 ## Costs and limits
 
 The encoded file limit applies to logical bytes. Conversion to shared storage
-temporarily needs another copy. A memory-backed import can share this storage.
-A disk source requires two full reads for validation plus the output write.
+temporarily needs another copy. A memory-backed import can share this
+storage. The media pool remembers the native interpretation after a
+successful check. Each check still requires the active bytes and all
+footage settings to match. Replacing the registered bytes clears the
+remembered interpretation. A disk source requires two full reads for
+validation plus the output write.
 Validation cannot lock out concurrent filesystem changes after the last check.
 There is no automatic reuse across restarts, arbitrary third-party MOV import,
-audio remux or mixing of copied and re-encoded frames. A trim uses the
-source sample table and builds a new one for the cut. The sink budget
-applies to the resulting file, including headers.
+audio remux or mixing of copied and re-encoded frames.
+
+The first cut validates the source sample table and retains one byte
+range per frame (two machine words) plus the sample description. Clones
+of the handle share that index. A whole-file copy needs no index. Each
+cut builds its own output sample table. The sink budget applies to the
+resulting file, including headers, and excludes the in-memory index.
 
 For a performance comparison, time an ordinary re-export and a matching
 passthrough to the same storage class. Charge capture separately and include
