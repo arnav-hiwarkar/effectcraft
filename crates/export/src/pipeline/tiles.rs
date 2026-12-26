@@ -472,25 +472,27 @@ impl Cx<'_> {
             return None;
         }
         let (_, pictures) = self.tile_movie(comp, ks, None, size, input)?;
-        let mut out = Vec::with_capacity(ks.len());
-        let mut pictures = pictures.into_iter().peekable();
-        while let Some(first) = pictures.next() {
-            let mut count = 1;
-            while pictures.next_if(|p| Arc::ptr_eq(&first, p)).is_some() {
-                count += 1;
-            }
-            // The movie path shares consecutive equal pictures. Move each
-            // allocation once, keeping one encoder input per requested index.
-            match Arc::try_unwrap(first).ok()? {
-                Pixels::Yuv420(_, frame) => {
-                    let shared = Arc::new(frame);
-                    out.extend((0..count).map(|_| Pixels::Held420(Arc::clone(&shared))));
-                }
-                Pixels::Hevc10(p) => out.extend((0..count).map(|_| Pixels::Hevc10(Arc::clone(&p)))),
-                _ => return None,
-            }
+        // A–B–A can refer to one allocation twice. Drop all duplicate
+        // owners before unwrapping any of them, then restore lane order.
+        let mut owners = Vec::new();
+        let mut slots = Vec::with_capacity(ks.len());
+        for picture in pictures {
+            let slot = owners.iter().position(|p| Arc::ptr_eq(p, &picture)).unwrap_or_else(|| {
+                let i = owners.len();
+                owners.push(picture);
+                i
+            });
+            slots.push(slot);
         }
-        Some(out)
+        let shared: Vec<_> = owners
+            .into_iter()
+            .map(|p| match Arc::try_unwrap(p).ok()? {
+                Pixels::Yuv420(_, frame) => Some(Pixels::Held420(Arc::new(frame))),
+                Pixels::Hevc10(p) => Some(Pixels::Hevc10(p)),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        slots.into_iter().map(|slot| shared[slot].share()).collect()
     }
 
     pub(super) fn tile_movie(
@@ -521,22 +523,41 @@ impl Cx<'_> {
         let poses = cards(self, tail.as_ref().map(|b| b.frame), ks, log.as_ref(), times.as_mut())?;
         let mut old = if tail.is_some() { Some(poses.first()?.as_slice()) } else { None };
         let mut picture = tail.map(|b| b.picture);
-        let mut out = Vec::with_capacity(ks.len());
+        let requested = &poses[usize::from(old.is_some())..];
+        // Only pin a tail across a change if a later request actually
+        // needs it. Otherwise an exclusive tail remains patchable.
+        let returning = old.and_then(|prior| {
+            if requested.first()?.as_slice() == prior {
+                return None;
+            }
+            let slot = requested.iter().position(|p| p.as_slice() == prior)?;
+            Some((slot, Arc::clone(picture.as_ref()?)))
+        });
+        let mut out: Vec<Arc<Pixels>> = Vec::with_capacity(ks.len());
         let mut held = 0;
         let mut converted = 0;
-        for (i, now) in poses.iter().skip(usize::from(old.is_some())).enumerate() {
+        for (i, now) in requested.iter().enumerate() {
             let start = times.as_ref().map(|_| web_time::Instant::now());
             if !self.can_hold() {
                 return None;
             }
-            if old != Some(now.as_slice()) {
+            // Compare complete poses including hidden matte providers and
+            // evaluated strip pixels. Bound lookback on long changing ramps.
+            let recent = i.saturating_sub(16)..i.saturating_sub(1);
+            if old == Some(now.as_slice()) {
+                held += 1;
+            } else if let Some((_, prior)) = returning.as_ref().filter(|(slot, _)| *slot == i) {
+                picture = Some(Arc::clone(prior));
+                held += 1;
+            } else if let Some(slot) = recent.rev().find(|&slot| &requested[slot] == now) {
+                picture = Some(Arc::clone(&out[slot]));
+                held += 1;
+            } else {
                 let (grid, small) = Grid::convert(self, comp, (w, h), old, now, mode, input)?;
                 converted += (grid.x.len() - 1) * (grid.y.len() - 1);
                 let (next, unchanged) = grid.picture(small, picture)?;
                 held += usize::from(unchanged);
                 picture = Some(next);
-            } else {
-                held += 1;
             }
             out.push(Arc::clone(picture.as_ref()?));
             old = Some(now);
@@ -682,6 +703,63 @@ mod tests {
     }
 
     /// As the app exports: a GPU, layer caches and a disk cache are attached.
+    #[test]
+    fn returning_poses_keep_nonadjacent_movie_and_gop_slots_without_losing_a_pulse() {
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        for (depth, input) in [
+            (BitDepth::Bpc8, Input::Yuv420(Codes420::EightMean.into())),
+            (BitDepth::Bpc32, Input::Main10 { share_with_gop: true }),
+            (BitDepth::Bpc16, Input::Main10 { share_with_gop: false }),
+        ] {
+            let (project, id) = scene(depth);
+            let job = job(&project, id, &settings, &output);
+            let mut cx = Cx::new(&job);
+            cx.sparse_tiles = true;
+            cx.exact_holds = false;
+            let comp = cx.comp().unwrap();
+            let size = (Channels::Rgb, comp.width, comp.height);
+            let held = Held::new();
+            let batch = |ks| block_on(cx.movie_frames(comp, ks, &held, size, input));
+            // At 0 and 5 the mover is hidden by the same card. At 2 it
+            // is exposed. The last-cell pulse at 3 survives only at depth.
+            let order = [5, 2, 3, 0, 2];
+            let frames = batch(order.to_vec());
+            assert!(Arc::ptr_eq(&frames[0], &frames[3]));
+            assert!(Arc::ptr_eq(&frames[1], &frames[4]));
+            assert!(!Arc::ptr_eq(&frames[0], &frames[1]));
+            assert_eq!(Arc::ptr_eq(&frames[1], &frames[2]), depth == BitDepth::Bpc8);
+            let continued = batch(vec![3, 2]);
+            assert!(Arc::ptr_eq(&frames[4], &continued[1]));
+
+            let pass = block_on(cx.gop_frames(comp, order.to_vec(), size, input, false));
+            let shared = |i: usize, j: usize| match (&pass[i], &pass[j]) {
+                (Pixels::Held420(a), Pixels::Held420(b)) => Arc::ptr_eq(a, b),
+                (Pixels::Hevc10(a), Pixels::Hevc10(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            assert!(shared(0, 3) && shared(1, 4));
+            let bits = if depth == BitDepth::Bpc8 { 8 } else { 10 };
+            let mut full = cx.renderer();
+            full.cache = None;
+            for (i, k) in order.into_iter().enumerate() {
+                let image = full.comp_frame(id, comp.frame_rate.tick_of(k as i64));
+                let reference = input.pack(&cx, comp, &image, Channels::Rgb, comp.width, comp.height);
+                match (frames[i].as_ref(), &pass[i], &reference) {
+                    (Pixels::Hevc10(a), Pixels::Hevc10(b), Pixels::Hevc10(c)) => {
+                        assert_eq!(a, c);
+                        assert_eq!(b, c);
+                    }
+                    (a, b, c) => {
+                        let expected = c.planes(bits, comp.width, comp.height).unwrap();
+                        assert_eq!(*a.planes(bits, comp.width, comp.height).unwrap(), *expected);
+                        assert_eq!(*b.planes(bits, comp.width, comp.height).unwrap(), *expected);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn native_dispatch_keeps_an_independent_soundtrack_out_of_the_picture() {
         use effectcraft_project::{Footage, FootageKind};

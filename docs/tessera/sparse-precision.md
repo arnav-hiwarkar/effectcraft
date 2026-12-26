@@ -109,6 +109,14 @@ submission order, audio or timestamps.
 6. A movie tail must come from this path, job, conversion, size and immediately
    preceding index. GOP passes have no tail. They evaluate the actual requested
    indices in scheduler order. Sharing an allocation never removes a sample.
+   For recurring pictures look back at most 16 requests in the batch.
+   Compare the complete ordered pose including opacity, hidden providers,
+   preserve flags and evaluated strip data. Pin an incoming tail across
+   a change only when its pose returns later in this batch. The next
+   partition always uses the current pose. GOP conversion removes
+   duplicate owners before moving each plane allocation once, then
+   expands the slot list in scheduler order. No new history survives
+   beyond the existing one-picture movie tail.
 
 ## CPU pictures for a hardware encoder
 
