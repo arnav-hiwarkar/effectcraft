@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use crate::{Image, Px, expand_u8, quantize_px_u8, round_half_up, whole};
 
 /// What a canvas is made of.
-pub(crate) trait Dot: Copy + Send + Sync {
+pub(crate) trait Dot: Copy + Default + Send + Sync {
     fn px(self) -> Px;
     /// Four pixels, by channel.
     fn load(p: &[Self; 4]) -> [[f32; 4]; 4];

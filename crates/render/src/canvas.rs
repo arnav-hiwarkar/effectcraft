@@ -70,10 +70,12 @@ impl Canvas {
         }
         if waiting.iter().all(Warp::draws_bytes) && self.img.is_none() {
             let pixels = self.pixels();
+            let clear = self.px.is_none();
             let px = self.px.get_or_insert_with(|| vec![[0; 4]; pixels]);
-            draw_warps_bytes(px, self.width, &waiting, to);
+            draw_warps_bytes(px, self.width, &waiting, clear, to);
         } else {
-            draw_warps(self.as_image(), &waiting);
+            let clear = self.px.is_none() && self.img.is_none();
+            draw_warps(self.as_image(), &waiting, clear);
         }
     }
 
