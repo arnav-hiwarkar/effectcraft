@@ -741,6 +741,8 @@ pub struct GpuContext {
     pool: Arc<Mutex<Pool>>,
     /// CPU ↔ GPU traffic (diagnostics: `bench --gpu`).
     pub(crate) transfers: Transfers,
+    /// The planes last started and the thread that did ([`GpuContext::drain_ahead`]).
+    pub(crate) ahead: Mutex<Option<(std::thread::ThreadId, wgpu::SubmissionIndex)>>,
     /// Readback staging buffers by size.
     staging: Mutex<HashMap<u64, Vec<wgpu::Buffer>>>,
     /// Transparent read-only images by size (see [`Enc::zeros`]).
@@ -1087,6 +1089,7 @@ impl GpuContext {
             pool,
             staging: Default::default(),
             transfers: Default::default(),
+            ahead: Default::default(),
             zeros: Default::default(),
             adv3d: std::sync::OnceLock::new(),
             yuv: std::sync::OnceLock::new(),
@@ -1302,7 +1305,21 @@ impl GpuContext {
         stride: usize,
         height: usize,
     ) -> Result<Vec<u8>, String> {
+        self.drain_ahead();
         self.read_mapped(buffer, submission, |view| crate::readback::packed(view, row, stride, height))
+    }
+
+    /// Wait for the planes this thread started and has not waited for ([`crate::yuv::start`]): a
+    /// readback in the middle of the next frame has the deadline to itself, not what the frame
+    /// before it leaves of it.
+    pub(crate) fn drain_ahead(&self) {
+        let mine = {
+            let mut ahead = self.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            ahead.take_if(|(thread, _)| *thread == std::thread::current().id())
+        };
+        if let Some((_, submission)) = mine {
+            self.poll_wait(submission, crate::readback::TIMEOUT);
+        }
     }
 
     /// Map `buffer`, wait for the mapping (only for `submission` when given) and hand the
@@ -1641,6 +1658,7 @@ impl GpuContext {
             pool: self.pool.clone(),
             staging: Default::default(),
             transfers: Default::default(),
+            ahead: Default::default(),
             zeros: Default::default(),
             adv3d: std::sync::OnceLock::new(),
             adv3d_raster: self.adv3d_raster,
@@ -2406,6 +2424,7 @@ impl<'g> Enc<'g> {
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         self.submit();
+        self.g.drain_ahead();
         let out = self
             .g
             .read_mapped(&buf, self.last_submit.clone(), |view| read(view, row, padded as usize, h as usize))

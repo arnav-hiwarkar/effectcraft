@@ -201,7 +201,9 @@ pub(crate) fn start(e: &mut Enc, yp: &YuvPipe, img: &GpuImage, bg: [f32; 3], to:
         enc.copy_buffer_to_buffer(&out, 0, &stg, 0, size);
     }
     e.submit();
-    Some(Pending { staging: stg, layout, submission: e.last_submission() })
+    let submission = e.last_submission();
+    *g.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = submission.clone().map(|s| (std::thread::current().id(), s));
+    Some(Pending { staging: stg, layout, submission })
 }
 
 #[cfg(test)]
