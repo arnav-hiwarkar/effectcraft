@@ -1926,6 +1926,37 @@ fn the_queue_names_only_the_effects_on_layers_its_time_span_reaches() {
 }
 
 #[test]
+fn repeated_deliveries_keep_distinct_interior_samples_and_effect_switches() {
+    use effectcraft_project::render_queue::{EffectsMode, FieldRender, TimeSpan};
+    use effectcraft_time::FrameRate;
+
+    let (mut s, _, outer, _, _, wrapper) = queued_comp_with_missing_effect();
+    let p = std::sync::Arc::make_mut(&mut s.project);
+    let layer = p.comp_mut(outer).unwrap().layer_mut(LayerId(wrapper)).unwrap();
+    (layer.in_point, layer.out_point) = (Tick::from_seconds_f64(0.04), Tick::from_seconds_f64(0.06));
+    let mut row = p.render_queue[0].clone();
+    row.settings.time_span = TimeSpan::Custom { start: Tick::ZERO, end: Tick::from_seconds_f64(0.13) };
+    row.settings.frame_rate = Some(FrameRate::new(10, 1));
+    p.render_queue = vec![row.clone(); 40];
+    assert!(s.queued_missing_effects().is_empty());
+
+    // Both progressive grids start at 0 and end at 100 ms. Only one samples 50 ms.
+    let mut faster = row.clone();
+    faster.settings.frame_rate = Some(FrameRate::new(20, 1));
+    std::sync::Arc::make_mut(&mut s.project).render_queue[20] = faster;
+    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+    row.settings.field_render = FieldRender::UpperFirst;
+    std::sync::Arc::make_mut(&mut s.project).render_queue[20] = row.clone();
+    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+    row.settings.effects = EffectsMode::AllOff;
+    std::sync::Arc::make_mut(&mut s.project).render_queue[20] = row.clone();
+    assert!(s.queued_missing_effects().is_empty());
+    row.settings.effects = EffectsMode::Current;
+    std::sync::Arc::make_mut(&mut s.project).render_queue[21] = row;
+    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+}
+
+#[test]
 fn queue_follows_both_mattes_with_a_duplicate_id_through_a_cycle() {
     use effectcraft_project::{MatteKind, TrackMatte};
     let (mut s, _, outer, _, _, wrapper) = queued_comp_with_missing_effect();

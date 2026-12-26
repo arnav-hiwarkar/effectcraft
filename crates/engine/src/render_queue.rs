@@ -1194,6 +1194,7 @@ impl Session {
     /// renderer does not draw takes no part, unless a drawn layer reads it as its track matte or
     /// through a layer parameter, and a nested composition drawn through its proxy is not entered.
     pub fn queued_missing_effects(&self) -> Vec<String> {
+        let mut roots = std::collections::HashSet::new();
         let mut stack: Vec<_> = self
             .project
             .render_queue
@@ -1207,6 +1208,18 @@ impl Session {
                     guides: item.settings.guide_layers == CurrentOrOff::Current,
                     proxy: item.settings.proxy_use,
                 };
+                // Multiple deliveries can share a root walk. Equal endpoints alone
+                // miss intermediate samples, so key every input to RenderSettings::sample.
+                if self.project.render_queue.len() > 1 {
+                    let s = &item.settings;
+                    let (start, end) = s.span(comp);
+                    let rate = s.rate(comp);
+                    let clock = (start.0, end.0, rate.num, rate.den, s.field_render as u8, s.pulldown as u8, s.pulldown_origin.map(|(t, offset)| (t.0, offset)));
+                    let switches = (rules.effects as u8, rules.solo_off, rules.guides, rules.proxy);
+                    if !roots.insert((item.comp, clock, switches)) {
+                        return None;
+                    }
+                }
                 Some((item.comp, rules, Some(QueuedSamples::new(&item.settings, comp))))
             })
             .collect();
