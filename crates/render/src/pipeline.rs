@@ -132,6 +132,36 @@ pub struct MediaOverride {
     pub(crate) item: ItemId,
 }
 
+// One bit per writer and two column bits per writer (its left and right edges).
+const MAX_SOLID_LAYERS: usize = u64::BITS as usize;
+
+/// Final writers in a bottom-to-top stack of opaque pixel rectangles. Every
+/// region of constant membership starts at a pair of rectangle edges, including
+/// gaps starting at an exclusive end. Visit those coordinates in any order,
+/// even with duplicates. No sorting, pixel-sized storage or search over subsets.
+fn solid_writers(rects: &[color::PxRect]) -> u64 {
+    let mut columns = [0u128; MAX_SOLID_LAYERS];
+    for (r, mask) in rects.iter().zip(&mut columns) {
+        for (bit, x) in rects.iter().flat_map(|s| [s.x0, s.x1]).enumerate() {
+            if (r.x0..r.x1).contains(&x) {
+                *mask |= 1u128 << bit;
+            }
+        }
+    }
+
+    let mut writers = 0u64;
+    for y in rects.iter().flat_map(|r| [r.y0, r.y1]) {
+        let mut covered = 0u128;
+        for (i, r) in rects.iter().enumerate().rev() {
+            if (r.y0..r.y1).contains(&y) && columns[i] & !covered != 0 {
+                writers |= 1u64 << i;
+                covered |= columns[i];
+            }
+        }
+    }
+    writers
+}
+
 /// The most pixels a solid layer's buffer holds (as the other layer buffers are held to).
 const MAX_SOLID_PIXELS: f64 = 16.0e6;
 
@@ -1023,14 +1053,12 @@ impl<'a> Renderer<'a> {
             })
     }
 
-    /// On a blank CPU export canvas, identical solid rectangles overwrite each other
-    /// completely. A cold stack of N such layers needs one source and one warp. This
-    /// says nothing about the frequency of these stacks after held-picture reuse.
-    fn coincident_solids(&self, ctx: &EvalCtx, visible: &[&Layer], canvas: &Canvas) -> bool {
-        // Bound the duplicate-ID check even when almost all layers are hidden.
-        const MAX_LAYERS: usize = 64;
+    /// Which visible layers must draw on a blank CPU export canvas. Keep the cheap
+    /// coincident case by default. Only try other unions on explicit opt-in.
+    fn required_solids(&self, ctx: &EvalCtx, visible: &[&Layer], canvas: &Canvas) -> Option<u64> {
         if self.job.is_none()
-            || ctx.comp.layers.len() > MAX_LAYERS
+            || !(2..=MAX_SOLID_LAYERS).contains(&visible.len())
+            || ctx.comp.layers.len() > MAX_SOLID_LAYERS
             || self.vector_failure.is_none_or(|failure| failure.get().is_some())
             || !self.top
             || self.opts.backend != Backend::Cpu
@@ -1045,33 +1073,51 @@ impl<'a> Renderer<'a> {
             || self.pipe.space.is_some()
             || visible.iter().any(|l| !matches!(l.source, LayerSource::Solid { .. }) || l.switches.adjustment)
         {
-            return false;
+            return None;
         }
         // A plain solid has zero buffer offset, so its layer matrix is its actual warp.
-        let mut rect = None;
-        let same = self.aligned_solids(ctx, visible, |layer, opacity, here| {
-            let (x, y, w, h) = here;
-            opacity == 1.0
-                && layer.switches.frame_blend == FrameBlend::Off
-                && layer.switches.sampling == effectcraft_project::Sampling::Bilinear
-                && w > 0
-                && h > 0
-                && x >= 0.0
-                && y >= 0.0
-                && x + f64::from(w) <= f64::from(canvas.width)
-                && y + f64::from(h) <= f64::from(canvas.height)
-                && rect.replace(here).is_none_or(|previous| previous == here)
+        let mut rects = [color::PxRect { x0: 0, y0: 0, x1: 0, y1: 0 }; MAX_SOLID_LAYERS];
+        let mut count = 0;
+        let mut coincident = true;
+        let eligible = self.aligned_solids(ctx, visible, |layer, opacity, (x, y, w, h)| {
+            if opacity != 1.0
+                || layer.switches.frame_blend != FrameBlend::Off
+                || layer.switches.sampling != effectcraft_project::Sampling::Bilinear
+                || w == 0
+                || h == 0
+                || x < 0.0
+                || y < 0.0
+                || x + f64::from(w) > f64::from(canvas.width)
+                || y + f64::from(h) > f64::from(canvas.height)
+            {
+                return false;
+            }
+            // aligned_solids proved integral translations, and both ends fit above.
+            let (x0, y0) = (x as u32, y as u32);
+            let rect = color::PxRect { x0, y0, x1: x0 + w, y1: y0 + h };
+            if coincident && count > 0 && rect != rects[0] {
+                if std::env::var_os("EFFECTCRAFT_TESSERA_GRAPH").is_none_or(|v| v != "1") {
+                    return false;
+                }
+                coincident = false;
+            }
+            rects[count] = rect;
+            count += 1;
+            true
         });
-        if !same || self.footage.called_off() || self.cache.is_some_and(|cache| cache.persistent().is_some()) {
-            return false;
+        if !eligible || self.footage.called_off() || self.cache.is_some_and(|cache| cache.persistent().is_some()) {
+            return None;
         }
-        let mut ids = [0; MAX_LAYERS];
+        let mut ids = [0; MAX_SOLID_LAYERS];
         let ids = &mut ids[..ctx.comp.layers.len()];
         for (id, layer) in ids.iter_mut().zip(ctx.comp.layers.iter()) {
             *id = layer.id.0;
         }
         ids.sort_unstable();
-        ids.windows(2).all(|pair| pair[0] != pair[1])
+        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+            return None;
+        }
+        Some(if coincident { 1u64 << (count - 1) } else { solid_writers(&rects[..count]) })
     }
 
     /// Draw a comp's layers (bottom to top) into `canvas` (blending space).
@@ -1083,15 +1129,21 @@ impl<'a> Renderer<'a> {
 
     fn draw_layers(&self, ctx: &EvalCtx<'a>, canvas: &mut Canvas, mut blank: bool) {
         // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first).
-        let visible = self.visible_layers(ctx);
+        let mut visible = self.visible_layers(ctx);
         let blank_start = blank;
         let mut skip_adjustments = None;
         let mut previous_blur = None;
         let mut i = 0;
-        if blank && visible.len() > 1 && self.coincident_solids(ctx, &visible, canvas) {
-            // Keep the covering layer's normal non-first-layer rounding.
-            i = visible.len() - 1;
-            blank = false;
+        if blank
+            && let Some(mut writers) = self.required_solids(ctx, &visible, canvas)
+        {
+            // Only the original bottom layer may skip first-layer rounding.
+            blank = writers & 1 != 0;
+            visible.retain(|_| {
+                let keep = writers & 1 != 0;
+                writers >>= 1;
+                keep
+            });
         }
         while i < visible.len() {
             if visible[i].switches.adjustment && *skip_adjustments.get_or_insert_with(|| blank_start && self.identity_adjustments(ctx, &visible)) {
