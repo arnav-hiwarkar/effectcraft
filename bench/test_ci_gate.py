@@ -13,6 +13,7 @@ import replay_probe as replay
 from ci_gate import census
 from corpus import FRAMES, expected_plan
 from corpus_report import read
+import expression_scenes
 
 
 def digest(value):
@@ -59,7 +60,8 @@ class GateTest(unittest.TestCase):
             return row
 
         receipt = dict(decoded=digest("decoded"), pcm_sha256=digest("audio"),
-                       alpha_range=[0, 120], first_frame_luma_levels=512)
+                       alpha_range=[0, 120], first_frame_luma_levels=512,
+                       sample_frames=list(expression_scenes.SAMPLES), sample_widths=[60, 120, 60])
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             stack.enter_context(patch.multiple(census, REPORT=Path(tmp), plan_for=plan_for,
                                                inputs=lambda: sources,
@@ -163,6 +165,7 @@ class GateTest(unittest.TestCase):
         self.assertEqual(set(report["errors"]), {"title", "moving", "deep"})
         self.assertNotIn("including_held", report)
         self.assertNotIn("original_including_held", report)
+        self.assertNotIn("previous_including_held", report)
         self.assertNotIn("tenfold_scenes", report)
         self.assertNotIn("Geomean", ci_gate.summary(report))
 
@@ -177,12 +180,46 @@ class GateTest(unittest.TestCase):
             if plan["scene"] == "deep":
                 raise ValueError("bad 10-bit decode")
             return dict(decoded=digest("decoded"), pcm_sha256=digest("audio"),
-                        alpha_range=[0, 120], first_frame_luma_levels=512)
+                        alpha_range=[0, 120], first_frame_luma_levels=512,
+                        sample_frames=list(expression_scenes.SAMPLES), sample_widths=[60, 120, 60])
 
         code, report = self.trial(lambda *_: None, plan_for=wrong_plan, receipt_for=check)
         self.assertEqual(code, 2)
         self.assertEqual(set(report["errors"]), {"odd", "deep"})
         self.assertIn("bad 10-bit decode", report["errors"]["deep"])
+
+    def test_identical_frozen_expression_outputs_cannot_score(self):
+        def frozen(plan, path):
+            return dict(decoded=digest("same fallback"), pcm_sha256=digest("audio"),
+                        alpha_range=[0, 120], first_frame_luma_levels=512,
+                        sample_frames=list(expression_scenes.SAMPLES), sample_widths=[90, 90, 90])
+
+        code, report = self.trial(lambda *_: None, receipt_for=frozen)
+        self.assertEqual(code, 2)
+        self.assertEqual(set(report["errors"]), {"rig", "bounds4k"})
+        self.assertNotIn("including_held", report)
+
+    def test_markers_must_move_when_the_plate_expands(self):
+        def layout(half_width):
+            line = bytearray(3840)
+            for start, end in ((1420, 1460), (1920 - half_width, 1920 + half_width), (2380, 2420)):
+                line[start:end] = bytes([220]) * (end - start)
+            return expression_scenes.layout("bounds4k", 15, bytes(1270 * 3840) + line, 3840)
+
+        self.assertGreater(layout(400), 0)
+        with self.assertRaisesRegex(ValueError, "stale shape bounds"):
+            layout(440)
+
+    def test_rig_rejects_one_tile_with_default_scale(self):
+        plane = bytearray(1920 * 1080)
+        for row in range(6):
+            start = (90 + 180 * row) * 1920 + (164 if row % 2 == 0 else 76)
+            for centre in range(start, start + 1920, 240):
+                plane[centre - 60:centre + 60] = b"\xff" * 120
+        self.assertGreater(expression_scenes.layout("rig", 15, plane, 1920), 0)
+        plane[centre - 60:centre - 50] = plane[centre + 50:centre + 60] = bytes(10)
+        with self.assertRaisesRegex(ValueError, "wrong rig scale"):
+            expression_scenes.layout("rig", 15, plane, 1920)
 
 
 class ReplayTest(unittest.TestCase):

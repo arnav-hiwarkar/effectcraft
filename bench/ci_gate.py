@@ -6,6 +6,7 @@ import sys
 import traceback
 from pathlib import Path
 
+import expression_scenes
 from corpus import FRAMES, aggregate, comparison
 from corpus_report import read, require, score_scene
 
@@ -40,8 +41,11 @@ EXTRA = {
     "title4k": (180, "4k/text"),
     "movinglong": (300, "motion/long"),
 }
-require(list(ORIGINAL) == list(FRAMES) == census.CORPUS and not EXTRA.keys() & FRAMES.keys(),
+PREVIOUS = list(ORIGINAL) + list(EXTRA)
+require(list(ORIGINAL) == list(FRAMES) == census.CORPUS and not EXTRA.keys() & FRAMES.keys()
+        and not expression_scenes.SCENES.keys().intersection(PREVIOUS),
         "unexpected pinned corpus")
+EXTRA.update(expression_scenes.SCENES)
 FRAMES.update({name: frames for name, (frames, _) in EXTRA.items()})
 REGIMES = ORIGINAL | {name: regime for name, (_, regime) in EXTRA.items()}
 # Candidate increase in percent. Speed ratios emitted by corpus.py are base/head.
@@ -82,6 +86,9 @@ def evaluate(scene, data, holds_profile=False):
     # Reuse the offline validator for source, decode, plan, order, per-arm
     # telemetry, duplicate trials, cache, fallback and output stability checks.
     score_scene(scene, data, False, issues)
+    if scene in expression_scenes.SCENES:
+        for receipt in data["checks"].values():
+            expression_scenes.verify_receipt(receipt)
     # Replace only the old zero-tolerance timing diagnostics. All other
     # observations, including new ones from the verifier, remain blocking.
     legacy = {"elapsed regression", "plain/ns regression", "plain/kib regression"}
@@ -150,7 +157,8 @@ def summary(report):
     else:
         lines += ["", "| Coverage including holds | Metric | Geomean × | Worst scene | Worst × |",
                   "|---|---|---:|---|---:|"]
-        for key, coverage in (("original_including_held", "Original 15"), ("including_held", "All scenes")):
+        for key, coverage in (("original_including_held", "Original 15"),
+                              ("previous_including_held", "Previous 20"), ("including_held", "All scenes")):
             for metric, label in (("ns", "Wall"), ("kib", "Peak RSS")):
                 s = report[key][metric]
                 lines.append(f"| {coverage} | {label} | {s['geomean']:.4f} | "
@@ -188,6 +196,7 @@ def run(holds_profile=False):
     if not errors:
         report["including_held"] = {key: aggregate(scenes, key) for key in LIMITS}
         report["original_including_held"] = {key: subset_summary(scenes, key, ORIGINAL) for key in LIMITS}
+        report["previous_including_held"] = {key: subset_summary(scenes, key, PREVIOUS) for key in LIMITS}
         report["tenfold_scenes"] = [name for name, scene in scenes.items()
                                     if name not in held and scene["ns"]["tenfold_pairs"] == census.REPS]
     census.save("gate", report)
@@ -229,6 +238,7 @@ def main():
         prepare_run("holds", hold_environment)
     else:
         prepare_run()
+    expression_scenes.install(census)
     return run(holds)
 
 
