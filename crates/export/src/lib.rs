@@ -44,6 +44,7 @@ mod hevc_av1;
 mod kept;
 mod out;
 mod pipeline;
+mod prior;
 mod reuse;
 #[doc(hidden)]
 pub use reuse::REUSE_HITS;
