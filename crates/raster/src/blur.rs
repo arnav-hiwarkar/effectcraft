@@ -297,32 +297,74 @@ pub fn gaussian_blur_exact(img: &Image, sigma_x: f64, sigma_y: f64, repeat: bool
     gauss_pass(&gauss_pass(img, sigma_x, false, repeat), sigma_y, true, repeat)
 }
 
-/// Motion blur along `angle_deg` (0 = vertical in AE's Directional Blur, measured clockwise from
-/// up) over `length` pixels.
-pub fn directional_blur(img: &Image, angle_deg: f64, length: f64) -> Image {
-    if !(0.5..f64::INFINITY).contains(&length) || !angle_deg.is_finite() {
-        return img.clone();
-    }
+fn directional_axis(angle_deg: f64) -> [f64; 2] {
     let a = angle_deg.to_radians();
-    let (dx, dy) = (a.sin(), -a.cos());
+    [a.sin(), -a.cos()]
+}
+
+/// Canvas pixels needed per side for a directional blur. Every offset is
+/// bounded by the two endpoints. Include the other bilinear tap even on
+/// an exact axis, where a zero weight can still encounter a nonfinite pixel.
+pub fn directional_reach(angle_deg: f64, length: f64) -> Option<[u32; 2]> {
+    if !length.is_finite() || !angle_deg.is_finite() {
+        return None;
+    }
+    if length < 0.5 {
+        return Some([0; 2]);
+    }
+    let axis = directional_axis(angle_deg);
+    Some(axis.map(|d| ((d.abs() * (0.5 * length)).ceil() as u32).saturating_add(1)))
+}
+
+/// Motion blur along an angle (0 = vertical, measured clockwise from up).
+pub fn directional_blur(img: &Image, angle_deg: f64, length: f64) -> Image {
+    directional_blur_at(img, angle_deg, length, [0; 2])
+}
+
+/// Directional blur of a window whose top-left pixel is at origin.
+/// Only the interior with the full tap support is valid away from canvas edges.
+pub fn directional_blur_at(img: &Image, angle_deg: f64, length: f64, origin: [u32; 2]) -> Image {
+    directional_blur_region(img, angle_deg, length, origin, [0, 0, img.width, img.height]).unwrap_or_else(|| img.clone())
+}
+
+/// Compute only the requested half-open output in input-local pixels.
+/// Keep all input taps, including those outside the output rectangle.
+/// Decline an empty, out-of-range or inactive request before allocating.
+pub fn directional_blur_region(img: &Image, angle_deg: f64, length: f64, origin: [u32; 2], output: [u32; 4]) -> Option<Image> {
+    let [x0, y0, x1, y1] = output;
+    if x0 >= x1 || y0 >= y1 || x1 > img.width || y1 > img.height || !(0.5..f64::INFINITY).contains(&length) || !angle_deg.is_finite() {
+        return None;
+    }
+    let [dx, dy] = directional_axis(angle_deg);
     let n = (length.ceil() as usize).saturating_mul(2).saturating_add(1).clamp(3, 257);
-    // The layer may have a full blur length of padding on every side. On
-    // sparse input, move the support of each tap instead of running every
-    // sample on every transparent output pixel. Keep dense rows pixel-major.
-    let bounds @ [x0, y0, x1, y1] = img.drawn_rect();
-    if x0 == x1 || y0 == y1 {
-        return Image::new(img.width, img.height);
+    // Keep the sparse source path for large requests. A tiny matte
+    // should not trigger a scan of the entire borrowed canvas.
+    let area = u64::from(x1 - x0) * u64::from(y1 - y0);
+    if area > img.data.len() as u64 / 4 {
+        let bounds @ [l, t, r, b] = img.drawn_rect();
+        if l == r || t == b {
+            return Some(Image::new(x1 - x0, y1 - y0));
+        }
+        if u64::from(r - l) * u64::from(b - t) <= img.data.len() as u64 / 4 {
+            return Some(sparse_directional(img, bounds, [dx, dy], length, n, origin, output));
+        }
     }
-    if u64::from(x1 - x0) * u64::from(y1 - y0) <= img.data.len() as u64 / 4 {
-        return sparse_directional(img, bounds, [dx, dy], length, n);
-    }
-    let mut out = Image::new(img.width, img.height);
+    let offsets: Vec<_> = (0..n)
+        .map(|i| {
+            let t = (i as f64 / (n - 1) as f64 - 0.5) * length;
+            (dx * t, dy * t)
+        })
+        .collect();
+    let [left, top] = origin.map(f64::from);
+    let mut out = Image::new(x1 - x0, y1 - y0);
     out.rows_mut().for_each(|(y, row)| {
+        let cy = top + f64::from(y0) + y as f64 + 0.5;
         for (x, px) in row.iter_mut().enumerate() {
+            let cx = left + f64::from(x0) + x as f64 + 0.5;
             let mut acc = [0.0f32; 4];
-            for i in 0..n {
-                let t = (i as f64 / (n - 1) as f64 - 0.5) * length;
-                let p = img.sample_bilinear(x as f64 + 0.5 + dx * t, y as f64 + 0.5 + dy * t);
+            for &(u, v) in &offsets {
+                // Round the tap on the original canvas before rebasing storage.
+                let p = img.sample_bilinear((cx + u) - left, (cy + v) - top);
                 for c in 0..4 {
                     acc[c] += p[c];
                 }
@@ -330,31 +372,34 @@ pub fn directional_blur(img: &Image, angle_deg: f64, length: f64) -> Image {
             *px = acc.map(|v| v / n as f32);
         }
     });
-    out
+    Some(out)
 }
 
 /// Keep the same destination grid, offset arithmetic, summation order and
 /// denominator as the full blur. Only skip taps whose four neighbours are zero.
-fn sparse_directional(img: &Image, [x0, y0, x1, y1]: [u32; 4], [dx, dy]: [f64; 2], length: f64, n: usize) -> Image {
-    let span = |lo: u32, hi: u32, offset: f64, limit: u32| {
+fn sparse_directional(
+    img: &Image, [x0, y0, x1, y1]: [u32; 4], [dx, dy]: [f64; 2], length: f64, n: usize, origin: [u32; 2], [ox, oy, end_x, end_y]: [u32; 4],
+) -> Image {
+    let [base_x, base_y] = origin.map(f64::from);
+    let span = |lo: u32, hi: u32, offset: f64, start: u32, end: u32| {
         // Pixel centres cancel in the inverse translation. Round outwards
         // with a neighbour on each side, including zero-weight taps of NaNs.
         // Clip in f64 before narrowing even for lengths beyond integer range.
         let first = (f64::from(lo) - offset).floor() - 1.0;
-        let end = (f64::from(hi) - offset).ceil() + 1.0;
-        let clip = |x: f64| x.clamp(0.0, f64::from(limit)) as usize;
-        clip(first)..clip(end)
+        let last = (f64::from(hi) - offset).ceil() + 1.0;
+        let clip = |x: f64| (x.clamp(f64::from(start), f64::from(end)) as u32 - start) as usize;
+        clip(first)..clip(last)
     };
     let taps: Vec<_> = (0..n)
         .filter_map(|i| {
             let t = (i as f64 / (n - 1) as f64 - 0.5) * length;
             let (u, v) = (dx * t, dy * t);
-            let cols = span(x0, x1, u, img.width);
-            let rows = span(y0, y1, v, img.height);
+            let cols = span(x0, x1, u, ox, end_x);
+            let rows = span(y0, y1, v, oy, end_y);
             (!cols.is_empty() && !rows.is_empty()).then_some((u, v, cols, rows))
         })
         .collect();
-    let mut out = Image::new(img.width, img.height);
+    let mut out = Image::new(end_x - ox, end_y - oy);
     out.rows_mut().for_each(|(y, row)| {
         let (mut left, mut right) = (row.len(), 0);
         for (u, v, cols, rows) in &taps {
@@ -363,9 +408,10 @@ fn sparse_directional(img: &Image, [x0, y0, x1, y1]: [u32; 4], [dx, dy]: [f64; 2
             }
             left = left.min(cols.start);
             right = right.max(cols.end);
-            let sy = y as f64 + 0.5 + v;
+            let sy = (base_y + f64::from(oy) + y as f64 + 0.5 + v) - base_y;
             for (x, acc) in cols.clone().zip(&mut row[cols.clone()]) {
-                let p = img.sample_bilinear(x as f64 + 0.5 + u, sy);
+                let sx = (base_x + f64::from(ox) + x as f64 + 0.5 + u) - base_x;
+                let p = img.sample_bilinear(sx, sy);
                 for c in 0..4 {
                     acc[c] += p[c];
                 }
@@ -442,6 +488,52 @@ pub fn radial_blur(img: &Image, center: (f64, f64), amount: f64, zoom: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotated_windows_match_uncropped_directional_taps_on_an_odd_raster() {
+        let mut img = Image::new(93, 57);
+        for (i, px) in img.data.iter_mut().enumerate() {
+            let a = ((i * 79) % 1024) as f32 / 1023.0;
+            *px = [a * 1.5, -a, a * a, a];
+        }
+        for (angle, length) in [(0.0_f64, 12.5_f64), (89.999, 20.25), (-37.0, 19.2), (135.0, 0.5), (270.0, 145.0)] {
+            let [rx, ry] = directional_reach(angle, length).unwrap();
+            let a = angle.to_radians();
+            let n = (2 * length.ceil() as usize + 1).min(257);
+            for [x, y] in [[0u32, 0u32], [43, 21], [86, 52]] {
+                let (l, t) = (x.saturating_sub(rx), y.saturating_sub(ry));
+                let (r, b) = ((x + 7 + rx).min(img.width), (y + 5 + ry).min(img.height));
+                let input = img.crop(i64::from(l), i64::from(t), r - l, b - t);
+                let out = directional_blur_at(&input, angle, length, [l, t]);
+                let region = [x - l, y - t, x - l + 7, y - t + 5];
+                let compact = directional_blur_region(&input, angle, length, [l, t], region).unwrap();
+                assert!(compact.data.len() < input.data.len());
+                assert_eq!(compact, out.crop(i64::from(x - l), i64::from(y - t), 7, 5));
+                for j in y..y + 5 {
+                    for i in x..x + 7 {
+                        // Original full-canvas tap ladder, independent of the window plan.
+                        let mut sum = [0.0f32; 4];
+                        for k in 0..n {
+                            let step = (k as f64 / (n - 1) as f64 - 0.5) * length;
+                            let p = img.sample_bilinear(f64::from(i) + 0.5 + a.sin() * step, f64::from(j) + 0.5 - a.cos() * step);
+                            for c in 0..4 {
+                                sum[c] += p[c];
+                            }
+                        }
+                        let actual = out.get(i64::from(i - l), i64::from(j - t));
+                        assert_eq!(actual.map(f32::to_bits), sum.map(|s| (s / n as f32).to_bits()), "{angle} at {i},{j}");
+                    }
+                }
+            }
+        }
+        for bad in [[0, 0, u32::MAX, 5], [7, 2, 6, 3], [0, 0, 1, 0], [1, 0, 2, img.height + 1]] {
+            assert!(directional_blur_region(&img, 45.0, 200.0, [0; 2], bad).is_none());
+        }
+        let [x, y] = directional_reach(-45.0, f64::MAX).unwrap();
+        assert!(x >= img.width && y >= img.height);
+        assert!(directional_reach(f64::NAN, 30.0).is_none());
+        assert!(directional_reach(30.0, f64::INFINITY).is_none());
+    }
 
     /// Zoom spreads up to 2 keep `1 ± spread / 2` exactly as before (#3467); wider ones run
     /// from the centre (scale 0) out to `1 + spread / 2`, evenly and never below 0.
@@ -849,6 +941,34 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_directional_clips_tap_spans_to_the_requested_output_on_the_original_grid() {
+        let mut img = Image::new(53, 31);
+        img.set(19, 16, [1.5, -0.25, 0.625, 0.75]);
+        img.set(24, 14, [0.25, 0.75, 0.5, 0.0]);
+        let origin = [u32::MAX - 99, 211];
+        let [left, top] = origin.map(f64::from);
+        let angle = -36.75_f64;
+        let a = angle.to_radians();
+        let out = directional_blur_region(&img, angle, 13.5, origin, [7, 3, 49, 28]).unwrap();
+        assert!(out.data.iter().any(|p| p[3] > 0.0));
+        for y in 3..28 {
+            for x in 7..49 {
+                let mut sum = [0.0_f32; 4];
+                for k in 0..29 {
+                    let t = (f64::from(k) / 28.0 - 0.5) * 13.5;
+                    let sx = (left + x as f64 + 0.5 + a.sin() * t) - left;
+                    let sy = (top + y as f64 + 0.5 - a.cos() * t) - top;
+                    let p = img.sample_bilinear(sx, sy);
+                    for c in 0..4 {
+                        sum[c] += p[c];
+                    }
+                }
+                assert_eq!(out.get(x - 7, y - 3).map(f32::to_bits), sum.map(|v| (v / 29.0).to_bits()));
             }
         }
     }
