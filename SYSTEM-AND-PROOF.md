@@ -165,3 +165,5 @@ The following interfaces are available for provider development. Their presence 
 * The [Linux software adapter](docs/tessera/software.md) is an isolated Rust helper for explicitly supplied SVT-AV1, libaom and Kvazaar executables. No provider is bundled or selected by default. The host still needs provider-specific configuration validation and integration. Distribution, licensing and signing remain with the operator.
 
 All these paths are development source. No speed, quality or memory claim applies to this combined revision.
+
+The [native hardware selector](docs/tessera/hardware.md) accepts ordered `--video-helper API=ABSOLUTE_PATH` arguments. It can reject an invalid configuration and try the next provider before submitting pictures. After submission the movie keeps its chosen encoder. The tree contains the VideoToolbox prototype. NVENC, AMF, QSV and VAAPI routes currently need separately installed protocol adapters. The helper trust, 8-bit input and quality limitations in the provider guide still apply.
