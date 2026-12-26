@@ -216,11 +216,19 @@ Output bytes can change. There is no pixel analysis or driver readback.
 | Flat, short, or uncertain including nested, 3D and effect-heavy scenes | Control | Any nonempty movie |
 
 These cutoffs limit the planned comparison pictures to one quarter of the
-movie length. A short job still opens a control. The host records the scene
-estimate, selected trial and validated observation in the encoder description.
-A clean unsupported response or cached refusal for a multi-session automatic
-trial permits one fresh control before movie input. That attempt shares the
-original host deadline and needs its own full control receipt. A stopped
+movie length. Only when the table selects control can the host try the CUDA
+end hold above. It budgets one eighth of the remaining adapter startup time
+for the render-key scan. The final run must cover at least half the movie
+and contain 16 to 600 frames. The lower bound saves at least 15 raw movie
+writes. An uncertain or expired scan keeps the control. An accepted hold
+uses the black probe and its own receipt, without a simultaneous AQ trial.
+Every later submission must match the anchor or the export fails.
+
+The host records the scene estimate and selected path in the encoder
+description. A clean unsupported response or cached refusal for a multi-session
+automatic trial or automatic hold permits one fresh control before movie input.
+The retry shares the original host deadline and needs its own full control
+receipt. The explicit end hold has no such retry. A stopped
 helper, failed receipt or interrupted export cannot take this retry.
 An accepted fallback identifies the refused trial. Other configured providers
 retain their normal order if this route declines.

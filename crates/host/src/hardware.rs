@@ -590,11 +590,6 @@ impl VideoHelperEncoder {
     ) -> Result<Job<'a>, HardwareRefusal> {
         use VideoError::{CachedTimeout, CachedUnsupported, DeviceBlocked};
 
-        let selection = match launch {
-            nvenc::Launch::Auto(selection) => Some(selection),
-            _ => None,
-        };
-
         let (codec, profile) = match (r.codec, r.bit_depth) {
             (HardwareCodec::H264, _) => (Codec::H264, "high"),
             (HardwareCodec::Hevc, 10) => (Codec::Hevc, "main10"),
@@ -674,15 +669,7 @@ impl VideoHelperEncoder {
             return Err(HardwareRefusal::Declined("NVENC trial requires VBR without B pictures or a manual NVENC override".into()));
         }
         let mut command = (adapter.command)();
-        if let Some(selection) = selection {
-            // The helper client snapshots this child setting for the probe
-            // cache key and checks its exact receipt before returning a job.
-            command.env("EFFECTCRAFT_NVENC_TRIAL", selection.trial).env("EFFECTCRAFT_HW_RATE", "vbr").env("EFFECTCRAFT_HW_BFRAMES", "0");
-        }
-        if let nvenc::Launch::Tail(held) = launch {
-            command.arg(format!("--nvenc-tail={}:{held}", r.frames));
-            command.env("EFFECTCRAFT_HW_RATE", "vbr").env("EFFECTCRAFT_HW_BFRAMES", "0");
-        }
+        launch.configure(&mut command, r.frames);
         if let Some(trial) = adapter.intel {
             command.arg(trial.argument());
         }
@@ -771,7 +758,7 @@ impl VideoHelperEncoder {
                 _ => return Err(HardwareRefusal::Declined("conflicting HEVC rate controls".into())),
             };
             if let Err(problem) = &result
-                && let Some(control) = selection.and_then(|s| s.retry(problem, helper.is_running()))
+                && let Some(control) = launch.retry(problem, helper.is_running())
             {
                 // The bridge serves one job. Release its pipes and exchange
                 // before launching the only allowed retry on the same budget.
@@ -832,7 +819,7 @@ impl VideoHelperEncoder {
                     };
                     format!("{} (device #{}, {mode} requested, {proof}, bytes may change)", provider.name(), index + 1)
                 } else if adapter.probe {
-                    let evidence = if adapter.nvenc_tail {
+                    let evidence = if matches!(launch, nvenc::Launch::Tail { .. }) {
                         opened.confirmed_nvenc_tail(&params, r.bit_depth)
                     } else if adapter.mf_b1 {
                         let samples = opened
@@ -918,12 +905,7 @@ impl VideoHelperEncoder {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }
             let mut description = description;
-            if let Some(selection) = selection {
-                description.push_str(&selection.describe());
-            }
-            if let nvenc::Launch::Tail(held) = launch {
-                description.push_str(&format!(", CUDA end hold requested for {held} frames, {} raw movie inputs planned", r.frames - held + 1));
-            }
+            description.push_str(&launch.describe(r.frames));
             let (description, hold) = if adapter.policy == RatePolicy::HeldQp {
                 if !opened.surface || !helper.supports_surface_repeat(opened.job) {
                     return Err(HardwareRefusal::Declined("held surface replay requires negotiated semiplanar repeats".into()));

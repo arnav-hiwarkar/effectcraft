@@ -10,7 +10,7 @@ use super::*;
 pub(super) enum Launch {
     Ordinary,
     Auto(Selection),
-    Tail(u64),
+    Tail { held: u64, auto: Option<Selection> },
 }
 
 impl Launch {
@@ -21,24 +21,74 @@ impl Launch {
         hint: &dyn Fn(Duration) -> u64,
         by: Instant,
     ) -> Result<Self, HardwareRefusal> {
-        if adapter.nvenc_auto {
-            return scene.select(r).map(Self::Auto);
-        }
-        if !adapter.nvenc_tail {
+        if !adapter.nvenc_auto && !adapter.nvenc_tail {
             return Ok(Self::Ordinary);
         }
-        if r.quality.is_some()
-            || r.keyint < 2
-            || !(2..=u64::from(u32::MAX)).contains(&r.frames)
-            || !matches!((r.codec, r.bit_depth), (HardwareCodec::H264, 8) | (HardwareCodec::Hevc, 8 | 10))
-        {
+        let eligible = r.quality.is_none()
+            && r.keyint >= 2
+            && (2..=u64::from(u32::MAX)).contains(&r.frames)
+            && matches!((r.codec, r.bit_depth), (HardwareCodec::H264, 8) | (HardwareCodec::Hevc, 8 | 10));
+        let remaining = by.saturating_duration_since(Instant::now());
+        if adapter.nvenc_auto {
+            let selection = scene.select(r)?;
+            // Keep every tuned trial. Only replace a control if the static
+            // ending saves at least a control preroll of movie writes and
+            // covers half the movie. Reserve most of startup for the probe.
+            let minimum = r.frames.div_ceil(2).max(16);
+            let maximum = r.frames.min(600);
+            let budget = remaining / 8;
+            if eligible && selection.trial == "control" && minimum <= maximum && !budget.is_zero() {
+                let held = hint(budget);
+                if (minimum..=maximum).contains(&held) && Instant::now() < by {
+                    return Ok(Self::Tail { held, auto: Some(selection) });
+                }
+            }
+            return Ok(Self::Auto(selection));
+        }
+        if !eligible {
             return Err(HardwareRefusal::Declined("NVENC end hold needs H.264 or HEVC bitrate with a predicted picture".into()));
         }
-        let held = hint(by.saturating_duration_since(Instant::now()));
+        let held = hint(remaining);
         if !(2..=r.frames.min(600)).contains(&held) || Instant::now() >= by {
             return Err(HardwareRefusal::Declined("NVENC could not establish a static end within the startup budget".into()));
         }
-        Ok(Self::Tail(held))
+        Ok(Self::Tail { held, auto: None })
+    }
+
+    // The helper client snapshots these mutually exclusive requests for
+    // the probe cache key and verifies the exact receipt before movie input.
+    pub fn configure(self, command: &mut Command, frames: u64) {
+        match self {
+            Self::Ordinary => return,
+            Self::Auto(selection) => command.env("EFFECTCRAFT_NVENC_TRIAL", selection.trial),
+            Self::Tail { held, .. } => command.arg(format!("--nvenc-tail={frames}:{held}")),
+        };
+        command.env("EFFECTCRAFT_HW_RATE", "vbr").env("EFFECTCRAFT_HW_BFRAMES", "0");
+    }
+
+    pub fn describe(self, frames: u64) -> String {
+        match self {
+            Self::Ordinary => String::new(),
+            Self::Auto(selection) => selection.describe(),
+            Self::Tail { held, auto } => {
+                let scene = auto.map_or_else(String::new, |s| format!(", automatic scene estimate {}", s.scene.label()));
+                format!("{scene}, CUDA end hold requested for {held} frames, {} raw movie inputs planned", frames - held + 1)
+            }
+        }
+    }
+
+    // A stopped bridge may also return Unsupported for a mismatched
+    // receipt. Never downgrade that error or retry an uncertain failure.
+    pub fn retry(self, problem: &VideoError, running: bool) -> Option<Selection> {
+        if !running || !matches!(problem, VideoError::CachedUnsupported | VideoError::Job { code: ErrorCode::Unsupported, .. }) {
+            return None;
+        }
+        let (selection, declined) = match self {
+            Self::Auto(s) if s.trial != "control" => (s, s.trial),
+            Self::Tail { auto: Some(s), .. } => (s, "CUDA end hold"),
+            _ => return None,
+        };
+        Some(Selection { declined: Some(declined), trial: "control", ..selection })
     }
 }
 
@@ -152,13 +202,6 @@ pub(super) struct Selection {
 }
 
 impl Selection {
-    // A stopped bridge may also return Unsupported for a mismatched
-    // receipt. Never downgrade that error or retry an uncertain failure.
-    pub fn retry(self, problem: &VideoError, running: bool) -> Option<Self> {
-        let unsupported = matches!(problem, VideoError::CachedUnsupported | VideoError::Job { code: ErrorCode::Unsupported, .. });
-        (running && unsupported && self.trial != "control").then_some(Self { declined: Some(self.trial), trial: "control", ..self })
-    }
-
     pub fn describe(self) -> String {
         if let Some(declined) = self.declined {
             return format!(", scene estimate {}, {declined} refused, fresh control session accepted", self.scene.label());
@@ -269,24 +312,23 @@ mod tests {
         let selection = Selection { scene: Scene::Detail, trial: "temporal", short: false, declined: None };
         let refused = VideoError::Job { code: ErrorCode::Unsupported, message: String::new() };
         for error in [refused, VideoError::CachedUnsupported] {
-            let retry = selection.retry(&error, true).unwrap();
+            let retry = Launch::Auto(selection).retry(&error, true).unwrap();
             assert_eq!(retry.trial, "control");
             assert!(retry.describe().contains(selection.trial));
-            assert!(retry.retry(&error, true).is_none());
-            assert!(selection.retry(&error, false).is_none());
+            assert!(Launch::Auto(retry).retry(&error, true).is_none());
+            assert!(Launch::Auto(selection).retry(&error, false).is_none());
         }
         for error in [VideoError::Stopped, VideoError::DeviceBlocked, VideoError::CachedTimeout, VideoError::Job { code: ErrorCode::Encoder, message: String::new() }] {
-            assert!(selection.retry(&error, true).is_none());
+            assert!(Launch::Auto(selection).retry(&error, true).is_none());
         }
     }
 
-    #[test]
-    fn short_jobs_avoid_repeated_sessions_and_large_footage_limits_depth() {
-        let r = HardwareRequest {
+    fn movie(frames: u64) -> HardwareRequest {
+        HardwareRequest {
             codec: HardwareCodec::Hevc,
             bit_depth: 10,
             quality: None,
-            frames: 1800,
+            frames,
             width: 1920,
             height: 1080,
             rate: [30, 1],
@@ -295,13 +337,53 @@ mod tests {
             primaries: 1,
             transfer: 1,
             matrix: 1,
-        };
+        }
+    }
+
+    #[test]
+    fn automatic_hold_replaces_only_control_and_retries_without_tail_arguments() {
+        let path = std::env::current_exe().unwrap();
+        let adapter = format!("nvenc-auto={}", path.display()).parse::<VideoAdapter>().unwrap();
+        let by = Instant::now() + Duration::from_secs(60);
+        let r = movie(210);
+        let automatic = |held| Launch::choose(&adapter, &r, Scene::Graphics, &|_| held, by).unwrap();
+        for held in [0, 1, 104, 211] {
+            assert!(matches!(automatic(held), Launch::Auto(Selection { trial: "control", .. })));
+        }
+        let hold = automatic(192);
+        let mut command = (adapter.command)();
+        hold.configure(&mut command, r.frames);
+        assert!(command.get_args().any(|a| a == "--nvenc-tail=210:192"));
+        assert!(!command.get_envs().any(|(k, _)| k == "EFFECTCRAFT_NVENC_TRIAL"));
+        assert!(hold.describe(r.frames).contains("19 raw movie inputs"));
+        assert!(hold.retry(&VideoError::CachedTimeout, true).is_none());
+        assert!(hold.retry(&VideoError::CachedUnsupported, false).is_none());
+        let control = Launch::Auto(hold.retry(&VideoError::CachedUnsupported, true).unwrap());
+        let mut retry = (adapter.command)();
+        control.configure(&mut retry, r.frames);
+        assert!(retry.get_envs().any(|(k, v)| k == "EFFECTCRAFT_NVENC_TRIAL" && v.is_some_and(|t| t == "control")));
+        assert!(!retry.get_args().any(|a| a.to_string_lossy().starts_with("--nvenc-tail=")));
+        assert!(control.retry(&VideoError::CachedUnsupported, true).is_none());
+
+        let no_scan = &|_: Duration| -> u64 { panic!("ineligible control or tuned trial scanned the suffix") };
+        for (frames, scene) in [(15, Scene::Flat), (1201, Scene::Flat), (480, Scene::Graphics), (300, Scene::Detail)] {
+            let launch = Launch::choose(&adapter, &movie(frames), scene, no_scan, by).unwrap();
+            assert!(matches!(launch, Launch::Auto(_)));
+        }
+        let explicit = format!("nvenc-tail-probe={}", path.display()).parse::<VideoAdapter>().unwrap();
+        let tail = Launch::choose(&explicit, &r, Scene::Graphics, &|_| 2, by).unwrap();
+        assert!(tail.retry(&VideoError::CachedUnsupported, true).is_none());
+    }
+
+    #[test]
+    fn short_jobs_avoid_repeated_sessions_and_large_footage_limits_depth() {
+        let r = movie(1800);
         let path = std::env::current_exe().unwrap();
         let adapter = format!("nvenc-tail-probe={}", path.display()).parse::<VideoAdapter>().unwrap();
         let by = Instant::now() + Duration::from_secs(60);
         let request = HardwareRequest { frames: 300, ..r };
         let plan = |held| Launch::choose(&adapter, &request, Scene::Unknown, &|_| held, by);
-        assert!(matches!(plan(282), Ok(Launch::Tail(282))));
+        assert!(matches!(plan(282), Ok(Launch::Tail { held: 282, auto: None })));
         assert!(plan(1).is_err() && plan(301).is_err());
         let quality = HardwareRequest { quality: Some(70), ..request };
         assert!(Launch::choose(&adapter, &quality, Scene::Unknown, &|_| panic!("quality must decline before the scan"), by).is_err());

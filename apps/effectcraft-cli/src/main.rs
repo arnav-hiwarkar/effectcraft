@@ -194,7 +194,9 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            Every held picture must match. A late mismatch aborts the export.
                                            nvenc-auto uses composition metadata to try temporal AQ and up to three
                                            lookahead frames for bitrate jobs. Requires VBR, no B frames, keyint >= 7
-                                           and no manual NVENC trial. Quality and speed are unmeasured.
+                                           and no manual NVENC trial. A control job can try the CUDA end hold above
+                                           for at least 16 frames covering half the movie or more. A late mismatch
+                                           aborts the export. Quality and speed are unmeasured.
                                            nvenc-cq tries HEVC target quality under a peak bitrate with the same
                                            size guard. Probe size changes do not certify visual quality.
                                            ROI is off. Native driver settings remain unverified.
