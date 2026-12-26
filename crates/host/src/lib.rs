@@ -221,6 +221,19 @@ impl FileExporter {
                 let (leader, _) = effectcraft_export::export_av1_superres_ladder(&j, &[], &mut report).await.map_err(export_error)?;
                 return Ok(export_result(leader));
             }
+            // The hardware hook still negotiates first. Only its explicit
+            // fallback permission can enable the software cache on refusal.
+            #[cfg(not(target_arch = "wasm32"))]
+            if !even
+                && j.options.strict_footage
+                && j.options.kept.is_some()
+                && !j.options.staged_timeline
+                && j.sink.is_none()
+                && matches!(j.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
+                && std::env::var("EFFECTCRAFT_CONTINUOUS_SPILL").is_ok_and(|v| v == "1")
+            {
+                return effectcraft_export::export_continuous_spill_async(&j, &mut report).await.map(export_result).map_err(export_error);
+            }
             let made = if even {
                 effectcraft_export::export_even_groups_async(&j, &mut report).await
             } else {

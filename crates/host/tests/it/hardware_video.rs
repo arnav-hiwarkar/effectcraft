@@ -450,6 +450,18 @@ fn export_with_cache(
     (project, comp): (&Project, ItemId),
     kept: Option<&DiskCache>,
 ) -> Result<ExportResult, String> {
+    export_with_budget(with, om, path, stop, progress, (project, comp), (kept, None))
+}
+
+fn export_with_budget(
+    with: &dyn Exporter,
+    om: &OutputModule,
+    path: &Path,
+    stop: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(u64) -> bool,
+    (project, comp): (&Project, ItemId),
+    (kept, cache_budget): (Option<&DiskCache>, Option<usize>),
+) -> Result<ExportResult, String> {
     let settings = RenderSettings { time_span: effectcraft_engine::project::render_queue::TimeSpan::LengthOfComp, ..Default::default() };
     let mut item = RenderQueueItem::new(1, comp);
     (item.settings, item.output, item.log) = (settings, om.clone(), RenderLog::ErrorsOnly);
@@ -471,7 +483,7 @@ fn export_with_cache(
         renderer: None,
         object_matte_warning: None,
         gpu_frames: None,
-        cache_budget: None,
+        cache_budget,
         kept,
     };
     with.export(&job, &mut |done, _| progress(done))
@@ -564,6 +576,72 @@ fn a_helper_neither_seeds_nor_consumes_software_packets() {
         assert_eq!(run(&software), FRAMES);
         let film = std::fs::read(&path).expect("movie");
         assert!(!film.windows(FILLER.len()).any(|w| w == FILLER));
+    });
+}
+
+#[test]
+fn streamed_fallback_keeps_the_previous_movie_on_stop_or_purge() {
+    let name = "streamed_fallback_keeps_the_previous_movie_on_stop_or_purge";
+    let env = [("EFFECTCRAFT_CONTINUOUS_SPILL", "1"), ("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0")];
+    isolated(name, None, &env, || {
+        let (dir, path) = earlier();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::open(cache_dir.path(), 1 << 26).unwrap();
+        let (project, comp) = project();
+        let om = module(OutputFormat::H264);
+        let mut refused = helper("refuses");
+        refused.fallback_history = true;
+        let exporter = HardwareExporter::new(refused);
+
+        // Seed with the ordinary buffered writer. Force the reader across the
+        // same boundary as a large movie without requiring a large free disk.
+        let cold = export_with_cache(&exporter, &om, &path, None, &mut |_| true, (&project, comp), Some(&cache)).unwrap();
+        cache.flush();
+        assert_eq!(cold.timing.unwrap().reused_frames, 0);
+        let movie = std::fs::read(&path).unwrap();
+        let low = |with: &dyn Exporter, progress: &mut dyn FnMut(u64) -> bool| {
+            export_with_budget(with, &om, &path, None, progress, (&project, comp), (Some(&cache), Some(1)))
+        };
+        let warm = low(&exporter, &mut |_| true).unwrap().timing.unwrap();
+        assert_eq!(warm.reused_frames, FRAMES);
+        assert!(warm.encoder.contains("streamed complete video from disk") && warm.encoder.contains("all encoder sessions are in use"), "{}", warm.encoder);
+        assert!(std::fs::read(&path).unwrap() == movie);
+        let direct = low(&FileExporter::default(), &mut |_| true).unwrap().timing.unwrap();
+        assert_eq!(direct.reused_frames, FRAMES);
+        assert!(direct.encoder.contains("streamed complete video from disk"));
+        assert!(std::fs::read(&path).unwrap() == movie);
+
+        let mut disabled = helper("refuses");
+        disabled.fallback_history = false;
+        assert_eq!(low(&HardwareExporter::new(disabled), &mut |_| true).unwrap().timing.unwrap().reused_frames, 0);
+
+        let mut live = helper("filler");
+        live.fallback_history = true;
+        let active = low(&HardwareExporter::new(live), &mut |_| true).unwrap().timing.unwrap();
+        assert_eq!(active.reused_frames, 0);
+        assert!(!active.encoder.contains("streamed complete video from disk"));
+        assert!(std::fs::read(&path).unwrap().windows(FILLER.len()).any(|w| w == FILLER));
+
+        std::fs::write(&path, EARLIER).unwrap();
+        let mut last = 0;
+        let stopped = low(&exporter, &mut |done| {
+            last = done;
+            done == 0
+        });
+        assert_eq!(stopped.unwrap_err(), CANCELLED);
+        assert!(last > 0 && last < FRAMES);
+        only_the_earlier_render(dir.path(), &path, "stopped during streamed replay");
+
+        let mut purged = false;
+        let invalidated = low(&exporter, &mut |done| {
+            if !purged && done > 0 && done < FRAMES {
+                let _ = cache.clear();
+                purged = true;
+            }
+            true
+        });
+        assert!(purged && invalidated.is_err());
+        only_the_earlier_render(dir.path(), &path, "purged during streamed replay");
     });
 }
 
