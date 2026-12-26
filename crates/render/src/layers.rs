@@ -37,6 +37,16 @@ impl SourceWindow {
         Self { size: [buf.img.width, buf.img.height], offset: buf.offset, scale: buf.scale }
     }
 
+    /// Follow Buf::pad without allocating. A cap can change both the blur
+    /// support and the grid phase of every later downsample.
+    fn pad(&mut self, want: u32) -> u32 {
+        let [w, h] = self.size;
+        let pad = effectcraft_effects::pad_within_budget(w, h, want).min(effectcraft_raster::MAX_PADDED_SIDE.saturating_sub(w.max(h)) / 2);
+        self.size = [w + 2 * pad, h + 2 * pad];
+        self.offset = self.offset.map(|v| v + f64::from(pad));
+        pad
+    }
+
     // The cache-key probe and the painted shutter must agree on both
     // the fractional origin and the decision to use a single sample.
     fn union(mut windows: impl Iterator<Item = Self> + Clone) -> Option<Self> {
@@ -483,43 +493,69 @@ impl<'a> Renderer<'a> {
             && ctx.media_overrides.is_empty()
     }
 
-    /// A transparent margin changes no pixels, but its corners can move much
-    /// farther under rotation or scale. Recover the pre-trim window solely for
-    /// sizing the shutter. Placement still uses the compact buffer and offset.
-    fn untrimmed_shutter_window(&self, ctx: &EvalCtx, layer: &Layer, actual: SourceWindow) -> Option<SourceWindow> {
-        let LayerSource::Comp { item } = layer.source else { return None };
-        if layer.is_3d()
-            || layer.switches.collapse
-            || layer.switches.adjustment
-            || self.part.is_some()
-            || self.proxy_for(item).is_some()
-            || styles::group(layer).is_some()
-            || self.active_accel().is_some()
-        {
-            return None;
-        }
-        let comp = self.project.comp(item)?;
-        let (mut w, mut h) = super::frames::frame_size(comp.width, comp.height, actual.scale);
-        let mut padding = 0;
-        for g in layer.effects().filter(|_| layer.switches.effects).into_iter().flat_map(|fx| fx.groups()).filter(|g| g.enabled) {
+    /// Each entry describes a blur that grows its input, or None once
+    /// the geometry is no longer predictable without drawing.
+    fn blur_pads(ctx: &EvalCtx, layer: &Layer, scale: f64) -> impl Iterator<Item = Option<u32>> {
+        layer.effects().filter(|_| layer.switches.effects).into_iter().flat_map(|fx| fx.groups()).filter(|g| g.enabled).map(move |g| {
             let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return None };
             if !matches!(effect.as_str(), "ec.blur.gaussian" | "ec.blur.fastbox") || g.any_prop(&mut |p| p.has_expression()) {
                 return None;
             }
             let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
-            let want = effectcraft_effects::blur_padding(effect, &params, actual.scale)?;
-            let pad = effectcraft_effects::pad_within_budget(w, h, want).min(effectcraft_raster::MAX_PADDED_SIDE.saturating_sub(w.max(h)) / 2);
-            padding += pad;
-            w += 2 * pad;
-            h += 2 * pad;
+            effectcraft_effects::blur_padding(effect, &params, scale)
+        })
+    }
+
+    /// Check both budgets before cropping. Removing margins can relax the
+    /// side limit but also lower the area budget for a large blur.
+    pub(super) fn trim_before_effects(ctx: &EvalCtx, layer: &Layer, buf: &mut Buf) {
+        let mut full = SourceWindow::of(buf);
+        buf.trim_if(|size| {
+            let mut compact = SourceWindow { size, ..full };
+            for want in Self::blur_pads(ctx, layer, full.scale) {
+                let Some(want) = want else { break };
+                if full.pad(want) != want || compact.pad(want) != want {
+                    return false;
+                }
+            }
+            true
+        });
+    }
+
+    /// A transparent margin changes no pixels, but its corners can move much
+    /// farther under rotation or scale. Recover the pre-trim window solely for
+    /// sizing the shutter. Placement still uses the compact buffer and offset.
+    fn untrimmed_shutter_window(&self, ctx: &EvalCtx, layer: &Layer, actual: SourceWindow) -> Option<SourceWindow> {
+        if layer.is_3d() || layer.switches.adjustment || self.part.is_some() || styles::group(layer).is_some() || self.active_accel().is_some() {
+            return None;
+        }
+        let size = match layer.source {
+            LayerSource::Comp { item } if !layer.switches.collapse && self.proxy_for(item).is_none() => {
+                let comp = self.project.comp(item)?;
+                let (w, h) = super::frames::frame_size(comp.width, comp.height, actual.scale);
+                [w, h]
+            }
+            LayerSource::Solid { .. } if !layer.masks()?.children.is_empty() => {
+                let grid = self.solid_grid(layer)?;
+                if grid.scale != actual.scale {
+                    return None;
+                }
+                [grid.width, grid.height]
+            }
+            _ => return None,
+        };
+        let mut original = SourceWindow { size, offset: [0.0; 2], scale: actual.scale };
+        for want in Self::blur_pads(ctx, layer, actual.scale) {
+            original.pad(want?);
         }
         // A different buffer layout (such as a style pass) must not acquire
         // this window. Trim removes whole grid steps from the left and top.
-        let fits = |axis: usize, full: u32| {
-            let delta = f64::from(padding) - actual.offset[axis];
-            delta >= 0.0 && delta % f64::from(effectcraft_effects::GRID_ALIGN) == 0.0 && delta + f64::from(actual.size[axis]) <= f64::from(full)
+        let fits = |axis: usize| {
+            let delta = original.offset[axis] - actual.offset[axis];
+            let end = delta + f64::from(actual.size[axis]);
+            delta >= 0.0 && delta % f64::from(effectcraft_effects::GRID_ALIGN) == 0.0 && end <= f64::from(original.size[axis])
         };
-        (fits(0, w) && fits(1, h)).then_some(SourceWindow { size: [w, h], offset: [f64::from(padding); 2], scale: actual.scale })
+        (fits(0) && fits(1)).then_some(original)
     }
 
     /// Motion-blur sub-samples for a layer buffer (1 = no motion blur). As in After Effects, a 2D

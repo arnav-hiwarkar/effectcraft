@@ -374,6 +374,11 @@ impl Buf {
     /// its place and its pixel-grid phase (see [`Buf::align`]), with transparent pixels around the
     /// picture except where the buffer ended: it resamples and blurs as before.
     pub fn trim(&mut self) {
+        self.trim_if(|_| true);
+    }
+    /// Like [`Self::trim`], but let the caller veto a smaller raster before copying it.
+    /// The proposed width and height can change a later effect's padding budget.
+    pub fn trim_if(&mut self, accept: impl FnOnce([u32; 2]) -> bool) {
         let (w, h) = (self.img.width, self.img.height);
         let [x0, y0, x1, y1] = drawn_rect(&self.img);
         let from = |v: u32| v.saturating_sub(2) / GRID_ALIGN * GRID_ALIGN;
@@ -381,7 +386,7 @@ impl Buf {
         let (x0, y0, x1, y1) = (from(x0), from(y0), to(x1, w), to(y1, h));
         let area = self.img.data.len();
         let (nw, nh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
-        if nw == 0 || nh == 0 || nw as usize * nh as usize > area - area / 4 {
+        if nw == 0 || nh == 0 || nw as usize * nh as usize > area - area / 4 || !accept([nw, nh]) {
             return;
         }
         let mut data = Vec::with_capacity(nw as usize * nh as usize);

@@ -605,6 +605,45 @@ fn a_mostly_empty_precomp_draws_the_same_without_its_margins() {
     }
 }
 
+#[test]
+fn masked_solids_keep_their_original_shutter_and_capped_blur_margins() {
+    let (mut p, cid, mut comp) = setup();
+    comp.enable_motion_blur = true;
+    comp.motion_blur_samples = 2;
+    comp.motion_blur_adaptive_limit = 64;
+    // On the wide plane only the first blur fits. A smaller raster would
+    // let the next blur grow beyond the original long-side limit.
+    let wide = effectcraft_raster::MAX_PADDED_SIDE - 8;
+    for (w, h) in [(320, 192), (wide, 9)] {
+        let mut layer = solid(&mut p, &comp, [0.4, 0.7, 0.8], w, h);
+        let size = [f64::from(w), f64::from(h)];
+        let mark = ShapePath::rect(size.map(|s| s * 0.5), 13.0, 5.0);
+        let mask = build::mask(&mut Ids(&mut p.next_id), "Mask", mark, MaskMode::Add, [255, 0, 0]);
+        layer.props.sub_mut("masks").unwrap().children.push(mask.into());
+        layer.switches.motion_blur = true;
+        layer.props.prop_mut("transform/rotation").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Scalar(-210.0)), Keyframe::new(Tick::from_seconds_f64(1.0), Value::Scalar(210.0))];
+        add_effect(&mut p, &mut layer, "ec.blur.gaussian", size, &[("blurriness", Value::Scalar(2.0))]);
+        add_effect(&mut p, &mut layer, "ec.blur.fastbox", size, &[("radius", Value::Scalar(1.25)), ("iterations", Value::Scalar(1.0))]);
+        comp.layers.push(layer);
+    }
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = EvalCtx::new(&p, cid, &comp, Tick::from_seconds_f64(0.5));
+    for (i, layer) in comp.layers.iter().enumerate() {
+        let full = r.apply_effects(&ctx, layer, r.masked_source(&ctx, layer).unwrap(), false);
+        let actual = r.content_buf(&ctx, layer).unwrap();
+        if i == 0 {
+            assert!(actual.img.data.len() < full.img.data.len());
+            let count = r.placement(&ctx, layer, &full).matrices.len();
+            assert!(count > comp.motion_blur_samples as usize);
+            assert_eq!(r.placement(&ctx, layer, &actual).matrices.len(), count);
+        } else {
+            assert_eq!(actual.offset, full.offset);
+            assert_eq!(actual.img, full.img);
+        }
+    }
+}
+
 /// Echo keeps a precomp's picture for each time it reads, without the margins too.
 #[test]
 fn echoes_of_a_mostly_empty_precomp_match_and_take_less_memory() {

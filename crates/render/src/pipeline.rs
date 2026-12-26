@@ -2459,7 +2459,7 @@ impl<'a> Renderer<'a> {
             let source = Renderer { compact: r.compact_for(ctx, layer), ..source };
             let mut buf = source.effect_source(ctx, layer)?;
             if r.trims(ctx, layer) {
-                buf.trim();
+                Self::trim_before_effects(ctx, layer, &mut buf);
             }
             Some(r.apply_effects_timed(ctx, layer, buf, false, usize::MAX, timing.map(|t| &mut t.effects)))
         });
