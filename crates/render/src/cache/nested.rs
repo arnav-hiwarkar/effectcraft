@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use effectcraft_effects::Buf;
-use effectcraft_project::{ItemId, Layer, LayerId, LayerSource, Quality};
+use effectcraft_project::{FrameBlend, ItemId, Layer, LayerId, LayerSource, Quality};
 use effectcraft_time::Tick;
 
 use super::held::may_read_time;
@@ -77,18 +77,36 @@ impl Renderer<'_> {
     /// The key of the picture precomp layer `layer` takes from its comp, whether or not it is
     /// worth keeping. `None`: not known, or an accelerator draws nested comps its own way.
     fn nested_picture(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u64> {
+        self.picture_key(ctx, layer, false)
+    }
+
+    // Only compact temporal inputs can retain a blended result. Other users
+    // (including direct placement) still require a single source picture.
+    fn picture_key(&self, ctx: &EvalCtx, layer: &Layer, temporal: bool) -> Option<u64> {
         let job = self.job?;
-        if self.cache.is_none() || self.active_accel().is_some() {
+        if self.cache.is_none() || self.active_accel().is_some() || layer.props.get("timeRemap").is_some_and(|p| p.has_expression()) {
             return None;
         }
-        let (sub, item, t, scale) = self.precomp_source(ctx, layer)?;
+        let mode = crate::frames::frame_blend_mode(ctx, layer);
+        if !temporal && mode != FrameBlend::Off {
+            return None;
+        }
+        let (sub, item, t, scale) = self.precomp_sample(ctx, layer)?;
         // (one too large to keep is drawn where it is shown)
         let nc = self.project.comp(item)?;
         let (w, h) = crate::frame_size(nc.width, nc.height, scale);
         if !self.cache?.keeps(w as usize * h as usize) {
             return None;
         }
-        let shown = sub.held_key(item, t)?;
+        // Both complete inputs matter, even when one currently has empty bounds.
+        // Motion estimation still runs on the full pair before the result is trimmed.
+        let shown = if let Some((a, b, weight)) = crate::frames::nested_blend(t, nc.frame_rate, mode) {
+            let method = u64::from(mode == FrameBlend::PixelMotion);
+            let pair = [a.0 as u64, sub.held_key(item, a)?, b.0 as u64, sub.held_key(item, b)?, u64::from(weight.to_bits()), method];
+            pair.into_iter().fold(0x626c_656e_6421, derive)
+        } else {
+            sub.held_key(item, t)?
+        };
         // (what the picture depends on beside its comp and time, the same on every frame)
         Some([job, item.0, scale.to_bits(), sub.nested_look(), sub.depth as u64].into_iter().fold(derive(shown, 0x6e65_7374), derive))
     }
@@ -156,7 +174,15 @@ impl Renderer<'_> {
             let ctx = self.ctx(comp, c, *t);
             let drawn = |l: &&Layer| l.is_active_at(*t) && ctx.opacity(l) as f32 > 0.0 && self.collapsed(&ctx, l).is_none();
             let layers = candidates.iter().copied().filter(drawn);
-            layers.filter_map(|l| Some((self.nested_content_key(&ctx, l).or_else(|| self.nested_source_key(&ctx, l))?, *t, l.id))).collect()
+            layers
+                .filter_map(|l| {
+                    let key = self.nested_content_key(&ctx, l).or_else(|| {
+                        let r = Renderer { compact: self.compact_for(&ctx, l), ..*self };
+                        r.nested_buf_key(&ctx, l)
+                    })?;
+                    Some((key, *t, l.id))
+                })
+                .collect()
         };
         let mut wanted: HashMap<u64, u32> = HashMap::new();
         let shown: Vec<_> = times.par_iter().flat_map_iter(shown).collect();
@@ -193,8 +219,11 @@ impl Renderer<'_> {
 
     /// The key to keep [`Self::nested_buf`] under.
     pub(crate) fn nested_buf_key(&self, ctx: &EvalCtx, layer: &Layer) -> Option<u64> {
-        let key = self.nested_source_key(ctx, layer)?;
-        Some(if self.compacts(ctx, layer) { super::derive(key, 0x7219) } else { key })
+        if self.compacts(ctx, layer) {
+            // compact_for already established a temporal reader. No twin/hold probe needed.
+            return Some(derive(self.picture_key(ctx, layer, true)?, 0x7219));
+        }
+        self.nested_source_key(ctx, layer)
     }
 
     /// [`Renderer::nested_source`], as [`Renderer::compact`] says.

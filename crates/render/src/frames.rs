@@ -106,6 +106,16 @@ pub fn frame_position(t: Tick, rate: FrameRate) -> (i64, f64) {
     (num.div_euclid(den) as i64, num.rem_euclid(den) as f64 / den as f64)
 }
 
+/// Exact nested frame times and interpolation weight, shared by drawing and job cache identity.
+/// On a frame boundary the caller draws the original nested time directly.
+pub(crate) fn nested_blend(t: Tick, rate: FrameRate, mode: FrameBlend) -> Option<(Tick, Tick, f32)> {
+    if mode == FrameBlend::Off {
+        return None;
+    }
+    let (i, w) = frame_position(t, rate);
+    (w > 1e-6).then(|| (rate.tick_of(i), rate.tick_of(i.saturating_add(1)), w as f32))
+}
+
 /// The fewest source frames one comp frame must run through before frame blending averages all
 /// of them ([`mix_window`]); below this the two neighbouring frames blend as they always have.
 /// Conservative on purpose: common footage (60p in a 30, 25 or 24 fps comp, 50p in 25) keeps

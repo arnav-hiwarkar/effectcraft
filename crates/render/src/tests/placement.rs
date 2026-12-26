@@ -543,3 +543,47 @@ fn echoes_of_a_mostly_empty_precomp_match_and_take_less_memory() {
     assert!(worst <= 1e-4, "{worst}");
     assert!(some < all, "{some} of {all} bytes");
 }
+
+#[test]
+fn echoed_precomp_reuses_remapped_blends_without_reusing_old_bounds() {
+    use effectcraft_project::FrameBlend;
+
+    let at = |i| FrameRate::FPS_30.tick_of(i);
+    for mode in [FrameBlend::FrameMix, FrameBlend::PixelMotion] {
+        let (mut p, cid, comp) = setup();
+        let mut inner = Comp::new(200, 100, FrameRate::FPS_30, at(30));
+        let mut dot = solid(&mut p, &inner, [1.0, 0.4, 0.1], 13, 9);
+        dot.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(at(0), Value::Vec3([20.0, 20.0, 0.0])), Keyframe::new(at(4), Value::Vec3([180.0, 70.0, 0.0]))];
+        inner.layers.push(dot);
+        let item = p.add_item("Inner", Label::Red, None, ItemKind::Comp(inner.into()));
+        let mut pre = build::layer(&mut p, &comp, "Pre", LayerSource::Comp { item }, (200, 100), None);
+        pre.switches.frame_blend = mode;
+        // Different fractions of the same pair, a distant jump, then a return.
+        let mut remap = Ids(&mut p.next_id).prop("timeRemap", "Time Remap", Value::Scalar(0.0));
+        remap.keys = [0.25, 0.75, 3.5, 0.25, 0.75].into_iter().enumerate().map(|(k, f)| Keyframe::new(at(k as i64), Value::Scalar(f / 30.0))).collect();
+        pre.props.children.push(remap.into());
+        add_effect_200(&mut p, &mut pre, "ec.time.echo", &[("numberOfEchoes", Value::Scalar(2.0)), ("echoTime", Value::Scalar(-1.0 / 30.0))]);
+        let outer = p.comp_mut(cid).unwrap();
+        outer.enable_frame_blending = true;
+        outer.layers.push(pre);
+
+        let cache = crate::LayerCache::default();
+        let mut job = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        job.cache = Some(&cache);
+        job.job = Some(1);
+        let plain = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let times = [at(0), at(1), at(2), at(3), at(4)];
+        let shared = job.shared_nested(cid, &times);
+        assert!(!shared.is_empty(), "missed repeated remapped inputs");
+        for entry in shared {
+            job.draw_nested(cid, entry);
+        }
+        assert!(job.shared_nested(cid, &times).is_empty(), "the planner missed its own compact entries");
+        assert_ne!(plain.comp_frame(cid, at(0)).data, plain.comp_frame(cid, at(1)).data);
+        for k in [2, 4, 1, 3, 0, 2] {
+            let expected = plain.comp_frame(cid, at(k));
+            assert!(job.comp_frame(cid, at(k)) == expected, "stale {mode:?} picture at {k}");
+        }
+    }
+}

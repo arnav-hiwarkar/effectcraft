@@ -567,6 +567,14 @@ impl<'a> Renderer<'a> {
     /// when that branch does more (composition proxy, Essential Properties overrides, frame
     /// blending, recursion) or draws nothing (outside the nested comp's span): use the CPU path.
     pub fn precomp_source(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(Renderer<'a>, ItemId, Tick, f64)> {
+        if frame_blend_mode(ctx, layer) != FrameBlend::Off {
+            return None;
+        }
+        self.precomp_sample(ctx, layer)
+    }
+
+    /// The renderer and mapped time before choosing one or two source frames.
+    pub(crate) fn precomp_sample(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(Renderer<'a>, ItemId, Tick, f64)> {
         let LayerSource::Comp { item } = layer.source else { return None };
         if layer.switches.adjustment || self.comp_contains(item, ctx.comp_id) {
             return None;
@@ -576,7 +584,7 @@ impl<'a> Renderer<'a> {
         if self.content_times(ctx, layer).is_some() {
             return None;
         }
-        if !nc.covers(lt) || self.proxy_for(item).is_some() || has_essential_overrides(layer) || frame_blend_mode(ctx, layer) != FrameBlend::Off {
+        if !nc.covers(lt) || self.proxy_for(item).is_some() || has_essential_overrides(layer) {
             return None;
         }
         let s = self.opts.scale;
@@ -1727,15 +1735,12 @@ impl<'a> Renderer<'a> {
         let sub = Renderer { clip: part, ..sub };
         // Frame blending between the nested comp's frames (time-stretched/remapped).
         let mode = frame_blend_mode(ctx, layer);
-        if mode != FrameBlend::Off
-            && let Some(nc) = self.project.comp(item)
+        if let Some(nc) = self.project.comp(item)
+            && let Some((first, second, weight)) = crate::frames::nested_blend(lt, nc.frame_rate, mode)
         {
-            let (i, w) = frame_position(lt, nc.frame_rate);
-            if w > 1e-6 {
-                let a = sub.comp_frame(item, nc.frame_rate.tick_of(i));
-                let b = sub.comp_frame(item, nc.frame_rate.tick_of(i + 1));
-                return Some(Buf { img: blend_frames(mode, &a, &b, w as f32), offset: [0.0; 2], scale: bs });
-            }
+            let a = sub.comp_frame(item, first);
+            let b = sub.comp_frame(item, second);
+            return Some(Buf { img: blend_frames(mode, &a, &b, weight), offset: [0.0; 2], scale: bs });
         }
         Some(Buf { img: sub.comp_frame(item, lt), offset: [0.0; 2], scale: bs })
     }
