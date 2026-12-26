@@ -145,74 +145,59 @@ fn rows<T, const N: usize>(
 
 /// BT.709 limited-range 8-bit 4:2:0 from RGBA8 (2×2 chroma average; alpha ignored).
 pub fn rgba_to_yuv420(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut Vec<u8>, v: &mut Vec<u8>) {
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    // Limited-range codes are in 16..=240. Here adding half then truncating
-    // is exact for rounding, unlike for arbitrary inputs below 1.
-    let code = |v: f32| (v + 0.5).clamp(1.0, 254.0) as u8;
-    y.resize(w * h, 0);
-    u.resize(cw * ch, 0);
-    v.resize(cw * ch, 0);
-    y.par_chunks_mut(w * 2).zip(u.par_chunks_mut(cw).zip(v.par_chunks_mut(cw))).enumerate().for_each(|(cy, (yr, (ur, vr)))| {
-        if w.is_multiple_of(2) && h.is_multiple_of(2) {
-            rgba_to_yuv420_pair(&rgba[cy * 8 * w..][..8 * w], yr, w, ur, vr);
-            return;
-        }
-        let mut acc = vec![(0f32, 0f32, 0f32); cw];
-        for (dy, yrow) in yr.chunks_exact_mut(w).enumerate() {
-            let src = &rgba[(cy * 2 + dy) * w * 4..][..w * 4];
-            for (x, (s, yo)) in src.as_chunks::<4>().0.iter().zip(yrow.iter_mut()).enumerate() {
-                let (r, g, b) = (UNIT8[s[0] as usize], UNIT8[s[1] as usize], UNIT8[s[2] as usize]);
-                let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                *yo = code(16.0 + 219.0 * l);
-                let a = &mut acc[x / 2];
-                a.0 += (b - l) / 1.8556;
-                a.1 += (r - l) / 1.5748;
-                a.2 += 1.0;
-            }
-        }
-        for (cx, a) in acc.iter().enumerate() {
-            ur[cx] = code(128.0 + 224.0 * a.0 / a.2);
-            vr[cx] = code(128.0 + 224.0 * a.1 / a.2);
-        }
-    });
+    convert(rgba, w, h, y, u, v, |x| crate::whole(x + 0.5) as u8);
 }
 
 /// BT.709 limited-range 4:2:0 planes at `bits` (8 or 10) from RGBA8 (2×2 chroma average;
 /// alpha ignored). Chroma planes are `ceil(w/2)` × `ceil(h/2)`.
 pub fn rgba_to_yuv420_bits(rgba: &[u8], w: usize, h: usize, bits: u8, y: &mut Vec<u16>, u: &mut Vec<u16>, v: &mut Vec<u16>) {
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let scale = (1u32 << (bits - 8)) as f32;
-    let (lo, hi) = (scale, 254.0 * scale + (scale - 1.0));
-    // Limited-range 8/10-bit codes are positive and well below 1024.
-    // Add half after scaling, then truncate with the existing range limits.
-    let code = |v: f32| (v * scale + 0.5).clamp(lo, hi) as u16;
-    y.resize(w * h, 0);
-    u.resize(cw * ch, 0);
-    v.resize(cw * ch, 0);
+    if matches!(bits, 8 | 10) {
+        // Scale before rounding. Limited range stays inside both code spaces.
+        convert(rgba, w, h, y, u, v, |x| crate::whole(x * scale + 0.5) as u16);
+    } else {
+        let (lo, hi) = (scale, 254.0 * scale + (scale - 1.0));
+        convert(rgba, w, h, y, u, v, |x| (x * scale + 0.5).clamp(lo, hi) as u16);
+    }
+}
+
+fn convert<T: Default + Copy + Send>(rgba: &[u8], w: usize, h: usize, y: &mut Vec<T>, u: &mut Vec<T>, v: &mut Vec<T>, code: impl Fn(f32) -> T + Sync) {
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    y.resize(w * h, T::default());
+    u.resize(cw * ch, T::default());
+    v.resize(cw * ch, T::default());
+    if w == 0 || h == 0 {
+        return;
+    }
     y.par_chunks_mut(w * 2).zip(u.par_chunks_mut(cw).zip(v.par_chunks_mut(cw))).enumerate().for_each(|(cy, (yr, (ur, vr)))| {
-        if w.is_multiple_of(2) && h.is_multiple_of(2) && matches!(bits, 8 | 10) {
-            // Scale the unrounded code. Both depths stay in the positive
-            // limited range, so truncating after adding half rounds exactly.
-            yuv420_row_pair(&rgba[cy * 8 * w..][..8 * w], yr, ur, vr, |x| crate::whole(x * scale + 0.5) as u16);
-            return;
-        }
-        let rows = yr.len() / w;
-        let mut acc = vec![(0f32, 0f32, 0f32); cw];
-        for dy in 0..rows {
-            let src = &rgba[(cy * 2 + dy) * w * 4..][..w * 4];
-            for x in 0..w {
-                let (r, g, b) = (src[x * 4] as f32 / 255.0, src[x * 4 + 1] as f32 / 255.0, src[x * 4 + 2] as f32 / 255.0);
-                let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                yr[dy * w + x] = code(16.0 + 219.0 * l);
-                let a = &mut acc[x / 2];
-                a.0 += (b - l) / 1.8556;
-                a.1 += (r - l) / 1.5748;
-                a.2 += 1.0;
+        let src = &rgba.as_chunks::<4>().0[cy * 2 * w..][..yr.len()];
+        let start = if yr.len() == 2 * w {
+            let (top, bottom) = src.split_at(w);
+            let (yt, yb) = yr.split_at_mut(w);
+            let even = w & !1;
+            complete_cells([&top[..even], &bottom[..even]], [yt, yb], [ur, vr], &code);
+            even
+        } else {
+            0
+        };
+        // Only the last column or unpaired final row needs partial cells.
+        // Neither repeat missing pixels nor allocate an accumulator row.
+        for x in (start..w).step_by(2) {
+            let mut cb = 0.0;
+            let mut cr = 0.0;
+            let cols = (w - x).min(2);
+            for (row, dst) in src.chunks_exact(w).zip(yr.chunks_exact_mut(w)) {
+                for i in x..x + cols {
+                    let [r, g, b] = [0, 1, 2].map(|c| UNIT8[row[i][c] as usize]);
+                    let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    dst[i] = code(16.0 + 219.0 * l);
+                    cb += (b - l) / 1.8556;
+                    cr += (r - l) / 1.5748;
+                }
             }
-        }
-        for (cx, a) in acc.iter().enumerate() {
-            ur[cx] = code(128.0 + 224.0 * a.0 / a.2);
-            vr[cx] = code(128.0 + 224.0 * a.1 / a.2);
+            let count = (cols * (src.len() / w)) as f32;
+            ur[x / 2] = code(128.0 + 224.0 * cb / count);
+            vr[x / 2] = code(128.0 + 224.0 * cr / count);
         }
     });
 }
