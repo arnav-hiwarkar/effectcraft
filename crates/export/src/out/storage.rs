@@ -955,6 +955,12 @@ impl Written {
         Ok(())
     }
 
+    /// Space a private cache spool must leave for the output's recovery journal.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn replacement_bytes(&self, folder: &Path) -> Option<u64> {
+        Some(self.owed.get(&volume(folder)?).copied().unwrap_or(0))
+    }
+
     /// [`Written::ensure_room`] for `originals` bytes of existing files in `folder` that a
     /// sequence is about to replace, before it renders its first frame.
     pub fn ensure_room_for(&self, folder: &Path, originals: u64) -> Result<()> {

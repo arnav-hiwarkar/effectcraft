@@ -16,6 +16,8 @@ use std::time::SystemTime;
 use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{FrameSample, H264Preset, OutputFormat, OutputModule, RateControlMode};
 use effectcraft_render::cache::FrameKeys;
+#[cfg(not(target_arch = "wasm32"))]
+use effectcraft_render::disk_cache::history;
 use effectcraft_render::disk_cache::{DiskCache, EncodedPacket, EncodedUnit, Hash128, Kind};
 use effectcraft_render::reads::{ReadFiles, ReadLog};
 use rayon::prelude::*;
@@ -409,13 +411,51 @@ struct Open {
     /// For a complete history, merge source stamps as packets arrive. None
     /// after any missing or unverifiable frame, even across interior keys.
     history: Option<ReadFiles>,
+    #[cfg(not(target_arch = "wasm32"))]
+    epoch: Option<history::Epoch>,
+    #[cfg(not(target_arch = "wasm32"))]
+    spill: Option<history::Capture>,
     start: u64,
     frames: u64,
     packets: Vec<EncodedPacket>,
     bytes: usize,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod spill;
+
 impl Open {
+    fn refuse_history(&mut self) {
+        self.history = None;
+        self.packets = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.spill = None;
+            self.epoch = None;
+        }
+    }
+
+    fn note_sources(&mut self, next: Option<ReadFiles>) -> bool {
+        let (Some(files), Some(next)) = (&mut self.history, next) else { return false };
+        #[cfg(not(target_arch = "wasm32"))]
+        let before = files.len();
+        files.extend(&next);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.spill.is_some() && before != files.len() && !spill::bounded(files) {
+            return false;
+        }
+        files.is_complete() && !files.is_partial()
+    }
+
+    fn after(&self, grid: Grid, taken: u64) -> u32 {
+        // Only H.264's encoder writes a frame later than it takes it.
+        match grid {
+            Grid::Cuts(_) if taken == u64::MAX => u32::MAX,
+            Grid::Cuts(_) => u32::try_from(taken.saturating_sub(self.start)).unwrap_or(u32::MAX),
+            Grid::Each | Grid::Every(_) => self.frames as u32,
+        }
+    }
+
     /// What is open, whole now: its frames and packets.
     fn take(&mut self) -> Option<(Range<u64>, Vec<EncodedPacket>)> {
         let frames = self.start..self.start + self.frames;
@@ -695,6 +735,11 @@ impl<'c, 'a> Stream<'c, 'a> {
         (open.start, open.frames, open.bytes) = (start, 0, 0);
         open.packets.clear();
         open.history = (self.whole && start == 0 && self.history_fits()).then(ReadFiles::default);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            open.spill = None;
+            open.epoch = (open.history.is_some() && self.spill_enabled()).then(|| self.kept.cache.history_epoch());
+        }
     }
 
     /// The next frame's packets (in decoding order), written when the encoder had taken the
@@ -711,30 +756,26 @@ impl<'c, 'a> Stream<'c, 'a> {
             // One output picture per input. Reordering changes their order, never
             // their union. Drain one completed frame even after capture failed.
             let next = lock(&self.kept.reads).remove(&(open.frames - 1));
-            if let (Some(files), Some(next)) = (&mut open.history, next) {
-                files.extend(&next);
-            } else {
-                open.history = None;
+            if !open.note_sources(next) || open.bytes as u64 > self.kept.room.load(Ordering::Relaxed) || open.frames > self.total {
+                open.refuse_history();
+                return;
             }
-            if open.bytes > MAX_PIECE
-                || open.bytes as u64 > self.kept.room.load(Ordering::Relaxed)
-                || open.frames > self.total
-                || !open.history.as_ref().is_some_and(|f| f.is_complete() && !f.is_partial())
-            {
-                open.history = None;
-                open.packets = Vec::new();
+            if open.bytes > MAX_PIECE {
+                #[cfg(not(target_arch = "wasm32"))]
+                if alpha.is_none() && open.epoch.is_some() {
+                    let after = open.after(self.grid, taken);
+                    if open.append_history(self, data, key, offset, after).is_some() {
+                        return;
+                    }
+                }
+                open.refuse_history();
                 return;
             }
         }
         if open.bytes > MAX_PIECE {
             open.packets.clear();
         } else {
-            // Only H.264's encoder writes a frame later than it takes it.
-            let after = match self.grid {
-                Grid::Cuts(_) if taken == u64::MAX => u32::MAX,
-                Grid::Cuts(_) => u32::try_from(taken.saturating_sub(open.start)).unwrap_or(u32::MAX),
-                Grid::Each | Grid::Every(_) => open.frames as u32,
-            };
+            let after = open.after(self.grid, taken);
             for bytes in std::iter::once(data).chain(alpha) {
                 open.packets.push(EncodedPacket { data: bytes.to_vec(), key, offset, after });
             }
@@ -751,6 +792,8 @@ impl<'c, 'a> Stream<'c, 'a> {
         let mut open = lock(&self.open);
         let Some((frames, packets)) = open.take() else { return };
         let history = open.history.take();
+        #[cfg(not(target_arch = "wasm32"))]
+        let spill = open.spill.take();
         drop(open);
         let files = if self.whole {
             if frames != (0..self.total) {
@@ -760,6 +803,16 @@ impl<'c, 'a> Stream<'c, 'a> {
         } else {
             self.kept.take_files(frames.clone())
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(capture) = spill {
+            if !self.cx.job.options.stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
+                && let Some(files) = files
+                && let Some(history) = capture.finish(self.kept.cache, &files, self.kept.started)
+            {
+                self.store(frames, history.bytes(), |key| history.enqueue(self.kept.cache, key));
+            }
+            return;
+        }
         if let Some(files) = files.filter(|_| packets.len() as u64 == (frames.end - frames.start) * self.per_frame as u64) {
             let unit = EncodedUnit { packets };
             self.put(frames, unit.len() as u64, &files, || unit);
@@ -775,6 +828,11 @@ impl<'c, 'a> Stream<'c, 'a> {
 
     fn put(&self, frames: Range<u64>, bytes: u64, files: &ReadFiles, unit: impl FnOnce() -> EncodedUnit) {
         let kept = self.kept;
+        self.store(frames, bytes, |key| kept.cache.put_encoded_with_limit(key, unit(), files, kept.cache.drop_generation(), kept.started, MAX_FILE));
+    }
+
+    fn store(&self, frames: Range<u64>, bytes: u64, enqueue: impl FnOnce(u128) -> bool) {
+        let kept = self.kept;
         if !self.cx.sound() || kept.room.load(Ordering::Relaxed) < bytes {
             return;
         }
@@ -784,9 +842,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             return;
         }
         if let Some(key) = self.piece_key(frames, keys, on) {
-            try_keep(&kept.room, &kept.done, key, bytes, || {
-                kept.cache.put_encoded_with_limit(key, unit(), files, kept.cache.drop_generation(), kept.started, MAX_FILE)
-            });
+            try_keep(&kept.room, &kept.done, key, bytes, || enqueue(key));
         }
     }
 

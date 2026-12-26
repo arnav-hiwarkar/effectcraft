@@ -373,6 +373,8 @@ enum Payload {
     Planes(u32, u32, Vec<(u128, String, Vec<f32>)>, EntryFiles),
     /// A piece of an exported stream and its source files.
     Encoded(EncodedUnit, EntryFiles),
+    #[cfg(not(target_arch = "wasm32"))]
+    History(Box<history::Complete>),
     /// Bytes to compress with LZ4 (a segmentation).
     Lz4(Vec<u8>),
 }
@@ -421,6 +423,8 @@ impl Payload {
                     }
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Payload::History(history) => history.write(cache, key),
             Payload::Encoded(unit, files) => {
                 // The same key can name an older source snapshot. A late job
                 // from that snapshot must not displace a fresh piece either.
@@ -443,7 +447,7 @@ impl Payload {
 
     /// Whether writing it compresses a frame, a layer or planes ([`DiskCache::encodes`]).
     fn compresses(&self) -> bool {
-        !matches!(self, Payload::Lz4(_) | Payload::Encoded(..))
+        matches!(self, Payload::Layer(..) | Payload::Frame8(..) | Payload::FrameF16(..) | Payload::Planes(..))
     }
 
     /// The bytes it holds while queued.
@@ -455,6 +459,8 @@ impl Payload {
             Payload::FrameF16(_, _, p, _) => p.len().saturating_mul(2),
             Payload::Planes(_, _, planes, _) => planes.iter().map(|(_, _, p)| p.len().saturating_mul(4)).fold(0, usize::saturating_add),
             Payload::Encoded(unit, _) => unit.len(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Payload::History(history) => history.held(),
             Payload::Lz4(raw) => raw.len(),
         }
     }
@@ -472,6 +478,8 @@ impl Payload {
     fn raw(&self) -> u64 {
         match self {
             Payload::Planes(_, _, planes, _) => planes.iter().map(|(_, _, p)| p.len().saturating_mul(4)).max().unwrap_or(0) as u64,
+            #[cfg(not(target_arch = "wasm32"))]
+            Payload::History(history) => history.bytes(),
             _ => self.held() as u64,
         }
     }
@@ -632,6 +640,9 @@ pub struct DiskCache {
     /// Frame and layer entries compressed for a queued write ([`DiskCache::encodes`]).
     encodes: AtomicU64,
     tmp_counter: AtomicU64,
+    /// A purge invalidates private history captures before they reach the queue.
+    #[cfg(not(target_arch = "wasm32"))]
+    history_slot: Arc<AtomicU64>,
     /// [`DiskCache::link_frame`] may hard-link; not in a Nightly profile, whose launch check
     /// refuses any file with more than one link (copies instead).
     hard_links: AtomicBool,
@@ -1202,6 +1213,8 @@ impl DiskCache {
             file_checks: AtomicU64::new(0),
             encodes: AtomicU64::new(0),
             tmp_counter: AtomicU64::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            history_slot: Arc::default(),
             hard_links: AtomicBool::new(PROFILE_ROOT.get().is_none()),
             queue: Arc::new((
                 Mutex::new(Queue {
@@ -1442,6 +1455,8 @@ impl DiskCache {
         let (m, cv) = &*self.queue;
         let mut q = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         q.purges += 1;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.history_slot.fetch_add(2, Ordering::AcqRel);
         let mut drained_drops = vec![];
         loop {
             q.frames.clear();
@@ -1790,6 +1805,11 @@ impl DiskCache {
         {
             let (m, cv) = &*self.queue;
             let Ok(mut q) = m.lock() else { return false };
+            if let Payload::History(history) = &payload
+                && (q.purges != 0 || !history.current(self))
+            {
+                return false;
+            }
             if stale(&q) {
                 return false;
             }

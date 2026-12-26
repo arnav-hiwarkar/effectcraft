@@ -4,17 +4,42 @@
 use std::fs::File;
 use std::io::{self, Write};
 
-use super::{CHECKSUM_SEED, EncodedUnit, EntryFiles, Kind, MAGIC, checksum_extend, zeroed};
+use super::{CHECKSUM_SEED, DiskCache, EncodedUnit, EntryFiles, FORMAT_ENCODED_FILES, Kind, MAGIC, checksum_extend, history, zeroed};
 
 const BUFFER: usize = 64 << 10;
 
-pub(super) fn prepare(size: usize, key: u128, format: u8, files: EntryFiles, unit: EncodedUnit) -> Option<impl FnOnce(&mut File) -> io::Result<()>> {
+fn buffer(size: usize) -> Option<Vec<u8>> {
     #[cfg(test)]
     if size > super::NO_SEAL_OVER.with(std::cell::Cell::get) {
         return None;
     }
     let mut buffer = zeroed(size.min(BUFFER), 0u8)?;
     buffer.clear();
+    Some(buffer)
+}
+
+pub(super) fn prepare_history<'a>(
+    size: usize,
+    key: u128,
+    history: &'a mut history::Complete,
+    cache: &'a DiskCache,
+) -> Option<impl FnOnce(&mut File) -> io::Result<()> + 'a> {
+    let buffer = buffer(size)?;
+    let mut scratch = zeroed(size.min(BUFFER), 0u8)?;
+    Some(move |file: &mut File| {
+        let mut stage = Stage { out: &mut *file, buffer, remaining: size, sum: CHECKSUM_SEED };
+        stage.prefix(key, FORMAT_ENCODED_FILES, &history.files, history.count())?;
+        history.copy(&mut scratch, |part| stage.body(part))?;
+        stage.finish()?;
+        if file.metadata()?.len() != size as u64 || !history.ready(cache, 0) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn prepare(size: usize, key: u128, format: u8, files: EntryFiles, unit: EncodedUnit) -> Option<impl FnOnce(&mut File) -> io::Result<()>> {
+    let buffer = buffer(size)?;
     Some(move |file: &mut File| {
         let stage = Stage { out: &mut *file, buffer, remaining: size, sum: CHECKSUM_SEED };
         stage.seal(key, format, &files, unit)?;
@@ -58,12 +83,16 @@ impl<W: Write> Stage<W> {
         Ok(())
     }
 
-    fn seal(mut self, key: u128, format: u8, files: &EntryFiles, unit: EncodedUnit) -> io::Result<()> {
+    fn prefix(&mut self, key: u128, format: u8, files: &EntryFiles, count: u32) -> io::Result<()> {
         self.body(MAGIC)?;
         self.body(&[Kind::Encoded.tag(), format, 0, 0])?;
         files.encode_parts(|bytes| self.body(bytes))?;
         self.body(&key.to_le_bytes())?;
-        self.body(&(unit.packets.len() as u32).to_le_bytes())?;
+        self.body(&count.to_le_bytes())
+    }
+
+    fn seal(mut self, key: u128, format: u8, files: &EntryFiles, unit: EncodedUnit) -> io::Result<()> {
+        self.prefix(key, format, files, unit.packets.len() as u32)?;
         for packet in unit.packets {
             self.body(&(packet.data.len() as u32).to_le_bytes())?;
             self.body(&[u8::from(packet.key)])?;
@@ -71,6 +100,10 @@ impl<W: Write> Stage<W> {
             self.body(&packet.after.to_le_bytes())?;
             self.body(&packet.data)?;
         }
+        self.finish()
+    }
+
+    fn finish(mut self) -> io::Result<()> {
         // The footer covers all preceding fields and never itself.
         self.append(&self.sum.to_le_bytes())?;
         if self.remaining != 0 {
