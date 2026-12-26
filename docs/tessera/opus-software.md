@@ -21,6 +21,10 @@ within the same low-delay contract. Realtime 10 tests whether faster
 search saves time after charging the pipes and trial. Neither is a default.
 The log identifies the requested mode. See the [separate BD comparisons](software-bd.md).
 
+For a new display texture on a clean master, see the separate
+[pinned luma grain recipe](grain.md#adding-output-texture-to-a-clean-master).
+It changes displayed pixels and must be requested explicitly.
+
 See [parallel HEVC](hevc-parallel.md) for the opt-in wavefront and tile recipes and their decode checks.
 
 The file must have the encoder's own name, be a native executable, and not be writable by a group or
