@@ -96,6 +96,8 @@ pub struct VtConfig {
     pub target: Target,
     /// DataRateLimits is expressed in bytes over one second, even for fractional fps.
     pub max_bytes: Option<i32>,
+    /// Launch-only. Requires offline quality preference and measured software bytes.
+    pub max_frame_qp: Option<u8>,
 }
 
 fn positive(v: &Value, field: &str) -> Result<u32, String> {
@@ -134,7 +136,7 @@ impl VtConfig {
             }
             _ => return Err("choose a positive average or VT quality with zero bitrate".into()),
         };
-        Ok(Self { codec, width, height, timescale, frame_duration, keyframe_interval, target, max_bytes: None })
+        Ok(Self { codec, width, height, timescale, frame_duration, keyframe_interval, target, max_bytes: None, max_frame_qp: None })
     }
 
     pub fn fps(self) -> f64 {
@@ -153,6 +155,11 @@ impl VtConfig {
         }
         if let Some(bytes) = self.max_bytes {
             plan["data_rate_limits"] = json!([bytes, 1]);
+        }
+        if let Some(qp) = self.max_frame_qp {
+            plan["max_frame_qp"] = json!(qp);
+            plan["real_time"] = json!(false);
+            plan["prioritize_speed"] = json!(false);
         }
         plan
     }
@@ -178,7 +185,7 @@ impl Launch {
         let plan: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
         for key in plan.as_object().ok_or("expected a VT rate object")?.keys() {
             if !matches!(key.as_str(), "codec" | "profile" | "bit_depth" | "width" | "height" | "rate" | "keyint"
-                | "bitrate_kbps" | "vt_quality_permille" | "max_kbps" | "frames" | "match_video_bytes") {
+                | "bitrate_kbps" | "vt_quality_permille" | "max_kbps" | "frames" | "match_video_bytes" | "max_frame_qp") {
                 return Err(format!("unknown VT rate field {key}"));
             }
         }
@@ -194,13 +201,18 @@ impl Launch {
             }
             config.max_bytes = Some(bytes);
         }
+        if let Some(qp) = plan.get("max_frame_qp") {
+            let qp = qp.as_u64().filter(|&q| q <= 51).ok_or("expected maximum frame QP 0..51")?;
+            config.max_frame_qp = Some(qp as u8);
+        }
         let guard = match (plan.get("frames"), plan.get("match_video_bytes")) {
+            (None, None) if config.max_frame_qp.is_some() => return Err("offline QP requires measured software video bytes".into()),
             (None, None) => None,
             (Some(n), Some(b)) => {
                 let frames = n.as_u64().filter(|&n| n > 0 && n <= i64::MAX as u64 / u64::from(config.frame_duration))
                     .ok_or("invalid frame count")?;
                 let bytes = b.as_u64().filter(|&b| b > 0).ok_or("invalid matched video size")?;
-                Some(Match { frames, bytes })
+                Some(Match::new(config, frames, bytes)?)
             }
             _ => return Err("provide both frames and match_video_bytes".into()),
         };
@@ -213,7 +225,7 @@ impl Launch {
             Self::Legacy(q) => {
                 let target = q.map_or(Target::AverageBps(10_000_000), Target::QualityPermille);
                 Some(VtConfig { codec, width: 1920, height: 1080, timescale: 30, frame_duration: 1,
-                    keyframe_interval: 60, target, max_bytes: legacy_limit(target) })
+                    keyframe_interval: 60, target, max_bytes: legacy_limit(target), max_frame_qp: None })
             }
         }
     }
@@ -230,6 +242,7 @@ impl Launch {
         match self {
             Self::Exact(expected, guard) => {
                 c.max_bytes = expected.max_bytes;
+                c.max_frame_qp = expected.max_frame_qp;
                 if c != expected {
                     return Err("open request differs from the exact VT launch plan".into());
                 }
@@ -262,12 +275,40 @@ fn legacy_limit(target: Target) -> Option<i32> {
 pub struct Match {
     pub frames: u64,
     pub bytes: u64,
+    // Inclusive payload interval after intersecting rate tolerance and hard size limits.
+    bounds: [u128; 2],
 }
 
 impl Match {
+    fn new(config: VtConfig, frames: u64, bytes: u64) -> Result<Self, String> {
+        let reference = u128::from(bytes);
+        let bounds = if config.max_frame_qp.is_some() {
+            let (Target::AverageBps(bps), Some(_)) = (config.target, config.max_bytes) else {
+                return Err("offline QP requires an average bitrate and a one-second peak".into());
+            };
+            // Video bytes = bits/s * frames * duration / (8 * timescale).
+            // Compare before rounding, including for short clips at fractional fps.
+            let scale = u128::from(config.timescale);
+            let target = (bps as u128 / 8) * u128::from(frames) * u128::from(config.frame_duration);
+            if target < reference * scale || target * 2 > reference * scale * 3 {
+                return Err("offline average must target 1.0 to 1.5 times software video bytes".into());
+            }
+            let lo = (target * 19).div_ceil(scale * 20).max(reference);
+            let hi = (target * 21 / (scale * 20)).min(reference * 3 / 2);
+            if lo > hi || lo > u128::from(u64::MAX) {
+                return Err("no representable offline video payload".into());
+            }
+            [lo, hi]
+        } else {
+            [(reference * 19).div_ceil(20), reference * 21 / 20]
+        };
+        Ok(Self { frames, bytes, bounds })
+    }
+
     pub fn validate(self, frames: u64, bytes: u64) -> Result<(), String> {
-        if frames != self.frames || u128::from(bytes.abs_diff(self.bytes)) * 20 > u128::from(self.bytes) {
-            return Err(format!("VT delivered {bytes} video bytes in {frames} frames, expected {} ±5% in {} frames", self.bytes, self.frames));
+        let [lo, hi] = self.bounds;
+        if frames != self.frames || !(lo..=hi).contains(&u128::from(bytes)) {
+            return Err(format!("VT delivered {bytes} video bytes in {frames} frames, expected {lo}..={hi} in {} frames", self.frames));
         }
         Ok(())
     }
@@ -434,6 +475,60 @@ mod tests {
 
     fn request_fps() -> f64 {
         VtConfig::read(&request()).unwrap().fps()
+    }
+
+    #[test]
+    fn offline_launch_binds_the_probe_and_rejects_unfunded_or_unbounded_points() {
+        let open = request();
+        let mut plan = open.clone();
+        plan["frames"] = json!(60);
+        plan["match_video_bytes"] = json!(3_003_000);
+        plan["max_kbps"] = json!(45000);
+        plan["max_frame_qp"] = json!(24);
+        let launch = exact(&plan).unwrap();
+        let probe = launch.probe(VtCodec::Hevc).unwrap();
+        assert_eq!(launch.open(&open).unwrap().0, probe);
+        assert_eq!(probe.receipt()["max_frame_qp"], plan["max_frame_qp"]);
+        assert!(launch.open(&plan).is_err());
+        for (key, value) in [
+            ("max_frame_qp", json!(52)), ("max_frame_qp", Value::Null),
+            ("bitrate_kbps", json!(11999)), ("bitrate_kbps", json!(18001)),
+        ] {
+            let mut bad = plan.clone();
+            bad[key] = value;
+            assert!(exact(&bad).is_err(), "{key}");
+        }
+        for key in ["frames", "match_video_bytes", "max_kbps"] {
+            let mut bad = plan.clone();
+            bad.as_object_mut().unwrap().remove(key);
+            assert!(exact(&bad).is_err());
+        }
+        plan["bitrate_kbps"] = json!(0);
+        plan["vt_quality_permille"] = json!(800);
+        assert!(exact(&plan).is_err());
+    }
+
+    #[test]
+    fn fractional_cadence_keeps_the_hard_limits_even_with_rate_tolerance() {
+        for (kbps, low, high) in [
+            (12000, 3_003_000, 3_153_150),
+            (15000, 3_566_063, 3_941_437),
+            (18000, 4_279_275, 4_504_500),
+        ] {
+            let mut open = request();
+            open["bitrate_kbps"] = json!(kbps);
+            let mut plan = open.clone();
+            plan["frames"] = json!(60);
+            plan["match_video_bytes"] = json!(3_003_000);
+            plan["max_kbps"] = json!(45000);
+            plan["max_frame_qp"] = json!(24);
+            let guard = exact(&plan).unwrap().open(&open).unwrap().1.unwrap();
+            assert!(guard.validate(60, low - 1).is_err());
+            assert!(guard.validate(60, low).is_ok());
+            assert!(guard.validate(60, high).is_ok());
+            assert!(guard.validate(60, high + 1).is_err());
+            assert!(guard.validate(59, high).is_err());
+        }
     }
 
     #[test]

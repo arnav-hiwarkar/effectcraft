@@ -70,6 +70,14 @@ fn quality_key() -> CFRetained<CFString> {
     CFString::from_str("Quality")
 }
 
+fn speed_key() -> CFRetained<CFString> {
+    CFString::from_str("PrioritizeEncodingSpeedOverQuality")
+}
+
+fn maximum_qp_key() -> CFRetained<CFString> {
+    CFString::from_str("MaxAllowedFrameQP")
+}
+
 fn data_rate_limits(bytes: i32) -> CFRetained<CFArray<CFType>> {
     CFArray::<CFType>::from_objects(&[CFNumber::new_i32(bytes).as_ref(), CFNumber::new_f64(1.0).as_ref()])
 }
@@ -483,6 +491,26 @@ impl VtEncoder {
         if actual != Some(f64::from(self.config.keyframe_interval)) {
             return Err("VideoToolbox did not confirm the keyframe interval".into());
         }
+        if let Some(qp) = self.config.max_frame_qp {
+            // SAFETY: reading an immutable framework constant.
+            let realtime = unsafe { kVTCompressionPropertyKey_RealTime };
+            let speed = speed_key();
+            for (key, name) in [(realtime, "RealTime"), (&*speed, "PrioritizeEncodingSpeedOverQuality")] {
+                let actual = self.property(key).and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool));
+                if actual != Some(false) {
+                    return Err(format!("VideoToolbox did not confirm {name}=false (read back {actual:?})"));
+                }
+            }
+            let actual = self.property(&maximum_qp_key()).and_then(|v| v.downcast_ref::<CFNumber>()?.as_f64());
+            if actual != Some(f64::from(qp)) {
+                return Err(format!("VideoToolbox did not confirm maximum frame QP {qp} (read back {actual:?})"));
+            }
+            for (key, value, name) in Self::colour_properties() {
+                if self.property(key).as_deref() != Some(value.as_ref()) {
+                    return Err(format!("VideoToolbox did not confirm {name}"));
+                }
+            }
+        }
         self.confirm_rate()
     }
 
@@ -494,6 +522,9 @@ impl VtEncoder {
         let (realtime, reorder, open_gop) =
             unsafe { (kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AllowOpenGOP) };
         require(set_bool(session, realtime, false), "offline encoding")?;
+        if c.max_frame_qp.is_some() {
+            require(set_bool(session, &speed_key(), false), "PrioritizeEncodingSpeedOverQuality=false")?;
+        }
         // The host negotiated zero reorder lead-in. Do not change the timing contract
         // to seek better quality.
         require(set_bool(session, reorder, false), "frame reordering")?;
@@ -509,7 +540,13 @@ impl VtEncoder {
         require(set_value(session, fps_key, CFNumber::new_f64(c.fps()).as_ref()), "the expected frame rate")?;
 
         Self::configure_rate(session, c)?;
-        Self::configure_colour(session)
+        if let Some(qp) = c.max_frame_qp {
+            require(set_value(session, &maximum_qp_key(), CFNumber::new_i32(i32::from(qp)).as_ref()), "maximum frame QP")?;
+        }
+        for (key, value, name) in Self::colour_properties() {
+            require(set_value(session, key, value.as_ref()), name)?;
+        }
+        Ok(())
     }
 
     fn configure_rate(session: &VTCompressionSession, c: &VtConfig) -> Result<(), String> {
@@ -569,7 +606,7 @@ impl VtEncoder {
         Ok(())
     }
 
-    fn configure_colour(session: &VTCompressionSession) -> Result<(), String> {
+    fn colour_properties() -> [(&'static CFString, &'static CFString, &'static str); 3] {
         // BT.709, like the pictures we convert: written to the stream's VUI
         // SAFETY: reading immutable framework constants.
         let (pk, tk, mk, pv, tv, mv): (&CFString, &CFString, &CFString, &CFString, &CFString, &CFString) = unsafe {
@@ -582,10 +619,7 @@ impl VtEncoder {
                 kCVImageBufferYCbCrMatrix_ITU_R_709_2,
             )
         };
-        require(set_value(session, pk, pv.as_ref()), "Rec. 709 colour")?;
-        require(set_value(session, tk, tv.as_ref()), "Rec. 709 colour")?;
-        require(set_value(session, mk, mv.as_ref()), "Rec. 709 colour")?;
-        Ok(())
+        [(pk, pv, "Rec. 709 colour"), (tk, tv, "Rec. 709 transfer"), (mk, mv, "Rec. 709 matrix")]
     }
 
     /// Whether VideoToolbox says this session runs on a hardware encoder. The session is created
