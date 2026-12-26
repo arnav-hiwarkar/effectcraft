@@ -14,9 +14,7 @@ pub(super) struct Masks<'a> {
 
 impl<'a> Masks<'a> {
     pub(super) fn new(alpha: &'a Plane, styles: &Styles, scale: f64) -> Self {
-        // Bevel takes derivatives of a smoothed height field and needs its own support proof.
         if alpha.data.len() >= 16_384
-            && styles.bevel.is_none()
             && let Some(halo) = halo(styles, scale)
             && let Some((local, origin)) = crop(alpha, halo)
         {
@@ -77,7 +75,19 @@ fn halo(styles: &Styles, scale: f64) -> Option<usize> {
         styles.satin.as_ref().map(|s| (s.size, 0.0)),
         styles.stroke.as_ref().map(|s| (s.size, 1.0)),
     ];
+    let blur_reach = |sigma| if sigma > 0.05 { box_radii(sigma, 3).into_iter().sum::<usize>() } else { 0 };
     let mut radius = None;
+    if let Some(bv) = &styles.bevel {
+        let (size, sigma, soften) = bv.profile(scale);
+        if ![size as f64, soften, bv.angle, bv.altitude, bv.depth, bv.hl.2 as f64, bv.sh.2 as f64].into_iter().all(f64::is_finite) {
+            return None;
+        }
+        // A bevel's two smoothing chains are sequential. Beyond the profile radius
+        // the height is constant (one for Pillow Emboss). Keep a further tap for
+        // central differences so the artificial boundary never changes a lit normal.
+        let reach = (size.ceil() as usize).saturating_add(blur_reach(sigma)).saturating_add(blur_reach(soften)).saturating_add(3);
+        radius = Some(reach);
+    }
     for (size, spread) in filters.into_iter().flatten() {
         let size = size * scale;
         if !size.is_finite() || !spread.is_finite() {
@@ -85,8 +95,7 @@ fn halo(styles: &Styles, scale: f64) -> Option<usize> {
         }
         let hard = size * spread;
         let sigma = (size - hard).max(0.0) / 2.0;
-        let blur = if sigma > 0.05 { box_radii(sigma, 3).into_iter().sum() } else { 0 };
-        let reach = (hard.ceil() as usize).saturating_add(blur).saturating_add(2);
+        let reach = (hard.ceil() as usize).saturating_add(blur_reach(sigma)).saturating_add(2);
         radius = Some(reach.max(radius.unwrap_or(0)));
     }
     radius
@@ -133,7 +142,7 @@ fn crop(alpha: &Plane, halo: usize) -> Option<(Plane, [usize; 2])> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::styles::{BlendMode, Blending, Buf, Glow, Gradient, Image, Satin, Shadow, Stroke, paint};
+    use crate::styles::{Bevel, BlendMode, Blending, Buf, Glow, Gradient, Image, Satin, Shadow, Stroke, paint};
 
     #[test]
     fn shifted_pass_keeps_clamped_tails_and_fractional_taps() {
@@ -195,36 +204,71 @@ mod tests {
         // Include both cut edges, real physical edges, a faint isolated partial-distance
         // seed, and the no-seed case. Offsets can be larger than the filter halo.
         for mark in [Some((81, 71)), Some((0, 0)), Some((182, 124)), None] {
-            let mut img = Image::new(199, 137);
-            if let Some((x, y)) = mark {
-                for j in 0..13 {
-                    for i in 0..17 {
-                        let a = if i == 0 { 0.17 } else { 1.0 };
-                        img.set(x + i, y + j, [a, 0.2 * a, 0.0, a]);
-                    }
+            compare_to_full(&styles, mark);
+        }
+    }
+
+    #[test]
+    fn bevel_normals_preserve_padded_edges_and_independent_strokes() {
+        for style in 0..=4 {
+            for technique in 0..=2 {
+                let bevel = Bevel {
+                    style,
+                    technique,
+                    depth: 2.3,
+                    down: style == 3,
+                    size: 11.75,
+                    soften: if technique == 1 { 0.0 } else { 6.5 },
+                    angle: 123.0,
+                    altitude: 26.0,
+                    hl: (BlendMode::Dissolve, [0.9; 3], 0.72),
+                    sh: (BlendMode::Multiply, [0.13; 3], 0.88),
+                };
+                let stroke = Stroke { mode: BlendMode::Screen, color: [0.6; 3], size: 6.0, opacity: 0.5, position: 2 };
+                let styles = Styles { bevel: Some(bevel), stroke: (technique != 1).then_some(stroke), ..Styles::default() };
+                let mark = match technique {
+                    0 => (81, 71),
+                    1 => (0, 0),
+                    _ => (182, 124),
+                };
+                compare_to_full(&styles, Some(mark));
+                if style == 3 && technique == 0 {
+                    compare_to_full(&styles, None);
                 }
-                img.set(if x == 0 { 49 } else { x - 38 }, y, [0.0, 0.0, 0.0, 1e-10]);
             }
-            let buf = Buf { img, offset: [11.5, 7.0], scale: 0.75 };
-            let alpha = Plane::alpha(&buf.img);
-            let local = Masks::new(&alpha, &styles, buf.scale);
-            assert!(local.alpha.data.len() < alpha.data.len());
-            let full = Masks { alpha: Cow::Borrowed(&alpha), origin: [0, 0] };
-            let render = |masks: &Masks<'_>| paint(&styles, Blending::default(), buf.clone(), [199.0, 137.0], 17, &alpha, masks);
-            let (a, b) = (render(&local), render(&full));
-            assert_eq!(a.passes.len(), b.passes.len());
-            let compare = |a: &Buf, b: &Buf| {
-                assert_eq!(a.offset, b.offset);
-                assert_eq!((a.img.width, a.img.height), (b.img.width, b.img.height));
-                for (i, (p, q)) in a.img.data.iter().zip(&b.img.data).enumerate() {
-                    assert_eq!(p, q, "mark {mark:?}, pixel {i}");
+        }
+    }
+
+    fn compare_to_full(styles: &Styles, mark: Option<(u32, u32)>) {
+        let mut img = Image::new(199, 137);
+        if let Some((x, y)) = mark {
+            for j in 0..13 {
+                for i in 0..17 {
+                    let a = if i == 0 { 0.17 } else { 1.0 };
+                    img.set(x + i, y + j, [a, 0.2 * a, 0.0, a]);
                 }
-            };
-            compare(&a.body, &b.body);
-            for ((pass, mode), (reference, expected_mode)) in a.passes.iter().zip(&b.passes) {
-                assert_eq!(mode, expected_mode);
-                compare(pass, reference);
             }
+            img.set(if x == 0 { 49 } else { x - 38 }, y, [0.0, 0.0, 0.0, 1e-10]);
+        }
+        let buf = Buf { img, offset: [11.5, 7.0], scale: 0.75 };
+        let alpha = Plane::alpha(&buf.img);
+        let local = Masks::new(&alpha, styles, buf.scale);
+        assert!(local.alpha.data.len() < alpha.data.len());
+        let full = Masks { alpha: Cow::Borrowed(&alpha), origin: [0, 0] };
+        let render = |masks: &Masks<'_>| paint(styles, Blending::default(), buf.clone(), [199.0, 137.0], 17, &alpha, masks);
+        let (a, b) = (render(&local), render(&full));
+        assert_eq!(a.passes.len(), b.passes.len());
+        let compare = |a: &Buf, b: &Buf| {
+            assert_eq!(a.offset, b.offset);
+            assert_eq!((a.img.width, a.img.height), (b.img.width, b.img.height));
+            for (i, (p, q)) in a.img.data.iter().zip(&b.img.data).enumerate() {
+                assert_eq!(p, q, "mark {mark:?}, pixel {i}");
+            }
+        };
+        compare(&a.body, &b.body);
+        for ((pass, mode), (reference, expected_mode)) in a.passes.iter().zip(&b.passes) {
+            assert_eq!(mode, expected_mode);
+            compare(pass, reference);
         }
     }
 }
