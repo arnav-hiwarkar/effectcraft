@@ -13,9 +13,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: base, ref: 10wh/base, flags: '' }
           - { name: fast, ref: 10wh/all, flags: '', patch: craft-libs-all }
           - { name: wave, ref: 10wh/all, flags: '', patch: wave }
+          - { name: short, ref: 10wh/all, flags: '', patch: short }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -69,7 +69,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [wave-demo-hevc, wave-movinglong-hevc, wave-moving-hevc, wave-moving4k-hevc, wave-title-hevc, wave-cards-hevc] }
+      matrix: { part: [short-demo-hevc, short-movinglong-hevc, short-moving-hevc, short-moving4k-hevc, short-title-hevc, short-cards-hevc] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

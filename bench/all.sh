@@ -2,7 +2,7 @@
 # One part of the measurements: exports with each build or allocator interleaved, or profiles.
 D=$(dirname "$0"); mkdir -p $BENCH/proj $BENCH/out; L=/usr/lib/x86_64-linux-gnu
 R="timeout 900 python3 $D/run.py"
-[ -e $BENCH/cli-base ] || cp $BENCH/cli-all $BENCH/cli-base
+[ -e $BENCH/cli-base ] || cp $BENCH/cli-fast $BENCH/cli-base
 python3 $D/gen.py $BENCH/cli-base
 case $1 in
 profile)
@@ -56,6 +56,11 @@ wave-*)
   S="--project $BENCH/proj/$p.ecproj --comp Main"; [ $p = demo ] && S=(--demo --comp "EffectCraft Intro") || S=($S)
   $BENCH/cli-fast render "${S[@]}" --out $BENCH/ref.mov --format prores | tail -1
   for b in base fast wave fast wave fast wave; do $R $b cli-$b $p $f REF=$BENCH/ref.mov; done;;
+short-*)
+  IFS=- read -r _ p f <<<$1
+  S="--project $BENCH/proj/$p.ecproj --comp Main"; [ $p = demo ] && S=(--demo --comp "EffectCraft Intro") || S=($S)
+  $BENCH/cli-fast render "${S[@]}" --out $BENCH/ref.mov --format prores | tail -1
+  for b in wave short wave short wave short; do $R $b cli-$b $p $f REF=$BENCH/ref.mov; done;;
 gnow-*)
   IFS=- read -r _ p f <<<$1
   S="--project $BENCH/proj/$p.ecproj --comp Main"; [ $p = demo ] && S=(--demo --comp "EffectCraft Intro") || S=($S)
