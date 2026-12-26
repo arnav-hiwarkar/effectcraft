@@ -14,6 +14,7 @@ use crate::reuse::Reservation;
 
 /// A weak owner prevents address recycling without holding the sample storage.
 /// Fresh allocations need a separate comparison against the widened input.
+#[derive(Clone)]
 pub(super) enum Source {
     Packed(Weak<Frame420>),
     Deep(Weak<Planes<u16>>),
@@ -30,7 +31,7 @@ impl Source {
         }
     }
 
-    fn same(&self, other: &Self) -> bool {
+    pub(super) fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Packed(a), Self::Packed(b)) => a.ptr_eq(b),
             (Self::Deep(a), Self::Deep(b)) => a.ptr_eq(b),
@@ -259,6 +260,67 @@ mod tests {
         let ([a], [b]) = (actual.as_slice(), expected.as_slice()) else { panic!("expected one sample") };
         assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto), "display index {index}");
         assert_eq!(trial.enc.last_reconstruction(), plain.enc.last_reconstruction());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn group_hits_skip_widening_but_new_owners_and_partial_tails_take_the_full_path() {
+        let mut trial = movie(CodecProfile::Main, 4, 14);
+        let mut plain = movie(CodecProfile::Main, 4, 14);
+        plain.gop = None;
+        let mut pixels = input(CodecProfile::Main, 0);
+        let old = Arc::downgrade(&pixels);
+        for i in 0..14 {
+            if i == 5 {
+                // Same words, new allocation. One ordinary comparison can
+                // verify it for the rest of this run, even across batches.
+                pixels = input(CodecProfile::Main, 0);
+                assert!(old.upgrade().is_none());
+            } else if i == 7 {
+                pixels = input(CodecProfile::Main, 80);
+            } else if i == 8 {
+                pixels = input(CodecProfile::Main, 0);
+            }
+            // Release conversion scratch between submissions. A verified
+            // hit must be independent of whatever happened to that scratch.
+            trial.planes = Default::default();
+            let actual = trial.encode_shared(&pixels, i, None).unwrap();
+            let expected = plain.encode(&pixels, i).unwrap();
+            let ([a], [b]) = (actual.as_slice(), expected.as_slice()) else { panic!("expected one sample") };
+            assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto), "picture {i}");
+            if matches!(i, 1..=4 | 6 | 9..=10) {
+                assert!(trial.planes.buf.y.is_empty(), "reconverted a held picture at {i}");
+            } else {
+                assert!(!trial.planes.buf.y.is_empty(), "skipped verification at {i}");
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_weak_group_binding_cannot_hide_copy_on_write_at_the_last_chroma_sample() {
+        let mut trial = movie(CodecProfile::Main10, 4, 12);
+        let mut plain = movie(CodecProfile::Main10, 4, 12);
+        plain.gop = None;
+        let mut packed = Arc::new(Frame420::Bits10(Planes { y: vec![512; 256], u: vec![512; 64], v: vec![512; 64] }));
+        for i in 0..12 {
+            if i == 7 {
+                let old = Arc::downgrade(&packed);
+                let Frame420::Bits10(p) = Arc::make_mut(&mut packed) else { panic!() };
+                p.v[63] ^= 1;
+                assert!(old.upgrade().is_none());
+            }
+            let pixels = Pixels::Held420(Arc::clone(&packed));
+            let actual = trial.encode(&pixels, i).unwrap();
+            let expected = plain.encode(&pixels, i).unwrap();
+            let ([a], [b]) = (actual.as_slice(), expected.as_slice()) else { panic!("expected one sample") };
+            assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto), "picture {i}");
+            if i == 7 {
+                let repaired = &trial.gop.as_ref().unwrap().frames[3];
+                let Frame420::Bits10(p) = packed.as_ref() else { panic!() };
+                assert!(repaired.matches(p), "cached packet survived a low-bit change");
+            }
+        }
     }
 
     #[test]
