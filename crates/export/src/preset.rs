@@ -113,4 +113,59 @@ mod tests {
         assert_eq!(choose(Err("title"), uhd, 1, 100_000, 180).preset, H264Preset::Balanced);
         assert_eq!(choose(Ok(false), uhd, 1, 100_000, 1).preset, H264Preset::Balanced);
     }
+
+    #[test]
+    fn only_the_software_attempt_can_commit_a_choice_and_every_layer_matters() {
+        use effectcraft_color::Label;
+        use effectcraft_project::{ItemKind, Keyframe, LayerSource, Project, Solid, Value, build};
+        use effectcraft_render::NoFootage;
+
+        use crate::render_queue::{ColorDepth, OutputModule, RenderSettings};
+
+        let mut project = Project::default();
+        let rate = FrameRate::new(30, 1);
+        let size = (1920, 1080);
+        let mut comp = Comp::new(size.0, size.1, rate, rate.tick_of(90));
+        let solid = Solid { color: [0.2, 0.5, 1.0], width: 128, height: 128, pixel_aspect: 1.0 };
+        let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+        let layer = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (128, 128), None);
+        let mut title = build::layer(&mut project, &comp, "Title", LayerSource::Text, size, None);
+        title.in_point = rate.tick_of(89);
+        comp.layers.push(layer);
+        let id = project.add_item("Movie", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let pick = |project: &Project, color_depth, channels| {
+            let job = Job {
+                project,
+                footage: &NoFootage,
+                expr: None,
+                accel: None,
+                comp: id,
+                settings: &RenderSettings { color_depth, ..Default::default() },
+                output: &OutputModule { h264_preset: H264Preset::Auto, bitrate_kbps: 10_000, channels, ..Default::default() },
+                path: "unused.mp4",
+                sink: None,
+                nested_switches: true,
+                options: Default::default(),
+            };
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            admit(&cx, comp, size, rate, 90, Some(1), true);
+            assert!(cx.h264_auto.get().is_none());
+            admit(&cx, comp, size, rate, 90, Some(1), false);
+            cx.h264_preset()
+        };
+        let rgb = |project: &Project| pick(project, ColorDepth::Bpc8, Channels::Rgb);
+        assert_eq!(rgb(&project), H264Preset::Speed);
+        assert_eq!(pick(&project, ColorDepth::Bpc16, Channels::Rgb), H264Preset::Balanced);
+        assert_eq!(pick(&project, ColorDepth::Bpc8, Channels::Alpha), H264Preset::Balanced);
+        let mut changed = project.clone();
+        changed.comp_mut(id).unwrap().width -= 1;
+        assert_eq!(rgb(&changed), H264Preset::Balanced);
+        let mut changed = project.clone();
+        changed.comp_mut(id).unwrap().layers[0].props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(rate.tick_of(0), Value::Vec3([64.0, 64.0, 0.0])), Keyframe::new(rate.tick_of(89), Value::Vec3([256.0, 64.0, 0.0]))];
+        assert_eq!(rgb(&changed), H264Preset::Balanced);
+        project.comp_mut(id).unwrap().layers.push(title);
+        assert_eq!(rgb(&project), H264Preset::Balanced);
+    }
 }
