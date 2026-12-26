@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use effectcraft_raster::Stored;
 use effectcraft_raster::warp::{Known, Planned, Warp, WarpSource};
 
-use super::canvas::{Canvas, Source};
+use super::canvas::{Canvas, PointPixels, Source};
 use super::frames::adaptive_samples;
 use super::opts::{LayerTiming, Through};
 use super::pointwise::Channels;
@@ -332,7 +332,7 @@ impl<'a> Renderer<'a> {
             return content;
         }
         // Content can still animate independently of the baked transform.
-        if self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated()) {
+        if self.stationary_transform(ctx, layer) {
             return content;
         }
         let sh = self.shutter(ctx);
@@ -439,6 +439,9 @@ impl<'a> Renderer<'a> {
     /// depends on the content at every sub-sample).
     pub(crate) fn content_key(&self, ctx: &EvalCtx, layer: &Layer, key: Option<u64>) -> Option<u64> {
         let k = self.mask_gate_key(ctx, layer, key)?;
+        // A later style or different placement policy can need the entire
+        // logical rectangle even when the effect parameters are unchanged.
+        let k = if self.compact_paint(ctx, layer) { cache::derive(k, 0x7061_696e_745f_7631) } else { k };
         // A layer that reads other layers through its effects' layer parameters gets them drawn
         // by this renderer: the switches it passes down (Switches Affect Nested Comps, what the
         // comps above pass down, motion blur on) change those pixels, not just the layers' own.
@@ -506,7 +509,12 @@ impl<'a> Renderer<'a> {
     /// A single placement is guaranteed without probing the shutter. Source
     /// animation and mask blur still run independently of this decision.
     pub fn single_placement(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
-        !self.blurred(ctx, layer) || (self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated()))
+        !self.blurred(ctx, layer) || self.stationary_transform(ctx, layer)
+    }
+
+    /// Only placement is constant. Source animation and mask blur sample independently.
+    fn stationary_transform(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated())
     }
 
     /// Motion-blur sub-samples for a layer buffer (1 = no motion blur). As in After Effects, a 2D
@@ -1400,18 +1408,24 @@ impl<'a> Renderer<'a> {
         let prepared = if let Some((m, kind)) = track
             && layer.switches.adjustment
             && !layer.blend_mode.is_stencil()
-            && self.clip.is_none()
+            // Only the pointwise path intersects every write with the
+            // clip, including the implicit unit exterior of an inverse.
+            && (self.clip.is_none() || (!layer.is_3d() && cache::pointwise(layer)))
             && layer.masks().is_none_or(|masks| masks.children.is_empty())
-            && !self.blurred(ctx, layer)
             && let Some(grid) = self.solid_grid(layer)
         {
             let window = SourceWindow { size: [grid.width, grid.height], offset: [0.0; 2], scale: grid.scale };
-            let matrix = self.window_matrix(ctx, layer, window);
-            if matrix.0[2] == [0.0, 0.0, 1.0] && covers_canvas(&matrix, window.size, size) {
+            // A stationary solid has a single placement even with its
+            // shutter enabled. Never substitute a centre pose for a sum.
+            let placement = self.window_placement(ctx, layer, window);
+            if let [matrix] = placement.matrices.as_slice()
+                && matrix.0[2] == [0.0, 0.0, 1.0]
+                && covers_canvas(matrix, window.size, size)
+            {
                 let landing = self.matte_landing(ctx, m, size);
                 return Some(Coverage::on_white(landing, kind, size));
             }
-            Some(Placement { matrices: vec![matrix], sampling: self.sampling(layer), seed: layer.id.0 as u32 })
+            Some(placement)
         } else {
             None
         };
@@ -1516,11 +1530,11 @@ impl<'a> Renderer<'a> {
         match canvas.bytes() {
             Some(px) => table.map_bytes(px, |row| {
                 let size = (row.len() as u32, 1);
-                self.adjust_in_bands(ctx, run, (row, size), None);
+                self.adjust_in_bands(ctx, run, (row, size), None, None);
             }),
             None => table.map_floats(&mut canvas.image().data, |row| {
                 let size = (row.len() as u32, 1);
-                self.adjust_in_bands(ctx, run, (row, size), None);
+                self.adjust_in_bands(ctx, run, (row, size), None, None);
             }),
         }
         true
@@ -1768,7 +1782,9 @@ impl<'a> Renderer<'a> {
         let masked = layer.masks().is_some_and(|m| {
             m.groups().any(|g| g.enabled && !matches!(g.kind, effectcraft_project::GroupKind::Mask { mode: effectcraft_project::MaskMode::None, .. }))
         });
-        if masked || layer.track_matte.is_some() || self.blurred(ctx, layer) {
+        // Match mb_samples without probing any animated transform ahead
+        // of the layer's draw. A moving shutter still needs its footprint.
+        if masked || layer.track_matte.is_some() || (self.blurred(ctx, layer) && !self.stationary_transform(ctx, layer)) {
             return false;
         }
         let (scale, w, h) = super::pipeline::solid_size(solid.width, solid.height, self.opts.scale);
@@ -1778,24 +1794,35 @@ impl<'a> Renderer<'a> {
 
     fn adjust_canvas(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], canvas: &mut Canvas, matte: Option<&Coverage>) {
         let size = (canvas.width, canvas.height);
-        match canvas.bytes() {
-            Some(px) => self.adjust_in_bands(ctx, run, (px, size), matte),
-            None => self.adjust_in_bands(ctx, run, (&mut canvas.image().data, size), matte),
+        match canvas.point_pixels(self.clip) {
+            (window, PointPixels::Bytes(px)) => self.adjust_in_bands(ctx, run, (px, size), window, matte),
+            (window, PointPixels::Floats(px)) => self.adjust_in_bands(ctx, run, (px, size), window, matte),
         }
     }
 
     /// Pointwise adjustments over the drawn part of the canvas. A matte
     /// belongs to a single adjustment and always ends a full-coverage run.
-    fn adjust_in_bands<P: Stored>(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], (canvas, (width, height)): (&mut [P], (u32, u32)), matte: Option<&Coverage>) {
-        let r = self.clip.unwrap_or(color::PxRect { x0: 0, y0: 0, x1: width, y1: height }).clamp_to(width, height);
+    fn adjust_in_bands<P: Stored>(
+        &self,
+        ctx: &EvalCtx,
+        run: &[(&Layer, f32)],
+        (canvas, (width, height)): (&mut [P], (u32, u32)),
+        window: Option<color::PxRect>,
+        matte: Option<&Coverage>,
+    ) {
+        let backing = window.unwrap_or(color::PxRect { x0: 0, y0: 0, x1: width, y1: height });
+        let r = self.clip.map_or(backing, |clip| clip.intersect(backing));
         // Where nothing is covered the canvas stays as it is.
         let r = matte.map_or(r, |m| m.rect().intersect(r));
         if r.x0 >= r.x1 || r.y0 >= r.y1 {
             return;
         }
-        let [x0, y0, x1, y1] = [r.x0, r.y0, r.x1, r.y1].map(|v| v as usize);
-        let stride = width as usize;
-        let band = (64 * 1024 / stride).max(1);
+        // Slice in backing coordinates. Keep the same logical band height
+        // and look up coverage in canvas coordinates even for a narrow tile.
+        let [x0, x1] = [r.x0, r.x1].map(|x| (x - backing.x0) as usize);
+        let [y0, y1] = [r.y0, r.y1].map(|y| (y - backing.y0) as usize);
+        let stride = (backing.x1 - backing.x0) as usize;
+        let band = (64 * 1024 / width as usize).max(1);
         // The effect result is independent of coverage even when the final
         // blend varies at every pixel. Compile up to, but excluding, that blend.
         let grade = match run {
@@ -1810,7 +1837,7 @@ impl<'a> Renderer<'a> {
         // The pointwise allowlist excludes effects that read mask paths.
         let anywhere = matte.is_none();
         canvas[y0 * stride..y1 * stride].par_chunks_mut(band * stride).enumerate().for_each(|(b, rows)| {
-            let top = y0 + b * band;
+            let top = r.y0 as usize + b * band;
             if anywhere && let Some(mut colours) = Colours::of(rows, stride, x0..x1) {
                 let n = colours.each.len();
                 for &(layer, opacity) in run {
@@ -1819,7 +1846,7 @@ impl<'a> Renderer<'a> {
                 colours.spread(rows, stride, x0..x1);
                 return;
             }
-            let matte = matte.map(|m| (m, top));
+            let matte = matte.map(|m| (m, r.x0 as usize, top));
             for &(layer, opacity) in run {
                 self.adjust_band(ctx, layer, rows, Band { stride, cols: x0..x1, matte, grade: grade.as_ref() }, opacity);
             }
@@ -1865,7 +1892,8 @@ impl<'a> Renderer<'a> {
             let mix = |p: &mut [f32; 4], a: &[f32; 4], coverage: f32| {
                 *p = mix_adjustment(*p, *a, layer.blend_mode, opacity, coverage);
             };
-            mix_covered_row(&mut row, adjusted, matte.map(|(m, top)| (m, top + j)), cols.start, mix);
+            let x = matte.map_or(0, |(_, x, _)| x);
+            mix_covered_row(&mut row, adjusted, matte.map(|(m, _, top)| (m, top + j)), x, mix);
             P::write(stored, &row, self.pipe.levels);
         }
     }
@@ -2050,8 +2078,8 @@ struct Band<'a> {
     cols: std::ops::Range<usize>,
     /// Optional channel table up to the layer blend.
     grade: Option<&'a Channels>,
-    /// Coverage and the first canvas row of this band.
-    matte: Option<(&'a Coverage, usize)>,
+    /// Coverage and the canvas origin of the selected columns in this band.
+    matte: Option<(&'a Coverage, usize, usize)>,
 }
 
 /// The colours of some rows. Where a pixel is made of that pixel alone, equal ones become equal

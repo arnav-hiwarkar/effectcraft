@@ -1,8 +1,8 @@
 # One switch for the exact features
 
-**Unmeasured. No speed claim.** Native ProRes slice sharing probes by default. Each parallel
-group pass also draws frames with the same picture key once by default, as consecutive frames
-always were. Disable these individually with `EFFECTCRAFT_PRORES_SLICES=0` or
+**Unmeasured. No speed claim.** Native ProRes slice sharing probes by default. In each parallel
+group pass, eligible strict RGB frames with the same picture key are also drawn once by default.
+Disable these individually with `EFFECTCRAFT_PRORES_SLICES=0` or
 `EFFECTCRAFT_TESSERA_HOLDS=0`. Set `EFFECTCRAFT_TESSERA=0` to disable the group, subject
 to the individual overrides below.
 
@@ -20,6 +20,9 @@ Not in it, on purpose:
   high-quality resized frames directly. Set it to `0` to compare with staged packing or `1` to also
   enable the broader sink experiment. The encoder timing label counts successful direct Main10 packs,
   including repeated work in separate passes. Unsupported geometry still uses staged packing.
+  Eligible strict software HEVC jobs can also pack [byte rows](sink.md) directly at native
+  even geometry. The encoder description counts successful row packs. Setting the sink to
+  `0` disables both automatic paths. The umbrella opt-out also disables automatic HEVC byte rows.
 * parallel image sequences, which lost on 16-bit PNG and have no wide measurement
 * splice replay, even groups, encoder priors, saliency, AV1 holds and PNG levels, which change the file
 * GPU switches and the memory and process budgets, which need their own trials
@@ -31,7 +34,7 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |Feature|Runs in such a job|
 |---|---|
 |Exact holds, one stream|Yes, once the job has settled on the CPU. Each reused picture passes on the record of the files it was drawn from.|
-|Exact holds, parallel groups|Yes, on the CPU and on the GPU, for any comp. The frames that one pass asks for are grouped by the renderer's picture key and each picture is drawn once. 4:2:0 encoder input only, so not ProRes or VP9 with alpha.|
+|Exact holds, parallel groups|Settled CPU or GPU jobs with strict footage and undithered RGB-to-4:2:0 input can group a pass by picture key. Missing keys require their own draws. Per-frame logging, ProRes and VP9 with alpha stay on the ordinary path.|
 |Tiles, card holds|Yes, on the same terms.|
 |Sequence repeats|Yes, for strict CPU image sequences with a disk cache. Each hit needs a file already stored in an earlier batch of this job.|
 |Group repeats|Yes, and only there: they need the disk cache. With a settled CPU renderer or a single GPU encoding lane.|

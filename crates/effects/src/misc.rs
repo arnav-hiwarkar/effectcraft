@@ -40,9 +40,9 @@ fn gaussian(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// Leave room for the outer tap and let Buf::pad enforce the image budget.
-// Saturate before narrowing, including on 32-bit targets.
-fn blur_pad(radius: usize, passes: usize) -> u32 {
+/// Leave room for the outer tap and let Buf::pad enforce the image budget.
+/// Saturate before narrowing, including on 32-bit targets.
+pub fn blur_pad(radius: usize, passes: usize) -> u32 {
     u32::try_from(radius.saturating_mul(passes)).unwrap_or(u32::MAX).saturating_add(1)
 }
 
@@ -1525,6 +1525,22 @@ mod tests {
         }
         // The bright side of the edge moves 80 × its difference from the blur: far past 10 × the input.
         assert!(top.get(19, 4)[0] > 1000.0 * 10.0, "{:?}", top.get(19, 4));
+    }
+
+    #[test]
+    fn hostile_box_radii_keep_the_halo_and_normalize_repeated_edges() {
+        let halo = |radius, passes| crate::pad_within_budget(17, 13, blur_pad(radius, passes));
+        let full = crate::pad_within_budget(17, 13, u32::MAX);
+        assert!(full > halo(3, 2));
+        // Multiplication crossing the u32 boundary, the extra pixel at
+        // the limit, and multiplication overflowing even a native word.
+        for (radius, passes) in [(1usize << 30, 4), (u32::MAX as usize, 1), (usize::MAX / 2, 50)] {
+            assert_eq!(halo(radius, passes), full);
+        }
+        // On a half-white, half-black row both repeated ends dominate
+        // equally. A wrapped diameter or infinite fraction breaks this.
+        let row = blurred_row("ec.blur.fastbox", "radius", f64::MAX);
+        assert!(row.iter().all(|&v| (v - 0.5).abs() < 0.001), "{row:?}");
     }
 
     #[test]

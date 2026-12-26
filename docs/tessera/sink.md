@@ -1,6 +1,13 @@
 # CPU movie output in row pairs
 
-The deferred compositor and geometry optimizations are opt-in on native CPU
+Native software HEVC offers deferred byte rows by default for strict,
+progressive 8-bpc RGB projects with an even render size and no output crop
+or resize. Main and byte-source Main10 share this path. Admission follows
+encoder selection, so a rejected provider can still use software rows.
+Set `EFFECTCRAFT_TESSERA_SINK=0` to disable the offer. An explicit sink
+setting wins over `EFFECTCRAFT_TESSERA=0`, which also disables this default.
+
+The broader geometry and codec experiment remains opt-in on native CPU
 exports with `EFFECTCRAFT_TESSERA_SINK=1`. The common planar encoder input
 also uses bounded row pairs independently of that switch when it receives
 a float image for opaque RGB output, including VP9 mean-colour chroma.
@@ -67,7 +74,7 @@ benefit, or if controls regress materially or the memory bound is exceeded.
 
 ## Implemented scope
 
-The job reads the switch once. Both GOP batches and whole movie frames
+Both GOP batches and whole movie frames
 require a settled CPU renderer, RGB channels, synchronous rendering and no
 per-frame timings. The movie path still resolves holds and partial redraws
 first. The opt-in GOP hold path also takes precedence. Neither a retained
