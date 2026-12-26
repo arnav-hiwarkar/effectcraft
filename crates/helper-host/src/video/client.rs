@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 mod isolation;
 mod pressure;
 mod probe;
+mod sparse;
 
 use super::check_hello;
 use super::jobs::{Jobs, MAX_BYTES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, SendError, Verdict};
@@ -306,7 +307,13 @@ struct Shared {
     file: File,
 }
 
+fn write_at(file: &mut File, at: u64, bytes: &[u8]) -> Result<(), VideoError> {
+    file.seek(SeekFrom::Start(at)).and_then(|_| file.write_all(bytes)).map_err(|e| VideoError::Request(format!("frame exchange: {e}")))
+}
+
 struct JobState {
+    sparse: Vec<sparse::Slot>,
+    elided_bytes: u128,
     pressure: Option<pressure::Observed>,
     picture: PictureLayout,
     surface: bool,
@@ -607,9 +614,16 @@ impl<'a> VideoHelper<'a> {
             return Err(e);
         }
         self.start_by = None;
+        let sparse = if videotoolbox && hardware && surface && in_len >= 1 << 20 && std::env::var("EFFECTCRAFT_VT_SPARSE_INPUT").as_deref() == Ok("1") {
+            slots.iter().map(|_| sparse::Slot::default()).collect()
+        } else {
+            Vec::new()
+        };
         self.state.insert(
             job,
             JobState {
+                sparse,
+                elided_bytes: 0,
                 pressure: (videotoolbox && hardware && reorder == 0).then(pressure::Observed::default),
                 picture,
                 surface,
@@ -681,10 +695,11 @@ impl<'a> VideoHelper<'a> {
         let surface = matches!(input, Input::Surface(_) | Input::Repeat(_));
         let upload = !matches!(input, Input::Repeat(_));
         let start = Instant::now();
-        let sent = self.write_picture(job, frame, slot, input).and_then(|request| {
+        let sent = self.write_picture(job, frame, slot, input).and_then(|(request, written)| {
             if upload && let Some(st) = self.state.get_mut(&job) {
                 st.input_write_time = st.input_write_time.saturating_add(start.elapsed());
-                st.input_bytes += u128::from(st.picture.len);
+                st.input_bytes += u128::from(written);
+                st.elided_bytes += u128::from(st.picture.len - written);
             }
             self.undispatched = None;
             self.send(&request, self.opts.frame_timeout)
@@ -762,10 +777,11 @@ impl<'a> VideoHelper<'a> {
         if let Some(st) = self.state.remove(&job) {
             log::debug!(
                 target: "effectcraft_helper_host",
-                "video exchange job {job} input {} bytes written in {} ns, {} logical read+write bytes on sender",
+                "video exchange job {job} input {} bytes written in {} ns, {} logical read+write bytes on sender (excluding comparisons), {} flat bytes reused",
                 st.input_bytes,
                 st.input_write_time.as_nanos(),
-                2 * st.input_bytes
+                2 * st.input_bytes,
+                st.elided_bytes
             );
         }
         self.vt = None;
@@ -982,7 +998,17 @@ impl<'a> VideoHelper<'a> {
                         && let Some(observed) = &st.pressure
                     {
                         self.last_pressure = match observed.summary(&receipt, st.delay, st.picture.len) {
-                            Ok(summary) => summary.map(|text| (*job, text)),
+                            Ok(summary) => summary.map(|mut text| {
+                                if !st.sparse.is_empty() {
+                                    text.push_str(&format!(
+                                        ", host input {} B written, {} B reused in slots ({} ns)",
+                                        st.input_bytes,
+                                        st.elided_bytes,
+                                        st.input_write_time.as_nanos()
+                                    ));
+                                }
+                                (*job, text)
+                            }),
                             Err(why) => return Err(self.broke(why.into())),
                         };
                     }
@@ -1137,27 +1163,40 @@ impl<'a> VideoHelper<'a> {
         self.shared.as_mut().map(|s| &mut s.file).ok_or_else(|| VideoError::Helper("the video helper has stopped".into()))
     }
 
-    fn write_picture(&mut self, job: u64, frame: u64, slot: u32, input: Input<'_>) -> Result<VideoRequest, VideoError> {
-        let state = self.state.get(&job).ok_or_else(|| VideoError::Request("no such video job".into()))?;
+    fn write_picture(&mut self, job: u64, frame: u64, slot: u32, input: Input<'_>) -> Result<(VideoRequest, u64), VideoError> {
+        let state = self.state.get_mut(&job).ok_or_else(|| VideoError::Request("no such video job".into()))?;
         let picture = state.picture;
         let Some(planes) = state.slots.get(slot as usize).and_then(|s| picture.at(s.input)) else {
             return Err(VideoError::Request("the picture does not fit the reserved slot".into()));
         };
+        let mut sparse = state.sparse.get_mut(slot as usize);
+        if matches!(input, Input::Eight(_) | Input::Ten(_))
+            && let Some(cache) = sparse.as_mut()
+        {
+            cache.invalidate();
+        }
         match input {
-            Input::Repeat(previous) => return Ok(VideoRequest::RepeatSurface { job, frame, slot, previous }),
+            Input::Repeat(previous) => return Ok((VideoRequest::RepeatSurface { job, frame, slot, previous }, 0)),
             Input::Surface(bytes) => {
-                self.write_at(planes[0].offset, bytes)?;
-                return Ok(VideoRequest::EncodeSurface { job, frame, slot, layout: picture.surface_layout() });
+                let Some(shared) = self.shared.as_mut() else { return Err(VideoError::Helper("the video helper has stopped".into())) };
+                let offset = planes[0].offset;
+                let written = if let Some(cache) = sparse {
+                    cache.write(bytes, |start, part| write_at(&mut shared.file, offset + start as u64, part))? as u64
+                } else {
+                    write_at(&mut shared.file, offset, bytes)?;
+                    picture.len
+                };
+                return Ok((VideoRequest::EncodeSurface { job, frame, slot, layout: picture.surface_layout() }, written));
             }
             Input::Eight(data) => {
                 for (plane, bytes) in planes.into_iter().zip(data) {
-                    self.write_at(plane.offset, bytes)?;
+                    write_at(self.exchange_file()?, plane.offset, bytes)?;
                 }
             }
             Input::Ten(data) => {
                 for (plane, samples) in planes.into_iter().zip(data) {
                     #[cfg(target_endian = "little")]
-                    self.write_at(plane.offset, bytemuck::cast_slice(samples))?;
+                    write_at(self.exchange_file()?, plane.offset, bytemuck::cast_slice(samples))?;
                     #[cfg(target_endian = "big")]
                     {
                         // Bound the byte swap buffer independently of the picture size.
@@ -1167,19 +1206,14 @@ impl<'a> VideoHelper<'a> {
                             self.check_stop()?;
                             bytes.clear();
                             bytes.extend(chunk.iter().flat_map(|s| s.to_le_bytes()));
-                            self.write_at(at, &bytes)?;
+                            write_at(self.exchange_file()?, at, &bytes)?;
                             at += bytes.len() as u64;
                         }
                     }
                 }
             }
         }
-        Ok(VideoRequest::EncodeFrame { job, frame, slot, planes })
-    }
-
-    fn write_at(&mut self, at: u64, bytes: &[u8]) -> Result<(), VideoError> {
-        let Some(s) = self.shared.as_mut() else { return Err(VideoError::Helper("the video helper has stopped".into())) };
-        s.file.seek(SeekFrom::Start(at)).and_then(|_| s.file.write_all(bytes)).map_err(|e| VideoError::Request(format!("frame exchange: {e}")))
+        Ok((VideoRequest::EncodeFrame { job, frame, slot, planes }, picture.len))
     }
 
     fn read_at(&mut self, at: u64, len: u64) -> Result<Vec<u8>, VideoError> {
