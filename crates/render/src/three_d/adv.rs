@@ -15,6 +15,9 @@ pub mod dof;
 pub mod raster;
 pub mod scene;
 pub mod shade;
+mod window;
+
+use window::Resolved;
 
 use effectcraft_project::Layer;
 use rayon::prelude::*;
@@ -88,9 +91,9 @@ pub fn scene_of(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32)) ->
 }
 
 /// Rasterise one scene (GPU when available, else CPU) and resolve it.
-fn raster_resolved(r: &Renderer, s: &Scene) -> (Image, Vec<f32>) {
-    let target = r.active_accel().and_then(|a| a.raster_3d(s)).filter(|t| t.width == s.width && t.height == s.height).unwrap_or_else(|| raster::render(s));
-    resolve(&target, s.ssaa.max(1))
+fn raster_resolved(r: &Renderer, s: &Scene) -> Resolved {
+    let target = r.active_accel().and_then(|a| a.raster_3d(s)).filter(|t| t.width == s.width && t.height == s.height);
+    Resolved::raster(s, target)
 }
 
 /// Number of motion-blur sub-samples for a set of layers (1 = none blurred).
@@ -162,16 +165,20 @@ pub type Rendered = Option<(Image, Vec<f32>)>;
 /// [`crate::Accelerator::raster_3d`] when there is one): the reference for
 /// [`crate::Accelerator::render_3d`].
 pub fn render_prepared(p: &Prepared) -> Rendered {
+    let frame = render_window(p)?.expand(p.out);
+    Some((frame.image, frame.depth))
+}
+
+fn render_window(p: &Prepared) -> Option<Resolved> {
     let (r, n, out) = (p.r, p.samples, p.out);
-    let (mut img, depth) = if n <= 1 {
+    let mut frame = if n <= 1 {
         let s = p.scene(0);
         if s.indices.is_empty() {
             return None;
         }
         raster_resolved(r, &s)
     } else {
-        let mut acc = Image::new(out.0, out.1);
-        let mut depth = vec![f32::INFINITY; (out.0 * out.1) as usize];
+        let mut acc = Resolved::clear(out);
         let mut any = false;
         let k = 1.0 / n as f32;
         for i in 0..n {
@@ -180,26 +187,22 @@ pub fn render_prepared(p: &Prepared) -> Rendered {
                 continue;
             }
             any = true;
-            let (img, d) = raster_resolved(r, &s);
-            acc.data.par_iter_mut().zip(img.data.par_iter()).for_each(|(a, p)| {
-                for c in 0..4 {
-                    a[c] += p[c] * k;
-                }
-            });
-            depth.par_iter_mut().zip(d.par_iter()).for_each(|(a, b)| *a = a.min(*b));
+            raster_resolved(r, &s).write(&mut acc, Some(k));
         }
         if !any {
             return None;
         }
-        (acc, depth)
+        acc
     };
     if let Some(dof) = &p.dof {
-        img = depth_of_field(&img, &depth, dof, p.scale);
+        // Camera blur can reach beyond every projected triangle.
+        frame = frame.expand(out);
+        frame.image = depth_of_field(&frame.image, &frame.depth, dof, p.scale);
     }
     if !p.linear {
-        encode(&mut img);
+        encode(&mut frame.image);
     }
-    Some((img, depth))
+    Some(frame)
 }
 
 /// Render `layers` as one Advanced 3D scene: premultiplied pixels in the canvas's encoding and

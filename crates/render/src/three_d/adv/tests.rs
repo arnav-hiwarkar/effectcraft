@@ -217,6 +217,55 @@ fn quad_scene(w: u32, h: u32, quads: &[([f32; 4], f32, [f32; 4])]) -> Scene {
 }
 
 #[test]
+fn sparse_camera_windows_match_full_color_and_depth_across_a_shutter() {
+    let out = (103, 67);
+    for ssaa in [1, 2] {
+        let mut actual = Resolved::clear(out);
+        let mut reference = Resolved::clear(out);
+        let shifts = [0.0, 160.0, -26.75, 69.625];
+        let k = 1.0 / shifts.len() as f32;
+        for dx in shifts {
+            let rect = |x: f32, y: f32, w: f32, h: f32| [x + dx, y, x + dx + w, y + h].map(|v| v * ssaa as f32);
+            let mut scene = quad_scene(
+                out.0 * ssaa,
+                out.1 * ssaa,
+                &[
+                    (rect(21.25, 13.5, 17.75, 24.0), 350.0, [0.7, 0.25, 0.125, 1.0]),
+                    (rect(27.5, 16.0, 9.5, 15.75), 140.0, [0.2, 0.1, 0.3, 1.0]),
+                    (rect(34.25, 29.5, 18.25, 10.25), 105.0, [0.15, 0.8, 0.5, 0.35]),
+                ],
+            );
+            // The frontmost opaque candidate fails the alpha test. Its retry
+            // must use the original screen coordinates even in a late band.
+            scene.ssaa = ssaa;
+            scene.materials[1].alpha_mode = 1;
+            scene.materials[1].base[3] = 0.0;
+            let sample = Resolved::raster(&scene, None);
+            assert!(sample.image.data.len() < actual.image.data.len());
+            let (color, depth) = render_cpu(&scene);
+            sample.write(&mut actual, Some(k));
+            let expanded = sample.expand(out);
+            assert_eq!(expanded.image, color);
+            assert_eq!(expanded.depth, depth);
+            for (a, p) in reference.image.data.iter_mut().zip(color.data) {
+                for c in 0..4 {
+                    a[c] += p[c] * k;
+                }
+            }
+            for (a, z) in reference.depth.iter_mut().zip(depth) {
+                *a = a.min(z);
+            }
+        }
+        assert!(reference.image.data.iter().any(|p| p[3] > 0.0));
+        assert!(reference.depth.iter().any(|z| z.is_finite()));
+        for (a, b) in actual.image.data.iter().zip(&reference.image.data) {
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+        }
+        assert_eq!(actual.depth, reference.depth);
+    }
+}
+
+#[test]
 fn depth_buffer_keeps_the_nearest_surface() {
     let red = [1.0, 0.0, 0.0, 1.0];
     let blue = [0.0, 0.0, 1.0, 1.0];

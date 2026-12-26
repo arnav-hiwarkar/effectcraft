@@ -217,16 +217,37 @@ const BAND: i32 = 16;
 
 /// Rasterise and shade the scene.
 pub fn render(s: &Scene) -> Target {
-    let (w, h) = (s.width as usize, s.height as usize);
+    render_target(s, false).0
+}
+
+/// A software target and its origin in supersampled canvas pixels. Keep
+/// the original projection and pixel centres, including on alpha-test retry.
+pub(super) fn render_window(s: &Scene) -> (Target, u32, u32) {
+    render_target(s, true)
+}
+
+fn render_target(s: &Scene, crop: bool) -> (Target, u32, u32) {
     let clip: Vec<[f32; 4]> = s.vertices.iter().map(|v| mat_mul(&s.clip, v.pos)).collect();
     let opaque = setup(s, &clip, 0..s.opaque_count as usize);
     let trans = setup(s, &clip, s.opaque_count as usize..s.indices.len());
-    let bands = (h as i32 + BAND - 1) / BAND;
+    let (left, top, width, height) = if crop {
+        window(s, &opaque, &trans)
+    } else {
+        (0, 0, s.width, s.height)
+    };
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 {
+        return (Target { width, height, color: vec![], depth: vec![] }, left, top);
+    }
+    let bands = h.div_ceil(BAND as usize);
+    let first_y = top as i32;
     let bin = |ts: &[STri]| -> Vec<Vec<u32>> {
-        let mut b = vec![vec![]; bands.max(0) as usize];
+        let mut b = vec![vec![]; bands];
         for (i, t) in ts.iter().enumerate() {
-            for band in (t.bbox[1] / BAND)..((t.bbox[3] + BAND - 1) / BAND).min(bands) {
-                b[band as usize].push(i as u32);
+            let start = ((t.bbox[1] - first_y) / BAND) as usize;
+            let end = ((t.bbox[3] - first_y) as usize).div_ceil(BAND as usize);
+            for band in &mut b[start..end] {
+                band.push(i as u32);
             }
         }
         b
@@ -238,7 +259,7 @@ pub fn render(s: &Scene) -> Target {
     let mut color = vec![[0.0f32; 4]; w * h];
     let mut depth = vec![f32::INFINITY; w * h];
     color.par_chunks_mut(w * BAND as usize).zip(depth.par_chunks_mut(w * BAND as usize)).enumerate().for_each(|(band, (crow, drow))| {
-        let y0 = band as i32 * BAND;
+        let y0 = first_y + band as i32 * BAND;
         let rows = crow.len() / w;
         // Visibility: (screen tri, ndc z, weights).
         let mut vis: Vec<(u32, f32, [f32; 3])> = vec![(u32::MAX, 0.0, [0.0; 3]); rows * w];
@@ -248,7 +269,7 @@ pub fn render(s: &Scene) -> Target {
                 let r = (y - y0) as usize * w;
                 for x in t.bbox[0]..t.bbox[2] {
                     if let Some((z, l)) = cover(t, x as f64 + 0.5, y as f64 + 0.5) {
-                        let v = &mut vis[r + x as usize];
+                        let v = &mut vis[r + (x as usize - left as usize)];
                         if z > v.1 && z <= 1.0 {
                             *v = (ti, z, l);
                         }
@@ -272,7 +293,7 @@ pub fn render(s: &Scene) -> Target {
                 }
                 None => {
                     // Find the nearest surviving fragment under this pixel.
-                    let (x, y) = ((i % w) as f64 + 0.5, (y0 as usize + i / w) as f64 + 0.5);
+                    let (x, y) = ((left as usize + i % w) as f64 + 0.5, (y0 as usize + i / w) as f64 + 0.5);
                     let mut best: Option<(f32, [f32; 4], f32)> = None;
                     for &tj in &ob[band] {
                         if tj == ti {
@@ -307,7 +328,7 @@ pub fn render(s: &Scene) -> Target {
             for y in t.bbox[1].max(y0)..t.bbox[3].min(y0 + rows as i32) {
                 let r = (y - y0) as usize * w;
                 for x in t.bbox[0]..t.bbox[2] {
-                    let i = r + x as usize;
+                    let i = r + (x as usize - left as usize);
                     if let Some((z, l)) = cover(t, x as f64 + 0.5, y as f64 + 0.5)
                         && z > vis[i].1
                         && z <= 1.0
@@ -321,7 +342,34 @@ pub fn render(s: &Scene) -> Target {
             }
         }
     });
-    Target { width: s.width, height: s.height, color, depth }
+    (Target { width, height, color, depth }, left, top)
+}
+
+/// Only complete box-filter cells may be dropped. Both triangle lists
+/// matter: a translucent fragment can write color without writing depth.
+fn window(s: &Scene, opaque: &[STri], trans: &[STri]) -> (u32, u32, u32, u32) {
+    let full = (0, 0, s.width, s.height);
+    let k = s.ssaa.max(1);
+    if !s.width.is_multiple_of(k) || !s.height.is_multiple_of(k) {
+        return full;
+    }
+    let (mut x, mut y, mut right, mut bottom) = (s.width, s.height, 0, 0);
+    let area = u64::from(s.width) * u64::from(s.height);
+    for t in opaque.iter().chain(trans) {
+        let [l, top, r, b] = t.bbox.map(|v| v as u32);
+        x = x.min(l);
+        y = y.min(top);
+        right = right.max(r);
+        bottom = bottom.max(b);
+        if u64::from(right - x) * u64::from(bottom - y) > area - area / 4 {
+            return full;
+        }
+    }
+    if right == 0 || bottom == 0 {
+        return (0, 0, 0, 0);
+    }
+    let (x, y) = (x / k * k, y / k * k);
+    (x, y, right.div_ceil(k) * k - x, bottom.div_ceil(k) * k - y)
 }
 
 // ---------------------------------------------------------------- shadow maps
