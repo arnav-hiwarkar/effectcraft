@@ -51,7 +51,7 @@ impl<'a> Replay<'a> {
         if cfg!(target_arch = "wasm32")
             || !matches!(cfg.rate, RateControl::ConstantQ(_))
             || !(1..=120).contains(&cfg.keyint)
-            || total < 2 * u64::from(cfg.keyint)
+            || total <= u64::from(cfg.keyint)
         {
             return None;
         }
@@ -287,6 +287,23 @@ mod tests {
                 assert_eq!(replay.rebuilt, miss);
             }
         }
+    }
+
+    #[test]
+    fn only_the_worker_with_a_returning_tail_needs_a_seed() {
+        let profile = CodecProfile::Main;
+        let mut workers = [encoder(profile, 3, RateControlMode::Quality), encoder(profile, 3, RateControlMode::Quality)];
+        for worker in &mut workers {
+            worker.replay = Replay::new(&worker.enc, 7, None, None);
+        }
+        crate::encode::trim_av1_caches(&mut workers, 9..16, 3, |worker| worker.single_gop(3));
+        let pixels = input(profile, None);
+        for i in 9..16 {
+            let lane = ((i - 9) / 3 % 2) as usize;
+            workers[lane].encode(&pixels, i).unwrap();
+        }
+        assert_eq!(workers[0].replay.as_ref().unwrap().hits, 1);
+        assert!(workers[1].replay.is_none());
     }
 
     #[test]

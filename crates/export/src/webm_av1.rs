@@ -54,7 +54,11 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let rate = job.settings.rate(comp);
     let codes = crate::encode::output_codes(&job.project.settings, job.output.channels);
     let keyint = job.output.keyint(rate.as_f64());
-    let new_gops = |frames| crate::gop::Gops::new(job, keyint, w, h, frames, || crate::hevc_av1::Av1::for_job(job, w, h, rate, codes));
+    let new_gops = |frames: std::ops::Range<u64>| -> Result<_> {
+        let mut gops = crate::gop::Gops::new(job, keyint, w, h, frames.clone(), || crate::hevc_av1::Av1::for_job(job, w, h, rate, codes))?;
+        crate::encode::trim_av1_caches(gops.encoders(), frames, keyint, |encoder| encoder.single_gop(u64::from(keyint)));
+        Ok(gops)
+    };
     let mut gops = new_gops(0..st.total)?;
     let (span_start, span_end) = job.settings.span(comp);
     let mut audio = OpusTrack::new(job, span_start, span_end)?;

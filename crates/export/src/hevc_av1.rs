@@ -521,6 +521,11 @@ impl VideoEncoder for Av1<'_> {
         // Replay admission uses length only as a cost heuristic.
         true
     }
+    fn single_gop(&mut self, keyint: u64) {
+        if u64::from(self.enc.config().keyint) == keyint {
+            self.replay = None;
+        }
+    }
     fn webm_private(&self) -> Option<Vec<u8>> {
         Some(self.av1c())
     }
