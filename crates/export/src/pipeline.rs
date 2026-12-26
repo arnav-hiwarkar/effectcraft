@@ -658,8 +658,10 @@ pub(crate) struct Cx<'a> {
     pub overflowed: Mutex<Vec<String>>,
     written: Mutex<out::Written>,
     hardware: std::sync::OnceLock<Result<crate::hardware::Receipt, String>>,
-    /// Only a refusal at open precedes all speculative drawing and submission.
-    pub(crate) hardware_open_refused: std::sync::OnceLock<()>,
+    /// Presence proves open refused before any speculative drawing. The
+    /// value separately grants strict software packet reuse. A private
+    /// duration track needs only the refusal and supplies its own proof.
+    pub(crate) hardware_open_refused: std::sync::OnceLock<bool>,
     // Intra-movie replay has no relationship to the disk cache hit counter.
     repeat_plan: std::sync::OnceLock<u64>,
     repeat_loaded: std::sync::atomic::AtomicU64,
@@ -976,15 +978,17 @@ impl<'a> Cx<'a> {
         self.repeat_loaded.fetch_add(frames, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// A configured provider can decline before any picture is drawn.
-    /// Only that path can install Kept for an external HEVC request.
-    /// The refusal alone is insufficient: a local first-submit failure
-    /// is also recorded as a refusal, after speculative rendering.
+    pub(crate) fn fallback_replay_allowed(&self) -> bool {
+        self.hardware_open_refused.get().copied().unwrap_or(false)
+    }
+
+    /// A refusal receipt alone is insufficient. A local first-submit
+    /// failure also produces one, after speculative rendering.
     pub(crate) fn allows_builtin_replay(&self, comp: &Comp) -> bool {
         self.job.options.hardware.is_none()
-            || (self.output.format == OutputFormat::Hevc
+            || (self.fallback_replay_allowed()
+                && matches!(self.output.format, OutputFormat::Hevc | OutputFormat::Av1)
                 && self.output.codec.rate_control == crate::render_queue::RateControlMode::Quality
-                && self.kept.get().is_some()
                 && matches!(self.hardware.get(), Some(Err(_)))
                 && period::fallback_sources(comp))
     }
