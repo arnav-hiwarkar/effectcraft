@@ -148,10 +148,25 @@ impl Pack {
     pub fn convert(self, px: &mut [[u8; 4]]) {
         // An opaque pixel is the same either way.
         let opaque_stays = match self {
-            Pack::Straight | Pack::Premultiplied => true,
+            Pack::Straight => true,
             // (it shows no background, but 0 x infinity is not 0)
             Pack::Over(bg) => bg.iter().all(|v| v.is_finite()),
-            Pack::Alpha => false,
+            // Both operations are exact in byte space. Even a translucent band needs
+            // neither expansion to floats nor a second quantisation.
+            Pack::Premultiplied => {
+                for [r, g, b, a] in px {
+                    *r = (*r).min(*a);
+                    *g = (*g).min(*a);
+                    *b = (*b).min(*a);
+                }
+                return;
+            }
+            Pack::Alpha => {
+                for p in px {
+                    *p = [p[3], p[3], p[3], 255];
+                }
+                return;
+            }
         };
         for px in px.chunks_mut(16) {
             if opaque_stays && px.iter().fold(255, |all, p| all & p[3]) == 255 {
@@ -655,6 +670,19 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn canvas_matte_and_premultiplied_cover_every_alpha() {
+        let canvas: Vec<_> = (0..=255u8).map(|a| [255 - a, a / 2, 255, a]).collect();
+        for to in [Pack::Alpha, Pack::Premultiplied] {
+            let mut bytes = canvas.clone();
+            to.convert(&mut bytes);
+            for ([r, g, _, a], pixel) in canvas.iter().copied().zip(bytes) {
+                let expected = if to == Pack::Alpha { [a, a, a, 255] } else { [r.min(a), g, a, a] };
+                assert_eq!(pixel, expected);
+            }
+        }
+    }
 
     #[test]
     fn thumbnail_matches_sampling_straight_alpha_bytes() {
