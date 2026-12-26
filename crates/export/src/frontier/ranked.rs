@@ -1,5 +1,6 @@
 #![doc = include_str!("arena-10.md")]
 
+pub mod calibration;
 mod delivery;
 
 use std::ops::Range;

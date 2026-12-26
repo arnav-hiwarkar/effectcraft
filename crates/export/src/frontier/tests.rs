@@ -361,3 +361,62 @@ fn autotune_publishes_only_the_winning_preset_after_actual_decode() -> std::io::
     }
     Ok(())
 }
+
+#[test]
+fn measured_profiles_stay_private_and_cannot_cross_rate_or_expiry() -> std::io::Result<()> {
+    use super::ranked::{Setting, calibration::calibrate_async, export_autotuned_async};
+
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::default();
+    let rate = FrameRate::FPS_25;
+    let comp = Comp::new(64, 64, rate, rate.tick_of(2));
+    let id = project.add_item("Movie", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let output = OutputModule::default();
+    let changed = OutputModule { bitrate_kbps: output.bitrate_kbps / 2, ..output.clone() };
+    let path = dir.path().join("calibrated.mp4").to_string_lossy().into_owned();
+    let footage = NoFootage;
+    let job = |output| Job {
+        project: &project,
+        footage: &footage,
+        expr: None,
+        accel: None,
+        comp: id,
+        settings: &settings,
+        output,
+        path: &path,
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { strict_footage: true, ..Default::default() },
+    };
+    let source = job(&output);
+    let cancel = Cancellation::default();
+    let margin = Duration::from_millis(1);
+    let audit = super::Audit { cache_bytes: 1 << 20, max_error: &[255] };
+    let profile = block_on(calibrate_async(&source, Class::Background, audit.cache_bytes, WINDOW, &cancel)).unwrap();
+    assert!(dir.path().read_dir()?.next().is_none());
+    for (module, valid_for) in [(&changed, WINDOW), (&output, Duration::ZERO)] {
+        let candidate = job(module);
+        let setting = Setting::H264 { kbps: module.bitrate_kbps, preset: module.h264_preset };
+        let request = Request { index: 1, job: &candidate, setting, published: &[], remaining: WINDOW };
+        assert!(profile.forecast(request, valid_for, margin, audit.max_error).is_none());
+    }
+    let mut measured = Vec::new();
+    let mut predict = |request: Request<'_, '_>| {
+        let price = profile.forecast(request, WINDOW, margin, audit.max_error)?;
+        measured.push(price.curves[0].alternatives[0].clone());
+        Some(price)
+    };
+    let shots = [Floor { frames: 0..2, class: Class::Background, missing_loss: u64::MAX, max_loss: u64::MAX }];
+    let groups = [GopCap { end: 2, max_bits: u64::MAX }];
+    let ranking = Ranking { shots: &shots, groups: &groups, video: Budget { max_bits: u64::MAX, max_encode_us: u64::MAX }, predict: &mut predict };
+    let pass = Pass { job: job(&output), estimate: margin };
+    let tuned = block_on(export_autotuned_async(pass, ranking, audit, WINDOW, &cancel, &mut |_| true));
+    assert!(tuned.outcome.delivery_fulfilled(), "{:?}", tuned.outcome);
+    assert_eq!(measured.len(), 3);
+    let actual = tuned.outcome.published[0].observations[0];
+    let winner = &measured[tuned.outcome.delivery_index];
+    assert_eq!((actual.loss, actual.video_bits), (winner.estimated_distortion, winner.estimated_gop_bits[0]));
+    assert!(measured.iter().all(|p| (p.estimated_distortion, p.estimated_gop_bits[0]) >= (actual.loss, actual.video_bits)));
+    Ok(())
+}
