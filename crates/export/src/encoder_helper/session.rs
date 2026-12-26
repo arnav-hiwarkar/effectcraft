@@ -51,6 +51,21 @@ pub struct Session {
     since_key: u32,
 }
 
+impl Mp4Request {
+    /// Reserve exactly this much file space before starting the child. Apply the
+    /// same admission limit to a session even when using another transport.
+    pub fn exchange_bytes(self, slots: u8) -> io::Result<usize> {
+        // Budget the ring, one private copy per outstanding picture and one
+        // maximum packet. Codec internals require separate host admission.
+        let budget = 256 * 1024 * 1024 - MAX_PACKET_BYTES;
+        let bytes = slot_bytes(&self.config)?;
+        if !(4..=MAX_SLOTS).contains(&slots) || bytes > budget / 2 / usize::from(slots) {
+            return Err(invalid("unsupported AV1 slot count or picture budget"));
+        }
+        Ok(bytes * usize::from(slots))
+    }
+}
+
 impl Session {
     /// Only for callers that explicitly allow a compatible pre-submission fallback.
     pub fn with_inhouse_fallback() -> Self {
@@ -131,18 +146,20 @@ impl Session {
         Ok(())
     }
 
+    /// Open the requested backend even when Hello also lists a higher priority encoder.
+    pub fn open_requested(&mut self, request: Mp4Request, slots: u8) -> io::Result<Message> {
+        let Phase::Ready(backends) = &self.phase else { return Err(invalid("expected Hello before Open")) };
+        let plan = request.plan(backends)?;
+        self.open(&plan, request, slots)
+    }
+
     pub fn open(&mut self, plan: &Plan, request: Mp4Request, slots: u8) -> io::Result<Message> {
         let Phase::Ready(backends) = &self.phase else { return Err(invalid("expected Hello before Open")) };
         if !backends.iter().any(|name| name == plan.receipt().wire_name) {
             return Err(invalid("backend was not advertised by this helper"));
         }
         let message = plan.open_mp4(request, slots)?;
-        // Budget the ring, one private copy per outstanding picture and one
-        // maximum packet. Codec internals require separate host admission.
-        let budget = 256 * 1024 * 1024 - MAX_PACKET_BYTES;
-        if !(4..=MAX_SLOTS).contains(&slots) || slot_bytes(&request.config)? > budget / 2 / usize::from(slots) {
-            return Err(invalid("unsupported AV1 slot count or picture budget"));
-        }
+        request.exchange_bytes(slots)?;
         self.phase = Phase::Opening { backend: plan.receipt().wire_name, config: request.config, slots };
         Ok(message)
     }

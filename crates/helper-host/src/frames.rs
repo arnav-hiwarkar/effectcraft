@@ -55,6 +55,12 @@ impl Exchange {
         }
     }
 
+    /// Duplicate the original handle for a byte-oriented protocol with its own slot layout.
+    /// The peer must open its own handle so the two seek positions are independent.
+    pub fn try_clone_file(&self) -> std::io::Result<File> {
+        self.file.try_clone()
+    }
+
     /// Write `pixels` as the image `at` describes.
     pub fn write(&mut self, at: &ImageRef, pixels: &[[f32; 4]]) -> Result<(), String> {
         if at.pixels() != Some(pixels.len()) {

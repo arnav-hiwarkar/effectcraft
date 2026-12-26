@@ -1,0 +1,161 @@
+//! Synthetic protocol transcripts only. Packet bytes are opaque markers, never AV1 samples.
+
+use std::io::Read;
+
+use effectcraft_engine::raster::yuv::Planes;
+use effectcraft_export::encoder_helper::{Av1Config, Backend, OpenReceipt, PROTOCOL};
+use effectcraft_project::ProjectSettings;
+use effectcraft_project::render_queue::{FieldRender, OutputFormat, OutputModule};
+use effectcraft_time::FrameRate;
+
+use super::*;
+
+fn stream() -> (Mp4Request, Message) {
+    let om = OutputModule::for_format(OutputFormat::Av1);
+    let project = ProjectSettings::default();
+    let rate = FrameRate::new(30_000, 1001);
+    let req = Mp4Request::new(Backend::LibAom, &om, FieldRender::Off, &project, (3, 3), rate, 6).unwrap();
+    let mut config = Av1Config::from_output(&om, &project, (3, 3), rate, Some(6)).unwrap();
+    config.level_idx = Some(9);
+    let receipt = OpenReceipt { backend: "libaom".into(), backend_version: "test".into(), config, delay: 1, av1c: [0x81, 9, 0x0c, 0] };
+    (req, Message::Opened(receipt))
+}
+
+fn hello() -> Message {
+    Message::Hello { protocol: PROTOCOL, helper_version: "test".into(), backends: vec!["svt-av1".into(), "libaom".into()] }
+}
+
+fn picture(index: u8) -> Picture {
+    (i64::from(index) * 1001, Frame420::Bits8(Planes { y: vec![index; 9], u: vec![index + 10; 4], v: vec![index + 20; 4] }))
+}
+
+fn packet(pts: i64) -> Message {
+    Message::Packet { pts, dts: pts, keyframe: pts == 0, bytes: vec![1] }
+}
+
+fn replay(
+    replies: impl IntoIterator<Item = Message>,
+    frames: impl Iterator<Item = Picture>,
+    consume: impl FnMut(Message) -> io::Result<()>,
+    file: &File,
+    sent: &mut Vec<u8>,
+) -> io::Result<()> {
+    let (req, _) = stream();
+    let mut input = Vec::new();
+    for reply in replies {
+        reply.write_to(&mut input)?;
+    }
+    file.set_len(req.exchange_bytes(4)? as u64)?;
+    let file = file.try_clone()?;
+    thread::scope(|scope| {
+        let (tx, events) = sync_channel(1);
+        scope.spawn(move || {
+            let result = transfer(req, 4, file, input.as_slice(), sent, &tx);
+            let _ = tx.send(Event::Done(result));
+        });
+        pump(&events, &AtomicBool::new(false), frames.map(Ok), consume)
+    })
+}
+
+#[test]
+fn a_returned_slot_waits_for_credit_and_a_retained_slot_keeps_its_pixels() {
+    let (_, opened) = stream();
+    let first = Message::Frame { slot: 0, pts: 0 };
+    let second = Message::Frame { slot: 1, pts: 1001 };
+    let third = Message::Frame { slot: 1, pts: 2002 };
+    let replies = [hello(), opened, second, packet(0), packet(1001), first, third, packet(2002), Message::Flush];
+    let mut file = tempfile::tempfile().unwrap();
+    let mut sent = Vec::new();
+    let mut received = Vec::new();
+    replay(
+        replies,
+        (0..3).map(picture),
+        |message| {
+            received.push(message);
+            Ok(())
+        },
+        &file,
+        &mut sent,
+    )
+    .unwrap();
+    assert_eq!(received, [stream().1, packet(0), packet(1001), packet(2002)]);
+    let mut commands = sent.as_slice();
+    assert!(matches!(Message::read_from(&mut commands).unwrap(), Message::Open { backend, .. } if backend == "libaom"));
+    for (slot, pts) in [(0, 0), (1, 1001), (1, 2002)] {
+        assert_eq!(Message::read_from(&mut commands).unwrap(), Message::Frame { slot, pts });
+    }
+    assert_eq!(Message::read_from(&mut commands).unwrap(), Message::Flush);
+    assert_eq!(Message::read_from(&mut commands).unwrap(), Message::Close);
+    assert!(commands.is_empty());
+    file.rewind().unwrap();
+    for i in [0, 2] {
+        let Frame420::Bits8(p) = picture(i).1 else { panic!("expected 8-bit input") };
+        let expected = [p.y, p.u, p.v].concat();
+        let mut bytes = vec![0; expected.len()];
+        file.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, expected);
+    }
+}
+
+#[test]
+fn refusal_never_pulls_pixels_and_bad_planes_never_send_frame() {
+    let file = tempfile::tempfile().unwrap();
+    let replies = [hello(), Message::Error { message: "unsupported delay".into() }];
+    let never = std::iter::from_fn(|| panic!("requested pixels before acceptance"));
+    assert!(replay(replies, never, |_| panic!("unexpected output"), &file, &mut Vec::new()).is_err());
+
+    let wrong = Frame420::Bits8(Planes { y: vec![0; 9], u: vec![0; 3], v: vec![0; 5] });
+    let mut sent = Vec::new();
+    assert!(replay([hello(), stream().1], std::iter::once((0, wrong)), |_| Ok(()), &file, &mut sent).is_err());
+    let mut commands = sent.as_slice();
+    assert!(matches!(Message::read_from(&mut commands).unwrap(), Message::Open { .. }));
+    assert!(commands.is_empty());
+}
+
+#[test]
+fn flush_cannot_hide_lost_output_or_trailing_bytes() {
+    let file = tempfile::tempfile().unwrap();
+    for tail in [vec![Message::Flush], vec![packet(0), Message::Flush, Message::Close]] {
+        let replies = [hello(), stream().1, Message::Frame { slot: 0, pts: 0 }].into_iter().chain(tail);
+        assert!(replay(replies, std::iter::once(picture(0)), |_| Ok(()), &file, &mut Vec::new()).is_err());
+    }
+}
+
+#[test]
+fn cancellation_wins_over_a_queued_request_and_sink_failure_stops_the_stream() {
+    let (tx, events) = sync_channel(1);
+    let (reply, rx) = sync_channel(1);
+    tx.send(Event::Input(reply)).unwrap();
+    let err = pump(&events, &AtomicBool::new(true), std::iter::once(Ok(picture(0))), |_| Ok(())).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    drop(tx);
+    drop(events);
+    assert!(rx.recv().is_err());
+
+    let replies = [hello(), stream().1, packet(0), Message::Frame { slot: 0, pts: 0 }, Message::Flush];
+    let consume = |message| if matches!(message, Message::Packet { .. }) { Err(io::Error::other("sink failed")) } else { Ok(()) };
+    let err = replay(replies, std::iter::once(picture(0)), consume, &tempfile::tempfile().unwrap(), &mut Vec::new()).unwrap_err();
+    assert_eq!(err.to_string(), "sink failed");
+}
+
+#[test]
+fn cancelled_exit_wait_stops_the_direct_child() {
+    // Use this test binary as a process blocked on stdin, with no encoder installed.
+    const CHILD: &str = "EFFECTCRAFT_AV1_TEST_WAIT_FOR_EOF";
+    if std::env::var_os(CHILD).is_some() {
+        let _ = io::stdin().read_exact(&mut [0]);
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "av1_transport::tests::cancelled_exit_wait_stops_the_direct_child"])
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        let mut process = Process(&mut child);
+        assert_eq!(process.finish(&AtomicBool::new(true)).unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+    assert!(!child.try_wait().unwrap().unwrap().success());
+}

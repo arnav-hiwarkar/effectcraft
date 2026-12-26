@@ -223,7 +223,11 @@ impl Message {
                 check(flag <= 1, "invalid keyframe flag")?;
                 check((1..=MAX_PACKET_BYTES as u64).contains(&body.limit()), "invalid packet length")?;
                 let mut bytes = Vec::new();
-                body.read_to_end(&mut bytes)?;
+                // A growth read can double capacity while probing EOF at the packet limit.
+                let size = body.limit() as usize;
+                bytes.try_reserve_exact(size).map_err(io::Error::other)?;
+                bytes.resize(size, 0);
+                body.read_exact(&mut bytes)?;
                 Self::Packet { pts, dts, keyframe: flag == 1, bytes }
             }
             FLUSH => Self::Flush,

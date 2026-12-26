@@ -13,6 +13,8 @@ use effectcraft_project::Footage;
 pub use effectcraft_script as script;
 
 pub mod app_dirs;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod av1_transport;
 
 struct MediaImporter;
 

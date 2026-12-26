@@ -109,6 +109,16 @@ impl Plan {
     }
 }
 
+impl Mp4Request {
+    /// Exclude other advertised backends before applying the usual preference order.
+    pub(super) fn plan(self, advertised: &[String]) -> io::Result<Plan> {
+        let cap = CAPABILITIES.iter().find(|cap| cap.backend == self.backend && cap.codec == Codec::Av1).ok_or_else(|| invalid("expected AV1 backend"))?;
+        let format = Request { codec: Codec::Av1, chroma: Chroma::Yuv420, bit_depth: self.config.bit_depth, alpha: false };
+        let name = advertised.iter().find(|name| *name == cap.name).ok_or_else(|| invalid("requested software AV1 backend was not advertised"))?;
+        negotiate(format, std::slice::from_ref(name)).map_err(|_| invalid("unsupported software AV1 format"))
+    }
+}
+
 /// Match exact Hello names. Advertisement order cannot change the selected implementation.
 pub fn negotiate(request: Request, advertised_backends: &[String]) -> Result<Plan, Refusal> {
     if request.alpha {
