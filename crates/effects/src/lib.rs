@@ -119,7 +119,7 @@ pub use generate3::{
     scribble_style,
 };
 pub use keying::primary as key_primary;
-pub use noise::{GrainLook, MEDIAN_MAX_RADIUS};
+pub use noise::{GrainLook, MEDIAN_MAX_RADIUS, noise_accepts_window};
 pub use textfx::{BoltPlan, TextLook, TextPass, bolt_plan, glyph_strokes, text_passes};
 pub use transition::{GridWipe, max_corner_dist, place_layer};
 pub use vr::eyes as vr_eyes;
@@ -753,9 +753,20 @@ pub trait EffectHost: Sync {
     }
 }
 
+/// Position of a cropped adjustment input in the original output raster.
+/// This is independent of the composition or layer offset, including on ROI renders.
+#[derive(Clone, Copy, Debug)]
+pub struct AdjustmentWindow {
+    pub x: u32,
+    pub y: u32,
+    pub canvas_width: u32,
+}
+
 /// Extra context the renderer may supply (all optional; `Default` is "nothing known").
 #[derive(Clone, Copy, Default)]
 pub struct EffectEnv<'a> {
+    /// Only supplied for effects proven to sample a covered adjustment window.
+    pub adjustment_window: Option<AdjustmentWindow>,
     /// The layer's masks (enabled ones, top to bottom).
     pub masks: &'a [MaskShape],
     pub host: Option<&'a dyn EffectHost>,
