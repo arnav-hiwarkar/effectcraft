@@ -12,14 +12,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: rv-gops-lib, ref: 10wh/gops-all, patch: craft-libs-all, cmd: 'cargo test --no-fail-fast -p effectcraft-export --lib' }
-          - { name: rv-gops-it, ref: 10wh/gops-all, patch: craft-libs-all, cmd: 'cargo test --no-fail-fast -p effectcraft-export --test it' }
-          - { name: rv-gops-clippy, ref: 10wh/gops-all, patch: craft-libs-all, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-export --all-targets -- -D warnings' }
-          - { name: rv-grade-raster, ref: 10wh/grade, cmd: 'cargo test --no-fail-fast -p effectcraft-raster' }
-          - { name: rv-grade-render, ref: 10wh/grade, cmd: 'cargo test --no-fail-fast -p effectcraft-render' }
-          - { name: rv-grade-effects, ref: 10wh/grade, cmd: 'cargo test --no-fail-fast -p effectcraft-effects' }
-          - { name: rv-grade-clippy, ref: 10wh/grade, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-raster -p effectcraft-render -p effectcraft-effects --all-targets -- -D warnings' }
-          - { name: rv-hevclib, ref: 10wh/gops-all, patch: craft-libs-all, cmd: 'cd /tmp/lib && cargo test --no-fail-fast -p $(grep -m1 ^name crates/video/Cargo.toml | cut -d\" -f2) hevc' }
+          - { name: next-raster, ref: 10wh/all-next, cmd: 'cargo test --no-fail-fast -p effectcraft-raster' }
+          - { name: next-render, ref: 10wh/all-next, cmd: 'cargo test --no-fail-fast -p effectcraft-render' }
+          - { name: next-effects, ref: 10wh/all-next, cmd: 'cargo test --no-fail-fast -p effectcraft-effects' }
+          - { name: next-export, ref: 10wh/all-next, cmd: 'cargo test --no-fail-fast -p effectcraft-export' }
+          - { name: next-engine, ref: 10wh/all-next, cmd: 'cargo test --no-fail-fast -p effectcraft-engine' }
+          - { name: next-clippy, ref: 10wh/all-next, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-raster -p effectcraft-render -p effectcraft-effects -p effectcraft-export --all-targets -- -D warnings' }
+          - { name: next-gops, ref: 10wh/gops-all, patch: craft-libs-all, cmd: 'cargo test --no-fail-fast -p effectcraft-export && cargo clippy -p effectcraft-export --all-targets -- -D warnings' }
+          - { name: next-wasm, ref: 10wh/all-next, cmd: 'rustup target add wasm32-unknown-unknown && cargo check -p effectcraft-export --target wasm32-unknown-unknown' }
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env: { CARGO_PROFILE_DEV_DEBUG: '0' }
