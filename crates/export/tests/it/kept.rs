@@ -395,6 +395,45 @@ fn what_no_longer_holds_is_made_again() {
 }
 
 #[test]
+fn changing_a_source_after_buffered_replay_preserves_the_previous_delivery() {
+    for (name, om) in modules().into_iter().filter(|(name, _)| ["png", "prores", "h264", "vp9 bitrate"].contains(name)) {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let (p, comp) = project(dir);
+        let cache = DiskCache::open(dir.join("cache"), 1 << 30).unwrap();
+        let seed = || run_with_policy(dir, (&p, comp), &om, Some(&cache), Policy::Default);
+        let first = seed();
+        assert!(seed() == (first.0, FRAMES), "{name}: warm cache");
+        let path = dir.join(if om.format.is_sequence() { "out_[#####].png" } else { "out.bin" });
+        let path = path.to_str().unwrap();
+        let previous = if om.format.is_sequence() { sequence_path(path, 0) } else { path.to_string() };
+        std::fs::write(&previous, b"previous delivery").unwrap();
+        let job = Job {
+            project: &p,
+            footage: &MediaPool::new(),
+            expr: None,
+            accel: None,
+            comp,
+            settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+            output: &om,
+            path,
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, kept: Some(&cache), ..Default::default() },
+        };
+        let result = export(&job, &mut |progress| {
+            if progress.done == FRAMES {
+                std::fs::remove_file(dir.join("back.png")).unwrap();
+            }
+            true
+        });
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("source changed while replaying"), "{name}: {error}");
+        assert_eq!(std::fs::read(previous).unwrap(), b"previous delivery", "{name}");
+    }
+}
+
+#[test]
 fn a_cancelled_export_leaves_whole_pieces_only() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();

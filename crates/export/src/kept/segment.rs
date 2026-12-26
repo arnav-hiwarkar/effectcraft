@@ -4,8 +4,8 @@
 
 use super::{EncodedPacket, EncodedUnit, HistoryReader, Kept, MAX_FILE, MAX_PIECE, Ordering, Piece, Sources, Stream, history, lock};
 
-/// Account for the serialized source lists and cap the number of snapshots
-/// separately. EntryFiles also bounds the number and length of paths per list.
+/// Charge streamed lists by their serialized size and buffered ones by their
+/// entries and paths. Bound the number of snapshots separately.
 const LIST_BUDGET: u64 = 16 << 20;
 const MAX_SNAPSHOTS: usize = 1 << 16;
 
@@ -16,10 +16,20 @@ pub(super) struct Proofs {
 }
 
 impl Proofs {
-    // Only one movie reader advances at a time. Reserve the worst list before
-    // submitting a packet. Settle the actual charge when the cursor is drained.
-    fn reserve(&mut self) -> bool {
-        self.snapshots.len() < MAX_SNAPSHOTS && self.charged <= LIST_BUDGET - history::MAX_LIST as u64 && self.snapshots.try_reserve(1).is_ok()
+    fn reserve(&mut self, bytes: u64) -> bool {
+        self.snapshots.len() < MAX_SNAPSHOTS && bytes <= LIST_BUDGET - self.charged && self.snapshots.try_reserve(1).is_ok()
+    }
+
+    /// Parallel readers must book their proof before releasing the packets.
+    /// Failure here is still an ordinary miss.
+    pub(super) fn retain(&mut self, sources: Sources) -> Option<()> {
+        let bytes = sources.list_bytes() as u64;
+        if !self.reserve(bytes) {
+            return None;
+        }
+        self.charged += bytes;
+        self.snapshots.push(sources);
+        Some(())
     }
 
     pub(super) fn valid(&self, cache: &super::DiskCache) -> bool {
@@ -91,7 +101,9 @@ impl Stream<'_, '_> {
         let cache = self.kept.cache;
         let count = usize::try_from(frames).ok()?.checked_mul(self.per_frame)?;
         let bytes = cache.encoded_bytes(key)?;
-        if (bytes > MAX_FILE && !self.segment_spill()) || !lock(&self.kept.segments).reserve() {
+        // Only one movie cursor advances at a time. Reserve its worst list
+        // before submitting a packet and settle its charge on completion.
+        if (bytes > MAX_FILE && !self.segment_spill()) || !lock(&self.kept.segments).reserve(history::MAX_LIST as u64) {
             return None;
         }
         // Avoid retaining snapshots of in-flight drop lists for every group.

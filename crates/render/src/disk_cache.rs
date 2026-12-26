@@ -2286,6 +2286,13 @@ impl DiskCache {
     /// Read within a batch's file allowance. Validate the expected packet
     /// count and total payload before allocating any packet buffers.
     pub fn get_encoded_with_limits(&self, key: u128, max_file: u64, packets: usize, max_payload: usize) -> Option<EncodedUnit> {
+        self.read_encoded_with_limits(key, max_file, packets, max_payload).map(|(unit, ..)| unit)
+    }
+
+    /// Return the exact files read alongside these packets and the generation
+    /// from before opening the file. Pending drops have already been checked
+    /// against this immutable list, so their paths need not be retained.
+    fn read_encoded_with_limits(&self, key: u128, max_file: u64, packets: usize, max_payload: usize) -> Option<(EncodedUnit, EntryFiles, u64)> {
         let miss = || {
             self.misses.fetch_add(1, Ordering::Relaxed);
             None
@@ -2305,7 +2312,7 @@ impl DiskCache {
             return miss();
         }
         self.hit(kind, key);
-        Some(unit)
+        Some((unit, files, drops.0))
     }
 
     /// Whether [`DiskCache::get_encoded`] has a piece, by the head of its entry: its source files
