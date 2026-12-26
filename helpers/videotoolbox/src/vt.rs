@@ -427,13 +427,16 @@ pub struct VtEncoder {
     attrs: CFRetained<CFDictionary<CFString, CFType>>,
     queue: Queue,
     limit: Option<CFRetained<CFDictionary<CFString, CFType>>>,
+    // Immutable while retained. Release before the next pool acquisition.
+    previous: Option<CFRetained<CVImageBuffer>>,
     submitted: u64,
     returned: u64,
 }
 
 // SAFETY: the session and its callback state are `Send` (see `Session`); the dictionary of source
 // buffer attributes is never mutated after creation and CoreFoundation dictionaries and
-// CoreVideo pixel buffer pools are thread-safe; the encoder is used by one thread at a time
+// CoreVideo pixel buffer pools are thread-safe. A retained source has no active base-address
+// lock and is only submitted for reading. The encoder is used by one thread at a time
 // (`&mut self`), so moving it to another thread (the export job's) is sound.
 unsafe impl Send for VtEncoder {}
 
@@ -507,7 +510,7 @@ impl VtEncoder {
         if limit.is_some() && pool.is_none() {
             return Err("the requested VT queue requires a session pixel buffer pool".into());
         }
-        let encoder = VtEncoder { session, config, pool, attrs, queue, limit, submitted: 0, returned: 0 };
+        let encoder = VtEncoder { session, config, pool, attrs, queue, limit, previous: None, submitted: 0, returned: 0 };
         encoder.confirm()?;
         let buffer = encoder.new_buffer()?;
         fill(&buffer, config, None)?;
@@ -735,8 +738,18 @@ impl VtEncoder {
         if index != self.submitted {
             return Err(format!("expected input frame {}, got {index}", self.submitted));
         }
-        let buffer = self.new_buffer()?;
-        fill(&buffer, self.config, Some(input))?;
+        let retain = !matches!(input, Input::Planar(_));
+        let buffer = match input {
+            Input::Repeat => self.previous.take().ok_or("no retained surface in this job")?,
+            fresh => {
+                // Holding the last reference through new_buffer could exhaust
+                // a bounded pool even after completing every pending frame.
+                self.previous = None;
+                let buffer = self.new_buffer()?;
+                fill(&buffer, self.config, Some(fresh))?;
+                buffer
+            }
+        };
         let step = i64::from(self.config.frame_duration);
         let time = |i: u64| i64::try_from(i).ok().and_then(|i| i.checked_mul(step)).ok_or("frame index out of range");
         let (pts, duration) = (cm_time(time(index)?, self.config.timescale), cm_time(step, self.config.timescale));
@@ -748,7 +761,7 @@ impl VtEncoder {
         }
         // VT retains the source for as long as it needs it. Never write it
         // again unless CoreVideo hands it out on a fresh pool acquisition.
-        drop(buffer);
+        self.previous = retain.then_some(buffer);
         self.submitted += 1;
         // Count callbacks before deciding to block. A failure in the queue
         // will be reported by drain. Never hold this mutex across a VT call.
@@ -772,6 +785,7 @@ impl VtEncoder {
 
     /// Finish every pending frame and return them.
     pub fn flush(&mut self) -> Result<Vec<VtPacket>, String> {
+        self.previous = None;
         // SAFETY: the session is valid; an invalid time means "all pending frames".
         require(unsafe { self.session.session.complete_frames(invalid_time()) }, "to finish the pending frames")?;
         let packets = self.drain()?;
