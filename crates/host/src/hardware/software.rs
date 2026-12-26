@@ -761,6 +761,23 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
+    fn submit_input(&mut self, input: holds::Input<'_>) -> Result<(), ExportError> {
+        self.usable()?;
+        let limits = Limits { stop: self.stop, by: None };
+        if let Session::AwaitingScene { request, program, sha256 } = &self.stream {
+            limits.check()?;
+            let noise = effectcraft_software::SceneNoise::estimate(request.width, request.height, input.planes()?[0])
+                .ok_or_else(|| ExportError::Encode("scene grain declined: no consistent noise in flat areas of the first frame".into()))?;
+            let provider = Provider::SvtAv1SceneGrain(noise);
+            limits.check()?;
+            let stream = holds::Session::start(Request { provider, ..*request }, program.clone(), *sha256).map_err(Failure::Io)?;
+            // From here onward even an uncertain submission is terminal.
+            self.stream = Session::Running(stream);
+            self.samples.provider = provider;
+        }
+        Ok(self.stream.active()?.submit(input, limits, &mut self.samples)?)
+    }
+
     fn packets(&mut self, batch: holds::Batch) -> Result<Vec<HardwarePacket>, ExportError> {
         let from = match batch {
             holds::Batch::Encoded(packets) => packets,
@@ -831,32 +848,15 @@ impl HardwareJob for Job<'_> {
         self.groups.as_ref().map_or(0, |g| g.order.reorder())
     }
     fn accepts_shared_i420(&self) -> bool {
-        // Held HEVC compares the immutable input itself. AV1 lending
-        // requires the ordinary pipe, outside loop and SVT transports.
-        matches!(self.stream, Session::Running(_)) && (self.samples.provider.is_hevc()
-            || (!matches!(self.samples.provider, Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_))
-                && matches!(self.stream, Session::Running(holds::Session::Pipe { .. }))))
+        // Every ordinary pipe uses Upload, including the SVT job that
+        // waits for real luma. The shared-memory sidecar is a separate job.
+        !self.rejected
     }
     fn submit_shared_i420(&mut self, picture: SharedI420) -> Result<(), ExportError> {
-        self.usable()?;
-        self.stream.active()?.submit(holds::Input::Shared(&picture), Limits { stop: self.stop, by: None }, &mut self.samples)?;
-        Ok(())
+        self.submit_input(holds::Input::Shared(&picture))
     }
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
-        self.usable()?;
-        let limits = Limits { stop: self.stop, by: None };
-        if let Session::AwaitingScene { request, program, sha256 } = &self.stream {
-            limits.check()?;
-            let noise = effectcraft_software::SceneNoise::estimate(request.width, request.height, y)
-                .ok_or_else(|| ExportError::Encode("scene grain declined: no consistent noise in flat areas of the first frame".into()))?;
-            let provider = Provider::SvtAv1SceneGrain(noise);
-            limits.check()?;
-            let stream = holds::Session::start(Request { provider, ..*request }, program.clone(), *sha256).map_err(Failure::Io)?;
-            // From here onward even an uncertain submission is terminal.
-            self.stream = Session::Running(stream);
-            self.samples.provider = provider;
-        }
-        Ok(self.stream.active()?.submit(holds::Input::Planes([y, u, v]), limits, &mut self.samples)?)
+        self.submit_input(holds::Input::Planes([y, u, v]))
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.usable()?;
@@ -1019,6 +1019,7 @@ mod tests {
         let spec = format!("svt-av1-scene-grain@sha256:{}", "ab".repeat(32));
         let software = Software::parse(&spec, "/opt/SvtAv1EncApp").unwrap().unwrap();
         let request = software.request(&request(HardwareCodec::Av1)).unwrap();
+        let cancelled = AtomicBool::new(true);
         let mut job = Job {
             stream: Session::AwaitingScene { request, program: software.program, sha256: [0; 32] },
             config: Vec::new(),
@@ -1031,11 +1032,19 @@ mod tests {
             probe: None,
             rejected: false,
         };
+        // The first real frame is already eligible for lending, before
+        // any live stream or staging credit exists.
+        assert!(job.accepts_shared_i420());
         let chroma = [128; 64 * 40];
         let result = job.submit(&[96; 128 * 80], &chroma, &chroma);
         assert!(matches!(result, Err(ExportError::Encode(reason)) if reason.contains("scene grain declined")));
         assert!(job.no_input_dispatched());
         assert!(job.av1_scene_grain_level().is_none());
+        job.stop = Some(&cancelled);
+        assert!(matches!(job.submit(&[], &[], &[]), Err(ExportError::Cancelled)));
+        assert!(job.no_input_dispatched());
+        job.reject("cancelled");
+        assert!(!job.accepts_shared_i420());
     }
 
     #[test]

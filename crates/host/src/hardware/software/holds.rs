@@ -80,7 +80,14 @@ pub(super) enum Input<'a> {
     Shared(&'a SharedI420),
 }
 
-impl Input<'_> {
+impl<'a> Input<'a> {
+    pub(super) fn planes(self) -> Result<[&'a [u8]; 3], Failure> {
+        match self {
+            Self::Planes(planes) => Ok(planes),
+            Self::Shared(picture) => picture.planes().ok_or_else(|| invalid("missing packed software input")),
+        }
+    }
+
     fn upload(self, mut slot: I420) -> Upload {
         match self {
             Self::Shared(picture) => Upload::Shared(picture.clone(), 0),
@@ -98,11 +105,7 @@ impl Input<'_> {
     }
 
     fn matches(self, previous: &Upload) -> Result<bool, Failure> {
-        let planes = match self {
-            Self::Planes(planes) => planes,
-            Self::Shared(picture) => picture.planes().ok_or_else(|| invalid("missing held HEVC input"))?,
-        };
-        Ok(previous.view().map_err(Failure::Io)?.planes == planes)
+        Ok(previous.view().map_err(Failure::Io)?.planes == self.planes()?)
     }
 }
 
