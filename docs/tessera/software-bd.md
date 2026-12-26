@@ -245,6 +245,8 @@ recipe streams all remaining frames in one process. This limits startup
 cost for continuous motion. Frequent brief holds can still incur many
 starts. Compare alternating pairs and long titles separately. Include
 source rendering, plane comparison, output checks and copying in timing.
+After a successful drain the receipt reports reused IDRs, including zero
+for a dense job. Submissions still count all pictures given to the host.
 The bitrate recipe never reuses a packet.
 
 For `software-bd kvazaar-holds HEAD MANIFEST_SHA256` the two route IDs are

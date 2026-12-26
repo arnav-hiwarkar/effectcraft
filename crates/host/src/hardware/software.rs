@@ -570,6 +570,9 @@ impl HardwareJob for Job<'_> {
     fn quality_intent(&self) -> Option<u8> {
         self.quality
     }
+    fn reused_idrs(&self) -> Option<u32> {
+        self.fixed_luma_qp().map(|_| self.stream.reused())
+    }
     fn av1_film_grain(&self) -> bool {
         self.samples.provider == Provider::SvtAv1P10Grain8
     }

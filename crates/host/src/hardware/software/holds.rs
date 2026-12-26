@@ -5,7 +5,7 @@ use effectcraft_software::Picture;
 use std::sync::atomic::Ordering;
 
 pub(super) enum Session {
-    Pipe { stream: Stream, first: u32, den: u32 },
+    Pipe { stream: Stream, first: u32, den: u32, reused: u32 },
     Held(Box<Holds>),
 }
 
@@ -16,6 +16,7 @@ pub(super) struct Holds {
     next: u32,
     previous: Option<(I420, Vec<u8>)>,
     misses: u8,
+    reused: u32,
     pending: bool,
 }
 
@@ -30,14 +31,14 @@ fn invalid(why: &'static str) -> Failure {
 impl Session {
     pub(super) fn start(request: Request, program: PathBuf, pin: [u8; 32]) -> io::Result<Self> {
         if request.provider.fixed_qp().is_some() {
-            return Ok(Self::Held(Box::new(Holds { request, program, pin, next: 0, previous: None, misses: 0, pending: false })));
+            return Ok(Self::Held(Box::new(Holds { request, program, pin, next: 0, previous: None, misses: 0, reused: 0, pending: false })));
         }
-        Self::pipe(request, program, pin, 0)
+        Self::pipe(request, program, pin, 0, 0)
     }
 
-    fn pipe(request: Request, program: PathBuf, pin: [u8; 32], first: u32) -> io::Result<Self> {
+    fn pipe(request: Request, program: PathBuf, pin: [u8; 32], first: u32, reused: u32) -> io::Result<Self> {
         let stream = Stream::start(request, program, pin)?;
-        Ok(Self::Pipe { stream, first, den: request.fps_den })
+        Ok(Self::Pipe { stream, first, den: request.fps_den, reused })
     }
 
     pub(super) fn submit(&mut self, input: [&[u8]; 3], limits: Limits<'_>) -> Result<(), Failure> {
@@ -47,7 +48,7 @@ impl Session {
                 return Ok(());
             }
             let tail = Request { frames: held.request.frames - held.next, ..held.request };
-            *self = Self::pipe(tail, held.program.clone(), held.pin, held.next).map_err(Failure::Io)?;
+            *self = Self::pipe(tail, held.program.clone(), held.pin, held.next, held.reused).map_err(Failure::Io)?;
         }
         let Self::Pipe { stream, .. } = self else { return Err(invalid("missing HEVC tail session")) };
         stream.submit(frame(input), limits)
@@ -64,7 +65,7 @@ impl Session {
                 }
                 held.take()
             }
-            Self::Pipe { stream, first, den } => {
+            Self::Pipe { stream, first, den, .. } => {
                 let mut packets = if let Some(limits) = finish { stream.finish(limits)? } else { stream.ready()? };
                 if *first != 0 {
                     // Only fixed-QP all-IDR jobs split. The pipe numbers the
@@ -76,6 +77,13 @@ impl Session {
                 }
                 Ok(packets)
             }
+        }
+    }
+
+    pub(super) fn reused(&self) -> u32 {
+        match self {
+            Self::Pipe { reused, .. } => *reused,
+            Self::Held(held) => held.reused,
         }
     }
 
@@ -104,6 +112,7 @@ impl Holds {
         }
         if self.previous.as_ref().is_some_and(|(old, _)| [old.y.as_slice(), old.u.as_slice(), old.v.as_slice()] == input) {
             self.misses = 0;
+            self.reused += 1;
         } else {
             self.previous = None;
             self.misses += 1;
@@ -173,6 +182,7 @@ mod tests {
             assert_eq!(packet.grid_pts, index as u64 * u64::from(request.fps_den));
             assert!(held.take().unwrap().is_empty());
         }
+        assert_eq!(held.reused, held.next - u32::from(calls));
         let before = held.next;
         y[4095] -= 1;
         assert!(matches!(held.submit([&y, &u, &v], |_| panic!("extra child")), Ok(false)));

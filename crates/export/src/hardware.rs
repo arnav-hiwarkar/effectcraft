@@ -250,6 +250,11 @@ pub trait HardwareJob: Send {
     fn intra_qp_probe(&self) -> Option<&[u8]> {
         None
     }
+    /// Number of input pictures satisfied from an exact fixed-QP IDR
+    /// repeat, excluding trial pictures. Report only after successful drain.
+    fn reused_idrs(&self) -> Option<u32> {
+        None
+    }
     /// Tight NV12 or P010LE at the negotiated depth. A job accepting
     /// surfaces must continue to accept ordinary planar pictures.
     fn accepts_surface(&self) -> bool {
@@ -576,7 +581,13 @@ impl Hardware<'_> {
             }
             if last {
                 self.samples.complete()?;
-                if let Some(observed) = self.readback.summary(self.samples.submitted, self.rate) {
+                if let Some(mut observed) = self.readback.summary(self.samples.submitted, self.rate) {
+                    if let Some(reused) = self.job.reused_idrs() {
+                        if self.cqp.is_none() || self.samples.keyint != 1 || u64::from(reused) >= self.samples.submitted {
+                            return Err("invalid fixed-QP IDR reuse count".into());
+                        }
+                        observed.push_str(&format!(", helper reported {reused} repeated IDRs served without encoding"));
+                    }
                     let _ = self.traffic.output.set(observed);
                 }
             }
