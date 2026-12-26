@@ -762,6 +762,42 @@ fn evict_uploads<T>(map: &mut HashMap<usize, T>, mut bytes: usize, budget: usize
     bytes
 }
 
+/// Only the viewer needs the RGBA8 conversion and mip chain. Headless
+/// exports use the compositor or YUV readback paths directly.
+#[derive(Clone)]
+pub(crate) struct DisplayPipelines {
+    bgl: wgpu::BindGroupLayout,
+    convert: wgpu::ComputePipeline,
+    mip: wgpu::ComputePipeline,
+}
+
+impl DisplayPipelines {
+    fn new(device: &wgpu::Device) -> Result<Self, String> {
+        let module = init_resource(device, "display shader module", || {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("effectcraft display"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("shaders/display.wgsl").into()),
+            })
+        })?;
+        let bgl = init_resource(device, "display bind-group layout", || {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("effectcraft display"),
+                entries: &[tex_entry(1), storage_tex_entry(3, wgpu::TextureFormat::Rgba8Unorm)],
+            })
+        })?;
+        let layout = init_resource(device, "display pipeline layout", || {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("effectcraft display"),
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            })
+        })?;
+        let convert = build_pipeline(device, &module, &layout, "display")?;
+        let mip = build_pipeline(device, &module, &layout, "mip")?;
+        Ok(Self { bgl, convert, mip })
+    }
+}
+
 /// The device and everything compiled for it.
 pub struct GpuContext {
     pub device: wgpu::Device,
@@ -783,10 +819,7 @@ pub struct GpuContext {
     unavailable: Vec<(&'static str, String)>,
     /// Effect and 3D kernels, built on demand with a CPU fallback.
     effect_pipelines: EffectPipelines,
-    display_bgl: wgpu::BindGroupLayout,
-    display: wgpu::ComputePipeline,
-    /// The display texture's next mip level from the one above (`display.wgsl` `mip`).
-    display_mip: wgpu::ComputePipeline,
+    display: std::sync::OnceLock<Result<DisplayPipelines, String>>,
     dummy: wgpu::Texture,
     dummy_tex: wgpu::TextureView,
     dummy_buf: wgpu::Buffer,
@@ -976,6 +1009,7 @@ impl GpuContext {
             }
         }
         let _ = ctx.has_kernel("classic3d"); // Optional even on a shared device (#613).
+        ctx.display_pipelines()?;
         Ok(ctx)
     }
 
@@ -1092,39 +1126,6 @@ impl GpuContext {
             .map(|(entry, family)| (entry, (family, std::sync::OnceLock::new())))
             .collect();
         let modules = std::iter::once(std::sync::OnceLock::from(Ok(module))).chain(FAMILIES.iter().skip(1).map(|_| std::sync::OnceLock::new())).collect();
-        let dmodule = init_resource(&device, "display shader module", || {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("effectcraft display"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("shaders/display.wgsl").into()),
-            })
-        })?;
-        let display_bgl = init_resource(&device, "display bind-group layout", || {
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("effectcraft display"),
-                entries: &[tex_entry(1), storage_tex_entry(3, wgpu::TextureFormat::Rgba8Unorm)],
-            })
-        })?;
-        let dlayout = init_resource(&device, "display pipeline layout", || {
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("effectcraft display"),
-                bind_group_layouts: &[Some(&display_bgl)],
-                immediate_size: 0,
-            })
-        })?;
-        let display_pipeline = |entry: &'static str| {
-            init_resource(&device, "display compute pipeline", || {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(entry),
-                    layout: Some(&dlayout),
-                    module: &dmodule,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache: None,
-                })
-            })
-        };
-        let display = display_pipeline("display")?;
-        let display_mip = display_pipeline("mip")?;
         let dummy = init_resource(&device, "dummy texture", || {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("dummy"),
@@ -1159,9 +1160,7 @@ impl GpuContext {
             pipelines,
             unavailable: Vec::new(),
             effect_pipelines,
-            display_bgl,
-            display,
-            display_mip,
+            display: std::sync::OnceLock::new(),
             dummy_tex,
             dummy,
             dummy_buf,
@@ -1189,6 +1188,20 @@ impl GpuContext {
             command_budget: Default::default(),
             memcap,
         })
+    }
+
+    /// Shared devices validate display at startup. On a headless device that
+    /// later serves a viewer, cache even a failure so it can fall back to CPU.
+    pub(crate) fn display_pipelines(&self) -> Result<&DisplayPipelines, &str> {
+        self.display
+            .get_or_init(|| DisplayPipelines::new(&self.device).inspect_err(|why| log::warn!("gpu {}: viewer unavailable: {why}", self.name)))
+            .as_ref()
+            .map_err(String::as_str)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn display_initialized(&self) -> bool {
+        self.display.get().is_some()
     }
 
     /// Whether this context has observed a readback timeout or device failure.
@@ -1624,6 +1637,9 @@ impl GpuContext {
                 _ => None,
             }))
             .collect();
+        if let Some(Err(why)) = self.display.get() {
+            out.push(("display", why.clone()));
+        }
         out.sort_unstable_by_key(|(e, _)| *e);
         out
     }
@@ -1672,9 +1688,10 @@ impl GpuContext {
         .map_err(Clone::clone)
     }
 
-    /// Build every effect and 3D kernel not built yet (tests; and a host that would rather pay the
+    /// Build every effect, 3D and display kernel not built yet (tests; and a host that would rather pay the
     /// compile time up front than on first use).
     pub fn build_all_kernels(&self) {
+        let _ = self.display_pipelines();
         for e in self.effect_pipelines.keys() {
             let _ = self.pipeline(e);
         }
@@ -1734,9 +1751,7 @@ impl GpuContext {
             pipelines,
             unavailable,
             effect_pipelines,
-            display_bgl: self.display_bgl.clone(),
             display: self.display.clone(),
-            display_mip: self.display_mip.clone(),
             dummy_tex: self.dummy_tex.clone(),
             dummy: self.dummy.clone(),
             dummy_buf: self.dummy_buf.clone(),
@@ -2662,7 +2677,7 @@ impl<'g> Enc<'g> {
 
     /// Convert to the viewer's premultiplied RGBA8 texture (egui-wgpu's native texture format),
     /// with a full mip chain so the viewer minifies it without aliasing (#417).
-    pub fn display(&mut self, img: &GpuImage) -> wgpu::Texture {
+    pub fn display(&mut self, img: &GpuImage, display: &DisplayPipelines) -> wgpu::Texture {
         self.uses(img);
         let g = self.g;
         let levels = mip_levels(img.width, img.height);
@@ -2678,15 +2693,15 @@ impl<'g> Enc<'g> {
         });
         let level = |l: u32| tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: l, mip_level_count: Some(1), ..Default::default() });
         // Level 0 from the frame, then each level the 2 × 2 mean of the one above.
-        let mut steps = vec![(&g.display, img.texture.create_view(&Default::default()), level(0), img.width, img.height)];
+        let mut steps = vec![(&display.convert, img.texture.create_view(&Default::default()), level(0), img.width, img.height)];
         for l in 1..levels {
-            steps.push((&g.display_mip, level(l - 1), level(l), (img.width >> l).max(1), (img.height >> l).max(1)));
+            steps.push((&display.mip, level(l - 1), level(l), (img.width >> l).max(1), (img.height >> l).max(1)));
         }
         let enc = self.steps(steps.len());
         for (pipeline, src, dst, w, h) in &steps {
             let bg = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
-                layout: &g.display_bgl,
+                layout: &display.bgl,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(src) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(dst) },

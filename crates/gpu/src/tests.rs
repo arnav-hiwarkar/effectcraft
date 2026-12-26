@@ -1690,7 +1690,9 @@ fn a_submission_panic_closes_the_encoder_and_retires_the_frame() {
     let result = g.within_memory(|| {
         let mut enc = crate::context::Enc::new(&g.ctx);
         let img = enc.image(16, 16);
-        enc.display(&img);
+        assert!(!g.ctx.display_initialized());
+        enc.display(&img, g.ctx.display_pipelines().expect("viewer pipelines"));
+        assert!(g.ctx.display_initialized());
         assert!(g.ctx.pool_open_encoders() > 0);
         enc.submit_with(|_| panic!("synthetic submission failure"));
         assert_eq!(g.ctx.pool_open_encoders(), 0, "a removed encoder cannot close itself in Drop");
@@ -1884,8 +1886,10 @@ fn effect_kernels_build_on_first_use() {
         assert!(ctx.has_kernel(entry), "{entry}: {:?}", ctx.unavailable_kernels());
         assert!(built(&ctx) > before, "{entry} should build on first use");
     }
+    assert!(!ctx.display_initialized(), "3D exports have no need for the viewer");
     let started = std::time::Instant::now();
     ctx.build_all_kernels();
+    assert!(ctx.display_initialized(), "explicit warmup includes the viewer");
     eprintln!("{}: built {} effect kernels in {:.2?}", ctx.name, built(&ctx), started.elapsed());
     assert_eq!(ctx.unavailable_kernels(), vec![], "every effect kernel builds on {}", ctx.name);
     assert!(ctx.has_kernel("classic3d") && ctx.has_kernel("math_probe"), "the 3D and test kernels build on {}", ctx.name);
