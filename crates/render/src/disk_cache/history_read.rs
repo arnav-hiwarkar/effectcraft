@@ -207,8 +207,7 @@ impl HistoryReader {
     /// Even a valid replacement entry may name a source changed after an
     /// earlier group in this export was drawn.
     pub fn settled_before(&self, started: std::time::SystemTime) -> bool {
-        let before = crate::reads::epoch_nanos(started);
-        self.sources.files.files().iter().all(|file| matches!(file.stamp, super::EntryStamp::Settled { changed, .. } if changed <= before))
+        self.sources.files.settled_before(started)
     }
 
     /// Sync flag, composition offset and input count for each remaining packet.

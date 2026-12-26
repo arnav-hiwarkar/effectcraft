@@ -323,6 +323,7 @@ fn render_progress_reports_live_frames_and_the_last_completed_item() {
     assert_eq!(live["output"], "trailer.mp4");
     assert_eq!((live["framesDone"].as_u64(), live["framesTotal"].as_u64()), (Some(25), Some(100)));
     assert_eq!((live["percent"].as_f64(), live["fps"].as_f64(), live["remaining"].as_f64()), (Some(25.0), Some(2.5), Some(30.0)));
+    assert_eq!(live["predictedFrameSeconds"].as_f64(), Some(live["outputElapsed"].as_f64().unwrap() + live["remaining"].as_f64().unwrap()));
     lock(&shared.state).done = 50;
     assert_eq!(poll(&mut s)["percent"].as_f64(), Some(50.0));
 

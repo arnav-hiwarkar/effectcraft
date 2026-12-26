@@ -91,8 +91,11 @@ three packets, including a forced IDR on the third. The helper examines ready
 packets between writes and during blocked writes. Invalid early output can
 stop the probe before the remaining pictures cross the pipe. Empty queues
 during startup are normal. After the last write, the helper waits for any
-outstanding checks under the same deadline. Remaining probe packets are
-validated and discarded as output arrives. Require another IDR at movie frame zero, a single I-IDR or
+outstanding checks under the same deadline. The reader also reports a
+parser failure or premature EOF independently of the packet queue. This
+can stop a blocked write even after the last required check. Remaining
+packets stay in order for validation and discard as output arrives.
+Require another IDR at movie frame zero, a single I-IDR or
 P slice per picture, matching frame timing and stable in-band parameter sets.
 For HEVC the helper extracts the profile, compatibility, constraints, tier,
 level and depth from the SPS and puts VPS/SPS/PPS in hvcC. It accepts one
@@ -102,12 +105,18 @@ after submission abort the export. The helper never selects software.
 
 During open, a nested encoder I/O timeout or an observed Unix signal exit
 ends the one-job helper so the host counts the failure against that device.
-The exit check happens before cleanup. An ordinary exit code, including a
+The exit check happens before cleanup. If a pipe closes first, the helper
+rechecks exit status for up to 10 ms within the same deadline. An ordinary
+exit code, including a
 negative Windows return code, cannot establish a crash. A broken pipe or
 resource error is retryable. Invalid settings and rejected packet evidence
 still use the short-lived unsupported result.
 
-For the opt-in VBR experiment, set `EFFECTCRAFT_HW_BFRAMES=1`. A moving
+For the generic opt-in VBR experiment, set `EFFECTCRAFT_HW_BFRAMES=1`.
+For [tuned AMF or QSV](../../../../../docs/tessera/amf-qsv.md), leave it
+unset and use the `b1-` preset prefix. Only that named trial returns
+four complete length-prefixed probe samples with signed timing for
+independent host validation. A moving
 probe must demonstrate a reordered pair before a second forced IDR.
 The provider reports a one-frame decode lead and an eight-frame output
 delay. See the [timing and rejection procedure](../../../../../docs/tessera/bframes.md)

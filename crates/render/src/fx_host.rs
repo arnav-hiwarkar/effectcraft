@@ -4,6 +4,7 @@ use super::frames::frame_blend_mode;
 use super::pipeline::Placement;
 use super::{Arc, Buf, EffectHost, EvalCtx, FrameBlend, GroupKind, ItemKind, Layer, LayerPixels, LayerSource, Params, Renderer, Tick, three_d};
 use effectcraft_geom::{Mat3, Vec2, vec2};
+use effectcraft_project::{PropGroup, Property, Uid};
 
 /// Layer parameters and audio for effects (see [`effectcraft_effects::EffectHost`]). What it
 /// hands out is in effect space (see [`effect_bounds`]): the other layer's for its pixels, the
@@ -371,17 +372,35 @@ fn keys_in_nested_time(ctx: &EvalCtx, layer: &Layer) -> bool {
     !responsive && !nc.preserve_frame_rate
 }
 
+/// Only a marked property with a control ID produces an override. A stale
+/// UID in the group alone does not disqualify the picture from sharing.
+pub(super) fn instance_controls(layer: &Layer) -> Option<(&PropGroup, &[Uid])> {
+    let group = effectcraft_project::essential::group(layer)?;
+    let GroupKind::Essential { overridden } = &group.kind else { return None };
+    (!overridden.is_empty()).then_some((group, overridden.as_slice()))
+}
+
+fn override_control(marked: &[Uid], p: &Property) -> Option<u64> {
+    if !marked.contains(&p.uid) {
+        return None;
+    }
+    effectcraft_project::essential::control_of(&p.match_id)
+}
+
+/// Hold and source probes only need membership. Leave expressions and
+/// keyframe histories to the render that consumes the override values.
+pub(crate) fn has_essential_overrides(layer: &Layer) -> bool {
+    instance_controls(layer).is_some_and(|(g, marked)| g.any_prop(&mut |p| override_control(marked, p).is_some()))
+}
+
 /// The Essential Properties overrides of a precomp layer, evaluated at the context time.
 pub fn essential_overrides(ctx: &EvalCtx, layer: &Layer) -> Vec<effectcraft_project::essential::Override> {
     use effectcraft_project::essential;
-    let over = essential::overridden(layer);
-    let Some(g) = essential::group(layer).filter(|_| !over.is_empty()) else { return vec![] };
+    let Some((g, marked)) = instance_controls(layer) else { return vec![] };
     let same_time = keys_in_nested_time(ctx, layer);
     let mut out = vec![];
-    g.walk("", &mut |_, p| {
-        if over.contains(&p.uid)
-            && let Some(control) = essential::control_of(&p.match_id)
-        {
+    g.visit_props(&mut |p| {
+        if let Some(control) = override_control(marked, p) {
             // An expression on the instance property replaces its keys. A whole-value override
             // from a collapsed parent replaces the instance's own keys with the parent's; a Font
             // override leaves them in place, so the font merges into their history.
