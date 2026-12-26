@@ -99,11 +99,17 @@ impl YuvPipe {
         }
         let mut params = parameters(layout, bg, Conversion::Main10);
         params[12] |= mode | (u8::from(full) << 4);
-        let (input_size, loads, patch) = match crop {
-            // Compositor damage is in source space. Even a same-size shifted
-            // window cannot use those coordinates for destination patches.
-            Some(crop) => (crop.source, window(&mut params, dst.size, crop)?, None),
-            None => (dst.size, pixels, Some(super::damage::Footprint::Master { full, alpha })),
+        let (input_size, loads, origin) = match crop {
+            Some(crop) => (crop.source, window(&mut params, dst.size, crop)?, crop.origin),
+            None => (dst.size, pixels, (0, 0)),
+        };
+        // Patch only windows fully contained by the source. A padded crop
+        // needs a different tap count per group and can still reuse a hold.
+        let patch = if loads == pixels {
+            let origin = (u32::try_from(origin.0).ok()?, u32::try_from(origin.1).ok()?);
+            Some(super::damage::Footprint::Master { full, alpha, origin })
+        } else {
+            None
         };
         Some(MovieKernel {
             path: if full { super::Path::Master444 } else { super::Path::Master422 },
