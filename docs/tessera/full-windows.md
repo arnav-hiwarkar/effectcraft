@@ -77,9 +77,11 @@ IDR, P, B, IDR in decode order, with display indices 0, 2, 1, 3 and decode
 indices −1, 0, 1, 2. Four ramp markers must then emerge from D3D11VA in
 display order through EOF. The host requires `mf_b_pts` equal to 1, four
 checked packets, four verified pictures, a one-frame decode lead, eight
-frames of allowed delay and twelve preroll inputs. It treats the B picture
-as a helper observation confined to that probe. The movie starts with a
-new IDR at index twelve. No P-only session can satisfy the trial.
+frames of allowed delay and twelve preroll inputs. A matching helper also
+returns all four length-prefixed samples (512 KiB total maximum). The host
+checks the signed clock and parses each slice against the negotiated AVC
+configuration. The host rejects a scalar B claim alone. The movie starts with a
+new IDR at index twelve. Its GOPs may still contain only I and P pictures.
 
 ### Rate and movie observations
 
@@ -96,7 +98,9 @@ Shorter clips have only the whole-movie average. These figures exclude
 audio, container overhead, configuration and probe packets. They cannot
 establish buffer compliance or a driver’s chosen rate mode.
 
-For jobs with a decode lead the host counts movie samples whose position
+The one-B trial checks each movie slice against its presentation offset
+and counts actual B pictures. For other jobs with a decode lead the host
+counts movie samples whose position
 differs between decode and presentation order. An exchanged P/B pair moves
 two samples. A constant timestamp offset alone moves none.
 
@@ -147,15 +151,22 @@ of times. The host still submits every display frame. Fresh planar or surface
 inputs must match the first packed NV12 picture byte for byte. Packed surface
 comparisons use blocks of up to 64 KiB. Fresh planar input needs one extra
 reusable picture and chroma storage.
-With `EFFECTCRAFT_RETAIN_SURFACE=1`, consecutive references to the same
-immutable surface can also avoid exchange writes and the second picture.
+When the helper negotiates surface repeats, this trial automatically skips
+exchange writes for consecutive references to the same immutable surface.
+Fresh CPU surfaces also qualify if the preceding allocation remains live
+and the layout and all bytes match. The host keeps only a weak reference.
+An expired reference or a new mapped lease requires the ordinary upload.
+Other selectors keep their existing retention policy.
 Any mismatch after submission ends the export. Packet delivery stays bounded
 by actual submissions and keeps the existing IDR, timestamp and drain checks.
 
 For a static 120-frame UHD clip this models 1,492,992,000 → 12,441,600 raw
-movie bytes into the encoder. Both arms still pay the compact startup cost.
-The model excludes exchange files, frame comparisons, driver copies, encoding
-and muxing. Compare cold elapsed time against `mf-compact-probe` with the
+movie bytes into the encoder. If all 119 repeats qualify, the same
+reduction applies separately to movie exchange writes and reads compared
+with a run that uploads every frame. Identical allocations already retained
+with `EFFECTCRAFT_RETAIN_SURFACE=1` gain no further reduction. Both arms
+still pay the compact startup cost. The model excludes frame comparisons,
+driver copies, encoding and muxing. Compare cold elapsed time against `mf-compact-probe` with the
 same renderer and retention settings. Check colour, frame count, duration,
 audio sync and seeks across GOP cuts. Reject the trial on stalls, changed
 pictures, incomplete drain or worse elapsed time at matched quality.

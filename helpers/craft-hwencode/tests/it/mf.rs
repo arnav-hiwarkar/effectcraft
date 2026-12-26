@@ -79,12 +79,20 @@ fn only_a_matching_d3d11_round_trip_can_release_movie_input() {
             assert_eq!(replies[1]["op"], "encode.opened", "{replies:?}");
             if reorder {
                 assert_eq!(replies[1]["mf_b_pts"], 1);
+                let samples = replies[1]["b1_probe"].as_array().unwrap();
+                assert_eq!(samples.len(), 4);
+                for (row, (pts, dts)) in samples.iter().zip([(0, -1), (2, 0), (1, 1), (3, 2)]) {
+                    assert_eq!(row[0], pts);
+                    assert_eq!(row[1], dts);
+                    assert!(!row[2].as_str().unwrap().is_empty());
+                }
                 assert_eq!(replies[1]["probe_inputs"], replies[1]["probe_frames"]);
                 assert_eq!(replies[1]["d3d11va_verified_frames"], 4);
                 assert_eq!(replies[1]["reorder"], 1);
                 assert_eq!(replies[3]["packets"][0]["dts"], -1);
             } else {
                 assert!(replies[1].get("mf_b_pts").is_none());
+                assert!(replies[1].get("b1_probe").is_none());
                 assert_eq!(replies[1]["d3d11va_verified_frames"], 3);
             }
             if count > 1 {

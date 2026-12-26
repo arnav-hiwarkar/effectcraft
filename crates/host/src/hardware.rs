@@ -524,7 +524,7 @@ impl VideoHelperEncoder {
         if adapter.provider == Some(VideoProvider::MediaFoundation) {
             job.description.push_str(", helper verified D3D11VA NV12 round trip");
             if adapter.mf_b1 {
-                job.description.push_str(", helper observed one reordered B picture in the probe");
+                job.description.push_str(", host checked four signed probe timestamps and IDR/P/B/IDR headers");
             }
             if adapter.mf_compact {
                 job.description.push_str(", four probe inputs with looped black padding and scaled marker readback");
@@ -587,7 +587,7 @@ impl VideoHelperEncoder {
         if adapter.mode.is_some() && adapter.policy == RatePolicy::Intent && r.quality.is_some() {
             return Err(HardwareRefusal::Declined("VBR trials require an explicit bitrate".into()));
         }
-        let b1 = adapter.mode.as_deref().is_some_and(|mode| mode.starts_with("b1-"));
+        let b1 = adapter.mf_b1 || adapter.mode.as_deref().is_some_and(|mode| mode.starts_with("b1-"));
         if b1 && r.keyint < 3 {
             return Err(HardwareRefusal::Declined("B1 trials require a key interval of at least three".into()));
         }
@@ -779,7 +779,11 @@ impl VideoHelperEncoder {
                     format!("{} (device #{}, {mode} requested, {proof}, bytes may change)", provider.name(), index + 1)
                 } else if adapter.probe {
                     let evidence = if adapter.mf_b1 {
-                        opened.confirmed_b1_mf(&params)
+                        let samples = opened
+                            .take_mf_b1_probe(&params)
+                            .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent MF B probe samples".into()))?;
+                        r.validate_b1_probe(&opened.codec_config, &samples).map_err(HardwareRefusal::Declined)?;
+                        Some(("VBR", 4))
                     } else if adapter.movie_hold && provider == VideoProvider::Vaapi {
                         opened.confirmed_held_vaapi(&params, r.bit_depth, r.frames)
                     } else if adapter.movie_hold {

@@ -222,7 +222,7 @@ impl Opened {
     /// The retained encoder must have closed the P/B pair before the
     /// second IDR. Require the B picture's presentation index, never just
     /// a requested decode lead or a count of accepted input pictures.
-    pub fn confirmed_b1_mf(&self, p: &EncodeParams) -> Option<(&'static str, u32)> {
+    pub fn take_mf_b1_probe(&mut self, p: &EncodeParams) -> Option<[Vec<u8>; 4]> {
         let bridge = self.bridge.as_ref()?;
         if p.codec != Codec::H264
             || p.profile != "high"
@@ -231,11 +231,12 @@ impl Opened {
             || self.delay != 8
             || bridge.mf_compact.is_some()
             || bridge.probe_inputs != Some(bridge.probe_frames)
+            || self.live_packets("mf", p) != Some(4)
             || bridge.confirmed_request("mf", &p.profile, 8, p.bitrate_kbps)? != "VBR"
         {
             return None;
         }
-        Some(("VBR", self.live_packets("mf", p)?))
+        self.take_b1_samples()
     }
 
     /// A single probe input and one movie input are separate contracts.
@@ -330,7 +331,9 @@ impl Opened {
 
     /// Identify the trial even after the bounded probe payload is released.
     pub fn b1_requested(&self) -> bool {
-        self.bridge.as_ref().is_some_and(|bridge| bridge.b1_probe.is_some() || bridge.requested_mode.as_deref().is_some_and(|m| m.starts_with("b1-")))
+        self.bridge.as_ref().is_some_and(|bridge| {
+            bridge.mf_b_pts.is_some() || bridge.b1_probe.is_some() || bridge.requested_mode.as_deref().is_some_and(|m| m.starts_with("b1-"))
+        })
     }
 
     /// Release all four samples after binding the signed framecrc clock to
@@ -352,6 +355,10 @@ impl Opened {
         {
             return None;
         }
+        self.take_b1_samples()
+    }
+
+    fn take_b1_samples(&mut self) -> Option<[Vec<u8>; 4]> {
         let packets = self.bridge.as_mut()?.b1_probe.take()?;
         let mut samples = [const { Vec::new() }; 4];
         let mut remaining = 512 * 1024usize;
@@ -743,11 +750,11 @@ mod tests {
             hardware: true,
             vt_quality_permille: None,
         };
-        let full = session(&receipt);
+        let mut full = session(&receipt);
         assert!(full.matches_mf_rate(None, &params));
         assert!(!full.matches_mf_rate(Some("cbr".as_ref()), &params));
         assert!(full.confirmed_probe("MF", &params, 8).is_some());
-        assert!(full.confirmed_b1_mf(&params).is_none());
+        assert!(full.take_mf_b1_probe(&params).is_none());
         let mut paired = receipt.clone();
         paired["mf_b_pts"] = json!(1);
         paired["probe_frames"] = json!(12);
@@ -755,7 +762,15 @@ mod tests {
         paired["live_probe"]["checked_packets"] = json!(4);
         paired["d3d11va_verified_frames"] = json!(4);
         let reordered = |value: &serde_json::Value| Opened { reorder: 1, ..session(value) };
-        assert!(reordered(&paired).confirmed_b1_mf(&params).is_some());
+        assert!(reordered(&paired).take_mf_b1_probe(&params).is_none());
+        paired["b1_probe"] = json!([[0,-1,"AQ=="],[2,0,"Ag=="],[1,1,"Aw=="],[3,2,"BA=="]]);
+        let mut opened = reordered(&paired);
+        assert!(opened.take_mf_b1_probe(&params).is_some());
+        assert!(opened.b1_requested());
+        assert!(opened.take_mf_b1_probe(&params).is_none());
+        let mut shifted = paired.clone();
+        shifted["b1_probe"][0][1] = json!(0);
+        assert!(reordered(&shifted).take_mf_b1_probe(&params).is_none());
         assert!(reordered(&paired).confirmed_probe("MF", &params, 8).is_none());
         for (field, value) in [
             ("mf_b_pts", json!(null)),
@@ -767,12 +782,12 @@ mod tests {
         ] {
             let mut bad = paired.clone();
             bad[field] = value;
-            assert!(reordered(&bad).confirmed_b1_mf(&params).is_none());
+            assert!(reordered(&bad).take_mf_b1_probe(&params).is_none());
         }
         paired["requested_rate"] = json!({"mode":"cbr","average_kbps":4000,"peak_kbps":4000,"buffer_kbits":4000,"driver_readback":false});
         assert!(reordered(&paired).matches_mf_rate(Some("cbr".as_ref()), &params));
         assert!(!reordered(&paired).matches_mf_rate(None, &params));
-        assert!(reordered(&paired).confirmed_b1_mf(&params).is_none());
+        assert!(reordered(&paired).take_mf_b1_probe(&params).is_none());
         assert!(session(&receipt).confirmed_compact_mf(&params).is_none());
         receipt["mf_compact"] = json!({"inputs":4,"readback":[480,270]});
         assert!(session(&receipt).confirmed_compact_mf(&params).is_some());
