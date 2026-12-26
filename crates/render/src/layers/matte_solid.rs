@@ -1,10 +1,11 @@
 //! A full-cover solid needs no source raster or isolated canvas. Its
 //! provider is still processed and placed by the ordinary matte renderer.
-use effectcraft_raster::{Px, Stored};
+use effectcraft_raster::{Pack, Px, Stored};
 use rayon::prelude::*;
 
 use super::{
-    Canvas, Coverage, EvalCtx, Image, Layer, LayerSource, MatteKind, Region, Renderer, SourceWindow, apply_matte_pixel, cache, color::PxRect, covers_canvas,
+    Arc, Buf, Canvas, Coverage, EvalCtx, Image, Layer, LayerSource, Mat3, MatteKind, Placement, PlacementBlend, Region, Renderer, SourceWindow,
+    apply_matte_pixel, cache, color::PxRect, covers_canvas, vec2,
 };
 
 impl Renderer<'_> {
@@ -45,6 +46,39 @@ impl Renderer<'_> {
         let area = if inverted || layer.blend_mode.is_stencil() { view } else { mask.rect().intersect(view) };
         if !layer.preserve_transparency && (area.x0 == area.x1 || area.y0 == area.y1) {
             return Some(Region::Empty);
+        }
+        // The deferred compositor can carry a small positive patch all
+        // the way to the movie sink without allocating even a byte canvas.
+        if !inverted
+            && !layer.preserve_transparency
+            && !layer.blend_mode.is_stencil()
+            && self.clip.is_none()
+            && self.pipe.levels == Some(255.0)
+            && (0.0..=1.0).contains(&opacity)
+            && mask.image.data.len() as u64 <= u64::from(size.0) * u64::from(size.1) / 8
+            && canvas.byte_rows(Pack::Premultiplied).is_some()
+        {
+            let mut img = mask.image;
+            img.data.par_iter_mut().with_min_len(4096).for_each(|q| {
+                let mut p = pixel;
+                apply_matte_pixel(&mut p, *q, kind);
+                *q = p;
+            });
+            let buf = Arc::new(Buf { img, offset: [0.0; 2], scale: 1.0 });
+            let placement = Placement {
+                matrices: vec![Mat3::translate(vec2(f64::from(x), f64::from(y)))],
+                sampling: effectcraft_raster::Sampling::Nearest,
+                seed: pl.seed,
+            };
+            let blend = PlacementBlend { mode: layer.blend_mode, opacity, quantize: self.pipe.levels };
+            if let Some(plan) = self.later((&buf, None), canvas, &placement, blend, Region::Rect(area)) {
+                if let Some(warp) = plan {
+                    canvas.draw(*warp);
+                }
+                return Some(Region::Empty);
+            }
+            canvas.image().blend_from_at(&buf.img, x, y, layer.blend_mode, opacity, pl.seed);
+            return Some(Region::Rect(area));
         }
         let fill = Fill { mask, kind, pixel, layer, opacity, inverted };
         // An empty positive provider still matters for Preserve if the

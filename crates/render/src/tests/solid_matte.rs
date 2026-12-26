@@ -68,12 +68,23 @@ fn a_moving_matte_on_a_solid_reaches_the_movie_byte_consumer() {
                 export.vector_failure = strict.then_some(&failure);
                 MASKED_SOURCE_BUILDS.set(0);
                 let actual = export.comp_frame_cpu_over_with(cid, t, bg, |rows| {
-                    let mut all = Vec::new();
+                    let mut all = vec![rows.background(); 200 * 100];
                     let mut pair = Vec::new();
+                    let mut touched = 0;
                     for j in 0..50 {
                         let cols = rows.draw_pair(j, &mut pair);
-                        assert_eq!(cols, 0..200);
-                        all.extend_from_slice(&pair);
+                        assert_eq!(pair.len(), 2 * cols.len());
+                        touched += pair.len();
+                        for row in 0..2 {
+                            let dst = (2 * j + row) * 200 + cols.start;
+                            let src = row * cols.len();
+                            all[dst..dst + cols.len()].copy_from_slice(&pair[src..src + cols.len()]);
+                        }
+                    }
+                    if matches!(kind, MatteKind::Alpha | MatteKind::Luma) {
+                        assert!(touched > 0 && touched < all.len() / 4, "sparse matte expanded to {touched} samples");
+                    } else {
+                        assert_eq!(touched, all.len(), "the inverted exterior remains visible");
                     }
                     Some(all.into_flattened())
                 });
