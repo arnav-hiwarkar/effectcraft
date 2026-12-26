@@ -1,4 +1,4 @@
-//! Average log ratios on the intersection of two decoded quality ranges.
+//! Average and peak log ratios on the intersection of two decoded quality ranges.
 //! Each point covers the same film, so the duration factor in bitrate cancels.
 
 #[derive(Clone)]
@@ -13,9 +13,17 @@ pub(super) struct Point {
 pub(super) struct Delta {
     pub low: f64,
     pub high: f64,
-    pub log_rate: f64,
-    pub peak: Peak,
-    pub log_speed: Option<f64>,
+    pub rate: Ratio,
+    pub time: Option<Ratio>,
+}
+
+// Both ratios are candidate / baseline. The worst speed is therefore
+// the reciprocal of the largest time ratio, even on nonmonotone timings.
+#[derive(Clone, Copy)]
+pub(super) struct Ratio {
+    pub mean_log: f64,
+    pub peak_log: f64,
+    pub peak_quality: f64,
 }
 
 pub(super) fn compare(base: &[Point], candidate: &[Point], plane: usize) -> Result<Delta, &'static str> {
@@ -40,21 +48,24 @@ pub(super) fn compare(base: &[Point], candidate: &[Point], plane: usize) -> Resu
             return Err("need four points from each encoder inside the common quality interval");
         }
     }
-    let mean = |curve: &[Segment]| integral(curve, low, high) / (high - low);
-    let bytes = |points: &[Point]| points.iter().map(|p| (p.bytes as f64).ln()).collect::<Vec<_>>();
+    let ratio = |left: Vec<f64>, right: Vec<f64>| {
+        let left = segments(&a, &left);
+        let right = segments(&b, &right);
+        let mean_log = (integral(&right, low, high) - integral(&left, low, high)) / (high - low);
+        if !mean_log.is_finite() {
+            return Err("non-finite integral");
+        }
+        let (peak_log, peak_quality) = peak_ratio(&left, &right)?;
+        Ok(Ratio { mean_log, peak_log, peak_quality })
+    };
+    let bytes = |points: &[Point]| points.iter().map(|p| (p.bytes as f64).ln()).collect();
     let time = |points: &[Point]| points.iter().map(|p| p.micros.map(|us| (us as f64).ln())).collect::<Option<Vec<_>>>();
-    let left = segments(&a, &bytes(base));
-    let right = segments(&b, &bytes(candidate));
-    let log_rate = mean(&right) - mean(&left);
-    let peak = peak_rate(&left, &right)?;
-    let log_speed = match (time(base), time(candidate)) {
-        (Some(left), Some(right)) => Some(mean(&segments(&a, &left)) - mean(&segments(&b, &right))),
+    let rate = ratio(bytes(base), bytes(candidate))?;
+    let time = match (time(base), time(candidate)) {
+        (Some(left), Some(right)) => Some(ratio(left, right)?),
         _ => None,
     };
-    if !log_rate.is_finite() || log_speed.is_some_and(|s| !s.is_finite()) {
-        return Err("non-finite integral");
-    }
-    Ok(Delta { low, high, log_rate, peak, log_speed })
+    Ok(Delta { low, high, rate, time })
 }
 
 // Shape-preserving cubic Hermite interpolation. Limit the one-sided
@@ -127,16 +138,11 @@ fn integral(curve: &[Segment], low: f64, high: f64) -> f64 {
     sum
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Peak {
-    pub quality: f64,
-    pub log_rate: f64,
-}
-
-// Sweep the union of knots. The log rate ratio is cubic on each common
+// Sweep the union of knots. The log ratio is cubic on each common
 // interval, so checking knots alone (or a fixed grid) can miss its maximum.
-fn peak_rate(mut base: &[Segment], mut candidate: &[Segment]) -> Result<Peak, &'static str> {
-    let mut peak = Peak { quality: 0.0, log_rate: f64::NEG_INFINITY };
+fn peak_ratio(mut base: &[Segment], mut candidate: &[Segment]) -> Result<(f64, f64), &'static str> {
+    let mut peak = f64::NEG_INFINITY;
+    let mut quality = 0.0;
     while let (Some(a), Some(b)) = (base.first(), candidate.first()) {
         let low = a.start.max(b.start);
         let high = a.end.min(b.end);
@@ -146,9 +152,10 @@ fn peak_rate(mut base: &[Segment], mut candidate: &[Segment]) -> Result<Peak, &'
             let [constant, linear, quadratic, cubic] = std::array::from_fn(|i| right[i] - left[i]);
             let mut check = |t: f64| {
                 if (0.0..=1.0).contains(&t) {
-                    let log_rate = constant + t * (linear + t * (quadratic + t * cubic));
-                    if log_rate > peak.log_rate {
-                        peak = Peak { quality: low + t * (high - low), log_rate };
+                    let value = constant + t * (linear + t * (quadratic + t * cubic));
+                    if value > peak {
+                        peak = value;
+                        quality = low + t * (high - low);
                     }
                 }
             };
@@ -157,7 +164,7 @@ fn peak_rate(mut base: &[Segment], mut candidate: &[Segment]) -> Result<Peak, &'
             // Solve 3d t² + 2c t + b = 0 without cancellation in the small root.
             let discriminant = quadratic * quadratic - 3.0 * cubic * linear;
             if !discriminant.is_finite() || !constant.is_finite() {
-                return Err("non-finite rate curve");
+                return Err("non-finite fitted curve");
             }
             if discriminant > 0.0 {
                 let q = -quadratic - discriminant.sqrt().copysign(quadratic);
@@ -174,10 +181,10 @@ fn peak_rate(mut base: &[Segment], mut candidate: &[Segment]) -> Result<Peak, &'
             candidate = &candidate[1..];
         }
     }
-    if !peak.log_rate.is_finite() {
-        return Err("non-finite peak rate");
+    if !peak.is_finite() {
+        return Err("non-finite peak ratio");
     }
-    Ok(peak)
+    Ok((peak, quality))
 }
 
 #[cfg(test)]
@@ -194,8 +201,8 @@ mod tests {
         let b = ladder(&[1, 2, 4, 5, 7], 3, 100);
         let result = compare(&a, &b, 0).unwrap();
         assert!(result.low > a[0].quality[0] && result.high < b[4].quality[0]);
-        assert!((result.log_rate.exp() - 0.75).abs() < 1e-10);
-        assert!((result.log_speed.unwrap().exp() - 3.0).abs() < 1e-10);
+        assert!((result.rate.mean_log.exp() - 0.75).abs() < 1e-10);
+        assert!(((-result.time.unwrap().mean_log).exp() - 3.0).abs() < 1e-10);
     }
 
     #[test]
@@ -230,9 +237,9 @@ mod tests {
         let a = points(&[-12, 8, 21, 33, 49, 62], &[90, 170, 330, 540, 790, 1110]);
         let b = points(&[-8, 7, 25, 31, 43, 56, 71], &[74, 155, 290, 410, 580, 855, 1390]);
         let result = compare(&a, &b, 4).unwrap();
-        assert!((100.0 * result.log_rate.exp_m1() + 15.187718995202552).abs() < 1e-10);
+        assert!((100.0 * result.rate.mean_log.exp_m1() + 15.187718995202552).abs() < 1e-10);
         // Independently maximize the same two SciPy splines over the intersection.
-        assert!((100.0 * result.peak.log_rate.exp_m1() + 5.096793384387272).abs() < 1e-9);
-        assert!((result.peak.quality - 7.56069079).abs() < 1e-6);
+        assert!((100.0 * result.rate.peak_log.exp_m1() + 5.096793384387272).abs() < 1e-9);
+        assert!((result.rate.peak_quality - 7.56069079).abs() < 1e-6);
     }
 }
