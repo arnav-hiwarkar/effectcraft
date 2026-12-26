@@ -7,10 +7,26 @@ python3 $D/gen.py $BENCH/cli-base
 case $1 in
 gpu-lost|gpu-same|gpu-regions)
   one() { # BUILD SCENE FORMAT EXT [ARGS]
-    b=$1 p=$2 f=$3 e=$4; shift 4; S=(--project $BENCH/proj/$p.ecproj --comp Main); [ $p = demo ] && S=(--demo --comp "EffectCraft Intro")
-    rm -rf $BENCH/out/g; mkdir $BENCH/out/g; o=f.$e; [ $e = png ] && o='f_[#####].png'
-    EFFECTCRAFT_RQ_RENDERER=gpu RUST_LOG=warn,effectcraft_gpu=debug,effectcraft_export=info timeout 1200 $BENCH/cli-$b render --gpu "${S[@]}" --out "$BENCH/out/g/$o" --format $f "$@" > /tmp/g.log 2>&1
-    echo "$b $p $f $* $(cat $BENCH/out/g/* | sha256sum | cut -c1-12) lost $(grep -c 'retired$' /tmp/g.log) | $(grep -o 'gpu transfers.*' /tmp/g.log | tail -1) | $(grep -o 'gpu regions.*' /tmp/g.log | tail -1) | $(grep -o '[0-9]* GPU frame(s)' /tmp/g.log | head -1) | $(grep -o 'timing: .*' /tmp/g.log | tail -1 | cut -c1-260)"
+    local b=$1 p=$2 f=$3 e=$4 o file digest
+    local -a S
+    shift 4
+    S=(--project "$BENCH/proj/$p.ecproj" --comp Main)
+    [ "$p" = demo ] && S=(--demo --comp "EffectCraft Intro")
+    rm -rf "${BENCH:?}/out/g" && mkdir "$BENCH/out/g" || exit 1
+    o=f.$e
+    [ "$e" = png ] && o='f_[#####].png'
+    if ! EFFECTCRAFT_RQ_RENDERER=gpu RUST_LOG=warn,effectcraft_gpu=debug,effectcraft_export=info timeout 1200 "$BENCH/cli-$b" render --gpu "${S[@]}" --out "$BENCH/out/g/$o" --format "$f" "$@" > /tmp/g.log 2>&1; then
+      tail -20 /tmp/g.log >&2
+      exit 1
+    fi
+    for file in "$BENCH/out/g/"*; do
+      if [ ! -s "$file" ]; then
+        echo "Missing or empty $b $p $f output" >&2
+        exit 1
+      fi
+    done
+    digest=$(set -o pipefail; cat "$BENCH/out/g/"* | sha256sum | cut -c1-12) || exit 1
+    echo "$b $p $f $* $digest lost $(grep -c 'retired$' /tmp/g.log) | $(grep -o 'gpu transfers.*' /tmp/g.log | tail -1) | $(grep -o 'gpu regions.*' /tmp/g.log | tail -1) | $(grep -o '[0-9]* GPU frame(s)' /tmp/g.log | head -1) | $(grep -o 'timing: .*' /tmp/g.log | tail -1 | cut -c1-260)"
     grep -iE 'error|panic' /tmp/g.log | cut -c1-240 | head -2; }
   case $1 in
   gpu-lost) for rep in $(seq 15); do one before moving8 h264 mp4; one gpu moving8 h264 mp4; done;;
