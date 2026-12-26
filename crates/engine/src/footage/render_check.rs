@@ -84,17 +84,29 @@ fn sounding(f: &Footage) -> bool {
 /// matte or an effect's layer input. Follow static and keyed layer references from the layers
 /// the renderer can draw, including environment imagery and light sources.
 fn picture_layers(comp: &Comp) -> BTreeSet<LayerId> {
+    // Plain stacks and the first few references need no map. On long chains,
+    // keep the same first match as Comp::layer, even for duplicate IDs.
+    let mut indices = None;
+    let mut linear_left = 8usize;
+    let mut lookup = |id| {
+        if comp.layers.len() < 64 || linear_left > 0 {
+            linear_left = linear_left.saturating_sub(1);
+            return comp.layer(id);
+        }
+        let positions = indices.get_or_insert_with(|| comp.layer_indices());
+        comp.layers.get(*positions.get(&id)?)
+    };
     let mut pending: Vec<_> = comp.layers.iter().filter(|l| l.switches.video || l.environment).collect();
     let mut seen = BTreeSet::new();
     while let Some(layer) = pending.pop() {
         if !seen.insert(layer.id) {
             continue;
         }
-        if let Some(matte) = layer.track_matte.and_then(|m| comp.layer(m.layer)) {
+        if let Some(matte) = layer.track_matte.and_then(|m| lookup(m.layer)) {
             pending.push(matte);
         }
         layer.props.visit_props(&mut |p| {
-            pending.extend(std::iter::once(&p.value).chain(p.keys.iter().map(|k| &k.value)).filter_map(|v| comp.layer(LayerId(v.as_layer()?))));
+            pending.extend(std::iter::once(&p.value).chain(p.keys.iter().map(|k| &k.value)).filter_map(|v| lookup(LayerId(v.as_layer()?))));
         });
     }
     seen
@@ -353,4 +365,34 @@ impl Session {
             .map(|why| if why.contains(&f.path) { why } else { format!("{}: {why}", f.path) })
             .or_else(|| f.missing.then(|| missing_text(&f.path, key.proxy)))
     }
+}
+
+#[test]
+fn hidden_matte_chain_uses_the_first_duplicate_and_follows_keys_through_cycles() {
+    use effectcraft_keyframe::Keyframe;
+    use effectcraft_project::{MatteKind, Project, TrackMatte, build};
+    use effectcraft_time::{FrameRate, Tick};
+
+    let mut project = Project::default();
+    let mut comp = Comp::new(8, 8, FrameRate::new(24, 1), Tick::from_seconds_f64(1.0));
+    let matte = |id| Some(TrackMatte { layer: LayerId(id), kind: MatteKind::Alpha });
+    for id in 1..=97 {
+        let mut layer = build::layer(&mut project, &comp, "Link", LayerSource::Shape, (8, 8), None);
+        layer.id = LayerId(id);
+        layer.switches.video = id == 1;
+        layer.track_matte = matte(id + 1);
+        if id == 95 {
+            layer.track_matte = matte(999);
+            layer.props.prop_mut("transform/opacity").unwrap().keys.push(Keyframe::new(Tick::ZERO, Value::Layer(Some(96))));
+        } else if id == 96 {
+            layer.track_matte = matte(1);
+        }
+        comp.layers.push(layer);
+    }
+    // Only the second layer with ID 95 points at 97. It must not win lookup.
+    let mut duplicate = comp.layer(LayerId(97)).unwrap().clone();
+    duplicate.id = LayerId(95);
+    duplicate.track_matte = matte(97);
+    comp.layers.push(duplicate);
+    assert_eq!(picture_layers(&comp), (1..=96).map(LayerId).collect::<BTreeSet<_>>());
 }
