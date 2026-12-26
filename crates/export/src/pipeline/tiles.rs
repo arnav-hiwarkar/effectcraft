@@ -11,7 +11,7 @@ use effectcraft_raster::{Image, dither_over_at, over_pixel, uniform_dither_over}
 use effectcraft_render::color::Pipe;
 
 use super::{Cx, Last, Proof};
-use crate::cert::{Card, cards};
+use crate::cert::{Card, Paint, cards};
 use crate::encode::{Input, Pixels};
 
 /// Byte-derived Ten and native Main10 have different rounding. Keep them
@@ -54,17 +54,29 @@ struct Grid {
 }
 
 impl Grid {
+    // Two poses × 16 layers × two edges × two cuts, plus one interval.
+    const MAX_CELLS: usize = 129 * 129;
+
     fn new(w: u32, h: u32, old: &[Card], now: &[Card]) -> Self {
-        let axis = |end: u32, edges: fn(&Card) -> [u32; 2]| {
+        let axis = |end: u32, edges: fn(&Card) -> [u32; 2], varies: fn(&Card) -> bool| {
             let mut cuts = vec![0, end as usize / 2];
-            for edge in old.iter().chain(now).flat_map(edges) {
-                cuts.extend([(edge / 2) as usize, edge.div_ceil(2) as usize]);
+            for card in old.iter().chain(now) {
+                let bounds = edges(card);
+                for edge in bounds {
+                    cuts.extend([(edge / 2) as usize, edge.div_ceil(2) as usize]);
+                }
+                if varies(card) {
+                    cuts.extend((bounds[0] / 2) as usize..bounds[1].div_ceil(2) as usize);
+                }
             }
             cuts.sort_unstable();
             cuts.dedup();
             cuts
         };
-        Self { x: axis(w, |c| [c.rect.x0, c.rect.x1]), y: axis(h, |c| [c.rect.y0, c.rect.y1]) }
+        Self {
+            x: axis(w, |c| [c.rect.x0, c.rect.x1], |c| matches!(c.paint, Paint::Row(_))),
+            y: axis(h, |c| [c.rect.y0, c.rect.y1], |c| matches!(c.paint, Paint::Column(_))),
+        }
     }
 
     /// Each output cell has exactly the same four layer memberships as its
@@ -80,7 +92,12 @@ impl Grid {
                 for card in now.iter().rev() {
                     let r = card.rect;
                     if r.x0 <= x && x < r.x1 && r.y0 <= y && y < r.y1 {
-                        *pixel = if card.pixel[3] == 1.0 { card.pixel } else { pipe.quantize_px(over_pixel(*pixel, card.pixel)) };
+                        let src = match &card.paint {
+                            Paint::Flat(p) => *p,
+                            Paint::Row(row) => row[(x - r.x0) as usize],
+                            Paint::Column(column) => column[(y - r.y0) as usize],
+                        };
+                        *pixel = if src[3] == 1.0 { src } else { pipe.quantize_px(over_pixel(*pixel, src)) };
                     }
                 }
             }
@@ -111,7 +128,7 @@ impl Grid {
         // Cap the Cartesian product before allocating, even for disjoint
         // one-pixel strips. Dense dither belongs on the regular renderer.
         let canvas = self.x.last()?.checked_mul(*self.y.last()?)?;
-        if cols.checked_mul(rows)? > (canvas / 4).min(16_641) {
+        if cols.checked_mul(rows)? > (canvas / 4).min(Self::MAX_CELLS) {
             return None;
         }
         if cols == split_x.len() && rows == split_y.len() {
@@ -147,6 +164,11 @@ impl Grid {
     fn convert(cx: &Cx<'_>, comp: &Comp, old: Option<&[Card]>, now: &[Card], mode: Mode, input: Input) -> Option<(Self, Pixels)> {
         let pipe = Pipe::of(&cx.project.settings);
         let mut grid = Self::new(comp.width, comp.height, old.unwrap_or_default(), now);
+        // A direction change across a cut can split both axes. Bound
+        // the product before creating even the first compact picture.
+        if (grid.x.len() - 1).checked_mul(grid.y.len() - 1)? > Self::MAX_CELLS {
+            return None;
+        }
         let mut img = grid.image(now, pipe);
         let small = if matches!(mode, Mode::Dithered(_)) {
             let prior = old.map(|cards| grid.image(cards, pipe));

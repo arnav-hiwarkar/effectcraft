@@ -384,12 +384,39 @@ fn movie_plan<'a>(job: &'a Job<'_>, comp: &Comp) -> Option<ExportPlan<'a>> {
     (plan.requested_size() == size && plan.coded_size() == size && plan.render_depth() == BitDepth::Bpc8).then_some(plan)
 }
 
-/// One uniform source in top-to-bottom order. Quantize the solid before
-/// applying opacity, then quantize again only after blending into the canvas.
-#[derive(Clone, Copy, PartialEq)]
+/// Layer samples after project-depth effects and before normal blending.
+/// Strips use source coordinates and must be fully inside the canvas.
+#[derive(PartialEq)]
+pub(crate) enum Paint {
+    Flat([f32; 4]),
+    Row(Vec<[f32; 4]>),
+    Column(Vec<[f32; 4]>),
+}
+
+#[derive(PartialEq)]
 pub(crate) struct Card {
     pub rect: PxRect,
-    pub pixel: [f32; 4],
+    pub paint: Paint,
+}
+
+/// Only a standalone ramp. Check all parameters before evaluating any,
+/// including those of inactive sources. The renderer checks the actual
+/// direction, shape and scatter separately at every sampled time.
+fn ramp_stack(layer: &Layer) -> bool {
+    let Some(fx) = layer.effects() else { return false };
+    let [node] = fx.children.as_slice() else { return false };
+    let Some(g) = node.as_group() else { return false };
+    layer.switches.effects
+        && g.enabled
+        && matches!(&g.kind, GroupKind::Effect { effect } if effect == "ec.generate.gradientramp")
+        && g.children.len() == 7
+        && ["start", "end"].iter().all(|id| g.get(id).is_some_and(|p| keys(p, |v| matches!(v, Value::Vec2(c) if c.iter().all(|x| x.is_finite())))))
+        && ["startColor", "endColor"].iter().all(|id| {
+            g.get(id).is_some_and(|p| keys(p, |v| matches!(v, Value::Color(c) if c.iter().all(|x| (0.0..=1.0).contains(x)))))
+        })
+        && g.get("shape").is_some_and(|p| keys(p, |v| matches!(v, Value::Enum(0))))
+        && g.get("scatter").is_some_and(|p| keys(p, |v| matches!(v, Value::Scalar(x) if *x == 0.0)))
+        && g.get("blend").is_some_and(|p| keys(p, |v| matches!(v, Value::Scalar(x) if (0.0..=100.0).contains(x))))
 }
 
 /// The affine certificate compares a limited set of properties across time.
@@ -435,18 +462,23 @@ pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], r
     let mut renderer = cx.renderer_on(crate::JobRenderer::Cpu);
     renderer.reads = reads;
     renderer.expr = None;
-    // Keep one-pixel effect results out of a queue's caches and this job's effect plan.
+    // Keep compact results out of a queue's caches and this job's effect plan.
     renderer.cache = None;
     renderer.effect_plan = None;
     let pipe = Pipe::of(&cx.project.settings);
     let mut sources = Vec::with_capacity(comp.layers.len());
+    let mut has_ramp = false;
     for (i, layer) in comp.layers.iter().enumerate() {
-        if comp.layers.iter().take(i).any(|l| l.id == layer.id) || !uniform_stack(layer) {
+        let ramp = ramp_stack(layer);
+        // One strip per pose bounds retained samples across the batch.
+        let allowed = if ramp { !has_ramp } else { uniform_stack(layer) };
+        if !allowed || comp.layers.iter().take(i).any(|l| l.id == layer.id) {
             return None;
         }
+        has_ramp |= ramp;
         let source = Source::solid(job, layer, true)?;
         let [r, g, b] = source.color;
-        sources.push((source, pipe.quantize_px([r, g, b, 1.0])));
+        sources.push((source, pipe.quantize_px([r, g, b, 1.0]), ramp));
     }
     let mut poses = Vec::with_capacity(frames.len() + 1);
     for index in previous.into_iter().chain(frames.iter().copied()) {
@@ -456,7 +488,7 @@ pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], r
         }
         let ctx = renderer.eval_ctx(job.comp, t)?;
         let mut pose = Vec::with_capacity(sources.len());
-        for (source, color) in &sources {
+        for (source, color, ramp) in &sources {
             if source.layer.is_active_at(t) {
                 let (rect, opacity) = source.placement(&ctx, canvas)?;
                 if !(0.0..=1.0).contains(&opacity) {
@@ -464,15 +496,8 @@ pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], r
                 }
                 let opacity = opacity as f32;
                 if opacity > 0.0 && inside(rect, canvas) {
-                    let mut pixel = *color;
-                    if !source.layer.effects()?.children.is_empty() {
-                        pixel = renderer.uniform_effect_pixel(&ctx, source.layer, pixel)?;
-                        // Keep the same finite, opaque input contract as a plain solid.
-                        if pixel[3] != 1.0 || !pixel.iter().all(|v| (0.0..=1.0).contains(v)) {
-                            return None;
-                        }
-                    }
-                    pose.push(Card { rect, pixel: pixel.map(|v| v * opacity) });
+                    let paint = source.paint(&renderer, &ctx, rect, *color, opacity, *ramp)?;
+                    pose.push(Card { rect, paint });
                 }
             }
         }
@@ -837,6 +862,26 @@ impl<'a> Source<'a> {
         }
         source.amount = pointwise_stack(layer, hash)?;
         Some(source)
+    }
+
+    fn paint(&self, renderer: &effectcraft_render::Renderer, ctx: &EvalCtx, rect: PxRect, color: [f32; 4], opacity: f32, ramp: bool) -> Option<Paint> {
+        let fade = |pixel: [f32; 4]| (pixel[3] == 1.0 && pixel.iter().all(|v| (0.0..=1.0).contains(v))).then(|| pixel.map(|v| v * opacity));
+        if ramp {
+            if (rect.x1 - rect.x0, rect.y1 - rect.y0) != self.size {
+                return None;
+            }
+            let mut strip = renderer.solid_ramp_strip(ctx, self.layer, color)?;
+            for p in &mut strip.data {
+                *p = fade(*p)?;
+            }
+            return match (strip.width, strip.height) {
+                (w, 1) if w == self.size.0 && strip.data.len() == w as usize => Some(Paint::Row(strip.data)),
+                (1, h) if h == self.size.1 && strip.data.len() == h as usize => Some(Paint::Column(strip.data)),
+                _ => None,
+            };
+        }
+        let pixel = if self.layer.effects()?.children.is_empty() { color } else { renderer.uniform_effect_pixel(ctx, self.layer, color)? };
+        Some(Paint::Flat(fade(pixel)?))
     }
 
     fn placement(&self, ctx: &EvalCtx<'_>, canvas: PxRect) -> Option<(PxRect, f64)> {
