@@ -95,7 +95,7 @@ impl VideoAdapter {
     #[cfg(not(target_os = "linux"))]
     fn software(api: &str, _: &str) -> Option<Result<Self, String>> {
         let name = api.split('@').next().unwrap_or(api);
-        let known = ["svt-av1", "aom-av1", "kvazaar", "svt-shm-p4", "svt-shm-p6", "svt-shm-p8", "svt-shm-p10"].iter().any(|n| n.eq_ignore_ascii_case(name));
+        let known = ["svt-av1", "svt-av1-grain8", "aom-av1", "kvazaar", "svt-shm-p4", "svt-shm-p6", "svt-shm-p8", "svt-shm-p10"].iter().any(|n| n.eq_ignore_ascii_case(name));
         known.then(|| Err("installed software encoders run on Linux only".into()))
     }
 
@@ -157,7 +157,7 @@ impl std::str::FromStr for VideoAdapter {
         let provider = if api.eq_ignore_ascii_case("vt") {
             VideoProvider::VideoToolbox
         } else {
-            VideoProvider::advertised(api).ok_or("expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, aom-av1 or kvazaar for the video helper")?
+            VideoProvider::advertised(api).ok_or("expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, aom-av1 or kvazaar for the video helper")?
         };
         let mut adapter = Self::at(provider, path.into())?;
         adapter.translate = base.is_some();
