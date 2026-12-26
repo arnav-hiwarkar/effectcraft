@@ -641,7 +641,50 @@ mod tests {
     }
 
     #[test]
-    fn one_fractional_sample_or_coordinate_dependent_dither_declines_the_batch() {
+    fn sparse_dither_preserves_canvas_coordinates_and_erases_old_noise_on_a_cut() {
+        let rate = FrameRate::FPS_25;
+        let mut project = Project::default();
+        let mut comp = Comp::new(96, 48, rate, rate.tick_of(4));
+        comp.background = [0.0; 3];
+        // At (26, 10) the first cell rounds entirely to black, while
+        // later cells of the same card have lit pixels. Comparing only
+        // that first cell on the cut to black would leave a ghost.
+        let solid = Solid { width: 12, height: 8, color: [0.25 / 255.0; 3], pixel_aspect: 1.0 };
+        let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+        let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (12, 8), None);
+        card.out_point = rate.tick_of(2);
+        card.props.prop_mut("transform/position").unwrap().keys = vec![
+            Keyframe::new(Tick::ZERO, Value::Vec3([32.0, 14.0, 0.0])),
+            Keyframe::new(rate.tick_of(1), Value::Vec3([63.0, 25.0, 0.0])),
+        ];
+        comp.layers.push(card);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let order = [0, 2, 1, 1, 0];
+        for color_depth in [ColorDepth::Bpc16, ColorDepth::Bpc32] {
+            let settings = RenderSettings { color_depth, ..Default::default() };
+            let job = job(&project, id, &settings, &output);
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            let mut full = cx.renderer();
+            full.cache = None;
+            for codes in [Codes420::Eight, Codes420::EightMean, Codes420::Ten] {
+                let input = Input::Yuv420(codes.into());
+                let (_, pictures) = cx.tile_movie(comp, &order, None, (Channels::Rgb, comp.width, comp.height), input).unwrap();
+                assert!(!Arc::ptr_eq(&pictures[0], &pictures[1]));
+                assert!(Arc::ptr_eq(&pictures[2], &pictures[3]));
+                for (k, actual) in order.into_iter().zip(pictures) {
+                    let img = full.comp_frame(id, rate.tick_of(k as i64));
+                    let expected = input.pack(&cx, comp, &img, Channels::Rgb, comp.width, comp.height);
+                    let (Pixels::Yuv420(_, got), Pixels::Yuv420(_, want)) = (actual.as_ref(), expected) else { panic!() };
+                    assert_eq!(*got, want, "depth {color_depth:?}, codes {codes:?}, frame {k}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_fractional_sample_or_dense_dither_declines_the_batch() {
         let (mut project, id) = scene(BitDepth::Bpc32);
         let settings = RenderSettings::default();
         let output = OutputModule::for_format(OutputFormat::Hevc);
