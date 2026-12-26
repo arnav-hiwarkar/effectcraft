@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use effectcraft_export::shot::quality::{Measurement, Recipe, Scores, Target, search};
+use effectcraft_export::shot::quality::{Measurement, Probe, Recipe, Scores, Target, search};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -93,20 +93,28 @@ impl Clip {
         Ok(())
     }
 
-    fn probe(&self, samples: &[sample::Window], recipe: Recipe, root: &Path) -> Result<Measurement> {
-        let mut result = Measurement { shots: Vec::new(), encode: Duration::ZERO, bytes: 0 };
+    fn probe(&self, samples: &[sample::Window], recipe: Recipe, root: &Path) -> Result<Probe> {
+        let mut measured = Vec::with_capacity(samples.len());
+        let mut encode = Duration::ZERO;
+        let mut bytes = 0;
         for sample in samples {
             let dir = tempfile::tempdir_in(root)?;
             let trial = self.run(&sample.raw, sample.frames, recipe, dir.path())?;
             let mut frames = trial.frames;
             let scores = Scores::pool(&mut frames).ok_or("missing sample scores")?;
             println!("probe {recipe:?} start={} frames={} {scores:?}", sample.start, sample.frames);
-            result.shots.push(scores);
-            result.encode += trial.encode;
-            result.bytes += trial.bytes;
+            measured.push((sample.start, scores));
+            encode += trial.encode;
+            bytes += trial.bytes;
+            if !self.target.meets(scores) && measured.len() < samples.len() {
+                println!("rejected {recipe:?} after {}/{} samples encode_us={}", measured.len(), samples.len(), encode.as_micros());
+                return Ok(Probe::FailedShot(scores));
+            }
         }
-        println!("probe {recipe:?} encode_us={} bytes={}", result.encode.as_micros(), result.bytes);
-        Ok(result)
+        measured.sort_unstable_by_key(|&(start, _)| start);
+        let shots = measured.into_iter().map(|(_, scores)| scores).collect();
+        println!("probe {recipe:?} encode_us={} bytes={bytes}", encode.as_micros());
+        Ok(Probe::Complete(Measurement { shots, encode, bytes }))
     }
 
     fn tune(&self, baseline: Duration, destination: &Path) -> Result<()> {
@@ -125,7 +133,13 @@ impl Clip {
         let (movie, shots) = self.pool(trial.frames, "winner")?;
         let full = Measurement { shots, encode: trial.encode, bytes: trial.bytes };
         let elapsed = start.elapsed();
-        println!("full encode_us={} bytes={} through_verification_us={} baseline_us={}", full.encode.as_micros(), full.bytes, elapsed.as_micros(), baseline.as_micros());
+        println!(
+            "full encode_us={} bytes={} through_verification_us={} baseline_us={}",
+            full.encode.as_micros(),
+            full.bytes,
+            elapsed.as_micros(),
+            baseline.as_micros()
+        );
         pick.verify(self.target, movie, &full, baseline, search_time, elapsed)?;
         fs::hard_link(dir.path().join("encoded.mp4"), destination)?;
         println!("Published silent AV1 sample-search result {:?} total_us={}", pick.recipe, start.elapsed().as_micros());

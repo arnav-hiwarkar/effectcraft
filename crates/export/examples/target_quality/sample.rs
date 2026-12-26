@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use super::{Clip, Result};
 
 pub(super) struct Window {
+    activity: u64,
     pub start: usize,
     pub frames: usize,
     pub raw: PathBuf,
@@ -40,8 +41,11 @@ impl Clip {
             if io::copy(&mut source.by_ref().take(size), &mut File::create(&raw)?)? != size {
                 return Err("short reference window".into());
             }
-            windows.push(Window { start, frames, raw });
+            windows.push(Window { activity: best.0, start, frames, raw });
         }
+        // Expensive or difficult shots may reject a recipe early. Restore
+        // chronological order before reporting any complete prediction.
+        windows.sort_by_key(|w| std::cmp::Reverse(w.activity));
         Ok(windows)
     }
 

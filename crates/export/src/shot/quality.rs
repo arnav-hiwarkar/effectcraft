@@ -19,7 +19,7 @@ pub struct Scores {
 }
 
 impl Scores {
-    /// Supply every frame once in presentation order. The slice is reordered.
+    /// Supply every frame once. Pooling is order-independent and reorders the slice.
     pub fn pool(frames: &mut [f64]) -> Option<Self> {
         if frames.is_empty() || frames.iter().any(|x| !(0.0..=100.0).contains(x)) {
             return None;
@@ -61,6 +61,14 @@ pub struct Measurement {
     pub bytes: u64,
 }
 
+/// A single measured failure is sufficient to reject a recipe. Only a
+/// complete measurement can win or supply an exact interpolation margin.
+#[derive(Debug)]
+pub enum Probe {
+    Complete(Measurement),
+    FailedShot(Scores),
+}
+
 #[derive(Debug)]
 pub struct Pick {
     pub recipe: Recipe,
@@ -80,13 +88,17 @@ pub enum SearchError<E> {
 /// Two anchors per preset, plus at most one interpolated probe for a
 /// crossing. Never promote an interpolated score. Evaluate both anchors even
 /// if the cheaper one passes, since quality and time can be nonmonotone.
-pub fn search<E>(target: Target, shots: usize, mut probe: impl FnMut(Recipe) -> Result<Measurement, E>) -> Result<Pick, SearchError<E>> {
+pub fn search<E>(target: Target, shots: usize, mut probe: impl FnMut(Recipe) -> Result<Probe, E>) -> Result<Pick, SearchError<E>> {
     if shots == 0 {
         return Err(SearchError::Incomplete);
     }
     let mut best: Option<Pick> = None;
     let mut measure = |recipe: Recipe| {
-        let sample = probe(recipe).map_err(SearchError::Probe)?;
+        let sample = match probe(recipe).map_err(SearchError::Probe)? {
+            Probe::Complete(sample) => sample,
+            Probe::FailedShot(scores) if valid(&scores) && !target.meets(scores) => return Ok(None),
+            Probe::FailedShot(_) => return Err(SearchError::Incomplete),
+        };
         if sample.shots.len() != shots || sample.encode.is_zero() || sample.bytes == 0 || !sample.shots.iter().all(valid) {
             return Err(SearchError::Incomplete);
         }
@@ -94,21 +106,27 @@ pub fn search<E>(target: Target, shots: usize, mut probe: impl FnMut(Recipe) -> 
         if margin >= 0.0 && best.as_ref().is_none_or(|p| (sample.encode, sample.bytes) < (p.sample.encode, p.sample.bytes)) {
             best = Some(Pick { recipe, sample });
         }
-        Ok(margin)
+        Ok(Some(margin))
     };
     for preset in [10, 8, 6] {
         let a = measure(Recipe { preset, crf: 24 })?;
         let b = measure(Recipe { preset, crf: 36 })?;
-        if (a >= 0.0) != (b >= 0.0) {
-            let crf = (24.0 + 12.0 * a / (a - b)).round().clamp(25.0, 35.0) as u8;
-            measure(Recipe { preset, crf })?;
+        if a.is_some_and(|v| v >= 0.0) != b.is_some_and(|v| v >= 0.0) {
+            let crf = match (a, b) {
+                (Some(a), Some(b)) => (24.0 + 12.0 * a / (a - b)).round().clamp(25.0, 35.0) as u8,
+                // A failed prefix only bounds the unknown minimum from above.
+                _ => 30,
+            };
+            let _ = measure(Recipe { preset, crf })?;
         }
     }
     best.ok_or(SearchError::NoMatch)
 }
 
 fn valid(scores: &Scores) -> bool {
-    [scores.mean, scores.p05, scores.worst_five].iter().all(|v| (0.0..=100.0).contains(v)) && scores.worst_five <= scores.p05 + 1e-9
+    [scores.mean, scores.p05, scores.worst_five].iter().all(|v| (0.0..=100.0).contains(v))
+        && scores.worst_five <= scores.p05 + 1e-9
+        && scores.worst_five <= scores.mean + 1e-9
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -163,3 +181,6 @@ impl Pick {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
