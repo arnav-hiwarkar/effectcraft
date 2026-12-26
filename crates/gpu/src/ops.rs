@@ -9,7 +9,7 @@ use effectcraft_raster::Sampling;
 use crate::context::{Enc, GpuImage, Params};
 
 mod shutter;
-pub(crate) use shutter::blend as blend_shutter;
+pub(crate) use shutter::{Isolation, blend as blend_shutter};
 
 /// Index of a blend mode in `BlendMode::ALL` (the kernels' mode numbers).
 pub fn mode_id(m: BlendMode) -> u32 {
@@ -149,6 +149,11 @@ fn blend_at(e: &mut Enc, dst: &GpuImage, (src, origin): (&GpuImage, [u32; 2]), m
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MATTE_PIXELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Multiply an isolated layer by its track matte.
 pub fn matte(e: &mut Enc, iso: &GpuImage, matte: &GpuImage, kind: MatteKind) -> GpuImage {
     let mut p = Params::default();
@@ -159,6 +164,8 @@ pub fn matte(e: &mut Enc, iso: &GpuImage, matte: &GpuImage, kind: MatteKind) -> 
         MatteKind::LumaInverted => 3,
     };
     let out = e.scratch(iso.width, iso.height);
+    #[cfg(test)]
+    MATTE_PIXELS.with(|count| count.set(count.get() + u64::from(out.width) * u64::from(out.height)));
     e.pixels("matte", &p, iso, Some(matte), &out, None);
     out
 }

@@ -86,7 +86,7 @@ pub(super) fn plan<'a>(job: &Cx<'a>, setup: &MovieSetup<'_>) -> Option<Holds<'a>
 /// Preserve the native grid for readers that estimate it from the median
 /// sample duration. Both edges are one frame, including the final sample.
 /// The centre carries all the remaining time in one stts delta.
-pub(super) fn spans(length: u8) -> [u8; 3] {
+pub(super) fn spans(length: u32) -> [u32; 3] {
     match length {
         0 | 1 => [length, 0, 0],
         2 => [1, 1, 0],
@@ -94,10 +94,10 @@ pub(super) fn spans(length: u8) -> [u8; 3] {
     }
 }
 
-// Shared by the fragmented writer's announced sample count and emission.
-// The planner limits each interval to 8..=64 frames, except a short tail.
-fn intervals(length: u32, group: u32) -> impl Iterator<Item = u8> {
-    (0..length).step_by(group as usize).map(move |start| (length - start).min(group) as u8)
+// Both the checkpoint and the writer must split long holds at the same
+// seek boundaries, even when one proof bridges multiple classification windows.
+fn seek_groups(length: u32, group: u32) -> impl Iterator<Item = u32> {
+    (0..length).step_by(group as usize).map(move |start| group.min(length - start))
 }
 
 fn check_renderer(job: &Cx<'_>) -> Result<()> {
@@ -141,7 +141,7 @@ impl Holds<'_> {
         options.movie_timescale = movie_ts;
         // A fragment checkpoint counts coded samples, not presentation
         // ticks. Use precisely the spans that will be handed to the muxer.
-        let expected = self.lengths.iter().flat_map(|&n| intervals(n, self.group)).flat_map(spans).filter(|&n| n != 0).count() as u64;
+        let expected = self.lengths.iter().flat_map(|&n| seek_groups(n, self.group)).flat_map(spans).filter(|&n| n != 0).count() as u64;
         let mut mux: Writer = job.timed(Stage::Write, || fragment::Mux::new(&mut file, options, job.options.fragmented_mp4, expected).map_err(mux_err))?;
         let (video, mut audio) = tracks.add(job, comp, self.entry, None, &mut mux)?;
         let input = self.encoder.input(job.project.settings.bit_depth);
@@ -159,12 +159,12 @@ impl Holds<'_> {
                     fresh.insert(encode_pose(&mut self.encoder, job, comp, index, (w, h), input).await?)
                 }
             };
-            for shown in intervals(length, self.group) {
+            for shown in seek_groups(length, self.group) {
                 check_renderer(job)?;
                 audio.drain(job, &mut mux)?;
                 job.timed(Stage::Write, || -> Result<()> {
                     for count in spans(shown).into_iter().filter(|&n| n != 0) {
-                        let duration = u32::from(count).checked_mul(rate.den as u32).ok_or_else(|| enc("HEVC hold duration overflow"))?;
+                        let duration = count.checked_mul(rate.den as u32).ok_or_else(|| enc("HEVC hold duration overflow"))?;
                         let sample = WriteSample { data: &packet.data, duration, composition_offset: 0, is_sync: true };
                         mux.write_sample(video, sample).map_err(mux_err)?;
                         written += 1;
