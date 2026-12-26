@@ -244,8 +244,9 @@ impl<'a> Producer<'a> {
 
     pub(crate) fn for_frame(&self, pixels: &Pixels, index: u64) -> Option<Priors> {
         let (source, before) = self.translation.as_ref().and_then(|model| model.prior(index)).unzip();
+        let screen_pairs = self.pair_content.as_ref().and_then(|timeline| timeline.at(index)).map(Classes::screen_only);
         let repeated_rows = match pixels {
-            Pixels::Rgba(bytes) if probe(bytes, self.size, self.pair_content.as_ref().and_then(|timeline| timeline.at(index))) => Some(Confidence::Sampled),
+            Pixels::Rgba(bytes) if probe(bytes, self.size, screen_pairs) => Some(Confidence::Sampled),
             _ => None,
         };
         let mut search = search::plane(self, index, source.zip(before.flatten()));
@@ -308,17 +309,17 @@ fn stride(bytes: &[u8], (w, h): (u32, u32)) -> Option<usize> {
     (row != 0 && h > 1 && row.checked_mul(h as usize)? == bytes.len()).then_some(row)
 }
 
-fn probe(bytes: &[u8], size: (u32, u32), pairs: Option<Classes>) -> bool {
+fn probe(bytes: &[u8], size: (u32, u32), screen_pairs: Option<bool>) -> bool {
     let Some(row) = stride(bytes, size) else { return false };
     let n = row.min(64);
-    if let Some(classes) = pairs {
+    if let Some(screen) = screen_pairs {
         if size.1 < 4 || !size.1.is_multiple_of(2) {
             return false;
         }
         // Screen graphics often have long blank margins. Try a central pair
         // first. For texture, try the adjacent pair while the rows are hot.
         // A and B may differ in ABAB. The consumer still compares every byte.
-        let other = if classes.screen_only() { size.1 as usize / 4 } else { 1 };
+        let other = if screen { size.1 as usize / 4 } else { 1 };
         let offset = 2 * other * row;
         let x = (row - n) / 2;
         return [x, x + row].into_iter().all(|i| bytes[i..i + n] == bytes[offset + i..offset + i + n]);
@@ -337,4 +338,27 @@ pub(super) fn conversion_rows(bytes: &[u8], size: (u32, u32)) -> Option<std::ops
     let height = size.1 as usize;
     let bottom = rest.rev().take(height - start - 1).take_while(|r| *r == first).count();
     (start > 0 || bottom > 0).then_some(start..height - bottom)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::probe;
+
+    #[test]
+    fn vp9_candidates_can_alternate_and_screen_margins_do_not_hide_a_central_title() {
+        let size = (33, 8);
+        let row = size.0 as usize * 4;
+        let mut pair = vec![0; row * 2];
+        pair[row..].fill(255);
+        let mut bytes = pair.repeat(4);
+        assert!(!probe(&bytes, size, None));
+        assert!(probe(&bytes, size, Some(true)));
+        assert!(probe(&bytes, size, Some(false)));
+        bytes[4 * row + row / 2] = 1;
+        assert!(!probe(&bytes, size, Some(true)));
+        // The adjacent-pair probe can miss that change. Full verification
+        // remains mandatory in repeated_vp9_pair.
+        assert!(probe(&bytes, size, Some(false)));
+        assert!(!probe(&bytes[..bytes.len() - 1], size, Some(true)));
+    }
 }

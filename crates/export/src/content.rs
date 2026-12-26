@@ -329,3 +329,6 @@ impl Walk<'_, '_> {
         Some(())
     }
 }
+
+#[cfg(test)]
+mod tests;
