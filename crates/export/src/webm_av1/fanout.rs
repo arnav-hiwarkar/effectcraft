@@ -64,16 +64,26 @@ fn fresh(path: &str) -> bool {
 /// A private, complete file. Dropping it abandons the stage. No public name
 /// is created until the owner reaches this output in the queue.
 #[must_use]
-pub struct StagedWebm {
+pub struct StagedFile {
     written: Written,
     report: Option<Report>,
 }
 
-impl StagedWebm {
+/// Existing name for the AV1 WebM staging API.
+pub use StagedFile as StagedWebm;
+
+impl StagedFile {
+    pub(crate) fn open(report: Report) -> Result<(Out<'static>, Self)> {
+        let path = report.path.clone();
+        let mut stage = Self { written: Written::default(), report: Some(report) };
+        let file = stage.written.fresh_stream(&path)?;
+        Ok((file, stage))
+    }
+
     /// Use the queue slot's stop flag and ordinary failure diagnostic.
     pub fn publish_for(self, job: &Job<'_>) -> Result<Report> {
         if self.report.as_ref().is_none_or(|r| r.path != job.path) || job.sink.is_some() {
-            return Err(io("staged WebM destination does not match the queue slot"));
+            return Err(io("staged destination does not match the queue slot"));
         }
         let start = web_time::Instant::now();
         let result = self.publish(job.options.stop);
@@ -93,16 +103,16 @@ impl StagedWebm {
                 None => error,
             });
         }
-        self.report.take().ok_or_else(|| io("missing WebM report"))
+        self.report.take().ok_or_else(|| io("missing staged output report"))
     }
 }
 
-impl Drop for StagedWebm {
+impl Drop for StagedFile {
     fn drop(&mut self) {
         if self.report.is_some()
             && let Some(why) = self.written.remove()
         {
-            log::warn!("queue fanout could not remove a private WebM stage: {why}");
+            log::warn!("queue fanout could not remove a private output stage: {why}");
         }
     }
 }
@@ -129,8 +139,7 @@ impl Writer {
         let (head, size_pos, start) = webm_head(audio.duration_ms(rate, total), video, &audio);
         let (width, height) = output.output_size(comp, job.settings);
         let report = Report { path: path.into(), width, height, frames: total, audio: audio.enabled(), ..Default::default() };
-        let mut stage = StagedWebm { written: Written::default(), report: Some(report) };
-        let mut file = stage.written.fresh_stream(path)?;
+        let (mut file, stage) = StagedFile::open(report)?;
         file.write_all(&head).map_err(io)?;
         let soundtrack = audio.enabled().then_some((output.audio_channels, output.opus_bitrate_kbps, output.opus_application));
         Ok(Self { file, stage, audio, soundtrack, pending: None, size_pos, len: head.len() as u64 - start })
@@ -331,7 +340,7 @@ impl Av1Muxes for Batch<'_> {
     }
 }
 
-fn targets<'a>(
+pub(crate) fn targets<'a>(
     job: &Job<'_>,
     followers: &[(&'a OutputModule, &'a str)],
     total: u64,
@@ -347,7 +356,8 @@ fn targets<'a>(
         && options.hardware.is_none()
         // Cached MP4 samples also reach the packet muxes. A ladder needs
         // actual source images, which a cached WebM leader can skip.
-        && (options.kept.is_none() || job.output.format == OutputFormat::Av1)
+        // Kept::new never replays video for an audio-only job.
+        && (options.kept.is_none() || job.output.format == OutputFormat::Av1 || job.output.format.is_audio_only())
         && options.storage.is_none()
         && options.overflow.is_empty()
         && job.sink.is_none()

@@ -1,5 +1,5 @@
-//! Adjacent deliveries can share video packets, even with different soundtracks. Only the
-//! exporter writes the files and handles audio, progress and publication.
+//! Adjacent deliveries can share video packets or an audio-only mix.
+//! The exporter owns private stages and publishes them in queue order.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -31,6 +31,7 @@ pub(super) fn enabled(work: &Work) -> bool {
 pub(super) struct Stages {
     packets: bool,
     ladder: bool,
+    pcm: bool,
     pending: VecDeque<Publication>,
 }
 
@@ -39,6 +40,7 @@ impl Stages {
         Self {
             packets: std::env::var("EFFECTCRAFT_AV1_FANOUT").is_ok_and(|v| v == "1"),
             ladder: std::env::var("EFFECTCRAFT_AV1_LADDER").is_ok_and(|v| v == "1"),
+            pcm: std::env::var("EFFECTCRAFT_PCM_FANOUT").is_ok_and(|v| v == "1"),
             pending: VecDeque::new(),
         }
     }
@@ -61,12 +63,13 @@ impl Stages {
             }
             let result = publish(job);
             if let Ok(output) = &result {
-                log::info!("queue fanout published {} shared AV1 frames", output.frames);
+                log::info!("queue fanout published staged {} output ({} frames)", job.item.output.format.label(), output.frames);
             }
             return Some(result);
         }
         let enabled = match job.item.output.format {
             OutputFormat::Av1 => self.packets,
+            OutputFormat::Wav | OutputFormat::Aiff => self.pcm,
             OutputFormat::WebM => self.ladder && job.kept.is_none() && job.item.output.webm_codec == WebmVideoCodec::Av1,
             _ => false,
         };
@@ -82,6 +85,14 @@ impl Stages {
             self.pending = stages.into();
             leader
         }))
+    }
+}
+
+fn compatible_format(leader: &OutputModule, next: &OutputModule) -> bool {
+    if leader.format.is_audio_only() {
+        next.format.is_audio_only() && leader.audio_sample_rate == next.audio_sample_rate
+    } else {
+        next.format == OutputFormat::WebM && next.webm_codec == WebmVideoCodec::Av1
     }
 }
 
@@ -101,8 +112,7 @@ fn companions(outputs: &[PlannedOutput]) -> &[PlannedOutput] {
             || next.item.comp != item.comp
             || next.item.settings != item.settings
             || next.item.log != RenderLog::ErrorsOnly
-            || next.item.output.format != OutputFormat::WebM
-            || next.item.output.webm_codec != WebmVideoCodec::Av1
+            || !compatible_format(&item.output, &next.item.output)
         {
             break;
         }
