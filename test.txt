@@ -1,0 +1,172 @@
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:11:1
+   |
+11 | repository = "https://github.com/storytold/effectcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 1 warning
+    Updating crates.io index
+warning: profile package spec `filmcraft-av1` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+warning: profile package spec `filmcraft-dnx` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-dng`
+warning: profile package spec `filmcraft-h264` in profile `dev` did not match any packages
+warning: profile package spec `filmcraft-hevc` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-geom`
+warning: profile package spec `filmcraft-vp9` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+   Compiling effectcraft-geom v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/geom)
+   Compiling effectcraft-color v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/color)
+   Compiling effectcraft-segment v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/segment)
+   Compiling effectcraft-psd v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/psd)
+   Compiling effectcraft-keyframe v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/keyframe)
+   Compiling effectcraft-raster v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/raster)
+   Compiling effectcraft-model v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/model)
+   Compiling effectcraft-project v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/project)
+   Compiling effectcraft-path v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/path)
+   Compiling effectcraft-text v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/text)
+   Compiling effectcraft-track v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/track)
+   Compiling effectcraft-svg v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/svg)
+   Compiling effectcraft-effects v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/effects)
+   Compiling effectcraft-pdf v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/pdf)
+   Compiling effectcraft-render v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/render)
+   Compiling effectcraft-media v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/media)
+   Compiling effectcraft-export v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/export)
+    Finished `test` profile [unoptimized] target(s) in 2m 14s
+     Running unittests src/lib.rs (target/debug/build/effectcraft-export/3ee02f401a76fcf6/out/effectcraft_export-3ee02f401a76fcf6)
+
+running 125 tests
+test encode::tests::mov_window_keeps_errors_in_place_and_limits_large_frames ... ok
+test encode::tests::parallel_encodes_take_turns_with_renders_under_a_cpu_cap ... ok
+test encode::tests::mov_batch_holds_to_the_cpu_cap_across_windows ... ok
+test encode::tests::prores_samples_match_round_at_every_half_step_and_its_neighbours ... ok
+test encode::tests::mov_window_matches_serial_packets_in_frame_order ... ok
+test encode::tests::prores_planes_match_the_reference ... ok
+test encode::tests::yuv_of_primaries ... ok
+test exr_out::tests::chromaticities_are_written_only_when_given ... ok
+test encode::tests::yuv420_matches_the_reference ... ok
+test encode::tests::round_pos_is_round ... ok
+test exr_out::tests::half_clamps_over_range_samples_to_the_largest_half ... ok
+test exr_out::tests::short_data_is_padded_not_a_panic ... ok
+test exr_out::tests::the_default_matches_the_small_lossless_preset_byte_for_byte ... ok
+test encode::tests::an_audio_mux_write_counts_as_writing ... ok
+test exr_out::tests::every_compression_and_depth_round_trips ... ok
+test gop::tests::large_packets_pause_lookahead_and_worker_errors_reach_the_caller ... ok
+test gop::tests::only_independent_gops_that_fit_can_run_together ... ok
+test hevc_av1::tests::changing_gop_quantiser_preserves_bitrate_headers ... ok
+test hevc_av1::tests::codec_options_map_to_encoder_settings ... ok
+test gop::tests::late_complexity_is_paid_back_in_the_same_gops_on_every_pool ... ok
+test hevc_av1::tests::hevc_budget_counts_held_planes_once_and_every_packet ... ok
+test hevc_av1::tests::full_cells_match_the_same_pixels_with_an_odd_border ... ok
+test hevc_av1::tests::hevc_rejects_unbounded_or_incomplete_groups ... ok
+test hevc_av1::tests::hevc_stop_request_ends_the_replay_of_a_cached_prefix ... ok
+test hevc_av1::tests::ten_bit_half_codes_round_after_scaling ... ok
+test hevc_av1::tests::ten_bit_planes_scale_eight_bit_ones ... ok
+test out::diagnostic_goes_to_a_sink_outside_the_strict_budget ... ok
+test out::diagnostic_preserves_existing_log_access_and_refuses_read_only_logs ... ok
+test out::diagnostic_replaces_a_link_instead_of_writing_through_it ... ok
+test out::diagnostic_replacing_a_hard_linked_log_keeps_its_mode ... ok
+test out::storage::cleanup_tests::cancellation_removes_new_outputs_and_cleanup_directories ... ok
+test out::storage::cleanup_tests::cleanup_preparation_failure_prevents_frame_creation ... ok
+test out::storage::cleanup_tests::cleanup_preserves_an_occupied_recovery_slot ... ok
+test out::storage::cleanup_tests::cleanup_rechecks_the_file_taken_from_the_output_name ... ok
+test out::storage::cleanup_tests::cleanup_reports_each_unverifiable_path ... ok
+test out::storage::cleanup_tests::cleanup_uses_the_reserved_directory_after_a_move ... ok
+test out::storage::cleanup_tests::failed_publication_reports_new_frames_in_a_moved_directory ... ok
+test out::storage::cleanup_tests::failed_return_names_the_retained_successor_in_the_actual_directory ... ok
+test out::storage::cleanup_tests::final_cleanup_keeps_recovery_data_at_the_reported_path ... ok
+test out::storage::cleanup_tests::final_cleanup_leaves_no_reservations_in_shared_outputs_on_the_temp_volume ... ok
+test out::storage::cleanup_tests::final_cleanup_preserves_an_empty_successor_after_verification ... ok
+test out::storage::cleanup_tests::identity_failure_does_not_leave_a_frame_to_skip_on_retry ... ok
+test out::storage::cleanup_tests::identity_failure_does_not_remove_a_successor ... ok
+test out::storage::cleanup_tests::new_frames_reuse_one_private_cleanup_directory_per_folder ... ok
+test out::storage::cleanup_tests::replaced_cleanup_directory_is_never_reused_or_removed ... ok
+test out::storage::cleanup_tests::strict_replacement_refuses_hard_linked_outputs ... ok
+test out::storage::publication_keeps_an_in_place_edit_made_while_rendering ... ok
+test out::storage::publication_leaves_a_locked_file_alone ... ok
+test out::storage::publication_refuses_an_output_whose_name_moved ... ok
+test out::storage::rollback_keeps_an_in_place_edit_of_a_published_frame ... ok
+test out::storage::rollback_never_restores_through_a_hard_link ... ok
+test out::storage::rollback_retains_the_original_when_a_writer_holds_the_frame_lock ... ok
+test out::storage::rollback_undoes_a_partial_write_whatever_it_left ... ok
+test out::storage::stop_between_replacements_restores_the_previous_frames ... ok
+test out::storage::tests::a_folder_alias_reuses_the_lock_the_job_already_holds ... ok
+test out::storage::tests::a_refused_export_cannot_replace_the_owners_log ... ok
+test out::storage::tests::a_strict_job_keeps_other_exports_out_of_its_folders_until_it_ends ... ok
+test out::storage::tests::a_strict_job_still_refuses_a_folder_it_cannot_read_or_lock_for_another_reason ... ok
+test out::storage::tests::a_strict_job_still_writes_where_the_filesystem_cannot_lock_directories ... ok
+test out::storage::tests::cancellation_leaves_a_successor_of_a_new_file_alone ... ok
+test out::storage::tests::cleanup_accepts_shared_directory_modes ... ok
+test out::storage::tests::cleanup_moves_back_a_directory_that_took_the_output_name ... ok
+test out::storage::tests::diagnostic_new_log_honors_umask_and_caps_world_write ... ok
+test out::storage::tests::dropping_a_job_releases_a_folder_lock_even_with_a_duplicate_handle ... ok
+test out::storage::tests::existing_render_log_updates_preserve_its_mode ... ok
+test out::storage::tests::failed_render_log_rollback_does_not_report_a_stale_backup_path ... ok
+test exr_out::tests::frames_are_scan_lines_with_the_chosen_compression ... ok
+test out::storage::tests::failed_render_log_rollback_keeps_a_private_recovery_copy ... ok
+test out::storage::tests::failed_render_log_update_restores_the_same_inode_and_access ... ok
+test out::storage::tests::failed_rollback_keeps_the_original_bytes_after_output_directory_moves ... ok
+test out::storage::tests::later_successor_rolls_back_an_already_published_frame ... ok
+test out::storage::tests::failed_staged_log_write_leaves_no_staging_directory ... ok
+test out::storage::tests::new_log_stays_private_while_staged_then_publishes_and_cleans_up ... ok
+test out::storage::tests::new_and_symlink_replacing_logs_use_capped_creation_permissions ... ok
+test out::storage::tests::plain_exports_share_a_folder_but_keep_strict_jobs_out ... ok
+test out::storage::tests::replacement_preserves_inode_and_permissions_even_for_group_writable_files ... ok
+test out::strict_sink_budget_counts_unfinished_files_and_only_charges_growth ... ok
+test out::storage::tests::rollback_reports_a_changed_destination_and_keeps_its_successor ... ok
+test out::tests::sink_budget_charges_growth_across_files_and_refuses_delivery_past_it ... ok
+test pipeline::tests::a_cpu_cap_bounds_the_images_waiting_to_encode ... ok
+test pipeline::tests::a_cap_above_the_frame_count_renders_them_all ... ok
+test pipeline::tests::a_gpu_lost_after_the_start_is_reported_apart_from_the_initial_choice ... ok
+test pipeline::tests::a_job_that_chose_the_cpu_after_measuring_the_gpu_caps_its_frames ... ok
+test pipeline::tests::a_job_that_chose_the_cpu_is_not_capped ... ok
+test pipeline::tests::a_one_off_exports_caches_take_the_budget_it_is_given ... ok
+test pipeline::tests::a_failing_frame_does_not_hold_up_the_rest ... ok
+test pipeline::tests::auto_cpu_frames_fit_half_the_free_memory ... ok
+test pipeline::tests::auto_gpu_frames_follow_the_memory_budget ... ok
+test pipeline::tests::a_small_first_batch_settles_the_renderer_before_emitting_frames ... ok
+test pipeline::tests::auto_gpu_frames_settle_after_the_first_gpu_frame ... ok
+test hevc_av1::tests::hevc_matches_continuous_encoding_across_gop_boundaries ... ok
+test pipeline::tests::cap_one_on_a_single_thread_does_not_deadlock ... ok
+test pipeline::tests::cpu_cap_holds_and_combines_with_the_gpu_cap ... ok
+test pipeline::tests::cpu_inflight_is_off_unless_a_positive_number ... ok
+test pipeline::tests::crop_and_pad ... ok
+test pipeline::tests::crop_resize_dimensions_match_the_output_module ... ok
+test pipeline::tests::crop_resize_zero_and_extreme_sizes_stay_bounded ... ok
+test pipeline::tests::dithered_premultiplied_colour_never_exceeds_alpha ... ok
+test pipeline::tests::encoding_is_not_capped_with_the_render ... ok
+test pipeline::tests::export_shares_exactly_the_layers_whose_switches_stay_the_same ... ok
+test pipeline::tests::frames_render_beside_the_encoder ... ok
+test pipeline::tests::capped_frames_keep_their_order ... ok
+test pipeline::tests::gpu_frames_come_from_the_environment_the_setting_or_auto ... ok
+test pipeline::tests::gpu_frames_in_flight_respect_the_cap ... ok
+test pipeline::tests::gpu_inflight_override_is_a_positive_number_or_ignored ... ok
+test pipeline::tests::frames_render_in_parallel_once_the_gpu_stops ... ok
+test pipeline::tests::high_quality_resize_matches_individual_samples_bit_for_bit ... ok
+test pipeline::tests::software_only_projects_are_not_capped ... ok
+test pipeline::tests::layers_render_once_per_job ... ok
+test pipeline::tests::the_encoder_description_names_what_is_written ... ok
+test pipeline::tests::the_log_says_why_a_gpu_project_renders_on_the_cpu_and_on_which_adapter ... ok
+test pipeline::tests::weave_reuses_the_first_field_and_keeps_rows_the_second_cannot_supply ... ok
+test reuse::tests::motion_stops_reuse_but_a_hold_between_cuts_resets_it ... ok
+test reuse::tests::reuse_requires_one_worker_and_room_for_both_png_pairs ... ok
+test reuse::tests::unused_vector_capacity_counts_towards_the_pair_limit ... ok
+test tests::fit_crops_and_pads ... ok
+test tests::gif_dimension_limit_keeps_the_existing_unsupported_error ... ok
+test uncompressed::tests::argb_moves_alpha_first ... ok
+test uncompressed::tests::hostile_sizes_are_errors ... ok
+test uncompressed::tests::rgb_rows_are_padded_to_even_bytes ... ok
+test webm::tests::exports_past_4_gib_become_rf64_or_refuse_aiff ... ok
+test webm::tests::vints_and_ids ... ok
+test pipeline::tests::the_cpu_cap_takes_over_once_the_gpu_stops ... ok
+test pipeline::tests::auto_times_the_cpus_h264_frames_with_their_conversion ... ok
+test gop::quality::tracks_bitrate_and_serial_psnr_across_a_change_in_complexity ... ok
+
+test result: ok. 125 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.15s
+
