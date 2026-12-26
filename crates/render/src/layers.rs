@@ -1,4 +1,5 @@
 pub(crate) mod content;
+mod solid_matte;
 mod style_crop;
 
 use std::cell::RefCell;
@@ -1048,6 +1049,13 @@ impl<'a> Renderer<'a> {
     fn mask_crop(&self, ctx: &EvalCtx, (m, kind): (&Layer, MatteKind), crop: (Image, u32, u32), size: (u32, u32)) -> (Image, u32, u32) {
         let (ref iso, x, y) = crop;
         let area = color::PxRect { x0: x, y0: y, x1: x.saturating_add(iso.width), y1: y.saturating_add(iso.height) };
+        // A large constant provider does not need a source plane or a
+        // finite-pixel scan. Keep the consumer's original canvas origin.
+        if let Some(q) = self.uniform_matte_pixel(ctx, m, area) {
+            let (mut iso, x, y) = crop;
+            iso.data.par_iter_mut().with_min_len(4096).for_each(|p| apply_matte_pixel(p, q, kind));
+            return (iso, x, y);
+        }
         let (matte, mx, my, drawn) = if m.is_active_at(ctx.time)
             && let Some(buf) = self.layer_buf(ctx, m)
         {

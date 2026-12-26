@@ -945,3 +945,38 @@ fn a_partial_shutter_keeps_canvas_phase_and_leaves_the_other_tiles_untouched() {
         }
     }
 }
+
+#[test]
+fn constant_matte_covers_the_whole_crop_or_uses_the_sampled_edge() {
+    let (mut p, id, mut comp) = setup();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    let mut matte = solid(&mut p, &comp, [0.25, 0.75, 0.1], 200, 100);
+    matte.switches.video = false;
+    matte.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(67.0);
+    let mut card = solid(&mut p, &comp, [0.16, 0.2, 0.9], 21, 13);
+    card.props.prop_mut("transform/position").unwrap().value = Value::Vec3([7.25, 48.75, 0.0]);
+    card.blend_mode = BlendMode::Screen;
+    comp.layers.extend([matte, card]);
+    *p.comp_mut(id).unwrap() = comp;
+    for x in [100.0, 100.25, 104.0] {
+        p.comp_mut(id).unwrap().layers[0].props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 50.0, 0.0]);
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let ctx = r.ctx(id, p.comp(id).unwrap(), Tick::ZERO);
+        let provider = &ctx.comp.layers[0];
+        let area = crate::color::PxRect { x0: 0, y0: 40, x1: 20, y1: 58 };
+        assert_eq!(r.uniform_matte_pixel(&ctx, provider, area).is_some(), x == 100.0);
+        let mut layer = ctx.comp.layers[1].clone();
+        for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+            layer.track_matte = Some(TrackMatte { layer: provider.id, kind });
+            let mut expected = crate::Image::filled(200, 100, [0.1, 0.15, 0.5, 0.5]);
+            let mut actual = expected.clone();
+            // Full isolation materializes the matte and samples the edge.
+            let mut iso = crate::Image::new(200, 100);
+            let body = r.layer_buf(&ctx, &layer).unwrap();
+            r.place(&ctx, &layer, &body, &mut iso, BlendMode::Normal, 1.0);
+            r.composite_iso(&ctx, &layer, iso, &mut expected, 1.0);
+            r.draw_layer(&ctx, &layer, &mut actual, false);
+            assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?} at {x}");
+        }
+    }
+}

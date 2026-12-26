@@ -2,12 +2,12 @@
 //! source can blend. Inversion and stencils invalidate that argument.
 //! Keep this separate from drawn-rectangle keys, which omit shutter paths.
 use effectcraft_color::BlendMode;
-use effectcraft_project::{ItemId, Layer, LayerSource, MatteKind, Quality};
+use effectcraft_project::{ItemId, Layer, MatteKind};
 use effectcraft_time::Tick;
 
 use crate::color::PxRect;
-use crate::layers::{apply_matte_pixel, checked_grid_landing, join_rect, whole_pixel_shift};
-use crate::{EvalCtx, Image, Placement, Renderer, cache};
+use crate::layers::{apply_matte_pixel, checked_grid_landing, join_rect};
+use crate::{EvalCtx, Image, Placement, Renderer};
 
 const EMPTY: PxRect = PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
 
@@ -29,20 +29,6 @@ impl Landing {
 }
 
 impl Renderer<'_> {
-    fn plain_input(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
-        let LayerSource::Solid { item } = layer.source else { return false };
-        self.project.item(item).is_some_and(|i| i.proxy.is_none())
-            && self.independent_2d(ctx, layer)
-            && !layer.switches.collapse
-            && !layer.switches.adjustment
-            && !layer.preserve_transparency
-            && self.quality(layer) == Quality::Best
-            && layer.layer_styles().is_none()
-            && layer.masks().is_some_and(|g| g.children.is_empty())
-            && layer.effects().is_some_and(|g| g.children.is_empty())
-            && !cache::has_expression(&layer.props)
-    }
-
     fn positive_pair<'a>(&self, ctx: &EvalCtx<'a>, layer: &Layer) -> Option<(&'a Layer, MatteKind)> {
         let (matte, kind) = self.track_matte(ctx, layer)?;
         if !matches!(kind, MatteKind::Alpha | MatteKind::Luma)
@@ -52,8 +38,8 @@ impl Renderer<'_> {
             || self.pipe.to_blend().is_some()
             || self.opacity_mul() != 1.0
             || self.active_accel().is_some()
-            || !self.plain_input(ctx, layer)
-            || !self.plain_input(ctx, matte)
+            || !self.plain_matte_solid(ctx, layer)
+            || !self.plain_matte_solid(ctx, matte)
         {
             return None;
         }
@@ -102,21 +88,6 @@ impl Renderer<'_> {
         Some(join_rect(old.map_or(EMPTY, support), new.map_or(EMPTY, support)))
     }
 
-    /// A single whole-pixel translation must cover even the padding added for
-    /// chroma. Otherwise a copied source pixel would replace a sampled edge.
-    fn covering_pixel(&self, ctx: &EvalCtx, layer: &Layer, rect: PxRect) -> Option<[f32; 4]> {
-        let grid = self.solid_grid(layer)?;
-        let placement = self.plain_solid_placement(ctx, layer)?;
-        let [m] = placement.matrices.as_slice() else { return None };
-        let spans = |at: f64, length: u32, lo: u32, hi: u32| at <= f64::from(lo) && at + f64::from(length) >= f64::from(hi);
-        (m.is_affine()
-            && whole_pixel_shift(m)
-            && spans(m.0[0][2], grid.width, rect.x0, rect.x1)
-            && spans(m.0[1][2], grid.height, rect.y0, rect.y1)
-            && grid.pixel.iter().all(|v| v.is_finite()))
-        .then_some(grid.pixel)
-    }
-
     /// Avoid expanding the canvas or generating an entire fill for a small
     /// patch. The provider still uses canvas-space warping, including the
     /// full shutter. Only the final coordinate-independent blend moves.
@@ -152,7 +123,7 @@ impl Renderer<'_> {
             return None;
         }
         let background = if let Some(back) = base {
-            if back.track_matte.is_some() || back.blend_mode != BlendMode::Normal || !self.plain_input(&ctx, back) || self.layer_opacity(&ctx, back) != 1.0 {
+            if back.track_matte.is_some() || back.blend_mode != BlendMode::Normal || !self.plain_matte_solid(&ctx, back) || self.layer_opacity(&ctx, back) != 1.0 {
                 return None;
             }
             self.covering_pixel(&ctx, back, rect)?
