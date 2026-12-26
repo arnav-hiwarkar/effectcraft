@@ -20,6 +20,14 @@ pub enum Provider {
     SvtAv1P10,
     AomAv1Realtime8,
     KvazaarHevcFast,
+    /// Closed random-access groups. Only a POC-aware consumer can mux these.
+    KvazaarHevcB8,
+}
+
+impl Provider {
+    pub fn is_hevc(self) -> bool {
+        matches!(self, Self::KvazaarHevcFast | Self::KvazaarHevcB8)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +46,16 @@ pub struct Request {
 }
 
 impl Request {
+    /// Reserve room for a separate IDR when the closed encoder counts
+    /// complete groups of eight predicted pictures between resets.
+    pub fn period(self) -> u32 {
+        if self.provider == Provider::KvazaarHevcB8 {
+            self.keyint.saturating_sub(1) / 8 * 8
+        } else {
+            self.keyint
+        }
+    }
+
     /// Only progressive, opaque, limited-range BT.709 I420 is representable.
     pub fn validate(self) -> io::Result<()> {
         if !(64..=4096).contains(&self.width)
@@ -60,6 +78,9 @@ impl Request {
         }
         if !(1..=100_000).contains(&self.keyint) {
             return Err(invalid("expected a key picture every 1..100000 frames"));
+        }
+        if self.period() == 0 {
+            return Err(invalid("closed B groups require room for an IDR and eight pictures"));
         }
         if !(1..=64).contains(&self.threads) {
             return Err(invalid("expected 1..64 encoder threads"));
@@ -109,7 +130,8 @@ pub enum Picture {
 pub struct Packet {
     /// Zero-based output ordinal. HEVC Annex B has no container timestamps.
     pub index: u32,
-    /// Expected presentation grid in 1/fps_num seconds. No DTS inference.
+    /// Output ordinal on the frame grid in 1/fps_num seconds. For B groups
+    /// this is neither PTS nor DTS. Recover presentation order from HEVC POC.
     pub grid_pts: u64,
     pub picture: Picture,
     /// AV1 low-overhead OBUs without IVF framing, or HEVC Annex B including AUD.

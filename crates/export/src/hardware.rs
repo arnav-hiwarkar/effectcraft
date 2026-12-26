@@ -9,7 +9,10 @@
 //! each sample is checked before it is written ([`Samples`]).
 
 mod headers;
+mod hevc_order;
 mod obu;
+
+pub use hevc_order::HevcOrder;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -413,9 +416,11 @@ impl<'a> Hardware<'a> {
 
 impl Hardware<'_> {
     fn checked(&mut self, packets: Vec<HardwarePacket>, last: bool) -> Result<Vec<Packet>> {
+        let first = self.samples.taken == 0;
         let checked = self.samples.check(packets).and_then(|packets| {
-            for packet in &packets {
-                self.headers.validate(&packet.data).map_err(|why| format!("invalid video slice header: {why}"))?;
+            for (i, packet) in packets.iter().enumerate() {
+                let keep_prior = self.samples.reorder > 0 && (!first || i != 0);
+                self.headers.validate(&packet.data, keep_prior).map_err(|why| format!("invalid video slice header: {why}"))?;
             }
             if last {
                 self.samples.complete()?;

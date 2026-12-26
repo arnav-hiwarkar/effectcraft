@@ -13,7 +13,7 @@ pub(super) fn pinned(
     let name = match provider {
         Provider::SvtAv1P10 => "SvtAv1EncApp",
         Provider::AomAv1Realtime8 => "aomenc",
-        Provider::KvazaarHevcFast => "kvazaar",
+        Provider::KvazaarHevcFast | Provider::KvazaarHevcB8 => "kvazaar",
     };
     let path = install.executable;
     if !path.is_absolute() || path.file_name() != Some(OsStr::new(name)) {
@@ -100,7 +100,7 @@ impl Request {
                     "-o".into(), "-".into(), "-".into(),
                 ]);
             }
-            Provider::KvazaarHevcFast => {
+            Provider::KvazaarHevcFast | Provider::KvazaarHevcB8 => {
                 pairs(&[
                     ("--input", "-"),
                     ("--output", "-"),
@@ -108,10 +108,10 @@ impl Request {
                     ("--input-fps", &fps),
                     ("--input-bitdepth", "8"),
                     ("--preset", "fast"),
-                    ("--gop", "0"),
+                    ("--gop", if provider == Provider::KvazaarHevcB8 { "8" } else { "0" }),
                     ("--owf", "0"),
                     ("--bitrate", &(target_kbps * 1000).to_string()),
-                    ("--period", &keyint.to_string()),
+                    ("--period", &self.period().to_string()),
                     // Every key picture must be a start for decoding: repeat the parameter sets.
                     ("--vps-period", "1"),
                     ("--colorprim", "bt709"),

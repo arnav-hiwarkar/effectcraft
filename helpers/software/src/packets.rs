@@ -31,7 +31,7 @@ pub(super) fn read(
     };
     match request.provider {
         Provider::SvtAv1P10 | Provider::AomAv1Realtime8 => av1::ivf(request, stream, &mut emit)?,
-        Provider::KvazaarHevcFast => hevc::annex_b(stream, &mut emit)?,
+        Provider::KvazaarHevcFast | Provider::KvazaarHevcB8 => hevc::annex_b(stream, &mut emit)?,
     }
     if index != request.frames {
         return Err(malformed("missing output pictures"));

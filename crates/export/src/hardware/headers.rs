@@ -106,9 +106,9 @@ impl Headers {
     }
 
     /// Called after the structural check has established one start and valid NAL lengths.
-    pub(super) fn validate(&self, mut rest: &[u8]) -> Result<(), String> {
+    pub(super) fn validate(&self, mut rest: &[u8], keep_prior: bool) -> Result<Option<hevc::slice::SliceHeader>, String> {
         if let Self::Av1 { sequence } = self {
-            return obu::validate(sequence, rest);
+            return obu::validate(sequence, rest).map(|()| None);
         }
         // Never allocate a second packet-sized buffer for a slice. Larger headers fail closed.
         let prefix = |bytes: &[u8]| unescape_rbsp(&bytes[..bytes.len().min(256 * 1024)]);
@@ -128,6 +128,9 @@ impl Headers {
                     let lookup = |id| sets.get(&id).map(|p| (p, sps.as_ref())).ok_or_else(|| avc::Error::MissingParameterSet(format!("PPS {id}")));
                     let body = prefix(data);
                     let (slice, _, _) = avc::slice::SliceHeader::parse(&body, header, lookup).map_err(|e| e.to_string())?;
+                    if keep_prior && slice.no_output_of_prior_pics {
+                        return Err("H.264 IDR discards pending pictures".into());
+                    }
                     if slice.header_bits >= body.len() * 8
                         || slice.first_mb_in_slice >= sps.pic_width_in_mbs * sps.frame_height_in_mbs()
                         || (slice.idr && (slice.nal_ref_idc == 0 || !slice.slice_type.is_intra()))
@@ -148,6 +151,9 @@ impl Headers {
                         |id| sets.get(&id).map(|p| (Arc::clone(p), Arc::clone(sps))).ok_or_else(|| hevc::Error::MissingParameterSet(format!("PPS {id}")));
                     let body = prefix(&nal[2..]);
                     let (slice, _, _) = hevc::slice::SliceHeader::parse(&body, header, lookup, hevc_prev.as_ref()).map_err(|e| e.to_string())?;
+                    if keep_prior && slice.no_output_of_prior_pics {
+                        return Err("HEVC IDR discards pending pictures".into());
+                    }
                     if slice.data_offset >= body.len()
                         || !slice.pic_output
                         || (header.is_irap() && !slice.is_intra())
@@ -165,6 +171,6 @@ impl Headers {
                 }
             }
         }
-        Ok(())
+        Ok(hevc_prev)
     }
 }
