@@ -359,6 +359,24 @@ struct Last<T> {
     files: Option<ReadFiles>,
 }
 
+/// One completed CPU picture, owned by this export, across sparse GOP passes.
+/// The index only selects a reference. Every lookup compares both poses again.
+struct GopHold {
+    index: u64,
+    to: Yuv420,
+    picture: Arc<Frame420>,
+    _reservation: Arc<dyn effectcraft_render::memory::MemoryHolder>,
+}
+
+impl GopHold {
+    fn retain(index: u64, to: Yuv420, picture: &Arc<Frame420>, budget: Option<usize>) -> Option<Self> {
+        let Frame420::Bits8(p) = picture.as_ref() else { return None };
+        let bytes = p.y.capacity().checked_add(p.u.capacity())?.checked_add(p.v.capacity())?;
+        let reservation = crate::reuse::Reservation::admit(bytes, Some(budget.unwrap_or(usize::MAX).min(16 << 20)))?;
+        Some(Self { index, to, picture: Arc::clone(picture), _reservation: reservation })
+    }
+}
+
 impl<T> Held<T> {
     #[cfg(test)]
     pub(crate) fn last_picture(&self, frame: u64) -> Option<Arc<T>> {
@@ -472,6 +490,7 @@ pub(crate) struct Cx<'a> {
     free: std::sync::OnceLock<Option<u64>>,
     /// Static eligibility only. Each GOP pass still checks the renderer and its own frame keys.
     gop_holds: std::sync::OnceLock<bool>,
+    retained_gop_picture: Mutex<Option<GopHold>>,
     exact_holds: bool,
     cpu_sink: bool,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
@@ -649,6 +668,7 @@ impl<'a> Cx<'a> {
             cpu_frames: Mutex::new(None),
             free: Default::default(),
             gop_holds: Default::default(),
+            retained_gop_picture: Mutex::default(),
             exact_holds: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_HOLDS").is_ok_and(|v| v == "1"),
             cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
             frame_times,
@@ -1916,13 +1936,41 @@ impl<'a> Cx<'a> {
     /// A pass can request A, B, A at unrelated display indices. Restore the
     /// requested order with shared immutable planes, preserving all submissions.
     async fn exact_gop(&self, comp: &Comp, ks: &[u64], to: Yuv420) -> Option<Vec<Pixels>> {
-        let batch = self.timed(Stage::Render, || crate::cert::ExactBatch::for_pass(self, None, ks))?;
-        if batch.draw.len() == ks.len() || !self.can_hold() {
+        use crate::cert::ExactBatch;
+
+        let (w, h) = (comp.width, comp.height);
+        let slot = || self.retained_gop_picture.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let carry = slot().take().filter(|c| c.to == to && c.picture.fits(w, h));
+        let previous = carry.as_ref().map(|c| c.index);
+        let batch = self.timed(Stage::Render, || ExactBatch::for_pass(self, previous, ks))?;
+        // A repeated pose in this pass is a useful seed. For a pass with just
+        // one sample of a plateau, compare each request with its successor.
+        // This is only a retention hint. No future frame is drawn or credited.
+        let hit = previous.is_some() && batch.slots.contains(&0);
+        let seed = if hit {
+            None
+        } else {
+            self.timed(Stage::Render, || {
+                if let Some(i) = batch.slots.iter().enumerate().position(|(i, s)| batch.slots[..i].contains(s)) {
+                    return Some(i);
+                }
+                let mut pairs = [0; 64];
+                let n = ks.len().min(pairs.len() / 2);
+                let last = self.settings.frame_count(comp).checked_sub(1)?;
+                for (pair, &k) in pairs.chunks_exact_mut(2).zip(ks) {
+                    pair.copy_from_slice(&[k, k.saturating_add(1).min(last)]);
+                }
+                let hints = ExactBatch::for_pass(self, None, &pairs[..2 * n])?;
+                hints.slots.chunks_exact(2).enumerate().position(|(i, pair)| ks[i] < last && pair[0] == pair[1])
+            })
+        };
+        if (!hit && seed.is_none()) || !self.can_hold() {
             return None;
         }
-        let (w, h) = (comp.width, comp.height);
         let input = Input::Yuv420(to);
-        let pictures = if self.use_cpu_sink(Channels::Rgb, input) {
+        let pictures = if batch.draw.is_empty() {
+            Vec::new()
+        } else if self.use_cpu_sink(Channels::Rgb, input) {
             self.cpu_sink_frames(comp, batch.draw, (w, h), input)
         } else {
             self.frames(comp, batch.draw, |_, img| input.pack(self, comp, &img, Channels::Rgb, w, h)).await
@@ -1930,7 +1978,10 @@ impl<'a> Cx<'a> {
         if !self.can_hold() {
             return None;
         }
-        let mut planes = Vec::with_capacity(pictures.len());
+        let mut planes = Vec::with_capacity(pictures.len() + usize::from(previous.is_some()));
+        if let Some(c) = &carry {
+            planes.push(Arc::clone(&c.picture));
+        }
         for picture in pictures {
             let Pixels::Yuv420(mode, frame @ Frame420::Bits8(_)) = picture else { return None };
             if mode != to || !frame.fits(w, h) {
@@ -1938,7 +1989,19 @@ impl<'a> Cx<'a> {
             }
             planes.push(Arc::new(frame));
         }
-        batch.slots.into_iter().map(|i| planes.get(i).cloned().map(Pixels::Held420)).collect()
+        let out = batch.slots.iter().map(|&i| planes.get(i).cloned().map(Pixels::Held420)).collect::<Option<Vec<_>>>()?;
+        if hit {
+            let reused = batch.slots.iter().filter(|&&s| s == 0).count();
+            log::debug!(target: "effectcraft_export", "Certified GOP carry from {previous:?} supplied {reused} of {} pictures", ks.len());
+            *slot() = carry;
+        } else if let Some(i) = seed {
+            drop(planes);
+            drop(carry);
+            let Pixels::Held420(picture) = out.get(i)? else { return None };
+            let retained = GopHold::retain(*ks.get(i)?, to, picture, self.options.cache_budget);
+            *slot() = retained;
+        }
+        Some(out)
     }
 
     /// Admit only a settled CPU job. Leave Auto measurements, deferred passes,
@@ -2001,7 +2064,6 @@ impl<'a> Cx<'a> {
     pub(crate) async fn gop_frames(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), input: Input, packed: bool) -> Vec<Pixels> {
         if self.exact_holds
             && !packed
-            && ks.len() > 1
             && let Some(to) = self.exact_input(comp, (channels, w, h), input)
             && let Some(pictures) = self.exact_gop(comp, &ks, to).await
         {
@@ -4167,6 +4229,13 @@ mod tests {
         let [Pixels::Held420(a), Pixels::Held420(b), Pixels::Held420(c)] = gop.as_slice() else { panic!("missing GOP pictures") };
         assert!(Arc::ptr_eq(a, c));
         assert_ne!(a, b);
+        let continuation = block_on(cx.gop_frames(comp, vec![9], size, Input::Yuv420(to), false));
+        let [Pixels::Held420(continued)] = continuation.as_slice() else { panic!("missing held picture") };
+        assert!(Arc::ptr_eq(a, continued));
+        let across_pulse = block_on(cx.gop_frames(comp, vec![4, 10], size, Input::Yuv420(to), false));
+        let [Pixels::Held420(pulse), Pixels::Held420(after)] = across_pulse.as_slice() else { panic!("missing pulse") };
+        assert_eq!(pulse, b);
+        assert!(Arc::ptr_eq(a, after));
         let mut full = cx.renderer();
         full.cache = None;
         for (k, px) in (3..=5).zip(window.iter().map(Arc::as_ref)).chain(indices.into_iter().zip(&gop)) {
@@ -4175,6 +4244,9 @@ mod tests {
             assert_eq!(*px.planes(8, comp.width, comp.height).unwrap(), expected, "frame {k}");
         }
         let mean = Yuv420::from(Codes420::EightMean);
+        let next_pass = block_on(cx.gop_frames(comp, vec![11], size, Input::Yuv420(mean), false));
+        let [Pixels::Held420(changed)] = next_pass.as_slice() else { panic!("missing repacked picture") };
+        assert!(!Arc::ptr_eq(a, changed));
         let repacked = movie(vec![6], mean);
         assert!(matches!(repacked[0].as_ref(), Pixels::Yuv420(mode, _) if *mode == mean));
         let mut other = Cx::new(&job);
