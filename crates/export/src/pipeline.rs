@@ -542,6 +542,7 @@ pub(crate) struct Cx<'a> {
     gop_holds: std::sync::OnceLock<bool>,
     retained_gop_picture: Mutex<Option<GopHold>>,
     exact_holds: bool,
+    pub(crate) splice_replay: bool,
     sparse_tiles: bool,
     cpu_sink: bool,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
@@ -726,6 +727,7 @@ impl<'a> Cx<'a> {
             gop_holds: Default::default(),
             sparse_tiles: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_TILES").is_ok_and(|v| v == "1"),
             retained_gop_picture: Mutex::default(),
+            splice_replay: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1"),
             exact_holds: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_HOLDS").is_ok_and(|v| v == "1"),
             cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
             frame_times,

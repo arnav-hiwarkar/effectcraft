@@ -169,7 +169,7 @@ fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: 
                 pair[i] = reference + offset + i as u64;
                 pair[count + i] = at + offset + i as u64;
             }
-            let batch = crate::cert::ExactBatch::for_pass(job, None, &pair[..2 * count])?;
+            let batch = crate::cert::ExactBatch::for_splice(job, &pair[..2 * count])?;
             if batch.slots.len() != 2 * count || batch.slots[..count] != batch.slots[count..] {
                 return Some(false);
             }
