@@ -75,6 +75,23 @@ fn repeated_pngs_match_fresh_files_across_skips_and_a_cut() {
 }
 
 #[test]
+fn one_frame_png_batches_match_fresh_files_and_progress_across_skips_and_a_cut() {
+    use effectcraft_export::render_queue::StillBitDepth;
+    let _hits = HITS.lock().unwrap_or_else(PoisonError::into_inner);
+    // The admission window for this 64 × 48 fixture fits one frame, with room for the PNG.
+    let free = || Some(256_u64 * 1024);
+    for still_bit_depth in [StillBitDepth::Bpc8, StillBitDepth::Bpc16] {
+        let output = OutputModule { channels: Channels::Rgba, still_bit_depth, ..OutputModule::for_format(OutputFormat::PngSequence) };
+        let render = |strict_footage| render_with(&output, JobOptions { strict_footage, free_memory: Some(&free), ..Default::default() });
+        let actual = render(true);
+        assert_eq!(actual.1, (0..=actual.0.len() as u64).collect::<Vec<_>>());
+        assert_ne!(actual.0[4], actual.0[5]);
+        assert_eq!(actual.0[7], b"existing");
+        assert!(actual == render(false), "{still_bit_depth:?}: files, progress or byte count changed");
+    }
+}
+
+#[test]
 fn png_reuse_survives_misses_separated_by_hits() {
     let _hits = HITS.lock().unwrap_or_else(PoisonError::into_inner);
     let (mut project, comp) = project(None);
