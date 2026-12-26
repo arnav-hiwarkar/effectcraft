@@ -250,6 +250,26 @@ impl Canvas {
         self.px.as_deref_mut()
     }
 
+    /// A pixel-local operation may keep a matching clip in its compact
+    /// backing. Flush queued warps at their original canvas coordinates.
+    /// Unlike finish_window, leave the canvas ready for more placements.
+    pub(crate) fn with_pointwise(
+        &mut self,
+        clip: Option<PxRect>,
+        bytes: impl FnOnce(&mut [[u8; 4]], PxRect),
+        floats: impl FnOnce(&mut [effectcraft_raster::Px], PxRect),
+    ) {
+        if self.window != clip {
+            self.expand_window();
+        }
+        self.draw_waiting(None);
+        let storage = self.window.unwrap_or(PxRect { x0: 0, y0: 0, x1: self.width, y1: self.height });
+        match self.px.as_deref_mut() {
+            Some(px) => bytes(px, storage),
+            None => floats(&mut self.as_image().data, storage),
+        }
+    }
+
     /// Is every pixel (of `part`, when only that is drawn) opaque?
     pub fn is_opaque(&mut self, part: Option<PxRect>) -> bool {
         // A retained tile is not evidence for the full picture, and its
@@ -617,6 +637,63 @@ mod window_tests {
             for to in [Pack::Straight, Pack::Over([0.1, 0.3, 0.4]), Pack::Alpha] {
                 assert_eq!(render(true).pack_part(WINDOW, to), reference.packed(to));
             }
+        }
+    }
+
+    #[test]
+    fn pointwise_grades_keep_compact_storage_and_global_mask_coordinates() {
+        use effectcraft_color::Label;
+        use effectcraft_keyframe::{ShapePath, Value};
+        use effectcraft_project::{BitDepth, Comp, ItemKind, LayerSource, MaskMode, Project, Solid, build};
+        use effectcraft_time::{FrameRate, Tick};
+
+        for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+            let mut p = Project::default();
+            p.settings.bit_depth = depth;
+            let mut comp = Comp::new(SIZE.0, SIZE.1, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+            let solid = Solid { width: SIZE.0, height: SIZE.1, color: [1.0; 3], pixel_aspect: 1.0 };
+            let item = p.add_item("Grade", Label::Red, None, ItemKind::Solid(solid));
+            for masked in [false, true] {
+                let mut layer = build::layer(&mut p, &comp, "Grade", LayerSource::Solid { item }, SIZE, None);
+                layer.switches.adjustment = true;
+                layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(64.0);
+                let mut ids = build::Ids(&mut p.next_id);
+                let spec = effectcraft_effects::find("ec.channel.invert").unwrap();
+                let grade = effectcraft_effects::instantiate(spec, &mut ids, spec.name, [SIZE.0 as f64, SIZE.1 as f64]);
+                layer.props.sub_mut("effects").unwrap().children.push(grade.into());
+                if masked {
+                    let path = ShapePath::rect([78.25, 38.75], 55.5, 27.5);
+                    let mask = build::mask(&mut ids, "Mask", path, MaskMode::Add, [0; 3]);
+                    layer.props.sub_mut("masks").unwrap().children.push(mask.into());
+                    layer.blend_mode = BlendMode::Screen;
+                }
+                comp.layers.push(layer);
+            }
+            let cid = p.add_item("Crop", Label::Red, None, ItemKind::Comp(comp.into()));
+            let comp = p.comp(cid).unwrap();
+            let render = |small| {
+                let mut r = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts { backend: crate::Backend::Cpu, ..Default::default() });
+                let mut canvas = if small {
+                    assert!(r.clip_output(cid, WINDOW));
+                    Canvas::clipped(SIZE.0, SIZE.1, WINDOW)
+                } else {
+                    Canvas::new(SIZE.0, SIZE.1)
+                };
+                let clip = small.then_some(WINDOW);
+                draw(&mut canvas, clip, depth.levels(), false);
+                let ctx = r.ctx(cid, comp, Tick::ZERO);
+                r.draw_visible(&ctx, &mut canvas, &[&comp.layers[0], &comp.layers[1]], false, false);
+                if small {
+                    assert_eq!(canvas.window, Some(WINDOW), "{depth:?} grade expanded the canvas");
+                    let count = canvas.img.as_ref().map_or_else(|| canvas.px.as_ref().unwrap().len(), |img| img.data.len());
+                    assert_eq!(count, 63 * 49);
+                }
+                draw(&mut canvas, clip, depth.levels(), true);
+                canvas
+            };
+            let expected = render(false).finish().crop(37, 19, 63, 49);
+            assert!(render(true).finish_part(WINDOW) == expected, "{depth:?}");
+            assert_eq!(render(true).pack_part(WINDOW, Pack::Straight), expected.packed(Pack::Straight));
         }
     }
 
