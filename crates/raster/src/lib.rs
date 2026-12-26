@@ -23,8 +23,9 @@ use rayon::prelude::*;
 
 pub use bicubic::BicubicCrop;
 pub use blur::{
-    RADIAL_BLUR_SAMPLES, box_blur, box_blur_mask, box_radii, directional_blur, gaussian_blur, gaussian_blur_exact, gaussian_blur_mask, gaussian_blur_unbounded,
-    gaussian_blur_unbounded_at, gaussian_is_exact, radial_blur, radial_blur_spin_degrees, radial_blur_zoom_scale,
+    RADIAL_BLUR_SAMPLES, box_blur, box_blur_mask, box_radii, directional_blur, directional_blur_at, directional_blur_region, directional_reach, gaussian_blur,
+    gaussian_blur_exact, gaussian_blur_mask, gaussian_blur_unbounded, gaussian_blur_unbounded_at, gaussian_is_exact, radial_blur, radial_blur_spin_degrees,
+    radial_blur_zoom_scale,
 };
 pub use channels3d::AuxChannels;
 pub use warp::{Sampling, WarpOpts, accumulate_warp, composite_warp, composite_warp_changed, composite_warp_reference, resample};
@@ -828,6 +829,26 @@ mod tests {
                 assert!((a[3] as i32 - b[3] as i32).abs() <= 1);
             }
         }
+    }
+
+    #[test]
+    fn odd_crops_preserve_hidden_channels_and_clip_saturated_origins() {
+        let mut img = Image::new(7, 5);
+        for (i, px) in img.data.iter_mut().enumerate() {
+            *px = [i as f32, -0.0, f32::NAN, (i % 2) as f32];
+        }
+        for (x, y) in [(1, 1), (-3, -2), (5, 3), (-1, 4), (i64::MAX, 0), (0, i64::MAX - 1), (i64::MIN, i64::MIN)] {
+            let out = img.crop(x, y, 5, 3);
+            for j in 0..3 {
+                for i in 0..5 {
+                    let (u, v) = (i128::from(x) + i128::from(i), i128::from(y) + i128::from(j));
+                    let expected = if (0..7).contains(&u) && (0..5).contains(&v) { img.get(u as i64, v as i64) } else { [0.0; 4] };
+                    assert_eq!(out.get(i, j).map(f32::to_bits), expected.map(f32::to_bits), "origin {x},{y} pixel {i},{j}");
+                }
+            }
+        }
+        assert!(img.crop(0, 0, 0, 3).is_empty());
+        assert_eq!(Image::new(0, 0).crop(-1, 1, 5, 3), Image::new(5, 3));
     }
 
     #[test]
