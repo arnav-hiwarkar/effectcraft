@@ -645,6 +645,58 @@ mod tests {
     }
 
     #[test]
+    fn sparse_shutter_bins_match_materialized_holds_at_clipped_and_odd_edges() {
+        use effectcraft_geom::vec2;
+
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let src = g.upload_image(&crate::tests::pattern(5, 15, 11)).unwrap();
+        for (surface, affine, bounded) in [(false, false, true), (true, true, true), (false, true, false), (true, false, false)] {
+            let size = if surface { (128, 76) } else { (129, 77) };
+            let backdrop = g.upload_image(&crate::tests::pattern(8, size.0, size.1)).unwrap();
+            let matte = g.upload_image(&crate::tests::pattern(11, size.0, size.1)).unwrap();
+            let matrices = (0..32)
+                .map(|i| {
+                    let group = f64::from(i / 8);
+                    let pos = Mat3::translate(vec2(3.75 + 38.0 * group, 3.5 + 21.0 * group));
+                    if affine { pos * Mat3::rotate_deg(23.0) * Mat3::scale(vec2(-1.3, 0.9)) } else { pos }
+                })
+                .collect();
+            let draw = Draw {
+                at: Placement { matrices, sampling: Sampling::Bilinear, seed: 0 },
+                src: src.clone(),
+                opacity: 0.77,
+                bounded,
+                matte: Some((matte, MatteKind::LumaInverted)),
+                preserve: true,
+            };
+            let pack = |fuse: bool| {
+                let (target, pipeline, output) = if surface {
+                    (Target::StagedSurface, pipe.surface_pipeline(&g.device, None).unwrap(), Output::Surface)
+                } else {
+                    (Target::Staged, &pipe.pipe, Output::Planar)
+                };
+                let packing = Packing { target, pipeline, resize: None };
+                start_for(&mut Enc::new(g), pipe, size, [0.17; 3], Conversion::Main10, packing, |e| {
+                    if !fuse {
+                        return Some(MovieInput::from(draw.place(e, &backdrop, None)));
+                    }
+                    let plan = draw.plan(size, None, false, false)?;
+                    let bins = plan.variant.words() - BIN_WORDS;
+                    assert_ne!(plan.words[bins + 2], 0, "the sparse sweep must use the filtered bounds");
+                    let pipeline = pipe.composite_pipe(&g.device, output, plan.variant)?;
+                    Some(MovieInput { canvas: backdrop.clone(), composite: Some(pipeline.bind(e, &draw, &plan)) })
+                })
+                .unwrap()
+                .finish_with(|view, _| Ok(view.to_vec()))
+                .unwrap()
+            };
+            assert_eq!(pack(true), pack(false), "surface {surface}, affine {affine}, bounded {bounded}");
+        }
+    }
+
+    #[test]
     fn held_shutter_poses_skip_reads_but_keep_rounded_additions_and_revisits() {
         let Some(gpu) = gpu() else { return };
         let g = gpu.context();
