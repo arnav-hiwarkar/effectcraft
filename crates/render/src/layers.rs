@@ -1,4 +1,5 @@
 pub(crate) mod content;
+mod stencil;
 mod style_crop;
 mod unseen;
 
@@ -501,16 +502,18 @@ impl<'a> Renderer<'a> {
             && ctx.media_overrides.is_empty()
     }
 
+    /// A single placement is guaranteed without probing the shutter. Source
+    /// animation and mask blur still run independently of this decision.
+    pub fn single_placement(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        !self.blurred(ctx, layer) || (self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated()))
+    }
+
     /// Motion-blur sub-samples for a layer buffer (1 = no motion blur). As in After Effects, a 2D
     /// layer gets about one sample per output pixel its corners travel during the shutter,
     /// at least Samples Per Frame and at most the comp's Adaptive Sample Limit; a layer that
     /// does not move within the shutter is drawn once.
     fn mb_samples(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> usize {
-        if self.paired_effect_source_for(ctx, layer).is_some() || !self.blurred(ctx, layer) {
-            return 1;
-        }
-        // Only placement is constant. Source animation and mask blur sample independently.
-        if self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated()) {
+        if self.paired_effect_source_for(ctx, layer).is_some() || self.single_placement(ctx, layer) {
             return 1;
         }
         // The temporal grid belongs to the original layer. A transparent
@@ -878,6 +881,18 @@ impl<'a> Renderer<'a> {
         if matte.is_some() || layer.preserve_transparency {
             let canvas = canvas.image();
             let size = (canvas.width, canvas.height);
+            // The transparent exterior participates in the blend even
+            // when both isolated pictures fit in small windows.
+            if layer.blend_mode.is_stencil()
+                && opacity.is_finite()
+                && let Some((image, x, y)) = self.isolated_crop(size, &pl, buf, 1.0, None)
+            {
+                let provider = matte.map(|(m, kind)| {
+                    let (image, x, y) = self.matte_landing(ctx, m, size);
+                    (Coverage::placed(image, x, y), kind)
+                });
+                return stencil::blend(canvas, Coverage::placed(image, x, y), provider, layer.blend_mode, opacity, layer.preserve_transparency);
+            }
             // Zero times a nonfinite alpha can change even untouched pixels.
             let finite = !layer.preserve_transparency || canvas.data.par_iter().all(|p| p[3].is_finite());
             // (a stencil's transparent pixels act on the canvas too)
@@ -1155,6 +1170,11 @@ impl<'a> Renderer<'a> {
                 size, &pl.matrices, pl.sampling, opacity, clip.map(|r| r.to_rect()),
             );
         }
+        // A single warp returns before sampling at zero opacity. Shutters
+        // scale the completed sum, which may contain nonfinite values.
+        if opacity <= 0.0 {
+            return Some((Image::new(0, 0), 0, 0));
+        }
         let opts = WarpOpts { sampling: pl.sampling, opacity, clip: clip.map(|c| c.to_rect()), ..Default::default() };
         WarpSource::new(&buf.img).isolated(size, &pl.matrices, &opts)
     }
@@ -1179,6 +1199,12 @@ impl<'a> Renderer<'a> {
 
     /// The provider's video switch does not affect a track matte read.
     fn matte_landing(&self, ctx: &EvalCtx, m: &Layer, size: (u32, u32)) -> (Image, u32, u32) {
+        self.matte_landing_in(ctx, m, size, None)
+    }
+
+    /// A Classic 3D fragment never reads the provider beyond its own
+    /// projected bounds. Keep placement and filtering on the original grid.
+    pub(crate) fn matte_landing_in(&self, ctx: &EvalCtx, m: &Layer, size: (u32, u32), window: Option<color::PxRect>) -> (Image, u32, u32) {
         if m.is_active_at(ctx.time)
             && let Some(buf) = self.layer_buf(ctx, m)
         {
@@ -1187,7 +1213,7 @@ impl<'a> Renderer<'a> {
             if pl.matrices.len() == 1 && mo <= 0.0 {
                 return (Image::new(0, 0), 0, 0);
             }
-            let landing = self.isolated_crop(size, &pl, &buf, mo, None).unwrap_or_else(|| self.tracked_landing(size, &pl, &buf, mo));
+            let landing = self.isolated_crop(size, &pl, &buf, mo, window).unwrap_or_else(|| self.tracked_landing(size, &pl, &buf, mo));
             if (landing.0.width, landing.0.height) == size && m.masks().is_some_and(|masks| !masks.children.is_empty()) {
                 // Luma reads RGB even at zero alpha. Omitted samples must
                 // match the exact transparent black returned by Image::get.
@@ -2139,7 +2165,8 @@ fn warp_stack(
     }
 }
 
-fn matte_factor(q: [f32; 4], kind: MatteKind) -> f32 {
+#[inline]
+pub(crate) fn matte_factor(q: [f32; 4], kind: MatteKind) -> f32 {
     match kind {
         MatteKind::Alpha => q[3],
         MatteKind::AlphaInverted => 1.0 - q[3],

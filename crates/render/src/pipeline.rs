@@ -354,6 +354,7 @@ impl<'a> Renderer<'a> {
             partial: None,
             profile: None,
             accel: None,
+            gpu_export: false,
             clip: None,
             part: None,
             compact: None,
@@ -2401,7 +2402,7 @@ impl<'a> Renderer<'a> {
         if let Some((b, files)) = self.cached(key) {
             return Some((b, key, files));
         }
-        let flat = Arc::new(styles::Styled { passes: st.passes.iter().map(|(b, m)| ((**b).clone(), *m)).collect(), body: (*st.body).clone() }.flatten());
+        let flat = Arc::new(styles::flatten_passes(&st.body, &st.passes));
         let (flat, files) = self.keep(key, flat, &st.files);
         Some((flat, key, files))
     }
