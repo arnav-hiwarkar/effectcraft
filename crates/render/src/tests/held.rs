@@ -631,6 +631,14 @@ fn a_hidden_shutter_matte_damages_both_landings_even_at_an_odd_edge() {
         for k in 1..=3 {
             let whole = r.comp_frame(id, at(k));
             assert!(last != whole);
+            if k == 1 {
+                // Some shutter samples never touch this strip. Their weights
+                // must still count, even when the strip is rendered alone.
+                let strip = crate::color::PxRect { x0: 164, y0: 48, x1: 170, y1: 52 };
+                let cut = r.solid_matte_tile(id, at(k), strip).unwrap();
+                assert_ne!(cut, last.crop(164, 48, 6, 4));
+                assert_eq!(cut, whole.crop(164, 48, 6, 4));
+            }
             let Damage::Rect(c) = r.damage(id, at(k - 1), at(k), &rects) else { panic!("missed matte damage at {k}") };
             assert!(c.x0 > 0 && c.x0 % 2 == 0 && c.x1 == whole.width && c.y0 > 0 && c.y1 < whole.height);
             let part = r.solid_matte_tile(id, at(k), c).expect("integer fill must take the tile path");
