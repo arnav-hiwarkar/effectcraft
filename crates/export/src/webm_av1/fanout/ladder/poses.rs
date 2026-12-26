@@ -7,7 +7,7 @@ use effectcraft_raster::yuv::{Frame420, Planes};
 use effectcraft_render::memory::MemoryHolder;
 use effectcraft_render::reads::ReadFiles;
 
-use super::{Cx, LadderInput, Phase, Pixels, Scale, Scaled, stopped};
+use super::{Cx, Phase, LadderInput, Pixels, Scale, Scaled, stopped};
 use crate::cert::ExactBatch;
 use crate::reuse::Reservation;
 
@@ -109,25 +109,29 @@ impl Poses {
         };
         let followers: Vec<_> = scales.iter().map(|s| Arc::clone(&s.pixels)).collect();
         let overhead = size_of::<Saved>() + followers.capacity() * size_of::<Arc<Scaled>>();
-        let Some(base) = storage(LadderInput::Original(leader)).and_then(|n| n.checked_add(overhead + size_of::<Pixels>())) else { return };
-        let Some(bytes) = followers.iter().try_fold(base, |sum, p| sum.checked_add(size_of::<Scaled>())?.checked_add(storage(p.input()?)?)) else {
-            return;
-        };
+        let Some(initial) = storage(leader).and_then(|bytes| bytes.checked_add(overhead)) else { return };
+        let Some(bytes) = followers.iter().try_fold(initial, |sum, scale| {
+            let payload = match scale.input()? {
+                LadderInput::Original(pixels) => storage(pixels)?,
+                LadderInput::Widened(words, _) => planes(words)?,
+            };
+            sum.checked_add(size_of::<Scaled>() + 2 * size_of::<usize>())?.checked_add(payload)
+        }) else { return };
         let used: usize = self.saved.iter().map(|s| s.bytes).sum();
         let Some(grant) = Reservation::admit(bytes, Some(self.budget.saturating_sub(used))) else { return };
         self.saved.push(Saved { frame: owner, files, leader: Arc::clone(leader), scales: followers, bytes, _grant: grant });
     }
 }
 
-fn storage(input: LadderInput<'_>) -> Option<usize> {
-    fn planes<T>(p: &Planes<T>) -> Option<usize> {
-        p.y.capacity().checked_add(p.u.capacity())?.checked_add(p.v.capacity())?.checked_mul(size_of::<T>())
-    }
-    let bytes = match input {
-        LadderInput::Widened(p, _) => planes(p)?,
-        LadderInput::Original(Pixels::Yuv420(_, Frame420::Bits8(p))) => planes(p)?,
-        LadderInput::Original(Pixels::Yuv420(_, Frame420::Bits10(p))) => planes(p)?,
-        _ => return None,
+fn planes<T>(p: &Planes<T>) -> Option<usize> {
+    p.y.capacity().checked_add(p.u.capacity())?.checked_add(p.v.capacity())?.checked_mul(size_of::<T>())
+}
+
+fn storage(pixels: &Pixels) -> Option<usize> {
+    let Pixels::Yuv420(_, frame) = pixels else { return None };
+    let bytes = match frame {
+        Frame420::Bits8(p) => planes(p)?,
+        Frame420::Bits10(p) => planes(p)?,
     };
     bytes.checked_add(2 * size_of::<usize>())
 }

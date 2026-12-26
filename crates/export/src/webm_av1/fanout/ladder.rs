@@ -278,12 +278,6 @@ impl Ladder<'_> {
 
     fn resize(&mut self, job: &Cx, comp: &Comp, image: Image, input: Input, size: (u32, u32)) -> Image {
         for scale in &mut self.scales {
-            // Reuse the widening buffer unless a returning pose owns it.
-            if Arc::get_mut(&mut scale.pixels).is_none() {
-                scale.pixels = Arc::default();
-            }
-            let Some(packed) = Arc::get_mut(&mut scale.pixels) else { continue };
-            packed.clear();
             if stopped(job) {
                 continue;
             }
@@ -298,7 +292,15 @@ impl Ladder<'_> {
                 self.reconstructions += 1;
             }
             let pixels = input.pack(job, comp, scaled.as_ref().unwrap_or(&image), job.output.channels, w, h);
-            packed.set(pixels, scale.size);
+            // A cached scale is immutable. Reuse its widened scratch only
+            // once the last returning-pose reservation has released it.
+            if let Some(slot) = Arc::get_mut(&mut scale.pixels) {
+                slot.set(pixels, scale.size);
+            } else {
+                let mut slot = Scaled::default();
+                slot.set(pixels, scale.size);
+                scale.pixels = Arc::new(slot);
+            }
             self.packs += u64::from(scaled.is_some());
         }
         if self.reconstruct_leader {
@@ -640,11 +642,11 @@ async fn run(
     if shared > 0 {
         report.timing.encoder.push_str(&format!(", {shared} WebM outputs reused AV1 packets"));
     }
-    if ladder.draws > 0 {
-        report.timing.encoder.push_str(&format!(", {} ladder source draws, {} certified ladder returns", ladder.draws, ladder.poses.hits));
-    }
     if ladder.reused_audio_groups > 0 {
         report.timing.encoder.push_str(&format!(", {} follower Opus groups reused", ladder.reused_audio_groups));
+    }
+    if ladder.draws > 0 {
+        report.timing.encoder.push_str(&format!(", {} ladder source draws, {} certified ladder returns", ladder.draws, ladder.poses.hits));
     }
     if ladder.reconstructions > 0 {
         report.timing.encoder.push_str(&format!(", {} pre-encode back-projections", ladder.reconstructions));
@@ -670,6 +672,23 @@ mod tests {
     use effectcraft_render::passes::block_on;
 
     use super::*;
+
+    #[test]
+    fn borrowed_group_requires_one_video_per_tick_even_with_interleaved_opus() {
+        let rate = FrameRate::FPS_29_97;
+        let block = |k, track| Block { ms: frame_ms(rate, k), track, key: k == 0, data: vec![1], discard_ns: 0 };
+        let mut group = [block(0, 1), block(0, 2), block(1, 1), block(2, 1)];
+        assert!(complete_group(rate, 0, 3, &group));
+        assert!(complete_group(rate, 1, 3, &group[1..]));
+        assert!(!complete_group(rate, 0, 3, &group[..3]));
+        assert!(!complete_group(rate, 0, 2, &group));
+        group[0].key = false;
+        assert!(!complete_group(rate, 0, 3, &group));
+        group[2].ms = group[3].ms;
+        assert!(!complete_group(rate, 1, 3, &group[1..]));
+        group[3].data.clear();
+        assert!(!complete_group(rate, 2, 3, &group[3..]));
+    }
 
     #[test]
     fn returning_poses_reuse_both_filters_but_preserve_the_pulse_and_every_rate_history() {
@@ -749,23 +768,6 @@ mod tests {
         let (refused, draws, packs, hits) = export(true, 1);
         assert!(refused == reference);
         assert_eq!((draws, packs, hits), (full, packed, 0));
-    }
-
-    #[test]
-    fn borrowed_group_requires_one_video_per_tick_even_with_interleaved_opus() {
-        let rate = FrameRate::FPS_29_97;
-        let block = |k, track| Block { ms: frame_ms(rate, k), track, key: k == 0, data: vec![1], discard_ns: 0 };
-        let mut group = [block(0, 1), block(0, 2), block(1, 1), block(2, 1)];
-        assert!(complete_group(rate, 0, 3, &group));
-        assert!(complete_group(rate, 1, 3, &group[1..]));
-        assert!(!complete_group(rate, 0, 3, &group[..3]));
-        assert!(!complete_group(rate, 0, 2, &group));
-        group[0].key = false;
-        assert!(!complete_group(rate, 0, 3, &group));
-        group[2].ms = group[3].ms;
-        assert!(!complete_group(rate, 1, 3, &group[1..]));
-        group[3].data.clear();
-        assert!(!complete_group(rate, 2, 3, &group[3..]));
     }
 
     #[test]
