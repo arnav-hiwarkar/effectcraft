@@ -24,7 +24,7 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |Exact holds, one stream|Yes, once the job has settled on the CPU. Each reused picture passes on the record of the files it was drawn from.|
 |Exact holds, parallel groups|Yes, on the CPU and on the GPU, for any comp. The frames that one pass asks for are grouped by the renderer's picture key and each picture is drawn once. 4:2:0 encoder input only, so not ProRes or VP9 with alpha.|
 |Tiles, card holds|Yes, on the same terms.|
-|Group repeats|Yes, and only there: they need the disk cache. On the CPU or the GPU.|
+|Group repeats|Yes, and only there: they need the disk cache. With a settled CPU renderer or a single GPU encoding lane.|
 |Affine holds, period and splice replay|No. They need a job with no GPU and no disk cache.|
 |Matte reuse|Yes. Every picture is still drawn and compared, and each file is stored in the disk cache as before.|
 |PNG cycles|No. They need a job with no disk cache: a replayed file has no record there, so the next export would be slower.|
@@ -43,10 +43,19 @@ that line up with the keyframe interval, for any layer type the disk cache can n
 
 * It does nothing for H.264, bitrate movies, ProRes or image sequences, for comps with expressions
   or third-party effects, or for a loop that does not line up with the interval.
+* Unsettled renderer trials and parallel GPU groups retain their original batching. Splitting
+  those runs could select a different compositor or change where conversion rounds samples.
+* A repeated group must carry the same source stamps as its original. Exhausting the source
+  record budget or encountering a replacement with other dependencies restores normal encoding.
 * The plan costs one more walk over the frames' keys before the export starts.
 * Repeats are only taken out where that adds no round of groups encoded side by side.
-* The first repeat waits up to 250 ms for the cache to finish writing. If the earlier group was not
+* Each repeat waits up to 250 ms only for its own pending key. If the earlier group was not
   stored, the rest of the run is encoded as before, except that it starts at that point.
+
+The timing label separates frames planned for repeated groups from frames loaded after
+packet and source validation. Another writer may have published the same key. Loaded frames
+can still be cancelled before delivery. Only the separate HEVC packet replay path counts
+samples handed to the muxer.
 
 ## To compare
 

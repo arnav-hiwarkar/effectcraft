@@ -12,10 +12,21 @@ const MAX_SNAPSHOTS: usize = 1 << 16;
 #[derive(Default)]
 pub(super) struct Proofs {
     snapshots: Vec<Sources>,
+    originals: std::collections::HashMap<u128, effectcraft_render::disk_cache::EntryFiles>,
     charged: u64,
 }
 
 impl Proofs {
+    /// Bound original stamps as well as reloaded ones. Without a record
+    /// the repeat is an ordinary cache miss, even if a write succeeded.
+    pub(super) fn remember(&mut self, key: u128, files: effectcraft_render::disk_cache::EntryFiles) {
+        let bytes = files.files().iter().map(|file| (std::mem::size_of_val(file) + file.path.len()) as u64).sum::<u64>();
+        if bytes <= LIST_BUDGET - self.charged && self.originals.len() < MAX_SNAPSHOTS && self.originals.try_reserve(1).is_ok() {
+            self.charged += bytes;
+            self.originals.insert(key, files);
+        }
+    }
+
     fn reserve(&mut self, bytes: u64) -> bool {
         self.snapshots.len() < MAX_SNAPSHOTS && bytes <= LIST_BUDGET - self.charged && self.snapshots.try_reserve(1).is_ok()
     }
@@ -121,7 +132,7 @@ impl Stream<'_, '_> {
     }
 
     /// All samples are owned before submission, so validate them in one pass.
-    pub(super) fn buffered_group(&self, read: Read) -> Option<EncodedUnit> {
+    pub(super) fn buffered_group(&self, read: Read, repeated: bool) -> Option<EncodedUnit> {
         let cache = self.kept.cache;
         let generation = cache.drop_generation();
         if cache.is_dropping() {
@@ -132,7 +143,11 @@ impl Stream<'_, '_> {
         if cache.drop_generation() != generation || cache.is_dropping() || !self.kept.replay_valid_revision() {
             return None;
         }
-        lock(&self.kept.segments).retain(sources)?;
+        let mut proofs = lock(&self.kept.segments);
+        if repeated && !sources.matches_files(proofs.originals.get(&read.key)?) {
+            return None;
+        }
+        proofs.retain(sources)?;
         Some(unit)
     }
 
@@ -323,6 +338,7 @@ mod tests {
                     let rest = runs.next(3);
                     assert!(rest.fresh);
                     assert_eq!((rest.start, rest.end), (3, 9));
+                    assert!(stream.cx.timing(0.0, 3).encoder.contains("planned 6 frames, loaded 0"));
                     return;
                 }
                 for start in [3, 6] {
@@ -335,10 +351,38 @@ mod tests {
                         .unwrap();
                     assert_eq!(bytes, [1, 2, 3]);
                 }
+                let label = stream.cx.timing(0.0, 9).encoder;
+                assert!(label.contains("planned 6 frames, loaded 6"), "{label}");
+                assert!(!label.contains("muxed"), "{label}");
                 assert_eq!(stream.kept.reused.load(Ordering::Relaxed), 0, "nothing came from an earlier export");
                 assert!(stream.kept.replay_valid());
             });
         }
+    }
+
+    #[test]
+    fn a_replacement_with_different_dependencies_cannot_supply_a_repeat() {
+        with_frames(6, |stream, source| {
+            let mut runs = Runs::new(Some(stream), 6, 1);
+            runs.plan_repeats(1);
+            assert_eq!(runs.next(0).end, 3);
+            for k in 0..3 {
+                let file = ReadFile::new(source, FileStamp::native(source).unwrap());
+                stream.kept.note(k, [file].into_iter().collect());
+                stream.add(&[k as u8 + 1], None, k == 0, 0, k + 1);
+            }
+            assert!(runs.ended(3));
+            stream.finish();
+            let cache = stream.kept.cache;
+            cache.flush();
+            let key = *lock(&stream.kept.done).iter().next().unwrap();
+            let unit = cache.get_encoded(key).unwrap();
+            assert!(cache.put_encoded(key, unit, &ReadFiles::default(), cache.drop_generation(), std::time::SystemTime::now()));
+            cache.flush();
+            assert!(cache.holds_encoded(key));
+            assert!(runs.next(3).fresh);
+            assert!(stream.cx.timing(0.0, 3).encoder.contains("planned 3 frames, loaded 0"));
+        });
     }
 
     #[test]
@@ -539,7 +583,7 @@ mod tests {
             let mut runs = Runs::new(Some(stream), 5, 1);
             let read = stream.group_read(runs.pieces[0]).unwrap();
             assert!(stream.segment(read).is_none());
-            assert!(stream.buffered_group(read).is_none());
+            assert!(stream.buffered_group(read, false).is_none());
             assert!(runs.next(0).fresh);
             assert!(runs.ended(3));
             assert!(runs.next(3).replay());

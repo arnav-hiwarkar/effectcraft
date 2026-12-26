@@ -580,6 +580,8 @@ pub(crate) struct Cx<'a> {
     written: Mutex<out::Written>,
     hardware: std::sync::OnceLock<Result<crate::hardware::Receipt, String>>,
     // Intra-movie replay has no relationship to the disk cache hit counter.
+    repeat_plan: std::sync::OnceLock<u64>,
+    repeat_loaded: std::sync::atomic::AtomicU64,
     replay_plan: std::sync::OnceLock<u64>,
     replay_written: std::sync::atomic::AtomicU64,
     pending: out::Pending,
@@ -769,6 +771,8 @@ impl<'a> Cx<'a> {
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
             hardware: Default::default(),
+            repeat_plan: Default::default(),
+            repeat_loaded: Default::default(),
             replay_plan: Default::default(),
             replay_written: Default::default(),
             pending: out::Pending::new(job.options.strict_sink_budget),
@@ -824,6 +828,19 @@ impl<'a> Cx<'a> {
         self.phases.record(Stage::Audio, elapsed);
     }
 
+    pub(crate) fn plan_repeats(&self, frames: u64) {
+        let _ = self.repeat_plan.set(frames);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn repeats_planned(&self) -> bool {
+        self.repeat_plan.get().is_some()
+    }
+
+    pub(crate) fn loaded_repeat(&self, frames: u64) {
+        self.repeat_loaded.fetch_add(frames, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn plan_replay(&self, frames: u64) {
         let _ = self.replay_plan.set(frames);
     }
@@ -864,6 +881,10 @@ impl<'a> Cx<'a> {
                 let scheduled = self.sequence_overlap.load(std::sync::atomic::Ordering::Relaxed);
                 if scheduled > 0 {
                     label.push_str(&format!(", {scheduled} pictures scheduled for overlapping compression"));
+                }
+                if let Some(planned) = self.repeat_plan.get() {
+                    let loaded = self.repeat_loaded.load(std::sync::atomic::Ordering::Relaxed);
+                    label.push_str(&format!(", repeated groups planned {planned} frames, loaded {loaded}"));
                 }
                 if let Some(planned) = self.replay_plan.get() {
                     let written = self.replay_written.load(std::sync::atomic::Ordering::Relaxed);
@@ -2476,6 +2497,10 @@ impl<'a> Cx<'a> {
             return None;
         }
         let drawn = self.draw_gop(comp, firsts.clone(), size, input, packed).await;
+        // A fallback can invalidate the compositor key during the draw.
+        if !self.can_hold() || drawn.len() != firsts.len() {
+            return None;
+        }
         let mut pictures = Vec::with_capacity(drawn.len());
         for picture in drawn {
             pictures.push(match picture {
@@ -2484,10 +2509,10 @@ impl<'a> Cx<'a> {
                 _ => return None,
             });
         }
+        let complete = slots.iter().map(|&slot| pictures.get(slot)?.share()).collect::<Option<Vec<_>>>()?;
         self.note_slots(ks, &slots, &self.slot_files(None, &firsts));
         log::debug!(target: "effectcraft_export", "GOP pass drew {} of {} pictures", firsts.len(), ks.len());
-        // (a stopped export draws fewer: end where it did)
-        Some(slots.into_iter().map_while(|slot| pictures.get(slot).and_then(Pixels::share)).collect())
+        Some(complete)
     }
 
     /// Draw every one of `ks`.

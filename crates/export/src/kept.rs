@@ -861,9 +861,12 @@ impl<'c, 'a> Stream<'c, 'a> {
         if !self.independent() || self.total <= n || self.total > MAX_FRAMES || self.cx.job.sink.is_some() || self.cx.job.options.staged_timeline {
             return pieces;
         }
-        // Groups that are alike on one compositor are planned to be so on the other. What is taken
-        // goes by the key on the one chosen ([`Stream::again`]).
-        let on = self.cx.backend();
+        // Do not change the renderer trial batch or turn a parallel GPU
+        // pass into a serial pass that may pack on another device.
+        let Some(on) = self.cx.choice().map(|c| c.renderer) else { return pieces };
+        if self.even.is_some() || (on == JobRenderer::Gpu && lanes > 1) {
+            return pieces;
+        }
         let made;
         let keys = match self.keys.get().filter(|keys| keys.on == on) {
             Some(keys) => &keys.frames,
@@ -1168,7 +1171,18 @@ impl<'c, 'a> Stream<'c, 'a> {
         }
         let planned = keys.actions.as_ref().and_then(|memo| memo.lookup(&frames, files, kept.cache));
         if let Some(key) = planned.unwrap_or_else(|| self.piece_key(frames, &keys.frames, on)) {
-            try_keep(&kept.room, &kept.done, key, bytes, || enqueue(key));
+            try_keep(&kept.room, &kept.done, key, bytes, || {
+                if !enqueue(key) {
+                    return false;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.cx.repeats_planned()
+                    && let Some(original) = effectcraft_render::disk_cache::EntryFiles::of(files, None).and_then(|f| f.settled(kept.started))
+                {
+                    lock(&kept.segments).remember(key, original);
+                }
+                true
+            });
         }
     }
 
@@ -1331,7 +1345,7 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
         self.pieces = stream.cx.timed(crate::pipeline::Stage::Render, || stream.with_repeats(pieces, lanes)).into();
         let frames: u64 = self.pieces.iter().filter(|p| matches!(p, Piece::Again { .. })).map(|p| p.range().end - p.range().start).sum();
         if frames > 0 {
-            stream.cx.plan_replay(frames);
+            stream.cx.plan_repeats(frames);
         }
     }
 
@@ -1385,7 +1399,7 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
             self.making = fresh;
             match (self.stream, fresh) {
                 (Some(stream), true) => stream.begin(self.now.start),
-                (Some(stream), false) if again => stream.cx.wrote_replay(self.now.end - self.now.start),
+                (Some(stream), false) if again => stream.cx.loaded_repeat(self.now.end - self.now.start),
                 (Some(stream), false) if !self.uses_file() => stream.reused(self.now.end - self.now.start),
                 _ => {}
             }
@@ -1421,7 +1435,7 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
                 self.segment = Some(stream.segment(read)?);
                 return None;
             }
-            return stream.buffered_group(read);
+            return stream.buffered_group(read, again);
         }
         if self.read.is_empty() {
             let next = self.pieces.iter().take_while(|p| matches!(p, Piece::Kept { .. })).take(self.ahead - 1);

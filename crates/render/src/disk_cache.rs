@@ -505,6 +505,9 @@ struct Queue {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     job_bytes: usize,
     busy: bool,
+    /// Only the active encoded key can justify waiting for a cache miss.
+    #[cfg(not(target_arch = "wasm32"))]
+    writing_encoded: Option<u128>,
     /// Unfinished purges being deleted at open ([`DiskCache::open`]); [`DiskCache::flush`] waits
     /// for them.
     sweeps: usize,
@@ -1225,6 +1228,8 @@ impl DiskCache {
                     jobs: Default::default(),
                     job_bytes: 0,
                     busy: cfg!(not(target_arch = "wasm32")),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    writing_encoded: None,
                     sweeps: 0,
                     purges: 0,
                     interrupted_drops: vec![],
@@ -2293,7 +2298,7 @@ impl DiskCache {
             // (the index is never looked at with the queue locked)
             while !self.contains(Kind::Encoded, key) {
                 let Ok(q) = m.lock() else { break };
-                let queued = q.busy || q.jobs.iter().any(|j| matches!(j, Job::Write(Kind::Encoded, k, ..) if *k == key));
+                let queued = q.writing_encoded == Some(key) || q.jobs.iter().any(|j| matches!(j, Job::Write(Kind::Encoded, k, ..) if *k == key));
                 let Some(left) = limit.checked_sub(started.elapsed()).filter(|left| queued && !left.is_zero()) else { break };
                 if cv.wait_timeout(q, left).is_err() {
                     break;
@@ -2523,6 +2528,10 @@ fn writer(dc: std::sync::Weak<DiskCache>, q: Arc<(Mutex<Queue>, Condvar)>) {
                     && let Some(j) = g.pop()
                 {
                     g.busy = true;
+                    g.writing_encoded = match &j {
+                        Job::Write(Kind::Encoded, key, ..) => Some(*key),
+                        _ => None,
+                    };
                     break j;
                 }
                 if dc.strong_count() == 0 {
@@ -2548,6 +2557,7 @@ fn writer(dc: std::sync::Weak<DiskCache>, q: Arc<(Mutex<Queue>, Condvar)>) {
         drop(cache);
         if let Ok(mut g) = m.lock() {
             g.busy = false;
+            g.writing_encoded = None;
             if let Some(key) = written {
                 g.pending_frames.remove(&key);
             }
@@ -3978,6 +3988,8 @@ mod tests {
             jobs: Default::default(),
             job_bytes: 0,
             busy: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            writing_encoded: None,
             sweeps: 0,
             purges: 0,
             interrupted_drops: vec![],
