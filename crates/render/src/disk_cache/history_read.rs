@@ -180,6 +180,14 @@ impl Record {
 }
 
 impl HistoryReader {
+    /// A direct splice cannot rely on length and modification time alone.
+    /// Even a valid replacement entry may name a source changed after an
+    /// earlier group in this export was drawn.
+    pub fn settled_before(&self, started: std::time::SystemTime) -> bool {
+        let before = crate::reads::epoch_nanos(started);
+        self.sources.files.files().iter().all(|file| matches!(file.stamp, super::EntryStamp::Settled { changed, .. } if changed <= before))
+    }
+
     /// Sync flag, composition offset and input count for each remaining packet.
     /// Preflight a splice without reading payloads again. Packet delivery checks
     /// that the header still matches the one indexed here.
