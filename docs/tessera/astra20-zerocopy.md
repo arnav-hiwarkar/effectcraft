@@ -10,9 +10,13 @@ planar transport. This experiment connects those paths.
 
 Use a native CLI render with `--gpu` and an explicit trusted
 `--video-helper`. Use a GPU-enabled project and confirm which renderer
-actually ran. Set `EFFECTCRAFT_GPU_DIRECT_MAP=1` before creating the
-headless device and `EFFECTCRAFT_GPU_SURFACE_LEASE=1` for the export.
-A supplied device must already enable MAPPABLE_PRIMARY_BUFFERS.
+actually ran. Set `EFFECTCRAFT_GPU_SURFACE_LEASE=1` for the export.
+Devices without MAPPABLE_PRIMARY_BUFFERS copy tight packed storage into
+a readback buffer and lend that mapping to the helper. To request direct
+storage mapping on a supported headless device, also set
+`EFFECTCRAFT_GPU_DIRECT_MAP=1` before device creation. Compare both
+routes on discrete GPUs. [wgpu's feature guide](https://docs.rs/wgpu/latest/wgpu/struct.Features.html#associatedconstant.MAPPABLE_PRIMARY_BUFFERS)
+warns that mapping primary buffers can be expensive on separate memory.
 The standalone host example alone does not attach a GPU.
 
 The job must report hardware use and accept the exact semiplanar layout.
@@ -35,7 +39,9 @@ view, unmaps once and only then returns the buffers to the matching pool
 generation. Cancellation discards pending buffers. A trim invalidates
 recycling without revoking an already completed picture. The common
 256 MiB pool admits at most two such slots, each charged at most 64 MiB
-including parameters. Keep room for planar input under backpressure.
+including parameters and any staging allocation. Two staged UHD P010
+pictures each need 49,766,400 bytes plus parameters. Keep room for
+planar input under backpressure.
 The opt-in queue caps lookahead at two. Record any lost overlap.
 
 The v1 host borrows the map for a synchronous exchange-file write. The
@@ -48,6 +54,27 @@ allocation, matching device and generation, compatible plane pitches,
 authenticated handle transport, producer completion and explicit encoder
 release before reuse. No such contract exists in v1.
 
+## Planar encoder inputs
+
+A native hardware GPU can fuse the final translated Normal layer
+when producing separate Y, U and V planes for a software encoder or
+when the hardware surface queue is full. This path requires no helper
+or surface lease. It preserves the existing low-aligned ten-bit words
+and the reader's removal of row padding. The semiplanar variant instead
+interleaves U and V and uses the high ten bits for P010. Both layouts
+can occupy the same number of bytes, so a reused allocation alone
+cannot identify the packing.
+
+Odd planar frames and mean-colour chroma keep the original conversion.
+Odd hardware surfaces are still refused. Software GPU adapters keep the
+ordinary renderer. Both layouts admit integer translations and bilinear
+pans. Each fractional axis adds one pixel to the filter footprint before
+clipping. The shader samples one texel for an aligned draw, two for a
+one-axis pan and four for diagonal motion. Exterior taps are transparent.
+Bicubic sampling, fractional nearest-neighbour placement, scaling,
+rotation, multiple shutter samples and an unavailable fused pipeline
+use the prepared layer in the original warp.
+
 ## Byte ledger
 
 For one fresh aligned picture, count reads and writes separately. Let A
@@ -55,17 +82,25 @@ be 1.5 B/px for NV12 or 3 B/px for P010LE. At UHD those are 12,441,600
 and 24,883,200 bytes. Each full copy costs 2A. Map span, lifetime and
 held capacity add no copy by themselves.
 
-| Logical stage | Staged planar | Direct planar | Direct lease |
-|---|---:|---:|---:|
-| RGBA32F texture read | 16 | 16 | 16 |
-| Packed storage write | A | A | A |
-| Explicit staging | 2A | 0 | 0 |
-| Owned host plane copy | 2A | 2A | 0 |
-| Producer subtotal, 8-bit / 10-bit | 23.5 / 31 | 20.5 / 25 | 17.5 / 19 |
-| Host to file | 2A | 2A | 2A |
-| File to VT input or scratch | 2A | 2A | 2A |
-| VT planar scratch to CoreVideo | 2A | 2A | 0 |
-| Through VT input, 8-bit / 10-bit | 32.5 / 49 | 29.5 / 43 | 23.5 / 31 |
+| Logical stage | Staged planar | Direct planar | Staged lease | Direct lease |
+|---|---:|---:|---:|---:|
+| RGBA32F texture read | 16 | 16 | 16 | 16 |
+| Packed storage write | A | A | A | A |
+| Explicit staging | 2A | 0 | 2A | 0 |
+| Owned host plane copy | 2A | 2A | 0 | 0 |
+| Producer subtotal, 8-bit / 10-bit | 23.5 / 31 | 20.5 / 25 | 20.5 / 25 | 17.5 / 19 |
+| Host to file | 2A | 2A | 2A | 2A |
+| File to VT input or scratch | 2A | 2A | 2A | 2A |
+| VT planar scratch to CoreVideo | 2A | 2A | 0 | 0 |
+| Through VT input, 8-bit / 10-bit | 32.5 / 49 | 29.5 / 43 | 26.5 / 37 | 23.5 / 31 |
+
+For the final translated Normal draw, compare the whole sequence
+from the backdrop onward. Fusing this draw into either packing kernel removes
+the full float canvas write and subsequent read, 32 logical bytes per
+pixel. A sole visible layer also saves the 16-byte transparent backdrop
+read. The blank texture can still be allocated and bound. Multilayer
+draws retain the backdrop read. The table starts at an already rendered
+canvas and excludes these savings.
 
 These are logical payload passes for the bundled VT helper. Exclude
 allocation zeroing, validation scans, control traffic, padding, driver
@@ -87,7 +122,7 @@ canvas write 5.5, canvas read and final plane write 5.5, encoder read
 
 ## Prove it wrong
 
-Compare staged planar, direct planar and direct lease on the same host
+Compare planar output and leases with and without staging on the same host
 and adapter. Alternate order for at least five cold pairs per scene.
 Keep depth, encoder, GOP, rate, quality, audio, concurrency and delivery
 settings fixed. Include startup, drain, validation and publication.

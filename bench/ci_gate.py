@@ -1,4 +1,5 @@
 """Cold process regression screen using the fork's pinned census and verifier."""
+import argparse
 import os
 import statistics
 import sys
@@ -47,7 +48,36 @@ REGIMES = ORIGINAL | {name: regime for name, (_, regime) in EXTRA.items()}
 LIMITS = {"ns": 10, "kib": 20}
 
 
-def evaluate(scene, data):
+def hold_environment(side):
+    require(side in census.SIDES, "unknown hold comparison arm")
+    # The CPU sink prevents card reuse. Keep it and the umbrella switch off
+    # on both arms even on a host with experiments enabled by default.
+    enabled = "1" if side == "plain" else "0"
+    return {"EFFECTCRAFT_TESSERA": "0", "EFFECTCRAFT_TESSERA_SINK": "0",
+            "EFFECTCRAFT_TESSERA_HOLDS": enabled, "EFFECTCRAFT_TESSERA_CARD_HOLDS": enabled}
+
+
+def with_holds(export):
+    # The pinned producer runs each arm synchronously in a fresh process.
+    # Scope switches to that call, outside the timer and away from generation.
+    def measure(plan, root, side):
+        flags = hold_environment(side)
+        previous = {key: os.environ.get(key) for key in flags}
+        try:
+            os.environ.update(flags)
+            row = export(plan, root, side)
+            row["switches"] = flags
+            return row
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+    return measure
+
+
+def evaluate(scene, data, holds_profile=False):
     issues = []
     # Reuse the offline validator for source, decode, plan, order, per-arm
     # telemetry, duplicate trials, cache, fallback and output stability checks.
@@ -68,7 +98,9 @@ def evaluate(scene, data):
     scores["ns"]["tenfold_pairs"] = sum(pair["base"]["ns"] >= 10 * pair["plain"]["ns"]
                                         for pair in rows)
     for pair in rows:
-        for row in pair.values():
+        for side, row in pair.items():
+            if holds_profile:
+                require(row["switches"] == hold_environment(side), "wrong hold switches")
             timing = row["timing"]
             require(timing["renderer"].startswith("Software Rendering"), "expected CPU renderer")
             require("built-in software encoder (not a hardware encoder)" in timing["encoder"],
@@ -96,7 +128,7 @@ def original_summary(scenes, metric):
 
 
 def summary(report):
-    lines = [f"## Fresh-process CPU export · {report['status']}",
+    lines = [f"## Fresh-process CPU export · {report['comparison']} · {report['status']}",
              "Five alternating pairs per scene, disk cache off. Ratios above 1 favour the candidate.",
              "", "| Scene | Regime | Base s | Head s | Wall × | Peak RSS × | Output | Verdict |",
              "|---|---|---:|---:|---:|---:|---|---|"]
@@ -124,7 +156,7 @@ def summary(report):
     return "\n".join(lines) + "\n"
 
 
-def run():
+def run(holds_profile=False):
     require(list(REGIMES) == list(FRAMES) and census.REPS == 5, "wrong census matrix")
     scenes, held, errors, sources = {}, {}, {}, set()
     for scene in FRAMES:
@@ -133,7 +165,7 @@ def run():
             # A partial file may exist if the exporter or input recheck failed.
             census.run_scene(scene)
             data = read(census.REPORT / f"{scene}.json")
-            result, issues = evaluate(scene, data)
+            result, issues = evaluate(scene, data, holds_profile)
             source = data["sources"][scene + ".ecproj"]
             require(source not in sources, "duplicate project across scenes")
             sources.add(source)
@@ -146,6 +178,7 @@ def run():
             errors[scene] = f"{type(exc).__name__}: {exc}"
     status = "INCOMPLETE" if errors else "HOLD" if held else "PASS"
     report = dict(status=status, mode="fresh-process CPU, disk cache off",
+                  comparison="same head, exact and card holds off/on" if holds_profile else "base/head",
                   max_increase_pct=LIMITS, ratio="median paired base/candidate",
                   scenes=scenes, held=held, errors=errors)
     if not errors:
@@ -162,18 +195,30 @@ def run():
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--holds", action="store_true", help="compare one head binary with holds off and on")
+    holds = parser.parse_args().holds
+    if holds:
+        require(all(binary.samefile("dist/head") for binary in (census.BASE, census.HEAD)),
+                "both hold arms must use the head binary")
+        census.REPORT = Path("report/holds")
+        census.export = with_holds(census.export)
     census.REPORT.mkdir()
     run_id = f"{os.environ['GITHUB_RUN_ID']}.{os.environ['GITHUB_RUN_ATTEMPT']}"
     manifest = dict(run=run_id, gate=Path("bench/gate.rev").read_text().strip(),
                     generator=os.environ["GENERATOR"], census=os.environ["CENSUS"])
     for side, binary, ref in (("base", census.BASE, "BASE_SHA"), ("head", census.HEAD, "GITHUB_SHA")):
-        prefix = Path("dist") / side
+        prefix = Path("dist") / ("head" if holds else side)
+        if holds:
+            ref = "GITHUB_SHA"
         require(prefix.with_suffix(".rev").read_text().strip() == os.environ[ref], "wrong revision")
         require(prefix.with_suffix(".run").read_text().strip() == run_id, "mixed build attempts")
         manifest[side] = dict(revision=os.environ[ref], sha256=census.sha(binary))
+        if holds:
+            manifest[side]["switches"] = hold_environment("base" if side == "base" else "plain")
         census.invoke(binary, "--help")
     census.save("manifest", manifest)
-    return run()
+    return run(holds)
 
 
 if __name__ == "__main__":

@@ -9,22 +9,33 @@ fn main() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     if has("-hwaccel", "d3d11va") {
-        assert!(has("-hwaccel_output_format", "d3d11") && has("-vf", "hwdownload,format=nv12"));
+        let small = has("-vf", "scale_d3d11=32:32,hwdownload,format=nv12");
+        assert!(has("-hwaccel_output_format", "d3d11") && (small || has("-vf", "hwdownload,format=nv12")));
+        let area = if small { 32 * 32 } else { 128 * 128 };
         let mut stream = Vec::new();
         input.read_to_end(&mut stream)?;
         for slice in stream.windows(8).filter(|n| n[..3] == [0, 0, 1] && matches!(n[3], 0x65 | 0x41)) {
-            output.write_all(&[slice[5]; 128 * 128])?;
-            output.write_all(&slice[6..8].repeat(64 * 64))?;
+            output.write_all(&vec![slice[5]; area])?;
+            output.write_all(&slice[6..8].repeat(area / 4))?;
         }
         return Ok(());
     }
-    assert!(has("-vf", "hwupload,format=d3d11") && has("-hw_encoding", "1") && has("-c:v", "h264_mf"));
+    let compact = has("-vf", "hwupload,format=d3d11,loop=loop=7:size=1:start=3");
+    assert!((compact || has("-vf", "hwupload,format=d3d11")) && has("-hw_encoding", "1") && has("-c:v", "h264_mf"));
     let corrupt = has("-rate_control", "cbr");
     assert!(corrupt || has("-rate_control", "pc_vbr"));
     eprintln!("#tb 0: 1/30\n#codec_id 0: h264\n#dimensions 0: 128x128");
     let mut frame = [0; 24576];
     let mut index = 0;
-    while input.read_exact(&mut frame).is_ok() {
+    loop {
+        // The loop emits exactly seven additional black pictures without
+        // consuming the first movie frame.
+        if !(compact && (4..11).contains(&index)) && input.read_exact(&mut frame).is_err() {
+            break;
+        }
+        if (3..11).contains(&index) {
+            assert_eq!([frame[0], frame[16384], frame[16385]], [16, 128, 128]);
+        }
         let mut packet = if matches!(index, 0 | 2 | 11) {
             vec![0, 0, 1, 0x67, 100, 0, 30, 0xac, 0xb4, 0x10, 0x23, 0x20, 0, 0, 1, 0x68, 0xe0, 0, 0, 1, 0x65, 0xb8]
         } else {
@@ -37,6 +48,7 @@ fn main() -> io::Result<()> {
             codes.swap(1, 2);
         }
         if index >= 11 {
+            assert_eq!(codes, [0, 0, 0]);
             codes = [16, 128, 128];
         }
         packet.extend_from_slice(&codes);

@@ -23,11 +23,9 @@ mod movie8;
 mod traffic;
 pub use traffic::PackedTraffic;
 
-const YUV: &str = concat!(include_str!("shaders/yuv.wgsl"), "\nfn canvas_pixel(pos: vec2<u32>) -> vec4<f32> { return filtered(pos); }\n");
-
 pub(crate) struct YuvPipe {
     #[cfg(not(target_arch = "wasm32"))]
-    composite: std::sync::OnceLock<Option<surface::CompositePipe>>,
+    composite: [std::sync::OnceLock<Option<surface::CompositePipe>>; 2],
     bgl: wgpu::BindGroupLayout,
     pipe: wgpu::ComputePipeline,
     movie8: std::sync::OnceLock<Option<wgpu::ComputePipeline>>,
@@ -40,7 +38,10 @@ pub(crate) struct YuvPipe {
 impl YuvPipe {
     pub(crate) fn new(device: &wgpu::Device) -> Result<YuvPipe, String> {
         crate::context::init_resource(device, "yuv420", || {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("yuv420"), source: wgpu::ShaderSource::Wgsl(YUV.into()) });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("yuv420"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("shaders/yuv.wgsl").into()),
+            });
             let storage =
                 wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None };
             let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -123,6 +124,12 @@ impl Layout {
     /// Workgroups of 8×8 invocations, each 8×2 pixels.
     fn groups(self) -> (u32, u32) {
         (self.w.div_ceil(64), self.h.div_ceil(16))
+    }
+
+    /// One chroma word per plane. Separate U and V span twice as many pixels as UV.
+    fn composite_groups(self, semiplanar: bool) -> (u32, u32) {
+        let columns = if semiplanar { 32 } else { 64 };
+        (self.w.div_ceil(columns / self.sample), self.h.div_ceil(16))
     }
 
     fn movie(mut self) -> Self {
@@ -444,7 +451,13 @@ impl crate::Gpu {
         // The encoder goes before the wait: its textures return to the pool for the next frame.
         let planes = {
             let mut e = Enc::new(&self.ctx);
-            start(&mut e, yp, (w, h), bg, conversion, |e| walk::render(e, r, comp, t))?
+            start(&mut e, yp, (w, h), bg, conversion, |e| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if !e.g.software {
+                    return surface::composite::planar(e, yp, r, comp, t, (w, h), conversion);
+                }
+                walk::render(e, r, comp, t).map(MovieInput::from)
+            })?
         };
         Some(Pending420::new(move || {
             let planes = planes.finish()?;
@@ -487,7 +500,7 @@ fn record<'e>(
     dispatch: Dispatch,
     output: &Output,
     pipeline: &wgpu::ComputePipeline,
-    extra: Option<&wgpu::BindGroup>,
+    extra: Option<&Composite>,
 ) -> &'e mut wgpu::CommandEncoder {
     let g = e.g;
     let view = img.texture.create_view(&Default::default());
@@ -505,10 +518,12 @@ fn record<'e>(
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("yuv420"), timestamp_writes: None });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
-        if let Some(extra) = extra {
-            pass.set_bind_group(1, extra, &[]);
-        }
-        let (x, y) = dispatch.extent.groups();
+        let (x, y) = if let Some(layer) = extra {
+            pass.set_bind_group(1, &layer.group, &[]);
+            dispatch.extent.composite_groups(layer.semiplanar)
+        } else {
+            dispatch.extent.groups()
+        };
         pass.dispatch_workgroups(x, y, 1);
     }
     enc
@@ -516,7 +531,7 @@ fn record<'e>(
 
 #[cfg(test)]
 fn start_image<'a>(e: &mut Enc<'a>, yp: &'a YuvPipe, img: &GpuImage, bg: [f32; 3], conversion: Conversion) -> Option<Pending<'a>> {
-    start(e, yp, (img.width, img.height), bg, conversion, |_| Some(img.clone()))
+    start(e, yp, (img.width, img.height), bg, conversion, |_| Some(img.clone().into()))
 }
 
 /// Reserve before rendering so a full pool can decline without a wasted walk.
@@ -526,7 +541,7 @@ pub(crate) fn start<'a>(
     (w, h): (u32, u32),
     bg: [f32; 3],
     conversion: Conversion,
-    render: impl FnOnce(&mut Enc<'a>) -> Option<GpuImage>,
+    render: impl FnOnce(&mut Enc<'a>) -> Option<MovieInput>,
 ) -> Option<Pending<'a>> {
     let target = Target::movie(&e.g.device);
     start_for(e, yp, (w, h), bg, conversion, Packing { target, pipeline: &yp.pipe, resize: None }, render)
@@ -555,7 +570,12 @@ fn start_for<'a, I: Into<MovieInput>>(
     let layout = Layout::new(ow, oh, conversion.output(), &g.device.limits())?.movie();
     let size = match target {
         #[cfg(not(target_arch = "wasm32"))]
-        Target::Surface | Target::StagedSurface => layout.surface_bytes()?,
+        Target::Surface | Target::StagedSurface => {
+            if resize.is_none() && layout.composite_groups(true).0 > g.device.limits().max_compute_workgroups_per_dimension {
+                return None;
+            }
+            layout.surface_bytes()?
+        }
         _ => layout.size(),
     };
     let pixels = u64::from(ow) * u64::from(oh);
@@ -577,12 +597,13 @@ fn start_for<'a, I: Into<MovieInput>>(
     submit(e, yp, kernel, target, render)
 }
 
-struct MovieInput {
+pub(crate) struct MovieInput {
     canvas: GpuImage,
     composite: Option<Composite>,
 }
 
 struct Composite {
+    semiplanar: bool,
     pipeline: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
     loads: u64,
@@ -635,7 +656,7 @@ fn submit<'a, I: Into<MovieInput>>(
     }
     let reused = cached.is_some();
     let (pipe, extra, loads) = match &composite {
-        Some(c) => (&c.pipeline, Some(&c.group), loads + c.loads),
+        Some(c) => (&c.pipeline, Some(c), c.loads),
         None => (pipe, None, loads),
     };
     // A fused layer contributes more than the canvas. Never stamp it.

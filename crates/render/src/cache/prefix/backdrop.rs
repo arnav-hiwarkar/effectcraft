@@ -117,6 +117,18 @@ impl Renderer<'_> {
         Some(Backdrop { artifact, layers })
     }
 
+    /// Both samples must start from the same immutable artifact. Restrict
+    /// this probe to shared bytes so it never copies a float canvas.
+    pub(crate) fn shared_backdrop_end(&self, now: &EvalCtx, then: &EvalCtx, above: &[&Layer], below: &[&Layer]) -> Option<usize> {
+        let p = self.effect_plan?.backdrop.get()?;
+        if !matches!(&p.artifact.pixels, super::PlannedPixels::Packed(_)) {
+            return None;
+        }
+        let (_, end) = self.planned_backdrop(now, above)?;
+        self.planned_backdrop(then, below)?;
+        Some(end)
+    }
+
     pub(crate) fn planned_backdrop(&self, ctx: &EvalCtx, visible: &[&Layer]) -> Option<(Canvas, usize)> {
         let p = self.effect_plan?.backdrop.get()?;
         if !self.backdrop_context() {
