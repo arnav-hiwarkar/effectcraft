@@ -135,10 +135,12 @@ impl Writer {
         Ok(Self { file, stage, audio, soundtrack, pending: None, size_pos, len: head.len() as u64 - start })
     }
 
-    fn group(&mut self, job: &Cx, video: &[Block], until: Tick, last: bool) -> Result<()> {
+    fn group(&mut self, job: &Cx, video: &[Block], until: Tick, last: bool, mix: &mut crate::webm::OpusMix) -> Result<()> {
         let mut sound = Vec::new();
-        self.audio.until(job, until, last, |ms, data, discard_ns| sound.push(Block { ms, track: 2, key: true, data, discard_ns }))?;
-        self.write_group(video, &sound)
+        job.timed(crate::pipeline::Stage::Audio, || {
+            self.audio.until_mixed(job, until, last, Some(mix), |ms, data, discard_ns| sound.push(Block { ms, track: 2, key: true, data, discard_ns }))
+        })?;
+        job.timed(crate::pipeline::Stage::Write, || self.write_group(video, &sound))
     }
 
     fn write_group<'a>(&mut self, video: &'a [Block], sound: impl IntoIterator<Item = &'a Block>) -> Result<()> {

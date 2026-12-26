@@ -247,9 +247,9 @@ fn ladder_shares_one_opus_mix_across_rates_but_keeps_distinct_recipes() {
     assert_eq!(fs::read(&path).unwrap(), fs::read(&reference).unwrap());
     let mixed = reads.frames.load(Ordering::Relaxed);
     eprintln!("ladder audio source frames: single={one} mixed={mixed} outputs={}", targets.len() + 1);
-    // The leader and eleven resized outputs share one mix. Changing any
-    // single active Opus input must use its own history. Off reads nothing.
-    assert_eq!(mixed, one * 4);
+    // Even distinct encoder histories use the same stereo mix. Off
+    // reads nothing. Check every independent recipe against its solo bytes.
+    assert_eq!(mixed, one);
     for (stage, (output, path)) in stages.into_iter().zip(targets) {
         stage.publish(None).unwrap();
         let reference = Path::new(path).with_extension("solo.webm");
