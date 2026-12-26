@@ -345,6 +345,7 @@ pub struct VideoHelper<'a> {
     last_pressure: Option<(u64, String)>,
     bridge: Option<BridgeReceipt>,
     nvenc_trial: Option<std::ffi::OsString>,
+    vt_sparse_input: bool,
     devices: Vec<Device>,
     version: String,
     opts: Options,
@@ -406,6 +407,7 @@ impl<'a> VideoHelper<'a> {
             return Err(VideoError::Request("no time left to start the video helper".into()));
         }
         let nvenc_trial = isolation::setting(&cmd, "EFFECTCRAFT_NVENC_TRIAL");
+        let vt_sparse_input = isolation::setting(&cmd, "EFFECTCRAFT_VT_SPARSE_INPUT").as_deref() == Some(std::ffi::OsStr::new("1"));
         let conn = spawn(&mut cmd).map_err(VideoError::Request)?;
         let first = NEXT_JOB.load(std::sync::atomic::Ordering::Relaxed);
         let shared = Some(Shared { exchange, file });
@@ -421,6 +423,7 @@ impl<'a> VideoHelper<'a> {
             last_pressure: None,
             bridge: None,
             nvenc_trial,
+            vt_sparse_input,
             devices: vec![],
             version: String::new(),
             opts,
@@ -614,7 +617,7 @@ impl<'a> VideoHelper<'a> {
             return Err(e);
         }
         self.start_by = None;
-        let sparse = if videotoolbox && hardware && surface && in_len >= 1 << 20 && std::env::var("EFFECTCRAFT_VT_SPARSE_INPUT").as_deref() == Ok("1") {
+        let sparse = if self.vt_sparse_input && videotoolbox && hardware && surface && in_len >= 1 << 20 {
             slots.iter().map(|_| sparse::Slot::default()).collect()
         } else {
             Vec::new()
