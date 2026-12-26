@@ -12,6 +12,7 @@ pub(super) struct Holds<'a> {
     entry: SampleEntry,
     // One run per contiguous pose, independent of seek spacing.
     lengths: Vec<u32>,
+    proof: &'static str,
     returns: Option<poses::Returns>,
     group: u32,
 }
@@ -44,7 +45,10 @@ pub(super) fn plan<'a>(job: &Cx<'a>, setup: &MovieSetup<'_>) -> Option<Holds<'a>
     if group < 8 {
         return None;
     }
-    let lengths = event_runs(job, total, group).or_else(|| sampled_runs(job, total, group))?;
+    let (lengths, proof) = match event_runs(job, total, group) {
+        Some(lengths) => (lengths, "event boundaries"),
+        None => (sampled_runs(job, total, group)?, "sampled frames"),
+    };
     if lengths.len() as u64 * 8 > total {
         return None;
     }
@@ -58,12 +62,43 @@ pub(super) fn plan<'a>(job: &Cx<'a>, setup: &MovieSetup<'_>) -> Option<Holds<'a>
     let encoder = Hevc::new(w, h, rate, &output, setup.codes, 1, job.options.stop).ok()?;
     let entry = encoder.variable_entry()?;
     let returns = poses::Returns::plan(job, &lengths);
-    Some(Holds { encoder, entry, lengths, returns, group })
+    Some(Holds { encoder, entry, lengths, proof, returns, group })
+}
+
+// Only called after ExactBatch has checked the generated layer schema.
+// At unit stretch a held segment changes at start_time + the right key's
+// time. A key on a covered layer still matters when its cover disappears.
+fn hold_edges(layer: &effectcraft_project::Layer, edges: &mut Vec<effectcraft_time::Tick>) -> Option<()> {
+    use effectcraft_project::keyframe::Interp;
+    use effectcraft_time::Tick;
+
+    let transform = layer.transform()?;
+    if layer.stretch != 100.0 || layer.props.any_prop(&mut |p| {
+        p.expr.is_some()
+            || (p.is_animated() && !["position", "opacity"].iter().any(|id| transform.get(id).is_some_and(|v| std::ptr::eq(v, p))))
+    }) {
+        return None;
+    }
+    for name in ["position", "opacity"] {
+        let keys = &transform.get(name)?.keys;
+        if keys.iter().any(|k| k.muted) {
+            return None;
+        }
+        for pair in keys.windows(2) {
+            // Before the first key its value is already in effect. Only
+            // later keys can introduce changes. The final out side is unused.
+            if pair[0].out_interp != Interp::Hold || pair[0].time >= pair[1].time {
+                return None;
+            }
+            edges.push(Tick(layer.start_time.0.checked_add(pair[1].time.0)?));
+        }
+    }
+    Some(())
 }
 
 // A static stack can still flash for a single frame. Inspect the actual
 // export clock, including subranges and rate conversion, before collapsing
-// any work. Layer entry and exit are the only allowed sources of change.
+// any work. Only layer activity and certified step changes are admitted.
 fn event_runs(job: &Cx<'_>, total: u64, group: u32) -> Option<Vec<u32>> {
     use effectcraft_project::render_queue::FrameSample;
     use effectcraft_time::Tick;
@@ -77,17 +112,16 @@ fn event_runs(job: &Cx<'_>, total: u64, group: u32) -> Option<Vec<u32>> {
     let first = crate::cert::ExactBatch::for_durations(job, None, &[0])?;
     let mut edges = Vec::with_capacity(2 * comp.layers.len());
     for layer in &comp.layers {
-        if layer.props.any_prop(&mut |p| p.is_animated() || p.expr.is_some()) {
-            return None;
-        }
+        hold_edges(layer, &mut edges)?;
         // Every admitted sample lies between these two checked endpoints.
         0_i64.checked_sub(layer.start_time.0)?;
         comp.duration.0.checked_sub(layer.start_time.0)?;
         edges.extend([layer.in_point, layer.out_point]);
     }
     edges.sort_unstable();
+    edges.dedup();
     let clock = crate::plan::ExportPlan::compile(job.job).ok()?;
-    let mut starts = Vec::with_capacity(edges.len() + 2);
+    let mut starts = Vec::with_capacity((edges.len() + 2).min(crate::cert::MAX_FRAMES as usize + 1));
     let mut next = 0;
     let mut last = Tick::ZERO;
     for index in 0..total {
@@ -100,6 +134,10 @@ fn event_runs(job: &Cx<'_>, total: u64, group: u32) -> Option<Vec<u32>> {
         }
         last = t;
         if index == 0 || edges.get(next).is_some_and(|edge| *edge <= t) {
+            // Never compare slot numbers from independent batches.
+            if starts.len() == crate::cert::MAX_FRAMES as usize {
+                return None;
+            }
             starts.push(index);
             // Several edges may fall between adjacent output samples.
             while edges.get(next).is_some_and(|edge| *edge <= t) {
@@ -262,7 +300,7 @@ impl Holds<'_> {
         job.timed(Stage::Write, || mux.finish().map_err(mux_err).and_then(|out| out.flush().map_err(mux_err)))?;
         let bytes = job.timed(Stage::Write, || file.first.finish())?;
         if let Some(stats) = &job.hevc_vfr {
-            let _ = stats.set((encodes, written));
+            let _ = stats.set((encodes, written, self.proof));
         }
         Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() })
     }

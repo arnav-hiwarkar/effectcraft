@@ -117,7 +117,7 @@ fn variable_holds_preserve_fractional_timing_audio_and_backward_seeks() {
             |cx| counts = cx.hevc_vfr.as_ref().unwrap().get().copied(),
         ))
         .unwrap();
-        let (encodes, written) = counts.expect("VFR admitted");
+        let (encodes, written, _) = counts.expect("VFR admitted");
         assert_eq!(encodes, 3, "blue, one red exposure, then blue across another proof boundary");
         assert_eq!((report.width, report.height), (64, 48));
         assert!(report.audio && encodes < written && written < report.frames);
@@ -349,7 +349,8 @@ fn irregular_returns_keep_every_transition_and_match_a_refused_packet_budget() {
             |cx| counts = cx.hevc_vfr.as_ref().unwrap().get().copied(),
         ))
         .unwrap();
-        let (encoded, written) = counts.unwrap();
+        let (encoded, written, _) = counts.unwrap();
+        assert!(report.timing.encoder.contains("duration proof by event boundaries"));
         assert_eq!(report.frames, frames as u64);
         let file = File::open(&path).unwrap();
         let movie = open(&file).unwrap();
@@ -410,6 +411,28 @@ fn event_proof_keeps_a_one_frame_insert_and_declines_keyed_interior_motion() {
     let (events, sampled) = classify(&project);
     assert!(events.is_none());
     assert_eq!(sampled.unwrap(), [RED as u32, 1, (FRAMES - RED - 1) as u32]);
+
+    // The same pulse expressed with steps lives in layer time. The first
+    // key applies before its own instant and the last key has no successor.
+    let layer = &mut project.comp_mut(comp).unwrap().layers[0];
+    let offset = RATE.tick_of(7);
+    layer.start_time = offset;
+    layer.props.prop_mut("transform/opacity").unwrap().keys = vec![
+        Keyframe::new(RATE.tick_of(8) - offset, Value::Scalar(100.0)).hold(),
+        Keyframe::new(RATE.tick_of(RED) - offset, Value::Scalar(0.0)).hold(),
+        Keyframe::new(RATE.tick_of(RED + 1) - offset, Value::Scalar(100.0)),
+    ];
+    let (events, sampled) = classify(&project);
+    assert_eq!(events, sampled);
+    assert_eq!(events.unwrap(), [RED as u32, 1, (FRAMES - RED - 1) as u32]);
+
+    // Do not truncate an overfull proof. Classify the whole track in
+    // sampled batches, including the boundary immediately after slot 63.
+    let layer = &mut project.comp_mut(comp).unwrap().layers[0];
+    layer.props.prop_mut("transform/opacity").unwrap().keys = (0..FRAMES)
+        .map(|i| Keyframe::new(RATE.tick_of(i) - offset, Value::Scalar(if i % 2 == 0 { 100.0 } else { 0.0 })).hold())
+        .collect();
+    assert!(classify(&project).0.is_none());
 }
 
 #[test]
