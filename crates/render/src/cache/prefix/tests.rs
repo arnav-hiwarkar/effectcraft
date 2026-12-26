@@ -212,6 +212,42 @@ fn a_moving_solid_can_share_the_static_mask_before_its_first_animated_blur() {
 }
 
 #[test]
+fn moving_a_fixed_masked_blur_warms_the_finished_buffer_without_freezing_placement() {
+    let (mut p, id) = sparse_blur();
+    let comp = p.comp_mut(id).unwrap();
+    comp.enable_motion_blur = true;
+    let t = comp.frame_duration();
+    let layer = &mut comp.layers[0];
+    layer.switches.motion_blur = true;
+    layer.props.sub_mut("effects").unwrap().children.truncate(1);
+    layer.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([24.0, 21.0, 0.0])), Keyframe::new(t + t, Value::Vec3([53.0, 31.0, 0.0]))];
+    let plan = EffectPlan::masked_blurs(comp).unwrap();
+    let cache = LayerCache::default();
+    let r = renderer(&p, &cache, &plan);
+    let ctx = r.eval_ctx(id, Tick::ZERO).unwrap();
+    let layer = &ctx.comp.layers[0];
+    let times = [Tick::ZERO, t];
+    MASKED_SOURCE_BUILDS.set(0);
+    r.prepare_effects(id, &times);
+    assert_eq!(MASKED_SOURCE_BUILDS.get(), 1);
+    assert!(r.planned_input(&ctx, layer).is_none());
+    let a = r.content_buf(&ctx, layer).unwrap();
+    let b = r.content_buf(&ctx.at(t), layer).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&a, &b));
+    let frames = times.map(|at| r.comp_frame_cpu(id, at));
+    assert_eq!(MASKED_SOURCE_BUILDS.get(), 1, "a complete layer cache hit must avoid rebuilding the mask");
+    assert_ne!(frames[0], frames[1]);
+    cache.clear();
+    assert_eq!(r.comp_frame_cpu(id, t), frames[1]);
+    assert!(MASKED_SOURCE_BUILDS.get() > 1);
+    let reference = Renderer::new(&p, &NoFootage, r.opts);
+    for (frame, at) in frames.iter().zip(times) {
+        assert_eq!(frame, &reference.comp_frame_cpu(id, at));
+    }
+}
+
+#[test]
 fn two_visible_fills_share_a_hidden_masked_blur_without_drawing_it_as_a_layer() {
     use effectcraft_project::{MatteKind, TrackMatte};
 

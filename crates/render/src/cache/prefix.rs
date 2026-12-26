@@ -141,11 +141,16 @@ fn cost_driver(effect: &str) -> Option<Option<&'static str>> {
     })
 }
 
+enum Preparation {
+    Before(usize),
+    Finished,
+}
+
 /// A closed set of pure image operations. Cover vs align is selected from the
 /// *whole* stack even for a partial input. In particular Fill can change this
 /// decision with its feather or invert parameters, and CC Composite needs the
 /// original. Neither can be admitted even after the split.
-fn split(layer: &Layer, masked_only: bool) -> Option<usize> {
+fn split(layer: &Layer, masked_only: bool) -> Option<Preparation> {
     if layer.props.children.len() > 32 || !layer.switches.effects || layer.switches.adjustment || layer.switches.collapse {
         return None;
     }
@@ -208,8 +213,14 @@ fn split(layer: &Layer, masked_only: bool) -> Option<usize> {
     if (masked_only || layer.switches.motion_blur) && !masked_blur {
         return None;
     }
-    // A static mask alone is worth sharing when the first radius animates.
-    first.filter(|&i| costly || (i == 0 && masked_blur))
+    match first {
+        // A static mask alone is worth sharing when the first radius animates.
+        Some(i) if costly || (i == 0 && masked_blur) => Some(Preparation::Before(i)),
+        // The contents are identical but their transforms can differ. A
+        // parallel cold batch would otherwise race to populate the same key.
+        None if masked_blur && costly && layer.transform().is_some_and(|tr| tr.any_animated()) => Some(Preparation::Finished),
+        _ => None,
+    }
 }
 
 impl Renderer<'_> {
@@ -292,7 +303,7 @@ impl Renderer<'_> {
             if masked_only && !masked_blur_candidate(layer) {
                 continue;
             }
-            let Some(first) = split(layer, masked_only) else { continue };
+            let Some(work) = split(layer, masked_only) else { continue };
             if ctx.opacity(layer) <= 0.0
                 || next.opacity(layer) <= 0.0
                 || (matches!(layer.source, LayerSource::Text) && !crate::text::plain_bundled_text(&ctx, layer))
@@ -303,20 +314,20 @@ impl Renderer<'_> {
                 break;
             }
             attempts += 1;
-            if let Some(prefix) = self.prepare_prefix(&ctx, times, layer, first, &snapshot, &mut room) {
+            if let Some(prefix) = self.prepare_prefix(&ctx, times, layer, work, &snapshot, &mut room) {
                 prepared.push(prefix);
             }
         }
         let _ = plan.prepared.set(prepared);
     }
 
-    fn prepare_prefix(&self, ctx: &EvalCtx, times: &[Tick], layer: &Layer, first: usize, snapshot: &Arc<Comp>, room: &mut usize) -> Option<Prefix> {
+    fn prepare_prefix(&self, ctx: &EvalCtx, times: &[Tick], layer: &Layer, work: Preparation, snapshot: &Arc<Comp>, room: &mut usize) -> Option<Prefix> {
         let job = self.job?;
         let cache = self.cache?;
         let owner = snapshot.layers.as_arcs().iter().find(|l| std::ptr::eq(Arc::as_ptr(l), layer))?;
         let solid = if let LayerSource::Solid { item } = layer.source {
             let ItemKind::Solid(s) = &self.project.item(item)?.kind else { return None };
-            let (w, h) = crate::frame_size(s.width, s.height, self.opts.scale);
+            let (_, w, h) = crate::pipeline::solid_size(s.width, s.height, self.opts.scale);
             if (w as usize).saturating_mul(h as usize).saturating_mul(size_of::<effectcraft_raster::Px>()) > *room {
                 return None;
             }
@@ -330,6 +341,16 @@ impl Renderer<'_> {
         // predicts demand. The static proof above holds even between these times.
         let blur = self.mb_on(ctx, layer);
         let final_key = |at: &EvalCtx| self.content_key(at, layer, layer_key(at, layer, scale, draft, blur));
+        let Preparation::Before(first) = work else {
+            // No intermediate or per-worker clone. Publish exactly the
+            // ordinary content key, with normal read accounting and eviction.
+            let key = final_key(ctx)?;
+            let next = times.iter().take(8).find(|&&time| time != ctx.time)?;
+            if final_key(&ctx.at(*next))? == key && !cache.settled(key) {
+                self.warm_masked_blur(ctx, layer, key, room);
+            }
+            return None;
+        };
         // A held radius or a buffer from the previous batch can occupy
         // the first two slots. Require two distinct *missing* layer keys,
         // examining only a bounded prefix of actual output demands.
@@ -360,6 +381,26 @@ impl Renderer<'_> {
             source.layer_input(&source.with_reads(ctx), layer, first)
         })?;
         Some(Prefix { artifact, layer: Arc::downgrade(owner), solid, trimmed: trim, first })
+    }
+
+    /// Prepare a finished masked solid once. Allow the ordinary disk
+    /// lookup first. Hold publication until the padded allocation is known.
+    fn warm_masked_blur(&self, ctx: &EvalCtx, layer: &Layer, key: u64, room: &mut usize) {
+        if self.cached(Some(key)).is_some() {
+            return;
+        }
+        let (buf, files) = self.recorded(Some(key), |r| Renderer { cache: None, effect_plan: None, ..*r }.content_buf(ctx, layer));
+        let Some(buf) = buf else { return };
+        let bytes = buf.img.data.capacity().saturating_mul(size_of::<effectcraft_raster::Px>());
+        if bytes > *room || !files.is_empty() || !files.is_complete() || files.is_unkeyed() || files.is_partial() || !self.prefix_available() {
+            return;
+        }
+        let Some(cache) = self.cache else { return };
+        let budget = cache.budget();
+        if bytes <= budget / 4 && bytes <= budget.saturating_sub(cache.stats().bytes) {
+            self.keep(Some(key), buf, &files);
+            *room -= bytes;
+        }
     }
 
     fn make_artifact(

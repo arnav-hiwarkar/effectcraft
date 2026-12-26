@@ -27,7 +27,7 @@ coverage, shared precomps and whole-picture holds.
 
 The first eligible parallel batch supplies up to eight requested times,
 including field times. Two distinct missing finished-layer keys justify
-preparation. Progressive movie batches plan before damage can cache these
+sharing a static input before live filters. Progressive movie batches plan before damage can cache these
 layers. If Auto selects the CPU, the unmeasured remainder of that batch is
 eligible after the choice. Only structural inspection establishes invariance. A keyframed blur
 with identical values at the first two times could move at the third.
@@ -48,6 +48,18 @@ already happened. A solid's transform can still move after effects. The
 closed effect list excludes operators that need the original source, change
 initial coverage by parameter, depend on another layer or evaluate external
 code. A clock-driven noise effect remains in the live tail.
+
+## Fixed blur under moving placement
+
+When the entire local blur stack is fixed and only placement animates,
+parallel workers can all miss the same cold layer key. For this case the
+planner verifies equal ordinary content keys at two requested times. It
+checks the memory and disk caches first and draws one complete masked
+solid if needed. The actual filtered allocation must fit the remaining
+allowance. A worker reads that ordinary cache entry directly and still
+evaluates the live transform and shutter. No separate intermediate is
+retained. Eviction returns to ordinary rendering. A serial batch or an
+existing disk hit can erase any benefit from this early lookup.
 
 ## Static backgrounds under live layers
 
