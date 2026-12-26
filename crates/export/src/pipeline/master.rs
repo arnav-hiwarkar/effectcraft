@@ -249,6 +249,21 @@ mod tests {
                 }
                 Some(())
             }
+            fn comp_frame_master_crop(&self, _: &Renderer, _: ItemId, t: Tick, to: MoviePack, crop: MasterCrop, dst: MasterPlanes<'_>) -> Option<()> {
+                assert!(matches!(to, MoviePack::Rgba(AlphaMode::Premultiplied)));
+                assert_eq!(crop, MasterCrop { source: (17, 7), origin: (-1, -1) });
+                assert_eq!(dst.size, crop.source);
+                if FrameRate::FPS_25.frame_at(t) == 4 {
+                    return None;
+                }
+                dst.y.fill(256);
+                dst.cb.fill(2048);
+                dst.cr.fill(2048);
+                let a = dst.alpha.unwrap();
+                a.fill(0);
+                a[18] = 1234;
+                Some(())
+            }
             fn supports_effect(&self, _: &str) -> bool {
                 false
             }
@@ -295,5 +310,24 @@ mod tests {
         let receipt = cx.master_description();
         assert!(receipt.contains("12-bit coverage before coding, straight"), "{receipt}");
         assert!(receipt.contains("2 pictures accepted, 2 float retries"), "{receipt}");
+        drop(cx);
+
+        // Same dimensions, different origin. A native-only call would
+        // silently send the wrong pixels. A retry must crop exactly once.
+        let mut shifted = output.clone();
+        shifted.alpha_mode = AlphaMode::Premultiplied;
+        shifted.crop = effectcraft_project::render_queue::Crop { enabled: true, top: -1, left: -1, bottom: 1, right: 1, ..Default::default() };
+        let shifted_job = Job { output: &shifted, ..job };
+        let cx = Cx::new(&shifted_job);
+        let pictures = block_on(cx.movie_frames(cx.comp().unwrap(), vec![2, 4], &Held::new(), (Channels::Rgba, 17, 7), input));
+        let Pixels::ProRes(Ok(first)) = pictures[0].as_ref() else { panic!("missing accepted crop") };
+        assert_eq!(first.alpha.as_ref().unwrap()[18], 1234);
+        let Pixels::ProRes(Ok(retry)) = pictures[1].as_ref() else { panic!("missing cropped retry") };
+        let a = retry.alpha.as_ref().unwrap();
+        assert!(a[..18].iter().all(|&v| v == 0));
+        assert!(a[18] > 0 && a[18] < a[19]);
+        assert!(retry.y[18] < retry.y[19]);
+        // Associated grey is a quarter here, unassociated grey would be half.
+        assert!(retry.y[19] < 4 * (64 + 876 / 3));
     }
 }
