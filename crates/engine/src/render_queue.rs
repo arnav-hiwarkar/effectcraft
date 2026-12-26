@@ -94,6 +94,9 @@ pub struct ExportJob<'a> {
 /// memory accountant's common budget (#3301): they give way with the other caches when it is
 /// full, so together they never hold more than it.
 pub struct RunCaches {
+    /// The immutable queue snapshot. An exporter can share it across modules
+    /// and their expression workers when no render settings change it.
+    pub project_snapshot: Option<Arc<Project>>,
     pub gpu: std::sync::Arc<effectcraft_render::LayerCache>,
     pub cpu: std::sync::Arc<effectcraft_render::LayerCache>,
 }
@@ -107,7 +110,7 @@ impl RunCaches {
             let holder: std::sync::Arc<dyn effectcraft_render::memory::MemoryHolder> = cache.clone();
             accountant.register(&holder);
         }
-        RunCaches { gpu, cpu }
+        RunCaches { project_snapshot: None, gpu, cpu }
     }
 }
 
@@ -788,7 +791,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         let mut s = lock(&shared.state);
         s.items_total = w.items.len();
     }
-    let caches = RunCaches::new(w.cache_budget);
+    let caches = RunCaches { project_snapshot: Some(Arc::clone(&w.project)), ..RunCaches::new(w.cache_budget) };
     // (a second output draws the same frames again, so what it may reuse is kept)
     if w.items.iter().map(Vec::len).sum::<usize>() == 1 {
         for cache in [&caches.gpu, &caches.cpu] {
@@ -1256,6 +1259,7 @@ impl Session {
     /// renderer does not draw takes no part, unless a drawn layer reads it as its track matte or
     /// through a layer parameter, and a nested composition drawn through its proxy is not entered.
     pub fn queued_missing_effects(&self) -> Vec<String> {
+        let mut roots = std::collections::HashSet::new();
         let mut stack: Vec<_> = self
             .project
             .render_queue
@@ -1269,6 +1273,19 @@ impl Session {
                     guides: item.settings.guide_layers == CurrentOrOff::Current,
                     proxy: item.settings.proxy_use,
                 };
+                // Multiple deliveries can share a root walk. Equal endpoints alone
+                // miss intermediate samples, so key every input to RenderSettings::sample.
+                if self.project.render_queue.len() > 1 {
+                    let s = &item.settings;
+                    let (start, end) = s.span(comp);
+                    let rate = s.rate(comp);
+                    let origin = s.pulldown_origin.map(|(t, offset)| (t.0, offset));
+                    let clock = (start.0, end.0, rate.num, rate.den, s.field_render as u8, s.pulldown as u8, origin);
+                    let switches = (rules.effects as u8, rules.solo_off, rules.guides, rules.proxy);
+                    if !roots.insert((item.comp, clock, switches)) {
+                        return None;
+                    }
+                }
                 Some((item.comp, rules, Some(QueuedSamples::new(&item.settings, comp))))
             })
             .collect();
