@@ -92,6 +92,46 @@ fn nested_rig_reads_its_own_keys_and_another_comps_transform_without_restarting(
 }
 
 #[test]
+fn retimed_source_rect_reads_inline_keys_but_keep_scripted_remaps() {
+    use super::{Keyframe, Tick};
+    use effectcraft_project::Property;
+
+    let mut f = fx();
+    f.layer_mut(f.a).stretch = 200.0;
+    let mut remap = Property::new(f.p.next_id, "timeRemap", "Time Remap", Value::Scalar(0.0));
+    f.p.next_id += 1;
+    remap.keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(2.0)), Keyframe::new(secs(1.0), Value::Scalar(0.0))];
+    f.layer_mut(f.a).props.children.insert(0, remap.into());
+    f.set_expr(
+        f.b,
+        ROT,
+        "var a = thisComp.layer('A'), sum = 0;
+         for (var i = 1; i <= 12; i++) {
+             var t = a.sourceTime(time - i / 100);
+             sum += t * a.sourceRectAtTime(t, true).width;
+         }
+         sum",
+    );
+    let (id, owner) = (f.cid, f.b);
+    let compare = |p: Arc<Project>| {
+        let planned = Expressions.for_export(&p, id).unwrap();
+        let read = |host: &dyn ExprHost| run(host, &p, id, owner, ROT, 0.5);
+        let expected = read(&Expressions);
+        let actual = read(planned.as_ref());
+        assert_eq!(actual.0, expected.0);
+        assert_eq!(actual.2, expected.2);
+        assert!(actual.1 < expected.1);
+        actual
+    };
+    let keyed = compare(Arc::new(f.p.clone()));
+    assert_eq!(keyed.1, 1);
+    f.set_expr(f.a, "timeRemap", "value + 0.25");
+    let scripted = compare(Arc::new(f.p));
+    assert_ne!(scripted.0, keyed.0);
+    assert!(scripted.1 > keyed.1);
+}
+
+#[test]
 fn pre_expression_self_reads_use_the_current_snapshot_only() {
     let mut f = fx();
     f.set_expr(f.a, ROT, "valueAtTime(time - 0.125) + valueAtTime(time + 0.25)");

@@ -10,7 +10,7 @@ use effectcraft_project::{AutoOrient, Comp, ItemId, Layer, LayerId, LayerSource,
 use effectcraft_render::{EvalCtx, ExprHost, NoFootage, RenderOpts, Renderer, SolidGrid};
 use effectcraft_time::Tick;
 
-use crate::host::{Req, Resolver, Resp, property_value, transform};
+use crate::host::{Req, Resolver, Resp, property_value, source_dimensions, transform};
 use crate::{Expressions, Input, evaluate_out, foresee, runtime, text_selector};
 
 pub(crate) struct Graph {
@@ -128,7 +128,11 @@ impl Graph {
 
     pub(super) fn answer(&self, req: &Req) -> Option<Resp> {
         let (comp, layer, t) = match req {
-            Req::Value { comp, layer, t, .. } | Req::Xform { comp, layer, t } | Req::Sample { comp, layer, t, .. } => (*comp, *layer, f64::from_bits(*t)),
+            Req::Value { comp, layer, t, .. }
+            | Req::Xform { comp, layer, t }
+            | Req::SourceTime { comp, layer, t }
+            | Req::SourceRect { comp, layer, t, .. }
+            | Req::Sample { comp, layer, t, .. } => (*comp, *layer, f64::from_bits(*t)),
             _ => return None,
         };
         if !t.is_finite() {
@@ -161,6 +165,15 @@ impl Graph {
                 (*pre || foresee::plain(layer, prop)).then(|| property_value(&ctx, layer, prop, *pre))
             }
             Req::Xform { .. } if graph.direct_transform[i] => Some(transform(ctx.layer_matrices(layer))),
+            // Use the renderer's exact stretch, protected-region and key
+            // mapping. A scripted remap must still run outside this VM.
+            Req::SourceTime { .. } if layer.props.get("timeRemap").is_none_or(|p| foresee::plain(layer, p)) => Some(Resp::Num(ctx.source_time(layer).seconds())),
+            Req::SourceRect { .. } => match layer.source {
+                LayerSource::Solid { .. } | LayerSource::Footage { .. } | LayerSource::Comp { .. } | LayerSource::Null => {
+                    Some(Resp::nums(source_dimensions(&ctx, layer)))
+                }
+                _ => None,
+            },
             _ => None,
         }
     }
