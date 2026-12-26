@@ -48,6 +48,8 @@ use effectcraft_raster::Image;
 use crate::reads::ReadFiles;
 
 mod entry_files;
+#[cfg(test)]
+mod encoded_tests;
 pub use entry_files::{EntryFile, EntryFiles, EntryStamp};
 
 /// File format version (part of the folder layout).
