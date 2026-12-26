@@ -93,16 +93,7 @@ pub(crate) fn el_str(out: &mut Vec<u8>, id: u32, s: &str) {
     el(out, id, s.as_bytes());
 }
 
-/// A block payload: track number, timestamp relative to the cluster, flags, frame.
-fn block(track: u64, rel: i16, flags: u8, data: &[u8]) -> Vec<u8> {
-    let mut b = vint(track);
-    b.extend_from_slice(&rel.to_be_bytes());
-    b.push(flags);
-    b.extend_from_slice(data);
-    b
-}
-
-struct Frame {
+pub(super) struct Frame {
     ms: i64,
     track: u64,
     /// A key frame (VP9) or any audio packet.
@@ -113,36 +104,72 @@ struct Frame {
     alpha: Option<Vec<u8>>,
 }
 
-fn cluster(frames: &mut [Frame]) -> Vec<u8> {
+impl Frame {
+    pub(super) fn simple(ms: i64, track: u64, key: bool, data: Vec<u8>) -> Self {
+        Self { ms, track, key, data, prev_ms: None, alpha: None }
+    }
+}
+
+fn element_header(id: u32, size: u64) -> Vec<u8> {
+    let mut header = id_bytes(id);
+    header.extend(vint(size));
+    header
+}
+
+/// Only stage EBML headers. Each payload follows the headers up to its
+/// offset, so even nested alpha blocks borrow their original packet bytes.
+pub(super) fn write_cluster(file: &mut impl Write, frames: &mut [Frame]) -> Result<u64> {
     frames.sort_by_key(|f| (f.ms, f.track));
     let base = frames.first().map_or(0, |f| f.ms);
-    let mut body = vec![];
-    el_uint(&mut body, 0xE7, base.max(0) as u64);
+    let mut headers = Vec::new();
+    let mut payloads = Vec::with_capacity(frames.len());
+    el_uint(&mut headers, 0xE7, base.max(0) as u64);
     for f in frames.iter() {
         let rel = (f.ms - base).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-        match &f.alpha {
-            None => el(&mut body, 0xA3, &block(f.track, rel, if f.key { 0x80 } else { 0x00 }, &f.data)),
-            Some(a) => {
-                let mut g = vec![];
-                el(&mut g, 0xA1, &block(f.track, rel, 0x00, &f.data));
-                if let (false, Some(p)) = (f.key, f.prev_ms) {
-                    // ReferenceBlock: a signed timestamp relative to this block (an inter frame).
-                    let d = (p - f.ms).clamp(i16::MIN as i64, -1) as i16;
-                    el(&mut g, 0xFB, &d.to_be_bytes());
-                }
-                let mut more = vec![];
-                el_uint(&mut more, 0xEE, 1);
-                el(&mut more, 0xA5, a);
-                let mut adds = vec![];
-                el(&mut adds, 0xA6, &more);
-                el(&mut g, 0x75A1, &adds);
-                el(&mut body, 0xA0, &g);
+        let track = vint(f.track);
+        let len = f.data.len() as u64 + track.len() as u64 + 3;
+        let mut after = Vec::new();
+        if let Some(alpha) = &f.alpha {
+            let block = element_header(0xA1, len);
+            if let (false, Some(p)) = (f.key, f.prev_ms) {
+                let d = (p - f.ms).clamp(i16::MIN as i64, -1) as i16;
+                el(&mut after, 0xFB, &d.to_be_bytes());
             }
+            // Compute nested sizes inside out. The alpha bytes come last
+            // in BlockAdditional, BlockMore, BlockAdditions and BlockGroup.
+            let bytes = alpha.len() as u64;
+            let mut more = Vec::new();
+            el_uint(&mut more, 0xEE, 1);
+            more.extend(element_header(0xA5, bytes));
+            let add = element_header(0xA6, more.len() as u64 + bytes);
+            after.extend(element_header(0x75A1, (add.len() + more.len()) as u64 + bytes));
+            after.extend(add);
+            after.extend(more);
+            headers.extend(element_header(0xA0, (block.len() + after.len()) as u64 + len + bytes));
+            headers.extend(block);
+        } else {
+            headers.extend(element_header(0xA3, len));
+        }
+        headers.extend(track);
+        headers.extend(rel.to_be_bytes());
+        headers.push(if f.alpha.is_none() && f.key { 0x80 } else { 0 });
+        payloads.push((headers.len(), f.data.as_slice()));
+        if let Some(alpha) = &f.alpha {
+            headers.extend(after);
+            payloads.push((headers.len(), alpha.as_slice()));
         }
     }
-    let mut out = vec![];
-    el(&mut out, CLUSTER, &body);
-    out
+    let len = headers.len() as u64 + payloads.iter().map(|(_, data)| data.len() as u64).sum::<u64>();
+    let prefix = element_header(CLUSTER, len);
+    file.write_all(&prefix).map_err(io)?;
+    let mut from = 0;
+    for (end, data) in payloads {
+        file.write_all(&headers[from..end]).map_err(io)?;
+        file.write_all(data).map_err(io)?;
+        from = end;
+    }
+    file.write_all(&headers[from..]).map_err(io)?;
+    Ok(prefix.len() as u64 + len)
 }
 
 /// The Opus encoder of a WebM output: the module's channel count, bitrate and application.
@@ -375,9 +402,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
         job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
         job.timed(Stage::Write, || -> Result<()> {
-            let c = cluster(&mut frames);
-            file.write_all(&c).map_err(io)?;
-            seg_len += c.len() as u64;
+            seg_len += write_cluster(&mut file, &mut frames)?;
             Ok(())
         })?;
         st.advance(end - i)?;
@@ -390,9 +415,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         job.timed_if(with_audio, Stage::Audio, || audio_until(span_end, &mut frames, true))?;
         if !frames.is_empty() {
             job.timed(Stage::Write, || -> Result<()> {
-                let c = cluster(&mut frames);
-                file.write_all(&c).map_err(io)?;
-                seg_len += c.len() as u64;
+                seg_len += write_cluster(&mut file, &mut frames)?;
                 Ok(())
             })?;
         }
@@ -535,6 +558,40 @@ mod tests {
                 .collect();
             let p = rgba_to_yuv420_mean(&rgba, w as usize, h as usize);
             assert!((p.y, p.u, p.v) == craft_video::vp9::rgba_to_yuv420(&rgba, w, h, false), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn streamed_cluster_matches_nested_elements_across_size_boundaries() {
+        for n in [1, 122, 126, 127, 16_383] {
+            let mut frames = [
+                Frame { ms: 340, track: 1, key: false, prev_ms: Some(300), data: vec![42; n], alpha: Some(vec![15; n]) },
+                Frame::simple(300, 2, true, vec![8, 9]),
+                Frame::simple(300, 1, true, vec![10, 11]),
+            ];
+            let mut body = vec![];
+            el_uint(&mut body, 0xE7, 300);
+            el(&mut body, 0xA3, &[0x81, 0, 0, 0x80, 10, 11]);
+            el(&mut body, 0xA3, &[0x82, 0, 0, 0x80, 8, 9]);
+            let mut group = vec![];
+            let mut block = vec![0x81, 0, 40, 0];
+            block.extend_from_slice(&frames[0].data);
+            el(&mut group, 0xA1, &block);
+            el(&mut group, 0xFB, &(-40i16).to_be_bytes());
+            let mut more = vec![];
+            el_uint(&mut more, 0xEE, 1);
+            el(&mut more, 0xA5, frames[0].alpha.as_ref().unwrap());
+            let mut adds = vec![];
+            el(&mut adds, 0xA6, &more);
+            el(&mut group, 0x75A1, &adds);
+            el(&mut body, 0xA0, &group);
+            let mut expected = vec![];
+            el(&mut expected, CLUSTER, &body);
+            let mut got = vec![];
+            assert_eq!(write_cluster(&mut got, &mut frames).unwrap(), expected.len() as u64);
+            assert!(got == expected);
+            let mut short = vec![0; expected.len() - 1];
+            assert!(write_cluster(&mut short.as_mut_slice(), &mut frames).is_err());
         }
     }
 
