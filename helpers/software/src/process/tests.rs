@@ -222,3 +222,59 @@ fn shared_writer_uses_original_planes_even_on_short_writes_and_rejects_invalid_v
     assert_eq!(sink.output, sink.original.concat());
     Ok(())
 }
+
+#[test]
+fn shared_picture_survives_short_writes_and_returns_only_after_chroma() -> io::Result<()> {
+    use std::sync::Arc;
+
+    struct Shared(Arc<I420>);
+    impl InputPicture for Shared {
+        fn view(&self) -> io::Result<crate::InputView<'_>> {
+            self.0.view()
+        }
+    }
+
+    struct Short<'a> {
+        bytes: Vec<u8>,
+        done: &'a mpsc::Receiver<io::Result<Event<Shared>>>,
+    }
+    impl Write for Short<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert!(matches!(self.done.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            let n = bytes.len().min(17);
+            self.bytes.extend_from_slice(&bytes[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let original = Arc::new(I420 { pts: 0, y: vec![40; 4096], u: vec![99; 1024], v: vec![143; 1024] });
+    let (send, frames) = mpsc::sync_channel(1);
+    let (events, done) = mpsc::sync_channel(1);
+    let started = AtomicU32::new(0);
+    send.send(Shared(Arc::clone(&original))).map_err(disconnected)?;
+    drop(send);
+    let mut sink = Short { bytes: Vec::new(), done: &done };
+    assert!(matches!(write_frames(&mut sink, frames, &events, &started, request(1))?, Event::InputClosed));
+    assert_eq!(sink.bytes, original.view()?.planes.concat());
+    let Event::Written(Shared(returned)) = done.try_recv().unwrap()? else { panic!("missing writer credit") };
+    assert!(Arc::ptr_eq(&original, &returned));
+    Ok(())
+}
+
+#[test]
+fn malformed_input_never_starts_a_write_or_releases_a_credit() {
+    for (pts, v) in [(1001, 1024), (0, 1023), (0, 1025)] {
+        let (send, frames) = mpsc::sync_channel(1);
+        let (events, done) = mpsc::sync_channel(1);
+        let started = AtomicU32::new(0);
+        let mut sink = Vec::new();
+        send.send(I420 { pts, y: vec![16; 4096], u: vec![128; 1024], v: vec![128; v] }).unwrap();
+        drop(send);
+        assert!(write_frames(&mut sink, frames, &events, &started, request(1)).is_err());
+        assert_eq!(started.load(Ordering::Acquire), 0);
+        assert!(sink.is_empty() && done.try_recv().is_err());
+    }
+}

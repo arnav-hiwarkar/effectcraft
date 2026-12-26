@@ -577,18 +577,24 @@ pub fn layer_cover_pad(ctx: &crate::EffectCtx, size: [u32; 2], offset: [f64; 2],
 /// Resample another layer (a layer parameter) into `b`'s pixel grid. With `stretch` the other
 /// layer is scaled to this layer's size ("Stretch to Fit"); otherwise it is centred.
 pub fn fit_layer(ctx: &crate::EffectCtx, b: &crate::Buf, other: &crate::LayerPixels, stretch: bool) -> Image {
-    let ls = ctx.layer_size;
+    gen_image(b.img.width, b.img.height, fitted_layer_sampler(ctx.layer_size, b, other, stretch))
+}
+
+/// Share the pixel-centre transform with effects that consume a fitted
+/// sample once and need no intermediate RGBA image.
+pub(crate) fn fitted_layer_sampler<'a>(ls: [f64; 2], b: &Buf, other: &'a crate::LayerPixels, stretch: bool) -> impl Fn(usize, usize) -> Px + Sync + 'a {
+    let offset = b.offset;
     let os = other.size;
     let (sx, sy) = if stretch && ls[0] > 0.0 && ls[1] > 0.0 { (os[0] / ls[0], os[1] / ls[1]) } else { (1.0, 1.0) };
     let (dx, dy) = if stretch { (0.0, 0.0) } else { ((os[0] - ls[0]) * 0.5, (os[1] - ls[1]) * 0.5) };
     let inv = 1.0 / b.scale.max(1e-9);
-    gen_image(b.img.width, b.img.height, |x, y| {
-        let px = (x as f64 + 0.5 - b.offset[0]) * inv;
-        let py = (y as f64 + 0.5 - b.offset[1]) * inv;
+    move |x, y| {
+        let px = (x as f64 + 0.5 - offset[0]) * inv;
+        let py = (y as f64 + 0.5 - offset[1]) * inv;
         let qx = px * sx + dx;
         let qy = py * sy + dy;
         other.buf.img.sample_bilinear(qx * other.buf.scale + other.buf.offset[0], qy * other.buf.scale + other.buf.offset[1])
-    })
+    }
 }
 
 /// Resample a buffer into another buffer's pixel grid without stretching its layer space.
