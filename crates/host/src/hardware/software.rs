@@ -589,7 +589,7 @@ mod tests {
 
     #[test]
     fn film_grain_requires_explicit_pinned_av1_and_rejects_a_plain_trial() {
-        let parse = |name| Software::parse(name, "/opt/SvtAv1EncApp").unwrap();
+        let parse = |name: &str| Software::parse(name, "/opt/SvtAv1EncApp").unwrap();
         assert!(parse("svt-av1-grain8").is_err());
         let grain = parse(&format!("svt-av1-grain8@sha256:{}", "ab".repeat(32))).unwrap();
         let av1 = request(HardwareCodec::Av1);
