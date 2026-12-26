@@ -396,7 +396,7 @@ async fn run(
         remaining: MAX_GROUP_BYTES,
         pool,
     };
-    let outputs = Fanout { packets: None, ladder: Some(&mut ladder) };
+    let outputs = Fanout { ladder: Some(&mut ladder), ..Default::default() };
     let mut report = crate::export_with_setup(job, progress, crate::kept::RateReuse::Whole, false, outputs, |_| {}, |_| {}).await?;
     report.timing.encoder.push_str(&format!(
         ", staged {} of {} AV1 ladder outputs, {} pictures dispatched in parallel, {} scaled pictures packed",
