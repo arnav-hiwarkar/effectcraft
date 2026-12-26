@@ -442,6 +442,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn av1_replay_requires_the_same_closed_cadence_without_hold_or_rate_history() {
+        let make = |width, profile, mode| {
+            let mut om = OutputModule::for_format(effectcraft_project::render_queue::OutputFormat::Av1);
+            om.codec.profile = profile;
+            om.codec.rate_control = mode;
+            om.keyframe_interval = 6;
+            let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+            Av1::new(width, 32, FrameRate::new(30, 1), &om, codes).unwrap()
+        };
+        let mut encoder = make(32, CodecProfile::Main, RateControlMode::Quality);
+        assert!(encoder.replay_codec(6).is_some());
+        assert!(encoder.replay_codec(3).is_none());
+        encoder.hold = Some(hold::Hold::new(&encoder.enc, None).unwrap());
+        assert!(encoder.replay_codec(6).is_none());
+        assert!(make(32, CodecProfile::Main, RateControlMode::Bitrate).replay_codec(6).is_none());
+        assert!(make(32, CodecProfile::Main10, RateControlMode::Quality).replay_codec(6).is_none());
+        assert!(make(31, CodecProfile::Main, RateControlMode::Quality).replay_codec(6).is_none());
+    }
+
+    #[test]
     fn held_words_follow_all_three_planes_and_release_the_input() {
         let plane = |v| Arc::new(Frame420::Bits8(Planes { y: vec![16; 16], u: vec![128; 4], v: vec![v; 4] }));
         let (first, second) = (plane(92), plane(93));

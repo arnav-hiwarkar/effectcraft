@@ -117,6 +117,7 @@ fn render(path: &Path, sr: u32, splice: bool, format: OutputFormat) -> (Vec<Vec<
         |cx| {
             cx.exact_holds = true;
             cx.splice_replay = splice;
+            cx.av1_hold_requested = false;
         },
         |_| {},
     ))
