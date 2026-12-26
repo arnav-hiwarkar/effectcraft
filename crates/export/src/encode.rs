@@ -1155,6 +1155,8 @@ impl PacketRun {
 /// stand alone; elsewhere every frame passes through the encoder.
 struct Repeats<'a> {
     producer: Option<&'a priors::Producer<'a>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    raw_cycle: Option<&'a crate::frontier::Cycle>,
     independent: bool,
     compare: Option<ProResComparison>,
     /// The last batch's last picture with its sample, for a hold that goes on.
@@ -1168,6 +1170,8 @@ impl Repeats<'_> {
         let compare = strict && !cfg!(target_arch = "wasm32") && format == OutputFormat::ProRes && (deep || threads > 1);
         Self {
             producer: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            raw_cycle: None,
             independent: matches!(format, OutputFormat::ProRes | OutputFormat::Uncompressed),
             compare: compare.then_some(ProResComparison { deep, skip: 0 }),
             last: None,
@@ -1205,6 +1209,10 @@ impl Repeats<'_> {
             return encode_batch(encoders, frames, |v, px, k| priors::submit_shared(producer, v, px, start + k as u64), cap, encoded, |_, ps| {
                 emit(PacketRun::Once(ps))
             });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(slots) = self.raw_cycle.and_then(|cycle| cycle.raw_slots(start, frames)) {
+            return encode_raw_cycle(encoders, frames, start, &slots, cap, encoded, emit);
         }
         let mut next = start;
         // A render window can end inside a hold even when the next renderer
@@ -1274,6 +1282,52 @@ impl Repeats<'_> {
             },
         )
     }
+}
+
+/// Only the built-in uncompressed MOV encoder is stateless and produces
+/// exactly one fixed-stride RGB packet per input here. Keep the parallel
+/// window for new poses, then submit the original display order to the mux.
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_raw_cycle(
+    encoders: &mut [Box<dyn VideoEncoder + '_>],
+    frames: &[Arc<Pixels>],
+    start: u64,
+    slots: &[&std::sync::OnceLock<Arc<Packet>>],
+    cap: Option<usize>,
+    encoded: impl Fn(Instant),
+    mut emit: impl FnMut(PacketRun) -> Result<()>,
+) -> Result<()> {
+    let mut missing: Vec<usize> = Vec::new();
+    for (i, &slot) in slots.iter().enumerate() {
+        if slot.get().is_none() && !missing.iter().any(|&j| std::ptr::eq(slots[j], slot)) {
+            missing.push(i);
+        }
+    }
+    let mut order = missing.iter();
+    encode_batch(
+        encoders,
+        &missing,
+        |v, &i, _| v.encode(&frames[i], start + i as u64),
+        cap,
+        encoded,
+        |mut packets| {
+            let &i = order.next().ok_or_else(|| enc("unexpected raw movie packet"))?;
+            if !independent_sample(&packets) {
+                return Err(enc("cannot repeat a dependent movie sample"));
+            }
+            let packet = packets.pop().ok_or_else(|| enc("missing raw movie packet"))?;
+            if !matches!(&*frames[i], Pixels::Rgba(bytes) if packet.data.capacity() <= bytes.len()) {
+                return Err(enc("raw movie packet exceeds reserved input stride"));
+            }
+            let _ = slots[i].set(Arc::new(packet));
+            Ok(())
+        },
+    )?;
+    for slot in slots {
+        let packet = slot.get().ok_or_else(|| enc("missing raw movie sample"))?;
+        emit(PacketRun::Held(Arc::clone(packet), 1))?;
+    }
+    Ok(())
 }
 
 /// Track descriptions and edit lists for the full movie, independent of
@@ -1860,6 +1914,12 @@ async fn movie_attempt<'a>(
     let held = crate::pipeline::Held::new();
     let batch_frames = async |ks: Vec<u64>| {
         #[cfg(not(target_arch = "wasm32"))]
+        if let Some(cycle) = &job.frontier_cycle
+            && let Some(batch) = cycle.batch(job, &ks, (channels, w, h), input).await
+        {
+            return batch;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         let cache = job.frontier_pictures.as_ref().filter(|p| p.accepts(input, (w, h)));
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(pictures) = cache {
@@ -1887,6 +1947,10 @@ async fn movie_attempt<'a>(
     let producer = priors::Producer::new(job, comp, (w, h));
     let mut repeats = Repeats::new(fmt, job.project.settings.bit_depth, job.options.strict_footage, rayon::current_num_threads());
     repeats.producer = producer.as_ref();
+    #[cfg(not(target_arch = "wasm32"))]
+    if fmt == OutputFormat::Uncompressed {
+        repeats.raw_cycle = job.frontier_cycle.as_ref();
+    }
     let streaming = || encoders.streaming(job, comp, beside, input, brand, window.frames);
     // Single-stream encoders overlap each batch with the next render.
     let opening_end = fragment::opening_end(job, using_external, run_end);
@@ -2439,6 +2503,32 @@ mod tests {
         assert_eq!(samples.len(), cut + 1);
         assert!(samples[..cut].iter().all(|p| std::ptr::eq(p.data.as_ptr(), samples[0].data.as_ptr())));
         assert_eq!(samples[cut].data[1] as usize, cut);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn nonadjacent_raw_samples_keep_their_padded_allocation_across_windows() {
+        use std::sync::OnceLock;
+
+        let mut encoders: Vec<Box<dyn VideoEncoder>> = vec![Box::new(crate::uncompressed::Raw::new(3, 2, false).unwrap())];
+        let (a, b) = (OnceLock::new(), OnceLock::new());
+        let red = Arc::new(Pixels::Rgba([255, 0, 0, 255].repeat(6)));
+        let blue = Arc::new(Pixels::Rgba([0, 0, 255, 255].repeat(6)));
+        let mut staged = Vec::new();
+        let mut stage = |run: PacketRun| {
+            run.stage(&mut staged);
+            Ok(())
+        };
+        let first = [red.clone(), blue.clone(), red.clone()];
+        encode_raw_cycle(&mut encoders, &first, 0, &[&a, &b, &a], Some(1), |_| {}, &mut stage).unwrap();
+        encode_raw_cycle(&mut encoders, &[blue, red], 3, &[&b, &a], Some(1), |_| panic!("encoded a known pose"), stage).unwrap();
+        let samples: Vec<_> = staged.iter().flat_map(PacketRun::samples).flatten().collect();
+        assert_eq!(samples.len(), first.len() + 2);
+        for (i, sample) in samples.iter().enumerate() {
+            assert!(std::ptr::eq(*sample, samples[i % 2]));
+            let expected = encoders[0].encode(&first[i % 2], i as u64).unwrap();
+            assert_eq!(sample.data, expected[0].data);
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
