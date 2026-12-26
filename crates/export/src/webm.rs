@@ -22,7 +22,7 @@ use effectcraft_project::render_queue::{AudioFormat, Channels, OPUS_RATE};
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes, rgba_to_yuv420_mean};
 use effectcraft_time::{FrameRate, Tick};
 
-use crate::encode::{Codes, Input, Pixels, mix, output_codes, pcm_bytes, planes_mismatch, priors};
+use crate::encode::{Codes, Input, Pixels, mix_channels, mono, output_codes, pcm_bytes, planes_mismatch, priors};
 use crate::kept::{Runs, Stream, StreamPlan};
 use crate::pipeline::{Beside, Stage};
 use crate::{Cx, ExportError, OutputModule, Report, Result, State, io, wants_audio_for};
@@ -653,10 +653,36 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
 
 // audio-only outputs
 
+/// No samples allocated for a proven gap. PCM zero has the same all-zero
+/// representation at each supported depth, in both byte orders.
+pub(crate) struct PcmBlock {
+    frames: usize,
+    samples: Option<Vec<f32>>,
+    folded: std::cell::OnceCell<Vec<f32>>,
+}
+
+impl PcmBlock {
+    fn read(job: &Cx, sample: i64, frames: usize, rate: u32, channels: u8) -> Self {
+        let t = Tick::from_units(sample, i64::from(rate));
+        let t = if t.to_units_floor(i64::from(rate)) < sample { Tick(t.0.saturating_add(1)) } else { t };
+        let empty = effectcraft_render::audio::empty_audio_span(&job.project, job.comp, t, frames, rate);
+        let samples = (!empty).then(|| mix_channels(job, t, frames, rate, channels));
+        Self { frames, samples, folded: std::cell::OnceCell::new() }
+    }
+
+    fn pack(&self, channels: u8, format: AudioFormat, big_endian: bool) -> Vec<u8> {
+        let Some(source) = &self.samples else {
+            return vec![0; self.frames * usize::from(channels) * usize::from(bytes_per_sample(format))];
+        };
+        let source = if channels == 1 && source.len() != self.frames { self.folded.get_or_init(|| mono(source).collect()) } else { source };
+        pcm_bytes(source, format, big_endian)
+    }
+}
+
 /// Owned by the queue job. Only the normal audio writer advances the clock.
 pub(crate) trait PcmOutputs {
     fn open(&mut self, job: &Cx, comp: &Comp, samples: u64, total: u64);
-    fn encode(&mut self, job: &Cx, start: Tick, frames: usize, rate: u32) -> Result<Vec<u8>>;
+    fn encode(&mut self, job: &Cx, block: &PcmBlock) -> Result<Vec<u8>>;
     fn finish(&mut self);
 }
 
@@ -747,14 +773,17 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State, mut 
     let mut done = 0u64;
     let mut reported = 0u64;
     while done < frames {
+        if job.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(ExportError::Cancelled);
+        }
         let k = u64::from(sr).min(frames - done);
         let sample = start + done as i64;
-        let t = Tick::from_units(sample, i64::from(sr));
-        let t = if t.to_units_floor(i64::from(sr)) < sample { Tick(t.0.saturating_add(1)) } else { t };
+        let input = if batch.is_some() { 2 } else { channels as u8 };
+        let block = job.timed(Stage::Audio, || PcmBlock::read(job, sample, k as usize, sr, input));
         let pcm = if let Some(outputs) = &mut batch {
-            outputs.encode(job, t, k as usize, sr)?
+            outputs.encode(job, &block)?
         } else {
-            job.timed(Stage::Audio, || pcm_bytes(&mix(job, t, k as usize, sr), fmt, aiff))
+            job.timed(Stage::Audio, || block.pack(channels as u8, fmt, aiff))
         };
         write(&pcm)?;
         done += k;

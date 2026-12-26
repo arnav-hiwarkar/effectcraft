@@ -1,15 +1,12 @@
 //! Audio-only queue siblings. Borrow the leader's one-second mix clock and
 //! stage each payload separately until its original publication slot.
 
-use std::cell::OnceCell;
 use std::io::Write;
 use std::sync::atomic::Ordering;
 
 use effectcraft_project::Comp;
-use effectcraft_time::Tick;
 
-use super::{AudioFormat, PcmOutputs, audio_header, bytes_per_sample};
-use crate::encode::{mix_channels, mono, pcm_bytes};
+use super::{AudioFormat, PcmBlock, PcmOutputs, audio_header, bytes_per_sample};
 use crate::out::Out;
 use crate::pipeline::Stage;
 use crate::webm_av1::fanout::targets;
@@ -92,18 +89,8 @@ impl PcmOutputs for Batch<'_> {
         }
     }
 
-    fn encode(&mut self, job: &Cx, start: Tick, frames: usize, rate: u32) -> Result<Vec<u8>> {
-        if job.options.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
-            return Err(ExportError::Cancelled);
-        }
-        let stereo = job.timed(Stage::Audio, || mix_channels(job, start, frames, rate, 2));
-        let folded = OnceCell::new();
-        let pack = |layout: Layout| {
-            job.timed(Stage::Audio, || {
-                let source = if layout.channels == 1 { folded.get_or_init(|| mono(&stereo).collect::<Vec<_>>()) } else { &stereo };
-                pcm_bytes(source, layout.format, layout.big_endian)
-            })
-        };
+    fn encode(&mut self, job: &Cx, block: &PcmBlock) -> Result<Vec<u8>> {
+        let pack = |layout: Layout| job.timed(Stage::Audio, || block.pack(layout.channels, layout.format, layout.big_endian));
         let leader = Layout::of(job.output);
         let encoded = pack(leader);
         // Keep only the leader's bytes and one other layout live. Always
