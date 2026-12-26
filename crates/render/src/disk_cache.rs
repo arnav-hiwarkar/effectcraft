@@ -3295,12 +3295,12 @@ mod tests {
         };
         let cache = dir.path().join("cache");
         let dc = DiskCache::open(&cache, 1 << 30).unwrap();
-        let put = |key, files: &ReadFiles| dc.put_encoded(key, unit.clone(), files, dc.drop_generation(), std::time::SystemTime::now());
-        assert!(put(1, &now()) && put(2, &ReadFiles::default()));
+        let put = |dc: &DiskCache, key, files: &ReadFiles| dc.put_encoded(key, unit.clone(), files, dc.drop_generation(), std::time::SystemTime::now());
+        assert!(put(&dc, 1, &now()) && put(&dc, 2, &ReadFiles::default()));
         // (what can't be checked later, or was drawn without its file)
         let mut unlisted = now();
         unlisted.mark_incomplete();
-        assert!(!put(3, &unlisted) && !put(3, &files(FileStamp::Missing)));
+        assert!(!put(&dc, 3, &unlisted) && !put(&dc, 3, &files(FileStamp::Missing)));
         dc.flush();
         assert_eq!(dc.get_encoded(1), Some(unit.clone()));
         // In the next session too.
@@ -3312,10 +3312,10 @@ mod tests {
         assert_eq!(dc.get_encoded(1), None, "its file changed");
         assert_eq!(dc.get_encoded(2), Some(unit.clone()));
         // Made again, in place of the old one that nothing looked at since the file changed.
-        assert!(put(1, &now()));
+        assert!(put(&dc, 1, &now()));
         dc.flush();
         std::fs::write(&path, b"aaaa").unwrap();
-        assert!(put(1, &now()));
+        assert!(put(&dc, 1, &now()));
         dc.flush();
         assert_eq!(dc.get_encoded(1), Some(unit.clone()));
         // Reload Footage: made of the file as it was before.
