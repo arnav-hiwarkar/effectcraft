@@ -396,6 +396,25 @@ fn the_gpu_frames_setting_reaches_every_render_queue_job() {
 }
 
 #[test]
+fn replanning_dispatches_each_module_once_without_previous_results_or_siblings() {
+    let (mut s, _) = rq_session();
+    s.execute("renderQueue.add", json!({"output":crate::tests::stubs::tmp_out("rq/main.mp4")})).unwrap();
+    s.execute("render.addOutputModule", json!({"format":"gif","output":crate::tests::stubs::tmp_out("rq/alt.gif")})).unwrap();
+    s.execute("renderQueue.render", json!({})).unwrap();
+    let row = &s.project.render_queue[0];
+    assert!(!row.last_outputs.is_empty());
+    let plan = s.outputs_of(row, None).unwrap();
+    assert_eq!(plan.len(), row.output_modules().count());
+    for (dispatch, module) in plan.iter().zip(row.output_modules()) {
+        assert_eq!(&dispatch.item.output, module);
+        assert_eq!(dispatch.path, s.render_output_path(row, module).unwrap());
+        assert!(dispatch.item.last_outputs.is_empty());
+        assert!(dispatch.item.last_output.is_none());
+        assert!(dispatch.item.extra_outputs.is_empty());
+    }
+}
+
+#[test]
 fn output_history_survives_a_later_failure_and_an_interrupted_save() {
     use effectcraft_project::render_queue::OutputState;
     let (mut s, ex) = rq_session();

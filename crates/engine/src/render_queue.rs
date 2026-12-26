@@ -1127,10 +1127,24 @@ impl Session {
         for (module, om) in it.output_modules().enumerate() {
             match self.render_output_path(it, om) {
                 Some(p) if formats.is_none_or(|f| f.contains(&om.format)) => {
-                    let mut m = it.clone();
-                    // Never copy the last run's history into each segment.
-                    m.last_outputs.clear();
-                    m.output = om.clone();
+                    // A dispatch owns one module. Cloning the whole queue row here copies
+                    // every old receipt per module and every sibling again per segment.
+                    let m = RenderQueueItem {
+                        id: it.id,
+                        comp: it.comp,
+                        render: it.render,
+                        status: it.status.clone(),
+                        settings: it.settings.clone(),
+                        output: om.clone(),
+                        started: None,
+                        render_time: None,
+                        last_output: None,
+                        last_timing: None,
+                        last_outputs: Vec::new(),
+                        extra_outputs: Vec::new(),
+                        post_render: it.post_render,
+                        log: it.log,
+                    };
                     // Settings ▸ Export: Append Bit Depth to File Name, Segment Sequences /
                     // Movie Files.
                     modules.extend(self.segments(&m, &p).into_iter().enumerate().map(|(segment, (item, path))| PlannedOutput {
