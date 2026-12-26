@@ -53,6 +53,8 @@ mod encoded_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod encoded_writer;
 mod entry_files;
+mod preview;
+pub use preview::{PreviewCache, PreviewFrame};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod history;
 #[cfg(not(target_arch = "wasm32"))]
@@ -622,6 +624,8 @@ impl Queue {
 }
 
 pub struct DiskCache {
+    /// An opt-in index of live CPU frames, independent of persistent viewer entries.
+    pub previews: Option<PreviewCache>,
     dir: PathBuf,
     index: Mutex<DiskIndex>,
     max_bytes: AtomicU64,
@@ -1200,6 +1204,7 @@ impl DiskCache {
         let dir = folder.as_ref().join(VERSION);
         std::fs::create_dir_all(&dir)?;
         let dc = Arc::new(DiskCache {
+            previews: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_PREVIEW_SHARE").is_ok_and(|v| v == "1")).then(PreviewCache::default),
             dir,
             index: Mutex::new(DiskIndex::default()),
             max_bytes: AtomicU64::new(max_bytes),
@@ -1454,6 +1459,9 @@ impl DiskCache {
     /// never served from; nothing is written to the folder meanwhile. Pending
     /// [`DiskCache::drop_files`] are done: nothing is left to sweep.
     pub fn clear(&self) -> Purged {
+        if let Some(previews) = &self.previews {
+            previews.clear();
+        }
         let (m, cv) = &*self.queue;
         let mut q = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         q.purges += 1;
