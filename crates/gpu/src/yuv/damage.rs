@@ -163,6 +163,88 @@ mod tests {
     use crate::Gpu;
     use crate::tests::{Pattern, Scene, gpu, v3};
 
+    // One lower-right workgroup in the 97×61 test comp. A full pack after
+    // clearing both histories is independent of the patch and its staging bands.
+    fn compare_corner<T: PartialEq>(g: &Gpu, active: u64, render: impl Fn(Tick) -> T) {
+        g.ctx.clear_uploads();
+        let t = Tick::from_seconds_f64(0.5);
+        let first = render(Tick::ZERO);
+        let before = g.ctx.packed_movie_traffic();
+        let moved = render(t);
+        let after = g.ctx.packed_movie_traffic();
+        assert!(moved != first);
+        let written = after.storage_writes - before.storage_writes;
+        let mapped = after.map_bytes - before.map_bytes;
+        let staged = after.staging_writes - before.staging_writes;
+        assert_eq!(written - (after.padding - before.padding), active);
+        assert!(written < mapped && staged < mapped);
+        if !g.device().features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS) {
+            assert!(staged >= written);
+        }
+        assert!(render(t) == moved);
+        assert_eq!(g.ctx.packed_movie_traffic().submissions, after.submissions);
+        g.ctx.clear_uploads();
+        assert!(render(t) == moved, "damaged output differs from a fresh full pack");
+    }
+
+    #[test]
+    fn sparse_byte_and_master_outputs_keep_odd_chroma_coverage_and_absolute_dither() {
+        use crate::tests::set;
+        use effectcraft_keyframe::Value;
+        use effectcraft_project::render_queue::AlphaMode;
+        use effectcraft_render::{MasterFormat, MasterPlanes, MovieBytes, MoviePack};
+
+        let Some(g) = gpu() else { return };
+        let mut ctx = g.ctx.without_kernel("pointwise");
+        ctx.damage = Some(Default::default());
+        let tiled = Gpu::from_context(ctx);
+        let mut s = Scene::new(BitDepth::Bpc32);
+        let mut base = s.solid([0.37, 0.15, 0.7], 97, 61);
+        set(&mut base, "transform/opacity", Value::Scalar(22.0));
+        s.push(base);
+        let mut card = s.solid([0.95, 0.32, 0.14], 5, 5);
+        set(&mut card, "transform/opacity", Value::Scalar(73.0));
+        card.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, v3(72.5, 55.5)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(96.5, 60.5))];
+        s.push(card);
+        let cache = LayerCache::new(8 << 20);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: false, ..Default::default() });
+        r.cache = Some(&cache);
+        let pixels = 33 * 13;
+        let over = MoviePack::Over([0.4, 0.3, 0.9]);
+        for to in [
+            MoviePack::Rgba(AlphaMode::Straight),
+            MoviePack::Rgba(AlphaMode::Premultiplied),
+            MoviePack::Matte,
+            over,
+            MoviePack::Vp9Alpha(AlphaMode::Straight),
+            MoviePack::Vp9Alpha(AlphaMode::Premultiplied),
+        ] {
+            let active = if matches!(to, MoviePack::Vp9Alpha(_)) { 2 * (pixels + 17 * 7) } else { 4 * pixels };
+            compare_corner(&tiled, active, |t| match tiled.render_movie8(&r, s.cid, t, to, true).unwrap() {
+                MovieBytes::Rgba(bytes) => (bytes, None),
+                MovieBytes::Vp9Alpha(colour, coverage) => (coverage, Some(colour)),
+            });
+        }
+        for (format, to, active) in [
+            (MasterFormat::Yuv422p10, over, 2 * (pixels + 2 * 17 * 13)),
+            (MasterFormat::Yuv444p12, over, 6 * pixels),
+            (MasterFormat::Yuv444p12, MoviePack::Rgba(AlphaMode::Straight), 8 * pixels),
+            (MasterFormat::Yuv444p12, MoviePack::Rgba(AlphaMode::Premultiplied), 8 * pixels),
+        ] {
+            compare_corner(&tiled, active, |t| {
+                let cw = if format == MasterFormat::Yuv422p10 { 49 } else { 97 };
+                let mut y = vec![0; 97 * 61];
+                let mut cb = vec![0; cw * 61];
+                let mut cr = cb.clone();
+                let mut alpha = matches!(to, MoviePack::Rgba(_)).then(|| y.clone());
+                let dst = MasterPlanes { size: (97, 61), format, y: &mut y, cb: &mut cb, cr: &mut cr, alpha: alpha.as_deref_mut() };
+                tiled.render_master(&r, s.cid, t, to, dst).unwrap();
+                (y, cb, cr, alpha)
+            });
+        }
+    }
+
     #[test]
     fn returning_to_a_completed_slot_skips_packing_but_still_maps_and_reads_it() {
         let Some(g) = gpu() else { return };
