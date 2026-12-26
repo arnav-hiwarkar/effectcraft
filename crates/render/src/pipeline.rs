@@ -352,6 +352,7 @@ impl<'a> Renderer<'a> {
             partial: None,
             profile: None,
             accel: None,
+            gpu_export: false,
             clip: None,
             part: None,
             compact: None,

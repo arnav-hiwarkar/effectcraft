@@ -107,6 +107,9 @@ pub struct Renderer<'a> {
     pub profile: Option<&'a std::sync::Mutex<Vec<LayerTiming>>>,
     /// GPU backend used when [`RenderOpts::backend`] asks for it.
     pub accel: Option<&'a dyn Accelerator>,
+    /// A GPU export can retain a submitted canvas for subsequent pictures.
+    /// Independent of strict media checks, preview caches and the job number.
+    pub gpu_export: bool,
     /// The part of the frame to draw ([`Renderer::comp_region`]).
     clip: Option<color::PxRect>,
     /// Only this part of the picture of this precomp layer is needed.

@@ -246,9 +246,11 @@ fn replay(e: &mut Enc, stack: &[Draw], sources: Vec<Arc<Buf>>, clear: GpuImage, 
 /// Only replace the plain styled-buffer branch of the walk. The finished
 /// body includes masks and working-space conversion. Keep sources alive
 /// during planning only, subject to the existing upload budget.
-fn prepare<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (u32, u32), mut budget: usize) -> Option<(Vec<Draw>, Vec<Arc<Buf>>)> {
+fn prepare<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (u32, u32), mut budget: usize, automatic: bool) -> Option<(Vec<Draw>, Vec<Arc<Buf>>)> {
     let layers = r.visible_layers(ctx);
-    if layers.len() > u32::BITS as usize
+    // Keep the movie sink's single-layer fusion on automatic exports.
+    if (automatic && layers.len() < 2)
+        || layers.len() > u32::BITS as usize
         || layers.iter().any(|l| {
             !matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text)
                 || l.is_3d()
@@ -293,7 +295,8 @@ fn prepare<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (u32, u32), mut budget
 pub(crate) fn draw<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (u32, u32)) -> Option<Option<GpuImage>> {
     let cache = e.g.damage.as_ref()?;
     let (w, h) = size;
-    if r.depth() != 0
+    if (e.g.damage_export_only && !r.gpu_export)
+        || r.depth() != 0
         || r.opts.roi.is_some()
         || r.cache.is_none()
         || r.profile.is_some()
@@ -302,7 +305,7 @@ pub(crate) fn draw<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (
     {
         return None;
     }
-    let (stack, sources) = prepare(r, ctx, size, e.g.upload_budget())?;
+    let (stack, sources) = prepare(r, ctx, size, e.g.upload_budget(), e.g.damage_export_only)?;
     let levels = r.pipe().levels;
     if stack.is_empty() {
         // The shared transparent image is already exact at every bit depth.
@@ -570,6 +573,36 @@ mod tests {
         set(&mut cover, "transform/position", v3(14.5, 13.5));
         s.push(cover);
         s
+    }
+
+    #[test]
+    fn automatic_export_reuses_logged_deep_frames_without_enabling_preview_reuse() {
+        let Some(g) = gpu() else { return };
+        let mut ctx = g.ctx.without_kernel("pointwise");
+        ctx.damage = Some(Default::default());
+        ctx.damage_export_only = true;
+        let tiled = Gpu::from_context(ctx);
+        let s = scene(BitDepth::Bpc16);
+        let cache = LayerCache::new(8 << 20);
+        let reads = effectcraft_render::reads::ReadLog::new();
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..Default::default() });
+        r.cache = Some(&cache);
+        r.reads = Some(&reads);
+        r.accel = Some(&tiled);
+        let bg = [0.1, 0.3, 0.6];
+        let pack = |r: &Renderer| tiled.comp_frame_main10(r, s.cid, Tick::ZERO, bg).unwrap().finish().unwrap();
+        let expected = pack(&r);
+        let history = || tiled.ctx.damage.as_ref().unwrap().lock().unwrap().clone();
+        assert!(history().is_none());
+        // A short, non-strict export has no job number or probe warm-up.
+        r.gpu_export = true;
+        assert_eq!(pack(&r), expected);
+        assert!(history().is_some());
+        let first = tiled.ctx.packed_movie_traffic();
+        assert_eq!(pack(&r), expected);
+        let second = tiled.ctx.packed_movie_traffic();
+        assert!(second.held_pixels > first.held_pixels);
+        assert_eq!(second.submissions, first.submissions);
     }
 
     #[test]
