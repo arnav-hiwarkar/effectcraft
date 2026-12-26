@@ -137,6 +137,16 @@ pub struct MediaOverride {
 // One bit per writer and two column bits per writer (its left and right edges).
 const MAX_SOLID_LAYERS: usize = u64::BITS as usize;
 
+/// Bit i is set when rectangle i owns at least one pixel after all later
+/// rectangles overwrite it. Supply up to 64 nonempty, opaque rectangles in
+/// bottom-to-top order. The caller establishes opacity and pixel alignment.
+pub fn opaque_writers(rects: &[color::PxRect]) -> Option<u64> {
+    if rects.len() > MAX_SOLID_LAYERS || rects.iter().any(|r| r.x0 >= r.x1 || r.y0 >= r.y1) {
+        return None;
+    }
+    Some(solid_writers(rects))
+}
+
 /// Final writers in a bottom-to-top stack of opaque pixel rectangles. Every
 /// region of constant membership starts at a pair of rectangle edges, including
 /// gaps starting at an exclusive end. Visit those coordinates in any order,
@@ -295,6 +305,7 @@ impl<'a> Renderer<'a> {
     pub fn new(project: &'a Project, footage: &'a dyn FootageSource, opts: RenderOpts) -> Renderer<'a> {
         Renderer {
             frame_lookup: None,
+            software_preview: false,
             project,
             cycle_checks: None,
             footage,
@@ -986,8 +997,44 @@ impl<'a> Renderer<'a> {
         let mut canvas = Canvas::new(w, h);
         let ctx = self.ctx(comp_id, comp, t);
         let checks = CycleChecks::default();
-        Renderer { cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
+        // A backdrop proved fixed during damage analysis can be evicted
+        // before drawing. Rebuild spatial inputs in full on a miss. The
+        // caller still crops the final canvas to the requested rectangle.
+        let clip = self.clip.filter(|_| self.depth != 0 || !comp.layers.iter().any(|l| l.switches.adjustment && !cache::pointwise(l)));
+        Renderer { clip, cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
         canvas
+    }
+
+    fn output_as_drawn(&self) -> bool {
+        let out = self.output_pipe();
+        self.depth == 0 && self.opts.roi.is_none() && self.pipe.from_blend().is_none() && out.output().is_none() && out.output_hdr().is_none()
+    }
+
+    /// Like [`Self::comp_frame_cpu_packed_with`], but a declined draw
+    /// stays in float for the movie sink. A float canvas never has to
+    /// round-trip through a full RGBA8 image just to try the byte path.
+    pub fn comp_frame_cpu_over_with<T>(
+        &self,
+        comp_id: ItemId,
+        t: Tick,
+        bg: [f32; 3],
+        consume: impl FnOnce(&crate::ByteRows<'_>) -> Option<T>,
+    ) -> Result<T, Image> {
+        if self.clip.is_none()
+            && self.pipe.levels == Some(255.0)
+            && self.output_as_drawn()
+            && let Some(comp) = self.project.comp(comp_id)
+        {
+            let size = frame_size(comp.width, comp.height, self.opts.scale);
+            let canvas = self.drawn(comp_id, comp, t, size);
+            if let Some(result) = canvas.byte_rows(effectcraft_raster::Pack::Over(bg)).and_then(consume) {
+                return Ok(result);
+            }
+            let mut image = canvas.finish();
+            self.pipe.quantize_region(&mut image, Region::Empty, None);
+            return Err(image);
+        }
+        Err(self.comp_frame_cpu(comp_id, t))
     }
 
     /// The bytes of [`Self::comp_frame_cpu`]'s image. Where nothing is done to the whole frame once
@@ -1006,15 +1053,15 @@ impl<'a> Renderer<'a> {
         to: effectcraft_raster::Pack,
         consume: impl FnOnce(&crate::ByteRows<'_>) -> Option<T>,
     ) -> Result<T, Vec<u8>> {
-        let out = self.output_pipe();
-        let as_drawn = self.depth == 0 && self.opts.roi.is_none() && self.pipe.from_blend().is_none() && out.output().is_none() && out.output_hdr().is_none();
         Err(match self.project.comp(comp_id) {
-            Some(comp) if as_drawn => {
+            Some(comp) if self.output_as_drawn() => {
                 let (w, h) = frame_size(comp.width, comp.height, self.opts.scale);
                 match self.clip {
                     None => {
                         let canvas = self.drawn(comp_id, comp, t, (w, h));
-                        if let Some(result) = canvas.byte_rows(to).and_then(consume) {
+                        if self.pipe.levels == Some(255.0)
+                            && let Some(result) = canvas.byte_rows(to).and_then(consume)
+                        {
                             return Ok(result);
                         }
                         canvas.pack(to)
@@ -1315,13 +1362,10 @@ impl<'a> Renderer<'a> {
         // adjustment stack's original is the comp below, not its solid source.
         let needs_original =
             fx.groups().take(limit).any(|g| g.enabled && matches!(&g.kind, GroupKind::Effect { effect } if effect == "ec.channel.cccomposite"));
-        let mut original = None;
-        if needs_original {
-            target.cpu(&mut |buf| {
-                original = Some(buf.clone());
-                buf
-            });
-        }
+        let original = needs_original.then(|| match target.capture_original() {
+            Some(buf) => std::sync::OnceLock::from(buf),
+            None => std::sync::OnceLock::new(),
+        });
         let host = FxHost { r: self, ctx, layer, origin, index: 0, original: original.as_ref(), aux: &Default::default() };
         let env = EffectEnv {
             masks: &mask_shapes,
@@ -1353,6 +1397,15 @@ impl<'a> Renderer<'a> {
         let mut k = 0;
         let run_cpu = |target: &mut dyn FxTarget, step: &FxStep, previous_control: bool, timing: Option<&mut Vec<(String, f64)>>| {
             let t0 = web_time::Instant::now();
+            // The host is shared by all steps, including multiple composites after a
+            // decline. Other CPU effects need only the current image.
+            if step.spec.id == "ec.channel.cccomposite"
+                && let Some(slot) = &original
+                && slot.get().is_none()
+                && let Some(buf) = target.read_original()
+            {
+                let _ = slot.set(buf);
+            }
             // Expression controls pass pixels through. Only the first needs to round off-grid inputs.
             let control = step.spec.id.starts_with("ec.control.");
             target.cpu(&mut |buf| {
@@ -1403,7 +1456,8 @@ impl<'a> Renderer<'a> {
                 let mut rest = steps.as_slice();
                 while !rest.is_empty() {
                     let t0 = web_time::Instant::now();
-                    let done = target.gpu_prefix(rest).min(rest.len());
+                    let original_input = needs_original && k == 0 && rest.len() == steps.len();
+                    let done = target.gpu_prefix(rest, original_input).min(rest.len());
                     if done > 0 {
                         if let Some(v) = timing.as_deref_mut() {
                             let ms = t0.elapsed().as_secs_f64() * 1e3 / done as f64;

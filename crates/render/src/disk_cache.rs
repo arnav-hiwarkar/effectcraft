@@ -53,6 +53,8 @@ mod encoded_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod encoded_writer;
 mod entry_files;
+mod preview;
+pub use preview::{PreviewCache, PreviewFrame};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod history;
 #[cfg(not(target_arch = "wasm32"))]
@@ -232,6 +234,8 @@ struct Meta {
 #[derive(Default)]
 pub struct DiskIndex {
     map: HashMap<(Kind, u128), Meta>,
+    // A cold export can decline replay without walking unrelated frame and layer entries.
+    encoded: usize,
     total: u64,
     clock: u64,
 }
@@ -243,6 +247,8 @@ impl DiskIndex {
         let c = self.clock;
         if let Some(old) = self.map.insert((kind, key), Meta { bytes, last_use: c }) {
             self.total -= old.bytes;
+        } else if kind == Kind::Encoded {
+            self.encoded += 1;
         }
         self.total += bytes;
     }
@@ -264,6 +270,9 @@ impl DiskIndex {
     pub fn remove(&mut self, kind: Kind, key: u128) -> Option<u64> {
         let m = self.map.remove(&(kind, key))?;
         self.total -= m.bytes;
+        if kind == Kind::Encoded {
+            self.encoded -= 1;
+        }
         Some(m.bytes)
     }
 
@@ -505,6 +514,9 @@ struct Queue {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     job_bytes: usize,
     busy: bool,
+    /// Only the active encoded key can justify waiting for a cache miss.
+    #[cfg(not(target_arch = "wasm32"))]
+    writing_encoded: Option<u128>,
     /// Unfinished purges being deleted at open ([`DiskCache::open`]); [`DiskCache::flush`] waits
     /// for them.
     sweeps: usize,
@@ -622,6 +634,8 @@ impl Queue {
 }
 
 pub struct DiskCache {
+    /// An opt-in index of live CPU frames, independent of persistent viewer entries.
+    pub previews: Option<PreviewCache>,
     dir: PathBuf,
     index: Mutex<DiskIndex>,
     max_bytes: AtomicU64,
@@ -1200,6 +1214,7 @@ impl DiskCache {
         let dir = folder.as_ref().join(VERSION);
         std::fs::create_dir_all(&dir)?;
         let dc = Arc::new(DiskCache {
+            previews: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_PREVIEW_SHARE").is_ok_and(|v| v == "1")).then(PreviewCache::default),
             dir,
             index: Mutex::new(DiskIndex::default()),
             max_bytes: AtomicU64::new(max_bytes),
@@ -1225,6 +1240,8 @@ impl DiskCache {
                     jobs: Default::default(),
                     job_bytes: 0,
                     busy: cfg!(not(target_arch = "wasm32")),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    writing_encoded: None,
                     sweeps: 0,
                     purges: 0,
                     interrupted_drops: vec![],
@@ -1454,6 +1471,9 @@ impl DiskCache {
     /// never served from; nothing is written to the folder meanwhile. Pending
     /// [`DiskCache::drop_files`] are done: nothing is left to sweep.
     pub fn clear(&self) -> Purged {
+        if let Some(previews) = &self.previews {
+            previews.clear();
+        }
         let (m, cv) = &*self.queue;
         let mut q = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         q.purges += 1;
@@ -2274,13 +2294,35 @@ impl DiskCache {
 
     /// Avoid deriving every frame key on a cold cache without copying the index.
     pub fn has_encoded(&self) -> bool {
-        self.index.lock().is_ok_and(|index| index.map.keys().any(|(kind, _)| *kind == Kind::Encoded))
+        self.index.lock().is_ok_and(|index| index.encoded != 0)
     }
 
     /// Size hint for scheduling encoded reads. A replacement can change this
     /// before the read, so the reader also checks its own open file.
     pub fn encoded_bytes(&self, key: u128) -> Option<u64> {
         self.index.lock().ok()?.map.get(&(Kind::Encoded, key)).map(|entry| entry.bytes)
+    }
+
+    /// Whether the encoded piece `key` is stored, waiting at most `limit` for one still queued or
+    /// being written.
+    pub fn settle_encoded(&self, key: u128, limit: std::time::Duration) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (m, cv) = &*self.queue;
+            let started = std::time::Instant::now();
+            // (the index is never looked at with the queue locked)
+            while !self.contains(Kind::Encoded, key) {
+                let Ok(q) = m.lock() else { break };
+                let queued = q.writing_encoded == Some(key) || q.jobs.iter().any(|j| matches!(j, Job::Write(Kind::Encoded, k, ..) if *k == key));
+                let Some(left) = limit.checked_sub(started.elapsed()).filter(|left| queued && !left.is_zero()) else { break };
+                if cv.wait_timeout(q, left).is_err() {
+                    break;
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = limit;
+        self.contains(Kind::Encoded, key)
     }
 
     /// Read within a batch's file allowance. Validate the expected packet
@@ -2501,6 +2543,10 @@ fn writer(dc: std::sync::Weak<DiskCache>, q: Arc<(Mutex<Queue>, Condvar)>) {
                     && let Some(j) = g.pop()
                 {
                     g.busy = true;
+                    g.writing_encoded = match &j {
+                        Job::Write(Kind::Encoded, key, ..) => Some(*key),
+                        _ => None,
+                    };
                     break j;
                 }
                 if dc.strong_count() == 0 {
@@ -2526,6 +2572,7 @@ fn writer(dc: std::sync::Weak<DiskCache>, q: Arc<(Mutex<Queue>, Condvar)>) {
         drop(cache);
         if let Ok(mut g) = m.lock() {
             g.busy = false;
+            g.writing_encoded = None;
             if let Some(key) = written {
                 g.pending_frames.remove(&key);
             }
@@ -3536,6 +3583,27 @@ mod tests {
     }
 
     #[test]
+    fn encoded_count_matches_the_directory_after_replacement_eviction_and_clear() {
+        let mut index = DiskIndex::default();
+        for i in 0..128 {
+            let key = i % 11;
+            index.insert(Kind::Layer, key, 20);
+            index.insert(Kind::Encoded, key, 10);
+            index.insert(Kind::Encoded, key, 13);
+            if i % 3 == 0 {
+                index.remove(Kind::Encoded, (key + 3) % 11);
+            }
+            if i % 7 == 0 {
+                index.evict(180);
+            }
+            if i % 31 == 0 {
+                index.clear();
+            }
+            assert_eq!(index.encoded, index.keys(Kind::Encoded).len());
+        }
+    }
+
+    #[test]
     fn index_evicts_least_recently_used() {
         let mut ix = DiskIndex::default();
         ix.insert(Kind::Frame, 1, 100);
@@ -3956,6 +4024,8 @@ mod tests {
             jobs: Default::default(),
             job_bytes: 0,
             busy: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            writing_encoded: None,
             sweeps: 0,
             purges: 0,
             interrupted_drops: vec![],

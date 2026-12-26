@@ -70,7 +70,7 @@ pub use layers::{Placement, StyledLayer, StyledPlacement};
 pub(crate) use opts::Collapse3d;
 pub use opts::{LayerTiming, RenderOpts};
 use opts::{MAX_THROUGH, Through};
-pub use pipeline::{Collapsed, FootagePicture, MediaOverride, PropertyOverride};
+pub use pipeline::{Collapsed, FootagePicture, MediaOverride, PropertyOverride, opaque_writers};
 
 /// The deepest nested comp whose precomp layers still collapse their transformations: a layer
 /// with Collapse Transformations in a comp nested deeper than this is rendered flattened.
@@ -78,6 +78,8 @@ pub const MAX_COLLAPSE_DEPTH: usize = 12;
 
 pub struct Renderer<'a> {
     frame_lookup: Option<&'a eval::FrameLookup<'a>>,
+    /// Keep exportable previews separate from ordinary mixed CPU/GPU layer buffers.
+    software_preview: bool,
     /// First failed vector draw with no usable fallback, or required movie (footage, movie
     /// proxy or composition proxy) that gave no frame, shared by the frames and nested
     /// renderers of a strict export. Preview leaves this unset.

@@ -4,7 +4,7 @@
 
 use std::sync::PoisonError;
 
-use super::{Target, YuvPipe};
+use super::YuvPipe;
 
 /// Cumulative byte counts for packed movie conversions on one context.
 /// Command bytes reflect submitted work, not measured memory bus traffic.
@@ -12,7 +12,10 @@ use super::{Target, YuvPipe};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PackedTraffic {
     pub submissions: u64,
+    /// Full output pixels of submitted frames, including their clean regions.
     pub submitted_pixels: u64,
+    /// Pixels mapped again without a packing dispatch or staging copy.
+    pub held_pixels: u64,
     /// Logical RGBA32F taps including repeated mean-colour edges and transparent filter taps.
     pub texture_reads: u64,
     /// Includes the padding subset reported in `padding`.
@@ -47,7 +50,8 @@ impl PackedTraffic {
     /// The denominator includes abandoned submissions. Excludes helper I/O.
     pub fn bytes_per_pixel(&self) -> Option<f64> {
         let bytes = u128::from(self.texture_reads) + u128::from(self.storage_writes) + self.copy_bytes();
-        (self.submitted_pixels != 0).then(|| bytes as f64 / self.submitted_pixels as f64)
+        let pixels = u128::from(self.submitted_pixels) + u128::from(self.held_pixels);
+        (pixels != 0).then(|| bytes as f64 / pixels as f64)
     }
 }
 
@@ -59,17 +63,20 @@ impl crate::GpuContext {
 }
 
 impl YuvPipe {
-    pub(super) fn submitted(&self, size: u64, active: u64, loads: u64, pixels: u64, target: Target) {
+    pub(super) fn submitted(&self, size: u64, active: u64, loads: u64, pixels: u64, staged: u64) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
         t.submissions = t.submissions.saturating_add(1);
         t.submitted_pixels = t.submitted_pixels.saturating_add(pixels);
         t.texture_reads = t.texture_reads.saturating_add(loads * 16);
         t.storage_writes = t.storage_writes.saturating_add(size);
         t.padding = t.padding.saturating_add(size - active);
-        if target.staged() {
-            t.staging_reads = t.staging_reads.saturating_add(size);
-            t.staging_writes = t.staging_writes.saturating_add(size);
-        }
+        t.staging_reads = t.staging_reads.saturating_add(staged);
+        t.staging_writes = t.staging_writes.saturating_add(staged);
+    }
+
+    pub(super) fn held(&self, pixels: u64) {
+        let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
+        t.held_pixels = t.held_pixels.saturating_add(pixels);
     }
 
     pub(super) fn map_requested(&self, size: u64) {

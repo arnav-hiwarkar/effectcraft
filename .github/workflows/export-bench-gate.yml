@@ -17,6 +17,10 @@ on:
         description: Full fork commit to compare against
         type: string
         required: true
+      compare_holds:
+        description: Also compare exact and card holds off/on using the same head executable
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -147,6 +151,24 @@ jobs:
           lscpu > dist/cpu.txt
           ffmpeg -version > dist/decoder.txt
           python3 -u bench/ci_gate.py
+      - name: Compare exact and card holds on the same head
+        if: ${{ !cancelled() && inputs.compare_holds && hashFiles('report/gate.json') != '' }}
+        env:
+          BENCH: ${{ github.workspace }}/holds
+        run: |
+          mkdir "$BENCH"
+          ln -s "$PWD/dist/head" "$BENCH/cli-base"
+          ln -s "$PWD/dist/head" "$BENCH/cli-repeat"
+          python3 -u bench/ci_gate.py --holds
+      - name: Show per-scene results and worst regressions
+        if: always()
+        run: |
+          for summary in report/summary.md report/holds/summary.md; do
+            if [[ -f "$summary" ]]; then
+              cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+              echo >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

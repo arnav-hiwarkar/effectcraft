@@ -45,7 +45,19 @@ impl<'a> ExportPlan<'a> {
     pub fn compile(job: &'a Job<'_>) -> Result<Self> {
         let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
         let depth = job.settings.color_depth.resolve(job.project.settings.bit_depth);
-        Ok(Self::resolve(comp, job.settings, job.output, depth))
+        let plan = Self::resolve(comp, job.settings, job.output, depth);
+        plan.validate_channels()?;
+        Ok(plan)
+    }
+
+    /// Validate before any writer opens, even for direct jobs without a queue
+    /// or a hardware provider. A matte is a picture, not an extra channel.
+    pub(crate) fn validate_channels(&self) -> Result<()> {
+        if !self.format().is_audio_only() && self.output.channels == Channels::Rgba && !self.output.supports_alpha() {
+            let name = if self.format() == OutputFormat::WebM { "AV1 WebM" } else { self.format().label() };
+            return Err(ExportError::Unsupported(format!("{name} cannot preserve an alpha channel")));
+        }
+        Ok(())
     }
 
     pub(crate) fn resolve(comp: &'a Comp, settings: &'a RenderSettings, output: &'a OutputModule, depth: BitDepth) -> Self {

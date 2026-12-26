@@ -69,11 +69,13 @@ impl Trial {
         // Interleave the arms so a change after the first pair of opens
         // cannot masquerade as a repeatable difference.
         let tuned = run(self, false)?;
-        if run(Self::Control, false)? != control {
-            return Err(invalid("unstable NVENC control probe"));
-        }
+        // Equal traces are already disqualifying. Avoid a third full
+        // encoder launch on a silent no-op, even for a 4K Main10 job.
         if control == tuned {
             return Err(invalid("no observable NVENC trial effect"));
+        }
+        if run(Self::Control, false)? != control {
+            return Err(invalid("unstable NVENC control probe"));
         }
         if self == Self::Lookahead {
             let a = run(Self::Control, true)?;
@@ -292,6 +294,14 @@ mod tests {
                     }
                 }
             }
+            // A fully flat alternate suffix and a moving suffix must
+            // both reset to the very same first picture in the next arm.
+            let mut fresh = black;
+            paint(&mut fresh, &plan, 0, false);
+            paint(&mut a, &plan, 0, true);
+            paint(&mut b, &plan, 0, false);
+            assert_eq!(fresh, a);
+            assert_eq!(fresh, b);
         }
     }
 }
