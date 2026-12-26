@@ -79,10 +79,34 @@ impl Route {
     fn fit_parked(&mut self, batch: Batch, room: usize, slots: usize) {
         let capacity = slots.min(room.min(4 * WINDOW_LIMIT) / batch.format.bytes());
         let mut free = capacity.saturating_sub(batch.end - batch.target);
-        self.parked.truncate(MAX_PARKED);
+        // Reserve at most one window for a proven short loop. Ties prefer
+        // the most recent position. Keep the list in its original order so
+        // an expired preference cannot manufacture recency on the next miss.
+        let preferred = self
+            .parked
+            .iter()
+            .enumerate()
+            .filter(|(_, window)| window.frames.len() <= free)
+            .filter_map(|(i, window)| Some((self.scrub.reuse_distance(window.first, window.used)?, i)))
+            .min()
+            .map(|(_, i)| i);
+        let mut remaining = MAX_PARKED;
+        if let Some(i) = preferred {
+            free -= self.parked[i].frames.len();
+            remaining -= 1;
+        }
+        let mut index = 0;
         self.parked.retain(|window| {
-            let Some(left) = free.checked_sub(window.frames.len()) else { return false };
-            free = left;
+            let protected = Some(index) == preferred;
+            index += 1;
+            if protected {
+                return true;
+            }
+            if remaining == 0 || window.frames.len() > free {
+                return false;
+            }
+            remaining -= 1;
+            free -= window.frames.len();
             true
         });
     }
@@ -297,6 +321,47 @@ mod tests {
         drop(route);
         assert!(released.upgrade().is_none());
         check(track, 0, &first);
+    }
+
+    #[test]
+    fn repeated_scrub_anchor_survives_a_short_scan_then_ages_out() {
+        let movie = generated_h264_movie(96, 16, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let read = |route: &mut Route, target| {
+            let frame = if let Some((hit, _)) = route.lookup(target, true) {
+                hit
+            } else {
+                let batch = route.demand(format, track, target, WINDOW_LIMIT, 64, Transfer::PooledSurface).unwrap();
+                publish(route, track, batch, target)
+            };
+            check(track, target, &frame);
+            frame
+        };
+        let mut route = Route::default();
+        let anchor = Arc::downgrade(&read(&mut route, 0));
+        read(&mut route, 16);
+        read(&mut route, 0);
+        for target in [32, 48, 64, 80] {
+            read(&mut route, target);
+        }
+        assert!(Arc::ptr_eq(&anchor.upgrade().unwrap(), &read(&mut route, 0)));
+
+        // Visiting distinct pictures, even within one cached run, ages the
+        // old loop. The extra slot must return to ordinary recency order.
+        for target in (48..64).chain([32, 16, 64]) {
+            read(&mut route, target);
+        }
+        assert!(anchor.upgrade().is_none());
+
+        // A hold alone does not demonstrate a return from another position.
+        route.clear();
+        let held = Arc::downgrade(&read(&mut route, 0));
+        for target in [0, 0, 16, 32, 48, 64] {
+            read(&mut route, target);
+        }
+        assert!(held.upgrade().is_none());
     }
 
     #[test]
