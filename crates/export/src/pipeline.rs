@@ -514,7 +514,7 @@ pub(crate) struct Cx<'a> {
     /// Each closed group gets an even share of the bitrate ([`crate::export_even_groups_async`]).
     pub even_groups: bool,
     pub(crate) intermediate: Option<Box<crate::ProResIntermediate>>,
-    pub(crate) passed_through: std::sync::OnceLock<()>,
+    pub(crate) passed_through: std::sync::OnceLock<&'static str>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) frontier_pictures: Option<Arc<crate::frontier::Pictures>>,
     sequence_overlap: std::sync::atomic::AtomicU64,
@@ -831,8 +831,8 @@ impl<'a> Cx<'a> {
             renderer: self.choice().filter(|_| self.passed_through.get().is_none()).map_or_else(|| "none was needed".to_string(), |c| self.describe(&c)),
             gpu_fallback_frames: self.gpu_fallback_frames.load(std::sync::atomic::Ordering::Relaxed),
             reused_frames: self.kept.as_ref().map_or(0, |k| k.reused.load(std::sync::atomic::Ordering::Relaxed)),
-            encoder: if self.passed_through.get().is_some() {
-                format!("{}, intermediate passthrough (original MOV bytes)", self.job.output.prores_profile.label())
+            encoder: if let Some(method) = self.passed_through.get() {
+                format!("{}, intermediate passthrough ({method})", self.job.output.prores_profile.label())
             } else {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
                 if let Some(png @ crate::sequence_encode::Png::Level(_)) = self.png.get() {
