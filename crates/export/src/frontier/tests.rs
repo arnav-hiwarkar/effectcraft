@@ -1,0 +1,189 @@
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use effectcraft_color::Label;
+use effectcraft_project::{Comp, ItemKind, Project};
+use effectcraft_render::{NoFootage, passes::block_on};
+use effectcraft_time::FrameRate;
+
+use super::ranked::{Floor, Forecast, Ranking, Request, export_ranked_async};
+use super::{Cancellation, Event, Outcome, Pass, Publication, Run, Status};
+use crate::jnd::Class;
+use crate::render_queue::{H264Preset, OutputModule, RenderSettings, TimeSpan};
+use crate::shot::{Budget, GopCap, RdPoint, ShotCurve};
+use crate::{Job, JobOptions, Report};
+
+const WINDOW: Duration = Duration::from_secs(600);
+
+fn run(
+    dir: &Path,
+    delivery_cost: Duration,
+    class: Class,
+    predict: &mut dyn FnMut(Request<'_, '_>) -> Option<Forecast>,
+    notify: &mut dyn FnMut(Event<'_>) -> bool,
+) -> Outcome {
+    let mut project = Project::default();
+    let rate = FrameRate::FPS_25;
+    let comp = Comp::new(64, 64, rate, rate.tick_of(2));
+    let id = project.add_item("Movie", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let outputs =
+        [500, 1000, 2000, 4000].map(|bitrate_kbps| OutputModule { bitrate_kbps, h264_preset: H264Preset::Speed, keyframe_interval: 1, ..Default::default() });
+    let paths = ["slow.mp4", "fast.mp4", "better.mp4", "delivery.mp4"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    let pass = |index: usize, estimate| Pass {
+        estimate,
+        job: Job {
+            project: &project,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: id,
+            settings: &settings,
+            output: &outputs[index],
+            path: &paths[index],
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, ..Default::default() },
+        },
+    };
+    let previews = (0..3).map(|index| pass(index, Duration::from_millis(1))).collect();
+    let shots = [0, 1].map(|i| Floor { frames: i..i + 1, class, missing_loss: 100, max_loss: 80 });
+    let groups = [1, 2].map(|end| GopCap { end, max_bits: 1000 });
+    let ranking = Ranking { shots: &shots, groups: &groups, video: Budget { max_bits: 2000, max_encode_us: 10_000_000 }, predict };
+    block_on(export_ranked_async(previews, pass(3, delivery_cost), ranking, WINDOW, &Cancellation::default(), notify))
+}
+
+fn forecast(request: &Request<'_, '_>, losses: [u64; 2], seconds: u64) -> Forecast {
+    let issued = Instant::now();
+    let curves = losses
+        .into_iter()
+        .zip(0_u64..)
+        .map(|(estimated_distortion, start)| ShotCurve {
+            frames: start..start + 1,
+            alternatives: vec![RdPoint { qp_base: 0, preset: 0, estimated_gop_bits: vec![500], estimated_encode_us: 100, estimated_distortion }],
+        })
+        .collect();
+    Forecast { setting: request.setting, issued, expires: issued + WINDOW, curves, overhead: Duration::from_secs(seconds), margin: Duration::from_millis(1) }
+}
+
+#[test]
+fn direct_delivery_bypasses_preview_work() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut called = false;
+    let outcome = run(
+        dir.path(),
+        WINDOW / 2,
+        Class::Background,
+        &mut |_| {
+            called = true;
+            None
+        },
+        &mut |_| true,
+    );
+    assert!(!called && outcome.delivery_fulfilled());
+    assert!(matches!(outcome.published.as_slice(), [p] if p.index == outcome.delivery_index));
+    assert!(dir.path().join("delivery.mp4").is_file());
+    Ok(())
+}
+
+#[test]
+fn protected_content_never_reaches_the_model() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for class in [Class::Unknown, Class::Text, Class::Face, Class::Logo] {
+        let mut called = false;
+        let outcome = run(
+            dir.path(),
+            Duration::MAX,
+            class,
+            &mut |_| {
+                called = true;
+                None
+            },
+            &mut |_| true,
+        );
+        assert!(!called && outcome.frontier().is_none());
+        assert!(matches!(outcome.status, Status::NotAdmitted { .. }));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_forecast_can_veto_a_planned_upgrade() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut repriced = false;
+    let mut predict = |request: Request<'_, '_>| {
+        Some(match request.index {
+            0 => forecast(&request, [60, 60], 3),
+            1 => forecast(&request, [30, 30], 1),
+            _ if request.published.is_empty() => forecast(&request, [10, 10], 5),
+            _ => {
+                repriced = true;
+                // Lower total loss but a regression in the last shot.
+                forecast(&request, [0, 40], 1)
+            }
+        })
+    };
+    let outcome = run(dir.path(), Duration::MAX, Class::Background, &mut predict, &mut |_| true);
+    assert!(repriced && matches!(outcome.status, Status::NotAdmitted { .. }));
+    assert!(matches!(outcome.published.as_slice(), [p] if p.report.path.ends_with("fast.mp4")));
+    assert!(dir.path().join("fast.mp4").is_file());
+    assert!(!dir.path().join("slow.mp4").exists() && !dir.path().join("better.mp4").exists());
+    Ok(())
+}
+
+#[test]
+fn expired_over_cap_and_over_budget_predictions_do_no_work() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut predict = |request: Request<'_, '_>| {
+        let mut price = forecast(&request, [0, 0], 1);
+        match request.index {
+            0 => price.expires = price.issued,
+            1 => price.curves[0].alternatives[0].estimated_gop_bits = vec![1100],
+            _ => price.overhead = WINDOW,
+        }
+        Some(price)
+    };
+    let mut events = 0;
+    let outcome = run(dir.path(), Duration::MAX, Class::Background, &mut predict, &mut |_| {
+        events += 1;
+        true
+    });
+    assert!(matches!(outcome.status, Status::NotAdmitted { .. }));
+    assert_eq!(events, 0);
+    assert!(dir.path().read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn cancelling_upgrade_at_final_progress_keeps_the_first_movie() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut predict = |request: Request<'_, '_>| match request.index {
+        1 => Some(forecast(&request, [30, 30], 1)),
+        2 => Some(forecast(&request, [10, 10], 5)),
+        _ => None,
+    };
+    let outcome = run(dir.path(), Duration::MAX, Class::Background, &mut predict, &mut |event| {
+        !matches!(event, Event::Progress { index: 2, progress } if progress.done == progress.total)
+    });
+    assert!(matches!(outcome.status, Status::Cancelled));
+    assert!(matches!(outcome.published.as_slice(), [p] if p.report.path.ends_with("fast.mp4")));
+    assert!(dir.path().join("fast.mp4").metadata()?.len() > 0);
+    assert!(!dir.path().join("better.mp4").exists() && !dir.path().join("delivery.mp4").exists());
+    Ok(())
+}
+
+#[test]
+fn a_late_link_retains_its_receipt_without_fulfilling_delivery() {
+    let mut published = Vec::new();
+    let mut run = Run { start: Instant::now(), budget: WINDOW, cancel: &Cancellation::default(), notify: &mut |_| true };
+    let receipt = Publication { index: 0, report: Report::default(), elapsed: WINDOW };
+    assert!(matches!(run.record(receipt, &mut published, true), Err(Status::Deadline)));
+    assert!(!published.is_empty());
+}
+
+#[test]
+fn a_failure_cannot_mask_an_elapsed_deadline() {
+    let run = Run { start: Instant::now(), budget: Duration::ZERO, cancel: &Cancellation::default(), notify: &mut |_| true };
+    let outcome = run.finish(Status::Failed(crate::io("link failed")), 0, Vec::new());
+    assert!(outcome.deadline_missed && matches!(outcome.status, Status::Failed(_)));
+}

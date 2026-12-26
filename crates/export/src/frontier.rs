@@ -397,3 +397,6 @@ impl Drop for Stage {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
