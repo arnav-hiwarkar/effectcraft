@@ -1,0 +1,205 @@
+4
+h264 20000 [0] 1967 ms, 2098864 bytes, 180 pictures
+    changed  none:  126 pictures    8.76 ms each  56.1% of the time     1150 bytes each
+    changed  <=5%:    6 pictures    8.99 ms each   2.7% of the time     7695 bytes each
+    changed <=20%:   45 pictures   17.33 ms each  39.7% of the time    42311 bytes each
+    changed  more:    2 pictures    9.63 ms each   1.0% of the time      439 bytes each
+    P: 60 pictures, 0 whole at rest, 0.0% of blocks at rest; B: 118 pictures, 0 whole at rest, 0.0% of blocks at rest
+    ms per picture: a.aq 1.19 (180x), a.complexity 0.22 (180x), a.lowres 1.06 (180x), analyse 1.33 (180x), f.edges 0.03 (62x), f.hpel 0.72 (62x), finalise 0.76 (180x), import 0.20 (180x), plan 0.21 (180x), s.code (all threads) 24.84 (720x), s.deblock (all threads) 0.76 (720x), slices 8.40 (121x)
+    qp [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+h264 20000 [] 1260 ms, 2098864 bytes, 180 pictures
+    changed  none:  126 pictures    4.03 ms each  40.3% of the time     1150 bytes each
+    changed  <=5%:    6 pictures    6.35 ms each   3.0% of the time     7695 bytes each
+    changed <=20%:   45 pictures   15.30 ms each  54.6% of the time    42311 bytes each
+    changed  more:    2 pictures    8.70 ms each   1.4% of the time      439 bytes each
+    P: 60 pictures, 0 whole at rest, 88.5% of blocks at rest; B: 118 pictures, 0 whole at rest, 91.7% of blocks at rest
+    ms per picture: a.aq 0.37 (52x), a.complexity 0.18 (52x), a.lowres 0.30 (52x), a.numbers 0.05 (52x), analyse 0.55 (52x), compare 0.12 (179x), f.edges 0.04 (62x), f.hpel 0.71 (62x), f.kept 0.05 (60x), finalise 0.86 (180x), import 0.05 (52x), plan 0.23 (180x), s.code (all threads) 12.81 (720x), s.deblock (all threads) 0.75 (720x), slices 5.19 (121x)
+    qp [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+h264 20000 [0] 1938 ms, 2098864 bytes, 180 pictures
+    changed  none:  126 pictures    8.54 ms each  55.5% of the time     1150 bytes each
+    changed  <=5%:    6 pictures    8.95 ms each   2.8% of the time     7695 bytes each
+    changed <=20%:   45 pictures   17.38 ms each  40.3% of the time    42311 bytes each
+    changed  more:    2 pictures    8.39 ms each   0.9% of the time      439 bytes each
+    P: 60 pictures, 0 whole at rest, 0.0% of blocks at rest; B: 118 pictures, 0 whole at rest, 0.0% of blocks at rest
+    ms per picture: a.aq 1.13 (180x), a.complexity 0.21 (180x), a.lowres 1.05 (180x), analyse 1.29 (180x), f.edges 0.03 (62x), f.hpel 0.71 (62x), finalise 0.76 (180x), import 0.20 (180x), plan 0.22 (180x), s.code (all threads) 24.88 (720x), s.deblock (all threads) 0.75 (720x), slices 8.29 (121x)
+    qp [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+h264 20000 [] 1267 ms, 2098864 bytes, 180 pictures
+    changed  none:  126 pictures    4.09 ms each  40.7% of the time     1150 bytes each
+    changed  <=5%:    6 pictures    6.32 ms each   3.0% of the time     7695 bytes each
+    changed <=20%:   45 pictures   15.29 ms each  54.3% of the time    42311 bytes each
+    changed  more:    2 pictures    8.59 ms each   1.4% of the time      439 bytes each
+    P: 60 pictures, 0 whole at rest, 88.5% of blocks at rest; B: 118 pictures, 0 whole at rest, 91.7% of blocks at rest
+    ms per picture: a.aq 0.35 (52x), a.complexity 0.18 (52x), a.lowres 0.30 (52x), a.numbers 0.05 (52x), analyse 0.55 (52x), compare 0.12 (179x), f.edges 0.04 (62x), f.hpel 0.71 (62x), f.kept 0.06 (60x), finalise 0.87 (180x), import 0.05 (52x), plan 0.24 (180x), s.code (all threads) 12.83 (720x), s.deblock (all threads) 0.76 (720x), slices 5.21 (121x)
+    qp [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+h264 20000 [0] 1928 ms, 2098864 bytes, 180 pictures
+    changed  none:  126 pictures    8.42 ms each  55.0% of the time     1150 bytes each
+    changed  <=5%:    6 pictures    8.94 ms each   2.8% of the time     7695 bytes each
+    changed <=20%:   45 pictures   17.47 ms each  40.8% of the time    42311 bytes each
+    changed  more:    2 pictures    8.43 ms each   0.9% of the time      439 bytes each
+    P: 60 pictures, 0 whole at rest, 0.0% of blocks at rest; B: 118 pictures, 0 whole at rest, 0.0% of blocks at rest
+    ms per picture: a.aq 1.14 (180x), a.complexity 0.21 (180x), a.lowres 1.04 (180x), analyse 1.29 (180x), f.edges 0.03 (62x), f.hpel 0.71 (62x), finalise 0.76 (180x), import 0.20 (180x), plan 0.21 (180x), s.code (all threads) 24.70 (720x), s.deblock (all threads) 0.76 (720x), slices 8.24 (121x)
+    qp [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+h264 20000 [] 1307 ms, 2098864 bytes, 180 pictures
+    changed  none:  126 pictures    4.42 ms each  42.6% of the time     1150 bytes each
+    changed  <=5%:    6 pictures    6.52 ms each   3.0% of the time     7695 bytes each
+    changed <=20%:   45 pictures   15.26 ms each  52.5% of the time    42311 bytes each
+    changed  more:    2 pictures    8.75 ms each   1.3% of the time      439 bytes each
+    P: 60 pictures, 0 whole at rest, 88.5% of blocks at rest; B: 118 pictures, 0 whole at rest, 91.7% of blocks at rest
+    ms per picture: a.aq 0.35 (52x), a.complexity 0.18 (52x), a.lowres 0.30 (52x), a.numbers 0.05 (52x), analyse 0.55 (52x), compare 0.14 (179x), f.edges 0.04 (62x), f.hpel 0.76 (62x), f.kept 0.05 (60x), finalise 0.91 (180x), import 0.05 (52x), plan 0.25 (180x), s.code (all threads) 12.95 (720x), s.deblock (all threads) 0.79 (720x), slices 5.35 (121x)
+    qp [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+20000: the same bytes
+ffmpeg errors: 0
+h264 4000 [0] 1981 ms, 1573351 bytes, 180 pictures
+    changed  none:  126 pictures    9.18 ms each  58.4% of the time     1724 bytes each
+    changed  <=5%:    6 pictures    9.89 ms each   3.0% of the time    10976 bytes each
+    changed <=20%:   45 pictures   16.40 ms each  37.3% of the time    28587 bytes each
+    changed  more:    2 pictures    8.53 ms each   0.9% of the time      452 bytes each
+    P: 60 pictures, 0 whole at rest, 0.0% of blocks at rest; B: 118 pictures, 0 whole at rest, 0.0% of blocks at rest
+    ms per picture: a.aq 1.17 (180x), a.complexity 0.21 (180x), a.lowres 1.05 (180x), analyse 1.31 (180x), f.edges 0.03 (62x), f.hpel 0.71 (62x), finalise 0.76 (180x), import 0.19 (180x), plan 0.21 (180x), s.code (all threads) 25.29 (720x), s.deblock (all threads) 0.78 (720x), slices 8.52 (121x)
+    qp [2, 1, 1, 1, 2, 5, 6, 8, 11, 11, 23, 21, 22, 18, 19, 19, 17, 18, 18, 16, 17, 17, 12, 13, 13, 5, 7, 7, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+h264 4000 [] 1337 ms, 1573351 bytes, 180 pictures
+    changed  none:  126 pictures    4.82 ms each  45.4% of the time     1724 bytes each
+    changed  <=5%:    6 pictures    7.78 ms each   3.5% of the time    10976 bytes each
+    changed <=20%:   45 pictures   14.62 ms each  49.2% of the time    28587 bytes each
+    changed  more:    2 pictures    8.83 ms each   1.3% of the time      452 bytes each
+    P: 60 pictures, 0 whole at rest, 86.7% of blocks at rest; B: 118 pictures, 0 whole at rest, 89.9% of blocks at rest
+    ms per picture: a.aq 0.34 (52x), a.complexity 0.18 (52x), a.lowres 0.31 (52x), a.numbers 0.05 (52x), analyse 0.55 (52x), compare 0.12 (179x), f.edges 0.04 (62x), f.hpel 0.72 (62x), f.kept 0.06 (60x), finalise 0.88 (180x), import 0.05 (52x), plan 0.25 (180x), s.code (all threads) 13.51 (720x), s.deblock (all threads) 0.77 (720x), slices 5.58 (121x)
+    qp [2, 1, 1, 1, 2, 5, 6, 8, 11, 11, 23, 21, 22, 18, 19, 19, 17, 18, 18, 16, 17, 17, 12, 13, 13, 5, 7, 7, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+h264 4000 [0] 1969 ms, 1573351 bytes, 180 pictures
+    changed  none:  126 pictures    9.02 ms each  57.7% of the time     1724 bytes each
+    changed  <=5%:    6 pictures    9.81 ms each   3.0% of the time    10976 bytes each
+    changed <=20%:   45 pictures   16.59 ms each  37.9% of the time    28587 bytes each
+    changed  more:    2 pictures    8.34 ms each   0.8% of the time      452 bytes each
+    P: 60 pictures, 0 whole at rest, 0.0% of blocks at rest; B: 118 pictures, 0 whole at rest, 0.0% of blocks at rest
+    ms per picture: a.aq 1.15 (180x), a.complexity 0.22 (180x), a.lowres 1.04 (180x), analyse 1.29 (180x), f.edges 0.03 (62x), f.hpel 0.71 (62x), finalise 0.76 (180x), import 0.20 (180x), plan 0.22 (180x), s.code (all threads) 25.09 (720x), s.deblock (all threads) 0.77 (720x), slices 8.46 (121x)
+    qp [2, 1, 1, 1, 2, 5, 6, 8, 11, 11, 23, 21, 22, 18, 19, 19, 17, 18, 18, 16, 17, 17, 12, 13, 13, 5, 7, 7, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+h264 4000 [] 1331 ms, 1573351 bytes, 180 pictures
+    changed  none:  126 pictures    4.79 ms each  45.4% of the time     1724 bytes each
+    changed  <=5%:    6 pictures    7.84 ms each   3.5% of the time    10976 bytes each
+    changed <=20%:   45 pictures   14.55 ms each  49.2% of the time    28587 bytes each
+    changed  more:    2 pictures    8.78 ms each   1.3% of the time      452 bytes each
+    P: 60 pictures, 0 whole at rest, 86.7% of blocks at rest; B: 118 pictures, 0 whole at rest, 89.9% of blocks at rest
+    ms per picture: a.aq 0.38 (52x), a.complexity 0.19 (52x), a.lowres 0.30 (52x), a.numbers 0.05 (52x), analyse 0.55 (52x), compare 0.12 (179x), f.edges 0.04 (62x), f.hpel 0.72 (62x), f.kept 0.06 (60x), finalise 0.88 (180x), import 0.05 (52x), plan 0.24 (180x), s.code (all threads) 13.43 (720x), s.deblock (all threads) 0.77 (720x), slices 5.55 (121x)
+    qp [2, 1, 1, 1, 2, 5, 6, 8, 11, 11, 23, 21, 22, 18, 19, 19, 17, 18, 18, 16, 17, 17, 12, 13, 13, 5, 7, 7, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+h264 4000 [0] 1965 ms, 1573351 bytes, 180 pictures
+    changed  none:  126 pictures    9.00 ms each  57.7% of the time     1724 bytes each
+    changed  <=5%:    6 pictures   10.26 ms each   3.1% of the time    10976 bytes each
+    changed <=20%:   45 pictures   16.49 ms each  37.8% of the time    28587 bytes each
+    changed  more:    2 pictures    8.38 ms each   0.9% of the time      452 bytes each
+    P: 60 pictures, 0 whole at rest, 0.0% of blocks at rest; B: 118 pictures, 0 whole at rest, 0.0% of blocks at rest
+    ms per picture: a.aq 1.14 (180x), a.complexity 0.21 (180x), a.lowres 1.04 (180x), analyse 1.30 (180x), f.edges 0.03 (62x), f.hpel 0.71 (62x), finalise 0.76 (180x), import 0.19 (180x), plan 0.21 (180x), s.code (all threads) 25.11 (720x), s.deblock (all threads) 0.78 (720x), slices 8.46 (121x)
+    qp [2, 1, 1, 1, 2, 5, 6, 8, 11, 11, 23, 21, 22, 18, 19, 19, 17, 18, 18, 16, 17, 17, 12, 13, 13, 5, 7, 7, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+h264 4000 [] 1354 ms, 1573351 bytes, 180 pictures
+    changed  none:  126 pictures    4.86 ms each  45.2% of the time     1724 bytes each
+    changed  <=5%:    6 pictures    7.71 ms each   3.4% of the time    10976 bytes each
+    changed <=20%:   45 pictures   14.89 ms each  49.5% of the time    28587 bytes each
+    changed  more:    2 pictures    8.74 ms each   1.3% of the time      452 bytes each
+    P: 60 pictures, 0 whole at rest, 86.7% of blocks at rest; B: 118 pictures, 0 whole at rest, 89.9% of blocks at rest
+    ms per picture: a.aq 0.36 (52x), a.complexity 0.18 (52x), a.lowres 0.31 (52x), a.numbers 0.05 (52x), analyse 0.55 (52x), compare 0.12 (179x), f.edges 0.04 (62x), f.hpel 0.71 (62x), f.kept 0.06 (60x), finalise 0.88 (180x), import 0.05 (52x), plan 0.25 (180x), s.code (all threads) 13.73 (720x), s.deblock (all threads) 0.78 (720x), slices 5.66 (121x)
+    qp [2, 1, 1, 1, 2, 5, 6, 8, 11, 11, 23, 21, 22, 18, 19, 19, 17, 18, 18, 16, 17, 17, 12, 13, 13, 5, 7, 7, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+4000: the same bytes
+ffmpeg errors: 0
+h264 20 [0] 1576 ms, 375220 bytes, 180 pictures
+    changed  none:  126 pictures    6.55 ms each  52.4% of the time      118 bytes each
+    changed  <=5%:    6 pictures    7.85 ms each   3.0% of the time     1731 bytes each
+    changed <=20%:   45 pictures   14.91 ms each  42.6% of the time     7756 bytes each
+    changed  more:    2 pictures   12.43 ms each   1.6% of the time      412 bytes each
+    P: 60 pictures, 0 whole at rest, 0.0% of blocks at rest; B: 118 pictures, 0 whole at rest, 0.0% of blocks at rest
+    ms per picture: a.aq 1.13 (180x), a.complexity 0.21 (180x), a.lowres 1.04 (180x), analyse 1.29 (180x), f.edges 0.03 (62x), f.hpel 0.71 (62x), finalise 0.76 (180x), import 0.20 (180x), plan 0.21 (180x), s.code (all threads) 19.74 (720x), s.deblock (all threads) 1.00 (720x), slices 6.31 (121x)
+    qp [18, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 18, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20]
+h264 20 [] 679 ms, 375220 bytes, 180 pictures
+    changed  none:  126 pictures    0.38 ms each   7.0% of the time      118 bytes each
+    changed  <=5%:    6 pictures    5.05 ms each   4.5% of the time     1731 bytes each
+    changed <=20%:   45 pictures   12.76 ms each  84.6% of the time     7756 bytes each
+    changed  more:    2 pictures   10.95 ms each   3.2% of the time      412 bytes each
+    P: 60 pictures, 39 whole at rest, 93.1% of blocks at rest; B: 118 pictures, 78 whole at rest, 96.5% of blocks at rest
+    ms per picture: a.aq 0.38 (52x), a.complexity 0.18 (52x), a.lowres 0.30 (52x), a.numbers 0.05 (52x), analyse 0.54 (52x), compare 0.11 (179x), f.edges 0.02 (23x), f.hpel 0.27 (23x), f.kept 0.03 (21x), finalise 0.34 (180x), import 0.05 (52x), plan 0.14 (180x), s.code (all threads) 5.83 (252x), s.deblock (all threads) 0.53 (252x), slices 2.58 (121x)
+    qp [18, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 18, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20]
+h264 20 [0] 1562 ms, 375220 bytes, 180 pictures
+    changed  none:  126 pictures    6.54 ms each  52.8% of the time      118 bytes each
+    changed  <=5%:    6 pictures    7.88 ms each   3.0% of the time     1731 bytes each
+    changed <=20%:   45 pictures   14.71 ms each  42.4% of the time     7756 bytes each
+    changed  more:    2 pictures   10.64 ms each   1.4% of the time      412 bytes each
+    P: 60 pictures, 0 whole at rest, 0.0% of blocks at rest; B: 118 pictures, 0 whole at rest, 0.0% of blocks at rest
+    ms per picture: a.aq 1.12 (180x), a.complexity 0.21 (180x), a.lowres 1.04 (180x), analyse 1.27 (180x), f.edges 0.03 (62x), f.hpel 0.71 (62x), finalise 0.75 (180x), import 0.19 (180x), plan 0.21 (180x), s.code (all threads) 19.64 (720x), s.deblock (all threads) 1.00 (720x), slices 6.25 (121x)
+    qp [18, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 18, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20]
+h264 20 [] 687 ms, 375220 bytes, 180 pictures
+    changed  none:  126 pictures    0.38 ms each   6.9% of the time      118 bytes each
+    changed  <=5%:    6 pictures    5.05 ms each   4.4% of the time     1731 bytes each
+    changed <=20%:   45 pictures   12.92 ms each  84.6% of the time     7756 bytes each
+    changed  more:    2 pictures   11.35 ms each   3.3% of the time      412 bytes each
+    P: 60 pictures, 39 whole at rest, 93.1% of blocks at rest; B: 118 pictures, 78 whole at rest, 96.5% of blocks at rest
+    ms per picture: a.aq 0.35 (52x), a.complexity 0.19 (52x), a.lowres 0.31 (52x), a.numbers 0.05 (52x), analyse 0.55 (52x), compare 0.11 (179x), f.edges 0.02 (23x), f.hpel 0.27 (23x), f.kept 0.02 (21x), finalise 0.34 (180x), import 0.06 (52x), plan 0.14 (180x), s.code (all threads) 5.91 (252x), s.deblock (all threads) 0.53 (252x), slices 2.62 (121x)
+    qp [18, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 18, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20]
+h264 20 [0] 1566 ms, 375220 bytes, 180 pictures
+    changed  none:  126 pictures    6.53 ms each  52.6% of the time      118 bytes each
+    changed  <=5%:    6 pictures    7.66 ms each   2.9% of the time     1731 bytes each
+    changed <=20%:   45 pictures   14.85 ms each  42.7% of the time     7756 bytes each
+    changed  more:    2 pictures   10.51 ms each   1.3% of the time      412 bytes each
+    P: 60 pictures, 0 whole at rest, 0.0% of blocks at rest; B: 118 pictures, 0 whole at rest, 0.0% of blocks at rest
+    ms per picture: a.aq 1.13 (180x), a.complexity 0.21 (180x), a.lowres 1.04 (180x), analyse 1.28 (180x), f.edges 0.03 (62x), f.hpel 0.70 (62x), finalise 0.75 (180x), import 0.18 (180x), plan 0.20 (180x), s.code (all threads) 19.59 (720x), s.deblock (all threads) 1.01 (720x), slices 6.28 (121x)
+    qp [18, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 18, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20]
+h264 20 [] 671 ms, 375220 bytes, 180 pictures
+    changed  none:  126 pictures    0.37 ms each   7.0% of the time      118 bytes each
+    changed  <=5%:    6 pictures    5.13 ms each   4.6% of the time     1731 bytes each
+    changed <=20%:   45 pictures   12.57 ms each  84.3% of the time     7756 bytes each
+    changed  more:    2 pictures   10.91 ms each   3.3% of the time      412 bytes each
+    P: 60 pictures, 39 whole at rest, 93.1% of blocks at rest; B: 118 pictures, 78 whole at rest, 96.5% of blocks at rest
+    ms per picture: a.aq 0.38 (52x), a.complexity 0.18 (52x), a.lowres 0.30 (52x), a.numbers 0.05 (52x), analyse 0.54 (52x), compare 0.11 (179x), f.edges 0.02 (23x), f.hpel 0.27 (23x), f.kept 0.02 (21x), finalise 0.33 (180x), import 0.05 (52x), plan 0.13 (180x), s.code (all threads) 5.78 (252x), s.deblock (all threads) 0.53 (252x), slices 2.55 (121x)
+    qp [18, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 18, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20, 22, 22, 20]
+20: the same bytes
+ffmpeg errors: 0
+perf [0]
+    10.07%  [.] <craft_video::h264::encode::rest::EarlySkip>::new::<<craft_video::h264::encode::slice::SliceEnc<u16>>::early_skip:
+     8.78%  [.] craft_video::h264::encode::dsp::satd::<u8>
+     8.32%  [.] <&craft_video::h264::encode::lookahead::aq_offsets<u8>::{closure#1} as core::ops::function::FnMut<((usize, &mut [f
+     7.08%  [.] <&craft_video::h264::encode::picture::build_hpel<u8>::{closure#3} as core::ops::function::Fn<(&mut craft_video::h2
+     6.04%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::encode_mb
+     4.29%  [.] <craft_video::h264::encode::picture::RefPic<u8>>::mc_luma
+     3.72%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma4
+     3.12%  [.] <&<craft_video::h264::encode::lookahead::LowRes>::new<u8>::{closure#1} as core::ops::function::FnMut<((usize, &mut
+     3.03%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_chroma
+     2.97%  [.] <craft_video::h264::encode::picture::RefPic<u8>>::mc_chroma
+     2.60%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma8
+     2.54%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search::{closure#0}
+     2.43%  [.] <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+     2.02%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::cand_inter_info
+     1.98%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search_part
+     1.67%  [.] craft_video::h264::encode::deblock::bs_inter
+     1.56%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_inter::{closure#1}
+     1.23%  [.] 0x000000000019869e
+     1.17%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::early_skip
+     1.17%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_inter
+     1.11%  [.] craft_video::h264::encode::cabac_mb::write_residual::<craft_video::h264::encode::cabac::CabacEncoder>
+     1.11%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::nb_part
+     1.04%  [.] craft_video::h264::encode::lookahead::complexity::{closure#0}::{closure#1}
+     0.99%  [k] rep_movs_alternative
+cut: write error: Broken pipe
+grep: write error: Broken pipe
+grep: write error: Broken pipe
+perf []
+    13.52%  [.] craft_video::h264::encode::dsp::satd::<u8>
+    11.94%  [.] <&craft_video::h264::encode::picture::build_hpel<u8>::{closure#3} as core::ops::function::Fn<(&mut craft_video::h2
+     5.51%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::encode_mb
+     4.18%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma4
+     4.16%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search::{closure#0}
+     3.99%  [.] <&craft_video::h264::encode::lookahead::aq_offsets<u8>::{closure#1} as core::ops::function::FnMut<((usize, &mut [f
+     3.99%  [.] <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+     3.19%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::search_part
+     3.09%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_luma8
+     2.87%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_chroma
+     2.32%  [.] craft_video::h264::encode::deblock::bs_inter
+     1.98%  [.] <craft_video::h264::encode::picture::RefPic<u8>>::mc_luma
+     1.84%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::code_inter::{closure#1}
+     1.84%  [.] craft_video::h264::encode::cabac_mb::write_residual::<craft_video::h264::encode::cabac::CabacEncoder>
+     1.81%  [.] 0x000000000019869e
+     1.62%  [.] craft_video::h264::encode::lookahead::complexity::{closure#0}::{closure#1}
+     1.57%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::nb_part
+     1.55%  [.] <&<craft_video::h264::encode::lookahead::LowRes>::new<u8>::{closure#1} as core::ops::function::FnMut<((usize, &mut
+     1.51%  [k] rep_movs_alternative
+     1.37%  [.] craft_video::h264::encode::deblock::deblock_band::<u8>
+     1.25%  [.] <craft_video::h264::encode::slice::SliceEnc<u8>>::direct_spatial
+     1.25%  [.] <craft_video::h264::encode::picture::RefPic<u8>>::mc_chroma
+     1.24%  [.] craft_video::h264::encode::transform::fdct8
+     1.06%  [.] 0x00000000001986a5
+cut: write error: Broken pipe
