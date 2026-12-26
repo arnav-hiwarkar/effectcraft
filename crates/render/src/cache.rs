@@ -105,6 +105,8 @@ struct Inner {
     unused_order: std::collections::VecDeque<(u64, u64)>,
     /// The clock's time at the start of the latest batches of frames ([`LayerCache::next_batch`]).
     batches: std::collections::VecDeque<u64>,
+    /// Completed batches whose reused buffers stay out of the unused pool.
+    batches_kept: usize,
     /// Keys of a job's shared pictures that were too large to keep ([`LayerCache::settled`]).
     too_large: std::collections::HashSet<u64>,
     /// Miss count through which recent refills suggest a scan larger than RAM.
@@ -258,6 +260,7 @@ impl LayerCache {
                 unused_dropped: Default::default(),
                 unused_order: Default::default(),
                 batches: Default::default(),
+                batches_kept: BATCHES_KEPT,
                 too_large: Default::default(),
                 scan_until: 0,
             }),
@@ -271,13 +274,25 @@ impl LayerCache {
     /// The limit ([`LayerCache::limit_unused`]) for a cache only one export uses.
     pub const UNUSED_IN_EXPORT: usize = 256 << 20;
 
+    /// Configure a new cache used by just one output. The short-cache experiment protects
+    /// reused buffers from the previous batch and the current one until a loop needs more.
+    pub fn limit_for_single_output(&self) {
+        let short = std::env::var_os("EFFECTCRAFT_SHORT_CACHE").is_some_and(|v| v == "1");
+        self.set_unused_limit(Self::UNUSED_IN_EXPORT, if short { 1 } else { BATCHES_KEPT });
+    }
+
     /// Let buffers nobody has asked for again hold at most `bytes`. An export goes through its
     /// frames once: what moves is drawn anew for each, and without a limit those buffers fill the
     /// whole budget. The limit doubles each time a dropped buffer is asked for after all (a comp
     /// that loops), so such an export soon keeps as much as the budget allows.
     pub fn limit_unused(&self, bytes: usize) {
+        self.set_unused_limit(bytes, BATCHES_KEPT);
+    }
+
+    fn set_unused_limit(&self, bytes: usize, batches_kept: usize) {
         if let Ok(mut g) = self.inner.lock() {
             g.unused_limit = Some(bytes);
+            g.batches_kept = batches_kept;
             g.evict_unused();
         }
     }
@@ -289,7 +304,7 @@ impl LayerCache {
         let Ok(mut g) = self.inner.lock() else { return };
         let g = &mut *g;
         g.batches.push_back(g.clock);
-        if g.batches.len() <= BATCHES_KEPT {
+        if g.batches.len() <= g.batches_kept {
             return;
         }
         let before = g.batches.pop_front().unwrap_or(0);
@@ -448,6 +463,7 @@ impl LayerCache {
                 g.misses += 1;
                 if g.unused_dropped.remove(&key).is_some() {
                     g.unused_limit = g.unused_limit.map(|limit| limit.saturating_mul(2));
+                    g.batches_kept = BATCHES_KEPT;
                 }
                 // (made again shortly after it was let go of: a refill)
                 if let Some(at) = g.evicted.iter().position(|k| *k == key) {
@@ -1531,6 +1547,49 @@ mod shared_insert_tests {
         let misses = cache.stats().misses;
         lap();
         assert_eq!(cache.stats().misses, misses);
+    }
+
+    #[test]
+    fn short_protection_keeps_the_previous_batch_and_backs_off_on_a_loop() {
+        let bytes = 4 * 4 * std::mem::size_of::<effectcraft_raster::Px>();
+        for short in [false, true] {
+            let cache = LayerCache::new(64 * bytes);
+            if short {
+                cache.set_unused_limit(bytes, 1);
+            } else {
+                cache.limit_unused(bytes);
+            }
+            let draw = |key| {
+                cache.get(key).unwrap_or_else(|| {
+                    let buf = Arc::new(Buf { img: Image::new(4, 4), offset: [0.0; 2], scale: 1.0 });
+                    cache.insert(key, buf, Default::default())
+                })
+            };
+            // Each batch shares one moving picture and touches the same still.
+            for batch in 1..=3 {
+                cache.next_batch();
+                if batch == 3 {
+                    assert!(cache.holds(1), "an old picture still fits until another needs the space");
+                }
+                for _ in 0..2 {
+                    draw(0);
+                    draw(batch);
+                }
+            }
+            assert!(cache.holds(0) && cache.holds(2) && cache.holds(3));
+            assert_eq!(cache.holds(1), !short);
+            if short {
+                // Loop back to the dropped picture. Two new single-use pictures now fit,
+                // and batch two's picture survives despite two batches without a touch.
+                draw(1);
+                draw(1);
+                for batch in 4..=5 {
+                    cache.next_batch();
+                    draw(batch);
+                }
+                assert!(cache.holds(2) && cache.holds(4) && cache.holds(5));
+            }
+        }
     }
 
     #[test]

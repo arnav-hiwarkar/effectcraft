@@ -563,7 +563,7 @@ impl<'a> Cx<'a> {
                 let (gpu, cpu) = (std::sync::Arc::new(LayerCache::new(budget)), std::sync::Arc::new(LayerCache::new(budget)));
                 let accountant = effectcraft_render::memory::Accountant::global();
                 for cache in [&gpu, &cpu] {
-                    cache.limit_unused(LayerCache::UNUSED_IN_EXPORT);
+                    cache.limit_for_single_output();
                     let holder: std::sync::Arc<dyn effectcraft_render::memory::MemoryHolder> = cache.clone();
                     accountant.register(&holder);
                 }

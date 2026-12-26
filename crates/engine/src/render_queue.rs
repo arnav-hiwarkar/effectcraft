@@ -690,7 +690,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
     // (a second output draws the same frames again, so what it may reuse is kept)
     if w.items.iter().map(Vec::len).sum::<usize>() == 1 {
         for cache in [&caches.gpu, &caches.cpu] {
-            cache.limit_unused(effectcraft_render::LayerCache::UNUSED_IN_EXPORT);
+            cache.limit_for_single_output();
         }
     }
     let _run_end = RunEnd(w.accel.as_deref());
