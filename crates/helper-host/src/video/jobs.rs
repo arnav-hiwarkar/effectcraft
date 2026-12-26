@@ -53,6 +53,9 @@ pub enum Verdict {
         job: u64,
         codec_config: String,
         delay: u32,
+        /// How many frames early a packet's `dts` is.
+        reorder: u32,
+        hardware: bool,
     },
     /// `slot` is the one that may be reused now (`None` for the flush batch).
     Packets {
@@ -94,6 +97,7 @@ enum Phase {
 
 struct Job {
     phase: Phase,
+    vt_quality_permille: Option<u16>,
     slots: Vec<Slot>,
     delay: u32,
     next_frame: u64,
@@ -136,7 +140,16 @@ impl Jobs {
         let msg = make(id);
         check_slots(&msg.slots)?;
         self.next = id.checked_add(1).ok_or_else(|| SendError::BadRegion("job ids are used up".into()))?;
-        self.open.insert(id, Job { phase: Phase::Opening, slots: msg.slots.clone(), delay: 0, next_frame: 0, outstanding: VecDeque::new(), flush_out: None });
+        let job = Job {
+            phase: Phase::Opening,
+            vt_quality_permille: msg.vt_quality_permille,
+            slots: msg.slots.clone(),
+            delay: 0,
+            next_frame: 0,
+            outstanding: VecDeque::new(),
+            flush_out: None,
+        };
+        self.open.insert(id, job);
         Ok(msg)
     }
 
@@ -240,10 +253,18 @@ impl Job {
             (Phase::Opening, VideoReply::EncodeOpened { delay, .. }) if *delay > MAX_DELAY => {
                 Verdict::Break(format!("the video helper said its encoder holds back {delay} frames; at most {MAX_DELAY} are allowed"))
             }
-            (Phase::Opening, VideoReply::EncodeOpened { codec_config, delay, .. }) => {
+            (Phase::Opening, VideoReply::EncodeOpened { delay, reorder: Some(reorder), .. }) if reorder > delay => {
+                Verdict::Break(format!("the video helper said its encoder reorders {reorder} frames and holds back only {delay}"))
+            }
+            (Phase::Opening, VideoReply::EncodeOpened { vt_quality_permille, hardware, .. })
+                if *vt_quality_permille != self.vt_quality_permille || (vt_quality_permille.is_some() && !*hardware) =>
+            {
+                Verdict::Break("the video helper did not confirm the requested hardware rate control".into())
+            }
+            (Phase::Opening, VideoReply::EncodeOpened { codec_config, delay, reorder, hardware, .. }) => {
                 self.phase = Phase::Ready;
                 self.delay = *delay;
-                Verdict::Opened { job, codec_config: codec_config.clone(), delay: *delay }
+                Verdict::Opened { job, codec_config: codec_config.clone(), delay: *delay, reorder: reorder.unwrap_or(*delay), hardware: *hardware }
             }
             (Phase::Ready, VideoReply::EncodePackets { frame: Some(f), packets, .. }) => self.frame_reply(job, *f, packets),
             (Phase::Flushing { batch: false }, VideoReply::EncodePackets { frame: None, packets, .. }) => {
@@ -393,6 +414,7 @@ mod tests {
             height: 1080,
             rate: [30, 1],
             bitrate_kbps: 15_000,
+            vt_quality_permille: None,
             profile: "high".into(),
             keyint: 60,
             colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
@@ -405,7 +427,7 @@ mod tests {
     }
 
     fn opened(job: u64, delay: u32) -> VideoReply {
-        VideoReply::EncodeOpened { job, codec_config: "AQID".into(), delay }
+        VideoReply::EncodeOpened { job, codec_config: "AQID".into(), delay, reorder: None, hardware: false, vt_quality_permille: None }
     }
 
     fn packets(job: u64, frame: Option<u64>, packets: Vec<PacketRef>) -> VideoReply {
@@ -421,6 +443,33 @@ mod tests {
 
     fn is_break(v: &Verdict) -> bool {
         matches!(v, Verdict::Break(_))
+    }
+
+    #[test]
+    fn quality_cannot_be_dropped_substituted_or_acknowledged_by_software() {
+        for (requested, echoed, hardware) in [(Some(800), None, true), (Some(800), Some(799), true), (Some(800), Some(800), false), (None, Some(800), true)] {
+            let mut jobs = Jobs::new(1);
+            let open = jobs
+                .open(|job| {
+                    let mut msg = open_msg(job, slots(1));
+                    msg.vt_quality_permille = requested;
+                    if requested.is_some() {
+                        msg.bitrate_kbps = 0;
+                    }
+                    msg
+                })
+                .unwrap();
+            let reply = VideoReply::EncodeOpened {
+                job: open.job,
+                codec_config: "AQID".into(),
+                delay: 0,
+                reorder: None,
+                hardware,
+                vt_quality_permille: echoed,
+            };
+            assert!(is_break(&jobs.receive(&reply)));
+            assert!(jobs.start_frame(open.job).is_err());
+        }
     }
 
     #[test]
