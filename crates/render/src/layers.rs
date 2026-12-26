@@ -1,3 +1,4 @@
+mod adjustment_output;
 pub(crate) mod content;
 mod style_crop;
 
@@ -1341,7 +1342,7 @@ impl<'a> Renderer<'a> {
         if let Some(c) = self.pipe.from_blend() {
             color::convert(&mut below.img, &c);
         }
-        let mut adjusted = if seen == whole {
+        let adjusted = if seen == whole {
             self.apply_effects(ctx, layer, below, true)
         } else {
             let window = effectcraft_effects::AdjustmentWindow { x: seen.x0, y: seen.y0, canvas_width: size.0 };
@@ -1350,53 +1351,7 @@ impl<'a> Renderer<'a> {
         if empty {
             return Region::Empty;
         }
-        // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
-        if let Some((dx, dy)) =
-            effectcraft_effects::adjustment_crop(adjusted.offset, o, (adjusted.img.width, adjusted.img.height), (width, height))
-        {
-            adjusted.img = adjusted.img.crop(dx, dy, width, height);
-        }
-        if adjusted.img.width != width || adjusted.img.height != height {
-            return Region::Full;
-        }
-        // The adjusted pixel of the first covered one.
-        let (left, top) = (covered.x0 - seen.x0, covered.y0 - seen.y0);
-        if let Some(c) = self.pipe.to_blend() {
-            // The return transform is pixel-local even when the stack was
-            // unbounded. Its coordinates are relative to the effect input.
-            let output = color::PxRect { x0: left, y0: top, x1: covered.x1 - seen.x0, y1: covered.y1 - seen.y0 };
-            color::convert_rect(&mut adjusted.img, output, &c);
-        }
-        if layer.blend_mode != BlendMode::Normal {
-            // The adjusted comp is a layer in that mode over the comp below, as in After Effects:
-            // an adjustment layer with no effects in Screen screens the comp with itself (#2618).
-            let mut iso = adjusted.img;
-            if covered != seen {
-                iso = iso.crop(i64::from(left), i64::from(top), covered.x1 - covered.x0, covered.y1 - covered.y0);
-            }
-            if let Some(matte) = &matte {
-                iso.data.par_iter_mut().zip(matte.image.data.par_iter()).for_each(|(p, m)| {
-                    for c in p.iter_mut() {
-                        *c *= m[3];
-                    }
-                });
-            }
-            canvas.blend_from_at(&iso, covered.x0, covered.y0, layer.blend_mode, opacity, layer.id.0 as u32);
-            return Region::Rect(covered);
-        }
-        let (stride, from) = (size.0 as usize, width as usize);
-        let cols = covered.x0 as usize..covered.x1 as usize;
-        canvas.data[covered.y0 as usize * stride..covered.y1 as usize * stride].par_chunks_mut(stride).enumerate().for_each(|(j, row)| {
-            let adjusted = &adjusted.img.data[(top as usize + j) * from + left as usize..];
-            let matte = matte.as_ref().map(|m| &m.image.data[j * m.image.width as usize..]);
-            for (x, (c, a)) in row[cols.clone()].iter_mut().zip(adjusted).enumerate() {
-                let k = matte.map_or(1.0, |m| m[x][3]) * opacity;
-                for i in 0..4 {
-                    c[i] += (a[i] - c[i]) * k;
-                }
-            }
-        });
-        Region::Rect(covered)
+        self.blend_adjustment_output(canvas, layer, opacity, matte.as_deref(), (seen, o), adjusted)
     }
 
     /// How many pixels of the comp below, around each it changes, the adjustment layer's effects
@@ -1536,7 +1491,7 @@ impl<'a> Renderer<'a> {
             row.clear();
             P::read(stored, &mut row);
             let mix = |p: &mut [f32; 4], a: &[f32; 4], coverage: f32| {
-                *p = mix_adjustment(*p, *a, layer.blend_mode, opacity, coverage);
+                *p = mix_adjustment(*p, *a, layer.blend_mode, opacity, coverage, 0.5);
             };
             match matte {
                 None => row.iter_mut().zip(adjusted).for_each(|(p, a)| mix(p, a, 1.0)),
@@ -1615,9 +1570,10 @@ fn independent_grade(ctx: &EvalCtx, layer: &Layer) -> bool {
 }
 
 /// Normal interpolates the two images. Other modes follow Image::blend_from:
-/// apply the matte before testing alpha, and opacity afterwards. The two
-/// Dissolve modes, which would need coordinates, stay on the whole frame.
-fn mix_adjustment(mut below: [f32; 4], adjusted: [f32; 4], mode: BlendMode, opacity: f32, coverage: f32) -> [f32; 4] {
+/// apply the matte before testing alpha, and opacity afterwards. Only the
+/// spatial path accepts Dissolve and supplies its canvas-position noise.
+#[inline]
+fn mix_adjustment(mut below: [f32; 4], adjusted: [f32; 4], mode: BlendMode, opacity: f32, coverage: f32, noise: f32) -> [f32; 4] {
     if mode == BlendMode::Normal {
         let k = coverage * opacity;
         for i in 0..4 {
@@ -1629,7 +1585,7 @@ fn mix_adjustment(mut below: [f32; 4], adjusted: [f32; 4], mode: BlendMode, opac
     if source[3] <= 0.0 && !mode.is_stencil() {
         return below;
     }
-    effectcraft_color::blend_pixel(mode, below, source.map(|v| v * opacity), 0.5)
+    effectcraft_color::blend_pixel(mode, below, source.map(|v| v * opacity), noise)
 }
 
 /// Rows of a canvas to adjust.

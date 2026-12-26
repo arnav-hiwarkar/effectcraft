@@ -167,3 +167,70 @@ fn adjustment_motion_tile_matches_the_after_effects_frames() {
         }
     }
 }
+
+/// Compare direct result rows with materialising both the canvas-sized
+/// adjusted image and the masked blend source. A mixed grow/shrink pair
+/// forces both a nonzero source origin and transparent exterior samples.
+#[test]
+fn reframed_adjustment_rows_keep_mask_alpha_and_canvas_noise() {
+    use effectcraft_color::BlendMode;
+    use effectcraft_keyframe::ShapePath;
+    use effectcraft_project::MaskMode;
+
+    for (width, height) in [(49.5, 151.0), (161.5, 47.0)] {
+        let (mut p, cid, comp) = comp();
+        p.settings.blend_linear = true;
+        let mut layer = solid(&mut p, &comp, [1.0; 3], W, H, [100.0, 50.0]);
+        layer.switches.adjustment = true;
+        layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(73.0);
+        let path = ShapePath::rect([97.25, 51.5], 116.5, 64.75);
+        let mask = build::mask(&mut Ids(&mut p.next_id), "Mask", path, MaskMode::Add, [0; 3]);
+        layer.props.sub_mut("masks").unwrap().children.push(mask.into());
+        let params = [("outputWidth", Value::Scalar(width)), ("outputHeight", Value::Scalar(height)), ("tileCenter", Value::Vec2([81.5, 47.25]))];
+        super::add_effect_200(&mut p, &mut layer, "ec.stylize.motiontile", &params);
+        let r = crate::Renderer::new(&p, &crate::NoFootage, Default::default());
+        let ctx = crate::EvalCtx::new(&p, cid, &comp, Tick::ZERO);
+        assert!(r.adjustment_reach(&ctx, &layer).is_none());
+        let mut foot = r.layer_source(&ctx, &layer).unwrap();
+        let _ = crate::masks::apply(&ctx, &layer, &mut foot, r.mask_blur(&ctx, &layer));
+        let mut coverage = Image::new(W, H);
+        r.place(&ctx, &layer, &foot, &mut coverage, BlendMode::Normal, 1.0);
+
+        let mut below = Image::new(W, H);
+        for (i, px) in below.data.iter_mut().enumerate() {
+            let v = (i * 37 % 251) as f32 / 251.0;
+            *px = [v * 0.5, v * 0.23, 0.07, 0.63];
+        }
+        let mut img = below.clone();
+        crate::color::convert(&mut img, &r.pipe.from_blend().unwrap());
+        let result = r.apply_effects(&ctx, &layer, crate::Buf { img, offset: [0.0; 2], scale: 1.0 }, true);
+        let (x, y) = effectcraft_effects::adjustment_crop(result.offset, [0.0; 2], (result.img.width, result.img.height), (W, H)).unwrap();
+        let mut adjusted = result.img.crop(x, y, W, H);
+        crate::color::convert(&mut adjusted, &r.pipe.to_blend().unwrap());
+        for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve, BlendMode::DancingDissolve, BlendMode::StencilAlpha] {
+            layer.blend_mode = mode;
+            let opacity = ctx.opacity(&layer) as f32;
+            let mut expected = below.clone();
+            if mode == BlendMode::Normal {
+                for ((dst, src), mask) in expected.data.iter_mut().zip(&adjusted.data).zip(&coverage.data) {
+                    for i in 0..4 {
+                        dst[i] += (src[i] - dst[i]) * (mask[3] * opacity);
+                    }
+                }
+            } else {
+                let mut iso = adjusted.clone();
+                for (pixel, mask) in iso.data.iter_mut().zip(&coverage.data) {
+                    *pixel = pixel.map(|v| v * mask[3]);
+                }
+                expected.blend_from(&iso, mode, opacity, layer.id.0 as u32);
+            }
+            let mut actual = below.clone();
+            r.draw_layer(&ctx, &layer, &mut actual, false);
+            assert_ne!(expected.data, below.data, "{width} {height} {mode:?}");
+            assert!(
+                expected.data.iter().zip(&actual.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
+                "{width} {height} {mode:?}"
+            );
+        }
+    }
+}

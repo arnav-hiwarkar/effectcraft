@@ -1,0 +1,92 @@
+//! Only the final blend can ignore the result outside the coverage. The
+//! effect stack has already run on its full, independently proven input.
+
+use super::color::PxRect;
+use super::{BlendMode, Buf, Coverage, Image, Layer, Region, Renderer, color, mix_adjustment};
+use effectcraft_raster::{Px, hash_noise};
+use rayon::prelude::*;
+
+/// Translate one covered interval into result coordinates. Return its
+/// intersection with the image and the length of its transparent prefix.
+fn interval(start: u32, end: u32, shift: i64, limit: u32) -> (u32, u32, usize) {
+    let at = |x| shift.saturating_add(i64::from(x));
+    let clip = |x| at(x).clamp(0, i64::from(limit)) as u32;
+    let before = at(start).saturating_neg().clamp(0, i64::from(end - start));
+    (clip(start), clip(end), before as usize)
+}
+
+impl Renderer<'_> {
+    /// A frame-changing effect can leave a larger image, a smaller one or
+    /// both on different axes. Read its rows in place, including transparent
+    /// samples outside the image, instead of re-framing it to canvas size.
+    pub(super) fn blend_adjustment_output(
+        &self,
+        canvas: &mut Image,
+        layer: &Layer,
+        opacity: f32,
+        matte: Option<&Coverage>,
+        (seen, origin): (PxRect, [f64; 2]),
+        mut adjusted: Buf,
+    ) -> Region {
+        let size = (seen.x1 - seen.x0, seen.y1 - seen.y0);
+        let img = &mut adjusted.img;
+        let result = (img.width, img.height);
+        let (dx, dy) = match effectcraft_effects::adjustment_crop(adjusted.offset, origin, result, size) {
+            Some(delta) => delta,
+            None if result == size => (0, 0),
+            None => return Region::Full,
+        };
+        let covered = matte.map_or(seen, Coverage::rect);
+        let (x0, x1, left) = interval(covered.x0 - seen.x0, covered.x1 - seen.x0, dx, img.width);
+        let (y0, y1, top) = interval(covered.y0 - seen.y0, covered.y1 - seen.y0, dy, img.height);
+        if let Some(c) = self.pipe.to_blend() {
+            // The transparent exterior is unchanged by colour conversion.
+            color::convert_rect(img, PxRect { x0, y0, x1, y1 }, &c);
+        }
+        let mode = layer.blend_mode;
+        let seed = layer.id.0 as u32;
+        if mode != BlendMode::Normal && matte.is_none() && (dx, dy) == (0, 0) && result == size {
+            canvas.blend_from_at(img, covered.x0, covered.y0, mode, opacity, seed);
+            return Region::Rect(covered);
+        }
+
+        let dissolve = matches!(mode, BlendMode::Dissolve | BlendMode::DancingDissolve);
+        let stride = canvas.width as usize;
+        let cols = covered.x0 as usize..covered.x1 as usize;
+        let rows = &mut canvas.data[covered.y0 as usize * stride..covered.y1 as usize * stride];
+        rows.par_chunks_mut(stride).enumerate().for_each(|(j, row)| {
+            let mask = matte.map(|m| &m.image.data[j * m.image.width as usize..]);
+            let src = if let Some(y) = j.checked_sub(top).filter(|&y| y < (y1 - y0) as usize) {
+                let start = (y0 as usize + y) * img.width as usize;
+                &img.data[start + x0 as usize..start + x1 as usize]
+            } else {
+                &[]
+            };
+            let row = &mut row[cols.clone()];
+            // Keep the common, fully backed Normal loop free of mode dispatch.
+            if mode == BlendMode::Normal && src.len() == row.len() {
+                for (x, (dst, &pixel)) in row.iter_mut().zip(src).enumerate() {
+                    *dst = mix_adjustment(*dst, pixel, BlendMode::Normal, opacity, mask.map_or(1.0, |m| m[x][3]), 0.5);
+                }
+                return;
+            }
+            let mix = |(i, dst): (usize, &mut Px), pixel| {
+                let alpha = mask.map_or(1.0, |m| m[i][3]);
+                let noise = if dissolve { hash_noise(covered.x0 + i as u32, covered.y0 + j as u32, seed) } else { 0.5 };
+                *dst = mix_adjustment(*dst, pixel, mode, opacity, alpha, noise);
+            };
+            let mut pixels = row.iter_mut().enumerate();
+            for dst in pixels.by_ref().take(left) {
+                mix(dst, [0.0; 4]);
+            }
+            for (&pixel, dst) in src.iter().zip(pixels.by_ref()) {
+                mix(dst, pixel);
+            }
+            // Even a transparent sample can clear the backdrop (Normal or stencil).
+            for dst in pixels {
+                mix(dst, [0.0; 4]);
+            }
+        });
+        Region::Rect(covered)
+    }
+}
