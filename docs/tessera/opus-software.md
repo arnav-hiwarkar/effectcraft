@@ -21,6 +21,11 @@ bitrate and a short key frame distance. It gives the `av1C` or `hvcC` record, an
 that rejects an option, puts key frames too far apart, or makes another size, depth, colour or
 profile. After the first frame there is no way back: a failure ends the export and keeps the old file.
 
+For libaom and Kvazaar, a movie ending within one key period probes only its first one or two
+picture positions at the requested period. Kvazaar's live parameter sets must match the trial
+before the host removes them from MP4 samples. The [offline BD-rate gate](software-bd.md) compares
+these two providers with their same-build baselines using the stricter software trial budget.
+
 ## Faults of the earlier recipes, found in the encoders' manuals
 
 - No recipe passed the key frame distance, so an export would have broken off at the first key frame
