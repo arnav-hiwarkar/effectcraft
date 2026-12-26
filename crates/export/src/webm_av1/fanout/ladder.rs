@@ -4,12 +4,14 @@
 use effectcraft_project::render_queue::{RateControlMode, ResizeQuality, WebmVideoCodec};
 use effectcraft_raster::Image;
 use effectcraft_time::{FrameRate, Tick};
+use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 
 use super::{Block, MAX_GROUP_BYTES, StagedWebm, Writer, frame_ms, same_picture, targets, video_track};
 use crate::credits::{self, Permit, Stage};
 use crate::encode::{Packet, Pixels, VideoEncoder, output_codes};
 use crate::hevc_av1::Av1;
 use crate::pipeline::{Stage as Phase, resize_output};
+use crate::webm::OpusMix;
 use crate::webm_av1::Renditions;
 use crate::{Channels, Cx, ExportError, Fanout, Job, OutputFormat, OutputModule, Progress, Report, Result};
 
@@ -98,6 +100,45 @@ impl Rung {
     }
 }
 
+/// Indexed results preserve the queue prefix even when an encoder fails.
+/// Reserve through the final write. A refusal leaves every track untouched.
+struct EncodedAudio {
+    packets: Vec<Option<Result<Vec<Block>>>>,
+    _grant: crate::resources::Grant,
+    _mux: Option<Permit>,
+}
+
+impl EncodedAudio {
+    fn prepare(job: &Cx, rungs: &mut [Rung], until: Tick, last: bool, mix: &OpusMix) -> Option<Self> {
+        let independent = |r: &Rung| !r.share_opus && r.writer.audio.enabled();
+        let count = rungs.iter().filter(|r| independent(r)).count();
+        if count < 2 || !mix.fits_parallel_group() || stopped(job) {
+            return None;
+        }
+        let width = count.min(rayon::current_num_threads());
+        if width < 2 {
+            return None;
+        }
+        // At most one second per track, including PCM, packet storage and
+        // scratch headroom. No new thread pool and no queued file writes.
+        let grant = crate::resources::try_acquire(width, count << 20, 0)?;
+        let mux = if credits::enabled() { Some(credits::try_acquire(Stage::Mux, count << 18)?) } else { None };
+        let tracks: Vec<_> = rungs.iter_mut().map(|r| independent(r).then_some(&mut r.writer.audio)).collect();
+        let packets = job.timed(Phase::Audio, || {
+            tracks
+                .into_par_iter()
+                .map(|track| {
+                    let mut sound = Vec::new();
+                    let push = |ms, data, discard_ns| sound.push(Block { ms, track: 2, key: true, data, discard_ns });
+                    let result = track?.encode_shared(mix, until, last, push)?;
+                    Some(result.map(|()| sound))
+                })
+                .collect()
+        });
+        Some(Self { packets, _grant: grant, _mux: mux })
+    }
+}
+
 struct Ladder<'a> {
     targets: Vec<(&'a OutputModule, &'a str)>,
     rate: FrameRate,
@@ -161,7 +202,8 @@ impl Renditions for Ladder<'_> {
         self.active.truncate(keep);
     }
 
-    fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block], mix: &mut crate::webm::OpusMix) {
+    fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block], mix: &mut OpusMix) {
+        let mut prepared = EncodedAudio::prepare(job, &mut self.active, until, last, mix);
         let mut keep = 0;
         for rung in &mut self.active {
             if stopped(job) || rung.group.is_empty() {
@@ -171,6 +213,8 @@ impl Renditions for Ladder<'_> {
                 // The leader has already sorted its cluster. Borrow only
                 // audio, including the one final DiscardPadding, in order.
                 job.timed(Phase::Write, || rung.writer.write_group(&rung.group, leader.iter().filter(|b| b.track == 2)))
+            } else if let Some(result) = prepared.as_mut().and_then(|batch| batch.packets.get_mut(keep)).and_then(Option::take) {
+                result.and_then(|sound| job.timed(Phase::Write, || rung.writer.write_group(&rung.group, &sound)))
             } else {
                 rung.writer.group(job, &rung.group, until, last, mix)
             };
