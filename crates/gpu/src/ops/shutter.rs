@@ -2,7 +2,7 @@
 //! The last blend still visits every pixel, including transparent stencil
 //! misses and canvas pixels needing quantization.
 
-use effectcraft_render::Placement;
+use effectcraft_render::{MAX_ADAPTIVE_SAMPLES, Placement};
 
 use super::{BlendMode, Enc, GpuImage, MatteKind, WarpOptions, WarpPlan, blend_at, blend_full, matte, warp_plan};
 
@@ -14,9 +14,9 @@ struct Shutter {
 
 fn plan(dst: (u32, u32), src: (u32, u32), placement: &Placement, opacity: f32) -> Option<Shutter> {
     let count = placement.matrices.len();
-    // The renderer caps shutter sampling at 64. Below 2^23 every
-    // half-integer pixel centre has an exact f32 representation.
-    if !(1..=64).contains(&count) || !opacity.is_finite() || dst.0.max(dst.1) > (1 << 23) {
+    // Adaptive travel can exceed the base samples-per-frame limit of 64.
+    // Below 2^23 every half-integer pixel centre is exact in f32.
+    if !(1..=MAX_ADAPTIVE_SAMPLES as usize).contains(&count) || !opacity.is_finite() || dst.0.max(dst.1) > (1 << 23) {
         return None;
     }
     let weight = (count > 1).then_some(1.0 / count as f32);
@@ -226,6 +226,21 @@ mod tests {
         assert!(plan((259, 133), (31, 19), &pl, 1.0).is_none());
         pl.matrices.push(Mat3::translate(vec2(f64::NAN, 0.0)));
         assert!(plan((259, 133), (31, 19), &pl, 1.0).is_none());
+    }
+
+    #[test]
+    fn adaptive_shutter_preserves_the_duration_of_clipped_samples() {
+        let count = effectcraft_render::adaptive_samples(1000.0, 16, u32::MAX);
+        let mut pl = Placement {
+            matrices: (0..count).map(|i| Mat3::translate(vec2(i as f64 - 80.25, 50.5))).collect(),
+            sampling: Sampling::Bilinear,
+            seed: 1,
+        };
+        let crop = plan((513, 259), (19, 13), &pl, 1.0).unwrap();
+        assert!(crop.plans.len() > 64 && crop.plans.len() < count);
+        assert!(crop.plans.iter().all(|p| p.params.f[3][1] == 1.0 / count as f32));
+        pl.matrices.push(Mat3::IDENTITY);
+        assert!(plan((513, 259), (19, 13), &pl, 1.0).is_none());
     }
 
     #[test]

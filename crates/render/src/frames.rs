@@ -193,12 +193,14 @@ pub fn blend_frames(mode: FrameBlend, a: &Image, b: &Image, w: f32) -> Image {
     }
 }
 
-/// Convenience: render one frame of a comp with no footage source.
+/// Maximum number of placement samples in one adaptive shutter.
+pub const MAX_ADAPTIVE_SAMPLES: u32 = 256;
+
 /// Adaptive motion-blur sample count for a layer whose corners travel `travel` output pixels
 /// during the shutter: one sample per pixel, clamped to Samples Per Frame … Adaptive Sample Limit.
 pub fn adaptive_samples(travel: f64, per_frame: u32, limit: u32) -> usize {
     let lo = per_frame.clamp(2, 64) as f64;
-    let hi = (limit.clamp(16, 256) as f64).max(lo);
+    let hi = (limit.clamp(16, MAX_ADAPTIVE_SAMPLES) as f64).max(lo);
     travel.ceil().clamp(lo, hi) as usize
 }
 
@@ -232,6 +234,7 @@ pub fn frame_size(width: u32, height: u32, scale: f64) -> (u32, u32) {
     (((width as f64 * scale).round() as u32).max(1), ((height as f64 * scale).round() as u32).max(1))
 }
 
+/// Convenience: render one frame of a comp with no footage source.
 pub fn render_frame(project: &Project, comp: ItemId, t: Tick, scale: f64) -> Image {
     Renderer::new(project, &NoFootage, RenderOpts { scale, ..Default::default() }).comp_frame(comp, t)
 }

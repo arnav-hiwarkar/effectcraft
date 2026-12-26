@@ -60,8 +60,8 @@ pub use footage::{
 };
 pub use footage_view::FootageView;
 pub use frames::{
-    adaptive_samples, blend_frames, cineon_frame, content_bounds, extended_region, field_frame, footage_analysis_frame, frame_position, frame_size,
-    interpret_pixels, kurbo_path, mix_window, render_frame, roi_inside,
+    MAX_ADAPTIVE_SAMPLES, adaptive_samples, blend_frames, cineon_frame, content_bounds, extended_region, field_frame, footage_analysis_frame, frame_position,
+    frame_size, interpret_pixels, kurbo_path, mix_window, render_frame, roi_inside,
 };
 #[cfg(test)]
 use fx_host::FxHost;
