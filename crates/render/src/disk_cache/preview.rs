@@ -120,15 +120,36 @@ impl PreviewCache {
         }
     }
 
-    /// Offer a freshly rendered software frame and its immutable viewer image.
+    /// Render an eligible preview once. Other jobs stay on their usual path.
+    /// The conversion must return immutable, premultiplied RGBA viewer pixels.
+    pub fn render<T: Send + Sync + 'static>(
+        &self,
+        r: &Renderer,
+        id: ItemId,
+        t: Tick,
+        convert: impl FnOnce(&Image) -> Arc<T>,
+        bytes: fn(&T) -> &[u8],
+    ) -> Option<Arc<T>> {
+        let comp = eligible(r, id)?;
+        let series = Series::new(r.project, id, &comp)?;
+        let log = r.reads?;
+        let mut cpu = r.with_accel(None);
+        cpu.software_preview = true;
+        let image = cpu.comp_frame(id, t);
+        let viewer = convert(&image);
+        let files = log.files();
+        if files.is_complete() && !files.is_unkeyed() && files.is_empty() && !r.footage.called_off() {
+            self.offer(series, r.project, t, &image, &viewer, bytes);
+        }
+        Some(viewer)
+    }
+
     /// Check the actual stored pixels, including alpha, before losing the floats.
-    pub fn offer<T: Send + Sync + 'static>(&self, r: &Renderer, id: ItemId, t: Tick, image: &Image, viewer: &Arc<T>, bytes: fn(&T) -> &[u8]) {
-        let Some(comp) = eligible(r, id) else { return };
-        let Some(files) = r.reads.map(crate::reads::ReadLog::files) else { return };
-        if !files.is_complete() || files.is_unkeyed() || !files.is_empty() || (image.width, image.height) != (comp.width, comp.height) {
+    fn offer<T: Send + Sync + 'static>(&self, series: Series, project: &Project, t: Tick, image: &Image, viewer: &Arc<T>, bytes: fn(&T) -> &[u8]) {
+        let Some(comp) = series.comp.upgrade() else { return };
+        if (image.width, image.height) != (comp.width, comp.height) {
             return;
         }
-        let Some(series) = Series::new(r.project, id, &comp) else { return };
         let (pixels, tail) = bytes(viewer).as_chunks::<4>();
         if !tail.is_empty()
             || pixels.len() != image.data.len()
@@ -140,7 +161,7 @@ impl PreviewCache {
         let weak = Arc::downgrade(viewer);
         let borrow: BorrowPixels = Arc::new(move || Some(Box::new(Viewer(weak.upgrade()?, bytes))));
         let Ok(mut slot) = self.0.lock() else { return };
-        if slot.as_ref().is_none_or(|s| !s.matches(r.project, id, &comp)) {
+        if slot.as_ref().is_none_or(|s| !s.matches(project, series.id, &comp)) {
             *slot = Some(series);
         }
         let Some(s) = slot.as_mut() else { return };
@@ -209,10 +230,10 @@ mod tests {
         let mut r = Renderer::new(&project, &NoFootage, RenderOpts { guides: true, backend: Backend::Auto, ..Default::default() });
         r.reads = Some(&log);
         let image = r.comp_frame(id, Tick::ZERO);
-        let viewer = Arc::new(image.packed(Pack::Premultiplied));
-        assert!(viewer.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
         let cache = PreviewCache::default();
-        cache.offer(&r, id, Tick::ZERO, &image, &viewer, Vec::as_slice);
+        let convert = |img: &Image| Arc::new(img.packed(Pack::Premultiplied));
+        let viewer = cache.render(&r, id, Tick::ZERO, convert, Vec::as_slice).unwrap();
+        assert!(viewer.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
         let export = Renderer::new(&project, &NoFootage, RenderOpts::default());
         let hit = cache.get(&export, id, Tick::ZERO).unwrap();
         assert_eq!(hit.expanded().data, image.data);
@@ -232,9 +253,10 @@ mod tests {
         let mut r = Renderer::new(&project, &NoFootage, RenderOpts::default());
         r.reads = Some(&log);
         let image = r.comp_frame(id, Tick::ZERO);
-        let viewer = Arc::new(image.packed(Pack::Premultiplied));
         let cache = PreviewCache::default();
-        cache.offer(&r, id, Tick::ZERO, &image, &viewer, Vec::as_slice);
+        let convert = |img: &Image| Arc::new(img.packed(Pack::Premultiplied));
+        let viewer = cache.render(&r, id, Tick::ZERO, convert, Vec::as_slice).unwrap();
+        assert!(viewer.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
         let hit = |p: &Project, opts| cache.get(&Renderer::new(p, &NoFootage, opts), id, Tick::ZERO).is_some();
         assert!(hit(&project.clone(), r.opts));
         let mut changed = project.clone();
@@ -254,10 +276,11 @@ mod tests {
         assert!(!hit(&project, r.opts));
         let mut changed = image.clone();
         changed.data[0][0] += 0.0001;
-        cache.offer(&r, id, Tick::ZERO, &changed, &viewer, Vec::as_slice);
+        let series = Series::new(&project, id, &project.comp_arc(id).unwrap()).unwrap();
+        cache.offer(series, &project, Tick::ZERO, &changed, &viewer, Vec::as_slice);
         assert!(!hit(&project, r.opts));
         log.mark_partial();
-        cache.offer(&r, id, Tick::ZERO, &image, &viewer, Vec::as_slice);
+        let _partial = cache.render(&r, id, Tick::ZERO, convert, Vec::as_slice).unwrap();
         assert!(!hit(&project, r.opts));
     }
 }
