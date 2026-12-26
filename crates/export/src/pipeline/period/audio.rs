@@ -687,6 +687,78 @@ fn cold_replay(format: OutputFormat) {
 }
 
 #[test]
+fn first_webm_replays_motion_with_fresh_opus_or_paired_alpha_bytes() {
+    use effectcraft_project::render_queue::Channels;
+    use effectcraft_project::{Keyframe, Value};
+
+    // A A B A B | tail. B's only edit is inside the group. Its first
+    // occurrence follows a hit, so its fresh and timeline offsets differ.
+    let centers = [16, 24, 48, 16, 24, 48, 16, 40, 48, 16, 24, 48, 16, 40, 48, 32];
+    let dir = tempfile::tempdir().unwrap();
+    for alpha in [false, true] {
+        let (mut project, id, _) = scene();
+        project.settings.gpu_acceleration = false;
+        let comp = project.comp_mut(id).unwrap();
+        if alpha {
+            comp.layers.truncate(1);
+        }
+        let layer = &mut comp.layers[0];
+        (layer.in_point, layer.out_point) = comp.work_area;
+        layer.props.prop_mut("transform/position").unwrap().keys = centers
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| Keyframe::new(RATE.tick_of(i as i64 + 1), Value::Vec3([f64::from(x), 24.0, 0.0])))
+            .collect();
+        let mut output = OutputModule::for_format(OutputFormat::WebM);
+        output.channels = if alpha { Channels::Rgba } else { Channels::Rgb };
+        output.keyframe_interval = GROUP;
+        output.audio = if alpha { AudioOutput::Off } else { AudioOutput::On };
+        let settings = RenderSettings::default();
+        let render = |splice: bool| {
+            let path = dir.path().join(format!("motion-{alpha}-{splice}.webm"));
+            let job = job(&project, id, &settings, &output, path.to_str().unwrap());
+            let report = effectcraft_render::passes::block_on(export_with_setup(
+                &job,
+                &mut |_| true,
+                RateReuse::Whole,
+                false,
+                Default::default(),
+                |cx| {
+                    cx.exact_holds = !alpha;
+                    cx.splice_replay = splice;
+                },
+                |_| {},
+            ))
+            .unwrap();
+            assert_eq!(report.audio, !alpha);
+            assert_eq!(report.frames, FRAMES);
+            assert_eq!(report.timing.reused_frames, 0);
+            if splice {
+                let receipt = report.timing.packet_replay.unwrap();
+                assert_eq!(receipt.planned_frames, 3 * u64::from(GROUP));
+                assert_eq!(receipt.muxed_frames, receipt.planned_frames);
+                assert!(receipt.first_miss.is_none());
+            } else {
+                assert!(report.timing.packet_replay.is_none());
+            }
+            std::fs::read(path).unwrap()
+        };
+        let direct = render(false);
+        let replay = render(true);
+        assert!(direct == replay, "full WebM changed with alpha={alpha}");
+        let movie = craft_media::matroska::open(replay.as_slice()).unwrap();
+        assert_eq!(movie.tracks.len(), if alpha { 1 } else { 2 });
+        let samples = &movie.tracks[0].samples;
+        assert_eq!(samples.len(), centers.len());
+        for (i, sample) in samples.iter().enumerate() {
+            assert_eq!(sample.pts, crate::webm::frame_ms(RATE, i as u64));
+            assert_eq!(sample.keyframe, i.is_multiple_of(GROUP as usize));
+            assert_eq!(sample.addition.is_some(), alpha);
+        }
+    }
+}
+
+#[test]
 fn eleven_pose_loop_replays_after_a_full_phase_rotation_and_seeks_into_the_tail() {
     use effectcraft_project::{Keyframe, Value};
 

@@ -182,24 +182,24 @@ impl<'a> WarpSource<'a> {
             return None;
         }
         let (img, window) = window::reduce(self.src, poses.iter().map(|p| (p.depth, &p.inv, &p.at)))?;
-        let clear = (sampling == Sampling::Bilinear).then(|| ClearTiles::new(&img));
+        let clear = poses.iter().any(|p| p.skip_clear).then(|| ClearTiles::for_filter(&img, sampling));
         Some(LocalLevel { img, window, clear })
     }
 
     /// Accumulate an affine shutter in row scratch and blend each row once.
     /// A refusal leaves the target unchanged. The caller still owns quantisation.
     pub fn blend_shutter(&mut self, dst: &mut Image, matrices: &[Mat3], opts: &WarpOpts) -> bool {
-        self.blend_shutter_changed(dst, matrices, opts, None).is_some()
+        opts.clip.is_none() && self.blend_shutter_changed(dst, matrices, opts, None).is_some()
     }
 
-    /// As in [`Self::blend_shutter`], returning a conservative half-open rectangle
+    /// Also accepts destination clips, returning a conservative half-open rectangle
     /// of writes. When the canvas is already quantised to `levels`, restore that
     /// invariant after blending each row. Never quantise the individual samples.
     pub fn blend_shutter_changed(&mut self, dst: &mut Image, matrices: &[Mat3], opts: &WarpOpts, levels: Option<f32>) -> Option<[u32; 4]> {
-        if matrices.len() < 2 || opts.mode.is_stencil() || opts.clip.is_some() {
+        if matrices.len() < 2 || opts.mode.is_stencil() {
             return None;
         }
-        let plan = self.plan_shutter((dst.width, dst.height), matrices, opts.sampling, None)?;
+        let plan = self.plan_shutter((dst.width, dst.height), matrices, opts.sampling, opts.clip)?;
         Some(self.draw_shutter(dst, (0, 0), plan, opts, levels))
     }
 
@@ -267,7 +267,7 @@ impl<'a> WarpSource<'a> {
             if !at.tighten(&inv, level, size, clip.is_some()) {
                 continue;
             }
-            let skip_clear = sampling == Sampling::Bilinear && !is_whole_shift(&inv);
+            let skip_clear = ClearTiles::use_for(sampling, &inv, at.cols.len(), at.y.len());
             bounds = union(bounds, [at.cols.start, at.y.start, at.cols.end, at.y.end]);
             poses.push(ShutterPose { at, inv, depth, skip_clear, count });
         }
@@ -284,7 +284,7 @@ impl<'a> WarpSource<'a> {
             for pose in &poses {
                 let (img, tiles) = self.level_at(pose.depth);
                 if pose.skip_clear {
-                    tiles.get_or_insert_with(|| ClearTiles::new(img));
+                    ClearTiles::prepare(tiles, img, opts.sampling);
                 }
             }
         }
@@ -315,52 +315,39 @@ impl<'a> WarpSource<'a> {
         }).collect();
         let stride = dst.width as usize;
         let band = (bottom - top).div_ceil(rayon::current_num_threads().saturating_mul(4));
-        dst.data[(top - oy) * stride..(bottom - oy) * stride].par_chunks_mut(stride).enumerate().with_min_len(band).map_init(
-            || (vec![[0.0; 4]; right - left], Vec::<RowSpan>::new()),
-            |(scratch, spans), (i, dst)| {
-                let y = top + i;
-                let mut changed = RowSpan::NONE;
-                for (range, row, count) in &rows {
-                    if range.contains(&y) {
-                        let writes = row.draw(y, scratch, left, &ShutterSum { weight, count: *count });
-                        if !changed.include(writes) {
-                            spans.push(changed);
-                            changed = writes;
+        dst.data[(top - oy) * stride..(bottom - oy) * stride]
+            .par_chunks_mut(stride)
+            .enumerate()
+            .with_min_len(band)
+            .map_init(
+                || (vec![[0.0; 4]; right - left], Vec::new()),
+                |(scratch, spans), (i, dst)| {
+                    let y = top + i;
+                    let mut changed = RowSpan::NONE;
+                    for (range, row, count) in &rows {
+                        if range.contains(&y) {
+                            let touched = row.draw(y, scratch, left, &ShutterSum { weight, count: *count });
+                            changed.record(touched, spans);
                         }
                     }
-                }
-                // The scratch starts clear. Every write lies inside a returned
-                // span, so clearing those same spans leaves it clear for reuse.
-                // A late pose can bridge two earlier spans. Merge before blending
-                // so even a non-Normal mode is applied only once per pixel.
-                let mut bounds = [0; 4];
-                let mut finish = |RowSpan { a, b }| {
-                    let sum = &mut scratch[a - left..b - left];
-                    let out = &mut dst[a - ox..b - ox];
-                    Image::blend_span(out, sum, (a, y), opts.mode, opts.opacity, opts.seed);
-                    if let Some(l) = levels {
-                        crate::quantize_row(out, l);
-                    }
-                    bounds = union(bounds, [a, y, b, y + 1]);
-                    sum.fill([0.0; 4]);
-                };
-                if !spans.is_empty() {
-                    spans.push(changed);
-                    spans.sort_unstable_by_key(|s| s.a);
-                    changed = RowSpan::NONE;
-                    for next in spans.drain(..) {
-                        if !changed.include(next) {
-                            finish(changed);
-                            changed = next;
+                    // Each filtered contribution has been added in shutter order.
+                    // Blend each union interval once in absolute coordinates.
+                    let mut bounds = [0; 4];
+                    changed.visit_union(spans, |a, b| {
+                        let sum = &mut scratch[a - left..b - left];
+                        let out = &mut dst[a - ox..b - ox];
+                        Image::blend_span(out, sum, (a, y), opts.mode, opts.opacity, opts.seed);
+                        if let Some(l) = levels {
+                            crate::quantize_row(out, l);
                         }
-                    }
-                }
-                if changed.a < changed.b {
-                    finish(changed);
-                }
-                bounds
-            },
-        ).reduce(|| [0; 4], union).map(|v| v as u32)
+                        sum.fill([0.0; 4]);
+                        bounds = union(bounds, [a, y, b, y + 1]);
+                    });
+                    bounds
+                },
+            )
+            .reduce(|| [0; 4], union)
+            .map(|v| v as u32)
     }
 
     /// A small affine placement on transparent black and its canvas origin. One
@@ -446,13 +433,14 @@ const TILE: usize = 16;
 /// picture is far from what it shows.
 const WIDE: usize = 128;
 
-/// Which `TILE`×`TILE` source tiles are fully transparent, the one-pixel apron to their right
-/// and below included: the four taps of a bilinear sample whose top-left tap lies in such a
-/// tile all have zero alpha, so the sample is transparent and draws nothing.
+/// Transparent source tiles including the filter footprint about each
+/// floor(position - 0.5) in the tile. Bilinear reads offsets 0..=1 and
+/// bicubic reads -1..=2 on both axes. Exterior taps are transparent.
 #[derive(Debug)]
 pub struct ClearTiles {
     size: (u32, u32),
     cols: usize,
+    cubic: bool,
     /// [`UNSEEN`] until a sample lands in the tile, then [`CLEAR`] or [`DRAWN`].
     tiles: Vec<AtomicU8>,
     /// The same of the [`WIDE`] squares with a clear tile that was seen.
@@ -465,9 +453,35 @@ const DRAWN: u8 = 2;
 
 impl ClearTiles {
     pub fn new(img: &Image) -> ClearTiles {
+        Self::for_filter(img, Sampling::Bilinear)
+    }
+
+    fn use_for(sampling: Sampling, inv: &Mat3, width: usize, height: usize) -> bool {
+        // Looking up a cubic footprint is amortised over long runs. Keep
+        // tiny clips and direct whole-pixel copies on their ordinary paths.
+        let useful = sampling == Sampling::Bilinear || (sampling == Sampling::Bicubic && width >= RUN && height >= TILE);
+        useful && !is_whole_shift(inv)
+    }
+
+    fn prepare<'a>(tiles: &'a mut Option<Self>, img: &Image, sampling: Sampling) -> &'a Self {
+        // A source can be drawn with multiple filters. A wider proof is
+        // sufficient for bilinear, but never reuse a narrower one for cubic.
+        if sampling == Sampling::Bicubic && tiles.as_ref().is_some_and(|map| !map.cubic) {
+            *tiles = None;
+        }
+        tiles.get_or_insert_with(|| Self::for_filter(img, sampling))
+    }
+
+    fn for_filter(img: &Image, sampling: Sampling) -> Self {
         let count = |side: usize| (img.width as usize).div_ceil(side) * (img.height as usize).div_ceil(side);
         let unseen = |n: usize| (0..n).map(|_| AtomicU8::new(UNSEEN)).collect();
-        ClearTiles { size: (img.width, img.height), cols: (img.width as usize).div_ceil(TILE), tiles: unseen(count(TILE)), wide: unseen(count(WIDE)) }
+        Self {
+            size: (img.width, img.height),
+            cols: (img.width as usize).div_ceil(TILE),
+            cubic: sampling == Sampling::Bicubic,
+            tiles: unseen(count(TILE)),
+            wide: unseen(count(WIDE)),
+        }
     }
 
     /// The bytes it takes.
@@ -481,7 +495,7 @@ impl ClearTiles {
         let Some(tile) = self.tiles.get((y / TILE) * self.cols + x / TILE) else { return false };
         match tile.load(Ordering::Relaxed) {
             // (threads that look at once find the same)
-            UNSEEN => Self::look(img, x / TILE, y / TILE, tile),
+            UNSEEN => self.look(img, x / TILE, y / TILE, tile),
             state => state == CLEAR,
         }
     }
@@ -506,10 +520,12 @@ impl ClearTiles {
     }
 
     #[cold]
-    fn look(img: &Image, tx: usize, ty: usize, tile: &AtomicU8) -> bool {
+    fn look(&self, img: &Image, tx: usize, ty: usize, tile: &AtomicU8) -> bool {
         let (w, h) = (img.width as usize, img.height as usize);
-        let xs = tx * TILE..(tx * TILE + TILE + 1).min(w);
-        let clear = (ty * TILE..(ty * TILE + TILE + 1).min(h)).all(|y| img.data[y * w..][xs.clone()].iter().all(|p| p[3] == 0.0));
+        let extra = usize::from(self.cubic);
+        let taps = |start: usize, end| start.saturating_sub(extra)..start.saturating_add(TILE + 1 + extra).min(end);
+        let xs = taps(tx * TILE, w);
+        let clear = taps(ty * TILE, h).all(|y| img.data[y * w..][xs.clone()].iter().all(|p| p[3] == 0.0));
         tile.store(if clear { CLEAR } else { DRAWN }, Ordering::Relaxed);
         clear
     }
@@ -624,6 +640,33 @@ impl RowSpan {
     fn add(&mut self, x: usize) {
         self.a = self.a.min(x);
         self.b = x + 1;
+    }
+
+    // The usual overlapping shutter needs no additional allocation.
+    fn record(&mut self, next: Self, spans: &mut Vec<Self>) {
+        if !self.include(next) {
+            spans.push(*self);
+            *self = next;
+        }
+    }
+
+    // Sort only the support, after all rounded additions in shutter order.
+    // A returning pose can bridge two previously disjoint spans.
+    fn visit_union(mut self, spans: &mut Vec<Self>, mut visit: impl FnMut(usize, usize)) {
+        if !spans.is_empty() {
+            spans.push(self);
+            spans.sort_unstable_by_key(|s| s.a);
+            self = Self::NONE;
+            for next in spans.drain(..) {
+                if !self.include(next) {
+                    visit(self.a, self.b);
+                    self = next;
+                }
+            }
+        }
+        if self.a < self.b {
+            visit(self.a, self.b);
+        }
     }
 }
 
@@ -911,9 +954,7 @@ fn affine_rows_at(
     let AffineRows { sampling, opacity, quantize, bounds: [x0, x1, y0, y1], cols } = rows;
     let levels = quantize.map(|l| (l, 1.0 / l));
     let w = dst.width as usize;
-    // Bilinear samples skip the transparent parts of the source (most of a thin shape's or a
-    // glow-padded layer's buffer) without reading them.
-    let clear = (sampling == Sampling::Bilinear && !is_whole_shift(inv)).then(|| &*tiles.get_or_insert_with(|| ClearTiles::new(img)));
+    let clear = ClearTiles::use_for(sampling, inv, cols.len(), y1 - y0).then(|| ClearTiles::prepare(tiles, img, sampling));
     let warp = AffineRow { window, img, clear, inv, sampling, opacity, levels, x0, x1, cols };
     let empty = [usize::MAX, usize::MAX, 0, 0];
     dst.data
@@ -1003,8 +1044,9 @@ impl<S: AsRef<Image>> Warp<S> {
             (reduced, None)
         };
         let Landing { x, y, cols } = at;
-        let clear = (opts.sampling == Sampling::Bilinear && !is_whole_shift(&inv)).then(|| match &reduced {
-            Some(small) => Arc::new(ClearTiles::new(small)),
+        let clear = ClearTiles::use_for(opts.sampling, &inv, cols.len(), y.len()).then(|| match &reduced {
+            Some(small) => Arc::new(ClearTiles::for_filter(small, opts.sampling)),
+            None if opts.sampling == Sampling::Bicubic => Arc::new(ClearTiles::for_filter(img, opts.sampling)),
             None => (known.clear)().filter(|c| c.size == (img.width, img.height)).unwrap_or_else(|| Arc::new(ClearTiles::new(img))),
         });
         let reads = reduced.is_none() && quantize == Some(255.0) && Self::is_copy(&inv, opts) && opts.sampling != Sampling::Bicubic;
@@ -1752,6 +1794,58 @@ mod tests {
     }
 
     #[test]
+    fn cubic_tiles_keep_both_outer_taps_after_a_bilinear_draw() {
+        // A pair of negative Catmull-Rom lobes gives positive coverage.
+        // Each corner sits just outside the corresponding bilinear tile.
+        let side = TILE as u32;
+        for (x, px) in [(side - 1, side + 1), (2 * side + 1, 2 * side)] {
+            for (y, py) in [(side - 1, side + 1), (2 * side + 1, 2 * side)] {
+                let mut img = Image::new(9 * side + 1, 5 * side + 1);
+                img.set(x, y, [1e-8; 4]);
+                let mut source = WarpSource::new(&img);
+                let mut dst = Image::new(img.width, img.height);
+                let m = Mat3::translate(vec2(-0.5, -0.5));
+                source.accumulate(&mut dst, &m, Sampling::Bilinear, 1.0);
+                assert!(source.clear.as_ref().unwrap().is_clear(&img, TILE, TILE));
+                // Make the first sample in each row start in the tile under test.
+                let start = f64::from(side);
+                let clip = Rect::new(start, start, start * 6.0, start * 4.0);
+                let (crop, ox, oy) = source.isolated_shutter_window((img.width, img.height), &[m, m], Sampling::Bicubic, 1.0, Some(clip)).unwrap();
+                let expected = img.sample_bicubic(f64::from(px), f64::from(py));
+                assert!(expected[3] > 0.0 && expected[3] < 1e-8);
+                assert_eq!(crop.get(i64::from(px - 1 - ox), i64::from(py - 1 - oy)), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn cubic_shutter_skips_clear_interiors_at_each_scale_without_losing_blur() {
+        let img = crate::gaussian_blur(&sparse_image(417, 261), 2.25, 2.25, false);
+        let poses = [
+            Mat3::translate(vec2(53.75, -8.5)) * Mat3::rotate_deg(17.0),
+            Mat3::translate(vec2(337.5, 81.25)) * Mat3::rotate_deg(-13.0) * Mat3::scale(vec2(-0.35, 0.35)),
+            Mat3::translate(vec2(-1000.0, 0.0)),
+        ];
+        let size = (433, 307);
+        let opts = WarpOpts { sampling: Sampling::Bicubic, ..Default::default() };
+        let mut source = WarpSource::new(&img);
+        let mut plan = source.plan_shutter(size, &poses, opts.sampling, None).unwrap();
+        for pose in &mut plan.poses {
+            pose.skip_clear = false;
+        }
+        let mut full = Image::new(size.0, size.1);
+        source.draw_shutter(&mut full, (0, 0), plan, &opts, None);
+        let clip = Rect::new(41.0, 17.0, 411.0, 257.0);
+        let (crop, x, y) = source.isolated_shutter_window(size, &poses, opts.sampling, 1.0, Some(clip)).unwrap();
+        let expected = full.crop(i64::from(x), i64::from(y), crop.width, crop.height);
+        assert!(expected.data.iter().any(|p| p[3] > 0.0));
+        assert!(crop.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+        for level in [source.clear.as_ref(), source.reduced[0].1.as_ref()] {
+            assert!(level.unwrap().tiles.iter().any(|v| v.load(Ordering::Relaxed) == CLEAR));
+        }
+    }
+
+    #[test]
     fn clear_tiles_hold_only_transparent_taps() {
         let img = sparse_image(150, 97);
         let clear = ClearTiles::new(&img);
@@ -2399,6 +2493,17 @@ mod tests {
     }
 
     #[test]
+    fn nearly_perpendicular_rows_can_cross_the_edge_at_the_far_end() {
+        let n = 8191;
+        for (p, step) in [(-1.0 - 2e-9, 5e-13), (18.0 + 2e-9, -5e-13)] {
+            let (lo, hi) = span(p, step, -1.0, 18.0, n);
+            let hit = |i: usize| (-1.0..=18.0).contains(&(p + step * i as f64));
+            assert!(!hit(0) && hit(n - 1));
+            assert!((0..n).filter(|&i| hit(i)).all(|i| (lo..hi).contains(&i)));
+        }
+    }
+
+    #[test]
     fn an_odd_rotated_corner_uses_only_the_visible_mip_rows() {
         let src = test_image(4097, 15, 19);
         let size = (257, 193);
@@ -2493,6 +2598,14 @@ mod tests {
     }
 
     #[test]
+    fn isolated_shutter_declines_an_overflowing_inverse() {
+        let src = test_image(17, 9, 3);
+        let huge = Mat3([[1e-200, 0.0, 1e150], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let poses = [Mat3::IDENTITY, huge];
+        assert!(WarpSource::new(&src).isolated((93, 57), &poses, &WarpOpts::default()).is_none());
+    }
+
+    #[test]
     fn cropped_warps_keep_canvas_sampling_and_dissolve_coordinates() {
         let src = test_image(39, 27, 13);
         let mats = [
@@ -2578,6 +2691,61 @@ mod tests {
                     assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
                         "{mode:?} {sampling:?} {w}x{h}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn returning_shutter_spans_visit_each_touched_column_once_and_leave_gaps() {
+        let mut spans = Vec::new();
+        let mut current = RowSpan::NONE;
+        let mut expected = [false; 257];
+        for (a, b) in [(209, 230), (17, 21), (46, 52), (19, 50), (0, 0), (200, 211), (256, 257)] {
+            current.record(RowSpan { a, b }, &mut spans);
+            expected[a..b].fill(true);
+        }
+        let mut seen = [false; 257];
+        current.visit_union(&mut spans, |a, b| {
+            assert!(!seen[a..b].contains(&true));
+            seen[a..b].fill(true);
+        });
+        assert_eq!(seen, expected);
+        RowSpan::NONE.visit_union(&mut spans, |_, _| panic!("stale shutter row"));
+    }
+
+    #[test]
+    fn sparse_rotating_shutter_keeps_intermediate_blur_tails_and_canvas_noise() {
+        let mut src = Image::new(33, 25);
+        src.set(8, 8, [0.75, 0.25, 0.5, 1.0]);
+        src.set(24, 16, [0.5, 0.25, 0.125, 0.75]);
+        let pose = |x, y, angle, sx, sy| Mat3::translate(vec2(x, y)) * Mat3::rotate_deg(angle) * Mat3::scale(vec2(sx, sy));
+        let first = pose(1.0, 6.0, 0.0, 1.0, 1.0);
+        let poses = [
+            first,
+            pose(311.75, 28.5, 37.0, -1.5, 1.25),
+            pose(130.5, 101.25, -23.0, 0.24, 0.31),
+            pose(336.0, -3.25, 70.0, 1.3, 1.0),
+            pose(-89.0, 200.0, 11.0, 0.8, 1.1),
+            first,
+        ];
+        for sigma in [1.4, 3.5] {
+            let blurred = if crate::gaussian_is_exact(sigma, sigma) {
+                crate::gaussian_blur_exact(&src, sigma, sigma, false)
+            } else {
+                crate::gaussian_blur(&src, sigma, sigma, false)
+            };
+            let mut sum = Image::new(337, 111);
+            for m in &poses {
+                accumulate_warp(&mut sum, &blurred, m, Sampling::Bicubic, 1.0 / poses.len() as f32);
+            }
+            assert!(sum.data[90 * 337..].iter().any(|p| p[3] > 0.0));
+            for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve] {
+                let opts = WarpOpts { sampling: Sampling::Bicubic, opacity: 0.81, mode, seed: 53, clip: None };
+                let mut expected = test_image(337, 111, 41);
+                let mut actual = expected.clone();
+                expected.blend_from(&sum, mode, opts.opacity, opts.seed);
+                assert!(WarpSource::new(&blurred).blend_shutter(&mut actual, &poses, &opts));
+                assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
             }
         }
     }
@@ -2681,6 +2849,35 @@ mod tests {
                 expected.blend_from(&sum, mode, opts.opacity, opts.seed);
                 assert!(source.blend_shutter(&mut actual, &poses, &opts));
                 assert!(actual.data.iter().zip(&expected.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)), "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_shutter_keeps_intermediate_rotations_mip_levels_and_global_noise() {
+        let src = test_image(97, 45, 21);
+        let miss = Mat3::translate(vec2(-120.0, 50.0));
+        let middle = Mat3::translate(vec2(65.75, 12.25)) * Mat3::rotate_deg(68.0);
+        let small = Mat3::translate(vec2(56.0, 35.0)) * Mat3::scale(vec2(-0.24, 0.24));
+        let poses = [miss, middle, middle, small, Mat3::translate(vec2(112.0, 50.0))];
+        let original = test_image(109, 81, 13);
+        let mut source = WarpSource::new(&src);
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            let mut sum = Image::new(109, 81);
+            for m in &poses {
+                accumulate_warp(&mut sum, &src, m, sampling, 1.0 / poses.len() as f32);
+            }
+            for mode in [BlendMode::Screen, BlendMode::Dissolve] {
+                let opts = WarpOpts { sampling, mode, opacity: 0.73, seed: 43, clip: Some(Rect::new(41.0, 24.0, 68.0, 61.0)) };
+                let mut expected = original.clone();
+                let patch = sum.crop(41, 24, 27, 37);
+                expected.blend_from_at(&patch, 41, 24, mode, opts.opacity, opts.seed);
+                assert_ne!(expected, original);
+                let mut actual = original.clone();
+                assert!(source.blend_shutter_changed(&mut actual, &poses, &opts, None).is_some());
+                assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+                assert!(source.blend_shutter_changed(&mut actual, &[middle, Mat3::scale(vec2(0.0, 1.0))], &opts, None).is_none());
+                assert_eq!(actual, expected);
             }
         }
     }
