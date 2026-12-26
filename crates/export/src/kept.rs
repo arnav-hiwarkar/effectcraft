@@ -128,6 +128,42 @@ impl<'a> Kept<'a> {
     }
 }
 
+/// Sequence frames can finish in parallel. Reserve the bytes before handing the
+/// piece to the writer, without holding the set lock while it checks source files.
+fn try_keep(room: &AtomicU64, done: &Mutex<HashSet<u128>>, key: u128, bytes: u64, enqueue: impl FnOnce() -> bool) {
+    if room.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(bytes)).is_err() {
+        return;
+    }
+    let first = lock(done).insert(key);
+    if first {
+        if enqueue() {
+            return;
+        }
+        lock(done).remove(&key);
+    }
+    room.fetch_add(bytes, Ordering::Relaxed);
+}
+
+#[test]
+fn a_pending_piece_counts_toward_the_budget_until_refused() {
+    let room = AtomicU64::new(10);
+    let done = Mutex::new(HashSet::new());
+    let put = |key, bytes| try_keep(&room, &done, key, bytes, || true);
+    // A second worker finishes while the first checks its files. Only one fits.
+    try_keep(&room, &done, 1, 6, || {
+        std::thread::scope(|s| {
+            s.spawn(|| put(2, 6));
+        });
+        assert!(!lock(&done).contains(&2));
+        false
+    });
+    put(1, 6);
+    put(1, 4); // A duplicate cannot spend the remaining room.
+    put(2, 4);
+    put(3, 1);
+    assert_eq!(*lock(&done), HashSet::from([1, 2]));
+}
+
 /// Where a stream's pieces start.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Grid {
@@ -427,8 +463,8 @@ impl<'c, 'a> Stream<'c, 'a> {
             h.write(&key.to_le_bytes());
         }
         let key = Self::ended(h, count);
-        if known.is_some() && lock(&kept.done).insert(key) && kept.cache.put_encoded(key, unit, files, kept.cache.drop_generation(), kept.started) {
-            kept.room.fetch_sub(bytes, Ordering::Relaxed);
+        if known.is_some() {
+            try_keep(&kept.room, &kept.done, key, bytes, || kept.cache.put_encoded(key, unit, files, kept.cache.drop_generation(), kept.started));
         }
     }
 
