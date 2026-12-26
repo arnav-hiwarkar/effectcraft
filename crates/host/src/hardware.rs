@@ -18,7 +18,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use effectcraft_engine::project::render_queue::OutputFormat;
+use effectcraft_engine::project::render_queue::{EncoderProbe, OutputFormat};
 use effectcraft_engine::render_queue::LocalFuture;
 use effectcraft_engine::{ExportJob, ExportResult, Exporter};
 use effectcraft_export::{ExportError, HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo};
@@ -743,6 +743,7 @@ impl VideoHelperEncoder {
             if b1 != opened.b1_requested() {
                 return Err(HardwareRefusal::Declined("B1 evidence and requested session differ".into()));
             }
+            let mut checked_packets = cqp.map(|_| 3);
             let description = if let Some(provider) = adapter.provider {
                 if cqp.is_none()
                     && let Err(reason) = r.validate_configuration(&opened.codec_config, opened.reorder)
@@ -756,11 +757,13 @@ impl VideoHelperEncoder {
                             .take_b1_probe(provider.name(), &params, r.bit_depth, mode)
                             .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent B1 VBR evidence".into()))?;
                         r.validate_b1_probe(&opened.codec_config, &samples).map_err(HardwareRefusal::Declined)?;
+                        checked_packets = Some(4);
                         "four signed probe timestamps and IDR/P/B/IDR headers checked"
                     } else {
                         if !opened.confirmed_mode(provider.name(), &params, r.bit_depth, mode, cqp) {
                             return Err(HardwareRefusal::Declined("missing or inconsistent live encoder mode receipt".into()));
                         }
+                        checked_packets = Some(3);
                         if provider == VideoProvider::Vaapi { "one probe input, three probe packets checked" } else { "three probe packets checked" }
                     };
                     format!("{} (device #{}, {mode} requested, {proof}, bytes may change)", provider.name(), index + 1)
@@ -775,6 +778,7 @@ impl VideoHelperEncoder {
                         opened.confirmed_probe(provider.name(), &params, r.bit_depth)
                     };
                     let (mode, packets) = evidence.ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent live probe".into()))?;
+                    checked_packets = Some(packets);
                     format!(
                         "{} (helper reported forced IDR, {packets} checked packets, device #{}), {profile} {}-bit {}x{} at {}/{}, {mode} request {} kbps, driver controls unverified",
                         provider.name(),
@@ -853,7 +857,8 @@ impl VideoHelperEncoder {
             } else {
                 (description, None)
             };
-            return Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: plan.map(intent::Plan::guard), hold, video });
+            let probe = checked_packets.map(|n| EncoderProbe { checked_packets: Some(n), delay_bound_frames: opened.delay });
+            return Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: plan.map(intent::Plan::guard), probe, hold, video });
         }
         Err(why)
     }
@@ -867,6 +872,7 @@ struct Job<'a> {
     bit_depth: u8,
     quality: Option<u8>,
     guard: Option<intent::Guard>,
+    probe: Option<EncoderProbe>,
     hold: Option<hold::Hold>,
     // Drop after the helper, including on failed open and cancellation.
     video: Option<vt::VideoPermit>,
@@ -877,6 +883,10 @@ fn packets(from: Vec<EncodedPacket>) -> Vec<HardwarePacket> {
 }
 
 impl HardwareJob for Job<'_> {
+    fn encoder_probe(&self) -> Option<EncoderProbe> {
+        self.probe
+    }
+
     fn prefers_early_submit(&self) -> bool {
         self.video.is_some()
     }
@@ -916,6 +926,18 @@ impl HardwareJob for Job<'_> {
     }
     fn accepts_surface(&self) -> bool {
         self.opened.surface
+    }
+    fn prefers_surface_reuse(&self) -> bool {
+        self.video.is_some() && self.opened.surface && self.helper.supports_surface_repeat(self.opened.job)
+    }
+    fn accepts_surface_changes(&self) -> bool {
+        self.hold.is_none() && self.helper.supports_surface_patch(self.opened.job) && std::env::var("EFFECTCRAFT_AMF_QSV_PATCH").is_ok_and(|v| v == "1")
+    }
+    fn submit_surface_changes(&mut self, previous: u64, prior: &[u8], bytes: &[u8]) -> Result<Option<u64>, ExportError> {
+        if self.hold.is_some() {
+            return Ok(None);
+        }
+        self.helper.submit_surface_changes(self.opened.job, previous, prior, bytes).map_err(failure)
     }
     fn replayed_surfaces(&self) -> Option<u64> {
         self.hold.as_ref().map(hold::Hold::replayed)
