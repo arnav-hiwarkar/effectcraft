@@ -2422,6 +2422,57 @@ impl<'a> Cx<'a> {
         {
             return pictures;
         }
+        if self.exact_holds
+            && let Some(pictures) = self.keyed_gop(comp, &ks, (channels, w, h), input, packed).await
+        {
+            return pictures;
+        }
+        self.draw_gop(comp, ks, (channels, w, h), input, packed).await
+    }
+
+    /// Frames of one pass that show one picture ([`Cx::held_key`], as [`Cx::shared`] goes by for
+    /// consecutive frames) drawn once, on either compositor and whatever the comp is made of.
+    /// Nothing is carried to a later pass: a file may have changed by then.
+    async fn keyed_gop(&self, comp: &Comp, ks: &[u64], size: (Channels, u32, u32), input: Input, packed: bool) -> Option<Vec<Pixels>> {
+        use rayon::prelude::*;
+        // (the encoders take these two as shared planes)
+        if ks.len() < 2 || !matches!(input, Input::Yuv420(_) | Input::Main10 { .. }) || !self.can_hold() {
+            return None;
+        }
+        let keys: Vec<Option<u64>> = self.timed(Stage::Render, || ks.par_iter().map(|k| self.held_key(comp, *k)).collect());
+        let mut seen = std::collections::HashMap::new();
+        let mut firsts = Vec::with_capacity(ks.len());
+        let mut slots = Vec::with_capacity(ks.len());
+        for (&k, key) in ks.iter().zip(keys) {
+            let slot = match key {
+                Some(key) => *seen.entry(key).or_insert(firsts.len()),
+                None => firsts.len(),
+            };
+            if slot == firsts.len() {
+                firsts.push(k);
+            }
+            slots.push(slot);
+        }
+        if firsts.len() == ks.len() {
+            return None;
+        }
+        let drawn = self.draw_gop(comp, firsts.clone(), size, input, packed).await;
+        let mut pictures = Vec::with_capacity(drawn.len());
+        for picture in drawn {
+            pictures.push(match picture {
+                Pixels::Yuv420(_, planes) => Pixels::Held420(Arc::new(planes)),
+                shared @ (Pixels::Held420(_) | Pixels::Hevc10(_)) => shared,
+                _ => return None,
+            });
+        }
+        self.note_slots(ks, &slots, &self.slot_files(None, &firsts));
+        log::debug!(target: "effectcraft_export", "GOP pass drew {} of {} pictures", firsts.len(), ks.len());
+        // (a stopped export draws fewer: end where it did)
+        Some(slots.into_iter().map_while(|slot| pictures.get(slot).and_then(Pixels::share)).collect())
+    }
+
+    /// Draw every one of `ks`.
+    async fn draw_gop(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), input: Input, packed: bool) -> Vec<Pixels> {
         if self.use_cpu_sink(channels, input) {
             return self.cpu_sink_frames(comp, ks, (w, h), input);
         }
@@ -4806,6 +4857,95 @@ mod tests {
         let reads = kept_cx.kept.as_ref().unwrap();
         assert_eq!(reads.files(0).unwrap().since(), reads.files(8).unwrap().since());
         assert!(reads.files(4).is_some());
+    }
+
+    /// A job that settled on the GPU draws a pose once per pass, both where the GPU packs the planes
+    /// and where a disk cache keeps the conversion on the CPU.
+    #[test]
+    fn a_gpu_job_draws_a_returning_pose_once_per_pass() {
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_project::{ItemKind, Keyframe, LayerSource, Value, build};
+        use effectcraft_raster::yuv::Planes;
+        use effectcraft_render::{Accelerator, NoFootage, disk_cache::DiskCache, passes::block_on};
+        use effectcraft_time::FrameRate;
+
+        /// Shows a white frame 4 and black ones around it.
+        #[derive(Default)]
+        struct Device {
+            drawn: AtomicUsize,
+        }
+
+        impl Accelerator for Device {
+            fn name(&self) -> String {
+                "poses".into()
+            }
+            fn comp_frame(&self, _: &Renderer, _: effectcraft_project::ItemId, t: Tick) -> Option<Image> {
+                self.drawn.fetch_add(1, Ordering::Relaxed);
+                Some(Image::filled(16, 8, if t == FrameRate::FPS_25.tick_of(4) { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] }))
+            }
+            fn comp_frame_yuv420(&self, _: &Renderer, _: effectcraft_project::ItemId, t: Tick, _: [f32; 3], _: Yuv420) -> Option<Pending420<'_>> {
+                self.drawn.fetch_add(1, Ordering::Relaxed);
+                let luma = if t == FrameRate::FPS_25.tick_of(4) { 235 } else { 16 };
+                Some(Pending420::new(move || Some(Frame420::Bits8(Planes { y: vec![luma; 128], u: vec![128; 32], v: vec![128; 32] }))))
+            }
+            fn supports_effect(&self, _: &str) -> bool {
+                false
+            }
+            fn effects(&self, _: &[effectcraft_render::FxStep], _: &effectcraft_effects::Buf, _: Option<f32>) -> Option<effectcraft_effects::Buf> {
+                None
+            }
+        }
+
+        let rate = FrameRate::FPS_25;
+        let mut project = Project::default();
+        project.settings.gpu_acceleration = true;
+        let mut comp = Comp::new(16, 8, rate, Tick::from_seconds_f64(1.0));
+        let mut shape = build::layer(&mut project, &comp, "Card", LayerSource::Shape, (16, 8), None);
+        shape.props.prop_mut("transform/opacity").unwrap().keys =
+            [(3, 100.0), (4, 0.0), (5, 100.0)].into_iter().map(|(k, v)| Keyframe::new(rate.tick_of(k), Value::Scalar(v))).collect();
+        comp.layers.push(shape);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::open(dir.path(), 1 << 20).unwrap();
+        for kept in [None, Some(disk.as_ref())] {
+            let device = Device::default();
+            let gpu = Mutex::new(Some(Backend::Gpu));
+            let job = Job {
+                project: &project,
+                comp: id,
+                settings: &RenderSettings::default(),
+                output: &OutputModule::for_format(OutputFormat::Hevc),
+                path: "out.mp4",
+                expr: None,
+                footage: &NoFootage,
+                accel: Some(&device),
+                nested_switches: true,
+                sink: None,
+                options: crate::JobOptions { renderer: Some(&gpu), kept, strict_footage: true, ..Default::default() },
+            };
+            let mut cx = Cx::new(&job);
+            let input = Input::Yuv420(Yuv420::default());
+            let ks = [8, 4, 12, 16];
+            let pass = |cx: &mut Cx<'_>, holds| {
+                cx.exact_holds = holds;
+                device.drawn.store(0, Ordering::Relaxed);
+                let pictures = block_on(cx.gop_frames(cx.comp().unwrap(), ks.to_vec(), (Channels::Rgb, 16, 8), input, true));
+                (pictures, device.drawn.load(Ordering::Relaxed))
+            };
+            // (the reusing pass first: the other one leaves a record for every frame)
+            let (reused, once) = pass(&mut cx, true);
+            if let Some(kept) = &cx.kept {
+                assert!(ks.iter().all(|&k| kept.files(k).is_some()), "a frame has no record of its files");
+            }
+            let (every, all) = pass(&mut cx, false);
+            assert_eq!((every.len(), reused.len()), (ks.len(), ks.len()));
+            assert!(once < all, "drew {once} of {all}");
+            for (a, b) in every.iter().zip(&reused) {
+                assert_eq!(a.planes(8, 16, 8).unwrap(), b.planes(8, 16, 8).unwrap());
+            }
+            assert_ne!(reused[0].planes(8, 16, 8).unwrap(), reused[1].planes(8, 16, 8).unwrap(), "the pulse");
+        }
     }
 
     /// The app attaches a GPU, layer caches and a disk cache to every export. A job that settled on

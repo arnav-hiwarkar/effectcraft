@@ -21,14 +21,16 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 
 |Feature|Runs in such a job|
 |---|---|
-|Exact holds|Yes, once the job has settled on the CPU. Each reused picture passes on the record of the files it was drawn from.|
+|Exact holds, one stream|Yes, once the job has settled on the CPU. Each reused picture passes on the record of the files it was drawn from.|
+|Exact holds, parallel groups|Yes, on the CPU and on the GPU, for any comp. The frames that one pass asks for are grouped by the renderer's picture key and each picture is drawn once. 4:2:0 encoder input only, so not ProRes or VP9 with alpha.|
 |Tiles, card holds|Yes, on the same terms.|
 |Affine holds, period and splice replay|No. They need a job with no GPU and no disk cache.|
 |PNG cycles, matte reuse|No. They need a job with no disk cache.|
 |Effect plan, AAC worker|Neither condition stops them.|
 
 So for most of these features a gain measured in a headless run without a GPU or a disk cache says
-nothing about the app. Measure both. A job that settles on the GPU uses none of the CPU holds.
+nothing about the app. Measure both. A job that settles on the GPU uses only the grouping
+by picture key, and nothing is carried from one pass to the next.
 
 ## To compare
 
