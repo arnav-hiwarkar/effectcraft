@@ -991,34 +991,44 @@ fn encode_batch<T: Sync>(
     Ok(())
 }
 
-/// Distinct output ticks can sample the same source picture. Compare the final, packed
-/// ProRes inputs within a batch, without retaining any of the borrowed bytes.
+/// Cheap rejection only. Matching probes never authorize packet reuse.
+fn probes_match<T: PartialEq>(a: &[T], b: &[T], block: usize) -> bool {
+    let n = a.len();
+    n == b.len()
+        && (n < 8 * block || [0, n / 4, n / 2, n - n / 4, n - block].into_iter().all(|i| a[i..i + block] == b[i..i + block]))
+}
+
+/// Distinct output ticks can produce the same final codec input, even when
+/// render keys or pre-quantization float pixels differ. Borrow existing planes.
 #[derive(Default)]
-struct RgbaComparison {
+struct ProResComparison {
+    deep: bool,
     skip: u8,
 }
 
-impl RgbaComparison {
+impl ProResComparison {
     fn equal(&mut self, a: &Pixels, b: &Pixels) -> bool {
-        let (Pixels::Rgba(a), Pixels::Rgba(b)) = (a, b) else { return false };
         if self.skip > 0 {
             self.skip -= 1;
             return false;
         }
-        let n = a.len();
-        if n != b.len() {
-            return false;
-        }
-        // Reject ordinary motion before walking two full frames. A small change
-        // between the probes must still fail the complete comparison, including alpha.
-        if n >= 512 {
-            for i in [0, n / 4, n / 2, n - n / 4, n - 64] {
-                if a[i..i + 64] != b[i..i + 64] {
+        let same = match (self.deep, a, b) {
+            (false, Pixels::Rgba(a), Pixels::Rgba(b)) if probes_match(a, b, 64) => a == b,
+            (true, Pixels::ProRes(Ok(a)), Pixels::ProRes(Ok(b))) => {
+                // Probe *all* planes before scanning any complete plane. A
+                // moving matte can change alpha alone over static colour.
+                if !probes_match(&a.y, &b.y, 32) || !probes_match(&a.cb, &b.cb, 32) || !probes_match(&a.cr, &b.cr, 32)
+                    || !probes_match(a.alpha.as_deref().unwrap_or_default(), b.alpha.as_deref().unwrap_or_default(), 32)
+                {
                     return false;
                 }
+                // Frame equality covers layout, metadata, all nominal bits
+                // and the distinction between missing and present alpha.
+                a == b
             }
-        }
-        if a == b {
+            _ => return false,
+        };
+        if same {
             return true;
         }
         // With persistent small changes, spend at most one full miss per eight pairs.
@@ -1080,18 +1090,20 @@ impl PacketRun {
 struct Repeats<'a> {
     producer: Option<&'a priors::Producer<'a>>,
     independent: bool,
-    compare: Option<RgbaComparison>,
+    compare: Option<ProResComparison>,
     /// The last batch's last picture with its sample, for a hold that goes on.
     last: Option<(Arc<Pixels>, Arc<Packet>)>,
 }
 
 impl Repeats<'_> {
     fn new(format: OutputFormat, depth: BitDepth, strict: bool, threads: usize) -> Self {
-        let compare = strict && !cfg!(target_arch = "wasm32") && format == OutputFormat::ProRes && depth == BitDepth::Bpc8 && threads > 1;
+        // Only 8-bit serial jobs have a separate RGBA reuse slot.
+        let deep = depth != BitDepth::Bpc8;
+        let compare = strict && !cfg!(target_arch = "wasm32") && format == OutputFormat::ProRes && (deep || threads > 1);
         Self {
             producer: None,
             independent: matches!(format, OutputFormat::ProRes | OutputFormat::Uncompressed),
-            compare: compare.then(RgbaComparison::default),
+            compare: compare.then_some(ProResComparison { deep, skip: 0 }),
             last: None,
         }
     }
@@ -2366,8 +2378,89 @@ mod tests {
     }
 
     #[test]
+    fn deep_prores_comparison_requires_every_plane_and_the_frame_description() {
+        let frame = Frame::new(64, 32, ChromaFormat::Yuv444, 12, true).unwrap();
+        let original = Pixels::ProRes(Ok(frame.clone()));
+        let equal = |other| ProResComparison { deep: true, skip: 0 }.equal(&original, &Pixels::ProRes(Ok(other)));
+        assert!(equal(frame.clone()));
+        for plane in 0..4 {
+            let mut one = frame.clone();
+            let samples = match plane {
+                0 => &mut one.y,
+                1 => &mut one.cb,
+                2 => &mut one.cr,
+                _ => one.alpha.as_mut().unwrap(),
+            };
+            samples[1903] ^= 1;
+            assert!(!equal(one));
+        }
+        let mut changed = frame.clone();
+        changed.color.matrix ^= 1;
+        assert!(!equal(changed));
+        let mut changed = frame;
+        changed.alpha = None;
+        assert!(!equal(changed));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn deep_prores_holds_cross_batches_and_match_fresh_packets() {
+        for (profile, depth, threads) in [
+            (ProResProfile::Standard, BitDepth::Bpc16, 1),
+            (ProResProfile::P4444Xq, BitDepth::Bpc32, 3),
+        ] {
+            let full = profile.is_4444();
+            let channels = if full { Channels::Rgba } else { Channels::Rgb };
+            let make = || ProRes::new(64, 32, profile, channels, ColorInfo::Nclc { primaries: 1, transfer: 1, matrix: 1 });
+            let frame = Frame::new(64, 32, make().chroma(), if full { 12 } else { 10 }, full).unwrap();
+            let frames: Vec<_> = (0..13)
+                .map(|i| {
+                    let mut input = frame.clone();
+                    if i == 12 {
+                        if let Some(a) = input.alpha.as_mut() {
+                            a[1903] ^= 1;
+                        } else {
+                            input.cr[950] ^= 1;
+                        }
+                    }
+                    Arc::new(Pixels::ProRes(Ok(input)))
+                })
+                .collect();
+            let mut reference = make();
+            let expected: Vec<_> = frames.iter().enumerate().map(|(i, p)| reference.encode(p, i as u64).unwrap().remove(0)).collect();
+            let mut encoders: Vec<Box<dyn VideoEncoder>> = vec![Box::new(make())];
+            let mut repeats = Repeats::new(OutputFormat::ProRes, depth, true, threads);
+            let mut actual = Vec::new();
+            let calls = std::cell::Cell::new(0);
+            // Each batch has a live renderer tail, but no two inputs share an Arc.
+            for range in [0..1, 1..11, 11..13] {
+                let batch = frames[range.clone()].to_vec();
+                repeats
+                    .encode(
+                        &mut encoders,
+                        &batch,
+                        range.start as u64,
+                        None,
+                        |_| calls.set(calls.get() + 1),
+                        |run| {
+                            actual.extend(run.samples().flatten().cloned());
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+            }
+            // One serial submission for the hold and one for the low-bit change.
+            assert_eq!(calls.get(), 2);
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(expected) {
+                assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto));
+            }
+        }
+    }
+
+    #[test]
     fn scattered_changes_pause_full_comparisons_then_allow_holds_again() {
-        let mut compare = RgbaComparison::default();
+        let mut compare = ProResComparison::default();
         let mut bytes = vec![0; 2048];
         let original = Pixels::Rgba(bytes.clone());
         bytes[1903] = 1;
