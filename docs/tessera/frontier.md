@@ -313,6 +313,38 @@ complexity, codec behavior, storage and thread contention can all change
 between passes. A higher resolution does not establish better perceptual
 quality. Thin text, grain and small moving marks require particular care.
 
+## Recurring poses in a proxy
+
+The adaptive exporter can retain up to eight distinct pictures in a single
+reduced-resolution CPU preview of 8 to 1,024 frames. It considers strict
+8-bit RGB jobs with the built-in H.264 or uncompressed MOV encoder and no
+disk packet cache. It requires at least three times as many consecutive
+runs as distinct poses. The usual path already handles adjacent holds.
+Each level starts empty. The requested delivery skips this optimization.
+
+The proof compares every sampled tick against representative ticks from
+earlier windows. It includes each active layer's position, opacity and
+supported tint control, even for a matte source with its video switch off.
+It accepts a limited set of generated artwork and single-level track mattes.
+It makes no assumptions about pixel coverage after scaling. Expressions,
+footage, shutters, adjustments, 10-bit rendering and alpha output stay on
+the usual path. A one-frame event still matters at every sampled time.
+The explicit half-rate option can omit an event between samples.
+
+The retention ceiling is 32 MiB, further limited by available memory and
+the job cache budget. H.264 keeps its continuous encoder and original
+submission order. For uncompressed MOV, a second allocation per pose may
+hold its padded RGB packet when both fit. Every original sample still goes
+to the writer. Each packet lookup requires the original picture allocation.
+
+The CLI publication field `cycleFrames` counts reused encoder inputs within
+this preview. It includes adjacent repeats when the dictionary is active.
+It cannot tell how many draws the normal exporter would have skipped.
+Compare with a direct export at the same resolution and frame rate.
+A faster looping preview can make a pixel-based forecast optimistic for
+delivery. Supply a measured delivery estimate where one is available.
+Neither render speed nor end-to-end speed has been measured.
+
 ## Keeping full resolution for held artwork
 
 Call `frontier::export_held_async(offer, delivery, budget, cancel, notify)`
