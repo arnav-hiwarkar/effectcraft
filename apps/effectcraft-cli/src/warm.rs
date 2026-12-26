@@ -145,7 +145,7 @@ fn worker(tail: &[String]) -> io::Result<()> {
     for (index, args) in jobs.iter().enumerate().skip(first) {
         let id = index + 1;
         requests.require(&json!(["render", id]), IDLE)?;
-        let receipt = match render_job(args, &requests.disconnected) {
+        let receipt = match render_job(args, Some(&requests.disconnected)) {
             Ok(receipt) => receipt,
             Err(e) => {
                 send(&mut out, &json!([id, "error", e.message()]))?;
