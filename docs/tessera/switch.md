@@ -1,8 +1,10 @@
 # One switch for the exact features
 
-**Unmeasured. No speed claim.** Native ProRes slice sharing probes by default.
-The other features here require opt-in. Set `EFFECTCRAFT_TESSERA=0` to disable
-the group, subject to the individual overrides below.
+**Unmeasured. No speed claim.** Native ProRes slice sharing probes by default. Each parallel
+group pass also draws frames with the same picture key once by default, as consecutive frames
+always were. Disable these individually with `EFFECTCRAFT_PRORES_SLICES=0` or
+`EFFECTCRAFT_TESSERA_HOLDS=0`. Set `EFFECTCRAFT_TESSERA=0` to disable the group, subject
+to the individual overrides below.
 
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
 file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,
@@ -13,7 +15,11 @@ slice sharing. A feature's own variable wins over it, so
 
 Not in it, on purpose:
 
-* the CPU sink (`EFFECTCRAFT_TESSERA_SINK`), which can run alongside card holds but still needs paired measurements
+* the CPU sink (`EFFECTCRAFT_TESSERA_SINK`), which can run alongside card holds but still needs paired measurements.
+  With this variable unset, native deep RGB Main10 planar jobs on a settled CPU can pack cropped or
+  high-quality resized frames directly. Set it to `0` to compare with staged packing or `1` to also
+  enable the broader sink experiment. The encoder timing label counts successful direct Main10 packs,
+  including repeated work in separate passes. Unsupported geometry still uses staged packing.
 * parallel image sequences, which lost on 16-bit PNG and have no wide measurement
 * splice replay, even groups, encoder priors, saliency, AV1 holds and PNG levels, which change the file
 * GPU switches and the memory and process budgets, which need their own trials
