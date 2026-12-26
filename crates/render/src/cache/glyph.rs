@@ -82,9 +82,16 @@ impl LayerCache {
         let start = web_time::Instant::now();
         let pixels = Arc::new(draw());
         if !self.gated() {
-            let glyph = Glyph { proof: proof.into_boxed_slice(), pixels: wrap(pixels.clone()) };
-            // A concurrent winner may be unrelated. Always paint our own result on a miss.
-            self.insert_pixels(key, CachedPixels::Glyph(Arc::new(glyph)), &Arc::new(ReadFiles::default()), Some(start.elapsed()));
+            let glyph = Arc::new(Glyph { proof: proof.into_boxed_slice(), pixels: wrap(pixels.clone()) });
+            // Concurrent workers should converge on the same upload allocation, but only
+            // after proving that the winner actually painted this plane.
+            let prior = self.insert_pixels(key, CachedPixels::Glyph(glyph.clone()), &Arc::new(ReadFiles::default()), Some(start.elapsed()));
+            if let Some((CachedPixels::Glyph(winner), _)) = prior
+                && winner.proof == glyph.proof
+                && let Some(found) = read(&winner.pixels)
+            {
+                return found.clone();
+            }
         }
         pixels
     }
@@ -93,6 +100,17 @@ impl LayerCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interleaved_plane_miss_adopts_the_first_upload_allocation() {
+        let cache = LayerCache::new(1 << 20);
+        let mut first = None;
+        let late = cache.glyph_plane(vec![1], || {
+            first = Some(cache.glyph_plane(vec![1], Buf::default));
+            Buf::default()
+        });
+        assert!(Arc::ptr_eq(&first.unwrap(), &late));
+    }
 
     #[test]
     fn a_colliding_outline_cannot_paint_another_glyph_or_displace_it() {

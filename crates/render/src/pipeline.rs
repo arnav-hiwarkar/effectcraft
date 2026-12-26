@@ -1616,7 +1616,7 @@ impl<'a> Renderer<'a> {
                     layer,
                     self.raster_scale(ctx, layer),
                     self.raster_clip(ctx, layer),
-                    self.cache,
+                    self.cache_to_keep(),
                 )))
             }
             LayerSource::Shape => layer

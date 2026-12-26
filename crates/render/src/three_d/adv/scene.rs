@@ -702,7 +702,7 @@ fn card_layer(r: &Renderer, ctx: &EvalCtx, layer: &Layer, b: &mut Builder) {
     mat.opacity = (ctx.opacity(layer) as f32 * r.opacity_mul()).clamp(0.0, 1.0);
     let world = b.outer * r.world_matrix(ctx, layer);
     if crate::text::per_char_3d(ctx, layer) {
-        for (buf, m) in crate::text::cached_planes(&r.with_reads(ctx), layer, r.opts.scale, r.cache) {
+        for (buf, m) in crate::text::cached_planes(&r.with_reads(ctx), layer, r.opts.scale, r.cache_to_keep()) {
             let buf = r.to_blend(buf, None, &Arc::default());
             card(b, &buf, world * m, mat);
         }

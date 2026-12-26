@@ -276,7 +276,7 @@ fn prepare_all<'a>(
 ) -> Vec<Item<'a>> {
     let prepare = |buf, local| prepare_with(r, ctx, layer, order, out, in_run, PlaneInput { buf, local, fixed_cam });
     if crate::text::per_char_3d(ctx, layer) {
-        return crate::text::cached_planes(&r.with_reads(ctx), layer, r.opts.scale, r.cache)
+        return crate::text::cached_planes(&r.with_reads(ctx), layer, r.opts.scale, r.cache_to_keep())
             .into_iter()
             .filter_map(|(buf, m)| prepare(r.to_blend(buf, None, &Arc::default()), m))
             .collect();
