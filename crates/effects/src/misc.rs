@@ -75,6 +75,13 @@ fn box_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
 /// How many buffer pixels around a pixel a blur of an adjustment layer reads, in a buffer of
 /// `scale`. `None` for every other effect: it may read anywhere, or depend on where it is.
 pub fn blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
+    adjustment_blur(id, params, scale).map(|(reach, _)| reach)
+}
+
+/// Return the reach and whether changing the start of a row or column
+/// preserves rounding. A nonzero running sum can round differently even
+/// when the crop includes every input tap.
+pub fn adjustment_blur(id: &str, params: &crate::Params, scale: f64) -> Option<(u32, bool)> {
     // A clamp or max in the kernel can turn NaN or infinity into a
     // plausible finite number. Never use that as a proof for a crop.
     if !scale.is_finite() || scale <= 0.0 {
@@ -84,18 +91,18 @@ pub fn blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
         let &Value::Scalar(v) = params.get(key)? else { return None };
         v.is_finite().then_some(v)
     };
-    let reach = match id {
+    let (reach, exact) = match id {
         "ec.blur.gaussian" => {
             let s = blur_sigma(finite("blurriness")?) * scale;
             if !s.is_finite() {
                 return None;
             }
             if s <= 0.0 {
-                0.0
+                (0.0, true)
             } else if effectcraft_raster::gaussian_is_exact(s, s) {
-                (s * 3.0).ceil()
+                ((s * 3.0).ceil(), true)
             } else {
-                box_radii(s, 3).into_iter().map(|r| r as f64).sum()
+                (box_radii(s, 3).into_iter().map(|r| r as f64).sum(), false)
             }
         }
         // (a fraction of a pixel blends in the next radius)
@@ -104,11 +111,11 @@ pub fn blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
             if !radius.is_finite() {
                 return None;
             }
-            radius.max(0.0).ceil() * finite("iterations")?.round().clamp(1.0, 50.0)
+            (radius.max(0.0).ceil() * finite("iterations")?.round().clamp(1.0, 50.0), radius <= 0.0)
         }
         _ => return None,
     };
-    (0.0..=f64::from(u32::MAX)).contains(&reach).then_some(reach as u32)
+    (0.0..=f64::from(u32::MAX)).contains(&reach).then_some((reach as u32, exact))
 }
 
 fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {

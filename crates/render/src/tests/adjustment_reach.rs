@@ -51,6 +51,22 @@ fn one_unbounded_step_in_the_middle_requires_the_full_backdrop() {
 }
 
 #[test]
+fn a_running_sum_cannot_change_the_rounding_at_a_key_threshold() {
+    let (mut p, cid, comp) = setup();
+    for (id, amount, value) in [("ec.blur.gaussian", "blurriness", 14.0), ("ec.blur.fastbox", "radius", 1.5)] {
+        let mut layer = solid(&mut p, &comp, [1.0; 3], 23, 17);
+        layer.switches.adjustment = true;
+        add_effect_200(&mut p, &mut layer, id, &[(amount, Value::Scalar(value))]);
+        add_effect_200(&mut p, &mut layer, "ec.key.luma", &[("threshold", Value::Scalar(110.0))]);
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let ctx = r.ctx(cid, &comp, Tick::ZERO);
+        assert_eq!(backdrop(&r, &ctx, &layer), (200, 100), "{id}");
+        layer.props.prop_mut(&format!("effects/#1/{amount}")).unwrap().value = Value::Scalar(0.0);
+        assert!(backdrop(&r, &ctx, &layer).0 < 200);
+    }
+}
+
+#[test]
 fn source_composite_crops_only_a_pixel_aligned_original() {
     let (mut p, cid, comp) = setup();
     let mut layer = solid(&mut p, &comp, [1.0; 3], 23, 17);

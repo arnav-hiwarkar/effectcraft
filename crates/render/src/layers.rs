@@ -1332,6 +1332,8 @@ impl<'a> Renderer<'a> {
         // Each effect reads what the one before it made. Noise needs the
         // canvas coordinates even though it reads no neighbouring pixels.
         let mut noise = false;
+        let mut conditional = false;
+        let mut exact = true;
         let reach = fx.groups().filter(|g| g.enabled).try_fold(0u32, |reach, g| {
             let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return None };
             if cache::pointwise_effect(effect) {
@@ -1346,22 +1348,26 @@ impl<'a> Renderer<'a> {
                 && self.opts.scale == 1.0
                 && self.out_offset() == (0.0, 0.0)
             {
+                conditional = true;
                 return reach.checked_add(1);
             }
             // Use the same live parameter predicates as CPU effect fusion.
             // One spatial or host-dependent step invalidates the entire crop.
             if crate::pointwise::conditional_adjustment(effect, has_masks).is_some_and(|accept| accept(&params)) {
+                conditional = true;
                 return Some(reach);
             }
             if effectcraft_effects::noise_accepts_window(effect, &params, self.opts.scale) {
                 noise = true;
                 return Some(reach);
             }
-            reach.checked_add(effectcraft_effects::blur_reach(effect, &params, self.opts.scale)?)
+            let (radius, stable) = effectcraft_effects::adjustment_blur(effect, &params, self.opts.scale)?;
+            exact &= stable;
+            reach.checked_add(radius)
         })?;
-        // Do not introduce a different running-sum start into a formerly
-        // full-canvas blur mixed with grain.
-        (!noise || reach == 0).then_some(reach)
+        // Keep the existing grain restriction. Newly cropped stacks must
+        // also preserve rounding, as a key can amplify even a one-bit drift.
+        ((!noise || reach == 0) && (!conditional || exact)).then_some(reach)
     }
 
     /// Does the adjustment layer cover every canvas pixel fully? The usual one does: a solid of
