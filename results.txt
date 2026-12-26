@@ -1,0 +1,31 @@
+levels 0 
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+fast           title     png    wall    0.51 user    1.14 sys   0.21 rss    229MB flt     108k n180 41.12MB 7f1b9593a8 | export took 0.45 s for 180 frames (403.50 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing m
+tiles          title     png    wall    0.51 user    1.14 sys   0.20 rss    211MB flt     103k n180 41.12MB 7f1b9593a8 | export took 0.41 s for 180 frames (442.05 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing m
+fast           title     h264   wall    2.22 user    5.67 sys   0.30 rss    261MB flt     117k n1 2.01MB 5c0f2f2f10 | export took 2.19 s for 180 frames (82.12 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.42 s, encoder 2
+tiles          title     h264   wall    2.42 user    5.55 sys   0.25 rss    266MB flt     121k n1 2.01MB 5c0f2f2f10 | export took 2.31 s for 180 frames (77.80 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.52 s, encoder 2
+fast           title     png    wall    0.61 user    1.13 sys   0.22 rss    226MB flt     109k n180 41.12MB 7f1b9593a8 | export took 0.54 s for 180 frames (333.11 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing m
+tiles          title     png    wall    0.61 user    1.14 sys   0.20 rss    221MB flt     107k n180 41.12MB 7f1b9593a8 | export took 0.51 s for 180 frames (355.44 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing m
+fast           title     h264   wall    1.92 user    5.71 sys   0.27 rss    265MB flt     117k n1 2.01MB 5c0f2f2f10 | export took 1.86 s for 180 frames (96.86 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.36 s, encoder 1
+tiles          title     h264   wall    1.92 user    5.62 sys   0.29 rss    258MB flt     116k n1 2.01MB 5c0f2f2f10 | export took 1.85 s for 180 frames (97.56 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.37 s, encoder 1
+fast           title     png    wall    0.51 user    1.19 sys   0.19 rss    207MB flt     103k n180 41.12MB 7f1b9593a8 | export took 0.42 s for 180 frames (428.26 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing m
+tiles          title     png    wall    0.51 user    1.17 sys   0.20 rss    210MB flt     103k n180 41.12MB 7f1b9593a8 | export took 0.42 s for 180 frames (425.03 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing m
+fast           title     h264   wall    1.92 user    5.67 sys   0.30 rss    265MB flt     119k n1 2.01MB 5c0f2f2f10 | export took 1.87 s for 180 frames (96.13 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.38 s, encoder 1
+tiles          title     h264   wall    1.92 user    5.64 sys   0.26 rss    270MB flt     120k n1 2.01MB 5c0f2f2f10 | export took 1.85 s for 180 frames (97.37 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.39 s, encoder 1
+fast           title     png    wall    0.51 user    1.19 sys   0.19 rss    203MB flt     103k n180 41.12MB 7f1b9593a8 | export took 0.41 s for 180 frames (433.93 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing m
+tiles          title     png    wall    0.51 user    1.16 sys   0.22 rss    213MB flt     105k n180 41.12MB 7f1b9593a8 | export took 0.48 s for 180 frames (377.68 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing m
+fast           title     h264   wall    2.43 user    5.68 sys   0.29 rss    259MB flt     117k n1 2.01MB 5c0f2f2f10 | export took 2.37 s for 180 frames (75.91 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.50 s, encoder 2
+tiles          title     h264   wall    2.42 user    5.63 sys   0.30 rss    270MB flt     119k n1 2.01MB 5c0f2f2f10 | export took 2.34 s for 180 frames (76.92 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.51 s, encoder 2
+fast           title     png    wall    0.51 user    1.21 sys   0.21 rss    212MB flt     104k n180 41.12MB 7f1b9593a8 | export took 0.44 s for 180 frames (410.25 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing m
+tiles          title     png    wall    0.51 user    1.21 sys   0.19 rss    200MB flt     100k n180 41.12MB 7f1b9593a8 | export took 0.43 s for 180 frames (417.98 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing m
+fast           title     h264   wall    1.92 user    5.79 sys   0.30 rss    257MB flt     117k n1 2.01MB 5c0f2f2f10 | export took 1.90 s for 180 frames (94.53 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.37 s, encoder 1
+tiles          title     h264   wall    1.92 user    5.67 sys   0.31 rss    278MB flt     120k n1 2.01MB 5c0f2f2f10 | export took 1.86 s for 180 frames (96.62 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.36 s, encoder 1
