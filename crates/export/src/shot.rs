@@ -7,6 +7,7 @@
 //! Neither a cut nor a budget match authorizes a keyframe, splice or controller reset.
 
 mod guard;
+pub mod ladder;
 #[cfg(test)]
 mod tests;
 pub use guard::{GuardError, HevcGuard};
