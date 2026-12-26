@@ -154,3 +154,6 @@ impl Holds<'_> {
         Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() })
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
