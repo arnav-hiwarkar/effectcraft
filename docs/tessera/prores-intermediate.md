@@ -109,26 +109,30 @@ size, dimensions, chroma and alpha against the export. The frame header
 cannot establish source precision or straight versus premultiplied colour.
 Those details come from the render and packing settings.
 
+For a 16 or 32 bpc job settled on the CPU, `EFFECTCRAFT_TESSERA_SINK=1`
+lets the plane writer read a crop directly from the woven frame. Leave
+Resize and per-frame logging off. This avoids storing the cropped RGBA
+float image. A crop of 3840 × 2160 has about 126.6 MiB of float pixels.
+That is an allocation estimate. Export time and peak memory are unmeasured.
+
+With `EFFECTCRAFT_TESSERA_CROP=1`, small local artwork can also render
+only the intersecting source rectangle. The renderer chooses fields by
+original row number. The writer starts chroma pairs at the left edge of
+the output, even with an odd cut or pad. Negative edges add transparent
+pixels. RGB shows the composition background there, while RGBA retains
+zero coverage. Compare both switches independently with the same source,
+alpha mode and profile. Compare the plane words and encoded samples for
+each frame, including the last column of odd-width 422 output.
+
 On GPU renders, including Vulkan, eligible deep jobs can pack those planes
 on the compositor device. Compression still uses the built-in software
-encoder. This path requires progressive frames without resizing,
-synchronous readback and no active persistent
-packet cache. A refused or invalid picture goes back through the float
+encoder. This path requires progressive frames, Resize off, synchronous
+readback and no active persistent packet cache. A device that supports
+cropped packing receives the source size and signed crop origin.
+A refused or invalid picture goes back through the float
 path at the same time. The receipt counts accepted GPU pictures and float
 retries separately. A held picture can supply multiple samples, so these
 counts can differ from the number of sample headers checked.
-
-For a cropped master, the compositor still draws the full scene. The GPU
-reads the output window in scaled composition coordinates, then converts
-alpha and pairs horizontal samples starting at the window's left edge.
-Negative edges add transparent black. RGB output composites that padding
-over the composition background. The receipt shows the signed origin and
-dimensions when the GPU accepted a cropped picture.
-
-When the window lies inside the source, verified changes outside the window
-can leave all its packed samples intact. Changes crossing an edge refresh
-the affected output groups. Padded windows repack on source changes.
-In every case the encoder still receives a complete set of output planes.
 
 Set `EFFECTCRAFT_GPU_MASTER=0` to compare with float readback on the same
 device. Compare decoded coverage and colour as well as total export time.
