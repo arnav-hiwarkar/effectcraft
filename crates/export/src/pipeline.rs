@@ -837,6 +837,15 @@ impl<'a> Cx<'a> {
         for r in [crate::JobRenderer::Gpu, crate::JobRenderer::Cpu] {
             caches.of(r).set_gate(job.accel.and_then(|a| a.miss_gate()));
         }
+        // Probe the actual render project after settings overrides. Admission
+        // still needs the CPU, geometry and whole-stack proof in clip_output.
+        let clip_crop = job.output.crop.enabled
+            && crate::switch::Exact::Crop.on_or(
+                frame_times.is_none()
+                    && project.comp(job.comp).is_some_and(|comp| {
+                        comp.layers.iter().any(|l| l.switches.adjustment && l.switches.effects && l.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled)))
+                    }),
+            );
         let cx = Cx {
             sequence_overlap: Default::default(),
             sequence_repeats: Default::default(),
@@ -864,7 +873,7 @@ impl<'a> Cx<'a> {
             free: Default::default(),
             gop_holds: Default::default(),
             sparse_tiles: crate::switch::Exact::Tiles.on(),
-            clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.on(),
+            clip_crop,
             retained_gop_picture: Mutex::default(),
             card_movers: Default::default(),
             av1_displays: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_AV1_HOLDS").is_ok_and(|v| v == "1")).then(Default::default),

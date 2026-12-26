@@ -419,3 +419,22 @@ fn signed_grade_filters_virtual_margins_and_preserves_the_box_fallback() {
         assert_eq!(actual.planes(10, w, h).unwrap(), expected.planes(10, w, h).unwrap());
     }
 }
+
+#[test]
+fn native_adjustment_crop_uses_the_job_switch_and_rechecks_the_stack() {
+    let crop = Crop { enabled: true, top: 13, left: 17, right: 47, bottom: 39, ..Default::default() };
+    let settings = RenderSettings { field_render: FieldRender::UpperFirst, ..Default::default() };
+    let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+    let enabled = crate::switch::Exact::Crop.on_or(true);
+    for glow in [false, true] {
+        let (project, id) = graded_artwork("ec.stylize.glow", glow);
+        let job = job(&project, id, &settings, &output);
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let sample = block_on(cx.render_sample(comp, 3, crate::JobRenderer::Cpu));
+        assert_eq!(matches!(&sample, Sample::Cropped { .. }), enabled && !glow);
+        let mut full = Cx::new(&job);
+        full.clip_crop = false;
+        assert!(sample.finish(&cx) == full.frame_on(full.comp().unwrap(), 3, crate::JobRenderer::Cpu));
+    }
+}
