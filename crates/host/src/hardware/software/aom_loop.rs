@@ -2,6 +2,8 @@
 //! byte-proven repeats, then at most one continuous fresh tail. Never join
 //! a predicted picture from one process to a prefix from another.
 
+mod pictures;
+
 use effectcraft_export::resources::{self, Grant};
 
 use super::*;
@@ -61,7 +63,7 @@ pub(super) fn wrap<'a>(job: Job<'a>, request: Request, program: PathBuf, sha256:
 // Adjacent holds share one picture. No digest, scene hint or sampled
 // comparison can authorize replay. Storage is private to this export.
 struct Seed {
-    pictures: Vec<Arc<I420>>,
+    pictures: pictures::Pictures,
     packets: Vec<HardwarePacket>,
     raw_left: usize,
     coded_left: usize,
@@ -70,20 +72,11 @@ struct Seed {
 impl Seed {
     fn new(r: Request) -> Self {
         let target = u64::from(r.target_kbps) * 125 * u64::from(r.keyint) * u64::from(r.fps_den) / u64::from(r.fps_num);
-        Self { pictures: Vec::new(), packets: Vec::new(), raw_left: INPUT_BYTES, coded_left: target.min(PACKET_BYTES as u64) as usize }
+        Self { pictures: pictures::Pictures::default(), packets: Vec::new(), raw_left: INPUT_BYTES, coded_left: target.min(PACKET_BYTES as u64) as usize }
     }
 
     fn remember(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> bool {
-        let picture = match self.pictures.last() {
-            Some(last) if same(last, y, u, v) => Arc::clone(last),
-            _ => {
-                let Some(left) = self.raw_left.checked_sub(y.len() + u.len() + v.len()) else { return false };
-                self.raw_left = left;
-                Arc::new(I420 { pts: 0, y: y.to_vec(), u: u.to_vec(), v: v.to_vec() })
-            }
-        };
-        self.pictures.push(picture);
-        true
+        self.pictures.remember([y, u, v], &mut self.raw_left)
     }
 
     fn capture(&mut self, packets: &[HardwarePacket], den: u32) -> bool {
@@ -98,10 +91,6 @@ impl Seed {
         }
         true
     }
-}
-
-fn same(frame: &I420, y: &[u8], u: &[u8], v: &[u8]) -> bool {
-    frame.y == y && frame.u == u && frame.v == v
 }
 
 struct Replay<'a> {
@@ -173,12 +162,11 @@ impl<'a> Replay<'a> {
         self.tail_at = Some(start);
         // Drop the compressed seed before rebuilding. Delayed packets can
         // arrive on any later submit or even in finish().
-        let pictures = self.seed.take().map(|s| s.pictures).unwrap_or_default();
+        let mut pictures = self.seed.take().map(|s| s.pictures).unwrap_or_default();
         self.prefix_left = self.submitted - start;
         for i in 0..self.prefix_left {
             self.check()?;
-            let frame = pictures.get(i as usize).ok_or_else(|| ExportError::Encode("missing libaom loop prefix".into()))?;
-            self.active.submit(&frame.y, &frame.u, &frame.v)?;
+            pictures.with_frame(i as usize, |frame| self.active.submit(&frame.y, &frame.u, &frame.v))?;
             let packets = self.active.take_packets()?;
             self.append(start, packets)?;
         }
@@ -209,7 +197,7 @@ impl<'a> Replay<'a> {
         let start = self.submitted - index;
         if let Some(seed) = &self.seed
             && self.request.frames - start >= period
-            && seed.pictures.get(index as usize).is_some_and(|frame| same(frame, y, u, v))
+            && seed.pictures.matches(index as usize, [y, u, v])
         {
             if index + 1 == period {
                 self.append(start, seed.packets.clone())?;
