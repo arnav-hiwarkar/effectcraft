@@ -25,7 +25,13 @@ pub(super) fn enabled(work: &Work) -> bool {
         && work.items.iter().any(|outputs| outputs.len() > 1)
 }
 
-/// A separate opt-in from disk history. MP4 companions use exactly the
+// Preserve explicit serial runs and treat unknown overrides conservatively.
+// The ordinary queue needs no environment setup to share an eligible prefix.
+fn automatic(key: &str) -> bool {
+    std::env::var_os(key).is_none_or(|v| v == "1")
+}
+
+/// Independent of speculative disk history. MP4 companions use exactly the
 /// samples accepted by the leader, including validated cached samples.
 /// With retained history the WebM exporter can share the leader's packets,
 /// but cannot start other encoders that would need the skipped images.
@@ -39,9 +45,9 @@ pub(super) struct Stages {
 impl Stages {
     pub(super) fn new() -> Self {
         Self {
-            packets: std::env::var("EFFECTCRAFT_AV1_FANOUT").is_ok_and(|v| v == "1"),
-            ladder: std::env::var("EFFECTCRAFT_AV1_LADDER").is_ok_and(|v| v == "1"),
-            pcm: std::env::var("EFFECTCRAFT_PCM_FANOUT").is_ok_and(|v| v == "1"),
+            packets: automatic("EFFECTCRAFT_AV1_FANOUT"),
+            ladder: automatic("EFFECTCRAFT_AV1_LADDER"),
+            pcm: automatic("EFFECTCRAFT_PCM_FANOUT"),
             pending: VecDeque::new(),
         }
     }
@@ -84,13 +90,9 @@ impl Stages {
         if job.item.output.format == OutputFormat::Av1 && needs_reconstruction(job.project, next) {
             return None;
         }
-        if next.item.output.format == OutputFormat::Av1 {
-            // Only the leader renders. Never block on deferred GPU readback
-            // or bypass quota-based routing for an independent destination.
-            if effectcraft_render::passes::is_deferred(job.accel) || (job.storage.is_some() && job.item.settings.storage_overflow) {
-                return None;
-            }
-        } else if job.accel.is_some() || job.storage.is_some() || !job.project.render_prefs.overflow_folders.is_empty() {
+        // Only the leader renders. Never block on deferred GPU readback
+        // or bypass quota-based routing for an independent destination.
+        if effectcraft_render::passes::is_deferred(job.accel) || (job.storage.is_some() && job.item.settings.storage_overflow) {
             return None;
         }
         let result = work.exporter.export_fanout(job, followers, progress)?;

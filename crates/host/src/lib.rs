@@ -96,6 +96,11 @@ impl Exporter for FileExporter {
         {
             return None;
         }
+        // The packet path uses ordinary continuous history. Preserve an
+        // explicitly requested spill policy even if no follower qualifies.
+        if job.item.output.format == OutputFormat::Av1 && job.kept.is_some() && std::env::var("EFFECTCRAFT_CONTINUOUS_SPILL").is_ok_and(|v| v == "1") {
+            return None;
+        }
         let j = self.file_job(job, None, None);
         let targets: Vec<_> = followers.iter().map(|entry| (&entry.item.output, entry.path.as_str())).collect();
         let mut report = |p: &effectcraft_export::Progress| progress(p.done, p.total);

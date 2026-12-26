@@ -357,18 +357,11 @@ pub(crate) fn targets<'a>(
     total: u64,
     compatible: impl Fn(&OutputModule, &OutputModule) -> bool,
 ) -> Vec<(&'a OutputModule, &'a str)> {
-    if job.options.storage.is_some() || !job.options.overflow.is_empty() || job.accel.is_some() {
+    // Match the queue and Cx::place_stream. Dormant quota hooks and
+    // unconnected overflow folders cannot redirect these fresh files.
+    if (job.options.storage.is_some() && job.settings.storage_overflow) || effectcraft_render::passes::is_deferred(job.accel) {
         return Vec::new();
     }
-    file_targets(job, followers, total, compatible)
-}
-
-fn file_targets<'a>(
-    job: &Job<'_>,
-    followers: &[(&'a OutputModule, &'a str)],
-    total: u64,
-    compatible: impl Fn(&OutputModule, &OutputModule) -> bool,
-) -> Vec<(&'a OutputModule, &'a str)> {
     let options = &job.options;
     let mut targets: Vec<(&OutputModule, &str)> = Vec::new();
     if total > 0

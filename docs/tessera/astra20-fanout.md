@@ -1,20 +1,20 @@
 # Streaming AV1 to MP4 and WebM
 
-Experimental, native file export with software encoding. Off by default. No builds, timings, quality results or corpus measurements for this change.
+Native file export with software encoding tries eligible adjacent modules by default. No builds, timings, quality results or corpus measurements for this change.
 
 ## Hypothesis and rejection criteria
 
-For one queue item whose deliveries use identical AV1 pictures, the MP4 sample writer can feed every WebM muxer from the same render and encode pass. Adjacent WebMs with identical soundtracks also share Opus encoding and cluster assembly. Each delivery still pays for its file writes and publication. Reject on picture, metadata, timestamp or soundtrack divergence, incomplete delivery, queue order violations, unbounded retention or deadlock. Hold promotion until paired measurements include the entire queue through publication and cleanup.
+For one queue item whose deliveries use identical AV1 pictures, the MP4 sample writer can feed every WebM muxer from the same render and encode pass. Adjacent WebMs with identical soundtracks also share Opus encoding and cluster assembly. Each delivery still pays for its file writes and publication. Reject on picture, metadata, timestamp or soundtrack divergence, incomplete delivery, queue order violations, unbounded retention or deadlock. Include the entire queue through publication and cleanup in paired measurements.
 
 ## How to exercise it
 
-Set `EFFECTCRAFT_AV1_FANOUT=1` in a native headless queue. Start with one AV1 MP4, then adjacent WebM modules using AV1. Choose fresh absolute paths in one folder. Use a strict render, Errors Only logging, unsplit modules, no attached accelerator, quota hook, overflow folders or external encoder. An attached disk cache is supported for the MP4 leader. WebM bitrate ladders still require live images and decline an attached disk cache. Leave Skip Existing and even-group rate control off. Keep video options identical. Try stereo AAC, mono Opus and silent WebM. The first report identifies the number of WebMs staged. The queue logs each actual publication separately.
+Use a native queue. Set `EFFECTCRAFT_AV1_FANOUT=0` for a serial control. Start with one AV1 MP4, then adjacent WebM modules using AV1. Choose fresh absolute paths in one folder. Use a strict render, Errors Only logging, unsplit modules, no deferred accelerator, active storage quota routing or external encoder. A synchronous compositor can supply the final encoded packets. An attached disk cache is supported for the MP4 leader. WebM bitrate ladders still require live images and decline an attached disk cache. Leave Skip Existing and even-group rate control off. Keep video options identical. Try stereo AAC, mono Opus and silent WebM. The first report identifies the number of WebMs staged. The queue logs each actual publication separately.
 
 The public Rust entry point `export_av1_fanout` returns the MP4 report and a prefix of privately staged WebMs. Each stage is consumed once at its own publication checkpoint. Run the unstaged suffix normally. A declined leader still runs through continuous export. The older `EFFECTCRAFT_FANOUT` path retains its own same-container history policy.
 
 ## Identical MP4 deliveries
 
-With the same opt-in, place up to 15 adjacent AV1 MP4 copies after an AV1 MP4 leader in one strict native queue item. Use the same settings, including the soundtrack and all metadata controls. Only the module name and destination template can differ. The first follower selects either MP4 copies or WebM companions. A different container, a split module or an edited output ends that run. The queue resumes at the first unstaged slot.
+Place up to 15 adjacent AV1 MP4 copies after an AV1 MP4 leader in one strict native queue item. Use the same settings, including the soundtrack and all metadata controls. Only the module name and destination template can differ. The first follower selects either MP4 copies or WebM companions. A different container, a split module or an edited output ends that run. The queue resumes at the first unstaged slot.
 
 The MP4 copy path accepts an attached synchronous compositor in the native GUI. Deferred readback, active quota routing, external encoders, RGBA, project links, sinks and timeline staging are excluded. Use fresh absolute sibling paths and stable source files. With an attached quota hook, turn off storage overflow. The host still respects the queue's progress and cancellation barriers.
 

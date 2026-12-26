@@ -30,7 +30,7 @@ fn rated(output: &OutputModule) -> bool {
     webm_av1(output) && output.codec.rate_control == RateControlMode::Bitrate && output.bitrate_kbps >= 50
 }
 
-fn compatible(leader: &OutputModule, other: &OutputModule, retained: bool) -> bool {
+fn compatible(leader: &OutputModule, other: &OutputModule, packets_only: bool) -> bool {
     // Parallel quality GOPs and cache hits can bypass picture() entirely.
     // Only exact video copies can consume their completed groups.
     if leader.codec.rate_control == RateControlMode::Quality {
@@ -39,7 +39,7 @@ fn compatible(leader: &OutputModule, other: &OutputModule, retained: bool) -> bo
     if !rated(leader) || !rated(other) {
         return false;
     }
-    if retained {
+    if packets_only {
         return same_picture(leader, other);
     }
     let projected = OutputModule { bitrate_kbps: other.bitrate_kbps, resize: other.resize, ..leader.clone() };
@@ -575,7 +575,10 @@ async fn run(
 ) -> Result<(Report, Vec<StagedWebm>)> {
     let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
     let total = job.settings.frame_count(comp);
-    let targets = targets(job, followers, total, |leader, other| compatible(leader, other, job.options.kept.is_some()));
+    // A synchronous compositor can deliver the leader's final packets.
+    // Do not switch its resize or packing path to CPU to feed another rate.
+    let packets_only = job.options.kept.is_some() || job.accel.is_some();
+    let targets = targets(job, followers, total, |leader, other| compatible(leader, other, packets_only));
     // Use identical reconstruction for a leader, a follower and its solo
     // retry. Never look up ordinary encoded history for reconstructed frames.
     let superres = superres

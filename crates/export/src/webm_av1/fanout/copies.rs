@@ -63,13 +63,8 @@ pub async fn export_av1_copies(
     progress: &mut dyn FnMut(&Progress) -> bool,
 ) -> Result<(Report, Vec<StagedMovie>)> {
     let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
-    let targets = if job.output.format == OutputFormat::Av1
-        && job.output.channels != Channels::Rgba
-        && !job.output.include_project_link
-        && !effectcraft_render::passes::is_deferred(job.accel)
-        && (job.options.storage.is_none() || !job.settings.storage_overflow)
-    {
-        super::file_targets(job, followers, job.settings.frame_count(comp), identical)
+    let targets = if job.output.format == OutputFormat::Av1 && job.output.channels != Channels::Rgba && !job.output.include_project_link {
+        super::targets(job, followers, job.settings.frame_count(comp), identical)
     } else {
         Vec::new()
     };

@@ -1,10 +1,10 @@
 # Shared rendering and packet reuse for AV1 WebM outputs
 
-Experimental and off by default. This produces separate WebM files. Segmentation and streaming manifests remain outside the exporter. The changes described here have had source review only. Throughput, memory use, output equivalence and decoded quality are unmeasured.
+Automatic for eligible modules in the native queue. This produces separate WebM files. Segmentation and streaming manifests remain outside the exporter. The changes described here have had source review only. Throughput, memory use, output equivalence and decoded quality are unmeasured.
 
 ## Queue setup
 
-Set `EFFECTCRAFT_AV1_LADDER=1` for a native software queue. Use adjacent AV1 WebM modules on one item, strict footage, Errors Only logging and fresh absolute paths in one directory. Keep the same clock, crop, channels, profile, keyframe interval and other video settings. RGB and alpha-only are eligible. Leave split output, Skip Existing, even groups, hardware encoding, GPU rendering, storage quotas and overflow folders off.
+Set `EFFECTCRAFT_AV1_LADDER=0` for the serial control. Use adjacent AV1 WebM modules on one item, strict footage, Errors Only logging and fresh absolute paths in one directory. Keep the same clock, crop, channels, profile, keyframe interval and other video settings. RGB and alpha-only are eligible. Leave split output, Skip Existing, even groups, hardware encoding, and active quota routing off. A synchronous compositor permits identical video packets only. Deferred accelerators run individually.
 
 | Video mode | What can vary |
 | --- | --- |
@@ -35,7 +35,7 @@ The first report counts staged outputs, outputs reusing AV1 packets, frame indic
 
 Matching sizes and active filters already share one pack across different rates. The remaining repeated work occurs across time. With a scaled follower, an A–B–A sequence used to draw A twice, resize it twice per distinct filter and pack it twice. The rate-only movie path has its own hold machinery.
 
-Set `EFFECTCRAFT_TESSERA_HOLDS=1` alongside the ladder switch to reuse complete packed inputs across intervening pictures. The same feature is included in `EFFECTCRAFT_TESSERA=1`. Set the holds switch to `0` for the control. The scaled path reports `ladder source draws` and `certified ladder returns`. An ordinary adjacent hold bypasses both counters. A certified return can also cover an adjacent frame that had no ordinary renderer key.
+Set `EFFECTCRAFT_TESSERA_HOLDS=1` for a native ladder to reuse complete packed inputs across intervening pictures. The same feature is included in `EFFECTCRAFT_TESSERA=1`. Set the holds switch to `0` for the control. The scaled path reports `ladder source draws` and `certified ladder returns`. An ordinary adjacent hold bypasses both counters. A certified return can also cover an adjacent frame that had no ordinary renderer key.
 
 The existing private-track proof compares generated CPU canvases at full resolution before output resizing. It requires a progressive, uncropped RGB job with an 8-bit project and render. A Main10 encoder can widen those inputs. Examples of refusals include visual footage, a deep source, expression-dependent transforms, motion blur on a participating layer and unproven matte dependencies. A qualifying audio-only layer keeps its own clock. On a refusal the ordinary draw path remains available.
 

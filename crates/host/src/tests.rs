@@ -788,3 +788,6 @@ fn a_zero_age_read_bypasses_a_fresh_reading_and_refreshes_it() {
     assert_eq!(super::cached_reading(&slot, t0, Duration::ZERO, || Some(4)), Some(4), "the CPU cap reads now, not admission's");
     assert_eq!(super::cached_reading(&slot, t0, ttl, || Some(0)), Some(4), "the next job's admission gets the newer reading");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod fanout;
