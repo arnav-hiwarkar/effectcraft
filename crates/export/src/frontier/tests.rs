@@ -22,6 +22,17 @@ fn run(
     predict: &mut dyn FnMut(Request<'_, '_>) -> Option<Forecast>,
     notify: &mut dyn FnMut(Event<'_>) -> bool,
 ) -> Outcome {
+    exercise(dir, delivery_cost, class, predict, notify, None)
+}
+
+fn exercise(
+    dir: &Path,
+    delivery_cost: Duration,
+    class: Class,
+    predict: &mut dyn FnMut(Request<'_, '_>) -> Option<Forecast>,
+    notify: &mut dyn FnMut(Event<'_>) -> bool,
+    audited_group_cap: Option<u64>,
+) -> Outcome {
     let mut project = Project::default();
     let rate = FrameRate::FPS_25;
     let comp = Comp::new(64, 64, rate, rate.tick_of(2));
@@ -47,10 +58,19 @@ fn run(
         },
     };
     let previews = (0..3).map(|index| pass(index, Duration::from_millis(1))).collect();
-    let shots = [0, 1].map(|i| Floor { frames: i..i + 1, class, missing_loss: 100, max_loss: 80 });
-    let groups = [1, 2].map(|end| GopCap { end, max_bits: 1000 });
-    let ranking = Ranking { shots: &shots, groups: &groups, video: Budget { max_bits: 2000, max_encode_us: 10_000_000 }, predict };
-    block_on(export_ranked_async(previews, pass(3, delivery_cost), ranking, WINDOW, &Cancellation::default(), notify))
+    let (missing_loss, max_loss) = if audited_group_cap.is_some() { (1_000_000_000, 500_000_000) } else { (100, 80) };
+    let shots = [0, 1].map(|i| Floor { frames: i..i + 1, class, missing_loss, max_loss });
+    let max_bits = audited_group_cap.unwrap_or(1000);
+    let groups = [1, 2].map(|end| GopCap { end, max_bits });
+    let ranking = Ranking { shots: &shots, groups: &groups, video: Budget { max_bits: 2 * max_bits, max_encode_us: 10_000_000 }, predict };
+    let delivery = pass(3, delivery_cost);
+    let cancel = Cancellation::default();
+    if audited_group_cap.is_some() {
+        let audit = super::Audit { cache_bytes: 1 << 20, max_error: &[255, 255] };
+        block_on(super::ranked::export_audited_async(previews, delivery, ranking, audit, WINDOW, &cancel, notify))
+    } else {
+        block_on(export_ranked_async(previews, delivery, ranking, WINDOW, &cancel, notify))
+    }
 }
 
 fn forecast(request: &Request<'_, '_>, losses: [u64; 2], seconds: u64) -> Forecast {
@@ -193,7 +213,17 @@ fn only_compatible_full_span_previews_supply_delivery_inputs() -> std::io::Resul
     let dir = tempfile::tempdir()?;
     let mut project = Project::default();
     let rate = FrameRate::FPS_25;
-    let comp = Comp::new(64, 64, rate, rate.tick_of(3));
+    let mut comp = Comp::new(64, 64, rate, rate.tick_of(3));
+    let item = project.add_item(
+        "Pulse",
+        Label::Sandstone,
+        None,
+        ItemKind::Solid(effectcraft_project::Solid { color: [1.0, 0.0, 0.0], width: 64, height: 64, pixel_aspect: 1.0 }),
+    );
+    let mut pulse = effectcraft_project::build::layer(&mut project, &comp, "Pulse", effectcraft_project::LayerSource::Solid { item }, (64, 64), None);
+    pulse.in_point = rate.tick_of(1);
+    pulse.out_point = rate.tick_of(2);
+    comp.layers.push(pulse);
     let id = project.add_item("Movie", Label::Sandstone, None, ItemKind::Comp(comp.into()));
     let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
     let footage = NoFootage;
@@ -226,6 +256,39 @@ fn only_compatible_full_span_previews_supply_delivery_inputs() -> std::io::Resul
         assert_eq!(final_movie.shared_frames, if reuse { final_movie.report.frames } else { 0 });
         let bytes = std::fs::read(&paths[1])?;
         assert_eq!(baseline.get_or_insert_with(|| bytes.clone()), &bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cheap_forecast_cannot_publish_an_over_cap_movie() -> std::io::Result<()> {
+    for cap in [1, 1_000_000] {
+        let dir = tempfile::tempdir()?;
+        let mut predict = |request: Request<'_, '_>| {
+            if request.index != 1 {
+                return None;
+            }
+            let mut prediction = forecast(&request, [0, 0], 1);
+            for curve in &mut prediction.curves {
+                curve.alternatives[0].estimated_gop_bits = vec![1];
+            }
+            Some(prediction)
+        };
+        let mut progress = false;
+        let mut notify = |event: Event<'_>| {
+            progress |= matches!(event, Event::Progress { .. });
+            true
+        };
+        let outcome = exercise(dir.path(), Duration::MAX, Class::Background, &mut predict, &mut notify, Some(cap));
+        assert!(progress && !outcome.delivery_fulfilled());
+        if cap == 1 {
+            assert!(matches!(outcome.status, Status::Failed(_)));
+            assert!(outcome.published.is_empty() && dir.path().read_dir()?.next().is_none());
+        } else {
+            assert!(matches!(outcome.status, Status::NotAdmitted { .. }));
+            assert!(matches!(outcome.published.as_slice(), [p] if p.observations.len() == 2 && p.observations.iter().all(|o| o.video_bits > 1)));
+            assert!(dir.path().join("fast.mp4").is_file());
+        }
     }
     Ok(())
 }

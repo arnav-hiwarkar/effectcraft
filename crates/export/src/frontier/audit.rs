@@ -212,3 +212,41 @@ impl Review<'_> {
         Ok(observations)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jnd::Class;
+
+    #[test]
+    fn padding_is_ignored_but_one_bad_chroma_sample_vetoes_the_shot() {
+        let mut sample = Observation::default();
+        let reference = [128; 4];
+        let mut chroma = [128, 128, 255, 128, 128];
+        assert!(sample.plane(&reference, &chroma, 2, 3, 0).is_ok());
+        chroma[4] += 1;
+        assert!(sample.plane(&reference, &chroma, 2, 3, 0).is_err());
+        assert!(sample.plane(&reference, &chroma[..4], 2, 3, 1).is_err());
+    }
+
+    #[test]
+    fn better_average_cannot_buy_a_local_regression() {
+        let floors = [0, 1].map(|start| Floor { frames: start..start + 1, class: Class::Background, max_loss: 90, missing_loss: 100 });
+        let previous = [Observation { loss: 30, peak_error: 3, video_bits: 64 }; 2];
+        let review = Review {
+            floors: &floors,
+            groups: &[],
+            budget: Budget { max_bits: 256, max_encode_us: 1000 },
+            limits: &[8, 8],
+            previous: Some(&previous),
+        };
+        let mut candidate = previous;
+        candidate[0].loss /= 2;
+        assert!(review.accept(&candidate).is_ok());
+        candidate[1].peak_error += 1;
+        assert!(review.accept(&candidate).is_err());
+        candidate[1] = previous[1];
+        candidate[1].loss += 1;
+        assert!(review.accept(&candidate).is_err());
+    }
+}
