@@ -510,7 +510,7 @@ fn composite_src(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, shape:
         return Some(());
     }
     if r.track_matte(ctx, layer).is_none() && !layer.preserve_transparency {
-        *canvas = place_src(e, r, ctx, layer, shape, src, canvas, layer.blend_mode, opacity, r.pipe().levels)?;
+        *canvas = place_uploaded(e, canvas, &src, &r.placement(ctx, layer, shape), layer.blend_mode, opacity, r.pipe().levels);
         return Some(());
     }
     let iso = isolate(e, (canvas.width, canvas.height), &src, &r.placement(ctx, layer, shape), 1.0);
@@ -567,33 +567,47 @@ fn draw_precomp(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas:
 fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut GpuImage) -> Option<()> {
     let opacity = r.layer_opacity(ctx, layer);
     let Some(foot) = r.adjustment_footprint(ctx, layer) else { return Some(()) };
-    let (w, h) = (canvas.width, canvas.height);
-    let matte = place(e, r, ctx, layer, &foot, &e.zeros(w, h), BlendMode::Normal, 1.0, None)?;
-    let matte = track_matte(e, r, ctx, layer, Window::full(matte), None, (w, h))?;
+    let size = (canvas.width, canvas.height);
+    let footprint = isolated_buf(e, r, ctx, layer, &foot, size, 1.0)?;
+    let matte = track_matte(e, r, ctx, layer, footprint, None, size)?;
+    // Use the CPU's pointwise proof. A blur or unknown GPU kernel can
+    // depend on pixels outside the footprint or on the full image size.
+    let small = u64::from(matte.img.width) * u64::from(matte.img.height) * 2 < u64::from(size.0) * u64::from(size.1);
+    let (mut below, origin) = if small && !layer.is_3d() && effectcraft_render::cache::pointwise(layer) {
+        let [x, y] = matte.origin;
+        log::trace!(target: "effectcraft_gpu", "pointwise adjustment {}x{} at {x},{y} on {size:?}", matte.img.width, matte.img.height);
+        (e.crop(canvas, i64::from(x), i64::from(y), matte.img.width, matte.img.height), matte.origin)
+    } else {
+        log::trace!(target: "effectcraft_gpu", "declined adjustment effect crop (large, 3D or nonlocal), using full {size:?}");
+        (canvas.clone(), [0, 0])
+    };
+    let (w, h) = (below.width, below.height);
+    let base = origin.map(|v| -f64::from(v));
     let pipe = r.pipe();
     // Effects run in the working space, not the linear blending space.
-    let below = match pipe.from_blend() {
-        Some(c) => ops::convert(e, canvas, &c),
-        None => canvas.clone(),
-    };
-    let mut fx = crate::effects::GpuFx::new(e, below, [0.0; 2], r.opts.scale, pipe.levels);
+    if let Some(c) = pipe.from_blend() {
+        below = ops::convert(e, &below, &c);
+    }
+    let mut fx = crate::effects::GpuFx::new(e, below, base, r.opts.scale, pipe.levels);
     r.run_effects_on(ctx, layer, true, &mut fx);
     let (mut adjusted, offset, _) = fx.finish()?;
     // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
-    if let Some((dx, dy)) = effectcraft_effects::adjustment_crop(offset, [0.0; 2], (adjusted.width, adjusted.height), (w, h)) {
+    if let Some((dx, dy)) = effectcraft_effects::adjustment_crop(offset, base, (adjusted.width, adjusted.height), (w, h)) {
         adjusted = e.crop(&adjusted, dx, dy, w, h);
     }
     if adjusted.width != w || adjusted.height != h {
-        return Some(());
+        log::trace!(target: "effectcraft_gpu", "adjustment geometry mismatch, declining GPU layer");
+        return None;
     }
     if let Some(c) = pipe.to_blend() {
         adjusted = ops::convert(e, &adjusted, &c);
     }
+    let adjusted = Window { img: adjusted, origin };
     *canvas = if layer.blend_mode == BlendMode::Normal {
-        ops::adjust_mix(e, canvas, &adjusted, &matte.img, opacity)
+        ops::adjust_mix(e, canvas, &adjusted, &matte, opacity)
     } else {
         // The adjusted comp is a layer in that mode over the comp below (#2618).
-        let iso = ops::matte(e, &Window::full(adjusted), &matte, effectcraft_project::MatteKind::Alpha);
+        let iso = ops::matte(e, &adjusted, &matte, effectcraft_project::MatteKind::Alpha);
         ops::blend_at(e, canvas, (&iso.img, iso.origin), layer.blend_mode, opacity, layer.id.0 as u32, None)
     };
     Some(())
@@ -749,44 +763,7 @@ fn average_samples(e: &mut Enc, backdrop: &GpuImage, samples: usize, draw: impl 
     acc
 }
 
-/// Draw a processed layer buffer onto `target` (transform, motion blur sub-samples), quantising
-/// the result to `levels` when set.
-#[allow(clippy::too_many_arguments)]
-fn place(
-    e: &mut Enc,
-    r: &Renderer,
-    ctx: &EvalCtx,
-    layer: &Layer,
-    buf: &Arc<Buf>,
-    target: &GpuImage,
-    mode: BlendMode,
-    opacity: f32,
-    levels: Option<f32>,
-) -> Option<GpuImage> {
-    if buf.img.is_empty() || opacity <= 0.0 {
-        return Some(target.clone());
-    }
-    let src = e.g.upload_buf(buf)?;
-    place_src(e, r, ctx, layer, buf, src, target, mode, opacity, levels)
-}
-
-/// [`place`] of a GPU image `src` shaped like `buf`.
-#[allow(clippy::too_many_arguments)]
-fn place_src(
-    e: &mut Enc,
-    r: &Renderer,
-    ctx: &EvalCtx,
-    layer: &Layer,
-    buf: &Buf,
-    src: GpuImage,
-    target: &GpuImage,
-    mode: BlendMode,
-    opacity: f32,
-    levels: Option<f32>,
-) -> Option<GpuImage> {
-    Some(place_uploaded(e, target, &src, &r.placement(ctx, layer, buf), mode, opacity, levels))
-}
-
+/// Draw an uploaded layer, quantising the result to `levels` when set.
 pub(crate) fn place_uploaded(
     e: &mut Enc,
     target: &GpuImage,

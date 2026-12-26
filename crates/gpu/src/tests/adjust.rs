@@ -1,13 +1,14 @@
 //! Adjustment layers on the GPU vs the CPU: GPU-only stacks (resident on the device), mixed
 //! stacks (CPU effects in between read back and upload), masks, opacity, colour management.
 
+use effectcraft_color::BlendMode;
 use effectcraft_keyframe::{ShapePath, Value};
 use effectcraft_project::build::{self, Ids};
 use effectcraft_project::{BitDepth, ColorSpace, MaskMode, MatteKind, TrackMatte};
 use effectcraft_render::{Backend, FxStep, FxTarget, RenderOpts, Renderer};
 use effectcraft_time::Tick;
 
-use crate::tests::{Pattern, Scene, c, check, compare_at, gpu, n, opts, set};
+use crate::tests::{Pattern, Scene, c, check, compare_at, gpu, n, opts, set, v3};
 
 fn adjustment_scene(depth: BitDepth, stack: &[(&str, Vec<(&str, Value)>)], masked: bool) -> Scene {
     let mut s = Scene::new(depth);
@@ -87,6 +88,44 @@ fn track_mattes_limit_gpu_adjustments_like_the_cpu() {
             adj.track_matte = Some(TrackMatte { layer: mid, kind });
             check(&format!("matted adjustment {kind:?} {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
         }
+    }
+}
+
+/// A dense blur must sample past the small footprint. A pointwise chain
+/// can run locally, even when the matte starts in a different workgroup.
+#[test]
+fn small_offset_adjustments_and_blur_halos_match_the_cpu() {
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        let mut s = Scene::new(depth);
+        let bg = s.footage(97, 61);
+        s.push(bg);
+        let mut mask = s.footage(13, 9);
+        mask.switches.video = false;
+        set(&mut mask, "transform/position", v3(61.25, 42.125));
+        let id = s.push(mask);
+        for (i, (x, y)) in [(94.25, 57.5), (70.0, 42.25), (45.0, 35.5), (33.5, 21.25), (65.25, 44.5)].into_iter().enumerate() {
+            let mut layer = s.solid([1.0; 3], 17, 11);
+            layer.switches.adjustment = true;
+            set(&mut layer, "transform/position", v3(x, y));
+            set(&mut layer, "transform/opacity", n(71.0));
+            if i == 1 {
+                layer.track_matte = Some(TrackMatte { layer: id, kind: MatteKind::LumaInverted });
+            }
+            if i == 2 {
+                layer.blend_mode = BlendMode::Screen;
+            }
+            s.effect(&mut layer, "ec.color.tint", &[("black", c(0.2, 0.0, 0.4)), ("amount", n(63.0))]);
+            s.effect(&mut layer, "ec.color.levels", &[("gamma", n(1.2))]);
+            s.push(layer);
+        }
+        check(&format!("small adjustments {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+
+        let mut blur = s.solid([1.0; 3], 12, 9);
+        blur.switches.adjustment = true;
+        set(&mut blur, "transform/position", v3(65.5, 44.0));
+        s.effect(&mut blur, "ec.blur.gaussian", &[("blurriness", n(9.0))]);
+        s.push(blur);
+        check(&format!("small adjustment with blur {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
     }
 }
 

@@ -44,9 +44,7 @@ mod nested;
 mod prefix;
 
 pub use across::FrameKeys;
-pub(crate) use damage::pointwise;
-pub use damage::pointwise_effect;
-pub use damage::{Damage, DrawnRects};
+pub use damage::{Damage, DrawnRects, pointwise, pointwise_effect};
 #[cfg(not(target_arch = "wasm32"))]
 pub use finished::QueueBlur;
 pub use prefix::EffectPlan;
