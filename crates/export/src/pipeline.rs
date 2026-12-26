@@ -5,6 +5,8 @@
 mod aperture;
 mod cards;
 mod crop_window;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod hevc_rows;
 mod limited;
 mod master;
 pub(crate) mod period;
@@ -646,9 +648,11 @@ pub(crate) struct Cx<'a> {
     sparse_tiles: bool,
     clip_crop: bool,
     cpu_sink: bool,
-    // Set only after the movie has selected the built-in encoder. An
-    // installed hardware provider may decline before the software attempt.
-    hevc_rows: std::sync::OnceLock<()>,
+    // An explicit switch precludes automatic admission. Otherwise only a
+    // selected software encoder may admit rows, including after a refusal.
+    hevc_rows: std::sync::OnceLock<bool>,
+    #[cfg(test)]
+    packed_row_frames: std::sync::atomic::AtomicUsize,
     gpu_fused_resize: bool,
     gpu_planar_resize: bool,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
@@ -840,6 +844,7 @@ impl<'a> Cx<'a> {
         for r in [crate::JobRenderer::Gpu, crate::JobRenderer::Cpu] {
             caches.of(r).set_gate(job.accel.and_then(|a| a.miss_gate()));
         }
+        let sink = std::env::var_os("EFFECTCRAFT_TESSERA_SINK");
         let cx = Cx {
             sequence_overlap: Default::default(),
             sequence_repeats: Default::default(),
@@ -877,8 +882,14 @@ impl<'a> Cx<'a> {
             exact_holds: crate::switch::Exact::Holds.on(),
             gpu_planar_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_PLANAR_RESIZE").is_ok_and(|v| v == "1"),
             gpu_fused_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_FUSED_RESIZE").is_ok_and(|v| v == "1"),
-            hevc_rows: Default::default(),
-            cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
+            hevc_rows: if sink.is_some() || std::env::var_os("EFFECTCRAFT_TESSERA").is_some_and(|v| v != "1") {
+                std::sync::OnceLock::from(false)
+            } else {
+                Default::default()
+            },
+            #[cfg(test)]
+            packed_row_frames: Default::default(),
+            cpu_sink: !cfg!(target_arch = "wasm32") && sink.is_some_and(|v| v == "1"),
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
@@ -1540,7 +1551,7 @@ impl<'a> Cx<'a> {
             let draw = |k, _| {
                 let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
                 self.drawn_noting(k, renderer, |r| {
-                    self.packed_with(r, t, to, |rows| if self.cpu_rows() { T::from_rows(input, rows, size) } else { None })
+                    self.packed_with(r, t, to, |rows| if self.cpu_rows() { self.pack_rows::<T>(input, rows, size) } else { None })
                 })
             };
             let px = self.render_frames(vec![first], draw, |_, px| px.unwrap_or_else(|bytes| T::from_bytes(input, bytes, size))).pop()?;
@@ -1674,7 +1685,7 @@ impl<'a> Cx<'a> {
                             }
                             self.packed_with(r, t, self.pack(comp, channels), |rows| {
                                 if self.cpu_rows() && channels == Channels::Rgb && on == crate::JobRenderer::Cpu {
-                                    T::from_rows(input, rows, (w, h))
+                                    self.pack_rows::<T>(input, rows, (w, h))
                                 } else {
                                     None
                                 }
@@ -2678,7 +2689,7 @@ impl<'a> Cx<'a> {
             if !self.cpu_rows() {
                 return None;
             }
-            match Pixels::from_rows(Input::Yuv420(to), rows, (comp.width, comp.height))? {
+            match self.pack_rows::<Pixels>(Input::Yuv420(to), rows, (comp.width, comp.height))? {
                 Pixels::Yuv420(_, planes) => Some(planes),
                 _ => None,
             }
@@ -2851,12 +2862,19 @@ impl<'a> Cx<'a> {
             && size.1.is_multiple_of(2)
             && size == self.settings.output_size(comp)
         {
-            let _ = self.hevc_rows.set(());
+            let _ = self.hevc_rows.set(true);
         }
     }
 
     fn cpu_rows(&self) -> bool {
-        self.cpu_sink || self.hevc_rows.get().is_some()
+        self.cpu_sink || self.hevc_rows.get() == Some(&true)
+    }
+
+    fn pack_rows<T: Picture>(&self, input: T::Packing, rows: &effectcraft_render::ByteRows<'_>, size: (u32, u32)) -> Option<T> {
+        let picture = T::from_rows(input, rows, size)?;
+        #[cfg(test)]
+        self.packed_row_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(picture)
     }
 
     /// Admit only a settled CPU job. Leave Auto measurements, deferred passes,
@@ -2903,10 +2921,10 @@ impl<'a> Cx<'a> {
             let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
             return self.drawn_noting(k, &renderer, |r| {
                 if let Some(hit) = self.preview(r, t) {
-                    let pixels = hit.packed_with(Pack::Over(comp.background), |rows| Pixels::from_rows(input, rows, size));
+                    let pixels = hit.packed_with(Pack::Over(comp.background), |rows| self.pack_rows::<Pixels>(input, rows, size));
                     return Ok(pixels.unwrap_or_else(|rgba| Pixels::from_bytes(input, rgba, size)));
                 }
-                r.comp_frame_cpu_over_with(self.job.comp, t, comp.background, |rows| Pixels::from_rows(input, rows, size))
+                r.comp_frame_cpu_over_with(self.job.comp, t, comp.background, |rows| self.pack_rows::<Pixels>(input, rows, size))
             }).map_err(Sample::Full);
         }
         Err(effectcraft_render::passes::block_on(self.render_sample(comp, k, on)))
@@ -5594,6 +5612,7 @@ mod tests {
             // Exercise both real movie schedules without the experimental
             // sink switch. Codec padding must not admit a mismatched grid.
             cx.cpu_sink = false;
+            cx.hevc_rows = Default::default();
             #[cfg(not(target_arch = "wasm32"))]
             {
                 use effectcraft_render::passes::block_on;
