@@ -947,7 +947,8 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         }
         let part = runs.next(i);
         if let Some(unit) = part.unit {
-            for p in &unit.packets {
+            let mut advanced = 0;
+            for (index, p) in unit.packets.iter().enumerate() {
                 // The sound that came before it when it was made comes before it now. (What was
                 // last in a shorter output need not be last in this one.)
                 let taken = if p.after == u32::MAX { part.end } else { (part.start + u64::from(p.after)).saturating_sub(1) };
@@ -956,8 +957,14 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                     let sample = WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.offset, is_sync: p.key };
                     mux.write_sample(vt, sample).map_err(mux_err)
                 })?;
+                // A complete cached stream may be much longer than a GOP.
+                let written = index as u64 + 1;
+                if written - advanced == 64 && i + written < part.end {
+                    st.advance(written - advanced)?;
+                    advanced = written;
+                }
             }
-            st.advance(part.end - i)?;
+            st.advance(part.end - i - advanced)?;
             i = part.end;
             continue;
         }

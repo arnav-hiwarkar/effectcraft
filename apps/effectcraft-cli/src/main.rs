@@ -135,7 +135,8 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            --allow-missing: render an item whose footage is missing or unreadable
                                            anyway (it fails with exit 1 otherwise)
                                            --disk-cache: keep rendered layers and encoded frames in DIR, so
-                                           the next render with it takes what did not change from there
+                                           the next render can reuse unchanged pictures. Bitrate-controlled
+                                           video (including H.264) is reused only as a complete stream.
                                            --progress: progress lines on stderr when it is not a terminal
                                            (progress <frames done> <total> <seconds elapsed> <seconds left|->)
                                            Counts frames per output across the queue and seconds since job start.

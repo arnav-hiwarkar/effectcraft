@@ -150,7 +150,7 @@ impl FileExporter {
                 },
                 nested_switches: job.nested_switches,
             };
-            match effectcraft_export::export_async(&j, &mut |p| progress(p.done, p.total)).await {
+            match effectcraft_export::export_continuous_async(&j, &mut |p| progress(p.done, p.total)).await {
                 Ok(r) => Ok(ExportResult {
                     path: r.path,
                     frames: r.frames,
