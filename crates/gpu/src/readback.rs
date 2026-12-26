@@ -14,7 +14,8 @@ type Done = Box<dyn FnOnce(Result<Vec<u8>, Error>) + Send>;
 const TIMED_OUT: &str = "GPU readback timed out; context retired";
 
 struct Entry {
-    deadline: web_time::Instant,
+    // Native lookahead can finish before anyone waits. Only the wait has a deadline.
+    deadline: Option<web_time::Instant>,
     done: Done,
 }
 #[derive(Default)]
@@ -48,7 +49,7 @@ pub(crate) struct Readbacks(Arc<Inner>);
 fn expire_locked(s: &mut State, now: web_time::Instant) -> Option<Vec<Entry>> {
     // Decide and drain atomically: a cancelled old deadline must not retire
     // a newer request inserted between the deadline check and retirement.
-    if s.retired.is_some() || !s.pending.values().any(|e| now >= e.deadline) {
+    if s.retired.is_some() || !s.pending.values().any(|e| e.deadline.is_some_and(|at| now >= at)) {
         return None;
     }
     s.retired = Some(TIMED_OUT.to_string());
@@ -67,7 +68,7 @@ fn run_deadlines(inner: &Inner) {
             return;
         }
         let now = web_time::Instant::now();
-        match s.pending.values().map(|e| e.deadline).min() {
+        match s.pending.values().filter_map(|e| e.deadline).min() {
             None => s = inner.wake.wait(s).unwrap_or_else(std::sync::PoisonError::into_inner),
             Some(deadline) if deadline > now => {
                 s = inner.wake.wait_timeout(s, deadline - now).unwrap_or_else(std::sync::PoisonError::into_inner).0;
@@ -88,6 +89,7 @@ fn run_deadlines(inner: &Inner) {
         }
     }
 }
+#[derive(Clone)]
 pub(crate) struct Ticket {
     owner: Weak<Readbacks>,
     id: u64,
@@ -226,6 +228,21 @@ impl Readbacks {
     }
 
     pub(crate) fn start(self: &Arc<Self>, done: impl FnOnce(Result<Vec<u8>, Error>) + wgpu::WasmNotSend + 'static) -> Result<Ticket, Error> {
+        self.register(done, Some(web_time::Instant::now() + TIMEOUT))
+    }
+
+    /// Register cancellation and device loss at submission, without charging time spent
+    /// recording other frames or encoding against this map's wait.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn queue(self: &Arc<Self>, done: impl FnOnce(Result<Vec<u8>, Error>) + Send + 'static) -> Result<Ticket, Error> {
+        self.register(done, None)
+    }
+
+    fn register(
+        self: &Arc<Self>,
+        done: impl FnOnce(Result<Vec<u8>, Error>) + wgpu::WasmNotSend + 'static,
+        deadline: Option<web_time::Instant>,
+    ) -> Result<Ticket, Error> {
         let mut done: Option<Done> = Some(Box::new(done));
         let result = {
             let mut s = self.0.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -236,7 +253,7 @@ impl Readbacks {
             } else if let Some(id) = s.next.checked_add(1) {
                 s.next = id;
                 if let Some(done) = done.take() {
-                    s.pending.insert(id, Entry { deadline: web_time::Instant::now() + TIMEOUT, done });
+                    s.pending.insert(id, Entry { deadline, done });
                 }
                 Ok(Ticket { owner: Arc::downgrade(self), id })
             } else {
@@ -248,7 +265,7 @@ impl Readbacks {
         {
             notify(done, Err(e.clone()));
         }
-        if result.is_ok() {
+        if result.is_ok() && deadline.is_some() {
             // The worker may be asleep with nothing pending: this is its new earliest deadline.
             self.poke();
             #[cfg(target_arch = "wasm32")]
@@ -264,7 +281,7 @@ impl Readbacks {
             if s.timer_armed || s.retired.is_some() {
                 return;
             }
-            let Some(deadline) = s.pending.values().map(|e| e.deadline).min() else {
+            let Some(deadline) = s.pending.values().filter_map(|e| e.deadline).min() else {
                 return;
             };
             s.timer_armed = true;
@@ -321,7 +338,7 @@ impl Readbacks {
         {
             let mut s = self.0.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             for entry in s.pending.values_mut() {
-                entry.deadline = deadline;
+                entry.deadline = Some(deadline);
             }
         }
         self.poke();
@@ -363,6 +380,16 @@ impl Layout {
 }
 
 impl Ticket {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn begin_wait(&self) {
+        let Some(me) = self.owner.upgrade() else { return };
+        let mut state = me.0.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = state.pending.get_mut(&self.id) {
+            entry.deadline.get_or_insert_with(|| web_time::Instant::now() + TIMEOUT);
+            me.poke();
+        }
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.owner.upgrade().is_some_and(|me| me.0.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pending.contains_key(&self.id))
     }
@@ -488,6 +515,22 @@ pub(crate) fn rows<T: bytemuck::Pod>(view: &[u8], row: usize, stride: usize, hei
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn queued_maps_only_time_out_while_waiting() {
+        let me = Readbacks::new().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ticket = me.queue(move |r| tx.send(r).unwrap()).unwrap();
+        let later = || web_time::Instant::now() + TIMEOUT + TIMEOUT;
+        me.expire(later());
+        assert!(ticket.active());
+        ticket.begin_wait();
+        me.expire(later());
+        assert!(rx.recv().unwrap().is_err());
+        ticket.complete(Ok(vec![]));
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn polling_panic_retires_context_and_settles_readbacks_once() {

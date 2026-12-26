@@ -434,7 +434,7 @@ impl Accelerator for Gpu {
             yuv::start(&mut e, yp, &img, bg, to)?
         };
         Some(Pending420::new(move || {
-            let planes = planes.finish(&self.ctx)?;
+            let planes = planes.finish()?;
             // A device fault seen while the frame recorded makes the planes untrustworthy.
             self.ctx.check_health().ok()?;
             Some(planes)
