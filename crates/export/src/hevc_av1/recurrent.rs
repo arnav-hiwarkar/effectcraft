@@ -27,7 +27,9 @@ impl GopCache {
     /// background, spend at most two more exact comparisons per input.
     pub(super) fn recurrent(&self, p: &Planes<u16>, probe: Probe) -> Option<&CachedFrame> {
         let (last, older) = self.frames.split_last()?;
-        let mut candidates = older.iter().rev().filter(|f| f.probe == probe && !f.same_picture(last));
+        let mut candidates = older.iter().rev().filter(|f| {
+            f.probe == probe && !f.same_picture(last) && f.changes.as_ref().is_none_or(|changes| changes.possible(p))
+        });
         let first = candidates.next()?;
         if first.matches(p) {
             return Some(first);
@@ -92,7 +94,9 @@ mod tests {
         let encoder = movie();
         let mut cache = GopCache::new(encoder.enc.config(), 18).unwrap();
         let base = input(96);
-        for (i, pulse) in [0, 1, 2, 1, 3, 2].into_iter().enumerate() {
+        // At the final slot, two other patches plus the immediate
+        // predecessor all have the same edge and midpoint samples.
+        for (i, pulse) in [0, 1, 2, 3, 4, 1].into_iter().enumerate() {
             let mut p = base.clone();
             p.v[17] += pulse;
             assert!(Probe::read(&base) == Probe::read(&p));
@@ -100,8 +104,7 @@ mod tests {
             assert!(cache.remember(HevcPlanes::Borrowed(&p), &packet, 3 * FULL, None));
             assert!(cache.frames[i].matches(&p));
         }
-        assert!(cache.frames[1].same_picture(&cache.frames[3]));
-        assert!(cache.frames[2].same_picture(&cache.frames[5]));
+        assert!(cache.frames[1].same_picture(&cache.frames[5]));
         assert!(!cache.frames[1].same_picture(&cache.frames[4]));
     }
 
