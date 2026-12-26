@@ -173,9 +173,12 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            Linux kvazaar-intra@sha256:HEX requires --keyint 1 and requests
                                            experimental ultrafast all-intra HEVC for proxies. Output bytes may change.
                                            Linux kvazaar-holds@sha256:HEX requires --keyint 1 and HEVC quality mode.
-                                           It reuses independent fixed-QP pictures for identical consecutive inputs.
+                                           It can reuse up to two exact input states as independent fixed-QP pictures.
                                            Linux svt-av1-grain8@sha256:HEX requests experimental denoise and
                                            AV1 film grain for noisy footage. This changes pixels and encoded bytes.
+                                           Linux svt-av1-scene-grain@sha256:HEX estimates one denoise level
+                                           from a noisy shot's first frame. It changes pixels. Weak evidence
+                                           falls back before dispatch. See timing.encoder for the requested level.
                                            Linux aom-av1-luma-grain@sha256:HEX requests added AV1 luma grain
                                            for clean masters. It changes displayed pixels and keeps all effects.
                                            Add -intent to the API name (e.g. vt-intent) to try an uncalibrated

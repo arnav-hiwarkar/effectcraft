@@ -419,8 +419,8 @@ pub struct VideoHelper<'a> {
     last_pressure: Option<(u64, String)>,
     bridge: Option<BridgeReceipt>,
     nvenc_trial: Option<std::ffi::OsString>,
-    nvenc_tail: Option<String>,
     vt_sparse_input: bool,
+    nvenc_tail: Option<String>,
     devices: Vec<Device>,
     version: String,
     opts: Options,
@@ -485,9 +485,9 @@ impl<'a> VideoHelper<'a> {
             return Err(VideoError::Request("no time left to start the video helper".into()));
         }
         let nvenc_trial = isolation::setting(&cmd, "EFFECTCRAFT_NVENC_TRIAL");
-        let nvenc_tail = cmd.get_args().find_map(|arg| arg.to_str()?.strip_prefix("--nvenc-tail=").map(str::to_owned));
         let vt_depth = vt_layout::Depth::from_command(&cmd);
         let vt_sparse_input = isolation::setting(&cmd, "EFFECTCRAFT_VT_SPARSE_INPUT").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let nvenc_tail = cmd.get_args().find_map(|arg| arg.to_str()?.strip_prefix("--nvenc-tail=").map(str::to_owned));
         let conn = spawn(&mut cmd).map_err(VideoError::Request)?;
         let first = NEXT_JOB.load(std::sync::atomic::Ordering::Relaxed);
         let shared = Some(Shared { exchange, file });
@@ -505,8 +505,8 @@ impl<'a> VideoHelper<'a> {
             last_pressure: None,
             bridge: None,
             nvenc_trial,
-            nvenc_tail,
             vt_sparse_input,
+            nvenc_tail,
             devices: vec![],
             version: String::new(),
             opts,
@@ -741,6 +741,9 @@ impl<'a> VideoHelper<'a> {
             );
         }
         self.start_by = None;
+        let tuned_amf_qsv = hardware
+            && patch_api
+            && opened.bridge.as_ref().is_some_and(|b| b.requested_mode.is_some() && b.provider.eq_ignore_ascii_case(&p.device));
         let sparse = if self.vt_sparse_input && videotoolbox && hardware && surface && in_len >= 1 << 20 {
             slots.iter().map(|_| sparse::Slot::default()).collect()
         } else {
@@ -751,14 +754,15 @@ impl<'a> VideoHelper<'a> {
             JobState {
                 sparse,
                 elided_bytes: 0,
-                pressure: (videotoolbox && hardware && reorder == 0).then(pressure::Observed::default),
+                pressure: if tuned_amf_qsv {
+                    Some(pressure::Observed::amf_qsv())
+                } else {
+                    (videotoolbox && hardware && reorder == 0).then(pressure::Observed::default)
+                },
                 picture,
                 surface,
                 repeat_surface,
-                surface_patch: repeat_surface
-                    && hardware
-                    && patch_api
-                    && opened.bridge.as_ref().is_some_and(|b| b.surface_patch_v1 && b.requested_mode.is_some() && b.provider.eq_ignore_ascii_case(&p.device)),
+                surface_patch: repeat_surface && tuned_amf_qsv && opened.bridge.as_ref().is_some_and(|b| b.surface_patch_v1),
                 previous_surface: None,
                 slots,
                 flush,
@@ -861,6 +865,7 @@ impl<'a> VideoHelper<'a> {
         };
         let surface = matches!(input, Input::Surface(_) | Input::Repeat(_) | Input::Patch { .. });
         let upload = !matches!(input, Input::Repeat(_));
+        let dependent = matches!(input, Input::Repeat(_) | Input::Patch { .. });
         let start = Instant::now();
         let sent = self.write_picture(job, frame, slot, input).and_then(|(request, written)| {
             if upload && let Some(st) = self.state.get_mut(&job) {
@@ -877,6 +882,9 @@ impl<'a> VideoHelper<'a> {
         }
         sent?;
         if let Some(st) = self.state.get_mut(&job) {
+            if dependent && let Some(observed) = &mut st.pressure {
+                observed.dependent_input();
+            }
             st.previous_surface = (surface && st.repeat_surface).then_some(frame);
             st.sent.push_back(Instant::now());
         }

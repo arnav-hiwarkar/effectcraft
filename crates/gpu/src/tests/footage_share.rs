@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use effectcraft_render::disk_cache::Frame8;
+
 use super::*;
 use crate::walk::SHARED_PICTURES;
 
@@ -261,4 +263,97 @@ fn staging_uploads_keep_pixels_and_reuse_buffers() {
     assert!(e.download(&up).expect("readback").data == img.data);
     let again = g.ctx.upload_image(&img).expect("upload after a clear");
     assert!(e.download(&again).expect("readback").data == img.data);
+}
+
+struct Movie(Arc<Frame8>);
+
+impl FootageSource for Movie {
+    fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+        let data = self.0.rgba.as_chunks::<4>().0.iter().copied().map(effectcraft_raster::expand_u8).collect();
+        Some(Arc::new(Image { width: self.0.width, height: self.0.height, data }))
+    }
+
+    fn frame8(&self, _: ItemId, _: &Footage, _: Tick, size: Option<(u32, u32)>, _: effectcraft_render::FloatCurve) -> Option<Arc<Frame8>> {
+        size.is_none().then(|| self.0.clone())
+    }
+}
+
+#[test]
+fn movie_levels_recover_every_code_and_only_share_within_the_encoder() {
+    use crate::context::Enc;
+
+    let Some(g) = gpu() else { return };
+    let (width, height) = (257, 3);
+    let rgba = (0..width * height)
+        .flat_map(|i| {
+            let c = i as u8;
+            if i < width { [c, 255 - c, c / 2, 255] } else { [c, c / 2, 0, c] }
+        })
+        .collect();
+    let src = Movie(Arc::new(Frame8 { width, height, rgba }));
+    let expected: Vec<_> = src.0.rgba.as_chunks::<4>().0.iter().copied().map(effectcraft_raster::expand_u8).collect();
+    let mut e = Enc::new(&g.ctx);
+    let first = e.upload_levels(&src.0.clone()).unwrap();
+    assert_eq!(first.texture, e.upload_levels(&src.0).unwrap().texture);
+    // Finish another encoder first. It cannot rely on the first one's pending expansion.
+    let mut second = Enc::new(&g.ctx);
+    let independent = second.upload_levels(&src.0).unwrap();
+    assert_ne!(first.texture, independent.texture);
+    assert_eq!(second.download(&independent).unwrap().data, expected);
+    let next = Arc::new(Frame8 { width, height, rgba: vec![0; src.0.rgba.len()] });
+    let replacement = e.upload_levels(&next).unwrap();
+    assert_eq!(e.download(&replacement).unwrap(), Image::new(width, height));
+    assert_eq!(e.download(&first).unwrap().data, expected);
+    assert!(e.upload_levels(&Arc::new(Frame8 { width, height, rgba: vec![0; 4] })).is_none());
+}
+
+/// An odd-sized movie appears below, inside and above a resident stack. The last layer
+/// is eligible for composition inside the movie packer on hardware.
+#[test]
+fn byte_movie_layers_share_one_upload_through_effects_and_export() {
+    use effectcraft_raster::yuv::{Codes420, Yuv420};
+    use effectcraft_render::Accelerator;
+    use std::sync::atomic::Ordering;
+
+    let Some(g) = gpu() else { return };
+    let (mut s, fid) = shared_scene(BitDepth::Bpc8, 1);
+    let ItemKind::Footage(f) = &mut s.p.item_mut(fid).unwrap().kind else { panic!("footage") };
+    f.kind = FootageKind::Video;
+    f.path = "movie.mov".into();
+    let rgba = pattern(11, 97, 61).data.into_iter().flat_map(effectcraft_raster::quantize_px_u8).collect();
+    let src = Movie(Arc::new(Frame8 { width: 97, height: 61, rgba }));
+    for graded in [true, false] {
+        let mut l = build::layer(&mut s.p, &s.comp, "Movie", LayerSource::Footage { item: fid }, (97, 61), None);
+        if graded {
+            set(&mut l, "transform/position", v3(31.0, 29.0));
+            if g.ctx.has_kernel("pointwise") {
+                s.effect(&mut l, "ec.channel.invert", &[]);
+            }
+        }
+        set(&mut l, "transform/opacity", Value::Scalar(61.0));
+        s.push(l);
+    }
+    let mut r = Renderer::new(&s.p, &src, RenderOpts { backend: Backend::Gpu, ..opts() });
+    r.accel = Some(g);
+    let bytes = src.0.rgba.len() as u64;
+    let before = g.ctx.transfer_stats();
+    let image = g.render(&r, s.cid, Tick::ZERO).unwrap();
+    let after = g.ctx.transfer_stats();
+    assert_eq!((after.uploads - before.uploads, after.upload_bytes - before.upload_bytes), (1, bytes));
+    SHARED_PICTURES.store(false, Ordering::Relaxed);
+    let reference = g.render(&r, s.cid, Tick::ZERO);
+    SHARED_PICTURES.store(true, Ordering::Relaxed);
+    assert_eq!(g.ctx.transfer_stats().upload_bytes - after.upload_bytes, bytes * 4 * 3);
+    assert_eq!(image, reference.unwrap());
+
+    for codes in [Codes420::Eight, Codes420::Ten] {
+        let pack = || g.comp_frame_yuv420(&r, s.cid, Tick::ZERO, [0.1; 3], Yuv420 { codes, dither: false }).and_then(|p| p.finish());
+        let before = g.ctx.transfer_stats();
+        let movie = pack().unwrap();
+        assert_eq!(g.ctx.transfer_stats().upload_bytes - before.upload_bytes, bytes);
+        SHARED_PICTURES.store(false, Ordering::Relaxed);
+        let reference = pack();
+        SHARED_PICTURES.store(true, Ordering::Relaxed);
+        assert_eq!(movie, reference.unwrap());
+    }
 }

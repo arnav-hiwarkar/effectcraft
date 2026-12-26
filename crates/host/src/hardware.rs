@@ -144,6 +144,7 @@ impl VideoAdapter {
         let known = [
             "svt-av1",
             "svt-av1-grain8",
+            "svt-av1-scene-grain",
             "aom-av1",
             "aom-av1-luma-grain",
             "aom-av1-rt10",
@@ -164,6 +165,7 @@ impl VideoAdapter {
             "svt-shm-p4",
             "svt-shm-p6",
             "svt-shm-p8",
+            "svt-shm-p8-hold",
             "svt-shm-p10",
         ]
         .iter()
@@ -311,7 +313,7 @@ impl std::str::FromStr for VideoAdapter {
             VideoProvider::VideoToolbox
         } else {
             VideoProvider::advertised(api).ok_or(
-                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, aom-av1, aom-av1-luma-grain, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, aom-av1-sr9..16, aom-av1-rt8-screen, aom-av1-rt10-screen, aom-av1-rt10-auto, aom-av1-good6-screen, kvazaar, kvazaar-screen, kvazaar-screen-loop, kvazaar-intra, kvazaar-holds, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
+                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, svt-av1-scene-grain, aom-av1, aom-av1-luma-grain, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, aom-av1-sr9..16, aom-av1-rt8-screen, aom-av1-rt10-screen, aom-av1-rt10-auto, aom-av1-good6-screen, kvazaar, kvazaar-screen, kvazaar-screen-loop, kvazaar-intra, kvazaar-holds, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
             )?
         };
         if provider == VideoProvider::MediaFoundation {
@@ -415,8 +417,10 @@ impl HardwareVideo for VideoHelperEncoder {
 }
 
 #[derive(Clone, Copy)]
-struct SceneHints {
-    nvenc: nvenc::Launch,
+struct SceneHints<'a> {
+    one_picture: &'a dyn Fn(Duration) -> bool,
+    nvenc: nvenc::Scene,
+    tail: &'a dyn Fn(Duration) -> u64,
     #[cfg(target_os = "linux")]
     graphics: bool,
 }
@@ -467,6 +471,13 @@ impl VideoHelperEncoder {
                 break;
             }
             let by = now + budget;
+            let hints = SceneHints {
+                nvenc: scene,
+                tail,
+                one_picture,
+                #[cfg(target_os = "linux")]
+                graphics: _graphics,
+            };
             if adapter.movie_hold {
                 let vaapi = adapter.provider == Some(VideoProvider::Vaapi);
                 let api = if vaapi { "VAAPI" } else { "MF" };
@@ -479,7 +490,7 @@ impl VideoHelperEncoder {
                     declined.push(format!("{api} hold requires 2 to 600 supported H.264 or HEVC bitrate frames"));
                     continue;
                 }
-                if !one_picture(by.saturating_duration_since(Instant::now())) {
+                if !(hints.one_picture)(by.saturating_duration_since(Instant::now())) {
                     declined.push(format!("{api} hold could not establish one static CPU picture"));
                     continue;
                 }
@@ -490,16 +501,7 @@ impl VideoHelperEncoder {
                 }
             }
             let earlier = if declined.is_empty() { String::new() } else { format!(", earlier attempts declined ({})", declined.join(", ")) };
-            let launch = nvenc::Launch::choose(adapter, r, scene, tail, by);
-            running(stop)?;
-            let result = launch.and_then(|nvenc| {
-                let hints = SceneHints {
-                    nvenc,
-                    #[cfg(target_os = "linux")]
-                    graphics: _graphics,
-                };
-                self.try_any(adapter, r, by, stop, &earlier, hints)
-            });
+            let result = self.try_any(adapter, r, by, stop, &earlier, hints);
             running(stop)?;
             match result {
                 Ok(job) => return Ok(job),
@@ -522,13 +524,15 @@ impl VideoHelperEncoder {
         by: Instant,
         stop: Option<&'a AtomicBool>,
         earlier: &str,
-        hints: SceneHints,
+        hints: SceneHints<'_>,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         #[cfg(target_os = "linux")]
         if let Some(software) = &adapter.software {
-            return software.open(r, by, stop, earlier, hints.graphics);
+            return software.open(r, by, stop, earlier, hints.graphics, hints.one_picture);
         }
-        let mut job = self.try_adapter(adapter, r, by, stop, hints.nvenc)?;
+        let launch = nvenc::Launch::choose(adapter, r, hints.nvenc, hints.tail, by)?;
+        running(stop)?;
+        let mut job = self.try_adapter(adapter, r, by, stop, launch)?;
         if let Some(trial) = adapter.intel {
             let receipt = job.opened.bridge.as_ref().and_then(|b| b.requested_intel.as_deref());
             let detail = trial

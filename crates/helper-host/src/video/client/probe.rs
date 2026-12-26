@@ -152,6 +152,16 @@ pub(super) fn claims_bridge(json: &str) -> bool {
 }
 
 impl Opened {
+    pub(super) fn flush_reuse_bytes(&self, p: &EncodeParams, depth: u8) -> Option<u64> {
+        let bridge = self.bridge.as_ref()?;
+        let bytes = bridge.flush_reuse_bytes?;
+        if !bridge.matches_session(&p.device, &p.profile, depth) {
+            return None;
+        }
+        self.live_packets(&p.device, p)?;
+        Some(bytes)
+    }
+
     pub(super) fn matches_nvenc_tail(&self, requested: Option<&str>, p: &EncodeParams, depth: u8) -> bool {
         let reported = self.bridge.as_ref().and_then(|bridge| bridge.nvenc_tail.as_ref());
         match (requested, reported) {
@@ -185,16 +195,6 @@ impl Opened {
             return None;
         }
         Some(("VBR", self.live_packets("nvenc", p)?))
-    }
-
-    pub(super) fn flush_reuse_bytes(&self, p: &EncodeParams, depth: u8) -> Option<u64> {
-        let bridge = self.bridge.as_ref()?;
-        let bytes = bridge.flush_reuse_bytes?;
-        if !bridge.matches_session(&p.device, &p.profile, depth) {
-            return None;
-        }
-        self.live_packets(&p.device, p)?;
-        Some(bytes)
     }
 
     pub(super) fn matches_nvenc_cq(&self, target: Option<NvencCq>, p: &EncodeParams, depth: u8) -> bool {

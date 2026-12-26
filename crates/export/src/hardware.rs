@@ -17,7 +17,7 @@ mod planar;
 pub(crate) use obu::next as next_obu;
 
 pub use hevc_order::HevcOrder;
-pub use planar::SharedI420;
+pub use planar::{SharedI420, WeakI420};
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -312,6 +312,11 @@ pub trait HardwareJob: Send {
     fn av1_film_grain(&self) -> bool {
         false
     }
+    /// Denoise control requested from measured scene noise, available after
+    /// submission. Neither per-frame grain syntax nor a quality readback.
+    fn av1_scene_grain_level(&self) -> Option<u8> {
+        None
+    }
     /// Explicit fixed horizontal AV1 coding scale, never inferred from output.
     fn av1_superres_denom(&self) -> Option<u8> {
         None
@@ -588,7 +593,7 @@ impl InputTraffic {
         }
         let shared = self.shared_i420.load(Ordering::Relaxed);
         if shared != 0 {
-            summary.push_str(&format!(", {shared} shared I420 inputs ({} staging bytes avoided, pipe transfer remains)", u128::from(shared) * bytes));
+            summary.push_str(&format!(", {shared} shared I420 inputs ({} shared bytes, pipe traffic depends on replay)", u128::from(shared) * bytes));
         }
         if mapped != 0 {
             summary.push_str(&format!(", {mapped} from GPU mappings ({} bytes borrowed, helper transfer remains)", u128::from(mapped) * bytes));
@@ -827,6 +832,11 @@ impl Hardware<'_> {
                             return Err("invalid fixed-QP IDR reuse count".into());
                         }
                         observed.push_str(&format!(", helper reported {reused} repeated IDRs served without encoding"));
+                    }
+                    if self.job.av1_film_grain()
+                        && let Some(level) = self.job.av1_scene_grain_level()
+                    {
+                        observed.push_str(&format!(", first-picture estimate requested film grain denoise level {level}"));
                     }
                     if let Some(groups) = self.job.replayed_groups() {
                         let period = self.samples.keyint as u64;
