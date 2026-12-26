@@ -102,6 +102,13 @@ pub trait Accelerator: Send + Sync {
     fn comp_frame_yuv420(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _bg: [f32; 3], _to: Yuv420) -> Option<Pending420<'_>> {
         None
     }
+    /// Like [`Self::comp_frame_yuv420`], but composite in float and convert directly to
+    /// limited-range BT.709 4:2:0 without RGB8 rounding or dither. Return low-aligned ten-bit
+    /// words (Y 64–940, U/V 64–960), within one code of the CPU float conversion. A backend
+    /// supporting only the byte RGB route must decline, even if it can write ten-bit words.
+    fn comp_frame_main10(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _bg: [f32; 3]) -> Option<Pending420<'_>> {
+        None
+    }
     /// The accelerator implements effect `id` with the CPU effect's semantics.
     fn supports_effect(&self, id: &str) -> bool;
     /// Run a chain of supported effects on `buf`, clamping and quantising to `levels` after

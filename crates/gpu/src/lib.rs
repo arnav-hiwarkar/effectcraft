@@ -426,27 +426,11 @@ impl Accelerator for Gpu {
     }
 
     fn comp_frame_yuv420(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], to: Yuv420) -> Option<Pending420<'_>> {
-        self.ctx.check_health().ok()?;
-        // The encoder expects the full frame dimensions, including both chroma planes.
-        if r.opts.roi.is_some() || !self.ctx.can_readback() || self.ctx.deferred.is_some() {
-            return None;
-        }
-        // Sizes the kernel can't take fall back before any GPU work, not after a render.
-        let (w, h) = walk::frame_size(r, comp, t)?;
-        yuv::Layout::new(w, h, to, &self.ctx.device.limits())?;
-        let yp = self.ctx.yuv_pipe()?;
-        // The encoder goes before the wait: its textures return to the pool for the next frame.
-        let planes = {
-            let mut e = Enc::new(&self.ctx);
-            let img = walk::render(&mut e, r, comp, t)?;
-            yuv::start(&mut e, yp, &img, bg, to)?
-        };
-        Some(Pending420::new(move || {
-            let planes = planes.finish()?;
-            // A device fault seen while the frame recorded makes the planes untrustworthy.
-            self.ctx.check_health().ok()?;
-            Some(planes)
-        }))
+        self.start_planes(r, comp, t, bg, yuv::Conversion::Rgb8(to))
+    }
+
+    fn comp_frame_main10(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3]) -> Option<Pending420<'_>> {
+        self.start_planes(r, comp, t, bg, yuv::Conversion::Main10)
     }
 
     fn supports_effect(&self, id: &str) -> bool {
