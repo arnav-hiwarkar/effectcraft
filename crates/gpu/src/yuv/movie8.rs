@@ -38,7 +38,14 @@ impl YuvPipe {
                 init_resource(device, "movie8", || {
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("movie8"),
-                        source: wgpu::ShaderSource::Wgsl(concat!(include_str!("../shaders/yuv.wgsl"), "\n", include_str!("../shaders/movie8.wgsl")).into()),
+                        source: wgpu::ShaderSource::Wgsl(
+                            concat!(
+                                include_str!("../shaders/yuv.wgsl"),
+                                "\nfn canvas_pixel(pos: vec2<u32>) -> vec4<f32> { return textureLoad(frame, pos, 0); }\n",
+                                include_str!("../shaders/movie8.wgsl")
+                            )
+                            .into(),
+                        ),
                     });
                     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: Some("movie8"),
@@ -58,7 +65,8 @@ impl YuvPipe {
                 .ok()
             })
             .as_ref()?;
-        Some(MovieKernel { pipe, layout, params, size, active, loads, input_size: (w, h), patch_codes: None })
+        let path = if alpha { super::Path::Vp9Alpha } else { super::Path::Rgba };
+        Some(MovieKernel { path, pipe, layout, params, size, active, loads, input_size: (w, h), patch_codes: None })
     }
 }
 
@@ -92,7 +100,14 @@ impl crate::Gpu {
         let kernel = yp.byte_kernel(&self.ctx.device, size, to, dither)?;
         let pending = {
             let mut e = Enc::new(&self.ctx);
-            submit(&mut e, yp, kernel, Target::movie(&self.ctx.device), |e| walk::render(e, r, comp, t))?
+            submit(&mut e, yp, kernel, Target::movie(&self.ctx.device), |e| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if !e.g.software {
+                    use super::surface::composite::{Output, render};
+                    return render(e, yp, r, comp, t, size, Output::Bytes(to));
+                }
+                walk::render(e, r, comp, t).map(super::MovieInput::from)
+            })?
         };
         pending.finish_bytes(to)
     }
@@ -103,6 +118,81 @@ mod tests {
     use super::*;
     use crate::yuv::tests::{assert_parity, noise};
     use effectcraft_raster::yuv::{Frame420, rgba_to_yuv420_mean};
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn fused_movie_bytes_match_warp_at_clipped_alpha_edges() {
+        use crate::tests::{Pattern, Scene, opts, set, v3};
+        use crate::yuv::MovieInput;
+        use crate::yuv::surface::composite::{Output, render};
+        use effectcraft_keyframe::Value;
+        use effectcraft_project::BitDepth;
+        use effectcraft_render::{Backend, RenderOpts};
+
+        let Some(gpu) = crate::tests::gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        for (w, h, card, depth) in [
+            (1, 1, false, BitDepth::Bpc8),
+            (65, 17, true, BitDepth::Bpc16),
+            (66, 18, false, BitDepth::Bpc32),
+            (3839, 17, true, BitDepth::Bpc32),
+        ] {
+            let mut s = Scene::new(depth);
+            s.comp.width = w;
+            s.comp.height = h;
+            *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+            if card {
+                let mut base = s.solid([0.24, 0.64, 0.39], w, h);
+                set(&mut base, "transform/opacity", Value::Scalar(27.0));
+                s.push(base);
+            }
+            let mut top = s.footage(8, 6);
+            set(&mut top, "transform/opacity", Value::Scalar(73.0));
+            set(&mut top, "transform/position", v3(f64::from(w) - 0.75, f64::from(h) - 0.25));
+            s.push(top);
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(gpu);
+            for to in [
+                MoviePack::Rgba(AlphaMode::Straight),
+                MoviePack::Rgba(AlphaMode::Premultiplied),
+                MoviePack::Vp9Alpha(AlphaMode::Straight),
+                MoviePack::Vp9Alpha(AlphaMode::Premultiplied),
+                MoviePack::Matte,
+                MoviePack::Over([0.16, 0.35, 0.47]),
+            ] {
+                let pack = |fuse: bool| {
+                    let kernel = pipe.byte_kernel(&g.device, (w, h), to, depth != BitDepth::Bpc8).unwrap();
+                    submit(&mut Enc::new(g), pipe, kernel, Target::Staged, |e| {
+                        if !fuse {
+                            return walk::render(e, &r, s.cid, Tick::ZERO).map(MovieInput::from);
+                        }
+                        let input = render(e, pipe, &r, s.cid, Tick::ZERO, (w, h), Output::Bytes(to))?;
+                        // Fractional origin (w - 4.75, h - 3.25) touches the
+                        // final five columns and four rows. Only VP9 repeats.
+                        let repeat = matches!(to, MoviePack::Vp9Alpha(_));
+                        let columns = |n: u32, limit: u32| u64::from(n.min(limit)) + u64::from(repeat && !n.is_multiple_of(2));
+                        let backdrop = if card { columns(w, w) * columns(h, h) } else { 0 };
+                        assert_eq!(input.composite.as_ref()?.loads, backdrop + 4 * columns(w, 5) * columns(h, 4));
+                        Some(input)
+                    })
+                    .unwrap()
+                    .finish_bytes(to)
+                    .unwrap()
+                };
+                match (pack(false), pack(true)) {
+                    (MovieBytes::Rgba(want), MovieBytes::Rgba(got)) => assert_eq!(got, want, "{to:?} {w}x{h}"),
+                    (MovieBytes::Vp9Alpha(colour, coverage), MovieBytes::Vp9Alpha(got, alpha)) => {
+                        assert!(got.fits(w, h));
+                        assert_eq!(alpha.len(), (w * h) as usize);
+                        assert_eq!(alpha, coverage, "{to:?} {w}x{h}");
+                        assert_eq!(got, colour, "{to:?} {w}x{h}");
+                    }
+                    _ => panic!("changed movie layout for {to:?}"),
+                }
+            }
+        }
+    }
 
     #[test]
     fn odd_movie_rows_match_cpu_colour_and_preserve_coverage_at_half_codes() {
@@ -126,6 +216,12 @@ mod tests {
                     let bytes = pending.finish_bytes(to).unwrap();
                     let after = g.ctx.packed_movie_traffic();
                     let mapped = after.map_bytes - before.map_bytes;
+                    let (start, end) = match &bytes {
+                        MovieBytes::Vp9Alpha(..) => (before.vp9_alpha, after.vp9_alpha),
+                        MovieBytes::Rgba(_) => (before.rgba, after.rgba),
+                    };
+                    assert_eq!(end.map_bytes - start.map_bytes, mapped);
+                    assert_eq!(end.host_payload - start.host_payload, after.host_reads - before.host_reads);
                     assert_eq!(mapped, after.storage_writes - before.storage_writes);
                     assert_eq!(mapped, after.host_reads - before.host_reads + (after.padding - before.padding));
                     bytes

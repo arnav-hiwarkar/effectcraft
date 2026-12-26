@@ -132,7 +132,7 @@ impl VideoHelperEncoder {
         } else {
             format!("VideoToolbox (hardware and VT rate v1 settings reported by helper, prepared {plan})")
         };
-        Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: None, video: Some(permit) })
+        Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: None, hold: None, video: Some(permit) })
     }
 }
 

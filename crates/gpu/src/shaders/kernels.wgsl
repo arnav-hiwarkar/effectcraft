@@ -726,8 +726,66 @@ fn straight(px: vec4<f32>) -> vec3<f32> {
     return unpremul_rgb(px.xyz, px.w);
 }
 
+// Tint, Invert and unmasked Fill share the same math in both entry points.
+fn grade_pixel(input_pixel: vec4<f32>, op: u32, mode: u32, lo: vec4<f32>, hi: vec4<f32>) -> vec4<f32> {
+    var px = input_pixel;
+    let a = px.w;
+    switch op {
+        case 1u: {
+            if (a > 0.0) {
+                let c = straight(px);
+                // Rec. 601 weights, as After Effects: effects::LUMA_601 (checked by the test
+                // shader_constants_match_the_cpu).
+                let l = clamp(0.299 * c.x + 0.587 * c.y + 0.114 * c.z, 0.0, 1.0);
+                let blk = lo.xyz;
+                let wht = hi.xyz;
+                let t = blk + (wht - blk) * l;
+                px = vec4<f32>(mix3(c, t, lo.w) * a, a);
+            }
+        }
+        case 6u: {
+            let ch = mode;
+            let blend = lo.x;
+            if (ch == 4u) {
+                let na = 1.0 - a;
+                var k = 0.0;
+                if (a > 0.0) {
+                    k = na / a;
+                }
+                let inv = vec4<f32>(px.xyz * k, na);
+                px = px + (inv - px) * blend;
+            } else if (a > 0.0) {
+                let s = straight(px);
+                var o = s;
+                switch ch {
+                    case 1u: { o.x = 1.0 - s.x; }
+                    case 2u: { o.y = 1.0 - s.y; }
+                    case 3u: { o.z = 1.0 - s.z; }
+                    default: { o = 1.0 - s; }
+                }
+                px = vec4<f32>((s + (o - s) * blend) * a, a);
+            }
+        }
+        case 7u: {
+            let c = lo;
+            let invert = mode != 0u;
+            let opacity = hi.x;
+            // The fill colour at the layer's (or inverted) alpha times Opacity (color_fx::fill).
+            var fa = px.w;
+            if (invert) {
+                fa = 1.0 - px.w;
+            }
+            fa = fa * opacity;
+            px = vec4<f32>(c.xyz * fa, fa);
+        }
+        default: {}
+    }
+    return px;
+}
+
+// f[4].xy = (levels, reciprocal), both zero for float output.
 // u[0].x = op:
-//  1 Tint            f[0] = black, f[1] = white, f[2].x = amount
+//  1 Tint            f[0] = (black, amount), f[1] = white
 //  2 Bright/Contrast f[0] = (brightness, k)
 //  3 Hue/Saturation  u[0].y = colorize; f[0] = (hue, sat, light); f[1] = (ch, cs, cl)
 //  4 Levels          f[0] = (ib, iw, g, ob); f[1] = (ow); u[0].y = clip
@@ -752,17 +810,8 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
     let a = px.w;
     let op = P.u[0].x;
     switch op {
-        case 1u: {
-            if (a > 0.0) {
-                let c = straight(px);
-                // Rec. 601 weights, as After Effects: effects::LUMA_601 (checked by the test
-                // shader_constants_match_the_cpu).
-                let l = clamp(0.299 * c.x + 0.587 * c.y + 0.114 * c.z, 0.0, 1.0);
-                let blk = P.f[0].xyz;
-                let wht = P.f[1].xyz;
-                let t = blk + (wht - blk) * l;
-                px = vec4<f32>(mix3(c, t, P.f[2].x) * a, a);
-            }
+        case 1u, 6u, 7u: {
+            px = grade_pixel(px, op, P.u[0].y, P.f[0], P.f[1]);
         }
         case 2u: {
             if (a > 0.0) {
@@ -881,41 +930,6 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                 px = vec4<f32>(vec3<f32>(o[0], o[1], o[2]) * a, a);
             }
         }
-        case 6u: {
-            let ch = P.u[0].y;
-            let blend = P.f[0].x;
-            if (ch == 4u) {
-                let na = 1.0 - a;
-                var k = 0.0;
-                if (a > 0.0) {
-                    k = na / a;
-                }
-                let inv = vec4<f32>(px.xyz * k, na);
-                px = px + (inv - px) * blend;
-            } else if (a > 0.0) {
-                let s = straight(px);
-                var o = s;
-                switch ch {
-                    case 1u: { o.x = 1.0 - s.x; }
-                    case 2u: { o.y = 1.0 - s.y; }
-                    case 3u: { o.z = 1.0 - s.z; }
-                    default: { o = 1.0 - s; }
-                }
-                px = vec4<f32>((s + (o - s) * blend) * a, a);
-            }
-        }
-        case 7u: {
-            let c = P.f[0];
-            let invert = P.u[0].y != 0u;
-            let opacity = P.f[1].x;
-            // The fill colour at the layer's (or inverted) alpha times Opacity (color_fx::fill).
-            var fa = px.w;
-            if (invert) {
-                fa = 1.0 - px.w;
-            }
-            fa = fa * opacity;
-            px = vec4<f32>(c.xyz * fa, fa);
-        }
         case 8u: {
             // effects::color2::map_ca: transparent pixels only change through the alpha curve.
             if (a <= 0.0 && px.x == 0.0 && px.y == 0.0 && px.z == 0.0) {
@@ -1029,7 +1043,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         default: {}
     }
-    textureStore(out, p, px);
+    store_q(p, px, P.f[4].x, P.f[4].y);
 }
 
 // Adjustment layer finish (Renderer::draw_adjustment): canvas `src` moves toward the adjusted
