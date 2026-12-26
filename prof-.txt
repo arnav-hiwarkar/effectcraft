@@ -1,0 +1,29 @@
+    10.34%  lab      lab                [.] hevc_lab::main
+     9.28%  lab      lab                [.] craft_video::hevc::encode::me::half_samples
+     9.05%  lab      lab                [.] <alloc::vec::Vec<u16> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<u16, core::iter::adapters::copied::Copied<core::iter::adapters::flatten::FlatMap<core::iter::adapters::take::Take<core::slice::iter::Chunks<u16>>, &[u16], <craft_video::hevc::encode::Encoder>::last_reconstruction::{closure#0}::{closure#0}>>>>::from_iter
+     8.34%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::try_mode
+     5.29%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::decide
+     3.88%  lab      lab                [.] craft_video::hevc::encode::frame::satd_strip
+     3.29%  lab      [kernel.kallsyms]  [k] _copy_to_iter
+     3.06%  lab      libc.so.6          [.] 0x000000000018984a
+     2.59%  lab      lab                [.] craft_video::hevc::encode::transform::forward
+     2.47%  lab      [kernel.kallsyms]  [k] __schedule
+     2.47%  lab      [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore
+     2.35%  lab      [kernel.kallsyms]  [k] do_user_addr_fault
+     2.23%  lab      lab                [.] <craft_video::hevc::encode::me::MeRef>::sad::<<craft_video::hevc::encode::frame::FrameCoder>::motion_search::{closure#2}::{closure#1}>
+     2.12%  lab      [kernel.kallsyms]  [k] kernel_init_pages
+     2.12%  lab      libc.so.6          [.] 0x0000000000188e17
+     1.88%  lab      libc.so.6          [.] 0x0000000000189087
+     1.76%  lab      lab                [.] craft_video::hevc::encode::intra::predict
+     1.53%  lab      lab                [.] craft_video::hevc::encode::transform::inverse
+     1.29%  lab      lab                [.] <craft_video::hevc::encode::Encoder>::encode_at
+     1.29%  lab      libc.so.6          [.] 0x0000000000188d91
+     1.18%  lab      lab                [.] <core::iter::adapters::chain::Chain<core::iter::adapters::chain::Chain<core::iter::adapters::map::Map<core::ops::range::Range<usize>, <craft_video::hevc::encode::frame::FrameCoder>::likely_depths::{closure#1}>, core::slice::iter::Iter<craft_video::hevc::encode::frame::Blk>>, core::iter::adapters::flatten::FlatMap<core::ops::range::Range<usize>, &[craft_video::hevc::encode::frame::Blk], <craft_video::hevc::encode::frame::FrameCoder>::likely_depths::{closure#2}>> as core::iter::traits::iterator::Iterator>::fold::<(u8, u8), <craft_video::hevc::encode::frame::FrameCoder>::likely_depths::{closure#3}>
+     1.18%  lab      libc.so.6          [.] 0x0000000000188da1
+     0.82%  lab      lab                [.] <craft_video::hevc::encode::me::MeRef>::approx_pred
+     0.71%  lab      [kernel.kallsyms]  [k] do_syscall_64
+     0.71%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::code_tb
+     0.71%  lab      lab                [.] craft_video::hevc::encode::inter::mc_luma
+     0.71%  lab      libc.so.6          [.] 0x0000000000188e5b
+
+
