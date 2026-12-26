@@ -1992,7 +1992,6 @@ impl<'a> Cx<'a> {
     fn gop_hold_source(&self, comp: &Comp) -> bool {
         use effectcraft_project::{AutoOrient, FrameBlend, GroupKind, ItemKind, LayerSource, Node};
         self.job.accel.is_none()
-            && self.job.options.kept.is_none()
             && self.job.options.hardware.is_none()
             && self.job.options.strict_footage
             && self.frame_times.is_none()
@@ -2030,30 +2029,55 @@ impl<'a> Cx<'a> {
     /// Indices in this pass can be a key interval apart. Certify each of them individually.
     /// Never patch from a neighbour or keep a picture for a later pass.
     async fn held_gop_frames(&self, comp: &Comp, ks: &[u64], (w, h): (u32, u32), input: Input) -> Option<Vec<Pixels>> {
-        if !self.sound() || self.choice()?.renderer != crate::JobRenderer::Cpu || !self.takes_planes(comp, (w, h)) {
+        if !self.can_hold() || self.choice()?.renderer != crate::JobRenderer::Cpu || !self.takes_planes(comp, (w, h)) {
             return None;
         }
+        let Input::Yuv420(expected) = input else { return None };
+        // Passes are bounded by the number of parallel GOPs. Reuse an earlier
+        // pose even if another GOP between the two is showing a different one.
         let runs = self.timed(Stage::Render, || self.runs(comp, ks));
-        if runs.len() == ks.len() || !self.sound() {
+        let mut keys = Vec::new();
+        let mut firsts = Vec::new();
+        let mut order = Vec::with_capacity(ks.len());
+        for (key, run) in runs {
+            let first = *run.first()?;
+            let slot = key.and_then(|k| keys.iter().position(|seen| *seen == Some(k))).unwrap_or_else(|| {
+                keys.push(key);
+                firsts.push(first);
+                keys.len() - 1
+            });
+            order.extend(std::iter::repeat_n(slot, run.len()));
+        }
+        if firsts.len() == ks.len() || !self.can_hold() {
             return None;
         }
-        let firsts = runs.iter().map(|(_, run)| run.first().copied()).collect::<Option<Vec<_>>>()?;
-        let pictures = self.frames(comp, firsts, |_, img| input.pack(self, comp, &img, Channels::Rgb, w, h)).await;
-        if pictures.len() != runs.len() || !self.sound() {
+        let pictures = if self.use_cpu_sink(Channels::Rgb, input) {
+            self.cpu_sink_frames(comp, firsts.clone(), (w, h), input)
+        } else {
+            self.frames(comp, firsts.clone(), |_, img| input.pack(self, comp, &img, Channels::Rgb, w, h)).await
+        };
+        if pictures.len() != firsts.len() || !self.can_hold() {
             return None;
         }
-        let mut out = Vec::with_capacity(ks.len());
-        for ((key, run), picture) in runs.into_iter().zip(pictures) {
-            if run.len() == 1 {
-                out.push(picture);
-            } else {
-                key?;
-                let Pixels::Yuv420(_, frame) = picture else { return None };
-                let shared = Arc::new(frame);
-                out.extend(run.iter().map(|_| Pixels::Held420(Arc::clone(&shared))));
+        let mut shared = Vec::with_capacity(pictures.len());
+        for picture in pictures {
+            let Pixels::Yuv420(mode, Frame420::Bits8(planes)) = picture else { return None };
+            if mode != expected || !planes.fits(w, h) {
+                return None;
+            }
+            shared.push(Arc::new(Frame420::Bits8(planes)));
+        }
+        if let Some(kept) = &self.kept {
+            // Snapshot before recording any duplicates. A missing read log
+            // cannot stand in for a known empty one, even on generated art.
+            let files = firsts.iter().map(|&k| kept.files(k)).collect::<Option<Vec<_>>>()?;
+            for (&k, &slot) in ks.iter().zip(&order) {
+                if k != firsts[slot] {
+                    kept.note(k, files[slot].clone());
+                }
             }
         }
-        (out.len() == ks.len()).then_some(out)
+        Some(order.into_iter().map(|slot| Pixels::Held420(Arc::clone(&shared[slot]))).collect())
     }
 
     fn can_hold(&self) -> bool {
@@ -4704,6 +4728,28 @@ mod tests {
         other.exact_holds = true;
         let next = block_on(other.movie_frames(other.comp().unwrap(), vec![7], &held, size, Input::Yuv420(mean)));
         assert!(!Arc::ptr_eq(&repacked[0], &next[0]));
+
+        // The ordinary generated-art path also sees A B A in one scheduler
+        // pass, and a kept export must record all three dependencies.
+        let dir = tempfile::tempdir().unwrap();
+        let cache = effectcraft_render::disk_cache::DiskCache::open(dir.path(), 1 << 20).unwrap();
+        let kept_job = Job {
+            output: &OutputModule::for_format(OutputFormat::Hevc),
+            options: crate::JobOptions { strict_footage: true, kept: Some(cache.as_ref()), ..Default::default() },
+            ..job
+        };
+        let mut kept_cx = Cx::new(&kept_job);
+        kept_cx.exact_holds = false;
+        kept_cx.sparse_tiles = false;
+        assert!(kept_cx.gop_hold_source(comp));
+        kept_cx.gop_holds.set(true).unwrap();
+        let batch = block_on(kept_cx.gop_frames(comp, indices.to_vec(), size, Input::Yuv420(to), false));
+        let [Pixels::Held420(left), Pixels::Held420(middle), Pixels::Held420(right)] = batch.as_slice() else { panic!("missing kept poses") };
+        assert!(Arc::ptr_eq(left, right));
+        assert_eq!((left, middle, right), (a, b, c));
+        let reads = kept_cx.kept.as_ref().unwrap();
+        assert_eq!(reads.files(0).unwrap().since(), reads.files(8).unwrap().since());
+        assert!(reads.files(4).is_some());
     }
 
     #[test]
