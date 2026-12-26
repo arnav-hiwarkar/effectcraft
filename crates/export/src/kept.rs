@@ -852,12 +852,19 @@ impl<'c, 'a> Stream<'c, 'a> {
 
     /// Recheck the size on the open handle and all dependencies on use.
     pub fn read(&self, read: Read) -> Option<EncodedUnit> {
-        let unit = self.kept.cache.get_encoded_with_limits(read.key, read.bytes, read.packets, MAX_PIECE)?;
         #[cfg(not(target_arch = "wasm32"))]
-        if self.kept.revision.as_ref().is_some_and(|r| !r.current()) {
-            return None;
+        {
+            let (unit, sources) = self.kept.cache.get_encoded_with_sources(read.key, read.bytes, read.packets, MAX_PIECE)?;
+            if !self.kept.replay_valid_revision() {
+                return None;
+            }
+            lock(&self.kept.segments).retain(sources)?;
+            Some(unit)
         }
-        Some(unit)
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.kept.cache.get_encoded_with_limits(read.key, read.bytes, read.packets, MAX_PIECE)
+        }
     }
 
     /// `n` frames were taken from an earlier export.
