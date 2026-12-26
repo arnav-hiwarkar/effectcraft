@@ -75,7 +75,16 @@ other backends also receive an explicit mode. The `encode.opened` extension
 `requested_rate` records these arguments in kbit/s and kbits. There is no
 rate-property readback. For a separate [HEVC fixed-QP trial](../../../../../docs/tessera/astra20-cqp-roi.md),
 leave `EFFECTCRAFT_HW_RATE` unset and use the host's `-cqp` selector. The host
-checks actual probe and movie slice headers. No ROI is requested.
+checks actual probe and movie slice headers. For NVENC the fixed-QP
+command explicitly disables spatial and temporal AQ alongside lookahead.
+An NVENC `roi` trial is refused. The pipe has no per-picture map or
+independent regional QP evidence. No ROI is requested.
+
+The independent candidate planner in `vendor.rs` targets VBR quality
+with positive CQ values. Zero would select automatic quality. Its I/P
+candidate caps lookahead at 31 and below the group length, with spatial
+AQ alone at higher effort. These candidates do not configure this process
+provider or establish driver support.
 
 By default startup writes eleven black frames and checks the first three, including
 a forced IDR on the third. Remaining probe packets are validated and discarded
@@ -114,7 +123,7 @@ rate, exchange and IDR checks still apply.
 | Value | Request | Sequential sessions including the movie |
 | --- | --- | --- |
 | `control` | Same trial settings with both AQ modes and lookahead off | 1 |
-| `lookahead` | Two frames of rate-control lookahead | 6 |
+| `lookahead` | Two frames of rate-control lookahead | 8 |
 | `spatial` | Spatial adaptive quantization alone | 4 |
 | `temporal` | Temporal adaptive quantization alone | 4 |
 
@@ -131,9 +140,12 @@ Before accepting real input, compare the coded slice lengths for two controls
 and two treatments including the retained encoder. Refuse identical arms,
 unstable lengths, missing packets or late output. Ignore non-picture data
 such as parameter sets, filler and SEI when comparing lengths. For lookahead,
-two additional sessions change only input from index three onward. The
-control must preserve the first three lengths and the treatment must change
-at least one of the first two. All opens and disposable drains share the
+two more pairs of sessions change only input from index three onward.
+Each alternate trace must repeat. The control must preserve the first three
+lengths. The treatment must preserve index zero and change index one. Reject
+extra IDRs in the seven checked pictures in every arm. The receipt reports
+this input distance as `observed_future_distance` only for lookahead.
+It cannot establish the driver's internal queue depth. All opens and disposable drains share the
 existing 15-second deadline. The live encoder still owes an IDR at movie zero.
 
 Read the optional `nvenc_trial` object in the provider's `encode.opened`
@@ -151,3 +163,26 @@ time and peak memory. Static titles, cards and short demos can lose to startup,
 moving footage can benefit, heavy composites can hide changes, and 4K Main10
 can exhaust surface memory. Keep odd dimensions and alpha as refusal controls.
 No hardware quality or speed result is established by these probes.
+
+## Linux VAAPI upload queue trial
+
+With the VAAPI setup above and B frames disabled, set
+`EFFECTCRAFT_VAAPI_ASYNC=1`, `2` or `4` to request that many concurrent
+encoder operations. Other providers ignore the setting. Leaving it unset
+preserves the original depth of one and 16 extra upload frames. The trial
+requests depth plus two extra upload frames. It declines a request over
+128 MiB of extra visible payload before starting the encoder. At 3840×2160,
+depth four fits NV12 and exceeds the budget for P010 LE. Use depth two for
+Main 10 at that size. The budget excludes the filter's own frames, alignment,
+driver allocations and codec references. The existing eight-frame packet
+delay, exchange layout, rate control and IDR checks stay in force.
+
+Compare unset with 1 to isolate pool sizing. Then compare 1 with 2 and 4
+at the same profile, rate and [Intel power setting](../../../../../docs/tessera/intel-low-power.md).
+Run separate pairs for standard and low power. An explicit Intel trial still
+requires bitrate control. The device must accept the exact profile and surface
+in a live probe. An unsupported combination cannot switch depth or power
+inside the helper. Inspect `requested_vaapi` in the raw `encode.opened` reply
+for the requested depth, extra frames, visible bytes and surface. Driver
+support for asynchronous buffer synchronization is required for overlap.
+The receipt cannot confirm concurrency, power use or physical memory savings.

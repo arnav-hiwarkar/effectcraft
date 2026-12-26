@@ -18,6 +18,7 @@ use effectcraft_engine::project::render_queue::{OutputFormat, OutputModule, Rate
 use effectcraft_engine::render::disk_cache::DiskCache;
 use effectcraft_engine::render_queue::CANCELLED;
 use effectcraft_engine::{ExportJob, ExportResult, Exporter};
+use effectcraft_export::{ExportError, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo};
 use effectcraft_helper_host::video::wire::{
     Codec, Device, EncodeCaps, EncodeOpen, ErrorCode, MAGIC, PacketRef, Plane, Region, Slot, VideoHello, VideoReply, VideoRequest,
 };
@@ -100,7 +101,7 @@ impl StandIn {
             VideoRequest::Hello { frames, .. } => self.hello(&frames),
             VideoRequest::EncodeOpen(open) => self.open(open),
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, &planes),
-            VideoRequest::EncodeSurface { job, frame, .. } => {
+            VideoRequest::EncodeSurface { job, frame, .. } | VideoRequest::RepeatSurface { job, frame, .. } => {
                 say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Unsupported, message: "only planar input was advertised".into() });
             }
             VideoRequest::EncodeFlush { job, out } => self.flush(job, out),
@@ -127,6 +128,7 @@ impl StandIn {
             max_size: if self.is("small_only") { [32, 32] } else { [8192, 8192] },
             rate_control: vec!["bitrate".into()],
             surface_formats: vec![],
+            repeat_surface: false,
         };
         let encode = vec![caps("h264", "high"), caps("hevc", "main")];
         let bridge = self.scenario.starts_with("bridge_").then(|| std::env::var("EFFECTCRAFT_HW_PROVIDER").expect("per-child API"));
@@ -208,6 +210,9 @@ impl StandIn {
                     "rate":open.rate,"keyint":open.keyint,"checked_packets":checked}
             });
             value.as_object_mut().unwrap().extend(metadata.as_object().unwrap().clone());
+            if self.is("bridge_mf") {
+                value["d3d11va_verified_frames"] = serde_json::json!(checked);
+            }
             if self.is("bridge_stale") {
                 value["live_probe"]["rate"] = serde_json::json!([30, 1]);
             }
@@ -653,6 +658,127 @@ fn live_probe_rejects_false_evidence_and_never_certifies_software_packets_as_har
             }
             assert!(std::fs::read(&path).expect("movie") == want);
         }
+    });
+}
+
+/// Exercise the real helper client's local rejection deterministically. A
+/// subprocess exit after open could race the first write and test either side
+/// of the boundary. Shorten the first plane instead, before any pipe write.
+struct ShortPlane(VideoHelperEncoder);
+struct OpenedJob<'a> {
+    inner: Box<dyn HardwareJob + 'a>,
+    cancel: Option<&'a AtomicBool>,
+}
+
+impl HardwareVideo for ShortPlane {
+    fn open<'a>(&'a self, request: &HardwareRequest, stop: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        let inner = self.0.open(request, stop)?;
+        Ok(Box::new(OpenedJob { inner, cancel: stop }))
+    }
+}
+
+impl HardwareJob for OpenedJob<'_> {
+    fn description(&self) -> String {
+        "discarded session".into()
+    }
+    fn on_hardware(&self) -> bool {
+        self.inner.on_hardware()
+    }
+    fn codec_config(&self) -> &[u8] {
+        self.inner.codec_config()
+    }
+    fn reorder(&self) -> u32 {
+        self.inner.reorder()
+    }
+    fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> effectcraft_export::Result<()> {
+        let refusal = self.inner.submit(&y[1..], u, v);
+        if let Some(stop) = self.cancel {
+            stop.store(true, Ordering::Relaxed);
+        }
+        refusal
+    }
+    fn no_input_dispatched(&self) -> bool {
+        self.inner.no_input_dispatched()
+    }
+    fn take_packets(&mut self) -> effectcraft_export::Result<Vec<HardwarePacket>> {
+        panic!("a refused frame has no packets")
+    }
+    fn finish(&mut self) -> effectcraft_export::Result<Vec<HardwarePacket>> {
+        panic!("a refused session cannot finish")
+    }
+    fn reject(&mut self, why: &str) {
+        panic!("unexpected sample rejection: {why}")
+    }
+}
+
+#[test]
+fn local_first_frame_refusal_restarts_only_before_dispatch() {
+    alone("local_first_frame_refusal_restarts_only_before_dispatch", None, || {
+        let (project, comp) = project();
+        let settings = RenderSettings { time_span: effectcraft_engine::project::render_queue::TimeSpan::LengthOfComp, ..Default::default() };
+        let provider = ShortPlane(helper("ok"));
+        let output = module(OutputFormat::H264);
+        let (dir, path) = earlier();
+        let want = software(&output, dir.path());
+        let mut job = effectcraft_export::Job {
+            project: &project,
+            footage: &effectcraft_engine::render::NoFootage,
+            expr: None,
+            accel: None,
+            comp,
+            settings: &settings,
+            output: &output,
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: effectcraft_export::JobOptions { hardware: Some(&provider), log: RenderLog::PlusSettings, ..Default::default() },
+        };
+        let mut done = 0;
+        let report = effectcraft_export::export(&job, &mut |p| {
+            assert!(p.done >= done && p.done <= FRAMES);
+            done = p.done;
+            true
+        })
+        .expect("one software export");
+        assert_eq!(done, FRAMES);
+        assert!(std::fs::read(&path).unwrap() == want);
+        let encoder = report.timing.encoder;
+        assert!(
+            encoder.contains("built-in software encoder") && encoder.contains("before first frame dispatch") && encoder.contains("job's size"),
+            "{encoder}"
+        );
+        assert!(!encoder.contains("discarded session") && !encoder.contains("input bytes"), "{encoder}");
+        assert!(std::fs::read_to_string(report.log.unwrap()).unwrap().contains(&encoder));
+
+        let stop = AtomicBool::new(false);
+        job.options.stop = Some(&stop);
+        std::fs::write(&path, EARLIER).unwrap();
+        let error = effectcraft_export::export(&job, &mut |p| p.done == 0).unwrap_err();
+        assert!(stop.load(Ordering::Relaxed) && matches!(error, ExportError::Cancelled));
+        only_the_earlier_render(dir.path(), &path, "cancelled before dispatch");
+    });
+}
+
+#[test]
+fn mf_requires_distinct_round_trip_evidence_bound_to_its_own_session() {
+    alone("mf_requires_distinct_round_trip_evidence_bound_to_its_own_session", None, || {
+        let (dir, path) = earlier();
+        let om = module(OutputFormat::Hevc);
+        let want = software(&om, dir.path());
+        let encoder = VideoHelperEncoder::from_adapters(vec![
+            bridge(VideoProvider::MediaFoundation, "bridge_ok"),
+            bridge(VideoProvider::Qsv, "bridge_mf"),
+            bridge(VideoProvider::MediaFoundation, "bridge_mf"),
+        ])
+        .expect("probe candidates");
+        let result = export(&HardwareExporter::new(encoder), &om, &path, None, &mut |_| true).expect("movie");
+        let receipt = result.timing.expect("timing").encoder;
+        for expected in
+            ["MF missing or inconsistent live probe", "QSV missing or inconsistent live probe", "helper verified D3D11VA", "hardware execution unverified"]
+        {
+            assert!(receipt.contains(expected), "{receipt}");
+        }
+        assert!(std::fs::read(&path).expect("movie") == want);
     });
 }
 
