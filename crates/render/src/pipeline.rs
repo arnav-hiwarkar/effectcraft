@@ -7,7 +7,7 @@ std::thread_local! {
 use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
 use super::canvas::Canvas;
 use super::footage::{FootageSource, RenderRead, continuously_rasterised};
-use super::frames::{blend_frames, cineon_frame, content_bounds, field_frame, frame_blend_mode, frame_position, frame_size, interpret_pixels, roi_inside};
+use super::frames::{blend_frames, cineon_frame, content_bounds, field_with, frame_blend_mode, frame_position, frame_size, interpretation, map_image, roi_inside};
 use super::fx_host::{FxHost, essential_overrides, has_essential_overrides, instance_controls};
 use super::opts::{Collapse3d, LayerTiming, MAX_THROUGH, RenderOpts, Through};
 use super::reads::{ReadFiles, ReadLog};
@@ -1736,18 +1736,7 @@ impl<'a> Renderer<'a> {
         let c = self.pipe.media_in(f);
         match self.footage_layout(&img, w, h) {
             FootageLayout::Native { scale } => {
-                let img = match (quantized, &c) {
-                    // A blended frame may already own its pixels. Keep them when the
-                    // native float copy would neither transform nor quantise them.
-                    (_, None) if self.pipe.levels.is_none() => Arc::unwrap_or_clone(img),
-                    (true, _) => self.pipe.copy_converted(&img, c.as_ref()),
-                    (false, Some(c)) => {
-                        let mut img = (*img).clone();
-                        color::convert(&mut img, c);
-                        img
-                    }
-                    (false, None) => (*img).clone(),
-                };
+                let img = self.pipe.native_footage(img, c.as_ref(), quantized);
                 Buf { img, offset: [0.0; 2], scale }
             }
             FootageLayout::Resample { width, height, scale } => {
@@ -1986,7 +1975,7 @@ impl<'a> Renderer<'a> {
             let dominant_upper = f.fields == effectcraft_project::FieldOrder::UpperFirst;
             // Upper field = even lines (0, 2, …).
             let parity = if (i % 2 == 0) == dominant_upper { 0 } else { 1 };
-            return Some(Arc::new(interpret_pixels(&field_frame(&img, parity), f, self.pipe.linear_footage_space(f))));
+            return Some(Arc::new(field_with(&img, parity, interpretation(f, self.pipe.linear_footage_space(f)))));
         }
         // Interpretation is per pixel but not linear: it runs on the frame before resampling.
         let per_pixel = f.invert_alpha || f.linear_light_applies();
@@ -1996,7 +1985,7 @@ impl<'a> Renderer<'a> {
             Some(rows) => self.read(|| self.footage.frame_rows(item, f, t, size, self.pipe.float_curve(f), rows)).map(|img| cineon_frame(img, f))?,
             None => self.footage_frame_raw(ctx, layer, item, f, t, size)?,
         };
-        if per_pixel { Some(Arc::new(interpret_pixels(&img, f, self.pipe.linear_footage_space(f)))) } else { Some(img) }
+        if per_pixel { Some(Arc::new(map_image(img, interpretation(f, self.pipe.linear_footage_space(f))))) } else { Some(img) }
     }
 
     /// The footage frame at source time `t` after frame blending: the average of the source frames one comp frame spans, else a blend of the two neighbouring frames, else the plain frame.

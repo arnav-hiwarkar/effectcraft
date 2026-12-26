@@ -29,6 +29,40 @@ fn frame_mix_weights_for_24_to_30_conform() {
     }
 }
 
+#[test]
+fn field_interpretation_follows_interpolation_in_premultiplied_space() {
+    use crate::frames::{field_with, interpretation};
+    use effectcraft_color::ColorSpace;
+
+    let f = Footage { linear_light: true, preserve_rgb: false, invert_alpha: true, ..Default::default() };
+    let space = ColorSpace::Srgb;
+    let mut img = Image::new(7, 5);
+    for (i, p) in img.data.iter_mut().enumerate() {
+        let a = (i % 5) as f32 / 4.0;
+        *p = [a * (i as f32 / 30.0), a * 0.4, a * 0.7, a];
+    }
+    for parity in [0, 1] {
+        let got = field_with(&img, parity, interpretation(&f, space));
+        for y in 0..5usize {
+            for x in 0..7usize {
+                let at = |row: usize| img.data[row * 7 + x];
+                let p = if y % 2 == parity {
+                    at(y)
+                } else if y == 0 {
+                    at(1)
+                } else if y == 4 {
+                    at(3)
+                } else {
+                    std::array::from_fn(|c| (at(y - 1)[c] + at(y + 1)[c]) * 0.5)
+                };
+                let alpha = 1.0 - p[3];
+                let rgb = [p[0], p[1], p[2]].map(|v| space.encode(if p[3] > 1e-6 { v / p[3] } else { 0.0 }) * alpha);
+                assert_eq!(got.data[y * 7 + x], [rgb[0], rgb[1], rgb[2], alpha]);
+            }
+        }
+    }
+}
+
 /// Footage whose frame `i` is a flat grey of `i / 10` (24 fps), or a textured pattern moving
 /// 6 px right per frame.
 struct Frames {
