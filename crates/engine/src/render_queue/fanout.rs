@@ -1,17 +1,18 @@
-//! Adjacent copies of one movie can share a continuous video history. Only the
+//! Adjacent deliveries can share video packets, even with different soundtracks. Only the
 //! exporter writes the files and handles audio, progress and publication.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use effectcraft_project::render_queue::{OutputFormat, RateControlMode, RenderLog};
-use effectcraft_project::{ItemKind, LayerSource, Project};
+use effectcraft_project::render_queue::{Channels, OutputFormat, OutputModule, RenderLog, WebmVideoCodec};
+use effectcraft_project::{FootageKind, GroupKind, ItemId, ItemKind, LayerSource, Node, Project};
 use effectcraft_render::disk_cache::{DiskCache, disk_reserve};
 
 use super::{ExportResult, PlannedOutput, Work};
 
 // The continuous exporter admits a quarter of the cache, up to 64 MiB of
-// packet payload and 65,536 pictures. Larger movies encode normally.
+// packet payload per export. Bound the plan to 65,536 packets as well.
 const CACHE_BYTES: u64 = 256 << 20;
 
 pub(super) fn enabled(work: &Work) -> bool {
@@ -22,33 +23,87 @@ pub(super) fn enabled(work: &Work) -> bool {
         && work.storage.is_none()
         && work.project.render_prefs.overflow_folders.is_empty()
         && work.items.iter().any(|outputs| outputs.len() > 1)
-        && generated(&work.project)
 }
 
-// A file can change between deliveries without changing length or mtime.
-// Keep the entire snapshot free of external inputs, including nested comps,
-// fonts, proxies and file or plug-in effects. Frame keys remain mandatory.
-fn generated(project: &Project) -> bool {
-    project.items.values().all(|item| {
-        item.proxy.is_none()
-            && match &item.kind {
-                ItemKind::Folder | ItemKind::Solid(_) => true,
-                ItemKind::Footage(_) => false,
-                ItemKind::Comp(comp) => comp.layers.iter().all(|layer| {
-                    let internal = match layer.source {
-                        LayerSource::Solid { item } => project.item(item).is_some_and(|i| matches!(i.kind, ItemKind::Solid(_))),
-                        LayerSource::Comp { item } => project.comp(item).is_some(),
-                        LayerSource::Shape | LayerSource::Null | LayerSource::Camera | LayerSource::Light { .. } => true,
-                        _ => false,
-                    };
-                    internal && layer.effects().is_none_or(|fx| fx.children.is_empty()) && !layer.props.any_prop(&mut |p| p.has_expression())
-                }),
+// A file can change without changing length or mtime. Walk all reachable
+// layers, including hidden mattes and nested comps, without evaluating them.
+// With no expressions, media overrides or arbitrary effects, unrelated
+// project items cannot contribute. Sound files may only reach the mixer.
+fn generated_video(project: &Project, root: ItemId) -> bool {
+    let mut seen = HashSet::from([root]);
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        let Some(source) = project.item(id) else { return false };
+        let ItemKind::Comp(comp) = &source.kind else { return false };
+        if source.id != id || source.proxy.is_some() || comp.essential.is_some() {
+            return false;
+        }
+        let mattes: HashSet<_> = comp.layers.iter().filter_map(|l| l.track_matte.as_ref().map(|m| m.layer)).collect();
+        for layer in &comp.layers {
+            if layer.props.any_prop(&mut |p| p.has_expression()) {
+                return false;
             }
-    })
+            for node in layer.effects().into_iter().flat_map(|fx| &fx.children) {
+                let Node::Group(group) = node else { return false };
+                let GroupKind::Effect { effect } = &group.kind else { return false };
+                // In particular, a spectrum or waveform can make sound visible.
+                let builtin_audio = effectcraft_project::is_audio_effect(effect) && effectcraft_effects::registry().iter().any(|spec| spec.id == effect.as_str());
+                if effect != "ec.blur.fastbox" && !builtin_audio {
+                    return false;
+                }
+            }
+            match layer.source {
+                LayerSource::Comp { item } => {
+                    if seen.insert(item) {
+                        pending.push(item);
+                    }
+                }
+                LayerSource::Solid { item } | LayerSource::Footage { item } => {
+                    let Some(input) = project.item(item) else { return false };
+                    if input.id != item || input.proxy.is_some() {
+                        return false;
+                    }
+                    match (&layer.source, &input.kind) {
+                        (LayerSource::Solid { .. }, ItemKind::Solid(_)) => {}
+                        (LayerSource::Footage { .. }, ItemKind::Footage(f))
+                            if f.kind == FootageKind::Audio
+                                && f.has_audio
+                                && !f.has_video
+                                && !layer.switches.video
+                                && !layer.environment
+                                && !layer.environment_background
+                                && !mattes.contains(&layer.id) => {}
+                        _ => return false,
+                    }
+                }
+                LayerSource::Shape | LayerSource::Null | LayerSource::Camera | LayerSource::Light { .. } => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+// Keep this projection aligned with export::kept::Stream::new. It can
+// authorize a packet lookup only. Never pass it to the muxer or writer.
+// Comparing the remaining module wholesale includes future video options.
+fn same_video(a: &OutputModule, b: &OutputModule) -> bool {
+    let video = OutputModule {
+        output: b.output.clone(),
+        name: b.name.clone(),
+        audio: b.audio,
+        audio_sample_rate: b.audio_sample_rate,
+        audio_channels: b.audio_channels,
+        audio_format: b.audio_format,
+        opus_bitrate_kbps: b.opus_bitrate_kbps,
+        opus_application: b.opus_application,
+        ..a.clone()
+    };
+    video == *b
 }
 
 // Inspect plan data only. Never open or stat a later destination.
-fn has_copy(outputs: &[PlannedOutput]) -> bool {
+fn has_follower(outputs: &[PlannedOutput]) -> bool {
     let [a, b, rest @ ..] = outputs else { return false };
     if a.segment != 1
         || b.segment != 1
@@ -64,20 +119,18 @@ fn has_copy(outputs: &[PlannedOutput]) -> bool {
     {
         return false;
     }
-    // Include audio and every codec option even though only video is retained.
-    let mut output = a.item.output.clone();
-    output.output.clone_from(&b.item.output.output);
-    output == b.item.output
+    same_video(&a.item.output, &b.item.output)
 }
 
-/// One fresh cache per contiguous run. Never carry packets across another
-/// module, a segment boundary, an item boundary or a failed export.
+/// One fresh cache per contiguous run. Never carry packets across an
+/// incompatible module, a segment boundary, an item boundary or a failed export.
 pub(super) struct History {
     cache: Arc<DiskCache>,
     _directory: tempfile::TempDir,
     follower: bool,
     more: bool,
     frames: u64,
+    size: (u32, u32),
 }
 
 impl History {
@@ -89,27 +142,32 @@ impl History {
         let item = &leader.item;
         let comp = project.comp(item.comp)?;
         let frames = item.settings.frame_count(comp);
-        // Only streams the host binds to a single complete rate history.
-        let continuous = match item.output.format {
-            OutputFormat::H264 => item.output.keyint(item.settings.rate(comp).as_f64()) > 1,
-            OutputFormat::Hevc | OutputFormat::Av1 => item.output.codec.rate_control == RateControlMode::Bitrate,
-            _ => false,
+        // The continuous exporter reads rated streams whole and independent
+        // samples or closed groups at their own boundaries. VP9 with alpha
+        // stores two packets per picture. AVC interval one is not replayable.
+        let output = &item.output;
+        let packets = match output.format {
+            OutputFormat::H264 if output.keyint(item.settings.rate(comp).as_f64()) > 1 => 1,
+            OutputFormat::WebM if output.webm_codec == WebmVideoCodec::Vp9 && output.channels == Channels::Rgba => 2,
+            OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM | OutputFormat::ProRes => 1,
+            _ => return None,
         };
-        if !continuous || !(2..=65_536).contains(&frames) {
+        if !(2..=65_536 / packets).contains(&frames) || !generated_video(project, item.comp) {
             return None;
         }
+        let size = output.output_size(comp, &item.settings);
         let directory = tempfile::Builder::new().prefix("effectcraft-fanout-").tempdir().ok()?;
         let (total, free) = crate::sysinfo::disk_space(directory.path())?;
         if total == 0 || free.saturating_sub(disk_reserve(total)) < CACHE_BYTES || crate::sysinfo::is_memory_backed(directory.path()) {
             return None;
         }
         let cache = DiskCache::open(directory.path(), CACHE_BYTES).ok()?;
-        Some(Self { cache, _directory: directory, follower: false, more: true, frames })
+        Some(Self { cache, _directory: directory, follower: false, more: true, frames, size })
     }
 }
 
 pub(super) fn prepare(history: &mut Option<History>, project: &Project, remaining: &[PlannedOutput]) {
-    let more = has_copy(remaining);
+    let more = has_follower(remaining);
     if history.is_none() && !more {
         return;
     }
@@ -132,8 +190,10 @@ pub(super) fn finish(history: &mut Option<History>, planned: &PlannedOutput, res
     // Writes are asynchronous. Drain even on failure before removing the
     // directory, and never let a follower race its leader's pending write.
     active.cache.flush();
-    let complete = result.is_some_and(|r| r.path == planned.path && r.frames == active.frames && r.bytes > 0 && r.log.is_none() && r.overflow.is_empty());
-    let reused = result.and_then(|r| r.timing.as_ref()).map(|t| t.reused_frames);
+    let complete = result.is_some_and(|r| {
+        r.path == planned.path && r.frames == active.frames && (r.width, r.height) == active.size && r.bytes > 0 && r.log.is_none() && r.overflow.is_empty()
+    });
+    let reused = result.and_then(|r| r.timing.as_ref()).filter(|t| t.frames == active.frames && t.gpu_fallback_frames == 0).map(|t| t.reused_frames);
     if complete
         && active.follower
         && let Some(frames) = reused
@@ -144,5 +204,112 @@ pub(super) fn finish(history: &mut Option<History>, planned: &PlannedOutput, res
     let expected = if active.follower { active.frames } else { 0 };
     if !complete || !active.more || reused != Some(expected) || !active.cache.has_encoded() {
         *history = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use effectcraft_color::Label;
+    use effectcraft_project::build::{self, Ids};
+    use effectcraft_project::render_queue::{AudioFormat, AudioOutput, OpusApplication, RenderQueueItem, RenderTiming};
+    use effectcraft_project::{Comp, Footage, MatteKind, TrackMatte};
+    use effectcraft_render::disk_cache::{EncodedPacket, EncodedUnit};
+    use effectcraft_time::FrameRate;
+
+    use super::*;
+
+    fn delivery(module: usize, path: &str) -> PlannedOutput {
+        let mut item = RenderQueueItem::new(1, ItemId(2));
+        item.output = OutputModule::for_format(OutputFormat::WebM);
+        item.output.output = path.into();
+        item.output.audio = AudioOutput::Off;
+        PlannedOutput { item, path: path.into(), module, segment: 1 }
+    }
+
+    #[test]
+    fn soundtrack_changes_preserve_only_the_video_opportunity() {
+        let mut pair = [delivery(1, "silent.webm"), delivery(2, "speech.webm")];
+        let sound = &mut pair[1].item.output;
+        sound.name = "Speech".into();
+        sound.audio = AudioOutput::On;
+        sound.audio_channels = 1;
+        sound.audio_sample_rate = 24_000;
+        sound.audio_format = AudioFormat::S24;
+        sound.opus_bitrate_kbps = 48;
+        sound.opus_application = OpusApplication::Voip;
+        assert!(has_follower(&pair));
+        let mut split = pair[1].clone();
+        split.segment = 2;
+        assert!(!has_follower(&[pair[0].clone(), pair[1].clone(), split]));
+        pair[1].item.settings.resolution = 0.5;
+        assert!(!has_follower(&pair));
+        pair[1].item.settings = pair[0].item.settings.clone();
+        pair[1].item.output.webm_codec = WebmVideoCodec::Av1;
+        assert!(!has_follower(&pair));
+    }
+
+    #[test]
+    fn an_audio_file_must_be_isolated_from_every_reachable_picture() {
+        let mut project = Project::default();
+        let rate = FrameRate::FPS_30;
+        let mut nested = Comp::new(32, 32, rate, rate.tick_of(3));
+        let audio = Footage { kind: FootageKind::Audio, has_audio: true, ..Default::default() };
+        let id = project.add_item("Audio", Label::Red, None, ItemKind::Footage(audio));
+        let mut sound = build::layer(&mut project, &nested, "Audio", LayerSource::Footage { item: id }, (0, 0), None);
+        sound.switches.video = false;
+        let matte = TrackMatte { layer: sound.id, kind: MatteKind::Alpha };
+        nested.layers.push(sound);
+        let shape = build::layer(&mut project, &nested, "Shape", LayerSource::Shape, (32, 32), None);
+        nested.layers.push(shape);
+        let child = project.add_item("Child", Label::Red, None, ItemKind::Comp(nested.into()));
+        let mut comp = Comp::new(32, 32, rate, rate.tick_of(3));
+        let wrapper = build::layer(&mut project, &comp, "Child", LayerSource::Comp { item: child }, (32, 32), None);
+        comp.layers.push(wrapper);
+        let root = project.add_item("Root", Label::Red, None, ItemKind::Comp(comp.into()));
+        project.add_item("Unused", Label::Red, None, ItemKind::Footage(Footage::default()));
+        assert!(generated_video(&project, root));
+        project.comp_mut(child).unwrap().layers.last_mut().unwrap().track_matte = Some(matte);
+        assert!(!generated_video(&project, root));
+        let spec = effectcraft_effects::find("ec.generate.audiospectrum").unwrap();
+        let spectrum = effectcraft_effects::instantiate(spec, &mut Ids(&mut project.next_id), spec.name, [32.0; 2]);
+        let shape = project.comp_mut(child).unwrap().layers.last_mut().unwrap();
+        shape.track_matte = None;
+        shape.props.sub_mut("effects").unwrap().children.push(spectrum.into());
+        assert!(!generated_video(&project, root));
+    }
+
+    #[test]
+    fn only_a_complete_commit_can_lend_packets_to_the_next_slot() {
+        let dest = tempfile::tempdir().unwrap();
+        let mut outputs = [1, 2, 3].map(|i| delivery(i, dest.path().join(format!("{i}.webm")).to_str().unwrap()));
+        outputs[1].item.output.audio = AudioOutput::On;
+        let history = || {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = DiskCache::open(dir.path(), CACHE_BYTES).unwrap();
+            let packet = EncodedPacket { data: vec![1, 2], key: true, offset: 0, after: 1 };
+            let unit = EncodedUnit { packets: vec![packet; 2] };
+            assert!(cache.put_encoded(1, unit, &Default::default(), cache.drop_generation(), std::time::SystemTime::now()));
+            Some(History { cache, _directory: dir, follower: false, more: true, frames: 2, size: (32, 32) })
+        };
+        let mut result = ExportResult {
+            path: outputs[0].path.clone(),
+            frames: 2,
+            bytes: 4,
+            width: 32,
+            height: 32,
+            timing: Some(RenderTiming { frames: 2, ..Default::default() }),
+            ..Default::default()
+        };
+        let mut active = history();
+        finish(&mut active, &outputs[0], Some(&result));
+        prepare(&mut active, &Project::default(), &outputs[1..]);
+        assert!(active.as_ref().unwrap().cache().get_encoded(1).is_some());
+        finish(&mut active, &outputs[1], None);
+        assert!(active.is_none());
+
+        let mut active = history();
+        result.path = outputs[2].path.clone();
+        finish(&mut active, &outputs[0], Some(&result));
+        assert!(active.is_none());
     }
 }
