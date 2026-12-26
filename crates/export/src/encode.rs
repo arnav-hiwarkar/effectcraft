@@ -324,7 +324,7 @@ pub(crate) trait VideoEncoder: Send {
     fn sample_entry(&self) -> SampleEntry;
     fn input(&self, depth: BitDepth) -> Input;
     /// Only immediate, closed groups with no rate history may be replayed in this movie.
-    fn repeatable_interval(&self) -> Option<u32> {
+    fn repeatable_interval(&self, _depth: BitDepth) -> Option<u32> {
         None
     }
     /// This encoder will see at most one complete group on the scheduled grid.
@@ -742,7 +742,11 @@ pub(crate) fn mix(cx: &Cx, start: effectcraft_time::Tick, n: usize, sr: u32) -> 
 
 pub(crate) fn mix_channels(cx: &Cx, start: Tick, n: usize, sr: u32, channels: u8) -> Vec<f32> {
     let st = effectcraft_render::audio::mix_comp(&cx.project, cx.footage, cx.expr, cx.comp, start, n, sr);
-    if channels == 1 { st.as_chunks::<2>().0.iter().map(|p| (p[0] + p[1]) * 0.5).collect() } else { st }
+    if channels == 1 { mono(&st).collect() } else { st }
+}
+
+pub(crate) fn mono(stereo: &[f32]) -> impl Iterator<Item = f32> {
+    stereo.as_chunks::<2>().0.iter().map(|p| (p[0] + p[1]) * 0.5)
 }
 
 /// PCM bytes of samples in `fmt` (little or big endian).
@@ -1342,10 +1346,7 @@ struct MovieSetup<'a> {
 fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64, try_external: bool) -> Result<MovieSetup<'a>> {
     let rate = job.settings.rate(comp);
     let fmt = job.output.format;
-    let channels = match job.output.channels {
-        Channels::Rgba if !matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) => Channels::Rgb,
-        c => c,
-    };
+    let channels = job.output.channels;
     let codes = output_codes(&job.project.settings, channels);
 
     let window = crate::admission::admit(job, comp, total);
@@ -1458,7 +1459,7 @@ fn movie_runs<'c, 'a>(job: &'c Cx<'a>, comp: &'c Comp, tracks: &MovieTracks, key
         && stream.is_none()
         && job.options.kept.is_none()
         && job.options.hardware.is_none()
-        && encoder.repeatable_interval() == Some(keyint)
+        && encoder.repeatable_interval(job.project.settings.bit_depth) == Some(keyint)
         && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice))
         && let Some(end) = store.next_hit()
     {
@@ -1596,12 +1597,12 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
 
 /// None only for a proven pre-dispatch refusal, before progress, output or
 /// companions. A missing first packet says nothing about submitted input.
-async fn movie_attempt(
-    job: &Cx<'_>,
+async fn movie_attempt<'a>(
+    job: &Cx<'a>,
     comp: &Comp,
     st: &mut State<'_>,
     companions: &mut Option<&mut dyn Av1Muxes>,
-    setup: MovieSetup<'_>,
+    setup: MovieSetup<'a>,
 ) -> Result<Option<Report>> {
     let fmt = job.output.format;
     let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, mut reuse, even, beside, limits, window } = setup;

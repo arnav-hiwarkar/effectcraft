@@ -191,6 +191,12 @@ pub enum HardwareRefusal {
 }
 
 pub trait HardwareVideo: Send + Sync {
+    /// Permit strict file exports to retain and reuse whole built-in bitrate
+    /// streams after open declines. An accepted session stays isolated.
+    fn fallback_history(&self) -> bool {
+        false
+    }
+
     /// Take the whole request or refuse it. `stop` is the export's stop request; every wait here and
     /// in the job must watch it.
     fn open<'a>(&'a self, request: &HardwareRequest, stop: Option<&'a AtomicBool>) -> std::result::Result<Box<dyn HardwareJob + 'a>, HardwareRefusal>;
@@ -420,11 +426,6 @@ impl Receipt {
 /// The hardware encoder of this movie, or `None`: the built-in one runs, and the log says why.
 pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Codes) -> Result<Option<Hardware<'a>>> {
     let Some(hook) = cx.job.options.hardware.filter(|_| takes(cx.output.format)) else { return Ok(None) };
-    // The queue normally rejects RGBA. A direct API caller must not fall through to
-    // the legacy RGB coercion in the software movie writer either.
-    if cx.output.channels == Channels::Rgba {
-        return Err(ExportError::Unsupported("H.264, HEVC and AV1 cannot preserve an alpha channel".into()));
-    }
     let opened = request(cx, w, h, rate, codes).map_err(HardwareRefusal::Declined).and_then(|request| {
         // Reserve the submission worker, the two planar exchange slots
         // and one session as a unit before opening a provider. The helper
@@ -449,6 +450,11 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
     match opened {
         Ok(hardware) => Ok(Some(hardware)),
         Err(HardwareRefusal::Declined(why)) => {
+            // No provider survived open and no source was drawn. Never arm
+            // this on a later submit failure, even before its first send.
+            if hook.fallback_history() {
+                crate::kept::enable_fallback_history(cx);
+            }
             cx.note_hardware(Err(why));
             Ok(None)
         }

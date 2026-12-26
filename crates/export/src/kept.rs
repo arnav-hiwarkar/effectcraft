@@ -63,6 +63,25 @@ fn build() -> Option<u128> {
     })
 }
 
+/// Only open-time fallback may use the ordinary built-in bitrate history.
+/// Keep the entire rate history indivisible even for a legacy splice caller.
+/// Kept::new still requires strict footage and a non-deferred renderer.
+pub(crate) fn enable_fallback_history(cx: &Cx<'_>) {
+    use effectcraft_project::render_queue::RenderLog;
+
+    if cx.even_groups || cx.sink.is_some() || cx.options.staged_timeline || cx.options.log == RenderLog::PlusPerFrameInfo {
+        return;
+    }
+    let bitrate = match cx.output.format {
+        OutputFormat::H264 => true,
+        OutputFormat::Hevc | OutputFormat::Av1 => cx.output.codec.rate_control == RateControlMode::Bitrate,
+        _ => false,
+    };
+    if bitrate && let Some(kept) = Kept::new(cx.job) {
+        let _ = cx.kept.set(kept);
+    }
+}
+
 /// A job's side of the cache: the source files its frames were drawn from, and counts.
 pub(crate) struct Kept<'a> {
     pub rate_reuse: RateReuse,
@@ -597,7 +616,7 @@ struct StreamKeys {
 impl<'c, 'a> Stream<'c, 'a> {
     /// Ask the encoder for its initial description only when the job can keep this stream.
     pub fn new(cx: &'c Cx<'a>, comp: &'c Comp, plan: StreamPlan, describe: impl FnOnce() -> String) -> Option<Self> {
-        let kept = cx.kept.as_ref().filter(|_| plan.reusable())?;
+        let kept = cx.kept.get().filter(|_| plan.reusable())?;
         let StreamPlan { grid, placed, per_frame, total, even } = plan;
         let whole = placed && kept.rate_reuse != RateReuse::Groups;
         let about = describe();

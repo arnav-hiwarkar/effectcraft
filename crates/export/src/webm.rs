@@ -268,6 +268,27 @@ fn opus_ns(samples: usize) -> u32 {
     ((samples as u64 * 1_000_000_000 + rate / 2) / rate) as u32
 }
 
+/// Shared by a single ladder admission group. Capture only the first
+/// four-second-or-shorter chunk. At very low video rates later chunks
+/// still take the ordinary bounded path, with the original mix boundaries.
+#[derive(Default)]
+pub(crate) struct OpusMix {
+    first: Option<(Tick, Vec<f32>)>,
+}
+
+impl OpusMix {
+    fn append(&mut self, job: &Cx, start: Tick, frames: usize, channels: u8, dst: &mut Vec<f32>) {
+        let (at, stereo) = self.first.get_or_insert_with(|| (start, crate::encode::mix_channels(job, start, frames, OPUS_RATE, 2)));
+        if *at != start || stereo.len() != frames * 2 {
+            dst.extend(crate::encode::mix_channels(job, start, frames, OPUS_RATE, channels));
+        } else if channels == 1 {
+            dst.extend(crate::encode::mono(stereo));
+        } else {
+            dst.extend_from_slice(stereo);
+        }
+    }
+}
+
 pub(crate) struct OpusTrack {
     enc: Option<opus::Encoder>,
     cursor: i64,
@@ -302,7 +323,18 @@ impl OpusTrack {
         video.max(audio)
     }
 
-    pub(crate) fn until(&mut self, job: &Cx, until: Tick, finish: bool, mut push: impl FnMut(i64, Vec<u8>, u32)) -> Result<()> {
+    pub(crate) fn until(&mut self, job: &Cx, until: Tick, finish: bool, push: impl FnMut(i64, Vec<u8>, u32)) -> Result<()> {
+        self.until_mixed(job, until, finish, None, push)
+    }
+
+    pub(crate) fn until_mixed(
+        &mut self,
+        job: &Cx,
+        until: Tick,
+        finish: bool,
+        mut shared: Option<&mut OpusMix>,
+        mut push: impl FnMut(i64, Vec<u8>, u32),
+    ) -> Result<()> {
         let Some(channels) = self.enc.as_ref().map(|enc| enc.channels()) else { return Ok(()) };
         let end = if finish { self.end } else { until.to_units_floor(i64::from(OPUS_RATE)).min(self.end) };
         loop {
@@ -313,7 +345,11 @@ impl OpusTrack {
             if end > self.cursor {
                 let n = (end - self.cursor).min(4 * i64::from(OPUS_RATE));
                 let start = Tick::from_units(self.cursor, i64::from(OPUS_RATE));
-                self.pcm.extend(crate::encode::mix_channels(job, start, n as usize, OPUS_RATE, channels));
+                if let Some(mix) = shared.take() {
+                    mix.append(job, start, n as usize, channels, &mut self.pcm);
+                } else {
+                    self.pcm.extend(crate::encode::mix_channels(job, start, n as usize, OPUS_RATE, channels));
+                }
                 self.cursor += n;
             }
             let done = self.cursor >= end;

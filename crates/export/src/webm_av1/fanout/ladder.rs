@@ -161,21 +161,19 @@ impl Renditions for Ladder<'_> {
         self.active.truncate(keep);
     }
 
-    fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block]) {
+    fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block], mix: &mut crate::webm::OpusMix) {
         let mut keep = 0;
         for rung in &mut self.active {
             if stopped(job) || rung.group.is_empty() {
                 break;
             }
-            let result = job.timed(Phase::Write, || {
-                if rung.share_opus {
-                    // The leader has already sorted its cluster. Borrow only
-                    // audio, including the one final DiscardPadding, in order.
-                    rung.writer.write_group(&rung.group, leader.iter().filter(|b| b.track == 2))
-                } else {
-                    rung.writer.group(job, &rung.group, until, last)
-                }
-            });
+            let result = if rung.share_opus {
+                // The leader has already sorted its cluster. Borrow only
+                // audio, including the one final DiscardPadding, in order.
+                job.timed(Phase::Write, || rung.writer.write_group(&rung.group, leader.iter().filter(|b| b.track == 2)))
+            } else {
+                rung.writer.group(job, &rung.group, until, last, mix)
+            };
             if let Err(error) = result {
                 log::info!("AV1 ladder group refused: {error}");
                 break;
