@@ -736,6 +736,11 @@ impl<'c, 'a> Stream<'c, 'a> {
         };
         let key = hash(|h| {
             h.write(&kept.build.to_le_bytes());
+            // WGSL conversion can round differently from the float reader.
+            // A control export must not consume the other policy's samples.
+            if cx.gpu_master_policy() {
+                h.write(b"prores-device-planes-v1");
+            }
             // Displaying LAST freezes the inter reconstruction and its CDFs.
             // The sample entry alone cannot distinguish these two encodes.
             if cx.av1_holds().is_some() {

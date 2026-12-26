@@ -7,11 +7,12 @@ use effectcraft_project::{BitDepth, Comp};
 use effectcraft_render::{MasterCrop, MasterFormat, MasterPlanes, MoviePack};
 use web_time::Instant;
 
-use super::{Cx, FrameSample, Input, Pixels, Stage};
+use super::{Cx, FrameSample, Input, Pixels, ReadLog, Stage};
 use crate::{ExportError, Result};
 
 #[derive(Default)]
 pub(super) struct Master {
+    gpu: std::sync::OnceLock<bool>,
     checked: AtomicU64,
     packed: AtomicU64,
     retried: AtomicU64,
@@ -27,17 +28,22 @@ impl Cx<'_> {
         Ok(())
     }
 
-    pub(super) fn can_pack_master(&self, comp: &Comp, size: (u32, u32)) -> bool {
+    /// Snapshot the packing policy before the packet lookup, even if Auto
+    /// has yet to choose a renderer. Frame keys already identify the device.
+    pub(crate) fn gpu_master_policy(&self) -> bool {
         self.output.format == OutputFormat::ProRes
             && self.project.settings.bit_depth != BitDepth::Bpc8
-            && self.kept.get().is_none()
+            && self.settings.field_render == FieldRender::Off
+            && !self.output.resize.enabled
+            && *self.master.gpu.get_or_init(|| std::env::var_os("EFFECTCRAFT_GPU_MASTER").is_none_or(|v| v != "0"))
+    }
+
+    pub(super) fn can_pack_master(&self, comp: &Comp, size: (u32, u32)) -> bool {
+        self.gpu_master_policy()
             && self.job.accel.is_some_and(|a| a.available())
             && self.choice().is_none_or(|c| c.renderer == crate::JobRenderer::Gpu)
             && !self.deferred()
-            && self.settings.field_render == FieldRender::Off
-            && !self.output.resize.enabled
             && self.output.output_size(comp, self.settings) == size
-            && std::env::var_os("EFFECTCRAFT_GPU_MASTER").is_none_or(|v| v != "0")
     }
 
     fn master_crop(&self, comp: &Comp, size: (u32, u32)) -> Option<MasterCrop> {
@@ -54,18 +60,30 @@ impl Cx<'_> {
         };
         let draw = |k, on| {
             let gpu = on == crate::JobRenderer::Gpu;
-            if gpu && let Some(frame) = self.master_picture(comp, k, (w, h), chroma, to) {
-                return (Pixels::ProRes(Ok(frame)), Some(true));
+            if gpu {
+                let log = self.kept.get().map(|kept| kept.log());
+                if let Some(frame) = self.master_picture(comp, k, (w, h), chroma, to, log.as_ref()) {
+                    return (Pixels::ProRes(Ok(frame)), Some(true), log.map(ReadLog::into_files));
+                }
             }
             // Never route a declined deep request through byte RGBA.
             let img = self.frame_on(comp, k, on);
-            (Input::ProRes(chroma).pack(self, comp, &img, channels, w, h), gpu.then_some(false))
+            let files = self.kept.get().and_then(|kept| kept.files(k));
+            (Input::ProRes(chroma).pack(self, comp, &img, channels, w, h), gpu.then_some(false), files)
         };
         self.timed(Stage::Render, || {
             self.draw_nested(comp, &ks);
             // Count the winning compositor's pictures only, after Auto drops
             // its warm-ups and losing samples. Held frames need no new pack.
-            self.render_frames(ks, draw, |_, (pixels, result)| {
+            self.render_frames(ks, draw, |k, (pixels, result, files)| {
+                // Both probes draw the first tick. The last trial to draw
+                // need not be the one whose picture goes to the encoder.
+                if let Some(kept) = self.kept.get() {
+                    match files {
+                        Some(files) => kept.note(k, files),
+                        None => kept.forget(k),
+                    }
+                }
                 if let Some(accepted) = result {
                     let counter = if accepted { &self.master.packed } else { &self.master.retried };
                     counter.fetch_add(1, Ordering::Relaxed);
@@ -75,9 +93,10 @@ impl Cx<'_> {
         })
     }
 
-    fn master_picture(&self, comp: &Comp, k: u64, (w, h): (u32, u32), chroma: ChromaFormat, to: MoviePack) -> Option<Frame> {
+    fn master_picture(&self, comp: &Comp, k: u64, (w, h): (u32, u32), chroma: ChromaFormat, to: MoviePack, reads: Option<&ReadLog>) -> Option<Frame> {
         let FrameSample::Progressive(time) = self.settings.sample(comp, k) else { return None };
-        let r = self.renderer_on(crate::JobRenderer::Gpu);
+        let mut r = self.renderer_on(crate::JobRenderer::Gpu);
+        r.reads = reads;
         let accel = r.active_accel().filter(|a| a.available())?;
         let (format, bits, scale) = match chroma {
             ChromaFormat::Yuv444 => (MasterFormat::Yuv444p12, 12, 4),
@@ -258,10 +277,13 @@ mod tests {
                 }
                 Some(())
             }
-            fn comp_frame_master_crop(&self, _: &Renderer, _: ItemId, t: Tick, to: MoviePack, crop: MasterCrop, dst: MasterPlanes<'_>) -> Option<()> {
+            fn comp_frame_master_crop(&self, r: &Renderer, _: ItemId, t: Tick, to: MoviePack, crop: MasterCrop, dst: MasterPlanes<'_>) -> Option<()> {
                 assert!(matches!(to, MoviePack::Rgba(AlphaMode::Premultiplied)));
                 assert_eq!(crop, MasterCrop { source: (17, 7), origin: (-1, -1) });
                 assert_eq!(dst.size, crop.source);
+                if let Some(reads) = r.reads {
+                    reads.mark_incomplete();
+                }
                 if FrameRate::FPS_25.frame_at(t) == 4 {
                     return None;
                 }
@@ -339,5 +361,26 @@ mod tests {
         // Associated grey is a quarter here, unassociated grey would be half.
         assert!(retry.y[19] < 4 * (64 + 876 / 3));
         assert!(cx.master_description().contains("GPU crop 17×7 at (-1, -1)"));
+
+        // A foreground disk cache must neither force float readback nor
+        // attribute a refused attempt's incomplete log to its replacement.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let disk = effectcraft_render::disk_cache::DiskCache::open(dir.path(), 1 << 20).unwrap();
+            let cached = Job {
+                options: crate::JobOptions { strict_footage: true, kept: Some(disk.as_ref()), renderer: Some(&gpu), ..Default::default() },
+                ..shifted_job
+            };
+            let cx = Cx::new(&cached);
+            for k in [2, 4] {
+                let batch = block_on(cx.movie_frames(cx.comp().unwrap(), vec![k], &Held::new(), (Channels::Rgba, 17, 7), input));
+                let Pixels::ProRes(Ok(frame)) = batch[0].as_ref() else { panic!("missing cached master") };
+                let files = cx.kept.get().unwrap().files(k).unwrap();
+                assert_eq!(files.is_complete(), k == 4);
+                assert_eq!(frame.alpha.as_ref().unwrap()[18] == 1234, k == 2);
+            }
+            assert!(cx.master_description().contains("1 pictures accepted, 1 float retries"));
+        }
     }
 }

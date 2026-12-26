@@ -127,15 +127,24 @@ each frame, including the last column of odd-width 422 output.
 On GPU renders, including Vulkan, eligible deep jobs can pack those planes
 on the compositor device. Compression still uses the built-in software
 encoder. This path requires progressive frames, Resize off, synchronous
-readback and no active persistent packet cache. A device that supports
-cropped packing receives the source size and signed crop origin.
-A refused or invalid picture goes back through the float
+readback and a supported device. A disk cache hit can supply the sample
+directly. On a miss the GPU can pack the frame and log its source files.
+Auto retains the selected picture's source record, including any warning
+that the record is incomplete. A refused or invalid picture goes back through the float
 path at the same time. The receipt counts accepted GPU pictures and float
 retries separately. A held picture can supply multiple samples, so these
 counts can differ from the number of sample headers checked.
 
+For a cropped master the GPU pairs horizontal samples from the left edge
+of the output. Negative edges add transparent black before alpha conversion
+or background compositing. The receipt shows the signed origin and size
+when a cropped picture was accepted. For interior windows a verified change
+outside the crop can leave packed samples intact. Padded windows repack on
+source changes. The encoder always receives complete planes.
+
 Set `EFFECTCRAFT_GPU_MASTER=0` to compare with float readback on the same
-device. Compare decoded coverage and colour as well as total export time.
+device. The disk cache distinguishes these two conversion policies.
+Compare decoded coverage and colour as well as total export time.
 GPU rounding can change an individual colour code and the compressed bytes.
 An intermediate passthrough preserves the source packets and reports its
 copy method separately.
