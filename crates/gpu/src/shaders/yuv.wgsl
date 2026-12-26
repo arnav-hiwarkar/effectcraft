@@ -17,6 +17,8 @@ struct YP {
 // Specialize the hardware layout separately so ordinary planar conversions
 // and local consumers keep their existing packing loop.
 override SEMIPLANAR: bool = false;
+// Separate pipelines keep filtering out of the ordinary conversion.
+override RESIZE: u32 = 0u; // 1 bilinear, 2 Catmull-Rom
 const TEN_BIT = 1u;
 const MEAN_COLOUR = 2u;
 const DITHER = 4u;
@@ -58,8 +60,66 @@ fn round_pos(x: f32) -> f32 {
     return select(f, f + 1.0, x - f >= 0.5);
 }
 
+fn tap(p: vec2<i32>, src: vec2<u32>) -> vec4<f32> {
+    if (any(p < vec2<i32>(0)) || any(p >= vec2<i32>(src))) {
+        return vec4<f32>(0.0);
+    }
+    return textureLoad(frame, p, 0);
+}
+
+fn cubic_weights(t: f32) -> vec4<f32> {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return vec4<f32>(-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0,
+                     -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2);
+}
+
+fn filtered(pos: vec2<u32>) -> vec4<f32> {
+    if (RESIZE == 0u) {
+        return textureLoad(frame, vec2<i32>(pos), 0);
+    }
+    let src = textureDimensions(frame, 0);
+    let dst = Y.size.xy;
+    // ((pos + 0.5) * src / dst - 0.5) + 1. The bias keeps even the
+    // first upscaled tap unsigned. Divide before converting the remainder
+    // to float so UHD coordinates retain the full fractional precision.
+    let den = dst * 2u;
+    var num = (pos * 2u + vec2<u32>(1u)) * src + dst;
+    if (RESIZE == 2u) {
+        // Image::resize_bicubic clamps centres but not the exterior taps.
+        num = clamp(num, den, src * den);
+    }
+    let base = vec2<i32>(num / den) - vec2<i32>(1);
+    let f = vec2<f32>(num % den) / vec2<f32>(den);
+    if (RESIZE == 1u) {
+        let a = tap(base, src);
+        let b = tap(base + vec2<i32>(1, 0), src);
+        let c = tap(base + vec2<i32>(0, 1), src);
+        let d = tap(base + vec2<i32>(1, 1), src);
+        let top = a + (b - a) * f.x;
+        let bot = c + (d - c) * f.x;
+        let p = top + (bot - top) * f.y;
+        // warp::resample draws visible samples onto a transparent canvas.
+        return select(p, vec4<f32>(0.0), p.a <= 0.0);
+    }
+    let wx = cubic_weights(f.x);
+    let wy = cubic_weights(f.y);
+    var p = vec4<f32>(0.0);
+    for (var j = 0; j < 4; j++) {
+        for (var i = 0; i < 4; i++) {
+            p += tap(base + vec2<i32>(i - 1, j - 1), src) * (wx[i] * wy[j]);
+        }
+    }
+    // Match normalize_bicubic, including overshoot at hard alpha edges.
+    if (p.a > 1.0) {
+        p *= 1.0 / p.a;
+    }
+    p = max(p, vec4<f32>(0.0));
+    return vec4<f32>(p.rgb, min(p.a, 1.0));
+}
+
 fn px(x: u32, y: u32) -> vec3<f32> {
-    let p = textureLoad(frame, vec2<i32>(i32(x), i32(y)), 0);
+    let p = filtered(vec2<u32>(x, y));
     if (has(DEEP_RGB)) {
         // Source::pixel treats NaN coverage as transparent and NaN colour as black.
         // Keep premultiplied colour until after compositing, then clamp once.

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use effectcraft_project::ItemId;
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420};
-use effectcraft_render::{Pending420, Renderer};
+use effectcraft_render::{Pending420, Renderer, SurfaceResize};
 use effectcraft_time::Tick;
 use wgpu::util::DeviceExt;
 
@@ -25,7 +25,7 @@ pub(crate) struct YuvPipe {
     bgl: wgpu::BindGroupLayout,
     pipe: wgpu::ComputePipeline,
     #[cfg(not(target_arch = "wasm32"))]
-    surface: std::sync::OnceLock<Result<wgpu::ComputePipeline, String>>,
+    surface: [std::sync::OnceLock<Result<wgpu::ComputePipeline, String>>; 3],
     pool: Arc<Mutex<Pool>>,
     traffic: Mutex<PackedTraffic>,
 }
@@ -505,7 +505,13 @@ pub(crate) fn start<'a>(
     render: impl FnOnce(&mut Enc<'a>) -> Option<GpuImage>,
 ) -> Option<Pending<'a>> {
     let target = Target::movie(&e.g.device);
-    start_for(e, yp, (w, h), bg, conversion, (target, &yp.pipe), render)
+    start_for(e, yp, (w, h), bg, conversion, Packing { target, pipeline: &yp.pipe, resize: None }, render)
+}
+
+struct Packing<'a> {
+    target: Target,
+    pipeline: &'a wgpu::ComputePipeline,
+    resize: Option<SurfaceResize>,
 }
 
 fn start_for<'a>(
@@ -514,14 +520,15 @@ fn start_for<'a>(
     (w, h): (u32, u32),
     bg: [f32; 3],
     conversion: Conversion,
-    (target, pipeline): (Target, &wgpu::ComputePipeline),
+    Packing { target, pipeline, resize }: Packing,
     render: impl FnOnce(&mut Enc<'a>) -> Option<GpuImage>,
 ) -> Option<Pending<'a>> {
     let g = e.g;
     if !g.can_wait() {
         return None;
     }
-    let layout = Layout::new(w, h, conversion.output(), &g.device.limits())?.movie();
+    let (ow, oh) = resize.map_or((w, h), |r| r.size);
+    let layout = Layout::new(ow, oh, conversion.output(), &g.device.limits())?.movie();
     let size = match target {
         #[cfg(not(target_arch = "wasm32"))]
         Target::Surface => layout.surface_bytes()?,
@@ -547,7 +554,7 @@ fn start_for<'a>(
     }
     e.submit();
     g.check_health().ok()?;
-    yp.submitted(layout, conversion, target, size);
+    yp.submitted(layout, conversion, target, size, resize);
     // queue_map installs the queue pin independently of the map callback.
     // The reservation also stays live through the host reader's unmap.
     let map = g.queue_map(buffers.mapped_buffer(), Arc::clone(&slot.pin))

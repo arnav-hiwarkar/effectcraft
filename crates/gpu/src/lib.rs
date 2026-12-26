@@ -442,7 +442,20 @@ impl Accelerator for Gpu {
         bg: [f32; 3],
         format: effectcraft_raster::yuv::surface::Format,
     ) -> Option<Pending420<'_, effectcraft_render::SurfaceLease>> {
-        self.start_surface(r, comp, t, bg, format)
+        self.start_surface(r, comp, t, bg, format, None)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn comp_frame_resized_surface(
+        &self,
+        r: &Renderer,
+        comp: ItemId,
+        t: Tick,
+        bg: [f32; 3],
+        format: effectcraft_raster::yuv::surface::Format,
+        resize: effectcraft_render::SurfaceResize,
+    ) -> Option<Pending420<'_, effectcraft_render::SurfaceLease>> {
+        self.start_surface(r, comp, t, bg, format, Some(resize))
     }
 
     fn supports_effect(&self, id: &str) -> bool {

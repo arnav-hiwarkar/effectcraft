@@ -14,7 +14,7 @@ use super::{Conversion, Layout, Target, YuvPipe};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PackedTraffic {
     pub submissions: u64,
-    /// Logical RGBA32F texture loads including repeated mean-colour edges.
+    /// Logical RGBA32F taps including repeated mean-colour edges and transparent filter taps.
     pub texture_reads: u64,
     /// Includes the padding subset reported in `padding`.
     pub storage_writes: u64,
@@ -43,14 +43,18 @@ impl crate::GpuContext {
 }
 
 impl YuvPipe {
-    pub(super) fn submitted(&self, layout: Layout, conversion: Conversion, target: Target, size: u64) {
+    pub(super) fn submitted(&self, layout: Layout, conversion: Conversion, target: Target, size: u64, resize: Option<effectcraft_render::SurfaceResize>) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
         let pixels = u64::from(layout.w) * u64::from(layout.h);
         let cells = u64::from(layout.w.div_ceil(2)) * u64::from(layout.h.div_ceil(2));
         let loads = if conversion.output().codes == Codes420::EightMean { cells * 4 } else { pixels };
+        let taps = resize.map_or(1, |r| match r.quality {
+            effectcraft_project::render_queue::ResizeQuality::Low => 4,
+            effectcraft_project::render_queue::ResizeQuality::High => 16,
+        });
         let active = (pixels + cells * 2) * u64::from(layout.sample);
         t.submissions = t.submissions.saturating_add(1);
-        t.texture_reads = t.texture_reads.saturating_add(loads * 16);
+        t.texture_reads = t.texture_reads.saturating_add(loads * taps * 16);
         t.storage_writes = t.storage_writes.saturating_add(size);
         t.padding = t.padding.saturating_add(size - active);
         if target == Target::Staged {
