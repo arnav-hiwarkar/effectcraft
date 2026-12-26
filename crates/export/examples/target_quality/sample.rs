@@ -84,3 +84,37 @@ impl Clip {
         Ok(total)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::Clip;
+    use effectcraft_export::shot::quality::Target;
+
+    #[test]
+    fn late_chroma_pulse_selects_a_contiguous_window_without_joining_shots() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir.path().join("reference.yuv");
+        let clip = Clip {
+            width: 16,
+            height: 8,
+            depth: 8,
+            fps: 25,
+            shots: vec![0..2, 2..26],
+            reference,
+            model: String::new(),
+            target: Target::new(95.0, 90.0).unwrap(),
+        };
+        let bytes = clip.frame_bytes();
+        let mut raw = vec![128; bytes * 26];
+        raw[25 * bytes + 128..].fill(220);
+        fs::write(&clip.reference, &raw).unwrap();
+        let windows = clip.windows(dir.path()).unwrap();
+        let [active, flat] = windows.as_slice() else { panic!("expected both shots") };
+        assert_eq!(active.start + active.frames, 26);
+        assert!(active.start >= 2);
+        assert_eq!(fs::read(&active.raw).unwrap(), raw[bytes * active.start..]);
+        assert_eq!(fs::read(&flat.raw).unwrap(), raw[..2 * bytes]);
+    }
+}

@@ -159,13 +159,15 @@ impl Pick {
             || self.sample.shots.len() != full.shots.len()
             || !full.shots.iter().chain(&self.sample.shots).all(valid)
             || !valid(&movie)
+            || self.sample.encode.is_zero()
+            || self.sample.bytes == 0
             || full.encode.is_zero()
             || full.bytes == 0
             || elapsed < search.saturating_add(full.encode)
         {
             return Err(Rejection::Incomplete);
         }
-        if !target.meets(movie) || full.shots.iter().any(|&s| !target.meets(s)) {
+        if !target.meets(movie) || full.shots.iter().chain(&self.sample.shots).any(|&s| !target.meets(s)) {
             return Err(Rejection::Quality);
         }
         if self.sample.shots.iter().zip(&full.shots).any(|(a, b)| (a.mean - b.mean).abs() > 1.5) {
