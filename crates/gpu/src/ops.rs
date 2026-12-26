@@ -217,15 +217,24 @@ pub fn adjust_mix(e: &mut Enc, canvas: &GpuImage, adjusted: &GpuImage, matte: &G
 }
 
 /// Mix the covered pixels from the local effect input, skipping its halo.
-pub(crate) fn adjust_window(e: &mut Enc, canvas: &GpuImage, adjusted: &GpuImage, window: &effectcraft_render::AdjustmentWindow, opacity: f32) -> GpuImage {
+/// This is a 2D layer boundary, so fold the canvas quantization into the store.
+pub(crate) fn adjust_window(
+    e: &mut Enc,
+    canvas: &GpuImage,
+    adjusted: &GpuImage,
+    window: &effectcraft_render::AdjustmentWindow,
+    opacity: f32,
+    levels: Option<f32>,
+) -> GpuImage {
     let c = window.covered;
     let mut p = Params::default();
     p.u[0] = [c.x1 - c.x0, 1, window.input.x0, window.input.y0];
     p.u[1] = [c.x0, c.y0, c.x1, c.y1];
-    p.f[0][0] = opacity;
+    p.f[0] = [opacity, levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0];
     let alpha = e.data(&window.alpha);
-    let out = e.scratch(canvas.width, canvas.height);
+    let mut out = e.scratch(canvas.width, canvas.height);
     e.pixels("adjust_mix", &p, canvas, Some(adjusted), &out, Some(&alpha));
+    out.levels = levels;
     out
 }
 

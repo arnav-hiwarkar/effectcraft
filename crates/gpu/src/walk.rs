@@ -657,6 +657,9 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
     let mut fx = crate::effects::GpuFx::new(e, below, origin, r.opts.scale, pipe.levels);
     r.run_effects_on(ctx, layer, true, &mut fx);
     let (mut adjusted, offset, _) = fx.finish()?;
+    if !offset.into_iter().all(f64::is_finite) {
+        return None;
+    }
     // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
     if let Some((dx, dy)) = effectcraft_effects::adjustment_crop(offset, origin, (adjusted.width, adjusted.height), (w, h)) {
         adjusted = e.crop(&adjusted, dx, dy, w, h);
@@ -668,7 +671,7 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
         adjusted = ops::convert(e, &adjusted, &c);
     }
     *canvas = if let Some(window) = window {
-        ops::adjust_window(e, canvas, &adjusted, &window, opacity)
+        ops::adjust_window(e, canvas, &adjusted, &window, opacity, pipe.levels)
     } else if layer.blend_mode == BlendMode::Normal {
         ops::adjust_mix(e, canvas, &adjusted, matte.as_ref()?, opacity)
     } else {

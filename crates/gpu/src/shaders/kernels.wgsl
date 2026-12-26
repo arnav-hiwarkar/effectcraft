@@ -1062,6 +1062,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
 // comp `aux` by the footprint's alpha × opacity. The footprint is `data` (RGBA f32 rows of
 // u[0].x pixels); f[0].x = opacity. With u[0].y set, data holds just alpha
 // inside u[1] (exclusive upper bounds). The effect input starts at u[0].zw.
+// f[0].yz optionally supply the layer's output levels and reciprocal.
 @compute @workgroup_size(16, 16)
 fn adjust_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
@@ -1075,7 +1076,7 @@ fn adjust_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (P.u[0].y != 0u) {
         let rect = P.u[1];
         if (any(gid.xy < rect.xy) || any(gid.xy >= rect.zw)) {
-            textureStore(out, p, c);
+            store_q(p, c, P.f[0].y, P.f[0].z);
             return;
         }
         let local = gid.xy - rect.xy;
@@ -1084,7 +1085,7 @@ fn adjust_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let a = textureLoad(aux, at, 0);
     let k = data[index] * P.f[0].x;
-    textureStore(out, p, c + (a - c) * k);
+    store_q(p, c + (a - c) * k, P.f[0].y, P.f[0].z);
 }
 
 // ---------------------------------------------------------------- Classic 3D bokeh depth of field
