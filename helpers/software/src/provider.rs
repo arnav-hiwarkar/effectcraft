@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::os::unix::fs::MetadataExt;
 
-use crate::{Install, Provider, Request, invalid};
+use crate::{HevcParallelism, Install, Provider, Request, invalid};
 
 pub(super) fn pinned(
     provider: Provider,
@@ -13,7 +13,7 @@ pub(super) fn pinned(
     let name = match provider {
         Provider::SvtAv1P10 => "SvtAv1EncApp",
         Provider::AomAv1Realtime8 => "aomenc",
-        Provider::KvazaarHevcFast | Provider::KvazaarHevcB8 => "kvazaar",
+        Provider::KvazaarHevcFast | Provider::KvazaarHevcB8 | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles => "kvazaar",
     };
     pinned_program(name, install, sha256)
 }
@@ -108,7 +108,7 @@ impl Request {
                     "-o".into(), "-".into(), "-".into(),
                 ]);
             }
-            Provider::KvazaarHevcFast | Provider::KvazaarHevcB8 => {
+            Provider::KvazaarHevcFast | Provider::KvazaarHevcB8 | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles => {
                 pairs(&[
                     ("--input", "-"),
                     ("--output", "-"),
@@ -128,8 +128,65 @@ impl Request {
                     ("--range", "tv"),
                 ]);
                 args.extend(["--no-open-gop", "--aud"].map(String::from));
+                if let Some(layout) = self.hevc_parallelism() {
+                    args.extend(["--threads".into(), layout.workers().to_string()]);
+                    match layout {
+                        HevcParallelism::Wavefront { .. } => args.push("--wpp".into()),
+                        HevcParallelism::Tiles { columns, rows } => {
+                            args.extend(["--tiles".into(), format!("{columns}x{rows}"), "--no-wpp".into()]);
+                        }
+                    }
+                }
             }
         }
         args
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(provider: Provider, width: u32, height: u32, threads: u32) -> Request {
+        Request { provider, width, height, fps_num: 30000, fps_den: 1001, frames: 120, target_kbps: 4000, keyint: 60, threads }
+    }
+
+    #[test]
+    fn parallel_recipes_decline_jobs_without_two_independent_workers() {
+        for provider in [Provider::KvazaarHevcWpp, Provider::KvazaarHevcTiles] {
+            for (w, h, workers) in [(3840, 2160, 1), (128, 1080, 8), (1920, 64, 8), (1919, 1080, 8), (1920, 1079, 8)] {
+                assert!(request(provider, w, h, workers).validate().is_err());
+            }
+        }
+        assert!(request(Provider::KvazaarHevcFast, 128, 64, 1).validate().is_ok());
+    }
+
+    #[test]
+    fn partial_ctus_and_worker_limits_bound_the_same_layout_in_trial_and_movie() {
+        for provider in [Provider::KvazaarHevcWpp, Provider::KvazaarHevcTiles] {
+            for (width, height) in [(1026, 514), (1920, 1080), (3840, 2160)] {
+                for threads in [2, 3, 4, 7, 8, 16, 64] {
+                    let movie = request(provider, width, height, threads);
+                    movie.validate().unwrap();
+                    let layout = movie.hevc_parallelism().unwrap();
+                    let trial = Request { frames: 2, keyint: 8, ..movie };
+                    assert_eq!(trial.hevc_parallelism(), Some(layout));
+                    assert!((2..=threads).contains(&layout.workers()));
+                    let args = movie.argv();
+                    let has = |flag: &str| args.iter().any(|s| s == flag);
+                    assert!(args.windows(2).any(|a| a[0] == "--threads" && a[1] == layout.workers().to_string()));
+                    match layout {
+                        HevcParallelism::Wavefront { workers } => {
+                            assert!(has("--wpp") && !has("--tiles") && !has("--no-wpp"));
+                            assert!((workers - 1) * 128 < width && (workers - 1) * 64 < height);
+                        }
+                        HevcParallelism::Tiles { columns, rows } => {
+                            assert!(has("--no-wpp") && !has("--wpp"));
+                            assert!(args.windows(2).any(|a| a[0] == "--tiles" && a[1] == format!("{columns}x{rows}")));
+                        }
+                    }
+                }
+            }
+        }
     }
 }

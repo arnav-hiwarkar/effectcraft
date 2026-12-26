@@ -133,6 +133,26 @@ impl HardwareRequest {
         self.validate_configuration(&config, 0).map(|()| config)
     }
 
+    /// Require WPP alone (None) or one uniform tile grid without WPP.
+    /// Check every selectable PPS, including any unused by the trial's IDR.
+    pub fn validate_hevc_parallelism(&self, config: &[u8], tiles: Option<[u32; 2]>) -> std::result::Result<(), String> {
+        let (_, headers) = self.configuration(config, 0)?;
+        let Headers::Hevc { sps, sets } = headers else { return Err("expected HEVC".into()) };
+        if sps.ctb_size() != 64 || sps.max_num_reorder != 0 {
+            return Err("expected 64-sample HEVC coding tree units and no reordering".into());
+        }
+        for pps in sets.values() {
+            let matches = match tiles {
+                None => pps.entropy_coding_sync && !pps.tiles_enabled,
+                Some(grid) => pps.tiles_enabled && !pps.entropy_coding_sync && pps.uniform_spacing && grid == [pps.num_tile_columns, pps.num_tile_rows],
+            };
+            if !matches {
+                return Err("the HEVC parameter sets do not signal the requested parallel layout".into());
+            }
+        }
+        Ok(())
+    }
+
     fn configuration(&self, config: &[u8], reorder: u32) -> std::result::Result<(SampleEntry, Headers), String> {
         // A sample's time offset is at most two such leads, and MP4 has 31 bits for it.
         let lead = u64::from(reorder) * u64::from(self.rate[1]);

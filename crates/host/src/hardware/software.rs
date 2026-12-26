@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use effectcraft_export::{ExportError, HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HevcOrder};
-use effectcraft_software::{I420, Install, Packet, Provider, Request};
+use effectcraft_software::{HevcParallelism, I420, Install, Packet, Provider, Request};
 use sha2::{Digest, Sha256};
 
 const POLL: Duration = Duration::from_millis(20);
@@ -71,6 +71,8 @@ impl Software {
             "svt-av1" => Provider::SvtAv1P10,
             "aom-av1" => Provider::AomAv1Realtime8,
             "kvazaar" => Provider::KvazaarHevcFast,
+            "kvazaar-wpp" => Provider::KvazaarHevcWpp,
+            "kvazaar-tiles" => Provider::KvazaarHevcTiles,
             "kvazaar-b8" => Provider::KvazaarHevcB8,
             _ => return None,
         };
@@ -89,15 +91,19 @@ impl Software {
             Provider::SvtAv1P10 => "SVT-AV1",
             Provider::AomAv1Realtime8 => "libaom",
             Provider::KvazaarHevcFast => "Kvazaar",
+            Provider::KvazaarHevcWpp => "Kvazaar (wavefront)",
+            Provider::KvazaarHevcTiles => "Kvazaar (tiles)",
             Provider::KvazaarHevcB8 => "Kvazaar (closed B groups)",
         }
     }
 
     fn request(&self, r: &HardwareRequest) -> Result<Request, String> {
-        let codec = match self.provider {
-            Provider::SvtAv1P10 | Provider::AomAv1Realtime8 => HardwareCodec::Av1,
-            Provider::KvazaarHevcFast | Provider::KvazaarHevcB8 => HardwareCodec::Hevc,
-        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16) as u32;
+        self.request_with_budget(r, threads)
+    }
+
+    fn request_with_budget(&self, r: &HardwareRequest, threads: u32) -> Result<Request, String> {
+        let codec = if self.provider.is_hevc() { HardwareCodec::Hevc } else { HardwareCodec::Av1 };
         if r.codec != codec {
             return Err("does not make this format".into());
         }
@@ -107,7 +113,6 @@ impl Software {
         if (r.primaries, r.transfer, r.matrix) != (1, 1, 1) {
             return Err("takes Rec. 709 pictures only".into());
         }
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16) as u32;
         let request = Request {
             provider: self.provider,
             width: r.width,
@@ -149,8 +154,15 @@ impl Software {
         let timing = groups.as_ref().map_or_else(String::new, |g| {
             format!(", decode lead {} frames, IDR every {} frames", g.order.reorder(), g.interval)
         });
+        let parallel = request.hevc_parallelism().map_or_else(String::new, |layout| {
+            let mode = match layout {
+                HevcParallelism::Wavefront { .. } => "WPP".to_owned(),
+                HevcParallelism::Tiles { columns, rows } => format!("{columns}x{rows} uniform tiles"),
+            };
+            format!(", trial signalled {mode}, {} workers requested, output bytes may change", layout.workers())
+        });
         let description = format!(
-            "{} (installed software encoder, sha256 {} {verified}), {} kbps requested, trial of {frames} frames passed{timing}{earlier}",
+            "{} (installed software encoder, sha256 {} {verified}), {} kbps requested, trial of {frames} frames passed{timing}{parallel}{earlier}",
             self.name(),
             hex(&sha256),
             request.target_kbps,
@@ -194,7 +206,9 @@ impl Software {
 fn trial_request(whole: Request) -> Request {
     // For a single group there is no second key deadline to probe. Keep
     // the real period and exercise an inter picture if the movie has one.
-    if matches!(whole.provider, Provider::AomAv1Realtime8 | Provider::KvazaarHevcFast) && whole.frames <= whole.keyint {
+    if matches!(whole.provider, Provider::AomAv1Realtime8 | Provider::KvazaarHevcFast | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles)
+        && whole.frames <= whole.keyint
+    {
         return Request { frames: whole.frames.min(2), ..whole };
     }
     // A B trial always needs one full reordered group and the next IDR.
@@ -225,6 +239,13 @@ impl Trial {
         }
         let first = packets.first().ok_or("its trial gave no pictures")?;
         let config = samples.configuration(&first.bytes, r).map_err(|e| format!("its trial is not the requested video: {e}"))?;
+        if let Some(layout) = request.hevc_parallelism() {
+            let tiles = match layout {
+                HevcParallelism::Wavefront { .. } => None,
+                HevcParallelism::Tiles { columns, rows } => Some([columns, rows]),
+            };
+            r.validate_hevc_parallelism(&config, tiles)?;
+        }
         let groups = if request.provider == Provider::KvazaarHevcB8 {
             let trial = HardwareRequest { frames: u64::from(request.frames), keyint: request.keyint, ..*r };
             let mut order = HevcOrder::new(&trial, &config)?;
@@ -629,6 +650,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parallel_modes_keep_hevc_refusals_and_the_live_layout_in_short_trials() {
+        let r = HardwareRequest { width: 1920, height: 1080, ..request(HardwareCodec::Hevc) };
+        for api in ["kvazaar-wpp", "kvazaar-tiles"] {
+            let encoder = Software::parse(api, "/opt/kvazaar").unwrap().unwrap();
+            assert!(encoder.request_with_budget(&r, 1).is_err());
+            let whole = encoder.request_with_budget(&r, 4).unwrap();
+            let trial = trial_request(whole);
+            assert!(trial.frames < whole.frames);
+            assert_eq!(trial.hevc_parallelism(), whole.hevc_parallelism());
+            for bad in [
+                HardwareRequest { bit_depth: 10, ..r },
+                HardwareRequest { width: 1025, ..r },
+                HardwareRequest { codec: HardwareCodec::Av1, ..r },
+                HardwareRequest { quality: Some(80), ..r },
+            ] {
+                assert!(encoder.request_with_budget(&bad, 4).is_err());
+            }
+        }
+    }
+
     /// The parameter sets of a real stream come out as the configuration, and its samples unchanged.
     #[test]
     fn annex_b_becomes_the_samples_and_configuration_of_the_same_movie() {
@@ -659,6 +701,8 @@ mod tests {
             }
         }
         let record = samples.configuration(&first, &r).expect("configuration");
+        // A helper that silently ignored the grid request must fail admission.
+        assert!(r.validate_hevc_parallelism(&record, Some([2, 2])).is_err());
         let record = craft_media::isobmff::HevcConfig::parse(&record).expect("hvcC");
         assert_eq!((record.vps(), record.sps(), record.pps()), (config.vps(), config.sps(), config.pps()));
         assert_eq!(

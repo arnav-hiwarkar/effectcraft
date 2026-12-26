@@ -20,13 +20,15 @@ pub enum Provider {
     SvtAv1P10,
     AomAv1Realtime8,
     KvazaarHevcFast,
+    KvazaarHevcWpp,
+    KvazaarHevcTiles,
     /// Closed random-access groups. Only a POC-aware consumer can mux these.
     KvazaarHevcB8,
 }
 
 impl Provider {
     pub fn is_hevc(self) -> bool {
-        matches!(self, Self::KvazaarHevcFast | Self::KvazaarHevcB8)
+        matches!(self, Self::KvazaarHevcFast | Self::KvazaarHevcB8 | Self::KvazaarHevcWpp | Self::KvazaarHevcTiles)
     }
 }
 
@@ -45,7 +47,47 @@ pub struct Request {
     pub threads: u32,
 }
 
+/// The mutually exclusive Main-profile layouts requested by the parallel recipes.
+/// Worker counts are budgets, not measurements of the installed encoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HevcParallelism {
+    Wavefront { workers: u32 },
+    Tiles { columns: u32, rows: u32 },
+}
+
+impl HevcParallelism {
+    pub fn workers(self) -> u32 {
+        match self {
+            Self::Wavefront { workers } => workers,
+            Self::Tiles { columns, rows } => columns.saturating_mul(rows),
+        }
+    }
+}
+
 impl Request {
+    /// Use the same layout for the short trial and the live encode. Kvazaar
+    /// uses 64-pixel CTUs. OWF stays off, so only one picture can feed workers.
+    pub fn hevc_parallelism(self) -> Option<HevcParallelism> {
+        match self.provider {
+            Provider::KvazaarHevcWpp => {
+                // Row starts are staggered by two CTUs. Bound the pool by the
+                // peak number of active rows even before ramp-up and drain.
+                let workers = self.threads.min(self.height.div_ceil(64)).min(self.width.div_ceil(128));
+                Some(HevcParallelism::Wavefront { workers })
+            }
+            Provider::KvazaarHevcTiles => {
+                // Largest budgeted grid with at least 512x256 pixels per
+                // tile on average. Cap boundary overhead at eight tiles.
+                let (columns, rows) = [(4, 2), (2, 2), (2, 1)]
+                    .into_iter()
+                    .find(|&(x, y)| self.threads >= x * y && self.width >= 512 * x && self.height >= 256 * y)
+                    .unwrap_or((1, 1));
+                Some(HevcParallelism::Tiles { columns, rows })
+            }
+            _ => None,
+        }
+    }
+
     /// Reserve room for a separate IDR when the closed encoder counts
     /// complete groups of eight predicted pictures between resets.
     pub fn period(self) -> u32 {
@@ -84,6 +126,9 @@ impl Request {
         }
         if !(1..=64).contains(&self.threads) {
             return Err(invalid("expected 1..64 encoder threads"));
+        }
+        if self.hevc_parallelism().is_some_and(|layout| layout.workers() < 2) {
+            return Err(invalid("not enough workers or picture area for the requested HEVC parallelism"));
         }
         Ok(())
     }

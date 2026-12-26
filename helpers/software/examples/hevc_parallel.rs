@@ -1,0 +1,73 @@
+//! Linux live check. Use a trusted installation and a fresh output directory.
+//! Generate a moving cross over tile boundaries and an independently decodable tail.
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+
+use effectcraft_software::{Install, Picture, Provider, Request, encode_into};
+
+fn sha256(file: &mut File) -> io::Result<[u8; 32]> {
+    let output = Command::new("sha256sum").stdin(file.try_clone()?).output()?;
+    let mut digest = [0; 32];
+    let text = std::str::from_utf8(&output.stdout).map_err(io::Error::other)?;
+    if !output.status.success() || !text.is_ascii() || text.len() < 64 {
+        return Err(io::Error::other("cannot fingerprint encoder"));
+    }
+    for (i, b) in digest.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(io::Error::other)?;
+    }
+    Ok(digest)
+}
+
+fn main() -> io::Result<()> {
+    let args: Vec<_> = std::env::args_os().collect();
+    let [_, program, directory] = args.as_slice() else {
+        return Err(io::Error::other("expected absolute kvazaar executable and output directory"));
+    };
+    let executable = Path::new(program);
+    let expected_sha256 = sha256(&mut File::open(executable)?)?;
+    for (name, provider, width, height, threads) in [
+        ("wpp", Provider::KvazaarHevcWpp, 1026, 514, 4),
+        ("wide", Provider::KvazaarHevcTiles, 1024, 256, 2),
+        ("grid", Provider::KvazaarHevcTiles, 1026, 514, 4),
+        ("uhd", Provider::KvazaarHevcTiles, 3840, 2160, 8),
+    ] {
+        let request = Request { provider, width, height, fps_num: 30000, fps_den: 1001, frames: 6, target_kbps: 8000, keyint: 4, threads };
+        let dir = Path::new(directory);
+        let mut full = File::create_new(dir.join(format!("{name}.hevc")))?;
+        let mut tail = File::create_new(dir.join(format!("{name}-tail.hevc")))?;
+        eprintln!("testing {name} {request:?}");
+        let receipt = encode_into(
+            request,
+            Install { executable, expected_sha256 },
+            sha256,
+            &AtomicBool::new(false),
+            3 * (width * height) as usize,
+            |i, planes| {
+                let cx = (width / 2 + 24 * i - 60) as usize;
+                let cy = (height / 2 + 16 * i - 40) as usize;
+                for (y, row) in planes.y.chunks_exact_mut(width as usize).enumerate() {
+                    row.fill(if y.abs_diff(cy) < 12 { 210 } else { 40 });
+                    row[cx - 12..cx + 12].fill(210);
+                }
+                planes.u.fill(100 + i as u8 * 6);
+                planes.v.fill(160 - i as u8 * 6);
+                Ok(u64::from(i * request.fps_den))
+            },
+            |packet| {
+                if (packet.picture == Picture::HevcIdr) != packet.index.is_multiple_of(request.keyint) {
+                    return Err(io::Error::other("unexpected IDR cadence"));
+                }
+                full.write_all(&packet.bytes)?;
+                if packet.index >= request.keyint {
+                    tail.write_all(&packet.bytes)?;
+                }
+                Ok(())
+            },
+        )?;
+        eprintln!("{receipt:?}");
+    }
+    Ok(())
+}
