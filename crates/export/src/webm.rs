@@ -28,6 +28,8 @@ use crate::pipeline::{Beside, Stage};
 use crate::{Cx, ExportError, OutputModule, Report, Result, State, io, wants_audio_for};
 
 pub(crate) mod cluster;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod pcm;
 mod vp9;
 use cluster::{Packet, write_clusters};
 
@@ -651,6 +653,13 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
 
 // audio-only outputs
 
+/// Owned by the queue job. Only the normal audio writer advances the clock.
+pub(crate) trait PcmOutputs {
+    fn open(&mut self, job: &Cx, comp: &Comp, samples: u64, total: u64);
+    fn encode(&mut self, job: &Cx, start: Tick, frames: usize, rate: u32) -> Result<Vec<u8>>;
+    fn finish(&mut self);
+}
+
 fn bytes_per_sample(fmt: AudioFormat) -> u16 {
     match fmt {
         AudioFormat::S16 => 2,
@@ -696,7 +705,7 @@ fn audio_header(aiff: bool, channels: u16, sr: u32, fmt: AudioFormat, frames: u6
 
 /// WAV or AIFF: the comp's audio over the render span (Audio Output: sample rate, mono/stereo,
 /// 16/24-bit integer or 32-bit float; plain AIFF has no float, so 32-bit float is AIFF-C `fl32`).
-pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> Result<Report> {
+pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State, mut batch: Option<&mut dyn PcmOutputs>) -> Result<Report> {
     let sr = job.output.audio_sample_rate.clamp(8_000, 192_000);
     let channels = if job.output.audio_channels == 1 { 1u16 } else { 2 };
     let fmt = job.output.audio_format;
@@ -731,6 +740,9 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
     };
     let mut write = |bytes: &[u8]| job.timed(Stage::Write, || writer.write_all(bytes).map_err(io));
     write(&header)?;
+    if let Some(outputs) = &mut batch {
+        job.timed(Stage::Write, || outputs.open(job, comp, frames, st.total));
+    }
     // Mix in one-second blocks, reporting progress in frames.
     let mut done = 0u64;
     let mut reported = 0u64;
@@ -739,7 +751,11 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
         let sample = start + done as i64;
         let t = Tick::from_units(sample, i64::from(sr));
         let t = if t.to_units_floor(i64::from(sr)) < sample { Tick(t.0.saturating_add(1)) } else { t };
-        let pcm = job.timed(Stage::Audio, || pcm_bytes(&mix(job, t, k as usize, sr), fmt, aiff));
+        let pcm = if let Some(outputs) = &mut batch {
+            outputs.encode(job, t, k as usize, sr)?
+        } else {
+            job.timed(Stage::Audio, || pcm_bytes(&mix(job, t, k as usize, sr), fmt, aiff))
+        };
         write(&pcm)?;
         done += k;
         let now = (u128::from(done) * u128::from(st.total) / u128::from(frames)) as u64;
@@ -755,6 +771,9 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
         write(&[0])?;
     }
     let bytes = job.timed(Stage::Write, || {
+        if let Some(outputs) = batch {
+            outputs.finish();
+        }
         if let Some(file) = file {
             file.finish()
         } else {

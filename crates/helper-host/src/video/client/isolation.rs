@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use super::{BLOCK_ID, Device, EncodeOpen, VideoError};
 use crate::blocklist;
@@ -63,7 +64,7 @@ impl Adapter {
         &self.installation
     }
 
-    pub fn check(&self, version: &str, device: &Device, open: &EncodeOpen) -> Result<Probe, VideoError> {
+    pub fn check(&self, version: &str, device: &Device, open: &EncodeOpen, budget: Duration) -> Result<Probe, VideoError> {
         let mut key = DefaultHasher::new();
         (&self.installation, version, &device.api, &device.id, &device.driver).hash(&mut key);
         let block_id = format!("{BLOCK_ID}-device-{:016x}", key.finish());
@@ -74,7 +75,10 @@ impl Adapter {
         // layout, colour and optional controls. Only the job number is transient.
         self.settings.hash(&mut key);
         serde_json::to_vec(&(device, open)).map_err(|e| VideoError::Request(e.to_string()))?.hash(&mut key);
-        let plan = blocklist::begin_probe(key.finish()).ok_or(VideoError::CachedUnsupported)?;
+        let plan = blocklist::begin_probe(key.finish(), budget).map_err(|failure| match failure {
+            blocklist::ProbeFailure::Unsupported => VideoError::CachedUnsupported,
+            blocklist::ProbeFailure::TimedOut(_) => VideoError::CachedTimeout,
+        })?;
         Ok(Probe { block_id, plan })
     }
 }
