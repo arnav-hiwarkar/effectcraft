@@ -1447,8 +1447,7 @@ impl<'a> Cx<'a> {
         self.shared_renderer(comp, w, h, true).is_some()
     }
 
-    /// Full-canvas consumers (row sinks, certified references and GOPs)
-    /// rely on identical placement and output coordinates.
+    /// Certified references and card patches rely on identical placement and output coordinates.
     fn part_renderer(&self, comp: &Comp, w: u32, h: u32) -> Option<Renderer<'_>> {
         self.shared_renderer(comp, w, h, false).map(|(r, _)| r)
     }
@@ -1456,11 +1455,19 @@ impl<'a> Cx<'a> {
     /// Keep the damage walker unclipped so it sees the old and new
     /// footprints in the same space. Only the actual draw gets the clip.
     fn shared_renderer(&self, comp: &Comp, w: u32, h: u32, crops: bool) -> Option<(Renderer<'_>, Option<aperture::Aperture>)> {
+        if !self.job.options.strict_footage {
+            return None;
+        }
+        self.byte_renderer(comp, w, h, crops)
+    }
+
+    /// A fresh draw can pack its own pixels even if a footage failure could go
+    /// unnoticed. Only the strict caller above can reuse a picture or ask for patches.
+    fn byte_renderer(&self, comp: &Comp, w: u32, h: u32, crops: bool) -> Option<(Renderer<'_>, Option<aperture::Aperture>)> {
         let om = self.job.output;
         let scale = self.job.settings.effective_scale(comp);
         let on = self.choice()?.renderer;
-        if !self.job.options.strict_footage
-            || self.frame_times.is_some()
+        if self.frame_times.is_some()
             || self.deferred()
             || (on == crate::JobRenderer::Gpu && self.job.accel.is_some())
             || self.project.settings.bit_depth != BitDepth::Bpc8
@@ -2811,6 +2818,7 @@ impl<'a> Cx<'a> {
             && self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
             && match input {
                 Input::Main10 { .. } => self.project.settings.bit_depth != BitDepth::Bpc8,
+                Input::ByteSurface(_) => self.project.settings.bit_depth == BitDepth::Bpc8,
                 Input::Yuv420(to) => to.codes == Codes420::Eight || (to.codes == Codes420::Ten && self.project.settings.bit_depth == BitDepth::Bpc8),
                 _ => false,
             }
@@ -2835,11 +2843,11 @@ impl<'a> Cx<'a> {
             return Ok(if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) });
         }
         if on == crate::JobRenderer::Cpu
-            && matches!(input, Input::Yuv420(Yuv420 { codes: Codes420::Eight | Codes420::Ten, dither: false }))
+            && matches!(input, Input::ByteSurface(_) | Input::Yuv420(Yuv420 { codes: Codes420::Eight | Codes420::Ten, dither: false }))
             && w.is_multiple_of(2)
             && h.is_multiple_of(2)
             && let FrameSample::Progressive(t) = self.job.settings.sample(comp, k)
-            && let Some(renderer) = self.part_renderer(comp, w, h)
+            && let Some((renderer, None)) = self.byte_renderer(comp, w, h, false)
         {
             let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
             return self.drawn_noting(k, &renderer, |r| {
@@ -3123,7 +3131,7 @@ impl<'a> Cx<'a> {
         }
         let render = |_: u64, img: Image| cpu_input.pack(self, comp, &img, channels, w, h);
         self.shared(comp, ks, held, (channels, w, h), cpu_input, async |ks| match (self.plane_source(input), input) {
-            _ if self.use_cpu_sink(channels, input) => self.cpu_sink_frames(comp, ks, (w, h), input),
+            _ if self.use_cpu_sink(channels, cpu_input) => self.cpu_sink_frames(comp, ks, (w, h), cpu_input),
             // Frames the accelerator can convert itself come back as planes (12 MB, 25 at 10 bits,
             // instead of 133 MB of RGBA f32 read back at 4K); everything else renders and converts.
             // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
@@ -5497,6 +5505,62 @@ mod tests {
                 } else {
                     assert!(matches!(picture, Err(Sample::Full(original)) if original == image));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn short_non_strict_cpu_movie_packs_fresh_surfaces_without_reusing_frames() {
+        use crate::encode::ByteSurface;
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_project::{ItemKind, LayerSource, Solid, build};
+        use effectcraft_render::{NoFootage, passes::block_on};
+        use effectcraft_time::FrameRate;
+
+        let mut project = Project::default();
+        project.settings.gpu_acceleration = true;
+        project.settings.bit_depth = BitDepth::Bpc8;
+        let rate = FrameRate::FPS_25;
+        let (w, h) = (98, 54);
+        let mut comp = Comp::new(w, h, rate, rate.tick_of(3));
+        comp.background = [0.12, 0.3, 0.63];
+        let solid = Solid { width: 12, height: 8, color: [166.0 / 255.0, 168.0 / 255.0, 0.0], pixel_aspect: 1.0 };
+        let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+        let layer = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (12, 8), None);
+        comp.layers.push(layer);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let choice = Mutex::new(Some(Backend::Cpu));
+        let job = Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::Hevc),
+            path: "out.mp4",
+            expr: None,
+            footage: &NoFootage,
+            accel: Some(&NoAccel),
+            nested_switches: true,
+            sink: None,
+            options: crate::JobOptions { strict_footage: false, renderer: Some(&choice), ..Default::default() },
+        };
+        let mut cx = Cx::new(&job);
+        cx.cpu_sink = true;
+        let comp = cx.comp().unwrap();
+        assert!(!cx.draws_parts(comp, w, h));
+        let rgba = cx.renderer().comp_frame_cpu(id, Tick::ZERO).to_rgba8_over(comp.background);
+        for layout in [ByteSurface::Nv12, ByteSurface::P010Le] {
+            let input = Input::ByteSurface(layout);
+            let Pixels::ByteSurface(_, expected) = input.of_rgba8(rgba.clone(), w, h) else { panic!("expected packed reference") };
+            let Ok(Pixels::ByteSurface(_, bytes)) = cx.cpu_sink_sample(comp, 0, crate::JobRenderer::Cpu, (w, h), input) else {
+                panic!("fresh byte draw declined");
+            };
+            assert_eq!(bytes, expected);
+            let pictures = block_on(cx.movie_frames(comp, vec![0, 1, 2], &Held::new(), (Channels::Rgb, w, h), input));
+            assert_eq!(pictures.len(), 3);
+            assert!(!Arc::ptr_eq(&pictures[0], &pictures[1]));
+            for picture in pictures {
+                assert!(matches!(picture.as_ref(), Pixels::ByteSurface(mode, data) if *mode == layout && data == &expected));
             }
         }
     }
