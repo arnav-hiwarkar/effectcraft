@@ -161,7 +161,7 @@ impl Input {
             && (to.codes != Codes420::Ten || depth == BitDepth::Bpc8)
         {
             let from_float = Yuv420 { dither: depth != BitDepth::Bpc8, ..to };
-            if let Some(frame) = from_float.over_pairs_fitted(img, comp.background, w, h) {
+            if let Some(frame) = from_float.over_movie_fitted(img, comp.background, w, h) {
                 return Pixels::Yuv420(to, frame);
             }
         }

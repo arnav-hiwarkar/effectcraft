@@ -42,6 +42,9 @@ fn assert_fitted(img: &crate::Image, bg: [f32; 3], w: u32, h: u32) {
             let n = (4 * w.min(iw)) as usize;
             fitted[(4 * y * w) as usize..][..n].copy_from_slice(&source[(4 * y * iw) as usize..][..n]);
         }
+        let mean = Yuv420 { codes: Codes420::EightMean, dither };
+        let expected = mean.convert(&fitted, w as usize, h as usize);
+        assert_eq!(mean.over_movie_fitted(img, bg, w, h), Some(expected), "VP9 {iw}×{ih} to {w}×{h} {mean:?}");
         for codes in [Codes420::Eight, Codes420::Ten] {
             let mode = Yuv420 { codes, dither };
             let frame = mode.over_pairs_fitted(img, bg, w, h).expect("supported fitted frame");
