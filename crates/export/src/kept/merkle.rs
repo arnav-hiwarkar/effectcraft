@@ -108,3 +108,59 @@ impl Memo {
         Some(key)
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn repeat_dag_plans_match_ordered_picture_lists_even_after_unknowns() {
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = DiskCache::open(dir.path(), 1 << 20).unwrap();
+    let files = ReadFiles::default();
+    let seed = [Some(1), Some(2), Some(2), Some(1), Some(1), Some(2), Some(1)];
+    for width in 1..=4 {
+        let fixed = Fixed { interval: width as u64, total: seed.len() as u64, domain: Hash128::default() };
+        // Model a prior export by the actual ordered slices it stored. No
+        // digest or planner decides which slices the oracle considers equal.
+        let stored: HashMap<_, _> = seed.chunks(width).map(|group| (group, fixed.action(group.iter().copied()).unwrap())).collect();
+        let have = stored.values().copied().collect();
+        let mut memo = Memo { fixed, generation: cache.drop_generation(), keys: vec![None; seed.len().div_ceil(width)] };
+        // Exhaust every timeline over two known leaves and an unknown one.
+        // This includes repeated and relocated groups, permutations, holes
+        // and a short tail with the same prefix as a complete group.
+        for mut code in 0..3usize.pow(seed.len() as u32) {
+            let frames = seed.map(|_| {
+                let leaf = [None, Some(1), Some(2)][code % 3];
+                code /= 3;
+                leaf
+            });
+            memo.keys.fill(None);
+            let plan = fixed.cut(&frames, &have, Some(&mut memo));
+            let mut cursor = 0;
+            for piece in plan {
+                let range = piece.range();
+                assert_eq!(range.start, cursor);
+                assert!(range.end > cursor && range.end <= fixed.total);
+                let actual = match piece {
+                    Piece::Kept { key, .. } => {
+                        assert!(fixed.index(&range).is_some());
+                        Some(key)
+                    }
+                    Piece::Make { .. } => None,
+                };
+                for start in (range.start..range.end).step_by(width) {
+                    let end = (start + width as u64).min(fixed.total);
+                    assert!(end <= range.end, "the planner split an independent group");
+                    let group = &frames[start as usize..end as usize];
+                    assert_eq!(actual, stored.get(group).copied(), "{frames:?} at {start} width {width}");
+                    let writer = memo.lookup(&(start..end), &files, &cache).unwrap();
+                    assert_eq!(writer, fixed.action(group.iter().copied()), "memo drift at {start} in {frames:?}");
+                }
+                cursor = range.end;
+            }
+            assert_eq!(cursor, fixed.total);
+        }
+        cache.drop_files(["reloaded"]);
+        assert!(memo.lookup(&(0..width as u64), &files, &cache).is_none());
+    }
+}
