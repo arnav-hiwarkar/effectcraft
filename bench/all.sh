@@ -5,6 +5,19 @@ R="timeout 900 python3 $D/run.py"
 [ -e $BENCH/cli-base ] || cp $BENCH/cli-before $BENCH/cli-base
 python3 $D/gen.py $BENCH/cli-base
 case $1 in
+gpu-lost|gpu-same|gpu-regions)
+  one() { # BUILD SCENE FORMAT EXT [ARGS]
+    b=$1 p=$2 f=$3 e=$4; shift 4; S=(--project $BENCH/proj/$p.ecproj --comp Main); [ $p = demo ] && S=(--demo --comp "EffectCraft Intro")
+    rm -rf $BENCH/out/g; mkdir $BENCH/out/g; o=f.$e; [ $e = png ] && o='f_[#####].png'
+    EFFECTCRAFT_RQ_RENDERER=gpu RUST_LOG=warn,effectcraft_gpu=debug,effectcraft_export=info timeout 1200 $BENCH/cli-$b render --gpu "${S[@]}" --out "$BENCH/out/g/$o" --format $f "$@" > /tmp/g.log 2>&1
+    echo "$b $p $f $* $(cat $BENCH/out/g/* | sha256sum | cut -c1-12) lost $(grep -c 'retired$' /tmp/g.log) | $(grep -o 'gpu transfers.*' /tmp/g.log | tail -1) | $(grep -o 'gpu regions.*' /tmp/g.log | tail -1) | $(grep -o '[0-9]* GPU frame(s)' /tmp/g.log | head -1) | $(grep -o 'timing: .*' /tmp/g.log | tail -1 | cut -c1-260)"
+    grep -iE 'error|panic' /tmp/g.log | cut -c1-240 | head -2; }
+  case $1 in
+  gpu-lost) for rep in $(seq 15); do one before moving8 h264 mp4; one gpu moving8 h264 mp4; done;;
+  gpu-same) for p in moving8 odd deep; do for o in "h264 mp4" "hevc mp4" "hevc mp4 --profile main10" "av1 mp4 --profile main10" "webm webm"; do one before $p $o; one gpu $p $o; done; done
+    one before moving4k hevc mp4 --profile main10; one gpu moving4k hevc mp4 --profile main10;;
+  *) for p in moving moving4k cards title; do one regions $p h264 mp4; done; one regions moving4k prores mov; one regions moving4k png png; one regions demo h264 mp4;;
+  esac;;
 gpu-*)
   # Exports on the GPU compositor (lavapipe): the same files before and after, and what is read back.
   if [ $1 = gpu-4k ]; then ps=moving4k; else ps="moving8 odd deep"; fi
@@ -19,7 +32,7 @@ gpu-*)
   done; done;;
 cpu-*)
   # Software exports: the conversion moved to the render threads.
-  for rep in 1 2 3 4 5; do for p in demo moving cards; do for b in before gpu; do $R $b cli-$b $p ${1#cpu-}; done; done; done;;
+  for rep in 1 2 3 4 5; do for p in moving cards; do for b in before gpu; do $R $b cli-$b $p ${1#cpu-}; done; done; done;;
 profile)
   P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
   for p in title moving moving4k cards demo; do for f in h264 prores; do
