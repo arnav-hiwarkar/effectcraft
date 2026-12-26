@@ -1925,6 +1925,9 @@ async fn movie_attempt<'a>(
     let workers = limits.mov;
     let encoders = MovieEncoders { w, h, rate, codes, channels, keyint, even, threads: limits.h264, gop_pool: limits.gop_pool };
     let opening = encoders.start(job, &tracks, workers, external)?;
+    if !using_external && fmt == OutputFormat::Hevc {
+        job.admit_hevc_rows(comp, (w, h));
+    }
     let (plan, stream) = movie_stream(job, comp, &tracks, keyint, even, opening.first()?.as_ref());
     check_movie_stop(job)?;
     let mut runs = Runs::new(stream.as_ref(), total, plan.ahead(window.frames));
