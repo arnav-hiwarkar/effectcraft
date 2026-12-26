@@ -21,7 +21,8 @@ jobs:
         with:
           cache-on-failure: true
       - name: Render generated histories and frame key regressions
-        run: cargo test --locked -p effectcraft-render --lib frame_key::
+        run: |
+          cargo test --locked -p effectcraft-render --lib frame_key::
       - name: Exercise persisted repeat hits
         if: success() || failure()
         run: cargo test --locked -p effectcraft-export --test it repeat_dag
