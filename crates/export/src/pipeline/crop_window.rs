@@ -3,8 +3,7 @@
 
 use craft_video::prores::ChromaFormat;
 use effectcraft_project::render_queue::{Channels, OutputFormat, Resize, ResizeQuality};
-use effectcraft_raster::yuv::{Codes420, Frame420, Planes};
-use std::sync::Arc;
+use effectcraft_raster::yuv::Planes;
 
 use super::{BitDepth, Comp, Cx, Image, Input, Pixels, PxRect, Stage};
 use crate::deep::{Crop, Filtered, Source};
@@ -130,8 +129,7 @@ impl Cx<'_> {
             let (img, window) = effectcraft_render::passes::block_on(self.render_window(comp, k, on));
             let (edges, visible) = self.deep_geometry(comp, &img, window);
             if let Some(p) = crate::deep::sink::matte(&img, self.output.resize, edges, visible, coded) {
-                self.note_deep_crop();
-                return if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) };
+                return self.main10_picture(p, share_with_gop);
             }
             let img = self.staged_crop(img, window, visible);
             Input::Main10 { share_with_gop }.pack(self, comp, &img, Channels::Alpha, coded.0, coded.1)
