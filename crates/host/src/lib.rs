@@ -8,6 +8,8 @@
 use std::sync::Arc;
 
 use effectcraft_engine::project::render_queue::OutputFormat;
+#[cfg(not(target_arch = "wasm32"))]
+use effectcraft_engine::render_queue::{PlannedOutput, Publication};
 use effectcraft_engine::{ExportJob, ExportResult, Exporter, Importer, Session};
 use effectcraft_project::Footage;
 #[cfg(target_os = "linux")]
@@ -79,6 +81,31 @@ impl Exporter for FileExporter {
         effectcraft_engine::render::passes::block_on(self.export_async(job, progress))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn export_fanout(
+        &self,
+        job: &ExportJob,
+        followers: &[PlannedOutput],
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Option<Result<(ExportResult, Vec<Publication>), String>> {
+        if self.sink.is_some() || std::env::var("EFFECTCRAFT_TESSERA_EVEN_GROUPS").is_ok_and(|v| v == "1") {
+            return None;
+        }
+        let j = self.file_job(job, None, None);
+        let targets: Vec<_> = followers.iter().map(|entry| (&entry.item.output, entry.path.as_str())).collect();
+        let mut report = |p: &effectcraft_export::Progress| progress(p.done, p.total);
+        let result = effectcraft_engine::render::passes::block_on(effectcraft_export::export_av1_fanout(&j, &targets, &mut report));
+        Some(result.map_err(export_error).map(|(leader, stages)| {
+            let pending = stages
+                .into_iter()
+                .map(|stage| -> Publication {
+                    Box::new(move |stop| stage.publish(Some(stop)).map(export_result).map_err(export_error))
+                })
+                .collect();
+            (export_result(leader), pending)
+        }))
+    }
+
     #[cfg(target_arch = "wasm32")]
     fn timeline_movie(&self, job: &ExportJob, budget: u64, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(ExportResult, Vec<u8>), String> {
         self.staged_movie(job, budget, progress)
@@ -115,6 +142,47 @@ impl FileExporter {
         Ok((result, movie))
     }
 
+    fn file_job<'a>(
+        &'a self,
+        job: &'a ExportJob<'a>,
+        sink_budget: Option<&'a effectcraft_export::SinkBudget>,
+        hardware: Option<&'a dyn effectcraft_export::HardwareVideo>,
+    ) -> effectcraft_export::Job<'a> {
+        effectcraft_export::Job {
+            project: job.project,
+            footage: job.footage,
+            expr: job.expr,
+            accel: job.accel,
+            comp: job.item.comp,
+            settings: &job.item.settings,
+            output: &job.item.output,
+            path: job.path,
+            sink: self.sink.as_deref(),
+            options: effectcraft_export::JobOptions {
+                strict_footage: job.strict_footage,
+                stop: job.stop,
+                log: job.item.log,
+                label: job.label.clone(),
+                staged_timeline: job.staged_timeline,
+                storage: job.storage,
+                overflow: job.project.render_prefs.overflow_folders.clone(),
+                caches: job.caches.map(|c| effectcraft_export::JobCaches { gpu: &c.gpu, cpu: &c.cpu }),
+                renderer: job.renderer,
+                object_matte_warning: job.object_matte_warning,
+                gpu_frames: job.gpu_frames,
+                free_memory: Some(&free_memory),
+                recent_free_memory: Some(&recent_free_memory),
+                cache_budget: job.cache_budget,
+                kept: job.kept,
+                // Web delivery also needs memory for the transfer, archive and download blob.
+                strict_sink_budget: cfg!(target_arch = "wasm32").then_some(256 << 20),
+                sink_budget,
+                hardware,
+            },
+            nested_switches: job.nested_switches,
+        }
+    }
+
     fn export_with<'a>(
         &'a self,
         job: &'a ExportJob<'a>,
@@ -123,39 +191,7 @@ impl FileExporter {
         progress: &'a mut dyn FnMut(u64, u64) -> bool,
     ) -> effectcraft_engine::render_queue::LocalFuture<'a, Result<ExportResult, String>> {
         Box::pin(async move {
-            let j = effectcraft_export::Job {
-                project: job.project,
-                footage: job.footage,
-                expr: job.expr,
-                accel: job.accel,
-                comp: job.item.comp,
-                settings: &job.item.settings,
-                output: &job.item.output,
-                path: job.path,
-                sink: self.sink.as_deref(),
-                options: effectcraft_export::JobOptions {
-                    strict_footage: job.strict_footage,
-                    stop: job.stop,
-                    log: job.item.log,
-                    label: job.label.clone(),
-                    staged_timeline: job.staged_timeline,
-                    storage: job.storage,
-                    overflow: job.project.render_prefs.overflow_folders.clone(),
-                    caches: job.caches.map(|c| effectcraft_export::JobCaches { gpu: &c.gpu, cpu: &c.cpu }),
-                    renderer: job.renderer,
-                    object_matte_warning: job.object_matte_warning,
-                    gpu_frames: job.gpu_frames,
-                    free_memory: Some(&free_memory),
-                    recent_free_memory: Some(&recent_free_memory),
-                    cache_budget: job.cache_budget,
-                    kept: job.kept,
-                    // Web delivery also needs memory for the transfer, archive and download blob.
-                    strict_sink_budget: cfg!(target_arch = "wasm32").then_some(256 << 20),
-                    sink_budget,
-                    hardware,
-                },
-                nested_switches: job.nested_switches,
-            };
+            let j = self.file_job(job, sink_budget, hardware);
             let mut report = |p: &effectcraft_export::Progress| progress(p.done, p.total);
             // Off unless asked for: it trades quality across a movie for reuse after an edit.
             let even = std::env::var("EFFECTCRAFT_TESSERA_EVEN_GROUPS").is_ok_and(|v| v == "1");
@@ -164,23 +200,30 @@ impl FileExporter {
             } else {
                 effectcraft_export::export_continuous_async(&j, &mut report).await
             };
-            match made {
-                Ok(r) => Ok(ExportResult {
-                    path: r.path,
-                    frames: r.frames,
-                    width: r.width,
-                    height: r.height,
-                    bytes: r.bytes,
-                    seconds: r.seconds,
-                    audio: r.audio,
-                    log: r.log,
-                    overflow: r.overflow,
-                    timing: Some(r.timing),
-                }),
-                Err(effectcraft_export::ExportError::Cancelled) => Err(effectcraft_engine::render_queue::CANCELLED.into()),
-                Err(e) => Err(e.to_string()),
-            }
+            made.map(export_result).map_err(export_error)
         })
+    }
+}
+
+fn export_result(r: effectcraft_export::Report) -> ExportResult {
+    ExportResult {
+        path: r.path,
+        frames: r.frames,
+        width: r.width,
+        height: r.height,
+        bytes: r.bytes,
+        seconds: r.seconds,
+        audio: r.audio,
+        log: r.log,
+        overflow: r.overflow,
+        timing: Some(r.timing),
+    }
+}
+
+fn export_error(error: effectcraft_export::ExportError) -> String {
+    match error {
+        effectcraft_export::ExportError::Cancelled => effectcraft_engine::render_queue::CANCELLED.into(),
+        e => e.to_string(),
     }
 }
 
