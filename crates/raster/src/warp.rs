@@ -168,12 +168,15 @@ impl<'a> WarpSource<'a> {
             let Some(mut inv) = m.inverse().filter(affine) else { return false };
             let size = (dst.width, dst.height);
             let Some(mut at) = Landing::new(size, self.src, m, opts.clip) else { continue };
-            if at.cols.is_empty() || at.y.is_empty() || !at.tighten_shutter(size, self.src, m, inv, opts.clip) {
+            if at.cols.is_empty() || at.y.is_empty() {
                 continue;
             }
-            let depth = warp_level(m, &mut inv, self.src.width, self.src.height);
+            let (depth, dims) = level_geometry(m, &mut inv, self.src.width, self.src.height);
             if !affine(&inv) {
                 return false;
+            }
+            if !at.tighten_shutter(size, &inv, dims, opts.clip) {
+                continue;
             }
             let (img, tiles) = self.level_at(depth);
             let skip_clear = opts.sampling == Sampling::Bilinear && !is_whole_shift(&inv);
@@ -241,16 +244,20 @@ impl<'a> WarpSource<'a> {
             if !m.is_affine() || !m.0.iter().flatten().all(|v| v.is_finite()) {
                 return None;
             }
-            let inv = m.inverse().filter(Mat3::is_affine)?;
+            let mut inv = m.inverse().filter(Mat3::is_affine)?;
             if let Some(mut at) = Landing::new(size, self.src, m, opts.clip)
                 && !at.cols.is_empty()
                 && !at.y.is_empty()
             {
-                if matrices.len() > 1 && !at.tighten_shutter(size, self.src, m, inv, opts.clip) {
+                let (depth, dims) = level_geometry(m, &mut inv, self.src.width, self.src.height);
+                if !inv.is_affine() || !inv.0.iter().flatten().all(|v| v.is_finite()) {
+                    return None;
+                }
+                if !at.tighten_shutter(size, &inv, dims, opts.clip) {
                     continue;
                 }
                 bounds = union(bounds, [at.cols.start, at.y.start, at.cols.end, at.y.end]);
-                samples.push((m, inv, at, count));
+                samples.push((depth, inv, at, count));
             }
         }
         let [left, top, right, bottom] = bounds;
@@ -264,11 +271,8 @@ impl<'a> WarpSource<'a> {
         }
         let mut dst = Image::new(w as u32, h as u32);
         let k = 1.0 / matrices.len() as f32;
-        for (m, mut inv, Landing { x, y, cols }, count) in samples {
-            let (img, tiles) = self.level(m, &mut inv);
-            if !inv.is_affine() {
-                return None;
-            }
+        for (depth, inv, Landing { x, y, cols }, count) in samples {
+            let (img, tiles) = self.level_at(depth);
             let opacity = if matrices.len() == 1 { opts.opacity } else { 1.0 };
             let rows = AffineRows { sampling: opts.sampling, opacity, quantize: None, bounds: [x.start, x.end, y.start, y.end], cols };
             if matrices.len() == 1 {
@@ -1145,21 +1149,24 @@ impl Landing {
     // A long rotated strip can graze a corner while its box covers the entire
     // canvas. Scan the same conservative row intervals draw() will visit, before
     // the area veto. Never change x, the origin of the floating-point steps.
-    fn tighten_shutter(&mut self, size: (u32, u32), src: &Image, m: &Mat3, mut inv: Mat3, clip: Option<Rect>) -> bool {
+    fn tighten_shutter(&mut self, size: (u32, u32), inv: &Mat3, dims: [u32; 2], clip: Option<Rect>) -> bool {
         let interior = self.cols.start > 0 && self.cols.end < size.0 as usize && self.y.start > 0 && self.y.end < size.1 as usize;
+        // Keep virtual canvases bounded. Falling back here only costs crop area.
         if (interior && clip.is_none()) || (inv.0[0][1] == 0.0 && inv.0[1][0] == 0.0) || self.y.len() > 16_384 {
             return true;
         }
-        let (_, dims) = level_geometry(m, &mut inv, src.width, src.height);
-        if !inv.is_affine() || !inv.0.iter().flatten().all(|v| v.is_finite()) {
+        let interval = |y| {
+            let (lo, hi) = visible_span(inv, dims, self.x.clone(), &self.cols, y);
+            if lo < hi { [self.x.start + lo, y, self.x.start + hi, y + 1] } else { [0; 4] }
+        };
+        // Two populated edge rows can already prove no shrink is possible
+        // (e.g. rotated, zoomed-in footage). They can never prove a miss.
+        let mut bounds = union(interval(self.y.start), interval(self.y.end - 1));
+        if bounds == [self.cols.start, self.y.start, self.cols.end, self.y.end] {
             return true;
         }
-        let mut bounds = [0; 4];
-        for y in self.y.clone() {
-            let (lo, hi) = visible_span(&inv, dims, self.x.clone(), &self.cols, y);
-            if lo < hi {
-                bounds = union(bounds, [self.x.start + lo, y, self.x.start + hi, y + 1]);
-            }
+        for y in self.y.start + 1..self.y.end - 1 {
+            bounds = union(bounds, interval(y));
         }
         let [left, top, right, bottom] = bounds;
         self.cols = left..right;
@@ -1810,6 +1817,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn uhd_diagonal_only_allocates_the_visible_corner_even_for_a_static_matte() {
+        let src = Image::filled(401, 13, [0.25; 4]);
+        let m = Mat3::translate(vec2(-2300.0, 2330.0)) * Mat3::rotate_deg(-45.0) * Mat3::scale(vec2(24.0, 1.0));
+        let size = (3840, 2160);
+        let opts = WarpOpts::default();
+        let mut source = WarpSource::new(&src);
+        let (still, x, y) = source.isolated(size, &[m], &opts).unwrap();
+        assert!(still.data.iter().any(|p| p[3] > 0.0));
+        assert!(still.data.len() * 10 < (size.0 * size.1) as usize);
+        let tile = WarpOpts { clip: Some(Rect::new(11.0, 5.0, 3000.0, 1800.0)), ..opts };
+        let (moving, left, top) = source.isolated(size, &[m, m], &tile).unwrap();
+        assert!(left >= 11 && top >= 5);
+        assert!(moving.data.iter().any(|p| p[3] > 0.0));
+        assert_eq!(moving, still.crop(i64::from(left) - i64::from(x), i64::from(top) - i64::from(y), moving.width, moving.height));
     }
 
     #[test]
