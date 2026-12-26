@@ -364,8 +364,12 @@ pub(crate) fn master_candidate(job: &Cx<'_>, comp: &Comp, total: u64) -> bool {
         || comp.renderer != Renderer::Classic3D
         || comp.essential.is_some()
         || !(1..=MAX_LAYERS).contains(&comp.layers.len())
-        || !comp.layers.iter().all(|layer| solid(job, layer, false) && position(layer, true).is_some())
-        || !job.generated_gop_source(comp, false)
+        // Screen and matte providers participate in the same ordered
+        // comparison, including providers with their video switch off.
+        // For a shutter use the stricter transform proof (fixed opacity)
+        // and require splice_hits to compare the actual exposure matrices.
+        || !comp.layers.iter().all(|layer| solid(job, layer, true) && position(layer, !layer.switches.motion_blur).is_some())
+        || !job.generated_gop_source(comp, true)
     {
         return false;
     }

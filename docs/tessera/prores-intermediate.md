@@ -162,9 +162,16 @@ or saved intermediate.
 
 The planner compares layer visibility and the exact evaluated position and
 opacity of every admitted layer. Other transforms must be static. It accepts
-up to eight plain solid layers and 4,096 progressive pictures. It declines
-expressions, effects, masks, motion blur, footage, active persistent packet
-caching, crop and resize. The planner requires a nonconsecutive return and
+up to eight plain solid layers and 4,096 progressive pictures. A fixed crop,
+Screen blend and track mattes are supported. Hidden providers participate
+in the comparison. Moving shutters require matching placement matrices
+at every exposure sample and fixed full layer opacity. The planner declines
+expressions, effects, masks, footage and resize.
+
+A wholly fresh foreground disk export can replay poses within the MOV.
+Only freshly drawn frames populate the disk cache, at their original display
+indices. A partial disk hit takes precedence over this optimization.
+The planner requires a nonconsecutive return and
 at least half the pictures to match. A memory refusal or incomplete proof
 keeps the ordinary render path available.
 

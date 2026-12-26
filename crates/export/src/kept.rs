@@ -1543,6 +1543,20 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
         }
     }
 
+    /// MOV captures close after each picture. A foreground miss can
+    /// resume at a later display index without manufacturing read logs
+    /// for the intervening pictures. Keep private spool sessions separate.
+    pub(crate) fn allows_master_replay(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.stream.is_some_and(|s| s.grid == Grid::Each && !s.placed && s.per_frame == 1 && s.kept.idle.is_none())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
     /// A replayed GOP creates a hole in disk history. Only independent
     /// foreground groups may reopen capture without carrying rate state.
     pub(crate) fn allows_local_splice(&self) -> bool {

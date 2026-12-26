@@ -1649,14 +1649,13 @@ fn movie_runs(job: &Cx, comp: &Comp, tracks: &MovieTracks, keyint: u32, encoder:
     let mut fresh_end = total;
     let mut capture = None;
     let splice = job.splice_replay;
-    // One independently decodable sample per frame. Never mix this
-    // in-job packet index with the persistent history's source records.
+    // An entirely fresh MOV has no disk replay to shift the dictionary
+    // offsets. replay_groups restarts disk capture after each local hit.
     if fmt == OutputFormat::ProRes
         && !cfg!(target_arch = "wasm32")
         && first == Some(total)
-        && job.kept.get().is_none()
+        && (job.kept.get().is_none() || runs.allows_master_replay())
         && !job.options.staged_timeline
-        && job.options.hardware.is_none()
         && !job.output.resize.enabled
         && std::env::var_os("EFFECTCRAFT_PRORES_REPLAY").is_none_or(|v| v != "0")
         && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, 1, true, ReplayCodec::ProRes))

@@ -946,6 +946,7 @@ impl<'a> Cx<'a> {
     /// is also recorded as a refusal, after speculative rendering.
     pub(crate) fn allows_builtin_replay(&self, comp: &Comp) -> bool {
         self.job.options.hardware.is_none()
+            || (self.output.format == OutputFormat::ProRes && !crate::hardware::takes(self.output.format))
             || (self.output.format == OutputFormat::Hevc
                 && self.output.codec.rate_control == crate::render_queue::RateControlMode::Quality
                 && self.kept.get().is_some()
@@ -2492,7 +2493,9 @@ impl<'a> Cx<'a> {
         self.allows_builtin_replay(comp)
             && self.job.options.strict_footage
             && self.frame_times.is_none()
-            && !self.job.output.crop.enabled
+            // A fixed master crop operates on the same proven source
+            // picture each time. GOP proofs still require a native grid.
+            && (!self.job.output.crop.enabled || self.output.format == OutputFormat::ProRes)
             && self.project.item(self.job.comp).is_some_and(|item| item.proxy.is_none())
             && comp.layers.iter().all(|layer| {
                 let generated = match layer.source {

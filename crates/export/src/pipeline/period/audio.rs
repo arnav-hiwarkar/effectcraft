@@ -149,6 +149,8 @@ fn hidden_matte_shutter_changes_only_between_centers_and_replays_from_the_right_
         }
     });
 
+    assert_master_shutter(&project, id);
+
     // With the output shutter disabled the intermediate poses disappear.
     // Trimming the hidden provider must still invalidate the affected groups.
     let settings = RenderSettings { motion_blur: false, ..Default::default() };
@@ -166,6 +168,63 @@ fn hidden_matte_shutter_changes_only_between_centers_and_replays_from_the_right_
     assert_eq!(destinations(&project), [3, 6]);
     project.comp_mut(id).unwrap().layers[1].blend_mode = BlendMode::Dissolve;
     assert!(destinations(&project).is_empty());
+}
+
+// Reuse the subframe-only motion above. Frame 7 introduces the opposite
+// shutter after a replay gap, so it has to be stored at its timeline index.
+fn assert_master_shutter(project: &Project, id: ItemId) {
+    use effectcraft_project::BitDepth;
+    use effectcraft_project::render_queue::{Channels, Crop, TimeSpan};
+    use effectcraft_render::disk_cache::DiskCache;
+
+    let mut project = project.clone();
+    project.settings.bit_depth = BitDepth::Bpc32;
+    let dir = tempfile::tempdir().unwrap();
+    let disk = DiskCache::open(dir.path().join("masters"), 32 << 20).unwrap();
+    let output = OutputModule {
+        channels: Channels::Rgba,
+        audio: AudioOutput::Off,
+        crop: Crop { enabled: true, left: -1, top: 1, right: 4, bottom: 2, ..Default::default() },
+        ..OutputModule::for_format(OutputFormat::ProRes)
+    };
+    let export = |name: &str, cache: bool, time_span| {
+        let settings = RenderSettings { time_span, ..Default::default() };
+        let path = dir.path().join(name);
+        let mut job = job(&project, id, &settings, &output, path.to_str().unwrap());
+        job.options.strict_footage = cache;
+        if cache {
+            job.accel = Some(&crate::pipeline::tests::NoAccel);
+            job.options.kept = Some(disk.as_ref());
+        }
+        let report = crate::export(&job, &mut |_| true).unwrap();
+        disk.flush();
+        let bytes = std::fs::read(path).unwrap();
+        let movie = open(bytes.as_slice()).unwrap();
+        let [track] = movie.tracks.as_slice() else { panic!("expected video only") };
+        let samples = track
+            .samples
+            .iter()
+            .map(|s| (s.pts, s.dts, s.duration, s.is_sync, bytes[s.offset as usize..][..s.size as usize].to_vec()))
+            .collect::<Vec<_>>();
+        (samples, report.timing)
+    };
+    let (fresh, baseline) = export("fresh.mov", false, TimeSpan::WorkArea);
+    assert!(baseline.packet_replay.is_none());
+    assert!(fresh[1].4 != fresh[7].4, "opposite shutters must differ");
+    let (cold, first) = export("cold.mov", true, TimeSpan::WorkArea);
+    assert!(cold == fresh);
+    assert_eq!(first.reused_frames, 0);
+    let replay = first.packet_replay.unwrap();
+    assert!(replay.muxed_frames > FRAMES / 2);
+    assert_eq!(replay.muxed_frames, replay.planned_frames);
+
+    // The work area starts at composition frame 1. Ask specifically for
+    // the fresh sample after the gap before another export can repair it.
+    let (warm, second) = export("pulse.mov", true, TimeSpan::Custom { start: RATE.tick_of(8), end: RATE.tick_of(9) });
+    assert_eq!(second.reused_frames, 1);
+    assert!(second.packet_replay.is_none());
+    assert_eq!(warm.len(), 1);
+    assert!(warm[0].4 == fresh[7].4);
 }
 
 #[test]
