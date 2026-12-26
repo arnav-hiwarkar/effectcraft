@@ -180,7 +180,11 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            suffixes. VBR needs a bitrate. CQP needs HEVC quality. Both keep
                                            the 5% guard and require a live probe. Insert clone- before the
                                            preset (qsv-clone-lp7-cqp or amf-clone-speed-vbr) to send one
-                                           black frame for preroll. See docs/tessera/amf-qsv.md.
+                                           black frame for preroll. For HEVC CQP, hold- before the preset
+                                           (qsv-hold-lp7-cqp or amf-hold-speed-cqp) enables encoded replay
+                                           of repeated surfaces. For VBR, qsv-b1-lp7-vbr or amf-b1-speed-vbr
+                                           requests one B picture and checks the live reordered probe.
+                                           See docs/tessera/amf-qsv.md.
                                            --disk-cache: keep rendered layers and encoded frames in DIR, so
                                            the next render can reuse unchanged pictures. Bitrate-controlled
                                            video (including H.264) is reused only as a complete stream.

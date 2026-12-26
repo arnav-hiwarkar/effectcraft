@@ -23,7 +23,7 @@ use effectcraft_render::cache::{Damage, DrawnRects, EffectPlan};
 use effectcraft_render::color::PxRect;
 use effectcraft_render::disk_cache::{PreviewCache, PreviewFrame};
 use effectcraft_render::reads::{ReadFiles, ReadLog};
-use effectcraft_render::{Backend, LayerCache, MovieBytes, MoviePack, Pending420, RenderOpts, Renderer, SurfaceResize};
+use effectcraft_render::{Backend, FrameMemory, LayerCache, MovieBytes, MoviePack, Pending420, RenderOpts, Renderer, SurfaceResize};
 use effectcraft_time::Tick;
 use web_time::Instant;
 
@@ -545,6 +545,32 @@ impl Sample {
     }
 }
 
+struct GpuLimit {
+    frames: usize,
+    reason: String,
+    estimated: bool,
+}
+
+// Pending maps may still have the submitting frame's textures in use.
+// Price each extra recording and every storage/staging pair together.
+fn estimated_plane_window(memory: FrameMemory, caps: Inflight, slots: impl Fn(u64) -> usize) -> (usize, usize) {
+    if memory.frame == 0 || memory.peak == 0 {
+        return (1, 1);
+    }
+    let room = memory.budget.saturating_sub(memory.peak).saturating_sub(memory.reserve);
+    let max = if caps.gpu.is_some_and(|n| n > 1) { GPU_INFLIGHT_MAX } else { 2 };
+    let max = max.min(caps.cpu.unwrap_or(max));
+    for depth in (2..=max).rev() {
+        let extra = memory.frame.saturating_mul((depth - 1) as u64);
+        if let Some(left) = room.checked_sub(extra)
+            && slots(left) >= depth
+        {
+            return (depth, if depth > 2 { 2 } else { 1 });
+        }
+    }
+    (1, 1)
+}
+
 /// A job being exported: the job, the project with the Render Settings overrides applied, the
 /// job's layer cache and per-frame timing for the render log.
 pub(crate) struct Cx<'a> {
@@ -577,7 +603,7 @@ pub(crate) struct Cx<'a> {
     /// The compositor the job renders on, once chosen ([`Cx::backend`]).
     choice: Mutex<Option<Choice>>,
     /// GPU frames rendered at once and why, once settled ([`Cx::gpu_inflight`]).
-    gpu_frames: Mutex<Option<(usize, String)>>,
+    gpu_frames: Mutex<Option<GpuLimit>>,
     /// A frame has rendered on the GPU compositor: its memory can be measured.
     gpu_rendered: std::sync::atomic::AtomicBool,
     /// A slow pack or readback reduces lookahead until a single frame is fast again.
@@ -1768,23 +1794,67 @@ impl<'a> Cx<'a> {
         (self.job.accel.is_some() && self.backend() == crate::JobRenderer::Gpu).then(|| self.gpu_inflight())
     }
 
-    /// GPU frames in flight ([`resolve_gpu_frames`]): [`GPU_INFLIGHT_DEFAULT`] until settled,
-    /// which Auto is after the job's first GPU frame.
-    fn gpu_inflight(&self) -> usize {
-        if let Some((n, _)) = &*self.gpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            return *n;
+    // Use the original render canvas even when the encoder sees a tiny crop.
+    // The host shares recent OS readings across jobs. The initial admission
+    // snapshot can be stale by the time an effect-heavy frame arrives.
+    fn shared_estimate(&self) -> Option<FrameMemory> {
+        let canvas = self.job.settings.output_size(self.comp()?);
+        let mut m = self.job.accel?.shared_frame_estimate(canvas)?;
+        let read = self.job.options.recent_free_memory.or(self.job.options.free_memory);
+        let free = read.and_then(|read| read()).unwrap_or(0);
+        m.budget = m.budget.min(m.peak.saturating_add(free / 2));
+        Some(m)
+    }
+
+    fn resolve_gpu_limit(&self) -> Option<GpuLimit> {
+        let env = std::env::var(GPU_INFLIGHT_ENV).ok();
+        if let Some((frames, reason)) = resolve_gpu_frames(env.as_deref(), self.job.options.gpu_frames, None) {
+            return Some(GpuLimit { frames, reason, estimated: false });
         }
-        // Measured outside the lock (the allocator report walks every allocation).
-        let measured = self.gpu_rendered.load(std::sync::atomic::Ordering::Relaxed).then(|| self.job.accel.and_then(|a| a.frame_memory()));
-        let Some((n, why)) = resolve_gpu_frames(std::env::var(GPU_INFLIGHT_ENV).ok().as_deref(), self.job.options.gpu_frames, measured) else {
-            return GPU_INFLIGHT_DEFAULT;
-        };
-        let mut slot = self.gpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        slot.get_or_insert_with(|| {
-            log::info!(target: "effectcraft_export", "{}: {n} GPU frame(s) at once ({why})", self.job.options.label);
-            (n, why)
-        })
-        .0
+        if !self.gpu_rendered.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let measured = self.job.accel.and_then(|a| a.frame_memory());
+        if measured.is_none()
+            && let Some(m) = self.shared_estimate()
+        {
+            // No allocator back-pressure on this path. Limit speculative
+            // recording to one extra frame, even if three appear affordable.
+            let frames = auto_gpu_frames(Some(m)).min(2);
+            let reason = if m.frame == u64::MAX {
+                "Auto: no reliable shared memory estimate".into()
+            } else {
+                let available = m.budget.saturating_sub(m.peak).saturating_sub(m.reserve);
+                format!("Auto: shared memory estimate, {} MiB per frame, {} MiB available after reserves", m.frame >> 20, available >> 20)
+            };
+            return Some(GpuLimit { frames, reason, estimated: true });
+        }
+        resolve_gpu_frames(None, None, Some(measured)).map(|(frames, reason)| GpuLimit { frames, reason, estimated: false })
+    }
+
+    /// Keep settings and allocator measurements stable. Revisit estimates
+    /// between batches so later cuts or host pressure can reduce overlap.
+    fn gpu_inflight(&self) -> usize {
+        let lock = || self.gpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(limit) = &*lock()
+            && !limit.estimated
+        {
+            return limit.frames;
+        }
+        // No GPU, allocator or system query under the render log lock.
+        let Some(limit) = self.resolve_gpu_limit() else { return GPU_INFLIGHT_DEFAULT };
+        let mut slot = lock();
+        if let Some(previous) = &*slot
+            && !previous.estimated
+        {
+            return previous.frames;
+        }
+        let frames = limit.frames;
+        if slot.as_ref().is_none_or(|previous| previous.frames != frames) {
+            log::info!(target: "effectcraft_export", "{}: {frames} GPU frame(s) at once ({})", self.job.options.label, limit.reason);
+        }
+        *slot = Some(limit);
+        frames
     }
 
     /// The GPU and CPU frames-in-flight caps every frame loop shares (#1615).
@@ -2165,11 +2235,19 @@ impl<'a> Cx<'a> {
 
     /// Pending packed frames and simultaneous compositor recordings. Reserve space for
     /// cache growth and all pairs, even if the allocator sampled a peak between packs.
-    /// Without an allocator report use at most double buffering.
+    /// Without a report or opt-in estimate use at most double buffering.
     fn plane_window(&self, (w, h): (u32, u32), to: Yuv420) -> (usize, usize) {
         let Some(accel) = self.job.accel else { return (1, 1) };
         let caps = self.inflight();
         let memory = accel.frame_memory();
+        if memory.is_none()
+            && let Some(estimate) = self.shared_estimate()
+        {
+            if !self.gpu_rendered.load(std::sync::atomic::Ordering::Relaxed) {
+                return (1, 1);
+            }
+            return estimated_plane_window(estimate, caps, |room| accel.yuv420_slots(w, h, to, room));
+        }
         let room = memory.map_or(u64::MAX, |m| if m.frame >= m.budget { 0 } else { m.budget.saturating_sub(m.peak).saturating_sub(m.reserve) });
         let max = if memory.is_some() { GPU_INFLIGHT_MAX } else { 2 };
         let depth = accel.yuv420_slots(w, h, to, room).min(max).min(caps.cpu.unwrap_or(max)).max(1);
@@ -3181,7 +3259,7 @@ impl<'a> Cx<'a> {
             ));
         }
         if self.backend() == crate::JobRenderer::Gpu
-            && let Some((n, why)) = &*self.gpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            && let Some(GpuLimit { frames: n, reason: why, .. }) = &*self.gpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         {
             s.push_str(&format!("GPU frames rendered at once: {n} ({why})\n"));
         }
@@ -4302,7 +4380,6 @@ mod tests {
     #[test]
     fn packed_frames_overlap_in_order_and_shrink_to_one_under_pressure() {
         use effectcraft_project::render_queue::RenderSettings;
-        use effectcraft_render::FrameMemory;
         use effectcraft_time::FrameRate;
         struct Maps {
             busy: AtomicUsize,
@@ -4942,7 +5019,6 @@ mod tests {
     #[test]
     fn auto_gpu_frames_follow_the_memory_budget() {
         // #3335: Auto renders as many GPU frames at once as the budget has room for, 1 to 3.
-        use effectcraft_render::FrameMemory;
         const GIB: u64 = 1 << 30;
         let m = |budget: u64, peak: u64, frame: u64, reserve: u64| Some(FrameMemory { budget, peak, frame, reserve });
         // Unknown memory (no allocator report, no budget): one frame.
@@ -4966,7 +5042,6 @@ mod tests {
 
     #[test]
     fn gpu_frames_come_from_the_environment_the_setting_or_auto() {
-        use effectcraft_render::FrameMemory;
         let ample = Some(Some(FrameMemory { budget: 3 << 30, peak: 1 << 29, frame: 1 << 28, reserve: 1 << 28 }));
         let n = |env, pref, measured| resolve_gpu_frames(env, pref, measured).map(|(n, _)| n);
         // Auto: unsettled until a GPU frame rendered, then measured.
@@ -5004,6 +5079,81 @@ mod tests {
         fn frame_memory(&self) -> Option<effectcraft_render::FrameMemory> {
             Some(self.0)
         }
+    }
+
+    #[test]
+    fn shared_memory_after_warmup_prices_the_uncropped_frame_and_all_pending_pairs() {
+        use effectcraft_project::render_queue::RenderSettings;
+        if overridden(&[GPU_INFLIGHT_ENV, CPU_INFLIGHT_ENV, RENDERER_ENV]) {
+            return;
+        }
+        struct Shared;
+        impl effectcraft_render::Accelerator for Shared {
+            fn name(&self) -> String {
+                "shared".into()
+            }
+            fn comp_frame(&self, _: &Renderer, _: effectcraft_project::ItemId, _: Tick) -> Option<Image> {
+                Some(Image::filled(65, 37, [0.0; 4]))
+            }
+            fn supports_effect(&self, _: &str) -> bool {
+                false
+            }
+            fn effects(&self, _: &[effectcraft_render::FxStep], _: &effectcraft_effects::Buf, _: Option<f32>) -> Option<effectcraft_effects::Buf> {
+                None
+            }
+            fn shared_frame_estimate(&self, canvas: (u32, u32)) -> Option<FrameMemory> {
+                assert_eq!(canvas, (65, 37));
+                Some(FrameMemory { budget: 2048, peak: 256, frame: 256, reserve: 128 })
+            }
+            fn yuv420_slots(&self, w: u32, h: u32, _: Yuv420, room: u64) -> usize {
+                assert_eq!((w, h), (16, 8));
+                (room / 64).min(3) as usize
+            }
+        }
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = true;
+        let comp = Comp::new(65, 37, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let mut output = OutputModule::for_format(OutputFormat::H264);
+        output.crop.enabled = true;
+        output.crop.right = 49;
+        output.crop.bottom = 29;
+        let free = AtomicUsize::new(4096);
+        let read = || Some(free.load(Ordering::Relaxed) as u64).filter(|&n| n != 0);
+        let renderer = Mutex::new(Some(Backend::Gpu));
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: Some(&Shared),
+            comp: cid,
+            settings: &RenderSettings::default(),
+            output: &output,
+            path: "/h/f.mp4",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { renderer: Some(&renderer), recent_free_memory: Some(&read), ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let size = output.output_size(comp, job.settings);
+        let window = || cx.plane_window(size, Yuv420::default());
+        assert_eq!(cx.gpu_cap(), Some(1));
+        assert_eq!(window(), (1, 1));
+        cx.frame_on(comp, 0, crate::JobRenderer::Gpu);
+        assert!(cx.gpu_cap().unwrap() > 1);
+        assert!(window().1 > 1);
+        // Half the free memory covers cache growth, one extra frame and two pairs.
+        let pair_room = 2 * (128 + 256 + 2 * 64);
+        free.store(pair_room, Ordering::Relaxed);
+        assert_eq!(window(), (2, 1));
+        free.store(pair_room - 1, Ordering::Relaxed);
+        assert_eq!(window(), (1, 1));
+        free.store(0, Ordering::Relaxed);
+        assert_eq!(cx.gpu_cap(), Some(1), "lost host telemetry");
+        assert_eq!(window(), (1, 1));
+        free.store(4096, Ordering::Relaxed);
+        assert!(window().1 > 1, "the next batch can recover");
     }
 
     #[test]
