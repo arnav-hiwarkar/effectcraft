@@ -5,6 +5,9 @@
 //! All alternatives are predictions, even if fitted to real probe encodes.
 //! Neither a cut nor a budget match authorizes a keyframe, splice or controller reset.
 
+mod guard;
+pub use guard::{GuardError, HevcGuard};
+
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -202,20 +205,33 @@ impl<'a> ShotLayout<'a> {
     where
         'a: 'b,
     {
+        self.solve(curves, budget, 0, |_, _| Some(0)).map(|(plan, _)| plan)
+    }
+
+    fn solve<'b>(
+        &self,
+        curves: &'b [ShotCurve],
+        budget: Budget,
+        units: u64,
+        cost: impl Fn(usize, &RdPoint) -> Option<u64>,
+    ) -> Result<(ShotPlan<'b>, u64), ShotError>
+    where
+        'a: 'b,
+    {
         self.validate(curves)?;
         let mut layers: Vec<Vec<State>> = Vec::with_capacity(self.shots.len());
         let mut work = MAX_WORK;
         let mut room = MAX_RETAINED;
         let root = [State::default()];
-        for (shot, curve) in self.shots.iter().zip(curves) {
+        for (index, (shot, curve)) in self.shots.iter().zip(curves).enumerate() {
             let previous = layers.last().map_or(root.as_slice(), Vec::as_slice);
-            let layer = advance(previous, shot.gops, curve, budget, &mut work)?;
+            let layer = advance(previous, shot.gops, curve, budget, &mut work, units, |point| cost(index, point))?;
             room = room.checked_sub(layer.len()).ok_or(ShotError::LimitExceeded)?;
             layers.push(layer);
         }
 
         // Each retained layer is in objective order. Backtrack from its best final state.
-        let estimate = layers.last().and_then(|layer| layer.first()).ok_or(ShotError::Infeasible)?.total;
+        let &State { total: estimate, spent, .. } = layers.last().and_then(|layer| layer.first()).ok_or(ShotError::Infeasible)?;
         let mut selections = Vec::with_capacity(layers.len());
         let mut index = 0;
         for ((shot, curve), layer) in self.shots.iter().zip(curves).zip(layers).rev() {
@@ -224,7 +240,7 @@ impl<'a> ShotLayout<'a> {
             index = parent;
         }
         selections.reverse();
-        Ok(ShotPlan { selections, budget, estimate })
+        Ok((ShotPlan { selections, budget, estimate }, spent))
     }
 
     // Validate all curves first, including those beyond an infeasible prefix.
@@ -251,6 +267,7 @@ impl<'a> ShotLayout<'a> {
 #[derive(Clone, Copy, Default)]
 struct State {
     total: Estimate,
+    spent: u64,
     parent: usize,
     alternative: usize,
 }
@@ -281,19 +298,29 @@ impl Estimate {
     }
 }
 
-fn advance(previous: &[State], caps: &[GopCap], curve: &ShotCurve, budget: Budget, work: &mut usize) -> Result<Vec<State>, ShotError> {
+fn advance(
+    previous: &[State],
+    caps: &[GopCap],
+    curve: &ShotCurve,
+    budget: Budget,
+    work: &mut usize,
+    units: u64,
+    cost: impl Fn(&RdPoint) -> Option<u64>,
+) -> Result<Vec<State>, ShotError> {
     let mut next = Vec::new();
     for (alternative, point) in curve.alternatives.iter().enumerate() {
         // Overflow here or in a prefix exceeds even a u64::MAX budget. Discard
         // only that combination.
         let Some(bits) = point.bits_within_caps(caps) else { continue };
+        let Some(charge) = cost(point) else { continue };
         *work = work.checked_sub(previous.len()).ok_or(ShotError::LimitExceeded)?;
         for (parent, prefix) in previous.iter().enumerate() {
             let Some(total) = prefix.total.extend(bits, point, budget) else { continue };
+            let Some(spent) = prefix.spent.checked_add(charge).filter(|&sum| sum <= units) else { continue };
             if next.len() == MAX_LAYER {
                 return Err(ShotError::LimitExceeded);
             }
-            next.push(State { total, parent, alternative });
+            next.push(State { total, spent, parent, alternative });
         }
     }
     if next.is_empty() {
@@ -303,26 +330,57 @@ fn advance(previous: &[State], caps: &[GopCap], curve: &ShotCurve, budget: Budge
     Ok(next)
 }
 
-// Scan from least distortion. For every bit allowance the map gives the least
-// time seen so far, as breakpoints of a strictly decreasing step function.
-// Obsolete breakpoints can leave the map even when the corresponding prefix
-// must stay in the output for its lower distortion.
+// Scan in objective order. A cheaper prefix can dominate only if it also
+// leaves at least as much QP allowance. Index the bit/time frontiers by
+// compressed QP spend in a Fenwick tree. Each query visits the disjoint
+// intervals covering all spends <= this one. Keep the old one-map fast path
+// for unconstrained searches and layers with a single possible spend.
 fn prune(states: &mut Vec<State>) {
-    states.sort_unstable_by_key(|s| (s.total.distortion, s.total.bits, s.total.encode_us, s.parent, s.alternative));
-    let mut fastest = BTreeMap::new();
-    states.retain(|state| {
-        let Estimate { bits, encode_us, .. } = state.total;
-        if fastest.range(..=bits).next_back().is_some_and(|(_, &time)| time <= encode_us) {
-            return false;
-        }
-        while let Some((&cost, &time)) = fastest.range(bits..).next() {
-            if time < encode_us {
-                break;
+    states.sort_unstable_by_key(|s| (s.total.distortion, s.total.bits, s.total.encode_us, s.spent, s.parent, s.alternative));
+    if states.iter().all(|state| state.spent == states[0].spent) {
+        let mut fastest = BTreeMap::new();
+        states.retain(|state| record(&mut fastest, state.total));
+    } else {
+        let mut spends: Vec<_> = states.iter().map(|s| s.spent).collect();
+        spends.sort_unstable();
+        spends.dedup();
+        let mut tree = vec![BTreeMap::new(); spends.len()];
+        states.retain(|state| {
+            let rank = spends.partition_point(|&value| value <= state.spent);
+            let mut i = rank;
+            while i > 0 {
+                if dominated(&tree[i - 1], state.total) {
+                    return false;
+                }
+                i &= i - 1;
             }
-            fastest.remove(&cost);
-        }
-        fastest.insert(bits, encode_us);
-        true
-    });
+            i = rank;
+            while i <= tree.len() {
+                record(&mut tree[i - 1], state.total);
+                i += i & i.wrapping_neg();
+            }
+            true
+        });
+    }
     states.shrink_to_fit();
+}
+
+fn dominated(fastest: &BTreeMap<u64, u64>, total: Estimate) -> bool {
+    fastest.range(..=total.bits).next_back().is_some_and(|(_, &time)| time <= total.encode_us)
+}
+
+// For each bit allowance store the least time seen as breakpoints of a
+// decreasing step function. Losing a breakpoint does not evict a state.
+fn record(fastest: &mut BTreeMap<u64, u64>, total: Estimate) -> bool {
+    if dominated(fastest, total) {
+        return false;
+    }
+    while let Some((&cost, &time)) = fastest.range(total.bits..).next() {
+        if time < total.encode_us {
+            break;
+        }
+        fastest.remove(&cost);
+    }
+    fastest.insert(total.bits, total.encode_us);
+    true
 }
