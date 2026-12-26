@@ -262,7 +262,7 @@ impl<'r, 'a> Walk<'r, 'a> {
                 // Properties change what is inside: none of that is looked into.
                 if self.r.project.item(*item)?.proxy.is_some()
                     || crate::frames::frame_blend_mode(ctx, layer) != FrameBlend::Off
-                    || !crate::fx_host::essential_overrides(ctx, layer).is_empty()
+                    || crate::fx_host::has_essential_overrides(layer)
                 {
                     t.0.hash(h);
                     self.reads_times(h, ctx.time);

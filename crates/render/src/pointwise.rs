@@ -1,4 +1,4 @@
-//! CPU effects independent of pixel position, neighbourhood and the effect host.
+//! CPU pointwise effects and compact evaluation of solid layers.
 
 use effectcraft_raster::Px;
 use rayon::prelude::*;
@@ -7,12 +7,11 @@ use crate::color::Pipe;
 use crate::layers::Colours;
 use crate::{Buf, FxStep, Image};
 
-/// One sample represents the entire layer. A full-resolution solid already
-/// covers its bounds, so neither alignment nor a larger transparent surround
-/// is needed. Only construct this target for unconditional pointwise stacks.
-struct Uniform(Option<Buf>);
+/// A full-resolution solid already covers its bounds. Use a smaller target
+/// only after proving which dimensions cannot influence the output.
+struct Samples(Option<Buf>);
 
-impl crate::FxTarget for Uniform {
+impl crate::FxTarget for Samples {
     fn gpu(&mut self, _: &[FxStep]) -> bool {
         false
     }
@@ -33,13 +32,49 @@ impl crate::Renderer<'_> {
         if self.active_accel().is_some() || !crate::cache::pointwise(layer) {
             return None;
         }
-        let mut target = Uniform(Some(Buf { img: Image::filled(1, 1, pixel), offset: [0.0; 2], scale: 1.0 }));
-        let origin = self.run_layer_effects_on(ctx, layer, &mut target);
-        let buf = target.0?;
-        if origin != [0.0; 2] || buf.offset != origin || buf.scale != 1.0 || (buf.img.width, buf.img.height) != (1, 1) {
+        self.solid_samples(ctx, layer, pixel, (1, 1))?.data.first().copied()
+    }
+
+    /// A linear ramp with zero scatter and exactly one nonzero direction
+    /// component reads only that coordinate. Run the ordinary effect over
+    /// the full varying axis. Never infer flatness from rounded end colours.
+    pub fn solid_ramp_strip(&self, ctx: &crate::EvalCtx, layer: &effectcraft_project::Layer, pixel: Px) -> Option<Image> {
+        let [node] = layer.effects()?.children.as_slice() else { return None };
+        let g = node.as_group()?;
+        if self.active_accel().is_some()
+            || ctx.expr.is_some()
+            || !layer.switches.effects
+            || !g.enabled
+            || !matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect } if effect == "ec.generate.gradientramp")
+        {
             return None;
         }
-        buf.img.data.first().copied()
+        let p = effectcraft_effects::flatten_params(g, &mut |prop| ctx.value(layer, prop));
+        if p.e("shape") != 0 || p.f("scatter") != 0.0 {
+            return None;
+        }
+        let [x, y] = p.v2("start");
+        let [u, v] = p.v2("end");
+        let (dx, dy) = (u - x, v - y);
+        if !(dx * dx + dy * dy).is_finite() || (dx == 0.0) == (dy == 0.0) {
+            return None;
+        }
+        let (w, h) = ctx.source_size(layer);
+        let size = if dx == 0.0 { (1, h) } else { (w, 1) };
+        if size.0 == 0 || size.1 == 0 || size.0.max(size.1) > 8192 {
+            return None;
+        }
+        self.solid_samples(ctx, layer, pixel, size)
+    }
+
+    fn solid_samples(&self, ctx: &crate::EvalCtx, layer: &effectcraft_project::Layer, pixel: Px, size: (u32, u32)) -> Option<Image> {
+        let mut target = Samples(Some(Buf { img: Image::filled(size.0, size.1, pixel), offset: [0.0; 2], scale: 1.0 }));
+        let origin = self.run_layer_effects_on(ctx, layer, &mut target);
+        let buf = target.0?;
+        if origin != [0.0; 2] || buf.offset != origin || buf.scale != 1.0 || (buf.img.width, buf.img.height) != size {
+            return None;
+        }
+        Some(buf.img)
     }
 }
 

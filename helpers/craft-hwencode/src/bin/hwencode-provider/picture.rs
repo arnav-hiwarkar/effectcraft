@@ -43,6 +43,22 @@ impl Picture {
         }
     }
 
+    // The original writer allocation stays immutable. Repeats validate
+    // their ordinal and slot without a copy. A fresh submission must pack
+    // to exactly those same bytes before it can authorize another packet.
+    pub fn verify_hold(&mut self, scratch: &mut Option<Self>, file: &File, plan: &Open, index: usize, input: Input<'_>) -> Result<Region> {
+        if matches!(input, Input::Repeat { .. }) {
+            return self.read(file, plan, index, input);
+        }
+        let next = scratch.get_or_insert_with(|| Self::black(plan));
+        let out = next.read(file, plan, index, input)?;
+        if next.bytes != self.bytes {
+            return Err(invalid("MF held movie picture changed"));
+        }
+        self.retained = next.retained;
+        Ok(out)
+    }
+
     pub fn read(&mut self, file: &File, plan: &Open, index: usize, input: Input<'_>) -> Result<Region> {
         let retained = std::mem::take(&mut self.retained);
         match input {
@@ -190,6 +206,18 @@ mod tests {
             assert_eq!(out.offset, plan.slots[slot].out.offset);
             assert_eq!(picture.bytes, oracle.bytes);
             assert_eq!(picture.chroma.capacity(), 0);
+            if !ten {
+                let mut scratch = None;
+                picture.verify_hold(&mut scratch, &file, &plan, 0, repeat())?;
+                assert!(scratch.is_none());
+                picture.verify_hold(&mut scratch, &file, &plan, 0, Input::Planar(&planes))?;
+                assert!(picture.verify_hold(&mut scratch, &file, &plan, 0, repeat()).is_err());
+                picture.verify_hold(&mut scratch, &file, &plan, slot, Input::Surface(layout))?;
+                file.write_all_at(&[oracle.bytes[len as usize - 1] ^ 1], at + len - 1)?;
+                assert!(picture.verify_hold(&mut scratch, &file, &plan, slot, Input::Surface(layout)).is_err());
+                assert_eq!(picture.bytes, oracle.bytes);
+                file.write_all_at(&oracle.bytes, at)?;
+            }
             // Slot zero contains planar bytes, not the most recent surface.
             let other = picture.read(&file, &plan, 0, repeat())?;
             assert_eq!(other.offset, plan.slots[0].out.offset);

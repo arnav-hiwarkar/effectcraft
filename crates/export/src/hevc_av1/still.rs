@@ -1,0 +1,331 @@
+//! A fixed point of the pinned, single-reference HEVC encoder. A shared
+//! source only earns a probe. A P picture must reproduce its entire filtered
+//! reference before its slice data can be used on the next identical input.
+
+use std::sync::{Arc, Weak};
+
+use craft_media::bitstream::unescape_rbsp;
+use craft_video::hevc::{Encoder, RateControl, decode::params};
+use effectcraft_raster::yuv::{Frame420, Planes};
+use effectcraft_render::memory::MemoryHolder;
+
+use super::{ExportError, Packet, Pixels, Region, Result, enc_err, encode_hevc};
+use crate::reuse::Reservation;
+
+/// A weak owner prevents address recycling without holding the sample storage.
+/// Repacking identical pixels in a different allocation just misses.
+pub(super) enum Source {
+    Packed(Weak<Frame420>),
+    Deep(Weak<Planes<u16>>),
+    Serial(Weak<Pixels>),
+}
+
+impl Source {
+    pub(super) fn new(pixels: &Pixels, serial: Option<&Arc<Pixels>>) -> Option<Self> {
+        match pixels {
+            Pixels::Held420(p) => Some(Self::Packed(Arc::downgrade(p))),
+            Pixels::Hevc10(p) => Some(Self::Deep(Arc::downgrade(p))),
+            Pixels::Yuv420(..) => serial.filter(|p| std::ptr::eq(Arc::as_ptr(*p), pixels)).map(|p| Self::Serial(Arc::downgrade(p))),
+            _ => None,
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Packed(a), Self::Packed(b)) => a.ptr_eq(b),
+            (Self::Deep(a), Self::Deep(b)) => a.ptr_eq(b),
+            (Self::Serial(a), Self::Serial(b)) => a.ptr_eq(b),
+            _ => false,
+        }
+    }
+}
+
+struct Stable {
+    packet: Packet,
+    _reservation: Arc<dyn MemoryHolder>,
+}
+
+pub(super) struct Still {
+    // Both counts are local to this lane, excluding complete group replays.
+    shown: u32,
+    coded: u32,
+    previous: Option<Source>,
+    stable: Option<Stable>,
+    budget: Option<usize>,
+}
+
+impl Still {
+    pub(super) fn new(enc: &Encoder, budget: Option<usize>) -> Option<Self> {
+        let cfg = enc.config();
+        if !matches!(cfg.rate, RateControl::ConstantQp(_)) || !(3..=256).contains(&cfg.keyint) {
+            return None;
+        }
+        let [_, sps, pps] = enc.parameter_sets();
+        let s = params::Sps::parse(&unescape_rbsp(sps.get(2..)?)).ok()?;
+        let p = params::Pps::parse(&unescape_rbsp(pps.get(2..)?)).ok()?;
+        let [refs] = s.st_rps.as_slice() else { return None };
+        // last_reconstruction() is cropped. Never infer equality of hidden
+        // padding. Only the preceding filtered samples can affect prediction.
+        if (s.width, s.height) != (cfg.width, cfg.height)
+            || s.conf_win != (0, 0, 0, 0)
+            || s.log2_max_poc_lsb != 8
+            || s.max_num_reorder != 0
+            || s.temporal_mvp
+            || s.long_term_refs_present
+            || s.sao
+            || refs.s0.as_slice() != [(-1, true)]
+            || !refs.s1.is_empty()
+            || p.id != 0
+            || p.sps_id != s.id
+            || p.num_extra_slice_header_bits != 0
+            || p.output_flag_present
+            || p.num_ref_idx_l0_default != 1
+            || p.tiles_enabled
+            || p.entropy_coding_sync
+            || p.cu_qp_delta_enabled
+        {
+            return None;
+        }
+        Some(Self { shown: 0, coded: 0, previous: None, stable: None, budget })
+    }
+
+    fn repeated(&self, source: Option<&Source>) -> bool {
+        self.shown != 0 && self.previous.as_ref().zip(source).is_some_and(|(a, b)| a.same(b))
+    }
+
+    /// With no group cache to populate we can return before widening. Only
+    /// the same allocation as the already validated and encoded source fits.
+    pub(super) fn replay(&mut self, source: Option<&Source>, keyint: u32) -> Result<Option<Packet>> {
+        if self.shown >= keyint || !self.repeated(source) {
+            return Ok(None);
+        }
+        let Some(stable) = &mut self.stable else { return Ok(None) };
+        retime(&mut stable.packet, self.shown - 1, self.shown)?;
+        log::debug!(target: "effectcraft_export", "HEVC fixed reference replay poc={}", self.shown);
+        self.shown += 1;
+        Ok(Some(stable.packet.clone()))
+    }
+
+    fn begin(&mut self, enc: &mut Encoder, source: Option<Source>) -> Result<bool> {
+        if self.shown == enc.config().keyint {
+            // The physical encoder no longer knows the logical IDR position.
+            // A fresh CQ encoder starts with the same parameter sets and IDR.
+            if self.shown != self.coded {
+                *enc = Encoder::new(enc.config().clone()).map_err(enc_err)?;
+            }
+            self.shown = 0;
+            self.coded = 0;
+        }
+        let repeat = self.repeated(source.as_ref());
+        self.previous = source;
+        self.stable = None;
+        Ok(repeat)
+    }
+
+    fn encode(&mut self, enc: &mut Encoder, p: &Planes<u16>, regions: &[Region], source: Option<Source>) -> Result<Packet> {
+        if let Some(packet) = self.replay(source.as_ref(), enc.config().keyint)? {
+            return Ok(packet);
+        }
+        let repeat = self.begin(enc, source)?;
+        let before = if repeat { snapshot(enc, self.budget) } else { None };
+        let width = enc.config().width as usize;
+        let mut packet = encode_hevc(p, enc, width, regions)?;
+        if self.coded != self.shown {
+            // Motion resumed. The codec still has the exact reference, but
+            // its POC trails the display clock until the next IDR.
+            retime(&mut packet, self.coded, self.shown)?;
+        }
+        if let Some((reference, grant)) = before
+            && enc.last_reconstruction() == Some(&reference)
+            && has_poc(&packet, self.shown)
+            && packet.data.len() <= 1 << 20
+        {
+            drop(reference);
+            drop(grant);
+            if let Some(reservation) = Reservation::admit(packet.data.len(), self.budget) {
+                self.stable = Some(Stable { packet: packet.clone(), _reservation: reservation });
+            }
+        }
+        self.shown += 1;
+        self.coded += 1;
+        Ok(packet)
+    }
+}
+
+/// Repairs advance the same logical clock, but never earn a hold.
+pub(super) fn submit(
+    state: Option<&mut Still>,
+    enc: &mut Encoder,
+    p: &Planes<u16>,
+    regions: &[Region],
+    source: Option<Source>,
+    adjacent: bool,
+) -> Result<Packet> {
+    let Some(state) = state else {
+        let width = enc.config().width as usize;
+        return encode_hevc(p, enc, width, regions);
+    };
+    if !adjacent {
+        state.previous = None;
+    }
+    state.encode(enc, p, regions, source)
+}
+
+fn snapshot(enc: &Encoder, budget: Option<usize>) -> Option<([Vec<u16>; 3], Arc<dyn MemoryHolder>)> {
+    let cfg = enc.config();
+    let bytes = (cfg.width as usize).checked_mul(cfg.height as usize)?.checked_mul(3)?;
+    if bytes > 32 << 20 {
+        return None;
+    }
+    let grant = Reservation::admit(bytes, budget)?;
+    Some((enc.last_reconstruction()?.clone(), grant))
+}
+
+// One length-prefixed TRAIL_R. The first two RBSP bytes contain first_slice=1,
+// PPS 0, slice_type P (010), eight POC bits, SPS RPS=1, no active override,
+// and five_minus_max_num_merge_cand=0 (1). Neither byte can be zero, so
+// replacing these bits cannot add or remove an emulation prevention byte.
+fn has_poc(packet: &Packet, poc: u32) -> bool {
+    let Some((len, nal)) = packet.data.split_first_chunk::<4>() else { return false };
+    let [2, 1, a, b, _, ..] = nal else { return false };
+    !packet.key
+        && packet.cto == 0
+        && u32::from_be_bytes(*len) as usize == nal.len()
+        && u32::from(u16::from_be_bytes([*a, *b])) == (0xd005 | (poc << 3))
+}
+
+fn retime(packet: &mut Packet, from: u32, to: u32) -> Result<()> {
+    if !has_poc(packet, from) || to > 255 {
+        return Err(ExportError::Encode("HEVC fixed-reference picture order changed unexpectedly".into()));
+    }
+    packet.data[6..8].copy_from_slice(&(0xd005 | ((to as u16) << 3)).to_be_bytes());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_video::hevc::EncoderConfig;
+    use effectcraft_project::render_queue::{CodecProfile, OutputFormat, OutputModule, RateControlMode};
+    use effectcraft_raster::yuv::Yuv420;
+    use effectcraft_time::FrameRate;
+
+    use super::*;
+    use crate::encode::{Codes, VideoEncoder};
+    use crate::hevc_av1::Hevc;
+
+    fn movie(profile: CodecProfile, keyint: u32, total: u64) -> Hevc<'static> {
+        let mut output = OutputModule::for_format(OutputFormat::Hevc);
+        output.codec.profile = profile;
+        output.codec.rate_control = RateControlMode::Quality;
+        output.keyframe_interval = keyint;
+        let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+        Hevc::new(16, 16, FrameRate::FPS_25, &output, codes, total, None).unwrap()
+    }
+
+    fn input(profile: CodecProfile, pulse: u16) -> Arc<Pixels> {
+        if profile == CodecProfile::Main10 {
+            let mut p = Planes { y: vec![512; 256], u: vec![512; 64], v: vec![512; 64] };
+            p.v[63] += pulse;
+            Arc::new(Pixels::Held420(Arc::new(Frame420::Bits10(p))))
+        } else {
+            let mut p = Planes { y: vec![128; 256], u: vec![128; 64], v: vec![128; 64] };
+            p.u[63] += pulse as u8;
+            Arc::new(Pixels::Yuv420(Yuv420::default(), Frame420::Bits8(p)))
+        }
+    }
+
+    fn compare(trial: &mut Hevc<'_>, plain: &mut Hevc<'_>, pixels: &Arc<Pixels>, index: u64) {
+        let actual = trial.encode_shared(pixels, index, None).unwrap();
+        let expected = plain.encode(pixels, index).unwrap();
+        let ([a], [b]) = (actual.as_slice(), expected.as_slice()) else { panic!("expected one sample") };
+        assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto), "display index {index}");
+        assert_eq!(trial.enc.last_reconstruction(), plain.enc.last_reconstruction());
+    }
+
+    #[test]
+    fn holds_retime_through_a_gap_chroma_change_and_original_idr() {
+        for profile in [CodecProfile::Main, CodecProfile::Main10] {
+            let mut trial = movie(profile, 40, 45);
+            let mut plain = movie(profile, 40, 45);
+            trial.still = Some(Still::new(&trial.enc, None).unwrap());
+            let flat = input(profile, 0);
+            let pulse = input(profile, 1);
+            let changed = input(profile, 96);
+            for i in 0..45 {
+                let index = if i < 33 { i } else { i + 40 };
+                let pixels = match i {
+                    35 => &pulse,
+                    37..=39 => &changed,
+                    _ => &flat,
+                };
+                let before = trial.still.as_ref().unwrap().coded;
+                compare(&mut trial, &mut plain, pixels, index);
+                let state = trial.still.as_ref().unwrap();
+                match i {
+                    32 => assert!(state.coded < state.shown, "must have bypassed real P encodes"),
+                    33 | 35 | 37 => assert!(state.coded > before, "gap or changed source reused a slice"),
+                    40 => assert!(state.coded < before, "missed the original key boundary"),
+                    _ => {}
+                }
+            }
+            assert!(trial.flush().unwrap().is_empty());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_replayed_group_and_late_prefix_repair_advance_only_the_real_lane() {
+        let profile = CodecProfile::Main10;
+        let mut trial = movie(profile, 8, 28);
+        let mut plain = movie(profile, 8, 28);
+        plain.gop = None;
+        trial.still = Some(Still::new(&trial.enc, None).unwrap());
+        let flat = input(profile, 0);
+        let changed = input(profile, 80);
+        for i in 0..28 {
+            compare(&mut trial, &mut plain, if i == 22 { &changed } else { &flat }, i);
+            let state = trial.still.as_ref().unwrap();
+            if i == 15 {
+                assert!(state.coded < state.shown);
+            } else if i == 22 {
+                assert_eq!(state.coded, state.shown, "catch-up must actually rebuild the prefix");
+            }
+        }
+    }
+
+    #[test]
+    fn copy_on_write_breaks_the_binding_even_for_a_single_low_chroma_bit() {
+        let mut trial = movie(CodecProfile::Main10, 10, 6);
+        let mut plain = movie(CodecProfile::Main10, 10, 6);
+        trial.still = Some(Still::new(&trial.enc, None).unwrap());
+        let mut planes = Arc::new(Planes { y: vec![512; 256], u: vec![512; 64], v: vec![512; 64] });
+        for i in 0..4 {
+            compare(&mut trial, &mut plain, &Arc::new(Pixels::Hevc10(Arc::clone(&planes))), i);
+        }
+        let before = trial.still.as_ref().unwrap().coded;
+        assert!(before < 4);
+        Arc::make_mut(&mut planes).v[63] ^= 1;
+        compare(&mut trial, &mut plain, &Arc::new(Pixels::Hevc10(planes)), 4);
+        assert!(trial.still.as_ref().unwrap().coded > before);
+    }
+
+    #[test]
+    fn padded_or_rate_controlled_pictures_and_denied_memory_cannot_seed_a_replay() {
+        let mut cfg = EncoderConfig::new(18, 16, 25, 1);
+        cfg.keyint = 10;
+        assert!(Still::new(&Encoder::new(cfg.clone()).unwrap(), None).is_none());
+        cfg.width = 16;
+        cfg.rate = RateControl::Bitrate { kbps: 100 };
+        assert!(Still::new(&Encoder::new(cfg).unwrap(), None).is_none());
+
+        let mut trial = movie(CodecProfile::Main, 10, 6);
+        trial.still = Some(Still::new(&trial.enc, Some(0)).unwrap());
+        let flat = input(CodecProfile::Main, 0);
+        for i in 0..6 {
+            trial.encode_shared(&flat, i, None).unwrap();
+        }
+        let state = trial.still.as_ref().unwrap();
+        assert_eq!(state.coded, state.shown);
+        assert!(state.stable.is_none());
+    }
+}

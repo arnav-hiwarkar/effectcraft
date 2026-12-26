@@ -70,6 +70,95 @@ fn job<'a>(project: &'a Project, comp: ItemId, settings: &'a RenderSettings, out
 }
 
 #[test]
+fn cold_hevc_seeks_cross_replayed_groups_and_the_fresh_tail() {
+    use effectcraft_project::{Keyframe, Value};
+
+    // Original solid motion, A A B A B | tail. The two groups have identical
+    // endpoints. B starts at frame 6 but at offset 3 among freshly encoded
+    // pictures. Only seeking to its middle distinguishes it from A.
+    let centers = [16_u32, 24, 48, 16, 24, 48, 16, 40, 48, 16, 24, 48, 16, 40, 48, 32];
+    let (mut project, id, _) = scene();
+    project.settings.gpu_acceleration = false;
+    let comp = project.comp_mut(id).unwrap();
+    comp.background = [0.0, 0.0, 1.0];
+    comp.layers.truncate(1);
+    let layer = &mut comp.layers[0];
+    (layer.in_point, layer.out_point) = comp.work_area;
+    layer.props.prop_mut("transform/position").unwrap().keys = centers
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| Keyframe::new(RATE.tick_of(i as i64 + 1), Value::Vec3([f64::from(x), 24.0, 0.0])))
+        .collect();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.keyframe_interval = GROUP;
+    output.audio = AudioOutput::Off;
+    let settings = RenderSettings::default();
+    let encode = |splice: bool| {
+        let path = dir.path().join(format!("seek-{splice}.mp4"));
+        let job = job(&project, id, &settings, &output, path.to_str().unwrap());
+        let report = effectcraft_render::passes::block_on(export_with_setup(
+            &job,
+            &mut |_| true,
+            RateReuse::Whole,
+            false,
+            Default::default(),
+            |cx| {
+                cx.exact_holds = false;
+                cx.splice_replay = splice;
+            },
+            |cx| {
+                let hits = splice.then_some(3 * u64::from(GROUP));
+                assert_eq!(cx.replay_plan.get().copied(), hits);
+                assert_eq!(cx.replay_written.load(std::sync::atomic::Ordering::Relaxed), hits.unwrap_or_default());
+            },
+        ))
+        .unwrap();
+        assert_eq!(report.frames, FRAMES);
+        let bytes = std::fs::read(&path).unwrap();
+        let movie = open(bytes.as_slice()).unwrap();
+        let [track] = movie.tracks.as_slice() else { panic!("expected video only") };
+        assert_eq!(i64::from(track.timescale), RATE.num);
+        assert_eq!(track.samples.len(), centers.len());
+        for (i, s) in track.samples.iter().enumerate() {
+            assert_eq!(s.is_sync, i.is_multiple_of(GROUP as usize), "splice={splice} sync at {i}");
+            assert_eq!(s.pts + track.edit_offset, i as i64 * RATE.den, "splice={splice} PTS at {i}");
+            assert_eq!(i64::from(s.duration), RATE.den);
+        }
+        effectcraft_media::probe(&path).unwrap()
+    };
+    let fresh = encode(false);
+    let replay = encode(true);
+    let reference = MediaPool::new();
+    let forward = MediaPool::new();
+    let mut expected = Vec::new();
+    for (i, &center) in centers.iter().enumerate() {
+        let t = RATE.tick_of(i as i64);
+        let image = reference.frame_at(&fresh, t).unwrap();
+        // Check both edges against the authored pose, away from compression noise.
+        for x in (4..64).step_by(8) {
+            let pixel = image.data[image.idx(x, 24)];
+            assert_eq!(pixel[0] > pixel[2] + 0.2, (center - 16..center + 16).contains(&x), "frame {i}, x={x}");
+        }
+        assert!(forward.frame_at(&replay, t).unwrap() == image, "forward frame {i}");
+        expected.push(image);
+    }
+    // Each request starts with an empty pool. A previous sequential pass
+    // must not satisfy the seek from cache. Step forward over each seam,
+    // then jump back one group to the same phase in a different context.
+    for start in (0..expected.len()).rev() {
+        let cold = MediaPool::new();
+        let next = (start + 1 < expected.len()).then_some(start + 1);
+        for i in [Some(start), next, start.checked_sub(GROUP as usize)].into_iter().flatten() {
+            let actual = cold.frame_at(&replay, RATE.tick_of(i as i64)).unwrap();
+            assert!(actual == expected[i], "cold seek to {start}, decoded frame {i}");
+        }
+    }
+}
+
+#[test]
 fn sound_cannot_hide_picture_dependencies() {
     let (project, id, item) = scene();
     let settings = RenderSettings::default();
