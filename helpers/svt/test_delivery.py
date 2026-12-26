@@ -2,7 +2,7 @@
 
 import unittest
 
-from delivery import compare, verify_trace
+from delivery import compare, svt_config, verify_trace
 
 
 def trace(*fields):
@@ -17,6 +17,15 @@ SCALE = ("use_superres", 1), ("coded_denom", 3)
 
 
 class Delivery(unittest.TestCase):
+    def test_reject_encoder_fallback_and_rate_drift(self):
+        log = ("SVT-AV1 Encoder Lib v4.0.0\n"
+               "preset / tune / pred struct  : 8 / PSNR / random access\n"
+               "BRC mode / target bitrate (kbps)  : VBR / 6000\n")
+        self.assertEqual(svt_config(log, 6000)["tune"], "PSNR")
+        for changed in (log + log, log.replace("random access", "low delay"), log.replace("6000", "600")):
+            with self.assertRaises(ValueError):
+                svt_config(changed, 6000)
+
     def test_hidden_references_count_as_coded_only(self):
         fields = (SEQUENCE, *SHOWN, *SCALE, *HIDDEN, *SCALE, *SHOWN, *SCALE, ("show_existing_frame", 1))
         self.assertEqual(verify_trace(trace(*fields), 12, 3), 3)

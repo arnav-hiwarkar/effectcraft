@@ -71,6 +71,18 @@ def svt_args(exe, p, kbps):
             "--superres-denom", str(d), "--superres-kf-denom", str(d)]
 
 
+def svt_config(log, kbps):
+    # An executable pin alone does not identify the dynamically linked SDK.
+    version = re.findall(r"SVT-AV1 Encoder Lib\s+(\S+)", log)
+    presets = re.findall(r"preset / tune / pred struct\s*:\s*(\d+) / ([^/\n]+) / ([^\n]+)", log)
+    rates = re.findall(r"BRC mode / target bitrate \(kbps\)\s*:\s*(\w+) / (\d+)", log)
+    require(len(version) == len(presets) == 1, "missing or ambiguous SVT configuration")
+    preset, tune, structure = presets[0]
+    require(preset == "8" and structure.strip() == "random access", "unexpected SVT preset or prediction structure")
+    require(rates == [("VBR", str(kbps))], "SVT did not report the requested VBR target")
+    return dict(sdk=version[0], preset=int(preset), tune=tune.strip(), prediction=structure.strip())
+
+
 def verify_trace(lines, d, frames):
     # Only non-show-existing frames carry superres_params. Verify all coded
     # pictures, including hidden references. No reliance on the encoder argv.
@@ -160,7 +172,8 @@ def quality(args, p, cwd):
 def trial(args, sdk, d, cwd):
     plan = json.loads(subprocess.check_output(renderer(args, "plan", d), timeout=args.timeout))
     require(plan["denom"] == d and plan["class"] == "blurred-solids", "ineligible render")
-    require(plan["render_width"] == (8 * plan["width"] + d // 2) // d, "unexpected render width")
+    for axis in ("width", "height"):
+        require(plan["render_" + axis] == (8 * plan[axis] + d // 2) // d, "unexpected render grid")
     start = time.monotonic_ns()
     with (cwd / "svt.log").open("wb") as log:
         fd = sdk.fileno()
@@ -169,9 +182,10 @@ def trial(args, sdk, d, cwd):
     subprocess.run([args.ffmpeg, "-nostdin", "-v", "error", "-xerror", "-f", "ivf", "-i", "video.ivf",
                     "-map", "0:v:0", "-c:v", "copy", "delivery.mp4"], cwd=cwd, timeout=args.timeout, check=True)
     mux_ns = time.monotonic_ns() - start
+    config = svt_config((cwd / "svt.log").read_text(errors="replace"), args.kbps)
     coded, payload = verify_movie(args, plan, cwd)
     score = quality(args, plan, cwd)
-    return dict(plan, render_encode_mux_ns=mux_ns, video_bytes=payload, coded_frames=coded, vmaf=score)
+    return dict(plan, config=config, render_encode_mux_ns=mux_ns, video_bytes=payload, coded_frames=coded, vmaf=score)
 
 
 def compare(baseline, row):
@@ -192,6 +206,8 @@ def main():
     parser.add_argument("--sha256", required=True, help="operator's SVT executable pin")
     parser.add_argument("--comp", required=True, type=int)
     parser.add_argument("--kbps", required=True, type=int)
+    parser.add_argument("--regime", default="soft", choices=(
+        "soft", "glow", "demo", "title", "cards", "moving", "footage", "heavy", "4K", "alpha", "10-bit", "odd"))
     parser.add_argument("--denom", type=int, choices=range(10, 17), help="one candidate only, always paired with full")
     parser.add_argument("--model", type=Path, help="operator's libvmaf model JSON")
     parser.add_argument("--timeout", type=int, default=600)
@@ -209,13 +225,25 @@ def main():
         source = file_hash(args.project)
         model = file_hash(args.model) if args.model else None
         args.output.mkdir(mode=0o700)
+        identity = dict(project=source, encoder=args.sha256, model=model, kbps=args.kbps, comp=args.comp, regime=args.regime)
         for d in [8, *([args.denom] if args.denom else range(10, 17))]:
             with tempfile.TemporaryDirectory(dir=args.output) as work:
                 cwd = Path(work)
-                row = trial(args, sdk, d, cwd)
-                require(file_hash(args.project) == source, "source changed during sweep")
-                require(not args.model or file_hash(args.model) == model, "VMAF model changed")
-                row.update(project=source, encoder=args.sha256, model=model, kbps=args.kbps, comp=args.comp)
+                try:
+                    row = trial(args, sdk, d, cwd)
+                    require(file_hash(args.project) == source, "source changed during sweep")
+                    require(not args.model or file_hash(args.model) == model, "VMAF model changed")
+                    if d != 8:
+                        for key in ("config", "width", "height", "num", "den", "frames", "format"):
+                            require(row[key] == baseline[key], f"candidate changed {key}")
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError) as exc:
+                    failed = dict(identity, denom=d, status="rejected", error=str(exc))
+                    with (args.output / "measurements.jsonl").open("a") as report:
+                        print(json.dumps(failed), file=report)
+                    if (cwd / "svt.log").is_file():
+                        os.link(cwd / "svt.log", args.output / f"d{d}.log")
+                    raise
+                row.update(identity)
                 if d == 8:
                     baseline = row
                     row["status"] = "control"
