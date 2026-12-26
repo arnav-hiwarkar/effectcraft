@@ -1517,24 +1517,30 @@ fn replay_groups(
     mut emit: impl FnMut(&Packet, u64) -> Result<()>,
 ) -> Result<u64> {
     let Some(mut store) = capture.take() else { return Ok(total) };
-    // No draw means no new source-file record. Seal the last fresh group,
-    // leave this replay out of disk history, then resume at the actual
-    // timeline index, even when a storage refusal ends replay early.
+    // No draw means no new source-file record. Seal the fresh group and
+    // resume at the actual timeline index, even after a storage refusal.
     if let Some(stream) = stream {
         stream.finish();
     }
     let mut end = total;
-    while job.sound()
-        && job.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
-        && let Some(next) = store.next_hit()
-    {
+    loop {
+        if !job.sound() || job.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu) {
+            if store.has_pending() {
+                let _ = job.replay_miss.set(crate::render_queue::ReplayMiss::RenderState);
+            }
+            break;
+        }
+        let Some(next) = store.next_hit() else { break };
         if next > *at {
             // Keep the dictionary across fresh groups, e.g. C in A B A C A.
             *capture = Some(store);
             end = next;
             break;
         }
-        let Some(packets) = store.take_group(*at) else { break };
+        let Some(packets) = store.take_group(*at) else {
+            let _ = job.replay_miss.set(crate::render_queue::ReplayMiss::GroupUnavailable);
+            break;
+        };
         let start = *at;
         for packet in packets {
             check_movie_stop(job)?;
@@ -1817,7 +1823,7 @@ async fn movie_attempt<'a>(
                 emit(WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.cto, is_sync: p.key })?;
             }
             if let Some(store) = recording {
-                store.capture(ps);
+                store.capture(job, ps);
             }
             Ok(())
         })
