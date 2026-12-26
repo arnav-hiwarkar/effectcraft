@@ -1625,6 +1625,55 @@ impl RenderStatus {
     }
 }
 
+/// Same-export groups read back from storage. A load is not proof of muxing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupRepeats {
+    pub planned_frames: u64,
+    pub loaded_frames: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_miss: Option<GroupMiss>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMiss {
+    /// Zero-based destination frame within this output segment.
+    pub frame: u64,
+    pub stage: GroupMissStage,
+}
+
+/// First observed refusal boundary. Never includes a path, stamp or key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupMissStage {
+    KeyUnavailable,
+    NotStored,
+    NotReady,
+    Admission,
+    BufferLimit,
+    CacheChanged,
+    Read,
+    PacketTiming,
+    OriginalMissing,
+    SourcesDiffer,
+    ProofBudget,
+}
+
+/// In-memory HEVC packet replay. Only successful mux submissions count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PacketReplay {
+    pub planned_frames: u64,
+    pub muxed_frames: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_miss: Option<ReplayMiss>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplayMiss {
+    Storage,
+    Capture,
+    RenderState,
+    GroupUnavailable,
+}
+
 /// Where one export's time went, and what it ran on (the render log's summary line, #3713).
 /// The stages overlap (the encoder works on one batch while the next renders), so the
 /// `*_seconds` are each stage's busy time and not a sum; none of them is more than `wall_seconds`.
@@ -1662,6 +1711,11 @@ pub struct RenderTiming {
     /// Frames taken as an earlier export encoded them, from the disk cache (0: none).
     #[serde(skip_serializing_if = "is_zero")]
     pub reused_frames: u64,
+    /// Absent when no groups were scheduled for this route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_repeats: Option<GroupRepeats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packet_replay: Option<PacketReplay>,
     /// The encoder: name, software or hardware, codec settings.
     pub encoder: String,
 }

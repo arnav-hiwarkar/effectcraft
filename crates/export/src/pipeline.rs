@@ -9,8 +9,8 @@ mod tiles;
 use std::sync::{Arc, Mutex};
 
 use effectcraft_project::render_queue::{
-    AlphaMode, Channels, CurrentOrOff, EffectsMode, FieldRender, FrameSample, OutputFormat, OutputModule, RenderLog, RenderTiming, ResizeQuality,
-    SwitchOverride, log_path,
+    AlphaMode, Channels, CurrentOrOff, EffectsMode, FieldRender, FrameSample, GroupMiss, GroupRepeats, OutputFormat, OutputModule, PacketReplay, RenderLog,
+    RenderTiming, ReplayMiss, ResizeQuality, SwitchOverride, log_path,
 };
 use effectcraft_project::{BitDepth, Comp, Project};
 use effectcraft_raster::yuv::surface::Format as SurfaceFormat;
@@ -582,8 +582,10 @@ pub(crate) struct Cx<'a> {
     // Intra-movie replay has no relationship to the disk cache hit counter.
     repeat_plan: std::sync::OnceLock<u64>,
     repeat_loaded: std::sync::atomic::AtomicU64,
+    pub(crate) repeat_miss: std::sync::OnceLock<GroupMiss>,
     replay_plan: std::sync::OnceLock<u64>,
     replay_written: std::sync::atomic::AtomicU64,
+    pub(crate) replay_miss: std::sync::OnceLock<ReplayMiss>,
     pending: out::Pending,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
@@ -773,8 +775,10 @@ impl<'a> Cx<'a> {
             hardware: Default::default(),
             repeat_plan: Default::default(),
             repeat_loaded: Default::default(),
+            repeat_miss: Default::default(),
             replay_plan: Default::default(),
             replay_written: Default::default(),
+            replay_miss: Default::default(),
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
             even_groups: false,
@@ -852,6 +856,16 @@ impl<'a> Cx<'a> {
     /// Where the job's time went, for the render log and the [`crate::Report`].
     pub(crate) fn timing(&self, wall: f64, frames: u64) -> RenderTiming {
         let reused_frames = self.kept.get().map_or(0, |k| k.reused.load(std::sync::atomic::Ordering::Relaxed));
+        let group_repeats = self.repeat_plan.get().map(|&planned_frames| GroupRepeats {
+            planned_frames,
+            loaded_frames: self.repeat_loaded.load(std::sync::atomic::Ordering::Relaxed),
+            first_miss: self.repeat_miss.get().copied(),
+        });
+        let packet_replay = self.replay_plan.get().map(|&planned_frames| PacketReplay {
+            planned_frames,
+            muxed_frames: self.replay_written.load(std::sync::atomic::Ordering::Relaxed),
+            first_miss: self.replay_miss.get().copied(),
+        });
         RenderTiming {
             wall_seconds: wall,
             render_seconds: self.phases.seconds(Stage::Render),
@@ -864,6 +878,8 @@ impl<'a> Cx<'a> {
             renderer: self.choice().filter(|_| self.passed_through.get().is_none()).map_or_else(|| "none was needed".to_string(), |c| self.describe(&c)),
             gpu_fallback_frames: self.gpu_fallback_frames.load(std::sync::atomic::Ordering::Relaxed),
             reused_frames,
+            group_repeats,
+            packet_replay,
             encoder: if let Some(method) = self.passed_through.get() {
                 format!("{}, intermediate passthrough ({method})", self.job.output.prores_profile.label())
             } else {
@@ -882,13 +898,17 @@ impl<'a> Cx<'a> {
                 if scheduled > 0 {
                     label.push_str(&format!(", {scheduled} pictures scheduled for overlapping compression"));
                 }
-                if let Some(planned) = self.repeat_plan.get() {
-                    let loaded = self.repeat_loaded.load(std::sync::atomic::Ordering::Relaxed);
-                    label.push_str(&format!(", repeated groups planned {planned} frames, loaded {loaded}"));
+                if let Some(groups) = group_repeats {
+                    label.push_str(&format!(", repeated groups planned {} frames, loaded {}", groups.planned_frames, groups.loaded_frames));
+                    if let Some(miss) = groups.first_miss {
+                        label.push_str(&format!(", first repeat miss at frame {} ({:?})", miss.frame, miss.stage));
+                    }
                 }
-                if let Some(planned) = self.replay_plan.get() {
-                    let written = self.replay_written.load(std::sync::atomic::Ordering::Relaxed);
-                    label.push_str(&format!(", in-movie replay planned {planned} frames, muxed {written}"));
+                if let Some(replay) = packet_replay {
+                    label.push_str(&format!(", in-movie replay planned {} frames, muxed {}", replay.planned_frames, replay.muxed_frames));
+                    if let Some(miss) = replay.first_miss {
+                        label.push_str(&format!(", first replay miss ({miss:?})"));
+                    }
                 }
                 label
             },
