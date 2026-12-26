@@ -10,14 +10,13 @@ pub(crate) mod fanout;
 use std::io::Write;
 
 use effectcraft_project::Comp;
-use effectcraft_project::render_queue::Channels;
 use effectcraft_time::Tick;
 
-use crate::encode::{Packet, VideoEncoder, priors};
+use crate::encode::{Input, Packet, Pixels, VideoEncoder, priors};
 use crate::kept::{Runs, Stream, StreamPlan};
 use crate::pipeline::{Beside, Stage};
 use crate::webm::cluster::{Packet as WebmPacket, write_clusters};
-use crate::webm::{OpusTrack, finish_segment, frame_ms, video_track, webm_head};
+use crate::webm::{OpusMix, OpusTrack, finish_segment, frame_ms, video_track, webm_head};
 use crate::{Cx, Report, Result, State, io};
 
 pub(crate) struct Block {
@@ -43,10 +42,12 @@ fn keep(stream: &Option<Stream<'_, '_>>, p: &Packet) {
 
 /// A native ladder borrows each source image only until the next picture.
 /// Packet sharing in the MP4 path is separate and never sees these pixels.
-pub(crate) trait Renditions {
+pub(crate) trait Renditions: Send {
     fn open(&mut self, job: &Cx);
-    fn picture(&mut self, job: &Cx, index: u64, image: &effectcraft_raster::Image, pixels: &crate::encode::Pixels, packets: &[Packet]);
-    fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block]);
+    fn needs_image(&self) -> bool;
+    fn prepare(&mut self, job: &Cx, comp: &Comp, image: &effectcraft_raster::Image, input: Input);
+    fn picture(&mut self, job: &Cx, index: u64, pixels: &Pixels, packets: &[Packet]);
+    fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block], mix: &mut OpusMix);
 }
 
 pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>, mut ladder: Option<&mut dyn Renditions>) -> Result<Report> {
@@ -73,8 +74,8 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     job.timed(Stage::Write, || file.write_all(&head).map_err(io))?;
     let mut seg_len = head.len() as u64 - seg_start;
 
-    let mut audio_until = |until: Tick, blocks: &mut Vec<Block>, finish: bool| {
-        audio.until(job, until, finish, |ms, data, discard_ns| blocks.push(Block { ms, track: 2, key: true, data, discard_ns }))
+    let mut audio_until = |until: Tick, blocks: &mut Vec<Block>, finish: bool, mix: Option<&mut OpusMix>| {
+        audio.until_mixed(job, until, finish, mix, |ms, data, discard_ns| blocks.push(Block { ms, track: 2, key: true, data, discard_ns }))
     };
 
     let window = crate::admission::admit(job, comp, st.total);
@@ -86,7 +87,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     };
     let mut blocks = vec![];
     // RGB, or the alpha matte alone (Channels: Alpha); AV1 in WebM carries no alpha track.
-    let channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
+    let channels = job.output.channels;
     let input = gops.first().input(job.project.settings.bit_depth);
     let producer = priors::Producer::new(job, comp, (w, h));
     let packed = gops.parallel() && job.gpu_gop_planes();
@@ -97,11 +98,13 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let plan = StreamPlan::closed(job.output.codec.rate_control, keyint, total);
     let stream = Stream::new(job, comp, plan, || format!("{codes:?}{:?}", gops.first().av1c()));
     let mut runs = Runs::new(stream.as_ref(), total, 1);
+    runs.repeat(gops.encoders().len());
     if let Some(rungs) = &mut ladder {
         rungs.open(job);
     }
     let mut i = 0;
     let mut pixels = Vec::new();
+    let mut previous: Option<(u64, Pixels)> = None;
     while i < total {
         let part = runs.next(i);
         let end = window.movie_end(i, part.end);
@@ -110,20 +113,37 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         }
         // Parallel GOPs render their own frames; a single stream renders one batch ahead.
         let parallel = gops.parallel() || part.unit.is_some();
-        if let Some(rungs) = &mut ladder {
-            // Continuous bitrate encoders have one history each. Keep exactly one
-            // cropped source alive and drain all rungs before requesting the next.
-            for k in i..end {
-                if job.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
-                    return Err(crate::ExportError::Cancelled);
+        if let Some(rungs) = ladder.as_deref_mut().filter(|r| r.needs_image()) {
+            // Use the same adjacent holds as movie_frames. Cache the packed
+            // inputs across windows, never a float image or a coded packet.
+            for (key, run) in job.runs(comp, &(i..end).collect::<Vec<_>>()) {
+                let Some(&first) = run.first() else { continue };
+                let held = previous.take().filter(|(last, _)| Some(*last) == key);
+                let px = if let Some((_, px)) = held {
+                    px
+                } else {
+                    if job.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
+                        return Err(crate::ExportError::Cancelled);
+                    }
+                    let image = job.ladder_source(comp, first).ok_or_else(|| io("missing ladder source frame"))?;
+                    job.timed(Stage::Render, || {
+                        rungs.prepare(job, comp, &image, input);
+                        let leader = job.resize_cropped(image, w, h);
+                        input.pack(job, comp, &leader, channels, w, h)
+                    })
+                };
+                // Every presentation tick still advances every bitrate history.
+                for k in run {
+                    if job.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
+                        return Err(crate::ExportError::Cancelled);
+                    }
+                    let packets = job.timed(Stage::Encode, || priors::submit_av1(producer.as_ref(), gops.first(), &px, k))?;
+                    rungs.picture(job, k, &px, &packets);
+                    for p in packets {
+                        blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, discard_ns: 0, data: p.data });
+                    }
                 }
-                let image = job.frames(comp, vec![k], |_, img| img).await.pop().ok_or_else(|| io("missing ladder source frame"))?;
-                let px = input.pack(job, comp, &image, channels, w, h);
-                let packets = job.timed(Stage::Encode, || priors::submit_av1(producer.as_ref(), gops.first(), &px, k))?;
-                rungs.picture(job, k, &image, &px, &packets);
-                for p in packets {
-                    blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, discard_ns: 0, data: p.data });
-                }
+                previous = key.map(|key| (key, px));
             }
         } else if let Some(unit) = part.unit {
             for (k, p) in (i..end).zip(unit.packets.iter_mut().skip((i - part.start) as usize)) {
@@ -139,6 +159,8 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
                 }
             }
         } else {
+            // A failed scaled suffix may have left a rate-only prefix.
+            previous = None;
             // Keep the inter-frame encoder in order while rendering one batch ahead.
             let next_end = window.movie_end(end, part.end);
             if pixels.is_empty() {
@@ -149,7 +171,13 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
             let encode = || -> Result<()> {
                 for (j, px) in ready.into_iter().enumerate() {
                     let k = i + j as u64;
-                    for p in job.timed(Stage::Encode, || priors::submit_av1_shared(producer.as_ref(), venc, &px, k))? {
+                    let packets = job.timed(Stage::Encode, || priors::submit_av1_shared(producer.as_ref(), venc, &px, k))?;
+                    // Rate-only ladders keep the ordinary held-picture and
+                    // render-ahead paths. No second conversion or image copy.
+                    if let Some(rungs) = &mut ladder {
+                        rungs.picture(job, k, &px, &packets);
+                    }
+                    for p in packets {
                         keep(&stream, &p);
                         blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, discard_ns: 0, data: p.data });
                     }
@@ -167,10 +195,12 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         }
         if window.ends_group(end, total) {
             let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
-            job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut blocks, end >= total))?;
+            let mut mix = OpusMix::default();
+            let shared = ladder.as_ref().map(|_| &mut mix);
+            job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut blocks, end >= total, shared))?;
             job.timed(Stage::Write, || flush_blocks(&mut blocks, &mut file, &mut seg_len))?;
             if let Some(rungs) = &mut ladder {
-                rungs.drain(job, t_end, end >= total, &blocks);
+                rungs.drain(job, t_end, end >= total, &blocks, &mut mix);
             }
             blocks.clear();
         }
@@ -180,7 +210,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         i = end;
     }
     if total == 0 {
-        job.timed_if(with_audio, Stage::Audio, || audio_until(span_end, &mut blocks, true))?;
+        job.timed_if(with_audio, Stage::Audio, || audio_until(span_end, &mut blocks, true, None))?;
         job.timed(Stage::Write, || flush_blocks(&mut blocks, &mut file, &mut seg_len))?;
     }
     let bytes = finish_segment(job, file, size_pos, seg_len)?;
