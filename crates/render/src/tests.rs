@@ -20,6 +20,7 @@ mod held;
 mod mask_blur;
 mod mask_expansion;
 mod mask_feather;
+mod mixed;
 mod motion_tile;
 mod nested;
 mod paint;

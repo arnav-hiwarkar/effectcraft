@@ -407,6 +407,26 @@ fn collapsed_shape_effect_motion_pairs_child_and_outer_shutter_times() {
     same_pixels(&actual, &paired_sharp_average(&project, outer_id, time));
 }
 
+/// The moments are added up before they are rounded, for a layer with a matte too.
+#[test]
+fn paired_moments_of_a_matted_layer_are_rounded_once() {
+    let (mut project, comp_id, time) = paired_motion_scene(1.0);
+    project.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    let LayerSource::Comp { item } = project.comp(comp_id).unwrap().layers[0].source else { panic!("a precomp") };
+    let mut inner = project.comp(item).unwrap().clone();
+    let mut matte = super::solid(&mut project, &inner, [1.0; 3], 200, 100);
+    matte.switches.video = false;
+    let shape = &mut inner.layers[0];
+    shape.track_matte = Some(effectcraft_project::TrackMatte { layer: matte.id, kind: effectcraft_project::MatteKind::Alpha });
+    // Nine of the sixteen moments show a hundredth of it: less than two steps, not nine of three.
+    let hold = |at: Tick, v: f64| Keyframe::new(at, Value::Scalar(v)).hold();
+    shape.props.prop_mut("transform/opacity").unwrap().keys = vec![hold(Tick::ZERO, 1.0), hold(time + Tick::from_seconds_f64(0.05 / 30.0), 0.0)];
+    inner.layers.push(matte);
+    *project.comp_mut(item).unwrap() = inner;
+    let alpha = render_frame(&project, comp_id, time, 1.0).get(100, 50)[3];
+    assert_eq!((alpha * 255.0).round(), (255.0 * 0.01 * 9.0 / 16.0_f32).round());
+}
+
 /// The paired path still blurs real net motion, also when a caller shares the ordinary layer cache.
 #[test]
 fn collapsed_shape_effect_motion_keeps_non_cancelling_blur_with_a_shared_cache() {
