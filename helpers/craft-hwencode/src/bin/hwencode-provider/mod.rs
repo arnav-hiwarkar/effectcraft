@@ -124,6 +124,7 @@ struct Open {
     height: u32,
     rate: [u32; 2],
     bitrate_kbps: u32,
+    hevc_cqp: Option<u8>,
     keyint: u32,
     colour: Colour,
     slots: Vec<Slot>,
@@ -150,12 +151,17 @@ impl Open {
 
     fn validate(&self, api: &str, len: u64) -> Result<u64> {
         let [n, d] = self.rate;
+        match (self.hevc_cqp, self.bitrate_kbps) {
+            (None, 1..=500_000) => {}
+            (Some(1..=51), 0) if self.codec == Codec::Hevc && self.keyint >= 2 => {}
+            _ => return Err(invalid("expected bitrate or HEVC fixed QP with a predicted picture")),
+        }
         let colour = Colour { primaries: 1, transfer: 1, matrix: 1, range: Range::Limited };
         if self.device != api || !FORMATS.contains(&(self.codec, self.profile, self.bit_depth)) || self.colour != colour
             || !(128..=4096).contains(&self.width) || !(128..=2160).contains(&self.height)
             || !self.width.is_multiple_of(2) || !self.height.is_multiple_of(2)
             || !(1..=1_000_000).contains(&n) || !(1..=1_000_000).contains(&d) || n > 240 * d || n < d
-            || !(1..=500_000).contains(&self.bitrate_kbps) || !(1..=10_000).contains(&self.keyint)
+            || !(1..=10_000).contains(&self.keyint)
             || !(1..=8).contains(&self.slots.len())
         {
             return Err(invalid("unsupported device, format, rate or slot count"));
@@ -277,6 +283,7 @@ struct Job {
     encoder: Encoder,
     headers: Headers,
     picture: Picture,
+    cqp_probe: Vec<String>,
     sent: u64,
     // Counts probe packets too. Movie timestamps start at the next IDR.
     received: u64,
@@ -310,18 +317,27 @@ impl Job {
         };
         // Probe a second, forced IDR before accepting user input. A driver
         // that emits an ordinary I picture or CRA cannot start this movie.
+        let mut cqp_probe = Vec::new();
         let mut order = Order::default();
         let received = install.forced_probe() + 1;
         for index in 0..received {
             let packet = encoder.packet(by)?;
             let sample = headers.sample(&packet.bytes, &plan)?;
             order.accept(index, packet.pts, sample.key, sample.b, index == 0 || index == install.forced_probe())?;
+            if plan.hevc_cqp.is_some() {
+                // Fit three complete black samples plus config in one v1
+                // reply. Never truncate a sample to make a probe pass.
+                if sample.data.len() > 192 * 1024 || (index == 1 && sample.key) {
+                    return Err(invalid("fixed-QP probe too large or missing predicted picture"));
+                }
+                cqp_probe.push(base64(&sample.data));
+            }
         }
         if reorder && !order.saw_b {
             return Err(invalid("no reordered B picture in the live probe"));
         }
         encoder.active()?;
-        Ok(Self { plan, end, encoder, headers, picture, sent: 0, received, preroll, reorder, order, bytes: 0 })
+        Ok(Self { plan, end, encoder, headers, picture, cqp_probe, sent: 0, received, preroll, reorder, order, bytes: 0 })
     }
 
     fn frame(&mut self, file: &File, frame: u64, slot: usize, input: Input<'_>) -> Result<Vec<Value>> {
@@ -407,12 +423,19 @@ fn say(reply: Value) -> Result<()> {
     out.flush()
 }
 
-fn hello(api: &str) -> Result<()> {
-    let encode = FORMATS.map(|(codec, profile, depth)| json!({
-        "codec":codec, "profiles":[profile], "bit_depths":[depth],
-        "surface_formats":[Surface::for_depth(depth)],
-        "min_size":[128,128], "max_size":[4096,2160], "rate_control":["bitrate"]
-    }));
+fn hello(install: &Install) -> Result<()> {
+    let api = install.api;
+    let encode = FORMATS.map(|(codec, profile, depth)| {
+        let mut modes = vec!["bitrate"];
+        if codec == Codec::Hevc && install.allow_cqp {
+            modes.push("hevc_cqp");
+        }
+        json!({
+            "codec":codec, "profiles":[profile], "bit_depths":[depth],
+            "surface_formats":[Surface::for_depth(depth)],
+            "min_size":[128,128], "max_size":[4096,2160], "rate_control":modes
+        })
+    });
     say(json!({
         "op":"hello", "version":1, "name":"External H.264 and HEVC provider",
         "helper_version":env!("CARGO_PKG_VERSION"), "loads":[],
@@ -450,7 +473,7 @@ pub fn run() -> Result<()> {
     if !file.metadata()?.is_file() {
         return Err(invalid("expected a regular exchange file"));
     }
-    hello(install.api)?;
+    hello(&install)?;
     // One export per process. Keep a failed id until cancellation, ignoring
     // any other already-pipelined frames for that job.
     let mut id = 0;
@@ -461,13 +484,17 @@ pub fn run() -> Result<()> {
             Request::Open(plan) if id == 0 && plan.job != 0 => {
                 id = plan.job;
                 match Job::open(&install, plan, &file) {
-                    Ok(job) => {
+                    Ok(mut job) => {
                         let config = base64(&job.headers.record()?);
-                        say(json!({"op":"encode.opened","job":id,"codec_config":config,
+                        let mut reply = json!({"op":"encode.opened","job":id,"codec_config":config,
                             "delay":DELAY,"reorder":u32::from(job.reorder),"hardware":true,
                             "provider":install.api,"probe_frames":job.preroll,
                             "profile":job.plan.profile,"bit_depth":job.plan.bit_depth,
-                            "requested_rate":install.rate.receipt(&job.plan)}))?;
+                            "requested_rate":install.rate.receipt(&job.plan)});
+                        if job.plan.hevc_cqp.is_some() {
+                            reply["cqp_probe"] = json!(std::mem::take(&mut job.cqp_probe));
+                        }
+                        say(reply)?;
                         active = Some(job);
                     }
                     Err(e) => say(json!({"op":"error","job":id,"code":"unsupported","message":e.to_string()}))?,
@@ -580,6 +607,14 @@ mod tests {
             Plane { offset: 40960, stride: 128, size: [64, 64], len: 8192 },
         ];
         assert!(plan.validate("vaapi", 53248).is_ok());
+        plan.hevc_cqp = Some(24);
+        assert!(plan.validate("vaapi", 53248).is_err());
+        plan.bitrate_kbps = 0;
+        assert!(plan.validate("vaapi", 53248).is_ok());
+        plan.hevc_cqp = Some(52);
+        assert!(plan.validate("vaapi", 53248).is_err());
+        plan.hevc_cqp = None;
+        plan.bitrate_kbps = 1000;
         assert!(plan.slot(0, &planes).is_ok());
         let picture = Picture::black(&plan);
         assert_eq!(&picture.bytes[32766..32772], &[0, 16, 0, 128, 0, 128]);

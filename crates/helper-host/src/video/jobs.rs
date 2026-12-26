@@ -430,6 +430,7 @@ mod tests {
             height: 1080,
             rate: [30, 1],
             bitrate_kbps: 15_000,
+            hevc_cqp: None,
             vt_quality_permille: None,
             profile: "high".into(),
             bit_depth: 8,
