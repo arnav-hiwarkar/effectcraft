@@ -50,10 +50,30 @@ impl Picture {
         if matches!(input, Input::Repeat { .. }) {
             return self.read(file, plan, index, input);
         }
+        if let Input::Surface(layout) = input {
+            let slot = plan.slots.get(index).ok_or_else(|| invalid("unknown slot"))?;
+            if layout != Surface::for_depth(plan.bit_depth) || slot.input.len != self.bytes.len() as u64 {
+                return Err(invalid("held surface does not match the open format"));
+            }
+            // The original was fully validated, including P010 padding.
+            // Compare all bytes in place without allocating a second surface.
+            let mut offset = slot.input.offset;
+            self.chroma.resize(self.bytes.len().min(64 << 10), 0);
+            for expected in self.bytes.chunks(64 << 10) {
+                let block = &mut self.chroma[..expected.len()];
+                file.read_exact_at(block, offset)?;
+                if block != expected {
+                    return Err(invalid("held movie picture changed"));
+                }
+                offset += expected.len() as u64;
+            }
+            self.retained = true;
+            return Ok(slot.out);
+        }
         let next = scratch.get_or_insert_with(|| Self::black(plan));
         let out = next.read(file, plan, index, input)?;
         if next.bytes != self.bytes {
-            return Err(invalid("MF held movie picture changed"));
+            return Err(invalid("held movie picture changed"));
         }
         self.retained = next.retained;
         Ok(out)
@@ -206,10 +226,18 @@ mod tests {
             assert_eq!(out.offset, plan.slots[slot].out.offset);
             assert_eq!(picture.bytes, oracle.bytes);
             assert_eq!(picture.chroma.capacity(), 0);
-            if !ten {
+            {
                 let mut scratch = None;
                 picture.verify_hold(&mut scratch, &file, &plan, 0, repeat())?;
+                picture.verify_hold(&mut scratch, &file, &plan, slot, Input::Surface(layout))?;
                 assert!(scratch.is_none());
+                assert!(picture.verify_hold(&mut scratch, &file, &plan, slot, Input::Surface(wrong)).is_err());
+                if ten {
+                    // Change only the least significant *visible* sample bit.
+                    file.write_all_at(&[oracle.bytes[y as usize] ^ 0x40], at + y)?;
+                    assert!(picture.verify_hold(&mut scratch, &file, &plan, slot, Input::Surface(layout)).is_err());
+                    file.write_all_at(&oracle.bytes, at)?;
+                }
                 picture.verify_hold(&mut scratch, &file, &plan, 0, Input::Planar(&planes))?;
                 assert!(picture.verify_hold(&mut scratch, &file, &plan, 0, repeat()).is_err());
                 picture.verify_hold(&mut scratch, &file, &plan, slot, Input::Surface(layout))?;
@@ -244,6 +272,39 @@ mod tests {
             file.set_len(at + len - 1)?;
             assert!(picture.read(&file, &plan, slot, Input::Surface(layout)).is_err());
         }
+        drop(file);
+        std::fs::remove_file(path)
+    }
+
+    #[test]
+    fn held_surface_checks_the_partial_final_block_and_short_reads() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("hwencode-held-{}", std::process::id()));
+        let file = File::create_new(&path)?;
+        let len = 320u64 * 240 * 3;
+        let plan: Open = serde_json::from_value(json!({
+            "job":1,"device":"vaapi","codec":"hevc","profile":"main10","bit_depth":10,
+            "width":320,"height":240,"rate":[30,1],"bitrate_kbps":1000,"keyint":30,
+            "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
+            "slots":[{"in":{"offset":0,"len":len},"out":{"offset":len,"len":4096}}]
+        }))
+        .unwrap();
+        file.set_len(len + 4096)?;
+        plan.validate("vaapi", file.metadata()?.len())?;
+        let mut picture = Picture::black(&plan);
+        let surface = || Input::Surface(Surface::P010le);
+        file.write_all_at(&picture.bytes, 0)?;
+        picture.read(&file, &plan, 0, surface())?;
+        let mut scratch = None;
+        picture.verify_hold(&mut scratch, &file, &plan, 0, surface())?;
+        assert!(scratch.is_none() && picture.chroma.len() < picture.bytes.len());
+        for offset in [0, 65535, 65536, len - 1] {
+            let original = picture.bytes[offset as usize];
+            file.write_all_at(&[original ^ 0x40], offset)?;
+            assert!(picture.verify_hold(&mut scratch, &file, &plan, 0, surface()).is_err());
+            file.write_all_at(&[original], offset)?;
+        }
+        file.set_len(len - 1)?;
+        assert!(picture.verify_hold(&mut scratch, &file, &plan, 0, surface()).is_err());
         drop(file);
         std::fs::remove_file(path)
     }
