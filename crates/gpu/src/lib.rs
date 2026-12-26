@@ -101,6 +101,8 @@ use effectcraft_raster::yuv::Yuv420;
 use effectcraft_render::{Accelerator, FxStep, Pending420, Renderer};
 use effectcraft_time::Tick;
 pub use wgpu;
+#[cfg(not(target_arch = "wasm32"))]
+pub use yuv::lease::{PackedConsumer, PackedError, PackedFormat, PackedSubmission};
 
 use crate::context::Enc;
 

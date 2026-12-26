@@ -1,0 +1,290 @@
+//! Native, in-process packed 4:2:0 consumption. Only the result can escape.
+//! The producer and consumer run consecutively on the compositor's queue.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use effectcraft_project::ItemId;
+use effectcraft_raster::yuv::Yuv420;
+use effectcraft_render::Renderer;
+use effectcraft_time::Tick;
+
+use super::{Buffers, Layout, Slot, YuvPipe};
+use crate::context::{Enc, init_resource};
+use crate::{FrameError, Gpu, GpuContext, walk};
+
+/// Exact full progressive frame expected by a compute consumer. The conversion
+/// uses limited-range BT.709 with the same rounding and dither as host export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackedFormat {
+    pub width: u32,
+    pub height: u32,
+    pub conversion: Yuv420,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PackedError {
+    Unsupported,
+    WrongContext,
+    StaleGeneration,
+    Busy,
+    Cancelled,
+    TimedOut,
+    AlreadyFinished,
+    Device(String),
+    Frame(FrameError),
+}
+
+/// A validated local compute pass. There is no external surface or platform
+/// encoder bridge. A cache trim invalidates this consumer and all its tickets.
+pub struct PackedConsumer<'g> {
+    context: &'g GpuContext,
+    generation: u64,
+    layout: Layout,
+    conversion: Yuv420,
+    pipeline: wgpu::ComputePipeline,
+    bindings: wgpu::BindGroupLayout,
+    result_bytes: u64,
+}
+
+fn generation(pipe: &YuvPipe) -> Result<u64, PackedError> {
+    pipe.pool.lock().map(|p| p.generation).map_err(|_| PackedError::StaleGeneration)
+}
+
+fn active(g: &GpuContext, cancel: &AtomicBool) -> Result<(), PackedError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(PackedError::Cancelled);
+    }
+    g.check_health().map_err(PackedError::Device)
+}
+
+impl Gpu {
+    /// Compile a trusted in-process WGSL consumer for one exact format.
+    /// Entry point `consume` receives ceil(width/64) × ceil(height/16) groups.
+    /// Group 0 has three buffer bindings:
+    ///
+    /// * 0 uniform: vec4u(width, height, luma stride in samples, flags) then
+    ///   vec4f(background RGB, 1). Flag bits 0, 1 and 2 mean ten-bit, mean
+    ///   chroma and dither respectively.
+    /// * 1 read-only storage: packed Y, U, V in that order, low sample first
+    ///   in each u32. Ten-bit codes occupy the low bits of 16-bit lanes.
+    ///   Luma stride rounds up to eight samples. Chroma has half that stride
+    ///   and ceil(height/2) rows. Ignore padding beyond active samples.
+    /// * 2 read-write storage: a fresh zeroed result of `result_bytes`.
+    ///
+    /// The consumer cannot retain a binding to reusable input. Only use shaders
+    /// supplied by the application that implement this exact layout.
+    pub fn packed_consumer(&self, format: PackedFormat, shader: &str, result_bytes: u64) -> Result<PackedConsumer<'_>, PackedError> {
+        let g = self.context();
+        g.check_health().map_err(PackedError::Device)?;
+        let limits = g.device.limits();
+        if !g.can_wait()
+            || !g.fits(format.width, format.height)
+            || result_bytes == 0
+            || !result_bytes.is_multiple_of(4)
+            || result_bytes > limits.max_storage_buffer_binding_size.min(limits.max_buffer_size)
+        {
+            return Err(PackedError::Unsupported);
+        }
+        let layout = Layout::new(format.width, format.height, format.conversion, &limits).ok_or(PackedError::Unsupported)?;
+        if layout.size().saturating_add(32).saturating_add(result_bytes) > super::POOL_BYTES {
+            return Err(PackedError::Unsupported);
+        }
+        let pipe = g.yuv_pipe().ok_or(PackedError::Unsupported)?;
+        let epoch = generation(pipe)?;
+        let (pipeline, bindings) = init_resource(&g.device, "packed consumer", || {
+            let binding = |binding, ty, bytes| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: wgpu::BufferSize::new(bytes) },
+                count: None,
+            };
+            let bindings = g.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("packed consumer"),
+                entries: &[
+                    binding(0, wgpu::BufferBindingType::Uniform, 32),
+                    binding(1, wgpu::BufferBindingType::Storage { read_only: true }, layout.size()),
+                    binding(2, wgpu::BufferBindingType::Storage { read_only: false }, result_bytes),
+                ],
+            });
+            let desc = wgpu::PipelineLayoutDescriptor { label: Some("packed consumer"), bind_group_layouts: &[Some(&bindings)], immediate_size: 0 };
+            let module = g.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("packed consumer"),
+                source: wgpu::ShaderSource::Wgsl(shader.into()),
+            });
+            let pipeline = g.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("packed consumer"),
+                layout: Some(&g.device.create_pipeline_layout(&desc)),
+                module: &module,
+                entry_point: Some("consume"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            (pipeline, bindings)
+        })
+        .map_err(PackedError::Device)?;
+        g.check_health().map_err(PackedError::Device)?;
+        if generation(pipe)? != epoch {
+            return Err(PackedError::StaleGeneration);
+        }
+        Ok(PackedConsumer { context: g, generation: epoch, layout, conversion: format.conversion, pipeline, bindings, result_bytes })
+    }
+
+    /// Count active Y, U and V codes in three consecutive arrays of 1024 u32
+    /// bins. The returned consumer works at both depths, including odd edges.
+    pub fn packed_histogram(&self, format: PackedFormat) -> Result<PackedConsumer<'_>, PackedError> {
+        self.packed_consumer(format, include_str!("../shaders/yuv_histogram.wgsl"), 3 * 1024 * 4)
+    }
+
+    /// Reserve before rendering. On Busy, retire an earlier ticket before
+    /// retrying. Pass a job-local cancellation flag that stays set on abort.
+    /// The caller retains responsibility for frame accounting and publication.
+    pub fn submit_packed<'a>(
+        &'a self,
+        renderer: &Renderer,
+        comp: ItemId,
+        time: Tick,
+        bg: [f32; 3],
+        consumer: &PackedConsumer<'_>,
+        cancel: &'a AtomicBool,
+    ) -> Result<PackedSubmission<'a>, PackedError> {
+        let g = self.context();
+        active(g, cancel)?;
+        if !std::ptr::eq(g, consumer.context) {
+            return Err(PackedError::WrongContext);
+        }
+        let layout = consumer.layout;
+        if !g.can_wait()
+            || renderer.depth() != 0
+            || renderer.opts.roi.is_some()
+            || renderer.opts.scale != 1.0
+            || !bg.into_iter().all(f32::is_finite)
+            || walk::frame_size(renderer, comp, time) != Some((layout.w, layout.h))
+        {
+            return Err(PackedError::Unsupported);
+        }
+        let pipe = g.yuv_pipe().ok_or(PackedError::Unsupported)?;
+        consumer.validate(pipe, cancel)?;
+        // Deliver callbacks for abandoned work even when every slot is busy.
+        g.poll_readbacks(wgpu::PollType::Poll).map_err(PackedError::Device)?;
+        let (slot, cached) = Slot::reserve_for(&pipe.pool, layout.size(), Some(consumer.result_bytes)).ok_or(PackedError::Busy)?;
+        let flight = self
+            .within_memory(|| {
+                consumer.validate(pipe, cancel)?;
+                let mut e = Enc::new(g);
+                let img = e.without_downloads(|e| walk::render(e, renderer, comp, time)).ok_or(PackedError::Unsupported)?;
+                if e.take_missing()
+                    || (img.width, img.height) != (layout.w, layout.h)
+                    || renderer.vector_failure.is_some_and(|failure| failure.get().is_some())
+                    || renderer.partial.is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    return Err(PackedError::Unsupported);
+                }
+                consumer.validate(pipe, cancel)?;
+                let params = super::parameters(layout, bg, consumer.conversion);
+                let buffers = Buffers::prepare(&g.device, layout.size(), params, cached, false).map_err(PackedError::Device)?;
+                let enc = super::record(&mut e, pipe, &img, layout, &buffers.output);
+                let result = consumer.record(enc, &buffers);
+                let done = Arc::new(AtomicBool::new(false));
+                let signal = Arc::clone(&done);
+                let pin = Arc::clone(&slot.pin);
+                enc.on_submitted_work_done(move || {
+                    drop(pin);
+                    signal.store(true, Ordering::Release);
+                });
+                consumer.validate(pipe, cancel)?;
+                e.submit();
+                if e.last_submission().is_none() {
+                    return Err(PackedError::Device("packed submission failed".into()));
+                }
+                Ok(Flight { buffers, slot, result, done })
+            })
+            .map_err(PackedError::Frame)??;
+        consumer.validate(pipe, cancel)?;
+        Ok(PackedSubmission { context: g, cancel, flight: Some(flight), waiting_since: None })
+    }
+}
+
+impl PackedConsumer<'_> {
+    fn validate(&self, pipe: &YuvPipe, cancel: &AtomicBool) -> Result<(), PackedError> {
+        active(self.context, cancel)?;
+        if self.generation != generation(pipe)? {
+            return Err(PackedError::StaleGeneration);
+        }
+        Ok(())
+    }
+
+    fn record(&self, enc: &mut wgpu::CommandEncoder, buffers: &Buffers) -> wgpu::Buffer {
+        let device = &self.context.device;
+        let result = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("packed consumer result"),
+            size: self.result_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("packed consumer"),
+            layout: &self.bindings,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffers.output.uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: buffers.output.storage.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: result.as_entire_binding() },
+            ],
+        });
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("packed consumer"), timestamp_writes: None });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        let (x, y) = self.layout.groups();
+        pass.dispatch_workgroups(x, y, 1);
+        result
+    }
+}
+
+struct Flight<'a> {
+    buffers: Buffers,
+    slot: Slot<'a>,
+    result: wgpu::Buffer,
+    done: Arc<AtomicBool>,
+}
+
+/// Unique claim on a submitted picture. Drop discards both buffers without
+/// recycling. wgpu retains submitted resources and the callback holds their
+/// credit until GPU completion, even when this ticket has been abandoned.
+#[must_use]
+pub struct PackedSubmission<'a> {
+    context: &'a GpuContext,
+    cancel: &'a AtomicBool,
+    flight: Option<Flight<'a>>,
+    waiting_since: Option<Instant>,
+}
+
+impl PackedSubmission<'_> {
+    /// Nonblocking. Poll again on None. The ordinary readback deadline starts
+    /// on first poll. Success transfers the private result to the caller, who
+    /// must account for it from then on. Errors permanently discard the ticket.
+    pub fn try_finish(&mut self) -> Result<Option<wgpu::Buffer>, PackedError> {
+        let flight = self.flight.take().ok_or(PackedError::AlreadyFinished)?;
+        active(self.context, self.cancel)?;
+        let start = self.waiting_since.get_or_insert_with(Instant::now);
+        self.context.poll_readbacks(wgpu::PollType::Poll).map_err(PackedError::Device)?;
+        active(self.context, self.cancel)?;
+        let pipe = self.context.yuv_pipe().ok_or(PackedError::Unsupported)?;
+        if flight.slot.generation != generation(pipe)? {
+            return Err(PackedError::StaleGeneration);
+        }
+        if !flight.done.load(Ordering::Acquire) {
+            if start.elapsed() >= crate::readback::TIMEOUT {
+                self.context.device_failure_notifier()("packed consumer completion timed out".into());
+                return Err(PackedError::TimedOut);
+            }
+            self.flight = Some(flight);
+            return Ok(None);
+        }
+        if !flight.slot.recycle(flight.buffers) {
+            return Err(PackedError::StaleGeneration);
+        }
+        active(self.context, self.cancel)?;
+        Ok(Some(flight.result))
+    }
+}
