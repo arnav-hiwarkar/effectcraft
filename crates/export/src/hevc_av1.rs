@@ -157,12 +157,10 @@ impl CachedFrame {
         }
     }
 
-    fn reconstruct<'a>(&'a self, scratch: &'a mut Planes<u16>) -> &'a Planes<u16> {
-        if let Some(changes) = &self.changes {
-            changes.restore(&self.input, scratch);
-            scratch
-        } else {
-            &self.input
+    fn reconstruct<'a, 's>(&'a self, scratch: &'s mut changes::Scratch<'a>) -> &'s Planes<u16> {
+        match &self.changes {
+            Some(changes) => scratch.picture(&self.input, changes),
+            None => &self.input,
         }
     }
 }
@@ -412,7 +410,7 @@ impl Hevc<'_> {
                 return Ok(vec![gop.hit(pos, source)]);
             }
             // No progress call can interrupt this catch-up, so it watches the stop request.
-            let mut scratch = Planes::default();
+            let mut scratch = changes::Scratch::default();
             for f in &gop.frames[..pos] {
                 if self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
                     return Err(ExportError::Cancelled);
