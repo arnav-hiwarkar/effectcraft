@@ -10,7 +10,7 @@ use effectcraft_raster::yuv::Yuv420;
 use effectcraft_render::Renderer;
 use effectcraft_time::Tick;
 
-use super::{Buffers, Layout, Slot, YuvPipe};
+use super::{Buffers, Layout, Slot, Target, YuvPipe};
 use crate::context::{Enc, init_resource};
 use crate::{FrameError, Gpu, GpuContext, walk};
 
@@ -168,7 +168,8 @@ impl Gpu {
         consumer.validate(pipe, cancel)?;
         // Deliver callbacks for abandoned work even when every slot is busy.
         g.poll_readbacks(wgpu::PollType::Poll).map_err(PackedError::Device)?;
-        let (slot, cached) = Slot::reserve_for(&pipe.pool, layout.size(), Some(consumer.result_bytes)).ok_or(PackedError::Busy)?;
+        let target = Target::Compute(consumer.result_bytes);
+        let (slot, cached) = Slot::reserve_for(&pipe.pool, layout.size(), target, false).ok_or(PackedError::Busy)?;
         let flight = self
             .within_memory(|| {
                 consumer.validate(pipe, cancel)?;
@@ -183,7 +184,7 @@ impl Gpu {
                 }
                 consumer.validate(pipe, cancel)?;
                 let params = super::parameters(layout, bg, super::Conversion::Rgb8(consumer.conversion));
-                let buffers = Buffers::prepare(&g.device, layout.size(), params, cached, false).map_err(PackedError::Device)?;
+                let buffers = Buffers::prepare(&g.device, layout.size(), params, cached, target).map_err(PackedError::Device)?;
                 let enc = super::record(&mut e, pipe, &img, layout, &buffers.output);
                 let result = consumer.record(enc, &buffers);
                 let done = Arc::new(AtomicBool::new(false));
@@ -195,9 +196,7 @@ impl Gpu {
                 });
                 consumer.validate(pipe, cancel)?;
                 e.submit();
-                if e.last_submission().is_none() {
-                    return Err(PackedError::Device("packed submission failed".into()));
-                }
+                g.check_health().map_err(PackedError::Device)?;
                 Ok(Flight { buffers, slot, result, done })
             })
             .map_err(PackedError::Frame)??;

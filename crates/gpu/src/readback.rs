@@ -500,6 +500,11 @@ pub(crate) fn rows<T: bytemuck::Pod>(view: &[u8], row: usize, stride: usize, hei
     }
     let mut out: Vec<T> = Vec::new();
     out.try_reserve_exact(size).map_err(|e| format!("allocating GPU readback output: {e}"))?;
+    // Tight movie planes are one contiguous copy, including u16 Main10.
+    if row == stride && let Ok(values) = bytemuck::try_cast_slice::<u8, T>(&view[..end]) {
+        out.extend_from_slice(values);
+        return Ok(out);
+    }
     for y in 0..height {
         let start = y.checked_mul(stride).ok_or("GPU readback row overflow")?;
         let bytes = start.checked_add(row).and_then(|e| view.get(start..e)).ok_or("short GPU readback row")?;

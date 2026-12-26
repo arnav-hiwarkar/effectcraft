@@ -16,10 +16,14 @@ use crate::walk;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod lease;
 
+mod traffic;
+use traffic::PackedTraffic;
+
 pub(crate) struct YuvPipe {
     bgl: wgpu::BindGroupLayout,
     pipe: wgpu::ComputePipeline,
     pool: Mutex<Pool>,
+    traffic: Mutex<PackedTraffic>,
 }
 
 impl YuvPipe {
@@ -63,13 +67,13 @@ impl YuvPipe {
                 compilation_options: Default::default(),
                 cache: None,
             });
-            YuvPipe { bgl, pipe, pool: Mutex::default() }
+            YuvPipe { bgl, pipe, pool: Mutex::default(), traffic: Mutex::default() }
         })
     }
 }
 
-/// Where the planes of a frame are in the kernel's buffer: Y, then U and V, each row padded to
-/// whole invocations (8 luma samples).
+/// Y, then U and V. Local compute consumers require whole invocations.
+/// Movie readback only requires a whole number of u32 words per row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Layout {
     w: u32,
@@ -84,10 +88,14 @@ impl Layout {
     /// `None`: an empty frame, or one whose buffer or dispatch is larger than `limits` allow.
     pub(crate) fn new(w: u32, h: u32, to: Yuv420, limits: &wgpu::Limits) -> Option<Layout> {
         let l = Layout { w, h, stride: w.checked_next_multiple_of(8)?, sample: if to.codes == Codes420::Ten { 2 } else { 1 } };
-        let size = l.size();
+        // Bound the shader's word offsets and host row arithmetic before
+        // computing plane sizes, including for untrusted public formats.
+        let row = l.stride.checked_mul(l.sample)?;
+        let size = u64::from(row).checked_mul(u64::from(h) + u64::from(h.div_ceil(2)))?;
         let (x, y) = l.groups();
         (w > 0
             && h > 0
+            && size / 4 <= u64::from(u32::MAX)
             && size <= limits.max_storage_buffer_binding_size
             && size <= limits.max_buffer_size
             && x.max(y) <= limits.max_compute_workgroups_per_dimension)
@@ -99,10 +107,21 @@ impl Layout {
         (self.w.div_ceil(64), self.h.div_ceil(16))
     }
 
+    fn movie(mut self) -> Self {
+        // new() already verified the coarser eight-sample rounding.
+        self.stride = self.w.next_multiple_of(4 / self.sample);
+        self
+    }
+
+    fn strides(self) -> (u32, u32) {
+        let y = self.stride * self.sample;
+        (y, (y / 4).div_ceil(2) * 4)
+    }
+
     /// Bytes of the luma plane, and of each chroma plane.
     fn planes(self) -> (u64, u64) {
-        let row = u64::from(self.stride) * u64::from(self.sample);
-        (row * u64::from(self.h), row / 2 * u64::from(self.h.div_ceil(2)))
+        let (y, c) = self.strides();
+        (u64::from(y) * u64::from(self.h), u64::from(c) * u64::from(self.h.div_ceil(2)))
     }
 
     pub(crate) fn size(self) -> u64 {
@@ -117,24 +136,73 @@ impl Layout {
     }
 
     /// The planes in `view` without their padding, copied once.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     fn read<T: bytemuck::Pod>(self, view: &[u8]) -> Result<Planes<T>, String> {
+        self.read_counted(view, &mut 0)
+    }
+
+    fn read_counted<T: bytemuck::Pod>(self, view: &[u8], copied: &mut u64) -> Result<Planes<T>, String> {
         let (y, c) = self.planes();
         let (y, c) = (y as usize, c as usize);
-        let row = (self.stride * self.sample) as usize;
-        let plane = |from: usize, len: usize, w: u32, stride: usize, h: u32| {
+        let (row, chroma) = self.strides();
+        let mut plane = |from: usize, len: usize, w: u32, stride: usize, h: u32| {
             let bytes = from.checked_add(len).and_then(|to| view.get(from..to)).ok_or("short GPU readback")?;
-            crate::readback::rows::<T>(bytes, (w * self.sample) as usize, stride, h as usize)
+            let samples = crate::readback::rows::<T>(bytes, (w * self.sample) as usize, stride, h as usize)?;
+            *copied += std::mem::size_of_val(samples.as_slice()) as u64;
+            Ok::<_, String>(samples)
         };
         let (cw, ch) = (self.w.div_ceil(2), self.h.div_ceil(2));
-        Ok(Planes { y: plane(0, y, self.w, row, self.h)?, u: plane(y, c, cw, row / 2, ch)?, v: plane(y + c, c, cw, row / 2, ch)? })
+        Ok(Planes {
+            y: plane(0, y, self.w, row as usize, self.h)?,
+            u: plane(y, c, cw, chroma as usize, ch)?,
+            v: plane(y + c, c, cw, chroma as usize, ch)?,
+        })
     }
 }
 
 // Cover Auto's three frames. Count both buffers, including padding, and the uniform.
-// Larger/manual batches keep the original one-shot packed route on overflow. Blocking
-// here could wait for a frame that only this producer can finish.
+// One extra movie picture can use the same byte budget without being cached.
+// Blocking here could wait for a frame that only this producer can finish.
 const SLOTS: usize = 3;
 const POOL_BYTES: u64 = 256 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Staged,
+    Direct,
+    #[cfg(not(target_arch = "wasm32"))]
+    Compute(u64),
+}
+
+impl Target {
+    fn movie(device: &wgpu::Device) -> Self {
+        if device.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS) {
+            Self::Direct
+        } else {
+            Self::Staged
+        }
+    }
+
+    fn usage(self) -> wgpu::BufferUsages {
+        use wgpu::BufferUsages as Usage;
+        match self {
+            Self::Staged => Usage::STORAGE | Usage::COPY_SRC,
+            Self::Direct => Usage::STORAGE | Usage::MAP_READ,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Compute(_) => Usage::STORAGE,
+        }
+    }
+
+    fn charge(self, size: u64) -> Option<u64> {
+        let extra = match self {
+            Self::Staged => size,
+            Self::Direct => 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Compute(result) => result,
+        };
+        size.checked_add(32)?.checked_add(extra)
+    }
+}
 
 struct Output {
     storage: wgpu::Buffer,
@@ -148,14 +216,19 @@ struct Buffers {
 }
 
 impl Buffers {
+    fn mapped_buffer(&self) -> &wgpu::Buffer {
+        self.staging.as_ref().unwrap_or(&self.output.storage)
+    }
+
     fn bytes(&self) -> u64 {
         self.output.storage.size() + 32 + self.staging.as_ref().map_or(0, wgpu::Buffer::size)
     }
 
-    fn prepare(device: &wgpu::Device, size: u64, params: [u8; 32], cached: Option<Self>, readback: bool) -> Result<Self, String> {
+    fn prepare(device: &wgpu::Device, size: u64, params: [u8; 32], cached: Option<Self>, target: Target) -> Result<Self, String> {
         let cached = match cached {
             Some(b) if b.output.params == params => return Ok(b),
-            other => other,
+            // Retire the old uniform before allocating its replacement.
+            other => other.map(|b| (b.output.storage, b.staging)),
         };
         crate::context::init_resource(device, "yuv420 buffers", || {
             let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -163,16 +236,16 @@ impl Buffers {
                 contents: &params,
                 usage: wgpu::BufferUsages::UNIFORM,
             });
-            if let Some(b) = cached {
-                return Self { output: Output { uniform, params, ..b.output }, staging: b.staging };
+            if let Some((storage, staging)) = cached {
+                return Self { output: Output { storage, uniform, params }, staging };
             }
             let storage = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("yuv420 out"),
                 size,
-                usage: if readback { wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC } else { wgpu::BufferUsages::STORAGE },
+                usage: target.usage(),
                 mapped_at_creation: false,
             });
-            let staging = readback.then(|| {
+            let staging = (target == Target::Staged).then(|| {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("yuv420 staging"),
                     size,
@@ -191,12 +264,13 @@ struct Pool {
     // A submitted reservation lives until both the pending picture and the queue
     // release it. A successful map proves completion even if the queue callback lags.
     busy: Vec<(Weak<()>, u64)>,
+    overflow: Option<(Weak<()>, u64)>,
     generation: u64,
 }
 
 impl Pool {
     fn busy_bytes(&self) -> u64 {
-        self.busy.iter().filter(|(pin, _)| pin.strong_count() != 0).map(|(_, bytes)| *bytes).sum()
+        self.busy.iter().chain(&self.overflow).filter(|(pin, _)| pin.strong_count() != 0).map(|(_, bytes)| *bytes).sum()
     }
 
     fn bytes(&self) -> u64 {
@@ -208,32 +282,46 @@ struct Slot<'a> {
     pool: &'a Mutex<Pool>,
     pin: Arc<()>,
     generation: u64,
+    overflow: bool,
 }
 
 impl<'a> Slot<'a> {
+    #[cfg(test)]
     fn reserve(owner: &'a Mutex<Pool>, size: u64) -> Option<(Self, Option<Buffers>)> {
-        Self::reserve_for(owner, size, None)
+        Self::reserve_for(owner, size, Target::Staged, false)
     }
 
     // Charge the private consumer result until delivery, or staging for a host read.
-    fn reserve_for(owner: &'a Mutex<Pool>, size: u64, result_bytes: Option<u64>) -> Option<(Self, Option<Buffers>)> {
+    fn reserve_for(owner: &'a Mutex<Pool>, size: u64, target: Target, allow_overflow: bool) -> Option<(Self, Option<Buffers>)> {
         let mut pool = owner.lock().ok()?;
         pool.busy.retain(|(pin, _)| pin.strong_count() != 0);
-        let bytes = size.checked_add(32)?.checked_add(result_bytes.unwrap_or(size))?;
-        if pool.busy.len() >= SLOTS || bytes > POOL_BYTES - pool.busy_bytes() {
+        let bytes = target.charge(size)?;
+        if bytes > POOL_BYTES - pool.busy_bytes() {
             return None;
         }
-        let matches = |b: &Buffers| b.staging.is_none() == result_bytes.is_some() && b.output.storage.size() == size;
+        let overflow = pool.busy.len() >= SLOTS;
+        if overflow && (!allow_overflow || pool.overflow.as_ref().is_some_and(|(pin, _)| pin.strong_count() != 0)) {
+            return None;
+        }
+        let matches = |b: &Buffers| b.output.storage.usage() == target.usage() && b.output.storage.size() == size;
         let cached = pool.free.iter().position(matches).map(|i| pool.free.swap_remove(i));
-        while pool.busy.len() + pool.free.len() >= SLOTS || pool.bytes() + bytes > POOL_BYTES {
+        while (!overflow && pool.busy.len() + pool.free.len() >= SLOTS) || pool.bytes() + bytes > POOL_BYTES {
             pool.free.pop()?;
         }
         let pin = Arc::new(());
-        pool.busy.push((Arc::downgrade(&pin), bytes));
-        Some((Self { pool: owner, pin, generation: pool.generation }, cached))
+        let charge = (Arc::downgrade(&pin), bytes);
+        if overflow {
+            pool.overflow = Some(charge);
+        } else {
+            pool.busy.push(charge);
+        }
+        Some((Self { pool: owner, pin, generation: pool.generation, overflow }, cached))
     }
 
     fn recycle(self, buffers: Buffers) -> bool {
+        if self.overflow {
+            return false;
+        }
         if let Ok(mut pool) = self.pool.lock() {
             let mine = Arc::downgrade(&self.pin);
             pool.busy.retain(|(pin, _)| !pin.ptr_eq(&mine));
@@ -263,26 +351,31 @@ impl YuvPipe {
 /// to the pool, after the mapped view is gone and the map has been released.
 pub(crate) struct Pending<'a> {
     g: &'a crate::GpuContext,
-    staging: wgpu::Buffer,
-    queued: Option<(crate::context::QueuedMap, Slot<'a>, Output)>,
+    pipe: &'a YuvPipe,
+    // Drop order matters on abandonment. Cancel/unmap before releasing the
+    // buffers and reader credit. The queue holds its own completion pin.
+    map: crate::context::QueuedMap,
+    buffers: Buffers,
+    slot: Slot<'a>,
     layout: Layout,
 }
 
 impl Pending<'_> {
     pub(crate) fn finish(self) -> Option<Frame420> {
-        let g = self.g;
         let l = self.layout;
-        let read = |view: &[u8]| Ok(if l.sample == 2 { Frame420::Bits10(l.read(view)?) } else { Frame420::Bits8(l.read(view)?) });
-        g.transfers.count(false, l.size() as usize);
-        let (result, reuse) = match self.queued {
-            Some((map, slot, output)) => (g.read_queued(map, read), Some((slot, output))),
-            None => (g.read_mapped(&self.staging, read), None),
+        let mut copied = 0;
+        let read = |view: &[u8]| {
+            Ok(if l.sample == 2 {
+                Frame420::Bits10(l.read_counted(view, &mut copied)?)
+            } else {
+                Frame420::Bits8(l.read_counted(view, &mut copied)?)
+            })
         };
+        let result = self.g.read_queued(self.map, read);
+        self.pipe.copied(copied);
         let planes = result.map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}")).ok()?;
-        g.check_health().ok()?;
-        if let Some((slot, output)) = reuse {
-            slot.recycle(Buffers { output, staging: Some(self.staging) });
-        }
+        self.g.check_health().ok()?;
+        self.slot.recycle(self.buffers);
         Some(planes)
     }
 }
@@ -316,13 +409,11 @@ impl crate::Gpu {
         }
         // Sizes the kernel can't take fall back before any GPU work, not after a render.
         let (w, h) = walk::frame_size(r, comp, t)?;
-        Layout::new(w, h, conversion.output(), &self.ctx.device.limits())?;
         let yp = self.ctx.yuv_pipe()?;
         // The encoder goes before the wait: its textures return to the pool for the next frame.
         let planes = {
             let mut e = Enc::new(&self.ctx);
-            let img = walk::render(&mut e, r, comp, t)?;
-            start(&mut e, yp, &img, bg, conversion)?
+            start(&mut e, yp, (w, h), bg, conversion, |e| walk::render(e, r, comp, t))?
         };
         Some(Pending420::new(move || {
             let planes = planes.finish()?;
@@ -376,37 +467,59 @@ fn record<'e>(e: &'e mut Enc<'_>, yp: &YuvPipe, img: &GpuImage, layout: Layout, 
     enc
 }
 
-/// Record the conversion of `img` over `bg` and submit it.
-pub(crate) fn start<'a>(e: &mut Enc<'a>, yp: &'a YuvPipe, img: &GpuImage, bg: [f32; 3], conversion: Conversion) -> Option<Pending<'a>> {
-    let (w, h) = (img.width, img.height);
+#[cfg(test)]
+fn start_image<'a>(e: &mut Enc<'a>, yp: &'a YuvPipe, img: &GpuImage, bg: [f32; 3], conversion: Conversion) -> Option<Pending<'a>> {
+    start(e, yp, (img.width, img.height), bg, conversion, |_| Some(img.clone()))
+}
+
+/// Reserve before rendering so a full pool can decline without a wasted walk.
+pub(crate) fn start<'a>(
+    e: &mut Enc<'a>,
+    yp: &'a YuvPipe,
+    (w, h): (u32, u32),
+    bg: [f32; 3],
+    conversion: Conversion,
+    render: impl FnOnce(&mut Enc<'a>) -> Option<GpuImage>,
+) -> Option<Pending<'a>> {
     let g = e.g;
     if !g.can_wait() {
         return None;
     }
-    let layout = Layout::new(w, h, conversion.output(), &g.device.limits())?;
+    let layout = Layout::new(w, h, conversion.output(), &g.device.limits())?.movie();
+    let target = Target::movie(&g.device);
     let size = layout.size();
     let params = parameters(layout, bg, conversion);
-    let (slot, cached) = match Slot::reserve(&yp.pool, size) {
-        Some((slot, cached)) => (Some(slot), cached),
-        None => (None, None),
-    };
+    // Abandoned maps can leave the only fitting slot pinned until a poll.
+    let (slot, cached) = Slot::reserve_for(&yp.pool, size, target, false).or_else(|| {
+        g.poll_readbacks(wgpu::PollType::Poll).ok()?;
+        Slot::reserve_for(&yp.pool, size, target, true)
+    })?;
+    let img = render(e)?;
+    if (img.width, img.height) != (w, h) || !g.can_wait() {
+        return None;
+    }
     let reused = cached.is_some();
-    let Buffers { output, staging } =
-        Buffers::prepare(&g.device, size, params, cached, true).map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}")).ok()?;
-    let staging = staging?;
-    record(e, yp, img, layout, &output).copy_buffer_to_buffer(&output.storage, 0, &staging, 0, size);
+    let buffers = Buffers::prepare(&g.device, size, params, cached, target)
+        .map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}"))
+        .ok()?;
+    let encoder = record(e, yp, &img, layout, &buffers.output);
+    if let Some(staging) = &buffers.staging {
+        encoder.copy_buffer_to_buffer(&buffers.output.storage, 0, staging, 0, size);
+    }
     e.submit();
-    e.last_submission()?;
+    g.check_health().ok()?;
+    yp.submitted(layout, conversion, target);
+    // queue_map installs the queue pin independently of the map callback.
+    // The reservation also stays live through the host reader's unmap.
+    let map = g.queue_map(buffers.mapped_buffer(), Arc::clone(&slot.pin))
+        .map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 map: {err}"))
+        .ok()?;
+    g.transfers.count(false, size as usize);
+    yp.map_requested(size);
     let done = g.work_done()?;
     *g.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done);
-    let queued = if let Some(slot) = slot {
-        let map = g.queue_map(&staging, Arc::clone(&slot.pin)).map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 map: {err}")).ok()?;
-        Some((map, slot, output))
-    } else {
-        None
-    };
-    log::trace!(target: "effectcraft_gpu", "packed readback submitted: {size} bytes, queued={}, reused={reused}", queued.is_some());
-    Some(Pending { g, staging, queued, layout })
+    log::trace!(target: "effectcraft_gpu", "packed readback submitted: {size} bytes, staged={}, reused={reused}", buffers.staging.is_some());
+    Some(Pending { g, pipe: yp, map, buffers, slot, layout })
 }
 
 #[cfg(test)]
@@ -425,7 +538,7 @@ pub(crate) mod tests {
     /// `img` converted on the device and read back.
     pub(crate) fn convert(g: &crate::Gpu, yp: &super::YuvPipe, img: &Image, bg: [f32; 3], to: Yuv420) -> Option<Frame420> {
         let src = g.ctx.upload_image(img).expect("upload");
-        super::start(&mut Enc::new(&g.ctx), yp, &src, bg, Conversion::Rgb8(to))?.finish()
+        super::start_image(&mut Enc::new(&g.ctx), yp, &src, bg, Conversion::Rgb8(to))?.finish()
     }
 
     /// Premultiplied noise with some out-of-range values, opaque pixels, exact 8-bit levels and
@@ -548,7 +661,7 @@ pub(crate) mod tests {
             img.data[0] = [0.500, 0.500, 0.500, 1.0];
             img.data[1] = [0.501, 0.501, 0.501, 1.0];
             let src = g.ctx.upload_image(&img).unwrap();
-            let pack = |conversion| super::start(&mut Enc::new(&g.ctx), &yp, &src, bg, conversion).unwrap().finish().unwrap();
+            let pack = |conversion| super::start_image(&mut Enc::new(&g.ctx), &yp, &src, bg, conversion).unwrap().finish().unwrap();
             // Reuse a slot of identical dimensions across both kinds of ten-bit input.
             let byte = Conversion::Rgb8(Codes420::Ten.into());
             let Frame420::Bits10(old) = pack(byte) else { panic!("expected ten-bit output") };
@@ -575,31 +688,84 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn overflow_cannot_escape_the_byte_cap_or_retire_on_map_cancellation() {
+        use super::{POOL_BYTES, Pool, SLOTS, Slot, Target};
+        let pool = std::sync::Mutex::new(Pool::default());
+        let live: Vec<_> = (0..SLOTS).map(|_| Slot::reserve(&pool, 4096).unwrap().0).collect();
+        let reserve = |size| Slot::reserve_for(&pool, size, Target::Direct, true);
+        let room = POOL_BYTES - pool.lock().unwrap().bytes();
+        assert!(reserve(room).is_none(), "parameters also need space");
+        let (extra, _) = reserve(room - 32).unwrap();
+        assert_eq!(pool.lock().unwrap().bytes(), POOL_BYTES);
+        let fence = extra.pin.clone();
+        drop(extra);
+        assert!(reserve(4096).is_none());
+        drop(fence);
+        let (extra, _) = reserve(4096).unwrap();
+        assert!(reserve(4096).is_none(), "one outstanding overflow even with spare bytes");
+        drop(live);
+        let (regular, _) = reserve(4096).unwrap();
+        assert!(!regular.overflow && extra.overflow);
+    }
+
+    #[test]
+    fn compact_rows_skip_padding_and_preserve_the_last_chroma_cell() {
+        for to in ways() {
+            let original = Layout::new(97, 61, to, &wgpu::Limits::default()).unwrap();
+            let movie = original.movie();
+            assert!(movie.size() < original.size());
+            let unit = movie.sample as usize;
+            let mut view = Vec::new();
+            let mut expected = Vec::<Vec<u8>>::new();
+            for (index, (width, height)) in [(97, 61), (49, 31), (49, 31)].into_iter().enumerate() {
+                let mut plane = Vec::new();
+                let row = width * unit;
+                for y in 0..height {
+                    let bytes = (0..row).map(|x| ((x + y + index) % 241) as u8);
+                    plane.extend(bytes.clone());
+                    view.extend(bytes);
+                    view.resize(view.len().next_multiple_of(4), 255);
+                }
+                expected.push(plane);
+            }
+            assert_eq!(view.len() as u64, movie.size());
+            let mut copied = 0;
+            let planes = movie.read_counted::<u8>(&view, &mut copied).unwrap();
+            assert_eq!([planes.y, planes.u, planes.v].as_slice(), expected.as_slice());
+            assert!(copied < movie.size());
+            assert!(movie.read_counted::<u8>(&view[..view.len() - 1], &mut 0).is_err());
+        }
+    }
+
+    #[test]
     fn packed_frames_reuse_only_unmapped_planes_and_keep_overflow_packed() {
         let Some(g) = crate::tests::gpu() else { return };
         let yp = super::YuvPipe::new(&g.ctx.device).unwrap();
         let submit = |seed, to: Yuv420, bg| {
             let img = noise(97, 61, seed);
             let src = g.ctx.upload_image(&img).unwrap();
-            let p = super::start(&mut Enc::new(&g.ctx), &yp, &src, bg, Conversion::Rgb8(to)).unwrap();
+            let p = super::start_image(&mut Enc::new(&g.ctx), &yp, &src, bg, Conversion::Rgb8(to)).unwrap();
             (p, to.over(&img, bg))
         };
         let eight = Yuv420::from(Codes420::Eight);
         let mut live: Vec<_> = (0..super::SLOTS).map(|i| submit(2 * i as u32 + 1, eight, [0.0; 3])).collect();
-        assert!(live.iter().all(|(p, _)| p.queued.is_some()));
+        assert!(live.iter().all(|(p, _)| !p.slot.overflow));
         let (overflow, want) = submit(31, Codes420::Ten.into(), [0.3; 3]);
-        assert!(overflow.queued.is_none());
+        assert!(overflow.slot.overflow);
+        assert!(super::start(&mut Enc::new(&g.ctx), &yp, (97, 61), [0.0; 3], Conversion::Rgb8(eight), |_| {
+            panic!("a rejected frame must not render")
+        }).is_none());
         assert_parity(g, &overflow.finish().unwrap(), &want, 0.0005, "one-shot packed read");
 
         // Finishing the last frame first also delivers the earlier callbacks. Their
         // mappings are still owned, even when the queue has finished writing them.
         let (last, want) = live.pop().unwrap();
-        let staging = last.staging.clone();
-        let out = last.queued.as_ref().unwrap().2.storage.clone();
+        let staging = last.buffers.mapped_buffer().clone();
+        let out = last.buffers.output.storage.clone();
         assert_parity(g, &last.finish().unwrap(), &want, 0.0005, "last");
         let (next, want) = submit(45, Yuv420 { codes: Codes420::EightMean, dither: true }, [0.1, 0.2, 0.3]);
-        assert_eq!(next.staging, staging);
-        assert_eq!(next.queued.as_ref().unwrap().2.storage, out);
+        assert_eq!(*next.buffers.mapped_buffer(), staging);
+        assert_eq!(next.buffers.output.storage, out);
         drop(live.pop().unwrap());
         yp.trim();
         assert_parity(g, &next.finish().unwrap(), &want, 0.0005, "new parameters");
@@ -615,7 +781,7 @@ pub(crate) mod tests {
         let g = crate::Gpu::try_headless().unwrap();
         let yp = g.ctx.yuv_pipe().unwrap();
         let src = g.ctx.upload_image(&noise(97, 61, 7)).unwrap();
-        let submit = || super::start(&mut Enc::new(&g.ctx), yp, &src, [0.0; 3], Conversion::Rgb8(Yuv420::default()));
+        let submit = || super::start_image(&mut Enc::new(&g.ctx), yp, &src, [0.0; 3], Conversion::Rgb8(Yuv420::default()));
         let pending = submit().unwrap();
         g.ctx.device_failure_notifier()("lost during packed readback".into());
         assert!(pending.finish().is_none());
@@ -648,7 +814,7 @@ pub(crate) mod tests {
             let submit = |seed| {
                 let img = noise(97, 61, seed);
                 let src = g.ctx.upload_image(&img).unwrap();
-                let p = super::start(&mut Enc::new(&g.ctx), &yp, &src, bg, Conversion::Rgb8(to)).unwrap();
+                let p = super::start_image(&mut Enc::new(&g.ctx), &yp, &src, bg, Conversion::Rgb8(to)).unwrap();
                 (p, to.over(&img, bg))
             };
             let mut pending = std::collections::VecDeque::new();
@@ -657,10 +823,10 @@ pub(crate) mod tests {
             }
             assert!(super::Slot::reserve(&yp.pool, layout.size()).is_none(), "busy staging buffers cannot be overwritten");
             let (first, want) = pending.pop_front().unwrap();
-            let first_buffer = first.staging.clone();
+            let first_buffer = first.buffers.mapped_buffer().clone();
             assert_parity(g, &first.finish().unwrap(), &want, 0.0005, "oldest");
             let (next, want) = submit(49);
-            assert_eq!(next.staging, first_buffer);
+            assert_eq!(*next.buffers.mapped_buffer(), first_buffer);
             pending.push_back((next, want));
             drop(pending.pop_front().unwrap());
             pending.push_back(submit(51));
@@ -769,6 +935,49 @@ mod accel_tests {
         super::tests::assert_main10(g, &got, &img, bg);
         assert_eq!(after.readbacks - before.readbacks, 1);
         assert!(after.readback_bytes - before.readback_bytes < u64::from(img.width * img.height) * 4);
+    }
+
+    #[test]
+    fn movie_readback_tracks_submitted_and_consumed_bytes_on_both_routes() {
+        let Some(g) = crate::tests::gpu() else { return };
+        fn exercise(g: &crate::Gpu) {
+            let mut s = scene(97, 61);
+            s.p.settings.bit_depth = BitDepth::Bpc32;
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(g);
+            let bg = [0.2, 0.3, 0.4];
+            let img = g.comp_frame(&r, s.cid, Tick::ZERO).unwrap();
+            let submit = || g.comp_frame_main10(&r, s.cid, Tick::ZERO, bg).unwrap();
+            let before = g.context().packed_movie_traffic();
+            drop(submit());
+            let cancelled = g.context().packed_movie_traffic();
+            assert!(cancelled.map_bytes > before.map_bytes);
+            assert_eq!(cancelled.host_reads, before.host_reads);
+            let frame = submit().finish().unwrap();
+            super::tests::assert_main10(g, &frame, &img, bg);
+            let after = g.context().packed_movie_traffic();
+            let mapped = after.map_bytes - cancelled.map_bytes;
+            let active = 2 * (97 * 61 + 2 * 49 * 31);
+            assert_eq!(after.host_reads - cancelled.host_reads, active);
+            assert_eq!(after.host_writes - cancelled.host_writes, active);
+            assert_eq!(after.storage_writes - cancelled.storage_writes, mapped);
+            assert_eq!(mapped - active, after.padding - cancelled.padding);
+            assert_eq!(after.texture_reads - cancelled.texture_reads, 16 * 97 * 61);
+            let direct = g.device().features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+            let staged = if direct { 0 } else { mapped };
+            assert_eq!(after.staging_reads - cancelled.staging_reads, staged);
+            assert_eq!(after.staging_writes - cancelled.staging_writes, staged);
+        }
+        exercise(g);
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("adapter");
+        let feature = wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+        if adapter.features().contains(feature) {
+            let mut descriptor = crate::context::device_descriptor(wgpu::Limits::default());
+            descriptor.required_features = feature;
+            let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
+            exercise(&crate::Gpu::new(&adapter, device, queue).unwrap());
+        }
     }
 
     #[test]

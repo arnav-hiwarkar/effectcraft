@@ -5,7 +5,7 @@
 // from zero).
 
 struct YP {
-    // width, height, luma stride in samples (a multiple of 8; chroma: half), flags
+    // width, height, luma stride in samples (whole words), flags
     size: vec4<u32>,
     bg: vec4<f32>,
 }
@@ -156,15 +156,21 @@ fn yuv420(@builtin(global_invocation_id) gid: vec3<u32>) {
     let row = stride / per;
     let r0 = y0 * row + gid.x * words;
     let has_r1 = y0 + 1u < h;
-    for (var i = 0u; i < words; i++) {
+    // Movie rows end on a word boundary, even partway through a block.
+    // Clamp both stores independently so no lane writes the next row.
+    let y_words = min(words, row - gid.x * words);
+    for (var i = 0u; i < y_words; i++) {
         outw[r0 + i] = yw[i];
         if (has_r1) {
             outw[r0 + row + i] = yw[4u + i];
         }
     }
-    let chroma = row * h + gid.y * (row / 2u) + gid.x * (words / 2u);
-    let plane = (row / 2u) * ((h + 1u) / 2u);
-    for (var i = 0u; i < words / 2u; i++) {
+    let c_row = (row + 1u) / 2u;
+    let c_x = gid.x * (words / 2u);
+    let chroma = row * h + gid.y * c_row + c_x;
+    let plane = c_row * ((h + 1u) / 2u);
+    let c_words = min(words / 2u, c_row - c_x);
+    for (var i = 0u; i < c_words; i++) {
         outw[chroma + i] = uw[i];
         outw[chroma + plane + i] = vw[i];
     }

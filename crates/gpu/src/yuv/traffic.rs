@@ -1,0 +1,70 @@
+//! Logical traffic at the GPU movie boundary. Count submitted commands even
+//! when the caller subsequently abandons the map. A failed submission or a
+//! driver-internal copy cannot be inferred from a successful host read.
+
+use std::sync::PoisonError;
+
+use effectcraft_raster::yuv::Codes420;
+
+use super::{Conversion, Layout, Target, YuvPipe};
+
+/// Cumulative byte counts for packed movie conversions on one context.
+/// Command bytes reflect submitted work, not measured memory bus traffic.
+/// Excludes local compute consumers, driver internals and downstream encoders.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PackedTraffic {
+    pub submissions: u64,
+    /// Logical RGBA32F texture loads including repeated mean-colour edges.
+    pub texture_reads: u64,
+    /// Includes the padding subset reported in `padding`.
+    pub storage_writes: u64,
+    pub padding: u64,
+    /// Explicit storage-to-staging copy, each direction separately.
+    pub staging_reads: u64,
+    pub staging_writes: u64,
+    /// Address range requested for mapping, including abandoned maps.
+    /// Do not count this as another copy.
+    pub map_bytes: u64,
+    /// Active bytes read from the mapping and written into owned host planes.
+    pub host_reads: u64,
+    pub host_writes: u64,
+}
+
+impl crate::GpuContext {
+    /// A snapshot across all jobs using this context. Does not create a pipe.
+    pub fn packed_movie_traffic(&self) -> PackedTraffic {
+        self.yuv.get().and_then(|p| p.as_ref().ok()).map_or_else(PackedTraffic::default, |p| {
+            *p.traffic.lock().unwrap_or_else(PoisonError::into_inner)
+        })
+    }
+}
+
+impl YuvPipe {
+    pub(super) fn submitted(&self, layout: Layout, conversion: Conversion, target: Target) {
+        let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
+        let pixels = u64::from(layout.w) * u64::from(layout.h);
+        let cells = u64::from(layout.w.div_ceil(2)) * u64::from(layout.h.div_ceil(2));
+        let loads = if conversion.output().codes == Codes420::EightMean { cells * 4 } else { pixels };
+        let size = layout.size();
+        let active = (pixels + cells * 2) * u64::from(layout.sample);
+        t.submissions = t.submissions.saturating_add(1);
+        t.texture_reads = t.texture_reads.saturating_add(loads * 16);
+        t.storage_writes = t.storage_writes.saturating_add(size);
+        t.padding = t.padding.saturating_add(size - active);
+        if target == Target::Staged {
+            t.staging_reads = t.staging_reads.saturating_add(size);
+            t.staging_writes = t.staging_writes.saturating_add(size);
+        }
+    }
+
+    pub(super) fn map_requested(&self, size: u64) {
+        let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
+        t.map_bytes = t.map_bytes.saturating_add(size);
+    }
+
+    pub(super) fn copied(&self, size: u64) {
+        let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
+        t.host_reads = t.host_reads.saturating_add(size);
+        t.host_writes = t.host_writes.saturating_add(size);
+    }
+}
