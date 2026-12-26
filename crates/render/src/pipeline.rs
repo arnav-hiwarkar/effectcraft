@@ -263,6 +263,7 @@ impl<'a> Renderer<'a> {
     pub fn new(project: &'a Project, footage: &'a dyn FootageSource, opts: RenderOpts) -> Renderer<'a> {
         Renderer {
             frame_lookup: None,
+            nested_probe: None,
             project,
             cycle_checks: None,
             footage,
@@ -467,6 +468,7 @@ impl<'a> Renderer<'a> {
     pub(crate) fn nested(&self) -> Renderer<'a> {
         Renderer {
             opts: self.nested_opts(),
+            nested_probe: None,
             clip: None,
             part: None,
             depth: self.depth + 1,
@@ -1087,6 +1089,8 @@ impl<'a> Renderer<'a> {
         let blank_start = blank;
         let mut skip_adjustments = None;
         let mut previous_blur = None;
+        let mut previous_source = None;
+        let trace = self.trace_nested_bodies();
         let mut i = 0;
         if blank && visible.len() > 1 && self.coincident_solids(ctx, &visible, canvas) {
             // Keep the covering layer's normal non-first-layer rounding.
@@ -1114,6 +1118,13 @@ impl<'a> Renderer<'a> {
                     Some(collapsed) => {
                         previous_blur = None;
                         self.draw_collapsed(ctx, visible[i], &collapsed, canvas, blank)
+                    }
+                    None if trace && self.trace_wrapper(ctx, visible[i]) => {
+                        let observation = super::nested_probe::Observation::default();
+                        let r = Renderer { nested_probe: Some(&observation), ..*self };
+                        let changed = r.draw_layer_reusing(ctx, visible[i], canvas, blank, &mut previous_blur);
+                        previous_source = observation.report(self, ctx, visible[i], i, previous_source);
+                        changed
                     }
                     None => self.draw_layer_reusing(ctx, visible[i], canvas, blank, &mut previous_blur),
                 };
@@ -1912,7 +1923,13 @@ impl<'a> Renderer<'a> {
         if masks::apply(ctx, layer, &mut buf, self.mask_blur(ctx, layer)) || !(solid || quantized) {
             match self.part.filter(|(id, _)| *id == layer.id) {
                 Some((_, part)) => self.pipe.quantize_region(&mut buf.img, color::Region::Full, Some(part)),
-                None => self.pipe.quantize(&mut buf.img),
+                None => {
+                    let timing = self.nested_probe.filter(|_| self.pipe.levels.is_some()).map(|probe| (probe, web_time::Instant::now()));
+                    self.pipe.quantize(&mut buf.img);
+                    if let Some((probe, start)) = timing {
+                        probe.quantized(buf.img.data.len(), start.elapsed());
+                    }
+                }
             }
         }
         Some(buf)
@@ -2114,6 +2131,9 @@ impl<'a> Renderer<'a> {
             self.note_unkeyed();
         }
         if let Some((b, files)) = self.cached(key) {
+            if let Some(probe) = self.nested_probe {
+                probe.content_hit();
+            }
             if let Some(t) = timing.as_deref_mut() {
                 t.cached = true;
             }

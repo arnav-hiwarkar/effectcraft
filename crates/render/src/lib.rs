@@ -46,6 +46,7 @@ mod footage_view;
 mod frames;
 mod fx_host;
 mod layers;
+mod nested_probe;
 mod opts;
 mod pipeline;
 
@@ -76,6 +77,7 @@ pub const MAX_COLLAPSE_DEPTH: usize = 12;
 
 pub struct Renderer<'a> {
     frame_lookup: Option<&'a eval::FrameLookup<'a>>,
+    nested_probe: Option<&'a nested_probe::Observation>,
     /// First failed vector draw with no usable fallback, or required movie (footage, movie
     /// proxy or composition proxy) that gave no frame, shared by the frames and nested
     /// renderers of a strict export. Preview leaves this unset.

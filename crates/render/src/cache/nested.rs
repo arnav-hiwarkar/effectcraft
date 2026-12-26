@@ -169,23 +169,36 @@ impl Renderer<'_> {
 
     /// `make`'s buffer, kept under `key` ([`Renderer::nested_source_key`]) for the job.
     pub(crate) fn kept_for_job(&self, key: Option<u64>, make: impl FnOnce(&Renderer<'_>) -> Option<Buf>) -> Option<Buf> {
-        if key.is_none() {
-            return make(self);
+        let Some(key) = key else { return make(self) };
+        let (buf, hit) = self.shared_for_job(Some(key), make)?;
+        let kept = match Arc::try_unwrap(buf) {
+            Ok(buf) => {
+                if let Some(probe) = self.nested_probe {
+                    probe.unwrapped(hit);
+                }
+                return Some(buf);
+            }
+            Err(kept) => kept,
+        };
+        let timing = self.nested_probe.map(|probe| (probe, web_time::Instant::now()));
+        let copy = (*kept).clone();
+        if let Some((probe, start)) = timing {
+            probe.cloned(key, hit, &kept, start.elapsed());
         }
-        let buf = self.shared_for_job(key, make)?;
-        Some(Arc::try_unwrap(buf).unwrap_or_else(|kept| (*kept).clone()))
+        Some(copy)
     }
 
-    fn shared_for_job(&self, key: Option<u64>, make: impl FnOnce(&Renderer<'_>) -> Option<Buf>) -> Option<Arc<Buf>> {
-        let buf = match self.cached(key) {
-            Some((buf, _)) => buf,
+    /// The flag records a lookup hit. A miss can still return another worker's buffer from `keep`.
+    fn shared_for_job(&self, key: Option<u64>, make: impl FnOnce(&Renderer<'_>) -> Option<Buf>) -> Option<(Arc<Buf>, bool)> {
+        let result = match self.cached(key) {
+            Some((buf, _)) => (buf, true),
             None => {
                 let (buf, files) = Renderer { part: None, ..*self }.recorded(key, make);
-                self.keep(key, buf?.into(), &self.unkeyed(&files)).0
+                (self.keep(key, buf?.into(), &self.unkeyed(&files)).0, false)
             }
         };
         self.note_unkeyed();
-        Some(buf)
+        Some(result)
     }
 
     /// `files` of a buffer whose key holds within this job only: it is not stored on disk, and
