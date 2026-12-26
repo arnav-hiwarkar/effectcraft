@@ -1,6 +1,8 @@
-//! Explicit realtime-10 loop recipe. A closed seed, then zero or more
+//! Pinned realtime-10 AV1 and screen HEVC loop recipes. A closed seed, then zero or more
 //! byte-proven repeats, then at most one continuous fresh tail. Never join
 //! a predicted picture from one process to a prefix from another.
+
+mod screen;
 
 use effectcraft_export::resources::{self, Grant};
 
@@ -15,7 +17,7 @@ type Restart<'a> = Box<dyn FnOnce(u32) -> Result<Encoder<'a>> + Send + 'a>;
 
 pub(super) fn validate(request: Request) -> std::result::Result<(), String> {
     if !(2..=300).contains(&request.keyint) || request.frames / request.keyint < 2 {
-        return Err("libaom loop needs at least two complete groups of 2 to 300 pictures".into());
+        return Err("encoder loop needs at least two complete groups of 2 to 300 pictures".into());
     }
     Ok(())
 }
@@ -30,13 +32,16 @@ pub(super) fn reserve(r: Request) -> std::result::Result<Option<Grant>, Hardware
     let bytes = raw.min(INPUT_BYTES as u64) as usize + 2 * PACKET_BYTES;
     resources::try_acquire(0, bytes, 0)
         .map(Some)
-        .ok_or_else(|| HardwareRefusal::Declined("insufficient memory for libaom loop replay".into()))
+        .ok_or_else(|| HardwareRefusal::Declined("insufficient memory for encoder loop replay".into()))
 }
 
 pub(super) fn wrap<'a>(job: Job<'a>, request: Request, program: PathBuf, sha256: [u8; 32], grant: Option<Grant>) -> Encoder<'a> {
     let stop = job.stop;
     let config = job.config.clone();
     let description = job.description.clone();
+    // A process restart cannot change the track's out-of-band hvcC.
+    // Keep comparing new parameter sets to the original trial.
+    let samples = job.samples.clone();
     let restart: Restart<'a> = Box::new(move |frames| {
         let stream = holds::Session::start(Request { frames, ..request }, program, sha256).map_err(Failure::Io)?;
         Ok(Box::new(Job {
@@ -45,7 +50,7 @@ pub(super) fn wrap<'a>(job: Job<'a>, request: Request, program: PathBuf, sha256:
             stop,
             description,
             den: i64::from(request.fps_den),
-            samples: Samples::new(request.provider),
+            samples,
             groups: None,
             probe: None,
             quality: None,
@@ -60,20 +65,43 @@ pub(super) fn wrap<'a>(job: Job<'a>, request: Request, program: PathBuf, sha256:
 // Adjacent holds share one picture. No digest, scene hint or sampled
 // comparison can authorize replay. Storage is private to this export.
 struct Seed {
-    pictures: Vec<Arc<I420>>,
+    pictures: Pictures,
     packets: Vec<HardwarePacket>,
     raw_left: usize,
     coded_left: usize,
 }
 
+enum Pictures {
+    Frames(Vec<Arc<I420>>),
+    Screens(screen::Screens),
+}
+
+impl Pictures {
+    fn visit<T>(&mut self, index: usize, consume: impl FnOnce(&I420) -> T) -> Option<T> {
+        match self {
+            Self::Frames(frames) => frames.get(index).map(|frame| consume(frame)),
+            Self::Screens(screens) => screens.visit(index, consume),
+        }
+    }
+}
+
 impl Seed {
     fn new(r: Request) -> Self {
         let target = u64::from(r.target_kbps) * 125 * u64::from(r.keyint) * u64::from(r.fps_den) / u64::from(r.fps_num);
-        Self { pictures: Vec::new(), packets: Vec::new(), raw_left: INPUT_BYTES, coded_left: target.min(PACKET_BYTES as u64) as usize }
+        let pictures = if r.provider == Provider::KvazaarHevcScreen {
+            Pictures::Screens(screen::Screens::default())
+        } else {
+            Pictures::Frames(Vec::new())
+        };
+        Self { pictures, packets: Vec::new(), raw_left: INPUT_BYTES, coded_left: target.min(PACKET_BYTES as u64) as usize }
     }
 
     fn remember(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> bool {
-        let picture = match self.pictures.last() {
+        let pictures = match &mut self.pictures {
+            Pictures::Screens(screens) => return screens.remember([y, u, v], &mut self.raw_left),
+            Pictures::Frames(frames) => frames,
+        };
+        let picture = match pictures.last() {
             Some(last) if same(last, y, u, v) => Arc::clone(last),
             _ => {
                 let Some(left) = self.raw_left.checked_sub(y.len() + u.len() + v.len()) else { return false };
@@ -81,7 +109,7 @@ impl Seed {
                 Arc::new(I420 { pts: 0, y: y.to_vec(), u: u.to_vec(), v: v.to_vec() })
             }
         };
-        self.pictures.push(picture);
+        pictures.push(picture);
         true
     }
 
@@ -140,7 +168,7 @@ impl<'a> Replay<'a> {
 
     fn check(&self) -> Result<()> {
         if self.ended {
-            return Err(ExportError::Encode("libaom loop session already ended".into()));
+            return Err(ExportError::Encode("encoder loop session already ended".into()));
         }
         if self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
             return Err(ExportError::Cancelled);
@@ -157,7 +185,7 @@ impl<'a> Replay<'a> {
                 || !seed.capture(&fresh, self.request.fps_den)
                 || (last && seed.packets.len() != self.request.keyint as usize))
         {
-            log::debug!(target: "effectcraft_host", "libaom seed outside input, packet or bitrate budget, encoding the rest fresh");
+            log::debug!(target: "effectcraft_host", "loop seed outside input, packet or bitrate budget, encoding the rest fresh");
             self.seed = None;
         }
         self.ready.extend(fresh);
@@ -167,17 +195,19 @@ impl<'a> Replay<'a> {
     // The caller has not seen any packets for this group. Re-submit its
     // matched prefix to the new process before handing it the changed frame.
     fn start_tail(&mut self, start: u32) -> Result<()> {
-        let restart = self.restart.take().ok_or_else(|| ExportError::Encode("libaom tail already started".into()))?;
+        let restart = self.restart.take().ok_or_else(|| ExportError::Encode("encoder tail already started".into()))?;
         self.active = restart(self.request.frames - start)?;
         self.tail_at = Some(start);
         // Drop the compressed seed before rebuilding. Delayed packets can
         // arrive on any later submit or even in finish().
-        let pictures = self.seed.take().map(|s| s.pictures).unwrap_or_default();
+        let mut pictures = self.seed.take().map(|s| s.pictures);
         self.prefix_left = self.submitted - start;
         for i in 0..self.prefix_left {
             self.check()?;
-            let frame = pictures.get(i as usize).ok_or_else(|| ExportError::Encode("missing libaom loop prefix".into()))?;
-            self.active.submit(&frame.y, &frame.u, &frame.v)?;
+            pictures
+                .as_mut()
+                .and_then(|p| p.visit(i as usize, |frame| self.active.submit(&frame.y, &frame.u, &frame.v)))
+                .ok_or_else(|| ExportError::Encode("missing loop prefix".into()))??;
             let packets = self.active.take_packets()?;
             self.append(start, packets)?;
         }
@@ -187,7 +217,7 @@ impl<'a> Replay<'a> {
     fn append(&mut self, start: u32, packets: Vec<HardwarePacket>) -> Result<()> {
         for packet in packets.iter().take(self.prefix_left as usize) {
             self.prefix_bytes = self.prefix_bytes.checked_sub(packet.data.len())
-                .ok_or_else(|| ExportError::Encode("libaom rebuilt prefix exceeds packet budget".into()))?;
+                .ok_or_else(|| ExportError::Encode("rebuilt prefix exceeds packet budget".into()))?;
             self.prefix_left -= 1;
         }
         let offset = i64::from(start) * i64::from(self.request.fps_den);
@@ -206,12 +236,13 @@ impl<'a> Replay<'a> {
         }
         let index = self.submitted % period;
         let start = self.submitted - index;
-        if let Some(seed) = &self.seed
+        if let Some(seed) = &mut self.seed
             && self.request.frames - start >= period
-            && seed.pictures.get(index as usize).is_some_and(|frame| same(frame, y, u, v))
+            && seed.pictures.visit(index as usize, |frame| same(frame, y, u, v)) == Some(true)
         {
             if index + 1 == period {
-                self.append(start, seed.packets.clone())?;
+                let packets = seed.packets.clone();
+                self.append(start, packets)?;
                 self.repeated += period;
             }
             return Ok(());
@@ -239,18 +270,18 @@ impl HardwareJob for Replay<'_> {
     }
 
     fn reorder(&self) -> u32 {
-        // The replay recipe accepts only presentation-order AV1 samples.
+        // The replay recipe accepts only presentation-order samples.
         0
     }
 
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<()> {
         self.check()?;
         if !self.ready.is_empty() {
-            return Err(ExportError::Encode("drain libaom output before submitting more pictures".into()));
+            return Err(ExportError::Encode("drain encoder output before submitting more pictures".into()));
         }
         let pixels = (self.request.width * self.request.height) as usize;
         if self.submitted >= self.request.frames || (y.len(), u.len(), v.len()) != (pixels, pixels / 4, pixels / 4) {
-            return Err(ExportError::Encode("unexpected libaom loop input".into()));
+            return Err(ExportError::Encode("unexpected encoder loop input".into()));
         }
         if let Err(error) = self.next(y, u, v) {
             // A failed drain or prefix rebuild must not leave a partial
@@ -275,13 +306,13 @@ impl HardwareJob for Replay<'_> {
         self.check()?;
         self.ended = true;
         if self.submitted != self.request.frames {
-            return Err(ExportError::Encode("libaom loop ended before the requested frame count".into()));
+            return Err(ExportError::Encode("encoder loop ended before the requested frame count".into()));
         }
         if let Some(start) = self.tail_at {
             let packets = self.active.finish()?;
             self.append(start, packets)?;
         }
-        log::info!(target: "effectcraft_host", "libaom loop replayed {} of {} pictures", self.repeated, self.submitted);
+        log::info!(target: "effectcraft_host", "{:?} loop replayed {} of {} pictures", self.request.provider, self.repeated, self.submitted);
         Ok(std::mem::take(&mut self.ready))
     }
 

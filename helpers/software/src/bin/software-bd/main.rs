@@ -41,8 +41,8 @@ impl<'a> Run<'a> {
             [helper, head, manifest] => {
                 let baseline = match helper.as_str() {
                     "aom-av1" | "aom-av1-rt10" | "aom-av1-rt10-loop" | "aom-av1-good6" => "craft-av1",
-                    "kvazaar" | "kvazaar-screen" => "craft-hevc",
-                    _ => return Err("expected aom-av1, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, kvazaar, kvazaar-screen, kvazaar-intra or kvazaar-holds"),
+                    "kvazaar" | "kvazaar-screen" | "kvazaar-screen-loop" => "craft-hevc",
+                    _ => return Err("expected aom-av1, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, kvazaar, kvazaar-screen, kvazaar-screen-loop, kvazaar-intra or kvazaar-holds"),
                 };
                 (Mode::Promotion, baseline, helper, head, manifest)
             }
@@ -54,7 +54,7 @@ impl<'a> Run<'a> {
             }
             _ => {
                 return Err(
-                    "usage: software-bd (AV1_RECIPE|kvazaar|kvazaar-screen|kvazaar-intra|kvazaar-holds|--quality BASE CANDIDATE) HEAD MANIFEST_SHA256 < results.tsv",
+                    "usage: software-bd (AV1_RECIPE|kvazaar|kvazaar-screen|kvazaar-screen-loop|kvazaar-intra|kvazaar-holds|--quality BASE CANDIDATE) HEAD MANIFEST_SHA256 < results.tsv",
                 );
             }
         };
@@ -111,7 +111,7 @@ impl Corpus {
     fn new(run: &Run<'_>) -> Self {
         let paired = (run.mode == Mode::Promotion && run.baseline == "craft-av1")
             || run.mode == Mode::Intra
-            || matches!(run.helper, "kvazaar-holds" | "kvazaar-screen");
+            || matches!(run.helper, "kvazaar-holds" | "kvazaar-screen" | "kvazaar-screen-loop");
         Self { paired, ..Self::default() }
     }
 

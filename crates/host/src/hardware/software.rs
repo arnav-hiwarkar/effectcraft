@@ -66,9 +66,9 @@ impl Software {
         let (name, digest) = api.split_once('@').map_or((api, None), |(name, digest)| (name, Some(digest)));
         let name = name.to_ascii_lowercase();
         let shared = svt::Preset::parse(&name);
-        let loop_seed = name == "aom-av1-rt10-loop";
+        let loop_seed = matches!(name.as_str(), "aom-av1-rt10-loop" | "kvazaar-screen-loop");
         if loop_seed && digest.is_none() {
-            return Some(Err("the experimental libaom loop helper requires @sha256:HEX".into()));
+            return Some(Err("the experimental loop helper requires @sha256:HEX".into()));
         }
         if (shared.is_some() || name == "svt-av1-grain8") && digest.is_none() {
             return Some(Err("the experimental SVT helper requires @sha256:HEX".into()));
@@ -89,7 +89,7 @@ impl Software {
             "aom-av1-rt10" | "aom-av1-rt10-loop" => Provider::AomAv1Realtime10,
             "aom-av1-good6" => Provider::AomAv1Good6,
             "kvazaar" => Provider::KvazaarHevcFast,
-            "kvazaar-screen" => Provider::KvazaarHevcScreen,
+            "kvazaar-screen" | "kvazaar-screen-loop" => Provider::KvazaarHevcScreen,
             "kvazaar-intra" | "kvazaar-holds" => Provider::KvazaarHevcIntra,
             "kvazaar-wpp" => Provider::KvazaarHevcWpp,
             "kvazaar-tiles" => Provider::KvazaarHevcTiles,
@@ -106,6 +106,9 @@ impl Software {
     pub fn name(&self) -> &'static str {
         if self.shared.is_some() {
             return "SVT-AV1 shared input";
+        }
+        if self.loop_seed && self.provider == Provider::KvazaarHevcScreen {
+            return "Kvazaar (experimental screen loop, bitrate history may restart, bytes may change)";
         }
         if self.loop_seed {
             return "libaom (experimental realtime 10 loop, bitrate history may restart, bytes may change)";
@@ -351,6 +354,7 @@ struct BGroups {
 }
 
 /// Annex B or IVF units to MP4 samples.
+#[derive(Clone)]
 struct Samples {
     provider: Provider,
     /// VPS, SPS and PPS, which MP4 keeps outside the samples.
