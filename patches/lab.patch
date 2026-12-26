@@ -140,10 +140,10 @@ index 0000000000..8cd103d5a6
 +}
 diff --git a/crates/video/examples/hevc_lab.rs b/crates/video/examples/hevc_lab.rs
 new file mode 100644
-index 0000000000..3be4919736
+index 0000000000..82e1f3f13a
 --- /dev/null
 +++ b/crates/video/examples/hevc_lab.rs
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,37 @@
 +//! Lab only: IN.yuv W H FRAMES QP -> speed, size and PSNR of the reconstruction.
 +use craft_video::hevc::{Encoder, EncoderConfig, Frame, RateControl};
 +fn main() {
@@ -156,26 +156,29 @@ index 0000000000..3be4919736
 +    cfg.keyint = 60;
 +    cfg.rate = RateControl::ConstantQp(qp as u8);
 +    let mut enc = Encoder::new(cfg).unwrap();
-+    let (mut bytes, mut ms, mut sq) = (0, 0.0, [0f64; 3]);
++    let (mut bytes, mut ms, mut sq, mut worst) = (0, 0.0, [0f64; 3], 0f64);
 +    for f in &frames {
 +        let (y, c) = f.split_at(w * h);
 +        let (u, v) = c.split_at(w * h / 4);
 +        let t = std::time::Instant::now();
 +        bytes += enc.encode(&Frame { y, u, v, y_stride: w, uv_stride: w / 2 }).unwrap().data.len();
 +        ms += t.elapsed().as_secs_f64() * 1e3;
++        let before = sq[0];
 +        for ((s, a), b) in sq.iter_mut().zip([y, u, v]).zip(enc.last_reconstruction().unwrap()) {
 +            *s += a.iter().zip(b).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>();
 +        }
++        worst = worst.max(sq[0] - before);
 +    }
 +    let n = frames.len() as f64;
 +    let psnr = |s: f64, px: usize| 10.0 * (255.0f64.powi(2) * px as f64 * n / s.max(1e-9)).log10();
 +    println!(
-+        "{} {qp} {:.2} {bytes} {:.3} {:.3} {:.3}",
++        "{} {qp} {:.2} {bytes} {:.3} {:.3} {:.3} {:.3}",
 +        std::env::var("LAB").unwrap_or_default() + ".",
 +        ms / n,
 +        psnr(sq[0], w * h),
 +        psnr(sq[1], w * h / 4),
-+        psnr(sq[2], w * h / 4)
++        psnr(sq[2], w * h / 4),
++        psnr(worst * n, w * h)
 +    );
 +}
 diff --git a/crates/video/examples/vp9_vp9enc_bench.rs b/crates/video/examples/vp9_vp9enc_bench.rs
