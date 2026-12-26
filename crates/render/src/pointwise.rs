@@ -107,30 +107,57 @@ pub(crate) struct Channels {
     levels: f32,
     ramp: Vec<Px>,
     clear: Px,
+    // Offsets of sampled translucent byte ramps. Zero means absent.
+    partial: Vec<u16>,
 }
 
 impl Channels {
-    fn new(pipe: Pipe, steps: &[FxStep], pixels: usize) -> Option<Self> {
+    /// Sample only to decide which ramps to build. A missing alpha is a
+    /// cache miss, never an approximation. Limit extra queries to 1/16 of
+    /// the input and at most 32,639 (all valid translucent byte pairs).
+    pub(crate) fn alphas<P>(pixels: &[P], code: impl Fn(&P) -> u8) -> Vec<u8> {
+        let mut counts = [0usize; 256];
+        let stride = pixels.len().div_ceil(1024).max(1);
+        for p in pixels.iter().step_by(stride) {
+            counts[code(p) as usize] += 1;
+        }
+        (1..255u8).filter(|&a| counts[a as usize] * stride >= (a as usize + 1) * 16).collect()
+    }
+
+    fn new(pipe: Pipe, steps: &[FxStep], pixels: usize, alphas: &[u8]) -> Option<Self> {
         if !steps.iter().all(independent) {
             return None;
         }
-        Self::build(pipe, pixels, |data| evaluate(pipe, steps, data))
+        Self::build(pipe, pixels, alphas, |data| evaluate(pipe, steps, data))
     }
 
-    pub(crate) fn build(pipe: Pipe, pixels: usize, run: impl FnOnce(Vec<Px>) -> Vec<Px>) -> Option<Self> {
+    pub(crate) fn build(pipe: Pipe, pixels: usize, alphas: &[u8], run: impl FnOnce(Vec<Px>) -> Vec<Px>) -> Option<Self> {
         let levels = pipe.levels?;
         if pixels < 16 * (levels as usize + 1) {
             return None;
         }
-        let mut data = Vec::with_capacity(levels as usize + 2);
+        let alphas = if levels == 255.0 { alphas } else { &[] };
+        let extra: usize = alphas.iter().map(|&a| a as usize + 1).sum();
+        let mut data = Vec::with_capacity(levels as usize + 2 + extra);
         data.extend((0..=levels as usize).map(|n| {
             let v = n as f32 * (1.0 / levels);
             [v, v, v, 1.0]
         }));
+        let mut partial = if alphas.is_empty() { Vec::new() } else { vec![0; 256] };
+        for &a in alphas {
+            partial[a as usize] = data.len() as u16;
+            data.extend((0..=a).map(|n| effectcraft_raster::expand_u8([n, n, n, a])));
+        }
         data.push([0.0; 4]);
         let mut ramp = run(data);
         let clear = ramp.pop()?;
-        Some(Self { levels, ramp, clear })
+        Some(Self { levels, ramp, clear, partial })
+    }
+
+    fn partial_indices(&self, p: [u8; 4]) -> Option<[usize; 3]> {
+        let [r, g, b, a] = p.map(usize::from);
+        let base = *self.partial.get(a)? as usize;
+        (base != 0 && r.max(g).max(b) <= a).then_some([base + r, base + g, base + b])
     }
 
     pub(crate) fn map_floats(&self, pixels: &mut [Px], fallback: impl Fn(&mut [Px]) + Sync) {
@@ -144,10 +171,11 @@ impl Channels {
         let ramp: Vec<_> = self.ramp.iter().copied().map(quantize_px_u8).collect();
         let clear = quantize_px_u8(self.clear);
         let get = |p: [u8; 4]| {
-            if p[3] != 255 {
-                return (p == [0; 4]).then_some(clear);
-            }
-            let [r, g, b, _] = p.map(usize::from);
+            let [r, g, b] = match p[3] {
+                255 => [p[0], p[1], p[2]].map(usize::from),
+                0 => return (p == [0; 4]).then_some(clear),
+                _ => self.partial_indices(p)?,
+            };
             Some([ramp[r][0], ramp[g][1], ramp[b][2], ramp[r][3]])
         };
         pixels.par_chunks_mut(32 * 1024).for_each(|chunk| map_pixels(chunk, get, &fallback));
@@ -156,7 +184,15 @@ impl Channels {
     #[inline]
     fn get(&self, p: Px) -> Option<Px> {
         if p[3] != 1.0 {
-            return (p.map(f32::to_bits) == [0; 4]).then_some(self.clear);
+            if p[3] == 0.0 || self.partial.is_empty() {
+                return (p.map(f32::to_bits) == [0; 4]).then_some(self.clear);
+            }
+            let codes = p.map(|v| (v * 255.0 + 0.5) as u8);
+            let [r, g, b] = self.partial_indices(codes)?;
+            if effectcraft_raster::expand_u8(codes).map(f32::to_bits) != p.map(f32::to_bits) {
+                return None;
+            }
+            return Some([self.ramp[r][0], self.ramp[g][1], self.ramp[b][2], self.ramp[r][3]]);
         }
         // An effect can follow a mask or resample. Never round its input
         // early, even by one ulp. The bit check rejects NaN and infinities too.
@@ -249,7 +285,7 @@ fn reduces(step: &FxStep) -> bool {
     )
 }
 
-fn stages<'a>(pipe: Pipe, steps: &'a [FxStep<'a>], pixels: usize) -> Vec<Stage<'a>> {
+fn stages<'a>(pipe: Pipe, steps: &'a [FxStep<'a>], pixels: &[Px]) -> Vec<Stage<'a>> {
     let mut stages = Vec::new();
     let mut start = 0;
     // Bound the total ramp storage, including on very deep 16 bpc stacks.
@@ -261,7 +297,8 @@ fn stages<'a>(pipe: Pipe, steps: &'a [FxStep<'a>], pixels: usize) -> Vec<Stage<'
             && independent(&steps[i])
         {
             let end = i + steps[i..].iter().take_while(|s| independent(s)).count();
-            if let Some(table) = Channels::new(pipe, &steps[i..end], pixels) {
+            let alphas = if i == 0 && levels == 255.0 && pixels.len() >= 4096 { Channels::alphas(pixels, |p| (p[3] * 255.0 + 0.5) as u8) } else { Vec::new() };
+            if let Some(table) = Channels::new(pipe, &steps[i..end], pixels.len(), &alphas) {
                 if start < i {
                     stages.push(Stage { steps: &steps[start..i], table: None });
                 }
@@ -304,8 +341,8 @@ pub(crate) fn apply(pipe: Pipe, steps: &[FxStep], mut buf: Buf) -> Buf {
     // At most one extra palette scan. Don't break up a table just to
     // re-index colours already handled in constant time.
     let split = steps.iter().position(reduces).map(|i| i + 1).filter(|&i| steps.len() - i >= 2 && !steps[i..].iter().all(independent)).unwrap_or(steps.len());
-    let head = stages(pipe, &steps[..split], pixels.len());
-    let tail = stages(pipe, &steps[split..], pixels.len());
+    let head = stages(pipe, &steps[..split], pixels);
+    let tail = stages(pipe, &steps[split..], pixels);
     pixels.par_chunks_mut(32 * 1024).for_each(|chunk| {
         run_stages(pipe, &head, chunk);
         if !tail.is_empty() {
@@ -341,7 +378,7 @@ mod tests {
                 }
                 let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [1.0; 2], seed: 0, adjustment: false, env: Default::default() };
                 let steps = [FxStep { spec, ctx }];
-                if let Some(table) = Channels::new(pipe, &steps, 8192) {
+                if let Some(table) = Channels::new(pipe, &steps, 8192, &[]) {
                     let want = evaluate(pipe, &steps, data.clone());
                     assert!(data.iter().zip(want).all(|(p, q)| table.get(*p) == Some(q)), "{} channel {channel}", spec.id);
                 }
@@ -380,7 +417,7 @@ mod tests {
             let mut project = Project::default();
             project.settings.bit_depth = depth;
             let pipe = Pipe::of(&project.settings);
-            let table = Channels::new(pipe, &steps, 1 << 20).unwrap();
+            let table = Channels::new(pipe, &steps, 1 << 20, &[]).unwrap();
             let n = table.levels as usize;
             let code = |i: usize| (i % (n + 1)) as f32 * (1.0 / table.levels);
             let mut data: Vec<_> = (0..=n).map(|i| [code(i), code(i * 19), code(i * 47), 1.0]).collect();
@@ -390,6 +427,18 @@ mod tests {
             assert!(table.get([f32::INFINITY, f32::NAN, -1.0, 1.0]).is_none());
             assert!(table.get([code(7).next_up(), 0.0, 0.0, 1.0]).is_none());
             if depth == BitDepth::Bpc8 {
+                // Every valid premultiplied component/alpha pair, with
+                // different components so a channel mix-up is visible.
+                let alphas: Vec<_> = (1..255u8).collect();
+                let partial = Channels::new(pipe, &steps[..5], 1 << 20, &alphas).unwrap();
+                let mut pairs: Vec<_> = alphas.into_iter().flat_map(|a| (0..=a).map(move |n| [n, a - n, n / 2, a])).collect();
+                let inputs: Vec<_> = pairs.iter().copied().map(effectcraft_raster::expand_u8).collect();
+                let expected = evaluate(pipe, &steps[..5], inputs.clone());
+                assert!(inputs.iter().zip(&expected).all(|(p, q)| partial.get(*p) == Some(*q)));
+                assert!(partial.get(effectcraft_raster::expand_u8([55, 0, 0, 54])).is_none());
+                partial.map_bytes(&mut pairs, |_| panic!("valid premultiplied pair missed"));
+                assert!(pairs.into_iter().map(effectcraft_raster::expand_u8).eq(expected));
+
                 let mut bytes: Vec<_> = data.iter().copied().map(effectcraft_raster::quantize_px_u8).collect();
                 bytes.insert(17, [1, 27, 33, 54]);
                 let want = evaluate(pipe, &steps, bytes.iter().copied().map(effectcraft_raster::expand_u8).collect());

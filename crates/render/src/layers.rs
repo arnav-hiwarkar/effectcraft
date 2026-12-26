@@ -953,7 +953,15 @@ impl<'a> Renderer<'a> {
             }
         }
         let count = (canvas.width as usize).saturating_mul(canvas.height as usize);
-        let Some(table) = Channels::build(self.pipe, count, |mut data| {
+        let alphas = if self.pipe.levels == Some(255.0) && count >= 4096 {
+            match canvas.bytes() {
+                Some(px) => Channels::alphas(px, |p| p[3]),
+                None => Channels::alphas(&canvas.image().data, |p| (p[3] * 255.0 + 0.5) as u8),
+            }
+        } else {
+            Vec::new()
+        };
+        let Some(table) = Channels::build(self.pipe, count, &alphas, |mut data| {
             let n = data.len();
             for &(layer, opacity) in run {
                 self.adjust_band(ctx, layer, &mut data, Band { stride: n, cols: 0..n, offset: [0.0; 2], matte: None }, opacity);
