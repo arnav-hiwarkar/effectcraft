@@ -2,10 +2,10 @@
 //! ordinary viewer disk entries do not prove which compositor ran, or whether
 //! conversion to display bytes was lossless. Never admit one from disk.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 
-use effectcraft_project::{BitDepth, Comp, GroupKind, ItemId, ItemKind, LayerSource, Project, ProjectSettings, Solid};
+use effectcraft_project::{BitDepth, Comp, FrameBlend, GroupKind, ItemId, ItemKind, LayerSource, Project, ProjectSettings, Solid};
 use effectcraft_raster::{Image, Pack, expand_u8};
 use effectcraft_time::Tick;
 use rayon::prelude::*;
@@ -14,6 +14,8 @@ use crate::color::PxRect;
 use crate::{RenderOpts, Renderer};
 
 const MAX_FRAMES: usize = 1024;
+const MAX_LAYER_VISITS: usize = 512;
+const MAX_NESTING: usize = 8;
 
 // Weak ownership leaves the existing viewer in charge of pixel lifetime.
 // The callback abstracts over the frontend's image type, with no UI dependency.
@@ -41,6 +43,8 @@ pub struct PreviewCache(Mutex<Option<Series>>);
 struct Series {
     id: ItemId,
     comp: Weak<Comp>,
+    nested: BTreeMap<ItemId, Weak<Comp>>,
+    nested_switches: bool,
     settings: ProjectSettings,
     solids: Vec<(ItemId, Solid)>,
     frames: VecDeque<(Tick, BorrowPixels)>,
@@ -53,45 +57,83 @@ fn solid(project: &Project, id: ItemId) -> Option<&Solid> {
 }
 
 impl Series {
-    fn new(project: &Project, id: ItemId, comp: &Arc<Comp>) -> Option<Self> {
-        // Keep the proof small even for a hostile project. Only built-in
-        // effects with no media, font, model or host dependencies.
-        if comp.layers.len() > 512 || comp.essential.is_some() || project.settings.comment.len() > 4096 {
+    fn new(r: &Renderer, id: ItemId, comp: &Arc<Comp>) -> Option<Self> {
+        let project = r.project;
+        if project.settings.comment.len() > 4096 {
             return None;
         }
         let mut solids = Vec::new();
-        for layer in &comp.layers {
-            match layer.source {
-                LayerSource::Solid { item } => solids.push((item, solid(project, item)?.clone())),
-                LayerSource::Shape | LayerSource::Null => {}
-                _ => return None,
-            }
-            if layer.switches.guide || layer.is_3d() || crate::cache::has_expression(&layer.props) {
+        let mut nested = BTreeMap::new();
+        // Bound the expanded work including repeated instances. A cyclic path
+        // necessarily runs out of depth or visits. Never render a child alone:
+        // its time, quality and shutter can all depend on the enclosing comp.
+        let mut pending = vec![(comp.clone(), 0)];
+        let mut remaining = MAX_LAYER_VISITS;
+        while let Some((current, depth)) = pending.pop() {
+            remaining = remaining.checked_sub(current.layers.len())?;
+            if current.essential.is_some() {
                 return None;
             }
-            if let Some(fx) = layer.effects()
-                && !fx.groups().all(|g| {
-                    matches!(&g.kind, GroupKind::Effect { effect } if matches!(effect.as_str(),
-                        "ec.blur.gaussian" | "ec.blur.fastbox" | "ec.stylize.glow" | "ec.perspective.dropshadow"))
-                })
-            {
-                return None;
+            for layer in &current.layers {
+                match layer.source {
+                    LayerSource::Solid { item } => solids.push((item, solid(project, item)?.clone())),
+                    LayerSource::Shape | LayerSource::Null => {}
+                    LayerSource::Comp { item } => {
+                        if depth >= MAX_NESTING
+                            || layer.switches.collapse
+                            || layer.switches.frame_blend != FrameBlend::Off
+                            || crate::fx_host::has_essential_overrides(layer)
+                            || project.item(item)?.proxy.is_some()
+                        {
+                            return None;
+                        }
+                        let child = project.comp_arc(item)?;
+                        nested.insert(item, Arc::downgrade(&child));
+                        pending.push((child, depth + 1));
+                    }
+                    _ => return None,
+                }
+                if layer.switches.guide || layer.is_3d() || crate::cache::has_expression(&layer.props) {
+                    return None;
+                }
+                if let Some(fx) = layer.effects()
+                    && !fx.groups().all(|g| {
+                        matches!(&g.kind, GroupKind::Effect { effect } if matches!(effect.as_str(),
+                            "ec.blur.gaussian" | "ec.blur.fastbox" | "ec.stylize.glow" | "ec.perspective.dropshadow"))
+                    })
+                {
+                    return None;
+                }
             }
         }
-        Some(Self { id, comp: Arc::downgrade(comp), settings: project.settings.clone(), solids, frames: VecDeque::new() })
+        Some(Self {
+            id,
+            comp: Arc::downgrade(comp),
+            nested,
+            nested_switches: r.opts.nested_switches,
+            settings: project.settings.clone(),
+            solids,
+            frames: VecDeque::new(),
+        })
     }
 
-    fn matches(&self, project: &Project, id: ItemId, comp: &Arc<Comp>) -> bool {
+    fn matches(&self, project: &Project, id: ItemId, comp: &Arc<Comp>, nested_switches: bool) -> bool {
         self.id == id
             && self.comp.upgrade().is_some_and(|old| Arc::ptr_eq(&old, comp))
             && self.settings == project.settings
+            && (self.nested.is_empty() || self.nested_switches == nested_switches)
+            && self.nested.iter().all(|(&id, old)| {
+                let Some(item) = project.item(id) else { return false };
+                let ItemKind::Comp(child) = &item.kind else { return false };
+                item.proxy.is_none() && old.upgrade().is_some_and(|old| Arc::ptr_eq(&old, child))
+            })
             && self.solids.iter().all(|(id, value)| solid(project, *id) == Some(value))
     }
 }
 
 fn eligible(r: &Renderer, id: ItemId) -> Option<Arc<Comp>> {
-    // No guides, proxies, nested comps or draft rendering in this domain.
-    // Viewer and output can therefore disagree on those switches.
+    // No guides, proxies or 3D layers in this domain. Check nested
+    // switch inheritance separately for series with precomps.
     let RenderOpts {
         scale,
         motion_blur: true,
@@ -136,7 +178,7 @@ impl PreviewCache {
         bytes: fn(&T) -> &[u8],
     ) -> Option<Arc<T>> {
         let comp = eligible(r, id)?;
-        let series = Series::new(r.project, id, &comp)?;
+        let series = Series::new(r, id, &comp)?;
         let log = r.reads?;
         let mut cpu = r.with_accel(None);
         cpu.software_preview = true;
@@ -166,7 +208,7 @@ impl PreviewCache {
         let weak = Arc::downgrade(viewer);
         let borrow: BorrowPixels = Arc::new(move || -> Option<Pixels> { Some(Box::new(Viewer(weak.upgrade()?, bytes))) });
         let Ok(mut slot) = self.0.lock() else { return };
-        if slot.as_ref().is_none_or(|s| !s.matches(project, series.id, &comp)) {
+        if slot.as_ref().is_none_or(|s| !s.matches(project, series.id, &comp, series.nested_switches)) {
             *slot = Some(series);
         }
         let Some(s) = slot.as_mut() else { return };
@@ -184,7 +226,7 @@ impl PreviewCache {
         let comp = eligible(r, id)?;
         let borrow = {
             let slot = self.0.lock().ok()?;
-            let s = slot.as_ref().filter(|s| s.matches(r.project, id, &comp))?;
+            let s = slot.as_ref().filter(|s| s.matches(r.project, id, &comp, r.opts.nested_switches))?;
             Arc::clone(&s.frames.iter().rev().find(|(tick, _)| *tick == t)?.1)
         };
         let pixels = borrow()?;
@@ -274,6 +316,68 @@ mod tests {
         assert!(cache.get(&export, id, Tick::ZERO).is_none());
     }
 
+    fn wrap(project: &mut Project, item: ItemId) -> ItemId {
+        let mut comp = Comp::new(17, 13, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let layer = build::layer(project, &comp, "Instance", LayerSource::Comp { item }, (17, 13), None);
+        comp.layers.push(layer);
+        project.add_item("Wrapper", Label::Red, None, ItemKind::Comp(comp.into()))
+    }
+
+    #[test]
+    fn a_nested_preview_requires_every_generated_input_and_inherited_switch() {
+        use effectcraft_keyframe::{Keyframe, Value};
+
+        let (mut project, leaf, paint) = artwork();
+        let t = FrameRate::FPS_25.tick_of(5);
+        project.comp_mut(leaf).unwrap().layers[0].props.prop_mut("transform/opacity").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(t, Value::Scalar(50.0))];
+        let child = wrap(&mut project, leaf);
+        let root = wrap(&mut project, child);
+        let cache = PreviewCache::default();
+        let reads = ReadLog::new();
+        let mut r = Renderer::new(&project, &NoFootage, RenderOpts::default());
+        r.reads = Some(&reads);
+        let convert = |img: &Image| Arc::new(img.packed(Pack::Premultiplied));
+        let live = cache.render(&r, root, t, convert, Vec::as_slice).unwrap();
+        let hit = |p: &Project| cache.get(&Renderer::new(p, &NoFootage, r.opts), root, t);
+        let expected = r.comp_frame(root, t);
+        assert_ne!(expected.data, r.comp_frame(root, Tick::ZERO).data);
+        assert_eq!(hit(&project.clone()).unwrap().expanded().data, expected.data);
+        assert!(cache.get(&r, root, Tick::ZERO).is_none());
+        let opts = RenderOpts { nested_switches: !r.opts.nested_switches, ..r.opts };
+        assert!(cache.get(&Renderer::new(&project, &NoFootage, opts), root, t).is_none());
+
+        for id in [child, leaf] {
+            let mut edited = project.clone();
+            edited.comp_mut(id).unwrap().layers.clear();
+            assert!(Arc::ptr_eq(&project.comp_arc(root).unwrap(), &edited.comp_arc(root).unwrap()));
+            assert!(hit(&edited).is_none());
+        }
+        let mut edited = project.clone();
+        let ItemKind::Solid(s) = &mut edited.item_mut(paint).unwrap().kind else { panic!() };
+        s.color[2] = 1.0;
+        assert!(hit(&edited).is_none());
+        drop(live);
+        assert!(hit(&project).is_none());
+    }
+
+    #[test]
+    fn nested_proof_rejects_external_leaves_cycles_and_instance_changes() {
+        let (mut project, leaf, item) = artwork();
+        let root = wrap(&mut project, leaf);
+        let rejected = |p: &Project| {
+            let r = Renderer::new(p, &NoFootage, RenderOpts::default());
+            assert!(Series::new(&r, root, &p.comp_arc(root).unwrap()).is_none());
+        };
+        let mut collapsed = project.clone();
+        collapsed.comp_mut(root).unwrap().layers[0].switches.collapse = true;
+        rejected(&collapsed);
+        for source in [LayerSource::Text, LayerSource::Footage { item }, LayerSource::Comp { item: root }] {
+            project.comp_mut(leaf).unwrap().layers[0].source = source;
+            rejected(&project);
+        }
+    }
+
     #[test]
     fn viewer_only_or_external_sources_cannot_seed_export() {
         let (mut project, id, item) = artwork();
@@ -324,7 +428,7 @@ mod tests {
         assert!(!hit(&project, r.opts));
         let mut changed = image.clone();
         changed.data[0][0] += 0.0001;
-        let series = Series::new(&project, id, &project.comp_arc(id).unwrap()).unwrap();
+        let series = Series::new(&r, id, &project.comp_arc(id).unwrap()).unwrap();
         cache.offer(series, &project, Tick::ZERO, &changed, &viewer, Vec::as_slice);
         assert!(!hit(&project, r.opts));
         log.mark_partial();
