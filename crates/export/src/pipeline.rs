@@ -1089,6 +1089,10 @@ impl<'a> Cx<'a> {
         self.packed_with(r, t, to, |_| None).unwrap_or_else(std::convert::identity)
     }
 
+    fn packed_region(&self, r: &Renderer, t: Tick, rect: PxRect, to: Pack) -> Vec<u8> {
+        self.preview(r, t).and_then(|hit| hit.packed_region(rect, to)).unwrap_or_else(|| r.comp_region_packed(self.job.comp, t, rect, to))
+    }
+
     /// A frame at `t`, and whether the CPU rendered it because the GPU was lost meanwhile.
     async fn render_at(&self, t: Tick, on: crate::JobRenderer, reads: Option<&ReadLog>) -> (Image, bool) {
         let mut r = self.renderer_on(on);
@@ -1351,7 +1355,7 @@ impl<'a> Cx<'a> {
                 Some(rect) => {
                     let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
                     let t = time(k)?;
-                    Some(logged(k, &|r| Err(r.comp_region_packed(self.job.comp, t, rect, self.pack(comp, channels)))))
+                    Some(logged(k, &|r| Err(self.packed_region(r, t, rect, self.pack(comp, channels)))))
                 }
                 None => Some(match time(k) {
                     Some(t) => {

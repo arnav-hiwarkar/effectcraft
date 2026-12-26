@@ -10,13 +10,15 @@ use effectcraft_raster::{Image, Pack, expand_u8};
 use effectcraft_time::Tick;
 use rayon::prelude::*;
 
+use crate::color::PxRect;
 use crate::{RenderOpts, Renderer};
 
 const MAX_FRAMES: usize = 1024;
 
 // Weak ownership leaves the existing viewer in charge of pixel lifetime.
 // The callback abstracts over the frontend's image type, with no UI dependency.
-type BorrowPixels = Arc<dyn Fn() -> Option<Box<dyn AsRef<[u8]> + Send + Sync>> + Send + Sync>;
+type Pixels = Box<dyn AsRef<[u8]> + Send + Sync>;
+type BorrowPixels = Arc<dyn Fn() -> Option<Pixels> + Send + Sync>;
 
 struct Viewer<T>(Arc<T>, fn(&T) -> &[u8]);
 
@@ -30,7 +32,7 @@ impl<T> AsRef<[u8]> for Viewer<T> {
 pub struct PreviewFrame {
     width: u32,
     height: u32,
-    pixels: Box<dyn AsRef<[u8]> + Send + Sync>,
+    pixels: Pixels,
 }
 
 #[derive(Default)]
@@ -91,7 +93,7 @@ fn eligible(r: &Renderer, id: ItemId) -> Option<Arc<Comp>> {
     // No guides, proxies, nested comps or draft rendering in this domain.
     // Viewer and output can therefore disagree on those switches.
     let RenderOpts {
-        scale: 1.0,
+        scale,
         motion_blur: true,
         guides: _,
         draft: false,
@@ -107,6 +109,9 @@ fn eligible(r: &Renderer, id: ItemId) -> Option<Arc<Comp>> {
     else {
         return None;
     };
+    if scale != 1.0 || r.depth != 0 || r.clip.is_some() || r.part.is_some() || r.profile.is_some() {
+        return None;
+    }
     if r.active_accel().is_some() || r.project.settings.bit_depth != BitDepth::Bpc8 || r.project.item(id)?.proxy.is_some() {
         return None;
     }
@@ -159,7 +164,7 @@ impl PreviewCache {
             return;
         }
         let weak = Arc::downgrade(viewer);
-        let borrow: BorrowPixels = Arc::new(move || Some(Box::new(Viewer(weak.upgrade()?, bytes))));
+        let borrow: BorrowPixels = Arc::new(move || -> Option<Pixels> { Some(Box::new(Viewer(weak.upgrade()?, bytes))) });
         let Ok(mut slot) = self.0.lock() else { return };
         if slot.as_ref().is_none_or(|s| !s.matches(project, series.id, &comp)) {
             *slot = Some(series);
@@ -182,7 +187,9 @@ impl PreviewCache {
             let s = slot.as_ref().filter(|s| s.matches(r.project, id, &comp))?;
             Arc::clone(&s.frames.iter().rev().find(|(tick, _)| *tick == t)?.1)
         };
-        Some(PreviewFrame { width: comp.width, height: comp.height, pixels: borrow()? })
+        let pixels = borrow()?;
+        let len = (comp.width as usize).checked_mul(comp.height as usize)?.checked_mul(4)?;
+        (pixels.as_ref().as_ref().len() == len).then_some(PreviewFrame { width: comp.width, height: comp.height, pixels })
     }
 }
 
@@ -198,6 +205,24 @@ impl PreviewFrame {
         let mut rgba = self.pixels.as_ref().as_ref().to_vec();
         rgba.as_chunks_mut::<4>().0.par_chunks_mut(4096).for_each(|chunk| to.convert(chunk));
         rgba
+    }
+
+    /// Extract just the requested damage rectangle. The rest of the frame
+    /// stays in the viewer, including for an odd origin or odd row stride.
+    pub fn packed_region(&self, rect: PxRect, to: Pack) -> Option<Vec<u8>> {
+        if !rect.within(self.width, self.height) || rect.x0 == rect.x1 || rect.y0 == rect.y1 {
+            return None;
+        }
+        let stride = self.width as usize * 4;
+        let row = (rect.x1 - rect.x0) as usize * 4;
+        let mut part = Vec::with_capacity(row * (rect.y1 - rect.y0) as usize);
+        let bytes = self.pixels.as_ref().as_ref();
+        for y in rect.y0..rect.y1 {
+            let start = y as usize * stride + rect.x0 as usize * 4;
+            part.extend_from_slice(bytes.get(start..start + row)?);
+        }
+        part.as_chunks_mut::<4>().0.par_chunks_mut(4096).for_each(|chunk| to.convert(chunk));
+        Some(part)
     }
 }
 
@@ -239,11 +264,34 @@ mod tests {
         assert_eq!(hit.expanded().data, image.data);
         for to in [Pack::Premultiplied, Pack::Straight, Pack::Over([0.2, 0.7, 0.9]), Pack::Alpha] {
             assert_eq!(hit.packed(to), image.packed(to));
+            let rect = PxRect { x0: 3, y0: 1, x1: 14, y1: 10 };
+            assert_eq!(hit.packed_region(rect, to).unwrap(), image.crop(3, 1, 11, 9).packed(to));
+            assert!(hit.packed_region(PxRect { x1: image.width + 1, ..rect }, to).is_none());
         }
         assert!(cache.get(&export, id, Tick(1)).is_none());
         drop(hit);
         drop(viewer);
         assert!(cache.get(&export, id, Tick::ZERO).is_none());
+    }
+
+    #[test]
+    fn viewer_only_or_external_sources_cannot_seed_export() {
+        let (mut project, id, item) = artwork();
+        let cache = PreviewCache::default();
+        let rejected = |p: &Project| {
+            let log = ReadLog::new();
+            let mut r = Renderer::new(p, &NoFootage, RenderOpts { guides: true, ..Default::default() });
+            r.reads = Some(&log);
+            let convert = |_: &Image| -> Arc<Vec<u8>> { panic!("should decline before drawing") };
+            assert!(cache.render(&r, id, Tick::ZERO, convert, Vec::as_slice).is_none());
+        };
+        project.comp_mut(id).unwrap().layers[0].switches.guide = true;
+        rejected(&project);
+        project.comp_mut(id).unwrap().layers[0].switches.guide = false;
+        for source in [LayerSource::Text, LayerSource::Footage { item }, LayerSource::Comp { item }] {
+            project.comp_mut(id).unwrap().layers[0].source = source;
+            rejected(&project);
+        }
     }
 
     #[test]
