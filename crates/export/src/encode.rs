@@ -1220,7 +1220,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let plan = if brand == Brand::Mov {
         StreamPlan::independent(total)
     } else if even {
-        StreamPlan::even(keyint, total, rate.den)
+        StreamPlan::even(keyint, total, rate.den, gops.first().media_start().unwrap_or(0))
     } else {
         StreamPlan::mp4(job.output, keyint, total)
     };
