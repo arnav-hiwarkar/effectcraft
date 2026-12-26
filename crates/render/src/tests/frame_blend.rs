@@ -29,6 +29,67 @@ fn frame_mix_weights_for_24_to_30_conform() {
     }
 }
 
+#[test]
+fn rejected_blends_keep_their_allocation_and_races_keep_their_pixels() {
+    use crate::{LayerCache, NoFootage};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let project = Project::default();
+    let cache = LayerCache::new(1 << 20);
+    let gate = Arc::new(AtomicBool::new(true));
+    cache.set_gate(Some(gate.clone()));
+    let mut renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+    renderer.cache = Some(&cache);
+    let files = Arc::default();
+    let offer = |v| {
+        let img = Image::filled(13, 7, [v; 4]);
+        let before = img.data.as_ptr();
+        let returned = renderer.retain_blend(Some(17), img, &files);
+        assert_eq!(returned.get(0, 0), [v; 4]);
+        returned.data.as_ptr() == before
+    };
+    assert!(offer(0.1), "readback gate refused storage");
+    assert!(!cache.holds(17));
+    gate.store(false, Ordering::Relaxed);
+    assert!(!offer(0.2), "the cache and caller now need independent pixels");
+    assert!(offer(0.3), "another producer already supplied the cache");
+    assert_eq!(renderer.cached(Some(17)).unwrap().0.img.get(0, 0), [0.2; 4]);
+}
+
+#[test]
+fn field_interpretation_follows_interpolation_in_premultiplied_space() {
+    use crate::frames::{field_with, interpretation};
+    use effectcraft_color::ColorSpace;
+
+    let f = Footage { linear_light: true, preserve_rgb: false, invert_alpha: true, ..Default::default() };
+    let space = ColorSpace::Srgb;
+    let mut img = Image::new(7, 5);
+    for (i, p) in img.data.iter_mut().enumerate() {
+        let a = (i % 5) as f32 / 4.0;
+        *p = [a * (i as f32 / 30.0), a * 0.4, a * 0.7, a];
+    }
+    for parity in [0, 1] {
+        let got = field_with(&img, parity, interpretation(&f, space));
+        for y in 0..5usize {
+            for x in 0..7usize {
+                let at = |row: usize| img.data[row * 7 + x];
+                let p = if y % 2 == parity {
+                    at(y)
+                } else if y == 0 {
+                    at(1)
+                } else if y == 4 {
+                    at(3)
+                } else {
+                    std::array::from_fn(|c| (at(y - 1)[c] + at(y + 1)[c]) * 0.5)
+                };
+                let alpha = 1.0 - p[3];
+                let rgb = [p[0], p[1], p[2]].map(|v| space.encode(if p[3] > 1e-6 { v / p[3] } else { 0.0 }) * alpha);
+                assert_eq!(got.data[y * 7 + x], [rgb[0], rgb[1], rgb[2], alpha]);
+            }
+        }
+    }
+}
+
 /// Footage whose frame `i` is a flat grey of `i / 10` (24 fps), or a textured pattern moving
 /// 6 px right per frame.
 struct Frames {
