@@ -1,0 +1,28 @@
+    12.01%  lab      lab                [.] craft_video::hevc::encode::frame::satd_strip
+     6.60%  lab      lab                [.] craft_video::hevc::encode::transform::inverse
+     6.54%  lab      lab                [.] <craft_video::hevc::encode::me::MeRef>::sad::<<craft_video::hevc::encode::frame::FrameCoder>::motion_search::{closure#2}::{closure#1}>
+     6.24%  lab      lab                [.] craft_video::hevc::encode::transform::forward
+     5.41%  lab      lab                [.] craft_video::hevc::encode::inter::mc_luma
+     4.76%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::code_tb
+     4.46%  lab      lab                [.] craft_video::hevc::encode::intra::predict
+     4.16%  lab      lab                [.] craft_video::hevc::encode::me::half_samples
+     3.69%  lab      lab                [.] <craft_video::hevc::encode::me::MeRef>::approx_pred
+     2.85%  lab      lab                [.] hevc_lab::main
+     2.44%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::try_mode
+     2.26%  lab      lab                [.] craft_video::hevc::encode::transform::quantize
+     1.78%  lab      lab                [.] craft_video::hevc::encode::inter::mc_chroma
+     1.43%  lab      lab                [.] craft_video::hevc::encode::inter::put_uni
+     1.43%  lab      libc.so.6          [.] 0x00000000001a1653
+     1.37%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::decide
+     1.31%  lab      [kernel.kallsyms]  [k] __schedule
+     1.19%  lab      lab                [.] <alloc::vec::Vec<u16> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<u16, core::iter::adapters::copied::Copied<core::iter::adapters::flatten::FlatMap<core::iter::adapters::take::Take<core::slice::iter::Chunks<u16>>, &[u16], <craft_video::hevc::encode::Encoder>::last_reconstruction::{closure#0}::{closure#0}>>>>::from_iter
+     1.13%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::search_intra_mode::{closure#0}
+     1.07%  lab      lab                [.] craft_video::hevc::encode::frame::residual_coding::<craft_video::hevc::encode::cabac::Estimator>
+     1.07%  lab      lab                [.] craft_video::hevc::encode::transform::sign_hiding
+     1.07%  lab      libc.so.6          [.] 0x00000000001a1644
+     0.95%  lab      lab                [.] core::array::try_from_fn::<core::ops::try_trait::NeverShortCircuit<i32>, 16, <core::ops::try_trait::NeverShortCircuit<i32>>::wrap_mut_1<usize, craft_video::hevc::encode::frame::residual_coding<craft_video::hevc::encode::cabac::CabacEncoder>::{closure#0}::{closure#1}>::{closure#0}>
+     0.83%  lab      [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore
+     0.83%  lab      lab                [.] <craft_video::hevc::encode::Encoder>::encode_at
+     0.83%  lab      lab                [.] craft_video::hevc::encode::transform::dequantize
+
+
