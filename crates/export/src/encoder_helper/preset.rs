@@ -1,5 +1,5 @@
 //! Initial speed and quality ladders. Native numbers are settings, not measured
-//! equivalences. Calibrate on demo and moving sweeps before claiming a gain.
+//! equivalences. Calibrate across the full [`super::corpus`] before claiming a gain.
 
 use super::{Backend, MAX_CRF, MAX_PRESET};
 
