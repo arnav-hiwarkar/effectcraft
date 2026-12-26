@@ -377,10 +377,8 @@ fn file_targets<'a>(
         && !job.settings.skip_existing
         && !options.staged_timeline
         && options.hardware.is_none()
-        // Cached MP4 samples also reach the packet muxes. A ladder needs
-        // actual source images, which a cached WebM leader can skip.
-        // Audio-only jobs never read encoded video from the attached cache.
-        && (options.kept.is_none() || job.output.format == OutputFormat::Av1 || job.output.format.is_audio_only())
+        // The WebM ladder restricts retained jobs to exact video matches.
+        && (options.kept.is_none() || matches!(job.output.format, OutputFormat::Av1 | OutputFormat::WebM) || job.output.format.is_audio_only())
         && job.sink.is_none()
         && fresh(job.path)
     {

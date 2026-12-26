@@ -635,6 +635,65 @@ fn repeat_movie_will_not_substitute_eight_bit_groups_for_main10() {
 }
 
 #[test]
+fn webm_soundtrack_variants_follow_exact_replay_and_refuse_an_independent_rate() {
+    use effectcraft_export::export_av1_ladder;
+    use effectcraft_render::passes::block_on;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (original, comp) = project(dir);
+    let changed = edited(&original, comp);
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    for mode in [RateControlMode::Bitrate, RateControlMode::Quality] {
+        let cache = DiskCache::open(dir.join(format!("{mode:?}-cache")), 1 << 28).unwrap();
+        let mut video = OutputModule {
+            webm_codec: WebmVideoCodec::Av1,
+            keyframe_interval: KEYINT,
+            audio: AudioOutput::Off,
+            bitrate_kbps: 500,
+            ..OutputModule::for_format(OutputFormat::WebM)
+        };
+        video.codec.rate_control = mode;
+        let mono = OutputModule { audio: AudioOutput::On, audio_channels: 1, ..video.clone() };
+        let changed_rate = OutputModule { bitrate_kbps: 100, ..video.clone() };
+        let hits = if rated(&video) { 0 } else { FRAMES - u64::from(KEYINT) };
+        for (name, source, expected) in [("cold", &original, 0), ("warm", &original, FRAMES), ("edit", &changed, hits)] {
+            let [master, sound, refused, later] = ["master", "sound", "rate", "later"].map(|s| dir.join(format!("{mode:?}-{name}-{s}.webm")));
+            let job = Job {
+                project: source,
+                footage: &MediaPool::new(),
+                expr: None,
+                accel: None,
+                comp,
+                settings: &settings,
+                output: &video,
+                path: master.to_str().unwrap(),
+                sink: None,
+                nested_switches: true,
+                options: JobOptions { strict_footage: true, kept: Some(&cache), ..Default::default() },
+            };
+            let targets = [(&mono, sound.to_str().unwrap()), (&changed_rate, refused.to_str().unwrap()), (&video, later.to_str().unwrap())];
+            if expected == FRAMES {
+                let result = block_on(export_av1_ladder(&job, &targets, &mut |p| p.done < p.total));
+                assert!(matches!(result, Err(ExportError::Cancelled)));
+                assert!(!master.exists() && !sound.exists());
+            }
+            let (report, mut stages) = block_on(export_av1_ladder(&job, &targets, &mut |_| true)).unwrap();
+            cache.flush();
+            assert_eq!(report.timing.reused_frames, expected, "{name} {mode:?}");
+            assert!(!report.audio && !sound.exists());
+            assert_eq!(stages.len(), 1);
+            assert!(stages.pop().unwrap().publish(None).unwrap().audio);
+            assert!(!refused.exists() && !later.exists());
+            for (path, module) in [(&master, &video), (&sound, &mono)] {
+                let reference = run_with_policy(dir, (source, comp), module, None, Policy::Continuous).0;
+                assert!(std::fs::read(path).unwrap() == reference[0], "{path:?} diverged");
+            }
+        }
+    }
+}
+
+#[test]
 fn av1_fanout_interleaves_cached_and_fresh_groups_with_live_opus() {
     use effectcraft_export::export_av1_fanout;
     use effectcraft_render::passes::block_on;

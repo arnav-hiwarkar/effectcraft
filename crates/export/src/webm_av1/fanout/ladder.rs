@@ -19,20 +19,37 @@ use crate::webm::OpusMix;
 use crate::webm_av1::Renditions;
 use crate::{Channels, Cx, ExportError, Fanout, Job, OutputFormat, OutputModule, Progress, Report, Result};
 
-fn rated(output: &OutputModule) -> bool {
-    output.format == OutputFormat::WebM
-        && output.webm_codec == WebmVideoCodec::Av1
-        && output.codec.rate_control == RateControlMode::Bitrate
-        && output.bitrate_kbps >= 50
-        && output.channels != Channels::Rgba
+fn webm_av1(output: &OutputModule) -> bool {
+    output.format == OutputFormat::WebM && output.webm_codec == WebmVideoCodec::Av1 && output.channels != Channels::Rgba
 }
 
-fn compatible(leader: &OutputModule, other: &OutputModule) -> bool {
+fn rated(output: &OutputModule) -> bool {
+    webm_av1(output) && output.codec.rate_control == RateControlMode::Bitrate && output.bitrate_kbps >= 50
+}
+
+fn compatible(leader: &OutputModule, other: &OutputModule, retained: bool) -> bool {
+    // Parallel quality GOPs and cache hits can bypass picture() entirely.
+    // Only exact video copies can consume their completed groups.
+    if leader.codec.rate_control == RateControlMode::Quality {
+        return webm_av1(leader) && webm_av1(other) && same_picture(leader, other);
+    }
     if !rated(leader) || !rated(other) {
         return false;
     }
+    if retained {
+        return same_picture(leader, other);
+    }
     let projected = OutputModule { bitrate_kbps: other.bitrate_kbps, resize: other.resize, ..leader.clone() };
     same_picture(&projected, other)
+}
+
+// A mux group can span GOPs or end mid-GOP. Only the start of the movie
+// must be a keyframe. Opus blocks may have the same timestamps as video.
+fn complete_group(rate: FrameRate, start: u64, end: u64, blocks: &[Block]) -> bool {
+    let mut video = blocks.iter().filter(|b| b.track == 1);
+    start < end
+        && (start..end).all(|k| video.next().is_some_and(|b| b.ms == frame_ms(rate, k) && (k != 0 || b.key) && !b.data.is_empty() && b.discard_ns == 0))
+        && video.next().is_none()
 }
 
 // Admission fixes the crop, channel selection, depth, colour and AV1 input
@@ -206,6 +223,7 @@ struct Ladder<'a> {
     rate: FrameRate,
     total: u64,
     seen: u64,
+    drained: u64,
     scales: Vec<Scale>,
     packs: u64,
     parallel_pictures: u64,
@@ -309,6 +327,9 @@ impl Renditions for Ladder<'_> {
     }
 
     fn picture(&mut self, job: &Cx, index: u64, encoder: &Av1, pixels: &Pixels, packets: &[Packet]) {
+        if self.videos.is_empty() {
+            return;
+        }
         let [leader] = packets else {
             self.truncate(0);
             return;
@@ -374,8 +395,19 @@ impl Renditions for Ladder<'_> {
         self.keep_videos(keep);
     }
 
-    fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block], mix: &mut OpusMix) {
+    fn drain(&mut self, job: &Cx, until: Tick, end: u64, leader: &[Block], mix: &mut OpusMix) {
         self.workers = None;
+        if self.active.is_empty() {
+            return;
+        }
+        // Observe the ordered stream after every producer, including replay.
+        // A refused rate can leave only leader copies partway through a group.
+        if end > self.total || (!self.videos.is_empty() && self.seen != end) || !job.sound() || !complete_group(self.rate, self.drained, end, leader) {
+            self.truncate(0);
+            return;
+        }
+        self.drained = end;
+        let last = end == self.total;
         let mut prepared = EncodedAudio::prepare(job, &mut self.active, until, last, mix);
         let mut keep = 0;
         for rung in &mut self.active {
@@ -408,7 +440,7 @@ impl Renditions for Ladder<'_> {
             video.mux.clear();
         }
         self.remaining = MAX_GROUP_BYTES;
-        if last && self.seen == self.total && job.sound() {
+        if last && job.sound() {
             self.scales.clear();
             if let Some(failed) = self.videos.iter_mut().position(|v| stopped(job) || !v.encoder.flush().is_ok_and(|tail| tail.is_empty())) {
                 self.keep_videos(failed);
@@ -419,7 +451,10 @@ impl Renditions for Ladder<'_> {
                 }
                 let shared = rung.video.is_none_or(|slot| self.videos[slot].first != index);
                 let kind = if shared { "shared" } else { "independent" };
-                let label = format!("AV1 ladder, {kind} {} kbps target", self.targets[index].0.bitrate_kbps);
+                let label = match job.output.codec.rate_control {
+                    RateControlMode::Quality => format!("AV1 ladder, {kind} constant quality"),
+                    RateControlMode::Bitrate => format!("AV1 ladder, {kind} {} kbps target", self.targets[index].0.bitrate_kbps),
+                };
                 match job.timed(Phase::Write, || rung.writer.finish(label, "shared WebM source")) {
                     Ok(stage) => self.ready.push(stage),
                     Err(error) => {
@@ -436,9 +471,9 @@ fn stopped(job: &Cx) -> bool {
     job.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// Render a bitrate-controlled AV1 WebM and a prefix of WebM renditions.
-/// Each output may resize directly from the same cropped source and choose
-/// its own bitrate and audio. Publish in order, then export any suffix normally.
+/// Render an AV1 WebM and a prefix of WebM renditions with independent audio.
+/// Live bitrate jobs may also vary resize and bitrate. Quality and retained
+/// jobs require identical video. Publish in order, then export any suffix normally.
 pub async fn export_av1_ladder(
     job: &Job<'_>,
     followers: &[(&OutputModule, &str)],
@@ -467,7 +502,7 @@ async fn run(
 ) -> Result<(Report, Vec<StagedWebm>)> {
     let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
     let total = job.settings.frame_count(comp);
-    let targets = targets(job, followers, total, compatible);
+    let targets = targets(job, followers, total, |leader, other| compatible(leader, other, job.options.kept.is_some()));
     // Use identical reconstruction for a leader, a follower and its solo
     // retry. Never look up ordinary encoded history for reconstructed frames.
     let superres = superres
@@ -495,6 +530,7 @@ async fn run(
         rate: job.settings.rate(comp),
         total,
         seen: 0,
+        drained: 0,
         scales: vec![],
         packs: 0,
         parallel_pictures: 0,
@@ -538,6 +574,23 @@ mod tests {
     use effectcraft_render::passes::block_on;
 
     use super::*;
+
+    #[test]
+    fn borrowed_group_requires_one_video_per_tick_even_with_interleaved_opus() {
+        let rate = FrameRate::FPS_29_97;
+        let block = |k, track| Block { ms: frame_ms(rate, k), track, key: k == 0, data: vec![1], discard_ns: 0 };
+        let mut group = [block(0, 1), block(0, 2), block(1, 1), block(2, 1)];
+        assert!(complete_group(rate, 0, 3, &group));
+        assert!(complete_group(rate, 1, 3, &group[1..]));
+        assert!(!complete_group(rate, 0, 3, &group[..3]));
+        assert!(!complete_group(rate, 0, 2, &group));
+        group[0].key = false;
+        assert!(!complete_group(rate, 0, 3, &group));
+        group[2].ms = group[3].ms;
+        assert!(!complete_group(rate, 1, 3, &group[1..]));
+        group[3].data.clear();
+        assert!(!complete_group(rate, 2, 3, &group[3..]));
+    }
 
     #[test]
     fn zero_spare_mux_bytes_keep_the_leader_copies_before_a_failed_new_rate() {

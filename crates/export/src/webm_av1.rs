@@ -47,7 +47,7 @@ pub(crate) trait Renditions: Send {
     fn needs_image(&self) -> bool;
     fn prepare(&mut self, job: &Cx, comp: &Comp, image: effectcraft_raster::Image, input: Input, size: (u32, u32)) -> effectcraft_raster::Image;
     fn picture(&mut self, job: &Cx, index: u64, encoder: &crate::hevc_av1::Av1, pixels: &Pixels, packets: &[Packet]);
-    fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block], mix: &mut OpusMix);
+    fn drain(&mut self, job: &Cx, until: Tick, end: u64, leader: &[Block], mix: &mut OpusMix);
 }
 
 pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>, mut ladder: Option<&mut dyn Renditions>) -> Result<Report> {
@@ -199,7 +199,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
             job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut blocks, end >= total, shared))?;
             job.timed(Stage::Write, || flush_blocks(&mut blocks, &mut file, &mut seg_len))?;
             if let Some(rungs) = &mut ladder {
-                rungs.drain(job, t_end, end >= total, &blocks, &mut mix);
+                rungs.drain(job, t_end, end, &blocks, &mut mix);
             }
             blocks.clear();
         }
