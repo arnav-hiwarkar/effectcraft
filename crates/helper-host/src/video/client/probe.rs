@@ -83,6 +83,8 @@ pub(super) struct VaapiQueue {
     extra_visible_bytes: u64,
     surface: String,
     driver_readback: bool,
+    #[serde(default, deserialize_with = "hold_frames")]
+    pub(super) hold_frames: Option<u64>,
 }
 
 impl VaapiQueue {
@@ -202,6 +204,28 @@ impl Opened {
         }
         let mode = bridge.confirmed_request(api, &p.profile, depth, p.bitrate_kbps)?;
         Some((mode, self.live_packets(api, p)?))
+    }
+
+    /// A single probe input and one movie input are separate contracts.
+    /// Bind the movie tail to the requested duration before submitting pixels.
+    pub fn confirmed_held_vaapi(&self, p: &EncodeParams, depth: u8, frames: u64) -> Option<(&'static str, u32)> {
+        let bridge = self.bridge.as_ref()?;
+        if !(2..=600).contains(&frames)
+            || bridge.vaapi_hold() != Some(frames)
+            || bridge.b1_probe.is_some()
+            || bridge.nvenc_cq_probe.is_some()
+            || bridge.requested_rate.nvenc_cq.is_some()
+            || bridge.probe_inputs != Some(1)
+            || bridge.requested_intel.is_some()
+            || bridge.requested_mode.is_some()
+            || !self.surface
+            || self.reorder != 0
+            || self.delay != 8
+        {
+            return None;
+        }
+        let mode = bridge.bitrate_request("vaapi", &p.profile, depth, p.bitrate_kbps)?;
+        Some((mode, self.live_packets("vaapi", p)?))
     }
 
     /// A smaller readback is valid only on the separately requested MF path.
@@ -351,6 +375,62 @@ mod tests {
     use super::*;
     use crate::video::wire::{Colour, ColourRange};
     use serde_json::json;
+
+    #[test]
+    fn vaapi_hold_cannot_be_substituted_for_a_live_or_tuned_session() {
+        let p = EncodeParams {
+            device: "vaapi".into(),
+            codec: Codec::Hevc,
+            width: 3840,
+            height: 2160,
+            rate: [30000, 1001],
+            bitrate_kbps: 12000,
+            vt_quality_permille: None,
+            profile: "main10".into(),
+            keyint: 60,
+            colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
+        };
+        let bytes = u64::from(p.width) * u64::from(p.height) * 3;
+        let receipt = json!({
+            "provider":"vaapi","profile":"main10","bit_depth":10,"probe_frames":11,"probe_inputs":1,
+            "requested_rate":{"mode":"vbr","average_kbps":12000,"peak_kbps":24000,"buffer_kbits":24000,"driver_readback":false},
+            "live_probe":{"kind":"forced_idr","codec":"hevc","width":3840,"height":2160,"rate":[30000,1001],"keyint":60,"checked_packets":3},
+            "requested_vaapi":{"async_depth":1,"extra_hw_frames":3,"extra_visible_bytes":3*bytes,"surface":"p010le","driver_readback":false,"hold_frames":120}
+        });
+        let session = |value| Opened {
+            bridge: serde_json::from_value(value).ok(),
+            job: 1,
+            surface: true,
+            codec_config: vec![],
+            delay: 8,
+            reorder: 0,
+            hardware: true,
+            vt_quality_permille: None,
+        };
+        let mut opened = session(receipt.clone());
+        assert!(opened.confirmed_held_vaapi(&p, 10, 120).is_some());
+        assert!(opened.confirmed_held_vaapi(&p, 8, 120).is_none());
+        assert!(opened.confirmed_held_vaapi(&p, 10, 119).is_none());
+        assert!(opened.confirmed_probe("VAAPI", &p, 10).is_none());
+        opened.surface = false;
+        assert!(opened.confirmed_held_vaapi(&p, 10, 120).is_none());
+        for count in [json!(null), json!(0), json!(601), json!("120")] {
+            let mut bad = receipt.clone();
+            bad["requested_vaapi"]["hold_frames"] = count;
+            assert!(session(bad).confirmed_held_vaapi(&p, 10, 120).is_none());
+        }
+        let mut tuned = receipt.clone();
+        tuned["requested_mode"] = json!("surface-lp1-vbr");
+        let tuned = session(tuned);
+        assert!(tuned.confirmed_held_vaapi(&p, 10, 120).is_none());
+        assert!(!tuned.confirmed_mode("vaapi", &p, 10, "surface-lp1-vbr", None));
+        let mut ordinary = receipt;
+        ordinary["requested_vaapi"].as_object_mut().unwrap().remove("hold_frames");
+        ordinary["probe_inputs"] = json!(11);
+        let ordinary = session(ordinary);
+        assert!(ordinary.confirmed_probe("vaapi", &p, 10).is_some());
+        assert!(ordinary.confirmed_held_vaapi(&p, 10, 120).is_none());
+    }
 
     #[test]
     fn vaapi_surface_probe_needs_one_input_and_the_matching_profile_and_upload_budget() {
