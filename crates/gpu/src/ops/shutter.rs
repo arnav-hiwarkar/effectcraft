@@ -7,6 +7,11 @@ use super::{BlendMode, Enc, GpuImage, MatteKind, WarpOptions, WarpPlan, accumula
 
 mod tiles;
 
+#[cfg(test)]
+thread_local! {
+    static PATCH_PIXELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 struct Shutter {
     origin: [u32; 2],
     size: (u32, u32),
@@ -111,7 +116,7 @@ pub(crate) fn blend(
 /// Stencils can clear it, and Dissolve uses local invocation IDs for noise.
 /// Budget for the patch copy as well as the dispatch.
 fn can_patch(e: &Enc, dst: &mut GpuImage, [x, y]: [u32; 2], (w, h): (u32, u32), mode: BlendMode, levels: Option<f32>) -> bool {
-    !mode.is_stencil()
+    let admitted = !mode.is_stencil()
         && !matches!(mode, BlendMode::Dissolve | BlendMode::DancingDissolve)
         && dst.levels == levels
         && w > 0
@@ -119,7 +124,13 @@ fn can_patch(e: &Enc, dst: &mut GpuImage, [x, y]: [u32; 2], (w, h): (u32, u32), 
         && w <= dst.width.saturating_sub(x)
         && h <= dst.height.saturating_sub(y)
         && u64::from(w) * u64::from(h) <= u64::from(dst.width) * u64::from(dst.height) / 4
-        && e.private_canvas(dst)
+        && e.private_canvas(dst);
+    if admitted {
+        log::trace!(target: "effectcraft_gpu", "canvas patch {w}x{h} at ({x},{y}) on {}x{} {mode:?}", dst.width, dst.height);
+        #[cfg(test)]
+        PATCH_PIXELS.with(|count| count.set(count.get() + u64::from(w) * u64::from(h)));
+    }
+    admitted
 }
 
 fn finish(e: &mut Enc, dst: &mut GpuImage, (src, origin): (&GpuImage, [u32; 2]), mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) {
@@ -374,6 +385,47 @@ mod tests {
         assert!(shared_window(dst, &repeated, &near).is_none());
         assert!(bounded_union(dst, &repeated, &near).is_some());
         assert!(shared_window(dst, &repeated, &left).is_some());
+    }
+
+    #[test]
+    fn logged_main10_export_patches_a_screen_matte_over_footage() {
+        use crate::tests::{Pattern, Scene, gpu, n, opts, set, v3};
+        use effectcraft_project::{BitDepth, TrackMatte};
+        use effectcraft_render::{Accelerator, Backend, LayerCache, RenderOpts, Renderer, reads::ReadLog};
+        use effectcraft_time::Tick;
+
+        let Some(g) = gpu() else { return };
+        // Both uniform providers cover the body. The full-size one must
+        // use the old whole-frame matte and final blend.
+        let render = |w, h| {
+            let mut s = Scene::new(BitDepth::Bpc16);
+            let bg = s.footage(97, 61);
+            s.push(bg);
+            let mut mask = s.solid([0.3, 0.4, 0.7], w, h);
+            mask.switches.video = false;
+            set(&mut mask, "transform/position", v3(40.0, 24.0));
+            set(&mut mask, "transform/opacity", n(61.0));
+            let mut card = s.solid([0.81, 0.43, 0.19], 8, 6);
+            set(&mut card, "transform/position", v3(40.0, 24.0));
+            card.track_matte = Some(TrackMatte { layer: s.push(mask), kind: MatteKind::Alpha });
+            card.blend_mode = BlendMode::Screen;
+            s.push(card);
+            let cache = LayerCache::new(8 << 20);
+            let reads = ReadLog::new();
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(g);
+            r.cache = Some(&cache);
+            r.reads = Some(&reads);
+            r.gpu_export = true;
+            let before = PATCH_PIXELS.with(std::cell::Cell::get);
+            let planes = g.comp_frame_main10(&r, s.cid, Tick::ZERO, [0.1, 0.2, 0.3]).unwrap().finish().unwrap();
+            (planes, PATCH_PIXELS.with(std::cell::Cell::get) - before)
+        };
+        let (patched, pixels) = render(12, 10);
+        let (dense, fallback) = render(98, 62);
+        assert!(pixels > 0 && pixels < 97 * 61);
+        assert_eq!(fallback, 0);
+        assert_eq!(patched, dense);
     }
 
     #[test]
