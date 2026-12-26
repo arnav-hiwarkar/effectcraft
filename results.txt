@@ -1,0 +1,71 @@
+4
+TIME vp9 20000 [0] 3685 ms, 5178989 bytes, 60 pictures
+    changed  more:   60 pictures   61.42 ms each 100.0% of the time    86316 bytes each
+    PSNR 29.815 29.785 29.776 worst 28.030 digest d2f78492585f43e2
+TIME vp9 20000 [] 3550 ms, 5178989 bytes, 60 pictures
+    changed  more:   60 pictures   59.17 ms each 100.0% of the time    86316 bytes each
+    PSNR 29.815 29.785 29.776 worst 28.030 digest d2f78492585f43e2
+TIME vp9 20000 [M] 3523 ms, 5178989 bytes, 60 pictures
+    changed  more:   60 pictures   58.72 ms each 100.0% of the time    86316 bytes each
+    PSNR 29.815 29.785 29.776 worst 28.030 digest d2f78492585f43e2
+TIME vp9 20000 [0] 3701 ms, 5178989 bytes, 60 pictures
+TIME vp9 20000 [] 3634 ms, 5178989 bytes, 60 pictures
+TIME vp9 20000 [M] 3697 ms, 5178989 bytes, 60 pictures
+TIME vp9 20000 [0] 3716 ms, 5178989 bytes, 60 pictures
+TIME vp9 20000 [] 3524 ms, 5178989 bytes, 60 pictures
+TIME vp9 20000 [M] 3663 ms, 5178989 bytes, 60 pictures
+TIME vp9 20000 [0] 3494 ms, 5178989 bytes, 60 pictures
+TIME vp9 20000 [] 3703 ms, 5178989 bytes, 60 pictures
+TIME vp9 20000 [M] 3565 ms, 5178989 bytes, 60 pictures
+TIME vp9 20000 [0] 3653 ms, 5178989 bytes, 60 pictures
+TIME vp9 20000 [] 3459 ms, 5178989 bytes, 60 pictures
+TIME vp9 20000 [M] 3530 ms, 5178989 bytes, 60 pictures
+QUALITY vp9 30 [] size +0.00% (327270) PSNR Y 29.27 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY vp9 50 [] size +0.00% (6865063) PSNR Y 30.11 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY vp9 70 [] size +0.00% (42990750) PSNR Y 37.00 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY vp9 85 [] size +0.00% (64125818) PSNR Y 42.31 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY vp9 2000 [] size +0.00% (931641) PSNR Y 28.01 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY vp9 20000 [] size +0.00% (5178237) PSNR Y 30.02 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+BD-RATE vp9 [] +0.00% over 29.3-42.3 dB (straight lines between 4 points)
+QUALITY vp9 30 [M] size +0.00% (327270) PSNR Y 29.27 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY vp9 50 [M] size +0.00% (6865063) PSNR Y 30.11 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY vp9 70 [M] size +0.00% (42990750) PSNR Y 37.00 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY vp9 85 [M] size +0.00% (64125818) PSNR Y 42.31 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY vp9 2000 [M] size +0.00% (931641) PSNR Y 28.01 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY vp9 20000 [M] size +0.00% (5178237) PSNR Y 30.02 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+BD-RATE vp9 [M] +0.00% over 29.3-42.3 dB (straight lines between 4 points)
+TIME av1 20000 [0] 15144 ms, 5014996 bytes, 60 pictures
+    changed  more:   60 pictures  252.40 ms each 100.0% of the time    83583 bytes each
+    PSNR 30.717 30.789 30.731 worst 30.259 digest fe2bdccf39384d40
+TIME av1 20000 [] 15343 ms, 5014996 bytes, 60 pictures
+    changed  more:   60 pictures  255.71 ms each 100.0% of the time    83583 bytes each
+    PSNR 30.717 30.789 30.731 worst 30.259 digest fe2bdccf39384d40
+TIME av1 20000 [M] 15423 ms, 5014996 bytes, 60 pictures
+    changed  more:   60 pictures  257.05 ms each 100.0% of the time    83583 bytes each
+    PSNR 30.717 30.789 30.731 worst 30.259 digest fe2bdccf39384d40
+TIME av1 20000 [0] 15484 ms, 5014996 bytes, 60 pictures
+TIME av1 20000 [] 15052 ms, 5014996 bytes, 60 pictures
+TIME av1 20000 [M] 15175 ms, 5014996 bytes, 60 pictures
+TIME av1 20000 [0] 15412 ms, 5014996 bytes, 60 pictures
+TIME av1 20000 [] 15538 ms, 5014996 bytes, 60 pictures
+TIME av1 20000 [M] 15535 ms, 5014996 bytes, 60 pictures
+TIME av1 20000 [0] 15512 ms, 5014996 bytes, 60 pictures
+TIME av1 20000 [] 15627 ms, 5014996 bytes, 60 pictures
+TIME av1 20000 [M] 15600 ms, 5014996 bytes, 60 pictures
+TIME av1 20000 [0] 15601 ms, 5014996 bytes, 60 pictures
+TIME av1 20000 [] 15558 ms, 5014996 bytes, 60 pictures
+TIME av1 20000 [M] 15564 ms, 5014996 bytes, 60 pictures
+QUALITY av1 60 [] size +0.00% (45380519) PSNR Y 39.68 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY av1 100 [] size +0.00% (2815855) PSNR Y 30.46 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY av1 150 [] size +0.00% (592082) PSNR Y 29.85 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY av1 200 [] size +0.00% (36717) PSNR Y 29.11 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY av1 2000 [] size +0.00% (500574) PSNR Y 29.80 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY av1 20000 [] size +0.00% (5014124) PSNR Y 30.82 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+BD-RATE av1 [] +0.00% over 29.1-39.7 dB (straight lines between 4 points)
+QUALITY av1 60 [M] size +0.00% (45380519) PSNR Y 39.68 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY av1 100 [M] size +0.00% (2815855) PSNR Y 30.46 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY av1 150 [M] size +0.00% (592082) PSNR Y 29.85 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY av1 200 [M] size +0.00% (36717) PSNR Y 29.11 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY av1 2000 [M] size +0.00% (500574) PSNR Y 29.80 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+QUALITY av1 20000 [M] size +0.00% (5014124) PSNR Y 30.82 mean +0.000 U +0.000 V +0.000 worst picture Y +0.000 (picture 0) U +0.000 V +0.000
+BD-RATE av1 [M] +0.00% over 29.1-39.7 dB (straight lines between 4 points)
