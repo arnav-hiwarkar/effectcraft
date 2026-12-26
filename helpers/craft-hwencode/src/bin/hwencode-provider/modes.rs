@@ -122,6 +122,10 @@ mod tests {
             ("qsv", "lp7-cbr"),
             ("amf", "speed-vbr-extra"),
             ("amf", "speed-cqp "),
+            ("qsv", "clone-clone-lp1-cqp"),
+            ("nvenc", "clone-speed-vbr"),
+            ("mf", "clone-speed-vbr"),
+            ("vaapi", "clone-std7-cqp"),
         ] {
             assert!(parse(api, name, true, false, None).is_err());
         }
@@ -130,6 +134,7 @@ mod tests {
             for mode in ["vbr", "cqp"] {
                 let name = format!("{preset}-{mode}");
                 assert!(parse(api, &name, true, true, None).is_err());
+                assert!(parse(api, &format!("clone-{name}"), true, true, None).is_err());
                 assert!(parse(api, &name, true, false, Some(Rate::Cbr)).is_err());
                 assert_eq!(parse(api, &name, true, false, Some(Rate::Vbr)).is_ok(), mode == "vbr");
             }

@@ -43,7 +43,9 @@ impl NvencTrial {
 // receipt first with typed deserialization so duplicate fields also fail.
 pub(super) fn claims_bridge(json: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| {
-        ["requested_rate", "probe_frames", "live_probe", "requested_mode", "nvenc_trial", "d3d11va_verified_frames"].iter().any(|key| v.get(key).is_some())
+        ["requested_rate", "probe_frames", "probe_inputs", "live_probe", "requested_mode", "nvenc_trial", "d3d11va_verified_frames"]
+            .iter()
+            .any(|key| v.get(key).is_some())
     })
 }
 
@@ -159,6 +161,19 @@ mod tests {
         assert!(!opened.confirmed_mode("QSV", &p, 10, "std7-cqp", Some(22)));
         assert!(!opened.confirmed_mode("QSV", &p, 10, "lp7-cqp", Some(23)));
         assert!(!opened.confirmed_mode("QSV", &p, 10, "lp7-cqp", None));
+        let mut cloned = receipt.clone();
+        cloned["requested_mode"] = json!("clone-lp7-cqp");
+        for count in [json!(null), json!(0), json!(2), json!(11)] {
+            cloned["probe_inputs"] = count;
+            assert!(!session(&cloned).confirmed_mode("QSV", &p, 10, "clone-lp7-cqp", Some(22)));
+        }
+        cloned["probe_inputs"] = json!(1);
+        assert!(session(&cloned).confirmed_mode("QSV", &p, 10, "clone-lp7-cqp", Some(22)));
+        cloned["live_probe"]["checked_packets"] = json!(1);
+        assert!(!session(&cloned).confirmed_mode("QSV", &p, 10, "clone-lp7-cqp", Some(22)));
+        let mut direct = receipt.clone();
+        direct["probe_inputs"] = json!(1);
+        assert!(!session(&direct).confirmed_mode("QSV", &p, 10, "lp7-cqp", Some(22)));
         for (key, value) in [("requested_mode", json!(null)), ("requested_intel", json!("lp7")), ("probe_frames", json!(12)), ("live_probe", json!(null))] {
             let mut altered = receipt.clone();
             altered[key] = value;

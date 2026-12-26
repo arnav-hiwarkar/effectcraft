@@ -744,7 +744,7 @@ fn tuned_sessions_decline_incompatible_rate_or_format_before_launch() {
         transfer: 1,
         matrix: 1,
     };
-    for preset in ["qsv-lp7", "qsv-std1", "amf-speed", "amf-balanced", "amf-quality"] {
+    for preset in ["qsv-lp7", "qsv-std1", "amf-speed", "amf-balanced", "amf-quality", "qsv-clone-lp7", "amf-clone-speed"] {
         for (mode, request) in [
             ("vbr", base),
             ("cqp", HardwareRequest { quality: None, ..base }),
