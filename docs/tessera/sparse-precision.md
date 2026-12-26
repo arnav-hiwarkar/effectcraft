@@ -102,7 +102,7 @@ submission order, audio or timestamps.
 | Cards | Best candidate for translated solids and fades. Shape cards, rounded masks or shadows decline. No assumption that a named benchmark qualifies. |
 | Moving | Separate old and new edges handle large jumps and partly clipped slides. Fractional placement or a source beyond the admitted bounds declines. |
 | Footage and heavy effects | Decline media, spatial and temporal dependencies. Flat pointwise grades on solids can qualify. |
-| 4K | Fewer colour calculations can matter. A changed frame still needs full planar storage and usually a copy. |
+| 4K | Fewer colour calculations can matter. A shared predecessor requires a full write on a change. An owned movie tail can keep clean cells in place. |
 | Alpha | Layer opacity participates in the RGB composite. Alpha and RGBA outputs retain their existing routes. |
 | 10-bit | Native Main10 and byte-derived Ten take separate paths. One changed low bit must survive. |
 | Odd | Odd layer edges are represented explicitly. Odd canvases and codec padding or cropping decline. |
@@ -117,9 +117,12 @@ or less than 1% of the original cell count. This arithmetic excludes the
 layer walk, memory traffic and encoding. It is **not a throughput estimate**.
 Dither refinement can change the aspect ratio and adds up to two extra
 compact draws. Each float image stays within 66,564 pixels. A changed 4K
-Main10 picture still costs 24,883,200 bytes of plane storage. A shared
-predecessor still requires a complete write on a miss. Repeating rows may
-lose to copying a mostly unchanged picture on fragmented grids. A uniquely
+Main10 picture still costs 24,883,200 bytes of plane storage. For a full
+fade with a shared predecessor, the old clone wrote 24,883,200 bytes
+before the dirty fill wrote another 24,883,200. Direct expansion writes
+24,883,200 bytes of plane payload. This counts logical writes only.
+Repeating rows may lose to copying a mostly unchanged picture on fragmented
+grids. A uniquely
 owned tail can save that write on clean tiles only at a batch boundary.
 Serial expansion can lose to parallel full draws on tiny or dense scenes.
 
