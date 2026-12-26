@@ -10,6 +10,10 @@ struct ShutterInput {
     matte_kind: u32,
     bounds: vec4<u32>,
     shifts: array<Shift, 32>,
+    // xy are the bin-width exponents. z selects dense, empty-bin
+    // rejection, or ordered set-bit traversal for a bounded sprite.
+    cull: vec4<u32>,
+    bins: array<vec4<u32>, 16>,
 }
 
 @group(1) @binding(0) var<uniform> shutter: ShutterInput;
@@ -18,6 +22,28 @@ struct ShutterInput {
 fn shutter_pixel(pos: vec2<u32>) -> vec4<f32> {
     if (any(pos < shutter.bounds.xy) || any(pos >= shutter.bounds.zw)) {
         return vec4<f32>(0.0);
+    }
+    if (shutter.cull.z != 0u) {
+        let bin = (pos - shutter.bounds.xy) >> shutter.cull.xy;
+        let columns = shutter.bins[bin.x >> 2u][bin.x & 3u];
+        let rows = shutter.bins[8u + (bin.y >> 2u)][bin.y & 3u];
+        var candidates = columns & rows;
+        if (candidates == 0u) { return vec4<f32>(0.0); }
+        if (shutter.cull.z == 2u) {
+            var weighted = vec4<f32>(0.0);
+            var previous = vec4<f32>(0.0);
+            while (candidates != 0u) {
+                let pose = firstTrailingBit(candidates);
+                // Equal records have identical coverage, so a reused
+                // pose always follows its predecessor in this bin.
+                if (pose == 0u || (shutter.flags & (1u << pose)) == 0u) {
+                    previous = shutter_sample(pos, shutter.shifts[pose]);
+                }
+                weighted = weighted + previous * shutter.weight;
+                candidates = candidates & (candidates - 1u);
+            }
+            return weighted;
+        }
     }
     var colour = shutter_sample(pos, shutter.shifts[0]);
     if (shutter.count == 1u) { return colour; }

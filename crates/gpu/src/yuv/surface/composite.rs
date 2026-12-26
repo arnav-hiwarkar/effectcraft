@@ -41,8 +41,8 @@ impl Variant {
     fn words(self) -> usize {
         match self {
             Self::Single => 8,
-            Self::Translated => 12 + 4 * MAX_SHIFTS,
-            Self::Affine => 12 + 12 * MAX_SHIFTS,
+            Self::Translated => 12 + 4 * MAX_SHIFTS + BIN_WORDS,
+            Self::Affine => 12 + 12 * MAX_SHIFTS + BIN_WORDS,
         }
     }
 }
@@ -265,10 +265,40 @@ fn origin(m: &Mat3, sampling: Sampling, src: &GpuImage, size: (u32, u32)) -> Opt
 // Uniform layout in movie_shutter.wgsl. Keep the original eight-word
 // binding for ordinary single draws, even on drivers without the loop.
 const MAX_SHIFTS: usize = 32;
+const BINS: usize = 32;
+const BIN_WORDS: usize = 4 + 2 * BINS;
+
+// One bit per original pose, including repeated holds. Coarsening each
+// axis independently can add candidates but cannot remove a covered tap.
+// Host and shader index relative to the same half-open shutter union.
+fn shutter_bins(bounds: [u32; 4], poses: &[[u32; 4]], bounded: bool) -> [u32; BIN_WORDS] {
+    let mut words = [0; BIN_WORDS];
+    let area = |[l, t, r, b]: [u32; 4]| u128::from(r - l) * u128::from(b - t);
+    if poses.len() < 4 || poses.iter().copied().map(area).sum::<u128>() * 2 >= area(bounds) * poses.len() as u128 {
+        return words;
+    }
+    for axis in 0..2 {
+        let extent = bounds[axis + 2] - bounds[axis];
+        let shift = extent.div_ceil(BINS as u32).next_power_of_two().trailing_zeros();
+        words[axis] = shift;
+        let base = 4 + axis * BINS;
+        for (i, pose) in poses.iter().enumerate() {
+            let lo = (pose[axis] - bounds[axis]) >> shift;
+            let hi = (pose[axis + 2] - 1 - bounds[axis]) >> shift;
+            for bits in &mut words[base + lo as usize..=base + hi as usize] {
+                *bits |= 1u32 << i;
+            }
+        }
+    }
+    // Always safe to skip an entirely empty bin. Keep the original
+    // arithmetic in occupied bins unless the sprite is known bounded.
+    words[2] = if bounded { 2 } else { 1 };
+    words
+}
 
 struct Plan {
     variant: Variant,
-    words: [u32; 12 + 12 * MAX_SHIFTS],
+    words: [u32; 12 + 12 * MAX_SHIFTS + BIN_WORDS],
     loads: u64,
 }
 
@@ -351,11 +381,12 @@ impl Draw {
             }
         };
         let variant = self.variant();
-        let mut words = [0; 12 + 12 * MAX_SHIFTS];
+        let mut words = [0; 12 + 12 * MAX_SHIFTS + BIN_WORDS];
         let q = levels.unwrap_or(0.0).to_bits();
         let inv = levels.map_or(0.0, |l| 1.0 / l).to_bits();
         let full = matches!(self.at.sampling, Sampling::Bilinear) && !self.bounded;
         let mut bounds = [size.0, size.1, 0, 0];
+        let mut poses = [[0; 4]; MAX_SHIFTS];
         let mut flags = u32::from(clear);
         for (i, m) in self.at.matrices.iter().enumerate() {
             // Reject the entire sequence on a miss. Never renormalize
@@ -388,6 +419,7 @@ impl Draw {
             if left >= right || top >= bottom || right > size.0 || bottom > size.1 {
                 return None;
             }
+            poses[i] = [left, top, right, bottom];
             // The foreground and sampler are fixed within this dispatch.
             // Compare the device records, including filter axes or clip
             // bounds. Reuse only consecutive poses, never reorder the sum.
@@ -413,6 +445,8 @@ impl Draw {
         words[..4].copy_from_slice(&[opacity.to_bits(), q, inv, (1.0 / n as f32).to_bits()]);
         words[4..8].copy_from_slice(&[flags, n as u32, u32::from(self.preserve), matte]);
         words[8..12].copy_from_slice(&bounds);
+        let end = variant.words();
+        words[end - BIN_WORDS..end].copy_from_slice(&shutter_bins(bounds, &poses[..n], self.bounded));
         Some(Plan { variant, words, loads })
     }
 }
@@ -576,6 +610,38 @@ mod tests {
                 assert!(new < old, "no intermediate passes removed at {samples} {matte:?}");
             }
         }
+    }
+
+    #[test]
+    fn shutter_bins_keep_every_filtered_edge_and_skip_empty_diagonal_regions() {
+        let poses: [[u32; 4]; MAX_SHIFTS] = std::array::from_fn(|i| {
+            let x = 7 + 32 * i as u32;
+            let y = 5 + 13 * i as u32;
+            [x, y, x + 19, y + 10]
+        });
+        let bounds = [7, 5, poses[31][2], poses[31][3]];
+        let bins = shutter_bins(bounds, &poses, true);
+        let candidates = |x, y| {
+            let col = (x - bounds[0]) >> bins[0];
+            let row = (y - bounds[1]) >> bins[1];
+            bins[4 + col as usize] & bins[4 + BINS + row as usize]
+        };
+        for (i, &[l, t, r, b]) in poses.iter().enumerate() {
+            for y in t..b {
+                for x in l..r {
+                    assert_ne!(candidates(x, y) & (1u32 << i), 0, "pose {i} at ({x}, {y})");
+                }
+            }
+        }
+        assert_eq!(candidates(bounds[0], bounds[3] - 1), 0);
+        let mut visits = 0;
+        for y in bounds[1]..bounds[3] {
+            for x in bounds[0]..bounds[2] {
+                visits += candidates(x, y).count_ones();
+            }
+        }
+        let dense = (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]) * poses.len() as u32;
+        assert!(visits * 10 < dense, "{visits} pose candidates for {dense} dense visits");
     }
 
     #[test]
