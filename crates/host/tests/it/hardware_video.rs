@@ -972,7 +972,8 @@ fn late_failure_never_publishes_or_replaces_a_warm_history() {
                 assert!(!log.exists());
             } else {
                 let text = std::fs::read_to_string(log).unwrap();
-                assert!(text.contains("hardware encoder: VAAPI") && text.contains(reason), "{text}");
+                let phase = if scenario == "large_loss" { "input frame index 40" } else { "encoder drain" };
+                assert!(text.contains("hardware encoder: VAAPI") && text.contains(reason) && text.contains(phase), "{text}");
                 assert!(!text.contains("cached software video"), "{text}");
             }
 

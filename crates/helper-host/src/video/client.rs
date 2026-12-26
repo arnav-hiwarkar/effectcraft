@@ -68,8 +68,8 @@ impl Default for Options {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VideoError {
-    /// The helper refused this job, or the settings were declined before it was opened. The job is
-    /// over and the helper is fine.
+    /// A job refusal or unsupported settings. This carries no crash strike.
+    /// A dedicated export helper may already have been retired.
     Job {
         code: ErrorCode,
         message: String,
@@ -858,13 +858,17 @@ impl<'a> VideoHelper<'a> {
     /// Retire the failed job. Other verdicts took effect on arrival.
     /// Return the job error only to its caller.
     fn unexpected(&mut self, job: u64, v: Verdict) -> Result<(), VideoError> {
-        let Verdict::JobError { job: failed, code, message, .. } = v else { return Ok(()) };
+        let Verdict::JobError { job: failed, frame, code, message } = v else { return Ok(()) };
         // A device reset can leave the helper unable to answer cancel.
         // Only retire a dedicated process after dispatch. Open refusals
         // still need a clean handshake before they can be cached.
         if failed == job && self.dedicated_export == Some(job) && self.state.len() == 1 && !self.no_input_dispatched(job) {
             self.stop(false);
             self.check_stop()?;
+            let message = match frame {
+                Some(index) => format!("input frame index {index}: {message}"),
+                None => format!("encoder drain: {message}"),
+            };
             return Err(VideoError::Job { code, message });
         }
         if self.jobs.cancel(failed).is_ok() {

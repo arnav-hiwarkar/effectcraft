@@ -70,7 +70,7 @@ pub enum Verdict {
     Flushed {
         job: u64,
     },
-    /// The job is over: send `cancel`, then `encode.close`. The helper keeps running; not a crash.
+    /// Job over. Cancel and close before reuse, or retire the helper without a crash strike.
     JobError {
         job: u64,
         frame: Option<u64>,
