@@ -926,9 +926,10 @@ impl<'a> VideoHelper<'a> {
                             vt::Rejection::Budget(why) => {
                                 // A valid encode can miss a calibration. Retire
                                 // queued work without charging a device crash.
+                                let message = trial.budget_message(why);
                                 self.check_stop()?;
                                 self.stop(false);
-                                return Err(VideoError::Job { code: ErrorCode::Encoder, message: why.into() });
+                                return Err(VideoError::Job { code: ErrorCode::Encoder, message });
                             }
                         }
                     }
