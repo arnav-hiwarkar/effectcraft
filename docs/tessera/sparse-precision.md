@@ -1,0 +1,96 @@
+# Exact 4:2:0 tiles for translated solid layers
+
+## Hypothesis and scope
+
+At b3ea0f47c, movie damage joins footprints into a box. The optional prior
+probe can recover clean tiles after drawing RGBA. M5 can share returning
+whole byte pictures. A different opportunity exists before the first draw.
+A stack of flat rectangles can have millions of pixels but very few distinct
+2×2 cells. Compositing and packing one cell per region could save work on a
+cold CPU export, including deep Main10. No build, parity, quality or speed
+result is available.
+
+Set `EFFECTCRAFT_TESSERA_TILES=1` for the native experiment. The default
+is off. It applies to individual movie batches and independent GOP passes.
+The existing exact GOP experiment gets first refusal if both are on.
+One unproven sample declines the tile batch. The ordinary export paths
+remain available. There is no driver skip, packet replay or change to
+submission order, audio or timestamps.
+
+## Why a tile can be held
+
+1. Validate *every* layer, even outside its trims, in an immutable strict
+   CPU job. Require unmanaged native RGB, even coded and visible dimensions
+   equal to the canvas, progressive samples, ordinary Normal blending,
+   unit-scale solids, whole translations and finite unit colours. Validate
+   keyed position and opacity. Exclude dependencies such as parents, masks,
+   effects, fields, shutter reads, expressions, proxies, external media,
+   retained exports and shared caches. Limit to 16 layers, 256 keys per
+   animated property and 64 requests plus a possible movie predecessor.
+2. Evaluate each requested time. Translate both ends of each footprint
+   before clipping. For each edge e insert floor(e/2) and ceil(e/2) in
+   chroma coordinates. Include both pictures' edges and the canvas ends.
+   Within a resulting rectangle, every cell has the same layer memberships
+   at each of its four pixel positions, separately for each picture. Odd
+   edges isolate a mixed cell. Omitting the old cuts could leave an entire
+   vacated rectangle undetected.
+3. On the compact image, quantize the authored solid to the resolved render
+   depth. Multiply by layer opacity, composite bottom to top with the normal
+   raster operation, and round after each blend at that same depth. An opaque
+   source replaces its finite backdrop. Composite the background through the
+   negotiated packer. A byte project keeps its normal RGBA8 conversion even
+   for ten-bit delivery. A 16 or 32 bpc project stays in float through the
+   native Main10 packer. Deep-to-byte dithering depends on coordinates, so
+   it cannot use the compact image. No epsilon, hash or inferred bit depth
+   authorizes reuse.
+4. Start with a full expansion. For a later picture, the previous cell at
+   the tile origin represents every previous cell there by step 2. Compare
+   all four Y values and both chroma codes at full precision. Equal codes
+   leave the tile in place. The first difference clones the previous planes
+   once. Fill each differing rectangle with its new pattern. Equal ordered
+   card lists can skip the compact draw entirely. Even when distinct sources
+   round to the same output, the next partition uses the latest geometry.
+5. A movie tail must come from this path, job, conversion, size and immediately
+   preceding index. GOP passes have no tail. They evaluate the actual requested
+   indices in scheduler order. Sharing an allocation never removes a sample.
+
+## Expected regimes, unmeasured
+
+| Scene | Expected behavior and principal risk |
+|---|---|
+| Demo and text titles | Decline text, shapes and nested comps. Eligibility still costs time. |
+| Cards | Best candidate for translated solids and fades. Shape cards, rounded masks or shadows decline. No assumption that a named benchmark qualifies. |
+| Moving | Separate old and new edges handle large jumps and partly clipped slides. Fractional placement or a source beyond the admitted bounds declines. |
+| Footage and heavy effects | Decline. No file or temporal read can be hidden. |
+| 4K | Fewer colour calculations can matter. A changed frame still needs full planar storage and usually a copy. |
+| Alpha | Layer opacity participates in the RGB composite. Alpha and RGBA outputs retain their existing routes. |
+| 10-bit | Native Main10 and byte-derived Ten take separate paths. One changed low bit must survive. |
+| Odd | Odd layer edges are represented explicitly. Odd canvases and codec padding or cropping decline. |
+
+For 16 layers across two poses each axis has at most 129 intervals.
+At 3840×2160 this means at most 16,641 converted cells out of 2,073,600,
+or less than 1% of the original cell count. This arithmetic excludes the
+layer walk, memory traffic and encoding. It is **not a throughput estimate**.
+The compact float image is at most 258×258. A changed 4K Main10 picture
+still costs 24,883,200 bytes of plane storage. Serial expansion and copies
+can lose to parallel full draws, particularly on tiny or dense scenes.
+
+## How to disprove it
+
+The added tests compare against uncached full draws, including an occluded
+fade, a sub-byte pulse in the last pixel, sliding edges, chroma-only changes,
+reordered requests and carry across a batch boundary. They also exercise
+refusals and job or converter changes. These tests have not run.
+
+For a later paired comparison, use `RUST_LOG=effectcraft_export=debug`
+to identify admitted batches. The `tiles420` line reports requested frames,
+held allocations, total canvas cells and converted representatives. Trace
+adds written cells and whether a full copy was needed per compact draw.
+Measure with logging off. Compare with the same fork head and flag off,
+and independently with full uncached draws. Include every scene above,
+trims, one-frame pulses, resolution and depth overrides, cancellation and
+a long run of equal inputs. Require identical planes, decoded pictures,
+sample counts, timing and audio. Kill on any false equality or banding.
+Report per-scene cold elapsed times through flush, geometric mean, worst
+regression, coverage including refusals and peak memory. Reject adoption
+without repeatable end-to-end gains and acceptable fallback costs.
