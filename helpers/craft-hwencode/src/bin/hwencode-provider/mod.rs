@@ -341,3 +341,31 @@ pub fn run() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_pins_the_provider_and_separates_all_exchange_regions() {
+        let raw = json!({
+            "op":"encode.open","job":1,"device":"qsv","codec":"h264","profile":"high",
+            "width":128,"height":128,"rate":[30000,1001],"bitrate_kbps":1000,"keyint":30,
+            "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
+            "slots":[{"in":{"offset":0,"len":24576},"out":{"offset":24576,"len":4096}}]
+        });
+        let Request::Open(mut plan) = serde_json::from_value(raw.clone()).unwrap() else {
+            panic!("expected an open request");
+        };
+        assert!(plan.validate("qsv", 28672).is_ok());
+        assert!(plan.validate("amf", 28672).is_err());
+        assert!(plan.validate("qsv", 28671).is_err());
+        plan.slots[0].out.offset -= 1;
+        assert!(plan.validate("qsv", 28672).is_err());
+        plan.slots[0].out.offset = u64::MAX;
+        assert!(plan.validate("qsv", u64::MAX).is_err());
+        let mut quality = raw;
+        quality["vt_quality_permille"] = json!(800);
+        assert!(serde_json::from_value::<Request>(quality).is_err());
+    }
+}
