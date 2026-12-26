@@ -1,5 +1,7 @@
 //! Exact input equality within one immutable export. The caller owns codec and packet eligibility.
 
+mod cycle;
+
 use std::sync::atomic::Ordering;
 
 use effectcraft_color::BlendMode;
@@ -408,6 +410,7 @@ fn splice_hits<T: Copy + PartialEq>(
     // alone lose that time as soon as an earlier group was replayed.
     let mut sources = storage::<(usize, u64)>(slots, &mut room)?;
     let mut inputs = storage::<T>((slots + 1).checked_mul(width)?, &mut room)?;
+    let mut history = cycle::History::new(comp, total, k, slots, &mut room);
     let shutter = (comp.enable_motion_blur && comp.layers.iter().any(moving_shutter)).then(|| job.renderer_on(crate::JobRenderer::Cpu));
     let mut remaining = 2 * MAX_FRAMES;
     let mut fresh = 0;
@@ -438,6 +441,9 @@ fn splice_hits<T: Copy + PartialEq>(
             inputs.truncate(start);
             continue 'groups;
         }
+        if let Some(history) = &mut history {
+            history.record(candidate);
+        }
         if sources.len() == slots {
             let slot = (fresh / k as usize) % slots;
             sources[slot] = (fresh, at);
@@ -447,6 +453,9 @@ fn splice_hits<T: Copy + PartialEq>(
             sources.push((fresh, at));
         }
         fresh += k as usize;
+    }
+    if let Some(history) = history {
+        history.replay(&mut hits);
     }
     (running(job) && !hits.is_empty()).then_some(hits)
 }
