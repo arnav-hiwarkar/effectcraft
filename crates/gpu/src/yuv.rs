@@ -661,7 +661,8 @@ fn submit<'a, I: Into<MovieInput>>(
     }
     // The resize shader derives its filter centres from textureDimensions.
     // A padded texture could otherwise pull stale pixels into the right edge.
-    if input_size != (w, h) {
+    // Master crops carry the logical extent and check each load themselves.
+    if input_size != (w, h) && !matches!(path, Path::Master422 | Path::Master444) {
         let extent = img.texture.size();
         if (extent.width, extent.height) != input_size {
             return None;
