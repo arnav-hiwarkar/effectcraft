@@ -3,7 +3,7 @@
 D=$(dirname "$0"); mkdir -p $BENCH/proj $BENCH/out; L=/usr/lib/x86_64-linux-gnu
 R="timeout 900 python3 $D/run.py"
 [ -e $BENCH/cli-base ] || cp $BENCH/cli-all $BENCH/cli-base
-G=$1; G=${G#*-}; case $1 in callers-*) ;; draw-*) python3 $D/gen.py $BENCH/cli-base ${1#draw-};; stack-*) case $G in vid) ps="vid0 vid1 vid3 vidadj3";; board) ps="board0 board1 board3 boardadj3";; clear) ps="clear0 clear1 clear3";; still) ps="still0 still3 key1 key3";; look) ps="look look16";; demo) ps=demo;; *) ps="moving levels moving4k";; esac; python3 $D/gen.py $BENCH/cli-base $ps;; *) python3 $D/gen.py $BENCH/cli-base;; esac
+G=$1; G=${G#*-}; case $1 in callers-*) ;; draw-*) python3 $D/gen.py $BENCH/cli-base ${1#draw-};; stack-*) case $G in vid) ps="vid1 vid3";; board) ps="board1 board3";; clear) ps="clear3 key3";; still) ps="still0 still3 key1 key3";; look) ps="look look16";; demo) ps=demo;; *) ps="moving levels";; esac; python3 $D/gen.py $BENCH/cli-base $ps;; *) python3 $D/gen.py $BENCH/cli-base;; esac
 case $1 in
 profile)
   P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}

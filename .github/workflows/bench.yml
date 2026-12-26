@@ -69,7 +69,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [stack-vid, stack-board, stack-clear, stack-still, stack-old, stack-look, stack-demo] }
+      matrix: { part: [stack-vid, stack-board, stack-clear, stack-old, stack-look, stack-demo] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
