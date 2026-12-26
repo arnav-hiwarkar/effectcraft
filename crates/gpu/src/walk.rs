@@ -89,9 +89,12 @@ pub(crate) fn render_with_tail<'a>(
         return None;
     }
     let visible = r.visible_layers(&ctx);
-    let (start, mut canvas) = match crate::damage::draw(e, r, &ctx, (w, h), &visible) {
-        Some((count, result)) => (count, result?),
-        None => (0, e.zeros(w, h)),
+    // Resolve occlusion and required hidden reads before preparing a prefix.
+    // Keep the original indices for 3D runs and the movie tail's first flag.
+    let first = first_seen(r, &ctx, &visible, (w, h));
+    let (start, mut canvas) = match crate::damage::draw(e, r, &ctx, (w, h), &visible[first..]) {
+        Some((count, result)) => (first + count, result?),
+        None => (first, e.zeros(w, h)),
     };
     let mut deferred = false;
     draw_layers(e, r, &ctx, &mut canvas, &visible, start, |e, layer, first| {
@@ -141,7 +144,22 @@ fn on_cpu(e: &mut Enc, canvas: &mut GpuImage, f: impl FnOnce(&mut Image)) -> Opt
 }
 
 fn draw_comp<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, canvas: &mut GpuImage) -> Option<()> {
-    draw_layers(e, r, ctx, canvas, &r.visible_layers(ctx), 0, |_, _, _| false)
+    let visible = r.visible_layers(ctx);
+    let first = first_seen(r, ctx, &visible, (canvas.width, canvas.height));
+    draw_layers(e, r, ctx, canvas, &visible, first, |_, _, _| false)
+}
+
+/// The first of the `visible` layers that is not hidden by one above it. Footage hides those below
+/// only with its picture at hand, from which it is then drawn.
+fn first_seen(r: &Renderer, ctx: &EvalCtx, visible: &[&Layer], size: (u32, u32)) -> usize {
+    let solid = r.covered_below(ctx, visible, size);
+    let above = &visible[solid..];
+    // (with linear blending the layer is drawn from another picture than the one looked at here)
+    let footage = if r.pipe().to_blend().is_some() { 0 } else { r.covered_by_footage(ctx, above, size, true) };
+    let read = |l: &Layer| movie_levels(r, ctx, l).is_some() || picture(r, ctx, l).is_some_and(|p| !p.img.is_empty());
+    let first = if footage > 0 && above.get(footage).is_some_and(|l| read(l)) { solid + footage } else { solid };
+    r.read_hidden(ctx, &visible[..first]);
+    first
 }
 
 fn draw_layers<'a>(
@@ -310,7 +328,7 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
         return Some(());
     }
     let opacity = r.layer_opacity(ctx, layer);
-    if opacity <= 0.0 {
+    if opacity <= 0.0 || r.out_of_sight(ctx, layer, (canvas.width, canvas.height)) {
         return Some(());
     }
     if r.paired_effect_motion(ctx, layer) {

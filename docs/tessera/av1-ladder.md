@@ -20,7 +20,7 @@ The Rust entry point `export_av1_ladder` returns the first report and a prefix o
 
 - For rates with the same picture as the first output, the normal movie pipeline retains its held pictures and render-ahead. Each encoder borrows the packed picture.
 - With different pictures, sample and weave fields once, then crop once. Resize every output directly from that crop. A smaller first output can precede a larger one. An enlargement may reach twice the cropped width and height. A resize that shrinks one axis while enlarging the other ends the shared run. A matching size with a different active filter needs its own conversion.
-- A distinct follower size and filter gets one set of packed planes, even when other rates intervene. Adjacent frames with the same known renderer key keep the packed inputs across batch boundaries. An unknown key requires fresh rendering.
+- A distinct follower size and filter gets one set of packed planes, even when other rates intervene. Adjacent frames with the same known renderer key keep the packed inputs across batch boundaries. An unknown key requires fresh rendering unless the separate whole-picture proof below succeeds.
 - For 8-bit pictures, followers at the leader's size can borrow its widened input planes immediately after a successful encode at the same frame index. Each distinct scaled picture widens once and retains the result through verified holds. Main10 uses its original samples. Geometry, plane length and depth must agree before a follower can consume the words.
 - Each distinct bitrate recipe has one continuous AV1 encoder. Every fresh presentation tick advances every surviving encoder, including on a hold or keyframe. The first output encodes before its followers. Followers can run concurrently on existing Rayon workers. The owner accepts packets in queue order, verifies keyframe alignment and handles the original audio and WebM group boundaries.
 - Quality-mode exports retain parallel closed groups. The exporter opens one encoder for the track description, then starts additional encoders only for uncached ranges. It retires them on replay. A cached target-bitrate stream still has to match in full. A quality-mode edit can combine cached and newly encoded groups.
@@ -30,6 +30,24 @@ The Rust entry point `export_av1_ladder` returns the first report and a prefix o
 - When the first output already has matching Opus, use its audio packets. Otherwise an adjacent run of identical active Opus settings shares its first follower's encoder, even across video rates. Match channel count, application and target bitrate on the common 48 kHz clock. A silent file or changed recipe ends that run. Different runs can encode concurrently. Only a prefix survives a failed write, so no copy can outlive its audio source.
 
 The first report counts staged outputs, outputs reusing AV1 packets, frame indices with parallel follower dispatch, and additional scaled pictures packed. The last counter excludes the first output's resize and unscaled inputs. The follower Opus reuse counter counts each additional file written with a nonempty group from another follower, including work later discarded. Dispatch counts cannot establish simultaneous execution or speedup.
+
+## Returning generated pictures
+
+Matching sizes and active filters already share one pack across different rates. The remaining repeated work occurs across time. With a scaled follower, an A–B–A sequence used to draw A twice, resize it twice per distinct filter and pack it twice. The rate-only movie path has its own hold machinery.
+
+Set `EFFECTCRAFT_TESSERA_HOLDS=1` alongside the ladder switch to reuse complete packed inputs across intervening pictures. The same feature is included in `EFFECTCRAFT_TESSERA=1`. Set the holds switch to `0` for the control. The scaled path reports `ladder source draws` and `certified ladder returns`. An ordinary adjacent hold bypasses both counters. A certified return can also cover an adjacent frame that had no ordinary renderer key.
+
+The existing private-track proof compares generated CPU canvases at full resolution before output resizing. It requires a progressive, uncropped RGB job with an 8-bit project and render. A Main10 encoder can widen those inputs. Examples of refusals include visual footage, a deep source, expression-dependent transforms, motion blur on a participating layer and unproven matte dependencies. A qualifying audio-only layer keeps its own clock. On a refusal the ordinary draw path remains available.
+
+Each proof compares up to 56 upcoming samples together with up to eight saved representatives. Class numbers expire with the proof. Re-evaluating the representatives gives the new samples a common reference even across mux groups. Retention requires another matching sample in the lookahead. The cache drops representatives absent from the next window. A long gap can therefore require another draw. A hit restores the leader and all active filter outputs together. Every AV1 controller still receives every index, including keys. No AV1 packet, float canvas or audio is kept by this cache.
+
+Only the memory remaining after follower admission is available, capped at 32 MiB and the job cache budget. Charge the capacities of all retained planes and their owning structures to the memory accountant and any enabled retention credits. Changing the scale list clears the saved sets. If a mux reservation fails with saved pictures, release them, disable further retention and retry once. There is no wait for memory.
+
+### Returning-picture disproof
+
+The synthetic regression alternates two poses over 64 frames with a third pose for a single tick at the proof boundary. Three Main10 follower rates use two filters at one odd size. With adequate retention the prediction is three source draws and six follower packs, versus 64 draws and 128 packs with holds off. Require identical complete WebM files for the leader and every rate with reuse off, on and refused under a one-byte budget. This regression has not run.
+
+Repeat with unique motion, cropped footage, deep projects, very long gaps, an animated overlay, low memory, 4K, audio, early Stop and a failed suffix. Record the full queue duration, peak memory, every output's timing, keys, decoded frames, counters and publication status. Reject any changed delivery. Even an ideal 64-to-3 reduction would require the eliminated work's stage to account for at least 94.4% of baseline time to approach 10× overall. Reject the throughput claim above one tenth of the matched control's wall time. All speed, equivalence and memory results remain unmeasured.
 
 ## Opt-in single-image super-resolution
 

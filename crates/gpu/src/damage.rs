@@ -265,7 +265,7 @@ fn prepare(r: &Renderer, ctx: &EvalCtx, size: (u32, u32), mut budget: usize, lay
     let mut sources = Vec::new();
     for &layer in layers {
         let opacity = r.layer_opacity(ctx, layer);
-        if opacity <= 0.0 {
+        if opacity <= 0.0 || r.out_of_sight(ctx, layer, size) {
             continue;
         }
         let Some(st) = r.styled_layer(ctx, layer) else { continue };
