@@ -54,6 +54,22 @@ allocation, matching device and generation, compatible plane pitches,
 authenticated handle transport, producer completion and explicit encoder
 release before reuse. No such contract exists in v1.
 
+## Planar encoder inputs
+
+A native hardware GPU can fuse the final pixel-aligned Normal layer
+when producing separate Y, U and V planes for a software encoder or
+when the hardware surface queue is full. This path requires no helper
+or surface lease. It preserves the existing low-aligned ten-bit words
+and the reader's removal of row padding. The semiplanar variant instead
+interleaves U and V and uses the high ten bits for P010. Both layouts
+can occupy the same number of bytes, so a reused allocation alone
+cannot identify the packing.
+
+Odd planar frames and mean-colour chroma keep the original conversion.
+Odd hardware surfaces are still refused. Software GPU adapters keep the
+ordinary renderer. A fractional transform or unavailable fused pipeline
+uses the prepared layer in the original warp.
+
 ## Byte ledger
 
 For one fresh aligned picture, count reads and writes separately. Let A
@@ -74,7 +90,7 @@ held capacity add no copy by themselves.
 | Through VT input, 8-bit / 10-bit | 32.5 / 49 | 29.5 / 43 | 26.5 / 37 | 23.5 / 31 |
 
 For the final pixel-aligned Normal draw, compare the whole sequence
-from the backdrop onward. Fusing this draw into the lease kernel removes
+from the backdrop onward. Fusing this draw into either packing kernel removes
 the full float canvas write and subsequent read, 32 logical bytes per
 pixel. A sole visible layer also saves the 16-byte transparent backdrop
 read. The blank texture can still be allocated and bound. Multilayer

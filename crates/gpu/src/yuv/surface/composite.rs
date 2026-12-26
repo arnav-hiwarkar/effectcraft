@@ -356,6 +356,48 @@ mod tests {
     }
 
     #[test]
+    fn alternating_main10_and_p010_changes_layout_on_the_same_storage() {
+        use effectcraft_raster::yuv::Frame420;
+
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        pipe.trim();
+        let surface = pipe.surface_pipeline(&g.device, None).unwrap();
+        let mut s = Scene::new(BitDepth::Bpc32);
+        let size = (128, 32);
+        s.comp.width = size.0;
+        s.comp.height = size.1;
+        *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+        let top = s.footage(size.0, size.1);
+        s.push(top);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(gpu);
+        let pack = |uv: bool| {
+            let (target, pipeline) = if uv { (Target::StagedSurface, surface) } else { (Target::Staged, &pipe.pipe) };
+            let packing = Packing { target, pipeline, resize: None };
+            start_for(&mut Enc::new(g), pipe, size, [0.11, 0.25, 0.74], Conversion::Main10, packing, |e| {
+                let input = render(e, pipe, &r, s.cid, Tick::ZERO, size, uv)?;
+                assert!(input.composite.is_some());
+                Some(input)
+            })
+            .unwrap()
+        };
+        let first = pack(false);
+        let storage = first.buffers.output.storage.clone();
+        let planes = first.finish().unwrap();
+        let Frame420::Bits10(p) = &planes else { panic!("expected Main10") };
+        let interleaved = p.u.iter().zip(&p.v).flat_map(|(u, v)| [u, v]);
+        let expected: Vec<_> = p.y.iter().chain(interleaved).flat_map(|&code| (code << 6).to_le_bytes()).collect();
+        let next = pack(true);
+        assert_eq!(next.buffers.output.storage, storage);
+        assert_eq!(next.lease(Format::P010Le).unwrap().bytes(), expected);
+        let last = pack(false);
+        assert_eq!(last.buffers.output.storage, storage);
+        assert_eq!(last.finish().unwrap(), planes);
+    }
+
+    #[test]
     fn odd_surface_is_declined_before_render_or_map() {
         let Some(gpu) = gpu() else { return };
         let g = gpu.context();
