@@ -5,6 +5,7 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod bicubic;
 pub mod blur;
 pub mod channels3d;
 pub mod cuts;
@@ -20,6 +21,7 @@ pub use over::{Bytes, Stored, over as over_pixel, quantize_row};
 use effectcraft_color::{BlendMode, blend_pixel};
 use rayon::prelude::*;
 
+pub use bicubic::BicubicCrop;
 pub use blur::{
     RADIAL_BLUR_SAMPLES, box_blur, box_blur_mask, box_radii, directional_blur, gaussian_blur, gaussian_blur_exact, gaussian_blur_mask, gaussian_blur_unbounded,
     gaussian_blur_unbounded_at, gaussian_is_exact, radial_blur, radial_blur_spin_degrees, radial_blur_zoom_scale,
@@ -312,10 +314,14 @@ impl Image {
     }
 
     fn bicubic_checked(&self, (x, wx): (i64, [f32; 4]), (y, wy): (i64, [f32; 4])) -> Px {
+        Self::bicubic_read(wx, wy, |i, j| self.get(x + i as i64, y + j as i64))
+    }
+
+    fn bicubic_read(wx: [f32; 4], wy: [f32; 4], read: impl Fn(usize, usize) -> Px) -> Px {
         let mut o = [0.0f32; 4];
         for j in 0..4 {
             for i in 0..4 {
-                let p = self.get(x + i as i64, y + j as i64);
+                let p = read(i, j);
                 let k = wx[i] * wy[j];
                 for c in 0..4 {
                     o[c] += p[c] * k;
@@ -325,43 +331,22 @@ impl Image {
         Self::normalize_bicubic(o)
     }
 
-    /// Bicubic resize with sample centres clamped to the image and transparent
-    /// exterior taps. The caller handles any prefilter needed for large reductions.
-    pub fn resize_bicubic(&self, w: u32, h: u32) -> Image {
-        let mut out = Image::new(w, h);
-        if self.is_empty() || out.is_empty() {
-            return out;
-        }
-        let axis = |src: u32, dst: u32| {
-            let scale = src as f64 / dst as f64;
-            (0..dst).map(move |i| Self::cubic_taps(((i as f64 + 0.5) * scale).clamp(0.5, src as f64 - 0.5)))
-        };
-        let columns: Vec<_> = axis(self.width, w).collect();
-        for ((y, wy), line) in axis(self.height, h).zip(out.data.chunks_exact_mut(w as usize)) {
-            for (&(x, wx), pixel) in columns.iter().zip(line) {
-                let mut p = if x >= 0 && x + 4 <= self.width as i64 && y >= 0 && y + 4 <= self.height as i64 {
-                    // Read contiguous rows but keep the scalar sampler's tap order.
-                    // A separable pass would round the intermediate sums differently.
-                    let mut o = [0.0; 4];
-                    for (j, weight) in wy.iter().enumerate() {
-                        let start = (y as usize + j) * self.width as usize + x as usize;
-                        let row = &self.data[start..start + 4];
-                        for i in 0..4 {
-                            let k = wx[i] * weight;
-                            for c in 0..4 {
-                                o[c] += row[i][c] * k;
-                            }
-                        }
-                    }
-                    Self::normalize_bicubic(o)
-                } else {
-                    self.bicubic_checked((x, wx), (y, wy))
-                };
-                p[3] = p[3].min(1.0);
-                *pixel = p;
+    #[inline]
+    fn bicubic_inside(&self, (x, wx): (i64, [f32; 4]), (y, wy): (i64, [f32; 4])) -> Px {
+        // Read contiguous rows but keep the scalar sampler's tap order.
+        // A separable pass would round the intermediate sums differently.
+        let mut o = [0.0; 4];
+        for (j, weight) in wy.iter().enumerate() {
+            let start = (y as usize + j) * self.width as usize + x as usize;
+            let row = &self.data[start..start + 4];
+            for i in 0..4 {
+                let k = wx[i] * weight;
+                for c in 0..4 {
+                    o[c] += row[i][c] * k;
+                }
             }
         }
-        out
+        Self::normalize_bicubic(o)
     }
 
     fn normalize_bicubic(mut o: Px) -> Px {
@@ -406,13 +391,36 @@ impl Image {
         }
         out
     }
-    /// Sub-rectangle copy (clipped).
+    /// Copy the intersection verbatim, leaving any exterior transparent.
     pub fn crop(&self, x: i64, y: i64, w: u32, h: u32) -> Image {
-        let mut out = Image::new(w, h);
-        out.rows_mut().for_each(|(oy, row)| {
-            for (ox, px) in row.iter_mut().enumerate() {
-                *px = self.get(x + ox as i64, y + oy as i64);
+        let axis = |origin: i64, src: u32, dst: u32| {
+            let start = origin.clamp(0, i64::from(src)) as u32;
+            let pad = origin.saturating_neg().clamp(0, i64::from(dst)) as u32;
+            (start as usize, pad as usize, (src - start).min(dst - pad) as usize)
+        };
+        let (sx, dx, cols) = axis(x, self.width, w);
+        let (sy, dy, rows) = axis(y, self.height, h);
+        if cols == 0 || rows == 0 {
+            return Image::new(w, h);
+        }
+        let stride = self.width as usize;
+        let src = &self.data[sy * stride..(sy + rows) * stride];
+        if cols == w as usize && rows == h as usize {
+            // Dense matte and adjustment crops need no zero fill.
+            let mut data = Vec::with_capacity(cols * rows);
+            if cols == stride {
+                data.extend_from_slice(src);
+            } else {
+                for row in src.chunks_exact(stride) {
+                    data.extend_from_slice(&row[sx..sx + cols]);
+                }
             }
+            return Image { width: w, height: h, data };
+        }
+        let mut out = Image::new(w, h);
+        let dst = &mut out.data[dy * w as usize..(dy + rows) * w as usize];
+        dst.par_chunks_exact_mut(w as usize).zip(src.par_chunks_exact(stride)).for_each(|(to, from)| {
+            to[dx..dx + cols].copy_from_slice(&from[sx..sx + cols]);
         });
         out
     }
@@ -581,6 +589,25 @@ impl Image {
             *dst = blend_pixel(mode, *dst, sp, n);
         }
     }
+    /// The rectangle `[x0, y0, x1, y1]` outside which every channel of this image is zero (NaN is not). An
+    /// opaque picture is known by its edges.
+    pub fn drawn_rect(&self) -> [u32; 4] {
+        let w = self.width.max(1) as usize;
+        let drawn = |p: &Px| p.iter().any(|v| *v != 0.0);
+        let mut rows = self.data.chunks_exact(w);
+        let Some(top) = rows.position(|row| row.iter().any(drawn)) else { return [0; 4] };
+        let bottom = rows.rposition(|row| row.iter().any(drawn)).map_or(top + 1, |last| top + last + 2);
+        let (mut left, mut right) = (w, 0);
+        for row in self.data.chunks_exact(w).take(bottom).skip(top) {
+            left = row[..left].iter().position(drawn).unwrap_or(left);
+            right += row[right..].iter().rposition(drawn).map_or(0, |last| last + 1);
+            if left == 0 && right == w {
+                break;
+            }
+        }
+        [left, top, right, bottom].map(|v| v as u32)
+    }
+
     /// Bounding box of non-transparent pixels (x0, y0, x1, y1), None if empty.
     pub fn alpha_bounds(&self) -> Option<(u32, u32, u32, u32)> {
         let w = self.width as usize;
@@ -689,6 +716,32 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn crop_keeps_pixel_bits_and_transparent_padding_on_each_side() {
+        let mut img = Image::new(7, 5);
+        for (i, pixel) in img.data.iter_mut().enumerate() {
+            *pixel = [i as f32 - 1.0, -0.0, f32::from_bits(0x7fc00003), (i % 3) as f32 * 0.5];
+        }
+        for (x, y, w, h) in [
+            (0, 1, 7, 3),
+            (3, 1, 3, 4),
+            (-2, 3, 11, 3),
+            (5, -1, 4, 8),
+            (i64::MAX, i64::MIN, 3, 2),
+            (1, 1, 0, 3),
+            (0, 0, 5, 0),
+        ] {
+            let result = img.crop(x, y, w, h);
+            assert_eq!((result.width, result.height), (w, h));
+            for j in 0..h {
+                for i in 0..w {
+                    let expected = img.get(x.saturating_add(i64::from(i)), y.saturating_add(i64::from(j)));
+                    assert_eq!(result.data[result.idx(i, j)].map(f32::to_bits), expected.map(f32::to_bits));
+                }
+            }
+        }
+    }
 
     #[test]
     fn thumbnail_matches_sampling_straight_alpha_bytes() {
