@@ -1,4 +1,4 @@
-//! A fixed point of the pinned, single-reference HEVC encoder. A shared
+//! A fixed point of the pinned, single-reference HEVC encoder. An identical
 //! source only earns a probe. A P picture must reproduce its entire filtered
 //! reference before its slice data can be used on the next identical input.
 
@@ -13,7 +13,8 @@ use super::{ExportError, Packet, Pixels, Region, Result, enc_err, encode_hevc};
 use crate::reuse::Reservation;
 
 /// A weak owner prevents address recycling without holding the sample storage.
-/// Repacking identical pixels in a different allocation just misses.
+/// Fresh allocations need a separate comparison against the widened input.
+#[derive(Clone)]
 pub(super) enum Source {
     Packed(Weak<Frame420>),
     Deep(Weak<Planes<u16>>),
@@ -50,6 +51,8 @@ pub(super) struct Still {
     shown: u32,
     coded: u32,
     previous: Option<Source>,
+    // Only a fresh uncached Main submission binds the widening buffer.
+    widened: Option<u64>,
     stable: Option<Stable>,
     budget: Option<usize>,
 }
@@ -86,17 +89,32 @@ impl Still {
         {
             return None;
         }
-        Some(Self { shown: 0, coded: 0, previous: None, stable: None, budget })
+        Some(Self { shown: 0, coded: 0, previous: None, widened: None, stable: None, budget })
     }
 
     fn repeated(&self, source: Option<&Source>) -> bool {
         self.shown != 0 && self.previous.as_ref().zip(source).is_some_and(|(a, b)| a.same(b))
     }
 
+    /// Called immediately before preparing this Main input. Either every
+    /// sample matches or prepare replaces the scratch with the new picture.
+    /// A lane gap, cached group or early identity replay breaks the chain.
+    pub(super) fn repacked(&mut self, frame: &Frame420, words: &Planes<u16>, index: u64, keyint: u32) -> bool {
+        let last = self.widened.replace(index);
+        self.shown != 0 && self.shown < keyint && last.and_then(|i| i.checked_add(1)) == Some(index) && super::hold::same(frame, words)
+    }
+
     /// With no group cache to populate we can return before widening. Only
     /// the same allocation as the already validated and encoded source fits.
     pub(super) fn replay(&mut self, source: Option<&Source>, keyint: u32) -> Result<Option<Packet>> {
-        if self.shown >= keyint || !self.repeated(source) {
+        if !self.repeated(source) {
+            return Ok(None);
+        }
+        self.replay_equal(keyint)
+    }
+
+    fn replay_equal(&mut self, keyint: u32) -> Result<Option<Packet>> {
+        if self.shown == 0 || self.shown >= keyint {
             return Ok(None);
         }
         let Some(stable) = &mut self.stable else { return Ok(None) };
@@ -106,7 +124,7 @@ impl Still {
         Ok(Some(stable.packet.clone()))
     }
 
-    fn begin(&mut self, enc: &mut Encoder, source: Option<Source>) -> Result<bool> {
+    fn begin(&mut self, enc: &mut Encoder, source: Option<Source>) -> Result<()> {
         if self.shown == enc.config().keyint {
             // The physical encoder no longer knows the logical IDR position.
             // A fresh CQ encoder starts with the same parameter sets and IDR.
@@ -116,17 +134,19 @@ impl Still {
             self.shown = 0;
             self.coded = 0;
         }
-        let repeat = self.repeated(source.as_ref());
         self.previous = source;
         self.stable = None;
-        Ok(repeat)
+        Ok(())
     }
 
-    fn encode(&mut self, enc: &mut Encoder, p: &Planes<u16>, regions: &[Region], source: Option<Source>) -> Result<Packet> {
-        if let Some(packet) = self.replay(source.as_ref(), enc.config().keyint)? {
+    pub(super) fn encode(&mut self, enc: &mut Encoder, p: &Planes<u16>, regions: &[Region], source: Option<Source>, repacked: bool) -> Result<Packet> {
+        let keyint = enc.config().keyint;
+        let repeat = self.shown < keyint && (repacked || self.repeated(source.as_ref()));
+        if repeat && let Some(packet) = self.replay_equal(keyint)? {
+            self.previous = source;
             return Ok(packet);
         }
-        let repeat = self.begin(enc, source)?;
+        self.begin(enc, source)?;
         let before = if repeat { snapshot(enc, self.budget) } else { None };
         let width = enc.config().width as usize;
         let mut packet = encode_hevc(p, enc, width, regions)?;
@@ -168,7 +188,7 @@ pub(super) fn submit(
     if !adjacent {
         state.previous = None;
     }
-    state.encode(enc, p, regions, source)
+    state.encode(enc, p, regions, source, false)
 }
 
 fn snapshot(enc: &Encoder, budget: Option<usize>) -> Option<([Vec<u16>; 3], Arc<dyn MemoryHolder>)> {
@@ -240,6 +260,100 @@ mod tests {
         let ([a], [b]) = (actual.as_slice(), expected.as_slice()) else { panic!("expected one sample") };
         assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto), "display index {index}");
         assert_eq!(trial.enc.last_reconstruction(), plain.enc.last_reconstruction());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn group_hits_skip_widening_but_new_owners_and_partial_tails_take_the_full_path() {
+        let mut trial = movie(CodecProfile::Main, 4, 14);
+        let mut plain = movie(CodecProfile::Main, 4, 14);
+        plain.gop = None;
+        let mut pixels = input(CodecProfile::Main, 0);
+        let old = Arc::downgrade(&pixels);
+        for i in 0..14 {
+            if i == 5 {
+                // Same words, new allocation. One ordinary comparison can
+                // verify it for the rest of this run, even across batches.
+                pixels = input(CodecProfile::Main, 0);
+                assert!(old.upgrade().is_none());
+            } else if i == 7 {
+                pixels = input(CodecProfile::Main, 80);
+            } else if i == 8 {
+                pixels = input(CodecProfile::Main, 0);
+            }
+            // Release conversion scratch between submissions. A verified
+            // hit must be independent of whatever happened to that scratch.
+            trial.planes = Default::default();
+            let actual = trial.encode_shared(&pixels, i, None).unwrap();
+            let expected = plain.encode(&pixels, i).unwrap();
+            let ([a], [b]) = (actual.as_slice(), expected.as_slice()) else { panic!("expected one sample") };
+            assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto), "picture {i}");
+            if matches!(i, 1..=4 | 6 | 9..=10) {
+                assert!(trial.planes.buf.y.is_empty(), "reconverted a held picture at {i}");
+            } else {
+                assert!(!trial.planes.buf.y.is_empty(), "skipped verification at {i}");
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_weak_group_binding_cannot_hide_copy_on_write_at_the_last_chroma_sample() {
+        let mut trial = movie(CodecProfile::Main10, 4, 12);
+        let mut plain = movie(CodecProfile::Main10, 4, 12);
+        plain.gop = None;
+        let mut packed = Arc::new(Frame420::Bits10(Planes { y: vec![512; 256], u: vec![512; 64], v: vec![512; 64] }));
+        for i in 0..12 {
+            if i == 7 {
+                let old = Arc::downgrade(&packed);
+                let Frame420::Bits10(p) = Arc::make_mut(&mut packed) else { panic!() };
+                p.v[63] ^= 1;
+                assert!(old.upgrade().is_none());
+            }
+            let pixels = Pixels::Held420(Arc::clone(&packed));
+            let actual = trial.encode(&pixels, i).unwrap();
+            let expected = plain.encode(&pixels, i).unwrap();
+            let ([a], [b]) = (actual.as_slice(), expected.as_slice()) else { panic!("expected one sample") };
+            assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto), "picture {i}");
+            if i == 7 {
+                let repaired = &trial.gop.as_ref().unwrap().frames[3];
+                let Frame420::Bits10(p) = packed.as_ref() else { panic!() };
+                assert!(repaired.matches(p), "cached packet survived a low-bit change");
+            }
+        }
+    }
+
+    #[test]
+    fn repacked_main_holds_match_continuous_encoding_through_pulses_and_lane_gaps() {
+        let mut trial = movie(CodecProfile::Main, 40, 47);
+        let mut plain = movie(CodecProfile::Main, 40, 47);
+        trial.still = Some(Still::new(&trial.enc, None).unwrap());
+        for i in 0..47 {
+            // No shared owner, even across the long flat run. A new allocation
+            // and identical luma must never hide a one-code chroma change.
+            let mut p = Planes { y: vec![128u8; 256], u: vec![128; 64], v: vec![128; 64] };
+            match i {
+                20 => p.y[255] ^= 1,
+                25 => p.u[63] ^= 1,
+                30 => p.v[63] ^= 1,
+                _ => {}
+            }
+            let index = if i < 16 { i } else { i + 40 };
+            let pixels = Pixels::Yuv420(Yuv420::default(), Frame420::Bits8(p));
+            let before = trial.still.as_ref().unwrap().coded;
+            let actual = trial.encode(&pixels, index).unwrap();
+            let expected = plain.encode(&pixels, index).unwrap();
+            let ([a], [b]) = (actual.as_slice(), expected.as_slice()) else { panic!("expected one sample") };
+            assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto), "display index {index}");
+            assert_eq!(trial.enc.last_reconstruction(), plain.enc.last_reconstruction());
+            let state = trial.still.as_ref().unwrap();
+            match i {
+                15 => assert!(state.coded < state.shown, "freshly packed identical samples did not bypass the codec"),
+                16 | 20 | 21 | 25 | 26 | 30 | 31 => assert!(state.coded > before, "gap or changed sample reused a slice"),
+                40 => assert!(a.key && state.coded < before, "missed the IDR after retiming"),
+                _ => {}
+            }
+        }
     }
 
     #[test]

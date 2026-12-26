@@ -1,0 +1,198 @@
+//! Original generated artwork. A red exposure interrupts a blue hold.
+//! Both the track table and the public importer must place it at its own time.
+
+use std::fs::File;
+use std::path::Path;
+use std::process::Command;
+
+use craft_media::isobmff::{TrackKind, open};
+use effectcraft_media::MediaPool;
+use effectcraft_project::render_queue::{AudioOutput, CodecProfile, OutputFormat, OutputModule, RateControlMode, RenderSettings, TimeSpan};
+use effectcraft_project::{Comp, ItemId, ItemKind, LayerSource, Project, Solid, build};
+use effectcraft_render::{NoFootage, disk_cache::DiskCache, passes::block_on};
+use effectcraft_time::FrameRate;
+
+use crate::{ExportError, Fanout, Job, JobOptions, export_with_setup, kept::RateReuse};
+
+const RATE: FrameRate = FrameRate::FPS_29_97;
+const FRAMES: i64 = 90;
+const RED: i64 = 41;
+
+fn pulse() -> (Project, ItemId) {
+    let mut project = Project::default();
+    let mut comp = Comp::new(64, 48, RATE, RATE.tick_of(FRAMES));
+    comp.background = [0.0, 0.0, 1.0];
+    let solid = Solid { width: 64, height: 48, color: [1.0, 0.0, 0.0], pixel_aspect: 1.0 };
+    let item = project.add_item("Red", Default::default(), None, ItemKind::Solid(solid));
+    let mut layer = build::layer(&mut project, &comp, "Red", LayerSource::Solid { item }, (64, 48), None);
+    (layer.in_point, layer.out_point) = (RATE.tick_of(RED), RATE.tick_of(RED + 1));
+    comp.layers.push(layer);
+    let id = project.add_item("Pulse", Default::default(), None, ItemKind::Comp(comp.into()));
+    (project, id)
+}
+
+fn check_packets(path: &Path, expected: &[String]) {
+    let probe = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts,dts,duration", "-of", "csv=p=0"])
+        .arg(path)
+        .output();
+    if probe.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return;
+    }
+    let probe = probe.unwrap();
+    assert!(probe.status.success(), "{}", String::from_utf8_lossy(&probe.stderr));
+    let packets = String::from_utf8(probe.stdout).unwrap();
+    assert_eq!(packets.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn variable_holds_preserve_fractional_timing_audio_and_backward_seeks() {
+    let (project, comp) = pulse();
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let dir = tempfile::tempdir().unwrap();
+    let cache = DiskCache::open(dir.path().join("cache"), 1 << 24).unwrap();
+    for profile in [CodecProfile::Main, CodecProfile::Main10] {
+        let mut output = OutputModule::for_format(OutputFormat::Hevc);
+        output.codec.rate_control = RateControlMode::Quality;
+        output.codec.profile = profile;
+        output.audio = AudioOutput::On;
+        output.audio_sample_rate = 48_000;
+        output.keyframe_interval = 1;
+        let path = dir.path().join(format!("{profile:?}.mp4"));
+        let job = Job {
+            project: &project,
+            comp,
+            settings: &settings,
+            output: &output,
+            path: path.to_str().unwrap(),
+            expr: None,
+            footage: &NoFootage,
+            accel: None,
+            nested_switches: true,
+            sink: None,
+            options: JobOptions { strict_footage: true, kept: Some(&cache), ..Default::default() },
+        };
+        let mut counts = None;
+        let mut done = 0;
+        let report = block_on(export_with_setup(
+            &job,
+            &mut |p| {
+                assert!(p.done >= done && p.done <= p.total);
+                done = p.done;
+                true
+            },
+            RateReuse::Whole,
+            false,
+            Fanout::default(),
+            |cx| cx.hevc_vfr = Some(Default::default()),
+            |cx| counts = cx.hevc_vfr.as_ref().unwrap().get().copied(),
+        ))
+        .unwrap();
+        let (encodes, written) = counts.expect("VFR admitted");
+        assert!(report.audio && encodes < written && written < report.frames);
+        assert_eq!((done, report.frames), (FRAMES as u64, FRAMES as u64));
+        assert_eq!(report.timing.reused_frames, 0);
+        let file = File::open(&path).unwrap();
+        let movie = open(&file).unwrap();
+        let video = movie.tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap();
+        let audio = movie.tracks.iter().find(|t| t.kind == TrackKind::Audio).unwrap();
+        assert_eq!(video.samples.len() as u64, written);
+        assert_eq!(i64::from(video.timescale), RATE.num);
+        assert!(video.edits.is_empty() && !audio.samples.is_empty());
+        assert_eq!(audio.edits[0].segment_duration, video.tkhd_duration);
+        assert_eq!(video.tkhd_duration, movie.duration);
+        let mut end = 0;
+        let mut packets = Vec::new();
+        for sample in &video.samples {
+            assert!(sample.is_sync && sample.duration > 0);
+            assert_eq!((sample.pts, sample.dts), (end, end));
+            packets.push(format!("{end},{end},{}", sample.duration));
+            end += i64::from(sample.duration);
+        }
+        assert_eq!(end, FRAMES * RATE.den);
+        assert_eq!(i64::from(video.samples.last().unwrap().duration), RATE.den);
+        check_packets(&path, &packets);
+        let footage = effectcraft_media::probe(&path).unwrap();
+        assert_eq!(footage.frame_rate, RATE);
+        let pool = MediaPool::new();
+        for k in (0..FRAMES).chain([RED, 0, RED + 1, RED - 1, FRAMES - 1, RED]) {
+            let image = pool.frame_at(&footage, RATE.tick_of(k)).unwrap();
+            let pixel = image.data[image.idx(32, 24)];
+            assert_eq!(pixel[0] > pixel[2], k == RED, "{profile:?} at {k}: {pixel:?}");
+        }
+    }
+}
+
+#[test]
+fn cancelling_an_elided_run_leaves_the_existing_movie_intact() {
+    let (project, comp) = pulse();
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.audio = AudioOutput::Off;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keep.mp4");
+    std::fs::write(&path, b"previous").unwrap();
+    let job = Job {
+        project: &project,
+        comp,
+        settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+        output: &output,
+        path: path.to_str().unwrap(),
+        expr: None,
+        footage: &NoFootage,
+        accel: None,
+        nested_switches: true,
+        sink: None,
+        options: JobOptions { strict_footage: true, ..Default::default() },
+    };
+    let result = block_on(export_with_setup(
+        &job,
+        &mut |p| p.done == 0,
+        RateReuse::Whole,
+        false,
+        Fanout::default(),
+        |cx| cx.hevc_vfr = Some(Default::default()),
+        |_| {},
+    ));
+    assert!(matches!(result, Err(ExportError::Cancelled)));
+    assert_eq!(std::fs::read(path).unwrap(), b"previous");
+}
+
+#[test]
+fn admission_requires_a_sparse_proved_timeline_and_quality_rate_control() {
+    use effectcraft_project::render_queue::RenderLog;
+    use effectcraft_project::{Keyframe, Value};
+
+    let (mut project, comp) = pulse();
+    let fits = |project: &Project, mode, log| {
+        let mut output = OutputModule::for_format(OutputFormat::Hevc);
+        output.codec.rate_control = mode;
+        output.audio = AudioOutput::Off;
+        let job = Job {
+            project,
+            comp,
+            settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+            output: &output,
+            path: "preflight.mp4",
+            expr: None,
+            footage: &NoFootage,
+            accel: None,
+            nested_switches: true,
+            sink: None,
+            options: JobOptions { strict_footage: true, log, ..Default::default() },
+        };
+        let mut cx = crate::Cx::new(&job);
+        cx.hevc_vfr = Some(Default::default());
+        let c = cx.comp().unwrap();
+        let setup = super::super::prepare_movie(&cx, c, c.width, c.height, job.settings.frame_count(c), false).unwrap();
+        super::plan(&cx, &setup).is_some()
+    };
+    assert!(fits(&project, RateControlMode::Quality, RenderLog::ErrorsOnly));
+    assert!(!fits(&project, RateControlMode::Bitrate, RenderLog::ErrorsOnly));
+    assert!(!fits(&project, RateControlMode::Quality, RenderLog::PlusPerFrameInfo));
+    let layer = &mut project.comp_mut(comp).unwrap().layers[0];
+    (layer.in_point, layer.out_point) = (RATE.tick_of(0), RATE.tick_of(FRAMES));
+    layer.props.prop_mut("transform/opacity").unwrap().keys =
+        (0..FRAMES).map(|i| Keyframe::new(RATE.tick_of(i), Value::Scalar(if i % 2 == 0 { 100.0 } else { 0.0 }))).collect();
+    assert!(!fits(&project, RateControlMode::Quality, RenderLog::ErrorsOnly), "alternating single-frame exposures are not holds");
+}

@@ -17,7 +17,7 @@ fn alpha_byte(a: f32) -> f32 {
 }
 
 fn movie_pixel(x: u32, y: u32) -> vec4<f32> {
-    let p = textureLoad(frame, vec2<i32>(i32(x), i32(y)), 0);
+    let p = canvas_pixel(vec2<u32>(x, y));
     let na = is_nan(p.w);
     let t = threshold(x, y);
     if (has(STRAIGHT) || has(PREMULTIPLIED) || has(MATTE)) {
