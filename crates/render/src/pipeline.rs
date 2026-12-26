@@ -993,19 +993,38 @@ impl<'a> Renderer<'a> {
     /// The bytes of [`Self::comp_frame_cpu`]'s image. Where nothing is done to the whole frame once
     /// its layers are drawn, the image itself (33 MB at 1080p) need not be made.
     pub fn comp_frame_cpu_packed(&self, comp_id: ItemId, t: Tick, to: effectcraft_raster::Pack) -> Vec<u8> {
+        self.comp_frame_cpu_packed_with(comp_id, t, to, |_| None).unwrap_or_else(std::convert::identity)
+    }
+
+    /// Offer a deferred byte canvas to a synchronous consumer. If it
+    /// declines, or the frame needs whole-image processing, return the
+    /// ordinary packed bytes without evaluating the composition again.
+    pub fn comp_frame_cpu_packed_with<T>(
+        &self,
+        comp_id: ItemId,
+        t: Tick,
+        to: effectcraft_raster::Pack,
+        consume: impl FnOnce(&crate::ByteRows<'_>) -> Option<T>,
+    ) -> Result<T, Vec<u8>> {
         let out = self.output_pipe();
         let as_drawn = self.depth == 0 && self.opts.roi.is_none() && self.pipe.from_blend().is_none() && out.output().is_none() && out.output_hdr().is_none();
-        match self.project.comp(comp_id) {
+        Err(match self.project.comp(comp_id) {
             Some(comp) if as_drawn => {
                 let (w, h) = frame_size(comp.width, comp.height, self.opts.scale);
                 match self.clip {
-                    None => self.drawn(comp_id, comp, t, (w, h)).pack(to),
+                    None => {
+                        let canvas = self.drawn(comp_id, comp, t, (w, h));
+                        if let Some(result) = canvas.byte_rows(to).and_then(consume) {
+                            return Ok(result);
+                        }
+                        canvas.pack(to)
+                    }
                     Some(c) if c.within(w, h) => self.drawn(comp_id, comp, t, (w, h)).pack_part(c, to),
                     Some(_) => self.comp_frame_cpu(comp_id, t).packed(to),
                 }
             }
             _ => self.comp_frame_cpu(comp_id, t).packed(to),
-        }
+        })
     }
 
     /// A Normal, effect-free adjustment mixes the canvas with itself. Only elide
