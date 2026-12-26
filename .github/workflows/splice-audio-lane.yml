@@ -24,4 +24,5 @@ jobs:
         with:
           cache-on-failure: true
       - name: Exercise the production splice path with continuous AAC
-        run: cargo test -p effectcraft-export --lib pipeline::period::audio:: -- --nocapture
+        run: |
+          cargo test -p effectcraft-export --lib pipeline::period::audio:: -- --nocapture
