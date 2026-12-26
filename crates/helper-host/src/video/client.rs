@@ -179,6 +179,7 @@ pub struct BridgeReceipt {
     /// Optional operator-selected speed trial. Effective settings are unknown.
     pub requested_intel: Option<String>,
     requested_mode: Option<String>,
+    probe_inputs: Option<u32>,
     requested_rate: BridgeRate,
     cqp_probe: Option<[String; 3]>,
 }

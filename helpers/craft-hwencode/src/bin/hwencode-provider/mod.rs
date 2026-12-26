@@ -356,7 +356,7 @@ impl Job {
         let preroll = install.preroll();
         let mut encoder = Encoder::start(install, &plan, trial)?;
         let mut picture = Picture::black(&plan);
-        for frame in 0..preroll {
+        for frame in 0..install.probe_inputs() {
             #[cfg(windows)]
             if install.api == "mf" {
                 mf::paint(&mut picture.bytes, frame);
@@ -577,6 +577,7 @@ pub fn run() -> Result<()> {
                             "requested_rate":install.rate.receipt(&job.plan)});
                         if let Some(mode) = install.modes.label() {
                             reply["requested_mode"] = json!(mode);
+                            reply["probe_inputs"] = json!(install.probe_inputs());
                         }
                         if install.api == "mf" {
                             reply["d3d11va_verified_frames"] = json!(job.received);
