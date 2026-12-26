@@ -1,4 +1,4 @@
-//! CPU RGB Main10. Keep the final geometry and background composite in the plane writer.
+//! CPU Main10. Keep the final geometry and channel selection in the plane writer.
 
 use effectcraft_project::render_queue::{OutputModule, Resize, ResizeQuality};
 use effectcraft_raster::yuv::{BLOCK, Planes};
@@ -17,6 +17,58 @@ fn over_background(bg: [f32; 3]) -> impl Fn([f32; 4]) -> [f32; 3] {
 
 fn valid(img: &Image, coded: (u32, u32)) -> bool {
     !img.is_empty() && coded.0 != 0 && coded.1 != 0 && (img.width as usize).checked_mul(img.height as usize) == Some(img.data.len())
+}
+
+fn axis(origin: i32, src: u32, dst: u32) -> Range<usize> {
+    let start = -i64::from(origin);
+    let clip = |v: i64| v.clamp(0, i64::from(dst)) as usize;
+    clip(start)..clip(start + i64::from(src))
+}
+
+/// Alpha-only movies store coverage as grey video. Preserve the three
+/// rounded luma products of Source::pack even at a half-code boundary.
+/// For finite unit grey the luma error is below 1e-6, so either colour
+/// difference is below 0.001 of a code even before subsampling.
+pub(crate) fn matte(
+    img: &Image,
+    resize: Resize,
+    edges: (i32, i32, i32, i32),
+    visible: (u32, u32),
+    coded: (u32, u32),
+) -> Option<Planes<u16>> {
+    if !valid(img, coded) {
+        return None;
+    }
+    let (top, left, bottom, right) = edges;
+    let extent = |side: u32, a, b| (side as i32).saturating_sub(a).saturating_sub(b).max(1) as u32;
+    let plan = if resize.enabled && visible != (extent(img.width, left, right), extent(img.height, top, bottom)) {
+        if resize.quality != ResizeQuality::High {
+            return None;
+        }
+        Some(crate::pipeline::cropped_bicubic(img, edges, visible)?)
+    } else {
+        None
+    };
+    let (w, h) = (coded.0 as usize, coded.1 as usize);
+    let mut p = allocate(w, h, 64, 512)?;
+    let xs = axis(left, img.width, visible.0.min(coded.0));
+    let ys = axis(top, img.height, visible.1.min(coded.1));
+    let luma = |a| code(limited([unit(a); 3]).0);
+    p.y.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+        if let Some(plan) = &plan {
+            let span = plan.active_columns(y);
+            let active = span.start.min(w)..span.end.min(w);
+            for (x, dst) in active.clone().zip(&mut row[active]) {
+                *dst = luma(plan.sample(x, y)[3]);
+            }
+        } else if ys.contains(&y) && !xs.is_empty() {
+            let start = (y as i64 + i64::from(top)) as usize * img.width as usize + (xs.start as i64 + i64::from(left)) as usize;
+            for (dst, src) in row[xs.clone()].iter_mut().zip(&img.data[start..start + xs.len()]) {
+                *dst = luma(src[3]);
+            }
+        }
+    });
+    Some(p)
 }
 
 /// Geometry is derived from the actual render, as in Cx::crop_resize. A declined
@@ -82,11 +134,6 @@ pub(crate) fn unscaled(img: &Image, bg: [f32; 3], (left, top): (i32, i32), (w, h
     }
     // Outside the crop is codec black. Outside the source but inside the crop
     // is a transparent pixel, which must show the composition background.
-    let axis = |origin: i32, src: u32, dst: u32| {
-        let start = -i64::from(origin);
-        let clip = |v: i64| v.clamp(0, i64::from(dst)) as usize;
-        clip(start)..clip(start + i64::from(src))
-    };
     let columns = axis(left, img.width, w);
     let rows = axis(top, img.height, h);
     let active = |row: usize| if rows.contains(&row) { columns.clone() } else { 0..0 };
@@ -117,15 +164,19 @@ impl<'a> Margins<'a> {
     }
 }
 
-fn planes((w, h): (u32, u32), margins: Option<Margins<'_>>, rgb: impl Fn(usize, usize) -> [f32; 3] + Sync) -> Option<Planes<u16>> {
-    let (w, h) = (w as usize, h as usize);
-    let cw = w.div_ceil(2);
+fn allocate(w: usize, h: usize, luma: u16, neutral: u16) -> Option<Planes<u16>> {
     let area = w.checked_mul(h)?;
     if area > isize::MAX as usize / size_of::<u16>() {
         return None;
     }
-    let chroma = cw * h.div_ceil(2);
-    let mut p = Planes { y: vec![0; area], u: vec![0; chroma], v: vec![0; chroma] };
+    let chroma = w.div_ceil(2) * h.div_ceil(2);
+    Some(Planes { y: vec![luma; area], u: vec![neutral; chroma], v: vec![neutral; chroma] })
+}
+
+fn planes((w, h): (u32, u32), margins: Option<Margins<'_>>, rgb: impl Fn(usize, usize) -> [f32; 3] + Sync) -> Option<Planes<u16>> {
+    let (w, h) = (w as usize, h as usize);
+    let cw = w.div_ceil(2);
+    let mut p = allocate(w, h, 0, 0)?;
     p.y.par_chunks_mut(2 * w).zip(p.u.par_chunks_mut(cw)).zip(p.v.par_chunks_mut(cw)).enumerate().for_each(|(cy, ((ys, us), vs))| {
         let row = 2 * cy;
         let (top, bottom) = ys.split_at_mut(w);
@@ -194,6 +245,30 @@ mod tests {
     use super::*;
     use crate::deep::Source;
     use effectcraft_project::render_queue::{AlphaMode, Channels};
+
+    #[test]
+    fn matte_luma_matches_the_grey_matrix_including_rounding_ties_and_hidden_colour() {
+        // All 16-bit coverages and samples next to every half-code boundary.
+        let mut img = Image::new(257, 267);
+        let ties = (0..876).flat_map(|i| {
+            let a = (i as f32 + 0.5) / 876.0;
+            [a.next_down(), a, a.next_up()]
+        });
+        let values = (0..=65535).map(|i| i as f32 / 65535.0).chain(ties).chain([f32::NAN, -0.1, 1.5]);
+        for (p, a) in img.data.iter_mut().zip(values) {
+            *p = [3.5, f32::NAN, -1.0, a];
+        }
+        let staged = img.crop(-1, -3, 259, 271);
+        let reference = Source { img: &staged, channels: Channels::Alpha, mode: AlphaMode::Premultiplied, bg: [0.5; 3] };
+        for (w, h) in [(259usize, 271usize), (260, 272), (256, 268)] {
+            let actual = matte(&img, Resize::default(), (-3, -1, -1, -1), (259, 271), (w as u32, h as u32)).unwrap();
+            let mut y = vec![0; w * h];
+            let mut u = vec![0; w.div_ceil(2) * h.div_ceil(2)];
+            let mut v = u.clone();
+            reference.pack::<2, 2>(w, &mut y, &mut u, &mut v);
+            assert_eq!((actual.y, actual.u, actual.v), (y, u, v));
+        }
+    }
 
     #[test]
     fn unscaled_main10_distinguishes_transparent_margins_from_black_codec_blocks() {

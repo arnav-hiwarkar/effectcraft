@@ -3,7 +3,8 @@
 
 use craft_video::prores::ChromaFormat;
 use effectcraft_project::render_queue::{Channels, OutputFormat, Resize};
-use effectcraft_raster::yuv::Planes;
+use effectcraft_raster::yuv::{Codes420, Frame420, Planes};
+use std::sync::Arc;
 
 use super::{BitDepth, Comp, Cx, Image, Input, Pixels, PxRect, Stage};
 use crate::deep::{Crop, Source};
@@ -59,12 +60,16 @@ impl Window {
         if visible == self.size {
             return crate::deep::sink::unscaled(img, bg, self.origin(), self.size, coded);
         }
-        // The renderer already removed all positive edges. Reconstruct only
-        // the transparent margins for the filter, in compact image space.
+        crate::deep::sink::main10_region(img, bg, resize, self.margins(img), visible, coded)
+    }
+
+    // The renderer already removed all positive edges. Reconstruct only
+    // the transparent margins for the filter, in compact image space.
+    fn margins(self, img: &Image) -> (i32, i32, i32, i32) {
         let (left, top) = self.origin();
         let right = img.width as i32 - left - self.size.0 as i32;
         let bottom = img.height as i32 - top - self.size.1 as i32;
-        crate::deep::sink::main10_region(img, bg, resize, (top, left, bottom, right), visible, coded)
+        (top, left, bottom, right)
     }
 
     pub(super) fn finish(self, img: Image) -> Image {
@@ -90,6 +95,41 @@ impl Cx<'_> {
         if self.output.crop.enabled {
             self.deep_crop_pictures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    pub(super) fn use_matte_crop(&self, channels: Channels) -> bool {
+        self.deep_crop_sink
+            && channels == Channels::Alpha
+            && self.frame_times.is_none()
+            && !self.deferred()
+            && self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
+    }
+
+    /// Keep matte admission separate from the RGB packer. A declined
+    /// filter must still use coverage from the very same woven render.
+    pub(super) fn cropped_mattes(&self, comp: &Comp, ks: Vec<u64>, coded: (u32, u32), share_with_gop: bool) -> Vec<Pixels> {
+        let draw = |k, on| {
+            let (img, window) = effectcraft_render::passes::block_on(self.render_window(comp, k, on));
+            let (edges, visible) = if let Some(window) = window {
+                (window.margins(&img), self.visible_size(comp))
+            } else {
+                let scale = self.output_scale();
+                (self.output.crop.edges(img.width, img.height, scale), self.output.frame_size(img.width, img.height, scale))
+            };
+            if let Some(p) = crate::deep::sink::matte(&img, self.output.resize, edges, visible, coded) {
+                self.note_deep_crop();
+                return if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) };
+            }
+            let img = match window {
+                Some(window) => self.resize_cropped(window.finish(img), visible.0, visible.1),
+                None => self.crop_resize(img),
+            };
+            Input::Main10 { share_with_gop }.pack(self, comp, &img, Channels::Alpha, coded.0, coded.1)
+        };
+        self.timed(Stage::Render, || {
+            self.draw_nested(comp, &ks);
+            self.render_frames(ks, draw, |_, pixels| pixels)
+        })
     }
 
     pub(super) fn use_master_crop(&self) -> bool {

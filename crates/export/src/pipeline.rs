@@ -3076,6 +3076,11 @@ impl<'a> Cx<'a> {
 
     /// Draw every one of `ks`.
     async fn draw_gop(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), input: Input, packed: bool) -> Vec<Pixels> {
+        if let Input::Main10 { share_with_gop } = input
+            && self.use_matte_crop(channels)
+        {
+            return self.cropped_mattes(comp, ks, (w, h), share_with_gop);
+        }
         if self.use_cpu_sink(channels, input) {
             return self.cpu_sink_frames(comp, ks, (w, h), input);
         }
@@ -3166,6 +3171,7 @@ impl<'a> Cx<'a> {
         }
         let render = |_: u64, img: Image| cpu_input.pack(self, comp, &img, channels, w, h);
         self.shared(comp, ks, held, (channels, w, h), cpu_input, async |ks| match (self.plane_source(input), input) {
+            (_, Input::Main10 { share_with_gop }) if self.use_matte_crop(channels) => self.cropped_mattes(comp, ks, (w, h), share_with_gop),
             _ if self.use_cpu_sink(channels, cpu_input) => self.cpu_sink_frames(comp, ks, (w, h), cpu_input),
             // Frames the accelerator can convert itself come back as planes (12 MB, 25 at 10 bits,
             // instead of 133 MB of RGBA f32 read back at 4K); everything else renders and converts.

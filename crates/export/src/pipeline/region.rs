@@ -417,13 +417,17 @@ fn continuous_export_reports_real_deep_crop_writes_and_matches_staged_movie() {
     comp.work_area = (Tick::ZERO, comp.duration);
     let settings = RenderSettings::default();
     let crop = Crop { enabled: true, top: 5, left: -1, bottom: 20, right: 34, ..Default::default() };
-    for (format, channels, extension) in [(OutputFormat::ProRes, Channels::Rgba, "mov"), (OutputFormat::Hevc, Channels::Rgb, "mp4")] {
+    for (format, channels, extension) in [
+        (OutputFormat::ProRes, Channels::Rgba, "mov"),
+        (OutputFormat::Hevc, Channels::Rgb, "mp4"),
+        (OutputFormat::Hevc, Channels::Alpha, "mp4"),
+    ] {
         let mut output = OutputModule { channels, crop, audio: AudioOutput::Off, ..OutputModule::for_format(format) };
         if format == OutputFormat::Hevc {
             output.codec.profile = CodecProfile::Main10;
         }
-        let path = dir.path().join(format!("actual.{extension}"));
-        let control = dir.path().join(format!("staged.{extension}"));
+        let path = dir.path().join(format!("actual-{channels:?}.{extension}"));
+        let control = dir.path().join(format!("staged-{channels:?}.{extension}"));
         let mut job = job(&project, id, &settings, &output);
         job.path = path.to_str().unwrap();
         job.options.strict_footage = true;
@@ -451,5 +455,41 @@ fn continuous_export_reports_real_deep_crop_writes_and_matches_staged_movie() {
         assert!(!staged.timing.encoder.contains("direct CPU crop packing"));
         assert_eq!(report.frames, staged.frames);
         assert!(std::fs::read(&path).unwrap() == std::fs::read(&control).unwrap(), "{format:?} {channels:?}");
+    }
+}
+
+#[test]
+fn cropped_main10_mattes_preserve_reordered_fields_and_never_flatten_over_the_background() {
+    use std::sync::atomic::Ordering;
+
+    let (mut project, id) = graded_artwork("ec.stylize.glow", false);
+    project.settings.bit_depth = BitDepth::Bpc32;
+    let settings = RenderSettings { field_render: FieldRender::LowerFirst, ..Default::default() };
+    let crop = Crop { enabled: true, top: 13, left: -1, bottom: 39, right: 55, ..Default::default() };
+    let input = Input::Main10 { share_with_gop: false };
+    let high = Resize { enabled: true, width: 35, height: 19, lock_aspect: false, quality: ResizeQuality::High };
+    for (resize, fused) in [(Resize::default(), true), (high, true), (Resize { width: 7, height: 5, ..high }, false)] {
+        let output = OutputModule { channels: Channels::Alpha, crop, resize, ..OutputModule::for_format(OutputFormat::Hevc) };
+        let job = job(&project, id, &settings, &output);
+        let mut full = Cx::new(&job);
+        full.clip_crop = false;
+        for clip in [true, false] {
+            let mut direct = Cx::new(&job);
+            direct.deep_crop_sink = true;
+            direct.clip_crop = clip;
+            direct.exact_holds = false;
+            direct.sparse_tiles = false;
+            let comp = direct.comp().unwrap();
+            let (w, h) = output.frame_size(comp.width, comp.height, 1.0);
+            let order = [5, 1, 3];
+            let batch = block_on(direct.gop_frames(comp, order.to_vec(), (Channels::Alpha, w, h), input, false));
+            assert_eq!(batch.len(), order.len());
+            assert_eq!(direct.deep_crop_pictures.load(Ordering::Relaxed) != 0, fused);
+            for (picture, k) in batch.iter().zip(order) {
+                let img = full.frame(full.comp().unwrap(), k);
+                let expected = input.pack(&full, comp, &img, Channels::Alpha, w, h);
+                assert_eq!(picture.planes(10, w, h).unwrap(), expected.planes(10, w, h).unwrap(), "frame {k}, clip {clip}, {resize:?}");
+            }
+        }
     }
 }
