@@ -144,8 +144,9 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            --video-helper: run trusted executables in order for one H.264, HEVC or
                                            AV1 output (up to five). vt uses the separate macOS prototype. nvenc, amf,
                                            qsv and vaapi need external video protocol adapters. On Linux, svt-av1,
-                                           aom-av1 (AV1) and kvazaar (HEVC) run an installed SvtAv1EncApp, aomenc
-                                           or kvazaar at the --bitrate, 8-bit; add @sha256:HEX to the name to pin
+                                           aom-av1 (realtime 8), aom-av1-rt10 and aom-av1-good6 (AV1) and kvazaar
+                                           (HEVC) run an installed SvtAv1EncApp, aomenc or kvazaar at the --bitrate,
+                                           8-bit. Add @sha256:HEX to the name to pin
                                            the program. Their speed and quality are unmeasured. Software fallback
                                            is possible only before input. Check timing.encoder for the actual choice.
                                            Add -probe to vt, nvenc, amf, qsv or vaapi for a live bitrate trial.

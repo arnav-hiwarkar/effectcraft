@@ -21,6 +21,8 @@ pub enum Provider {
     /// Experimental denoise and decoder-side grain synthesis on noisy footage.
     SvtAv1P10Grain8,
     AomAv1Realtime8,
+    AomAv1Realtime10,
+    AomAv1Good6,
     KvazaarHevcFast,
     /// Ultrafast all-IDR proxy encoding. Requires a one-picture key interval.
     KvazaarHevcIntra,
