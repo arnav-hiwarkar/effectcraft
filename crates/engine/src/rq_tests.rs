@@ -234,7 +234,11 @@ fn without_exporter() {
     s.execute("renderQueue.add", json!({})).unwrap();
     assert!(!s.is_enabled("renderQueue.render"));
     let f = s.execute("renderQueue.formats", json!({})).unwrap();
-    assert_eq!(f["formats"].as_array().unwrap().len(), 14);
+    let formats = f["formats"].as_array().unwrap();
+    assert_eq!(formats.len(), 17);
+    for id in ["QoiSequence", "JxlSequence", "PngLibdeflateSequence"] {
+        assert!(formats.iter().any(|row| row["id"] == id && row["sequence"] == true && row["available"] == false));
+    }
     assert_eq!(f["formats"][0]["available"], false);
 }
 

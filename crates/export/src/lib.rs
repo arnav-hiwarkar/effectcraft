@@ -67,6 +67,8 @@ pub mod resources;
 mod reuse;
 mod sequence_encode;
 mod sequence_matte;
+#[cfg(not(target_arch = "wasm32"))]
+mod sequence_png;
 mod switch;
 #[doc(hidden)]
 pub use reuse::REUSE_HITS;
@@ -294,9 +296,9 @@ pub struct Report {
     pub timing: RenderTiming,
 }
 
-/// Formats this build can write (all of them; kept as the hook for optional encoders).
+/// Formats this build can write. The libdeflate binding is native only.
 pub fn available_formats() -> Vec<OutputFormat> {
-    OutputFormat::ALL.to_vec()
+    OutputFormat::ALL.into_iter().filter(|f| !cfg!(target_arch = "wasm32") || *f != OutputFormat::PngLibdeflateSequence).collect()
 }
 
 /// The size of the written frames for a job (crop, resize; H.264 rounds to even).
@@ -602,7 +604,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     // with more renders regressed all five matched-size probe pairs.
     let parallel = !cfg!(target_arch = "wasm32")
         && (matches!(fmt, OutputFormat::ExrSequence | OutputFormat::TargaSequence | OutputFormat::QoiSequence)
-            || (matches!(fmt, OutputFormat::PngSequence | OutputFormat::JxlSequence) && cx.output.output_bits() == 8))
+            || (matches!(fmt, OutputFormat::PngSequence | OutputFormat::PngLibdeflateSequence | OutputFormat::JxlSequence) && cx.output.output_bits() == 8))
         && std::env::var_os("EFFECTCRAFT_SEQUENCE_PARALLEL").is_some_and(|v| v == "1");
     let png = sequence_encode::Png::for_format(fmt)?;
     let _ = cx.png.set(png);
@@ -956,7 +958,7 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: Im
                 let (data, ct) = deep::Source { img: &img, channels, mode: cx.output.alpha_mode, bg: comp.background }.still(w, h);
                 return write_samples(file, &data, ct, output);
             }
-            if matches!(fmt, OutputFormat::PngSequence | OutputFormat::TargaSequence)
+            if matches!(fmt, OutputFormat::PngSequence | OutputFormat::PngLibdeflateSequence | OutputFormat::TargaSequence)
                 && output.parallel
                 && channels == Channels::Alpha
                 && (img.width, img.height) == (w, h)
@@ -978,6 +980,7 @@ fn pixel_channels(output: StillOutput) -> Option<Channels> {
         OutputFormat::JpegSequence if output.channels != Channels::Alpha => Some(Channels::Rgb),
         OutputFormat::JpegSequence
         | OutputFormat::PngSequence
+        | OutputFormat::PngLibdeflateSequence
         | OutputFormat::QoiSequence
         | OutputFormat::JxlSequence
         | OutputFormat::TiffSequence
@@ -997,7 +1000,12 @@ fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: &[u8], outp
                 .write_image(&rgb, w, h, ExtendedColorType::Rgb8)
                 .map_err(|e| ExportError::Encode(e.to_string()))
         }
-        OutputFormat::PngSequence | OutputFormat::QoiSequence | OutputFormat::JxlSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => {
+        OutputFormat::PngSequence
+        | OutputFormat::PngLibdeflateSequence
+        | OutputFormat::QoiSequence
+        | OutputFormat::JxlSequence
+        | OutputFormat::TiffSequence
+        | OutputFormat::TargaSequence => {
             // QOI has no grayscale header. The packed matte already holds
             // identical R, G and B samples, with an opaque fourth byte.
             let layout = if fmt == OutputFormat::QoiSequence && channels == Channels::Alpha { Channels::Rgb } else { channels };
@@ -1029,6 +1037,8 @@ fn write_samples<W: std::io::Write + std::io::Seek>(file: &mut W, data: &[u8], c
     use image::ImageEncoder;
     match fmt {
         OutputFormat::PngSequence => output.png.write(file, data, w, h, ct),
+        #[cfg(not(target_arch = "wasm32"))]
+        OutputFormat::PngLibdeflateSequence => sequence_png::write(file, data, w, h, ct),
         OutputFormat::QoiSequence => image::codecs::qoi::QoiEncoder::new(file).write_image(data, w, h, ct).map_err(|e| ExportError::Encode(e.to_string())),
         OutputFormat::JxlSequence => sequence_encode::jxl(file, data, w, h, ct),
         // The shared footerless writer: uncompressed, top-left origin, the alpha bits in the

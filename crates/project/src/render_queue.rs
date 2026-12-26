@@ -603,10 +603,12 @@ pub enum OutputFormat {
     QoiSequence,
     /// Lossless modular JPEG XL, straight alpha, integer samples.
     JxlSequence,
+    /// Standard PNG with the native whole-frame libdeflate writer.
+    PngLibdeflateSequence,
 }
 
 impl OutputFormat {
-    pub const ALL: [OutputFormat; 16] = [
+    pub const ALL: [OutputFormat; 17] = [
         OutputFormat::H264,
         OutputFormat::Hevc,
         OutputFormat::Av1,
@@ -614,6 +616,7 @@ impl OutputFormat {
         OutputFormat::Uncompressed,
         OutputFormat::WebM,
         OutputFormat::PngSequence,
+        OutputFormat::PngLibdeflateSequence,
         OutputFormat::QoiSequence,
         OutputFormat::JxlSequence,
         OutputFormat::JpegSequence,
@@ -631,7 +634,7 @@ impl OutputFormat {
         use OutputFormat::*;
         match self {
             Hevc | Av1 | WebM => &[8, 10],
-            PngSequence | JxlSequence | TiffSequence => &[8, 16],
+            PngSequence | PngLibdeflateSequence | JxlSequence | TiffSequence => &[8, 16],
             ProRes => &[10, 12],
             ExrSequence => &[16, 32],
             Wav | Aiff => &[16, 24, 32],
@@ -644,6 +647,7 @@ impl OutputFormat {
             OutputFormat::H264 => "H.264",
             OutputFormat::ProRes => "QuickTime (ProRes)",
             OutputFormat::PngSequence => "PNG Sequence",
+            OutputFormat::PngLibdeflateSequence => "PNG Sequence (libdeflate)",
             OutputFormat::QoiSequence => "QOI Sequence",
             OutputFormat::JxlSequence => "JPEG XL Lossless Sequence",
             OutputFormat::JpegSequence => "JPEG Sequence",
@@ -663,7 +667,7 @@ impl OutputFormat {
         match self {
             OutputFormat::H264 => "mp4",
             OutputFormat::ProRes | OutputFormat::Uncompressed => "mov",
-            OutputFormat::PngSequence => "png",
+            OutputFormat::PngSequence | OutputFormat::PngLibdeflateSequence => "png",
             OutputFormat::QoiSequence => "qoi",
             OutputFormat::JxlSequence => "jxl",
             OutputFormat::JpegSequence => "jpg",
@@ -681,6 +685,7 @@ impl OutputFormat {
         matches!(
             self,
             OutputFormat::PngSequence
+                | OutputFormat::PngLibdeflateSequence
                 | OutputFormat::QoiSequence
                 | OutputFormat::JxlSequence
                 | OutputFormat::JpegSequence
@@ -693,7 +698,7 @@ impl OutputFormat {
         matches!(self, Self::QoiSequence | Self::JxlSequence)
     }
     pub fn integer_still_depth(self) -> bool {
-        matches!(self, Self::PngSequence | Self::JxlSequence | Self::TiffSequence)
+        matches!(self, Self::PngSequence | Self::PngLibdeflateSequence | Self::JxlSequence | Self::TiffSequence)
     }
     pub fn is_movie(self) -> bool {
         matches!(self, OutputFormat::H264 | OutputFormat::ProRes | OutputFormat::Uncompressed | OutputFormat::WebM | OutputFormat::Hevc | OutputFormat::Av1)
@@ -725,6 +730,7 @@ impl OutputFormat {
             "prores" | "mov" | "quicktime" | "quicktimeprores" => OutputFormat::ProRes,
             "uncompressed" | "quicktimeuncompressed" | "rawvideo" => OutputFormat::Uncompressed,
             "png" | "pngsequence" => OutputFormat::PngSequence,
+            "pnglibdeflate" | "libdeflatepng" | "pnglibdeflatesequence" | "pngsequence(libdeflate)" => OutputFormat::PngLibdeflateSequence,
             "qoi" | "qoisequence" => OutputFormat::QoiSequence,
             "jxl" | "jxlsequence" | "jpegxl" | "jpegxllosslesssequence" => OutputFormat::JxlSequence,
             "jpg" | "jpeg" | "jpegsequence" => OutputFormat::JpegSequence,

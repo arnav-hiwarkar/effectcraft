@@ -124,7 +124,7 @@ impl FrameCost<'_> {
     fn still_scratch(&self) -> u64 {
         let copies = match self.output.format {
             OutputFormat::QoiSequence => 2,
-            OutputFormat::JxlSequence => 3 * u64::from(self.output.output_bits().div_ceil(8)),
+            OutputFormat::PngLibdeflateSequence | OutputFormat::JxlSequence => 3 * u64::from(self.output.output_bits().div_ceil(8)),
             _ => 0,
         };
         self.rgba.saturating_mul(copies)
