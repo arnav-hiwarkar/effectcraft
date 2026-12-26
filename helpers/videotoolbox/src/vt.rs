@@ -2,7 +2,7 @@
 //!
 //! Taken from FilmCraft (<https://github.com/storytold/filmcraft>, commit ec4c71fc8c73,
 //! `crates/platform/src/videotoolbox_encode.rs`, MIT OR Apache-2.0) and reduced to what the video
-//! helper protocol asks for: 8-bit 4:2:0 in, H.264 High or HEVC Main out, bitrate or opt-in quality.
+//! helper protocol asks for: planar 4:2:0 in, H.264 High or HEVC Main/Main10 out, bitrate or opt-in quality.
 //! Changed here: an encoder never has more than [`MAX_PENDING`] pictures waiting, only IDR
 //! pictures count as key frames, and there is no RGB input or constant bitrate.
 //!
@@ -10,6 +10,7 @@
 //! Frame reordering is off: compressed frames come out in presentation order. VideoToolbox encodes
 //! asynchronously; its output callback runs on its own thread, under `catch_unwind`.
 
+use crate::picture::Picture;
 use crate::rate::{MAX_SIDE, Target, VtCodec, VtConfig, confirmed};
 use std::ffi::{c_int, c_void};
 use std::panic::AssertUnwindSafe;
@@ -24,8 +25,10 @@ use objc2_core_media::{
 };
 use objc2_core_video::{
     CVImageBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeightOfPlane,
+    CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth,
     CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool, CVPixelBufferUnlockBaseAddress,
     kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVPixelBufferHeightKey,
+    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
 };
 use objc2_video_toolbox::{
@@ -34,11 +37,28 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_DataRateLimits, kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameInterval,
     kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
     kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, kVTCompressionPropertyKey_YCbCrMatrix, kVTProfileLevel_H264_High_AutoLevel,
-    kVTProfileLevel_HEVC_Main_AutoLevel, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+    kVTProfileLevel_HEVC_Main_AutoLevel, kVTProfileLevel_HEVC_Main10_AutoLevel, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
 };
 
 /// Biplanar Y + interleaved CbCr, video range.
-const NV12_VIDEO: u32 = u32::from_be_bytes(*b"420v");
+fn pixel_format(codec: VtCodec) -> u32 {
+    match codec {
+        VtCodec::H264 | VtCodec::Hevc => kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        VtCodec::HevcMain10 => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+    }
+}
+
+fn profile(codec: VtCodec) -> &'static CFString {
+    // SAFETY: immutable framework constants with static lifetime.
+    unsafe {
+        match codec {
+            VtCodec::H264 => kVTProfileLevel_H264_High_AutoLevel,
+            VtCodec::Hevc => kVTProfileLevel_HEVC_Main_AutoLevel,
+            VtCodec::HevcMain10 => kVTProfileLevel_HEVC_Main10_AutoLevel,
+        }
+    }
+}
+
 /// Largest compressed frame accepted from the callback (a sanity cap on a size we do not control).
 const MAX_FRAME_BYTES: usize = 64 << 20;
 /// The most pictures that wait inside VideoToolbox once [`VtEncoder::encode`] returns.
@@ -153,7 +173,7 @@ fn is_sync(data: &[u8], codec: VtCodec) -> Result<bool, String> {
         let header = *data.get(pos).ok_or("empty NAL unit")?;
         key |= match codec {
             VtCodec::H264 => header & 0x1f == 5,
-            VtCodec::Hevc => matches!((header >> 1) & 0x3f, 19 | 20),
+            VtCodec::Hevc | VtCodec::HevcMain10 => matches!((header >> 1) & 0x3f, 19 | 20),
         };
         pos = end;
     }
@@ -189,7 +209,7 @@ fn read_param_sets(sample: &CMSampleBuffer, codec: VtCodec) -> Result<ParamSets,
         let status = unsafe {
             match codec {
                 VtCodec::H264 => CMVideoFormatDescriptionGetH264ParameterSetAtIndex(&format, index, &mut ptr, &mut size, &mut total, &mut nal_len),
-                VtCodec::Hevc => CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(&format, index, &mut ptr, &mut size, &mut total, &mut nal_len),
+                VtCodec::Hevc | VtCodec::HevcMain10 => CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(&format, index, &mut ptr, &mut size, &mut total, &mut nal_len),
             }
         };
         if status != 0 {
@@ -210,7 +230,7 @@ fn read_param_sets(sample: &CMSampleBuffer, codec: VtCodec) -> Result<ParamSets,
                 8 => pps.push(bytes),
                 _ => {}
             },
-            (VtCodec::Hevc, Some(b)) => match (b >> 1) & 0x3f {
+            (VtCodec::Hevc | VtCodec::HevcMain10, Some(b)) => match (b >> 1) & 0x3f {
                 32 => vps.push(bytes),
                 33 => sps.push(bytes),
                 34 => pps.push(bytes),
@@ -224,7 +244,7 @@ fn read_param_sets(sample: &CMSampleBuffer, codec: VtCodec) -> Result<ParamSets,
     if !complete {
         return Err("the format description lacks parameter sets".into());
     }
-    let hvcc = if codec == VtCodec::Hevc { hvcc_record(&format) } else { None };
+    let hvcc = if codec != VtCodec::H264 { hvcc_record(&format) } else { None };
     Ok(ParamSets { vps, sps, pps, hvcc })
 }
 
@@ -308,47 +328,35 @@ impl Drop for Locked<'_> {
     }
 }
 
-/// One writable plane of a locked pixel buffer.
-fn plane_mut<'l>(pb: &CVImageBuffer, _lock: &'l mut Locked<'_>, i: usize) -> Result<(&'l mut [u8], usize, usize, usize), String> {
-    let base = CVPixelBufferGetBaseAddressOfPlane(pb, i) as *mut u8;
-    let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, i);
-    let (width, height) = (CVPixelBufferGetWidthOfPlane(pb, i), CVPixelBufferGetHeightOfPlane(pb, i));
-    if base.is_null() || stride == 0 || height == 0 {
-        return Err(format!("plane {i} of the input buffer is not mapped"));
+/// Validate even a buffer returned by the prepared session's own pool.
+/// A live session checks its first allocation before acknowledging open.
+fn fill(pb: &CVImageBuffer, config: VtConfig, input: Option<&[u8]>) -> Result<(), String> {
+    if CVPixelBufferGetPixelFormatType(pb) != pixel_format(config.codec)
+        || CVPixelBufferGetPlaneCount(pb) != 2
+        || CVPixelBufferGetWidth(pb) != config.width as usize
+        || CVPixelBufferGetHeight(pb) != config.height as usize
+    {
+        return Err("CoreVideo did not supply the requested video-range pixel format and size".into());
     }
-    let len = stride.checked_mul(height).ok_or("plane size overflows")?;
-    // SAFETY: the buffer's base address is locked for writing while `_lock` lives and the returned
-    // slice borrows it ('l); CoreVideo maps `bytes_per_row * height` bytes from each plane's base.
-    let data = unsafe { std::slice::from_raw_parts_mut(base, len) };
-    Ok((data, stride, width, height))
-}
-
-/// Copy planar Y / U / V (`w`×`h` luma, `⌈w/2⌉`×`⌈h/2⌉` chroma, tightly packed) into an NV12 buffer.
-fn fill(pb: &CVImageBuffer, w: usize, h: usize, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), String> {
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    if y.len() < w * h || u.len() < cw * ch || v.len() < cw * ch {
-        return Err("the Y'CbCr planes are smaller than the picture".into());
-    }
+    let picture = Picture::from(config);
     // SAFETY: `pb` is a valid pixel buffer (the caller holds it retained).
     if unsafe { CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags(0)) } != 0 {
         return Err("cannot lock the input buffer".into());
     }
-    let mut lock = Locked(pb);
-    let (luma, ls, lw, lh) = plane_mut(pb, &mut lock, 0)?;
-    if lw < w || lh < h || ls < w {
-        return Err("the input buffer's luma plane is smaller than the picture".into());
-    }
-    for (row, src) in luma.chunks_mut(ls).zip(y.chunks_exact(w)).take(h) {
-        row[..w].copy_from_slice(src);
-    }
-    let (chroma, cs, cpw, cph) = plane_mut(pb, &mut lock, 1)?;
-    if cpw < cw || cph < ch || cs < cw * 2 {
-        return Err("the input buffer's chroma plane is smaller than the picture".into());
-    }
-    for ((row, us), vs) in chroma.chunks_mut(cs).zip(u.chunks_exact(cw)).zip(v.chunks_exact(cw)).take(ch) {
-        for ((pair, &cb), &cr) in row.as_chunks_mut::<2>().0.iter_mut().zip(us).zip(vs) {
-            pair[0] = cb;
-            pair[1] = cr;
+    let lock = Locked(pb);
+    for i in 0..2 {
+        let base = CVPixelBufferGetBaseAddressOfPlane(pb, i) as *mut u8;
+        if base.is_null() {
+            return Err(format!("plane {i} of the input buffer is not mapped"));
+        }
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, i);
+        let len = picture.span(i, CVPixelBufferGetWidthOfPlane(pb, i), CVPixelBufferGetHeightOfPlane(pb, i), stride)?;
+        if let Some(input) = input {
+            // SAFETY: the freshly allocated buffer is locked for writing. CoreVideo maps
+            // stride * height bytes, bounded by isize::MAX above. Only one plane is
+            // borrowed at a time and the slice dies before the lock is released.
+            let data = unsafe { std::slice::from_raw_parts_mut(base, len) };
+            picture.pack(i, stride, data, input)?;
         }
     }
     drop(lock);
@@ -407,7 +415,7 @@ impl VtEncoder {
         let require_key: &CFString = unsafe { kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder };
         let spec = CFDictionary::<CFString, CFType>::from_slices(&[require_key], &[CFBoolean::new(true).as_ref()]);
 
-        let (pf, cw, ch) = (CFNumber::new_i32(NV12_VIDEO as i32), CFNumber::new_i32(w as i32), CFNumber::new_i32(h as i32));
+        let (pf, cw, ch) = (CFNumber::new_i32(pixel_format(codec) as i32), CFNumber::new_i32(w as i32), CFNumber::new_i32(h as i32));
         let io = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
         // SAFETY: reading immutable framework constants.
         let (pf_key, w_key, h_key, io_key): (&CFString, &CFString, &CFString, &CFString) =
@@ -425,7 +433,7 @@ impl VtEncoder {
                 h as i32,
                 match codec {
                     VtCodec::H264 => kCMVideoCodecType_H264,
-                    VtCodec::Hevc => kCMVideoCodecType_HEVC,
+                    VtCodec::Hevc | VtCodec::HevcMain10 => kCMVideoCodecType_HEVC,
                 },
                 Some(spec.as_ref()),
                 Some(attrs.as_ref()),
@@ -445,26 +453,43 @@ impl VtEncoder {
         // SAFETY: the session is valid; the pool (if any) is returned retained.
         let pool = unsafe { session.session.pixel_buffer_pool() };
         let encoder = VtEncoder { session, config, pool, attrs, submitted: 0, returned: 0 };
-        // Required above and asked again: a software session must never pass for hardware.
-        if !encoder.uses_hardware() {
+        encoder.confirm()?;
+        let buffer = encoder.new_buffer()?;
+        fill(&buffer, config, None)?;
+        Ok(encoder)
+    }
+
+    /// Recheck after trial output too, in case the encoder settled on a
+    /// different format or rate once pictures actually reached the hardware.
+    pub fn confirm(&self) -> Result<(), String> {
+        if !self.uses_hardware() {
             return Err("VideoToolbox did not give a hardware encoder".into());
         }
-        encoder.confirm_rate()?;
-        Ok(encoder)
+        // SAFETY: reading immutable framework constants.
+        let (profile_key, reorder, open_gop, keyint) = unsafe {
+            (kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_AllowFrameReordering,
+             kVTCompressionPropertyKey_AllowOpenGOP, kVTCompressionPropertyKey_MaxKeyFrameInterval)
+        };
+        let expected: &CFType = profile(self.config.codec).as_ref();
+        if self.property(profile_key).as_deref() != Some(expected) {
+            return Err(format!("VideoToolbox did not confirm the {} profile", self.config.codec.names().1));
+        }
+        for key in [reorder, open_gop] {
+            if self.property(key).and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool)) != Some(false) {
+                return Err("VideoToolbox did not confirm closed GOPs without reordering".into());
+            }
+        }
+        let actual = self.property(keyint).and_then(|v| v.downcast_ref::<CFNumber>()?.as_f64());
+        if actual != Some(f64::from(self.config.keyframe_interval)) {
+            return Err("VideoToolbox did not confirm the keyframe interval".into());
+        }
+        self.confirm_rate()
     }
 
     fn configure(session: &VTCompressionSession, c: &VtConfig) -> Result<(), String> {
         // SAFETY: reading immutable framework constants.
-        let (profile_key, profile) = unsafe {
-            (
-                kVTCompressionPropertyKey_ProfileLevel,
-                match c.codec {
-                    VtCodec::H264 => kVTProfileLevel_H264_High_AutoLevel,
-                    VtCodec::Hevc => kVTProfileLevel_HEVC_Main_AutoLevel,
-                },
-            )
-        };
-        require(set_value(session, profile_key, profile.as_ref()), "the profile")?;
+        let profile_key = unsafe { kVTCompressionPropertyKey_ProfileLevel };
+        require(set_value(session, profile_key, profile(c.codec).as_ref()), "the profile")?;
         // SAFETY: reading immutable framework constants.
         let (realtime, reorder, open_gop) =
             unsafe { (kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AllowOpenGOP) };
@@ -600,7 +625,7 @@ impl VtEncoder {
                     None,
                     self.config.width as usize,
                     self.config.height as usize,
-                    NV12_VIDEO,
+                    pixel_format(self.config.codec),
                     Some(self.attrs.as_ref()),
                     NonNull::from(&mut raw),
                 )
@@ -612,9 +637,12 @@ impl VtEncoder {
     }
 
     /// Submit picture number `index` and return the compressed frames that came out meanwhile.
-    pub fn encode(&mut self, index: u64, y: &[u8], u: &[u8], v: &[u8]) -> Result<Vec<VtPacket>, String> {
+    pub fn encode(&mut self, index: u64, input: &[u8]) -> Result<Vec<VtPacket>, String> {
+        if index != self.submitted {
+            return Err(format!("expected input frame {}, got {index}", self.submitted));
+        }
         let buffer = self.new_buffer()?;
-        fill(&buffer, self.config.width as usize, self.config.height as usize, y, u, v)?;
+        fill(&buffer, self.config, Some(input))?;
         let step = i64::from(self.config.frame_duration);
         let time = |i: u64| i64::try_from(i).ok().and_then(|i| i.checked_mul(step)).ok_or("frame index out of range");
         let (pts, duration) = (cm_time(time(index)?, self.config.timescale), cm_time(step, self.config.timescale));
@@ -631,6 +659,9 @@ impl VtEncoder {
             let until = cm_time(time(i)?, self.config.timescale);
             // SAFETY: the session is valid.
             require(unsafe { self.session.session.complete_frames(until) }, "to finish earlier frames")?;
+        }
+        if self.submitted == 1 {
+            self.confirm()?;
         }
         self.drain()
     }
