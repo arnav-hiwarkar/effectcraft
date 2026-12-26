@@ -227,20 +227,27 @@ impl<'a> Renderer<'a> {
     /// times. A blurred provider cannot be compared by its centre key.
     fn solid_matte_damage(&self, then: &EvalCtx, now: &EvalCtx, fill: &Layer, (w, h): (u32, u32)) -> Option<PxRect> {
         let (matte, _) = self.track_matte(now, fill)?;
-        let plain = |l: &Layer| {
+        let bare_solid = |l: &Layer| {
             matches!(l.source, LayerSource::Solid { .. })
                 && self.independent_2d(now, l)
                 && self.bounded(l)
-                && !l.switches.adjustment
                 && l.layer_styles().is_none()
-                && l.effects().is_none_or(|g| g.children.is_empty())
                 && l.masks().is_none_or(|g| g.children.is_empty())
         };
+        let no_effects = |l: &Layer| l.effects().is_none_or(|g| g.children.is_empty());
+        // bounded() admits only pointwise adjustments. Their backdrop's
+        // damage is already in the union, and the matte can only change
+        // the mix inside its old or new landing. A pointwise effect can
+        // still read the clock (Strobe) even without a single keyframe.
         if self.pipe.levels.is_none()
             || self.active_accel().is_some()
-            || !plain(fill)
+            || !bare_solid(fill)
             || fill.props.any_animated()
-            || !plain(matte)
+            || (fill.switches.adjustment && super::time_dependent(fill, true))
+            || (!fill.switches.adjustment && !no_effects(fill))
+            || !bare_solid(matte)
+            || matte.switches.adjustment
+            || !no_effects(matte)
             || matte.track_matte.is_some()
             || cache::has_expression(&matte.props)
         {

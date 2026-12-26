@@ -702,3 +702,51 @@ fn shape_effect_key_geometry_matches_the_built_motion_blur_window() {
         assert_eq!(crate::pipeline::MASKED_SOURCE_BUILDS.with(|count| count.replace(0)), 0);
     }
 }
+
+#[test]
+fn a_moving_shape_keeps_the_covered_ramp_scatter_in_a_small_cached_buffer() {
+    use effectcraft_project::BitDepth;
+
+    for (scale, depth, shape) in [(0.5, BitDepth::Bpc8, 0), (1.0, BitDepth::Bpc32, 1), (1.5, BitDepth::Bpc16, 0)] {
+        let (mut project, id) = scene();
+        project.settings.bit_depth = depth;
+        let mut ids = Ids(&mut project.next_id);
+        let spec = effectcraft_effects::find("ec.color.tritone").unwrap();
+        let grade = effectcraft_effects::instantiate(spec, &mut ids, spec.name, [513.0, 259.0]);
+        let comp = project.comp_mut(id).unwrap();
+        comp.width = 513;
+        comp.height = 259;
+        comp.enable_motion_blur = true;
+        let layer = &mut comp.layers[0];
+        layer.switches.motion_blur = true;
+        layer.props.prop_mut("transform/position").unwrap().keys = vec![
+            Keyframe::new(Tick::ZERO, Value::Vec3([333.25, 176.5, 0.0])),
+            Keyframe::new(FrameRate::FPS_30.tick_of(2), Value::Vec3([357.75, 181.25, 0.0])),
+        ];
+        let fx = layer.props.sub_mut("effects").unwrap();
+        let ramp = fx.children[0].as_group_mut().unwrap();
+        ramp.prop_mut("start").unwrap().value = Value::Vec2([310.625, 150.125]);
+        ramp.prop_mut("end").unwrap().value = Value::Vec2([381.875, 201.375]);
+        ramp.prop_mut("shape").unwrap().value = Value::Enum(shape);
+        ramp.prop_mut("scatter").unwrap().value = Value::Scalar(96.0);
+        fx.children.push(grade.into());
+
+        let cache = LayerCache::default();
+        let mut r = Renderer::new(&project, &NoFootage, RenderOpts { scale, ..Default::default() });
+        r.cache = Some(&cache);
+        let ctx = r.eval_ctx(id, FrameRate::FPS_30.tick_of(1)).unwrap();
+        let layer = &ctx.comp.layers[0];
+        // An explicit prefix must retain the whole domain for any later
+        // effect. Execute both steps that way as an independent reference.
+        let full = r.layer_input(&ctx, layer, 2).unwrap();
+        let small = r.content_buf(&ctx, layer).unwrap();
+        let hit = r.content_buf(&ctx, layer).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&small, &hit));
+        assert!(small.img.data.len() < full.img.data.len() / 2);
+        assert!(small.img.data.iter().any(|p| p[3] > 0.5));
+        let mut restored = small.as_ref().clone();
+        restored.cover(ctx.effect_bounds(layer).0);
+        assert_eq!(restored.offset, full.offset);
+        assert!(restored.img == full.img, "scale {scale}, depth {depth:?}, shape {shape}");
+    }
+}

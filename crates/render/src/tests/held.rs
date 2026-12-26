@@ -111,6 +111,76 @@ fn motion_blur_counts_the_motion_its_shutter_sees() {
 }
 
 #[test]
+fn a_dense_shutter_hold_keeps_both_keys_and_splits_at_a_reversed_step() {
+    use crate::cache::FrameKeys;
+
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    let (p, cid) = scene(|p, comp, marker| {
+        comp.enable_motion_blur = true;
+        marker.switches.motion_blur = true;
+        marker.start_time = at(30);
+        marker.stretch = -100.0;
+        let step = |k, x| Keyframe::new(at(k), Value::Vec3([x, 50.0, 0.0])).hold();
+        marker.props.prop_mut("transform/position").unwrap().keys = vec![step(0, 30.0), step(15, 170.0), step(30, 30.0)];
+        // With the marker, 49 complete visits to this stack exceed the
+        // walk budget. All layers are active for the persistent key too.
+        for _ in 0..408 {
+            let card = solid(p, comp, [0.1, 0.3, 0.5], 4, 4);
+            comp.layers.push(card);
+        }
+    });
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let keys = FrameKeys::new(&r, cid);
+    let read = |k| {
+        let t = at(k);
+        (r.held_key(cid, t).unwrap(), r.frame_key(cid, t, &keys).unwrap(), r.comp_frame(cid, t))
+    };
+    let before = read(8);
+    assert_eq!(before, read(9));
+    let after = read(22);
+    assert_ne!(before.0, after.0);
+    assert_ne!(before.1, after.1);
+    assert_ne!(before.2, after.2);
+    // A shutter that can see the jump cannot join either hold.
+    let edge = r.held_key(cid, at(15)).unwrap();
+    assert!(edge != before.0 && edge != after.0);
+
+    let probe = super::ProbeAccel(Default::default());
+    let cache = crate::LayerCache::new(1 << 20);
+    let queued = Renderer { accel: Some(&probe), cache: Some(&cache), ..r };
+    assert_eq!(queued.held_key(cid, at(8)).unwrap(), queued.held_key(cid, at(9)).unwrap());
+}
+
+#[test]
+fn a_cached_layer_can_change_its_static_status_before_the_shutter_reaches_a_key() {
+    use effectcraft_keyframe::ShapePath;
+    use effectcraft_project::{GroupKind, MaskMode, MaskMotionBlur};
+
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    let (p, cid) = scene(|p, comp, layer| {
+        comp.enable_motion_blur = true;
+        layer.switches.motion_blur = true;
+        layer.props.prop_mut("transform/position").unwrap().keys.clear();
+        let path = ShapePath::rect([20.0, 20.0], 10.0, 10.0);
+        let mut mask = build::mask(&mut build::Ids(&mut p.next_id), "Mask", path, MaskMode::Add, [255, 0, 0]);
+        let GroupKind::Mask { motion_blur, .. } = &mut mask.kind else { panic!() };
+        *motion_blur = MaskMotionBlur::Off;
+        let end = Tick((at(6).0 + at(7).0) / 2);
+        mask.get_mut("opacity").unwrap().keys = vec![Keyframe::new(at(0), Value::Scalar(0.0)), Keyframe::new(end, Value::Scalar(100.0))];
+        layer.props.sub_mut("masks").unwrap().children.push(mask.into());
+    });
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let probe = super::ProbeAccel(Default::default());
+    let cache = crate::LayerCache::new(1 << 20);
+    r.cache = Some(&cache);
+    assert_eq!(r.held_key(cid, at(10)).unwrap(), r.held_key(cid, at(11)).unwrap());
+    r.accel = Some(&probe);
+    // Frame 10's earliest probe at 7 compares against 6, still on the
+    // ramp. Frame 11's earliest comparison is 8 against 7, both held.
+    assert_ne!(r.held_key(cid, at(10)).unwrap(), r.held_key(cid, at(11)).unwrap());
+}
+
+#[test]
 fn a_layer_along_its_path_turns_before_it_moves() {
     let (p, cid) = scene(|_, _, l| l.auto_orient = AutoOrient::AlongPath);
     keys(&p, cid, "along path");
@@ -773,6 +843,69 @@ fn moving_matte_patches_match_full_frames_at_odd_edges_and_on_exit() {
         }
         assert_eq!(r.damage(cid, at(5), at(6), &rects), Damage::Nothing);
     }
+}
+
+#[test]
+fn moving_adjustment_matte_patches_include_changes_below_and_the_last_footprint() {
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+        let (mut p, cid, mut comp) = setup();
+        p.settings.bit_depth = BitDepth::Bpc8;
+        comp.enable_motion_blur = true;
+        let mut matte = solid(&mut p, &comp, [0.3, 0.8, 0.6], 13, 9);
+        matte.switches.video = false;
+        matte.switches.motion_blur = true;
+        matte.out_point = at(2);
+        position(&mut matte, &[(at(0), 109.25), (at(1), 134.75)]);
+        let mut grade = solid(&mut p, &comp, [1.0; 3], 200, 100);
+        grade.switches.adjustment = true;
+        grade.switches.motion_blur = true;
+        grade.track_matte = Some(TrackMatte { layer: matte.id, kind });
+        add_effect_200(&mut p, &mut grade, "ec.channel.invert", &[]);
+        let mut card = solid(&mut p, &comp, [0.6, 0.25, 0.2], 7, 11);
+        position(&mut card, &[(at(0), 65.0), (at(1), 71.0)]);
+        let back = solid(&mut p, &comp, [0.1, 0.3, 0.4], 200, 100);
+        comp.layers.extend([grade, matte, card, back]);
+        *p.comp_mut(cid).unwrap() = comp;
+        let r = Renderer::new(&p, &NoFootage, Default::default());
+        let rects = DrawnRects::default();
+        let mut patched = r.comp_frame_cpu_packed(cid, at(0), Pack::Straight);
+        for k in 1..=2 {
+            let expected = r.comp_frame_cpu_packed(cid, at(k), Pack::Straight);
+            assert_ne!(patched, expected);
+            let Damage::Rect(c) = r.damage(cid, at(k - 1), at(k), &rects) else { panic!("missing {kind:?} patch at {k}") };
+            assert!(c.x0 > 0 && c.y0 > 0 && c.x1 < 200 && c.y1 < 100);
+            let tile = r.comp_region_packed(cid, at(k), c, Pack::Straight);
+            let pitch = (c.x1 - c.x0) as usize * 4;
+            for (j, row) in tile.chunks_exact(pitch).enumerate() {
+                let i = ((c.y0 as usize + j) * 200 + c.x0 as usize) * 4;
+                patched[i..i + pitch].copy_from_slice(row);
+            }
+            assert_eq!(patched, expected, "{kind:?} at {k}");
+        }
+        assert_eq!(r.damage(cid, at(2), at(3), &rects), Damage::Nothing);
+    }
+}
+
+#[test]
+fn a_moving_matte_cannot_bound_a_clock_driven_adjustment() {
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+
+    let (mut p, cid) = scene(|p, comp, layer| {
+        let mut matte = layer.clone();
+        matte.switches.video = false;
+        *layer = solid(p, comp, [1.0; 3], 200, 100);
+        layer.switches.adjustment = true;
+        layer.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::AlphaInverted });
+        add_effect_200(p, layer, "ec.stylize.strobe", &[]);
+        let back = solid(p, comp, [0.1, 0.3, 0.4], 200, 100);
+        comp.layers.extend([matte, back]);
+    });
+    p.settings.bit_depth = BitDepth::Bpc8;
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    assert_eq!(r.damage(cid, Tick::ZERO, FrameRate::FPS_30.tick_of(1), &DrawnRects::default()), Damage::Whole);
 }
 
 #[test]

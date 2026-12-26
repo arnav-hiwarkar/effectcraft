@@ -520,7 +520,7 @@ fn a_mover_over_a_fixed_blur_only_replaces_its_old_and_new_footprints() {
 #[test]
 fn deep_backdrop_tiles_keep_fractional_motion_and_recover_after_eviction() {
     use crate::cache::{Damage, DrawnRects};
-    use crate::canvas::PointwisePixels;
+    use crate::canvas::PointPixels;
 
     for depth in [BitDepth::Bpc16, BitDepth::Bpc32] {
         let (mut p, id) = adjusted("ec.channel.invert");
@@ -537,8 +537,8 @@ fn deep_backdrop_tiles_keep_fractional_motion_and_recover_after_eviction() {
         let clipped = Renderer { clip: Some(rect), ..r };
         let ctx = r.eval_ctx(id, t).unwrap();
         let (mut canvas, _) = clipped.planned_backdrop(&ctx, &r.visible_layers(&ctx)).unwrap();
-        let (window, PointwisePixels::Floats(px)) = canvas.pointwise_pixels(Some(rect)) else { panic!("expected float storage") };
-        assert_eq!(window, rect);
+        let (window, PointPixels::Floats(px)) = canvas.point_pixels(Some(rect)) else { panic!("expected float storage") };
+        assert_eq!(window, Some(rect));
         assert_eq!(px.len(), ((rect.x1 - rect.x0) * (rect.y1 - rect.y0)) as usize);
         let reference = Renderer::new(&p, &NoFootage, r.opts);
         let mut patched = reference.comp_frame(id, Tick::ZERO);
@@ -625,7 +625,7 @@ fn a_grade_outside_the_repair_keeps_the_backdrop_and_mover_in_bytes() {
     let clipped = Renderer { clip: Some(rect), ..r };
     let (mut canvas, end) = clipped.planned_backdrop(&ctx, &visible).unwrap();
     clipped.draw_visible(&ctx, &mut canvas, &visible[end..], false, false);
-    assert_eq!(canvas.pointwise_pixels(Some(rect)).0, rect);
+    assert_eq!(canvas.point_pixels(Some(rect)).0, Some(rect));
     let reference = Renderer::new(&p, &NoFootage, r.opts).comp_frame(id, t + t);
     assert_eq!(canvas.pack_part(rect, Pack::Straight), reference.crop(43, 17, 22, 25).packed(Pack::Straight));
 }
