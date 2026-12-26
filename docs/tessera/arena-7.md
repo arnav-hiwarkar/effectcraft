@@ -53,3 +53,33 @@ stream or treat submission as publication.
   at matched output and quality before performance promotion.
 
 No builds, tests, benchmarks or CI in this lane.
+
+## Implemented path and enablement
+
+On native targets, create a `PackedFormat` with full dimensions and the
+exact `Yuv420` conversion. Call `Gpu::packed_histogram` for an in-process
+Y/U/V histogram or `Gpu::packed_consumer` for an application-owned WGSL
+pass with the documented bindings. Call `Gpu::submit_packed` with that
+consumer, the renderer, comp, time, background and the job's sticky cancel
+flag. Poll `PackedSubmission::try_finish` until it yields a result or error.
+On `Busy`, service outstanding tickets before retrying. Continue enforcing
+the job deadline even during admission and while the application is away
+from polling. A trim requires a new consumer.
+
+The conversion and reader share a command buffer. Queue order makes the
+packed words visible to the second pass. A command completion callback
+holds a separate credit and signals release. Only successful ticket
+consumption recycles the private storage and uniform. Abandonment discards
+the resources and leaves wgpu responsible for their submitted lifetime.
+The local input buffer has STORAGE usage only. This handoff allocates no
+staging buffer and issues no copy or map of the packed planes. The pool
+shares three slots and 256 MiB with reusable host readback sets. It charges
+the result until delivery. The caller owns delivered results and must bound
+their retention. As elsewhere, shared device owners must forward failure
+notifications. A trusted shader's semantics remain its author's obligation.
+
+The built-in consumer produces three groups of 1024 GPU counters. Regression
+cases include a separate diagnostic shader and readback of its result to
+compare every code. Neither diagnostics nor histogram computation encode
+movies. No exporter, helper, feature flag or automatic routing was changed.
+The platform bridge is still missing. No runtime result is claimed.
