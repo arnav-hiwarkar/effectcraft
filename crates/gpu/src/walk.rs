@@ -15,7 +15,7 @@ use effectcraft_render::{EvalCtx, Renderer, styles};
 use effectcraft_time::Tick;
 
 use crate::context::{Enc, GpuImage};
-use crate::ops;
+use crate::ops::{self, Window};
 
 /// Full output dimensions for the YUV encoder, which only accepts whole frames.
 pub(crate) fn frame_size(r: &Renderer, comp_id: ItemId, t: Tick) -> Option<(u32, u32)> {
@@ -263,7 +263,7 @@ fn draw_split(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, split: &effectcraft_rend
             Some(m) => Some(m?),
             None => None,
         };
-        composite_iso_with(e, r, ctx, split.layer(i), iso, &mut cv, 1.0, matte3d, None)?;
+        composite_iso_with(e, r, ctx, split.layer(i), Window::full(iso), &mut cv, 1.0, matte3d, None)?;
     }
     Some(cv)
 }
@@ -513,8 +513,8 @@ fn composite_src(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, shape:
         *canvas = place_src(e, r, ctx, layer, shape, src, canvas, layer.blend_mode, opacity, r.pipe().levels)?;
         return Some(());
     }
-    let iso = place_src(e, r, ctx, layer, shape, src, &e.zeros(canvas.width, canvas.height), BlendMode::Normal, 1.0, None)?;
-    composite_iso(e, r, ctx, layer, iso, canvas, opacity)
+    let iso = isolate(e, (canvas.width, canvas.height), &src, &r.placement(ctx, layer, shape), 1.0);
+    composite_iso_with(e, r, ctx, layer, iso, canvas, opacity, None, r.pipe().levels)
 }
 
 /// A 2D precomp layer, its nested comp rendered resident on the GPU (`walk::render` one level
@@ -557,13 +557,7 @@ fn draw_precomp(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas:
         img = ops::convert(e, &img, &c);
     }
     let shape = Buf { img: Image { width: img.width, height: img.height, data: Vec::new() }, offset, scale };
-    if r.track_matte(ctx, layer).is_some() || layer.preserve_transparency {
-        let Some(iso) = place_src(e, r, ctx, layer, &shape, img, &e.zeros(canvas.width, canvas.height), BlendMode::Normal, 1.0, None) else {
-            return Some(None);
-        };
-        return Some(composite_iso(e, r, ctx, layer, iso, canvas, opacity));
-    }
-    Some(place_src(e, r, ctx, layer, &shape, img, canvas, layer.blend_mode, opacity, pipe.levels).map(|c| *canvas = c))
+    Some(composite_src(e, r, ctx, layer, &shape, img, canvas, opacity))
 }
 
 /// Adjustment layer (`Renderer::draw_adjustment`): the effect stack runs on the comp below,
@@ -575,7 +569,7 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
     let Some(foot) = r.adjustment_footprint(ctx, layer) else { return Some(()) };
     let (w, h) = (canvas.width, canvas.height);
     let matte = place(e, r, ctx, layer, &foot, &e.zeros(w, h), BlendMode::Normal, 1.0, None)?;
-    let matte = track_matte(e, r, ctx, layer, matte, None)?;
+    let matte = track_matte(e, r, ctx, layer, Window::full(matte), None, (w, h))?;
     let pipe = r.pipe();
     // Effects run in the working space, not the linear blending space.
     let below = match pipe.from_blend() {
@@ -596,30 +590,29 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
         adjusted = ops::convert(e, &adjusted, &c);
     }
     *canvas = if layer.blend_mode == BlendMode::Normal {
-        ops::adjust_mix(e, canvas, &adjusted, &matte, opacity)
+        ops::adjust_mix(e, canvas, &adjusted, &matte.img, opacity)
     } else {
         // The adjusted comp is a layer in that mode over the comp below (#2618).
-        let iso = ops::matte(e, &adjusted, &matte, effectcraft_project::MatteKind::Alpha);
-        ops::blend_full(e, canvas, &iso, layer.blend_mode, opacity, layer.id.0 as u32, None)
+        let iso = ops::matte(e, &Window::full(adjusted), &matte, effectcraft_project::MatteKind::Alpha);
+        ops::blend_at(e, canvas, (&iso.img, iso.origin), layer.blend_mode, opacity, layer.id.0 as u32, None)
     };
     Some(())
 }
 
 fn composite_layer(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, buf: &Arc<Buf>, canvas: &mut GpuImage, opacity: f32) -> Option<()> {
-    let matte = r.track_matte(ctx, layer).is_some();
-    if !matte && !layer.preserve_transparency {
-        // The comp is quantised after the layer (8/16 bpc) in the same pass.
-        *canvas = place(e, r, ctx, layer, buf, canvas, layer.blend_mode, opacity, r.pipe().levels)?;
-        return Some(());
+    if buf.img.is_empty() {
+        if r.track_matte(ctx, layer).is_none() && !layer.preserve_transparency {
+            return Some(());
+        }
+        return composite_iso(e, r, ctx, layer, e.zeros(canvas.width, canvas.height), canvas, opacity);
     }
-    // Render in isolation, then matte / preserve transparency, then blend.
-    let iso = place(e, r, ctx, layer, buf, &e.zeros(canvas.width, canvas.height), BlendMode::Normal, 1.0, None)?;
-    composite_iso(e, r, ctx, layer, iso, canvas, opacity)
+    let src = e.g.upload_buf(buf)?;
+    composite_src(e, r, ctx, layer, buf, src, canvas, opacity)
 }
 
 /// Track matte / Preserve Transparency on an isolated layer render, then blend.
 fn composite_iso(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, iso: GpuImage, canvas: &mut GpuImage, opacity: f32) -> Option<()> {
-    composite_iso_with(e, r, ctx, layer, iso, canvas, opacity, None, r.pipe().levels)
+    composite_iso_with(e, r, ctx, layer, Window::full(iso), canvas, opacity, None, r.pipe().levels)
 }
 
 /// `Renderer::composite_iso_with`: the matte from `matte_img` when given (a 3D matte drawn
@@ -630,38 +623,61 @@ fn composite_iso_with(
     r: &Renderer,
     ctx: &EvalCtx,
     layer: &Layer,
-    mut iso: GpuImage,
+    iso: Window,
     canvas: &mut GpuImage,
     opacity: f32,
     matte_img: Option<GpuImage>,
     levels: Option<f32>,
 ) -> Option<()> {
-    iso = track_matte(e, r, ctx, layer, iso, matte_img)?;
+    let mut iso = track_matte(e, r, ctx, layer, iso, matte_img, (canvas.width, canvas.height))?;
     if layer.preserve_transparency {
-        iso = ops::preserve(e, &iso, canvas);
+        iso = Window::full(ops::preserve(e, &iso, canvas));
     }
-    *canvas = ops::blend_full(e, canvas, &iso, layer.blend_mode, opacity, layer.id.0 as u32, levels);
+    *canvas = ops::blend_at(e, canvas, (&iso.img, iso.origin), layer.blend_mode, opacity, layer.id.0 as u32, levels);
     Some(())
 }
 
-/// `Renderer::apply_track_matte`: `img` (comp-sized) times the layer's track matte, if it has
-/// one; `matte_img` as in [`composite_iso_with`].
-fn track_matte(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, img: GpuImage, matte_img: Option<GpuImage>) -> Option<GpuImage> {
+/// Keep the original placement for the dense fallback. A second evaluation
+/// could change a stateful expression and move the matte.
+fn isolate(e: &mut Enc, size: (u32, u32), src: &GpuImage, pl: &effectcraft_render::Placement, opacity: f32) -> Window {
+    if let Some(window) = ops::isolate(e, size, src, pl, opacity) {
+        return window;
+    }
+    log::trace!(target: "effectcraft_gpu", "declined isolated crop, using full placement on {size:?}");
+    let clear = e.zeros(size.0, size.1);
+    Window::full(place_uploaded(e, &clear, src, pl, BlendMode::Normal, opacity, None))
+}
+
+fn isolated_buf(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, buf: &Arc<Buf>, size: (u32, u32), opacity: f32) -> Option<Window> {
+    if buf.img.is_empty() || opacity <= 0.0 {
+        return Some(Window::full(e.zeros(1, 1)));
+    }
+    let src = e.g.upload_buf(buf)?;
+    Some(isolate(e, size, &src, &r.placement(ctx, layer, buf), opacity))
+}
+
+/// The two textures have independent origins. A camera-rendered matte
+/// already spans the canvas and must never be re-placed as a 2D layer.
+fn track_matte(
+    e: &mut Enc,
+    r: &Renderer,
+    ctx: &EvalCtx,
+    layer: &Layer,
+    img: Window,
+    matte_img: Option<GpuImage>,
+    size: (u32, u32),
+) -> Option<Window> {
     let Some((m, kind)) = r.track_matte(ctx, layer) else { return Some(img) };
-    let mimg = match matte_img.filter(|i| (i.width, i.height) == (img.width, img.height)) {
-        Some(i) => i,
-        None => {
-            let mut mimg = e.zeros(img.width, img.height);
-            if m.is_active_at(ctx.time)
-                && let Some(mb) = r.layer_buf(ctx, m)
-            {
-                let mo = ctx.opacity(m) as f32;
-                mimg = place(e, r, ctx, m, &mb, &mimg, BlendMode::Normal, mo, None)?;
-            }
-            mimg
-        }
+    let matte = if let Some(i) = matte_img.filter(|i| (i.width, i.height) == size) {
+        Window::full(i)
+    } else if m.is_active_at(ctx.time)
+        && let Some(mb) = r.layer_buf(ctx, m)
+    {
+        isolated_buf(e, r, ctx, m, &mb, size, ctx.opacity(m) as f32)?
+    } else {
+        Window::full(e.zeros(1, 1))
     };
-    Some(ops::matte(e, &img, &mimg, kind))
+    Some(ops::matte(e, &img, &matte, kind))
 }
 
 /// A styled layer's buffer on the GPU (none when empty) and where it lands.

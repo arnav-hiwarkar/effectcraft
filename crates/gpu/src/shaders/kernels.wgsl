@@ -40,7 +40,7 @@ fn warp_at(gid: vec2<u32>) {
     let flags = P.u[0].w;
     let b = P.f[4];
     var d = textureLoad(aux, vec2<i32>(x, y), 0);
-    // Cropped shutter sums have local storage and absolute sample centres.
+    // Isolated warps and shutter sums have local storage and absolute sample centres.
     // All other warps set the origin to zero.
     let fx = f32(x + i32(P.u[1].x)) + 0.5;
     let fy = f32(y + i32(P.u[1].y)) + 0.5;
@@ -132,6 +132,16 @@ fn blend_full(@builtin(global_invocation_id) gid: vec3<u32>) {
     store_q(p, blend_pixel(mode, d, s, n), P.f[0].y, P.f[0].z);
 }
 
+// A window outside its support must read as transparent black. In particular,
+// an out-of-range textureLoad is not guaranteed to return zero alpha.
+fn window_pixel(tex: texture_2d<f32>, p: vec2<i32>, bounds: vec4<u32>) -> vec4<f32> {
+    let q = p - vec2<i32>(bounds.xy);
+    if (all(q >= vec2<i32>(0)) && all(q < vec2<i32>(bounds.zw))) {
+        return textureLoad(tex, q, 0);
+    }
+    return vec4<f32>(0.0);
+}
+
 // Track matte: `src` × matte factor of `aux`. u[0].x = 0 alpha, 1 alpha inverted, 2 luma,
 // 3 luma inverted.
 @compute @workgroup_size(16, 16)
@@ -141,7 +151,7 @@ fn matte(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (p.x >= dims.x || p.y >= dims.y) {
         return;
     }
-    let q = textureLoad(aux, p, 0);
+    let q = window_pixel(aux, p, P.u[2]);
     var k: f32;
     switch P.u[0].x {
         case 0u: { k = q.w; }
@@ -150,7 +160,7 @@ fn matte(@builtin(global_invocation_id) gid: vec3<u32>) {
         default: { k = 1.0 - luminance(q.xyz); }
     }
     k = clamp(k, 0.0, 1.0);
-    textureStore(out, p, textureLoad(src, p, 0) * k);
+    textureStore(out, p, window_pixel(src, p, P.u[1]) * k);
 }
 
 // Preserve Transparency: `src` × alpha of `aux`.
@@ -161,7 +171,7 @@ fn preserve(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (p.x >= dims.x || p.y >= dims.y) {
         return;
     }
-    textureStore(out, p, textureLoad(src, p, 0) * textureLoad(aux, p, 0).w);
+    textureStore(out, p, window_pixel(src, p, P.u[1]) * textureLoad(aux, p, 0).w);
 }
 
 // Knockout: `src` × (1 − alpha of `aux`).

@@ -9,7 +9,7 @@ use effectcraft_raster::Sampling;
 use crate::context::{Enc, GpuImage, Params};
 
 mod shutter;
-pub(crate) use shutter::blend as blend_shutter;
+pub(crate) use shutter::{blend as blend_shutter, isolate};
 
 /// Index of a blend mode in `BlendMode::ALL` (the kernels' mode numbers).
 pub fn mode_id(m: BlendMode) -> u32 {
@@ -136,7 +136,7 @@ pub fn blend_full(e: &mut Enc, dst: &GpuImage, src: &GpuImage, mode: BlendMode, 
     blend_at(e, dst, (src, [0, 0]), mode, opacity, seed, levels)
 }
 
-fn blend_at(e: &mut Enc, dst: &GpuImage, (src, origin): (&GpuImage, [u32; 2]), mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) -> GpuImage {
+pub(crate) fn blend_at(e: &mut Enc, dst: &GpuImage, (src, origin): (&GpuImage, [u32; 2]), mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) -> GpuImage {
     let mut p = Params::default();
     p.u[0] = [mode_id(mode), 0, seed, 0];
     if (src.width, src.height) != (dst.width, dst.height) {
@@ -149,8 +149,25 @@ fn blend_at(e: &mut Enc, dst: &GpuImage, (src, origin): (&GpuImage, [u32; 2]), m
     out
 }
 
-/// Multiply an isolated layer by its track matte.
-pub fn matte(e: &mut Enc, iso: &GpuImage, matte: &GpuImage, kind: MatteKind) -> GpuImage {
+/// A canvas-aligned texture with transparent black everywhere outside.
+pub(crate) struct Window {
+    pub img: GpuImage,
+    pub origin: [u32; 2],
+}
+
+impl Window {
+    pub fn full(img: GpuImage) -> Self {
+        Self { img, origin: [0, 0] }
+    }
+
+    fn bounds(&self) -> [u32; 4] {
+        [self.origin[0], self.origin[1], self.img.width, self.img.height]
+    }
+}
+
+/// Keep the union, even for inverted mattes. This also computes zero times
+/// a nonfinite matte outside the source, just as the dense kernel would.
+pub(crate) fn matte(e: &mut Enc, iso: &Window, matte: &Window, kind: MatteKind) -> Window {
     let mut p = Params::default();
     p.u[0][0] = match kind {
         MatteKind::Alpha => 0,
@@ -158,15 +175,22 @@ pub fn matte(e: &mut Enc, iso: &GpuImage, matte: &GpuImage, kind: MatteKind) -> 
         MatteKind::Luma => 2,
         MatteKind::LumaInverted => 3,
     };
-    let out = e.scratch(iso.width, iso.height);
-    e.pixels("matte", &p, iso, Some(matte), &out, None);
-    out
+    let [x, y, w, h] = iso.bounds();
+    let [mx, my, mw, mh] = matte.bounds();
+    let origin = [x.min(mx), y.min(my)];
+    let img = e.scratch((x + w).max(mx + mw) - origin[0], (y + h).max(my + mh) - origin[1]);
+    p.u[1] = [x - origin[0], y - origin[1], w, h];
+    p.u[2] = [mx - origin[0], my - origin[1], mw, mh];
+    e.pixels("matte", &p, &iso.img, Some(&matte.img), &img, None);
+    Window { img, origin }
 }
 
 /// Preserve Transparency: multiply by the alpha below.
-pub fn preserve(e: &mut Enc, iso: &GpuImage, canvas: &GpuImage) -> GpuImage {
-    let out = e.scratch(iso.width, iso.height);
-    e.pixels("preserve", &Params::default(), iso, Some(canvas), &out, None);
+pub(crate) fn preserve(e: &mut Enc, iso: &Window, canvas: &GpuImage) -> GpuImage {
+    let out = e.scratch(canvas.width, canvas.height);
+    let mut p = Params::default();
+    p.u[1] = iso.bounds();
+    e.pixels("preserve", &p, &iso.img, Some(canvas), &out, None);
     out
 }
 
