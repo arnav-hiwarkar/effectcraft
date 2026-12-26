@@ -6,7 +6,7 @@ struct LayerInput {
     levels: f32,
     inv_levels: f32,
     clear_backdrop: u32,
-    fractional: vec2<u32>,
+    filtered_axes: vec2<u32>,
 }
 
 @group(1) @binding(0) var<uniform> layer: LayerInput;
@@ -21,7 +21,7 @@ fn layer_tap(p: vec2<i32>, dims: vec2<i32>) -> vec4<f32> {
 
 fn layer_row(p: vec2<i32>, dims: vec2<i32>, tx: f32) -> vec4<f32> {
     let a = layer_tap(p, dims);
-    if (layer.fractional.x == 0u) {
+    if (layer.filtered_axes.x == 0u) {
         return a;
     }
     let b = layer_tap(p + vec2<i32>(1, 0), dims);
@@ -30,11 +30,11 @@ fn layer_row(p: vec2<i32>, dims: vec2<i32>, tx: f32) -> vec4<f32> {
 
 fn layer_pixel(pos: vec2<u32>) -> vec4<f32> {
     let dims = vec2<i32>(textureDimensions(foreground));
-    let local = vec2<i32>(pos) - vec2<i32>(floor(layer.origin));
-    if (any(local < vec2<i32>(0)) || any(local >= dims + vec2<i32>(layer.fractional))) {
+    let local = vec2<i32>(pos) - vec2<i32>(ceil(layer.origin));
+    if (any(local < -vec2<i32>(layer.filtered_axes)) || any(local >= dims)) {
         return vec4<f32>(0.0);
     }
-    if (all(layer.fractional == vec2<u32>(0u))) {
+    if (all(layer.filtered_axes == vec2<u32>(0u))) {
         return textureLoad(foreground, local, 0);
     }
     // Preserve warp_at's pixel-centre arithmetic, including rounding near
@@ -44,7 +44,7 @@ fn layer_pixel(pos: vec2<u32>) -> vec4<f32> {
     let base = vec2<i32>(floor(coord));
     let f = coord - floor(coord);
     let top = layer_row(base, dims, f.x);
-    if (layer.fractional.y == 0u) {
+    if (layer.filtered_axes.y == 0u) {
         return top;
     }
     let bot = layer_row(base + vec2<i32>(0, 1), dims, f.x);

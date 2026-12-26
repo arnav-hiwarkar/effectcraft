@@ -107,10 +107,11 @@ pub(super) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: ItemId, t:
         tail = prepare(e, r, ctx, layer).map(|draw| (draw, first));
         tail.is_some()
     })?;
-    let Some(((at, src, opacity), clear)) = tail else { return Some(canvas.into()) };
+    let Some((Draw { at, src, opacity, bounded }, clear)) = tail else { return Some(canvas.into()) };
     let levels = r.pipe().levels;
     let composite = origin(&at, &src, size).and_then(|origin| {
-        let layer = LayerInput { origin, opacity: opacity.min(1.0), levels, clear };
+        let full_filter = matches!(at.sampling, Sampling::Bilinear) && !bounded;
+        let layer = LayerInput { origin, opacity: opacity.min(1.0), levels, clear, full_filter };
         pipe.composite_pipe(&e.g.device, semiplanar)?.bind(e, &src, size, layer)
     });
     if composite.is_none() {
@@ -125,7 +126,21 @@ pub(super) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: ItemId, t:
     Some(MovieInput { canvas, composite })
 }
 
-fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<(Placement, GpuImage, f32)> {
+struct Draw {
+    at: Placement,
+    src: GpuImage,
+    opacity: f32,
+    bounded: bool,
+}
+
+// A zero interpolation weight does not cancel a NaN, or an infinity
+// produced by subtraction of opposite extremes. Prove both lerps safe
+// for small sprites only. Never sweep a full movie texture on the CPU.
+fn bounded_sprite(img: &Image) -> bool {
+    img.data.len() <= 4096 && img.data.as_flattened().iter().all(|v| v.abs() <= f32::MAX / 16.0)
+}
+
+fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<Draw> {
     if !matches!(layer.source, LayerSource::Footage { .. } | LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text)
         || layer.switches.adjustment
         || layer.blend_mode != BlendMode::Normal
@@ -146,20 +161,20 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<(P
     }
 
     // Use the same source selection as draw_picture / composite_layer.
-    let (at, src) = if let Some(p) = walk::picture(r, ctx, layer) {
+    let (at, src, bounded) = if let Some(p) = walk::picture(r, ctx, layer) {
         if p.img.is_empty() {
             return None;
         }
         let shape = Buf { img: Image { width: p.img.width, height: p.img.height, data: Vec::new() }, offset: [0.0; 2], scale: p.scale };
-        (r.placement(ctx, layer, &shape), e.g.upload_picture(&p.img, p.conversion)?)
+        (r.placement(ctx, layer, &shape), e.g.upload_picture(&p.img, p.conversion)?, p.conversion.is_none() && bounded_sprite(&p.img))
     } else {
         let st = r.styled_layer(ctx, layer)?;
         if !st.plain || st.body.img.is_empty() {
             return None;
         }
-        (r.placement(ctx, layer, &st.body), e.g.upload_buf(&st.body)?)
+        (r.placement(ctx, layer, &st.body), e.g.upload_buf(&st.body)?, bounded_sprite(&st.body.img))
     };
-    Some((at, src, opacity))
+    Some(Draw { at, src, opacity, bounded })
 }
 
 fn origin(at: &Placement, src: &GpuImage, size: (u32, u32)) -> Option<[f32; 2]> {
@@ -187,19 +202,20 @@ struct LayerInput {
     opacity: f32,
     levels: Option<f32>,
     clear: bool,
+    full_filter: bool,
 }
 
 impl CompositePipe {
     fn bind(&self, e: &Enc, src: &GpuImage, size: (u32, u32), layer: LayerInput) -> Option<Composite> {
-        let LayerInput { origin: [x, y], opacity, levels, clear } = layer;
+        let LayerInput { origin: [x, y], opacity, levels, clear, full_filter } = layer;
         let extent = src.texture.size();
         if (extent.width, extent.height) != (src.width, src.height) {
             return None;
         }
-        // Each fractional axis extends the footprint by one pixel and
-        // requires two taps. Aligned axes need no interpolation.
-        let dx = u32::from(x.fract() != 0.0);
-        let dy = u32::from(y.fract() != 0.0);
+        // A filtered axis includes the leading pixel where only the
+        // second tap touches the source, even when its weight is zero.
+        let dx = u32::from(full_filter || x.fract() != 0.0);
+        let dy = u32::from(full_filter || y.fract() != 0.0);
         let params = [
             x.to_bits(),
             y.to_bits(),
@@ -221,13 +237,14 @@ impl CompositePipe {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
             ],
         });
-        let span = |start: f32, len: u32, bound: u32| {
-            let end = start.ceil() as i64 + i64::from(len);
-            (i64::from(bound).min(end) - (start.floor() as i64).max(0)).max(0) as u64
+        let span = |start: f32, len: u32, bound: u32, extra: u32| {
+            let first = start.ceil() as i64;
+            let end = first + i64::from(len);
+            (i64::from(bound).min(end) - (first - i64::from(extra)).max(0)).max(0) as u64
         };
         let backdrop = if clear { 0 } else { u64::from(size.0) * u64::from(size.1) };
         let taps = u64::from((1 + dx) * (1 + dy));
-        let loads = backdrop + taps * span(x, src.width, size.0) * span(y, src.height, size.1);
+        let loads = backdrop + taps * span(x, src.width, size.0, dx) * span(y, src.height, size.1, dy);
         Some(Composite { semiplanar: self.semiplanar, pipeline: self.pipeline.clone(), group, loads })
     }
 }
@@ -252,6 +269,64 @@ mod tests {
         fn frame(&self, item: ItemId, footage: &effectcraft_project::Footage, t: Tick) -> Option<Arc<Image>> {
             self.0.fetch_add(1, Ordering::Relaxed);
             Pattern.frame(item, footage, t)
+        }
+    }
+
+    #[test]
+    fn zero_weight_neighbours_can_change_aligned_and_one_axis_samples() {
+        for neighbour in [f32::NAN, f32::INFINITY, -f32::MAX] {
+            let mut img = Image::new(2, 2);
+            let a = if neighbour.is_finite() { f32::MAX } else { 0.5 };
+            img.data.fill([a, 0.0, 0.0, 1.0]);
+            img.data[3][0] = neighbour;
+            assert!(!bounded_sprite(&img));
+            for (x, y) in [(0.5, 0.5), (0.5, 0.75), (0.75, 0.5)] {
+                assert!(img.sample_bilinear(x, y)[0].is_nan());
+            }
+        }
+    }
+
+    #[test]
+    fn bilinear_warp_keeps_leading_halo_and_zero_weight_taps() {
+        struct Extreme;
+        impl FootageSource for Extreme {
+            fn frame(&self, _: ItemId, _: &effectcraft_project::Footage, _: Tick) -> Option<Arc<Image>> {
+                let mut img = Image::new(4, 4);
+                img.data.fill([0.4, 0.2, 0.1, 1.0]);
+                img.data[0][0] = f32::INFINITY;
+                img.data[5][1] = f32::MAX;
+                img.data[6][1] = -f32::MAX;
+                img.data[10][2] = f32::NAN;
+                Some(Arc::new(img))
+            }
+        }
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let mut s = Scene::new(BitDepth::Bpc32);
+        s.comp.width = 16;
+        s.comp.height = 10;
+        *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+        let top = s.footage(4, 4);
+        s.push(top);
+        for (x, y) in [(8.0, 5.0), (8.25, 5.0), (8.0, 5.25)] {
+            set(&mut s.p.comp_mut(s.cid).unwrap().layers[0], "transform/position", v3(x, y));
+            let mut r = Renderer::new(&s.p, &Extreme, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(gpu);
+            let pack = |fuse: bool| {
+                crate::yuv::start(&mut Enc::new(g), pipe, (16, 10), [0.1; 3], Conversion::Main10, |e| {
+                    if !fuse {
+                        return walk::render(e, &r, s.cid, Tick::ZERO).map(MovieInput::from);
+                    }
+                    let input = planar(e, pipe, &r, s.cid, Tick::ZERO, (16, 10), Conversion::Main10)?;
+                    assert_eq!(input.composite.as_ref()?.loads, 5 * 5 * 4);
+                    Some(input)
+                })
+                .unwrap()
+                .finish()
+                .unwrap()
+            };
+            assert_eq!(pack(false), pack(true), "translated to {x},{y}");
         }
     }
 

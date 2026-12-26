@@ -68,9 +68,10 @@ cannot identify the packing.
 Odd planar frames and mean-colour chroma keep the original conversion.
 Odd hardware surfaces are still refused. Software GPU adapters keep the
 ordinary renderer. Both layouts admit integer translations and bilinear
-pans. Each fractional axis adds one pixel to the filter footprint before
-clipping. The shader samples one texel for an aligned draw, two for a
-one-axis pan and four for diagonal motion. Exterior taps are transparent.
+pans. Bilinear filtering keeps all four taps, including neighbours
+with zero weight that can still produce NaNs. For small source buffers
+(up to 4096 pixels) with a verified safe channel range, aligned axes
+skip the second tap. Exterior taps are transparent.
 Bicubic sampling, fractional nearest-neighbour placement, scaling,
 rotation, multiple shutter samples and an unavailable fused pipeline
 use the prepared layer in the original warp.
