@@ -37,6 +37,21 @@ fn spatial(layer: &Layer) -> Option<bool> {
     Some(costly && layer.switches.adjustment && layer.switches.effects && !pointwise(layer))
 }
 
+impl super::EffectPlan {
+    /// Cheap job admission before sampling visibility. The full planner still
+    /// proves both demands, all inputs, and the cache budget before drawing.
+    pub fn backdrop_candidate(comp: &Comp) -> bool {
+        comp.layers.iter().enumerate().any(|(i, l)| {
+            i > 0
+                && i + 1 < comp.layers.len()
+                && l.switches.adjustment
+                && !l.switches.motion_blur
+                && spatial(l) == Some(true)
+                && properties(&l.props, 0, &mut 512) == Some(false)
+        })
+    }
+}
+
 impl Renderer<'_> {
     fn backdrop_layer(&self, ctx: &EvalCtx, layer: &Layer, room: usize) -> Option<bool> {
         if !self.independent_2d(ctx, layer)

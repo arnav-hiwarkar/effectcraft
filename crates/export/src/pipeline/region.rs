@@ -194,6 +194,28 @@ fn cropped_damage_reuses_misses_and_repaints_both_edges_on_the_output_grid() {
         assert_eq!((local.x0, local.y0, local.x1, local.y1), (30, 14, w, h));
         assert_eq!(view.canvas(local), PxRect { x0: 63, y0: 27, x1: 33 + w, y1: 13 + h });
 
+        if format == OutputFormat::Hevc {
+            use crate::encode::ByteSurface;
+
+            for layout in [ByteSurface::Nv12, ByteSurface::P010Le] {
+                let input = Input::ByteSurface(layout);
+                let held = Held::new();
+                let batch = |ks| block_on(cx.movie_frames(comp, ks, &held, (Channels::Rgb, w, h), input));
+                let mut frames = batch(vec![0]);
+                frames.extend(batch(vec![1, 2, 3]));
+                frames.extend(batch(vec![4, 5]));
+                assert_eq!(frames.len(), 6);
+                assert!(Arc::ptr_eq(&frames[0], &frames[1]), "off-crop motion should retain the hardware input");
+                for (k, frame) in frames.iter().enumerate() {
+                    let image = full.frame(full.comp().unwrap(), k as u64);
+                    let expected = input.pack(&full, full.comp().unwrap(), &image, Channels::Rgb, w, h);
+                    let (Pixels::ByteSurface(actual, bytes), Pixels::ByteSurface(_, want)) = (&**frame, expected) else { panic!("lost surface") };
+                    assert_eq!(*actual, layout);
+                    assert_eq!(bytes, &want, "{layout:?} frame {k}");
+                }
+            }
+        }
+
         for codes in [Codes420::Eight, Codes420::EightMean, Codes420::Ten] {
             let input = Input::Yuv420(codes.into());
             let held = Held::new();

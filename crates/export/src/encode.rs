@@ -285,7 +285,9 @@ impl crate::pipeline::Picture for Pixels {
     type Packing = Input;
 
     fn crop_patches(input: Input) -> bool {
-        matches!(input, Input::Rgba8 | Input::Yuv420(Yuv420 { dither: false, .. }))
+        // Owned byte surfaces patch complete 2×2 cells. Aperture::damage
+        // aligns them after subtracting even an odd crop origin.
+        matches!(input, Input::Rgba8 | Input::ByteSurface(_) | Input::Yuv420(Yuv420 { dither: false, .. }))
     }
 
     fn from_bytes(input: Input, rgba: Vec<u8>, (w, h): (u32, u32)) -> Self {

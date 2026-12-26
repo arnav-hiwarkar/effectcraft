@@ -821,6 +821,11 @@ impl<'a> Cx<'a> {
         for r in [crate::JobRenderer::Gpu, crate::JobRenderer::Cpu] {
             caches.of(r).set_gate(job.accel.and_then(|a| a.miss_gate()));
         }
+        // The backdrop planner itself proves independence, cost and cache
+        // admission. Give it a chance before the first damage walk when an
+        // adjustment has artwork below and a potentially live layer above.
+        let backdrop = project.comp(job.comp).is_some_and(EffectPlan::backdrop_candidate);
+        let hardware_crop = job.options.hardware.is_some() && crate::hardware::takes(job.output.format) && !job.output.resize.enabled;
         let cx = Cx {
             sequence_overlap: Default::default(),
             sequence_repeats: Default::default(),
@@ -836,7 +841,7 @@ impl<'a> Cx<'a> {
             object_matte_warning: std::sync::Once::new(),
             caches,
             previews: job.options.kept.and_then(|cache| cache.previews.as_ref()),
-            effect_plan: (!cfg!(target_arch = "wasm32") && job.options.strict_footage && frame_times.is_none() && crate::switch::Exact::EffectPlan.on())
+            effect_plan: (job.options.strict_footage && frame_times.is_none() && crate::switch::Exact::EffectPlan.on_or(backdrop))
                 .then(EffectPlan::default),
             number: JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             choice: Mutex::new(None),
@@ -848,7 +853,7 @@ impl<'a> Cx<'a> {
             free: Default::default(),
             gop_holds: Default::default(),
             sparse_tiles: crate::switch::Exact::Tiles.on(),
-            clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.on(),
+            clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.on_or(hardware_crop),
             retained_gop_picture: Mutex::default(),
             card_movers: Default::default(),
             av1_displays: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_AV1_HOLDS").is_ok_and(|v| v == "1")).then(Default::default),
