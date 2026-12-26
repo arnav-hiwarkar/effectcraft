@@ -5932,6 +5932,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn av1_open_can_prove_a_short_logged_nested_card_before_the_gpu_choice() {
+        use crate::{HardwareJob, HardwareRefusal, HardwareRequest, HardwareVideo};
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_project::{ItemKind, LayerSource, build};
+        use effectcraft_render::NoFootage;
+        use effectcraft_time::FrameRate;
+
+        struct Probe(Mutex<Option<bool>>);
+        impl HardwareVideo for Probe {
+            fn open<'a>(&'a self, _: &HardwareRequest, _: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+                panic!("expected the picture hint")
+            }
+
+            fn open_with_hold_hint<'a>(
+                &'a self,
+                r: &HardwareRequest,
+                _: Option<&'a AtomicBool>,
+                one: &dyn Fn(std::time::Duration) -> bool,
+            ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+                assert!(r.frames < PROBE_MIN_JOB && r.bit_depth == 8);
+                *self.0.lock().unwrap() = Some(one(std::time::Duration::MAX));
+                Err(HardwareRefusal::Declined("preflight only".into()))
+            }
+        }
+
+        let mut project = Project::default();
+        project.settings.gpu_acceleration = true;
+        project.settings.bit_depth = BitDepth::Bpc16;
+        let rate = FrameRate::FPS_25;
+        let mut child = Comp::new(128, 80, rate, rate.tick_of(11));
+        let mut shape = build::layer(&mut project, &child, "Card", LayerSource::Shape, (128, 80), None);
+        let ids = &mut build::Ids(&mut project.next_id);
+        let contents = shape.props.sub_mut("contents").unwrap();
+        contents.children.push(build::shape_rect(ids, [32.0, 24.0], [0.0; 2], 0.0).into());
+        contents.children.push(build::shape_fill(ids, [0.4, 0.25, 0.0, 1.0]).into());
+        child.layers.push(shape);
+        let item = project.add_item("Card", Label::Red, None, ItemKind::Comp(child.into()));
+        let mut parent = Comp::new(128, 80, rate, rate.tick_of(11));
+        let nested = build::layer(&mut project, &parent, "Nested", LayerSource::Comp { item }, (128, 80), None);
+        parent.layers.push(nested);
+        let id = project.add_item("Parent", Label::Red, None, ItemKind::Comp(parent.into()));
+        for strict_footage in [true, false] {
+            let probe = Probe(Mutex::new(None));
+            let job = Job {
+                project: &project,
+                comp: id,
+                settings: &RenderSettings::default(),
+                output: &OutputModule::for_format(OutputFormat::Av1),
+                path: "card.mp4",
+                expr: None,
+                footage: &NoFootage,
+                accel: Some(&NoAccel),
+                nested_switches: true,
+                sink: None,
+                options: crate::JobOptions { strict_footage, hardware: Some(&probe), log: RenderLog::PlusPerFrameInfo, ..Default::default() },
+            };
+            let mut cx = Cx::new(&job);
+            *cx.choice.get_mut().unwrap() = None;
+            let codes = crate::encode::output_codes(&project.settings, Channels::Rgb);
+            assert!(crate::hardware::open(&cx, 128, 80, rate, codes).unwrap().is_none());
+            assert_eq!(*probe.0.lock().unwrap(), Some(strict_footage));
+            assert!(cx.choice().is_none());
+            assert!(cx.frame_times.as_ref().unwrap().lock().unwrap().is_empty());
+        }
+    }
+
     /// The app attaches a GPU, layer caches and a disk cache to every export. A job that settled on
     /// the CPU still reuses equal pictures, and each frame has a record of what it was drawn from.
     #[test]
