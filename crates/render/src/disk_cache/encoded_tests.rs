@@ -302,3 +302,17 @@ fn replayed_movie_depends_on_sources_through_publication() {
     fs::write(&path, b"second version").unwrap();
     assert!(!sources.unchanged(&dc));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn purge_revokes_an_already_verified_history_without_source_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path().join("cache"), 1 << 25).unwrap();
+    store(&dc, 1, 41, &ReadFiles::default());
+    let mut reader = dc.open_history(1, dc.encoded_bytes(1).unwrap(), 1, None).unwrap();
+    assert_eq!(reader.packet().unwrap(), &unit(41).packets[0]);
+    let sources = reader.finish(&dc).unwrap();
+    assert!(sources.unchanged(&dc));
+    let _purged = dc.clear();
+    assert!(!sources.unchanged(&dc));
+}

@@ -20,12 +20,13 @@ struct Record {
 /// Retained until publication. Recheck source stamps even after the last packet.
 pub struct Sources {
     files: EntryFiles,
+    generation: u64,
     drops: (u64, Vec<Arc<str>>),
 }
 
 impl Sources {
     pub fn unchanged(&self, cache: &DiskCache) -> bool {
-        self.files.unchanged(None) && !cache.made_of_dropped(&self.files, &self.drops)
+        self.files.unchanged(None) && !cache.made_of_dropped(&self.files, &self.drops) && cache.replay_generation() == Some(self.generation)
     }
 }
 
@@ -85,10 +86,18 @@ fn index(mut reader: impl Read, bytes: usize, count: usize, stop: Option<&Atomic
 }
 
 impl DiskCache {
+    // Purging invalidates the whole history even when there are no sources.
+    // Coordinate the snapshot with the same queue lock used by clear().
+    fn replay_generation(&self) -> Option<u64> {
+        let queue = self.queue.0.lock().ok()?;
+        (queue.purges == 0).then(|| self.history_slot.load(Ordering::Acquire) & !1)
+    }
+
     /// Return a cursor only after verifying the complete entry, its embedded
     /// key, dependencies and advertised length. A miss never deletes a file.
     pub fn open_history(&self, key: u128, expected: u64, count: usize, stop: Option<&AtomicBool>) -> Option<HistoryReader> {
         let open = || {
+            let generation = self.replay_generation()?;
             let drops = self.drops_now();
             if expected > MAX_FILE || count == 0 || count > MAX_PACKETS || self.encoded_bytes(key)? != expected {
                 return None;
@@ -105,7 +114,7 @@ impl DiskCache {
             // Body includes its count. The last eight file bytes are the checksum.
             file.seek(SeekFrom::Start(expected.checked_sub(8 + body)?.checked_add(4)?)).ok()?;
             self.file_checks.fetch_add(files.len() as u64, Ordering::Relaxed);
-            let sources = Sources { files, drops };
+            let sources = Sources { files, generation, drops };
             if !sources.unchanged(self) {
                 return None;
             }
