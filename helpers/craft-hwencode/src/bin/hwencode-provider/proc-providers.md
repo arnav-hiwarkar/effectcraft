@@ -158,6 +158,40 @@ child cleanup. The child only receives pipes, never exchange or destination
 paths. The host may impose a shorter deadline. This is source-only work.
 Compatibility, actual bitrate, quality and performance remain unmeasured.
 
+## NVENC final still trial
+
+For an intro that settles on a title or end card, use the trusted provider
+setup above. Set `EFFECTCRAFT_RQ_RENDERER=cpu`, leave `EFFECTCRAFT_NVENC_TRIAL`
+unset and select VBR without B pictures. Example render options are
+
+```text
+--video-helper nvenc-tail-probe=/absolute/path/to/hwencode-provider --format hevc --profile main10 --rate-control bitrate --bitrate 16000 --keyint 60
+```
+
+The renderer must already have selected CPU with strict footage and without
+per-frame timing. From the last frame, the host counts up to 600 consecutive
+matching render keys, stopping at any change or uncertainty. Fewer than two
+or an expired startup budget declines the attempt. The trial accepts H.264
+High 8-bit or HEVC Main 8-bit or Main10 within the usual limited-range
+4:2:0 restrictions and requires a key interval of at least two.
+
+The installed encoder needs CUDA upload on device zero and support for
+finite clone padding of those surfaces. The filter expands one black input
+to eleven probe pictures. The helper then writes the whole moving intro
+and the first picture of the final still before closing the raw pipe.
+It requests exactly the remaining copies after upload. Every movie frame
+still goes through the submission and packet checks. A retained-surface
+reference must name the previous frame. Fresh submissions must match
+the anchor exactly. For planar input the helper compares Y, U and V in
+blocks with up to 64 KiB of additional scratch. A later mismatch, missing
+packet or excess output aborts the movie. Try another configured adapter
+only on refusal before movie input.
+
+With 18 moving and 282 static frames this plans 20 raw picture writes
+including the probe, versus 311 for an ordinary black probe and movie.
+Both encode 311 pictures. This is pipe arithmetic only. Output bytes can
+change. CUDA compatibility, actual transfers, quality and speed are unmeasured.
+
 ## NVENC rate-control experiments
 
 For an automatic trial, leave `EFFECTCRAFT_NVENC_TRIAL` unset and use the
