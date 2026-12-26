@@ -68,11 +68,12 @@ compares more inputs, up to the existing 4,096-picture limit.
 
 ## Cold queue exports
 
-For supported generated solids, a GPU adapter and layer or disk caches may
-be attached. The compositor must already have selected the CPU before
-planning. An undecided or GPU job stays on its ordinary path. This applies
-to the existing period and splice switches. The broader pose comparison
-for shapes, titles or soundtracks still requires a detached job.
+A GPU adapter and layer or disk caches may be attached. The compositor
+must already have selected the CPU before planning. An undecided or GPU
+job stays on its ordinary path. The period switch covers eligible solids.
+The splice switch also permits the broader exact comparison for supported
+shapes, fixed titles and audio-only layers when exact holds are enabled.
+Replayed pictures never replace audio from the destination timeline.
 
 The disk schedule wins whenever it supplies any part of the movie. Only
 one fresh run spanning the whole timeline can use in-movie replay. Seal

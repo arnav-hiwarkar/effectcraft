@@ -188,18 +188,27 @@ fn repeated_pictures_keep_one_gapless_aac_track() {
 fn main10_replays_the_same_timed_samples_across_an_interior_edit() {
     use craft_media::isobmff::CodecConfig;
     use effectcraft_project::render_queue::CodecProfile;
+    use effectcraft_render::{LayerCache, disk_cache::DiskCache};
 
     let dir = tempfile::tempdir().unwrap();
-    let (project, id, _) = scene();
+    let disk = DiskCache::open(dir.path().join("ten-cache"), 32 << 20).unwrap();
+    let (mut project, id, _) = scene();
+    project.settings.gpu_acceleration = false;
     let mut output = OutputModule::for_format(OutputFormat::Hevc);
     output.codec.profile = CodecProfile::Main10;
     output.codec.rate_control = RateControlMode::Quality;
     output.keyframe_interval = GROUP;
     output.audio = AudioOutput::Off;
     let settings = RenderSettings::default();
-    let export = |splice| {
-        let path = dir.path().join(format!("ten-{splice}.mp4"));
-        let job = job(&project, id, &settings, &output, path.to_str().unwrap());
+    let export = |splice, queued| {
+        let path = dir.path().join(format!("ten-{splice}-{queued}.mp4"));
+        let layers = LayerCache::new(1 << 20);
+        let mut job = job(&project, id, &settings, &output, path.to_str().unwrap());
+        if queued {
+            job.accel = Some(&crate::pipeline::tests::NoAccel);
+            job.options.caches = Some(crate::JobCaches { cpu: &layers, gpu: &layers });
+            job.options.kept = Some(disk.as_ref());
+        }
         let report = effectcraft_render::passes::block_on(export_with_setup(
             &job,
             &mut |_| true,
@@ -230,7 +239,9 @@ fn main10_replays_the_same_timed_samples_across_an_interior_edit() {
             .collect::<Vec<_>>();
         (config.to_bytes(), samples)
     };
-    assert_eq!(export(false), export(true));
+    let reference = export(false, false);
+    assert_eq!(reference, export(true, false));
+    assert_eq!(reference, export(true, true));
 }
 
 #[test]
