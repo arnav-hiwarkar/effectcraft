@@ -316,7 +316,7 @@ fn moving_pointwise_adjustment_repairs_both_footprints_across_tile_and_odd_canva
     use effectcraft_project::BitDepth;
 
     let at = |k| FrameRate::FPS_30.tick_of(k);
-    for (mode, blur) in [(BlendMode::Normal, false), (BlendMode::Screen, true)] {
+    for (mode, blur, masked) in [(BlendMode::Normal, false, false), (BlendMode::Screen, true, false), (BlendMode::Normal, true, true)] {
         let (mut p, cid, mut comp) = setup();
         (comp.width, comp.height) = (201, 101);
         comp.enable_motion_blur = blur;
@@ -327,6 +327,15 @@ fn moving_pointwise_adjustment_repairs_both_footprints_across_tile_and_odd_canva
         grade.in_point = at(1);
         grade.out_point = at(5);
         position(&mut grade, &[(at(1), 57.25), (at(2), 72.75), (at(3), 129.0), (at(4), 197.5)]);
+        if masked {
+            use effectcraft_keyframe::ShapePath;
+            use effectcraft_project::MaskMode;
+
+            let mut ids = build::Ids(&mut p.next_id);
+            let mut mask = build::mask(&mut ids, "Inset", ShapePath::rect([11.5, 8.5], 13.0, 9.0), MaskMode::Add, [255, 0, 0]);
+            mask.get_mut("feather").unwrap().value = Value::Vec2([3.0, 2.0]);
+            grade.props.sub_mut("masks").unwrap().children.push(mask.into());
+        }
         add_effect_200(&mut p, &mut grade, "ec.color.brightnesscontrast", &[("brightness", Value::Scalar(25.0))]);
         let floor = solid(&mut p, &comp, [0.2, 0.3, 0.6], 201, 101);
         comp.layers.extend([grade, floor]);
@@ -346,7 +355,7 @@ fn moving_pointwise_adjustment_repairs_both_footprints_across_tile_and_odd_canva
                     let i = (rect.y0 as usize + y) * last.width as usize + rect.x0 as usize;
                     last.data[i..i + row.len()].copy_from_slice(row);
                 }
-                assert!(last == whole, "{mode:?} {depth:?} frame {k}");
+                assert!(last == whole, "{mode:?} {depth:?} masked={masked} frame {k}");
             }
         }
     }

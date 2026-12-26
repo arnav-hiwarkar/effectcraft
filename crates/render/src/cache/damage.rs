@@ -349,18 +349,14 @@ impl<'a> Renderer<'a> {
         if layer.switches.adjustment {
             // bounded() has proved that the grade reads only the pixel below.
             // Bound its coverage, never its graded input (the whole backdrop).
-            if !self.independent_2d(ctx, layer) || layer.track_matte.is_some() || cache::has_expression(&layer.props) {
-                return None;
+            if layer.masks().is_some_and(|m| !m.children.is_empty())
+                && let Some(rect) = self.prepared_coverage_rect(ctx, layer, (w, h))
+                && !cache::has_expression(&layer.props)
+            {
+                return Some(rect);
             }
-            if layer.masks().is_some_and(|m| !m.children.is_empty()) {
-                return self.prepared_coverage_rect(ctx, layer, (w, h));
-            }
-            // Use the same white source grid as make_adjustment_matte, including
-            // every shutter placement, without allocating or grading the solid.
-            let grid = self.solid_grid(layer)?;
-            let img = Image { width: grid.width, height: grid.height, data: vec![] };
-            let foot = Buf { img, scale: grid.scale, offset: [0.0; 2] };
-            return Some(crate::layers::land_rect(&self.placement(ctx, layer, &foot), &foot, w, h));
+            // Even an animated or uncached mask stays inside the placed solid.
+            return self.solid_grade_landing(ctx, layer, (w, h)).map(|(_, bounds)| bounds);
         }
         // (a comp may be shown at several scales, and a copy of one may have its layers' ids)
         let key = [ctx.comp_id.0, self.opts.scale.to_bits()].into_iter().fold(key, cache::derive);

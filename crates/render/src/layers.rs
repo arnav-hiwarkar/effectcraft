@@ -1158,13 +1158,42 @@ impl<'a> Renderer<'a> {
         img.data.par_iter_mut().zip(matte.data.par_iter()).for_each(|(p, q)| apply_matte_pixel(p, *q, kind));
     }
 
+    /// An adjustment solid's masks (including feather) only multiply pixels
+    /// inside its source grid. Use that same grid for adaptive shutter sampling
+    /// and for the conservative landing, before building any pixel planes.
+    pub(crate) fn solid_grade_landing(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<(Placement, color::PxRect)> {
+        if !layer.switches.adjustment
+            || layer.switches.collapse
+            || layer.track_matte.is_some()
+            || layer.blend_mode.is_stencil()
+            || !self.independent_2d(ctx, layer)
+            || cache::has_expression(&layer.props)
+        {
+            return None;
+        }
+        let grid = self.solid_grid(layer)?;
+        let window = SourceWindow { size: [grid.width, grid.height], offset: [0.0; 2], scale: grid.scale };
+        let placement = self.window_placement(ctx, layer, window);
+        let bounds = checked_window_landing(&placement, window.size, size)?;
+        Some((placement, bounds))
+    }
+
     /// Coverage alone, before the frame's effects, opacity and blend with the canvas.
     pub(crate) fn make_adjustment_matte(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<Coverage> {
         let track = self.track_matte(ctx, layer);
         // An unmasked adjustment solid is white in every channel. Prove
         // coverage using the source grid before allocating its pixel plane.
         // Reuse even a failed placement so expressions run just once.
-        let prepared = if let Some((m, kind)) = track
+        let prepared = if let Some(clip) = self.clip
+            && cache::pointwise(layer)
+            && let Some((placement, bounds)) = self.solid_grade_landing(ctx, layer, size)
+        {
+            let live = clip.intersect(bounds);
+            if live.x0 >= live.x1 || live.y0 >= live.y1 {
+                return Some(Coverage { image: Image::new(0, 0), x: 0, y: 0 });
+            }
+            Some(placement)
+        } else if let Some((m, kind)) = track
             && layer.switches.adjustment
             && !layer.blend_mode.is_stencil()
             && self.clip.is_none()
@@ -1895,11 +1924,15 @@ pub(crate) fn land_rect(at: &Placement, buf: &Buf, w: u32, h: u32) -> color::PxR
     checked_landing(at, buf, (w, h)).unwrap_or(color::PxRect { x0: 0, y0: 0, x1: w, y1: h })
 }
 
+fn checked_landing(at: &Placement, buf: &Buf, size: (u32, u32)) -> Option<color::PxRect> {
+    checked_window_landing(at, [buf.img.width, buf.img.height], size)
+}
+
 /// Half-open raster edges, including the last partial pixel at odd dimensions.
 /// Clip *each* sample before union so a jump between opposite offscreen
 /// edges does not add the entire span to the quantization or damage pass.
-fn checked_landing(at: &Placement, buf: &Buf, (w, h): (u32, u32)) -> Option<color::PxRect> {
-    let (bw, bh) = (f64::from(buf.img.width), f64::from(buf.img.height));
+fn checked_window_landing(at: &Placement, [width, height]: [u32; 2], (w, h): (u32, u32)) -> Option<color::PxRect> {
+    let (bw, bh) = (f64::from(width), f64::from(height));
     let mut r = color::PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
     for m in &at.matrices {
         let mut bounds = effectcraft_geom::Rect::EMPTY;
