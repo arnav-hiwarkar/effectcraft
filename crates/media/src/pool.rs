@@ -511,6 +511,15 @@ impl CacheState {
 /// [`crate::reads`]; also on failure, so a frame that failed names the files to watch).
 type Outcome = (Result<Pixels>, Arc<ReadFiles>);
 
+struct FlowTime(&'static str, std::time::Instant);
+impl Drop for FlowTime {
+    fn drop(&mut self) {
+        if std::env::var_os("EC_FLOW").is_some() {
+            eprintln!("FLOW {} {:.2}", self.0, self.1.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+}
+
 /// A decode in progress ([`CacheState::inflight`]): its outcome once it ends, for the requests
 /// waiting on it.
 #[derive(Default)]
@@ -2317,6 +2326,7 @@ impl Inner {
                 let budget = if loc.key.q8 && w == 0 && self.read_ahead.load(Ordering::Relaxed) { self.budget() } else { 0 };
                 let vf = crate::craft_source::with_read_ahead(budget, || src.video_frame(mt, scale))
                     .inspect_err(|e| self.note_problem(path, &slot, Work::Decode, footage.mpeg_picture_clock, &footage.codec, e))?;
+                let _log = FlowTime("convert", std::time::Instant::now());
                 if w > 0 && (vf.width(), vf.height()) == side((footage.width, footage.height)) {
                     // (8-bit levels of the float frame at that size, to the bit, #4782)
                     if loc.key.q8

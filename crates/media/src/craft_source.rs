@@ -2112,6 +2112,26 @@ fn open_mpeg(
     }
     opened
 }
+struct FlowLog(usize, filmcraft_codecs::GopStats, std::time::Instant, std::time::Instant);
+impl Drop for FlowLog {
+    fn drop(&mut self) {
+        if std::env::var_os("EC_FLOW").is_some() {
+            let (a, b) = (&self.1, stats::snapshot());
+            eprintln!(
+                "FLOW frame {} waited {:.2} took {:.2} decode {:.2} hit {} seek {} fed {} evicted {}",
+                self.0,
+                (self.3 - self.2).as_secs_f64() * 1e3,
+                self.3.elapsed().as_secs_f64() * 1e3,
+                (b.decode_ns - a.decode_ns) as f64 / 1e6,
+                b.hits - a.hits,
+                b.seeks - a.seeks,
+                b.decoded - a.decoded,
+                b.evicted - a.evicted
+            );
+        }
+    }
+}
+
 struct CachedFrame {
     pts: i64,
     /// Whether this picture was decoded in draft mode, as the decoder reports it. Reference
@@ -2507,7 +2527,9 @@ impl MediaSource for CraftMediaSource {
         }
         let (target_idx, target_pts) = self.file.target_sample(video_idx, req.time).ok_or_else(|| MediaError::Decode("no video samples".into()))?;
 
+        let asked = std::time::Instant::now();
         let mut state = video_mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _log = FlowLog(target_idx, stats::snapshot(), asked, std::time::Instant::now());
         let state = match &mut *state {
             VideoState::Packet(state) => state,
             VideoState::RawAvi(raw) => {
