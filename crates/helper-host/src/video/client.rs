@@ -176,9 +176,12 @@ pub struct BridgeReceipt {
     bit_depth: u8,
     probe_frames: u32,
     d3d11va_verified_frames: Option<u32>,
+    #[serde(default, deserialize_with = "probe::compact_object")]
+    mf_compact: Option<probe::CompactProbe>,
     /// Optional operator-selected speed trial. Effective settings are unknown.
     pub requested_intel: Option<String>,
     requested_mode: Option<String>,
+    probe_inputs: Option<u32>,
     requested_rate: BridgeRate,
     cqp_probe: Option<[String; 3]>,
 }
@@ -328,6 +331,7 @@ pub struct VideoHelper<'a> {
     undispatched: Option<u64>,
     vt: Option<vt::Trial>,
     bridge: Option<BridgeReceipt>,
+    nvenc_trial: Option<std::ffi::OsString>,
     devices: Vec<Device>,
     version: String,
     opts: Options,
@@ -388,6 +392,7 @@ impl<'a> VideoHelper<'a> {
         if start_by.is_some_and(|by| Instant::now() >= by) {
             return Err(VideoError::Request("no time left to start the video helper".into()));
         }
+        let nvenc_trial = isolation::setting(&cmd, "EFFECTCRAFT_NVENC_TRIAL");
         let conn = spawn(&mut cmd).map_err(VideoError::Request)?;
         let first = NEXT_JOB.load(std::sync::atomic::Ordering::Relaxed);
         let shared = Some(Shared { exchange, file });
@@ -401,6 +406,7 @@ impl<'a> VideoHelper<'a> {
             undispatched: None,
             vt: None,
             bridge: None,
+            nvenc_trial,
             devices: vec![],
             version: String::new(),
             opts,
@@ -538,6 +544,7 @@ impl<'a> VideoHelper<'a> {
         request_line(&VideoRequest::EncodeOpen(build(self.jobs.next_id()))).map_err(VideoError::Request)?;
         self.check_stop()?;
         let (device, surface, repeat_surface) = self.negotiate_input(p, picture, hevc_cqp)?;
+        let nvenc = device.api.eq_ignore_ascii_case("nvenc");
         let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &build(0))).transpose()?;
         let over_budget =
             || VideoError::Job { code: ErrorCode::Unsupported, message: format!("the video job needs more than {max_exchange_bytes} bytes of exchange space") };
@@ -566,8 +573,12 @@ impl<'a> VideoHelper<'a> {
             return Err(self.broke("the video helper sent a codec_config that is not base64".into()));
         };
         let opened = Opened { job, surface, codec_config, delay, reorder, hardware, vt_quality_permille, bridge: self.bridge.take() };
-        if opened.bridge.as_ref().is_some_and(|bridge| bridge.nvenc_trial.is_some()) && opened.confirmed_probe("nvenc", p, picture.bit_depth).is_none() {
-            return Err(self.broke("inconsistent NVENC trial evidence".into()));
+        let requested = if nvenc { self.nvenc_trial.as_deref() } else { None };
+        if !opened.matches_nvenc_trial(requested, p, picture.bit_depth) {
+            // A legacy bridge can ignore the setting or lack the new
+            // contrast evidence. Refuse the job without blocking the device.
+            self.stop(false);
+            return Err(VideoError::Job { code: ErrorCode::Unsupported, message: "missing or inconsistent NVENC trial evidence".into() });
         }
         // Only the opened reply tells us how many outputs the encoder can hold.
         // Reserve the exact region finish will use before accepting the first input.
@@ -825,7 +836,7 @@ impl<'a> VideoHelper<'a> {
 
     // Only cache an actual open refusal after cancel and close succeeded.
     // Local budget, resource and protocol failures must be retried live.
-    fn open_reply_error(&mut self, job: u64, verdict: Verdict, plan: Option<u64>) -> Result<(), VideoError> {
+    fn open_reply_error(&mut self, job: u64, verdict: Verdict, plan: Option<blocklist::ProbeTicket>) -> Result<(), VideoError> {
         let result = self.unexpected(job, verdict);
         if let Some(plan) = plan
             && matches!(result, Err(VideoError::Job { code: ErrorCode::Unsupported, .. }))
@@ -919,9 +930,19 @@ impl<'a> VideoHelper<'a> {
                         };
                     }
                     if let Some(trial) = &mut self.vt
-                        && let Err(why) = trial.observe(&verdict, &receipt)
+                        && let Err(rejection) = trial.observe(&verdict, &receipt)
                     {
-                        return Err(self.broke(why.into()));
+                        match rejection {
+                            vt::Rejection::Protocol(why) => return Err(self.broke(why.into())),
+                            vt::Rejection::Budget(why) => {
+                                // A valid encode can miss a calibration. Retire
+                                // queued work without charging a device crash.
+                                let message = trial.budget_message(why);
+                                self.check_stop()?;
+                                self.stop(false);
+                                return Err(VideoError::Job { code: ErrorCode::Encoder, message });
+                            }
+                        }
                     }
                     return Ok(Some(verdict));
                 }

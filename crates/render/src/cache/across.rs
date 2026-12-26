@@ -87,6 +87,7 @@ pub struct FrameKeys {
     /// The renderer, project settings and generated channel dependencies.
     /// Absent when the source graph is unsafe to reuse across sessions.
     base: Option<u128>,
+    stable_inputs: bool,
     /// The comps it shows, itself among them.
     comps: BTreeSet<ItemId>,
     /// The whole content of the comp ([`comp_content_key`]).
@@ -97,13 +98,21 @@ pub struct FrameKeys {
 impl FrameKeys {
     /// For frames of `comp` by `r`, or a renderer with the same project and options.
     pub fn new(r: &Renderer, comp: ItemId) -> FrameKeys {
-        let (base, comps) = Self::base(r, comp).map_or_else(Default::default, |(base, comps)| (Some(base), comps));
-        FrameKeys { comp, base, comps, whole: OnceLock::new(), parts: RwLock::default() }
+        let (base, comps, stable_inputs) = Self::base(r, comp).map_or_else(Default::default, |(base, comps, stable)| (Some(base), comps, stable));
+        FrameKeys { comp, base, comps, stable_inputs, whole: OnceLock::new(), parts: RwLock::default() }
+    }
+
+    /// Whether a second frame-key walk within this unchanged job can skip
+    /// re-reading external inputs. This covers only the key calculation.
+    /// The encoded payload's recorded source files must still be validated.
+    pub fn stable_inputs(&self) -> bool {
+        self.stable_inputs
     }
 
     /// Check the source graph once. The time-specific walk can stop at a blended
     /// precomp, proxy or override and never see what draws its other samples.
-    fn base(r: &Renderer, comp: ItemId) -> Option<(u128, BTreeSet<ItemId>)> {
+    fn base(r: &Renderer, comp: ItemId) -> Option<(u128, BTreeSet<ItemId>, bool)> {
+        let mut stable = true;
         let mut pending = vec![comp];
         let mut visited = BTreeSet::new();
         let mut numbered = BTreeSet::new();
@@ -118,6 +127,9 @@ impl FrameKeys {
                 if !ids.insert(layer.id) || made_by_others(layer) || super::has_expression(&layer.props) {
                     return None;
                 }
+                // Walk::layer calls reads::lut_files even for groups whose
+                // source parameter is animated or currently missing.
+                stable = stable && enabled_effects(layer).all(|id| effectcraft_effects::lut_params(id).is_empty());
                 if let LayerSource::Comp { item } = layer.source {
                     pending.push(item);
                     if enabled_effects(layer).any(|e| e.starts_with("ec.3d.")) {
@@ -149,7 +161,7 @@ impl FrameKeys {
                 }
             }
         });
-        Some((base, visited))
+        Some((base, visited, stable))
     }
 
     fn part(&self, part: Part, make: impl FnOnce(&mut WideHasher)) -> u128 {

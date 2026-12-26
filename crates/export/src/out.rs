@@ -106,6 +106,8 @@ pub(crate) enum Out<'a> {
     File(BufWriter<std::fs::File>),
     #[cfg(not(target_arch = "wasm32"))]
     Async(Box<worker::Writer>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Movie(movie::Movie),
     Mem {
         path: String,
         cur: Cursor<Vec<u8>>,
@@ -134,6 +136,8 @@ pub(crate) fn write_diagnostic(sink: Option<&Sink>, path: &str, data: &[u8]) -> 
     Err(io("browser diagnostics need an output sink"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod movie;
 mod storage;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;
@@ -162,6 +166,8 @@ impl Out<'_> {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Out::Async(w) => w.finish().map_err(io),
+            #[cfg(not(target_arch = "wasm32"))]
+            Out::Movie(w) => w.finish().map_err(io),
             Out::File(mut w) => {
                 w.flush().map_err(io)?;
                 let f = w.into_inner().map_err(|e| ExportError::Io(e.to_string()))?;
@@ -193,6 +199,8 @@ impl Write for Out<'_> {
             Out::File(w) => w.write(buf),
             #[cfg(not(target_arch = "wasm32"))]
             Out::Async(w) => w.write(buf),
+            #[cfg(not(target_arch = "wasm32"))]
+            Out::Movie(w) => w.write(buf),
             Out::Mem { cur, delivery, budget, .. } => {
                 // Stop a strict file growing past the budget while it is being encoded.
                 if let Delivery::AfterSuccess(pending) = delivery {
@@ -218,6 +226,8 @@ impl Write for Out<'_> {
             Out::File(w) => w.flush(),
             #[cfg(not(target_arch = "wasm32"))]
             Out::Async(w) => w.flush(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Out::Movie(w) => w.flush(),
             Out::Mem { .. } => Ok(()),
         }
     }
@@ -229,6 +239,8 @@ impl Seek for Out<'_> {
             Out::File(w) => w.seek(pos),
             #[cfg(not(target_arch = "wasm32"))]
             Out::Async(w) => w.seek(pos),
+            #[cfg(not(target_arch = "wasm32"))]
+            Out::Movie(w) => w.seek(pos),
             Out::Mem { cur, .. } => cur.seek(pos),
         }
     }

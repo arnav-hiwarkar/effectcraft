@@ -14,9 +14,10 @@ fn only_a_matching_d3d11_round_trip_can_release_movie_input() {
     assert!(status.success());
     let frames = root.join("frames");
     std::fs::write(&frames, [0u8; 32768]).unwrap();
-    for (mode, accepted) in [("vbr", true), ("cbr", false)] {
+    for (mode, accepted, compact) in [("vbr", true, false), ("cbr", false, false), ("vbr", true, true), ("cbr", false, true)] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_hwencode-provider"))
             .arg("--effectcraft-helper")
+            .args(compact.then_some("--mf-compact"))
             .env("EFFECTCRAFT_HW_PROVIDER", "mf")
             .env("EFFECTCRAFT_HW_FFMPEG", &peer)
             .env("EFFECTCRAFT_HW_RATE", mode)
@@ -48,6 +49,11 @@ fn only_a_matching_d3d11_round_trip_can_release_movie_input() {
         if accepted {
             assert_eq!(replies[1]["op"], "encode.opened", "{replies:?}");
             assert_eq!(replies[1]["d3d11va_verified_frames"], 3);
+            if compact {
+                assert_eq!(replies[1]["mf_compact"], json!({"inputs":4,"readback":[32,32]}));
+            } else {
+                assert!(replies[1].get("mf_compact").is_none());
+            }
             assert_eq!(replies[3]["packets"][0]["pts"], 0);
             assert_eq!(replies[3]["packets"][0]["key"], true);
             assert_eq!(replies[4]["op"], "encode.flushed");

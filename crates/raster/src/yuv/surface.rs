@@ -1,6 +1,9 @@
 //! Direct, synchronous conversion to caller-owned semi-planar 4:2:0 host memory.
 //! No codec padding or field conversion. The caller owns negotiation and submission.
 
+mod bytes;
+pub use bytes::rgba8_pair;
+
 use crate::{Image, Px};
 use rayon::prelude::*;
 

@@ -63,7 +63,7 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
         "ec.key.innerouter" => inner_outer(e, ctx, b),
         "ec.key.ccsimplewireremoval" => wire_removal(e, ctx, b),
         "ec.obsolete.basic3d" => basic_3d(e, ctx, b),
-        _ => point(e, id, ctx, b),
+        _ => point(e, id, ctx, b, None),
     }
 }
 
@@ -213,9 +213,27 @@ fn grow_bounds(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 
 // per-pixel colour effects
 
+/// fit_buffer at equal scale on integral pixel centres. The displacement maps a
+/// destination pixel to its source, so a padded output starts at negative coordinates.
+/// Pass signed offsets to the composite kernel without allocating a fitted texture.
+fn original_grid(source: &GBuf, dest: &GBuf) -> Option<[u32; 4]> {
+    if source.scale != dest.scale || !dest.scale.is_finite() || dest.scale < 1e-9 {
+        return None;
+    }
+    let shift = |axis: usize, size: u32| {
+        let delta = source.offset[axis] - dest.offset[axis];
+        // Never round a subpixel shift or overflow when adding a shader coordinate.
+        (delta == f64::from(delta as i32) && delta + f64::from(size) <= f64::from(i32::MAX)).then_some(delta as i32 as u32)
+    };
+    let (w, h) = (dest.img.width, dest.img.height);
+    let (x, y) = (shift(0, w)?, shift(1, h)?);
+    let aligned = (x, y) == (0, 0) && (w, h) == (source.img.width, source.img.height);
+    Some([if aligned { 1 } else { 2 }, x, y, 0])
+}
+
 /// The per-pixel effects of `fp2_point` (Cineon, HDR Compander and Highlight Compression, CC
 /// Overbrights, CC Composite, Color Link): their parameters packed for the kernel, or `None`.
-fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+pub(crate) fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, saved: Option<&GBuf>) -> Option<GBuf> {
     let pr = ctx.params;
     let mut p = Params::default();
     let mut original = None;
@@ -257,11 +275,14 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
                 // A Top Layer is composited on the CPU.
                 return None;
             }
-            if let Some(source) = ctx.env.host.and_then(|h| h.original()) {
+            if let Some(source) = saved {
+                p.u[1] = original_grid(source, &b)?;
+                original = Some(source.img.clone());
+            } else if let Some(source) = ctx.env.host.and_then(|h| h.original()) {
                 let fitted = effectcraft_effects::util::fit_buffer(source, b.img.width, b.img.height, b.offset, b.scale);
                 original = Some(e.g.upload_image(&fitted)?);
+                p.u[1][0] = 1;
             }
-            p.u[1][0] = original.is_some() as u32;
             let m = pr.e("compositeOriginal");
             let mode = if m == 1 { BlendMode::Normal } else { effectcraft_effects::cc_composite_mode(m) };
             p.u[0] = [6, (m == 1) as u32, mode_id(mode), pr.b("rgbOnly") as u32];
