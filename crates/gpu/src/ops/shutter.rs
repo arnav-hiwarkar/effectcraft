@@ -84,27 +84,35 @@ pub(crate) fn blend(
         return None;
     }
     let Shutter { origin, size: (w, h), mut plans } = plan_warps((dst.width, dst.height), (src.width, src.height), placement, 1.0, true)?;
-    log::trace!(
-        target: "effectcraft_gpu",
-        "shutter accumulator {w}x{h} at {origin:?} on {}x{}, {} active of {} samples",
-        dst.width, dst.height, plans.len(), placement.matrices.len()
-    );
-    let acc = if u64::from(w) * u64::from(h) * 2 >= u64::from(dst.width) * u64::from(dst.height) {
-        // If the tile route declines, retain the ordinary full-canvas path.
-        tiles::draw(e, src, &mut plans, origin, (w, h))?
+    let acc = if let Some(sum) = tiles::draw(e, src, &mut plans, origin, (w, h)) {
+        sum
     } else {
+        // If the tile route declines a wide sweep, retain the ordinary
+        // full-canvas path. Allocate a rectangular clear only on demand.
+        if u64::from(w) * u64::from(h) * 2 >= u64::from(dst.width) * u64::from(dst.height) {
+            return None;
+        }
+        log::trace!(
+            target: "effectcraft_gpu",
+            "shutter accumulator {w}x{h} at {origin:?} on {}x{}, {} active of {} samples",
+            dst.width, dst.height, plans.len(), placement.matrices.len()
+        );
         let clear = e.image(w, h);
-        local_warps(e, src, plans, origin, clear)
+        rectangular_warps(e, src, plans, origin, clear)
     };
     Some(blend_at(e, dst, (&acc, origin), mode, opacity, placement.seed, levels))
 }
 
-fn local_warps(e: &mut Enc, src: &GpuImage, mut plans: Vec<WarpPlan>, origin: [u32; 2], mut acc: GpuImage) -> GpuImage {
+fn local_warps(e: &mut Enc, src: &GpuImage, mut plans: Vec<WarpPlan>, origin: [u32; 2], acc: GpuImage) -> GpuImage {
     // The incoming transparent image may still be needed by the other
     // half of a matte pair. The tiled path owns both of its destinations.
     if let Some(sum) = tiles::draw(e, src, &mut plans, origin, (acc.width, acc.height)) {
         return sum;
     }
+    rectangular_warps(e, src, plans, origin, acc)
+}
+
+fn rectangular_warps(e: &mut Enc, src: &GpuImage, plans: Vec<WarpPlan>, origin: [u32; 2], mut acc: GpuImage) -> GpuImage {
     let mut reduced = Vec::new();
     for mut plan in plans {
         // Adjust only the invocation coordinate. Translating the inverse

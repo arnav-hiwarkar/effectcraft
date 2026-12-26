@@ -18,7 +18,7 @@ fn routes(plans: &[WarpPlan], origin: [u32; 2], (w, h): (u32, u32)) -> Option<Ve
     }
     let cols = w.div_ceil(SIDE);
     let tiles = cols.checked_mul(h.div_ceil(SIDE))?;
-    let dense = tiles as usize * plans.len();
+    let dense = (tiles as usize).checked_mul(plans.len())?;
     // Pay for two clears, origin uploads and up to two dispatches per
     // sample only when there is substantial work to remove.
     if tiles > MAX_TILES || dense < 16_384 {
@@ -64,6 +64,13 @@ pub(super) fn draw(e: &mut Enc, src: &GpuImage, plans: &mut [WarpPlan], origin: 
     if !e.g.has_kernel("warp_tiles") {
         return None;
     }
+    log::trace!(
+        target: "effectcraft_gpu",
+        "shutter tiles {} of {} groups at {origin:?} over {} active samples",
+        lists.iter().flatten().map(|xy| xy.len() / 2).sum::<usize>(),
+        (size.0.div_ceil(SIDE) * size.1.div_ceil(SIDE)) as usize * plans.len(),
+        plans.len()
+    );
     let targets = [e.image(size.0, size.1), e.image(size.0, size.1)];
     let mut reduced = Vec::new();
     for (plan, pair) in plans.iter_mut().zip(lists) {
