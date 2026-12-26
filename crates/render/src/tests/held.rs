@@ -82,6 +82,42 @@ fn motion_blur_counts_the_motion_its_shutter_sees() {
 }
 
 #[test]
+fn a_dense_shutter_hold_keeps_both_keys_and_splits_at_a_reversed_step() {
+    use crate::cache::FrameKeys;
+
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    let (p, cid) = scene(|p, comp, marker| {
+        comp.enable_motion_blur = true;
+        marker.switches.motion_blur = true;
+        marker.start_time = at(30);
+        marker.stretch = -100.0;
+        let step = |k, x| Keyframe::new(at(k), Value::Vec3([x, 50.0, 0.0])).hold();
+        marker.props.prop_mut("transform/position").unwrap().keys = vec![step(0, 30.0), step(15, 170.0), step(30, 30.0)];
+        // With the marker, 49 complete visits to this stack exceed the
+        // walk budget. All layers are active for the persistent key too.
+        for _ in 0..408 {
+            let card = solid(p, comp, [0.1, 0.3, 0.5], 4, 4);
+            comp.layers.push(card);
+        }
+    });
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let keys = FrameKeys::new(&r, cid);
+    let read = |k| {
+        let t = at(k);
+        (r.held_key(cid, t).unwrap(), r.frame_key(cid, t, &keys).unwrap(), r.comp_frame(cid, t))
+    };
+    let before = read(8);
+    assert_eq!(before, read(9));
+    let after = read(22);
+    assert_ne!(before.0, after.0);
+    assert_ne!(before.1, after.1);
+    assert_ne!(before.2, after.2);
+    // A shutter that can see the jump cannot join either hold.
+    let edge = r.held_key(cid, at(15)).unwrap();
+    assert!(edge != before.0 && edge != after.0);
+}
+
+#[test]
 fn a_layer_along_its_path_turns_before_it_moves() {
     let (p, cid) = scene(|_, _, l| l.auto_orient = AutoOrient::AlongPath);
     keys(&p, cid, "along path");

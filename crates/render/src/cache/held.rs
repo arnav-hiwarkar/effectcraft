@@ -10,7 +10,7 @@
 
 use std::hash::Hash;
 
-use effectcraft_keyframe::Value;
+use effectcraft_keyframe::{Interp, Keyframe, Value};
 use effectcraft_project::{AutoOrient, FootageKind, FrameBlend, GroupKind, ItemId, ItemKind, Layer, LayerSource, Node, PropGroup};
 use effectcraft_time::Tick;
 
@@ -27,6 +27,36 @@ const MAX_DEPTH: usize = 16;
 const SHUTTER_REACH: i64 = 3;
 /// Times per frame looked at for motion inside the shutter's reach.
 const SHUTTER_STEPS: i64 = 8;
+
+/// A whole shutter interval inside one constant part of Property::value_at.
+/// Layer time is monotone in either direction. Use its actual endpoints
+/// rather than inverting the stretch of a key (which can round differently).
+fn constant_segment(keys: &[Keyframe], start: Tick, end: Tick) -> bool {
+    let (Some(first), Some(last)) = (keys.first(), keys.last()) else { return true };
+    if keys.iter().any(|k| k.muted) || keys.windows(2).any(|w| w[0].time >= w[1].time) {
+        return false;
+    }
+    let (lo, hi) = (start.min(end), start.max(end));
+    if keys.len() == 1 || hi <= first.time || lo >= last.time {
+        return true;
+    }
+    let i = keys.partition_point(|k| k.time <= lo);
+    i > 0 && keys[i - 1].out_interp == Interp::Hold && keys.get(i).is_some_and(|next| hi < next.time)
+}
+
+/// With fixed activity and properties, the remaining inputs to Walk::layer
+/// must also be independent of time. In particular, a LUT may change on disk
+/// during the walk even when its path is static.
+fn fixed_source(layer: &Layer) -> bool {
+    matches!(layer.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text | LayerSource::Null)
+        && layer.auto_orient == AutoOrient::Off
+        && !may_read_time(layer)
+        && !time_dependent(layer, true)
+        && !per_character_expressions(layer)
+        && !layer.effects().is_some_and(|fx| {
+            fx.groups().any(|g| g.enabled && matches!(&g.kind, GroupKind::Effect { effect } if !effectcraft_effects::lut_params(effect).is_empty()))
+        })
+}
 
 impl Renderer<'_> {
     /// A key of the picture `comp` shows at `t`: two times with the same key render the same
@@ -136,12 +166,26 @@ impl<'r, 'a> Walk<'r, 'a> {
         if after.max(before).0 > SHUTTER_REACH * frame {
             return Some(false);
         }
+        // A GPU key additionally compares layer caches with the previous
+        // frame. Keep that walk, and any instance-specific overrides, intact.
+        let mut fixed = self.r.accel.is_none() && ctx.property_overrides.is_empty() && ctx.media_overrides.is_empty();
         for l in &ctx.comp.layers {
             let mut moves = matches!(l.source, LayerSource::Comp { .. }) || inside(l.in_point) || inside(l.out_point);
-            l.props.visit_props(&mut |p| moves |= p.has_expression() || p.keys.iter().any(|k| inside(l.comp_time(k.time))));
+            l.props.visit_props(&mut |p| {
+                moves |= p.has_expression() || p.keys.iter().any(|k| inside(l.comp_time(k.time)));
+                if fixed && !moves && !p.keys.is_empty() {
+                    fixed = constant_segment(&p.keys, l.layer_time(from), l.layer_time(to));
+                }
+            });
             if moves {
                 return Some(false);
             }
+            fixed = fixed && fixed_source(l);
+        }
+        // The existing centre walk already hashed every input. Replaying it
+        // 48 times can exhaust MAX_VISITS even on a completely static card.
+        if fixed {
+            return Some(true);
         }
         for i in 1..=SHUTTER_REACH * SHUTTER_STEPS {
             for d in [-i, i] {
