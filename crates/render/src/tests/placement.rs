@@ -1,6 +1,8 @@
 use super::*;
 use crate::{EvalCtx, NoFootage, RenderOpts, Renderer};
 
+mod matte;
+
 #[test]
 fn stationary_placement_still_follows_a_parent_or_separated_position() {
     let (mut p, cid, mut comp) = setup();
@@ -358,7 +360,7 @@ fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
     }
     for blur in [false, true] {
         layer.switches.motion_blur = blur;
-        for kind in [None, Some(MatteKind::Alpha), Some(MatteKind::LumaInverted)] {
+        for kind in [None, Some(MatteKind::Alpha), Some(MatteKind::Luma), Some(MatteKind::AlphaInverted), Some(MatteKind::LumaInverted)] {
             layer.track_matte = kind.map(|kind| TrackMatte { layer: matte_id, kind });
             for preserve in [false, true] {
                 layer.preserve_transparency = preserve;
