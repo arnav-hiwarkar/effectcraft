@@ -354,6 +354,37 @@ fn a_blurred_layer_leaves_only_where_it_lands_to_requantise() {
 }
 
 #[test]
+fn sparse_matted_shutter_rounds_only_the_isolated_writes() {
+    use crate::color::Region;
+
+    let (mut p, cid, mut comp) = setup();
+    comp.enable_motion_blur = true;
+    let matte = solid(&mut p, &comp, [1.0; 3], 200, 100);
+    let mut layer = solid(&mut p, &comp, [1.0, 0.5, 0.2], 128, 72);
+    let mask = build::mask(&mut Ids(&mut p.next_id), "Mask", ShapePath::rect([64.0, 42.0], 11.0, 9.0), MaskMode::Add, [255, 0, 0]);
+    layer.props.sub_mut("masks").unwrap().children.push(mask.into());
+    layer.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
+    layer.switches.motion_blur = true;
+    layer.props.prop_mut("transform/rotation").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Scalar(-180.0)), Keyframe::new(Tick::from_seconds_f64(1.0), Value::Scalar(180.0))];
+    comp.layers.push(matte);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = EvalCtx::new(&p, cid, &comp, Tick::from_seconds_f64(0.5));
+    let bg = crate::Image::filled(200, 100, [0.2, 0.2, 0.2, 1.0]);
+    for mode in [BlendMode::Normal, BlendMode::Screen] {
+        layer.blend_mode = mode;
+        let mut actual = bg.clone();
+        let Region::Rect(rect) = r.draw_layer(&ctx, &layer, &mut actual, false) else { panic!("missing bounded writes for {mode:?}") };
+        assert!((rect.x1 - rect.x0) * (rect.y1 - rect.y0) < 200 * 100 / 8);
+        assert_ne!(actual, bg);
+        for (i, (a, b)) in actual.data.iter().zip(&bg.data).enumerate() {
+            let (x, y) = (i as u32 % 200, i as u32 / 200);
+            assert!(a == b || (rect.x0..rect.x1).contains(&x) && (rect.y0..rect.y1).contains(&y));
+        }
+    }
+}
+
+#[test]
 fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
     let (mut p, cid, comp) = setup();
     let end = Tick::from_seconds_f64(1.0);

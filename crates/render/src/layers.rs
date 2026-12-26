@@ -804,10 +804,6 @@ impl<'a> Renderer<'a> {
         // Worked out once, for the bounds and the warp: with motion blur it evaluates the layer's
         // transform, its expressions and its parents' at every probe and sub-sample.
         let pl = self.placement(ctx, layer, buf);
-        // Pixels the warp tracks are quantised as it blends them (nothing left to do); the
-        // footprint is still needed when it doesn't, or when no pixel needs quantising.
-        let footprint = self.footprint(ctx, layer, buf, opacity, blank, &pl);
-        let quantize = if footprint == Region::Empty { None } else { self.pipe.levels };
         let matte = self.track_matte(ctx, layer);
         if matte.is_some() || layer.preserve_transparency {
             let canvas = canvas.image();
@@ -819,8 +815,8 @@ impl<'a> Renderer<'a> {
                 && !layer.blend_mode.is_stencil()
                 && let Some(crop) = self.isolated_crop(size, &pl, buf, 1.0)
             {
-                self.blend_matted_crop(ctx, layer, matte, crop, canvas, opacity);
-                return footprint;
+                let bounds = self.blend_matted_crop(ctx, layer, matte, crop, canvas, opacity);
+                return narrow(Region::Full, Some(bounds));
             }
             // Render in isolation, then matte / preserve transparency, then blend.
             let mut iso = Image::new(canvas.width, canvas.height);
@@ -848,11 +844,15 @@ impl<'a> Renderer<'a> {
                     // Normal ignores; `Image::blend_from` passes the same 0.5 for non-Dissolve modes.
                     *dst = effectcraft_color::blend_pixel(BlendMode::Normal, *dst, sp, 0.5);
                 });
-            } else {
-                self.composite_iso(ctx, layer, iso, canvas, opacity);
+                return narrow(Region::Full, bounds);
             }
-            return footprint;
+            self.composite_iso(ctx, layer, iso, canvas, opacity);
+            return self.footprint(ctx, layer, buf, opacity, blank, &pl);
         }
+        // Pixels the warp tracks are quantised as it blends them (nothing left to do); the
+        // footprint is still needed when it doesn't, or when no pixel needs quantising.
+        let footprint = self.footprint(ctx, layer, buf, opacity, blank, &pl);
+        let quantize = if footprint == Region::Empty { None } else { self.pipe.levels };
         let blend = PlacementBlend { mode: layer.blend_mode, opacity, quantize };
         // (a profile times each layer's drawing)
         if self.profile.is_none()
@@ -1084,7 +1084,15 @@ impl<'a> Renderer<'a> {
     }
 
     /// [`Self::composite_iso`] on the crop; with Preserve Transparency the canvas alpha is finite.
-    fn blend_matted_crop(&self, ctx: &EvalCtx, layer: &Layer, matte: Option<(&Layer, MatteKind)>, crop: (Image, u32, u32), canvas: &mut Image, opacity: f32) {
+    fn blend_matted_crop(
+        &self,
+        ctx: &EvalCtx,
+        layer: &Layer,
+        matte: Option<(&Layer, MatteKind)>,
+        crop: (Image, u32, u32),
+        canvas: &mut Image,
+        opacity: f32,
+    ) -> [u32; 4] {
         let (mut iso, x, y) = match matte {
             Some(matte) => self.matte_crop(ctx, matte, crop, (canvas.width, canvas.height)),
             None => crop,
@@ -1101,6 +1109,8 @@ impl<'a> Renderer<'a> {
             });
         }
         canvas.blend_from_at(&iso, x, y, layer.blend_mode, opacity, layer.id.0 as u32);
+        // Use the final bounds: a nonfinite matte can expand a crop back to the whole canvas.
+        [x, y, x + iso.width, y + iso.height]
     }
 
     /// Apply the track matte / preserve transparency to an isolated layer render, then blend.
