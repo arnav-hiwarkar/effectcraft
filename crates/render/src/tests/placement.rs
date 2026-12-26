@@ -1402,6 +1402,18 @@ fn an_isolatable_shutter_uses_the_smaller_positive_matte() {
             if matches!(kind, MatteKind::Alpha | MatteKind::Luma) {
                 if provider.is_active_at(ctx.time) {
                     assert!(matches!(region, Region::Rect(r) if r.x1 < 60 && r.y1 < 60));
+                    // The adjustment caller must also limit the shutter
+                    // before placement, even if the larger warp would fit.
+                    let mut grade = layer.clone();
+                    grade.switches.adjustment = true;
+                    grade.blend_mode = BlendMode::Normal;
+                    crate::layers::LIMITED_FILL_PIXELS.set(0);
+                    let coverage = r.make_adjustment_matte(&ctx, &grade, (200, 100)).unwrap();
+                    let placed = crate::layers::LIMITED_FILL_PIXELS.get();
+                    assert!(placed > 0 && placed < body.data.len() / 4);
+                    let expected = body.data.iter().zip(&mask.data).map(|(p, q)| p[3] * crate::layers::matte_factor(*q, kind));
+                    let actual = coverage.image.data.iter().map(|p| p[3]);
+                    assert!(actual.filter(|&v| v != 0.0).eq(expected.filter(|&v| v != 0.0)));
                 } else {
                     assert_eq!(region, Region::Empty);
                 }

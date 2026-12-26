@@ -22,6 +22,7 @@ use super::{
 
 #[cfg(test)]
 std::thread_local! {
+    pub(crate) static LIMITED_FILL_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static MASKED_FOOT_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static MATTE_WINDOW_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static WINDOW_MATRICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1240,25 +1241,24 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Only a positive provider can bound its consumer. Estimate the
+    /// landing solely to choose draw order, never to skip actual writes.
+    fn provider_first_area(&self, kind: MatteKind, pl: &Placement, buf: &Buf, size: (u32, u32)) -> Option<u64> {
+        if matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted) {
+            return None;
+        }
+        let rect = checked_landing(pl, buf, size)?;
+        let r = self.clip.map_or(rect, |clip| rect.intersect(clip));
+        let area = u64::from(r.x1 - r.x0) * u64::from(r.y1 - r.y0);
+        (area > u64::from(size.0) * u64::from(size.1) / 4).then_some(area)
+    }
+
     /// [`Self::apply_track_matte`] on a layer drawn alone at an origin of a canvas of `size`.
     /// Keep the two landings independent. The matte may extend beyond the layer,
     /// and an inverted matte still acts where its own picture is transparent.
     fn matte_crop(&self, ctx: &EvalCtx, (m, kind): (&Layer, MatteKind), pl: &Placement, buf: &Buf, size: (u32, u32)) -> (Image, u32, u32) {
-        let inverted = matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted);
-        // A medium-sized shutter can pass the isolation limit yet dwarf
-        // its matte. Above a quarter frame the reverse window in mask_crop
-        // is unlikely to help. Use this estimate only to choose draw order.
-        let frame = u64::from(size.0) * u64::from(size.1);
-        let body = if inverted {
-            None
-        } else {
-            checked_landing(pl, buf, size).map(|rect| {
-                let r = self.clip.map_or(rect, |clip| rect.intersect(clip));
-                u64::from(r.x1 - r.x0) * u64::from(r.y1 - r.y0)
-            })
-        };
-        let provider_first = body.is_some_and(|area| area > frame / 4);
-        if !provider_first && let Some(crop) = self.isolated_crop(size, pl, buf, 1.0, None) {
+        let body = self.provider_first_area(kind, pl, buf, size);
+        if body.is_none() && let Some(crop) = self.isolated_crop(size, pl, buf, 1.0, None) {
             return self.mask_crop(ctx, (m, kind), crop, size);
         }
         self.large_matte_crop(ctx, (m, kind), pl, buf, size, body)
@@ -1283,12 +1283,15 @@ impl<'a> Renderer<'a> {
         // Only the actual provider can limit the warp. For a medium body
         // avoid scanning source alpha unless the saving is substantial.
         let frame = u64::from(size.0) * u64::from(size.1);
-        let provider_first = body.is_some_and(|area| area > frame / 4);
         let small = body.is_none_or(|area| area > frame - frame / 4 || matte.data.len() as u64 <= area / 4);
         let limit = (small && (matte.width, matte.height) != size && finite_warp_alpha(pl, &buf.img))
             .then_some(color::PxRect { x0: mx, y0: my, x1: mx + matte.width, y1: my + matte.height });
-        let crop = if provider_first || limit.is_some() { self.isolated_crop(size, pl, buf, 1.0, limit) } else { None };
+        let crop = if body.is_some() || limit.is_some() { self.isolated_crop(size, pl, buf, 1.0, limit) } else { None };
         let crop = crop.unwrap_or_else(|| self.tracked_landing(size, pl, buf, 1.0));
+        #[cfg(test)]
+        if limit.is_some() {
+            LIMITED_FILL_PIXELS.set(crop.0.data.len());
+        }
         Self::combine_matte(crop, (matte, mx, my), None, kind, size)
     }
 
@@ -1470,6 +1473,17 @@ impl<'a> Renderer<'a> {
         // A stencil also acts where the layer covers nothing.
         if layer.blend_mode.is_stencil() {
             return Some(whole());
+        }
+        // Preserve provider-first placement for medium adjustments too.
+        // A larger masked foot can be much tighter after feather and blur,
+        // so try its finished support before landing either full shutter.
+        let frame = u64::from(size.0) * u64::from(size.1);
+        if let Some(matte) = track
+            && let Some(area) = self.provider_first_area(matte.1, &placement, &foot, size)
+            && (!masked || area <= frame - frame / 4)
+        {
+            let (image, x, y) = self.large_matte_crop(ctx, matte, &placement, &foot, size, Some(area));
+            return Some(Coverage::placed(image, x, y).trimmed());
         }
         let crop = self.isolated_crop(size, &placement, &foot, 1.0, None);
         if masked
