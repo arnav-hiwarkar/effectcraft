@@ -171,8 +171,15 @@ impl Writer {
             }
         };
         let count = next_ms.map_or(sound.len(), |ms| sound.partition_point(|b| b.ms < ms));
-        let mut blocks: Vec<_> = video.collect();
-        blocks.extend(sound[..count].iter().map(Block::packet));
+        // Shorten the caller's video borrows to this write. The Opus
+        // payloads live in the local backlog, which we split below.
+        let mut blocks = Vec::with_capacity(video.size_hint().0 + count);
+        for packet in video {
+            blocks.push(packet);
+        }
+        for block in &sound[..count] {
+            blocks.push(block.packet());
+        }
         // Identical tracks also have identical headers and segment lengths.
         // Each destination keeps its own file, journal and final seek.
         let mut out = Broadcast { first: &mut self.file, copies: copies.iter_mut().map(|w| &mut w.file).collect() };
