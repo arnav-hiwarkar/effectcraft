@@ -266,21 +266,7 @@ impl Av1 {
     }
 }
 
-impl crate::gop::Restart for Av1 {
-    fn restart(&mut self, q: u8) -> Result<()> {
-        self.restart_gop(q)
-    }
-}
-
 impl VideoEncoder for Av1 {
-    fn restart_gop(&mut self, q: u8) -> Result<()> {
-        let mut cfg = self.enc.config().clone();
-        cfg.level_idx = Some(Av1Config::parse(&self.enc.av1c()).map_err(enc_err)?.seq_level_idx_0);
-        cfg.rate = craft_video::av1::RateControl::ConstantQ(q);
-        self.enc = craft_video::av1::Encoder::new(cfg).map_err(enc_err)?;
-        Ok(())
-    }
-
     fn sample_entry(&self) -> SampleEntry {
         let cfg = Av1Config::parse(&self.enc.av1c()).unwrap_or_default();
         let mut entry = SampleEntry::video(FourCc(*b"av01"), CodecConfig::Av1(cfg), self.w as u16, self.h as u16);
@@ -454,13 +440,10 @@ mod tests {
         om.bitrate_kbps = 8_000;
         let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
         let mut hevc = Hevc::new(64, 48, FrameRate::FPS_25, &om, codes, 0, None).unwrap();
-        let mut av1 = Av1::new(64, 48, FrameRate::FPS_25, &om, codes).unwrap();
-        let (hvcc, av1c) = (hevc.enc.hvcc(), av1.av1c());
+        let hvcc = hevc.enc.hvcc();
         for q in [28, 16] {
             hevc.restart_gop(q).unwrap();
-            av1.restart_gop(q).unwrap();
             assert_eq!(hevc.enc.hvcc(), hvcc);
-            assert_eq!(av1.av1c(), av1c);
         }
     }
 

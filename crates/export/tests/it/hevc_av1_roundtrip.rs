@@ -302,65 +302,37 @@ fn rms(v: impl Iterator<Item = f32>) -> f32 {
 
 #[test]
 fn parallel_closed_gops_match_serial_movie_bytes() {
-    use effectcraft_export::render_queue::Channels;
-
     // One and two threads both mux two frames per batch. Five-frame GOPs
     // cross those boundaries and leave a short final GOP on a reused encoder.
-    let serial = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-    let parallel = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    let [serial, parallel] = [1, 2].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap());
     let (p, cid) = project(None);
     let dir = out_dir("closed-gops");
-    for (format, codec) in [
-        (OutputFormat::Hevc, WebmVideoCodec::Vp9),
-        (OutputFormat::Av1, WebmVideoCodec::Vp9),
-        (OutputFormat::WebM, WebmVideoCodec::Av1),
-        (OutputFormat::WebM, WebmVideoCodec::Vp9),
-    ] {
-        let mut om = module(format, 5);
-        om.audio = AudioOutput::On;
-        om.webm_codec = codec;
-        if format == OutputFormat::WebM && codec == WebmVideoCodec::Vp9 {
-            om.channels = Channels::Rgba;
-        } else {
-            om.codec.profile = CodecProfile::Main10;
-        }
-        let bytes = |pool: &rayon::ThreadPool, name| {
-            let path = dir.join(name);
-            pool.install(|| run(&p, cid, &NoFootage, &om, &path));
-            std::fs::read(path).unwrap()
-        };
-        assert!(bytes(&serial, "serial") == bytes(&parallel, "parallel"), "{format:?} {codec:?}");
-    }
+    let mut om = module(OutputFormat::Hevc, 5);
+    om.audio = AudioOutput::On;
+    om.codec.profile = CodecProfile::Main10;
+    let bytes = |pool: &rayon::ThreadPool, name| {
+        let path = dir.join(name);
+        pool.install(|| run(&p, cid, &NoFootage, &om, &path));
+        std::fs::read(path).unwrap()
+    };
+    assert!(bytes(&serial, "serial") == bytes(&parallel, "parallel"));
 }
 
 #[test]
 fn bitrate_movies_preserve_frames_and_audio_across_thread_counts() {
     let (p, cid) = project(None);
-    let dir = out_dir("bitrate-gops");
-    let pools = [1, 2, 8].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap());
-    for (format, codec, ext) in [
-        (OutputFormat::Hevc, WebmVideoCodec::Vp9, "mp4"),
-        (OutputFormat::Av1, WebmVideoCodec::Vp9, "mp4"),
-        (OutputFormat::WebM, WebmVideoCodec::Av1, "webm"),
-        (OutputFormat::WebM, WebmVideoCodec::Vp9, "webm"),
-    ] {
-        let mut om = module(format, 2);
-        om.codec.rate_control = RateControlMode::Bitrate;
-        om.codec.profile = CodecProfile::Main10;
-        om.webm_codec = codec;
-        om.webm_bitrate = true;
-        om.audio = AudioOutput::On;
-        // Force a higher automatic level than the picture dimensions need.
-        om.bitrate_kbps = 8_000;
-        let path = dir.join(format!("{format:?}-{codec:?}.{ext}"));
-        let movie = |pool: &rayon::ThreadPool| {
-            pool.install(|| run(&p, cid, &NoFootage, &om, &path));
-            std::fs::read(&path).unwrap()
-        };
-        let one = movie(&pools[0]);
-        for pool in &pools[1..] {
-            assert!(one == movie(pool), "{format:?} {codec:?}, {} threads", pool.current_num_threads());
-        }
-        assert!(decode_movie(&path, 0.08).has_audio);
-    }
+    let path = out_dir("bitrate-gops").join("movie.mp4");
+    let mut om = module(OutputFormat::Hevc, 2);
+    om.codec.rate_control = RateControlMode::Bitrate;
+    om.codec.profile = CodecProfile::Main10;
+    om.audio = AudioOutput::On;
+    // Force a higher automatic level than the picture dimensions need.
+    om.bitrate_kbps = 8_000;
+    let movies = [1, 2, 8].map(|n| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap();
+        pool.install(|| run(&p, cid, &NoFootage, &om, &path));
+        std::fs::read(&path).unwrap()
+    });
+    assert!(movies.iter().all(|m| *m == movies[0]), "the thread count changed the movie");
+    assert!(decode_movie(&path, 0.08).has_audio);
 }

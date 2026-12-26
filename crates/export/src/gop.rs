@@ -1,4 +1,5 @@
-//! Closed GOPs can advance side by side. Only compressed packets wait for
+//! Closed HEVC GOPs can advance side by side: the encoder codes a picture on one core at a time,
+//! unlike those of the other codecs. Only compressed packets wait for
 //! their turn at the muxer, apart from a short probe and one render ahead.
 
 #[cfg(test)]
@@ -10,7 +11,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use effectcraft_project::render_queue::{Channels, OutputFormat, OutputModule, RateControlMode, WebmVideoCodec};
+use effectcraft_project::render_queue::{OutputFormat, OutputModule, RateControlMode};
 use rayon::prelude::*;
 
 use crate::pipeline::{Beside, Stage, catch_encode};
@@ -24,11 +25,7 @@ const PROBE: u64 = 3;
 const QUEUE: usize = 64 << 20;
 
 fn bitrate(om: &OutputModule) -> bool {
-    match om.format {
-        OutputFormat::WebM if om.webm_codec == WebmVideoCodec::Vp9 => om.webm_bitrate,
-        OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM => om.codec.rate_control == RateControlMode::Bitrate,
-        _ => false,
-    }
+    om.codec.rate_control == RateControlMode::Bitrate
 }
 
 // Short jobs retain the continuous encoder even on a one-thread machine.
@@ -42,23 +39,14 @@ fn lane_bytes(om: &OutputModule, w: u32, h: u32) -> u64 {
     // Three RGBA probe frames and one rendering ahead. Include packet and
     // block scratch in addition to the large plane allocations.
     let rgba = planes(0, if bitrate(om) { 16 } else { 8 });
-    let codec = match om.format {
-        // Six u16 4:2:0 sets (input, padded, reference, rec, two crops)
-        // and four half-pel luma planes with 80 samples on each edge.
-        OutputFormat::Hevc => planes(0, 6 * 3 + 10).saturating_add(planes(160, 8)),
-        OutputFormat::WebM if om.webm_codec == WebmVideoCodec::Vp9 => {
-            // Five u8 4:2:0 sets, 16 phases, four horizontal passes and two sources.
-            let one = planes(0, 8 + 6).saturating_add(planes(104, 22));
-            one.saturating_mul(if om.channels == Channels::Rgba { 2 } else { 1 })
-        }
-        // Four u16 4:2:0 sets, three half-pel planes and filter luma.
-        _ => planes(0, 4 * 3 + 8 + 10),
-    };
+    // Six u16 4:2:0 sets (input, padded, reference, rec, two crops)
+    // and four half-pel luma planes with 80 samples on each edge.
+    let codec = planes(0, 6 * 3 + 10).saturating_add(planes(160, 8));
     rgba.saturating_add(codec).saturating_add(1 << 20)
 }
 
 fn workers(om: &OutputModule, w: u32, h: u32, keyint: u64, total: u64, threads: usize, free: Option<u64>) -> usize {
-    if keyint == 0 || total <= keyint || !matches!(om.format, OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM) {
+    if keyint == 0 || total <= keyint || om.format != OutputFormat::Hevc {
         return 1;
     }
     if bitrate(om) && !controlled(om, keyint, total) {
@@ -177,8 +165,7 @@ impl<E: Restart + Send, P: Send> Gops<E, P> {
         let n = workers(job.output, w, h, keyint, total, threads, free);
         let rate = if controlled(job.output, keyint, total) {
             let fps = job.settings.rate(job.comp().ok_or(ExportError::NoComp)?).as_f64();
-            let vp9 = job.output.format == OutputFormat::WebM && job.output.webm_codec == WebmVideoCodec::Vp9;
-            Some(Rate::new(job.output, if vp9 { fps.max(1.) } else { fps }, w, h))
+            Some(Rate::new(job.output, fps, w, h))
         } else {
             None
         };
@@ -200,10 +187,6 @@ impl<E: Restart + Send, P: Send> Gops<E, P> {
     /// The places in the movie that advance side by side.
     pub fn places(&self) -> usize {
         self.lanes.len()
-    }
-
-    pub fn first(&self) -> &E {
-        &self.lanes[0].encoder
     }
 
     // A later lane hasn't muxed any of this GOP yet, so its packet count
@@ -335,7 +318,7 @@ mod tests {
 
     impl Restart for Vec<u64> {
         fn restart(&mut self, _: u8) -> Result<()> {
-            unreachable!()
+            Err(ExportError::Encode("no rate control here".into()))
         }
     }
 
@@ -349,25 +332,13 @@ mod tests {
         assert_eq!(workers(&om, 32, 32, u32::MAX.into(), 180, 4, None), 1);
         om.format = OutputFormat::H264;
         assert_eq!(count(&om), 1);
-        om.format = OutputFormat::WebM;
-        om.webm_codec = WebmVideoCodec::Vp9;
-        om.webm_bitrate = true;
+        om.format = OutputFormat::Hevc;
+        let free = Some(4 << 30);
+        assert!(workers(&om, 3840, 2160, 60, 300, 4, free) < workers(&om, 1920, 1080, 60, 300, 4, free));
+        // Rate control needs a few groups to settle in.
+        om.codec.rate_control = RateControlMode::Bitrate;
         assert_eq!(count(&om), 1);
         assert!(workers(&om, 1920, 1080, 60, 300, 4, None) > 1);
-        let free = Some(4 << 30);
-        let colour = workers(&om, 3840, 2160, 60, 300, 4, free);
-        om.channels = Channels::Rgba;
-        assert!(workers(&om, 3840, 2160, 60, 300, 4, free) < colour);
-        om.webm_bitrate = false;
-        om.codec.rate_control = RateControlMode::Bitrate;
-        assert!(count(&om) > 1);
-        om.webm_codec = WebmVideoCodec::Av1;
-        assert_eq!(count(&om), 1);
-        for format in [OutputFormat::Hevc, OutputFormat::Av1] {
-            om.format = format;
-            assert_eq!(count(&om), 1);
-            assert!(workers(&om, 1920, 1080, 60, 300, 4, None) > 1);
-        }
     }
 
     fn with_job(mode: RateControlMode, run: impl FnOnce(&Cx<'_>, &std::sync::atomic::AtomicBool)) {

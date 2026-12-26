@@ -2,41 +2,15 @@
 //! replaced with the budget for the GOP DELAY places after it.
 
 use super::{DELAY, PROBE};
-use effectcraft_project::render_queue::{CodecProfile, OutputFormat, OutputModule, WebmVideoCodec};
+use effectcraft_project::render_queue::OutputModule;
 
-#[derive(Clone, Copy)]
-enum Scale {
-    Hevc,
-    Av1 { ten: bool },
-    Vp9,
-}
-
-impl Scale {
-    fn log_step(self, q: u8) -> f64 {
-        if matches!(self, Self::Hevc) {
-            return (f64::from(q) - 4.0) / 6.0;
-        }
-        // AV1 and VP9 AC steps grow roughly linearly through index 95,
-        // then exponentially. Interpolate in log space on the steep part.
-        if q <= 95 {
-            let step = if matches!(self, Self::Av1 { ten: true }) {
-                let x = f64::from(q);
-                (7.0 + 2.5 * x + 0.03 * x * x).min(4.4 * x - 16.0).max(7.0 + 2.5 * x) / 4.0
-            } else {
-                f64::from(q) + 7.0
-            };
-            return step.log2();
-        }
-        let steps: [f64; 6] = [102., 174., 300., 540., 988., 1828.];
-        let i = usize::from(q - 96) / 32;
-        let t = f64::from(q - 95) / 32.0 - i as f64;
-        steps[i].log2() * (1.0 - t) + steps[i + 1].log2() * t
-    }
+/// Quantiser step sizes double every six steps.
+fn log_step(q: u8) -> f64 {
+    (f64::from(q) - 4.0) / 6.0
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Plan {
-    scale: Scale,
     pub q: u8,
     per_frame: f64,
     inter_scale: f64,
@@ -50,18 +24,10 @@ pub(super) struct Rate {
 
 impl Rate {
     pub fn new(om: &OutputModule, fps: f64, w: u32, h: u32) -> Self {
-        let scale = match om.format {
-            OutputFormat::Hevc => Scale::Hevc,
-            OutputFormat::WebM if om.webm_codec == WebmVideoCodec::Vp9 => Scale::Vp9,
-            _ => Scale::Av1 { ten: om.codec.profile == CodecProfile::Main10 },
-        };
         let nominal = f64::from(om.bitrate_kbps.max(50)) * 1000.0 / fps;
         let bpp = nominal / (f64::from(w) * f64::from(h));
-        let q = match scale {
-            Scale::Hevc => (28.0 - 6.0 * (bpp / 0.08).log2()).round().clamp(10., 46.) as u8,
-            _ => 3 * ((110.0 - 40.0 * (bpp / 0.1).log2()) / 3.).round().clamp(7., 77.) as u8,
-        };
-        let plan = Plan { scale, q, per_frame: nominal, inter_scale: 1.0 };
+        let q = (28.0 - 6.0 * (bpp / 0.08).log2()).round().clamp(10., 46.) as u8;
+        let plan = Plan { q, per_frame: nominal, inter_scale: 1.0 };
         Self { nominal, debt: 0.0, plans: [plan; DELAY] }
     }
 
@@ -120,7 +86,7 @@ impl Plan {
             return None;
         }
         let mut lo = 1;
-        let mut hi = if matches!(self.scale, Scale::Hevc) { 51 } else { 255 };
+        let mut hi = 51;
         for &s in trials {
             if self.error(len, s) > 0.0 {
                 lo = lo.max(s.q.checked_add(1)?);
@@ -128,20 +94,18 @@ impl Plan {
                 hi = hi.min(s.q - 1);
             }
         }
-        let x = self.scale.log_step(last.q);
+        let x = log_step(last.q);
         let slope = |bits: fn(Stats) -> f64| {
             trials.iter().rev().nth(1).map_or(1., |&prev| {
-                let dx = x - self.scale.log_step(prev.q);
+                let dx = x - log_step(prev.q);
                 ((bits(prev).max(1.) / bits(last).max(1.)).log2() / dx).clamp(0.3, 6.)
             })
         };
         let key = slope(|s| s.key);
         let inter = slope(|s| s.inter);
-        // VP9's quality slider exposes every third AC index.
         (lo..=hi)
-            .filter(|q| !matches!(self.scale, Scale::Vp9) || q.is_multiple_of(3))
             .map(|q| {
-                let dx = x - self.scale.log_step(q);
+                let dx = x - log_step(q);
                 let estimate = Stats { key: last.key * (key * dx).exp2(), inter: last.inter * (inter * dx).exp2(), ..last };
                 (q, self.error(len, estimate).abs())
             })
