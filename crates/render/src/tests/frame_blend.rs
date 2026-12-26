@@ -255,11 +255,13 @@ fn precomp_mix_keeps_the_second_frames_new_bounds_and_hidden_colour() {
     b.set(0, 0, [1.0, 0.0, 0.0, 0.0]);
     b.set(388, 192, [0.0, 0.3, 0.0, 0.5]);
     b.set(9, 129, [0.2; 4]);
+    b.set(388, 1, [-0.0; 4]);
     for weight in [0.25, 0.73, 1.0] {
         let expected = effectcraft_raster::flow::mix(&a, &b, weight);
         for compact in [false, true] {
             let actual = crate::frames::mix_precomp(a.clone(), || b.clone(), weight, 0.5, compact);
             assert_eq!(actual.img.data, expected.data);
+            assert_eq!(actual.img.get(388, 1).map(f32::to_bits), expected.get(388, 1).map(f32::to_bits));
             assert_eq!(actual.offset, [0.0; 2]);
         }
     }

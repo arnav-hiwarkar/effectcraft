@@ -226,7 +226,7 @@ pub(crate) fn mix_precomp(first: Image, next: impl FnOnce() -> Image, weight: f3
     if size != (b.img.width, b.img.height) {
         return if weight < 0.5 { a } else { b };
     }
-    let (left, top) = (-a.offset[0] as usize, -a.offset[1] as usize);
+    let (left, top) = ((-a.offset[0]) as usize, (-a.offset[1]) as usize);
     let width = a.img.width as usize;
     b.img.rows_mut().for_each(|(y, row)| {
         let (x, src) = if y >= top && y - top < a.img.height as usize {
@@ -237,7 +237,7 @@ pub(crate) fn mix_precomp(first: Image, next: impl FnOnce() -> Image, weight: f3
         };
         let (before, rest) = row.split_at_mut(x);
         let (overlap, after) = rest.split_at_mut(src.len());
-        let mix = |dst: &mut [f32; 4], p: [f32; 4]| {
+        let mix = |dst: &mut Px, p: Px| {
             for c in 0..4 {
                 dst[c] = p[c] + (dst[c] - p[c]) * weight;
             }
@@ -247,9 +247,14 @@ pub(crate) fn mix_precomp(first: Image, next: impl FnOnce() -> Image, weight: f3
         }
         // A time jump may reveal new content anywhere outside A, including
         // colour with zero alpha. Never infer B's support from A's bounds.
-        for dst in before.iter_mut().chain(after) {
-            if *dst != [0.0; 4] {
-                mix(dst, [0.0; 4]);
+        for block in before.chunks_mut(64).chain(after.chunks_mut(64)) {
+            // Only positive zero is already the result for the entire
+            // block. A negative zero still participates in the addition.
+            let bits = block.iter().flatten().fold(0, |bits, value| bits | value.to_bits());
+            if bits != 0 || !weight.is_finite() {
+                for dst in block {
+                    mix(dst, [0.0; 4]);
+                }
             }
         }
     });
