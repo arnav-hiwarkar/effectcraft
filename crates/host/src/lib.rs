@@ -240,8 +240,36 @@ fn export_error(error: effectcraft_export::ExportError) -> String {
 /// it for batch admission: a Render Queue of short items would pay that for each output module.
 const FREE_MEMORY_TTL: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// A reading and when it was taken.
-type Reading = Option<(std::time::Instant, Option<u64>)>;
+#[derive(Clone, Copy)]
+enum Reading {
+    Job(Option<u64>),
+    Startup { available: u64, resident: u64 },
+}
+
+type MemorySlot = std::sync::Mutex<Option<(std::time::Instant, Reading)>>;
+static LAST_FREE_MEMORY: MemorySlot = std::sync::Mutex::new(None);
+
+/// On systems that spawn a subprocess, offer the headless session's mandatory
+/// sample to the first batch. Start its TTL before the query. Never wait for
+/// another job's query or overwrite a newer sample when ours finishes late.
+fn headless_memory() -> Option<effectcraft_engine::sysinfo::SysMemory> {
+    use effectcraft_engine::sysinfo;
+    if !cfg!(any(target_os = "windows", target_os = "macos", target_os = "freebsd")) {
+        return sysinfo::memory();
+    }
+    let at = std::time::Instant::now();
+    let resident = sysinfo::process_memory();
+    let memory = sysinfo::memory();
+    if let Ok(mut last) = LAST_FREE_MEMORY.try_lock()
+        && last.as_ref().is_none_or(|(prev, _)| *prev < at)
+    {
+        *last = match (memory, resident) {
+            (Some(m), Some(resident)) if !m.is_low() => Some((at, Reading::Startup { available: m.available, resident })),
+            _ => None,
+        };
+    }
+    memory
+}
 
 /// The memory the system can hand out now, for an export's Auto CPU frames in flight (#1615):
 /// always a fresh reading, since the job's caches, batch and footage have taken memory since
@@ -262,22 +290,36 @@ fn read_free_memory(max_age: std::time::Duration) -> Option<u64> {
     if cfg!(target_arch = "wasm32") {
         return read();
     }
-    static LAST: std::sync::Mutex<Reading> = std::sync::Mutex::new(None);
-    cached_reading(&LAST, std::time::Instant::now(), max_age, read)
+    cached_reading(&LAST_FREE_MEMORY, std::time::Instant::now(), max_age, read, effectcraft_engine::sysinfo::process_memory)
 }
 
 /// `slot`'s reading when it is younger than `ttl` at `now` (never, for a zero `ttl`), else a fresh `read` (kept in `slot`,
 /// even when the system gave none). The lock stays held while reading, so concurrent callers
 /// share one query.
-fn cached_reading(slot: &std::sync::Mutex<Reading>, now: std::time::Instant, ttl: std::time::Duration, read: impl FnOnce() -> Option<u64>) -> Option<u64> {
+fn cached_reading(
+    slot: &MemorySlot,
+    now: std::time::Instant,
+    ttl: std::time::Duration,
+    read: impl FnOnce() -> Option<u64>,
+    process: impl FnOnce() -> Option<u64>,
+) -> Option<u64> {
     let mut slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((at, value)) = *slot
+    if let Some((at, reading)) = *slot
         && now.saturating_duration_since(at) < ttl
     {
-        return value;
+        match reading {
+            Reading::Job(value) => return value,
+            Reading::Startup { available, resident } => {
+                // Charge growth while opening the project and setting up the GPU.
+                // Never credit a shrink. If RSS is unknown, refresh normally.
+                if let Some(current) = process() {
+                    return Some(available.saturating_sub(current.saturating_sub(resident)));
+                }
+            }
+        }
     }
     let value = read();
-    *slot = Some((now, value));
+    *slot = Some((now, Reading::Job(value)));
     value
 }
 
@@ -320,7 +362,7 @@ pub fn headless_session() -> Session {
     let mut s = session();
     s.footage_cap = Some(usize::try_from(effectcraft_engine::prefs::HEADLESS_MEDIA_CACHE).unwrap_or(usize::MAX));
     s.apply_cache_budgets();
-    s.take_memory_reading(effectcraft_engine::sysinfo::memory());
+    s.take_memory_reading(headless_memory());
     s
 }
 
