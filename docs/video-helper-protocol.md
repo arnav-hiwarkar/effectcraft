@@ -167,7 +167,10 @@ Without this capability the host sends each picture in full.
   the aligned input, output and flush regions per job. If the reported delay makes the flush
   exceed that budget, the host cancels and closes the job before sending any pictures.
 - **Replies are in frame order,** `error` replies included.
-- **Control lines** are at most 1 MiB. Pictures and packets never go through the pipe.
+- **Control lines** are at most 1 MiB including any stdout prefix and the final newline.
+  The host rejects an overlong stdout line before reading its suffix as a new record.
+  The reply after the marker must be UTF-8. A driver can print other bytes before the
+  marker. EOF cannot complete an unterminated reply. Pictures and packets never go through the pipe.
 
 ### A normal job
 
@@ -200,7 +203,8 @@ it stays ended. An id EffectCraft has not sent is **never issued**.
 ### What EffectCraft does with each reply
 
 A **protocol break** stops the helper and counts towards the 3 stops. A **job error** ends one job
-and the helper carries on; it does not count.
+without counting as a crash. A reusable helper carries on. After input dispatch a helper
+dedicated to that export can instead be stopped immediately, dropping the whole exchange.
 
 | Reply | EffectCraft |
 |---|---|
@@ -213,7 +217,7 @@ and the helper carries on; it does not count.
 | `encode.packets` or `error` for an open job with a `frame` that was never sent, already answered, or not the oldest outstanding; or `error` without `frame` when no `encode.open` or `encode.flush` is outstanding | Protocol break. |
 | `encode.packets` with an empty packet, overlapping packets or a packet outside its region | Protocol break. |
 | `encode.opened` with a `delay` over 64 | Protocol break. |
-| `error` without `frame` while an `encode.open` or `encode.flush` is outstanding (for a flush, instead of the batch or of `encode.flushed`) | Job error: EffectCraft sends `cancel`, then `encode.close`. |
+| `error` without `frame` while an `encode.open` or `encode.flush` is outstanding (for a flush, instead of the batch or of `encode.flushed`) | Job error. A surviving helper receives `cancel`, then `encode.close`. |
 | `error` with `packet_too_large`: the helper says the encoder's output does not fit the `out` region it was given, and it did not write past it | Job error. |
 | `cancelled` for a job EffectCraft sent `cancel` for | Accepts it; the job's frames are over. |
 | `cancelled` for an open job | Protocol break. |
@@ -235,18 +239,24 @@ and the helper carries on; it does not count.
   timeout; `cancelled` is due within the same 30 s, or EffectCraft stops the helper.
 - **`{"op":"error","job":1,"frame":3,"code":"…","message":"…"}`** answers one request. `frame` is
   there when it answers an `encode.frame` (it ends that frame's timeout) and absent for
-  `encode.open` and `encode.flush`. The helper process carries on, but the job is over: EffectCraft
+  `encode.open` and `encode.flush`. The job is over. For a dedicated export after input dispatch,
+  EffectCraft stops the process without waiting for a cancellation acknowledgement. Otherwise it
   sends `cancel`, then `encode.close` once `cancelled` arrives. Frames sent before the error are not
   answered; a late reply for one is dropped. Codes: `unsupported` (the settings are declined),
   `device_lost`, `out_of_memory`, `packet_too_large` (the encoder's output for a frame does not fit
   the `out` region), `encoder`. All of them are job errors.
 - **EffectCraft stops the helper** when it exits, closes stdout, sends a line that does not parse
   or does not fit, breaks the rules above, or misses a timeout. After 3 stops it is turned off and
-  listed in `helper_blocklist.txt` until the user retries in Settings, as for effect helpers.
+  listed in `helper_blocklist.txt`. Settings Retry clears all blocks immediately. Effect helpers
+  and the unnamed example stay blocked until Retry. A named video block expires after one
+  hour and clears its strike count. The next export must still open a fresh session.
+  An adjacent comment records the expiry for restarts. Older plain video ids acquire a
+  deadline on the first matching named lookup. The running app uses elapsed time, and the
+  remaining time restored after a clock change is capped at one hour.
   For a named adapter, failures before device selection count against the installation and
   selected provider. From `encode.open` through close, they count against that installation,
   helper version, API, device id and driver. A blocked device is skipped after hello, leaving
-  siblings available. Only opaque identifiers are persisted. Installation changes include
+  siblings available. The file holds opaque video identifiers and expiry times. Installation changes include
   the helper and configured encoder executable paths, sizes and modification times, render
   node and optional `EFFECTCRAFT_HW_DRIVER_REVISION`. Change that revision after a driver
   upgrade when the bridge advertises only “operator installation”, or retry in Settings.

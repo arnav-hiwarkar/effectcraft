@@ -121,6 +121,34 @@ fn own(p: &crate::Params, name: &str) -> bool {
     p.get(name).and_then(effectcraft_keyframe::Value::as_layer).is_none()
 }
 
+/// Pixels just came through a CPU effect. Avoid a round trip for a short
+/// pointwise run before the next CPU effect. Keep spatial work, expensive
+/// colour transforms and unbounded runs on the accelerator. The settings
+/// here have already been evaluated, including any expressions.
+pub(crate) fn host_prefix(steps: &[FxStep], cpu_follows: bool) -> usize {
+    let mut colours = 0;
+    for (i, step) in steps.iter().enumerate() {
+        let id = step.spec.id;
+        if id.starts_with("ec.control.") {
+            continue;
+        }
+        let cheap = match id {
+            "ec.channel.invert" => independent(step),
+            "ec.color.brightnesscontrast" => step.ctx.params.b("useLegacy"),
+            "ec.color.tint" | "ec.color.tritone" | "ec.channel.shiftchannels" | "ec.channel.solidcomposite" => true,
+            _ => false,
+        };
+        if !cheap {
+            return if effectcraft_effects::catalog::gpu_supported(id, &step.ctx) { 0 } else { i };
+        }
+        colours += 1;
+        if colours > 2 {
+            return 0;
+        }
+    }
+    if cpu_follows || colours == 0 { steps.len() } else { 0 }
+}
+
 /// Output alpha depends on input alpha alone. Each output colour channel depends
 /// only on its own input and alpha. This survives premultiplication, clamping
 /// to rounded alpha, and composition of any number of these operations.
