@@ -81,14 +81,8 @@ impl<'a> ByteRows<'a> {
     /// Empty spans take no storage. Fill all omitted cells with [`Self::background`].
     pub fn draw_pair_runs(&self, pair: usize, scratch: &mut Vec<[u8; 4]>) -> [std::ops::Range<usize>; 2] {
         let (w, h) = self.size();
-        if w >= 256
-            && w.is_multiple_of(2)
-            && pair < h as usize / 2
-            && self.canvas.waiting.len() >= 2
-            && self.canvas.px.is_none()
-            && self.canvas.shared.is_none()
-        {
-            let spans = effectcraft_raster::warp::draw_byte_pair_runs(&self.canvas.waiting, 2 * pair, w as usize, scratch);
+        if w >= 256 && w.is_multiple_of(2) && pair < h as usize / 2 && self.waiting.len() >= 2 && self.base.is_none() {
+            let spans = effectcraft_raster::warp::draw_byte_pair_runs(self.waiting, 2 * pair, w as usize, scratch);
             self.to.convert(scratch);
             return spans;
         }
