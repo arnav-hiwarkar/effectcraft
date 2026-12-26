@@ -9,8 +9,8 @@ or authorize reuse. There is no measured export speedup.
 
 For native software HEVC, set both `EFFECTCRAFT_ENCODER_PRIORS=1` and
 `EFFECTCRAFT_SALIENCY_ROI=1`. The [hint oracle](hint-oracle.md) retains priority.
-Only when it has no analytic regions and the index is positive does the
-producer ask for a map. Held and direct 4:2:0 input and shared deep HEVC planes
+Only when the linked codec advertises render hints, the oracle has no
+analytic regions and the index is positive does the producer ask for a map. Held and direct 4:2:0 input and shared deep HEVC planes
 can supply evidence. The debug target `effectcraft_export` reports the count
 offered and `regional_qp_applied=false`. Stock HEVC declines search. With the
 optional oracle patch, the encoder checks the actual filtered reference and

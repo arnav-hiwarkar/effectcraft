@@ -224,7 +224,10 @@ impl<'a> Producer<'a> {
             && job.options.hardware.is_none()
             && size == (comp.width, comp.height)
             && std::ptr::eq(job.comp()?, comp);
-        let search_job = search.then_some(job.job);
+        let search_job = search.then_some(job.job).filter(|_| crate::hevc_av1::render_hints_available());
+        if search && search_job.is_none() {
+            log::debug!(target: "effectcraft_export", "HEVC search priors declined=unsupported qp=unchanged");
+        }
         let saliency = search_job.filter(|_| std::env::var("EFFECTCRAFT_SALIENCY_ROI").as_deref() == Ok("1")).and_then(crate::cert::saliency::Plan::new);
         Some(Self { size, translation: Translation::new(job, comp, size), search_job, saliency })
     }
