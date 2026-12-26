@@ -201,6 +201,11 @@ impl Canvas {
 
     /// [`Canvas::finish`], only the pixels of `r`.
     pub fn finish_part(mut self, r: PxRect) -> Image {
+        // Without a backing store the deferred stack is the entire picture.
+        // Materialize only the requested rows and columns, even at odd origins.
+        if self.img.is_none() && self.px.is_none() && self.shared.is_none() {
+            return effectcraft_raster::warp::draw_warps_region(self.waiting, (r.x0, r.y0), (r.x1 - r.x0, r.y1 - r.y0));
+        }
         self.draw_waiting(None);
         let Some(px) = self.px.take() else {
             return self.finish().crop(i64::from(r.x0), i64::from(r.y0), r.x1 - r.x0, r.y1 - r.y0);
