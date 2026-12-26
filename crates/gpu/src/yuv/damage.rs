@@ -33,18 +33,33 @@ pub(super) struct Patch {
     pub loads: u64,
 }
 
-impl Patch {
+impl Work {
     /// The recycled staging buffer already has the same clean pixels as
-    /// storage. Three whole-row spans avoid a separate command per row.
+    /// storage. Copy whole rows in each plane to bound the command count.
     /// Use the full image strides, including the last chroma word.
-    pub(super) fn bands(&self, full: Layout) -> [(u64, u64); 3] {
+    pub(super) fn bands(&self, full: Layout, target: Target, planar: bool) -> Option<Vec<(u64, u64)>> {
+        let Self::Patch(p) = self else { return None };
+        if !target.staged() || p.extent.h >= full.h {
+            return None;
+        }
         let (y, c) = full.planes();
         let (row, chroma) = full.strides();
-        let first = u64::from(self.first_row);
-        let lines = u64::from(self.extent.h);
+        let first = u64::from(p.first_row);
+        let lines = u64::from(p.extent.h);
+        let luma = (first * u64::from(row), lines * u64::from(row));
+        #[cfg(not(target_arch = "wasm32"))]
+        if target == Target::StagedSurface {
+            // Tight interleaved UV has the luma pitch, even for widths
+            // where two individually word-padded planes would be wider.
+            let uv = (y + first / 2 * u64::from(row), lines.div_ceil(2) * u64::from(row));
+            return Some(vec![luma, uv]);
+        }
+        if !planar {
+            return None;
+        }
         let start = first / 2 * u64::from(chroma);
         let size = lines.div_ceil(2) * u64::from(chroma);
-        [(first * u64::from(row), lines * u64::from(row)), (y + start, size), (y + c + start, size)]
+        Some(vec![luma, (y + start, size), (y + c + start, size)])
     }
 }
 
