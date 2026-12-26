@@ -40,6 +40,12 @@ impl Cx<'_> {
             && std::env::var_os("EFFECTCRAFT_GPU_MASTER").is_none_or(|v| v != "0")
     }
 
+    fn master_crop(&self, comp: &Comp, size: (u32, u32)) -> Option<MasterCrop> {
+        let source = self.settings.output_size(comp);
+        let (top, left, _, _) = self.output.crop.edges(source.0, source.1, self.settings.effective_scale(comp));
+        (source != size || (left, top) != (0, 0)).then_some(MasterCrop { source, origin: (left, top) })
+    }
+
     pub(super) fn master_frames(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), chroma: ChromaFormat) -> Vec<Pixels> {
         let to = match channels {
             Channels::Rgb => MoviePack::Over(comp.background),
@@ -86,13 +92,10 @@ impl Cx<'_> {
             a.fill(u16::MAX);
         }
         let dst = MasterPlanes { size: (w, h), format, y: &mut frame.y, cb: &mut frame.cb, cr: &mut frame.cr, alpha: frame.alpha.as_deref_mut() };
-        let source = self.settings.output_size(comp);
-        let (top, left, _, _) = self.output.crop.edges(source.0, source.1, r.opts.scale);
-        if source == (w, h) && (left, top) == (0, 0) {
-            accel.comp_frame_master(&r, self.job.comp, time, to, dst)?;
-        } else {
-            let crop = MasterCrop { source, origin: (left, top) };
+        if let Some(crop) = self.master_crop(comp, (w, h)) {
             accel.comp_frame_master_crop(&r, self.job.comp, time, to, crop, dst)?;
+        } else {
+            accel.comp_frame_master(&r, self.job.comp, time, to, dst)?;
         }
         // As with Main 10, reject shifted words, impossible levels and
         // incomplete colour planes before any encoder sees this picture.
@@ -154,6 +157,12 @@ impl Cx<'_> {
         if packed + retried > 0 {
             let device = self.job.accel.map_or_else(String::new, |a| a.name());
             label.push_str(&format!(", deep GPU packing ({device}): {packed} pictures accepted, {retried} float retries"));
+            if packed > 0 && let Some(comp) = self.comp() {
+                let (w, h) = om.output_size(comp, self.settings);
+                if let Some(MasterCrop { origin: (x, y), source: (sw, sh) }) = self.master_crop(comp, (w, h)) {
+                    label.push_str(&format!(", GPU crop {w}×{h} at ({x}, {y}) from {sw}×{sh}"));
+                }
+            }
         }
         label
     }
@@ -329,5 +338,6 @@ mod tests {
         assert!(retry.y[18] < retry.y[19]);
         // Associated grey is a quarter here, unassociated grey would be half.
         assert!(retry.y[19] < 4 * (64 + 876 / 3));
+        assert!(cx.master_description().contains("GPU crop 17×7 at (-1, -1)"));
     }
 }

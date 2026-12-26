@@ -111,12 +111,24 @@ Those details come from the render and packing settings.
 
 On GPU renders, including Vulkan, eligible deep jobs can pack those planes
 on the compositor device. Compression still uses the built-in software
-encoder. This path requires progressive frames at the requested dimensions
-with no crop or resize, synchronous readback and no active persistent
+encoder. This path requires progressive frames without resizing,
+synchronous readback and no active persistent
 packet cache. A refused or invalid picture goes back through the float
 path at the same time. The receipt counts accepted GPU pictures and float
 retries separately. A held picture can supply multiple samples, so these
 counts can differ from the number of sample headers checked.
+
+For a cropped master, the compositor still draws the full scene. The GPU
+reads the output window in scaled composition coordinates, then converts
+alpha and pairs horizontal samples starting at the window's left edge.
+Negative edges add transparent black. RGB output composites that padding
+over the composition background. The receipt shows the signed origin and
+dimensions when the GPU accepted a cropped picture.
+
+When the window lies inside the source, verified changes outside the window
+can leave all its packed samples intact. Changes crossing an edge refresh
+the affected output groups. Padded windows repack on source changes.
+In every case the encoder still receives a complete set of output planes.
 
 Set `EFFECTCRAFT_GPU_MASTER=0` to compare with float readback on the same
 device. Compare decoded coverage and colour as well as total export time.
