@@ -531,18 +531,28 @@ impl Image {
     }
     /// Blend `src` (same size) onto self with a mode and opacity.
     pub fn blend_from(&mut self, src: &Image, mode: BlendMode, opacity: f32, seed: u32) {
-        let w = self.width as usize;
-        self.data.par_chunks_mut(w.max(1)).zip(src.data.par_chunks(w.max(1))).enumerate().for_each(|(y, (d, s))| {
-            for x in 0..d.len() {
-                let mut sp = s[x];
+        self.blend_from_at(src, 0, 0, mode, opacity, seed);
+    }
+
+    /// Blend an isolated picture at its canvas origin. Stencils must still cover
+    /// the entire canvas because even transparent source pixels affect them.
+    pub fn blend_from_at(&mut self, src: &Image, x0: u32, y0: u32, mode: BlendMode, opacity: f32, seed: u32) {
+        if src.is_empty() || x0 >= self.width || y0 >= self.height {
+            return;
+        }
+        let (w, sw) = (self.width as usize, src.width as usize);
+        let (x0, y0) = (x0 as usize, y0 as usize);
+        self.data[y0 * w..].par_chunks_mut(w).zip(src.data.par_chunks(sw)).enumerate().for_each(|(j, (d, s))| {
+            for (i, (dst, &sample)) in d[x0..].iter_mut().zip(s).enumerate() {
+                let mut sp = sample;
                 if sp[3] <= 0.0 && !mode.is_stencil() {
                     continue;
                 }
                 for c in sp.iter_mut() {
                     *c *= opacity;
                 }
-                let n = if matches!(mode, BlendMode::Dissolve | BlendMode::DancingDissolve) { hash_noise(x as u32, y as u32, seed) } else { 0.5 };
-                d[x] = blend_pixel(mode, d[x], sp, n);
+                let n = if matches!(mode, BlendMode::Dissolve | BlendMode::DancingDissolve) { hash_noise((x0 + i) as u32, (y0 + j) as u32, seed) } else { 0.5 };
+                *dst = blend_pixel(mode, *dst, sp, n);
             }
         });
     }
