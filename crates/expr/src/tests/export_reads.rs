@@ -48,6 +48,50 @@ fn dynamic_time_and_parented_transform_reads_run_once_after_metadata_warms() {
 }
 
 #[test]
+fn nested_rig_reads_its_own_keys_and_another_comps_transform_without_restarting() {
+    use super::{Expression, Keyframe, LayerSource, NoFootage, RenderOpts, Renderer};
+
+    let mut f = fx();
+    let other = f.p.items.values().find(|i| i.name == "Other").unwrap().id;
+    let inner = &mut f.p.comp_mut(other).unwrap().layers[0];
+    let owner = inner.id;
+    let opacity = inner.props.prop_mut(OPA).unwrap();
+    opacity.keys = vec![Keyframe::new(secs(0.0), Value::Scalar(80.0)), Keyframe::new(secs(1.0), Value::Scalar(100.0))];
+    opacity.expr = Some(Expression {
+        enabled: true,
+        text: "var a = comp('Main').layer('A'), sum = 0;
+               for (var i = 1; i <= 12; i++) {
+                   var t = time - i * 0.001;
+                   sum += valueAtTime(t) + a.transform.rotation.valueAtTime(t) + a.toComp([4, 3], t)[0];
+               }
+               sum / 36"
+            .into(),
+    });
+    let main = f.p.comp(f.cid).unwrap().clone();
+    let pre = build::layer(&mut f.p, &main, "Precomp", LayerSource::Comp { item: other }, (64, 32), None);
+    f.p.comp_mut(f.cid).unwrap().layers.insert(0, pre);
+    let p = Arc::new(f.p);
+    let planned = Expressions.for_export(&p, f.cid).unwrap();
+    let read = |host: &dyn ExprHost, t| run(host, &p, other, owner, OPA, t);
+    let first = read(planned.as_ref(), 0.25);
+    let expected = read(&Expressions, 0.75);
+    let actual = read(planned.as_ref(), 0.75);
+    assert_ne!(first.0, expected.0);
+    assert_eq!(actual.0, expected.0);
+    assert_eq!(actual.2, expected.2);
+    assert_eq!(actual.1, 1);
+    assert!(actual.1 < expected.1);
+
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: false, ..Default::default() });
+    let without = r.comp_frame(f.cid, secs(0.75));
+    r.expr = Some(&Expressions);
+    let reference = r.comp_frame(f.cid, secs(0.75));
+    assert!(without.data != reference.data);
+    r.expr = Some(planned.as_ref());
+    assert!(r.comp_frame(f.cid, secs(0.75)).data == reference.data);
+}
+
+#[test]
 fn pre_expression_self_reads_use_the_current_snapshot_only() {
     let mut f = fx();
     f.set_expr(f.a, ROT, "valueAtTime(time - 0.125) + valueAtTime(time + 0.25)");
