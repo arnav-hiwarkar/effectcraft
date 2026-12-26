@@ -352,7 +352,7 @@ fn capture(
         };
         // Bypass public foreground registration. The strict sink's pending
         // movie dies with this Cx. Never publish or log a speculative file.
-        let result = effectcraft_render::passes::block_on(crate::export_with(&cx, &mut progress, web_time::Instant::now(), None));
+        let result = effectcraft_render::passes::block_on(crate::export_with(&cx, &mut progress, web_time::Instant::now(), Default::default()));
         if preempted && matches!(result, Err(ExportError::Cancelled)) {
             return Ok(None);
         }

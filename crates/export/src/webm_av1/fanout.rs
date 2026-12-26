@@ -1,5 +1,8 @@
-//! One continuous AV1 encode, multiple private WebM stages. Only a successful
-//! MP4 export can hand stages to the queue. Each still needs its own commit.
+//! Private WebM stages from shared packets or independent ladder encoders.
+//! Only a successful leader can hand stages to the queue.
+
+mod ladder;
+pub use ladder::export_av1_ladder;
 
 use std::io::Write;
 use std::path::Path;
@@ -23,13 +26,14 @@ const MAX_FOLLOWERS: usize = 15;
 const MAX_GROUP_BYTES: usize = 64 << 20;
 
 fn compatible(leader: &OutputModule, other: &OutputModule) -> bool {
-    if leader.format != OutputFormat::Av1
-        || leader.channels == Channels::Rgba
-        || other.format != OutputFormat::WebM
-        || other.webm_codec != WebmVideoCodec::Av1
+    if leader.format != OutputFormat::Av1 || leader.channels == Channels::Rgba || other.format != OutputFormat::WebM || other.webm_codec != WebmVideoCodec::Av1
     {
         return false;
     }
+    same_picture(leader, other)
+}
+
+fn same_picture(leader: &OutputModule, other: &OutputModule) -> bool {
     // Omit only the container, delivery name and audio. New output controls
     // fail closed until accounted for. Both formats use av1_config and leave
     // the requested dimensions intact, including odd dimensions.
@@ -131,13 +135,13 @@ impl Writer {
         write_clusters(&mut self.file, &mut self.len, &mut blocks, |b| b.packet())
     }
 
-    fn finish(mut self) -> Result<StagedWebm> {
+    fn finish(mut self, encoder: String, renderer: &str) -> Result<StagedWebm> {
         let bytes = patch_segment(self.file, self.size_pos, self.len)?;
         let report = self.stage.report.as_mut().ok_or_else(|| io("missing WebM stage"))?;
         report.bytes = bytes;
         report.timing.frames = report.frames;
-        report.timing.encoder = "AV1 shared with MP4, muxed into WebM".into();
-        report.timing.renderer = "shared with MP4".into();
+        report.timing.encoder = encoder;
+        report.timing.renderer = renderer.into();
         Ok(self.stage)
     }
 }
@@ -237,7 +241,7 @@ impl Av1Muxes for Batch<'_> {
         self.permits.clear();
         if last {
             for writer in self.active.drain(..) {
-                match writer.finish() {
+                match writer.finish("AV1 shared with MP4, muxed into WebM".into(), "shared with MP4") {
                     Ok(stage) => self.ready.push(stage),
                     Err(e) => {
                         log::info!("queue fanout abandoned a WebM trailer: {e}");
@@ -249,22 +253,15 @@ impl Av1Muxes for Batch<'_> {
     }
 }
 
-/// Export one native AV1 MP4 and stage a compatible prefix of WebM companions
-/// from the same snapshot. Every companion inherits the leader's composition,
-/// render settings and clock. The caller must run any unstaged suffix normally.
-/// Stage work is charged to the leader. A staged report has no separate encode
-/// or cache-hit time. Only request fresh, distinct destinations in one folder.
-pub async fn export_av1_fanout(
+fn targets<'a>(
     job: &Job<'_>,
-    followers: &[(&OutputModule, &str)],
-    progress: &mut dyn FnMut(&Progress) -> bool,
-) -> Result<(Report, Vec<StagedWebm>)> {
+    followers: &[(&'a OutputModule, &'a str)],
+    total: u64,
+    compatible: impl Fn(&OutputModule, &OutputModule) -> bool,
+) -> Vec<(&'a OutputModule, &'a str)> {
     let options = &job.options;
-    let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
-    let total = job.settings.frame_count(comp);
     let mut targets: Vec<(&OutputModule, &str)> = Vec::new();
     if total > 0
-        && job.output.format == OutputFormat::Av1
         && options.strict_footage
         && options.log == RenderLog::ErrorsOnly
         && !job.settings.skip_existing
@@ -289,22 +286,28 @@ pub async fn export_av1_fanout(
             targets.push((output, path));
         }
     }
+    targets
+}
+
+/// Export one native AV1 MP4 and stage a compatible prefix of WebM companions
+/// from the same snapshot. Every companion inherits the leader's composition,
+/// render settings and clock. The caller must run any unstaged suffix normally.
+/// Stage work is charged to the leader. A staged report has no separate encode
+/// or cache-hit time. Only request fresh, distinct destinations in one folder.
+pub async fn export_av1_fanout(
+    job: &Job<'_>,
+    followers: &[(&OutputModule, &str)],
+    progress: &mut dyn FnMut(&Progress) -> bool,
+) -> Result<(Report, Vec<StagedWebm>)> {
+    let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
+    let total = job.settings.frame_count(comp);
+    let targets = targets(job, followers, total, compatible);
     if targets.is_empty() {
         return crate::export_continuous_async(job, progress).await.map(|report| (report, vec![]));
     }
     let rate = job.settings.rate(comp);
-    let mut batch = Batch {
-        targets,
-        rate,
-        total,
-        seen: 0,
-        bytes: 0,
-        group: vec![],
-        permits: vec![],
-        active: vec![],
-        ready: vec![],
-        metered: credits::enabled(),
-    };
+    let mut batch =
+        Batch { targets, rate, total, seen: 0, bytes: 0, group: vec![], permits: vec![], active: vec![], ready: vec![], metered: credits::enabled() };
     let mut report = crate::export_with_policy(job, progress, crate::kept::RateReuse::Whole, false, Some(&mut batch), |_| {}).await?;
     if !batch.ready.is_empty() {
         report.timing.encoder.push_str(&format!(", staged {} WebM outputs from {} shared AV1 frames", batch.ready.len(), batch.seen));
