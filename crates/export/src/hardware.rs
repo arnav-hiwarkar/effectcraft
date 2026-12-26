@@ -11,6 +11,7 @@ mod headers;
 
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
 
 use craft_media::bitstream::unescape_rbsp;
 use craft_media::isobmff::{AvcConfig, HevcConfig, HevcSps, SampleEntry};
@@ -81,6 +82,10 @@ pub trait HardwareJob: Send {
     fn on_hardware(&self) -> bool;
     /// Exact quality point confirmed by the prepared VT session, instead of a target bitrate.
     fn vt_quality_permille(&self) -> Option<u16> {
+        None
+    }
+    /// Opt-in host timing receipt. A successful drain fills this once, without changing the wire.
+    fn measure_handoff(&mut self) -> Option<Arc<OnceLock<String>>> {
         None
     }
     /// The `avcC` or `hvcC` record.
@@ -174,13 +179,21 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
     if cx.output.channels == Channels::Rgba {
         return Err(ExportError::Unsupported("H.264 and HEVC cannot preserve an alpha channel".into()));
     }
+    let census = std::env::var("EFFECTCRAFT_HANDOFF_CENSUS").is_ok_and(|v| v == "1").then(web_time::Instant::now);
     let opened = request(cx, w, h, rate, codes).map_err(HardwareRefusal::Declined).and_then(|request| {
         let job = hook.open(&request, cx.job.options.stop)?;
         Hardware::new(job, &request, codes).map_err(HardwareRefusal::Declined)
     });
     match opened {
-        Ok(hardware) => {
-            let what = if hardware.job.on_hardware() { "hardware encoder" } else { "external encoder (it does not say that it is hardware)" };
+        Ok(mut hardware) => {
+            let on_hardware = hardware.job.on_hardware();
+            if on_hardware
+                && let Some(start) = census
+                && let Some(receipt) = hardware.job.measure_handoff()
+            {
+                cx.measure_handoff(receipt, start.elapsed().as_nanos(), (w, h));
+            }
+            let what = if on_hardware { "hardware encoder" } else { "external encoder (it does not say that it is hardware)" };
             let description = format!("{what}: {}", hardware.job.description());
             cx.note_hardware(Ok(Receipt { description, vt_quality_permille: hardware.job.vt_quality_permille() }));
             Ok(Some(hardware))

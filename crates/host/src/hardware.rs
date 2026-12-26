@@ -7,6 +7,7 @@
 
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use effectcraft_engine::project::render_queue::OutputFormat;
@@ -130,6 +131,9 @@ impl HardwareJob for Job<'_> {
     }
     fn vt_quality_permille(&self) -> Option<u16> {
         self.vt_quality_permille
+    }
+    fn measure_handoff(&mut self) -> Option<Arc<OnceLock<String>>> {
+        self.helper.measure_handoff(self.opened.job)
     }
     fn codec_config(&self) -> &[u8] {
         &self.opened.codec_config

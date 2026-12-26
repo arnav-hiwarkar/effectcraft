@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::check_hello;
@@ -162,7 +163,34 @@ struct JobState {
     held: u64,
 }
 
+/// Only for a dedicated one-job export helper. Timings belong to the host, never the device.
+#[derive(Default)]
+struct Handoff {
+    job: u64,
+    receipt: Arc<OnceLock<String>>,
+    frames: u64,
+    plane_bytes: u64,
+    writes: Duration,
+    send: Duration,
+    stalls: u64,
+    stall: Duration,
+    packets: u64,
+    packet_bytes: u64,
+    reads: Duration,
+}
+
+impl Handoff {
+    fn complete(self, drain: Duration) {
+        let _ = self.receipt.set(format!(
+            "submitted={} plane_bytes={} write_ns={} send_ns={} stalls={} stall_ns={} packets={} packet_bytes={} read_ns={} drain_ns={}",
+            self.frames, self.plane_bytes, self.writes.as_nanos(), self.send.as_nanos(), self.stalls, self.stall.as_nanos(),
+            self.packets, self.packet_bytes, self.reads.as_nanos(), drain.as_nanos()
+        ));
+    }
+}
+
 pub struct VideoHelper<'a> {
+    handoff: Option<Box<Handoff>>,
     conn: Option<Conn>,
     shared: Option<Shared>,
     jobs: Jobs,
@@ -210,6 +238,7 @@ impl<'a> VideoHelper<'a> {
         let first = NEXT_JOB.load(std::sync::atomic::Ordering::Relaxed);
         let shared = Some(Shared { exchange, file });
         let mut helper = VideoHelper {
+            handoff: None,
             conn: Some(conn),
             shared,
             jobs: Jobs::new(first),
@@ -350,6 +379,21 @@ impl<'a> VideoHelper<'a> {
         Ok(Opened { job, codec_config, delay, reorder, hardware })
     }
 
+    /// Opt in after opening a dedicated export job. The receipt is populated only after close.
+    pub fn measure_handoff(&mut self, job: u64) -> Option<Arc<OnceLock<String>>> {
+        if self.handoff.is_some() || self.state.len() != 1 || !self.state.contains_key(&job) {
+            return None;
+        }
+        let census = Box::new(Handoff { job, ..Handoff::default() });
+        let receipt = census.receipt.clone();
+        self.handoff = Some(census);
+        Some(receipt)
+    }
+
+    fn measuring(&self, job: u64) -> Option<&Handoff> {
+        self.handoff.as_deref().filter(|c| c.job == job)
+    }
+
     /// Send one picture. Waits for a reply when the slot or byte limit is reached.
     pub fn submit(&mut self, job: u64, picture: &Picture) -> Result<(), VideoError> {
         self.alive()?;
@@ -363,22 +407,39 @@ impl<'a> VideoHelper<'a> {
         let (frame, slot) = loop {
             match self.jobs.start_frame(job) {
                 Ok(x) => break x,
-                Err(SendError::Full) => self.wait_for_reply(job)?,
+                Err(SendError::Full) => {
+                    let start = self.measuring(job).map(|c| (Instant::now(), c.reads));
+                    self.wait_for_reply(job)?;
+                    if let (Some((t, reads)), Some(c)) = (start, &mut self.handoff) {
+                        c.stalls += 1;
+                        c.stall += t.elapsed().saturating_sub(c.reads.saturating_sub(reads));
+                    }
+                }
                 Err(e) => return Err(VideoError::Request(e.to_string())),
             }
         };
         let base = self.state.get(&job).and_then(|st| st.slots.get(slot as usize)).map(|s| s.input.offset);
         let base = base.ok_or_else(|| VideoError::Request("no such slot".into()))?;
         let planes = planes(base, width, height);
+        let write = self.measuring(job).map(|_| Instant::now());
         for (plane, data) in planes.iter().zip([picture.y, picture.u, picture.v]) {
             if let Err(e) = self.write_at(plane.offset, data) {
                 self.jobs.abandon_frame(job);
                 return Err(e);
             }
         }
+        let send = write.map(|_| Instant::now());
         self.send(&VideoRequest::EncodeFrame { job, frame, slot, planes }, self.opts.frame_timeout)?;
         if let Some(st) = self.state.get_mut(&job) {
             st.sent.push_back(Instant::now());
+        }
+        if let (Some(write), Some(send), Some(c)) = (write, send, &mut self.handoff) {
+            c.writes += send.saturating_duration_since(write);
+            c.send += send.elapsed();
+            c.frames += 1;
+            for (bytes, _) in sizes {
+                c.plane_bytes = c.plane_bytes.saturating_add(bytes as u64);
+            }
         }
         Ok(())
     }
@@ -394,6 +455,7 @@ impl<'a> VideoHelper<'a> {
     /// the job.
     pub fn finish(&mut self, job: u64) -> Result<Vec<EncodedPacket>, VideoError> {
         self.alive()?;
+        let start = self.measuring(job).map(|c| (Instant::now(), c.reads));
         while self.state.get(&job).is_some_and(|st| !st.sent.is_empty()) {
             self.wait_for_reply(job)?;
         }
@@ -416,6 +478,12 @@ impl<'a> VideoHelper<'a> {
         }
         let packets = self.state.get_mut(&job).map(|st| st.packets.drain(..).collect()).unwrap_or_default();
         self.close(job)?;
+        if let Some((t, reads)) = start
+            && let Some(c) = self.handoff.take()
+        {
+            let drain = t.elapsed().saturating_sub(c.reads.saturating_sub(reads));
+            c.complete(drain);
+        }
         Ok(packets)
     }
 
@@ -576,6 +644,7 @@ impl<'a> VideoHelper<'a> {
     /// is free for the next frame from this moment.
     fn apply(&mut self, v: &Verdict) -> Result<(), VideoError> {
         let Verdict::Packets { job, frame, packets, .. } = v else { return Ok(()) };
+        let start = self.measuring(*job).map(|_| Instant::now());
         let mut taken = Vec::with_capacity(packets.len());
         for p in packets {
             let data = match self.read_at(p.offset, p.len) {
@@ -588,6 +657,13 @@ impl<'a> VideoHelper<'a> {
                 }
             };
             taken.push(EncodedPacket { data, pts: p.pts, dts: p.dts, key: p.key });
+        }
+        if let (Some(t), Some(c)) = (start, &mut self.handoff) {
+            c.reads += t.elapsed();
+            c.packets += taken.len() as u64;
+            for packet in &taken {
+                c.packet_bytes = c.packet_bytes.saturating_add(packet.data.len() as u64);
+            }
         }
         if let Some(st) = self.state.get_mut(job) {
             let due = st.held + u64::from(frame.is_some());

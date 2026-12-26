@@ -432,11 +432,39 @@ pub(crate) struct Cx<'a> {
     pub overflowed: Mutex<Vec<String>>,
     written: Mutex<out::Written>,
     hardware: std::sync::OnceLock<Result<crate::hardware::Receipt, String>>,
+    handoff: std::sync::OnceLock<Box<Handoff>>,
     pending: out::Pending,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
     /// What earlier exports encoded, and this one ([`crate::kept`]).
     pub(crate) kept: Option<crate::kept::Kept<'a>>,
+}
+
+/// One explicit helper session. Conversion can run on multiple render workers.
+struct Handoff {
+    open_ns: u128,
+    size: (u32, u32),
+    transport: Arc<std::sync::OnceLock<String>>,
+    producer: Mutex<Producer>,
+}
+
+#[derive(Default)]
+struct Producer {
+    starts: u64,
+    start_ns: u128,
+    packed: u64,
+    packed_bytes: u64,
+    finish_ns: u128,
+    converted: u64,
+    convert_ns: u128,
+    patches: u64,
+    patch_ns: u128,
+}
+
+impl Handoff {
+    fn record(&self, update: impl FnOnce(&mut Producer)) {
+        update(&mut self.producer.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    }
 }
 
 /// The stages of a job whose busy time is measured.
@@ -600,6 +628,7 @@ impl<'a> Cx<'a> {
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
             hardware: Default::default(),
+            handoff: Default::default(),
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
             // (a log of every frame's time wants every frame rendered)
@@ -617,6 +646,25 @@ impl<'a> Cx<'a> {
             cx.decide(c);
         }
         cx
+    }
+
+    pub(crate) fn measure_handoff(&self, transport: Arc<std::sync::OnceLock<String>>, open_ns: u128, size: (u32, u32)) {
+        let _ = self.handoff.set(Box::new(Handoff { open_ns, size, transport, producer: Mutex::default() }));
+    }
+
+    /// Diagnostics are best effort and never part of the movie, render log or saved project.
+    pub(crate) fn report_handoff(&self, timing: &RenderTiming) {
+        use std::io::Write;
+        let Some(h) = self.handoff.get() else { return };
+        let Some(transport) = h.transport.get() else { return };
+        let p = h.producer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "handoff pid={} export={} format={:?} width={} height={} hardware_ack=1 open_ns={} frames={} wall_s={:.6} gpu_fallback={} \
+             starts={} start_ns={} packed={} packed_bytes={} finish_ns={} converted={} convert_ns={} patches={} patch_ns={} {transport}",
+            std::process::id(), self.number, self.output.format, h.size.0, h.size.1, h.open_ns, timing.frames, timing.wall_seconds, timing.gpu_fallback_frames,
+            p.starts, p.start_ns, p.packed, p.packed_bytes, p.finish_ns, p.converted, p.convert_ns, p.patches, p.patch_ns
+        );
     }
 
     pub(crate) fn note_hardware(&self, result: Result<crate::hardware::Receipt, String>) {
@@ -1051,7 +1099,18 @@ impl<'a> Cx<'a> {
             if *new != Damage::Nothing {
                 last = match (drawn.next().flatten(), last) {
                     (Some(Drawn::Whole(picture)), _) => Some(Arc::new(picture)),
-                    (Some(Drawn::Part(rect, part)), Some(last)) => run.first().and_then(|&k| last.patch_frame(part, rect, (w, h), k, &mut history)),
+                    (Some(Drawn::Part(rect, part)), Some(last)) => run.first().and_then(|&k| {
+                        let measured = self.handoff.get().map(|c| (c, Instant::now()));
+                        let picture = last.patch_frame(part, rect, (w, h), k, &mut history);
+                        if let Some((c, t)) = measured {
+                            let ns = t.elapsed().as_nanos();
+                            c.record(|p| {
+                                p.patches += 1;
+                                p.patch_ns += ns;
+                            });
+                        }
+                        picture
+                    }),
                     _ => None,
                 };
             }
@@ -1433,7 +1492,21 @@ impl<'a> Cx<'a> {
 
     /// Wait for the planes [`Cx::start_yuv420`] started at `t0`.
     fn finish_yuv420(&self, i: u64, (w, h): (u32, u32), to: Yuv420, t0: Instant, planes: Pending420) -> Option<Frame420> {
-        let planes = planes.finish().filter(|p| p.fits(w, h) && matches!(p, Frame420::Bits10(_)) == (to.codes == Codes420::Ten))?;
+        let measured = self.handoff.get().map(|c| (c, Instant::now()));
+        let planes = planes.finish().filter(|p| p.fits(w, h) && matches!(p, Frame420::Bits10(_)) == (to.codes == Codes420::Ten));
+        if let Some((c, t)) = measured {
+            let ns = t.elapsed().as_nanos();
+            c.record(|p| {
+                p.finish_ns += ns;
+                if let Some(Frame420::Bits8(frame)) = &planes {
+                    p.packed += 1;
+                    for plane in [&frame.y, &frame.u, &frame.v] {
+                        p.packed_bytes = p.packed_bytes.saturating_add(plane.len() as u64);
+                    }
+                }
+            });
+        }
+        let planes = planes?;
         // A frame rendered off `passes::comp_frame` ends here; on a `None` the fallback renders and ends it.
         if let Some(a) = self.job.accel {
             a.frame_end();
@@ -1464,7 +1537,18 @@ impl<'a> Cx<'a> {
         // As in `frames`: once the GPU has stopped for good, the rest render in parallel.
         let t = Instant::now();
         self.draw_nested(comp, &ks);
-        let start = |k, on| (Instant::now(), self.start_yuv420(comp, k, size, to, on));
+        let start = |k, on| {
+            let t0 = Instant::now();
+            let pending = self.start_yuv420(comp, k, size, to, on);
+            if pending.is_some() && let Some(c) = self.handoff.get() {
+                let ns = t0.elapsed().as_nanos();
+                c.record(|p| {
+                    p.starts += 1;
+                    p.start_ns += ns;
+                });
+            }
+            (t0, pending)
+        };
         let gave_planes = std::sync::atomic::AtomicBool::new(false);
         let finish = |k, on, (t0, started): (Instant, Option<Pending420>)| match started.and_then(|p| self.finish_yuv420(k, size, to, t0, p)) {
             Some(p) => {
@@ -1583,6 +1667,18 @@ impl<'a> Cx<'a> {
         }
     }
 
+    fn movie_conversion(&self, convert: impl FnOnce() -> Pixels) -> Pixels {
+        let Some(c) = self.handoff.get() else { return convert() };
+        let t = Instant::now();
+        let pixels = convert();
+        let ns = t.elapsed().as_nanos();
+        c.record(|p| {
+            p.converted += 1;
+            p.convert_ns += ns;
+        });
+        pixels
+    }
+
     /// Output frames `ks` as a movie encoder takes them (`input`). `held` has the
     /// frames before `ks` ([`Cx::shared`]).
     pub(crate) async fn movie_frames(
@@ -1593,8 +1689,8 @@ impl<'a> Cx<'a> {
         (channels, w, h): (Channels, u32, u32),
         input: Input,
     ) -> Vec<Arc<Pixels>> {
-        let make = |_: u64, px: Vec<u8>| input.of_rgba8(px, w, h);
-        let render = |_: u64, img: Image| input.pack(self, comp, &img, channels, w, h);
+        let make = |_: u64, px: Vec<u8>| self.movie_conversion(|| input.of_rgba8(px, w, h));
+        let render = |_: u64, img: Image| self.movie_conversion(|| input.pack(self, comp, &img, channels, w, h));
         self.shared(comp, ks, held, (channels, w, h), make, async |ks| match input {
             // Frames the accelerator can convert itself come back as planes (12 MB, 25 at 10 bits,
             // instead of 133 MB of RGBA f32 read back at 4K); everything else renders and converts.

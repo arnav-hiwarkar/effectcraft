@@ -76,3 +76,37 @@ install-folder ownership and consent first. Packaging would require macOS signin
 entitlements and notarization, Windows binary signing, and Linux device access and sandbox
 rules as applicable. No zero-copy surface import, user setting, consent flow, or release
 artifact is supplied here.
+
+## Opt-in host handoff measurement
+
+`EFFECTCRAFT_HANDOFF_CENSUS=1` adds one best-effort `handoff` line on stderr after a successful
+export through a dedicated file helper that acknowledged hardware. It cannot choose an encoder
+or a compositor. A declined job, failed publication or incomplete receipt produces no sample.
+Use the process ID and export number to distinguish overlapping jobs. Keep the normal timing
+report to identify the renderer, applied encoder and rate. A helper acknowledgement alone
+cannot prove device use. The headless example does not attach a GPU.
+
+| Fields | Host observation |
+| --- | --- |
+| `open_ns` | Request, helper launch and negotiation, exchange setup and header acceptance |
+| `starts`, `start_ns` | Accelerator calls returning pending planes, including render submission |
+| `packed`, `packed_bytes`, `finish_ns` | Validated 8-bit staging results, logical unpadded Y/U/V payload and time spent finishing pending requests including failures |
+| `converted`, `convert_ns` | Whole CPU conversions to encoder planes, including RGBA packing when supplied a float image |
+| `patches`, `patch_ns` | Partial CPU picture updates including copying earlier planes |
+| `submitted`, `plane_bytes`, `write_ns` | Submitted pictures, actual Y/U/V bytes and combined seek/write time for the three exchange planes |
+| `send_ns` | Frame request serialization and control pipe write |
+| `stalls`, `stall_ns` | Full credit waits during submission, excluding nested packet reads |
+| `packets`, `packet_bytes`, `read_ns` | Returned samples, compressed payload and host allocation and retrieval time across polling, waits and drain |
+| `drain_ns` | Final outstanding replies, flush and close, excluding nested packet reads |
+
+Require `frames == submitted == packets` and `plane_bytes == submitted × width × height × 3 / 2`.
+Each accepted packed picture carries that same payload. Held pictures can cause repeated
+submissions without conversion. Auto compositor probes may produce pictures later discarded.
+For a packed baseline, fix the GPU, require successful packed output, investigate any fallback,
+CPU conversion or patch and verify the actual physical devices independently.
+
+Busy intervals overlap one another and the existing stage times. Compare wall time separately.
+Finishing a readback can include outstanding render work and host copies. The file counters
+exclude exchange reservation, physical disk traffic, driver copies and helper-side NV12 packing.
+Neither subtraction of these totals from wall time nor a device name establishes potential
+savings. Compare instrumentation on and off before interpreting small differences.

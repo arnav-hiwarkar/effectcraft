@@ -366,6 +366,7 @@ async fn export_with_policy(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -
     let log = cx.write_log(&r, wall, timing.as_ref().or(unfinished.as_ref()))?;
     if let Ok(rep) = &mut r {
         rep.timing = timing.unwrap_or_default();
+        cx.report_handoff(&rep.timing);
         rep.log = log;
         rep.overflow = cx.overflowed.lock().unwrap_or_else(|e| e.into_inner()).clone();
     }
