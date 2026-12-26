@@ -394,6 +394,25 @@ mod tests {
     }
 
     #[test]
+    fn window_budget_charges_only_distinct_stored_pixels_and_checks_every_view() {
+        let out = (3840, 2160);
+        let a = Matte3d { values: Arc::new(vec![0.5; 15]), rect: [3835, 2157, 5, 3], inverted: true };
+        let b = Matte3d { values: Arc::new(vec![0.25; 4]), rect: [91, 35, 2, 2], inverted: false };
+        let empty = Matte3d { values: Arc::new(Vec::new()), rect: [0; 4], inverted: true };
+        let views = [Some(&a), Some(&empty), Some(&b), Some(&a)];
+        let limit = ((a.values.len() + b.values.len()) * size_of::<f32>()) as u64;
+        let (indices, masks) = matte_layout(views.into_iter(), out, limit).unwrap();
+        assert_eq!(indices[0], indices[3]);
+        assert_ne!(indices[1], 0, "an empty window still has an exterior factor");
+        assert_eq!(masks.iter().map(|m| m.len()).sum::<usize>(), a.values.len() + b.values.len());
+        assert!(matte_layout(views.into_iter(), out, limit - 1).is_none());
+        for rect in [[3836, 2157, 5, 3], [0, 0, 5, 4], [0, u32::MAX, 5, 3]] {
+            let bad = Matte3d { rect, ..a.clone() };
+            assert!(matte_layout([Some(&a), Some(&bad)].into_iter(), out, limit).is_none());
+        }
+    }
+
+    #[test]
     fn shelf_packing_fits_and_does_not_overlap() {
         let sizes = [(100, 40), (30, 90), (60, 60), (100, 10), (5, 5)];
         let (w, h, pos) = pack(&sizes, 256).unwrap();
