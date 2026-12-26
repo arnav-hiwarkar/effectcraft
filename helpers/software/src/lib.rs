@@ -23,6 +23,8 @@ pub enum Provider {
     AomAv1Realtime8,
     AomAv1Realtime10,
     AomAv1Good6,
+    /// Good 6 with the same fixed denominator for every key and inter picture.
+    AomAv1Superres(u8),
     KvazaarHevcFast,
     /// Ultrafast all-IDR proxy encoding. Requires a one-picture key interval.
     KvazaarHevcIntra,
@@ -33,6 +35,13 @@ pub enum Provider {
 }
 
 impl Provider {
+    pub fn superres_denom(self) -> Option<u8> {
+        match self {
+            Self::AomAv1Superres(d) => Some(d),
+            _ => None,
+        }
+    }
+
     pub fn is_hevc(self) -> bool {
         matches!(self, Self::KvazaarHevcFast | Self::KvazaarHevcIntra | Self::KvazaarHevcB8 | Self::KvazaarHevcWpp | Self::KvazaarHevcTiles)
     }
@@ -100,10 +109,22 @@ impl Request {
         if self.provider == Provider::KvazaarHevcB8 { self.keyint.saturating_sub(1) / 8 * 8 } else { self.keyint }
     }
 
+    /// Samples in one chroma plane of the full input, before AV1 scaling.
+    pub fn chroma_samples(self) -> usize {
+        (self.width.div_ceil(2) as usize).saturating_mul(self.height.div_ceil(2) as usize)
+    }
+
     /// Only progressive, opaque, limited-range BT.709 I420 is representable.
     pub fn validate(self) -> io::Result<()> {
-        if !(64..=4096).contains(&self.width) || !(64..=2160).contains(&self.height) || !self.width.is_multiple_of(2) || !self.height.is_multiple_of(2) {
-            return Err(invalid("expected even I420 dimensions in 64..4096 by 64..2160"));
+        if !(64..=4096).contains(&self.width) || !(64..=2160).contains(&self.height) {
+            return Err(invalid("expected I420 dimensions in 64..4096 by 64..2160"));
+        }
+        if let Provider::AomAv1Superres(denom) = self.provider {
+            if !(9..=16).contains(&denom) {
+                return Err(invalid("expected a fixed AV1 denominator in 9..16"));
+            }
+        } else if !self.width.is_multiple_of(2) || !self.height.is_multiple_of(2) {
+            return Err(invalid("this recipe requires even I420 dimensions"));
         }
         if !(1..=1001).contains(&self.fps_den) || !(self.fps_den..=120 * self.fps_den).contains(&self.fps_num) {
             return Err(invalid("expected 1..120 fps with denominator 1..1001"));
@@ -160,7 +181,8 @@ impl I420 {
         if self.pts != u64::from(index) * u64::from(request.fps_den) {
             return Err(invalid("input PTS off the zero-based frame grid"));
         }
-        if (self.y.len(), self.u.len(), self.v.len()) != (pixels, pixels / 4, pixels / 4) {
+        let chroma = request.chroma_samples();
+        if (self.y.len(), self.u.len(), self.v.len()) != (pixels, chroma, chroma) {
             return Err(invalid("incorrect I420 plane lengths"));
         }
         Ok(())

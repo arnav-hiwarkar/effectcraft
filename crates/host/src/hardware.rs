@@ -137,7 +137,12 @@ impl VideoAdapter {
         ]
         .iter()
         .any(|n| n.eq_ignore_ascii_case(name));
-        known.then(|| Err("installed software encoders run on Linux only".into()))
+        (known || name.to_ascii_lowercase().starts_with("aom-av1-sr")).then(|| Err("installed software encoders run on Linux only".into()))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn accepts_odd_av1(&self) -> bool {
+        self.software.as_ref().and_then(software::Software::fixed_denom).is_some()
     }
 
     /// What the log calls it. `None` for the protocol example's helper, which has no name.
@@ -251,7 +256,7 @@ impl std::str::FromStr for VideoAdapter {
             VideoProvider::VideoToolbox
         } else {
             VideoProvider::advertised(api).ok_or(
-                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, aom-av1, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, kvazaar, kvazaar-intra, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
+                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, aom-av1, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, aom-av1-sr9..16, kvazaar, kvazaar-intra, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
             )?
         };
         if provider == VideoProvider::MediaFoundation {
@@ -320,6 +325,11 @@ fn failure(e: VideoError) -> ExportError {
 }
 
 impl HardwareVideo for VideoHelperEncoder {
+    #[cfg(target_os = "linux")]
+    fn accepts_odd_av1(&self) -> bool {
+        self.adapters.iter().any(VideoAdapter::accepts_odd_av1)
+    }
+
     fn fallback_history(&self) -> bool {
         self.fallback_history
     }
@@ -333,10 +343,21 @@ impl HardwareVideo for VideoHelperEncoder {
             return Err(HardwareRefusal::Declined("invalid video helper startup timeout".into()));
         };
         let mut declined = Vec::new();
-        let eligible = self.adapters.iter().filter(|a| self.vt_quality_permille.is_none() || a.takes_vt_quality());
+        let eligible = self.adapters.iter().filter(|a| {
+            #[cfg(target_os = "linux")]
+            if !r.width.is_multiple_of(2) || !r.height.is_multiple_of(2) {
+                return self.vt_quality_permille.is_none() && r.codec == HardwareCodec::Av1 && a.accepts_odd_av1();
+            }
+            self.vt_quality_permille.is_none() || a.takes_vt_quality()
+        });
         let mut left = eligible.clone().count() as u32;
         if left == 0 {
-            return Err(HardwareRefusal::Declined("VT quality requires a VideoToolbox helper".into()));
+            let why = if self.vt_quality_permille.is_some() {
+                "VT quality requires a VideoToolbox helper"
+            } else {
+                "no video helper accepts this picture geometry"
+            };
+            return Err(HardwareRefusal::Declined(why.into()));
         }
         for adapter in eligible {
             running(stop)?;

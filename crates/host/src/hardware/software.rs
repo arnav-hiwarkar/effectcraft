@@ -75,6 +75,15 @@ impl Software {
             return Some(Err("the experimental all-intra HEVC helper requires @sha256:HEX".into()));
         }
         let provider = match name.as_str() {
+            _ if name.starts_with("aom-av1-sr") => {
+                let Some(denom) = (9..=16).find(|d| name == format!("aom-av1-sr{d}")) else {
+                    return Some(Err("expected aom-av1-sr9 through aom-av1-sr16".into()));
+                };
+                if digest.is_none() {
+                    return Some(Err("the experimental AV1 super-resolution helper requires @sha256:HEX".into()));
+                }
+                Provider::AomAv1Superres(denom)
+            }
             // Share the existing SVT input validation. Only the CLI uses its argv.
             _ if shared.is_some() => Provider::SvtAv1P10,
             "svt-av1" => Provider::SvtAv1P10,
@@ -96,6 +105,10 @@ impl Software {
         Some(digest.map(pin).transpose().map(|pin| Self { provider, program, pin, shared, loop_seed }))
     }
 
+    pub(super) fn fixed_denom(&self) -> Option<u8> {
+        self.provider.superres_denom()
+    }
+
     pub fn name(&self) -> &'static str {
         if self.shared.is_some() {
             return "SVT-AV1 shared input";
@@ -109,6 +122,7 @@ impl Software {
             Provider::AomAv1Realtime8 => "libaom (realtime 8 requested)",
             Provider::AomAv1Realtime10 => "libaom (realtime 10 requested)",
             Provider::AomAv1Good6 => "libaom (good 6 requested)",
+            Provider::AomAv1Superres(_) => "libaom (experimental good 6, fixed horizontal super-resolution, changes pixels)",
             Provider::KvazaarHevcFast => "Kvazaar",
             Provider::KvazaarHevcIntra => "Kvazaar (experimental ultrafast all-intra, output bytes may change)",
             Provider::KvazaarHevcWpp => "Kvazaar (wavefront)",
@@ -172,7 +186,7 @@ impl Software {
             None => std::fs::File::open(&self.program).and_then(|mut f| digest(&mut f)).map_err(|_| declined("its program cannot be read".into()))?,
         };
         let replay_grant = if self.loop_seed { aom_loop::reserve(request)? } else { None };
-        let Trial { config, frames, samples, groups } = self.trial(request, sha256, r, by, stop)?;
+        let Trial { config, frames, samples, groups, coded_width } = self.trial(request, sha256, r, by, stop)?;
         let first = if self.loop_seed { Request { frames: request.keyint, ..request } } else { request };
         let stream = Stream::start(first, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
         let verified = if self.pin.is_some() { "pinned" } else { "not pinned" };
@@ -184,8 +198,11 @@ impl Software {
             };
             format!(", trial signalled {mode}, {} workers requested, output bytes may change", layout.workers())
         });
+        let scale = self.fixed_denom().map_or_else(String::new, |d| {
+            format!(", trial signalled 8/{d}, coded {coded_width}×{}, output {}×{}", r.height, r.width, r.height)
+        });
         let description = format!(
-            "{} (installed software encoder, sha256 {} {verified}), {} kbps requested, trial of {frames} frames passed{timing}{parallel}{earlier}",
+            "{} (installed software encoder, sha256 {} {verified}), {} kbps requested, trial of {frames} frames passed{timing}{parallel}{scale}{earlier}",
             self.name(),
             hex(&sha256),
             request.target_kbps,
@@ -219,8 +236,8 @@ impl Software {
                         row[(i as usize * 4) % 48..][..8].fill(200);
                     }
                     // Trial chroma is constant, even when a slot returns.
-                    frame.u.resize(luma / 4, 128);
-                    frame.v.resize(luma / 4, 128);
+                    frame.u.resize(request.chroma_samples(), 128);
+                    frame.v.resize(request.chroma_samples(), 128);
                 })
                 .map_err(failed)?;
             packets.extend(stream.ready().map_err(failed)?);
@@ -243,6 +260,7 @@ fn trial_request(whole: Request) -> Request {
         Provider::AomAv1Realtime8
             | Provider::AomAv1Realtime10
             | Provider::AomAv1Good6
+            | Provider::AomAv1Superres(_)
             | Provider::KvazaarHevcFast
             | Provider::KvazaarHevcWpp
             | Provider::KvazaarHevcTiles
@@ -259,6 +277,7 @@ fn trial_request(whole: Request) -> Request {
 /// stripped before muxing, so the export cannot compare them with hvcC later.
 struct Trial {
     config: Vec<u8>,
+    coded_width: u32,
     frames: usize,
     samples: Samples,
     groups: Option<BGroups>,
@@ -277,7 +296,13 @@ impl Trial {
             }
         }
         let first = packets.first().ok_or("its trial gave no pictures")?;
-        let config = samples.configuration(&first.bytes, r).map_err(|e| format!("its trial is not the requested video: {e}"))?;
+        let (config, coded_width) = if let Provider::AomAv1Superres(d) = request.provider {
+            let data = packets.iter().map(|p| p.bytes.strip_prefix(&[0x12, 0]).unwrap_or(&p.bytes));
+            r.av1_superres_trial(data, d)?
+        } else {
+            let config = samples.configuration(&first.bytes, r).map_err(|e| format!("its trial is not the requested video: {e}"))?;
+            (config, request.width)
+        };
         if let Some(layout) = request.hevc_parallelism() {
             let tiles = match layout {
                 HevcParallelism::Wavefront { .. } => None,
@@ -305,7 +330,7 @@ impl Trial {
         } else {
             None
         };
-        Ok(Self { config, frames: packets.len(), samples, groups })
+        Ok(Self { config, coded_width, frames: packets.len(), samples, groups })
     }
 }
 
@@ -573,6 +598,9 @@ impl HardwareJob for Job<'_> {
     }
     fn on_hardware(&self) -> bool {
         false
+    }
+    fn av1_superres_denom(&self) -> Option<u8> {
+        self.samples.provider.superres_denom()
     }
     fn av1_film_grain(&self) -> bool {
         self.samples.provider == Provider::SvtAv1P10Grain8
