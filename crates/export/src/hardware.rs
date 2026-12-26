@@ -102,8 +102,9 @@ pub trait HardwareJob: Send {
     fn description(&self) -> String;
     /// Whether the encoder itself says that this job runs on video hardware.
     fn on_hardware(&self) -> bool;
-    /// Exact quality point confirmed by the prepared VT session, instead of a target bitrate.
-    fn vt_quality_permille(&self) -> Option<u16> {
+    /// A provider-specific scale label and a confirmed control value in thousandths.
+    /// This is a requested control, not a measure of reconstructed quality.
+    fn quality_point(&self) -> Option<(&'static str, u16)> {
         None
     }
     fn bit_depth(&self) -> u8 {
@@ -214,7 +215,7 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
 
 pub(crate) struct Receipt {
     pub description: String,
-    pub vt_quality_permille: Option<u16>,
+    pub quality_point: Option<(&'static str, u16)>,
 }
 
 /// The hardware encoder of this movie, or `None`: the built-in one runs, and the log says why.
@@ -250,7 +251,7 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
         Ok(hardware) => {
             let what = if hardware.job.on_hardware() { "hardware encoder" } else { "external encoder (it does not say that it is hardware)" };
             let description = format!("{what}: {}", hardware.job.description());
-            cx.note_hardware(Ok(Receipt { description, vt_quality_permille: hardware.job.vt_quality_permille() }));
+            cx.note_hardware(Ok(Receipt { description, quality_point: hardware.job.quality_point() }));
             Ok(Some(hardware))
         }
         Err(HardwareRefusal::Declined(why)) => {
@@ -281,10 +282,10 @@ impl<'a> Hardware<'a> {
             job.reject(why);
             return Err(why.into());
         }
-        if let Some(q) = job.vt_quality_permille()
-            && (!job.on_hardware() || !(1..=1000).contains(&q))
+        if let Some((scale, q)) = job.quality_point()
+            && (!job.on_hardware() || scale.trim().is_empty() || !(1..=1000).contains(&q))
         {
-            let why = "unconfirmed VideoToolbox hardware quality point";
+            let why = "unconfirmed hardware quality point";
             job.reject(why);
             return Err(why.into());
         }

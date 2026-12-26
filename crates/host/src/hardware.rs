@@ -338,8 +338,8 @@ impl HardwareJob for Job<'_> {
     fn on_hardware(&self) -> bool {
         self.opened.hardware
     }
-    fn vt_quality_permille(&self) -> Option<u16> {
-        self.opened.vt_quality_permille
+    fn quality_point(&self) -> Option<(&'static str, u16)> {
+        self.opened.vt_quality_permille.map(|q| ("VT quality", q))
     }
     fn bit_depth(&self) -> u8 {
         self.bit_depth
