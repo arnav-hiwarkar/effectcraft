@@ -40,6 +40,12 @@ impl Rate {
     }
 
     pub fn receipt(self, p: &Open) -> Value {
+        if let Some(target) = p.nvenc_cq {
+            return json!({
+                "mode":"vbr_cq", "nvenc_cq":target, "average_kbps":0,
+                "peak_kbps":target.peak_kbps, "buffer_kbits":target.peak_kbps, "driver_readback":false
+            });
+        }
         if let Some(qp) = p.hevc_cqp {
             return json!({
                 "mode":"cqp", "hevc_cqp":qp, "average_kbps":0, "peak_kbps":0,
@@ -99,13 +105,24 @@ pub(super) struct Install {
     pub trial: Trial,
     pub modes: Modes,
     pub mf_compact: bool,
-    pub mf_hold: Option<u64>,
+    pub hold_frames: Option<u64>,
     #[cfg(unix)]
     file: File,
     #[cfg(unix)]
     node: Option<String>,
     #[cfg(windows)]
     pub(super) program: super::windows::Program,
+}
+
+fn hold_length(api: &str, tuning: Option<&str>, reorder: bool) -> Result<Option<u64>> {
+    let Some((option, count)) = tuning.and_then(|s| s.split_once('=')) else { return Ok(None) };
+    match (api, option) {
+        ("mf", "--mf-hold") | ("vaapi", "--vaapi-hold") if !reorder => {}
+        (_, "--mf-hold" | "--vaapi-hold") => return Err(invalid("held movies require the selected API and zero B pictures")),
+        _ => return Ok(None),
+    }
+    let frames = count.parse::<u64>().ok().filter(|n| (2..=600).contains(n)).ok_or_else(|| invalid("invalid held movie length"))?;
+    Ok(Some(frames))
 }
 
 impl Install {
@@ -166,21 +183,20 @@ impl Install {
             _ => return Err(invalid("expected vbr or cbr for hardware bitrate control")),
         };
         let mf_b1 = api == "mf" && tuning == Some("--mf-b1");
+        let b1 = tuning.is_some_and(|arg| arg.starts_with("--encode-mode=b1-"));
         let reorder = match env::var("EFFECTCRAFT_HW_BFRAMES").as_deref() {
             Err(env::VarError::NotPresent) | Ok("1") if mf_b1 && matches!(rate, Rate::Vbr) => true,
-            Err(env::VarError::NotPresent) | Ok("0") if !mf_b1 => false,
+            Err(env::VarError::NotPresent) if b1 && matches!(rate, Rate::Vbr) => true,
+            Err(env::VarError::NotPresent) | Ok("0") if !mf_b1 && !b1 => false,
             Ok("1") if api != "mf" && matches!(rate, Rate::Vbr) => true,
             _ => return Err(invalid("expected 0 or 1 hardware B-frames, MF reordering requires the explicit VBR trial")),
         };
         let trial = Trial::parse(env::var_os("EFFECTCRAFT_NVENC_TRIAL").as_deref(), api, rate, reorder)?;
         let explicit_rate = env::var_os("EFFECTCRAFT_HW_RATE").is_some();
-        let mf_hold = match tuning.and_then(|s| s.strip_prefix("--mf-hold=")) {
-            Some(n) if api == "mf" => Some(n.parse::<u64>().ok().filter(|n| (2..=600).contains(n)).ok_or_else(|| invalid("invalid MF hold length"))?),
-            _ => None,
-        };
-        let mf_compact = api == "mf" && (tuning == Some("--mf-compact") || mf_hold.is_some());
+        let hold_frames = hold_length(api, tuning, reorder)?;
+        let mf_compact = api == "mf" && (tuning == Some("--mf-compact") || hold_frames.is_some());
         let (intel_trial, modes) = match tuning {
-            Some(_) if mf_compact || mf_b1 => (None, Modes::Bitrate),
+            Some(_) if mf_compact || mf_b1 || hold_frames.is_some() => (None, Modes::Bitrate),
             Some(arg) => {
                 if let Some(value) = arg.strip_prefix("--intel-tune=") {
                     (Some(super::intel::Trial::parse(value, api, intel, reorder)?), Modes::Bitrate)
@@ -200,7 +216,7 @@ impl Install {
             rate,
             modes,
             mf_compact,
-            mf_hold,
+            hold_frames,
             #[cfg(unix)]
             file,
             #[cfg(unix)]
@@ -208,6 +224,10 @@ impl Install {
             #[cfg(windows)]
             program,
         })
+    }
+
+    pub fn supports_cq(&self, codec: Codec) -> bool {
+        self.api == "nvenc" && codec == Codec::Hevc && matches!(self.modes, Modes::Default) && self.trial == Trial::Off && !self.reorder
     }
 
     pub fn forced_probe(&self) -> u64 {
@@ -224,16 +244,20 @@ impl Install {
         self.forced_probe() + 1 + DELAY
     }
 
-    fn probe_copies(&self) -> u64 {
-        self.preroll() - self.probe_inputs()
+    pub fn vaapi_loop(&self) -> bool {
+        self.modes.surface_probe() || (self.api == "vaapi" && self.hold_frames.is_some())
+    }
+
+    fn probe_copies(&self, p: &Open) -> u64 {
+        self.preroll() - self.probe_inputs(p)
     }
 
     // Compact MF sends the coloured markers before looping black.
-    // Clone modes instead duplicate their first (black) input.
-    pub fn probe_inputs(&self) -> u64 {
+    // Clone modes duplicate black. CQ repeats a textured input.
+    pub fn probe_inputs(&self, p: &Open) -> u64 {
         if self.mf_compact {
             self.forced_probe() + 2
-        } else if self.modes.clone_probe() {
+        } else if self.modes.clone_probe() || self.vaapi_loop() || p.nvenc_cq.is_some() {
             1
         } else {
             self.preroll()
@@ -275,24 +299,36 @@ impl Install {
             Profile::Main10 => "main10",
             _ => return Err(invalid("unsupported hardware profile")),
         };
-        self.modes.check(p.codec, p.hevc_cqp.is_some())?;
+        if p.nvenc_cq.is_some() {
+            if !self.supports_cq(p.codec) || trial != Trial::Off {
+                return Err(invalid("NVENC target quality conflicts with provider settings"));
+            }
+        } else {
+            self.modes.check(p.codec, p.hevc_cqp.is_some())?;
+        }
         let pixels = if p.bit_depth == 10 { "p010le" } else { "nv12" };
         // Fail when an installation cannot consume this format directly.
         c.args(["-noauto_conversion_filters", "-probesize", "32", "-analyzeduration", "1", "-f", "rawvideo", "-pixel_format", pixels]);
         c.args(["-video_size", &format!("{}x{}", p.width, p.height), "-framerate", &format!("{}/{}", p.rate[0], p.rate[1])]);
         c.args(["-i", "pipe:0", "-map", "0:v:0", "-fps_mode", "passthrough"]);
-        if self.mf_compact {
-            let start = self.probe_inputs() - 1;
-            let copies = self.probe_copies();
-            let mut filter = format!("hwupload,format=d3d11,loop=loop={copies}:size=1:start={start}");
-            if let Some(frames) = self.mf_hold {
+        if self.mf_compact || self.vaapi_loop() {
+            let start = self.probe_inputs(p) - 1;
+            let copies = self.probe_copies(p);
+            let upload = if self.mf_compact {
+                "hwupload,format=d3d11".to_string()
+            } else {
+                let queue = p.vaapi_queue.ok_or_else(|| invalid("missing VAAPI upload queue"))?;
+                format!("hwupload=extra_hw_frames={}", queue.extra)
+            };
+            let mut filter = format!("{upload},loop=loop={copies}:size=1:start={start}");
+            if let Some(frames) = self.hold_frames {
                 // EOF follows the first movie picture. Clone only that final
                 // uploaded surface, never the last black probe picture.
                 filter.push_str(&format!(",tpad=start_mode=clone:stop_mode=clone:stop={}", frames - 1));
             }
             c.arg("-vf").arg(filter);
-        } else if self.modes.clone_probe() {
-            let mut filter = format!("tpad=start={}:start_mode=clone:stop_mode=clone", self.probe_copies());
+        } else if self.modes.clone_probe() || p.nvenc_cq.is_some() {
+            let mut filter = format!("tpad=start={}:start_mode=clone:stop_mode=clone", self.probe_copies(p));
             if upload {
                 filter.push_str(",hwupload=extra_hw_frames=16");
             }
@@ -305,7 +341,9 @@ impl Install {
             c.args(["-vf", "hwupload=extra_hw_frames=16"]);
         }
         c.args(["-c:v", &format!("{codec}_{}", self.api), "-profile:v", profile, "-bf", if self.reorder { "1" } else { "0" }, "-g", &p.keyint.to_string()]);
-        if let Some(qp) = p.hevc_cqp {
+        if let Some(target) = p.nvenc_cq {
+            target.apply(&mut c);
+        } else if let Some(qp) = p.hevc_cqp {
             apply_cqp(&mut c, self.api, qp)?;
         } else {
             self.rate.apply(&mut c, self.api, p.bitrate_kbps);
@@ -318,7 +356,7 @@ impl Install {
         c.args(["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]);
         match self.api {
             "mf" => c.args(["-hw_encoding", "1"]),
-            "nvenc" if trial != Trial::Off => trial.apply(&mut c, p.codec),
+            "nvenc" if trial != Trial::Off => trial.apply(&mut c, p.codec, self.trial),
             "nvenc" if self.reorder => c.args(["-gpu", "0", "-forced-idr", "1", "-delay", "3", "-rc-lookahead", "0"]),
             "nvenc" => c.args(["-gpu", "0", "-forced-idr", "1", "-delay", "0", "-zerolatency", "1", "-rc-lookahead", "0"]),
             "qsv" if p.codec == Codec::H264 => c.args(["-async_depth", self.modes.qsv_depth(), "-forced_idr", "1", "-look_ahead", "0"]),
@@ -463,9 +501,9 @@ impl Encoder {
         let (send, output) = mpsc::sync_channel(install.preroll().max(outstanding) as usize);
         let started = Arc::new(AtomicU64::new(0));
         let writes = started.clone();
-        let inputs = install.probe_inputs();
-        let copies = install.probe_copies();
-        let held = install.mf_hold;
+        let inputs = install.probe_inputs(p);
+        let copies = install.probe_copies(p);
+        let held = install.hold_frames;
         thread::Builder::new().spawn(move || {
             for (ordinal, frame) in (1u64..).zip(frames) {
                 // Permit the loop's output only when its source write starts.
@@ -634,6 +672,51 @@ mod tests {
     }
 
     #[test]
+    fn malformed_packet_after_the_checked_prefix_beats_a_ready_write_without_consuming_the_tail() {
+        let header = b"#tb 0: 1/30\n#codec_id 0: h264\n#dimensions 0: 128x128\n0,0,0,1,3,0x000a0006\n1,1,1,1,3,0x000a0006\n";
+        let third = b"0,2,2,1,3,0x000a0006\n";
+        let exercise = |suffix: &[u8], payload: &[u8], kind| {
+            let meta = [header.as_slice(), suffix].concat();
+            let data = [&[1, 2, 3, 1, 2, 3][..], payload].concat();
+            let mut packets = Packets::new(meta.as_slice(), data.as_slice(), false);
+            let (reader, output) = mpsc::channel();
+            let (writer, written) = mpsc::channel();
+            let terminal = ReaderEnd::default();
+            for _ in 0..2 {
+                let packet = packets.next([128, 128], [30, 1], "h264");
+                assert!(!terminal.observe(&packet));
+                reader.send(packet).unwrap();
+            }
+            let failure = packets.next([128, 128], [30, 1], "h264");
+            assert!(terminal.observe(&failure));
+            reader.send(failure).unwrap();
+            writer.send(Ok(Some(vec![42]))).unwrap();
+            let by = Instant::now() + Duration::from_secs(1);
+            let mut pending = 0..1;
+            let err = probe_write(&written, &output, &terminal, by, &mut pending, |_, packet| {
+                assert_eq!(packet.pts, 0);
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), kind);
+            assert!(pending.is_empty());
+            assert_eq!(output.try_recv().unwrap().unwrap().unwrap().pts, 1);
+        };
+        exercise(&[], &[], io::ErrorKind::UnexpectedEof);
+        for cut in 1..third.len() {
+            exercise(&third[..cut], &[1, 2, 3], io::ErrorKind::InvalidData);
+        }
+        for cut in 0..3 {
+            exercise(third, &[1, 2, 3][..cut], io::ErrorKind::UnexpectedEof);
+        }
+        for bit in 0..24 {
+            let mut bytes = [1, 2, 3];
+            bytes[bit / 8] ^= 1 << (bit % 8);
+            exercise(third, &bytes, io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
     fn delayed_probe_checks_resume_in_order_and_leave_the_drain_tail_queued() {
         let (writer, written) = mpsc::channel();
         let (reader, output) = mpsc::channel();
@@ -689,6 +772,148 @@ mod matrix_tests {
     use crate::provider::{FORMATS, Surface};
 
     #[test]
+    fn cq_expands_only_the_static_prefix_and_keeps_the_movie_boundary() {
+        let install = Install {
+            modes: Modes::Default,
+            mf_compact: false,
+            hold_frames: None,
+            api: "nvenc",
+            rate: Rate::Vbr,
+            trial: Trial::Off,
+            intel_trial: None,
+            reorder: false,
+            file: File::open(std::env::current_exe().unwrap()).unwrap(),
+            node: None,
+        };
+        for (profile, depth) in [("main", 8), ("main10", 10)] {
+            let mut plan: Open = serde_json::from_value(json!({
+                "job":1,"device":"nvenc","codec":"hevc","profile":profile,"bit_depth":depth,
+                "width":3840,"height":2160,"rate":[30000,1001],"bitrate_kbps":0,"keyint":60,
+                "nvenc_cq":{"quality":19,"peak_kbps":35000},
+                "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[]
+            }))
+            .unwrap();
+            let cmd = install.command(&plan, Trial::Off).unwrap();
+            let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+            let arg = |key: &str| args.windows(2).find(|p| p[0] == key).map(|p| p[1]).unwrap();
+            let filter = arg("-vf");
+            let copies = filter.split(':').next().unwrap().strip_prefix("tpad=start=").unwrap().parse::<u64>().unwrap();
+            assert!(filter.contains("start_mode=clone"));
+            assert_eq!(install.probe_inputs(&plan), 1);
+            assert_eq!(copies + 1, install.preroll());
+            assert!(arg("-force_key_frames").contains(&format!("gte(n,{})", copies + 1)));
+            assert_eq!((arg("-rc"), arg("-cq"), arg("-b:v"), arg("-maxrate:v")), ("vbr", "19", "0", "35000k"));
+            assert!(!args.contains(&"-qp"));
+            plan.nvenc_cq = None;
+            plan.bitrate_kbps = 12000;
+            assert_eq!(install.probe_inputs(&plan), install.preroll());
+            assert!(!install.command(&plan, Trial::Off).unwrap().get_args().any(|s| s == "-vf"));
+        }
+    }
+
+    #[test]
+    fn vaapi_hold_expands_only_the_final_uploaded_picture_and_requires_an_exact_count() {
+        for count in ["0", "1", "601", "-1", "2,scale=1", "999999999999999999999"] {
+            assert!(hold_length("vaapi", Some(&format!("--vaapi-hold={count}")), false).is_err());
+        }
+        let arg = Some("--vaapi-hold=120");
+        assert!(hold_length("mf", arg, false).is_err());
+        assert!(hold_length("vaapi", arg, true).is_err());
+        assert!(hold_length("vaapi", Some("--mf-hold=120"), false).is_err());
+        for count in [2, 120, 600] {
+            let selector = format!("--vaapi-hold={count}");
+            let install = Install {
+                modes: Modes::Bitrate,
+                mf_compact: false,
+                hold_frames: hold_length("vaapi", Some(&selector), false).unwrap(),
+                api: "vaapi",
+                rate: Rate::Vbr,
+                trial: Trial::Off,
+                intel_trial: None,
+                reorder: false,
+                file: File::open(std::env::current_exe().unwrap()).unwrap(),
+                node: Some("/dev/dri/renderD128".into()),
+            };
+            for (codec, profile, depth) in FORMATS {
+                let mut plan: Open = serde_json::from_value(json!({
+                    "job":1,"device":"vaapi","codec":codec,"profile":profile,"bit_depth":depth,
+                    "width":3840,"height":2160,"rate":[30000,1001],"bitrate_kbps":12000,"keyint":60,
+                    "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[]
+                }))
+                .unwrap();
+                assert!(install.command(&plan, Trial::Off).is_err());
+                plan.vaapi_queue = crate::provider::vaapi::Queue::negotiate(&plan, false, Some(std::ffi::OsStr::new("2"))).unwrap();
+                let command = install.command(&plan, Trial::Off).unwrap();
+                let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+                let filter = args.windows(2).find(|p| p[0] == "-vf").unwrap()[1];
+                let mut stages = filter.split(',');
+                assert!(stages.next().unwrap().starts_with("hwupload="));
+                assert_eq!(install.probe_inputs(&plan), 1);
+                assert_eq!(stages.next().unwrap(), format!("loop=loop={}:size=1:start=0", install.preroll() - 1));
+                assert_eq!(stages.next().unwrap(), format!("tpad=start_mode=clone:stop_mode=clone:stop={}", count - 1));
+                assert!(stages.next().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn vaapi_surface_modes_loop_one_upload_and_bind_rate_to_profile() {
+        use crate::provider::vaapi::Queue;
+        for (preset, power) in [("lp1", "1"), ("std7", "0")] {
+            for control in ["cqp", "vbr"] {
+                let name = format!("surface-{preset}-{control}");
+                let modes = Modes::parse(&name, "vaapi", true, false, Rate::Vbr, false).unwrap();
+                let install = Install {
+                    modes,
+                    mf_compact: false,
+                    hold_frames: None,
+                    api: "vaapi",
+                    rate: Rate::Vbr,
+                    trial: Trial::Off,
+                    intel_trial: None,
+                    reorder: false,
+                    file: File::open(std::env::current_exe().unwrap()).unwrap(),
+                    node: Some("/dev/dri/renderD128".into()),
+                };
+                for (codec, profile, depth) in FORMATS {
+                    let fixed = control == "cqp";
+                    let mut plan: Open = serde_json::from_value(json!({
+                        "job":1,"device":"vaapi","codec":codec,"profile":profile,"bit_depth":depth,
+                        "width":1920,"height":1080,"rate":[30,1],"bitrate_kbps":if fixed {0} else {12000},
+                        "hevc_cqp":fixed.then_some(23),"keyint":60,
+                        "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
+                        "slots":[{"in":{"offset":0,"len":1},"out":{"offset":1,"len":4096}}]
+                    }))
+                    .unwrap();
+                    let len = plan.picture_len();
+                    plan.slots[0].input.len = len;
+                    plan.slots[0].out.offset = len;
+                    assert!(install.command(&plan, Trial::Off).is_err());
+                    plan.vaapi_queue = Queue::negotiate(&plan, false, Some(std::ffi::OsStr::new("2"))).unwrap();
+                    let allowed = !fixed || codec == Codec::Hevc;
+                    assert_eq!(plan.validate("vaapi", len + 4096).is_ok(), allowed);
+                    assert_eq!(modes.controls(codec).contains(&if fixed { "hevc_cqp" } else { "bitrate" }), allowed);
+                    let command = install.command(&plan, Trial::Off);
+                    assert_eq!(command.is_ok(), allowed);
+                    if let Ok(command) = command {
+                        let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+                        let arg = |key: &str| args.windows(2).find(|p| p[0] == key).unwrap()[1];
+                        let (upload, repeat) = arg("-vf").split_once(',').unwrap();
+                        assert!(upload.starts_with("hwupload=extra_hw_frames="));
+                        assert_eq!(repeat, format!("loop=loop={}:size=1:start=0", install.preroll() - 1));
+                        assert_eq!(install.probe_inputs(&plan), 1);
+                        assert_eq!(arg("-low_power"), power);
+                        assert_eq!(arg("-compression_level:v"), &preset[preset.len() - 1..]);
+                        assert_eq!(arg("-pixel_format"), if depth == 10 { "p010le" } else { "nv12" });
+                        assert_eq!(arg("-rc_mode"), if fixed { "CQP" } else { "VBR" });
+                        assert_eq!(modes.label().as_deref(), Some(name.as_str()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn advertised_modes_match_actual_commands_on_both_depths() {
         let mut cases = vec![("amf", "speed".to_string()), ("amf", "balanced".into()), ("amf", "quality".into())];
         for level in 1..=7 {
@@ -697,18 +922,19 @@ mod matrix_tests {
             }
         }
         for (api, preset) in cases {
-            for (prefix, mode) in [("", "vbr"), ("", "cqp"), ("clone-", "vbr"), ("clone-", "cqp")] {
+            for (prefix, mode) in [("", "vbr"), ("", "cqp"), ("clone-", "vbr"), ("clone-", "cqp"), ("b1-", "vbr")] {
                 let name = format!("{prefix}{preset}-{mode}");
-                let modes = Modes::parse(&name, api, api == "qsv", false, Rate::Vbr, false).unwrap();
+                let reorder = prefix == "b1-";
+                let modes = Modes::parse(&name, api, api == "qsv", reorder, Rate::Vbr, false).unwrap();
                 let install = Install {
                     modes,
                     mf_compact: false,
-                    mf_hold: None,
+                    hold_frames: None,
                     api,
                     rate: Rate::Vbr,
                     trial: Trial::Off,
                     intel_trial: None,
-                    reorder: false,
+                    reorder,
                     file: File::open(std::env::current_exe().unwrap()).unwrap(),
                     node: (api == "qsv").then(|| "/dev/dri/renderD128".into()),
                 };
@@ -739,17 +965,24 @@ mod matrix_tests {
                         let arg = |key: &str| args.windows(2).find(|p| p[0] == key).map(|p| p[1]);
                         assert_eq!(arg("-pixel_format"), Some(if matches!(Surface::for_depth(depth), Surface::P010le) { "p010le" } else { "nv12" }));
                         let filter = arg("-vf").unwrap_or_default();
-                        if prefix.is_empty() {
+                        if prefix != "clone-" {
                             assert!(!filter.contains("tpad"));
-                            assert_eq!(install.probe_inputs(), install.preroll());
+                            assert_eq!(install.probe_inputs(&plan), install.preroll());
                         } else {
                             let copies = filter.split(':').next().unwrap().strip_prefix("tpad=start=").unwrap().parse::<u64>().unwrap();
                             assert!(filter.contains("start_mode=clone"));
-                            assert_eq!(install.probe_inputs(), 1);
-                            assert_eq!(copies + install.probe_inputs(), install.preroll());
+                            assert_eq!(install.probe_inputs(&plan), 1);
+                            assert_eq!(copies + install.probe_inputs(&plan), install.preroll());
                         }
                         assert_eq!(filter.contains("hwupload"), api == "qsv");
-                        assert_eq!(arg("-bf"), Some("0"));
+                        assert_eq!(arg("-bf"), Some(if reorder { "1" } else { "0" }));
+                        if reorder {
+                            assert_eq!(arg("-avoid_negative_ts"), Some("disabled"));
+                            assert_eq!(install.preroll(), DELAY + 4);
+                            if api == "amf" {
+                                assert_eq!(arg("-usage"), Some("transcoding"));
+                            }
+                        }
                         assert_eq!(arg("-b:v"), Some(if fixed { "0" } else { "12000k" }));
                         assert_eq!(arg("-maxrate:v"), (!fixed).then_some("24000k"));
                         assert_eq!(arg("-bufsize:v"), arg("-maxrate:v"));
