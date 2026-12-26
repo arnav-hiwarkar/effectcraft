@@ -12,6 +12,12 @@ use crate::color::PxRect;
 /// A layer's pixels, kept until they are drawn.
 pub(crate) struct Source(pub Arc<Buf>);
 
+/// Writable pixels for an operation that needs no neighbours outside its clip.
+pub(crate) enum PointwisePixels<'a> {
+    Bytes(&'a mut [[u8; 4]]),
+    Floats(&'a mut [effectcraft_raster::Px]),
+}
+
 impl AsRef<Image> for Source {
     fn as_ref(&self) -> &Image {
         &self.0.img
@@ -241,6 +247,28 @@ impl Canvas {
             }
             img
         })
+    }
+
+    /// Keep a compact backing store for a pointwise pass over the same tile.
+    /// The returned rectangle locates the slice in canvas coordinates.
+    pub fn pointwise_pixels(&mut self, clip: Option<PxRect>) -> (PxRect, PointwisePixels<'_>) {
+        if self.window != clip {
+            self.expand_window();
+        }
+        self.draw_waiting(None);
+        let rect = self.window.unwrap_or(PxRect { x0: 0, y0: 0, x1: self.width, y1: self.height });
+        // Preserve the ordinary writable path's conversion for shared bases.
+        if self.shared.is_some() {
+            self.as_image();
+        }
+        let pixels = match self.px.as_deref_mut() {
+            Some(px) => PointwisePixels::Bytes(px),
+            None => {
+                let image = self.img.get_or_insert_with(|| Image::new(rect.x1 - rect.x0, rect.y1 - rect.y0));
+                PointwisePixels::Floats(&mut image.data)
+            }
+        };
+        (rect, pixels)
     }
 
     /// All that was drawn so far, if it is kept in bytes.
@@ -538,6 +566,52 @@ mod window_tests {
             for to in [Pack::Straight, Pack::Over([0.1, 0.3, 0.4]), Pack::Alpha] {
                 assert_eq!(render(true).pack_part(WINDOW, to), reference.packed(to));
             }
+        }
+    }
+
+    #[test]
+    fn pointwise_grade_over_a_feathered_edge_keeps_the_tile_and_its_global_origin() {
+        use crate::{NoFootage, RenderOpts, Renderer};
+        use effectcraft_color::Label;
+        use effectcraft_keyframe::{ShapePath, Value};
+        use effectcraft_project::{BitDepth, Comp, ItemKind, LayerSource, MaskMode, Project, Solid, build};
+        use effectcraft_time::{FrameRate, Tick};
+
+        let mut p = Project::default();
+        let mut comp = Comp::new(SIZE.0, SIZE.1, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+        let solid = Solid { color: [1.0; 3], width: SIZE.0, height: SIZE.1, pixel_aspect: 1.0 };
+        let item = p.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+        let mut grade = build::layer(&mut p, &comp, "Grade", LayerSource::Solid { item }, SIZE, None);
+        grade.switches.adjustment = true;
+        grade.switches.motion_blur = false;
+        let mut ids = build::Ids(&mut p.next_id);
+        let mut mask = build::mask(&mut ids, "Inset", ShapePath::rect([41.0, 51.0], 42.0, 33.0), MaskMode::Add, [255, 0, 0]);
+        mask.get_mut("feather").unwrap().value = Value::Vec2([5.0, 3.0]);
+        grade.props.sub_mut("masks").unwrap().children.push(mask.into());
+        let spec = effectcraft_effects::find("ec.color.brightnesscontrast").unwrap();
+        let mut fx = effectcraft_effects::instantiate(spec, &mut ids, spec.name, [SIZE.0 as f64, SIZE.1 as f64]);
+        fx.get_mut("brightness").unwrap().value = Value::Scalar(25.0);
+        grade.props.sub_mut("effects").unwrap().children.push(fx.into());
+        comp.layers.push(grade);
+        let id = p.add_item("Comp", Label::Red, None, ItemKind::Comp(comp.into()));
+        for (depth, levels) in [(BitDepth::Bpc8, Some(255.0)), (BitDepth::Bpc16, Some(32768.0)), (BitDepth::Bpc32, None)] {
+            p.settings.bit_depth = depth;
+            let cache = crate::LayerCache::default();
+            let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            r.cache = Some(&cache);
+            r.job = Some(1);
+            let ctx = r.eval_ctx(id, Tick::ZERO).unwrap();
+            let visible = r.visible_layers(&ctx);
+            let mut full = Canvas::new(SIZE.0, SIZE.1);
+            draw(&mut full, None, levels, false);
+            r.draw_visible(&ctx, &mut full, &visible, false, false);
+            let expected = full.finish_part(WINDOW);
+            let mut tile = Canvas::clipped(SIZE.0, SIZE.1, WINDOW);
+            draw(&mut tile, Some(WINDOW), levels, false);
+            let clipped = Renderer { clip: Some(WINDOW), ..r };
+            clipped.draw_visible(&ctx, &mut tile, &visible, false, false);
+            assert_eq!(tile.window, Some(WINDOW));
+            assert_eq!(tile.finish_part(WINDOW), expected);
         }
     }
 
