@@ -13,6 +13,7 @@ struct Trial {
     setting: Setting,
     samples: Vec<Observation>,
     wall: Duration,
+    cold_input: Duration,
     encode_us: u64,
 }
 
@@ -26,6 +27,8 @@ pub struct Profile<'a> {
     trials: Vec<Trial>,
     /// Cost of all trials, separate from any later export deadline.
     pub elapsed: Duration,
+    /// Actual encoder submissions served by the first trial's reference cache.
+    pub shared_frames: u64,
 }
 
 impl Profile<'_> {
@@ -69,14 +72,16 @@ impl Profile<'_> {
             curves.push(ShotCurve { frames: start..cap.end, alternatives: vec![point] });
             start = cap.end;
         }
-        let overhead = trial.wall.saturating_sub(Duration::from_micros(work)).max(Duration::from_micros(1));
+        // A future delivery needs its own inputs. Restore setup and render
+        // busy time to the warm trial, without assuming encoder overlap.
+        let overhead = trial.wall.saturating_sub(Duration::from_micros(work)).checked_add(trial.cold_input)?.max(Duration::from_micros(1));
         Some(Forecast { setting: trial.setting, issued, expires, curves, overhead, margin })
     }
 }
 
-/// Measure all three presets privately beside the intended output. This costs
-/// three independent renders, encodes and full decodes. Use only when that
-/// cost is justified separately. No trial is published to the requested path.
+/// Render and pack once, then measure three independent encodes and full
+/// decodes privately beside the intended output. Later trials reuse only
+/// the first audited inputs. No trial is published to the requested path.
 /// Supply the most restrictive class present anywhere in the movie.
 pub async fn calibrate_async<'a>(
     source: &'a Job<'a>,
@@ -118,10 +123,14 @@ pub async fn calibrate_async<'a>(
     let limits = vec![u8::MAX; groups.len()];
     let destination = fresh_path(source.path).map_err(Status::Failed)?;
     let mut trials = Vec::new();
+    run.remaining(source)?;
+    let setup = Instant::now();
+    let pictures = Pictures::new(source, cache_bytes, true).ok_or_else(unsupported)?;
+    let setup_time = setup.elapsed();
+    let mut cold_input = None;
     for preset in [H264Preset::Speed, H264Preset::Balanced, H264Preset::Quality] {
         run.remaining(source)?;
         let before = Instant::now();
-        let pictures = Pictures::new(source, cache_bytes, true).ok_or_else(unsupported)?;
         let scratch = Stage::new(&destination).map_err(Status::Failed)?;
         let output = OutputModule { h264_preset: preset, ..source.output.clone() };
         let options = JobOptions {
@@ -138,14 +147,26 @@ pub async fn calibrate_async<'a>(
         let review =
             Review { floors: &floors, groups: &groups, budget: Budget { max_bits: u64::MAX, max_encode_us: u64::MAX }, limits: &limits, previous: None };
         let receipt = run.export(trials.len(), pass, &target, None, Some(&pictures), Some(review)).await?;
+        let wall = before.elapsed();
         let encode = receipt.report.timing.encode_seconds.ok_or_else(unsupported)?;
+        // The first trial's wall already includes rendering. Setup was
+        // measured outside the loop and must be priced for every preset.
+        let charge = match cold_input {
+            Some(cost) => cost,
+            None => {
+                let render = Duration::try_from_secs_f64(receipt.report.timing.render_seconds).map_err(|_| unsupported())?;
+                cold_input = Some(setup_time.saturating_add(render));
+                setup_time
+            }
+        };
         trials.push(Trial {
             setting: Setting::read(&output).ok_or_else(unsupported)?,
             samples: receipt.observations,
-            wall: before.elapsed(),
+            wall,
+            cold_input: charge,
             encode_us: (encode * 1_000_000.0).ceil() as u64,
         });
     }
     run.remaining(source)?;
-    Ok(Profile { source, started, groups, trials, elapsed: started.elapsed() })
+    Ok(Profile { source, started, groups, trials, elapsed: started.elapsed(), shared_frames: pictures.hits() })
 }

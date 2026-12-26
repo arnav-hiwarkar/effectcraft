@@ -396,6 +396,7 @@ fn measured_profiles_stay_private_and_cannot_cross_rate_or_expiry() -> std::io::
     let margin = Duration::from_millis(1);
     let audit = super::Audit { cache_bytes: 1 << 20, max_error: &[255] };
     let profile = block_on(calibrate_async(&source, Class::Background, audit.cache_bytes, WINDOW, &cancel)).unwrap();
+    assert_eq!(profile.shared_frames, 2 * settings.frame_count(project.comp(id).unwrap()));
     assert!(dir.path().read_dir()?.next().is_none());
     for (module, valid_for) in [(&changed, WINDOW), (&output, Duration::ZERO)] {
         let candidate = job(module);

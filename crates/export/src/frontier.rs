@@ -178,6 +178,7 @@ impl Run<'_> {
         // Opening the staging directory can itself consume the available slack.
         self.admit(&job, pass.estimate, expires)?;
         let mut interrupted = None;
+        let warm = pictures.is_some_and(|p| p.ready());
         let before = pictures.map_or(0, |p| p.hits());
         let result = crate::export_with_setup(
             &job,
@@ -209,7 +210,11 @@ impl Run<'_> {
         }
         self.remaining(&job)?;
         stage.validate(&job, &report).map_err(Status::Failed)?;
+        let shared_frames = pictures.map_or(0, |p| p.hits().saturating_sub(before));
         let observations = if let Some(review) = review {
+            if warm && shared_frames != report.frames {
+                return Err(Status::Failed(invalid("audited pass did not consume the complete reference cache")));
+            }
             let references = pictures.ok_or_else(|| Status::Failed(invalid("missing preview cache")))?;
             let measured = review.inspect(self, &job, &report, references)?;
             self.remaining(&job)?;
@@ -229,7 +234,6 @@ impl Run<'_> {
         self.remaining(&job)?;
         fs::hard_link(&stage.movie, destination).map_err(|e| Status::Failed(io(e)))?;
         let elapsed = self.start.elapsed();
-        let shared_frames = pictures.map_or(0, |p| p.hits().saturating_sub(before));
         Ok(Publication { index, report, shared_frames, observations, elapsed })
     }
 
