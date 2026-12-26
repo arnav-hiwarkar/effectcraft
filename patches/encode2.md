@@ -6,3 +6,7 @@ Round 3+4 lab (in flight): L split lower-bound (3.4λ/child+15.9λ), E intra chr
 rav1e oracle in same run: speeds 6/8/10 x quant 60/100/140/180, ms/fr+bytes+ffmpeg PSNR y/u/v. Ship bar: >=1.5x wall at BD<=+2%.
 Next: read lab, pick winners -> whole-export bench vs 10wh/all; Astra prove-wrong on L/E; then VP9/H264 preset ladder check.
 - Astra via astra.sh failed: gpt-6.3-astra model_not_found on ChatGPT account (log lanes/encode2-astra.log); prove-wrong rerun via Opus 5.6 medium claude CLI.
+- Lab run 51940361078, cards done first: L exact same bytes 1.09-1.11x, E same bytes ~1.00-1.02x, LE same bytes 1.09-1.13x. B 1.16-1.25x size~same, C 1.32-1.44x size -1.1..+0.4%. G (good-enough motion) 1.33-1.83x, size +3.8/+0.5/-1.9% QP40/90/150, PSNRy -0.15/-0.14/-0.06. H 1.02-1.05x, N ~1.00x, T 1.03-1.06x. Combo LETGHNBC 2.51/2.00/1.78x, size +4.4/+2.3/-0.6%, PSNRy -0.20/-0.12/-0.08. Motion search is the sink.
+- rav1e oracle cards: s10 133-157ms/fr, s8 252-361, s6 471-609 vs craft 56-94ms/fr; s10 bytes far larger at q60-140. rav1e is SLOWER than current craft AV1 here (PSNR lines missing: ffmpeg psnr grep failed, fix -f av1). Negative result stands on speed+size.
+- Opus prove-wrong: Claude 5h limit, resets 11:30 UTC. Astra codex: model_not_found.
+- Next: other scenes; tune G threshold (0.5/1/2 per px), combo variants (drop C, B-only); whole-export verify winner; fix rav1e PSNR.
