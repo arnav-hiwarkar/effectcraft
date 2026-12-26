@@ -769,59 +769,101 @@ pub fn render_size(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, s: f64) -
 /// [`render`], only the part of the layer inside `clip` (layer space; the part the output shows,
 /// see `Renderer::raster_clip`).
 pub fn render_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, s: f64, clip: Option<kurbo::Rect>) -> Buf {
+    prepare_in(ctx, layer, contents, s, clip).render()
+}
+
+pub(crate) struct Resolved(Vec<(Draw, Vec<BezPath>, kurbo::Rect)>);
+
+pub(crate) fn prepare_in(
+    ctx: &EvalCtx,
+    layer: &Layer,
+    contents: &PropGroup,
+    s: f64,
+    clip: Option<kurbo::Rect>,
+) -> crate::layers::content::Plan<Resolved> {
+    use crate::layers::content::Plan;
+
     let mut arena = Vec::new();
     let (draws, _) = collect(ctx, layer, contents, &mut arena);
     // Bottom-most draw first.
-    let resolved: Vec<(&Draw, Vec<BezPath>, kurbo::Rect)> = draws
-        .iter()
+    let resolved: Vec<_> = draws
+        .into_iter()
         .rev()
         .filter(|d| d.opacity > 0.0)
-        .filter_map(|d| {
+        .filter_map(|mut d| {
             let paths: Vec<BezPath> = d.slots.iter().map(|&i| arena[i].clone()).filter(|p| !p.elements().is_empty()).collect();
-            let b = draw_bounds(d, &paths)?;
+            let b = draw_bounds(&d, &paths)?;
+            d.slots = Vec::new();
             Some((d, paths, b))
         })
         .collect();
-    let Some(b) = resolved.iter().map(|r| r.2).reduce(|a, b| a.union(b)) else { return Buf { img: Image::new(1, 1), offset: [0.0, 0.0], scale: s } };
+    let Some(b) = resolved.iter().map(|r| r.2).reduce(|a, b| a.union(b)) else { return Plan::empty(s) };
     // Keep buffers sane for runaway geometry.
     let b = b.intersect(kurbo::Rect::new(-20000.0, -20000.0, 20000.0, 20000.0));
-    let Some((w, h, offset)) = crate::text::raster_window(b, s, clip) else { return Buf { img: Image::new(1, 1), offset: [0.0, 0.0], scale: s } };
-    let m = Mat3::translate(vec2(offset[0], offset[1])) * Mat3::scale(vec2(s, s));
-    let px_rect = |r: kurbo::Rect| -> Option<PxRect> {
-        let x0 = (r.x0 * s + offset[0]).floor().max(0.0);
-        let y0 = (r.y0 * s + offset[1]).floor().max(0.0);
-        let x1 = (r.x1 * s + offset[0]).ceil().min(w as f64);
-        let y1 = (r.y1 * s + offset[1]).ceil().min(h as f64);
-        (x1 > x0 && y1 > y0).then_some(PxRect { x0: x0 as u32, y0: y0 as u32, w: (x1 - x0) as u32, h: (y1 - y0) as u32 })
-    };
-    let jobs: Vec<(&Draw, &[BezPath], PxRect)> = resolved.iter().filter_map(|(d, p, b)| Some((*d, p.as_slice(), px_rect(*b)?))).collect();
-    let mut img = Image::new(w, h);
-    let mut i = 0;
-    while i < jobs.len() {
-        // Next batch: as many draws as fit the pixel budget (at least one).
-        let mut j = i;
-        let mut px = 0usize;
-        while j < jobs.len() && (j == i || px + jobs[j].2.w as usize * jobs[j].2.h as usize <= BATCH_PIXELS) {
-            px += jobs[j].2.w as usize * jobs[j].2.h as usize;
-            j += 1;
+    let Some(window) = crate::text::raster_window(b, s, clip) else { return Plan::empty(s) };
+    Plan::new(Resolved(resolved), window, s)
+}
+
+impl crate::layers::content::Artwork for Resolved {
+    fn estimated_bytes(&self) -> usize {
+        use std::mem::size_of_val;
+
+        let dash = |style: &StrokeStyle| style.dash.as_ref().map_or(0, |(d, _)| size_of_val(d.as_slice()));
+        let mut bytes = size_of_val(self.0.as_slice());
+        for (draw, paths, _) in &self.0 {
+            bytes = bytes.saturating_add(size_of_val(paths.as_slice()));
+            for path in paths {
+                bytes = bytes.saturating_add(size_of_val(path.elements()));
+            }
+            bytes = bytes.saturating_add(match &draw.paint {
+                Paint::Fill { .. } => 0,
+                Paint::Stroke { style, .. } => dash(style),
+                Paint::Gradient { g, stroke, .. } => {
+                    size_of_val(g.colors.as_slice()) + size_of_val(g.opacities.as_slice()) + stroke.as_ref().map_or(0, dash)
+                }
+            });
         }
-        let covs: Vec<Mask> = jobs[i..j].par_iter().map(|(d, paths, r)| draw_coverage(d, paths, &m, *r)).collect();
-        for ((d, _, r), cov) in jobs[i..j].iter().zip(&covs) {
-            match &d.paint {
-                Paint::Fill { color, .. } | Paint::Stroke { color, .. } => paint(&mut img, *r, cov, d.opacity, d.blend, |_, _| *color),
-                Paint::Gradient { g, radial, start, end, highlight, .. } => {
-                    let to_local = (m * d.xf).inverse().unwrap_or(Mat3::IDENTITY);
-                    let ramp = GradientRamp::new(*radial, *start, *end, *highlight);
-                    paint(&mut img, *r, cov, d.opacity, d.blend, |x, y| {
-                        let p = to_local.apply(vec2(x as f64 + 0.5, y as f64 + 0.5));
-                        g.sample(ramp.t(p.x, p.y))
-                    });
+        bytes
+    }
+
+    fn paint(self, [w, h]: [u32; 2], offset: [f64; 2], s: f64) -> Image {
+        let m = Mat3::translate(vec2(offset[0], offset[1])) * Mat3::scale(vec2(s, s));
+        let px_rect = |r: kurbo::Rect| -> Option<PxRect> {
+            let x0 = (r.x0 * s + offset[0]).floor().max(0.0);
+            let y0 = (r.y0 * s + offset[1]).floor().max(0.0);
+            let x1 = (r.x1 * s + offset[0]).ceil().min(w as f64);
+            let y1 = (r.y1 * s + offset[1]).ceil().min(h as f64);
+            (x1 > x0 && y1 > y0).then_some(PxRect { x0: x0 as u32, y0: y0 as u32, w: (x1 - x0) as u32, h: (y1 - y0) as u32 })
+        };
+        let jobs: Vec<(&Draw, &[BezPath], PxRect)> = self.0.iter().filter_map(|(d, p, b)| Some((d, p.as_slice(), px_rect(*b)?))).collect();
+        let mut img = Image::new(w, h);
+        let mut i = 0;
+        while i < jobs.len() {
+            // Next batch: as many draws as fit the pixel budget (at least one).
+            let mut j = i;
+            let mut px = 0usize;
+            while j < jobs.len() && (j == i || px + jobs[j].2.w as usize * jobs[j].2.h as usize <= BATCH_PIXELS) {
+                px += jobs[j].2.w as usize * jobs[j].2.h as usize;
+                j += 1;
+            }
+            let covs: Vec<Mask> = jobs[i..j].par_iter().map(|(d, paths, r)| draw_coverage(d, paths, &m, *r)).collect();
+            for ((d, _, r), cov) in jobs[i..j].iter().zip(&covs) {
+                match &d.paint {
+                    Paint::Fill { color, .. } | Paint::Stroke { color, .. } => paint(&mut img, *r, cov, d.opacity, d.blend, |_, _| *color),
+                    Paint::Gradient { g, radial, start, end, highlight, .. } => {
+                        let to_local = (m * d.xf).inverse().unwrap_or(Mat3::IDENTITY);
+                        let ramp = GradientRamp::new(*radial, *start, *end, *highlight);
+                        paint(&mut img, *r, cov, d.opacity, d.blend, |x, y| {
+                            let p = to_local.apply(vec2(x as f64 + 0.5, y as f64 + 0.5));
+                            g.sample(ramp.t(p.x, p.y))
+                        });
+                    }
                 }
             }
+            i = j;
         }
-        i = j;
+        img
     }
-    Buf { img, offset, scale: s }
 }
 
 #[cfg(test)]

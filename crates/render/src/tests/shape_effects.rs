@@ -427,6 +427,36 @@ fn collapsed_shape_effect_motion_keeps_non_cancelling_blur_with_a_shared_cache()
     }
 }
 
+#[test]
+fn paired_samples_restart_from_the_same_translucent_backdrop() {
+    let (project, comp_id, time) = paired_motion_scene(-1.0);
+    let renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+    let ctx = renderer.eval_ctx(comp_id, time).unwrap();
+    let precomp = &ctx.comp.layers[0];
+    let collapsed = renderer.collapsed(&ctx, precomp).unwrap();
+    let (nested, at) = renderer.collapse_into(&ctx, precomp, &collapsed, 1.0).unwrap();
+    let layer = &at.comp.layers[0];
+    assert!(nested.paired_effect_motion(&at, layer));
+    let base = Image::filled(ctx.comp.width, ctx.comp.height, [0.17, 0.24, 0.35, 0.47]);
+    let mut expected = Image::new(base.width, base.height);
+    nested
+        .sample_paired_effect_motion(&at, layer, |sample, when, weight| {
+            let mut fresh = base.clone();
+            sample.draw_layer(when, layer, &mut fresh, false);
+            for (dst, src) in expected.data.iter_mut().zip(fresh.data) {
+                for c in 0..4 {
+                    dst[c] += src[c] * weight;
+                }
+            }
+            Some(())
+        })
+        .unwrap();
+    let mut actual = base;
+    nested.draw_layer(&at, layer, &mut actual, false);
+    assert!(expected.get(100, 50)[3] > expected.get(0, 0)[3]);
+    assert_eq!(actual, expected);
+}
+
 /// Original adaptive-density fixture: the child crosses 100 pixels; the parent barely moves, or cancels its
 /// geometry while the child crosses a clamped composition-space effect field.
 fn paired_density_scene(cancel: bool) -> (Project, ItemId, Tick) {

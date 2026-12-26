@@ -19,6 +19,7 @@ var selectorValue = [100, 100, 100];
 // Request ops (must match runtime.rs).
 var __COMP = 0, __COMPNAME = 1, __LAYER = 2, __LINFO = 3, __CHILD = 4, __PINFO = 5, __VALUE = 6, __XFORM = 7, __RECT = 8, __MARKERS = 9, __DOC = 10;
 var __FOOT = 11, __FDATA = 12, __SAMPLE = 13, __PROJ = 14, __SOURCE = 15, __ANCESTOR = 16, __DOCLAYOUT = 17, __SRCTIME = 18;
+var __PKEY = 19, __PTIME = 20, __PNEAREST = 21;
 
 // `ev` numbers the evaluation: a run again after the host answered some requests (a retry) has the
 // same one, where a later evaluation has another.
@@ -929,21 +930,21 @@ function __avg(vals) {
 
 function __loop(p, out, type, n, dur) {
   type = type === undefined ? 'cycle' : String(type).toLowerCase();
-  var times = p.__info[4], N = times.length, t = time;
+  var N = p.numKeys, t = time;
   if (N === 0) return p.value;
   var tStart, tEnd, h = 1e-3, k, ph;
   if (out) {
-    tEnd = times[N - 1];
+    tEnd = p.__keyTime(N - 1);
     if (t <= tEnd) return p.value;
     if (dur !== undefined && dur > 0) tStart = tEnd - dur;
-    else if (n > 0 && N - 1 - n >= 0) tStart = times[N - 1 - n];
-    else tStart = times[0];
+    else if (n > 0 && N - 1 - n >= 0) tStart = p.__keyTime(N - 1 - n);
+    else tStart = p.__keyTime(0);
   } else {
-    tStart = times[0];
+    tStart = p.__keyTime(0);
     if (t >= tStart) return p.value;
     if (dur !== undefined && dur > 0) tEnd = tStart + dur;
-    else if (n > 0 && n < N) tEnd = times[n];
-    else tEnd = times[N - 1];
+    else if (n > 0 && n < N) tEnd = p.__keyTime(n);
+    else tEnd = p.__keyTime(N - 1);
   }
   var d = tEnd - tStart;
   if (type === 'continue') {
@@ -976,7 +977,22 @@ Prop.prototype = {
   get __info() { return this.__i || (this.__i = __h(__PINFO, this.__c, this.__l, this.__p)); },
   get name() { return this.__info[0]; },
   get __uid() { return this.__info[1]; },
-  get numKeys() { return this.__info[4].length; },
+  // A shared property has just its key count here. Detached histories
+  // already carry the two arrays. Cache reads only on this property.
+  get numKeys() {
+    var keys = this.__info[4];
+    return typeof keys === 'number' ? keys : keys.length;
+  },
+  get __keyTimes() {
+    var info = this.__info;
+    if (typeof info[4] !== 'number') return info[4];
+    return info.__times || (info.__times = __h(__PKEY, this.__c, this.__l, this.__p, 0));
+  },
+  __keyTime: function (i) {
+    // Keep array property coercion for non-numeric loop arguments.
+    if (typeof this.__info[4] !== 'number' || !Number.isInteger(i)) return this.__keyTimes[i];
+    return __h(__PTIME, this.__c, this.__l, this.__p, i);
+  },
   get propertyIndex() { return this.__info[7]; },
   get matchName() { return this.__info[8]; },
   propertyGroup: function (n) { return __ancestor(this.__c, this.__l, this.__p, n); },
@@ -1004,13 +1020,20 @@ Prop.prototype = {
   speedAtTime: function (t) { return length(this.velocityAtTime(t)); },
   get speed() { return this.speedAtTime(time); },
   key: function (n) {
-    var info = this.__info, N = info[4].length;
+    var info = this.__info, N = this.numKeys;
     if (!(n >= 1 && n <= N)) __err('Key index ' + n + ' out of range (property has ' + N + ' keys)');
     n = Math.floor(n);
-    return { time: info[4][n - 1], value: this.__wrap(info[5][n - 1]), index: n };
+    if (typeof info[4] !== 'number') return { time: info[4][n - 1], value: this.__wrap(info[5][n - 1]), index: n };
+    var keys = info[5] || (info[5] = Object.create(null));
+    var pair = keys[n] || (keys[n] = __h(__PKEY, this.__c, this.__l, this.__p, n));
+    return { time: pair[0], value: this.__wrap(pair[1]), index: n };
   },
   nearestKey: function (t) {
-    var times = this.__info[4];
+    if (typeof t === 'number' && typeof this.__info[4] === 'number') {
+      var index = __h(__PNEAREST, this.__c, this.__l, this.__p, t);
+      if (index !== null) return this.key(index);
+    }
+    var times = this.__keyTimes;
     if (times.length === 0) __err('Property has no keyframes');
     var best = 0;
     for (var i = 1; i < times.length; i++) if (Math.abs(times[i] - t) < Math.abs(times[best] - t)) best = i;
