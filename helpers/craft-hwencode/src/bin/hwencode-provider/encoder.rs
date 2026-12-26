@@ -11,11 +11,58 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use craft_hwencode::{Codec, Profile};
+use serde_json::{Value, json};
+
 use super::packets::Packets;
 use super::{DELAY, Open, PREROLL, Result, invalid};
 
+#[derive(Clone, Copy)]
+pub(super) enum Rate {
+    Vbr,
+    Cbr,
+}
+
+impl Rate {
+    fn peak(self, target: u32) -> u32 {
+        // Open bounds the target to 500,000 kbit/s.
+        match self {
+            Self::Vbr => target * 2,
+            Self::Cbr => target,
+        }
+    }
+
+    pub fn receipt(self, p: &Open) -> Value {
+        let peak = self.peak(p.bitrate_kbps);
+        json!({
+            "mode":match self { Self::Cbr => "cbr", Self::Vbr => "vbr" },
+            "average_kbps":p.bitrate_kbps, "peak_kbps":peak,
+            "buffer_kbits":peak, "driver_readback":false
+        })
+    }
+
+    fn apply(self, c: &mut Command, api: &str, target: u32) {
+        let avg = format!("{target}k");
+        let peak = format!("{}k", self.peak(target));
+        c.args(["-b:v", &avg, "-maxrate:v", &peak, "-bufsize:v", &peak]);
+        if matches!(self, Self::Cbr) {
+            c.args(["-minrate:v", &avg]);
+        }
+        match (api, self) {
+            ("nvenc", Self::Vbr) => c.args(["-rc", "vbr"]),
+            ("amf", Self::Vbr) => c.args(["-rc", "vbr_peak"]),
+            ("nvenc" | "amf", Self::Cbr) => c.args(["-rc", "cbr"]),
+            ("vaapi", Self::Vbr) => c.args(["-rc_mode", "VBR"]),
+            ("vaapi", Self::Cbr) => c.args(["-rc_mode", "CBR"]),
+            // QSV selects CBR for equal target and peak, VBR otherwise.
+            _ => c,
+        };
+    }
+}
+
 pub(super) struct Install {
     pub api: &'static str,
+    pub rate: Rate,
     file: File,
     node: Option<String>,
 }
@@ -58,10 +105,15 @@ impl Install {
         if &magic != b"\x7fELF" || (before.dev(), before.ino(), before.mode()) != (after.dev(), after.ino(), after.mode()) {
             return Err(invalid("expected an unchanged native executable"));
         }
-        Ok(Self { api, file, node })
+        let rate = match env::var("EFFECTCRAFT_HW_RATE").as_deref() {
+            Err(env::VarError::NotPresent) | Ok("vbr") => Rate::Vbr,
+            Ok("cbr") => Rate::Cbr,
+            _ => return Err(invalid("expected vbr or cbr for hardware bitrate control")),
+        };
+        Ok(Self { api, file, node, rate })
     }
 
-    fn command(&self, p: &Open) -> Command {
+    fn command(&self, p: &Open) -> Result<Command> {
         // Keep this exact descriptor open across spawn. No shell, search,
         // inherited loader settings, plugins, user arguments or file output.
         let mut c = Command::new(format!("/proc/self/fd/{}", self.file.as_raw_fd()));
@@ -75,23 +127,38 @@ impl Install {
             };
             c.args(["-init_hw_device", &device, "-filter_hw_device", "hw"]);
         }
-        c.args(["-probesize", "32", "-analyzeduration", "1", "-f", "rawvideo", "-pixel_format", "yuv420p"]);
+        let codec = p.codec_name();
+        let profile = match p.profile {
+            Profile::High => "high",
+            Profile::Main => "main",
+            Profile::Main10 => "main10",
+            _ => return Err(invalid("unsupported hardware profile")),
+        };
+        let pixels = if p.bit_depth == 10 { "p010le" } else { "nv12" };
+        // Fail when an installation cannot consume this format directly.
+        c.args(["-noauto_conversion_filters", "-probesize", "32", "-analyzeduration", "1", "-f", "rawvideo", "-pixel_format", pixels]);
         c.args(["-video_size", &format!("{}x{}", p.width, p.height), "-framerate", &format!("{}/{}", p.rate[0], p.rate[1])]);
-        c.args(["-i", "pipe:0", "-map", "0:v:0", "-fps_mode", "passthrough", "-vf"]);
-        c.arg(if self.node.is_some() { "format=nv12,hwupload=extra_hw_frames=16" } else { "format=nv12" });
-        c.args(["-c:v", &format!("h264_{}", self.api), "-profile:v", "high", "-bf", "0"]);
-        c.args(["-g", &p.keyint.to_string(), "-b:v", &format!("{}k", p.bitrate_kbps)]);
-        c.args(["-force_key_frames", &format!("expr:eq(n,{PREROLL})")]);
+        c.args(["-i", "pipe:0", "-map", "0:v:0", "-fps_mode", "passthrough"]);
+        if self.node.is_some() {
+            c.args(["-vf", "hwupload=extra_hw_frames=16"]);
+        }
+        c.args(["-c:v", &format!("{codec}_{}", self.api), "-profile:v", profile, "-bf", "0", "-g", &p.keyint.to_string()]);
+        self.rate.apply(&mut c, self.api, p.bitrate_kbps);
+        // Exercise forced intra behavior during probe, at movie start and
+        // every movie GOP. Validate actual IDR NALs independently.
+        let force = format!("expr:eq(n,1)+gte(n,{PREROLL})*eq(mod(n-{PREROLL},{}),0)", p.keyint);
+        c.args(["-force_key_frames", &force]);
         c.args(["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]);
         match self.api {
             "nvenc" => c.args(["-gpu", "0", "-forced-idr", "1", "-delay", "0", "-zerolatency", "1", "-rc-lookahead", "0"]),
-            "qsv" => c.args(["-async_depth", "1", "-forced_idr", "1", "-look_ahead", "0"]),
+            "qsv" if p.codec == Codec::H264 => c.args(["-async_depth", "1", "-forced_idr", "1", "-look_ahead", "0"]),
+            "qsv" => c.args(["-async_depth", "1", "-forced_idr", "1"]),
             "amf" => c.args(["-usage", "lowlatency"]),
             _ => c.args(["-async_depth", "1"]),
         };
-        c.args(["-f", "tee", "[f=framecrc:flush_packets=1]pipe:2|[f=h264:flush_packets=1]pipe:1"]);
+        c.args(["-f", "tee", &format!("[f=framecrc:flush_packets=1]pipe:2|[f={codec}:flush_packets=1]pipe:1")]);
         c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        c
+        Ok(c)
     }
 }
 
@@ -128,7 +195,7 @@ fn receive(rx: &Receiver<Output>, by: Instant) -> Output {
 
 impl Encoder {
     pub fn start(install: &Install, p: &Open) -> Result<Self> {
-        let mut child = Guard(install.command(p).spawn()?);
+        let mut child = Guard(install.command(p)?.spawn()?);
         let mut stdin = child.0.stdin.take().ok_or_else(|| invalid("missing picture pipe"))?;
         let stdout = child.0.stdout.take().ok_or_else(|| invalid("missing packet pipe"))?;
         let stderr = child.0.stderr.take().ok_or_else(|| invalid("missing timing pipe"))?;
@@ -153,12 +220,12 @@ impl Encoder {
             drop(stdin);
             let _ = ack.send(Ok(None));
         })?;
-        let (size, rate) = ([p.width, p.height], p.rate);
+        let (size, rate, codec) = ([p.width, p.height], p.rate, p.codec_name());
         thread::Builder::new().spawn(move || {
             let mut stream = Packets::new(BufReader::new(stderr), stdout);
             let mut count = 0;
             loop {
-                let mut next = stream.next(size, rate);
+                let mut next = stream.next(size, rate, codec);
                 if matches!(next, Ok(Some(_))) {
                     count += 1;
                     if count > started.load(Ordering::Acquire) {

@@ -1,6 +1,9 @@
+mod annex;
 mod avc;
 mod encoder;
+mod hevc;
 mod packets;
+mod picture;
 
 use std::fs::File;
 use std::io::{self, BufRead, Read, Result, Write};
@@ -11,8 +14,8 @@ use craft_hwencode::{Codec, Colour, Profile, Range};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use avc::Headers;
 use encoder::{Encoder, Install};
+use picture::Picture;
 
 const PREROLL: u64 = 8;
 const DELAY: u64 = 8;
@@ -64,6 +67,8 @@ struct Open {
     device: String,
     codec: Codec,
     profile: Profile,
+    #[serde(default = "eight")]
+    bit_depth: u8,
     width: u32,
     height: u32,
     rate: [u32; 2],
@@ -73,11 +78,29 @@ struct Open {
     slots: Vec<Slot>,
 }
 
+fn eight() -> u8 {
+    8
+}
+
+const FORMATS: [(Codec, Profile, u8); 3] = [
+    (Codec::H264, Profile::High, 8),
+    (Codec::Hevc, Profile::Main, 8),
+    (Codec::Hevc, Profile::Main10, 10),
+];
+
 impl Open {
+    fn codec_name(&self) -> &'static str {
+        if self.codec == Codec::Hevc { "hevc" } else { "h264" }
+    }
+
+    fn sample_bytes(&self) -> u32 {
+        if self.bit_depth == 10 { 2 } else { 1 }
+    }
+
     fn validate(&self, api: &str, len: u64) -> Result<u64> {
         let [n, d] = self.rate;
         let colour = Colour { primaries: 1, transfer: 1, matrix: 1, range: Range::Limited };
-        if self.device != api || self.codec != Codec::H264 || self.profile != Profile::High || self.colour != colour
+        if self.device != api || !FORMATS.contains(&(self.codec, self.profile, self.bit_depth)) || self.colour != colour
             || !(128..=4096).contains(&self.width) || !(128..=2160).contains(&self.height)
             || !self.width.is_multiple_of(2) || !self.height.is_multiple_of(2)
             || !(1..=1_000_000).contains(&n) || !(1..=1_000_000).contains(&d) || n > 240 * d || n < d
@@ -89,7 +112,7 @@ impl Open {
         let mut end = 0;
         for slot in &self.slots {
             if slot.input.len != self.picture_len() {
-                return Err(invalid("expected packed I420"));
+                return Err(invalid("expected tightly packed planar 4:2:0"));
             }
             end = slot.input.end(end, len)?;
             end = slot.out.end(end, len)?;
@@ -98,7 +121,7 @@ impl Open {
     }
 
     fn picture_len(&self) -> u64 {
-        u64::from(self.width) * u64::from(self.height) * 3 / 2
+        u64::from(self.width) * u64::from(self.height) * 3 / 2 * u64::from(self.sample_bytes())
     }
 
     fn slot(&self, index: usize, planes: &[Plane; 3]) -> Result<&Slot> {
@@ -106,8 +129,9 @@ impl Open {
         let mut at = slot.input.offset;
         for (p, div) in planes.iter().zip([1, 2, 2]) {
             let (w, h) = (self.width / div, self.height / div);
-            if p.offset != at || p.stride != w || p.size != [w, h] || p.len != u64::from(w) * u64::from(h) {
-                return Err(invalid("invalid I420 plane layout"));
+            let stride = w * self.sample_bytes();
+            if p.offset != at || p.stride != stride || p.size != [w, h] || p.len != u64::from(stride) * u64::from(h) {
+                return Err(invalid("invalid planar 4:2:0 byte layout"));
             }
             at += p.len;
         }
@@ -134,12 +158,34 @@ enum Request {
     Shutdown,
 }
 
+enum Headers {
+    Avc(avc::Headers),
+    Hevc(hevc::Headers),
+}
+
+impl Headers {
+    fn sample(&mut self, packet: &[u8], plan: &Open) -> Result<avc::Sample> {
+        let size = [plan.width, plan.height];
+        match self {
+            Self::Avc(h) => h.sample(packet, size),
+            Self::Hevc(h) => h.sample(packet, size, plan.bit_depth),
+        }
+    }
+
+    fn record(&self) -> Result<Vec<u8>> {
+        match self {
+            Self::Avc(h) => h.record(),
+            Self::Hevc(h) => h.record(),
+        }
+    }
+}
+
 struct Job {
     plan: Open,
     end: u64,
     encoder: Encoder,
     headers: Headers,
-    scratch: Vec<u8>,
+    picture: Picture,
     sent: u64,
     // Counts probe packets too. Movie timestamps start at the next IDR.
     received: u64,
@@ -152,18 +198,24 @@ impl Job {
         let end = plan.validate(install.api, file.metadata()?.len())?;
         let by = Instant::now() + Duration::from_secs(15);
         let mut encoder = Encoder::start(install, &plan)?;
-        let mut scratch = vec![128; plan.picture_len() as usize];
-        scratch[..(plan.width * plan.height) as usize].fill(16);
+        let mut picture = Picture::black(&plan);
         for _ in 0..PREROLL {
-            scratch = encoder.write(scratch, by)?;
+            picture.bytes = encoder.write(picture.bytes, by)?;
         }
-        let mut headers = Headers::default();
-        let first = headers.sample(&encoder.packet(by)?, [plan.width, plan.height])?;
-        if !first.key {
-            return Err(invalid("probe did not start on IDR"));
+        let mut headers = if plan.codec == Codec::Hevc {
+            Headers::Hevc(hevc::Headers::default())
+        } else {
+            Headers::Avc(avc::Headers::default())
+        };
+        // Probe a second, forced IDR before accepting user input. A driver
+        // that emits an ordinary I picture or CRA cannot start this movie.
+        for _ in 0..2 {
+            if !headers.sample(&encoder.packet(by)?, &plan)?.key {
+                return Err(invalid("encoder did not honor the probe IDR boundary"));
+            }
         }
         encoder.active()?;
-        Ok(Self { plan, end, encoder, headers, scratch, sent: 0, received: 1, last_key: 0, bytes: 0 })
+        Ok(Self { plan, end, encoder, headers, picture, sent: 0, received: 2, last_key: 0, bytes: 0 })
     }
 
     fn frame(&mut self, file: &File, frame: u64, slot: usize, planes: &[Plane; 3]) -> Result<Vec<Value>> {
@@ -173,8 +225,8 @@ impl Job {
         let slot = self.plan.slot(slot, planes)?;
         let out = slot.out;
         let by = Instant::now() + Duration::from_secs(20);
-        file.read_exact_at(&mut self.scratch, slot.input.offset)?;
-        self.scratch = self.encoder.write(std::mem::take(&mut self.scratch), by)?;
+        self.picture.read(file, slot.input.offset)?;
+        self.picture.bytes = self.encoder.write(std::mem::take(&mut self.picture.bytes), by)?;
         self.sent += 1;
         // A write acknowledgement frees the host slot. Do not wait for a
         // packet until the declared delay would otherwise be exceeded.
@@ -199,7 +251,7 @@ impl Job {
         let mut offset = 0u64;
         while self.received < PREROLL + due {
             let packet = self.encoder.packet(by)?;
-            let sample = self.headers.sample(&packet, [self.plan.width, self.plan.height])?;
+            let sample = self.headers.sample(&packet, &self.plan)?;
             let index = self.received;
             self.received += 1;
             let Some(frame) = index.checked_sub(PREROLL) else { continue };
@@ -243,13 +295,16 @@ fn say(reply: Value) -> Result<()> {
 }
 
 fn hello(api: &str) -> Result<()> {
+    let encode = FORMATS.map(|(codec, profile, depth)| json!({
+        "codec":codec, "profiles":[profile], "bit_depths":[depth],
+        "min_size":[128,128], "max_size":[4096,2160], "rate_control":["bitrate"]
+    }));
     say(json!({
-        "op":"hello", "version":1, "name":"External H.264 provider",
+        "op":"hello", "version":1, "name":"External H.264 and HEVC provider",
         "helper_version":env!("CARGO_PKG_VERSION"), "loads":[],
         "video":{"version":1, "app_min":"0.25.0", "devices":[{
             "id":api, "name":api, "api":api, "driver":"operator installation",
-            "encode":[{"codec":"h264","profiles":["high"],"bit_depths":[8],
-                "min_size":[128,128],"max_size":[4096,2160],"rate_control":["bitrate"]}],
+            "encode":encode,
             "decode":[]
         }]}
     }))
@@ -296,7 +351,9 @@ pub fn run() -> Result<()> {
                         let config = base64(&job.headers.record()?);
                         say(json!({"op":"encode.opened","job":id,"codec_config":config,
                             "delay":DELAY,"reorder":0,"hardware":true,
-                            "provider":install.api,"probe_frames":PREROLL}))?;
+                            "provider":install.api,"probe_frames":PREROLL,
+                            "profile":job.plan.profile,"bit_depth":job.plan.bit_depth,
+                            "requested_rate":install.rate.receipt(&job.plan)}))?;
                         active = Some(job);
                     }
                     Err(e) => say(json!({"op":"error","job":id,"code":"unsupported","message":e.to_string()}))?,
@@ -367,5 +424,32 @@ mod tests {
         let mut quality = raw;
         quality["vt_quality_permille"] = json!(800);
         assert!(serde_json::from_value::<Request>(quality).is_err());
+    }
+
+    #[test]
+    fn main10_requires_explicit_depth_and_byte_strides() {
+        let mut plan: Open = serde_json::from_value(json!({
+            "job":1,"device":"vaapi","codec":"hevc","profile":"main10","bit_depth":10,
+            "width":128,"height":128,"rate":[30000,1001],"bitrate_kbps":1000,"keyint":30,
+            "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
+            "slots":[{"in":{"offset":0,"len":49152},"out":{"offset":49152,"len":4096}}]
+        })).unwrap();
+        let mut planes = [
+            Plane { offset: 0, stride: 256, size: [128, 128], len: 32768 },
+            Plane { offset: 32768, stride: 128, size: [64, 64], len: 8192 },
+            Plane { offset: 40960, stride: 128, size: [64, 64], len: 8192 },
+        ];
+        assert!(plan.validate("vaapi", 53248).is_ok());
+        assert!(plan.slot(0, &planes).is_ok());
+        let picture = Picture::black(&plan);
+        assert_eq!(&picture.bytes[32766..32772], &[0, 16, 0, 128, 0, 128]);
+        planes[1].stride /= 2;
+        assert!(plan.slot(0, &planes).is_err());
+        plan.profile = Profile::Main;
+        assert!(plan.validate("vaapi", 53248).is_err());
+        plan.profile = Profile::Main10;
+        plan.bit_depth = 8;
+        plan.slots[0].input.len /= 2;
+        assert!(plan.validate("vaapi", 53248).is_err());
     }
 }

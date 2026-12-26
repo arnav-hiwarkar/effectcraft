@@ -1,4 +1,4 @@
-//! tee emits framecrc first, then the corresponding raw H.264 bytes. Pair
+//! tee emits framecrc first, then the corresponding Annex B bytes. Pair
 //! by size and checksum, never by pipe read boundaries or apparent AUDs.
 use std::io::{BufRead, Read};
 
@@ -17,7 +17,7 @@ impl<M: BufRead, B: Read> Packets<M, B> {
         Self { meta, bytes, index: 0 }
     }
 
-    pub fn next(&mut self, size: [u32; 2], rate: [u32; 2]) -> Result<Option<Vec<u8>>> {
+    pub fn next(&mut self, size: [u32; 2], rate: [u32; 2], expected: &str) -> Result<Option<Vec<u8>>> {
         let mut tb = false;
         let mut codec = false;
         let mut dimensions = false;
@@ -41,7 +41,7 @@ impl<M: BufRead, B: Read> Packets<M, B> {
                     }
                     tb = true;
                 } else if let Some(value) = line.strip_prefix("#codec_id 0:") {
-                    if codec || value.trim() != "h264" {
+                    if codec || value.trim() != expected {
                         return Err(invalid("unexpected packet codec"));
                     }
                     codec = true;
@@ -124,12 +124,24 @@ mod tests {
     fn metadata_must_cover_both_pipes_exactly() {
         let header = "#tb 0: 1001/30000\n#codec_id 0: h264\n#dimensions 0: 128x128\n";
         let meta = format!("{header}0,0,0,1,3,0x000a0006\n");
-        let next = |p: &mut Packets<&[u8], &[u8]>| p.next([128, 128], [30000, 1001]);
+        let next = |p: &mut Packets<&[u8], &[u8]>| p.next([128, 128], [30000, 1001], "h264");
         for bad in [&[1u8, 2][..], &[1, 2, 4]] {
             assert!(next(&mut Packets::new(meta.as_bytes(), bad)).is_err());
         }
         let mut p = Packets::new(meta.as_bytes(), &[1, 2, 3, 4][..]);
         assert_eq!(next(&mut p).unwrap(), Some(vec![1, 2, 3]));
         assert!(next(&mut p).is_err());
+    }
+
+    #[test]
+    fn codec_must_match_the_negotiated_stream() {
+        let meta = b"#tb 0: 1/30
+#codec_id 0: hevc
+#dimensions 0: 128x128
+0,0,0,1,3,0x000a0006
+";
+        let packets = || Packets::new(&meta[..], &[1, 2, 3][..]);
+        assert!(packets().next([128, 128], [30, 1], "h264").is_err());
+        assert_eq!(packets().next([128, 128], [30, 1], "hevc").unwrap(), Some(vec![1, 2, 3]));
     }
 }
