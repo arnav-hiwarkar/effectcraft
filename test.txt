@@ -1,0 +1,38 @@
+info: downloading component rust-std
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:11:1
+   |
+11 | repository = "https://github.com/storytold/effectcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 1 warning
+    Updating crates.io index
+warning: profile package spec `filmcraft-av1` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+warning: profile package spec `filmcraft-dnx` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-dng`
+warning: profile package spec `filmcraft-h264` in profile `dev` did not match any packages
+warning: profile package spec `filmcraft-hevc` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-geom`
+warning: profile package spec `filmcraft-vp9` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+    Checking effectcraft-geom v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/geom)
+    Checking effectcraft-color v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/color)
+    Checking effectcraft-segment v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/segment)
+    Checking effectcraft-model v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/model)
+    Checking effectcraft-keyframe v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/keyframe)
+    Checking effectcraft-raster v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/raster)
+    Checking effectcraft-project v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/project)
+    Checking effectcraft-text v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/text)
+    Checking effectcraft-path v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/path)
+    Checking effectcraft-track v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/track)
+    Checking effectcraft-effects v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/effects)
+    Checking effectcraft-render v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/render)
+    Checking effectcraft-export v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/export)
+    Finished `dev` profile [unoptimized] target(s) in 19.27s
