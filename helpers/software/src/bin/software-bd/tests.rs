@@ -7,11 +7,11 @@ fn experiment(helper: &str, with_controls: bool) -> Corpus {
     for (i, scene) in SCENES.into_iter().enumerate() {
         let prefix = format!("{}\t{}\t{scene}\t{i:064x}", run.head, run.manifest);
         for level in (0..5).rev() {
-            let kbps = 100 << level;
+            let target = if helper == "kvazaar-holds" { 30 + level * 15 } else { 100 << level };
             let q = 30 + level;
             for (name, bytes, us) in [(run.baseline, 2000 << level, 400), (helper, 1000 << level, 100)] {
                 // Two outliers must not move the median of the five cold runs.
-                let row = format!("{prefix}\t{name}\tverified\t{kbps}\t{bytes}\t{q}\t{q}\t{q}\t{us}\t900\t{us}\t10\t{us}");
+                let row = format!("{prefix}\t{name}\tverified\t{target}\t{bytes}\t{q}\t{q}\t{q}\t{us}\t900\t{us}\t10\t{us}");
                 corpus.add(&run, &row).unwrap();
             }
         }
@@ -152,4 +152,16 @@ fn crowded_av1_points_cannot_hide_a_chroma_tail() {
     // Four shared points remain, but they describe only a small part of V.
     scene.candidate[0].quality[2] += 15.0;
     assert_eq!(evaluate(corpus, Mode::Promotion), Verdict::Hold);
+}
+
+#[test]
+fn held_proxy_sweeps_use_quality_targets_and_require_shared_delivery_coverage() {
+    let mut corpus = experiment("kvazaar-holds", true);
+    assert_eq!(evaluate(corpus.clone(), Mode::Intra), Verdict::Pass);
+    corpus.scenes.get_mut("cards4k").unwrap().candidate[0].quality[0] += 12.0;
+    assert_eq!(evaluate(corpus, Mode::Intra), Verdict::Hold);
+    let args = ["kvazaar-holds".into(), "a".repeat(40), "b".repeat(64)];
+    let run = Run::parse(&args).unwrap();
+    let row = format!("{}\t{}\tdemo\t{}\tkvazaar-holds\tverified\t8000\t400\t30\t31\t32\t1\t2\t3\t4\t5", run.head, run.manifest, "c".repeat(64));
+    assert!(Corpus::new(&run).add(&run, &row).is_err());
 }

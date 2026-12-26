@@ -9,6 +9,7 @@
 //! sequence header at open, before receiving real pictures.
 
 mod aom_loop;
+mod holds;
 mod svt;
 
 use std::io;
@@ -32,6 +33,7 @@ pub(super) struct Software {
     provider: Provider,
     shared: Option<svt::Preset>,
     loop_seed: bool,
+    holds: bool,
     program: PathBuf,
     /// The program must have this SHA-256. Without one the export states what it ran.
     pin: Option<[u8; 32]>,
@@ -71,7 +73,8 @@ impl Software {
         if (shared.is_some() || name == "svt-av1-grain8") && digest.is_none() {
             return Some(Err("the experimental SVT helper requires @sha256:HEX".into()));
         }
-        if name == "kvazaar-intra" && digest.is_none() {
+        let holds = name == "kvazaar-holds";
+        if (name == "kvazaar-intra" || holds) && digest.is_none() {
             return Some(Err("the experimental all-intra HEVC helper requires @sha256:HEX".into()));
         }
         let provider = match name.as_str() {
@@ -83,7 +86,7 @@ impl Software {
             "aom-av1-rt10" | "aom-av1-rt10-loop" => Provider::AomAv1Realtime10,
             "aom-av1-good6" => Provider::AomAv1Good6,
             "kvazaar" => Provider::KvazaarHevcFast,
-            "kvazaar-intra" => Provider::KvazaarHevcIntra,
+            "kvazaar-intra" | "kvazaar-holds" => Provider::KvazaarHevcIntra,
             "kvazaar-wpp" => Provider::KvazaarHevcWpp,
             "kvazaar-tiles" => Provider::KvazaarHevcTiles,
             "kvazaar-b8" => Provider::KvazaarHevcB8,
@@ -93,7 +96,7 @@ impl Software {
         if !program.is_absolute() {
             return Some(Err("a software encoder needs an absolute executable path".into()));
         }
-        Some(digest.map(pin).transpose().map(|pin| Self { provider, program, pin, shared, loop_seed }))
+        Some(digest.map(pin).transpose().map(|pin| Self { provider, program, pin, shared, loop_seed, holds }))
     }
 
     pub fn name(&self) -> &'static str {
@@ -110,7 +113,8 @@ impl Software {
             Provider::AomAv1Realtime10 => "libaom (realtime 10 requested)",
             Provider::AomAv1Good6 => "libaom (good 6 requested)",
             Provider::KvazaarHevcFast => "Kvazaar",
-            Provider::KvazaarHevcIntra => "Kvazaar (experimental ultrafast all-intra, output bytes may change)",
+            Provider::KvazaarHevcIntra if self.holds => "Kvazaar (experimental held IDRs, output bytes may change)",
+            Provider::KvazaarHevcIntra | Provider::KvazaarHevcFixed(_) => "Kvazaar (experimental ultrafast all-intra, output bytes may change)",
             Provider::KvazaarHevcWpp => "Kvazaar (wavefront)",
             Provider::KvazaarHevcTiles => "Kvazaar (tiles)",
             Provider::KvazaarHevcB8 => "Kvazaar (closed B groups)",
@@ -127,20 +131,27 @@ impl Software {
         if r.codec != codec {
             return Err("does not make this format".into());
         }
-        if r.bit_depth != 8 || r.quality.is_some() {
-            return Err("takes 8-bit pictures and a bitrate only".into());
+        if r.bit_depth != 8 {
+            return Err("takes 8-bit pictures only".into());
         }
+        let provider = if self.holds {
+            Provider::KvazaarHevcFixed(r.hevc_cqp().ok_or("held HEVC needs a quality request")?)
+        } else if r.quality.is_some() {
+            return Err("takes a bitrate only".into());
+        } else {
+            self.provider
+        };
         if (r.primaries, r.transfer, r.matrix) != (1, 1, 1) {
             return Err("takes Rec. 709 pictures only".into());
         }
         let request = Request {
-            provider: self.provider,
+            provider,
             width: r.width,
             height: r.height,
             fps_num: r.rate[0],
             fps_den: r.rate[1],
             frames: u32::try_from(r.frames).map_err(|_| "cannot take so many frames".to_string())?,
-            target_kbps: r.bitrate_kbps,
+            target_kbps: if self.holds { 0 } else { r.bitrate_kbps },
             keyint: r.keyint,
             threads,
         };
@@ -172,9 +183,9 @@ impl Software {
             None => std::fs::File::open(&self.program).and_then(|mut f| digest(&mut f)).map_err(|_| declined("its program cannot be read".into()))?,
         };
         let replay_grant = if self.loop_seed { aom_loop::reserve(request)? } else { None };
-        let Trial { config, frames, samples, groups } = self.trial(request, sha256, r, by, stop)?;
+        let Trial { config, frames, samples, groups, probe } = self.trial(request, sha256, r, by, stop)?;
         let first = if self.loop_seed { Request { frames: request.keyint, ..request } } else { request };
-        let stream = Stream::start(first, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
+        let stream = holds::Session::start(first, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
         let verified = if self.pin.is_some() { "pinned" } else { "not pinned" };
         let timing = groups.as_ref().map_or_else(String::new, |g| format!(", decode lead {} frames, IDR every {} frames", g.order.reorder(), g.interval));
         let parallel = request.hevc_parallelism().map_or_else(String::new, |layout| {
@@ -184,13 +195,16 @@ impl Software {
             };
             format!(", trial signalled {mode}, {} workers requested, output bytes may change", layout.workers())
         });
+        let rate = match request.provider.fixed_qp() {
+            Some(qp) => format!("fixed luma QP {qp}, exact adjacent holds eligible"),
+            None => format!("{} kbps requested", request.target_kbps),
+        };
         let description = format!(
-            "{} (installed software encoder, sha256 {} {verified}), {} kbps requested, trial of {frames} frames passed{timing}{parallel}{earlier}",
+            "{} (installed software encoder, sha256 {} {verified}), {rate}, trial of {frames} frames passed{timing}{parallel}{earlier}",
             self.name(),
             hex(&sha256),
-            request.target_kbps,
         );
-        let job = Job { stream, config, stop, description, den: i64::from(request.fps_den), samples, groups, rejected: false };
+        let job = Job { stream, config, stop, description, den: i64::from(request.fps_den), samples, groups, probe, quality: r.quality, rejected: false };
         if self.loop_seed {
             return Ok(aom_loop::wrap(job, request, self.program.clone(), sha256, replay_grant));
         }
@@ -231,7 +245,7 @@ impl Software {
 }
 
 fn trial_request(whole: Request) -> Request {
-    if whole.provider == Provider::KvazaarHevcIntra {
+    if whole.provider == Provider::KvazaarHevcIntra || whole.provider.fixed_qp().is_some() {
         // Exercise the second IDR when present, without enabling picture
         // overlap during a trial for a single-frame export.
         return Request { frames: whole.frames.min(2), ..whole };
@@ -262,6 +276,7 @@ struct Trial {
     frames: usize,
     samples: Samples,
     groups: Option<BGroups>,
+    probe: Option<Vec<u8>>,
 }
 
 impl Trial {
@@ -305,7 +320,18 @@ impl Trial {
         } else {
             None
         };
-        Ok(Self { config, frames: packets.len(), samples, groups })
+        let probe = if request.provider.fixed_qp().is_some() {
+            let mut first_idr = None;
+            for packet in packets {
+                let (data, _) = samples.convert(&packet.bytes)?;
+                r.validate_intra_qp(&config, &data)?;
+                first_idr.get_or_insert(data);
+            }
+            first_idr
+        } else {
+            None
+        };
+        Ok(Self { config, frames: packets.len(), samples, groups, probe })
     }
 }
 
@@ -384,6 +410,7 @@ fn nals(mut rest: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
+#[derive(Debug)]
 enum Failure {
     Stopped,
     Late,
@@ -533,13 +560,15 @@ impl Drop for Stream {
 }
 
 struct Job<'a> {
-    stream: Stream,
+    stream: holds::Session,
+    quality: Option<u8>,
     config: Vec<u8>,
     stop: Option<&'a AtomicBool>,
     description: String,
     den: i64,
     samples: Samples,
     groups: Option<BGroups>,
+    probe: Option<Vec<u8>>,
     rejected: bool,
 }
 
@@ -574,6 +603,18 @@ impl HardwareJob for Job<'_> {
     fn on_hardware(&self) -> bool {
         false
     }
+    fn fixed_luma_qp(&self) -> Option<u8> {
+        self.samples.provider.fixed_qp()
+    }
+    fn intra_qp_probe(&self) -> Option<&[u8]> {
+        self.probe.as_deref()
+    }
+    fn quality_intent(&self) -> Option<u8> {
+        self.quality
+    }
+    fn reused_idrs(&self) -> Option<u32> {
+        self.fixed_luma_qp().map(|_| self.stream.reused())
+    }
     fn av1_film_grain(&self) -> bool {
         self.samples.provider == Provider::SvtAv1P10Grain8
     }
@@ -586,21 +627,16 @@ impl HardwareJob for Job<'_> {
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
         self.usable()?;
         let limits = Limits { stop: self.stop, by: None };
-        self.stream.submit(limits, |frame| {
-            y.clone_into(&mut frame.y);
-            u.clone_into(&mut frame.u);
-            v.clone_into(&mut frame.v);
-        })?;
-        Ok(())
+        Ok(self.stream.submit([y, u, v], limits)?)
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.usable()?;
-        let ready = self.stream.ready()?;
+        let ready = self.stream.drain(None)?;
         self.packets(ready)
     }
     fn finish(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.usable()?;
-        let rest = self.stream.finish(Limits { stop: self.stop, by: None })?;
+        let rest = self.stream.drain(Some(Limits { stop: self.stop, by: None }))?;
         let packets = self.packets(rest)?;
         if let Some(groups) = &self.groups {
             groups.order.complete().map_err(ExportError::Encode)?;
@@ -610,7 +646,7 @@ impl HardwareJob for Job<'_> {
     fn reject(&mut self, why: &str) {
         log::warn!(target: "effectcraft_host", "stopped the software encoder: {why}");
         self.rejected = true;
-        self.stream.cancel.store(true, Ordering::Relaxed);
+        self.stream.cancel();
     }
 }
 
@@ -762,6 +798,21 @@ mod tests {
                 assert!(encoder(api).request(&r).is_err(), "{api} {r:?}");
             }
         }
+    }
+
+    #[test]
+    fn held_pictures_cannot_replace_a_rate_controlled_job() {
+        let parse = |name| Software::parse(name, "/opt/kvazaar").unwrap();
+        assert!(parse("kvazaar-holds").is_err());
+        let holds = parse(&format!("kvazaar-holds@sha256:{}", "ab".repeat(32))).unwrap();
+        let rate = HardwareRequest { keyint: 1, ..request(HardwareCodec::Hevc) };
+        assert!(holds.request(&rate).is_err());
+        let quality = HardwareRequest { quality: Some(72), ..rate };
+        let accepted = holds.request(&quality).unwrap();
+        assert_eq!(accepted.provider.fixed_qp(), quality.hevc_cqp());
+        assert!(Request { target_kbps: rate.bitrate_kbps, ..accepted }.validate().is_err());
+        assert!(holds.request(&HardwareRequest { keyint: 2, ..quality }).is_err());
+        assert!(holds.request(&HardwareRequest { bit_depth: 10, ..quality }).is_err());
     }
 
     #[test]
