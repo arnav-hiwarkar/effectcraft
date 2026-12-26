@@ -151,6 +151,10 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            Add -intent to the API name (e.g. vt-intent) to try an uncalibrated
                                            HEVC quality mapping or a guarded bitrate. A video size miss over
                                            5% aborts publication. This does not establish equal image quality.
+                                           Intel bitrate trials accept qsv-lp1 through qsv-lp7 and vaapi-lp1
+                                           through vaapi-lp7. Use std in place of lp for low power off. Higher
+                                           levels request more speed. Bytes may change, controls are unverified
+                                           and the 5% video size guard applies.
                                            --vt-quality-permille: try only vt at this point, keeping the original
                                            bitrate for software fallback. No other helper uses this quality scale.
                                            --disk-cache: keep rendered layers and encoded frames in DIR, so

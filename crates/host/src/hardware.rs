@@ -4,6 +4,7 @@
 //! Native CLI renders can explicitly name trusted executables in preference order.
 //! Normal sessions use [`crate::FileExporter`]. Projects cannot supply programs.
 
+mod intel;
 mod intent;
 #[cfg(target_os = "linux")]
 mod software;
@@ -59,6 +60,7 @@ impl VideoProvider {
 /// A trusted native helper. The command must name an absolute path and speak
 /// the video helper protocol. No executable is discovered or fetched.
 pub struct VideoAdapter {
+    intel: Option<intel::Trial>,
     provider: Option<VideoProvider>,
     command: Box<dyn Fn() -> Command + Send + Sync>,
     vt_points: Option<Vec<Point>>,
@@ -75,6 +77,7 @@ impl VideoAdapter {
 
     fn unnamed(command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
         Self {
+            intel: None,
             provider: None,
             command: Box::new(command),
             vt_points: None,
@@ -148,6 +151,16 @@ impl std::str::FromStr for VideoAdapter {
         let (api, path) = spec.split_once('=').ok_or("expected API=ABSOLUTE_PATH for the video helper")?;
         if api.eq_ignore_ascii_case("vt-rate-v1") {
             return Self::calibrated_vt(path);
+        }
+        if let Some((name, suffix)) = api.split_once('-')
+            && matches!(VideoProvider::advertised(name), Some(VideoProvider::Qsv | VideoProvider::Vaapi))
+            && let Some(trial) = intel::Trial::parse(suffix)
+        {
+            // Reuse the guarded bitrate path. The literal intent suffix
+            // cannot itself parse as a speed trial.
+            let mut adapter: Self = format!("{name}-intent={path}").parse()?;
+            adapter.intel = Some(trial);
+            return Ok(adapter);
         }
         if let Some(adapter) = Self::software(api, path) {
             return adapter;
@@ -282,6 +295,9 @@ impl VideoHelperEncoder {
         if adapter.provider.is_none() && r.bit_depth != 8 {
             return Err(HardwareRefusal::Declined("the unpinned example helper is 8-bit only".into()));
         }
+        if adapter.intel.is_some() && r.quality.is_some() {
+            return Err(HardwareRefusal::Declined("low-power trials require an explicit bitrate".into()));
+        }
         if let Some(points) = &adapter.vt_points {
             return self.open_calibrated_vt(adapter, points, r, by, stop);
         }
@@ -302,6 +318,9 @@ impl VideoHelperEncoder {
         let mut command = (adapter.command)();
         if let Some(q) = self.vt_quality_permille {
             command.arg(format!("--vt-quality-permille={q}"));
+        }
+        if let Some(trial) = adapter.intel {
+            command.arg(trial.argument());
         }
         let mut helper = if adapter.provider.is_some() {
             VideoHelper::start_adapter(command, self.options, by, stop)
@@ -358,7 +377,7 @@ impl VideoHelperEncoder {
                 helper.reject(&reason);
                 return Err(HardwareRefusal::Declined(reason));
             }
-            let description = if let Some(provider) = adapter.provider {
+            let mut description = if let Some(provider) = adapter.provider {
                 if let Err(reason) = r.validate_configuration(&opened.codec_config, opened.reorder) {
                     helper.reject(&reason);
                     return Err(HardwareRefusal::Declined("invalid codec configuration or reorder depth".into()));
@@ -367,6 +386,14 @@ impl VideoHelperEncoder {
             } else {
                 format!("{} ({}, {}), helper {}", device.api, device.name, device.driver, helper.version())
             };
+            if let Some(trial) = adapter.intel {
+                let receipt = opened.bridge.as_ref().and_then(|b| b.requested_intel.as_deref());
+                let detail = trial
+                    .describe(receipt, opened.reorder, api == Some(VideoProvider::Qsv))
+                    .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent encoder trial receipt".into()))?;
+                description.push_str(", ");
+                description.push_str(&detail);
+            }
             if Instant::now() >= by {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }

@@ -156,6 +156,8 @@ impl Input<'_> {
 /// Rate request prepared by the operator's bridge. This is not a driver measurement.
 #[derive(serde::Deserialize)]
 pub struct BridgeReceipt {
+    /// Optional operator-selected speed trial. Effective settings are unknown.
+    pub requested_intel: Option<String>,
     provider: String,
     profile: String,
     bit_depth: u8,
