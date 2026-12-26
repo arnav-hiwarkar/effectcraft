@@ -45,9 +45,28 @@ pub(super) fn update(rgba: &[u8], old: &mut [u8], w: usize, full: bool, frame: P
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
-    use crate::encode::rgba_to_yuv_10;
+    use crate::encode::{Channels, ColorInfo, ProRes, ProResProfile, VideoEncoder, rgba_to_yuv_10};
+
+    #[test]
+    fn retained_planes_match_new_encoder_packets_after_sparse_and_alpha_edits() {
+        for (profile, channels) in [(ProResProfile::Hq, Channels::Rgb), (ProResProfile::P4444, Channels::Rgb), (ProResProfile::Hq, Channels::Rgba)] {
+            let w = TILE + 16;
+            let encoder = |dirty| {
+                let mut enc = ProRes::new(w as u32, 16, profile, channels, ColorInfo::Nclc { primaries: 1, transfer: 1, matrix: 1 });
+                enc.dirty = dirty;
+                enc
+            };
+            let mut cached = encoder(true);
+            let mut rgba: Vec<_> = (0..4 * w * 16).map(|n| (n * 37) as u8).collect();
+            for (k, byte) in [0, 4 * TILE - 4, 4 * TILE + 1, rgba.len() - 1].into_iter().enumerate() {
+                rgba[byte] ^= 255;
+                let actual = cached.encode(&rgba, k as u64).unwrap();
+                let expected = encoder(false).encode(&rgba, k as u64).unwrap();
+                assert_eq!(actual[0].data, expected[0].data);
+            }
+        }
+    }
 
     #[test]
     fn sparse_changes_match_full_planes_including_chroma_edges_and_alpha() {

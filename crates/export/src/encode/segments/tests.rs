@@ -165,12 +165,12 @@ impl Scene {
         };
         let result = effectcraft_render::passes::block_on(crate::encode::movie_with_cache(&cx, comp, self.size.0, self.size.1, &mut state, cache.clone()));
         if let Err(error) = result {
-            cx.remove_written_outputs();
+            let _ = cx.remove_written_outputs();
             return Err(error);
         }
         cx.publish_replacements()?;
         let hits = cache.map_or([0, 0], |c| [c.early.load(Ordering::Relaxed), c.late.load(Ordering::Relaxed)]);
-        Ok(Movie { bytes: std::fs::read(path).unwrap(), progress, hits })
+        Ok(Movie { bytes: std::fs::read(&path).unwrap(), progress, hits })
     }
 }
 
@@ -207,12 +207,17 @@ fn warm_and_partially_edited_movies_match_uncached_video_and_pcm() {
 fn late_hits_reuse_only_matching_rendered_frames() {
     let dir = tempfile::tempdir().unwrap();
     let mut scene = Scene::new();
-    scene.project.comp_mut(scene.comp).unwrap().preserve_frame_rate = true;
+    let effect = effectcraft_effects::find("ec.channel.invert").unwrap();
+    let invert = effectcraft_effects::instantiate(effect, &mut build::Ids(&mut scene.project.next_id), effect.name, [32., 32.]);
+    let layer = &mut scene.project.comp_mut(scene.comp).unwrap().layers[0];
+    layer.props.sub_mut("effects").unwrap().children.push(invert.into());
+    assert!(scene.keys().before_render(Tick::ZERO).is_none());
     let cold = scene.movie(dir.path(), Some(false)).unwrap();
     let warm = scene.movie(dir.path(), Some(false)).unwrap();
     assert_eq!(warm.hits, [0, *cold.progress.last().unwrap()]);
     assert_eq!(warm.bytes, cold.bytes);
-    scene.project.comp_mut(scene.comp).unwrap().layers[0].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(50.);
+    let layer = &mut scene.project.comp_mut(scene.comp).unwrap().layers[0];
+    layer.props.prop_mut("effects/#1/blend").unwrap().value = Value::Scalar(50.);
     let edited = scene.movie(dir.path(), Some(false)).unwrap();
     assert_ne!(edited.bytes, cold.bytes);
     assert_eq!(edited.bytes, scene.movie(dir.path(), None).unwrap().bytes);
@@ -224,6 +229,6 @@ fn verification_rejects_and_invalidates_a_well_formed_but_wrong_record() {
     let dir = tempfile::tempdir().unwrap();
     let key = scene.keys().before_render(Tick::ZERO).unwrap();
     super::Store::open(dir.path(), 1 << 20).unwrap().put(key, b"stale").unwrap();
-    assert!(matches!(scene.movie(dir.path(),Some(true)),Err(crate::ExportError::Encode(e)) if e.contains("differs")));
+    assert!(matches!(scene.movie(dir.path(), Some(true)), Err(crate::ExportError::Encode(e)) if e.contains("differs")));
     assert!(super::Store::open(dir.path(), 1 << 20).unwrap().get(key).is_none());
 }
