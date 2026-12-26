@@ -180,13 +180,23 @@ fn main() -> Result<()> {
     for (points, speed) in candidates.iter().zip(speeds) {
         for (plane, label) in ["Y", "U", "V"].iter().enumerate() {
             match curve::compare(&base, points, plane) {
-                Ok(d) => println!(
-                    "s{speed} {label} {:.3}..{:.3} dB rate={:+.3}% speed={:.5}x",
-                    d.low,
-                    d.high,
-                    100.0 * d.log_rate.exp_m1(),
-                    d.log_speed.ok_or("missing time")?.exp()
-                ),
+                Ok(d) => {
+                    let time = d.time.ok_or("missing time")?;
+                    println!(
+                        "s{speed} {label} {:.3}..{:.3} dB rate={:+.3}% speed={:.5}x",
+                        d.low,
+                        d.high,
+                        100.0 * d.rate.mean_log.exp_m1(),
+                        (-time.mean_log).exp()
+                    );
+                    println!(
+                        "s{speed} {label} fitted peak rate {:+.3}% at {:.4} dB, minimum encoder speed {:.5}x at {:.4} dB",
+                        100.0 * d.rate.peak_log.exp_m1(),
+                        d.rate.peak_quality,
+                        (-time.peak_log).exp(),
+                        time.peak_quality
+                    );
+                }
                 Err(e) => println!("s{speed} {label} HOLD {e}"),
             }
         }

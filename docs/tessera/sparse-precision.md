@@ -26,7 +26,7 @@ submission order, audio or timestamps.
    equal to the canvas, progressive samples, ordinary Normal blending,
    unit-scale solids, whole translations and finite unit colours. Validate
    keyed position and opacity. Exclude dependencies such as parents, masks,
-   spatial effects, fields, shutter reads, expressions, proxies and external
+   neighbourhood effects, fields, shutter reads, expressions, proxies and external
    media. A queue may have an accelerator attached if it settled on CPU.
    The proof detaches layer caches and the expression host. A retained export
    still records the pass's file reads for each picture. Limit to 16 layers,
@@ -38,7 +38,14 @@ submission order, audio or timestamps.
    Within a resulting rectangle, every cell has the same layer memberships
    at each of its four pixel positions, separately for each picture. Odd
    edges isolate a mixed cell. Omitting the old cuts could leave an entire
-   vacated rectangle undetected.
+   vacated rectangle undetected. One fully visible solid may carry a
+   standalone linear ramp. Require a strictly horizontal or vertical axis
+   and zero scatter at every active sample. Evaluate the real effect across
+   the entire varying source dimension, up to 8,192 pixels, and cut at
+   every chroma cell along that axis in both poses. Keep each value through
+   the selected depth. Even two endpoints that round to the same RGB byte
+   can land on different native ten-bit luma codes. Radial and oblique
+   gradients, clipped ramps and any scatter decline this path.
 3. On the compact image, quantize the authored solid to the resolved render
    depth. For an enabled, flat stack of up to eight unconditional pointwise
    effects, run the actual CPU stack once on that solid pixel at the requested
@@ -67,8 +74,10 @@ submission order, audio or timestamps.
 5. Start with a full expansion. For a later picture, the previous cell at
    the tile origin represents every previous cell there by steps 2–4. Compare
    all four Y values and both chroma codes at full precision. Equal codes
-   leave the tile in place. The first difference clones the previous planes
-   once. Fill each differing rectangle with its new pattern. Equal ordered
+   leave the tile in place. For a full-width grid with only one row of
+   chroma cells, compare the entire packed row pair and repeat it directly
+   on a change. In other grids the first difference clones the previous
+   planes once. Fill each differing rectangle with its new pattern. Equal ordered
    card lists can skip the compact draw entirely. Even when distinct sources
    round to the same output, the next partition uses the latest geometry.
 6. A movie tail must come from this path, job, conversion, size and immediately
@@ -88,8 +97,12 @@ submission order, audio or timestamps.
 | 10-bit | Native Main10 and byte-derived Ten take separate paths. One changed low bit must survive. |
 | Odd | Odd layer edges are represented explicitly. Odd canvases and codec padding or cropping decline. |
 
-Before dither refinement, 16 layers across two poses give at most 129 intervals per axis.
-At 3840×2160 this means at most 16,641 converted cells out of 2,073,600,
+Before adding ramp or dither cuts, 16 layers across two poses give at most
+129 intervals per axis. Cap the product at 16,641 cells before drawing the
+compact image, including when a ramp changes direction. A 3840×2160
+horizontal ramp on its own takes 1,920 cells for native Main10. Retaining
+65 strips of 8,192 float RGBA samples would cost about 8.1 MiB.
+At 3840×2160 the grid uses at most 16,641 converted cells out of 2,073,600,
 or less than 1% of the original cell count. This arithmetic excludes the
 layer walk, memory traffic and encoding. It is **not a throughput estimate**.
 Dither refinement can change the aspect ratio and adds up to two extra
@@ -104,7 +117,10 @@ fade, a sub-byte pulse in the last pixel, sliding edges, chroma-only changes,
 reordered requests and carry across a batch boundary. They also exercise
 refusals, job or converter changes, and animated grades inside a stack at
 multiple render depths. A dim card cut to black checks the previous dither
-pattern and odd-edge movement across three byte-based converters. The tests
+pattern and odd-edge movement across three byte-based converters. The
+shallow ramp case checks a single-byte plateau against varying Main10 luma
+through motion, a direction change and cuts. A full-canvas version must
+decline dense byte dither even when native rows can repeat. These tests
 do not time a complete export.
 
 For a later paired comparison, use `RUST_LOG=effectcraft_export=debug`

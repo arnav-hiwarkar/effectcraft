@@ -265,7 +265,7 @@ impl Headers {
 #[derive(Default)]
 struct Order {
     missing: Option<u64>,
-    saw_b: bool,
+    first_b_pts: Option<i64>,
     last_key: u64,
 }
 
@@ -282,7 +282,7 @@ impl Order {
             if !b || shown != missing {
                 return Err(invalid("missing B picture after its anchor"));
             }
-            self.saw_b = true;
+            self.first_b_pts.get_or_insert(pts);
         } else if b {
             return Err(invalid("unexpected B picture without a future anchor"));
         } else if shown == index + 1 {
@@ -304,6 +304,8 @@ struct Job {
     encoder: Encoder,
     headers: Headers,
     picture: Picture,
+    mf_hold: Option<u64>,
+    scratch: Option<Picture>,
     cqp_probe: Vec<String>,
     sent: u64,
     // Counts probe packets too. Movie timestamps start at the next IDR.
@@ -320,6 +322,9 @@ impl Job {
         plan.vaapi_queue = vaapi::Queue::negotiate(&plan, install.reorder, std::env::var_os("EFFECTCRAFT_VAAPI_ASYNC").as_deref())?;
         let by = Instant::now() + Duration::from_secs(15);
         let reorder = install.reorder;
+        if install.api == "mf" && reorder && plan.codec != Codec::H264 {
+            return Err(invalid("MF B trial requires H.264 High"));
+        }
         if reorder && plan.keyint < 3 {
             return Err(invalid("a reordered group needs at least three pictures"));
         }
@@ -338,7 +343,7 @@ impl Job {
             // No movie input exists. Validate the trailing preroll and exit
             // without reserving or writing any exchange output.
             let drain = job.encoder.close_input(by).and_then(|()| job.deliver(file, Region { offset: 0, len: 0 }, 0, by));
-            drain.map_err(|error| job.encoder.probe_error(error))?;
+            drain.map_err(|error| job.encoder.probe_error(error, by))?;
             job.encoder.finish(by)?;
             // No movie input or retained surface has touched this picture.
             // Frame zero restores all luma. UV and P010 padding stay neutral.
@@ -377,7 +382,8 @@ impl Job {
             |picture, frame| {
                 #[cfg(windows)]
                 if install.api == "mf" {
-                    mf::paint(&mut picture.bytes, frame);
+                    mf::paint(&mut picture.bytes, frame, reorder);
+                    return;
                 }
                 if trial != Trial::Off {
                     nvenc::paint(&mut picture.bytes, &plan, frame as usize, alternate);
@@ -408,16 +414,18 @@ impl Job {
                 Ok(())
             },
         );
-        result.map_err(|error| encoder.probe_error(error))?;
-        if reorder && !order.saw_b {
+        result.map_err(|error| encoder.probe_error(error, by))?;
+        if reorder && order.first_b_pts.is_none() {
             return Err(invalid("no reordered B picture in the live probe"));
         }
         #[cfg(windows)]
         if install.api == "mf" {
-            mf::verify(install.program.command(), &plan, annex_b, install.mf_compact, by)?;
+            mf::verify(install.program.command(), &plan, annex_b, install.mf_compact, reorder, by)?;
         }
-        encoder.active()?;
-        Ok((Self { plan, end, encoder, headers, picture, cqp_probe, sent: 0, received, preroll, reorder, order, bytes: 0 }, trace))
+        encoder.active(by)?;
+        let mf_hold = install.mf_hold;
+        let job = Self { plan, end, encoder, headers, picture, mf_hold, scratch: None, cqp_probe, sent: 0, received, preroll, reorder, order, bytes: 0 };
+        Ok((job, trace))
     }
 
     fn frame(&mut self, file: &File, frame: u64, slot: usize, input: Input<'_>) -> Result<Vec<Value>> {
@@ -425,8 +433,19 @@ impl Job {
             return Err(invalid("invalid input frame number"));
         }
         let by = Instant::now() + Duration::from_secs(20);
-        let out = self.picture.read(file, &self.plan, slot, input)?;
-        self.picture.bytes = self.encoder.write(std::mem::take(&mut self.picture.bytes), by)?;
+        if self.mf_hold.is_some_and(|count| frame >= count) {
+            return Err(invalid("too many MF hold submissions"));
+        }
+        let out = if self.mf_hold.is_some() && frame > 0 {
+            self.picture.verify_hold(&mut self.scratch, file, &self.plan, slot, input)?
+        } else {
+            let out = self.picture.read(file, &self.plan, slot, input)?;
+            self.picture.bytes = self.encoder.write(std::mem::take(&mut self.picture.bytes), by)?;
+            if self.mf_hold.is_some() {
+                self.encoder.close_input(by)?;
+            }
+            out
+        };
         self.sent += 1;
         // A write acknowledgement frees the host slot. Do not wait for a
         // packet until the declared delay would otherwise be exceeded.
@@ -440,7 +459,11 @@ impl Job {
     fn flush(&mut self, file: &File, out: Region) -> Result<Vec<Value>> {
         out.end(self.end, file.metadata()?.len())?;
         let by = Instant::now() + Duration::from_secs(20);
-        self.encoder.close_input(by)?;
+        match self.mf_hold {
+            Some(n) if n != self.sent => return Err(invalid("incomplete MF hold submissions")),
+            Some(_) => {} // EOF was sent with movie frame zero.
+            None => self.encoder.close_input(by)?,
+        }
         let batch = self.deliver(file, out, self.sent, by)?;
         if self.order.missing.is_some() {
             return Err(invalid("unfinished B picture pair at drain"));
@@ -504,6 +527,7 @@ fn say(reply: Value) -> Result<()> {
 fn hello(install: &Install) -> Result<()> {
     let api = install.api;
     let encode: Vec<_> = formats(api)
+        .filter(|(codec, _, _)| api != "mf" || !install.reorder || *codec == Codec::H264)
         .filter_map(|(codec, profile, depth)| {
             let modes = install.modes.controls(codec);
             if modes.is_empty() {
@@ -604,12 +628,18 @@ pub fn run() -> Result<()> {
                         }
                         if install.api == "mf" {
                             reply["d3d11va_verified_frames"] = json!(job.received);
+                            if let Some(pts) = job.order.first_b_pts {
+                                reply["mf_b_pts"] = json!(pts);
+                            }
                             #[cfg(windows)]
                             if install.mf_compact {
                                 reply["mf_compact"] = json!({
                                     "inputs":install.probe_inputs(),
                                     "readback":mf::readback(job.plan.width, job.plan.height)
                                 });
+                                if let Some(frames) = job.mf_hold {
+                                    reply["mf_compact"]["hold_frames"] = json!(frames);
+                                }
                             }
                         }
                         if let Some(receipt) = install.trial.receipt() {
@@ -695,7 +725,7 @@ mod tests {
         order.accept(2, 1, false, true, false).unwrap();
         assert!(order.accept(3, 3, false, false, true).is_err());
         order.accept(3, 3, true, false, true).unwrap();
-        assert!(order.saw_b);
+        assert!(order.first_b_pts.is_some());
         assert!(order.accept(4, 3, false, true, false).is_err());
     }
 

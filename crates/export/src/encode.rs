@@ -144,6 +144,21 @@ impl Input {
     }
 
     pub(crate) fn pack(self, job: &Cx, comp: &Comp, img: &effectcraft_raster::Image, channels: Channels, w: u32, h: u32) -> Pixels {
+        // A compositor fallback already has the final float picture. With
+        // identity fit, flatten RGB in the 4:2:0 writer instead of allocating
+        // a frame of RGBA8. Match Cx::pixels' resolved render depth while
+        // retaining the negotiated mode for later holds and patches.
+        let depth = job.project.settings.bit_depth;
+        if let Self::Yuv420(to) = self
+            && channels == Channels::Rgb
+            && (img.width, img.height) == (w, h)
+            && (to.codes != Codes420::Ten || depth == BitDepth::Bpc8)
+        {
+            let from_float = Yuv420 { dither: depth != BitDepth::Bpc8, ..to };
+            if let Some(frame) = from_float.over_pairs(img, comp.background) {
+                return Pixels::Yuv420(to, frame);
+            }
+        }
         let source = crate::deep::Source { img, channels, mode: job.output.alpha_mode, bg: comp.background };
         match self {
             Self::Rgba8 | Self::Yuv420(_) => self.of_rgba8(job.pixels(img, comp, channels, w, h), w, h),
@@ -352,7 +367,7 @@ pub(crate) trait VideoEncoder: Send {
     /// This encoder will see at most one complete group on the scheduled grid.
     fn single_gop(&mut self, _keyint: u64) {}
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>>;
-    /// Preserve allocation identity through serial hardware submissions.
+    /// Preserve allocation identity through serial submissions.
     fn encode_shared(&mut self, pixels: &Arc<Pixels>, index: u64, hints: Option<&priors::Priors>) -> Result<Vec<Packet>> {
         match hints {
             Some(_) => self.encode_with_priors(pixels, index, hints),
@@ -396,7 +411,15 @@ struct H264 {
     taken: u64,
 }
 
-fn h264_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, threads: Option<usize>) -> craft_video::h264::EncoderConfig {
+fn h264_config(
+    w: u32,
+    h: u32,
+    rate: FrameRate,
+    om: &OutputModule,
+    codes: Codes,
+    threads: Option<usize>,
+    preset: H264Preset,
+) -> craft_video::h264::EncoderConfig {
     let mut cfg = craft_video::h264::EncoderConfig::new(w, h, rate.num as u32, rate.den as u32);
     cfg.format = craft_video::h264::PacketFormat::LengthPrefixed;
     cfg.aud = false;
@@ -405,36 +428,25 @@ fn h264_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes,
     cfg.rate = craft_video::h264::RateControl::Vbr { target_kbps: kbps, max_kbps: kbps.saturating_add(kbps / 2) };
     cfg.color = craft_video::h264::ColorConfig { primaries: codes.primaries, transfer: codes.transfer, matrix: codes.matrix, full_range: false };
     use craft_video::h264::Preset;
-    cfg.preset = match om.h264_preset {
+    cfg.preset = match preset {
         H264Preset::Speed => {
             cfg.bframes = 0;
             Preset::Speed
         }
-        H264Preset::Balanced => Preset::Balanced,
+        H264Preset::Balanced | H264Preset::Auto => Preset::Balanced,
         H264Preset::Quality => Preset::Quality,
     };
     if let Some(threads) = threads {
         // craft-video uses a private pool. Pin its old automatic slice layout
         // (one per four macroblock rows, capped at available cores) since
         // changing slice boundaries also changes prediction and deblocking.
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        cfg.slices = cores.min(h.div_ceil(64) as usize).max(1);
+        cfg.slices = crate::preset::slices(h);
         cfg.threads = threads;
     }
     cfg
 }
 
 impl H264 {
-    fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, threads: Option<usize>) -> Result<H264> {
-        Self::open(h264_config(w, h, rate, om, codes, threads), rate, codes)
-    }
-    /// The encoder of one group ([`even`]). Its only IDR picture is the first: another at a
-    /// cut could end the group and meet the next one's under the same id.
-    fn one_group(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, threads: Option<usize>) -> Result<H264> {
-        let mut cfg = h264_config(w, h, rate, om, codes, threads);
-        cfg.scenecut = false;
-        Self::open(cfg, rate, codes)
-    }
     fn open(cfg: craft_video::h264::EncoderConfig, rate: FrameRate, codes: Codes) -> Result<H264> {
         let (w, h) = (cfg.width, cfg.height);
         let enc = craft_video::h264::Encoder::new(cfg).map_err(enc)?;
@@ -1373,7 +1385,6 @@ fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64, try_
 
     let window = crate::admission::admit(job, comp, total);
     static SERIAL: Beside = Beside::SERIAL;
-    let beside = if total > window.frames && !job.deferred() { Beside::shared() } else { &SERIAL };
     let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
     let (span_start, span_end) = job.settings.span(comp);
     let sr = job.output.audio_sample_rate;
@@ -1399,6 +1410,8 @@ fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64, try_
     let prores = (fmt == OutputFormat::ProRes).then_some(job.output.effective_prores_profile());
     let keyint = job.output.keyint(rate.as_f64());
     let external = if try_external { crate::hardware::open(job, w, h, rate, codes)? } else { None };
+    let prime = total > 1 && external.as_ref().is_some_and(crate::hardware::Hardware::prefers_early_submit);
+    let beside = if (prime || total > window.frames) && !job.deferred() { Beside::shared() } else { &SERIAL };
     // Frame reuse compares each frame with the previous one, so its frames encode one at a time.
     let reuse = if external.is_none() { Reuse::<Packet>::new(job, w, h, total, window.frames) } else { None };
     let mov = if brand == Brand::Mov && reuse.is_none() {
@@ -1517,24 +1530,30 @@ fn replay_groups(
     mut emit: impl FnMut(&Packet, u64) -> Result<()>,
 ) -> Result<u64> {
     let Some(mut store) = capture.take() else { return Ok(total) };
-    // No draw means no new source-file record. Seal the last fresh group,
-    // leave this replay out of disk history, then resume at the actual
-    // timeline index, even when a storage refusal ends replay early.
+    // No draw means no new source-file record. Seal the fresh group and
+    // resume at the actual timeline index, even after a storage refusal.
     if let Some(stream) = stream {
         stream.finish();
     }
     let mut end = total;
-    while job.sound()
-        && job.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
-        && let Some(next) = store.next_hit()
-    {
+    loop {
+        if !job.sound() || job.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu) {
+            if store.has_pending() {
+                let _ = job.replay_miss.set(crate::render_queue::ReplayMiss::RenderState);
+            }
+            break;
+        }
+        let Some(next) = store.next_hit() else { break };
         if next > *at {
             // Keep the dictionary across fresh groups, e.g. C in A B A C A.
             *capture = Some(store);
             end = next;
             break;
         }
-        let Some(packets) = store.take_group(*at) else { break };
+        let Some(packets) = store.take_group(*at) else {
+            let _ = job.replay_miss.set(crate::render_queue::ReplayMiss::GroupUnavailable);
+            break;
+        };
         let start = *at;
         for packet in packets {
             check_movie_stop(job)?;
@@ -1582,19 +1601,29 @@ impl MovieEncoders {
     fn make<'a>(&self, job: &Cx<'a>, end: u64) -> Result<Box<dyn VideoEncoder + 'a>> {
         let Self { w, h, rate, codes, channels, keyint, even, threads, .. } = *self;
         let om = job.job.output;
+        let preset = job.h264_preset();
+        let h264 = move || {
+            let mut cfg = h264_config(w, h, rate, om, codes, threads, preset);
+            // Each independent group needs one IDR. A second IDR at a
+            // cut could meet the next group's under the same id.
+            if even {
+                cfg.scenecut = false;
+            }
+            H264::open(cfg, rate, codes)
+        };
         let fmt = om.format;
         if even {
             let make: even::Make<'_> = Box::new(move || -> Result<Box<dyn VideoEncoder + '_>> {
                 Ok(match fmt {
-                    OutputFormat::H264 => Box::new(H264::one_group(w, h, rate, om, codes, threads)?),
+                    OutputFormat::H264 => Box::new(h264()?),
                     _ => Box::new(crate::hevc_av1::Av1::new(w, h, rate, om, codes)?),
                 })
             });
             return Ok(Box::new(even::EvenGroups::new(make, keyint, end)?));
         }
         Ok(match fmt {
-            OutputFormat::H264 => Box::new(H264::new(w, h, rate, om, codes, threads)?),
-            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, om, codes, end, job.job.options.stop)?),
+            OutputFormat::H264 => Box::new(h264()?),
+            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::for_job(job, w, h, rate, codes, end)?),
             OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::for_job(job, w, h, rate, codes)?),
             OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
             _ => Box::new(ProRes::new(w, h, om.effective_prores_profile(), channels, prores_colr(codes))),
@@ -1677,6 +1706,8 @@ async fn movie_attempt<'a>(
     let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, mut reuse, even, beside, limits, window } = setup;
     let MovieTracks { rate, brand, movie_ts, total, w, h, .. } = tracks;
     let using_external = external.is_some();
+    crate::preset::admit(job, comp, (w, h), rate, total, limits.h264, using_external);
+    let prime = beside.render_pool().is_some() && external.as_ref().is_some_and(crate::hardware::Hardware::prefers_early_submit);
     let with_audio = tracks.audio.is_some();
     let workers = limits.mov;
     let encoders = MovieEncoders { w, h, rate, codes, channels, keyint, even, threads: limits.h264, gop_pool: limits.gop_pool };
@@ -1731,7 +1762,10 @@ async fn movie_attempt<'a>(
     repeats.producer = producer.as_ref();
     let streaming = || encoders.streaming(job, comp, beside, input, brand, window.frames);
     // Single-stream encoders overlap each batch with the next render.
-    let first_end = window.movie_end(0, run_end);
+    // VT must establish its parameter sets on frame zero. Let the existing
+    // one-batch queue render ahead during that round trip. The next batch
+    // still ends at the original mux boundary, even on a short movie.
+    let first_end = if prime { run_end.min(1) } else { window.movie_end(0, run_end) };
     let cq = |enc: &mut Box<dyn VideoEncoder + '_>, px: &Pixels, k| priors::submit(producer.as_ref(), enc.as_mut(), px, k).map(gop_packets);
     let (mut pending, mut ready, seed) = if first_run.is_none() {
         (Vec::new(), Vec::new(), None)
@@ -1800,6 +1834,7 @@ async fn movie_attempt<'a>(
         audio.drain(job, mux)?;
         job.timed(Stage::Write, || {
             let mut emit = |sample: WriteSample<'_>| -> Result<()> {
+                job.verify_master(sample.data, (w, h))?;
                 mux.write_sample(vt, sample).map_err(mux_err)?;
                 if let Some(outputs) = companions.as_deref_mut() {
                     outputs.sample(job, sample, &window);
@@ -1817,7 +1852,7 @@ async fn movie_attempt<'a>(
                 emit(WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.cto, is_sync: p.key })?;
             }
             if let Some(store) = recording {
-                store.capture(ps);
+                store.capture(job, ps);
             }
             Ok(())
         })
@@ -2053,7 +2088,8 @@ mod tests {
         use craft_video::h264::{EncoderConfig, Preset};
         let defaults = EncoderConfig::new(640, 360, 30, 1);
         let mut om = OutputModule::default();
-        let config = |om: &OutputModule| h264_config(640, 360, FrameRate::new(30, 1), om, Codes { primaries: 1, transfer: 1, matrix: 1 }, None);
+        let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+        let config = |om: &OutputModule| h264_config(640, 360, FrameRate::new(30, 1), om, codes, None, om.h264_preset);
         let balanced = config(&om);
         assert_eq!((balanced.preset, balanced.bframes), (defaults.preset, defaults.bframes));
         om.h264_preset = H264Preset::Speed;
@@ -2069,7 +2105,7 @@ mod tests {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
         for height in [2, 64, 66, 1080, u32::MAX] {
-            let cfg = h264_config(640, height, FrameRate::new(30, 1), &OutputModule::default(), codes, Some(1));
+            let cfg = h264_config(640, height, FrameRate::new(30, 1), &OutputModule::default(), codes, Some(1), H264Preset::Balanced);
             assert_eq!(cfg.threads, 1);
             let rows = height.div_ceil(16) as usize;
             assert_eq!(cfg.slices, cores.min(rows.div_ceil(4)));
@@ -2092,7 +2128,7 @@ mod tests {
             })
             .collect();
         let encode = |threads: Option<usize>| {
-            let cfg = h264_config(w as u32, h as u32, FrameRate::new(30, 1), &OutputModule::default(), codes, threads);
+            let cfg = h264_config(w as u32, h as u32, FrameRate::new(30, 1), &OutputModule::default(), codes, threads, H264Preset::Balanced);
             let mut enc = craft_video::h264::Encoder::new(cfg).expect("encoder");
             let mut packets = vec![];
             for (k, (y, u, v)) in frames.iter().enumerate() {
@@ -2497,6 +2533,60 @@ mod tests {
         let (mut y, mut u, mut v) = (vec![], vec![], vec![]);
         rgba_to_yuv420(&grey, 512, 1, &mut y, &mut u, &mut v);
         assert_eq!((y, u, v), yuv420_reference(&grey, 512, 1));
+    }
+
+    #[test]
+    fn planar_movie_input_matches_staged_rgb_across_runs_and_depth_overrides() {
+        use effectcraft_project::render_queue::{ColorDepth, RenderSettings};
+        use effectcraft_project::{ItemId, Project};
+
+        // Two complete runs and a final cell. Dither must not restart at a run boundary.
+        let mut comp = Comp::new(258, 6, FrameRate::new(25, 1), Tick::from_seconds_f64(1.0));
+        comp.background = [0.35, 0.02, 0.85];
+        let mut img = effectcraft_raster::Image::new(comp.width, comp.height);
+        for (i, pixel) in img.data.iter_mut().enumerate() {
+            let a = (i % 19) as f32 / 18.0;
+            let v = (i % 127) as f32 / 126.0;
+            *pixel = [v * a, (1.0 - v) * a, 1.3 * v * a, a];
+        }
+        // A half-code in eight-bit luma exposes premature rounding in ten-bit output.
+        img.data[0] = [166.0 / 255.0, 168.0 / 255.0, 0.0, 1.0];
+        // A chroma cell sensitive to addition order in the final run.
+        for (i, rgb) in [(256, [182, 111, 196]), (257, [157, 35, 177]), (514, [88, 80, 243]), (515, [215, 23, 101])] {
+            let [r, g, b] = rgb.map(|x| x as f32 / 255.0);
+            img.data[i] = [r, g, b, 1.0];
+        }
+        let project = Project::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        for (color_depth, codes) in [
+            (ColorDepth::Bpc8, Codes420::Eight),
+            (ColorDepth::Bpc8, Codes420::Ten),
+            (ColorDepth::Bpc16, Codes420::Eight),
+            (ColorDepth::Bpc32, Codes420::Eight),
+        ] {
+            let settings = RenderSettings { color_depth, ..Default::default() };
+            let job = crate::Job {
+                project: &project,
+                footage: &effectcraft_render::NoFootage,
+                expr: None,
+                accel: None,
+                comp: ItemId(0),
+                settings: &settings,
+                output: &output,
+                path: "/a/movie.mp4",
+                sink: None,
+                nested_switches: true,
+                options: Default::default(),
+            };
+            let cx = Cx::new(&job);
+            let to = Yuv420::from(codes);
+            for (channels, w, h) in [(Channels::Rgb, 258, 6), (Channels::Rgb, 256, 8), (Channels::Alpha, 258, 6)] {
+                let rgba = cx.pixels(&img, &comp, channels, w, h);
+                let Pixels::Yuv420(mode, frame) = Input::Yuv420(to).pack(&cx, &comp, &img, channels, w, h) else { panic!("expected planes") };
+                assert_eq!(mode, to);
+                assert_eq!(frame, to.convert(&rgba, w as usize, h as usize), "{color_depth:?} {codes:?} {channels:?} {w}x{h}");
+            }
+        }
     }
 
     #[test]
