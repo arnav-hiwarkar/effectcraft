@@ -1,0 +1,914 @@
+46b4f4f5bf68db51e4081f41b676b5b7e2277d50
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:12:1
+   |
+12 | repository = "https://github.com/storytold/effectcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 1 warning
+    Updating git repository `https://github.com/storytold/egui.git`
+    Updating git repository `https://github.com/storytold/craft-libs`
+    Updating git repository `https://github.com/storytold/winit.git`
+    Updating crates.io index
+    Updating git repository `https://github.com/storytold/filmcraft`
+    Updating git repository `https://github.com/storytold/cpal`
+    Updating git repository `https://github.com/storytold/craft-ai-integrations`
+ Downloading crates ...
+  Downloaded adler2 v2.0.1
+  Downloaded rustc-hash v2.1.3
+  Downloaded siphasher v1.0.4
+  Downloaded same-file v1.0.6
+  Downloaded seq-macro v0.3.6
+  Downloaded dlib v0.5.3
+  Downloaded scopeguard v1.2.0
+  Downloaded simd_helpers v0.1.0
+  Downloaded rustversion v1.0.23
+  Downloaded simdutf8 v0.1.5
+  Downloaded sha2 v0.10.9
+  Downloaded strsim v0.11.1
+  Downloaded symphonia-codec-alac v0.5.5
+  Downloaded derive_builder v0.20.2
+  Downloaded crypto-common v0.1.7
+  Downloaded dary_heap v0.3.9
+  Downloaded shlex v2.0.1
+  Downloaded simd-adler32 v0.3.10
+  Downloaded safetensors v0.8.0
+  Downloaded stable_deref_trait v1.2.1
+  Downloaded strum v0.28.0
+  Downloaded tag_ptr v0.1.0
+  Downloaded strict-num v0.1.1
+  Downloaded symphonia-utils-xiph v0.5.5
+  Downloaded utf16_iter v1.0.5
+  Downloaded symphonia-codec-pcm v0.6.1
+  Downloaded time-core v0.1.9
+  Downloaded symphonia v0.5.5
+  Downloaded symphonia-codec-adpcm v0.6.1
+  Downloaded symphonia-codec-alac v0.6.1
+  Downloaded symphonia-codec-pcm v0.5.5
+  Downloaded tap v1.0.1
+  Downloaded thiserror-impl v2.0.21
+  Downloaded unicode-linebreak v0.1.5
+  Downloaded ryu v1.0.23
+  Downloaded serde_core v1.0.229
+  Downloaded serde_derive v1.0.229
+  Downloaded darling_macro v0.20.11
+  Downloaded dashmap v6.2.1
+  Downloaded symphonia v0.6.1
+  Downloaded symphonia-common v0.6.1
+  Downloaded utf8_iter v1.0.4
+  Downloaded derive_builder_macro v0.20.2
+  Downloaded symphonia-format-riff v0.5.5
+  Downloaded small_btree v0.1.0
+  Downloaded symphonia-format-ogg v0.5.5
+  Downloaded symphonia-format-riff v0.6.1
+  Downloaded symphonia-metadata v0.5.5
+  Downloaded termcolor v1.4.1
+  Downloaded symphonia-codec-vorbis v0.5.5
+  Downloaded symphonia-codec-vorbis v0.6.1
+  Downloaded static_assertions v1.1.0
+  Downloaded string-interner v0.19.0
+  Downloaded symphonia-bundle-flac v0.5.5
+  Downloaded symphonia-format-caf v0.6.1
+  Downloaded toml_datetime v1.1.2+spec-1.1.0
+  Downloaded stringprep v0.1.5
+  Downloaded symphonia-bundle-flac v0.6.1
+  Downloaded tinystr v0.8.4
+  Downloaded dyn-stack v0.13.2
+  Downloaded dyn-stack-macros v0.1.3
+  Downloaded strum_macros v0.28.0
+  Downloaded symphonia-codec-aac v0.5.5
+  Downloaded tempfile v3.27.0
+  Downloaded serde v1.0.229
+  Downloaded smallvec v1.16.2
+  Downloaded symphonia-format-isomp4 v0.6.1
+  Downloaded v_frame v0.3.9
+  Downloaded wgpu-core-deps-windows-linux-android v30.0.1
+  Downloaded ryu-js v1.0.3
+  Downloaded symphonia-metadata v0.6.1
+  Downloaded tiny-skia-path v0.12.0
+  Downloaded zerofrom v0.1.8
+  Downloaded spin v0.9.9
+  Downloaded spirv v0.4.0+sdk-1.4.341.0
+  Downloaded symphonia-codec-aac v0.6.1
+  Downloaded symphonia-format-isomp4 v0.5.5
+  Downloaded symphonia-format-ogg v0.6.1
+  Downloaded synstructure v0.14.0
+  Downloaded thiserror v2.0.21
+  Downloaded time-macros v0.2.32
+  Downloaded toml_parser v1.1.5+spec-1.1.0
+  Downloaded unicode-ident v1.0.26
+  Downloaded unicode-properties v0.1.4
+  Downloaded web-time v1.1.0
+  Downloaded thin-vec v0.2.20
+  Downloaded unicode-bidi v0.3.18
+  Downloaded wasmi_collections v2.0.0
+  Downloaded derive_builder_core v0.20.2
+  Downloaded dynify-macros v0.1.2
+  Downloaded either v1.18.0
+  Downloaded tinyvec v1.13.3
+  Downloaded symphonia-bundle-mp3 v0.5.5
+  Downloaded zmij v1.0.23
+  Downloaded ruzstd v0.9.1
+  Downloaded symphonia-format-mkv v0.6.1
+  Downloaded toml_edit v0.25.15+spec-1.1.0
+  Downloaded digest v0.10.7
+  Downloaded unicode_categories v0.1.1
+  Downloaded symphonia-bundle-mp3 v0.6.1
+  Downloaded av1-grain v0.2.5
+  Downloaded url v2.5.8
+  Downloaded symphonia-core v0.5.5
+  Downloaded tiff v0.11.3
+  Downloaded unicode-segmentation v1.13.3
+  Downloaded boa_gc v0.22.0
+  Downloaded boa_interner v0.22.0
+  Downloaded typenum v1.20.1
+  Downloaded unicode-normalization-alignments v0.1.12
+  Downloaded zerotrie v0.2.5
+  Downloaded boa_macros v0.22.0
+  Downloaded serde_json v1.0.154
+  Downloaded unicode-normalization v0.1.25
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded deranged v0.5.8
+  Downloaded document-features v0.2.12
+  Downloaded dynify v0.1.2
+  Downloaded equator v0.4.2
+  Downloaded equator-macro v0.4.2
+  Downloaded form_urlencoded v1.2.2
+  Downloaded gemm-f16 v0.19.0
+  Downloaded idna_adapter v1.2.2
+  Downloaded symphonia-core v0.6.1
+  Downloaded typed-path v0.13.0
+  Downloaded chacha20 v0.10.2
+  Downloaded cow-utils v0.1.3
+  Downloaded crc32fast v1.5.2
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded displaydoc v0.2.7
+  Downloaded errno v0.3.14
+  Downloaded futures-io v0.3.34
+  Downloaded heck v0.5.0
+  Downloaded lebe v0.5.3
+  Downloaded skrifa v0.44.0
+  Downloaded tokenizers v0.23.2
+  Downloaded itoa v1.0.18
+  Downloaded tiny-skia v0.12.0
+  Downloaded unicode-width v0.2.2
+  Downloaded zlib-rs v0.6.8
+  Downloaded blake3 v1.8.7
+  Downloaded constant_time_eq v0.4.2
+  Downloaded libloading v0.8.9
+  Downloaded skrifa v0.47.0
+  Downloaded syn v3.0.6
+  Downloaded time v0.3.55
+  Downloaded wasmparser v0.261.0
+  Downloaded zip v9.9.0
+  Downloaded candle-nn v0.11.1
+  Downloaded lock_api v0.4.14
+  Downloaded lz4_flex v0.14.0
+  Downloaded syn v2.0.119
+  Downloaded event-listener-strategy v0.5.4
+  Downloaded regress v0.12.0
+  Downloaded rustix v1.1.6
+  Downloaded fnv v1.0.7
+  Downloaded generic-array v0.14.7
+  Downloaded lazy_static v1.5.1
+  Downloaded wgpu-hal v30.0.1
+  Downloaded gemm-c32 v0.19.0
+  Downloaded multiversion_no_op v1.0.0
+  Downloaded nom v7.1.3
+  Downloaded nom v8.0.0
+  Downloaded presser v0.3.1
+  Downloaded regex-lite v0.1.9
+  Downloaded spm_precompiled v0.1.4
+  Downloaded av-scenechange v0.14.1
+  Downloaded candle-core v0.11.1
+  Downloaded extended v0.1.0
+  Downloaded gemm-c64 v0.19.0
+  Downloaded gemm-f32 v0.19.0
+  Downloaded gemm-f64 v0.19.0
+  Downloaded hayro-ccitt v0.3.0
+  Downloaded khronos-egl v6.0.0
+  Downloaded leb128fmt v0.1.0
+  Downloaded litrs v1.0.0
+  Downloaded log v0.4.34
+  Downloaded moxcms v0.8.1
+  Downloaded parking_lot v0.12.5
+  Downloaded parking_lot_core v0.9.12
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded darling v0.20.11
+  Downloaded equivalent v1.0.2
+  Downloaded fdeflate v0.3.7
+  Downloaded futures-core v0.3.34
+  Downloaded proc-macro-crate v3.5.0
+  Downloaded profiling v1.0.18
+  Downloaded regex v1.13.1
+  Downloaded wgpu-naga-bridge v30.0.1
+  Downloaded as-slice v0.2.1
+  Downloaded bit-vec v0.8.0
+  Downloaded find-msvc-tools v0.1.14
+  Downloaded fastrand v2.5.0
+  Downloaded ident_case v1.0.1
+  Downloaded rand_core v0.10.1
+  Downloaded md-5 v0.10.6
+  Downloaded zeroize_derive v1.5.0
+  Downloaded version_check v0.9.5
+  Downloaded bit_field v0.10.3
+  Downloaded fixedbitset v0.5.7
+  Downloaded gemm-common v0.19.0
+  Downloaded no_std_io2 v0.9.4
+  Downloaded bit-vec v0.9.1
+  Downloaded fax v0.2.7
+  Downloaded float8 v0.7.0
+  Downloaded jobserver v0.1.35
+  Downloaded font-types v0.12.5
+  Downloaded gemm v0.19.0
+  Downloaded polycool v0.4.0
+  Downloaded foldhash v0.2.0
+  Downloaded gif v0.14.2
+  Downloaded portable-atomic v1.15.0
+  Downloaded num_threads v0.1.7
+  Downloaded paste v1.0.15
+  Downloaded rand_core v0.9.5
+  Downloaded byteorder v1.5.0
+  Downloaded event-listener v5.4.2
+  Downloaded futures-lite v2.6.1
+  Downloaded jpeg-encoder v0.7.1
+  Downloaded macro_rules_attribute-proc_macro v0.2.3
+  Downloaded wasm-encoder v0.261.0
+  Downloaded aligned v0.4.3
+  Downloaded darling_core v0.20.11
+  Downloaded fast-float2 v0.2.4
+  Downloaded foldhash v0.1.5
+  Downloaded num_enum_derive v0.7.6
+  Downloaded zerovec-derive v0.11.6
+  Downloaded zune-core v0.5.3
+  Downloaded anyhow v1.0.104
+  Downloaded getrandom v0.3.4
+  Downloaded getrandom v0.4.3
+  Downloaded gpu-allocator v0.28.0
+  Downloaded half v2.7.1
+  Downloaded intrusive-collections v0.10.3
+  Downloaded macro_rules_attribute v0.2.3
+  Downloaded bytemuck_derive v1.12.1
+  Downloaded daachorse v3.0.3
+  Downloaded icu_provider v2.3.1
+  Downloaded pin-project v1.1.13
+  Downloaded rand_chacha v0.9.0
+  Downloaded icu_locale_core v2.3.0
+  Downloaded icu_normalizer_data v2.3.0
+  Downloaded base64 v0.13.1
+  Downloaded futures-concurrency v7.7.1
+  Downloaded image-webp v0.2.4
+  Downloaded maybe-rayon v0.1.1
+  Downloaded write16 v1.0.0
+  Downloaded flate2 v1.1.10
+  Downloaded memory-stats v1.2.0
+  Downloaded castaway v0.2.4
+  Downloaded wat v1.261.0
+  Downloaded ppv-lite86 v0.2.21
+  Downloaded euclid v0.22.14
+  Downloaded icu_collections v2.3.0
+  Downloaded proc-macro2 v1.0.107
+  Downloaded rand_distr v0.5.1
+  Downloaded reborrow v0.5.5
+  Downloaded bitflags v2.13.2
+  Downloaded icu_properties v2.3.0
+  Downloaded indexmap v2.14.2
+  Downloaded pulp-wasm-simd-flag v0.1.1
+  Downloaded fancy-regex v0.17.0
+  Downloaded hashbrown v0.14.5
+  Downloaded hayro-jpeg2000 v0.3.5
+  Downloaded matrixmultiply v0.3.11
+  Downloaded memchr v2.8.3
+  Downloaded parking v2.2.1
+  Downloaded pastey v0.1.1
+  Downloaded pastey v0.2.3
+  Downloaded percent-encoding v2.3.2
+  Downloaded wasmi_ir v2.0.0
+  Downloaded zeroize v1.9.1
+  Downloaded zerovec v0.11.8
+  Downloaded aho-corasick v1.1.5
+  Downloaded alloc-no-stdlib v3.0.0
+  Downloaded arg_enum_proc_macro v0.3.4
+  Downloaded arrayref v0.3.9
+  Downloaded byteorder-lite v0.1.0
+  Downloaded esaxx-rs v0.1.10
+  Downloaded glow v0.17.0
+  Downloaded hashbrown v0.15.5
+  Downloaded hashbrown v0.16.1
+  Downloaded hashbrown v0.17.1
+  Downloaded icu_properties_data v2.3.0
+  Downloaded itertools v0.14.0
+  Downloaded itertools v0.15.0
+  Downloaded kurbo v0.13.1
+  Downloaded libm v0.2.16
+  Downloaded litemap v0.8.3
+  Downloaded aligned-vec v0.6.4
+  Downloaded bumpalo v3.20.3
+  Downloaded idna v1.1.0
+  Downloaded once_cell v1.21.4
+  Downloaded ordered-float v5.5.0
+  Downloaded wgpu-types v30.0.1
+  Downloaded bytemuck v1.25.2
+  Downloaded oneshot v0.2.1
+  Downloaded phf_macros v0.14.0
+  Downloaded read-fonts v0.44.0
+  Downloaded regex-automata v0.4.18
+  Downloaded rustc-hash v1.1.0
+  Downloaded wasmi v2.0.0
+  Downloaded allocator-api2 v0.2.21
+  Downloaded base64 v0.23.1
+  Downloaded exr v1.74.2
+  Downloaded memmap2 v0.9.11
+  Downloaded num_enum v0.7.6
+  Downloaded boa_ast v0.22.0
+  Downloaded harfrust v0.12.0
+  Downloaded image v0.25.10
+  Downloaded pxfm v0.1.30
+  Downloaded encoding_rs v0.8.42
+  Downloaded icu_normalizer v2.3.0
+  Downloaded phf v0.14.0
+  Downloaded alloc-stdlib v0.3.0
+  Downloaded num-bigint v0.5.1
+  Downloaded cpufeatures v0.2.17
+  Downloaded libc v0.2.189
+  Downloaded yoke v0.8.3
+  Downloaded num-conv v0.2.2
+  Downloaded quick-error v2.0.1
+  Downloaded zerocopy-derive v0.8.59
+  Downloaded new_debug_unreachable v1.0.6
+  Downloaded num-derive v0.4.2
+  Downloaded phf_generator v0.14.0
+  Downloaded async-channel v2.5.0
+  Downloaded noop_proc_macro v0.3.0
+  Downloaded quote v1.0.47
+  Downloaded num-complex v0.4.6
+  Downloaded rand v0.10.3
+  Downloaded miniz_oxide v0.9.1
+  Downloaded num-bigint v0.4.8
+  Downloaded core_detect v1.0.0
+  Downloaded rand v0.9.5
+  Downloaded codespan-reporting v0.13.1
+  Downloaded cfg_aliases v0.2.2
+  Downloaded arrayvec v0.7.8
+  Downloaded rav1e v0.8.1
+  Downloaded quick-xml v0.41.0
+  Downloaded raw-cpuid v11.6.0
+  Downloaded bit-set v0.10.0
+  Downloaded cpufeatures v0.3.1
+  Downloaded ash v0.38.0+1.3.281
+  Downloaded concurrent-queue v2.5.0
+  Downloaded constant_time_eq v0.6.2
+  Downloaded num_cpus v1.17.0
+  Downloaded pkg-config v0.3.34
+  Downloaded wasmi_core v2.0.0
+  Downloaded wayland-sys v0.31.11
+  Downloaded weezl v0.1.12
+  Downloaded writeable v0.6.4
+  Downloaded ahash v0.8.12
+  Downloaded autocfg v1.5.1
+  Downloaded bitflags v1.3.2
+  Downloaded built v0.8.1
+  Downloaded monostate v0.1.18
+  Downloaded monostate-impl v0.1.18
+  Downloaded naga-types v30.0.1
+  Downloaded pollster v1.0.1
+  Downloaded pulp v0.22.3
+  Downloaded renderdoc-sys v1.1.0
+  Downloaded wgpu-core v30.0.1
+  Downloaded winnow v1.0.4
+  Downloaded brotli-decompressor v6.4.0
+  Downloaded linux-raw-sys v0.12.1
+  Downloaded num-rational v0.4.2
+  Downloaded pin-project-lite v0.2.17
+  Downloaded raw-window-handle v0.6.2
+  Downloaded yoke-derive v0.8.4
+  Downloaded cc v1.5.1
+  Downloaded num-traits v0.2.19
+  Downloaded pin-project-internal v1.1.13
+  Downloaded zune-jpeg v0.5.15
+  Downloaded boa_parser v0.22.0
+  Downloaded boa_string v0.22.0
+  Downloaded compact_str v0.9.1
+  Downloaded rayon v1.12.0
+  Downloaded regex-syntax v0.8.11
+  Downloaded num-integer v0.1.47
+  Downloaded rawpointer v0.2.1
+  Downloaded wasmparser v0.228.0
+  Downloaded block-buffer v0.10.4
+  Downloaded color_quant v1.1.0
+  Downloaded rayon-cond v0.4.0
+  Downloaded rayon-core v1.13.0
+  Downloaded wast v261.0.0
+  Downloaded zune-inflate v0.2.54
+  Downloaded bit-set v0.8.0
+  Downloaded bitstream-io v4.10.0
+  Downloaded phf_shared v0.14.0
+  Downloaded potential_utf v0.1.6
+  Downloaded powerfmt v0.2.0
+  Downloaded y4m v0.8.0
+  Downloaded cfg-if v1.0.5
+  Downloaded zerofrom-derive v0.1.8
+  Downloaded miniz_oxide v0.8.9
+  Downloaded chrono v0.4.45
+  Downloaded minimal-lexical v0.2.1
+  Downloaded png v0.18.1
+  Downloaded profiling-procmacros v1.0.18
+  Downloaded qoi v0.4.1
+  Downloaded wgpu v30.0.1
+  Downloaded roxmltree v0.21.2
+  Downloaded pdf-writer v0.15.0
+  Downloaded zerocopy v0.8.59
+  Downloaded ndarray v0.17.2
+  Downloaded naga v30.0.1
+  Downloaded read-fonts v0.41.0
+  Downloaded boa_engine v0.22.0
+warning: profile package spec `filmcraft-av1` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+warning: profile package spec `filmcraft-dnx` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-dng`
+warning: profile package spec `filmcraft-h264` in profile `dev` did not match any packages
+warning: profile package spec `filmcraft-hevc` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-geom`
+warning: profile package spec `filmcraft-vp9` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.26
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.229
+   Compiling serde v1.0.229
+    Checking cfg-if v1.0.5
+   Compiling autocfg v1.5.1
+   Compiling libm v0.2.16
+   Compiling num-traits v0.2.19
+   Compiling syn v3.0.6
+   Compiling syn v2.0.119
+   Compiling thiserror v2.0.21
+    Checking bitflags v2.13.2
+   Compiling libc v0.2.189
+   Compiling crossbeam-utils v0.8.23
+    Checking memchr v2.8.3
+    Checking log v0.4.34
+   Compiling crossbeam-epoch v0.9.21
+   Compiling crossbeam-deque v0.8.8
+   Compiling version_check v0.9.5
+   Compiling rayon-core v1.13.0
+   Compiling getrandom v0.3.4
+    Checking either v1.18.0
+   Compiling zerocopy v0.8.59
+    Checking rand_core v0.9.5
+    Checking rayon v1.12.0
+    Checking simd-adler32 v0.3.10
+    Checking itoa v1.0.18
+    Checking adler2 v2.0.1
+   Compiling crc32fast v1.5.2
+   Compiling rustversion v1.0.23
+    Checking miniz_oxide v0.9.1
+    Checking once_cell v1.21.4
+    Checking zlib-rs v0.6.8
+    Checking flate2 v1.1.10
+   Compiling zmij v1.0.23
+   Compiling serde_json v1.0.154
+   Compiling paste v1.0.15
+   Compiling pulp v0.22.3
+    Checking scopeguard v1.2.0
+    Checking raw-cpuid v11.6.0
+    Checking pulp-wasm-simd-flag v0.1.1
+    Checking reborrow v0.5.5
+   Compiling generic-array v0.14.7
+    Checking lazy_static v1.5.1
+    Checking typenum v1.20.1
+    Checking crypto-common v0.1.7
+    Checking block-buffer v0.10.4
+    Checking digest v0.10.7
+   Compiling encoding_rs v0.8.42
+    Checking miniz_oxide v0.8.9
+    Checking allocator-api2 v0.2.21
+    Checking foldhash v0.2.0
+    Checking equivalent v1.0.2
+    Checking md-5 v0.10.6
+    Checking simdutf8 v0.1.5
+    Checking core_detect v1.0.0
+    Checking rand_core v0.10.1
+   Compiling getrandom v0.4.3
+   Compiling multiversion_no_op v1.0.0
+    Checking craft-cms v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking zune-inflate v0.2.54
+    Checking chrono v0.4.45
+    Checking lebe v0.5.3
+    Checking bit_field v0.10.3
+    Checking hashbrown v0.17.1
+   Compiling synstructure v0.14.0
+    Checking indexmap v2.14.2
+    Checking fastrand v2.5.0
+   Compiling rustix v1.1.6
+    Checking linux-raw-sys v0.12.1
+    Checking web-time v1.1.0
+    Checking regex-lite v0.1.9
+    Checking weezl v0.1.12
+    Checking stable_deref_trait v1.2.1
+    Checking cpufeatures v0.2.17
+    Checking zune-core v0.5.3
+    Checking zune-jpeg v0.5.15
+    Checking sha2 v0.10.9
+    Checking tempfile v3.27.0
+    Checking quick-xml v0.41.0
+    Checking quick-error v2.0.1
+    Checking num-integer v0.1.47
+    Checking fax v0.2.7
+    Checking rustc-hash v2.1.3
+   Compiling matrixmultiply v0.3.11
+    Checking fdeflate v0.3.7
+    Checking color_quant v1.1.0
+    Checking static_assertions v1.1.0
+    Checking pxfm v0.1.30
+    Checking byteorder-lite v0.1.0
+    Checking rawpointer v0.2.1
+    Checking image-webp v0.2.4
+    Checking gif v0.14.2
+    Checking moxcms v0.8.1
+    Checking png v0.18.1
+   Compiling constant_time_eq v0.6.2
+    Checking extended v0.1.0
+    Checking craft-codepage v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking cpufeatures v0.3.1
+    Checking bitflags v1.3.2
+   Compiling cfg_aliases v0.2.2
+    Checking typed-path v0.13.0
+    Checking craft-mime v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.14
+   Compiling cc v1.5.1
+   Compiling parking_lot_core v0.9.12
+    Checking writeable v0.6.4
+    Checking litemap v0.8.3
+   Compiling icu_properties_data v2.3.0
+    Checking strict-num v0.1.1
+    Checking alloc-no-stdlib v3.0.0
+    Checking utf8_iter v1.0.4
+    Checking unicode-bidi v0.3.18
+    Checking arrayref v0.3.9
+   Compiling pastey v0.2.3
+    Checking unicode-width v0.2.2
+    Checking alloc-stdlib v0.3.0
+    Checking lock_api v0.4.14
+   Compiling dyn-stack-macros v0.1.3
+    Checking constant_time_eq v0.4.2
+    Checking ryu v1.0.23
+   Compiling icu_normalizer_data v2.3.0
+    Checking brotli-decompressor v6.4.0
+   Compiling zerocopy-derive v0.8.59
+   Compiling zeroize_derive v1.5.0
+   Compiling serde_derive v1.0.229
+   Compiling bytemuck_derive v1.12.1
+   Compiling thiserror-impl v2.0.21
+    Checking bytemuck v1.25.2
+    Checking num-complex v0.4.6
+   Compiling zerofrom-derive v0.1.8
+    Checking ppv-lite86 v0.2.21
+    Checking rand_chacha v0.9.0
+    Checking rand v0.9.5
+    Checking smallvec v1.16.2
+    Checking arrayvec v0.7.8
+    Checking rand_distr v0.5.1
+    Checking craft-color v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-color-transform v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking half v2.7.1
+    Checking symphonia-core v0.6.1
+    Checking exr v1.74.2
+    Checking symphonia-metadata v0.6.1
+    Checking craft-time v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-media v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking effectcraft-geom v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/geom)
+    Checking craft-exr v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-ecproj-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking effectcraft-color v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/color)
+   Compiling yoke-derive v0.8.4
+    Checking symphonia-common v0.6.1
+    Checking effectcraft-keyframe v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/keyframe)
+    Checking tiff v0.11.3
+    Checking craft-xml v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking effectcraft-raster v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/raster)
+    Checking polycool v0.4.0
+    Checking qoi v0.4.1
+   Compiling zerovec-derive v0.11.6
+    Checking image v0.25.10
+    Checking kurbo v0.13.1
+    Checking ndarray v0.17.2
+   Compiling displaydoc v0.2.7
+    Checking effectcraft-segment v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/segment)
+    Checking zerofrom v0.1.8
+    Checking effectcraft-project v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/project)
+    Checking font-types v0.12.5
+    Checking zeroize v1.9.1
+    Checking zip v9.9.0
+    Checking symphonia-core v0.5.5
+    Checking symphonia-format-isomp4 v0.6.1
+    Checking effectcraft-track v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/track)
+    Checking symphonia-format-caf v0.6.1
+    Checking symphonia-format-ogg v0.6.1
+    Checking symphonia-bundle-flac v0.6.1
+    Checking yoke v0.8.3
+    Checking zerovec v0.11.8
+    Checking symphonia-codec-vorbis v0.6.1
+    Checking symphonia-codec-alac v0.6.1
+    Checking symphonia-format-mkv v0.6.1
+    Checking symphonia-codec-aac v0.6.1
+    Checking symphonia-format-riff v0.6.1
+    Checking symphonia-codec-adpcm v0.6.1
+    Checking tinystr v0.8.4
+    Checking symphonia-bundle-mp3 v0.6.1
+    Checking symphonia-codec-pcm v0.6.1
+    Checking icu_locale_core v2.3.0
+    Checking zerotrie v0.2.5
+    Checking potential_utf v0.1.6
+    Checking linesweeper v0.5.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking effectcraft-effects v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/effects)
+    Checking symphonia v0.6.1
+    Checking craft-tiff v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-timeline v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling blake3 v1.8.7
+    Checking icu_provider v2.3.1
+    Checking craft-audio v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking icu_collections v2.3.0
+    Checking read-fonts v0.41.0
+    Checking craft-video v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking tiny-skia-path v0.12.0
+    Checking tiny-skia v0.12.0
+    Checking symphonia-metadata v0.5.5
+    Checking craft-zip v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-pcraft-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-vectorcraft-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking dyn-stack v0.13.2
+    Checking libloading v0.8.9
+    Checking ruzstd v0.9.1
+   Compiling fnv v1.0.7
+   Compiling ident_case v1.0.1
+   Compiling seq-macro v0.3.6
+   Compiling strsim v0.11.1
+    Checking skrifa v0.44.0
+    Checking gemm-common v0.19.0
+   Compiling darling_core v0.20.11
+    Checking harfrust v0.12.0
+    Checking craft-doc v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking effectcraft-path v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/path)
+    Checking icu_properties v2.3.0
+    Checking filmcraft-time v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking craft-metadata v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-raw v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-frame v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-jpeg v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-y4m v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-psd v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-tga v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking filmcraft-color v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking hashbrown v0.16.1
+    Checking craft-dds v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking roxmltree v0.21.2
+    Checking write16 v1.0.0
+    Checking jpeg-encoder v0.7.1
+    Checking rustc-hash v1.1.0
+   Compiling siphasher v1.0.4
+    Checking unicode-linebreak v0.1.5
+    Checking utf16_iter v1.0.5
+    Checking icu_normalizer v2.3.0
+    Checking effectcraft-text v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/text)
+   Compiling phf_shared v0.14.0
+    Checking naga-types v30.0.1
+    Checking craft-image-codecs v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking filmcraft-frame v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking filmcraft-dng v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking craft-media-source v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-hdr v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-dpx v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling naga v30.0.1
+    Checking tinyvec v1.13.3
+   Compiling pkg-config v0.3.34
+    Checking craft-sniff v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking bit-vec v0.9.1
+   Compiling ash v0.38.0+1.3.281
+   Compiling phf_generator v0.14.0
+    Checking bit-set v0.10.0
+    Checking unicode-normalization v0.1.25
+    Checking filmcraft-media v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking craft-mesh v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling wayland-sys v0.31.11
+    Checking symphonia-utils-xiph v0.5.5
+    Checking parking_lot v0.12.5
+    Checking craft-geom v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking codespan-reporting v0.13.1
+    Checking aho-corasick v1.1.5
+    Checking spirv v0.4.0+sdk-1.4.341.0
+    Checking unicode-properties v0.1.4
+    Checking ryu-js v1.0.3
+    Checking parking v2.2.1
+    Checking pin-project-lite v0.2.17
+    Checking fast-float2 v0.2.4
+    Checking regex-syntax v0.8.11
+   Compiling khronos-egl v6.0.0
+   Compiling cow-utils v0.1.3
+   Compiling winnow v1.0.4
+    Checking raw-window-handle v0.6.2
+   Compiling boa_macros v0.22.0
+    Checking regex-automata v0.4.18
+   Compiling toml_parser v1.1.5+spec-1.1.0
+    Checking wgpu-types v30.0.1
+    Checking boa_string v0.22.0
+    Checking stringprep v0.1.5
+    Checking craft-pathops v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking effectcraft-model v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/model)
+   Compiling darling_macro v0.20.11
+   Compiling phf_macros v0.14.0
+   Compiling darling v0.20.11
+   Compiling derive_builder_core v0.20.2
+    Checking dlib v0.5.3
+    Checking read-fonts v0.44.0
+    Checking craft-texture v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling wgpu-hal v30.0.1
+   Compiling ahash v0.8.12
+    Checking bit-vec v0.8.0
+    Checking thin-vec v0.2.20
+    Checking lz4_flex v0.14.0
+   Compiling esaxx-rs v0.1.10
+    Checking presser v0.3.1
+   Compiling toml_datetime v1.1.2+spec-1.1.0
+    Checking minimal-lexical v0.2.1
+   Compiling heck v0.5.0
+    Checking nom v7.1.3
+   Compiling strum_macros v0.28.0
+    Checking gpu-allocator v0.28.0
+   Compiling toml_edit v0.25.15+spec-1.1.0
+    Checking skrifa v0.47.0
+   Compiling derive_builder_macro v0.20.2
+    Checking effectcraft-render v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/render)
+    Checking boa_gc v0.22.0
+    Checking bit-set v0.8.0
+    Checking phf v0.14.0
+    Checking wgpu-naga-bridge v30.0.1
+    Checking craft-svg v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking hayro-syntax v0.7.2 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking idna_adapter v1.2.2
+    Checking gemm-f32 v0.19.0
+   Compiling monostate-impl v0.1.18
+    Checking pdf-writer v0.15.0
+    Checking castaway v0.2.4
+    Checking itertools v0.14.0
+    Checking ordered-float v5.5.0
+    Checking base64 v0.13.1
+   Compiling macro_rules_attribute-proc_macro v0.2.3
+    Checking futures-core v0.3.34
+    Checking glow v0.17.0
+    Checking unicode-segmentation v1.13.3
+    Checking renderdoc-sys v1.1.0
+    Checking profiling v1.0.18
+    Checking craft-eps v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking percent-encoding v2.3.2
+    Checking form_urlencoded v1.2.2
+    Checking macro_rules_attribute v0.2.3
+    Checking spm_precompiled v0.1.4
+    Checking rayon-cond v0.4.0
+    Checking monostate v0.1.18
+    Checking craft-ps v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking compact_str v0.9.1
+    Checking gemm-f16 v0.19.0
+    Checking craft-pdf v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking idna v1.1.0
+    Checking effectcraft-svg v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/svg)
+    Checking boa_interner v0.22.0
+    Checking fancy-regex v0.17.0
+    Checking derive_builder v0.20.2
+   Compiling proc-macro-crate v3.5.0
+    Checking regex v1.13.1
+    Checking event-listener v5.4.2
+    Checking gemm-c32 v0.19.0
+    Checking gemm-c64 v0.19.0
+    Checking gemm-f64 v0.19.0
+    Checking unicode-normalization-alignments v0.1.12
+    Checking dary_heap v0.3.9
+    Checking craft-docpath v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking num-bigint v0.5.1
+   Compiling pin-project-internal v1.1.13
+   Compiling equator-macro v0.4.2
+   Compiling wgpu-core v30.0.1
+    Checking daachorse v3.0.3
+   Compiling litrs v1.0.0
+    Checking unicode_categories v0.1.1
+    Checking craft-cfb v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking futures-io v0.3.34
+   Compiling num-conv v0.2.2
+   Compiling portable-atomic v1.15.0
+    Checking strum v0.28.0
+   Compiling time-core v0.1.9
+   Compiling time-macros v0.2.32
+    Checking boa_ast v0.22.0
+    Checking equator v0.4.2
+    Checking futures-lite v2.6.1
+    Checking tokenizers v0.23.2
+   Compiling document-features v0.2.12
+   Compiling num_enum_derive v0.7.6
+    Checking gemm v0.19.0
+    Checking wgpu-core-deps-windows-linux-android v30.0.1
+    Checking event-listener-strategy v0.5.4
+    Checking effectcraft-pdf v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/pdf)
+    Checking url v2.5.8
+    Checking symphonia-bundle-flac v0.5.5
+    Checking symphonia-codec-vorbis v0.5.5
+    Checking symphonia-format-isomp4 v0.5.5
+    Checking symphonia-format-ogg v0.5.5
+    Checking effectcraft-psd v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/psd)
+    Checking safetensors v0.8.0
+    Checking symphonia-format-riff v0.5.5
+    Checking symphonia-bundle-mp3 v0.5.5
+    Checking symphonia-codec-pcm v0.5.5
+    Checking symphonia-codec-aac v0.5.5
+    Checking symphonia-codec-alac v0.5.5
+    Checking float8 v0.7.0
+    Checking filmcraft-geom v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling dynify-macros v0.1.2
+   Compiling wgpu v30.0.1
+    Checking pin-project v1.1.13
+    Checking chacha20 v0.10.2
+    Checking memmap2 v0.9.11
+    Checking num_cpus v1.17.0
+    Checking regress v0.12.0
+    Checking concurrent-queue v2.5.0
+    Checking num_threads v0.1.7
+    Checking powerfmt v0.2.0
+    Checking base64 v0.23.1
+    Checking fixedbitset v0.5.7
+    Checking hashbrown v0.14.5
+    Checking byteorder v1.5.0
+    Checking deranged v0.5.8
+    Checking leb128fmt v0.1.0
+    Checking wasm-encoder v0.261.0
+    Checking time v0.3.55
+    Checking candle-core v0.11.1
+    Checking boa_parser v0.22.0
+    Checking num_enum v0.7.6
+    Checking dashmap v6.2.1
+    Checking futures-concurrency v7.7.1
+    Checking craft-prproj v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking async-channel v2.5.0
+    Checking rand v0.10.3
+    Checking filmcraft-project v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking dynify v0.1.2
+    Checking symphonia v0.5.5
+    Checking aligned-vec v0.6.4
+    Checking filmcraft-cfb v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking craft-aaf v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-gif v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking filmcraft-matroska v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking filmcraft-isobmff v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking filmcraft-bitstream v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking small_btree v0.1.0
+    Checking itertools v0.15.0
+    Checking bumpalo v3.20.3
+   Compiling wasmparser v0.228.0
+   Compiling wasmi_ir v2.0.0
+    Checking oneshot v0.2.1
+    Checking tag_ptr v0.1.0
+    Checking intrusive-collections v0.10.3
+    Checking tap v1.0.1
+    Checking boa_engine v0.22.0
+    Checking filmcraft-interchange v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking wast v261.0.0
+    Checking filmcraft-codecs v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking candle-nn v0.11.1
+    Checking craft-lottie v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking craft-webp v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking wasmi_core v2.0.0
+    Checking craft-aep v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling wasmi v2.0.0
+    Checking pollster v1.0.1
+    Checking wat v1.261.0
+    Checking effectcraft-sam2 v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/sam2)
+    Checking effectcraft-lottie v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/lottie)
+    Checking effectcraft-aep v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/aep)
+    Checking effectcraft-media v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/media)
+    Checking effectcraft-interchange v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/interchange)
+    Checking memory-stats v1.2.0
+    Checking wasmi_collections v2.0.0
+    Checking spin v0.9.9
+    Checking same-file v1.0.6
+    Checking effectcraft-export v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/export)
+    Checking effectcraft-helper-host v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/helper-host)
+    Checking effectcraft-expr v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/expr)
+    Checking effectcraft-engine v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/engine)
+    Checking effectcraft-plugin v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/plugin)
+    Checking effectcraft-script v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/script)
+    Checking effectcraft-host v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/host)
+    Finished `dev` profile [unoptimized] target(s) in 2m 56s
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:12:1
+   |
+12 | repository = "https://github.com/storytold/effectcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+layers: ok
