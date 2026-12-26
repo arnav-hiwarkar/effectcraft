@@ -5939,8 +5939,8 @@ mod tests {
         assert_eq!(ts_src.info().container, "MPEG-2 TS");
     }
 
-    struct H264Movie {
-        bytes: Arc<[u8]>,
+    pub(super) struct H264Movie {
+        pub(super) bytes: Arc<[u8]>,
         keyframes: Vec<(u64, usize)>,
         /// Presentation indices of the non-reference B pictures, which draft mode changes.
         b_frames: Vec<usize>,
@@ -5948,7 +5948,7 @@ mod tests {
 
     /// A small H.264 MP4 whose frames differ in luma, with one IDR every `keyint` frames and
     /// `bframes` reordered pictures between references.
-    fn generated_h264_movie(frames: usize, keyint: u32, bframes: u8) -> H264Movie {
+    pub(super) fn generated_h264_movie(frames: usize, keyint: u32, bframes: u8) -> H264Movie {
         use craft_video::h264::{Encoder, EncoderConfig, FrameType, PacketFormat, Profile, YuvFrame};
         use isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 

@@ -306,3 +306,48 @@ impl Route {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Batch, Codec, Format, WINDOW_LIMIT, colour, isobmff, picture, regular};
+    use crate::craft_source::tests::generated_h264_movie;
+
+    #[test]
+    fn backward_and_end_seeks_plan_independent_sync_runs() {
+        let movie = generated_h264_movie(11, 4, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        assert!(regular(track));
+        let format = Format { width: track.width, height: track.height, codec: Codec::Avc, ten: false };
+        for target in [10, 5, 0, 7, 2, 9] {
+            let run = Batch::plan(format, track, target, WINDOW_LIMIT, 16).unwrap();
+            assert_eq!(run.start, track.sync_sample_before(target));
+            assert!(run.start <= target && target < run.end);
+            assert!(track.samples[run.start].is_sync);
+            assert!(track.samples[run.start + 1..run.end].iter().all(|s| !s.is_sync));
+            assert!(run.end == track.samples.len() || track.samples[run.end].is_sync);
+            assert!(Batch::plan(format, track, target, format.bytes() - 1, 16).is_none());
+            assert!(Batch::plan(format, track, target, WINDOW_LIMIT, 0).is_none());
+            let one = Batch::plan(format, track, target, format.bytes(), 16).unwrap();
+            assert_eq!(one.end, target + 1);
+        }
+        let reordered = generated_h264_movie(12, 12, 2);
+        let file = isobmff::open(reordered.bytes.as_ref()).unwrap();
+        assert!(!regular(&file.tracks[0]));
+    }
+
+    #[test]
+    fn a_sync_flag_cannot_promote_a_predicted_picture_or_an_open_gop() {
+        // Synthetic length-prefixed NAL prefixes, not decodable pictures.
+        let avc = [0, 0, 0, 3, 0x41, 0x80, 0x7f];
+        let hevc = [0, 0, 0, 3, 21 << 1, 1, 0x80];
+        assert!(picture(Codec::Avc, &avc, false));
+        assert!(!picture(Codec::Avc, &avc, true));
+        assert!(!picture(Codec::Hevc, &hevc, true));
+        assert!(!picture(Codec::Avc, &[avc, avc].concat(), false));
+        assert!(!picture(Codec::Avc, &avc[..6], false));
+        assert!(colour(false, [1, 2, 1]));
+        assert!(!colour(true, [1, 1, 1]));
+        assert!(!colour(false, [1, 16, 1]));
+    }
+}
