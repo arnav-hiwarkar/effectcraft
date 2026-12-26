@@ -134,6 +134,7 @@ fn a_moving_solid_can_share_the_static_mask_before_its_first_animated_blur() {
     r.prepare_effects(id, &times);
     let (input, _) = r.planned_input(&ctx, layer).unwrap();
     assert!(input.img.data.len() < 513 * 257 / 4);
+    assert!(r.placement(&ctx, layer, &input).matrices.len() > 1);
     drop(input);
 
     let rect = crate::color::PxRect { x0: 21, y0: 13, x1: 52, y1: 38 };
@@ -157,7 +158,9 @@ fn a_moving_solid_can_share_the_static_mask_before_its_first_animated_blur() {
     path.keys = vec![Keyframe::new(Tick::ZERO, path.value.clone()), Keyframe::new(t, moved), Keyframe::new(t + t, path.value.clone())];
     let (cache, plan) = (LayerCache::default(), EffectPlan::default());
     let r = renderer(&p, &cache, &plan);
+    MASKED_SOURCE_BUILDS.set(0);
     r.prepare_effects(id, &[Tick::ZERO, t + t]);
+    assert_eq!(MASKED_SOURCE_BUILDS.get(), 0, "reject a moving mask before speculative rasterization");
     let ctx = r.eval_ctx(id, t).unwrap();
     assert!(r.planned_input(&ctx, &ctx.comp.layers[0]).is_none());
     assert_eq!(r.comp_frame_cpu(id, t), Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame_cpu(id, t));

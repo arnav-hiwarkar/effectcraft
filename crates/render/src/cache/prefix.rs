@@ -127,6 +127,14 @@ fn split(layer: &Layer) -> Option<usize> {
     if !(1..=16).contains(&fx.children.len()) || fx.props().next().is_some() {
         return None;
     }
+    // Only a masked solid can contribute reusable work before one
+    // animated effect or under placement blur. Avoid walking unrelated
+    // text, shape and unmasked solid properties during export startup.
+    if (fx.children.len() == 1 || layer.switches.motion_blur)
+        && (!matches!(layer.source, LayerSource::Solid { .. }) || layer.masks().is_none_or(|m| m.children.is_empty()))
+    {
+        return None;
+    }
     let mut left = 512;
     for node in &layer.props.children {
         let Node::Group(group) = node else { return None };
