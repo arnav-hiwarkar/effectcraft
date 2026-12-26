@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use craft_media::bitstream::unescape_rbsp;
 use craft_media::isobmff::{AvcConfig, HevcConfig, HevcSps, SampleEntry};
 use effectcraft_project::BitDepth;
-use effectcraft_project::render_queue::{Channels, CodecProfile, FieldRender, H264Preset, OutputFormat, RateControlMode};
-use effectcraft_raster::yuv::{Frame420, Yuv420};
+use effectcraft_project::render_queue::{Channels, FieldRender, H264Preset, OutputFormat, RateControlMode};
+use effectcraft_raster::yuv::{Codes420, Frame420, Yuv420};
 use effectcraft_render::color::PxRect;
 use effectcraft_time::FrameRate;
 
@@ -36,10 +36,14 @@ pub enum HardwareCodec {
     Hevc,
 }
 
-/// Progressive 8-bit 4:2:0 in limited range, average bitrate.
+/// Progressive limited 4:2:0. Quality intent must be explicitly acknowledged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HardwareRequest {
     pub codec: HardwareCodec,
+    pub bit_depth: u8,
+    /// HEVC quality (1..=100). None for a bitrate request.
+    pub quality: Option<u8>,
+    pub frames: u64,
     pub width: u32,
     pub height: u32,
     /// Numerator and denominator; packet times are in 1 / `rate[0]` seconds.
@@ -101,6 +105,16 @@ pub trait HardwareJob: Send {
     /// Exact quality point confirmed by the prepared VT session, instead of a target bitrate.
     fn vt_quality_permille(&self) -> Option<u16> {
         None
+    }
+    fn bit_depth(&self) -> u8 {
+        8
+    }
+    fn quality_intent(&self) -> Option<u8> {
+        None
+    }
+    /// Low-aligned planar 10-bit codes in the same order as submit.
+    fn submit10(&mut self, _y: &[u16], _u: &[u16], _v: &[u16]) -> Result<()> {
+        Err(ExportError::Unsupported("no hardware Main10 input".into()))
     }
     /// The `avcC` or `hvcC` record.
     fn codec_config(&self) -> &[u8];
@@ -173,12 +187,6 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
     }
     if codec == HardwareCodec::Hevc {
         let o = &om.codec;
-        if o.profile != CodecProfile::Main {
-            return Err(format!("hardware encoding is 8-bit only, not {}", o.profile.label()));
-        }
-        if o.rate_control != RateControlMode::Bitrate {
-            return Err("hardware encoding has no constant quality, only a bitrate".into());
-        }
         if o.level.is_some() {
             return Err(format!("hardware encoding cannot promise level {}", o.level_label()));
         }
@@ -195,10 +203,13 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
     if num == 0 || den == 0 || om.bitrate_kbps == 0 {
         return Err("the video helper needs a positive frame rate and bitrate".into());
     }
+    let bit_depth = if codec == HardwareCodec::Hevc { om.codec.profile.bit_depth() } else { 8 };
+    let quality = (codec == HardwareCodec::Hevc && om.codec.rate_control == RateControlMode::Quality).then(|| om.codec.quality.clamp(1, 100));
+    let frames = cx.settings.frame_count(cx.comp().ok_or("missing hardware export composition")?);
     let bitrate_kbps = om.bitrate_kbps;
     let keyint = om.keyint(rate.as_f64());
     let Codes { primaries, transfer, matrix } = codes;
-    Ok(HardwareRequest { codec, width: w, height: h, rate: [num, den], bitrate_kbps, keyint, primaries, transfer, matrix })
+    Ok(HardwareRequest { codec, bit_depth, quality, frames, width: w, height: h, rate: [num, den], bitrate_kbps, keyint, primaries, transfer, matrix })
 }
 
 pub(crate) struct Receipt {
@@ -215,12 +226,12 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
         return Err(ExportError::Unsupported("H.264 and HEVC cannot preserve an alpha channel".into()));
     }
     let opened = request(cx, w, h, rate, codes).map_err(HardwareRefusal::Declined).and_then(|request| {
-        // Reserve the submission worker, the two packed 8-bit exchange slots
+        // Reserve the submission worker, the two planar exchange slots
         // and one session as a unit before opening a provider. The helper
         // separately bounds packet and drain space. Driver memory is external.
         #[cfg(not(target_arch = "wasm32"))]
         let grant = if crate::resources::enabled() {
-            let bytes = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(3));
+            let bytes = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(if request.bit_depth == 10 { 6 } else { 3 }));
             let reserved = bytes.and_then(|n| crate::resources::try_acquire(1, n, 1));
             Some(reserved.ok_or_else(|| HardwareRefusal::Declined("hardware session or exchange budget unavailable".into()))?)
         } else {
@@ -252,6 +263,7 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
 
 pub(crate) struct Hardware<'a> {
     job: Box<dyn HardwareJob + 'a>,
+    bit_depth: u8,
     width: u32,
     height: u32,
     entry: SampleEntry,
@@ -264,6 +276,11 @@ pub(crate) struct Hardware<'a> {
 
 impl<'a> Hardware<'a> {
     fn new(mut job: Box<dyn HardwareJob + 'a>, r: &HardwareRequest, codes: Codes) -> std::result::Result<Hardware<'a>, String> {
+        if job.bit_depth() != r.bit_depth || job.quality_intent() != r.quality || (r.quality.is_some() && !job.on_hardware()) {
+            let why = "hardware did not confirm requested depth and quality intent";
+            job.reject(why);
+            return Err(why.into());
+        }
         if let Some(q) = job.vt_quality_permille()
             && (!job.on_hardware() || !(1..=1000).contains(&q))
         {
@@ -284,6 +301,7 @@ impl<'a> Hardware<'a> {
         let samples = Samples::new(r, reorder);
         Ok(Hardware {
             job,
+            bit_depth: r.bit_depth,
             width: r.width,
             height: r.height,
             entry,
@@ -339,8 +357,12 @@ impl VideoEncoder for Hardware<'_> {
     fn sample_entry(&self) -> SampleEntry {
         self.entry.clone()
     }
-    fn input(&self, _: BitDepth) -> Input {
-        Input::Yuv420(Yuv420::default())
+    fn input(&self, depth: BitDepth) -> Input {
+        match (self.bit_depth, depth) {
+            (10, BitDepth::Bpc8) => Input::Yuv420(Codes420::Ten.into()),
+            (10, _) => Input::Main10 { share_with_gop: false },
+            _ => Input::Yuv420(Yuv420::default()),
+        }
     }
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
         self.encode_with_priors(pixels, index, None)
@@ -350,7 +372,13 @@ impl VideoEncoder for Hardware<'_> {
         if index != self.samples.submitted {
             return Err(ExportError::Encode("hardware stream skipped or repeated a frame index".into()));
         }
-        let frame = pixels.planes(8, self.width, self.height)?;
+        let frame = pixels.planes(self.bit_depth, self.width, self.height)?;
+        if let Frame420::Bits10(p) = &*frame {
+            self.job.submit10(&p.y, &p.u, &p.v)?;
+            self.samples.submitted += 1;
+            let packets = self.job.take_packets()?;
+            return self.checked(packets, false);
+        }
         let Frame420::Bits8(p) = &*frame else { return Err(planes_mismatch()) };
         self.samples.submitted += 1;
         if let Some(source) = hints.and_then(|h| analytic_prior(h, index, (self.width, self.height))) {
@@ -383,15 +411,18 @@ impl VideoEncoder for Hardware<'_> {
 
 /// The sample entry of a configuration that shows the picture asked for.
 fn sample_entry(config: &[u8], r: &HardwareRequest) -> std::result::Result<(SampleEntry, Headers), String> {
+    if !matches!((r.codec, r.bit_depth), (_, 8) | (HardwareCodec::Hevc, 10)) {
+        return Err("unsupported hardware profile depth".into());
+    }
     if config.first() != Some(&1) {
         return Err("unknown codec configuration version".into());
     }
     let (w, h) = (r.width as u16, r.height as u16);
     let same = |what: &str, got: (u32, u32), depth: (u32, u32), chroma: u32| {
-        if got == (r.width, r.height) && depth == (8, 8) && chroma == 1 {
+        if got == (r.width, r.height) && depth == (r.bit_depth.into(), r.bit_depth.into()) && chroma == 1 {
             Ok(())
         } else {
-            Err(format!("{what} {}×{}, {}-bit, chroma format {chroma}, where 8-bit 4:2:0 {}×{} was asked for", got.0, got.1, depth.0, r.width, r.height))
+            Err(format!("{what} {}×{}, {}-bit, chroma format {chroma}, where {}-bit 4:2:0 {}×{} was asked for", got.0, got.1, depth.0, r.bit_depth, r.width, r.height))
         }
     };
     match r.codec {
@@ -424,8 +455,9 @@ fn sample_entry(config: &[u8], r: &HardwareRequest) -> std::result::Result<(Samp
             }
             let headers = Headers::hevc(&c, sps, r)?;
             let sps = HevcSps::parse(sps).map_err(|e| e.to_string())?;
-            if sps.profile_idc != 1 || sps.tier {
-                return Err(format!("profile {} where Main (1), Main tier was asked for", sps.profile_idc));
+            let profile = if r.bit_depth == 10 { 2 } else { 1 };
+            if sps.profile_idc != profile || sps.tier {
+                return Err(format!("profile {} where HEVC profile {profile}, Main tier was asked for", sps.profile_idc));
             }
             same("HEVC", sps.picture_size, (sps.bit_depth_luma, sps.bit_depth_chroma), sps.chroma_format_idc)?;
             Ok((SampleEntry::hevc(c, w, h), headers))
@@ -587,7 +619,7 @@ mod tests {
     /// H.264 samples `(pts, dts)` in frames, the first a key frame.
     fn check(reorder: u32, submitted: u64, times: &[(i64, i64)]) -> std::result::Result<Vec<i32>, String> {
         let codec = HardwareCodec::H264;
-        let r = HardwareRequest { codec, width: 64, height: 48, rate: [30_000, 1001], bitrate_kbps: 1000, keyint: 4, primaries: 1, transfer: 1, matrix: 1 };
+        let r = HardwareRequest { codec, bit_depth: 8, quality: None, frames: 4, width: 64, height: 48, rate: [30_000, 1001], bitrate_kbps: 1000, keyint: 4, primaries: 1, transfer: 1, matrix: 1 };
         let mut s = Samples::new(&r, reorder);
         s.submitted = submitted;
         let packets = times.iter().enumerate().map(|(i, &(pts, dts))| {

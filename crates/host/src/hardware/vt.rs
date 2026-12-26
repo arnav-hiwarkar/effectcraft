@@ -23,7 +23,7 @@ impl VideoAdapter {
 }
 
 fn select<'a>(points: &'a [Point], r: &HardwareRequest) -> Result<&'a Point, HardwareRefusal> {
-    // HardwareRequest is limited-range, progressive 8-bit 4:2:0 by contract.
+    // HardwareRequest is limited-range, progressive 4:2:0 by contract.
     if (r.primaries, r.transfer, r.matrix) != (1, 1, 1) {
         return Err(HardwareRefusal::Declined("VT rate v1 requires limited Rec. 709".into()));
     }
@@ -32,7 +32,7 @@ fn select<'a>(points: &'a [Point], r: &HardwareRequest) -> Result<&'a Point, Har
         HardwareCodec::Hevc => Codec::Hevc,
     };
     let mut candidates = points.iter().filter(|p| {
-        p.codec == codec && p.width == r.width && p.height == r.height && p.rate == r.rate && p.keyint == r.keyint && p.fallback_kbps == r.bitrate_kbps
+        p.bit_depth == r.bit_depth && p.frames.is_none_or(|n| n == r.frames) && p.codec == codec && p.width == r.width && p.height == r.height && p.rate == r.rate && p.keyint == r.keyint && p.fallback_kbps == r.bitrate_kbps
     });
     let Some(point) = candidates.next() else {
         return Err(HardwareRefusal::Declined(format!(
@@ -79,7 +79,7 @@ impl VideoHelperEncoder {
         // never a claim about delivered bytes before the final flush.
         let plan = argument.trim_start_matches("--vt-rate-v1=");
         let description = format!("VideoToolbox (hardware and VT rate v1 settings reported by helper, prepared {plan})");
-        Ok(Job { helper, opened, description })
+        Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality })
     }
 }
 
@@ -92,6 +92,9 @@ mod tests {
     fn request() -> HardwareRequest {
         HardwareRequest {
             codec: HardwareCodec::Hevc,
+            bit_depth: 8,
+            quality: None,
+            frames: 60,
             width: 3840,
             height: 2160,
             rate: [30000, 1001],
@@ -129,6 +132,7 @@ mod tests {
         let selected = select(points, &r).map_err(|why| format!("{why:?}"))?;
         assert!(selected.argument()?.contains("\"vt_quality_permille\":825"));
         for changed in [
+            HardwareRequest { bit_depth: 10, ..r },
             HardwareRequest { width: 1920, ..r },
             HardwareRequest { height: 1080, ..r },
             HardwareRequest { rate: [30, 1], ..r },

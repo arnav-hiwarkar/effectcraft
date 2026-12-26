@@ -67,7 +67,7 @@ impl Headers {
         let sps = hevc::params::Sps::parse(&parameter_set(nal, 33)?).map_err(|e| e.to_string())?;
         let p = &sps.ptl;
         if (c.general_profile_space, c.general_profile_idc, c.general_tier_flag, c.general_level_idc) != (p.profile_space, p.profile_idc, p.tier, p.level_idc)
-            || (c.chroma_format_idc, c.bit_depth_luma, c.bit_depth_chroma) != (1, 8, 8)
+            || (c.chroma_format_idc, c.bit_depth_luma, c.bit_depth_chroma) != (1, r.bit_depth.into(), r.bit_depth.into())
             || p.interlaced_source
         {
             return Err("hvcC or the SPS contradicts the negotiated progressive Main stream".into());

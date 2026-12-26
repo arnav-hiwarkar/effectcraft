@@ -30,7 +30,7 @@ pub struct Point {
     pub fallback_kbps: u32,
     pub codec: Codec,
     profile: String,
-    bit_depth: u8,
+    pub bit_depth: u8,
     pub width: u32,
     pub height: u32,
     pub rate: [u32; 2],
@@ -41,19 +41,21 @@ pub struct Point {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     max_kbps: Option<u32>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    frames: Option<u64>,
+    pub frames: Option<u64>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     match_video_bytes: Option<u64>,
 }
 
 impl Point {
     fn validate(&self) -> Result<(), &'static str> {
-        let profile = match self.codec {
-            Codec::H264 => "high",
-            Codec::Hevc => "main",
+        let profile = match (self.codec, self.bit_depth) {
+            (Codec::H264, 8) => "high",
+            (Codec::Hevc, 8) => "main",
+            (Codec::Hevc, 10) => "main10",
+            _ => return Err("unsupported VT rate v1 depth"),
         };
-        if self.profile != profile || self.bit_depth != 8 {
-            return Err("VT rate v1 requires 8-bit H.264 High or HEVC Main");
+        if self.profile != profile {
+            return Err("VT rate v1 profile and depth disagree");
         }
         if [self.width, self.height].into_iter().any(|n| !(64..=8192).contains(&n) || !n.is_multiple_of(2)) {
             return Err("unsupported VT rate v1 geometry");

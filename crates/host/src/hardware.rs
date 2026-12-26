@@ -201,6 +201,12 @@ impl HardwareVideo for VideoHelperEncoder {
 
 impl VideoHelperEncoder {
     fn try_adapter<'a>(&self, adapter: &VideoAdapter, r: &HardwareRequest, by: Instant, stop: Option<&'a AtomicBool>) -> Result<Job<'a>, HardwareRefusal> {
+        if adapter.provider.is_none() && r.bit_depth != 8 {
+            return Err(HardwareRefusal::Declined("the unpinned example helper is 8-bit only".into()));
+        }
+        if r.quality.is_some() {
+            return Err(HardwareRefusal::Declined("this helper did not negotiate constant quality".into()));
+        }
         if let Some(points) = &adapter.vt_points {
             return self.open_calibrated_vt(adapter, points, r, by, stop);
         }
@@ -234,6 +240,7 @@ impl VideoHelperEncoder {
             }
             let (codec, profile) = match r.codec {
                 HardwareCodec::H264 => (Codec::H264, "high"),
+                HardwareCodec::Hevc if r.bit_depth == 10 => (Codec::Hevc, "main10"),
                 HardwareCodec::Hevc => (Codec::Hevc, "main"),
             };
             let params = EncodeParams {
@@ -279,7 +286,7 @@ impl VideoHelperEncoder {
             if Instant::now() >= by {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }
-            return Ok(Job { helper, opened, description });
+            return Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: None });
         }
         Err(why)
     }
@@ -290,6 +297,8 @@ struct Job<'a> {
     helper: VideoHelper<'a>,
     opened: Opened,
     description: String,
+    bit_depth: u8,
+    quality: Option<u8>,
 }
 
 fn packets(from: Vec<EncodedPacket>) -> Vec<HardwarePacket> {
@@ -305,6 +314,15 @@ impl HardwareJob for Job<'_> {
     }
     fn vt_quality_permille(&self) -> Option<u16> {
         self.opened.vt_quality_permille
+    }
+    fn bit_depth(&self) -> u8 {
+        self.bit_depth
+    }
+    fn quality_intent(&self) -> Option<u8> {
+        self.quality
+    }
+    fn submit10(&mut self, y: &[u16], u: &[u16], v: &[u16]) -> Result<(), ExportError> {
+        self.helper.submit10(self.opened.job, y, u, v).map_err(failure)
     }
     fn codec_config(&self) -> &[u8] {
         &self.opened.codec_config
