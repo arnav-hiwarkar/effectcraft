@@ -3,7 +3,7 @@
 
 use effectcraft_project::GroupKind;
 
-use super::{Arc, BlendMode, Buf, Enc, EvalCtx, GpuImage, Layer, Renderer, ops, place_uploaded, track_matte};
+use super::{Arc, BlendMode, Buf, Enc, EvalCtx, GpuImage, Image, Layer, Renderer, ops, place_uploaded, track_matte};
 
 /// Share the CPU solid-grid proof. A failed probe must not run a stateful
 /// placement expression twice, including through parents or collapsed comps.
@@ -72,6 +72,12 @@ impl Window {
                 let mut matte = body.draw(e, &clear, origin);
                 if let Some((m, kind)) = r.track_matte(ctx, layer) {
                     let mask = track_window(e, r, ctx, m, canvas, &clear, origin)?;
+                    if (mask.width, mask.height) != (w, h) {
+                        // Restore the exterior without replaying either placement.
+                        let full = e.image(canvas.width, canvas.height);
+                        e.copy_into(&matte, &full, origin[0], origin[1]);
+                        return Some(Self { matte: ops::matte(e, &full, &mask, kind), origin: [0; 2], halo: [0; 2] });
+                    }
                     matte = ops::matte(e, &matte, &mask, kind);
                 }
                 log::trace!(target: "effectcraft_gpu", "adjustment {w}x{h} at {origin:?}, halo {halo:?} on {}x{}", canvas.width, canvas.height);
@@ -95,6 +101,13 @@ impl Window {
     }
 }
 
+// A nonfinite track factor can change even transparent black. When the
+// track extends beyond the body, require finite inputs with ample room for
+// bicubic overshoot, shutter accumulation and luminance arithmetic.
+fn safe_exterior(img: &Image) -> bool {
+    img.data.iter().flatten().all(|v| v.abs() <= f32::MAX / 1024.0)
+}
+
 /// Inversion can keep the entire body, including where the track is absent.
 /// Render the track at its own shutter times into the body's window.
 fn track_window(
@@ -116,24 +129,39 @@ fn track_window(
     }
     let src = e.g.upload_buf(&buf)?;
     let at = r.placement(ctx, m, &buf);
-    if let Some(track) = ops::Isolation::track(canvas, &src, &at, opacity) {
-        return Some(track.draw(e, clear, origin));
+    if opacity <= 1.0
+        && let Some(track) = ops::Isolation::track(canvas, &src, &at, opacity)
+    {
+        let ([x, y], (w, h)) = track.window();
+        let inside = x >= origin[0] && y >= origin[1] && x + w <= origin[0] + clear.width && y + h <= origin[1] + clear.height;
+        if inside || safe_exterior(&buf.img) {
+            return Some(track.draw(e, clear, origin));
+        }
     }
     let blank = e.zeros(canvas.width, canvas.height);
-    let full = place_uploaded(e, &blank, &src, &at, BlendMode::Normal, opacity, None);
-    Some(e.crop(&full, i64::from(origin[0]), i64::from(origin[1]), clear.width, clear.height))
+    Some(place_uploaded(e, &blank, &src, &at, BlendMode::Normal, opacity, None))
 }
 
 #[cfg(test)]
 mod tests {
     use effectcraft_keyframe::{Keyframe, Value};
     use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
-    use effectcraft_raster::Image;
     use effectcraft_render::{Backend, RenderOpts};
     use effectcraft_time::Tick;
 
     use super::*;
     use crate::tests::{Pattern, Scene, check, compare_at, gpu, n, opts, set, v3};
+
+    #[test]
+    fn exterior_matte_guard_checks_rgb_and_alpha_including_last_pixel() {
+        let mut img = Image::filled(17, 13, [-0.1, 1.25, 2.0, 0.5]);
+        assert!(safe_exterior(&img));
+        for (channel, value) in [f32::NAN, f32::INFINITY, -f32::MAX, f32::NEG_INFINITY].into_iter().enumerate() {
+            img.data.last_mut().unwrap()[channel] = value;
+            assert!(!safe_exterior(&img));
+            img.data.last_mut().unwrap()[channel] = 0.0;
+        }
+    }
 
     #[test]
     fn uniform_solid_rejects_fractional_edges_and_track_mattes() {
