@@ -13,7 +13,7 @@
 use std::ffi::{c_int, c_void};
 use std::panic::AssertUnwindSafe;
 use std::ptr::NonNull;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use objc2_core_foundation::{CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
@@ -92,7 +92,7 @@ enum Output {
     Failed(String),
 }
 
-/// State shared with the output callback (its `outputCallbackRefCon`). Boxed by the encoder and
+/// State shared with the output callback (its `outputCallbackRefCon`). Owned by the session and
 /// kept alive until the session is invalidated.
 struct Shared {
     codec: VtCodec,
@@ -112,7 +112,7 @@ impl Shared {
 struct Session {
     session: CFRetained<VTCompressionSession>,
     /// Pointed to by the session's callback: must outlive `session`.
-    shared: Box<Shared>,
+    shared: Arc<Shared>,
 }
 
 // SAFETY: a VTCompressionSession and the CoreMedia / CoreVideo objects it uses may be used from
@@ -262,8 +262,13 @@ fn read_packet(sample: &CMSampleBuffer, shared: &Shared) -> Result<VtPacket, Str
     let key = is_sync(&data, shared.codec)?;
     {
         let mut params = shared.params.lock().unwrap_or_else(PoisonError::into_inner);
-        if params.is_none() {
-            *params = Some(read_param_sets(sample, shared.codec)?);
+        // Every key frame may bring new ones, and the movie holds only the first.
+        if key || params.is_none() {
+            let now = read_param_sets(sample, shared.codec)?;
+            if params.as_ref().is_some_and(|first| *first != now) {
+                return Err("the parameter sets changed in mid-stream".into());
+            }
+            *params = Some(now);
         }
     }
     Ok(VtPacket { data, key, pts, dts })
@@ -280,7 +285,7 @@ unsafe extern "C-unwind" fn output_callback(
     if refcon.is_null() {
         return;
     }
-    // SAFETY: `refcon` is the `Shared` the session was created with; it lives in a `Box` owned by
+    // SAFETY: `refcon` is the `Shared` the session was created with; it lives in an `Arc` owned by
     // the `Session`, which invalidates the session (no more callbacks) before freeing it.
     let shared = unsafe { &*(refcon as *const Shared) };
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -407,7 +412,7 @@ impl VtEncoder {
             return Err("invalid frame rate".into());
         }
         let codec = config.codec;
-        let shared = Box::new(Shared { codec, timescale: i64::from(config.timescale), out: Mutex::new(Vec::new()), params: Mutex::new(None) });
+        let shared = Arc::new(Shared { codec, timescale: i64::from(config.timescale), out: Mutex::new(Vec::new()), params: Mutex::new(None) });
 
         // SAFETY: reading immutable framework constants.
         let require_key: &CFString = unsafe { kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder };
@@ -437,7 +442,7 @@ impl VtEncoder {
                 Some(attrs.as_ref()),
                 None,
                 Some(output_callback),
-                &*shared as *const Shared as *mut c_void,
+                Arc::as_ptr(&shared).cast_mut().cast(),
                 NonNull::from(&mut out),
             )
         };
@@ -519,7 +524,7 @@ impl VtEncoder {
     /// Whether VideoToolbox says this session runs on a hardware encoder. The session is created
     /// with one required, so it should always hold; asking (and testing it) means a requirement
     /// dropped by accident could never turn into a silent software encode.
-    fn uses_hardware(&self) -> bool {
+    pub fn uses_hardware(&self) -> bool {
         // SAFETY: reading an immutable framework constant.
         let key: &CFString = unsafe { kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder };
         let mut value: *mut CFType = std::ptr::null_mut();
