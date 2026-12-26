@@ -1,0 +1,148 @@
+//! Exact, run-local reuse of independently measured shot candidates.
+//! Format, base QP and encoder options are fixed for the entire sweep.
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
+use std::time::Instant;
+
+use effectcraft_export::jnd::Class;
+use effectcraft_export::shot::ladder::Segment;
+use tempfile::{NamedTempFile, TempPath};
+
+use super::Result;
+
+struct Entry {
+    owner: usize,
+    protected: bool,
+    bytes: u64,
+    sample: [u8; 192],
+    raw: TempPath,
+}
+
+#[derive(Default)]
+struct Cache {
+    recent: VecDeque<Entry>,
+    retained: u64,
+    peak: u64,
+    compared: u64,
+}
+
+// Cheap rejection only. A match must survive a complete byte comparison,
+// including chroma, low bits of 10-bit samples and every intervening frame.
+fn sample(raw: &Path, bytes: u64) -> io::Result<[u8; 192]> {
+    let mut file = File::open(raw)?;
+    let mut key = [0; 192];
+    let last = bytes.checked_sub(64).ok_or(io::ErrorKind::UnexpectedEof)?;
+    for (offset, block) in [0, last / 2, last].into_iter().zip(key.chunks_exact_mut(64)) {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(block)?;
+    }
+    Ok(key)
+}
+
+fn identical(left: &Path, right: &Path, mut bytes: u64, compared: &mut u64) -> io::Result<bool> {
+    let mut left = File::open(left)?;
+    let mut right = File::open(right)?;
+    if left.metadata()?.len() != bytes || right.metadata()?.len() != bytes {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let mut a = vec![0; 65536];
+    let mut b = vec![0; 65536];
+    while bytes > 0 {
+        let n = bytes.min(a.len() as u64) as usize;
+        left.read_exact(&mut a[..n])?;
+        right.read_exact(&mut b[..n])?;
+        *compared += n as u64;
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
+        bytes -= n as u64;
+    }
+    Ok(true)
+}
+
+impl Cache {
+    fn lookup(&mut self, raw: &Path, bytes: u64, protected: bool, key: &[u8; 192]) -> io::Result<Option<usize>> {
+        // Bound the cost of near-identical sequences, e.g. a moving cursor
+        // outside all sample windows. A missed repeat just runs the trials.
+        let matches = self.recent.iter().enumerate().filter(|(_, e)| e.bytes == bytes && e.protected == protected && e.sample == *key);
+        let mut hit = None;
+        for (index, entry) in matches.take(2) {
+            if identical(raw, &entry.raw, bytes, &mut self.compared)? {
+                hit = Some(index);
+                break;
+            }
+        }
+        let Some(entry) = hit.and_then(|index| self.recent.remove(index)) else {
+            return Ok(None);
+        };
+        let owner = entry.owner;
+        self.recent.push_front(entry);
+        Ok(Some(owner))
+    }
+
+    fn retain(&mut self, entry: Entry, budget: u64) -> io::Result<()> {
+        while self.recent.len() >= 32 || self.retained + entry.bytes > budget {
+            let old = self.recent.pop_back().ok_or(io::ErrorKind::InvalidInput)?;
+            self.retained -= old.bytes;
+            old.raw.close()?;
+        }
+        self.retained += entry.bytes;
+        self.peak = self.peak.max(self.retained);
+        self.recent.push_front(entry);
+        Ok(())
+    }
+}
+
+/// Return the index that owns each occurrence's IVF files. Keep the original
+/// ranges and labels so that selection still visits every seam in order.
+pub(super) fn sweep(
+    dir: &Path,
+    source: &mut File,
+    frame_bytes: u64,
+    segments: &mut [Segment],
+    budget: u64,
+    mut measure: impl FnMut(&Path, usize, &mut Segment) -> Result<()>,
+) -> Result<Vec<usize>> {
+    let start = Instant::now();
+    let mut cache = Cache::default();
+    let mut owners = Vec::with_capacity(segments.len());
+    let (mut hits, mut saved, mut encoded) = (0, 0, 0);
+    for index in 0..segments.len() {
+        let (before, rest) = segments.split_at_mut(index);
+        let shot = &mut rest[0];
+        let bytes = (shot.frames.end - shot.frames.start) * frame_bytes;
+        let mut file = NamedTempFile::new_in(dir)?;
+        if io::copy(&mut (&mut *source).take(bytes), file.as_file_mut())? != bytes {
+            return Err("short input shot".into());
+        }
+        let raw = file.into_temp_path();
+        let protected = shot.class == Class::Unknown;
+        let key = (bytes <= budget).then(|| sample(&raw, bytes)).transpose()?;
+        if let Some(key) = &key
+            && let Some(owner) = cache.lookup(&raw, bytes, protected, key)?
+        {
+            shot.trials.clone_from(&before[owner].trials);
+            hits += 1;
+            saved += shot.trials.len();
+            owners.push(owner);
+            eprintln!("reuse shot={index} owner={owner} trials_saved={}", shot.trials.len());
+            raw.close()?;
+            continue;
+        }
+        measure(&raw, index, shot)?;
+        encoded += shot.trials.len();
+        owners.push(index);
+        if let Some(sample) = key {
+            cache.retain(Entry { owner: index, protected, bytes, sample, raw }, budget)?;
+        } else {
+            raw.close()?;
+        }
+    }
+    eprintln!(
+        "sweep reuse_budget={budget} hits={hits} trial_encodes={encoded} trials_saved={saved} compared_bytes={} peak_retained_bytes={} sweep_ms={}",
+        cache.compared, cache.peak, start.elapsed().as_millis()
+    );
+    Ok(owners)
+}
