@@ -13,6 +13,7 @@ use effectcraft_time::Tick;
 
 use crate::context::{Enc, GpuImage, init_resource};
 use crate::yuv::{Composite, Conversion, MovieInput, YuvPipe};
+use crate::walk::Prepared;
 use crate::{ops, walk};
 
 #[derive(Clone, Copy)]
@@ -143,7 +144,11 @@ pub(in crate::yuv) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: It
         tail = prepare(e, r, ctx, layer, size, first).map(|draw| (draw, first));
         tail.is_some()
     })?;
-    let Some((draw, clear)) = tail else { return Some(canvas.into()) };
+    let (draw, clear) = match tail {
+        Some((Prepared::Ready(draw), clear)) => (draw, clear),
+        Some((Prepared::Failed, _)) => return None,
+        Some((Prepared::Empty, _)) | None => return Some(canvas.into()),
+    };
     let levels = r.pipe().levels;
     let repeat = matches!(output, Output::Bytes(MoviePack::Vp9Alpha(_)));
     // Raw UNORM must be expanded before any interpolation, matte,
@@ -197,12 +202,11 @@ fn bounded_sprite(img: &Image) -> bool {
     img.data.len() <= 4096 && img.data.as_flattened().iter().all(|v| v.abs() <= f32::MAX / 16.0)
 }
 
-fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, u32), first: bool) -> Option<Draw> {
+fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, u32), first: bool) -> Option<Prepared<Draw>> {
     if !matches!(layer.source, LayerSource::Footage { .. } | LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text)
         || layer.switches.adjustment
         || layer.blend_mode != BlendMode::Normal
         || r.quality(layer) == Quality::Wireframe
-        || (layer.switches.effects && layer.effects().is_some_and(|fx| !fx.children.is_empty()))
         || r.pipe().to_blend().is_some()
         || r.profile.is_some()
         || styles::active(ctx, layer)
@@ -210,13 +214,38 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, 
     {
         return None;
     }
+    let blur = layer.effects().filter(|fx| layer.switches.effects && !fx.children.is_empty());
+    if let Some(fx) = blur {
+        for node in &fx.children {
+            let effectcraft_project::Node::Group(group) = node else { return None };
+            let effectcraft_project::GroupKind::Effect { effect } = &group.kind else { return None };
+            if !matches!(effect.as_str(), "ec.blur.gaussian" | "ec.blur.fastbox") {
+                return None;
+            }
+        }
+    }
     let opacity = r.layer_opacity(ctx, layer);
     if !opacity.is_finite() || opacity <= 0.0 {
         return None;
     }
 
-    // Use the same source selection as draw_picture / composite_layer.
-    let (at, src, bounded) = if let Some((frame, scale)) = walk::movie_levels(r, ctx, layer) {
+    // Never place the unfiltered picture for an effect layer. Animated
+    // blurs stay on the GPU. Static ones use the ordinary cached body.
+    let (at, src, bounded) = if blur.is_some() {
+        match walk::resident_fx(e, r, ctx, layer) {
+            Some(Prepared::Ready((shape, img))) => (r.placement(ctx, layer, &shape), img, false),
+            Some(Prepared::Failed) => return Some(Prepared::Failed),
+            Some(Prepared::Empty) => return Some(Prepared::Empty),
+            None => {
+                let Some(st) = r.styled_layer(ctx, layer) else { return Some(Prepared::Empty) };
+                if !st.plain || st.body.img.is_empty() {
+                    return None;
+                }
+                let Some(img) = e.g.upload_buf(&st.body) else { return Some(Prepared::Failed) };
+                (r.placement(ctx, layer, &st.body), img, bounded_sprite(&st.body.img))
+            }
+        }
+    } else if let Some((frame, scale)) = walk::movie_levels(r, ctx, layer) {
         // Only a lone full-opacity layer can defer expansion to canvas_pixel.
         // The bind below also requires a single integer-aligned tap.
         let src = if first && opacity >= 1.0 { e.g.upload_movie_texture(&frame)? } else { e.upload_levels(&frame)? };
@@ -237,10 +266,13 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, 
         (r.placement(ctx, layer, &st.body), e.g.upload_buf(&st.body)?, bounded_sprite(&st.body.img))
     };
     let matte = match r.track_matte(ctx, layer) {
-        Some((m, kind)) => Some((walk::placed_matte(e, r, ctx, m, size)?, kind)),
+        Some((m, kind)) => {
+            let Some(img) = walk::placed_matte(e, r, ctx, m, size) else { return Some(Prepared::Failed) };
+            Some((img, kind))
+        }
         None => None,
     };
-    Some(Draw { at, src, opacity, bounded, matte, preserve: layer.preserve_transparency })
+    Some(Prepared::Ready(Draw { at, src, opacity, bounded, matte, preserve: layer.preserve_transparency }))
 }
 
 fn origin(m: &Mat3, sampling: Sampling, src: &GpuImage, size: (u32, u32)) -> Option<[f32; 2]> {

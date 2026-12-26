@@ -337,8 +337,12 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
     if let Some(done) = draw_precomp(e, r, ctx, layer, canvas, opacity) {
         return done;
     }
-    if let Some(done) = draw_resident_fx(e, r, ctx, layer, canvas, opacity) {
-        return done;
+    if let Some(result) = resident_fx(e, r, ctx, layer) {
+        return match result {
+            Prepared::Ready((shape, img)) => composite_src(e, r, ctx, layer, &shape, img, canvas, opacity),
+            Prepared::Empty => Some(()),
+            Prepared::Failed => None,
+        };
     }
     if let Some(done) = draw_picture(e, r, ctx, layer, canvas, opacity) {
         return done;
@@ -391,12 +395,18 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
     Some(())
 }
 
-/// A plain layer with effects, its effect stack run on the GPU: the source (+ masks, from the
-/// layer cache) uploads once while unchanged, the effects stay resident and the result is
-/// placed directly; the CPU path instead runs each GPU-capable effect run through an
-/// upload → kernels → readback, then uploads the result again to place it. `None`: not this
-/// kind of layer (draw it the usual way); `Some(None)`: the GPU failed.
-fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut GpuImage, opacity: f32) -> Option<Option<()>> {
+/// Once a layer has been consumed, distinguish a transparent result from
+/// a device failure. Neither should ask the movie walker to read it again.
+pub(crate) enum Prepared<T> {
+    Ready(T),
+    Empty,
+    Failed,
+}
+
+/// The ordinary walk and the final movie pack must use the same effect
+/// texture and its actual offset, including padding and budget limits.
+/// None leaves the layer to the normal cached or CPU path.
+pub(crate) fn resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<Prepared<(Buf, GpuImage)>> {
     if !layer.switches.effects
         || layer.effects().is_none_or(|f| f.children.is_empty())
         || styles::active(ctx, layer)
@@ -430,16 +440,16 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
         (src, origin.map(|v| v * scale), scale)
     } else if let Some(p) = picture(r, ctx, layer) {
         if p.img.is_empty() {
-            return Some(Some(()));
+            return Some(Prepared::Empty);
         }
-        let Some(src) = e.g.upload_picture(&p.img, p.conversion) else { return Some(None) };
+        let Some(src) = e.g.upload_picture(&p.img, p.conversion) else { return Some(Prepared::Failed) };
         (src, p.effect_offset, p.scale)
     } else {
         let input = r.layer_input(ctx, layer, 0)?;
         if input.img.is_empty() {
-            return Some(Some(()));
+            return Some(Prepared::Empty);
         }
-        let Some(src) = e.g.upload_buf(&input) else { return Some(None) };
+        let Some(src) = e.g.upload_buf(&input) else { return Some(Prepared::Failed) };
         (src, input.offset, input.scale)
     };
     let pipe = r.pipe();
@@ -450,11 +460,11 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
     }
     let origin = r.run_layer_effects_on(ctx, layer, &mut fx);
     let Some((mut img, mut offset, scale)) = fx.finish() else {
-        return if isolated && e.g.check_health().is_ok() { None } else { Some(None) };
+        return if isolated && e.g.check_health().is_ok() { None } else { Some(Prepared::Failed) };
     };
     offset = [offset[0] - origin[0] * scale, offset[1] - origin[1] * scale];
     if img.width == 0 || img.height == 0 {
-        return Some(Some(()));
+        return Some(Prepared::Empty);
     }
     if let Some(c) = pipe.to_blend() {
         img = ops::convert(e, &img, &c);
@@ -465,7 +475,7 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
     if isolated {
         ISOLATED_DRAWS.with(|count| count.set(count.get() + 1));
     }
-    Some(composite_src(e, r, ctx, layer, &shape, img, canvas, opacity))
+    Some(Prepared::Ready((shape, img)))
 }
 
 #[cfg(test)]

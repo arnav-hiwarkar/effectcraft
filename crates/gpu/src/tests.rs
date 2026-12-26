@@ -2266,7 +2266,7 @@ fn upload_budget_comes_from_the_memory_rule() {
     }
 }
 
-/// Layers with effect stacks run them resident on the GPU (`walk::draw_resident_fx`): GPU
+/// Layers with effect stacks run them resident on the GPU (`walk::resident_fx`): GPU
 /// effects, a CPU-only effect in the middle (read back, run, upload), opacity and a blend mode,
 /// a shape layer whose effects run in effect space from its bounds' corner; 8 and 32 bpc, full
 /// and half resolution; all match the CPU.
