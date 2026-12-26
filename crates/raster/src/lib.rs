@@ -406,16 +406,56 @@ impl Image {
         }
         out
     }
-    /// Sub-rectangle copy (clipped).
+    /// Copy a sub-rectangle, padding the area outside the source with transparent pixels.
     pub fn crop(&self, x: i64, y: i64, w: u32, h: u32) -> Image {
+        // Intersect once per axis, including offsets outside the range of a
+        // pixel index. Only rows of the intersection need to be touched.
+        let span = |start: i64, input: u32, output: u32| {
+            let src = start.clamp(0, i64::from(input)) as u32;
+            let dst = start.saturating_neg().clamp(0, i64::from(output)) as u32;
+            (src as usize, dst as usize, (input - src).min(output - dst) as usize)
+        };
+        let (sx, dx, cols) = span(x, self.width, w);
+        let (sy, dy, rows) = span(y, self.height, h);
         let mut out = Image::new(w, h);
-        out.rows_mut().for_each(|(oy, row)| {
-            for (ox, px) in row.iter_mut().enumerate() {
-                *px = self.get(x + ox as i64, y + oy as i64);
-            }
-        });
+        if cols != 0 && rows != 0 {
+            let src = self.data.par_chunks_exact(self.width as usize).skip(sy);
+            let dst = out.data.par_chunks_exact_mut(w as usize).skip(dy);
+            dst.zip(src).take(rows).for_each(|(to, from)| to[dx..dx + cols].copy_from_slice(&from[sx..sx + cols]));
+        }
         out
     }
+
+    /// Like [`Image::crop`], reusing an owned canvas for a large interior crop.
+    /// Limit spare capacity to 25% so small outputs don't pin their full source.
+    pub fn into_crop(mut self, x: i64, y: i64, w: u32, h: u32) -> Image {
+        let (Ok(sx), Ok(sy)) = (u32::try_from(x), u32::try_from(y)) else { return self.crop(x, y, w, h) };
+        if w == 0 || h == 0 || w > self.width.saturating_sub(sx) || h > self.height.saturating_sub(sy) {
+            return self.crop(x, y, w, h);
+        }
+        let len = w as usize * h as usize;
+        if self.data.capacity() > len + len / 4 {
+            return self.crop(x, y, w, h);
+        }
+        // Every row moves toward the front. Even when the ranges overlap,
+        // no write can reach the next unread source row.
+        if w == self.width {
+            let start = self.idx(0, sy);
+            if start != 0 {
+                self.data.copy_within(start..start + len, 0);
+            }
+        } else {
+            for row in 0..h {
+                let start = self.idx(sx, sy + row);
+                self.data.copy_within(start..start + w as usize, row as usize * w as usize);
+            }
+        }
+        self.data.truncate(len);
+        self.width = w;
+        self.height = h;
+        self
+    }
+
     /// Multiply every pixel (premultiplied) by `k`.
     pub fn scale_alpha(&mut self, k: f32) {
         if (k - 1.0).abs() < 1e-7 {
@@ -689,6 +729,34 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn signed_crop_intersections_match_individual_samples() {
+        let mut source = Image::new(9, 7);
+        for (i, px) in source.data.iter_mut().enumerate() {
+            *px = [i as f32, -1.0, 2.0, 0.5];
+        }
+        for (x, y, w, h) in [
+            (i64::MIN, 1, 5, 2),
+            (1, i64::MAX, 2, 5),
+            (-3, 2, 15, 7),
+            (1, -3, 4, 4),
+            (3, 0, 0, 4),
+            (0, 7, 9, 0),
+            (0, 1, 9, 6),
+            (1, 0, 8, 7),
+        ] {
+            let borrowed = source.crop(x, y, w, h);
+            let owned = source.clone().into_crop(x, y, w, h);
+            assert_eq!(owned, borrowed);
+            for row in 0..h {
+                for col in 0..w {
+                    let expected = source.get(x.saturating_add(i64::from(col)), y.saturating_add(i64::from(row)));
+                    assert_eq!(owned.data[owned.idx(col, row)], expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn thumbnail_matches_sampling_straight_alpha_bytes() {

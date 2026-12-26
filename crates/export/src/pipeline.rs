@@ -2923,7 +2923,7 @@ impl<'a> Cx<'a> {
 
     fn crop_output(&self, img: Image, scale: f64) -> Image {
         let (t, l, b, r) = self.job.output.crop.edges(img.width, img.height, scale);
-        if (t, l, b, r) == (0, 0, 0, 0) { img } else { crop(&img, t, l, b, r) }
+        if (t, l, b, r) == (0, 0, 0, 0) { img } else { crop(img, t, l, b, r) }
     }
 
     /// Output Module ▸ Crop, then Resize.
@@ -3308,24 +3308,10 @@ pub(crate) fn interleave(first: Image, second: &Image, upper_first: bool) -> Ima
 }
 
 /// Remove `t`/`l`/`b`/`r` pixels from the edges (negative values add transparent pixels).
-pub(crate) fn crop(img: &Image, t: i32, l: i32, b: i32, r: i32) -> Image {
-    let w = (img.width as i32 - l - r).max(1) as u32;
-    let h = (img.height as i32 - t - b).max(1) as u32;
-    let mut out = Image::new(w, h);
-    for y in 0..h as i32 {
-        let sy = y + t;
-        if sy < 0 || sy >= img.height as i32 {
-            continue;
-        }
-        for x in 0..w as i32 {
-            let sx = x + l;
-            if sx >= 0 && sx < img.width as i32 {
-                let o = out.idx(x as u32, y as u32);
-                out.data[o] = img.data[img.idx(sx as u32, sy as u32)];
-            }
-        }
-    }
-    out
+fn crop(img: Image, t: i32, l: i32, b: i32, r: i32) -> Image {
+    let w = (img.width as i32).saturating_sub(l).saturating_sub(r).max(1) as u32;
+    let h = (img.height as i32).saturating_sub(t).saturating_sub(b).max(1) as u32;
+    img.into_crop(i64::from(l), i64::from(t), w, h)
 }
 
 /// Always resize from the cropped source, including each independent ladder rung.
@@ -5972,15 +5958,52 @@ mod tests {
     }
 
     #[test]
+    fn owned_crops_match_signed_sampling_and_bound_retained_space() {
+        use effectcraft_project::render_queue::Crop;
+        let mut source = Image::new(17, 13);
+        for (i, p) in source.data.iter_mut().enumerate() {
+            *p = [i as f32 - 90.5, -0.0, f32::from_bits(0x7fc0_0000 + i as u32), (i % 5) as f32 / 4.0];
+        }
+        for (top, left, bottom, right, reuse) in [
+            (0, 0, 1, 0, true),   // truncate only
+            (1, 0, 1, 0, true),   // overlapping contiguous rows
+            (0, 1, 0, 1, true),   // overlap within a row
+            (1, 0, 0, 1, true),   // different strides
+            (3, 4, 4, 2, false),  // retaining the source would waste space
+            (-1, 2, 3, -2, false),
+            (1, -2, -1, 2, false),
+            (0, 17, 0, 0, false),
+            (0, -20, 0, 30, false),
+            (13, 0, 1, 0, false),
+            (0, 16, 0, 4, false),
+        ] {
+            let crop = Crop { enabled: true, top, left, bottom, right, ..Default::default() };
+            let output = OutputModule { crop, ..Default::default() };
+            let input = source.clone();
+            let storage = input.data.as_ptr();
+            let actual = run_crop_resize(input, &output, 1.0);
+            assert_eq!(actual.data.as_ptr() == storage, reuse, "{crop:?}");
+            assert_eq!((actual.width, actual.height), output.frame_size(source.width, source.height, 1.0));
+            assert_eq!(actual.data.len(), actual.width as usize * actual.height as usize);
+            for y in 0..actual.height {
+                for x in 0..actual.width {
+                    let expected = source.get(i64::from(x) + i64::from(left), i64::from(y) + i64::from(top));
+                    assert_eq!(actual.data[actual.idx(x, y)].map(f32::to_bits), expected.map(f32::to_bits), "{crop:?} at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn crop_and_pad() {
         let mut img = Image::new(4, 3);
         for (i, p) in img.data.iter_mut().enumerate() {
             *p = [i as f32, 0.0, 0.0, 1.0];
         }
-        let c = crop(&img, 1, 1, 0, 1);
+        let c = crop(img.clone(), 1, 1, 0, 1);
         assert_eq!((c.width, c.height), (2, 2));
         assert_eq!(c.data[0][0], 5.0);
-        let p = crop(&img, -1, 0, 0, 0);
+        let p = crop(img, -1, 0, 0, 0);
         assert_eq!((p.width, p.height), (4, 4));
         assert_eq!(p.data[0], [0.0; 4]);
         assert_eq!(p.data[4][0], 0.0);
