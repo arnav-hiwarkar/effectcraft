@@ -1,5 +1,5 @@
-//! Skip even input preparation on an immutable renderer hold. The identity
-//! establishes the input. It never establishes a VP9 reference on its own.
+//! Skip input preparation on an immutable hold or a byte-equal alpha pair.
+//! Neither source proof establishes a VP9 reference on its own.
 
 use std::sync::{Arc, Weak};
 
@@ -37,6 +37,43 @@ impl Source {
     }
 }
 
+/// Parallel alpha draws supply no Arc. Keep one bounded key source per
+/// worker, only until an edit. Compare the entire input before every hit,
+/// including otherwise invisible RGB and the final odd coverage sample.
+struct AlphaKey {
+    data: [Vec<u8>; 4],
+    _permit: Permit,
+}
+
+impl AlphaKey {
+    fn planes(px: &Pixels) -> Option<[&[u8]; 4]> {
+        match px {
+            Pixels::Rgba(rgba) => Some([rgba, &[], &[], &[]]),
+            Pixels::Vp9Alpha(p, a) => Some([&p.y, &p.u, &p.v, a]),
+            _ => None,
+        }
+    }
+
+    fn capture(px: &Pixels, acquire: fn(usize) -> Option<Permit>) -> Option<Self> {
+        let planes = Self::planes(px)?;
+        let bytes = planes.iter().try_fold(0usize, |sum, p| sum.checked_add(p.len()))?;
+        if !(1..=4 * 4096 * 2160).contains(&bytes) {
+            return None;
+        }
+        let permit = acquire(bytes)?;
+        let mut data = [const { Vec::new() }; 4];
+        for (dst, src) in data.iter_mut().zip(planes) {
+            dst.try_reserve_exact(src.len()).ok()?;
+            dst.extend_from_slice(src);
+        }
+        Some(Self { data, _permit: permit })
+    }
+
+    fn matches(&self, px: &Pixels) -> bool {
+        Self::planes(px).is_some_and(|planes| self.data.each_ref().map(Vec::as_slice) == planes)
+    }
+}
+
 struct Packets {
     color: Vec<u8>,
     alpha: Option<Vec<u8>>,
@@ -66,12 +103,15 @@ enum Proof {
 
 pub(in crate::webm) struct Shared {
     previous: Option<Source>,
+    alpha_key: Option<AlphaKey>,
     proof: Proof,
     scratch: usize,
     acquire: fn(usize) -> Option<Permit>,
     skipped: bool,
     requested: u64,
     owned: u64,
+    compared: u64,
+    alpha_declines: u64,
     repeated: u64,
     probes: u64,
     refused: u64,
@@ -87,12 +127,15 @@ impl Shared {
         Lane::scratch(cfg)?;
         Some(Self {
             previous: None,
+            alpha_key: None,
             proof: Proof::Cold,
             scratch: tracks.scratch(true),
             acquire: |bytes| credits::try_acquire(Stage::Encode, bytes),
             skipped: false,
             requested: 0,
             owned: 0,
+            compared: 0,
+            alpha_declines: 0,
             repeated: 0,
             probes: 0,
             refused: 0,
@@ -112,14 +155,31 @@ impl Shared {
         let interval = u64::from(color.encoder.config().keyframe_interval);
         let offset = k % interval;
         let current = Source::new(source.0, source.1);
-        let repeated = self.previous.as_ref().zip(current.as_ref()).is_some_and(|(a, b)| a.same(b));
+        if offset == 0 {
+            self.proof = Proof::Cold;
+            self.alpha_key = None;
+            if alpha.is_some() && source.1.is_none() {
+                self.alpha_key = AlphaKey::capture(source.0, self.acquire);
+                self.alpha_declines += u64::from(self.alpha_key.is_none());
+            }
+        }
+        let repeated = if offset > 0
+            && let Some(key) = &self.alpha_key
+        {
+            self.compared += 1;
+            let same = source.1.is_none() && key.matches(source.0);
+            if !same || offset + 1 == interval {
+                self.alpha_key = None;
+            }
+            same
+        } else {
+            self.previous.as_ref().zip(current.as_ref()).is_some_and(|(a, b)| a.same(b))
+        };
         self.requested += 1;
         self.owned += u64::from(current.is_some());
         self.repeated += u64::from(repeated && offset > 0);
         self.previous = current;
-        if offset == 0 {
-            self.proof = Proof::Cold;
-        } else if !repeated {
+        if offset > 0 && !repeated {
             self.proof = Proof::Changed;
         }
         if offset == 0 && self.skipped {
@@ -144,6 +204,9 @@ impl Shared {
                 Proof::Cold if offset + 2 < interval => self.observe(color, alpha.as_ref(), &frame, true),
                 Proof::Probe { .. } if offset + 1 < interval => self.observe(color, alpha.as_ref(), &frame, offset + 2 < interval),
                 _ => {}
+            }
+            if matches!(self.proof, Proof::Declined) {
+                self.alpha_key = None;
             }
         }
         Ok(frame)
@@ -209,10 +272,12 @@ impl Drop for Shared {
         if self.requested > 0 {
             log::debug!(
                 target: "effectcraft_export",
-                "VP9 shared input replayed_pairs={} requested={} with_owner={} repeated_inter={} probes={} credit_refusals={}",
+                "VP9 shared input replayed_pairs={} requested={} with_owner={} alpha_compares={} alpha_declines={} repeated_inter={} probes={} credit_refusals={}",
                 self.hits,
                 self.requested,
                 self.owned,
+                self.compared,
+                self.alpha_declines,
                 self.repeated,
                 self.probes,
                 self.refused
@@ -352,6 +417,41 @@ mod tests {
             }
         }
         assert_eq!(POOL.receipt().live, 0);
+    }
+
+    #[test]
+    fn parallel_alpha_checks_the_last_coverage_and_chroma_bytes_and_releases_on_edits() {
+        static POOL: credits::Pool = credits::Pool::new(2 << 20);
+        let cfg = tracks(true);
+        let mut direct = Vp9Pair::new(&cfg, false, false);
+        let mut fast = Vp9Pair::new(&cfg, false, true);
+        fast.shared.as_mut().unwrap().acquire = |bytes| POOL.acquire(&[(Stage::Encode, bytes)], usize::MAX);
+        for k in 0..30 {
+            if k == 20 {
+                fast.shared.as_mut().unwrap().acquire = |_| None;
+            }
+            let mut p = planes();
+            let mut a = vec![255; 153];
+            if k == 6 {
+                a[152] = 0;
+            }
+            if k == 16 {
+                p.v[44] ^= 1;
+            }
+            let hit = compare(&mut fast, &mut direct, &Pixels::Vp9Alpha(p, a), None, k);
+            if k == 5 || k == 15 {
+                assert!(hit);
+            }
+            if k % 10 >= 6 || k >= 20 {
+                assert!(!hit);
+                assert_eq!(POOL.receipt().live, 0);
+            }
+        }
+        let mut rgba = vec![255; 4 * 153];
+        let key = AlphaKey::capture(&Pixels::Rgba(rgba.clone()), |bytes| POOL.acquire(&[(Stage::Encode, bytes)], usize::MAX)).unwrap();
+        assert!(key.matches(&Pixels::Rgba(rgba.clone())));
+        rgba[4 * 153 - 1] = 254;
+        assert!(!key.matches(&Pixels::Rgba(rgba)));
     }
 
     #[test]
