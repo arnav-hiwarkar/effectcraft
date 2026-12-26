@@ -493,7 +493,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 firsts
                     .map(|(k, px)| {
                         let mut buf = std::io::Cursor::new(Vec::new());
-                        write_pixels(&mut buf, std::sync::Arc::unwrap_or_clone(px), output)?;
+                        write_pixels(&mut buf, &px, output)?;
                         let data = buf.into_inner();
                         let n = write_all(run_of(*k), &data)?;
                         keep(*k, data);
@@ -632,7 +632,7 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: &I
         }
         _ => {
             let channels = pixel_channels(output).ok_or_else(|| ExportError::Unsupported(format!("{} is not a still format", fmt.label())))?;
-            write_pixels(file, cx.pixels(img, comp, channels, w, h), output)
+            write_pixels(file, &cx.pixels(img, comp, channels, w, h), output)
         }
     }
 }
@@ -647,26 +647,41 @@ fn pixel_channels(output: StillOutput) -> Option<Channels> {
     }
 }
 
+fn still_channels<const N: usize>(px: &[u8], select: impl Fn([u8; 4]) -> [u8; N] + Sync) -> Vec<u8> {
+    use rayon::prelude::*;
+    let src = px.as_chunks::<4>().0;
+    let mut data = vec![0; src.len() * N];
+    data.as_chunks_mut::<N>().0.par_chunks_mut(16384).zip(src.par_chunks(16384)).for_each(|(dst, src)| {
+        for (out, pixel) in dst.iter_mut().zip(src) {
+            *out = select(*pixel);
+        }
+    });
+    data
+}
+
 /// Write one image file from its pixels ([`pixel_channels`]).
-fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: Vec<u8>, output: StillOutput) -> Result<()> {
+fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: &[u8], output: StillOutput) -> Result<()> {
     let StillOutput { format: fmt, channels, size: (w, h), quality } = output;
     use image::{ExtendedColorType, ImageEncoder};
     match fmt {
-        OutputFormat::JpegSequence => jpeg::write(file, &px, w, h, quality.clamp(1, 100)).map_err(|e| ExportError::Encode(e.to_string())),
+        OutputFormat::JpegSequence => jpeg::write(file, px, w, h, quality.clamp(1, 100)).map_err(|e| ExportError::Encode(e.to_string())),
         OutputFormat::PngSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => {
+            // A held or partially redrawn frame is shared with the next one. Borrow
+            // its RGBA, or write just the requested channels in independent bands.
+            let compact;
             let (data, ct) = match channels {
                 Channels::Rgba => (px, ExtendedColorType::Rgba8),
-                Channels::Alpha => (px.as_chunks::<4>().0.iter().map(|p| p[0]).collect(), ExtendedColorType::L8),
+                Channels::Alpha => {
+                    compact = still_channels(px, |p| [p[0]]);
+                    (compact.as_slice(), ExtendedColorType::L8)
+                }
                 Channels::Rgb => {
-                    let mut rgb = vec![0; px.len() / 4 * 3];
-                    for (o, p) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(px.as_chunks::<4>().0) {
-                        *o = [p[0], p[1], p[2]];
-                    }
-                    (rgb, ExtendedColorType::Rgb8)
+                    compact = still_channels(px, |p| [p[0], p[1], p[2]]);
+                    (compact.as_slice(), ExtendedColorType::Rgb8)
                 }
             };
             match fmt {
-                OutputFormat::PngSequence => return write_png(file, &data, w, h, ct),
+                OutputFormat::PngSequence => return write_png(file, data, w, h, ct),
                 // The shared footerless writer: uncompressed, top-left origin, the alpha bits in the
                 // image descriptor: 8 for RGB + Alpha, 0 otherwise.
                 OutputFormat::TargaSequence => {
@@ -675,10 +690,10 @@ fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: Vec<u8>, ou
                         Channels::Alpha => craft_tga::Layout::Gray,
                         Channels::Rgb => craft_tga::Layout::Rgb,
                     };
-                    return craft_tga::write_top_left_raw(file, w, h, layout, &data).map_err(|e| ExportError::Encode(e.to_string()));
+                    return craft_tga::write_top_left_raw(file, w, h, layout, data).map_err(|e| ExportError::Encode(e.to_string()));
                 }
                 // (the TIFF encoder needs Seek)
-                _ => image::codecs::tiff::TiffEncoder::new(file).write_image(&data, w, h, ct),
+                _ => image::codecs::tiff::TiffEncoder::new(file).write_image(data, w, h, ct),
             }
             .map_err(|e| ExportError::Encode(e.to_string()))
         }
@@ -751,6 +766,21 @@ fn validate_gif_dimensions(w: u32, h: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn png_writes_the_selected_channels_across_band_boundaries() {
+        let (w, h) = (257, 131);
+        let pixels: Vec<u8> = (0..w * h).flat_map(|i| [i as u8, (i / w) as u8, (i / 7) as u8, (i / 13) as u8]).collect();
+        for (channels, n) in [(Channels::Rgb, 3), (Channels::Rgba, 4), (Channels::Alpha, 1)] {
+            let mut file = std::io::Cursor::new(Vec::new());
+            let output = StillOutput { format: OutputFormat::PngSequence, channels, size: (w, h), quality: 90 };
+            write_pixels(&mut file, &pixels, output).unwrap();
+            let decoded = image::load_from_memory(file.get_ref()).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (w, h));
+            assert_eq!(decoded.color().bits_per_pixel(), (8 * n) as u16);
+            assert!(decoded.as_bytes().iter().eq(pixels.chunks_exact(4).flat_map(|p| &p[..n])));
+        }
+    }
 
     #[test]
     fn fit_crops_and_pads() {
