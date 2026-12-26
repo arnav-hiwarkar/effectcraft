@@ -38,15 +38,19 @@ impl FootageSource for Clip {
 }
 
 fn project(depth: BitDepth, invert_alpha: bool) -> (Project, ItemId) {
+    movie_project(depth, invert_alpha, 96, 54)
+}
+
+fn movie_project(depth: BitDepth, invert_alpha: bool, width: u32, height: u32) -> (Project, ItemId) {
     let mut p = Project::default();
     p.settings.bit_depth = depth;
-    let comp = Comp::new(96, 54, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+    let comp = Comp::new(width, height, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
     let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
     let f = Footage {
         path: "clip.mp4".into(),
         kind: FootageKind::Video,
-        width: 96,
-        height: 54,
+        width,
+        height,
         pixel_aspect: 1.0,
         frame_rate: FrameRate::FPS_30,
         duration: Tick::from_seconds_f64(1.0),
@@ -57,7 +61,7 @@ fn project(depth: BitDepth, invert_alpha: bool) -> (Project, ItemId) {
         ..Default::default()
     };
     let fid = p.add_item("clip", Label::Aqua, None, ItemKind::Footage(f));
-    let l = build::layer(&mut p, &comp, "clip", LayerSource::Footage { item: fid }, (96, 54), None);
+    let l = build::layer(&mut p, &comp, "clip", LayerSource::Footage { item: fid }, (width, height), None);
     p.comp_mut(cid).unwrap().layers.push(l);
     (p, cid)
 }
@@ -407,6 +411,93 @@ fn movies_drawn_from_their_bytes_render_the_same_pixels() {
         let ctx = r.ctx(cid, comp, Tick::ZERO);
         assert!(r.movie_warp(&ctx, &comp.layers[0], (96, 54), 1.0).is_some_and(|warp| warp.is_some()), "it is drawn from its bytes");
     }
+}
+
+/// All channel codes, in different orders for R, G and B, at each input alpha.
+struct Codes {
+    opaque: bool,
+    height: u32,
+}
+
+impl FootageSource for Codes {
+    fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+        None
+    }
+    fn frame8(&self, _: ItemId, f: &Footage, _: Tick, _: Option<(u32, u32)>, _: crate::FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
+        let mut rgba = Vec::new();
+        for y in 0..self.height {
+            let a = if self.opaque { 255 } else { y as u8 };
+            for x in 0..f.width {
+                let v = x as u8;
+                rgba.extend([v.min(a), v.wrapping_mul(73).min(a), (255 - v).min(a), a]);
+            }
+        }
+        Some(Arc::new(crate::disk_cache::Frame8 { width: f.width, height: self.height, rgba }))
+    }
+}
+
+#[test]
+fn movie_channel_grades_match_the_float_stack() {
+    use effectcraft_keyframe::Value;
+    use effectcraft_raster::Pack;
+
+    let opaque = Codes { opaque: true, height: 257 };
+    let all = Codes { opaque: false, height: 257 };
+    let sparse = Clip8 { asked: Default::default() };
+    let cases: [(&dyn FootageSource, f64); 3] = [(&opaque, 0.0), (&all, 0.0), (&sparse, 13.0)];
+    for (i, (clip, turn)) in cases.into_iter().enumerate() {
+        let (mut p, cid) = movie_project(BitDepth::Bpc8, false, 257, 257);
+        let mut layer = p.comp_mut(cid).unwrap().layers.pop().unwrap();
+        layer.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(turn);
+        let size = [257.0; 2];
+        let curves = [("red", Value::Str("0,0 0.4,0.7 1,1".into())), ("alpha", Value::Str("0,0.1 0.6,0.4 1,0.9".into()))];
+        super::add_effect(&mut p, &mut layer, "ec.color.curves", size, &curves);
+        super::add_effect(&mut p, &mut layer, "ec.color.levels", size, &[("blueGamma", Value::Scalar(1.7)), ("alphaOutWhite", Value::Scalar(0.83))]);
+        super::add_effect(&mut p, &mut layer, "ec.color.brightnesscontrast", size, &[("contrast", Value::Scalar(26.0))]);
+        super::add_effect(&mut p, &mut layer, "ec.color.levelsic", size, &[("green/greenInWhite", Value::Scalar(0.8))]);
+        super::add_effect(&mut p, &mut layer, "ec.color.exposure", size, &[("master/exposure", Value::Scalar(-0.3))]);
+        p.comp_mut(cid).unwrap().layers.push(layer);
+
+        let mut r = Renderer::new(&p, clip, RenderOpts::default());
+        let want = r.comp_frame_cpu(cid, Tick::ZERO);
+        assert!(want.data.iter().any(|p| p[0] != p[1] && p[3] > 0.0 && p[3] < 1.0));
+        r.job = Some(1);
+        let comp = p.comp(cid).unwrap();
+        let ctx = r.ctx(cid, comp, Tick::ZERO);
+        assert!(matches!(r.movie_warp(&ctx, &comp.layers[0], (257, 257), 1.0), Some(Some(_))));
+        let got = r.comp_frame_cpu(cid, Tick::ZERO);
+        assert!(got == want, "premultiplied, case {i}");
+        assert!(r.comp_frame_cpu_packed(cid, Tick::ZERO, Pack::Straight) == want.to_rgba8(), "packed, case {i}");
+    }
+}
+
+#[test]
+fn movie_grades_fall_back_for_missing_rows_and_cross_channel_effects() {
+    let (mut p, cid) = project(BitDepth::Bpc8, false);
+    let mut layer = p.comp_mut(cid).unwrap().layers.pop().unwrap();
+    super::add_effect(&mut p, &mut layer, "ec.color.curves", [96.0, 54.0], &[("alpha", effectcraft_keyframe::Value::Str("0,0.5 1,1".into()))]);
+    p.comp_mut(cid).unwrap().layers.push(layer);
+    let check = |p: &Project, height, takes_bytes| {
+        let clip = Codes { opaque: true, height };
+        let mut r = Renderer::new(p, &clip, RenderOpts::default());
+        let want = r.comp_frame_cpu(cid, Tick::ZERO);
+        r.job = Some(1);
+        let comp = p.comp(cid).unwrap();
+        let ctx = r.ctx(cid, comp, Tick::ZERO);
+        assert_eq!(r.movie_warp(&ctx, &comp.layers[0], (96, 54), 1.0).is_some(), takes_bytes);
+        assert!(r.comp_frame_cpu(cid, Tick::ZERO) == want);
+    };
+    check(&p, 0, false);
+    check(&p, 53, false);
+    check(&p, 54, true);
+    let mut expression = p.clone();
+    let alpha = expression.comp_mut(cid).unwrap().layers[0].props.prop_mut("effects/#1/alpha").unwrap();
+    alpha.expr = Some(effectcraft_project::Expression { text: "value".into(), enabled: true });
+    check(&expression, 54, false);
+    let mut layer = p.comp_mut(cid).unwrap().layers.pop().unwrap();
+    super::add_effect(&mut p, &mut layer, "ec.color.tint", [96.0, 54.0], &[]);
+    p.comp_mut(cid).unwrap().layers.push(layer);
+    check(&p, 54, false);
 }
 
 /// #4782: at Half, Third and Quarter an 8 bpc render takes the 8-bit levels of the frame the

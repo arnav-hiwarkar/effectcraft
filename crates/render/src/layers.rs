@@ -5,6 +5,7 @@ use effectcraft_raster::Stored;
 use effectcraft_raster::warp::{Known, Planned, Warp};
 
 use super::canvas::{Canvas, Source};
+use super::disk_cache::Frame8;
 use super::frames::adaptive_samples;
 use super::opts::{LayerTiming, Through};
 use super::{
@@ -782,15 +783,14 @@ impl<'a> Renderer<'a> {
         );
     }
 
-    /// [`Self::later`] of a movie layer that only has to be placed in a frame of a job, from its
-    /// decoded bytes: each picture is shown for a frame or two, so making a float buffer of it for
-    /// one drawing costs more than the drawing. `None`: it is drawn the usual way.
+    /// [`Self::later`] of a movie layer drawn from decoded bytes, optionally graded before
+    /// placement. `None`: it is drawn the usual way.
     pub(crate) fn movie_warp(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32), opacity: f32) -> Option<Option<Box<Warp<Source>>>> {
         let effects = layer.switches.effects && layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled));
         if self.job.is_none()
             || self.profile.is_some()
             || !matches!(layer.source, LayerSource::Footage { .. })
-            || effects
+            || (effects && (self.active_accel().is_some() || !channel_grades(layer)))
             || ctx.effects_in_comp(layer)
             || styles::active(ctx, layer)
             || self.has_matte(ctx, layer)
@@ -807,7 +807,9 @@ impl<'a> Renderer<'a> {
         if !unit.is_affine() || unit.inverse().is_none() {
             return None;
         }
-        let (levels, scale) = self.movie_levels(&self.with_reads(ctx), layer)?;
+        let reading = self.with_reads(ctx);
+        let (levels, scale) = self.movie_levels(&reading, layer)?;
+        let levels = if effects { self.grade_movie(&reading, layer, &levels, scale)? } else { levels };
         let window = SourceWindow { size: [levels.width, levels.height], offset: [0.0; 2], scale };
         let opts = WarpOpts {
             sampling: effectcraft_raster::Sampling::Bilinear,
@@ -817,6 +819,64 @@ impl<'a> Renderer<'a> {
             clip: self.clip.map(|c| c.to_rect()),
         };
         Warp::plan_bytes(size, levels, &self.window_matrix(ctx, layer, window), &opts)
+    }
+
+    /// For each input alpha, run the real stack on a ramp of all channel values. This includes
+    /// unpremultiplication, changes to alpha and rounding after *each* effect. An opaque movie
+    /// needs just one ramp. The shared decoder frame stays untouched.
+    fn grade_movie(&self, ctx: &EvalCtx, layer: &Layer, frame: &Frame8, scale: f64) -> Option<Arc<Frame8>> {
+        use effectcraft_raster::warp::ByteImage;
+        use effectcraft_raster::{expand_u8, quantize_px_u8};
+
+        let (width, height) = frame.size();
+        let (size, origin) = ctx.effect_bounds(layer);
+        if origin != [0.0; 2] || effectcraft_effects::cover_plan(origin, scale, size, width, height).is_some() {
+            return None;
+        }
+        let pixels = frame.pixels();
+        let seen = pixels
+            .par_chunks(16384)
+            .map(|part| {
+                let mut seen = [false; 256];
+                for p in part {
+                    seen[p[3] as usize] = true;
+                }
+                seen
+            })
+            .reduce(|| [false; 256], |a, b| std::array::from_fn(|i| a[i] || b[i]));
+        let count = seen.iter().filter(|&&v| v).count();
+        // A small picture may take fewer effect evaluations than its ramps.
+        if count * 256 >= pixels.len() {
+            return None;
+        }
+        let mut row = [0; 256];
+        let mut data = Vec::with_capacity(count * 256);
+        for a in 0..=255u8 {
+            if seen[a as usize] {
+                row[a as usize] = data.len() / 256;
+                // Frame8 is quantised premultiplied RGBA, so no input code exceeds alpha.
+                data.extend((0..=255u8).map(|v| {
+                    let v = v.min(a);
+                    expand_u8([v, v, v, a])
+                }));
+            }
+        }
+        // The source already covers the layer. Use the adjustment path to leave the ramps at
+        // their own size. These effects ignore the adjustment flag and pixel position.
+        let img = Image { width: 256, height: count as u32, data };
+        let graded = self.apply_effects(ctx, layer, Buf { img, offset: origin, scale }, true);
+        let table: Vec<_> = graded.img.data.into_iter().map(quantize_px_u8).collect();
+        let ramps = table.as_chunks::<256>().0;
+        let rgba: Vec<_> = pixels
+            .par_iter()
+            .with_min_len(4096)
+            .map(|&[r, g, b, a]| {
+                let ramp = &ramps[row[a as usize]];
+                let [red, _, _, alpha] = ramp[r as usize];
+                [red, ramp[g as usize][1], ramp[b as usize][2], alpha]
+            })
+            .collect();
+        Some(Arc::new(Frame8 { width, height, rgba: rgba.into_flattened() }))
     }
 
     /// How to place a plain layer on a canvas of `size` once more layers are ready, when that is all
@@ -1075,6 +1135,17 @@ impl<'a> Renderer<'a> {
             P::write(stored, &row, self.pipe.levels);
         }
     }
+}
+
+/// Stronger than pointwise: each colour depends only on that channel and alpha, and alpha
+/// only on alpha. This stays true through premultiplied 8 bpc quantisation.
+fn channel_grades(layer: &Layer) -> bool {
+    use effectcraft_project::GroupKind;
+    const GRADES: &[&str] = &["ec.color.brightnesscontrast", "ec.color.curves", "ec.color.exposure", "ec.color.levels", "ec.color.levelsic"];
+    layer.effects().is_some_and(|fx| {
+        !fx.any_prop(&mut |p| p.has_expression())
+            && fx.groups().all(|g| !g.enabled || matches!(&g.kind, GroupKind::Effect { effect } if GRADES.contains(&effect.as_str())))
+    })
 }
 
 /// Rows of a canvas to adjust.
