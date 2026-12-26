@@ -37,6 +37,8 @@
 
 mod admission;
 pub mod cert;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod credits;
 mod deep;
 mod egraph;
 mod encode;
@@ -54,11 +56,17 @@ mod pipeline;
 pub mod plan;
 mod png_cycle;
 mod prior;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod qos;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod resources;
 mod reuse;
 #[doc(hidden)]
 pub use reuse::REUSE_HITS;
 pub mod shot;
 pub mod skip;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod speculate;
 mod uncompressed;
 mod webm;
 mod webm_av1;
@@ -342,6 +350,10 @@ async fn export_with_policy(
     policy: kept::RateReuse,
     delivered: impl FnOnce(&Cx<'_>),
 ) -> Result<Report> {
+    // Idle preparation calls export_with directly. A public export holds
+    // foreground priority through finalization, cancellation and teardown.
+    #[cfg(not(target_arch = "wasm32"))]
+    let _foreground = qos::foreground();
     let t0 = Instant::now();
     let mut cx = Cx::new(job);
     if let Some(kept) = &mut cx.kept {

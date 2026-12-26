@@ -215,8 +215,22 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
         return Err(ExportError::Unsupported("H.264 and HEVC cannot preserve an alpha channel".into()));
     }
     let opened = request(cx, w, h, rate, codes).map_err(HardwareRefusal::Declined).and_then(|request| {
+        // Reserve the submission worker, the two packed 8-bit exchange slots
+        // and one session as a unit before opening a provider. The helper
+        // separately bounds packet and drain space. Driver memory is external.
+        #[cfg(not(target_arch = "wasm32"))]
+        let grant = if crate::resources::enabled() {
+            let bytes = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(3));
+            let reserved = bytes.and_then(|n| crate::resources::try_acquire(1, n, 1));
+            Some(reserved.ok_or_else(|| HardwareRefusal::Declined("hardware session or exchange budget unavailable".into()))?)
+        } else {
+            None
+        };
         let job = hook.open(&request, cx.job.options.stop)?;
-        Hardware::new(job, &request, codes).map_err(HardwareRefusal::Declined)
+        let hardware = Hardware::new(job, &request, codes).map_err(HardwareRefusal::Declined)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let hardware = Hardware { _grant: grant, ..hardware };
+        Ok(hardware)
     });
     if cx.job.options.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
         return Err(ExportError::Cancelled);
@@ -243,6 +257,9 @@ pub(crate) struct Hardware<'a> {
     entry: SampleEntry,
     headers: Headers,
     samples: Samples,
+    // Fields drop in order. Close the provider before returning its credits.
+    #[cfg(not(target_arch = "wasm32"))]
+    _grant: Option<crate::resources::Grant>,
 }
 
 impl<'a> Hardware<'a> {
@@ -265,7 +282,16 @@ impl<'a> Hardware<'a> {
         };
         tag_nclx_limited(&mut entry, codes);
         let samples = Samples::new(r, reorder);
-        Ok(Hardware { job, width: r.width, height: r.height, entry, headers, samples })
+        Ok(Hardware {
+            job,
+            width: r.width,
+            height: r.height,
+            entry,
+            headers,
+            samples,
+            #[cfg(not(target_arch = "wasm32"))]
+            _grant: None,
+        })
     }
 }
 
