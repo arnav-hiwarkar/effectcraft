@@ -24,7 +24,7 @@ use effectcraft_render::disk_cache::EncodedPacket;
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 
 use crate::encode::{Codes, Input, Pixels, mix, output_codes, pcm_bytes, planes_mismatch};
-use crate::kept::{Grid, Runs, Stream};
+use crate::kept::{Runs, Stream, StreamPlan};
 use crate::pipeline::{Beside, Stage};
 use crate::{Cx, ExportError, Report, Result, State, io, wants_audio};
 
@@ -368,8 +368,8 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
             Ok(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a })
         };
     let beside = Beside::shared();
-    let grid = Grid::Every(cfg.keyframe_interval.into());
-    let stream = Stream::new(job, comp, grid, job.output.webm_bitrate, 1 + usize::from(alpha), total, &format!("{codes:?}{cfg:?}"));
+    let plan = StreamPlan::vp9(&cfg, alpha, total);
+    let stream = Stream::new(job, comp, plan, || format!("{codes:?}{cfg:?}"));
     let mut runs = Runs::new(stream.as_ref(), total, 1);
     let mut i = 0;
     let mut pixels = Vec::new();

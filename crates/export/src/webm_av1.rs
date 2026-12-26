@@ -7,12 +7,12 @@
 use std::io::Write;
 
 use effectcraft_project::Comp;
-use effectcraft_project::render_queue::{Channels, RateControlMode};
+use effectcraft_project::render_queue::Channels;
 use effectcraft_render::disk_cache::EncodedPacket;
 use effectcraft_time::Tick;
 
 use crate::encode::{Packet, VideoEncoder, encode_gop_frame};
-use crate::kept::{Grid, Runs, Stream};
+use crate::kept::{Runs, Stream, StreamPlan};
 use crate::pipeline::{Beside, Stage};
 use crate::webm::{CLUSTER, OpusTrack, el, el_uint, finish_segment, frame_ms, video_track, vint, webm_head};
 use crate::{Cx, Report, Result, State, io, wants_audio};
@@ -94,8 +94,8 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let held = crate::pipeline::Held::new();
     let batch_frames = |ks| job.movie_frames(comp, ks, &held, (channels, w, h), input);
     let beside = Beside::shared();
-    let placed = job.output.codec.rate_control == RateControlMode::Bitrate;
-    let stream = Stream::new(job, comp, Grid::Every(keyint.into()), placed, 1, total, &format!("{codes:?}{:?}", gops.first().av1c()));
+    let plan = StreamPlan::closed(job.output.codec.rate_control, keyint, total);
+    let stream = Stream::new(job, comp, plan, || format!("{codes:?}{:?}", gops.first().av1c()));
     let mut runs = Runs::new(stream.as_ref(), total, 1);
     let mut i = 0;
     let mut pixels = Vec::new();
