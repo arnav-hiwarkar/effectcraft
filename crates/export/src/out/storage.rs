@@ -1393,6 +1393,27 @@ mod tests {
         }
     }
 
+    /// A process holds copies of all open files, and so of their locks, until its program runs.
+    #[test]
+    fn a_render_log_can_be_updated_again_while_processes_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy_RenderLog.txt");
+        fs::write(&path, b"old log").unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            for _ in 0..2 {
+                threads.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::process::Command::new("true").status().unwrap();
+                    }
+                });
+            }
+            let updated = (0..300).try_for_each(|_| diagnostic(path.to_str().unwrap(), b"new log"));
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            updated.unwrap();
+        });
+    }
+
     #[test]
     fn failed_render_log_update_restores_the_same_inode_and_access() {
         let dir = tempfile::tempdir().unwrap();
