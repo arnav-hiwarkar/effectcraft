@@ -10,6 +10,7 @@
 //! Frame reordering is off: compressed frames come out in presentation order. VideoToolbox encodes
 //! asynchronously; its output callback runs on its own thread, under `catch_unwind`.
 
+use crate::rate::{MAX_SIDE, Target, VtCodec, VtConfig, confirmed};
 use std::ffi::{c_int, c_void};
 use std::panic::AssertUnwindSafe;
 use std::ptr::NonNull;
@@ -40,33 +41,8 @@ use objc2_video_toolbox::{
 const NV12_VIDEO: u32 = u32::from_be_bytes(*b"420v");
 /// Largest compressed frame accepted from the callback (a sanity cap on a size we do not control).
 const MAX_FRAME_BYTES: usize = 64 << 20;
-/// Largest picture the hardware encoder is asked for.
-pub const MAX_SIDE: u32 = 8192;
 /// The most pictures that wait inside VideoToolbox once [`VtEncoder::encode`] returns.
 pub const MAX_PENDING: u64 = 4;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VtCodec {
-    /// High profile.
-    H264,
-    /// Main profile.
-    Hevc,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum RateControl {
-    BitrateKbps(u32),
-    QualityPermille(u16),
-}
-
-impl RateControl {
-    pub fn quality(self) -> Option<u16> {
-        match self {
-            Self::BitrateKbps(_) => None,
-            Self::QualityPermille(q) => Some(q),
-        }
-    }
-}
 
 // Use the CFString key through the existing safe property wrappers. A missing key,
 // rejected setting or unavailable readback disqualifies the session.
@@ -74,16 +50,8 @@ fn quality_key() -> CFRetained<CFString> {
     CFString::from_str("Quality")
 }
 
-/// Times are in a timescale of `timescale` units per second, one frame lasting `frame_duration`.
-#[derive(Clone, Debug)]
-pub struct VtConfig {
-    pub codec: VtCodec,
-    pub width: u32,
-    pub height: u32,
-    pub timescale: u32,
-    pub frame_duration: u32,
-    pub keyframe_interval: u32,
-    pub control: RateControl,
+fn data_rate_limits(bytes: i32) -> CFRetained<CFArray<CFType>> {
+    CFArray::<CFType>::from_objects(&[CFNumber::new_i32(bytes).as_ref(), CFNumber::new_f64(1.0).as_ref()])
 }
 
 /// One compressed frame in decoding order, which is presentation order (times in the config's timescale).
@@ -481,13 +449,7 @@ impl VtEncoder {
         if !encoder.uses_hardware() {
             return Err("VideoToolbox did not give a hardware encoder".into());
         }
-        if let Some(q) = encoder.config.control.quality() {
-            let actual = encoder.property(&quality_key()).and_then(|v| v.downcast_ref::<CFNumber>()?.as_f64());
-            // Allow a single-precision round trip, never a neighbouring requested point.
-            if !actual.is_some_and(|v| (v - f64::from(q) / 1000.0).abs() <= f64::from(f32::EPSILON)) {
-                return Err(format!("VideoToolbox did not confirm quality {q}/1000 (read back {actual:?})"));
-            }
-        }
+        encoder.confirm_rate()?;
         Ok(encoder)
     }
 
@@ -507,41 +469,78 @@ impl VtEncoder {
         let (realtime, reorder, open_gop) =
             unsafe { (kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AllowOpenGOP) };
         require(set_bool(session, realtime, false), "offline encoding")?;
-        // No B-frames: on real 1080p footage the hardware encoder's quality is the same with and
-        // without them (±0.3 dB at equal bitrate), the bitrate lands closer to the target, and
-        // decode and presentation order coincide, so the muxer needs no composition offsets or edit list.
+        // The host negotiated zero reorder lead-in. Do not change the timing contract
+        // to seek better quality.
         require(set_bool(session, reorder, false), "frame reordering")?;
         // closed GOPs: every keyframe is an IDR picture, so every MP4 sync sample is a clean seek point
         require(set_bool(session, open_gop, false), "closed groups of pictures")?;
 
-        let keyint = c.keyframe_interval.clamp(1, i32::MAX as u32) as i32;
+        let keyint = i32::try_from(c.keyframe_interval).map_err(|_| "keyframe interval is too large")?;
         // SAFETY: reading an immutable framework constant.
         let keyint_key = unsafe { kVTCompressionPropertyKey_MaxKeyFrameInterval };
         require(set_value(session, keyint_key, CFNumber::new_i32(keyint).as_ref()), "the keyframe interval")?;
         // SAFETY: reading an immutable framework constant.
         let fps_key = unsafe { kVTCompressionPropertyKey_ExpectedFrameRate };
-        let fps = f64::from(c.timescale) / f64::from(c.frame_duration);
-        let _ = set_value(session, fps_key, CFNumber::new_f64(fps).as_ref());
+        require(set_value(session, fps_key, CFNumber::new_f64(c.fps()).as_ref()), "the expected frame rate")?;
 
-        Self::configure_rate(session, c.control)?;
+        Self::configure_rate(session, c)?;
         Self::configure_colour(session)
     }
 
-    fn configure_rate(session: &VTCompressionSession, control: RateControl) -> Result<(), String> {
-        let kbps = match control {
-            RateControl::QualityPermille(q) => {
+    fn configure_rate(session: &VTCompressionSession, c: &VtConfig) -> Result<(), String> {
+        match c.target {
+            Target::QualityPermille(q) => {
                 let value = CFNumber::new_f64(f64::from(q) / 1000.0);
-                return require(set_value(session, &quality_key(), value.as_ref()), "quality control");
+                require(set_value(session, &quality_key(), value.as_ref()), "quality control")?;
             }
-            RateControl::BitrateKbps(kbps) => kbps,
-        };
+            Target::AverageBps(bps) => {
+                // SAFETY: reading an immutable framework constant.
+                let key = unsafe { kVTCompressionPropertyKey_AverageBitRate };
+                require(set_value(session, key, CFNumber::new_i32(bps).as_ref()), "the average bitrate")?;
+            }
+        }
+        if let Some(bytes) = c.max_bytes {
+            // SAFETY: reading an immutable framework constant.
+            let key = unsafe { kVTCompressionPropertyKey_DataRateLimits };
+            require(set_value(session, key, data_rate_limits(bytes).as_ref()), "the one-second data rate limit")?;
+        }
+        Ok(())
+    }
+
+    // Setters may succeed and preparation may still change or supersede an earlier
+    // property. Check the final combination on every probe, trial and live session.
+    fn confirm_rate(&self) -> Result<(), String> {
+        let number = |key: &CFString| self.property(key).and_then(|v| v.downcast_ref::<CFNumber>()?.as_f64());
         // SAFETY: reading immutable framework constants.
-        let (avg_key, limits_key) = unsafe { (kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_DataRateLimits) };
-        let bps = i32::try_from(u64::from(kbps) * 1000).map_err(|_| "the bitrate is too high")?;
-        require(set_value(session, avg_key, CFNumber::new_i32(bps).as_ref()), "the bitrate")?;
-        // At most one and a half times the average over a second, as the built-in H.264 encoder.
-        let limits = CFArray::<CFType>::from_objects(&[CFNumber::new_i32(bps / 16 * 3).as_ref(), CFNumber::new_f64(1.0).as_ref()]);
-        let _ = set_value(session, limits_key, limits.as_ref());
+        let (fps, average, limits) = unsafe {
+            (kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_DataRateLimits)
+        };
+        if !confirmed(number(fps), self.config.fps()) {
+            return Err(format!("VideoToolbox did not confirm {} / {} fps", self.config.timescale, self.config.frame_duration));
+        }
+        match self.config.target {
+            Target::AverageBps(bps) => {
+                let actual = number(average);
+                if actual != Some(f64::from(bps)) {
+                    return Err(format!("VideoToolbox did not confirm {bps} bits/s (read back {actual:?})"));
+                }
+            }
+            Target::QualityPermille(q) => {
+                let actual = number(&quality_key());
+                if !confirmed(actual, f64::from(q) / 1000.0) {
+                    return Err(format!("VideoToolbox did not confirm quality {q}/1000 (read back {actual:?})"));
+                }
+            }
+        }
+        if let Some(bytes) = self.config.max_bytes {
+            // CFEqual on the entire array checks both numbers and rejects extra
+            // windows. No unchecked cast of a driver-owned array or its elements.
+            let expected = data_rate_limits(bytes);
+            let expected: &CFType = &expected;
+            if self.property(limits).as_deref() != Some(expected) {
+                return Err(format!("VideoToolbox did not confirm a limit of {bytes} bytes in one second"));
+            }
+        }
         Ok(())
     }
 
@@ -640,7 +639,11 @@ impl VtEncoder {
     pub fn flush(&mut self) -> Result<Vec<VtPacket>, String> {
         // SAFETY: the session is valid; an invalid time means "all pending frames".
         require(unsafe { self.session.session.complete_frames(invalid_time()) }, "to finish the pending frames")?;
-        self.drain()
+        let packets = self.drain()?;
+        if self.returned != self.submitted {
+            return Err(format!("VideoToolbox returned {} samples for {} pictures after drain", self.returned, self.submitted));
+        }
+        Ok(packets)
     }
 
     fn drain(&mut self) -> Result<Vec<VtPacket>, String> {
