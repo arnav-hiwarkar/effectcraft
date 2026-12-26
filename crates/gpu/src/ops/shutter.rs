@@ -114,6 +114,19 @@ impl<'a> Isolation<'a> {
         Some(Self { src, at, opacity, crop })
     }
 
+    pub(crate) fn bounds(&self) -> effectcraft_render::color::PxRect {
+        let [x0, y0] = self.crop.origin;
+        effectcraft_render::color::PxRect { x0, y0, x1: x0 + self.crop.size.0, y1: y0 + self.crop.size.1 }
+    }
+
+    /// Transparent placement at the original canvas coordinates, with
+    /// storage confined to the union of all weighted samples.
+    pub(crate) fn draw_local(self, e: &mut Enc) -> GpuImage {
+        let origin = self.crop.origin;
+        let clear = e.image(self.crop.size.0, self.crop.size.1);
+        self.draw(e, &clear, origin)
+    }
+
     fn draw(self, e: &mut Enc, clear: &GpuImage, origin: [u32; 2]) -> GpuImage {
         let local = local_warps(e, self.src, self.crop.plans, origin, clear.clone());
         if self.at.matrices.len() == 1 {
