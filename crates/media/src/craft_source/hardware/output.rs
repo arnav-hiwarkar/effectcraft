@@ -73,13 +73,13 @@ impl<R: Read> Download<R> {
                 (word & 63 == 0).then_some(word >> 6).ok_or_else(invalid)
             };
             self.blocks(pixels * 2, |luma| {
-                for pair in luma.chunks_exact(2) {
+                for pair in luma.as_chunks::<2>().0 {
                     y.push(code(pair)?);
                 }
                 Ok(())
             })?;
             self.blocks(pixels, |uv| {
-                for pair in uv.chunks_exact(4) {
+                for pair in uv.as_chunks::<4>().0 {
                     u.push(code(pair)?);
                     v.push(code(&pair[2..])?);
                 }
@@ -95,7 +95,7 @@ impl<R: Read> Download<R> {
             }
             let (mut cb, mut cr) = (buffer(pixels / 4)?, buffer(pixels / 4)?);
             self.blocks(pixels / 2, |uv| {
-                for pair in uv.chunks_exact(2) {
+                for pair in uv.as_chunks::<2>().0 {
                     cb.push(pair[0]);
                     cr.push(pair[1]);
                 }

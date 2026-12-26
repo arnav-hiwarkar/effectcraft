@@ -106,7 +106,7 @@ fn blocks<const B: usize, const N: usize>(
 ) {
     let rgb = top.as_chunks::<B>().0.iter().zip(bottom.as_chunks::<B>().0);
     let luma = yt.as_chunks_mut::<B>().0.iter_mut().zip(yb.as_chunks_mut::<B>().0);
-    for (((a, b), (ya, yb)), pairs) in rgb.zip(luma).zip(uv.chunks_exact_mut(B)) {
+    for (((a, b), (ya, yb)), pairs) in rgb.zip(luma).zip(uv.as_chunks_mut::<B>().0) {
         let y = |l| code(16.0 + 219.0 * l);
         let a = luma_chroma(a, ya, y);
         let b = luma_chroma(b, yb, y);

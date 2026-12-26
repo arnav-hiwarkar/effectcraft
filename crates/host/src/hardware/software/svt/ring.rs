@@ -92,7 +92,7 @@ mod tests {
         assert!(submit(&mut ring).is_err());
         let mut slots = vec![0; 4096 * 3];
         ring.file.read_exact_at(&mut slots, 0)?;
-        for (slot, expected) in slots.chunks_exact(6144).zip([2, 1]) {
+        for (slot, expected) in slots.as_chunks::<6144>().0.iter().zip([2, 1]) {
             assert!(slot[..4096].iter().all(|&x| x == expected));
             assert!(slot[4096..5120].iter().all(|&x| x == 13));
             assert!(slot[5120..].iter().all(|&x| x == 42));

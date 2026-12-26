@@ -779,7 +779,7 @@ mod tests {
                 .collect();
             let p = rgba_to_yuv420_mean(&rgba, w as usize, h as usize);
             assert!((p.y, p.u, p.v) == craft_video::vp9::rgba_to_yuv420(&rgba, w, h, false), "{w}x{h}");
-            let a: Vec<_> = rgba.chunks_exact(4).map(|p| p[3]).collect();
+            let a: Vec<_> = rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
             let neutral = vec![128; w.div_ceil(2) as usize * h.div_ceil(2) as usize];
             assert_eq!((a, neutral.clone(), neutral), craft_video::vp9::alpha_to_yuv420(&rgba, w, h));
         }

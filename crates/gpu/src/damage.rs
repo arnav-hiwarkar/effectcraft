@@ -236,7 +236,9 @@ mod tests {
                             .collect::<Vec<_>>()
                     };
                     let hits = origins
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .filter(|o| {
                             let (l, t) = (o[0] as u32, o[1] as u32);
                             l <= x && x < l + SIDE && t <= y && y < t + SIDE

@@ -134,7 +134,7 @@ mod tests {
                 let over = if dither { img.to_rgba8_over_dithered(bg) } else { img.to_rgba8_over(bg) };
                 let mut premul = Vec::new();
                 let mut matte = Vec::new();
-                for (i, (p, bytes)) in img.data.iter().zip(straight.chunks_exact(4)).enumerate() {
+                for (i, (p, bytes)) in img.data.iter().zip(straight.as_chunks::<4>().0).enumerate() {
                     let a = bytes[3];
                     matte.extend([a, a, a, 255]);
                     let upper = if p[3].is_nan() { 0.0 } else { p[3].clamp(0.0, 1.0) };
@@ -155,8 +155,8 @@ mod tests {
                     assert_eq!(got.len(), want.len());
                     assert!(got.iter().zip(&want).all(|(a, b)| a.abs_diff(*b) <= u8::from(!g.ctx.software)));
                     let MovieBytes::Vp9Alpha(colour, alpha) = pack(MoviePack::Vp9Alpha(mode)) else { panic!("expected coverage") };
-                    assert!(alpha.iter().copied().eq(want.chunks_exact(4).map(|p| p[3])));
-                    assert!(alpha.iter().copied().eq(got.chunks_exact(4).map(|p| p[3])));
+                    assert!(alpha.iter().copied().eq(want.as_chunks::<4>().0.iter().map(|p| p[3])));
+                    assert!(alpha.iter().copied().eq(got.as_chunks::<4>().0.iter().map(|p| p[3])));
                     let reference = rgba_to_yuv420_mean(&want, w as usize, h as usize);
                     assert_parity(g, &Frame420::Bits8(colour), &Frame420::Bits8(reference), 0.001, "VP9 colour");
                 }

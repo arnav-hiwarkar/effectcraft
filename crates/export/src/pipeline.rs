@@ -471,7 +471,7 @@ fn valid_surface(lease: &effectcraft_render::SurfaceLease, format: SurfaceFormat
     // low-aligned picture has the same byte length as a P010 surface.
     let (y, uv) = bytes.split_at(pixels as usize * 2);
     let valid = |plane: &[u8], max| {
-        plane.chunks_exact(2).all(|word| {
+        plane.as_chunks::<2>().0.iter().all(|word| {
             let v = u16::from_le_bytes([word[0], word[1]]);
             v & 63 == 0 && (64..=max).contains(&(v >> 6))
         })
@@ -2156,11 +2156,11 @@ impl<'a> Cx<'a> {
                 let mut pairs = [0; 64];
                 let n = ks.len().min(pairs.len() / 2);
                 let last = self.settings.frame_count(comp).checked_sub(1)?;
-                for (pair, &k) in pairs.chunks_exact_mut(2).zip(ks) {
+                for (pair, &k) in pairs.as_chunks_mut::<2>().0.iter_mut().zip(ks) {
                     pair.copy_from_slice(&[k, k.saturating_add(1).min(last)]);
                 }
                 let hints = ExactBatch::for_pass(self, None, &pairs[..2 * n])?;
-                hints.slots.chunks_exact(2).enumerate().position(|(i, pair)| ks[i] < last && pair[0] == pair[1])
+                hints.slots.as_chunks::<2>().0.iter().enumerate().position(|(i, pair)| ks[i] < last && pair[0] == pair[1])
             })
         };
         if (!hit && seed.is_none()) || !self.can_hold() {

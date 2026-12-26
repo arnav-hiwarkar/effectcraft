@@ -102,7 +102,7 @@ struct Credit {
 
 impl Credit {
     fn reserve(used: &Arc<AtomicUsize>, limit: usize) -> Result<Arc<Self>, PackedError> {
-        used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < limit).then_some(n + 1)).map_err(|_| PackedError::Busy)?;
+        used.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < limit).then_some(n + 1)).map_err(|_| PackedError::Busy)?;
         Ok(Arc::new(Self { used: used.clone(), cancelled: AtomicBool::new(false) }))
     }
 }
