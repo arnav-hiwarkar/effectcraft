@@ -2258,19 +2258,32 @@ impl PacketVideoState {
         }
         let tail = &track.samples[start..];
         let len = tail.iter().take(MAX_CACHED_FRAMES + 1).skip(1).position(|s| s.is_sync).map_or(tail.len(), |i| i + 1);
-        if len > MAX_CACHED_FRAMES || self.next_decode_idx > start + len {
+        if len > MAX_CACHED_FRAMES || last >= self.next_decode_idx || self.next_decode_idx > start + len {
             return;
         }
         let group = &tail[..len];
-        if group.iter().any(|s| s.description_index != 1 || s.pts != s.dts || s.duration == 0)
-            || group.windows(2).any(|pair| pair[0].pts >= pair[1].pts)
+        let last_pts = track.samples[last].pts;
+        if group.iter().any(|s| s.description_index != 1 || s.duration == 0 || s.size == 0 || s.pts < group[0].pts)
+            || group.windows(2).any(|pair| pair[0].dts >= pair[1].dts)
+            || group[self.next_decode_idx - start..].iter().any(|s| s.pts <= last_pts)
             || self.decoded.windows(2).any(|pair| pair[0].pts >= pair[1].pts)
         {
             return;
         }
-        let first = last.saturating_sub(WARM_FRAMES).max(start);
-        let prior = &track.samples[first..last];
-        self.park_decoded(limit, |stamp| prior.binary_search_by_key(&stamp, |sample| sample.pts).is_ok());
+        // A reference packet may precede the B pictures displayed before it.
+        // Order just this bounded group, rejecting even an as-yet unfed duplicate.
+        let mut stamps = [0_i64; MAX_CACHED_FRAMES];
+        let order = &mut stamps[..len];
+        for (stamp, sample) in order.iter_mut().zip(group) {
+            *stamp = sample.pts;
+        }
+        order.sort_unstable();
+        if order.windows(2).any(|pair| pair[0] == pair[1]) {
+            return;
+        }
+        let end = order.partition_point(|&pts| pts < last_pts);
+        let prior = &order[end.saturating_sub(WARM_FRAMES)..end];
+        self.park_decoded(limit, |stamp| prior.binary_search(&stamp).is_ok());
     }
 }
 
@@ -2473,12 +2486,15 @@ impl CraftMediaSource {
         if !(1..=MAX_WORKERS + 1).contains(&state.next_decode_idx.saturating_sub(last)) {
             return;
         }
-        if target < index {
+        // A backward step in presentation can advance in packet order.
+        let returning_pts = track.samples[target].pts;
+        let previous_pts = track.samples[index].pts;
+        if returning_pts < previous_pts {
             state.park_reverse(track, last, limit);
             return;
         }
-        // Only speculate when both sides of the switch permit extra packet reads.
-        if !prefetch || !policy.prefetch {
+        // Forward speculation requires agreement in both orders and permission on both reads.
+        if target < index || returning_pts == previous_pts || !prefetch || !policy.prefetch {
             return;
         }
         // Parallel requests can arrive out of order within a batch.
@@ -6167,6 +6183,49 @@ mod tests {
         assert_eq!(counts(), before, "alternating backwards restarted an already decoded GOP");
         read(56, 0);
         assert!(counts()[1] > before[1], "zero budget retained a parked picture");
+    }
+
+    #[test]
+    fn reverse_step_in_presentation_order_keeps_reordered_h264_preroll() {
+        use std::sync::atomic::Ordering;
+
+        let movie = generated_h264_movie(80, 40, 2);
+        let mut track = isobmff::open(movie.bytes.as_ref()).unwrap().tracks.remove(0);
+        // On A, go from a reference to an earlier picture in a later packet.
+        let pair = track.samples.windows(2).find(|p| (10..30).contains(&p[0].pts) && p[1].pts < p[0].pts).unwrap();
+        let (a, earlier_a) = (pair[0].pts, pair[1].pts);
+        let earlier_b = movie.b_frames.iter().copied().find(|k| (50..60).contains(k)).expect("second GOP B picture") as i64;
+        let b = earlier_b + 3;
+        let source = Arc::new(CountingKeyReads {
+            bytes: movie.bytes.clone(),
+            reads: movie.keyframes.iter().map(|_| Default::default()).collect(),
+            keyframes: movie.keyframes,
+        });
+        let media = open_isobmff_with_workers("reordered.mp4", source.clone(), 1).unwrap().unwrap();
+        let read = |index| with_preroll(12 << 20, || media.video_frame(FrameRequest::full(Tick::from_units(index, 25)))).unwrap();
+        read(a);
+        read(b);
+        {
+            // A duplicate in the same group must disqualify the entire group.
+            let mut state = media.video.as_ref().unwrap().lock().unwrap();
+            let VideoState::Packet(state) = &mut *state else { panic!("expected a packet decoder") };
+            let start = state.gop_start_idx;
+            track.samples[start + 2].pts = track.samples[start + 1].pts;
+            let last = media.file.target_sample(0, Tick::from_units(b, 25)).unwrap().0;
+            state.park_reverse(&track, last, 12 << 20);
+            assert!(state.warm.frames.is_empty(), "retained an ambiguous group");
+        }
+        read(earlier_a);
+        let starts = source.reads[1].load(Ordering::Relaxed);
+        let actual = read(earlier_b);
+        assert_eq!(source.reads[1].load(Ordering::Relaxed), starts, "re-read the second GOP for an emitted B picture");
+        let control = open_isobmff_with_workers("control.mp4", Arc::new(movie.bytes), 1).unwrap().unwrap();
+        let expected = control.video_frame(FrameRequest::full(Tick::from_units(earlier_b, 25))).unwrap();
+        assert_eq!(actual.pts, expected.pts);
+        let (PixelData::Yuv8 { planes, .. }, PixelData::Yuv8 { planes: original, .. }) = (&actual.data, &expected.data) else {
+            panic!("expected 8-bit planes");
+        };
+        assert!(planes == original, "reordered preroll gave the wrong picture");
     }
 
     #[test]
