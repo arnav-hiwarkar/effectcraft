@@ -324,7 +324,7 @@ pub(crate) trait VideoEncoder: Send {
     fn sample_entry(&self) -> SampleEntry;
     fn input(&self, depth: BitDepth) -> Input;
     /// Only immediate, closed groups with no rate history may be replayed in this movie.
-    fn repeatable_interval(&self) -> Option<u32> {
+    fn repeatable_interval(&self, _depth: BitDepth) -> Option<u32> {
         None
     }
     /// This encoder will see at most one complete group on the scheduled grid.
@@ -1390,7 +1390,7 @@ fn movie_runs<'c, 'a>(job: &'c Cx<'a>, comp: &'c Comp, tracks: &MovieTracks, key
         && stream.is_none()
         && job.options.kept.is_none()
         && job.options.hardware.is_none()
-        && encoder.repeatable_interval() == Some(keyint)
+        && encoder.repeatable_interval(job.project.settings.bit_depth) == Some(keyint)
         && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice))
         && let Some(end) = store.next_hit()
     {

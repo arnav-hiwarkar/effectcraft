@@ -12,7 +12,10 @@ encoding. That is an operation count. Job time and quality are unmeasured.
 The existing solid dictionary retains its own restrictions. On a miss in
 eligibility, try a second rule when both EFFECTCRAFT_SPLICE_REPLAY=1 and
 EFFECTCRAFT_TESSERA_HOLDS=1 are set. Use only constant-QP, immediate,
-closed Main HEVC, native strict CPU rendering and exact pose dependencies.
+closed HEVC, native strict CPU rendering and exact pose dependencies.
+Main and Main 10 outputs can use the same certified 8-bpc render. Main 10
+keeps its ten-bit conversion and sample entry throughout the job. A deep
+render with direct float-to-ten-bit conversion stays outside this proof.
 Keep the eight most recent freshly encoded groups. Compare the destination
 with all surviving sources in one classification per chunk of at most 64
 samples total. Slot numbers are local to that call. Discard a source on
