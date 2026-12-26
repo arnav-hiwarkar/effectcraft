@@ -70,7 +70,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [wide-demo, wide-title, wide-moving, wide-cards] }
+      matrix: { part: [wide2-moving-hevc, wide2-moving-webm, wide2-moving-av1, wide2-title-hevc, wide2-title-webm, wide2-title-av1] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
