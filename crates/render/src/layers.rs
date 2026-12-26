@@ -738,15 +738,8 @@ impl<'a> Renderer<'a> {
         if let Some(drawn) = source.blend_shutter_changed(target, &pl.matrices, &opts, quantize) {
             return Some(drawn);
         }
-        // Like the whole shutter below, average all samples before applying opacity,
-        // blend mode and the caller's eventual quantisation.
-        let sum = WarpOpts { sampling: pl.sampling, clip: opts.clip, ..Default::default() };
-        if !mode.is_stencil()
-            && let Some((acc, x, y)) = source.isolated((target.width, target.height), &pl.matrices, &sum)
-        {
-            target.blend_from_at(&acc, x, y, mode, opacity, pl.seed);
-            return None;
-        }
+        // Isolation would retry the same rejected shutter plan. Stencils
+        // also need the transparent exterior, so accumulate on the canvas.
         let mut acc = Image::new(target.width, target.height);
         let k = 1.0 / pl.matrices.len() as f32;
         for m in &pl.matrices {
