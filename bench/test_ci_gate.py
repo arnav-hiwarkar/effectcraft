@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import ci_gate
+import replay_probe as replay
 from ci_gate import census
 from corpus import FRAMES, expected_plan
 from corpus_report import read
@@ -182,6 +183,48 @@ class GateTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(set(report["errors"]), {"odd", "deep"})
         self.assertIn("bad 10-bit decode", report["errors"]["deep"])
+
+
+class ReplayTest(unittest.TestCase):
+    def test_dropped_pulse_and_shifted_pulse_fail_even_with_matching_endpoints(self):
+        groups = [[(offset, 0) for offset in range(replay.INTERVAL)] for _ in range(replay.GROUPS)]
+        middle = replay.INTERVAL // 2
+        for index, group in enumerate(groups):
+            group[middle] = (middle, index % 2)
+
+        def verify():
+            replay.verify_motion("pulse", [picture for group in groups for picture in group])
+
+        with self.assertRaises(ValueError):
+            verify()
+        pulse = replay.GROUPS // 2
+        groups[pulse][middle] = (middle, 2)
+        verify()
+        groups[pulse], groups[pulse + 2] = groups[pulse + 2], groups[pulse]
+        with self.assertRaises(ValueError):
+            verify()
+
+    def test_fast_replay_needs_muxed_frames_and_a_clean_control(self):
+        def row(side, i, replayed):
+            label = "built-in software encoder (not a hardware encoder)"
+            if side == "plain":
+                label += f", in-movie replay planned {replayed} frames, muxed {replayed}"
+            timing = dict(frames=replay.FRAMES, encoder=label, renderer="Software Rendering")
+            return dict(timing=timing, switches=replay.switches(side), cache=0,
+                        ns=(1000 + i) * (12 if side == "base" else 1), kib=1000,
+                        bytes=500, digest=digest("output"))
+
+        count = replay.FRAMES - 2 * replay.INTERVAL
+        rows = [{s: row(s, i, count) for s in (census.SIDES if i % 2 == 0 else census.SIDES[::-1])}
+                for i in range(census.REPS)]
+        data = dict(rows=rows, issues=[], checks={digest("output"): dict(decoded=digest("decoded"))})
+        score, issues = replay.evaluate("alternate", data)
+        self.assertFalse(issues)
+        self.assertGreater(score["ns"]["ratio"], 10)
+        self.assertTrue(replay.evaluate("unique", data)[1])
+        timing = rows[-1]["plain"]["timing"]
+        timing["encoder"] = timing["encoder"].replace(f"muxed {count}", "muxed 0")
+        self.assertTrue(replay.evaluate("alternate", data)[1])
 
 
 if __name__ == "__main__":
