@@ -225,7 +225,7 @@ impl Install {
     pub fn probe_inputs(&self) -> u64 {
         if self.mf_compact {
             self.forced_probe() + 2
-        } else if self.modes.clone_probe() {
+        } else if self.modes.clone_probe() || self.modes.surface_probe() {
             1
         } else {
             self.preroll()
@@ -277,6 +277,12 @@ impl Install {
             let start = self.probe_inputs() - 1;
             let copies = self.probe_copies();
             c.args(["-vf", &format!("hwupload,format=d3d11,loop=loop={copies}:size=1:start={start}")]);
+        } else if self.modes.surface_probe() {
+            let queue = p.vaapi_queue.ok_or_else(|| invalid("missing VAAPI upload queue"))?;
+            // Repeat only the disposable black picture. Keep real movie input
+            // outside the loop and retain the original forced-IDR timeline.
+            let copies = self.probe_copies();
+            c.args(["-vf", &format!("hwupload=extra_hw_frames={},loop=loop={copies}:size=1:start=0", queue.extra)]);
         } else if self.modes.clone_probe() {
             let mut filter = format!("tpad=start={}:start_mode=clone:stop_mode=clone", self.probe_copies());
             if upload {
@@ -621,6 +627,62 @@ mod tests {
 mod matrix_tests {
     use super::*;
     use crate::provider::{FORMATS, Surface};
+
+    #[test]
+    fn vaapi_surface_modes_loop_one_upload_and_bind_rate_to_profile() {
+        use crate::provider::vaapi::Queue;
+        for (preset, power) in [("lp1", "1"), ("std7", "0")] {
+            for control in ["cqp", "vbr"] {
+                let name = format!("surface-{preset}-{control}");
+                let modes = Modes::parse(&name, "vaapi", true, false, Rate::Vbr, false).unwrap();
+                let install = Install {
+                    modes,
+                    mf_compact: false,
+                    api: "vaapi",
+                    rate: Rate::Vbr,
+                    trial: Trial::Off,
+                    intel_trial: None,
+                    reorder: false,
+                    file: File::open(std::env::current_exe().unwrap()).unwrap(),
+                    node: Some("/dev/dri/renderD128".into()),
+                };
+                for (codec, profile, depth) in FORMATS {
+                    let fixed = control == "cqp";
+                    let mut plan: Open = serde_json::from_value(json!({
+                        "job":1,"device":"vaapi","codec":codec,"profile":profile,"bit_depth":depth,
+                        "width":1920,"height":1080,"rate":[30,1],"bitrate_kbps":if fixed {0} else {12000},
+                        "hevc_cqp":fixed.then_some(23),"keyint":60,
+                        "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
+                        "slots":[{"in":{"offset":0,"len":1},"out":{"offset":1,"len":4096}}]
+                    }))
+                    .unwrap();
+                    let len = plan.picture_len();
+                    plan.slots[0].input.len = len;
+                    plan.slots[0].out.offset = len;
+                    assert!(install.command(&plan, Trial::Off).is_err());
+                    plan.vaapi_queue = Queue::negotiate(&plan, false, Some(std::ffi::OsStr::new("2"))).unwrap();
+                    let allowed = !fixed || codec == Codec::Hevc;
+                    assert_eq!(plan.validate("vaapi", len + 4096).is_ok(), allowed);
+                    assert_eq!(modes.controls(codec).contains(&if fixed { "hevc_cqp" } else { "bitrate" }), allowed);
+                    let command = install.command(&plan, Trial::Off);
+                    assert_eq!(command.is_ok(), allowed);
+                    if let Ok(command) = command {
+                        let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+                        let arg = |key: &str| args.windows(2).find(|p| p[0] == key).unwrap()[1];
+                        let (upload, repeat) = arg("-vf").split_once(',').unwrap();
+                        assert!(upload.starts_with("hwupload=extra_hw_frames="));
+                        assert_eq!(repeat, format!("loop=loop={}:size=1:start=0", install.preroll() - 1));
+                        assert_eq!(install.probe_inputs(), 1);
+                        assert_eq!(arg("-low_power"), power);
+                        assert_eq!(arg("-compression_level:v"), &preset[preset.len() - 1..]);
+                        assert_eq!(arg("-pixel_format"), if depth == 10 { "p010le" } else { "nv12" });
+                        assert_eq!(arg("-rc_mode"), if fixed { "CQP" } else { "VBR" });
+                        assert_eq!(modes.label().as_deref(), Some(name.as_str()));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn advertised_modes_match_actual_commands_on_both_depths() {

@@ -15,6 +15,7 @@ pub(super) enum Modes {
 pub(super) enum Tune {
     Amf(&'static str),
     Qsv(intel::Trial),
+    Vaapi(intel::Trial),
 }
 
 impl Tune {
@@ -22,6 +23,7 @@ impl Tune {
         match self {
             Self::Amf(preset) => preset.into(),
             Self::Qsv(trial) => trial.label(),
+            Self::Vaapi(trial) => format!("surface-{}", trial.label()),
         }
     }
 }
@@ -31,12 +33,18 @@ impl Modes {
         if reorder {
             return Err(invalid("encoder modes require zero B pictures"));
         }
-        let (value, clone_probe) = match value.strip_prefix("clone-") {
-            Some(mode) => (mode, true),
-            None => (value, false),
+        // VAAPI loops an uploaded surface, unlike host-side clone modes.
+        let (value, clone_probe) = match (api, value.strip_prefix("surface-")) {
+            ("vaapi", Some(mode)) => (mode, false),
+            ("vaapi", None) | (_, Some(_)) => return Err(invalid("expected a VAAPI surface trial")),
+            _ => match value.strip_prefix("clone-") {
+                Some(mode) => (mode, true),
+                None => (value, false),
+            },
         };
         let (preset, control) = value.split_once('-').ok_or_else(|| invalid("missing rate mode"))?;
         let tune = match (api, preset) {
+            ("vaapi", _) => Tune::Vaapi(intel::Trial::parse(preset, api, intel, reorder)?),
             ("qsv", _) => Tune::Qsv(intel::Trial::parse(preset, api, intel, reorder)?),
             ("amf", "speed") => Tune::Amf("speed"),
             ("amf", "balanced") => Tune::Amf("balanced"),
@@ -53,6 +61,10 @@ impl Modes {
 
     pub fn clone_probe(self) -> bool {
         matches!(self, Self::Tuned { clone_probe: true, .. })
+    }
+
+    pub fn surface_probe(self) -> bool {
+        matches!(self, Self::Tuned { tune: Tune::Vaapi(_), .. })
     }
 
     pub fn controls(self, codec: Codec) -> &'static [&'static str] {
@@ -91,6 +103,7 @@ impl Modes {
                 command.args(["-quality", preset]);
             }
             Self::Tuned { tune: Tune::Qsv(trial), .. } => trial.apply(command, "qsv")?,
+            Self::Tuned { tune: Tune::Vaapi(trial), .. } => trial.apply(command, "vaapi")?,
             Self::Default | Self::Bitrate => {}
         }
         Ok(())
@@ -126,11 +139,15 @@ mod tests {
             ("nvenc", "clone-speed-vbr"),
             ("mf", "clone-speed-vbr"),
             ("vaapi", "clone-std7-cqp"),
+            ("vaapi", "surface-clone-lp2-cqp"),
+            ("vaapi", "surface-std4-cbr"),
+            ("qsv", "surface-lp7-vbr"),
         ] {
             assert!(parse(api, name, true, false, None).is_err());
         }
         assert!(parse("qsv", "lp7-cqp", false, false, None).is_err());
-        for (api, preset) in [("amf", "balanced"), ("qsv", "std4")] {
+        assert!(parse("vaapi", "surface-lp7-cqp", false, false, None).is_err());
+        for (api, preset) in [("amf", "balanced"), ("qsv", "std4"), ("vaapi", "surface-std4")] {
             for mode in ["vbr", "cqp"] {
                 let name = format!("{preset}-{mode}");
                 assert!(parse(api, &name, true, true, None).is_err());

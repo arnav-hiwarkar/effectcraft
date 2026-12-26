@@ -317,7 +317,9 @@ struct Job {
 impl Job {
     fn open(install: &Install, mut plan: Open, file: &File) -> Result<Self> {
         let end = plan.validate(install.api, file.metadata()?.len())?;
-        plan.vaapi_queue = vaapi::Queue::negotiate(&plan, install.reorder, std::env::var_os("EFFECTCRAFT_VAAPI_ASYNC").as_deref())?;
+        let requested = std::env::var_os("EFFECTCRAFT_VAAPI_ASYNC");
+        let default = install.modes.surface_probe().then_some(std::ffi::OsStr::new("1"));
+        plan.vaapi_queue = vaapi::Queue::negotiate(&plan, install.reorder, requested.as_deref().or(default))?;
         let by = Instant::now() + Duration::from_secs(15);
         let reorder = install.reorder;
         if reorder && plan.keyint < 3 {
