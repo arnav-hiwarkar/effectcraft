@@ -2922,7 +2922,7 @@ impl<'a> Cx<'a> {
                 Err(sample) => sample,
             };
             if let Sample::Full(img) = &sample
-                && matches!(input, Input::Surface { .. })
+                && matches!(input, Input::Surface { .. } | Input::ByteSurface(_))
                 && let Some(pixels) = input.pack_surface_crop(img, comp.background, self.job.output, self.output_scale(), (w, h))
             {
                 return pixels;

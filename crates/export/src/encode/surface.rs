@@ -15,7 +15,6 @@ impl Input {
     /// Pack an in-bounds crop after field weaving, before allocating a cropped
     /// float image. Padding and codec rounding still go through the usual fit.
     pub(crate) fn pack_surface_crop(self, img: &Image, bg: [f32; 3], om: &OutputModule, scale: f64, (w, h): (u32, u32)) -> Option<Pixels> {
-        let Self::Surface { format, .. } = self else { return None };
         if om.resize.enabled || !om.crop.enabled {
             return None;
         }
@@ -28,18 +27,30 @@ impl Input {
             return None;
         }
         let origin = (left as u32, top as u32);
-        let bytes = allocate(format, w, h, |dst| dst.write_over_window(img, bg, origin))?;
-        Some(Pixels::Surface(format, bytes))
+        match self {
+            Self::Surface { format, .. } => {
+                let bytes = allocate(format, w, h, |dst| dst.write_over_window(img, bg, origin))?;
+                Some(Pixels::Surface(format, bytes))
+            }
+            Self::ByteSurface(layout) => {
+                let bytes = allocate(layout.format(), w, h, |dst| dst.write_over_rgb8_window(img, bg, origin))?;
+                Some(Pixels::ByteSurface(layout, bytes))
+            }
+            _ => None,
+        }
     }
 }
 
 impl ByteSurface {
-    pub(super) fn pack_over(self, img: &Image, bg: [f32; 3], w: u32, h: u32) -> Option<Vec<u8>> {
-        let format = match self {
+    fn format(self) -> Format {
+        match self {
             Self::Nv12 => Format::Nv12 { dither: false },
             Self::P010Le => Format::P010Le,
-        };
-        pack_with(img, format, w, h, |dst| dst.write_over_rgb8(img, bg))
+        }
+    }
+
+    pub(super) fn pack_over(self, img: &Image, bg: [f32; 3], w: u32, h: u32) -> Option<Vec<u8>> {
+        pack_with(img, self.format(), w, h, |dst| dst.write_over_rgb8(img, bg))
     }
 }
 
@@ -92,6 +103,16 @@ mod tests {
         image.set(131, 6, [0.1, 0.9, 0.4, f32::NAN]);
         let cropped = crate::pipeline::crop(&image, 1, 3, 2, 2);
         let bg = [0.71, 0.09, 0.31];
+        for layout in [ByteSurface::Nv12, ByteSurface::P010Le] {
+            let input = Input::ByteSurface(layout);
+            let actual = input.pack_surface_crop(&image, bg, &om, 1.0, (130, 6)).unwrap();
+            let Pixels::ByteSurface(kind, bytes) = actual else { panic!("lost byte source on retry") };
+            assert_eq!(kind, layout);
+            assert_eq!(bytes, layout.pack(&cropped.to_rgba8_over(bg), 130, 6).unwrap());
+            if layout == ByteSurface::P010Le {
+                assert_ne!(bytes, pack(&cropped, bg, Format::P010Le, 130, 6).unwrap());
+            }
+        }
         for format in [Format::P010Le, Format::Nv12 { dither: true }] {
             let input = Input::Surface { format, lease: false };
             let actual = input.pack_surface_crop(&image, bg, &om, 1.0, (130, 6)).unwrap();

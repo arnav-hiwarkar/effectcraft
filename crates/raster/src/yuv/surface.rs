@@ -124,6 +124,12 @@ impl Surface<'_> {
         self.write_rgb8_region(img, bg, None)
     }
 
+    /// Apply the RGB8 rounding of [`Self::write_over_rgb8`] to a contained
+    /// window. A float retry of a byte render must still round before P010.
+    pub fn write_over_rgb8_window(&mut self, img: &Image, bg: [f32; 3], origin: (u32, u32)) -> Result<(), WriteError> {
+        self.write_rgb8_region(img, bg, Some(origin))
+    }
+
     fn write_rgb8_region(&mut self, img: &Image, bg: [f32; 3], origin: Option<(u32, u32)>) -> Result<(), WriteError> {
         let dither = matches!(self.format, Format::Nv12 { dither: true });
         let rgb = |p: Px, x, y| {
