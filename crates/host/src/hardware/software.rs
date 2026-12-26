@@ -643,7 +643,11 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
-    fn packets(&mut self, from: Vec<Packet>) -> Result<Vec<HardwarePacket>, ExportError> {
+    fn packets(&mut self, batch: holds::Batch) -> Result<Vec<HardwarePacket>, ExportError> {
+        let from = match batch {
+            holds::Batch::Encoded(packets) => packets,
+            holds::Batch::Converted(packets) => return Ok(packets),
+        };
         let mut out = Vec::with_capacity(from.len());
         for packet in from {
             let (data, key) =
@@ -699,13 +703,13 @@ impl HardwareJob for Job<'_> {
     }
     fn submit_shared_i420(&mut self, picture: SharedI420) -> Result<(), ExportError> {
         self.usable()?;
-        self.stream.submit(holds::Input::Shared(&picture), Limits { stop: self.stop, by: None })?;
+        self.stream.submit(holds::Input::Shared(&picture), Limits { stop: self.stop, by: None }, &mut self.samples)?;
         Ok(())
     }
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
         self.usable()?;
         let limits = Limits { stop: self.stop, by: None };
-        Ok(self.stream.submit(holds::Input::Planes([y, u, v]), limits)?)
+        Ok(self.stream.submit(holds::Input::Planes([y, u, v]), limits, &mut self.samples)?)
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.usable()?;
