@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use crate::{Channels, Comp, ExportError, Job, Progress, RenderLog, Report, export_continuous_async, io, wants_audio};
 
+pub mod ranked;
+
 /// A caller-selected complete export with a positive estimate including finalization.
 /// Estimates decide admission only. They never change the render or codec settings.
 pub struct Pass<'a> {
@@ -78,6 +80,9 @@ pub struct Outcome {
     /// Successful publications in order, including any late commit.
     pub published: Vec<Publication>,
     pub elapsed: Duration,
+    /// The deadline passed without a timely delivery, including during a
+    /// failed operation. The original error or cancellation stays in status.
+    pub deadline_missed: bool,
 }
 
 impl Outcome {
@@ -100,6 +105,12 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
+    fn finish(&self, status: Status, delivery_index: usize, published: Vec<Publication>) -> Outcome {
+        let elapsed = self.start.elapsed();
+        let deadline_missed = elapsed >= self.budget && !matches!(status, Status::Delivered);
+        Outcome { status, delivery_index, published, elapsed, deadline_missed }
+    }
+
     fn remaining(&self, job: &Job<'_>) -> Result<Duration, Status> {
         if self.cancel.stopped.load(Ordering::Acquire) || job.options.stop.is_some_and(|s| s.load(Ordering::Acquire)) {
             return Err(Status::Cancelled);
@@ -117,18 +128,26 @@ impl Run<'_> {
         Ok(())
     }
 
-    async fn export(&mut self, index: usize, pass: Pass<'_>, destination: &Path) -> Result<Publication, Status> {
-        let remaining = self.remaining(&pass.job)?;
-        if pass.estimate > remaining {
-            return Err(Status::NotAdmitted { estimate: pass.estimate, remaining });
+    fn admit(&self, job: &Job<'_>, estimate: Duration, expires: Option<Instant>) -> Result<(), Status> {
+        let remaining = self.remaining(job)?;
+        if estimate > remaining {
+            return Err(Status::NotAdmitted { estimate, remaining });
         }
+        if expires.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(Status::Failed(invalid("movie forecast expired before admission")));
+        }
+        Ok(())
+    }
 
+    async fn export(&mut self, index: usize, pass: Pass<'_>, destination: &Path, expires: Option<Instant>) -> Result<Publication, Status> {
+        self.admit(&pass.job, pass.estimate, expires)?;
         let stage = Stage::new(destination).map_err(Status::Failed)?;
         let requested = pass.job.path;
         let cancel = self.cancel;
         let stop = pass.job.options.stop.or(Some(&cancel.stopped));
         let job = Job { path: &stage.movie, options: crate::JobOptions { stop, ..pass.job.options }, ..pass.job };
-        self.remaining(&job)?;
+        // Opening the staging directory can itself consume the available slack.
+        self.admit(&job, pass.estimate, expires)?;
         let mut interrupted = None;
         let result = export_continuous_async(&job, &mut |progress| {
             if interrupted.is_none() {
@@ -161,6 +180,19 @@ impl Run<'_> {
         Ok(Publication { index, report, elapsed: self.start.elapsed() })
     }
 
+    fn record(&mut self, publication: Publication, published: &mut Vec<Publication>, delivery: bool) -> Result<(), Status> {
+        let late = publication.elapsed >= self.budget;
+        let proceed = (self.notify)(Event::Published(&publication));
+        published.push(publication);
+        if late || (!delivery && self.start.elapsed() >= self.budget) {
+            return Err(Status::Deadline);
+        }
+        if !proceed && !delivery {
+            return Err(Status::Cancelled);
+        }
+        Ok(())
+    }
+
     async fn execute(&mut self, passes: Vec<Pass<'_>>, published: &mut Vec<Publication>) -> Status {
         let Some(delivery) = passes.last() else {
             return Status::Invalid { index: 0, error: invalid("missing delivery") };
@@ -185,18 +217,12 @@ impl Run<'_> {
 
         let count = passes.len();
         for (index, (pass, destination)) in passes.into_iter().zip(destinations).enumerate() {
-            let publication = match self.export(index, pass, &destination).await {
+            let publication = match self.export(index, pass, &destination, None).await {
                 Ok(p) => p,
                 Err(reason) => return reason,
             };
-            let late = publication.elapsed >= self.budget;
-            let proceed = (self.notify)(Event::Published(&publication));
-            published.push(publication);
-            if late {
-                return Status::Deadline;
-            }
-            if !proceed && published.len() < count {
-                return Status::Cancelled;
+            if let Err(reason) = self.record(publication, published, index + 1 == count) {
+                return reason;
             }
         }
         Status::Delivered
@@ -226,7 +252,7 @@ pub async fn export_frontier_async<'a>(
     previews.push(delivery);
     let mut published = Vec::new();
     let status = run.execute(previews, &mut published).await;
-    Outcome { status, delivery_index, published, elapsed: run.start.elapsed() }
+    run.finish(status, delivery_index, published)
 }
 
 fn invalid(reason: &str) -> ExportError {

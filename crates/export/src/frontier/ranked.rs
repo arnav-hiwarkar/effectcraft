@@ -1,0 +1,372 @@
+#![doc = include_str!("arena-10.md")]
+
+use std::ops::Range;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use effectcraft_project::{FrameBlend, LayerSource};
+
+use super::{Cancellation, Event, Outcome, Pass, Publication, Run, Status, invalid, preflight};
+use crate::jnd::Class;
+use crate::plan::ExportPlan;
+use crate::render_queue::{H264Preset, OutputFormat, RateControlMode};
+use crate::shot::{Budget, GopCap, ShotCurve, ShotLayout};
+use crate::{Job, OutputModule};
+
+// At most 36 forecasts and eight additional continuous exports. Keep only
+// the current round's scores and per-shot losses, never pictures or packets.
+const MAX_PREVIEWS: usize = 8;
+const MAX_GROUPS: usize = 4096;
+
+/// Caller assessment covering every contribution to every picture in the
+/// range, including edge samples and effect support. Use the most restrictive
+/// class present. Unassessed footage, shapes and marks must be Unknown.
+pub struct Floor {
+    pub frames: Range<u64>,
+    pub class: Class,
+    /// Loss assigned to having no movie. Use one fixed additive scale for
+    /// all floors and forecasts throughout the request.
+    pub missing_loss: u64,
+    /// Hard limit for this shot independently of total loss.
+    pub max_loss: u64,
+}
+
+/// Only settings actually consumed by the continuous software encoders.
+/// H.264 uses RdPoint preset 0/1/2 for Speed/Balanced/Quality and qp_base 0
+/// for VBR. HEVC and AV1 use preset 0 and the actual constant QP or qindex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Setting {
+    H264 { kbps: u32, preset: H264Preset },
+    Hevc { qp: u8 },
+    Av1 { qindex: u8 },
+}
+
+impl Setting {
+    fn read(output: &OutputModule) -> Option<Self> {
+        match output.format {
+            OutputFormat::H264 => Some(Self::H264 { kbps: output.bitrate_kbps.max(100), preset: output.h264_preset }),
+            OutputFormat::Hevc if output.codec.rate_control == RateControlMode::Quality => Some(Self::Hevc { qp: output.codec.hevc_qp() }),
+            OutputFormat::Av1 if output.codec.rate_control == RateControlMode::Quality => Some(Self::Av1 { qindex: output.codec.av1_qindex() }),
+            _ => None,
+        }
+    }
+
+    fn codes(self) -> (u8, u8) {
+        match self {
+            Self::H264 { preset, .. } => {
+                let code = match preset {
+                    H264Preset::Speed => 0,
+                    H264Preset::Balanced => 1,
+                    H264Preset::Quality => 2,
+                };
+                (0, code)
+            }
+            Self::Hevc { qp } => (qp, 0),
+            Self::Av1 { qindex } => (qindex, 0),
+        }
+    }
+}
+
+/// A fresh request for this exact job after all previous publications.
+/// Return None if no current estimate exists. Prediction time consumes budget.
+pub struct Request<'a, 'job> {
+    pub index: usize,
+    pub job: &'a Job<'job>,
+    pub setting: Setting,
+    pub published: &'a [Publication],
+    pub remaining: Duration,
+}
+
+pub struct Forecast {
+    pub setting: Setting,
+    /// Sample the current model during this invocation. The validity window
+    /// must extend through staging and admission to the renderer. Further
+    /// upgrades also need an unexpired loss estimate for the current movie.
+    pub issued: Instant,
+    pub expires: Instant,
+    /// One point per shot for this exact continuous pass, in output order.
+    pub curves: Vec<ShotCurve>,
+    /// Remaining render, probe, audio, drain, mux and publication cost.
+    pub overhead: Duration,
+    /// Positive allowance for uncertainty.
+    pub margin: Duration,
+}
+
+pub struct Ranking<'a> {
+    pub shots: &'a [Floor],
+    pub groups: &'a [GopCap],
+    /// Applies independently to each preview's video predictions.
+    pub video: Budget,
+    pub predict: &'a mut dyn FnMut(Request<'_, '_>) -> Option<Forecast>,
+}
+
+fn layout<'a>(job: &Job<'_>, shots: &[Floor], groups: &'a [GopCap]) -> Option<ShotLayout<'a>> {
+    if shots.is_empty() || shots.len() > groups.len() || groups.len() > MAX_GROUPS || job.options.hardware.is_some() {
+        return None;
+    }
+    let comp = job.project.comp(job.comp)?;
+    // A whole-stream compression change can affect protected pictures even
+    // outside the changed GOP. No independent region guarantee is available.
+    if comp.layers.iter().any(|layer| {
+        let mut expression = false;
+        layer.props.walk("", &mut |_, property| expression |= property.has_expression());
+        expression
+            || matches!(layer.source, LayerSource::Text | LayerSource::Comp { .. })
+            || layer.switches.motion_blur
+            || layer.switches.frame_blend != FrameBlend::Off
+            || layer.props.get("timeRemap").is_some()
+            || layer.effects().is_some_and(|effects| !effects.children.is_empty())
+    }) {
+        return None;
+    }
+    let plan = ExportPlan::compile(job).ok()?;
+    let interval = u64::from(job.output.keyint(plan.rate().as_f64()));
+    let mut start = 0_u64;
+    for group in groups {
+        if group.end != start.saturating_add(interval).min(plan.frames()) {
+            return None;
+        }
+        start = group.end;
+    }
+    let cuts: Vec<_> = shots.iter().skip(1).map(|shot| shot.frames.start).collect();
+    let layout = ShotLayout::new(&plan, &cuts, groups).ok()?;
+    for (floor, shot) in shots.iter().zip(layout.shots()) {
+        if floor.frames != shot.frames || matches!(floor.class, Class::Unknown | Class::Text | Class::Face | Class::Logo) {
+            return None;
+        }
+    }
+    Some(layout)
+}
+
+// Permit only a compression change. In particular the full render settings
+// include field order, cadence, depth, effects, proxy use and the sample clock.
+fn variant(job: &Job<'_>, delivery: &Job<'_>) -> Option<Setting> {
+    if job.settings != delivery.settings
+        || job.nested_switches != delivery.nested_switches
+        || !std::ptr::eq(job.footage, delivery.footage)
+        || !same(job.expr, delivery.expr)
+        || !same(job.accel, delivery.accel)
+        || !same(job.options.renderer, delivery.options.renderer)
+        || job.options.hardware.is_some()
+    {
+        return None;
+    }
+    let setting = Setting::read(job.output)?;
+    if setting == Setting::read(delivery.output)? {
+        return None;
+    }
+    let mut expected = delivery.output.clone();
+    expected.output.clone_from(&job.output.output);
+    expected.name.clone_from(&job.output.name);
+    match setting {
+        Setting::H264 { .. } => {
+            expected.bitrate_kbps = job.output.bitrate_kbps;
+            expected.h264_preset = job.output.h264_preset;
+        }
+        Setting::Hevc { .. } | Setting::Av1 { .. } => expected.codec.quality = job.output.codec.quality,
+    }
+    (&expected == job.output).then_some(setting)
+}
+
+fn same<T: ?Sized>(left: Option<&T>, right: Option<&T>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(a), Some(b)) => std::ptr::eq(a, b),
+        _ => false,
+    }
+}
+
+struct Candidate<'a> {
+    index: usize,
+    setting: Setting,
+    pass: Pass<'a>,
+    destination: PathBuf,
+}
+
+struct Reference {
+    losses: Vec<u64>,
+    expires: Option<Instant>,
+}
+
+struct Score {
+    slot: usize,
+    gain: u64,
+    nanos: u64,
+    expires: Instant,
+    losses: Vec<u64>,
+}
+
+impl Score {
+    // Positive gain and time make a dominated pass lose automatically.
+    // Exact products fit u128. Prefer earlier publication on an equal slope.
+    fn better_than(&self, other: &Self) -> bool {
+        let left = u128::from(self.gain) * u128::from(other.nanos);
+        let right = u128::from(other.gain) * u128::from(self.nanos);
+        left > right || (left == right && self.nanos < other.nanos)
+    }
+
+    fn cost(&self) -> Duration {
+        Duration::from_nanos(self.nanos)
+    }
+}
+
+impl Ranking<'_> {
+    fn score(&mut self, slot: usize, request: Request<'_, '_>, layout: &ShotLayout<'_>, current: &[u64], minimum: Duration) -> Option<Score> {
+        let setting = request.setting;
+        let start = Instant::now();
+        let forecast = (self.predict)(request)?;
+        if forecast.setting != setting
+            || forecast.issued < start
+            || forecast.issued > Instant::now()
+            || forecast.expires <= Instant::now()
+            || forecast.overhead.is_zero()
+            || forecast.margin.is_zero()
+            || forecast.curves.len() != self.shots.len()
+        {
+            return None;
+        }
+        // Never let the allocator synthesize a cheaper, unrealizable hybrid.
+        // Check every shot's floor before adding losses across the movie.
+        let mut losses = Vec::with_capacity(current.len());
+        let mut gain = 0_u64;
+        for ((curve, floor), &previous) in forecast.curves.iter().zip(self.shots).zip(current) {
+            let [point] = curve.alternatives.as_slice() else { return None };
+            let loss = point.estimated_distortion;
+            if (point.qp_base, point.preset) != setting.codes() || point.estimated_encode_us == 0 || loss > floor.max_loss {
+                return None;
+            }
+            gain = gain.checked_add(previous.checked_sub(loss)?)?;
+            losses.push(loss);
+        }
+        if gain == 0 {
+            return None;
+        }
+        let plan = layout.allocate(&forecast.curves, self.video).ok()?;
+        let cost = Duration::from_micros(plan.estimate.encode_us).checked_add(forecast.overhead)?.checked_add(forecast.margin)?.max(minimum);
+        let nanos = u64::try_from(cost.as_nanos()).ok()?;
+        Some(Score { slot, gain, nanos, expires: forecast.expires, losses })
+    }
+}
+
+impl Run<'_> {
+    fn choose(
+        &self,
+        candidates: &[Candidate<'_>],
+        delivery: &Pass<'_>,
+        ranking: &mut Ranking<'_>,
+        layout: &ShotLayout<'_>,
+        current: &Reference,
+        published: &[Publication],
+    ) -> Result<Score, Status> {
+        let mut scores = Vec::new();
+        for (slot, candidate) in candidates.iter().enumerate() {
+            let remaining = self.remaining(&delivery.job)?;
+            let pass = &candidate.pass;
+            if current.expires.is_some_and(|limit| Instant::now() >= limit) {
+                break;
+            }
+            if pass.estimate > remaining {
+                continue;
+            }
+            let request = Request { index: candidate.index, job: &pass.job, setting: candidate.setting, published, remaining: self.remaining(&pass.job)? };
+            if let Some(score) = ranking.score(slot, request, layout, &current.losses, pass.estimate) {
+                scores.push(score);
+            }
+        }
+        // The last prediction may have consumed an earlier candidate's slack.
+        let remaining = self.remaining(&delivery.job)?;
+        let now = Instant::now();
+        scores
+            .into_iter()
+            .filter(|s| s.expires > now && current.expires.is_none_or(|limit| limit > now) && s.cost() <= remaining)
+            .reduce(|a, b| if b.better_than(&a) { b } else { a })
+            .ok_or(Status::NotAdmitted { estimate: delivery.estimate, remaining })
+    }
+
+    async fn ranked(
+        &mut self,
+        previews: Vec<Pass<'_>>,
+        delivery: Pass<'_>,
+        mut ranking: Ranking<'_>,
+        published: &mut Vec<Publication>,
+    ) -> Result<(), Status> {
+        let index = previews.len();
+        self.remaining(&delivery.job)?;
+        let target = preflight(&delivery, &delivery.job).map_err(|error| Status::Invalid { index, error })?;
+        let remaining = self.remaining(&delivery.job)?;
+        if delivery.estimate <= remaining {
+            // No preview planning, callbacks or directory probes on this path.
+            let receipt = self.export(index, delivery, &target, None).await?;
+            return self.record(receipt, published, true);
+        }
+
+        // Remaining time only decreases. The caller's minimum cost of delivery
+        // already exceeds it. Never relabel a cheaper pass as delivery.
+        if previews.len() > MAX_PREVIEWS {
+            return Err(Status::Invalid { index, error: invalid("too many deadline previews") });
+        }
+        let Some(layout) = layout(&delivery.job, ranking.shots, ranking.groups) else {
+            return Err(Status::NotAdmitted { estimate: delivery.estimate, remaining: self.remaining(&delivery.job)? });
+        };
+        let mut current = Reference { losses: ranking.shots.iter().map(|floor| floor.missing_loss).collect(), expires: None };
+        let mut names = std::collections::HashSet::from([target.to_string_lossy().to_lowercase()]);
+        let mut candidates = Vec::new();
+        for (index, pass) in previews.into_iter().enumerate() {
+            if pass.estimate > self.remaining(&delivery.job)? {
+                continue;
+            }
+            let Some(setting) = variant(&pass.job, &delivery.job) else { continue };
+            let destination = preflight(&pass, &delivery.job).map_err(|error| Status::Invalid { index, error })?;
+            if !names.insert(destination.to_string_lossy().to_lowercase()) {
+                return Err(Status::Invalid { index, error: invalid("each movie needs a different destination") });
+            }
+            candidates.push(Candidate { index, setting, pass, destination });
+        }
+
+        loop {
+            let score = self.choose(&candidates, &delivery, &mut ranking, &layout, &current, published)?;
+            let Candidate { index, setting, mut pass, destination } = candidates.remove(score.slot);
+            pass.estimate = score.cost();
+            let expires = current.expires.map_or(score.expires, |limit| limit.min(score.expires));
+            let receipt = self.export(index, pass, &destination, Some(expires)).await?;
+            self.record(receipt, published, false)?;
+            current = Reference { losses: score.losses, expires: Some(score.expires) };
+            // The same effective compressor under another name cannot improve
+            // this movie, even if a later model would give it a different price.
+            candidates.retain(|other| other.setting != setting);
+        }
+    }
+}
+
+/// Opt in to delivery-first scheduling with at most eight optional previews.
+/// Supply positive all-in estimates valid for this request. They are admission
+/// floors. Only when delivery cannot fit are previews considered. Unsupported
+/// variants, missing classification or invalid forecasts cannot authorize a
+/// preview. The normal ordered API remains available for other workflows.
+///
+/// Use distinct unused destinations as for [super::export_frontier_async].
+/// Keep inputs, rendering providers, classifications and the loss scale fixed.
+/// For each decision provide current predictions for the exact jobs requested.
+/// No estimate or class is inferred from a codec preset. The scheduler cannot
+/// verify the caller's predictions or detect a falsely labelled background.
+///
+/// Published indices refer to the original vector. A preview-only run ends
+/// with [Status::NotAdmitted] for delivery unless stopped or failed. Check
+/// [Outcome::deadline_missed] separately even on I/O error or cancellation.
+pub async fn export_ranked_async<'a>(
+    previews: Vec<Pass<'a>>,
+    delivery: Pass<'a>,
+    ranking: Ranking<'_>,
+    budget: Duration,
+    cancel: &Cancellation,
+    notify: &mut dyn FnMut(Event<'_>) -> bool,
+) -> Outcome {
+    let mut run = Run { start: Instant::now(), budget, cancel, notify };
+    let delivery_index = previews.len();
+    let mut published = Vec::new();
+    let status = match run.ranked(previews, delivery, ranking, &mut published).await {
+        Ok(()) => Status::Delivered,
+        Err(status) => status,
+    };
+    run.finish(status, delivery_index, published)
+}
