@@ -79,6 +79,7 @@ headerless TSV on stdin. Commit and SHA-256 fields use full lowercase hex.
 ```text
 software-bd aom-av1 HEAD RT8_MANIFEST_SHA256 < rt8.tsv
 software-bd aom-av1-rt10 HEAD RT10_MANIFEST_SHA256 < rt10.tsv
+software-bd aom-av1-rt10-loop HEAD LOOP_MANIFEST_SHA256 < loop.tsv
 software-bd aom-av1-good6 HEAD GOOD6_MANIFEST_SHA256 < good6.tsv
 software-bd kvazaar HEAD MANIFEST_SHA256 < hevc.tsv
 ```
@@ -91,7 +92,7 @@ head  manifest_sha256  scene  case_sha256  encoder  verified  kbps  video_bytes 
 
 Use `craft-av1` and exactly one libaom recipe per report, or `craft-hevc` and `kvazaar`.
 The helper ID must match the selected recipe, including refusals. Run the
-three AV1 comparisons on the same pinned executable and common cases.
+AV1 comparisons on the same pinned executable and common cases.
 Never choose the fastest recipe separately at each rate. A build can
 reject a setting or apply a different speed internally. Confirm effective
 settings separately before marking any row verified.
@@ -99,6 +100,23 @@ Times are integer microseconds for whole exports. Negative rows contain
 only the first six fields, with the selected helper in field five and
 `declined` in field six. Every case needs its own digest. A positive case
 must keep its digest across both encoders and all rate points.
+
+### Loop experiment
+
+For `aom-av1-rt10-loop`, use the shortest admitted two-group job for
+`short` on both sides. Also require refusal of a one-group request and
+of a job one picture short of two groups. Keep the regular single-group
+control for the other recipes. Separate the continuous realtime 10
+control from the comparison against Craft AV1.
+
+Test an exact loop of 20 groups, then change only the final chroma byte
+in the third group. Verify the restart, each sync sample by independent
+seek, picture count, timestamps, audio duration and actual bitrate. Also
+force an oversized first group, a nonrepeating clip and a partial tail.
+Report the actual number of replayed pictures even when zero.
+At 20 groups, a 10× result would require the original per-group
+encoder cost to be at least 18 times the other work, even if trial and
+restart were free and proof cost were negligible. Compare cold totals.
 
 ## Decision
 
@@ -243,3 +261,11 @@ scene or plane above +10% BD-rate even when faster. The zero-regression
 and 3× promotion criteria still apply. Use the quality-only mode separately
 for the same two routes. A 10× claim needs measured cold whole-export
 results, including the trial, for each claimed regime.
+
+To check the elementary stream separately, run the Linux `hevc_parallel`
+example with the trusted executable path, a new empty output directory and
+`--intra`. Then run `bash helpers/software/examples/check-hevc-intra.sh DIR`
+with that directory. This needs FFmpeg, ffprobe and GNU coreutils. It
+compares six individual decodes to continuous decoding per case and checks
+colour, geometry and motion for a single worker, overlapping pictures at
+1026×514 and 3840×2160. It measures neither MP4 publication nor speed.

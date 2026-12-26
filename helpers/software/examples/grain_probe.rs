@@ -5,7 +5,7 @@ fn chart(seed: &mut u32, index: u32, noisy: bool) -> Vec<u8> {
     // Original procedural test chart. Two luma levels with a moving
     // boundary, plus a reproducible independent high-frequency signal.
     let mut y = vec![0; 640 * 360];
-    for row in y.chunks_exact_mut(640) {
+    for row in y.as_chunks_mut::<640>().0 {
         for (x, v) in row.iter_mut().enumerate() {
             *seed ^= *seed << 13;
             *seed ^= *seed >> 17;

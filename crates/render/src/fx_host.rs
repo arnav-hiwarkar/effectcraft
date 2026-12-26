@@ -21,7 +21,7 @@ pub(crate) struct FxHost<'r, 'a, 'c> {
     pub(crate) origin: [f64; 2],
     /// Index of the effect being rendered (bounds `self_at` to effects before it).
     pub(crate) index: usize,
-    pub(crate) original: Option<&'c Buf>,
+    pub(crate) original: Option<&'c OnceLock<Buf>>,
     /// All effects in this layer stack read the same channels at the same source time.
     pub(crate) aux: &'c OnceLock<Option<Arc<effectcraft_raster::AuxChannels>>>,
 }
@@ -185,7 +185,7 @@ impl EffectHost for FxHost<'_, '_, '_> {
     }
 
     fn original(&self) -> Option<&Buf> {
-        self.original
+        self.original?.get()
     }
 
     fn particles(&self) -> Option<&dyn effectcraft_effects::psim::ParticleSim> {

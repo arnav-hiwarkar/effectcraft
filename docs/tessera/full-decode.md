@@ -26,7 +26,7 @@ Regression inputs are original inline NV12, P010 and length-prefixed header exam
 
 ## Mac surface residency experiment
 
-The reader requests [VideoToolbox hardware frames](https://mediacoding.dev/library/the-complete-guide-to-hardware-acceleration-in-ffmpeg) with `-hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld`. One private fragment can contain several closed IDRs. Every sync flag must still agree with the access unit. The [trim filter](https://ffmpeg.org/ffmpeg-filters.html#trim) counts pictures before `hwdownload`. For a request at ordinal 59 within the fragment, the first 59 frames establish decoder references without crossing the raw pipe. The first returned receipt must still say 59. The host checks every downloaded picture and the final exit status. Linux and Windows keep full-preroll verification unless prefetch is explicitly enabled.
+The reader requests [VideoToolbox hardware frames](https://mediacoding.dev/library/the-complete-guide-to-hardware-acceleration-in-ffmpeg) with `-hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld`. One private fragment can contain several closed IDRs. Every sync flag must still agree with the access unit. The [trim filter](https://ffmpeg.org/ffmpeg-filters.html#trim) counts pictures before `hwdownload`. For a request at ordinal 59 within the fragment, the first 59 frames establish decoder references without crossing the raw pipe. The first returned receipt must still say 59. The host checks every downloaded picture and the final exit status. Synchronous VAAPI also trims before download. CUDA and D3D11VA keep full-preroll verification unless prefetch is explicitly enabled.
 
 Residency ends at the download filter. NV12 luma goes straight to its final plane. One reusable 64 KiB block stages interleaved chroma and P010 words as the host checksums and unpacks them. No Core Video handle leaves the process. A cache hit needs no child. When every picture of a multi-picture window was requested and the next request immediately follows it, the Mac reader can grow to 64 pictures or 256 MiB, subject to the same source cache, sample and input limits. Other misses start small again. Each miss that starts a process pays startup and decodes again from an IDR.
 
@@ -48,23 +48,59 @@ Compare every code, PTS, colour tag, aspect and ordered rendered frame with soft
 
 **Kill below 1.10× or when copies consume the decode saving.** Use a matched device trace ending before download to estimate the exposed cost of download, IPC, verification and unpack. Subtract only non-overlapped wall time. At UHD a retained frame alone is 12,441,600 NV12 or 24,883,200 P010 wire bytes. At 60 unique frames/s that is about 0.75 or 1.49 GB/s before extra copies and unused prefetch. If less than 1/11 of baseline wall is removable, even free decode misses the threshold. Reject any parity, fallback or resource failure regardless of time. These are byte counts and rejection criteria, with no Mac measurement yet.
 
+## Synchronous Linux VAAPI seeks
+
+With `EFFECTCRAFT_HW_DECODE=vaapi` and prefetch off, decode from the previous IDR but
+download only the requested frame and its bounded suffix within the same GOP.
+The 384 MiB pipe limit counts the suffix. The input byte and picture limits still
+count every compressed picture from the IDR. No speculative worker is started.
+The original fragment ordinals must survive trimming and every downloaded picture
+must match its receipt. If the driver or helper rejects the graph, the reader
+uses its independent software cursor.
+
+A single step backward keeps the usual forward suffix for a quick return.
+After two successive steps backward, the next miss on that scan retains the
+requested picture and as many earlier pictures as fit back to its IDR. The
+decoder still works forward. Each verified picture gets its original timestamp
+before the request selects the last one. The limit remains 16 pictures, 64 MiB
+and the available source slots and bytes. Holds keep the direction unchanged.
+A jump, forward step or cache clear resets the reverse sequence.
+
+For a scan of consecutive IDRs, the reader can group independent pictures after
+the previous window was fully used and the next request is adjacent. A group
+stops at the first non-sync sample, 16 pictures, 16 MiB of compressed input,
+64 MiB of visible planes or the remaining source budget, whichever comes first.
+Every picture still has to pass the IDR check. Reverse scans decode the group
+in ascending order and serve the last picture first. A jump or an unused tail
+restores the ordinary single-GOP policy. With room for 16 pictures per group,
+a 64-picture all-IDR scan plans five launches in either direction, including
+the first isolated request. This reduces startup work only. All 64 pictures
+still cross the pipe. A direction change can waste a downloaded tail.
+
+For a one-slot 1080p NV12 seek to the last frame of a 60-picture GOP, the planned
+pipe payload falls from 186,624,000 bytes to 3,110,400 bytes. A seek directly to
+an IDR saves nothing. These are byte counts only. Measure cold seek wall time,
+fallback, output parity and the cost of decoding the full prefix separately.
+
 ## Windows and Linux source prefetch
 
 Windows accepts `EFFECTCRAFT_HW_DECODE=d3d11va` and an absolute drive path in `EFFECTCRAFT_HW_FFMPEG` to a trusted regular `ffmpeg.exe`. The reader checks the PE signature, rejects a reparse point at the executable, and opens it without write or delete sharing. Protect the installation tree, DLLs and system directory throughout use. The child runs in the installation directory with the C locale and SystemRoot. It requests D3D11 surfaces. Software is still the default on every platform.
 
-Set `EFFECTCRAFT_HW_PREFETCH=1` before opening a source to opt into lookahead with D3D11VA, CUDA or VAAPI. Leave it unset for the synchronous control. VideoToolbox keeps its separate window policy. The opt-in also enables device-side preroll trimming and crossing validated IDRs. An unsupported helper option or failed device read falls back to the independent software cursor. Device-specific concealment can change decoded bytes on damaged input. Hardware results remain session-only.
+Set `EFFECTCRAFT_HW_PREFETCH=1` before opening a source to opt into lookahead with D3D11VA, CUDA or VAAPI. Leave it unset for the synchronous control. On VideoToolbox this switch enables the verified seek pool described below. Mac forward reads stay synchronous and keep their larger sequential window. The opt-in also permits crossing validated IDRs and enables device-side preroll trimming on CUDA and D3D11VA. VAAPI trims even on synchronous reads. An unsupported helper option or failed device read falls back to the independent software cursor. Device-specific concealment can change decoded bytes on damaged input. Hardware results remain session-only.
 
 - A demand miss starts small. Requesting the first three quarters of a multi-picture window in order earns one future window. Repeating the current picture does not advance the count. Skipping or going backwards disarms the prediction. Preparing and validating compressed input still takes place on the caller.
 - The worker can overlap process startup, decode, download, checksum and unpack with remaining frame use. The next window holds at most 64 pictures or 128 MiB. Both windows together fit 256 MiB and the source's remaining GOP slots and bytes. The first uncached request must match the predicted first index and still have room. Otherwise the reader discards the work. The worker transfers owned planes only after successful exit and complete verification. It never publishes into the software cache.
 - The helper owns the native pool for one fragment. The request for extra hardware frames is capped by the number of following pictures, four slots and 48 MiB of visible NV12/P010 payload. This excludes decoder reference frames, pitch, alignment and driver overhead. There is no cross-process native handle or pool shared across launches. The single process permit covers speculative workers, all pipes and reaping. Cancellation and source drop signal the worker without joining a potentially blocked driver.
-- Measure whole-export wall including unused windows, fragment preparation, cancellation and software fallback. Compare prefetched demand wait against the synchronous control. Count raw bytes on **all** helper runs, including abandoned work, with an external trace. Cache publication logs alone undercount speculative traffic. At UHD a 59-frame preroll avoids about 734 MB of NV12 or 1.47 GB of P010 downloads compared with sending every picture. The existing 384 MiB pipe cap actually sends that long seek to software in the control.
+- Measure whole-export wall including unused windows, fragment preparation, cancellation and software fallback. Compare prefetched demand wait against the synchronous control. Count raw bytes on **all** helper runs, including abandoned work, with an external trace. Cache publication logs alone undercount speculative traffic. At UHD a 59-frame preroll avoids about 734 MB of NV12 or 1.47 GB of P010 downloads compared with sending every picture. With full preroll the 384 MiB pipe cap sends that long seek to software.
 
 Run the paired corpus above on each backend. Include no-footage demo, title, cards and moving graphics as negative controls, effects-heavy renders as a separate regime, and alpha, draft and odd-sized sources as refusal cases. Reject a leak, stale frame, plane mismatch or transfer cost that consumes the saving. Keep the experiment opt-in until hardware parity and a cold decode-bound win of at least 1.10× are measured.
 
 ### Alternating offsets and reverse reads
 
-The same Linux and Windows prefetch switch also permits two positions on one movie to reuse verified host pictures. A jump can retain the previous window if both fit the available source slots, byte allowance and 256 MiB combined limit. Switching windows disarms prediction. Starting a prediction releases the parked window first. An exhausted run can advance while the other offset stays cached. The pool holds CPU planes only. An outstanding consumer can finish using a frame after eviction, independently of the helper's lifetime.
+With `EFFECTCRAFT_HW_PREFETCH=1`, VideoToolbox, D3D11VA, CUDA and VAAPI permit up to four positions on one movie to reuse verified host pictures. A jump can retain three earlier windows in order of most recent use. The incoming window gets first claim on the available source slots, byte allowance and 256 MiB combined limit. Each older window must fit in the remaining space. Switching windows disarms prediction. The reader skips prediction if the first expected picture is already cached. Starting a prediction releases parked windows first. An exhausted run can advance while the other offset stays cached. The pool holds CPU planes only. An outstanding consumer can finish using a frame after eviction, independently of the helper's lifetime.
+
+When all four positions have served only their first picture, another isolated seek downloads just the requested picture. This saves wire traffic on scattered reads. It still needs a fresh helper and the preceding IDR. A step to the following picture restores normal read-ahead, so the start of a new forward scan can pay one extra launch.
 
 A request immediately before the active window first keeps up to 16 pictures or 64 MiB of the required decode ending at that request. After a whole reverse window is consumed in descending order, the next adjacent backstep can keep up to 64 pictures or 256 MiB. Earlier complete groups are included only if their IDRs, pictures and compressed bytes fit. The helper still decodes in forward order and must verify the entire batch. The caller selects the requested tail picture, with its original timestamp. Forward jumps, skips and alternating offsets cannot earn this larger reverse window.
 
-Measure alternating offsets and sustained reverse scans separately. Include all-IDR, long GOP, three offsets, a single cache slot, and a reversal immediately after the window grows. Two positions can avoid repeated launches while three positions can still evict each other. A direction change may waste most of a large download. Count abandoned work and peak host memory alongside wall time. No hardware throughput or parity claim follows from fewer planned launches.
+Measure alternating offsets and sustained reverse scans separately. Include all-IDR, long GOP, two through five offsets, a single cache slot, and a reversal immediately after the window grows. Up to four positions can avoid repeated launches while five positions can still evict each other. A direction change may waste most of a large download. Count abandoned work and peak host memory alongside wall time. No hardware throughput or parity claim follows from fewer planned launches.

@@ -180,7 +180,7 @@ fn intra_screen_cannot_mix_delivery_or_inter_baselines() {
 
 #[test]
 fn av1_recipes_cannot_share_points_or_lose_a_target() {
-    for helper in ["aom-av1-rt10", "aom-av1-good6"] {
+    for helper in ["aom-av1-rt10", "aom-av1-rt10-loop", "aom-av1-good6"] {
         assert_eq!(evaluate(experiment(helper, true), Mode::Promotion), Verdict::Pass);
         let args = [helper.into(), "a".repeat(40), "b".repeat(64)];
         let run = Run::parse(&args).unwrap();

@@ -4,11 +4,12 @@ use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use super::{BLOCK_ID, Device, EncodeOpen, VideoError};
 use crate::blocklist;
 
-fn setting(cmd: &Command, name: &str) -> Option<OsString> {
+pub(super) fn setting(cmd: &Command, name: &str) -> Option<OsString> {
     match cmd.get_envs().find(|(key, _)| *key == name) {
         Some((_, value)) => value.map(OsString::from),
         None => std::env::var_os(name),
@@ -53,7 +54,7 @@ impl Adapter {
         for arg in cmd.get_args() {
             arg.hash(&mut key);
         }
-        for name in ["EFFECTCRAFT_HW_RATE", "EFFECTCRAFT_HW_BFRAMES", "EFFECTCRAFT_NVENC_TRIAL"] {
+        for name in ["EFFECTCRAFT_HW_RATE", "EFFECTCRAFT_HW_BFRAMES", "EFFECTCRAFT_NVENC_TRIAL", "EFFECTCRAFT_VAAPI_ASYNC", "EFFECTCRAFT_VT_ASYNC_DEPTH"] {
             setting(cmd, name).hash(&mut key);
         }
         Ok(Self { installation, settings: key.finish() })
@@ -63,7 +64,7 @@ impl Adapter {
         &self.installation
     }
 
-    pub fn check(&self, version: &str, device: &Device, open: &EncodeOpen) -> Result<Probe, VideoError> {
+    pub fn check(&self, version: &str, device: &Device, open: &EncodeOpen, budget: Duration) -> Result<Probe, VideoError> {
         let mut key = DefaultHasher::new();
         (&self.installation, version, &device.api, &device.id, &device.driver).hash(&mut key);
         let block_id = format!("{BLOCK_ID}-device-{:016x}", key.finish());
@@ -74,15 +75,15 @@ impl Adapter {
         // layout, colour and optional controls. Only the job number is transient.
         self.settings.hash(&mut key);
         serde_json::to_vec(&(device, open)).map_err(|e| VideoError::Request(e.to_string()))?.hash(&mut key);
-        let plan = key.finish();
-        if blocklist::recently_refused(plan) {
-            return Err(VideoError::CachedUnsupported);
-        }
+        let plan = blocklist::begin_probe(key.finish(), budget).map_err(|failure| match failure {
+            blocklist::ProbeFailure::Unsupported => VideoError::CachedUnsupported,
+            blocklist::ProbeFailure::TimedOut(_) => VideoError::CachedTimeout,
+        })?;
         Ok(Probe { block_id, plan })
     }
 }
 
 pub(super) struct Probe {
     pub block_id: String,
-    pub plan: u64,
+    pub plan: blocklist::ProbeTicket,
 }
