@@ -6,6 +6,7 @@ use effectcraft_time::{FrameRate, Tick};
 
 use crate::render_frame;
 
+mod adjustment_reach;
 mod audio_fx;
 mod auto;
 mod aux_channels;
@@ -35,6 +36,7 @@ mod shape_effects;
 mod stretch_limits;
 mod styles;
 mod time;
+mod unseen;
 
 fn setup() -> (Project, ItemId, Comp) {
     let mut p = Project::default();

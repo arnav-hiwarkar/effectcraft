@@ -5,9 +5,11 @@ use std::sync::{Arc, Mutex};
 use effectcraft_color::Label;
 use effectcraft_keyframe::Value;
 use effectcraft_project::{AlphaMode, BitDepth, Footage, FootageKind, ItemId, ItemKind, Layer, LayerSource, Project, build};
+use effectcraft_raster::Pack;
 use effectcraft_time::Tick;
 
 use super::{add_effect_200, setup, solid};
+use crate::color::PxRect;
 use crate::{FootageSource, Image, RenderOpts, Renderer};
 
 /// Movies filled with a pattern, except the one that is `lost`; notes which are read.
@@ -122,4 +124,17 @@ fn a_strict_export_fails_on_hidden_footage_that_is_missing_but_not_otherwise() {
         assert!(reel.read.lock().unwrap().contains(&full.bottom));
         assert_eq!(failure.get().is_some_and(|why| why.contains("bottom.mp4")), lost.is_some());
     }
+}
+
+/// A small part of the frame is kept on its own: the cover is judged by that part.
+#[test]
+fn a_part_of_the_frame_under_a_cover_matches_the_whole() {
+    let full = scene(BitDepth::Bpc8, (200, 100), |_, _| ());
+    let whole = full.draw(None).0.packed(Pack::Straight);
+    let part = PxRect { x0: 37, y0: 21, x1: 90, y1: 58 };
+    let reel = Reel::default();
+    let r = Renderer::new(&full.p, &reel, RenderOpts::default());
+    let rows = (part.y0 as usize..part.y1 as usize).flat_map(|y| &whole[(y * 200 + part.x0 as usize) * 4..(y * 200 + part.x1 as usize) * 4]);
+    assert!(r.comp_region_packed(full.cid, Tick::ZERO, part, Pack::Straight).iter().eq(rows));
+    assert!(!reel.read.lock().unwrap().contains(&full.bottom));
 }
