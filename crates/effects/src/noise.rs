@@ -8,7 +8,7 @@ use rayon::prelude::*;
 
 use crate::generate::{fade, lattice, lattice_coordinate, value_noise};
 use crate::grain_shared::{OriginalWeight, blend_weights, sampling_boxes};
-use crate::util::{Plane, gauss_plane, guided_filter, hash1, join, lerp, lerp4, premul, smoothstep, split, unpremul};
+use crate::util::{Plane, box_radii, gauss_plane, guided_filter, hash1, join, lerp, lerp4, premul, smoothstep, split, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, num, p, pct, popup, slider};
 
 pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
@@ -129,43 +129,22 @@ impl GrainLook {
         *px = premul(o, a);
     }
 
-    /// With no spatial filter each sample is consumed once. Finish the matte
-    /// before mutating any pixels, then retain just the current original.
-    fn add_unfiltered(&self, ctx: &EffectCtx, b: &mut Buf, size: f32) {
-        let weights = blend_weights(ctx, b, &b.img);
-        if matches!(weights, Some(OriginalWeight::Uniform(t)) if t >= 1.0) {
-            return;
-        }
-        let len = b.img.data.len();
-        let grid = GrainGrid::new(self, size);
-        let w = b.img.width as usize;
-        b.img.data.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
-            for (x, px) in row.iter_mut().enumerate() {
-                let keep = match &weights {
-                    Some(OriginalWeight::Uniform(t)) => Some(*t),
-                    Some(OriginalWeight::Matte(p)) if p.data.len() == len => Some(p.data[y * w + x]),
-                    _ => None,
-                };
-                if keep.is_some_and(|t| t >= 1.0) {
-                    continue;
-                }
-                let original = *px;
-                self.add_pixel(px, |k| match grid {
-                    Some(grid) => grid.sample(x, y, self.seed.wrapping_add(k as u32 * 101)),
-                    None => self.noise_at(k, size, 101, x, y),
-                });
-                if let Some(t) = keep {
-                    *px = lerp4(*px, original, t);
-                }
-            }
-        });
+    /// Keep the outer softness gate before aspect scaling. A positive sigma
+    /// can still choose three width-one boxes. Each such box copies its
+    /// input and the two vertical transposes cancel exactly.
+    fn smoothing(&self, scale: f64) -> Option<(f64, f64)> {
+        let y = self.softness * scale;
+        let x = y * self.aspect as f64;
+        let active = |sigma| sigma > 0.05 && box_radii(sigma, 3).into_iter().any(|r| r != 0);
+        (y > 0.05 && (active(x) || active(y))).then_some((x, y))
     }
 
     /// Zero-mean noise planes (one, or one per channel) of grain `size` pixels (times each
     /// channel's size), softened by Softness, stretched by Aspect Ratio.
     pub(crate) fn planes(&self, w: usize, h: usize, size: f32, scale: f64, salt: u32) -> Vec<Plane> {
         let nch = if self.mono { 1 } else { 3 };
-        let mut planes: Vec<Plane> = (0..nch)
+        let smoothing = self.smoothing(scale);
+        (0..nch)
             .map(|k| {
                 let mut pl = Plane::new(w, h);
                 pl.data.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
@@ -173,14 +152,10 @@ impl GrainLook {
                         *v = self.noise_at(k, size, salt, x, y);
                     }
                 });
-                pl
+                // Release each raw channel before starting the next one.
+                if let Some((x, y)) = smoothing { gauss_plane(&pl, x, y) } else { pl }
             })
-            .collect();
-        let soft = self.softness * scale;
-        if soft > 0.05 {
-            planes = planes.iter().map(|pl| gauss_plane(pl, soft * self.aspect as f64, soft)).collect();
-        }
-        planes
+            .collect()
     }
 
     /// Tonal weight of the grain per channel at straight colour `c`: Shadows / Midtones /
@@ -450,25 +425,53 @@ fn add_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     }
     let size = look.size * b.scale as f32;
     let (w, h) = (b.img.width as usize, b.img.height as usize);
-    if view == 2 && look.softness * b.scale <= 0.05 && w.checked_mul(h) == Some(b.img.data.len()) {
-        look.add_unfiltered(ctx, &mut b, size);
+    // Finish every read of the original (including a blurred blend matte)
+    // before modifying pixels. Preview still draws its box at full restore.
+    let weights = blend_weights(ctx, &b, &b.img);
+    let len = b.img.data.len();
+    let rectangular = w.checked_mul(h) == Some(len);
+    if rectangular && matches!(weights, Some(OriginalWeight::Uniform(t)) if t >= 1.0) {
+        if view == 0 {
+            preview_region(ctx, &mut b, None, |_, _, _| {});
+        }
         return b;
     }
-    // Softened grain needs neighbours outside the box. Blending may need
-    // the original image and a fitted layer mask.
-    if view == 0 && look.softness == 0.0 && ctx.params.f("blendWithOriginal/amount") == 0.0 {
-        preview_region(ctx, &mut b, None, |px, x, y| look.add_pixel(px, |k| look.noise_at(k, size, 101, x, y)));
-        return b;
-    }
-    let orig = b.img.clone();
-    let planes = look.planes(w, h, size, b.scale, 101);
-    let back = crate::grain_shared::original_weight(ctx, &b, &orig);
-    b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
-        look.add_pixel(px, |k| planes.get(k).and_then(|pl| pl.data.get(i)).copied().unwrap_or(0.0));
-    });
-    crate::grain_shared::blend_back(&mut b, &orig, back.as_ref());
+    // Only a real spatial filter needs noise outside the visible region.
+    // Keep the dense fallback's zero fill for malformed plane lengths.
+    let planes = (!rectangular || look.smoothing(b.scale).is_some()).then(|| look.planes(w, h, size, b.scale, 101));
+    let grid = GrainGrid::new(&look, size);
+    let apply = |px: &mut Px, x: usize, y: usize| {
+        let i = y * w.max(1) + x;
+        let keep = match &weights {
+            Some(OriginalWeight::Uniform(t)) if rectangular => Some(*t),
+            Some(OriginalWeight::Matte(p)) if p.data.len() == len => Some(p.data[i]),
+            _ => None,
+        };
+        if keep.is_some_and(|t| t >= 1.0) {
+            return;
+        }
+        let original = *px;
+        look.add_pixel(px, |k| {
+            if let Some(planes) = &planes {
+                return planes[k].data.get(i).copied().unwrap_or(0.0);
+            }
+            match grid {
+                Some(grid) => grid.sample(x, y, look.seed.wrapping_add(k as u32 * 101)),
+                None => look.noise_at(k, size, 101, x, y),
+            }
+        });
+        if let Some(t) = keep {
+            *px = lerp4(*px, original, t);
+        }
+    };
     if view == 0 {
-        preview_compose(ctx, &mut b, &orig);
+        preview_region(ctx, &mut b, None, apply);
+    } else {
+        b.img.data.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
+            for (x, px) in row.iter_mut().enumerate() {
+                apply(px, x, y);
+            }
+        });
     }
     b
 }
@@ -1278,19 +1281,30 @@ mod tests {
                 _ => *px,
             };
         }
-        for (scale, time, mono, green_size, blend, tolerance) in [
-            (1.0, 0.0, false, 1.0, 0.0, 0.0),
-            (1.0, 0.17, false, 1.0, 100.0, 0.0),
-            (0.5, -0.13, false, 1.0, 100.0, 12.0),
-            (0.25, 0.07, true, 2.0, 35.0, 0.0),
-            (1.0, 0.125, false, 1.001, 43.0, 0.0),
-            (0.7, 0.17, false, 1.0, 75.0, 35.0),
+        for (scale, time, mono, green_size, blend, tolerance, preset, softness, aspect) in [
+            (1.0, 0.0, false, 1.0, 0.0, 0.0, 0, 0.0, 1.0),
+            (1.0, 0.17, false, 1.0, 100.0, 0.0, 0, 0.0, 1.0),
+            (0.5, -0.13, false, 1.0, 100.0, 12.0, 0, 0.0, 1.0),
+            (0.25, 0.07, true, 2.0, 35.0, 0.0, 0, 0.0, 1.0),
+            (1.0, 0.125, false, 1.001, 43.0, 0.0, 0, 0.0, 1.0),
+            (0.7, 0.17, false, 1.0, 75.0, 35.0, 0, 0.0, 1.0),
+            (1.0, -0.07, false, 1.0, 60.0, 35.0, 1, 0.0, 1.0),
+            (1.0, 0.13, false, 1.0, 42.0, 0.0, 2, 0.0, 1.0),
+            (1.0, 0.13, false, 1.0, 42.0, 0.0, 5, 0.0, 1.0),
+            // Horizontal only, vertical only, then both. A gate on one sigma loses detail.
+            (1.0, -0.07, false, 1.0, 60.0, 35.0, 0, 0.4, 2.0),
+            (1.0, 0.07, false, 1.0, 60.0, 0.0, 0, 0.8, 0.5),
+            (1.0, 0.13, false, 1.0, 42.0, 35.0, 3, 0.0, 1.0),
+            (1.0, 0.09, false, 1.0, 0.0, 0.0, 0, 0.05, 20.0),
         ] {
             let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
             for (id, v) in [
                 ("viewingMode", Value::Enum(2)),
                 ("color/monochromatic", Value::Bool(mono)),
                 ("tweaking/channelSize/greenSize", num(green_size)),
+                ("preset", Value::Enum(preset)),
+                ("tweaking/softness", num(softness)),
+                ("tweaking/aspectRatio", num(aspect)),
                 ("blendWithOriginal/amount", num(blend)),
                 ("blendWithOriginal/colorMatching/matchingTolerance", num(tolerance)),
             ] {
@@ -1300,7 +1314,20 @@ mod tests {
             let mut reference = Buf { img: img.clone(), offset: [0.0; 2], scale };
             let actual = add_grain(&ctx, reference.clone());
             let look = GrainLook::from_params(&ctx);
-            let planes = look.planes(31, 17, look.size * scale as f32, scale, 101);
+            // Force the old materialized path independently of smoothing() and GrainGrid.
+            let mut planes = Vec::new();
+            let soft = look.softness * scale;
+            let channels = if look.mono { 1 } else { 3 };
+            for k in 0..channels {
+                let mut pl = Plane::new(31, 17);
+                for (i, v) in pl.data.iter_mut().enumerate() {
+                    *v = look.noise_at(k, look.size * scale as f32, 101, i % 31, i / 31);
+                }
+                if soft > 0.05 {
+                    pl = gauss_plane(&pl, soft * look.aspect as f64, soft);
+                }
+                planes.push(pl);
+            }
             let back = crate::grain_shared::original_weight(&ctx, &reference, &img);
             for (i, px) in reference.img.data.iter_mut().enumerate() {
                 look.add_pixel(px, |k| planes[k].data[i]);
@@ -1320,7 +1347,14 @@ mod tests {
             *px = [0.0; 4];
         }
         let input = Buf { img, offset: [-1.25, 2.5], scale: 0.5 };
-        for (preset, blend, mono, show) in [(0, 0.0, false, true), (4, 0.0, true, false), (3, 0.0, false, false), (0, 50.0, false, true)] {
+        for (preset, blend, mono, show, softness) in [
+            (0, 0.0, false, true, 0.0),
+            (4, 0.0, true, false, 0.0),
+            (3, 0.0, false, false, 0.0),
+            (0, 50.0, false, true, 0.0),
+            (2, 100.0, false, true, 2.0),
+            (3, 55.0, false, true, 1.5),
+        ] {
             let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
             for (id, v) in [
                 ("viewingMode", Value::Enum(2)),
@@ -1328,6 +1362,7 @@ mod tests {
                 ("previewRegion/width", num(26.0)),
                 ("previewRegion/height", num(19.0)),
                 ("previewRegion/showBox", Value::Bool(show)),
+                ("tweaking/softness", num(softness)),
                 ("color/monochromatic", Value::Bool(mono)),
                 ("preset", Value::Enum(preset)),
                 ("blendWithOriginal/amount", num(blend)),
