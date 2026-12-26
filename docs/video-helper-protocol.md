@@ -259,6 +259,14 @@ and the helper carries on; it does not count.
   refusals. Resource errors, cancellation and broken replies are never cached
   as unsupported. A bridge that maps transient errors to
   `unsupported` can delay recovery until expiry. Each accepted session still needs a live open.
+- **Repeated open timeouts.** If the host spent at least one second awaiting
+  an `encode.open` response and ran out of startup time, the same cache records
+  a distinct timeout for five seconds. The next attempt compares its remaining
+  time before reserving the exchange with the previous response wait, rounding
+  both up to 100 ms. A larger budget bucket retries live. A hit skips only that
+  device and plan. The original timeout counts toward the crash limit. Hits
+  neither add strikes nor extend expiry. Retry in Settings clears both kinds
+  of entries. Launch, hello, send, pipe and frame failures cannot create this entry.
 - **A stopped helper's exchange file is never reused.** A child of the helper can map the exchange
   file too, and on Unix it can leave the process group (`setsid`), so EffectCraft does not try to
   prove that every such process has exited. After a stop it drops the exchange file and gives the

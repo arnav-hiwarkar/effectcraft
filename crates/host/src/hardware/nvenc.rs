@@ -152,7 +152,16 @@ impl HardwareVideo for Movie<'_> {
     }
 
     fn open<'a>(&'a self, r: &HardwareRequest, stop: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
-        self.encoder.open_scene(r, stop, self.scene)
+        self.open_with_hold_hint(r, stop, &|_| false)
+    }
+
+    fn open_with_hold_hint<'a>(
+        &'a self,
+        r: &HardwareRequest,
+        stop: Option<&'a AtomicBool>,
+        one_picture: &dyn Fn(Duration) -> bool,
+    ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        self.encoder.open_scene(r, stop, self.scene, one_picture)
     }
 }
 
@@ -195,7 +204,7 @@ mod tests {
             assert!(retry.retry(&error, true).is_none());
             assert!(selection.retry(&error, false).is_none());
         }
-        for error in [VideoError::Stopped, VideoError::DeviceBlocked, VideoError::Job { code: ErrorCode::Encoder, message: String::new() }] {
+        for error in [VideoError::Stopped, VideoError::DeviceBlocked, VideoError::CachedTimeout, VideoError::Job { code: ErrorCode::Encoder, message: String::new() }] {
             assert!(selection.retry(&error, true).is_none());
         }
     }

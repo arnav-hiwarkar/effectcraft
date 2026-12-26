@@ -308,6 +308,8 @@ struct Job {
     encoder: Encoder,
     headers: Headers,
     picture: Picture,
+    mf_hold: Option<u64>,
+    scratch: Option<Picture>,
     cqp_probe: Vec<String>,
     cq_evidence: Option<nvenc_cq::Evidence>,
     sent: u64,
@@ -371,7 +373,7 @@ impl Job {
     fn drain_probe(mut self, file: &File, by: Instant) -> Result<Picture> {
         let drain = self.encoder.close_input(by).and_then(|()| self.deliver(file, Region { offset: 0, len: 0 }, 0, by));
         let result = drain.and_then(|_| self.encoder.finish(by));
-        result.map_err(|error| self.encoder.probe_error(error))?;
+        result.map_err(|error| self.encoder.probe_error(error, by))?;
         Ok(self.picture)
     }
 
@@ -434,7 +436,7 @@ impl Job {
                 Ok(())
             },
         );
-        result.map_err(|error| encoder.probe_error(error))?;
+        result.map_err(|error| encoder.probe_error(error, by))?;
         if reorder && !order.saw_b {
             return Err(invalid("no reordered B picture in the live probe"));
         }
@@ -442,8 +444,26 @@ impl Job {
         if install.api == "mf" {
             mf::verify(install.program.command(), &plan, annex_b, install.mf_compact, by)?;
         }
-        encoder.active()?;
-        Ok((Self { plan, end, encoder, headers, picture, cqp_probe, cq_evidence: None, sent: 0, received, preroll, reorder, order, bytes: 0 }, trace))
+        encoder.active(by)?;
+        let mf_hold = install.mf_hold;
+        let job = Self {
+            plan,
+            end,
+            encoder,
+            headers,
+            picture,
+            mf_hold,
+            scratch: None,
+            cqp_probe,
+            cq_evidence: None,
+            sent: 0,
+            received,
+            preroll,
+            reorder,
+            order,
+            bytes: 0,
+        };
+        Ok((job, trace))
     }
 
     fn frame(&mut self, file: &File, frame: u64, slot: usize, input: Input<'_>) -> Result<Vec<Value>> {
@@ -451,8 +471,19 @@ impl Job {
             return Err(invalid("invalid input frame number"));
         }
         let by = Instant::now() + Duration::from_secs(20);
-        let out = self.picture.read(file, &self.plan, slot, input)?;
-        self.picture.bytes = self.encoder.write(std::mem::take(&mut self.picture.bytes), by)?;
+        if self.mf_hold.is_some_and(|count| frame >= count) {
+            return Err(invalid("too many MF hold submissions"));
+        }
+        let out = if self.mf_hold.is_some() && frame > 0 {
+            self.picture.verify_hold(&mut self.scratch, file, &self.plan, slot, input)?
+        } else {
+            let out = self.picture.read(file, &self.plan, slot, input)?;
+            self.picture.bytes = self.encoder.write(std::mem::take(&mut self.picture.bytes), by)?;
+            if self.mf_hold.is_some() {
+                self.encoder.close_input(by)?;
+            }
+            out
+        };
         self.sent += 1;
         // A write acknowledgement frees the host slot. Do not wait for a
         // packet until the declared delay would otherwise be exceeded.
@@ -466,7 +497,11 @@ impl Job {
     fn flush(&mut self, file: &File, out: Region) -> Result<Vec<Value>> {
         out.end(self.end, file.metadata()?.len())?;
         let by = Instant::now() + Duration::from_secs(20);
-        self.encoder.close_input(by)?;
+        match self.mf_hold {
+            Some(n) if n != self.sent => return Err(invalid("incomplete MF hold submissions")),
+            Some(_) => {} // EOF was sent with movie frame zero.
+            None => self.encoder.close_input(by)?,
+        }
         let batch = self.deliver(file, out, self.sent, by)?;
         if self.order.missing.is_some() {
             return Err(invalid("unfinished B picture pair at drain"));
@@ -642,6 +677,9 @@ pub fn run() -> Result<()> {
                                     "inputs":install.probe_inputs(&job.plan),
                                     "readback":mf::readback(job.plan.width, job.plan.height)
                                 });
+                                if let Some(frames) = job.mf_hold {
+                                    reply["mf_compact"]["hold_frames"] = json!(frames);
+                                }
                             }
                         }
                         if let Some(evidence) = job.cq_evidence.take() {

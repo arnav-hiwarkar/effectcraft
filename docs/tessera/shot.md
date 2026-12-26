@@ -27,3 +27,40 @@ Two clean histories A followed by B and B followed by A can supply every picture
 * Compare small discrete curves against exhaustive enumeration, including ties, irregular tails, incompatible cuts, correlated bit/time tradeoffs and near-overflow sums. Reject any false feasible answer, missed optimum within search limits or nondeterministic choice.
 * Compare against uniform settings across at least ten scene classes including text, moving footage, gradients, 4K, alpha, odd dimensions and deep colour. Report per-scene results, geometric mean rate ratio and worst regression. Drop the quality claim below 0.3 dB at equal size or below 5% BD-rate savings at equal quality. Drop probing above 3% of export time.
 * Reject an execution policy on any independently observed cap violation, invalid decode, seek, timing or buffer failure. Exercise disappearing cuts and extension of a previous end. A future deadline scheduler needs independent playable-output checks at every refinement and measured deadline errors within 10%. The allocator alone provides neither guarantee.
+
+## Guarding uniform HEVC forecasts
+
+Use `HevcGuard::new(&export, &cuts, &caps)` for constant-quality HEVC only.
+Supply each coded `Frame420` and its complete [scene evidence](jnd.md) in
+output order through `observe`. Use coded dimensions after even cropping
+and the actual storage depth. Unknown, protected or smooth blocks veto a
+QP increase across their entire shot. A cut or an unknown boundary resets
+motion credit. A veto skips further variance calculations in that shot,
+while plane lengths, block coverage and all low-aligned 10-bit codes still
+need to pass validation.
+
+Use `observe_hold` only when producing a known run of identical coded inputs
+with identical block, viewing and boundary evidence. Supply the first index
+and exact count. Split at every evidence change and shot boundary. The
+first sample gives the minimum allowance because motion credit can only
+stay constant or rise within this run. Even a late classification change
+requires a separate observation. Caller-supplied evidence cannot establish
+identity by itself.
+
+Call `guard.allocate(&curves, video_budget, &mut ledger)` after the final
+picture. Alternatives use HEVC QP 0 through 51 and preset zero. Each step
+above the output module's configured base QP costs one unit per 16×16
+block per output picture, including clipped edges and all repetitions.
+Decreases earn no refund. Charge any other approximation first. Successful
+whole-movie allocation excludes per-picture maps and a second allocation
+on the same ledger, even for zero spend. Failure leaves the ledger intact.
+The solver orders ties by bits, encode time, then spend before input order.
+
+If all individual winners fit together, their sum is optimal and the
+allocator skips the search. Otherwise a prefix can dominate another only
+if it also spent no more of the shared allowance. Ranked continuous movie
+forecasts have just one point per shot and check costs directly.
+
+These predictions cannot establish a visibility threshold, force QP
+changes in an encoder, authorize a controller reset or certify a seam.
+No measured encode speed or quality gain is claimed.
