@@ -46,6 +46,7 @@ pub mod exr_out;
 pub mod frontier;
 mod gop;
 pub mod grain;
+pub mod h264_scene;
 mod hardware;
 mod hevc_av1;
 mod intermediate;

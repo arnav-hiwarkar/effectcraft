@@ -717,6 +717,9 @@ impl<'c, 'a> Stream<'c, 'a> {
         };
         let key = hash(|h| {
             h.write(&kept.build.to_le_bytes());
+            if cx.h264_tune != crate::h264_scene::Tune::Standard {
+                h.write(cx.h264_tune.cache_tag());
+            }
             // Displaying LAST freezes the inter reconstruction and its CDFs.
             // The sample entry alone cannot distinguish these two encodes.
             if cx.av1_holds().is_some() {

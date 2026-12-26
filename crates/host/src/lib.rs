@@ -210,7 +210,12 @@ impl FileExporter {
             let mut report = |p: &effectcraft_export::Progress| progress(p.done, p.total);
             // Off unless asked for: it trades quality across a movie for reuse after an edit.
             let even = std::env::var("EFFECTCRAFT_TESSERA_EVEN_GROUPS").is_ok_and(|v| v == "1");
-            let made = if even {
+            let scene_tune = !cfg!(target_arch = "wasm32")
+                && j.output.format == OutputFormat::H264
+                && std::env::var("EFFECTCRAFT_H264_SCENE_TUNE").is_ok_and(|v| v == "1");
+            let made = if scene_tune {
+                effectcraft_export::h264_scene::export(&j, even, &mut report).await.map(|(report, _)| report)
+            } else if even {
                 effectcraft_export::export_even_groups_async(&j, &mut report).await
             } else {
                 effectcraft_export::export_continuous_async(&j, &mut report).await

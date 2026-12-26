@@ -545,6 +545,7 @@ impl Sample {
 pub(crate) struct Cx<'a> {
     /// Each closed group gets an even share of the bitrate ([`crate::export_even_groups_async`]).
     pub even_groups: bool,
+    pub(crate) h264_tune: crate::h264_scene::Tune,
     pub(crate) intermediate: Option<Box<crate::ProResIntermediate>>,
     pub(crate) passed_through: std::sync::OnceLock<&'static str>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -807,6 +808,7 @@ impl<'a> Cx<'a> {
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
             even_groups: false,
+            h264_tune: Default::default(),
             intermediate: None,
             passed_through: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]

@@ -672,6 +672,50 @@ fn fixed_title(job: &Job<'_>, comp: &Comp, layer: &Layer) -> bool {
     effectcraft_render::text::plain_bundled_text(&ctx, layer)
 }
 
+/// Conservative, bounded content classification for a whole export. Never
+/// promote to animation early: even a later trimmed layer can veto tuning.
+pub(crate) fn graphics_motion(job: &Job<'_>) -> Option<bool> {
+    let comp = job.project.comp(job.comp)?;
+    let plan = movie_plan(job, comp)?;
+    let (start, end) = plan.span();
+    if start >= end || plan.frames() == 0 {
+        return None;
+    }
+    let mut moving = false;
+    let mut visible = false;
+    for (i, layer) in comp.layers.iter().enumerate() {
+        if cancelled(job.options.stop) || comp.layers[..i].iter().any(|l| l.id == layer.id) {
+            return None;
+        }
+        if soundtrack(job, layer) {
+            continue;
+        }
+        if !layer.effects()?.children.is_empty() || layer.in_point >= layer.out_point {
+            return None;
+        }
+        match layer.source {
+            LayerSource::Solid { .. } => {
+                Source::solid(job, layer, true)?;
+            }
+            LayerSource::Shape | LayerSource::Text if independent(layer) && transform_properties(layer, true, true) => {
+                let fixed = match layer.source {
+                    LayerSource::Shape => fixed_shape(layer.props.sub("contents")?, 8, &mut 256),
+                    _ => fixed_title(job, comp, layer),
+                };
+                if !fixed {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        if layer.out_point > start && layer.in_point < end {
+            visible = true;
+            moving |= layer.in_point > start || layer.out_point < end || layer.transform()?.any_animated();
+        }
+    }
+    visible.then_some(moving)
+}
+
 /// The only inputs permitted to vary are the transforms of these shapes.
 /// Every other layer is independent and active for the full composition.
 /// Unlike ExactBatch, this grants no equality at a moving layer's pixels.

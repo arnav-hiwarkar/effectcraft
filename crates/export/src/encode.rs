@@ -27,6 +27,7 @@ use web_time::Instant;
 
 pub(crate) use surface::ByteSurface;
 
+use crate::h264_scene::Tune;
 use crate::kept::{Runs, Stream, StreamPlan};
 use crate::out::{Broadcast, Out};
 use crate::pipeline::{Beside, Stage};
@@ -425,19 +426,20 @@ fn h264_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes,
 }
 
 impl H264 {
-    fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, threads: Option<usize>) -> Result<H264> {
-        Self::open(h264_config(w, h, rate, om, codes, threads), rate, codes)
+    fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, threads: Option<usize>, tune: Tune) -> Result<H264> {
+        Self::open(h264_config(w, h, rate, om, codes, threads), rate, codes, tune)
     }
     /// The encoder of one group ([`even`]). Its only IDR picture is the first: another at a
     /// cut could end the group and meet the next one's under the same id.
-    fn one_group(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, threads: Option<usize>) -> Result<H264> {
+    fn one_group(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, threads: Option<usize>, tune: Tune) -> Result<H264> {
         let mut cfg = h264_config(w, h, rate, om, codes, threads);
         cfg.scenecut = false;
-        Self::open(cfg, rate, codes)
+        Self::open(cfg, rate, codes, tune)
     }
-    fn open(cfg: craft_video::h264::EncoderConfig, rate: FrameRate, codes: Codes) -> Result<H264> {
+    fn open(mut cfg: craft_video::h264::EncoderConfig, rate: FrameRate, codes: Codes, tune: Tune) -> Result<H264> {
         let (w, h) = (cfg.width, cfg.height);
-        let enc = craft_video::h264::Encoder::new(cfg).map_err(enc)?;
+        let starts = tune.configure(&mut cfg);
+        let enc = craft_video::h264::Encoder::new_with_motion_search_starts(cfg, starts).map_err(enc)?;
         Ok(H264 { enc, w, h, rate, codes, taken: 0 })
     }
     fn packets(&self, ps: Vec<craft_video::h264::Packet>) -> Vec<Packet> {
@@ -1583,17 +1585,18 @@ impl MovieEncoders {
         let Self { w, h, rate, codes, channels, keyint, even, threads, .. } = *self;
         let om = job.job.output;
         let fmt = om.format;
+        let tune = job.h264_tune;
         if even {
             let make: even::Make<'_> = Box::new(move || -> Result<Box<dyn VideoEncoder + '_>> {
                 Ok(match fmt {
-                    OutputFormat::H264 => Box::new(H264::one_group(w, h, rate, om, codes, threads)?),
+                    OutputFormat::H264 => Box::new(H264::one_group(w, h, rate, om, codes, threads, tune)?),
                     _ => Box::new(crate::hevc_av1::Av1::new(w, h, rate, om, codes)?),
                 })
             });
             return Ok(Box::new(even::EvenGroups::new(make, keyint, end)?));
         }
         Ok(match fmt {
-            OutputFormat::H264 => Box::new(H264::new(w, h, rate, om, codes, threads)?),
+            OutputFormat::H264 => Box::new(H264::new(w, h, rate, om, codes, threads, tune)?),
             OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, om, codes, end, job.job.options.stop)?),
             OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::for_job(job, w, h, rate, codes)?),
             OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
