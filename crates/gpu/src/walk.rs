@@ -630,7 +630,7 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
     let opacity = r.layer_opacity(ctx, layer);
     let Some(foot) = r.adjustment_footprint(ctx, layer) else { return Some(()) };
     let size = (canvas.width, canvas.height);
-    let footprint = isolated_buf(e, r, ctx, layer, &foot, size, 1.0)?;
+    let footprint = isolated_buf(e, r, ctx, layer, &foot, (size, [0, 0]), 1.0)?;
     let matte = track_matte(e, r, ctx, layer, footprint, None, size)?;
     // Use the CPU's pointwise proof. A blur or unknown GPU kernel can
     // depend on pixels outside the footprint or on the full image size.
@@ -726,9 +726,17 @@ fn isolate(e: &mut Enc, size: (u32, u32), src: &GpuImage, pl: &effectcraft_rende
     Window::full(place_uploaded(e, &clear, src, pl, BlendMode::Normal, opacity, None))
 }
 
-fn isolated_buf(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, buf: &Arc<Buf>, size: (u32, u32), opacity: f32) -> Option<Window> {
+fn isolated_buf(
+    e: &mut Enc,
+    r: &Renderer,
+    ctx: &EvalCtx,
+    layer: &Layer,
+    buf: &Arc<Buf>,
+    (size, empty_origin): ((u32, u32), [u32; 2]),
+    opacity: f32,
+) -> Option<Window> {
     if buf.img.is_empty() || opacity <= 0.0 {
-        return Some(Window::full(e.zeros(1, 1)));
+        return Some(Window { img: e.zeros(1, 1), origin: empty_origin });
     }
     let src = e.g.upload_buf(buf)?;
     Some(isolate(e, size, &src, &r.placement(ctx, layer, buf), opacity))
@@ -746,27 +754,23 @@ fn track_matte(
     size: (u32, u32),
 ) -> Option<Window> {
     let Some((m, kind)) = r.track_matte(ctx, layer) else { return Some(img) };
-    let matte = if let Some(i) = matte_img {
-        i
-    } else if m.is_active_at(ctx.time)
-        && let Some(mb) = r.layer_buf(ctx, m)
-    {
-        isolated_buf(e, r, ctx, m, &mb, size, ctx.opacity(m) as f32)?
-    } else {
-        Window { img: e.zeros(1, 1), origin: img.origin }
+    let matte = match matte_img {
+        Some(img) => img,
+        None => placed_matte(e, r, ctx, m, size, img.origin)?,
     };
     Some(ops::matte_windows(e, &img, &matte, kind))
 }
 
-/// The movie packer can apply the placed matte while blending the final layer.
-pub(crate) fn placed_matte(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, m: &Layer, (w, h): (u32, u32)) -> Option<GpuImage> {
-    let blank = e.zeros(w, h);
+/// Both the layer walk and the movie packer use this same placement.
+/// An absent matte is transparent everywhere. Anchor its one texel at
+/// the body origin so that it cannot enlarge the union.
+pub(crate) fn placed_matte(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, m: &Layer, size: (u32, u32), empty_origin: [u32; 2]) -> Option<Window> {
     if m.is_active_at(ctx.time)
         && let Some(mb) = r.layer_buf(ctx, m)
     {
-        return place(e, r, ctx, m, &mb, &blank, BlendMode::Normal, ctx.opacity(m) as f32, None);
+        return isolated_buf(e, r, ctx, m, &mb, (size, empty_origin), ctx.opacity(m) as f32);
     }
-    Some(blank)
+    Some(Window { img: e.zeros(1, 1), origin: empty_origin })
 }
 
 /// A styled layer's buffer on the GPU (none when empty) and where it lands.
@@ -838,27 +842,7 @@ fn average_samples(e: &mut Enc, backdrop: &GpuImage, samples: usize, draw: impl 
     acc
 }
 
-/// Draw a processed layer buffer onto `target` (transform, motion blur sub-samples), quantising
-/// the result to `levels` when set.
-#[allow(clippy::too_many_arguments)]
-fn place(
-    e: &mut Enc,
-    r: &Renderer,
-    ctx: &EvalCtx,
-    layer: &Layer,
-    buf: &Arc<Buf>,
-    target: &GpuImage,
-    mode: BlendMode,
-    opacity: f32,
-    levels: Option<f32>,
-) -> Option<GpuImage> {
-    if buf.img.is_empty() || opacity <= 0.0 {
-        return Some(target.clone());
-    }
-    let src = e.g.upload_buf(buf)?;
-    Some(place_uploaded(e, target, &src, &r.placement(ctx, layer, buf), mode, opacity, levels))
-}
-
+/// Draw an uploaded layer, quantising the result to `levels` when set.
 pub(crate) fn place_uploaded(
     e: &mut Enc,
     target: &GpuImage,

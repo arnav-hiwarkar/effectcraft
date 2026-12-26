@@ -41,8 +41,8 @@ impl Variant {
     fn words(self) -> usize {
         match self {
             Self::Single => 8,
-            Self::Translated => 12 + 4 * MAX_SHIFTS,
-            Self::Affine => 12 + 12 * MAX_SHIFTS,
+            Self::Translated => SHUTTER_HEADER + 4 * MAX_SHIFTS,
+            Self::Affine => SHUTTER_HEADER + 12 * MAX_SHIFTS,
         }
     }
 }
@@ -186,7 +186,7 @@ struct Draw {
     src: GpuImage,
     opacity: f32,
     bounded: bool,
-    matte: Option<(GpuImage, MatteKind)>,
+    matte: Option<(ops::Window, MatteKind)>,
     preserve: bool,
 }
 
@@ -237,7 +237,7 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, 
         (r.placement(ctx, layer, &st.body), e.g.upload_buf(&st.body)?, bounded_sprite(&st.body.img))
     };
     let matte = match r.track_matte(ctx, layer) {
-        Some((m, kind)) => Some((walk::placed_matte(e, r, ctx, m, size)?, kind)),
+        Some((m, kind)) => Some((walk::placed_matte(e, r, ctx, m, size, [0, 0])?, kind)),
         None => None,
     };
     Some(Draw { at, src, opacity, bounded, matte, preserve: layer.preserve_transparency })
@@ -265,10 +265,11 @@ fn origin(m: &Mat3, sampling: Sampling, src: &GpuImage, size: (u32, u32)) -> Opt
 // Uniform layout in movie_shutter.wgsl. Keep the original eight-word
 // binding for ordinary single draws, even on drivers without the loop.
 const MAX_SHIFTS: usize = 32;
+const SHUTTER_HEADER: usize = 16;
 
 struct Plan {
     variant: Variant,
-    words: [u32; 12 + 12 * MAX_SHIFTS],
+    words: [u32; SHUTTER_HEADER + 12 * MAX_SHIFTS],
     loads: u64,
 }
 
@@ -318,7 +319,7 @@ impl Draw {
         let blank = e.zeros(canvas.width, canvas.height);
         let mut iso = walk::place_uploaded(e, &blank, &self.src, &self.at, BlendMode::Normal, 1.0, None);
         if let Some((img, kind)) = &self.matte {
-            iso = ops::matte(e, &iso, img, *kind);
+            iso = ops::matte_windows(e, &ops::Window::full(iso), img, *kind).img;
         }
         if self.preserve {
             iso = ops::preserve(e, &iso, canvas);
@@ -335,13 +336,22 @@ impl Draw {
         let samples = |len: u32| u64::from(len) + u64::from(repeat && !len.is_multiple_of(2));
         let canvas = samples(size.0) * samples(size.1);
         let mut loads = if clear { 0 } else { canvas };
+        let mut matte_bounds = [0; 4];
         let matte = match &self.matte {
             None => 0,
-            Some((img, kind)) => {
-                if (img.width, img.height) != size {
+            Some((window, kind)) => {
+                let [x, y] = window.origin;
+                let img = &window.img;
+                let extent = img.texture.size();
+                let right = x.checked_add(img.width)?;
+                let bottom = y.checked_add(img.height)?;
+                if (img.width, img.height) != (extent.width, extent.height) || right > size.0 || bottom > size.1 {
                     return None;
                 }
-                loads += canvas;
+                matte_bounds = [x, y, right, bottom];
+                let width = u64::from(img.width) + u64::from(repeat && !size.0.is_multiple_of(2) && right == size.0);
+                let height = u64::from(img.height) + u64::from(repeat && !size.1.is_multiple_of(2) && bottom == size.1);
+                loads += width * height;
                 match kind {
                     MatteKind::Alpha => 1,
                     MatteKind::AlphaInverted => 2,
@@ -351,7 +361,7 @@ impl Draw {
             }
         };
         let variant = self.variant();
-        let mut words = [0; 12 + 12 * MAX_SHIFTS];
+        let mut words = [0; SHUTTER_HEADER + 12 * MAX_SHIFTS];
         let q = levels.unwrap_or(0.0).to_bits();
         let inv = levels.map_or(0.0, |l| 1.0 / l).to_bits();
         let full = matches!(self.at.sampling, Sampling::Bilinear) && !self.bounded;
@@ -362,7 +372,7 @@ impl Draw {
             // a subset of the shutter or switch sources between samples.
             let ([left, top, right, bottom], taps) = if variant == Variant::Affine {
                 let record = self.affine(m, size)?;
-                let base = 12 + 12 * i;
+                let base = SHUTTER_HEADER + 12 * i;
                 words[base..base + 12].copy_from_slice(&record);
                 ([record[8], record[9], record[10], record[11]], 4)
             } else {
@@ -372,7 +382,7 @@ impl Draw {
                 if variant == Variant::Single {
                     words[..8].copy_from_slice(&[x.to_bits(), y.to_bits(), self.opacity.min(1.0).to_bits(), q, inv, u32::from(clear), dx, dy]);
                 } else {
-                    let base = 12 + 4 * i;
+                    let base = SHUTTER_HEADER + 4 * i;
                     words[base..base + 4].copy_from_slice(&[x.to_bits(), y.to_bits(), dx, dy]);
                 }
                 let span = |start: f32, len: u32, bound: u32, extra: u32| {
@@ -393,7 +403,7 @@ impl Draw {
             // bounds. Reuse only consecutive poses, never reorder the sum.
             if i > 0 {
                 let stride = if variant == Variant::Affine { 12 } else { 4 };
-                let base = 12 + stride * i;
+                let base = SHUTTER_HEADER + stride * i;
                 if words[base - stride..base] == words[base..base + stride] {
                     flags |= 1u32 << i;
                     continue;
@@ -413,6 +423,7 @@ impl Draw {
         words[..4].copy_from_slice(&[opacity.to_bits(), q, inv, (1.0 / n as f32).to_bits()]);
         words[4..8].copy_from_slice(&[flags, n as u32, u32::from(self.preserve), matte]);
         words[8..12].copy_from_slice(&bounds);
+        words[12..SHUTTER_HEADER].copy_from_slice(&matte_bounds);
         Some(Plan { variant, words, loads })
     }
 }
@@ -423,9 +434,9 @@ impl CompositePipe {
         let uniform = e.g.buffer_init(Some("surface layer"), bytemuck::cast_slice(params), wgpu::BufferUsages::UNIFORM);
         e.uses(&draw.src);
         let view = draw.src.texture.create_view(&Default::default());
-        let matte = draw.matte.as_ref().map(|(img, _)| {
-            e.uses(img);
-            img.clone()
+        let matte = draw.matte.as_ref().map(|(window, _)| {
+            e.uses(&window.img);
+            window.img.clone()
         });
         let mask = matte.as_ref().map(|img| img.texture.create_view(&Default::default()));
         let entries = [
@@ -630,6 +641,30 @@ mod tests {
             draw.at.matrices[31].0[0][2] = f64::from(0.25_f32.next_up());
             assert!(reads(&draw) > revisit);
             assert_eq!(pack(&draw, true), pack(&draw, false));
+
+            // Compare against an independently padded dense mask. Both
+            // translated and reflected affine records fill all 32 slots.
+            let mask = crate::tests::pattern(17, 5, 7);
+            let mut dense = Image::new(size.0, size.1);
+            for (y, row) in mask.data.chunks_exact(5).enumerate() {
+                let offset = (y + 10) * size.0 as usize + 12;
+                dense.data[offset..offset + 5].copy_from_slice(row);
+            }
+            let repeated = |d: &Draw| d.plan(size, None, false, true).unwrap().loads;
+            let base = repeated(&draw);
+            for kind in [MatteKind::Alpha, MatteKind::LumaInverted] {
+                draw.matte = Some((ops::Window::full(g.upload_image(&dense).unwrap()), kind));
+                let want = pack(&draw, false);
+                let dense_reads = reads(&draw);
+                draw.matte = Some((ops::Window { img: g.upload_image(&mask).unwrap(), origin: [12, 10] }, kind));
+                assert!(reads(&draw) < dense_reads);
+                // Both odd edges repeat inside this window.
+                assert_eq!(repeated(&draw) - base, u64::from(mask.width + 1) * u64::from(mask.height + 1));
+                assert_eq!(pack(&draw, false), want);
+                assert_eq!(pack(&draw, true), want);
+            }
+            draw.matte.as_mut().unwrap().0.origin[0] += 1;
+            assert!(draw.plan(size, None, false, false).is_none());
         }
     }
 

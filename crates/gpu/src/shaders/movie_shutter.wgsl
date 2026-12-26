@@ -9,6 +9,7 @@ struct ShutterInput {
     preserve: u32,
     matte_kind: u32,
     bounds: vec4<u32>,
+    matte_bounds: vec4<u32>,
     shifts: array<Shift, 32>,
 }
 
@@ -48,7 +49,12 @@ fn canvas_pixel(pos: vec2<u32>) -> vec4<f32> {
             s = s + vec4<f32>(0.0) * (1.0 - s.a);
         }
         if (shutter.matte_kind != 0u) {
-            let m = textureLoad(matte_image, pos, 0);
+            // Outside the window is transparent black before inversion.
+            let box_px = shutter.matte_bounds;
+            var m = vec4<f32>(0.0);
+            if (all(pos >= box_px.xy) && all(pos < box_px.zw)) {
+                m = textureLoad(matte_image, pos - box_px.xy, 0);
+            }
             var k = m.a;
             if (shutter.matte_kind >= 3u) {
                 k = luma(m.rgb);
