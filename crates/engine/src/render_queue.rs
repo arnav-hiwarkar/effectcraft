@@ -680,6 +680,37 @@ fn queue_positions_follow_order_and_keep_the_first_duplicate() {
     }
 }
 
+// Compare the actual dispatch snapshot, before later module timings are discarded.
+// A settings match says nothing about source stability, destination safety or file identity.
+#[cfg(not(target_arch = "wasm32"))]
+fn census_output(modules: &[PlannedOutput], index: usize, result: &ExportResult, seconds: f64) {
+    use std::io::Write;
+
+    let Some(current) = modules.get(index) else { return };
+    let relation = match modules[..index].last() {
+        _ if modules.get(index + 1).is_some_and(|next| next.module == current.module) => "split",
+        None => "first",
+        Some(prev) if prev.segment != 1 => "split",
+        Some(prev) if !prev.item.output.format.is_movie() || !current.item.output.format.is_movie() => "non_movie",
+        Some(prev) if prev.item.settings != current.item.settings || prev.path == current.path => "incompatible",
+        Some(prev) => {
+            let normalized = OutputModule { output: prev.item.output.output.clone(), ..current.item.output.clone() };
+            if normalized == prev.item.output { "same" } else { "different" }
+        }
+    };
+    let reused = result.timing.as_ref().map(|t| t.reused_frames);
+    let _ = writeln!(
+        std::io::stderr(),
+        "fanout_census {}",
+        json!({
+            "item": current.item.id, "module": current.module, "segment": current.segment, "previous": relation,
+            "format": current.item.output.format, "frames": result.frames, "reused_frames": reused, "seconds": seconds, "bytes": result.bytes,
+            "overflow": !result.overflow.is_empty(), "redirected": result.path != current.path,
+            "log": result.log.is_some(), "skip_existing": current.item.settings.skip_existing,
+        })
+    );
+}
+
 async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared)) {
     let t0 = web_time::Instant::now();
     {
@@ -703,6 +734,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             lock(&shared.updates).push(ItemUpdate::Finished { id: item.id, status: RenderStatus::UserStopped, seconds: 0.0, output: None, timing: None });
             continue;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let census = w.strict_footage && modules.last().is_some_and(|p| p.module > 1) && std::env::var("EFFECTCRAFT_FANOUT_CENSUS").as_deref() == Ok("1");
         let t1 = web_time::Instant::now();
         let mut item_paused = 0.0_f64;
         lock(&shared.updates).push(ItemUpdate::Started { id: item.id, unix: unix_now() });
@@ -796,7 +829,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 })
                 .await;
             // Active time, as the progress figures count it: the pauses are not part of it.
-            outcome.seconds = active_seconds(&output_start, paused);
+            let seconds = active_seconds(&output_start, paused);
+            outcome.seconds = seconds;
             outcome.state = match &rr {
                 Ok(res) => {
                     outcome.file = Some(res.path.clone());
@@ -812,6 +846,10 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             // others, and the later segments of a split output, are not part of it)
             match rr {
                 Ok(res) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if census && *segment == 1 {
+                        census_output(modules, mi, &res, seconds);
+                    }
                     // Publish the offset together with the next counter reset, even if
                     // no progress callback was observed for this segment.
                     completed_output_frames = completed_output_frames.saturating_add(res.frames);
