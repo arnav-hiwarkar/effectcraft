@@ -8,7 +8,7 @@ use effectcraft_project::LayerSource;
 use effectcraft_render::memory::MemoryHolder;
 
 use super::{
-    Arc, Brand, Broadcast, Channels, Comp, Cx, H264, H264Preset, Input, Instant, MovieSetup, MovieTracks, Mp4Writer, OutputFormat, Packet, Pixels,
+    Arc, Brand, Broadcast, Channels, CodecConfig, Comp, Cx, H264, H264Preset, Input, Instant, MovieSetup, MovieTracks, Mp4Writer, OutputFormat, Packet, Pixels,
     Report, Result, SampleEntry, Stage, State, VideoEncoder, Write, WriteSample, Writer, WriterOptions, Yuv420, check_movie_stop, h264_config, mux_err,
 };
 use crate::cert::ExactBatch;
@@ -49,7 +49,6 @@ struct Trial {
     preset: H264Preset,
     packets: Vec<Packet>,
     entry: SampleEntry,
-    avcc: Vec<u8>,
     delay: Option<i64>,
     bytes: usize,
     elapsed: Duration,
@@ -84,10 +83,19 @@ impl Trial {
             return None;
         }
         let entry = encoder.sample_entry();
-        let avcc = encoder.enc.avcc();
         let delay = encoder.media_start();
         drop(encoder);
-        Some(Self { preset, packets, entry, avcc, delay, bytes, elapsed: start.elapsed() })
+        // Even when Speed is rejected without decoding, repeating the
+        // baseline must give each display position exactly one sample.
+        let mut seen = vec![false; packets.len()];
+        for (i, packet) in packets.iter().enumerate() {
+            let pts = i as i64 * rate.den + i64::from(packet.cto) - delay.unwrap_or(0);
+            let slot = usize::try_from(pts / rate.den).ok()?;
+            if pts % rate.den != 0 || std::mem::replace(seen.get_mut(slot)?, true) || packet.key != (slot == 0) {
+                return None;
+            }
+        }
+        Some(Self { preset, packets, entry, delay, bytes, elapsed: start.elapsed() })
     }
 }
 
@@ -113,7 +121,8 @@ impl<'a> Readback<'a> {
         let pixels = u64::from(tracks.w) * u64::from(tracks.h);
         decoder.set_memory_budget(if pixels <= 512 * 512 { 16 << 20 } else if pixels <= 1920 * 1080 { 64 << 20 } else { 128 << 20 });
         decoder.set_max_picture_luma_samples(u64::from(tracks.w.div_ceil(16)) * u64::from(tracks.h.div_ceil(16)) * 256);
-        decoder.configure_avcc(&trial.avcc).ok()?;
+        let CodecConfig::Avc(config) = &trial.entry.codec else { return None };
+        decoder.configure_avcc(&config.to_bytes()).ok()?;
         Some(Self { trial, decoder, pending: VecDeque::new(), sent: 0 })
     }
 
@@ -129,15 +138,17 @@ impl<'a> Readback<'a> {
             } else if i < 2 * k {
                 let packet = self.trial.packets.get(i % k)?;
                 let pts = i as i64 * step + i64::from(packet.cto) - self.trial.delay.unwrap_or(0);
-                if pts < 0 || pts % step != 0 || pts / step / k as i64 != (i / k) as i64 {
-                    return None;
-                }
                 self.pending.extend(self.decoder.decode(&packet.data, pts).ok()?);
             } else {
                 return None;
             }
         }
         self.pending.pop_front()
+    }
+
+    fn complete(mut self) -> bool {
+        let end = self.trial.packets.len() * 2;
+        self.pending.is_empty() && (self.sent == end + 1 || (self.sent == end && self.decoder.flush().is_empty()))
     }
 }
 
@@ -171,7 +182,7 @@ fn identical(job: &Cx, setup: &MovieSetup, balanced: &Trial, speed: &Trial) -> O
             return Some(false);
         }
     }
-    Some(a.next(rate.den).is_none() && b.next(rate.den).is_none())
+    Some(a.complete() && b.complete())
 }
 
 fn worth_it(base: (usize, Duration), fast: (usize, Duration)) -> bool {
@@ -251,7 +262,7 @@ pub(super) async fn select(job: &Cx<'_>, comp: &Comp, setup: &MovieSetup<'_>) ->
     let (promote, reason) = if !worth_it((balanced.bytes, balanced.elapsed), (speed.bytes, speed.elapsed)) {
         (false, "Speed missed the time or payload threshold")
     } else {
-        match identical(job, setup, &balanced, &speed) {
+        match job.timed(Stage::Encode, || identical(job, setup, &balanced, &speed)) {
             Some(true) => (true, "identical decoded YUV including the IDR seam"),
             Some(false) => (false, "decoded pictures differ"),
             None => (false, "could not verify the decoded match"),
@@ -285,7 +296,10 @@ impl Winner {
         let mut file = Broadcast { first, copies: Vec::new() };
         let mut opts = WriterOptions::new(Brand::Mp4);
         opts.movie_timescale = movie_ts;
-        let mut mux: Writer = job.timed(Stage::Write, || Mp4Writer::new(&mut file, opts).map_err(mux_err))?;
+        let t = Instant::now();
+        let mux = Mp4Writer::new(&mut file, opts).map_err(mux_err);
+        job.add_time(Stage::Write, t);
+        let mut mux: Writer = mux?;
         let (video, mut audio) = tracks.add(job, comp, entry, delay, &mut mux)?;
         let mut at = 0;
         while let Some(end) = window.next_end(at, total) {
