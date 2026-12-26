@@ -2831,3 +2831,29 @@ fn track_matte_bounds_match_full_frame_bits() {
         }
     }
 }
+
+#[test]
+fn separated_matte_origins_keep_the_inverted_edge_inside_a_clip() {
+    let (mut p, cid, comp) = setup();
+    let mut matte = solid(&mut p, &comp, [0.8, 0.3, 0.1], 19, 15);
+    matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([112.25, 55.5, 0.0]);
+    matte.switches.video = false;
+    let mut layer = solid(&mut p, &comp, [0.1, 0.6, 1.0], 33, 27);
+    layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([101.5, 49.5, 0.0]);
+    layer.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([150.0, 150.0, 100.0]);
+    layer.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::LumaInverted });
+    p.comp_mut(cid).unwrap().layers.extend([matte, layer]);
+    let clip = crate::color::PxRect { x0: 92, y0: 42, x1: 119, y1: 67 };
+    let r = crate::Renderer { clip: Some(clip), ..crate::Renderer::new(&p, &crate::NoFootage, Default::default()) };
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let layer = &ctx.comp.layers[1];
+    let st = r.styled_to_blend(r.styled(&ctx, layer, None).unwrap());
+    let mut iso = crate::Image::new(200, 100);
+    let mut full = crate::Image::new(200, 100);
+    let mut actual = full.clone();
+    r.place(&ctx, layer, &st.body, &mut iso, BlendMode::Normal, 1.0);
+    r.composite_iso(&ctx, layer, iso, &mut full, ctx.opacity(layer) as f32);
+    r.draw_layer(&ctx, layer, &mut actual, false);
+    assert!(full.get(96, 55)[3] > full.get(112, 55)[3]);
+    assert_eq!(actual, full);
+}
