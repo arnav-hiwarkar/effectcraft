@@ -695,3 +695,76 @@ fn av1_fanout_interleaves_cached_and_fresh_groups_with_live_opus() {
         }
     }
 }
+
+#[test]
+fn repeat_sequence_shares_one_verified_file_across_batches_and_respects_interior_cuts() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (mut p, comp) = project(dir);
+    // Leave only the backing image, then introduce a short cut surrounded
+    // by identical addresses. A first/last comparison would lose the cut.
+    let layers = &mut p.comp_mut(comp).unwrap().layers;
+    layers.remove(1);
+    let mut card = layers.remove(0);
+    let cache = DiskCache::open(dir.join("cache"), 1 << 28).unwrap();
+    let om = OutputModule::for_format(OutputFormat::PngSequence);
+    let render = |project, kept| run_with_policy(dir, (project, comp), &om, kept, Policy::Default);
+    let cold = render(&p, None).0;
+    assert!(render(&p, Some(&cache)) == (cold.clone(), 0));
+    let before = cache.stats().hits;
+    assert!(render(&p, Some(&cache)) == (cold.clone(), FRAMES));
+    assert_eq!(cache.stats().hits - before, 1, "the full hold needs one sealed payload read");
+
+    let mut cut = p.clone();
+    (card.in_point, card.out_point) = (at(1), at(2));
+    cut.comp_mut(comp).unwrap().layers.insert(0, card);
+    let edited = render(&cut, None).0;
+    assert_ne!(edited[1], cold[1]);
+    assert_eq!(edited[2..], cold[2..]);
+    assert!(render(&cut, Some(&cache)) == (edited.clone(), FRAMES - 1));
+    assert!(render(&cut, Some(&cache)) == (edited, FRAMES));
+    assert!(render(&p, Some(&cache)) == (cold, FRAMES));
+}
+
+#[test]
+fn repeat_sequence_reload_between_batches_revokes_held_bytes_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (mut p, comp) = project(dir);
+    let layers = &mut p.comp_mut(comp).unwrap().layers;
+    layers.remove(1);
+    layers.remove(0);
+    let cache = DiskCache::open(dir.join("cache"), 1 << 28).unwrap();
+    let om = OutputModule::for_format(OutputFormat::PngSequence);
+    let original = run(dir, (&p, comp), &om, Some(&cache)).0;
+    let path = dir.join("out_[#####].png");
+    let path = path.to_str().unwrap();
+    let job = Job {
+        project: &p,
+        footage: &MediaPool::new(),
+        expr: None,
+        accel: None,
+        comp,
+        settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+        output: &om,
+        path,
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { strict_footage: true, kept: Some(&cache), ..Default::default() },
+    };
+    let before = cache.stats().hits;
+    let mut dropped = false;
+    let result = export(&job, &mut |progress| {
+        if !dropped && progress.done > 0 && progress.done < FRAMES {
+            assert!(cache.stats().hits > before);
+            cache.drop_files([dir.join("back.png").to_str().unwrap()]);
+            dropped = true;
+        }
+        true
+    });
+    assert!(dropped);
+    assert!(result.unwrap_err().to_string().contains("source changed while replaying"));
+    for (k, bytes) in original.iter().enumerate() {
+        assert_eq!(std::fs::read(sequence_path(path, k as i64)).unwrap(), *bytes);
+    }
+}
