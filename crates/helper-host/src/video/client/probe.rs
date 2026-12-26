@@ -75,7 +75,7 @@ pub(super) fn compact_object<'de, D: serde::Deserializer<'de>>(d: D) -> Result<O
 // receipt first with typed deserialization so duplicate fields also fail.
 pub(super) fn claims_bridge(json: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| {
-        ["requested_rate", "probe_frames", "probe_inputs", "live_probe", "requested_mode", "nvenc_trial", "d3d11va_verified_frames", "mf_compact"]
+        ["requested_rate", "probe_frames", "probe_inputs", "live_probe", "requested_mode", "nvenc_trial", "d3d11va_verified_frames", "mf_compact", "mf_b_pts"]
             .iter()
             .any(|key| v.get(key).is_some())
     })
@@ -103,17 +103,49 @@ impl Opened {
         }
     }
 
+    // Compare the entire request against the operator's launch setting.
+    // A self-consistent CBR echo cannot stand in for a VBR request.
+    pub(super) fn matches_mf_rate(&self, requested: Option<&std::ffi::OsStr>, p: &EncodeParams) -> bool {
+        let Some(bridge) = self.bridge.as_ref() else { return false };
+        let expected = match requested {
+            None => "VBR",
+            Some(mode) if mode == "vbr" => "VBR",
+            Some(mode) if mode == "cbr" => "CBR",
+            _ => return false,
+        };
+        bridge.confirmed_request("mf", &p.profile, 8, p.bitrate_kbps) == Some(expected)
+    }
+
     /// Return the requested rate mode and number of validated probe packets.
     /// The v1 bridge buffers exactly its delay beyond the second IDR. One
     /// reordered picture needs a fourth packet to exercise the B picture too.
     pub fn confirmed_probe(&self, api: &str, p: &EncodeParams, depth: u8) -> Option<(&'static str, u32)> {
         let bridge = self.bridge.as_ref()?;
         // Compact and cloned probes have separate input contracts.
-        if bridge.mf_compact.is_some() || bridge.probe_inputs.is_some_and(|n| n != bridge.probe_frames) {
+        if bridge.mf_b_pts.is_some() || bridge.mf_compact.is_some() || bridge.probe_inputs.is_some_and(|n| n != bridge.probe_frames) {
             return None;
         }
         let mode = bridge.confirmed_request(api, &p.profile, depth, p.bitrate_kbps)?;
         Some((mode, self.live_packets(api, p)?))
+    }
+
+    /// The retained encoder must have closed the P/B pair before the
+    /// second IDR. Require the B picture's presentation index, never just
+    /// a requested decode lead or a count of accepted input pictures.
+    pub fn confirmed_b1_mf(&self, p: &EncodeParams) -> Option<(&'static str, u32)> {
+        let bridge = self.bridge.as_ref()?;
+        if p.codec != Codec::H264
+            || p.profile != "high"
+            || p.keyint < 3
+            || self.reorder != 1
+            || self.delay != 8
+            || bridge.mf_compact.is_some()
+            || bridge.probe_inputs.is_some_and(|n| n != bridge.probe_frames)
+            || bridge.confirmed_request("mf", &p.profile, 8, p.bitrate_kbps)? != "VBR"
+        {
+            return None;
+        }
+        Some(("VBR", self.live_packets("mf", p)?))
     }
 
     /// A smaller readback is valid only on the separately requested MF path.
@@ -133,7 +165,7 @@ impl Opened {
     fn compact_mf(&self, p: &EncodeParams, frames: Option<u64>) -> Option<(&'static str, u32)> {
         let bridge = self.bridge.as_ref()?;
         let compact = bridge.mf_compact.as_ref()?;
-        if compact.hold_frames != frames || bridge.probe_inputs.is_some_and(|n| n != compact.inputs) {
+        if self.reorder != 0 || compact.hold_frames != frames || bridge.probe_inputs.is_some_and(|n| n != compact.inputs) {
             return None;
         }
         let mode = bridge.confirmed_request("mf", &p.profile, 8, p.bitrate_kbps)?;
@@ -190,7 +222,8 @@ impl Opened {
         let mf = api.eq_ignore_ascii_case("mf");
         if bridge.d3d11va_verified_frames != mf.then_some(checked_packets)
             || (!mf && bridge.mf_compact.is_some())
-            || (mf && (self.reorder != 0 || bridge.bit_depth != 8 || bridge.requested_intel.is_some() || bridge.requested_mode.is_some()))
+            || bridge.mf_b_pts != (mf && self.reorder == 1).then_some(1)
+            || (mf && (bridge.bit_depth != 8 || bridge.requested_intel.is_some() || bridge.requested_mode.is_some()))
             || !self.hardware
             || p.vt_quality_permille.is_some()
             || !p.device.eq_ignore_ascii_case(api)
@@ -302,6 +335,28 @@ mod tests {
             hardware: true,
             vt_quality_permille: None,
         };
+        let full = session(&receipt);
+        assert!(full.matches_mf_rate(None, &params));
+        assert!(!full.matches_mf_rate(Some("cbr".as_ref()), &params));
+        assert!(full.confirmed_probe("MF", &params, 8).is_some());
+        assert!(full.confirmed_b1_mf(&params).is_none());
+        let mut paired = receipt.clone();
+        paired["mf_b_pts"] = json!(1);
+        paired["probe_frames"] = json!(12);
+        paired["live_probe"]["checked_packets"] = json!(4);
+        paired["d3d11va_verified_frames"] = json!(4);
+        let reordered = |value| Opened { reorder: 1, ..session(value) };
+        assert!(reordered(&paired).confirmed_b1_mf(&params).is_some());
+        assert!(reordered(&paired).confirmed_probe("MF", &params, 8).is_none());
+        for (field, value) in [("mf_b_pts", json!(null)), ("mf_b_pts", json!(2)), ("d3d11va_verified_frames", json!(3)), ("probe_frames", json!(11))] {
+            let mut bad = paired.clone();
+            bad[field] = value;
+            assert!(reordered(&bad).confirmed_b1_mf(&params).is_none());
+        }
+        paired["requested_rate"] = json!({"mode":"cbr","average_kbps":4000,"peak_kbps":4000,"buffer_kbits":4000,"driver_readback":false});
+        assert!(reordered(&paired).matches_mf_rate(Some("cbr".as_ref()), &params));
+        assert!(!reordered(&paired).matches_mf_rate(None, &params));
+        assert!(reordered(&paired).confirmed_b1_mf(&params).is_none());
         assert!(session(&receipt).confirmed_compact_mf(&params).is_none());
         receipt["mf_compact"] = json!({"inputs":4,"readback":[480,270]});
         assert!(session(&receipt).confirmed_compact_mf(&params).is_some());

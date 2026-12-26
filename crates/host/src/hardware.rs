@@ -71,6 +71,7 @@ pub struct VideoAdapter {
     probe: bool,
     mf_compact: bool,
     mf_hold: bool,
+    mf_b1: bool,
     provider: Option<VideoProvider>,
     command: Box<dyn Fn() -> Command + Send + Sync>,
     intel: Option<intel::Trial>,
@@ -98,6 +99,7 @@ impl VideoAdapter {
             probe: false,
             mf_compact: false,
             mf_hold: false,
+            mf_b1: false,
             provider: None,
             command: Box::new(command),
             intel: None,
@@ -195,17 +197,18 @@ impl std::str::FromStr for VideoAdapter {
         if let Some(name) = api.strip_suffix("-probe") {
             let mf_hold = name.eq_ignore_ascii_case("mf-hold");
             let mf_compact = mf_hold || name.eq_ignore_ascii_case("mf-compact");
-            let provider = if mf_compact {
+            let mf_b1 = name.eq_ignore_ascii_case("mf-b1");
+            let provider = if mf_compact || mf_b1 {
                 VideoProvider::MediaFoundation
             } else if name.eq_ignore_ascii_case("vt") {
                 VideoProvider::VideoToolbox
             } else {
-                VideoProvider::advertised(name).ok_or("expected vt, nvenc, amf, qsv, vaapi, mf, mf-compact or mf-hold for a live video probe")?
+                VideoProvider::advertised(name).ok_or("expected vt, nvenc, amf, qsv, vaapi, mf, mf-b1, mf-compact or mf-hold for a live video probe")?
             };
             if provider == VideoProvider::MediaFoundation && !cfg!(windows) {
                 return Err("MF probes require Windows".into());
             }
-            return Ok(Self { probe: true, mf_compact, mf_hold, ..Self::at(provider, path.into())? });
+            return Ok(Self { probe: true, mf_compact, mf_hold, mf_b1, ..Self::at(provider, path.into())? });
         }
         if api.eq_ignore_ascii_case("vt-rate-v1") {
             return Self::calibrated_vt(path);
@@ -420,6 +423,9 @@ impl VideoHelperEncoder {
         }
         if adapter.provider == Some(VideoProvider::MediaFoundation) {
             job.description.push_str(", helper verified D3D11VA NV12 round trip");
+            if adapter.mf_b1 {
+                job.description.push_str(", helper observed one reordered B picture in the probe");
+            }
             if adapter.mf_compact {
                 job.description.push_str(", four probe inputs with looped black padding and scaled marker readback");
             }
@@ -442,6 +448,14 @@ impl VideoHelperEncoder {
         };
         if adapter.provider == Some(VideoProvider::MediaFoundation) && (!adapter.probe || r.bit_depth != 8) {
             return Err(HardwareRefusal::Declined("MF requires an 8-bit live probe".into()));
+        }
+        if adapter.mf_b1 {
+            if r.codec != HardwareCodec::H264 || r.keyint < 3 {
+                return Err(HardwareRefusal::Declined("MF B trial requires H.264 and a key interval of at least three".into()));
+            }
+            if std::env::var_os("EFFECTCRAFT_HW_RATE").is_some_and(|v| v != "vbr") || std::env::var_os("EFFECTCRAFT_HW_BFRAMES").is_some_and(|v| v != "1") {
+                return Err(HardwareRefusal::Declined("MF B trial conflicts with the requested rate or B-picture setting".into()));
+            }
         }
         if adapter.probe {
             if r.quality.is_some() || self.vt_quality_permille.is_some() {
@@ -490,7 +504,9 @@ impl VideoHelperEncoder {
         if let Some(trial) = adapter.intel {
             command.arg(trial.argument());
         }
-        if adapter.mf_hold {
+        if adapter.mf_b1 {
+            command.arg("--mf-b1");
+        } else if adapter.mf_hold {
             command.arg(format!("--mf-hold={}", r.frames));
         } else if adapter.mf_compact {
             command.arg("--mf-compact");
@@ -584,7 +600,9 @@ impl VideoHelperEncoder {
                     }
                     format!("{} (device #{}, {mode} requested, three probe packets checked, bytes may change)", provider.name(), index + 1)
                 } else if adapter.probe {
-                    let evidence = if adapter.mf_hold {
+                    let evidence = if adapter.mf_b1 {
+                        opened.confirmed_b1_mf(&params)
+                    } else if adapter.mf_hold {
                         opened.confirmed_held_mf(&params, r.frames)
                     } else if adapter.mf_compact {
                         opened.confirmed_compact_mf(&params)

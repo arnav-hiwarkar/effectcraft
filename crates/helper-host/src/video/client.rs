@@ -179,6 +179,7 @@ pub struct BridgeReceipt {
     bit_depth: u8,
     probe_frames: u32,
     d3d11va_verified_frames: Option<u32>,
+    mf_b_pts: Option<i64>,
     #[serde(default, deserialize_with = "probe::compact_object")]
     mf_compact: Option<probe::CompactProbe>,
     /// Optional operator-selected speed trial. Effective settings are unknown.
@@ -335,6 +336,7 @@ pub struct VideoHelper<'a> {
     vt: Option<vt::Trial>,
     bridge: Option<BridgeReceipt>,
     nvenc_trial: Option<std::ffi::OsString>,
+    mf_rate: Option<std::ffi::OsString>,
     devices: Vec<Device>,
     version: String,
     opts: Options,
@@ -396,6 +398,7 @@ impl<'a> VideoHelper<'a> {
             return Err(VideoError::Request("no time left to start the video helper".into()));
         }
         let nvenc_trial = isolation::setting(&cmd, "EFFECTCRAFT_NVENC_TRIAL");
+        let mf_rate = isolation::setting(&cmd, "EFFECTCRAFT_HW_RATE");
         let conn = spawn(&mut cmd).map_err(VideoError::Request)?;
         let first = NEXT_JOB.load(std::sync::atomic::Ordering::Relaxed);
         let shared = Some(Shared { exchange, file });
@@ -410,6 +413,7 @@ impl<'a> VideoHelper<'a> {
             vt: None,
             bridge: None,
             nvenc_trial,
+            mf_rate,
             devices: vec![],
             version: String::new(),
             opts,
@@ -548,6 +552,7 @@ impl<'a> VideoHelper<'a> {
         self.check_stop()?;
         let (device, surface, repeat_surface) = self.negotiate_input(p, picture, hevc_cqp)?;
         let nvenc = device.api.eq_ignore_ascii_case("nvenc");
+        let mf = device.api.eq_ignore_ascii_case("mf");
         let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &build(0), self.start_wait())).transpose()?;
         let over_budget =
             || VideoError::Job { code: ErrorCode::Unsupported, message: format!("the video job needs more than {max_exchange_bytes} bytes of exchange space") };
@@ -583,6 +588,10 @@ impl<'a> VideoHelper<'a> {
             // contrast evidence. Refuse the job without blocking the device.
             self.stop(false);
             return Err(VideoError::Job { code: ErrorCode::Unsupported, message: "missing or inconsistent NVENC trial evidence".into() });
+        }
+        if mf && opened.bridge.is_some() && !opened.matches_mf_rate(self.mf_rate.as_deref(), p) {
+            self.stop(false);
+            return Err(VideoError::Job { code: ErrorCode::Unsupported, message: "inconsistent MF rate request".into() });
         }
         // Only the opened reply tells us how many outputs the encoder can hold.
         // Reserve the exact region finish will use before accepting the first input.
