@@ -17,7 +17,9 @@ struct Reach {
 
 impl Reach {
     fn for_stack(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<Self> {
-        if r.depth() != 0
+        if r.draws_into_parent()
+            || !ctx.property_overrides.is_empty()
+            || !ctx.media_overrides.is_empty()
             || r.opts.roi.is_some()
             || r.pipe().levels.is_none()
             || !r.opts.scale.is_finite()
@@ -143,6 +145,42 @@ mod tests {
     use super::*;
     use crate::tests::{Pattern, Scene, check, compare_at, gpu, n, opts, pattern, set, v3};
     use crate::walk;
+
+    #[test]
+    fn a_nested_adjustment_can_crop_its_own_canvas_but_not_the_parent() {
+        use effectcraft_color::Label;
+        use effectcraft_project::{ItemKind, build};
+
+        for depth in [BitDepth::Bpc8, BitDepth::Bpc16] {
+            let mut s = Scene::new(depth);
+            let child = s.cid;
+            let bg = s.footage(97, 61);
+            s.push(bg);
+            let mut adj = s.solid([1.0; 3], 9, 7);
+            adj.switches.adjustment = true;
+            set(&mut adj, "transform/opacity", n(71.0));
+            s.effect(&mut adj, "ec.blur.gaussian", &[("blurriness", n(3.0))]);
+            let id = s.push(adj);
+            s.cid = s.p.add_item("Parent", Label::Sandstone, None, ItemKind::Comp(s.comp.clone().into()));
+            let pre = build::layer(&mut s.p, &s.comp, "Child", LayerSource::Comp { item: child }, (97, 61), None);
+            let pre_id = s.push(pre);
+            let t = Tick::from_seconds_f64(0.2);
+            let r = Renderer::new(&s.p, &Pattern, opts());
+            let ctx = r.eval_ctx(s.cid, t).unwrap();
+            let (sub, item, lt, _) = r.precomp_source(&ctx, ctx.comp.layer(pre_id).unwrap()).unwrap();
+            let nested = sub.eval_ctx(item, lt).unwrap();
+            assert!(Reach::for_stack(&sub, &nested, nested.comp.layer(id).unwrap()).is_some());
+            check("nested adjustment", compare_at(&s, opts(), t), 0.0);
+
+            s.p.comp_mut(s.cid).unwrap().layer_mut(pre_id).unwrap().switches.collapse = true;
+            let r = Renderer::new(&s.p, &Pattern, opts());
+            let ctx = r.eval_ctx(s.cid, t).unwrap();
+            let pre = ctx.comp.layer(pre_id).unwrap();
+            let collapsed = r.collapsed(&ctx, pre).unwrap();
+            let (sub, nested) = r.collapse_into(&ctx, pre, &collapsed, 1.0).unwrap();
+            assert!(Reach::for_stack(&sub, &nested, nested.comp.layer(id).unwrap()).is_none());
+        }
+    }
 
     #[test]
     fn adjustment_inputs_preserve_box_prefixes_and_reject_ambiguous_stacks() {

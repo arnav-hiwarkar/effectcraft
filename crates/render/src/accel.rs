@@ -489,6 +489,12 @@ impl<'a> Renderer<'a> {
         self.depth
     }
 
+    /// Whether this comp draws through an enclosing layer's transform.
+    /// An ordinary nested render has its own canvas even at nonzero depth.
+    pub fn draws_into_parent(&self) -> bool {
+        self.outer.is_some()
+    }
+
     /// The auxiliary 3D channels of comp `comp_id` at comp time `t` (depth, layer IDs, normals,
     /// UVs, Cryptomatte; see `three_d::compose::aux_pass`), at the renderer's output scale.
     pub fn comp_aux(&self, comp_id: ItemId, t: Tick) -> Option<effectcraft_raster::AuxChannels> {
