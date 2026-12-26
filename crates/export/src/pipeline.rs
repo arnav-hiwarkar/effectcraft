@@ -18,7 +18,7 @@ use effectcraft_raster::{Image, Pack};
 use effectcraft_render::cache::{Damage, DrawnRects};
 use effectcraft_render::color::PxRect;
 use effectcraft_render::reads::{ReadFiles, ReadLog};
-use effectcraft_render::{Backend, LayerCache, Pending420, RenderOpts, Renderer};
+use effectcraft_render::{Backend, LayerCache, MovieBytes, MoviePack, Pending420, RenderOpts, Renderer};
 use effectcraft_time::Tick;
 use web_time::Instant;
 
@@ -2142,6 +2142,61 @@ impl<'a> Cx<'a> {
         })
     }
 
+    /// GPU rounding may differ by a colour code. Do not introduce that
+    /// conversion into a persistent job whose cache key cannot distinguish it.
+    fn movie_pack(&self, comp: &Comp, (channels, w, h): (Channels, u32, u32), input: Input) -> Option<MoviePack> {
+        if !matches!(input, Input::Rgba8)
+            || self.job.options.kept.is_some()
+            || self.job.accel.is_none()
+            || self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
+            || !self.takes_planes(comp, (w, h))
+        {
+            return None;
+        }
+        let om = self.job.output;
+        match om.format {
+            OutputFormat::WebM if channels == Channels::Rgba && om.webm_codec == effectcraft_project::render_queue::WebmVideoCodec::Vp9 => {
+                Some(MoviePack::Vp9Alpha(om.alpha_mode))
+            }
+            OutputFormat::Uncompressed | OutputFormat::ProRes => Some(match channels {
+                Channels::Rgb => MoviePack::Over(comp.background),
+                Channels::Rgba => MoviePack::Rgba(om.alpha_mode),
+                Channels::Alpha => MoviePack::Matte,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Complete a byte readback inside the render slot. Validate both streams
+    /// before either VP9 encoder advances. A decline redraws the same sample.
+    fn movie_bytes(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), to: MoviePack) -> Vec<Pixels> {
+        let t = Instant::now();
+        self.draw_nested(comp, &ks);
+        let packed = |k, on| {
+            let FrameSample::Progressive(time) = self.job.settings.sample(comp, k) else { return None };
+            let r = self.renderer_on(on);
+            let accel = r.active_accel()?;
+            let count = (w as usize).checked_mul(h as usize)?;
+            let start = Instant::now();
+            let bytes = accel.comp_frame_movie8(&r, self.job.comp, time, to, self.project.settings.bit_depth != BitDepth::Bpc8)?;
+            let frame = match (to, bytes) {
+                (MoviePack::Vp9Alpha(_), MovieBytes::Vp9Alpha(p, a)) if a.len() == count && p.fits(w, h) => Pixels::Vp9Alpha(p, a),
+                (MoviePack::Over(_) | MoviePack::Rgba(_) | MoviePack::Matte, MovieBytes::Rgba(px)) if px.len() == count.checked_mul(4)? => Pixels::Rgba(px),
+                _ => return None,
+            };
+            accel.frame_end();
+            self.gpu_rendered.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(ft) = &self.frame_times {
+                ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((k, start.elapsed().as_secs_f64()));
+            }
+            Some(frame)
+        };
+        let draw = |k, on| packed(k, on).unwrap_or_else(|| Pixels::Rgba(self.pixels(&self.frame_on(comp, k, on), comp, channels, w, h)));
+        let pictures = self.render_frames(ks, draw, |_, p| p);
+        self.phases.add(Stage::Render, t);
+        pictures
+    }
+
     /// The parallel GOP scheduler supplies independent indices and already owns the lookahead.
     /// Finish each request in its render slot, without a second queue.
     /// GPU rounding may differ, so leave jobs configured to keep encoded pictures on their
@@ -2174,6 +2229,9 @@ impl<'a> Cx<'a> {
         }
         if self.use_cpu_sink(channels, input) {
             return self.cpu_sink_frames(comp, ks, (w, h), input);
+        }
+        if packed && let Some(to) = self.movie_pack(comp, (channels, w, h), input) {
+            return self.movie_bytes(comp, ks, (channels, w, h), to);
         }
         let render = |_: u64, img: Image| input.pack(self, comp, &img, channels, w, h);
         if packed
@@ -2255,7 +2313,10 @@ impl<'a> Cx<'a> {
             Some(source) if channels == Channels::Rgb && !self.deferred() => {
                 self.yuv420_frames(comp, ks, (w, h), source, std::convert::identity, render)
             }
-            _ => self.frames(comp, ks, render).await,
+            _ => match self.movie_pack(comp, (channels, w, h), input) {
+                Some(to) => self.movie_bytes(comp, ks, (channels, w, h), to),
+                None => self.frames(comp, ks, render).await,
+            },
         })
         .await
     }
@@ -2687,7 +2748,8 @@ fn premultiplied8(img: &Image, dither: bool) -> Vec<u8> {
     let w = img.width.max(1) as usize;
     let mut out = Vec::with_capacity(img.data.len() * 4);
     for (i, p) in img.data.iter().enumerate() {
-        let a = p[3].clamp(0.0, 1.0);
+        // A NaN alpha has a zero byte and cannot be a colour clamp bound.
+        let a = if p[3].is_nan() { 0.0 } else { p[3].clamp(0.0, 1.0) };
         let a8 = (a * 255.0 + 0.5) as u8;
         let (x, y) = ((i % w) as u32, (i / w) as u32);
         for c in 0..3 {
@@ -2935,6 +2997,8 @@ mod tests {
         assert!(px.as_chunks::<4>().0.iter().all(|p| p[3] == 100));
         let plain = premultiplied8(&img, false);
         assert!(plain.as_chunks::<4>().0.iter().all(|p| *p == [100, 100, 100, 100]));
+        let invalid = Image::filled(1, 1, [1.0, 0.5, 0.0, f32::NAN]);
+        assert_eq!(premultiplied8(&invalid, true), [0; 4]);
     }
 
     /// Frames `0..n` through [`map_frames`] with `cap`, recording the most running at once.
@@ -3451,6 +3515,71 @@ mod tests {
                 assert_eq!(y, [64, 235, 16, 76]);
             }
         }
+    }
+
+    #[test]
+    fn movie_byte_pack_retries_a_short_alpha_plane_before_encoding() {
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_raster::yuv::Planes;
+        use effectcraft_render::{Accelerator, NoFootage, passes::block_on};
+        use effectcraft_time::FrameRate;
+
+        #[derive(Default)]
+        struct Device {
+            ended: AtomicUsize,
+        }
+
+        impl Accelerator for Device {
+            fn name(&self) -> String {
+                "coverage".into()
+            }
+            fn comp_frame(&self, _: &Renderer, _: effectcraft_project::ItemId, t: Tick) -> Option<Image> {
+                assert_eq!(t, FrameRate::FPS_25.tick_of(4));
+                Some(Image::filled(17, 7, [0.0, 0.0, 0.0, 0.5]))
+            }
+            fn comp_frame_movie8(&self, _: &Renderer, _: effectcraft_project::ItemId, t: Tick, to: MoviePack, _: bool) -> Option<MovieBytes> {
+                assert!(matches!(to, MoviePack::Vp9Alpha(_)));
+                let n = FrameRate::FPS_25.frame_at(t);
+                let p = Planes { y: vec![64; 119], u: vec![128; 36], v: vec![128; 36] };
+                Some(MovieBytes::Vp9Alpha(p, vec![n as u8; if n == 4 { 118 } else { 119 }]))
+            }
+            fn frame_end(&self) {
+                self.ended.fetch_add(1, Ordering::Relaxed);
+            }
+            fn supports_effect(&self, _: &str) -> bool {
+                false
+            }
+            fn effects(&self, _: &[effectcraft_render::FxStep], _: &effectcraft_effects::Buf, _: Option<f32>) -> Option<effectcraft_effects::Buf> {
+                None
+            }
+        }
+
+        let mut project = Project::default();
+        project.settings.gpu_acceleration = true;
+        let comp = Comp::new(17, 7, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let id = project.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let mut output = OutputModule::for_format(OutputFormat::WebM);
+        output.channels = Channels::Rgba;
+        let gpu = Mutex::new(Some(Backend::Gpu));
+        let device = Device::default();
+        let job = Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &output,
+            path: "out.webm",
+            expr: None,
+            footage: &NoFootage,
+            accel: Some(&device),
+            nested_switches: true,
+            sink: None,
+            options: crate::JobOptions { renderer: Some(&gpu), ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        let frames = block_on(cx.gop_frames(cx.comp().unwrap(), vec![2, 4, 9], (Channels::Rgba, 17, 7), Input::Rgba8, true));
+        let [Pixels::Vp9Alpha(_, a), Pixels::Rgba(retry), Pixels::Vp9Alpha(_, b)] = &frames[..] else { panic!("expected only one retry") };
+        assert_eq!((a[0], retry[3], b[0]), (2, 128, 9));
+        assert_eq!(device.ended.load(Ordering::Relaxed), frames.len());
     }
 
     /// A bad packed frame must go back through the float converter at the same time.

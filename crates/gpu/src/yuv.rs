@@ -18,12 +18,14 @@ pub(crate) mod lease;
 #[cfg(not(target_arch = "wasm32"))]
 mod surface;
 
+mod movie8;
 mod traffic;
 use traffic::PackedTraffic;
 
 pub(crate) struct YuvPipe {
     bgl: wgpu::BindGroupLayout,
     pipe: wgpu::ComputePipeline,
+    movie8: std::sync::OnceLock<Option<wgpu::ComputePipeline>>,
     #[cfg(not(target_arch = "wasm32"))]
     surface: std::sync::OnceLock<Result<wgpu::ComputePipeline, String>>,
     pool: Arc<Mutex<Pool>>,
@@ -76,6 +78,7 @@ impl YuvPipe {
                 pipe,
                 #[cfg(not(target_arch = "wasm32"))]
                 surface: Default::default(),
+                movie8: Default::default(),
                 pool: Arc::default(),
                 traffic: Mutex::default(),
             }
@@ -386,15 +389,18 @@ pub(crate) struct Pending<'a> {
 impl Pending<'_> {
     pub(crate) fn finish(self) -> Option<Frame420> {
         let l = self.layout;
-        let mut copied = 0;
-        let read = |view: &[u8]| {
+        self.finish_with(|view, copied| {
             Ok(if l.sample == 2 {
-                Frame420::Bits10(l.read_counted(view, &mut copied)?)
+                Frame420::Bits10(l.read_counted(view, copied)?)
             } else {
-                Frame420::Bits8(l.read_counted(view, &mut copied)?)
+                Frame420::Bits8(l.read_counted(view, copied)?)
             })
-        };
-        let result = self.g.read_queued(self.map, read);
+        })
+    }
+
+    fn finish_with<T>(self, read: impl FnOnce(&[u8], &mut u64) -> Result<T, String>) -> Option<T> {
+        let mut copied = 0;
+        let result = self.g.read_queued(self.map, |view| read(view, &mut copied));
         self.pipe.copied(copied);
         let planes = result.map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}")).ok()?;
         self.g.check_health().ok()?;
@@ -527,7 +533,38 @@ fn start_for<'a>(
         Target::Surface => layout.surface_bytes()?,
         _ => layout.size(),
     };
-    let params = parameters(layout, bg, conversion);
+    let pixels = u64::from(w) * u64::from(h);
+    let cells = u64::from(w.div_ceil(2)) * u64::from(h.div_ceil(2));
+    let kernel = MovieKernel {
+        pipe: pipeline,
+        layout,
+        params: parameters(layout, bg, conversion),
+        size,
+        active: (pixels + cells * 2) * u64::from(layout.sample),
+        loads: if conversion.output().codes == Codes420::EightMean { cells * 4 } else { pixels },
+    };
+    submit(e, yp, kernel, target, render)
+}
+
+struct MovieKernel<'a> {
+    pipe: &'a wgpu::ComputePipeline,
+    layout: Layout,
+    params: [u8; 32],
+    size: u64,
+    active: u64,
+    loads: u64,
+}
+
+fn submit<'a>(
+    e: &mut Enc<'a>,
+    yp: &'a YuvPipe,
+    kernel: MovieKernel<'_>,
+    target: Target,
+    render: impl FnOnce(&mut Enc<'a>) -> Option<GpuImage>,
+) -> Option<Pending<'a>> {
+    let g = e.g;
+    let MovieKernel { pipe, layout, params, size, active, loads } = kernel;
+    let (w, h) = (layout.w, layout.h);
     // Abandoned maps can leave the only fitting slot pinned until a poll.
     let (slot, cached) = Slot::reserve_for(&yp.pool, size, target, false).or_else(|| {
         g.poll_readbacks(wgpu::PollType::Poll).ok()?;
@@ -541,13 +578,13 @@ fn start_for<'a>(
     let buffers = Buffers::prepare(&g.device, size, params, cached, target)
         .map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}"))
         .ok()?;
-    let encoder = record(e, yp, &img, layout, &buffers.output, pipeline);
+    let encoder = record(e, yp, &img, layout, &buffers.output, pipe);
     if let Some(staging) = &buffers.staging {
         encoder.copy_buffer_to_buffer(&buffers.output.storage, 0, staging, 0, size);
     }
     e.submit();
     g.check_health().ok()?;
-    yp.submitted(layout, conversion, target, size);
+    yp.submitted(size, active, loads, target);
     // queue_map installs the queue pin independently of the map callback.
     // The reservation also stays live through the host reader's unmap.
     let map = g.queue_map(buffers.mapped_buffer(), Arc::clone(&slot.pin))

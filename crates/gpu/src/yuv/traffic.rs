@@ -4,9 +4,7 @@
 
 use std::sync::PoisonError;
 
-use effectcraft_raster::yuv::Codes420;
-
-use super::{Conversion, Layout, Target, YuvPipe};
+use super::{Target, YuvPipe};
 
 /// Cumulative byte counts for packed movie conversions on one context.
 /// Command bytes reflect submitted work, not measured memory bus traffic.
@@ -43,12 +41,8 @@ impl crate::GpuContext {
 }
 
 impl YuvPipe {
-    pub(super) fn submitted(&self, layout: Layout, conversion: Conversion, target: Target, size: u64) {
+    pub(super) fn submitted(&self, size: u64, active: u64, loads: u64, target: Target) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
-        let pixels = u64::from(layout.w) * u64::from(layout.h);
-        let cells = u64::from(layout.w.div_ceil(2)) * u64::from(layout.h.div_ceil(2));
-        let loads = if conversion.output().codes == Codes420::EightMean { cells * 4 } else { pixels };
-        let active = (pixels + cells * 2) * u64::from(layout.sample);
         t.submissions = t.submissions.saturating_add(1);
         t.texture_reads = t.texture_reads.saturating_add(loads * 16);
         t.storage_writes = t.storage_writes.saturating_add(size);
