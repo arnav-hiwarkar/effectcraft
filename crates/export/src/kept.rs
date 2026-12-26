@@ -123,7 +123,7 @@ impl<'a> Kept<'a> {
             return None;
         }
         Some(Kept {
-            rate_reuse: RateReuse::Groups,
+            rate_reuse: RateReuse::Whole,
             #[cfg(not(target_arch = "wasm32"))]
             revision,
             #[cfg(not(target_arch = "wasm32"))]

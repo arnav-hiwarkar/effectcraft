@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use effectcraft_color::Label;
 use effectcraft_export::render_queue::{Channels, OutputFormat, OutputModule, RateControlMode, RenderSettings, TimeSpan, WebmVideoCodec, sequence_path};
-use effectcraft_export::{ExportError, Job, JobOptions, export};
+use effectcraft_export::{ExportError, Job, JobOptions, export, export_spliced};
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_media::MediaPool;
 use effectcraft_project::{Comp, ItemId, ItemKind, LayerSource, Project, Solid, build};
@@ -71,6 +71,7 @@ fn run(dir: &Path, project: (&Project, ItemId), om: &OutputModule, kept: Option<
 #[derive(Clone, Copy)]
 enum Policy {
     Groups,
+    Default,
     Continuous,
     Even,
 }
@@ -101,7 +102,8 @@ fn run_with_policy(dir: &Path, (p, comp): (&Project, ItemId), om: &OutputModule,
     };
     let block_on = effectcraft_render::passes::block_on;
     let report = match policy {
-        Policy::Groups => export(&job, &mut progress),
+        Policy::Groups => export_spliced(&job, &mut progress),
+        Policy::Default => export(&job, &mut progress),
         Policy::Continuous => block_on(effectcraft_export::export_continuous_async(&job, &mut progress)),
         Policy::Even => block_on(effectcraft_export::export_even_groups_async(&job, &mut progress)),
     }
@@ -205,6 +207,28 @@ fn a_second_export_writes_the_same_file_from_the_first_and_an_edit_costs_its_gro
 }
 
 #[test]
+fn default_export_rejects_mixed_histories_even_when_every_group_is_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (p, comp) = project(dir);
+    let changed = edited(&p, comp);
+    for (name, om) in modules().into_iter().filter(|(_, om)| rated(om)) {
+        let cache = DiskCache::open(dir.join(name), 1 << 30).unwrap();
+        let strict = |p: &Project, cache| run_with_policy(dir, (p, comp), &om, cache, Policy::Default);
+        // Populate matching groups, including the edited middle under a different rate history.
+        let original = run(dir, (&p, comp), &om, Some(&cache)).0;
+        let (_, reused) = run(dir, (&changed, comp), &om, Some(&cache));
+        assert!(reused > 0 && reused < FRAMES, "{name}: mixed seed");
+        let fresh = strict(&changed, None).0;
+        assert_ne!(original, fresh, "{name}: visible edit");
+        assert!(strict(&changed, Some(&cache)) == (fresh.clone(), 0), "{name}: reject cached groups");
+        assert!(strict(&changed, Some(&cache)) == (fresh, FRAMES), "{name}: repeat");
+        assert!(strict(&p, Some(&cache)) == (original.clone(), 0), "{name}: undo");
+        assert!(run_with_policy(dir, (&p, comp), &om, Some(&cache), Policy::Continuous) == (original, FRAMES), "{name}: shared history");
+    }
+}
+
+#[test]
 fn continuous_rate_control_never_combines_independently_cached_groups() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
@@ -289,7 +313,7 @@ fn h264_single_picture_runs_are_presented_inside_the_movie_edit() {
                 nested_switches: true,
                 options: JobOptions { strict_footage: true, kept: cache.as_deref(), ..Default::default() },
             };
-            let report = export(&job, &mut |_| true).unwrap();
+            let report = export_spliced(&job, &mut |_| true).unwrap();
             assert_eq!(report.timing.reused_frames, hits.unwrap_or(0), "{h264_preset:?} {frames} frames");
             if let Some(cache) = &cache {
                 cache.flush();
@@ -391,7 +415,7 @@ fn a_cancelled_export_leaves_whole_pieces_only() {
             nested_switches: true,
             options: JobOptions { strict_footage: true, kept: Some(&cache), ..Default::default() },
         };
-        assert!(matches!(export(&job, &mut |p| p.done < FRAMES / 2), Err(ExportError::Cancelled)), "{name}");
+        assert!(matches!(export_spliced(&job, &mut |p| p.done < FRAMES / 2), Err(ExportError::Cancelled)), "{name}");
         cache.flush();
         let whole = run(dir, (&p, comp), &om, None).0;
         let (after, reused) = run(dir, (&p, comp), &om, Some(&cache));
