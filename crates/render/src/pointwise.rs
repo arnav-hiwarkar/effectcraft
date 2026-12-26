@@ -410,6 +410,58 @@ mod tests {
         }
     }
 
+    /// Each menu choice and switch of an effect that runs by colour, one at a time: where a pixel
+    /// lies and which others there are makes no difference, and its channel table gives its result.
+    #[test]
+    fn no_option_of_a_fused_effect_reads_another_pixel_or_channel() {
+        let mut project = Project::default();
+        project.settings.bit_depth = BitDepth::Bpc8;
+        let pipe = Pipe::of(&project.settings);
+        // (a prime length, so that any step visits every pixel)
+        let n = 251usize;
+        let data: Vec<_> = (0..n)
+            .map(|i| {
+                let a = if i % 5 == 0 { (i % 200 + 30) as u8 } else { 255 };
+                let [r, g, b] = [i * 3, i * 31, i * 57].map(|v| (v % (usize::from(a) + 1)) as u8);
+                effectcraft_raster::expand_u8([r, g, b, a])
+            })
+            .collect();
+        let at = |i: usize| i * 97 % n;
+        for spec in effectcraft_effects::registry() {
+            let accept = conditional(spec.id, false);
+            if !crate::cache::pointwise_effect(spec.id) && accept.is_none() {
+                continue;
+            }
+            let plain: std::collections::HashMap<_, _> = spec.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect();
+            let options = spec.params.iter().flat_map(|p| {
+                let choices: Vec<Value> = match &p.default {
+                    // (past the last one an effect takes its last or its usual one)
+                    Value::Enum(_) => (0..16).map(Value::Enum).collect(),
+                    Value::Bool(on) => vec![Value::Bool(!on)],
+                    _ => vec![],
+                };
+                choices.into_iter().map(move |v| Some((p.id.to_string(), v)))
+            });
+            for option in std::iter::once(None).chain(options) {
+                let mut params = Params { values: plain.clone() };
+                params.values.extend(option.clone());
+                if accept.is_some_and(|accept| !accept(&params)) {
+                    continue;
+                }
+                let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [n as f64, 1.0], seed: 0, adjustment: false, env: Default::default() };
+                let steps = [FxStep { spec, ctx }];
+                let whole = evaluate(pipe, &steps, data.clone());
+                let mixed = evaluate(pipe, &steps, (0..n).map(|i| data[at(i)]).collect());
+                assert!((0..n).all(|i| mixed[i] == whole[at(i)]), "{} {option:?}: in another order", spec.id);
+                assert!(evaluate(pipe, &steps, data[..40].to_vec()) == whole[..40], "{} {option:?}: without the others", spec.id);
+                if let Some(table) = Channels::new(pipe, &steps, 8192, &[]) {
+                    let same = data.iter().zip(&whole).filter(|(p, _)| p[3] == 1.0).all(|(p, q)| table.get(*p) == Some(*q));
+                    assert!(same, "{} {option:?}: by channel", spec.id);
+                }
+            }
+        }
+    }
+
     #[test]
     fn channel_stack_matches_individual_effects_with_alpha_and_off_grid_inputs() {
         let settings = [
