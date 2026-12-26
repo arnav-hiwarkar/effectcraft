@@ -47,9 +47,9 @@ use effectcraft_raster::Image;
 
 use crate::reads::ReadFiles;
 
-mod entry_files;
 #[cfg(test)]
 mod encoded_tests;
+mod entry_files;
 pub use entry_files::{EntryFile, EntryFiles, EntryStamp};
 
 /// File format version (part of the folder layout).
@@ -171,8 +171,9 @@ const FORMAT_LAYER_FILES: u8 = 7;
 /// Plane entries: their source file ([`EntryFiles`]), then one named plane ([`encode_plane_after`]).
 /// (5, several `f32` planes per entry, reads as a miss and is deleted.)
 const FORMAT_PLANES_FILES: u8 = 6;
-/// Encoded entries: their source files ([`EntryFiles`]), then the piece ([`encode_unit`]).
-const FORMAT_ENCODED_FILES: u8 = 8;
+/// Encoded entries: source files, the lookup key and the piece ([`encode_unit`]).
+/// Format 8 did not bind the piece to its key.
+const FORMAT_ENCODED_FILES: u8 = 10;
 
 /// The most plane bytes one queued write of decoded footage channels holds
 /// ([`DiskCache::put_planes`]).
@@ -415,7 +416,14 @@ impl Payload {
                     }
                 }
             }
-            Payload::Encoded(unit, files) => one(key, &|| with_files(&files, encode_unit(&unit))),
+            Payload::Encoded(unit, files) => one(key, &|| {
+                let piece = encode_unit(&unit);
+                let mut payload = Vec::with_capacity(piece.len() + 80);
+                files.encode(&mut payload);
+                payload.extend_from_slice(&key.to_le_bytes());
+                payload.extend_from_slice(&piece);
+                payload
+            }),
             Payload::Lz4(raw) => one(key, &|| lz4_flex::compress_prepend_size(&raw)),
         }
     }
@@ -2165,7 +2173,7 @@ impl DiskCache {
     /// A piece of an exported stream whose source files are unchanged, as
     /// [`DiskCache::get_checked`].
     pub fn get_encoded(&self, key: u128) -> Option<EncodedUnit> {
-        self.get_checked(Kind::Encoded, key, FORMAT_ENCODED_FILES, None, decode_unit).map(|(unit, _)| unit)
+        self.get_checked(Kind::Encoded, key, FORMAT_ENCODED_FILES, None, |body| decode_unit(body.strip_prefix(&key.to_le_bytes())?)).map(|(unit, _)| unit)
     }
 
     /// Queue a piece of an exported stream for writing with the source files its pictures were
