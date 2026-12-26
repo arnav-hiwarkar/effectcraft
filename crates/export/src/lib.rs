@@ -99,6 +99,7 @@ use effectcraft_render::{ExprHost, FootageSource};
 
 pub use effectcraft_project::render_queue;
 pub use effectcraft_project::render_queue::StorageQuota;
+pub use encode::fragment::{FragmentStream, FragmentedMp4};
 pub use hardware::{HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, av1_sample_is_key};
 pub use intermediate::ProResIntermediate;
 pub use out::{Sink, SinkBudget};
@@ -166,6 +167,9 @@ pub struct Job<'a> {
 /// Job options beyond the Render Settings and Output Module.
 #[derive(Default)]
 pub struct JobOptions<'a> {
+    /// Opt in to bounded, forward-only video MP4 fragments with optional
+    /// early delivery. The default remains a progressive, seekable movie.
+    pub fragmented_mp4: Option<FragmentedMp4<'a>>,
     /// Stop when neither the continuous vector nor its fallback produced a frame, or a
     /// required movie (footage or proxy) could not be opened or decoded.
     pub strict_footage: bool,
@@ -516,6 +520,7 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
     let plan = ExportPlan::resolve(comp, cx.settings, cx.output, cx.project.settings.bit_depth);
     plan.validate_channels()?;
     let total = plan.frames();
+    encode::fragment::validate(cx.job, total)?;
     let mut st = State { t0, total, done: 0, progress, vector_failure: &cx.vector_failure };
     st.advance(0)?;
     let (w, h) = plan.coded_size();

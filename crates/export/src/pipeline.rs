@@ -870,6 +870,9 @@ impl<'a> Cx<'a> {
                 format!("{}, intermediate passthrough ({method})", self.job.output.effective_prores_profile().label())
             } else {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
+                if frames > 0 && self.job.options.fragmented_mp4.is_some() {
+                    label.push_str(", fragmented MP4");
+                }
                 if frames > 0 && reused_frames == frames && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
                     label.push_str(", complete cached software video reused");
                 }

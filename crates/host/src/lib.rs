@@ -163,7 +163,7 @@ impl FileExporter {
         sink_budget: Option<&'a effectcraft_export::SinkBudget>,
         hardware: Option<&'a dyn effectcraft_export::HardwareVideo>,
     ) -> effectcraft_export::Job<'a> {
-        effectcraft_export::Job {
+        let mut file = effectcraft_export::Job {
             project: job.project,
             footage: job.footage,
             expr: job.expr,
@@ -174,6 +174,7 @@ impl FileExporter {
             path: job.path,
             sink: self.sink.as_deref(),
             options: effectcraft_export::JobOptions {
+                fragmented_mp4: None,
                 strict_footage: job.strict_footage,
                 stop: job.stop,
                 log: job.item.log,
@@ -195,7 +196,17 @@ impl FileExporter {
                 hardware,
             },
             nested_switches: job.nested_switches,
+        };
+        if !cfg!(target_arch = "wasm32")
+            && !job.staged_timeline
+            && file.sink.is_none()
+            && matches!(file.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
+            && std::env::var("EFFECTCRAFT_FRAGMENTED_MP4").is_ok_and(|v| v == "1")
+            && !effectcraft_export::wants_audio(&file)
+        {
+            file.options.fragmented_mp4 = Some(Default::default());
         }
+        file
     }
 
     fn export_with<'a>(

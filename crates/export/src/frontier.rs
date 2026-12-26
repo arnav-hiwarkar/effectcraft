@@ -330,6 +330,9 @@ fn invalid(reason: &str) -> ExportError {
 
 fn preflight(pass: &Pass<'_>, delivery: &Job<'_>) -> crate::Result<PathBuf> {
     let job = &pass.job;
+    if job.options.fragmented_mp4.is_some_and(|mode| mode.stream.is_some()) {
+        return Err(invalid("deadline candidates cannot publish provisional MP4 streams"));
+    }
     if pass.estimate.is_zero() {
         return Err(invalid("a complete movie needs a positive time estimate"));
     }

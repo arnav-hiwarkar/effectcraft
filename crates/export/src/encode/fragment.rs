@@ -1,0 +1,192 @@
+//! Progressive MP4/MOV remains the default. Fragmentation changes the
+//! container only, after encoder selection, cache replay and track edits.
+use std::io::{self, Seek, Write};
+
+use craft_media::isobmff::{Error, FragmentedWriter, Mp4Writer, Result, TrackConfig, WriteSample, WriterOptions};
+
+use crate::{ExportError, Job, OutputFormat, wants_audio};
+
+/// Optional early access to a fragmented MP4, alongside the ordinary final
+/// destination. The exporter calls these methods serially with backpressure.
+/// Bytes are provisional until the entire export succeeds. A failure aborts
+/// the staged file. Discard any uncommitted tail before retrying. Each new
+/// export emits the initialization segment and starts at sample zero again.
+pub trait FragmentStream: Send + Sync {
+    /// Accept all bytes or fail. One callback can be less than a box.
+    fn bytes(&self, data: &[u8]) -> io::Result<()>;
+
+    /// The initialization segment (zero) or a complete media fragment has
+    /// arrived. The count is cumulative in decode order. A continuation
+    /// fragment can require earlier pictures for independent decoding.
+    fn checkpoint(&self, samples: u64) -> io::Result<()>;
+}
+
+/// Enable forward-only MP4 muxing. Leave `stream` unset for file output
+/// alone. Existing whole-file sinks retain their usual delivery semantics.
+#[derive(Clone, Copy, Default)]
+pub struct FragmentedMp4<'a> {
+    pub stream: Option<&'a dyn FragmentStream>,
+}
+
+pub(crate) fn validate(job: &Job, total: u64) -> crate::Result<()> {
+    if job.options.fragmented_mp4.is_none() {
+        return Ok(());
+    }
+    if !matches!(job.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1) || job.options.staged_timeline {
+        return Err(ExportError::Unsupported("Fragmented delivery requires an MP4 export outside timeline staging".into()));
+    }
+    // The pinned fragmented writer omits roll groups. Do not lose the
+    // AAC priming contract or silently discard a requested audio track.
+    if wants_audio(job) {
+        return Err(ExportError::Unsupported("Fragmented MP4 requires video only. Use progressive MP4 for AAC audio".into()));
+    }
+    if !(1..=u64::from(u32::MAX)).contains(&total) {
+        return Err(ExportError::Unsupported("Frame count outside the fragmented MP4 sequence range".into()));
+    }
+    Ok(())
+}
+
+// craft-media retains one copy of each pending sample and builds two moof
+// tables at flush. Bound descriptors separately from compressed payload.
+const PAYLOAD: usize = 16 << 20;
+const SAMPLES: usize = 120;
+
+struct Forward<'a, W> {
+    out: W,
+    stream: Option<&'a dyn FragmentStream>,
+}
+
+impl<W: Write> Write for Forward<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.out.write(bytes)?;
+        if n != 0
+            && let Some(stream) = self.stream
+        {
+            // The file already accepted this prefix. Even Interrupted from
+            // the observer must be terminal or write_all duplicates it.
+            stream.bytes(&bytes[..n]).map_err(io::Error::other)?;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+struct Fragments<'a, W: Write> {
+    writer: FragmentedWriter<Forward<'a, W>>,
+    stream: Option<&'a dyn FragmentStream>,
+    expected: u64,
+    seen: u64,
+    pending: usize,
+    bytes: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    _permit: Option<crate::credits::Permit>,
+}
+
+impl<W: Write> Fragments<'_, W> {
+    fn flush(&mut self) -> Result<()> {
+        self.writer.flush_fragment()?;
+        if let Some(stream) = self.stream {
+            stream.checkpoint(self.seen)?;
+        }
+        self.pending = 0;
+        self.bytes = 0;
+        Ok(())
+    }
+
+    fn push(&mut self, track: usize, sample: WriteSample<'_>) -> Result<()> {
+        if self.seen >= self.expected || sample.duration == 0 || sample.data.is_empty() || (self.seen == 0 && !sample.is_sync) {
+            return Err(Error::Mux("invalid fragmented MP4 video sample or count".into()));
+        }
+        let bytes = sample.data.len();
+        if bytes > PAYLOAD {
+            return Err(Error::TooLarge("fragmented MP4 sample exceeds 16 MiB"));
+        }
+        if self.pending != 0 && (sample.is_sync || bytes > PAYLOAD - self.bytes) {
+            self.flush()?;
+        }
+        self.writer.write_sample(track, sample)?;
+        self.seen += 1;
+        self.pending += 1;
+        self.bytes += bytes;
+        if self.seen == 1 || self.pending == SAMPLES || self.bytes == PAYLOAD {
+            self.flush()?;
+        }
+        Ok(())
+    }
+}
+
+enum Layout<'a, W: Write + Seek> {
+    Progressive(Mp4Writer<W>),
+    Fragmented(Box<Fragments<'a, W>>),
+}
+
+pub(super) struct Mux<'a, W: Write + Seek>(Layout<'a, W>);
+
+impl<'a, W: Write + Seek> Mux<'a, W> {
+    pub(super) fn new(out: W, mut opts: WriterOptions, layout: Option<FragmentedMp4<'a>>, expected: u64) -> Result<Self> {
+        let Some(FragmentedMp4 { stream }) = layout else {
+            return Mp4Writer::new(out, opts).map(|writer| Self(Layout::Progressive(writer)));
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let permit = if crate::credits::enabled() {
+            Some(crate::credits::try_acquire(crate::credits::Stage::Mux, PAYLOAD + (64 << 10)).ok_or(Error::TooLarge("fragment mux credits unavailable"))?)
+        } else {
+            None
+        };
+        opts.compatible_brands.push(*b"iso6");
+        Ok(Self(Layout::Fragmented(Box::new(Fragments {
+            writer: FragmentedWriter::new(Forward { out, stream }, opts),
+            stream,
+            expected,
+            seen: 0,
+            pending: 0,
+            bytes: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            _permit: permit,
+        }))))
+    }
+
+    pub(super) fn add_track(&mut self, cfg: TrackConfig) -> Result<usize> {
+        match &mut self.0 {
+            Layout::Progressive(writer) => writer.add_track(cfg),
+            Layout::Fragmented(f) => {
+                let track = f.writer.add_track(cfg)?;
+                // Publish the empty sample tables and mvex immediately.
+                f.flush()?;
+                Ok(track)
+            }
+        }
+    }
+
+    pub(super) fn audio(&mut self) -> crate::Result<&mut Mp4Writer<W>> {
+        match &mut self.0 {
+            Layout::Progressive(writer) => Ok(writer),
+            Layout::Fragmented(_) => Err(ExportError::Unsupported("Fragmented MP4 cannot carry AAC roll groups".into())),
+        }
+    }
+
+    pub(super) fn write_sample(&mut self, track: usize, sample: WriteSample<'_>) -> Result<()> {
+        match &mut self.0 {
+            Layout::Progressive(writer) => writer.write_sample(track, sample),
+            Layout::Fragmented(f) => f.push(track, sample),
+        }
+    }
+
+    pub(super) fn finish(self) -> Result<W> {
+        match self.0 {
+            Layout::Progressive(writer) => writer.finish(),
+            Layout::Fragmented(mut f) => {
+                if f.seen != f.expected {
+                    return Err(Error::Mux("incomplete fragmented MP4 video".into()));
+                }
+                if f.pending != 0 {
+                    f.flush()?;
+                }
+                Ok(f.writer.finish()?.out)
+            }
+        }
+    }
+}
