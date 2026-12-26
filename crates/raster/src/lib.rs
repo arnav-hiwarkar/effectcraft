@@ -750,6 +750,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn crop_keeps_pixel_bits_and_transparent_padding_on_each_side() {
+        let mut img = Image::new(7, 5);
+        for (i, pixel) in img.data.iter_mut().enumerate() {
+            *pixel = [i as f32 - 1.0, -0.0, f32::from_bits(0x7fc00003), (i % 3) as f32 * 0.5];
+        }
+        for (x, y, w, h) in [
+            (0, 1, 7, 3),
+            (3, 1, 3, 4),
+            (-2, 3, 11, 3),
+            (5, -1, 4, 8),
+            (i64::MAX, i64::MIN, 3, 2),
+            (1, 1, 0, 3),
+            (0, 0, 5, 0),
+        ] {
+            let result = img.crop(x, y, w, h);
+            assert_eq!((result.width, result.height), (w, h));
+            for j in 0..h {
+                for i in 0..w {
+                    let expected = img.get(x.saturating_add(i64::from(i)), y.saturating_add(i64::from(j)));
+                    assert_eq!(result.data[result.idx(i, j)].map(f32::to_bits), expected.map(f32::to_bits));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn signed_crop_intersections_match_individual_samples() {
         let mut source = Image::new(9, 7);
         for (i, px) in source.data.iter_mut().enumerate() {
@@ -772,32 +798,6 @@ mod tests {
                 for col in 0..w {
                     let expected = source.get(x.saturating_add(i64::from(col)), y.saturating_add(i64::from(row)));
                     assert_eq!(owned.data[owned.idx(col, row)], expected);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn crop_keeps_pixel_bits_and_transparent_padding_on_each_side() {
-        let mut img = Image::new(7, 5);
-        for (i, pixel) in img.data.iter_mut().enumerate() {
-            *pixel = [i as f32 - 1.0, -0.0, f32::from_bits(0x7fc00003), (i % 3) as f32 * 0.5];
-        }
-        for (x, y, w, h) in [
-            (0, 1, 7, 3),
-            (3, 1, 3, 4),
-            (-2, 3, 11, 3),
-            (5, -1, 4, 8),
-            (i64::MAX, i64::MIN, 3, 2),
-            (1, 1, 0, 3),
-            (0, 0, 5, 0),
-        ] {
-            let result = img.crop(x, y, w, h);
-            assert_eq!((result.width, result.height), (w, h));
-            for j in 0..h {
-                for i in 0..w {
-                    let expected = img.get(x.saturating_add(i64::from(i)), y.saturating_add(i64::from(j)));
-                    assert_eq!(result.data[result.idx(i, j)].map(f32::to_bits), expected.map(f32::to_bits));
                 }
             }
         }

@@ -891,6 +891,7 @@ pub struct GpuContext {
     dummy_tex: wgpu::TextureView,
     dummy_buf: wgpu::Buffer,
     pub(crate) damage: Option<Mutex<Option<Arc<crate::damage::Frame>>>>,
+    pub(crate) damage_export_only: bool,
     uploads: Mutex<Uploads>,
     pub(crate) lut_tables: Mutex<crate::fx_lut::ResidentTables>,
     /// Uploaded footage pictures, shared by the layers that show them (see [`crate::upload`]).
@@ -1213,6 +1214,9 @@ impl GpuContext {
         let pool_budget = if memcap.cap() > 0 { POOL_BUDGET.min((memcap.cap() / 4) as usize) } else { 0 };
         let metal = metal::WorkingSet::for_adapter(&info, memcap.cap());
         let pool = Arc::new(Mutex::new(Pool { metal, queue: Some(queue.clone()), budget: pool_budget, ..Default::default() }));
+        // Native exports can use the submitted stack automatically. An
+        // explicit 1 also enables preview reuse, any other value opts out.
+        let damage = std::env::var_os("EFFECTCRAFT_GPU_DAMAGE");
         Ok(GpuContext {
             device,
             queue,
@@ -1242,7 +1246,8 @@ impl GpuContext {
             staging: Default::default(),
             transfers: Default::default(),
             ahead: Default::default(),
-            damage: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_DAMAGE").is_ok_and(|v| v == "1")).then(Default::default),
+            damage: (!cfg!(target_arch = "wasm32") && damage.as_ref().is_none_or(|v| v == "1")).then(Default::default),
+            damage_export_only: damage.is_none(),
             zeros: Default::default(),
             adv3d: std::sync::OnceLock::new(),
             yuv: std::sync::OnceLock::new(),
@@ -1844,6 +1849,7 @@ impl GpuContext {
             transfers: Default::default(),
             ahead: Default::default(),
             damage: None,
+            damage_export_only: false,
             zeros: Default::default(),
             adv3d: std::sync::OnceLock::new(),
             adv3d_raster: self.adv3d_raster,

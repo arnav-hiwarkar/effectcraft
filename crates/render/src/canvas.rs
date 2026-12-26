@@ -381,7 +381,7 @@ impl Canvas {
             return effectcraft_raster::warp::draw_warps_region(self.waiting, origin, (w, h));
         };
         if !self.waiting.is_empty() {
-            effectcraft_raster::warp::draw_warps_at(&mut part, origin, &self.waiting);
+            draw_warps_at(&mut part, origin, &self.waiting);
         }
         part
     }

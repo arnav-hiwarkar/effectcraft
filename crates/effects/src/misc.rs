@@ -49,8 +49,6 @@ fn box_kernel(params: &crate::Params, scale: f64) -> (usize, f32, usize) {
     if !radius.is_finite() {
         return (0, 0.0, 0);
     }
-    // Bound the raster kernel width 2r + 1. Take the fraction before
-    // saturating to the platform index range.
     let r = (radius.floor() as usize).min(usize::MAX / 2);
     let frac = radius.fract() as f32;
     let it = params.f("iterations").round().clamp(1.0, 50.0) as usize;
@@ -161,7 +159,9 @@ pub fn blur_reach_xy(id: &str, params: &crate::Params, scale: f64) -> Option<[u3
         if !scale.is_finite() || scale <= 0.0 {
             return None;
         }
-        return effectcraft_raster::directional_reach(params.f("direction"), params.f("length") * scale).filter(|r| !r.contains(&u32::MAX));
+        let reach = effectcraft_raster::directional_reach(params.f("direction"), params.f("length") * scale)?;
+        // Saturated raster margins are safe only for whole-image work.
+        return (!reach.contains(&u32::MAX)).then_some(reach);
     }
     let radius = blur_reach(id, params, scale)?;
     let (x, y) = dims_xy(params.e("dimensions"));
@@ -1190,21 +1190,6 @@ mod tests {
     }
 
     #[test]
-    fn directional_halo_follows_the_scaled_segment_and_declines_overflow() {
-        let mut params = crate::Params::default();
-        let id = "ec.blur.directional";
-        params.values.insert("length".into(), num(77.25));
-        params.values.insert("direction".into(), num(0.0));
-        let [x, y] = blur_reach_xy(id, &params, 0.5).unwrap();
-        assert!(x < y && f64::from(y) >= 77.25 / 4.0);
-        params.values.insert("direction".into(), num(90.0));
-        let [x, y] = blur_reach_xy(id, &params, 0.5).unwrap();
-        assert!(x > y && f64::from(x) >= 77.25 / 4.0);
-        params.values.insert("length".into(), num(2.0 * f64::from(u32::MAX)));
-        assert!(blur_reach_xy(id, &params, 1.0).is_none());
-    }
-
-    #[test]
     fn invalid_blur_inputs_cannot_authorize_a_partial_backdrop() {
         for (id, key) in [("ec.blur.gaussian", "blurriness"), ("ec.blur.fastbox", "radius"), ("ec.blur.fastbox", "iterations")] {
             let mut params = crate::Params::default();
@@ -1232,6 +1217,21 @@ mod tests {
             assert_eq!(out.offset, [f64::from(out.img.width - w) / 2.0, f64::from(out.img.height - 1) / 2.0]);
             assert!(out.img.data.iter().flatten().all(|v| v.is_finite()));
         }
+    }
+
+    #[test]
+    fn directional_halo_follows_the_scaled_segment_and_declines_overflow() {
+        let mut params = crate::Params::default();
+        let id = "ec.blur.directional";
+        params.values.insert("length".into(), num(77.25));
+        params.values.insert("direction".into(), num(0.0));
+        let [x, y] = blur_reach_xy(id, &params, 0.5).unwrap();
+        assert!(x < y && f64::from(y) >= 77.25 / 4.0);
+        params.values.insert("direction".into(), num(90.0));
+        let [x, y] = blur_reach_xy(id, &params, 0.5).unwrap();
+        assert!(x > y && f64::from(x) >= 77.25 / 4.0);
+        params.values.insert("length".into(), num(2.0 * f64::from(u32::MAX)));
+        assert!(blur_reach_xy(id, &params, 1.0).is_none());
     }
 
     /// White left half, black right half (one vertical edge at x = 20).
