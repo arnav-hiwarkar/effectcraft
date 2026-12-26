@@ -824,40 +824,70 @@ mod tests {
     #[test]
     fn only_recycle_released_iosurfaces_under_pressure() {
         for codec in [VtCodec::H264, VtCodec::HevcMain10] {
-            let mut config = Launch::Legacy(None).probe(codec).unwrap();
-            (config.width, config.height) = (128, 72);
-            let attrs = source_attributes(config);
-            let mut raw = std::ptr::null_mut();
-            // SAFETY: the attributes contain the same CF types used to create a session.
-            // The out-pointer stays writable throughout pool creation.
-            let status = unsafe { CVPixelBufferPool::create(None, None, Some(attrs.as_ref()), NonNull::from(&mut raw)) };
-            assert_eq!(status, 0);
-            // SAFETY: a successful Create returns a retained pool.
-            let pool = unsafe { CFRetained::from_raw(NonNull::new(raw).unwrap()) };
-            let queue = Queue::parse(Some("1")).unwrap();
-            let limit = pool_limit(queue.threshold().unwrap());
-            let take = || pooled_buffer(&pool, Some(&limit));
-            let id = |buffer: &CVImageBuffer| CVPixelBufferGetIOSurface(Some(buffer)).unwrap().id();
-            let held = take().unwrap().unwrap();
-            let next = take().unwrap().unwrap();
-            let free_id = id(&next);
-            assert_ne!(id(&held), free_id);
-            assert!(take().unwrap().is_none());
-            let mut next = Some(next);
-            let recycled = acquire(
-                0..1,
-                take,
-                || 0,
-                |_| {
-                    drop(next.take().unwrap());
-                    Ok(())
-                },
-            )
-            .unwrap();
-            assert_eq!(id(&recycled), free_id);
-            fill(&recycled, config, Some(Input::Planar(Picture::from(config).grey()))).unwrap();
-            assert!(take().unwrap().is_none());
-            assert_ne!(id(&held), id(&recycled));
+            for (width, height) in [(128, 72), (3840, 2160)] {
+                exercise_pool(codec, width, height);
+            }
         }
+    }
+
+    fn exercise_pool(codec: VtCodec, width: u32, height: u32) {
+        let mut config = Launch::Legacy(None).probe(codec).unwrap();
+        (config.width, config.height) = (width, height);
+        let attrs = source_attributes(config);
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the attributes contain the same CF types used to create a session.
+        // The out-pointer stays writable throughout pool creation.
+        let status = unsafe { CVPixelBufferPool::create(None, None, Some(attrs.as_ref()), NonNull::from(&mut raw)) };
+        assert_eq!(status, 0);
+        // SAFETY: a successful Create returns a retained pool.
+        let pool = unsafe { CFRetained::from_raw(NonNull::new(raw).unwrap()) };
+        let queue = Queue::parse(Some("1")).unwrap();
+        let limit = pool_limit(queue.threshold().unwrap());
+        let take = || pooled_buffer(&pool, Some(&limit));
+        let id = |buffer: &CVImageBuffer| CVPixelBufferGetIOSurface(Some(buffer)).unwrap().id();
+        let held = take().unwrap().unwrap();
+        let next = take().unwrap().unwrap();
+        let free_id = id(&next);
+        assert_ne!(id(&held), free_id);
+        assert!(take().unwrap().is_none());
+        let mut next = Some(next);
+        let recycled = acquire(
+            0..1,
+            take,
+            || 0,
+            |_| {
+                drop(next.take().unwrap());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(id(&recycled), free_id);
+        fill(&recycled, config, Some(Input::Planar(Picture::from(config).grey()))).unwrap();
+        assert!(take().unwrap().is_none());
+        assert_ne!(id(&held), id(&recycled));
+
+        // A third source lets us simulate a retained surface plus two
+        // pending inputs. Only the older input may be recycled.
+        let limit = pool_limit(Queue::parse(Some("2")).unwrap().threshold().unwrap());
+        let take = || pooled_buffer(&pool, Some(&limit));
+        let younger = take().unwrap().unwrap();
+        let mut oldest = Some(recycled);
+        let fresh = acquire(
+            8..10,
+            take,
+            || 0,
+            |until| {
+                assert_eq!(until, Some(8));
+                drop(oldest.take().unwrap());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(oldest.is_none());
+        assert_eq!(id(&fresh), free_id);
+        assert_ne!(id(&fresh), id(&younger));
+        assert_ne!(id(&fresh), id(&held));
+        assert!(take().unwrap().is_none());
+        eprintln!("CoreVideo {codec:?} {width}x{height} recycled only the released surface");
     }
 }

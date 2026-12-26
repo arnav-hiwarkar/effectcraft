@@ -157,9 +157,21 @@ The experiment requires a session pool with IOSurface backing. CoreVideo
 can recycle a buffer once its owners release it. The helper requests a
 fresh allocation only below a threshold of depth plus one. If the pool
 refuses because it reached the threshold and pictures are outstanding,
-the helper drains once and retries once. Persistent exhaustion fails the
-job. Frame zero still has to supply the announced configuration. Check
-hardware acceptance and final sample totals, including the flush.
+the helper first checks for callbacks already queued. If at least two
+callbacks are missing, it requests completion through the oldest missing
+picture and retries. If that is insufficient, or there is no younger
+picture to keep in flight, it completes all outstanding work and retries
+once. Persistent exhaustion fails the job. A driver that holds every
+surface until full completion can make this extra call a net loss.
+
+For an exact match on the first validated open in this mode, the verified
+hello trial also supplies the configuration record. Other opens still run
+a disposable trial. The helper retains only the record bytes. Every live
+stream gets a new compression session and independent property readback.
+The first live picture must be an IDR matching the announced configuration.
+Each batch, including the final drain, must cover consecutive input times
+with equal presentation and decode timestamps. A synchronous drop, missing
+tail, duplicate packet or second flush fails the job.
 
 A depth of 8 allows nine sources during submission. At 3840×2160 their
 active planes alone occupy about 112 MB for NV12 or 224 MB for P010.
