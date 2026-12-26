@@ -186,6 +186,7 @@ pub struct BridgeReceipt {
     /// Optional operator-selected speed trial. Effective settings are unknown.
     pub requested_intel: Option<String>,
     requested_mode: Option<String>,
+    probe_inputs: Option<u32>,
     requested_rate: BridgeRate,
     cqp_probe: Option<[String; 3]>,
 }
@@ -857,7 +858,7 @@ impl<'a> VideoHelper<'a> {
 
     // Only cache an actual open refusal after cancel and close succeeded.
     // Local budget, resource and protocol failures must be retried live.
-    fn open_reply_error(&mut self, job: u64, verdict: Verdict, plan: Option<u64>) -> Result<(), VideoError> {
+    fn open_reply_error(&mut self, job: u64, verdict: Verdict, plan: Option<blocklist::ProbeTicket>) -> Result<(), VideoError> {
         let result = self.unexpected(job, verdict);
         if let Some(plan) = plan
             && matches!(result, Err(VideoError::Job { code: ErrorCode::Unsupported, .. }))
@@ -951,9 +952,18 @@ impl<'a> VideoHelper<'a> {
                         };
                     }
                     if let Some(trial) = &mut self.vt
-                        && let Err(why) = trial.observe(&verdict, &receipt)
+                        && let Err(rejection) = trial.observe(&verdict, &receipt)
                     {
-                        return Err(self.broke(why.into()));
+                        match rejection {
+                            vt::Rejection::Protocol(why) => return Err(self.broke(why.into())),
+                            vt::Rejection::Budget(why) => {
+                                // A valid encode can miss a calibration. Retire
+                                // queued work without charging a device crash.
+                                self.check_stop()?;
+                                self.stop(false);
+                                return Err(VideoError::Job { code: ErrorCode::Encoder, message: why.into() });
+                            }
+                        }
                     }
                     return Ok(Some(verdict));
                 }

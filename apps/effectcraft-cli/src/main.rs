@@ -173,7 +173,9 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            For pipelined QSV add -vbr or -cqp to qsv-lp1..7 or qsv-std1..7.
                                            AMF accepts amf-speed, amf-balanced or amf-quality with the same
                                            suffixes. VBR needs a bitrate. CQP needs HEVC quality. Both keep
-                                           the 5% guard and require a live probe. See docs/tessera/amf-qsv.md.
+                                           the 5% guard and require a live probe. Insert clone- before the
+                                           preset (qsv-clone-lp7-cqp or amf-clone-speed-vbr) to send one
+                                           black frame for preroll. See docs/tessera/amf-qsv.md.
                                            --disk-cache: keep rendered layers and encoded frames in DIR, so
                                            the next render can reuse unchanged pictures. Bitrate-controlled
                                            video (including H.264) is reused only as a complete stream.
@@ -1209,7 +1211,8 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
     if !args.flag("--queue") {
         let Some(out) = args.opt("--out") else { return usage_err("render: --out FILE is required (or --queue)") };
         let out = &from_cwd(out)?;
-        let mut p = json!({"output": out});
+        // Keep the saved queue out of the render in the same edit that adds our item.
+        let mut p = json!({"output": out, "unqueueExisting": true});
         if let Some(c) = args.opt("--comp") {
             p["comp"] = json!(c);
         }
@@ -1265,10 +1268,6 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
             if let Some(v) = args.num(flag)? {
                 p[key] = json!(v);
             }
-        }
-        // Render exactly this item: unqueue whatever the project's queue already holds.
-        for k in 0..s.project.render_queue.len() {
-            let _ = s.execute("renderQueue.setRender", json!({"index": k + 1, "render": false}));
         }
         let r = s.execute("renderQueue.add", p).map_err(err)?;
         #[cfg(unix)]

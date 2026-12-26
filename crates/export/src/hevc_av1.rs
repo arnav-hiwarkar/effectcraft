@@ -263,9 +263,13 @@ impl VideoEncoder for Hevc<'_> {
     fn input(&self, depth: BitDepth) -> Input {
         if self.bits == 10 && depth != BitDepth::Bpc8 { Input::Main10 { share_with_gop: self.gop.is_some() } } else { Input::Yuv420(planes_of(self.bits)) }
     }
-    fn repeatable_interval(&self) -> Option<u32> {
+    fn repeatable_interval(&self, depth: BitDepth) -> Option<u32> {
         let cfg = self.enc.config();
-        (self.bits == 8 && matches!(cfg.rate, craft_video::hevc::RateControl::ConstantQp(_))).then_some(cfg.keyint)
+        // The exact pose proof covers the byte renderer. Main10 widens
+        // those same colours deterministically. A deep render instead
+        // converts float pixels directly and needs its own proof.
+        let covered = self.bits == 8 || (self.bits == 10 && depth == BitDepth::Bpc8);
+        (covered && matches!(cfg.rate, craft_video::hevc::RateControl::ConstantQp(_))).then_some(cfg.keyint)
     }
     fn single_gop(&mut self, keyint: u64) {
         // The cache interval comes from the effective encoder configuration.
@@ -371,7 +375,7 @@ impl Av1 {
 
     pub(crate) fn for_job(job: &crate::Cx<'_>, w: u32, h: u32, rate: FrameRate, codes: Codes) -> Result<Self> {
         let mut av1 = Self::new(w, h, rate, job.output, codes)?;
-        if !cfg!(target_arch = "wasm32") && job.kept.is_none() && std::env::var("EFFECTCRAFT_AV1_HOLDS").as_deref() == Ok("1") {
+        if job.av1_holds() {
             av1.hold = hold::Hold::new(&av1.enc, job.options.cache_budget);
         }
         Ok(av1)

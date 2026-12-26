@@ -35,16 +35,27 @@ impl Cx<'_> {
                 return None;
             }
             let t = time(k)?;
+            let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
             let picture = if let Some((before, Frame420::Bits8(old))) = reference
                 && let Some(rect) = renderer.shape_damage(self.job.comp, before, t, movers)
             {
-                let part = renderer.comp_region_packed(self.job.comp, t, rect, pack);
+                let part = self.drawn_noting(k, &renderer, |r| r.comp_region_packed(self.job.comp, t, rect, pack));
+                // The rest of the picture comes from the one held.
+                if let Some(kept) = self.kept.get() {
+                    match (kept.files(k), previous.as_ref().and_then(|p| p.files.as_ref())) {
+                        (Some(mut files), Some(before)) => {
+                            files.extend(before);
+                            kept.note(k, files);
+                        }
+                        _ => kept.forget(k),
+                    }
+                }
                 let patched = patch_420_8(old, &part, rect, w)?;
                 let drawn = u64::from(rect.x1 - rect.x0) * u64::from(rect.y1 - rect.y0);
                 log::debug!(target: "effectcraft_export", "Card frame {k} redrew {drawn} of {} pixels", u64::from(w) * u64::from(h));
                 Frame420::Bits8(patched)
             } else {
-                let rgba = renderer.comp_frame_cpu_packed(self.job.comp, t, pack);
+                let rgba = self.drawn_noting(k, &renderer, |r| r.comp_frame_cpu_packed(self.job.comp, t, pack));
                 to.convert(&rgba, w as usize, h as usize)
             };
             picture.fits(w, h).then(|| Pixels::Held420(Arc::new(picture)))
@@ -57,7 +68,8 @@ impl Cx<'_> {
         // Advance once per pass, never between concurrent draws. The next
         // pass may be reversed, discontiguous or on the other side of a cut.
         let Pixels::Held420(picture) = pictures.first()? else { return None };
-        let retained = GopHold::retain(first, to, picture, self.options.cache_budget);
+        let files = self.kept.get().and_then(|kept| kept.files(first));
+        let retained = GopHold::retain(first, to, picture, files, self.options.cache_budget);
         *slot() = retained;
         Some(pictures)
     }

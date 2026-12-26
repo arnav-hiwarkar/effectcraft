@@ -63,7 +63,7 @@ impl CqEvidence {
 // receipt first with typed deserialization so duplicate fields also fail.
 pub(super) fn claims_bridge(json: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| {
-        ["requested_rate", "probe_frames", "live_probe", "requested_mode", "nvenc_trial", "nvenc_cq_probe", "d3d11va_verified_frames"]
+        ["requested_rate", "probe_frames", "probe_inputs", "live_probe", "requested_mode", "nvenc_trial", "nvenc_cq_probe", "d3d11va_verified_frames"]
             .iter()
             .any(|key| v.get(key).is_some())
     })
@@ -131,6 +131,15 @@ impl Opened {
     pub fn confirmed_mode(&self, api: &str, p: &EncodeParams, depth: u8, mode: &str, qp: Option<u8>) -> bool {
         let Some(bridge) = &self.bridge else { return false };
         if self.reorder != 0 || self.live_packets(api, p) != Some(3) || bridge.requested_intel.is_some() || bridge.requested_mode.as_deref() != Some(mode) {
+            return false;
+        }
+        // Older direct trials predate probe_inputs. A cloned session
+        // must report one pipe input and still pass the full live probe.
+        if mode.starts_with("clone-") {
+            if bridge.probe_inputs != Some(1) {
+                return false;
+            }
+        } else if bridge.probe_inputs.is_some_and(|count| count != bridge.probe_frames) {
             return false;
         }
         match qp {
@@ -273,6 +282,19 @@ mod tests {
         assert!(!opened.confirmed_mode("QSV", &p, 10, "std7-cqp", Some(22)));
         assert!(!opened.confirmed_mode("QSV", &p, 10, "lp7-cqp", Some(23)));
         assert!(!opened.confirmed_mode("QSV", &p, 10, "lp7-cqp", None));
+        let mut cloned = receipt.clone();
+        cloned["requested_mode"] = json!("clone-lp7-cqp");
+        for count in [json!(null), json!(0), json!(2), json!(11)] {
+            cloned["probe_inputs"] = count;
+            assert!(!session(&cloned).confirmed_mode("QSV", &p, 10, "clone-lp7-cqp", Some(22)));
+        }
+        cloned["probe_inputs"] = json!(1);
+        assert!(session(&cloned).confirmed_mode("QSV", &p, 10, "clone-lp7-cqp", Some(22)));
+        cloned["live_probe"]["checked_packets"] = json!(1);
+        assert!(!session(&cloned).confirmed_mode("QSV", &p, 10, "clone-lp7-cqp", Some(22)));
+        let mut direct = receipt.clone();
+        direct["probe_inputs"] = json!(1);
+        assert!(!session(&direct).confirmed_mode("QSV", &p, 10, "lp7-cqp", Some(22)));
         for (key, value) in [("requested_mode", json!(null)), ("requested_intel", json!("lp7")), ("probe_frames", json!(12)), ("live_probe", json!(null))] {
             let mut altered = receipt.clone();
             altered[key] = value;

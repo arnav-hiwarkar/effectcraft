@@ -207,7 +207,7 @@ impl std::str::FromStr for VideoAdapter {
         // A mode fixes both the speed control and the rate policy. Keep
         // older, bitrate-only Intel selectors and generic CQP independent.
         if let Some((name, mode)) = api.split_once('-')
-            && let Some((preset, control)) = mode.split_once('-')
+            && let Some((preset, control)) = mode.strip_prefix("clone-").unwrap_or(mode).split_once('-')
             && let Some(provider @ (VideoProvider::Qsv | VideoProvider::Amf)) = VideoProvider::advertised(name)
         {
             let valid = match provider {
@@ -269,6 +269,8 @@ pub struct VideoHelperEncoder {
     pub options: Options,
     /// Opt in to the VT helper experiment. The original bitrate remains the software fallback.
     pub vt_quality_permille: Option<u16>,
+    /// Allow complete cached software video after a pre-render open refusal.
+    pub fallback_history: bool,
     /// Shared across every startup attempt for this movie.
     pub start_timeout: Duration,
 }
@@ -293,7 +295,14 @@ impl VideoHelperEncoder {
 
     fn configured(adapters: Vec<VideoAdapter>) -> Self {
         let load_timeout = Duration::from_secs(60);
-        Self { adapters, options: Options { load_timeout, ..Options::default() }, start_timeout: Duration::from_secs(30), vt_quality_permille: None }
+        let fallback_history = std::env::var("EFFECTCRAFT_FALLBACK_HISTORY").is_ok_and(|v| v == "1");
+        Self {
+            adapters,
+            options: Options { load_timeout, ..Options::default() },
+            start_timeout: Duration::from_secs(30),
+            vt_quality_permille: None,
+            fallback_history,
+        }
     }
 }
 
@@ -309,6 +318,10 @@ fn failure(e: VideoError) -> ExportError {
 }
 
 impl HardwareVideo for VideoHelperEncoder {
+    fn fallback_history(&self) -> bool {
+        self.fallback_history
+    }
+
     fn open<'a>(&'a self, r: &HardwareRequest, stop: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         running(stop)?;
         if self.vt_quality_permille.is_some_and(|q| !(1..=1000).contains(&q)) {
@@ -772,7 +785,7 @@ fn tuned_sessions_decline_incompatible_rate_or_format_before_launch() {
         let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
         assert!(matches!(encoder.open(&request, None), Err(HardwareRefusal::Declined(_))));
     }
-    for preset in ["qsv-lp7", "qsv-std1", "amf-speed", "amf-balanced", "amf-quality"] {
+    for preset in ["qsv-lp7", "qsv-std1", "amf-speed", "amf-balanced", "amf-quality", "qsv-clone-lp7", "amf-clone-speed"] {
         for (mode, request) in [
             ("vbr", base),
             ("cqp", HardwareRequest { quality: None, ..base }),

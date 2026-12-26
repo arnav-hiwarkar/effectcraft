@@ -312,3 +312,62 @@ fn a_trim_still_requires_frame_boundaries_and_an_unchanged_layer_and_source() {
     .unwrap_err();
     assert!(error.to_string().contains("Source changed"), "{error}");
 }
+
+#[test]
+fn straight_cuts_follow_timeline_order_even_when_the_output_has_the_original_length() {
+    let pool = MediaPool::new();
+    let output = proxy();
+    let clip = make(&pool, &output);
+    let original = clip.bytes();
+    let source = craft_media::isobmff::open(original.as_ref()).unwrap();
+    let (mut p, id, item) = import(&pool, &clip, "source.mov");
+    let c = p.comp(id).unwrap().clone();
+    let at = |i| c.frame_rate.tick_of(i);
+    let mut cut = |name, start, end, offset| {
+        let mut layer = build::layer(&mut p, &c, name, LayerSource::Footage { item }, (c.width, c.height), None);
+        layer.in_point = at(start);
+        layer.out_point = at(end);
+        layer.start_time = at(offset);
+        layer
+    };
+    // Stack order deliberately differs from presentation order. Use the same
+    // bright section twice with the dark opening inserted in between.
+    let layers = vec![cut("End", 8, 12, 3), cut("Start", 0, 4, -5), cut("Middle", 4, 8, 4)];
+    p.comp_mut(id).unwrap().layers = layers.into();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cuts.mov");
+    let run = |p: &Project| {
+        let settings = RenderSettings::default();
+        let j = job(p, id, &pool, &settings, &output, path.to_str().unwrap());
+        block_on(clip.export(&j, &mut |_| true)).unwrap().timing.encoder
+    };
+    assert!(run(&p).contains("remuxed original samples"));
+    let bytes = std::fs::read(&path).unwrap();
+    let movie = craft_media::isobmff::open(bytes.as_slice()).unwrap();
+    assert_eq!(movie.tracks[0].samples.len(), source.tracks[0].samples.len());
+    for (i, src) in (5..9).chain(0..4).chain(5..9).enumerate() {
+        assert_eq!(movie.read_sample(bytes.as_slice(), 0, i).unwrap(), source.read_sample(original.as_ref(), 0, src).unwrap());
+    }
+
+    // A gap, overlap, fractional shift, source overrun or edit on a later
+    // layer must not pass on the strength of the first layer's identity.
+    for start in [3, 5] {
+        let mut edited = p.clone();
+        edited.comp_mut(id).unwrap().layers[2].in_point = at(start);
+        assert!(!run(&edited).contains("passthrough"));
+    }
+    for offset in [Tick(1), at(-6)] {
+        let mut edited = p.clone();
+        edited.comp_mut(id).unwrap().layers[2].start_time = offset;
+        assert!(!run(&edited).contains("passthrough"));
+    }
+    let mut edited = p.clone();
+    edited.comp_mut(id).unwrap().layers[2].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(50.0);
+    assert!(!run(&edited).contains("passthrough"));
+
+    for layer in &mut p.comp_mut(id).unwrap().layers {
+        layer.start_time = Tick::ZERO;
+    }
+    assert!(run(&p).contains("original MOV bytes"));
+    assert_eq!(std::fs::read(path).unwrap(), original.as_ref());
+}

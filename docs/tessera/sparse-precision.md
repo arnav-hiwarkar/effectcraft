@@ -25,7 +25,8 @@ submission order, audio or timestamps.
    unit-scale solids, whole translations and finite unit colours. Validate
    keyed position and opacity. Exclude dependencies such as parents, masks,
    spatial effects, fields, shutter reads, expressions, proxies, external media,
-   retained exports and shared caches. Limit to 16 layers, 256 keys per
+   and retained exports. A queue may supply a cache and expression host.
+   The proof detaches both services. Limit to 16 layers, 256 keys per
    animated property and 64 requests plus a possible movie predecessor.
 2. Evaluate each requested time. Translate both ends of each footprint
    before clipping. For each edge e insert floor(e/2) and ceil(e/2) in
