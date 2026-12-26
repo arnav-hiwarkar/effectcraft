@@ -480,6 +480,9 @@ impl<'a> Renderer<'a> {
         // Queue jobs share this cache but may override Proxy Use differently. The item's
         // proxy switch alone does not describe the source a renderer actually reads.
         let k = key?;
+        // The viewer can run effects on a GPU even on CPU-composited frames.
+        // Its old layer buffers do not attest which device made them.
+        let k = if self.software_preview { cache::derive(k, 0x7072_6576_6370_7501) } else { k };
         let k = match self.opts.proxy {
             effectcraft_project::render_queue::ProxyUse::CurrentSettings => k,
             effectcraft_project::render_queue::ProxyUse::UseAll => cache::derive(k, 0x7072_6f78_7901),

@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
-use craft_media::isobmff::{self, Brand, Mp4Writer, Sample, TrackConfig, TrackKind, WriteSample, WriterOptions};
+use craft_media::isobmff::{self, Brand, Mp4Writer, SampleEntry, TrackConfig, TrackKind, WriteSample, WriterOptions};
 use effectcraft_project::{Comp, ItemKind, Layer, LayerSource, Project, ProjectSettings, build};
 use effectcraft_time::{FrameRate, Tick};
 
@@ -15,11 +15,21 @@ use crate::pipeline::Stage;
 use crate::render_queue::{Channels, OutputFormat, OutputModule, RenderLog, RenderSettings, TimeSpan};
 use crate::{Cx, ExportError, Job, Progress, Report, Result, State, io};
 
+/// Keep byte ranges, not decoded frames or the demuxer's seek tables.
+/// Every cut shares this index, never a previous job's selected ranges.
+struct SampleIndex {
+    entry: SampleEntry,
+    timescale: u32,
+    duration: u32,
+    payloads: Vec<Range<usize>>,
+}
+
 /// A video-only ProRes MOV and the recipe used to make it. The host owns its
 /// lifetime and can share the bytes with its media pool without a second copy.
 #[derive(Clone)]
 pub struct ProResIntermediate {
     movie: Arc<[u8]>,
+    index: Arc<OnceLock<Option<SampleIndex>>>,
     output: OutputModule,
     settings: RenderSettings,
     project: ProjectSettings,
@@ -53,6 +63,7 @@ impl ProResIntermediate {
         let movie = movie.get().filter(|m| m.len() as u64 == report.bytes).ok_or_else(|| io("Missing intermediate movie"))?;
         Ok(Self {
             movie: movie.clone(),
+            index: Arc::default(),
             output: capture.output.clone(),
             settings: capture.settings.clone(),
             project: capture.project.settings.clone(),
@@ -85,8 +96,25 @@ impl ProResIntermediate {
         .await
     }
 
-    fn matches_recipe(&self, job: &Job<'_>) -> bool {
+    fn matches_picture(&self, footage: &effectcraft_project::Footage) -> bool {
+        // With full chroma there is no subsampling grid to align at odd edges.
+        // Keep the existing even-size restriction for 4:2:2.
         let (w, h) = self.size;
+        let full = self.output.effective_prores_profile().is_4444();
+        match self.output.channels {
+            Channels::Rgb => full || (w.is_multiple_of(2) && h.is_multiple_of(2)),
+            Channels::Rgba => {
+                // The importer treats alpha as straight. Passing a black-matted
+                // capture through would skip the interpretation on re-export.
+                full && self.output.alpha_mode == crate::render_queue::AlphaMode::Straight && footage.alpha == effectcraft_project::AlphaMode::Straight
+            }
+            // A stored matte is an opaque greyscale picture. Extracting its
+            // alpha again would produce white, not the original matte.
+            Channels::Alpha => false,
+        }
+    }
+
+    fn matches_recipe(&self, job: &Job<'_>) -> bool {
         job.options.strict_footage
             && !job.options.staged_timeline
             && job.options.hardware.is_none()
@@ -97,12 +125,8 @@ impl ProResIntermediate {
             && job.nested_switches == self.nested_switches
             && self.project.working_space.is_none()
             && self.project.output_space.is_none()
-            && self.output.channels == Channels::Rgb
-            && !self.output.prores_profile.is_4444()
             && !self.output.crop.enabled
             && !self.output.resize.enabled
-            && w.is_multiple_of(2)
-            && h.is_multiple_of(2)
             && matches!(self.settings.time_span, TimeSpan::WorkArea | TimeSpan::LengthOfComp)
             && self.settings == (RenderSettings { time_span: self.settings.time_span, ..Default::default() })
             && job.project.item(job.comp).is_some_and(|item| item.proxy.is_none())
@@ -114,6 +138,7 @@ impl ProResIntermediate {
         let Some(source) = job.project.item(item).filter(|i| i.proxy.is_none()) else { return false };
         let ItemKind::Footage(f) = &source.kind else { return false };
         if (f.width, f.height) != self.size
+            || !self.matches_picture(f)
             || f.frame_rate != self.rate
             || f.duration != self.rate.tick_of(self.frames as i64)
             || f.has_audio
@@ -211,55 +236,62 @@ impl ProResIntermediate {
         (cursor == end).then_some(cuts)
     }
 
-    fn payload(&self, sample: &Sample) -> Option<&[u8]> {
-        let start = usize::try_from(sample.offset).ok()?;
-        self.movie.get(start..start.checked_add(sample.size as usize)?)
-    }
-
-    // Only our own progressive, constant-rate output can reach here. Check the
-    // actual table before opening a destination so an unexpected edit, delay
-    // or sample description change falls back to ordinary rendering.
-    fn remux(&self, cx: &Cx<'_>, path: &str, cuts: &[Range<usize>]) -> Result<Option<u64>> {
-        let Ok(movie) = isobmff::open(self.movie.as_ref()) else { return Ok(None) };
-        let [track] = movie.tracks.as_slice() else { return Ok(None) };
-        let [entry] = track.entries.as_slice() else { return Ok(None) };
+    // A full copy needs no index. On the first cut validate the complete
+    // track once, before opening a destination. Only this handle's immutable
+    // MOV supplies the offsets. The provider must still confirm every export.
+    fn sample_index(&self) -> Option<SampleIndex> {
+        let movie = isobmff::open(self.movie.as_ref()).ok()?;
+        let [track] = movie.tracks.as_slice() else { return None };
+        let [entry] = track.entries.as_slice() else { return None };
         if track.kind != TrackKind::Video
             || !track.edits.is_empty()
             || i64::from(track.timescale) != self.rate.num
             || track.samples.len() as u64 != self.frames
         {
-            return Ok(None);
+            return None;
         }
-        let mut runs = Vec::with_capacity(cuts.len());
-        for range in cuts {
-            let Some(samples) = track.samples.get(range.clone()) else { return Ok(None) };
-            if range.clone().zip(samples).any(|(index, s)| {
-                !s.is_sync
-                    || s.description_index != 1
-                    || s.size == 0
-                    || i64::from(s.duration) != self.rate.den
-                    || s.pts != s.dts
-                    || (index as i64).checked_mul(self.rate.den) != Some(s.dts)
-                    || self.payload(s).is_none()
-            }) {
-                return Ok(None);
+        let duration = u32::try_from(self.rate.den).ok()?;
+        let mut payloads = Vec::with_capacity(track.samples.len());
+        for (index, sample) in track.samples.iter().enumerate() {
+            if !sample.is_sync
+                || sample.description_index != 1
+                || sample.duration != duration
+                || sample.pts != sample.dts
+                || (index as i64).checked_mul(self.rate.den)? != sample.dts
+            {
+                return None;
             }
+            let start = usize::try_from(sample.offset).ok()?;
+            let end = start.checked_add(sample.size as usize)?;
+            if start == end || end > self.movie.len() {
+                return None;
+            }
+            payloads.push(start..end);
+        }
+        Some(SampleIndex { entry: entry.clone(), timescale: track.timescale, duration, payloads })
+    }
+
+    fn remux(&self, cx: &Cx<'_>, path: &str, cuts: &[Range<usize>]) -> Result<Option<u64>> {
+        let Some(index) = self.index.get_or_init(|| self.sample_index()) else { return Ok(None) };
+        let mut runs = Vec::with_capacity(cuts.len());
+        for cut in cuts {
+            let Some(samples) = index.payloads.get(cut.clone()) else { return Ok(None) };
             runs.push(samples);
         }
 
         // The source movie clock may fit its total duration but round the
         // shorter cut. The native track clock represents every frame exactly.
         let mut opts = WriterOptions::new(Brand::Mov);
-        opts.movie_timescale = track.timescale;
+        opts.movie_timescale = index.timescale;
         let mut file = cx.create(path)?;
         let mut mux = Mp4Writer::new(&mut file, opts).map_err(io)?;
-        let video = mux.add_track(TrackConfig::new(entry.clone(), track.timescale)).map_err(io)?;
+        let video = mux.add_track(TrackConfig::new(index.entry.clone(), index.timescale)).map_err(io)?;
         for sample in runs.into_iter().flatten() {
             if stopped(cx) {
                 return Err(ExportError::Cancelled);
             }
-            let data = self.payload(sample).ok_or_else(|| io("Missing intermediate sample"))?;
-            mux.write_sample(video, WriteSample { data, duration: sample.duration, composition_offset: 0, is_sync: true }).map_err(io)?;
+            let data = self.movie.get(sample.clone()).ok_or_else(|| io("Missing intermediate sample"))?;
+            mux.write_sample(video, WriteSample { data, duration: index.duration, composition_offset: 0, is_sync: true }).map_err(io)?;
         }
         mux.finish().map_err(io)?;
         file.finish().map(Some)
