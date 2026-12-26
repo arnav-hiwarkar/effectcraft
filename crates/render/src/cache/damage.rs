@@ -359,13 +359,21 @@ impl<'a> Renderer<'a> {
         if !rect.within(w, h) || area(rect) == 0 {
             return false;
         }
-        // Inspect the whole stack without evaluating it. Stay away from external
-        // reads, cross-layer sampling and adjustments that need their neighbours.
+        // Check even hidden matte providers. A plain track matte samples its
+        // independently transformed source at this same canvas pixel. Preserve
+        // Transparency reads only the alpha already drawn at that pixel.
+        // Keep the whole source raster for filtering in both placements.
+        if comp.layers.iter().any(|l| l.track_matte.is_some() || l.preserve_transparency) {
+            let mut ids = std::collections::HashSet::new();
+            if !comp.layers.iter().all(|l| l.layer_styles().is_none() && ids.insert(l.id))
+                || comp.layers.iter().any(|l| l.track_matte.is_some_and(|tm| tm.layer == l.id || !ids.contains(&tm.layer)))
+            {
+                return false;
+            }
+        }
         let local = |l: &Layer| {
             matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text | LayerSource::Null)
                 && !l.switches.adjustment
-                && l.track_matte.is_none()
-                && !l.preserve_transparency
                 && self.bounded(l)
                 && !cache::has_expression(&l.props)
                 && (!l.switches.effects || l.effects().is_none_or(|fx| fx.groups().all(|g| !g.enabled)))

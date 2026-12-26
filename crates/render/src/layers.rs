@@ -748,7 +748,7 @@ impl<'a> Renderer<'a> {
             let canvas = canvas.image();
             let size = (canvas.width, canvas.height);
             // Zero times a nonfinite alpha can change even untouched pixels.
-            let finite = !layer.preserve_transparency || canvas.data.par_iter().all(|p| p[3].is_finite());
+            let finite = !layer.preserve_transparency || finite_backdrop_alpha(canvas, self.clip);
             // (a stencil's transparent pixels act on the canvas too)
             if finite
                 && !layer.blend_mode.is_stencil()
@@ -963,14 +963,16 @@ impl<'a> Renderer<'a> {
 
     /// What [`Self::place_changed`] draws on transparent black in Normal mode, and its origin.
     fn isolated_crop(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32) -> Option<(Image, u32, u32)> {
+        let clip = self.clip.map(|c| c.to_rect());
         if pl.matrices.len() != 1 {
-            // A shutter's weighted sum is blended after it, once.
-            let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
+            // Clip only the destination. Even samples that miss the clip
+            // contribute to the shutter denominator. Apply opacity once.
+            let sum = WarpOpts { sampling: pl.sampling, clip, ..Default::default() };
             let (mut acc, x, y) = WarpSource::new(&buf.img).isolated(size, &pl.matrices, &sum)?;
             finish_isolated_shutter(&mut acc, opacity);
             return Some((acc, x, y));
         }
-        let opts = WarpOpts { sampling: pl.sampling, opacity, clip: self.clip.map(|c| c.to_rect()), ..Default::default() };
+        let opts = WarpOpts { sampling: pl.sampling, opacity, clip, ..Default::default() };
         WarpSource::new(&buf.img).isolated(size, &pl.matrices, &opts)
     }
 
@@ -1631,6 +1633,18 @@ fn warp_stack(
     }
 }
 
+/// Check the entire requested backdrop, even pixels outside the isolated
+/// layer. A NaN there can affect transparent black. A renderer with a clip
+/// discards pixels outside it and excludes nonlocal backdrop operations.
+fn finite_backdrop_alpha(canvas: &Image, clip: Option<color::PxRect>) -> bool {
+    let Some(rect) = clip else { return canvas.data.par_iter().all(|p| p[3].is_finite()) };
+    let rect = rect.clamp_to(canvas.width, canvas.height);
+    (rect.y0..rect.y1).into_par_iter().all(|y| {
+        let row = y as usize * canvas.width as usize;
+        canvas.data[row + rect.x0 as usize..row + rect.x1 as usize].iter().all(|p| p[3].is_finite())
+    })
+}
+
 /// Normal over transparent black, reusing the owned shutter sum. Match
 /// Image::blend_from's coverage test *before* opacity, including hidden RGB
 /// at zero alpha. Scaling alone would also miss the blend's nonfinite math.
@@ -1847,4 +1861,30 @@ fn isolated_shutter_matches_normal_over_clear_before_matte() {
             assert!(a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan());
         }
     }
+}
+
+#[test]
+fn clipped_shutter_keeps_off_crop_weights_and_absolute_edges() {
+    use crate::{NoFootage, RenderOpts};
+
+    let project = effectcraft_project::Project::default();
+    let mut r = Renderer::new(&project, &NoFootage, RenderOpts::default());
+    let buf = Buf { img: Image::filled(80, 49, [0.21, 0.02, 0.4, 0.4]), offset: [0.0; 2], scale: 1.0 };
+    let matrices = [-72.0, -7.25, 13.5, 13.5, 83.0].map(|x| Mat3::translate(vec2(x, 3.5)));
+    let pl = Placement { matrices: matrices.to_vec(), sampling: Sampling::Bilinear, seed: 0 };
+    let mut full = Image::new(99, 63);
+    let _ = r.place_changed(&pl, &buf, &mut full, PlacementBlend { mode: BlendMode::Normal, opacity: 0.73, quantize: None });
+    let rect = color::PxRect { x0: 11, y0: 3, x1: 24, y1: 18 };
+    r.clip = Some(rect);
+    let (part, x, y) = r.isolated_crop((full.width, full.height), &pl, &buf, 0.73).unwrap();
+    assert_eq!((x, y, x + part.width, y + part.height), (rect.x0, rect.y0, rect.x1, rect.y1));
+    let expected = full.crop(i64::from(x), i64::from(y), part.width, part.height);
+    assert!(part.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+    assert!(part.data[0][3] > 0.0 && part.data[0][3] < part.data.last().unwrap()[3]);
+    full.data[0][3] = f32::NAN;
+    assert!(!finite_backdrop_alpha(&full, None));
+    assert!(finite_backdrop_alpha(&full, Some(rect)));
+    let last = full.idx(rect.x1 - 1, rect.y1 - 1);
+    full.data[last][3] = f32::NAN;
+    assert!(!finite_backdrop_alpha(&full, Some(rect)));
 }
