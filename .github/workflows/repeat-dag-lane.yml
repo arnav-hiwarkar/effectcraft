@@ -25,4 +25,4 @@ jobs:
           cargo test --locked -p effectcraft-render --lib frame_key::
       - name: Exercise persisted repeat hits
         if: success() || failure()
-        run: cargo test --locked -p effectcraft-export --test it repeat_dag
+        run: cargo test --locked -p effectcraft-export --lib --test it repeat_dag
