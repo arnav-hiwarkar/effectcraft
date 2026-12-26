@@ -5,6 +5,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod aac_worker;
 mod even;
+pub(crate) mod fragment;
 #[cfg(not(target_arch = "wasm32"))]
 mod matched;
 mod period_packets;
@@ -829,7 +830,7 @@ pub(crate) fn pcm_bytes(buf: &[f32], fmt: AudioFormat, big_endian: bool) -> Vec<
 
 // the movie
 
-type Writer<'f, 's> = Mp4Writer<&'f mut Broadcast<Out<'s>, Out<'static>>>;
+type Writer<'f, 's> = fragment::Mux<'f, &'f mut Broadcast<Out<'s>, Out<'static>>>;
 
 // Keep render batches and PCM interleaving unchanged. Estimate up to four concurrent
 // encodes within 192 MiB, falling back to serial for an oversized frame.
@@ -1307,7 +1308,7 @@ impl MovieTracks {
             let segment_duration = u64::try_from(seg).map_err(|_| enc("Video edit duration overflow"))?;
             vcfg.edits = vec![craft_media::isobmff::Edit { segment_duration, media_time: start, media_rate: 0x10000 }];
         }
-        let vt = mux.add_track(vcfg).map_err(mux_err)?;
+        let vt = job.timed(Stage::Write, || mux.add_track(vcfg).map_err(mux_err))?;
         let track = match audio {
             Some((encoder, config)) => Some((encoder, mux.add_track(config).map_err(mux_err)?)),
             None => None,
@@ -1345,7 +1346,7 @@ impl MovieAudio {
             let aac_worker::Done { encoder, packets, elapsed } = worker.receive()?;
             _job.audio_work(elapsed);
             *audio = Audio::Aac(encoder);
-            write_audio(_job, _mux, *track, &packets)?;
+            write_audio(_job, _mux.audio()?, *track, &packets)?;
         }
         Ok(())
     }
@@ -1354,7 +1355,7 @@ impl MovieAudio {
         self.drain(job, mux)?;
         // Each write is timed before its error is passed on: a failed export's line keeps the time.
         if let Some((Audio::Aac(e), at)) = self.track.as_mut() {
-            audio_step(job, mux, *at, || {
+            audio_step(job, mux.audio()?, *at, || {
                 let tail = e.flush();
                 let expected = (samples + u64::from(e.priming_samples())).div_ceil(u64::from(AAC_FRAME));
                 if e.stats().frames != expected {
@@ -1391,7 +1392,7 @@ impl MovieAudio {
             };
             return worker.submit(encoder, buf);
         }
-        audio_step(job, mux, *at, || match a {
+        audio_step(job, mux.audio()?, *at, || match a {
             Audio::Aac(e) => Ok(encode_aac(e, &buf, chans as usize)),
             Audio::Pcm => Ok(vec![(pcm_bytes(&buf, afmt, false), n as u32)]),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1869,10 +1870,11 @@ async fn movie_attempt<'a>(
     repeats.producer = producer.as_ref();
     let streaming = || encoders.streaming(job, comp, beside, input, brand, window.frames);
     // Single-stream encoders overlap each batch with the next render.
+    let opening_end = fragment::opening_end(job, using_external, run_end);
     // VT must establish its parameter sets on frame zero. Let the existing
     // one-batch queue render ahead during that round trip. The next batch
     // still ends at the original mux boundary, even on a short movie.
-    let first_end = if prime { run_end.min(1) } else { window.movie_end(0, run_end) };
+    let first_end = if prime { run_end.min(1) } else { window.movie_end(0, opening_end) };
     let cq = |enc: &mut Box<dyn VideoEncoder + '_>, px: &Pixels, k| priors::submit(producer.as_ref(), enc.as_mut(), px, k).map(gop_packets);
     let (mut pending, mut ready, seed) = if first_run.is_none() {
         (Vec::new(), Vec::new(), None)
@@ -1881,7 +1883,7 @@ async fn movie_attempt<'a>(
         (vec![PacketRun::Once(packets.into_iter().flatten().collect())], Vec::new(), None)
     } else {
         let first: Vec<Arc<Pixels>> = batch_frames((0..first_end).collect()).await;
-        let next_end = if streaming().is_some() { first_end } else { window.movie_end(first_end, run_end) };
+        let next_end = if streaming().is_some() { first_end } else { window.movie_end(first_end, opening_end) };
         let cap = encode_cap();
         let (pending, ready) = job
             .beside(beside, next_frames((first_end..next_end).collect()), || -> Result<Vec<PacketRun>> {
@@ -1921,7 +1923,7 @@ async fn movie_attempt<'a>(
     let mut opts = WriterOptions::new(brand);
     opts.movie_timescale = movie_ts;
     let t = Instant::now();
-    let mux = Mp4Writer::new(&mut file, opts).map_err(mux_err);
+    let mux = fragment::Mux::new(&mut file, opts, job.options.fragmented_mp4, total).map_err(mux_err);
     job.add_time(Stage::Write, t);
     let mut mux: Writer = mux?;
     let first = gops.first();

@@ -973,6 +973,9 @@ impl<'a> Cx<'a> {
                 if let Some(level) = self.pcm_level.get() {
                     label.push_str(&format!(", {level}"));
                 }
+                if frames > 0 && self.job.options.fragmented_mp4.is_some() {
+                    label.push_str(", fragmented MP4");
+                }
                 if reused_frames > 0 && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
                     if reused_frames == frames {
                         label.push_str(", complete cached software video reused");
