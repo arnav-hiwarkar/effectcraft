@@ -231,8 +231,7 @@ impl EffectHost for FxHost<'_, '_, '_> {
         let t = self.layer.comp_time(Tick::from_seconds_f64(layer_time));
         let ctx = self.ctx.at(t);
         let sub = Renderer { compact: self.r.compact_for(&ctx, self.layer), ..self.r.nested() };
-        // A temporal input without a cache key can give up its pixels directly.
-        sub.layer_input(&ctx, self.layer, n).map(Arc::unwrap_or_clone)
+        sub.temporal_input(&ctx, self.layer, n)
     }
 
     fn aux(&self) -> Option<Arc<effectcraft_raster::AuxChannels>> {

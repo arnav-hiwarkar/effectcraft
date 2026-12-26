@@ -34,6 +34,7 @@ use crate::reads::ReadFiles;
 
 mod across;
 mod damage;
+mod echo;
 mod dependencies;
 #[cfg(not(target_arch = "wasm32"))]
 mod finished;

@@ -1,0 +1,101 @@
+//! Overlapping Echo windows ask for the same processed input repeatedly.
+//! Keep the actual image and placement together, never a predicted rectangle.
+
+use std::hash::Hash;
+use std::sync::Arc;
+
+use effectcraft_effects::Buf;
+use effectcraft_project::{FrameBlend, GroupKind, Layer, LayerSource};
+
+use super::{KeyHasher, KeyState, hash_debug, has_expression};
+use crate::{EvalCtx, Renderer};
+
+impl Renderer<'_> {
+    /// Called by the effect host after mapping the requested layer time to a
+    /// composition tick. The consumer owns the pixels it resamples.
+    pub(crate) fn temporal_input(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<Buf> {
+        let Some((key, canvas)) = self.echo_prefix(ctx, layer, effects) else {
+            return self.layer_input(ctx, layer, effects).map(Arc::unwrap_or_clone);
+        };
+        // Job entries only live in RAM. Do not issue a persistent lookup on
+        // every new time or hold the cache lock across another effect call.
+        let cache = self.cache?;
+        if let Some((buf, files)) = cache.kept(key, true) {
+            if let Some(log) = self.reads {
+                log.note_all(&files);
+            }
+            return Some(Arc::unwrap_or_clone(buf));
+        }
+        let (input, files) = self.recorded(Some(key), |r| r.layer_input(ctx, layer, effects));
+        let input = input?;
+        let area = input.img.data.len();
+        if area > canvas / 2 || !cache.keeps(area) || !files.is_complete() || !files.is_empty() || files.object_matte_mismatch() {
+            return Some(Arc::unwrap_or_clone(input));
+        }
+        self.note_unkeyed();
+        Some(Arc::unwrap_or_clone(self.keep(Some(key), input, &self.unkeyed(&files)).0))
+    }
+
+    fn echo_prefix(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<(u64, usize)> {
+        let job = self.job?;
+        let LayerSource::Comp { item } = layer.source else { return None };
+        // Only the direct host of an immutable top-level precomp. Deeper
+        // instances can have different substituted projects under one job.
+        if effects == 0
+            || self.depth != 1
+            || !self.compacts(ctx, layer)
+            || self.cache_to_keep().is_none()
+            || self.active_accel().is_some()
+            || self.profile.is_some()
+            || !ctx.property_overrides.is_empty()
+            || !ctx.media_overrides.is_empty()
+            || !std::ptr::eq(self.project.comp(ctx.comp_id)?, ctx.comp)
+            || !std::ptr::eq(ctx.comp.layer(layer.id)?, layer)
+            || self.proxy_for(item).is_some()
+            || crate::fx_host::has_essential_overrides(layer)
+            || crate::frames::frame_blend_mode(ctx, layer) == FrameBlend::PixelMotion
+            || has_expression(&layer.props)
+        {
+            return None;
+        }
+        let stack = layer.effects()?;
+        let reader = stack.groups().nth(effects)?;
+        if !matches!(&reader.kind, GroupKind::Effect { effect } if effect == "ec.time.echo") {
+            return None;
+        }
+        let mut processed = false;
+        for group in stack.groups().take(effects).filter(|g| g.enabled) {
+            let GroupKind::Effect { effect } = &group.kind else { return None };
+            if !matches!(effect.as_str(), "ec.blur.gaussian" | "ec.blur.fastbox" | "ec.time.echo") {
+                return None;
+            }
+            processed = true;
+        }
+        let inner = self.project.comp(item)?;
+        if !processed
+            || !inner.layers.iter().all(|l| {
+                matches!(l.source, LayerSource::Shape | LayerSource::Solid { .. } | LayerSource::Null)
+                    && !l.is_3d()
+                    && !has_expression(&l.props)
+                    && !l.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled))
+            })
+        {
+            return None;
+        }
+        // Even the same source time can have a different blur radius or
+        // preceding Echo history. Use the original, unrounded composition tick.
+        let mut key = KeyHasher::start();
+        "echo-prefix-v1".hash(&mut key);
+        job.hash(&mut key);
+        ctx.comp_id.hash(&mut key);
+        layer.id.hash(&mut key);
+        ctx.time.0.hash(&mut key);
+        effects.hash(&mut key);
+        self.nested_look().hash(&mut key);
+        self.software_preview.hash(&mut key);
+        hash_debug(&mut key, &self.opts);
+        let scale = if inner.preserve_resolution { self.opts.scale.max(1.0) } else { self.opts.scale };
+        let (w, h) = crate::frame_size(inner.width, inner.height, scale);
+        Some((key.key(), (w as usize).saturating_mul(h as usize)))
+    }
+}
