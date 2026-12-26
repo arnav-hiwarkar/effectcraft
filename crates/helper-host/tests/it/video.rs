@@ -246,7 +246,17 @@ impl Fake {
         if slow {
             std::thread::sleep(Duration::from_millis(300));
         }
-        say(&VideoReply::EncodeFlushed { job });
+        if self.is("patch") {
+            let reply = serde_json::json!({
+                "op":"encode.flushed","job":job,"frames":6,
+                "amf_qsv_overlap_v1":{"ready":0,"ahead":1,"dependent":4,"fallback":0,"wait_ns":200}
+            });
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{MAGIC}{reply}");
+            let _ = out.flush();
+        } else {
+            say(&VideoReply::EncodeFlushed { job });
+        }
     }
 
     fn handle(&mut self, request: VideoRequest) -> bool {
@@ -555,7 +565,10 @@ fn patched_surfaces(h: &mut VideoHelper) -> Result<bool, VideoError> {
     }
     let expected = [&base, &pulse, &pulse, &base, &dense, &tail];
     let output = h.finish(job)?;
-    Ok(output.len() == expected.len() && output.iter().zip(expected).enumerate().all(|(i, (p, data))| p.pts == i as i64 && &p.data == data))
+    Ok(h.backpressure(job).is_some()
+        && h.backpressure(job + 1).is_none()
+        && output.len() == expected.len()
+        && output.iter().zip(expected).enumerate().all(|(i, (p, data))| p.pts == i as i64 && &p.data == data))
 }
 
 fn mixed_surfaces(h: &mut VideoHelper, ten: bool) -> Result<bool, VideoError> {

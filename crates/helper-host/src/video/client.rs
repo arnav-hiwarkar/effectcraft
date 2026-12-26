@@ -673,17 +673,21 @@ impl<'a> VideoHelper<'a> {
             return Err(e);
         }
         self.start_by = None;
+        let tuned_amf_qsv = hardware
+            && patch_api
+            && opened.bridge.as_ref().is_some_and(|b| b.requested_mode.is_some() && b.provider.eq_ignore_ascii_case(&p.device));
         self.state.insert(
             job,
             JobState {
-                pressure: (videotoolbox && hardware && reorder == 0).then(pressure::Observed::default),
+                pressure: if tuned_amf_qsv {
+                    Some(pressure::Observed::amf_qsv())
+                } else {
+                    (videotoolbox && hardware && reorder == 0).then(pressure::Observed::default)
+                },
                 picture,
                 surface,
                 repeat_surface,
-                surface_patch: repeat_surface
-                    && hardware
-                    && patch_api
-                    && opened.bridge.as_ref().is_some_and(|b| b.surface_patch_v1 && b.requested_mode.is_some() && b.provider.eq_ignore_ascii_case(&p.device)),
+                surface_patch: repeat_surface && tuned_amf_qsv && opened.bridge.as_ref().is_some_and(|b| b.surface_patch_v1),
                 previous_surface: None,
                 slots,
                 flush,
@@ -805,6 +809,9 @@ impl<'a> VideoHelper<'a> {
         }
         sent?;
         if let Some(st) = self.state.get_mut(&job) {
+            if (!upload || changed.is_some()) && let Some(observed) = &mut st.pressure {
+                observed.dependent_input();
+            }
             st.previous_surface = (surface && st.repeat_surface).then_some(frame);
             st.sent.push_back(Instant::now());
         }
