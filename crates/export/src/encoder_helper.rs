@@ -11,6 +11,7 @@ use effectcraft_time::FrameRate;
 
 pub mod bdrate;
 mod negotiate;
+pub mod preset;
 mod wire;
 pub use negotiate::{Backend, Chroma, Codec, Plan, Reason, Receipt, Refusal, Rejection, Request, negotiate};
 pub use wire::{MAX_PACKET_BYTES, Message, PROTOCOL};
