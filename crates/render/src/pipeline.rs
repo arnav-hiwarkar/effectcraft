@@ -1065,7 +1065,7 @@ impl<'a> Renderer<'a> {
         {
             let size = frame_size(comp.width, comp.height, self.opts.scale);
             let canvas = self.drawn(comp_id, comp, t, size);
-            if let Some(result) = canvas.byte_rows(effectcraft_raster::Pack::Over(bg)).and_then(consume) {
+            if let Some(result) = canvas.byte_rows(effectcraft_raster::Pack::Over(bg)).as_ref().and_then(consume) {
                 return Ok(result);
             }
             let mut image = canvas.finish();
@@ -1098,7 +1098,7 @@ impl<'a> Renderer<'a> {
                     None => {
                         let canvas = self.drawn(comp_id, comp, t, (w, h));
                         if self.pipe.levels == Some(255.0)
-                            && let Some(result) = canvas.byte_rows(to).and_then(consume)
+                            && let Some(result) = canvas.byte_rows(to).as_ref().and_then(consume)
                         {
                             return Ok(result);
                         }
