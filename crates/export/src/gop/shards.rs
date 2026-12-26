@@ -338,7 +338,7 @@ mod tests {
                 }
                 assert!(lanes[head].is_empty());
                 assert!(lanes.iter().any(|lane| lane.starts_with(&[4, 5, 6, 7, 12])));
-                let encode = |seen: &mut Vec<u64>, frame: &u64, k| {
+                let encode = |seen: &mut Vec<u64>, frame: &u64, k: u64| {
                     if !k.is_multiple_of(4) {
                         assert_eq!(seen.last(), Some(&(k - 1)), "a partial GOP changed encoders");
                     }
