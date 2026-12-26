@@ -61,6 +61,8 @@ impl Rate {
             c.args(["-minrate:v", &avg]);
         }
         let mode = match (api, self) {
+            ("mf", Self::Vbr) => ["-rate_control", "pc_vbr"],
+            ("mf", Self::Cbr) => ["-rate_control", "cbr"],
             ("nvenc", Self::Vbr) => ["-rc", "vbr"],
             ("amf", Self::Vbr) => ["-rc", "vbr_peak"],
             ("nvenc" | "amf", Self::Cbr) => ["-rc", "cbr"],
@@ -100,7 +102,7 @@ pub(super) struct Install {
     #[cfg(unix)]
     node: Option<String>,
     #[cfg(windows)]
-    program: super::windows::Program,
+    pub(super) program: super::windows::Program,
 }
 
 impl Install {
@@ -112,8 +114,10 @@ impl Install {
             Ok("vaapi") => "vaapi",
             #[cfg(windows)]
             Ok("vaapi") => return Err(invalid("VAAPI requires the Linux provider")),
+            #[cfg(windows)]
+            Ok("mf") => "mf",
             Ok("qsv") => "qsv",
-            _ => return Err(invalid("select nvenc, amf, qsv or vaapi explicitly")),
+            _ => return Err(invalid("select nvenc, amf, qsv, vaapi (Linux) or mf (Windows) explicitly")),
         };
         #[cfg(unix)]
         let (node, intel) = if matches!(api, "qsv" | "vaapi") {
@@ -160,8 +164,8 @@ impl Install {
         };
         let reorder = match env::var("EFFECTCRAFT_HW_BFRAMES").as_deref() {
             Err(env::VarError::NotPresent) | Ok("0") => false,
-            Ok("1") if matches!(rate, Rate::Vbr) => true,
-            _ => return Err(invalid("expected 0 or 1 hardware B-frames, reordering requires VBR")),
+            Ok("1") if api != "mf" && matches!(rate, Rate::Vbr) => true,
+            _ => return Err(invalid("expected 0 or 1 hardware B-frames, reordering requires VBR and is unavailable on mf")),
         };
         let trial = Trial::parse(env::var_os("EFFECTCRAFT_NVENC_TRIAL").as_deref(), api, rate, reorder)?;
         Ok(Self {
@@ -171,7 +175,7 @@ impl Install {
             reorder,
             rate,
             // An explicit operator VBR/CBR override excludes fixed QP.
-            allow_cqp: tuning.is_none() && trial == Trial::Off && !reorder && env::var_os("EFFECTCRAFT_HW_RATE").is_none(),
+            allow_cqp: api != "mf" && tuning.is_none() && trial == Trial::Off && !reorder && env::var_os("EFFECTCRAFT_HW_RATE").is_none(),
             #[cfg(unix)]
             file,
             #[cfg(unix)]
@@ -200,9 +204,11 @@ impl Install {
         let mut c = self.program.command();
         c.args(["-nostdin", "-v", "quiet", "-nostats", "-xerror", "-filter_threads", "1"]);
         #[cfg(windows)]
-        let upload = self.api == "qsv";
+        let upload = matches!(self.api, "qsv" | "mf");
         #[cfg(windows)]
-        if upload {
+        if self.api == "mf" {
+            c.args(["-init_hw_device", "d3d11va=hw", "-filter_hw_device", "hw"]);
+        } else if upload {
             c.args(["-init_hw_device", "qsv=hw:hw,child_device_type=d3d11va", "-filter_hw_device", "hw"]);
         }
         #[cfg(unix)]
@@ -218,6 +224,9 @@ impl Install {
         }
         let codec = p.codec_name();
         let profile = match p.profile {
+            // Use the codec profile numbers even on builds without named MF presets.
+            Profile::High if self.api == "mf" => "100",
+            Profile::Main if self.api == "mf" => "1",
             Profile::High => "high",
             Profile::Main => "main",
             Profile::Main10 => "main10",
@@ -231,7 +240,9 @@ impl Install {
         c.args(["-noauto_conversion_filters", "-probesize", "32", "-analyzeduration", "1", "-f", "rawvideo", "-pixel_format", pixels]);
         c.args(["-video_size", &format!("{}x{}", p.width, p.height), "-framerate", &format!("{}/{}", p.rate[0], p.rate[1])]);
         c.args(["-i", "pipe:0", "-map", "0:v:0", "-fps_mode", "passthrough"]);
-        if upload {
+        if self.api == "mf" {
+            c.args(["-vf", "hwupload,format=d3d11"]);
+        } else if upload {
             c.args(["-vf", "hwupload=extra_hw_frames=16"]);
         }
         c.args(["-c:v", &format!("{codec}_{}", self.api), "-profile:v", profile, "-bf", if self.reorder { "1" } else { "0" }, "-g", &p.keyint.to_string()]);
@@ -250,6 +261,7 @@ impl Install {
         c.args(["-force_key_frames", &force]);
         c.args(["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]);
         match self.api {
+            "mf" => c.args(["-hw_encoding", "1"]),
             "nvenc" if trial != Trial::Off => trial.apply(&mut c, p.codec),
             "nvenc" if self.reorder => c.args(["-gpu", "0", "-forced-idr", "1", "-delay", "3", "-rc-lookahead", "0"]),
             "nvenc" => c.args(["-gpu", "0", "-forced-idr", "1", "-delay", "0", "-zerolatency", "1", "-rc-lookahead", "0"]),
@@ -273,7 +285,7 @@ impl Install {
     }
 }
 
-struct Guard(Child);
+pub(super) struct Guard(pub(super) Child);
 
 impl Drop for Guard {
     fn drop(&mut self) {
@@ -401,7 +413,7 @@ mod tests {
 
     #[test]
     fn vbr_preserves_average_and_cbr_removes_peak_headroom() {
-        for api in ["qsv", "nvenc", "vaapi", "amf"] {
+        for api in ["qsv", "nvenc", "vaapi", "amf", "mf"] {
             for mode in [Rate::Vbr, Rate::Cbr] {
                 let mut command = Command::new("ffmpeg");
                 let target = 12345;
