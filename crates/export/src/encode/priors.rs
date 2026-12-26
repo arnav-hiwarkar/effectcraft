@@ -63,11 +63,12 @@ impl Transition {
         if previous == current {
             return Some(Self::Still);
         }
-        let component = |delta: f64| (delta.abs() <= 64.0).then(|| (delta * 4.0).round() as i16);
+        // A rounded vector can look chroma-aligned even when the actual
+        // translation is fractional and both covering boxes happen to fit.
+        let component = |delta: f64| (delta.abs() <= 64.0 && (delta * 4.0).fract() == 0.0).then_some((delta * 4.0) as i16);
         let dx = component(previous[0] - current[0])?;
         let dy = component(previous[1] - current[1])?;
-        // Rounding sub-quarter motion to zero does not establish a hold.
-        (dx != 0 || dy != 0).then_some(Self::Motion { dx, dy })
+        Some(Self::Motion { dx, dy })
     }
 }
 
@@ -224,7 +225,10 @@ impl<'a> Producer<'a> {
             && job.options.hardware.is_none()
             && size == (comp.width, comp.height)
             && std::ptr::eq(job.comp()?, comp);
-        let search_job = search.then_some(job.job);
+        let search_job = search.then_some(job.job).filter(|_| crate::hevc_av1::render_hints_available());
+        if search && search_job.is_none() {
+            log::debug!(target: "effectcraft_export", "HEVC search priors declined=unsupported qp=unchanged");
+        }
         let saliency = search_job.filter(|_| std::env::var("EFFECTCRAFT_SALIENCY_ROI").as_deref() == Ok("1")).and_then(crate::cert::saliency::Plan::new);
         Some(Self { size, translation: Translation::new(job, comp, size), search_job, saliency })
     }
@@ -255,11 +259,21 @@ impl<'a> Producer<'a> {
 /// as MP4 and distinguish delivery to the adapter from use by the codec.
 pub(crate) fn submit_av1(producer: Option<&Producer<'_>>, encoder: &mut dyn VideoEncoder, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
     let Some(producer) = producer else { return encoder.encode(pixels, index) };
+    let hints = av1_hints(producer, pixels, index);
+    encoder.encode_with_priors(pixels, index, hints.as_ref())
+}
+
+fn av1_hints(producer: &Producer<'_>, pixels: &Pixels, index: u64) -> Option<Priors> {
     let hints = producer.for_frame(pixels, index);
     if hints.as_ref().is_some_and(|h| h.source.is_some()) {
         log::debug!(target: "effectcraft_export", "WebM AV1 search prior index={index} declined=unsupported");
     }
-    encoder.encode_with_priors(pixels, index, hints.as_ref())
+    hints
+}
+
+pub(crate) fn submit_av1_shared(producer: Option<&Producer<'_>>, encoder: &mut dyn VideoEncoder, pixels: &Arc<Pixels>, index: u64) -> Result<Vec<Packet>> {
+    let hints = producer.and_then(|p| av1_hints(p, pixels, index));
+    encoder.encode_shared(pixels, index, hints.as_ref())
 }
 
 pub(crate) fn submit_av1_gop(producer: Option<&Producer<'_>>, encoder: &mut dyn VideoEncoder, pixels: &Pixels, index: u64) -> Result<(Vec<Packet>, usize)> {
@@ -267,6 +281,11 @@ pub(crate) fn submit_av1_gop(producer: Option<&Producer<'_>>, encoder: &mut dyn 
         return super::encode_gop_frame(encoder, pixels, index);
     }
     submit_av1(producer, encoder, pixels, index).map(super::gop_packets)
+}
+
+pub(super) fn submit_shared(producer: Option<&Producer<'_>>, encoder: &mut dyn VideoEncoder, pixels: &Arc<Pixels>, index: u64) -> Result<Vec<Packet>> {
+    let hints = producer.and_then(|p| p.for_frame(pixels, index));
+    encoder.encode_shared(pixels, index, hints.as_ref())
 }
 
 pub(super) fn submit(producer: Option<&Producer<'_>>, encoder: &mut dyn VideoEncoder, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {

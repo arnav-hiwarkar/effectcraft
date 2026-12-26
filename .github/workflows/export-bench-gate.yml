@@ -1,0 +1,179 @@
+name: Export regression gate
+on:
+  push:
+    branches: [10wh/all]
+  workflow_call:
+    inputs:
+      base_sha:
+        type: string
+        required: true
+      gate_sha:
+        description: Fork commit containing bench/ci_gate.py if absent on the caller
+        type: string
+        required: false
+  workflow_dispatch:
+    inputs:
+      base_sha:
+        description: Full fork commit to compare against
+        type: string
+        required: true
+      compare_holds:
+        description: Also compare exact and card holds off/on using the same head executable
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: export-gate-${{ github.sha }}-${{ inputs.base_sha }}
+  cancel-in-progress: true
+
+env:
+  BASE_SHA: ${{ inputs.base_sha || 'a7e813c8e87c8aa0e01f90034e86f9f78b7de3ec' }}
+  GENERATOR: 486c019cdd8cf24e9835091876913c64e688c9b6
+  CENSUS: b37afe02cf29146e8a8a12b7387a45f8f9a58d0e
+  BENCH: ${{ github.workspace }}/dist
+  PYTHONPATH: ${{ github.workspace }}/census/bench:${{ github.workspace }}/tools/bench
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  controls:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.gate_sha || github.sha }}
+          sparse-checkout: bench
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: tools
+          ref: ${{ env.GENERATOR }}
+          sparse-checkout: bench
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: census
+          ref: ${{ env.CENSUS }}
+          sparse-checkout: bench
+          persist-credentials: false
+      - name: Require a specific HOLD for the masked 4K slowdown and a clean control PASS
+        run: |
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git rev-parse HEAD > bench/gate.rev
+          test "$(git -C tools rev-parse HEAD)" = "$GENERATOR"
+          test "$(git -C census rev-parse HEAD)" = "$CENSUS"
+          python3 bench/test_ci_gate.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harness-${{ github.run_attempt }}
+          path: |
+            bench/*.py
+            bench/gate.rev
+            census/bench/*.py
+            tools/bench/*.py
+          if-no-files-found: error
+
+  build:
+    needs: controls
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, head]
+    env:
+      SIDE: ${{ matrix.side }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.side == 'base' && env.BASE_SHA || github.sha }}
+          persist-credentials: false
+      - name: Record build inputs and isolate the standalone software helper
+        run: |
+          mkdir dist
+          git rev-parse HEAD > "dist/$SIDE.rev"
+          echo "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" > "dist/$SIDE.run"
+          rustc -vV > "dist/$SIDE.rustc"
+          # Earlier fork revisions used a glob that leaves a nested workspace root.
+          if [[ "$SIDE" == base ]]; then
+            sed -i 's|^exclude = \["helpers/\*"\]$|exclude = ["helpers"]|' Cargo.toml
+          fi
+          # The original comparison anchor predates the worker's Option fix.
+          # Never repair the candidate's Rust source in the benchmark.
+          if [[ "$SIDE" == base && "$BASE_SHA" == a7e813c8e87c8aa0e01f90034e86f9f78b7de3ec ]]; then
+            sed -i 's/render_job(args, \&requests\.disconnected)/render_job(args, Some(\&requests.disconnected))/' apps/effectcraft-cli/src/warm.rs
+          fi
+          git diff -- Cargo.toml apps/effectcraft-cli/src/warm.rs | tee "dist/$SIDE.build.diff"
+          cargo metadata --locked --no-deps --format-version 1 > /dev/null
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
+      - name: Build the locked CLI with its default features
+        run: |
+          cargo build --release --locked -p effectcraft-cli
+          cp target/release/effectcraft-cli "dist/$SIDE"
+          sha256sum "dist/$SIDE" > "dist/$SIDE.sha256"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cli-${{ matrix.side }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+
+  measure:
+    needs: [controls, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      RAYON_NUM_THREADS: '4'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: harness-${{ github.run_attempt }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*-${{ github.run_attempt }}
+          merge-multiple: true
+          path: dist/
+      - name: Verify both builds and run all fresh-process pairs on one runner
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg time libfontconfig1 libasound2t64
+          sha256sum -c dist/base.sha256 dist/head.sha256
+          cmp dist/base.rustc dist/head.rustc
+          chmod +x dist/base dist/head
+          ln -s base dist/cli-base
+          ln -s head dist/cli-repeat
+          lscpu > dist/cpu.txt
+          ffmpeg -version > dist/decoder.txt
+          python3 -u bench/ci_gate.py
+      - name: Compare exact and card holds on the same head
+        if: ${{ !cancelled() && inputs.compare_holds && hashFiles('report/gate.json') != '' }}
+        env:
+          BENCH: ${{ github.workspace }}/holds
+        run: |
+          mkdir "$BENCH"
+          ln -s "$PWD/dist/head" "$BENCH/cli-base"
+          ln -s "$PWD/dist/head" "$BENCH/cli-repeat"
+          python3 -u bench/ci_gate.py --holds
+      - name: Show per-scene results and worst regressions
+        if: always()
+        run: |
+          for summary in report/summary.md report/holds/summary.md; do
+            if [[ -f "$summary" ]]; then
+              cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+              echo >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: export-report-${{ github.run_attempt }}
+          path: |
+            report/
+            dist/*.*
+          if-no-files-found: error

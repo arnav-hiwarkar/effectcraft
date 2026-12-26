@@ -413,8 +413,21 @@ impl NewOutput {
             let name = source.file_name().ok_or_else(|| io::Error::other("missing staged file name"))?;
             if require_atomic {
                 // The ordinary fallback can expose an empty placeholder on
-                // volumes without exclusive rename. Fail closed for async movies.
-                (dir.exclusive)(dir.handle.as_fd(), name, rustix::fs::CWD, self.path.as_ref())?;
+                // volumes without exclusive rename. A hard link also installs
+                // the whole file without replacing a late arrival.
+                if let Err(error) = (dir.exclusive)(dir.handle.as_fd(), name, rustix::fs::CWD, self.path.as_ref()) {
+                    if !rename_unsupported(&error) {
+                        return Err(error);
+                    }
+                    use rustix::fs::{AtFlags, CWD, linkat, unlinkat};
+                    linkat(&dir.handle, name, CWD, Path::new(&self.path), AtFlags::empty())?;
+                    // After linkat the public name belongs to us, even on a
+                    // failed unlink. Direct rollback must target that name.
+                    let removed = unlinkat(&dir.handle, name, AtFlags::empty());
+                    self.staged = None;
+                    removed.map_err(|e| io::Error::other(format!("cannot retire private link in {}: {e}", dir.path.display())))?;
+                    return still_named(id, &self.path);
+                }
             } else {
                 rename_new(dir.exclusive, dir.handle.as_fd(), name, rustix::fs::CWD, self.path.as_ref())?;
             }
@@ -991,7 +1004,36 @@ impl Written {
     /// destination appeared after planning, never take a replacement spool.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn fresh_stream(&mut self, path: &str) -> Result<Out<'static>> {
-        self.open(path, Policy::Strict)?.ok_or_else(|| export_io("output already exists"))
+        let out = self.open(path, Policy::Strict)?.ok_or_else(|| export_io("output already exists"))?;
+        let out = self.movie_writer(path, out);
+        Ok(self.guard_movie(out, false))
+    }
+
+    /// Use the output format for the publication barrier, even when the
+    /// caller chose an unusual filename or the worker had no write credits.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn movie(&mut self, path: &str, raw: bool) -> Result<Out<'static>> {
+        let out = self.stream(path, Policy::Strict)?;
+        // Movies are single-file modules. A replacement shares its handle
+        // with the undo journal and must never skip writes into that file.
+        let sparse = cfg!(target_os = "linux") && raw && self.replacements.is_empty();
+        Ok(self.guard_movie(out, sparse))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn guard_movie(&mut self, out: Out<'static>, sparse: bool) -> Out<'static> {
+        // A worker already registered its own completion when it started.
+        let file = match out {
+            Out::Async(mut writer) => {
+                writer.sparse_append = sparse;
+                return Out::Async(writer);
+            }
+            Out::File(file) => file,
+            other => return other,
+        };
+        let completion = std::sync::Arc::default();
+        self.streams.push(std::sync::Arc::clone(&completion));
+        Out::Movie(super::movie::Movie::new(file, completion, sparse))
     }
 
     pub fn stream(&mut self, path: &str, policy: impl Into<Policy>) -> Result<Out<'static>> {
@@ -1001,14 +1043,21 @@ impl Written {
             None => Out::File(BufWriter::new(self.spool(path)?.try_clone().map_err(export_io)?)),
         };
         #[cfg(not(target_arch = "wasm32"))]
-        if policy == Policy::Strict
-            && std::env::var("EFFECTCRAFT_ASYNC_IO").is_ok_and(|v| v == "1")
+        if policy == Policy::Strict {
+            return Ok(self.movie_writer(path, out));
+        }
+        Ok(out)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn movie_writer(&mut self, path: &str, out: Out<'static>) -> Out<'static> {
+        if std::env::var("EFFECTCRAFT_ASYNC_IO").is_ok_and(|v| v == "1")
             && let Some(ext) = Path::new(path).extension().and_then(|ext| ext.to_str())
             && ["mp4", "mov", "webm"].iter().any(|kind| ext.eq_ignore_ascii_case(kind))
         {
-            return Ok(self.start_writer(out, super::worker::Writer::start));
+            return self.start_writer(out, super::worker::Writer::start);
         }
-        Ok(out)
+        out
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2401,6 +2450,32 @@ mod tests {
     }
 
     #[test]
+    fn a_movie_without_exclusive_rename_installs_only_a_complete_file_or_loses_to_a_late_arrival() {
+        for late in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("movie");
+            let mut files = Written::default();
+            let file = files.open_with(path.to_str().unwrap(), true, reserve_without_exclusive_rename, Identity::capture).unwrap().unwrap();
+            let mut out = files.guard_movie(file, false);
+            out.write_all(b"complete").unwrap();
+            out.finish().unwrap();
+            assert!(!path.exists());
+            if late {
+                fs::write(&path, b"theirs").unwrap();
+                assert!(files.publish(None).is_err());
+                assert_eq!(files.remove(), None);
+                assert_eq!(fs::read(&path).unwrap(), b"theirs");
+            } else {
+                files.publish(None).unwrap();
+                assert_eq!(fs::read(&path).unwrap(), b"complete");
+                assert_eq!(fs::metadata(&path).unwrap().nlink(), 1);
+            }
+            drop(files);
+            assert_eq!(names(dir.path()).unwrap(), ["movie"]);
+        }
+    }
+
+    #[test]
     fn a_new_file_is_published_where_the_filesystem_has_no_exclusive_rename() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame");
@@ -2942,7 +3017,8 @@ mod cleanup_tests {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod async_movies {
     use super::*;
     use crate::credits::Pool;
@@ -2955,6 +3031,63 @@ mod async_movies {
         let out = files.start_writer(stream, |file| Writer::for_test(file, pool));
         assert!(matches!(out, Out::Async(_)));
         out
+    }
+
+    #[test]
+    fn a_dropped_synchronous_follower_cannot_publish_a_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("follower");
+        let mut files = Written::default();
+        let mut out = files.fresh_stream(path.to_str().unwrap()).unwrap();
+        out.write_all(b"header").unwrap();
+        out.flush().unwrap();
+        drop(out);
+        assert!(files.publish(None).is_err());
+        assert_eq!(files.remove(), None);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_failed_synchronous_trailer_seek_poisoning_the_spool_preserves_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("movie");
+        fs::write(&path, b"original").unwrap();
+        let mut files = Written::default();
+        let mut out = files.movie(path.to_str().unwrap(), false).unwrap();
+        out.write_all(b"unfinished").unwrap();
+        let failure = out.seek(SeekFrom::Current(-100)).unwrap_err().to_string();
+        assert_eq!(out.write_all(b"trailer").unwrap_err().to_string(), failure);
+        assert!(out.finish().unwrap_err().to_string().contains(&failure));
+        assert!(files.publish(None).unwrap_err().to_string().contains(&failure));
+        assert_eq!(files.remove(), None);
+        assert_eq!(fs::read(path).unwrap(), b"original");
+    }
+
+    #[test]
+    fn a_queued_hole_follows_pending_data_and_a_zero_patch_overwrites_it() {
+        static POOL: Pool = Pool::new(usize::MAX);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("movie");
+        let mut files = Written::default();
+        let out = movie(&mut files, &path, &POOL);
+        let mut out = files.guard_movie(out, true);
+        let dense = vec![0xa5; 128 * 1024];
+        let gap = vec![0; 2 * POOL.receipt().live];
+        out.write_all(b"head").unwrap();
+        out.write_all(&dense).unwrap();
+        out.write_all(&gap).unwrap();
+        out.write_all(b"end").unwrap();
+        out.seek(SeekFrom::Start(4)).unwrap();
+        out.write_all(&gap[..dense.len()]).unwrap();
+        let length = out.finish().unwrap();
+        assert_eq!(POOL.receipt().live, 0);
+        assert!(!path.exists());
+        files.publish(None).unwrap();
+        let bytes = fs::read(path).unwrap();
+        assert_eq!(bytes.len() as u64, length);
+        assert_eq!(bytes.len(), dense.len() + gap.len() + 7);
+        assert!(bytes.starts_with(b"head") && bytes.ends_with(b"end"));
+        assert!(bytes[4..bytes.len() - 3].iter().all(|&byte| byte == 0));
     }
 
     #[test]

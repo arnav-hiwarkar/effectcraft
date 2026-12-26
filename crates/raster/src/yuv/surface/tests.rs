@@ -16,6 +16,10 @@ fn active(bytes: &[u8], stride: usize, width: usize, rows: usize) -> Vec<u8> {
 }
 
 fn padded(img: &Image, bg: [f32; 3], format: Format) -> Result<(Vec<u8>, Vec<u8>), WriteError> {
+    padded_over(img, bg, format, false)
+}
+
+fn padded_over(img: &Image, bg: [f32; 3], format: Format, rgb8: bool) -> Result<(Vec<u8>, Vec<u8>), WriteError> {
     let n = if format == Format::P010Le { 2 } else { 1 };
     let (w, h) = (img.width as usize, img.height as usize);
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
@@ -30,7 +34,11 @@ fn padded(img: &Image, bg: [f32; 3], format: Format) -> Result<(Vec<u8>, Vec<u8>
         y: Plane { bytes: &mut y, stride: ys },
         uv: Plane { bytes: &mut uv, stride: uvs },
     };
-    dst.write_over(img, bg)?;
+    if rgb8 {
+        dst.write_over_rgb8(img, bg)?;
+    } else {
+        dst.write_over(img, bg)?;
+    }
     Ok((active(&y, ys, w * n, h), active(&uv, uvs, 2 * cw * n, ch)))
 }
 
@@ -50,12 +58,25 @@ fn nv12_matches_planar_over_at_edges_and_dither_coordinates() -> Result<(), Writ
                 _ => [-0.4, f32::NAN, 2.0, 1.1],
             };
         }
-        for dither in [false, true] {
-            let (y, uv) = padded(&img, bg, Format::Nv12 { dither })?;
-            let (u, v) = uv.as_chunks::<2>().0.iter().map(|&[u, v]| (u, v)).unzip();
-            let reference = Yuv420 { codes: Codes420::Eight, dither }.over(&img, bg);
-            assert_eq!(Frame420::Bits8(Planes { y, u, v }), reference);
-        }
+        check_nv12(&img, bg)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_blocks_respect_bottom_row_edits_and_position_dependent_dither() -> Result<(), WriteError> {
+    let mut img = Image::filled(97, 2, [0.5, 0.5, 0.5, 1.0]);
+    // Only the last pixel of the second row of one complete block changes.
+    img.data[97 + 47] = [0.0, 0.0, 1.0, 1.0];
+    check_nv12(&img, [0.0; 3])
+}
+
+fn check_nv12(img: &Image, bg: [f32; 3]) -> Result<(), WriteError> {
+    for dither in [false, true] {
+        let (y, uv) = padded(img, bg, Format::Nv12 { dither })?;
+        let (u, v) = uv.as_chunks::<2>().0.iter().map(|&[u, v]| (u, v)).unzip();
+        let reference = Yuv420 { codes: Codes420::Eight, dither }.over(img, bg);
+        assert_eq!(Frame420::Bits8(Planes { y, u, v }), reference);
     }
     Ok(())
 }
@@ -71,6 +92,47 @@ fn unpack(bytes: &[u8]) -> Vec<u16> {
             word >> 6
         })
         .collect()
+}
+
+#[test]
+fn pitched_p010_matches_individual_cells_across_native_blocks_and_tails() -> Result<(), WriteError> {
+    let bg = [0.19, 0.7, 0.37];
+    let (w, h) = (35usize, 5usize);
+    let mut img = Image::new(w as u32, h as u32);
+    for (i, pixel) in img.data.iter_mut().enumerate() {
+        let noise = |seed| crate::hash_noise((i % w) as u32, (i / w) as u32, seed);
+        let a = noise(3);
+        *pixel = match i % 19 {
+            0 => [0.125, 0.3, 0.0, f32::NAN],
+            1 => [f32::NAN, -0.4, 1.2, 0.5],
+            _ => [a * noise(0), a * noise(1), a * noise(2), a],
+        };
+    }
+    // Grouping these Cb additions by row changes the ten-bit result.
+    for (i, [r, g, b]) in [0, 1, w, w + 1].into_iter().zip([[32, 248, 249], [30, 54, 76], [121, 20, 112], [70, 132, 29]]) {
+        img.data[i] = [UNIT8[r], UNIT8[g], UNIT8[b], 1.0];
+    }
+    for rgb8 in [false, true] {
+        let pack = |img: &Image| padded_over(img, bg, Format::P010Le, rgb8);
+        let (luma, uv) = pack(&img)?;
+        for y in (0..h).step_by(2) {
+            for x in (0..w).step_by(2) {
+                let (cols, rows) = ((w - x).min(2), (h - y).min(2));
+                let mut cell = Image::new(cols as u32, rows as u32);
+                for (j, pixel) in cell.data.iter_mut().enumerate() {
+                    *pixel = img.data[(y + j / cols) * w + x + j % cols];
+                }
+                let (cy, cuv) = pack(&cell)?;
+                for (dy, row) in cy.chunks_exact(2 * cols).enumerate() {
+                    let start = ((y + dy) * w + x) * 2;
+                    assert_eq!(&luma[start..start + row.len()], row);
+                }
+                let start = (y / 2 * w.div_ceil(2) + x / 2) * 4;
+                assert_eq!(&uv[start..start + 4], cuv);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

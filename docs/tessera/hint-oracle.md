@@ -4,6 +4,9 @@ Status is source only. No build, patch application, timing, bitrate or
 independent decode result exists for this experiment. The native opt-in is
 `EFFECTCRAFT_ENCODER_PRIORS=1`. Keep it off by default.
 
+For the separate stock HEVC experiment, see [replaying a stable P picture](hevc-stills.md).
+It has its own switch and requires no codec patch.
+
 ## Two different savings
 
 * **Stock HEVC and AV1, shared 8-bit GOP input.** The renderer sometimes
@@ -24,9 +27,10 @@ independent decode result exists for this experiment. The native opt-in is
   against that combined codec for a search trial. Record the resolved source
   and both patches in the measurement receipt. The encoder's inherent
   `encode_with_render_hints` takes precedence over the stock extension trait.
-  Without it, proposals can still cost preparation time and the stock
-  adapter encodes once and reports refusal. Empty advice and prefix repair
-  select ordinary encoding explicitly.
+  The matching patch advertises `RENDER_HINTS`. Stock and older builds
+  without the flag decline at job setup, before the pair walk or saliency
+  scan. Empty advice and prefix repair select ordinary encoding explicitly.
+  Held-plane reuse and source metadata remain independent of that flag.
 
 The debug log target is `effectcraft_export`. A widened-plane reuse log
 indicates input work avoided. `verified_searches` counts motion searches

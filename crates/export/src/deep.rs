@@ -78,6 +78,13 @@ impl Source<'_> {
         limited([r, g, b])
     }
 
+    #[inline]
+    fn full_sample(&self, x: usize, row: usize) -> ([u16; 3], f32) {
+        let [r, g, b, a] = self.pixel(x, row);
+        let (l, cb, cr) = limited([r, g, b]);
+        ([sample(l, 4.0), sample(512.0 + 896.0 * cb, 4.0), sample(512.0 + 896.0 * cr, 4.0)], a)
+    }
+
     /// Use 12 bits for ProRes 4:4:4 and 10 for 4:2:2 and 4:2:0.
     /// One chroma cell covers DX × DY pixels. At odd edges only actual samples count.
     pub fn pack<const DX: usize, const DY: usize>(&self, w: usize, y: &mut [u16], u: &mut [u16], v: &mut [u16]) {
@@ -85,10 +92,7 @@ impl Source<'_> {
         y.par_chunks_mut(w * DY).zip(u.par_chunks_mut(cw)).zip(v.par_chunks_mut(cw)).enumerate().for_each(|(cy, ((ys, us), vs))| {
             if DX == 1 && DY == 1 {
                 for (x, ((y, u), v)) in ys.iter_mut().zip(us).zip(vs).enumerate() {
-                    let (l, cb, cr) = self.yuv(x, cy);
-                    *y = sample(l, 4.0);
-                    *u = sample(512.0 + 896.0 * cb, 4.0);
-                    *v = sample(512.0 + 896.0 * cr, 4.0);
+                    [*y, *u, *v] = self.full_sample(x, cy).0;
                 }
                 return;
             }
@@ -128,12 +132,27 @@ impl Source<'_> {
         let mut frame = Frame::new(w, h, chroma, bits, self.channels == Channels::Rgba)?;
         let w = w as usize;
         let (y, u, v) = (&mut frame.y, &mut frame.cb, &mut frame.cr);
+        let max = ((1u16 << bits) - 1) as f32;
+        // In 4:4:4:4 each plane has the same grid. Use the coverage already
+        // read for colour instead of walking the float image a second time.
+        if chroma == ChromaFormat::Yuv444
+            && let Some(alpha) = frame.alpha.as_mut()
+        {
+            let rows = (y.par_chunks_mut(w), u.par_chunks_mut(w), v.par_chunks_mut(w), alpha.par_chunks_mut(w));
+            rows.into_par_iter().enumerate().for_each(|(row, (y, u, v, alpha))| {
+                for (x, (((y, u), v), a)) in y.iter_mut().zip(u).zip(v).zip(alpha).enumerate() {
+                    let (colour, coverage) = self.full_sample(x, row);
+                    [*y, *u, *v] = colour;
+                    *a = (coverage * max).round() as u16;
+                }
+            });
+            return Ok(frame);
+        }
         match chroma {
             ChromaFormat::Yuv444 => self.pack::<1, 1>(w, y, u, v),
             ChromaFormat::Yuv422 => self.pack::<2, 1>(w, y, u, v),
         }
         if let Some(alpha) = frame.alpha.as_mut() {
-            let max = ((1u16 << bits) - 1) as f32;
             alpha.par_chunks_mut(w).enumerate().for_each(|(row, dst)| {
                 for (x, a) in dst.iter_mut().enumerate() {
                     *a = (self.pixel(x, row)[3] * max).round() as u16;
@@ -166,6 +185,25 @@ mod tests {
         let rgb = source.prores(3, 1, ChromaFormat::Yuv422).unwrap();
         assert!(rgb.cr[1] > rgb.cr[0], "the unpaired transparent pixel should be red over the background");
         assert!(rgb.alpha.is_none());
+    }
+
+    #[test]
+    fn full_chroma_alpha_tracks_colour_across_padded_rows() {
+        let mut img = Image::new(2, 2);
+        img.data.copy_from_slice(&[[0.1, 0.2, 0.0, 0.4], [0.8, 0.4, 0.1, 0.85], [0.0, 0.0, 0.2, 0.5], [f32::NAN; 4]]);
+        for mode in [AlphaMode::Straight, AlphaMode::Premultiplied] {
+            let source = Source { img: &img, channels: Channels::Rgba, mode, bg: [1.0; 3] };
+            let frame = source.prores(3, 3, ChromaFormat::Yuv444).unwrap();
+            let (mut y, mut u, mut v) = ([0; 9], [0; 9], [0; 9]);
+            source.pack::<1, 1>(3, &mut y, &mut u, &mut v);
+            assert_eq!(frame.y, y);
+            assert_eq!(frame.cb, u);
+            assert_eq!(frame.cr, v);
+            let alpha = frame.alpha.unwrap();
+            assert!(alpha[0] < alpha[3] && alpha[3] < alpha[1]);
+            assert_eq!(alpha[2], 0);
+            assert!(alpha[4..].iter().all(|&a| a == 0));
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@
 mod output;
 mod prefetch;
 mod process;
+mod seek;
 
 use std::io::{self, Cursor};
 use std::sync::Arc;
@@ -12,13 +13,13 @@ use craft_frame::VideoFrame;
 use craft_media::ByteSource;
 use craft_media::isobmff::{self, Brand, CodecConfig, FragmentedWriter, Mp4File, SampleEntry, Track, TrackConfig, WriteSample, WriterOptions};
 use craft_media_source::{MediaError, Result, cancel::cancelled};
-use effectcraft_time::Tick;
 
 use super::{ISOBMFF_IDENTITY_MATRIX, stats, unescape_rbsp};
 
 const INPUT_LIMIT: usize = 16 << 20;
 const OUTPUT_LIMIT: usize = 384 << 20;
 const WINDOW_LIMIT: usize = 64 << 20;
+const INITIAL_FRAMES: usize = 16;
 const MAX_FRAMES: usize = 120;
 // The private fragment uses one unit per picture. Original timestamps never
 // leave the reader and are restored only after verifying every returned ordinal.
@@ -202,7 +203,11 @@ fn picture(codec: Codec, mut data: &[u8], sync: bool) -> bool {
 #[derive(Clone, Copy)]
 enum Transfer {
     Full,
+    // Synchronous VAAPI trims device preroll. Only a proven scan of
+    // consecutive IDRs can group independent pictures in one request.
+    SingleGopSurface,
     Surface,
+    PooledSurface,
     SequentialSurface,
 }
 
@@ -221,6 +226,7 @@ struct Batch {
     // First frame on the raw and framecrc pipes. Earlier pictures only
     // establish decoder references on backends that can trim on the device.
     download: usize,
+    // First retained picture. A reverse request selects the last one.
     target: usize,
     end: usize,
 }
@@ -232,17 +238,18 @@ impl Batch {
             return None;
         }
         let (download, max_keep, max_bytes) = match transfer {
-            Transfer::Full => (start, 16, WINDOW_LIMIT),
-            Transfer::Surface => (target, 16, WINDOW_LIMIT),
+            Transfer::Full => (start, INITIAL_FRAMES, WINDOW_LIMIT),
+            Transfer::SingleGopSurface | Transfer::Surface | Transfer::PooledSurface => (target, INITIAL_FRAMES, WINDOW_LIMIT),
             Transfer::SequentialSurface => (target, u64::BITS as usize, 4 * WINDOW_LIMIT),
         };
         let keep = slots.min(max_keep).min(room.min(max_bytes) / format.bytes());
         let limit = (target + keep).min(start + MAX_FRAMES).min(download + OUTPUT_LIMIT / format.bytes()).min(track.samples.len());
+        let single_gop = matches!(transfer, Transfer::Full | Transfer::SingleGopSurface);
         let mut bytes = 0;
         let mut end = start;
         while end < limit {
             let sample = &track.samples[end];
-            if (matches!(transfer, Transfer::Full) && sample.is_sync && end != start) || sample.size as usize > INPUT_LIMIT - bytes {
+            if (single_gop && sample.is_sync && end != start) || sample.size as usize > INPUT_LIMIT - bytes {
                 break;
             }
             bytes += sample.size as usize;
@@ -294,7 +301,10 @@ pub(super) struct Route {
     tried: bool,
     ready: Option<(Format, Arc<process::Install>)>,
     pending: Option<prefetch::Pending>,
+    parked: Vec<seek::Window>,
+    sync_scan: Option<seek::Scan>,
     forward: bool,
+    descending: bool,
     first: usize,
     used: u64,
     frames: Vec<Arc<VideoFrame>>,
@@ -302,12 +312,19 @@ pub(super) struct Route {
 
 impl Route {
     pub(super) fn clear(&mut self) {
+        self.sync_scan = None;
+        self.parked.clear();
+        self.clear_active();
+    }
+
+    fn clear_active(&mut self) {
         if !self.frames.is_empty() {
             log::debug!("media: hardware window served {} distinct pictures of {}", self.used.count_ones(), self.frames.len());
         }
         stats::evicted(self.frames.len() as u64);
         self.pending = None;
         self.frames.clear();
+        self.descending = false;
         self.used = 0;
     }
 
@@ -315,6 +332,11 @@ impl Route {
     // Holds are harmless. A backward hit or skipped index disarms this run.
     fn record_hit(&mut self, i: usize) -> bool {
         let seen = self.used.count_ones() as usize;
+        if self.descending {
+            // In a reverse run the used bits form a contiguous suffix.
+            let last = self.frames.len() - seen;
+            self.descending = i == last || i + 1 == last;
+        }
         if i == seen && self.forward {
             self.used |= 1u64 << i;
             return i + 1 == (self.frames.len() * 3).div_ceil(4);
@@ -354,16 +376,16 @@ impl Route {
             self.clear();
             return Err(MediaError::Cancelled);
         }
-        if let Some(i) = target.checked_sub(self.first)
-            && let Some(hit) = self.frames.get(i).cloned()
-        {
+        if let Some((hit, predict)) = self.cached(target) {
             stats::hit();
-            if self.record_hit(i)
-                && install.prefetch
+            if predict
+                && install.prefetch()
                 && let Some(batch) = Batch::ahead(format, track, self.first, self.frames.len(), room, slots)
+                && !self.parked_contains(batch.target)
                 && let Some(permit) = process::Permit::acquire()
                 && let Some(input) = batch.fragment(file, source, index)
             {
+                self.parked.clear();
                 self.pending = prefetch::Pending::start(batch, move |stop| install.decode(batch, input, permit, stop)).ok();
             }
             if cancelled() {
@@ -374,21 +396,24 @@ impl Route {
         }
         let pending = self.pending.take().filter(|job| job.matches(target, room, slots));
         let transfer = if cfg!(target_os = "macos") {
-            Transfer::surface(self.first, self.frames.len(), self.used, target)
-        } else if install.prefetch {
-            Transfer::Surface
+            self.mac_transfer(target, install.pool)
+        } else if install.pool {
+            Transfer::PooledSurface
+        } else if install.api == "vaapi" {
+            Transfer::SingleGopSurface
         } else {
             Transfer::Full
         };
-        self.clear();
         let started = stats::timer();
         let (batch, result, prefetched) = if let Some(job) = pending {
+            self.clear();
             (job.batch, job.finish(), true)
         } else {
-            let Some(batch) = Batch::plan(format, track, target, room, slots, transfer) else { return Ok(None) };
+            let Some(batch) = self.demand(format, track, target, room, slots, transfer) else { return Ok(None) };
             let Some(permit) = process::Permit::acquire() else { return Ok(None) };
             let Some(input) = batch.fragment(file, source, index) else {
                 if cancelled() {
+                    self.clear();
                     return Err(MediaError::Cancelled);
                 }
                 return Ok(None);
@@ -397,6 +422,7 @@ impl Route {
         };
         stats::add_decode_time(started);
         if cancelled() {
+            self.clear();
             return Err(MediaError::Cancelled);
         }
         match result {
@@ -404,17 +430,7 @@ impl Route {
                 stats::miss();
                 stats::decoded((batch.end - batch.start) as u64);
                 stats::frames((batch.end - batch.start) as u64);
-                self.first = target;
-                self.forward = true;
-                self.used = 1;
-                self.frames = pictures
-                    .into_iter()
-                    .zip(&track.samples[target..batch.end])
-                    .map(|(mut frame, sample)| {
-                        frame.pts = Tick::from_units(sample.pts, i64::from(track.timescale));
-                        Arc::new(frame)
-                    })
-                    .collect();
+                let hit = self.publish(batch, track, target, pictures);
                 log::debug!(
                     "media: hardware download verified, input_frames={} surface_preroll={} pipe_bytes={} cached_frames={} prefetched={prefetched} demand_us={}",
                     batch.end - batch.start,
@@ -423,7 +439,7 @@ impl Route {
                     self.frames.len(),
                     started.elapsed().as_micros()
                 );
-                Ok(self.frames.first().cloned())
+                Ok(hit)
             }
             // An earlier request may have been cancelled while this one
             // still wants its successor. Leave the route available.
@@ -464,6 +480,31 @@ mod tests {
         let reordered = generated_h264_movie(12, 12, 2);
         let file = isobmff::open(reordered.bytes.as_ref()).unwrap();
         assert!(!regular(&file.tracks[0]));
+    }
+
+    #[test]
+    fn synchronous_surface_seek_charges_only_the_suffix_and_stops_at_the_next_idr() {
+        let movie = generated_h264_movie(64, 60, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let next = track.samples.iter().enumerate().skip(1).find(|(_, sample)| sample.is_sync).unwrap().0;
+        let target = next - 2;
+        for ten in [false, true] {
+            let format = Format { width: 3840, height: 2160, codec: Codec::Hevc, ten };
+            let bytes = format.bytes();
+            let plan = |room, slots| Batch::plan(format, track, target, room, slots, Transfer::SingleGopSurface);
+            assert!(Batch::plan(format, track, target, WINDOW_LIMIT, 16, Transfer::Full).is_none());
+            let run = plan(WINDOW_LIMIT, 16).unwrap();
+            assert_eq!(run.start, track.sync_sample_before(target));
+            assert!(run.start < run.download);
+            assert_eq!(run.download, target);
+            assert_eq!(run.end, next);
+            assert!(plan(bytes - 1, 16).is_none());
+            assert!(plan(WINDOW_LIMIT, 0).is_none());
+            let one = plan(WINDOW_LIMIT, 1).unwrap();
+            assert_eq!(one.end - one.download, 1);
+            assert!(one.end - one.start > super::OUTPUT_LIMIT / bytes);
+        }
     }
 
     #[test]

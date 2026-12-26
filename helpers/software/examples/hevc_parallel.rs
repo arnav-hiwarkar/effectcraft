@@ -1,5 +1,8 @@
 //! Linux live check. Use a trusted installation and a fresh output directory.
 //! Generate a moving cross over tile boundaries and an independently decodable tail.
+#[path = "hevc_parallel/screen.rs"]
+mod screen;
+
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
@@ -23,21 +26,46 @@ fn sha256(file: &mut File) -> io::Result<[u8; 32]> {
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
-    let [_, program, directory] = args.as_slice() else {
-        return Err(io::Error::other("expected absolute kvazaar executable and output directory"));
+    if let [_, program, directory, check, mode] = args.as_slice() {
+        let executable = Path::new(program);
+        let expected_sha256 = sha256(&mut File::open(executable)?)?;
+        let require = match mode.to_str() {
+            Some("measure") => None,
+            Some("require-wpp") => Some(0),
+            Some("require-tiles") => Some(1),
+            _ => return Err(io::Error::other("expected measure, require-wpp or require-tiles")),
+        };
+        let accepted = screen::run(Install { executable, expected_sha256 }, Path::new(directory), Path::new(check))?;
+        if require.is_some_and(|i| !accepted[i]) {
+            return Err(io::Error::other("parallel recipe rejected by the size or decoded PSNR guard"));
+        }
+        return Ok(());
+    }
+    let (program, directory, intra) = match args.as_slice() {
+        [_, program, directory] => (program, directory, false),
+        [_, program, directory, flag] if flag == "--intra" => (program, directory, true),
+        _ => return Err(io::Error::other("expected absolute kvazaar executable, output directory and optional --intra")),
     };
     let executable = Path::new(program);
     let expected_sha256 = sha256(&mut File::open(executable)?)?;
-    for (name, provider, width, height, threads) in [
+    let parallel = [
         ("wpp", Provider::KvazaarHevcWpp, 1026, 514, 4),
         ("wide", Provider::KvazaarHevcTiles, 1024, 256, 2),
         ("grid", Provider::KvazaarHevcTiles, 1026, 514, 4),
         ("uhd", Provider::KvazaarHevcTiles, 3840, 2160, 8),
-    ] {
-        let request = Request { provider, width, height, fps_num: 30000, fps_den: 1001, frames: 6, target_kbps: 8000, keyint: 4, threads };
+    ];
+    let proxies = [
+        ("serial", Provider::KvazaarHevcIntra, 320, 192, 1),
+        ("overlap", Provider::KvazaarHevcIntra, 1026, 514, 2),
+        ("proxy4k", Provider::KvazaarHevcIntra, 3840, 2160, 4),
+    ];
+    let cases = if intra { &proxies[..] } else { &parallel[..] };
+    for &(name, provider, width, height, threads) in cases {
+        let keyint = if intra { 1 } else { 4 };
+        let request = Request { provider, width, height, fps_num: 30000, fps_den: 1001, frames: 6, target_kbps: 8000, keyint, threads };
         let dir = Path::new(directory);
         let mut full = File::create_new(dir.join(format!("{name}.hevc")))?;
-        let mut tail = File::create_new(dir.join(format!("{name}-tail.hevc")))?;
+        let mut tail = if intra { None } else { Some(File::create_new(dir.join(format!("{name}-tail.hevc")))?) };
         eprintln!("testing {name} {request:?}");
         let receipt = encode_into(
             request,
@@ -61,8 +89,12 @@ fn main() -> io::Result<()> {
                     return Err(io::Error::other("unexpected IDR cadence"));
                 }
                 full.write_all(&packet.bytes)?;
-                if packet.index >= request.keyint {
-                    tail.write_all(&packet.bytes)?;
+                if let Some(tail) = &mut tail {
+                    if packet.index >= request.keyint {
+                        tail.write_all(&packet.bytes)?;
+                    }
+                } else {
+                    File::create_new(dir.join(format!("{name}-{}.hevc", packet.index)))?.write_all(&packet.bytes)?;
                 }
                 Ok(())
             },

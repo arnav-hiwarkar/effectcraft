@@ -191,3 +191,234 @@ fn shape_placement_is_part_of_the_prefix_at_reduced_resolution() {
     assert!(new.planned_input(&ctx, &ctx.comp.layers[0]).is_none());
     assert_eq!(new.comp_frame(id, t), Renderer::new(&moved, &NoFootage, r.opts).comp_frame(id, t));
 }
+
+// Original scene built from the masked card. Move the card's effects onto an
+// adjustment and put a moving accent above it, outside the adjusted composite.
+fn adjusted(tail: &str) -> (Project, ItemId) {
+    let (mut p, id) = scene(tail);
+    let comp = p.comp(id).unwrap().clone();
+    let t = comp.frame_duration();
+    let item = comp.layers[0].source.item().unwrap();
+    let mut grade = build::layer(&mut p, &comp, "Grade", LayerSource::Solid { item }, (63, 41), None);
+    grade.switches.adjustment = true;
+    grade.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(73.0);
+    grade.props.sub_mut("effects").unwrap().children = std::mem::take(&mut p.comp_mut(id).unwrap().layers[0].props.sub_mut("effects").unwrap().children);
+    let solid = Solid { color: [0.95, 0.2, 0.3], width: 9, height: 7, pixel_aspect: 1.0 };
+    let item = p.add_item("Accent", Label::Red, None, ItemKind::Solid(solid));
+    let mut accent = build::layer(&mut p, &comp, "Accent", LayerSource::Solid { item }, (9, 7), None);
+    accent.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([12.5, 16.25, 0.0])), Keyframe::new(t + t, Value::Vec3([47.25, 20.5, 0.0]))];
+    let layers = &mut p.comp_mut(id).unwrap().layers;
+    layers.insert(0, grade);
+    layers.insert(0, accent);
+    (p, id)
+}
+
+#[test]
+fn a_moving_foreground_reuses_the_adjusted_canvas_in_blend_space() {
+    use crate::pipeline::ADJUSTMENT_PASSES;
+    use effectcraft_raster::Pack;
+
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        let (mut p, id) = adjusted("ec.channel.invert");
+        p.settings.bit_depth = depth;
+        p.settings.blend_linear = depth != BitDepth::Bpc8;
+        let t = p.comp(id).unwrap().frame_duration();
+        let times = [Tick::ZERO, t, t + t];
+        let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+        let r = renderer(&p, &cache, &plan);
+        ADJUSTMENT_PASSES.set(0);
+        r.prepare_effects(id, &times);
+        let prepared = ADJUSTMENT_PASSES.get();
+        assert!(prepared > 0);
+        let frames = times.map(|at| r.comp_frame(id, at));
+        let packed = r.comp_frame_cpu_packed(id, t, Pack::Straight);
+        assert_eq!(ADJUSTMENT_PASSES.get(), prepared, "no repeated adjustment work");
+        assert_ne!(frames[0], frames[1]);
+        assert!(frames[0].data.iter().any(|px| px[3] > 0.0 && px[3] < 1.0));
+        let reference = Renderer::new(&p, &NoFootage, r.opts);
+        for (frame, at) in frames.iter().zip(times) {
+            assert_eq!(frame, &reference.comp_frame(id, at));
+        }
+        assert_eq!(packed, reference.comp_frame_cpu_packed(id, t, Pack::Straight));
+    }
+}
+
+#[test]
+fn an_in_point_below_the_adjustment_invalidates_the_visible_prefix() {
+    use crate::pipeline::ADJUSTMENT_PASSES;
+
+    let (mut p, id) = adjusted("ec.channel.invert");
+    let comp = p.comp(id).unwrap().clone();
+    let t = comp.frame_duration();
+    let mut late = build::layer(&mut p, &comp, "Late", comp.layers[0].source.clone(), (9, 7), None);
+    late.in_point = t + t;
+    p.comp_mut(id).unwrap().layers.insert(2, late);
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let r = renderer(&p, &cache, &plan);
+    r.prepare_effects(id, &[Tick::ZERO, t]);
+    ADJUSTMENT_PASSES.set(0);
+    r.comp_frame(id, t);
+    assert_eq!(ADJUSTMENT_PASSES.get(), 0);
+    assert_eq!(r.damage(id, t, t + t, &crate::cache::DrawnRects::default()), crate::cache::Damage::Whole);
+    let frame = r.comp_frame(id, t + t);
+    assert!(ADJUSTMENT_PASSES.get() > 0);
+    assert_eq!(frame, Renderer::new(&p, &NoFootage, r.opts).comp_frame(id, t + t));
+}
+
+#[test]
+fn late_motion_and_clock_effects_cannot_be_baked_into_a_background() {
+    for tail in ["ec.channel.invert", "ec.noise.noise"] {
+        let (mut p, id) = adjusted(tail);
+        let t = p.comp(id).unwrap().frame_duration();
+        if tail == "ec.channel.invert" {
+            p.comp_mut(id).unwrap().layers[2].props.prop_mut("transform/opacity").unwrap().keys =
+                vec![Keyframe::new(t, Value::Scalar(100.0)), Keyframe::new(t + t, Value::Scalar(25.0))];
+        }
+        let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+        let r = renderer(&p, &cache, &plan);
+        r.prepare_effects(id, &[Tick::ZERO, t]);
+        let ctx = r.eval_ctx(id, t + t).unwrap();
+        assert!(r.planned_backdrop(&ctx, &r.visible_layers(&ctx)).is_none());
+        assert_eq!(r.comp_frame(id, ctx.time), Renderer::new(&p, &NoFootage, r.opts).comp_frame(id, ctx.time));
+    }
+}
+
+#[test]
+fn a_changed_solid_or_eviction_returns_to_live_compositing() {
+    let (mut p, id) = adjusted("ec.channel.invert");
+    let t = p.comp(id).unwrap().frame_duration();
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let r = renderer(&p, &cache, &plan);
+    r.prepare_effects(id, &[Tick::ZERO, t]);
+    let before = r.comp_frame(id, t);
+    let item = p.comp(id).unwrap().layers[2].source.item().unwrap();
+    let ItemKind::Solid(s) = &mut p.item_mut(item).unwrap().kind else { panic!("expected a solid source") };
+    s.color = [0.8, 0.1, 0.3];
+    let r = renderer(&p, &cache, &plan);
+    let after = r.comp_frame(id, t);
+    assert_ne!(before, after);
+    assert_eq!(after, Renderer::new(&p, &NoFootage, r.opts).comp_frame(id, t));
+    let fresh = EffectPlan::default();
+    let r = renderer(&p, &cache, &fresh);
+    let ctx = r.eval_ctx(id, t).unwrap();
+    r.prepare_effects(id, &[Tick::ZERO, t]);
+    assert!(r.planned_backdrop(&ctx, &r.visible_layers(&ctx)).is_some());
+    cache.clear();
+    r.prepare_effects(id, &[Tick::ZERO, t]);
+    assert!(r.planned_backdrop(&ctx, &r.visible_layers(&ctx)).is_none());
+    assert_eq!(after, r.comp_frame(id, t));
+}
+
+#[test]
+fn deferred_pairs_start_with_the_adjusted_background_even_outside_the_mover() {
+    use effectcraft_raster::Pack;
+
+    let (mut p, id) = adjusted("ec.channel.invert");
+    p.settings.bit_depth = BitDepth::Bpc8;
+    let comp = p.comp_mut(id).unwrap();
+    comp.width = 74;
+    comp.height = 50;
+    let t = comp.frame_duration();
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let r = renderer(&p, &cache, &plan);
+    let reference = Renderer::new(&p, &NoFootage, r.opts);
+    r.prepare_effects(id, &[Tick::ZERO, t]);
+    let held = cache.stats().bytes;
+    assert!(held > 0 && held < std::mem::size_of_val(reference.comp_frame(id, t).data.as_slice()));
+
+    for at in [t, Tick::ZERO, t + t] {
+        for to in [Pack::Straight, Pack::Over([0.15, 0.26, 0.8]), Pack::Alpha, Pack::Premultiplied] {
+            let want = reference.comp_frame_cpu_packed(id, at, to);
+            let actual = r.comp_frame_cpu_packed_with(id, at, to, |rows| {
+                let mut out = Vec::new();
+                let mut scratch = Vec::new();
+                for pair in 0..rows.size().1 as usize / 2 {
+                    assert_eq!(rows.draw_pair(pair, &mut scratch), 0..rows.size().0 as usize);
+                    out.extend_from_slice(scratch.as_flattened());
+                }
+                Some(out)
+            });
+            assert_eq!(actual.unwrap(), want);
+            // A declining sink must still have the original canvas available.
+            let declined = r.comp_frame_cpu_packed_with(id, at, to, |rows| {
+                assert_eq!(rows.draw_pair(0, &mut Vec::new()), 0..rows.size().0 as usize);
+                None::<()>
+            });
+            assert_eq!(declined.unwrap_err(), want);
+        }
+    }
+    cache.forget_job();
+    let ctx = r.eval_ctx(id, t).unwrap();
+    assert!(r.planned_backdrop(&ctx, &r.visible_layers(&ctx)).is_none());
+}
+
+#[test]
+fn a_borrowed_background_survives_eviction_only_for_the_current_draw() {
+    use crate::memory::MemoryHolder;
+    use effectcraft_raster::Pack;
+
+    let (mut p, id) = adjusted("ec.channel.invert");
+    p.settings.bit_depth = BitDepth::Bpc8;
+    let comp = p.comp_mut(id).unwrap();
+    comp.width = 74;
+    comp.height = 50;
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let r = renderer(&p, &cache, &plan);
+    let ctx = r.eval_ctx(id, Tick::ZERO).unwrap();
+    r.prepare_effects(id, &[ctx.time, ctx.comp.frame_duration()]);
+    let visible = r.visible_layers(&ctx);
+    let (canvas, _) = r.planned_backdrop(&ctx, &visible).unwrap();
+    assert_eq!(cache.drop_oldest(), 0, "a live row consumer owns these bytes");
+    let rows = canvas.byte_rows(Pack::Straight).unwrap();
+    let mut first = Vec::new();
+    assert_eq!(rows.draw_pair(10, &mut first), 0..rows.size().0 as usize);
+    cache.clear();
+    assert!(r.planned_backdrop(&ctx, &visible).is_none());
+    let mut after = Vec::new();
+    assert_eq!(rows.draw_pair(10, &mut after), 0..rows.size().0 as usize);
+    assert_eq!(after, first);
+}
+
+#[test]
+fn a_mover_over_a_fixed_blur_only_replaces_its_old_and_new_footprints() {
+    use crate::cache::{Damage, DrawnRects};
+    use crate::pipeline::ADJUSTMENT_PASSES;
+    use effectcraft_raster::Pack;
+
+    let (mut p, id) = adjusted("ec.channel.invert");
+    p.settings.bit_depth = BitDepth::Bpc8;
+    let comp = p.comp_mut(id).unwrap();
+    let t = comp.frame_duration();
+    comp.layers[0].props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([27.5, 34.25, 0.0])), Keyframe::new(t, Value::Vec3([36.25, 47.5, 0.0]))];
+    let (cache, plan, rects) = (LayerCache::default(), EffectPlan::default(), DrawnRects::default());
+    let r = renderer(&p, &cache, &plan);
+    let reference = Renderer::new(&p, &NoFootage, r.opts);
+    let mut rebuilt = reference.comp_frame(id, Tick::ZERO);
+    let target = reference.comp_frame(id, t);
+    assert_eq!(r.damage(id, Tick::ZERO, t, &rects), Damage::Whole);
+    r.prepare_effects(id, &[Tick::ZERO, t]);
+    let Damage::Rect(rect) = r.damage(id, Tick::ZERO, t, &rects) else { panic!("expected a local change above the blur") };
+    assert!(rect.x0 > 0 && rect.y0 > 0 && rect.y1 == target.height);
+    let want = target.crop(i64::from(rect.x0), i64::from(rect.y0), rect.x1 - rect.x0, rect.y1 - rect.y0);
+    ADJUSTMENT_PASSES.set(0);
+    let patch = r.comp_region(id, t, rect);
+    assert_eq!(patch, want);
+    for y in 0..patch.height {
+        for x in 0..patch.width {
+            rebuilt.set(rect.x0 + x, rect.y0 + y, patch.get(i64::from(x), i64::from(y)));
+        }
+    }
+    assert_eq!(rebuilt, target);
+    for to in [Pack::Straight, Pack::Alpha, Pack::Premultiplied, Pack::Over([0.3, 0.2, 0.1])] {
+        assert_eq!(r.comp_region_packed(id, t, rect, to), want.packed(to));
+    }
+    assert_eq!(ADJUSTMENT_PASSES.get(), 0);
+
+    // The rectangle has already been scheduled when the cache is cleared.
+    cache.clear();
+    assert_eq!(r.comp_region_packed(id, t, rect, Pack::Straight), want.packed(Pack::Straight));
+    assert!(ADJUSTMENT_PASSES.get() > 0);
+    assert_eq!(r.damage(id, Tick::ZERO, t, &rects), Damage::Whole);
+}

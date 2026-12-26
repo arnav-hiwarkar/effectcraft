@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::client::lock;
 
@@ -26,6 +27,8 @@ struct State {
     crashes: HashMap<String, u32>,
     blocked: Vec<String>,
     loaded: bool,
+    refused: HashMap<u64, (Instant, ProbeFailure)>,
+    retry_generation: u64,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -108,12 +111,75 @@ pub fn blocked() -> Vec<String> {
     s.blocked.clone()
 }
 
-/// Forget every block and crash count.
+// Negative video probe results are short-lived and never written to disk.
+// A bridge may report an unavailable session as unsupported. Repeated
+// lookups must not extend that refusal indefinitely.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
+const MAX_REFUSALS: usize = 128;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ProbeTicket {
+    plan: u64,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ProbeFailure {
+    Unsupported,
+    TimedOut(Duration),
+}
+
+// Compare the next pre-reservation budget with time actually spent waiting
+// for a reply. Ignore sub-100 ms variation in child launch and file setup.
+fn budget_bucket(wait: Duration) -> u128 {
+    wait.as_nanos().div_ceil(100_000_000)
+}
+
+pub(crate) fn begin_probe(plan: u64, budget: Duration) -> Result<ProbeTicket, ProbeFailure> {
+    let s = lock(state());
+    if let Some(&(at, failure)) = s.refused.get(&plan)
+        && at.elapsed() < RETRY_AFTER
+    {
+        match failure {
+            ProbeFailure::TimedOut(waited) if budget_bucket(budget) > budget_bucket(waited) => {}
+            _ => return Err(failure),
+        }
+    }
+    Ok(ProbeTicket { plan, generation: s.retry_generation })
+}
+
+pub(crate) fn note_timeout(ticket: ProbeTicket, waited: Duration) {
+    // An almost exhausted share of startup time says little about a device.
+    if waited >= Duration::from_secs(1) {
+        remember(ticket, ProbeFailure::TimedOut(waited));
+    }
+}
+
+pub(crate) fn note_refusal(ticket: ProbeTicket) {
+    remember(ticket, ProbeFailure::Unsupported);
+}
+
+fn remember(ticket: ProbeTicket, failure: ProbeFailure) {
+    let mut s = lock(state());
+    // An open can take longer than the interval between two Settings scans.
+    // A late reply from before Retry must not repopulate the cleared cache.
+    if s.retry_generation != ticket.generation {
+        return;
+    }
+    s.refused.retain(|_, (at, _)| at.elapsed() < RETRY_AFTER);
+    if s.refused.len() < MAX_REFUSALS {
+        s.refused.entry(ticket.plan).or_insert_with(|| (Instant::now(), failure));
+    }
+}
+
+/// Forget every block, crash count and cached probe refusal.
 pub fn clear() {
     let mut s = lock(state());
     load(&mut s);
     s.blocked.clear();
     s.crashes.clear();
+    s.refused.clear();
+    s.retry_generation = s.retry_generation.wrapping_add(1);
     save(&s);
 }
 
@@ -129,7 +195,12 @@ mod tests {
         }
         assert!(note_crash(id));
         assert!(is_blocked(id) && blocked().iter().any(|b| b == id));
+        // Exercise both kinds of state with the same retry. Separate tests
+        // clearing the process-wide block list could race each other.
+        let pending = begin_probe(7, Duration::ZERO).unwrap();
         clear();
         assert!(!is_blocked(id));
+        note_refusal(pending);
+        assert!(begin_probe(7, Duration::ZERO).is_ok());
     }
 }

@@ -28,7 +28,44 @@ use crate::pipeline::{Beside, Stage};
 use crate::{Cx, ExportError, OutputModule, Report, Result, State, io, wants_audio_for};
 
 pub(crate) mod cluster;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod pcm;
+mod vp9;
 use cluster::{Packet, write_clusters};
+
+struct Vp9Pair {
+    color: vp9::Lane,
+    alpha: Option<vp9::Lane>,
+    #[cfg(not(target_arch = "wasm32"))]
+    _permit: Option<crate::credits::Permit>,
+}
+
+impl Drop for Vp9Pair {
+    fn drop(&mut self) {
+        self.color.report("colour");
+        if let Some(alpha) = &self.alpha {
+            alpha.report("alpha");
+        }
+    }
+}
+
+impl Vp9Pair {
+    fn new(cfg: &craft_video::vp9::EncoderConfig, alpha: bool, reuse: bool) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let permit = vp9::Lane::scratch(cfg)
+            .filter(|_| reuse)
+            .and_then(|bytes| crate::credits::try_acquire(crate::credits::Stage::Encode, bytes * (1 + usize::from(alpha))));
+        #[cfg(not(target_arch = "wasm32"))]
+        let reuse = permit.is_some();
+        let make = || vp9::Lane::new(cfg, reuse);
+        Self {
+            color: make(),
+            alpha: alpha.then(make),
+            #[cfg(not(target_arch = "wasm32"))]
+            _permit: permit,
+        }
+    }
+}
 
 // Element ids (with their length markers).
 pub(crate) const EBML: u32 = 0x1A45_DFA3;
@@ -242,6 +279,38 @@ fn opus_ns(samples: usize) -> u32 {
     ((samples as u64 * 1_000_000_000 + rate / 2) / rate) as u32
 }
 
+/// Shared by a single ladder admission group. Capture only the first
+/// four-second-or-shorter chunk. At very low video rates later chunks
+/// still take the ordinary bounded path, with the original mix boundaries.
+#[derive(Default)]
+pub(crate) struct OpusMix {
+    first: Option<(Tick, Vec<f32>)>,
+}
+
+impl OpusMix {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn fits_parallel_group(&self) -> bool {
+        self.first.as_ref().is_some_and(|(_, samples)| !samples.is_empty() && samples.len() <= 2 * OPUS_RATE as usize)
+    }
+
+    fn append(&mut self, job: &Cx, start: Tick, frames: usize, channels: u8, dst: &mut Vec<f32>) {
+        let (at, stereo) = self.first.get_or_insert_with(|| (start, crate::encode::mix_channels(job, start, frames, OPUS_RATE, 2)));
+        if *at != start || stereo.len() != frames * 2 {
+            dst.extend(crate::encode::mix_channels(job, start, frames, OPUS_RATE, channels));
+        } else {
+            Self::append_stereo(stereo, channels, dst);
+        }
+    }
+
+    fn append_stereo(stereo: &[f32], channels: u8, dst: &mut Vec<f32>) {
+        if channels == 1 {
+            dst.extend(crate::encode::mono(stereo));
+        } else {
+            dst.extend_from_slice(stereo);
+        }
+    }
+}
+
 pub(crate) struct OpusTrack {
     enc: Option<opus::Encoder>,
     cursor: i64,
@@ -276,9 +345,54 @@ impl OpusTrack {
         video.max(audio)
     }
 
-    pub(crate) fn until(&mut self, job: &Cx, until: Tick, finish: bool, mut push: impl FnMut(i64, Vec<u8>, u32)) -> Result<()> {
+    pub(crate) fn until(&mut self, job: &Cx, until: Tick, finish: bool, push: impl FnMut(i64, Vec<u8>, u32)) -> Result<()> {
+        self.until_mixed(job, until, finish, None, push)
+    }
+
+    fn boundary(&self, until: Tick, finish: bool) -> i64 {
+        if finish { self.end } else { until.to_units_floor(i64::from(OPUS_RATE)).min(self.end) }
+    }
+
+    /// A silent leader supplies no PCM. Mix the first audible follower's
+    /// interval once, before workers borrow it, without advancing any track.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn seed_mix(&self, job: &Cx, until: Tick, finish: bool, mix: &mut OpusMix) {
+        if mix.first.is_some() || !self.enabled() {
+            return;
+        }
+        let Some(n) = self.boundary(until, finish).checked_sub(self.cursor) else { return };
+        if (1..=i64::from(OPUS_RATE)).contains(&n) {
+            let start = Tick::from_units(self.cursor, i64::from(OPUS_RATE));
+            mix.first = Some((start, crate::encode::mix_channels(job, start, n as usize, OPUS_RATE, 2)));
+        }
+    }
+
+    /// Workers only see immutable, complete PCM. Decline before touching
+    /// history on a different interval, a slow frame or an empty last mix.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn encode_shared(&mut self, mix: &OpusMix, until: Tick, finish: bool, mut push: impl FnMut(i64, Vec<u8>, u32)) -> Option<Result<()>> {
+        let (start, stereo) = mix.first.as_ref()?;
+        let channels = self.enc.as_ref()?.channels();
+        let end = self.boundary(until, finish);
+        let frames = end.checked_sub(self.cursor)?;
+        if !mix.fits_parallel_group() || stereo.len() as i64 != frames.checked_mul(2)? || *start != Tick::from_units(self.cursor, i64::from(OPUS_RATE)) {
+            return None;
+        }
+        OpusMix::append_stereo(stereo, channels, &mut self.pcm);
+        self.cursor = end;
+        Some(self.encode_ready(finish, &mut push))
+    }
+
+    pub(crate) fn until_mixed(
+        &mut self,
+        job: &Cx,
+        until: Tick,
+        finish: bool,
+        mut shared: Option<&mut OpusMix>,
+        mut push: impl FnMut(i64, Vec<u8>, u32),
+    ) -> Result<()> {
         let Some(channels) = self.enc.as_ref().map(|enc| enc.channels()) else { return Ok(()) };
-        let end = if finish { self.end } else { until.to_units_floor(i64::from(OPUS_RATE)).min(self.end) };
+        let end = self.boundary(until, finish);
         loop {
             if job.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Err(ExportError::Cancelled);
@@ -287,7 +401,11 @@ impl OpusTrack {
             if end > self.cursor {
                 let n = (end - self.cursor).min(4 * i64::from(OPUS_RATE));
                 let start = Tick::from_units(self.cursor, i64::from(OPUS_RATE));
-                self.pcm.extend(crate::encode::mix_channels(job, start, n as usize, OPUS_RATE, channels));
+                if let Some(mix) = shared.take() {
+                    mix.append(job, start, n as usize, channels, &mut self.pcm);
+                } else {
+                    self.pcm.extend(crate::encode::mix_channels(job, start, n as usize, OPUS_RATE, channels));
+                }
                 self.cursor += n;
             }
             let done = self.cursor >= end;
@@ -363,12 +481,9 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         frame_rate: fps,
         loop_filter: true,
     };
-    let new_gops = |frames| {
-        crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, frames, || {
-            let make = || craft_video::vp9::Vp9Encoder::new(cfg.clone());
-            Ok((make(), alpha.then(make)))
-        })
-    };
+    let window = crate::admission::admit(job, comp, st.total);
+    let reuse = !cfg!(target_arch = "wasm32") && !window.limited() && std::env::var("EFFECTCRAFT_VP9_HOLDS").is_ok_and(|v| v == "1");
+    let new_gops = |frames| crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, frames, || Ok(Vp9Pair::new(&cfg, alpha, reuse)));
     let mut gops = new_gops(0..st.total)?;
     let (span_start, span_end) = job.settings.span(comp);
     let mut audio = OpusTrack::new(job, span_start, span_end)?;
@@ -392,12 +507,12 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         audio.until(job, until, finish, |ms, data, discard_ns| frames.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None, discard_ns }))
     };
 
-    let window = crate::admission::admit(job, comp, st.total);
     let mut frames = Vec::new();
     let channels = if alpha { Channels::Rgba } else { colour_channels };
     // The byte input may also arrive as a GPU-packed colour and coverage pair.
     // Share one neutral chroma plane across both channels and all packed frames.
     let neutral = std::sync::OnceLock::new();
+    let chroma = || neutral.get_or_init(|| vec![128u8; w.div_ceil(2) as usize * h.div_ceil(2) as usize]);
     let input = if alpha { Input::Rgba8 } else { Input::Yuv420(Codes420::EightMean.into()) };
     let packed = gops.parallel() && job.gpu_gop_planes();
     let render = |ks| job.gop_frames(comp, ks, (channels, w, h), input, packed);
@@ -407,52 +522,53 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     // Under pressure keep VP9 scratch on the calling thread: no colour/alpha join.
     let limited = window.limited();
     let producer = priors::Producer::new(job, comp, (w, h));
-    let encode_frame =
-        |(color_enc, alpha_enc): &mut (craft_video::vp9::Vp9Encoder, Option<craft_video::vp9::Vp9Encoder>), px: &Pixels, k: u64| -> Result<Frame> {
-            let hints = producer.as_ref().and_then(|producer| producer.for_frame(px, k));
-            if hints.as_ref().is_some_and(|h| h.source.is_some()) {
-                log::debug!(target: "effectcraft_export", "WebM VP9 scene prior index={k} declined=unsupported");
+    let encode_frame = |Vp9Pair { color: color_enc, alpha: alpha_enc, .. }: &mut Vp9Pair, px: &Pixels, k: u64| -> Result<Frame> {
+        let hints = producer.as_ref().and_then(|producer| producer.for_frame(px, k));
+        if hints.as_ref().is_some_and(|h| h.source.is_some()) {
+            log::debug!(target: "effectcraft_export", "WebM VP9 scene prior index={k} declined=unsupported");
+        }
+        let mut planes = |p: &Planes<u8>| color_enc.encode(&p.y, &p.u, &p.v);
+        let (color, a) = match px {
+            Pixels::Vp9Alpha(p, a) if alpha => {
+                let Some(ea) = alpha_enc.as_mut() else { return Err(planes_mismatch()) };
+                let c = chroma();
+                let mut encode_alpha = || Some(ea.encode(a, c, c));
+                if limited { (planes(p), encode_alpha()) } else { rayon::join(|| planes(p), encode_alpha) }
             }
-            let mut planes = |p: &Planes<u8>| color_enc.encode_frame(&p.y, &p.u, &p.v, false);
-            let (color, a) = match px {
-                Pixels::Vp9Alpha(p, a) if alpha => {
-                    let Some(ea) = alpha_enc.as_mut() else { return Err(planes_mismatch()) };
-                    let c = neutral.get_or_init(|| vec![128u8; w.div_ceil(2) as usize * h.div_ceil(2) as usize]);
-                    let mut encode_alpha = || Some(ea.encode_frame(a, c, c, false).data);
-                    if limited { (planes(p), encode_alpha()) } else { rayon::join(|| planes(p), encode_alpha) }
-                }
-                Pixels::Yuv420(_, Frame420::Bits8(p)) if !alpha => (planes(p), None),
-                Pixels::Held420(frame) if !alpha => {
-                    let Frame420::Bits8(p) = frame.as_ref() else { return Err(planes_mismatch()) };
-                    (planes(p), None)
-                }
-                Pixels::Rgba(px) => {
-                    let mut encode_color = || {
-                        if let Some(hints) = hints.as_ref().filter(|hint| hint.repeated_rows.is_some()) {
-                            if let Some(p) = repeated_vp9_pair(px, (w, h), k, hints) {
-                                log::debug!(target: "effectcraft_export", "WebM VP9 colour index={k} converted_rows=2 verified_rows={h}");
-                                return planes(&p);
-                            }
-                            log::debug!(target: "effectcraft_export", "WebM VP9 row prior index={k} declined=unverified");
+            Pixels::Yuv420(_, Frame420::Bits8(p)) if !alpha => (planes(p), None),
+            Pixels::Held420(frame) if !alpha => {
+                let Frame420::Bits8(p) = frame.as_ref() else { return Err(planes_mismatch()) };
+                (planes(p), None)
+            }
+            Pixels::Rgba(px) => {
+                let mut encode_color = || {
+                    if let Some(hints) = hints.as_ref().filter(|hint| hint.repeated_rows.is_some()) {
+                        if let Some(p) = repeated_vp9_pair(px, (w, h), k, hints) {
+                            log::debug!(target: "effectcraft_export", "WebM VP9 colour index={k} converted_rows=2 verified_rows={h}");
+                            return planes(&p);
                         }
-                        planes(&rgba_to_yuv420_mean(px, w as usize, h as usize))
-                    };
-                    let mut encode_alpha = || {
-                        alpha_enc.as_mut().map(|ea| {
-                            let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
-                            ea.encode_frame(&y, &u, &vv, false).data
-                        })
-                    };
-                    if limited { (encode_color(), encode_alpha()) } else { rayon::join(encode_color, encode_alpha) }
-                }
-                _ => return Err(planes_mismatch()),
-            };
-            Ok(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a, discard_ns: 0 })
+                        log::debug!(target: "effectcraft_export", "WebM VP9 row prior index={k} declined=unverified");
+                    }
+                    planes(&rgba_to_yuv420_mean(px, w as usize, h as usize))
+                };
+                let mut encode_alpha = || alpha_enc.as_mut().map(|ea| ea.encode_coverage(px, chroma()));
+                if limited || !alpha { (encode_color(), encode_alpha()) } else { rayon::join(encode_color, encode_alpha) }
+            }
+            _ => return Err(planes_mismatch()),
         };
+        let color = color?;
+        let coverage = a.transpose()?;
+        if color.is_empty() || coverage.as_ref().is_some_and(|packet| packet.is_empty() || packet.key != color.key) {
+            return Err(ExportError::Encode("empty or unsynchronised WebM VP9 packet".into()));
+        }
+        let a = coverage.map(|packet| packet.data);
+        Ok(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a, discard_ns: 0 })
+    };
     let beside = Beside::shared();
     let plan = StreamPlan::vp9(&cfg, alpha, total);
     let stream = Stream::new(job, comp, plan, || format!("{codes:?}{cfg:?}"));
     let mut runs = Runs::new(stream.as_ref(), total, 1);
+    runs.repeat(gops.encoders().len());
     let mut i = 0;
     let mut pixels = Vec::new();
     while i < total {
@@ -542,6 +658,13 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
 
 // audio-only outputs
 
+/// Owned by the queue job. Only the normal audio writer advances the clock.
+pub(crate) trait PcmOutputs {
+    fn open(&mut self, job: &Cx, comp: &Comp, samples: u64, total: u64);
+    fn encode(&mut self, job: &Cx, start: Tick, frames: usize, rate: u32) -> Result<Vec<u8>>;
+    fn finish(&mut self);
+}
+
 fn bytes_per_sample(fmt: AudioFormat) -> u16 {
     match fmt {
         AudioFormat::S16 => 2,
@@ -587,7 +710,7 @@ fn audio_header(aiff: bool, channels: u16, sr: u32, fmt: AudioFormat, frames: u6
 
 /// WAV or AIFF: the comp's audio over the render span (Audio Output: sample rate, mono/stereo,
 /// 16/24-bit integer or 32-bit float; plain AIFF has no float, so 32-bit float is AIFF-C `fl32`).
-pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> Result<Report> {
+pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State, mut batch: Option<&mut dyn PcmOutputs>) -> Result<Report> {
     let sr = job.output.audio_sample_rate.clamp(8_000, 192_000);
     let channels = if job.output.audio_channels == 1 { 1u16 } else { 2 };
     let fmt = job.output.audio_format;
@@ -622,6 +745,9 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
     };
     let mut write = |bytes: &[u8]| job.timed(Stage::Write, || writer.write_all(bytes).map_err(io));
     write(&header)?;
+    if let Some(outputs) = &mut batch {
+        job.timed(Stage::Write, || outputs.open(job, comp, frames, st.total));
+    }
     // Mix in one-second blocks, reporting progress in frames.
     let mut done = 0u64;
     let mut reported = 0u64;
@@ -630,7 +756,11 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
         let sample = start + done as i64;
         let t = Tick::from_units(sample, i64::from(sr));
         let t = if t.to_units_floor(i64::from(sr)) < sample { Tick(t.0.saturating_add(1)) } else { t };
-        let pcm = job.timed(Stage::Audio, || pcm_bytes(&mix(job, t, k as usize, sr), fmt, aiff));
+        let pcm = if let Some(outputs) = &mut batch {
+            outputs.encode(job, t, k as usize, sr)?
+        } else {
+            job.timed(Stage::Audio, || pcm_bytes(&mix(job, t, k as usize, sr), fmt, aiff))
+        };
         write(&pcm)?;
         done += k;
         let now = (u128::from(done) * u128::from(st.total) / u128::from(frames)) as u64;
@@ -646,6 +776,9 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
         write(&[0])?;
     }
     let bytes = job.timed(Stage::Write, || {
+        if let Some(outputs) = batch {
+            outputs.finish();
+        }
         if let Some(file) = file {
             file.finish()
         } else {
@@ -660,6 +793,39 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn declined_ladder_mix_does_not_advance_opus_history() {
+        use effectcraft_project::render_queue::OutputFormat;
+
+        let tick = |n: i64| Tick::from_units(n, i64::from(OPUS_RATE));
+        let frame = opus::Encoder::FRAME_SIZE as i64;
+        let start = 17;
+        let split = start + frame + 13;
+        let end = split + frame;
+        let mut output = OutputModule::for_format(OutputFormat::WebM);
+        output.audio_channels = 2;
+        let make = || OpusTrack { enc: Some(opus_encoder(&output).unwrap()), cursor: start, end, pcm: vec![], packets: 0 };
+        let mut shared = make();
+        let mut direct = make();
+        let mut got = Vec::new();
+        let mut expected = Vec::new();
+        for (from, to, last) in [(start, split, false), (split, end, true)] {
+            let stereo: Vec<_> = (from..to).flat_map(|i| [(i % 31) as f32 / 32.0, -(i % 17) as f32 / 32.0]).collect();
+            direct.pcm.extend_from_slice(&stereo);
+            direct.encode_ready(last, &mut |ms, data, trim| expected.push((ms, data, trim))).unwrap();
+
+            let mut mix = OpusMix { first: Some((tick(from - 1), stereo)) };
+            let mut collect = |ms, data, trim| got.push((ms, data, trim));
+            assert!(shared.encode_shared(&mix, tick(to), last, &mut collect).is_none());
+            mix.first.as_mut().unwrap().0 = tick(from);
+            assert!(shared.encode_shared(&mix, tick(to - 1), false, &mut collect).is_none());
+            shared.encode_shared(&mix, tick(to), last, &mut collect).unwrap().unwrap();
+        }
+        assert!(expected.last().is_some_and(|p| p.2 > 0));
+        assert_eq!(got, expected);
+    }
 
     #[test]
     fn opus_tail_survives_a_cluster_boundary_and_an_empty_last_mix() {

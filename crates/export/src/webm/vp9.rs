@@ -1,0 +1,379 @@
+//! Hold detection local to one closed-GOP worker and one VP9 stream.
+//!
+//! At craft-video a754ce6, fixed-quality prediction reads only the visible
+//! LAST planes and the previous motion map. The profile-0 inter packets are
+//! error resilient, with no previous-frame MV prediction or entropy carry.
+//! Thus equal inter packets give equal motion maps. If LAST is also unchanged,
+//! encoding the same input again gives the same packet AND the same next state.
+//! Recheck these assumptions on codec upgrades. Never apply this to rate debt.
+
+use std::sync::Arc;
+
+use craft_video::vp9::{EncodedFrame, EncoderConfig, Vp9Encoder};
+
+use crate::{ExportError, Result};
+
+const PACKET_LIMIT: usize = 64 << 10;
+const PREFIX_LIMIT: usize = 4;
+
+type Picture = [Vec<u8>; 3];
+
+/// The key and initial inter packets of a constant GOP. The real encoder
+/// stays parked at the end of this prefix during replay. It can resume there
+/// because the rest of the GOP was either empty or entirely fixed-point hits.
+struct Prefix {
+    source: Arc<Picture>,
+    packets: Vec<EncodedFrame>,
+}
+
+enum Sample {
+    Probe { packet: EncodedFrame, last: Picture },
+    Stable { packet: EncodedFrame, source: Arc<Picture> },
+}
+
+pub(super) struct Lane {
+    encoder: Vp9Encoder,
+    enabled: bool,
+    remaining: u32,
+    previous_len: usize,
+    sample: Option<Sample>,
+    prefix: Option<Prefix>,
+    hits: u64,
+    key_hits: u64,
+    submitted: u64,
+    rebuilt: u64,
+}
+
+impl Lane {
+    /// Two reconstructions while checking LAST, one source and bounded packets.
+    pub(super) fn scratch(cfg: &EncoderConfig) -> Option<usize> {
+        let (w, h) = (cfg.width as usize, cfg.height as usize);
+        let pixels = w.checked_mul(h)?;
+        if pixels == 0 || pixels > 4096 * 2160 || cfg.target_kbps.is_some() || cfg.keyframe_interval == 0 {
+            return None;
+        }
+        let picture = pixels + 2 * w.div_ceil(2) * h.div_ceil(2);
+        // Reconstruction collects cropped rows into growing vectors.
+        Some(5 * picture + (PREFIX_LIMIT + 1) * PACKET_LIMIT)
+    }
+
+    pub(super) fn new(cfg: &EncoderConfig, enabled: bool) -> Self {
+        Self {
+            encoder: Vp9Encoder::new(cfg.clone()),
+            enabled: enabled && Self::scratch(cfg).is_some(),
+            remaining: 0,
+            previous_len: 0,
+            sample: None,
+            prefix: None,
+            hits: 0,
+            key_hits: 0,
+            submitted: 0,
+            rebuilt: 0,
+        }
+    }
+
+    /// Per-worker work counts, including abandoned exports. The muxer can
+    /// discard speculative packets, so these are not delivered frame counts.
+    pub(super) fn report(&self, track: &str) {
+        if self.enabled && (self.submitted != 0 || self.hits != 0) {
+            log::debug!(
+                target: "effectcraft_export",
+                "VP9 worker retired track={track} direct={} replayed={} replayed_keys={} rebuilt={}",
+                self.submitted,
+                self.hits,
+                self.key_hits,
+                self.rebuilt
+            );
+        }
+    }
+
+    /// CPU RGBA can have changing colour and stationary coverage. Borrow the
+    /// saved luma only after comparing every alpha byte, including odd edges.
+    pub(super) fn encode_coverage(&mut self, rgba: &[u8], neutral: &[u8]) -> Result<EncodedFrame> {
+        let cfg = self.encoder.config();
+        let count = (cfg.width as usize).checked_mul(cfg.height as usize).ok_or_else(|| ExportError::Encode("VP9 coverage size overflow".into()))?;
+        let pixels = rgba.as_chunks::<4>().0.get(..count).ok_or_else(|| ExportError::Encode("short VP9 coverage input".into()))?;
+        let saved = self.prefix.as_ref().map(|prefix| &prefix.source).or(match &self.sample {
+            Some(Sample::Stable { source, .. }) => Some(source),
+            _ => None,
+        });
+        if let Some(source) = saved
+            && pixels.iter().map(|p| p[3]).eq(source[0].iter().copied())
+        {
+            let source = Arc::clone(source);
+            return self.encode(&source[0], neutral, neutral);
+        }
+        let y: Vec<_> = pixels.iter().map(|p| p[3]).collect();
+        self.encode(&y, neutral, neutral)
+    }
+
+    pub(super) fn encode(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<EncodedFrame> {
+        if !self.enabled {
+            return Ok(self.encoder.encode_frame(y, u, v, false));
+        }
+        // A worker can jump to another group after its last inter. Advance
+        // the logical key clock even if the codec didn't see every picture.
+        let input = [y, u, v];
+        let interval = self.encoder.config().keyframe_interval;
+        let offset = if self.remaining == 0 { 0 } else { (interval - self.remaining) as usize };
+        let frame = if let Some(packet) = self.replay(input, offset)? {
+            self.hits += 1;
+            self.key_hits += u64::from(packet.key);
+            packet
+        } else {
+            self.submitted += 1;
+            let frame = self.encoder.encode_frame(y, u, v, offset == 0);
+            if frame.is_empty() {
+                return Ok(frame);
+            }
+            self.record(input, &frame);
+            frame
+        };
+        self.remaining = if offset == 0 { interval - 1 } else { self.remaining - 1 };
+        Ok(frame)
+    }
+
+    fn replay(&mut self, input: [&[u8]; 3], offset: usize) -> Result<Option<EncodedFrame>> {
+        if let Some(prefix) = &self.prefix {
+            if prefix.source.each_ref().map(Vec::as_slice) == input {
+                if let Some(packet) = prefix.packets.get(offset) {
+                    return Ok(Some(packet.clone()));
+                }
+                // The prefix is discarded at the first source change, so any
+                // stable sample here shares the source we just checked.
+                return Ok(match &self.sample {
+                    Some(Sample::Stable { packet, .. }) => Some(packet.clone()),
+                    _ => None,
+                });
+            }
+            // An edit before the physical cursor needs exactly the
+            // already emitted prefix. A later edit is at the fixed point.
+            if offset > 0 && offset < prefix.packets.len() {
+                let [y, u, v] = prefix.source.as_ref();
+                for packet in &prefix.packets[..offset] {
+                    self.rebuilt += 1;
+                    let rebuilt = self.encoder.encode_frame(y, u, v, packet.key);
+                    if rebuilt.key != packet.key || rebuilt.data != packet.data {
+                        return Err(ExportError::Encode("VP9 reference rebuild disagrees with the emitted GOP prefix".into()));
+                    }
+                }
+                self.sample = None;
+                self.previous_len = 0;
+            }
+            self.prefix = None;
+        }
+        if offset > 0
+            && let Some(Sample::Stable { packet, source }) = &self.sample
+            && source.each_ref().map(Vec::as_slice) == input
+        {
+            return Ok(Some(packet.clone()));
+        }
+        Ok(None)
+    }
+
+    fn record(&mut self, input: [&[u8]; 3], frame: &EncodedFrame) {
+        if frame.key {
+            self.sample = None;
+            self.previous_len = 0;
+            let cfg = self.encoder.config();
+            let (w, h) = (cfg.width as usize, cfg.height as usize);
+            let c = w.div_ceil(2) * h.div_ceil(2);
+            self.prefix = (frame.data.len() <= PACKET_LIMIT && input.map(<[u8]>::len) == [w * h, c, c])
+                .then(|| Prefix { source: Arc::new(input.map(<[u8]>::to_vec)), packets: vec![frame.clone()] });
+            return;
+        }
+        if let Some(prefix) = &mut self.prefix {
+            if prefix.packets.len() < PREFIX_LIMIT && frame.data.len() <= PACKET_LIMIT {
+                prefix.packets.push(frame.clone());
+            } else {
+                self.prefix = None;
+            }
+        }
+        if self.remaining <= 1 {
+            self.sample = None;
+            return;
+        }
+        let prev = self.sample.take();
+        let len = std::mem::replace(&mut self.previous_len, frame.data.len());
+        // Length only decides when to probe. Avoid copying reconstructions on
+        // every frame of a moving scene. Always try the first inter after a key.
+        if frame.data.len() <= PACKET_LIMIT
+            && (len == 0 || len == frame.data.len())
+            && let Some(current) = self.encoder.reconstruction()
+        {
+            let stable = matches!(&prev, Some(Sample::Probe { packet, last }) if packet.data == frame.data && *last == current)
+                && current.each_ref().map(Vec::len) == input.map(<[u8]>::len);
+            drop(prev);
+            self.sample = if stable {
+                let source = self.prefix.as_ref().map_or_else(|| Arc::new(input.map(<[u8]>::to_vec)), |prefix| Arc::clone(&prefix.source));
+                Some(Sample::Stable { packet: frame.clone(), source })
+            } else {
+                Some(Sample::Probe { packet: frame.clone(), last: current })
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_video::vp9::decode::Decoder;
+    use rayon::prelude::*;
+
+    #[test]
+    fn parallel_holds_match_serial_bytes_reconstruction_and_random_access() {
+        // A partial final group, worker reuse, odd chroma edges, and motion
+        // on a different plane after each hold. Alpha advances independently.
+        let (w, h) = (33usize, 17usize);
+        let c = w.div_ceil(2) * h.div_ceil(2);
+        let interval = 10;
+        for quality in [100, 80] {
+            let cfg = EncoderConfig { width: w as u32, height: h as u32, quality, keyframe_interval: interval, ..Default::default() };
+            let mut serial = [Vp9Encoder::new(cfg.clone()), Vp9Encoder::new(cfg.clone())];
+            let mut workers = [[(); 2]; 2].map(|pair| pair.map(|_| Lane::new(&cfg, true)));
+            let mut decoders = [(); 2].map(|_| Decoder::with_threads(1));
+            for wave in 0..2 {
+                let groups: Vec<_> = workers
+                    .par_iter_mut()
+                    .enumerate()
+                    .map(|(i, pair)| {
+                        let group = wave * 2 + i;
+                        let count = if group == 3 { 6 } else { interval as usize };
+                        (0..count)
+                            .map(|offset| {
+                                let mut color = [vec![64 + group as u8 * 16; w * h], vec![128; c], vec![128; c]];
+                                let mut alpha = [vec![255; w * h], vec![128; c], vec![128; c]];
+                                if offset >= 7 {
+                                    *color[group % 3].last_mut().unwrap() = 32;
+                                }
+                                if offset >= 5 {
+                                    alpha[0][offset] = 0;
+                                }
+                                pair.iter_mut()
+                                    .zip([color, alpha])
+                                    .map(|(lane, input)| {
+                                        let [y, u, v] = &input;
+                                        let packet = lane.encode(y, u, v).unwrap();
+                                        (packet, lane.encoder.reconstruction(), input)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                for group in groups {
+                    for (offset, pictures) in group.into_iter().enumerate() {
+                        for (track, (actual, last, [y, u, v])) in pictures.into_iter().enumerate() {
+                            assert_eq!(actual.key, offset == 0);
+                            if actual.key {
+                                decoders[track] = Decoder::with_threads(1);
+                            }
+                            assert_eq!(decoders[track].decode(&actual.data, 0).unwrap().len(), 1);
+                            let expected = serial[track].encode_frame(&y, &u, &v, false);
+                            assert_eq!(actual.data, expected.data);
+                            assert_eq!(last, serial[track].reconstruction());
+                        }
+                    }
+                }
+            }
+            for worker in workers.iter().flatten() {
+                assert!(worker.hits > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_keys_and_early_edits_resume_the_serial_reference() {
+        // Reuse of a key alone cannot authorize a later reference. Exercise
+        // every cut inside the saved prefix, the first live inter and the tail.
+        for interval in [1, 2, 3, 4, 9] {
+            for cut in 0..interval {
+                let cfg = EncoderConfig { width: 17, height: 9, quality: 100, keyframe_interval: interval, ..Default::default() };
+                let mut serial = Vp9Encoder::new(cfg.clone());
+                let mut lane = Lane::new(&cfg, true);
+                let mut decoder = Decoder::with_threads(1);
+                for group in 0..4 {
+                    let before = lane.hits;
+                    for offset in 0..interval {
+                        let mut y = [32; 17 * 9];
+                        let mut u = [128; 9 * 5];
+                        let v = [128; 9 * 5];
+                        if group == 2 && offset >= cut {
+                            u[44] = 220;
+                            if offset > cut {
+                                y[offset as usize] = 200;
+                            }
+                        }
+                        let emitted = lane.encode(&y, &u, &v).unwrap();
+                        let expected = serial.encode_frame(&y, &u, &v, false);
+                        assert_eq!(emitted.key, expected.key);
+                        assert_eq!(emitted.data, expected.data, "interval {interval}, cut {cut}, group {group}, offset {offset}");
+                        if offset == 0 {
+                            decoder = Decoder::with_threads(1);
+                        }
+                        assert_eq!(decoder.decode(&emitted.data, 0).unwrap().len(), 1);
+                    }
+                    if group == 1 {
+                        assert_eq!(lane.hits - before, u64::from(interval), "the second constant group should need no new submissions");
+                        assert!(lane.key_hits > 0);
+                    }
+                    if group == 2 && interval <= 3 {
+                        // Before any stable tail, an early cut redoes exactly
+                        // the replayed prefix before submitting the edit.
+                        assert_eq!(lane.rebuilt, u64::from(cut));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_to_continue_if_a_rebuilt_key_differs_from_the_emitted_packet() {
+        let cfg = EncoderConfig { width: 16, height: 16, keyframe_interval: 4, ..Default::default() };
+        let mut lane = Lane::new(&cfg, true);
+        let c = [128; 64];
+        let y = [128; 256];
+        for _ in 0..5 {
+            lane.encode(&y, &c, &c).unwrap();
+        }
+        lane.prefix.as_mut().unwrap().packets[0].data[0] ^= 1;
+        assert!(matches!(lane.encode(&[16; 256], &c, &c), Err(ExportError::Encode(_))));
+    }
+
+    #[test]
+    fn varying_rgb_and_last_pixel_coverage_follow_the_reference_alpha_stream() {
+        let cfg = EncoderConfig { width: 17, height: 9, quality: 100, keyframe_interval: 6, ..Default::default() };
+        let mut serial = Vp9Encoder::new(cfg.clone());
+        let mut lane = Lane::new(&cfg, true);
+        let mut rgba = [255; 17 * 9 * 4];
+        for i in 0..14 {
+            for p in rgba.as_chunks_mut::<4>().0 {
+                p[0] = i * 9;
+            }
+            if i == 7 {
+                *rgba.last_mut().unwrap() = 0;
+            }
+            let (y, u, v) = craft_video::vp9::alpha_to_yuv420(&rgba, 17, 9);
+            let expected = serial.encode_frame(&y, &u, &v, false);
+            let actual = lane.encode_coverage(&rgba, &[128; 9 * 5]).unwrap();
+            assert_eq!((actual.key, actual.data), (expected.key, expected.data));
+        }
+        assert!(lane.hits > 0);
+    }
+
+    #[test]
+    fn rate_debt_survives_holds_and_key_boundaries() {
+        let cfg = EncoderConfig { width: 16, height: 16, quality: 80, target_kbps: Some(50), keyframe_interval: 6, ..Default::default() };
+        let mut serial = Vp9Encoder::new(cfg.clone());
+        let mut lane = Lane::new(&cfg, true);
+        for i in 0..15 {
+            let mut y = [128; 256];
+            if i > 9 {
+                y[i] = 0;
+            }
+            let c = [128; 64];
+            assert_eq!(lane.encode(&y, &c, &c).unwrap().data, serial.encode_frame(&y, &c, &c, false).data);
+        }
+        assert_eq!(lane.hits, 0);
+    }
+}

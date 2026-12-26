@@ -374,11 +374,17 @@ fn image_sequence_capped_windows_preserve_files_across_resume_and_a_short_tail()
             && std::env::var_os("EFFECTCRAFT_CPU_INFLIGHT").is_none()
             && progress.windows(2).any(|pair| pair[1] - pair[0] >= 3)
         {
-            assert_eq!(report.timing.encoder.contains("overlapping compression"), cap == 1);
+            let deep_png = output.format == OutputFormat::PngSequence && output.still_bit_depth == StillBitDepth::Bpc16;
+            if output.format == OutputFormat::TargaSequence {
+                assert_eq!(report.timing.encoder.contains("overlapping Targa packing"), cap == 1);
+                assert!(!report.timing.encoder.contains("overlapping compression"));
+            } else {
+                assert_eq!(report.timing.encoder.contains("overlapping compression"), cap == 1 && !deep_png);
+            }
         }
         files
     };
-    for format in [OutputFormat::PngSequence, OutputFormat::ExrSequence] {
+    for format in [OutputFormat::PngSequence, OutputFormat::ExrSequence, OutputFormat::TargaSequence] {
         let mut output = OutputModule { channels: Channels::Rgba, ..OutputModule::for_format(format) };
         for _ in 0..2 {
             let reference = run(&output, 4);

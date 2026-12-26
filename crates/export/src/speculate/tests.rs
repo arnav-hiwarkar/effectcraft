@@ -15,8 +15,12 @@ fn unknown_power_never_grants_permission_and_battery_requires_an_explicit_grant(
     assert!(!state.permits(true));
 }
 
+// Private spools deliberately share a single process slot.
+static IDLE: Mutex<()> = Mutex::new(());
+
 #[test]
 fn only_a_current_matching_group_survives_the_handoff_to_the_movie_writer() {
+    let _idle = IDLE.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("movie.mp4");
     let mut project = Project::default();
@@ -50,7 +54,8 @@ fn only_a_current_matching_group_survives_the_handoff_to_the_movie_writer() {
     let revision = Revision { clock: Arc::new(AtomicU64::new(1)), expected: 1 };
     let mut worker = Speculator::default();
     // Inject an isolated grant so concurrent foreground tests cannot preempt us.
-    let warm = |worker: &mut Speculator, job: Job<'_>, start| worker.try_prepare(&job, start, revision.clone(), |_| true).unwrap();
+    static POOL: Pool = Pool::new(usize::MAX);
+    let warm = |worker: &mut Speculator, job: Job<'_>, start| worker.try_prepare(&job, start, Plan::ONE, revision.clone(), &POOL, |_| true).unwrap();
     assert!(!warm(&mut worker, job(&rated), 0));
     assert!(!warm(&mut worker, job(&output), 1));
     assert!(warm(&mut worker, job(&output), 3));
@@ -77,7 +82,7 @@ fn only_a_current_matching_group_survives_the_handoff_to_the_movie_writer() {
     assert!(worker.receipt().misses > worker.receipt().hits);
 
     let next = Revision { clock: revision.clock.clone(), expected: revision.clock.load(Ordering::Acquire) };
-    assert!(worker.try_prepare(&job(&output), 3, next, |_| true).unwrap());
+    assert!(worker.try_prepare(&job(&output), 3, Plan::ONE, next, &POOL, |_| true).unwrap());
     let before = std::fs::read(&path).unwrap();
     let late = worker.export(job(&output), &mut |p| {
         if p.done == p.total {
@@ -87,4 +92,96 @@ fn only_a_current_matching_group_survives_the_handoff_to_the_movie_writer() {
     });
     assert!(matches!(late, Err(ExportError::Cancelled)));
     assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_handoff() {
+    use effectcraft_project::{Keyframe, LayerSource, Solid, Value, build};
+
+    let _idle = IDLE.lock().unwrap();
+    static POOL: Pool = Pool::new(MOVIE as usize);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("groups.mp4");
+    let rate = FrameRate::FPS_25;
+    let mut project = Project::default();
+    let mut comp = Comp::new(64, 48, rate, rate.tick_of(5));
+    let solid = Solid { width: 8, height: 8, color: [0.0, 1.0, 0.0], pixel_aspect: 1.0 };
+    let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+    let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (8, 8), None);
+    card.props.prop_mut("transform/position").unwrap().keys =
+        [(0, 8.0), (4, 56.0)].into_iter().map(|(k, x)| Keyframe::new(rate.tick_of(k), Value::Vec3([x, 24.0, 0.0]))).collect();
+    comp.layers.push(card);
+    let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.keyframe_interval = 3;
+    output.audio = AudioOutput::Off;
+    let job = || Job {
+        project: &project,
+        footage: &effectcraft_render::NoFootage,
+        expr: None,
+        accel: None,
+        comp: id,
+        settings: &settings,
+        output: &output,
+        path: path.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { strict_footage: true, ..Default::default() },
+    };
+    let revision = Revision { clock: Arc::new(AtomicU64::new(1)), expected: 1 };
+    let mut worker = Speculator::default();
+    let held = POOL.acquire(&[(Stage::Write, 1)], usize::MAX).unwrap();
+    assert!(!worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, |_| true).unwrap());
+    assert_eq!(POOL.receipt().live, held.bytes(Stage::Write));
+    drop(held);
+
+    // Withdraw permission as soon as both entries reach the private index.
+    let mut interrupted = false;
+    let grant = |_| {
+        let cache = SLOT.lock().unwrap().as_ref().and_then(|(owner, _)| owner.upgrade());
+        interrupted |= cache.is_some_and(|c| c.keys(effectcraft_render::disk_cache::Kind::Encoded).len() > 1);
+        !interrupted
+    };
+    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, grant).unwrap());
+    assert!(interrupted && !path.exists());
+    assert_eq!(POOL.receipt().live, 0);
+    let partial = worker.export(job(), &mut |_| true).unwrap();
+    assert_eq!(partial.timing.reused_frames, u64::from(output.keyframe_interval));
+    assert!(partial.timing.reused_frames < partial.frames);
+
+    // A shorter export consumes just the first group. Only the unused
+    // tail should count as waste, even though publication succeeds.
+    let waste = worker.receipt().wasted_frames;
+    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, |_| true).unwrap());
+    let short = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(0), end: rate.tick_of(3) }, ..settings.clone() };
+    let clipped = worker.export(Job { settings: &short, ..job() }, &mut |_| true).unwrap();
+    assert_eq!(clipped.timing.reused_frames, clipped.frames);
+    assert_eq!(worker.receipt().wasted_frames - waste, partial.frames - clipped.frames);
+
+    let prior = worker.receipt();
+    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision, &POOL, |_| true).unwrap());
+    let full = worker.export(job(), &mut |_| true).unwrap();
+    assert_eq!(full.timing.reused_frames, full.frames);
+    assert!(full.timing.reused_frames > partial.timing.reused_frames);
+    assert_eq!(worker.receipt().wasted_frames, prior.wasted_frames);
+    assert_eq!(POOL.receipt().live, 0);
+}
+
+#[test]
+fn a_long_hd_group_fits_idle_work_without_expanding_the_render_window() {
+    let rate = FrameRate::FPS_25;
+    let output = OutputModule::for_format(OutputFormat::Hevc);
+    let interval = u64::from(output.keyint(rate.as_f64()));
+    let size = (1920, 1080);
+    let start = interval;
+    let total = start + 2 * interval;
+    let end = start + interval;
+    assert!(Plan::ONE.horizon(size, start, total) < end);
+    let ahead = Plan::ahead(2);
+    let horizon = ahead.horizon(size, start, total);
+    assert!(end <= horizon && horizon < total);
+    assert!(ahead.horizon((3840, 2160), start, total) < end);
+    assert!(render_window(size, interval, 4) < render_window((320, 180), interval, 4));
 }
