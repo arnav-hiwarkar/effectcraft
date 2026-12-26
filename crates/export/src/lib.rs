@@ -42,6 +42,7 @@ mod gop;
 mod hevc_av1;
 mod out;
 mod pipeline;
+pub mod plan;
 mod reuse;
 #[doc(hidden)]
 pub use reuse::REUSE_HITS;
@@ -63,6 +64,7 @@ pub use effectcraft_project::render_queue::StorageQuota;
 pub use out::{Sink, SinkBudget};
 pub(crate) use pipeline::Cx;
 pub use pipeline::{CACHE_BUDGET, GPU_INFLIGHT_MAX, RENDERER_ENV, auto_gpu_frames, pick_renderer};
+pub use plan::{Currency, Decision, ExportPlan, ExportRequest, Platform, Receipt, Refusal, Segment, compile};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
