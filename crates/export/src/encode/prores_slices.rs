@@ -7,7 +7,7 @@ use std::collections::{HashMap, hash_map::Entry};
 use craft_video::prores::header::row_slice_widths;
 use craft_video::prores::{AlphaType, ChromaFormat, Encoder, Frame, FrameHeader, Interlace, PictureHeader};
 
-use super::{Pixels, ProRes, rgba_to_yuv_10};
+use super::{Pixels, ProRes, rgba_rows_to_yuv_10};
 
 const WIDTH: usize = 128;
 const HEIGHT: usize = 16;
@@ -36,8 +36,8 @@ fn plan<R: Eq + std::hash::Hash>(w: usize, h: usize, read: impl Fn(usize, usize)
     if !(32..=usize::from(u16::MAX)).contains(&count) {
         return None;
     }
-    // Bound the column at 4 MiB RGBA8 or 8 MiB planar 4444. Keep
-    // only indices until there is enough reuse to justify gathering pixels.
+    // Bound the planar column at 8 MiB for 4444. Keep only indices until
+    // there is enough reuse to justify gathering or converting pixels.
     let limit = (count / 8).min(512);
     let row = |slice: usize, dy: usize| {
         let x = slice % columns * WIDTH;
@@ -137,12 +137,12 @@ fn right_strip(parent: &ProRes, pixels: &Pixels, width: usize) -> Option<Frame> 
     let chroma = parent.chroma();
     match pixels {
         Pixels::Rgba(rgba) => {
-            let mut strip = Vec::with_capacity(width * h * 4);
-            for row in rgba.chunks_exact(w * 4) {
-                strip.extend_from_slice(&row[(w - width) * 4..]);
-            }
             let mut f = Frame::new(width as u32, parent.h, chroma, 10, parent.alpha).ok()?;
-            rgba_to_yuv_10(&strip, (width, h), chroma == ChromaFormat::Yuv444, &mut f.y, &mut f.cb, &mut f.cr, f.alpha.as_deref_mut());
+            let source = |row: usize| {
+                let end = (row + 1) * w * 4;
+                &rgba[end - width * 4..end]
+            };
+            rgba_rows_to_yuv_10(source, (width, h), chroma == ChromaFormat::Yuv444, &mut f.y, &mut f.cb, &mut f.cr, f.alpha.as_deref_mut());
             Some(f)
         }
         Pixels::ProRes(Ok(input)) => {
@@ -178,7 +178,8 @@ pub(super) fn encode(parent: &ProRes, pixels: &Pixels) -> Option<Vec<u8>> {
             let Column { rows, order } = column(rgba, width.into(), height.into())?;
             let chroma = parent.chroma();
             let mut f = Frame::new(WIDTH as u32, rows.len() as u32, chroma, 10, parent.alpha).ok()?;
-            rgba_to_yuv_10(&rows.concat(), (WIDTH, rows.len()), chroma == ChromaFormat::Yuv444, &mut f.y, &mut f.cb, &mut f.cr, f.alpha.as_deref_mut());
+            let full = chroma == ChromaFormat::Yuv444;
+            rgba_rows_to_yuv_10(|i| rows[i], (WIDTH, rows.len()), full, &mut f.y, &mut f.cb, &mut f.cr, f.alpha.as_deref_mut());
             (f, order)
         }
         _ => return None,
@@ -329,13 +330,21 @@ mod tests {
 
     #[test]
     fn movie_submissions_share_full_columns_and_preserve_the_native_right_edge() {
-        use std::sync::Arc;
         use crate::encode::priors;
+        use std::sync::Arc;
 
         for (w, profile) in [(1080, ProResProfile::Hq), (625, ProResProfile::P4444), (513, ProResProfile::Standard), (601, ProResProfile::P4444Xq)] {
             let h = 125;
             let mut rgba = [82, 11, 129, 255u8].repeat(w * h);
             for y in 0..h {
+                // Borrow a varying row from alternating columns, including
+                // the partially visible final slice row.
+                let x = (y / HEIGHT % 2) * WIDTH;
+                let start = (y * w + x) * 4;
+                for pixel in rgba[start..start + ROW_BYTES].chunks_exact_mut(4) {
+                    pixel[1] += (y % HEIGHT) as u8;
+                    pixel[3] -= (y % HEIGHT) as u8;
+                }
                 let at = (y * w + w - 1) * 4;
                 rgba[at] = (y / HEIGHT * 9) as u8;
                 rgba[at + 3] = (y * 43) as u8;

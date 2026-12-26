@@ -692,11 +692,28 @@ fn prores_sample(code: f32) -> u16 {
 /// BT.709 limited-range 10-bit 4:2:2 (horizontal chroma average) or 4:4:4 from RGBA8.
 /// The chroma differences of a block stay on the stack until its samples are made.
 fn rgba_to_yuv_10(rgba: &[u8], (w, h): (usize, usize), full_chroma: bool, y: &mut [u16], cb: &mut [u16], cr: &mut [u16], alpha: Option<&mut [u16]>) {
+    debug_assert!(rgba.len() >= w * h * 4);
+    rgba_rows_to_yuv_10(|row| &rgba[row * w * 4..(row + 1) * w * 4], (w, h), full_chroma, y, cb, cr, alpha);
+}
+
+// Slice representatives and the right edge can borrow discontiguous rows.
+// Each conversion block reads only its own row, including odd-width padding.
+fn rgba_rows_to_yuv_10<'a>(
+    source: impl Fn(usize) -> &'a [u8] + Sync,
+    (w, h): (usize, usize),
+    full_chroma: bool,
+    y: &mut [u16],
+    cb: &mut [u16],
+    cr: &mut [u16],
+    alpha: Option<&mut [u16]>,
+) {
     let cw = if full_chroma { w } else { w.div_ceil(2) };
     let n = if full_chroma { BLOCK } else { BLOCK / 2 };
-    debug_assert!(y.len() >= w * h && rgba.len() >= w * h * 4);
+    debug_assert!(y.len() >= w * h);
     let convert = |row: usize, (yr, cbr, crr): (&mut [u16], &mut [u16], &mut [u16]), mut alpha: Option<&mut [u16]>| {
-        let src = rgba[row * w * 4..(row + 1) * w * 4].as_chunks::<4>().0;
+        let bytes = source(row);
+        debug_assert_eq!(bytes.len(), w * 4);
+        let src = bytes.as_chunks::<4>().0;
         let blocks = src.chunks(BLOCK).zip(yr.chunks_mut(BLOCK)).zip(cbr.chunks_mut(n).zip(crr.chunks_mut(n)));
         for (i, ((px, y), (cb, cr))) in blocks.enumerate() {
             // The last pixel of an odd 4:2:2 row is averaged with itself.
