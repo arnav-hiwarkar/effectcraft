@@ -2285,7 +2285,7 @@ fn describe_encoder(om: &OutputModule, hardware: Option<&Result<crate::hardware:
     if let Some(Ok(receipt)) = hardware
         && let Some(q) = receipt.vt_quality_permille
     {
-        let profile = if om.format == OutputFormat::H264 { "High" } else { "Main" };
+        let profile = if om.format == OutputFormat::H264 { "High" } else { om.codec.profile.label() };
         return format!("{label}, profile {profile}, VT quality {q}/1000, {}", receipt.description);
     }
     let settings = match om.format {
@@ -2596,10 +2596,13 @@ mod tests {
 
     #[test]
     fn accepted_quality_is_distinct_from_the_fallback_rate() {
-        let om = OutputModule::for_format(OutputFormat::Hevc);
+        let mut om = OutputModule::for_format(OutputFormat::Hevc);
         let confirmed = Ok(crate::hardware::Receipt { description: "hardware encoder: VideoToolbox".into(), vt_quality_permille: Some(825) });
         let active = describe_encoder(&om, Some(&confirmed));
         assert!(active.contains("VT quality 825/1000") && !active.contains("kbps"), "{active}");
+        om.codec.profile = effectcraft_project::render_queue::CodecProfile::Main10;
+        let deep = describe_encoder(&om, Some(&confirmed));
+        assert!(deep.contains(om.codec.profile.label()) && deep != active, "{deep}");
         let fallback = describe_encoder(&om, Some(&Err("quality unavailable".into())));
         assert!(fallback.contains("quality unavailable") && fallback.contains("built-in software"), "{fallback}");
     }
