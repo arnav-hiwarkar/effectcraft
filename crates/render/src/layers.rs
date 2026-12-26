@@ -1083,9 +1083,11 @@ impl<'a> Renderer<'a> {
     pub(crate) fn make_adjustment_matte(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<Coverage> {
         let mut foot = self.source(ctx, layer)?;
         let _ = masks::apply(ctx, layer, &mut foot, self.mask_blur(ctx, layer));
+        // A declined crop must not evaluate a stateful transform a second time.
+        let placement = self.placement(ctx, layer, &foot);
         let whole = || {
             let mut image = Image::new(size.0, size.1);
-            self.place(ctx, layer, &foot, &mut image, BlendMode::Normal, 1.0);
+            self.place_changed(&placement, &foot, &mut image, PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None });
             self.apply_track_matte(ctx, layer, &mut image, None, None);
             Coverage { image, x: 0, y: 0 }
         };
@@ -1093,7 +1095,7 @@ impl<'a> Renderer<'a> {
         if layer.blend_mode.is_stencil() {
             return Some(whole());
         }
-        let Some(crop) = self.isolated_crop(size, &self.placement(ctx, layer, &foot), &foot, 1.0) else { return Some(whole().trimmed()) };
+        let Some(crop) = self.isolated_crop(size, &placement, &foot, 1.0) else { return Some(whole().trimmed()) };
         let matte = layer.track_matte.and_then(|tm| ctx.comp.layer(tm.layer).filter(|m| m.id != layer.id).map(|m| (m, tm.kind)));
         let (image, x, y) = match matte {
             Some(matte) => self.matte_crop(ctx, matte, crop, size),
