@@ -11,6 +11,7 @@ mod frame_reuse;
 mod h264_gpu_yuv;
 mod hevc_av1_roundtrip;
 mod hevc_encoder;
+mod intermediate;
 #[cfg(not(target_arch = "wasm32"))]
 mod kept;
 #[cfg(not(target_arch = "wasm32"))]

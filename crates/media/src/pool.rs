@@ -2405,7 +2405,43 @@ impl MediaPool {
     }
 }
 
+// Compare only regular files, in bounded space. A size and mtime match alone
+// cannot distinguish a replaced intermediate from the one we encoded.
+fn same_movie(path: &str, movie: &[u8]) -> bool {
+    use std::io::Read;
+
+    let fits = |m: std::fs::Metadata| m.is_file() && m.len() == movie.len() as u64;
+    if !std::fs::metadata(path).is_ok_and(fits) {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    if !file.metadata().is_ok_and(fits) {
+        return false;
+    }
+    let mut buf = vec![0; 64 * 1024];
+    for chunk in movie.chunks(buf.len()) {
+        let part = &mut buf[..chunk.len()];
+        if file.read_exact(part).is_err() || part != chunk {
+            return false;
+        }
+    }
+    matches!(file.read(&mut buf[..1]), Ok(0))
+}
+
 impl FootageSource for MediaPool {
+    fn matches_movie(&self, _item: ItemId, footage: &Footage, movie: &Arc<[u8]>) -> bool {
+        if footage.kind != FootageKind::Video || footage.missing || footage.has_audio {
+            return false;
+        }
+        // In-memory media shadows a disk file of the same name, just as in read_file.
+        let supplied = lock(&self.inner.files).get(&footage.path).cloned();
+        let same = match supplied {
+            Some(bytes) => Arc::ptr_eq(&bytes, movie) || bytes == *movie,
+            None => same_movie(&footage.path, movie),
+        };
+        same && crate::probe::probe_bytes(&footage.path, movie.clone()).is_ok_and(|native| native == *footage)
+    }
+
     fn set_conform_folder(&self, folder: Option<std::path::PathBuf>) {
         MediaPool::set_conform_folder(self, folder);
     }

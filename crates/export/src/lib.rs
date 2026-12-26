@@ -48,6 +48,7 @@ mod gop;
 pub mod grain;
 mod hardware;
 mod hevc_av1;
+mod intermediate;
 pub mod jnd;
 mod kept;
 pub mod lattice;
@@ -87,6 +88,7 @@ use effectcraft_render::{ExprHost, FootageSource};
 pub use effectcraft_project::render_queue;
 pub use effectcraft_project::render_queue::StorageQuota;
 pub use hardware::{HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, av1_sample_is_key};
+pub use intermediate::ProResIntermediate;
 pub use out::{Sink, SinkBudget};
 pub(crate) use pipeline::Cx;
 pub use pipeline::{CACHE_BUDGET, GPU_INFLIGHT_MAX, RENDERER_ENV, auto_gpu_frames, pick_renderer};
@@ -507,7 +509,10 @@ async fn export_with(
     let (w, h) = plan.coded_size();
     hardware::note_format(cx);
     let mut report = match plan.writer() {
-        Writer::IsoMovie => encode::movie(cx, comp, w, h, &mut st, companions).await?,
+        Writer::IsoMovie => match cx.intermediate.as_ref().map(|m| m.try_copy(cx, comp, &mut st)).transpose()?.flatten() {
+            Some(copied) => copied,
+            None => encode::movie(cx, comp, w, h, &mut st, companions).await?,
+        },
         Writer::Gif => gif_export(cx, comp, w, h, &mut st).await?,
         Writer::WebM => webm::webm(cx, comp, w, h, &mut st).await?,
         Writer::Wav => webm::audio_file(cx, comp, false, &mut st)?,
