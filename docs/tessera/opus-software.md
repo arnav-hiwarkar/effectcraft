@@ -21,6 +21,7 @@ within the same low-delay contract. Realtime 10 tests whether faster
 search saves time after charging the pipes and trial. Neither is a default.
 The log identifies the requested mode. See the [separate BD comparisons](software-bd.md).
 
+For an existing noisy shot, see the [pinned scene estimate](grain.md#estimating-grain-on-a-noisy-shot).
 For a new display texture on a clean master, see the separate
 [pinned luma grain recipe](grain.md#adding-output-texture-to-a-clean-master).
 It changes displayed pixels and must be requested explicitly.
