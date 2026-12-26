@@ -1,5 +1,6 @@
 //! The video helper messages of `docs/video-helper-protocol.md`, one JSON object per line.
-//! Pictures and packets never go through the pipe: they live in [`Region`]s of the exchange file.
+//! Movie pictures and packets live in [`Region`]s of the exchange file.
+//! The optional HEVC fixed-QP open reply includes three bounded disposable probe samples.
 
 use serde::{Deserialize, Serialize};
 

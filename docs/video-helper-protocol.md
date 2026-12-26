@@ -54,11 +54,18 @@ helper answers with the usual fields plus a `video` object:
   it can `encode` and `decode`. Two GPUs that both offer H.264 are both listed; EffectCraft picks
   one and its render log says which. The rule for choosing is still open in RFC-0031.
 - A single `encode` entry on the chosen device must cover the codec, size, profile, requested
-  depth and `bitrate` rate control. An omitted list advertises no support. Both frame rate
-  components, the bitrate and the keyframe interval must be positive.
-  The [experimental VT extension](vt-rate.md) replaces `bitrate` with
-  `vt_quality_permille` in that entry. Only this mode sends zero bitrate alongside
-  a quality point and requires the same point and hardware confirmation in the reply.
+  depth and selected rate control. An omitted list advertises no support. Both frame rate
+  components and the keyframe interval must be positive. Choose exactly one control.
+  Ordinary `bitrate` jobs send a positive bitrate. The [experimental VT extension](vt-rate.md)
+  sends zero bitrate with `vt_quality_permille` and requires the same point and hardware confirmation.
+- The [fixed HEVC luma QP trial](tessera/astra20-cqp-roi.md) requires `hevc_cqp` in the entry,
+  zero `bitrate_kbps`, integer `hevc_cqp` from 1 to 51 and a key interval of at least two.
+  The matching `encode.opened` must report hardware, zero reorder, provider, profile, bit depth,
+  probe frame count and `requested_rate` with mode `cqp`, matching `hevc_cqp`, zero
+  `average_kbps`, `peak_kbps`, `buffer_kbits` and false `driver_readback`.
+  Only this extension includes `cqp_probe`, three base64 strings holding complete disposable
+  length-prefixed IDR/P/IDR samples, each at most 192 KiB decoded. Movie packets stay in the
+  exchange file. The host parses both probe and movie headers against the returned hvcC.
 - The helper answers `describe` with no effects.
 - **Start-up order.** The helper starts its hardware APIs (CUDA, VA-API and others) on one thread,
   in a fixed order, before it answers `hello`. Starting NVENC and VA-API on two threads at once
