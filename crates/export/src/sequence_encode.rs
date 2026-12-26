@@ -50,9 +50,57 @@ impl Png {
     }
 }
 
+/// EXR owns the finished render. Reuse its allocation when no cropping or padding
+/// remains. The codec still owns scan-line order, compression and half rounding.
+pub(crate) fn linear_pixels(img: crate::Image, (w, h): (u32, u32), parallel: bool, convert: impl Fn([f32; 4]) -> [f32; 4] + Sync) -> Vec<[f32; 4]> {
+    use rayon::prelude::*;
+    if parallel && (img.width, img.height) == (w, h) {
+        let mut pixels = img.data;
+        let apply = |p: &mut [f32; 4]| *p = convert(*p);
+        // A chunk is 256 KiB. Tiny images stay on the calling worker.
+        const GRAIN: usize = 16 * 1024;
+        if pixels.len() >= 2 * GRAIN && rayon::current_num_threads() > 1 {
+            pixels.par_iter_mut().with_min_len(GRAIN).for_each(apply);
+        } else {
+            pixels.iter_mut().for_each(apply);
+        }
+        return pixels;
+    }
+    let mut pixels = Vec::with_capacity(w as usize * h as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let p = if x < img.width && y < img.height { img.data[img.idx(x, y)] } else { [0.0; 4] };
+            pixels.push(convert(p));
+        }
+    }
+    pixels
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_exr_keeps_sample_order_and_reuses_the_render_only_at_matching_size() -> std::result::Result<(), rayon::ThreadPoolBuildError> {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build()?;
+        let size = (257, 259);
+        let mut img = crate::Image::new(size.0, size.1);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            *p = [i as f32 / 1023.0, -1.0, 0.25, (i % 1024) as f32 / 1023.0];
+        }
+        let convert = |[r, g, b, a]: [f32; 4]| [r * a, g.max(0.0), b, a];
+        for dims in [size, (255, 261)] {
+            let expected = linear_pixels(img.clone(), dims, false, convert);
+            let source = img.clone();
+            let allocation = source.data.as_ptr();
+            let actual = pool.install(|| linear_pixels(source, dims, true, convert));
+            assert_eq!(actual, expected);
+            if dims == size {
+                assert_eq!(allocation, actual.as_ptr());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn png_effort_preserves_odd_rgba16_and_rejects_out_of_range_levels() -> std::result::Result<(), Box<dyn std::error::Error>> {

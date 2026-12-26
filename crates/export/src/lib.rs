@@ -570,6 +570,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         Channels::Rgba if !fmt.supports_alpha() => Channels::Rgb,
         c => c,
     };
+    let parallel = !cfg!(target_arch = "wasm32")
+        && matches!(fmt, OutputFormat::PngSequence | OutputFormat::ExrSequence)
+        && std::env::var_os("EFFECTCRAFT_SEQUENCE_PARALLEL").is_some_and(|v| v == "1");
     let png = sequence_encode::Png::for_format(fmt)?;
     let _ = cx.png.set(png);
     cx.check_replacement_room(f0, st.total)?;
@@ -698,7 +701,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         let hit = std::sync::atomic::AtomicBool::new(false);
         // The last frame's pixels and PNG when it missed (`None` inside: too large to keep).
         let staged = std::sync::OnceLock::new();
-        let output = StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality, png };
+        let output = StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality, png, parallel };
         // Frames of 8-bit pixels that change in part take the rest from the frame before.
         let parts = pixel_channels(output).filter(|_| !streamed && reuse.is_none() && cx.draws_parts(comp, w, h));
         let written: Vec<Result<u64>> = if let Some(channels) = parts {
@@ -727,7 +730,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 if cx.sink.is_some() && cx.options.strict_footage {
                     // Charge parallel encoders as they grow, before holding a complete frame.
                     let mut file = cx.create(&path)?;
-                    write_still(cx, &mut file, &img, comp, output)?;
+                    write_still(cx, &mut file, img, comp, output)?;
                     if let out::Out::Mem { path, cur, .. } = &mut file {
                         *path = cx.place(path, cur.get_ref().len() as u64);
                     }
@@ -752,7 +755,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 }
                 // Encode in memory first: the storage hook decides where it fits.
                 let mut buf = std::io::Cursor::new(Vec::new());
-                write_still(cx, &mut buf, &img, comp, output)?;
+                write_still(cx, &mut buf, img, comp, output)?;
                 let data = buf.into_inner();
                 let n = write_all(run_of(k), &data)?;
                 keep(k, data);
@@ -802,9 +805,10 @@ struct StillOutput {
     size: (u32, u32),
     quality: u8,
     png: sequence_encode::Png,
+    parallel: bool,
 }
 
-fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: &Image, comp: &Comp, output: StillOutput) -> Result<()> {
+fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: Image, comp: &Comp, output: StillOutput) -> Result<()> {
     let StillOutput { format: fmt, channels, size: (w, h), .. } = output;
     match fmt {
         OutputFormat::ExrSequence => {
@@ -815,42 +819,38 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: &I
             let pipe = effectcraft_render::color::Pipe::of(&cx.project.settings);
             let dec = pipe.output_linear();
             let lin3 = |c: [f32; 3]| dec.apply(c.map(|v| v.max(0.0)));
-            let mut data = Vec::with_capacity((w * h * 4) as usize);
-            for y in 0..h {
-                for x in 0..w {
-                    let p = if x < img.width && y < img.height { img.data[img.idx(x, y)] } else { [0.0; 4] };
-                    let (c, a) = match channels {
-                        // Alpha is coverage, not encoded colour: written as it is.
-                        Channels::Alpha => ([p[3].clamp(0.0, 1.0); 3], 1.0),
-                        Channels::Rgba => {
-                            let a = p[3].clamp(0.0, 1.0);
-                            let c = if a > 0.0 { lin3([p[0] / a, p[1] / a, p[2] / a]).map(|v| v * a) } else { [0.0; 3] };
-                            (c, a)
-                        }
-                        Channels::Rgb => {
-                            // The background is added to the output-encoded frame as it is, as every other output
-                            // does (`Image::to_rgba8_over`), then decoded with the frame: same colour as a PNG.
-                            let k = 1.0 - p[3].clamp(0.0, 1.0);
-                            (lin3([0, 1, 2].map(|i| p[i] + comp.background[i] * k)), 1.0)
-                        }
-                    };
-                    data.extend_from_slice(&[c[0], c[1], c[2], a]);
-                }
-            }
+            let data = sequence_encode::linear_pixels(img, (w, h), output.parallel, |p| {
+                let (c, a) = match channels {
+                    // Alpha is coverage, not encoded colour: written as it is.
+                    Channels::Alpha => ([p[3].clamp(0.0, 1.0); 3], 1.0),
+                    Channels::Rgba => {
+                        let a = p[3].clamp(0.0, 1.0);
+                        let c = if a > 0.0 { lin3([p[0] / a, p[1] / a, p[2] / a]).map(|v| v * a) } else { [0.0; 3] };
+                        (c, a)
+                    }
+                    Channels::Rgb => {
+                        // The background is added to the output-encoded frame as it is, as every other output
+                        // does (`Image::to_rgba8_over`), then decoded with the frame: same colour as a PNG.
+                        let k = 1.0 - p[3].clamp(0.0, 1.0);
+                        (lin3([0, 1, 2].map(|i| p[i] + comp.background[i] * k)), 1.0)
+                    }
+                };
+                [c[0], c[1], c[2], a]
+            });
             // Scan lines with the module's compression and sample type (`exr_out`), naming the primaries and
             // white the values are in (the output space's), for Nuke, AE and Blender.
             let om = cx.output;
             let chroma = Some(pipe.output_linear_space().exr_chromaticities());
-            exr_out::write_rgba(file, &data, (w as usize, h as usize), (om.exr_compression, om.exr_bit_depth), chroma)
+            exr_out::write_rgba(file, data.as_flattened(), (w as usize, h as usize), (om.exr_compression, om.exr_bit_depth), chroma)
                 .map_err(|e| ExportError::Encode(e.to_string()))
         }
         _ => {
             let channels = pixel_channels(output).ok_or_else(|| ExportError::Unsupported(format!("{} is not a still format", fmt.label())))?;
             if cx.output.output_bits() == 16 {
-                let (data, ct) = deep::Source { img, channels, mode: cx.output.alpha_mode, bg: comp.background }.still(w, h);
+                let (data, ct) = deep::Source { img: &img, channels, mode: cx.output.alpha_mode, bg: comp.background }.still(w, h);
                 return write_samples(file, &data, ct, output);
             }
-            write_pixels(file, cx.pixels(img, comp, channels, w, h), output)
+            write_pixels(file, cx.pixels(&img, comp, channels, w, h), output)
         }
     }
 }
