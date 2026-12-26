@@ -2,6 +2,7 @@
 //! Inputs, installed executables, model files and staging parent must be trusted.
 
 mod sample;
+mod stream;
 mod tools;
 
 use std::fs;
@@ -22,10 +23,11 @@ struct Clip {
     reference: PathBuf,
     model: String,
     target: Target,
+    stream: bool,
 }
 
 impl Clip {
-    fn parse(args: &[String]) -> Result<Self> {
+    fn parse(args: &[String], stream: bool) -> Result<Self> {
         let [models, width, height, depth, fps, ends, mean, tail, reference] = args else {
             return Err("expected MODEL_DIR WIDTH HEIGHT DEPTH FPS SHOT_ENDS MEAN TAIL REFERENCE.yuv".into());
         };
@@ -54,7 +56,7 @@ impl Clip {
             start = end;
         }
         let target = Target::new(mean.parse()?, tail.parse()?).ok_or("require 0 <= tail <= mean <= 100")?;
-        Ok(Self { width, height, depth, fps, shots, reference: Path::new(reference).canonicalize()?, model, target })
+        Ok(Self { width, height, depth, fps, shots, reference: Path::new(reference).canonicalize()?, model, target, stream })
     }
 
     fn frames(&self) -> usize {
@@ -169,11 +171,14 @@ fn main() -> Result<()> {
     let [mode, options @ .., first, second] = args.as_slice() else {
         return Err("see docs/tessera/target-quality.md for tune and compare syntax".into());
     };
-    let clip = Clip::parse(options)?;
-    println!("model={} depth={} fps={} target={:?}", clip.model, clip.depth, clip.fps, clip.target);
+    let clip = Clip::parse(options, mode == "tune-stream")?;
+    if clip.stream && !cfg!(unix) {
+        return Err("tune-stream requires Unix with /dev/stdin".into());
+    }
+    println!("mode={mode} model={} depth={} fps={} target={:?}", clip.model, clip.depth, clip.fps, clip.target);
     match mode.as_str() {
         "compare" => clip.compare(first, second),
-        "tune" => clip.tune(Duration::from_micros(first.parse()?), Path::new(second)),
-        _ => Err("expected compare or tune".into()),
+        "tune" | "tune-stream" => clip.tune(Duration::from_micros(first.parse()?), Path::new(second)),
+        _ => Err("expected compare, tune or tune-stream".into()),
     }
 }

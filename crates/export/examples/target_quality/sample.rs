@@ -104,6 +104,7 @@ mod tests {
             shots: vec![0..2, 2..26],
             reference,
             model: String::new(),
+            stream: false,
             target: Target::new(95.0, 90.0).unwrap(),
         };
         let bytes = clip.frame_bytes();

@@ -1,10 +1,10 @@
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::{Clip, Recipe, Result};
+use super::{Clip, Recipe, Result, stream};
 
 pub(super) struct Trial {
     pub frames: Vec<f64>,
@@ -55,39 +55,37 @@ impl Clip {
             return Err(format!("expected {size} bytes of planar .yuv input").into());
         }
         if self.depth == 10 {
-            let mut file = File::open(path)?;
-            let mut chunk = [0; 65536];
-            let mut remaining = size;
-            while remaining > 0 {
-                let count = remaining.min(chunk.len() as u64) as usize;
-                file.read_exact(&mut chunk[..count])?;
-                if chunk[..count].chunks_exact(2).any(|v| v[1] > 3) {
-                    return Err("expected low-aligned little-endian 10-bit codes".into());
-                }
-                remaining -= count as u64;
-            }
+            stream::transfer(File::open(path)?, std::io::sink(), size, true)?;
         }
         Ok(())
     }
 
-    pub(super) fn score(&self, reference: &Path, decoded: &Path, frames: usize, dir: &Path) -> Result<Vec<f64>> {
-        self.validate(decoded, frames)?;
+    fn metric(&self, reference: &Path, decoded: &Path, dir: &Path) -> Command {
+        let mut command = Command::new("vmaf");
+        command
+            .arg("--reference")
+            .arg(reference)
+            .arg("--distorted")
+            .arg(decoded)
+            .args(["--width", &self.width.to_string(), "--height", &self.height.to_string()])
+            .args(["--pixel_format", "420", "--bitdepth", &self.depth.to_string()])
+            .args(["--model", &format!("path={}:name=quality_v1", self.model)])
+            .args(["--threads", "2", "--quiet", "--csv", "--output"])
+            .arg(dir.join("scores.csv"));
+        command
+    }
+
+    fn read_scores(dir: &Path, frames: usize) -> Result<Vec<f64>> {
         let csv = dir.join("scores.csv");
-        execute(
-            Command::new("vmaf")
-                .arg("--reference")
-                .arg(reference)
-                .arg("--distorted")
-                .arg(decoded)
-                .args(["--width", &self.width.to_string(), "--height", &self.height.to_string()])
-                .args(["--pixel_format", "420", "--bitdepth", &self.depth.to_string()])
-                .args(["--model", &format!("path={}:name=quality_v1", self.model)])
-                .args(["--threads", "2", "--quiet", "--csv", "--output"])
-                .arg(&csv),
-        )?;
         let result = scores(BufReader::new(File::open(&csv)?), frames)?;
         fs::remove_file(csv)?;
         Ok(result)
+    }
+
+    pub(super) fn score(&self, reference: &Path, decoded: &Path, frames: usize, dir: &Path) -> Result<Vec<f64>> {
+        self.validate(decoded, frames)?;
+        execute(&mut self.metric(reference, decoded, dir))?;
+        Self::read_scores(dir, frames)
     }
 
     pub(super) fn run(&self, raw: &Path, frames: usize, recipe: Recipe, dir: &Path) -> Result<Trial> {
@@ -109,15 +107,16 @@ impl Clip {
         )?;
         let encode = start.elapsed();
         let bytes = movie.metadata()?.len();
-        execute(
-            Command::new("ffmpeg")
-                .args(base)
-                .arg("-i")
-                .arg(&movie)
-                .args(["-map", "0:v:0", "-an", "-fps_mode", "passthrough", "-pix_fmt", &strict, "-f", "rawvideo"])
-                .arg(&decoded),
-        )?;
-        let frames = self.score(raw, &decoded, frames, dir)?;
+        let mut decoder = Command::new("ffmpeg");
+        decoder.args(base).arg("-i").arg(&movie).args(["-map", "0:v:0", "-an", "-fps_mode", "passthrough", "-pix_fmt", &strict, "-f", "rawvideo"]);
+        let frames = if self.stream {
+            let metric = self.metric(raw, &decoded, dir);
+            stream::score(decoder, metric, &decoded, frames as u64 * self.frame_bytes() as u64, self.depth == 10)?;
+            Self::read_scores(dir, frames)?
+        } else {
+            execute(decoder.arg(&decoded))?;
+            self.score(raw, &decoded, frames, dir)?
+        };
         Ok(Trial { frames, encode, bytes })
     }
 }
