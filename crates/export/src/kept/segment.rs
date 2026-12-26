@@ -106,10 +106,10 @@ impl Segment {
         if !kept.replay_valid_revision() {
             return Err(crate::io("cached segment revision changed during replay"));
         }
-        // The sealed length minus payload includes all dependency bytes as
-        // well as packet headers. Overcharging can only turn later hits cold.
+        // The smaller of two upper bounds on the serialized source list.
+        // Overcharging for packet headers can only turn later hits cold.
         let mut proofs = lock(&kept.segments);
-        proofs.charged += self.bytes - payload;
+        proofs.charged += (self.bytes - payload).min(history::MAX_LIST as u64);
         proofs.snapshots.push(sources);
         Ok(())
     }
@@ -129,5 +129,175 @@ impl Delivery<'_> {
         segment.consume(self.kept, write)?;
         self.kept.reused.fetch_add(frames as u64, Ordering::Relaxed);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use effectcraft_project::render_queue::{OutputFormat, OutputModule, RateControlMode, RenderSettings};
+    use effectcraft_project::{Comp, ItemKind, Project};
+    use effectcraft_render::disk_cache::DiskCache;
+    use effectcraft_render::reads::{FileStamp, ReadFile, ReadFiles};
+    use effectcraft_time::{FrameRate, Tick};
+
+    use super::*;
+    use crate::kept::{Runs, StreamPlan};
+    use crate::{Cx, Job, JobOptions};
+
+    // Original synthetic packets exercise the cache and mux boundary only.
+    // The export integration tests cover the software codecs and decoding.
+    fn with_stream(test: impl FnOnce(&Stream<'_, '_>, &str)) {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("input");
+        fs::write(&source, b"original").unwrap();
+        let cache = DiskCache::open(dir.path().join("cache"), 1 << 24).unwrap();
+        let mut project = Project::default();
+        let comp = Comp::new(16, 16, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let id = project.add_item("Comp", effectcraft_color::Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let mut output = OutputModule::for_format(OutputFormat::Hevc);
+        output.codec.rate_control = RateControlMode::Quality;
+        output.keyframe_interval = 3;
+        let job = Job {
+            project: &project,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: None,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &output,
+            path: "out.mp4",
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, kept: Some(&cache), ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        let stream = Stream::new(&cx, cx.comp().unwrap(), StreamPlan::mp4(&output, 3, 5), || "test".into()).unwrap();
+        test(&stream, source.to_str().unwrap());
+    }
+
+    fn capture(stream: &Stream, interior: Option<ReadFiles>) {
+        stream.begin(0);
+        for k in [0, 2, 3, 4] {
+            stream.kept.note(k, ReadFiles::default());
+        }
+        if let Some(files) = interior {
+            stream.kept.note(1, files);
+        }
+        for k in 0..5 {
+            stream.add(&[k as u8 + 1], None, k == 0 || k == 3, 0, k + 1);
+        }
+        stream.finish();
+        stream.kept.cache.flush();
+    }
+
+    #[test]
+    fn an_unknown_interior_frame_retires_just_its_group() {
+        let mut unkeyed = ReadFiles::default();
+        unkeyed.mark_unkeyed();
+        for files in [None, Some(unkeyed)] {
+            with_stream(|stream, _| {
+                capture(stream, files);
+                let mut runs = Runs::new(Some(stream), 5, 1);
+                assert!(runs.next(0).fresh);
+                assert!(runs.ended(3));
+                let mut tail = runs.next(3);
+                let mut bytes = Vec::new();
+                tail.write_packets(|_, packet| {
+                    bytes.extend_from_slice(&packet.data);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(bytes, [4, 5]);
+            });
+        }
+    }
+
+    #[test]
+    fn a_later_edit_or_cache_replacement_cannot_bless_an_earlier_hit() {
+        with_stream(|stream, source| {
+            let files = [ReadFile::new(source, FileStamp::native(source).unwrap())].into_iter().collect();
+            capture(stream, Some(files));
+            let mut runs = Runs::new(Some(stream), 5, 1);
+            let Piece::Kept { key, .. } = runs.pieces[0] else { panic!() };
+            assert!(runs.next(0).replay());
+            runs.next(0).write_packets(|_, _| Ok(())).unwrap();
+            assert!(stream.kept.replay_valid());
+            let cache = stream.kept.cache;
+            let unit = cache.get_encoded(key).unwrap();
+            fs::write(source, b"changed length").unwrap();
+            assert!(cache.put_encoded(key, unit, &ReadFiles::default(), cache.drop_generation(), std::time::SystemTime::now()));
+            cache.flush();
+            assert!(cache.holds_encoded(key));
+            assert!(runs.next(3).replay());
+            assert!(!stream.kept.replay_valid());
+        });
+    }
+
+    #[test]
+    fn a_sealed_group_with_bad_interior_timing_is_a_miss() {
+        with_stream(|stream, _| {
+            capture(stream, Some(ReadFiles::default()));
+            let Piece::Kept { key, .. } = stream.pieces()[0] else { panic!() };
+            let cache = stream.kept.cache;
+            let mut unit = cache.get_encoded(key).unwrap();
+            unit.packets[1].after = u32::MAX;
+            assert!(cache.put_encoded(key, unit, &ReadFiles::default(), cache.drop_generation(), std::time::SystemTime::now()));
+            cache.flush();
+            let mut runs = Runs::new(Some(stream), 5, 1);
+            assert!(runs.next(0).fresh);
+            assert!(runs.ended(3));
+            assert!(runs.next(3).replay());
+        });
+    }
+
+    #[test]
+    fn a_direct_hit_releases_its_cursor_before_the_tail_and_purge_revokes_both() {
+        with_stream(|stream, _| {
+            capture(stream, Some(ReadFiles::default()));
+            let mut runs = Runs::new(Some(stream), 5, 1);
+            runs.segment = Some(stream.segment(runs.pieces[0]).unwrap());
+            assert!(runs.next(0).replay());
+            let mut samples = Vec::new();
+            for start in [0, 3] {
+                runs.next(start)
+                    .write_packets(|index, packet| {
+                        samples.push((start + index, packet.data[0]));
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            runs.finish_file().unwrap();
+            assert_eq!(samples, [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)]);
+            assert_eq!(stream.kept.reused.load(Ordering::Relaxed), samples.len() as u64);
+            assert!(stream.kept.replay_valid());
+            let _ = stream.kept.cache.clear();
+            assert!(!stream.kept.replay_valid());
+        });
+    }
+
+    #[test]
+    fn a_direct_segment_is_consumed_once_and_a_late_write_error_is_fatal() {
+        with_stream(|stream, _| {
+            capture(stream, Some(ReadFiles::default()));
+            let mut runs = Runs::new(Some(stream), 5, 1);
+            // Drive the file path with a small real sealed entry, avoiding
+            // the need for a 64 MiB test payload.
+            runs.segment = Some(stream.segment(runs.pieces[0]).unwrap());
+            assert!(runs.next(0).replay());
+            let mut written = Vec::new();
+            let failure = runs.next(0).write_packets(|i, packet| {
+                if i == 1 {
+                    return Err(crate::io("short write"));
+                }
+                written.extend_from_slice(&packet.data);
+                Ok(())
+            });
+            assert!(failure.is_err());
+            assert_eq!(written, [1]);
+            assert_eq!(stream.kept.reused.load(Ordering::Relaxed), 0);
+            assert!(runs.segment.is_none());
+        });
     }
 }
