@@ -315,8 +315,8 @@ fn h264_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes,
 }
 
 impl H264 {
-    fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, beside: &Beside) -> Result<H264> {
-        let cfg = h264_config(w, h, rate, om, codes, beside.encoder_threads());
+    fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, threads: Option<usize>) -> Result<H264> {
+        let cfg = h264_config(w, h, rate, om, codes, threads);
         let enc = craft_video::h264::Encoder::new(cfg).map_err(enc)?;
         Ok(H264 { enc, w, h, rate, codes, taken: 0 })
     }
@@ -623,8 +623,12 @@ type Writer<'f, 's> = Mp4Writer<&'f mut crate::out::Out<'s>>;
 // Keep render batches and PCM interleaving unchanged. Estimate up to four concurrent
 // encodes within 192 MiB, falling back to serial for an oversized frame.
 fn mov_workers(w: u32, h: u32, prores: Option<ProResProfile>, alpha: bool) -> usize {
+    (192 * 1024 * 1024 / mov_worker_bytes(w, h, prores, alpha).max(1)).clamp(1, 4) as usize
+}
+
+fn mov_worker_bytes(w: u32, h: u32, prores: Option<ProResProfile>, alpha: bool) -> u64 {
     let (w, h) = (u64::from(w), u64::from(h));
-    let bytes = if let Some(profile) = prores {
+    if let Some(profile) = prores {
         // RGBA promotes 4:2:2 to 4:4:4:4 in ProRes::new. Even for 4:2:2, craft-video
         // reserves three full f32 coefficient planes over padded 16x16 macroblocks.
         let planes = if alpha {
@@ -642,8 +646,111 @@ fn mov_workers(w: u32, h: u32, prores: Option<ProResProfile>, alpha: bool) -> us
     } else {
         // Raw RGB or ARGB packet, with even row stride.
         (w * if alpha { 4 } else { 3 }).next_multiple_of(2).saturating_mul(h)
-    };
-    (192 * 1024 * 1024 / bytes.max(1)).clamp(1, 4) as usize
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug)]
+enum EncoderWork {
+    PrivatePool,
+    MovWindow,
+    ClosedGroups,
+    // The open helper already owns the hardware reservation.
+    Hardware,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl EncoderWork {
+    fn demand(self, render: usize, width: usize, bytes: usize) -> (usize, usize) {
+        match self {
+            // The submitting worker can be occupied alongside the private pool.
+            Self::PrivatePool => (render + 1 + if width > 1 { width } else { 0 }, bytes),
+            // Rayon includes the submitting worker in the window.
+            Self::MovWindow => (render + width, bytes.saturating_mul(width)),
+            // Parallel GOP passes render then encode. A shorter fresh run can
+            // instead use a single encoder beside the next render.
+            Self::ClosedGroups => (width.max(render + 1), bytes.saturating_mul(width)),
+            Self::Hardware => (render, 0),
+        }
+    }
+
+    /// Try smaller complete vectors. Never acquire a child grant while
+    /// holding a parent grant. A declined job still has its calling thread.
+    fn admit<G>(self, render: usize, requested: usize, bytes: usize, mut acquire: impl FnMut(usize, usize) -> Option<G>) -> (usize, bool, Option<G>) {
+        let mut overlap = render;
+        loop {
+            let mut width = requested;
+            loop {
+                let (workers, ram) = self.demand(overlap, width, bytes);
+                if workers == 0 {
+                    return (1, false, None);
+                }
+                if let Some(grant) = acquire(workers, ram) {
+                    return (width, overlap > 0, Some(grant));
+                }
+                if width == 1 {
+                    break;
+                }
+                // Gops::new chooses its own lane count. Either cover the
+                // whole run or build one serial encoder before any input.
+                width = if matches!(self, Self::ClosedGroups) { 1 } else { width / 2 };
+            }
+            if overlap == 0 {
+                return (1, false, None);
+            }
+            overlap = 0;
+        }
+    }
+}
+
+struct MovieWorkers {
+    overlap: bool,
+    mov: usize,
+    h264: Option<usize>,
+    gop_pool: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    grant: Option<crate::resources::Grant>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MovieWorkers {
+    fn admit(&mut self, job: &Cx, (w, h): (u32, u32), total: u64, keyint: u32, external: bool, beside: &Beside) {
+        use effectcraft_project::render_queue::RateControlMode;
+
+        let render = beside.render_pool().map_or(0, rayon::ThreadPool::current_num_threads);
+        let format = job.output.format;
+        // As in gop::workers, allow for padding, references and search scratch.
+        let picture = (w.max(128) as usize).saturating_mul(h.max(128) as usize).saturating_mul(40);
+        let (work, requested, bytes) = if external {
+            (EncoderWork::Hardware, 1, 0)
+        } else if format == OutputFormat::H264 {
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            let width = self.h264.unwrap_or(cores).min(h.div_ceil(64) as usize).max(1);
+            (EncoderWork::PrivatePool, width, picture)
+        } else if matches!(format, OutputFormat::ProRes | OutputFormat::Uncompressed) {
+            let prores = (format == OutputFormat::ProRes).then_some(job.output.effective_prores_profile());
+            let bytes = mov_worker_bytes(w, h, prores, job.output.channels == Channels::Rgba);
+            (EncoderWork::MovWindow, self.mov, usize::try_from(bytes).unwrap_or(usize::MAX))
+        } else {
+            // Bound every fresh run, including restarts after replay. Don't
+            // assume a transient per-job frame cap will still apply later.
+            let groups = if keyint > 0 && job.output.codec.rate_control == RateControlMode::Quality && !job.deferred() && !job.draws_movies() {
+                total.div_ceil(u64::from(keyint)).min(16) as usize
+            } else {
+                1
+            };
+            let width = groups.min((320 << 20) / picture).min(rayon::current_num_threads()).max(1);
+            (EncoderWork::ClosedGroups, width, picture)
+        };
+        let (width, overlap, grant) = work.admit(render, requested, bytes, |workers, ram| crate::resources::try_acquire(workers, ram, 0));
+        self.overlap = overlap;
+        self.mov = self.mov.min(width);
+        self.h264 = Some(width);
+        self.gop_pool = if width > 1 && matches!(work, EncoderWork::ClosedGroups) { rayon::current_num_threads() } else { 0 };
+        self.grant = grant;
+        let held = self.grant.as_ref().map(|g| g.reserved());
+        log::debug!(target: "effectcraft_export", "{work:?}: width limit {width}/{requested}, overlap {overlap}, reservation {held:?}");
+    }
 }
 
 // The cap on a batch's encode windows, which run beside the next batch's render. A render batch
@@ -966,26 +1073,54 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let total = st.total;
     let window = crate::admission::admit(job, comp, st.total);
     let beside = if total > window.frames && !job.deferred() { Beside::shared() } else { &Beside::SERIAL };
+    let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
+    let prores = (fmt == OutputFormat::ProRes).then_some(job.output.effective_prores_profile());
+    let keyint = job.output.keyint(rate.as_f64());
+    let external = crate::hardware::open(job, w, h, rate, codes)?;
+    // Frame reuse compares each frame with the previous one, so its frames encode one at a time.
+    let mut reuse = if external.is_none() { Reuse::<Packet>::new(job, w, h, total, window.frames) } else { None };
+    let mov = if brand == Brand::Mov && reuse.is_none() {
+        mov_workers(w, h, prores, channels == Channels::Rgba).min(st.total.clamp(1, window.frames) as usize)
+    } else {
+        1
+    };
+    // Declared before the encoders so drain and early teardown both run
+    // inside the reservation. Only the grant survives across callbacks.
+    let limits = MovieWorkers {
+        overlap: true,
+        mov,
+        h264: beside.encoder_threads(),
+        gop_pool: usize::MAX,
+        #[cfg(not(target_arch = "wasm32"))]
+        grant: None,
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let limits = {
+        let mut limits = limits;
+        if crate::resources::enabled() {
+            limits.admit(job, (w, h), total, keyint, external.is_some(), beside);
+        }
+        limits
+    };
+    let beside = if limits.overlap { beside } else { &Beside::SERIAL };
+    let workers = limits.mov;
     let make_encoder = |end: u64| -> Result<Box<dyn VideoEncoder + '_>> {
         Ok(match fmt {
-            OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output, codes, beside)?),
+            OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output, codes, limits.h264)?),
             OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes, end, job.job.options.stop)?),
             OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::new(w, h, rate, job.output, codes)?),
             OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
             _ => Box::new(ProRes::new(w, h, job.output.effective_prores_profile(), channels, prores_colr(codes))),
         })
     };
-    let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
-    let prores = (fmt == OutputFormat::ProRes).then_some(job.output.effective_prores_profile());
-    let keyint = job.output.keyint(rate.as_f64());
-    let new_gops = |frames: std::ops::Range<u64>| crate::gop::Gops::new(job, keyint, w, h, frames.clone(), || make_encoder(frames.end));
-    // Frame reuse compares each frame with the previous one, so its frames encode one at a time.
-    let external = crate::hardware::open(job, w, h, rate, codes)?;
-    let mut reuse = if external.is_none() { Reuse::<Packet>::new(job, w, h, total, window.frames) } else { None };
-    let workers = if brand == Brand::Mov && reuse.is_none() {
-        mov_workers(w, h, prores, channels == Channels::Rgba).min(st.total.clamp(1, window.frames) as usize)
-    } else {
-        1
+    let new_gops = |frames: std::ops::Range<u64>| {
+        // A restart on a larger Rayon pool could otherwise exceed the
+        // original lane reservation. Never change lanes within a run.
+        if limits.gop_pool == usize::MAX || (limits.gop_pool > 0 && rayon::current_num_threads() <= limits.gop_pool) {
+            crate::gop::Gops::new(job, keyint, w, h, frames.clone(), || make_encoder(frames.end))
+        } else {
+            Ok(crate::gop::Gops::serial(vec![make_encoder(frames.end)?]))
+        }
     };
     // MP4 takes whole closed GOPs in turn where it can ([`crate::gop`]); MOV frames are independent.
     let mut gops = if let Some(encoder) = external {
@@ -1035,7 +1170,10 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     }
     let first_run = Some(runs.next(0)).filter(|part| !part.replay()).map(|part| part.end.min(fresh_end));
     match first_run {
-        Some(end) if end < total && brand == Brand::Mp4 => gops = new_gops(0..end)?,
+        Some(end) if end < total && brand == Brand::Mp4 => {
+            drop(gops);
+            gops = new_gops(0..end)?;
+        }
         Some(_) => {}
         None => reuse = None,
     }
@@ -1249,6 +1387,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
             continue;
         }
         if part.fresh && brand == Brand::Mp4 {
+            drop(gops);
             gops = new_gops(part.start..part.end)?;
             trim_gop_caches(fmt, gops.encoders(), part.start..part.end, keyint);
         }
@@ -1332,6 +1471,24 @@ mod tests {
     use effectcraft_raster::yuv::{UNIT8, rgba_to_yuv420, round_pos};
 
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn encoder_pressure_reduces_parallelism_without_waiting_for_the_parent() {
+        let acquire = |workers, bytes| (workers <= 5 && bytes <= 32).then_some((workers, bytes));
+        let (threads, overlap, grant) = EncoderWork::PrivatePool.admit(2, 4, 32, acquire);
+        assert!(overlap && threads > 1 && threads < 4);
+        assert_eq!(grant, Some((2 + 1 + threads, 32)));
+        let (mov, overlap, grant) = EncoderWork::MovWindow.admit(2, 4, 16, acquire);
+        assert!(overlap && mov > 1 && mov < 4);
+        assert_eq!(grant, Some((2 + mov, 16 * mov)));
+        // A partial grant cannot cover the scheduler's original lane count.
+        let (groups, _, _) = EncoderWork::ClosedGroups.admit(2, 4, 16, acquire);
+        assert_eq!(groups, 1);
+        for work in [EncoderWork::PrivatePool, EncoderWork::MovWindow, EncoderWork::ClosedGroups, EncoderWork::Hardware] {
+            assert_eq!(work.admit(2, 4, 32, |_, _| None::<()>), (1, false, None));
+        }
+    }
 
     #[test]
     fn h264_presets_preserve_rate_control_and_only_speed_removes_reordering() {
