@@ -35,6 +35,7 @@ const FRAMES: u64 = 70;
 #[test]
 fn stand_in() {
     let Ok(scenario) = std::env::var(SCENARIO) else { return };
+    println!(); // (the test harness may have begun a line)
     let mut helper = StandIn { scenario, file: None, open: None, encoder: None, ready: vec![], frame: 0 };
     for line in std::io::stdin().lock().lines() {
         if !helper.handle(serde_json::from_str(&line.expect("read a request")).expect("parse a request")) {

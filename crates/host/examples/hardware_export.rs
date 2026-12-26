@@ -1,0 +1,59 @@
+//! Export a composition through a video helper program, for people who write or test one
+//! (`docs/video-helper-protocol.md`). EffectCraft itself never starts a video helper.
+//!
+//! `hardware_export HELPER PROJECT COMP OUTPUT h264|hevc [KBPS]`; with `-` for HELPER the built-in
+//! encoder runs, to compare. It prints which encoder ran and, when it was not the helper, why.
+
+use std::process::{Command, ExitCode};
+use std::sync::Arc;
+
+use effectcraft_engine::project::render_queue::RenderStatus;
+use effectcraft_host::hardware::{HardwareExporter, VideoHelperEncoder};
+use serde_json::json;
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("hardware_export: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [helper, project, comp, output, format, rest @ ..] = &args[..] else {
+        return Err("usage: hardware_export HELPER|- PROJECT COMP OUTPUT h264|hevc [KBPS]".into());
+    };
+    let mut s = effectcraft_host::headless_session();
+    if helper != "-" {
+        let program = std::path::absolute(helper).map_err(|e| e.to_string())?;
+        s.exporter = Some(Arc::new(HardwareExporter::new(VideoHelperEncoder::new(move || {
+            let mut c = Command::new(&program);
+            c.arg("--effectcraft-helper");
+            c
+        }))));
+    }
+    s.execute("file.open", json!({"path": project})).map_err(|e| e.to_string())?;
+    for k in 0..s.project.render_queue.len() {
+        s.execute("renderQueue.setRender", json!({"index": k + 1, "render": false})).map_err(|e| e.to_string())?;
+    }
+    let mut item = json!({"comp": comp, "output": output, "format": format, "timeSpan": "comp", "rateControl": "bitrate"});
+    if let [kbps, ..] = rest {
+        item["bitrate"] = json!(kbps.parse::<u32>().map_err(|e| e.to_string())?);
+    }
+    s.execute("renderQueue.add", item).map_err(|e| e.to_string())?;
+    let id = s.project.render_queue.last().map(|i| i.id);
+    s.execute("renderQueue.render", json!({"wait": true})).map_err(|e| e.to_string())?;
+    let item = s.project.render_queue.iter().find(|i| Some(i.id) == id).ok_or("the item is gone")?;
+    match &item.status {
+        RenderStatus::Done => {
+            let timing = item.last_timing.as_ref().map(|t| format!("{}\n{}", t.encoder, t.summary())).unwrap_or_default();
+            println!("{output}: {:.2} s\n{timing}", item.render_time.unwrap_or(0.0));
+            Ok(())
+        }
+        RenderStatus::Failed(e) => Err(e.clone()),
+        other => Err(other.label().to_string()),
+    }
+}
