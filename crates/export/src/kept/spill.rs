@@ -50,7 +50,8 @@ impl Open {
         let cache = stream.kept.cache;
         if self.spill.is_none() {
             let owed = stream.cx.replacement_bytes(cache.folder())?;
-            self.spill = Some(self.migrate(cache, stream.total as usize, available, owed, stop)?);
+            let expected = usize::try_from(stream.capture_frames(self.start)?).ok()?;
+            self.spill = Some(self.migrate(cache, expected, available, owed, stop)?);
         }
         self.append_sample(cache, data, key, offset, after)
     }

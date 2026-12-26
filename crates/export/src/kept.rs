@@ -29,7 +29,7 @@ use crate::{Cx, Job, JobRenderer};
 mod merkle;
 
 /// Changes with how pieces are cut and put together.
-const VERSION: &str = "export-1";
+const VERSION: &str = "export-2";
 /// The most frames looked up before an export starts.
 const MAX_FRAMES: u64 = 1 << 20;
 /// The largest piece kept.
@@ -68,6 +68,8 @@ pub(crate) struct Kept<'a> {
     revision: Option<crate::speculate::Revision>,
     #[cfg(not(target_arch = "wasm32"))]
     replay_sources: OnceLock<Sources>,
+    #[cfg(not(target_arch = "wasm32"))]
+    epoch: history::Epoch,
     cache: &'a DiskCache,
     build: u128,
     started: SystemTime,
@@ -122,6 +124,8 @@ impl<'a> Kept<'a> {
             revision,
             #[cfg(not(target_arch = "wasm32"))]
             replay_sources: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            epoch: cache.history_epoch(),
             cache,
             build: build()?,
             started: SystemTime::now(),
@@ -436,8 +440,8 @@ fn read_batches_charge_duplicate_keys_and_preserve_the_positions_of_misses() {
 /// A closed group or one complete rate-control history.
 #[derive(Default)]
 struct Open {
-    /// For a complete history, merge source stamps as packets arrive. None
-    /// after any missing or unverifiable frame, even across interior keys.
+    /// Merge source stamps as packets arrive. A missing or unverifiable
+    /// frame retires this entire capture, including its private file.
     history: Option<ReadFiles>,
     #[cfg(not(target_arch = "wasm32"))]
     epoch: Option<history::Epoch>,
@@ -472,7 +476,7 @@ impl Open {
         if self.spill.is_some() && before != files.len() && !spill::bounded(files) {
             return false;
         }
-        files.is_complete() && !files.is_partial()
+        files.is_complete() && !files.is_partial() && !files.is_unkeyed()
     }
 
     fn after(&self, grid: Grid, taken: u64) -> u32 {
@@ -594,6 +598,33 @@ impl<'c, 'a> Stream<'c, 'a> {
             && self.per_frame == 1
             && !self.cx.job.options.staged_timeline
             && matches!(self.cx.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
+    }
+
+    fn independent(&self) -> bool {
+        matches!(self.grid, Grid::Every(1..)) && !self.placed && !self.whole
+    }
+
+    /// Number of pictures promised by this capture, including a short tail.
+    /// A cut in the middle cannot turn a prefix into a reusable segment.
+    fn capture_frames(&self, start: u64) -> Option<u64> {
+        if self.whole {
+            return (start == 0 && self.history_fits()).then_some(self.total);
+        }
+        let Grid::Every(interval) = self.grid else { return None };
+        if !self.independent() || !start.is_multiple_of(interval) {
+            return None;
+        }
+        let frames = self.total.checked_sub(start)?.min(interval);
+        (1..=MAX_HISTORY_PACKETS / self.per_frame as u64).contains(&frames).then_some(frames)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn segment_spill(&self) -> bool {
+        self.independent()
+            && self.per_frame == 1
+            && !self.cx.job.options.staged_timeline
+            && self.cx.job.sink.is_none()
+            && matches!(self.cx.output.format, OutputFormat::Hevc | OutputFormat::Av1)
     }
 
     fn history_fits(&self) -> bool {
@@ -814,11 +845,11 @@ impl<'c, 'a> Stream<'c, 'a> {
         let mut open = lock(&self.open);
         (open.start, open.frames, open.bytes) = (start, 0, 0);
         open.packets.clear();
-        open.history = (self.whole && start == 0 && self.history_fits()).then(ReadFiles::default);
+        open.history = None;
         #[cfg(not(target_arch = "wasm32"))]
         {
             open.spill = None;
-            open.epoch = (open.history.is_some() && self.spill_enabled()).then(|| self.kept.cache.history_epoch());
+            open.epoch = None;
         }
     }
 
@@ -830,13 +861,29 @@ impl<'c, 'a> Stream<'c, 'a> {
             self.finish();
         }
         let mut open = lock(&self.open);
+        let capture = self.whole || self.independent();
+        if capture && open.frames == 0 {
+            open.history = self.capture_frames(open.start).map(|_| ReadFiles::default());
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                open.epoch = (self.spill_enabled() || self.segment_spill()).then_some(self.kept.epoch);
+            }
+        }
         open.frames += 1;
         open.bytes = open.bytes.saturating_add(data.len()).saturating_add(alpha.map_or(0, <[u8]>::len));
-        if self.whole {
+        if capture {
             // One output picture per input. Reordering changes their order, never
             // their union. Drain one completed frame even after capture failed.
-            let next = lock(&self.kept.reads).remove(&(open.frames - 1));
-            if !open.note_sources(next) || open.bytes as u64 > self.kept.room.load(Ordering::Relaxed) || open.frames > self.total {
+            let next = lock(&self.kept.reads).remove(&(open.start + (open.frames - 1)));
+            if !open.note_sources(next)
+                || open.bytes as u64 > self.kept.room.load(Ordering::Relaxed)
+                || open.frames > self.capture_frames(open.start).unwrap_or(0)
+                || data.is_empty()
+                || (open.frames == 1 && !key)
+                || self.per_frame != 1 + usize::from(alpha.is_some())
+                || alpha.is_some_and(<[u8]>::is_empty)
+                || (self.independent() && offset != 0)
+            {
                 open.refuse_history();
                 return;
             }
@@ -875,8 +922,8 @@ impl<'c, 'a> Stream<'c, 'a> {
         #[cfg(not(target_arch = "wasm32"))]
         let spill = open.spill.take();
         drop(open);
-        let files = if self.whole {
-            if frames != (0..self.total) {
+        let files = if self.whole || self.independent() {
+            if self.capture_frames(frames.start) != Some(frames.end - frames.start) {
                 return;
             }
             history
@@ -919,7 +966,7 @@ impl<'c, 'a> Stream<'c, 'a> {
         {
             return;
         }
-        if !self.cx.sound() || kept.room.load(Ordering::Relaxed) < bytes {
+        if !self.cx.sound() || kept.room.load(Ordering::Relaxed) < bytes || !files.is_complete() || files.is_partial() || files.is_unkeyed() {
             return;
         }
         let Some(on) = self.cx.choice().map(|c| c.renderer) else { return };
