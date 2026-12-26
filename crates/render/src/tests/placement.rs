@@ -340,3 +340,82 @@ fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
         }
     }
 }
+
+/// Only what an adjustment layer covers, and what its blur reads around that, is worked out.
+#[test]
+fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
+    let (mut p, cid, comp) = setup();
+    let end = Tick::from_seconds_f64(1.0);
+    let mut matte = solid(&mut p, &comp, [0.1, 0.8, 0.6], 26, 13);
+    matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([70.0, 40.0, 0.0]);
+    let mut small = solid(&mut p, &comp, [1.0; 3], 31, 19);
+    small.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([20.0, 20.0, 0.0])), Keyframe::new(end, Value::Vec3([110.0, 50.5, 0.0]))];
+    small.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(73.0);
+    let mut masked = solid(&mut p, &comp, [1.0; 3], 200, 100);
+    let mask = build::mask(&mut Ids(&mut p.next_id), "Mask", ShapePath::rect([4.0, 60.0], 24.0, 32.0), MaskMode::Add, [255, 0, 0]);
+    masked.props.sub_mut("masks").unwrap().children.push(mask.into());
+    let matte_id = matte.id;
+    let blur = |v| ("ec.blur.gaussian", vec![("blurriness", Value::Scalar(v))]);
+    // The sampled kernel is exact. A running sum rounds differently from another start.
+    let stacks = [
+        (vec![], 0.0),
+        (vec![("ec.channel.invert", vec![])], 0.0),
+        (vec![blur(4.0), ("ec.channel.invert", vec![]), blur(5.0)], 0.0),
+        (vec![blur(14.0), ("ec.blur.fastbox", vec![("radius", Value::Scalar(2.5)), ("iterations", Value::Scalar(3.0))])], 1e-5),
+    ];
+    let mut layers = Vec::new();
+    for (stack, tolerance) in &stacks {
+        for base in [&small, &masked] {
+            let mut layer = base.clone();
+            layer.switches.adjustment = true;
+            for (id, params) in stack {
+                add_effect_200(&mut p, &mut layer, id, params);
+            }
+            layers.push((layer, *tolerance));
+        }
+    }
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.layers.push(matte);
+    c.layers.extend(layers.iter().map(|(l, _)| l.clone()));
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+    let mut backdrop = crate::Image::new(200, 100);
+    for (i, px) in backdrop.data.iter_mut().enumerate() {
+        let v = (i * 37 % 200) as f32 / 200.0;
+        *px = [v * 0.5, v * 0.25, 0.1 * v, v];
+    }
+    for (n, (layer, tolerance)) in layers.iter_mut().enumerate() {
+        let adjusted = r.apply_effects(&ctx, layer, crate::Buf { img: backdrop.clone(), offset: [0.0; 2], scale: 1.0 }, true).img;
+        for (shutter, kind) in [(false, None), (true, None), (false, Some(MatteKind::Alpha)), (true, Some(MatteKind::LumaInverted))] {
+            layer.switches.motion_blur = shutter;
+            layer.track_matte = kind.map(|kind| TrackMatte { layer: matte_id, kind });
+            layer.blend_mode = BlendMode::Normal;
+            let mut foot = r.layer_source(&ctx, layer).unwrap();
+            let _ = crate::masks::apply(&ctx, layer, &mut foot, r.mask_blur(&ctx, layer));
+            let (mut placed, mut coverage) = (crate::Image::new(200, 100), crate::Image::new(200, 100));
+            r.place(&ctx, layer, &foot, &mut placed, BlendMode::Normal, 1.0);
+            r.composite_iso(&ctx, layer, placed, &mut coverage, 1.0);
+            for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve, BlendMode::StencilAlpha] {
+                layer.blend_mode = mode;
+                let opacity = ctx.opacity(layer) as f32;
+                let (mut actual, mut full) = (backdrop.clone(), backdrop.clone());
+                if mode == BlendMode::Normal {
+                    for ((c, a), m) in full.data.iter_mut().zip(&adjusted.data).zip(&coverage.data) {
+                        for i in 0..4 {
+                            c[i] += (a[i] - c[i]) * (m[3] * opacity);
+                        }
+                    }
+                } else {
+                    let mut iso = adjusted.clone();
+                    iso.data.iter_mut().zip(&coverage.data).for_each(|(p, m)| *p = p.map(|v| v * m[3]));
+                    full.blend_from(&iso, mode, opacity, layer.id.0 as u32);
+                }
+                r.draw_layer(&ctx, layer, &mut actual, false);
+                let worst = actual.data.iter().flatten().zip(full.data.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                assert!(worst <= *tolerance, "layer {n}, shutter {shutter}, matte {kind:?}, {mode:?}: {worst}");
+            }
+        }
+    }
+}
