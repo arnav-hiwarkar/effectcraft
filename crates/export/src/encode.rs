@@ -580,15 +580,65 @@ fn encode_batch(
     Ok(())
 }
 
+/// Distinct output ticks can sample the same source picture. Compare the final, packed
+/// ProRes inputs within a batch, without retaining any of the borrowed bytes.
+#[derive(Default)]
+struct RgbaComparison {
+    skip: u8,
+}
+
+impl RgbaComparison {
+    fn equal(&mut self, a: &Pixels, b: &Pixels) -> bool {
+        let (Pixels::Rgba(a), Pixels::Rgba(b)) = (a, b) else { return false };
+        if self.skip > 0 {
+            self.skip -= 1;
+            return false;
+        }
+        let n = a.len();
+        if n != b.len() {
+            return false;
+        }
+        // Reject ordinary motion before walking two full frames. A small change
+        // between the probes must still fail the complete comparison, including alpha.
+        if n >= 512 {
+            for i in [0, n / 4, n / 2, n - n / 4, n - 64] {
+                if a[i..i + 64] != b[i..i + 64] {
+                    return false;
+                }
+            }
+        }
+        if a == b {
+            return true;
+        }
+        // With persistent small changes, spend at most one full miss per eight pairs.
+        self.skip = 7;
+        false
+    }
+}
+
+/// Only the actual last allocation can continue by pointer into the next batch.
+/// A run of equal pictures can contain several different allocations.
+fn continuing_picture(frames: &[Arc<Pixels>]) -> Option<Arc<Pixels>> {
+    let last = frames.last()?;
+    let here = frames.iter().filter(|p| Arc::ptr_eq(p, last)).count();
+    (Arc::strong_count(last) > here).then(|| Arc::clone(last))
+}
+
 /// Encodes a picture that several frames share ([`Cx::shared`]) once, in a codec whose samples
 /// stand alone; elsewhere every frame passes through the encoder.
 struct Repeats {
     independent: bool,
+    compare: Option<RgbaComparison>,
     /// The last batch's last picture with its sample, for a hold that goes on.
     last: Option<(Arc<Pixels>, Packet)>,
 }
 
 impl Repeats {
+    fn new(format: OutputFormat, depth: BitDepth, strict: bool, threads: usize) -> Self {
+        let compare = strict && !cfg!(target_arch = "wasm32") && format == OutputFormat::ProRes && depth == BitDepth::Bpc8 && threads > 1;
+        Self { independent: matches!(format, OutputFormat::ProRes | OutputFormat::Uncompressed), compare: compare.then(RgbaComparison::default), last: None }
+    }
+
     /// [`encode_batch`] over `frames`.
     fn encode(
         &mut self,
@@ -602,17 +652,17 @@ impl Repeats {
         if !self.independent {
             return encode_batch(encoders, frames, start, cap, encoded, emit);
         }
-        let mut runs = frames.chunk_by(Arc::ptr_eq).peekable();
-        let last = self.last.take();
-        if let (Some((picture, packet)), Some(run)) = (&last, runs.peek())
-            && Arc::ptr_eq(picture, &run[0])
+        let mut runs = frames.chunk_by(|a, b| Arc::ptr_eq(a, b) || self.compare.as_mut().is_some_and(|c| c.equal(a, b))).peekable();
+        if let (Some((picture, packet)), Some(run)) = (self.last.take(), runs.peek())
+            && Arc::ptr_eq(&picture, &run[0])
         {
+            drop(picture);
             for _ in *run {
                 emit(vec![packet.clone()])?;
             }
             runs.next();
             if runs.peek().is_none() {
-                self.last = last;
+                self.last = continuing_picture(frames).map(|p| (p, packet));
                 return Ok(());
             }
         }
@@ -622,12 +672,11 @@ impl Repeats {
         encode_batch(encoders, &pictures, start, cap, encoded, |packets| {
             let run = runs[done];
             done += 1;
-            // Held on only while another frame may still show it.
-            if done == runs.len()
-                && let [packet] = packets.as_slice()
-                && Arc::strong_count(&run[0]) > run.len()
-            {
-                self.last = Some((run[0].clone(), packet.clone()));
+            if run.len() > 1 && !independent_sample(&packets) {
+                return Err(enc("cannot repeat a dependent movie sample"));
+            }
+            if done == runs.len() && independent_sample(&packets) {
+                self.last = continuing_picture(frames).map(|p| (p, packets[0].clone()));
             }
             for _ in 1..run.len() {
                 emit(packets.clone())?;
@@ -840,7 +889,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     };
 
     // Encode the first batch before creating tracks: encoders finalise their config on frame 1.
-    let mut repeats = Repeats { independent: brand == Brand::Mov, last: None };
+    let mut repeats = Repeats::new(fmt, job.project.settings.bit_depth, job.options.strict_footage, rayon::current_num_threads());
     // Single-stream encoders overlap each batch with the next render.
     let run_end = first_run.unwrap_or(0);
     let first_end = window.movie_end(0, run_end);
@@ -1132,6 +1181,98 @@ mod tests {
         fn flush(&mut self) -> Result<Vec<Packet>> {
             Ok(vec![])
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn prores_equal_inputs_share_workers_and_carry_only_the_last_allocation() {
+        let workers = |repeats: &mut Repeats, frames: &[Arc<Pixels>]| {
+            let mut encoders: Vec<Box<dyn VideoEncoder>> = (0..3).map(|id| Box::new(Numbered(id)) as _).collect();
+            let mut ids = Vec::new();
+            repeats
+                .encode(
+                    &mut encoders,
+                    frames,
+                    0,
+                    None,
+                    |_| {},
+                    |packets| {
+                        ids.push(packets[0].data[0]);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            ids
+        };
+        let picture = |v| Arc::new(Pixels::Rgba(vec![v; 2048]));
+        let mut repeats = Repeats::new(OutputFormat::ProRes, BitDepth::Bpc8, true, 3);
+        let last = picture(4);
+        // Two distinct equal allocations followed by a run mixing equality and pointer identity.
+        let first = [picture(3), picture(3), picture(4), last.clone(), last.clone()];
+        assert_eq!(workers(&mut repeats, &first), [0, 0, 1, 1, 1]);
+        let next = picture(4);
+        assert_eq!(workers(&mut repeats, &[last, picture(4), next.clone()]), [1, 1, 1]);
+        assert_eq!(workers(&mut repeats, &[next]), [1]);
+        assert!(repeats.last.is_none());
+        for (format, depth, strict, threads) in [
+            (OutputFormat::Uncompressed, BitDepth::Bpc8, true, 3),
+            (OutputFormat::H264, BitDepth::Bpc8, true, 3),
+            (OutputFormat::ProRes, BitDepth::Bpc16, true, 3),
+            (OutputFormat::ProRes, BitDepth::Bpc8, true, 1),
+            (OutputFormat::ProRes, BitDepth::Bpc8, false, 3),
+        ] {
+            assert_eq!(workers(&mut Repeats::new(format, depth, strict, threads), &[picture(1), picture(1)]), [0, 1]);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn prores_repeated_packets_match_fresh_encodes_even_with_a_late_change() {
+        use ProResProfile::*;
+        for profile in [Proxy, Lt, Standard, Hq, P4444, P4444Xq] {
+            let channels = if profile.is_4444() { Channels::Rgba } else { Channels::Rgb };
+            let make = || ProRes::new(32, 16, profile, channels, ColorInfo::Nclc { primaries: 1, transfer: 1, matrix: 1 });
+            let pixels = vec![255; 32 * 16 * 4];
+            let mut changed = pixels.clone();
+            // One component in the last row, outside the cheap probes.
+            changed[15 * 32 * 4 + if profile.is_4444() { 3 } else { 0 }] = 0;
+            let frames = [pixels.clone(), pixels, changed].map(|p| Arc::new(Pixels::Rgba(p)));
+            let mut reference = make();
+            let expected: Vec<_> = frames.iter().enumerate().map(|(i, p)| reference.encode(p, i as u64).unwrap().remove(0)).collect();
+            for cap in [None, Some(1)] {
+                let mut encoders: Vec<Box<dyn VideoEncoder>> = vec![Box::new(make()), Box::new(make())];
+                let mut repeats = Repeats::new(OutputFormat::ProRes, BitDepth::Bpc8, true, 2);
+                let mut actual = Vec::new();
+                repeats
+                    .encode(
+                        &mut encoders,
+                        &frames,
+                        0,
+                        cap,
+                        |_| {},
+                        |ps| {
+                            actual.extend(ps);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(actual.len(), expected.len());
+                for (a, b) in actual.iter().zip(&expected) {
+                    assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto), "{profile:?}, cap {cap:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scattered_changes_pause_full_comparisons_then_allow_holds_again() {
+        let mut compare = RgbaComparison::default();
+        let mut bytes = vec![0; 2048];
+        let original = Pixels::Rgba(bytes.clone());
+        bytes[1903] = 1;
+        assert!(!compare.equal(&original, &Pixels::Rgba(bytes)));
+        assert!(!compare.equal(&original, &original));
+        assert!((0..32).any(|_| compare.equal(&original, &original)));
     }
 
     #[test]
