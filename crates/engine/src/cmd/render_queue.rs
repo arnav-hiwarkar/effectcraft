@@ -666,10 +666,15 @@ fn requeue(it: &mut RenderQueueItem) {
     }
 }
 
-/// Report the effective track settings even for old templates and modules switched from PCM.
-/// Keep the saved PCM preference for switching back.
-fn report_audio(om: &OutputModule, module: &mut Value) {
+/// Report effective track settings alongside saved preferences. A switch
+/// back to RGB or PCM can restore the user's original profile or rate.
+fn report_tracks(om: &OutputModule, module: &mut Value) {
     match om.format {
+        OutputFormat::ProRes => {
+            let profile = om.effective_prores_profile();
+            module["effective_prores_profile"] = json!(profile);
+            module["chroma_subsampling"] = json!(if profile.is_4444() { "4:4:4" } else { "4:2:2" });
+        }
         OutputFormat::WebM => module["audio_sample_rate"] = json!(OPUS_RATE),
         OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 => module["aac_target_kbps"] = json!(om.aac_target_kbps()),
         _ => {}
@@ -693,11 +698,11 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
         o.insert("renderSettingsSummary".into(), json!(it.settings.summary()));
         o.insert("outputModuleSummary".into(), json!(it.output.summary()));
         if let Some(module) = o.get_mut("output") {
-            report_audio(&it.output, module);
+            report_tracks(&it.output, module);
         }
         if let Some(modules) = o.get_mut("extra_outputs").and_then(Value::as_array_mut) {
             for (om, module) in it.extra_outputs.iter().zip(modules) {
-                report_audio(om, module);
+                report_tracks(om, module);
             }
         }
         let extra: Vec<Value> = it
@@ -1294,7 +1299,7 @@ fn templates_json(t: &RenderTemplates) -> Value {
         .iter()
         .map(|m| {
             let mut module = json!(m);
-            report_audio(m, &mut module);
+            report_tracks(m, &mut module);
             json!({"name": m.name, "builtin": RenderTemplates::is_builtin(TemplateKind::OutputModule, &m.name), "summary": format!("{} · {}", m.format.label(), m.channels.label()), "module": module})
         })
         .collect();
