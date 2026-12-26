@@ -137,3 +137,44 @@ retained-slot decodes, samples and counters on each rung, including a cut
 at a key and an odd-length tail. Require the same independent BD and cold
 wall gates. Expect little benefit for unique motion, footage and costly
 effects. The alpha, odd and 10-bit controls stay outside this path.
+
+## Sparse shared input after 6e16b0b4a
+
+The serial MP4 path still uploads all three planes for a newly allocated
+picture, even when the render window holds the previous occupant of the
+same slot and only a few rows changed. The two-slot wire always selects
+i mod 2. An immediately preceding frame in the opposite slot is unusable.
+
+Hypothesis before code. While the exact i−2 allocation is still alive,
+[upgrade its weak handle](https://doc.rust-lang.org/std/sync/struct.Weak.html#method.upgrade)
+only for comparison. Drop that borrow before waiting for credit. Compare
+whole byte blocks at both ends of each plane and send at most one
+[positioned write](https://doc.rust-lang.org/std/os/unix/fs/trait.FileExt.html#method.write_all_at)
+per plane for the unproven middle. Keep the existing constant-time identity
+path. In a warmed UHD ring, motion confined to a 100-row band can remove
+over 90% of upload bytes even if every frame has a new allocation. This
+counts host writes only. Comparing the two inputs also spends bandwidth.
+
+Disproof. Reconstruct every slot against full uploads with disjoint edits,
+last-byte chroma changes and short final blocks. Forbid a patch across
+missing identities, expired weak handles, stale releases, missing packet
+credits, failed writes or rejected replies. Keep ordinary uploads on misses.
+Kill the speed hypothesis if comparison costs as much as the saved writes,
+the window does not keep the source alive, or independent decode changes.
+No change to SVT1, packet history, quality settings or release semantics.
+
+Implementation uses 4096-byte comparisons and reuses the existing import
+and packet windows. A changed plane sends one span between verified ends.
+A distinct equal allocation can therefore submit three empty spans after
+a complete comparison. The original weak-identity repeat counter still
+counts only identical allocations. The receipt reports bytes avoided by
+patches separately and subtracts both savings from the input volume.
+A provider that declines the patch gets a normal upload. Any failure once
+a patch starts ends the job.
+
+The independent wire experiment now also sends moving strips in all three
+planes, resets both slots across a key, then compares the complete decoded
+movies with and without sparse writes. Its bands are known by construction.
+The Rust regression cases separately cover the block scanner, both lease
+representations, geometry, cross-plane bounds, release and packet credit,
+and write failure. All new cases are unexecuted.
