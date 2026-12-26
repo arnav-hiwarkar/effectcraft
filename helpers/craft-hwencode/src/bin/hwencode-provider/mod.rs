@@ -356,7 +356,7 @@ impl Job {
         let preroll = install.preroll();
         let mut encoder = Encoder::start(install, &plan, trial)?;
         let mut picture = Picture::black(&plan);
-        for frame in 0..preroll {
+        for frame in 0..install.probe_inputs() {
             #[cfg(windows)]
             if install.api == "mf" {
                 mf::paint(&mut picture.bytes, frame);
@@ -404,7 +404,7 @@ impl Job {
         }
         #[cfg(windows)]
         if install.api == "mf" {
-            mf::verify(install.program.command(), &plan, annex_b, by)?;
+            mf::verify(install.program.command(), &plan, annex_b, install.mf_compact, by)?;
         }
         encoder.active()?;
         Ok((Self { plan, end, encoder, headers, picture, cqp_probe, sent: 0, received, preroll, reorder, order, bytes: 0 }, trace))
@@ -580,6 +580,13 @@ pub fn run() -> Result<()> {
                         }
                         if install.api == "mf" {
                             reply["d3d11va_verified_frames"] = json!(job.received);
+                            #[cfg(windows)]
+                            if install.mf_compact {
+                                reply["mf_compact"] = json!({
+                                    "inputs":install.probe_inputs(),
+                                    "readback":mf::readback(job.plan.width, job.plan.height)
+                                });
+                            }
                         }
                         if let Some(receipt) = install.trial.receipt() {
                             reply["nvenc_trial"] = receipt;
