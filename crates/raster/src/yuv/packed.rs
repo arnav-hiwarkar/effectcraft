@@ -1,12 +1,7 @@
-//! Native full blocks. The CPU token proves support for every instruction
+//! AVX2 full blocks. The CPU token proves support for every instruction
 //! used here. Only enter the target-feature boundary once per row run.
 use super::{BLOCK, chroma};
-use pulp::{Simd, cast};
-
-#[cfg(target_arch = "aarch64")]
-pub(super) use pulp::aarch64::Neon as Cpu;
-#[cfg(target_arch = "x86_64")]
-pub(super) use pulp::x86::V3 as Cpu;
+use pulp::{Simd, cast, x86::V3 as Cpu};
 
 type Floats = <Cpu as Simd>::f32s;
 type Words = <Cpu as Simd>::u32s;

@@ -1,7 +1,7 @@
 //! BT.709 limited-range 4:2:0, the input of the H.264, HEVC, AV1 and VP9 exports. Shared by the
 //! export and by the GPU compositor's tests, which hold its kernel to these functions.
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 mod packed;
 pub mod surface;
 
@@ -99,11 +99,20 @@ fn complete_cells<T>([top, bottom]: [&[[u8; 4]]; 2], [yt, yb]: [&mut [T]; 2], [u
 
 #[inline]
 fn blocks<T>(src: [&[[u8; 4]]; 2], dst: [&mut [T]; 2], uv: [&mut [T]; 2], quantize: &impl Fn(f32) -> T) {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if let Some(cpu) = packed::Cpu::try_new() {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(cpu) = pulp::x86::V3::try_new() {
         return cpu.vectorize(
             #[inline(always)]
             || packed::run(cpu, src, dst, uv, quantize),
+        );
+    }
+    // On Neoverse N2 the lookup-based loop vectorizes well. Using the
+    // AVX2 byte extraction strategy instead slowed both output depths.
+    #[cfg(target_arch = "aarch64")]
+    if let Some(cpu) = pulp::aarch64::Neon::try_new() {
+        return cpu.vectorize(
+            #[inline(always)]
+            || rows::<T, BLOCK>(src, dst, uv, quantize),
         );
     }
     rows::<T, BLOCK>(src, dst, uv, quantize);
