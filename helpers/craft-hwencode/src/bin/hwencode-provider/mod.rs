@@ -2,6 +2,7 @@ mod annex;
 mod avc;
 mod encoder;
 mod hevc;
+mod intel;
 mod packets;
 mod picture;
 #[cfg(windows)]
@@ -426,10 +427,18 @@ fn request(input: &mut impl BufRead) -> Result<Option<Request>> {
 
 pub fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("--effectcraft-helper")) || args.next().is_some() {
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--effectcraft-helper")) {
         return Err(invalid("expected --effectcraft-helper"));
     }
-    let install = Install::load()?;
+    let trial = args.next();
+    let tuning = match trial.as_deref() {
+        None => None,
+        Some(arg) if args.next().is_none() => {
+            Some(arg.to_str().and_then(|s| s.strip_prefix("--intel-tune=")).ok_or_else(|| invalid("invalid encoder trial"))?)
+        }
+        _ => return Err(invalid("unexpected helper arguments")),
+    };
+    let install = Install::load(tuning)?;
     let mut input = io::stdin().lock();
     let Some(Request::Hello { version: 1, video: 1, frames }) = request(&mut input)? else {
         return Err(invalid("expected video helper v1 hello"));
@@ -453,6 +462,7 @@ pub fn run() -> Result<()> {
                         let config = base64(&job.headers.record()?);
                         say(json!({"op":"encode.opened","job":id,"codec_config":config,
                             "delay":DELAY,"reorder":u32::from(job.reorder),"hardware":true,
+                            "requested_intel":install.trial.map(intel::Trial::label),
                             "provider":install.api,"probe_frames":job.preroll,
                             "profile":job.plan.profile,"bit_depth":job.plan.bit_depth,
                             "requested_rate":install.rate.receipt(&job.plan)}))?;

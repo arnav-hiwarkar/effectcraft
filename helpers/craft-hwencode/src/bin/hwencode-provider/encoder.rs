@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use craft_hwencode::{Codec, Profile};
 use serde_json::{Value, json};
 
+use super::intel::Trial;
 use super::packets::{Packet, Packets};
 use super::{DELAY, Open, Result, invalid};
 
@@ -67,6 +68,7 @@ impl Rate {
 }
 
 pub(super) struct Install {
+    pub trial: Option<Trial>,
     pub api: &'static str,
     pub rate: Rate,
     pub reorder: bool,
@@ -79,7 +81,7 @@ pub(super) struct Install {
 }
 
 impl Install {
-    pub fn load() -> Result<Self> {
+    pub fn load(tuning: Option<&str>) -> Result<Self> {
         let api = match env::var("EFFECTCRAFT_HW_PROVIDER").as_deref() {
             Ok("nvenc") => "nvenc",
             Ok("amf") => "amf",
@@ -91,7 +93,7 @@ impl Install {
             _ => return Err(invalid("select nvenc, amf, qsv or vaapi explicitly")),
         };
         #[cfg(unix)]
-        let node = if matches!(api, "qsv" | "vaapi") {
+        let (node, intel) = if matches!(api, "qsv" | "vaapi") {
             let path = env::var("EFFECTCRAFT_HW_RENDER_NODE").map_err(|_| invalid("missing DRM render node"))?;
             let suffix = path.strip_prefix("/dev/dri/renderD").ok_or_else(|| invalid("expected a DRM render node"))?;
             if suffix.len() != 3 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
@@ -101,10 +103,12 @@ impl Install {
             if !(vendor.trim() == "0x8086" || (api == "vaapi" && vendor.trim() == "0x1002")) {
                 return Err(invalid("unsupported render node vendor"));
             }
-            Some(path)
+            (Some(path), vendor.trim() == "0x8086")
         } else {
-            None
+            (None, false)
         };
+        #[cfg(windows)]
+        let intel = api == "qsv";
         let path = PathBuf::from(env::var_os("EFFECTCRAFT_HW_FFMPEG").ok_or_else(|| invalid("missing encoder path"))?);
         #[cfg(windows)]
         let program = super::windows::Program::open(path)?;
@@ -136,7 +140,9 @@ impl Install {
             Ok("1") if matches!(rate, Rate::Vbr) => true,
             _ => return Err(invalid("expected 0 or 1 hardware B-frames, reordering requires VBR")),
         };
+        let trial = tuning.map(|value| Trial::parse(value, api, intel, reorder)).transpose()?;
         Ok(Self {
+            trial,
             api,
             reorder,
             rate,
@@ -191,6 +197,9 @@ impl Install {
             Profile::Main10 => "main10",
             _ => return Err(invalid("unsupported hardware profile")),
         };
+        if self.trial.is_some() && p.bitrate_kbps == 0 {
+            return Err(invalid("encoder trial requires a bitrate"));
+        }
         let pixels = if p.bit_depth == 10 { "p010le" } else { "nv12" };
         // Fail when an installation cannot consume this format directly.
         c.args(["-noauto_conversion_filters", "-probesize", "32", "-analyzeduration", "1", "-f", "rawvideo", "-pixel_format", pixels]);
@@ -216,6 +225,9 @@ impl Install {
             "amf" => c.args(["-usage", "lowlatency"]),
             _ => c.args(["-async_depth", "1"]),
         };
+        if let Some(trial) = self.trial {
+            trial.apply(&mut c, self.api)?;
+        }
         if self.reorder {
             // Keep the signed DTS origin in both tee and the timing stream.
             c.args(["-avoid_negative_ts", "disabled"]);
