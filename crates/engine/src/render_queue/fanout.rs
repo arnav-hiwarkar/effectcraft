@@ -25,7 +25,7 @@ pub(super) fn enabled(work: &Work) -> bool {
         && work.items.iter().any(|outputs| outputs.len() > 1)
 }
 
-/// A separate opt-in from disk history. MP4 companions use exactly the
+/// Staging is independent of disk history. MP4 companions use exactly the
 /// samples accepted by the leader, including validated cached samples.
 /// WebM decides whether images will be available after looking up the
 /// leader's complete bitrate history. The queue shares its renderer choice.
@@ -40,7 +40,9 @@ impl Stages {
     pub(super) fn new() -> Self {
         Self {
             packets: std::env::var("EFFECTCRAFT_AV1_FANOUT").is_ok_and(|v| v == "1"),
-            ladder: std::env::var("EFFECTCRAFT_AV1_LADDER").is_ok_and(|v| v == "1"),
+            // Exact WebM sharing is automatic. Reconstruction still
+            // requires both explicit switches in superres_ladder().
+            ladder: std::env::var_os("EFFECTCRAFT_AV1_LADDER").is_none_or(|v| v == "1"),
             pcm: std::env::var("EFFECTCRAFT_PCM_FANOUT").is_ok_and(|v| v == "1"),
             pending: VecDeque::new(),
         }

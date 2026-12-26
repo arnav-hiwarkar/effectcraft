@@ -1,5 +1,42 @@
 use serde_json::json;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn short_webm_queue_publishes_the_copy_without_starting_a_cli_helper() {
+    use std::sync::Arc;
+
+    use effectcraft_project::render_queue::Delivery;
+
+    use super::hardware::{HardwareExporter, VideoHelperEncoder};
+
+    let automatic = std::env::var_os("EFFECTCRAFT_AV1_LADDER").is_none_or(|v| v == "1")
+        && !std::env::var("EFFECTCRAFT_TESSERA_EVEN_GROUPS").is_ok_and(|v| v == "1");
+    for helper in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.webm");
+        let second = dir.path().join("second.webm");
+        let mut s = super::session();
+        if helper {
+            let encoder = VideoHelperEncoder::new(|| panic!("WebM must stay on the built-in encoder"));
+            s.exporter = Some(Arc::new(HardwareExporter::new(encoder)));
+        }
+        s.execute("comp.new", json!({"width":64, "height":48, "frameRate":10, "duration":0.3})).unwrap();
+        s.execute("renderQueue.add", json!({"format":"webm", "webmCodec":"av1", "profile":"main10", "output":first})).unwrap();
+        s.execute("render.addOutputModule", json!({"output":second})).unwrap();
+        // Exercise the generated-only exception and the strict CLI path.
+        s.execute("renderQueue.render", json!({"allowMissing":!helper})).unwrap();
+        let item = &s.project.render_queue[0];
+        let deliveries: Vec<_> = item.last_outputs.iter().map(|o| o.receipt.as_ref().unwrap().delivery).collect();
+        let expected = if automatic { [Delivery::GroupLeader, Delivery::Staged] } else { [Delivery::Individual; 2] };
+        assert_eq!(deliveries, expected);
+        let encoder = &item.last_timing.as_ref().unwrap().encoder;
+        assert_eq!(encoder.contains("hardware encoding was not used"), helper, "{encoder}");
+        let bytes = std::fs::read(&first).unwrap();
+        assert!(!bytes.is_empty());
+        assert_eq!(bytes, std::fs::read(&second).unwrap());
+    }
+}
+
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn storage_overflow_cannot_bypass_duplicate_output_protection() {

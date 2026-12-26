@@ -90,13 +90,39 @@ impl Exporter for FileExporter {
         followers: &[PlannedOutput],
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Option<Result<(ExportResult, Vec<Publication>), String>> {
+        self.stage_with(job, followers, None, progress)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn timeline_movie(&self, job: &ExportJob, budget: u64, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(ExportResult, Vec<u8>), String> {
+        self.staged_movie(job, budget, progress)
+    }
+
+    fn export_async<'a>(
+        &'a self,
+        job: &'a ExportJob<'a>,
+        progress: &'a mut dyn FnMut(u64, u64) -> bool,
+    ) -> effectcraft_engine::render_queue::LocalFuture<'a, Result<ExportResult, String>> {
+        self.export_with(job, None, None, progress)
+    }
+}
+
+impl FileExporter {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stage_with(
+        &self,
+        job: &ExportJob,
+        followers: &[PlannedOutput],
+        hardware: Option<&dyn effectcraft_export::HardwareVideo>,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Option<Result<(ExportResult, Vec<Publication>), String>> {
         if self.sink.is_some()
             || effectcraft_engine::render::passes::is_deferred(job.accel)
             || std::env::var("EFFECTCRAFT_TESSERA_EVEN_GROUPS").is_ok_and(|v| v == "1")
         {
             return None;
         }
-        let j = self.file_job(job, None, None);
+        let j = self.file_job(job, None, hardware);
         let targets: Vec<_> = followers.iter().map(|entry| (&entry.item.output, entry.path.as_str())).collect();
         let mut report = |p: &effectcraft_export::Progress| progress(p.done, p.total);
         let result = if j.output.format.is_audio_only() {
@@ -125,21 +151,6 @@ impl Exporter for FileExporter {
         }))
     }
 
-    #[cfg(target_arch = "wasm32")]
-    fn timeline_movie(&self, job: &ExportJob, budget: u64, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(ExportResult, Vec<u8>), String> {
-        self.staged_movie(job, budget, progress)
-    }
-
-    fn export_async<'a>(
-        &'a self,
-        job: &'a ExportJob<'a>,
-        progress: &'a mut dyn FnMut(u64, u64) -> bool,
-    ) -> effectcraft_engine::render_queue::LocalFuture<'a, Result<ExportResult, String>> {
-        self.export_with(job, None, None, progress)
-    }
-}
-
-impl FileExporter {
     /// A timeline movie rendered to memory, never to the sink, its in-memory files held to
     /// `budget` bytes: a write past it fails before memory grows, with
     /// [`effectcraft_engine::render_queue::TIMELINE_MOVIES_TOO_LARGE`].

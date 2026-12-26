@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use effectcraft_engine::project::render_queue::{EncoderProbe, OutputFormat};
-use effectcraft_engine::render_queue::LocalFuture;
+use effectcraft_engine::render_queue::{LocalFuture, PlannedOutput, Publication};
 use effectcraft_engine::{ExportJob, ExportResult, Exporter};
 use effectcraft_export::{ExportError, HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo};
 use effectcraft_helper_host::video::client::{EncodeParams, EncodedPacket, Opened, Options, Picture, VideoError, VideoHelper};
@@ -1112,6 +1112,19 @@ impl Exporter for HardwareExporter {
     }
     fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
         effectcraft_engine::render::passes::block_on(self.export_async(job, progress))
+    }
+    fn export_fanout(
+        &self,
+        job: &ExportJob,
+        followers: &[PlannedOutput],
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Option<Result<(ExportResult, Vec<Publication>), String>> {
+        // WebM uses the built-in codec even with a configured CLI helper.
+        // Preserve the hardware diagnostic and leave MP4 negotiation alone.
+        if job.item.output.format != OutputFormat::WebM {
+            return None;
+        }
+        self.files.stage_with(job, followers, Some(&self.hardware), progress)
     }
     fn export_async<'a>(&'a self, job: &'a ExportJob<'a>, progress: &'a mut dyn FnMut(u64, u64) -> bool) -> LocalFuture<'a, Result<ExportResult, String>> {
         #[cfg(target_os = "linux")]

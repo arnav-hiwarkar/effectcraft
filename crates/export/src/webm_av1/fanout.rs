@@ -376,7 +376,9 @@ fn file_targets<'a>(
         && options.log == RenderLog::ErrorsOnly
         && !job.settings.skip_existing
         && !options.staged_timeline
-        && options.hardware.is_none()
+        // A CLI helper can be installed for other formats in this queue.
+        // Never bypass negotiation for a format the helper could encode.
+        && (options.hardware.is_none() || (job.output.format == OutputFormat::WebM && !crate::hardware::takes(job.output.format)))
         // The WebM ladder gates independent rates on a fully live stream.
         && (options.kept.is_none() || matches!(job.output.format, OutputFormat::Av1 | OutputFormat::WebM) || job.output.format.is_audio_only())
         && job.sink.is_none()

@@ -1,10 +1,10 @@
 # Shared rendering and packet reuse for AV1 WebM outputs
 
-Experimental and off by default. This produces separate WebM files. Segmentation and streaming manifests remain outside the exporter. The changes described here have had source review only. Throughput, memory use, output equivalence and decoded quality are unmeasured.
+Exact sharing is automatic for eligible native queue outputs. Reconstruction and returning-picture retention remain experimental and opt-in. This produces separate WebM files. Segmentation and streaming manifests remain outside the exporter. The changes described here have had source review only. Throughput, memory use, output equivalence and decoded quality are unmeasured.
 
 ## Queue setup
 
-Set `EFFECTCRAFT_AV1_LADDER=1` for a native queue using software AV1 encoding. Use adjacent AV1 WebM modules on one item, Errors Only logging and fresh absolute paths in one directory. Keep the same clock, crop, channels, profile, keyframe interval and other video settings. RGB and alpha-only are eligible. Split output, Skip Existing, even groups, hardware encoding, deferred device readbacks and active storage quota routing remain excluded. An overflow directory alone cannot redirect a file without an active quota provider.
+Leave `EFFECTCRAFT_AV1_LADDER` unset or set it to `1` for sharing. Set it to `0` to compare independent exports. Any other explicit value also disables sharing. Use adjacent AV1 WebM modules on one item, Errors Only logging and fresh absolute paths in one directory. Keep the same clock, crop, channels, profile, keyframe interval and other video settings. RGB and alpha-only are eligible. Split output, Skip Existing, even groups, hardware encoding, deferred device readbacks and active storage quota routing remain excluded. An overflow directory alone cannot redirect a file without an active quota provider.
 
 | Video mode | What can vary |
 | --- | --- |
@@ -18,7 +18,7 @@ The Rust entry point `export_av1_ladder` returns the first report and a prefix o
 
 ## Native caller audit
 
-The queue creates `fanout::Stages` for each item. Its ladder switch is separate from the temporary history switch. The host's `FileExporter::export_fanout` forwards the shared renderer decision, caches, accelerator, output list and stop flag. The WebM exporter makes the final admission decision. The ordinary desktop Render action requests strict footage. The automation command defaults to allowing missing media. That setting remains unchanged.
+The queue creates `fanout::Stages` for each item, including short jobs. A configured CLI helper is ineligible for WebM. Its wrapper now forwards WebM staging and preserves the leader's software fallback diagnostic. MP4 still negotiates independently. The deadline exporter retains its own delivery policy. Its ladder switch is separate from the temporary history switch. The host's `FileExporter::export_fanout` forwards the shared renderer decision, caches, accelerator, output list and stop flag. The WebM exporter makes the final admission decision. The ordinary desktop Render action requests strict footage. The automation command defaults to allowing missing media. That setting remains unchanged.
 
 - A queue allowing missing media can share simultaneous outputs only after a walk of the reachable generated graph. Inspect hidden layers and nested compositions too. Refuse proxies, footage including audio, expressions, essential overrides, text, unrecognized effects and over 4096 visited layers. Allowed effects are Fast Box Blur, Glow and Drop Shadow. This exception grants no cross-time reuse or persistent history.
 - An attached accelerator can coexist with CPU selection. When a resize differs and Auto has not settled, use the existing first-frame probe. Under 12 frames Auto chooses the project's renderer without timing. A CPU selection permits the normal scaled path.
@@ -46,7 +46,7 @@ The first report counts staged outputs, outputs reusing AV1 packets, frame indic
 
 Matching sizes and active filters already share one pack across different rates. The remaining repeated work occurs across time. With a scaled follower, an A–B–A sequence used to draw A twice, resize it twice per distinct filter and pack it twice. The rate-only movie path has its own hold machinery.
 
-Set `EFFECTCRAFT_TESSERA_HOLDS=1` alongside the ladder switch to reuse complete packed inputs across intervening pictures. The same feature is included in `EFFECTCRAFT_TESSERA=1`. Set the holds switch to `0` for the control. The scaled path reports `ladder source draws` and `certified ladder returns`. An ordinary adjacent hold bypasses both counters. A certified return can also cover an adjacent frame that had no ordinary renderer key.
+Set `EFFECTCRAFT_TESSERA_HOLDS=1` to reuse complete packed inputs across intervening pictures. The same feature is included in `EFFECTCRAFT_TESSERA=1`. Set the holds switch to `0` for the control. The scaled path reports `ladder source draws` and `certified ladder returns`. An ordinary adjacent hold bypasses both counters. A certified return can also cover an adjacent frame that had no ordinary renderer key.
 
 The existing private-track proof compares generated CPU canvases at full resolution before output resizing. It requires a progressive, uncropped RGB job with an 8-bit project and render. A Main10 encoder can widen those inputs. Examples of refusals include visual footage, a deep source, expression-dependent transforms, motion blur on a participating layer and unproven matte dependencies. A qualifying audio-only layer keeps its own clock. On a refusal the ordinary draw path remains available.
 
