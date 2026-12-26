@@ -40,7 +40,7 @@ def frame_hashes(work, path, filters=()):
     return hashes
 
 
-def verify_decode(work, parts, video):
+def verify_decode(opts, work, parts, video, durations):
     # A decoder starting cold at each splice must reconstruct the same pictures.
     expected = []
     for path, count in parts:
@@ -48,12 +48,25 @@ def verify_decode(work, parts, video):
         require(len(frames) == count, "independent splice picture count changed")
         expected.extend(frames)
     require(frame_hashes(work, video) == expected, "joined decode differs at splice")
+    probe = run(work, "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=codec_name,width,height,pix_fmt,time_base,duration_ts:"
+                "packet=pts,dts,duration,flags", "-of", "json", video)
+    info = json.loads(probe.stdout)
+    stream, = info["streams"]
+    require((stream["codec_name"], stream["width"], stream["height"], stream["pix_fmt"])
+            == ("hevc", opts.width, opts.height, opts.format), "changed geometry or precision")
+    if opts.mode == "vfr":
+        verify_clock(info, opts.fps, opts.frames, opts.splice, durations)
+        expanded = [h for h, ticks in zip(expected, durations, strict=True) for _ in range(ticks)]
+        require(frame_hashes(work, video, ["-vf", f"fps={opts.fps}"]) == expanded,
+                "decoded hold boundaries differ at source cadence")
 
 
 def quality(opts, work, video):
     # The elementary stream has no container clock. Compare by display index after
     # independent count/order checks. Use the source timebase on both inputs.
-    graph = (f"[0:v]settb={1 / opts.fps},setpts=N,split[d][dp];"
+    playback = f"fps={opts.fps}," if opts.mode == "vfr" else ""
+    graph = (f"[0:v]{playback}settb={1 / opts.fps},setpts=N,split[d][dp];"
              "[1:v]split[r][rp];"
              "[d][r]libvmaf=model=version=vmaf_v0.6.1:log_fmt=json:log_path=vmaf.json[v];"
              "[dp][rp]psnr[p]")
@@ -89,26 +102,115 @@ def encode(opts, work, path, source, start, frames, keyint, extra):
         f"empty stream or unsupported configuration, inspect {path.name} log")
 
 
+def pack_holds(source, packed, count, frame_bytes):
+    # Compare every byte, including the low bits of both Main10 chroma planes.
+    # Forget the previous picture at each independently decodable boundary.
+    durations = []
+    previous = None
+    for _ in range(count):
+        frame = source.read(frame_bytes)
+        require(len(frame) == frame_bytes, "truncated hold input")
+        if frame == previous:
+            durations[-1] += 1
+        else:
+            packed.write(frame)
+            previous = frame
+            durations.append(1)
+    return durations
+
+
+def timescale(fps, durations):
+    # A final timestamp alone does not specify how long the last picture lasts.
+    lines = ["# timescale format v1"]
+    for i, ticks in enumerate(durations):
+        if i == 0 or ticks != durations[i - 1]:
+            lines.append(f"{i} {fps / ticks}")
+    return "\n".join(lines) + "\n"
+
+
+def lookup(values, start=0):
+    # Balanced expression to keep the filter parser depth logarithmic.
+    if len(values) == 1:
+        return str(values[0])
+    mid = len(values) // 2
+    left = lookup(values[:mid], start)
+    right = lookup(values[mid:], start + mid)
+    return f"if(lt(N,{start + mid}),{left},{right})"
+
+
+def mux_clock(work, elementary, fps, durations):
+    # Annex B carries no MP4 sample table. Build one from the same exact
+    # durations, without asking a demuxer to guess or re-encoding the pictures.
+    pts = []
+    lengths = []
+    now = 0
+    for ticks in durations:
+        pts.append(now)
+        lengths.append(ticks * fps.denominator)
+        now += lengths[-1]
+    params = (f"setts=ts='{lookup(pts)}':duration='{lookup(lengths)}':"
+              f"time_base=1/{fps.numerator}")
+    movie = work / "timed.mp4"
+    ffmpeg(work, "-i", elementary, "-c:v", "copy", "-bsf:v", params,
+           "-video_track_timescale", str(fps.numerator), movie)
+    return movie
+
+
+def verify_clock(info, fps, frames, splice, durations):
+    stream, = info["streams"]
+    scale = Fraction(stream["time_base"]) * fps
+    require(scale > 0 and int(stream["duration_ts"]) * scale == frames,
+            "movie length differs from source")
+    now = 0
+    for packet, ticks in zip(info["packets"], durations, strict=True):
+        require(int(packet["pts"]) * scale == int(packet["dts"]) * scale == now
+                and int(packet["duration"]) * scale == ticks, "packet clock mismatch")
+        require(ticks > 0 and now % splice + ticks <= splice, "hold crosses splice")
+        if now % splice == 0:
+            require("K" in packet["flags"], "missing splice sync sample")
+        now += ticks
+    require(now == frames, "incomplete timeline")
+
+
 def trial(opts, work, candidate):
     work.mkdir()
     parts = []
     extra = []
-    if candidate:
+    timed = opts.mode == "vfr"
+    if timed:
+        # Packet index must equal display index for the explicit MP4 clock.
+        extra = ["--bframes", "0"]
+    elif candidate:
         extra = ["--ml-ctu-pred", "--ml-model-dir", opts.models]
-    group = opts.splice if opts.mode == "splice" else opts.frames
-    keyint = {"intra": 1, "splice": opts.splice, "normal": 250}[opts.mode]
+    group = opts.splice if opts.mode in ("splice", "vfr") else opts.frames
+    keyint = {"intra": 1, "splice": opts.splice, "normal": 250, "vfr": opts.splice}[opts.mode]
+    durations = []
     video = work / "joined.hevc"
     begin = time.perf_counter_ns()
-    with video.open("xb") as joined:
+    with video.open("xb") as joined, opts.source.open("rb") as raw:
         for offset in range(0, opts.frames, group):
             count = min(group, opts.frames - offset)
             path = work / f"part-{offset}.hevc"
-            encode(opts, work, path, opts.source, offset, count, keyint, extra)
+            if timed and candidate:
+                packed = work / "packed.yuv"
+                with packed.open("wb") as out:
+                    runs = pack_holds(raw, out, count, opts.frame_bytes)
+                schedule = path.with_suffix(".vfr")
+                schedule.write_text(timescale(opts.fps, runs))
+                encode(opts, work, path, packed, 0, len(runs), keyint,
+                       [*extra, "--vfr-file", schedule])
+                packed.unlink()
+            else:
+                runs = [1] * count
+                encode(opts, work, path, opts.source, offset, count, keyint, extra)
+            durations.extend(runs)
             with path.open("rb") as stream:
                 shutil.copyfileobj(stream, joined)
-            parts.append((path, count))
+            parts.append((path, len(runs)))
+    if timed:
+        video = mux_clock(work, video, opts.fps, durations)
     elapsed = time.perf_counter_ns() - begin
-    verify_decode(work, parts, video)
+    verify_decode(opts, work, parts, video, durations)
     return {"wall_ns": elapsed, "bytes": video.stat().st_size,
             "pictures": sum(count for _, count in parts), **quality(opts, work, video)}
 
@@ -135,7 +237,7 @@ def arguments():
     parser.add_argument("--x265", type=Path, required=True)
     parser.add_argument("--models", type=Path)
     parser.add_argument("--scene", required=True)
-    parser.add_argument("--mode", choices=["intra", "splice", "normal"], required=True)
+    parser.add_argument("--mode", choices=["intra", "splice", "normal", "vfr"], required=True)
     parser.add_argument("--format", choices=["yuv420p", "yuv420p10le"], required=True)
     parser.add_argument("--width", type=int, required=True)
     parser.add_argument("--height", type=int, required=True)
@@ -148,9 +250,10 @@ def arguments():
     opts.source = opts.source.resolve(strict=True)
     opts.out = opts.out.resolve()
     opts.x265 = opts.x265.resolve(strict=True)
-    require(opts.models, "ML arm requires --models")
-    opts.models = opts.models.resolve(strict=True)
-    require(any(opts.models.glob("x265_ctu_pred_qp*.onnx")), "missing x265 models")
+    if opts.mode != "vfr":
+        require(opts.models, "ML arm requires --models")
+        opts.models = opts.models.resolve(strict=True)
+        require(any(opts.models.glob("x265_ctu_pred_qp*.onnx")), "missing x265 models")
     require(all(64 <= n <= 8192 and n % 2 == 0 for n in (opts.width, opts.height)),
             "expected even 4:2:0 dimensions in [64,8192]")
     require(1 <= opts.frames <= 600 and 2 <= opts.splice <= 120 and 1 <= opts.pairs <= 20,
@@ -187,7 +290,9 @@ def main():
     with opts.source.open("rb") as source:
         require(hashlib.file_digest(source, "sha256").hexdigest() == digest, "source changed")
     speed = median(r["speedup"] for r in results)
-    verdict = "reject" if speed < 1.2 or any(r["reject"] for r in results) else "review ML logs"
+    verdict = "review player seeks" if opts.mode == "vfr" else "review ML logs"
+    if speed < 1.2 or any(r["reject"] for r in results):
+        verdict = "reject"
     report = {"scene": opts.scene, "mode": opts.mode, "pairs": results,
               "median_speedup": speed, "screen": verdict}
     text = json.dumps(report, allow_nan=False, indent=2)
