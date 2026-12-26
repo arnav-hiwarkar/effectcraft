@@ -651,17 +651,12 @@ fn submit<'a, I: Into<MovieInput>>(
         };
         let buffers =
             Buffers::prepare(&g.device, size, params, cached, target).map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}")).ok()?;
-        // Only the planar shader uses Y, U and V spans. A surface or byte
-        // kernel can use a different physical layout at the same size.
-        let bands = match &work {
-            damage::Work::Patch(p) if buffers.staging.is_some() && pipe == &yp.pipe && extent.h < h => Some(p.bands(layout)),
-            _ => None,
-        };
-        let dispatch = Dispatch { extent, readers: bands.as_ref().map_or(1, |rows| rows.len()) };
+        let bands = work.bands(layout, target, pipe == &yp.pipe);
+        let dispatch = Dispatch { extent, readers: bands.as_ref().map_or(1, Vec::len) };
         let encoder = record(e, yp, &img, dispatch, &buffers.output, pipe, extra);
         if let Some(staging) = &buffers.staging {
             let all = [(0, size)];
-            for &(start, len) in bands.as_ref().map_or(all.as_slice(), |rows| rows.as_slice()) {
+            for &(start, len) in bands.as_deref().unwrap_or(&all) {
                 encoder.copy_buffer_to_buffer(&buffers.output.storage, start, staging, start, len);
                 staged += len;
             }

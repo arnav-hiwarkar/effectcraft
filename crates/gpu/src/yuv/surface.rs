@@ -204,6 +204,59 @@ mod tests {
     }
 
     #[test]
+    fn staged_surface_rejects_planar_history_and_patches_both_planes_after_trim() {
+        use effectcraft_project::BitDepth;
+        use effectcraft_render::{Backend, LayerCache, RenderOpts};
+
+        use crate::Gpu;
+        use crate::tests::{Pattern, Scene, set, v3};
+
+        let Some(g) = crate::tests::gpu() else { return };
+        let full = Gpu::from_context(g.ctx.without_kernel("warp_tiles"));
+        // At 128 px both layouts have the same byte count. At 66 px P010
+        // has tighter chroma rows than two word-aligned planar channels.
+        for (w, format) in [(128, Format::Nv12 { dither: true }), (66, Format::P010Le)] {
+            let mut ctx = g.ctx.without_kernel("pointwise");
+            ctx.damage = Some(Default::default());
+            let gpu = Gpu::from_context(ctx);
+            let mut s = Scene::new(BitDepth::Bpc32);
+            let size = (w, 64);
+            s.comp.width = w;
+            s.comp.height = size.1;
+            *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+            let base = s.solid([0.23, 0.31, 0.74], w, size.1);
+            s.push(base);
+            let mut card = s.solid([0.94, 0.11, 0.54], 7, 5);
+            card.out_point = Tick::from_seconds_f64(0.5);
+            set(&mut card, "transform/position", v3(f64::from(w) - 2.0, 56.0));
+            s.push(card);
+            let cache = LayerCache::new(8 << 20);
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: false, ..Default::default() });
+            r.cache = Some(&cache);
+            let bg = [0.1, 0.4, 0.8];
+            let lease = |gpu: &Gpu, t| {
+                let g = gpu.context();
+                let pipe = g.yuv_pipe().unwrap();
+                let pipeline = pipe.surface_pipeline(&g.device, None).unwrap();
+                let packing = Packing { target: Target::StagedSurface, pipeline, resize: None };
+                let pending = start_for(&mut Enc::new(g), pipe, size, bg, conversion(format), packing, |e| crate::walk::render(e, &r, s.cid, t)).unwrap();
+                pending.lease(format).unwrap()
+            };
+            let pipe = gpu.ctx.yuv_pipe().unwrap();
+            let packing = Packing { target: Target::Staged, pipeline: &pipe.pipe, resize: None };
+            let seed = start_for(&mut Enc::new(&gpu.ctx), pipe, size, bg, conversion(format), packing, |e| crate::walk::render(e, &r, s.cid, Tick::ZERO));
+            seed.unwrap().finish().unwrap();
+            assert_eq!(lease(&gpu, Tick::ZERO).bytes(), lease(&full, Tick::ZERO).bytes());
+            let before = gpu.ctx.packed_movie_traffic();
+            let t = Tick::from_seconds_f64(0.75);
+            assert_eq!(lease(&gpu, t).bytes(), lease(&full, t).bytes());
+            let after = gpu.ctx.packed_movie_traffic();
+            let copied = after.staging_writes - before.staging_writes;
+            assert!(copied > 0 && copied < after.map_bytes - before.map_bytes);
+        }
+    }
+
+    #[test]
     fn direct_surface_matches_planar_codes_and_stays_pinned_through_reuse() {
         let Some(_) = crate::tests::gpu() else { return };
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
