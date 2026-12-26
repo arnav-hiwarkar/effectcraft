@@ -43,6 +43,13 @@ impl Window {
         img.width == self.source.x1 - self.source.x0 && img.height == self.source.y1 - self.source.y0
     }
 
+    /// Place the source directly in the visible grid. Chroma phase is
+    /// anchored to the output, including an odd left or top pad.
+    pub(super) fn main10(self, img: &Image, bg: [f32; 3], coded: (u32, u32)) -> Option<effectcraft_raster::yuv::Planes<u16>> {
+        let (x, y) = self.offset;
+        crate::deep::sink::unscaled(img, bg, (-(x as i32), -(y as i32)), self.size, coded)
+    }
+
     pub(super) fn finish(self, img: Image) -> Image {
         if self.size == (img.width, img.height) {
             return img;

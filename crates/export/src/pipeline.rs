@@ -2005,6 +2005,15 @@ impl<'a> Cx<'a> {
     /// Return the woven source and whether the crop is already applied.
     /// Ladder outputs must branch here, before the leader's resize.
     async fn render_region(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> (Image, bool) {
+        match self.render_window(comp, i, on).await {
+            (img, Some(window)) => (window.finish(img), true),
+            (img, None) => (img, false),
+        }
+    }
+
+    /// Weave in source coordinates. A plane writer can consume the compact
+    /// image before the transparent margins are materialized.
+    async fn render_window(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> (Image, Option<crop_window::Window>) {
         let gpu = on == crate::JobRenderer::Gpu && self.job.accel.is_some();
         let log = self.kept.get().map(|k| k.log());
         let mut r = self.renderer_on(on);
@@ -2036,10 +2045,8 @@ impl<'a> Cx<'a> {
         if lost && chose_gpu {
             self.gpu_fallback_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        match region {
-            Some(window) if window.matches(&img) => (window.finish(img), true),
-            _ => (img, false),
-        }
+        let region = region.filter(|window| window.matches(&img));
+        (img, region)
     }
 
     /// Output frame `i` was drawn from the files of `log`.
@@ -2762,6 +2769,16 @@ impl<'a> Cx<'a> {
     /// as render_sample. A decline returns the already rendered float image.
     fn cpu_sink_sample(&self, comp: &Comp, k: u64, on: crate::JobRenderer, size: (u32, u32), input: Input) -> Result<Pixels, Sample> {
         let (w, h) = size;
+        if on == crate::JobRenderer::Cpu
+            && self.clip_crop
+            && !self.job.output.resize.enabled
+            && let Input::Main10 { share_with_gop } = input
+        {
+            let (img, window) = effectcraft_render::passes::block_on(self.render_window(comp, k, on));
+            let Some(window) = window else { return Err(Sample::Full(img)) };
+            let Some(p) = window.main10(&img, comp.background, size) else { return Err(Sample::Output(window.finish(img))) };
+            return Ok(if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) });
+        }
         if on == crate::JobRenderer::Cpu
             && matches!(input, Input::Yuv420(Yuv420 { codes: Codes420::Eight | Codes420::Ten, dither: false }))
             && w.is_multiple_of(2)
