@@ -1,26 +1,30 @@
-//! Distance fields and soft masks share one window. Only these intermediates are local.
-//! Pass images, displacement, noise, gradient coordinates and clip alpha remain in layer space.
-
-use std::borrow::Cow;
+//! Clip alpha, distance fields and soft masks share one window. Pass images, displacement,
+//! noise and gradient coordinates remain in the original padded layer space.
 
 use effectcraft_effects::util::{Plane, box_radii};
+use effectcraft_raster::Image;
+use rayon::prelude::*;
 
 use super::Styles;
 
-pub(super) struct Masks<'a> {
-    pub(super) alpha: Cow<'a, Plane>,
+pub(super) struct Masks {
+    pub(super) alpha: Plane,
     origin: [usize; 2],
 }
 
-impl<'a> Masks<'a> {
-    pub(super) fn new(alpha: &'a Plane, styles: &Styles, scale: f64) -> Self {
-        if alpha.data.len() >= 16_384
+impl Masks {
+    pub(super) fn new(img: &Image, styles: &Styles, scale: f64) -> Self {
+        if img.data.len() >= 16_384
             && let Some(halo) = halo(styles, scale)
-            && let Some((local, origin)) = crop(alpha, halo)
+            && let Some(local) = crop(img, halo)
         {
-            return Self { alpha: Cow::Owned(local), origin };
+            return local;
         }
-        Self { alpha: Cow::Borrowed(alpha), origin: [0, 0] }
+        Self::full(img)
+    }
+
+    fn full(img: &Image) -> Self {
+        Self { alpha: Plane::alpha(img), origin: [0, 0] }
     }
 
     pub(super) fn bounds(&self) -> [usize; 4] {
@@ -31,7 +35,7 @@ impl<'a> Masks<'a> {
     /// A physical edge can repeat nonzero coverage indefinitely. Even an artificial edge
     /// can carry a tiny running-sum residual. Only skip shading when all four tails are zero.
     pub(super) fn pass_bounds(&self, p: &Plane, off: [f64; 2], full: [usize; 4]) -> [usize; 4] {
-        if matches!(self.alpha, Cow::Borrowed(_))
+        if self.bounds() == full
             || !off.into_iter().all(f64::is_finite)
             || (0..p.w).any(|x| p.get(x, 0) != 0.0 || p.get(x, p.h - 1) != 0.0)
             || (0..p.h).any(|y| p.get(0, y) != 0.0 || p.get(p.w - 1, y) != 0.0)
@@ -48,12 +52,9 @@ impl<'a> Masks<'a> {
     /// Outside a cut edge the mask has already reached its constant tail. The raw distance
     /// itself need only agree up to the largest stroke radius, where coverage saturates.
     #[inline]
-    pub(super) fn index(&self, i: usize, full_width: usize) -> usize {
-        if matches!(self.alpha, Cow::Borrowed(_)) {
-            return i;
-        }
-        let x = (i % full_width).saturating_sub(self.origin[0]).min(self.alpha.w - 1);
-        let y = (i / full_width).saturating_sub(self.origin[1]).min(self.alpha.h - 1);
+    pub(super) fn index(&self, x: usize, y: usize) -> usize {
+        let x = x.saturating_sub(self.origin[0]).min(self.alpha.w - 1);
+        let y = y.saturating_sub(self.origin[1]).min(self.alpha.h - 1);
         y * self.alpha.w + x
     }
 
@@ -76,7 +77,7 @@ fn halo(styles: &Styles, scale: f64) -> Option<usize> {
         styles.stroke.as_ref().map(|s| (s.size, 1.0)),
     ];
     let blur_reach = |sigma| if sigma > 0.05 { box_radii(sigma, 3).into_iter().sum::<usize>() } else { 0 };
-    let mut radius = None;
+    let mut radius = (styles.gradient.is_some() || styles.color.is_some()).then_some(0);
     if let Some(bv) = &styles.bevel {
         let (size, sigma, soften) = bv.profile(scale);
         if ![size as f64, soften, bv.angle, bv.altitude, bv.depth, bv.hl.2 as f64, bv.sh.2 as f64].into_iter().all(f64::is_finite) {
@@ -101,48 +102,48 @@ fn halo(styles: &Styles, scale: f64) -> Option<usize> {
     radius
 }
 
-fn crop(alpha: &Plane, halo: usize) -> Option<(Plane, [usize; 2])> {
-    let w = alpha.w;
-    // Alpha bounds used for gradient alignment have a visibility threshold. Here even a
-    // subthreshold sample can seed a partial distance or contribute to a blur.
-    let covered = |a: &f32| *a != 0.0;
-    let mut rows = alpha.data.chunks_exact(w);
-    let Some(top) = rows.position(|row| row.iter().any(covered)) else {
+fn crop(img: &Image, halo: usize) -> Option<Masks> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    // Find support before allocating a plane. Aligned gradients use a visibility threshold,
+    // but even a subthreshold sample can seed a partial distance or contribute to a blur.
+    let covered = |p: &[f32; 4]| p[3] != 0.0;
+    let bounds = img
+        .data
+        .par_chunks(w)
+        .enumerate()
+        .with_min_len(16)
+        .filter_map(|(y, row)| {
+            let x = row.iter().position(covered)?;
+            Some([x, y, row.iter().rposition(covered)? + 1, y + 1])
+        })
+        .reduce_with(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
+    let Some([left, top, right, bottom]) = bounds else {
         // With no seeds the transform is uniformly FAR and the inverse mask is all ones.
-        return Some((Plane::new(1, 1), [0, 0]));
+        return Some(Masks { alpha: Plane::new(1, 1), origin: [0, 0] });
     };
-    let bottom = rows.rposition(|row| row.iter().any(covered)).map_or(top + 1, |last| top + last + 2);
-    let (mut left, mut right) = (w, 0);
-    for row in alpha.data.chunks_exact(w).take(bottom).skip(top) {
-        left = row[..left].iter().position(covered).unwrap_or(left);
-        right += row[right..].iter().rposition(covered).map_or(0, |last| last + 1);
-        if left <= halo && right.saturating_add(halo) >= w {
-            (left, right) = (0, w);
-            break;
-        }
-    }
     let (x, y) = (left.saturating_sub(halo), top.saturating_sub(halo));
     let end = right.saturating_add(halo).min(w);
-    let bottom = bottom.saturating_add(halo).min(alpha.h);
+    let bottom = bottom.saturating_add(halo).min(h);
     let (width, height) = (end - x, bottom - y);
-    if width * height > alpha.data.len() / 2 {
+    if width * height > img.data.len() / 2 {
         return None;
     }
     let mut data = Vec::with_capacity(width * height);
-    for row in alpha.data.chunks_exact(w).take(bottom).skip(y) {
-        let strip = &row[x..end];
-        if strip.iter().any(|a| !(0.0..=1.0).contains(a)) {
-            return None;
+    for row in img.data.chunks_exact(w).take(bottom).skip(y) {
+        for p in &row[x..end] {
+            if !(0.0..=1.0).contains(&p[3]) {
+                return None;
+            }
+            data.push(p[3]);
         }
-        data.extend_from_slice(strip);
     }
-    Some((Plane { w: width, h: height, data }, [x, y]))
+    Some(Masks { alpha: Plane { w: width, h: height, data }, origin: [x, y] })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::styles::{Bevel, BlendMode, Blending, Buf, Glow, Gradient, Image, Satin, Shadow, Stroke, paint};
+    use crate::styles::{Bevel, BlendMode, Blending, Buf, Glow, GradOverlay, Gradient, Overlay, Satin, Shadow, Stroke, paint};
 
     #[test]
     fn shifted_pass_keeps_clamped_tails_and_fractional_taps() {
@@ -150,7 +151,7 @@ mod tests {
         p.data[14] = 0.75;
         let full = [0, 0, 141, 123];
         let off = [-12.25, 20.75];
-        let masks = Masks { alpha: Cow::Owned(p.clone()), origin: [17, 59] };
+        let masks = Masks { alpha: p.clone(), origin: [17, 59] };
         for tail in [0.0, 1e-20] {
             p.data[12] = tail;
             let [left, top, right, bottom] = masks.pass_bounds(&p, off, full);
@@ -209,6 +210,25 @@ mod tests {
     }
 
     #[test]
+    fn overlay_clip_keeps_faint_coverage_separate_from_gradient_alignment() {
+        let gradient = GradOverlay {
+            mode: BlendMode::Normal,
+            opacity: 0.85,
+            gradient: Gradient::default(),
+            angle: 29.0,
+            style: 1,
+            reverse: true,
+            align: true,
+            scale: 0.83,
+            offset: [1.5, -0.5],
+        };
+        let color = Overlay { mode: BlendMode::Normal, color: [0.9, 0.1, 0.4], opacity: 0.75 };
+        let styles = Styles { gradient: Some(gradient), color: Some(color), ..Styles::default() };
+        compare_to_full(&styles, Some((81, 71)));
+        compare_to_full(&styles, None);
+    }
+
+    #[test]
     fn bevel_normals_preserve_padded_edges_and_independent_strokes() {
         for style in 0..=4 {
             for technique in 0..=2 {
@@ -241,6 +261,8 @@ mod tests {
 
     fn compare_to_full(styles: &Styles, mark: Option<(u32, u32)>) {
         let mut img = Image::new(199, 137);
+        // Hidden RGB belongs to the body even when the mask omits it.
+        img.set(151, 14, [0.3, -0.25, 0.0, 0.0]);
         if let Some((x, y)) = mark {
             for j in 0..13 {
                 for i in 0..17 {
@@ -251,11 +273,10 @@ mod tests {
             img.set(if x == 0 { 49 } else { x - 38 }, y, [0.0, 0.0, 0.0, 1e-10]);
         }
         let buf = Buf { img, offset: [11.5, 7.0], scale: 0.75 };
-        let alpha = Plane::alpha(&buf.img);
-        let local = Masks::new(&alpha, styles, buf.scale);
-        assert!(local.alpha.data.len() < alpha.data.len());
-        let full = Masks { alpha: Cow::Borrowed(&alpha), origin: [0, 0] };
-        let render = |masks: &Masks<'_>| paint(styles, Blending::default(), buf.clone(), [199.0, 137.0], 17, &alpha, masks);
+        let local = Masks::new(&buf.img, styles, buf.scale);
+        let full = Masks::full(&buf.img);
+        assert!(local.alpha.data.len() < full.alpha.data.len());
+        let render = |masks: &Masks| paint(styles, Blending::default(), buf.clone(), [199.0, 137.0], 17, masks);
         let (a, b) = (render(&local), render(&full));
         assert_eq!(a.passes.len(), b.passes.len());
         let compare = |a: &Buf, b: &Buf| {
