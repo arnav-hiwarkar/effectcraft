@@ -744,7 +744,11 @@ pub fn run() -> Result<()> {
             }
             Request::Close { job } if job == id && ended => break,
             Request::Shutdown => break,
-            Request::Frame { job, .. } | Request::Surface { job, .. } | Request::Repeat { job, .. } | Request::Patch { job, .. } | Request::Flush { job, .. }
+            Request::Frame { job, .. }
+            | Request::Surface { job, .. }
+            | Request::Repeat { job, .. }
+            | Request::Patch { job, .. }
+            | Request::Flush { job, .. }
                 if job == id && id != 0 && !ended =>
             {
                 let Some(j) = active.as_mut() else { continue };
@@ -752,7 +756,9 @@ pub fn run() -> Result<()> {
                     Request::Frame { frame, slot, planes, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Planar(&planes))),
                     Request::Surface { frame, slot, layout, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Surface(layout))),
                     Request::Repeat { frame, slot, previous, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Repeat { previous, frame })),
-                    Request::Patch { frame, slot, previous, spans, .. } if matches!(install.api, "amf" | "qsv") && matches!(install.modes, modes::Modes::Tuned { .. }) => {
+                    Request::Patch { frame, slot, previous, spans, .. }
+                        if matches!(install.api, "amf" | "qsv") && matches!(install.modes, modes::Modes::Tuned { .. }) =>
+                    {
                         (Some(frame), j.frame(&file, frame, slot, Input::Patch { previous, frame, spans: &spans }))
                     }
                     Request::Flush { out, .. } => (None, j.flush(&file, out)),

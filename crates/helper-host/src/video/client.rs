@@ -143,11 +143,21 @@ impl Input<'_> {
             Self::Repeat(previous) => {
                 return if state.previous_surface == Some(*previous) { Ok(()) } else { Err(VideoError::Request("no matching retained surface".into())) };
             }
-            Self::Patch { previous, bytes, .. } => {
-                if !state.surface_patch || state.previous_surface != Some(*previous) {
+            Self::Patch { previous, bytes, changes } => {
+                if !state.surface_patch || state.previous_surface != Some(*previous) || bytes.len() as u64 != layout.len {
                     return Err(VideoError::Request("no matching surface for patch".into()));
                 }
-                return Self::Surface(bytes).validate(state);
+                // Unchanged words came from a validated surface. Recheck
+                // every changed word, including the final chroma pair.
+                if layout.surface_layout() == SurfaceLayout::P010le {
+                    for &[lo, hi] in &changes.spans {
+                        let part = bytes.get(lo as usize..hi as usize).ok_or_else(|| VideoError::Request("invalid patch extent".into()))?;
+                        if part.chunks_exact(2).any(|word| word[0] & 0x3f != 0) {
+                            return Err(VideoError::Request("a P010LE patch has nonzero low six bits".into()));
+                        }
+                    }
+                }
+                return Ok(());
             }
             Self::Surface(bytes) => {
                 let format = layout.surface_layout();
@@ -594,6 +604,7 @@ impl<'a> VideoHelper<'a> {
         self.check_stop()?;
         let (device, surface, repeat_surface) = self.negotiate_input(p, picture, hevc)?;
         let nvenc = device.api.eq_ignore_ascii_case("nvenc");
+        let patch_api = device.api.eq_ignore_ascii_case("amf") || device.api.eq_ignore_ascii_case("qsv");
         let videotoolbox = device.api.eq_ignore_ascii_case("VideoToolbox");
         let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &build(0), self.start_wait())).transpose()?;
         let over_budget =
@@ -658,7 +669,7 @@ impl<'a> VideoHelper<'a> {
                 repeat_surface,
                 surface_patch: repeat_surface
                     && hardware
-                    && (p.device.eq_ignore_ascii_case("amf") || p.device.eq_ignore_ascii_case("qsv"))
+                    && patch_api
                     && opened.bridge.as_ref().is_some_and(|b| b.surface_patch_v1 && b.requested_mode.is_some() && b.provider.eq_ignore_ascii_case(&p.device)),
                 previous_surface: None,
                 slots,
@@ -719,7 +730,9 @@ impl<'a> VideoHelper<'a> {
     /// Some returns actual slot bytes written, including zero for a repeat.
     /// None consumes nothing. A write or dispatch error is terminal.
     pub fn submit_surface_changes(&mut self, job: u64, previous: u64, prior: &[u8], bytes: &[u8]) -> Result<Option<u64>, VideoError> {
-        let state = self.drain(job)?;
+        // submit_input drains replies and rechecks the same generation.
+        self.alive()?;
+        let state = self.state.get(&job).ok_or_else(|| VideoError::Request("no such video job".into()))?;
         if !state.surface_patch || state.previous_surface != Some(previous) || bytes.len() as u64 != state.picture.len {
             return Ok(None);
         }
