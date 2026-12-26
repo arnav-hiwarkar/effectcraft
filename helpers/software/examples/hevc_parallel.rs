@@ -29,13 +29,21 @@ fn main() -> io::Result<()> {
     if let [_, program, directory, check, mode] = args.as_slice() {
         let executable = Path::new(program);
         let expected_sha256 = sha256(&mut File::open(executable)?)?;
+        let install = Install { executable, expected_sha256 };
+        if mode == "require-screen" {
+            let [accepted] = screen::compare(install, Path::new(directory), Path::new(check), [(Provider::KvazaarHevcScreen, "screen")])?;
+            if !accepted {
+                return Err(io::Error::other("screen recipe rejected by the size or decoded PSNR guard"));
+            }
+            return Ok(());
+        }
         let require = match mode.to_str() {
             Some("measure") => None,
             Some("require-wpp") => Some(0),
             Some("require-tiles") => Some(1),
-            _ => return Err(io::Error::other("expected measure, require-wpp or require-tiles")),
+            _ => return Err(io::Error::other("expected measure, require-wpp, require-tiles or require-screen")),
         };
-        let accepted = screen::run(Install { executable, expected_sha256 }, Path::new(directory), Path::new(check))?;
+        let accepted = screen::run(install, Path::new(directory), Path::new(check))?;
         if require.is_some_and(|i| !accepted[i]) {
             return Err(io::Error::other("parallel recipe rejected by the size or decoded PSNR guard"));
         }

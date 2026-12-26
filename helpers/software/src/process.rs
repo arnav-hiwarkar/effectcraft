@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{DrainReceipt, I420, Packet, packets};
+use crate::{DrainReceipt, InputPicture, Packet, Request, packets};
 
 mod grain;
 
@@ -49,39 +49,53 @@ fn poll(start: Instant, cancel: &AtomicBool) -> io::Result<()> {
     Ok(())
 }
 
-enum Event {
-    Written(I420),
+enum Event<F> {
+    Written(F),
     InputClosed,
     Packet(Packet, u32),
     Eof,
 }
 
-type Events = SyncSender<io::Result<Event>>;
+type Events<F> = SyncSender<io::Result<Event<F>>>;
 
 fn disconnected<T>(_: mpsc::SendError<T>) -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "encoder worker disconnected")
 }
 
-fn write_frames(mut stdin: ChildStdin, frames: mpsc::Receiver<I420>, events: &Events, started: &AtomicU32) -> io::Result<Event> {
-    for frame in frames {
-        // A packet may arrive before write_all returns, but a frame parked
-        // in the channel or still being filled never grants output credit.
-        started.fetch_add(1, Ordering::Release);
-        stdin.write_all(&frame.y)?;
-        stdin.write_all(&frame.u)?;
-        stdin.write_all(&frame.v)?;
+fn write_picture(out: &mut impl Write, frame: &impl InputPicture, request: Request, index: u32, started: &AtomicU32) -> io::Result<()> {
+    // Validate the exact slices being written, even for an external owner.
+    let view = frame.view()?;
+    view.validate(request, index)?;
+    // A packet may arrive before write_all returns. A frame still being
+    // filled or parked in the channel never grants output credit.
+    started.fetch_add(1, Ordering::Release);
+    for plane in view.planes {
+        out.write_all(plane)?;
+    }
+    Ok(())
+}
+
+fn write_frames<F: InputPicture>(
+    mut stdin: ChildStdin,
+    frames: mpsc::Receiver<F>,
+    events: &Events<F>,
+    started: &AtomicU32,
+    request: Request,
+) -> io::Result<Event<F>> {
+    for (index, frame) in (0..).zip(frames) {
+        write_picture(&mut stdin, &frame, request, index, started)?;
         events.send(Ok(Event::Written(frame))).map_err(disconnected)?;
     }
     drop(stdin);
     Ok(Event::InputClosed)
 }
 
-pub(super) fn stream(
+pub(super) fn stream<F: InputPicture>(
     binary: &File,
     receipt: &mut DrainReceipt,
     cancel: &AtomicBool,
-    free: VecDeque<I420>,
-    fill: impl FnMut(u32, &mut I420) -> io::Result<()>,
+    free: VecDeque<F>,
+    fill: impl FnMut(u32, &mut F) -> io::Result<()>,
     consume: impl FnMut(Packet) -> io::Result<()>,
 ) -> io::Result<()> {
     let request = receipt.requested;
@@ -111,7 +125,7 @@ pub(super) fn stream(
         let writer = output.clone();
         let started = &started;
         let write = thread::Builder::new().spawn_scoped(scope, move || {
-            let result = write_frames(stdin, frames, &writer, started);
+            let result = write_frames(stdin, frames, &writer, started, request);
             let _ = writer.send(result);
         })?;
         let read = thread::Builder::new().spawn_scoped(scope, move || {
@@ -134,13 +148,13 @@ pub(super) fn stream(
     })
 }
 
-fn pump(
-    input: SyncSender<I420>,
-    mut receive: impl FnMut() -> io::Result<Event>,
+fn pump<F: InputPicture>(
+    input: SyncSender<F>,
+    mut receive: impl FnMut() -> io::Result<Event<F>>,
     receipt: &mut DrainReceipt,
     cancel: &AtomicBool,
-    mut free: VecDeque<I420>,
-    mut fill: impl FnMut(u32, &mut I420) -> io::Result<()>,
+    mut free: VecDeque<F>,
+    mut fill: impl FnMut(u32, &mut F) -> io::Result<()>,
     mut consume: impl FnMut(Packet) -> io::Result<()>,
 ) -> io::Result<()> {
     let request = receipt.requested;
@@ -160,7 +174,7 @@ fn pump(
         {
             fill(sent, &mut frame)?;
             check_cancel(cancel)?;
-            frame.validate(request, sent)?;
+            frame.view()?.validate(request, sent)?;
             prepared = Some(frame);
         }
 
@@ -191,7 +205,7 @@ fn pump(
         match receive()? {
             Event::Written(frame) => {
                 receipt.frames_written += 1;
-                receipt.input_bytes += (frame.y.len() + frame.u.len() + frame.v.len()) as u64;
+                receipt.input_bytes += u64::from(request.width) * u64::from(request.height) * 3 / 2;
                 // Only the completed pipe write returns ownership. The
                 // picture window still advances exclusively on packets.
                 if sent < request.frames {
@@ -244,7 +258,7 @@ fn wait_for_exit(child: &mut Child, cancel: &AtomicBool) -> io::Result<()> {
     }
 }
 
-fn next_event(events: &mpsc::Receiver<io::Result<Event>>, child: &mut Child, cancel: &AtomicBool) -> io::Result<Event> {
+fn next_event<F>(events: &mpsc::Receiver<io::Result<Event<F>>>, child: &mut Child, cancel: &AtomicBool) -> io::Result<Event<F>> {
     let start = Instant::now();
     loop {
         poll(start, cancel)?;

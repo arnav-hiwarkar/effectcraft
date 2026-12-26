@@ -18,6 +18,7 @@ const EPS: f64 = 1e-10;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Promotion,
+    ScreenControl,
     Intra,
     Quality,
 }
@@ -34,6 +35,17 @@ fn digest(s: &str, length: usize) -> bool {
     s.len() == length && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+// The control is derived from the route. A faster preset cannot be
+// substituted for the effect of changing the content hint.
+fn screen_control(helper: &str) -> Option<&'static str> {
+    match helper {
+        "aom-av1-rt8-screen" => Some("aom-av1"),
+        "aom-av1-rt10-screen" | "aom-av1-rt10-auto" => Some("aom-av1-rt10"),
+        "aom-av1-good6-screen" => Some("aom-av1-good6"),
+        _ => None,
+    }
+}
+
 impl<'a> Run<'a> {
     fn parse(args: &'a [String]) -> Result<Self, &'static str> {
         let (mode, baseline, helper, head, manifest) = match args {
@@ -42,10 +54,15 @@ impl<'a> Run<'a> {
             [helper, head, manifest] => {
                 let baseline = match helper.as_str() {
                     "aom-av1" | "aom-av1-rt10" | "aom-av1-rt10-loop" | "aom-av1-good6" => "craft-av1",
-                    "kvazaar" => "craft-hevc",
-                    _ => return Err("expected aom-av1, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, kvazaar, kvazaar-intra or kvazaar-holds"),
+                    name if screen_control(name).is_some() => "craft-av1",
+                    "kvazaar" | "kvazaar-screen" | "kvazaar-screen-loop" => "craft-hevc",
+                    _ => return Err("expected a supported libaom or Kvazaar recipe"),
                 };
                 (Mode::Promotion, baseline, helper, head, manifest)
+            }
+            [flag, helper, head, manifest] if flag == "--screen-control" => {
+                let base = screen_control(helper).ok_or("expected a libaom screen or automatic tune recipe")?;
+                (Mode::ScreenControl, base, helper, head, manifest)
             }
             [flag, baseline, helper, head, manifest] if flag == "--quality" => {
                 if baseline == helper || [baseline, helper].iter().any(|s| s.is_empty() || s.contains(char::is_whitespace)) {
@@ -55,7 +72,7 @@ impl<'a> Run<'a> {
             }
             _ => {
                 return Err(
-                    "usage: software-bd (AV1_RECIPE|kvazaar|kvazaar-intra|kvazaar-holds|--quality BASE CANDIDATE) HEAD MANIFEST_SHA256 < results.tsv",
+                    "usage: software-bd (RECIPE|--screen-control RECIPE|--quality BASE CANDIDATE) HEAD MANIFEST_SHA256 < results.tsv",
                 );
             }
         };
@@ -110,7 +127,9 @@ fn positive(s: &str) -> Result<u64, &'static str> {
 
 impl Corpus {
     fn new(run: &Run<'_>) -> Self {
-        let paired = (run.mode == Mode::Promotion && run.baseline == "craft-av1") || run.mode == Mode::Intra || run.helper == "kvazaar-holds";
+        let paired = (run.mode == Mode::Promotion && run.baseline == "craft-av1")
+            || matches!(run.mode, Mode::Intra | Mode::ScreenControl)
+            || matches!(run.helper, "kvazaar-holds" | "kvazaar-screen" | "kvazaar-screen-loop");
         Self { paired, ..Self::default() }
     }
 
@@ -153,19 +172,30 @@ impl Corpus {
         let (range, unit) = if run.helper == "kvazaar-holds" { (1..=100, "quality") } else { (50..=100_000, "kbps") };
         let target = target.parse::<u32>().ok().filter(|n| range.contains(n)).ok_or("invalid target")?;
         let bytes = positive(bytes)?;
+        let median = |values: &[&str]| {
+            let [a, b, c, d, e] = values else { return Err("expected five whole-export times") };
+            let mut times = [positive(a)?, positive(b)?, positive(c)?, positive(d)?, positive(e)?];
+            times.sort_unstable();
+            Ok(times[2])
+        };
         let (quality, micros) = match run.mode {
             Mode::Promotion | Mode::Intra => {
-                let [y, u, v, a, b, c, d, e] = evidence else {
+                let [y, u, v, times @ ..] = evidence else {
                     return Err("expected three PSNRs and five whole-export times");
                 };
                 let db = |s: &str| s.parse::<f64>().map_err(|_| "invalid PSNR");
-                let mut times = [positive(a)?, positive(b)?, positive(c)?, positive(d)?, positive(e)?];
-                times.sort_unstable();
-                (vec![db(y)?, db(u)?, db(v)?], Some(times[2]))
+                (vec![db(y)?, db(u)?, db(v)?], Some(median(times)?))
             }
-            Mode::Quality => {
-                let [width, height, frames, reference, distorted] = evidence else {
+            Mode::Quality | Mode::ScreenControl => {
+                let [width, height, frames, reference, distorted, times @ ..] = evidence else {
                     return Err("expected width, height, frame count, reference and decoded I420 paths");
+                };
+                let micros = if run.mode == Mode::ScreenControl {
+                    Some(median(times)?)
+                } else if times.is_empty() {
+                    None
+                } else {
+                    return Err("quality-only rows must omit timings");
                 };
                 let source = measure::Source::new(width, height, frames, reference)?;
                 if scene.ends_with("4k") && !source.is_uhd() {
@@ -177,7 +207,7 @@ impl Corpus {
                 let scores = score(&source, distorted)?;
                 println!("{scene} {actual} {target} {unit} {bytes} bytes Y U V VMAF SSIMULACRA2 {scores:?}");
                 pair.source = Some(source);
-                (scores, None)
+                (scores, micros)
             }
         };
         ladder.push(Point { target, bytes, quality, micros });
@@ -192,11 +222,14 @@ enum Verdict {
     Kill,
     Regression,
     IntraPenalty,
+    ScreenMiss,
+    ScreenSignal,
 }
 
 fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
     let metrics = ["Y", "U", "V", "VMAF", "SSIMULACRA2"];
-    let count = if mode == Mode::Quality { 5 } else { 3 };
+    let count = if matches!(mode, Mode::Quality | Mode::ScreenControl) { 5 } else { 3 };
+    let mut graphics_wins = 0;
     let mut kill = false;
     let mut excessive_rate = false;
     let mut complete = true;
@@ -257,17 +290,22 @@ fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
             } else if let Some(time) = time {
                 let speed = -time.mean_log;
                 let floor = (-time.peak_log).exp();
-                println!("{scene} {plane} minimum fitted speed {floor:.6}x at {:.6} dB", time.peak_quality);
+                println!("{scene} {plane} minimum fitted speed {floor:.6}x at quality {:.6}", time.peak_quality);
                 if time.peak_log > EPS && speed >= -EPS {
-                    eprintln!("HOLD {scene} {plane} local slowdown despite mean speed, sample near {:.6} dB", time.peak_quality);
+                    eprintln!("HOLD {scene} {plane} local slowdown despite mean speed, sample near quality {:.6}", time.peak_quality);
                     local_regression = true;
+                }
+                let graphics = matches!(scene, "title" | "cards");
+                if mode == Mode::ScreenControl && *plane == "VMAF" && graphics && (speed.exp() >= 1.3 - EPS || rate <= -10.0 + EPS) {
+                    graphics_wins += 1;
                 }
                 let dominated = log_rate > EPS && speed < -EPS;
                 let excessive = mode == Mode::Intra && rate > 10.0 + EPS;
                 excessive_rate |= excessive;
                 kill |= dominated;
                 let label = if dominated || excessive { "KILL" } else { "measured" };
-                println!("{scene} {plane} {low:.3}..{high:.3} dB BD-rate {rate:+.3}% speed {:.3}x {label}", speed.exp());
+                let unit = if i < 3 { " dB" } else { "" };
+                println!("{scene} {plane} {low:.3}..{high:.3}{unit} BD-rate {rate:+.3}% speed {:.3}x {label}", speed.exp());
                 speed_sum[i] += speed;
                 worst_speed[i] = worst_speed[i].min(speed);
             } else {
@@ -298,6 +336,17 @@ fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
     }
     if kill {
         Verdict::Kill
+    } else if mode == Mode::ScreenControl {
+        // No promotion verdict from a comparison against another helper.
+        if !complete {
+            Verdict::Hold
+        } else if graphics_wins == 0 {
+            Verdict::ScreenMiss
+        } else if !local_regression && graphics_wins == 2 && worst_rate.iter().all(|&v| v <= EPS) && worst_speed.iter().all(|&v| v >= -EPS) {
+            Verdict::ScreenSignal
+        } else {
+            Verdict::Hold
+        }
     } else if pass {
         Verdict::Pass
     } else {
@@ -325,6 +374,14 @@ fn main() -> ExitCode {
     match report(&args) {
         Ok(Verdict::Pass) => {
             println!("PASS numerical gate only");
+            ExitCode::SUCCESS
+        }
+        Ok(Verdict::ScreenMiss) => {
+            eprintln!("KILL neither title nor cards saved 10% bytes or reached 1.3x at matched VMAF");
+            ExitCode::from(2)
+        }
+        Ok(Verdict::ScreenSignal) => {
+            println!("CONTROL title and cards met the matched VMAF target. Separate Craft AV1 comparison required.");
             ExitCode::SUCCESS
         }
         Ok(Verdict::IntraPenalty) => {

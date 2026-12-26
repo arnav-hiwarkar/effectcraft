@@ -51,6 +51,32 @@ dependency. A physical spill above 64 MiB still needs exercise on a real disk.
 
 ## Cold replay and memory
 
+For period and splice replay, check the disk plan first. Only a single
+fresh run covering the whole movie can use the local packet dictionary.
+A foreground software HEVC constant-QP export can have an attached GPU
+and disk cache if the CPU choice is already settled. Main10 is eligible
+only when widening the same byte-rendered input.
+Unresolved renderer selection, mixed disk plans and private idle spools
+stay on the original schedule. This does not enable splice replay by default.
+
+Finish the disk group before emitting a local hit. Local packets go to
+the mux without a disk write or a synthetic source record. Resume fresh
+capture at the actual next picture. A later export can still find the
+original fresh group by content. If the cache keys differ, the replayed
+position may need fresh work on a later export.
+
+A whole-movie disk hit count can conceal missed capture after a splice.
+In A A A B A followed by a singleton, A alone could supply four warm
+groups. Before a full rerun, export just B and then just the singleton.
+Each must come entirely from disk and match the fresh reference at the
+new time origin, including sync flags and decode order.
+
+The solid proof compares up to 256 fresh pictures in whole groups. On a
+miss after the window fills, overwrite the oldest group and continue
+looking through the existing 4096-frame limit. A hit records its source
+in absolute fresh order. Replacing a comparison slot cannot retarget a
+pending hit or release its packets.
+
 For hit number j, with j starting at zero and group length K, require
 
     destination = fresh_count + j * K
@@ -109,3 +135,76 @@ seek across each seam, check sync positions, presentation coverage, fractional
 audio timing and tail duration. Reject any artefact, stale source, global
 rate splice or missing sample. Reject the performance hypothesis if the
 overflow cases gain no end-to-end time.
+
+## Repeated solid mattes and placement blur
+
+With `EFFECTCRAFT_SPLICE_REPLAY=1`, the cold software HEVC dictionary can
+also compare plain 2D solid stacks using track mattes, Normal or Screen,
+and Preserve Transparency. The existing CPU, source, sample, packet and
+output restrictions still apply. The composition may have up to eight
+solids. Only Position can animate. Effects, masks, expressions, parenting,
+adjustments and 3D remain outside this proof. Image and whole-period
+replay retain their original eligibility.
+
+Compare every frame's activation and exact position across the whole
+stack, including hidden matte sources and the backdrop. On a candidate
+match, compare the adaptive sample count and every finite placement
+matrix bit for each moving shutter. The renderer uses the same solid
+raster dimensions, travel probes and sample iterator as drawing. This
+costs transform evaluations without a source raster or canvas. Stop
+discovering hits after 8192 layer-frame comparisons of shutters, keeping
+completed proofs. Matching centers with different exposures can exhaust
+this budget before a later loop.
+
+Each dictionary slot keeps both the original timeline index for the
+shutter and the fresh packet offset for the mux. In A A B A B the first
+B starts at timeline group two and fresh group one. The seek test moves
+a hidden matte in opposite directions only between frame centers. It
+requires both distinct encodes, full forward and cold seek equality,
+and a fresh final singleton. Disabling blur makes the movements irrelevant.
+Trimming the provider must still change eligibility.
+
+Measure cold wall time, planning time, planned and muxed frames, and peak
+memory against ordinary export. Include aligned repeated cards, long
+titles with short solid transitions, unique motion, off-grid cuts, and
+4K holds. Keep disk hits separate. A high replay count alone cannot
+establish an export speedup.
+
+## Constant frame rate over long still spans
+
+Use `EFFECTCRAFT_SPLICE_REPLAY=1` with `EFFECTCRAFT_TESSERA_HOLDS=1` for
+this case. Leave variable sample durations off when comparing exports.
+The ordinary cold software HEVC writer still emits every picture with
+the original duration. Audio advances on that same presentation clock.
+
+For movies beyond 4096 pictures, groups longer than 256 pictures or
+stacks deeper than 16 layers, the planner can prove continuous still
+spans without classifying each picture. It accepts up to 64 independent
+layers of generated solids, fixed shapes, bundled titles and plain
+audio-only tracks. This proof requires progressive samples, unit layer
+stretch, 8-bpc rendering and native output geometry. It excludes mattes,
+shutters, expressions, proxies and adjustment layers. The earlier
+shutter comparison has its own limits.
+
+At each fresh group start, find the earliest possible change across
+the stack. An inactive layer can enter. An active one can leave or
+reach its next layer-relative key. Position, opacity and rotation
+may hold before the first key, after the last key or on an outgoing
+Hold segment. Linear and Bezier segments decline the proof even when
+their endpoints match. A later complete group can reuse this source
+only if its last displayed sample precedes that exclusive boundary.
+This also rules out a mixed source because its own last sample
+already meets or crosses the boundary. A final partial group stays fresh.
+
+Bound discovery to 65,536 complete groups, at most 4096 pictures per
+group and 4096 fresh groups examined. Charge the hit list as before.
+Consecutive references to the same fresh group share a retirement
+record, while every destination still passes the offset checks.
+
+The 6002-picture test expects 93 of 100 full groups to replay across
+a one-sample pulse, a returning ramp and a trim. That is a predicted
+5580 skipped render and encode inputs, with 422 remaining. The separate
+32-layer movie test compares real forward and cold-seek decodes across
+an aligned cut and the final singleton. Measure elapsed time and peak
+memory with and without splice, keeping renderer, disk state, audio,
+rate and GOP length matched. These test expectations are unmeasured.
