@@ -4,7 +4,7 @@
 
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
 file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,
-HEVC period replay, group repeats, sequence repeats, PNG cycles and matte reuse. A feature's own variable wins over it, so
+HEVC period replay, group repeats, sequence repeats, PNG cycles, matte reuse and ProRes slice sharing. A feature's own variable wins over it, so
 `EFFECTCRAFT_TESSERA=1 EFFECTCRAFT_TESSERA_TILES=0` turns on all but tiles. The list is in
 `crates/export/src/switch.rs`.
 
@@ -30,6 +30,7 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |HEVC period and splice replay|Eligible generated artwork on a settled CPU when the disk cache has no reusable part of the movie.|
 |PNG cycles|Yes for proven loops of generated solids on the CPU when the disk cache supplies no frames. The first full period can start after Auto chooses the CPU.|
 |Matte reuse|Yes for native PNG and EXR alpha-only files. Each newly rendered frame keeps its own source record.|
+|[ProRes slice sharing](prores-slices.md)|Yes for newly encoded sparse ProRes pictures, with RGBA8 or deep packed input.|
 |Effect plan, AAC worker|Neither condition stops them.|
 
 So for most of these features a gain measured in a headless run without a GPU or a disk cache says
