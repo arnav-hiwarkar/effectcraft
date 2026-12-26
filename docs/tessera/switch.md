@@ -1,7 +1,7 @@
 # One switch for the exact features
 
-**Unmeasured. No speed claim.** The umbrella defaults off. Native exports draw pictures
-with the same key once per parallel group pass. Native [VP9 shared input replay](vp9-holds.md)
+**Unmeasured. No speed claim.** The umbrella defaults off. Eligible strict RGB exports draw
+pictures with the same key once per parallel group pass. Native [VP9 shared input replay](vp9-holds.md)
 can also reuse certified CPU inputs across passes. `EFFECTCRAFT_TESSERA_HOLDS=0` disables
 both sources of parallel picture sharing. `EFFECTCRAFT_TESSERA=0` opts out of all these
 defaults unless a feature override wins.
@@ -31,7 +31,8 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |Feature|Runs in such a job|
 |---|---|
 |Exact holds, one stream|Yes, once the job has settled on the CPU. Each reused picture passes on the record of the files it was drawn from.|
-|Exact holds, parallel groups|Yes, on the CPU and on the GPU, for any comp. The frames that one pass asks for are grouped by the renderer's picture key and each picture is drawn once. 4:2:0 encoder input only, so not ProRes or VP9 with alpha.|
+|Exact holds, parallel groups|Settled CPU or GPU jobs with strict footage and undithered RGB-to-4:2:0 input can group a pass by picture key. Missing keys require their own draws. Per-frame logging, ProRes and VP9 with alpha skip this rendering shortcut.|
+|VP9 shared input|Eligible fixed-quality workers verify packet pairs and reconstructed references. Parallel RGBA can compare full inputs after rendering under a separate memory reservation.|
 |Tiles, card holds|Yes, on the same terms.|
 |Sequence repeats|Yes, for strict CPU image sequences with a disk cache. Each hit needs a file already stored in an earlier batch of this job.|
 |Group repeats|Yes, and only there: they need the disk cache. With a settled CPU renderer or a single GPU encoding lane.|
