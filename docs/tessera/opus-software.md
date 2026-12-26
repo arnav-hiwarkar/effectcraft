@@ -38,6 +38,25 @@ picture positions at the requested period. Kvazaar's live parameter sets must ma
 before the host removes them from MP4 samples. The [offline BD-rate gate](software-bd.md) compares
 these two providers with their same-build baselines using the stricter software trial budget.
 
+## Installed CLI input and drain
+
+The trial and the movie each own at most two tight I420 input buffers in
+the host-to-writer path. For 3840×2160 that is 24,883,200 sample bytes
+across both buffers, excluding the renderer, encoder and compressed
+packets. The host still copies each input plane. The writer returns a
+buffer only after writing all three planes. This wakes a waiting producer
+without a fixed retry sleep. An outstanding picture still counts against
+the packet window until the parser accepts its output.
+
+The child must exit successfully after its output closes. When the first
+exit check finds it still running, the next check starts after a 100 µs
+sleep. Successive waits double up to 25 ms. A short movie pays for this
+race twice if both the trial and the live process close their pipes just
+before exit. Measure both waits separately. If both processes have
+already exited at EOF, this change saves no time. Verify identical input
+samples, output, cancellation and failed-drain handling before comparing
+cold export times.
+
 ## Faults of the earlier recipes, found in the encoders' manuals
 
 - No recipe passed the key frame distance, so an export would have broken off at the first key frame

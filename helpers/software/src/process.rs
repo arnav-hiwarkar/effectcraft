@@ -225,12 +225,17 @@ fn pump(
 
 fn wait_for_exit(child: &mut Child, cancel: &AtomicBool) -> io::Result<()> {
     let start = Instant::now();
+    // EOF can precede exit by a small fraction of a poll. This race
+    // occurs independently for the trial and the movie. Back off for a
+    // child that really does have more work after closing stdout.
+    let mut delay = Duration::from_micros(100);
     loop {
         poll(start, cancel)?;
         if let Some(status) = child.try_wait()? {
             return check_status(status);
         }
-        thread::sleep(POLL);
+        thread::sleep(delay);
+        delay = (delay * 2).min(POLL);
     }
 }
 
