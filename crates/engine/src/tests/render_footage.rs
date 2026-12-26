@@ -172,6 +172,16 @@ fn a_smaller_continuous_draw_can_retry_even_with_a_failed_proxy() {
     assert!(pool.vector_frame(clip, &art, 1.0).is_none());
     f.s.footage = pool.clone();
     let queued = f.s.project.render_queue[0].id;
+
+    // The same composition can also be delivered at two resolutions in one
+    // preflight. Only the large draw needs the broken fallback.
+    let large = f.s.outputs_of(&f.s.project.render_queue[0], None).unwrap();
+    let mut small = large.clone();
+    small[0].item.id = queued + 1;
+    small[0].item.settings.resolution = 0.0625;
+    let failed = f.s.unreadable_footage(&[small.clone(), large, small], &[]);
+    assert_eq!(failed.iter().map(|r| r.item).collect::<Vec<_>>(), [queued]);
+
     f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err();
     assert!(failed_reason(&f, 0).contains("proxy.svg"));
     assert!(f.exported().is_empty());
