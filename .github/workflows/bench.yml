@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: all, ref: 10wh/skip, flags: '-Cforce-frame-pointers=yes', patch: craft-libs-all }
+          - { name: all, ref: 10wh/all, flags: '-Cforce-frame-pointers=yes', patch: craft-libs-all }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -67,7 +67,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [callers-demo, callers-moving, callers-title] }
+      matrix: { part: [draw-look, draw-fxstack, draw-fxanim, draw-mattes, draw-mblur, draw-three, draw-threeflat, draw-masks, draw-comps, draw-typing, draw-smoke, draw-particles, draw-scattered, draw-moving, draw-moving16, draw-moving32, draw-cards16, draw-look16] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -83,6 +83,6 @@ jobs:
           nproc; free -m; lscpu | grep -i 'model name'
       - run: bash bench/all.sh ${{ matrix.part }} 2>&1 | tee results.txt
         env: { BENCH: '${{ github.workspace }}/b' }
-      - run: bash bench/publish.sh ${{ matrix.part }} results.txt b/perf-*.txt
+      - run: bash bench/publish.sh ${{ matrix.part }} results.txt b/perf-*
         if: always()
         env: { GH_TOKEN: '${{ github.token }}' }
