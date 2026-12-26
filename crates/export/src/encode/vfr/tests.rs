@@ -318,6 +318,32 @@ fn irregular_returns_keep_every_transition_and_match_a_refused_packet_budget() {
     let layer = &mut c.layers[0];
     (layer.in_point, layer.out_point) = (RATE.tick_of(0), c.duration);
     layer.props.prop_mut("transform/opacity").unwrap().keys = keys;
+    compare_returns(&project, comp, frames, 64, 3, "duration proof by event boundaries");
+}
+
+#[test]
+fn an_unrelated_intro_does_not_disable_later_pose_reuse() {
+    use effectcraft_project::{Keyframe, Value};
+
+    let (mut project, comp) = pulse();
+    let c = project.comp_mut(comp).unwrap();
+    let mut frames = 0;
+    let mut keys = Vec::new();
+    // Nine unique intro poses evict every initial candidate. The later
+    // alternation reuses the vacated slots across two batch boundaries.
+    for run in 0..120 {
+        let opacity = if run < 9 { 5.0 + 10.0 * f64::from(run) } else if run % 2 == 0 { 0.0 } else { 100.0 };
+        keys.push(Keyframe::new(RATE.tick_of(frames), Value::Scalar(opacity)).hold());
+        frames += 8 + i64::from(run % 3);
+    }
+    c.duration = RATE.tick_of(frames);
+    let layer = &mut c.layers[0];
+    (layer.in_point, layer.out_point) = (RATE.tick_of(0), c.duration);
+    layer.props.prop_mut("transform/opacity").unwrap().keys = keys;
+    compare_returns(&project, comp, frames, 120, 11, "duration proof by sampled frames");
+}
+
+fn compare_returns(project: &Project, comp: ItemId, frames: i64, runs: u64, poses: u64, proof: &str) {
     let dir = tempfile::tempdir().unwrap();
     let cache = DiskCache::open(dir.path().join("cache"), 1 << 24).unwrap();
     let mut output = OutputModule::for_format(OutputFormat::Hevc);
@@ -326,7 +352,7 @@ fn irregular_returns_keep_every_transition_and_match_a_refused_packet_budget() {
     let render = |budget, name: &str| {
         let path = dir.path().join(name);
         let job = Job {
-            project: &project,
+            project,
             comp,
             settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
             output: &output,
@@ -350,7 +376,7 @@ fn irregular_returns_keep_every_transition_and_match_a_refused_packet_budget() {
         ))
         .unwrap();
         let (encoded, written, _) = counts.unwrap();
-        assert!(report.timing.encoder.contains("duration proof by event boundaries"));
+        assert!(report.timing.encoder.contains(proof));
         assert_eq!(report.frames, frames as u64);
         let file = File::open(&path).unwrap();
         let movie = open(&file).unwrap();
@@ -366,8 +392,8 @@ fn irregular_returns_keep_every_transition_and_match_a_refused_packet_budget() {
     };
     let (fresh, expected) = render(1, "fresh.mp4");
     let (reused, actual) = render(1 << 20, "returns.mp4");
-    assert_eq!(fresh, 64, "each run must encode again when the packet cannot fit");
-    assert_eq!(reused, 3, "one fresh encode per distinct pose");
+    assert_eq!(fresh, runs, "each run must encode again when the packet cannot fit");
+    assert_eq!(reused, poses, "one fresh encode per distinct pose");
     assert_eq!(actual, expected);
 }
 
