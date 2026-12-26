@@ -13,6 +13,26 @@ use super::{Batch, Format, INITIAL_FRAMES, INPUT_LIMIT, Route, Transfer, WINDOW_
 // Larger windows and tight source budgets reduce this count.
 const MAX_PARKED: usize = 3;
 
+// Only synchronous VAAPI uses this history. Track requested source ordinals,
+// since a held picture or a hit inside a window need not start a new batch.
+pub(super) struct Scan {
+    last: usize,
+    backward: bool,
+}
+
+impl Scan {
+    fn advance(&mut self, target: usize) -> bool {
+        if self.last == target {
+            return false;
+        }
+        let backward = target.checked_add(1) == Some(self.last);
+        let continued = backward && self.backward;
+        self.last = target;
+        self.backward = backward;
+        continued
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Window {
     first: usize,
@@ -91,6 +111,9 @@ impl Route {
         if let Some(i) = target.checked_sub(self.first)
             && let Some(hit) = self.frames.get(i).cloned()
         {
+            if let Some(scan) = &mut self.sync_scan {
+                scan.advance(target);
+            }
             return Some((hit, self.record_hit(i)));
         }
         let position = self.parked.iter().position(|window| window.contains(target))?;
@@ -116,11 +139,64 @@ impl Route {
             && self.parked.iter().all(|window| window.used == 1 && target != window.first + 1)
     }
 
+    // A one-picture GOP otherwise costs one helper process per request.
+    // Group only adjacent IDRs after consuming the previous window. A reverse
+    // scan still feeds the decoder in source order and returns the last frame.
+    fn adjacent_idrs(&self, format: Format, track: &Track, target: usize, room: usize, slots: usize) -> Option<Batch> {
+        let len = self.frames.len();
+        if len == 0 || self.used.count_ones() as usize != len {
+            return None;
+        }
+        let backwards = target + 1 == self.first;
+        let previous = if backwards && (len == 1 || self.descending) {
+            self.first
+        } else if self.forward && target == self.first + len {
+            target - 1
+        } else {
+            return None;
+        };
+        if !track.samples.get(previous)?.is_sync {
+            return None;
+        }
+
+        // The fragment builder independently checks every access unit against
+        // the container's sync flags before a helper can see any of them.
+        let count = slots.min(INITIAL_FRAMES).min(room.min(WINDOW_LIMIT) / format.bytes());
+        let mut remaining = INPUT_LIMIT;
+        let mut kept = 0;
+        for offset in 0..count {
+            let i = if backwards { target.checked_sub(offset) } else { target.checked_add(offset) };
+            let Some(sample) = i.and_then(|index| track.samples.get(index)) else { break };
+            if !sample.is_sync || sample.size as usize > remaining {
+                break;
+            }
+            remaining -= sample.size as usize;
+            kept += 1;
+        }
+        if kept < 2 {
+            return None;
+        }
+        let start = if backwards { target + 1 - kept } else { target };
+        Some(Batch { format, start, download: start, target: start, end: start + kept })
+    }
+
     // Called on a demand miss after the old prediction has been retired.
     pub(super) fn demand(&mut self, format: Format, track: &Track, target: usize, room: usize, slots: usize, transfer: Transfer) -> Option<Batch> {
         let pool = matches!(transfer, Transfer::PooledSurface);
         let reverse = pool && !self.frames.is_empty() && target + 1 == self.first;
-        let batch = if reverse {
+        let batch = if matches!(transfer, Transfer::SingleGopSurface) {
+            // Leave the forward suffix available on the first step back, so
+            // scrubbing once in either direction can still reuse that window.
+            let continued = self.sync_scan.get_or_insert(Scan { last: target, backward: false }).advance(target);
+            if let Some(run) = self.adjacent_idrs(format, track, target, room, slots) {
+                run
+            } else if continued {
+                // Never request the pooled planner's larger multi-GOP window.
+                Batch::reverse(format, track, target, room, slots, false)?
+            } else {
+                Batch::plan(format, track, target, room, slots, transfer)?
+            }
+        } else if reverse {
             let sustained = self.descending && self.used.count_ones() as usize == self.frames.len();
             Batch::reverse(format, track, target, room, slots, sustained)?
         } else {
@@ -142,7 +218,7 @@ impl Route {
             self.fit_parked(batch, room, slots);
         }
         self.clear_active();
-        self.descending = reverse;
+        self.descending = reverse || batch.target < target;
         Some(batch)
     }
 
@@ -182,6 +258,121 @@ mod tests {
         assert_eq!(frame.pts, Tick::from_units(track.samples[target].pts, i64::from(track.timescale)));
         let PixelData::Yuv8 { planes, .. } = &frame.data else { panic!("expected NV12") };
         assert!(planes.iter().flat_map(|plane| plane.iter()).all(|&code| usize::from(code) == target));
+    }
+
+    #[test]
+    fn synchronous_reverse_scans_keep_verified_preroll_and_original_timestamps_across_holds() {
+        let movie = generated_h264_movie(64, 64, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        let mut starts = 0;
+        let mut before = 0;
+        let mut decoded = 0;
+        for target in (0..track.samples.len()).rev() {
+            // The old window began at the target, so no lower ordinal hit.
+            let old = Batch::plan(format, track, target, WINDOW_LIMIT, 16, Transfer::SingleGopSurface).unwrap();
+            before += old.end - old.start;
+            let frame = if let Some((hit, _)) = route.cached(target) {
+                hit
+            } else {
+                let batch = route.demand(format, track, target, WINDOW_LIMIT, 16, Transfer::SingleGopSurface).unwrap();
+                starts += 1;
+                decoded += batch.end - batch.start;
+                assert_eq!(batch.start, track.sync_sample_before(target));
+                assert_eq!(batch.download, batch.target);
+                assert!(batch.end - batch.download <= 16);
+                publish(&mut route, track, batch, target)
+            };
+            check(track, target, &frame);
+            let held = route.cached(target).unwrap().0;
+            assert!(Arc::ptr_eq(&frame, &held));
+        }
+        assert!(starts * 10 <= track.samples.len(), "reverse scan required {starts} starts");
+        assert!(decoded * 10 <= before, "decoded {decoded} pictures versus {before}");
+    }
+
+    #[test]
+    fn synchronous_reverse_respects_idrs_pressure_and_changes_of_direction() {
+        let movie = generated_h264_movie(32, 8, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let request = |route: &mut Route, target, slots| {
+            assert!(route.cached(target).is_none());
+            let batch = route.demand(format, track, target, WINDOW_LIMIT, slots, Transfer::SingleGopSurface).unwrap();
+            check(track, target, &publish(route, track, batch, target));
+            batch
+        };
+        let mut route = Route::default();
+        request(&mut route, 15, 16);
+        request(&mut route, 14, 16);
+        // A single backward step retains its forward neighbor. Hitting that
+        // neighbor then returning to 14 starts a fresh backward sequence.
+        check(track, 15, &route.cached(15).unwrap().0);
+        check(track, 14, &route.cached(14).unwrap().0);
+        let pair = request(&mut route, 13, 2);
+        assert_eq!((pair.download, pair.end), (12, 14));
+        check(track, 12, &route.cached(12).unwrap().0);
+        let edge = request(&mut route, 11, 16);
+        assert_eq!(edge.download, track.sync_sample_before(11));
+        assert!(route.cached(7).is_none());
+        for target in (8..11).rev() {
+            check(track, target, &route.cached(target).unwrap().0);
+        }
+        let single = request(&mut route, 7, 1);
+        assert_eq!((single.start, single.download, single.end), (track.sync_sample_before(7), 7, 8));
+        let jump = request(&mut route, 22, 16);
+        assert_eq!(jump.download, 22);
+        request(&mut route, 21, 16);
+        route.clear();
+        assert_eq!(request(&mut route, 20, 16).download, 20);
+    }
+
+    #[test]
+    fn synchronous_idr_scans_amortize_launches_in_both_directions_without_reordering_source_time() {
+        let movie = generated_h264_movie(64, 1, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let count = track.samples.len();
+        for backwards in [false, true] {
+            let mut route = Route::default();
+            let mut starts = 0;
+            for n in 0..count {
+                let target = if backwards { count - 1 - n } else { n };
+                let frame = if let Some((hit, _)) = route.cached(target) {
+                    hit
+                } else {
+                    let run = route.demand(format, track, target, WINDOW_LIMIT, 64, Transfer::SingleGopSurface).unwrap();
+                    starts += 1;
+                    publish(&mut route, track, run, target)
+                };
+                check(track, target, &frame);
+            }
+            assert!(starts * 10 <= count, "scan required {starts} starts");
+        }
+    }
+
+    #[test]
+    fn synchronous_idr_groups_respect_jumps_slot_pressure_and_predicted_neighbors() {
+        let movie = generated_h264_movie(12, 1, 0);
+        let mut file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &mut file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        let run = route.demand(format, track, 0, WINDOW_LIMIT, 16, Transfer::SingleGopSurface).unwrap();
+        publish(&mut route, track, run, 0);
+        assert!(route.adjacent_idrs(format, track, 3, WINDOW_LIMIT, 16).is_none());
+        assert!(route.adjacent_idrs(format, track, 1, WINDOW_LIMIT, 1).is_none());
+        let pair = route.adjacent_idrs(format, track, 1, 2 * format.bytes(), 16).unwrap();
+        assert_eq!(pair.end - pair.start, 2);
+        track.samples[3].is_sync = false;
+        let limited = route.adjacent_idrs(format, track, 1, WINDOW_LIMIT, 16).unwrap();
+        assert_eq!(limited.end, 3);
+        track.samples[2].size = INPUT_LIMIT as u32;
+        assert!(route.adjacent_idrs(format, track, 1, WINDOW_LIMIT, 16).is_none());
     }
 
     #[test]
