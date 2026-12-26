@@ -12,11 +12,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: flat-raster, ref: 10wh/flat, cmd: 'cargo test --no-fail-fast -p effectcraft-raster' }
-          - { name: flat-render, ref: 10wh/flat, cmd: 'cargo test --no-fail-fast -p effectcraft-render' }
-          - { name: flat-export, ref: 10wh/flat, cmd: 'cargo test --no-fail-fast -p effectcraft-export' }
-          - { name: flat-clippy, ref: 10wh/flat, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-raster -p effectcraft-render -p effectcraft-effects -p effectcraft-export --all-targets -- -D warnings' }
-          - { name: flat-wasm, ref: 10wh/flat, cmd: 'rustup target add wasm32-unknown-unknown && cargo check -p effectcraft-export --target wasm32-unknown-unknown' }
+          - { name: avx-raster, ref: 10wh/avx, cmd: 'cargo test --no-fail-fast -p effectcraft-raster' }
+          - { name: avx-render, ref: 10wh/avx, cmd: 'cargo test --no-fail-fast -p effectcraft-render' }
+          - { name: avx-export, ref: 10wh/avx, cmd: 'cargo test --no-fail-fast -p effectcraft-export' }
+          - { name: avx-clippy, ref: 10wh/avx, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-raster -p effectcraft-render -p effectcraft-effects -p effectcraft-export --all-targets -- -D warnings' }
+          - { name: avx-wasm, ref: 10wh/avx, cmd: 'rustup target add wasm32-unknown-unknown && cargo check -p effectcraft-export --target wasm32-unknown-unknown' }
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env: { CARGO_PROFILE_DEV_DEBUG: '0' }
