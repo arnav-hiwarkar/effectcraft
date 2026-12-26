@@ -270,8 +270,11 @@ The hook is whole-request-or-nothing, and the choice of encoder is made once, be
   its configuration and the reservation (and filling) of all exchange memory happens before the
   first frame is submitted. Any failure there (no helper, wrong version, crash, hang, refusal,
   no memory) runs the built-in encoder, with the reason in the render log and in the result's
-  `encoder` text. A user's stop during open is a stop, not a fallback. From the first submit on
-  there is no path back to software, and hardware and software packets never share a file.
+  `encoder` text. The same applies if the client detects a dead helper or a local exchange
+  failure after open and can prove that it never attempted to send a frame request for this job.
+  It drops the session and starts the built-in movie at frame zero before opening any output.
+  Cancellation always stops the export. Once a frame request may have reached the helper,
+  even a failed write or missing first reply ends the export. Delayed packets never permit retry.
 - **Packets are checked, not believed.** Each sample: whole length-prefixed NAL units, none
   empty, only NAL types allowed in a sample, no parameter sets differing from the configuration,
   no parameter sets in samples at all, `key` exactly when the sample holds an IDR slice (a CRA picture is

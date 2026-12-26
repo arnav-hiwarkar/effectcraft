@@ -303,6 +303,11 @@ pub(crate) trait Av1Muxes: Send {
 }
 
 pub(crate) trait VideoEncoder: Send {
+    /// Affirmative transport evidence after an external encoder error only.
+    fn no_input_dispatched(&self) -> bool {
+        false
+    }
+
     fn webm_private(&self) -> Option<Vec<u8>> {
         None
     }
@@ -1256,7 +1261,7 @@ struct MovieSetup<'a> {
     window: crate::admission::Window<'static>,
 }
 
-fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64) -> Result<MovieSetup<'a>> {
+fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64, try_external: bool) -> Result<MovieSetup<'a>> {
     let rate = job.settings.rate(comp);
     let fmt = job.output.format;
     let channels = match job.output.channels {
@@ -1282,7 +1287,7 @@ fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64) -> R
     let prepared = with_audio.then(|| prepare_audio(brand, job.output, samples, movie_ts)).transpose()?;
     let prores = (fmt == OutputFormat::ProRes).then_some(job.output.effective_prores_profile());
     let keyint = job.output.keyint(rate.as_f64());
-    let external = crate::hardware::open(job, w, h, rate, codes)?;
+    let external = if try_external { crate::hardware::open(job, w, h, rate, codes)? } else { None };
     // Frame reuse compares each frame with the previous one, so its frames encode one at a time.
     let reuse = if external.is_none() { Reuse::<Packet>::new(job, w, h, total, window.frames) } else { None };
     let mov = if brand == Brand::Mov && reuse.is_none() {
@@ -1480,11 +1485,40 @@ impl MovieEncoders {
 }
 
 pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>, mut companions: Option<&mut dyn Av1Muxes>) -> Result<Report> {
-    let total = st.total;
+    // A declined attempt has dropped the provider, grants, speculative frames
+    // and GPU leases. Readmit from scratch for the built-in encoder's input.
+    for try_external in [true, false] {
+        check_movie_stop(job)?;
+        let setup = prepare_movie(job, comp, w, h, st.total, try_external)?;
+        let receipt = setup.external.as_ref().map(crate::hardware::Hardware::receipt);
+        let result = movie_attempt(job, comp, st, &mut companions, setup).await;
+        let result = match result {
+            Ok(None) => continue,
+            Ok(Some(report)) => Ok(report),
+            Err(error) => Err(error),
+        };
+        // Also retain the attempted encoder in diagnostics on terminal failure.
+        if let Some(receipt) = receipt {
+            job.note_hardware(Ok(receipt));
+        }
+        return result;
+    }
+    Err(enc("built-in movie encoder declined the export"))
+}
+
+/// None only for a proven pre-dispatch refusal, before progress, output or
+/// companions. A missing first packet says nothing about submitted input.
+async fn movie_attempt(
+    job: &Cx<'_>,
+    comp: &Comp,
+    st: &mut State<'_>,
+    companions: &mut Option<&mut dyn Av1Muxes>,
+    setup: MovieSetup<'_>,
+) -> Result<Option<Report>> {
     let fmt = job.output.format;
-    let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, mut reuse, even, beside, limits, window } =
-        prepare_movie(job, comp, w, h, total)?;
-    let MovieTracks { rate, brand, movie_ts, .. } = tracks;
+    let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, mut reuse, even, beside, limits, window } = setup;
+    let MovieTracks { rate, brand, movie_ts, total, w, h, .. } = tracks;
+    let using_external = external.is_some();
     let with_audio = tracks.audio.is_some();
     let workers = limits.mov;
     let encoders = MovieEncoders { w, h, rate, codes, channels, keyint, even, threads: limits.h264, gop_pool: limits.gop_pool };
@@ -1565,6 +1599,14 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                 Ok(pending)
             })
             .await?;
+        if let Err(ExportError::Encode(why)) = &pending
+            && using_external
+            && gops.first().no_input_dispatched()
+        {
+            check_movie_stop(job)?;
+            job.note_hardware(Err(format!("before first frame dispatch: {why}")));
+            return Ok(None);
+        }
         let pending = pending?;
         // Keep only the last input until its sample is written. Reject oversized
         // pairs now so they never extend an input's lifetime through track setup.
@@ -1587,7 +1629,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let mut mux: Writer = mux?;
     let (vt, mut audio) = tracks.add(job, comp, gops.first().as_ref(), &mut mux)?;
 
-    if let Some(outputs) = &mut companions
+    if let Some(outputs) = companions.as_deref_mut()
         && let Some(private) = gops.first().webm_private()
     {
         outputs.open(job, &private);
@@ -1603,7 +1645,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                     }
                     mux.write_sample(vt, WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.cto, is_sync: p.key })
                         .map_err(mux_err)?;
-                    if let Some(outputs) = &mut companions {
+                    if let Some(outputs) = companions.as_deref_mut() {
                         outputs.sample(job, p, &window);
                     }
                 }
@@ -1771,7 +1813,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     #[cfg(not(target_arch = "wasm32"))]
     runs.finish_file()?;
     let bytes = job.timed(Stage::Write, || file.finish())?;
-    Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() })
+    Ok(Some(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() }))
 }
 
 #[cfg(test)]
