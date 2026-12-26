@@ -32,10 +32,7 @@ fn pack_with(img: &Image, format: Format, w: u32, h: u32, write: impl FnOnce(&mu
     bytes.try_reserve_exact(len).ok()?;
     bytes.resize(len, 0);
     let (y, uv) = bytes.split_at_mut(y_len);
-    let mut surface = Surface {
-        format, colour: Colour::BT709_LIMITED, width: w, height: h,
-        y: Plane { bytes: y, stride }, uv: Plane { bytes: uv, stride },
-    };
+    let mut surface = Surface { format, colour: Colour::BT709_LIMITED, width: w, height: h, y: Plane { bytes: y, stride }, uv: Plane { bytes: uv, stride } };
     write(&mut surface).ok()?;
     Some(bytes)
 }

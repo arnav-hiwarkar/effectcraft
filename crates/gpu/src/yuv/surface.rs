@@ -86,7 +86,9 @@ impl Drop for ReturnBuffers {
     fn drop(&mut self) {
         // Mapped drops its view and unmap guard first. A failed unmap
         // retires the owner, in which case discard the allocation.
-        if self.owner.check().is_ok() && let Some((slot, buffers)) = self.buffers.take() {
+        if self.owner.check().is_ok()
+            && let Some((slot, buffers)) = self.buffers.take()
+        {
             slot.recycle(buffers);
         }
     }
@@ -100,11 +102,7 @@ impl Pending<'_> {
             return None;
         }
         let owner = self.map.owner.clone();
-        let storage = Box::new(Mapped {
-            view,
-            _map: Mutex::new(self.map),
-            _release: ReturnBuffers { buffers: Some((self.slot, self.buffers)), owner },
-        });
+        let storage = Box::new(Mapped { view, _map: Mutex::new(self.map), _release: ReturnBuffers { buffers: Some((self.slot, self.buffers)), owner } });
         self.pipe.leased(size);
         Some(SurfaceLease { format, size: (self.layout.w, self.layout.h), storage })
     }

@@ -2,9 +2,9 @@
 
 mod search;
 
-pub(crate) use search::Region;
 use effectcraft_project::render_queue::{Channels, FieldRender, OutputFormat, RenderSettings};
 use effectcraft_project::{AutoOrient, Comp, FrameBlend, GroupKind, ItemKind, Layer, LayerSource, Property, Renderer, Value};
+pub(crate) use search::Region;
 
 use super::{Arc, Cx, Frame420, Packet, Pixels, PxRect, Result, VideoEncoder};
 
@@ -52,7 +52,10 @@ pub(crate) enum Transition {
     PossibleCut,
     Still,
     /// Current to previous displacement, in quarter pixels.
-    Motion { dx: i16, dy: i16 },
+    Motion {
+        dx: i16,
+        dy: i16,
+    },
 }
 
 impl Transition {
@@ -232,7 +235,7 @@ impl<'a> Producer<'a> {
             Pixels::Rgba(bytes) if probe(bytes, self.size) => Some(Confidence::Sampled),
             _ => None,
         };
-        let mut search = search::plane(self, index, source.zip(before));
+        let mut search = search::plane(self, index, source.zip(before.flatten()));
         if index > 0
             && search.is_empty()
             && let Some(plan) = &self.saliency
@@ -259,12 +262,7 @@ pub(crate) fn submit_av1(producer: Option<&Producer<'_>>, encoder: &mut dyn Vide
     encoder.encode_with_priors(pixels, index, hints.as_ref())
 }
 
-pub(crate) fn submit_av1_gop(
-    producer: Option<&Producer<'_>>,
-    encoder: &mut dyn VideoEncoder,
-    pixels: &Pixels,
-    index: u64,
-) -> Result<(Vec<Packet>, usize)> {
+pub(crate) fn submit_av1_gop(producer: Option<&Producer<'_>>, encoder: &mut dyn VideoEncoder, pixels: &Pixels, index: u64) -> Result<(Vec<Packet>, usize)> {
     if producer.is_none() {
         return super::encode_gop_frame(encoder, pixels, index);
     }

@@ -49,10 +49,7 @@ impl AccessUnit {
 
 /// Keep the original three- or four-byte start codes. Search for the last
 /// byte of a prefix in each input chunk so prefixes may straddle pipe reads.
-pub(super) fn annex_b(
-    mut stream: impl BufRead,
-    mut emit: impl FnMut(Picture, Vec<u8>) -> io::Result<()>,
-) -> io::Result<()> {
+pub(super) fn annex_b(mut stream: impl BufRead, mut emit: impl FnMut(Picture, Vec<u8>) -> io::Result<()>) -> io::Result<()> {
     let mut bytes = Vec::new();
     let mut unit = AccessUnit::default();
     let mut nal_start = None;

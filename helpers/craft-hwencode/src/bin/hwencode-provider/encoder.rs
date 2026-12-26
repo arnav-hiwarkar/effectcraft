@@ -1,9 +1,9 @@
 use std::env;
 #[cfg(unix)]
 use std::fs::File;
-use std::io::{BufReader, Write};
 #[cfg(unix)]
 use std::io::Read;
+use std::io::{BufReader, Write};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
@@ -182,7 +182,13 @@ impl Install {
     }
 
     pub fn forced_probe(&self) -> u64 {
-        if self.trial != Trial::Off { nvenc::CUT as u64 } else if self.reorder { 3 } else { 2 }
+        if self.trial != Trial::Off {
+            nvenc::CUT as u64
+        } else if self.reorder {
+            3
+        } else {
+            2
+        }
     }
 
     pub fn preroll(&self) -> u64 {
@@ -209,11 +215,7 @@ impl Install {
         let upload = self.node.is_some();
         #[cfg(unix)]
         if let Some(node) = &self.node {
-            let device = if self.api == "qsv" {
-                format!("qsv=hw:hw,child_device={node},child_device_type=vaapi")
-            } else {
-                format!("vaapi=hw:{node}")
-            };
+            let device = if self.api == "qsv" { format!("qsv=hw:hw,child_device={node},child_device_type=vaapi") } else { format!("vaapi=hw:{node}") };
             c.args(["-init_hw_device", &device, "-filter_hw_device", "hw"]);
         }
         let codec = p.codec_name();
@@ -363,8 +365,7 @@ impl Encoder {
     }
 
     pub fn write(&self, frame: Vec<u8>, by: Instant) -> Result<Vec<u8>> {
-        self.input.as_ref().ok_or_else(|| invalid("input already closed"))?
-            .try_send(frame).map_err(|_| invalid("picture writer unavailable"))?;
+        self.input.as_ref().ok_or_else(|| invalid("input already closed"))?.try_send(frame).map_err(|_| invalid("picture writer unavailable"))?;
         receive(&self.written, by)?.ok_or_else(|| invalid("picture pipe closed early"))
     }
 
@@ -407,10 +408,7 @@ mod tests {
                 let target = 12345;
                 mode.apply(&mut command, api, target);
                 let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
-                let kbps = |name: &str| {
-                    args.windows(2).find(|pair| pair[0] == name)
-                        .map(|pair| pair[1].strip_suffix('k').unwrap().parse::<u32>().unwrap())
-                };
+                let kbps = |name: &str| args.windows(2).find(|pair| pair[0] == name).map(|pair| pair[1].strip_suffix('k').unwrap().parse::<u32>().unwrap());
                 let peak = kbps("-maxrate:v").unwrap();
                 assert_eq!(kbps("-b:v"), Some(target));
                 assert_eq!(kbps("-bufsize:v"), Some(peak));

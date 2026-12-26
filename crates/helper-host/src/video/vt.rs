@@ -86,7 +86,10 @@ impl Point {
             _ => return Err("VT rate v1 needs both a valid frame count and positive matched video bytes, or neither"),
         }
         if let Some(q) = self.project_quality
-            && (!(1..=100).contains(&q) || self.codec != Codec::Hevc || self.frames.is_none() || self.max_kbps.is_none()
+            && (!(1..=100).contains(&q)
+                || self.codec != Codec::Hevc
+                || self.frames.is_none()
+                || self.max_kbps.is_none()
                 || (!self.offline() && self.vt_quality_permille.is_none()))
         {
             return Err("HEVC quality translation requires a VT point, peak and matched video budget");
@@ -373,7 +376,8 @@ mod tests {
             "api":"VideoToolbox", "id":"vt:0", "name":"trial", "driver":"test",
             "encode":[{"codec":"hevc", "profiles":["main"], "bit_depths":[8],
                 "min_size":[3840,2160], "max_size":[3840,2160], "rate_control":["bitrate"]}]
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(point.params(std::slice::from_ref(&device)).is_ok());
         assert!(point.params(&[device.clone(), device.clone()]).is_err());
         device.encode[0].min_size = [64, 64];

@@ -11,11 +11,7 @@ fn malformed(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-pub(super) fn read(
-    request: Request,
-    stream: impl BufRead,
-    mut consume: impl FnMut(Packet) -> io::Result<()>,
-) -> io::Result<()> {
+pub(super) fn read(request: Request, stream: impl BufRead, mut consume: impl FnMut(Packet) -> io::Result<()>) -> io::Result<()> {
     let mut index = 0;
     let mut emit = |picture, bytes| {
         if index >= request.frames {

@@ -93,25 +93,15 @@ impl Request {
     /// Reserve room for a separate IDR when the closed encoder counts
     /// complete groups of eight predicted pictures between resets.
     pub fn period(self) -> u32 {
-        if self.provider == Provider::KvazaarHevcB8 {
-            self.keyint.saturating_sub(1) / 8 * 8
-        } else {
-            self.keyint
-        }
+        if self.provider == Provider::KvazaarHevcB8 { self.keyint.saturating_sub(1) / 8 * 8 } else { self.keyint }
     }
 
     /// Only progressive, opaque, limited-range BT.709 I420 is representable.
     pub fn validate(self) -> io::Result<()> {
-        if !(64..=4096).contains(&self.width)
-            || !(64..=2160).contains(&self.height)
-            || !self.width.is_multiple_of(2)
-            || !self.height.is_multiple_of(2)
-        {
+        if !(64..=4096).contains(&self.width) || !(64..=2160).contains(&self.height) || !self.width.is_multiple_of(2) || !self.height.is_multiple_of(2) {
             return Err(invalid("expected even I420 dimensions in 64..4096 by 64..2160"));
         }
-        if !(1..=1001).contains(&self.fps_den)
-            || !(self.fps_den..=120 * self.fps_den).contains(&self.fps_num)
-        {
+        if !(1..=1001).contains(&self.fps_den) || !(self.fps_den..=120 * self.fps_den).contains(&self.fps_num) {
             return Err(invalid("expected 1..120 fps with denominator 1..1001"));
         }
         if !(1..=10_000_000).contains(&self.frames) {
@@ -144,10 +134,7 @@ pub struct Install<'a> {
 
 /// Verify the separately installed shared-memory sidecar just like the CLI
 /// encoders. The caller launches the returned descriptor, never the pathname.
-pub fn pinned_svt_sidecar(
-    install: &Install<'_>,
-    sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
-) -> io::Result<File> {
+pub fn pinned_svt_sidecar(install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {
     provider::pinned_program("effectcraft-svt", install, sha256)
 }
 

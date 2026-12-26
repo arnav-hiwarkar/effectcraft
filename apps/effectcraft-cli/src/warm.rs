@@ -45,9 +45,34 @@ fn job(raw: &[String]) -> Result<Args, String> {
     for (key, _) in &args.opts {
         match key.as_str() {
             "--video-helper" => continue,
-            "--project" | "--demo" | "--comp" | "--out" | "--format" | "--start" | "--end" | "--work-area" | "--fps" | "--resolution" | "--quality"
-            | "--channels" | "--jpeg-quality" | "--bitrate" | "--prores" | "--audio" | "--profile" | "--level" | "--rate-control" | "--video-quality"
-            | "--keyint" | "--webm-codec" | "--audio-bitrate" | "--opus-app" | "--exr-compression" | "--exr-depth" | "--gpu" | "--progress"
+            "--project"
+            | "--demo"
+            | "--comp"
+            | "--out"
+            | "--format"
+            | "--start"
+            | "--end"
+            | "--work-area"
+            | "--fps"
+            | "--resolution"
+            | "--quality"
+            | "--channels"
+            | "--jpeg-quality"
+            | "--bitrate"
+            | "--prores"
+            | "--audio"
+            | "--profile"
+            | "--level"
+            | "--rate-control"
+            | "--video-quality"
+            | "--keyint"
+            | "--webm-codec"
+            | "--audio-bitrate"
+            | "--opus-app"
+            | "--exr-compression"
+            | "--exr-depth"
+            | "--gpu"
+            | "--progress"
             | "--vt-quality-permille" => {}
             _ => return Err(format!("{key} is unavailable in a strict export batch")),
         }

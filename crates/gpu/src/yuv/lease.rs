@@ -109,10 +109,8 @@ impl Gpu {
                 ],
             });
             let desc = wgpu::PipelineLayoutDescriptor { label: Some("packed consumer"), bind_group_layouts: &[Some(&bindings)], immediate_size: 0 };
-            let module = g.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("packed consumer"),
-                source: wgpu::ShaderSource::Wgsl(shader.into()),
-            });
+            let module =
+                g.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("packed consumer"), source: wgpu::ShaderSource::Wgsl(shader.into()) });
             let pipeline = g.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("packed consumer"),
                 layout: Some(&g.device.create_pipeline_layout(&desc)),

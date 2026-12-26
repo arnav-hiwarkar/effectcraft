@@ -36,7 +36,9 @@ fn codes(bytes: &[u8], format: Format) -> Vec<u16> {
         return bytes.iter().copied().map(u16::from).collect();
     }
     bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|b| {
             let word = u16::from_le_bytes([b[0], b[1]]);
             assert_eq!(word & 63, 0, "dirty P010 padding");

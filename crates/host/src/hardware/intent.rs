@@ -27,7 +27,11 @@ impl Plan {
     pub(super) fn new(r: &HardwareRequest) -> Result<Self, HardwareRefusal> {
         let invalid = || HardwareRefusal::Declined("unsupported hardware rate intent, depth or duration".into());
         let [num, den] = r.rate.map(u128::from);
-        if num == 0 || den == 0 || r.frames == 0 || r.width == 0 || r.height == 0
+        if num == 0
+            || den == 0
+            || r.frames == 0
+            || r.width == 0
+            || r.height == 0
             || !matches!((r.codec, r.bit_depth), (HardwareCodec::H264, 8) | (HardwareCodec::Hevc, 8 | 10))
         {
             return Err(invalid());
@@ -58,9 +62,10 @@ impl Plan {
     }
 
     pub(super) fn fixed(r: &HardwareRequest) -> Result<Self, HardwareRefusal> {
-        let qp = r.hevc_cqp().filter(|_| r.keyint >= 2).ok_or_else(|| {
-            HardwareRefusal::Declined("fixed QP requires HEVC quality mode and a key interval of at least two".into())
-        })?;
+        let qp = r
+            .hevc_cqp()
+            .filter(|_| r.keyint >= 2)
+            .ok_or_else(|| HardwareRefusal::Declined("fixed QP requires HEVC quality mode and a key interval of at least two".into()))?;
         // Keep the size estimate only for the publication guard. No bitrate
         // or VT point is sent to the fixed-QP encoder.
         Ok(Self { cqp: Some(qp), vt: None, ..Self::new(r)? })
@@ -108,8 +113,8 @@ impl Guard {
             self.frames = self.frames.checked_add(1).ok_or_else(failed)?;
             self.bytes = self.bytes.checked_add(packet.data.len() as u64).ok_or_else(failed)?;
         }
-        if self.frames > self.plan.frames || (last && (self.frames != self.plan.frames
-            || u128::from(self.bytes.abs_diff(self.plan.bytes)) * 20 > u128::from(self.plan.bytes)))
+        if self.frames > self.plan.frames
+            || (last && (self.frames != self.plan.frames || u128::from(self.bytes.abs_diff(self.plan.bytes)) * 20 > u128::from(self.plan.bytes)))
         {
             return Err(ExportError::Encode(format!(
                 "hardware output missed the requested frame count or video byte budget (5% tolerance), observed {} frames and {} video bytes, expected {} frames and {} video bytes",
@@ -126,9 +131,18 @@ mod tests {
 
     fn request() -> HardwareRequest {
         HardwareRequest {
-            codec: HardwareCodec::Hevc, bit_depth: 8, quality: Some(70), frames: 300,
-            width: 1920, height: 1080, rate: [30000, 1001], bitrate_kbps: 12000,
-            keyint: 60, primaries: 1, transfer: 1, matrix: 1,
+            codec: HardwareCodec::Hevc,
+            bit_depth: 8,
+            quality: Some(70),
+            frames: 300,
+            width: 1920,
+            height: 1080,
+            rate: [30000, 1001],
+            bitrate_kbps: 12000,
+            keyint: 60,
+            primaries: 1,
+            transfer: 1,
+            matrix: 1,
         }
     }
 
@@ -136,8 +150,12 @@ mod tests {
     fn depth_pixels_cadence_and_quality_bind_the_budget() {
         let r = request();
         let base = Plan::new(&r).unwrap();
-        for changed in [HardwareRequest { bit_depth: 10, ..r }, HardwareRequest { quality: Some(80), ..r },
-            HardwareRequest { width: 3840, ..r }, HardwareRequest { rate: [60000, 1001], ..r }] {
+        for changed in [
+            HardwareRequest { bit_depth: 10, ..r },
+            HardwareRequest { quality: Some(80), ..r },
+            HardwareRequest { width: 3840, ..r },
+            HardwareRequest { rate: [60000, 1001], ..r },
+        ] {
             assert!(Plan::new(&changed).unwrap().average > base.average);
         }
         let fast = Plan::new(&HardwareRequest { rate: [60000, 1001], ..r }).unwrap();

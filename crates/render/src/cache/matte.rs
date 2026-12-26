@@ -52,9 +52,7 @@ impl Prepared {
 impl Inner {
     fn room_for_matte(&self, bytes: usize) -> bool {
         let held: usize = self.mattes.iter().map(|m| m.cost.bytes).sum();
-        self.mattes.len() < MAX_MATTES
-            && held.saturating_add(bytes) <= MAX_BYTES.min(self.budget / 4)
-            && bytes <= self.budget.saturating_sub(self.bytes)
+        self.mattes.len() < MAX_MATTES && held.saturating_add(bytes) <= MAX_BYTES.min(self.budget / 4) && bytes <= self.budget.saturating_sub(self.bytes)
     }
 
     pub(super) fn drop_matte(&mut self, i: usize) -> usize {
@@ -81,9 +79,7 @@ enum Plan {
 fn invariant(layer: &Layer) -> bool {
     let flat = |g: &PropGroup, transform: bool| {
         g.children.len() <= 32
-            && g.children.iter().all(|n| {
-                matches!(n, Node::Prop(p) if p.expr.is_none() && (p.keys.is_empty() || (transform && p.match_id == "opacity")))
-            })
+            && g.children.iter().all(|n| matches!(n, Node::Prop(p) if p.expr.is_none() && (p.keys.is_empty() || (transform && p.match_id == "opacity"))))
     };
     layer.props.children.len() <= 32
         && layer.transform().is_some_and(|g| flat(g, true))

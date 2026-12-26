@@ -94,11 +94,7 @@ impl Grid {
         let sw = self.x.len() - 1;
         let mut out = match previous {
             Some(p) => Cow::Borrowed(p),
-            None => Cow::Owned(Planes {
-                y: vec![T::default(); 4 * cw * ch],
-                u: vec![T::default(); cw * ch],
-                v: vec![T::default(); cw * ch],
-            }),
+            None => Cow::Owned(Planes { y: vec![T::default(); 4 * cw * ch], u: vec![T::default(); cw * ch], v: vec![T::default(); cw * ch] }),
         };
         let mut written = 0;
         for (j, ys) in self.y.windows(2).enumerate() {
@@ -225,9 +221,7 @@ impl Cx<'_> {
             return None;
         }
         let first = *ks.first()?;
-        let tail = tail.filter(|b| {
-            b.proof == Some(Proof::Tiles(self.number, mode)) && b.frame.checked_add(1) == Some(first) && mode.accepts(&b.picture, w, h)
-        });
+        let tail = tail.filter(|b| b.proof == Some(Proof::Tiles(self.number, mode)) && b.frame.checked_add(1) == Some(first) && mode.accepts(&b.picture, w, h));
         // Validate every requested sample before allocating any full planes.
         let poses = cards(self.job, tail.as_ref().map(|b| b.frame), ks)?;
         let pipe = Pipe::of(&self.project.settings);
@@ -313,11 +307,8 @@ mod tests {
                 layer.in_point = rate.tick_of(3);
                 layer.out_point = rate.tick_of(4);
             }
-            layer.props.prop_mut("transform/position").unwrap().keys = positions
-                .into_iter()
-                .enumerate()
-                .map(|(k, (x, y))| Keyframe::new(rate.tick_of(k as i64), Value::Vec3([x, y, 0.0])))
-                .collect();
+            layer.props.prop_mut("transform/position").unwrap().keys =
+                positions.into_iter().enumerate().map(|(k, (x, y))| Keyframe::new(rate.tick_of(k as i64), Value::Vec3([x, y, 0.0]))).collect();
             comp.layers.push(layer);
         }
         let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));

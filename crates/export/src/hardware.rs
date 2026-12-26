@@ -15,8 +15,8 @@ mod obu;
 pub use hevc_order::HevcOrder;
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use craft_media::bitstream::unescape_rbsp;
 use craft_media::isobmff::{Av1Config, AvcConfig, CodecConfig, FourCc, HevcConfig, HevcNalArray, HevcSps, SampleEntry};
@@ -353,10 +353,7 @@ pub(crate) struct InputTraffic {
 
 impl InputTraffic {
     fn new(r: &HardwareRequest, direct: bool, render: BitDepth) -> Self {
-        Self {
-            expected: r.frames, pixels: u64::from(r.width) * u64::from(r.height),
-            depth: r.bit_depth, direct, render, ..Self::default()
-        }
+        Self { expected: r.frames, pixels: u64::from(r.width) * u64::from(r.height), depth: r.bit_depth, direct, render, ..Self::default() }
     }
 
     fn summary(&self) -> String {
@@ -364,15 +361,16 @@ impl InputTraffic {
         let surface = self.surface.load(Ordering::Relaxed);
         let mapped = self.mapped.load(Ordering::Relaxed);
         let accepted = u128::from(planar) + u128::from(surface);
-        let (layout, bpp, bytes) = if self.depth == 10 {
-            ("P010LE", "3", u128::from(self.pixels) * 3)
-        } else {
-            ("NV12", "1.5", u128::from(self.pixels) * 3 / 2)
-        };
+        let (layout, bpp, bytes) =
+            if self.depth == 10 { ("P010LE", "3", u128::from(self.pixels) * 3) } else { ("NV12", "1.5", u128::from(self.pixels) * 3 / 2) };
         let offered = if self.direct { "planar or semiplanar" } else { "planar" };
         let source = if self.depth == 10 && self.render == BitDepth::Bpc8 { "8 bpc render, byte-derived 10-bit codes" } else { self.render.label() };
-        let mut summary = format!("planned {} frames at {} bits ({offered}, source {source}), submitted {planar} planar and {surface} {layout}, {} input bytes ({bpp} B/px)",
-            self.expected, self.depth, accepted * bytes);
+        let mut summary = format!(
+            "planned {} frames at {} bits ({offered}, source {source}), submitted {planar} planar and {surface} {layout}, {} input bytes ({bpp} B/px)",
+            self.expected,
+            self.depth,
+            accepted * bytes
+        );
         if mapped != 0 {
             summary.push_str(&format!(", {mapped} from GPU mappings ({} bytes borrowed, helper transfer remains)", u128::from(mapped) * bytes));
         }
@@ -595,7 +593,9 @@ impl VideoEncoder for Hardware<'_> {
         }
         let surface = match pixels {
             Pixels::ByteSurface(layout, bytes) => Some((*layout == ByteSurface::P010Le, true, bytes.as_slice(), false)),
-            Pixels::Surface(layout, bytes) => Some((*layout == SurfaceFormat::P010Le, *layout == SurfaceFormat::Nv12 { dither: false }, bytes.as_slice(), false)),
+            Pixels::Surface(layout, bytes) => {
+                Some((*layout == SurfaceFormat::P010Le, *layout == SurfaceFormat::Nv12 { dither: false }, bytes.as_slice(), false))
+            }
             Pixels::Mapped(lease) if lease.size == (self.width, self.height) => {
                 let byte_source = lease.format == SurfaceFormat::Nv12 { dither: false };
                 Some((lease.format == SurfaceFormat::P010Le, byte_source, lease.bytes(), true))
@@ -681,7 +681,10 @@ fn sample_entry(config: &[u8], r: &HardwareRequest, grain: bool) -> std::result:
         if got == (r.width, r.height) && depth == (r.bit_depth.into(), r.bit_depth.into()) && chroma == 1 {
             Ok(())
         } else {
-            Err(format!("{what} {}×{}, {}-bit, chroma format {chroma}, where {}-bit 4:2:0 {}×{} was asked for", got.0, got.1, depth.0, r.bit_depth, r.width, r.height))
+            Err(format!(
+                "{what} {}×{}, {}-bit, chroma format {chroma}, where {}-bit 4:2:0 {}×{} was asked for",
+                got.0, got.1, depth.0, r.bit_depth, r.width, r.height
+            ))
         }
     };
     match r.codec {
@@ -891,8 +894,18 @@ mod tests {
 
         for (bit_depth, profile) in [(8, Profile::Main), (10, Profile::Main10)] {
             let request = HardwareRequest {
-                codec: HardwareCodec::Hevc, bit_depth, quality: Some(70), frames: 3, width: 64, height: 64,
-                rate: [30, 1], bitrate_kbps: 1000, keyint: 2, primaries: 1, transfer: 1, matrix: 1,
+                codec: HardwareCodec::Hevc,
+                bit_depth,
+                quality: Some(70),
+                frames: 3,
+                width: 64,
+                height: 64,
+                rate: [30, 1],
+                bitrate_kbps: 1000,
+                keyint: 2,
+                primaries: 1,
+                transfer: 1,
+                matrix: 1,
             };
             let encode = |qp| {
                 let mut cfg = EncoderConfig::new(64, 64, 30, 1);
@@ -940,7 +953,20 @@ mod tests {
 
     fn check_keys(reorder: u32, submitted: u64, times: &[(i64, i64)], keys: &[usize]) -> std::result::Result<Vec<i32>, String> {
         let codec = HardwareCodec::H264;
-        let r = HardwareRequest { codec, bit_depth: 8, quality: None, frames: 4, width: 64, height: 48, rate: [30_000, 1001], bitrate_kbps: 1000, keyint: 4, primaries: 1, transfer: 1, matrix: 1 };
+        let r = HardwareRequest {
+            codec,
+            bit_depth: 8,
+            quality: None,
+            frames: 4,
+            width: 64,
+            height: 48,
+            rate: [30_000, 1001],
+            bitrate_kbps: 1000,
+            keyint: 4,
+            primaries: 1,
+            transfer: 1,
+            matrix: 1,
+        };
         let mut s = Samples::new(&r, reorder);
         s.submitted = submitted;
         let packets = times.iter().enumerate().map(|(i, &(pts, dts))| {

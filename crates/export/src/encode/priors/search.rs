@@ -33,12 +33,9 @@ fn push(out: &mut Vec<Region>, r: PxRect, mv: [i16; 2], delta: i8) {
 /// Four disjoint bands. A vacated corner is just as uncertain as the
 /// destination. No rectangle straddling this exclusion gets advice.
 fn surround(out: &mut Vec<Region>, (w, h): (u32, u32), r: PxRect) {
-    for band in [
-        PxRect { x0: 0, y0: 0, x1: w, y1: r.y0 },
-        PxRect { x0: 0, y0: r.y1, x1: w, y1: h },
-        PxRect { x0: 0, x1: r.x0, ..r },
-        PxRect { x0: r.x1, x1: w, ..r },
-    ] {
+    for band in
+        [PxRect { x0: 0, y0: 0, x1: w, y1: r.y0 }, PxRect { x0: 0, y0: r.y1, x1: w, y1: h }, PxRect { x0: 0, x1: r.x0, ..r }, PxRect { x0: r.x1, x1: w, ..r }]
+    {
         push(out, band, [0, 0], 0);
     }
 }

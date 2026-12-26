@@ -108,7 +108,15 @@ struct Frame {
 
 impl Frame {
     fn packet(&self) -> Packet<'_> {
-        Packet { ms: self.ms, track: self.track, key: self.key, prev_ms: self.prev_ms, data: &self.data, alpha: self.alpha.as_deref(), discard_ns: self.discard_ns }
+        Packet {
+            ms: self.ms,
+            track: self.track,
+            key: self.key,
+            prev_ms: self.prev_ms,
+            data: &self.data,
+            alpha: self.alpha.as_deref(),
+            discard_ns: self.discard_ns,
+        }
     }
 }
 
@@ -381,9 +389,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     let mut seg_len = head.len() as u64 - seg_start;
 
     let mut audio_until = |until: Tick, frames: &mut Vec<Frame>, finish: bool| {
-        audio.until(job, until, finish, |ms, data, discard_ns| {
-            frames.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None, discard_ns })
-        })
+        audio.until(job, until, finish, |ms, data, discard_ns| frames.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None, discard_ns }))
     };
 
     let window = crate::admission::admit(job, comp, st.total);
@@ -703,9 +709,11 @@ mod tests {
                 let mut len = bytes.len() as u64 - start;
                 for (until, finish) in [(tick(first + count.min(frame)), false), (end, true)] {
                     let mut frames = vec![];
-                    audio.until(&cx, until, finish, |ms, data, discard_ns| {
-                        frames.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None, discard_ns })
-                    }).unwrap();
+                    audio
+                        .until(&cx, until, finish, |ms, data, discard_ns| {
+                            frames.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None, discard_ns })
+                        })
+                        .unwrap();
                     if !frames.is_empty() {
                         write_clusters(&mut bytes, &mut len, &mut frames, Frame::packet).unwrap();
                     }
@@ -771,7 +779,7 @@ mod tests {
                 .collect();
             let p = rgba_to_yuv420_mean(&rgba, w as usize, h as usize);
             assert!((p.y, p.u, p.v) == craft_video::vp9::rgba_to_yuv420(&rgba, w, h, false), "{w}x{h}");
-            let a: Vec<_> = rgba.chunks_exact(4).map(|p| p[3]).collect();
+            let a: Vec<_> = rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
             let neutral = vec![128; w.div_ceil(2) as usize * h.div_ceil(2) as usize];
             assert_eq!((a, neutral.clone(), neutral), craft_video::vp9::alpha_to_yuv420(&rgba, w, h));
         }

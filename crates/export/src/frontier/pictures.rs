@@ -64,14 +64,7 @@ impl Pictures {
         let mut frames = Vec::new();
         frames.try_reserve_exact(count).ok()?;
         frames.resize_with(count, OnceLock::new);
-        Some(Arc::new(Self {
-            frames,
-            size: (w, h),
-            ready: OnceLock::new(),
-            hits: AtomicU64::new(0),
-            remaining: AtomicUsize::new(slots),
-            _charge: charge,
-        }))
+        Some(Arc::new(Self { frames, size: (w, h), ready: OnceLock::new(), hits: AtomicU64::new(0), remaining: AtomicUsize::new(slots), _charge: charge }))
     }
 
     /// Called only after preflight required the same project, comp and span.
@@ -108,7 +101,7 @@ impl Pictures {
                 // The previous slot already owns this allocation. Never infer
                 // equality from an index, a scene label or a short digest.
                 let held = index.checked_sub(1).and_then(|i| self.frames[i].get()).is_some_and(|prev| Arc::ptr_eq(prev, picture));
-                if !held && self.remaining.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
+                if !held && self.remaining.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
                     let _ = self.ready.set(false);
                     return;
                 }

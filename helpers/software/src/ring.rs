@@ -46,10 +46,7 @@ pub(super) struct Slots {
 impl Slots {
     // The original owned source gets one writer credit and no prefetch.
     pub fn owned() -> Self {
-        Self {
-            free: VecDeque::from([I420::default()]),
-            usage: None,
-        }
+        Self { free: VecDeque::from([I420::default()]), usage: None }
     }
 
     pub(super) fn reusable(request: Request, budget: usize) -> io::Result<Self> {
@@ -62,26 +59,14 @@ impl Slots {
         let mut free = VecDeque::with_capacity(slots);
         let mut capacity_bytes = 0;
         for _ in 0..slots {
-            let frame = I420 {
-                pts: 0,
-                y: plane(pixels)?,
-                u: plane(pixels / 4)?,
-                v: plane(pixels / 4)?,
-            };
+            let frame = I420 { pts: 0, y: plane(pixels)?, u: plane(pixels / 4)?, v: plane(pixels / 4)? };
             capacity_bytes += frame.y.capacity() + frame.u.capacity() + frame.v.capacity();
             if capacity_bytes > budget {
                 return Err(invalid("I420 capacities exceed input byte budget"));
             }
             free.push_back(frame);
         }
-        Ok(Self {
-            free,
-            usage: Some(RingUsage {
-                slots,
-                capacity_bytes,
-                reuses: 0,
-            }),
-        })
+        Ok(Self { free, usage: Some(RingUsage { slots, capacity_bytes, reuses: 0 }) })
     }
 }
 
@@ -108,14 +93,7 @@ pub fn encode_into(
         cancelled,
         slots,
         |index, frame| {
-            frame.pts = fill(
-                index,
-                PlanesMut {
-                    y: &mut frame.y,
-                    u: &mut frame.u,
-                    v: &mut frame.v,
-                },
-            )?;
+            frame.pts = fill(index, PlanesMut { y: &mut frame.y, u: &mut frame.u, v: &mut frame.v })?;
             Ok(())
         },
         consume,
@@ -135,18 +113,6 @@ pub fn probe(
 ) -> io::Result<CapabilityReceipt> {
     request.validate()?;
     request.frames = request.frames.min(process::WINDOW + 1);
-    let trial = encode_into(
-        request,
-        install,
-        sha256,
-        cancelled,
-        input_budget_bytes,
-        fill,
-        |_| Ok(()),
-    )?;
-    Ok(CapabilityReceipt {
-        trial,
-        picture_window: process::WINDOW,
-        max_packet_bytes: packets::MAX_PACKET,
-    })
+    let trial = encode_into(request, install, sha256, cancelled, input_budget_bytes, fill, |_| Ok(()))?;
+    Ok(CapabilityReceipt { trial, picture_window: process::WINDOW, max_packet_bytes: packets::MAX_PACKET })
 }

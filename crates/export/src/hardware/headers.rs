@@ -135,13 +135,7 @@ impl Headers {
         self.parse(rest, output, cqp, false).map(drop)
     }
 
-    pub(super) fn parse(
-        &self,
-        mut rest: &[u8],
-        output: &mut Readback,
-        cqp: Option<u8>,
-        keep_prior: bool,
-    ) -> Result<Option<hevc::slice::SliceHeader>, String> {
+    pub(super) fn parse(&self, mut rest: &[u8], output: &mut Readback, cqp: Option<u8>, keep_prior: bool) -> Result<Option<hevc::slice::SliceHeader>, String> {
         if cqp.is_some() && !matches!(self, Self::Hevc { .. }) {
             return Err("fixed luma QP requires HEVC".into());
         }
@@ -207,8 +201,12 @@ impl Headers {
                     if let Some(wanted) = cqp {
                         // A matching slice base can conceal arbitrary local QP
                         // changes. Require the syntax to rule those out.
-                        if pps.cu_qp_delta_enabled || pps.transquant_bypass || sps.pcm || slice.dependent
-                            || slice.is_b() || slice.is_intra() != matches!(header.nal_type, 19 | 20)
+                        if pps.cu_qp_delta_enabled
+                            || pps.transquant_bypass
+                            || sps.pcm
+                            || slice.dependent
+                            || slice.is_b()
+                            || slice.is_intra() != matches!(header.nal_type, 19 | 20)
                         {
                             return Err("cannot verify fixed luma QP for this HEVC stream".into());
                         }

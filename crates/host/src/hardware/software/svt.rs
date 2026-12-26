@@ -154,8 +154,16 @@ pub(super) fn open<'a>(
     // SVT 4's level of parallelism is a level, not a thread count.
     let level = if request.threads >= 8 && request.width >= 1920 { 2 } else { 1 };
     let words = [
-        u32::from_le_bytes(*b"SVT1"), preset as u32, request.width, request.height, request.fps_num,
-        request.fps_den, request.frames, request.target_kbps, request.keyint, level,
+        u32::from_le_bytes(*b"SVT1"),
+        preset as u32,
+        request.width,
+        request.height,
+        request.fps_num,
+        request.fps_den,
+        request.frames,
+        request.target_kbps,
+        request.keyint,
+        level,
     ];
     let hello = words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
     peer.check(by).map_err(declined)?;
@@ -169,7 +177,9 @@ pub(super) fn open<'a>(
     let config = r.av1_configuration(&header).map_err(HardwareRefusal::Declined)?;
     let description = format!(
         "SVT-AV1 4.0.0 shared input (experimental, sha256 {}), P{}, parallelism {level}, {} kbps CBR requested{earlier}",
-        hex(&install.expected_sha256), preset as u32, request.target_kbps,
+        hex(&install.expected_sha256),
+        preset as u32,
+        request.target_kbps,
     );
     Ok(Box::new(Job { peer, ring, config, description, den: i64::from(request.fps_den), ready: Vec::new(), ended: false }))
 }
@@ -292,8 +302,8 @@ mod tests {
         for words in [
             &[0, 0, 2, 1][..], // release then EOS without a packet
             &[1, 0, 1],        // packet before consumption
-            &[0, 0, 1, 0, 0], // empty packet
-            &[0, 0, 1, 0, 8], // truncated packet
+            &[0, 0, 1, 0, 0],  // empty packet
+            &[0, 0, 1, 0, 8],  // truncated packet
             &[0, 0, 1, 0, u32::MAX],
         ] {
             let (mut job, mut wire) = session()?;

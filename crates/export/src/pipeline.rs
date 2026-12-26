@@ -471,7 +471,7 @@ fn valid_surface(lease: &effectcraft_render::SurfaceLease, format: SurfaceFormat
     // low-aligned picture has the same byte length as a P010 surface.
     let (y, uv) = bytes.split_at(pixels as usize * 2);
     let valid = |plane: &[u8], max| {
-        plane.chunks_exact(2).all(|word| {
+        plane.as_chunks::<2>().0.iter().all(|word| {
             let v = u16::from_le_bytes([word[0], word[1]]);
             v & 63 == 0 && (64..=max).contains(&(v >> 6))
         })
@@ -764,9 +764,7 @@ impl<'a> Cx<'a> {
             // (a log of every frame's time wants every frame rendered)
             // A helper owns all predictions and rate history. Never inspect or publish
             // cached software packets on that request, even when open declines it.
-            kept: if job.options.log == RenderLog::PlusPerFrameInfo
-                || (job.options.hardware.is_some() && crate::hardware::takes(job.output.format))
-            {
+            kept: if job.options.log == RenderLog::PlusPerFrameInfo || (job.options.hardware.is_some() && crate::hardware::takes(job.output.format)) {
                 None
             } else {
                 crate::kept::Kept::new(job)
@@ -1809,7 +1807,8 @@ impl<'a> Cx<'a> {
         self.draw_nested(comp, &ks);
         let start = |k, on| (Instant::now(), self.start_yuv420(comp, k, size, source, on));
         let gave_planes = std::sync::atomic::AtomicBool::new(false);
-        let finish = |k, on, (t0, started): (Instant, Option<PendingPicture>)| match started.and_then(|p| self.finish_yuv420(k, size, source, t0.elapsed(), p)) {
+        let finish = |k, on, (t0, started): (Instant, Option<PendingPicture>)| match started.and_then(|p| self.finish_yuv420(k, size, source, t0.elapsed(), p))
+        {
             Some(p) => {
                 gave_planes.store(true, std::sync::atomic::Ordering::Relaxed);
                 Ok(planes(p))
@@ -1941,7 +1940,9 @@ impl<'a> Cx<'a> {
         let mut last = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let mut continued = last
             .as_ref()
-            .filter(|l| l.key.is_some() && runs.first().is_some_and(|(key, _)| l.key == *key) && ks.first().is_some_and(|&first| l.frame.checked_add(1) == Some(first)))
+            .filter(|l| {
+                l.key.is_some() && runs.first().is_some_and(|(key, _)| l.key == *key) && ks.first().is_some_and(|&first| l.frame.checked_add(1) == Some(first))
+            })
             .map(|l| l.picture.clone());
         let draw: Vec<_> = runs.iter().skip(usize::from(continued.is_some())).filter_map(|(_, run)| run.first().copied()).collect();
         self.draw_nested(comp, &draw);
@@ -2019,9 +2020,9 @@ impl<'a> Cx<'a> {
                         Node::Prop(p) => !p.is_animated(),
                     })
                     && layer.effects().is_none_or(|fx| {
-                        fx.groups().all(|g| {
-                            matches!(&g.kind, GroupKind::Effect { effect } if matches!(effect.as_str(), "ec.stylize.glow" | "ec.perspective.dropshadow"))
-                        })
+                        fx.groups().all(
+                            |g| matches!(&g.kind, GroupKind::Effect { effect } if matches!(effect.as_str(), "ec.stylize.glow" | "ec.perspective.dropshadow")),
+                        )
                     })
             })
     }
@@ -2155,11 +2156,11 @@ impl<'a> Cx<'a> {
                 let mut pairs = [0; 64];
                 let n = ks.len().min(pairs.len() / 2);
                 let last = self.settings.frame_count(comp).checked_sub(1)?;
-                for (pair, &k) in pairs.chunks_exact_mut(2).zip(ks) {
+                for (pair, &k) in pairs.as_chunks_mut::<2>().0.iter_mut().zip(ks) {
                     pair.copy_from_slice(&[k, k.saturating_add(1).min(last)]);
                 }
                 let hints = ExactBatch::for_pass(self, None, &pairs[..2 * n])?;
-                hints.slots.chunks_exact(2).enumerate().position(|(i, pair)| ks[i] < last && pair[0] == pair[1])
+                hints.slots.as_chunks::<2>().0.iter().enumerate().position(|(i, pair)| ks[i] < last && pair[0] == pair[1])
             })
         };
         if (!hit && seed.is_none()) || !self.can_hold() {
@@ -2333,9 +2334,9 @@ impl<'a> Cx<'a> {
             && ks.len() > 1
             && channels == Channels::Rgb
             && matches!(input, Input::Yuv420(Yuv420 { codes: Codes420::Eight | Codes420::EightMean, dither: false }))
-            && *self.gop_holds.get_or_init(|| {
-                std::env::var("EFFECTCRAFT_GOP_HOLDS").is_ok_and(|v| v == "1") && self.timed(Stage::Render, || self.gop_hold_source(comp))
-            })
+            && *self
+                .gop_holds
+                .get_or_init(|| std::env::var("EFFECTCRAFT_GOP_HOLDS").is_ok_and(|v| v == "1") && self.timed(Stage::Render, || self.gop_hold_source(comp)))
             && let Some(pictures) = self.held_gop_frames(comp, &ks, (w, h), input).await
         {
             return pictures;
@@ -2430,9 +2431,7 @@ impl<'a> Cx<'a> {
             // Frames the accelerator can convert itself come back as planes (12 MB, 25 at 10 bits,
             // instead of 133 MB of RGBA f32 read back at 4K); everything else renders and converts.
             // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
-            Some(source) if channels == Channels::Rgb && !self.deferred() => {
-                self.yuv420_frames(comp, ks, (w, h), source, std::convert::identity, render)
-            }
+            Some(source) if channels == Channels::Rgb && !self.deferred() => self.yuv420_frames(comp, ks, (w, h), source, std::convert::identity, render),
             _ => match self.movie_pack(comp, (channels, w, h), input) {
                 Some(to) => self.movie_bytes(comp, ks, (channels, w, h), to),
                 None => self.frames(comp, ks, render).await,
@@ -3076,7 +3075,11 @@ mod tests {
     #[test]
     fn accepted_quality_is_distinct_from_the_fallback_rate() {
         let mut om = OutputModule::for_format(OutputFormat::Hevc);
-        let confirmed = Ok(crate::hardware::Receipt { description: "hardware encoder: VideoToolbox".into(), traffic: Default::default(), quality_point: Some(("VT quality", 825)) });
+        let confirmed = Ok(crate::hardware::Receipt {
+            description: "hardware encoder: VideoToolbox".into(),
+            traffic: Default::default(),
+            quality_point: Some(("VT quality", 825)),
+        });
         let active = describe_encoder(&om, Some(&confirmed));
         assert!(active.contains("VT quality 825/1000") && !active.contains("kbps"), "{active}");
         om.codec.profile = effectcraft_project::render_queue::CodecProfile::Main10;
@@ -3795,7 +3798,8 @@ mod tests {
             check(&picture, k);
             sent.push(k);
             true
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(sent.as_slice(), &indices);
         assert_eq!(device.ended.load(Ordering::Relaxed), frames.len() + gop.len() + indices.len());
     }
@@ -3869,9 +3873,7 @@ mod tests {
                 if k == 7 {
                     return None;
                 }
-                Some(Pending420::new(move || {
-                    Some(effectcraft_render::SurfaceLease { format, size: (16, 8), storage: Box::new(vec![k; 192]) })
-                }))
+                Some(Pending420::new(move || Some(effectcraft_render::SurfaceLease { format, size: (16, 8), storage: Box::new(vec![k; 192]) })))
             }
             fn comp_frame_resized_surface(
                 &self,
@@ -4645,10 +4647,8 @@ mod tests {
         let contents = shape.props.sub_mut("contents").unwrap();
         contents.children.push(rect.into());
         contents.children.push(fill.into());
-        shape.props.prop_mut("transform/opacity").unwrap().keys = [(3, 100.0), (4, 0.0), (5, 100.0)]
-            .into_iter()
-            .map(|(k, v)| Keyframe::new(rate.tick_of(k), Value::Scalar(v)))
-            .collect();
+        shape.props.prop_mut("transform/opacity").unwrap().keys =
+            [(3, 100.0), (4, 0.0), (5, 100.0)].into_iter().map(|(k, v)| Keyframe::new(rate.tick_of(k), Value::Scalar(v))).collect();
         comp.layers.push(shape);
         let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
         let job = Job {

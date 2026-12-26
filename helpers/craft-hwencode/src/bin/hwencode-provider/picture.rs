@@ -1,10 +1,10 @@
 //! Tight planar Y, U, V or pipe-ready NV12/P010LE in the same exchange slots.
 //! Strides and offsets are in bytes.
+#[cfg(windows)]
+use super::windows::FileExt;
 use std::fs::File;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
-#[cfg(windows)]
-use super::windows::FileExt;
 
 use super::{Input, Open, Region, Result, Surface, invalid};
 
@@ -104,8 +104,8 @@ fn pack(y: &mut [u8], chroma: &[u8], uv: &mut [u8], ten: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::{Plane, Request};
+    use super::*;
     use serde_json::json;
 
     #[test]
@@ -127,10 +127,7 @@ mod tests {
     fn mixed_slots_preserve_pipe_bytes_and_reject_bad_surfaces() -> Result<()> {
         let path = std::env::temp_dir().join(format!("hwencode-slots-{}", std::process::id()));
         let file = File::create_new(&path)?;
-        for (profile, depth, layout, wrong) in [
-            ("main", 8, "nv12", Surface::P010le),
-            ("main10", 10, "p010le", Surface::Nv12),
-        ] {
+        for (profile, depth, layout, wrong) in [("main", 8, "nv12", Surface::P010le), ("main10", 10, "p010le", Surface::Nv12)] {
             let ten = depth == 10;
             let stride = if ten { 256u32 } else { 128 };
             let y = u64::from(stride) * 128;
@@ -144,12 +141,16 @@ mod tests {
                     {"in":{"offset":0,"len":len},"out":{"offset":len,"len":4096}},
                     {"in":{"offset":at,"len":len},"out":{"offset":at+len,"len":4096}}
                 ]
-            })).unwrap();
+            }))
+            .unwrap();
             file.set_len(at * 2)?;
             plan.validate("qsv", file.metadata()?.len())?;
             let Request::Surface { slot, layout, .. } = serde_json::from_value(json!({
                 "op":"encode.surface","job":1,"frame":0,"slot":1,"layout":layout
-            })).unwrap() else { panic!("expected surface") };
+            }))
+            .unwrap() else {
+                panic!("expected surface")
+            };
             let planes = [
                 Plane { offset: 0, stride, size: [128, 128], len: y },
                 Plane { offset: y, stride: stride / 2, size: [64, 64], len: y / 4 },
