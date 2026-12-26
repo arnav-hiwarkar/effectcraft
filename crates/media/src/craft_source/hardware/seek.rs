@@ -87,6 +87,13 @@ impl Route {
         });
     }
 
+    pub(super) fn lookup(&mut self, target: usize, pool: bool) -> Option<(Arc<VideoFrame>, bool)> {
+        if pool {
+            self.scrub.observe(target);
+        }
+        self.cached(target)
+    }
+
     pub(super) fn cached(&mut self, target: usize) -> Option<(Arc<VideoFrame>, bool)> {
         if let Some(i) = target.checked_sub(self.first)
             && let Some(hit) = self.frames.get(i).cloned()
@@ -119,9 +126,10 @@ impl Route {
     // Called on a demand miss after the old prediction has been retired.
     pub(super) fn demand(&mut self, format: Format, track: &Track, target: usize, room: usize, slots: usize, transfer: Transfer) -> Option<Batch> {
         let pool = matches!(transfer, Transfer::PooledSurface);
-        let reverse = pool && !self.frames.is_empty() && target + 1 == self.first;
+        let stride = pool && self.scrub.reverse_stride(format, room, slots);
+        let reverse = pool && !self.frames.is_empty() && target < self.first && (target + 1 == self.first || stride);
         let batch = if reverse {
-            let sustained = self.descending && self.used.count_ones() as usize == self.frames.len();
+            let sustained = stride || (self.descending && self.used.count_ones() as usize == self.frames.len());
             Batch::reverse(format, track, target, room, slots, sustained)?
         } else {
             let keep = if pool && self.scattered(target) { slots.min(1) } else { slots };
@@ -337,6 +345,36 @@ mod tests {
             check(track, target, &frame);
         }
         assert!(hits > track.samples.len() / 2);
+    }
+
+    #[test]
+    fn reverse_retime_groups_skipped_pictures_and_a_turn_resumes_forward_reads() {
+        let movie = generated_h264_movie(96, 1, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        let mut starts = 0;
+        let mut requests = 0;
+        for target in (0..96).rev().step_by(2) {
+            requests += 1;
+            let frame = if let Some((hit, predict)) = route.lookup(target, true) {
+                assert!(!predict);
+                hit
+            } else {
+                starts += 1;
+                let batch = route.demand(format, track, target, 4 * WINDOW_LIMIT, 64, Transfer::PooledSurface).unwrap();
+                publish(&mut route, track, batch, target)
+            };
+            check(track, target, &frame);
+            let (held, predict) = route.lookup(target, true).unwrap();
+            assert!(!predict && Arc::ptr_eq(&held, &frame));
+        }
+        assert!(starts * 10 <= requests);
+        assert!(route.lookup(50, true).is_none());
+        let turn = route.demand(format, track, 50, WINDOW_LIMIT, 64, Transfer::PooledSurface).unwrap();
+        assert_eq!(turn.download, 50);
+        assert!(turn.end > 51);
     }
 
     #[test]

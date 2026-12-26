@@ -3,6 +3,7 @@
 mod output;
 mod prefetch;
 mod process;
+mod scrub;
 mod seek;
 
 use std::io::{self, Cursor};
@@ -302,6 +303,7 @@ pub(super) struct Route {
     ready: Option<(Format, Arc<process::Install>)>,
     pending: Option<prefetch::Pending>,
     parked: Vec<seek::Window>,
+    scrub: scrub::Scrub,
     forward: bool,
     descending: bool,
     first: usize,
@@ -311,6 +313,7 @@ pub(super) struct Route {
 
 impl Route {
     pub(super) fn clear(&mut self) {
+        self.scrub = scrub::Scrub::default();
         self.parked.clear();
         self.clear_active();
     }
@@ -374,7 +377,7 @@ impl Route {
             self.clear();
             return Err(MediaError::Cancelled);
         }
-        if let Some((hit, predict)) = self.cached(target) {
+        if let Some((hit, predict)) = self.lookup(target, install.pool) {
             stats::hit();
             if predict
                 && install.prefetch()
