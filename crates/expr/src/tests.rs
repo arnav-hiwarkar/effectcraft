@@ -11,6 +11,7 @@ use effectcraft_project::{Comp, Expression, GroupKind, ItemId, ItemKind, Layer, 
 use effectcraft_render::{EvalCtx, NoFootage, RenderOpts, Renderer};
 use effectcraft_time::{FrameRate, Tick};
 
+use crate::sample::Samples;
 use crate::{Expressions, check_syntax, eval_property, eval_standalone};
 
 const ROT: &str = "transform/rotation";
@@ -1850,11 +1851,7 @@ fn source_rect_at_time() {
     assert!((s[0] + 31.0).abs() < 2.0 && (s[1] + 16.0).abs() < 2.0 && (s[2] - 62.0).abs() < 3.0, "{s:?}");
 }
 
-#[test]
-fn source_dimensions_follow_media_replacement() {
-    let mut p = Project::default();
-    let comp = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
-    let cid = p.add_item("Main", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+fn replacement_clip(p: &mut Project, comp: &Comp) -> (Layer, ItemId) {
     let footage = |p: &mut Project, name: &str, width, height| {
         p.add_item(
             name,
@@ -1870,9 +1867,17 @@ fn source_dimensions_follow_media_replacement() {
             }),
         )
     };
-    let original = footage(&mut p, "original.png", 100, 80);
-    let replacement = footage(&mut p, "replacement.png", 30, 40);
-    let mut l = build::layer(&mut p, &comp, "Clip", LayerSource::Footage { item: original }, (100, 80), None);
+    let original = footage(p, "original.png", 100, 80);
+    let replacement = footage(p, "replacement.png", 30, 40);
+    (build::layer(p, comp, "Clip", LayerSource::Footage { item: original }, (100, 80), None), replacement)
+}
+
+#[test]
+fn source_dimensions_follow_media_replacement() {
+    let mut p = Project::default();
+    let comp = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    let cid = p.add_item("Main", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+    let (mut l, replacement) = replacement_clip(&mut p, &comp);
     l.props.prop_mut(ROT).unwrap().expr =
         Some(Expression { text: "thisLayer.width + thisLayer.height + thisLayer.source.width + sourceRectAtTime().width".into(), enabled: true });
     let lid = l.id;
@@ -1892,6 +1897,134 @@ fn source_dimensions_follow_media_replacement() {
         reads: None,
     };
     assert_eq!(ctx.value(l, l.props.prop(ROT).unwrap()), Value::Scalar(130.0));
+}
+
+const SELECTOR_AMOUNT: &str = "text/animators/#1/selectors/#2/amount";
+
+fn opacity_selector(f: &mut Fx, expression: &str) {
+    let animator = group_push(&mut f.p, |ids| {
+        let mut props = build::text_anim_props(ids, "opacity", false);
+        for p in &mut props {
+            p.value = Value::Scalar(0.0);
+        }
+        let mut animator = build::text_animator(ids, "Animator 1", props);
+        let selector = build::expression_selector(ids, "Expression Selector 1");
+        animator.sub_mut("selectors").unwrap().children.push(selector.into());
+        animator
+    });
+    f.layer_mut(f.title).props.group_mut("text/animators").unwrap().children.push(animator.into());
+    f.set_expr(f.title, SELECTOR_AMOUNT, expression);
+}
+
+#[test]
+fn selector_cache_distinguishes_sibling_media_read_only_after_the_first_character() {
+    let mut f = fx();
+    let comp = f.p.comp(f.cid).unwrap().clone();
+    let (clip, replacement) = replacement_clip(&mut f.p, &comp);
+    let media = [effectcraft_render::MediaOverride::new(clip.id, replacement)];
+    f.p.comp_mut(f.cid).unwrap().layers.push(clip);
+    opacity_selector(&mut f, "textIndex == 1 ? 0 : thisComp.layer('Clip').source.width");
+    let spec = effectcraft_effects::find("ec.channel.setmatte").unwrap();
+    let mut matte = group_push(&mut f.p, |ids| effectcraft_effects::instantiate(spec, ids, spec.name, [20.0, 20.0]));
+    matte.prop_mut("takeMatteFromLayer").unwrap().value = Value::Layer(Some(f.title.0));
+    f.layer_mut(f.a).props.sub_mut("effects").unwrap().children.push(matte.into());
+    let c = f.p.comp(f.cid).unwrap();
+    let title = c.layer(f.title).unwrap();
+    let base = EvalCtx { expr: Some(&Expressions), ..EvalCtx::new(&f.p, f.cid, c, Tick::ZERO) };
+    let swapped = EvalCtx { media_overrides: &media, ..base };
+    let amount = title.props.prop(SELECTOR_AMOUNT).unwrap();
+    assert_eq!(base.value(title, amount), swapped.value(title, amount));
+    // A hit on the effect owner would bypass even a correctly keyed text layer.
+    let owner = c.layer(f.a).unwrap();
+    let key = |ctx: &EvalCtx<'_>| effectcraft_render::cache::layer_key(ctx, owner, 1.0, false, false).unwrap();
+    assert_ne!(key(&base), key(&swapped));
+
+    for input in [false, true] {
+        let draw = |r: &Renderer<'_>, ctx: &EvalCtx<'_>| {
+            if input { r.layer_input(ctx, title, 0).unwrap() } else { r.layer_content(ctx, title).unwrap() }
+        };
+        let cache = effectcraft_render::LayerCache::default();
+        let mut r = Renderer::new(&f.p, &NoFootage, RenderOpts::default());
+        r.expr = Some(&Expressions);
+        let first = draw(&r, &base);
+        let second = draw(&r, &swapped);
+        assert!(first.img.data != second.img.data, "later glyphs must respond to the replacement");
+
+        r.cache = Some(&cache);
+        let original = draw(&r, &base);
+        assert!(original.img.data == first.img.data);
+        assert!(draw(&r, &swapped).img.data == second.img.data, "stale selector pixels, input={input}");
+        assert!(std::sync::Arc::ptr_eq(&original, &draw(&r, &base)), "the original instance should still hit");
+    }
+}
+
+#[test]
+fn selector_can_see_two_comp_times_during_one_stretched_layer_tick() {
+    use effectcraft_render::ExprHost;
+
+    let mut f = fx();
+    opacity_selector(&mut f, "textIndex > 1 && time > 0 ? 100 : 0");
+    f.layer_mut(f.title).stretch = 200.0;
+    let c = f.p.comp(f.cid).unwrap();
+    let title = c.layer(f.title).unwrap();
+    let amount = title.props.prop(SELECTOR_AMOUNT).unwrap();
+    let first = EvalCtx { expr: Some(&Expressions), ..EvalCtx::new(&f.p, f.cid, c, Tick::ZERO) };
+    let next = first.at(Tick(1));
+    assert_eq!(title.layer_time(first.time), title.layer_time(next.time));
+    assert_eq!(first.value(title, amount), next.value(title, amount));
+    let second = |ctx: &EvalCtx<'_>| Expressions.eval_text_selector(ctx, title, amount, 1, 5, [100.0; 3]).unwrap();
+    assert_ne!(second(&first), second(&next));
+    let key = |ctx: &EvalCtx<'_>| effectcraft_render::cache::layer_key(ctx, title, 1.0, false, false).unwrap();
+    assert_ne!(key(&first), key(&next));
+}
+
+#[test]
+fn collapsed_titles_keep_distinct_selector_histories_at_the_same_current_value() {
+    use effectcraft_project::essential::{self, EgControl, EgKind, EssentialGraphics};
+
+    let mut f = fx();
+    opacity_selector(&mut f, "textIndex == 1 ? 0 : thisComp.layer('A').transform.opacity.valueAtTime(0)");
+    let inner = f.p.comp_mut(f.cid).unwrap();
+    inner.layers.retain(|l| l.id == f.a || l.id == f.title);
+    let a = inner.layer_mut(f.a).unwrap();
+    a.switches.video = false;
+    let prop = a.props.prop(OPA).unwrap().uid;
+    inner.essential = Some(EssentialGraphics {
+        controls: vec![EgControl {
+            id: 1,
+            name: "Opacity".into(),
+            kind: EgKind::Property { layer: f.a, prop, links: vec![] },
+            as_type: None,
+        }],
+        ..Default::default()
+    });
+
+    // Side by side on transparent, odd-sized output. Both controls end at 50%.
+    let mut outer = Comp::new(401, 101, FrameRate::FPS_30, secs(2.0));
+    for (x, start) in [(100.0, 0.0), (300.0, 100.0)] {
+        let mut copy = build::layer(&mut f.p, &outer, "Copy", LayerSource::Comp { item: f.cid }, (200, 100), None);
+        copy.switches.collapse = true;
+        copy.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([100.0, 50.0, 0.0]);
+        copy.props.prop_mut(POS).unwrap().value = Value::Vec3([x, 50.0, 0.0]);
+        let group = group_push(&mut f.p, |ids| {
+            let mut control = ids.prop(&essential::match_id(1), "Opacity", Value::Scalar(50.0));
+            control.keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(start)), Keyframe::new(secs(1.0), Value::Scalar(50.0))];
+            let mut group = ids.group(essential::GROUP, "Essential Properties");
+            group.kind = GroupKind::Essential { overridden: vec![control.uid] };
+            group.children.push(control.into());
+            group
+        });
+        copy.props.children.push(group.into());
+        outer.layers.push(copy);
+    }
+    let id = f.p.add_item("Outer", Label::Sandstone, None, ItemKind::Comp(outer.into()));
+    let cache = effectcraft_render::LayerCache::default();
+    let mut r = Renderer::new(&f.p, &NoFootage, RenderOpts::default());
+    r.expr = Some(&Expressions);
+    let expected = r.comp_frame(id, secs(1.0));
+    assert!(expected.data.chunks_exact(401).any(|row| row[..200] != row[200..400]), "different histories must change the glyphs");
+    r.cache = Some(&cache);
+    assert!(r.comp_frame(id, secs(1.0)).data == expected.data, "one copy reused the other's history");
 }
 
 // ---- colour -----------------------------------------------------------------------------------
@@ -2164,6 +2297,65 @@ fn sample_image_reads_rendered_pixels() {
     assert_close!(f.num(&code("thisComp.layer(\"B\").sampleImage([-50, -50])"), 0.0), 0.0);
 }
 
+#[test]
+fn sample_image_sees_an_edit_outside_the_sampled_layer() {
+    let mut f = fx();
+    let mask = f.layer_mut(f.a).props.sub_mut("masks").unwrap().children[0].as_group_mut().unwrap();
+    mask.prop_mut("opacity").unwrap().expr = Some(Expression { text: "thisComp.layer('B').transform.opacity".into(), enabled: true });
+    f.set_expr(f.b, ROT, "thisComp.layer('A').sampleImage([10, 10])[3]");
+    for opacity in [100.0, 0.0, 100.0] {
+        f.layer_mut(f.b).props.prop_mut(OPA).unwrap().value = Value::Scalar(opacity);
+        let alpha = eval_property(&f.p, f.cid, f.b, ROT, 0.0).unwrap().as_f64();
+        assert_close!(alpha, opacity / 100.0);
+    }
+}
+
+#[test]
+fn sample_image_shares_a_decode_across_points_but_follows_each_instances_media() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Clip {
+        replacement: ItemId,
+        calls: AtomicUsize,
+    }
+    impl effectcraft_render::FootageSource for Clip {
+        fn frame(&self, item: ItemId, f: &effectcraft_project::Footage, _: Tick) -> Option<Arc<effectcraft_render::Image>> {
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                return None;
+            }
+            let mut img = effectcraft_render::Image::new(f.width, f.height);
+            img.data.fill(if item == self.replacement { [0.0, 0.0, 1.0, 1.0] } else { [1.0, 0.0, 0.0, 1.0] });
+            Some(Arc::new(img))
+        }
+        fn recording(&self, _: &effectcraft_render::reads::ReadLog, f: &mut dyn FnMut()) {
+            f();
+        }
+    }
+
+    let mut f = fx();
+    let comp = f.p.comp(f.cid).unwrap().clone();
+    let (clip, replacement) = replacement_clip(&mut f.p, &comp);
+    let media = [effectcraft_render::MediaOverride::new(clip.id, replacement)];
+    f.p.comp_mut(f.cid).unwrap().layers.push(clip);
+    for post in ["true", "false"] {
+        let source = Clip { replacement, calls: AtomicUsize::new(0) };
+        let script = format!("var c = thisComp.layer('Clip'); c.sampleImage([3,3],[0.5,0.5],{post})[0] + c.sampleImage([6,6],[0.5,0.5],{post})[0]");
+        f.set_expr(f.a, ROT, &script);
+        let c = f.p.comp(f.cid).unwrap();
+        let a = c.layer(f.a).unwrap();
+        let base = EvalCtx { expr: Some(&Expressions), footage: Some(&source), ..EvalCtx::new(&f.p, f.cid, c, Tick::ZERO) };
+        let swapped = EvalCtx { media_overrides: &media, ..base };
+        // The first point's decode fails. The second point must try again.
+        assert_close!(base.value(a, a.props.prop(ROT).unwrap()).as_f64(), 1.0);
+        for (ctx, red) in [(base, 2.0), (swapped, 0.0), (base, 2.0)] {
+            let before = source.calls.load(Ordering::Relaxed);
+            assert_close!(ctx.value(a, a.props.prop(ROT).unwrap()).as_f64(), red);
+            assert_eq!(source.calls.load(Ordering::Relaxed) - before, 1, "two points share a single picture");
+        }
+    }
+}
+
 /// Looking for a cycle in a project that may be taken back leaves no sampled pixels behind, though
 /// they depend on more than the sampled layer (here on how many layers there are).
 #[test]
@@ -2202,8 +2394,9 @@ fn sample_image_maps_shape_points_into_composition_effect_pixels() {
         let comp = f.p.comp(f.cid).unwrap();
         let layer = comp.layer(f.shape).unwrap();
         let ctx = EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO);
-        let post = crate::sample::sample_image(ctx, f.cid, layer, [0.0; 2], [0.5; 2], true, 0.0).unwrap();
-        let source = crate::sample::sample_image(ctx, f.cid, layer, [0.0; 2], [0.5; 2], false, 0.0).unwrap();
+        let mut pixels = Samples::default();
+        let post = pixels.sample_image(ctx, f.cid, layer, ([0.0; 2], [0.5; 2]), true, 0.0).unwrap();
+        let source = pixels.sample_image(ctx, f.cid, layer, ([0.0; 2], [0.5; 2]), false, 0.0).unwrap();
         assert!(source[0] > 0.99 && source[1] < 0.01 && source[3] > 0.99, "bare shape source {source:?}");
         assert!(post[3] > 0.99);
         samples.push(post[0]);
@@ -2218,7 +2411,7 @@ fn sample_image_maps_shape_points_into_composition_effect_pixels() {
         let comp = f.p.comp(f.cid).unwrap();
         let layer = comp.layer(f.shape).unwrap();
         let ctx = EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO);
-        parented.push(crate::sample::sample_image(ctx, f.cid, layer, [0.0; 2], [0.5; 2], true, 0.0).unwrap()[0]);
+        parented.push(Samples::default().sample_image(ctx, f.cid, layer, ([0.0; 2], [0.5; 2]), true, 0.0).unwrap()[0]);
     }
     assert!(parented[1] > parented[0] + 0.2, "moving a parent invalidates the sampled pixels: {parented:?}");
 }
@@ -2235,7 +2428,8 @@ fn sample_image_invalidates_shape_pixels_when_composition_pixel_aspect_changes()
     layer.props.prop_mut(POS).unwrap().value = Value::Vec3([160.0, 50.0, 0.0]);
     let sample = |f: &Fx| {
         let comp = f.p.comp(f.cid).unwrap();
-        crate::sample::sample_image(EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO), f.cid, comp.layer(f.shape).unwrap(), [20.0, 0.0], [0.5; 2], true, 0.0).unwrap()
+        let ctx = EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO);
+        Samples::default().sample_image(ctx, f.cid, comp.layer(f.shape).unwrap(), ([20.0, 0.0], [0.5; 2]), true, 0.0).unwrap()
     };
     let square = sample(&f);
     assert_eq!(sample(&f), square, "an unchanged composition keeps its sampled result");
@@ -2246,7 +2440,7 @@ fn sample_image_invalidates_shape_pixels_when_composition_pixel_aspect_changes()
 }
 
 /// The footage `sampleImage` renders is a file the evaluating render read (#3184): it is noted in
-/// the render's log, also when the sampled buffer comes from the per-thread cache.
+/// the render's log, also when the sampled buffer comes from the same evaluation’s cache.
 #[test]
 fn sample_image_notes_the_files_it_reads() {
     use effectcraft_render::reads::{FileStamp, ReadFile, ReadLog};
@@ -2271,10 +2465,11 @@ fn sample_image_notes_the_files_it_reads() {
     let layer = build::layer(&mut p, &comp, "Clip", LayerSource::Footage { item }, (8, 8), None);
     let cid = p.add_item("C", Label::Sandstone, None, ItemKind::Comp(comp.into()));
     let c = p.comp(cid).unwrap();
+    let mut pixels = Samples::default();
     for pass in ["rendered", "cached"] {
         let log = ReadLog::new();
         let ctx = EvalCtx { footage: Some(&Clip), reads: Some(&log), ..EvalCtx::new(&p, cid, c, Tick::ZERO) };
-        let px = crate::sample::sample_image(ctx, cid, &layer, [4.0, 4.0], [0.5, 0.5], false, 0.0).unwrap();
+        let px = pixels.sample_image(ctx, cid, &layer, ([4.0, 4.0], [0.5, 0.5]), false, 0.0).unwrap();
         assert!((px[0] - 0.5).abs() < 1e-3 && px[3] > 0.99, "{pass}: {px:?}");
         let files = log.into_files();
         assert_eq!(files.files().iter().map(|f| &*f.path).collect::<Vec<_>>(), ["/clip.png"], "{pass}");
@@ -2924,7 +3119,7 @@ fn sample_image_reads_3d_shape_behind_camera_before_and_after_effects() {
     let layer = &comp.layers[0];
     let ctx = EvalCtx::new(&p, cid, comp, Tick::ZERO);
     for post in [false, true] {
-        let pixel = crate::sample::sample_image(ctx, cid, layer, [0.0, 0.0], [0.5, 0.5], post, 0.0).unwrap();
+        let pixel = Samples::default().sample_image(ctx, cid, layer, ([0.0, 0.0], [0.5, 0.5]), post, 0.0).unwrap();
         assert!(pixel[0] > 0.99 && pixel[3] > 0.99, "postEffect={post}: {pixel:?}");
     }
 }
