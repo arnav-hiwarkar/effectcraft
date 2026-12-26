@@ -456,6 +456,9 @@ fn main10_job(h: &mut VideoHelper) -> Result<bool, VideoError> {
             }
             v[last] = good;
         }
+        if h.no_input_dispatched(job) != (frame == 0) {
+            return Ok(false);
+        }
         h.submit10(job, &y, &u, &v)?;
         expected.push(y.into_iter().chain(u).chain(v).flat_map(u16::to_le_bytes).collect::<Vec<_>>());
     }
@@ -493,6 +496,9 @@ fn mixed_surfaces(h: &mut VideoHelper, ten: bool) -> Result<bool, VideoError> {
         }
     }
 
+    if !h.no_input_dispatched(job) || h.no_input_dispatched(planar.job) {
+        return Ok(false);
+    }
     // Every pair must be in flight together. Swap which slot carries a surface,
     // then end on a surface so its packet has to come through the flush region.
     let mut want = Vec::new();
@@ -516,6 +522,10 @@ fn mixed_surfaces(h: &mut VideoHelper, ten: bool) -> Result<bool, VideoError> {
                 (0..len).map(|i| (i as u8).wrapping_add(frame)).collect()
             };
             h.submit_surface(job, &bytes)?;
+            // The first reply waits for the next request. Dispatch alone commits.
+            if h.no_input_dispatched(job) {
+                return Ok(false);
+            }
             want.push(bytes);
         }
     }

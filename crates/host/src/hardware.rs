@@ -593,6 +593,9 @@ impl HardwareJob for Job<'_> {
     fn uses_hardware_api(&self) -> bool {
         self.opened.hardware
     }
+    fn no_input_dispatched(&self) -> bool {
+        self.helper.no_input_dispatched(self.opened.job)
+    }
     fn quality_point(&self) -> Option<(&'static str, u16)> {
         self.opened.vt_quality_permille.map(|q| ("VT quality", q))
     }
