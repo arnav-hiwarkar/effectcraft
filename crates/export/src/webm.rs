@@ -9,7 +9,7 @@
 //! frames every two seconds, inter frames between them: SimpleBlocks carry the key flag, inter
 //! BlockGroups a ReferenceBlock; the alpha stream's key frames line up with the colour stream's),
 //! Opus from `craft_audio::opus::Encoder` (SILK / hybrid / CELT, 48 kHz, 20 ms packets,
-//! `CodecDelay` = pre-skip). WAV (RIFF, PCM or IEEE float; RF64 past 4 GiB) and AIFF (big-endian
+//! `CodecDelay` = pre-skip, final packet trimmed with `DiscardPadding`). WAV (RIFF, PCM or IEEE float; RF64 past 4 GiB) and AIFF (big-endian
 //! PCM, 80-bit extended sample rate; AIFF-C `fl32` for float; an error past 4 GiB, which AIFF
 //! cannot hold) follow their published file layouts.
 
@@ -20,7 +20,7 @@ use craft_audio::pcm_export;
 use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{AudioFormat, Channels, OPUS_RATE};
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes, rgba_to_yuv420_mean};
-use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
+use effectcraft_time::{FrameRate, Tick};
 
 use crate::encode::{Codes, Input, Pixels, mix, output_codes, pcm_bytes, planes_mismatch, priors};
 use crate::kept::{Runs, Stream, StreamPlan};
@@ -103,22 +103,32 @@ struct Frame {
     prev_ms: Option<i64>,
     data: Vec<u8>,
     alpha: Option<Vec<u8>>,
+    discard_ns: u32,
 }
 
 impl Frame {
     fn packet(&self) -> Packet<'_> {
-        Packet { ms: self.ms, track: self.track, key: self.key, prev_ms: self.prev_ms, data: &self.data, alpha: self.alpha.as_deref() }
+        Packet { ms: self.ms, track: self.track, key: self.key, prev_ms: self.prev_ms, data: &self.data, alpha: self.alpha.as_deref(), discard_ns: self.discard_ns }
     }
 }
 
 /// The Opus encoder of a WebM output: the module's channel count, bitrate and application.
 pub(crate) fn opus_encoder(job: &Cx) -> Result<opus::Encoder> {
-    let channels = if job.output.audio_channels == 1 { 1 } else { 2 };
+    let channels = job.output.audio_channels;
+    let kbps = job.output.opus_bitrate_kbps;
+    if !(1..=2).contains(&channels) {
+        return Err(ExportError::Unsupported(format!("Opus requires mono or stereo, got {channels} channels")));
+    }
+    // The encoder otherwise silently raises a stereo target below 12 kbps.
+    let min = 6 * u32::from(channels);
+    if !(min..=510).contains(&kbps) {
+        return Err(ExportError::Unsupported(format!("Opus at {channels} channels requires {min}–510 kbps, got {kbps} kbps")));
+    }
     let app = match job.output.opus_application {
         effectcraft_project::render_queue::OpusApplication::Audio => opus::Application::Audio,
         effectcraft_project::render_queue::OpusApplication::Voip => opus::Application::Voip,
     };
-    opus::Encoder::with_application(channels, job.output.opus_bitrate_kbps.clamp(6, 510) * 1000, app).map_err(opus_error)
+    opus::Encoder::with_application(channels, kbps * 1000, app).map_err(opus_error)
 }
 
 /// An Opus encoder error as an export error.
@@ -191,11 +201,12 @@ pub(crate) fn webm_head(duration_ms: f64, video: &[u8], audio: &OpusTrack) -> (V
         el_uint(&mut a, 0x9C, 0);
         el_str(&mut a, 0x86, "A_OPUS");
         el(&mut a, 0x63A2, &o.opus_head());
-        el_uint(&mut a, 0x56AA, o.pre_skip() as u64 * 1_000_000_000 / OPUS_RATE as u64);
+        el_uint(&mut a, 0x56AA, u64::from(opus_ns(usize::from(o.pre_skip()))));
         el_uint(&mut a, 0x56BB, 80_000_000);
+        el_uint(&mut a, 0x23E383, u64::from(opus_ns(opus::Encoder::FRAME_SIZE)));
         let mut au = vec![];
         el_float(&mut au, 0xB5, OPUS_RATE as f64);
-        el_uint(&mut au, 0x9F, audio.channels as u64);
+        el_uint(&mut au, 0x9F, u64::from(o.channels()));
         el(&mut a, 0xE1, &au);
         el(&mut tracks, TRACK_ENTRY, &a);
     }
@@ -213,43 +224,89 @@ pub(crate) fn finish_segment(job: &Cx, mut file: crate::out::Out<'_>, size_pos: 
     })
 }
 
+/// Round once to the closest nanosecond. Both the codec delay and the discard
+/// are shorter than a packet, so a positive signed four-byte EBML value fits.
+fn opus_ns(samples: usize) -> u32 {
+    let rate = u64::from(OPUS_RATE);
+    ((samples as u64 * 1_000_000_000 + rate / 2) / rate) as u32
+}
+
 pub(crate) struct OpusTrack {
     enc: Option<opus::Encoder>,
-    channels: usize,
     cursor: i64,
+    end: i64,
     pcm: Vec<f32>,
     packets: u64,
 }
 
 impl OpusTrack {
-    pub(crate) fn new(job: &Cx, with_audio: bool, start: Tick) -> Result<OpusTrack> {
-        let channels = if job.output.audio_channels == 1 { 1usize } else { 2 };
-        let enc = with_audio.then(|| opus_encoder(job)).transpose()?;
-        Ok(OpusTrack { enc, channels, cursor: start.to_units_floor(OPUS_RATE as i64), pcm: vec![], packets: 0 })
+    pub(crate) fn new(job: &Cx, start: Tick, end: Tick) -> Result<Self> {
+        // A saved PCM preference is inactive for Opus. Its mixer, OpusHead and
+        // SamplingFrequency all use the codec's 48 kHz clock.
+        let cursor = start.to_units_floor(i64::from(OPUS_RATE));
+        let end = end.to_units_floor(i64::from(OPUS_RATE));
+        let enc = (end > cursor && wants_audio(job)).then(|| opus_encoder(job)).transpose()?;
+        Ok(Self { enc, cursor, end, pcm: vec![], packets: 0 })
     }
 
-    pub(crate) fn until(&mut self, job: &Cx, until: Tick, finish: bool, mut push: impl FnMut(i64, Vec<u8>)) -> Result<()> {
+    pub(crate) fn enabled(&self) -> bool {
+        self.enc.is_some()
+    }
+
+    /// Called before mixing. Duration is a float in Segment ticks, so preserve
+    /// fractional milliseconds and include a longer off-grid audio selection.
+    pub(crate) fn duration_ms(&self, rate: FrameRate, total: u64) -> f64 {
+        let video = total as f64 * 1000.0 * rate.den as f64 / rate.num as f64;
+        let audio = if self.enabled() { (self.end - self.cursor) as f64 * 1000.0 / f64::from(OPUS_RATE) } else { 0.0 };
+        video.max(audio)
+    }
+
+    pub(crate) fn until(&mut self, job: &Cx, until: Tick, finish: bool, mut push: impl FnMut(i64, Vec<u8>, u32)) -> Result<()> {
+        if !self.enabled() {
+            return Ok(());
+        }
+        let end = if finish { self.end } else { until.to_units_floor(i64::from(OPUS_RATE)).min(self.end) };
+        loop {
+            if job.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(ExportError::Cancelled);
+            }
+            // Even one very slow video frame can span hundreds of seconds.
+            if end > self.cursor {
+                let n = (end - self.cursor).min(4 * i64::from(OPUS_RATE));
+                let start = Tick::from_units(self.cursor, i64::from(OPUS_RATE));
+                self.pcm.extend(mix(job, start, n as usize, OPUS_RATE));
+                self.cursor += n;
+            }
+            let done = self.cursor >= end;
+            self.encode_ready(finish && done, &mut push)?;
+            if done {
+                return Ok(());
+            }
+        }
+    }
+
+    fn encode_ready(&mut self, finish: bool, push: &mut impl FnMut(i64, Vec<u8>, u32)) -> Result<()> {
         let Some(enc) = self.enc.as_mut() else { return Ok(()) };
-        let end = until.to_units_floor(OPUS_RATE as i64);
-        if end > self.cursor {
-            let n = (end - self.cursor) as usize;
-            let start = Tick(((self.cursor as i128 * TICKS_PER_SECOND as i128) / OPUS_RATE as i128) as i64);
-            self.pcm.extend(mix(job, start, n, OPUS_RATE));
-            self.cursor = end;
+        let channels = usize::from(enc.channels());
+        let frame = opus::Encoder::FRAME_SIZE;
+        let fs = frame * channels;
+        let mut discard_ns = 0;
+        if finish && (self.packets != 0 || !self.pcm.is_empty()) {
+            // The overlap still has to drain even when an earlier cluster consumed
+            // all PCM. Only the zeros beyond the delay belong in DiscardPadding.
+            let needed = self.pcm.len() / channels + usize::from(enc.pre_skip());
+            let coded = needed.div_ceil(frame) * frame;
+            discard_ns = opus_ns(coded - needed);
+            self.pcm.resize(coded * channels, 0.0);
         }
-        let fs = craft_audio::opus::Encoder::FRAME_SIZE * self.channels;
-        if finish && !self.pcm.is_empty() {
-            // Pad the last packet (pre-skip + padding cover the encoder delay).
-            let pad = (fs - self.pcm.len() % fs) % fs + fs;
-            self.pcm.extend(std::iter::repeat_n(0.0, pad));
-        }
-        // Packets are read in place and the encoded samples dropped once: draining each packet
-        // from the front would shift the rest of the batch's audio every 20 ms.
-        for packet in self.pcm.chunks_exact(fs) {
-            push(self.packets as i64 * 20, enc.encode_float(packet).map_err(opus_error)?);
+        let count = self.pcm.len() / fs;
+        for (i, packet) in self.pcm.chunks_exact(fs).enumerate() {
+            let ms = (self.packets * frame as u64 * 1000 / u64::from(OPUS_RATE)) as i64;
+            let trim = if i + 1 == count { discard_ns } else { 0 };
+            push(ms, enc.encode_float(packet).map_err(opus_error)?, trim);
             self.packets += 1;
         }
-        self.pcm.drain(..self.pcm.len() / fs * fs);
+        self.pcm.drain(..count * fs);
         Ok(())
     }
 }
@@ -303,12 +360,12 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         })
     };
     let mut gops = new_gops(0..st.total)?;
-    let with_audio = wants_audio(job);
     let (span_start, span_end) = job.settings.span(comp);
-    let mut audio = OpusTrack::new(job, with_audio, span_start)?;
+    let mut audio = OpusTrack::new(job, span_start, span_end)?;
+    let with_audio = audio.enabled();
     let total = st.total;
     let frame_ms = |k: u64| frame_ms(rate, k);
-    let duration_ms = frame_ms(total) as f64;
+    let duration_ms = audio.duration_ms(rate, total);
 
     let path = job.place_stream(w, h, total, rate.as_f64(), with_audio);
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
@@ -322,7 +379,9 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     let mut seg_len = head.len() as u64 - seg_start;
 
     let mut audio_until = |until: Tick, frames: &mut Vec<Frame>, finish: bool| {
-        audio.until(job, until, finish, |ms, data| frames.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None }))
+        audio.until(job, until, finish, |ms, data, discard_ns| {
+            frames.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None, discard_ns })
+        })
     };
 
     let window = crate::admission::admit(job, comp, st.total);
@@ -372,7 +431,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
                 }
                 _ => return Err(planes_mismatch()),
             };
-            Ok(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a })
+            Ok(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a, discard_ns: 0 })
         };
     let beside = Beside::shared();
     let plan = StreamPlan::vp9(&cfg, alpha, total);
@@ -401,6 +460,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
                     prev_ms: (k > 0).then(|| frame_ms(k - 1)),
                     data: std::mem::take(&mut color.data),
                     alpha: rest.first_mut().map(|a| std::mem::take(&mut a.data)),
+                    discard_ns: 0,
                 })
             });
             let frames = frames.collect();
@@ -584,6 +644,89 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opus_tail_survives_a_cluster_boundary_and_an_empty_last_mix() {
+        use craft_media::matroska::{Demuxer, open};
+        use effectcraft_project::render_queue::{AudioOutput, OpusApplication, OutputFormat, OutputModule, RenderSettings};
+        use effectcraft_project::{ItemKind, Project};
+
+        let rate = FrameRate::FPS_29_97;
+        let mut project = Project::default();
+        let comp = Comp::new(16, 16, rate, Tick::from_seconds_f64(1.0));
+        let comp = project.add_item("Audio", Default::default(), None, ItemKind::Comp(comp.into()));
+        let settings = RenderSettings::default();
+        let video = video_track("V_VP9", None, rate, 16, 16, false, Codes { matrix: 1, transfer: 1, primaries: 1 });
+        let tick = |n: usize| Tick::from_units(n as i64, i64::from(OPUS_RATE));
+        let frame = opus::Encoder::FRAME_SIZE;
+        for (channels, kbps, app) in [(1, 16, OpusApplication::Voip), (2, 192, OpusApplication::Audio)] {
+            let output = OutputModule {
+                audio: AudioOutput::On,
+                audio_channels: channels,
+                audio_sample_rate: 44_100,
+                audio_format: AudioFormat::S24,
+                opus_bitrate_kbps: kbps,
+                opus_application: app,
+                ..OutputModule::for_format(OutputFormat::WebM)
+            };
+            let job = crate::Job {
+                project: &project,
+                footage: &effectcraft_render::NoFootage,
+                expr: None,
+                accel: None,
+                comp,
+                settings: &settings,
+                output: &output,
+                path: "tail.webm",
+                sink: None,
+                nested_switches: true,
+                options: Default::default(),
+            };
+            let cx = Cx::new(&job);
+            let delay = usize::from(opus_encoder(&cx).unwrap().pre_skip());
+            let first = 17;
+            assert!(!OpusTrack::new(&cx, tick(first), tick(first) + Tick(1)).unwrap().enabled());
+            for count in [1, frame - delay - 1, frame - delay, frame - delay + 1, frame, 2 * frame + 1] {
+                let end = tick(first + count);
+                let mut audio = OpusTrack::new(&cx, tick(first), end).unwrap();
+                let (mut bytes, patch, start) = webm_head(audio.duration_ms(rate, 1), &video, &audio);
+                let mut len = bytes.len() as u64 - start;
+                for (until, finish) in [(tick(first + count.min(frame)), false), (end, true)] {
+                    let mut frames = vec![];
+                    audio.until(&cx, until, finish, |ms, data, discard_ns| {
+                        frames.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None, discard_ns })
+                    }).unwrap();
+                    if !frames.is_empty() {
+                        write_cluster(&mut bytes, &mut len, &mut frames, Frame::packet).unwrap();
+                    }
+                }
+                assert_eq!(bytes.len() as u64, start + len);
+                bytes[patch as usize..start as usize].copy_from_slice(&cluster::segment_size(len).unwrap());
+                let movie = open(bytes.as_slice()).unwrap();
+                let track = &movie.tracks[1];
+                let sound = track.audio.as_ref().unwrap();
+                assert_eq!(sound.sampling_frequency, f64::from(OPUS_RATE));
+                assert_eq!(sound.channels, u64::from(channels));
+                assert_eq!(sound.bit_depth, None);
+                let mut decoder = craft_audio::opus::Decoder::new(&track.codec_private).unwrap();
+                decoder.set_trim_pre_skip(true);
+                let packets = Demuxer::from_slice(&bytes).unwrap().map(|p| p.unwrap()).collect::<Vec<_>>();
+                assert_eq!(packets.len(), (count + delay).div_ceil(frame));
+                let mut decoded = 0;
+                for (i, packet) in packets.iter().enumerate() {
+                    assert_eq!(packet.pts_ns + track.codec_delay_ns as i64, i as i64 * 20_000_000);
+                    if i + 1 < packets.len() {
+                        assert_eq!(packet.discard_padding_ns, None);
+                    }
+                    decoded += decoder.decode(Some(&packet.data)).unwrap()[0].len();
+                }
+                let discard = packets.last().unwrap().discard_padding_ns.unwrap_or(0);
+                assert_eq!(decoded - ((discard * i64::from(OPUS_RATE) + 500_000_000) / 1_000_000_000) as usize, count);
+                let expected_ms = (1000.0 / rate.as_f64()).max(count as f64 / 48.0);
+                assert!((movie.info.duration.unwrap() - expected_ms).abs() < 1e-9);
+            }
+        }
+    }
 
     #[test]
     fn vp9_pair_reuse_requires_a_complete_match_even_outside_the_probe() {
