@@ -1,5 +1,5 @@
 // The CPU already resolved placement and track matte. One f32 per pixel,
-// tightly packed in data, with the same grid as the two cropped inputs.
+// tightly packed in data. u[1].xy and .zw locate the patch in src and aux.
 // u[0].x = blend mode, f[0] = opacity, levels, reciprocal levels.
 @compute @workgroup_size(16, 16)
 fn adjust_alpha(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -9,8 +9,8 @@ fn adjust_alpha(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let coverage = data[gid.y * u32(dims.x) + gid.x];
-    let base = textureLoad(src, p, 0);
-    let adjusted = textureLoad(aux, p, 0);
+    let base = textureLoad(src, p + vec2<i32>(P.u[1].xy), 0);
+    let adjusted = textureLoad(aux, p + vec2<i32>(P.u[1].zw), 0);
     let mode = P.u[0].x;
     let opacity = P.f[0].x;
     var result = base;

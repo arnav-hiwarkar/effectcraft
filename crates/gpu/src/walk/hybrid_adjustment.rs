@@ -48,8 +48,8 @@ fn upload_alpha(e: &Enc, mut mask: Image) -> Option<wgpu::Buffer> {
 
 fn mix(
     e: &mut Enc,
-    canvas: &GpuImage,
-    adjusted: &GpuImage,
+    (canvas, covered): (&GpuImage, PxRect),
+    (adjusted, inset): (&GpuImage, [u32; 2]),
     alpha: &wgpu::Buffer,
     mode: BlendMode,
     opacity: f32,
@@ -57,8 +57,9 @@ fn mix(
 ) -> GpuImage {
     let mut p = crate::context::Params::default();
     p.u[0][0] = ops::mode_id(mode);
+    p.u[1] = [covered.x0, covered.y0, inset[0], inset[1]];
     p.f[0] = [opacity, levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0];
-    let mut patch = e.scratch(canvas.width, canvas.height);
+    let mut patch = e.scratch(covered.x1 - covered.x0, covered.y1 - covered.y0);
     e.pixels("adjust_alpha", &p, canvas, Some(adjusted), &patch, Some(alpha));
     patch.levels = levels;
     patch
@@ -76,6 +77,12 @@ pub(super) fn draw(
     if mask.is_empty() {
         return Some(());
     }
+    // The resident GPU Alpha matte clamps before Screen, but the CPU
+    // adjustment multiplies by raw coverage. Let the CPU own overshoot.
+    if layer.blend_mode == BlendMode::Screen && mask.data.iter().any(|p| !(0.0..=1.0).contains(&p[3])) {
+        log::trace!(target: "effectcraft_gpu", "Screen coverage outside [0,1], using CPU adjustment");
+        return None;
+    }
     let (w, h) = (mask.width, mask.height);
     let (iw, ih) = (input.x1 - input.x0, input.y1 - input.y0);
     let offset = [-f64::from(input.x0), -f64::from(input.y0)];
@@ -87,19 +94,19 @@ pub(super) fn draw(
     if result_offset != offset || scale != r.opts.scale || (adjusted.width, adjusted.height) != (iw, ih) {
         return None;
     }
-    let body = if input == covered {
-        below
-    } else {
-        let (x, y) = (i64::from(covered.x0 - input.x0), i64::from(covered.y0 - input.y0));
-        adjusted = e.crop(&adjusted, x, y, w, h);
-        e.crop(&below, x, y, w, h)
-    };
+    // Read the canvas directly. With no return conversion the patch
+    // shader can also read the effect result at its halo inset.
+    let mut inset = [covered.x0 - input.x0, covered.y0 - input.y0];
     if let Some(c) = r.pipe().to_blend() {
+        if input != covered {
+            adjusted = e.crop(&adjusted, inset[0].into(), inset[1].into(), w, h);
+            inset = [0, 0];
+        }
         adjusted = ops::convert(e, &adjusted, &c);
     }
     // Only claim a rounded canvas when the exterior already has this depth.
     let levels = r.pipe().levels.filter(|&levels| canvas.levels == Some(levels));
-    let patch = mix(e, &body, &adjusted, &alpha, layer.blend_mode, opacity, levels);
+    let patch = mix(e, (canvas, covered), (&adjusted, inset), &alpha, layer.blend_mode, opacity, levels);
     e.patch_canvas(canvas, &patch, covered.x0, covered.y0);
     log::trace!(target: "effectcraft_gpu", "adjustment CPU coverage {covered:?}, GPU input {input:?} on {}x{}", canvas.width, canvas.height);
     Some(())

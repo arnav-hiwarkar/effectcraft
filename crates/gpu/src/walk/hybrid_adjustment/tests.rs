@@ -256,13 +256,17 @@ fn packed_alpha_matches_texture_mix_and_accounts_for_odd_rows() {
         assert_eq!(after.uploads - before.uploads, 1);
         assert_eq!(after.upload_bytes - before.upload_bytes, u64::from((w * h * 4).max(16)));
         let texture = g.ctx.upload_image(&mask).unwrap();
-        let canvas = g.ctx.upload_image(&Image::filled(w, h, [0.25, 0.125, 0.5, 0.75])).unwrap();
+        let backdrop = Image::filled(w, h, [0.25, 0.125, 0.5, 0.75]);
+        let canvas = g.ctx.upload_image(&backdrop).unwrap();
+        let area = PxRect { x0: 5, y0: 3, x1: 5 + w, y1: 3 + h };
+        let padded_canvas = g.ctx.upload_image(&backdrop.crop(-5, -3, w + 5, h + 3)).unwrap();
         // Dyadic inputs isolate row addressing from rounding-boundary flips.
         let mut foreground = Image::filled(w, h, [0.25, 0.5, 0.0, 0.5]);
         if h > 1 {
             foreground.set(0, h - 1, [0.0; 4]);
         }
         let adjusted = g.ctx.upload_image(&foreground).unwrap();
+        let padded_adjusted = g.ctx.upload_image(&foreground.crop(-1, -2, w + 4, h + 7)).unwrap();
         for mode in [BlendMode::Normal, BlendMode::Screen] {
             let opacity = 0.625;
             let reference = if mode == BlendMode::Normal {
@@ -276,7 +280,7 @@ fn packed_alpha_matches_texture_mix_and_accounts_for_odd_rows() {
                     Some(v) => ops::quantize(&mut enc, &reference, v),
                     None => reference.clone(),
                 };
-                let patch = mix(&mut enc, &canvas, &adjusted, &alpha, mode, opacity, levels);
+                let patch = mix(&mut enc, (&padded_canvas, area), (&padded_adjusted, [1, 2]), &alpha, mode, opacity, levels);
                 assert_eq!(patch.levels, levels);
                 let expected = enc.download(&expected).unwrap();
                 let actual = enc.download(&patch).unwrap();
@@ -285,4 +289,22 @@ fn packed_alpha_matches_texture_mix_and_accounts_for_odd_rows() {
             }
         }
     }
+}
+
+#[test]
+fn screen_overshoot_returns_the_unmodified_canvas_for_cpu_retry() {
+    let Some(g) = gpu() else { return };
+    let scene = scene(BitDepth::Bpc32, BlendMode::Screen, MatteKind::Alpha);
+    let r = Renderer::new(&scene.p, &Pattern, opts());
+    let ctx = r.eval_ctx(scene.cid, Tick::ZERO).unwrap();
+    let layer = &ctx.comp.layers[0];
+    let mut enc = Enc::new(&g.ctx);
+    let before = pattern(6, ctx.comp.width, ctx.comp.height);
+    let mut canvas = g.ctx.upload_image(&before).unwrap();
+    let area = PxRect { x0: 31, y0: 22, x1: 32, y1: 23 };
+    for k in [-0.01, 1.01, f32::NAN] {
+        let mask = Image::filled(1, 1, [k; 4]);
+        assert!(draw(&mut enc, &r, &ctx, layer, &mut canvas, 0.5, (mask, area, area)).is_none());
+    }
+    assert!(enc.download(&canvas).unwrap().data == before.data);
 }
