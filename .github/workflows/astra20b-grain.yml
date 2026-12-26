@@ -46,20 +46,26 @@ jobs:
   admission:
     if: github.repository == 'arnav-hiwarkar/effectcraft'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 105
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - run: sudo apt-get update -qq && sudo apt-get install -qy libasound2-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev svt-av1 ffmpeg
-      - run: cargo test -p effectcraft-export -p effectcraft-host --lib film_grain
+      - name: Run export and host admission tests
+        run: |
+          # The cold runner timed out optimizing dependencies. Keep the
+          # workspace's explicit per-crate settings for codecs and scripts.
+          cargo --config 'profile.dev.package."*".opt-level=0' test -p effectcraft-export -p effectcraft-host --lib film_grain
       - name: Export a demo through the pinned recipe and reject silent fallback
         run: |
           exe=$(command -v SvtAv1EncApp)
           pin=$(sha256sum "$exe" | cut -d' ' -f1)
-          cargo run -p effectcraft-cli -- render --demo --comp "EffectCraft Intro" --format av1 --out demo.mp4 \
+          cargo --config 'profile.dev.package."*".opt-level=0' run -p effectcraft-cli -- render --demo --comp "EffectCraft Intro" --format av1 --out demo.mp4 \
             --start 0 --end 0.5 --resolution half --rate-control bitrate --bitrate 1200 --keyint 8 \
             --video-helper "svt-av1-grain8@sha256:$pin=$exe" --json | tee receipt.json
           grep -F "denoise + film grain 8 requested" receipt.json
