@@ -299,6 +299,7 @@ pub(super) struct Route {
     pending: Option<prefetch::Pending>,
     parked: seek::Window,
     forward: bool,
+    descending: bool,
     first: usize,
     used: u64,
     frames: Vec<Arc<VideoFrame>>,
@@ -317,6 +318,7 @@ impl Route {
         stats::evicted(self.frames.len() as u64);
         self.pending = None;
         self.frames.clear();
+        self.descending = false;
         self.used = 0;
     }
 
@@ -324,6 +326,11 @@ impl Route {
     // Holds are harmless. A backward hit or skipped index disarms this run.
     fn record_hit(&mut self, i: usize) -> bool {
         let seen = self.used.count_ones() as usize;
+        if self.descending {
+            // In a reverse run the used bits form a contiguous suffix.
+            let last = self.frames.len() - seen;
+            self.descending = i == last || i + 1 == last;
+        }
         if i == seen && self.forward {
             self.used |= 1u64 << i;
             return i + 1 == (self.frames.len() * 3).div_ceil(4);

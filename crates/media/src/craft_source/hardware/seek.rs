@@ -7,7 +7,7 @@ use craft_frame::VideoFrame;
 use craft_media::isobmff::Track;
 use effectcraft_time::Tick;
 
-use super::{Batch, Format, INITIAL_FRAMES, Route, Transfer, WINDOW_LIMIT, stats};
+use super::{Batch, Format, INITIAL_FRAMES, INPUT_LIMIT, Route, Transfer, WINDOW_LIMIT, stats};
 
 #[derive(Default)]
 pub(super) struct Window {
@@ -33,6 +33,32 @@ impl Window {
     }
 }
 
+impl Batch {
+    fn reverse(format: Format, track: &Track, target: usize, room: usize, slots: usize, sustained: bool) -> Option<Self> {
+        // First prove the requested picture can be reached from its own IDR.
+        let mut run = Self::plan(format, track, target, room, slots.min(1), Transfer::PooledSurface)?;
+        let (frames, bytes) = if sustained { (u64::BITS as usize, 4 * WINDOW_LIMIT) } else { (INITIAL_FRAMES, WINDOW_LIMIT) };
+        let count = slots.min(frames).min(room.min(bytes) / format.bytes());
+        let first = run.end.saturating_sub(count);
+        if sustained && first < run.start {
+            // Include earlier complete GOPs only when we can keep every
+            // added picture. All-IDR footage otherwise pays a launch per hit.
+            let mut remaining = INPUT_LIMIT;
+            for i in (first..run.end).rev() {
+                let sample = &track.samples[i];
+                let Some(left) = remaining.checked_sub(sample.size as usize) else { break };
+                remaining = left;
+                if sample.is_sync {
+                    run.start = i;
+                }
+            }
+        }
+        run.target = run.start.max(first);
+        run.download = run.target;
+        Some(run)
+    }
+}
+
 impl Route {
     pub(super) fn cached(&mut self, target: usize) -> Option<(Arc<VideoFrame>, bool)> {
         if let Some(i) = target.checked_sub(self.first)
@@ -44,6 +70,7 @@ impl Route {
         let hit = self.parked.frames.get(i)?.clone();
         self.pending = None;
         self.forward = false;
+        self.descending = false;
         self.parked.exchange(&mut self.first, &mut self.used, &mut self.frames);
         self.used |= 1 << i;
         Some((hit, false))
@@ -54,13 +81,8 @@ impl Route {
         let pool = matches!(transfer, Transfer::PooledSurface);
         let reverse = pool && !self.frames.is_empty() && target + 1 == self.first;
         let batch = if reverse {
-            // Only download pictures the helper already has to decode to
-            // reach this target. Never extend compressed input across an IDR.
-            let mut run = Batch::plan(format, track, target, room, slots.min(1), transfer)?;
-            let count = slots.min(INITIAL_FRAMES).min(room.min(WINDOW_LIMIT) / format.bytes());
-            run.target = run.start.max(run.end.saturating_sub(count));
-            run.download = run.target;
-            run
+            let sustained = self.descending && self.used.count_ones() as usize == self.frames.len();
+            Batch::reverse(format, track, target, room, slots, sustained)?
         } else {
             Batch::plan(format, track, target, room, slots, transfer)?
         };
@@ -69,10 +91,11 @@ impl Route {
         // when both run boundaries occur on successive requests.
         if !pool {
             self.parked.clear();
-        } else if !self.frames.is_empty() && target != self.first + self.frames.len() && !reverse {
+        } else if !self.frames.is_empty() && !reverse && (target != self.first + self.frames.len() || self.used.count_ones() as usize != self.frames.len()) {
             self.parked.exchange(&mut self.first, &mut self.used, &mut self.frames);
         }
         self.clear_active();
+        self.descending = reverse;
         let combined = self.parked.frames.len() + batch.end - batch.target;
         if combined > slots || combined * format.bytes() > room.min(4 * WINDOW_LIMIT) {
             self.parked.clear();
@@ -83,7 +106,7 @@ impl Route {
     pub(super) fn publish(&mut self, batch: Batch, track: &Track, target: usize, pictures: Vec<VideoFrame>) -> Option<Arc<VideoFrame>> {
         let offset = target.checked_sub(batch.target)?;
         self.first = batch.target;
-        self.forward = offset == 0;
+        self.forward = !self.descending;
         self.used = 1 << offset;
         self.frames = pictures
             .into_iter()
@@ -100,7 +123,7 @@ impl Route {
 #[cfg(test)]
 mod tests {
     use super::{Arc, Batch, Format, Route, Tick, Track, Transfer, VideoFrame, WINDOW_LIMIT};
-    use crate::craft_source::hardware::{Codec, isobmff, output};
+    use crate::craft_source::hardware::{Codec, INPUT_LIMIT, isobmff, output};
     use crate::craft_source::tests::generated_h264_movie;
     use craft_frame::PixelData;
 
@@ -176,5 +199,36 @@ mod tests {
             check(track, target, &frame);
         }
         assert!(hits > track.samples.len() / 2);
+    }
+
+    #[test]
+    fn sustained_reverse_can_span_idrs_but_cannot_overdraw_the_fragment() {
+        let movie = generated_h264_movie(32, 1, 0);
+        let mut file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &mut file.tracks[0];
+        assert!(track.samples.iter().all(|s| s.is_sync));
+        let format = Format { width: 3840, height: 2160, codec: Codec::Hevc, ten: true };
+        let room = 4 * WINDOW_LIMIT;
+        let mut route = Route::default();
+        let mut starts = 0;
+        for target in (0..track.samples.len()).rev() {
+            if let Some((hit, predict)) = route.cached(target) {
+                assert!(!predict);
+                check(track, target, &hit);
+                continue;
+            }
+            let batch = route.demand(format, track, target, room, 64, Transfer::PooledSurface).unwrap();
+            starts += 1;
+            assert_eq!(batch.start, batch.download);
+            assert!((batch.end - batch.download) * format.bytes() <= room);
+            // Keep the planned ordinals and substitute miniature wire planes.
+            let small = Batch { format: Format { width: 2, height: 2, codec: Codec::Avc, ten: false }, ..batch };
+            check(track, target, &publish(&mut route, track, small, target));
+        }
+        assert!(starts < track.samples.len() / 2);
+        track.samples[8].size = INPUT_LIMIT as u32;
+        let batch = Batch::reverse(format, track, 11, room, 64, true).unwrap();
+        assert!(batch.start > 8 && batch.start < 11);
+        assert!(Batch::reverse(format, track, 11, format.bytes() - 1, 64, true).is_none());
     }
 }
