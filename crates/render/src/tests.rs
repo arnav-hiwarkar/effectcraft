@@ -170,6 +170,27 @@ fn first_intersect_and_darken_keep_their_rectangle() {
     assert!(both.get(100, 50)[3] < 0.01);
 }
 
+#[test]
+fn inverted_masks_apply_opacity_after_inversion_even_on_the_first_subtract() {
+    let (mut p, cid, comp) = setup();
+    let mut layer = solid(&mut p, &comp, [1.0; 3], 200, 100);
+    let mut ids = Ids(&mut p.next_id);
+    for (x, mode, opacity) in [(60.0, MaskMode::Subtract, 37.0), (120.0, MaskMode::Intersect, 61.0)] {
+        let mut mask = build::mask(&mut ids, "Inverted", ShapePath::rect([x, 50.0], 100.0, 60.0), mode, [255, 255, 0]);
+        if let effectcraft_project::GroupKind::Mask { inverted, .. } = &mut mask.kind {
+            *inverted = true;
+        }
+        mask.get_mut("opacity").unwrap().value = Value::Scalar(opacity);
+        layer.props.sub_mut("masks").unwrap().children.push(mask.into());
+    }
+    p.comp_mut(cid).unwrap().layers.push(layer);
+    let img = render_frame(&p, cid, Tick::ZERO, 1.0);
+    // Outside both, inside the first alone, then inside both.
+    assert_eq!(img.get(5, 50)[3], (1.0 - 0.37_f32) * 0.61);
+    assert_eq!(img.get(40, 50)[3], 0.61);
+    assert_eq!(img.get(90, 50)[3], 0.0);
+}
+
 /// Every matte kind with an opaque white 50×50 matte at the left of a 200×100 comp: the plain
 /// kinds keep the fill only inside the matte, the inverted kinds only outside it (#864).
 #[test]

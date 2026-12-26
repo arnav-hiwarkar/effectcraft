@@ -327,39 +327,41 @@ pub(crate) fn combined(ctx: &EvalCtx, layer: &Layer, buf: SourceWindow, blur: Ma
     // empty), but a feathered mask is blurred on a padded grid, so the feather of an edge outside
     // the buffer still reaches into it (`coverage_at`).
     let [width, height] = buf.size;
-    let n = width as usize * height as usize;
     let first_sub = matches!(list[0].kind, GroupKind::Mask { mode: MaskMode::Subtract, .. });
-    let mut acc = vec![if first_sub { 1.0f32 } else { 0.0 }; n];
+    let initial = if first_sub { 1.0 } else { 0.0 };
+    let mut acc: Option<Mask> = None;
     // The first mask has nothing to combine with. Intersect and Darken would multiply or
     // minimise against that empty coverage and hide the layer; they cover like Add instead.
     // Lighten and Difference already do. Filling the accumulator first would make Add show
     // the whole layer.
-    let mut first = true;
     for g in list {
         let GroupKind::Mask { mode, inverted, .. } = g.kind else { continue };
         let Some(mut cov) = coverage(ctx, layer, g, buf, blur) else { continue };
-        let mode = if first && matches!(mode, MaskMode::Intersect | MaskMode::Darken) { MaskMode::Add } else { mode };
-        first = false;
+        let mode = if acc.is_none() && matches!(mode, MaskMode::Intersect | MaskMode::Darken) { MaskMode::Add } else { mode };
         let op = (ctx.f(layer, g, "opacity", 100.0) / 100.0) as f32;
-        cov.data.par_iter_mut().for_each(|c| {
-            if inverted {
-                *c = 1.0 - *c;
-            }
-            *c *= op;
-        });
-        acc.par_iter_mut().zip(cov.data.par_iter()).for_each(|(a, &c)| {
-            *a = match mode {
-                MaskMode::Add => *a + c - *a * c,
-                MaskMode::Subtract => *a * (1.0 - c),
-                MaskMode::Intersect => *a * c,
+        let combine = |a: f32, c: f32| {
+            let c = if inverted { 1.0 - c } else { c };
+            let c = c * op;
+            match mode {
+                MaskMode::Add => a + c - a * c,
+                MaskMode::Subtract => a * (1.0 - c),
+                MaskMode::Intersect => a * c,
                 MaskMode::Lighten => a.max(c),
                 MaskMode::Darken => a.min(c),
-                MaskMode::Difference => (*a - c).abs(),
-                MaskMode::None => *a,
-            };
-        });
+                MaskMode::Difference => (a - c).abs(),
+                MaskMode::None => a,
+            }
+        };
+        if let Some(previous) = &mut acc {
+            previous.data.par_iter_mut().zip(cov.data.par_iter()).for_each(|(a, &c)| *a = combine(*a, c));
+        } else {
+            // Reuse the first successful raster instead of allocating a second full grid.
+            cov.data.par_iter_mut().for_each(|c| *c = combine(initial, *c));
+            acc = Some(cov);
+        }
     }
-    Some(Mask { width, height, data: acc })
+    // If every sample failed, keep the starting coverage of the first listed mask.
+    Some(acc.unwrap_or_else(|| Mask::new(width, height, initial)))
 }
 
 #[cfg(test)]
