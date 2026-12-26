@@ -4,6 +4,8 @@
 //! buffers into one atlas texture and runs the per-pixel depth sort, lighting, ray-cast shadows
 //! and blending of `render::three_d::compose` in one kernel.
 
+mod coverage;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
@@ -14,6 +16,7 @@ use effectcraft_render::three_d::{LightState, Matte3d, PlaneGeo, Run3d};
 
 use crate::context::{Enc, GpuImage, Params};
 use crate::ops::mode_id;
+use coverage::max_overlap;
 
 /// Fragments kept per pixel (`MAX_FRAGS` in the shader). Runs that could stack more planes on
 /// one pixel render on the CPU.
@@ -79,12 +82,6 @@ fn pack(sizes: &[(u32, u32)], max: u32) -> Option<(u32, u32, Vec<(u32, u32)>)> {
     }
     let height = y + shelf;
     (height <= max).then_some((width.max(1), height.max(1), pos))
-}
-
-/// Upper bound of the planes drawn on any one pixel: a pixel covered by a set of planes lies in
-/// each one's box, so every plane of the set overlaps the box of any member.
-fn max_overlap(boxes: &[[i64; 4]]) -> usize {
-    boxes.iter().map(|a| boxes.iter().filter(|b| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]).count()).max().unwrap_or(0)
 }
 
 fn light_kind(k: LightKind) -> u32 {
@@ -294,7 +291,7 @@ pub(crate) fn draw_run<M: Matte>(e: &mut Enc, run: &Run3d<M>, canvas: &GpuImage)
     if boxes.is_empty() {
         return Some(canvas.clone());
     }
-    if max_overlap(&boxes) > MAX_FRAGS
+    if (boxes.len() > MAX_FRAGS && max_overlap(&boxes) > MAX_FRAGS)
         || run.planes.iter().any(|p| p.winv.0[3] != [0.0, 0.0, 0.0, 1.0] || p.geos.iter().any(|g| g.world.0[3] != [0.0, 0.0, 0.0, 1.0]))
     {
         return None;
