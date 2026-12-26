@@ -5,6 +5,7 @@
 //! and blending of `render::three_d::compose` in one kernel.
 
 mod coverage;
+mod tiles;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -298,8 +299,11 @@ pub(crate) fn draw_run<M: Matte>(e: &mut Enc, run: &Run3d<M>, canvas: &GpuImage)
     }
     let limits = e.g.device.limits();
     let limit = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-    if run.planes.len().checked_mul(PLANE_BYTES)? as u64 > limit {
-        return None;
+    let samples = run.planes.iter().try_fold(0usize, |n, p| n.checked_add(p.geos.len()))?;
+    for (count, stride) in [(run.planes.len(), PLANE_BYTES), (samples, GEO_BYTES), (run.lights.len(), LIGHT_BYTES), (run.casters.len(), 4)] {
+        if count > u32::MAX as usize || count.checked_mul(stride)? as u64 > limit {
+            return None;
+        }
     }
     let (matte_indices, masks) = matte_layout(run.planes.iter().map(|p| p.matte.as_ref()), (w, h), limit)?;
     let mut offsets = vec![0u32];
@@ -352,20 +356,26 @@ pub(crate) fn draw_run<M: Matte>(e: &mut Enc, run: &Run3d<M>, canvas: &GpuImage)
     for c in &run.casters {
         casters.0.extend_from_slice(&(*c as u32).to_le_bytes());
     }
+    let columns = if boxes.len() >= 8 {
+        let visible = run.planes.iter().enumerate().filter(|(_, p)| p.draw).map(|(i, p)| (i, p.bbox));
+        tiles::append(&mut casters.0, (w, h), visible, limit).unwrap_or(0)
+    } else {
+        0
+    };
     let pb = e.bytes(planes.at_least(PLANE_BYTES));
     let gb = e.bytes(geos.at_least(GEO_BYTES));
     let lb = e.bytes(lights.at_least(LIGHT_BYTES));
     let cb = e.bytes(casters.at_least(16));
     let mb = e.data(mattes);
     let mut p = Params::default();
-    p.u[0] = [run.planes.len() as u32, run.lights.len() as u32, run.casters.len() as u32, 0];
+    p.u[0] = [run.planes.len() as u32, run.lights.len() as u32, run.casters.len() as u32, columns];
     let out = e.scratch(w, h);
     e.dispatch_ext(
         "classic3d",
         &p,
         crate::context::KernelImages { src: &atlas, aux: Some(canvas), out: &out },
         Some(&mb),
-        (w.div_ceil(16), h.div_ceil(16)),
+        (w.div_ceil(tiles::SIDE), h.div_ceil(tiles::SIDE)),
         Some([&pb, &gb, &lb, &cb]),
     );
     Some(out)

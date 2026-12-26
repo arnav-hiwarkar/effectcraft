@@ -8,7 +8,7 @@
 //
 // Bindings: group 0 as every kernel (P, src = atlas, aux = canvas, out, data = track mattes);
 // group 1 = planes, geometries, lights, caster indices.
-// P.u[0] = (planes, lights, casters, _)
+// P.u[0] = (planes, lights, casters, indexed workgroup columns or zero)
 
 struct Plane {
     // Atlas rectangle (x, y, w, h) in texels.
@@ -377,7 +377,7 @@ fn before(za: f32, oa: u32, zb: f32, ob: u32) -> bool {
 }
 
 @compute @workgroup_size(16, 16)
-fn classic3d(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn classic3d(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) cell: vec3<u32>) {
     let dims = out_dims();
     let x = i32(gid.x);
     let y = i32(gid.y);
@@ -395,8 +395,21 @@ fn classic3d(@builtin(global_invocation_id) gid: vec3<u32>) {
     var fi: array<u32, MAX_FRAGS>;
     var fp: array<vec4<f32>, MAX_FRAGS>;
     var nf = 0u;
-    let n_planes = P.u[0].x;
-    for (var i = 0u; i < n_planes; i++) {
+    // Each workgroup uses a contiguous list in the original stack order.
+    // Shadow rays still see the global caster prefix of this binding.
+    let columns = P.u[0].w;
+    var first = 0u;
+    var last = P.u[0].x;
+    if (columns != 0u) {
+        let entry = P.u[0].z + cell.y * columns + cell.x;
+        first = casters[entry];
+        last = casters[entry + 1u];
+    }
+    for (var slot = first; slot < last; slot++) {
+        var i = slot;
+        if (columns != 0u) {
+            i = casters[slot];
+        }
         let pl = planes[i];
         if ((pl.ints.z & 1u) == 0u) {
             continue;
