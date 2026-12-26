@@ -586,9 +586,43 @@ struct StillOutput {
     quality: u8,
 }
 
+/// Flat art often has long runs of equal pixels or rows. Avoid scoring
+/// several filters on every scan line when a sample already predicts
+/// mostly zero residuals. Only compression depends on this decision.
+fn png_filter(data: &[u8], w: usize, h: usize, pixel: usize) -> image::codecs::png::FilterType {
+    use image::codecs::png::FilterType;
+    if w < 2 || h < 2 || data.len() < 128 * 1024 {
+        return FilterType::Adaptive;
+    }
+    let stride = w * pixel;
+    let (mut up, mut left, mut samples) = (0, 0, 0);
+    for y in (1..h).step_by(h.div_ceil(32)) {
+        for x in (1..w).step_by(w.div_ceil(64)) {
+            let i = y * stride + x * pixel;
+            let p = &data[i..i + pixel];
+            up += usize::from(p == &data[i - stride..i - stride + pixel]);
+            left += usize::from(p == &data[i - pixel..i]);
+            samples += 1;
+        }
+    }
+    if up.max(left) * 8 < samples * 7 {
+        FilterType::Adaptive
+    } else if up >= left {
+        FilterType::Up
+    } else {
+        FilterType::Sub
+    }
+}
+
 fn write_png(file: impl std::io::Write, data: &[u8], w: u32, h: u32, ct: image::ExtendedColorType) -> Result<()> {
     use image::ImageEncoder;
-    image::codecs::png::PngEncoder::new(file).write_image(data, w, h, ct).map_err(|e| ExportError::Encode(e.to_string()))
+    use image::codecs::png::{CompressionType, PngEncoder};
+    let pixel = usize::from(ct.bits_per_pixel()) / 8;
+    if (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(pixel)) != Some(data.len()) {
+        return Err(ExportError::Encode("invalid PNG dimensions".into()));
+    }
+    let filter = png_filter(data, w as usize, h as usize, pixel);
+    PngEncoder::new_with_quality(file, CompressionType::Fast, filter).write_image(data, w, h, ct).map_err(|e| ExportError::Encode(e.to_string()))
 }
 
 enum StillFrame {
@@ -795,6 +829,28 @@ mod tests {
         let rgba = exr_pixels(img, (13, 7), Channels::Rgba, bg, &pipe);
         assert_eq!(storage, rgba.data.as_ptr());
         assert!(rgba.data.iter().all(|p| p[0] > 1.0 && p[3] == 0.5));
+    }
+
+    #[test]
+    fn repeated_rows_and_columns_remain_lossless_when_the_sample_misses_detail() {
+        let (w, h) = (511u32, 257u32);
+        assert!(write_png(Vec::new(), &[0; 4], w, h, image::ExtendedColorType::Rgba8).is_err());
+        for vertical in [true, false] {
+            let mut data: Vec<u8> = (0..w * h)
+                .flat_map(|i| {
+                    let v = if vertical { i % w } else { i / w };
+                    [v as u8, (v / 3) as u8, (v * 5) as u8, (v * 7) as u8]
+                })
+                .collect();
+            for (i, v) in data.iter_mut().enumerate().step_by(997) {
+                *v = i as u8;
+            }
+            let mut png = vec![];
+            write_png(&mut png, &data, w, h, image::ExtendedColorType::Rgba8).unwrap();
+            let decoded = image::load_from_memory(&png).unwrap().into_rgba8();
+            assert_eq!(decoded.dimensions(), (w, h));
+            assert!(decoded.as_raw() == &data);
+        }
     }
 
     #[test]
