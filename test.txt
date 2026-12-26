@@ -1,0 +1,903 @@
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:11:1
+   |
+11 | repository = "https://github.com/storytold/effectcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 1 warning
+    Updating git repository `https://github.com/storytold/egui.git`
+    Updating git repository `https://github.com/storytold/craft-libs`
+    Updating git repository `https://github.com/storytold/winit.git`
+    Updating crates.io index
+    Updating git repository `https://github.com/storytold/filmcraft`
+    Updating git repository `https://github.com/storytold/cpal`
+    Updating git repository `https://github.com/storytold/craft-ai-integrations`
+ Downloading crates ...
+  Downloaded alloc-no-stdlib v3.0.0
+  Downloaded alloc-stdlib v0.3.0
+  Downloaded aligned-vec v0.6.4
+  Downloaded adler2 v2.0.1
+  Downloaded aligned v0.4.3
+  Downloaded arg_enum_proc_macro v0.3.4
+  Downloaded bytemuck v1.25.2
+  Downloaded arrayref v0.3.9
+  Downloaded cc v1.5.1
+  Downloaded reborrow v0.5.5
+  Downloaded bit_field v0.10.3
+  Downloaded block-buffer v0.10.4
+  Downloaded byteorder-lite v0.1.0
+  Downloaded errno v0.3.14
+  Downloaded as-slice v0.2.1
+  Downloaded color_quant v1.1.0
+  Downloaded cfg-if v1.0.5
+  Downloaded equator v0.4.2
+  Downloaded extended v0.1.0
+  Downloaded equivalent v1.0.2
+  Downloaded cpufeatures v0.3.1
+  Downloaded equator-macro v0.4.2
+  Downloaded itoa v1.0.18
+  Downloaded pastey v0.1.1
+  Downloaded maybe-rayon v0.1.1
+  Downloaded md-5 v0.10.6
+  Downloaded multiversion_no_op v1.0.0
+  Downloaded num-derive v0.4.2
+  Downloaded crypto-common v0.1.7
+  Downloaded lebe v0.5.3
+  Downloaded new_debug_unreachable v1.0.6
+  Downloaded noop_proc_macro v0.3.0
+  Downloaded png v0.18.1
+  Downloaded cpufeatures v0.2.17
+  Downloaded strict-num v0.1.1
+  Downloaded bitflags v1.3.2
+  Downloaded core_detect v1.0.0
+  Downloaded rustc-hash v2.1.3
+  Downloaded lazy_static v1.5.1
+  Downloaded bytemuck_derive v1.12.1
+  Downloaded constant_time_eq v0.4.2
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded autocfg v1.5.1
+  Downloaded digest v0.10.7
+  Downloaded generic-array v0.14.7
+  Downloaded font-types v0.12.5
+  Downloaded paste v1.0.15
+  Downloaded num-complex v0.4.6
+  Downloaded num-integer v0.1.47
+  Downloaded hayro-ccitt v0.3.0
+  Downloaded fdeflate v0.3.7
+  Downloaded polycool v0.4.0
+  Downloaded quick-error v2.0.1
+  Downloaded av1-grain v0.2.5
+  Downloaded fastrand v2.5.0
+  Downloaded simd_helpers v0.1.0
+  Downloaded stable_deref_trait v1.2.1
+  Downloaded built v0.8.1
+  Downloaded find-msvc-tools v0.1.14
+  Downloaded profiling v1.0.18
+  Downloaded anyhow v1.0.104
+  Downloaded arrayvec v0.7.8
+  Downloaded constant_time_eq v0.6.2
+  Downloaded either v1.18.0
+  Downloaded gif v0.14.2
+  Downloaded jpeg-encoder v0.7.1
+  Downloaded lz4_flex v0.14.0
+  Downloaded once_cell v1.21.4
+  Downloaded symphonia v0.5.5
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded fax v0.2.7
+  Downloaded no_std_io2 v0.9.4
+  Downloaded num-rational v0.4.2
+  Downloaded jobserver v0.1.35
+  Downloaded simd-adler32 v0.3.10
+  Downloaded symphonia-bundle-flac v0.6.1
+  Downloaded symphonia-codec-alac v0.6.1
+  Downloaded bitflags v2.13.2
+  Downloaded bitstream-io v4.10.0
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded getrandom v0.4.3
+  Downloaded half v2.7.1
+  Downloaded matrixmultiply v0.3.11
+  Downloaded num-traits v0.2.19
+  Downloaded proc-macro2 v1.0.107
+  Downloaded crc32fast v1.5.2
+  Downloaded image-webp v0.2.4
+  Downloaded log v0.4.34
+  Downloaded miniz_oxide v0.8.9
+  Downloaded symphonia-codec-pcm v0.6.1
+  Downloaded euclid v0.22.14
+  Downloaded hayro-jpeg2000 v0.3.5
+  Downloaded miniz_oxide v0.9.1
+  Downloaded symphonia-utils-xiph v0.5.5
+  Downloaded version_check v0.9.5
+  Downloaded zeroize_derive v1.5.0
+  Downloaded flate2 v1.1.10
+  Downloaded memchr v2.8.3
+  Downloaded num-bigint v0.4.8
+  Downloaded pulp-wasm-simd-flag v0.1.1
+  Downloaded raw-cpuid v11.6.0
+  Downloaded symphonia-codec-alac v0.5.5
+  Downloaded symphonia-codec-pcm v0.5.5
+  Downloaded indexmap v2.14.2
+  Downloaded nom v8.0.0
+  Downloaded rawpointer v0.2.1
+  Downloaded libm v0.2.16
+  Downloaded itertools v0.14.0
+  Downloaded hashbrown v0.17.1
+  Downloaded moxcms v0.8.1
+  Downloaded kurbo v0.13.1
+  Downloaded blake3 v1.8.7
+  Downloaded ndarray v0.17.2
+  Downloaded chrono v0.4.45
+  Downloaded harfrust v0.12.0
+  Downloaded y4m v0.8.0
+  Downloaded exr v1.74.2
+  Downloaded image v0.25.10
+  Downloaded unicode-linebreak v0.1.5
+  Downloaded brotli-decompressor v6.4.0
+  Downloaded scopeguard v1.2.0
+  Downloaded profiling-procmacros v1.0.18
+  Downloaded stringprep v0.1.5
+  Downloaded symphonia v0.6.1
+  Downloaded symphonia-bundle-flac v0.5.5
+  Downloaded roxmltree v0.21.2
+  Downloaded smallvec v1.16.2
+  Downloaded av-scenechange v0.14.1
+  Downloaded symphonia-codec-adpcm v0.6.1
+  Downloaded symphonia-codec-vorbis v0.6.1
+  Downloaded symphonia-codec-aac v0.5.5
+  Downloaded symphonia-format-ogg v0.5.5
+  Downloaded symphonia-format-riff v0.5.5
+  Downloaded symphonia-format-riff v0.6.1
+  Downloaded thiserror-impl v2.0.21
+  Downloaded zune-core v0.5.3
+  Downloaded sha2 v0.10.9
+  Downloaded symphonia-codec-vorbis v0.5.5
+  Downloaded encoding_rs v0.8.42
+  Downloaded read-fonts v0.41.0
+  Downloaded symphonia-format-caf v0.6.1
+  Downloaded v_frame v0.3.9
+  Downloaded quote v1.0.47
+  Downloaded rustversion v1.0.23
+  Downloaded libc v0.2.189
+  Downloaded simdutf8 v0.1.5
+  Downloaded zeroize v1.9.1
+  Downloaded symphonia-metadata v0.5.5
+  Downloaded symphonia-codec-aac v0.6.1
+  Downloaded symphonia-common v0.6.1
+  Downloaded thiserror v2.0.21
+  Downloaded tempfile v3.27.0
+  Downloaded tiny-skia-path v0.12.0
+  Downloaded symphonia-format-isomp4 v0.5.5
+  Downloaded shlex v2.0.1
+  Downloaded unicode-ident v1.0.26
+  Downloaded web-time v1.1.0
+  Downloaded zune-inflate v0.2.54
+  Downloaded weezl v0.1.12
+  Downloaded zmij v1.0.23
+  Downloaded symphonia-bundle-mp3 v0.5.5
+  Downloaded symphonia-format-ogg v0.6.1
+  Downloaded unicode-properties v0.1.4
+  Downloaded symphonia-format-isomp4 v0.6.1
+  Downloaded serde_derive v1.0.229
+  Downloaded tinyvec v1.13.3
+  Downloaded unicode-bidi v0.3.18
+  Downloaded ryu v1.0.23
+  Downloaded symphonia-format-mkv v0.6.1
+  Downloaded symphonia-metadata v0.6.1
+  Downloaded symphonia-bundle-mp3 v0.6.1
+  Downloaded rayon-core v1.13.0
+  Downloaded regex-lite v0.1.9
+  Downloaded serde_core v1.0.229
+  Downloaded qoi v0.4.1
+  Downloaded zune-jpeg v0.5.15
+  Downloaded tiff v0.11.3
+  Downloaded typenum v1.20.1
+  Downloaded ruzstd v0.9.1
+  Downloaded serde v1.0.229
+  Downloaded pdf-writer v0.15.0
+  Downloaded symphonia-core v0.5.5
+  Downloaded typed-path v0.13.0
+  Downloaded pulp v0.22.3
+  Downloaded symphonia-core v0.6.1
+  Downloaded unicode-normalization v0.1.25
+  Downloaded serde_json v1.0.154
+  Downloaded zerocopy-derive v0.8.59
+  Downloaded rayon v1.12.0
+  Downloaded linux-raw-sys v0.12.1
+  Downloaded zlib-rs v0.6.8
+  Downloaded quick-xml v0.41.0
+  Downloaded tiny-skia v0.12.0
+  Downloaded zip v9.9.0
+  Downloaded skrifa v0.44.0
+  Downloaded syn v3.0.6
+  Downloaded skrifa v0.47.0
+  Downloaded zerocopy v0.8.59
+  Downloaded syn v2.0.119
+  Downloaded rustix v1.1.6
+  Downloaded read-fonts v0.44.0
+  Downloaded pxfm v0.1.30
+  Downloaded rav1e v0.8.1
+warning: profile package spec `filmcraft-av1` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+warning: profile package spec `filmcraft-dnx` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-dng`
+warning: profile package spec `filmcraft-h264` in profile `dev` did not match any packages
+warning: profile package spec `filmcraft-hevc` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-geom`
+warning: profile package spec `filmcraft-vp9` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.26
+   Compiling serde_core v1.0.229
+   Compiling serde v1.0.229
+   Compiling cfg-if v1.0.5
+   Compiling autocfg v1.5.1
+   Compiling thiserror v2.0.21
+   Compiling syn v3.0.6
+   Compiling num-traits v0.2.19
+   Compiling bitflags v2.13.2
+   Compiling crossbeam-utils v0.8.23
+   Compiling crossbeam-epoch v0.9.21
+   Compiling log v0.4.34
+   Compiling crossbeam-deque v0.8.8
+   Compiling rayon-core v1.13.0
+   Compiling simd-adler32 v0.3.10
+   Compiling version_check v0.9.5
+   Compiling adler2 v2.0.1
+   Compiling lazy_static v1.5.1
+   Compiling crc32fast v1.5.2
+   Compiling miniz_oxide v0.9.1
+   Compiling memchr v2.8.3
+   Compiling zlib-rs v0.6.8
+   Compiling either v1.18.0
+   Compiling rayon v1.12.0
+   Compiling syn v2.0.119
+   Compiling rustversion v1.0.23
+   Compiling flate2 v1.1.10
+   Compiling generic-array v0.14.7
+   Compiling typenum v1.20.1
+   Compiling zerocopy v0.8.59
+   Compiling zmij v1.0.23
+   Compiling itoa v1.0.18
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling serde_json v1.0.154
+   Compiling digest v0.10.7
+   Compiling paste v1.0.15
+   Compiling libm v0.2.16
+   Compiling encoding_rs v0.8.42
+   Compiling pulp v0.22.3
+   Compiling serde_derive v1.0.229
+   Compiling bytemuck_derive v1.12.1
+   Compiling thiserror-impl v2.0.21
+   Compiling bytemuck v1.25.2
+   Compiling num-complex v0.4.6
+   Compiling miniz_oxide v0.8.9
+   Compiling md-5 v0.10.6
+   Compiling raw-cpuid v11.6.0
+   Compiling core_detect v1.0.0
+   Compiling reborrow v0.5.5
+   Compiling multiversion_no_op v1.0.0
+   Compiling scopeguard v1.2.0
+   Compiling pulp-wasm-simd-flag v0.1.1
+   Compiling simdutf8 v0.1.5
+   Compiling smallvec v1.16.2
+   Compiling arrayvec v0.7.8
+   Compiling symphonia-core v0.6.1
+   Compiling craft-color v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-cms v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling zerocopy-derive v0.8.59
+   Compiling zune-inflate v0.2.54
+   Compiling bit_field v0.10.3
+   Compiling lebe v0.5.3
+   Compiling craft-color-transform v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-time v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling chrono v0.4.45
+   Compiling weezl v0.1.12
+   Compiling regex-lite v0.1.9
+   Compiling libc v0.2.189
+   Compiling symphonia-metadata v0.6.1
+   Compiling zune-core v0.5.3
+   Compiling once_cell v1.21.4
+   Compiling zune-jpeg v0.5.15
+   Compiling getrandom v0.4.3
+   Compiling quick-error v2.0.1
+   Compiling bitflags v1.3.2
+   Compiling symphonia-core v0.5.5
+   Compiling symphonia-common v0.6.1
+   Compiling craft-media v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling fax v0.2.7
+   Compiling polycool v0.4.0
+   Compiling effectcraft-geom v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/geom)
+   Compiling kurbo v0.13.1
+   Compiling effectcraft-color v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/color)
+   Compiling quick-xml v0.41.0
+   Compiling half v2.7.1
+   Compiling fdeflate v0.3.7
+   Compiling exr v1.74.2
+   Compiling tiff v0.11.3
+   Compiling byteorder-lite v0.1.0
+   Compiling pxfm v0.1.30
+   Compiling rustix v1.1.6
+   Compiling color_quant v1.1.0
+   Compiling gif v0.14.2
+   Compiling craft-exr v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling moxcms v0.8.1
+   Compiling image-webp v0.2.4
+   Compiling png v0.18.1
+   Compiling symphonia-metadata v0.5.5
+   Compiling font-types v0.12.5
+   Compiling qoi v0.4.1
+   Compiling linux-raw-sys v0.12.1
+   Compiling rustc-hash v2.1.3
+   Compiling image v0.25.10
+   Compiling effectcraft-keyframe v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/keyframe)
+   Compiling craft-ecproj-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling cpufeatures v0.2.17
+   Compiling fastrand v2.5.0
+   Compiling extended v0.1.0
+   Compiling web-time v1.1.0
+   Compiling find-msvc-tools v0.1.14
+   Compiling shlex v2.0.1
+   Compiling cc v1.5.1
+   Compiling tempfile v3.27.0
+   Compiling sha2 v0.10.9
+   Compiling craft-xml v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling constant_time_eq v0.6.2
+   Compiling matrixmultiply v0.3.11
+   Compiling blake3 v1.8.7
+   Compiling effectcraft-raster v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/raster)
+   Compiling linesweeper v0.5.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling symphonia-utils-xiph v0.5.5
+   Compiling craft-tiff v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling zeroize_derive v1.5.0
+   Compiling rawpointer v0.2.1
+   Compiling alloc-no-stdlib v3.0.0
+   Compiling strict-num v0.1.1
+   Compiling unicode-bidi v0.3.18
+   Compiling equivalent v1.0.2
+   Compiling arrayref v0.3.9
+   Compiling hashbrown v0.17.1
+   Compiling indexmap v2.14.2
+   Compiling tiny-skia-path v0.12.0
+   Compiling alloc-stdlib v0.3.0
+   Compiling zeroize v1.9.1
+   Compiling symphonia-format-riff v0.6.1
+   Compiling read-fonts v0.41.0
+   Compiling symphonia-bundle-flac v0.6.1
+   Compiling symphonia-codec-vorbis v0.6.1
+   Compiling symphonia-codec-aac v0.6.1
+   Compiling symphonia-format-ogg v0.6.1
+   Compiling symphonia-codec-alac v0.6.1
+   Compiling symphonia-format-mkv v0.6.1
+   Compiling symphonia-format-isomp4 v0.6.1
+   Compiling symphonia-format-caf v0.6.1
+   Compiling symphonia-bundle-mp3 v0.6.1
+   Compiling symphonia-codec-adpcm v0.6.1
+   Compiling symphonia-codec-pcm v0.6.1
+   Compiling num-integer v0.1.47
+   Compiling constant_time_eq v0.4.2
+   Compiling typed-path v0.13.0
+   Compiling cpufeatures v0.3.1
+   Compiling tinyvec v1.13.3
+   Compiling craft-codepage v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling unicode-normalization v0.1.25
+   Compiling zip v9.9.0
+   Compiling ndarray v0.17.2
+   Compiling symphonia v0.6.1
+   Compiling brotli-decompressor v6.4.0
+   Compiling tiny-skia v0.12.0
+   Compiling craft-timeline v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-video v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-geom v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-vectorcraft-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-pcraft-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling ruzstd v0.9.1
+   Compiling unicode-properties v0.1.4
+   Compiling craft-doc v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling stringprep v0.1.5
+   Compiling craft-pathops v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling filmcraft-time v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling effectcraft-segment v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/segment)
+   Compiling effectcraft-path v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/path)
+   Compiling craft-metadata v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-zip v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-audio v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-mime v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling skrifa v0.44.0
+   Compiling harfrust v0.12.0
+   Compiling craft-raw v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-project v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/project)
+   Compiling read-fonts v0.44.0
+   Compiling craft-frame v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling filmcraft-color v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling craft-psd v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-jpeg v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-y4m v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-dds v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling roxmltree v0.21.2
+   Compiling unicode-linebreak v0.1.5
+   Compiling jpeg-encoder v0.7.1
+   Compiling ryu v1.0.23
+   Compiling craft-image-codecs v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling pdf-writer v0.15.0
+   Compiling effectcraft-text v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/text)
+   Compiling craft-svg v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-media-source v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling skrifa v0.47.0
+   Compiling filmcraft-frame v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling effectcraft-track v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/track)
+   Compiling filmcraft-dng v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling craft-mesh v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling hayro-syntax v0.7.2 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling symphonia-bundle-flac v0.5.5
+   Compiling symphonia-codec-vorbis v0.5.5
+   Compiling symphonia-format-ogg v0.5.5
+   Compiling symphonia-format-isomp4 v0.5.5
+   Compiling symphonia-format-riff v0.5.5
+   Compiling symphonia-bundle-mp3 v0.5.5
+   Compiling symphonia-codec-aac v0.5.5
+   Compiling symphonia-codec-alac v0.5.5
+   Compiling symphonia-codec-pcm v0.5.5
+   Compiling craft-dpx v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-tga v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-hdr v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-sniff v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-eps v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling filmcraft-media v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling symphonia v0.5.5
+   Compiling craft-ps v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-pdf v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-model v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/model)
+   Compiling effectcraft-effects v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/effects)
+   Compiling effectcraft-svg v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/svg)
+   Compiling filmcraft-bitstream v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling filmcraft-matroska v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling filmcraft-isobmff v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling craft-texture v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling lz4_flex v0.14.0
+   Compiling filmcraft-codecs v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling effectcraft-pdf v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/pdf)
+   Compiling effectcraft-psd v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/psd)
+   Compiling craft-webp v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-render v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/render)
+   Compiling craft-gif v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-docpath v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-media v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/media)
+    Finished `test` profile [unoptimized] target(s) in 7m 02s
+     Running unittests src/lib.rs (target/debug/build/effectcraft-media/1dd3a9cdfc4acba1/out/effectcraft_media-1dd3a9cdfc4acba1)
+
+running 325 tests
+test convert::tests::alpha_modes ... ok
+test convert::tests::float_stills_are_encoded ... ok
+test convert::tests::half_size_rows_match_single_pixels ... ok
+test convert::tests::horizontal_chroma_matches_centred_sampling_at_both_edges ... ok
+test convert::tests::bt709_red ... ok
+test convert::tests::resident_nv12_resolves_once_only_for_cpu_pixels ... ok
+test convert::tests::limited_range_grey_and_white ... ok
+test convert::tests::scaled_conversion_matches_resampling_the_converted_frame ... ok
+test convert::tests::rgba8_levels_are_the_quantised_float_frame ... ok
+test convert::tests::hlg_video_tone_maps_to_sdr_by_bt2100 ... ok
+test convert::tests::opaque_rows_match_single_pixels ... ok
+test craft_source::dolby_vision_tests::only_the_descriptions_the_frames_name_can_mix_dolby_vision ... ok
+test craft_source::dolby_vision_tests::an_sdr_base_layer_stays_with_effectcrafts_own_reader ... ok
+test craft_source::monochrome_tests::monochrome_10_bit_preserves_aperture_rotation_alpha_and_layout ... ok
+test craft_source::monochrome_tests::shared_monochrome_av1_retains_luma_on_backward_seek ... ok
+test craft_source::raw_avi_tests::delayed_avi_pcm_audio_only_uses_the_stream_clock_and_indexed_samples ... ok
+test craft_source::raw_avi_tests::delayed_avi_pcm_keeps_raw_rgb_and_reports_the_later_audio_end ... ok
+test craft_source::raw_avi_tests::delayed_avi_pcm_with_conflicting_block_size_keeps_legacy_rgb_route ... ok
+test craft_source::raw_avi_tests::raw_rgb_avi_preserves_pixels_and_pcm_across_indexed_seeks ... ok
+test craft_source::raw_avi_tests::raw_rgb_avi_with_dropped_slot_keeps_legacy_playback ... ok
+test craft_source::rgb8_tests::limited_range_high_depth_rgb_remains_unsupported ... ok
+test craft_source::rgb8_tests::packed_rgb_keeps_stride_aperture_rotation_and_straight_alpha ... ok
+test craft_source::rgb8_tests::shared_ffv1_rgb8_keeps_opaque_pixels_across_backward_seek ... ok
+test craft_source::standalone_flac::tests::native_flac_opener_declines_an_oversized_file_without_reading_it ... ok
+test craft_source::standalone_flac::tests::standalone_flac_keeps_legacy_trailer_compatibility ... ok
+test craft_source::standalone_flac::tests::standalone_flac_uses_shared_source_for_disk_and_memory ... ok
+test craft_source::tests::a_picture_with_different_luma_and_chroma_depths_is_refused ... ok
+test craft_source::tests::a_refused_picture_keeps_failing_the_same_way ... ok
+test craft_source::tests::adts_transport_duration_includes_the_final_packet ... ok
+test craft_source::dolby_vision_tests::a_dolby_vision_movie_gets_one_colour_for_its_import_and_its_frames ... ok
+test craft_source::tests::apv_cache_counts_both_frames_without_allocating_8k_planes ... ok
+test craft_source::tests::apv_cache_releases_entry_lock_and_does_not_cache_errors_or_duplicate_a_hit ... ok
+test craft_source::tests::apv_mov_incomplete_apvc_and_coarse_timebase_keep_the_playable_film_route ... ok
+test craft_source::tests::audio_lookahead_read_failures_are_carried_out_not_declined ... ok
+test craft_source::tests::audio_only_avi_counts_complete_indexed_pcm_blocks ... ok
+test craft_source::tests::avi_and_mpeg_helpers_and_in_memory_route ... ok
+test craft_source::tests::avi_prores_coded_alpha_parity ... ok
+test craft_source::tests::avi_prores_unreadable_first_alpha_header_keeps_shared_playback ... ok
+test craft_source::tests::avi_video_duration_uses_indexed_frames ... ok
+test craft_source::flac_tracks_tests::flac_without_the_expected_private_marker_keeps_matroska_fallback ... ok
+test craft_source::flac_tracks_tests::flac_in_mp4_and_matroska_uses_shared_samples_after_cold_and_backward_seeks ... ok
+test craft_source::tests::clean_aperture_rounds_signed_offsets_and_ignores_invalid_regions ... ok
+test craft_source::tests::clean_aperture_uses_the_decoded_picture_not_a_coded_size_hint ... ok
+test craft_source::tests::clean_pq_apv_mp4_keeps_the_playable_film_route ... ok
+test craft_source::tests::container_audio_preserves_fractional_resampling_phase_across_seeks ... ok
+test craft_source::tests::draft_switch_does_not_reset_for_a_frame_not_yet_fed ... ok
+test craft_source::tests::edited_vfr_duration_requires_a_picture_inside_the_extension ... ok
+test craft_source::tests::ffv1_and_apv_video_codecs_route_through_craft_video ... ok
+test craft_source::tests::cancelled_request_for_a_warm_picture_keeps_the_cursor_and_the_warm_block ... ok
+test craft_source::tests::cancelled_mode_switch_keeps_the_submitted_picture_boundary ... ok
+test craft_source::tests::alternating_h264_positions_share_keyframe_reads_without_changing_pixels ... ok
+test craft_source::tests::hostile_values_stay_finite ... ok
+test craft_source::tests::indexless_avi_prores_seeks_independent_pictures_past_a_bad_first_chunk ... ok
+test craft_source::tests::matroska_color_and_sniffer_preserve_policies ... ok
+test craft_source::tests::matroska_display_aspect_reaches_shared_probe_and_frame ... ok
+test craft_source::tests::matroska_duration_follows_presentation_order ... ok
+test craft_source::tests::matroska_durationless_lace_variable_pcm_preserves_all_blocks ... ok
+test craft_source::tests::matroska_ffv1_missing_config_keeps_legacy_probe ... ok
+test craft_source::tests::matroska_prores_coded_alpha_reaches_the_public_probe ... ok
+test craft_source::tests::matroska_prores_unreadable_alpha_probe_keeps_the_shared_route ... ok
+test craft_source::tests::mov_aac_edit_positions_saturate_with_unequal_clocks ... ok
+test craft_source::tests::mov_pcm_audio_is_silent_after_the_edit_span ... ok
+test craft_source::tests::mov_pcm_fractional_empty_edit_excludes_packet_tail ... ok
+test craft_source::tests::mov_pcm_trim_after_empty_edit_preserves_leading_silence ... ok
+test craft_source::tests::mpeg2_clock_detection_reports_read_failures_apart_from_indexed_timing ... ok
+test craft_source::tests::mpeg2_rate_reads_past_sequence_stuffing_without_reading_the_picture ... ok
+test craft_source::tests::mpeg_fallback_names_the_unavailable_picture_but_not_playable_audio ... ok
+test craft_source::tests::mpeg_open_reports_a_read_failure_instead_of_falling_back ... ok
+test craft_source::tests::mpeg_streams_nothing_plays_are_left_out_and_alone_refused ... ok
+test craft_source::tests::mxf_absent_color_labels_keep_defaults_and_range_policy ... ok
+test craft_source::tests::mxf_descriptor_aspect_is_bounded_and_yields_to_decoder_sar ... ok
+test craft_source::tests::mxf_descriptor_aspect_reaches_shared_probe_and_frame ... ok
+test craft_source::tests::mxf_descriptor_color_fills_unspecified_shared_prores_fields ... ok
+test craft_source::tests::mxf_descriptor_color_reaches_intra_h264_and_vc3 ... ok
+test craft_source::tests::mxf_dnxhr_444_rgb_reaches_the_compositor_as_its_signal ... ok
+test craft_source::tests::mxf_h264_colour_takes_parameter_sets_from_where_decoding_starts ... ok
+test craft_source::tests::mxf_opatom_pcm_reads_windowed_and_resampled_audio ... ok
+test craft_source::tests::mxf_prores_color_reads_one_bounded_presented_packet ... ok
+test craft_source::tests::mxf_prores_explicit_rec709_keeps_managed_pixels_and_saved_interpretation ... ok
+test craft_source::tests::mxf_rational_units ... ok
+test craft_source::tests::mxf_routing_leaves_avi_payload_partition_markers_in_avi ... ok
+test craft_source::tests::mxf_routing_opens_a_header_at_the_native_run_in_boundary ... ok
+test craft_source::tests::mxf_start_timecode_converts_mismatched_rates_and_preserves_matching ... ok
+test craft_source::tests::mxf_start_timecode_rounds_fractional_recorded_frames ... ok
+test craft_source::tests::mxf_video_window_and_sound_trim_helpers ... ok
+test craft_source::tests::narrow_read_includes_overlapping_packet_like_wider_read ... ok
+test craft_source::tests::non_mpeg_open_declines_an_unreadable_first_audio_packet ... ok
+test craft_source::tests::odd_clean_aperture_crops_luma_chroma_and_alpha_together ... ok
+test craft_source::tests::h264_gop_jumps_still_reset_to_the_target_keyframe ... ok
+test craft_source::tests::oversized_prores_alpha_probe_refuses_without_reading ... ok
+test craft_source::tests::plane_stride_and_container_helpers_cover_variants ... ok
+test craft_source::tests::plane_u8_handles_8bit_u16_storage_as_av1_produces ... ok
+test craft_source::tests::real_gaps_and_overlaps_resynchronise ... ok
+test craft_source::tests::regular_video_only_h264_ts_duration_keeps_the_last_picture_playable ... ok
+test craft_source::tests::rotate_frame_covers_180_270_c422_and_yuv16 ... ok
+test craft_source::tests::rotate_frame_swaps_dimensions_and_orients_planes ... ok
+test craft_source::tests::rotated_frame_preserves_container_par_without_double_inversion ... ok
+test craft_source::tests::rounded_stamps_give_back_to_back_packets ... ok
+test craft_source::tests::opus_open_and_first_sequential_read_do_not_scan_tail_packets ... ok
+test craft_source::tests::full_quality_request_rejects_a_draft_picture_left_in_flight ... ok
+test craft_source::tests::shared_decoder_stats_reach_the_public_counters ... ok
+test craft_source::tests::shared_prores_mov_uses_the_decode_pool_with_edited_frame_and_alpha_parity ... ok
+test craft_source::tests::shared_video_read_observes_filmcraft_request_cancellation ... ok
+test craft_source::tests::simple_apv_mp4_import_preserves_film_color_alpha_and_backward_seek ... ok
+test craft_source::tests::standalone_wav_opens_seeks_and_resamples_via_craft_audio ... ok
+test craft_source::tests::trim_decoded_keeps_the_requested_picture_over_the_byte_limit ... ok
+test craft_source::tests::ts_damaged_or_partial_tail_keeps_the_earlier_indexed_duration ... ok
+test craft_source::tests::ts_picture_end_counts_reordered_pictures_in_presentation_order ... ok
+test craft_source::tests::ts_picture_end_requires_complete_exact_regular_stamps ... ok
+test craft_source::tests::unstamped_packets_follow_on_and_unknown_lengths_resynchronise ... ok
+test craft_source::tests::video_decode_errors_keep_unsupported_apart ... ok
+test craft_source::tests::vui_overrides_container_color_and_falls_back_when_unspecified ... ok
+test craft_source::tests::h264_read_ahead_respects_pressure_and_isolates_io_errors ... ok
+test craft_source::tests::y4m_import_uses_the_shared_source_with_film_parity ... ok
+test craft_source::tests::sequential_h264_playback_with_b_frames_keeps_the_running_decoder ... ok
+test craft_source::vorbis_tracks_tests::a_cancelled_request_opening_vorbis_beside_a_picture_both_readers_show_still_takes_filmcrafts_reader ... ok
+test craft_source::tests::sequential_h264_playback_keeps_the_running_decoder ... ok
+test craft_source::vorbis_tracks_tests::vorbis_beside_a_picture_only_the_shared_route_plays_keeps_its_picture ... ok
+test craft_source::vorbis_tracks_tests::matroska_vorbis_plays_without_clicks ... ok
+test craft_source::wide_rgb_tests::full_range_wide_rgb_crops_rotates_and_premultiplies ... ok
+test craft_source::wide_rgb_tests::full_range_rgb_ffv1_keeps_wide_samples_across_backward_seek ... ok
+test craft_source::wide_rgb_tests::wide_rgb_conversions_reuse_exact_tables_across_depth_and_transfer_changes ... ok
+test downmix::tests::a_decode_of_fewer_channels_takes_the_first_of_the_layout_more_go_by_count_and_a_lone_centre_is_mono ... ok
+test downmix::tests::aac_order_follows_the_channel_configuration ... ok
+test downmix::tests::every_channel_count_has_a_bounded_defined_matrix ... ok
+test craft_source::wide_rgb_tests::hlg_and_pq_wide_rgb_reach_the_compositor_as_8_bit_rgb_does ... ok
+test downmix::tests::five_one_matches_the_bs775_matrix ... ok
+test downmix::tests::mono_and_stereo_are_untouched_and_wide_layouts_use_the_front_pair ... ok
+test downmix::tests::only_ffmpeg_pce_structures_it_misplaces_take_its_channel_order ... ok
+test downmix::tests::ragged_and_empty_input_never_panics ... ok
+test dpx::tests::dpx_codec_label_and_bottom_to_top_orientation ... ok
+test dpx::tests::hostile_headers_never_panic ... ok
+test craft_source::wide_rgb_tests::hlg_and_pq_wide_rgb_keep_their_pixels_where_the_profile_is_not_decoded ... ok
+test exr_channels::tests::a_huge_display_window_is_refused_not_allocated ... ok
+test exr_channels::tests::a_header_asking_for_too_much_memory_is_refused ... ok
+test exr_channels::tests::blender5_multipart_file_keeps_pass_names ... ok
+test exr_channels::tests::channels_are_placed_in_the_display_window ... ok
+test exr_channels::tests::part_name_is_not_doubled_when_channels_carry_it ... ok
+test exr_channels::tests::reads_layered_channels_and_cryptomatte_metadata ... ok
+test exr_channels::tests::layered_exr_without_an_unnamed_rgb_layer_imports_black ... ok
+test exr_planes::tests::a_block_over_the_fixed_limit_is_refused_whatever_the_decode_limit ... ok
+test exr_planes::tests::a_black_picture_too_large_is_refused_not_allocated ... ok
+test exr_planes::tests::a_cancelled_picture_does_not_wait_for_planes_held_elsewhere ... ok
+test exr_planes::tests::a_claimed_decode_is_not_read_beside_the_planes_it_let_go ... ok
+test exr_planes::tests::a_claimed_decode_without_memory_is_not_read_again ... ok
+test exr_planes::tests::a_decode_that_panics_is_not_left_in_the_store ... ok
+test exr_channels::tests::the_picture_is_the_unprefixed_channels_else_black ... ok
+test exr_planes::tests::a_decode_thread_finishing_late_does_not_pin_the_planes ... ok
+test exr_planes::tests::a_failed_picture_leaves_the_other_channels_readable ... ok
+test exr_planes::tests::a_depth_part_first_leaves_the_picture_to_the_rgba_part ... ok
+test exr_planes::tests::a_decode_thread_takes_over_a_queued_decode ... ok
+test exr_planes::tests::a_file_forgotten_while_it_decodes_is_not_kept ... ok
+test exr_planes::tests::a_failure_is_forgotten_once_the_file_changes ... ok
+test exr_planes::tests::a_failed_request_fails_only_requests_as_large ... ok
+test exr_planes::tests::a_file_is_used_as_of_its_decode ... ok
+test exr_planes::tests::a_hostile_data_window_is_refused_not_allocated ... ok
+test exr_planes::tests::a_frame_of_another_size_is_read_whole_under_a_region ... ok
+test exr_planes::tests::a_luminance_file_is_grey ... ok
+test exr_planes::tests::a_merged_decode_too_large_leaves_each_request_that_fits_its_planes ... ok
+test exr_planes::tests::a_new_aux_footage_set_returns_to_picture_only ... ok
+test exr_planes::tests::a_new_frame_opens_its_file_once ... ok
+test exr_planes::tests::a_localized_network_file_is_read_from_its_copy ... ok
+test exr_planes::tests::a_picture_too_large_with_its_channels_is_read_alone ... ok
+test exr_planes::tests::a_picture_reads_only_its_part ... ok
+test exr_planes::tests::a_picture_without_memory_is_read_alone_or_refused_never_decoded_whole ... ok
+test exr_planes::tests::a_pictures_planes_are_held_for_its_effects ... ok
+test exr_planes::tests::a_read_over_the_floor_is_allowed_up_to_the_systems_memory ... ok
+test exr_planes::tests::a_refusal_for_size_is_decided_anew_when_the_decode_limit_changes ... ok
+test exr_planes::tests::a_read_in_several_batches_is_whole_and_stops_between_them ... ok
+test exr_planes::tests::a_request_after_forget_does_not_join_the_old_decode ... ok
+test exr_planes::tests::a_request_not_covered_decodes_only_what_is_missing ... ok
+test exr_planes::tests::a_shared_set_stays_whole_when_its_copy_finds_no_memory ... ok
+test exr_planes::tests::a_warm_frame_checks_its_file_at_most_once ... ok
+test exr_planes::tests::an_allocation_failure_is_not_remembered ... ok
+test exr_planes::tests::an_invalid_channel_list_is_refused ... ok
+test exr_planes::tests::an_unreadable_request_stays_refused_when_the_decode_limit_changes ... ok
+test exr_planes::tests::channels_added_to_the_planes_held_count_toward_the_limit ... ok
+test exr_planes::tests::a_region_of_interest_reads_only_its_rows ... ok
+test exr_planes::tests::concurrent_requests_decode_a_file_once ... ok
+test exr_planes::tests::cryptomatte_at_half_resolution_is_the_full_resolution_matte_box_filtered ... ok
+test exr_planes::tests::concurrent_frames_decode_each_file_once ... ok
+test exr_planes::tests::damaged_headers_are_not_safe_to_decode ... ok
+test exr_planes::tests::decoded_planes_are_kept_on_disk_and_read_back_exactly ... ok
+test exr_planes::tests::forgetting_another_file_keeps_a_decode_in_flight ... ok
+test exr_planes::tests::forty_parts_reuse_only_the_requested_planes ... ok
+test exr_planes::tests::frames_and_planes_make_room_for_each_other ... ok
+test exr_planes::tests::given_aux_footage_decodes_once_from_the_first_frame ... ok
+test exr_planes::tests::memory_the_system_cannot_give_is_neither_retried_nor_remembered ... ok
+test exr_planes::tests::multipart_channels_are_found_by_their_stored_names ... ok
+test exr_planes::tests::picture_and_aux_share_one_read_and_one_decode ... ok
+test exr_planes::tests::picture_from_planes_is_the_image_crates ... ok
+test exr_planes::tests::picture_from_planes_with_data_window_offsets_is_the_image_crates ... ok
+test exr_planes::tests::planes_from_the_disk_cache_count_toward_the_limit ... ok
+test exr_planes::tests::planes_let_go_are_gone_before_the_request_is_read ... ok
+test exr_planes::tests::planes_let_go_but_still_held_count_toward_the_limit ... ok
+test craft_source::tests::warm_block_fits_its_byte_limit_around_the_last_target ... ok
+test exr_planes::tests::rows_and_levels_skip_lines ... ok
+test exr_planes::tests::the_footage_budget_sizes_the_plane_store ... ok
+test exr_planes::tests::the_picture_planes_are_not_kept_beside_the_picture ... ok
+test exr_planes::tests::the_plane_store_is_trimmed_by_the_accountant ... ok
+test exr_planes::tests::the_store_evicts_least_recently_used_by_bytes ... ok
+test exr_planes::tests::the_store_keeps_a_bounded_number_of_files ... ok
+test exr_planes::tests::rows_and_levels_on_every_compression ... ok
+test exr_planes::tests::trimming_for_bytes_keeps_remembered_failures ... ok
+test gif_anim::tests::a_damaged_gif_is_an_error_not_a_panic ... ok
+test gif_anim::tests::a_damaged_gif_tail_keeps_frames_already_decoded ... ok
+test gif_anim::tests::a_frame_far_larger_than_the_canvas_is_refused_before_it_is_allocated ... ok
+test gif_anim::tests::a_huge_canvas_is_refused_before_decoding ... ok
+test gif_anim::tests::a_single_frame_gif_stays_a_still ... ok
+test gif_anim::tests::a_zero_delay_is_ten_hundredths_like_in_browsers ... ok
+test gif_anim::tests::an_animated_gif_is_a_movie_with_the_files_timing ... ok
+test exr_planes::tests::a_picture_refused_while_another_request_holds_planes_is_asked_again ... ok
+test exr_planes::tests::three_aux_channels_read_only_their_part ... ok
+test gif_anim::tests::gif_probe_and_playback_respect_text_control_scope ... ok
+test gif_anim::tests::shared_gif_frames_match_legacy_compositing_and_disposal ... ok
+test gif_anim::tests::refused_replacement_bytes_leave_the_pools_source_in_place ... ok
+test layered::tests::a_readable_pdf_page_cannot_clear_another_pages_decode_error ... ok
+test layered::tests::rasterizing_vector_footage_past_the_budget_is_reported ... ok
+test layered::tests::vector_footage_past_the_drawable_size_is_an_error_not_an_abort ... ok
+test layered::tests::placed_vector_footage_fills_the_footage_size ... ok
+test localize::tests::a_copy_that_cannot_be_deleted_keeps_its_bytes_counted ... ok
+test localize::tests::a_copy_without_its_record_is_deleted_when_adopted ... ok
+test localize::tests::bulk_eviction_keeps_ties_in_scan_order_and_skips_stuck_files ... ok
+test localize::tests::a_file_being_copied_is_not_queued_again ... ok
+test localize::tests::failed_bulk_deletions_from_an_old_epoch_do_not_repopulate_the_cache ... ok
+test localize::tests::network_files_are_copied_and_used_only_while_they_match ... ok
+test gif_anim::tests::decoding_keeps_every_frame_past_the_probe_frame_count ... ok
+test localize::tests::no_copy_starts_while_a_folder_is_adopted ... ok
+test pool::tests::a_cached_vector_picture_clears_the_requesting_selections_error ... ok
+test exr_planes::tests::damaged_files_never_panic ... ok
+test pool::tests::a_conform_of_the_replacement_is_not_read_while_the_earlier_decoder_is_open ... ok
+test pool::tests::a_conform_failing_after_its_path_is_forgotten_keeps_no_failure ... ok
+test pool::tests::a_conformed_file_plays_nothing_for_a_movie_now_refused ... ok
+test pool::tests::a_decode_running_across_purge_keeps_nothing ... ok
+test pool::tests::a_decode_runs_off_the_frame_workers ... ok
+test pool::tests::a_decode_failure_stays_when_the_movie_opens_again ... ok
+test pool::tests::a_failed_decode_fails_every_waiting_request ... ok
+test pool::tests::a_header_claiming_a_month_of_audio_is_not_conformed ... ok
+test pool::tests::a_lower_budget_trims_recent_whole_stills ... ok
+test pool::tests::a_file_saved_over_an_open_one_conforms_once_forgotten ... ok
+test pool::tests::a_movie_opening_in_place_of_a_refused_one_clears_the_refusal ... ok
+test pool::tests::a_refusal_published_after_its_path_is_forgotten_is_not_kept ... ok
+test pool::tests::a_movie_replacing_a_refused_one_conforms_once_forgotten ... ok
+test pool::tests::a_refused_movie_stays_refused_when_its_slot_is_closed ... ok
+test pool::tests::a_refused_movie_plays_no_conformed_sound ... ok
+test pool::tests::a_retryable_open_failure_records_no_conform_failure ... ok
+test pool::tests::a_second_size_of_a_still_is_resampled_from_the_first_decode ... ok
+test pool::tests::a_short_conform_cannot_silence_a_newly_exposed_tail ... ok
+test pool::tests::a_stalled_conform_rename_holds_up_no_other_footage ... ok
+test pool::tests::a_still_cached_both_as_frame_and_whole_still_is_offered ... ok
+test pool::tests::a_thread_decoding_a_picture_does_not_wait_for_one ... ok
+test localize::tests::no_copy_starts_between_the_scan_and_its_publication ... ok
+test pool::tests::audio_read_reopens_a_file_after_a_transient_open_failure ... ok
+test pool::tests::a_waiting_request_called_off_stops_waiting ... ok
+test pool::tests::cancellable_sets_the_shared_decoder_cancel_context ... ok
+test pool::tests::cold_picture_clock_preflight_refuses_an_indexed_only_audio_source ... ok
+test pool::tests::audio_that_fails_to_decode_is_not_conformed ... ok
+test pool::tests::conform_blocks_preserve_bits_and_propagate_short_write_failures ... ok
+test pool::tests::concurrent_requests_for_a_frame_decode_it_once ... ok
+test pool::tests::conform_chunks_keep_their_times_on_long_files ... ok
+test pool::tests::describe_problem_unwraps_shared_decoder_errors ... ok
+test pool::tests::failed_picture_clock_preflight_keeps_the_indexed_decoder ... ok
+test pool::tests::decoding_audio_at_a_zero_mix_rate_does_not_divide_by_zero ... ok
+test pool::tests::float_exr_is_encoded_with_the_requested_curve ... ok
+test pool::tests::forgotten_paths_stay_bounded ... ok
+test pool::tests::frame_count_tolerates_zero_denominator ... ok
+test pool::tests::frame_index_loops_and_clamps ... ok
+test pool::tests::frames_and_stills_held_elsewhere_are_not_offered ... ok
+test pool::tests::htj2k_exr_is_reported_as_unsupported ... ok
+test pool::tests::invalidated_opens_cannot_restore_playback_problems ... ok
+test pool::tests::lru_keeps_8_bit_frames_apart_at_a_quarter_of_the_bytes ... ok
+test pool::tests::lru_respects_budget_and_recycles ... ok
+test pool::tests::forgetting_one_file_keeps_another_files_decode ... ok
+test pool::tests::movie_dispatch_does_not_reenter_a_locked_source ... ok
+test pool::tests::movie_dispatch_releases_queued_work_after_a_panic ... ok
+test pool::tests::model_files_on_other_computers_are_not_read ... ok
+test pool::tests::open_sources_are_capped_least_recently_used_first ... ok
+test pool::tests::playback_problems_are_independent_until_the_file_is_forgotten ... ok
+test pool::tests::picture_clock_preflight_retries_a_transient_open_without_reload ... ok
+test pool::tests::reads_queued_before_a_forget_keep_nothing ... ok
+test pool::tests::recent_whole_stills_are_capped_and_expire ... ok
+test pool::tests::recycled_buffers_are_held_bytes_and_go_first ... ok
+test pool::tests::shared_and_duplicate_decodes_report_each_vector_selection ... ok
+test pool::tests::preserve_rgb_reads_float_exr_values_unconverted ... ok
+test pool::tests::sizes_of_a_still_asked_for_at_once_share_one_decode ... ok
+test pool::tests::unreadable_audio_is_an_error_for_try_audio ... ok
+test probe::tests::degenerate_durations_have_no_rate ... ok
+test probe::tests::exact_and_variable_rates_keep_the_readers_estimate ... ok
+test probe::tests::hlg_video_imports_tone_mapped ... ok
+test probe::tests::millisecond_rounded_frame_times_average_to_their_rate ... ok
+test probe::tests::model_side_files_are_not_read_from_other_computers ... ok
+test probe::tests::stills_up_to_the_limit_pass_the_size_check ... ok
+test probe::tests::stream_colour_picks_the_profile ... ok
+test probe::tests::the_edit_list_trims_a_movie_to_the_frames_it_shows ... ok
+test read_tests::large_zip_files_other_than_photocraft_are_read_whole ... ok
+test read_tests::only_regular_files_are_read_whole ... ok
+test localize::tests::two_copies_in_one_free_space_reading_keep_the_reserve ... ok
+test reads::tests::a_frame_served_from_memory_reports_its_files_without_touching_them ... ok
+test reads::tests::a_sequence_frame_reports_only_its_own_file ... ok
+test reads::tests::a_changed_file_renders_only_the_layer_buffers_that_read_it_again ... ok
+test reads::tests::precomps_and_layers_read_by_effects_report_their_files ... ok
+test reads::tests::projects_with_the_same_item_ids_never_share_a_layer_entry ... ok
+test stream::tests::a_failed_head_read_is_an_error_only_on_the_picture_clock ... ok
+test reads::tests::missing_unreadable_files_and_damaged_layer_entries_never_serve_stale_buffers ... ok
+test stream::tests::generated_mjpeg_mov_preserves_legacy_probe_and_seek ... ok
+test wav_markers::tests::a_marker_in_both_encodings_is_listed_once ... ok
+test pool::tests::slots_never_opened_go_before_movies ... ok
+test wav_markers::tests::a_note_names_a_cue_only_when_it_has_no_label_and_ltxt_gives_a_length ... ok
+test wav_markers::tests::cue_points_are_timed_in_samples ... ok
+test wav_markers::tests::checked_handle_preserves_wav_markers_without_reopening_the_path ... ok
+test wav_markers::tests::damaged_or_hostile_files_read_as_far_as_they_go_without_panicking ... ok
+test wav_markers::tests::hostile_rf64_size_tables_read_as_far_as_they_go_without_panicking ... ok
+test wav_markers::tests::shared_sources_deduplicate_after_app_tick_quantization ... ok
+test webp_anim::tests::a_damaged_webp_tail_keeps_frames_already_decoded ... ok
+test wav_markers::tests::importing_a_wav_puts_its_markers_on_the_footage ... ok
+test webp_anim::tests::a_huge_animation_is_refused_before_decoding ... ok
+test webp_anim::tests::a_still_webp_stays_a_still ... ok
+test webp_anim::tests::an_animated_webp_is_a_movie_with_its_frames ... ok
+test webp_anim::tests::conflicting_canvas_headers_are_refused ... ok
+test webp_anim::tests::a_truncated_animated_webp_is_an_error_not_a_panic ... ok
+test webp_anim::tests::delays_rounded_to_milliseconds_read_as_the_standard_rate ... ok
+test webp_anim::tests::shared_webp_frames_match_legacy_subrect_blending_and_disposal ... ok
+test wav_markers::tests::a_huge_adtl_list_is_read_in_linear_time_and_only_for_the_cue_points_that_exist ... ok
+test webp_anim::tests::decoding_keeps_every_frame_past_the_probe_frame_count ... ok
+test pool::tests::a_request_after_forget_does_not_join_the_old_decode ... ok
+
+test result: ok. 325 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.06s
+
+     Running tests/it/main.rs (target/debug/build/effectcraft-media/612ab4dfad3423c2/out/it-612ab4dfad3423c2)
+
+running 87 tests
+test aac_layout::latm_fallback_keeps_playable_streams_and_warns_only_about_omissions ... ok
+test aac_layout::an_empty_audio_track_lends_its_configuration_to_no_other ... ok
+test aac_layout::matroska_aac_layouts_mix_by_speaker ... ok
+test avi_mjpeg::generated_mjpeg_avi_preserves_video_seek_and_pcm_alignment ... ok
+test downmix::each_channel_reaches_stereo_at_its_bs775_gain ... ok
+test downmix::hostile_channel_counts_do_not_panic ... ok
+test downmix::loud_surround_does_not_clip ... ok
+test downmix::mono_and_stereo_keep_their_level ... ok
+test exif_orientation::exif_orientation_is_applied_to_stills ... ok
+test exr_aces::exr_tagged_with_aces_primaries_imports_in_that_space ... ok
+test aac_layout::adts_aac_layouts_mix_by_speaker ... ok
+test file_timecode::a_movies_start_timecode_is_read ... ok
+test file_timecode::shared_mov_preserves_recorded_start_timecode ... ok
+test file_timecode::shared_mov_timecode_rebases_edl_labels_on_its_own_presentation_clock ... ok
+test footage::a_called_off_read_does_not_decode ... ok
+test footage::a_damaged_avi_loses_only_what_is_damaged ... ok
+test footage::an_invalid_avi_is_an_import_error ... ok
+test footage::an_unsupported_stream_reports_why_it_shows_no_picture ... ok
+test footage::audio_delayed_first_packet_honored_on_sequential_and_seek ... ok
+test footage::audio_only_isobmff_and_matroska_route_through_craft_audio ... ok
+test footage::audio_real_silence_gap_honored_on_sequential_and_seek ... ok
+test footage::avi_and_mpegts_route_through_craft_media_with_seek_and_cancel ... ok
+test footage::avi_mjpeg_with_pcm_audio ... ok
+test footage::avi_with_an_unsupported_codec_says_so ... ok
+test footage::cache_budget_evicts ... ok
+test footage::checked_handle_refuses_a_model_that_requests_side_files ... ok
+test footage::cineon_still_shows_code_values ... ok
+test footage::concurrent_first_reads_open_a_file_once ... ok
+test exr_golden::exr_pictures_and_channels_are_bit_identical ... ok
+test footage::concurrent_requests ... ok
+test footage::conformed_flac_audio_reads_back_like_the_decoder ... ok
+test footage::dpx_sequence_plays ... ok
+test footage::dpx_stills_match_ffmpeg ... ok
+test footage::draft_and_full_quality_cache_do_not_bleed ... ok
+test footage::fbx_imports_as_a_model ... ok
+test footage::flac_audio_of_any_shape_reads_in_device_blocks ... ok
+test footage::h264_audio_samples ... ok
+test footage::exr_still_is_linear_float ... ok
+test footage::h264_bframe_route_backward_seek_cancel_color_and_draft ... ok
+test footage::h264_frames_at_reduced_sizes ... ok
+test footage::h264_frames_at_reduced_sizes_as_8_bit_levels ... ok
+test footage::h264_mp4_probe_and_frames ... ok
+test footage::hevc_bframe_route_backward_seek_cancel_color_and_draft ... ok
+test footage::matroska_cold_seek_matches_fractional_codec_delay_rounding ... ok
+test footage::matroska_cold_seek_applies_codec_delay_once ... ok
+test footage::matroska_opus_audio_timing_and_seek ... ok
+test footage::mov_pcm_edit_lists_preserve_first_read_and_seek_timing ... ok
+test footage::mov_renders_clean_aperture_before_display_rotation ... ok
+test footage::mpeg2_picture_clock_falls_back_to_the_index_for_inconsistent_sequences ... ok
+test footage::mpeg2_picture_clock_keeps_saved_ts_edits_at_the_earliest_pts ... ok
+test footage::mpeg2_picture_clock_keeps_the_reader_of_saved_program_stream_analyses ... ok
+test footage::mpeg2_picture_clock_preserves_sparse_ps_and_regular_ts ... ok
+test footage::mpeg2_picture_clock_reports_rejected_program_stream_audio ... ok
+test footage::mxf_dnxhd_frames ... ok
+test footage::mxf_mpeg2_with_pcm_audio ... ok
+test footage::mxf_route_backward_seek_cancel_and_pcm_audio ... ok
+test footage::ordinary_relink_measures_the_open_still_instead_of_its_path ... ok
+test footage::png_sequence_import ... ok
+test footage::png_with_alpha ... ok
+test footage::prores_4444_with_alpha ... ok
+test footage::prores_alpha_uses_coded_frame_not_mov_depth ... ok
+test footage::radiance_hdr_still_is_linear_float ... ok
+test footage::resampled_audio_read_in_frame_pieces_matches_ffmpeg ... ok
+test footage::rotated_mp4_imports_upright ... ok
+test footage::rotated_mp4_matches_reference_orientation ... ok
+test footage::sequence_gaps_hold_the_previous_frame ... ok
+test footage::sequential_1080p_h264_reads_ahead_and_caches ... ok
+test footage::standalone_audio_formats_route_through_craft_audio ... ok
+test aac_layout::mpeg_aac_mixes_by_the_stream_played ... ok
+test footage::stl_imports_as_a_model ... ok
+test footage::targa_still_matches_ffmpeg ... ok
+test footage::ten_bit_frames_at_reduced_sizes_are_not_8_bit_levels ... ok
+test footage::unscaled_frames_at_reduced_sizes_are_not_8_bit_levels ... ok
+test footage::unscaled_frames_played_at_reduced_size_are_kept_once ... ok
+test footage::vector_documents_are_importable ... ok
+test footage::vp9_webm_frames ... ok
+test footage::vp9_webm_route_backward_seek_cancel_and_draft ... ok
+test footage::wav_audio ... ok
+test footage::webm_alpha_falls_back_to_filmcraft_preserving_alpha ... ok
+test footage::stills_at_reduced_sizes_are_resampled_once ... ok
+test tga::a_recognised_signature_takes_precedence_over_the_tga_extension ... ok
+test open_in_place::a_long_movie_is_read_in_place_not_whole ... ok
+test tga::malformed_tga_returns_contextual_errors ... ok
+test tga::tga_raw_and_rle_preserve_colours_orientation_and_alpha ... ok
+test tga::tga_sequence_decodes_each_frame_from_memory ... ok
+test footage::mkv_and_mp4_aac_play_continuously_without_crackle_and_seek_matches_sequential ... ok
+test aac_layout::every_aac_layout_mixes_by_speaker_in_mp4 ... ok
+
+test result: ok. 87 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.39s
+
+   Doc-tests effectcraft_media
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
