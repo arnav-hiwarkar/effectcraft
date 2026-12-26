@@ -664,6 +664,34 @@ mod tests {
     }
 
     #[test]
+    fn one_uncovered_corner_still_receives_the_full_filtered_noise_field() {
+        let mut input = Image::filled(19, 11, [0.25, 0.0, 0.0, 0.0]);
+        input.set(3, 2, [0.5; 4]);
+        let faint = [0.0125, 0.025, 0.04, 0.05];
+        input.set(18, 10, faint);
+        let settings = [("viewingMode", Value::Enum(2)), ("tweaking/softness", num(2.3)), ("tweaking/intensity", num(3.0))];
+        let dense = run("ec.noise.addgrain", &settings, Image::filled(19, 11, faint), 0.17, EffectEnv::default());
+        assert_ne!(dense.get(18, 10), faint);
+        let mut masked = settings.to_vec();
+        masked.extend([
+            ("blendWithOriginal/amount", num(100.0)),
+            (MASK_LAYER, Value::Layer(Some(7))),
+            ("blendWithOriginal/maskingLayer/maskingMode", Value::Enum(2)),
+        ]);
+        for uncovered in [false, true] {
+            let mut mask = Image::filled(19, 11, [1.0; 4]);
+            let mut expected = input.clone();
+            if uncovered {
+                mask.set(18, 10, [0.0; 4]);
+                expected.set(18, 10, dense.get(18, 10));
+            }
+            let h = host(mask);
+            let env = EffectEnv { host: Some(&h), ..Default::default() };
+            assert_eq!(run("ec.noise.addgrain", &masked, input.clone(), 0.17, env), expected);
+        }
+    }
+
+    #[test]
     fn projected_grain_masks_match_materialized_rgba_before_blur() {
         let mut mask = Image::new(13, 7);
         for (i, px) in mask.data.iter_mut().enumerate() {

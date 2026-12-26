@@ -436,17 +436,22 @@ fn add_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
         }
         return b;
     }
-    // Only a real spatial filter needs noise outside the visible region.
+    let keep_at = |i: usize| match &weights {
+        Some(OriginalWeight::Uniform(t)) if rectangular => Some(*t),
+        Some(OriginalWeight::Matte(p)) if p.data.len() == len => Some(p.data[i]),
+        _ => None,
+    };
+    // A real filter needs the entire noise field if even one pixel takes
+    // grain. A fully restored or transparent frame consumes no samples.
+    // Preserve the blend below even on hidden RGB and nonfinite weights.
+    let filtered = look.smoothing(b.scale).is_some()
+        && b.img.data.par_iter().enumerate().any(|(i, px)| px[3] > 0.0 && !matches!(keep_at(i), Some(t) if t >= 1.0));
     // Keep the dense fallback's zero fill for malformed plane lengths.
-    let planes = (!rectangular || look.smoothing(b.scale).is_some()).then(|| look.planes(w, h, size, b.scale, 101));
+    let planes = (!rectangular || filtered).then(|| look.planes(w, h, size, b.scale, 101));
     let grid = GrainGrid::new(&look, size);
     let apply = |px: &mut Px, x: usize, y: usize| {
         let i = y * w.max(1) + x;
-        let keep = match &weights {
-            Some(OriginalWeight::Uniform(t)) if rectangular => Some(*t),
-            Some(OriginalWeight::Matte(p)) if p.data.len() == len => Some(p.data[i]),
-            _ => None,
-        };
+        let keep = keep_at(i);
         if keep.is_some_and(|t| t >= 1.0) {
             return;
         }
