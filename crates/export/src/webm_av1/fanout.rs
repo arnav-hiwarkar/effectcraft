@@ -33,14 +33,14 @@ fn compatible(leader: &OutputModule, other: &OutputModule) -> bool {
     {
         return false;
     }
-    same_picture(leader, other)
+    video_for_delivery(leader, other) == *other
 }
 
-fn same_picture(leader: &OutputModule, other: &OutputModule) -> bool {
+fn video_for_delivery(leader: &OutputModule, other: &OutputModule) -> OutputModule {
     // Omit only the container, delivery name and audio. New output controls
     // fail closed until accounted for. Both formats use av1_config and leave
     // the requested dimensions intact, including odd dimensions.
-    let projected = OutputModule {
+    OutputModule {
         output: other.output.clone(),
         name: other.name.clone(),
         format: other.format,
@@ -52,8 +52,7 @@ fn same_picture(leader: &OutputModule, other: &OutputModule) -> bool {
         opus_bitrate_kbps: other.opus_bitrate_kbps,
         opus_application: other.opus_application,
         ..leader.clone()
-    };
-    projected == *other
+    }
 }
 
 fn fresh(path: &str) -> bool {

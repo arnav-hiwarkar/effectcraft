@@ -12,7 +12,7 @@ use effectcraft_raster::Image;
 use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::{IndexedParallelIterator, IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
 
-use super::{Block, MAX_GROUP_BYTES, StagedWebm, Writer, file_targets, frame_ms, same_picture, video_track};
+use super::{Block, MAX_GROUP_BYTES, StagedWebm, Writer, file_targets, frame_ms, video_for_delivery, video_track};
 use crate::credits::{self, Permit, Stage};
 use crate::encode::{Input, Packet, Pixels, VideoEncoder, output_codes};
 use crate::hevc_av1::Av1;
@@ -82,6 +82,39 @@ pub(super) fn generated_queue(job: &Job<'_>) -> bool {
 
 fn rated(output: &OutputModule) -> bool {
     webm_av1(output) && output.codec.rate_control == RateControlMode::Bitrate && output.bitrate_kbps >= 50
+}
+
+fn same_resize(a: &OutputModule, b: &OutputModule) -> bool {
+    // frame_size returns the crop unchanged when disabled. With aspect
+    // locked it derives height from width and the common cropped frame.
+    let mut resize = a.resize;
+    if !resize.enabled && !b.resize.enabled {
+        return true;
+    }
+    if resize.lock_aspect && b.resize.lock_aspect {
+        resize.height = b.resize.height;
+    }
+    resize == b.resize
+}
+
+fn same_picture(leader: &OutputModule, other: &OutputModule) -> bool {
+    // Templates keep dormant controls across format and mode changes.
+    // Compare a projection only. Publication still checks the raw module.
+    let mut video = video_for_delivery(leader, other);
+    if same_resize(leader, other) {
+        video.resize = other.resize;
+    }
+    if !leader.crop.enabled && !other.crop.enabled {
+        video.crop = other.crop;
+    }
+    // WebM AV1 takes its rate mode and quantizer from av1_config. The
+    // legacy WebM switch and generic quality slider belong to VP9 here.
+    video.webm_bitrate = other.webm_bitrate;
+    video.quality = other.quality;
+    if video.codec.rate_control == RateControlMode::Bitrate {
+        video.codec.quality = other.codec.quality;
+    }
+    video == *other
 }
 
 fn compatible(leader: &OutputModule, other: &OutputModule, copies_only: bool) -> bool {
@@ -370,7 +403,7 @@ impl Ladder<'_> {
     fn open_rung(&mut self, job: &Cx, leader: &[u8], index: usize, room: &mut u64) -> Result<Rung> {
         let (output, path) = self.targets[index];
         // Admission permitted different rates and resizes. Recompare the
-        // original modules here, ignoring ONLY audio and delivery fields.
+        // active video settings before borrowing any track or packets.
         if same_picture(job.output, output) {
             return Rung::open(job, output, path, self.rate, self.total, leader, None);
         }
@@ -398,7 +431,7 @@ impl Renditions for Ladder<'_> {
                 log::info!("AV1 ladder stopped at a different video recipe during leader replay");
                 break;
             }
-            if job.output.resize != output.resize && !job.ladder_resize_compatible(output) {
+            if !same_resize(job.output, output) && !job.ladder_resize_compatible(output) {
                 log::info!("AV1 ladder kept the device conversion for a different resize");
                 break;
             }

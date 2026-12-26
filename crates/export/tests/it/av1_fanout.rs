@@ -668,3 +668,63 @@ fn webm_soundtracks_borrow_two_interleaved_video_histories_under_one_extra_encod
     assert!(fs::read(&paths[4]).unwrap() == fs::read(path).unwrap());
     assert!(!paths[5].exists() && !paths[6].exists());
 }
+
+#[test]
+fn archived_template_controls_do_not_spend_another_webm_encoder() {
+    use effectcraft_export::export_av1_ladder;
+    use effectcraft_export::render_queue::ResizeQuality;
+
+    let (source, id) = project(None);
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let pool = MediaPool::new();
+    for mode in [RateControlMode::Bitrate, RateControlMode::Quality] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("master.webm");
+        let mut master = webm(&OutputModule::for_format(OutputFormat::Av1));
+        master.audio = AudioOutput::Off;
+        master.codec.rate_control = mode;
+        master.keyframe_interval = 4;
+        master.resize.enabled = mode == RateControlMode::Quality;
+        master.resize.lock_aspect = true;
+        master.resize.width = 47;
+        let mut outputs = Vec::new();
+        for i in 1..=11 {
+            let mut copy = master.clone();
+            copy.quality = i;
+            copy.webm_bitrate = i % 2 == 0;
+            copy.crop.left = i32::from(i);
+            copy.resize.height = u32::from(i);
+            if mode == RateControlMode::Bitrate {
+                copy.codec.quality = i;
+                copy.resize.width = u32::from(i);
+                copy.resize.quality = ResizeQuality::Low;
+            }
+            outputs.push(copy);
+        }
+        // An active rate or quantizer change cannot borrow this stream.
+        // Even the identical final module must wait for its own queue slot.
+        let mut different = master.clone();
+        match mode {
+            RateControlMode::Bitrate => different.bitrate_kbps += 50,
+            RateControlMode::Quality => different.codec.quality = 10,
+        }
+        let copies = outputs.len();
+        outputs.extend([different, master.clone()]);
+        let paths: Vec<_> = (0..outputs.len()).map(|i| dir.path().join(format!("out-{i}.webm"))).collect();
+        let targets: Vec<_> = outputs.iter().zip(&paths).map(|(o, p)| (o, p.to_str().unwrap())).collect();
+        let mut leader = job((&source, id), &pool, &settings, &master, &path);
+        leader.options.free_memory = Some(&|| Some(0));
+        let (report, stages) = block_on(export_av1_ladder(&leader, &targets, &mut |_| true)).unwrap();
+        assert_eq!(stages.len(), copies, "{}", report.timing.encoder);
+        assert!(report.timing.encoder.contains(&format!("{copies} WebM outputs reused AV1 packets")));
+        for ((stage, output), target) in stages.into_iter().zip(&outputs).zip(&paths) {
+            let slot = job((&source, id), &pool, &settings, output, target);
+            stage.publish_for(&slot).unwrap();
+            let reference = target.with_extension("solo.webm");
+            let solo = Job { path: reference.to_str().unwrap(), ..slot };
+            block_on(effectcraft_export::export_continuous_async(&solo, &mut |_| true)).unwrap();
+            assert!(fs::read(target).unwrap() == fs::read(reference).unwrap(), "{mode:?} diverged at {target:?}");
+        }
+        assert!(paths[copies..].iter().all(|p| !p.exists()));
+    }
+}
