@@ -26,4 +26,5 @@ jobs:
         if: success() || failure()
         env:
           EFFECTCRAFT_SEQUENCE_PARALLEL: '1'
-        run: cargo test --locked -p effectcraft-export --test it -- frame_reuse:: exr_scene_linear:: image_sequence
+        run: |
+          cargo test --locked -p effectcraft-export --test it -- frame_reuse:: exr_scene_linear:: image_sequence
