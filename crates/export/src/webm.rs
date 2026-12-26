@@ -25,7 +25,7 @@ use effectcraft_time::{FrameRate, Tick};
 use crate::encode::{Codes, Input, Pixels, mix, output_codes, pcm_bytes, planes_mismatch, priors};
 use crate::kept::{Runs, Stream, StreamPlan};
 use crate::pipeline::{Beside, Stage};
-use crate::{Cx, ExportError, Report, Result, State, io, wants_audio};
+use crate::{Cx, ExportError, OutputModule, Report, Result, State, io, wants_audio_for};
 
 pub(crate) mod cluster;
 use cluster::{Packet, write_clusters};
@@ -113,9 +113,9 @@ impl Frame {
 }
 
 /// The Opus encoder of a WebM output: the module's channel count, bitrate and application.
-pub(crate) fn opus_encoder(job: &Cx) -> Result<opus::Encoder> {
-    let channels = job.output.audio_channels;
-    let kbps = job.output.opus_bitrate_kbps;
+fn opus_encoder(output: &OutputModule) -> Result<opus::Encoder> {
+    let channels = output.audio_channels;
+    let kbps = output.opus_bitrate_kbps;
     if !(1..=2).contains(&channels) {
         return Err(ExportError::Unsupported(format!("Opus requires mono or stereo, got {channels} channels")));
     }
@@ -124,7 +124,7 @@ pub(crate) fn opus_encoder(job: &Cx) -> Result<opus::Encoder> {
     if !(min..=510).contains(&kbps) {
         return Err(ExportError::Unsupported(format!("Opus at {channels} channels requires {min}–510 kbps, got {kbps} kbps")));
     }
-    let app = match job.output.opus_application {
+    let app = match output.opus_application {
         effectcraft_project::render_queue::OpusApplication::Audio => opus::Application::Audio,
         effectcraft_project::render_queue::OpusApplication::Voip => opus::Application::Voip,
     };
@@ -241,11 +241,15 @@ pub(crate) struct OpusTrack {
 
 impl OpusTrack {
     pub(crate) fn new(job: &Cx, start: Tick, end: Tick) -> Result<Self> {
+        Self::for_output(job, job.output, start, end)
+    }
+
+    pub(crate) fn for_output(job: &Cx, output: &OutputModule, start: Tick, end: Tick) -> Result<Self> {
         // A saved PCM preference is inactive for Opus. Its mixer, OpusHead and
         // SamplingFrequency all use the codec's 48 kHz clock.
         let cursor = start.to_units_floor(i64::from(OPUS_RATE));
         let end = end.to_units_floor(i64::from(OPUS_RATE));
-        let enc = (end > cursor && wants_audio(job)).then(|| opus_encoder(job)).transpose()?;
+        let enc = (end > cursor && wants_audio_for(job, output)).then(|| opus_encoder(output)).transpose()?;
         Ok(Self { enc, cursor, end, pcm: vec![], packets: 0 })
     }
 
@@ -262,9 +266,7 @@ impl OpusTrack {
     }
 
     pub(crate) fn until(&mut self, job: &Cx, until: Tick, finish: bool, mut push: impl FnMut(i64, Vec<u8>, u32)) -> Result<()> {
-        if !self.enabled() {
-            return Ok(());
-        }
+        let Some(channels) = self.enc.as_ref().map(|enc| enc.channels()) else { return Ok(()) };
         let end = if finish { self.end } else { until.to_units_floor(i64::from(OPUS_RATE)).min(self.end) };
         loop {
             if job.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -274,7 +276,7 @@ impl OpusTrack {
             if end > self.cursor {
                 let n = (end - self.cursor).min(4 * i64::from(OPUS_RATE));
                 let start = Tick::from_units(self.cursor, i64::from(OPUS_RATE));
-                self.pcm.extend(mix(job, start, n as usize, OPUS_RATE));
+                self.pcm.extend(crate::encode::mix_channels(job, start, n as usize, OPUS_RATE, channels));
                 self.cursor += n;
             }
             let done = self.cursor >= end;
@@ -691,7 +693,7 @@ mod tests {
                 options: Default::default(),
             };
             let cx = Cx::new(&job);
-            let delay = usize::from(opus_encoder(&cx).unwrap().pre_skip());
+            let delay = usize::from(opus_encoder(cx.output).unwrap().pre_skip());
             let first = 17;
             assert!(!OpusTrack::new(&cx, tick(first), tick(first) + Tick(1)).unwrap().enabled());
             for count in [1, frame - delay - 1, frame - delay, frame - delay + 1, frame, 2 * frame + 1] {

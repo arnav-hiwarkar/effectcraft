@@ -4,6 +4,9 @@
 //! SimpleBlocks carry the key-frame flag only on AV1 key frames (the Cues-less layout of the
 //! VP9 writer: players seek by scanning clusters).
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod fanout;
+
 use std::io::Write;
 
 use effectcraft_project::Comp;

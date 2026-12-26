@@ -328,6 +328,9 @@ impl Av1 {
 }
 
 impl VideoEncoder for Av1 {
+    fn webm_private(&self) -> Option<Vec<u8>> {
+        Some(self.av1c())
+    }
     fn sample_entry(&self) -> SampleEntry {
         let cfg = Av1Config::parse(&self.enc.av1c()).unwrap_or_default();
         let mut entry = SampleEntry::video(FourCc(*b"av01"), CodecConfig::Av1(cfg), self.w as u16, self.h as u16);
