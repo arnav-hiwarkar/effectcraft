@@ -520,3 +520,42 @@ fn signed_grade_filters_virtual_margins_and_preserves_the_box_fallback() {
         assert_eq!(actual.planes(10, w, h).unwrap(), expected.planes(10, w, h).unwrap());
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn deep_geometry_reaches_serial_and_gop_writers_without_enabling_the_byte_sink() {
+    use effectcraft_project::render_queue::CodecProfile;
+    use std::sync::atomic::Ordering;
+
+    let (mut project, id) = artwork();
+    project.settings.bit_depth = BitDepth::Bpc32;
+    let settings = RenderSettings { field_render: FieldRender::LowerFirst, ..Default::default() };
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.profile = CodecProfile::Main10;
+    output.crop = Crop { enabled: true, top: 13, left: -1, right: 55, bottom: 39, ..Default::default() };
+    output.resize = Resize { enabled: true, width: 31, height: 17, lock_aspect: false, quality: ResizeQuality::High };
+    let job = job(&project, id, &settings, &output);
+    let mut staged = Cx::with_sink_setting(&job, Some(false));
+    staged.clip_crop = false;
+    let comp = staged.comp().unwrap();
+    let (w, h) = output.output_size(comp, &settings);
+    let size = (Channels::Rgb, w, h);
+    let input = Input::Main10 { share_with_gop: false };
+    let reference = block_on(staged.movie_frames(comp, vec![3], &Held::new(), size, input));
+    assert_eq!(staged.main10_packs.load(Ordering::Relaxed), 0);
+    let expected = reference[0].planes(10, w, h).unwrap();
+    for clip in [false, true] {
+        let mut cx = Cx::with_sink_setting(&job, None);
+        cx.clip_crop = clip;
+        assert!(!cx.use_cpu_sink(Channels::Rgb, Input::Yuv420(Yuv420::default())));
+        assert!(!cx.use_cpu_sink(Channels::Alpha, input));
+        let comp = cx.comp().unwrap();
+        let serial = block_on(cx.movie_frames(comp, vec![3], &Held::new(), size, input));
+        assert_eq!(serial[0].planes(10, w, h).unwrap(), expected);
+        let gop = block_on(cx.gop_frames(comp, vec![3], size, Input::Main10 { share_with_gop: true }, true));
+        let Pixels::Hevc10(p) = &gop[0] else { panic!("GOP lost shared Main10 planes") };
+        let Frame420::Bits10(want) = expected.as_ref() else { panic!("expected ten-bit reference") };
+        assert_eq!(p.as_ref(), want);
+        assert_eq!(cx.main10_packs.load(Ordering::Relaxed), 2);
+    }
+}

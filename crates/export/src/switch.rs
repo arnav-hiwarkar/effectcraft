@@ -68,6 +68,13 @@ impl Exact {
         let read = |name| std::env::var_os(name).map(|v| v == "1");
         !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA").or(Some(default)))
     }
+
+    /// For a part of the feature that relies on nothing but what every export relies on already: on,
+    /// unless the feature or all of them are turned off.
+    pub fn allowed(self) -> bool {
+        let read = |name| std::env::var_os(name).map(|v| v == "1");
+        !cfg!(target_arch = "wasm32") && read(self.variable()).or(read("EFFECTCRAFT_TESSERA")).unwrap_or(true)
+    }
 }
 
 fn decide(own: Option<bool>, all: Option<bool>) -> bool {
