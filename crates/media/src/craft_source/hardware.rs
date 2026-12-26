@@ -230,9 +230,20 @@ struct Batch {
     // First retained picture. A reverse request selects the last one.
     target: usize,
     end: usize,
+    // Compressed input stays contiguous. Only a synchronous VAAPI reverse
+    // run can select nonconsecutive pictures for the two output pipes.
+    step: usize,
 }
 
 impl Batch {
+    fn downloads(self) -> impl ExactSizeIterator<Item = usize> {
+        (self.download..self.end).step_by(self.step)
+    }
+
+    fn retained(self) -> impl ExactSizeIterator<Item = usize> {
+        (self.target..self.end).step_by(self.step)
+    }
+
     fn plan(format: Format, track: &Track, target: usize, room: usize, slots: usize, transfer: Transfer) -> Option<Self> {
         let start = track.sync_sample_before(target);
         if start > target || !track.samples.get(start)?.is_sync {
@@ -256,7 +267,7 @@ impl Batch {
             bytes += sample.size as usize;
             end += 1;
         }
-        (target < end).then_some(Self { format, start, download, target, end })
+        (target < end).then_some(Self { format, start, download, target, end, step: 1 })
     }
 
     // Keep two independently verified windows within the existing large
@@ -444,7 +455,7 @@ impl Route {
                     "media: hardware download verified, input_frames={} surface_preroll={} pipe_bytes={} cached_frames={} prefetched={prefetched} demand_us={}",
                     batch.end - batch.start,
                     batch.download - batch.start,
-                    (batch.end - batch.download) * batch.format.bytes(),
+                    batch.downloads().len() * batch.format.bytes(),
                     self.frames.len(),
                     started.elapsed().as_micros()
                 );
