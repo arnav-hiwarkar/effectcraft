@@ -1957,6 +1957,30 @@ fn repeated_deliveries_keep_distinct_interior_samples_and_effect_switches() {
 }
 
 #[test]
+fn a_segment_and_a_fresh_pulldown_can_sample_different_layers_in_the_same_span() {
+    use effectcraft_project::render_queue::{FieldRender, Pulldown, TimeSpan};
+    use effectcraft_time::FrameRate;
+
+    let (mut s, _, outer, _, _, wrapper) = queued_comp_with_missing_effect();
+    let p = std::sync::Arc::make_mut(&mut s.project);
+    let layer = p.comp_mut(outer).unwrap().layer_mut(LayerId(wrapper)).unwrap();
+    (layer.in_point, layer.out_point) = (Tick::from_seconds_f64(0.12), Tick::from_seconds_f64(0.13));
+    let mut row = p.render_queue[0].clone();
+    row.settings.time_span = TimeSpan::Custom { start: Tick::from_seconds_f64(0.2), end: Tick::from_seconds_f64(0.3) };
+    row.settings.frame_rate = Some(FrameRate::new(10, 1));
+    row.settings.field_render = FieldRender::UpperFirst;
+    row.settings.pulldown = Pulldown::Wwssw;
+    p.render_queue = vec![row.clone(), row.clone()];
+    assert!(s.queued_missing_effects().is_empty());
+
+    // A fresh grid starts at 250 ms. The third output frame of the original
+    // grid spans two film frames and still reads the one at 125 ms.
+    row.settings.pulldown_origin = Some((Tick::ZERO, 2));
+    std::sync::Arc::make_mut(&mut s.project).render_queue.push(row);
+    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+}
+
+#[test]
 fn queue_follows_both_mattes_with_a_duplicate_id_through_a_cycle() {
     use effectcraft_project::{MatteKind, TrackMatte};
     let (mut s, _, outer, _, _, wrapper) = queued_comp_with_missing_effect();

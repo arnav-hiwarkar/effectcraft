@@ -1279,7 +1279,8 @@ impl Session {
                     let s = &item.settings;
                     let (start, end) = s.span(comp);
                     let rate = s.rate(comp);
-                    let clock = (start.0, end.0, rate.num, rate.den, s.field_render as u8, s.pulldown as u8, s.pulldown_origin.map(|(t, offset)| (t.0, offset)));
+                    let origin = s.pulldown_origin.map(|(t, offset)| (t.0, offset));
+                    let clock = (start.0, end.0, rate.num, rate.den, s.field_render as u8, s.pulldown as u8, origin);
                     let switches = (rules.effects as u8, rules.solo_off, rules.guides, rules.proxy);
                     if !roots.insert((item.comp, clock, switches)) {
                         return None;
