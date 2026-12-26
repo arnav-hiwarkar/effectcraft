@@ -58,6 +58,17 @@ The original fragment ordinals must survive trimming and every downloaded pictur
 must match its receipt. If the driver or helper rejects the graph, the reader
 uses its independent software cursor.
 
+When two layers repeatedly hold distant pictures from the same source, a
+jump can keep the last requested picture from a single-position window.
+This uses one slot within the same 16-picture, 64 MiB limit. It can shorten
+the new forward suffix by one picture. The retained picture owns only
+verified host planes and its original timestamp. Another request for it
+can return the same allocation without reopening the decoder. A one-slot
+budget, adjacent scan or new window that already includes the old position
+needs no separate hold. A third distant position can still cause churn.
+Compare alternating holds with ordinary forward reads and random jumps
+before attributing a wall-time improvement to fewer helper starts.
+
 A single step backward keeps the usual forward suffix for a quick return.
 After two successive steps backward, the next miss on that scan retains the
 requested picture and as many earlier pictures as fit back to its IDR. The
@@ -88,8 +99,8 @@ Windows accepts `EFFECTCRAFT_HW_DECODE=d3d11va` and an absolute drive path in `E
 
 Set `EFFECTCRAFT_HW_PREFETCH=1` before opening a source to opt into lookahead with D3D11VA, CUDA or VAAPI. Leave it unset for the synchronous control. On VideoToolbox this switch enables the verified seek pool described below. Mac forward reads stay synchronous and keep their larger sequential window. The opt-in also permits crossing validated IDRs and enables device-side preroll trimming on CUDA and D3D11VA. VAAPI trims even on synchronous reads. An unsupported helper option or failed device read falls back to the independent software cursor. Device-specific concealment can change decoded bytes on damaged input. Hardware results remain session-only.
 
-- A demand miss starts small. Requesting the first three quarters of a multi-picture window in order earns one future window. Repeating the current picture does not advance the count. Skipping or going backwards disarms the prediction. Preparing and validating compressed input still takes place on the caller.
-- The worker can overlap process startup, decode, download, checksum and unpack with remaining frame use. The next window holds at most 64 pictures or 128 MiB. Both windows together fit 256 MiB and the source's remaining GOP slots and bytes. The first uncached request must match the predicted first index and still have room. Otherwise the reader discards the work. The worker transfers owned planes only after successful exit and complete verification. It never publishes into the software cache.
+- A demand miss starts small. Requesting the first three quarters of a multi-picture window in forward order earns one future window. Repeating the current picture does not advance the count. Skipping or going backwards disarms forward prediction. Preparing and validating compressed input still takes place on the caller.
+- The worker can overlap process startup, decode, download, checksum and unpack with remaining frame use. The next window holds at most 64 pictures or 128 MiB. Both windows together fit 256 MiB and the source's remaining GOP slots and bytes. The first uncached request must match the predicted entry index and still have room. Otherwise the reader discards the work. The worker transfers owned planes only after successful exit and complete verification. It never publishes into the software cache.
 - The helper owns the native pool for one fragment. The request for extra hardware frames is capped by the number of following pictures, four slots and 48 MiB of visible NV12/P010 payload. This excludes decoder reference frames, pitch, alignment and driver overhead. There is no cross-process native handle or pool shared across launches. The single process permit covers speculative workers, all pipes and reaping. Cancellation and source drop signal the worker without joining a potentially blocked driver.
 - Measure whole-export wall including unused windows, fragment preparation, cancellation and software fallback. Compare prefetched demand wait against the synchronous control. Count raw bytes on **all** helper runs, including abandoned work, with an external trace. Cache publication logs alone undercount speculative traffic. At UHD a 59-frame preroll avoids about 734 MB of NV12 or 1.47 GB of P010 downloads compared with sending every picture. With full preroll the 384 MiB pipe cap sends that long seek to software.
 
@@ -97,10 +108,28 @@ Run the paired corpus above on each backend. Include no-footage demo, title, car
 
 ### Alternating offsets and reverse reads
 
-With `EFFECTCRAFT_HW_PREFETCH=1`, VideoToolbox, D3D11VA, CUDA and VAAPI permit up to four positions on one movie to reuse verified host pictures. A jump can retain three earlier windows in order of most recent use. The incoming window gets first claim on the available source slots, byte allowance and 256 MiB combined limit. Each older window must fit in the remaining space. Switching windows disarms prediction. The reader skips prediction if the first expected picture is already cached. Starting a prediction releases parked windows first. An exhausted run can advance while the other offset stays cached. The pool holds CPU planes only. An outstanding consumer can finish using a frame after eviction, independently of the helper's lifetime.
+With `EFFECTCRAFT_HW_PREFETCH=1`, VideoToolbox, D3D11VA, CUDA and VAAPI permit up to four positions on one movie to reuse verified host pictures. A jump can retain three earlier windows. The incoming window gets first claim on the available source slots, byte allowance and 256 MiB combined limit. Each older window must fit in the remaining space. Switching windows disarms prediction. The reader skips prediction if the first expected picture is already cached. Starting a prediction releases parked windows first. An exhausted run can advance while the other offset stays cached. The pool holds CPU planes only. An outstanding consumer can finish using a frame after eviction, independently of the helper's lifetime.
 
 When all four positions have served only their first picture, another isolated seek downloads just the requested picture. This saves wire traffic on scattered reads. It still needs a fresh helper and the preceding IDR. A step to the following picture restores normal read-ahead, so the start of a new forward scan can pay one extra launch.
 
 A request immediately before the active window first keeps up to 16 pictures or 64 MiB of the required decode ending at that request. After a whole reverse window is consumed in descending order, the next adjacent backstep can keep up to 64 pictures or 256 MiB. Earlier complete groups are included only if their IDRs, pictures and compressed bytes fit. The helper still decodes in forward order and must verify the entire batch. The caller selects the requested tail picture, with its original timestamp. Forward jumps, skips and alternating offsets cannot earn this larger reverse window.
 
-Measure alternating offsets and sustained reverse scans separately. Include all-IDR, long GOP, two through five offsets, a single cache slot, and a reversal immediately after the window grows. Up to four positions can avoid repeated launches while five positions can still evict each other. A direction change may waste most of a large download. Count abandoned work and peak host memory alongside wall time. No hardware throughput or parity claim follows from fewer planned launches.
+Measure alternating offsets and sustained reverse scans separately. Include all-IDR, long GOP, two through five offsets, a single cache slot, and a reversal immediately after the window grows. Four positions can avoid repeated launches. Five positions can still cause repeated misses. A direction change may waste most of a large download. Count abandoned work and peak host memory alongside wall time. No hardware throughput or parity claim follows from fewer planned launches.
+
+### Reverse retiming
+
+With the seek pool enabled, two consecutive equal backward steps of two to four source pictures also qualify for a larger reverse window. Repeated holds count once. The reader still decodes and verifies every intervening picture in forward order, including pictures the retime skips. It returns the requested ordinal with the source timestamp. A different step resets this prediction. The adjacent reverse policy still applies independently. Larger skips and windows too small to reach the following step get no stride-based expansion.
+
+Compare a reversed 60 fps source sampled at 30 fps with an irregular scrub and a sudden turn after the third demand. A long steady run can amortize setup and preroll. A false prediction can waste most of a 256 MiB download. Count all transferred pictures and helper starts in addition to whole-export wall.
+
+### Scrub eviction
+
+The pool remembers the last 16 distinct requested source ordinals. On a revisit, the old position in this list counts distinct other pictures requested since the last visit. A hold leaves the list alone. A window can earn preference from a picture actually served from that window. Its score is the smaller of its pictures' scores, where each score is the larger of the previous reuse distance and the number of distinct pictures seen since. Old scores disappear as requests leave the history.
+
+Only one parked window gets preference on a demand miss. Among windows that fit, the shortest score wins, with recent use breaking ties. Remaining positions follow recency. This can keep a repeatedly revisited frame through a few one-off seeks. A large preferred window can displace multiple smaller runs. A forward prediction still takes priority. The history contains only ordinals and distances and drops with the route on fallback or cancellation.
+
+### Overlapping reverse reads
+
+An uninterrupted descending run on Linux or Windows can start one earlier batch after consuming three quarters of a reverse window of at least four pictures. The worker needs room for the complete next demand window alongside the active one, within the same 128 MiB speculative and 256 MiB combined limits. A parked position prevents reverse prediction. If overlap would require a smaller batch, the next request remains synchronous.
+
+A hold preserves the prediction. A turn or skip within the active window retires it. At a miss, only the exact last ordinal of the predicted batch can consume the result. The helper still emits increasing ordinals, and the host verifies them all before returning the tail. Measure cold reverse scans separately from repeated changes of direction, which can pay for a prediction without using it. Mac scheduling remains synchronous.

@@ -55,6 +55,15 @@ impl VideoProvider {
         }
     }
 
+    fn tuning_parts(self, mode: &str) -> Option<(&str, &str)> {
+        let point = match self {
+            Self::Vaapi if cfg!(target_os = "linux") => mode.strip_prefix("surface-")?,
+            Self::Amf | Self::Qsv => mode.strip_prefix("clone-").or_else(|| mode.strip_prefix("hold-")).or_else(|| mode.strip_prefix("b1-")).unwrap_or(mode),
+            _ => return None,
+        };
+        point.split_once('-')
+    }
+
     fn advertised(api: &str) -> Option<Self> {
         [Self::VideoToolbox, Self::Nvenc, Self::Amf, Self::Qsv, Self::Vaapi, Self::MediaFoundation].into_iter().find(|p| p.name().eq_ignore_ascii_case(api))
     }
@@ -227,21 +236,16 @@ impl std::str::FromStr for VideoAdapter {
         // A mode fixes both the speed control and the rate policy. Keep
         // older, bitrate-only Intel selectors and generic CQP independent.
         if let Some((name, mode)) = api.split_once('-')
-            && let Some((preset, control)) = mode
-                .strip_prefix("hold-")
-                .or_else(|| mode.strip_prefix("clone-"))
-                .or_else(|| mode.strip_prefix("b1-"))
-                .unwrap_or(mode)
-                .split_once('-')
-            && let Some(provider @ (VideoProvider::Qsv | VideoProvider::Amf)) = VideoProvider::advertised(name)
+            && let Some(provider) = VideoProvider::advertised(name)
+            && let Some((preset, control)) = provider.tuning_parts(mode)
         {
             let valid = match provider {
-                VideoProvider::Qsv => intel::Trial::parse(preset).is_some(),
+                VideoProvider::Vaapi | VideoProvider::Qsv => intel::Trial::parse(preset).is_some(),
                 VideoProvider::Amf => matches!(preset, "speed" | "balanced" | "quality"),
                 _ => false,
             };
             if !valid {
-                return Err("expected QSV lp1..lp7 or std1..std7, or AMF speed, balanced or quality".into());
+                return Err("expected Intel QSV or Linux VAAPI surface lp1..lp7 or std1..std7, or AMF speed, balanced or quality".into());
             }
             // Hold replay lives above the helper. Its probe and receipt
             // must still match the corresponding unmodified fixed-QP mode.
@@ -695,7 +699,7 @@ impl VideoHelperEncoder {
                         if !opened.confirmed_mode(provider.name(), &params, r.bit_depth, mode, cqp) {
                             return Err(HardwareRefusal::Declined("missing or inconsistent live encoder mode receipt".into()));
                         }
-                        "three probe packets checked"
+                        if provider == VideoProvider::Vaapi { "one probe input, three probe packets checked" } else { "three probe packets checked" }
                     };
                     format!("{} (device #{}, {mode} requested, {proof}, bytes may change)", provider.name(), index + 1)
                 } else if adapter.probe {
@@ -1047,7 +1051,19 @@ fn tuned_sessions_decline_incompatible_rate_or_format_before_launch() {
         let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
         assert!(matches!(encoder.open(&request, None), Err(HardwareRefusal::Declined(_))));
     }
-    for preset in ["qsv-lp7", "qsv-std1", "amf-speed", "amf-balanced", "amf-quality", "qsv-clone-lp7", "amf-clone-speed"] {
+    for preset in [
+        "qsv-lp7",
+        "qsv-std1",
+        "amf-speed",
+        "amf-balanced",
+        "amf-quality",
+        "qsv-clone-lp7",
+        "amf-clone-speed",
+        #[cfg(target_os = "linux")]
+        "vaapi-surface-lp4",
+        #[cfg(target_os = "linux")]
+        "vaapi-surface-std7",
+    ] {
         for (mode, request) in [
             ("vbr", base),
             ("cqp", HardwareRequest { quality: None, ..base }),
