@@ -400,7 +400,7 @@ impl Steps {
             }
             let first = tap / side * side;
             // (the last pixel is no top-left tap)
-            let edge = if step > 0.0 { (first + side).min(size as usize - 1) } else { first };
+            let edge = if step > 0.0 { first.saturating_add(side).min(size as usize - 1) } else { first };
             let n = (edge as f64 - p) * inv;
             // (one that lands on the edge is in the next square)
             let whole = n as usize;
@@ -410,7 +410,7 @@ impl Steps {
         // Positions only grow or only shrink along a row, so where the last one is in the square the
         // ones before it are too, however they were rounded.
         let end = at(n);
-        let inside = |p: f64, tap: usize, size: u32| p >= 0.0 && p as usize / side == tap / side && p as usize + 1 < size as usize;
+        let inside = |p: f64, tap: usize, size: u32| p >= 0.0 && p as usize / side == tap / side && (p as usize) < size.saturating_sub(1) as usize;
         if inside(end.x, x, size.0) && inside(end.y, y, size.1) { n } else { 0 }
     }
 }
@@ -425,7 +425,7 @@ fn sample_bilinear_fast(img: &Image, clear: &ClearTiles, x: f64, y: f64) -> Opti
     // (from 0 up the conversion rounds down; x86-64's baseline has no instruction for `floor`)
     if fx >= 0.0 && fy >= 0.0 {
         let (xi, yi) = (fx as usize, fy as usize);
-        if xi + 1 < w && yi + 1 < h {
+        if xi < w.saturating_sub(1) && yi < h.saturating_sub(1) {
             if clear.is_clear(img, xi, yi) {
                 return None;
             }
@@ -443,8 +443,14 @@ fn sample_bilinear_fast(img: &Image, clear: &ClearTiles, x: f64, y: f64) -> Opti
 /// Index range `[lo, hi)` of `i` in `0..n` for which `p0 + i·s` may lie in `[min, max]`
 /// (conservative by one step on each side; callers still check per pixel).
 fn span(p0: f64, s: f64, min: f64, max: f64, n: usize) -> (usize, usize) {
+    if !p0.is_finite() || !s.is_finite() {
+        return (0, n);
+    }
     if s.abs() < 1e-12 {
-        return if p0 >= min - 1e-9 && p0 <= max + 1e-9 { (0, n) } else { (0, 0) };
+        // Nearly vertical transforms can cross the sampling edge many
+        // columns from the origin. Use the same arithmetic as Line::place.
+        let last = p0 + s * n.saturating_sub(1) as f64;
+        return if p0.max(last) < min || p0.min(last) > max { (0, 0) } else { (0, n) };
     }
     let (a, b) = ((min - p0) / s, (max - p0) / s);
     let (a, b) = if a < b { (a, b) } else { (b, a) };
@@ -598,13 +604,18 @@ impl AffineRow<'_> {
     fn shifted(&self, y: usize) -> Option<(std::ops::Range<usize>, usize)> {
         let (lo, hi) = self.visible(y);
         let m = self.inv.0;
-        let (width, sy, dx) = (self.img.width as i64, y as i64 + m[1][2] as i64, m[0][2] as i64);
+        let sy = (y as i64).checked_add(m[1][2] as i64)?;
+        let (width, dx) = (self.img.width as i64, m[0][2] as i64);
         if lo >= hi || sy < 0 || sy >= self.img.height as i64 {
             return None;
         }
-        let from = ((self.x0 + lo) as i64).max(-dx).max(0);
-        let to = ((self.x0 + hi) as i64).min(width - dx);
-        (from < to).then(|| (from as usize..to as usize, (sy * width + from + dx) as usize))
+        let from = ((self.x0 + lo) as i64).max(dx.checked_neg()?);
+        let to = ((self.x0 + hi) as i64).min(width.saturating_sub(dx));
+        if from >= to {
+            return None;
+        }
+        let start = (sy as usize).checked_mul(self.img.width as usize)?.checked_add((from + dx) as usize)?;
+        Some((from as usize..to as usize, start))
     }
 
     /// Blend the visible source samples into destination row `y`; the columns changed.
@@ -852,14 +863,8 @@ impl<S: AsRef<Image>> Warp<S> {
         }
     }
 
-    fn rows<D: Dot>(&self, top: usize, left: usize, band: &mut [D], width: usize, mix: &impl Mix) {
-        // A damage span may cut through a warp. Clip the writable columns
-        // only, leaving x0 unchanged for interpolation and seeded blends.
-        let cols = self.cols.start.max(left)..self.cols.end.min(left.saturating_add(width));
-        if cols.is_empty() {
-            return;
-        }
-        let warp = AffineRow {
+    fn affine_row(&self, cols: std::ops::Range<usize>) -> AffineRow<'_> {
+        AffineRow {
             img: self.reduced.as_ref().unwrap_or(self.src.as_ref()),
             clear: self.clear.as_deref(),
             inv: &self.inv,
@@ -869,7 +874,42 @@ impl<S: AsRef<Image>> Warp<S> {
             x0: self.x.start,
             x1: self.x.end,
             cols,
-        };
+        }
+    }
+
+    /// Intersect a wide rotated landing with both scan lines. Use the same
+    /// inverse, mip dimensions, clip and origin as draw, including its filter
+    /// margins. The second row may extend on either side of the first one.
+    fn pair_columns(&self, top: usize) -> Option<std::ops::Range<usize>> {
+        let rows = top.max(self.y.start)..top.saturating_add(2).min(self.y.end);
+        if rows.is_empty() || self.cols.is_empty() {
+            return None;
+        }
+        if self.cols.len() < 64 || (self.inv.0[1][0] == 0.0 && self.inv.0[0][1] == 0.0) {
+            return Some(self.cols.clone());
+        }
+        let warp = self.affine_row(self.cols.clone());
+        let mut left = self.cols.end;
+        let mut right = self.cols.start;
+        for y in rows {
+            let (lo, hi) = warp.visible(y);
+            if lo < hi {
+                // visible is relative to x0 and bounded by x1 - x0.
+                left = left.min(warp.x0 + lo);
+                right = right.max(warp.x0 + hi);
+            }
+        }
+        (left < right).then_some(left..right)
+    }
+
+    fn rows<D: Dot>(&self, top: usize, left: usize, band: &mut [D], width: usize, mix: &impl Mix) {
+        // A damage span may cut through a warp. Clip the writable columns
+        // only, leaving x0 unchanged for interpolation and seeded blends.
+        let cols = self.cols.start.max(left)..self.cols.end.min(left.saturating_add(width));
+        if cols.is_empty() {
+            return;
+        }
+        let warp = self.affine_row(cols);
         let first = self.y.start.saturating_sub(top);
         let rows = self.y.end.saturating_sub(top).saturating_sub(first);
         for (i, row) in band.chunks_exact_mut(width).enumerate().skip(first).take(rows) {
@@ -969,7 +1009,7 @@ pub fn draw_byte_pair<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, scratch: &
 pub fn draw_byte_pair_on<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, fill: [u8; 4], scratch: &mut Vec<[u8; 4]>) -> std::ops::Range<usize> {
     let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end);
     scratch.clear();
-    let Some(cols) = active.clone().map(|warp| warp.cols.clone()).reduce(|a, b| a.start.min(b.start)..a.end.max(b.end)) else {
+    let Some(cols) = active.clone().filter_map(|warp| warp.pair_columns(top)).reduce(|a, b| a.start.min(b.start)..a.end.max(b.end)) else {
         return 0..0;
     };
     let cells = (cols.start & !1)..cols.end.next_multiple_of(2);
@@ -983,16 +1023,17 @@ pub fn draw_byte_pair_on<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, fill: [
 }
 
 /// Draw a clear byte pair as up to two consecutive pairs of tightly packed
-/// rows. Group by landing start so no warp is split or drawn twice. A warp
+/// rows. Group by pair start so no warp is split or drawn twice. A warp
 /// crossing the midpoint can close the gap. The canvas width must be even.
 pub fn draw_byte_pair_runs<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, width: usize, scratch: &mut Vec<[u8; 4]>) -> [std::ops::Range<usize>; 2] {
     let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end && !warp.cols.is_empty());
     let mut runs = [0usize..0, 0..0];
     for warp in active.clone() {
-        let cols = &mut runs[usize::from(warp.cols.start >= width / 2)];
-        let start = warp.cols.start & !1;
+        let Some(pair) = warp.pair_columns(top) else { continue };
+        let cols = &mut runs[usize::from(pair.start >= width / 2)];
+        let start = pair.start & !1;
         cols.start = if cols.is_empty() { start } else { cols.start.min(start) };
-        cols.end = cols.end.max(warp.cols.end.next_multiple_of(2));
+        cols.end = cols.end.max(pair.end.min(width).next_multiple_of(2));
     }
     scratch.clear();
     let [mut left, mut right] = runs;
@@ -1009,7 +1050,11 @@ pub fn draw_byte_pair_runs<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, width
     scratch.resize(2 * (left.len() + right.len()), [0; 4]);
     let (a, b) = scratch.split_at_mut(2 * left.len());
     for warp in active {
-        if !right.is_empty() && warp.cols.start >= right.start {
+        // A diagonal can start on the left of the canvas but land entirely
+        // on the right here. Only recompute when the box straddles the cut.
+        if !right.is_empty()
+            && (warp.cols.start >= right.start || (warp.cols.end > right.start && warp.pair_columns(top).is_some_and(|p| p.start >= right.start)))
+        {
             warp.band(top, right.start, b, right.len());
         } else {
             warp.band(top, left.start, a, left.len());
@@ -1063,8 +1108,8 @@ pub fn draw_sparse_byte_pair_over<S: AsRef<Image>>(
         return 0..width;
     }
     let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end);
-    let cols = active.clone().fold(changed, |a, warp| a.start.min(warp.cols.start)..a.end.max(warp.cols.end));
-    let cols = (cols.start & !1)..cols.end.next_multiple_of(2).min(width);
+    let cols = active.clone().filter_map(|warp| warp.pair_columns(top)).fold(changed, |a, b| a.start.min(b.start)..a.end.max(b.end));
+    let cols = (cols.start & !1)..cols.end.min(width).next_multiple_of(2);
     if cols.len() == width {
         scratch.extend_from_slice(base);
     } else {
@@ -1300,6 +1345,42 @@ pub fn resample(src: &Image, w: u32, h: u32) -> Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn near_vertical_rows_can_enter_the_filter_at_the_far_edge() {
+        let n = 4097;
+        for (origin, step) in [(-1.0 - 2e-9, 8e-13), (18.0 + 2e-9, -8e-13)] {
+            let (lo, hi) = span(origin, step, -1.0, 18.0, n);
+            for i in 0..n {
+                let p = origin + step * i as f64;
+                if (-1.0..=18.0).contains(&p) {
+                    assert!((lo..hi).contains(&i), "lost column {i} at {p}");
+                }
+            }
+            let (lo, hi) = span(origin, -step, -1.0, 18.0, n);
+            assert!(lo >= hi, "a row moving away never enters");
+        }
+    }
+
+    #[test]
+    fn saturated_inverse_translations_miss_without_wrapping_into_a_crop() {
+        let img = Image::new(19, 11);
+        for (dx, dy) in [(0.0, 1e30), (0.0, -1e30), (1e30, 0.0), (-1e30, 0.0)] {
+            let inv = Mat3::translate(vec2(dx, dy));
+            let row = AffineRow {
+                img: &img,
+                clear: None,
+                inv: &inv,
+                sampling: Sampling::Nearest,
+                opacity: 1.0,
+                levels: None,
+                x0: 1,
+                x1: 17,
+                cols: 3..15,
+            };
+            assert!(row.shifted(7).is_none());
+        }
+    }
 
     #[test]
     fn identity_warp_copies() {
@@ -1575,6 +1656,85 @@ mod tests {
         }
         let part = draw_warps_region(later, (43, 19), (117, 91));
         assert_eq!(part, want.crop(43, 19, 117, 91));
+    }
+
+    #[test]
+    fn rotated_byte_pairs_cover_both_rows_without_packing_the_landing_rectangle() {
+        let src = test_image(513, 7, 43);
+        let fill = [21, 31, 41, 111];
+        let mut scratch = Vec::new();
+        for (sampling, angle, scale, mode) in [
+            (Sampling::Nearest, 31.0, 1.0, BlendMode::Normal),
+            (Sampling::Bilinear, -31.0, -1.0, BlendMode::Dissolve),
+            (Sampling::Bicubic, 44.0, 0.375, BlendMode::Screen),
+        ] {
+            let matrix = Mat3::translate(vec2(257.25, 159.5))
+                * Mat3::rotate_deg(angle)
+                * Mat3::scale(vec2(scale, scale.abs()))
+                * Mat3::translate(vec2(-256.5, -3.5));
+            let opts = WarpOpts { sampling, mode, clip: Some(Rect::new(13.0, 7.0, 491.0, 309.0)), seed: 53, opacity: 0.87 };
+            let known = Known { bytes: || None, clear: || None };
+            let Planned::Later(warp) = Warp::plan((512, 319), Borrowed(&src), known, &matrix, &opts, Some(255.0)) else {
+                panic!("expected deferred placement")
+            };
+            let layers = [*warp];
+            for populated in [false, true] {
+                let mut base = vec![fill; 512 * 319];
+                if populated {
+                    for row in base.chunks_exact_mut(512) {
+                        row[103][1] += 1;
+                    }
+                }
+                let mut expected = base.clone();
+                draw_warps_bytes(&mut expected, 512, &layers, None);
+                assert!(expected != base);
+                // The synthetic last row is clear padding for the odd canvas.
+                base.resize(512 * 320, fill);
+                expected.resize(512 * 320, fill);
+                for (i, pair) in base.chunks_exact(1024).enumerate().rev() {
+                    let cols = draw_sparse_byte_pair_over(&layers, 2 * i, pair, fill, &mut scratch);
+                    assert!(cols.start.is_multiple_of(2) && cols.end.is_multiple_of(2));
+                    assert_eq!(scratch.len(), 2 * cols.len());
+                    if !populated && i == 80 && scale.abs() == 1.0 {
+                        assert!(!cols.is_empty() && cols.len() * 10 < layers[0].cols.len());
+                    }
+                    let mut rebuilt = [fill; 1024];
+                    for (dst, row) in rebuilt.chunks_exact_mut(512).zip(scratch.chunks_exact(cols.len().max(1))) {
+                        dst[cols.clone()].copy_from_slice(row);
+                    }
+                    assert!(rebuilt.as_slice() == &expected[i * 1024..][..1024], "pair {i}, {sampling:?}, base {populated}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_diagonal_crossing_the_canvas_can_occupy_only_the_right_run() {
+        let stripe = Image::filled(513, 7, [0.25, 0.0, 0.5, 0.75]);
+        let marker = Image::filled(13, 17, [0.0, 0.5, 0.0, 0.5]);
+        let diagonal = Mat3::translate(vec2(257.5, 159.5)) * Mat3::rotate_deg(31.0) * Mat3::translate(vec2(-256.5, -3.5));
+        let mut layers = Vec::new();
+        for (src, m) in [(&stripe, diagonal), (&marker, Mat3::translate(vec2(15.5, 245.0)))] {
+            let known = Known { bytes: || None, clear: || None };
+            let Planned::Later(warp) = Warp::plan((514, 320), Borrowed(src), known, &m, &WarpOpts::default(), Some(255.0)) else {
+                panic!("expected deferred placement")
+            };
+            layers.push(*warp);
+        }
+        let mut expected = vec![[0; 4]; 514 * 320];
+        draw_warps_bytes(&mut expected, 514, &layers, None);
+        let mut scratch = Vec::new();
+        let [a, b] = draw_byte_pair_runs(&layers, 248, 514, &mut scratch);
+        assert!(!a.is_empty() && !b.is_empty() && a.end < b.start && layers[0].cols.start < b.start);
+        let (left, right) = scratch.split_at(2 * a.len());
+        let mut rebuilt = [[0; 4]; 1028];
+        for (cols, pixels) in [(a, left), (b, right)] {
+            assert!(pixels.iter().any(|p| p[3] != 0));
+            for (dst, row) in rebuilt.chunks_exact_mut(514).zip(pixels.chunks_exact(cols.len())) {
+                dst[cols.clone()].copy_from_slice(row);
+            }
+        }
+        assert!(rebuilt.as_slice() == &expected[248 * 514..250 * 514]);
     }
 
     #[test]
