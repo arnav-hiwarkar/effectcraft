@@ -156,7 +156,8 @@ exchange writes for consecutive references to the same immutable surface.
 Fresh CPU surfaces also qualify if the preceding allocation remains live
 and the layout and all bytes match. The host keeps only a weak reference.
 An expired reference or a new mapped lease requires the ordinary upload.
-Other selectors keep their existing retention policy.
+Set `EFFECTCRAFT_RETAIN_SURFACE=0` to disable the comparison and repeat
+path for this trial. Other selectors keep their existing retention policy.
 Any mismatch after submission ends the export. Packet delivery stays bounded
 by actual submissions and keeps the existing IDR, timestamp and drain checks.
 

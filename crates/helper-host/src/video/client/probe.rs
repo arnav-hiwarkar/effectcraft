@@ -127,6 +127,7 @@ pub(super) fn claims_bridge(json: &str) -> bool {
             "probe_frames",
             "probe_inputs",
             "b1_probe",
+            "surface_patch_v1",
             "nvenc_cq_probe",
             "live_probe",
             "requested_mode",
@@ -135,6 +136,7 @@ pub(super) fn claims_bridge(json: &str) -> bool {
             "mf_compact",
             "mf_b_pts",
             "requested_vaapi",
+            "flush_reuse_bytes",
         ]
         .iter()
         .any(|key| v.get(key).is_some())
@@ -142,6 +144,16 @@ pub(super) fn claims_bridge(json: &str) -> bool {
 }
 
 impl Opened {
+    pub(super) fn flush_reuse_bytes(&self, p: &EncodeParams, depth: u8) -> Option<u64> {
+        let bridge = self.bridge.as_ref()?;
+        let bytes = bridge.flush_reuse_bytes?;
+        if !bridge.matches_session(&p.device, &p.profile, depth) {
+            return None;
+        }
+        self.live_packets(&p.device, p)?;
+        Some(bytes)
+    }
+
     pub(super) fn matches_nvenc_cq(&self, target: Option<NvencCq>, p: &EncodeParams, depth: u8) -> bool {
         let Some(bridge) = &self.bridge else { return target.is_none() };
         let rate = &bridge.requested_rate;

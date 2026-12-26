@@ -12,6 +12,7 @@ mod b1;
 mod headers;
 mod hevc_order;
 mod obu;
+mod patch;
 mod planar;
 pub(crate) use obu::next as next_obu;
 
@@ -33,7 +34,7 @@ use effectcraft_time::FrameRate;
 
 use self::headers::{Headers, Readback};
 use crate::encode::priors::{Confidence, Priors, SolidPrior, Transition};
-use crate::encode::{ByteSurface, Codes, Input, Packet, Pixels, VideoEncoder, planes_mismatch, tag_nclx_limited};
+use crate::encode::{ByteSurface, Codes, Input, PackedComparison, Packet, Pixels, VideoEncoder, planes_mismatch, tag_nclx_limited};
 use crate::{Cx, ExportError, Result};
 
 /// The most frames an encoder may be apart from presentation order.
@@ -264,6 +265,11 @@ pub trait HardwareVideo: Send + Sync {
 
 /// An encode job. Dropping it before [`HardwareJob::finish`] ends it at once.
 pub trait HardwareJob: Send {
+    /// Only evidence checked against this open. Advertising an API is insufficient.
+    fn encoder_probe(&self) -> Option<crate::render_queue::EncoderProbe> {
+        None
+    }
+
     /// Start the session with one picture while rendering the next batch.
     /// Honoured only when a separate render budget was admitted.
     fn prefers_early_submit(&self) -> bool {
@@ -338,18 +344,27 @@ pub trait HardwareJob: Send {
     fn accepts_surface(&self) -> bool {
         false
     }
+    /// The provider negotiated immutable surface retention and can avoid
+    /// a second device upload even when equal bytes were rendered anew.
+    fn prefers_surface_reuse(&self) -> bool {
+        false
+    }
     fn submit_surface(&mut self, _bytes: &[u8]) -> Result<()> {
         Err(ExportError::Unsupported("no semiplanar transport".into()))
+    }
+    /// Can the helper reconstruct changes against the previous surface?
+    fn accepts_surface_changes(&self) -> bool {
+        false
+    }
+    /// Some consumes one frame and reports the actual exchange payload.
+    /// Zero means identical bytes. None asks for a normal full submission.
+    fn submit_surface_changes(&mut self, _previous: u64, _prior: &[u8], _bytes: &[u8]) -> Result<Option<u64>> {
+        Ok(None)
     }
     /// Submit the preceding immutable surface again at the next display
     /// index. False consumes nothing and requests a normal upload.
     fn repeat_surface(&mut self) -> Result<bool> {
         Ok(false)
-    }
-    /// A negotiated single-picture movie can also use exact equality
-    /// between two separately allocated, owned CPU surfaces.
-    fn holds_one_surface(&self) -> bool {
-        false
     }
     /// Some opts into retained input and counts how many of those repeat
     /// submissions were fulfilled without sending a picture to the encoder.
@@ -487,12 +502,17 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
 /// after a validated drain. Neither measures copies or driver bandwidth.
 #[derive(Default)]
 pub(crate) struct InputTraffic {
+    pub(crate) probe: Option<crate::render_queue::EncoderProbe>,
+    pub(crate) pending: AtomicU64,
     planar: AtomicU64,
     shared_i420: AtomicU64,
     surface: AtomicU64,
     mapped: AtomicU64,
     repeated: AtomicU64,
     patch_saved: AtomicU64,
+    equal_surfaces: AtomicU64,
+    patches: AtomicU64,
+    surface_saved: AtomicU64,
     expected: u64,
     pixels: u64,
     samples: u64,
@@ -515,7 +535,9 @@ impl InputTraffic {
         let surface = self.surface.load(Ordering::Relaxed);
         let mapped = self.mapped.load(Ordering::Relaxed);
         let repeated = self.repeated.load(Ordering::Relaxed);
-        let saved = self.patch_saved.load(Ordering::Relaxed);
+        let planar_saved = self.patch_saved.load(Ordering::Relaxed);
+        let surface_saved = self.surface_saved.load(Ordering::Relaxed);
+        let saved = planar_saved.saturating_add(surface_saved);
         let accepted = u128::from(planar) + u128::from(surface);
         let (layout, bpp, bytes) = if self.depth == 10 { ("P010LE", "3", u128::from(self.samples) * 2) } else { ("NV12", "1.5", u128::from(self.samples)) };
         let density = if self.samples * 2 == self.pixels * 3 { format!("{bpp} B/px") } else { "ceil-sized chroma".into() };
@@ -532,8 +554,12 @@ impl InputTraffic {
             self.expected,
             self.depth
         );
-        if saved != 0 {
-            summary.push_str(&format!(", {saved} input bytes avoided by planar patches"));
+        if planar_saved != 0 {
+            summary.push_str(&format!(", {planar_saved} input bytes avoided by planar patches"));
+        }
+        if surface_saved != 0 {
+            let count = self.patches.load(Ordering::Relaxed);
+            summary.push_str(&format!(", {count} partial surface uploads ({surface_saved} exchange bytes avoided)"));
         }
         if repeated != 0 {
             let all = accepted + u128::from(repeated);
@@ -542,6 +568,10 @@ impl InputTraffic {
                 ", {repeated} additional retained submissions ({} input bytes avoided, {avg:.3} B/px across all submissions)",
                 u128::from(repeated) * bytes
             ));
+            let equal = self.equal_surfaces.load(Ordering::Relaxed);
+            if equal != 0 {
+                summary.push_str(&format!(", {equal} retained by full surface comparison"));
+            }
         }
         let shared = self.shared_i420.load(Ordering::Relaxed);
         if shared != 0 {
@@ -617,7 +647,9 @@ pub(crate) struct Hardware<'a> {
     job: Box<dyn HardwareJob + 'a>,
     // Weak identity prevents address reuse without pinning the GPU slot.
     previous: Option<Weak<Pixels>>,
+    compare: Option<PackedComparison>,
     planar: Option<planar::Pair>,
+    baseline: Option<patch::Baseline>,
     traffic: Arc<InputTraffic>,
     bit_depth: u8,
     width: u32,
@@ -689,14 +721,21 @@ impl<'a> Hardware<'a> {
         };
         tag_nclx_limited(&mut entry, codes);
         let samples = Samples::new(r, reorder);
+        let surfaces = job.accepts_surface() && job.uses_hardware_api();
+        let policy = std::env::var_os("EFFECTCRAFT_RETAIN_SURFACE");
+        let enabled = policy.as_deref().is_some_and(|v| v == "1");
+        let compare = surfaces && (policy.is_none() || enabled) && job.prefers_surface_reuse();
         Ok(Hardware {
             b1: job.b1_vbr().then(b1::Output::default),
-            previous: (job.accepts_surface()
-                && job.uses_hardware_api()
-                && (job.holds_one_surface() || job.replayed_surfaces().is_some() || std::env::var("EFFECTCRAFT_RETAIN_SURFACE").is_ok_and(|v| v == "1")))
-            .then(Weak::new),
+            previous: (surfaces && (compare || enabled || job.replayed_surfaces().is_some())).then(Weak::new),
+            compare: compare.then(PackedComparison::default),
+            baseline: if surfaces && job.accepts_surface_changes() {
+                patch::Baseline::new(r)
+            } else {
+                None
+            },
             planar: (r.bit_depth == 8 && !job.accepts_surface() && job.retains_planar_pair()).then(planar::Pair::default),
-            traffic: Arc::new(InputTraffic::new(r, job.accepts_surface(), render)),
+            traffic: Arc::new(InputTraffic { probe: job.encoder_probe(), ..InputTraffic::new(r, job.accepts_surface(), render) }),
             job,
             bit_depth: r.bit_depth,
             width: r.width,
@@ -726,7 +765,10 @@ impl Hardware<'_> {
         } else {
             "external encoder (it does not say that it is hardware)"
         };
-        let description = format!("{what}: {}", self.job.description());
+        let mut description = format!("{what}: {}", self.job.description());
+        if self.baseline.is_some() {
+            description.push_str(", exact surface patch comparison enabled");
+        }
         Receipt { description, traffic: self.traffic.clone(), quality_point: self.job.quality_point() }
     }
 
@@ -751,6 +793,9 @@ impl Hardware<'_> {
                 } else if self.job.uses_hardware_api() {
                     self.readback.delivery(packet.data.len(), packet.cto, self.samples.reorder, self.rate);
                 }
+            }
+            if self.traffic.probe.is_some() {
+                self.traffic.pending.store(self.samples.submitted.saturating_sub(self.samples.taken as u64), Ordering::Relaxed);
             }
             if last {
                 self.samples.complete()?;
@@ -817,18 +862,6 @@ fn analytic_prior(hints: &Priors, index: u64, size: (u32, u32)) -> Option<SolidP
     Some(source)
 }
 
-// An equal fresh allocation can cross a render batch boundary. Compare
-// only owned surfaces of the same layout, never lease bytes or a digest.
-// If the last picture has been released, the helper must check the upload.
-fn same_owned_surface(previous: &Weak<Pixels>, current: &Pixels) -> bool {
-    let Some(previous) = previous.upgrade() else { return false };
-    match (&*previous, current) {
-        (Pixels::ByteSurface(a, old), Pixels::ByteSurface(b, new)) => a == b && old == new,
-        (Pixels::Surface(a, old), Pixels::Surface(b, new)) => a == b && old == new,
-        _ => false,
-    }
-}
-
 impl VideoEncoder for Hardware<'_> {
     fn no_input_dispatched(&self) -> bool {
         self.samples.submitted == 0 && self.job.no_input_dispatched()
@@ -875,6 +908,34 @@ impl VideoEncoder for Hardware<'_> {
             let packets = self.job.take_packets()?;
             return self.checked(packets, false);
         }
+        if let Some(baseline) = &self.baseline
+            && index == self.samples.submitted
+            && baseline.accepts(pixels)
+        {
+            let written = if let Some((source, prior, bytes)) = baseline.pair(pixels, index) {
+                self.job.submit_surface_changes(source, prior, bytes)?
+            } else {
+                None
+            };
+            let packets = match written {
+                None => self.encode_with_priors(pixels, index, hints)?,
+                Some(0) => self.retained()?,
+                Some(n) => {
+                    let bytes = self.traffic.pixels * 3 / if self.bit_depth == 10 { 1 } else { 2 };
+                    let saved = bytes.checked_sub(n).ok_or_else(|| ExportError::Encode("invalid surface patch byte count".into()))?;
+                    self.traffic.surface.fetch_add(1, Ordering::Relaxed);
+                    self.traffic.patches.fetch_add(1, Ordering::Relaxed);
+                    self.traffic.surface_saved.fetch_add(saved, Ordering::Relaxed);
+                    self.samples.submitted += 1;
+                    let packets = self.job.take_packets()?;
+                    self.checked(packets, false)?
+                }
+            };
+            if let Some(state) = &mut self.baseline {
+                state.record(pixels, index);
+            }
+            return Ok(packets);
+        }
         if let Some(pair) = &self.planar
             && index == self.samples.submitted
             && let Some(input) = planar::Identity::new(pixels)
@@ -901,12 +962,19 @@ impl VideoEncoder for Hardware<'_> {
             && matches!(&**pixels, Pixels::ByteSurface(..) | Pixels::Surface(..) | Pixels::Mapped(_))
         {
             let current = Arc::downgrade(pixels);
-            if index == self.samples.submitted
-                && (previous.ptr_eq(&current) || (self.job.holds_one_surface() && same_owned_surface(previous, pixels)))
-                && self.job.repeat_surface()?
-            {
-                self.previous = Some(current);
-                return self.retained();
+            if index == self.samples.submitted {
+                let same = previous.ptr_eq(&current);
+                let equal = !same
+                    && self.compare.as_mut().is_some_and(|compare| previous.upgrade().is_some_and(|old| compare.equal_surface(&old, pixels)));
+                if (same || equal) && self.job.repeat_surface()? {
+                    // A freshly rendered equal frame may outlive the old
+                    // allocation. Track the last accepted display tick.
+                    self.previous = Some(current);
+                    if equal {
+                        self.traffic.equal_surfaces.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return self.retained();
+                }
             }
             let packets = self.encode_with_priors(pixels, index, hints)?;
             self.previous = Some(current);
@@ -916,6 +984,9 @@ impl VideoEncoder for Hardware<'_> {
     }
     fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
         // A planar or unshared submission also breaks the chain.
+        if let Some(state) = &mut self.baseline {
+            state.clear();
+        }
         if let Some(previous) = &mut self.previous {
             *previous = Weak::new();
         }
@@ -1200,14 +1271,13 @@ fn picture(codec: HardwareCodec, sample: &[u8]) -> std::result::Result<bool, Str
 mod tests {
     use super::*;
 
-    #[test]
-    fn retained_input_tracks_allocation_identity_without_pinning_the_mapping() {
+    fn delayed_surface_job(frames: u64, accept_repeat: bool) -> (Hardware<'static>, HardwareRequest) {
         use craft_video::hevc::{Encoder, EncoderConfig, Profile};
 
         // A delayed provider. Observe uploads separately from display ticks.
         struct Keeper {
             config: Vec<u8>,
-            hold: bool,
+            accept_repeat: bool,
         }
 
         impl HardwareJob for Keeper {
@@ -1231,10 +1301,7 @@ mod tests {
                 Ok(())
             }
             fn repeat_surface(&mut self) -> Result<bool> {
-                Ok(true)
-            }
-            fn holds_one_surface(&self) -> bool {
-                self.hold
+                Ok(self.accept_repeat)
             }
             fn submit(&mut self, _: &[u8], _: &[u8], _: &[u8]) -> Result<()> {
                 panic!("unexpected planar upload")
@@ -1259,7 +1326,7 @@ mod tests {
             codec: HardwareCodec::Hevc,
             bit_depth: 8,
             quality: None,
-            frames: 5,
+            frames,
             width: 64,
             height: 64,
             rate: [30, 1],
@@ -1269,12 +1336,16 @@ mod tests {
             transfer: 1,
             matrix: 1,
         };
-        let make = |hold| {
-            let job = Keeper { config: config.clone(), hold };
-            Hardware::new(Box::new(job), &r, Codes { primaries: 1, transfer: 1, matrix: 1 }, BitDepth::Bpc8).unwrap()
-        };
-        let mut hw = make(false);
+        let job = Keeper { config, accept_repeat };
+        let mut hw = Hardware::new(Box::new(job), &r, Codes { primaries: 1, transfer: 1, matrix: 1 }, BitDepth::Bpc8).unwrap();
         hw.previous = Some(Weak::new());
+        hw.compare = Some(PackedComparison::default());
+        (hw, r)
+    }
+
+    #[test]
+    fn retained_input_tracks_allocation_identity_without_pinning_the_mapping() {
+        let (mut hw, r) = delayed_surface_job(5, true);
         let mapped = |byte: u8| {
             Arc::new(Pixels::Mapped(effectcraft_render::SurfaceLease {
                 format: SurfaceFormat::Nv12 { dither: false },
@@ -1286,7 +1357,7 @@ mod tests {
         let b = mapped(17);
         // Draining a prefix must fail locally, even for a delayed provider
         // that has issued no packets. Keeper panics on finish or rejection.
-        let mut short = make(false);
+        let (mut short, _) = delayed_surface_job(r.frames, true);
         short.encode_shared(&a, 0, None).unwrap();
         assert!(matches!(short.flush(), Err(ExportError::Encode(_))));
         drop(short);
@@ -1299,13 +1370,16 @@ mod tests {
         let weak = Arc::downgrade(&a);
         drop(a);
         assert!(weak.upgrade().is_none());
+    }
 
+    #[test]
+    fn held_surfaces_require_a_live_equal_picture_and_an_enabled_comparison() {
         let owned = |last| {
             let mut bytes = vec![16; 6144];
             bytes[6143] = last;
             Arc::new(Pixels::ByteSurface(ByteSurface::Nv12, bytes))
         };
-        let mut held = make(true);
+        let (mut held, r) = delayed_surface_job(5, true);
         let first = owned(128);
         let next = owned(128);
         held.encode_shared(&first, 0, None).unwrap();
@@ -1319,11 +1393,59 @@ mod tests {
         assert_eq!(held.traffic.surface.load(Ordering::Relaxed), 3);
         assert_eq!(held.traffic.repeated.load(Ordering::Relaxed), 2);
         assert_eq!(held.samples.submitted, r.frames);
-        let mut ordinary = make(false);
-        ordinary.previous = Some(Weak::new());
+        let (mut ordinary, _) = delayed_surface_job(2, true);
+        ordinary.compare = None;
         ordinary.encode_shared(&next, 0, None).unwrap();
         ordinary.encode_shared(&owned(128), 1, None).unwrap();
         assert_eq!(ordinary.traffic.repeated.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn equal_owned_surfaces_follow_the_last_live_picture_and_still_submit_each_tick() {
+        let (mut hw, r) = delayed_surface_job(12, true);
+        let fresh = || Arc::new(Pixels::ByteSurface(ByteSurface::Nv12, vec![16; 6144]));
+        let mut picture = fresh();
+        hw.encode_shared(&picture, 0, None).unwrap();
+        for k in 1..10 {
+            let next = fresh();
+            hw.encode_shared(&next, k, None).unwrap();
+            picture = next;
+        }
+        assert_eq!(hw.traffic.surface.load(Ordering::Relaxed), 1);
+        assert_eq!(hw.traffic.equal_surfaces.load(Ordering::Relaxed), 9);
+        let mut changed = vec![16; 6144];
+        changed[5001] = 17; // One chroma byte between the rejection probes.
+        let changed = Arc::new(Pixels::ByteSurface(ByteSurface::Nv12, changed));
+        hw.encode_shared(&changed, 10, None).unwrap();
+        drop(picture);
+        hw.encode_shared(&changed, 11, None).unwrap();
+        assert_eq!(hw.traffic.surface.load(Ordering::Relaxed), 2);
+        assert_eq!(hw.traffic.repeated.load(Ordering::Relaxed), 10);
+        assert_eq!(hw.samples.submitted, r.frames);
+    }
+
+    #[test]
+    fn expired_or_declined_surface_is_uploaded_and_packing_must_match() {
+        let fresh = || Arc::new(Pixels::ByteSurface(ByteSurface::Nv12, vec![16; 6144]));
+        for accept in [true, false] {
+            let (mut hw, _) = delayed_surface_job(2, accept);
+            let first = fresh();
+            hw.encode_shared(&first, 0, None).unwrap();
+            if accept {
+                drop(first);
+            }
+            hw.encode_shared(&fresh(), 1, None).unwrap();
+            assert_eq!(hw.traffic.surface.load(Ordering::Relaxed), 2);
+            assert_eq!(hw.traffic.repeated.load(Ordering::Relaxed), 0);
+        }
+        let mut compare = PackedComparison::default();
+        let deep = || Pixels::Surface(SurfaceFormat::P010Le, vec![0; 12288]);
+        assert!(compare.equal_surface(&deep(), &deep()));
+        assert!(!compare.equal_surface(&deep(), &Pixels::ByteSurface(ByteSurface::P010Le, vec![0; 12288])));
+        assert!(!compare.equal_surface(&deep(), &Pixels::Surface(SurfaceFormat::Nv12 { dither: true }, vec![0; 12288])));
+        let mut changed = vec![0; 12288];
+        changed[10_202] = 64;
+        assert!(!compare.equal_surface(&deep(), &Pixels::Surface(SurfaceFormat::P010Le, changed)));
     }
 
     #[test]
