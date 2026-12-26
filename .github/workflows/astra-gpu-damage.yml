@@ -18,10 +18,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Prepare software Vulkan
+      - name: Prepare software Vulkan and OpenGL
         run: |
           sudo apt-get update -q
-          sudo apt-get install -qy mesa-vulkan-drivers libfontconfig1-dev libfreetype-dev libasound2-dev
+          sudo apt-get install -qy mesa-vulkan-drivers libgl1-mesa-dev libegl1 libegl-mesa0 libgl1-mesa-dri libgles2 xvfb xauth libfontconfig1-dev libfreetype-dev libasound2-dev
       - name: Explicitly exclude the standalone helper workspace in this runner
         run: |
           sed -i 's|^exclude = \["helpers/\*"\]|exclude = ["helpers/*", "helpers/software"]|' Cargo.toml
@@ -32,4 +32,4 @@ jobs:
       - name: GPU crate lint
         run: cargo clippy -p effectcraft-gpu --all-targets --no-deps
       - name: GPU library regression suite
-        run: cargo test -p effectcraft-gpu --lib
+        run: LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a cargo test -p effectcraft-gpu --lib
