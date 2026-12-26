@@ -1,0 +1,19 @@
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+base           demo      hevc   wall  124.82 user  153.32 sys   5.79 rss   3644MB flt    1919k n1 12.52MB c522f5275e | export took 124.70 s for 300 frames (2.41 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 11.55 s, encoder
+fast           demo      hevc   wall   71.04 user   88.13 sys   1.98 rss   1023MB flt     809k n1 12.52MB c522f5275e | export took 70.99 s for 300 frames (4.23 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 6.81 s, encoder 7
+mi             demo      hevc   wall   70.14 user   86.47 sys   2.13 rss   1035MB flt     531k n1 12.52MB c522f5275e | export took 70.08 s for 300 frames (4.28 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 6.37 s, encoder 6
+base           demo      webm   wall   37.31 user   64.68 sys   6.32 rss   3697MB flt    2483k n1 4.23MB fdf2247a91 | export took 37.14 s for 300 frames (8.08 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 11.81 s, encoder 
+fast           demo      webm   wall   15.67 user   53.14 sys   2.03 rss   1059MB flt     929k n1 4.23MB fdf2247a91 | export took 15.59 s for 300 frames (19.24 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 9.13 s, encoder 
+mi             demo      webm   wall   15.48 user   53.18 sys   1.23 rss   1125MB flt     233k n1 4.23MB fdf2247a91 | export took 15.38 s for 300 frames (19.50 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 8.04 s, encoder 
+base           demo      av1    wall  122.02 user  150.34 sys   5.24 rss   3717MB flt    1868k n1 11.47MB 1e4efe3dbe | export took 121.91 s for 300 frames (2.46 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 11.03 s, encoder
+fast           demo      av1    wall   42.86 user  156.29 sys   2.54 rss   1089MB flt     995k n1 11.47MB 1e4efe3dbe | export took 42.79 s for 300 frames (7.01 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 12.37 s, encoder 
+mi             demo      av1    wall   41.56 user  151.44 sys   2.37 rss   1115MB flt     488k n1 11.47MB 1e4efe3dbe | export took 41.52 s for 300 frames (7.23 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 11.39 s, encoder 
