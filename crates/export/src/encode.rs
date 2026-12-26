@@ -1800,6 +1800,7 @@ async fn movie_attempt<'a>(
         audio.drain(job, mux)?;
         job.timed(Stage::Write, || {
             let mut emit = |sample: WriteSample<'_>| -> Result<()> {
+                job.verify_master(sample.data, (w, h))?;
                 mux.write_sample(vt, sample).map_err(mux_err)?;
                 if let Some(outputs) = companions.as_deref_mut() {
                     outputs.sample(job, sample, &window);
