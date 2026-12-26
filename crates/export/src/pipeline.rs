@@ -652,6 +652,8 @@ pub(crate) struct Cx<'a> {
     pending: out::Pending,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
+    /// Set before admission, even when Kept awaits a hardware refusal.
+    pub(crate) rate_reuse: crate::kept::RateReuse,
     /// What earlier exports encoded, and this one ([`crate::kept`]).
     /// External requests leave this empty until an eligible open refusal.
     pub(crate) kept: std::sync::OnceLock<crate::kept::Kept<'a>>,
@@ -864,6 +866,7 @@ impl<'a> Cx<'a> {
             passed_through: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             frontier_pictures: None,
+            rate_reuse: crate::kept::RateReuse::Whole,
             // Only built-in encoders may inspect or publish cached packets.
             kept: if job.options.log == RenderLog::PlusPerFrameInfo || (job.options.hardware.is_some() && crate::hardware::takes(job.output.format)) {
                 Default::default()
@@ -923,6 +926,19 @@ impl<'a> Cx<'a> {
         self.repeat_loaded.fetch_add(frames, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// A configured provider can decline before any picture is drawn.
+    /// Only that path can install Kept for an external HEVC request.
+    /// The refusal alone is insufficient: a local first-submit failure
+    /// is also recorded as a refusal, after speculative rendering.
+    pub(crate) fn allows_builtin_replay(&self, comp: &Comp) -> bool {
+        self.job.options.hardware.is_none()
+            || (self.output.format == OutputFormat::Hevc
+                && self.output.codec.rate_control == crate::render_queue::RateControlMode::Quality
+                && self.kept.get().is_some()
+                && matches!(self.hardware.get(), Some(Err(_)))
+                && period::fallback_sources(comp))
+    }
+
     pub(crate) fn plan_replay(&self, frames: u64) {
         let _ = self.replay_plan.set(frames);
     }
@@ -980,6 +996,10 @@ impl<'a> Cx<'a> {
                     } else if reused_frames < frames {
                         label.push_str(&format!(", cached software groups reused for {reused_frames} of {frames} frames"));
                     }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if frames > 0 && self.kept.get().is_some_and(crate::kept::Kept::streamed_history) {
+                    label.push_str(", streamed complete video from disk");
                 }
                 if let Some(choice) = self.h264_auto.get() {
                     label.push_str(&choice.summary());
@@ -2407,7 +2427,7 @@ impl<'a> Cx<'a> {
     fn generated_gop_source(&self, comp: &Comp, solid_splice: bool) -> bool {
         use effectcraft_project::{AutoOrient, FrameBlend, GroupKind, ItemKind, LayerSource, Node};
         // (the caller checks that the CPU draws: an attached GPU does not matter)
-        self.job.options.hardware.is_none()
+        self.allows_builtin_replay(comp)
             && self.job.options.strict_footage
             && self.frame_times.is_none()
             && !self.job.output.crop.enabled

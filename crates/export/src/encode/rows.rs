@@ -1,5 +1,7 @@
 //! Only for complete 8-bpc CPU canvases. Wait until the shape and input
 //! are known before drawing even one row or allocating the destination.
+use std::ops::Range;
+
 use effectcraft_raster::whole;
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes, yuv420_row_pair, yuv420_row_pair_strided};
 use effectcraft_render::ByteRows;
@@ -25,30 +27,41 @@ pub(super) fn pack(input: Input, rows: &ByteRows<'_>, (w, h): (u32, u32)) -> Opt
     }
 }
 
+/// The first pair precedes the second in the same allocation. Split before
+/// trimming so a relocation can never clobber the other span.
+pub(super) fn packed_runs<'a>(
+    rows: &ByteRows<'_>,
+    pair: usize,
+    scratch: &'a mut Vec<[u8; 4]>,
+    fill: [u8; 4],
+) -> impl Iterator<Item = (Range<usize>, &'a [[u8; 4]])> {
+    let [a, b] = rows.draw_pair_runs(pair, scratch);
+    let (left, right) = scratch.split_at_mut(2 * a.len());
+    [(a, left), (b, right)].into_iter().map(move |(cols, pixels)| trim_pair(pixels, cols, fill)).filter(|(cols, _)| !cols.is_empty())
+}
+
 /// A flushed or cached background can be flat even under a moving
 /// overlay. Prove each omitted block against the packed fill pixel on
 /// BOTH rows. On dense images the first and last blocks usually differ
 /// immediately, so there is no interior scan or extra copy.
-pub(super) fn trim_pair(scratch: &mut Vec<[u8; 4]>, cols: std::ops::Range<usize>, fill: [u8; 4]) -> std::ops::Range<usize> {
+fn trim_pair(scratch: &mut [[u8; 4]], cols: Range<usize>, fill: [u8; 4]) -> (Range<usize>, &[[u8; 4]]) {
     let width = cols.len();
     if width < 16 {
-        return cols;
+        return (cols, scratch);
     }
     let changed = effectcraft_raster::warp::byte_pair_content(scratch, fill);
     if changed.is_empty() {
-        scratch.clear();
-        return 0..0;
+        return (0..0, &[]);
     }
     let (start, end) = (changed.start, changed.end);
     let len = end - start;
     // Limit relocation to at most the number of pixels saved.
     if len > width / 2 {
-        return cols;
+        return (cols, scratch);
     }
     scratch.copy_within(start..end, 0);
     scratch.copy_within(width + start..width + end, len);
-    scratch.truncate(2 * len);
-    cols.start + start..cols.start + end
+    (cols.start + start..cols.start + end, &scratch[..2 * len])
 }
 
 fn planar<T: Default + Copy + Send + Sync>(rows: &ByteRows<'_>, code: impl Fn(f32) -> T + Sync) -> Option<Planes<T>> {
@@ -63,11 +76,9 @@ fn planar<T: Default + Copy + Send + Sync>(rows: &ByteRows<'_>, code: impl Fn(f3
     let mut p = Planes { y: vec![luma[0]; n], u: vec![cb[0]; n / 4], v: vec![cr[0]; n / 4] };
     let pairs = p.y.par_chunks_exact_mut(2 * w).zip(p.u.par_chunks_exact_mut(w / 2)).zip(p.v.par_chunks_exact_mut(w / 2));
     pairs.enumerate().for_each_init(Vec::new, |scratch, (i, ((y, u), v))| {
-        let cols = rows.draw_pair_compact(i, scratch);
-        let cols = trim_pair(scratch, cols, fill);
-        if !cols.is_empty() {
+        for (cols, pixels) in packed_runs(rows, i, scratch, fill) {
             let uv = cols.start / 2..cols.end / 2;
-            yuv420_row_pair_strided(scratch.as_flattened(), &mut y[cols.start..], w, &mut u[uv.clone()], &mut v[uv], &code);
+            yuv420_row_pair_strided(pixels.as_flattened(), &mut y[cols.start..], w, &mut u[uv.clone()], &mut v[uv], &code);
         }
     });
     Some(p)
@@ -92,7 +103,7 @@ mod tests {
                 let mut pair = vec![fill; 2 * width];
                 pair[row * width + x][0] += 1;
                 let original = pair.clone();
-                let cols = trim_pair(&mut pair, 6..6 + width, fill);
+                let (cols, pair) = trim_pair(&mut pair, 6..6 + width, fill);
                 assert!(cols.contains(&(6 + x)) && cols.len() < width);
                 assert!(cols.start.is_multiple_of(2) && cols.end.is_multiple_of(2));
                 let mut restored = vec![fill; 2 * width];
@@ -103,8 +114,47 @@ mod tests {
             }
         }
         let mut blank = vec![fill; 2 * width];
-        assert!(trim_pair(&mut blank, 0..width, fill).is_empty());
+        let (cols, blank) = trim_pair(&mut blank, 0..width, fill);
+        assert!(cols.is_empty());
         assert!(blank.is_empty());
+    }
+
+    #[test]
+    fn disjoint_cards_preserve_both_spans_and_the_fill_between_them() {
+        let mut project = Project::default();
+        let (w, h) = (514, 34);
+        let mut comp = Comp::new(w, h, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let bg = [166.0 / 255.0, 168.0 / 255.0, 0.0];
+        let solid = Solid { width: 21, height: 9, color: [0.1, 0.4, 1.0], pixel_aspect: 1.0 };
+        let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+        for (x, y) in [(487.25, 15.5), (25.5, 18.5)] {
+            let mut layer = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (21, 9), None);
+            layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, y, 0.0]);
+            layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(63.0);
+            comp.layers.push(layer);
+        }
+        let id = project.add_item("Comp", Label::Red, None, ItemKind::Comp(comp.into()));
+        let renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+        let rgba = renderer.comp_frame_cpu_packed(id, Tick::ZERO, Pack::Over(bg));
+        for input in [
+            Input::Yuv420(Codes420::Eight.into()),
+            Input::Yuv420(Codes420::Ten.into()),
+            Input::ByteSurface(ByteSurface::Nv12),
+            Input::ByteSurface(ByteSurface::P010Le),
+        ] {
+            let result = renderer.comp_frame_cpu_packed_with(id, Tick::ZERO, Pack::Over(bg), |rows| {
+                let mut scratch = Vec::new();
+                let [a, b] = rows.draw_pair_runs(8, &mut scratch);
+                assert!(!a.is_empty() && !b.is_empty() && a.end < b.start);
+                assert!(scratch.len() < 2 * (b.end - a.start));
+                pack(input, rows, (w, h))
+            });
+            match (result.unwrap(), input.of_rgba8(rgba.clone(), w, h)) {
+                (Pixels::Yuv420(_, got), Pixels::Yuv420(_, want)) => assert_eq!(got, want),
+                (Pixels::ByteSurface(_, got), Pixels::ByteSurface(_, want)) => assert_eq!(got, want),
+                _ => panic!("changed plane layout"),
+            }
+        }
     }
 
     #[test]
