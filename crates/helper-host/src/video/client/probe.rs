@@ -39,11 +39,20 @@ impl NvencTrial {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CompactProbe {
+    inputs: u32,
+    readback: [u32; 2],
+}
+
 // Never downgrade a malformed extension to a legacy reply. Check the raw
 // receipt first with typed deserialization so duplicate fields also fail.
 pub(super) fn claims_bridge(json: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| {
-        ["requested_rate", "probe_frames", "live_probe", "requested_mode", "nvenc_trial", "d3d11va_verified_frames"].iter().any(|key| v.get(key).is_some())
+        ["requested_rate", "probe_frames", "live_probe", "requested_mode", "nvenc_trial", "d3d11va_verified_frames", "mf_compact"]
+            .iter()
+            .any(|key| v.get(key).is_some())
     })
 }
 
@@ -53,8 +62,22 @@ impl Opened {
     /// reordered picture needs a fourth packet to exercise the B picture too.
     pub fn confirmed_probe(&self, api: &str, p: &EncodeParams, depth: u8) -> Option<(&'static str, u32)> {
         let bridge = self.bridge.as_ref()?;
+        if bridge.mf_compact.is_some() {
+            return None;
+        }
         let mode = bridge.confirmed_request(api, &p.profile, depth, p.bitrate_kbps)?;
         Some((mode, self.live_packets(api, p)?))
+    }
+
+    /// A smaller readback is valid only on the separately requested MF path.
+    /// Require one raw black picture in addition to the three checked markers.
+    pub fn confirmed_compact_mf(&self, p: &EncodeParams) -> Option<(&'static str, u32)> {
+        let bridge = self.bridge.as_ref()?;
+        let compact = bridge.mf_compact.as_ref()?;
+        let mode = bridge.confirmed_request("mf", &p.profile, 8, p.bitrate_kbps)?;
+        let checked = self.live_packets("mf", p)?;
+        let expected = [p.width, p.height].map(|n| n.div_ceil(8) * 2);
+        (compact.inputs == checked + 1 && self.delay == 8 && compact.readback == expected).then_some((mode, checked))
     }
 
     /// Validate the operator selection after open. For CQP the caller must
@@ -95,6 +118,7 @@ impl Opened {
         // by round-tripping it through the same D3D11 decoder session.
         let mf = api.eq_ignore_ascii_case("mf");
         if bridge.d3d11va_verified_frames != mf.then_some(checked_packets)
+            || (!mf && bridge.mf_compact.is_some())
             || (mf && (self.reorder != 0 || bridge.bit_depth != 8 || bridge.requested_intel.is_some() || bridge.requested_mode.is_some()))
             || !self.hardware
             || p.vt_quality_permille.is_some()
@@ -163,6 +187,46 @@ mod tests {
         assert!(session(&receipt).confirmed_mode("QSV", &p, 10, "lp7-vbr", None));
         p.keyint += 1;
         assert!(!session(&receipt).confirmed_mode("QSV", &p, 10, "lp7-vbr", None));
+    }
+
+    #[test]
+    fn reduced_mf_readback_must_match_the_opt_in_and_the_movie_extent() {
+        let params = EncodeParams {
+            device: "mf".into(),
+            codec: Codec::H264,
+            width: 1918,
+            height: 1078,
+            rate: [30000, 1001],
+            bitrate_kbps: 4000,
+            vt_quality_permille: None,
+            profile: "high".into(),
+            keyint: 60,
+            colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
+        };
+        let mut receipt = json!({
+            "provider":"mf","profile":"high","bit_depth":8,"probe_frames":11,"d3d11va_verified_frames":3,
+            "requested_rate":{"mode":"vbr","average_kbps":4000,"peak_kbps":8000,"buffer_kbits":8000,"driver_readback":false},
+            "live_probe":{"kind":"forced_idr","codec":"h264","width":1918,"height":1078,"rate":[30000,1001],"keyint":60,"checked_packets":3}
+        });
+        let session = |r: &serde_json::Value| Opened {
+            bridge: Some(serde_json::from_value(r.clone()).unwrap()),
+            job: 1,
+            surface: true,
+            codec_config: vec![],
+            delay: 8,
+            reorder: 0,
+            hardware: true,
+            vt_quality_permille: None,
+        };
+        assert!(session(&receipt).confirmed_compact_mf(&params).is_none());
+        receipt["mf_compact"] = json!({"inputs":4,"readback":[480,270]});
+        assert!(session(&receipt).confirmed_compact_mf(&params).is_some());
+        assert!(session(&receipt).confirmed_probe("MF", &params, 8).is_none());
+        for (field, value) in [("inputs", json!(3)), ("readback", json!([478, 270])), ("readback", json!([1918, 1078]))] {
+            let mut stale = receipt.clone();
+            stale["mf_compact"][field] = value;
+            assert!(session(&stale).confirmed_compact_mf(&params).is_none());
+        }
     }
 
     #[test]
