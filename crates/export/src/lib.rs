@@ -36,6 +36,7 @@
 mod encode;
 pub mod exr_out;
 mod hevc_av1;
+mod jpeg;
 mod out;
 mod pipeline;
 mod reuse;
@@ -651,12 +652,7 @@ fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: Vec<u8>, ou
     let StillOutput { format: fmt, channels, size: (w, h), quality } = output;
     use image::{ExtendedColorType, ImageEncoder};
     match fmt {
-        OutputFormat::JpegSequence => {
-            let rgb: Vec<u8> = px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-            image::codecs::jpeg::JpegEncoder::new_with_quality(file, quality.clamp(1, 100))
-                .write_image(&rgb, w, h, ExtendedColorType::Rgb8)
-                .map_err(|e| ExportError::Encode(e.to_string()))
-        }
+        OutputFormat::JpegSequence => jpeg::write(file, &px, w, h, quality.clamp(1, 100)).map_err(|e| ExportError::Encode(e.to_string())),
         OutputFormat::PngSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => {
             let (data, ct) = match channels {
                 Channels::Rgba => (px, ExtendedColorType::Rgba8),
