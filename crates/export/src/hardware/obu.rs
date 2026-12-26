@@ -1,6 +1,8 @@
 //! AV1 samples and configurations of an external encoder. Nothing in them is trusted: the sequence
 //! header must describe the picture that was asked for, and every sample must be one shown picture.
 
+pub(super) mod geometry;
+
 use craft_media::isobmff::Av1Config;
 use craft_video::av1::decode::SequenceHeader;
 
@@ -82,6 +84,10 @@ fn sequence_unit(sample: &[u8]) -> Result<Option<&[u8]>, String> {
 /// The `av1C` record for the movie that starts with `sample`, if its sequence header is what `r`
 /// asks for.
 pub(super) fn configuration(sample: &[u8], r: &HardwareRequest, grain: bool) -> Result<Av1Config, String> {
+    configured(sample, r, grain, 8)
+}
+
+pub(super) fn configured(sample: &[u8], r: &HardwareRequest, grain: bool, denom: u8) -> Result<Av1Config, String> {
     let unit = sequence_unit(sample)?.ok_or("it has no sequence header")?;
     let (_, payload) = next(&mut &unit[..])?;
     let s = SequenceHeader::parse(payload).map_err(|e| e.to_string())?;
@@ -89,8 +95,17 @@ pub(super) fn configuration(sample: &[u8], r: &HardwareRequest, grain: bool) -> 
     if s.profile != 0 || s.still_picture || s.reduced_still_picture_header || s.timing_info_present {
         return Err("it is not a plain Main profile movie".into());
     }
-    if (s.max_frame_width, s.max_frame_height) != (r.width, r.height) || s.enable_superres {
+    if (s.max_frame_width, s.max_frame_height) != (r.width, r.height) {
         return Err(format!("{}×{} where {}×{} was asked for", s.max_frame_width, s.max_frame_height, r.width, r.height));
+    }
+    if s.enable_superres != (denom != 8) {
+        return Err("AV1 super-resolution signaling differs from the recipe".into());
+    }
+    if denom != 8 {
+        if grain || r.codec != super::HardwareCodec::Av1 || r.bit_depth != 8 || r.quality.is_some() || (r.primaries, r.transfer, r.matrix) != (1, 1, 1) {
+            return Err("fixed super-resolution requires 8-bit Rec. 709 AV1 at a requested bitrate without grain".into());
+        }
+        geometry::coded_width(r.width, denom)?;
     }
     let c = &s.color;
     if c.bit_depth != r.bit_depth || c.mono_chrome || (c.subsampling_x, c.subsampling_y) != (1, 1) {
@@ -139,7 +154,7 @@ mod tests {
     use super::super::HardwareCodec;
     use super::*;
 
-    fn request(width: u32, height: u32) -> HardwareRequest {
+    pub(super) fn request(width: u32, height: u32) -> HardwareRequest {
         HardwareRequest {
             codec: HardwareCodec::Av1,
             bit_depth: 8,
@@ -174,12 +189,22 @@ mod tests {
     #[test]
     fn a_real_stream_gives_the_encoders_own_configuration() {
         // The larger picture needs a level that has a tier bit.
-        for (w, h) in [(64, 64), (1920, 1088)] {
+        for (w, h) in [(64, 64), (127, 81), (1920, 1088)] {
             let mut enc = encoder(w, h, |_| ());
             let [key, inter] = two_samples(&mut enc);
             assert_eq!((picture(&key), picture(&inter)), (Ok(true), Ok(false)));
             let config = configuration(&key, &request(w, h), false).expect("configuration");
             assert_eq!(config.to_bytes(), enc.av1c(), "{w}x{h}");
+            let geometry = geometry::Geometry::new(&config.config_obus, (w, h), 8).unwrap();
+            geometry.sample(&key).unwrap();
+            geometry.sample(&inter).unwrap();
+            let trial = [key.as_slice(), inter.as_slice()];
+            assert_eq!(request(w, h).av1_trial(trial.into_iter(), false, None).unwrap(), (config.to_bytes(), w));
+            assert!(request(w, h).av1_trial(trial.into_iter(), false, Some(12)).is_err());
+            // A shown inter prefix alone passes the picture-type check, but
+            // lacks the references and render size needed for admission.
+            let short = [key.as_slice(), &[0x32, 1, 0x30]];
+            assert!(request(w, h).av1_trial(short.into_iter(), false, None).is_err());
             assert!(validate(&config.config_obus, &key).is_ok() && validate(&config.config_obus, &inter).is_ok());
         }
     }

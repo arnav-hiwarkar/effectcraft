@@ -37,6 +37,7 @@
 
 mod admission;
 pub mod cert;
+pub mod content;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod credits;
 mod deep;
@@ -100,7 +101,7 @@ use effectcraft_render::{ExprHost, FootageSource};
 
 pub use effectcraft_project::render_queue;
 pub use effectcraft_project::render_queue::StorageQuota;
-pub use hardware::{HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, av1_sample_is_key};
+pub use hardware::{HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, SharedI420, av1_sample_is_key};
 pub use intermediate::ProResIntermediate;
 pub use out::{Sink, SinkBudget};
 pub(crate) use pipeline::Cx;
