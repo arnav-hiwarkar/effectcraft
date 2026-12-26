@@ -508,6 +508,8 @@ impl PlaneSource {
 pub(crate) struct Cx<'a> {
     /// Each closed group gets an even share of the bitrate ([`crate::export_even_groups_async`]).
     pub even_groups: bool,
+    pub(crate) intermediate: Option<Box<crate::ProResIntermediate>>,
+    pub(crate) passed_through: std::sync::OnceLock<()>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) frontier_pictures: Option<Arc<crate::frontier::Pictures>>,
     pub vector_failure: std::sync::OnceLock<String>,
@@ -737,6 +739,8 @@ impl<'a> Cx<'a> {
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
             even_groups: false,
+            intermediate: None,
+            passed_through: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             frontier_pictures: None,
             // (a log of every frame's time wants every frame rendered)
@@ -808,6 +812,9 @@ impl<'a> Cx<'a> {
             reused_frames: self.kept.as_ref().map_or(0, |k| k.reused.load(std::sync::atomic::Ordering::Relaxed)),
             encoder: {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
+                if self.passed_through.get().is_some() {
+                    label.push_str(", intermediate passthrough (original MOV bytes)");
+                }
                 if let Some(planned) = self.replay_plan.get() {
                     let written = self.replay_written.load(std::sync::atomic::Ordering::Relaxed);
                     label.push_str(&format!(", in-movie replay planned {planned} frames, muxed {written}"));
