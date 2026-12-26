@@ -152,10 +152,10 @@ index 0000000000..8cd103d5a6
 +}
 diff --git a/crates/video/examples/still264_lab.rs b/crates/video/examples/still264_lab.rs
 new file mode 100644
-index 0000000000..3295e154e1
+index 0000000000..5ed31e8fdd
 --- /dev/null
 +++ b/crates/video/examples/still264_lab.rs
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,90 @@
 +//! Lab only: IN.yuv W H FRAMES KBPS|CRF [OUT]: H.264 time by how much of the source changed, and size.
 +//! The pictures of a mini-GOP are coded together: they count as the one of them that changed most.
 +use craft_video::h264::{Encoder, EncoderConfig, RateControl, YuvFrame};
@@ -224,6 +224,21 @@ index 0000000000..3295e154e1
 +            size[k] as f64 / c
 +        );
 +    }
++    let stats = craft_video::h264::lab_stats();
++    let blocks = (w.div_ceil(16) * h.div_ceil(16)) as f64;
++    let share = |t: &str| {
++        let of = |k: &str| stats.iter().find(|s| s.0 == format!("#{t} {k}")).map_or((0, 0), |s| (s.1, s.2));
++        format!(
++            "{t}: {} pictures, {} whole at rest, {:.1}% of blocks at rest",
++            of("rest").0,
++            of("whole").1,
++            100.0 * of("rest").1 as f64 / blocks / of("rest").0.max(1) as f64
++        )
++    };
++    println!("    {}; {}", share("P"), share("B"));
++    let times: Vec<_> =
++        stats.iter().filter(|s| !s.0.starts_with('#')).map(|s| format!("{} {:.2} ({}x)", s.0, s.2 as f64 / 1e3 / frames as f64, s.1)).collect();
++    println!("    ms per picture: {}", times.join(", "));
 +    if std::env::var("QPS").is_ok() {
 +        println!("    qp {qps:?}");
 +    }
@@ -2889,7 +2904,7 @@ index 81c47e756e..0fda82fbc6 100644
 +    }
 +}
 diff --git a/crates/video/src/h264/encode/mbinfo.rs b/crates/video/src/h264/encode/mbinfo.rs
-index 99264d9ef0..b0f74ef74f 100644
+index 99264d9ef0..66e9979f56 100644
 --- a/crates/video/src/h264/encode/mbinfo.rs
 +++ b/crates/video/src/h264/encode/mbinfo.rs
 @@ -1,5 +1,7 @@
@@ -2904,7 +2919,7 @@ index 99264d9ef0..b0f74ef74f 100644
      pub mv: [[Mv; 16]; 2],
      /// |mvd| components per 4x4 per list, clamped to 127.
      pub mvd: [[[u8; 2]; 16]; 2],
-+    /// In a P picture: the skip without motion that this is, if no search came before it.
++    /// The skip without motion that this is, if no search came before it.
 +    pub early: Option<EarlySkip>,
  }
  
@@ -2918,7 +2933,7 @@ index 99264d9ef0..b0f74ef74f 100644
      }
  }
 diff --git a/crates/video/src/h264/encode/mod.rs b/crates/video/src/h264/encode/mod.rs
-index 2ebe89d3e1..7d528da36a 100644
+index 2ebe89d3e1..9b8012ac88 100644
 --- a/crates/video/src/h264/encode/mod.rs
 +++ b/crates/video/src/h264/encode/mod.rs
 @@ -34,23 +34,26 @@ mod nal;
@@ -2965,7 +2980,7 @@ index 2ebe89d3e1..7d528da36a 100644
 +    frame: Frame<P>,
      aq: Vec<f32>,
 +    /// What each macroblock holds, by number (see [`rest`]).
-+    numbers: Vec<u32>,
++    numbers: Vec<u64>,
  }
  
  struct Pool {
@@ -2983,7 +2998,7 @@ index 2ebe89d3e1..7d528da36a 100644
      display_count: u64,
      last_idr: u64,
      idr_count: u32,
-@@ -494,6 +511,22 @@ struct Core<P> {
+@@ -494,6 +511,34 @@ struct Core<P> {
      depth: Depth,
  }
  
@@ -2993,20 +3008,32 @@ index 2ebe89d3e1..7d528da36a 100644
 +    ON.get_or_init(|| std::env::var("LAB").unwrap_or_default()).contains(c)
 +}
 +
-+/// Lab only: says how long `f` took, with T in LAB.
++/// Lab only: how often something was done or counted, and the microseconds or the number of it.
++static STATS: std::sync::Mutex<std::collections::BTreeMap<String, (u64, u64)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
++
++fn note(what: &str, n: u64) {
++    if let Ok(mut stats) = STATS.lock() {
++        let e = stats.entry(what.into()).or_default();
++        *e = (e.0 + 1, e.1 + n);
++    }
++}
++
++/// Lab only: the sums so far.
++pub fn lab_stats() -> Vec<(String, u64, u64)> {
++    STATS.lock().map(|s| s.iter().map(|(k, v)| (k.clone(), v.0, v.1)).collect()).unwrap_or_default()
++}
++
 +fn timed<R>(what: &str, f: impl FnOnce() -> R) -> R {
 +    let t = std::time::Instant::now();
 +    let r = f();
-+    if lab('T') {
-+        eprintln!("T {what} {}", t.elapsed().as_micros());
-+    }
++    note(what, t.elapsed().as_micros() as u64);
 +    r
 +}
 +
  const LOG2_MAX_FRAME_NUM: u32 = 8;
  const LOG2_MAX_POC_LSB: u32 = 8;
  
-@@ -710,6 +743,10 @@ impl<P: Pixel> Core<P> {
+@@ -710,6 +755,10 @@ impl<P: Pixel> Core<P> {
              record_pass1,
              pending: VecDeque::new(),
              prev_lowres: None,
@@ -3017,7 +3044,7 @@ index 2ebe89d3e1..7d528da36a 100644
              display_count: 0,
              last_idr: 0,
              idr_count: 0,
-@@ -786,31 +823,30 @@ impl<P: Pixel> Core<P> {
+@@ -786,31 +835,30 @@ impl<P: Pixel> Core<P> {
      }
  
      fn try_encode(&mut self, frame: Source, pts: i64) -> Result<Vec<Packet>, Error> {
@@ -3066,7 +3093,7 @@ index 2ebe89d3e1..7d528da36a 100644
          let since = display - self.last_idr;
          let fps = self.cfg.fps_num as f64 / self.cfg.fps_den as f64;
          let min_gap = (fps / 2.0).max(1.0) as u64;
-@@ -830,6 +866,34 @@ impl<P: Pixel> Core<P> {
+@@ -830,9 +878,38 @@ impl<P: Pixel> Core<P> {
          Ok(self.release(out, false))
      }
  
@@ -3076,11 +3103,11 @@ index 2ebe89d3e1..7d528da36a 100644
 +        let (mbw, mbh, strength, shift) = (self.params.mbw, self.params.mbh, self.cfg.aq_strength, self.depth.shift);
 +        let prev = self.prev_lowres.take();
 +        let analyse = || {
-+            let mut lowres = LowRes::new(&src, shift);
-+            let cplx = lookahead::complexity(&mut lowres, prev.as_ref());
++            let mut lowres = timed("a.lowres", || LowRes::new(&src, shift));
++            let cplx = timed("a.complexity", || lookahead::complexity(&mut lowres, prev.as_ref()));
 +            (lowres, cplx)
 +        };
-+        let aq_of = || if use_aq { lookahead::aq_offsets(&src, mbw, mbh, strength, shift) } else { Vec::new() };
++        let aq_of = || if use_aq { timed("a.aq", || lookahead::aq_offsets(&src, mbw, mbh, strength, shift)) } else { Vec::new() };
 +        // the two analyses are independent: side by side, the pool's threads are not left idle
 +        // at the end of each
 +        #[cfg(feature = "threads")]
@@ -3091,7 +3118,7 @@ index 2ebe89d3e1..7d528da36a 100644
 +        let numbers = if self.use_rest {
 +            let last = last.as_ref().map(|p| (&p.frame, &p.numbers[..]));
 +            // (display counts from zero, and no picture has the number of another)
-+            timed("numbers", || self.pool.install(|| rest::numbers(&src, last, self.display_count as u32)))
++            timed("a.numbers", || self.pool.install(|| rest::numbers(&src, last, self.display_count)))
 +        } else {
 +            Vec::new()
 +        };
@@ -3101,7 +3128,11 @@ index 2ebe89d3e1..7d528da36a 100644
      fn flush(&mut self) -> Vec<Packet> {
          let mut out = Vec::new();
          self.flush_minigop(&mut out);
-@@ -888,7 +952,8 @@ impl<P: Pixel> Core<P> {
++        self.last_input = None;
+         self.release(out, true)
+     }
+ 
+@@ -888,7 +965,8 @@ impl<P: Pixel> Core<P> {
          }
      }
  
@@ -3111,7 +3142,7 @@ index 2ebe89d3e1..7d528da36a 100644
          let (w, h) = (self.cfg.width as usize, self.cfg.height as usize);
          let (cw, ch) = (w / 2, h / 2);
          // A semi-planar chroma row holds both components, so it is twice as wide in samples.
-@@ -909,43 +974,95 @@ impl<P: Pixel> Core<P> {
+@@ -909,43 +987,95 @@ impl<P: Pixel> Core<P> {
          if matches!(f, Source::Deep(_) | Source::P010(_)) && self.depth.bits == 8 {
              return Err(Error::DeepInput);
          }
@@ -3238,7 +3269,7 @@ index 2ebe89d3e1..7d528da36a 100644
      }
  
      fn new_frame(&mut self) -> Frame<P> {
-@@ -974,13 +1091,13 @@ impl<P: Pixel> Core<P> {
+@@ -974,13 +1104,13 @@ impl<P: Pixel> Core<P> {
      fn encode_batch(&mut self, pics: Vec<(Input<P>, SliceType, bool)>, out: &mut Vec<Packet>) {
          let mut jobs: Vec<Job<P>> = Vec::with_capacity(pics.len());
          for (input, st, idr) in pics {
@@ -3255,7 +3286,7 @@ index 2ebe89d3e1..7d528da36a 100644
          }
      }
  
-@@ -1023,10 +1140,10 @@ impl<P: Pixel> Core<P> {
+@@ -1023,10 +1153,10 @@ impl<P: Pixel> Core<P> {
          let qp_lo = f64::from(-off);
          let qpy = qpf.round().clamp(qp_lo, 51.0) as i32;
          let qp = (qpy + off) as u8;
@@ -3268,7 +3299,7 @@ index 2ebe89d3e1..7d528da36a 100644
          };
          let nal_ref_idc = if idr {
              3
-@@ -1053,9 +1170,20 @@ impl<P: Pixel> Core<P> {
+@@ -1053,9 +1183,19 @@ impl<P: Pixel> Core<P> {
              alpha_offset_div2: 0,
              beta_offset_div2: 0,
          };
@@ -3278,21 +3309,20 @@ index 2ebe89d3e1..7d528da36a 100644
 +        let references: Vec<_> = [l0, l1].into_iter().flatten().map(|i| &self.dpb[i]).collect();
 +        let still = if self.use_rest {
 +            let mb_qp = |i: usize| self.depth.mb_qp(qp, aq.get(i).map_or(0, |&o| i32::from(o)));
-+            self.rest.still(&self.qt, st, &input.picture.numbers, &references, mb_qp)
++            self.rest.still(st, &input.picture.numbers, &references, mb_qp)
 +        } else {
 +            Vec::new()
 +        };
 +        // a picture that is as its reference in full needs no samples of its own
 +        let repeats = !still.is_empty() && still.iter().all(|&s| s);
-+        if lab('P') {
-+            eprintln!("P {st:?} {} {}", still.iter().filter(|&&s| s).count(), self.params.mbw * self.params.mbh);
-+        }
++        note(&format!("#{st:?} rest"), still.iter().filter(|&&s| s).count() as u64);
++        note(&format!("#{st:?} whole"), repeats as u64);
 +        let coded = (!repeats).then(|| (self.new_frame(), self.new_mbs()));
 +        Job { input, st, idr, qpf, qp, cplx, aq, still, hdr, nal_ref_idc, l0, l1, poc, coded, results: Vec::new() }
      }
  
      /// Encode all slices of the batch's pictures in parallel (with deblocking of each slice band), storing
-@@ -1067,8 +1195,7 @@ impl<P: Pixel> Core<P> {
+@@ -1067,8 +1207,7 @@ impl<P: Pixel> Core<P> {
          let bounds: Vec<(usize, usize)> = (0..n).map(|s| (s * mbh / n, (s + 1) * mbh / n)).filter(|(a, b)| b > a).collect();
          let capture = self.recon.is_some();
          let mut slice_results: Vec<Vec<SliceOut>> = (0..jobs.len()).map(|_| Vec::new()).collect();
@@ -3302,7 +3332,7 @@ index 2ebe89d3e1..7d528da36a 100644
          {
              let this = self;
              let fencs: Vec<FrameEnc<P>> = jobs
-@@ -1078,11 +1205,12 @@ impl<P: Pixel> Core<P> {
+@@ -1078,11 +1217,12 @@ impl<P: Pixel> Core<P> {
                      qt: &this.qt,
                      cost_tab: &this.cost_tab,
                      st: j.hdr.slice_type,
@@ -3316,7 +3346,7 @@ index 2ebe89d3e1..7d528da36a 100644
                      hdr: j.hdr.clone(),
                      nal_ref_idc: j.nal_ref_idc,
                      nal_type: if j.idr { NAL_IDR } else { NAL_SLICE },
-@@ -1103,7 +1231,11 @@ impl<P: Pixel> Core<P> {
+@@ -1103,7 +1243,11 @@ impl<P: Pixel> Core<P> {
              let deblock: Vec<bool> = jobs.iter().map(|j| j.hdr.slice_type != SliceType::B || capture).collect();
              type Task<'t, P> = (usize, usize, usize, usize, &'t mut [P], &'t mut [P], &'t mut [P], &'t mut [MbInfo]);
              let mut tasks: Vec<Task<P>> = Vec::new();
@@ -3329,7 +3359,25 @@ index 2ebe89d3e1..7d528da36a 100644
                  let ys = rec.y.stride;
                  let cs = rec.u.stride;
                  let mut yrest = &mut rec.y.data[LUMA_PAD * ys..];
-@@ -1148,17 +1280,17 @@ impl<P: Pixel> Core<P> {
+@@ -1126,13 +1270,17 @@ impl<P: Pixel> Core<P> {
+             let ys = jobs_stride_y(mbw);
+             let cs = jobs_stride_c(mbw);
+             let run = |(pi, k, r0, r1, y, u, v, m): Task<P>| -> (usize, usize, SliceOut) {
++                let started = std::time::Instant::now();
+                 let out = SliceEnc::new(&fencs[pi], Band { y: &mut *y, u: &mut *u, v: &mut *v, ys, cs }, &mut *m, r0, r1, k as u16).encode();
++                note("s.code (all threads)", started.elapsed().as_micros() as u64);
++                let started = std::time::Instant::now();
+                 if deblock[pi] {
+                     let mut by = BandPlane { data: y, stride: ys, pad: LUMA_PAD };
+                     let mut bu = BandPlane { data: u, stride: cs, pad: CHROMA_PAD };
+                     let mut bv = BandPlane { data: v, stride: cs, pad: CHROMA_PAD };
+                     deblock_band(&mut by, &mut bu, &mut bv, m, mbw, r1 - r0, &dps[pi]);
+                 }
++                note("s.deblock (all threads)", started.elapsed().as_micros() as u64);
+                 (pi, k, out)
+             };
+             #[cfg(feature = "threads")]
+@@ -1148,17 +1296,17 @@ impl<P: Pixel> Core<P> {
                  slice_results[pi].push(r);
              }
          }
@@ -3346,15 +3394,20 @@ index 2ebe89d3e1..7d528da36a 100644
      fn finalise_job(&mut self, job: Job<P>, out: &mut Vec<Packet>) {
 -        let Job { input, st, idr, qpf, qp, cplx, hdr: _, nal_ref_idc: _, l0: _, l1: _, poc, rec, mbs, results, aq: _ } = job;
 -        let Some(mut rec) = rec else { return };
-+        let Job { input, st, idr, qpf, qp, cplx, hdr: _, nal_ref_idc: _, l0, l1: _, poc, coded, results, aq: _, still: _ } = job;
++        let Job { input, st, idr, qpf, qp, cplx, hdr: _, nal_ref_idc: _, l0, l1, poc, coded, results, aq: _, still: _ } = job;
 +        // the picture is in one of the two
 +        let Some(rec) = coded.as_ref().map(|c| &c.0).or_else(|| Some(&*self.dpb.get(l0?)?.frame)) else { return };
          let is_ref = st != SliceType::B;
          let annexb = self.cfg.format == PacketFormat::AnnexB;
          let mut nals: Vec<Vec<u8>> = Vec::new();
-@@ -1211,24 +1343,19 @@ impl<P: Pixel> Core<P> {
+@@ -1210,25 +1358,24 @@ impl<P: Pixel> Core<P> {
+             rec.v.copy_out(w / 2, h / 2, &mut v);
              rv.push(ReconFrame { pts: input.pts, y, u, v });
          }
++        if let Some((_, mbs)) = coded.as_ref().filter(|_| self.use_rest) {
++            let references: Vec<_> = [l0, l1].into_iter().flatten().filter_map(|i| self.dpb.get(i)).collect();
++            self.rest.coded(&input.picture.numbers, &references, mbs);
++        }
          if is_ref && self.max_refs > 0 {
 -            let hp = self.hpel_pool.pop();
 -            let depth = self.depth;
@@ -3369,7 +3422,7 @@ index 2ebe89d3e1..7d528da36a 100644
 -                if let Some(oldest) = self.dpb.iter().enumerate().min_by_key(|(_, r)| r.id).map(|(i, _)| i) {
 -                    let r = self.dpb.remove(oldest);
 -                    self.recycle_ref(r);
-+            if let Some(rp) = self.reference(coded, l0, &input.picture.numbers, poc) {
++            if let Some(rp) = self.reference(coded, l0, poc) {
 +                if self.dpb.len() >= self.max_refs {
 +                    // sliding window: drop the oldest
 +                    if let Some(oldest) = self.dpb.iter().enumerate().min_by_key(|(_, r)| r.id).map(|(i, _)| i) {
@@ -3386,7 +3439,7 @@ index 2ebe89d3e1..7d528da36a 100644
              self.recycle(rec);
              self.recycle_mbs(mbs);
          }
-@@ -1249,16 +1376,57 @@ impl<P: Pixel> Core<P> {
+@@ -1249,16 +1396,56 @@ impl<P: Pixel> Core<P> {
                  SliceType::B => FrameType::B,
              }
          };
@@ -3395,9 +3448,9 @@ index 2ebe89d3e1..7d528da36a 100644
          out.push(Packet { data, pts: input.pts, dts: dts_base, keyframe: idr, frame_type, qp: (i32::from(qp) - self.depth.qp_offset).max(0) as u8 });
      }
  
-+    /// The reference picture `ref_uid` made of a coded picture with the source `numbers`, or of its own reference
++    /// The reference picture `ref_uid` made of a coded picture, or of its own reference
 +    /// `l0` when it repeats that.
-+    fn reference(&mut self, coded: Option<(Frame<P>, Vec<MbInfo>)>, l0: Option<usize>, numbers: &[u32], poc: i32) -> Option<RefPic<P>> {
++    fn reference(&mut self, coded: Option<(Frame<P>, Vec<MbInfo>)>, l0: Option<usize>, poc: i32) -> Option<RefPic<P>> {
 +        let l0 = l0.and_then(|i| self.dpb.get(i));
 +        let id = self.ref_uid;
 +        let Some((mut frame, mbs)) = coded else {
@@ -3408,18 +3461,17 @@ index 2ebe89d3e1..7d528da36a 100644
 +            return Some(RefPic { frame: l0.frame.clone(), hpel: l0.hpel.clone(), mbs, numbers: l0.numbers.clone(), poc, id });
 +        };
 +        let count = if self.use_rest { mbs.len() } else { 0 };
++        // (each picture is coded once, so that no other has this number)
++        let new = self.coded_count;
 +        let kept = match l0.filter(|_| self.use_rest) {
-+            Some(l0) => {
-+                self.rest.coded(numbers, l0, &mbs);
-+                timed("kept", || self.pool.install(|| rest::numbers_coded(&frame, &mbs, l0, id)))
-+            }
-+            None => vec![id; count],
++            Some(l0) => timed("f.kept", || self.pool.install(|| rest::numbers_coded(&frame, &mbs, l0, new))),
++            None => vec![new; count],
 +        };
 +        let hp = self.hpel_pool.pop();
 +        let depth = self.depth;
 +        let hpel = self.pool.install(|| {
-+            frame.extend_edges();
-+            timed("hpel", || build_hpel(&frame.y, depth, hp))
++            timed("f.edges", || frame.extend_edges());
++            timed("f.hpel", || build_hpel(&frame.y, depth, hp))
 +        });
 +        Some(RefPic { frame: Arc::new(frame), hpel: Arc::new(hpel), mbs: Arc::new(mbs), numbers: Arc::new(kept), poc, id })
 +    }
@@ -3449,7 +3501,7 @@ index 2ebe89d3e1..7d528da36a 100644
      }
  
      fn recycle_mbs(&mut self, m: Vec<MbInfo>) {
-@@ -1277,13 +1445,15 @@ struct Job<P> {
+@@ -1277,13 +1464,15 @@ struct Job<P> {
      qp: u8,
      cplx: f64,
      aq: Vec<i8>,
@@ -3467,7 +3519,7 @@ index 2ebe89d3e1..7d528da36a 100644
      results: Vec<SliceOut>,
  }
  
-@@ -1626,6 +1796,95 @@ mod tests {
+@@ -1626,6 +1815,112 @@ mod tests {
          assert_eq!(count_sei(&second[0]), 1);
      }
  
@@ -3552,6 +3604,7 @@ index 2ebe89d3e1..7d528da36a 100644
 +                for (i, (a, b)) in packets.iter().zip(&all_packets).enumerate() {
 +                    assert!((a.pts, a.dts, a.qp) == (b.pts, b.dts, b.qp) && a.data == b.data, "{cfg:?}: packet {i}, picture {}, differs", a.pts);
 +                }
++                assert_eq!(recon.len(), all_recon.len());
 +                for (a, b) in recon.iter().zip(&all_recon) {
 +                    assert!(a.pts == b.pts && a.y == b.y && a.u == b.u && a.v == b.v, "{cfg:?}: picture {} is held differently", a.pts);
 +                }
@@ -3560,11 +3613,27 @@ index 2ebe89d3e1..7d528da36a 100644
 +        }
 +    }
 +
++    /// What was skipped at one quantiser may have levels at a coarser one, which tries the other transform: the B
++    /// picture here, between two references that are the same.
++    #[test]
++    fn a_coarser_quantiser_is_looked_at_again() {
++        let before = vec![128u8; 16 * 24];
++        let mut after = before.clone();
++        for (x, y, v) in [(3, 0, 130), (1, 2, 129), (3, 2, 127), (2, 3, 130)] {
++            after[y * 16 + x] = v;
++        }
++        let mut cfg = EncoderConfig::new(16, 16, 30, 1);
++        (cfg.rate, cfg.bframes, cfg.scenecut) = (RateControl::Qp(3), 1, false);
++        let pictures = [before, after.clone(), after];
++        let ((packets, ..), (all_packets, ..)) = (coded(&cfg, &pictures, true), coded(&cfg, &pictures, false));
++        assert!(packets.iter().map(|p| &p.data).eq(all_packets.iter().map(|p| &p.data)));
++    }
++
      /// A recycled `MbInfo` buffer must come back as all-default entries, whatever the previous picture left in it.
      #[test]
      fn recycled_mb_buffers_are_cleared() {
 diff --git a/crates/video/src/h264/encode/picture.rs b/crates/video/src/h264/encode/picture.rs
-index 675ed27419..1a60b2e58f 100644
+index 675ed27419..411d5090fb 100644
 --- a/crates/video/src/h264/encode/picture.rs
 +++ b/crates/video/src/h264/encode/picture.rs
 @@ -1,5 +1,7 @@
@@ -3591,7 +3660,7 @@ index 675ed27419..1a60b2e58f 100644
 +    pub hpel: Arc<[Plane<P>; 3]>,
 +    pub mbs: Arc<Vec<MbInfo>>,
 +    /// What each macroblock holds, by number (see [`rest`](super::rest)).
-+    pub numbers: Arc<Vec<u32>>,
++    pub numbers: Arc<Vec<u64>>,
      pub poc: i32,
      pub id: u32,
  }
@@ -3626,35 +3695,63 @@ index d8b2ad9d03..7b2597b9d6 100644
          Depth { bits, max: (1 << bits) - 1, mid: 1 << bits.saturating_sub(1), qp_offset: 6 * shift as i32, shift }
 diff --git a/crates/video/src/h264/encode/rest.rs b/crates/video/src/h264/encode/rest.rs
 new file mode 100644
-index 0000000000..e63cd3e652
+index 0000000000..803e7cf88c
 --- /dev/null
 +++ b/crates/video/src/h264/encode/rest.rs
-@@ -0,0 +1,125 @@
-+//! What need not be coded again: a macroblock whose source and reference are the same as when it was last
-+//! skipped, without motion, before any search. That skip depended on nothing but the two and the quantiser, so
-+//! it is what looking again would find. Contents are told apart by numbers: a macroblock that keeps what it had
-+//! in the picture before keeps its number.
+@@ -0,0 +1,157 @@
++//! What need not be coded again: a macroblock whose source and reference are the same as when it was skipped,
++//! without motion, before any search. That skip depended on nothing but the two, the quantiser and the type of
++//! the slice, so it is what looking again would find. Contents are told apart by numbers: a macroblock that keeps
++//! what it had in the picture before keeps its number.
 +
 +use crate::h264::encode::lookahead::block_rows;
 +use crate::h264::encode::mbinfo::{MbInfo, MbKind, Mv};
 +use crate::h264::encode::nal::SliceType;
 +use crate::h264::encode::picture::{Frame, Plane, RefPic};
-+use crate::h264::encode::pixel::Pixel;
++use crate::h264::encode::pixel::{Pixel, QP_PRIME_MAX};
 +use crate::h264::encode::transform::QuantTables;
 +
-+/// A skip that was taken before any search: `sad` is its luma error, and from the quantiser `qp` up it leaves
-+/// no level to code.
-+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++/// The quantisers (one bit for each QP') at which a macroblock is known to be skipped before any search, in P
++/// slices and in B slices. A finer or a coarser one says nothing: which transform is tried, and so whether it
++/// leaves levels, depends on the quantiser.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 +pub struct EarlySkip {
-+    pub qp: u8,
-+    pub sad: u32,
++    p: u64,
++    b: u64,
++}
++
++impl EarlySkip {
++    /// Skipped to at `qp` in a slice of type `st`, and wherever its error, luma `sad`, is `quiet` enough to be
++    /// sure to leave no level.
++    pub fn new(qt: &QuantTables, st: SliceType, qp: u8, sad: u32, quiet: impl Fn(u8) -> bool) -> Self {
++        let mut skip = EarlySkip::default();
++        for q in (0..=QP_PRIME_MAX as u8).filter(|&q| quiet(q)) {
++            skip.p |= u64::from(skips_early(qt, SliceType::P, q, sad)) << q;
++            skip.b |= u64::from(skips_early(qt, SliceType::B, q, sad)) << q;
++        }
++        match st {
++            SliceType::I => {}
++            SliceType::P => skip.p |= 1 << qp,
++            SliceType::B => skip.b |= 1 << qp,
++        }
++        skip
++    }
++
++    fn at(self, st: SliceType, qp: u8) -> bool {
++        let known = match st {
++            SliceType::I => 0,
++            SliceType::P => self.p,
++            SliceType::B => self.b,
++        };
++        (known >> qp) & 1 != 0
++    }
 +}
 +
 +/// The [`EarlySkip`] of a macroblock with this source, from this content of the reference and without motion.
 +#[derive(Clone, Copy)]
-+pub struct Found {
-+    source: u32,
-+    reference: u32,
++struct Found {
++    source: u64,
++    reference: u64,
 +    skip: EarlySkip,
 +}
 +
@@ -3669,7 +3766,7 @@ index 0000000000..e63cd3e652
 +}
 +
 +/// The numbers of the contents of a picture's macroblocks: `new` where they differ from `before`'s, else its.
-+pub fn numbers<P: Pixel>(now: &Frame<P>, before: Option<(&Frame<P>, &[u32])>, new: u32) -> Vec<u32> {
++pub fn numbers<P: Pixel>(now: &Frame<P>, before: Option<(&Frame<P>, &[u64])>, new: u64) -> Vec<u64> {
 +    let (mbw, mbh) = (now.y.w / 16, now.y.h / 16);
 +    let Some((before, old)) = before else { return vec![new; mbw * mbh] };
 +    let rows = block_rows(mbh, |my| {
@@ -3693,7 +3790,7 @@ index 0000000000..e63cd3e652
 +}
 +
 +/// The numbers of the contents of a picture predicted from `reference` and coded as `mbs`.
-+pub fn numbers_coded<P: Pixel>(now: &Frame<P>, mbs: &[MbInfo], reference: &RefPic<P>, new: u32) -> Vec<u32> {
++pub fn numbers_coded<P: Pixel>(now: &Frame<P>, mbs: &[MbInfo], reference: &RefPic<P>, new: u64) -> Vec<u64> {
 +    let (mbw, mbh) = (now.y.w / 16, now.y.h / 16);
 +    let kept = |mx: usize, my: usize| {
 +        let m = &mbs[my * mbw + mx];
@@ -3730,28 +3827,32 @@ index 0000000000..e63cd3e652
 +impl Rest {
 +    /// Whether each macroblock of a picture of type `st`, coded with the quantisers `qp`, can stay as in its
 +    /// `references`, should its vectors turn out zero. Empty for none of them.
-+    pub fn still<P>(&self, qt: &QuantTables, st: SliceType, source: &[u32], references: &[&RefPic<P>], qp: impl Fn(usize) -> u8) -> Vec<bool> {
++    pub fn still<P>(&self, st: SliceType, source: &[u64], references: &[&RefPic<P>], qp: impl Fn(usize) -> u8) -> Vec<bool> {
 +        if references.is_empty() {
 +            return Vec::new();
 +        }
-+        let still = |(i, (found, &source)): (usize, (&Option<Found>, &u32))| {
-+            found.is_some_and(|f| {
-+                f.source == source
-+                    && references.iter().all(|r| r.numbers[i] == f.reference)
-+                    && qp(i) >= f.skip.qp
-+                    && skips_early(qt, st, qp(i), f.skip.sad)
-+            })
++        let still = |(i, (found, &source)): (usize, (&Option<Found>, &u64))| {
++            found.is_some_and(|f| f.source == source && references.iter().all(|r| r.numbers[i] == f.reference) && f.skip.at(st, qp(i)))
 +        };
 +        self.found.iter().zip(source).enumerate().map(still).collect()
 +    }
 +
-+    /// Notes the early skips of a P picture with this `source`, coded as `mbs` from `reference`.
-+    pub fn coded<P>(&mut self, source: &[u32], reference: &RefPic<P>, mbs: &[MbInfo]) {
++    /// Notes the early skips of a picture with this `source`, coded as `mbs` from `references`.
++    pub fn coded<P>(&mut self, source: &[u64], references: &[&RefPic<P>], mbs: &[MbInfo]) {
++        let Some((first, others)) = references.split_first() else { return };
 +        self.found.resize(mbs.len(), None);
 +        for (i, (found, m)) in self.found.iter_mut().zip(mbs).enumerate() {
-+            if let Some(skip) = m.early {
-+                *found = Some(Found { source: source[i], reference: reference.numbers[i], skip });
++            let Some(mut skip) = m.early else { continue };
++            let (source, reference) = (source[i], first.numbers[i]);
++            // (the mean of two references that differ is neither)
++            if others.iter().any(|r| r.numbers[i] != reference) {
++                continue;
 +            }
++            if let Some(f) = found.filter(|f| f.source == source && f.reference == reference) {
++                skip.p |= f.skip.p;
++                skip.b |= f.skip.b;
++            }
++            *found = Some(Found { source, reference, skip });
 +        }
 +    }
 +}
@@ -3922,7 +4023,7 @@ index ffb46e19c8..3e07224454 100644
          SliceOut { nal: nal(f.nal_ref_idc, f.nal_type, &rbsp), stats: self.stats }
      }
 diff --git a/crates/video/src/h264/encode/slice/b_slices.rs b/crates/video/src/h264/encode/slice/b_slices.rs
-index babfc4c0b8..56fe6030b6 100644
+index babfc4c0b8..f183681abc 100644
 --- a/crates/video/src/h264/encode/slice/b_slices.rs
 +++ b/crates/video/src/h264/encode/slice/b_slices.rs
 @@ -2,12 +2,14 @@ use super::{
@@ -3941,13 +4042,17 @@ index babfc4c0b8..56fe6030b6 100644
          let cur = MbInfo::default();
          let nb = MvNb { cur: &cur, mask: 0, mx, my };
          let mut refs = [-1i8; 2];
-@@ -214,8 +216,7 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+@@ -214,8 +216,11 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
                  c.code.kind = MbKind::BSkip;
                  c.info.t8x8 = false;
                  // a skip is cheap; accept immediately when the prediction is good
 -                let thresh = (f.qt.v4[(qp % 6) as usize][0] << (qp / 6)) as u64 * 24;
 -                if sad16(&src.y, 16, &y, 16, 16) as u64 <= thresh {
-+                if skips_early(f.qt, SliceType::B, qp, sad16(&src.y, 16, &y, 16, 16)) {
++                let sad = sad16(&src.y, 16, &y, 16, 16);
++                if skips_early(f.qt, SliceType::B, qp, sad) {
++                    if dmv == [[Mv::ZERO; 4]; 2] {
++                        c.info.early = Some(self.early_skip(src, (&y, &u, &v), qp, sad));
++                    }
                      return c;
                  }
              }
@@ -4081,7 +4186,7 @@ index a472f81985..343b12aec5 100644
              cavlc::write_mb(&mut w, &nb, &code);
              w.bit_len() as u64 * 256
 diff --git a/crates/video/src/h264/encode/slice/motion.rs b/crates/video/src/h264/encode/slice/motion.rs
-index 5fbe54b294..0899a63214 100644
+index 5fbe54b294..0b38722999 100644
 --- a/crates/video/src/h264/encode/slice/motion.rs
 +++ b/crates/video/src/h264/encode/slice/motion.rs
 @@ -2,7 +2,9 @@ use super::{
@@ -4090,7 +4195,7 @@ index 5fbe54b294..0899a63214 100644
  };
 +use crate::h264::encode::nal::SliceType;
  use crate::h264::encode::picture::McBlock;
-+use crate::h264::encode::rest::{EarlySkip, skips_early};
++use crate::h264::encode::rest::skips_early;
  
  fn search_starts(seed: Mv, neighbour: Mv, candidates: &[Mv]) -> ([Mv; 5], usize) {
      let mut starts = [Mv::ZERO; 5];
@@ -4109,25 +4214,24 @@ index 5fbe54b294..0899a63214 100644
                      c.info.dc_cbf = 0;
                      c.info.t8x8 = false;
 +                    if skip_mv == Mv::ZERO {
-+                        c.info.early = Some(EarlySkip { qp: self.quiet_from(src, (&y, &u, &v), qp, s), sad: s });
++                        c.info.early = Some(self.early_skip(src, (&y, &u, &v), qp, s));
 +                    }
                      c.ry = y;
                      c.ru = u;
                      c.rv = v;
 diff --git a/crates/video/src/h264/encode/slice/residual.rs b/crates/video/src/h264/encode/slice/residual.rs
-index d8e41c9755..325083d556 100644
+index d8e41c9755..a865248569 100644
 --- a/crates/video/src/h264/encode/slice/residual.rs
 +++ b/crates/video/src/h264/encode/slice/residual.rs
-@@ -2,6 +2,8 @@ use super::{
+@@ -2,6 +2,7 @@ use super::{
      BLK4_XY, Cand, Deadzone, Depth, Pixel, SliceEnc, Src, ZIGZAG4, ZIGZAG8, cavlc, chroma_qp_prime, decimate_score, dequant_chroma_dc, dequant4,
      dequant8, fdct4, fdct8, idct4, idct8, quant_chroma_dc, quant4, quant8, ssd,
  };
-+use crate::h264::encode::nal::SliceType;
-+use crate::h264::encode::rest::skips_early;
++use crate::h264::encode::rest::EarlySkip;
  
  /// The transform trial's bit estimate of a level `v`: `0.4` for zero, `3 + 2·log2|v|` otherwise.
  /// Levels below 256 (nearly all) read it from a table of exactly those values.
-@@ -61,6 +63,17 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+@@ -61,6 +62,17 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
      pub(super) fn code_chroma(&self, src: &Src<P>, pu: &[P; 64], pv: &[P; 64], qp: u8, intra: bool, c: &mut Cand<P>) -> u8 {
          let qt = self.f.qt;
          let qpc = chroma_qp_prime(qp as i32, self.f.p.chroma_qp_offset, self.f.p.depth.qp_offset);
@@ -4145,7 +4249,7 @@ index d8e41c9755..325083d556 100644
          let dz = if intra { Deadzone::INTRA } else { Deadzone::INTER };
          let mut dc_any = false;
          let mut ac_any = false;
-@@ -143,11 +156,16 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+@@ -143,11 +155,16 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
      }
  
      /// Inter luma residual with the 4x4 transform. Returns luma cbp.
@@ -4163,7 +4267,7 @@ index d8e41c9755..325083d556 100644
              let (bx, by) = BLK4_XY[blk];
              let mut d = [0i32; 16];
              for y in 0..4 {
-@@ -157,7 +175,7 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+@@ -157,7 +174,7 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
                  }
              }
              let mut t = fdct4(&d);
@@ -4172,7 +4276,7 @@ index d8e41c9755..325083d556 100644
              if self.f.p.cavlc_clamp {
                  for v in t.iter_mut() {
                      *v = (*v).clamp(-cavlc::MAX_LEVEL, cavlc::MAX_LEVEL);
-@@ -211,11 +229,16 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+@@ -211,11 +228,16 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
      }
  
      /// Inter luma residual with the 8x8 transform. Returns luma cbp.
@@ -4190,7 +4294,7 @@ index d8e41c9755..325083d556 100644
              let (ox, oy) = ((b8 & 1) * 8, (b8 >> 1) * 8);
              let mut d = [0i32; 64];
              for y in 0..8 {
-@@ -225,7 +248,7 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+@@ -225,7 +247,7 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
                  }
              }
              let mut t = fdct8(&d);
@@ -4199,7 +4303,7 @@ index d8e41c9755..325083d556 100644
              let mut scan = [0i16; 64];
              for k in 0..64 {
                  scan[k] = t[ZIGZAG8[k]] as i16;
-@@ -268,18 +291,57 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+@@ -268,18 +290,56 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
          cbp
      }
  
@@ -4221,16 +4325,15 @@ index d8e41c9755..325083d556 100644
 +        })
 +    }
 +
-+    /// The finest quantiser, `qp` or below, at which this prediction, with the luma error `sad`, is sure to be
-+    /// skipped to as it was at `qp`.
-+    pub(super) fn quiet_from(&self, src: &Src<P>, pred: (&[P; 256], &[P; 64], &[P; 64]), qp: u8, sad: u32) -> u8 {
++    /// What is known from having skipped at `qp` to this prediction, with the luma error `sad`.
++    pub(super) fn early_skip(&self, src: &Src<P>, pred: (&[P; 256], &[P; 64], &[P; 64]), qp: u8, sad: u32) -> EarlySkip {
 +        let luma = Self::ssd_of_quarters(src, pred.0).into_iter().max().unwrap_or(0);
 +        let chroma = ssd(&src.u, 8, pred.1, 8, 8, 8).max(ssd(&src.v, 8, pred.2, 8, 8, 8));
-+        let sure = |&qp: &u8| {
++        let quiet = |qp: u8| {
 +            let qpc = chroma_qp_prime(qp as i32, self.f.p.chroma_qp_offset, self.f.p.depth.qp_offset);
-+            luma <= self.quiet_luma(qp) && chroma <= u64::from(self.f.qt.quiet_chroma[qpc as usize]) && skips_early(self.f.qt, SliceType::P, qp, sad)
++            luma <= self.quiet_luma(qp) && chroma <= u64::from(self.f.qt.quiet_chroma[qpc as usize])
 +        };
-+        (0..=qp).rev().take_while(sure).last().unwrap_or(qp)
++        EarlySkip::new(self.f.qt, self.f.st, qp, sad, quiet)
 +    }
 +
      /// Code an inter candidate's residual given its luma/chroma prediction.
@@ -4260,7 +4363,7 @@ index d8e41c9755..325083d556 100644
                  let lam = self.f.lam.ssd[qp as usize];
                  let lb = level_bits_table();
                  let cost = |cc: &Cand<P>, cbp: u8, eight: bool| {
-@@ -307,10 +369,10 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+@@ -307,10 +367,10 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
                      (false, cbp4)
                  }
              } else {
