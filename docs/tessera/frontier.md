@@ -220,6 +220,70 @@ audit too. Report abstentions separately from wins.
 - Alpha, true 10-bit delivery, padded odd dimensions, audio and hardware
   routes are out of scope. Require explicit refusal and no output.
 
+## Deadline proxies from the CLI
+
+To get a review movie first and spend remaining time on larger versions,
+supply a positive integer budget in milliseconds and one to four unique
+proxy filenames. All destinations, including the final one, must be unused.
+Keep their parent directories present and stable. Relative paths use the
+working directory. Give the proxy files the movie container extension.
+
+```sh
+effectcraft-cli render main.ecproj --comp Main --out final.mp4 \
+  --deadline-ms 30000 --proxy-out quarter.mp4 --proxy-out half.mp4 \
+  --proxy-estimate-ms 2000 --delivery-estimate-ms 18000 --json
+```
+
+This first attempts a quarter-scale movie, then can go directly to full
+resolution if the budget allows. A single proxy path means half scale.
+Omitting an estimate removes its meaningful admission floor. The exporter
+will still use measured cost for upgrades. The deadline starts at the
+exporter's first poll, after project loading and queue setup. It includes
+rendering, audio, writer finalization and publication. A slow callback
+also spends the budget for the next level. Blocking work can overrun.
+Use one strict, unsegmented render with the native writer and continuous
+rate control. Queue batches, missing-input exceptions, video helpers,
+crop, fixed resize, overflow folders and extra log files are unsupported.
+
+Each completed movie emits `published` followed by JSON on stderr.
+`index` is the original zero-based level, even when intermediate levels
+are skipped. `proxy`, `halfRate`, rational `fps` as [numerator, denominator],
+`frames`, `width`, `height`, `audio`, `bytes`, `path`, `publishedSeconds` and
+`onTime` describe that specific file. Progress counts requested delivery
+frames only. Drain stderr while processing events.
+
+With `--json`, inspect `deadline.publications` and
+`deadline.availableBeforeDeadline` even after an error. The latter is
+null if no link returned before the cutoff. A forecast rejection can stop
+early with `status` equal to `notAdmitted` and `deadlineMissed` false.
+Only `deliveryFulfilled` confirms that the requested movie finished on time.
+The CLI exits 1 on a proxy-only outcome. A preflight failure before the
+exporter runs can have no deadline receipt.
+
+### Optional half-rate first proxy
+
+Add `--proxy-half-rate` only if missing odd frames is acceptable for
+review. The first movie stores original samples 0, 2, 4 and so on at half
+the frame rate with the same playback duration. All larger versions keep
+the requested rate. The selection must have an even number of frames,
+start on the slower grid, end on a frame boundary, and be progressive.
+The composition must permit a rate override. The output rate before
+halving must be at least 2 fps. The proof compares each retained tick and
+the exclusive end on spans up to 65,536 original samples. Invalid requests
+fail before publication. The native equivalent is `export_proxy_async`
+with `ProxyLadder::half_rate_first` enabled.
+
+There is no interpolation or motion sidecar. A moving card with a known
+translation can be shifted to predict a midpoint. A one-frame flash at
+that midpoint can have exactly the same sampled endpoints. A player
+cannot infer which movie was intended. Keep the original rate to review
+cuts, strobing, particle effects, shutter changes and single-frame marks.
+
+With two proxy paths, quarter scale at half rate has about 1/32 of the
+original coded pixel samples before rounding. A tenfold first-publication
+gain would require fixed work below about 7.1% of the original cost under
+a linear model. Neither wall time nor visual quality has been measured.
+
 ## Buying a complete movie first
 
 For a native caller that can use a smaller movie, call
@@ -236,8 +300,9 @@ The first estimate is a positive minimum cost for each preview. Delivery
 has its own minimum. Charge planning, callbacks and staging to one budget.
 Publish the smallest movie first even when the delivery estimate fits.
 Then select the largest remaining size projected to fit. If the first movie
-took T through its link at A coded pixels, project T × B / A at B pixels.
-With two completed movies, use the observed extra time per additional pixel
+took T through its link at A coded pixel samples, project T × B / A at B
+samples. Count width × height × frames for each version. With two completed
+movies, use the observed extra time per additional pixel sample
 to estimate the next increment. Never credit a negative slope or go below
 the larger observed cost of those two movies. A skipped level stays skipped.
 

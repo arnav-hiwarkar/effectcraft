@@ -252,6 +252,24 @@ class GateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "wrong rig scale"):
             expression_scenes.layout("rig", 15, plane, 1920)
 
+    def test_packed_layout_matches_full_planes_and_refuses_wrong_rows(self):
+        packed, expected = bytearray(), []
+        for frame, shift, radius in ((3, -32, 30), (9, 0, 45), (15, 32, 60), (27, -32, 30)):
+            plane = bytearray([190]) * (1920 * 1080)
+            for row in range(5):
+                start = (108 + 216 * row) * 1920
+                line = bytearray(1920)
+                for col in range(10):
+                    x = 96 + col * 192 + (-shift if row % 2 else shift)
+                    line[x-radius:x+radius] = bytes([220]) * (2 * radius)
+                plane[start:start + 1920] = line
+                packed.extend(line)
+            expected.append(expression_scenes.layout("rig", frame, plane, 1920))
+        self.assertEqual(expression_scenes.sampled_widths("rig", 1920, packed), expected)
+        for invalid in (packed[:-1], packed + b"\0", packed[1920:] + packed[:1920]):
+            with self.assertRaises(ValueError):
+                expression_scenes.sampled_widths("rig", 1920, invalid)
+
 
 class ReplayTest(unittest.TestCase):
     def test_dropped_pulse_and_shifted_pulse_fail_even_with_matching_endpoints(self):
