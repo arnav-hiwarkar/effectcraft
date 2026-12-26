@@ -88,3 +88,92 @@ fn a_nested_comp_shows_nothing_past_its_end() {
         assert!(render_frame(&p, cid, s(2.0), 1.0).get(50, 50)[3] < 0.01, "collapse {collapse}: past its end");
     }
 }
+
+/// Three one-frame cards, with the first and last clipped at opposite
+/// edges. The remap revisits a pair after a backwards jump and an empty frame.
+fn remapped_cards() -> (Project, ItemId, ItemId) {
+    let mut p = Project::default();
+    let rate = FrameRate::FPS_30;
+    let mut outer = Comp::new(513, 257, rate, s(1.0));
+    outer.enable_frame_blending = true;
+    let mut inner = outer.clone();
+    for (i, x) in [1.0, 203.0, 511.0].into_iter().enumerate() {
+        let mut card = super::solid(&mut p, &inner, [0.2, 0.5, 0.9], 12, 8);
+        card.in_point = rate.tick_of(i as i64);
+        card.out_point = rate.tick_of(i as i64 + 1);
+        card.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 151.0, 0.0]);
+        inner.layers.push(card);
+    }
+    let iid = p.add_item("Cards", Label::Red, None, ItemKind::Comp(inner.into()));
+    let mut pre = build::layer(&mut p, &outer, "Remap", LayerSource::Comp { item: iid }, (513, 257), None);
+    pre.switches.frame_blend = effectcraft_project::FrameBlend::FrameMix;
+    let mut tr = build::Ids(&mut p.next_id).prop("timeRemap", "Time Remap", Value::Scalar(0.0));
+    tr.keys = [1.5, 0.5, 3.0, 1.5, 2.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, frame)| Keyframe::new(rate.tick_of(i as i64), Value::Scalar(frame / 30.0)))
+        .collect();
+    pre.props.children.push(effectcraft_project::Node::Prop(tr));
+    super::add_effect(&mut p, &mut pre, "ec.time.echo", [513.0, 257.0], &[("numberOfEchoes", Value::Scalar(2.0)), ("echoTime", Value::Scalar(-1.0 / 30.0))]);
+    outer.layers.push(pre);
+    let cid = p.add_item("Outer", Label::Sandstone, None, ItemKind::Comp(outer.into()));
+    (p, cid, iid)
+}
+
+#[test]
+fn nested_window_tracks_both_remapped_neighbors_before_trim() {
+    use crate::{NoFootage, RenderOpts, Renderer};
+
+    let (mut p, cid, iid) = remapped_cards();
+    for preserve in [false, true] {
+        p.comp_mut(iid).unwrap().preserve_frame_rate = preserve;
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let outer = p.comp(cid).unwrap();
+        let layer = &outer.layers[0];
+        for i in [0, 1, 2, 3, 4, 0] {
+            let ctx = r.ctx(cid, outer, outer.frame_rate.tick_of(i));
+            let mut expected = r.nested_source(&ctx, layer, iid).unwrap();
+            let full = expected.img.data.len();
+            expected.trim();
+            let compact = Renderer { compact: r.compact_for(&ctx, layer), ..r };
+            // Directly inspect the nested draw, before nested_buf could trim
+            // an accidentally allocated full canvas and hide the regression.
+            let actual = compact.nested_source(&ctx, layer, iid).unwrap();
+            assert!(actual.img.data.len() < full);
+            assert_eq!(actual.offset, expected.offset);
+            assert_eq!((actual.img.width, actual.img.height), (expected.img.width, expected.img.height));
+            assert_eq!(actual.img.data, expected.img.data, "frame {i}, preserve rate {preserve}");
+        }
+    }
+}
+
+#[test]
+fn echo_windows_survive_backward_scrubs_and_a_subpixel_second_neighbor() {
+    use crate::{LayerCache, NoFootage, RenderOpts, Renderer};
+
+    let (mut p, cid, iid) = remapped_cards();
+    let opts = RenderOpts { motion_blur: false, ..Default::default() };
+    for fractional in [false, true] {
+        if fractional {
+            p.comp_mut(iid).unwrap().layers[2].props.prop_mut("transform/position").unwrap().value = Value::Vec3([510.5, 151.0, 0.0]);
+        }
+        let mut full = p.clone();
+        // The shutter is disabled in both renders. Marking every card for
+        // motion blur forces the full nested draw before ordinary trim.
+        for card in full.comp_mut(iid).unwrap().layers.iter_mut() {
+            card.switches.motion_blur = true;
+        }
+        let reference = Renderer::new(&full, &NoFootage, opts);
+        let cache = LayerCache::default();
+        let mut r = Renderer::new(&p, &NoFootage, opts);
+        r.job = Some(1);
+        r.cache = Some(&cache);
+        for i in [3, 2, 4, 3] {
+            let t = FrameRate::FPS_30.tick_of(i);
+            let expected = reference.comp_frame(cid, t);
+            let actual = r.comp_frame(cid, t);
+            assert!(expected.data.iter().any(|p| p[3] > 0.0));
+            assert_eq!(actual.data, expected.data, "frame {i}, fractional {fractional}");
+        }
+    }
+}
