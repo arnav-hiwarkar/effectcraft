@@ -265,7 +265,7 @@ impl Headers {
 #[derive(Default)]
 struct Order {
     missing: Option<u64>,
-    saw_b: bool,
+    first_b_pts: Option<i64>,
     last_key: u64,
 }
 
@@ -282,7 +282,7 @@ impl Order {
             if !b || shown != missing {
                 return Err(invalid("missing B picture after its anchor"));
             }
-            self.saw_b = true;
+            self.first_b_pts.get_or_insert(pts);
         } else if b {
             return Err(invalid("unexpected B picture without a future anchor"));
         } else if shown == index + 1 {
@@ -322,6 +322,9 @@ impl Job {
         plan.vaapi_queue = vaapi::Queue::negotiate(&plan, install.reorder, std::env::var_os("EFFECTCRAFT_VAAPI_ASYNC").as_deref())?;
         let by = Instant::now() + Duration::from_secs(15);
         let reorder = install.reorder;
+        if install.api == "mf" && reorder && plan.codec != Codec::H264 {
+            return Err(invalid("MF B trial requires H.264 High"));
+        }
         if reorder && plan.keyint < 3 {
             return Err(invalid("a reordered group needs at least three pictures"));
         }
@@ -379,7 +382,8 @@ impl Job {
             |picture, frame| {
                 #[cfg(windows)]
                 if install.api == "mf" {
-                    mf::paint(&mut picture.bytes, frame);
+                    mf::paint(&mut picture.bytes, frame, reorder);
+                    return;
                 }
                 if trial != Trial::Off {
                     nvenc::paint(&mut picture.bytes, &plan, frame as usize, alternate);
@@ -411,12 +415,12 @@ impl Job {
             },
         );
         result.map_err(|error| encoder.probe_error(error, by))?;
-        if reorder && !order.saw_b {
+        if reorder && order.first_b_pts.is_none() {
             return Err(invalid("no reordered B picture in the live probe"));
         }
         #[cfg(windows)]
         if install.api == "mf" {
-            mf::verify(install.program.command(), &plan, annex_b, install.mf_compact, by)?;
+            mf::verify(install.program.command(), &plan, annex_b, install.mf_compact, reorder, by)?;
         }
         encoder.active(by)?;
         let mf_hold = install.mf_hold;
@@ -523,6 +527,7 @@ fn say(reply: Value) -> Result<()> {
 fn hello(install: &Install) -> Result<()> {
     let api = install.api;
     let encode: Vec<_> = formats(api)
+        .filter(|(codec, _, _)| api != "mf" || !install.reorder || *codec == Codec::H264)
         .filter_map(|(codec, profile, depth)| {
             let modes = install.modes.controls(codec);
             if modes.is_empty() {
@@ -623,6 +628,9 @@ pub fn run() -> Result<()> {
                         }
                         if install.api == "mf" {
                             reply["d3d11va_verified_frames"] = json!(job.received);
+                            if let Some(pts) = job.order.first_b_pts {
+                                reply["mf_b_pts"] = json!(pts);
+                            }
                             #[cfg(windows)]
                             if install.mf_compact {
                                 reply["mf_compact"] = json!({
@@ -717,7 +725,7 @@ mod tests {
         order.accept(2, 1, false, true, false).unwrap();
         assert!(order.accept(3, 3, false, false, true).is_err());
         order.accept(3, 3, true, false, true).unwrap();
-        assert!(order.saw_b);
+        assert!(order.first_b_pts.is_some());
         assert!(order.accept(4, 3, false, true, false).is_err());
     }
 

@@ -165,10 +165,12 @@ impl Install {
             Ok("cbr") => Rate::Cbr,
             _ => return Err(invalid("expected vbr or cbr for hardware bitrate control")),
         };
+        let mf_b1 = api == "mf" && tuning == Some("--mf-b1");
         let reorder = match env::var("EFFECTCRAFT_HW_BFRAMES").as_deref() {
-            Err(env::VarError::NotPresent) | Ok("0") => false,
+            Err(env::VarError::NotPresent) | Ok("1") if mf_b1 && matches!(rate, Rate::Vbr) => true,
+            Err(env::VarError::NotPresent) | Ok("0") if !mf_b1 => false,
             Ok("1") if api != "mf" && matches!(rate, Rate::Vbr) => true,
-            _ => return Err(invalid("expected 0 or 1 hardware B-frames, reordering requires VBR and is unavailable on mf")),
+            _ => return Err(invalid("expected 0 or 1 hardware B-frames, MF reordering requires the explicit VBR trial")),
         };
         let trial = Trial::parse(env::var_os("EFFECTCRAFT_NVENC_TRIAL").as_deref(), api, rate, reorder)?;
         let explicit_rate = env::var_os("EFFECTCRAFT_HW_RATE").is_some();
@@ -178,7 +180,7 @@ impl Install {
         };
         let mf_compact = api == "mf" && (tuning == Some("--mf-compact") || mf_hold.is_some());
         let (intel_trial, modes) = match tuning {
-            Some(_) if mf_compact => (None, Modes::Bitrate),
+            Some(_) if mf_compact || mf_b1 => (None, Modes::Bitrate),
             Some(arg) => {
                 if let Some(value) = arg.strip_prefix("--intel-tune=") {
                     (Some(super::intel::Trial::parse(value, api, intel, reorder)?), Modes::Bitrate)

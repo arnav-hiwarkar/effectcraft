@@ -78,13 +78,13 @@ writes. The earlier-export count stays separate. Compare both a recurring
 scene and continuous motion. Each new address can cost an extra key walk and
 source checks, and replay still pays for disk reads and destination writes.
 
-On a fully cached CPU PNG sequence, the same switch can retain two to eight
-recurring pictures when the number of runs is at least ten times the number
-of distinct pictures. Returns can happen in any order. Each picture is read
-on first use and charged against a combined 64 MiB limit or the smaller job
-budget. Each batch rechecks the original source records. A failed read or
-reservation returns the job to ordinary cache reads. Each frame still gets
-its own file, and these hits count toward earlier-export reuse.
+On a fully warm CPU sequence the same switch also recognizes two to eight
+distinct files when the number of runs is at least ten times the number of
+files. Every position must name a complete file. The planner checks each
+distinct header once and the reader loads each file on its first use. The
+set shares a 64 MiB limit and respects smaller job budgets. Each batch
+rechecks the original source snapshots of the files it uses. If the set
+does not fit, ordinary cache reads resume. Destination files stay independent.
 
 ## Image sequence controls
 
@@ -105,6 +105,31 @@ changed last frame. Compare `matte covered`, `matte footage` and `matte title` f
 moving color over an opaque solid, a decoded generated PNG and text. Each uses the
 CPU compositor and a fresh disk cache. The reported export time excludes setup and
 the final cache flush. Check whole-process time as well as file identity.
+
+## Reading repeat receipts
+
+In `effectcraft-cli render --json`, read `rendered[].timing` for the first output.
+In a queue reply, read `items[].last_outputs[].receipt.timing` for each successful
+segment. Unscheduled routes are absent. `reused_frames` counts earlier exports
+separately.
+
+* `group_repeats` compares `planned_frames` with `loaded_frames`. Its optional
+  `first_miss` gives the zero-based destination `frame` within this segment and
+  the `stage` that declined reuse. One miss can send several groups back to the encoder.
+* `packet_replay` compares `planned_frames` with `muxed_frames`. Its optional
+  `first_miss` names the first HEVC refusal. A short count alone cannot identify a cause.
+* For multiple outputs or segments, the CLI adds `rendered[].repeatSummary` if
+  either route was planned. It totals the two routes separately and locates
+  each first miss by one-based module and segment. A null miss means none
+  was observed. The summary already includes the first output.
+
+|Observed stage|What to check|
+|---|---|
+|`KeyUnavailable`, `NotStored`, `NotReady`|Check renderer and key eligibility, whether the original was recorded, or whether its cache entry became visible, respectively.|
+|`Admission`, `BufferLimit`|Check the group boundary, cache revision and entry metadata, or the buffered group size limit.|
+|`CacheChanged`, `Read`, `PacketTiming`|Check invalidation during the read, entry and dependency validation, or sample order and timing.|
+|`OriginalMissing`, `SourcesDiffer`, `ProofBudget`|Check original stamp availability, changed dependencies, or the snapshot retention budget.|
+|`Storage`, `Capture`, `RenderState`, `GroupUnavailable`|Check HEVC packet storage, captured packet layout, continued CPU render eligibility, or completeness of the selected group.|
 
 ## To compare
 

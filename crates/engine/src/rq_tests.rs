@@ -400,6 +400,57 @@ fn the_gpu_frames_setting_reaches_every_render_queue_job() {
 }
 
 #[test]
+fn replanning_dispatches_each_module_once_without_previous_results_or_siblings() {
+    let (mut s, _) = rq_session();
+    s.execute("renderQueue.add", json!({"output":crate::tests::stubs::tmp_out("rq/main.mp4")})).unwrap();
+    s.execute("render.addOutputModule", json!({"format":"gif","output":crate::tests::stubs::tmp_out("rq/alt.gif")})).unwrap();
+    s.execute("renderQueue.render", json!({})).unwrap();
+    let row = &s.project.render_queue[0];
+    assert!(!row.last_outputs.is_empty());
+    let plan = s.outputs_of(row, None).unwrap();
+    assert_eq!(plan.len(), row.output_modules().count());
+    for (dispatch, module) in plan.iter().zip(row.output_modules()) {
+        assert_eq!(&dispatch.item.output, module);
+        assert_eq!(dispatch.path, s.render_output_path(row, module).unwrap());
+        assert!(dispatch.item.last_outputs.is_empty());
+        assert!(dispatch.item.last_output.is_none());
+        assert!(dispatch.item.extra_outputs.is_empty());
+    }
+}
+
+#[test]
+fn each_completed_output_keeps_its_own_stage_evidence() {
+    use effectcraft_project::render_queue::RenderTiming;
+
+    struct Timed;
+    impl Exporter for Timed {
+        fn formats(&self) -> Vec<OutputFormat> {
+            OutputFormat::ALL.to_vec()
+        }
+        fn export(&self, job: &ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+            let mut timing = RenderTiming { wall_seconds: 5.0, render_seconds: 3.0, frames: 1, ..Default::default() };
+            if job.item.output.format == OutputFormat::Gif {
+                timing.encode_write_seconds = Some(4.0);
+            }
+            Ok(ExportResult { path: job.path.to_string(), frames: 1, timing: Some(timing), ..Default::default() })
+        }
+    }
+    let mut s = demo();
+    s.exporter = Some(Arc::new(Timed));
+    s.execute("renderQueue.add", json!({"format":"png","output":crate::tests::stubs::tmp_out("rq/art_[####].png")})).unwrap();
+    s.execute("render.addOutputModule", json!({"format":"gif","output":crate::tests::stubs::tmp_out("rq/art.gif")})).unwrap();
+    let reply = s.execute("renderQueue.render", json!({})).unwrap();
+    let item = &reply["items"][0];
+    let outputs = &item["last_outputs"];
+    assert_eq!(outputs[0]["receipt"]["timing"], item["last_timing"]);
+    assert_eq!(outputs[0]["receipt"]["busiest_stage"], "RenderEncodeWrite");
+    assert_eq!(outputs[1]["receipt"]["busiest_stage"], "EncodeWrite");
+    assert_eq!(outputs[1]["receipt"]["format"], "Gif");
+    let saved = effectcraft_project::Project::from_json(&s.project.to_json()).unwrap();
+    assert_eq!(json!(saved.render_queue[0].last_outputs), *outputs);
+}
+
+#[test]
 fn output_history_survives_a_later_failure_and_an_interrupted_save() {
     use effectcraft_project::render_queue::OutputState;
     let (mut s, ex) = rq_session();
@@ -414,6 +465,9 @@ fn output_history_survives_a_later_failure_and_an_interrupted_save() {
     assert_eq!(outputs[0]["frames_done"], outputs[0]["frames_total"]);
     assert_eq!(outputs[1]["state"]["Failed"], "boom");
     assert_eq!(outputs[2]["state"], "NotRun");
+    assert_eq!(outputs[0]["receipt"]["delivery"], "Individual");
+    assert!(outputs[0]["receipt"]["busiest_stage"].is_null());
+    assert!(outputs[1]["receipt"].is_null() && outputs[2]["receipt"].is_null());
     let mut saved = effectcraft_project::Project::from_json(&s.project.to_json()).unwrap();
     let item = &mut saved.render_queue[0];
     assert_eq!(item.last_outputs[1].module, 2);
