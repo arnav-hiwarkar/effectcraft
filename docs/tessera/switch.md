@@ -57,6 +57,31 @@ packet and source validation. Another writer may have published the same key. Lo
 can still be cancelled before delivery. Only the separate HEVC packet replay path counts
 samples handed to the muxer.
 
+### Reading repeat receipts
+
+In `effectcraft-cli render --json`, read `rendered[].timing` for the first output.
+In a queue reply, read `items[].last_outputs[].receipt.timing` for each successful
+segment. Unscheduled routes are absent. `reused_frames` counts earlier exports
+separately.
+
+* `group_repeats` compares `planned_frames` with `loaded_frames`. Its optional
+  `first_miss` gives the zero-based destination `frame` within this segment and
+  the `stage` that declined reuse. One miss can send several groups back to the encoder.
+* `packet_replay` compares `planned_frames` with `muxed_frames`. Its optional
+  `first_miss` names the first HEVC refusal. A short count alone cannot identify a cause.
+* For multiple outputs or segments, the CLI adds `rendered[].repeatSummary` if
+  either route was planned. It totals the two routes separately and locates
+  each first miss by one-based module and segment. A null miss means none
+  was observed. The summary already includes the first output.
+
+|Observed stage|What to check|
+|---|---|
+|`KeyUnavailable`, `NotStored`, `NotReady`|Check renderer and key eligibility, whether the original was recorded, or whether its cache entry became visible, respectively.|
+|`Admission`, `BufferLimit`|Check the group boundary, cache revision and entry metadata, or the buffered group size limit.|
+|`CacheChanged`, `Read`, `PacketTiming`|Check invalidation during the read, entry and dependency validation, or sample order and timing.|
+|`OriginalMissing`, `SourcesDiffer`, `ProofBudget`|Check original stamp availability, changed dependencies, or the snapshot retention budget.|
+|`Storage`, `Capture`, `RenderState`, `GroupUnavailable`|Check HEVC packet storage, captured packet layout, continued CPU render eligibility, or completeness of the selected group.|
+
 ## To compare
 
 Export the same project twice in new processes with separate, empty disk caches, once with the
