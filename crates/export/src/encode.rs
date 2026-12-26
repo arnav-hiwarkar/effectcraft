@@ -134,7 +134,7 @@ impl Yuv420 {
             Yuv420::Packed(p) => p.len() * 2 / 3 / w.max(1),
         }
     }
-    fn slices(&self, w: usize, h: usize) -> (&[u8], &[u8], &[u8]) {
+    pub(crate) fn slices(&self, w: usize, h: usize) -> (&[u8], &[u8], &[u8]) {
         match self {
             Yuv420::Planes { y, u, v } => (y, u, v),
             Yuv420::Packed(p) => {
@@ -164,6 +164,10 @@ pub(crate) trait VideoEncoder: Send {
     }
 }
 
+pub(crate) fn h264_keyint(rate: FrameRate) -> u32 {
+    (rate.as_f64() * 2.0).round().max(1.0) as u32
+}
+
 struct H264 {
     enc: craft_video::h264::Encoder,
     w: u32,
@@ -180,7 +184,7 @@ impl H264 {
         let mut cfg = craft_video::h264::EncoderConfig::new(w, h, rate.num as u32, rate.den as u32);
         cfg.format = craft_video::h264::PacketFormat::LengthPrefixed;
         cfg.aud = false;
-        cfg.keyint = (rate.as_f64() * 2.0).round().max(1.0) as u32;
+        cfg.keyint = h264_keyint(rate);
         let kbps = kbps.max(100);
         cfg.rate = craft_video::h264::RateControl::Vbr { target_kbps: kbps, max_kbps: kbps * 3 / 2 };
         cfg.color = craft_video::h264::ColorConfig { primaries: codes.primaries, transfer: codes.transfer, matrix: codes.matrix, full_range: false };
@@ -603,7 +607,10 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let mut reuse = Reuse::<Packet>::new(job, w, h, total);
     let workers =
         if brand == Brand::Mov && reuse.is_none() { mov_workers(w, h, prores, channels == Channels::Rgba).min(st.total.clamp(1, batch) as usize) } else { 1 };
-    let mut encoders = (0..workers).map(|_| make_encoder()).collect::<Result<Vec<_>>>()?;
+    let mut encoders: Vec<Box<dyn VideoEncoder + '_>> = match crate::hardware::open(job, w, h, rate, codes)? {
+        Some(hardware) => vec![Box::new(hardware)],
+        None => (0..workers).map(|_| make_encoder()).collect::<Result<_>>()?,
+    };
     let yuv = encoders[0].takes_yuv420();
     let make = |_: u64, px: Vec<u8>| -> Pixels { if yuv { Pixels::Yuv420(Yuv420::from_rgba(&px, w as usize, h as usize)) } else { Pixels::Rgba(px) } };
     let render = |k: u64, img: effectcraft_raster::Image| make(k, job.pixels(&img, comp, channels, w, h));
