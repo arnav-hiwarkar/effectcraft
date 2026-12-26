@@ -334,7 +334,7 @@ fn deferred_pairs_start_with_the_adjusted_background_even_outside_the_mover() {
                 let mut out = Vec::new();
                 let mut scratch = Vec::new();
                 for pair in 0..rows.size().1 as usize / 2 {
-                    assert!(rows.draw_pair(pair, &mut scratch));
+                    assert_eq!(rows.draw_pair(pair, &mut scratch), 0..rows.size().0 as usize);
                     out.extend_from_slice(scratch.as_flattened());
                 }
                 Some(out)
@@ -342,7 +342,7 @@ fn deferred_pairs_start_with_the_adjusted_background_even_outside_the_mover() {
             assert_eq!(actual.unwrap(), want);
             // A declining sink must still have the original canvas available.
             let declined = r.comp_frame_cpu_packed_with(id, at, to, |rows| {
-                assert!(rows.draw_pair(0, &mut Vec::new()));
+                assert_eq!(rows.draw_pair(0, &mut Vec::new()), 0..rows.size().0 as usize);
                 None::<()>
             });
             assert_eq!(declined.unwrap_err(), want);
@@ -360,6 +360,7 @@ fn a_borrowed_background_survives_eviction_only_for_the_current_draw() {
 
     let (mut p, id) = adjusted("ec.channel.invert");
     p.settings.bit_depth = BitDepth::Bpc8;
+    p.comp_mut(id).unwrap().width = 74;
     let (cache, plan) = (LayerCache::default(), EffectPlan::default());
     let r = renderer(&p, &cache, &plan);
     let ctx = r.eval_ctx(id, Tick::ZERO).unwrap();
@@ -369,11 +370,11 @@ fn a_borrowed_background_survives_eviction_only_for_the_current_draw() {
     assert_eq!(cache.drop_oldest(), 0, "a live row consumer owns these bytes");
     let rows = canvas.byte_rows(Pack::Straight).unwrap();
     let mut first = Vec::new();
-    assert!(rows.draw_pair(10, &mut first));
+    assert_eq!(rows.draw_pair(10, &mut first), 0..rows.size().0 as usize);
     cache.clear();
     assert!(r.planned_backdrop(&ctx, &visible).is_none());
     let mut after = Vec::new();
-    assert!(rows.draw_pair(10, &mut after));
+    assert_eq!(rows.draw_pair(10, &mut after), 0..rows.size().0 as usize);
     assert_eq!(after, first);
 }
 

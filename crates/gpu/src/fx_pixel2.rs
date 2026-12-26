@@ -63,7 +63,7 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
         "ec.key.innerouter" => inner_outer(e, ctx, b),
         "ec.key.ccsimplewireremoval" => wire_removal(e, ctx, b),
         "ec.obsolete.basic3d" => basic_3d(e, ctx, b),
-        _ => point(e, id, ctx, b),
+        _ => point(e, id, ctx, b, None),
     }
 }
 
@@ -213,9 +213,28 @@ fn grow_bounds(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 
 // per-pixel colour effects
 
+/// fit_buffer at equal scale on integral pixel centres. The displacement maps a
+/// destination pixel to its source, so a padded output starts at negative coordinates.
+/// Decline resampling or unsafe coordinates and let the CPU handle them.
+fn fit_original(e: &mut Enc, source: &GBuf, dest: &GBuf) -> Option<GpuImage> {
+    if source.scale != dest.scale || !dest.scale.is_finite() || dest.scale < 1e-9 {
+        return None;
+    }
+    let shift = |axis: usize| {
+        let delta = source.offset[axis] - dest.offset[axis];
+        (delta == f64::from(delta as i32)).then_some(i64::from(delta as i32))
+    };
+    let (x, y) = (shift(0)?, shift(1)?);
+    let (w, h) = (dest.img.width, dest.img.height);
+    if (x, y) == (0, 0) && (w, h) == (source.img.width, source.img.height) {
+        return Some(source.img.clone());
+    }
+    Some(e.crop(&source.img, x, y, w, h))
+}
+
 /// The per-pixel effects of `fp2_point` (Cineon, HDR Compander and Highlight Compression, CC
 /// Overbrights, CC Composite, Color Link): their parameters packed for the kernel, or `None`.
-fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+pub(crate) fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, saved: Option<&GBuf>) -> Option<GBuf> {
     let pr = ctx.params;
     let mut p = Params::default();
     let mut original = None;
@@ -257,7 +276,9 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
                 // A Top Layer is composited on the CPU.
                 return None;
             }
-            if let Some(source) = ctx.env.host.and_then(|h| h.original()) {
+            if let Some(source) = saved {
+                original = Some(fit_original(e, source, &b)?);
+            } else if let Some(source) = ctx.env.host.and_then(|h| h.original()) {
                 let fitted = effectcraft_effects::util::fit_buffer(source, b.img.width, b.img.height, b.offset, b.scale);
                 original = Some(e.g.upload_image(&fitted)?);
             }
