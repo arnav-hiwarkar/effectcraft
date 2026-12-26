@@ -11,7 +11,7 @@
 //! asynchronously; its output callback runs on its own thread, under `catch_unwind`.
 
 use crate::picture::{Input, Picture};
-use crate::queue::{Queue, acquire};
+use crate::queue::{Queue, acquire, ticks as frame_ticks, validate_batch};
 use crate::rate::{MAX_SIDE, Target, VtCodec, VtConfig, confirmed};
 use std::ffi::{c_int, c_void};
 use std::panic::AssertUnwindSafe;
@@ -129,6 +129,7 @@ struct Session {
     session: CFRetained<VTCompressionSession>,
     /// Pointed to by the session's callback: must outlive `session`.
     shared: Arc<Shared>,
+    drained: bool,
 }
 
 // SAFETY: a VTCompressionSession and the CoreMedia / CoreVideo objects it uses may be used from
@@ -142,7 +143,9 @@ impl Drop for Session {
         // flight finish; invalidating guarantees none runs afterwards, so `shared` can be freed
         // when this function returns.
         unsafe {
-            let _ = self.session.complete_frames(invalid_time());
+            if !self.drained {
+                let _ = self.session.complete_frames(invalid_time());
+            }
             self.session.invalidate();
         }
     }
@@ -496,7 +499,7 @@ impl VtEncoder {
         };
         let session = NonNull::new(out).filter(|_| status == 0).ok_or_else(|| format!("VTCompressionSessionCreate failed ({status})"))?;
         // SAFETY: a created session is returned retained (+1); `CFRetained` takes that reference over.
-        let session = Session { session: unsafe { CFRetained::from_raw(session) }, shared };
+        let session = Session { session: unsafe { CFRetained::from_raw(session) }, shared, drained: false };
         Self::configure(&session.session, &config)?;
         // SAFETY: the session is valid. Preparing allocates the encoder's resources now, so a
         // configuration the hardware cannot take fails here and not on the first frame.
@@ -736,12 +739,14 @@ impl VtEncoder {
     }
 
     fn timestamp(&self, index: u64) -> Result<CMTime, String> {
-        let ticks = i64::try_from(index).ok().and_then(|i| i.checked_mul(i64::from(self.config.frame_duration))).ok_or("frame index out of range")?;
-        Ok(cm_time(ticks, self.config.timescale))
+        Ok(cm_time(frame_ticks(index, self.config.frame_duration)?, self.config.timescale))
     }
 
     /// Submit picture number `index` and return the compressed frames that came out meanwhile.
     pub fn encode(&mut self, index: u64, input: Input<'_>) -> Result<Vec<VtPacket>, String> {
+        if self.session.drained {
+            return Err("cannot submit after VideoToolbox drain".into());
+        }
         if index != self.submitted {
             return Err(format!("expected input frame {}, got {index}", self.submitted));
         }
@@ -749,11 +754,15 @@ impl VtEncoder {
         fill(&buffer, self.config, Some(input))?;
         let pts = self.timestamp(index)?;
         let duration = cm_time(i64::from(self.config.frame_duration), self.config.timescale);
+        let mut flags = VTEncodeInfoFlags(0);
         // SAFETY: the session and buffer are valid (VideoToolbox retains the buffer as long as it
-        // needs it); no frame properties, refcon or info-flags out-pointer.
-        let status = unsafe { self.session.session.encode_frame(&buffer, pts, duration, None, std::ptr::null_mut(), std::ptr::null_mut()) };
+        // needs it). The flags out-pointer is writable for the duration of the call.
+        let status = unsafe { self.session.session.encode_frame(&buffer, pts, duration, None, std::ptr::null_mut(), &mut flags) };
         if status != 0 {
             return Err(format!("VTCompressionSessionEncodeFrame failed ({status})"));
+        }
+        if flags.contains(VTEncodeInfoFlags::FrameDropped) {
+            return Err(format!("VideoToolbox dropped frame {index} at submission"));
         }
         // VT retains the source for as long as it needs it. Never write it
         // again unless CoreVideo hands it out on a fresh pool acquisition.
@@ -777,13 +786,13 @@ impl VtEncoder {
 
     /// Finish every pending frame and return them.
     pub fn flush(&mut self) -> Result<Vec<VtPacket>, String> {
+        if self.session.drained {
+            return Err("VideoToolbox session already drained".into());
+        }
         // SAFETY: the session is valid; an invalid time means "all pending frames".
         require(unsafe { self.session.session.complete_frames(invalid_time()) }, "to finish the pending frames")?;
-        let packets = self.drain()?;
-        if self.returned != self.submitted {
-            return Err(format!("VideoToolbox returned {} samples for {} pictures after drain", self.returned, self.submitted));
-        }
-        Ok(packets)
+        self.session.drained = true;
+        self.drain()
     }
 
     fn drain(&mut self) -> Result<Vec<VtPacket>, String> {
@@ -795,7 +804,8 @@ impl VtEncoder {
                 Output::Failed(why) => return Err(why),
             }
         }
-        self.returned += packets.len() as u64;
+        self.returned =
+            validate_batch(self.returned..self.submitted, self.config.frame_duration, packets.iter().map(|p| (p.pts, p.dts, p.key)), self.session.drained)?;
         Ok(packets)
     }
 

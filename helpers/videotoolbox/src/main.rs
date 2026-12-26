@@ -327,6 +327,9 @@ mod helper {
                 assert!(encoder.pending() <= queue.delay());
             }
             packets.extend(encoder.flush()?);
+            assert_eq!(encoder.pending(), 0);
+            assert!(encoder.flush().is_err());
+            assert!(encoder.encode(count, Input::Planar(picture.grey())).is_err());
             encoder.confirm()?;
             assert_eq!(packets.len() as u64, count);
             assert!(packets[0].key);

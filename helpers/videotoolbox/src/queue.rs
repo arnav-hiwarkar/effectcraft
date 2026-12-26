@@ -39,6 +39,34 @@ impl Queue {
     }
 }
 
+pub fn ticks(index: u64, step: u32) -> Result<i64, String> {
+    i64::try_from(index).ok().and_then(|i| i.checked_mul(i64::from(step))).ok_or_else(|| "frame index out of range".into())
+}
+
+/// Reordering is disabled. Validate the entire callback batch before
+/// advancing the cursor or publishing any of it, including the flush tail.
+pub fn validate_batch(
+    mut outstanding: std::ops::Range<u64>,
+    step: u32,
+    packets: impl IntoIterator<Item = (i64, i64, bool)>,
+    final_batch: bool,
+) -> Result<u64, String> {
+    for (pts, dts, key) in packets {
+        let index = outstanding.next().ok_or("VideoToolbox returned an extra frame")?;
+        let expected = ticks(index, step)?;
+        if pts != expected || dts != expected {
+            return Err(format!("VideoToolbox frame {index} expected time {expected}, got PTS {pts} DTS {dts}"));
+        }
+        if index == 0 && !key {
+            return Err("VideoToolbox did not start with an IDR".into());
+        }
+    }
+    if final_batch && !outstanding.is_empty() {
+        return Err(format!("VideoToolbox returned {} samples for {} pictures after drain", outstanding.start, outstanding.end));
+    }
+    Ok(outstanding.start)
+}
+
 /// Only a threshold refusal is recoverable (Ok(None)). Never spin waiting for
 /// a buffer that the driver might retain until the next frame or a flush.
 pub fn acquire<T>(
@@ -75,6 +103,28 @@ pub fn acquire<T>(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn batches_and_delayed_tails_must_partition_the_original_timeline() {
+        let step = 1001;
+        let packet = |i: u64| (i as i64 * 1001, i as i64 * 1001, i == 0);
+        for count in 0..=12 {
+            for split in 0..=count {
+                let returned = validate_batch(0..count, step, (0..split).map(packet), false).unwrap();
+                assert_eq!(returned, split);
+                assert_eq!(validate_batch(returned..count, step, (split..count).map(packet), true).unwrap(), count);
+                if split < count {
+                    assert!(validate_batch(returned..count, step, (split + 1..count).map(packet), true).is_err());
+                }
+            }
+        }
+        assert!(validate_batch(0..1, step, [(0, 0, false)], false).is_err());
+        assert!(validate_batch(2..4, step, [packet(2), packet(2)], true).is_err());
+        assert!(validate_batch(2..4, step, [packet(3), packet(2)], true).is_err());
+        assert!(validate_batch(2..4, step, [packet(2), packet(3), packet(4)], false).is_err());
+        assert!(validate_batch(2..3, step, [(2002, 1001, false)], true).is_err());
+        assert!(validate_batch(u64::MAX - 1..u64::MAX, step, [packet(1)], true).is_err());
+    }
 
     #[test]
     fn only_retry_once_without_a_useful_prefix() {
@@ -148,9 +198,10 @@ mod tests {
             acquire(
                 returned..index,
                 || Ok((due.len() < 8 || due[0] <= now.get()).then_some(())),
-                || if prefix { 0 } else { due.len() as u64 },
+                || 0,
                 |until| {
-                    let last = until.unwrap_or(index - 1);
+                    // The old policy always completed through the newest input.
+                    let last = if prefix { until.unwrap_or(index - 1) } else { index - 1 };
                     now.set(now.get().max(due[(last - returned) as usize]));
                     Ok(())
                 },
