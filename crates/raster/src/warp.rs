@@ -87,7 +87,12 @@ pub fn accumulate_warp(dst: &mut Image, src: &Image, m: &Mat3, sampling: Samplin
 
 /// Choose the box-filter depth and map the inverse into that level's pixel space.
 /// CPU and GPU halve once below half scale, then stop when either side reaches one.
-pub fn warp_level(m: &Mat3, inv: &mut Mat3, mut width: u32, mut height: u32) -> usize {
+pub fn warp_level(m: &Mat3, inv: &mut Mat3, width: u32, height: u32) -> usize {
+    level_geometry(m, inv, width, height).0
+}
+
+// Predict the actual odd-sized level without allocating its pixels during crop admission.
+fn level_geometry(m: &Mat3, inv: &mut Mat3, mut width: u32, mut height: u32) -> (usize, [u32; 2]) {
     let mut depth = 0;
     let mut scale = m.mean_scale();
     if scale < 0.5 && m.is_affine() {
@@ -104,7 +109,7 @@ pub fn warp_level(m: &Mat3, inv: &mut Mat3, mut width: u32, mut height: u32) -> 
         }
         *inv = Mat3::scale(vec2(factor, factor)) * *inv;
     }
-    depth
+    (depth, [width, height])
 }
 
 /// A single placement's source and lazily filtered levels. Each level has its own
@@ -161,8 +166,9 @@ impl<'a> WarpSource<'a> {
                 return false;
             }
             let Some(mut inv) = m.inverse().filter(affine) else { return false };
-            let Some(at) = Landing::new((dst.width, dst.height), self.src, m, None) else { continue };
-            if at.cols.is_empty() || at.y.is_empty() {
+            let size = (dst.width, dst.height);
+            let Some(mut at) = Landing::new(size, self.src, m, opts.clip) else { continue };
+            if at.cols.is_empty() || at.y.is_empty() || !at.tighten_shutter(size, self.src, m, inv, opts.clip) {
                 continue;
             }
             let depth = warp_level(m, &mut inv, self.src.width, self.src.height);
@@ -236,10 +242,13 @@ impl<'a> WarpSource<'a> {
                 return None;
             }
             let inv = m.inverse().filter(Mat3::is_affine)?;
-            if let Some(at) = Landing::new(size, self.src, m, opts.clip)
+            if let Some(mut at) = Landing::new(size, self.src, m, opts.clip)
                 && !at.cols.is_empty()
                 && !at.y.is_empty()
             {
+                if matrices.len() > 1 && !at.tighten_shutter(size, self.src, m, inv, opts.clip) {
+                    continue;
+                }
                 bounds = union(bounds, [at.cols.start, at.y.start, at.cols.end, at.y.end]);
                 samples.push((m, inv, at, count));
             }
@@ -572,24 +581,28 @@ impl Mix for ShutterSum {
 /// Samples taken before they are blended together.
 const RUN: usize = 64;
 
+#[inline(always)]
+fn row_start(inv: &Mat3, x0: usize, y: usize) -> Vec2 {
+    let m = inv.0;
+    let (fx, fy) = (x0 as f64 + 0.5, y as f64 + 0.5);
+    vec2(m[0][0] * fx + m[0][1] * fy + m[0][2], m[1][0] * fx + m[1][1] * fy + m[1][2])
+}
+
+// Shared by admission and drawing. Include the sampler's apron even when the
+// last source texel is only a faint halo at the edge of a padded effect.
+#[inline(always)]
+fn visible_span(inv: &Mat3, [width, height]: [u32; 2], x: std::ops::Range<usize>, cols: &std::ops::Range<usize>, y: usize) -> (usize, usize) {
+    let p0 = row_start(inv, x.start, y);
+    let (ax, bx) = span(p0.x, inv.0[0][0], -1.0, width as f64 + 1.0, x.len());
+    let (ay, by) = span(p0.y, inv.0[1][0], -1.0, height as f64 + 1.0, x.len());
+    (ax.max(ay).max(cols.start - x.start), bx.min(by).min(cols.end - x.start))
+}
+
 impl AffineRow<'_> {
     /// The columns of row `y` that may show the source, counted from `x0`.
     #[inline(always)]
     fn visible(&self, y: usize) -> (usize, usize) {
-        let m = self.inv.0;
-        let p0 = self.start(y);
-        let n = self.x1 - self.x0;
-        let (ax, bx) = span(p0.x, m[0][0], -1.0, self.img.width as f64 + 1.0, n);
-        let (ay, by) = span(p0.y, m[1][0], -1.0, self.img.height as f64 + 1.0, n);
-        (ax.max(ay).max(self.cols.start - self.x0), bx.min(by).min(self.cols.end - self.x0))
-    }
-
-    /// Where row `y` begins in the source.
-    #[inline(always)]
-    fn start(&self, y: usize) -> Vec2 {
-        let m = self.inv.0;
-        let (fx, fy) = (self.x0 as f64 + 0.5, y as f64 + 0.5);
-        vec2(m[0][0] * fx + m[0][1] * fy + m[0][2], m[1][0] * fx + m[1][1] * fy + m[1][2])
+        visible_span(self.inv, [self.img.width, self.img.height], self.x0..self.x1, &self.cols, y)
     }
 
     /// For a whole shift: the columns of row `y` on the source, and the index of the first one's
@@ -652,7 +665,8 @@ impl AffineRow<'_> {
     fn line(&self, y: usize) -> Line<'_> {
         let m = self.inv.0;
         let step = vec2(m[0][0], m[1][0]);
-        Line { img: self.img, clear: self.clear, sampling: self.sampling, start: self.start(y), steps: Steps { step, inv: vec2(1.0 / step.x, 1.0 / step.y) } }
+        let start = row_start(self.inv, self.x0, y);
+        Line { img: self.img, clear: self.clear, sampling: self.sampling, start, steps: Steps { step, inv: vec2(1.0 / step.x, 1.0 / step.y) } }
     }
 }
 
@@ -1092,6 +1106,31 @@ struct Landing {
 }
 
 impl Landing {
+    // A long rotated strip can graze a corner while its box covers the entire
+    // canvas. Scan the same conservative row intervals draw() will visit, before
+    // the area veto. Never change x, the origin of the floating-point steps.
+    fn tighten_shutter(&mut self, size: (u32, u32), src: &Image, m: &Mat3, mut inv: Mat3, clip: Option<Rect>) -> bool {
+        let interior = self.cols.start > 0 && self.cols.end < size.0 as usize && self.y.start > 0 && self.y.end < size.1 as usize;
+        if (interior && clip.is_none()) || (inv.0[0][1] == 0.0 && inv.0[1][0] == 0.0) || self.y.len() > 16_384 {
+            return true;
+        }
+        let (_, dims) = level_geometry(m, &mut inv, src.width, src.height);
+        if !inv.is_affine() || !inv.0.iter().flatten().all(|v| v.is_finite()) {
+            return true;
+        }
+        let mut bounds = [0; 4];
+        for y in self.y.clone() {
+            let (lo, hi) = visible_span(&inv, dims, self.x.clone(), &self.cols, y);
+            if lo < hi {
+                bounds = union(bounds, [self.x.start + lo, y, self.x.start + hi, y + 1]);
+            }
+        }
+        let [left, top, right, bottom] = bounds;
+        self.cols = left..right;
+        self.y = top..bottom;
+        left < right
+    }
+
     /// `None`: on no pixel.
     fn new((width, height): (u32, u32), src: &Image, m: &Mat3, clip: Option<Rect>) -> Option<Landing> {
         let (w, h) = (width as f64, height as f64);
@@ -1694,6 +1733,43 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn grazing_shutter_admits_a_corner_without_losing_the_outer_halo() {
+        // A bright strip with faint post-blur padding all the way to the last
+        // row. The diagonal box covers the canvas but x+y stays near the origin.
+        let mut src = Image::filled(401, 13, [0.00001; 4]);
+        for x in 0..src.width {
+            src.set(x, 6, [0.5, 0.0, 0.0, 0.5]);
+        }
+        let turn = Mat3::rotate_deg(-45.0);
+        let miss = Mat3::translate(vec2(-177.0, 110.0)) * turn;
+        let long = Mat3::translate(vec2(-136.25, 155.0)) * turn;
+        let small = Mat3::translate(vec2(69.0, -42.0)) * turn * Mat3::scale(vec2(-0.24, 0.24));
+        let poses = [miss, long, long, small, miss];
+        let size = (129, 97);
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            let mut dense = Image::new(size.0, size.1);
+            for m in &poses {
+                accumulate_warp(&mut dense, &src, m, sampling, 1.0 / poses.len() as f32);
+            }
+            assert!(dense.data.iter().any(|p| p[3] > 0.0 && p[3] < 0.0001));
+            let opts = WarpOpts { sampling, ..Default::default() };
+            let mut source = WarpSource::new(&src);
+            let (crop, x, y) = source.isolated(size, &poses, &opts).unwrap();
+            assert!(crop.data.len() < dense.data.len() / 4);
+            let expanded = crop.crop(-i64::from(x), -i64::from(y), size.0, size.1);
+            assert!(dense.data.iter().zip(&expanded.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+
+            let mut expected = test_image(size.0, size.1, 9);
+            let mut actual = expected.clone();
+            expected.blend_from(&dense, BlendMode::Screen, 0.6, 0);
+            let screen = WarpOpts { mode: BlendMode::Screen, opacity: 0.6, ..opts };
+            assert!(source.blend_shutter(&mut actual, &poses, &screen));
+            assert_eq!(actual, expected);
+            assert!(source.isolated(size, &[miss, miss], &opts).unwrap().0.is_empty());
         }
     }
 
