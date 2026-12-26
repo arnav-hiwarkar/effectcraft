@@ -1,12 +1,61 @@
-//! Single-picture fixed-QP sessions for held artwork. An input change
-//! starts a new IDR. Dense changes switch once to a continuous session.
-use super::{Failure, I420, Limits, Packet, PathBuf, Request, Stream, io};
+//! Independent fixed-QP IDRs for held artwork and alternating states.
+//! Dense changes switch once to a continuous session.
+use super::{Failure, HardwarePacket, I420, InputPicture, Limits, Packet, PathBuf, Request, Samples, SharedI420, Stream, Upload, io};
+use effectcraft_export::resources::{self, Grant};
 use effectcraft_software::Picture;
 use std::sync::atomic::Ordering;
+
+/// Only held, independent pictures have already passed Annex B conversion.
+/// Both kinds go through the exporter's clock, slice and QP checks.
+pub(super) enum Batch {
+    Encoded(Vec<Packet>),
+    Converted(Vec<HardwarePacket>),
+}
 
 pub(super) enum Session {
     Pipe { stream: Stream, first: u32, den: u32, reused: u32 },
     Held(Box<Holds>),
+}
+
+// Keep the optional second entry within one UHD picture plus a small
+// compressed IDR. Charge actual heap capacities before retaining either.
+const EXTRA_BYTES: usize = 16 << 20;
+
+struct Entry {
+    input: Upload,
+    sample: Vec<u8>,
+}
+
+struct Alternate {
+    entry: Entry,
+    // Return the credit only after dropping its picture and sample.
+    _grant: Option<Grant>,
+}
+
+impl Alternate {
+    fn retain(entry: Entry, limit: usize, accounted: bool) -> Option<Self> {
+        let raw = match &entry.input {
+            Upload::Owned(frame) => [frame.y.capacity(), frame.u.capacity(), frame.v.capacity()],
+            // SharedI420 admission requires exact plane capacities.
+            Upload::Shared(frame, _) => frame.planes()?.map(<[u8]>::len),
+        };
+        let bytes = raw.into_iter().try_fold(entry.sample.capacity(), usize::checked_add)?;
+        if bytes > limit {
+            return None;
+        }
+        let grant = if accounted {
+            Some(resources::try_acquire(0, bytes, 0)?)
+        } else {
+            None
+        };
+        Some(Self { entry, _grant: grant })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Slot {
+    Primary,
+    Alternate,
 }
 
 pub(super) struct Holds {
@@ -14,7 +63,10 @@ pub(super) struct Holds {
     program: PathBuf,
     pin: [u8; 32],
     next: u32,
-    previous: Option<(I420, Vec<u8>)>,
+    primary: Option<Entry>,
+    alternate: Option<Alternate>,
+    // Changing the selection never swaps the byte charge to a larger IDR.
+    selected: Slot,
     // At most two speculative process starts, then one more per 16 hits.
     // A single repeated picture must not reset the budget for A A B B C C.
     starts_left: u8,
@@ -22,14 +74,36 @@ pub(super) struct Holds {
     pending: bool,
 }
 
-fn fill([y, u, v]: [&[u8]; 3], picture: &mut I420) {
-    y.clone_into(&mut picture.y);
-    u.clone_into(&mut picture.u);
-    v.clone_into(&mut picture.v);
+#[derive(Clone, Copy)]
+pub(super) enum Input<'a> {
+    Planes([&'a [u8]; 3]),
+    Shared(&'a SharedI420),
 }
 
-fn frame([y, u, v]: [&[u8]; 3]) -> I420 {
-    I420 { pts: 0, y: y.to_vec(), u: u.to_vec(), v: v.to_vec() }
+impl Input<'_> {
+    fn upload(self, mut slot: I420) -> Upload {
+        match self {
+            Self::Shared(picture) => Upload::Shared(picture.clone(), 0),
+            Self::Planes([y, u, v]) => {
+                y.clone_into(&mut slot.y);
+                u.clone_into(&mut slot.u);
+                v.clone_into(&mut slot.v);
+                Upload::Owned(slot)
+            }
+        }
+    }
+
+    fn same_storage(self, previous: &Upload) -> bool {
+        matches!((self, previous), (Self::Shared(current), Upload::Shared(old, _)) if current.same_storage(old))
+    }
+
+    fn matches(self, previous: &Upload) -> Result<bool, Failure> {
+        let planes = match self {
+            Self::Planes(planes) => planes,
+            Self::Shared(picture) => picture.planes().ok_or_else(|| invalid("missing held HEVC input"))?,
+        };
+        Ok(previous.view().map_err(Failure::Io)?.planes == planes)
+    }
 }
 
 fn invalid(why: &'static str) -> Failure {
@@ -39,7 +113,18 @@ fn invalid(why: &'static str) -> Failure {
 impl Session {
     pub(super) fn start(request: Request, program: PathBuf, pin: [u8; 32]) -> io::Result<Self> {
         if request.provider.fixed_qp().is_some() {
-            return Ok(Self::Held(Box::new(Holds { request, program, pin, next: 0, previous: None, starts_left: 2, reused: 0, pending: false })));
+            return Ok(Self::Held(Box::new(Holds {
+                request,
+                program,
+                pin,
+                next: 0,
+                primary: None,
+                alternate: None,
+                selected: Slot::Primary,
+                starts_left: 2,
+                reused: 0,
+                pending: false,
+            })));
         }
         Self::pipe(request, program, pin, 0, 0)
     }
@@ -49,20 +134,20 @@ impl Session {
         Ok(Self::Pipe { stream, first, den: request.fps_den, reused })
     }
 
-    pub(super) fn submit(&mut self, input: [&[u8]; 3], limits: Limits<'_>) -> Result<(), Failure> {
+    pub(super) fn submit(&mut self, input: Input<'_>, limits: Limits<'_>, samples: &mut Samples) -> Result<(), Failure> {
         limits.check()?;
         if let Self::Held(held) = self {
-            if held.submit(input, |cache| cache.encode_one(input, limits))? {
+            if held.submit(input, |cache| cache.encode_one(input, limits, samples))? {
                 return Ok(());
             }
             let tail = Request { frames: held.request.frames - held.next, ..held.request };
             *self = Self::pipe(tail, held.program.clone(), held.pin, held.next, held.reused).map_err(Failure::Io)?;
         }
         let Self::Pipe { stream, .. } = self else { return Err(invalid("missing HEVC tail session")) };
-        stream.submit(limits, |picture| fill(input, picture))
+        stream.queue(limits, |slot| input.upload(slot))
     }
 
-    pub(super) fn drain(&mut self, finish: Option<Limits<'_>>) -> Result<Vec<Packet>, Failure> {
+    pub(super) fn drain(&mut self, finish: Option<Limits<'_>>) -> Result<Batch, Failure> {
         match self {
             Self::Held(held) => {
                 if let Some(limits) = finish {
@@ -71,7 +156,7 @@ impl Session {
                         return Err(invalid("incomplete held HEVC stream"));
                     }
                 }
-                held.take()
+                held.take().map(Batch::Converted)
             }
             Self::Pipe { stream, first, den, .. } => {
                 let mut packets = if let Some(limits) = finish { stream.finish(limits)? } else { stream.ready()? };
@@ -83,7 +168,7 @@ impl Session {
                         packet.grid_pts = u64::from(packet.index) * u64::from(*den);
                     }
                 }
-                Ok(packets)
+                Ok(Batch::Encoded(packets))
             }
         }
     }
@@ -103,51 +188,110 @@ impl Session {
 }
 
 impl Holds {
-    fn encode_one(&self, input: [&[u8]; 3], limits: Limits<'_>) -> Result<Vec<u8>, Failure> {
+    fn encode_one(&self, input: Input<'_>, limits: Limits<'_>, samples: &mut Samples) -> Result<Vec<u8>, Failure> {
         let one = Request { frames: 1, ..self.request };
         let mut stream = Stream::start(one, self.program.clone(), self.pin).map_err(Failure::Io)?;
-        stream.submit(limits, |picture| fill(input, picture))?;
+        stream.queue(limits, |slot| input.upload(slot))?;
         let mut packets = stream.finish(limits)?;
         let packet = packets.pop().filter(|p| p.picture == Picture::HevcIdr && p.index == 0 && packets.is_empty());
         let packet = packet.ok_or_else(|| invalid("expected one independent HEVC picture"))?;
-        Ok(packet.bytes)
+        Self::convert_idr(samples, &packet.bytes)
+    }
+
+    fn convert_idr(samples: &mut Samples, bytes: &[u8]) -> Result<Vec<u8>, Failure> {
+        let (data, key) = samples.convert(bytes).map_err(|why| Failure::Io(io::Error::new(io::ErrorKind::InvalidData, why)))?;
+        if !key {
+            return Err(invalid("missing IDR in held HEVC picture"));
+        }
+        Ok(data)
+    }
+
+    fn entry(&self, slot: Slot) -> Option<&Entry> {
+        match slot {
+            Slot::Primary => self.primary.as_ref(),
+            Slot::Alternate => self.alternate.as_ref().map(|a| &a.entry),
+        }
+    }
+
+    fn lookup(&self, input: Input<'_>) -> Result<Option<Slot>, Failure> {
+        let order = match self.selected {
+            Slot::Primary => [Slot::Primary, Slot::Alternate],
+            Slot::Alternate => [Slot::Alternate, Slot::Primary],
+        };
+        // A blink can differ in the very last chroma byte. Check both
+        // identities before scanning even one full canvas.
+        for slot in order {
+            if self.entry(slot).is_some_and(|entry| input.same_storage(&entry.input)) {
+                return Ok(Some(slot));
+            }
+        }
+        for slot in order {
+            if let Some(entry) = self.entry(slot)
+                && input.matches(&entry.input)?
+            {
+                return Ok(Some(slot));
+            }
+        }
+        Ok(None)
     }
 
     /// False leaves this picture unconsumed for the continuous encoder.
-    fn submit(&mut self, input: [&[u8]; 3], encode: impl FnOnce(&Self) -> Result<Vec<u8>, Failure>) -> Result<bool, Failure> {
+    fn submit(&mut self, input: Input<'_>, encode: impl FnOnce(&Self) -> Result<Vec<u8>, Failure>) -> Result<bool, Failure> {
+        self.submit_with(input, encode, |entry| {
+            Alternate::retain(entry, EXTRA_BYTES, resources::enabled() || effectcraft_export::credits::enabled())
+        })
+    }
+
+    fn submit_with(
+        &mut self,
+        input: Input<'_>,
+        encode: impl FnOnce(&Self) -> Result<Vec<u8>, Failure>,
+        retain: impl FnOnce(Entry) -> Option<Alternate>,
+    ) -> Result<bool, Failure> {
         if self.pending || self.next >= self.request.frames {
             return Err(invalid("out-of-sequence held HEVC submission"));
         }
-        if self.previous.as_ref().is_some_and(|(old, _)| [old.y.as_slice(), old.u.as_slice(), old.v.as_slice()] == input) {
+        if let Some(slot) = self.lookup(input)? {
+            self.selected = slot;
             self.reused += 1;
             if self.reused.is_multiple_of(16) {
                 self.starts_left = (self.starts_left + 1).min(2);
             }
         } else {
-            self.previous = None;
             if self.starts_left == 0 {
+                self.primary = None;
+                self.alternate = None;
                 return Ok(false);
             }
+            // Evict the less recent picture. Keep an already selected
+            // alternate in its charged slot, even when a new IDR is larger.
+            if matches!(self.selected, Slot::Primary) {
+                self.alternate = None;
+                self.alternate = self.primary.take().and_then(retain);
+            } else {
+                self.primary = None;
+            }
+            self.selected = Slot::Primary;
             self.starts_left -= 1;
-            let bytes = encode(self)?;
-            self.previous = Some((frame(input), bytes));
+            let sample = encode(self)?;
+            self.primary = Some(Entry { input: input.upload(I420::default()), sample });
         }
         self.pending = true;
         self.next += 1;
         Ok(true)
     }
 
-    fn take(&mut self) -> Result<Vec<Packet>, Failure> {
+    fn take(&mut self) -> Result<Vec<HardwarePacket>, Failure> {
         if !self.pending {
             return Ok(Vec::new());
         }
-        let (_, bytes) = self.previous.as_ref().ok_or_else(|| invalid("missing held HEVC picture"))?;
+        let data = self.entry(self.selected).ok_or_else(|| invalid("missing held HEVC picture"))?.sample.clone();
         let index = self.next - 1;
         self.pending = false;
-        // Always go through Samples::live and the outer slice/QP checks,
-        // including on a hit. Only the encoded bytes repeat.
-        let grid_pts = u64::from(index) * u64::from(self.request.fps_den);
-        Ok(vec![Packet { index, grid_pts, picture: Picture::HevcIdr, bytes: bytes.clone() }])
+        // Parameter sets were checked against the trial when this immutable
+        // sample entered the cache. Retiming never changes the slice data.
+        let at = i64::from(index) * i64::from(self.request.fps_den);
+        Ok(vec![HardwarePacket { data, pts: at, dts: at, key: true }])
     }
 }
 
@@ -170,6 +314,22 @@ mod tests {
         };
         let Session::Held(held) = Session::start(request, PathBuf::new(), [0; 32]).unwrap() else { panic!("expected held pictures") };
         *held
+    }
+
+    #[test]
+    fn cached_mp4_sample_requires_an_idr_and_the_trial_parameter_sets() {
+        // Synthetic NAL headers for the host conversion boundary.
+        let unit = |pps: u8, kind: u8| {
+            [(35, 1), (32, 2), (33, 3), (34, pps), (kind, 0x80)]
+                .into_iter()
+                .flat_map(|(ty, payload)| [0, 0, 1, ty << 1, 1, payload])
+                .collect::<Vec<u8>>()
+        };
+        let mut trial = Samples::new(Provider::KvazaarHevcFixed(20));
+        let (expected, _) = trial.convert(&unit(4, 19)).unwrap();
+        assert_eq!(Holds::convert_idr(&mut trial, &unit(4, 19)).unwrap(), expected);
+        assert!(Holds::convert_idr(&mut trial, &unit(5, 19)).is_err());
+        assert!(Holds::convert_idr(&mut trial, &unit(4, 1)).is_err());
     }
 
     #[test]
@@ -199,13 +359,67 @@ mod tests {
                 43 => y[4095] -= 1,
                 _ => {}
             }
-            assert!(matches!(held.submit([&y, &u, &v], &mut encode), Ok(true)));
+            assert!(matches!(held.submit(Input::Planes([&y, &u, &v]), &mut encode), Ok(true)));
             let packet = held.take().unwrap().pop().unwrap();
-            assert_eq!(packet.bytes, [expected]);
-            assert_eq!(packet.grid_pts, index * u64::from(request.fps_den));
+            assert_eq!(packet.data, [expected]);
+            let at = (index * u64::from(request.fps_den)) as i64;
+            assert_eq!((packet.pts, packet.dts), (at, at));
+            assert!(packet.key);
             assert!(held.take().unwrap().is_empty());
         }
         assert_eq!(held.reused, held.next - u32::from(calls));
+    }
+
+    #[test]
+    fn alternating_last_chroma_byte_reuses_two_independent_idrs_then_rebuilds_a_third_state() {
+        let mut held = held_session();
+        let mut calls = 0;
+        let y = [96; 4096];
+        let u = [128; 1024];
+        // A and B alternate for long enough to earn a fresh start. After
+        // C, the most recently selected A must survive in the extra slot.
+        for (index, level) in (0..35).map(|i| 128 + (i % 2) as u8).chain([130, 128, 130]).enumerate() {
+            let mut v = [128; 1024];
+            v[1023] = level;
+            let input = Input::Planes([&y, &u, &v]);
+            let accepted = held.submit_with(
+                input,
+                |_| {
+                    calls += 1;
+                    Ok(vec![level])
+                },
+                |entry| Alternate::retain(entry, EXTRA_BYTES, false),
+            );
+            assert!(accepted.unwrap());
+            let mut packet = held.take().unwrap().pop().unwrap();
+            let time = index as i64 * i64::from(held.request.fps_den);
+            assert_eq!((packet.pts, packet.dts), (time, time));
+            assert_eq!(packet.data, [level]);
+            assert!(packet.key);
+            // Mutating a delivered sample cannot poison a later hit.
+            packet.data[0] = 0;
+        }
+        assert_eq!(calls, 3);
+        assert_eq!(held.reused, held.next - calls);
+    }
+
+    #[test]
+    fn refused_extra_storage_never_loses_the_first_unmatched_picture() {
+        let mut held = held_session();
+        let c = [128; 1024];
+        for level in [32, 80] {
+            let y = [level; 4096];
+            let input = Input::Planes([&y, &c, &c]);
+            // The raw picture fits but there is no room for its MP4 sample.
+            assert!(held.submit_with(input, |_| Ok(vec![level]), |entry| Alternate::retain(entry, 6144, false)).unwrap());
+            assert!(held.alternate.is_none());
+            assert_eq!(held.take().unwrap()[0].data, [level]);
+        }
+        let input = Input::Planes([&[32; 4096], &c, &c]);
+        let before = held.next;
+        assert!(!held.submit(input, |_| panic!("exceeded restart budget")).unwrap());
+        assert_eq!(held.next, before);
+        assert!(held.take().unwrap().is_empty());
     }
 
     #[test]
@@ -213,13 +427,13 @@ mod tests {
         let mut held = held_session();
         let c = [128; 1024];
         for level in [32, 32, 80, 80] {
-            assert!(held.submit([&[level; 4096], &c, &c], |_| Ok(vec![level])).unwrap());
-            assert_eq!(held.take().unwrap()[0].bytes, [level]);
+            assert!(held.submit(Input::Planes([&[level; 4096], &c, &c]), |_| Ok(vec![level])).unwrap());
+            assert_eq!(held.take().unwrap()[0].data, [level]);
         }
         let before = held.next;
         let input: [&[u8]; 3] = [&[160; 4096], &c, &c];
-        assert!(!held.submit(input, |_| panic!("extra child")).unwrap());
+        assert!(!held.submit(Input::Planes(input), |_| panic!("extra child")).unwrap());
         assert_eq!(held.next, before);
-        assert!(held.previous.is_none());
+        assert!(held.primary.is_none() && held.alternate.is_none());
     }
 }

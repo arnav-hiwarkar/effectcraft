@@ -25,6 +25,8 @@ within the same low-delay contract. Realtime 10 tests whether faster
 search saves time after charging the pipes and trial. Neither is a default.
 The log identifies the requested mode. See the [separate BD comparisons](software-bd.md).
 
+For an existing noisy shot, see the [pinned scene estimate](grain.md#estimating-grain-on-a-noisy-shot).
+
 For screen graphics, match `--keyint` to the segment length. Read the
 [screen segment constraints and measurements](software-bd.md#screen-graphics-and-closed-segments)
 before trying loop reuse. The loop recipe can restart bitrate control.
@@ -154,6 +156,23 @@ colour metadata and key timestamps. Compare sustained moving and
 footage UHD exports with short and heavily rendered controls. Record
 shared submissions, peak memory, process stalls and cold wall time
 together. This optimization is unmeasured.
+
+The receipt counts shared inputs and their logical bytes. A shared
+3840×2160 picture sent to Kvazaar avoids a 12,441,600-byte staging copy.
+A replay hit can also count as shared and already avoided that upload.
+Keep the two counters separate. Held IDRs can retain immutable owners
+for up to two input states within the [hold budget](software-bd.md#fixed-qp-held-titles-and-cards). A screen loop stores weak identities per seed
+position and keeps the bounded reconstruction for any changed prefix.
+Identity can prove equality for a live allocation. Different owners
+still require exact plane comparison. A change to the last chroma
+sample must invalidate the match.
+
+Compare whole exports on the same pinned build with identical decoded
+pictures, video bytes, timing and key positions. Include unique frames,
+alternating holds and dense motion. Check peak memory and time spent
+waiting for credits alongside wall time. Heavy matte, blur, adjustment
+or expression work can dominate any savings here. This optimization
+does not remove rendering or the child process transfer. Unmeasured.
 
 The child must exit successfully after its output closes. When the first
 exit check finds it still running, the next check starts after a 100 µs
