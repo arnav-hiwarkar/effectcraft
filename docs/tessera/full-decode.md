@@ -58,6 +58,17 @@ The original fragment ordinals must survive trimming and every downloaded pictur
 must match its receipt. If the driver or helper rejects the graph, the reader
 uses its independent software cursor.
 
+When two layers repeatedly hold distant pictures from the same source, a
+jump can keep the last requested picture from a single-position window.
+This uses one slot within the same 16-picture, 64 MiB limit. It can shorten
+the new forward suffix by one picture. The retained picture owns only
+verified host planes and its original timestamp. Another request for it
+can return the same allocation without reopening the decoder. A one-slot
+budget, adjacent scan or new window that already includes the old position
+needs no separate hold. A third distant position can still cause churn.
+Compare alternating holds with ordinary forward reads and random jumps
+before attributing a wall-time improvement to fewer helper starts.
+
 A single step backward keeps the usual forward suffix for a quick return.
 After two successive steps backward, the next miss on that scan retains the
 requested picture and as many earlier pictures as fit back to its IDR. The
