@@ -245,7 +245,7 @@ impl FileExporter {
                 && !j.options.staged_timeline
                 && j.sink.is_none()
                 && matches!(j.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
-                && std::env::var("EFFECTCRAFT_CONTINUOUS_SPILL").is_ok_and(|v| v == "1")
+                && std::env::var_os("EFFECTCRAFT_CONTINUOUS_SPILL").map_or(cfg!(unix) && hardware.is_some(), |v| v == "1")
             {
                 if scene_tune {
                     let (report, _) = effectcraft_export::h264_scene::export_continuous_spill(&j, &mut report).await.map_err(export_error)?;

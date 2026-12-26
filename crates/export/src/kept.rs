@@ -70,21 +70,29 @@ fn build() -> Option<u128> {
     })
 }
 
-/// Only an open refusal can arm the ordinary built-in MP4 cache.
-/// Kept::new requires strict footage and a non-deferred renderer.
-pub(crate) fn enable_fallback_history(cx: &Cx<'_>) {
+/// Only an open refusal can arm built-in MP4 reuse. A strict file job
+/// can reuse its own closed groups without a persistent cache.
+pub(crate) fn enable_fallback_history(cx: &Cx<'_>) -> bool {
     use effectcraft_project::render_queue::RenderLog;
 
-    if cx.even_groups || cx.sink.is_some() || cx.options.staged_timeline || cx.options.log == RenderLog::PlusPerFrameInfo {
-        return;
-    }
-    // The job already owns its policy, including any permission to
-    // stream complete bitrate histories from disk.
-    if crate::hardware::takes(cx.output.format)
-        && let Some(kept) = Kept::new(cx.job)
+    if cfg!(target_arch = "wasm32")
+        || !crate::hardware::takes(cx.output.format)
+        || !cx.options.strict_footage
+        || cx.even_groups
+        || cx.sink.is_some()
+        || cx.options.staged_timeline
+        || cx.options.log == RenderLog::PlusPerFrameInfo
+        || effectcraft_render::passes::is_deferred(cx.job.accel)
     {
+        return false;
+    }
+    // A configured store keeps its own admission and spill policy. If it
+    // declines, don't use diskless replay to bypass that decision.
+    if cx.options.kept.is_some() {
+        let Some(kept) = Kept::new(cx.job) else { return false };
         let _ = cx.kept.set(kept);
     }
+    true
 }
 
 /// A job's side of the cache: the source files its frames were drawn from, and counts.
@@ -829,7 +837,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             && matches!(self.cx.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
     }
 
-    // Only opt-in continuous streams can reduce the buffered prefix.
+    // Only spill-enabled continuous streams can reduce the buffered prefix.
     // This is a payload threshold, not a bound on a single mux sample.
     fn buffer_limit(&self) -> usize {
         #[cfg(not(target_arch = "wasm32"))]
