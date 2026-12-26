@@ -329,6 +329,7 @@ pub struct VideoHelper<'a> {
     state: HashMap<u64, JobState>,
     // Keep the proof across a pre-dispatch refusal that closes the job.
     undispatched: Option<u64>,
+    dedicated_export: Option<u64>,
     vt: Option<vt::Trial>,
     bridge: Option<BridgeReceipt>,
     nvenc_trial: Option<std::ffi::OsString>,
@@ -404,6 +405,7 @@ impl<'a> VideoHelper<'a> {
             jobs: Jobs::new(first),
             state: HashMap::new(),
             undispatched: None,
+            dedicated_export: None,
             vt: None,
             bridge: None,
             nvenc_trial,
@@ -616,6 +618,12 @@ impl<'a> VideoHelper<'a> {
         );
         self.undispatched = Some(job);
         Ok(opened)
+    }
+
+    /// The owner will drop this process at the end of this one export.
+    /// A terminal input or flush error therefore needs no exchange reuse handshake.
+    pub fn dedicate_to_export(&mut self, job: u64) {
+        self.dedicated_export = Some(job);
     }
 
     /// After a failed submit, the caller can discard this session and restart
@@ -847,10 +855,18 @@ impl<'a> VideoHelper<'a> {
         result
     }
 
-    /// A refused job is cancelled and closed; the other verdicts need nothing here, their effect
-    /// was applied when they arrived. The error is returned only for the job the caller is using.
+    /// Retire the failed job. Other verdicts took effect on arrival.
+    /// Return the job error only to its caller.
     fn unexpected(&mut self, job: u64, v: Verdict) -> Result<(), VideoError> {
         let Verdict::JobError { job: failed, code, message, .. } = v else { return Ok(()) };
+        // A device reset can leave the helper unable to answer cancel.
+        // Only retire a dedicated process after dispatch. Open refusals
+        // still need a clean handshake before they can be cached.
+        if failed == job && self.dedicated_export == Some(job) && self.state.len() == 1 && !self.no_input_dispatched(job) {
+            self.stop(false);
+            self.check_stop()?;
+            return Err(VideoError::Job { code, message });
+        }
         if self.jobs.cancel(failed).is_ok() {
             match self.cancel_sent(failed) {
                 // (the first error says what went wrong, even when the helper then breaks down)
