@@ -445,7 +445,10 @@ mod tests {
             assert!(runs.next(3).fresh);
             let receipt = stream.cx.timing(0.0, 3);
             assert!(receipt.encoder.contains("planned 3 frames, loaded 0"));
-            assert_eq!(receipt.group_repeats.unwrap().first_miss.unwrap().stage, GroupMissStage::SourcesDiffer);
+            // Without native change identity, replay refuses the original
+            // before it can compare the replacement's dependencies.
+            let expected = if cfg!(unix) { GroupMissStage::SourcesDiffer } else { GroupMissStage::OriginalMissing };
+            assert_eq!(receipt.group_repeats.unwrap().first_miss.unwrap().stage, expected);
         });
     }
 
