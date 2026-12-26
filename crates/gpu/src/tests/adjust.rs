@@ -48,6 +48,10 @@ fn adjustment_halos_add_at_the_clipped_edge_and_decline_spatial_remapping() {
     assert!(once.input.x0 < c.x0 && twice.input.x0 < once.input.x0);
     assert_eq!(c.x0 - twice.input.x0, 2 * (c.x0 - once.input.x0));
     assert_eq!((twice.input.x1, twice.input.y1), (97, 61));
+    let lateral = [("ec.blur.gaussian", vec![("blurriness", n(2.0)), ("dimensions", Value::Enum(1))])];
+    let horizontal = plan(&edge_adjustment(BitDepth::Bpc32, &lateral)).unwrap();
+    assert_eq!((horizontal.input.x0, horizontal.input.x1), (once.input.x0, once.input.x1));
+    assert_eq!((horizontal.input.y0, horizontal.input.y1), (c.y0, c.y1));
     let unsupported = edge_adjustment(BitDepth::Bpc32, &[("ec.distort.rollingshutterrepair", vec![])]);
     assert!(plan(&unsupported).is_none());
     // Only the CPU stack carries a canvas origin for its noise generator.
@@ -177,6 +181,28 @@ fn an_open_foreign_read_prevents_adjustment_writes_after_the_clone_drops() {
     let mut lent = Enc::lent(ctx);
     let mut transient = lent.image(7, 5);
     assert!(!lent.private_canvas(&mut transient));
+}
+
+#[test]
+fn a_private_unrounded_exterior_requires_a_full_adjustment_store() {
+    use crate::ops;
+    use effectcraft_raster::Image;
+    use effectcraft_render::{AdjustmentRegion, color::PxRect};
+
+    let Some(g) = gpu() else { return };
+    let ctx = g.context();
+    let mut e = crate::context::Enc::new(ctx);
+    let mut canvas = e.image(19, 11);
+    let source = ctx.upload_image(&Image::filled(19, 11, [0.23, 0.04, 0.35, 0.49])).unwrap();
+    e.copy_into(&source, &canvas, 0, 0);
+    let corner = PxRect { x0: 18, y0: 10, x1: 19, y1: 11 };
+    let window = AdjustmentRegion { covered: corner, input: corner, alpha: vec![1.0] };
+    let adjusted = e.zeros(1, 1);
+    let reference = ops::quantize(&mut e, &source, 255.0);
+    ops::adjust_window(&mut e, &mut canvas, &adjusted, &window, 1.0, Some(255.0));
+    let mut expected = e.download(&reference).unwrap();
+    *expected.data.last_mut().unwrap() = [0.0; 4];
+    assert_eq!(e.download(&canvas).unwrap(), expected);
 }
 
 fn adjustment_scene(depth: BitDepth, stack: &[(&str, Vec<(&str, Value)>)], masked: bool) -> Scene {
