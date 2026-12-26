@@ -2,7 +2,7 @@
 
 use effectcraft_effects::Buf;
 use effectcraft_geom::{Mat3, vec2};
-use effectcraft_keyframe::Value;
+use effectcraft_keyframe::{FeatherPoint, ShapePath, Value};
 use effectcraft_path::{FillRule, Join};
 use effectcraft_project::{FeatherFalloff, GroupKind, Layer, MaskMode, MaskMotionBlur};
 use effectcraft_raster::{Mask, box_blur_mask};
@@ -36,28 +36,89 @@ fn coverage(ctx: &EvalCtx, layer: &Layer, g: &effectcraft_project::PropGroup, bu
             _ => false,
         };
     let animated = g.get("path").is_some_and(|p| p.keys.len() > 1 || p.has_expression());
+    let m = Mat3::translate(vec2(buf.offset[0], buf.offset[1])) * Mat3::scale(vec2(buf.scale, buf.scale));
+    let linear = matches!(g.kind, GroupKind::Mask { feather_falloff: FeatherFalloff::Linear, .. });
+    let resolve = |at: &EvalCtx| {
+        let Value::Path(path) = at.group_value(layer, g, "path")? else { return None };
+        let expansion = at.f(layer, g, "expansion", 0.0);
+        let feather = at.v2(layer, g, "feather", [0.0; 2]).map(|f| f * buf.scale);
+        Some(MaskSample { path, expansion, feather })
+    };
+    let paint = |s: &MaskSample| feathered(&s.path, &m, (buf.img.width, buf.img.height), s.expansion, s.feather, linear, MAX_GRID_PX);
     if mb && animated {
         let fd = ctx.comp.frame_duration().seconds();
         let (angle, phase) = (ctx.comp.shutter_angle / 360.0, ctx.comp.shutter_phase / 360.0);
-        let mut acc: Option<Mask> = None;
         let n = blur.samples.max(2);
-        let k = 1.0 / n as f32;
-        for i in 0..n {
+        let samples = (0..n).filter_map(|i| {
             let f = phase + angle * i as f64 / (n - 1) as f64;
             let sub = ctx.at(ctx.time + effectcraft_time::Tick::from_seconds_f64(f * fd));
-            let Some(c) = coverage_at(&sub, layer, g, buf) else { continue };
-            match &mut acc {
-                None => {
-                    let mut c = c;
-                    c.data.iter_mut().for_each(|v| *v *= k);
-                    acc = Some(c);
-                }
-                Some(a) => a.data.iter_mut().zip(&c.data).for_each(|(a, c)| *a += c * k),
-            }
-        }
-        return acc;
+            resolve(&sub)
+        });
+        return shutter_coverage(samples, n, paint);
     }
-    coverage_at(ctx, layer, g, buf)
+    Some(paint(&resolve(ctx)?))
+}
+
+/// Only the inputs varying within one mask's shutter. The buffer transform,
+/// grid dimensions and falloff are fixed by the caller for the entire run.
+#[derive(Clone)]
+struct MaskSample {
+    path: ShapePath,
+    expansion: f64,
+    feather: [f64; 2],
+}
+
+impl MaskSample {
+    fn same_coverage(&self, other: &Self) -> bool {
+        let points = |a: &[[f64; 2]], b: &[[f64; 2]]| {
+            let bits = |p: &[f64; 2]| p.map(f64::to_bits);
+            a.len() == b.len() && a.iter().map(bits).eq(b.iter().map(bits))
+        };
+        let knot = |p: &FeatherPoint| (p.segment, p.t.to_bits(), p.radius.to_bits(), p.tension.to_bits());
+        let (a, b) = (&self.path, &other.path);
+        self.expansion.to_bits() == other.expansion.to_bits()
+            && self.feather.map(f64::to_bits) == other.feather.map(f64::to_bits)
+            && a.closed == b.closed
+            && points(&a.vertices, &b.vertices)
+            && points(&a.in_tangents, &b.in_tangents)
+            && points(&a.out_tangents, &b.out_tangents)
+            && a.feather.iter().map(knot).eq(b.feather.iter().map(knot))
+    }
+}
+
+/// Resolve every sample, including expression reads, but rasterize and feather
+/// each consecutive hold once. Missing paths still count in the denominator.
+fn shutter_coverage(samples: impl Iterator<Item = MaskSample>, n: usize, mut paint: impl FnMut(&MaskSample) -> Mask) -> Option<Mask> {
+    let mut samples = samples.peekable();
+    let mut acc: Option<Mask> = None;
+    let k = 1.0 / n as f32;
+    while let Some(sample) = samples.next() {
+        let mut count = 1usize;
+        while samples.next_if(|s| sample.same_coverage(s)).is_some() {
+            count += 1;
+        }
+        // Multiplying by the run length would round differently. Keep the
+        // original first assignment and every subsequent addition in order.
+        let mut mask = paint(&sample);
+        if let Some(a) = &mut acc {
+            a.data.par_iter_mut().zip(&mask.data).with_min_len(4096).for_each(|(dst, &v)| {
+                let term = v * k;
+                for _ in 0..count {
+                    *dst += term;
+                }
+            });
+        } else {
+            mask.data.par_iter_mut().with_min_len(4096).for_each(|v| {
+                let term = *v * k;
+                *v = term;
+                for _ in 1..count {
+                    *v += term;
+                }
+            });
+            acc = Some(mask);
+        }
+    }
+    acc
 }
 
 /// The largest feather taken, in buffer pixels (larger and non-finite values are clamped).
@@ -199,16 +260,6 @@ fn crop(grid: &Mask, ax: Axis, ay: Axis, w: u32, h: u32) -> Mask {
     out
 }
 
-fn coverage_at(ctx: &EvalCtx, layer: &Layer, g: &effectcraft_project::PropGroup, buf: &Buf) -> Option<Mask> {
-    let Value::Path(sp) = ctx.group_value(layer, g, "path")? else { return None };
-    let m = Mat3::translate(vec2(buf.offset[0], buf.offset[1])) * Mat3::scale(vec2(buf.scale, buf.scale));
-    let exp = ctx.f(layer, g, "expansion", 0.0);
-    let linear = matches!(g.kind, GroupKind::Mask { feather_falloff: FeatherFalloff::Linear, .. });
-    let feather = ctx.v2(layer, g, "feather", [0.0; 2]);
-    let feather = [feather[0] * buf.scale, feather[1] * buf.scale];
-    Some(feathered(&sp, &m, (buf.img.width, buf.img.height), exp, feather, linear, MAX_GRID_PX))
-}
-
 /// The padded grid for a `w x h` buffer: the axes as given, or coarsened together (by 2, 4, …)
 /// until the grid has at most `max_px` pixels. `None` without a blur (or, unreachably, when even
 /// the coarsest grid is too big).
@@ -316,7 +367,7 @@ pub fn apply(ctx: &EvalCtx, layer: &Layer, buf: &mut Buf, blur: MaskBlur) -> boo
     }
     // Masks may extend past the source: the buffer keeps its size (pixels outside the layer stay
     // empty), but a feathered mask is blurred on a padded grid, so the feather of an edge outside
-    // the buffer still reaches into it (`coverage_at`).
+    // the buffer still reaches into it (`feathered`).
     let n = (buf.img.width * buf.img.height) as usize;
     let first_sub = matches!(list[0].kind, GroupKind::Mask { mode: MaskMode::Subtract, .. });
     let mut acc = vec![if first_sub { 1.0f32 } else { 0.0 }; n];
@@ -356,7 +407,37 @@ pub fn apply(ctx: &EvalCtx, layer: &Layer, buf: &mut Buf, blur: MaskBlur) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use effectcraft_keyframe::ShapePath;
+
+    #[test]
+    fn held_shutter_masks_match_separate_full_rasters_with_a_missing_sample() {
+        let base = MaskSample { path: ShapePath::rect([4.25, 10.5], 18.0, 14.0), expansion: 0.0, feather: [8.0, 6.0] };
+        let mut curved = base.clone();
+        curved.path.out_tangents[0] = [3.0, -5.0];
+        let grown = MaskSample { expansion: 2.5, ..curved.clone() };
+        let softer = MaskSample { feather: [8.0, 11.0], ..grown.clone() };
+        let mut variable = softer.clone();
+        variable.path.feather.push(FeatherPoint { segment: 0, t: 0.5, radius: 4.0, tension: 0.0 });
+        let mut wider = variable.clone();
+        wider.path.feather[0].radius = 7.0;
+        let runs = [(base.clone(), 16), (curved, 1), (grown, 2), (softer, 3), (variable, 1), (wider, 2), (base, 1)];
+        let samples = runs.iter().flat_map(|(s, n)| std::iter::repeat_n(s.clone(), *n));
+        let n = samples.clone().count() + 1;
+        let paint = |s: &MaskSample| feathered(&s.path, &Mat3::IDENTITY, (31, 23), s.expansion, s.feather, false, MAX_GRID_PX);
+        let mut expected = Mask::new(31, 23, 0.0);
+        for s in samples.clone() {
+            for (dst, v) in expected.data.iter_mut().zip(paint(&s).data) {
+                *dst += v * (1.0 / n as f32);
+            }
+        }
+        let mut paints = 0;
+        let actual = shutter_coverage(samples, n, |s| {
+            paints += 1;
+            paint(s)
+        })
+        .unwrap();
+        assert_eq!(paints, runs.len());
+        assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
 
     #[test]
     fn crop_removes_asymmetric_padding_and_interpolates_coarse_axes() {
