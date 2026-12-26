@@ -770,6 +770,15 @@ impl<'a> Renderer<'a> {
             let mut iso = Image::new(canvas.width, canvas.height);
             let drawn = self.place_changed(&pl, buf, &mut iso, PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None });
             if matte.is_some()
+                && finite
+                && !layer.blend_mode.is_stencil()
+                && let Some(crop) = matte_window::written(&iso, drawn)
+            {
+                drop(iso);
+                self.blend_matted_crop(ctx, layer, matte, crop, canvas, opacity);
+                return footprint;
+            }
+            if matte.is_some()
                 && layer.blend_mode == BlendMode::Normal
                 && finite
                 && let Some(bounds) = drawn
@@ -1094,9 +1103,18 @@ impl<'a> Renderer<'a> {
         let _ = masks::apply(ctx, layer, &mut foot, self.mask_blur(ctx, layer));
         // A declined crop must not evaluate a stateful transform a second time.
         let placement = self.placement(ctx, layer, &foot);
+        let matte = self.track_matte(ctx, layer);
         let whole = || {
             let mut image = Image::new(size.0, size.1);
-            self.place_changed(&placement, &foot, &mut image, PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None });
+            let drawn = self.place_changed(&placement, &foot, &mut image, PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None });
+            if !layer.blend_mode.is_stencil()
+                && let Some(matte) = matte
+                && let Some(crop) = matte_window::written(&image, drawn)
+            {
+                drop(image);
+                let (image, x, y) = self.matte_crop(ctx, matte, crop, size);
+                return Coverage { image, x, y };
+            }
             self.apply_track_matte(ctx, layer, &mut image, None, None);
             Coverage { image, x: 0, y: 0 }
         };
@@ -1104,13 +1122,17 @@ impl<'a> Renderer<'a> {
         if layer.blend_mode.is_stencil() {
             return Some(whole());
         }
-        let Some(crop) = self.isolated_crop(size, &placement, &foot, 1.0) else { return Some(whole().trimmed()) };
-        let matte = layer.track_matte.and_then(|tm| ctx.comp.layer(tm.layer).filter(|m| m.id != layer.id).map(|m| (m, tm.kind)));
+        let Some(crop) = self.isolated_crop(size, &placement, &foot, 1.0) else {
+            // Use the original area even after reducing the written rectangle.
+            // The final coverage determines where the adjustment kernel starts.
+            return Some(whole().trimmed_against(size.0 as usize * size.1 as usize));
+        };
         let (image, x, y) = match matte {
             Some(matte) => self.matte_crop(ctx, matte, crop, size),
             None => crop,
         };
-        Some(Coverage { image, x, y }.trimmed())
+        let area = image.data.len();
+        Some(Coverage { image, x, y }.trimmed_against(area))
     }
 
     /// Consecutive full-canvas adjustments can share the same colour index.
@@ -1459,7 +1481,7 @@ impl Coverage {
 
     /// Without the rows and columns that cover nothing (a mask on a solid of the comp's size
     /// leaves many), when they are worth a copy. NaN is not nothing.
-    fn trimmed(self) -> Self {
+    fn trimmed_against(self, area: usize) -> Self {
         let covers = |p: &effectcraft_raster::Px| p[3] != 0.0;
         let bounds = self
             .image
@@ -1470,8 +1492,7 @@ impl Coverage {
             .reduce_with(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
         let Some([x0, y0, x1, y1]) = bounds else { return Coverage { image: Image::new(0, 0), x: 0, y: 0 } };
         let (w, h) = (x1 - x0, y1 - y0);
-        let area = self.image.data.len();
-        if w as usize * h as usize > area - area / 4 {
+        if (w, h) == (self.image.width, self.image.height) || w as usize * h as usize > area - area / 4 {
             return self;
         }
         Coverage { image: self.image.crop(i64::from(x0), i64::from(y0), w, h), x: self.x + x0, y: self.y + y0 }

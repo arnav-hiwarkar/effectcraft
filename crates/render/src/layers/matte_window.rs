@@ -15,6 +15,21 @@ pub(super) fn isolate(size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32,
     Some((img, x, y))
 }
 
+/// Geometry can cover the canvas even though a mask left only a small patch.
+/// Use only writes tracked by the completed Normal warp onto transparent black.
+/// This includes filtered edges and NaNs. An empty warp can have a sentinel origin.
+pub(super) fn written(image: &Image, drawn: Option<[u32; 4]>) -> Option<(Image, u32, u32)> {
+    let [x, y, right, bottom] = drawn?;
+    if x >= right || y >= bottom || right > image.width || bottom > image.height {
+        return None;
+    }
+    let (w, h) = (right - x, bottom - y);
+    if w as usize * h as usize > image.data.len() / 4 {
+        return None;
+    }
+    Some((image.crop(i64::from(x), i64::from(y), w, h), x, y))
+}
+
 /// A provider too large for ordinary isolation can still be cheap over a small
 /// foreground. Only clip the destination of the final warp. Both inputs have
 /// already evaluated masks, effects and parented motion, including their reach.

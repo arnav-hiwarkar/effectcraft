@@ -616,3 +616,58 @@ fn compare_matte_window(moving: bool) {
         }
     }
 }
+
+#[test]
+fn masked_canvas_adjustment_reduces_the_moving_provider_before_trimming_final_coverage() {
+    let (mut p, cid, comp) = setup();
+    let mut matte = solid(&mut p, &comp, [0.8, 0.2, 0.4], 200, 100);
+    matte.switches.motion_blur = true;
+    matte.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([3.0, 50.0, 0.0])), Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([163.0, 50.0, 0.0]))];
+    let mut layer = solid(&mut p, &comp, [1.0; 3], 200, 100);
+    layer.switches.adjustment = true;
+    layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.25, 50.5, 0.0]);
+    let mask = build::mask(&mut Ids(&mut p.next_id), "Patch", ShapePath::rect([173.0, 42.0], 34.0, 21.0), MaskMode::Add, [0; 3]);
+    layer.props.sub_mut("masks").unwrap().children.push(mask.into());
+    add_effect_200(&mut p, &mut layer, "ec.blur.gaussian", &[("blurriness", Value::Scalar(4.0))]);
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    let id = matte.id;
+    c.layers.extend([matte, layer]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+    let mut layer = ctx.comp.layers[1].clone();
+    let mut backdrop = crate::Image::new(200, 100);
+    for (i, pixel) in backdrop.data.iter_mut().enumerate() {
+        *pixel = [(i % 17) as f32 / 17.0, 0.4, 0.25, 1.0];
+    }
+    for kind in [MatteKind::Alpha, MatteKind::AlphaInverted] {
+        layer.track_matte = Some(TrackMatte { layer: id, kind });
+        let mut foot = r.layer_source(&ctx, &layer).unwrap();
+        crate::masks::apply(&ctx, &layer, &mut foot, r.mask_blur(&ctx, &layer));
+        let mut placed = crate::Image::new(200, 100);
+        let mut coverage = crate::Image::new(200, 100);
+        r.place(&ctx, &layer, &foot, &mut placed, BlendMode::Normal, 1.0);
+        r.composite_iso(&ctx, &layer, placed, &mut coverage, 1.0);
+        let adjusted = r.apply_effects(&ctx, &layer, crate::Buf { img: backdrop.clone(), offset: [0.0; 2], scale: 1.0 }, true).img;
+        let mut expected = backdrop.clone();
+        for ((p, q), mask) in expected.data.iter_mut().zip(&adjusted.data).zip(&coverage.data) {
+            for i in 0..4 {
+                p[i] += (q[i] - p[i]) * mask[3];
+            }
+        }
+        let mut actual = backdrop.clone();
+        crate::layers::MATTE_WINDOW_PIXELS.set(0);
+        let crate::color::Region::Rect(covered) = r.draw_layer(&ctx, &layer, &mut actual, false) else { panic!("expected cropped adjustment") };
+        let mut bounds = [200, 100, 0, 0];
+        for (i, _) in coverage.data.iter().enumerate().filter(|(_, p)| p[3] != 0.0) {
+            let (x, y) = (i as u32 % 200, i as u32 / 200);
+            bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x + 1), bounds[3].max(y + 1)];
+        }
+        assert_eq!([covered.x0, covered.y0, covered.x1, covered.y1], bounds);
+        let pixels = crate::layers::MATTE_WINDOW_PIXELS.get();
+        assert!(pixels > 0 && pixels < coverage.data.len() / 4);
+        assert_ne!(expected.data, backdrop.data);
+        assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?}");
+    }
+}
