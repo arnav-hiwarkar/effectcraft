@@ -94,7 +94,11 @@ impl Exporter for FileExporter {
         let j = self.file_job(job, None, None);
         let targets: Vec<_> = followers.iter().map(|entry| (&entry.item.output, entry.path.as_str())).collect();
         let mut report = |p: &effectcraft_export::Progress| progress(p.done, p.total);
-        let result = effectcraft_engine::render::passes::block_on(effectcraft_export::export_av1_fanout(&j, &targets, &mut report));
+        let result = if j.output.format == OutputFormat::WebM {
+            effectcraft_engine::render::passes::block_on(effectcraft_export::export_av1_ladder(&j, &targets, &mut report))
+        } else {
+            effectcraft_engine::render::passes::block_on(effectcraft_export::export_av1_fanout(&j, &targets, &mut report))
+        };
         Some(result.map_err(export_error).map(|(leader, stages)| {
             let pending = stages
                 .into_iter()

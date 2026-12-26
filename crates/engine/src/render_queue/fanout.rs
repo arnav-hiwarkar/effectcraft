@@ -28,13 +28,18 @@ pub(super) fn enabled(work: &Work) -> bool {
 /// A separate opt-in from disk history. A single live draw supplies every
 /// video track, so no later read is accepted as proof of an earlier picture.
 pub(super) struct Stages {
-    enabled: bool,
+    packets: bool,
+    ladder: bool,
     pending: VecDeque<Publication>,
 }
 
 impl Stages {
     pub(super) fn new() -> Self {
-        Self { enabled: std::env::var("EFFECTCRAFT_AV1_FANOUT").is_ok_and(|v| v == "1"), pending: VecDeque::new() }
+        Self {
+            packets: std::env::var("EFFECTCRAFT_AV1_FANOUT").is_ok_and(|v| v == "1"),
+            ladder: std::env::var("EFFECTCRAFT_AV1_LADDER").is_ok_and(|v| v == "1"),
+            pending: VecDeque::new(),
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -48,9 +53,6 @@ impl Stages {
         remaining: &[PlannedOutput],
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> Option<Result<ExportResult, String>> {
-        if !self.enabled {
-            return None;
-        }
         if let Some(publish) = self.pending.pop_front() {
             let total = job.item.settings.frame_count(job.project.comp(job.item.comp)?);
             if !progress(0, total) || !progress(total, total) {
@@ -62,7 +64,18 @@ impl Stages {
             }
             return Some(result);
         }
-        if !job.strict_footage || job.kept.is_some() || job.accel.is_some() || job.storage.is_some() || !job.project.render_prefs.overflow_folders.is_empty() {
+        let enabled = match job.item.output.format {
+            OutputFormat::Av1 => self.packets,
+            OutputFormat::WebM => self.ladder && job.item.output.webm_codec == WebmVideoCodec::Av1,
+            _ => false,
+        };
+        if !enabled
+            || !job.strict_footage
+            || job.kept.is_some()
+            || job.accel.is_some()
+            || job.storage.is_some()
+            || !job.project.render_prefs.overflow_folders.is_empty()
+        {
             return None;
         }
         let followers = companions(remaining);
@@ -81,11 +94,11 @@ impl Stages {
 fn companions(outputs: &[PlannedOutput]) -> &[PlannedOutput] {
     let Some((first, rest)) = outputs.split_first() else { return &[] };
     let item = &first.item;
-    if first.segment != 1 || item.output.format != OutputFormat::Av1 || item.settings.skip_existing || item.log != RenderLog::ErrorsOnly {
+    if first.segment != 1 || item.settings.skip_existing || item.log != RenderLog::ErrorsOnly {
         return &[];
     }
     let mut count = 0;
-    for (index, next) in rest.iter().enumerate() {
+    for (index, next) in rest.iter().take(15).enumerate() {
         if first.module.checked_add(index + 1) != Some(next.module)
             || next.segment != 1
             || rest.get(index + 1).is_some_and(|after| after.module == next.module)
@@ -125,7 +138,8 @@ fn generated_video(project: &Project, root: ItemId) -> bool {
                 let Node::Group(group) = node else { return false };
                 let GroupKind::Effect { effect } = &group.kind else { return false };
                 // In particular, a spectrum or waveform can make sound visible.
-                let builtin_audio = effectcraft_project::is_audio_effect(effect) && effectcraft_effects::registry().iter().any(|spec| spec.id == effect.as_str());
+                let builtin_audio =
+                    effectcraft_project::is_audio_effect(effect) && effectcraft_effects::registry().iter().any(|spec| spec.id == effect.as_str());
                 if effect != "ec.blur.fastbox" && !builtin_audio {
                     return false;
                 }
