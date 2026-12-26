@@ -800,8 +800,8 @@ pub struct GpuContext {
     pool: Arc<Mutex<Pool>>,
     /// CPU ↔ GPU traffic (diagnostics: `bench --gpu`).
     pub(crate) transfers: Transfers,
-    /// The planes last started and the thread that did ([`GpuContext::drain_ahead`]).
-    pub(crate) ahead: Mutex<Option<(std::thread::ThreadId, wgpu::SubmissionIndex)>>,
+    /// Whether the planes last started are made ([`GpuContext::drain_ahead`]).
+    pub(crate) ahead: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// Readback staging buffers by size.
     staging: Mutex<HashMap<u64, Vec<wgpu::Buffer>>>,
     /// Transparent read-only images by size (see [`Enc::zeros`]).
@@ -1219,9 +1219,23 @@ impl GpuContext {
         crate::readback::failure_notifier(&self.readbacks)
     }
 
-    /// Maximum time a blocking poll holds `poll_lock` in one slice so concurrent readbacks are not
-    /// starved behind a long `mem_gate` or readback wait.
-    const POLL_SLICE: std::time::Duration = std::time::Duration::from_millis(20);
+    /// The longest pause between two looks at the device while waiting for it.
+    const POLL_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
+
+    /// Pause before looking at the device again after `waited`: an eighth of it, so a wait is late
+    /// by little, up to [`Self::POLL_PAUSE`].
+    ///
+    /// Waits look (`PollType::Poll`) and pause instead of using `PollType::Wait` with a short
+    /// timeout: one that times out while another thread submits can panic in wgpu 30 ("If the queue
+    /// is empty, the current submission index ..."), because that submit may clear the finished
+    /// work between the timed wait's look at the fence and its look at the queue. The panic retires
+    /// the context, so every later frame renders on the CPU.
+    fn pause(waited: std::time::Duration) {
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::sleep((waited / 8).clamp(std::time::Duration::from_micros(20), Self::POLL_PAUSE));
+        #[cfg(target_arch = "wasm32")]
+        let _ = waited;
+    }
 
     /// All device polling routes through this failure bridge.
     pub(crate) fn poll_readbacks(&self, kind: wgpu::PollType) -> Result<wgpu::PollStatus, String> {
@@ -1245,41 +1259,38 @@ impl GpuContext {
         })
     }
 
-    /// Waits on `submission_index` up to `timeout` in [`Self::POLL_SLICE`] increments so wgpu
-    /// frees resources dropped before that submission without holding `poll_lock` for seconds at a
-    /// time. A timeout simply moves on without retiring the context or its readbacks; any other
-    /// poll error retires the readbacks through the failure path.
-    fn poll_wait(&self, submission_index: wgpu::SubmissionIndex, timeout: std::time::Duration) {
-        if self.readbacks.check().is_err() {
-            return;
+    /// Waits up to `timeout` for the work submitted so far, so wgpu frees resources dropped before,
+    /// without holding `poll_lock` while it waits ([`Self::pause`]). A timeout simply moves on
+    /// without retiring the context or its readbacks; a poll error retires the readbacks through
+    /// the failure path.
+    fn poll_wait(&self, timeout: std::time::Duration) {
+        if let Some(done) = self.work_done() {
+            self.poll_until(&done, timeout);
         }
-        let deadline = web_time::Instant::now() + timeout;
-        loop {
-            let remaining = deadline.saturating_duration_since(web_time::Instant::now());
-            let slice = remaining.min(Self::POLL_SLICE);
-            let res = {
-                let _guard = self.poll_lock.lock().unwrap_or_else(|e| e.into_inner());
-                match self
-                    .readbacks
-                    .run_device(|| self.device.poll(wgpu::PollType::Wait { submission_index: Some(submission_index.clone()), timeout: Some(slice) }))
-                {
-                    Ok(result) => result,
-                    Err(_) => return,
-                }
-            };
-            let done = match res {
-                Ok(_) => true,
-                Err(wgpu::PollError::Timeout) => false,
-                Err(e) => {
-                    let error = format!("GPU poll wait: {e}");
-                    self.readbacks.retire(error.clone());
-                    log::error!("{error}");
-                    true
-                }
-            };
-            if done || remaining <= slice {
-                break;
+    }
+
+    /// A flag that turns true once the work submitted so far is done and the device was polled.
+    /// `None`: the context is retired.
+    pub(crate) fn work_done(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let set = done.clone();
+        self.readbacks.run_device(|| self.queue.on_submitted_work_done(move || set.store(true, std::sync::atomic::Ordering::Release))).ok()?;
+        Some(done)
+    }
+
+    /// [`Self::poll_wait`] for the work of a [`Self::work_done`] flag.
+    fn poll_until(&self, done: &std::sync::atomic::AtomicBool, timeout: std::time::Duration) {
+        let start = web_time::Instant::now();
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            match self.poll_readbacks(wgpu::PollType::Poll) {
+                Ok(wgpu::PollStatus::QueueEmpty) | Err(_) => return,
+                Ok(_) => {}
             }
+            let waited = start.elapsed();
+            if waited >= timeout {
+                return;
+            }
+            Self::pause(waited);
         }
     }
 
@@ -1376,77 +1387,32 @@ impl GpuContext {
         });
     }
 
-    /// A bounded native readback: polling and receiving share one deadline, started once
-    /// `poll_lock` is first acquired and polled in [`Self::POLL_SLICE`] slices so lock contention
-    /// never consumes the readback deadline or holds the mutex across the whole timeout.
+    /// A bounded native readback of a whole buffer ([`Self::read_mapped`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn read_buffer(&self, buffer: &wgpu::Buffer, row: usize, stride: usize, height: usize) -> Result<Vec<u8>, String> {
-        self.read_buffer_after(buffer, None, row, stride, height)
-    }
-
-    /// [`Self::read_buffer`] waiting only for `submission` (the one that wrote `buffer`), not
-    /// for every submission so far: another frame's GPU work submitted meanwhile doesn't hold
-    /// this readback up (#3335). `None`: wait for all submitted work.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn read_buffer_after(
-        &self,
-        buffer: &wgpu::Buffer,
-        submission: Option<wgpu::SubmissionIndex>,
-        row: usize,
-        stride: usize,
-        height: usize,
-    ) -> Result<Vec<u8>, String> {
         self.drain_ahead();
-        self.read_mapped(buffer, submission, |view| crate::readback::packed(view, row, stride, height))
+        self.read_mapped(buffer, |view| crate::readback::packed(view, row, stride, height))
     }
 
-    /// Wait for the planes this thread started and has not waited for ([`crate::yuv::start`]): a
+    /// Wait for the planes started before, if they are still being made ([`crate::yuv::start`]): a
     /// readback in the middle of the next frame has the deadline to itself, not what the frame
     /// before it leaves of it.
-    pub(crate) fn drain_ahead(&self) {
-        let mine = {
-            let mut ahead = self.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            ahead.take_if(|(thread, _)| *thread == std::thread::current().id())
-        };
-        if let Some((_, submission)) = mine {
-            self.poll_wait(submission, crate::readback::TIMEOUT);
+    fn drain_ahead(&self) {
+        let ahead = self.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some(done) = ahead {
+            self.poll_until(&done, crate::readback::TIMEOUT);
         }
     }
 
-    /// Map `buffer`, wait for the mapping (only for `submission` when given) and hand the
+    /// Map `buffer`, wait for the mapping (which needs only the work that wrote
+    /// `buffer`: other frames' work submitted meanwhile doesn't hold it up, #3335) and hand the
     /// mapped bytes to `read`, on this thread, before unmapping: `read` copies the rows
     /// straight into their destination, once (#3335). The copy happens outside `poll_lock`, so
     /// it doesn't hold up other threads' readbacks the way copying inside the map callback
     /// (which runs during a device poll) would.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn read_mapped<R>(
-        &self,
-        buffer: &wgpu::Buffer,
-        submission: Option<wgpu::SubmissionIndex>,
-        read: impl FnOnce(&[u8]) -> Result<R, String>,
-    ) -> Result<R, String> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let ticket = self.readbacks.start(move |r| {
-            let _ = tx.send(r);
-        })?;
-        if !ticket.active() {
-            return Err("GPU readback cancelled".into());
-        }
-        // Mapped: the waiting thread reads the rows and unmaps (an empty vector = mapped).
-        let mapping = map_for_read(buffer, ticket, |_, _| Ok(Vec::new()));
-        // A timeout can cancel a pending map while its callback is being dispatched. The shared
-        // guard makes sure the callback and waiter cannot both unmap the same buffer.
-        let fail = |e: String| {
-            mapping.unmap(|| buffer.unmap());
-            e
-        };
-        self.wait_mapped(&rx, submission).map_err(fail)?.map_err(fail)?;
-        let result = {
-            let view = buffer.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}"));
-            view.and_then(|view| read(&view))
-        };
-        mapping.unmap(|| buffer.unmap());
-        result
+    pub(crate) fn read_mapped<R>(&self, buffer: &wgpu::Buffer, read: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
+        self.read_queued(self.queue_map(buffer, Arc::new(()))?, read)
     }
 
     /// Start mapping now. The independent queue callback pins the reservation even if
@@ -1466,9 +1432,9 @@ impl GpuContext {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn read_queued<R>(&self, map: QueuedMap, submission: wgpu::SubmissionIndex, read: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
+    pub(crate) fn read_queued<R>(&self, map: QueuedMap, read: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
         map.ticket.begin_wait();
-        self.wait_mapped(&map.rx, Some(submission))??;
+        self.wait_mapped(&map.rx)??;
         self.check_health()?;
         let view = map.buffer.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}"))?;
         read(&view)
@@ -1480,38 +1446,28 @@ impl GpuContext {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn read_queued<R>(
-        &self,
-        _map: QueuedMap,
-        _submission: wgpu::SubmissionIndex,
-        _read: impl FnOnce(&[u8]) -> Result<R, String>,
-    ) -> Result<R, String> {
+    pub(crate) fn read_queued<R>(&self, _map: QueuedMap, _read: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
         Err("synchronous GPU readback is unavailable in the browser".into())
     }
 
-    /// Poll until `rx` reports the mapping (see [`Self::read_mapped`]): polling and receiving
-    /// share one deadline, started once `poll_lock` is first acquired and polled in
-    /// [`Self::POLL_SLICE`] slices so lock contention never consumes the readback deadline or
-    /// holds the mutex across the whole timeout. While another thread holds `poll_lock` it is
+    /// Poll until `rx` reports the mapping (see [`Self::read_mapped`]), pausing in between
+    /// ([`Self::pause`]) without `poll_lock`. The deadline starts once `poll_lock` is first
+    /// acquired, so lock contention never consumes it. While another thread holds `poll_lock` it is
     /// polling the device, which delivers this mapping too: wait for it instead of queueing.
     #[cfg(not(target_arch = "wasm32"))]
-    fn wait_mapped(
-        &self,
-        rx: &std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
-        submission: Option<wgpu::SubmissionIndex>,
-    ) -> Result<Result<Vec<u8>, String>, String> {
-        let mut deadline = None;
+    fn wait_mapped(&self, rx: &std::sync::mpsc::Receiver<Result<Vec<u8>, String>>) -> Result<Result<Vec<u8>, String>, String> {
+        let mut start = None;
         loop {
             self.readbacks.check()?;
             if let Ok(result) = rx.try_recv() {
                 return Ok(result);
             }
-            let (remaining, slice, poll_res) = {
+            let start = {
                 let _guard = match self.poll_lock.try_lock() {
                     Ok(g) => g,
                     Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
                     Err(std::sync::TryLockError::WouldBlock) => {
-                        match rx.recv_timeout(std::time::Duration::from_millis(1)) {
+                        match rx.recv_timeout(Self::POLL_PAUSE) {
                             Ok(result) => return Ok(result),
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                             Err(e) => return Err(format!("GPU readback completion channel: {e}")),
@@ -1521,41 +1477,26 @@ impl GpuContext {
                     }
                 };
                 self.readbacks.check()?;
-                let d = *deadline.get_or_insert_with(|| std::time::Instant::now() + crate::readback::TIMEOUT);
-                let remaining = d.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    (remaining, std::time::Duration::ZERO, Ok(wgpu::PollStatus::Poll))
-                } else {
-                    let slice = remaining.min(Self::POLL_SLICE);
-                    let res =
-                        self.readbacks.run_device(|| self.device.poll(wgpu::PollType::Wait { submission_index: submission.clone(), timeout: Some(slice) }))?;
-                    (remaining, slice, res)
-                }
-            };
-            if let Ok(result) = rx.try_recv() {
-                return Ok(result);
-            }
-            if remaining.is_zero() {
-                let error = "GPU readback receive timed out; context retired".to_string();
-                self.readbacks.retire(error.clone());
-                return Err(error);
-            }
-            match poll_res {
-                Ok(_) => {}
-                Err(wgpu::PollError::Timeout) if remaining > slice => {}
-                Err(e) => {
+                let start = *start.get_or_insert_with(std::time::Instant::now);
+                if let Err(e) = self.readbacks.run_device(|| self.device.poll(wgpu::PollType::Poll))? {
                     let error = format!("GPU readback poll: {e}");
                     self.readbacks.retire(error.clone());
                     log::error!("{error}");
                     return Err(error);
                 }
+                start
+            };
+            if let Ok(result) = rx.try_recv() {
+                return Ok(result);
             }
-            // The callback may be running on another thread that polled the same device.
-            match rx.recv_timeout(remaining.min(std::time::Duration::from_millis(1))) {
-                Ok(result) => return Ok(result),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(e) => return Err(format!("GPU readback completion channel: {e}")),
+            let waited = start.elapsed();
+            if waited >= crate::readback::TIMEOUT {
+                let error = "GPU readback receive timed out; context retired".to_string();
+                self.readbacks.retire(error.clone());
+                return Err(error);
             }
+            // The callback may also be running on another thread that polled the same device.
+            Self::pause(waited);
         }
     }
 
@@ -1565,24 +1506,7 @@ impl GpuContext {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn read_buffer_after(
-        &self,
-        _buffer: &wgpu::Buffer,
-        _submission: Option<wgpu::SubmissionIndex>,
-        _row: usize,
-        _stride: usize,
-        _height: usize,
-    ) -> Result<Vec<u8>, String> {
-        Err("synchronous GPU readback is unavailable in the browser".into())
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn read_mapped<R>(
-        &self,
-        _buffer: &wgpu::Buffer,
-        _submission: Option<wgpu::SubmissionIndex>,
-        _read: impl FnOnce(&[u8]) -> Result<R, String>,
-    ) -> Result<R, String> {
+    pub(crate) fn read_mapped<R>(&self, _buffer: &wgpu::Buffer, _read: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
         Err("synchronous GPU readback is unavailable in the browser".into())
     }
 
@@ -1926,8 +1850,10 @@ impl GpuContext {
         let before = self.pool.lock().map(|mut p| p.frame_end()).unwrap_or_default();
         if before > 0 {
             // A work-done callback waits for a submission; an empty one closes the wait.
-            let Ok(index) = self.readbacks.run_device(|| self.queue.submit([])) else { return };
-            self.poll_wait(index, crate::readback::TIMEOUT);
+            if self.readbacks.run_device(|| self.queue.submit([])).is_err() {
+                return;
+            }
+            self.poll_wait(crate::readback::TIMEOUT);
             if let Ok(mut p) = self.pool.lock() {
                 p.waited(before);
             }
@@ -2437,7 +2363,8 @@ impl<'g> Enc<'g> {
         dst
     }
 
-    /// The last submission of this encoder's work (what a readback after it waits for).
+    /// The last submission of this encoder's work.
+    #[cfg(test)]
     pub(crate) fn last_submission(&self) -> Option<wgpu::SubmissionIndex> {
         self.last_submit.clone()
     }
@@ -2486,14 +2413,10 @@ impl<'g> Enc<'g> {
         if let Ok(mut p) = self.g.pool.lock() {
             p.flush_owned(self.owner);
         }
-        let idx = match self.last_submit.take() {
-            Some(idx) => idx,
-            None => {
-                let Ok(idx) = self.g.readbacks.run_device(|| self.g.queue.submit([])) else { return };
-                idx
-            }
-        };
-        self.g.poll_wait(idx, self.g.memcap.wait_timeout());
+        if self.last_submit.take().is_none() && self.g.readbacks.run_device(|| self.g.queue.submit([])).is_err() {
+            return;
+        }
+        self.g.poll_wait(self.g.memcap.wait_timeout());
         self.g.memcap.record_wait(self.g.allocated_bytes(), self.g.kept_bytes(self.owner, None));
     }
 
@@ -2582,11 +2505,7 @@ impl<'g> Enc<'g> {
         );
         self.submit();
         self.g.drain_ahead();
-        let out = self
-            .g
-            .read_mapped(&buf, self.last_submit.clone(), |view| read(view, row, padded as usize, h as usize))
-            .map_err(|e| log::error!("gpu texture readback: {e}"))
-            .ok()?;
+        let out = self.g.read_mapped(&buf, |view| read(view, row, padded as usize, h as usize)).map_err(|e| log::error!("gpu texture readback: {e}")).ok()?;
         // Keep a few staging buffers per size (frames read back at the same size every time).
         // Layers whose bounds change every frame read back at a new size each time: drop the
         // other sizes once over budget, or mapped host memory grows for the whole render (#2081).

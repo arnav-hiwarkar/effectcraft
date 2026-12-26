@@ -419,6 +419,10 @@ impl Accelerator for Gpu {
         img
     }
 
+    fn yuv420_slots(&self, w: u32, h: u32, to: Yuv420, budget: u64) -> usize {
+        yuv::Layout::new(w, h, to, &self.ctx.device.limits()).map_or(0, |l| l.slots(budget))
+    }
+
     fn comp_frame_yuv420(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], to: Yuv420) -> Option<Pending420<'_>> {
         self.ctx.check_health().ok()?;
         // The encoder expects the full frame dimensions, including both chroma planes.

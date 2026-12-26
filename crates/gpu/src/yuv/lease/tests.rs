@@ -35,8 +35,8 @@ fn read_result(g: &Gpu, result: &wgpu::Buffer) -> Vec<u8> {
     });
     let mut enc = g.device().create_command_encoder(&Default::default());
     enc.copy_buffer_to_buffer(result, 0, &staging, 0, size);
-    let submission = g.ctx.submit_counted(enc, 1);
-    g.ctx.read_buffer_after(&staging, Some(submission), size as usize, size as usize, 1).unwrap()
+    g.ctx.submit_counted(enc, 1);
+    g.ctx.read_buffer(&staging, size as usize, size as usize, 1).unwrap()
 }
 
 fn finish(g: &Gpu, ticket: &mut PackedSubmission<'_>) -> wgpu::Buffer {

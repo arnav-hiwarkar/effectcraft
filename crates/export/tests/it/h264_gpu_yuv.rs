@@ -206,7 +206,8 @@ fn every_420_encoder_takes_the_accelerators_planes() {
         om
     };
     use {CodecProfile as P, OutputFormat as F, WebmVideoCodec as W};
-    // Enough threads for batches of more than two frames wherever the machine runs it.
+    // Enough threads for batches of more than two frames wherever the machine runs it, and the same
+    // WebM clusters for both files.
     let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
     for (name, om, codes) in [
         ("hevc8.mp4", of(F::Hevc, P::Main, W::Vp9, Channels::Rgb), Some(Codes420::Eight)),
@@ -221,7 +222,7 @@ fn every_420_encoder_takes_the_accelerators_planes() {
         p.comp_mut(cid).unwrap().width = side;
         let yuv = Fake::new(true, false, usize::MAX);
         let a = pool.install(|| run_as(&p, cid, Some(&yuv), &s, &om, &d.join(name)));
-        let c = run_as(&p, cid, None, &s, &om, &d.join(format!("cpu-{name}")));
+        let c = pool.install(|| run_as(&p, cid, None, &s, &om, &d.join(format!("cpu-{name}"))));
         assert!(a == c, "{name}: the files differ");
         assert_eq!(*yuv.asked.lock().unwrap(), codes.map(Yuv420::from), "{name}");
         assert_eq!(yuv.frame_ends.load(Ordering::SeqCst), 6, "{name}: every frame ends once");
@@ -259,6 +260,32 @@ fn frames_after_the_accelerator_stops_render_on_the_cpu() {
     assert_eq!(stops.yuv_frames.load(Ordering::SeqCst), 1, "planes only until the stop");
     assert!(stops.most_after_stop.load(Ordering::SeqCst) > 1, "frames after the stop rendered one at a time");
     assert!(a == c);
+}
+
+/// The first batch settles the renderer, then one frame leads the encoder. Lose
+/// the device while filling the ring, with another batch still to render.
+#[test]
+fn mp4_survives_device_loss_during_streaming_and_drains_the_short_tail() {
+    let d = out_dir("gpu-yuv-stream-stop");
+    let (mut p, cid) = project();
+    let comp = p.comp_mut(cid).unwrap();
+    comp.duration = comp.frame_rate.tick_of(15);
+    comp.layers[0].in_point = comp.frame_rate.tick_of(6);
+    comp.layers[0].out_point = comp.frame_rate.tick_of(11);
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let cpu = pool.install(|| run(&p, cid, None, &settings, &d.join("cpu.mp4")));
+    for stop in [7, usize::MAX] {
+        let accel = Fake::new(true, false, stop);
+        let file = pool.install(|| run(&p, cid, Some(&accel), &settings, &d.join(format!("{stop}.mp4"))));
+        assert!(file == cpu, "frames shifted across the handoff at {stop}");
+        assert_eq!(accel.frame_ends.load(Ordering::SeqCst), 15);
+        assert_eq!(accel.pending.load(Ordering::SeqCst), 0);
+        assert_eq!(accel.yuv_frames.load(Ordering::SeqCst), stop.min(15));
+        if stop < 15 {
+            assert!(accel.most_after_stop.load(Ordering::SeqCst) > 1);
+        }
+    }
 }
 
 #[test]

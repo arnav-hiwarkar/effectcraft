@@ -1063,6 +1063,14 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let producer = priors::Producer::new(job, comp, (w, h));
     let mut repeats = Repeats::new(fmt, job.project.settings.bit_depth, job.options.strict_footage, rayon::current_num_threads());
     repeats.producer = producer.as_ref();
+    // Only a dedicated encode pool can wait for maps. Never cross a replay
+    // boundary, or use this handoff for a job that must retain input read logs.
+    let streaming = || match input {
+        Input::Yuv420(to)
+            if brand == Brand::Mp4 && channels == Channels::Rgb && job.options.kept.is_none()
+                && window.frames > 1 && job.stream_planes(beside, comp, (w, h)) => Some(to),
+        _ => None,
+    };
     // Single-stream encoders overlap each batch with the next render.
     let first_end = window.movie_end(0, run_end);
     let cq = |enc: &mut Box<dyn VideoEncoder + '_>, px: &Pixels, k| priors::submit(producer.as_ref(), enc.as_mut(), px, k).map(gop_packets);
@@ -1073,7 +1081,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         (packets.into_iter().flatten().collect(), Vec::new(), None)
     } else {
         let mut first: Vec<Arc<Pixels>> = batch_frames((0..first_end).collect()).await;
-        let next_end = window.movie_end(first_end, run_end);
+        let next_end = if streaming().is_some() { first_end } else { window.movie_end(first_end, run_end) };
         let cap = encode_cap();
         let (pending, ready) = job
             .beside(beside, next_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
@@ -1252,8 +1260,36 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                 job.timed(Stage::Write, || write_video(&mut mux, &ps, end, &mut capture))?;
             }
             audio_after(&mut mux, end, &mut cursor)?;
+        } else if ready.is_empty() && let Some(to) = streaming() {
+            // A one-picture handoff releases each CPU copy as soon as the encoder
+            // accepts it. Dropping either endpoint releases its blocked peer.
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Arc<Pixels>)>(1);
+            let held = &held;
+            let produce = async move {
+                let frames = (i..end).collect::<Vec<_>>();
+                job.send_planes(comp, &frames, held, (w, h), to, |k, picture| tx.send((k, picture)).is_ok())
+            };
+            let (encoded_end, rendered) = job.beside(beside, produce, || -> Result<u64> {
+                let mut next = i;
+                for (k, picture) in rx {
+                    if k != next || k >= end {
+                        return Err(enc("out-of-order packed frame"));
+                    }
+                    let packets = job.timed(Stage::Encode, || priors::submit(producer.as_ref(), gops.first().as_mut(), &picture, k))?;
+                    next += 1;
+                    job.timed(Stage::Write, || write_video(&mut mux, &packets, next, &mut capture))?;
+                }
+                Ok(next)
+            }).await?;
+            let written = encoded_end?;
+            rendered?;
+            if written != end {
+                return Err(enc("incomplete packed frame batch"));
+            }
+            audio_after(&mut mux, end, &mut cursor)?;
+            st.advance(end - i)?;
         } else {
-            let next_end = window.movie_end(end, run_end);
+            let next_end = if streaming().is_some() { end } else { window.movie_end(end, run_end) };
             if ready.is_empty() {
                 ready = batch_frames((i..end).collect()).await;
             }

@@ -88,6 +88,12 @@ pub trait Accelerator: Send + Sync {
     /// Render a top-level comp frame (what [`Renderer::comp_frame`] returns). `None` = not
     /// handled (the CPU renders it).
     fn comp_frame(&self, r: &Renderer, comp: ItemId, t: Tick) -> Option<Image>;
+    /// How many pending 4:2:0 frames fit in `budget` bytes of device buffers.
+    /// Callers can always try a single frame and fall back if it is declined.
+    /// Without memory reporting (`u64::MAX`), preserve the existing one-frame lookahead.
+    fn yuv420_slots(&self, _w: u32, _h: u32, _to: Yuv420, budget: u64) -> usize {
+        if budget == u64::MAX { 2 } else { 1 }
+    }
     /// Start a top-level comp frame like [`Self::comp_frame`], composited over `bg` and converted
     /// to an encoder's 4:2:0 planes (`to.over`). Every code is within one level of the CPU
     /// conversion of the same frame, or four at 10 bits, where one 8-bit step of a colour is that

@@ -106,6 +106,12 @@ impl Layout {
         y + 2 * c
     }
 
+    /// Storage, staging and the per-slot conversion parameters must all fit.
+    pub(crate) fn slots(self, budget: u64) -> usize {
+        let bytes = self.size().saturating_mul(2).saturating_add(32);
+        (budget.min(POOL_BYTES) / bytes).min(SLOTS as u64) as usize
+    }
+
     /// The planes in `view` without their padding, copied once.
     fn read<T: bytemuck::Pod>(self, view: &[u8]) -> Result<Planes<T>, String> {
         let (y, c) = self.planes();
@@ -256,7 +262,6 @@ pub(crate) struct Pending<'a> {
     staging: wgpu::Buffer,
     queued: Option<(crate::context::QueuedMap, Slot<'a>, Output)>,
     layout: Layout,
-    submission: wgpu::SubmissionIndex,
 }
 
 impl Pending<'_> {
@@ -266,8 +271,8 @@ impl Pending<'_> {
         let read = |view: &[u8]| Ok(if l.sample == 2 { Frame420::Bits10(l.read(view)?) } else { Frame420::Bits8(l.read(view)?) });
         g.transfers.count(false, l.size() as usize);
         let (result, reuse) = match self.queued {
-            Some((map, slot, output)) => (g.read_queued(map, self.submission, read), Some((slot, output))),
-            None => (g.read_mapped(&self.staging, Some(self.submission), read), None),
+            Some((map, slot, output)) => (g.read_queued(map, read), Some((slot, output))),
+            None => (g.read_mapped(&self.staging, read), None),
         };
         let planes = result.map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}")).ok()?;
         g.check_health().ok()?;
@@ -340,8 +345,9 @@ pub(crate) fn start<'a>(e: &mut Enc<'a>, yp: &'a YuvPipe, img: &GpuImage, bg: [f
     let staging = staging?;
     record(e, yp, img, layout, &output).copy_buffer_to_buffer(&output.storage, 0, &staging, 0, size);
     e.submit();
-    let submission = e.last_submission()?;
-    *g.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((std::thread::current().id(), submission.clone()));
+    e.last_submission()?;
+    let done = g.work_done()?;
+    *g.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done);
     let queued = if let Some(slot) = slot {
         let map = g.queue_map(&staging, Arc::clone(&slot.pin)).map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 map: {err}")).ok()?;
         Some((map, slot, output))
@@ -349,7 +355,7 @@ pub(crate) fn start<'a>(e: &mut Enc<'a>, yp: &'a YuvPipe, img: &GpuImage, bg: [f
         None
     };
     log::trace!(target: "effectcraft_gpu", "packed readback submitted: {size} bytes, queued={}, reused={reused}", queued.is_some());
-    Some(Pending { g, staging, queued, layout, submission })
+    Some(Pending { g, staging, queued, layout })
 }
 
 #[cfg(test)]
@@ -509,6 +515,55 @@ pub(crate) mod tests {
         assert!(yp.pool.lock().unwrap().free.is_empty());
         assert!(submit().is_none());
         assert!(g.ctx.check_health().unwrap_err().contains("lost during packed readback"));
+    }
+
+    #[test]
+    fn plane_slots_include_both_padded_buffers_and_shrink_at_8k() {
+        let ten = Yuv420::from(Codes420::Ten);
+        let layout = |w, h| Layout::new(w, h, ten, &wgpu::Limits::default()).unwrap();
+        let odd = layout(65, 33);
+        let pair = 2 * odd.size() + 32;
+        assert!(odd.slots(pair * 2 - 1) < odd.slots(pair * 2));
+        let uhd = layout(3840, 2160);
+        let large = layout(7680, 4320);
+        assert!(uhd.slots(u64::MAX) > large.slots(u64::MAX));
+        assert!(large.slots(u64::MAX) > 0);
+        assert!(large.slots(u64::MAX) as u64 * 2 * large.size() <= super::POOL_BYTES);
+    }
+
+    #[test]
+    fn yuv420_ring_reuses_only_finished_slots_and_survives_cancellation() {
+        let Some(g) = crate::tests::gpu() else { return };
+        let yp = super::YuvPipe::new(&g.ctx.device).unwrap();
+        let bg = [0.25, 0.5, 0.0];
+        for to in [Yuv420::from(Codes420::Eight), Yuv420::from(Codes420::Ten)] {
+            let layout = Layout::new(97, 61, to, &g.ctx.device.limits()).unwrap();
+            let submit = |seed| {
+                let img = noise(97, 61, seed);
+                let src = g.ctx.upload_image(&img).unwrap();
+                let p = super::start(&mut Enc::new(&g.ctx), &yp, &src, bg, to).unwrap();
+                (p, to.over(&img, bg))
+            };
+            let mut pending = std::collections::VecDeque::new();
+            for i in 0..layout.slots(u64::MAX) {
+                pending.push_back(submit(2 * i as u32 + 1));
+            }
+            assert!(super::Slot::reserve(&yp.pool, layout.size()).is_none(), "busy staging buffers cannot be overwritten");
+            let (first, want) = pending.pop_front().unwrap();
+            let first_buffer = first.staging.clone();
+            assert_parity(g, &first.finish().unwrap(), &want, 0.0005, "oldest");
+            let (next, want) = submit(49);
+            assert_eq!(next.staging, first_buffer);
+            pending.push_back((next, want));
+            drop(pending.pop_front().unwrap());
+            pending.push_back(submit(51));
+            yp.trim();
+            for (p, want) in pending {
+                assert_parity(g, &p.finish().unwrap(), &want, 0.0005, "after wrap");
+            }
+            assert_eq!(yp.bytes(), 0, "trimmed slots must not repopulate the pool");
+            assert!(g.ctx.check_health().is_ok());
+        }
     }
 
     #[test]
