@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use effectcraft_raster::yuv::{Frame420, Yuv420};
+use effectcraft_raster::yuv::{Frame420, Planes, Yuv420};
 use effectcraft_render::memory::MemoryHolder;
 
 use crate::encode::{Input, Pixels};
@@ -99,6 +99,13 @@ impl Pictures {
 
     pub(super) fn ready(&self) -> bool {
         self.ready.get() == Some(&true)
+    }
+
+    pub(super) fn reference(&self, k: u64) -> Option<&Planes<u8>> {
+        match self.frames.get(usize::try_from(k).ok()?)?.get()?.as_ref() {
+            Pixels::Yuv420(_, Frame420::Bits8(planes)) if self.ready() => Some(planes),
+            _ => None,
+        }
     }
 
     pub(crate) fn batch(&self, indices: &[u64]) -> Option<Vec<Arc<Pixels>>> {

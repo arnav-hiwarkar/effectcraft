@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use effectcraft_project::{FrameBlend, LayerSource};
 
-use super::{Cancellation, Event, Outcome, Pass, Publication, Run, Status, invalid, preflight};
+use super::audit::Review;
+use super::{Audit, Cancellation, Event, Outcome, Pass, Pictures, Publication, Run, Status, invalid, preflight};
 use crate::jnd::Class;
 use crate::plan::ExportPlan;
 use crate::render_queue::{H264Preset, OutputFormat, RateControlMode};
@@ -288,6 +289,7 @@ impl Run<'_> {
         previews: Vec<Pass<'_>>,
         delivery: Pass<'_>,
         mut ranking: Ranking<'_>,
+        audit: Option<Audit<'_>>,
         published: &mut Vec<Publication>,
     ) -> Result<(), Status> {
         let index = previews.len();
@@ -296,7 +298,7 @@ impl Run<'_> {
         let remaining = self.remaining(&delivery.job)?;
         if delivery.estimate <= remaining {
             // No preview planning, callbacks or directory probes on this path.
-            let receipt = self.export(index, delivery, &target, None, None).await?;
+            let receipt = self.export(index, delivery, &target, None, None, None).await?;
             return self.record(receipt, published, true);
         }
 
@@ -308,6 +310,11 @@ impl Run<'_> {
         let Some(layout) = layout(&delivery.job, ranking.shots, ranking.groups) else {
             return Err(Status::NotAdmitted { estimate: delivery.estimate, remaining: self.remaining(&delivery.job)? });
         };
+        if let Some(policy) = audit
+            && (policy.max_error.len() != ranking.shots.len() || crate::wants_audio(&delivery.job) || delivery.job.output.format != OutputFormat::H264)
+        {
+            return Err(Status::Invalid { index, error: invalid("audited previews require silent H.264 and one peak limit per shot") });
+        }
         let mut current = Reference { losses: ranking.shots.iter().map(|floor| floor.missing_loss).collect(), expires: None };
         let mut names = std::collections::HashSet::from([target.to_string_lossy().to_lowercase()]);
         let mut candidates = Vec::new();
@@ -316,6 +323,9 @@ impl Run<'_> {
                 continue;
             }
             let Some(setting) = variant(&pass.job, &delivery.job) else { continue };
+            if audit.is_some() && !Pictures::compatible(&pass.job, &delivery.job) {
+                continue;
+            }
             let destination = preflight(&pass, &delivery.job).map_err(|error| Status::Invalid { index, error })?;
             if !names.insert(destination.to_string_lossy().to_lowercase()) {
                 return Err(Status::Invalid { index, error: invalid("each movie needs a different destination") });
@@ -323,14 +333,33 @@ impl Run<'_> {
             candidates.push(Candidate { index, setting, pass, destination });
         }
 
+        let pictures = if let Some(policy) = audit {
+            let limit = candidates.iter().filter_map(|c| c.pass.job.options.cache_budget).fold(policy.cache_bytes, usize::min);
+            let cache = Pictures::new(&delivery.job, limit).ok_or_else(|| Status::Failed(invalid("no bounded reference cache for audited previews")))?;
+            Some(cache)
+        } else {
+            None
+        };
         loop {
             let score = self.choose(&candidates, &delivery, &mut ranking, &layout, &current, published)?;
             let Candidate { index, setting, mut pass, destination } = candidates.remove(score.slot);
             pass.estimate = score.cost();
             let expires = current.expires.map_or(score.expires, |limit| limit.min(score.expires));
-            let receipt = self.export(index, pass, &destination, Some(expires), None).await?;
+            let review = audit.map(|policy| Review {
+                floors: ranking.shots,
+                groups: ranking.groups,
+                budget: ranking.video,
+                limits: policy.max_error,
+                previous: published.last().map(|p| p.observations.as_slice()),
+            });
+            let receipt = self.export(index, pass, &destination, Some(expires), pictures.as_ref(), review).await?;
+            current = if audit.is_some() {
+                // A completed decode replaces the prediction, including its expiry.
+                Reference { losses: receipt.observations.iter().map(|o| o.loss).collect(), expires: None }
+            } else {
+                Reference { losses: score.losses, expires: Some(score.expires) }
+            };
             self.record(receipt, published, false)?;
-            current = Reference { losses: score.losses, expires: Some(score.expires) };
             // The same effective compressor under another name cannot improve
             // this movie, even if a later model would give it a different price.
             candidates.retain(|other| other.setting != setting);
@@ -361,10 +390,40 @@ pub async fn export_ranked_async<'a>(
     cancel: &Cancellation,
     notify: &mut dyn FnMut(Event<'_>) -> bool,
 ) -> Outcome {
+    schedule(previews, delivery, ranking, None, budget, cancel, notify).await
+}
+
+/// Like [export_ranked_async], with full staged decode before each preview
+/// publication. Direct delivery remains unchanged. Only silent generated CPU
+/// H.264 previews that fit the reference cache qualify. Supply shot losses
+/// and forecasts as total squared 8-bit Y, Cb and Cr sample errors. Include
+/// decode time in forecast overhead. Any failed audit stops the request and
+/// preserves earlier movies. The explicit peak limits require calibration.
+pub async fn export_audited_async<'a>(
+    previews: Vec<Pass<'a>>,
+    delivery: Pass<'a>,
+    ranking: Ranking<'_>,
+    audit: Audit<'_>,
+    budget: Duration,
+    cancel: &Cancellation,
+    notify: &mut dyn FnMut(Event<'_>) -> bool,
+) -> Outcome {
+    schedule(previews, delivery, ranking, Some(audit), budget, cancel, notify).await
+}
+
+async fn schedule<'a>(
+    previews: Vec<Pass<'a>>,
+    delivery: Pass<'a>,
+    ranking: Ranking<'_>,
+    audit: Option<Audit<'_>>,
+    budget: Duration,
+    cancel: &Cancellation,
+    notify: &mut dyn FnMut(Event<'_>) -> bool,
+) -> Outcome {
     let mut run = Run { start: Instant::now(), budget, cancel, notify };
     let delivery_index = previews.len();
     let mut published = Vec::new();
-    let status = match run.ranked(previews, delivery, ranking, &mut published).await {
+    let status = match run.ranked(previews, delivery, ranking, audit, &mut published).await {
         Ok(()) => Status::Delivered,
         Err(status) => status,
     };

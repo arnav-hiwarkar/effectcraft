@@ -176,7 +176,7 @@ fn cancelling_upgrade_at_final_progress_keeps_the_first_movie() -> std::io::Resu
 fn a_late_link_retains_its_receipt_without_fulfilling_delivery() {
     let mut published = Vec::new();
     let mut run = Run { start: Instant::now(), budget: WINDOW, cancel: &Cancellation::default(), notify: &mut |_| true };
-    let receipt = Publication { index: 0, report: Report::default(), shared_frames: 0, elapsed: WINDOW };
+    let receipt = Publication { index: 0, report: Report::default(), shared_frames: 0, observations: Vec::new(), elapsed: WINDOW };
     assert!(matches!(run.record(receipt, &mut published, true), Err(Status::Deadline)));
     assert!(!published.is_empty());
 }
