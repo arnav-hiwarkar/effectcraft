@@ -45,7 +45,7 @@ pub(super) fn plan<'a>(job: &Cx<'a>, setup: &MovieSetup<'_>) -> Option<Holds<'a>
     while start < total {
         let end = (start + group).min(total);
         let frames: Vec<_> = (start..end).collect();
-        let proof = crate::cert::ExactBatch::for_durations(job, &frames)?;
+        let proof = crate::cert::ExactBatch::for_private_track(job, &frames)?;
         if proof.slots.len() != frames.len() {
             return None;
         }

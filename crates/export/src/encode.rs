@@ -5,6 +5,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod aac_worker;
 mod even;
+#[cfg(not(target_arch = "wasm32"))]
+mod matched;
 mod period_packets;
 pub(crate) mod priors;
 mod rows;
@@ -1690,6 +1692,13 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     for try_external in [true, false] {
         check_movie_stop(job)?;
         let setup = prepare_movie(job, comp, w, h, st.total, try_external)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if companions.is_none()
+            && let Some(winner) = matched::select(job, comp, &setup).await
+        {
+            return winner.write(job, comp, st, setup);
+        }
+        check_movie_stop(job)?;
         let receipt = setup.external.as_ref().map(crate::hardware::Hardware::receipt);
         if let Some(movie) = &mut st.movie {
             movie.select(receipt.as_ref(), try_external);

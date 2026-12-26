@@ -521,7 +521,7 @@ pub(crate) struct ExactBatch {
 enum MovieProof {
     Planes,
     Splice,
-    Durations,
+    PrivateTrack,
 }
 
 impl ExactBatch {
@@ -539,10 +539,11 @@ impl ExactBatch {
         Self::for_movie(cx, previous, frames, MovieProof::Planes)
     }
 
-    /// The duration writer never captures or consumes CFR packets. Like a
-    /// splice, it mixes independent audio layers on the original clock.
-    pub(crate) fn for_durations(cx: &crate::Cx<'_>, frames: &[u64]) -> Option<Self> {
-        Self::for_movie(cx, None, frames, MovieProof::Durations)
+    /// A complete private track never captures or consumes persistent
+    /// packets. The writer checks the draw logs before using the pictures
+    /// and mixes independent audio layers on the original clock.
+    pub(crate) fn for_private_track(cx: &crate::Cx<'_>, frames: &[u64]) -> Option<Self> {
+        Self::for_movie(cx, None, frames, MovieProof::PrivateTrack)
     }
 
     pub(crate) fn for_splice(cx: &crate::Cx<'_>, frames: &[u64]) -> Option<Self> {
@@ -571,7 +572,7 @@ impl ExactBatch {
         let comp = job.project.comp(job.comp)?;
         // Only complete equal canvases survive the same fixed output resize.
         // Never scale an affine footprint, a hidden region or a splice proof.
-        let plan = if proof == MovieProof::Durations || (proof == MovieProof::Planes && job.output.resize.enabled) {
+        let plan = if proof == MovieProof::PrivateTrack || (proof == MovieProof::Planes && job.output.resize.enabled) {
             if cx.deferred()
                 || cx.frame_times.is_some()
                 || !(1..=MAX_LAYERS).contains(&comp.layers.len())
