@@ -26,10 +26,26 @@ pub(super) enum Work {
 
 pub(super) struct Patch {
     pub extent: Layout,
+    first_row: u32,
     pub params: [u8; 32],
     pub writes: u64,
     pub active: u64,
     pub loads: u64,
+}
+
+impl Patch {
+    /// The recycled staging buffer already has the same clean pixels as
+    /// storage. Three whole-row spans avoid a separate command per row.
+    /// Use the full image strides, including the last chroma word.
+    pub(super) fn bands(&self, full: Layout) -> [(u64, u64); 3] {
+        let (y, c) = full.planes();
+        let (row, chroma) = full.strides();
+        let first = u64::from(self.first_row);
+        let lines = u64::from(self.extent.h);
+        let start = first / 2 * u64::from(chroma);
+        let size = lines.div_ceil(2) * u64::from(chroma);
+        [(first * u64::from(row), lines * u64::from(row)), (y + start, size), (y + c + start, size)]
+    }
 }
 
 pub(super) fn plan(frame: Option<Arc<Frame>>, cached: Option<&Buffers>, kernel: &MovieKernel, target: Target) -> (Option<Packed>, Work) {
@@ -74,7 +90,7 @@ fn patch(kernel: &MovieKernel, target: Target, [left, top, right, bottom]: [u32;
     let cells = u64::from(w.div_ceil(2)) * u64::from(h.div_ceil(2));
     let active = (pixels + 2 * cells) * u64::from(l.sample);
     let loads = if codes == Codes420::EightMean { 4 * cells } else { pixels };
-    Some(Patch { extent, params, writes, active, loads })
+    Some(Patch { extent, first_row: y * 16, params, writes, active, loads })
 }
 
 #[cfg(test)]
@@ -124,7 +140,13 @@ mod tests {
             assert_eq!(c.finish().unwrap(), want[2]);
             let after = tiled.ctx.packed_movie_traffic();
             let writes = after.storage_writes - before.storage_writes;
-            assert!(writes > 0 && writes < after.map_bytes - before.map_bytes);
+            let mapped = after.map_bytes - before.map_bytes;
+            assert!(writes > 0 && writes < mapped);
+            let staged = after.staging_writes - before.staging_writes;
+            assert!(staged < mapped);
+            if !tiled.device().features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS) {
+                assert!(staged >= writes, "staged device missed the changed rows");
+            }
             // C→B has a nonzero origin in both axes. B's original mapping
             // must stay immutable throughout both partial dispatches.
             assert_eq!(submit(times[1]).finish().unwrap(), want[1]);

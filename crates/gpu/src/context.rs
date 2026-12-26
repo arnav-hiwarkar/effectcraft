@@ -2221,11 +2221,11 @@ impl<'g> Enc<'g> {
         self.steps(1)
     }
 
-    /// Keep a conversion and its reader in one command buffer. A batch split
-    /// between them would submit the write before installing the completion pin.
-    pub(crate) fn record_pair(&mut self, img: &GpuImage) -> &mut wgpu::CommandEncoder {
+    /// Keep a conversion and all its readers in one command buffer. A batch
+    /// split would submit the write before installing the completion pin.
+    pub(crate) fn record_conversion(&mut self, img: &GpuImage, readers: usize) -> &mut wgpu::CommandEncoder {
         self.uses(img);
-        self.steps(2)
+        self.steps(1 + readers)
     }
 
     /// The encoder, to record `n` more steps (passes or copies) on: within this module only,
