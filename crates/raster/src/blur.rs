@@ -219,10 +219,6 @@ const TILE: usize = 128;
 
 /// One separable pass of a sampled Gaussian (radius 3 sigma) along x or y.
 fn gauss_pass(img: &Image, sigma: f64, vertical: bool, repeat: bool) -> Image {
-    // Below 1e-3 the kernel is the identity in f64; tiny sigmas would also make 2σ² underflow to 0 (NaN taps).
-    if sigma.is_nan() || sigma <= 1e-3 || img.is_empty() {
-        return img.clone();
-    }
     let r = (sigma * 3.0).ceil() as i64;
     let mut k: Vec<f64> = (-r..=r).map(|i| (-((i * i) as f64) / (2.0 * sigma * sigma)).exp()).collect();
     let total: f64 = k.iter().sum();
@@ -294,7 +290,18 @@ fn gauss_pass(img: &Image, sigma: f64, vertical: bool, repeat: bool) -> Image {
 /// Gaussian blur as a true sampled kernel, continuous in sigma (for small sigmas, see
 /// [`gaussian_is_exact`]).
 pub fn gaussian_blur_exact(img: &Image, sigma_x: f64, sigma_y: f64, repeat: bool) -> Image {
-    gauss_pass(&gauss_pass(img, sigma_x, false, repeat), sigma_y, true, repeat)
+    if img.is_empty() {
+        return img.clone();
+    }
+    // Tiny sigmas are identity kernels in f64 and can underflow in 2σ².
+    // NaN also disables an axis. Avoid cloning an entire picture through
+    // an inactive pass when the other axis already produces owned pixels.
+    match (sigma_x > 1e-3, sigma_y > 1e-3) {
+        (false, false) => img.clone(),
+        (true, false) => gauss_pass(img, sigma_x, false, repeat),
+        (false, true) => gauss_pass(img, sigma_y, true, repeat),
+        (true, true) => gauss_pass(&gauss_pass(img, sigma_x, false, repeat), sigma_y, true, repeat),
+    }
 }
 
 /// Motion blur along `angle_deg` (0 = vertical in AE's Directional Blur, measured clockwise from
@@ -449,6 +456,25 @@ mod tests {
                         let bits = |i: &Image| i.data.iter().flat_map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
                         assert!(bits(&a) == bits(&b), "{w}×{h} sigma {sigma} vertical {vertical} repeat {repeat}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_sampled_axis_keeps_the_other_axis_and_its_edges_intact() {
+        let mut img = Image::new(131, 7);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let v = ((i * 47) % 1024) as f32 / 1023.0;
+            *p = [v, -v, 1.6 * v, v * 0.8];
+        }
+        let bits = |image: &Image| image.data.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
+        for repeat in [false, true] {
+            for idle in [0.0, f64::NAN, -1.0, 1e-3] {
+                assert_eq!(bits(&gaussian_blur_exact(&img, idle, idle, repeat)), bits(&img));
+                for (sx, sy, vertical) in [(idle, 2.7, true), (2.7, idle, false)] {
+                    let expected = gauss_pass_per_pixel(&img, 2.7, vertical, repeat);
+                    assert_eq!(bits(&gaussian_blur_exact(&img, sx, sy, repeat)), bits(&expected));
                 }
             }
         }
