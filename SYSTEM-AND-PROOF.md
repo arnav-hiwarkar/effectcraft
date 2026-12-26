@@ -169,3 +169,13 @@ All these paths are development source. No speed, quality or memory claim applie
 The [native hardware selector](docs/tessera/hardware.md) accepts ordered `--video-helper API=ABSOLUTE_PATH` arguments. It can reject an invalid configuration and try the next provider before submitting pictures. After submission the movie keeps its chosen encoder. The tree contains the VideoToolbox prototype. NVENC, AMF, QSV and VAAPI routes currently need separately installed protocol adapters. The helper trust, 8-bit input and quality limitations in the provider guide still apply.
 
 The [CPU tile certifier](docs/tessera/cert.md) can inspect a bounded range of opaque translated solids and supported pointwise effects. Its exact proofs end at the composited canvas. Consumers must separately establish conversion, chroma and encoder validity. A bounded colour difference can never authorize an exact copy.
+
+## Second development wave
+
+* [PNG period capture](docs/tessera/arena-png.md) uses `EFFECTCRAFT_PNG_CYCLE=1`. On an eligible cold 8-bit PNG sequence of repeated solid-layer motion it retains one complete period of compressed files in memory, then writes each remaining position through normal output handling. Missing entries resume ordinary rendering. The sequence still incurs every output write.
+* [Bounded CPU extraction](docs/tessera/extract.md) inside `EFFECTCRAFT_TESSERA_SINK=1` selects among equivalent crop, composite and packing programs. Unsupported geometry or precision retains the ordinary path.
+* [Encoder priors](docs/tessera/arena-1.md) now reach WebM and the hardware submission boundary. VP9 can convert one verified identical row pair. External jobs may decline suggestions without a second submission.
+* [Sparse conversion](docs/tessera/arena-3.md) defers a full picture copy until a converted Y, U or V sample changes. It grants no permission to bypass the codec.
+* [Direct NV12 and P010LE packing](docs/tessera/arena-4.md) writes into caller-owned pitched planes. This is a raster API. An opaque float canvas alone requires 16 bytes per pixel of logical input. With even dimensions, writing NV12 makes the minimum 17.5 bytes per pixel, or 19 for P010. Achieving 12–16 requires avoiding the intermediate float canvas or changing its representation.
+
+All counts and byte estimates in this section describe algorithms. There are no measurements of this combination.
