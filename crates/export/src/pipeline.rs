@@ -266,6 +266,7 @@ pub(crate) struct Held<T> {
     last: Mutex<Option<Last<T>>>,
     rects: DrawnRects,
     looks: Mutex<Looks>,
+    tally: Mutex<Tally>,
 }
 
 /// Batches looked at for frames that change in part. After some in which none did, only now and
@@ -296,9 +297,66 @@ struct Last<T> {
     picture: Arc<T>,
 }
 
+/// Bench only: what the frames of a job had to convert and copy (with `EC_DIRTY`).
+#[derive(Default)]
+pub(crate) struct Tally {
+    frames: u64,
+    held: u64,
+    parts: u64,
+    wholes: u64,
+    /// Pixels drawn and converted in parts and in whole frames, and those equal to the frame before.
+    part_px: u64,
+    part_same: u64,
+    whole_px: u64,
+    whole_same: u64,
+    /// Pixels in tiles (16, 64) of whole frames that are equal to the frame before as a whole.
+    whole_same16: u64,
+    whole_same64: u64,
+    part_same64: u64,
+    copied: u64,
+    patch_ns: u64,
+}
+
+/// Bench only: pixels of `a` equal to `b`, one by one and in equal tiles of 16 and 64.
+pub(crate) fn same_pixels<T: PartialEq>(a: &[T], b: &[T], w: usize, samples: usize) -> [u64; 3] {
+    let stride = w * samples;
+    let mut out = [0; 3];
+    for (y, (ra, rb)) in a.chunks(stride).zip(b.chunks(stride)).enumerate() {
+        out[0] += ra.chunks(samples).zip(rb.chunks(samples)).filter(|(a, b)| a == b).count() as u64;
+        for (n, size) in [(1, 16), (2, 64)] {
+            if y % size == 0 {
+                for x in (0..w).step_by(size) {
+                    let wide = size.min(w - x);
+                    let rows = |v: &'_ [T]| (y * stride, v.len());
+                    let (from, len) = rows(a);
+                    let high = size.min((len - from) / stride);
+                    let same = (0..high).all(|r| {
+                        let at = from + r * stride + x * samples;
+                        a[at..at + wide * samples] == b[at..at + wide * samples]
+                    });
+                    out[n] += if same { (wide * high) as u64 } else { 0 };
+                }
+            }
+        }
+    }
+    out
+}
+
+impl<T> Drop for Held<T> {
+    fn drop(&mut self) {
+        let t = self.tally.get_mut().unwrap();
+        if std::env::var_os("EC_DIRTY").is_some() {
+            eprintln!(
+                "DIRTY frames {} held {} parts {} wholes {} part_px {} part_same {} part_same64 {} whole_px {} whole_same {} whole_same16 {} whole_same64 {} copied {} patch_ms {:.1}",
+                t.frames, t.held, t.parts, t.wholes, t.part_px, t.part_same, t.part_same64, t.whole_px, t.whole_same, t.whole_same16, t.whole_same64, t.copied, t.patch_ns as f64 / 1e6
+            );
+        }
+    }
+}
+
 impl<T> Held<T> {
     pub fn new() -> Held<T> {
-        Held { last: Mutex::new(None), rects: DrawnRects::default(), looks: Mutex::default() }
+        Held { last: Mutex::new(None), rects: DrawnRects::default(), looks: Mutex::default(), tally: Mutex::default() }
     }
 }
 
@@ -306,6 +364,9 @@ impl<T> Held<T> {
 pub(crate) trait Picture: Send + Sync {
     /// This `w`-pixel wide frame with `rect` replaced by the RGBA pixels `part`.
     fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Self;
+    /// Bench only: [`same_pixels`] and the bytes of the frame.
+    fn same(&self, before: &Self, w: u32) -> [u64; 3];
+    fn size(&self) -> u64;
 }
 
 /// What [`Cx::shared`] drew of a frame: all of it, or the RGBA pixels of a rectangle.
@@ -324,6 +385,13 @@ pub(crate) fn patch<T: Copy>(frame: &mut [T], part: &[T], rect: PxRect, w: u32, 
 }
 
 impl Picture for Vec<u8> {
+    fn same(&self, before: &Self, w: u32) -> [u64; 3] {
+        same_pixels(self, before, w as usize, 4)
+    }
+    fn size(&self) -> u64 {
+        self.len() as u64
+    }
+    #[inline(never)]
     fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Self {
         let mut out = self.clone();
         patch(&mut out, part, rect, w, 4);
@@ -899,13 +967,44 @@ impl<'a> Cx<'a> {
         let mut last = before.map(|b| b.picture);
         let mut out = Vec::with_capacity(ks.len());
         for ((_, run), new) in runs.iter().zip(&new) {
+            let mut tally = held.tally.lock().unwrap();
+            tally.frames += run.len() as u64;
+            tally.held += run.len() as u64 - u64::from(*new != Damage::Nothing);
             if *new != Damage::Nothing {
+                let counts = std::env::var_os("EC_DIRTY").is_some();
+                let old = last.clone().filter(|_| counts);
+                let mut in_part = None;
                 last = match (drawn.next().flatten(), last) {
                     (Some(Drawn::Whole(picture)), _) => Some(Arc::new(picture)),
-                    (Some(Drawn::Part(rect, part)), Some(last)) => Some(Arc::new(last.patched(&part, rect, w))),
+                    (Some(Drawn::Part(rect, part)), Some(last)) => {
+                        let t = Instant::now();
+                        in_part = Some(u64::from(rect.x1 - rect.x0) * u64::from(rect.y1 - rect.y0));
+                        let out = Some(Arc::new(last.patched(&part, rect, w)));
+                        tally.patch_ns += t.elapsed().as_nanos() as u64;
+                        tally.copied += last.size();
+                        out
+                    }
                     _ => None,
                 };
+                let all = u64::from(w) * u64::from(h);
+                let same = match (&old, &last) {
+                    (Some(old), Some(new)) => new.same(old, w),
+                    _ => [0; 3],
+                };
+                if let Some(px) = in_part {
+                    tally.parts += 1;
+                    tally.part_px += px;
+                    tally.part_same += same[0].saturating_sub(all - px);
+                    tally.part_same64 += same[2].saturating_sub(all - px);
+                } else {
+                    tally.wholes += 1;
+                    tally.whole_px += all;
+                    tally.whole_same += same[0];
+                    tally.whole_same16 += same[1];
+                    tally.whole_same64 += same[2];
+                }
             }
+            drop(tally);
             out.extend(run.iter().filter_map(|_| last.clone()));
         }
         if let (Some(picture), Some(frame), Some((key, _))) = (last, ks.last(), runs.last()) {

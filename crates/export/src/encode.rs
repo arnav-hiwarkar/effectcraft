@@ -102,6 +102,23 @@ impl Pixels {
 }
 
 impl crate::pipeline::Picture for Pixels {
+    fn same(&self, before: &Self, w: u32) -> [u64; 3] {
+        use crate::pipeline::same_pixels;
+        match (self, before) {
+            (Pixels::Rgba(a), Pixels::Rgba(b)) => same_pixels(a, b, w as usize, 4),
+            (Pixels::Yuv420(_, Frame420::Bits8(a)), Pixels::Yuv420(_, Frame420::Bits8(b))) => same_pixels(&a.y, &b.y, w as usize, 1),
+            (Pixels::Yuv420(_, Frame420::Bits10(a)), Pixels::Yuv420(_, Frame420::Bits10(b))) => same_pixels(&a.y, &b.y, w as usize, 1),
+            _ => [0; 3],
+        }
+    }
+    fn size(&self) -> u64 {
+        match self {
+            Pixels::Rgba(v) => v.len() as u64,
+            Pixels::Yuv420(_, Frame420::Bits8(p)) => (p.y.len() + p.u.len() + p.v.len()) as u64,
+            Pixels::Yuv420(_, Frame420::Bits10(p)) => 2 * (p.y.len() + p.u.len() + p.v.len()) as u64,
+        }
+    }
+    #[inline(never)]
     fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Self {
         /// `frame` with `new` in place of `rect` (which covers whole chroma cells).
         fn planes<T: Copy>(frame: &Planes<T>, new: &Planes<T>, rect: PxRect, w: u32) -> Planes<T> {
