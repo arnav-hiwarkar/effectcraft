@@ -615,6 +615,11 @@ impl<'c, 'a> Stream<'c, 'a> {
         };
         let key = hash(|h| {
             h.write(&kept.build.to_le_bytes());
+            // Displaying LAST freezes the inter reconstruction and its CDFs.
+            // The sample entry alone cannot distinguish these two encodes.
+            if cx.av1_holds() {
+                h.write(b"av1-display-last-v1");
+            }
             if whole {
                 h.write(b"single-rate-history-v1");
                 h.write_u64(total);

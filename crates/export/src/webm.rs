@@ -439,7 +439,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
             Pixels::Vp9Alpha(p, a) if alpha => {
                 let Some(ea) = alpha_enc.as_mut() else { return Err(planes_mismatch()) };
                 let c = neutral.get_or_init(|| vec![128u8; w.div_ceil(2) as usize * h.div_ceil(2) as usize]);
-                let mut encode_alpha = || Some(ea.encode(a, c, c).data);
+                let mut encode_alpha = || Some(ea.encode(a, c, c));
                 if limited { (planes(p), encode_alpha()) } else { rayon::join(|| planes(p), encode_alpha) }
             }
             Pixels::Yuv420(_, Frame420::Bits8(p)) if !alpha => (planes(p), None),
@@ -461,16 +461,19 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
                 let mut encode_alpha = || {
                     alpha_enc.as_mut().map(|ea| {
                         let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
-                        ea.encode(&y, &u, &vv).data
+                        ea.encode(&y, &u, &vv)
                     })
                 };
                 if limited { (encode_color(), encode_alpha()) } else { rayon::join(encode_color, encode_alpha) }
             }
             _ => return Err(planes_mismatch()),
         };
-        if color.is_empty() || a.as_ref().is_some_and(Vec::is_empty) {
-            return Err(planes_mismatch());
+        let color = color?;
+        let coverage = a.transpose()?;
+        if color.is_empty() || coverage.as_ref().is_some_and(|packet| packet.is_empty() || packet.key != color.key) {
+            return Err(ExportError::Encode("empty or unsynchronised WebM VP9 packet".into()));
         }
+        let a = coverage.map(|packet| packet.data);
         Ok(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a, discard_ns: 0 })
     };
     let beside = Beside::shared();
