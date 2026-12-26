@@ -328,6 +328,7 @@ impl<'a> Renderer<'a> {
             accel: None,
             clip: None,
             part: None,
+            compact: None,
             job: None,
             effect_plan: None,
             depth: 0,
@@ -1347,7 +1348,7 @@ impl<'a> Renderer<'a> {
             })
         };
         if first == 0 && !adjustment && video().next().is_some() {
-            if video().all(|(s, g)| s.skips_cover_for(|| self.effect_params(ctx, layer, g))) {
+            if video().all(|(s, g)| self.skips_cover(s, || self.effect_params(ctx, layer, g))) {
                 target.align(layer_size);
             } else {
                 target.cover(layer_size);
@@ -1590,7 +1591,7 @@ impl<'a> Renderer<'a> {
                 let SolidGrid { scale, width, height, pixel } = self.solid_grid(layer)?;
                 Some(Buf { img: Image::filled(width, height, pixel), offset: [0.0; 2], scale })
             }
-            LayerSource::Comp { item } => self.kept_for_job(self.nested_source_key(ctx, layer), |r| r.nested_source(ctx, layer, *item)),
+            LayerSource::Comp { item } => self.kept_for_job(self.nested_buf_key(ctx, layer), |r| r.nested_buf(ctx, layer, *item)),
             LayerSource::Footage { item } => {
                 let item = ctx.media_item(layer, *item);
                 let it = self.project.item(item)?;
@@ -2362,12 +2363,47 @@ impl<'a> Renderer<'a> {
             }
             // (the picture a layer that holds still is made of is not wanted again)
             let source = if nested.is_some() { Renderer { job: None, part: None, ..*r } } else { Renderer { ..*r } };
-            let buf = source.effect_source(ctx, layer)?;
+            let source = Renderer { compact: r.compact_for(ctx, layer), ..source };
+            let mut buf = source.effect_source(ctx, layer)?;
+            if r.trims(ctx, layer) {
+                buf.trim();
+            }
             Some(r.apply_effects_timed(ctx, layer, buf, false, usize::MAX, timing.map(|t| &mut t.effects)))
         });
         let files = if nested.is_some() { self.unkeyed(&files) } else { files };
         let (buf, files) = self.keep(key, Arc::new(buf?), &files);
         Some((buf, key, files))
+    }
+
+    /// Echo makes its picture of the layer's own pictures alone, as large as those are.
+    fn skips_cover(&self, spec: &effectcraft_effects::EffectSpec, params: impl FnOnce() -> Params) -> bool {
+        (spec.id == "ec.time.echo" && self.active_accel().is_none()) || spec.skips_cover_for(params)
+    }
+
+    /// Is what follows for `layer` worth finding the transparent margins of its picture (most of a
+    /// precomp the size of the frame often is), and the same without them? Text and shapes come
+    /// without any. An effect that needs the whole layer rectangle would only put them back.
+    pub(crate) fn trims(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        if !matches!(layer.source, LayerSource::Comp { .. } | LayerSource::Footage { .. } | LayerSource::Solid { .. })
+            || layer.switches.adjustment
+            || layer.is_3d()
+            || self.part.is_some()
+            || self.active_accel().is_some()
+            || styles::active(ctx, layer)
+        {
+            return false;
+        }
+        let mut effects = false;
+        for g in layer.effects().filter(|_| layer.switches.effects).into_iter().flat_map(|fx| fx.groups()).filter(|g| g.enabled) {
+            let GroupKind::Effect { effect } = &g.kind else { continue };
+            let Some(spec) = effectcraft_effects::find(effect).filter(|s| !effectcraft_effects::audio_fx::is_audio_effect(s.id)) else { continue };
+            // (an expression may keep state: its values are not asked for twice)
+            if g.any_prop(&mut |p| p.has_expression()) || !self.skips_cover(spec, || self.effect_params(ctx, layer, g)) {
+                return false;
+            }
+            effects = true;
+        }
+        effects || self.mb_on(ctx, layer) || layer.track_matte.is_some() || layer.preserve_transparency
     }
 
     /// Whether [`Self::layer_input`] of `layer` (through its first `effects` effects) is kept in the
@@ -2406,13 +2442,17 @@ impl<'a> Renderer<'a> {
     }
 
     fn whole_layer_input(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<Arc<Buf>> {
-        let key = self.whole_layer_input_key(ctx, layer, effects);
+        let compact = self.compacts(ctx, layer);
+        let key = self.whole_layer_input_key(ctx, layer, effects).map(|k| if compact { cache::derive(k, 0x7219) } else { k });
         if let Some((b, _)) = self.cached(key) {
             return Some(b);
         }
         let (buf, files) = self.recorded(key, |r| {
             let ctx = &r.with_reads(ctx);
             let mut buf = r.effect_source(ctx, layer)?;
+            if compact {
+                buf.trim();
+            }
             let origin = ctx.effect_bounds(layer).1;
             buf.rebase(origin);
             if effects > 0 {
