@@ -105,19 +105,27 @@ impl ExprHost for Expressions {
     }
 
     fn eval_text_selector(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, index: usize, total: usize, selector: [f64; 3]) -> Result<[f64; 3], String> {
-        text_selector(self, ctx, layer, prop, [index as f64 + 1.0, total as f64], selector)
+        text_selector(self, ctx, layer, prop, [index as f64 + 1.0, total as f64], selector, None)
     }
 }
 
 /// A text Expression Selector's amount ([`ExprHost::eval_text_selector`]); other properties'
 /// expressions are evaluated through `host`.
-fn text_selector(host: &dyn ExprHost, ctx: &EvalCtx, layer: &Layer, prop: &Property, index_total: [f64; 2], selector: [f64; 3]) -> Result<[f64; 3], String> {
+fn text_selector(
+    host: &dyn ExprHost,
+    ctx: &EvalCtx,
+    layer: &Layer,
+    prop: &Property,
+    index_total: [f64; 2],
+    selector: [f64; 3],
+    graph: Option<std::sync::Arc<export::Graph>>,
+) -> Result<[f64; 3], String> {
     let Some(e) = prop.expr.as_ref().filter(|_| prop.has_expression()) else {
         let v = prop.value_at(layer.layer_time(ctx.time)).components();
         return Ok([v.first().copied().unwrap_or(100.0), v.get(1).copied().unwrap_or(100.0), v.get(2).copied().unwrap_or(100.0)]);
     };
     let value = prop.value_at(layer.layer_time(ctx.time));
-    let out = evaluate_out(host, ctx, layer, prop, &value, &e.text, Input::Selector { index_total, value: selector })?;
+    let out = evaluate_out(host, ctx, layer, prop, &value, &e.text, Input { index_total, selector, graph })?;
     let num = |o: &runtime::Out| match o {
         runtime::Out::Num(x) => Some(*x),
         runtime::Out::Bool(b) => Some(if *b { 100.0 } else { 0.0 }),
@@ -173,7 +181,7 @@ impl ExprHost for Watch {
 
     fn eval_text_selector(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, index: usize, total: usize, selector: [f64; 3]) -> Result<[f64; 3], String> {
         self.look(ctx, layer, prop);
-        self.note(text_selector(self, ctx, layer, prop, [index as f64 + 1.0, total as f64], selector))
+        self.note(text_selector(self, ctx, layer, prop, [index as f64 + 1.0, total as f64], selector, None))
     }
 }
 
@@ -188,14 +196,20 @@ impl Drop for FrameGuard {
 /// Evaluate `text` as the expression of `prop` on `layer` at `ctx.time`, given its keyframed
 /// `value`. Other properties' expressions are evaluated through `host`.
 pub fn evaluate(host: &dyn ExprHost, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value, text: &str) -> Result<Value, String> {
-    let out = evaluate_out(host, ctx, layer, prop, value, text, Input::Property)?;
+    let out = evaluate_out(host, ctx, layer, prop, value, text, Input::property(None))?;
     runtime::to_value(&out, value)
 }
 
-enum Input<'a> {
-    Property,
-    Export(&'a std::sync::Arc<export::Graph>),
-    Selector { index_total: [f64; 2], value: [f64; 3] },
+struct Input {
+    index_total: [f64; 2],
+    selector: [f64; 3],
+    graph: Option<std::sync::Arc<export::Graph>>,
+}
+
+impl Input {
+    fn property(graph: Option<std::sync::Arc<export::Graph>>) -> Self {
+        Self { index_total: [1.0, 1.0], selector: [100.0; 3], graph }
+    }
 }
 
 /// Run an expression and return the raw script result.
@@ -206,12 +220,9 @@ fn evaluate_out(
     prop: &Property,
     value: &Value,
     text: &str,
-    input: Input<'_>,
+    input: Input,
 ) -> Result<runtime::Out, String> {
-    let (text_sel, selector) = match &input {
-        Input::Selector { index_total, value } => (*index_total, *value),
-        _ => ([1.0, 1.0], [100.0; 3]),
-    };
+    let Input { index_total: text_sel, selector, graph } = input;
     let owner = Owner { comp: ctx.comp_id.0, layer: layer.id.0, uid: prop.uid, time: ctx.time, text: text.to_string() };
     let (depth, cycle) = FRAMES.with(|f| {
         let f = f.borrow();
@@ -262,11 +273,7 @@ fn evaluate_out(
     };
     // Answer the requests nearly every expression makes up front.
     let mut frame = Frame { owner: Some(owner), ..Frame::default() };
-    if let Input::Export(graph) = input
-        && graph.matches(&resolver)
-    {
-        frame.graph = Some(std::sync::Arc::clone(graph));
-    }
+    frame.graph = graph.filter(|g| g.matches(&resolver));
     for req in [Req::CompInfo { comp }, Req::LayerInfo { comp, layer: layer.id.0 }, Req::PropInfo { comp, layer: layer.id.0, path: path.clone() }] {
         let (resp, keys) = resolver.for_frame(&req);
         frame.memo.insert(req, runtime::Answer { resp, keys, asked: false, foreseen: false });

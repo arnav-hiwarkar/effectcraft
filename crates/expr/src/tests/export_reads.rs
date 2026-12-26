@@ -71,6 +71,58 @@ fn pre_expression_self_reads_use_the_current_snapshot_only() {
 }
 
 #[test]
+fn nested_reads_use_the_child_timeline_and_reject_replaced_projects() {
+    let mut f = fx();
+    f.set_expr(f.a, ROT, "var sum = 0; for (var i = 1; i <= 20; i++) sum += valueAtTime(time - i / 1000); sum");
+    let mut outer = super::Comp::new(200, 100, super::FrameRate::FPS_30, secs(2.0));
+    let child = build::layer(&mut f.p, &outer, "Nested", super::LayerSource::Comp { item: f.cid }, (200, 100), None);
+    outer.layers.push(child);
+    let root = f.p.add_item("Outer", super::Label::Sandstone, None, super::ItemKind::Comp(outer.into()));
+    let p = Arc::new(f.p);
+    let planned = Expressions.for_export(&p, root).unwrap();
+    let read = |host: &dyn ExprHost, p: &Project| run(host, p, f.cid, f.a, ROT, 0.5);
+    let (expected, restarts, budget) = read(&Expressions, &p);
+    let (actual, entries, charged) = read(planned.as_ref(), &p);
+    assert_eq!(actual, expected);
+    assert_eq!(entries, 1);
+    assert!(entries < restarts);
+    assert_eq!(charged, budget);
+
+    let mut edited = p.as_ref().clone();
+    let rotation = edited.comp_mut(f.cid).unwrap().layer_mut(f.a).unwrap().props.prop_mut(ROT).unwrap();
+    rotation.keys.clear();
+    rotation.value = Value::Scalar(7.0);
+    let (changed, runs, _) = read(planned.as_ref(), &edited);
+    assert_ne!(changed, actual);
+    assert_eq!(changed, read(&Expressions, &edited).0);
+    assert!(runs > entries);
+}
+
+#[test]
+fn selector_reads_keep_per_character_inputs_and_logical_charges() {
+    let mut f = fx();
+    super::opacity_selector(&mut f, "valueAtTime(time - textIndex / 100)[0] - selectorValue[1] + textTotal - textIndex");
+    let p = Arc::new(f.p);
+    let planned = Expressions.for_export(&p, f.cid).unwrap();
+    let ctx = EvalCtx::new(&p, f.cid, p.comp(f.cid).unwrap(), secs(0.5));
+    let title = ctx.comp.layer(f.title).unwrap();
+    let amount = title.props.prop(super::SELECTOR_AMOUNT).unwrap();
+    let read = |host: &dyn ExprHost, index, previous| {
+        let before = SCRIPT_RUNS.with(|n| n.get());
+        let result = host.eval_text_selector(&ctx, title, amount, index, 5, [0.0, previous, 0.0]).unwrap();
+        (result, SCRIPT_RUNS.with(|n| n.get()) - before, RUNS.with(|n| n.get()))
+    };
+    for (index, previous) in [(0, 31.0), (3, 66.0)] {
+        let (expected, restarts, budget) = read(&Expressions, index, previous);
+        let (actual, entries, charged) = read(planned.as_ref(), index, previous);
+        assert_eq!(actual, expected);
+        assert_eq!(entries, 1);
+        assert!(entries < restarts);
+        assert_eq!(charged, budget);
+    }
+}
+
+#[test]
 fn a_parent_with_expression_driven_separated_position_stays_on_the_resolver() {
     let mut f = fx();
     let axis = build::Ids(&mut f.p.next_id).prop("positionX", "X Position", Value::Scalar(0.0));

@@ -3,7 +3,7 @@
 //! or guessed branch participates in the answer.
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use effectcraft_keyframe::Value;
 use effectcraft_project::{AutoOrient, ItemId, Layer, LayerId, LayerSource, Project, Property, Uid};
@@ -29,6 +29,50 @@ struct Planned {
     project: Arc<Project>,
     root: ItemId,
     graph: OnceLock<Option<Arc<Graph>>>,
+    nested: RwLock<Nested>,
+}
+
+const MAX_GRAPH_LAYERS: usize = 16_384;
+
+#[derive(Default)]
+struct Nested {
+    layers: usize,
+    graphs: HashMap<ItemId, Option<Arc<Graph>>>,
+}
+
+impl Planned {
+    fn graph_for(&self, ctx: &EvalCtx) -> Option<Arc<Graph>> {
+        if ctx.comp_id == self.root {
+            return self.graph.get_or_init(|| compile(&self.project, self.root)).clone();
+        }
+        // A precomp shares the job's host, but its layer indices and parent
+        // chains belong to its own composition. Do not retain instance edits.
+        let id = ctx.comp_id;
+        if !std::ptr::eq(ctx.project, self.project.as_ref())
+            || !ctx.property_overrides.is_empty()
+            || !ctx.media_overrides.is_empty()
+            || !std::ptr::eq(self.project.comp(id)?, ctx.comp)
+        {
+            return None;
+        }
+        if let Some(graph) = self.nested.read().ok()?.graphs.get(&id) {
+            return graph.clone();
+        }
+        // Charge the entire nested cache at most one more root's worth of
+        // layers. Compilation only reads metadata. No lock spans evaluation.
+        let mut nested = self.nested.write().ok()?;
+        if let Some(graph) = nested.graphs.get(&id) {
+            return graph.clone();
+        }
+        let layers = nested.layers.checked_add(ctx.comp.layers.len())?;
+        if layers > MAX_GRAPH_LAYERS || nested.graphs.len() >= 256 {
+            return None;
+        }
+        let graph = compile(&self.project, id);
+        nested.layers = layers;
+        nested.graphs.insert(id, graph.clone());
+        graph
+    }
 }
 
 /// Local edges read by EvalCtx::local_matrix_par for a 2D layer. Opacity
@@ -44,12 +88,12 @@ fn local(layer: &Layer) -> bool {
 }
 
 pub(super) fn plan(project: &Arc<Project>, root: ItemId) -> Option<Box<dyn ExprHost>> {
-    if project.comp(root)?.layers.len() > 16_384 {
+    if project.comp(root)?.layers.len() > MAX_GRAPH_LAYERS {
         return None;
     }
     // The queue attaches a host to ordinary jobs too. Do not scan a
     // composition unless it actually evaluates an expression.
-    Some(Box::new(Planned { project: Arc::clone(project), root, graph: OnceLock::new() }))
+    Some(Box::new(Planned { project: Arc::clone(project), root, graph: OnceLock::new(), nested: RwLock::default() }))
 }
 
 fn compile(project: &Arc<Project>, root: ItemId) -> Option<Arc<Graph>> {
@@ -136,8 +180,7 @@ impl Graph {
 impl ExprHost for Planned {
     fn eval(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String> {
         let Some(e) = &prop.expr else { return Ok(value.clone()) };
-        let graph = self.graph.get_or_init(|| compile(&self.project, self.root));
-        let input = graph.as_ref().map_or(Input::Property, Input::Export);
+        let input = Input::property(self.graph_for(ctx));
         let out = evaluate_out(self, ctx, layer, prop, value, &e.text, input)?;
         runtime::to_value(&out, value)
     }
@@ -147,6 +190,6 @@ impl ExprHost for Planned {
     }
 
     fn eval_text_selector(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, index: usize, total: usize, selector: [f64; 3]) -> Result<[f64; 3], String> {
-        text_selector(self, ctx, layer, prop, [index as f64 + 1.0, total as f64], selector)
+        text_selector(self, ctx, layer, prop, [index as f64 + 1.0, total as f64], selector, self.graph_for(ctx))
     }
 }
