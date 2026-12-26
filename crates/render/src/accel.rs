@@ -263,6 +263,10 @@ pub trait Accelerator: Send + Sync {
     /// thumbnails) don't, so they don't advance the pool's clock. Without it the pool never
     /// finds a stale size and keeps its first sizes, dropping newcomers.
     fn frame_end(&self) {}
+    /// A render of many frames (an export) starts: [`Self::frame_memory`] measures its frames
+    /// from here, not those the viewer or an earlier export rendered on the same device. Every
+    /// job of a Render Queue run calls it.
+    fn render_begin(&self) {}
     /// A render of many frames (an export) is done: drop what is kept only to speed up the
     /// next frame (pooled working textures). Exports call it, even when they fail, panic or
     /// are dropped; other multi-frame paths (preview, remote frames) don't, so there the pool
