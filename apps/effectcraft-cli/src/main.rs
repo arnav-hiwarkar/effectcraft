@@ -174,6 +174,11 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            5% aborts publication. This does not establish equal image quality.
                                            For HEVC quality, nvenc-cqp, amf-cqp, qsv-cqp and vaapi-cqp try fixed
                                            luma QP with probe and movie slice checks and the same 5% size guard.
+                                           nvenc-auto uses composition metadata to try temporal AQ and up to three
+                                           lookahead frames for bitrate jobs. Requires VBR, no B frames, keyint >= 7
+                                           and no manual NVENC trial. Quality and speed are unmeasured.
+                                           nvenc-cq tries HEVC target quality under a peak bitrate with the same
+                                           size guard. Probe size changes do not certify visual quality.
                                            ROI is off. Native driver settings remain unverified.
                                            --vt-quality-permille: try only vt at this point, keeping the original
                                            bitrate for software fallback. No other helper uses this quality scale.
@@ -186,7 +191,18 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            suffixes. VBR needs a bitrate. CQP needs HEVC quality. Both keep
                                            the 5% guard and require a live probe. Insert clone- before the
                                            preset (qsv-clone-lp7-cqp or amf-clone-speed-vbr) to send one
-                                           black frame for preroll. See docs/tessera/amf-qsv.md.
+                                           black frame for preroll. For HEVC CQP, hold- before the preset
+                                           (qsv-hold-lp7-cqp or amf-hold-speed-cqp) enables encoded replay
+                                           of repeated surfaces. For VBR, qsv-b1-lp7-vbr or amf-b1-speed-vbr
+                                           requests one B picture and checks the live reordered probe.
+                                           See docs/tessera/amf-qsv.md.
+                                           On Linux, vaapi-surface-lp4-vbr or vaapi-surface-std4-cqp
+                                           repeats one uploaded probe surface. Intel levels 1..7, no B
+                                           frames. VBR needs bitrate and CQP needs HEVC quality. See
+                                           docs/tessera/intel-low-power.md.
+                                           Linux vaapi-hold-probe requests one movie upload for a static
+                                           CPU picture over 2..600 bitrate frames. No B frames. A changed
+                                           submission ends the export. See docs/tessera/hardware.md.
                                            --disk-cache: keep rendered layers and encoded frames in DIR, so
                                            the next render can reuse unchanged pictures. Bitrate-controlled
                                            video (including H.264) is reused only as a complete stream.

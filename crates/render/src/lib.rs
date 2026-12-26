@@ -51,7 +51,7 @@ mod opts;
 mod pipeline;
 mod pointwise;
 
-pub use accel::{Accelerator, Backend, FrameMemory, FxStep, FxTarget, MovieBytes, MoviePack, Pending420, SurfaceLease, SurfaceResize};
+pub use accel::{Accelerator, Backend, Conversion420, FrameMemory, FxStep, FxTarget, MasterFormat, MasterPlanes, MovieBytes, MoviePack, Pending420, SurfaceLease, SurfaceResize};
 pub use footage::{
     CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, RenderRead, continuously_rasterised, is_vector_footage,
     missing_item_problem, vector_fit,
@@ -70,7 +70,7 @@ pub use layers::{Placement, StyledLayer, StyledPlacement};
 pub(crate) use opts::Collapse3d;
 pub use opts::{LayerTiming, RenderOpts};
 use opts::{MAX_THROUGH, Through};
-pub use pipeline::{Collapsed, FootagePicture, MediaOverride, PropertyOverride, opaque_writers};
+pub use pipeline::{Collapsed, FootagePicture, MediaOverride, PropertyOverride, SolidGrid, opaque_writers};
 
 /// The deepest nested comp whose precomp layers still collapse their transformations: a layer
 /// with Collapse Transformations in a comp nested deeper than this is rendered flattened.

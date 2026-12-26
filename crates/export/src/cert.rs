@@ -520,16 +520,17 @@ pub(crate) struct ExactBatch {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum BatchKind {
-    Canvas,
+enum MovieProof {
+    Planes,
     Splice,
+    Durations,
     Proxy,
 }
 
 impl ExactBatch {
     pub fn new(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
         let comp = job.project.comp(job.comp)?;
-        Self::classify(job, comp, native_plan(job, comp)?, previous, frames, BatchKind::Canvas)
+        Self::classify(job, comp, native_plan(job, comp)?, previous, frames, MovieProof::Planes)
     }
 
     /// Only for comparing whole frames within one reduced-scale CPU movie.
@@ -550,7 +551,7 @@ impl ExactBatch {
         if plan.render_depth() != BitDepth::Bpc8 {
             return None;
         }
-        Self::classify(job, comp, plan, None, frames, BatchKind::Proxy)
+        Self::classify(job, comp, plan, None, frames, MovieProof::Proxy)
     }
 
     /// A queue attaches layer caches and an expression host even to generated
@@ -559,7 +560,13 @@ impl ExactBatch {
     /// GPU or disk cache is no obstacle once the job has settled on the CPU: the
     /// caller notes what each reused picture was drawn from.
     pub(crate) fn for_pass(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
-        Self::for_movie(cx, previous, frames, false)
+        Self::for_movie(cx, previous, frames, MovieProof::Planes)
+    }
+
+    /// The duration writer never captures or consumes CFR packets. Like a
+    /// splice, it mixes independent audio layers on the original clock.
+    pub(crate) fn for_durations(cx: &crate::Cx<'_>, frames: &[u64]) -> Option<Self> {
+        Self::for_movie(cx, None, frames, MovieProof::Durations)
     }
 
     pub(crate) fn for_splice(cx: &crate::Cx<'_>, frames: &[u64]) -> Option<Self> {
@@ -574,10 +581,10 @@ impl ExactBatch {
         if !queued_hevc && !detached(cx.job) {
             return None;
         }
-        Self::for_movie(cx, None, frames, true)
+        Self::for_movie(cx, None, frames, MovieProof::Splice)
     }
 
-    fn for_movie(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], splice: bool) -> Option<Self> {
+    fn for_movie(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], proof: MovieProof) -> Option<Self> {
         if !cx.options.strict_footage || cx.options.staged_timeline || !cx.sound() {
             return None;
         }
@@ -588,7 +595,7 @@ impl ExactBatch {
         let comp = job.project.comp(job.comp)?;
         // Only complete equal canvases survive the same fixed output resize.
         // Never scale an affine footprint, a hidden region or a splice proof.
-        let plan = if !splice && job.output.resize.enabled {
+        let plan = if proof == MovieProof::Durations || (proof == MovieProof::Planes && job.output.resize.enabled) {
             if cx.deferred()
                 || cx.frame_times.is_some()
                 || !(1..=MAX_LAYERS).contains(&comp.layers.len())
@@ -602,10 +609,10 @@ impl ExactBatch {
         } else {
             movie_plan(job, comp)?
         };
-        Self::classify(job, comp, plan, previous, frames, if splice { BatchKind::Splice } else { BatchKind::Canvas })
+        Self::classify(job, comp, plan, previous, frames, proof)
     }
 
-    fn classify(job: &Job<'_>, comp: &Comp, plan: ExportPlan<'_>, previous: Option<u64>, frames: &[u64], kind: BatchKind) -> Option<Self> {
+    fn classify(job: &Job<'_>, comp: &Comp, plan: ExportPlan<'_>, previous: Option<u64>, frames: &[u64], kind: MovieProof) -> Option<Self> {
         if frames.is_empty() || frames.len() > MAX_FRAMES as usize || !job.output.format.is_movie() {
             return None;
         }
@@ -615,10 +622,10 @@ impl ExactBatch {
             if cancelled(job.options.stop) || comp.layers.iter().take(i).any(|l| l.id == layer.id) {
                 return None;
             }
-            if kind == BatchKind::Splice && soundtrack(job, layer) {
+            if matches!(kind, MovieProof::Splice | MovieProof::Durations) && soundtrack(job, layer) {
                 continue;
             }
-            let supported = if kind == BatchKind::Proxy { proxy_layer(comp, layer) } else { independent(layer) };
+            let supported = if kind == MovieProof::Proxy { proxy_layer(comp, layer) } else { independent(layer) };
             if !supported || !plain_properties(layer, true) {
                 return None;
             }
@@ -655,7 +662,7 @@ impl ExactBatch {
             }
             times.push(t);
         }
-        let hidden = if kind == BatchKind::Proxy { vec![0; times.len()] } else { visibility::hidden_positions(job, comp, &times)? };
+        let hidden = if kind == MovieProof::Proxy { vec![0; times.len()] } else { visibility::hidden_positions(job, comp, &times)? };
         let mut slots = vec![0; times.len()];
         let mut distinct = Vec::with_capacity(times.len());
         for (bit, layer, position, opacity, tint) in inputs {
@@ -682,7 +689,7 @@ impl ExactBatch {
                     // A fully hidden or zero-opacity layer cannot contribute
                     // its position. Keep activity, opacity and tint distinct.
                     let alpha = percent(opacity)?;
-                    let visible = kind == BatchKind::Proxy || (covered & bit == 0 && alpha != 0.0f64.to_bits());
+                    let visible = kind == MovieProof::Proxy || (covered & bit == 0 && alpha != 0.0f64.to_bits());
                     Some((visible.then(|| p.map(f64::to_bits)), alpha, amount))
                 } else {
                     None

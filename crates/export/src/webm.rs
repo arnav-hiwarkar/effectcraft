@@ -22,12 +22,14 @@ use effectcraft_project::render_queue::{AudioFormat, Channels, OPUS_RATE};
 use effectcraft_raster::yuv::{Codes420, Frame420, Planes, rgba_to_yuv420_mean};
 use effectcraft_time::{FrameRate, Tick};
 
-use crate::encode::{Codes, Input, Pixels, mix, output_codes, pcm_bytes, planes_mismatch, priors};
+use crate::encode::{Codes, Input, Pixels, mix_channels, mono, output_codes, pcm_bytes, planes_mismatch, priors};
 use crate::kept::{Runs, Stream, StreamPlan};
 use crate::pipeline::{Beside, Stage};
 use crate::{Cx, ExportError, OutputModule, Report, Result, State, io, wants_audio_for};
 
 pub(crate) mod cluster;
+#[cfg(not(target_arch = "wasm32"))]
+mod loudness;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod pcm;
 mod vp9;
@@ -50,17 +52,19 @@ impl Drop for Vp9Pair {
 }
 
 impl Vp9Pair {
-    fn new(cfg: &craft_video::vp9::EncoderConfig, alpha: bool, reuse: bool) -> Self {
+    fn new(tracks: &vp9::Tracks, reuse: bool) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
-        let permit = vp9::Lane::scratch(cfg)
-            .filter(|_| reuse)
-            .and_then(|bytes| crate::credits::try_acquire(crate::credits::Stage::Encode, bytes * (1 + usize::from(alpha))));
+        let bytes = tracks.scratch(reuse);
         #[cfg(not(target_arch = "wasm32"))]
-        let reuse = permit.is_some();
-        let make = || vp9::Lane::new(cfg, reuse);
+        let permit = if bytes == 0 { None } else { crate::credits::try_acquire(crate::credits::Stage::Encode, bytes) };
+        #[cfg(not(target_arch = "wasm32"))]
+        let admitted = permit.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let admitted = false;
+        let make = |cfg| vp9::Lane::new(cfg, admitted && reuse, admitted && tracks.screen);
         Self {
-            color: make(),
-            alpha: alpha.then(make),
+            color: make(&tracks.color),
+            alpha: tracks.alpha.as_ref().map(make),
             #[cfg(not(target_arch = "wasm32"))]
             _permit: permit,
         }
@@ -481,9 +485,17 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         frame_rate: fps,
         loop_filter: true,
     };
+    let lossless_alpha = alpha && std::env::var("EFFECTCRAFT_VP9_LOSSLESS_ALPHA").is_ok_and(|v| v == "1");
     let window = crate::admission::admit(job, comp, st.total);
-    let reuse = !cfg!(target_arch = "wasm32") && !window.limited() && std::env::var("EFFECTCRAFT_VP9_HOLDS").is_ok_and(|v| v == "1");
-    let new_gops = |frames| crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, frames, || Ok(Vp9Pair::new(&cfg, alpha, reuse)));
+    let can_retain = !cfg!(target_arch = "wasm32") && !window.limited();
+    let screen = can_retain && std::env::var("EFFECTCRAFT_VP9_SCREEN").is_ok_and(|v| v == "1");
+    let tracks = vp9::Tracks::new(cfg, alpha, lossless_alpha, screen);
+    let cfg = &tracks.color;
+    if lossless_alpha {
+        log::debug!(target: "effectcraft_export", "WebM VP9 lossless alpha outside colour bitrate target");
+    }
+    let reuse = can_retain && std::env::var("EFFECTCRAFT_VP9_HOLDS").is_ok_and(|v| v == "1");
+    let new_gops = |frames| crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, frames, || Ok(Vp9Pair::new(&tracks, reuse)));
     let mut gops = new_gops(0..st.total)?;
     let (span_start, span_end) = job.settings.span(comp);
     let mut audio = OpusTrack::new(job, span_start, span_end)?;
@@ -558,15 +570,13 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         };
         let color = color?;
         let coverage = a.transpose()?;
-        if color.is_empty() || coverage.as_ref().is_some_and(|packet| packet.is_empty() || packet.key != color.key) {
-            return Err(ExportError::Encode("empty or unsynchronised WebM VP9 packet".into()));
-        }
+        tracks.validate(k, &color, coverage.as_ref())?;
         let a = coverage.map(|packet| packet.data);
         Ok(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a, discard_ns: 0 })
     };
     let beside = Beside::shared();
-    let plan = StreamPlan::vp9(&cfg, alpha, total);
-    let stream = Stream::new(job, comp, plan, || format!("{codes:?}{cfg:?}"));
+    let plan = StreamPlan::vp9(cfg, alpha, total);
+    let stream = Stream::new(job, comp, plan, || tracks.description(&codes));
     let mut runs = Runs::new(stream.as_ref(), total, 1);
     runs.repeat(gops.encoders().len());
     let mut i = 0;
@@ -658,10 +668,36 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
 
 // audio-only outputs
 
+/// No samples allocated for a proven gap. PCM zero has the same all-zero
+/// representation at each supported depth, in both byte orders.
+pub(crate) struct PcmBlock {
+    frames: usize,
+    samples: Option<Vec<f32>>,
+    folded: std::cell::OnceCell<Vec<f32>>,
+}
+
+impl PcmBlock {
+    fn read(job: &Cx, sample: i64, frames: usize, rate: u32, channels: u8) -> Self {
+        let t = Tick::from_units(sample, i64::from(rate));
+        let t = if t.to_units_floor(i64::from(rate)) < sample { Tick(t.0.saturating_add(1)) } else { t };
+        let empty = effectcraft_render::audio::empty_audio_span(&job.project, job.comp, t, frames, rate);
+        let samples = (!empty).then(|| mix_channels(job, t, frames, rate, channels));
+        Self { frames, samples, folded: std::cell::OnceCell::new() }
+    }
+
+    fn pack(&self, channels: u8, format: AudioFormat, big_endian: bool) -> Vec<u8> {
+        let Some(source) = &self.samples else {
+            return vec![0; self.frames * usize::from(channels) * usize::from(bytes_per_sample(format))];
+        };
+        let source = if channels == 1 && source.len() != self.frames { self.folded.get_or_init(|| mono(source).collect()) } else { source };
+        pcm_bytes(source, format, big_endian)
+    }
+}
+
 /// Owned by the queue job. Only the normal audio writer advances the clock.
 pub(crate) trait PcmOutputs {
     fn open(&mut self, job: &Cx, comp: &Comp, samples: u64, total: u64);
-    fn encode(&mut self, job: &Cx, start: Tick, frames: usize, rate: u32) -> Result<Vec<u8>>;
+    fn encode(&mut self, job: &Cx, block: &PcmBlock) -> Result<Vec<u8>>;
     fn finish(&mut self);
 }
 
@@ -722,6 +758,8 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State, mut 
     // block needs to fit in usize.
     let frames = (end - start).max(0) as u64;
     let header = audio_header(aiff, channels, sr, fmt, frames)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut normalization = loudness::Normalization::prepare(job, st, start, frames)?;
     let data = frames * u64::from(channels * bytes_per_sample);
     let size = header.len() as u64 + data + data % 2;
     let streaming = job.sink.is_some() || job.options.strict_footage;
@@ -752,14 +790,23 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State, mut 
     let mut done = 0u64;
     let mut reported = 0u64;
     while done < frames {
+        if job.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(ExportError::Cancelled);
+        }
         let k = u64::from(sr).min(frames - done);
         let sample = start + done as i64;
-        let t = Tick::from_units(sample, i64::from(sr));
-        let t = if t.to_units_floor(i64::from(sr)) < sample { Tick(t.0.saturating_add(1)) } else { t };
+        let input = if batch.is_some() { 2 } else { channels as u8 };
+        let block = job.timed(Stage::Audio, || -> Result<PcmBlock> {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(level) = &mut normalization {
+                return level.next(job, sample, k as usize);
+            }
+            Ok(PcmBlock::read(job, sample, k as usize, sr, input))
+        })?;
         let pcm = if let Some(outputs) = &mut batch {
-            outputs.encode(job, t, k as usize, sr)?
+            outputs.encode(job, &block)?
         } else {
-            job.timed(Stage::Audio, || pcm_bytes(&mix(job, t, k as usize, sr), fmt, aiff))
+            job.timed(Stage::Audio, || block.pack(channels as u8, fmt, aiff))
         };
         write(&pcm)?;
         done += k;

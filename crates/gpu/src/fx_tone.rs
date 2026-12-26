@@ -6,11 +6,13 @@
 //! Color, Leave Color, Broadcast Colors, Color Balance (HLS), Video Limiter, PS Arbitrary Map,
 //! CC Toner, CC Color Offset and CC Kernel, plus Hue/Saturation's colour ranges and Levels'
 //! per-channel controls (the parts the base kernels in `kernels.wgsl` leave to the CPU). Auto
-//! Levels / Contrast / Color and Equalize measure the frame's histograms on the CPU (the image
-//! is read back for that) and apply the correction on the GPU.
+//! Levels / Contrast / Color and Equalize measure the frame's histograms on the CPU, reusing
+//! the uploaded pixels when available, and apply the correction on the GPU.
+
+use std::borrow::Cow;
 
 use effectcraft_color::rgb_to_hsl;
-use effectcraft_effects::EffectCtx;
+use effectcraft_effects::{Buf, EffectCtx};
 
 use crate::context::{Enc, Params};
 use crate::effects::{GBuf, gaussian_blur, op, rgb};
@@ -23,9 +25,22 @@ pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::TONE;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    apply_with_input(e, id, ctx, b, None)
+}
+
+pub(crate) fn apply_with_input(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, input: Option<&Buf>) -> Option<GBuf> {
     match id {
-        "ec.color.shadowhighlight" => shadow_highlight(e, ctx, b),
-        _ => point(e, id, ctx, b),
+        "ec.color.shadowhighlight" => shadow_highlight(e, ctx, b, input),
+        _ => point(e, id, ctx, b, input),
+    }
+}
+
+/// The caller can lend the exact input of this step immediately after an
+/// upload. Later steps must analyse the current texture, even on the same grid.
+fn measurement<'a>(e: &mut Enc, b: &GBuf, input: Option<&'a Buf>) -> Option<Cow<'a, Buf>> {
+    match input {
+        Some(buf) => Some(Cow::Borrowed(buf)),
+        None => Some(Cow::Owned(Buf { img: e.download(&b.img)?, offset: b.offset, scale: b.scale })),
     }
 }
 
@@ -39,12 +54,12 @@ pub(crate) fn invert(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 
 /// Shadow/Highlight: the amounts (Auto Amounts) and the Black / White Clip ranges are measured
 /// on the CPU; the luminance bases are blurred and the image adjusted on the GPU.
-fn shadow_highlight(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+fn shadow_highlight(e: &mut Enc, ctx: &EffectCtx, b: GBuf, input: Option<&Buf>) -> Option<GBuf> {
     let pr = ctx.params;
     let (bc, wc) = (pr.f("moreOptions/blackClip").clamp(0.0, 49.0) / 100.0, pr.f("moreOptions/whiteClip").clamp(0.0, 49.0) / 100.0);
     let clip = bc > 0.0 || wc > 0.0;
     let ((s_amt, h_amt), clip0) = if clip || pr.b("autoAmounts") {
-        effectcraft_effects::shadow_highlight_analysis(ctx, &e.download(&b.img)?, bc, wc)
+        effectcraft_effects::shadow_highlight_analysis(ctx, &measurement(e, &b, input)?.img, bc, wc)
     } else {
         (effectcraft_effects::manual_shadow_highlight_amounts(ctx), None)
     };
@@ -193,7 +208,7 @@ fn arbitrary_map_table(map: &[f32], phase: f64) -> Option<Vec<f32>> {
     Some(table)
 }
 
-fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, input: Option<&Buf>) -> Option<GBuf> {
     let pr = ctx.params;
     let f = |k: &str| pr.f(k) as f32;
     let mut p = Params::default();
@@ -315,10 +330,6 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             p.f[0] = [offs[0], offs[1], offs[2], 0.0];
         }
         "ec.color.cckernel" => {
-            if f("blendWithOriginal") > 0.0 {
-                // Blend w. Original runs on the CPU.
-                return None;
-            }
             let k = ["k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"].map(f);
             let (scale, offset) = (f("scale"), f("offset"));
             let identity = k.iter().enumerate().all(|(i, v)| if i == 4 { *v == 1.0 } else { *v == 0.0 });
@@ -345,12 +356,11 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             p.f[1] = rgb(pr.color("gamutWarningColor"));
         }
         "ec.color.colorstabilizer" => {
-            // The sample means are measured on the CPU (the frame is read back).
+            // The sample means are measured on the CPU.
             if ctx.env.host.is_none() {
                 return Some(b);
             }
-            let img = e.download(&b.img)?;
-            let cpu = effectcraft_effects::Buf { img, offset: b.offset, scale: b.scale };
+            let cpu = measurement(e, &b, input)?;
             let Some(maps) = effectcraft_effects::color_stabilizer_maps(ctx, &cpu) else { return Some(b) };
             let mut d = vec![];
             for m in &maps {
@@ -364,10 +374,6 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             data = Some(d);
         }
         "ec.color.cccolorneutralizer" => {
-            if pr.e("view") != 0 {
-                // The Correction view runs on the CPU.
-                return None;
-            }
             let pairs = [("shadowsUnbalance", "shadowsBalance"), ("midtonesUnbalance", "midtonesBalance"), ("highlightsUnbalance", "highlightsBalance")];
             for (i, (u, bal)) in pairs.iter().enumerate() {
                 let (u, v) = (pr.color(u), pr.color(bal));
@@ -384,7 +390,7 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
                     return Some(b);
                 }
                 let style = pr.e("style");
-                let tables = effectcraft_effects::equalize_tables(&e.download(&b.img)?, style);
+                let tables = effectcraft_effects::equalize_tables(&measurement(e, &b, input)?.img, style);
                 p.u[0] = [17, style, tables.first().map_or(0, |t| t.len()) as u32, 0];
                 p.f[0][0] = amt;
                 data = Some(tables.concat());
@@ -394,7 +400,7 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
                     "ec.color.autocontrast" => 1,
                     _ => 2,
                 };
-                let (ranges, gam) = effectcraft_effects::auto_correct_settings(ctx, &e.download(&b.img)?, kind);
+                let (ranges, gam) = effectcraft_effects::auto_correct_settings(ctx, &measurement(e, &b, input)?.img, kind);
                 p.u[0][0] = 16;
                 p.f[0] = [ranges[0].0, ranges[1].0, ranges[2].0, 0.0];
                 p.f[1] = [ranges[0].1, ranges[1].1, ranges[2].1, 0.0];
