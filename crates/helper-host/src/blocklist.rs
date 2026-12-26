@@ -4,13 +4,13 @@
 //! charged; at [`CRASH_LIMIT`] it is blocked: its renders fail at once with a message instead of
 //! restarting the helper again. Blocks are kept in `helper_blocklist.txt` in the state folder
 //! ([`set_state_dir`]), one effect id per line, so they last across launches until a scan with
-//! `retry` ([`clear`]).
+//! `retry` ([`clear`]). Named video adapters also get a fresh attempt after an hour.
 
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::client::lock;
 
@@ -21,11 +21,37 @@ const FILE: &str = "helper_blocklist.txt";
 /// The most of the block list file read (tens of thousands of effect ids).
 const MAX_FILE: u64 = 1 << 20;
 
+const VIDEO_BLOCK: Duration = Duration::from_secs(60 * 60);
+const VIDEO_MARK: &str = "# video-until ";
+
+struct Block {
+    id: String,
+    video: Option<VideoExpiry>,
+}
+
+// Only the wall deadline crosses restarts. Within a process neither a clock
+// correction nor an additional crash from an in-flight job extends a block.
+struct VideoExpiry {
+    unix: u64,
+    since: Instant,
+    remaining: Duration,
+}
+
+fn wall_seconds() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+impl VideoExpiry {
+    fn new() -> Self {
+        Self { unix: wall_seconds().saturating_add(VIDEO_BLOCK.as_secs()), since: Instant::now(), remaining: VIDEO_BLOCK }
+    }
+}
+
 #[derive(Default)]
 struct State {
     dir: Option<PathBuf>,
     crashes: HashMap<String, u32>,
-    blocked: Vec<String>,
+    blocked: Vec<Block>,
     loaded: bool,
     refused: HashMap<u64, (Instant, ProbeFailure)>,
     retry_generation: u64,
@@ -48,17 +74,66 @@ pub fn state_dir() -> Option<PathBuf> {
     lock(state()).dir.clone()
 }
 
-fn load(s: &mut State) {
-    if s.loaded {
-        return;
-    }
-    s.loaded = true;
-    if let Some(text) = s.dir.as_ref().and_then(|d| read_capped(&d.join(FILE))) {
-        for id in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-            if !s.blocked.iter().any(|b| b == id) {
-                s.blocked.push(id.to_string());
+impl State {
+    fn restore(&mut self, text: &str, now: Instant, wall: u64) -> bool {
+        let mut metadata = None;
+        let mut corrected = false;
+        for id in text.lines().map(str::trim) {
+            if id.is_empty() || id.starts_with('#') {
+                metadata = id.strip_prefix(VIDEO_MARK).and_then(|line| line.split_once(' '));
+                continue;
+            }
+            // The comment must name the immediately following id. Deleting
+            // a line by hand cannot make a different effect expire.
+            let video = metadata.take().and_then(|(deadline, key)| {
+                if key != id {
+                    return None;
+                }
+                let unix = deadline.parse::<u64>().ok()?;
+                let bounded = unix.min(wall.saturating_add(VIDEO_BLOCK.as_secs()));
+                corrected |= bounded != unix;
+                Some(VideoExpiry { unix: bounded, since: now, remaining: Duration::from_secs(bounded.saturating_sub(wall)) })
+            });
+            if !self.blocked.iter().any(|b| b.id == id) {
+                self.blocked.push(Block { id: id.to_owned(), video });
             }
         }
+        corrected
+    }
+
+    fn add_strike(&mut self, id: &str, named_video: bool) -> bool {
+        let n = self.crashes.entry(id.to_string()).or_insert(0);
+        *n = n.saturating_add(1);
+        if *n < CRASH_LIMIT {
+            return false;
+        }
+        self.blocked.push(Block { id: id.to_owned(), video: named_video.then(VideoExpiry::new) });
+        true
+    }
+
+    fn expire(&mut self, now: Instant) -> bool {
+        let before = self.blocked.len();
+        self.blocked.retain(|block| {
+            if block.video.as_ref().is_some_and(|v| now.saturating_duration_since(v.since) >= v.remaining) {
+                self.crashes.remove(&block.id);
+                return false;
+            }
+            true
+        });
+        before != self.blocked.len()
+    }
+}
+
+fn load(s: &mut State) {
+    let mut corrected = false;
+    if !s.loaded {
+        s.loaded = true;
+        if let Some(text) = s.dir.as_ref().and_then(|d| read_capped(&d.join(FILE))) {
+            corrected = s.restore(&text, Instant::now(), wall_seconds());
+        }
+    }
+    if (!s.blocked.is_empty() && s.expire(Instant::now())) || corrected {
+        save(s);
     }
 }
 
@@ -69,14 +144,22 @@ fn read_capped(path: &Path) -> Option<String> {
     Some(text)
 }
 
-fn save(s: &State) {
-    let Some(dir) = &s.dir else { return };
-    let mut text =
-        String::from("# Effects turned off because they kept stopping their effect helper.\n# Delete a line (or scan with retry) to try one again.\n");
-    for id in &s.blocked {
-        text.push_str(id);
+fn contents(s: &State) -> String {
+    let mut text = String::from("# Blocked helpers. Delete an id or scan with retry to try again.\n");
+    for block in &s.blocked {
+        // Older readers still see the original id on its own line.
+        if let Some(v) = &block.video {
+            text.push_str(&format!("{VIDEO_MARK}{} {}\n", v.unix, block.id));
+        }
+        text.push_str(&block.id);
         text.push('\n');
     }
+    text
+}
+
+fn save(s: &State) {
+    let Some(dir) = &s.dir else { return };
+    let text = contents(s);
     if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(dir.join(FILE), text)) {
         log::warn!("can't save the helper block list: {e}");
     }
@@ -85,30 +168,48 @@ fn save(s: &State) {
 pub fn is_blocked(id: &str) -> bool {
     let mut s = lock(state());
     load(&mut s);
-    s.blocked.iter().any(|b| b == id)
+    s.blocked.iter().any(|b| b.id == id)
 }
 
-/// Charge `id` with a helper crash; returns whether it is now blocked.
-pub fn note_crash(id: &str) -> bool {
+/// Upgrade a legacy plain id only when a named adapter identifies it.
+pub(crate) fn video_blocked(id: &str) -> bool {
     let mut s = lock(state());
     load(&mut s);
-    let n = {
-        let n = s.crashes.entry(id.to_string()).or_insert(0);
-        *n = n.saturating_add(1);
-        *n
-    };
-    if n >= CRASH_LIMIT && !s.blocked.iter().any(|b| b == id) {
-        s.blocked.push(id.to_string());
+    let Some(block) = s.blocked.iter_mut().find(|b| b.id == id) else { return false };
+    if block.video.is_none() {
+        block.video = Some(VideoExpiry::new());
         save(&s);
     }
-    n >= CRASH_LIMIT
+    true
 }
 
-/// The blocked effect ids.
+/// Charge `id` with a helper crash and return whether it is now blocked.
+pub fn note_crash(id: &str) -> bool {
+    charge(id, false)
+}
+
+pub(crate) fn note_video_crash(id: &str) -> bool {
+    charge(id, true)
+}
+
+fn charge(id: &str, named_video: bool) -> bool {
+    let mut s = lock(state());
+    load(&mut s);
+    if s.blocked.iter().any(|b| b.id == id) {
+        return true;
+    }
+    if !s.add_strike(id, named_video) {
+        return false;
+    }
+    save(&s);
+    true
+}
+
+/// The blocked effect and helper ids.
 pub fn blocked() -> Vec<String> {
     let mut s = lock(state());
     load(&mut s);
-    s.blocked.clone()
+    s.blocked.iter().map(|b| b.id.clone()).collect()
 }
 
 // Negative video probe results are short-lived and never written to disk.
@@ -186,6 +287,52 @@ pub fn clear() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_video_block_expires_with_its_strikes_and_leaves_effects_alone() {
+        let mut s = State::default();
+        for _ in 0..CRASH_LIMIT {
+            s.add_strike("effect", false);
+            s.add_strike("gpu", true);
+        }
+        let now = Instant::now();
+        assert!(!s.expire(now));
+        assert!(s.expire(now + VIDEO_BLOCK));
+        assert!(!s.add_strike("gpu", true));
+        assert!(s.blocked.iter().any(|block| block.id == "effect"));
+        assert!(!s.blocked.iter().any(|block| block.id == "gpu"));
+    }
+
+    #[test]
+    fn restart_preserves_the_original_video_deadline_and_caps_clock_rollback() {
+        let now = Instant::now();
+        let mut s = State::default();
+        for _ in 0..CRASH_LIMIT {
+            s.add_strike("gpu", true);
+        }
+        let deadline = s.blocked.first().unwrap().video.as_ref().unwrap().unix;
+        let text = contents(&s);
+        let mut restarted = State::default();
+        restarted.restore(&text, now, deadline - 2);
+        assert!(!restarted.expire(now + Duration::from_secs(1)));
+        assert!(restarted.expire(now + Duration::from_secs(2)));
+        restarted.restore(&text, now, deadline);
+        assert!(restarted.expire(now));
+
+        // A wall clock reset must not turn a timed block into a permanent one.
+        assert!(restarted.restore(&text, now, 0));
+        assert!(restarted.expire(now + VIDEO_BLOCK));
+    }
+
+    #[test]
+    fn deleted_or_damaged_video_metadata_cannot_expire_the_next_effect() {
+        let now = Instant::now();
+        let mut s = State::default();
+        s.restore("# video-until 1 gpu\neffect\n# video-until invalid other\nother\n", now, 10);
+        assert!(!s.expire(now + VIDEO_BLOCK));
+        assert!(s.blocked.iter().any(|b| b.id == "effect"));
+        assert!(s.blocked.iter().any(|b| b.id == "other"));
+    }
 
     #[test]
     fn effects_are_blocked_after_repeated_crashes() {
