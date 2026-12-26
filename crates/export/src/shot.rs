@@ -8,6 +8,7 @@
 
 mod guard;
 pub mod ladder;
+pub mod quality;
 #[cfg(test)]
 mod tests;
 pub use guard::{GuardError, HevcGuard};
