@@ -3,7 +3,8 @@
 The deferred compositor and geometry optimizations are opt-in on native CPU
 exports with `EFFECTCRAFT_TESSERA_SINK=1`. The common planar encoder input
 also uses bounded row pairs independently of that switch when it receives
-a matching even-sized float image for opaque RGB output. Both are unmeasured.
+a float image for opaque RGB output with difference-averaged chroma.
+Both are unmeasured.
 
 ## Theory
 
@@ -24,9 +25,14 @@ work. The original render and the final planes still exist. An unchanged
 Main10 frame has **zero** extra full images to delete.
 
 For ordinary H.264, HEVC and AV1 planar input, `Input::pack` keeps intermediate
-RGBA8 in two runs of up to 128 pixels. This removes the 4P-byte RGBA8 allocation
-while preserving byte rounding and position-dependent dither. It still
-computes the bytes. A byte render destined for ten-bit storage has only
+RGBA8 in two runs of up to 128 pixels. At matching size this removes the
+4P-byte RGBA8 allocation. With S source pixels and P coded pixels at
+different sizes, it removes both the 4S-byte source pack and the 4P-byte
+fitted pack, including the serial copy of the overlap. A 3839×2159 source
+padded to 3840×2160 previously allocated 66,331,204 bytes across those
+two buffers. Each active row pair now needs at most 1 KiB of RGBA scratch.
+It still computes byte values for visible pixels, preserving rounding and
+position-dependent dither. A byte render destined for ten-bit storage has only
 byte source precision. Never direct true Main10 through this route. Keep
 existing packed-canvas and partial redraw paths intact. These estimates
 describe separate cases and say nothing about wall time, DRAM or peak RSS.
@@ -73,12 +79,15 @@ packet nor a shared picture proves that a conversion ran.
   It handles odd coded dimensions, clips oversized input and writes black
   beyond the output module's image. Crop plus resize, bilinear resize and
   prefiltered reductions use the original geometry and packer.
-* Byte RGB conversion accepts matching even image and codec dimensions
-  and standard difference-averaged chroma. It reuses the raster packer
-  and row-pair converter with 128 pixels per row and 1 KiB of RGBA scratch.
+* Byte RGB conversion accepts standard difference-averaged chroma.
+  The encoder fits the top-left overlap into the coded rectangle as it
+  packs the runs. It clears any right or bottom padding to black after
+  compositing real source pixels. An odd coded edge contributes fewer
+  samples to the last chroma cell. Full cells use the same runtime SIMD
+  dispatch as packed frames. This fit performs no resize or filtering.
   Deep sources going to eight bits keep their output dither. Only 8-bpc
-  sources may take the byte route to ten-bit codes. Odd byte frames, size
-  mismatches and mean-colour chroma retain their established conversion.
+  sources may take the byte route to ten-bit codes. Mean-colour chroma
+  and alpha delivery keep their established conversion.
 * The compositor's original float canvas remains. No work is removed from
   the scene renderer, field sampling, transfer, codec or packet cache.
   Bicubic sampling recomputes taps, which may cost more than the deleted
