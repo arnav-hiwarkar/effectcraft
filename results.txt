@@ -1,0 +1,19 @@
+movinglong 0 
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+Main → /home/runner/work/effectcraft/effectcraft/b/ref.mov (1920×1080, 90 frames, Apple ProRes 422 HQ · RGB)
+done: Main → /home/runner/work/effectcraft/effectcraft/b/ref.mov in 2.01s
+timing: export took 2.01 s for 90 frames (44.76 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.89 s, encoder 1.85 s, writing output 0.01 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: QuickTime (ProRes), profile Apple ProRes 422 HQ, built-in software encoder (not a hardware encoder)
+base           cards     webm   wall   10.98 user   16.82 sys   1.08 rss    436MB flt     425k n1 0.53MB b8527f8499 [PSNR y:36.437653 u:43.003118 v:37.107938 average:37.162663 min:32.211601 max:53.032999 decoded ['90'] packets 90 video 0.532MB] | export took 10.88 s for 90 frames (8.27 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.58 s, encoder 10
+gops           cards     webm   wall    3.55 user   11.42 sys   0.41 rss    399MB flt     112k n1 0.53MB 96565b817f [PSNR y:36.437653 u:43.003118 v:37.107938 average:37.162663 min:32.211601 max:53.032999 decoded ['90'] packets 90 video 0.532MB] | export took 3.43 s for 90 frames (26.27 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.96 s, encoder 3.
+fast           cards     webm   wall    3.65 user   11.39 sys   0.50 rss    362MB flt     131k n1 0.53MB b8527f8499 [PSNR y:36.437653 u:43.003118 v:37.107938 average:37.162663 min:32.211601 max:53.032999 decoded ['90'] packets 90 video 0.532MB] | export took 3.59 s for 90 frames (25.09 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.55 s, encoder 3.
+gops           cards     webm   wall    3.85 user   11.57 sys   0.43 rss    405MB flt     113k n1 0.53MB 96565b817f [PSNR y:36.437653 u:43.003118 v:37.107938 average:37.162663 min:32.211601 max:53.032999 decoded ['90'] packets 90 video 0.532MB] | export took 3.71 s for 90 frames (24.24 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.98 s, encoder 3.
+fast           cards     webm   wall    4.06 user   11.42 sys   0.53 rss    386MB flt     132k n1 0.53MB b8527f8499 [PSNR y:36.437653 u:43.003118 v:37.107938 average:37.162663 min:32.211601 max:53.032999 decoded ['90'] packets 90 video 0.532MB] | export took 4.00 s for 90 frames (22.51 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 0.70 s, encoder 3.
