@@ -1,19 +1,21 @@
-"""Diagnostic of two existing fork revisions. Timings never grant promotion."""
+"""Software Vulkan diagnostics only. Never infer hardware speed from these timings."""
 import array
 import hashlib
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 from fractions import Fraction
 from pathlib import Path
 
-from repeat import BASE, HEAD, PROJ, CORPUS, REPS, decode, export, invoke, require, sha
+from repeat import BASE, HEAD, PROJ, CORPUS, REPS, decode, invoke, require, sha
 
-SIDES = ("base", "plain")
+SIDES = ("base", "head")
 REPORT = Path("report")
 FRAMES = dict(demo=300, title=180, cards=90, moving=60, grid=60, footage=60,
               fractal=30, three=30, mattes=30, mblur=30, moving4k=30, cards4k=30,
@@ -80,69 +82,133 @@ def check_output(plan, path):
     return result
 
 
-def run_scene(scene):
-    plan = plan_for(scene)
-    sources = inputs()
-    rows, checked, issues = [], {}, []
-    data = dict(plan=plan, sources=sources, rows=rows, checks=checked, issues=issues)
-    for i in range(REPS):
-        order = SIDES if i % 2 == 0 else SIDES[::-1]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            row = {s: export(plan, root, s) for s in order}
-            rows.append(row)
+def export(plan, root, side, trial, deadline):
+    output = root / side
+    output.mkdir()
+    png = plan["fmt"] == "png"
+    path = output / ("f_[#####].png" if png else "movie.mp4")
+    metrics = root / (side + ".rss")
+    log = REPORT / f"{plan['scene']}-{trial}-{side}.log"
+    cmd = ["/usr/bin/time", "-f", "%M", "-o", metrics, BASE if side == "base" else HEAD,
+           "render", "--gpu", "--json", "--project", PROJ / (plan["scene"] + ".ecproj"),
+           "--comp", plan["comp"], "--format", plan["fmt"], "--out", path, *plan["opts"]]
+    with log.open("w") as stream:
+        start = time.monotonic_ns()
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=stream, check=True,
+                                timeout=min(900, max(1, deadline - time.monotonic())))
+        elapsed = time.monotonic_ns() - start
+    timing = json.loads(result.stdout)["rendered"][0]["timing"]
+    require(timing["frames"] == plan["frames"], "frame count")
+    files = sorted(output.iterdir())
+    require(len(files) == (plan["frames"] if png else 1), "output count")
+    require(all(f.stat().st_size > 0 for f in files), "empty output")
+    if png:
+        require([f.name for f in files] == [f"f_{i:05}.png" for i in range(plan["frames"])],
+                "PNG numbering")
+    digest = hashlib.sha256("".join(map(sha, files)).encode()).hexdigest()
+    stderr = log.read_text(errors="replace")
+    transfers = re.findall(r"gpu transfers: (\d+) uploads \((\d+) bytes\), "
+                           r"(\d+) readbacks \((\d+) bytes\) so far", stderr)
+    # These counters include any intermediate effects. They do not prove packed-only residency.
+    totals = dict(zip(("uploads", "upload_bytes", "reads", "read_bytes"),
+                      map(int, transfers[-1]))) if transfers else {}
+    return dict(ns=elapsed, kib=int(metrics.read_text()), timing=timing, transfers=totals,
+                bytes=sum(f.stat().st_size for f in files), digest=digest,
+                gpu_error=bool(re.search(r"retired$|panicked at|GPU declined the frame", stderr, re.MULTILINE)))
+
+
+def run_pair(data, manifest, trial, deadline):
+    plan = data["plan"]
+    scene = plan["scene"]
+    order = SIDES if trial % 2 == 0 else SIDES[::-1]
+    row = {}
+    data["rows"].append(row)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for side in order:
+            row[side] = export(plan, root, side, trial, deadline)
             save(scene, data)
-            for s in order:
-                r = row[s]
-                require(r["ns"] > 0 and r["kib"] > 0, "invalid elapsed time or RSS")
-                if r["timing"].get("gpu_fallback_frames") or r["cache"]:
-                    issues.append(f"{s} unexpected fallback or cache")
-                # Exact file duplicates need only one independent decode per scene.
-                key = r["digest"]
-                if key not in checked:
-                    try:
-                        checked[key] = check_output(plan, root / s)
-                    except Exception as exc:
-                        traceback.print_exc()
-                        checked[key] = {"error": str(exc)}
-                        issues.append(f"{s} independent verification failed")
-            require(inputs() == sources, "project or media changed during trial")
-            save(scene, data)
-    if len(checked) != 1:
-        issues.append("different file bytes, quality review needed")
-    result = {}
-    for metric in ("ns", "kib"):
-        before, after = (statistics.median(r[s][metric] for r in rows) for s in SIDES)
-        result[metric] = dict(base=before, head=after, ratio=before/after)
-    if result["ns"]["ratio"] < 1:
-        issues.append("elapsed regression")
-    result["issues"] = issues
-    save(scene, data)
-    return result
+        adapters = set()
+        for side, r in row.items():
+            timing = r["timing"]
+            renderer, _, adapter = timing["renderer"].partition("; attached GPU adapter: ")
+            require(renderer.startswith("GPU Acceleration (") and "llvmpipe" in adapter.lower()
+                    and adapter.endswith("(Vulkan)"), f"{side} renderer {timing['renderer']}")
+            adapters.add(adapter)
+        require(len(adapters) == 1, "different adapters")
+        adapter, = adapters
+        require(adapter == manifest.setdefault("adapter", adapter), "changed adapter")
+        for side, r in row.items():
+            require(not r["timing"].get("gpu_fallback_frames") and not r["gpu_error"],
+                    f"{side} GPU loss or CPU fallback")
+            require(r["transfers"].get("reads", 0) > 0, f"{side} missing transfer evidence")
+            require(r["ns"] > 0 and r["kib"] > 0, "invalid elapsed time or RSS")
+            key = r["digest"]
+            if key not in data["checks"]:
+                data["checks"][key] = check_output(plan, root / side)
+        require(inputs() == data["sources"], "project or media changed during trial")
+        require(len(data["checks"]) == 1, "different bytes, quality review needed")
+        save(scene, data)
+        print(scene, trial+1, [(s, r["transfers"], r["timing"]["renderer"]) for s, r in row.items()])
 
 
 def main():
     require(REPS == 5 and sorted(CORPUS) == sorted(FRAMES), "unexpected trial matrix")
     run = os.environ["GITHUB_RUN_ID"] + "." + os.environ["GITHUB_RUN_ATTEMPT"]
-    manifest = {k: os.environ[k] for k in ("BASE", "HEAD_REV", "PATCH", "LIB_REV", "HARNESS", "GITHUB_SHA")}
-    manifest.update(run=run, binaries={})
+    previous = os.environ["BASE_RUN"] + "." + os.environ["BASE_ATTEMPT"]
+    manifest = {k: os.environ[k] for k in ("BASE", "HEAD_REV", "PATCH", "LIB_REV", "HARNESS",
+                                           "GITHUB_SHA", "BASE_WORKFLOW_REV", "WGPU_BACKEND")}
+    manifest.update(run=run, baseline_run=previous, binaries={}, software_vulkan_only=True)
     for side, rev, binary in (("base", "BASE", BASE), ("head", "HEAD_REV", HEAD)):
         require(Path(f"dist/{side}.rev").read_text().strip() == manifest[rev], "wrong commit")
-        require(Path(f"dist/{side}.run").read_text().strip() == run, "mixed run or attempt")
+        expected = previous if side == "base" else run
+        require(Path(f"dist/{side}.run").read_text().strip() == expected, "unexpected run or attempt")
         manifest["binaries"][side] = sha(binary)
         invoke(binary, "--help")
     save("manifest", manifest)
-    results, failures = {}, []
-    for scene in CORPUS:
+    deadline = time.monotonic() + 100 * 60
+    plans, held, results = {}, {}, {}
+    order = ["moving"] + [s for s in CORPUS if s != "moving"]
+    for scene in order:
         try:
-            results[scene] = run_scene(scene)
-            print(scene, results[scene])
-            if results[scene]["issues"]:
-                failures.append(scene)
-        except Exception:
+            plans[scene] = plan_for(scene)
+        except Exception as exc:
+            held[scene] = f"fixture: {exc}"
             traceback.print_exc()
-            failures.append(scene)
-    summary = dict(diagnostic_only=True, scenes=results, held=failures)
+    sources = inputs()
+    datasets = {s: dict(plan=plan, sources=sources, rows=[], checks={}) for s, plan in plans.items()}
+    # Visit every supported scene once before spending budget on further repetitions.
+    for trial in range(REPS):
+        for scene, data in datasets.items():
+            if scene in held:
+                continue
+            try:
+                require(time.monotonic() < deadline, "software adapter budget exhausted")
+                run_pair(data, manifest, trial, deadline)
+            except Exception as exc:
+                traceback.print_exc()
+                held[scene] = str(exc)
+                data["issue"] = str(exc)
+                save(scene, data)
+            save("manifest", manifest)
+            save("holds", held)
+            if "adapter" not in manifest:
+                held.update({s: "no verified adapter in first pair" for s in datasets if s not in held})
+                break
+    for scene, data in datasets.items():
+        if scene in held:
+            continue
+        rows = data["rows"]
+        require(len(rows) == REPS, "partial trial")
+        result = {}
+        for metric in ("ns", "kib"):
+            before, after = (statistics.median(r[s][metric] for r in rows) for s in SIDES)
+            result[metric] = dict(base=before, head=after, ratio=before/after)
+        if result["ns"]["ratio"] < 1:
+            held[scene] = "software elapsed regression"
+        results[scene] = result
+        print(scene, result)
+    summary = dict(diagnostic_only=True, software_vulkan_only=True, scenes=results, held=held)
     if len(results) == len(CORPUS):
         for metric in ("ns", "kib"):
             ratios = {k: v[metric]["ratio"] for k, v in results.items()}
@@ -151,7 +217,7 @@ def main():
                                    worst=worst, worst_regression_pct=max(0, 100*(1/ratios[worst]-1)))
             print(metric, summary[metric])
     save("summary", summary)
-    require(not failures, f"held scenes {failures}")
+    require(not held, f"held scenes {held}")
 
 
 if __name__ == "__main__":

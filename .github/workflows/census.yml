@@ -1,38 +1,82 @@
-name: Export integration census
+name: GPU wait stress and software Vulkan census
 on:
   push:
-    branches: [10wh/census-integration]
+    branches: [10wh/census-gpu]
 permissions:
   contents: read
+  actions: read
 env:
   HARNESS: 486c019cdd8cf24e9835091876913c64e688c9b6
   BASE: 394954b1812fbcb63c06ed9d2153716b1a4284bc
-  HEAD_REV: a6887eef57bf3ebf9c840338127b05c949f967e0
+  BASE_RUN: '51950120723'
+  BASE_ATTEMPT: '1'
+  BASE_WORKFLOW_REV: dd04a18019b75fea099bdf1ac90ba89c8a2138f3
+  WAIT_REV: cfa75e2d3bb6da06fb32c3c45fdc1380dbae6609
+  HEAD_REV: e6157bbcd6bc2e68832cfcc0276fbd27cb867431
+  WGPU_ADAPTER_NAME: llvmpipe
+  WGPU_BACKEND: vulkan
+  EFFECTCRAFT_REQUIRE_GPU: '1'
   PATCH: 87dacba88e7f07c35005985f0459eb9e84a2dd470bd5890ad49f4f4f7376150c
   LIB_REV: a754ce614e68eaa6f767c8ede383085666f89264
 defaults:
   run:
     shell: bash
 jobs:
+  stress:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.WAIT_REV }}
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$WAIT_REV"
+          sudo apt-get update -q
+          sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev mesa-vulkan-drivers
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: |
+          set -euo pipefail
+          mkdir stress
+          git rev-parse HEAD > stress/revision
+          cargo test --locked -p effectcraft-gpu --lib --no-run
+          failed=0
+          for i in {1..20}; do
+            echo "Round $i"
+            if ! timeout 120 cargo test --locked -q -p effectcraft-gpu --lib -- waits_survive --nocapture 2>&1 | tee "stress/$i.log" ||
+               ! grep -Fq 'test result: ok. 1 passed' "stress/$i.log" ||
+               grep -Eq 'panicked|no adapter, skipping' "stress/$i.log"; then
+              failed=$((failed+1))
+            fi
+          done
+          echo "Failed $failed/20"
+          test "$failed" = 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: wait-stress-${{ github.run_attempt }}
+          path: stress/
+          if-no-files-found: error
   build:
     if: github.repository == 'arnav-hiwarkar/effectcraft'
     runs-on: ubuntu-24.04
     timeout-minutes: 100
-    strategy:
-      fail-fast: false
-      matrix:
-        side: [base, head]
     env:
-      SIDE: ${{ matrix.side }}
+      SIDE: head
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ matrix.side == 'base' && env.BASE || env.HEAD_REV }}
+          ref: ${{ env.HEAD_REV }}
           persist-credentials: false
       - run: |
           set -euo pipefail
           sudo apt-get update -q
           sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
+          test "$(git rev-parse HEAD)" = "$HEAD_REV"
           patch=patches/craft-libs-all.patch
           echo "$PATCH  $patch" | sha256sum -c -
           git init -q /tmp/lib
@@ -40,7 +84,7 @@ jobs:
           git -C /tmp/lib checkout -q FETCH_HEAD
           git -C /tmp/lib apply "$PWD/$patch"
           printf '\npaths = ["/tmp/lib/crates/video"]\n' > /tmp/census.toml
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: census-${{ env.PATCH }}
       - run: |
@@ -54,50 +98,73 @@ jobs:
           sha256sum "dist/$SIDE" > "dist/$SIDE.sha256"
           rustc -vV > "dist/$SIDE.rustc"
           echo "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" > "dist/$SIDE.run"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: census-${{ matrix.side }}-${{ github.run_attempt }}
+          name: gpu-head-${{ github.run_attempt }}
           path: dist/
           if-no-files-found: error
   measure:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 125
     env:
       RAYON_NUM_THREADS: 4
+      EFFECTCRAFT_RQ_RENDERER: gpu
+      RUST_LOG: warn,effectcraft_gpu=debug,effectcraft_export=info
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.HARNESS }}
           path: tools
           sparse-checkout: bench
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: census-*-${{ github.run_attempt }}
-          merge-multiple: true
+          name: gpu-head-${{ github.run_attempt }}
           path: dist/
+      - name: Verify the existing base build from the integration census
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          test "$(gh api "$api/runs/$BASE_RUN/attempts/$BASE_ATTEMPT" --jq .head_sha)" = "$BASE_WORKFLOW_REV"
+          gh api "$api/runs/$BASE_RUN/artifacts" |
+            jq -e --arg name "census-base-$BASE_ATTEMPT" '
+              [.artifacts[] | select(.name == $name and .expired == false)]
+              | if length != 1 then error("missing or ambiguous baseline")
+                else .[0] | {id, name, digest} end' > dist/base.artifact.json
+          artifact=$(jq -r .id dist/base.artifact.json)
+          digest=$(jq -r .digest dist/base.artifact.json)
+          gh api "$api/artifacts/$artifact/zip" > baseline.zip
+          test "sha256:$(sha256sum baseline.zip | cut -d' ' -f1)" = "$digest"
+          unzip -q baseline.zip 'base' 'base.*' -d dist
+          test "$(cat dist/base.run)" = "$BASE_RUN.$BASE_ATTEMPT"
+          test "$(cat dist/base.rev)" = "$BASE"
+          grep -q '^effectcraft-gpu ' dist/base.tree
+          cmp dist/base.tree dist/head.tree
       - run: |
           set -euo pipefail
           sudo apt-get update -q
-          sudo apt-get install -qy ffmpeg time libfontconfig1 libasound2t64
+          sudo apt-get install -qy ffmpeg time libfontconfig1 libasound2t64 mesa-vulkan-drivers vulkan-tools
           sha256sum -c dist/*.sha256
           cmp dist/base.rustc dist/head.rustc
           chmod +x dist/base dist/head
           mkdir report
           lscpu > report/cpu.txt
+          vulkaninfo --summary > report/vulkan.txt
           ffmpeg -version > report/decoder.txt
           test "$(git -C tools rev-parse HEAD)" = "$HARNESS"
           cp dist/*.* report/
           ln -s base dist/cli-base
           ln -s head dist/cli-repeat
           BENCH="$PWD/dist" PYTHONPATH="$PWD/tools/bench" python3 -u bench/census.py "$PWD/dist/base"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: measurements-${{ github.run_attempt }}
+          name: software-vulkan-${{ github.run_attempt }}
           path: report/
           if-no-files-found: error
