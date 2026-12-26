@@ -7,11 +7,43 @@ use effectcraft_project::render_queue::{AlphaMode, Channels};
 use effectcraft_raster::Image;
 use rayon::prelude::*;
 
-pub(crate) struct Source<'a> {
-    pub img: &'a Image,
+pub(crate) struct Source<'a, I = Image> {
+    pub img: &'a I,
     pub channels: Channels,
     pub mode: AlphaMode,
     pub bg: [f32; 3],
+}
+
+/// A missing pixel is outside the visible picture (codec black). A
+/// transparent pixel inside the picture still participates in compositing.
+pub(crate) trait Picture: Sync {
+    fn read(&self, x: usize, y: usize) -> Option<[f32; 4]>;
+}
+
+impl Picture for Image {
+    #[inline]
+    fn read(&self, x: usize, y: usize) -> Option<[f32; 4]> {
+        let w = self.width as usize;
+        (x < w && y < self.height as usize).then(|| self.data[y * w + x])
+    }
+}
+
+/// Borrow the woven float image until packing finishes. The origin is
+/// expressed in this image's coordinates, even after a renderer clip.
+pub(crate) struct Crop<'a> {
+    pub img: &'a Image,
+    pub origin: (i32, i32),
+    pub visible: (u32, u32),
+}
+
+impl Picture for Crop<'_> {
+    #[inline]
+    fn read(&self, x: usize, y: usize) -> Option<[f32; 4]> {
+        if x >= self.visible.0 as usize || y >= self.visible.1 as usize {
+            return None;
+        }
+        Some(self.img.get(x as i64 + i64::from(self.origin.0), y as i64 + i64::from(self.origin.1)))
+    }
 }
 
 /// Clamp to 0..=1, mapping NaN to 0 (`f32::clamp` passes NaN through) so a NaN render
@@ -27,15 +59,11 @@ fn limited([r, g, b]: [f32; 3]) -> (f32, f32, f32) {
     (64.0 + 876.0 * l, (b - l) / 1.8556, (r - l) / 1.5748)
 }
 
-impl Source<'_> {
+impl<I: Picture> Source<'_, I> {
     /// Codec padding is black even over a coloured background, as in `fit`.
     #[inline]
     fn pixel(&self, x: usize, y: usize) -> [f32; 4] {
-        let w = self.img.width as usize;
-        if x >= w || y >= self.img.height as usize {
-            return [0.0; 4];
-        }
-        let p = self.img.data[y * w + x];
+        let Some(p) = self.img.read(x, y) else { return [0.0; 4] };
         let a = unit(p[3]);
         let rgb = match self.channels {
             Channels::Alpha => [a; 3],
@@ -125,7 +153,7 @@ fn sample(code: f32, scale: f32) -> u16 {
     (code * scale + 0.5).clamp(4.0 * scale, 1020.0 * scale - 1.0) as u16
 }
 
-impl Source<'_> {
+impl<I: Picture> Source<'_, I> {
     pub fn prores(&self, w: u32, h: u32, chroma: craft_video::prores::ChromaFormat) -> craft_video::prores::Result<craft_video::prores::Frame> {
         use craft_video::prores::{ChromaFormat, Frame};
         let bits = if chroma == ChromaFormat::Yuv444 { 12 } else { 10 };
@@ -167,6 +195,34 @@ impl Source<'_> {
 mod tests {
     use super::*;
     use craft_video::prores::ChromaFormat;
+
+    #[test]
+    fn borrowed_master_crop_distinguishes_signed_padding_from_codec_black() {
+        let mut img = Image::filled(13, 9, [0.0, 1.0, 0.0, 1.0]);
+        for y in 1..8 {
+            for x in 0..8 {
+                let a = [0.0, 1.0 / 65535.0, 0.32, 1.0][((x + y) % 4) as usize];
+                img.set(x, y, [2.0 * a, a / 3.0, 0.0, a]);
+            }
+        }
+        let crop = Crop { img: &img, origin: (-1, 1), visible: (9, 7) };
+        let image = img.crop(-1, 1, 9, 7);
+        let bg = [0.11, 0.65, 0.9];
+        for (channels, mode, grid) in [
+            (Channels::Rgb, AlphaMode::Straight, ChromaFormat::Yuv422),
+            (Channels::Alpha, AlphaMode::Straight, ChromaFormat::Yuv422),
+            (Channels::Rgba, AlphaMode::Straight, ChromaFormat::Yuv444),
+            (Channels::Rgba, AlphaMode::Premultiplied, ChromaFormat::Yuv444),
+        ] {
+            let staged = Source { img: &image, channels, mode, bg };
+            let direct = Source { img: &crop, channels, mode, bg };
+            for (w, h) in [(9, 7), (10, 8)] {
+                let a = staged.prores(w, h, grid).unwrap();
+                let b = direct.prores(w, h, grid).unwrap();
+                assert_eq!((a.y, a.cb, a.cr, a.alpha), (b.y, b.cb, b.cr, b.alpha), "{channels:?} {mode:?}");
+            }
+        }
+    }
 
     #[test]
     fn deep_colour_and_alpha_are_quantized_only_at_the_output() {
