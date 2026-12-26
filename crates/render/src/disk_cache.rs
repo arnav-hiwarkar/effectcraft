@@ -2239,6 +2239,11 @@ impl DiskCache {
         self.get_checked(Kind::Encoded, key, FORMAT_ENCODED_FILES, None, |body| decode_unit(body.strip_prefix(&key.to_le_bytes())?)).map(|(unit, _)| unit)
     }
 
+    /// Avoid deriving every frame key on a cold cache without copying the index.
+    pub fn has_encoded(&self) -> bool {
+        self.index.lock().is_ok_and(|index| index.map.keys().any(|(kind, _)| *kind == Kind::Encoded))
+    }
+
     /// Size hint for scheduling encoded reads. A replacement can change this
     /// before the read, so the reader also checks its own open file.
     pub fn encoded_bytes(&self, key: u128) -> Option<u64> {
@@ -2275,10 +2280,19 @@ impl DiskCache {
     /// picture made without a file it needs, no room). `true` means queued. The writer rechecks
     /// source stamps and staging space before replacing any existing piece.
     pub fn put_encoded(&self, key: u128, unit: EncodedUnit, files: &ReadFiles, since: u64, started: std::time::SystemTime) -> bool {
+        self.put_encoded_with_limit(key, unit, files, since, started, u64::MAX)
+    }
+
+    /// As [`Self::put_encoded`], refusing entries larger than the reader accepts,
+    /// including dependency paths, packet records and the sealed file envelope.
+    pub fn put_encoded_with_limit(&self, key: u128, unit: EncodedUnit, files: &ReadFiles, since: u64, started: std::time::SystemTime, max_file: u64) -> bool {
         if files.is_partial() || files.files().iter().any(|f| f.stamp == crate::reads::FileStamp::Missing) || !unit_fits(&unit) {
             return false;
         }
         let Some(entry) = EntryFiles::of(files, None).and_then(|f| f.settled(started)) else { return false };
+        if encoded_payload_len(&entry, &unit).and_then(|n| n.checked_add(16)).is_none_or(|n| n as u64 > max_file) {
+            return false;
+        }
         // (from a buffer an earlier render made, too)
         let since = files.since().map_or(since, |s| s.min(since));
         self.accepts_writes() && self.enqueue_format(Kind::Encoded, key, FORMAT_ENCODED_FILES, Payload::Encoded(unit, entry.clone()), Some((&entry, since)))
@@ -3413,6 +3427,24 @@ mod tests {
             limit.set(previous);
         });
         assert_eq!(dc.get_encoded(1), Some(unit(8)));
+    }
+
+    #[test]
+    fn the_encoded_write_limit_covers_the_sealed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dc = DiskCache::open(dir.path(), 1 << 26).unwrap();
+        let unit = EncodedUnit { packets: vec![EncodedPacket { data: vec![7; 300], key: true, offset: 0, after: 1 }] };
+        let write = |key, limit| dc.put_encoded_with_limit(key, unit.clone(), &ReadFiles::default(), dc.drop_generation(), std::time::SystemTime::now(), limit);
+        assert!(!dc.has_encoded());
+        assert!(write(1, u64::MAX));
+        dc.flush();
+        let bytes = dc.encoded_bytes(1).unwrap();
+        assert!(dc.has_encoded());
+        assert!(!write(2, bytes - 1));
+        assert!(write(3, bytes));
+        dc.flush();
+        assert_eq!(dc.get_encoded(2), None);
+        assert_eq!(dc.get_encoded(3), Some(unit));
     }
 
     #[test]
