@@ -599,6 +599,37 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
     }
 }
 
+#[test]
+fn an_integral_solid_builds_only_its_visible_source_and_fractional_edges_keep_the_filter() {
+    use crate::color::PxRect;
+    use crate::pipeline::MASKED_SOURCE_BUILDS;
+    use effectcraft_project::BitDepth;
+
+    let (mut p, cid, comp) = setup();
+    p.settings.working_space = None;
+    p.settings.blend_linear = false;
+    let mut layer = solid(&mut p, &comp, [0.7, 0.19, 0.48], 200, 100);
+    layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(61.0);
+    layer.switches.motion_blur = false;
+    p.comp_mut(cid).unwrap().layers.push(layer);
+    let r = PxRect { x0: 41, y0: 23, x1: 74, y1: 40 };
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        p.settings.bit_depth = depth;
+        for (x, y, full_source) in [(100.0, 50.0, false), (156.0, 81.0, false), (-40.0, -18.0, false), (190.0, 50.0, false), (156.25, 81.5, true)] {
+            let layer = &mut p.comp_mut(cid).unwrap().layers[0];
+            layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, y, 0.0]);
+            let mut renderer = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            let reference = renderer.comp_frame_cpu(cid, Tick::ZERO).crop(41, 23, 33, 17);
+            renderer.job = Some(1);
+            assert!(renderer.clip_output(cid, r));
+            MASKED_SOURCE_BUILDS.set(0);
+            let crop = renderer.comp_frame_cpu(cid, Tick::ZERO);
+            assert_eq!(MASKED_SOURCE_BUILDS.get() != 0, full_source, "{depth:?} {x} {y}");
+            assert!(crop == reference, "{depth:?} {x} {y}");
+        }
+    }
+}
+
 /// A precomp's transparent margins are left out before its effects, motion blur and matte.
 #[test]
 fn a_mostly_empty_precomp_draws_the_same_without_its_margins() {
