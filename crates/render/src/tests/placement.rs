@@ -399,6 +399,56 @@ fn reused_placement_matches_identity_parent_through_clipping_and_shutter_samplin
 }
 
 #[test]
+fn a_small_rotating_shutter_keeps_the_byte_backdrop_until_movie_packing() {
+    use crate::canvas::Canvas;
+    use effectcraft_raster::Pack;
+    use std::sync::Arc;
+
+    let (mut p, cid, mut comp) = setup();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    p.settings.working_space = None;
+    p.settings.blend_linear = false;
+    comp.enable_motion_blur = true;
+    (comp.width, comp.height) = (321, 193);
+    let mut layer = solid(&mut p, &comp, [0.2, 0.9, 0.7], 15, 11);
+    layer.switches.motion_blur = true;
+    layer.switches.sampling = effectcraft_project::Sampling::Bicubic;
+    layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(64.0);
+    layer.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([-125.0, 90.0, 100.0]);
+    let end = Tick::from_seconds_f64(1.0);
+    layer.props.prop_mut("transform/rotation").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(end, Value::Scalar(410.0))];
+    add_effect(&mut p, &mut layer, "ec.blur.gaussian", [15.0, 11.0], &[("blurriness", Value::Scalar(2.0))]);
+    let ctx = EvalCtx::new(&p, cid, &comp, Tick::from_seconds_f64(0.5));
+    let base = Arc::new(vec![[23, 57, 19, 113]; (comp.width * comp.height) as usize]);
+    let profile = Default::default();
+    for (x, shared) in [(122.25, true), (319.5, false)] {
+        layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 66.75, 0.0]);
+        for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve] {
+            layer.blend_mode = mode;
+            let draw = |immediate: bool| {
+                let mut r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+                if immediate {
+                    r.profile = Some(&profile);
+                }
+                let mut canvas = if shared {
+                    Canvas::shared(comp.width, comp.height, base.clone()).unwrap()
+                } else {
+                    Canvas::new(comp.width, comp.height)
+                };
+                let left = r.draw_layer_reusing(&ctx, &layer, &mut canvas, !shared, &mut None);
+                assert_eq!(left, crate::color::Region::Empty);
+                assert_eq!(canvas.byte_rows(Pack::Straight).is_some(), !immediate);
+                canvas
+            };
+            let expected = draw(true).finish();
+            assert!(expected.data.iter().any(|p| p[3] > 0.5));
+            assert_eq!(draw(false).finish().data, expected.data, "{mode:?} at {x}");
+            assert_eq!(draw(false).pack(Pack::Straight), expected.packed(Pack::Straight), "{mode:?} at {x}");
+        }
+    }
+}
+
+#[test]
 fn a_blurred_layer_leaves_only_where_it_lands_to_requantise() {
     use crate::color::Region;
 

@@ -855,7 +855,7 @@ impl<'a> Renderer<'a> {
         let blend = PlacementBlend { mode: layer.blend_mode, opacity, quantize };
         // (a profile times each layer's drawing)
         if self.profile.is_none()
-            && let Some(warp) = self.later((buf, key), (canvas.width, canvas.height), &pl, blend)
+            && let Some(warp) = self.later((buf, key), canvas, &pl, blend, footprint)
         {
             if let Some(warp) = warp {
                 canvas.draw(*warp);
@@ -1029,15 +1029,61 @@ impl<'a> Renderer<'a> {
 
     /// How to place a plain layer on a canvas of `size` once more layers are ready, when that is all
     /// there is to it. `Some(None)`: there is nothing to draw.
-    fn later(&self, (buf, key): (&Arc<Buf>, Option<u64>), size: (u32, u32), pl: &Placement, blend: PlacementBlend) -> Option<Option<Box<Warp<Source>>>> {
+    fn later(
+        &self,
+        (buf, key): (&Arc<Buf>, Option<u64>),
+        canvas: &Canvas,
+        pl: &Placement,
+        blend: PlacementBlend,
+        footprint: Region,
+    ) -> Option<Option<Box<Warp<Source>>>> {
         let PlacementBlend { mode, opacity, quantize } = blend;
-        let [m] = pl.matrices.as_slice() else { return None };
+        let size = (canvas.width, canvas.height);
+        let [m] = pl.matrices.as_slice() else {
+            return self.later_shutter(buf, canvas, pl, blend, footprint);
+        };
         let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: self.clip.map(|c| c.to_rect()) };
         // The footprint has nothing to round where the layer's own rounded pixels are copied onto a
         // clear canvas. Rounding them again changes nothing, and a canvas of bytes takes them.
         let quantize = quantize.or(self.pipe.levels.filter(|_| Warp::<Source>::is_copy(m, &opts)));
         let known = Known { bytes: || self.cache?.bytes_of(key?, buf), clear: || self.cache?.clear_tiles_of(key?, buf) };
         match Warp::plan(size, Source(buf.clone()), known, m, &opts, quantize) {
+            Planned::Later(warp) => Some(Some(warp)),
+            Planned::Nothing => Some(None),
+            Planned::Now(_) => None,
+        }
+    }
+
+    /// A small shutter does not need to expand a byte backdrop to floats.
+    /// Keep its unrounded coverage and colour until the final layer blend.
+    fn later_shutter(&self, buf: &Buf, canvas: &Canvas, pl: &Placement, blend: PlacementBlend, footprint: Region) -> Option<Option<Box<Warp<Source>>>> {
+        let Region::Rect(rect) = footprint else { return None };
+        let PlacementBlend { mode, opacity, quantize } = blend;
+        let size = (canvas.width, canvas.height);
+        let area = u64::from(rect.x1 - rect.x0) * u64::from(rect.y1 - rect.y0);
+        if quantize != Some(255.0)
+            || self.clip.is_some()
+            || mode.is_stencil()
+            || !(0.0..=1.0).contains(&opacity)
+            || area > u64::from(size.0) * u64::from(size.1) / 8
+            || canvas.byte_rows(effectcraft_raster::Pack::Premultiplied).is_none()
+        {
+            return None;
+        }
+        let (img, x, y) = self.isolated_crop(size, pl, buf, 1.0, None)?;
+        if img.is_empty() {
+            return Some(None);
+        }
+        if !img.data.iter().flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        // Only translate the finished sum. No second filter, source-byte
+        // shortcut or layer cache key is valid for this intermediate.
+        let source = Source(Arc::new(Buf { img, offset: [0.0; 2], scale: 1.0 }));
+        let m = Mat3::translate(vec2(f64::from(x), f64::from(y)));
+        let opts = WarpOpts { sampling: effectcraft_raster::Sampling::Nearest, opacity, mode, seed: pl.seed, clip: None };
+        let known = Known { bytes: || None, clear: || None };
+        match Warp::plan(size, source, known, &m, &opts, quantize) {
             Planned::Later(warp) => Some(Some(warp)),
             Planned::Nothing => Some(None),
             Planned::Now(_) => None,
