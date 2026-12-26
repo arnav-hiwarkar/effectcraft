@@ -207,6 +207,7 @@ mod tests {
         let cx = crate::Cx::new(&job);
         let producer = Producer {
             size,
+            pair_content: None,
             translation: Some(Translation::new(&cx, cx.comp().unwrap(), size).unwrap()),
             search_job: Some(&job),
             saliency: Some(crate::cert::saliency::Plan::new(&job).unwrap()),

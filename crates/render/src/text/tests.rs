@@ -771,6 +771,30 @@ fn fill_stroke_modes_order_layers() {
 }
 
 #[test]
+fn per_character_motion_keeps_plane_pixels_but_repainting_replaces_them() {
+    let (mut p, cid, comp) = setup(401, 201);
+    let mut doc = TextDoc { text: "M".into(), size: 68.0, fill: [1.0, 0.0, 0.0, 1.0], ..Default::default() };
+    let mut l = text_layer(&mut p, &comp, doc.clone());
+    l.switches.three_d = true;
+    set(&mut l, "text/perChar3d", Value::Bool(true));
+    animator(&mut p, &mut l, &["position"], &["range"]);
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let cache = crate::LayerCache::new(4 << 20);
+    let render = |p: &Project| cached_planes(&ctx(p, cid, 0.0), &p.comp(cid).unwrap().layers[0], 1.0, Some(&cache)).remove(0);
+    let (start, a) = render(&p);
+    set(&mut p.comp_mut(cid).unwrap().layers[0], "text/animators/#1/properties/position", Value::Vec3([3.5, 6.0, -50.0]));
+    let (moved, b) = render(&p);
+    assert_ne!(a, b);
+    assert!(Arc::ptr_eq(&start, &moved));
+    doc.fill = [0.0, 0.5, 1.0, 0.625];
+    set(&mut p.comp_mut(cid).unwrap().layers[0], "text/sourceText", Value::Text(Box::new(doc)));
+    let (painted, _) = render(&p);
+    let (cold, _) = per_char_planes(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0], 1.0).remove(0);
+    assert_ne!(painted.img.data, moved.img.data);
+    assert_eq!(painted.img.data, cold.img.data);
+}
+
+#[test]
 fn per_character_3d_projects_characters() {
     let (mut p, cid, comp) = setup(400, 200);
     let mut l = text_layer(&mut p, &comp, TextDoc { text: "MM".into(), size: 80.0, justify: effectcraft_keyframe::Justify::Center, ..Default::default() });
@@ -1252,6 +1276,50 @@ proptest::proptest! {
     }
 }
 
+#[test]
+fn joined_outlines_accept_new_ink_across_frames_and_clipped_windows() {
+    let (mut p, cid, comp) = setup(97, 61);
+    let mut doc = TextDoc { text: "ff Title".into(), size: 39.0, fill: [1.0, 0.0, 0.0, 1.0], ..Default::default() };
+    let l = text_layer(&mut p, &comp, doc.clone());
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let cache = crate::LayerCache::new(8 << 20);
+    let draw = |p: &Project, time, clip| render_cached(&ctx(p, cid, time), &p.comp(cid).unwrap().layers[0], 1.25, clip, Some(&cache));
+    let first = draw(&p, 0.0, None);
+    let before = cache.stats();
+    assert!(before.entries > 0);
+    doc.fill = [0.0, 0.25, 1.0, 1.0];
+    set(&mut p.comp_mut(cid).unwrap().layers[0], "text/sourceText", Value::Text(Box::new(doc)));
+    let changed = draw(&p, 0.5, None);
+    assert_ne!(first.img.data, changed.img.data);
+    assert_eq!(cache.stats().entries, before.entries);
+    for clip in [None, Some(kurbo::Rect::new(2.5, -29.25, 39.0, 8.0))] {
+        let warm = draw(&p, 1.0, clip);
+        let cold = render_in(&ctx(&p, cid, 1.0), &p.comp(cid).unwrap().layers[0], 1.25, clip);
+        assert_eq!(warm.offset, cold.offset);
+        assert_eq!(warm.img.data, cold.img.data);
+    }
+}
+
+#[test]
+fn tinting_directly_matches_a_premultiplied_patch_on_translucent_pixels() {
+    let mut mask = Mask::new(5, 3, 0.0);
+    let mut patch = Image::new(mask.width, mask.height);
+    let col = [1.125, 0.125, 0.875, 0.75];
+    for (i, (c, pixel)) in mask.data.iter_mut().zip(&mut patch.data).enumerate() {
+        *c = (i % 5) as f32 * 0.25;
+        let a = *c * (col[3] * 0.625);
+        *pixel = [col[0] * a, col[1] * a, col[2] * a, a];
+    }
+    for mode in [BlendMode::Normal, BlendMode::Multiply] {
+        let mut actual = Image::new(9, 7);
+        actual.data.fill([0.2, 0.3, 0.1, 0.5]);
+        let mut expected = actual.clone();
+        blit(&mut expected, &patch, [4, 4], mode);
+        paint_pass(&mut actual, [4, 4], mode, &mask, col, 62.5, [0.0; 2]);
+        assert_eq!(actual.data, expected.data);
+    }
+}
+
 /// Glyphs that touch or overlap are drawn as one outline, as After Effects draws a line of text:
 /// no light seam where their anti-aliased edges meet (the crossbars of "ff", #415).
 #[test]
@@ -1276,7 +1344,7 @@ fn touching_glyphs_join_without_a_seam() {
     let draw = |glyphs: Vec<PlacedGlyph>, blend: BlendMode| {
         let geom = TextGeom { doc: TextDoc::default(), glyphs, fill_stroke: 0, blend };
         let mut img = crate::Image::new(24, 20);
-        draw_glyphs(&geom, &mut img, &Mat3::IDENTITY, 1.0, None);
+        draw_glyphs(&geom, &mut img, &Mat3::IDENTITY, 1.0, None, None);
         img
     };
     let (white, red) = ([1.0; 4], [1.0, 0.0, 0.0, 1.0]);
@@ -1347,7 +1415,7 @@ fn faux_bold_under_a_non_uniform_scale() {
     assert_eq!(runs(&geom(vec![glyph(2.0), glyph(6.0)])).len(), 2, "bold glyphs stretched unevenly are drawn one by one");
     // x 6..10 → 54..90, grown by 2 × 9 = 18 → 36..108; y 4..16 grown by 2 → 2..18.
     let mut img = crate::Image::new(120, 24);
-    draw_glyphs(&geom(vec![glyph(6.0)]), &mut img, &Mat3::IDENTITY, 1.0, None);
+    draw_glyphs(&geom(vec![glyph(6.0)]), &mut img, &Mat3::IDENTITY, 1.0, None, None);
     for (x, y) in [(37, 10), (106, 10), (70, 3)] {
         assert!(img.get(x, y)[3] > 0.99, "bold ink at ({x}, {y}): {:?}", img.get(x, y));
     }
