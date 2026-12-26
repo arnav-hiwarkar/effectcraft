@@ -638,6 +638,56 @@ struct StreamKeys {
     on: JobRenderer,
     frames: FrameKeys,
     actions: Option<merkle::Memo>,
+    recurring_files: bool,
+}
+
+/// Keep this shortcut small even on million-frame timelines. Only a
+/// completely populated sequence with enough returns to amortize storage
+/// can bypass the ordinary adjacent-run preflight.
+const MAX_RECURRING_FILES: usize = 8;
+
+fn recurring_files(pieces: &[Piece], holds: impl Fn(u128) -> bool + Sync) -> bool {
+    let mut distinct = Vec::new();
+    let mut previous = None;
+    let mut runs = 0;
+    for (i, piece) in pieces.iter().enumerate() {
+        let Piece::Kept { start, end, key } = *piece else { return false };
+        if start != i as u64 || end != start + 1 {
+            return false;
+        }
+        if previous == Some(key) {
+            continue;
+        }
+        previous = Some(key);
+        runs += 1;
+        if !distinct.contains(&key) {
+            if distinct.len() == MAX_RECURRING_FILES {
+                return false;
+            }
+            distinct.push(key);
+        }
+    }
+    // A long uninterrupted hold already has its own single-buffer path.
+    distinct.len() > 1 && runs >= 10 * distinct.len() && distinct.par_iter().all(|&key| holds(key))
+}
+
+#[test]
+fn recurring_preflight_checks_every_distinct_file_and_declines_holes_or_stale_interiors() {
+    let mut timeline: Vec<_> = (0..128).map(|start| Piece::Kept { start, end: start + 1, key: u128::from(start % 2) }).collect();
+    timeline[67] = Piece::Kept { start: 67, end: 68, key: 2 };
+    let probes = Mutex::new(Vec::new());
+    assert!(recurring_files(&timeline, |key| {
+        lock(&probes).push(key);
+        true
+    }));
+    let mut probes = probes.into_inner().unwrap();
+    probes.sort_unstable();
+    assert_eq!(probes, [0, 1, 2]);
+    assert!(!recurring_files(&timeline, |key| key != 2));
+    timeline[67] = Piece::Make { start: 67, end: 68 };
+    assert!(!recurring_files(&timeline, |_| true));
+    timeline.remove(67);
+    assert!(!recurring_files(&timeline, |_| true));
 }
 
 impl<'c, 'a> Stream<'c, 'a> {
@@ -861,9 +911,14 @@ impl<'c, 'a> Stream<'c, 'a> {
                 Some(f) => f.cut(&frames, &have, actions.as_mut()),
                 None => self.cut(&frames, &have),
             };
-            let pieces = Self::checked(candidates, |key| self.kept.cache.holds_encoded(key));
+            let holds = |key| cache.holds_encoded(key);
+            let recurring_files = self.sequence_generation.is_some()
+                && on == JobRenderer::Cpu
+                && keys.stable_inputs()
+                && recurring_files(&candidates, holds);
+            let pieces = if recurring_files { candidates } else { Self::checked(candidates, holds) };
             let kept: u64 = pieces.iter().filter(|p| matches!(p, Piece::Kept { .. })).map(|p| p.range().end - p.range().start).sum();
-            (kept, StreamKeys { on, frames: keys, actions }, pieces)
+            (kept, StreamKeys { on, frames: keys, actions, recurring_files }, pieces)
         };
         let choices = match choice {
             Some(c) => vec![c.renderer],
@@ -1028,7 +1083,8 @@ impl<'c, 'a> Stream<'c, 'a> {
         let mut recent = HashMap::new();
         let Some(plan) = self.keys.get() else { return recent };
         // Changing the batch shape may change GPU packing. Leave that path alone.
-        if plan.on != JobRenderer::Cpu
+        if plan.recurring_files
+            || plan.on != JobRenderer::Cpu
             || !self.cx.sound()
             || !plan.frames.stable_inputs()
             || self.cx.choice().is_none_or(|choice| choice.renderer != plan.on)
@@ -1251,7 +1307,12 @@ impl<'c, 'a> Stream<'c, 'a> {
             return;
         }
         let Some(on) = self.cx.choice().map(|c| c.renderer) else { return };
-        let keys = self.keys.get_or_init(|| StreamKeys { on, frames: FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp), actions: None });
+        let keys = self.keys.get_or_init(|| StreamKeys {
+            on,
+            frames: FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp),
+            actions: None,
+            recurring_files: false,
+        });
         if keys.on != on {
             return;
         }
