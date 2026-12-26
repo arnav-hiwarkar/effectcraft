@@ -8,11 +8,20 @@ use super::{Result, invalid};
 // Stay inside limited range. Leave the remaining pipeline-fill pictures neutral.
 const MARKERS: [[u8; 3]; 3] = [[48, 96, 160], [160, 160, 96], [96, 80, 176]];
 
-pub(super) fn paint(bytes: &mut [u8], frame: u64) {
-    if frame > MARKERS.len() as u64 {
+// A ramp gives the encoder a predictable intermediate picture. The two
+// middle markers are separated by more than twice the luma tolerance.
+const RAMP: [[u8; 3]; 4] = [[48, 96, 160], [88, 116, 140], [128, 136, 120], [168, 156, 100]];
+
+fn markers(reorder: bool) -> &'static [[u8; 3]] {
+    if reorder { &RAMP } else { &MARKERS }
+}
+
+pub(super) fn paint(bytes: &mut [u8], frame: u64, reorder: bool) {
+    let markers = markers(reorder);
+    if frame > markers.len() as u64 {
         return;
     }
-    let [luma, u, v] = MARKERS.get(frame as usize).copied().unwrap_or([16, 128, 128]);
+    let [luma, u, v] = markers.get(frame as usize).copied().unwrap_or([16, 128, 128]);
     let (y, uv) = bytes.split_at_mut(bytes.len() / 3 * 2);
     y.fill(luma);
     for pair in uv.chunks_exact_mut(2) {
@@ -26,7 +35,7 @@ pub(super) fn readback(width: u32, height: u32) -> [u32; 2] {
     [width, height].map(|n| n.div_ceil(8) * 2)
 }
 
-fn check(mut output: impl Read, picture_len: usize, compact: bool) -> Result<()> {
+fn check(mut output: impl Read, picture_len: usize, compact: bool, reorder: bool) -> Result<()> {
     // Check every downloaded code after GPU scaling. The full-size
     // control samples every 31st code across each plane.
     let step = if compact { 1 } else { 31 };
@@ -34,7 +43,7 @@ fn check(mut output: impl Read, picture_len: usize, compact: bool) -> Result<()>
     // Drain the remaining markers even on mismatch so a broken decoder
     // pipe cannot mask the original sample error.
     let mut changed = false;
-    for [luma, u, v] in MARKERS {
+    for &[luma, u, v] in markers(reorder) {
         output.read_exact(&mut bytes)?;
         let (y, uv) = bytes.split_at(picture_len / 3 * 2);
         for (plane, stride, expected) in [(y, 1, luma), (uv, 2, u), (&uv[1..], 2, v)] {
@@ -54,7 +63,14 @@ fn check(mut output: impl Read, picture_len: usize, compact: bool) -> Result<()>
 }
 
 #[cfg(windows)]
-pub(super) fn verify(mut command: std::process::Command, plan: &super::Open, packets: Vec<u8>, compact: bool, by: std::time::Instant) -> Result<()> {
+pub(super) fn verify(
+    mut command: std::process::Command,
+    plan: &super::Open,
+    packets: Vec<u8>,
+    compact: bool,
+    reorder: bool,
+    by: std::time::Instant,
+) -> Result<()> {
     use std::io::Write;
     use std::process::Stdio;
     use std::thread;
@@ -76,7 +92,7 @@ pub(super) fn verify(mut command: std::process::Command, plan: &super::Open, pac
     let mut input = child.0.stdin.take().ok_or_else(|| invalid("missing D3D11 probe input"))?;
     let output = child.0.stdout.take().ok_or_else(|| invalid("missing D3D11 probe output"))?;
     let writer = thread::Builder::new().spawn(move || input.write_all(&packets))?;
-    let reader = thread::Builder::new().spawn(move || check(output, len, compact))?;
+    let reader = thread::Builder::new().spawn(move || check(output, len, compact, reorder))?;
     // Share the existing open deadline and kill the child on any early return.
     loop {
         if Instant::now() >= by {
@@ -108,13 +124,25 @@ mod tests {
             let len = (w * h * 3 / 2) as usize;
             let mut frames = vec![0; len * MARKERS.len()];
             for (i, frame) in frames.chunks_exact_mut(len).enumerate() {
-                paint(frame, i as u64);
+                paint(frame, i as u64, false);
             }
-            assert!(check(&frames[..], len, true).is_ok());
-            assert!(check(&frames[..], len + 2, true).is_err());
+            assert!(check(&frames[..], len, true, false).is_ok());
+            assert!(check(&frames[..], len + 2, true, false).is_err());
             frames[len..len + len / 2].fill(16);
-            assert!(check(&frames[..], len, true).is_err());
+            assert!(check(&frames[..], len, true, false).is_err());
         }
+    }
+
+    #[test]
+    fn reordered_probe_requires_display_order_through_the_second_idr() {
+        let mut pictures = [[0; 384]; 4];
+        for (i, frame) in pictures.iter_mut().enumerate() {
+            paint(frame, i as u64, true);
+        }
+        assert!(check(pictures.as_flattened(), 384, false, true).is_ok());
+        assert!(check(pictures[..3].as_flattened(), 384, false, true).is_err());
+        pictures.swap(1, 2);
+        assert!(check(pictures.as_flattened(), 384, false, true).is_err());
     }
 
     #[test]
@@ -122,21 +150,21 @@ mod tests {
         let len = 128 * 128 * 3 / 2;
         let mut frames = vec![0; len * MARKERS.len()];
         for (i, frame) in frames.chunks_exact_mut(len).enumerate() {
-            paint(frame, i as u64);
+            paint(frame, i as u64, false);
             for code in frame {
                 *code += 3;
             }
         }
-        assert!(check(&frames[..], len, false).is_ok());
-        assert!(check(&frames[..frames.len() - 1], len, false).is_err());
+        assert!(check(&frames[..], len, false, false).is_ok());
+        assert!(check(&frames[..frames.len() - 1], len, false, false).is_err());
         let mut wrong = frames.clone();
         wrong.push(0);
-        assert!(check(&wrong[..], len, false).is_err());
+        assert!(check(&wrong[..], len, false, false).is_err());
         wrong.copy_within(0..len, len);
-        assert!(check(&wrong[..frames.len()], len, false).is_err());
+        assert!(check(&wrong[..frames.len()], len, false, false).is_err());
         for pair in frames[len * 2 / 3..len].chunks_exact_mut(2) {
             pair.swap(0, 1);
         }
-        assert!(check(&frames[..], len, false).is_err());
+        assert!(check(&frames[..], len, false, false).is_err());
     }
 }

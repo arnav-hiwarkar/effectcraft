@@ -1,3 +1,5 @@
+pub(crate) mod content;
+
 use rayon::iter::IntoParallelIterator;
 use std::cell::RefCell;
 
@@ -419,29 +421,6 @@ impl<'a> Renderer<'a> {
         Some(())
     }
 
-    /// The layer's source drawn at each of `times` and averaged (premultiplied) on the union of
-    /// their bounds. Content that also changes its raster scale within the shutter, or would need
-    /// an outsized buffer, is drawn once.
-    pub(crate) fn blurred_source(&self, ctx: &EvalCtx, layer: &Layer, times: &[Tick]) -> Option<Buf> {
-        let bufs: Vec<Buf> = times.iter().filter_map(|t| self.source(&ctx.at(*t), layer)).collect();
-        let scale = bufs.first()?.scale;
-        // Pixel = layer point × scale + offset: with the largest offset every buffer lands at
-        // x + (off - its offset) ≥ 0.
-        let off = [0, 1].map(|i| bufs.iter().map(|b| b.offset[i]).fold(f64::MIN, f64::max));
-        let w = bufs.iter().map(|b| off[0] - b.offset[0] + b.img.width as f64).fold(0.0, f64::max).ceil();
-        let h = bufs.iter().map(|b| off[1] - b.offset[1] + b.img.height as f64).fold(0.0, f64::max).ceil();
-        if bufs.iter().any(|b| (b.scale - scale).abs() > 1e-9) || !(w * h).is_finite() || w * h > (1u64 << 26) as f64 {
-            return self.source(ctx, layer);
-        }
-        let mut acc = Image::new(w as u32, h as u32);
-        let k = 1.0 / bufs.len() as f32;
-        for b in &bufs {
-            let m = Mat3::translate(vec2(off[0] - b.offset[0], off[1] - b.offset[1]));
-            effectcraft_raster::accumulate_warp(&mut acc, &b.img, &m, effectcraft_raster::Sampling::Bilinear, k);
-        }
-        Some(Buf { img: acc, offset: off, scale })
-    }
-
     /// A processed-layer cache key that also covers content motion blur (the averaged source
     /// depends on the content at every sub-sample).
     pub(crate) fn content_key(&self, ctx: &EvalCtx, layer: &Layer, key: Option<u64>) -> Option<u64> {
@@ -655,6 +634,9 @@ impl<'a> Renderer<'a> {
         }
         // Sub-samples sum straight into one buffer (each warp is row-parallel).
         let mut source = WarpSource::new(&buf.img);
+        if source.blend_shutter(target, &pl.matrices, &opts) {
+            return None;
+        }
         // Like the whole shutter below, average all samples before applying opacity,
         // blend mode and the caller's eventual quantisation.
         let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
@@ -743,20 +725,23 @@ impl<'a> Renderer<'a> {
         if matte.is_some() || layer.preserve_transparency {
             let canvas = canvas.image();
             let size = (canvas.width, canvas.height);
-            if let Some((m, kind)) = matte
-                && layer.blend_mode == BlendMode::Normal
-                && !layer.preserve_transparency
+            // Zero times a nonfinite alpha can change even untouched pixels.
+            let finite = !layer.preserve_transparency || canvas.data.par_iter().all(|p| p[3].is_finite());
+            // (a stencil's transparent pixels act on the canvas too)
+            if finite
+                && !layer.blend_mode.is_stencil()
                 && let Some(crop) = self.isolated_crop(size, &pl, buf, 1.0)
             {
-                self.blend_matted_crop(ctx, (m, kind), crop, canvas, opacity);
+                self.blend_matted_crop(ctx, layer, matte, crop, canvas, opacity);
                 return footprint;
             }
             // Render in isolation, then matte / preserve transparency, then blend.
             let mut iso = Image::new(canvas.width, canvas.height);
             let drawn = self.place_changed(&pl, buf, &mut iso, PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None });
-            if matte.is_some() && layer.blend_mode == BlendMode::Normal && let Some(bounds) = drawn
-                // Zero times a nonfinite alpha can change even untouched pixels.
-                && (!layer.preserve_transparency || canvas.data.par_iter().all(|p| p[3].is_finite()))
+            if matte.is_some()
+                && layer.blend_mode == BlendMode::Normal
+                && finite
+                && let Some(bounds) = drawn
             {
                 let bounds = self.apply_track_matte(ctx, layer, &mut iso, None, Some(bounds));
                 zip_rect(canvas, &iso, bounds, |dst, src| {
@@ -826,17 +811,18 @@ impl<'a> Renderer<'a> {
         }
         if self.paired_effect_motion(ctx, layer) {
             let canvas = canvas.image();
-            let backdrop = canvas.clone();
+            // The original canvas remains the immutable backdrop until every
+            // sample succeeds. Initialize the scratch image on its first use.
             let mut accumulated = Image::new(canvas.width, canvas.height);
-            let mut sample_canvas = backdrop.clone();
+            let mut sample_canvas = Image { width: canvas.width, height: canvas.height, data: Vec::new() };
             let sampled = self.sample_paired_effect_motion(ctx, layer, |sample, at, weight| {
-                sample_canvas.data.clone_from(&backdrop.data);
+                sample_canvas.data.clone_from(&canvas.data);
                 sample.draw_layer(at, layer, &mut sample_canvas, blank);
-                for (dst, src) in accumulated.data.iter_mut().zip(&sample_canvas.data) {
+                accumulated.data.par_iter_mut().zip(&sample_canvas.data).with_min_len(4096).for_each(|(dst, src)| {
                     for channel in 0..4 {
                         dst[channel] += src[channel] * weight;
                     }
-                }
+                });
                 Some(())
             });
             if sampled.is_some() {
@@ -953,50 +939,68 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    /// A single warp onto transparent black. A shutter also needs a blend after
-    /// its weighted sum, which stays in `place_changed`.
+    /// What [`Self::place_changed`] draws on transparent black in Normal mode, and its origin.
     fn isolated_crop(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32) -> Option<(Image, u32, u32)> {
         if pl.matrices.len() != 1 {
-            return None;
+            // A shutter's weighted sum is blended after it, once.
+            let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
+            let (acc, x, y) = WarpSource::new(&buf.img).isolated(size, &pl.matrices, &sum)?;
+            let mut img = Image::new(acc.width, acc.height);
+            img.blend_from(&acc, BlendMode::Normal, opacity, 0);
+            return Some((img, x, y));
         }
         let opts = WarpOpts { sampling: pl.sampling, opacity, clip: self.clip.map(|c| c.to_rect()), ..Default::default() };
         WarpSource::new(&buf.img).isolated(size, &pl.matrices, &opts)
     }
 
     /// Keep the two landings independent. The matte may extend beyond the layer,
-    /// and an inverted matte still acts where its own picture is transparent.
-    fn blend_matted_crop(&self, ctx: &EvalCtx, (m, kind): (&Layer, MatteKind), crop: (Image, u32, u32), canvas: &mut Image, opacity: f32) {
+    /// and an inverted matte still acts where its own picture is transparent. The rest is
+    /// [`Self::composite_iso`] on the crop; with Preserve Transparency the canvas alpha is finite.
+    fn blend_matted_crop(&self, ctx: &EvalCtx, layer: &Layer, matte: Option<(&Layer, MatteKind)>, crop: (Image, u32, u32), canvas: &mut Image, opacity: f32) {
         let (mut iso, mut x, mut y) = crop;
         let size = (canvas.width, canvas.height);
-        let (matte, mx, my, drawn) = if m.is_active_at(ctx.time)
-            && let Some(buf) = self.layer_buf(ctx, m)
-        {
-            let mo = ctx.opacity(m) as f32;
-            let pl = self.placement(ctx, m, &buf);
-            if let Some((img, left, top)) = self.isolated_crop(size, &pl, &buf, mo) {
-                (img, left, top, None)
+        if let Some((m, kind)) = matte {
+            let (matte, mx, my, drawn) = if m.is_active_at(ctx.time)
+                && let Some(buf) = self.layer_buf(ctx, m)
+            {
+                let mo = ctx.opacity(m) as f32;
+                let pl = self.placement(ctx, m, &buf);
+                if let Some((img, left, top)) = self.isolated_crop(size, &pl, &buf, mo) {
+                    (img, left, top, None)
+                } else {
+                    let mut img = Image::new(size.0, size.1);
+                    let drawn = self.place_changed(&pl, &buf, &mut img, PlacementBlend { mode: BlendMode::Normal, opacity: mo, quantize: None });
+                    (img, 0, 0, drawn)
+                }
             } else {
-                let mut img = Image::new(size.0, size.1);
-                let drawn = self.place_changed(&pl, &buf, &mut img, PlacementBlend { mode: BlendMode::Normal, opacity: mo, quantize: None });
-                (img, 0, 0, drawn)
+                (Image::new(0, 0), 0, 0, None)
+            };
+            let bounds = [x.saturating_sub(mx), y.saturating_sub(my), (x + iso.width).saturating_sub(mx), (y + iso.height).saturating_sub(my)];
+            if !matte_bounds_safe(&matte, drawn, bounds) {
+                // A nonfinite matte can change even transparent pixels outside the
+                // crop. Restore them without evaluating the layer or matte twice.
+                iso = iso.crop(-i64::from(x), -i64::from(y), size.0, size.1);
+                (x, y) = (0, 0);
             }
-        } else {
-            (Image::new(0, 0), 0, 0, None)
-        };
-        let bounds = [x.saturating_sub(mx), y.saturating_sub(my), (x + iso.width).saturating_sub(mx), (y + iso.height).saturating_sub(my)];
-        if !matte_bounds_safe(&matte, drawn, bounds) {
-            // A nonfinite matte can change even transparent pixels outside the
-            // crop. Restore them without evaluating the layer or matte twice.
-            iso = iso.crop(-i64::from(x), -i64::from(y), size.0, size.1);
-            (x, y) = (0, 0);
+            let (dx, dy) = (i64::from(x) - i64::from(mx), i64::from(y) - i64::from(my));
+            iso.rows_mut().for_each(|(j, row)| {
+                for (i, p) in row.iter_mut().enumerate() {
+                    apply_matte_pixel(p, matte.get(i as i64 + dx, j as i64 + dy), kind);
+                }
+            });
         }
-        let (dx, dy) = (i64::from(x) - i64::from(mx), i64::from(y) - i64::from(my));
-        iso.rows_mut().for_each(|(j, row)| {
-            for (i, p) in row.iter_mut().enumerate() {
-                apply_matte_pixel(p, matte.get(i as i64 + dx, j as i64 + dy), kind);
-            }
-        });
-        canvas.blend_from_at(&iso, x, y, BlendMode::Normal, opacity, 0);
+        if layer.preserve_transparency {
+            let below = &*canvas;
+            iso.rows_mut().for_each(|(j, row)| {
+                for (i, p) in row.iter_mut().enumerate() {
+                    let alpha = below.get(i64::from(x) + i as i64, i64::from(y) + j as i64)[3];
+                    for c in p.iter_mut() {
+                        *c *= alpha;
+                    }
+                }
+            });
+        }
+        canvas.blend_from_at(&iso, x, y, layer.blend_mode, opacity, layer.id.0 as u32);
     }
 
     /// Apply the track matte / preserve transparency to an isolated layer render, then blend.
