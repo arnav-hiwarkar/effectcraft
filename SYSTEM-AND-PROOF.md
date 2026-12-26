@@ -199,7 +199,7 @@ Measure fresh exports with repeated and changing footage, shifted spans, fractio
 | ProRes, `2529b6912` | Equal adjacent packed RGBA8 pictures in one multicore batch. | Full byte comparisons after cheap rejects. Backoff can miss repeats. |
 | [Sparse conversion](docs/sparse-convert.md), `98aad6fc2` | Aligned 8-bit chroma cells go directly into the copied destination planes. | Copying the old picture remains. Odd boundaries and other code modes take the existing conversion. |
 | [Deep HEVC](docs/deep-sink.md), `aa3431e17` | Share the immutable Main10 packing result with the CPU GOP cache. | A distinct 1080p picture has 6,220,800 bytes of planar samples. This is a potential copy saving per admission. Sharing itself adds bookkeeping. |
-| [Packed GPU readback](docs/parallel-gop-readback.md), `4b6e38383` | Experiment with `EFFECTCRAFT_GPU_GOP_PLANES=1` on eligible parallel quality-mode exports with the GPU already chosen. | Disabled for persistent reuse and the initial Auto decision. Confirm real multi-worker admission, fallback, range, precision and device loss before relying on it. |
+| [Packed GPU readback](docs/parallel-gop-readback.md), `4b6e38383` | Eligible parallel exports and their GPU probes request packed pictures by default. Set `EFFECTCRAFT_GPU_GOP_PLANES=0` to opt out. | Excludes persistent reuse, deferred devices and selected CPU jobs. Confirm real multi-worker admission, fallback, range, precision and device loss before relying on it. |
 
 The [streaming WebM muxer](WEBM-STREAM.md) from `7462e94cd` sizes each cluster before writing borrowed video, auxiliary alpha and audio bytes. Cluster payload staging is avoided at the cost of more writes. The destination must still propagate failures from any write and the final Segment size patch.
 

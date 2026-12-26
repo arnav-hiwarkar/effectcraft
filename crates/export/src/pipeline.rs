@@ -2495,10 +2495,18 @@ impl<'a> Cx<'a> {
         Ok(())
     }
 
-    /// Decide before Auto can measure any frames. Its retained RGBA samples must not become a
-    /// prefix of a packed run.
+    /// Select the handoff before Auto probes. Both the probe and the rest
+    /// of the group then use draw_gop's same per-renderer conversion.
     pub(crate) fn gpu_gop_planes(&self) -> bool {
-        self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Gpu) && std::env::var("EFFECTCRAFT_GPU_GOP_PLANES").is_ok_and(|v| v == "1")
+        self.gpu_gop_planes_for(std::env::var_os("EFFECTCRAFT_GPU_GOP_PLANES").as_deref())
+    }
+
+    fn gpu_gop_planes_for(&self, setting: Option<&std::ffi::OsStr>) -> bool {
+        setting.is_none_or(|s| s == "1")
+            && self.job.options.kept.is_none()
+            && !self.deferred()
+            && self.choice().is_none_or(|c| c.renderer == crate::JobRenderer::Gpu)
+            && self.job.accel.is_some_and(|a| a.available())
     }
 
     /// Keep this experiment to generated 2D artwork. In particular no file reads to repeat or
@@ -2981,6 +2989,8 @@ impl<'a> Cx<'a> {
     /// GPU rounding may differ, so leave jobs configured to keep encoded pictures on their
     /// original path. The cache key does not distinguish the two conversions.
     pub(crate) async fn gop_frames(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), input: Input, packed: bool) -> Vec<Pixels> {
+        // After a CPU win the following groups can use CPU-only holds and tiles.
+        let packed = packed && self.choice().is_none_or(|c| c.renderer == crate::JobRenderer::Gpu);
         if self.exact_holds
             && !packed
             && let Some(to) = self.exact_input(comp, (channels, w, h), input)
@@ -4425,6 +4435,11 @@ mod tests {
                 options: crate::JobOptions { renderer: Some(&gpu), kept, strict_footage: true, ..Default::default() },
             };
             let cx = Cx::new(&job);
+            let packed = cx.gpu_gop_planes_for(None);
+            assert_eq!(packed, kept.is_none());
+            assert!(!cx.gpu_gop_planes_for(Some("0".as_ref())));
+            // Also exercise persistent-cache exclusion when the scheduler
+            // supplies a packed request despite the early exclusion.
             let input = Input::Yuv420(Yuv420::default());
             let pictures = block_on(cx.gop_frames(cx.comp().unwrap(), vec![0, 4, 8, 12], (Channels::Rgb, 16, 8), input, true));
             let y: Vec<_> = pictures
@@ -4441,6 +4456,29 @@ mod tests {
             } else {
                 assert_eq!(device.requests.load(Ordering::Relaxed), 4);
                 assert_eq!(y, [64, 235, 16, 76]);
+
+                // Start undecided without mutating process-wide environment.
+                // Either timing winner is valid. Only its prefix may survive.
+                let auto = Cx::new(&job);
+                *auto.choice.lock().unwrap() = None;
+                let packed = auto.gpu_gop_planes_for(None);
+                device.requests.store(0, Ordering::Relaxed);
+                let frames = block_on(auto.gop_frames(auto.comp().unwrap(), vec![0, 4, 8, 12], (Channels::Rgb, 16, 8), input, packed));
+                assert!(device.requests.load(Ordering::Relaxed) > 0, "Auto never tried packed GPU planes");
+                let y: Vec<_> = frames
+                    .into_iter()
+                    .map(|p| match p {
+                        Pixels::Yuv420(_, Frame420::Bits8(p)) => p.y[0],
+                        _ => panic!("expected eight-bit planes"),
+                    })
+                    .collect();
+                match auto.choice().unwrap().renderer {
+                    crate::JobRenderer::Gpu => assert_eq!(y, [64, 235, 16, 76]),
+                    crate::JobRenderer::Cpu => {
+                        assert_eq!(y, [16; 4]);
+                        assert!(!auto.gpu_gop_planes_for(None));
+                    }
+                }
             }
         }
     }
