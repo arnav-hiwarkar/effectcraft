@@ -1,7 +1,6 @@
 //! A group names its ordered picture closures. The action that encodes it
 //! also names the stream. Neither node vouches for a cache entry's files.
 
-use std::collections::HashSet;
 use std::ops::Range;
 
 use crate::lattice::{NodeId, Unit};
@@ -77,7 +76,7 @@ impl Fixed {
         Some(Memo { fixed: self, generation: stream.kept.cache.drop_generation(), keys: vec![None; groups as usize] })
     }
 
-    pub(super) fn cut(self, frames: &[Option<u128>], have: &HashSet<u128>, mut memo: Option<&mut Memo>) -> Vec<Piece> {
+    pub(super) fn cut(self, frames: &[Option<u128>], have: &impl Fn(u128) -> bool, mut memo: Option<&mut Memo>) -> Vec<Piece> {
         // Keep each slot at its grid index, even across unknowns and misses.
         Stream::cut_by(Grid::Every(self.interval), self.total, 0, |start| {
             let end = self.end(start);
@@ -85,7 +84,7 @@ impl Fixed {
             if let Some(table) = &mut memo {
                 *table.keys.get_mut((start / self.interval) as usize)? = Some(key);
             }
-            have.contains(&key).then_some((end, key))
+            have(key).then_some((end, key))
         })
     }
 }
@@ -112,7 +111,7 @@ impl Memo {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[test]
 fn repeat_dag_plans_match_ordered_picture_lists_even_after_unknowns() {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     let dir = tempfile::tempdir().unwrap();
     let cache = DiskCache::open(dir.path(), 1 << 20).unwrap();
@@ -123,7 +122,7 @@ fn repeat_dag_plans_match_ordered_picture_lists_even_after_unknowns() {
         // Model a prior export by the actual ordered slices it stored. No
         // digest or planner decides which slices the oracle considers equal.
         let stored: HashMap<_, _> = seed.chunks(width).map(|group| (group, fixed.action(group.iter().copied()).unwrap())).collect();
-        let have = stored.values().copied().collect();
+        let have: HashSet<_> = stored.values().copied().collect();
         let mut memo = Memo { fixed, generation: cache.drop_generation(), keys: vec![None; seed.len().div_ceil(width)] };
         // Exhaust every timeline over two known leaves and an unknown one.
         // This includes repeated and relocated groups, permutations, holes
@@ -135,7 +134,7 @@ fn repeat_dag_plans_match_ordered_picture_lists_even_after_unknowns() {
                 leaf
             });
             memo.keys.fill(None);
-            let plan = fixed.cut(&frames, &have, Some(&mut memo));
+            let plan = fixed.cut(&frames, &|key| have.contains(&key), Some(&mut memo));
             let mut cursor = 0;
             for piece in plan {
                 let range = piece.range();
