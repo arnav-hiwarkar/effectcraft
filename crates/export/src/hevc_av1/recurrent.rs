@@ -35,3 +35,102 @@ impl GopCache {
         candidates.find(|f| !f.same_picture(first)).filter(|f| f.matches(p))
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::encode::{Codes, Packet, Pixels, VideoEncoder};
+    use crate::hevc_av1::{Hevc, HevcPlanes};
+    use effectcraft_project::render_queue::{CodecProfile, OutputFormat, OutputModule, RateControlMode};
+    use effectcraft_time::FrameRate;
+    use std::sync::Arc;
+
+    const FULL: usize = 64 * 32 * 3;
+
+    fn movie() -> Hevc<'static> {
+        let mut output = OutputModule::for_format(OutputFormat::Hevc);
+        output.codec.rate_control = RateControlMode::Quality;
+        output.codec.profile = CodecProfile::Main10;
+        output.keyframe_interval = 6;
+        let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+        Hevc::new(64, 32, FrameRate::FPS_25, &output, codes, 18, None).unwrap()
+    }
+
+    fn input(y: u16) -> Planes<u16> {
+        Planes { y: vec![y; 64 * 32], u: vec![512; 32 * 16], v: vec![512; 32 * 16] }
+    }
+
+    #[test]
+    fn alternating_fresh_inputs_fit_two_pictures_and_still_charge_every_packet() {
+        let encoder = movie();
+        let mut cache = GopCache::new(encoder.enc.config(), 18).unwrap();
+        let budget = 2 * FULL + 6;
+        for i in 0..6 {
+            let p = input(if i % 2 == 0 { 96 } else { 800 });
+            let packet = Packet { data: vec![i as u8], key: i == 0, cto: 0 };
+            if i == 5 {
+                assert!(!cache.remember(HevcPlanes::Borrowed(&p), &packet, budget - 1, None));
+            }
+            assert!(cache.remember(HevcPlanes::Borrowed(&p), &packet, budget, None));
+            assert!(cache.frames[i].same_picture(&cache.frames[i % 2]));
+        }
+        let renewed = Arc::new(input(96));
+        let owner = still::Source::Deep(Arc::downgrade(&renewed));
+        assert!(cache.known_hit(6, &owner).is_none());
+        assert!(cache.frames[0].matches(&renewed));
+        cache.hit(0, Some(owner.clone()));
+        assert!(cache.known_hit(7, &owner).is_none());
+        let hit = cache.known_hit(8, &owner).unwrap();
+        assert_eq!(hit.data, cache.frames[2].packet.data);
+        assert!(!hit.key);
+        cache.frames.truncate(2);
+        assert!(cache.known_hit(8, &owner).is_none());
+    }
+
+    #[test]
+    fn colliding_probes_share_only_exact_patches() {
+        let encoder = movie();
+        let mut cache = GopCache::new(encoder.enc.config(), 18).unwrap();
+        let base = input(96);
+        for (i, pulse) in [0, 1, 2, 1, 3, 2].into_iter().enumerate() {
+            let mut p = base.clone();
+            p.v[17] += pulse;
+            assert!(Probe::read(&base) == Probe::read(&p));
+            let packet = Packet { data: vec![i as u8], key: i == 0, cto: 0 };
+            assert!(cache.remember(HevcPlanes::Borrowed(&p), &packet, 3 * FULL, None));
+            assert!(cache.frames[i].matches(&p));
+        }
+        assert!(cache.frames[1].same_picture(&cache.frames[3]));
+        assert!(cache.frames[2].same_picture(&cache.frames[5]));
+        assert!(!cache.frames[1].same_picture(&cache.frames[4]));
+    }
+
+    #[test]
+    fn replay_then_an_unsampled_chroma_edit_matches_continuous_encoding() {
+        let mut trial = movie();
+        let mut reference = craft_video::hevc::Encoder::new(trial.enc.config().clone()).unwrap();
+        let mut tight = GopCache::new(trial.enc.config(), 18).unwrap();
+        for i in 0..18 {
+            let mut p = input(if i % 2 == 0 { 96 } else { 800 });
+            p.v[17] ^= u16::from(i == 17);
+            let frame = craft_video::hevc::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: 64, uv_stride: 32 };
+            let expected = reference.encode(&frame).unwrap();
+            let p = Arc::new(p);
+            let packets = trial.encode(&Pixels::Hevc10(Arc::clone(&p)), i).unwrap();
+            let [actual] = packets.as_slice() else { panic!("expected a single picture") };
+            assert_eq!((&actual.data, actual.key, actual.cto), (&expected.data, expected.keyframe, 0), "picture {i}");
+            if i < 6 {
+                // Force the same admission pressure as a long UHD group.
+                assert!(tight.remember(HevcPlanes::Shared(&p), actual, 2 * FULL + FULL / 2, None));
+                if i == 5 {
+                    std::mem::swap(trial.gop.as_mut().unwrap(), &mut tight);
+                }
+            }
+        }
+        assert_eq!(trial.enc.last_reconstruction(), reference.last_reconstruction());
+        let p = input(96);
+        let next = craft_video::hevc::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: 64, uv_stride: 32 };
+        // One complete hit, then five reconstructed inputs and one changed picture.
+        assert_eq!(trial.enc.encode(&next).unwrap().pts, 12);
+    }
+}
