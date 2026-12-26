@@ -65,7 +65,7 @@ fn fresh(path: &str) -> bool {
 /// is created until the owner reaches this output in the queue.
 #[must_use]
 pub struct StagedMovie {
-    recipe: Option<Box<OutputModule>>,
+    recipe: Box<OutputModule>,
     written: Written,
     report: Option<Report>,
 }
@@ -75,16 +75,17 @@ pub use StagedMovie as StagedFile;
 pub use StagedMovie as StagedWebm;
 
 impl StagedMovie {
-    pub(crate) fn open(report: Report) -> Result<(Out<'static>, Self)> {
+    pub(crate) fn open(report: Report, output: &OutputModule) -> Result<(Out<'static>, Self)> {
         let path = report.path.clone();
-        let mut stage = Self { recipe: None, written: Written::default(), report: Some(report) };
+        let mut stage = Self { recipe: Box::new(output.clone()), written: Written::default(), report: Some(report) };
         let file = stage.written.fresh_stream(&path)?;
         Ok((file, stage))
     }
 
-    /// Use the queue slot's stop flag and ordinary failure diagnostic.
+    /// Require the original destination and output settings, then use the
+    /// queue slot's stop flag and ordinary failure diagnostic.
     pub fn publish_for(self, job: &Job<'_>) -> Result<Report> {
-        if self.report.as_ref().is_none_or(|r| r.path != job.path) || self.recipe.as_deref().is_some_and(|output| output != job.output) || job.sink.is_some() {
+        if self.report.as_ref().is_none_or(|r| r.path != job.path) || self.recipe.as_ref() != job.output || job.sink.is_some() {
             return Err(io("staged destination does not match the queue slot"));
         }
         let start = web_time::Instant::now();
@@ -141,7 +142,7 @@ impl Writer {
         let (head, size_pos, start) = webm_head(audio.duration_ms(rate, total), video, &audio);
         let (width, height) = output.output_size(comp, job.settings);
         let report = Report { path: path.into(), width, height, frames: total, audio: audio.enabled(), ..Default::default() };
-        let (mut file, stage) = StagedFile::open(report)?;
+        let (mut file, stage) = StagedFile::open(report, output)?;
         file.write_all(&head).map_err(io)?;
         let soundtrack = audio.enabled().then_some((output.audio_channels, output.opus_bitrate_kbps, output.opus_application));
         Ok(Self { file, stage, audio, soundtrack, pending: None, size_pos, len: head.len() as u64 - start })
@@ -182,8 +183,15 @@ impl Writer {
             }
         };
         let count = next_ms.map_or(sound.len(), |ms| sound.partition_point(|b| b.ms < ms));
-        let mut blocks: Vec<_> = video.collect();
-        blocks.extend(sound[..count].iter().map(Block::packet));
+        // Shorten the caller's video borrows to this write. The Opus
+        // payloads live in the local backlog, which we split below.
+        let mut blocks = Vec::with_capacity(video.size_hint().0 + count);
+        for packet in video {
+            blocks.push(packet);
+        }
+        for block in &sound[..count] {
+            blocks.push(block.packet());
+        }
         // Identical tracks also have identical headers and segment lengths.
         // Each destination keeps its own file, journal and final seek.
         let mut out = Broadcast { first: &mut self.file, copies: copies.iter_mut().map(|w| &mut w.file).collect() };
