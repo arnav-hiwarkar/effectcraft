@@ -898,7 +898,9 @@ impl<'a> Cx<'a> {
                 && cx.frame_times.is_none()
                 && !job.output.resize.enabled
                 && job.settings.field_render == FieldRender::Off
-                && cx.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
+                // Auto may still settle on CPU. Both draw entry points
+                // independently require a CPU renderer before clipping.
+                && cx.choice().is_none_or(|c| c.renderer == crate::JobRenderer::Cpu)
                 && cx.renderer_on(crate::JobRenderer::Cpu).can_clip_solid_matte(job.comp);
             cx.clip_crop = crate::switch::Exact::Crop.on_or(local_matte);
         }

@@ -471,6 +471,31 @@ fn queued_matte_crop_reaches_movie_batches_and_independent_gops() {
 }
 
 #[test]
+fn matte_crop_survives_a_late_cpu_choice_without_clipping_gpu_draws() {
+    use crate::JobRenderer::{Cpu, Gpu};
+
+    let (mut p, id) = shutter_card();
+    p.settings.gpu_acceleration = true;
+    let settings = RenderSettings::default();
+    let crop = Crop { enabled: true, top: 13, left: 33, right: 31, bottom: 43, ..Default::default() };
+    let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Av1) };
+    let mut job = job(&p, id, &settings, &output);
+    job.options.strict_footage = true;
+    job.accel = Some(&super::tests::NoAccel);
+    for on in [Cpu, Gpu] {
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let (w, h) = output.output_size(comp, &settings);
+        if cx.choice().is_none() {
+            assert!(!cx.draws_parts(comp, w, h));
+            cx.decide_as_kept(on);
+        }
+        assert!(cx.clip_output(&mut cx.renderer_on(Gpu)).is_none());
+        assert_eq!(cx.draws_parts(comp, w, h), cx.backend() == Cpu && crate::switch::Exact::Crop.on_or(true));
+    }
+}
+
+#[test]
 fn crop_skips_a_shutter_jump_but_sees_a_sweep_through_the_same_gap() {
     let (mut p, id) = shutter_card();
     let rate = FrameRate::FPS_25;
