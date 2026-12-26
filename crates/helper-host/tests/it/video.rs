@@ -36,6 +36,30 @@ fn say(r: &VideoReply) {
     }
 }
 
+// The capped stand-in returns one delayed eight-byte sample per picture.
+fn capped_receipt(job: u64, flushed: bool) {
+    let mut reply = serde_json::json!({
+        "op": if flushed { "encode.flushed" } else { "encode.opened" },
+        "job":job, "hardware":true, "vt_quality_permille":825,
+        "vt_quality_f64_bits":0.825_f64.to_bits(), "vt_average_bps":0,
+        "vt_rate_v1":{
+            "codec":"h264", "profile":"high", "bit_depth":8, "width":WIDTH, "height":HEIGHT,
+            "rate":[30,1], "keyint":30, "vt_quality_permille":825, "data_rate_limits":[1000,1]
+        }
+    });
+    if flushed {
+        reply["vt_frames"] = 6.into();
+        reply["vt_video_bytes"] = 48.into();
+    } else {
+        reply["codec_config"] = "AQID".into();
+        reply["delay"] = 1.into();
+        reply["reorder"] = 0.into();
+    }
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{MAGIC}{reply}");
+    let _ = out.flush();
+}
+
 /// What the stand-in remembers between requests.
 struct Fake {
     scenario: String,
@@ -86,6 +110,12 @@ impl Fake {
         };
         let nv12 = EncodeCaps { surface_formats: vec!["nv12".into()], ..caps.clone() };
         let encode = match self.scenario.as_str() {
+            "vt_capped" => vec![EncodeCaps {
+                min_size: [WIDTH, HEIGHT],
+                max_size: [WIDTH, HEIGHT],
+                rate_control: vec!["vt_quality_permille".into()],
+                ..caps
+            }],
             "nv12" => vec![caps, EncodeCaps { repeat_surface: true, ..nv12 }],
             "surface_refused" => vec![nv12],
             "p010le" => {
@@ -124,7 +154,7 @@ impl Fake {
             _ => vec![caps],
         };
         let driver = if self.is("new_driver") { "2.0" } else { "1.0" };
-        let (id, api) = if self.is("vt_single") { ("vt:0", "VideoToolbox") } else { ("nvenc:0", "nvenc") };
+        let (id, api) = if self.is("vt_single") || self.is("vt_capped") { ("vt:0", "VideoToolbox") } else { ("nvenc:0", "nvenc") };
         let device = Device { id: id.into(), name: "Fake GPU".into(), api: api.into(), driver: driver.into(), encode, decode: vec![] };
         let mut devices = vec![device.clone()];
         if self.is("two_devices") {
@@ -246,7 +276,11 @@ impl Fake {
         if slow {
             std::thread::sleep(Duration::from_millis(300));
         }
-        say(&VideoReply::EncodeFlushed { job });
+        if self.is("vt_capped") {
+            capped_receipt(job, true);
+        } else {
+            say(&VideoReply::EncodeFlushed { job });
+        }
     }
 
     fn handle(&mut self, request: VideoRequest) -> bool {
@@ -303,6 +337,13 @@ impl Fake {
             }
             VideoRequest::EncodeOpen(open) if self.is("vt_single") && (open.slots.len() != 1 || !self.slots.is_empty()) => {
                 say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Encoder, message: "expected one fresh VT slot".into() });
+            }
+            VideoRequest::EncodeOpen(open) if self.is("vt_capped") => {
+                if open.slots.len() != 2 || open.slots.iter().any(|slot| slot.out.len != 1000) {
+                    return false;
+                }
+                self.slots = open.slots;
+                capped_receipt(open.job, false);
             }
             VideoRequest::EncodeOpen(open) => {
                 self.slots = open.slots;
@@ -441,6 +482,22 @@ fn vt_single_slot(h: &mut VideoHelper) -> Result<bool, VideoError> {
         return Ok(false);
     }
     let job = h.open_encoder_bounded(&p, budget)?.job;
+    vt_delayed_packets(h, job)
+}
+
+fn vt_capped_pair(h: &mut VideoHelper) -> Result<bool, VideoError> {
+    let point = serde_json::from_value(serde_json::json!({
+        "codec":"h264", "profile":"high", "bit_depth":8, "width":WIDTH, "height":HEIGHT,
+        "rate":[30,1], "keyint":30, "vt_quality_permille":825, "max_kbps":8, "bitrate_kbps":0, "fallback_kbps":5000
+    }))
+    .map_err(|e| VideoError::Request(e.to_string()))?;
+    // Room for the aligned pair and even the largest supported VT queue,
+    // but far less than a single ordinary 1 MiB output slot.
+    let job = h.open_vt_encoder_bounded(&point, 40_000)?.job;
+    vt_delayed_packets(h, job)
+}
+
+fn vt_delayed_packets(h: &mut VideoHelper, job: u64) -> Result<bool, VideoError> {
     for frame in 0..6 {
         let (y, u, v) = picture(frame);
         h.submit(job, &Picture { y: &y, u: &u, v: &v })?;
@@ -837,6 +894,8 @@ pub fn run_checks(exe: &Path) -> bool {
 
     let single = start(exe, "vt_single", 5_000).map(|mut h| vt_single_slot(&mut h));
     all &= check("video: one VT slot preserves ordered bytes and reserves the complete live drain", matches!(single, Ok(Ok(true))), &single);
+    let capped = start(exe, "vt_capped", 5_000).map(|mut h| vt_capped_pair(&mut h));
+    all &= check("video: a capped VT pair preserves packets and exact quality receipts under a small budget", matches!(capped, Ok(Ok(true))), &capped);
 
     let main10 = start(exe, "main10", 5_000).map(|mut h| main10_job(&mut h));
     all &= check("video: bounded Main10 preserves every Y, U and V word through slot reuse and drain", matches!(main10, Ok(Ok(true))), &main10);
