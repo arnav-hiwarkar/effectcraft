@@ -207,16 +207,22 @@ impl<'a> WarpSource<'a> {
         let stride = dst.width as usize;
         let band = (bottom - top).div_ceil(rayon::current_num_threads().saturating_mul(4));
         dst.data[top * stride..bottom * stride].par_chunks_mut(stride).enumerate().with_min_len(band).for_each_init(
-            || vec![[0.0; 4]; right - left],
-            |scratch, (i, dst)| {
+            || (vec![[0.0; 4]; right - left], Vec::new()),
+            |(scratch, spans), (i, dst)| {
                 let y = top + i;
-                scratch.fill([0.0; 4]);
                 for (range, row, count) in &rows {
                     if range.contains(&y) {
-                        row.draw(y, scratch, left, &ShutterSum { weight: k, count: *count });
+                        let touched = row.draw(y, scratch, left, &ShutterSum { weight: k, count: *count });
+                        touched.record(spans);
                     }
                 }
-                Image::blend_span(&mut dst[left..right], scratch, (left, y), opts.mode, opts.opacity, opts.seed);
+                // Every write to scratch is inside a recorded span. Restore
+                // just those pixels to zero before this worker's next row.
+                RowSpan::visit_union(spans, |a, b| {
+                    let sums = &mut scratch[a - left..b - left];
+                    Image::blend_span(&mut dst[a..b], sums, (a, y), opts.mode, opts.opacity, opts.seed);
+                    sums.fill([0.0; 4]);
+                });
             },
         );
         true
@@ -466,6 +472,38 @@ impl RowSpan {
     fn add(&mut self, x: usize) {
         self.a = self.a.min(x);
         self.b = x + 1;
+    }
+
+    // Nearby shutter poses usually overlap. Keep that case to one span.
+    fn record(self, spans: &mut Vec<Self>) {
+        if self.a >= self.b {
+            return;
+        }
+        if let Some(last) = spans.last_mut()
+            && self.a <= last.b && last.a <= self.b
+        {
+            last.a = last.a.min(self.a);
+            last.b = last.b.max(self.b);
+        } else {
+            spans.push(self);
+        }
+    }
+
+    // Sort only the support, after all rounded additions in shutter order.
+    // A returning pose can bridge two previously disjoint spans.
+    fn visit_union(spans: &mut Vec<Self>, mut visit: impl FnMut(usize, usize)) {
+        spans.sort_unstable_by_key(|s| s.a);
+        let mut sorted = spans.drain(..);
+        let Some(mut current) = sorted.next() else { return };
+        for next in sorted {
+            if next.a > current.b {
+                visit(current.a, current.b);
+                current = next;
+            } else {
+                current.b = current.b.max(next.b);
+            }
+        }
+        visit(current.a, current.b);
     }
 }
 
@@ -1783,6 +1821,61 @@ mod tests {
                     assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
                         "{mode:?} {sampling:?} {w}x{h}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn returning_shutter_spans_visit_each_touched_column_once_and_leave_gaps() {
+        let mut spans = Vec::new();
+        let mut expected = [false; 257];
+        for (a, b) in [(209, 230), (17, 21), (46, 52), (19, 50), (0, 0), (200, 211), (256, 257)] {
+            RowSpan { a, b }.record(&mut spans);
+            expected[a..b].fill(true);
+        }
+        let mut seen = [false; 257];
+        RowSpan::visit_union(&mut spans, |a, b| {
+            assert!(!seen[a..b].contains(&true));
+            seen[a..b].fill(true);
+        });
+        assert_eq!(seen, expected);
+        RowSpan::NONE.record(&mut spans);
+        RowSpan::visit_union(&mut spans, |_, _| panic!("stale shutter row"));
+    }
+
+    #[test]
+    fn sparse_rotating_shutter_keeps_intermediate_blur_tails_and_canvas_noise() {
+        let mut src = Image::new(33, 25);
+        src.set(8, 8, [0.75, 0.25, 0.5, 1.0]);
+        src.set(24, 16, [0.5, 0.25, 0.125, 0.75]);
+        let pose = |x, y, angle, sx, sy| Mat3::translate(vec2(x, y)) * Mat3::rotate_deg(angle) * Mat3::scale(vec2(sx, sy));
+        let first = pose(1.0, 6.0, 0.0, 1.0, 1.0);
+        let poses = [
+            first,
+            pose(311.75, 28.5, 37.0, -1.5, 1.25),
+            pose(130.5, 101.25, -23.0, 0.24, 0.31),
+            pose(336.0, -3.25, 70.0, 1.3, 1.0),
+            pose(-89.0, 200.0, 11.0, 0.8, 1.1),
+            first,
+        ];
+        for sigma in [1.4, 3.5] {
+            let blurred = if crate::gaussian_is_exact(sigma, sigma) {
+                crate::gaussian_blur_exact(&src, sigma, sigma, false)
+            } else {
+                crate::gaussian_blur(&src, sigma, sigma, false)
+            };
+            let mut sum = Image::new(337, 111);
+            for m in &poses {
+                accumulate_warp(&mut sum, &blurred, m, Sampling::Bicubic, 1.0 / poses.len() as f32);
+            }
+            assert!(sum.data[90 * 337..].iter().any(|p| p[3] > 0.0));
+            for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve] {
+                let opts = WarpOpts { sampling: Sampling::Bicubic, opacity: 0.81, mode, seed: 53, clip: None };
+                let mut expected = test_image(337, 111, 41);
+                let mut actual = expected.clone();
+                expected.blend_from(&sum, mode, opts.opacity, opts.seed);
+                assert!(WarpSource::new(&blurred).blend_shutter(&mut actual, &poses, &opts));
+                assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
             }
         }
     }
