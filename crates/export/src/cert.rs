@@ -2,6 +2,8 @@
 //! Missing proof means render. Never use the closure hash as evidence of equality.
 
 pub mod saliency;
+#[cfg(test)]
+mod visibility_tests;
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -236,10 +238,24 @@ impl<'a> Certifier<'a> {
         match proof.damage() {
             Damage::Whole => false,
             Damage::Nothing => true,
-            // Outside the union no footprint or input changed. Inside, require
-            // the same opaque owner over both vacated and newly occupied pixels.
-            Damage::Rect(r) => proof.tile(r).is_some_and(|tile| tile.kind() == Kind::Identical && frames.iter().all(|&k| tile.exact_source(k) == Some(r))),
+            Damage::Rect(_) => proof.stationary_writers(),
         }
+    }
+
+    /// Give every mover its entire swept box, including its old position.
+    /// If even this enlarged stack has only stationary last writers, every
+    /// possible moving pixel has a real, fixed opaque cover above it. A
+    /// moving box hiding another mover cannot by itself authorize a hold.
+    fn stationary_writers(&self) -> bool {
+        let mut boxes = Vec::with_capacity(self.planes.len());
+        let mut moving = 0u64;
+        for (i, p) in self.planes.iter().rev().enumerate() {
+            boxes.push(union(p.before, p.swept));
+            if !p.fixed_destination || p.before != p.swept {
+                moving |= 1u64 << i;
+            }
+        }
+        effectcraft_render::opaque_writers(&boxes).is_some_and(|writers| writers & moving == 0) && !cancelled(self.stop)
     }
 
     /// Union of vacated and newly painted footprints over the entire interval.
