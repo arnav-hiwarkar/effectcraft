@@ -251,6 +251,8 @@ fn twelve_scaled_av1_rates_read_one_movie_and_match_continuous_encodes_across_a_
     let movie = Moving::default();
     let mut master = module(OutputFormat::WebM, WebmVideoCodec::Av1);
     master.codec.rate_control = RateControlMode::Bitrate;
+    // A smaller first output must not become the source for larger rungs.
+    master.resize = Resize { enabled: true, width: 39, height: 31, lock_aspect: false, quality: ResizeQuality::Low };
     let resize = Resize { enabled: true, width: 47, height: 35, lock_aspect: false, quality: ResizeQuality::High };
     let outputs: Vec<_> = (0..12).map(|i| OutputModule { bitrate_kbps: 50 + 50 * i, resize, ..master.clone() }).collect();
     let paths: Vec<_> = outputs.iter().map(|o| dir.path().join(format!("{}.webm", o.bitrate_kbps))).collect();
@@ -270,6 +272,7 @@ fn twelve_scaled_av1_rates_read_one_movie_and_match_continuous_encodes_across_a_
         nested_switches: true,
         options: JobOptions { strict_footage: true, ..Default::default() },
     };
+    let solo = path.with_extension("solo.webm");
     let references: Vec<_> = paths.iter().map(|p| p.with_extension("solo.webm")).collect();
     let workers = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
     workers.install(|| {
@@ -279,6 +282,8 @@ fn twelve_scaled_av1_rates_read_one_movie_and_match_continuous_encodes_across_a_
         assert!(report.frames > u64::from(KEYINT));
         assert_eq!(*movie.0.lock().unwrap(), (0..report.frames).collect::<Vec<_>>());
         assert!(report.timing.encoder.ends_with(&format!(", {} scaled pictures packed", report.frames)), "{}", report.timing.encoder);
+        export(&job(&master, solo.to_str().unwrap()), &mut |_| true).unwrap();
+        assert!(fs::read(&path).unwrap() == fs::read(&solo).unwrap());
         for ((stage, &(output, path)), reference) in stages.into_iter().zip(&targets).zip(&references) {
             let delivered = stage.publish(None).unwrap();
             assert_eq!(delivered.path, path);

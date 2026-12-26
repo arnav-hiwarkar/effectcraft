@@ -124,10 +124,11 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
                     if job.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
                         return Err(crate::ExportError::Cancelled);
                     }
-                    let image = job.frames(comp, vec![first], |_, img| img).await.pop().ok_or_else(|| io("missing ladder source frame"))?;
+                    let image = job.ladder_source(comp, first).ok_or_else(|| io("missing ladder source frame"))?;
                     job.timed(Stage::Render, || {
                         rungs.prepare(job, comp, &image, input);
-                        input.pack(job, comp, &image, channels, w, h)
+                        let leader = job.resize_cropped(image, w, h);
+                        input.pack(job, comp, &leader, channels, w, h)
                     })
                 };
                 // Every presentation tick still advances every bitrate history.

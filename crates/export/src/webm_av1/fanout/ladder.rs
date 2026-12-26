@@ -23,7 +23,7 @@ fn compatible(leader: &OutputModule, other: &OutputModule) -> bool {
             && output.bitrate_kbps >= 50
             && output.channels != Channels::Rgba
     };
-    if !rated(leader) || !rated(other) || leader.resize.enabled {
+    if !rated(leader) || !rated(other) {
         return false;
     }
     let projected = OutputModule { bitrate_kbps: other.bitrate_kbps, resize: other.resize, ..leader.clone() };
@@ -34,7 +34,7 @@ fn compatible(leader: &OutputModule, other: &OutputModule) -> bool {
 // layout. Only the resolved size and filter can change the packed picture.
 struct Scale {
     size: (u32, u32),
-    quality: ResizeQuality,
+    quality: Option<ResizeQuality>,
     pixels: Option<Pixels>,
 }
 
@@ -55,22 +55,27 @@ impl Rung {
     fn open(job: &Cx, output: &OutputModule, path: &str, rate: FrameRate, total: u64, room: &mut u64, scales: &mut Vec<Scale>) -> Result<Self> {
         let comp = job.comp().ok_or(ExportError::NoComp)?;
         let (w, h) = output.output_size(comp, job.settings);
-        let (width, height) = job.output.output_size(comp, job.settings);
+        let leader = job.output.output_size(comp, job.settings);
+        let mut source = job.output.clone();
+        source.resize.enabled = false;
+        let (width, height) = source.output_size(comp, job.settings);
         // Same conservative padded working-set estimate as GOP lanes, plus
         // the scaled image and the possible 2x bicubic prefilter surface.
-        let work = 40 * u64::from(w.max(128)) * u64::from(h.max(128));
-        let resize = ((w, h) != (width, height)).then_some(output.resize.quality);
+        let padded = u64::from(w.max(128)) * u64::from(h.max(128));
+        let work = 40 * padded;
+        let quality = ((w, h) != (width, height)).then_some(output.resize.quality);
+        let from_leader = (w, h) == leader && quality.is_none_or(|q| q == job.output.resize.quality);
         // The first user owns the conversion permit. Prefix truncation can
         // never retire that user while another rung still needs the planes.
-        let shared = resize.and_then(|quality| scales.iter().position(|s| s.size == (w, h) && s.quality == quality));
-        let surfaces = match resize {
+        let shared = scales.iter().position(|s| s.size == (w, h) && s.quality == quality);
+        let surfaces = match quality {
             None => 0,
-            Some(_) if shared.is_some() => 0,
+            Some(_) if from_leader || shared.is_some() => 0,
             Some(ResizeQuality::High) if width > 2 * w && height > 2 * h => 5,
             Some(_) => 1,
         };
         let scratch = surfaces * 16 * u64::from(w) * u64::from(h);
-        if w > width || h > height || work + scratch > *room {
+        if leader.0 > width || leader.1 > height || w > width || h > height || work + scratch > *room {
             return Err(ExportError::Unsupported("AV1 ladder dimensions or encoder budget exceeded".into()));
         }
         let permit = if credits::enabled() {
@@ -93,20 +98,22 @@ impl Rung {
             && output.opus_application == job.output.opus_application
             && output.opus_bitrate_kbps == job.output.opus_bitrate_kbps;
         *room -= work + scratch;
-        let scale = shared.or_else(|| {
-            resize.map(|quality| {
-                let slot = scales.len();
-                scales.push(Scale { size: (w, h), quality, pixels: None });
-                slot
-            })
-        });
+        let scale = if from_leader {
+            None
+        } else if let Some(slot) = shared {
+            Some(slot)
+        } else {
+            let slot = scales.len();
+            scales.push(Scale { size: (w, h), quality, pixels: None });
+            Some(slot)
+        };
         Ok(Self {
             encoder,
             writer,
             share_opus,
             scale,
             kbps: output.bitrate_kbps,
-            packet_room: (work / 10) as usize,
+            packet_room: (4 * padded) as usize,
             pending: None,
             group: vec![],
             mux: vec![],
@@ -182,9 +189,9 @@ impl Renditions for Ladder<'_> {
                 continue;
             }
             let (w, h) = scale.size;
-            let scaled = resize_output(image, w, h, scale.quality);
-            scale.pixels = Some(input.pack(job, comp, &scaled, job.output.channels, w, h));
-            self.packs += 1;
+            let scaled = scale.quality.map(|quality| resize_output(image, w, h, quality));
+            scale.pixels = Some(input.pack(job, comp, scaled.as_ref().unwrap_or(image), job.output.channels, w, h));
+            self.packs += u64::from(scaled.is_some());
         }
     }
 
@@ -301,8 +308,8 @@ fn stopped(job: &Cx) -> bool {
 }
 
 /// Render a bitrate-controlled AV1 WebM and a prefix of WebM renditions.
-/// The leader is unresized. Followers may downsize and choose their own
-/// bitrate and audio. Publish stages in order, then export any suffix normally.
+/// Each output may downsize directly from the same cropped source and choose
+/// its own bitrate and audio. Publish in order, then export any suffix normally.
 pub async fn export_av1_ladder(
     job: &Job<'_>,
     followers: &[(&OutputModule, &str)],
