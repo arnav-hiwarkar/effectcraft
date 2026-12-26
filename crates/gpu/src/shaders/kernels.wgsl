@@ -40,8 +40,10 @@ fn warp_at(gid: vec2<u32>) {
     let flags = P.u[0].w;
     let b = P.f[4];
     var d = textureLoad(aux, vec2<i32>(x, y), 0);
-    let fx = f32(x) + 0.5;
-    let fy = f32(y) + 0.5;
+    // Cropped shutter sums have local storage and absolute sample centres.
+    // All other warps set the origin to zero.
+    let fx = f32(x + i32(P.u[1].x)) + 0.5;
+    let fy = f32(y + i32(P.u[1].y)) + 0.5;
     if (fx < b.x || fy < b.y || fx > b.z || fy > b.w) {
         if ((flags & 2u) != 0u) {
             d = vec4<f32>(0.0);
@@ -107,7 +109,17 @@ fn blend_full(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let mode = P.u[0].x;
     let d = textureLoad(aux, p, 0);
-    var s = textureLoad(src, p, 0);
+    // For a cropped shutter sum, u[1] holds its origin and dimensions.
+    // Outside its support still run the usual stencil and quantization.
+    var s = vec4<f32>(0.0);
+    if (P.u[1].z == 0u) {
+        s = textureLoad(src, p, 0);
+    } else {
+        let q = p - vec2<i32>(P.u[1].xy);
+        if (all(q >= vec2<i32>(0)) && all(q < vec2<i32>(P.u[1].zw))) {
+            s = textureLoad(src, q, 0);
+        }
+    }
     if (s.w <= 0.0 && !is_stencil(mode)) {
         store_q(p, d, P.f[0].y, P.f[0].z);
         return;
