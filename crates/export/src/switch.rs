@@ -60,7 +60,10 @@ impl Exact {
 
     pub fn on(self) -> bool {
         let read = |name| std::env::var_os(name).map(|v| v == "1");
-        !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA"))
+        // Native sequences already validate and capture independent disk files.
+        // Let either explicit switch disable revisiting them during this job.
+        let default = (self == Self::SequenceRepeats).then_some(true);
+        !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA").or(default))
     }
 }
 

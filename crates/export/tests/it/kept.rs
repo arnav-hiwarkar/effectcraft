@@ -793,15 +793,20 @@ fn same_job_sequence_replay_preserves_irregular_poses_and_a_single_frame_edit() 
     // Isolate the switch and make the admission windows smaller than the
     // irregular pattern. No global process settings change in the parent.
     if std::env::var_os("EFFECTCRAFT_SEQUENCE_REPEAT_CHILD").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "kept::same_job_sequence_replay_preserves_irregular_poses_and_a_single_frame_edit", "--nocapture"])
-            .env("EFFECTCRAFT_SEQUENCE_REPEAT_CHILD", "1")
-            .env("EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS", "1")
-            .env("EFFECTCRAFT_PNG_CYCLE", "0")
-            .env("RAYON_NUM_THREADS", "2")
-            .status()
-            .unwrap();
-        assert!(status.success());
+        for explicit in [true, false] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "kept::same_job_sequence_replay_preserves_irregular_poses_and_a_single_frame_edit", "--nocapture"])
+                .env("EFFECTCRAFT_SEQUENCE_REPEAT_CHILD", "1")
+                .env_remove("EFFECTCRAFT_TESSERA")
+                .env_remove("EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS")
+                .env("EFFECTCRAFT_PNG_CYCLE", "0")
+                .env("RAYON_NUM_THREADS", "2");
+            if explicit {
+                child.env("EFFECTCRAFT_TESSERA", "0").env("EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS", "1");
+            }
+            assert!(child.status().unwrap().success());
+        }
         return;
     }
     let dir = tempfile::tempdir().unwrap();

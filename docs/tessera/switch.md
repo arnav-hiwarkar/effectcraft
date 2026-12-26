@@ -1,6 +1,6 @@
 # One switch for the exact features
 
-**Unmeasured. No speed claim.** Off by default.
+**Unmeasured. No speed claim.** Native sequence repeats are enabled by default. The other switches below require opt-in.
 
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
 file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,
@@ -69,10 +69,12 @@ To isolate this path, set `EFFECTCRAFT_TESSERA_REPEATS=0` and `EFFECTCRAFT_AV1_H
 
 ## Sequence repeats
 
-`EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS=1` lets a first export reuse a picture that
+On native builds a first export can reuse a picture that
 returns after a cut or at irregular intervals. The lookup covers PNG, Targa,
 TIFF, JPEG and EXR. It runs after renderer selection on eligible CPU jobs.
 It leaves in-memory holds, active PNG cycles and per-frame logging alone.
+Set `EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS=0` to disable it. The feature switch
+takes precedence over `EFFECTCRAFT_TESSERA`, including an explicit global opt-out.
 
 At each batch, earlier exports keep priority. For a remaining picture, the
 writer's full frame and output key must match a previous capture in this job.
