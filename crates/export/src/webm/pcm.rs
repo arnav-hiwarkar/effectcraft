@@ -54,7 +54,7 @@ impl Writer {
         report.timing.frames = total;
         report.timing.encoder = format!("{}, shared PCM mix", output.format.label());
         report.timing.renderer = "none was needed".into();
-        let (mut file, stage) = StagedFile::open(report)?;
+        let (mut file, stage) = StagedFile::open(report, output)?;
         file.write_all(&header).map_err(io)?;
         Ok(Self { file, stage, layout, pad: data % 2 == 1, expected })
     }
