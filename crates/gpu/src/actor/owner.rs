@@ -123,7 +123,13 @@ impl<'g> Owner<'g> {
                 }
                 request.complete(Err(error));
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                // This request is still local, outside the pending list. A
+                // scoped allocation/validation error can leave check_health
+                // successful, so publish its cause before the sender drops.
+                self.generation.set(Status::Failed(format!("{error:?}")));
+                return Err(error);
+            }
         }
         Ok(())
     }
