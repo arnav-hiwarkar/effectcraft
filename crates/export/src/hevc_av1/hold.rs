@@ -3,6 +3,7 @@
 //! the previous inter is copied and every output still gets a timed sample.
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use craft_video::av1::{Encoder, RateControl, decode::SequenceHeader};
@@ -18,6 +19,7 @@ pub(super) enum Decision<'a> {
 }
 
 pub(super) struct Hold {
+    displays: Arc<AtomicU64>,
     position: u32,
     skipped: bool,
     showable: Option<u64>,
@@ -27,7 +29,7 @@ pub(super) struct Hold {
 }
 
 impl Hold {
-    pub(super) fn new(enc: &Encoder, budget: Option<usize>) -> Option<Self> {
+    pub(super) fn new(enc: &Encoder, budget: Option<usize>, displays: Arc<AtomicU64>) -> Option<Self> {
         let cfg = enc.config();
         if !matches!(cfg.rate, RateControl::ConstantQ(_)) || cfg.keyint < 3 {
             return None;
@@ -56,7 +58,7 @@ impl Hold {
         } else {
             None
         };
-        Some(Self { position: 0, skipped: false, showable: None, serial: None, parallel: None, _deep: deep })
+        Some(Self { displays, position: 0, skipped: false, showable: None, serial: None, parallel: None, _deep: deep })
     }
 
     pub(super) fn bind(&mut self, pixels: &Arc<Pixels>) {
@@ -98,7 +100,7 @@ impl Hold {
         }
         self.skipped = true;
         self.showable = Some(index);
-        log::debug!(target: "effectcraft_export", "AV1 display held inter index={index} slot=0");
+        self.displays.fetch_add(1, Ordering::Relaxed);
         // OBU_FRAME_HEADER, size 1, show_existing_frame=1, map_idx=0, trailing_one_bit.
         Ok(Decision::Display(Packet { data: vec![0x1a, 1, 0x88], key: false, cto: 0 }))
     }
@@ -151,7 +153,7 @@ mod tests {
             om.keyframe_interval = 12;
             let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
             let mut encoder = Av1::new(17, 15, FrameRate::new(30, 1), &om, codes).unwrap();
-            encoder.hold = Some(Hold::new(&encoder.enc, None).unwrap());
+            encoder.hold = Some(Hold::new(&encoder.enc, None, Default::default()).unwrap());
             let mut decoder = Decoder::with_threads(1);
             // The other lane owns the middle group. Seek directly to a later key.
             for start in [0, 24] {
@@ -193,7 +195,7 @@ mod tests {
         om.keyframe_interval = 12;
         let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
         let mut encoder = Av1::new(16, 16, FrameRate::FPS_25, &om, codes).unwrap();
-        encoder.hold = Some(Hold::new(&encoder.enc, None).unwrap());
+        encoder.hold = Some(Hold::new(&encoder.enc, None, Default::default()).unwrap());
         let serial = Arc::new(Pixels::Rgba(vec![255; 16 * 16 * 4]));
         let observer = Arc::downgrade(&serial);
         let mut parallel = Pixels::Held420(Arc::new(Frame420::Bits8(Planes { y: vec![16; 256], u: vec![128; 64], v: vec![128; 64] })));
@@ -222,9 +224,12 @@ mod tests {
     fn bitrate_history_and_denied_deep_storage_decline_holds() {
         let mut cfg = EncoderConfig::new(32, 32, 30, 1);
         cfg.rate = RateControl::Bitrate { kbps: 500 };
-        assert!(Hold::new(&Encoder::new(cfg.clone()).unwrap(), None).is_none());
+        assert!(Hold::new(&Encoder::new(cfg.clone()).unwrap(), None, Default::default()).is_none());
         cfg.rate = RateControl::ConstantQ(80);
         cfg.bit_depth = 10;
-        assert!(Hold::new(&Encoder::new(cfg).unwrap(), Some(0)).is_none());
+        assert!(Hold::new(&Encoder::new(cfg).unwrap(), Some(0), Default::default()).is_none());
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod movie;
