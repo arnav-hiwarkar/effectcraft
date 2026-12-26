@@ -27,7 +27,7 @@ pub use traffic::{PackedPathTraffic, PackedTraffic};
 
 pub(crate) struct YuvPipe {
     #[cfg(not(target_arch = "wasm32"))]
-    composite: [std::sync::OnceLock<Option<surface::CompositePipe>>; 3],
+    composite: [std::sync::OnceLock<Option<surface::CompositePipe>>; 9],
     bgl: wgpu::BindGroupLayout,
     pipe: wgpu::ComputePipeline,
     master: std::sync::OnceLock<Option<wgpu::ComputePipeline>>,
@@ -609,6 +609,8 @@ pub(crate) struct MovieInput {
 }
 
 struct Composite {
+    // Keep the pooled matte live until the packing dispatch is recorded.
+    _matte: Option<GpuImage>,
     semiplanar: bool,
     pipeline: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
