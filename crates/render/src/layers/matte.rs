@@ -1,9 +1,11 @@
 //! Canvas-space support for an isolated fill and its track matte. The
 //! original matrices still determine every source tap, even on a clip.
 
+use rayon::slice::ParallelSlice;
+
 use super::{
     BlendMode, Buf, Coverage, EvalCtx, Image, IndexedParallelIterator, IntoParallelRefIterator, Layer, MatteKind, ParallelIterator, Placement, PlacementBlend,
-    Renderer, WarpOpts, WarpSource, apply_matte_pixel, color::PxRect, matte_bounds_safe,
+    Renderer, WarpOpts, WarpSource, apply_matte_pixel, color::PxRect, matte_bounds_safe, matte_factor,
 };
 
 pub(super) enum Isolation {
@@ -26,11 +28,20 @@ impl Renderer<'_> {
         let Some((m, kind)) = matte else {
             return crop.map_or(Isolation::Whole(None), Isolation::Crop);
         };
-        let (mask, drawn) = self.mask_landing(ctx, m, size, crop.as_ref().map(Coverage::rect));
+        let (mask, mut drawn) = self.mask_landing(ctx, m, size, crop.as_ref().map(Coverage::rect));
         let mut fill = if let Some(crop) = crop {
             crop
         } else if (mask.image.width, mask.image.height) == size {
-            return Isolation::Whole(Some(mask.image));
+            // Only a complete provider includes the exterior needed to
+            // compute support *after* inversion. Even a full landing can
+            // reveal a tiny punched hole or a title over opaque black.
+            let Some(r) = support(&mask.image, kind) else { return Isolation::Whole(Some(mask.image)) };
+            if !can_limit(pl, buf, 1.0) {
+                return Isolation::Whole(Some(mask.image));
+            }
+            let Some(crop) = self.isolated_crop(size, pl, buf, 1.0, Some(r)) else { return Isolation::Whole(Some(mask.image)) };
+            drawn = Some([r.x0, r.y0, r.x1, r.y1]);
+            crop
         } else {
             // Outside a positive matte no finite fill can contribute.
             // Outside an inverted matte the entire fill survives.
@@ -58,6 +69,9 @@ impl Renderer<'_> {
         {
             let opacity = ctx.opacity(m) as f32;
             let pl = self.placement(ctx, m, &buf);
+            if pl.matrices.len() == 1 && opacity <= 0.0 {
+                return (Coverage { image: Image::default(), x: 0, y: 0 }, None);
+            }
             if let Some(mask) = self.isolated_crop(size, &pl, &buf, opacity, None) {
                 return (mask, None);
             }
@@ -98,6 +112,25 @@ impl Renderer<'_> {
     }
 }
 
+/// Exact support of a canvas-sized mask in its final space. Never use
+/// alpha bounds for luma, nor a visibility threshold for faint edges.
+/// A NaN factor participates even where the foreground is transparent.
+fn support(mask: &Image, kind: MatteKind) -> Option<PxRect> {
+    let contributes = |p: &[f32; 4]| matte_factor(*p, kind) != 0.0;
+    if contributes(mask.data.first()?) && contributes(mask.data.last()?) {
+        return None;
+    }
+    let [x0, y0, x1, y1] = mask
+        .data
+        .par_chunks(mask.width.max(1) as usize)
+        .enumerate()
+        .filter_map(|(y, row)| Some([row.iter().position(contributes)? as u32, y as u32, row.iter().rposition(contributes)? as u32 + 1, y as u32 + 1]))
+        .reduce_with(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+        .unwrap_or([0; 4]);
+    let area = mask.data.len();
+    ((x1 - x0) as usize * (y1 - y0) as usize <= area - area / 4).then_some(PxRect { x0, y0, x1, y1 })
+}
+
 // A finite source alone need not stay finite through filtering. Leave
 // headroom for mip sums, bicubic interpolation, shutter sums and Normal
 // blending. Refuse extreme coordinates before skipping unobserved taps.
@@ -124,5 +157,23 @@ impl Coverage {
                 apply_matte_pixel(p, mask.image.get((i + left) as i64 + dx, j as i64 + dy), kind);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn luma_support_counts_faint_and_nonfinite_color_independently_of_alpha() {
+        let mut mask = Image::filled(31, 11, [0.0, 0.0, 0.0, 1.0]);
+        mask.data[2 * 31 + 3][1] = 1.0e-12;
+        mask.data[7 * 31 + 21][0] = f32::NAN;
+        let r = support(&mask, MatteKind::Luma).unwrap();
+        assert_eq!((r.x0, r.y0, r.x1, r.y1), (3, 2, 22, 8));
+        assert!(support(&mask, MatteKind::Alpha).is_none());
+        assert!(support(&mask, MatteKind::LumaInverted).is_none());
+        let a = support(&mask, MatteKind::AlphaInverted).unwrap();
+        assert_eq!(a.x0, a.x1);
     }
 }

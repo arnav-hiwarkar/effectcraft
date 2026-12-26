@@ -100,3 +100,38 @@ fn empty_or_disjoint_masks_have_opposite_support_when_inverted() {
         }
     }
 }
+
+#[test]
+fn full_size_mattes_can_reveal_a_small_window_even_after_inversion() {
+    for kind in KINDS {
+        let (mut p, cid, comp) = setup();
+        let mut matte = solid(&mut p, &comp, [1.0; 3], 200, 100);
+        let subtract = matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted);
+        let mode = if subtract { MaskMode::Subtract } else { MaskMode::Add };
+        let window = ShapePath::rect([114.25, 27.5], 15.0, 19.0);
+        let mask = build::mask(&mut Ids(&mut p.next_id), "Window", window, mode, [255, 0, 0]);
+        matte.props.sub_mut("masks").unwrap().children.push(mask.into());
+        matte.switches.video = false;
+        let mut fill = solid(&mut p, &comp, [0.9, 0.16, 0.1], 200, 100);
+        fill.track_matte = Some(TrackMatte { layer: matte.id, kind });
+        fill.switches.motion_blur = true;
+        fill.props.prop_mut("transform/position").unwrap().keys = vec![
+            Keyframe::new(Tick::ZERO, Value::Vec3([51.25, 50.0, 0.0])),
+            Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([149.0, 50.0, 0.0])),
+        ];
+        let c = p.comp_mut(cid).unwrap();
+        c.enable_motion_blur = true;
+        c.layers.extend([matte, fill]);
+        let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+        let layer = &ctx.comp.layers[1];
+        let backdrop = Image::filled(200, 100, [0.2, 0.1, 0.05, 0.8]);
+        let Region::Rect(b) = compare(&r, &ctx, layer, &backdrop) else { panic!("missed {kind:?} window") };
+        assert!(b.x0 > 0 && b.y0 > 0 && b.x1 < backdrop.width && b.y1 < backdrop.height, "{kind:?}, {b:?}");
+        let mut adjustment = layer.clone();
+        adjustment.switches.adjustment = true;
+        let coverage = r.make_adjustment_matte(&ctx, &adjustment, (200, 100)).unwrap();
+        assert!(!coverage.image.is_empty());
+        assert!(coverage.image.width < backdrop.width && coverage.image.height < backdrop.height);
+    }
+}

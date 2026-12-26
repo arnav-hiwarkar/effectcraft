@@ -1589,14 +1589,18 @@ fn warp_stack(
     }
 }
 
-fn apply_matte_pixel(p: &mut [f32; 4], q: [f32; 4], kind: MatteKind) {
-    let k = match kind {
+fn matte_factor(q: [f32; 4], kind: MatteKind) -> f32 {
+    match kind {
         MatteKind::Alpha => q[3],
         MatteKind::AlphaInverted => 1.0 - q[3],
         MatteKind::Luma => effectcraft_color::luminance(q[0], q[1], q[2]),
         MatteKind::LumaInverted => 1.0 - effectcraft_color::luminance(q[0], q[1], q[2]),
     }
-    .clamp(0.0, 1.0);
+    .clamp(0.0, 1.0)
+}
+
+fn apply_matte_pixel(p: &mut [f32; 4], q: [f32; 4], kind: MatteKind) {
+    let k = matte_factor(q, kind);
     for c in p.iter_mut() {
         *c *= k;
     }
