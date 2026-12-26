@@ -80,6 +80,7 @@ macro_rules! note {
     }};
 }
 
+mod farm;
 #[cfg(unix)]
 mod warm;
 
@@ -125,6 +126,7 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
   get <comp> <layer> <path> [--time S]     read a property
   set <comp> <layer> <path> <value> [--time S] [--expression E]
   render-frame [--comp C] [--time S | --frame N] [--max-side PX | --scale K] [--out F.png] [--transparent]
+  farm-local F.ecproj --comp ID --out NEW_DIR   serial CPU RGBA8 PNG sequence for generated scenes
   render [--comp C] --out FILE [--format F] [--start S] [--end S] [--work-area] [--fps N]
          [--resolution full|half|third|quarter|K] [--quality best|draft] [--channels rgb|rgba]
          [--video-helper API=ABSOLUTE_PATH]... [--vt-quality-permille 1..1000]
@@ -766,6 +768,10 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
     }
     template::validate(cmd, args)?;
     match cmd {
+        "farm-local" => {
+            let report = farm::run(args).map_err(|e| Failure::Error(e.to_string()))?;
+            emit(&report, json_out);
+        }
         "render" => render(args, json_out)?,
         "bench" => bench_cmd(args)?,
         "info" => {
