@@ -96,6 +96,14 @@ impl EntryFiles {
         self.0.into_iter().map(settle).collect::<Option<_>>().map(EntryFiles)
     }
 
+    /// Every source has a file number and change time predating this job.
+    /// A weak native stamp can compare equal after a same-size replacement
+    /// with restored mtime. An empty list needs no filesystem support.
+    pub fn settled_before(&self, started: std::time::SystemTime) -> bool {
+        let before = crate::reads::epoch_nanos(started);
+        self.0.iter().all(|file| matches!(file.stamp, EntryStamp::Settled { changed, .. } if changed <= before))
+    }
+
     /// The listed files.
     pub fn files(&self) -> &[EntryFile] {
         &self.0

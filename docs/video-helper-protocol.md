@@ -249,6 +249,14 @@ dedicated to that export can instead be stopped immediately, dropping the whole 
   refusals. Resource errors, cancellation and broken replies are never cached
   as unsupported. A bridge that maps transient errors to
   `unsupported` can delay recovery until expiry. Each accepted session still needs a live open.
+- **Repeated open timeouts.** If the host spent at least one second awaiting
+  an `encode.open` response and ran out of startup time, the same cache records
+  a distinct timeout for five seconds. The next attempt compares its remaining
+  time before reserving the exchange with the previous response wait, rounding
+  both up to 100 ms. A larger budget bucket retries live. A hit skips only that
+  device and plan. The original timeout counts toward the crash limit. Hits
+  neither add strikes nor extend expiry. Retry in Settings clears both kinds
+  of entries. Launch, hello, send, pipe and frame failures cannot create this entry.
 - **A stopped helper's exchange file is never reused.** A child of the helper can map the exchange
   file too, and on Unix it can leave the process group (`setsid`), so EffectCraft does not try to
   prove that every such process has exited. After a stop it drops the exchange file and gives the
@@ -327,6 +335,31 @@ The hook is whole-request-or-nothing, and the choice of encoder is made once, be
   `encode.opened`, and checks the real first frame gives the same configuration (else `error`
   for frame 0, which is after frame 1 was submitted, so the export fails rather than falling
   back; that is the price of the check and it is stated here, not hidden).
+
+### VideoToolbox queue receipt
+
+For fixed or automatic bounded depth, the VideoToolbox helper adds an
+optional `vt_queue_v1` object beside `vt_frames` in `encode.flushed`.
+The unset control and older helpers may omit it. Only the zero-reorder
+hardware session on a VideoToolbox device reports this data to the export.
+The host verifies the frame count, open delay and observed packet backlog.
+A packet may wait for room in an exchange slot after its callback. Thus
+the callback backlog and tail may be smaller than the host's counts.
+
+| Fields | Meaning |
+|---|---|
+| `auto`, `cap`, `target`, `trial` | Automatic mode, hard delay, final soft target and whether its comparison is outstanding |
+| `peak`, `tail` | Maximum callbacks owed after submission processing and callbacks owed at entry to flush |
+| `submit_ns` | Time inside live frame submission calls after the initial IDR |
+| `forced`, `forced_ns` | Count and elapsed time of reply-window completion calls after the initial IDR |
+| `pool_prefix`, `pool_full`, `pool_ns` | Counts of selective and full completion calls for allocation pressure and their combined duration |
+| `drain_ns` | Final encoder drain duration before writing the tail to the exchange |
+| `windows`, `sampled_depth`, `sampled_mfps`, `baseline_mfps` | Completed sizing windows, latest sampled depth and throughput in thousandths of a frame per second, plus its comparison rate when available. Zero windows means no sample. |
+
+The host times waits for full exchange slots separately. The exporter
+attaches the summary after validating the last sample batch. Helper
+measurements are self-reported and may overlap host waits. The receipt
+grants no new capability and cannot waive rate or bitstream checks.
 
 ## Protocol v2
 

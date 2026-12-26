@@ -188,7 +188,7 @@ impl StandIn {
                 (c.rate, c.keyint) = (hevc::RateControl::Bitrate { kbps: open.bitrate_kbps }, open.keyint);
                 (c.colour_primaries, c.transfer_characteristics, c.matrix_coeffs) = (1, 1, 1);
                 let e = hevc::Encoder::new(c).expect("HEVC encoder");
-                (config, delay, reorder) = (e.hvcc(), 0, 0);
+                (config, delay, reorder) = (e.hvcc(), if self.scenario.starts_with("vt_queue") { 1 } else { 0 }, 0);
                 Encoder::Hevc(Box::new(e))
             }
         };
@@ -293,12 +293,29 @@ impl StandIn {
             self.ready.extend(e.flush());
         }
         self.answer(job, None, out);
-        say(&VideoReply::EncodeFlushed { job });
+        if self.scenario.starts_with("vt_queue") {
+            let tail = if self.is("vt_queue_bad") { 2 } else { 1 };
+            let reply = serde_json::json!({
+                "op":"encode.flushed", "job":job, "vt_frames":self.frame + 1,
+                "vt_queue_v1":{
+                    "auto":false, "cap":1, "target":1, "trial":false, "peak":1,
+                    "forced":17, "forced_ns":100, "submit_ns":200, "pool_prefix":0, "pool_full":0, "pool_ns":0,
+                    "tail":tail, "drain_ns":50, "windows":0, "sampled_depth":0, "sampled_mfps":0, "baseline_mfps":0
+                }
+            });
+            println!("{MAGIC}{reply}");
+            std::io::stdout().flush().expect("flush reply");
+        } else {
+            say(&VideoReply::EncodeFlushed { job });
+        }
     }
 
     /// Everything that is ready, spoilt from frame 40 on as the scenario says.
     fn answer(&mut self, job: u64, frame: Option<u64>, out: Region) {
         let mut ready = std::mem::take(&mut self.ready);
+        if self.scenario.starts_with("vt_queue") && frame.is_some_and(|index| index > 0) {
+            self.ready.push(ready.pop().expect("delay one HEVC sample until the next reply"));
+        }
         if self.frame >= 40 {
             match self.scenario.as_str() {
                 "drops_one" if frame == Some(40) => ready.clear(),
@@ -642,6 +659,24 @@ fn adapter(provider: VideoProvider, advertised: &'static str, scenario: &'static
         cmd.args(["--exact", "hardware_video::stand_in", "--nocapture"]).env(SCENARIO, scenario).env(MOCK_API, advertised);
         cmd
     })
+}
+
+#[test]
+fn vt_backpressure_follows_the_validated_tail_into_the_export_receipt() {
+    alone("vt_backpressure_follows_the_validated_tail_into_the_export_receipt", None, || {
+        for scenario in ["vt_queue", "vt_queue_bad"] {
+            let (dir, path) = earlier();
+            let encoder = VideoHelperEncoder::from_adapters(vec![adapter(VideoProvider::VideoToolbox, "VideoToolbox", scenario)]).expect("provider");
+            let result = export(&HardwareExporter::new(encoder), &module(OutputFormat::Hevc), &path, None, &mut |_| true);
+            if scenario == "vt_queue_bad" {
+                assert!(result.is_err());
+                only_the_earlier_render(dir.path(), &path, scenario);
+            } else {
+                let receipt = result.expect("complete delayed stream").timing.expect("timing").encoder;
+                assert!(receipt.contains("VT helper reported") && receipt.contains("peak pending 1") && receipt.contains("tail 1"), "{receipt}");
+            }
+        }
+    });
 }
 
 #[test]

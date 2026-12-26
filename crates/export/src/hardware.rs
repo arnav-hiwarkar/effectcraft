@@ -102,6 +102,17 @@ impl HardwareRequest {
         Ok(())
     }
 
+    /// Software quality admission requires an actual independent IDR from
+    /// the same recipe. The normal sample checks repeat this on live output.
+    pub fn validate_intra_qp(&self, config: &[u8], idr: &[u8]) -> std::result::Result<(), String> {
+        let qp = self.hevc_cqp().ok_or("expected an HEVC quality request")?;
+        if self.bit_depth != 8 || self.keyint != 1 || !picture(self.codec, idr)? {
+            return Err("expected an 8-bit all-intra HEVC probe".into());
+        }
+        let (_, headers) = self.configuration(config, 0, false)?;
+        headers.validate(idr, &mut Readback::default(), Some(qp))
+    }
+
     /// The `av1C` record of a stream that starts with `key_sample`, checked against this request.
     pub fn av1_configuration(&self, key_sample: &[u8]) -> std::result::Result<Vec<u8>, String> {
         obu::configuration(key_sample, self, false).map(|c| c.to_bytes())
@@ -198,6 +209,17 @@ pub trait HardwareVideo: Send + Sync {
         false
     }
 
+    /// Ask about identical picture keys only for providers that can use
+    /// them. This hint never replaces checking the actual input pictures.
+    fn open_with_hold_hint<'a>(
+        &'a self,
+        request: &HardwareRequest,
+        stop: Option<&'a AtomicBool>,
+        _one_picture: &dyn Fn(std::time::Duration) -> bool,
+    ) -> std::result::Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        self.open(request, stop)
+    }
+
     /// Take the whole request or refuse it. `stop` is the export's stop request; every wait here and
     /// in the job must watch it.
     fn open<'a>(&'a self, request: &HardwareRequest, stop: Option<&'a AtomicBool>) -> std::result::Result<Box<dyn HardwareJob + 'a>, HardwareRefusal>;
@@ -205,8 +227,17 @@ pub trait HardwareVideo: Send + Sync {
 
 /// An encode job. Dropping it before [`HardwareJob::finish`] ends it at once.
 pub trait HardwareJob: Send {
+    /// Start the session with one picture while rendering the next batch.
+    /// Honoured only when a separate render budget was admitted.
+    fn prefers_early_submit(&self) -> bool {
+        false
+    }
     /// For the render log, e.g. "VA-API (Intel Iris Xe Graphics), helper 0.1.0".
     fn description(&self) -> String;
+    /// Optional provider-reported waits for the completed stream.
+    fn backpressure(&self) -> Option<&str> {
+        None
+    }
     /// Whether the encoder itself says that this job runs on video hardware.
     fn on_hardware(&self) -> bool;
     /// An external bridge can force an encoder API and check packets while
@@ -239,6 +270,16 @@ pub trait HardwareJob: Send {
     /// If present, every HEVC slice must carry this luma QP and the
     /// parameter sets must exclude local QP changes.
     fn fixed_luma_qp(&self) -> Option<u8> {
+        None
+    }
+    /// An independently encoded trial IDR for fixed-QP, all-intra software.
+    /// The default does not authorize any software quality request.
+    fn intra_qp_probe(&self) -> Option<&[u8]> {
+        None
+    }
+    /// Number of input pictures satisfied from an exact fixed-QP IDR
+    /// repeat, excluding trial pictures. Report only after successful drain.
+    fn reused_idrs(&self) -> Option<u32> {
         None
     }
     /// Tight NV12 or P010LE at the negotiated depth. A job accepting
@@ -329,7 +370,7 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
     if om.channels != Channels::Rgb {
         return Err("the video helper requires RGB output".into());
     }
-    if codec == HardwareCodec::H264 && om.h264_preset != H264Preset::Balanced {
+    if codec == HardwareCodec::H264 && !matches!(om.h264_preset, H264Preset::Balanced | H264Preset::Auto) {
         return Err("the video helper cannot set the requested H.264 preset".into());
     }
     if cx.sink.is_some() {
@@ -378,6 +419,7 @@ pub(crate) struct InputTraffic {
     depth: u8,
     direct: bool,
     output: OnceLock<String>,
+    backpressure: OnceLock<String>,
     render: BitDepth,
 }
 
@@ -426,7 +468,7 @@ pub(crate) struct Receipt {
 impl Receipt {
     pub fn summary(&self) -> String {
         let mut text = format!("{}, {}", self.description, self.traffic.summary());
-        if let Some(observed) = self.traffic.output.get() {
+        for observed in [self.traffic.output.get(), self.traffic.backpressure.get()].into_iter().flatten() {
             text.push_str(", ");
             text.push_str(observed);
         }
@@ -449,7 +491,9 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
         } else {
             None
         };
-        let job = hook.open(&request, cx.job.options.stop)?;
+        let hint = std::cell::OnceCell::new();
+        let one_picture = |budget| *hint.get_or_init(|| cx.one_movie_picture(request.frames, budget));
+        let job = hook.open_with_hold_hint(&request, cx.job.options.stop, &one_picture)?;
         let hardware = Hardware::new(job, &request, codes, cx.project.settings.bit_depth).map_err(HardwareRefusal::Declined)?;
         #[cfg(not(target_arch = "wasm32"))]
         let hardware = Hardware { _grant: grant, ..hardware };
@@ -495,7 +539,15 @@ pub(crate) struct Hardware<'a> {
 
 impl<'a> Hardware<'a> {
     fn new(mut job: Box<dyn HardwareJob + 'a>, r: &HardwareRequest, codes: Codes, render: BitDepth) -> std::result::Result<Hardware<'a>, String> {
-        if job.bit_depth() != r.bit_depth || job.quality_intent() != r.quality || (r.quality.is_some() && !job.uses_hardware_api()) {
+        let cqp = job.fixed_luma_qp();
+        if r.quality.is_some() && !job.uses_hardware_api() {
+            let proof = job.intra_qp_probe().filter(|_| cqp.is_some()).ok_or_else(|| "missing fixed-QP software trial".to_string());
+            if let Err(why) = proof.and_then(|idr| r.validate_intra_qp(job.codec_config(), idr)) {
+                job.reject(&why);
+                return Err(why);
+            }
+        }
+        if job.bit_depth() != r.bit_depth || job.quality_intent() != r.quality {
             let why = "hardware did not confirm requested depth and quality intent";
             job.reject(why);
             return Err(why.into());
@@ -507,7 +559,6 @@ impl<'a> Hardware<'a> {
             job.reject(why);
             return Err(why.into());
         }
-        let cqp = job.fixed_luma_qp();
         if cqp.is_some() && (cqp != r.hevc_cqp() || job.reorder() != 0 || job.quality_point().is_some()) {
             let why = "conflicting fixed-QP hardware request";
             job.reject(why);
@@ -551,6 +602,10 @@ impl<'a> Hardware<'a> {
 }
 
 impl Hardware<'_> {
+    pub(crate) fn prefers_early_submit(&self) -> bool {
+        self.job.prefers_early_submit()
+    }
+
     pub(crate) fn receipt(&self) -> Receipt {
         let what = if self.job.on_hardware() {
             "hardware encoder"
@@ -579,7 +634,16 @@ impl Hardware<'_> {
             }
             if last {
                 self.samples.complete()?;
-                if let Some(observed) = self.readback.summary(self.samples.submitted, self.rate) {
+                if let Some(waits) = self.job.backpressure() {
+                    let _ = self.traffic.backpressure.set(waits.to_owned());
+                }
+                if let Some(mut observed) = self.readback.summary(self.samples.submitted, self.rate) {
+                    if let Some(reused) = self.job.reused_idrs() {
+                        if self.cqp.is_none() || self.samples.keyint != 1 || u64::from(reused) >= self.samples.submitted {
+                            return Err("invalid fixed-QP IDR reuse count".into());
+                        }
+                        observed.push_str(&format!(", helper reported {reused} repeated IDRs served without encoding"));
+                    }
                     let _ = self.traffic.output.set(observed);
                 }
             }
@@ -1113,6 +1177,12 @@ mod tests {
             let qp = request.hevc_cqp().unwrap();
             let (config, mut probe) = encode(qp);
             request.validate_cqp_probe(&config, &probe).unwrap();
+            let intra = HardwareRequest { keyint: 1, ..request };
+            assert_eq!(intra.validate_intra_qp(&config, &probe[0]).is_ok(), bit_depth == 8);
+            assert!(intra.validate_intra_qp(&config, &probe[1]).is_err());
+            assert!(request.validate_intra_qp(&config, &probe[0]).is_err());
+            let wrong_quality = HardwareRequest { quality: Some(30), ..intra };
+            assert!(wrong_quality.validate_intra_qp(&config, &probe[0]).is_err());
             let (_, [_, wrong, _]) = encode(qp + 1);
             probe[1] = wrong;
             assert!(request.validate_cqp_probe(&config, &probe).unwrap_err().contains("slice luma QP"));

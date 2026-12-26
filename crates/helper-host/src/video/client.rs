@@ -12,6 +12,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel}
 use std::time::{Duration, Instant};
 
 mod isolation;
+mod pressure;
 mod probe;
 
 use super::check_hello;
@@ -78,6 +79,8 @@ pub enum VideoError {
     DeviceBlocked,
     /// The same plan was recently refused by this device.
     CachedUnsupported,
+    /// A recent open on this device exhausted a comparable or larger budget.
+    CachedTimeout,
     /// The helper crashed, hung or broke the protocol and has been stopped.
     Helper(String),
     Request(String),
@@ -92,6 +95,7 @@ impl std::fmt::Display for VideoError {
             VideoError::Helper(why) | VideoError::Request(why) => f.write_str(why),
             VideoError::DeviceBlocked => f.write_str("video device blocked after repeated helper failures, retry in Settings"),
             VideoError::CachedUnsupported => f.write_str("video probe recently refused these settings as unsupported"),
+            VideoError::CachedTimeout => f.write_str("video probe recently timed out with these settings"),
             VideoError::Stopped => f.write_str("stopped"),
         }
     }
@@ -303,6 +307,7 @@ struct Shared {
 }
 
 struct JobState {
+    pressure: Option<pressure::Observed>,
     picture: PictureLayout,
     surface: bool,
     repeat_surface: bool,
@@ -331,6 +336,7 @@ pub struct VideoHelper<'a> {
     undispatched: Option<u64>,
     dedicated_export: Option<u64>,
     vt: Option<vt::Trial>,
+    last_pressure: Option<(u64, String)>,
     bridge: Option<BridgeReceipt>,
     nvenc_trial: Option<std::ffi::OsString>,
     devices: Vec<Device>,
@@ -407,6 +413,7 @@ impl<'a> VideoHelper<'a> {
             undispatched: None,
             dedicated_export: None,
             vt: None,
+            last_pressure: None,
             bridge: None,
             nvenc_trial,
             devices: vec![],
@@ -547,7 +554,8 @@ impl<'a> VideoHelper<'a> {
         self.check_stop()?;
         let (device, surface, repeat_surface) = self.negotiate_input(p, picture, hevc_cqp)?;
         let nvenc = device.api.eq_ignore_ascii_case("nvenc");
-        let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &build(0))).transpose()?;
+        let videotoolbox = device.api.eq_ignore_ascii_case("VideoToolbox");
+        let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &build(0), self.start_wait())).transpose()?;
         let over_budget =
             || VideoError::Job { code: ErrorCode::Unsupported, message: format!("the video job needs more than {max_exchange_bytes} bytes of exchange space") };
         if end > max_exchange_bytes {
@@ -558,17 +566,19 @@ impl<'a> VideoHelper<'a> {
         let plan = probe.as_ref().map(|probe| probe.plan);
         self.active_device = probe.map(|probe| probe.block_id);
         self.vt = vt;
+        self.last_pressure = None;
         self.bridge = None;
         let job = msg.job;
         NEXT_JOB.fetch_max(self.jobs.next_id(), std::sync::atomic::Ordering::Relaxed);
         self.send(&VideoRequest::EncodeOpen(msg), self.start_wait())?;
+        let waiting = Instant::now();
         let (config, delay, reorder, hardware, vt_quality_permille) = loop {
             match self.receive(self.start_wait())? {
                 Some(Verdict::Opened { job: j, codec_config, delay, reorder, hardware, vt_quality_permille }) if j == job => {
                     break (codec_config, delay, reorder, hardware, vt_quality_permille);
                 }
                 Some(other) => self.open_reply_error(job, other, plan)?,
-                None => return Err(self.broke("the video helper did not answer encode.open in time".into())),
+                None => return Err(self.open_timeout(plan, waiting)),
             }
         };
         let Some(codec_config) = base64_decode(&config) else {
@@ -602,6 +612,7 @@ impl<'a> VideoHelper<'a> {
         self.state.insert(
             job,
             JobState {
+                pressure: (videotoolbox && hardware && reorder == 0).then(pressure::Observed::default),
                 picture,
                 surface,
                 repeat_surface,
@@ -665,7 +676,13 @@ impl<'a> VideoHelper<'a> {
         let (frame, slot) = loop {
             match self.jobs.start_frame(job) {
                 Ok(x) => break x,
-                Err(SendError::Full) => self.wait_for_reply(job)?,
+                Err(SendError::Full) => {
+                    let start = Instant::now();
+                    self.wait_for_reply(job)?;
+                    if let Some(observed) = self.state.get_mut(&job).and_then(|st| st.pressure.as_mut()) {
+                        observed.slot_wait(start.elapsed());
+                    }
+                }
                 Err(e) => return Err(VideoError::Request(e.to_string())),
             }
         };
@@ -696,6 +713,11 @@ impl<'a> VideoHelper<'a> {
         self.alive()?;
         let st = self.drain(job)?;
         Ok(st.packets.drain(..).collect())
+    }
+
+    /// Helper-reported waits, only for this job's accepted flush reply.
+    pub fn backpressure(&self, job: u64) -> Option<&str> {
+        self.last_pressure.as_ref().filter(|(id, _)| *id == job).map(|(_, summary)| summary.as_str())
     }
 
     /// End the stream: waits for every frame, then returns all packets not taken yet, and closes
@@ -842,6 +864,17 @@ impl<'a> VideoHelper<'a> {
         self.state.get_mut(&job).ok_or_else(|| VideoError::Request("no such video job".into()))
     }
 
+    fn open_timeout(&mut self, plan: Option<blocklist::ProbeTicket>, waiting: Instant) -> VideoError {
+        // Only named adapters get probe tickets. Exclude setup, request
+        // writes, scheduler overshoot and cleanup from the recorded wait.
+        let waited = self.start_by.map(|by| by.min(Instant::now()).saturating_duration_since(waiting));
+        let error = self.broke("the video helper did not answer encode.open in time".into());
+        if let (Some(plan), Some(waited), VideoError::Helper(_)) = (plan, waited, &error) {
+            blocklist::note_timeout(plan, waited);
+        }
+        error
+    }
+
     // Only cache an actual open refusal after cancel and close succeeded.
     // Local budget, resource and protocol failures must be retried live.
     fn open_reply_error(&mut self, job: u64, verdict: Verdict, plan: Option<blocklist::ProbeTicket>) -> Result<(), VideoError> {
@@ -964,6 +997,15 @@ impl<'a> VideoHelper<'a> {
                             }
                         }
                     }
+                    if let Verdict::Flushed { job } = &verdict
+                        && let Some(st) = self.state.get(job)
+                        && let Some(observed) = &st.pressure
+                    {
+                        self.last_pressure = match observed.summary(&receipt, st.delay, st.picture.len) {
+                            Ok(summary) => summary.map(|text| (*job, text)),
+                            Err(why) => return Err(self.broke(why.into())),
+                        };
+                    }
                     return Ok(Some(verdict));
                 }
             }
@@ -995,6 +1037,9 @@ impl<'a> VideoHelper<'a> {
                 return Err(self.broke(why));
             };
             st.held = left;
+            if let Some(observed) = &mut st.pressure {
+                observed.packets(*frame, left, taken.len() as u64);
+            }
             st.packets.extend(taken);
             if frame.is_some() {
                 st.sent.pop_front();

@@ -190,6 +190,21 @@ pub trait Accelerator: Send + Sync {
     ) -> Option<Pending420<'_, SurfaceLease>> {
         None
     }
+    /// When a resized surface cannot stay mapped, a temporary readback
+    /// slot can still deliver the same tight NV12 or P010LE bytes. Return
+    /// the slot before publishing the owned picture.
+    fn comp_frame_resized_surface_copy(
+        &self,
+        _r: &Renderer,
+        _comp: ItemId,
+        _t: Tick,
+        _bg: [f32; 3],
+        _format: effectcraft_raster::yuv::surface::Format,
+        _resize: SurfaceResize,
+    ) -> Option<Pending420<'_, Vec<u8>>> {
+        None
+    }
+
     /// The accelerator implements effect `id` with the CPU effect's semantics.
     fn supports_effect(&self, id: &str) -> bool;
     /// Run a chain of supported effects on `buf`, clamping and quantising to `levels` after
@@ -238,6 +253,13 @@ pub trait Accelerator: Send + Sync {
     /// sizes its frames in flight by. `None` where it isn't known (no allocator report, no
     /// budget): the export then renders one frame at a time.
     fn frame_memory(&self) -> Option<FrameMemory> {
+        None
+    }
+    /// An optional working-set estimate for GPU scheduling on shared memory
+    /// when no allocator report exists. The caller supplies the render canvas
+    /// before output crop or resize and must also check available host memory.
+    /// Keep estimates out of CPU measurements and the device allocator gate.
+    fn shared_frame_estimate(&self, _canvas: (u32, u32)) -> Option<FrameMemory> {
         None
     }
     /// Whether the accelerator can still render frames. `false` once it has stopped for good
@@ -461,16 +483,17 @@ impl<'a> Renderer<'a> {
         Some(self.ctx(comp_id, self.project.comp(comp_id)?, t))
     }
 
+    /// The visibility switches are constant for a batch. In/out points
+    /// still have to be tested at each sample.
+    pub(crate) fn includes_video(&self, layer: &Layer, any_solo: bool) -> bool {
+        layer.has_video() && !layer.environment && (!any_solo || layer.switches.solo) && (self.opts.guides || !layer.switches.guide)
+    }
+
     /// The layers drawn at the context time, bottom to top (solo, guides and visibility
     /// applied).
     pub fn visible_layers(&self, ctx: &EvalCtx<'a>) -> Vec<&'a Layer> {
-        let (comp, t) = (ctx.comp, ctx.time);
-        let any_solo = comp.any_solo();
-        comp.layers
-            .iter()
-            .rev()
-            .filter(|l| l.is_active_at(t) && l.has_video() && !l.environment && (!any_solo || l.switches.solo) && (self.opts.guides || !l.switches.guide))
-            .collect()
+        let any_solo = ctx.comp.any_solo();
+        ctx.comp.layers.iter().rev().filter(|l| l.is_active_at(ctx.time) && self.includes_video(l, any_solo)).collect()
     }
 
     /// Draw a run of consecutive 3D layers into `canvas` (CPU).
