@@ -1,0 +1,28 @@
+    10.57%  lab      lab                [.] <&mut craft_video::av1::encode::loopfilter::edges::{closure#0}::{closure#0} as core::ops::function::FnMut<(usize,)>>::call_mut
+     7.69%  lab      lab                [.] <craft_video::av1::encode::pred::HalfPlanes>::band
+     6.46%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::try_tx
+     6.17%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::motion_search::{closure#3}
+     5.75%  lab      lab                [.] craft_video::av1::encode::loopfilter::filter
+     5.58%  lab      lab                [.] craft_video::av1::encode::transform::forward_2d
+     4.82%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::motion_search::{closure#4}
+     3.76%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::sse
+     3.46%  lab      lab                [.] av1_lab::main
+     3.46%  lab      lab                [.] craft_video::av1::encode::pred::predict_inter
+     2.88%  lab      lab                [.] craft_video::av1::encode::transform::inverse_2d_n::<5, 8>
+     2.35%  lab      lab                [.] <craft_video::av1::encode::decide::Decider>::partition
+     2.35%  lab      lab                [.] craft_video::av1::encode::decide::satd8
+     2.23%  lab      [kernel.kallsyms]  [k] __schedule
+     1.88%  lab      lab                [.] <core::iter::adapters::flatten::FlatMap<core::iter::adapters::step_by::StepBy<core::ops::range::Range<usize>>, core::iter::adapters::filter_map::FilterMap<core::iter::adapters::step_by::StepBy<core::ops::range::Range<usize>>, craft_video::av1::encode::loopfilter::edges::{closure#0}::{closure#0}>, craft_video::av1::encode::loopfilter::edges::{closure#0}> as core::iter::traits::iterator::Iterator>::next
+     1.70%  lab      lab                [.] craft_video::av1::encode::pred::predict_intra
+     1.64%  lab      lab                [.] <core::ops::range::Range<usize> as core::iter::traits::iterator::Iterator>::fold::<u64, core::iter::adapters::map::map_fold<usize, u64, u64, <craft_video::av1::encode::Encoder>::pick_filter_level::{closure#0}::{closure#0}::{closure#0}, <u64 as core::iter::traits::accum::Sum>::sum<core::iter::adapters::map::Map<core::ops::range::Range<usize>, <craft_video::av1::encode::Encoder>::pick_filter_level::{closure#0}::{closure#0}::{closure#0}>>::{closure#0}>::{closure#0}>
+     1.59%  lab      lab                [.] <alloc::vec::Vec<u16> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<u16, core::iter::adapters::map::Map<core::slice::iter::Iter<i16>, <craft_video::av1::encode::pred::HalfPlanes>::band::{closure#3}>>>::from_iter
+     1.29%  lab      lab                [.] <craft_video::av1::encode::writer::TileWriter>::partition
+     1.23%  lab      lab                [.] craft_video::av1::encode::transform::inverse_2d_n::<4, 8>
+     1.23%  lab      libc.so.6          [.] 0x00000000001a19d2
+     1.17%  lab      [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore
+     1.12%  lab      libc.so.6          [.] 0x00000000001a1efa
+     0.82%  lab      lab                [.] craft_video::av1::encode::transform::inverse_2d_n::<3, 8>
+     0.76%  lab      [kernel.kallsyms]  [k] do_user_addr_fault
+     0.76%  lab      libc.so.6          [.] malloc
+
+
