@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use crate::grain_shared::{
     blend_back, blend_params, layer_sample_frame, original_weight, own_sample_frame, sample_intensities, sampling, sampling_boxes, sampling_params,
 };
-use crate::noise::{GrainLook, draw_boxes, fbm, grain_params, median_image, preview_params, spec};
+use crate::noise::{GrainLook, draw_boxes, fbm, grain_params, median_image, median_radius, preview_params, spec};
 use crate::util::{Plane, gauss_plane, layer_or_self, premul, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, num, p, pct, popup, slider};
 
@@ -286,7 +286,7 @@ fn weighted_stats(img: &Image, boxes: &[(usize, usize, usize)], weights: &[f32])
 }
 
 fn median_legacy(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let r = (ctx.params.f("radius") * b.scale).round().max(0.0) as usize;
+    let r = median_radius(ctx.params.f("radius") * b.scale);
     if r == 0 {
         return b;
     }

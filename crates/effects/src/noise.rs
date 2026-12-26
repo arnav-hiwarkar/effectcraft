@@ -529,6 +529,20 @@ fn quant(v: f32) -> u16 {
 /// keeping the window's pixel count well inside `u32` / `i32` on the GPU).
 pub const MEDIAN_MAX_RADIUS: usize = 512;
 
+pub(crate) fn median_radius(radius: f64) -> usize {
+    (radius.round().max(0.0) as usize).min(MEDIAN_MAX_RADIUS)
+}
+
+/// These CPU effects read the same square of quantized pixels, then only
+/// use the original center pixel for alpha handling or a threshold.
+pub fn median_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
+    if !matches!(id, "ec.noise.median" | "ec.noise.medianlegacy" | "ec.noise.dustscratches") {
+        return None;
+    }
+    let radius = params.f("radius") * scale;
+    (scale.is_finite() && scale > 0.0 && radius.is_finite() && radius >= 0.0).then(|| median_radius(radius) as u32)
+}
+
 /// Per-channel median over a (2r+1)² window of the premultiplied channels (values quantised to
 /// 512 levels in 0..1, edges repeated).
 pub(crate) fn median_image(img: &Image, r: usize) -> Image {
@@ -615,7 +629,7 @@ fn median_px(orig: Px, m: Px, on_alpha: bool) -> Px {
 }
 
 fn median(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let r = (ctx.params.f("radius") * b.scale).round().max(0.0) as usize;
+    let r = median_radius(ctx.params.f("radius") * b.scale);
     if r == 0 {
         return b;
     }
@@ -626,7 +640,7 @@ fn median(ctx: &EffectCtx, mut b: Buf) -> Buf {
 }
 
 fn dust_scratches(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let r = (ctx.params.f("radius") * b.scale).round().max(0.0) as usize;
+    let r = median_radius(ctx.params.f("radius") * b.scale);
     if r == 0 {
         return b;
     }

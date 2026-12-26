@@ -1320,13 +1320,10 @@ impl<'a> Renderer<'a> {
         if self.active_accel().is_some() || fx.any_prop(&mut |p| p.has_expression()) {
             return None;
         }
-        // A different starting point for a running box sum can move the
-        // result across a hard edge threshold. Keep those mixed stacks whole.
-        let edge_sensitive = fx.groups().any(|g| {
-            let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return false };
-            g.enabled && matches!(effect.as_str(), "ec.blur.smart" | "ec.blur.bilateral")
-        });
-        let support = if edge_sensitive { effectcraft_effects::edge_blur_reach } else { effectcraft_effects::blur_reach };
+        // A shifted running sum can cross a hard edge threshold or
+        // quantization boundary. Keep mixed stacks whole in either order.
+        let mut running_sum = false;
+        let mut sensitive = false;
         // Each effect reads what the one before it made. Noise needs the
         // canvas coordinates even though it reads no neighbouring pixels.
         let mut noise = false;
@@ -1340,7 +1337,19 @@ impl<'a> Renderer<'a> {
                 noise = true;
                 return Some(reach);
             }
-            reach.checked_add(support(effect, &params, self.opts.scale)?)
+            let scale = self.opts.scale;
+            let local = effectcraft_effects::edge_blur_reach(effect, &params, scale).or_else(|| effectcraft_effects::median_reach(effect, &params, scale));
+            let radius = if let Some(radius) = local {
+                sensitive = true;
+                radius
+            } else {
+                running_sum = true;
+                effectcraft_effects::blur_reach(effect, &params, scale)?
+            };
+            if sensitive && running_sum {
+                return None;
+            }
+            reach.checked_add(radius)
         })?;
         // Do not introduce a different running-sum start into a formerly
         // full-canvas blur mixed with grain.

@@ -119,7 +119,7 @@ pub use generate3::{
     scribble_style,
 };
 pub use keying::primary as key_primary;
-pub use noise::{GrainLook, MEDIAN_MAX_RADIUS, noise_accepts_window};
+pub use noise::{GrainLook, MEDIAN_MAX_RADIUS, median_reach, noise_accepts_window};
 pub use textfx::{BoltPlan, TextLook, TextPass, bolt_plan, glyph_strokes, text_passes};
 pub use transition::{GridWipe, max_corner_dist, place_layer};
 pub use vr::eyes as vr_eyes;
