@@ -644,7 +644,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         // Let the in-memory hold and period paths finish their own runs.
         let recent = stream
             .as_ref()
-            .filter(|s| cycle.is_none() && held.is_none() && s.can_repeat_files())
+            .filter(|s| earlier.len() as u64 != st.total && cycle.is_none() && held.is_none() && s.can_repeat_files())
             .map(|s| cx.timed(pipeline::Stage::Render, || s.recent_files(&ks, &earlier)))
             .unwrap_or_default();
         if let Some(stream) = stream.as_ref().filter(|_| !earlier.is_empty() || !recent.is_empty()) {
@@ -654,8 +654,8 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                     Some(cx.write_frame(&place, data))
                 };
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(data) = replay.batch(stream, &ks, &earlier) {
-                    return ks.par_iter().map(|&k| write(k, data)).collect();
+                if let Some(files) = replay.batch(stream, &ks, &earlier) {
+                    return ks.par_iter().zip(files.into_par_iter()).map(|(&k, data)| write(k, data)).collect();
                 }
                 let mut pending = ks.as_slice();
                 let mut results = Vec::with_capacity(ks.len());
