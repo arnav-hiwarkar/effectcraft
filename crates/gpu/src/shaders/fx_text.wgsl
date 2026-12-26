@@ -2,6 +2,7 @@
 // the CPU (aux: fill in x, stroke ring in y, opacity applied); this kernel composites it as
 // textfx::draw_plan does: the layer or transparency, Timecode's box, then fill and stroke.
 // u[0] = (display options, keep the layer, box); f[0] = fill colour; f[1] = stroke colour;
+// u[1] = coverage origin and size in input pixels.
 // f[2] = box (x0, x1, y0, y1); f[3] = (box colour, box opacity).
 
 fn ftx_over(dst: vec4<f32>, s: vec4<f32>) -> vec4<f32> {
@@ -38,7 +39,11 @@ fn ftx_text(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
-    let cov = textureLoad(aux, p, 0);
+    let q = p - vec2<i32>(P.u[1].xy);
+    var cov = vec4<f32>(0.0);
+    if (all(q >= vec2<i32>(0)) && all(q < vec2<i32>(P.u[1].zw))) {
+        cov = textureLoad(aux, q, 0);
+    }
     let fill = ftx_tint(P.f[0], cov.x);
     let stroke = ftx_tint(P.f[1], cov.y);
     switch P.u[0].x {

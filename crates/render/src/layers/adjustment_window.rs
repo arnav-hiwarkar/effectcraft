@@ -114,7 +114,7 @@ impl Renderer<'_> {
             && layer.track_matte.is_none()
             && layer.masks().is_some_and(|m| m.groups().any(|g| g.enabled))
         {
-            let [x0, y0, x1, y1] = Coverage::support(&foot.img).unwrap_or_default();
+            let [x0, y0, x1, y1] = Coverage::bounds_by(&foot.img, |p| p[3] != 0.0).unwrap_or_default();
             self.isolated_crop(size, &placement, &foot, 1.0, Some(PxRect { x0, y0, x1, y1 }))
         } else {
             self.isolated_crop(size, &placement, &foot, 1.0, None)

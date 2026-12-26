@@ -402,8 +402,79 @@ fn read_frac(src: &[f32], i: usize, ch: usize, d: f64) -> f32 {
     a + (b - a) * f
 }
 
+fn delay_frames(params: &Params, sr: f64) -> usize {
+    ((params.f("delayTime").max(0.0) / 1000.0 * sr).round() as usize).max(1)
+}
+
+/// Disjoint input windows for the last effect of a block. The echo at i
+/// depends only on the inputs at i-d, i-2d, ... back to the cleared state.
+/// All ranges are stereo frames relative to the start of the history.
+pub struct DelayTail {
+    windows: Vec<std::ops::Range<usize>>,
+    frames: usize,
+    feedback: f32,
+    dry: f32,
+    wet: f32,
+    amount: f32,
+}
+
+impl DelayTail {
+    /// Bound both the number of reads and the fraction of the input read.
+    pub fn new(params: &Params, rate: u32, history: usize, frames: usize) -> Option<Self> {
+        let d = delay_frames(params, f64::from(rate));
+        let end = history.checked_add(frames)?;
+        let feedback = (params.f("feedback") / 100.0).clamp(0.0, 0.99) as f32;
+        if frames == 0 || d / 4 < frames || !feedback.is_finite() || end > usize::MAX / 2 {
+            return None;
+        }
+        let taps = (end - 1) / d;
+        if taps > 32 {
+            return None;
+        }
+        let windows = (0..=taps).rev().map(|i| history.saturating_sub(i * d)..end - i * d).collect();
+        Some(Self {
+            windows,
+            frames,
+            feedback,
+            dry: (params.f("dryOut") / 100.0) as f32,
+            wet: (params.f("wetOut") / 100.0) as f32,
+            amount: (params.f("delayAmount") / 100.0) as f32,
+        })
+    }
+
+    /// Oldest first, ending with the dry input. A partial oldest tap lines
+    /// up with the right edge of the output, not the left.
+    pub fn windows(&self) -> &[std::ops::Range<usize>] {
+        &self.windows
+    }
+
+    pub fn render<'a>(&self, input: impl IntoIterator<Item = &'a [f32]>) -> Option<Vec<f32>> {
+        let mut echo = vec![0.0; self.frames * 2];
+        let mut blocks = input.into_iter();
+        let (dry, history) = self.windows.split_last()?;
+        for window in history {
+            let samples = blocks.next()?;
+            if samples.len() != window.len() * 2 {
+                return None;
+            }
+            let offset = echo.len() - samples.len();
+            for (out, &x) in echo[offset..].iter_mut().zip(samples) {
+                *out = x + self.feedback * *out;
+            }
+        }
+        let samples = blocks.next()?;
+        if samples.len() != dry.len() * 2 || blocks.next().is_some() {
+            return None;
+        }
+        for (out, &x) in echo.iter_mut().zip(samples) {
+            *out = x * self.dry + *out * self.wet * self.amount;
+        }
+        Some(echo)
+    }
+}
+
 fn delay(params: &Params, buf: &mut [f32], sr: f64) {
-    let d = ((params.f("delayTime").max(0.0) / 1000.0 * sr).round() as usize).max(1);
+    let d = delay_frames(params, sr);
     let amount = (params.f("delayAmount") / 100.0) as f32;
     let fb = (params.f("feedback") / 100.0).clamp(0.0, 0.99) as f32;
     let dry = (params.f("dryOut") / 100.0) as f32;
@@ -820,6 +891,28 @@ mod tests {
         let mut lo = sine(50.0, sr, 9600);
         process("ec.audio.highlowpass", &p, &mut lo, 48000, 0.0);
         assert!(rms(&lo, 2000) < 0.02);
+    }
+
+    #[test]
+    fn sparse_delay_keeps_the_dense_feedback_order_and_partial_oldest_tap() {
+        let mut params = defaults("ec.audio.delay");
+        for (rate, ms, feedback, history, frames) in [
+            (48_000, 500.0, 50.0, 264_000, 1600),
+            (44_101, 73.125, 99.0, 9190, 511),
+            (8_000, 100.0, 0.0, 733, 101),
+            (8_000, 100.0, 31.0, 0, 41),
+        ] {
+            params.values.insert("delayTime".into(), num(ms));
+            params.values.insert("feedback".into(), num(feedback));
+            let tail = DelayTail::new(&params, rate, history, frames).unwrap();
+            let mut input: Vec<f32> = (0..(history + frames) * 2).map(|i| ((i % 139) as f32 - 70.0) / 79.0).collect();
+            input[0] = -0.0;
+            let result = tail.render(tail.windows().iter().map(|r| &input[r.start * 2..r.end * 2])).unwrap();
+            delay(&params, &mut input, f64::from(rate));
+            assert!(result.iter().map(|x| x.to_bits()).eq(input[2 * history..].iter().map(|x| x.to_bits())));
+        }
+        assert!(DelayTail::new(&params, 8000, 1000, 900).is_none());
+        assert!(DelayTail::new(&params, 8000, 80_000, 20).is_none());
     }
 
     #[test]

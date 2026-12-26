@@ -22,11 +22,11 @@ const ENTRIES: &[&str] = &[
     "convert",
     "half",
     "adjust_mix",
-    "bokeh_boost",
-    "bokeh_prefix",
-    "bokeh_gather",
     "fill",
 ];
+
+/// Depth of field shares the base module but only Classic 3D runs use these pipelines.
+const BOKEH_ENTRIES: &[&str] = &["bokeh_boost", "bokeh_prefix", "bokeh_gather"];
 
 /// Effect entry points in `kernels.wgsl`. Like the `fx_*` kernels, they are built on first use
 /// (building all ~200 up front kept Chrome's GPU process busy past its watchdog, #1590, and
@@ -55,6 +55,8 @@ const MEDIAN_FAMILY: &str = "fx_noise";
 /// kernel kept Chrome's GPU process busy past its watchdog (#1590). Family 0 is the base module.
 const FAMILIES: &[(&str, &[&str], &[&str])] = &[
     ("kernels", &[], EFFECT_ENTRIES),
+    ("classic3d", &[include_str!("shaders/classic3d.wgsl")], EXT_ENTRIES),
+    ("sky", &[include_str!("shaders/sky.wgsl")], crate::adv3d::SKY_KERNELS),
     ("hybrid_adjustment", &[include_str!("shaders/hybrid_adjustment.wgsl")], &["adjust_alpha"]),
     ("fx_gaussian", &[include_str!("shaders/fx_gaussian.wgsl")], &["gaussian_sampled"]),
     ("fx_color", &[include_str!("shaders/fx_lut.wgsl"), include_str!("shaders/fx_color.wgsl")], crate::fx_color::KERNELS),
@@ -828,6 +830,42 @@ fn evict_uploads<T>(map: &mut HashMap<usize, T>, mut bytes: usize, budget: usize
     bytes
 }
 
+/// Only the viewer needs the RGBA8 conversion and mip chain. Headless
+/// exports use the compositor or YUV readback paths directly.
+#[derive(Clone)]
+pub(crate) struct DisplayPipelines {
+    bgl: wgpu::BindGroupLayout,
+    convert: wgpu::ComputePipeline,
+    mip: wgpu::ComputePipeline,
+}
+
+impl DisplayPipelines {
+    fn new(device: &wgpu::Device) -> Result<Self, String> {
+        let module = init_resource(device, "display shader module", || {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("effectcraft display"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("shaders/display.wgsl").into()),
+            })
+        })?;
+        let bgl = init_resource(device, "display bind-group layout", || {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("effectcraft display"),
+                entries: &[tex_entry(1), storage_tex_entry(3, wgpu::TextureFormat::Rgba8Unorm)],
+            })
+        })?;
+        let layout = init_resource(device, "display pipeline layout", || {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("effectcraft display"),
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            })
+        })?;
+        let convert = build_pipeline(device, &module, &layout, "display")?;
+        let mip = build_pipeline(device, &module, &layout, "mip")?;
+        Ok(Self { bgl, convert, mip })
+    }
+}
+
 /// The device and everything compiled for it.
 pub struct GpuContext {
     pub device: wgpu::Device,
@@ -843,17 +881,13 @@ pub struct GpuContext {
     modules: Vec<std::sync::OnceLock<Result<wgpu::ShaderModule, String>>>,
     layout: wgpu::PipelineLayout,
     layout_ext: wgpu::PipelineLayout,
-    /// The compositor's own kernels and Classic 3D (built up front).
+    /// The 2D compositor's required kernels (built up front).
     pipelines: HashMap<&'static str, wgpu::ComputePipeline>,
-    /// Kernels built up front that failed to build, and why (Classic 3D renders on the CPU).
+    /// Failures injected for required kernels in CPU fallback tests.
     unavailable: Vec<(&'static str, String)>,
-    /// Effect kernels, built on first dispatch (`GpuContext::pipeline`); one that doesn't build
-    /// leaves its effects to the CPU.
+    /// Effect and 3D kernels, built on demand with a CPU fallback.
     effect_pipelines: EffectPipelines,
-    display_bgl: wgpu::BindGroupLayout,
-    display: wgpu::ComputePipeline,
-    /// The display texture's next mip level from the one above (`display.wgsl` `mip`).
-    display_mip: wgpu::ComputePipeline,
+    display: std::sync::OnceLock<Result<DisplayPipelines, String>>,
     dummy: wgpu::Texture,
     dummy_tex: wgpu::TextureView,
     dummy_buf: wgpu::Buffer,
@@ -1035,6 +1069,19 @@ impl GpuContext {
     /// Preserves the host's device handlers. The host must forward failures using
     /// [`Self::device_failure_notifier`] for immediate readback cancellation.
     pub fn new(adapter: &wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue) -> Result<GpuContext, String> {
+        let ctx = Self::compositor(adapter, device, queue)?;
+        // Shared devices keep their startup validation and first-interaction latency.
+        for entry in BOKEH_ENTRIES.iter().chain(crate::adv3d::SKY_KERNELS) {
+            if !ctx.has_kernel(entry) {
+                return Err(format!("GPU initialization ({entry}): {:?}", ctx.unavailable_kernels()));
+            }
+        }
+        let _ = ctx.has_kernel("classic3d"); // Optional even on a shared device (#613).
+        ctx.display_pipelines()?;
+        Ok(ctx)
+    }
+
+    fn compositor(adapter: &wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue) -> Result<GpuContext, String> {
         let info = adapter.get_info();
         let median_kernel = crate::fx_noise::MedianKernel::for_adapter(info.backend, info.device_type);
         #[cfg(test)]
@@ -1128,72 +1175,25 @@ impl GpuContext {
                 immediate_size: 0,
             })
         })?;
-        // The compositor's own kernels are required and built now. A Classic 3D kernel that
-        // doesn't build is left out (its 3D runs render on the CPU), and effect kernels are built
-        // on first use (`GpuContext::pipeline`); one that doesn't build leaves its effects to the
-        // CPU (see `Enc::take_missing`).
-        let sky = kernel_module(&device, "effectcraft sky", &[include_str!("shaders/sky.wgsl")])?;
-        let mut pipelines = ENTRIES
-            .iter()
-            .map(|e| (e, &module))
-            .chain(crate::adv3d::SKY_KERNELS.iter().map(|e| (e, &sky)))
-            .map(|(e, module)| Ok((*e, build_pipeline(&device, module, &layout, e)?)))
-            .collect::<Result<HashMap<_, _>, String>>()?;
-        let mut unavailable = vec![];
-        let classic3d = kernel_module(&device, "effectcraft classic3d", &[include_str!("shaders/classic3d.wgsl")]);
-        for e in EXT_ENTRIES {
-            match classic3d.as_ref().map_err(Clone::clone).and_then(|m| build_pipeline(&device, m, &layout_ext, e)) {
-                Ok(p) => {
-                    pipelines.insert(*e, p);
-                }
-                Err(why) => {
-                    log::warn!("gpu {name}: kernel {e} unavailable, its 3D layers render on the CPU: {why}");
-                    unavailable.push((*e, why));
-                }
-            }
-        }
+        // Native headless exports need only the 2D compositor until a 3D run
+        // actually requests a pipeline. Bokeh uses the already-built base module.
+        let pipelines = ENTRIES.iter().map(|e| Ok((*e, build_pipeline(&device, &module, &layout, e)?))).collect::<Result<HashMap<_, _>, String>>()?;
         #[cfg(test)]
-        {
+        let pipelines = {
+            let mut pipelines = pipelines;
             // The numerical probe (tests) calls `fx_stylize.wgsl` helpers.
             let probe = kernel_module(&device, "effectcraft math probe", &[include_str!("shaders/fx_stylize.wgsl"), crate::tests::MATH_PROBE_SHADER])?;
             pipelines.insert("math_probe", build_pipeline(&device, &probe, &layout, "math_probe")?);
-        }
-        let effect_pipelines =
-            FAMILIES.iter().enumerate().flat_map(|(family, (_, _, kernels))| kernels.iter().map(move |e| (*e, (family, std::sync::OnceLock::new())))).collect();
-        let modules = std::iter::once(std::sync::OnceLock::from(Ok(module))).chain(FAMILIES.iter().skip(1).map(|_| std::sync::OnceLock::new())).collect();
-        let dmodule = init_resource(&device, "display shader module", || {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("effectcraft display"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("shaders/display.wgsl").into()),
-            })
-        })?;
-        let display_bgl = init_resource(&device, "display bind-group layout", || {
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("effectcraft display"),
-                entries: &[tex_entry(1), storage_tex_entry(3, wgpu::TextureFormat::Rgba8Unorm)],
-            })
-        })?;
-        let dlayout = init_resource(&device, "display pipeline layout", || {
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("effectcraft display"),
-                bind_group_layouts: &[Some(&display_bgl)],
-                immediate_size: 0,
-            })
-        })?;
-        let display_pipeline = |entry: &'static str| {
-            init_resource(&device, "display compute pipeline", || {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(entry),
-                    layout: Some(&dlayout),
-                    module: &dmodule,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache: None,
-                })
-            })
+            pipelines
         };
-        let display = display_pipeline("display")?;
-        let display_mip = display_pipeline("mip")?;
+        let effect_pipelines = FAMILIES
+            .iter()
+            .enumerate()
+            .flat_map(|(family, (_, _, kernels))| kernels.iter().map(move |e| (*e, family)))
+            .chain(BOKEH_ENTRIES.iter().map(|e| (*e, 0)))
+            .map(|(entry, family)| (entry, (family, std::sync::OnceLock::new())))
+            .collect();
+        let modules = std::iter::once(std::sync::OnceLock::from(Ok(module))).chain(FAMILIES.iter().skip(1).map(|_| std::sync::OnceLock::new())).collect();
         let dummy = init_resource(&device, "dummy texture", || {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("dummy"),
@@ -1227,11 +1227,9 @@ impl GpuContext {
             layout,
             layout_ext,
             pipelines,
-            unavailable,
+            unavailable: Vec::new(),
             effect_pipelines,
-            display_bgl,
-            display,
-            display_mip,
+            display: std::sync::OnceLock::new(),
             dummy_tex,
             dummy,
             dummy_buf,
@@ -1259,6 +1257,20 @@ impl GpuContext {
             command_budget: Default::default(),
             memcap,
         })
+    }
+
+    /// Shared devices validate display at startup. On a headless device that
+    /// later serves a viewer, cache even a failure so it can fall back to CPU.
+    pub(crate) fn display_pipelines(&self) -> Result<&DisplayPipelines, &str> {
+        self.display
+            .get_or_init(|| DisplayPipelines::new(&self.device).inspect_err(|why| log::warn!("gpu {}: viewer unavailable: {why}", self.name)))
+            .as_ref()
+            .map_err(String::as_str)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn display_initialized(&self) -> bool {
+        self.display.get().is_some()
     }
 
     /// Whether this context has observed a readback timeout or device failure.
@@ -1674,7 +1686,10 @@ impl GpuContext {
             true => format!("no device on {} (picked by WGPU_ADAPTER_NAME): {e}", adapter.get_info().name),
             false => format!("no device: {e}"),
         })?;
-        let context = GpuContext::new(&adapter, device, queue)?;
+        #[cfg(target_arch = "wasm32")]
+        let context = Self::new(&adapter, device, queue)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let context = Self::compositor(&adapter, device, queue)?;
         // This path owns the device; install handlers only after construction succeeds.
         crate::readback::install(&context.device, &context.readbacks);
         Ok(context)
@@ -1690,7 +1705,7 @@ impl GpuContext {
     /// Readbacks (GPU → CPU) are possible: waited for natively, or deferred (a browser
     /// worker, [`crate::deferred`]). Impossible on the browser's main thread.
     /// Kernels the device couldn't build so far, with why: their effects render on the CPU.
-    /// Effect kernels are built on first use, so one not used yet isn't listed.
+    /// On-demand kernels that have not been requested yet aren't listed.
     pub fn unavailable_kernels(&self) -> Vec<(&'static str, String)> {
         let mut out: Vec<_> = self
             .unavailable
@@ -1701,6 +1716,9 @@ impl GpuContext {
                 _ => None,
             }))
             .collect();
+        if let Some(Err(why)) = self.display.get() {
+            out.push(("display", why.clone()));
+        }
         out.sort_unstable_by_key(|(e, _)| *e);
         out
     }
@@ -1724,10 +1742,10 @@ impl GpuContext {
             return None;
         };
         let built = cell.get_or_init(|| {
-            let layout = if matches!(*e, "fxl_point" | "fxc_lumetri") { &self.layout_ext } else { &self.layout };
+            let layout = if EXT_ENTRIES.contains(e) || matches!(*e, "fxl_point" | "fxc_lumetri") { &self.layout_ext } else { &self.layout };
             let built = self.family_module(*family).and_then(|module| build_pipeline(&self.device, module, layout, e));
             if let Err(why) = &built {
-                log::warn!("gpu {}: kernel {e} unavailable, its effects render on the CPU: {why}", self.name);
+                log::warn!("gpu {}: kernel {e} unavailable, falling back to the CPU: {why}", self.name);
             }
             built
         });
@@ -1749,9 +1767,10 @@ impl GpuContext {
         .map_err(Clone::clone)
     }
 
-    /// Build every effect kernel not built yet (tests; and a host that would rather pay the
+    /// Build every effect, 3D and display kernel not built yet (tests; and a host that would rather pay the
     /// compile time up front than on first use).
     pub fn build_all_kernels(&self) {
+        let _ = self.display_pipelines();
         for e in self.effect_pipelines.keys() {
             let _ = self.pipeline(e);
         }
@@ -1811,9 +1830,7 @@ impl GpuContext {
             pipelines,
             unavailable,
             effect_pipelines,
-            display_bgl: self.display_bgl.clone(),
             display: self.display.clone(),
-            display_mip: self.display_mip.clone(),
             dummy_tex: self.dummy_tex.clone(),
             dummy: self.dummy.clone(),
             dummy_buf: self.dummy_buf.clone(),
@@ -2832,7 +2849,7 @@ impl<'g> Enc<'g> {
 
     /// Convert to the viewer's premultiplied RGBA8 texture (egui-wgpu's native texture format),
     /// with a full mip chain so the viewer minifies it without aliasing (#417).
-    pub fn display(&mut self, img: &GpuImage) -> wgpu::Texture {
+    pub fn display(&mut self, img: &GpuImage, display: &DisplayPipelines) -> wgpu::Texture {
         self.uses(img);
         let g = self.g;
         let levels = mip_levels(img.width, img.height);
@@ -2848,15 +2865,15 @@ impl<'g> Enc<'g> {
         });
         let level = |l: u32| tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: l, mip_level_count: Some(1), ..Default::default() });
         // Level 0 from the frame, then each level the 2 × 2 mean of the one above.
-        let mut steps = vec![(&g.display, img.texture.create_view(&Default::default()), level(0), img.width, img.height)];
+        let mut steps = vec![(&display.convert, img.texture.create_view(&Default::default()), level(0), img.width, img.height)];
         for l in 1..levels {
-            steps.push((&g.display_mip, level(l - 1), level(l), (img.width >> l).max(1), (img.height >> l).max(1)));
+            steps.push((&display.mip, level(l - 1), level(l), (img.width >> l).max(1), (img.height >> l).max(1)));
         }
         let enc = self.steps(steps.len());
         for (pipeline, src, dst, w, h) in &steps {
             let bg = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
-                layout: &g.display_bgl,
+                layout: &display.bgl,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(src) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(dst) },

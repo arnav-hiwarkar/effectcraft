@@ -149,6 +149,28 @@ pub struct MarksPlan {
     pub composite: bool,
 }
 
+impl MarksPlan {
+    /// Evaluate a full-resolution solid once, deferring its pixels until we
+    /// know whether the marks replace it. The caller may consume a smaller
+    /// result directly or follow it with a Glow of at most 20 pixels.
+    pub fn on_solid(id: &str, ctx: &EffectCtx, [width, height]: [u32; 2], pixel: [f32; 4], before_glow: bool) -> Buf {
+        use effectcraft_raster::Image;
+
+        // Planning needs only the pixel transform, never the source samples.
+        let mut b = Buf { img: Image { width, height, data: Vec::new() }, offset: [0.0; 2], scale: 1.0 };
+        let Some(plan) = marks_plan(id, ctx, &b) else {
+            b.img = Image::filled(width, height, pixel);
+            return b;
+        };
+        let target = if before_glow { scan::Target::BeforeGlow } else { scan::Target::Replace };
+        if !scan::render(&mut b, &plan, target) {
+            b.img = Image::filled(width, height, pixel);
+            draw_marks(&mut b, &plan);
+        }
+        b
+    }
+}
+
 /// [`MarksPlan`] of Audio Spectrum or Audio Waveform on `b`'s geometry (`None` = no audio:
 /// the layer passes through).
 pub fn marks_plan(id: &str, ctx: &EffectCtx, b: &Buf) -> Option<MarksPlan> {
