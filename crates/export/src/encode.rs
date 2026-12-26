@@ -312,9 +312,14 @@ impl crate::pipeline::Picture for Pixels {
         // A queued display tick or even a weak identity witness forbids mutation.
         if let Some(Pixels::Yuv420(_, Frame420::Bits8(dst))) = Arc::get_mut(self) {
             write_patch_420(dst, part, rect, w);
+            log::trace!(target: "effectcraft_export", "avc420 rect={rect:?} exclusive=true copied=false");
             return true;
         }
-        crate::prior::patch_small_avc(self, part, rect, w)
+        if crate::prior::patch_small_avc(self, part, rect, w) {
+            return true;
+        }
+        log::trace!(target: "effectcraft_export", "avc420 rect={rect:?} exclusive=false copied=true parallel=true");
+        false
     }
 
     fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, size: (u32, u32), k: u64, history: &mut Self::History) -> Option<Arc<Self>> {

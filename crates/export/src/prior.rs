@@ -48,13 +48,15 @@ struct Edges {
 /// code, then finish directly in that copy without converting any pair twice.
 pub(crate) fn patch_small_avc(picture: &mut Arc<Pixels>, part: &[u8], rect: PxRect, w: u32) -> bool {
     let Pixels::Yuv420(to, frame) = picture.as_ref() else { return false };
-    if rect.x1 - rect.x0 > sparse::PAIR_WIDTH || part.len() > 64 * 1024 {
+    // Keep larger shared draws on the parallel patcher.
+    if part.len() > 64 * 1024 {
         return false;
     }
     let mut out = Cow::Borrowed(frame);
-    if sparse::apply_eight(&mut out, part, rect, w).is_none() {
+    if sparse::apply_eight(&mut out, part, rect, w, &mut [0; 3 * 256]).is_none() {
         return false;
     }
+    log::trace!(target: "effectcraft_export", "avc420 rect={rect:?} exclusive=false copied={}", matches!(out, Cow::Owned(_)));
     if let Cow::Owned(next) = out {
         *picture = Arc::new(Pixels::Yuv420(*to, next));
     }
@@ -203,6 +205,9 @@ mod tests {
         let rgba = vec![128; 261 * 69 * 4];
         let mut picture = Arc::new(Pixels::Yuv420(to, to.convert(&rgba, 261, 69)));
         let queued = Arc::clone(&picture);
+        let wide = PxRect { x0: 2, y0: 2, x1: 260, y1: 4 };
+        assert!(!picture.patch_avc(&[0; 258 * 8], wide, size, &mut probe));
+        assert!(Arc::ptr_eq(&queued, &picture));
         let mut part = vec![128; 256 * 64 * 4];
         let end = part.len();
         part[end - 1] = 0; // Alpha does not enter the planar converter.
@@ -225,6 +230,8 @@ mod tests {
         assert!(witness.upgrade().is_none());
         let before = picture.planes(8, size.0, size.1).unwrap().into_owned();
         part.fill(255);
+        let mut explicit = Probe { mode: Some(Mode::Sparse), previous: None };
+        assert!(!picture.patch_avc(&part, rect, size, &mut explicit));
         assert!(!picture.patch_avc(&part[..end - 1], rect, size, &mut probe));
         assert!(!picture.patch_avc(&part, PxRect { x0: 3, ..rect }, size, &mut probe));
         assert!(!picture.patch_avc(&part, rect, (260, 69), &mut probe));

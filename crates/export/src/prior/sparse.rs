@@ -102,7 +102,7 @@ impl Plan {
             }
             // Keep the direct Eight kernel and its raster-order chroma sum.
             if to.codes == Codes420::Eight {
-                apply_eight(&mut out, packed, t, w)?;
+                apply_eight(&mut out, packed, t, w, &mut [0; 3 * WIDTH as usize])?;
             } else {
                 // Mean chroma and ten-bit rounding belong to the current converter.
                 let tile = to.convert(packed, width, height);
@@ -122,16 +122,16 @@ impl Plan {
     }
 }
 
-pub(super) const PAIR_WIDTH: u32 = 256;
-
 /// Stage just one row pair while testing equality. After the first miss the
 /// same kernel can write directly into the private copy, even within a tile.
-pub(super) fn apply_eight(out: &mut Cow<'_, Frame420>, packed: &[u8], t: PxRect, w: u32) -> Option<()> {
+pub(super) fn apply_eight(out: &mut Cow<'_, Frame420>, packed: &[u8], t: PxRect, w: u32, scratch: &mut [u8]) -> Option<()> {
     let (stride, cw) = (w as usize, w.div_ceil(2) as usize);
-    let width = (t.x1 - t.x0) as usize;
-    let mut luma = [0; 2 * PAIR_WIDTH as usize];
-    let mut u = [0; PAIR_WIDTH as usize / 2];
-    let mut v = [0; PAIR_WIDTH as usize / 2];
+    let width = t.x1.checked_sub(t.x0)? as usize;
+    if width == 0 || !width.is_multiple_of(2) {
+        return None;
+    }
+    let (luma, chroma) = scratch.get_mut(..width.checked_mul(3)?)?.split_at_mut(2 * width);
+    let (cb, cr) = chroma.split_at_mut(width / 2);
     for (i, pair) in packed.chunks_exact(width * 8).enumerate() {
         let y = (t.y0 as usize + 2 * i) * stride + t.x0 as usize;
         let c = ((t.y0 / 2) as usize + i) * cw + (t.x0 / 2) as usize;
@@ -140,9 +140,8 @@ pub(super) fn apply_eight(out: &mut Cow<'_, Frame420>, packed: &[u8], t: PxRect,
             continue;
         }
         let Frame420::Bits8(prev) = out.as_ref() else { return None };
-        rgba_to_yuv420_pair(pair, &mut luma, width, &mut u, &mut v);
-        let (top, bottom) = luma[..2 * width].split_at(width);
-        let (cb, cr) = (&u[..width / 2], &v[..width / 2]);
+        rgba_to_yuv420_pair(pair, luma, width, cb, cr);
+        let (top, bottom) = luma.split_at(width);
         if top == &prev.y[y..y + width] && bottom == &prev.y[y + stride..][..width] && cb == &prev.u[c..][..width / 2] && cr == &prev.v[c..][..width / 2] {
             continue;
         }
