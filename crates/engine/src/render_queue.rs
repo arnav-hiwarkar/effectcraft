@@ -136,6 +136,11 @@ pub struct ExportResult {
     pub timing: Option<RenderTiming>,
 }
 
+/// A finished private file. Only invoke at the corresponding queue checkpoint.
+/// Dropping the callback must clean up the stage without publishing it.
+#[cfg(not(target_arch = "wasm32"))]
+pub type Publication = Box<dyn FnOnce(&AtomicBool) -> Result<ExportResult, String> + Send>;
+
 /// Encodes render queue items (implemented by the export layer).
 pub trait Exporter: Send + Sync {
     /// Formats this build can write.
@@ -152,6 +157,18 @@ pub trait Exporter: Send + Sync {
     /// The timeline owner removes only empty staging directories.
     /// Completed earlier queue items and unrelated files must be preserved.
     fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String>;
+    /// Optionally export the current job and stage a prefix of its following
+    /// modules from the same render. None declines before starting the job.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn export_fanout(
+        &self,
+        _job: &ExportJob,
+        _followers: &[PlannedOutput],
+        _progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Option<Result<(ExportResult, Vec<Publication>), String>> {
+        None
+    }
+
     /// Render a timeline movie privately, without publishing it to the browser's download queue.
     /// Its memory may grow to `budget` bytes, what the timeline's earlier movies left: a write
     /// past it fails before memory grows, with [`TIMELINE_MOVIES_TOO_LARGE`].
@@ -727,6 +744,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         let mut completed_output_frames = 0u64;
         #[cfg(not(target_arch = "wasm32"))]
         let mut history = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut stages = fanout::Stages::new();
         for (mi, planned) in modules.iter().enumerate() {
             if shared.cancel.load(Ordering::Relaxed) {
                 r = Err(CANCELLED.into());
@@ -761,7 +780,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             // The exporter times itself from here: the pause before it started is not in its timing.
             let paused_before_export = paused;
             #[cfg(not(target_arch = "wasm32"))]
-            if fanout && !shared.cancel.load(Ordering::Relaxed) {
+            if fanout && stages.is_empty() && !shared.cancel.load(Ordering::Relaxed) {
                 fanout::prepare(&mut history, &w.project, &modules[mi..]);
             }
             if shared.cancel.load(Ordering::Relaxed) {
@@ -797,28 +816,33 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 cache_budget: Some(w.cache_budget),
                 kept,
             };
-            let rr = w
-                .exporter
-                .export_async(&job, &mut |done, total| {
-                    {
-                        let mut s = lock(&shared.state);
-                        outcome.frames_done = done;
-                        outcome.frames_total = total;
-                        s.done = done;
-                        s.total = total;
-                        s.elapsed = active_seconds(&t0, run_paused);
-                        s.item_elapsed = active_seconds(&t1, item_paused);
-                        s.output_elapsed = active_seconds(&output_start, paused);
-                        s.remaining = (done > 0 && total > 0).then(|| s.output_elapsed / done as f64 * total.saturating_sub(done) as f64);
-                        let waited = shared.checkpoint(s, &mut outcome, &report);
-                        paused += waited;
-                        item_paused += waited;
-                        run_paused += waited;
-                    }
-                    notify(shared);
-                    !shared.cancel.load(Ordering::Relaxed)
-                })
-                .await;
+            let mut progress = |done: u64, total: u64| {
+                {
+                    let mut s = lock(&shared.state);
+                    outcome.frames_done = done;
+                    outcome.frames_total = total;
+                    s.done = done;
+                    s.total = total;
+                    s.elapsed = active_seconds(&t0, run_paused);
+                    s.item_elapsed = active_seconds(&t1, item_paused);
+                    s.output_elapsed = active_seconds(&output_start, paused);
+                    s.remaining = (done > 0 && total > 0).then(|| s.output_elapsed / done as f64 * total.saturating_sub(done) as f64);
+                    let waited = shared.checkpoint(s, &mut outcome, &report);
+                    paused += waited;
+                    item_paused += waited;
+                    run_paused += waited;
+                }
+                notify(shared);
+                !shared.cancel.load(Ordering::Relaxed)
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let staged = stages.run(&w, &job, &modules[mi..], &shared.cancel, &mut progress);
+            #[cfg(target_arch = "wasm32")]
+            let staged = None;
+            let rr = match staged {
+                Some(result) => result,
+                None => w.exporter.export_async(&job, &mut progress).await,
+            };
             #[cfg(not(target_arch = "wasm32"))]
             fanout::finish(&mut history, planned, rr.as_ref().ok());
             #[cfg(not(target_arch = "wasm32"))]
