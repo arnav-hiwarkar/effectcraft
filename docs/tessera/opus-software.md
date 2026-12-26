@@ -11,6 +11,8 @@ named, never found or downloaded:
     --video-helper aom-av1@sha256:HEX=/usr/bin/aomenc           AV1 in MP4, pinned program
     --video-helper kvazaar=/usr/bin/kvazaar                     HEVC in MP4
 
+See [parallel HEVC](hevc-parallel.md) for the opt-in wavefront and tile recipes and their decode checks.
+
 The file must have the encoder's own name, be a native executable, and not be writable by a group or
 others. It goes through the same boundary as the hardware helpers (`HardwareVideo`), so the export
 checks each sample, keeps the old file until the new one is whole, and says in the render log which
