@@ -26,6 +26,7 @@ use effectcraft_effects::Buf;
 use effectcraft_keyframe::Value;
 use effectcraft_project::{FootageKind, ItemKind, Layer, LayerSource, Node, PropGroup};
 use effectcraft_raster::Bytes;
+use effectcraft_raster::warp::ClearTiles;
 
 use crate::disk_cache::{EntryFiles, SharedVirtualFileId, VirtualFileId, layer_disk_key};
 use crate::eval::EvalCtx;
@@ -70,6 +71,8 @@ struct Entry {
     reused: bool,
     /// Its pixels in bytes, once somebody asked ([`LayerCache::bytes_of`]).
     whole: Option<Option<Arc<Bytes>>>,
+    /// Which parts of it are clear, as far as somebody looked ([`LayerCache::clear_tiles_of`]).
+    clear: Option<Arc<ClearTiles>>,
 }
 
 struct Inner {
@@ -338,6 +341,26 @@ impl LayerCache {
         Some(whole)
     }
 
+    /// The clear tiles of `buf`, kept under `key`: each is looked at once, by whichever frame needs
+    /// it first.
+    pub(crate) fn clear_tiles_of(&self, key: u64, buf: &Arc<Buf>) -> Option<Arc<ClearTiles>> {
+        let mut g = self.inner.lock().ok()?;
+        let g = &mut *g;
+        let e = g.map.get_mut(&key).filter(|e| Arc::ptr_eq(&e.buf, buf))?;
+        if let Some(clear) = &e.clear {
+            return Some(clear.clone());
+        }
+        // (a byte for 4 KB of pixels: the next check of the budget is soon enough)
+        let clear = Arc::new(ClearTiles::new(&buf.img));
+        e.bytes = e.bytes.saturating_add(clear.size());
+        g.bytes = g.bytes.saturating_add(clear.size());
+        if !e.reused {
+            g.unused = g.unused.saturating_add(clear.size());
+        }
+        e.clear = Some(clear.clone());
+        Some(clear)
+    }
+
     /// Whether a buffer of `pixels` pixels is small enough to be kept.
     pub(crate) fn keeps(&self, pixels: usize) -> bool {
         pixels.saturating_mul(std::mem::size_of::<effectcraft_raster::Px>()) <= self.budget() / 4
@@ -591,7 +614,20 @@ impl LayerCache {
                 g.evict(victim);
             }
         }
-        g.put(key, Entry { buf: buf.clone(), files: files.clone(), bytes, last_use: now, used: crate::memory::tick(), cost_us, reused: false, whole: None });
+        g.put(
+            key,
+            Entry {
+                buf: buf.clone(),
+                files: files.clone(),
+                bytes,
+                last_use: now,
+                used: crate::memory::tick(),
+                cost_us,
+                reused: false,
+                whole: None,
+                clear: None,
+            },
+        );
         g.evict_unused();
         if g.bytes > g.budget {
             // Evict least-recently used entries down to 3/4 of the budget.

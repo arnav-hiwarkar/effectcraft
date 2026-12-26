@@ -173,7 +173,9 @@ const TILE: usize = 16;
 /// Which `TILE`×`TILE` source tiles are fully transparent, the one-pixel apron to their right
 /// and below included: the four taps of a bilinear sample whose top-left tap lies in such a
 /// tile all have zero alpha, so the sample is transparent and draws nothing.
-struct ClearTiles {
+#[derive(Debug)]
+pub struct ClearTiles {
+    size: (u32, u32),
     cols: usize,
     /// [`UNSEEN`] until a sample lands in the tile, then [`CLEAR`] or [`DRAWN`].
     tiles: Vec<AtomicU8>,
@@ -184,9 +186,14 @@ const CLEAR: u8 = 1;
 const DRAWN: u8 = 2;
 
 impl ClearTiles {
-    fn new(img: &Image) -> ClearTiles {
+    pub fn new(img: &Image) -> ClearTiles {
         let (cols, rows) = ((img.width as usize).div_ceil(TILE), (img.height as usize).div_ceil(TILE));
-        ClearTiles { cols, tiles: (0..cols * rows).map(|_| AtomicU8::new(UNSEEN)).collect() }
+        ClearTiles { size: (img.width, img.height), cols, tiles: (0..cols * rows).map(|_| AtomicU8::new(UNSEEN)).collect() }
+    }
+
+    /// The bytes it takes.
+    pub fn size(&self) -> usize {
+        self.tiles.len()
     }
 
     /// Whether the tile of `img` (always the same one) that has pixel (`x`, `y`) is clear.
@@ -504,13 +511,21 @@ pub struct Warp<S> {
     bytes: Option<Arc<Bytes>>,
     /// The source at a smaller size, for a warp that shrinks it.
     reduced: Option<Image>,
-    clear: Option<ClearTiles>,
+    clear: Option<Arc<ClearTiles>>,
     inv: Mat3,
     opts: WarpOpts,
     quantize: Option<f32>,
     x: std::ops::Range<usize>,
     y: std::ops::Range<usize>,
     cols: std::ops::Range<usize>,
+}
+
+/// What is known of a source from other times it was drawn; asked only if it would be used.
+pub struct Known<B, C> {
+    /// Its pixels in bytes.
+    pub bytes: B,
+    /// Its clear tiles.
+    pub clear: C,
 }
 
 /// What becomes of a warp that should be drawn later.
@@ -524,12 +539,11 @@ pub enum Planned<S> {
 
 impl<S: AsRef<Image>> Warp<S> {
     /// [`composite_warp_changed`] onto a `width` x `height` image, for later. Everything it draws is
-    /// quantised as it is there. `bytes` gives the source's, where they are known; it is asked only if
-    /// they would be used.
+    /// quantised as it is there.
     pub fn plan(
         (width, height): (u32, u32),
         src: S,
-        bytes: impl FnOnce() -> Option<Arc<Bytes>>,
+        known: Known<impl FnOnce() -> Option<Arc<Bytes>>, impl FnOnce() -> Option<Arc<ClearTiles>>>,
         m: &Mat3,
         opts: &WarpOpts,
         quantize: Option<f32>,
@@ -548,9 +562,12 @@ impl<S: AsRef<Image>> Warp<S> {
         if !inv.is_affine() {
             return Planned::Now(src);
         }
-        let clear = (opts.sampling == Sampling::Bilinear && !is_whole_shift(&inv)).then(|| ClearTiles::new(reduced.as_ref().unwrap_or(img)));
+        let clear = (opts.sampling == Sampling::Bilinear && !is_whole_shift(&inv)).then(|| match &reduced {
+            Some(small) => Arc::new(ClearTiles::new(small)),
+            None => (known.clear)().filter(|c| c.size == (img.width, img.height)).unwrap_or_else(|| Arc::new(ClearTiles::new(img))),
+        });
         let reads = reduced.is_none() && quantize == Some(255.0) && Self::is_copy(&inv, opts) && opts.sampling != Sampling::Bicubic;
-        let bytes = if reads { bytes().filter(|b| b.width == img.width && b.px.len() == img.data.len()) } else { None };
+        let bytes = if reads { (known.bytes)().filter(|b| b.width == img.width && b.px.len() == img.data.len()) } else { None };
         Planned::Later(Box::new(Warp { bytes, reduced, clear, inv, opts: *opts, quantize, x, y, cols, src }))
     }
 
@@ -585,7 +602,7 @@ impl<S: AsRef<Image>> Warp<S> {
     fn rows<D: Dot>(&self, top: usize, band: &mut [D], width: usize, mix: &impl Mix) {
         let warp = AffineRow {
             img: self.reduced.as_ref().unwrap_or(self.src.as_ref()),
-            clear: self.clear.as_ref(),
+            clear: self.clear.as_deref(),
             inv: &self.inv,
             sampling: self.opts.sampling,
             opacity: self.opts.opacity,
@@ -1009,9 +1026,12 @@ mod tests {
         ];
         let mut want = Image::new(160, 110);
         let mut later = Vec::new();
+        // (what one of them learns of its source is known to the next)
+        let tiles = [&full, &thin, &small].map(|img| Arc::new(ClearTiles::new(img)));
         for (src, m, opts, quantize) in &warps {
             composite_warp_changed(&mut want, src, m, opts, *quantize);
-            match Warp::plan((160, 110), Borrowed(src), || None, m, opts, *quantize) {
+            let seen = || tiles.iter().find(|t| t.size == (src.width, src.height)).cloned();
+            match Warp::plan((160, 110), Borrowed(src), Known { bytes: || None, clear: seen }, m, opts, *quantize) {
                 Planned::Later(warp) => later.push(*warp),
                 Planned::Nothing => assert!(m.0[0][2] > 1e3),
                 Planned::Now(_) => panic!("an affine warp can wait"),
@@ -1023,7 +1043,7 @@ mod tests {
         assert!(bits(&got) == bits(&want));
         // What can't wait says so.
         let stencil = WarpOpts { mode: BlendMode::StencilAlpha, ..Default::default() };
-        assert!(matches!(Warp::plan((160, 110), Borrowed(&thin), || None, &turned, &stencil, None), Planned::Now(_)));
+        assert!(matches!(Warp::plan((160, 110), Borrowed(&thin), Known { bytes: || None, clear: || None }, &turned, &stencil, None), Planned::Now(_)));
     }
 
     /// On a canvas of bytes, from float sources and from bytes, 8 bpc warps draw what they draw on a
@@ -1057,7 +1077,9 @@ mod tests {
         for (src, m, opts) in &warps {
             composite_warp_changed(&mut want, src, m, opts, Some(255.0));
             let bytes = Bytes::new(src).map(Arc::new);
-            let Planned::Later(warp) = Warp::plan((160, 110), Borrowed(src), || bytes, m, opts, Some(255.0)) else { panic!("it can wait") };
+            let Planned::Later(warp) = Warp::plan((160, 110), Borrowed(src), Known { bytes: || bytes, clear: || None }, m, opts, Some(255.0)) else {
+                panic!("it can wait")
+            };
             later.push(*warp);
         }
         let mut got = vec![[0; 4]; 160 * 110];

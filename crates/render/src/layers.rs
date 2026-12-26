@@ -2,7 +2,7 @@ use rayon::iter::IntoParallelIterator;
 use std::cell::RefCell;
 
 use effectcraft_raster::Stored;
-use effectcraft_raster::warp::{Planned, Warp};
+use effectcraft_raster::warp::{Known, Planned, Warp};
 
 use super::canvas::{Canvas, Source};
 use super::frames::adaptive_samples;
@@ -789,8 +789,8 @@ impl<'a> Renderer<'a> {
         // The footprint has nothing to round where the layer's own rounded pixels are copied onto a
         // clear canvas. Rounding them again changes nothing, and a canvas of bytes takes them.
         let quantize = quantize.or(self.pipe.levels.filter(|_| Warp::<Source>::is_copy(m, &opts)));
-        let bytes = || self.cache?.bytes_of(st.key?, &st.body);
-        match Warp::plan(size, Source(st.body.clone()), bytes, m, &opts, quantize) {
+        let known = Known { bytes: || self.cache?.bytes_of(st.key?, &st.body), clear: || self.cache?.clear_tiles_of(st.key?, &st.body) };
+        match Warp::plan(size, Source(st.body.clone()), known, m, &opts, quantize) {
             Planned::Later(warp) => Some(Some(warp)),
             Planned::Nothing => Some(None),
             Planned::Now(_) => None,
