@@ -270,6 +270,9 @@ fn seed_frames(job: &Cx<'_>, comp: &Comp, total: u64, k: u64, room: &mut usize) 
     periods.first().copied()
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod audio;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,6 +407,3 @@ mod tests {
         assert!(plan(&cx, comp, total, 3, false, 1 << 20).is_none());
     }
 }
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod audio;

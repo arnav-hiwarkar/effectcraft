@@ -595,11 +595,10 @@ fn soundtrack(job: &Job<'_>, layer: &Layer) -> bool {
         && independent_settings(layer)
         && plain_properties(layer, true)
         && layer.effects().is_some_and(|fx| fx.children.is_empty())
-        && layer.props.sub("audio").is_some_and(|audio| {
-            matches!(audio.kind, GroupKind::Plain)
-                && audio.children.len() == 1
-                && audio.get("levels").is_some_and(|p| p.expr.is_none())
-        })
+        && layer
+            .props
+            .sub("audio")
+            .is_some_and(|audio| matches!(audio.kind, GroupKind::Plain) && audio.children.len() == 1 && audio.get("levels").is_some_and(|p| p.expr.is_none()))
 }
 
 fn independent(layer: &Layer) -> bool {

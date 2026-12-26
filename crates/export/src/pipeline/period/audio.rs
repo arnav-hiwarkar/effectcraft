@@ -153,7 +153,15 @@ fn render(path: &Path, sr: u32, splice: bool) -> (Vec<Vec<u8>>, Vec<f32>) {
         })
         .collect();
     let footage = effectcraft_media::probe(path).unwrap();
-    let pcm = MediaPool::new().try_audio_samples(&footage, Tick::ZERO, samples as usize, sr).unwrap();
+    let pool = MediaPool::new();
+    // A hit count alone cannot distinguish an erased pulse from a missed hold.
+    // Check the fresh interruption and the return to the original picture.
+    for frame in [9, 10, 11, 12, 15] {
+        let image = pool.frame_at(&footage, RATE.tick_of(frame)).unwrap();
+        let center = image.data[image.idx(32, 24)];
+        assert_eq!(center[0] > center[1] + 0.3, frame == 10, "wrong picture at {frame}");
+    }
+    let pcm = pool.try_audio_samples(&footage, Tick::ZERO, samples as usize, sr).unwrap();
     assert_eq!(pcm.len(), samples as usize * 2);
     (packets, pcm)
 }
