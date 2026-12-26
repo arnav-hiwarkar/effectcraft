@@ -526,7 +526,8 @@ impl<'a> Renderer<'a> {
                 let c = self.project.comp(item)?;
                 crate::frame_size(c.width, c.height, scale)
             }
-            LayerSource::Solid { item } => {
+            // An unmasked solid has no transparent margin before its effects.
+            LayerSource::Solid { item } if layer.masks().is_some_and(|m| !m.children.is_empty()) => {
                 let ItemKind::Solid(solid) = &self.project.item(item)?.kind else { return None };
                 let (_, w, h) = super::pipeline::solid_size(solid.width, solid.height, self.opts.scale);
                 (w, h)

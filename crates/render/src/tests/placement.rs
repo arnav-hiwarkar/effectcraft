@@ -384,6 +384,48 @@ fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
     }
 }
 
+#[test]
+fn clipped_fill_and_matte_shutters_keep_separate_origins_and_blurred_edges() {
+    use crate::color::PxRect;
+    use effectcraft_project::BitDepth;
+    use effectcraft_raster::Pack;
+
+    let (mut p, cid, comp) = setup();
+    let end = Tick::from_seconds_f64(1.0);
+    let mut fill = solid(&mut p, &comp, [0.75, 0.25, 0.5], 179, 93);
+    let mut matte = solid(&mut p, &comp, [0.2, 0.8, 0.7], 39, 17);
+    let back = solid(&mut p, &comp, [0.1, 0.2, 0.3], 200, 100);
+    fill.switches.motion_blur = true;
+    fill.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([15.0, 10.0, 0.0])), Keyframe::new(end, Value::Vec3([180.0, 85.0, 0.0]))];
+    fill.blend_mode = BlendMode::Screen;
+    fill.preserve_transparency = true;
+    matte.switches.video = false;
+    matte.switches.motion_blur = true;
+    matte.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([150.0, 82.0, 100.0]);
+    matte.props.prop_mut("transform/rotation").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Scalar(-90.0)), Keyframe::new(end, Value::Scalar(175.0))];
+    add_effect_200(&mut p, &mut matte, "ec.blur.gaussian", &[("blurriness", Value::Scalar(5.0)), ("repeatEdge", Value::Bool(false))]);
+    let t = Tick::from_seconds_f64(0.5);
+    let rect = PxRect { x0: 93, y0: 37, x1: 128, y1: 74 };
+    for kind in [MatteKind::Alpha, MatteKind::LumaInverted] {
+        fill.track_matte = Some(TrackMatte { layer: matte.id, kind });
+        let c = p.comp_mut(cid).unwrap();
+        c.enable_motion_blur = true;
+        c.layers.clear();
+        c.layers.extend([matte.clone(), fill.clone(), back.clone()]);
+        for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+            p.settings.bit_depth = depth;
+            let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            let full = r.comp_frame_cpu(cid, t).crop(93, 37, 35, 37);
+            assert!(full.data.iter().any(|px| *px != full.data[0]));
+            let actual = r.comp_region(cid, t, rect);
+            assert_eq!(actual, full, "{kind:?} {depth:?}");
+            assert_eq!(r.comp_region_packed(cid, t, rect, Pack::Straight), full.packed(Pack::Straight));
+        }
+    }
+}
+
 /// Only what an adjustment layer covers, and what its blur reads around that, is worked out.
 #[test]
 fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
