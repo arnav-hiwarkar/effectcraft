@@ -15,6 +15,7 @@ mod planar;
 pub(crate) use obu::next as next_obu;
 
 pub use hevc_order::HevcOrder;
+pub use planar::SharedI420;
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -300,6 +301,14 @@ pub trait HardwareJob: Send {
     fn repeat_surface(&mut self) -> Result<bool> {
         Ok(false)
     }
+    /// Accept an immutable owner in place of copying a packed picture.
+    /// An accepting job explicitly declines optional search advice.
+    fn accepts_shared_i420(&self) -> bool {
+        false
+    }
+    fn submit_shared_i420(&mut self, _picture: SharedI420) -> Result<()> {
+        Err(ExportError::Unsupported("no shared I420 transport".into()))
+    }
     /// Whether this provider retains the two most recent planar inputs.
     fn retains_planar_pair(&self) -> bool {
         false
@@ -416,6 +425,7 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
 #[derive(Default)]
 pub(crate) struct InputTraffic {
     planar: AtomicU64,
+    shared_i420: AtomicU64,
     surface: AtomicU64,
     mapped: AtomicU64,
     repeated: AtomicU64,
@@ -456,6 +466,10 @@ impl InputTraffic {
                 ", {repeated} additional retained submissions ({} input bytes avoided, {avg:.3} B/px across all submissions)",
                 u128::from(repeated) * bytes
             ));
+        }
+        let shared = self.shared_i420.load(Ordering::Relaxed);
+        if shared != 0 {
+            summary.push_str(&format!(", {shared} shared I420 inputs ({} staging bytes avoided, pipe transfer remains)", u128::from(shared) * bytes));
         }
         if mapped != 0 {
             summary.push_str(&format!(", {mapped} from GPU mappings ({} bytes borrowed, helper transfer remains)", u128::from(mapped) * bytes));
@@ -725,6 +739,23 @@ impl VideoEncoder for Hardware<'_> {
         self.encode_with_priors(pixels, index, None)
     }
     fn encode_shared(&mut self, pixels: &Arc<Pixels>, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
+        if self.bit_depth == 8
+            && index == self.samples.submitted
+            && self.previous.is_none()
+            && self.planar.is_none()
+            && self.job.accepts_shared_i420()
+            && let Some(input) = SharedI420::new(pixels, self.width, self.height)
+        {
+            if hints.is_some() {
+                log::debug!(target: "effectcraft_export", "hardware prior index={index} declined=shared-software-input");
+            }
+            self.job.submit_shared_i420(input)?;
+            self.traffic.planar.fetch_add(1, Ordering::Relaxed);
+            self.traffic.shared_i420.fetch_add(1, Ordering::Relaxed);
+            self.samples.submitted += 1;
+            let packets = self.job.take_packets()?;
+            return self.checked(packets, false);
+        }
         if let Some(pair) = &self.planar
             && index == self.samples.submitted
             && let Some(input) = planar::Identity::new(pixels)
