@@ -280,7 +280,7 @@ impl Comp {
     }
 
     /// First position of each id, matching `layer` even if a malformed stack repeats an id.
-    pub(crate) fn layer_indices(&self) -> std::collections::HashMap<LayerId, usize> {
+    pub fn layer_indices(&self) -> std::collections::HashMap<LayerId, usize> {
         let mut indices = std::collections::HashMap::with_capacity(self.layers.len());
         for (i, l) in self.layers.iter().enumerate() {
             indices.entry(l.id).or_insert(i);
