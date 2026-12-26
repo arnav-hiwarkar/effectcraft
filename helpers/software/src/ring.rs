@@ -38,28 +38,31 @@ fn plane(len: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) struct Slots {
-    pub free: VecDeque<I420>,
+pub(super) struct Slots<F = I420> {
+    pub free: VecDeque<F>,
     pub usage: Option<RingUsage>,
 }
 
-impl Slots {
+impl<F: Default> Slots<F> {
     // The original owned source gets one writer credit and no prefetch.
     pub fn owned() -> Self {
-        Self { free: VecDeque::from([I420::default()]), usage: None }
+        Self { free: VecDeque::from([F::default()]), usage: None }
     }
+}
 
+impl Slots {
     pub(super) fn reusable(request: Request, budget: usize) -> io::Result<Self> {
         // Request validation bounds all arithmetic even on 32-bit targets.
         let pixels = (request.width * request.height) as usize;
+        let chroma = request.chroma_samples();
         let slots = request.frames.min(2) as usize;
-        if slots * (pixels + pixels / 2) > budget {
+        if slots * (pixels + 2 * chroma) > budget {
             return Err(invalid("I420 slots exceed input byte budget"));
         }
         let mut free = VecDeque::with_capacity(slots);
         let mut capacity_bytes = 0;
         for _ in 0..slots {
-            let frame = I420 { pts: 0, y: plane(pixels)?, u: plane(pixels / 4)?, v: plane(pixels / 4)? };
+            let frame = I420 { pts: 0, y: plane(pixels)?, u: plane(chroma)?, v: plane(chroma)? };
             capacity_bytes += frame.y.capacity() + frame.u.capacity() + frame.v.capacity();
             if capacity_bytes > budget {
                 return Err(invalid("I420 capacities exceed input byte budget"));
