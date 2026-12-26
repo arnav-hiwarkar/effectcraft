@@ -24,6 +24,9 @@
 //!   `FrameSeg::to_bytes` (keyed by their content-keyed chain key and scale, so they are
 //!   reused whenever the same frames, settings and prompt come back, also after a restart). Every file ends in a checksum; damaged files read as misses and
 //!   are deleted.
+//! * What an export encoded ([`EncodedUnit`]: a picture's file or packet, a closed group of a
+//!   movie's packets) is kept too, as it is, with its source files (format 8), so the next export
+//!   takes unchanged ones from here.
 //! * Size limit with least-recently-used eviction, down to 90% of the limit so the eviction scan
 //!   runs once per tenth of the limit written, not on every write. The limit shrinks to keep
 //!   free space on the cache's disk ([`DiskCache::set_disk_space`]). The in-memory index is
@@ -68,6 +71,10 @@ const FRAME_QUEUE_BYTES: usize = 1 << 30;
 #[cfg(not(target_arch = "wasm32"))]
 const JOB_QUEUE_BYTES: usize = 1 << 30;
 
+/// Pending layer, plane and encoded bytes before new encoded pieces are dropped.
+#[cfg(not(target_arch = "wasm32"))]
+const ENCODED_QUEUE_BYTES: usize = 64 << 20;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Frame,
@@ -77,6 +84,8 @@ pub enum Kind {
     /// Decoded footage channels (an OpenEXR frame's planes, #3271): read instead of decoding
     /// the file again, after RAM let them go or in the next session.
     Plane,
+    /// A piece of an exported stream that decodes alone ([`EncodedUnit`]).
+    Encoded,
 }
 
 impl Kind {
@@ -87,6 +96,7 @@ impl Kind {
             Kind::Layer => "layers",
             Kind::Matte => "mattes",
             Kind::Plane => "planes",
+            Kind::Encoded => "encoded",
         }
     }
     fn tag(self) -> u8 {
@@ -95,6 +105,7 @@ impl Kind {
             Kind::Layer => 2,
             Kind::Matte => 3,
             Kind::Plane => 4,
+            Kind::Encoded => 5,
         }
     }
 }
@@ -116,6 +127,35 @@ pub struct FrameF16 {
     pub rgba: Vec<u16>,
 }
 
+/// One sample of an encoded stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedPacket {
+    pub data: Vec<u8>,
+    pub key: bool,
+    /// Presentation less decoding time, in the track's timescale.
+    pub offset: i32,
+}
+
+/// A piece of an exported stream that decodes alone, as the encoder made it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EncodedUnit {
+    /// What the stream it is part of says of itself outside its samples (a movie's decoder
+    /// configuration): pieces go together only when it is the same.
+    pub stream: Vec<u8>,
+    pub packets: Vec<EncodedPacket>,
+}
+
+impl EncodedUnit {
+    /// The bytes of its packets.
+    pub fn len(&self) -> usize {
+        self.packets.iter().map(|p| p.data.len()).fold(0, usize::saturating_add)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.packets.is_empty()
+    }
+}
+
 /// The entry header's format byte: segmentations (and 8-bit frames and layer buffers before
 /// #3184).
 const FORMAT_RGBA8: u8 = 0;
@@ -129,6 +169,8 @@ const FORMAT_LAYER_FILES: u8 = 7;
 /// Plane entries: their source file ([`EntryFiles`]), then one named plane ([`encode_plane_after`]).
 /// (5, several `f32` planes per entry, reads as a miss and is deleted.)
 const FORMAT_PLANES_FILES: u8 = 6;
+/// Encoded entries: their source files ([`EntryFiles`]), then the piece ([`encode_unit`]).
+const FORMAT_ENCODED_FILES: u8 = 8;
 
 /// The most plane bytes one queued write of decoded footage channels holds
 /// ([`DiskCache::put_planes`]).
@@ -321,6 +363,8 @@ enum Payload {
     /// name, plane), and their source file. The job owns its planes: what it holds is what it
     /// counts, and dropping it frees them.
     Planes(u32, u32, Vec<(u128, String, Vec<f32>)>, EntryFiles),
+    /// A piece of an exported stream and its source files.
+    Encoded(EncodedUnit, EntryFiles),
     /// Bytes to compress with LZ4 (a segmentation).
     Lz4(Vec<u8>),
 }
@@ -343,7 +387,7 @@ impl Payload {
     /// isn't encoded again.
     fn write(self, cache: &DiskCache, kind: Kind, key: u128, format: u8) {
         #[cfg(test)]
-        if !matches!(self, Payload::Lz4(_)) {
+        if self.compresses() {
             ENCODED_HERE.with(|n| n.set(n.get() + 1));
         }
         let one = |key: u128, bytes: &dyn Fn() -> Vec<u8>| {
@@ -369,8 +413,14 @@ impl Payload {
                     }
                 }
             }
+            Payload::Encoded(unit, files) => one(key, &|| with_files(&files, encode_unit(&unit))),
             Payload::Lz4(raw) => one(key, &|| lz4_flex::compress_prepend_size(&raw)),
         }
+    }
+
+    /// Whether writing it compresses a frame, a layer or planes ([`DiskCache::encodes`]).
+    fn compresses(&self) -> bool {
+        !matches!(self, Payload::Lz4(_) | Payload::Encoded(..))
     }
 
     /// The bytes it holds while queued.
@@ -381,6 +431,7 @@ impl Payload {
             Payload::Frame8(_, _, p, _) => p.len(),
             Payload::FrameF16(_, _, p, _) => p.len().saturating_mul(2),
             Payload::Planes(_, _, planes, _) => planes.iter().map(|(_, _, p)| p.len().saturating_mul(4)).fold(0, usize::saturating_add),
+            Payload::Encoded(unit, _) => unit.len(),
             Payload::Lz4(raw) => raw.len(),
         }
     }
@@ -444,6 +495,8 @@ impl Queue {
     fn full(&self, kind: Kind, len: usize) -> bool {
         match kind {
             Kind::Frame => self.frame_bytes.saturating_add(len) > FRAME_QUEUE_BYTES,
+            // (many small ones come at once, and the export's memory stays what it is)
+            Kind::Encoded => self.job_bytes > 0 && self.job_bytes.saturating_add(len) > ENCODED_QUEUE_BYTES,
             _ => self.jobs.len() >= QUEUE_LIMIT || (self.job_bytes > 0 && self.job_bytes.saturating_add(len) > JOB_QUEUE_BYTES),
         }
     }
@@ -611,7 +664,7 @@ struct PurgeName {
 
 impl PurgeName {
     const PREFIX: &'static str = "purged-";
-    const KINDS: [Kind; 4] = [Kind::Frame, Kind::Layer, Kind::Matte, Kind::Plane];
+    const KINDS: [Kind; 5] = [Kind::Frame, Kind::Layer, Kind::Matte, Kind::Plane, Kind::Encoded];
 
     const OWNER: &'static str = ".owner";
 
@@ -1173,7 +1226,7 @@ impl DiskCache {
     /// record is left out: its files are never served, and the open deletes them.
     pub fn rescan(&self) {
         let mut found: Vec<(std::time::SystemTime, Kind, u128, u64)> = vec![];
-        for kind in [Kind::Frame, Kind::Layer, Kind::Matte, Kind::Plane] {
+        for kind in PurgeName::KINDS {
             if pending(&self.dir, kind) {
                 continue;
             }
@@ -1688,7 +1741,7 @@ impl DiskCache {
             if self.queue.0.lock().is_ok_and(|q| stale(&q)) {
                 return false;
             }
-            if !matches!(payload, Payload::Lz4(_)) {
+            if payload.compresses() {
                 self.count_encodes(payload.entries());
             }
             payload.write(self, kind, key, format);
@@ -1706,7 +1759,7 @@ impl DiskCache {
                 return false;
             }
             // (counted as it is accepted: the writer compresses it)
-            if !matches!(payload, Payload::Lz4(_)) {
+            if payload.compresses() {
                 self.count_encodes(payload.entries());
             }
             if kind == Kind::Frame {
@@ -1879,7 +1932,7 @@ impl DiskCache {
     /// ([`DiskCache::clear`]).
     fn sweep(&self, paths: &[Arc<str>]) {
         let set: std::collections::HashSet<&str> = paths.iter().map(|p| &**p).collect();
-        for kind in [Kind::Frame, Kind::Layer, Kind::Plane] {
+        for kind in [Kind::Frame, Kind::Layer, Kind::Plane, Kind::Encoded] {
             for key in self.keys(kind) {
                 #[cfg(test)]
                 self.at(At::SweepEntry);
@@ -1932,7 +1985,7 @@ impl DiskCache {
         let parse = |d: &[u8]| {
             let format = *d.get(5).ok_or(Short)?;
             let ours = d.get(..4) == Some(MAGIC.as_slice()) && d.get(4) == Some(&kind.tag());
-            if !ours || !matches!(format, FORMAT_RGBA8_FILES | FORMAT_F16_FILES | FORMAT_LAYER_FILES | FORMAT_PLANES_FILES) {
+            if !ours || !matches!(format, FORMAT_RGBA8_FILES | FORMAT_F16_FILES | FORMAT_LAYER_FILES | FORMAT_PLANES_FILES | FORMAT_ENCODED_FILES) {
                 return Err(Invalid);
             }
             EntryFiles::decode_prefix(d.get(8..).ok_or(Short)?).map(|(files, _)| files)
@@ -2105,6 +2158,28 @@ impl DiskCache {
     /// of another size is a miss (nothing larger is decompressed).
     pub fn get_plane(&self, key: u128, width: u32, height: u32) -> Option<(String, Vec<f32>)> {
         self.get_checked(Kind::Plane, key, FORMAT_PLANES_FILES, None, |p| decode_plane(p, (width, height))).map(|(plane, _)| plane)
+    }
+
+    /// A piece of an exported stream whose source files are unchanged, as
+    /// [`DiskCache::get_checked`].
+    pub fn get_encoded(&self, key: u128) -> Option<EncodedUnit> {
+        self.get_checked(Kind::Encoded, key, FORMAT_ENCODED_FILES, None, decode_unit).map(|(unit, _)| unit)
+    }
+
+    /// Queue a piece of an exported stream for writing with the source files its pictures were
+    /// made of, whose reads started at drop generation `since`. `false`: not stored (a file that
+    /// was dropped since, a list that can't be checked later, a picture made without a file it
+    /// needs, no room).
+    pub fn put_encoded(&self, key: u128, unit: EncodedUnit, files: &ReadFiles, since: u64) -> bool {
+        if files.is_partial() || files.files().iter().any(|f| f.stamp == crate::reads::FileStamp::Missing) || !unit_fits(&unit) {
+            return false;
+        }
+        let Some(entry) = EntryFiles::of(files, None) else { return false };
+        // (from a buffer an earlier render made, too)
+        let since = files.since().map_or(since, |s| s.min(since));
+        self.contains(Kind::Encoded, key)
+            || self.accepts_writes()
+                && self.enqueue_format(Kind::Encoded, key, FORMAT_ENCODED_FILES, Payload::Encoded(unit, entry.clone()), Some((&entry, since)))
     }
 
     /// The most plane bytes one queued write of decoded footage channels holds: a caller copying
@@ -2386,6 +2461,56 @@ pub fn read_layer_entry(data: &[u8]) -> Option<(Buf, EntryFiles)> {
     }
     let (files, body) = EntryFiles::decode(payload)?;
     Some((decode_layer(body)?, files))
+}
+
+/// Whether an entry can hold `unit`.
+fn unit_fits(unit: &EncodedUnit) -> bool {
+    let bytes = unit.packets.len().saturating_mul(16).saturating_add(unit.len()).saturating_add(unit.stream.len());
+    !unit.is_empty() && bytes <= MAX_ENTRY_BYTES
+}
+
+/// The piece as an entry keeps it: the stream's description, then the packets, each after its
+/// length (`u32`), key flag and offset.
+fn encode_unit(unit: &EncodedUnit) -> Vec<u8> {
+    let mut out = Vec::with_capacity(unit.len() + unit.stream.len() + unit.packets.len() * 9 + 8);
+    out.extend_from_slice(&(unit.stream.len() as u32).to_le_bytes());
+    out.extend_from_slice(&unit.stream);
+    out.extend_from_slice(&(unit.packets.len() as u32).to_le_bytes());
+    for p in &unit.packets {
+        out.extend_from_slice(&(p.data.len() as u32).to_le_bytes());
+        out.push(u8::from(p.key));
+        out.extend_from_slice(&p.offset.to_le_bytes());
+        out.extend_from_slice(&p.data);
+    }
+    out
+}
+
+/// The piece [`encode_unit`] wrote; `None` when it is damaged.
+fn decode_unit(p: &[u8]) -> Option<EncodedUnit> {
+    fn take<'a>(p: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        let (head, rest) = p.split_at_checked(n)?;
+        *p = rest;
+        Some(head)
+    }
+    fn number(p: &mut &[u8]) -> Option<u32> {
+        Some(u32::from_le_bytes(take(p, 4)?.try_into().ok()?))
+    }
+    let mut p = p;
+    let len = number(&mut p)? as usize;
+    let stream = take(&mut p, len)?.to_vec();
+    let count = number(&mut p)?;
+    let mut packets = Vec::new();
+    for _ in 0..count {
+        let len = number(&mut p)? as usize;
+        let key = match take(&mut p, 1)? {
+            [0] => false,
+            [1] => true,
+            _ => return None,
+        };
+        let offset = number(&mut p)? as i32;
+        packets.push(EncodedPacket { data: take(&mut p, len)?.to_vec(), key, offset });
+    }
+    (p.is_empty() && !packets.is_empty()).then_some(EncodedUnit { stream, packets })
 }
 
 /// The disk key of a segmentation: its chain key and scale.
@@ -3088,6 +3213,51 @@ mod tests {
             *p = [v, v * 0.5, 1.0 - v, if i % 7 == 0 { 0.0 } else { 1.0 }];
         }
         Buf { img, offset: [1.5, -2.25], scale: 0.5 }
+    }
+
+    #[test]
+    fn encoded_pieces_come_back_while_their_files_are_unchanged() {
+        use crate::reads::{FileStamp, ReadFile};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        std::fs::write(&path, b"aa").unwrap();
+        let path = path.to_string_lossy().to_string();
+        let files = |stamp| -> ReadFiles { [ReadFile::new(path.as_str(), stamp)].into_iter().collect() };
+        let now = || files(FileStamp::native(&path).unwrap());
+        let unit = EncodedUnit {
+            stream: vec![1, 2, 3],
+            packets: vec![EncodedPacket { data: vec![7; 300], key: true, offset: 2 }, EncodedPacket { data: vec![], key: false, offset: -1 }],
+        };
+        let cache = dir.path().join("cache");
+        let dc = DiskCache::open(&cache, 1 << 30).unwrap();
+        let put = |key, files: &ReadFiles| dc.put_encoded(key, unit.clone(), files, dc.drop_generation());
+        assert!(put(1, &now()) && put(2, &ReadFiles::default()));
+        // (what can't be checked later, or was drawn without its file)
+        let mut unlisted = now();
+        unlisted.mark_incomplete();
+        assert!(!put(3, &unlisted) && !put(3, &files(FileStamp::Missing)));
+        dc.flush();
+        assert_eq!(dc.get_encoded(1), Some(unit.clone()));
+        // In the next session too.
+        drop(dc);
+        let dc = DiskCache::open(&cache, 1 << 30).unwrap();
+        assert_eq!(dc.get_encoded(1), Some(unit.clone()));
+        std::fs::write(&path, b"aaa").unwrap();
+        assert_eq!(dc.get_encoded(1), None, "its file changed");
+        assert_eq!(dc.get_encoded(2), Some(unit.clone()));
+        // Reload Footage: made of the file as it was before.
+        let before = dc.drop_generation();
+        assert!(dc.put_encoded(4, unit.clone(), &now(), before));
+        dc.drop_files([path.as_str()]);
+        assert!(!dc.put_encoded(5, unit.clone(), &now(), before));
+        dc.flush();
+        assert_eq!(dc.get_encoded(4), None);
+        let _ = dc.clear().delete(|_, _| true);
+        assert_eq!(dc.get_encoded(2), None, "purged");
+
+        let bytes = encode_unit(&unit);
+        assert_eq!(decode_unit(&bytes), Some(unit));
+        assert!((0..bytes.len()).all(|n| decode_unit(&bytes[..n]).is_none()), "cut short");
     }
 
     #[test]

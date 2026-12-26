@@ -1040,6 +1040,7 @@ pub(crate) fn disk_stats(s: &mut Session, _: &Value) -> Result<Value> {
         "entries": st.entries,
         "frames": dc.keys(effectcraft_render::disk_cache::Kind::Frame).len(),
         "layers": dc.keys(effectcraft_render::disk_cache::Kind::Layer).len(),
+        "encoded": dc.keys(effectcraft_render::disk_cache::Kind::Encoded).len(),
         "bytes": st.bytes,
         "maxBytes": st.max_bytes,
         "limitBytes": st.limit_bytes,
