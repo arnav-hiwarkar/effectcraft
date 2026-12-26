@@ -765,6 +765,8 @@ pub struct GpuContext {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub(crate) name: String,
+    /// The device and its driver.
+    pub(crate) build: String,
     pub(crate) max_dim: u32,
     pub(crate) median_kernel: crate::fx_noise::MedianKernel,
     bgl: wgpu::BindGroupLayout,
@@ -975,6 +977,7 @@ impl GpuContext {
         }
         let readbacks = crate::readback::Readbacks::new()?;
         let name = format!("{} ({:?})", info.name, info.backend);
+        let build = format!("{info:?}");
         let adv3d_unsupported = crate::adv3d::raster_unsupported(adapter);
         if let Some(why) = &adv3d_unsupported {
             log::info!("gpu {name}: Advanced 3D renders on the CPU ({why})");
@@ -1121,6 +1124,7 @@ impl GpuContext {
             device,
             queue,
             name,
+            build,
             max_dim,
             median_kernel,
             bgl,
@@ -1690,6 +1694,7 @@ impl GpuContext {
             device: self.device.clone(),
             queue: self.queue.clone(),
             name: self.name.clone(),
+            build: self.build.clone(),
             max_dim: self.max_dim,
             median_kernel: self.median_kernel,
             bgl: self.bgl.clone(),

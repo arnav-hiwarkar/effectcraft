@@ -2167,25 +2167,32 @@ impl DiskCache {
     }
 
     /// Whether [`DiskCache::get_encoded`] has a piece, by the head of its entry: its source files
-    /// are looked at, its packets are not. (It may be gone or found damaged when it is read.)
+    /// are looked at, its packets are not. (It may be gone or found damaged when it is read.) A
+    /// piece of files that changed is deleted: it is about to be made again.
     pub fn holds_encoded(&self, key: u128) -> bool {
         let drops = self.drops_now();
-        self.contains(Kind::Encoded, key)
-            && self.entry_files(Kind::Encoded, key).is_some_and(|files| !self.made_of_dropped(&files, &drops) && files.unchanged(None))
+        if !self.contains(Kind::Encoded, key) {
+            return false;
+        }
+        let good = self.entry_files(Kind::Encoded, key).is_some_and(|files| !self.made_of_dropped(&files, &drops) && files.unchanged(None));
+        if !good {
+            self.discard(Kind::Encoded, key);
+        }
+        good
     }
 
     /// Queue a piece of an exported stream for writing with the source files its pictures were
-    /// made of, whose reads started at drop generation `since`. `false`: not stored (a file that
-    /// was dropped since, a list that can't be checked later, a picture made without a file it
-    /// needs, no room).
-    pub fn put_encoded(&self, key: u128, unit: EncodedUnit, files: &ReadFiles, since: u64) -> bool {
+    /// made of, whose reads started at drop generation `since`, after `started`. `false`: not
+    /// stored (a file that was dropped or changed since, a list that can't be checked later, a
+    /// picture made without a file it needs, no room).
+    pub fn put_encoded(&self, key: u128, unit: EncodedUnit, files: &ReadFiles, since: u64, started: std::time::SystemTime) -> bool {
         if files.is_partial() || files.files().iter().any(|f| f.stamp == crate::reads::FileStamp::Missing) || !unit_fits(&unit) {
             return false;
         }
-        let Some(entry) = EntryFiles::of(files, None) else { return false };
+        let Some(entry) = EntryFiles::of(files, None).and_then(|f| f.settled(started)) else { return false };
         // (from a buffer an earlier render made, too)
         let since = files.since().map_or(since, |s| s.min(since));
-        self.contains(Kind::Encoded, key)
+        self.holds_encoded(key)
             || self.accepts_writes()
                 && self.enqueue_format(Kind::Encoded, key, FORMAT_ENCODED_FILES, Payload::Encoded(unit, entry.clone()), Some((&entry, since)))
     }
@@ -3238,7 +3245,7 @@ mod tests {
         };
         let cache = dir.path().join("cache");
         let dc = DiskCache::open(&cache, 1 << 30).unwrap();
-        let put = |key, files: &ReadFiles| dc.put_encoded(key, unit.clone(), files, dc.drop_generation());
+        let put = |key, files: &ReadFiles| dc.put_encoded(key, unit.clone(), files, dc.drop_generation(), std::time::SystemTime::now());
         assert!(put(1, &now()) && put(2, &ReadFiles::default()));
         // (what can't be checked later, or was drawn without its file)
         let mut unlisted = now();
@@ -3254,11 +3261,18 @@ mod tests {
         assert!(!dc.holds_encoded(1) && dc.holds_encoded(2));
         assert_eq!(dc.get_encoded(1), None, "its file changed");
         assert_eq!(dc.get_encoded(2), Some(unit.clone()));
+        // Made again, in place of the old one that nothing looked at since the file changed.
+        assert!(put(1, &now()));
+        dc.flush();
+        std::fs::write(&path, b"aaaa").unwrap();
+        assert!(put(1, &now()));
+        dc.flush();
+        assert_eq!(dc.get_encoded(1), Some(unit.clone()));
         // Reload Footage: made of the file as it was before.
         let before = dc.drop_generation();
-        assert!(dc.put_encoded(4, unit.clone(), &now(), before));
+        assert!(dc.put_encoded(4, unit.clone(), &now(), before, std::time::SystemTime::now()));
         dc.drop_files([path.as_str()]);
-        assert!(!dc.put_encoded(5, unit.clone(), &now(), before));
+        assert!(!dc.put_encoded(5, unit.clone(), &now(), before, std::time::SystemTime::now()));
         dc.flush();
         assert_eq!(dc.get_encoded(4), None);
         let _ = dc.clear().delete(|_, _| true);
@@ -3267,6 +3281,35 @@ mod tests {
         let bytes = encode_unit(&unit);
         assert_eq!(decode_unit(&bytes), Some(unit));
         assert!((0..bytes.len()).all(|n| decode_unit(&bytes[..n]).is_none()), "cut short");
+    }
+
+    /// A restored or synchronised file can have the size and modification time of the one it
+    /// replaces.
+    #[cfg(unix)]
+    #[test]
+    fn an_encoded_piece_of_a_file_replaced_under_its_time_is_not_used() {
+        use crate::reads::{FileStamp, ReadFile};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        let write = |to: &std::path::Path, data: &[u8]| {
+            std::fs::write(to, data).unwrap();
+            std::fs::File::options().write(true).open(to).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        };
+        write(&path, b"old");
+        let name = path.to_string_lossy().to_string();
+        let files: ReadFiles = [ReadFile::new(name.as_str(), FileStamp::native(&name).unwrap())].into_iter().collect();
+        let dc = DiskCache::open(&dir.path().join("cache"), 1 << 30).unwrap();
+        let unit = EncodedUnit { packets: vec![EncodedPacket { data: vec![7; 30], key: true, offset: 0, after: 1 }] };
+        let put = |started| dc.put_encoded(1, unit.clone(), &files, dc.drop_generation(), started);
+        assert!(!put(std::time::UNIX_EPOCH), "changed since the export started");
+        assert!(put(std::time::SystemTime::now()));
+        dc.flush();
+        assert!(dc.holds_encoded(1));
+        let new = dir.path().join("b.png");
+        write(&new, b"new");
+        std::fs::rename(&new, &path).unwrap();
+        assert_eq!(FileStamp::native(&name), files.files().first().map(|f| f.stamp));
+        assert!(!dc.holds_encoded(1) && dc.get_encoded(1).is_none());
     }
 
     #[test]

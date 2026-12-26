@@ -391,6 +391,10 @@ impl Accelerator for Gpu {
         self.ctx.name.clone()
     }
 
+    fn build(&self) -> String {
+        self.ctx.build.clone()
+    }
+
     fn available(&self) -> bool {
         self.ctx.check_health().is_ok()
     }

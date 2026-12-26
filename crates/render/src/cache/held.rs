@@ -192,10 +192,6 @@ impl<'r, 'a> Walk<'r, 'a> {
         if let Some(a) = &mut self.across {
             a.keys.layer(ctx, layer).hash(h);
             a.other_times |= super::across::looks_elsewhere(layer);
-            // (made with code or a model that may be another one next time)
-            if super::across::made_by_others(layer) {
-                return None;
-            }
         }
         // An expression sees other layers through its own value, and a child sees its parents'
         // transforms at any time; everything else of a layer that is off is not drawn, unless

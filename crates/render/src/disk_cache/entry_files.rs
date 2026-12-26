@@ -6,7 +6,8 @@
 //! `u32 count`, then per file `u32 path length`, the path (UTF-8), a tag byte and its fields:
 //! `0` a file on disk (`u64 size`, `u8 has time`, `i128 time`: nanoseconds since the Unix epoch,
 //! negative before it), `1` bytes from the browser's file table (`u64 size`, `u64 content
-//! hash`), `2` a file that could not be read.
+//! hash`), `2` a file that could not be read, `3` a file on disk as `0`, then `i128` when it was
+//! last changed in any way and `u64` its number in the file system ([`EntryFiles::settled`]).
 
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ use crate::reads::{FileStamp, MAX_READ_FILES, ReadFile, ReadFiles};
 const MAX_PATH_BYTES: usize = 1 << 16;
 
 /// Count, then length, path, tag and at most a full native stamp per file.
-pub(super) const MAX_LIST_BYTES: usize = 4 + MAX_READ_FILES * (4 + MAX_PATH_BYTES + 1 + 8 + 1 + 16);
+pub(super) const MAX_LIST_BYTES: usize = 4 + MAX_READ_FILES * (4 + MAX_PATH_BYTES + 1 + 8 + 1 + 16 + 16 + 8);
 
 #[derive(Debug)]
 pub(super) enum DecodeError {
@@ -35,6 +36,9 @@ pub enum EntryStamp {
     Virtual { len: u64, hash: u64 },
     /// It could not be read when the frame was made: it still must not be readable.
     Missing,
+    /// As `Native`, with what a program can't set back: when the file system last changed the
+    /// file in any way (nanoseconds since the Unix epoch), and the file's number.
+    Settled { len: u64, modified: Option<i128>, changed: i128, number: u64 },
 }
 
 /// One file of a frame entry.
@@ -72,6 +76,26 @@ impl EntryFiles {
         Some(EntryFiles(out))
     }
 
+    /// The list with each file on disk known by more than its size and modification time, which a
+    /// copy of another version may share. `None` when one was changed after `before`, so it may
+    /// not be what was read. Windows tells no more than those two.
+    pub fn settled(self, before: std::time::SystemTime) -> Option<EntryFiles> {
+        let before = crate::reads::epoch_nanos(before);
+        let settle = |f: EntryFile| {
+            let EntryStamp::Native { len, modified } = f.stamp else { return Some(f) };
+            let md = std::fs::metadata(&*f.path).ok()?;
+            if FileStamp::of_metadata(&md) != (FileStamp::Native { len, modified }) {
+                return None;
+            }
+            match last_change(&md) {
+                Some((changed, _)) if changed > before => None,
+                Some((changed, number)) => Some(EntryFile { stamp: EntryStamp::Settled { len, modified, changed, number }, ..f }),
+                None => Some(f),
+            }
+        };
+        self.0.into_iter().map(settle).collect::<Option<_>>().map(EntryFiles)
+    }
+
     /// The listed files.
     pub fn files(&self) -> &[EntryFile] {
         &self.0
@@ -93,7 +117,7 @@ impl EntryFiles {
             .iter()
             .map(|f| {
                 let stamp = match f.stamp {
-                    EntryStamp::Native { len, modified } => FileStamp::Native { len, modified },
+                    EntryStamp::Native { len, modified } | EntryStamp::Settled { len, modified, .. } => FileStamp::Native { len, modified },
                     EntryStamp::Virtual { .. } => FileStamp::Virtual,
                     EntryStamp::Missing => FileStamp::Missing,
                 };
@@ -127,6 +151,14 @@ impl EntryFiles {
                     out.extend_from_slice(&hash.to_le_bytes());
                 }
                 EntryStamp::Missing => out.push(2),
+                EntryStamp::Settled { len, modified, changed, number } => {
+                    out.push(3);
+                    out.extend_from_slice(&len.to_le_bytes());
+                    out.push(u8::from(modified.is_some()));
+                    out.extend_from_slice(&modified.unwrap_or(0).to_le_bytes());
+                    out.extend_from_slice(&changed.to_le_bytes());
+                    out.extend_from_slice(&number.to_le_bytes());
+                }
             }
         }
     }
@@ -150,14 +182,18 @@ impl EntryFiles {
             }
             let path: Arc<str> = std::str::from_utf8(r.take(len)?).map_err(|_| DecodeError::Invalid)?.into();
             let stamp = match r.u8()? {
-                0 => {
+                tag @ (0 | 3) => {
                     let len = r.u64()?;
                     let has = r.u8()?;
                     let t = r.i128()?;
-                    match has {
-                        0 => EntryStamp::Native { len, modified: None },
-                        1 => EntryStamp::Native { len, modified: Some(t) },
+                    let modified = match has {
+                        0 => None,
+                        1 => Some(t),
                         _ => return Err(DecodeError::Invalid),
+                    };
+                    match tag {
+                        0 => EntryStamp::Native { len, modified },
+                        _ => EntryStamp::Settled { len, modified, changed: r.i128()?, number: r.u64()? },
                     }
                 }
                 1 => EntryStamp::Virtual { len: r.u64()?, hash: r.u64()? },
@@ -175,10 +211,24 @@ fn file_unchanged(f: &EntryFile, virtual_id: Option<VirtualFileId<'_>>) -> bool 
     let from_memory = || virtual_id.and_then(|id| id(&f.path));
     match f.stamp {
         EntryStamp::Native { len, modified } => FileStamp::native(&f.path) == Some(FileStamp::Native { len, modified }),
+        EntryStamp::Settled { len, modified, changed, number } => std::fs::metadata(&*f.path)
+            .is_ok_and(|md| md.is_file() && FileStamp::of_metadata(&md) == FileStamp::Native { len, modified } && last_change(&md) == Some((changed, number))),
         EntryStamp::Virtual { len, hash } => from_memory() == Some((len, hash)),
         // (a folder at the path is still not a file to read)
         EntryStamp::Missing => !std::fs::metadata(&*f.path).is_ok_and(|m| m.is_file()) && from_memory().is_none(),
     }
+}
+
+/// When the file system last changed the file in any way, and the file's number there.
+#[cfg(unix)]
+fn last_change(md: &std::fs::Metadata) -> Option<(i128, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((i128::from(md.ctime()) * 1_000_000_000 + i128::from(md.ctime_nsec()), md.ino()))
+}
+
+#[cfg(not(unix))]
+fn last_change(_: &std::fs::Metadata) -> Option<(i128, u64)> {
+    None
 }
 
 /// Reads little-endian fields off the front of a byte slice.

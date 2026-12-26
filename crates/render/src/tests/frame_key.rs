@@ -197,16 +197,93 @@ fn a_camera_that_is_off_counts() {
     assert!(before.iter().zip(frames(&p, cid)).all(|(a, b)| a.0 != b.0));
 }
 
-/// What draws a plug-in's effect in the next session is not known.
+/// What the frame's own values can't tell: what an expression reads, what draws a plug-in's effect
+/// in the next session, the number a layer has. A comp that holds such a layer in a nested one the
+/// walk doesn't look into has no keys either.
 #[test]
-fn a_foreign_effect_has_no_key() {
-    let (p, cid) = stack(|p, comp| {
-        let mut l = solid(p, comp, [0.9, 0.9, 0.1], 20, 20);
-        add_effect_200(p, &mut l, "ec.color.tint", &[]);
+fn what_a_key_cannot_tell_has_none() {
+    fn rename(l: &mut Layer, id: &str) {
         let fx = l.props.sub_mut("effects").unwrap();
         let effectcraft_project::Node::Group(g) = &mut fx.children[0] else { panic!() };
-        g.kind = effectcraft_project::GroupKind::Effect { effect: "org.example.glow".into() };
-        comp.layers.push(l);
+        g.kind = effectcraft_project::GroupKind::Effect { effect: id.into() };
+    }
+    let effect = |id: &'static str| {
+        move |p: &mut Project, comp: &mut Comp| {
+            let mut l = solid(p, comp, [0.9, 0.9, 0.1], 20, 20);
+            add_effect_200(p, &mut l, "ec.color.tint", &[]);
+            rename(&mut l, id);
+            comp.layers.push(l);
+        }
+    };
+    let expression = |_: &mut Project, comp: &mut Comp| {
+        let text = "Math.random() * 100".into();
+        comp.layers[0].props.prop_mut("transform/opacity").unwrap().expr = Some(effectcraft_project::Expression { text, enabled: true });
+    };
+    let twice = |_: &mut Project, comp: &mut Comp| comp.layers[1].id = comp.layers[0].id;
+    let scenes: [(&str, &dyn Fn(&mut Project, &mut Comp)); 4] = [
+        ("a plug-in", &effect("org.example.glow")),
+        ("a layer's number", &effect("ec.3d.idmatte")),
+        ("an expression", &expression),
+        ("an id used twice", &twice),
+    ];
+    for (what, edit) in scenes {
+        let (mut p, cid) = stack(|p, comp| edit(p, comp));
+        assert!(frames(&p, cid).iter().all(|f| f.0.is_none()), "{what}");
+        let mut outer = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        let mut nest = build::layer(&mut p, &outer, "Inner", LayerSource::Comp { item: cid }, (200, 100), None);
+        nest.switches.frame_blend = effectcraft_project::FrameBlend::FrameMix;
+        outer.layers.push(nest);
+        let top = p.add_item("Outer", Label::Red, None, ItemKind::Comp(outer.into()));
+        assert!(frames(&p, top).iter().all(|f| f.0.is_none()), "{what}, nested");
+    }
+}
+
+/// The outline of a nested comp is drawn at times the comp doesn't cover.
+#[test]
+fn the_size_of_a_comp_past_its_end_counts() {
+    let (mut p, cid) = stack(|_, _| {});
+    p.comp_mut(cid).unwrap().duration = at(5);
+    let mut outer = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    let mut nest = build::layer(&mut p, &outer, "Inner", LayerSource::Comp { item: cid }, (200, 100), None);
+    nest.quality = effectcraft_project::Quality::Wireframe;
+    nest.out_point = outer.duration;
+    outer.layers.push(nest);
+    let top = p.add_item("Outer", Label::Red, None, ItemKind::Comp(outer.into()));
+    kept(&p, top, "the nested comp's size", true, |p| p.comp_mut(cid).unwrap().width = 90);
+}
+
+/// A face installed later can be nearer to the style a text asks for.
+#[test]
+fn a_nearer_font_changes_the_key() {
+    use effectcraft_text::fonts::{FaceData, FaceInfo, FontSource, INTER_BOLD, INTER_REGULAR, add_source};
+    struct Install(&'static str, u16, &'static [u8]);
+    impl FontSource for Install {
+        fn faces(&self) -> Vec<FaceInfo> {
+            vec![FaceInfo {
+                family: "Frame Key Test".into(),
+                style: self.0.into(),
+                weight: self.1,
+                italic: false,
+                index: 0,
+                data: FaceData::Static(self.2),
+                origin: "system",
+                native_family: None,
+                full_name: format!("Frame Key Test {}", self.0),
+                postscript: None,
+                variable: false,
+                instances: vec![],
+            }]
+        }
+    }
+    add_source(&Install("Regular", 400, INTER_REGULAR));
+    let (p, cid) = stack(|p, comp| {
+        let mut l = build::layer(p, comp, "Text", LayerSource::Text, (200, 100), None);
+        let doc = effectcraft_keyframe::TextDoc { text: "Hi".into(), font: "Frame Key Test".into(), style: "Bold".into(), ..Default::default() };
+        l.props.prop_mut("text/sourceText").unwrap().value = Value::Text(Box::new(doc));
+        comp.layers.insert(0, l);
     });
-    assert!(frames(&p, cid).iter().all(|f| f.0.is_none()));
+    let before = frames(&p, cid);
+    assert_eq!(add_source(&Install("Bold", 700, INTER_BOLD)), 1);
+    let after = frames(&p, cid);
+    assert!(before.iter().zip(&after).all(|(a, b)| a.0.is_some() && a.0 != b.0));
 }

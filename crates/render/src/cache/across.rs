@@ -9,10 +9,14 @@
 //! known here: such a frame's key holds the whole content of the comp instead
 //! ([`comp_content_key`]), and any edit changes it.
 //!
+//! Some comps have no such keys at all ([`FrameKeys::new`]): with an expression in reach (it may
+//! read the date or anything in the project), a plug-in's effect, or an effect that sees the
+//! numbers of the layers.
+//!
 //! What is left out is named here, field by field; everything else counts through its `Debug`
 //! form, a field added later too.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{OnceLock, PoisonError, RwLock};
 
@@ -28,7 +32,7 @@ use crate::disk_cache::{Hash128, RENDER_VERSION, comp_content_key};
 use crate::eval::EvalCtx;
 
 /// Changes with what a frame's key is made of.
-const VERSION: &str = "frame-key-1";
+const VERSION: &str = "frame-key-2";
 
 /// A 128-bit [`KeyState`]: these keys are kept on disk, where many come together.
 #[derive(Default)]
@@ -80,6 +84,8 @@ pub struct FrameKeys {
     comp: ItemId,
     /// The renderer: its options, the project's settings.
     base: u128,
+    /// Something the comp may show can't be told by a key.
+    unknown: bool,
     /// The whole content of the comp ([`comp_content_key`]).
     whole: OnceLock<u128>,
     parts: RwLock<HashMap<Part, u128>>,
@@ -96,9 +102,10 @@ impl FrameKeys {
             hash_debug(h, &r.project.settings);
             hash_debug(h, &r.opts);
             r.expr.is_some().hash(h);
-            r.active_accel().map(|a| a.name()).hash(h);
+            r.active_accel().map(|a| a.build()).hash(h);
         });
-        FrameKeys { comp, base, whole: OnceLock::new(), parts: RwLock::default() }
+        let unknown = drawn_comps(r.project, comp).is_none_or(|all| all.iter().any(|(_, c)| c.layers.iter().any(made_by_others) || repeats_an_id(c)));
+        FrameKeys { comp, base, unknown, whole: OnceLock::new(), parts: RwLock::default() }
     }
 
     fn part(&self, part: Part, make: impl FnOnce(&mut WideHasher)) -> u128 {
@@ -129,6 +136,19 @@ impl FrameKeys {
             form.markers.clear();
             leave_out_keys(&mut form.props);
             hash_debug(h, &form);
+            hash_fonts(h, layer);
+        })
+    }
+
+    /// The whole content of the comp, for a picture that depends on other times.
+    fn whole(&self, project: &Project) -> u128 {
+        *self.whole.get_or_init(|| {
+            wide(|h| {
+                comp_content_key(project, self.comp).hash(h);
+                for (_, c) in drawn_comps(project, self.comp).iter().flatten() {
+                    c.layers.iter().for_each(|l| hash_fonts(h, l));
+                }
+            })
         })
     }
 
@@ -138,10 +158,47 @@ impl FrameKeys {
             id.0.hash(h);
             let Some(item) = project.item(id) else { return };
             hash_debug(h, &item.proxy);
-            if !matches!(item.kind, ItemKind::Comp(_)) {
-                hash_debug(h, &item.kind);
+            match &item.kind {
+                // (its outline can be drawn at times it doesn't cover)
+                ItemKind::Comp(c) => hash_debug(h, &(c.width, c.height, c.pixel_aspect)),
+                kind => hash_debug(h, kind),
             }
         })
+    }
+}
+
+/// The comps `comp` shows, itself among them. `None`: not known, or an expression is among them.
+fn drawn_comps(project: &Project, comp: ItemId) -> Option<Vec<(ItemId, &Comp)>> {
+    let reach = project.pixel_reach(comp, &project.heard_layers());
+    let items = reach.items.filter(|_| !reach.expressions)?;
+    Some(items.into_iter().filter_map(|id| Some((id, project.comp(id)?))).collect())
+}
+
+/// Do two layers of the comp share an id? (A damaged project: parts are kept by id.)
+fn repeats_an_id(comp: &Comp) -> bool {
+    let mut seen = HashSet::new();
+    !comp.layers.iter().all(|l| seen.insert(l.id))
+}
+
+/// The font each style of `layer`'s texts is drawn with: a face installed later may be nearer to
+/// what a style asks for.
+fn hash_fonts(h: &mut WideHasher, layer: &Layer) {
+    use effectcraft_text::fonts::{FaceData, face, resolve};
+    let mut styles = BTreeSet::new();
+    layer.props.visit_props(&mut |p| {
+        for text in std::iter::once(&p.value).chain(p.keys.iter().map(|k| &k.value)).filter_map(Value::as_text) {
+            styles.extend(text.runs().into_iter().map(|r| (r.style.font, r.style.style)));
+        }
+    });
+    for (family, style) in &styles {
+        let r = resolve(family, style);
+        let face = face(r.face);
+        let info = &face.info;
+        let file = match &info.data {
+            FaceData::File(path) => Some(path),
+            _ => None,
+        };
+        hash_debug(h, &(&info.family, &info.style, info.index, file, r.synth_bold, r.synth_italic, r.missing, r.instance));
     }
 }
 
@@ -182,15 +239,16 @@ fn enabled_effects(layer: &Layer) -> impl Iterator<Item = &str> {
 }
 
 /// Has the layer an effect that looks at one other time whatever the frame's is (so it doesn't
-/// count as reading the clock), or at the numbers of the comp's layers?
+/// count as reading the clock)?
 pub(super) fn looks_elsewhere(layer: &Layer) -> bool {
-    enabled_effects(layer).any(|e| effectcraft_effects::reads_fixed_time(e) || e.starts_with("ec.3d."))
+    enabled_effects(layer).any(effectcraft_effects::reads_fixed_time)
 }
 
 /// Has the layer an effect of another plug-in, or one that a separately installed model draws?
-/// Either may give other pixels in the next session.
-pub(super) fn made_by_others(layer: &Layer) -> bool {
-    enabled_effects(layer).any(|e| !e.starts_with("ec.") || e == roto::ID || e == object_matte::ID)
+/// Either may give other pixels in the next session. Or one that sees the numbers of the layers,
+/// which also a layer that shows nowhere changes?
+fn made_by_others(layer: &Layer) -> bool {
+    enabled_effects(layer).any(|e| !e.starts_with("ec.") || e.starts_with("ec.3d.") || e == roto::ID || e == object_matte::ID)
 }
 
 impl Renderer<'_> {
@@ -198,7 +256,7 @@ impl Renderer<'_> {
     /// long as the files the picture is made of stay the same: with the same key the same pixels.
     /// `keys` is this comp's ([`FrameKeys::new`]). `None`: not known (render the frame).
     pub fn frame_key(&self, comp: ItemId, t: Tick, keys: &FrameKeys) -> Option<u128> {
-        if comp != keys.comp || self.partial.is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed)) {
+        if comp != keys.comp || keys.unknown || self.partial.is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed)) {
             return None;
         }
         let ctx = self.ctx(comp, self.project.comp(comp)?, t);
@@ -208,7 +266,7 @@ impl Renderer<'_> {
         walk.comp(&mut h, &ctx, self.comp_motion_blur(&ctx), 0)?;
         if walk.other_times() {
             t.0.hash(&mut h);
-            keys.whole.get_or_init(|| comp_content_key(self.project, comp)).hash(&mut h);
+            keys.whole(self.project).hash(&mut h);
         }
         Some(h.key())
     }

@@ -79,6 +79,12 @@ impl<'a> Pending420<'a> {
 pub trait Accelerator: Send + Sync {
     /// Adapter / backend name for status readouts ("Apple M2 (Metal)").
     fn name(&self) -> String;
+
+    /// What its pixels go by: another device or driver may round another way. For pictures kept
+    /// from one session to the next.
+    fn build(&self) -> String {
+        self.name()
+    }
     /// Render a top-level comp frame (what [`Renderer::comp_frame`] returns). `None` = not
     /// handled (the CPU renders it).
     fn comp_frame(&self, r: &Renderer, comp: ItemId, t: Tick) -> Option<Image>;

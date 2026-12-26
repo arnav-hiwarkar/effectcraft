@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::SystemTime;
 
 use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{FrameSample, OutputFormat, OutputModule};
@@ -58,6 +59,7 @@ fn build() -> Option<u128> {
 pub(crate) struct Kept<'a> {
     cache: &'a DiskCache,
     build: u128,
+    started: SystemTime,
     /// The bytes this job may still add: a long export must not push out everything else.
     room: AtomicU64,
     /// Frames taken from an earlier export.
@@ -84,6 +86,7 @@ impl<'a> Kept<'a> {
         Some(Kept {
             cache,
             build: build()?,
+            started: SystemTime::now(),
             room: AtomicU64::new(cache.limit_bytes() / 4),
             reused: AtomicU64::new(0),
             reads: Mutex::default(),
@@ -424,7 +427,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             h.write(&key.to_le_bytes());
         }
         let key = Self::ended(h, count);
-        if known.is_some() && lock(&kept.done).insert(key) && kept.cache.put_encoded(key, unit, files, kept.cache.drop_generation()) {
+        if known.is_some() && lock(&kept.done).insert(key) && kept.cache.put_encoded(key, unit, files, kept.cache.drop_generation(), kept.started) {
             kept.room.fetch_sub(bytes, Ordering::Relaxed);
         }
     }
