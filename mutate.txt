@@ -1,0 +1,11 @@
+VP9: still pictures filtered: noticed by     at_rest::vp9_at_rest_decodes_as_reconstructed    at_rest::vp9_at_rest_in_tiles_decodes_as_reconstructed
+VP9: contexts of coefficients kept: NOT NOTICED
+VP9: vector candidates of 16x16: NOT NOTICED
+VP9: edges inside a block at rest filtered: noticed by     at_rest::vp9_at_rest_decodes_as_reconstructed
+VP9: samples beyond the edge: noticed by     at_rest::vp9_at_rest_decodes_as_reconstructed
+AV1: still pictures filtered: noticed by     at_rest::av1_at_rest_decodes_as_reconstructed
+AV1: adapted CDFs not kept: noticed by     at_rest::av1_at_rest_decodes_as_reconstructed
+AV1: samples of blocks at rest: noticed by     at_rest::av1_at_rest_decodes_as_reconstructed
+what changed rests: noticed by     at_rest::av1_at_rest_decodes_as_reconstructed    at_rest::vp9_at_rest_decodes_as_reconstructed    at_rest::vp9_at_rest_in_tiles_decodes_as_reconstructed    rest::tests::a_block_rests_only_while_nothing_calls_for_a_search
+drift not looked at: noticed by     rest::tests::a_block_rests_only_while_nothing_calls_for_a_search
+a finer quantiser not looked at: noticed by     rest::tests::a_block_rests_only_while_nothing_calls_for_a_search

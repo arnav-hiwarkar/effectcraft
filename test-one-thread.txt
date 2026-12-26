@@ -1,0 +1,30 @@
+   Compiling craft-video v0.1.0 (/tmp/lib/crates/video)
+warning: unused variable: `corner`
+  --> crates/video/src/par.rs:26:46
+   |
+26 | pub(crate) fn wave(rows: usize, cols: usize, corner: bool, f: impl Fn(usize, usize) + Sync, row_done: impl Fn(usize) + Sync) {
+   |                                              ^^^^^^ help: if this is intentional, prefix it with an underscore: `_corner`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: `craft-video` (lib) generated 1 warning (run `cargo fix --lib -p craft-video` to apply 1 suggestion)
+warning: `craft-video` (lib test) generated 1 warning (1 duplicate)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 35.14s
+     Running unittests src/lib.rs (target/debug/build/craft-video/ce835e31e2552d30/out/craft_video-ce835e31e2552d30)
+
+running 3 tests
+test rest::tests::a_block_rests_only_while_nothing_calls_for_a_search ... ok
+test av1::encode::decide::tests::snapshot_restore_brings_back_every_blockdecoded_flag ... ok
+test av1::decode::restoration::tests::stripes_match_per_block_reference ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 98 filtered out; finished in 0.24s
+
+     Running tests/it/main.rs (target/debug/build/craft-video/ed1ba0c3822e51e8/out/it-ed1ba0c3822e51e8)
+
+running 3 tests
+test at_rest::vp9_at_rest_in_tiles_decodes_as_reconstructed ... ok
+test at_rest::vp9_at_rest_decodes_as_reconstructed ... ok
+test at_rest::av1_at_rest_decodes_as_reconstructed ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 90 filtered out; finished in 6.53s
+

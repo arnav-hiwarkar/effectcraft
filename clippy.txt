@@ -1,0 +1,32 @@
+    Checking serde_core v1.0.229
+    Checking libc v0.2.190
+    Checking bitflags v2.13.2
+    Checking winnow v1.0.4
+    Checking cfg-if v1.0.5
+    Checking linux-raw-sys v0.12.1
+    Checking toml_parser v1.1.5+spec-1.1.0
+    Checking rustix v1.1.6
+    Checking fastrand v2.5.0
+    Checking once_cell v1.21.4
+    Checking thiserror v2.0.21
+    Checking craft-media v0.1.0 (/tmp/lib/crates/media)
+    Checking getrandom v0.4.3
+    Checking serde_spanned v1.1.2
+    Checking toml_datetime v1.1.2+spec-1.1.0
+    Checking toml v1.1.8+spec-1.1.0
+    Checking tempfile v3.27.0
+    Checking craft-testkit v0.1.0 (/tmp/lib/crates/testkit)
+    Checking craft-media-testkit v0.1.0 (/tmp/lib/crates/media-testkit)
+    Checking craft-video v0.1.0 (/tmp/lib/crates/video)
+error: unused variable: `corner`
+  --> crates/video/src/par.rs:26:46
+   |
+26 | pub(crate) fn wave(rows: usize, cols: usize, corner: bool, f: impl Fn(usize, usize) + Sync, row_done: impl Fn(usize) + Sync) {
+   |                                              ^^^^^^ help: if this is intentional, prefix it with an underscore: `_corner`
+   |
+   = note: `-D unused-variables` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[allow(unused_variables)]`
+
+error: could not compile `craft-video` (lib) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `craft-video` (lib test) due to 1 previous error
