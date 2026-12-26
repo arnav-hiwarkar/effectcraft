@@ -1,0 +1,338 @@
+smoke 0 
+all            smoke     png    wall   12.97 user   42.05 sys   3.20 rss   2020MB flt    1689k n30 94.77MB b32c3b31c5 | export took 12.91 s for 30 frames (2.32 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            smoke     h264   wall   12.45 user   45.12 sys   3.01 rss   1776MB flt    1644k n1 1.81MB 79872bba7b | export took 12.35 s for 30 frames (2.43 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 12.29 s, encoder 2
+all            smoke     png    wall   11.95 user   42.83 sys   3.66 rss   1989MB flt    1821k n30 94.77MB b32c3b31c5 | export took 11.87 s for 30 frames (2.53 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            smoke     h264   wall   12.56 user   45.39 sys   3.22 rss   1707MB flt    1713k n1 1.81MB 79872bba7b | export took 12.49 s for 30 frames (2.40 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 12.43 s, encoder 2
+all            smoke     png    wall   11.84 user   42.84 sys   3.29 rss   1725MB flt    1686k n30 94.77MB b32c3b31c5 | export took 11.72 s for 30 frames (2.56 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            smoke     h264   wall   12.46 user   45.50 sys   3.24 rss   1724MB flt    1699k n1 1.81MB 79872bba7b | export took 12.41 s for 30 frames (2.42 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 12.34 s, encoder 2
+30
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+look 0 
+fxstack 0 
+fxanim 0 
+mattes 0 
+mblur 0 
+three 0 
+threeflat 0 
+masks 0 
+comps 0 
+typing 0 
+smoke 0 
+particles 0 
+scattered 0 
+moving16 0 
+moving32 0 
+cards16 0 
+look16 0 
+always [madvise] never
+timing: export took 12.55 s for 30 frames (2.39 frames/s). Busy time per stage (the stages
+#### smoke h264
+samples 24381
+layer pictures 46.7%, find_damage 30.1%, other 9.0%, encoder 6.8%, compositing 5.9%, export 1.5%
+## nearest named function
+ 36.3%  effects::noise3::typed_noise
+ 16.3%  effects::noise3::render
+  9.6%  <effects::noise3::Fractal>::layer
+  5.7%  <raster::Image>::sample_bilinear
+  3.4%  craft_video::h264::encode::slice::SliceEnc
+  3.3%  render::canvas::Source
+  2.8%  effects::generate::value_noise_z
+  2.0%  <render::canvas::Canvas>::as_image
+  1.9%  effects::distort2::displacement_map
+  1.6%  color::blend::blend_pixel
+  1.4%  craft_video::h264::encode::dsp::satd
+  1.3%  effects::util::fit_layer
+  1.3%  <effects::Buf>::pad
+  1.1%  effects::distort2::turbulent_displace
+  1.0%  effects::distort2::fbm
+  1.0%  <render::Renderer>::run_effect_stack
+  0.9%  raster::over::over_part
+  0.9%  raster::over::quantize_part
+  0.8%  <render::color::Pipe>::copy_converted
+  0.7%  <raster::over::Bytes>::new
+  0.5%  <render::Renderer>::source_with
+  0.4%  <effects::Buf>::cover
+  0.4%  color::blend::non_separable
+  0.4%  render::color::quantize_rect
+  0.3%  engine::system::sysinfo::process_memory
+  0.3%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+  0.3%  raster::yuv::rgba_to_yuv420
+  0.3%  color::blend::separable
+  0.3%  <raster::warp::ClearTiles>::look
+  0.3%  craft_video::h264::encode::transform::fdct8
+  0.3%  raster::warp::bytes_row
+  0.3%  render::text::draw_glyphs
+  0.2%  craft_video::h264::encode::lookahead::complexity
+  0.2%  render::disk_cache::Frame8
+## own time and callers
+ 31.1%  effects::noise3::typed_noise  <=  <effects::noise3::Fractal>::layer < effects::noise3::render < effects::noise3::fractal_noise
+  9.4%  effects::noise3::render  <=  effects::noise3::fractal_noise < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  8.4%  <effects::noise3::Fractal>::layer  <=  effects::noise3::render < effects::noise3::fractal_noise < <render::Renderer>::run_effect_stack
+  4.7%  floorf  <=  effects::noise3::render < effects::noise3::fractal_noise < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  3.1%  craft_video::h264::encode::slice::SliceEnc  <=  craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  2.8%  render::canvas::Source  <=  <render::canvas::Canvas>::draw_waiting < <render::canvas::Canvas>::draw < <render::Renderer>::draw_layer_on
+  2.4%  effects::generate::value_noise_z  <=  effects::distort2::fbm < effects::distort2::turbulent_displace < <render::Renderer>::run_effect_stack
+  2.2%  <raster::Image>::sample_bilinear  <=  effects::distort2::displacement_map < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  1.9%  effects::noise3::typed_noise  <=  <effects::noise3::Fractal>::layer < effects::noise3::render
+  1.7%  <raster::Image>::sample_bilinear  <=  effects::util::fit_layer < effects::distort2::displacement_map < <render::Renderer>::run_effect_stack
+  1.6%  effects::noise3::typed_noise  <=  <effects::noise3::Fractal>::layer < effects::noise3::render < render::canvas::Source
+  1.3%  craft_video::h264::encode::dsp::satd  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.3%  PAGE FAULT  <=  <render::canvas::Canvas>::as_image < <render::canvas::Canvas>::finish < <render::Renderer>::comp_frame_cpu < <render::Renderer>::comp_frame_noting_gpu_loss
+  1.2%  effects::distort2::displacement_map  <=  <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu < <render::Renderer>::effect_space_stack
+  0.9%  PAGE FAULT  <=  <effects::Buf>::pad < effects::distort2::displacement_map < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  0.9%  <raster::Image>::sample_bilinear  <=  effects::distort2::turbulent_displace < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  0.8%  PAGE FAULT  <=  <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu < <render::Renderer>::effect_space_stack < <render::Renderer>::content_buf_timed
+  0.8%  effects::noise3::typed_noise  <=  effects::noise3::render < effects::noise3::fractal_noise < <render::Renderer>::run_effect_stack
+  0.8%  color::blend::blend_pixel  <=  effects::noise3::render < effects::noise3::fractal_noise < <render::Renderer>::run_effect_stack
+  0.7%  PAGE FAULT  <=  effects::util::fit_layer < effects::distort2::displacement_map < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  0.7%  effects::distort2::turbulent_displace  <=  <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu < <render::Renderer>::effect_space_stack
+  0.7%  color::blend::blend_pixel  <=  render::canvas::Source < <render::canvas::Canvas>::draw_waiting < <render::canvas::Canvas>::draw
+  0.7%  effects::distort2::fbm  <=  effects::distort2::turbulent_displace < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  0.6%  <raster::over::Bytes>::new  <=  <render::Renderer>::later < <render::Renderer>::draw_layer_on < <render::Renderer>::draw_comp
+  0.6%  raster::over::over_part  <=  raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  0.6%  effects::noise3::render  <=  
+  0.5%  <effects::noise3::Fractal>::layer  <=  effects::noise3::render
+  0.5%  effects::noise3::typed_noise  <=  <effects::noise3::Fractal>::layer < effects::noise3::render < raster::yuv::rgba_to_yuv420
+  0.5%  <render::canvas::Canvas>::as_image  <=  <render::canvas::Canvas>::finish < <render::Renderer>::comp_frame_cpu < <render::Renderer>::comp_frame_noting_gpu_loss
+  0.5%  effects::noise3::render  <=  render::canvas::Source
+  0.4%  <render::color::Pipe>::copy_converted  <=  <render::Renderer>::footage_buf < <render::Renderer>::source_with < <render::Renderer>::masked_source
+  0.4%  <effects::noise3::Fractal>::layer  <=  effects::noise3::render < render::canvas::Source
+  0.4%  raster::over::quantize_part  <=  render::color::quantize_rect < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed
+  0.4%  effects::util::fit_layer  <=  effects::distort2::displacement_map < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  0.3%  render::canvas::Source  <=  
+  0.3%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision  <=  craft_video::h264::encode::cabac::CabacEncoder < craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core
+  0.3%  PAGE FAULT  <=  <render::color::Pipe>::copy_converted < <render::Renderer>::footage_buf < <render::Renderer>::source_with < <render::Renderer>::masked_source
+  0.3%  <raster::Image>::sample_bilinear  <=  effects::distort2::displacement_map
+  0.3%  PAGE FAULT  <=  <effects::Buf>::cover < <render::accel::CpuFx as render::accel::FxTarget>::cover < <render::Renderer>::run_effect_stack < <render::Renderer>::effect_space_stack
+  0.3%  PAGE FAULT  <=  <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed < <render::Renderer>::styled
+## with callees
+ 84.0%  export::encode::movie
+ 82.7%  export::webm::webm
+ 76.8%  <render::Renderer>::content_buf_timed
+ 76.8%  <render::Renderer>::styled
+ 72.3%  <render::Renderer>::run_effect_stack
+ 72.3%  <render::Renderer>::effect_space_stack
+ 71.8%  <render::accel::CpuFx as render::accel::FxTarget>::cpu
+ 63.1%  effects::noise3::render
+ 55.4%  effects::noise3::fractal_noise
+ 53.6%  export::encode::Pixels
+ 52.5%  <render::Renderer>::comp_frame_cpu_packed
+ 52.5%  <render::Renderer>::draw_comp
+ 52.5%  <render::Renderer>::drawn
+ 52.4%  <render::Renderer>::draw_layer_on
+ 45.0%  <effects::noise3::Fractal>::layer
+ 36.3%  effects::noise3::typed_noise
+ 30.5%  render::cache::damage::Damage
+ 30.2%  <render::Renderer>::masked_source
+ 30.1%  <render::Renderer>::drawn_rect
+ 30.1%  <render::Renderer>::find_damage
+ 29.8%  <render::Renderer>::nested_source
+ 29.7%  <render::Renderer>::comp_frame_cpu
+ 29.7%  <render::Renderer>::comp_frame_noting_gpu_loss
+ 11.5%  render::canvas::Source
+ 10.3%  effects::distort2::displacement_map
+  8.1%  <render::canvas::Canvas>::draw
+  8.1%  <render::canvas::Canvas>::draw_waiting
+  6.3%  craft_video::h264::encode::Core
+  6.1%  effects::distort2::turbulent_displace
+  6.0%  craft_video::h264::encode::slice::SliceOut
+  5.8%  craft_video::h264::encode::slice::SliceEnc
+  5.7%  <raster::Image>::sample_bilinear
+  3.8%  effects::distort2::fbm
+  3.4%  effects::util::fit_layer
+  2.8%  effects::generate::value_noise_z
+  2.2%  color::blend::blend_pixel
+  2.0%  <render::canvas::Canvas>::as_image
+  2.0%  <render::canvas::Canvas>::finish
+  1.7%  <render::Renderer>::source_with
+  1.5%  <render::fx_host::FxHost>::current
+  1.5%  <render::fx_host::FxHost as effects::EffectHost>::layer
+  1.4%  craft_video::h264::encode::dsp::satd
+  1.3%  <effects::Buf>::pad
+  1.2%  render::color::quantize_rect
+  1.2%  raster::yuv::rgba_to_yuv420
+  1.0%  raster::warp::Over
+  1.0%  raster::over::over_part
+  0.9%  raster::over::quantize_part
+  0.8%  <export::encode::Yuv420>::from_rgba
+  0.8%  <render::color::Pipe>::copy_converted
+  0.8%  <render::Renderer>::footage_buf
+  0.7%  <render::Renderer>::later
+  0.7%  <raster::over::Bytes>::new
+  0.5%  craft_video::h264::encode::cabac::CabacEncoder
+  0.5%  color::blend::non_separable
+  0.5%  render::text::render_in
+  0.4%  <render::accel::CpuFx as render::accel::FxTarget>::cover
+  0.4%  <effects::Buf>::cover
+  0.4%  <render::cache::LayerCache>::insert
+  0.4%  <render::Renderer>::keep
+  0.4%  <render::cache::LayerCache>::insert_mem
+  0.4%  craft_video::h264::encode::lookahead::complexity
+  0.4%  render::text::draw_glyphs
+  0.3%  engine::system::sysinfo::process_memory
+  0.3%  <render::memory::Accountant>::balance
+  0.3%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+  0.3%  color::blend::separable
+  0.3%  <raster::warp::ClearTiles>::look
+  0.3%  craft_video::h264::encode::transform::fdct8
+  0.3%  <raster::warp::ClearTiles>::look_wide
+timing: export took 11.71 s for 30 frames (2.56 frames/s). Busy time per stage (the stages
+#### smoke png
+samples 22898
+layer pictures 53.5%, find_damage 32.2%, other 6.5%, compositing 5.7%, export 2.2%
+## nearest named function
+ 38.6%  effects::noise3::typed_noise
+ 17.5%  effects::noise3::render
+ 10.6%  <effects::noise3::Fractal>::layer
+  5.9%  <raster::Image>::sample_bilinear
+  3.4%  render::canvas::Source
+  3.0%  effects::generate::value_noise_z
+  2.1%  <render::canvas::Canvas>::as_image
+  2.1%  effects::distort2::displacement_map
+  1.7%  color::blend::blend_pixel
+  1.4%  <effects::Buf>::pad
+  1.4%  effects::util::fit_layer
+  1.4%  export::write_pixels
+  1.2%  effects::distort2::fbm
+  1.2%  <render::Renderer>::run_effect_stack
+  1.1%  effects::distort2::turbulent_displace
+  0.9%  raster::over::quantize_part
+  0.8%  <raster::over::Bytes>::new
+  0.7%  raster::over::over_part
+  0.5%  <render::Renderer>::source_with
+  0.5%  <effects::Buf>::cover
+  0.4%  color::blend::non_separable
+  0.4%  render::color::quantize_rect
+  0.4%  <render::color::Pipe>::copy_converted
+  0.4%  <raster::warp::ClearTiles>::look
+  0.3%  color::blend::separable
+  0.3%  engine::system::sysinfo::process_memory
+  0.3%  raster::warp::bytes_row
+  0.2%  render::text::draw_glyphs
+  0.2%  <render::canvas::Canvas>::draw
+  0.2%  render::disk_cache::Frame8
+  0.1%  <[u8; 4] as raster::over::Dot>::put
+  0.1%  <raster::Pack>::convert
+  0.1%  path::fill_coverage
+  0.1%  media::convert::dynamic_to_image
+## own time and callers
+ 34.6%  effects::noise3::typed_noise  <=  <effects::noise3::Fractal>::layer < effects::noise3::render < effects::noise3::fractal_noise
+ 10.5%  effects::noise3::render  <=  effects::noise3::fractal_noise < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  9.8%  <effects::noise3::Fractal>::layer  <=  effects::noise3::render < effects::noise3::fractal_noise < <render::Renderer>::run_effect_stack
+  5.3%  floorf  <=  effects::noise3::render < effects::noise3::fractal_noise < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  3.1%  render::canvas::Source  <=  <render::canvas::Canvas>::draw_waiting < <render::canvas::Canvas>::draw < <render::Renderer>::draw_layer_on
+  2.7%  effects::generate::value_noise_z  <=  effects::distort2::fbm < effects::distort2::turbulent_displace < <render::Renderer>::run_effect_stack
+  2.5%  <raster::Image>::sample_bilinear  <=  effects::distort2::displacement_map < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  2.4%  effects::noise3::typed_noise  <=  <effects::noise3::Fractal>::layer < effects::noise3::render
+  2.1%  <raster::Image>::sample_bilinear  <=  effects::util::fit_layer < effects::distort2::displacement_map < <render::Renderer>::run_effect_stack
+  1.5%  effects::distort2::displacement_map  <=  <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu < <render::Renderer>::effect_space_stack
+  1.3%  PAGE FAULT  <=  <render::canvas::Canvas>::as_image < <render::canvas::Canvas>::finish < <render::Renderer>::comp_frame_cpu < <render::Renderer>::comp_frame_noting_gpu_loss
+  1.0%  PAGE FAULT  <=  <effects::Buf>::pad < effects::distort2::displacement_map < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  1.0%  PAGE FAULT  <=  <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu < <render::Renderer>::effect_space_stack < <render::Renderer>::content_buf_timed
+  0.9%  effects::noise3::typed_noise  <=  effects::noise3::render < effects::noise3::fractal_noise < <render::Renderer>::run_effect_stack
+  0.9%  color::blend::blend_pixel  <=  effects::noise3::render < effects::noise3::fractal_noise < <render::Renderer>::run_effect_stack
+  0.8%  <raster::Image>::sample_bilinear  <=  effects::distort2::turbulent_displace < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  0.8%  effects::distort2::turbulent_displace  <=  <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu < <render::Renderer>::effect_space_stack
+  0.8%  effects::noise3::render  <=  
+  0.8%  effects::distort2::fbm  <=  effects::distort2::turbulent_displace < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  0.7%  PAGE FAULT  <=  effects::util::fit_layer < effects::distort2::displacement_map < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  0.7%  <raster::over::Bytes>::new  <=  <render::Renderer>::later < <render::Renderer>::draw_layer_on < <render::Renderer>::draw_comp
+  0.7%    <=  export::write_pixels < export::sequence < export::ExportError
+  0.7%  color::blend::blend_pixel  <=  render::canvas::Source < <render::canvas::Canvas>::draw_waiting < <render::canvas::Canvas>::draw
+  0.6%  <effects::noise3::Fractal>::layer  <=  effects::noise3::render
+  0.6%  raster::over::over_part  <=  raster::warp::Over < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  0.5%  <render::canvas::Canvas>::as_image  <=  <render::canvas::Canvas>::finish < <render::Renderer>::comp_frame_cpu < <render::Renderer>::comp_frame_noting_gpu_loss
+  0.5%  effects::util::fit_layer  <=  effects::distort2::displacement_map < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  0.4%  raster::over::quantize_part  <=  render::color::quantize_rect < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed
+  0.4%  PAGE FAULT  <=  <effects::Buf>::cover < <render::accel::CpuFx as render::accel::FxTarget>::cover < <render::Renderer>::run_effect_stack < <render::Renderer>::effect_space_stack
+  0.4%  raster::over::quantize_part  <=  render::color::quantize_rect < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  0.4%  floorf  <=  effects::noise3::render
+  0.4%  color::blend::non_separable  <=  color::blend::blend_pixel < render::canvas::Source < <render::canvas::Canvas>::draw_waiting
+  0.3%  PAGE FAULT  <=  <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed < <render::Renderer>::styled
+  0.3%  floorf  <=  effects::distort2::fbm < effects::distort2::turbulent_displace < <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu
+  0.3%  effects::noise3::typed_noise  <=  <effects::noise3::Fractal>::layer < effects::noise3::render < render::canvas::Source
+  0.3%  effects::noise3::typed_noise  <=  <effects::noise3::Fractal>::layer < effects::noise3::render < render::cache::damage::Damage
+  0.3%  <render::color::Pipe>::copy_converted  <=  <render::Renderer>::footage_buf < <render::Renderer>::source_with < <render::Renderer>::masked_source
+  0.2%  render::canvas::Source  <=  
+  0.2%  png::filter::filter_internal  <=  export::write_pixels < export::sequence < export::ExportError
+  0.2%  render::color::quantize_rect  <=  <render::Renderer>::run_effect_stack < <render::accel::CpuFx as render::accel::FxTarget>::cpu < <render::Renderer>::effect_space_stack
+## with callees
+ 93.5%  export::sequence
+ 91.3%  export::webm::webm
+ 85.7%  <render::Renderer>::content_buf_timed
+ 85.7%  <render::Renderer>::styled
+ 81.3%  <render::Renderer>::run_effect_stack
+ 81.3%  <render::Renderer>::effect_space_stack
+ 80.7%  <render::accel::CpuFx as render::accel::FxTarget>::cpu
+ 67.7%  effects::noise3::render
+ 62.2%  effects::noise3::fractal_noise
+ 59.3%  export::pipeline::Drawn
+ 59.2%  <render::Renderer>::comp_frame_cpu_packed
+ 59.1%  <render::Renderer>::draw_layer_on
+ 59.1%  <render::Renderer>::draw_comp
+ 59.1%  <render::Renderer>::drawn
+ 48.2%  <effects::noise3::Fractal>::layer
+ 38.6%  effects::noise3::typed_noise
+ 34.9%  <render::Renderer>::masked_source
+ 34.8%  <render::Renderer>::comp_frame_cpu
+ 34.8%  <render::Renderer>::comp_frame_noting_gpu_loss
+ 34.8%  <render::Renderer>::nested_source
+ 32.7%  render::cache::damage::Damage
+ 32.2%  <render::Renderer>::drawn_rect
+ 32.2%  <render::Renderer>::find_damage
+ 11.1%  effects::distort2::displacement_map
+  7.2%  render::canvas::Source
+  6.3%  effects::distort2::turbulent_displace
+  6.2%  <render::canvas::Canvas>::draw
+  6.1%  <render::canvas::Canvas>::draw_waiting
+  5.9%  <raster::Image>::sample_bilinear
+  4.1%  effects::distort2::fbm
+  3.6%  effects::util::fit_layer
+  3.0%  effects::generate::value_noise_z
+  2.4%  color::blend::blend_pixel
+  2.1%  <render::canvas::Canvas>::as_image
+  2.1%  <render::canvas::Canvas>::finish
+  1.6%  <render::fx_host::FxHost>::current
+  1.6%  <render::fx_host::FxHost as effects::EffectHost>::layer
+  1.5%  export::ExportError
+  1.4%  <effects::Buf>::pad
+  1.4%  <render::Renderer>::source_with
+  1.4%  render::color::quantize_rect
+  1.4%  export::write_pixels
+  0.9%  raster::over::quantize_part
+  0.9%  raster::warp::Over
+  0.8%  raster::over::over_part
+  0.8%  <render::Renderer>::later
+  0.8%  <raster::over::Bytes>::new
+  0.6%  color::blend::non_separable
+  0.5%  <render::accel::CpuFx as render::accel::FxTarget>::cover
+  0.5%  <effects::Buf>::cover
+  0.4%  render::text::render_in
+  0.4%  <render::color::Pipe>::copy_converted
+  0.4%  <render::Renderer>::footage_buf
+  0.4%  <render::cache::LayerCache>::insert
+  0.4%  <render::Renderer>::keep
+  0.4%  <render::cache::LayerCache>::insert_mem
+  0.4%  <raster::warp::ClearTiles>::look
+  0.3%  render::text::draw_glyphs
+  0.3%  <raster::warp::ClearTiles>::look_wide
+  0.3%  color::blend::separable
+  0.3%  engine::system::sysinfo::process_memory
+  0.3%  <render::memory::Accountant>::balance
+  0.3%  raster::warp::bytes_row
+  0.2%  render::disk_cache::Frame8
+  0.1%  <[u8; 4] as raster::over::Dot>::put
+  0.1%  <raster::Pack>::convert
+  0.1%  <media::pool::Inner>::decode_still
+  0.1%  <media::pool::Inner>::decode_source
+  0.1%  <media::pool::Inner>::run_decode
+  0.1%  render::text::grown_coverage
