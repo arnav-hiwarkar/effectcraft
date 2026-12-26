@@ -322,6 +322,10 @@ async fn export_with_policy(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -
         }
         r = r.and(Err(error));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if r.is_ok() && cx.kept.as_ref().is_some_and(|kept| !kept.replay_valid()) {
+        r = Err(io("source changed while replaying cached video"));
+    }
     if r.is_ok()
         && (job.sink.is_none() || job.options.strict_footage)
         && let Err(e) = cx.publish_replacements()
