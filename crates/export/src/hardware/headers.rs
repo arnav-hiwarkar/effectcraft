@@ -1,0 +1,156 @@
+//! Cross-check the negotiated parameter sets and the slice headers they describe.
+//! This validates picture boundaries and metadata, not the compressed slice data.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use craft_media::bitstream::unescape_rbsp;
+use craft_media::isobmff::{AvcConfig, HevcConfig};
+use craft_video::{h264::decode as avc, hevc::decode as hevc};
+
+use super::{HardwareRequest, next_nal};
+
+pub(super) enum Headers {
+    Avc { sps: Box<avc::params::Sps>, sets: BTreeMap<u32, avc::params::Pps> },
+    Hevc { sps: Arc<hevc::params::Sps>, sets: BTreeMap<u32, Arc<hevc::params::Pps>> },
+}
+
+// VUI code 2 leaves the value unspecified. The container supplies it in that case.
+fn colour(r: &HardwareRequest, full: bool, codes: [u8; 3]) -> Result<(), String> {
+    if full || codes.into_iter().zip([r.primaries, r.transfer, r.matrix]).any(|(got, wanted)| got != 2 && got != wanted) {
+        return Err("the stream contradicts the requested colour or range".into());
+    }
+    Ok(())
+}
+
+fn parameter_set(nal: &[u8], kind: u8) -> Result<Vec<u8>, String> {
+    let h = hevc::slice::NalHeader::parse(nal).map_err(|e| e.to_string())?;
+    if h.nal_type != kind || h.layer_id != 0 || h.temporal_id != 0 {
+        return Err("unexpected HEVC parameter set header".into());
+    }
+    Ok(unescape_rbsp(&nal[2..]))
+}
+
+// Accept ordinary alignment padding at the right and bottom only. Requiring a
+// matching display size alone would allow unbounded padding in a tiny job.
+fn geometry(r: &HardwareRequest, coded: (u32, u32), crop: (u32, u32, u32, u32), block: u32) -> Result<(), String> {
+    if crop != (0, 0, r.width, r.height) || coded.0 > r.width.next_multiple_of(block) || coded.1 > r.height.next_multiple_of(block) {
+        return Err("the coded dimensions or crop differ from the request".into());
+    }
+    Ok(())
+}
+
+impl Headers {
+    pub(super) fn avc(c: &AvcConfig, sps: avc::params::Sps, r: &HardwareRequest) -> Result<Self, String> {
+        if (c.profile, c.compatibility, c.level) != (sps.profile_idc, sps.constraint_flags, sps.level_idc) {
+            return Err("avcC and its SPS disagree about the profile or level".into());
+        }
+        geometry(r, (sps.width(), sps.height()), sps.crop_rect(), 16)?;
+        if let Some(v) = &sps.vui {
+            colour(r, v.full_range, [v.colour_primaries, v.transfer_characteristics, v.matrix_coefficients])?;
+        }
+        let mut table = vec![None; 32];
+        let index = sps.id as usize;
+        *table.get_mut(index).ok_or("invalid H.264 SPS id")? = Some(sps);
+        let mut sets = BTreeMap::new();
+        for nal in &c.pps {
+            let pps = avc::params::Pps::parse(&unescape_rbsp(&nal[1..]), &table).map_err(|e| e.to_string())?;
+            if pps.num_slice_groups != 1 || sets.insert(pps.id, pps).is_some() {
+                return Err("unsupported slice groups or duplicate H.264 PPS".into());
+            }
+        }
+        let sps = table[index].take().ok_or("missing H.264 SPS")?;
+        Ok(Self::Avc { sps: Box::new(sps), sets })
+    }
+
+    pub(super) fn hevc(c: &HevcConfig, nal: &[u8], r: &HardwareRequest) -> Result<Self, String> {
+        let sps = hevc::params::Sps::parse(&parameter_set(nal, 33)?).map_err(|e| e.to_string())?;
+        let p = &sps.ptl;
+        if (c.general_profile_space, c.general_profile_idc, c.general_tier_flag, c.general_level_idc) != (p.profile_space, p.profile_idc, p.tier, p.level_idc)
+            || (c.chroma_format_idc, c.bit_depth_luma, c.bit_depth_chroma) != (1, 8, 8)
+            || p.interlaced_source
+        {
+            return Err("hvcC or the SPS contradicts the negotiated progressive Main stream".into());
+        }
+        geometry(r, (sps.width, sps.height), sps.crop_rect(), sps.ctb_size())?;
+        if let Some(v) = &sps.vui {
+            if v.field_seq {
+                return Err("HEVC fields are not supported".into());
+            }
+            colour(r, v.full_range, [v.colour_primaries, v.transfer_characteristics, v.matrix_coefficients])?;
+        }
+        let vps = c.vps();
+        let [vps] = vps.as_slice() else { return Err("only one HEVC VPS is supported".into()) };
+        let vps = hevc::params::Vps::parse(&parameter_set(vps, 32)?).map_err(|e| e.to_string())?;
+        if vps.id != sps.vps_id {
+            return Err("the HEVC SPS names an unknown VPS".into());
+        }
+        let mut sets = BTreeMap::new();
+        for nal in c.pps() {
+            let pps = hevc::params::Pps::parse(&parameter_set(nal, 34)?).map_err(|e| e.to_string())?;
+            if pps.sps_id != sps.id || sets.insert(pps.id, Arc::new(pps)).is_some() {
+                return Err("unknown SPS or duplicate HEVC PPS".into());
+            }
+        }
+        Ok(Self::Hevc { sps: Arc::new(sps), sets })
+    }
+
+    /// Called after the structural check has established one start and valid NAL lengths.
+    pub(super) fn validate(&self, mut rest: &[u8]) -> Result<(), String> {
+        // Never allocate a second packet-sized buffer for a slice. Larger headers fail closed.
+        let prefix = |bytes: &[u8]| unescape_rbsp(&bytes[..bytes.len().min(256 * 1024)]);
+        let mut avc_prev: Option<avc::slice::SliceHeader> = None;
+        let mut hevc_prev: Option<hevc::slice::SliceHeader> = None;
+        let mut last_segment = None;
+        while !rest.is_empty() {
+            let nal = next_nal(&mut rest).ok_or("broken NAL length")?;
+            match self {
+                Self::Avc { sps, sets } => {
+                    let (&byte, data) = nal.split_first().ok_or("empty NAL unit")?;
+                    let header = avc::slice::NalHeader::parse(byte).map_err(|e| e.to_string())?;
+                    if !matches!(header.nal_unit_type, 1 | 5) {
+                        continue;
+                    }
+                    let lookup = |id| sets.get(&id).map(|p| (p, sps.as_ref())).ok_or_else(|| avc::Error::MissingParameterSet(format!("PPS {id}")));
+                    let body = prefix(data);
+                    let (slice, _, _) = avc::slice::SliceHeader::parse(&body, header, lookup).map_err(|e| e.to_string())?;
+                    if slice.header_bits >= body.len() * 8
+                        || slice.first_mb_in_slice >= sps.pic_width_in_mbs * sps.frame_height_in_mbs()
+                        || (slice.idr && (slice.nal_ref_idc == 0 || !slice.slice_type.is_intra()))
+                        || avc_prev.as_ref().map_or(slice.first_mb_in_slice != 0, |prev| {
+                            slice.first_mb_in_slice <= prev.first_mb_in_slice || avc::slice::is_new_picture(prev, &slice, sps)
+                        })
+                    {
+                        return Err("inconsistent or incomplete H.264 slices".into());
+                    }
+                    avc_prev = Some(slice);
+                }
+                Self::Hevc { sps, sets } => {
+                    let header = hevc::slice::NalHeader::parse(nal).map_err(|e| e.to_string())?;
+                    if !header.is_vcl() {
+                        continue;
+                    }
+                    let lookup =
+                        |id| sets.get(&id).map(|p| (Arc::clone(p), Arc::clone(sps))).ok_or_else(|| hevc::Error::MissingParameterSet(format!("PPS {id}")));
+                    let body = prefix(&nal[2..]);
+                    let (slice, _, _) = hevc::slice::SliceHeader::parse(&body, header, lookup, hevc_prev.as_ref()).map_err(|e| e.to_string())?;
+                    if slice.data_offset >= body.len()
+                        || !slice.pic_output
+                        || (header.is_irap() && !slice.is_intra())
+                        || last_segment.is_some_and(|address| slice.segment_address <= address)
+                        || slice.first_slice_segment_in_pic != hevc_prev.is_none()
+                        || hevc_prev.as_ref().is_some_and(|prev| prev.nal != header || prev.pps_id != slice.pps_id || prev.poc_lsb != slice.poc_lsb)
+                    {
+                        return Err("inconsistent or incomplete HEVC slices".into());
+                    }
+                    // Only monotonically addressed segment layouts are supported here.
+                    last_segment = Some(slice.segment_address);
+                    if !slice.dependent {
+                        hevc_prev = Some(slice);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

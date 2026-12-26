@@ -899,14 +899,20 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let keyint = job.output.keyint(rate.as_f64());
     let new_gops = |frames: std::ops::Range<u64>| crate::gop::Gops::new(job, keyint, w, h, frames.clone(), || make_encoder(frames.end));
     // Frame reuse compares each frame with the previous one, so its frames encode one at a time.
-    let mut reuse = Reuse::<Packet>::new(job, w, h, total, window.frames);
+    let external = crate::hardware::open(job, w, h, rate, codes)?;
+    let mut reuse = if external.is_none() { Reuse::<Packet>::new(job, w, h, total, window.frames) } else { None };
     let workers = if brand == Brand::Mov && reuse.is_none() {
         mov_workers(w, h, prores, channels == Channels::Rgba).min(st.total.clamp(1, window.frames) as usize)
     } else {
         1
     };
     // MP4 takes whole closed GOPs in turn where it can ([`crate::gop`]); MOV frames are independent.
-    let mut gops = if brand == Brand::Mov {
+    let mut gops = if let Some(encoder) = external {
+        // The helper has a single continuous state. Cx excluded packet replay before open,
+        // so the only run spans the entire movie and cannot restart on a software encoder.
+        let stream: Box<dyn VideoEncoder + '_> = Box::new(encoder);
+        crate::gop::Gops::serial(vec![stream])
+    } else if brand == Brand::Mov {
         crate::gop::Gops::serial((0..workers).map(|_| make_encoder(total)).collect::<Result<Vec<_>>>()?)
     } else {
         new_gops(0..total)?
