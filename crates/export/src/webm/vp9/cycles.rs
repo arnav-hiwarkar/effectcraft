@@ -196,3 +196,42 @@ fn schedule(hits: &[Hit], keyint: usize, count: usize, mut room: usize) -> Optio
     }
     Some((groups, room))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusal_of_an_early_group_cannot_shift_the_next_source() {
+        // A A B A B. Even when the second A is rendered afresh, the
+        // final B must still use timeline group 2, never group 1.
+        let hits = [Hit { at: 3, source: 0, captured: 3 }, Hit { at: 9, source: 0, captured: 6 }, Hit { at: 12, source: 3, captured: 6 }];
+        let (mut groups, _) = schedule(&hits, 3, 5, 1 << 16).unwrap();
+        let mut key = Frame {
+            ms: 0,
+            track: 1,
+            key: true,
+            prev_ms: None,
+            data: vec![0x82, 0x49, 0x83, 0x42, 1],
+            alpha: None,
+            discard_ns: 0,
+        };
+        let mut room = key.data.len() - 1;
+        assert_eq!(groups[0].append(0, false, &key, &mut room), Err(ReplayMiss::Storage));
+        assert!(groups[0].packets.is_empty());
+        assert_eq!(groups[4].source, Some(2));
+        assert_eq!(groups[2].last_use, 4);
+        let mut room = 128;
+        assert_eq!(groups[2].append(0, true, &key, &mut room), Err(ReplayMiss::Capture));
+        key.alpha = Some(key.data.clone());
+        groups[2].append(0, true, &key, &mut room).unwrap();
+        key.key = false;
+        key.data = vec![0x87, 0x01, 2];
+        assert_eq!(groups[2].append(1, true, &key, &mut room), Err(ReplayMiss::Capture));
+        key.alpha = Some(key.data.clone());
+        assert_eq!(groups[2].append(2, true, &key, &mut room), Err(ReplayMiss::Capture));
+        groups[2].release(&mut room);
+        assert_eq!(room, 128);
+        assert!(schedule(&[Hit { at: 3, source: 3, captured: 3 }], 3, 5, 1 << 16).is_none());
+    }
+}
