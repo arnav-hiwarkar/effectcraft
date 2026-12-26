@@ -112,6 +112,7 @@ impl Surface {
 enum Input<'a> {
     Planar(&'a [Plane; 3]),
     Surface(Surface),
+    Repeat { previous: u64, frame: u64 },
 }
 
 #[derive(Clone, Deserialize)]
@@ -213,6 +214,8 @@ enum Request {
     Frame { job: u64, frame: u64, slot: usize, planes: [Plane; 3] },
     #[serde(rename = "encode.surface")]
     Surface { job: u64, frame: u64, slot: usize, layout: Surface },
+    #[serde(rename = "encode.repeat_surface")]
+    Repeat { job: u64, frame: u64, slot: usize, previous: u64 },
     #[serde(rename = "encode.flush")]
     Flush { job: u64, out: Region },
     #[serde(rename = "cancel")]
@@ -466,7 +469,7 @@ fn hello(install: &Install) -> Result<()> {
         }
         json!({
             "codec":codec, "profiles":[profile], "bit_depths":[depth],
-            "surface_formats":[Surface::for_depth(depth)],
+            "surface_formats":[Surface::for_depth(depth)], "repeat_surface":true,
             "min_size":[128,128], "max_size":[4096,2160], "rate_control":modes
         })
     });
@@ -558,11 +561,14 @@ pub fn run() -> Result<()> {
             }
             Request::Close { job } if job == id && ended => break,
             Request::Shutdown => break,
-            Request::Frame { job, .. } | Request::Surface { job, .. } | Request::Flush { job, .. } if job == id && id != 0 && !ended => {
+            Request::Frame { job, .. } | Request::Surface { job, .. } | Request::Repeat { job, .. } | Request::Flush { job, .. }
+                if job == id && id != 0 && !ended =>
+            {
                 let Some(j) = active.as_mut() else { continue };
                 let (frame, result) = match req {
                     Request::Frame { frame, slot, planes, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Planar(&planes))),
                     Request::Surface { frame, slot, layout, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Surface(layout))),
+                    Request::Repeat { frame, slot, previous, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Repeat { previous, frame })),
                     Request::Flush { out, .. } => (None, j.flush(&file, out)),
                     _ => return Err(invalid("unexpected video operation")),
                 };
