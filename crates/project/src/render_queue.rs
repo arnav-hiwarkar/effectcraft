@@ -1349,7 +1349,7 @@ pub enum H264Preset {
     Quality,
     /// Accept a configured external encoder, or choose software effort once
     /// from the scene, nominal rate and available slice workers. Independent
-    /// groups can compare both presets on a verified graphics loop.
+    /// groups can compare both presets on recurring generated graphics.
     Auto,
 }
 

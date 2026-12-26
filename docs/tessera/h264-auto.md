@@ -19,45 +19,52 @@ rate control at each keyframe interval. The reference for this mode is
 an independent Balanced encode at the same bitrate and worker limits.
 Continuous encoding can spend the bitrate differently across shots.
 
-The exporter looks for a held card, repeating title or repeating motion
-graphic. It compares the generated inputs at **every** display position
-in every group with the same position in the first group. A one-frame
-change near the end vetoes the entire shortcut. Only strict, settled CPU
+The exporter looks for recurring cards, titles and motion graphics.
+It compares generated inputs at **every** display position before reusing
+a group. If only one interior picture changes, that group needs a new
+encode. Groups can recur in any order. For example, in A A B A C B the
+last B takes its packets from the second fresh encode. Only strict, settled CPU
 jobs with supported generated layers, progressive 8-bit RGB and native
-unpadded geometry qualify. A detached job can also carry an independent
+unpadded geometry qualify. A job can also carry an independent
 audio-only layer. Video footage, per-frame logging and a configured
 hardware encoder exclude the trial.
 
-The movie must have at least eight complete groups of 2–64 frames each,
-at most 4,096 frames and at most 3,840 × 2,160 pixels by area. There is
-a 16 MiB packet capacity limit per candidate and a 384 MiB reservation
-ceiling for the additional work. Cache and free-memory limits can
+All groups must be complete and 2–64 frames long. At most eight distinct
+groups qualify, with at least eight occurrences per group on average.
+One-off edits count towards this limit. The movie must have at most
+4,096 frames and at most 3,840 × 2,160 pixels by area. Each preset gets
+16 MiB of packet capacity across all its groups. The exporter reserves
+at most 384 MiB for the additional work. Cache and free-memory limits can
 reduce that further. Failure to prove a repeat or reserve space keeps the
 ordinary Balanced path. Fixed presets bypass the comparison.
 
-The exporter renders each distinct pose in the first group once and
-times two fresh encoders on these same planes. Speed can win only when
-all three conditions hold.
+For each new group the exporter renders its distinct poses once and
+times the presets on those same planes. A losing Speed trial ends the
+search for the whole track. Remaining groups use Balanced. Speed can
+win only when all three conditions hold.
 
 1. Speed uses no more video payload or encode time than Balanced and is
-   at least 1.3× faster or produces at least 10% fewer video bytes.
+   at least 1.3× faster or produces at least 10% fewer video bytes in
+   every distinct group.
 2. The built-in decoder produces identical active Y, Cb and Cr samples
-   at every display time for two consecutive copies, including the
-   transition between groups. Timing, keyframes, colour and dimensions
+   at every display time across every distinct ordered transition. It
+   checks A to B and B to A separately if both occur. Timing, keyframes, colour and dimensions
    must agree. This checks equality to Balanced on that decoder. It does
    not establish source fidelity or a perceptual score.
-3. Proof, Speed and comparison time fit within 15% of the measured
-   Balanced group time multiplied by the number of groups skipped.
+3. Proof, Speed and comparison time fit within 15% of estimated avoided
+   work. Each replay contributes its own measured Balanced group time.
    This serial estimate ignores parallelism, cache hits and I/O. The
    trial cost is already incurred when a late comparison rejects Speed.
 
-The selected group supplies every video sample, even if Balanced wins.
+One preset supplies every video sample. Its groups must agree on the
+AVC configuration and reorder delay. Balanced can also reuse packets.
 The muxer keeps the full frame count and mixes audio on the original
 timeline. This path bypasses disk packet history, so measure warm cache
 runs separately. The receipt gives the class, group count, worker limit,
-trial sizes and timings, decision reason and total selection time.
+trial sizes and timings, decision reason and total selection time. Trial
+totals cover only the groups actually encoded for each preset.
 `timing.packet_replay` counts planned frames and successful mux writes
-after the first group. These frames do not count as disk reuse.
+for repeat occurrences. These frames do not count as disk reuse.
 
 ## Continuous software decision
 
@@ -103,8 +110,8 @@ A faster encode can leave wall time unchanged when rendering dominates.
 
 Include generated cards, fixed titles and motion at HD and 4K. For the
 independent path try 60 identical groups of 30 frames, then change only
-one interior pose in the last group. Check that replay disappears and
-the edit survives. Compare the complete file against fresh independent
+one interior pose in the last group. Check that only 58 groups replay
+and the edit survives. Compare the complete file against fresh independent
 Balanced, including audio and cold seeks across joins. Use a mixed demo,
 footage, deep renders, heavy effects and odd dimensions as controls.
 Keep alpha-preserving formats and Main10 outside H.264. No throughput,

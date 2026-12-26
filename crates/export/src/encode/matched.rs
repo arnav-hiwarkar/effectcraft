@@ -315,12 +315,13 @@ pub(super) async fn select(job: &Cx<'_>, comp: &Comp, setup: &MovieSetup<'_>) ->
     let Schedule { seeds, order } = job.timed(Stage::Render, || Schedule::discover(job, comp, total, setup.keyint))?;
     let proof_time = start.elapsed();
     let peak = seeds.iter().map(|seed| seed.draw.len()).max()?;
-    let class = if comp.layers.iter().any(|layer| matches!(layer.source, LayerSource::Text)) {
-        "title loop"
-    } else if peak > 1 {
-        "moving graphics loop"
-    } else {
-        "held graphics"
+    let title = comp.layers.iter().any(|layer| matches!(layer.source, LayerSource::Text));
+    let class = match (title, peak > 1, seeds.len() > 1) {
+        (true, _, true) => "recurring titles",
+        (true, _, false) => "title loop",
+        (false, true, true) => "recurring motion graphics",
+        (false, true, false) => "moving graphics loop",
+        (false, false, _) => "held graphics",
     };
     let charge = reserve(job, &setup.tracks, peak)?;
     let mut balanced = Candidate::new();
@@ -341,20 +342,24 @@ pub(super) async fn select(job: &Cx<'_>, comp: &Comp, setup: &MovieSetup<'_>) ->
         }
     }
     check_movie_stop(job).ok()?;
+    let verification = Instant::now();
     let veto = veto.or_else(|| compare(job, setup, &balanced, &speed, proof_time, &order));
+    let verification_time = verification.elapsed();
     check_movie_stop(job).ok()?;
     let reason = veto.unwrap_or("identical decoded YUV across all distinct IDR joins");
     let workers = crate::preset::slices(setup.tracks.h).min(setup.limits.h264.unwrap_or(usize::MAX)).max(1);
     let unique = balanced.groups.len();
     let detail = format!(
         "{class}, {} groups of {k}, {unique} distinct, slice worker limit {workers}, Balanced {} bytes/{:.2} ms, \
-         Speed {} groups {} bytes/{:.2} ms, {reason}, selection including render {:.2} ms",
+         Speed {} groups {} bytes/{:.2} ms, {reason}, proof {:.2} ms, verification {:.2} ms, selection including render {:.2} ms",
         order.len(),
         balanced.bytes,
         balanced.elapsed.as_secs_f64() * 1000.0,
         speed.groups.len(),
         speed.bytes,
         speed.elapsed.as_secs_f64() * 1000.0,
+        proof_time.as_secs_f64() * 1000.0,
+        verification_time.as_secs_f64() * 1000.0,
         start.elapsed().as_secs_f64() * 1000.0,
     );
     let (preset, groups) = if veto.is_none() { (H264Preset::Speed, speed.groups) } else { (H264Preset::Balanced, balanced.groups) };
