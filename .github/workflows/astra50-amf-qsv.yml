@@ -32,3 +32,11 @@ jobs:
       - run: 'cargo test -p effectcraft-helper-host --lib video::'
       - run: 'cargo test -p effectcraft-host --lib hardware::'
       - run: 'cargo test -p effectcraft-host --test it hardware_video::'
+      - run: 'cargo test -p effectcraft-export --lib hardware::'
+      - name: Software reference and boundary cases
+        run: |
+          cargo test -p effectcraft-export --test it -- \
+            hevc_encoder::inter_8bit_moving_pattern hevc_encoder::main10_round_trip \
+            hevc_encoder::odd_dimensions_are_rejected roundtrip::h264_odd_size_is_cropped_even \
+            hevc_av1_roundtrip::hevc_main10_bitrate_mode parallel_gops::movie_footage_is_asked_for_in_time_order \
+            render_settings::alpha_only_and_premultiplied
