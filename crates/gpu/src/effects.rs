@@ -508,7 +508,8 @@ fn gaussian(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 fn box_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let radius = (ctx.params.f("radius") * b.scale).max(0.0);
     // Fractional radii blend two integer radii on the CPU (#1939).
-    if radius - radius.floor() >= 1e-4 {
+    // The shader also needs its signed diameter 2*r+1 to fit in i32.
+    if radius.floor() > f64::from(i32::MAX / 2) || radius - radius.floor() >= 1e-4 {
         return None;
     }
     let r = radius.floor() as usize;
@@ -519,7 +520,7 @@ fn box_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let (kx, ky) = dims_xy(ctx.params.e("dimensions"));
     let repeat = ctx.params.b("repeatEdge");
     if !repeat && !ctx.adjustment {
-        b.pad(e, (r * it) as u32 + 1)?;
+        b.pad(e, effectcraft_effects::box_blur_pad(r, it))?;
     } else if repeat && !ctx.adjustment {
         // The edge it repeats is the layer's, not the painted content's (#1205).
         b.cover(e, ctx.layer_size)?;
@@ -534,10 +535,10 @@ fn directional(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
         return Some(b);
     }
     if !ctx.adjustment {
-        b.pad(e, len.ceil() as u32 + 1)?;
+        b.pad(e, (len.ceil() as u32).saturating_add(1))?;
     }
     let a = ctx.params.f("direction").to_radians();
-    let n = (len.ceil() as usize * 2 + 1).clamp(3, 257);
+    let n = (len.ceil() as usize).saturating_mul(2).saturating_add(1).clamp(3, 257);
     let mut p = Params::default();
     p.f[0] = [a.sin() as f32, -a.cos() as f32, len as f32, n as f32];
     let out = e.scratch(b.img.width, b.img.height);
@@ -559,7 +560,7 @@ fn glow(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let cb = ctx.params.color("colorB");
     let (kx, ky) = dims_xy(ctx.params.e("glowDimensions"));
     if !ctx.adjustment {
-        b.pad(e, (radius * 1.5).ceil() as u32 + 2)?;
+        b.pad(e, ((radius * 1.5).ceil() as u32).saturating_add(2))?;
     }
     let mut p = Params::default();
     p.u[0] = [use_colors as u32, (ctx.params.e("based") == 0) as u32, ctx.params.e("colorLooping"), 0];

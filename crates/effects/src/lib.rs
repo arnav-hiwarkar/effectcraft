@@ -431,6 +431,12 @@ fn pixel_budget(w: f64, h: f64) -> f64 {
     MIN_BUDGET.max(4.0 * w * h)
 }
 
+/// Fast Box grows by one radius per pass plus an outer pixel. Saturate
+/// before narrowing so a large reach still hits the shared buffer budget.
+pub fn box_blur_pad(radius: usize, passes: usize) -> u32 {
+    u32::try_from(radius.saturating_mul(passes)).unwrap_or(u32::MAX).saturating_add(1)
+}
+
 /// `pad` on every side of a `w` × `h` effect buffer, cut so the padded buffer stays within
 /// [`pixel_budget`]: a small layer far from an effect's centre can't ask for gigabytes (#2261).
 /// Shared with the GPU path.

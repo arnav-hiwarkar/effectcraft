@@ -40,8 +40,10 @@ fn gaussian(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 fn box_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let radius = (ctx.params.f("radius") * b.scale).max(0.0);
-    let r = radius.floor() as usize;
-    let frac = (radius - r as f64) as f32;
+    // Keep the running sum's normalizing diameter 2*r+1 representable.
+    // At the limit there is no larger integer kernel to interpolate with.
+    let r = (radius.floor() as usize).min(usize::MAX / 2);
+    let frac = if r == usize::MAX / 2 { 0.0 } else { (radius - r as f64) as f32 };
     // Fractional radius: blend the two neighbouring integer radii so the result changes continuously (#1939).
     let frac = if frac < 1e-4 { 0.0 } else { frac };
     if r == 0 && frac == 0.0 {
@@ -52,7 +54,7 @@ fn box_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let repeat = ctx.params.b("repeatEdge");
     if !repeat && !ctx.adjustment {
         let reach = if frac > 0.0 { r + 1 } else { r };
-        b.pad((reach * it) as u32 + 1);
+        b.pad(crate::box_blur_pad(reach, it));
     } else if repeat && !ctx.adjustment {
         // The edge it repeats is the layer's, not the painted content's (#1205).
         b.cover(ctx.layer_size);
@@ -99,7 +101,7 @@ fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {
         return b;
     }
     if !ctx.adjustment {
-        b.pad(len.ceil() as u32 + 1);
+        b.pad((len.ceil() as u32).saturating_add(1));
     }
     b.img = effectcraft_raster::directional_blur(&b.img, ctx.params.f("direction"), len);
     b
@@ -276,7 +278,7 @@ fn glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let cb = ctx.params.color("colorB");
     let (kx, ky) = dims_xy(ctx.params.e("glowDimensions"));
     if !ctx.adjustment {
-        b.pad((radius * 1.5).ceil() as u32 + 2);
+        b.pad(((radius * 1.5).ceil() as u32).saturating_add(2));
     }
     // Bright pass.
     let mut bright = b.img.clone();
@@ -1324,6 +1326,22 @@ mod tests {
         }
         // The bright side of the edge moves 80 × its difference from the blur: far past 10 × the input.
         assert!(top.get(19, 4)[0] > 1000.0 * 10.0, "{:?}", top.get(19, 4));
+    }
+
+    #[test]
+    fn hostile_box_radii_keep_the_halo_and_normalize_repeated_edges() {
+        let halo = |radius, passes| crate::pad_within_budget(17, 13, crate::box_blur_pad(radius, passes));
+        let full = crate::pad_within_budget(17, 13, u32::MAX);
+        assert!(full > halo(3, 2));
+        // Multiplication crossing the u32 boundary, the extra pixel at
+        // the limit, and multiplication overflowing even a native word.
+        for (radius, passes) in [(1usize << 30, 4), (u32::MAX as usize, 1), (usize::MAX / 2, 50)] {
+            assert_eq!(halo(radius, passes), full);
+        }
+        // On a half-white, half-black row both repeated ends dominate
+        // equally. A wrapped diameter or infinite fraction breaks this.
+        let row = blurred_row("ec.blur.fastbox", "radius", f64::MAX);
+        assert!(row.iter().all(|&v| (v - 0.5).abs() < 0.001), "{row:?}");
     }
 
     #[test]
