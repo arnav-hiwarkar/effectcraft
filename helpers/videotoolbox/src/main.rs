@@ -84,14 +84,24 @@ mod helper {
     }
 
     impl Job {
-        // Sent only after confirm() has checked the entire prepared or drained session.
-        fn receipt(&self) -> Value {
+        // Build each receipt from the live session. Never cache the open
+        // readback for flush, even if the delivered byte count matches.
+        fn report(&self, mode: Launch, reply: &mut Value) -> Result<(), String> {
+            if let Target::QualityPermille(q) = self.config.target {
+                reply["vt_quality_permille"] = json!(q);
+                if matches!(mode, Launch::Exact(..)) {
+                    reply["vt_quality_f64_bits"] = json!(self.encoder.quality_readback(q)?);
+                    reply["vt_average_bps"] = json!(0);
+                    reply["hardware"] = json!(self.encoder.uses_hardware());
+                }
+            }
             let mut receipt = self.config.receipt();
             if let Some(guard) = self.guard {
                 receipt["frames"] = json!(guard.frames);
                 receipt["match_video_bytes"] = json!(guard.bytes);
             }
-            receipt
+            reply["vt_rate_v1"] = receipt;
+            Ok(())
         }
     }
 
@@ -158,10 +168,10 @@ mod helper {
                                 "op": "encode.opened", "job": id, "codec_config": base64(&new.record),
                                 "delay": new.encoder.delay(), "reorder": 0, "hardware": hardware,
                             });
-                            if let Target::QualityPermille(q) = new.config.target {
-                                reply["vt_quality_permille"] = json!(q);
+                            if let Err(message) = new.report(mode, &mut reply) {
+                                say(&json!({"op":"error", "job":id, "code":"unsupported", "message":message}))?;
+                                continue;
                             }
-                            reply["vt_rate_v1"] = new.receipt();
                             say(&reply)?;
                             job = Some(new);
                         }
@@ -177,17 +187,13 @@ mod helper {
                     }
                     let frame = if op == "encode.flush" { None } else { Some(number(&request, "frame")?) };
                     let done = match frame {
-                        Some(frame) => encode(job, file, frame, &request),
-                        None => flush(job, file, &request),
+                        Some(frame) => encode(job, file, frame, &request).map(|packets| (packets, None)),
+                        None => flush(job, file, &request, mode).map(|(packets, reply)| (packets, Some(reply))),
                     };
                     match done {
-                        Ok(packets) => {
+                        Ok((packets, flushed)) => {
                             say(&json!({"op": "encode.packets", "job": id, "frame": frame, "packets": packets}))?;
-                            if frame.is_none() {
-                                let mut reply = json!({"op": "encode.flushed", "job": id, "vt_frames": job.frames, "vt_video_bytes": job.video_bytes});
-                                if job.config.max_frame_qp.is_some() {
-                                    reply["vt_rate_v1"] = job.receipt();
-                                }
+                            if let Some(reply) = flushed {
                                 say(&reply)?;
                             }
                         }
@@ -392,11 +398,8 @@ mod helper {
         Ok(written)
     }
 
-    fn flush(job: &mut Job, file: &mut File, r: &Value) -> Result<Vec<Value>, Refusal> {
+    fn flush(job: &mut Job, file: &mut File, r: &Value, mode: Launch) -> Result<(Vec<Value>, Value), Refusal> {
         job.ready.extend(job.encoder.flush().map_err(encoder_error)?);
-        if job.config.max_frame_qp.is_some() {
-            job.encoder.confirm().map_err(encoder_error)?;
-        }
         let written = write(job, file, region(&r["out"]).map_err(encoder_error)?)?;
         if !job.ready.is_empty() {
             return Err(("packet_too_large", "the last compressed frames do not fit".into()));
@@ -404,7 +407,12 @@ mod helper {
         if let Some(guard) = job.guard {
             guard.validate(job.frames, job.video_bytes).map_err(encoder_error)?;
         }
-        Ok(written)
+        let mut reply = json!({"op": "encode.flushed", "job": job.id, "vt_frames": job.frames, "vt_video_bytes": job.video_bytes});
+        if job.config.max_frame_qp.is_some() || matches!((mode, job.config.target), (Launch::Exact(..), Target::QualityPermille(_))) {
+            job.encoder.confirm().map_err(encoder_error)?;
+            job.report(mode, &mut reply).map_err(encoder_error)?;
+        }
+        Ok((written, reply))
     }
 
     /// Write the packets that fit `out`, in order.
