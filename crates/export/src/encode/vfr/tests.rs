@@ -369,3 +369,45 @@ fn irregular_returns_keep_every_transition_and_match_a_refused_packet_budget() {
     assert_eq!(reused, 3, "one fresh encode per distinct pose");
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn event_proof_keeps_a_one_frame_insert_and_declines_keyed_interior_motion() {
+    use effectcraft_project::{Keyframe, Value};
+
+    let (mut project, comp) = pulse();
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.audio = AudioOutput::Off;
+    let classify = |project: &Project| {
+        let job = Job {
+            project,
+            comp,
+            settings: &settings,
+            output: &output,
+            path: "event-proof.mp4",
+            expr: None,
+            footage: &NoFootage,
+            accel: None,
+            nested_switches: true,
+            sink: None,
+            options: JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let cx = crate::Cx::new(&job);
+        let group = (RATE.num / RATE.den) as u32;
+        let total = settings.frame_count(cx.comp().unwrap());
+        (super::event_runs(&cx, total, group), super::sampled_runs(&cx, total, group))
+    };
+    let (events, sampled) = classify(&project);
+    assert_eq!(events, sampled);
+    assert_eq!(events.unwrap(), [RED as u32, 1, (FRAMES - RED - 1) as u32]);
+
+    let layer = &mut project.comp_mut(comp).unwrap().layers[0];
+    (layer.in_point, layer.out_point) = (RATE.tick_of(0), RATE.tick_of(FRAMES));
+    layer.props.prop_mut("transform/opacity").unwrap().keys = [(0, 100.0), (RED - 1, 100.0), (RED, 0.0), (RED + 1, 100.0)]
+        .map(|(i, opacity)| Keyframe::new(RATE.tick_of(i), Value::Scalar(opacity)))
+        .to_vec();
+    let (events, sampled) = classify(&project);
+    assert!(events.is_none());
+    assert_eq!(sampled.unwrap(), [RED as u32, 1, (FRAMES - RED - 1) as u32]);
+}
