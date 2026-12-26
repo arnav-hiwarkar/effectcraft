@@ -371,6 +371,11 @@ pub trait HardwareJob: Send {
     fn replayed_groups(&self) -> Option<u32> {
         None
     }
+    /// An explicit low-delay software AV1 recipe can plan a shorter
+    /// sync interval for a static card. The sample checker enforces it.
+    fn av1_card_period(&self) -> Option<u32> {
+        None
+    }
     /// Tight NV12 or P010LE at the negotiated depth. A job accepting
     /// surfaces must continue to accept ordinary planar pictures.
     fn accepts_surface(&self) -> bool {
@@ -662,7 +667,12 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
             None
         };
         let hint = std::cell::OnceCell::new();
-        let one_picture = |budget| *hint.get_or_init(|| cx.one_movie_picture(request.frames, budget));
+        let one_picture = |budget| {
+            *hint.get_or_init(|| match request.codec {
+                HardwareCodec::Av1 => cx.one_av1_picture(request.frames, budget),
+                _ => cx.one_movie_picture(request.frames, budget),
+            })
+        };
         let screen_graphics = std::cell::LazyCell::new(|| {
             cx.comp().is_some_and(|comp| {
                 let first = cx.settings.frame_time(comp, 0);
@@ -774,7 +784,22 @@ impl<'a> Hardware<'a> {
             }
         };
         tag_nclx_limited(&mut entry, codes);
-        let samples = Samples::new(r, reorder);
+        let mut samples = Samples::new(r, reorder);
+        if let Some(period) = job.av1_card_period() {
+            if r.codec != HardwareCodec::Av1
+                || r.bit_depth != 8
+                || job.uses_hardware_api()
+                || job.accepts_surface()
+                || reorder != 0
+                || !(2..=r.keyint.min(300)).contains(&period)
+                || r.frames / u64::from(period) < 2
+            {
+                let why = "invalid AV1 card sync interval";
+                job.reject(why);
+                return Err(why.into());
+            }
+            samples.card_period = Some(period);
+        }
         let surfaces = job.accepts_surface() && job.uses_hardware_api();
         let policy = std::env::var_os("EFFECTCRAFT_RETAIN_SURFACE");
         let enabled = policy.as_deref().is_some_and(|v| v == "1");
@@ -877,8 +902,18 @@ impl Hardware<'_> {
                     {
                         observed.push_str(&format!(", first-picture estimate requested film grain denoise level {level}"));
                     }
-                    if let Some(groups) = self.job.replayed_groups() {
-                        let period = self.samples.keyint as u64;
+                    let groups = self.job.replayed_groups();
+                    if let Some(period) = self.samples.card_period {
+                        let period = u64::from(period);
+                        let complete = self.samples.submitted / period;
+                        if complete < 2 || groups.map(u64::from) != Some(complete - 1) {
+                            return Err("missing or incorrect static AV1 group count".into());
+                        }
+                        let tail = self.samples.submitted % period;
+                        observed.push_str(&format!(", static AV1 period {period}, {tail} additional prefix frames"));
+                    }
+                    if let Some(groups) = groups {
+                        let period = self.samples.card_period.map_or(self.samples.keyint as u64, u64::from);
                         if self.job.uses_hardware_api()
                             || self.samples.reorder != 0
                             || !(2..=300).contains(&period)
@@ -1230,6 +1265,7 @@ struct Samples {
     den: i64,
     reorder: i64,
     keyint: i64,
+    card_period: Option<u32>,
     last_key: i64,
     submitted: u64,
     taken: i64,
@@ -1242,7 +1278,18 @@ struct Samples {
 impl Samples {
     fn new(r: &HardwareRequest, reorder: u32) -> Samples {
         let (den, keyint) = (i64::from(r.rate[1]), i64::from(r.keyint));
-        Samples { codec: r.codec, den, reorder: i64::from(reorder), keyint, last_key: 0, submitted: 0, taken: 0, whole_to: 0, ahead: BTreeSet::new() }
+        Samples {
+            codec: r.codec,
+            den,
+            reorder: i64::from(reorder),
+            keyint,
+            card_period: None,
+            last_key: 0,
+            submitted: 0,
+            taken: 0,
+            whole_to: 0,
+            ahead: BTreeSet::new(),
+        }
     }
 
     fn check(&mut self, packets: Vec<HardwarePacket>) -> std::result::Result<Vec<Packet>, String> {
@@ -1255,6 +1302,11 @@ impl Samples {
         let key = picture(self.codec, &p.data).map_err(wrong)?;
         if key != p.key {
             return Err(wrong("it is marked as a key frame and holds none, or the other way round".into()));
+        }
+        if let Some(period) = self.card_period
+            && key != (n % i64::from(period) == 0)
+        {
+            return Err(wrong("the static AV1 sync cadence changed".into()));
         }
         if key {
             self.last_key = n;

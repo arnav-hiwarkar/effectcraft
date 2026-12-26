@@ -1454,6 +1454,40 @@ impl<'a> Cx<'a> {
         (1..frames).all(|i| ready() && self.held_key(comp, i) == Some(key)) && ready()
     }
 
+    /// The AV1 helper opens before the first movie batch chooses a renderer.
+    /// Require a constant picture independently on every possible winner.
+    /// The keys need not match across renderers: only the winner's frames
+    /// are submitted, and the helper still checks every packed picture.
+    /// Per-frame timings are fine since this preflight suppresses no draws.
+    pub(crate) fn one_av1_picture(&self, frames: u64, budget: std::time::Duration) -> bool {
+        use crate::JobRenderer::{Cpu, Gpu};
+
+        let start = Instant::now();
+        let ready = || self.can_hold() && start.elapsed() < budget;
+        if !(2..=600).contains(&frames) || !self.job.options.strict_footage || !ready() {
+            return false;
+        }
+        let Some(comp) = self.comp() else { return false };
+        let constant = |on| {
+            let renderer = self.renderer_on(on);
+            let mut first = None;
+            (0..frames).all(|i| {
+                if !ready() {
+                    return false;
+                }
+                let FrameSample::Progressive(t) = self.job.settings.sample(comp, i) else { return false };
+                let Some(key) = renderer.held_key(self.job.comp, t) else { return false };
+                *first.get_or_insert(key) == key
+            })
+        };
+        let proven = match self.choice() {
+            Some(c) => constant(c.renderer),
+            None if self.job.settings.frame_count(comp) < PROBE_MIN_JOB => constant(Gpu),
+            None => constant(Cpu) && constant(Gpu),
+        };
+        proven && ready()
+    }
+
     /// Count the final contiguous run only. A preceding uncertain or
     /// different picture remains a real input. Never use a key comparison
     /// alone as permission to publish a repeated picture.
@@ -6040,6 +6074,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn av1_open_can_prove_a_short_logged_nested_card_before_the_gpu_choice() {
+        use crate::{HardwareJob, HardwareRefusal, HardwareRequest, HardwareVideo};
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_project::{ItemKind, LayerSource, build};
+        use effectcraft_render::NoFootage;
+        use effectcraft_time::FrameRate;
+
+        struct Probe(Mutex<Option<bool>>);
+        impl HardwareVideo for Probe {
+            fn open<'a>(&'a self, _: &HardwareRequest, _: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+                panic!("expected the picture hint")
+            }
+
+            fn open_with_hold_hint<'a>(
+                &'a self,
+                r: &HardwareRequest,
+                _: Option<&'a AtomicBool>,
+                one: &dyn Fn(std::time::Duration) -> bool,
+            ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+                assert!(r.frames < PROBE_MIN_JOB && r.bit_depth == 8);
+                *self.0.lock().unwrap() = Some(one(std::time::Duration::MAX));
+                Err(HardwareRefusal::Declined("preflight only".into()))
+            }
+        }
+
+        let mut project = Project::default();
+        project.settings.gpu_acceleration = true;
+        project.settings.bit_depth = BitDepth::Bpc16;
+        let rate = FrameRate::FPS_25;
+        let mut child = Comp::new(128, 80, rate, rate.tick_of(11));
+        let mut shape = build::layer(&mut project, &child, "Card", LayerSource::Shape, (128, 80), None);
+        let ids = &mut build::Ids(&mut project.next_id);
+        let contents = shape.props.sub_mut("contents").unwrap();
+        contents.children.push(build::shape_rect(ids, [32.0, 24.0], [0.0; 2], 0.0).into());
+        contents.children.push(build::shape_fill(ids, [0.4, 0.25, 0.0, 1.0]).into());
+        child.layers.push(shape);
+        let item = project.add_item("Card", Label::Red, None, ItemKind::Comp(child.into()));
+        let mut parent = Comp::new(128, 80, rate, rate.tick_of(11));
+        let nested = build::layer(&mut project, &parent, "Nested", LayerSource::Comp { item }, (128, 80), None);
+        parent.layers.push(nested);
+        let id = project.add_item("Parent", Label::Red, None, ItemKind::Comp(parent.into()));
+        for strict_footage in [true, false] {
+            let probe = Probe(Mutex::new(None));
+            let job = Job {
+                project: &project,
+                comp: id,
+                settings: &RenderSettings::default(),
+                output: &OutputModule::for_format(OutputFormat::Av1),
+                path: "card.mp4",
+                expr: None,
+                footage: &NoFootage,
+                accel: Some(&NoAccel),
+                nested_switches: true,
+                sink: None,
+                options: crate::JobOptions { strict_footage, hardware: Some(&probe), log: RenderLog::PlusPerFrameInfo, ..Default::default() },
+            };
+            let mut cx = Cx::new(&job);
+            *cx.choice.get_mut().unwrap() = None;
+            let codes = crate::encode::output_codes(&project.settings, Channels::Rgb);
+            assert!(crate::hardware::open(&cx, 128, 80, rate, codes).unwrap().is_none());
+            assert_eq!(*probe.0.lock().unwrap(), Some(strict_footage));
+            assert!(cx.choice().is_none());
+            assert!(cx.frame_times.as_ref().unwrap().lock().unwrap().is_empty());
+        }
+    }
+
     /// The app attaches a GPU, layer caches and a disk cache to every export. A job that settled on
     /// the CPU still reuses equal pictures, and each frame has a record of what it was drawn from.
     #[test]
@@ -6100,6 +6202,19 @@ mod tests {
         assert!(cx.one_movie_picture(4, std::time::Duration::MAX));
         assert!(!cx.one_movie_picture(7, std::time::Duration::MAX));
         assert!(!cx.one_movie_picture(4, std::time::Duration::ZERO));
+        // External AV1 opens before the automatic selection probe. Checking
+        // a static prefix must neither choose a compositor nor hide a pulse.
+        let mut auto = Cx::new(&job);
+        *auto.choice.get_mut().unwrap() = None;
+        auto.frame_times = Some(Mutex::default());
+        assert!(auto.one_av1_picture(4, std::time::Duration::MAX));
+        assert!(!auto.one_av1_picture(7, std::time::Duration::MAX));
+        assert!(!auto.one_av1_picture(4, std::time::Duration::ZERO));
+        assert!(auto.choice().is_none());
+        assert!(auto.frame_times.as_ref().unwrap().lock().unwrap().is_empty());
+        let gpu = settled(crate::JobRenderer::Gpu);
+        assert!(gpu.one_av1_picture(4, std::time::Duration::MAX));
+        assert!(!gpu.one_av1_picture(7, std::time::Duration::MAX));
         // Equal endpoints must never absorb the middle pulse. At frame
         // five the new run is only one picture long.
         assert_eq!(cx.movie_tail(4, std::time::Duration::MAX), 4);
