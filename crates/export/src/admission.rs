@@ -55,8 +55,9 @@ impl Window<'_> {
     fn with_credits(mut self, pool: &'static Pool, cost: &FrameCost<'_>, limit: usize) -> Self {
         let mut frames = self.frames;
         loop {
-            if let Some(request) = cost.request(frames, self.group)
-                && let Some(permit) = pool.acquire(&request, limit)
+            let request = cost.request(frames, self.group);
+            if let Some(request) = &request
+                && let Some(permit) = pool.acquire(request, limit)
             {
                 self.permit = Some(permit);
                 break;
@@ -64,7 +65,7 @@ impl Window<'_> {
             if frames == 1 {
                 // No full vector fits. Keep the soft one-frame exception
                 // charged to RESERVED, never report it as a credit grant.
-                self.unfunded = Some(pool.fallback());
+                self.unfunded = Some(pool.fallback(request.as_ref().map(|r| r.as_slice()), limit));
                 break;
             }
             frames = batch_size(self.group, frames - 1, cost.output.format.is_movie());
