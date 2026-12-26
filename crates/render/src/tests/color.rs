@@ -517,3 +517,124 @@ fn hlg_footage_converts_on_every_footage_path() {
         }
     }
 }
+
+/// Counts how often it is asked; its values follow the time.
+struct Counted(std::sync::atomic::AtomicUsize);
+
+impl crate::ExprHost for Counted {
+    fn eval(
+        &self,
+        ctx: &crate::EvalCtx,
+        _: &effectcraft_project::Layer,
+        _: &effectcraft_project::Property,
+        _: &effectcraft_keyframe::Value,
+    ) -> Result<effectcraft_keyframe::Value, String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(effectcraft_keyframe::Value::Scalar(ctx.time.seconds() * 0.7))
+    }
+}
+
+/// Effects that make each pixel of that pixel alone run together, on bands of rows and once for each
+/// colour: the same bits as each effect and its rounding over the whole layer, one after the other,
+/// and each expression is asked once.
+#[test]
+fn pointwise_effects_of_a_layer_together_match_one_after_the_other() {
+    use effectcraft_keyframe::Value;
+    // Areas of one colour, of few and of many, clear, half clear and solid, with values out of range.
+    let (w, h) = (90u32, 160u32);
+    let mut img = Image::new(w, h);
+    let mut n = 1u32;
+    for (i, p) in img.data.iter_mut().enumerate() {
+        n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let many = |k: u32| (n >> k & 255) as f32 / 255.0;
+        let few = |k: u32| ((n >> k & 3) * 60 + 20) as f32 / 255.0;
+        *p = match i as u32 / w / 10 % 8 {
+            0 => [0.2, 0.4, 0.6, 1.0],
+            1 => [few(3), few(7), few(11), 1.0],
+            2 => [many(3), many(9), many(17), 1.0],
+            3 => [few(3) * 0.5, few(7) * 0.5, few(11) * 0.5, 0.5],
+            4 => [many(3) * many(20), many(9) * many(20), many(17) * many(20), many(20)],
+            5 => [0.0, -0.0, 0.0, 0.0],
+            6 => [few(3), 0.0, -0.3, 0.0],
+            _ => [few(3) * 3.0 - 1.0, 1.5, -0.25, if n & 1 << 14 == 0 { 1.0 } else { 1.25 }],
+        };
+    }
+    let ids = [
+        "levels",
+        "curves",
+        "huesaturation",
+        "brightnesscontrast",
+        "channelmixer",
+        "colorbalance",
+        "exposure",
+        "levelsic",
+        "photofilter",
+        "tint",
+        "tritone",
+        "vibrance",
+    ];
+    let values: &[(&str, &str, Value)] = &[
+        ("levels", "gamma", Value::Scalar(1.3)),
+        ("levels", "alphaGamma", Value::Scalar(0.8)),
+        ("curves", "rgb", Value::Str("0,0.03 0.5,0.6 1,0.97".into())),
+        ("curves", "alpha", Value::Str("0,0.1 1,0.9".into())),
+        ("huesaturation", "saturation", Value::Scalar(35.0)),
+        ("huesaturation", "redsHue", Value::Scalar(20.0)),
+        ("brightnesscontrast", "contrast", Value::Scalar(30.0)),
+        ("channelmixer", "rg", Value::Scalar(40.0)),
+        ("colorbalance", "midRed", Value::Scalar(-30.0)),
+        ("exposure", "master/exposure", Value::Scalar(0.6)),
+        ("levelsic", "green/greenGamma", Value::Scalar(1.4)),
+        ("levelsic", "alpha/alphaOutWhite", Value::Scalar(0.7)),
+        ("photofilter", "density", Value::Scalar(60.0)),
+        ("vibrance", "vibrance", Value::Scalar(50.0)),
+    ];
+    let stacks = ids.iter().map(|id| vec![*id]).chain([ids.to_vec(), vec!["levels", "curves", "huesaturation"], vec!["tint", "tint", "exposure", "levels"]]);
+    for (depth, stack) in stacks.flat_map(|s| [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32].map(|d| (d, s.clone()))) {
+        let (mut p, cid, comp) = setup(depth);
+        add_solid(&mut p, cid, [0.0; 3], BlendMode::Normal, 100.0);
+        let mut layer = p.comp(cid).unwrap().layers[0].clone();
+        let mask =
+            build::mask(&mut build::Ids(&mut p.next_id), "Mask", effectcraft_keyframe::ShapePath::rect([20.0, 10.0], 9.0, 9.0), Default::default(), [0; 3]);
+        layer.props.sub_mut("masks").unwrap().children.push(mask.into());
+        for id in &stack {
+            let values: Vec<_> = values.iter().filter(|v| v.0 == *id).map(|v| (v.1, v.2.clone())).collect();
+            super::add_effect(&mut p, &mut layer, &format!("ec.color.{id}"), [40.0, 20.0], &values);
+        }
+        let asked = ["ec.color.levels", "ec.color.huesaturation"].iter().zip(["outWhite", "lightness"]).filter(|(id, param)| {
+            let fx = layer.props.sub_mut("effects").unwrap();
+            let Some(g) = fx.children.iter_mut().find_map(|c| match c {
+                effectcraft_project::Node::Group(g) if matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect } if effect == **id) => Some(g),
+                _ => None,
+            }) else {
+                return false;
+            };
+            g.prop_mut(param).unwrap().expr = Some(effectcraft_project::Expression { text: "time".into(), enabled: true });
+            true
+        });
+        let asked = asked.count();
+        for seconds in [0.4, 1.1] {
+            let host = Counted(Default::default());
+            let mut ctx = crate::EvalCtx::new(&p, cid, &comp, Tick::from_seconds_f64(seconds));
+            ctx.expr = Some(&host);
+            let r = Renderer::new(&p, &crate::NoFootage, RenderOpts::default());
+            let input = effectcraft_effects::Buf { img: img.clone(), scale: 1.0, offset: [0.0; 2] };
+            let got = r.apply_effects(&ctx, &layer, input.clone(), false);
+            assert_eq!(host.0.load(std::sync::atomic::Ordering::Relaxed), asked, "{stack:?}: expressions asked");
+            let want = layer.effects().unwrap().groups().fold(input, |buf, g| {
+                let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { panic!() };
+                let params = effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(&layer, pr));
+                let env = effectcraft_effects::EffectEnv { float_depth: depth == BitDepth::Bpc32, ..Default::default() };
+                let c = effectcraft_effects::EffectCtx { params: &params, time: seconds, layer_size: [40.0, 20.0], seed: 0, adjustment: false, env };
+                let mut buf = effectcraft_effects::apply(effectcraft_effects::find(effect).unwrap(), &c, buf);
+                r.pipe.quantize(&mut buf.img);
+                buf
+            });
+            assert_eq!((got.offset, got.img.width, got.img.height), (want.offset, w, h));
+            let bits = |b: &effectcraft_effects::Buf| b.img.data.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
+            let (a, b) = (bits(&got), bits(&want));
+            let wrong = a.iter().zip(&b).position(|(a, b)| a != b);
+            assert!(wrong.is_none(), "{depth:?} {stack:?} at {seconds} s: pixel {wrong:?}");
+        }
+    }
+}

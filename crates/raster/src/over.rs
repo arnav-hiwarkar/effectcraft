@@ -173,6 +173,8 @@ pub trait Stored: Copy + Send + Sync {
     fn write(row: &mut [Self], px: &[Px], levels: Option<f32>);
     /// Bit for bit.
     fn same(self, other: Self) -> bool;
+    /// A number for its bits, the upper ones well spread.
+    fn mixed(self) -> u32;
 }
 
 impl Stored for Px {
@@ -188,6 +190,10 @@ impl Stored for Px {
     #[inline(always)]
     fn same(self, other: Px) -> bool {
         self.map(f32::to_bits) == other.map(f32::to_bits)
+    }
+    #[inline(always)]
+    fn mixed(self) -> u32 {
+        self.iter().fold(0, |n: u32, v| (n.rotate_left(5) ^ v.to_bits()).wrapping_mul(0x9e37_79b1))
     }
 }
 
@@ -208,6 +214,10 @@ impl Stored for [u8; 4] {
     #[inline(always)]
     fn same(self, other: [u8; 4]) -> bool {
         self == other
+    }
+    #[inline(always)]
+    fn mixed(self) -> u32 {
+        u32::from_le_bytes(self).wrapping_mul(0x9e37_79b1)
     }
 }
 

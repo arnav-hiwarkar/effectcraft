@@ -37,8 +37,8 @@ mod dependencies;
 mod held;
 mod nested;
 
-pub(crate) use damage::pointwise;
 pub use damage::{Damage, DrawnRects};
+pub(crate) use damage::{pointwise, pointwise_effect};
 
 /// Thread-safe, memory-budgeted cache of processed layer buffers, optionally backed by the
 /// persistent [`DiskCache`](crate::disk_cache::DiskCache): a memory miss reads the disk, and

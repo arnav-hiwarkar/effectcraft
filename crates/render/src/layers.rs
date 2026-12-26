@@ -992,12 +992,10 @@ impl<'a> Renderer<'a> {
         let anywhere = matte.is_none() && layer.masks().is_none_or(|m| m.groups().next().is_none());
         canvas[y0 * stride..y1 * stride].par_chunks_mut(band * stride).enumerate().for_each(|(b, rows)| {
             let top = y0 + b * band;
-            if anywhere && let Some(runs) = Runs::of(rows, stride, x0..x1) {
-                // Equal pixels side by side become equal ones: one of them is enough.
-                let mut px = runs.0.clone();
-                let part = Band { stride: px.len(), cols: 0..px.len(), offset: origin, matte: None };
-                self.adjust_band(ctx, layer, &mut px, part, opacity);
-                runs.spread(&px, rows, stride, x0..x1);
+            if anywhere && let Some(mut colours) = Colours::of(rows, stride, x0..x1) {
+                let n = colours.each.len();
+                self.adjust_band(ctx, layer, &mut colours.each, Band { stride: n, cols: 0..n, offset: origin, matte: None }, opacity);
+                colours.spread(rows, stride, x0..x1);
                 return;
             }
             let offset = [origin[0] - x0 as f64, origin[1] - top as f64];
@@ -1049,36 +1047,53 @@ struct Band<'a> {
     matte: Option<&'a [effectcraft_raster::Px]>,
 }
 
-/// The runs of equal pixels of some rows, one after the other: a pixel of each.
-struct Runs<P>(Vec<P>);
+/// The colours of some rows. Where a pixel is made of that pixel alone, equal ones become equal
+/// ones, and each colour has to be worked out once: photos too have few to a band of rows.
+pub(crate) struct Colours<P> {
+    /// (some more than once: the places to look for one are few)
+    pub(crate) each: Vec<P>,
+    /// Which of them each pixel has.
+    of: Vec<u32>,
+}
 
-impl<P: Stored> Runs<P> {
-    /// `None`: they are too short to gain by it.
-    fn of(rows: &[P], stride: usize, cols: std::ops::Range<usize>) -> Option<Runs<P>> {
-        let most = rows.len() / stride * cols.len() / 2;
-        let mut runs = Vec::new();
+/// Places to look for a colour.
+const PLACES: usize = 1 << 14;
+
+impl<P: Stored> Colours<P> {
+    /// `None`: there are too many to gain by it.
+    pub(crate) fn of(rows: &[P], stride: usize, cols: std::ops::Range<usize>) -> Option<Colours<P>> {
+        let all = rows.len() / stride * cols.len();
+        let first = *rows.get(cols.start)?;
+        let bits = all.clamp(2, PLACES).next_power_of_two().ilog2();
+        // (each names a colour; the first one until it is used)
+        let mut places = vec![0u32; 1 << bits];
+        let (mut each, mut of) = (vec![first], Vec::with_capacity(all));
+        let (mut last, mut at) = (first, 0);
         for row in rows.chunks(stride) {
             for p in &row[cols.clone()] {
-                if runs.last().is_none_or(|last: &P| !last.same(*p)) {
-                    runs.push(*p);
+                if !last.same(*p) {
+                    last = *p;
+                    let place = &mut places[(p.mixed() >> (32 - bits)) as usize];
+                    if !each[*place as usize].same(*p) {
+                        *place = each.len() as u32;
+                        each.push(*p);
+                    }
+                    at = *place;
                 }
+                of.push(at);
             }
-            if runs.len() > most {
+            if of.len() >= all / 8 && each.len() > of.len() / 4 * 3 {
                 return None;
             }
         }
-        (!runs.is_empty()).then_some(Runs(runs))
+        Some(Colours { each, of })
     }
 
-    /// Put `new`, a pixel for each run, in the place of the rows' own.
-    fn spread(&self, new: &[P], rows: &mut [P], stride: usize, cols: std::ops::Range<usize>) {
-        let mut run = 0;
-        for row in rows.chunks_mut(stride) {
-            for p in &mut row[cols.clone()] {
-                if !self.0[run].same(*p) {
-                    run += 1;
-                }
-                *p = new[run];
+    /// Give the rows what `each` has become.
+    pub(crate) fn spread(&self, rows: &mut [P], stride: usize, cols: std::ops::Range<usize>) {
+        for (row, of) in rows.chunks_mut(stride).zip(self.of.chunks(cols.len())) {
+            for (p, at) in row[cols.clone()].iter_mut().zip(of) {
+                *p = self.each[*at as usize];
             }
         }
     }
