@@ -130,6 +130,9 @@ impl Corpus {
                     return Err("expected width, height, frame count, reference and decoded I420 paths");
                 };
                 let source = measure::Source::new(width, height, frames, reference)?;
+                if scene.ends_with("4k") && !source.is_uhd() {
+                    return Err("4k scene requires 3840x2160 frames");
+                }
                 if pair.source.as_ref().is_some_and(|old| old != &source) {
                     return Err("changed reference path, dimensions or frame count");
                 }

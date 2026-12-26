@@ -78,7 +78,11 @@ fn a_single_perceptual_regression_vetoes_equal_psnr_without_timing_claims() {
         for level in 0..6 {
             let q = f64::from(level);
             for route in [run.baseline, run.helper] {
-                let row = format!("{prefix}\t{route}\tverified\t{}\t{}\t128\t128\t2\tref\tdecoded", 100 << level, 2000 << level);
+                let size = if scene.ends_with("4k") { "3840\t2160" } else { "128\t128" };
+                let row = format!("{prefix}\t{route}\tverified\t{}\t{}\t{size}\t2\tref\tdecoded", 100 << level, 2000 << level);
+                if scene.ends_with("4k") {
+                    assert!(corpus.add_with(&run, &row.replace(size, "128\t128"), |_, _| panic!("false UHD admitted")).is_err());
+                }
                 corpus.add_with(&run, &row, |_, _| Ok(vec![30.0 + q, 32.0 + q, 34.0 + q, 80.0 + q, q - 2.0])).unwrap();
                 assert!(corpus.add_with(&run, &row.replace("ref", "other"), |_, _| panic!("changed input admitted")).is_err());
             }

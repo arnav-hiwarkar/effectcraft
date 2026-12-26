@@ -137,22 +137,21 @@ mod tests {
         assert!(compare(&a, &b, 0).is_ok());
         assert!(compare(&a, &b, 2).is_err());
     }
-}
 
-#[cfg(test)]
-#[test]
-fn signed_clipped_bd_rate_agrees_with_scipy() {
-    // Original synthetic ladders. SciPy 1.11.4 PchipInterpolator(q, log(bytes))
-    // integrated from -8 to 62, then 100 * expm1((candidate - base) / 70).
-    let points = |q: &[i32], r: &[u64]| -> Vec<Point> {
-        q.iter()
-            .zip(r)
-            .enumerate()
-            .map(|(i, (&score, &bytes))| Point { kbps: 100 + i as u32, bytes, quality: vec![30.0, 31.0, 32.0, 85.0, f64::from(score)], micros: None })
-            .collect()
-    };
-    let a = points(&[-12, 8, 21, 33, 49, 62], &[90, 170, 330, 540, 790, 1110]);
-    let b = points(&[-8, 7, 25, 31, 43, 56, 71], &[74, 155, 290, 410, 580, 855, 1390]);
-    let result = compare(&a, &b, 4).unwrap();
-    assert!((100.0 * result.log_rate.exp_m1() + 15.187718995202552).abs() < 1e-10);
+    #[test]
+    fn signed_clipped_bd_rate_agrees_with_scipy() {
+        // Original synthetic ladders. SciPy 1.11.4 PchipInterpolator(q, log(bytes))
+        // integrated from -8 to 62, then 100 * expm1((candidate - base) / 70).
+        let points = |q: &[i32], r: &[u64]| -> Vec<Point> {
+            q.iter()
+                .zip(r)
+                .enumerate()
+                .map(|(i, (&score, &bytes))| Point { kbps: 100 + i as u32, bytes, quality: vec![30.0, 31.0, 32.0, 85.0, f64::from(score)], micros: None })
+                .collect()
+        };
+        let a = points(&[-12, 8, 21, 33, 49, 62], &[90, 170, 330, 540, 790, 1110]);
+        let b = points(&[-8, 7, 25, 31, 43, 56, 71], &[74, 155, 290, 410, 580, 855, 1390]);
+        let result = compare(&a, &b, 4).unwrap();
+        assert!((100.0 * result.log_rate.exp_m1() + 15.187718995202552).abs() < 1e-10);
+    }
 }

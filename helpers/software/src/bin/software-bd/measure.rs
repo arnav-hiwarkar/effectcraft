@@ -22,6 +22,10 @@ impl Source {
         Ok(Self { width, height, frames, reference: reference.into() })
     }
 
+    pub fn is_uhd(&self) -> bool {
+        (self.width, self.height) == (3840, 2160)
+    }
+
     fn sizes(&self) -> io::Result<([u64; 3], u64)> {
         let y = u64::from(self.width) * u64::from(self.height);
         let total = y.checked_add(y / 2).and_then(|n| n.checked_mul(self.frames.into())).ok_or_else(|| invalid("clip too large"))?;
@@ -61,8 +65,7 @@ fn vmaf(csv: impl BufRead, frames: u32) -> io::Result<f64> {
     let mut sum = 0.0;
     for frame in 0..frames {
         let line = lines.next().ok_or_else(|| invalid("short VMAF log"))??;
-        let mut values = line.split(',').map(str::trim);
-        if values.next().and_then(|s| s.parse::<u32>().ok()) != Some(frame) {
+        if line.split(',').next().map(str::trim).and_then(|s| s.parse::<u32>().ok()) != Some(frame) {
             return Err(invalid("misaligned VMAF frame"));
         }
         let value = line.split(',').nth(col).and_then(|s| s.trim().parse::<f64>().ok()).filter(|x| (0.0..=100.0).contains(x));
