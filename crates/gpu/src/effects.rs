@@ -689,6 +689,41 @@ fn grade_params(id: &str, ctx: &EffectCtx) -> Option<Params> {
             p.f[1] = rgb(ctx.params.color("white"));
             p.f[0][3] = f("amount") as f32 / 100.0;
         }
+        "ec.color.brightnesscontrast" => {
+            let br = f("brightness") as f32 / 100.0;
+            let ct = f("contrast") as f32 / 100.0;
+            let k = if ct >= 0.0 { 1.0 / (1.0 - ct * 0.99) } else { 1.0 + ct };
+            let legacy = ctx.params.b("useLegacy");
+            // Mode: 0 = identity, 1 = legacy linear, 2 = tone curves (see `bc_modern`).
+            let mode = if br == 0.0 && ct == 0.0 {
+                0
+            } else if legacy {
+                1
+            } else {
+                2
+            };
+            p.u[0] = [2, mode, 0, 0];
+            p.f[0] = [br, k, ct, 0.0];
+        }
+        "ec.color.huesaturation" => {
+            // Colour ranges use the dedicated tone kernel.
+            if !effectcraft_effects::huesat_ranges_identity(ctx) {
+                return None;
+            }
+            p.u[0] = [3, ctx.params.b("colorize") as u32, 0, 0];
+            p.f[0] = [f("hue") as f32 / 360.0, f("saturation") as f32 / 100.0, f("lightness") as f32 / 100.0, 0.0];
+            p.f[1] = [f("colorizeHue") as f32 / 360.0, f("colorizeSaturation") as f32 / 100.0, f("colorizeLightness") as f32 / 100.0, 0.0];
+        }
+        "ec.color.levels" => {
+            // Per-channel controls use the dedicated tone kernel.
+            if !effectcraft_effects::levels_channels_identity(ctx) {
+                return None;
+            }
+            let (clip_b, clip_w) = effectcraft_effects::levels_clip(ctx);
+            p.u[0] = [4, clip_b as u32 | ((clip_w as u32) << 1), 0, 0];
+            p.f[0] = [f("inBlack") as f32, f("inWhite") as f32, f("gamma").max(0.01) as f32, f("outBlack") as f32];
+            p.f[1][0] = f("outWhite") as f32;
+        }
         "ec.channel.invert" => {
             // The shader does the RGB channels and Alpha; HLS / YIQ use the tone kernel.
             let ch = match ctx.params.e("channel") {
@@ -710,74 +745,51 @@ fn grade_params(id: &str, ctx: &EffectCtx) -> Option<Params> {
     Some(p)
 }
 
-/// Up to five grades in one uniform block. Each pixel keeps the intermediate
-/// premultiplied result in registers, including the depth rounding at every
-/// boundary. Other modes and unavailable pipelines use the normal dispatch.
+/// Eleven parameter vectors and a depth vector fit in the ordinary uniform.
+/// Invert and Brightness/Contrast read one vector each. The other grades use
+/// two. A missing pipeline still falls back to the individual operations.
 fn grade_chain(e: &mut Enc, steps: &[FxStep], src: &GpuImage, levels: Option<f32>) -> Option<(usize, GpuImage)> {
     if steps.len() < 2 {
         return None;
     }
     let mut p = Params::default();
-    let mut count = 0;
-    for (i, step) in steps.iter().take(5).enumerate() {
+    let depth = p.f.len() - 1;
+    let (mut slot, mut count, mut consumed) = (0_usize, 0_usize, 0_usize);
+    for step in steps {
+        // After a grade the pixel has already been rounded to project depth.
+        // A leading control may still need to round an off-grid input.
+        if count > 0 && step.spec.id.starts_with("ec.control.") {
+            consumed += 1;
+            continue;
+        }
         let Some(grade) = grade_params(step.spec.id, &step.ctx) else { break };
-        if !effectcraft_effects::catalog::gpu_supported(step.spec.id, &step.ctx) {
+        let [op, mode, ..] = grade.u[0];
+        let slots = if matches!(op, 2 | 6) { 1 } else { 2 };
+        if slot + slots > depth || !effectcraft_effects::catalog::gpu_supported(step.spec.id, &step.ctx) {
             break;
         }
-        p.u[1 + i / 4][i % 4] = grade.u[0][0] | (grade.u[0][1] << 8);
-        p.f[2 * i] = grade.f[0];
-        p.f[2 * i + 1] = grade.f[1];
+        p.u[1 + count / 4][count % 4] = op | (mode << 8) | ((slot as u32) << 16);
+        p.f[slot..slot + slots].copy_from_slice(&grade.f[..slots]);
+        slot += slots;
         count += 1;
+        consumed += 1;
     }
     if count < 2 || !e.g.has_kernel("grade_chain") {
         return None;
     }
     p.u[0][0] = count as u32;
-    p.f[10] = [levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0, 0.0];
+    p.f[depth] = [levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0, 0.0];
     let mut out = kernel(e, "grade_chain", &p, src, None, None);
     out.levels = levels;
-    Some((count, out))
+    Some((consumed, out))
 }
 
 fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, levels: Option<f32>) -> Option<GBuf> {
     let f = |k: &str| ctx.params.f(k);
     let mut p = Params::default();
     match id {
-        "ec.color.tint" | "ec.channel.invert" | "ec.generate.fill" => p = grade_params(id, ctx)?,
-        "ec.color.brightnesscontrast" => {
-            let br = f("brightness") as f32 / 100.0;
-            let ct = f("contrast") as f32 / 100.0;
-            let k = if ct >= 0.0 { 1.0 / (1.0 - ct * 0.99) } else { 1.0 + ct };
-            let legacy = ctx.params.b("useLegacy");
-            // Mode: 0 = identity, 1 = legacy linear, 2 = tone curves (see `bc_modern`).
-            let mode = if br == 0.0 && ct == 0.0 {
-                0
-            } else if legacy {
-                1
-            } else {
-                2
-            };
-            p.u[0] = [2, mode, 0, 0];
-            p.f[0] = [br, k, ct, 0.0];
-        }
-        "ec.color.huesaturation" => {
-            // Colour ranges (Channel Control) render on the CPU.
-            if !effectcraft_effects::huesat_ranges_identity(ctx) {
-                return None;
-            }
-            p.u[0] = [3, ctx.params.b("colorize") as u32, 0, 0];
-            p.f[0] = [f("hue") as f32 / 360.0, f("saturation") as f32 / 100.0, f("lightness") as f32 / 100.0, 0.0];
-            p.f[1] = [f("colorizeHue") as f32 / 360.0, f("colorizeSaturation") as f32 / 100.0, f("colorizeLightness") as f32 / 100.0, 0.0];
-        }
-        "ec.color.levels" => {
-            // Red / Green / Blue / Alpha controls render on the CPU.
-            if !effectcraft_effects::levels_channels_identity(ctx) {
-                return None;
-            }
-            let (clip_b, clip_w) = effectcraft_effects::levels_clip(ctx);
-            p.u[0] = [4, clip_b as u32, clip_w as u32, 0];
-            p.f[0] = [f("inBlack") as f32, f("inWhite") as f32, f("gamma").max(0.01) as f32, f("outBlack") as f32];
-            p.f[1][0] = f("outWhite") as f32;
+        "ec.color.tint" | "ec.channel.invert" | "ec.generate.fill" | "ec.color.brightnesscontrast" | "ec.color.huesaturation" | "ec.color.levels" => {
+            p = grade_params(id, ctx)?;
         }
         "ec.color.exposure" => {
             let s = effectcraft_effects::exposure_settings(ctx);

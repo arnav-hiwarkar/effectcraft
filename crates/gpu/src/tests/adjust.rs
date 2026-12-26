@@ -138,8 +138,8 @@ fn composite_reads_the_original_adjustment_input_on_gpu() {
     }
 }
 
-/// An odd alpha image and enough operations to cross the uniform block
-/// boundary. Removing just the fused kernel exercises the original fallback.
+/// An odd alpha image and mixed-width grades. Removing just the fused
+/// kernel exercises the original fallback.
 #[test]
 fn resident_grades_match_single_passes_and_cpu() {
     use crate::tests::{diff, tolerance};
@@ -181,6 +181,56 @@ fn resident_grades_match_single_passes_and_cpu() {
             d.quantized = depth != BitDepth::Bpc32;
             check(&format!("resident grades {depth:?}"), Some(d), 0.0);
         }
+    }
+}
+
+/// Exercise the movie caller, not just a standalone effect target. With
+/// individual grades disabled a fusion miss would force a float readback.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn mixed_grade_blocks_reach_the_movie_sink_without_a_float_download() {
+    use effectcraft_render::{Accelerator, MovieBytes, MoviePack};
+
+    let Some(g) = gpu() else { return };
+    let fused = crate::Gpu::from_context(g.ctx.without_kernel("pointwise"));
+    let separate = crate::Gpu::from_context(g.ctx.without_kernel("grade_chain"));
+    let mut stack = Vec::new();
+    // Fill every tag row. A control in the middle has no parameter slot.
+    for i in 0..11 {
+        if i == 5 {
+            stack.push(("ec.control.slider", vec![]));
+        }
+        let brightness = if i % 2 == 0 { 3.0 } else { -2.0 };
+        stack.push(("ec.color.brightnesscontrast", vec![("brightness", n(brightness)), ("useLegacy", Value::Bool(i != 2))]));
+    }
+    stack.push(("ec.color.huesaturation", vec![("hue", n(17.0)), ("lightness", n(-12.0))]));
+    for (black, white) in [(0, 1), (1, 0)] {
+        stack.push((
+            "ec.color.levels",
+            vec![("inBlack", n(0.1)), ("inWhite", n(0.85)), ("clipToOutputBlack", Value::Enum(black)), ("clipToOutputWhite", Value::Enum(white))],
+        ));
+    }
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        let s = adjustment_scene(depth, &stack, true);
+        let render = |gpu: &crate::Gpu| {
+            let r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() }).with_accel(Some(gpu));
+            let to = MoviePack::Over([0.13, 0.21, 0.49]);
+            let Some(MovieBytes::Rgba(bytes)) = gpu.comp_frame_movie8(&r, s.cid, Tick::ZERO, to, depth != BitDepth::Bpc8) else {
+                panic!("movie draw declined at {depth:?}");
+            };
+            bytes
+        };
+        let expected = render(&separate);
+        let actual = if fused.ctx.has_kernel("grade_chain") {
+            let before = fused.ctx.transfer_stats();
+            let bytes = render(&fused);
+            assert_eq!(fused.ctx.transfer_stats().float_payload, before.float_payload);
+            bytes
+        } else {
+            render(g)
+        };
+        assert_eq!(actual.len(), expected.len());
+        assert!(actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1), "{depth:?}");
     }
 }
 

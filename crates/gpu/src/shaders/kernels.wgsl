@@ -738,7 +738,7 @@ fn straight(px: vec4<f32>) -> vec3<f32> {
     return unpremul_rgb(px.xyz, px.w);
 }
 
-// Tint, Invert and unmasked Fill share the same math in both entry points.
+// The individual and fused entry points share all grade math.
 fn grade_pixel(input_pixel: vec4<f32>, op: u32, mode: u32, lo: vec4<f32>, hi: vec4<f32>) -> vec4<f32> {
     var px = input_pixel;
     let a = px.w;
@@ -753,6 +753,103 @@ fn grade_pixel(input_pixel: vec4<f32>, op: u32, mode: u32, lo: vec4<f32>, hi: ve
                 let wht = hi.xyz;
                 let t = blk + (wht - blk) * l;
                 px = vec4<f32>(mix3(c, t, lo.w) * a, a);
+            }
+        }
+        case 2u: {
+            if (a > 0.0) {
+                let c = straight(px);
+                let br = lo.x;
+                let k = lo.y;
+                let ct = lo.z;
+                if (mode == 1u) {
+                    px = vec4<f32>(max((c + br - 0.5) * k + 0.5, vec3<f32>(0.0)) * a, a);
+                } else if (mode == 2u) {
+                    // Brightness & Contrast tone curves (effects crate bc_modern, AE-fitted #681).
+                    var o = array<f32, 3>(c.x, c.y, c.z);
+                    // Negative settings invert the positive curves (reciprocal exponents).
+                    var g = max(1.0 + 0.53 * abs(ct), 0.05);
+                    if (ct < 0.0) {
+                        g = 1.0 / g;
+                    }
+                    var e = exp2(1.24 * abs(br));
+                    if (br < 0.0) {
+                        e = 1.0 / e;
+                    }
+                    for (var i = 0; i < 3; i++) {
+                        if (c[i] < 1.0) {
+                            var v = max(c[i], 0.0);
+                            if (br != 0.0) {
+                                v = 1.0 - powz(1.0 - v, e);
+                            }
+                            if (ct != 0.0) {
+                                if (v < 0.5) {
+                                    v = 0.5 * powz(2.0 * v, g);
+                                } else {
+                                    v = 1.0 - 0.5 * powz(max(2.0 - 2.0 * v, 0.0), g);
+                                }
+                            }
+                            o[i] = v;
+                        }
+                    }
+                    px = vec4<f32>(vec3<f32>(o[0], o[1], o[2]) * a, a);
+                }
+            }
+        }
+        case 3u: {
+            if (a > 0.0) {
+                let c = straight(px);
+                let hsl = rgb_to_hsl(c);
+                var h = hsl.x;
+                var s = hsl.y;
+                var l = hsl.z;
+                if (mode != 0u) {
+                    let cl = hi.z;
+                    var k = l;
+                    if (cl > 0.0) {
+                        k = 1.0 - l;
+                    }
+                    h = hi.x;
+                    s = hi.y;
+                    l = clamp(l + cl * k, 0.0, 1.0);
+                } else {
+                    let hue = lo.x;
+                    let sat = lo.y;
+                    let light = lo.z;
+                    var s2: f32;
+                    if (sat >= 0.0) {
+                        s2 = s + (1.0 - s) * sat * min(s, 1.0);
+                    } else {
+                        s2 = s * (1.0 + sat);
+                    }
+                    var l2: f32;
+                    if (light >= 0.0) {
+                        l2 = l + (1.0 - l) * light;
+                    } else {
+                        l2 = l * (1.0 + light);
+                    }
+                    h = fract_euclid(h + hue);
+                    s = clamp(s2, 0.0, 1.0);
+                    l = l2;
+                }
+                px = vec4<f32>(hsl_to_rgb(h, s, l) * a, a);
+            }
+        }
+        case 4u: {
+            if (a > 0.0) {
+                let c = straight(px);
+                let ib = lo.x;
+                let iw = lo.y;
+                let g = lo.z;
+                let ob = lo.w;
+                let ow = hi.x;
+                var o = array<f32, 3>(0.0, 0.0, 0.0);
+                for (var i = 0; i < 3; i++) {
+                    // Levels saturates its own infinite inputs after clipping and gamma (as in
+                    // fx_tone's Levels), so pass an infinity through rather than unpremul_rgb's F32_MAX.
+                    let v = select(c[i], px[i], levels_is_inf(px[i]));
+                    o[i] = levels_level(v, ib, iw, g, ob, ow, (mode & 1u) != 0u, (mode & 2u) != 0u);
+                }
+                px = vec4<f32>(vec3<f32>(o[0], o[1], o[2]) * a, a);
             }
         }
         case 6u: {
@@ -800,7 +897,7 @@ fn grade_pixel(input_pixel: vec4<f32>, op: u32, mode: u32, lo: vec4<f32>, hi: ve
 //  1 Tint            f[0] = (black, amount), f[1] = white
 //  2 Bright/Contrast f[0] = (brightness, k)
 //  3 Hue/Saturation  u[0].y = colorize; f[0] = (hue, sat, light); f[1] = (ch, cs, cl)
-//  4 Levels          f[0] = (ib, iw, g, ob); f[1] = (ow); u[0].y = clip
+//  4 Levels          f[0] = (ib, iw, g, ob); f[1] = (ow); u[0].y = black and white clip bits
 //  5 Exposure        f[0] = (e, offset, gamma)
 //  6 Invert          u[0].y = channel; f[0].x = blend
 //  7 Fill            f[0] = colour; f[1] = (opacity); u[0].y = invert
@@ -822,105 +919,8 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
     let a = px.w;
     let op = P.u[0].x;
     switch op {
-        case 1u, 6u, 7u: {
+        case 1u, 2u, 3u, 4u, 6u, 7u: {
             px = grade_pixel(px, op, P.u[0].y, P.f[0], P.f[1]);
-        }
-        case 2u: {
-            if (a > 0.0) {
-                let c = straight(px);
-                let br = P.f[0].x;
-                let k = P.f[0].y;
-                let ct = P.f[0].z;
-                if (P.u[0].y == 1u) {
-                    px = vec4<f32>(max((c + br - 0.5) * k + 0.5, vec3<f32>(0.0)) * a, a);
-                } else if (P.u[0].y == 2u) {
-                    // Brightness & Contrast tone curves (effects crate bc_modern, AE-fitted #681).
-                    var o = array<f32, 3>(c.x, c.y, c.z);
-                    // Negative settings invert the positive curves (reciprocal exponents).
-                    var g = max(1.0 + 0.53 * abs(ct), 0.05);
-                    if (ct < 0.0) {
-                        g = 1.0 / g;
-                    }
-                    var e = exp2(1.24 * abs(br));
-                    if (br < 0.0) {
-                        e = 1.0 / e;
-                    }
-                    for (var i = 0; i < 3; i++) {
-                        if (c[i] < 1.0) {
-                            var v = max(c[i], 0.0);
-                            if (br != 0.0) {
-                                v = 1.0 - powz(1.0 - v, e);
-                            }
-                            if (ct != 0.0) {
-                                if (v < 0.5) {
-                                    v = 0.5 * powz(2.0 * v, g);
-                                } else {
-                                    v = 1.0 - 0.5 * powz(max(2.0 - 2.0 * v, 0.0), g);
-                                }
-                            }
-                            o[i] = v;
-                        }
-                    }
-                    px = vec4<f32>(vec3<f32>(o[0], o[1], o[2]) * a, a);
-                }
-            }
-        }
-        case 3u: {
-            if (a > 0.0) {
-                let c = straight(px);
-                let hsl = rgb_to_hsl(c);
-                var h = hsl.x;
-                var s = hsl.y;
-                var l = hsl.z;
-                if (P.u[0].y != 0u) {
-                    let cl = P.f[1].z;
-                    var k = l;
-                    if (cl > 0.0) {
-                        k = 1.0 - l;
-                    }
-                    h = P.f[1].x;
-                    s = P.f[1].y;
-                    l = clamp(l + cl * k, 0.0, 1.0);
-                } else {
-                    let hue = P.f[0].x;
-                    let sat = P.f[0].y;
-                    let light = P.f[0].z;
-                    var s2: f32;
-                    if (sat >= 0.0) {
-                        s2 = s + (1.0 - s) * sat * min(s, 1.0);
-                    } else {
-                        s2 = s * (1.0 + sat);
-                    }
-                    var l2: f32;
-                    if (light >= 0.0) {
-                        l2 = l + (1.0 - l) * light;
-                    } else {
-                        l2 = l * (1.0 + light);
-                    }
-                    h = fract_euclid(h + hue);
-                    s = clamp(s2, 0.0, 1.0);
-                    l = l2;
-                }
-                px = vec4<f32>(hsl_to_rgb(h, s, l) * a, a);
-            }
-        }
-        case 4u: {
-            if (a > 0.0) {
-                let c = straight(px);
-                let ib = P.f[0].x;
-                let iw = P.f[0].y;
-                let g = P.f[0].z;
-                let ob = P.f[0].w;
-                let ow = P.f[1].x;
-                var o = array<f32, 3>(0.0, 0.0, 0.0);
-                for (var i = 0; i < 3; i++) {
-                    // Levels saturates its own infinite inputs after clipping and gamma (as in
-                    // fx_tone's Levels), so pass an infinity through rather than unpremul_rgb's F32_MAX.
-                    let v = select(c[i], px[i], levels_is_inf(px[i]));
-                    o[i] = levels_level(v, ib, iw, g, ob, ow, P.u[0].y != 0u, P.u[0].z != 0u);
-                }
-                px = vec4<f32>(vec3<f32>(o[0], o[1], o[2]) * a, a);
-            }
         }
         case 5u: {
             if (a > 0.0) {
