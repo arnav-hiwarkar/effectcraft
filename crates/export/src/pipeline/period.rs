@@ -115,7 +115,20 @@ enum Unit {
     Gop,
 }
 
-fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Option<u64> {
+// The splice dictionary compares every layer of every candidate
+// group, including hidden matte sources. Their activity and position are
+// sampled at each tick. The same solid and transform checks apply to both
+// layers, ruling out shutter samples, animated opacity and external reads.
+fn hidden_alpha(comp: &Comp, matte: effectcraft_project::TrackMatte) -> bool {
+    if matte.kind != effectcraft_project::MatteKind::Alpha {
+        return false;
+    }
+    let mut sources = comp.layers.iter().filter(|layer| layer.id == matte.layer);
+    let Some(source) = sources.next() else { return false };
+    sources.next().is_none() && !source.switches.video && source.track_matte.is_none()
+}
+
+fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool) -> Option<u64> {
     let k = u64::from(keyint);
     if k == 0 || k > MAX_SEED.min(total / 2) || total > MAX_FRAMES || !running(job) {
         return None;
@@ -127,7 +140,7 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Opti
         || comp.essential.is_some()
         || !(1..=MAX_LAYERS).contains(&comp.layers.len())
         || !comp.layers.iter().all(|layer| solid(job, layer) && position(layer).is_some())
-        || !job.gop_hold_source(comp)
+        || !job.gop_sources(comp, |matte| splice && hidden_alpha(comp, matte))
     {
         return None;
     }
@@ -138,7 +151,7 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Opti
 /// Independent images need just the shortest period, without a packet index.
 /// Scratch space belongs to the caller's reservation and is freed before capture.
 pub(crate) fn image_period(job: &Cx<'_>, comp: &Comp, total: u64, mut room: usize) -> Option<u64> {
-    let interval = eligible_interval(job, comp, total, 1)?;
+    let interval = eligible_interval(job, comp, total, 1, false)?;
     let period = seed_frames(job, comp, total, interval, Unit::Image, &mut room)?;
     running(job).then_some(period)
 }
@@ -219,7 +232,7 @@ fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: 
 /// An ordered list of complete groups to replay. Gaps (including any short tail)
 /// are made normally. No entry can name a picture in a future fresh run.
 pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool, mut room: usize) -> Option<Vec<Hit>> {
-    let Some(k) = eligible_interval(job, comp, total, keyint) else {
+    let Some(k) = eligible_interval(job, comp, total, keyint, splice) else {
         return if splice { certified_runs(job, comp, total, keyint, room) } else { None };
     };
     let mut hits = storage::<Hit>((total / k) as usize, &mut room)?;

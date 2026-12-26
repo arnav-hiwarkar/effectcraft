@@ -2354,6 +2354,10 @@ impl<'a> Cx<'a> {
     /// Keep this experiment to generated 2D artwork. In particular no file reads to repeat or
     /// attribute to another frame, temporal effects, shutter samples or expression evaluation.
     fn gop_hold_source(&self, comp: &Comp) -> bool {
+        self.gop_sources(comp, |_| false)
+    }
+
+    fn gop_sources(&self, comp: &Comp, matte_known: impl Fn(effectcraft_project::TrackMatte) -> bool) -> bool {
         use effectcraft_project::{AutoOrient, FrameBlend, GroupKind, ItemKind, LayerSource, Node};
         // (the caller checks that the CPU draws: an attached GPU does not matter)
         self.allows_builtin_replay()
@@ -2371,7 +2375,7 @@ impl<'a> Cx<'a> {
                 generated
                     && !layer.is_3d()
                     && !layer.switches.adjustment
-                    && layer.track_matte.is_none()
+                    && layer.track_matte.is_none_or(&matte_known)
                     && layer.parent.is_none()
                     && layer.auto_orient == AutoOrient::Off
                     && !layer.switches.motion_blur

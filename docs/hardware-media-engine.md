@@ -60,8 +60,11 @@ handles audio, track setup and staged publication. The receipt retains the refus
 distinguishes partial and complete cache hits.
 
 On a cold constant-quality HEVC fallback, the existing `EFFECTCRAFT_SPLICE_REPLAY=1`
-option can reuse equal groups of generated solids in the same CPU export. The packet
-planner still checks the input proof, rate mode and closed samples. An earlier disk hit
+option can reuse equal groups of generated solids in the same CPU export. This includes
+a hidden solid used directly as an alpha matte. Every sample in the group must match
+the source group in layer activity and position, including the hidden matte. The proof
+excludes shutter sampling, expressions, adjustments and nested mattes. The packet
+planner still checks the rate mode and closed samples. An earlier disk hit
 takes precedence. The receipt counts packets muxed from this movie separately from
 frames loaded from disk. Warm and cold wall time remain unmeasured.
 

@@ -716,6 +716,70 @@ fn declined_hevc_can_replay_a_cold_hold_then_use_disk_history() {
 }
 
 #[test]
+fn a_hidden_alpha_matte_pulse_interrupts_fallback_replay() {
+    use effectcraft_project::{MatteKind, TrackMatte};
+
+    let name = "a_hidden_alpha_matte_pulse_interrupts_fallback_replay";
+    let env = [
+        ("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0"),
+        ("EFFECTCRAFT_TESSERA_REPEATS", "0"),
+        ("EFFECTCRAFT_SPLICE_REPLAY", "1"),
+    ];
+    isolated(name, None, &env, || {
+        let (dir, path) = earlier();
+        let (mut project, comp) = project();
+        let scene = project.comp_mut(comp).unwrap();
+        scene.layers.truncate(2);
+        let rate = scene.frame_rate;
+        scene.layers[0].switches.video = false;
+        scene.layers[0].in_point = rate.tick_of(37);
+        scene.layers[0].out_point = rate.tick_of(38);
+        let matte = scene.layers[0].id;
+        scene.layers[1].in_point = rate.tick_of(0);
+        scene.layers[1].track_matte = Some(TrackMatte { layer: matte, kind: MatteKind::Alpha });
+        let mut om = module(OutputFormat::Hevc);
+        om.keyframe_interval = 5;
+        om.codec.rate_control = RateControlMode::Quality;
+        let run = |project: &Project, name: &str, progress: &mut dyn FnMut(u64) -> bool| {
+            let cache = DiskCache::open(dir.path().join(name), 1 << 26).unwrap();
+            let mut provider = helper("ok");
+            provider.fallback_history = true;
+            export_with_cache(&HardwareExporter::new(provider), &om, &path, None, progress, (project, comp), Some(&cache))
+        };
+        // Stop on the first replayed sample, with the destination already present.
+        let mut last = 0;
+        let result = run(&project, "cancel", &mut |done| {
+            last = done;
+            done <= u64::from(om.keyframe_interval)
+        });
+        assert_eq!(last, u64::from(om.keyframe_interval) + 1);
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert_eq!(std::fs::read(&path).unwrap(), EARLIER);
+
+        let fresh = |project: &Project| {
+            export_with_cache(&FileExporter::default(), &om, &path, None, &mut |_| true, (project, comp), None).unwrap();
+            std::fs::read(&path).unwrap()
+        };
+        let mut absent = project.clone();
+        absent.comp_mut(comp).unwrap().layers[0].out_point = rate.tick_of(37);
+        let reference = fresh(&project);
+        assert!(reference != fresh(&absent), "the one-frame matte must affect the movie");
+        let timing = run(&project, "pulse", &mut |_| true).unwrap().timing.unwrap();
+        assert!(std::fs::read(&path).unwrap() == reference);
+        // One group supplies the blank and one contains the isolated pulse.
+        let replay = timing.packet_replay.unwrap();
+        assert_eq!(replay.muxed_frames, FRAMES - 2 * u64::from(om.keyframe_interval));
+        assert!(replay.first_miss.is_none());
+
+        // A shutter may sample a different matte state between ticks.
+        let scene = project.comp_mut(comp).unwrap();
+        scene.enable_motion_blur = true;
+        scene.layers[0].switches.motion_blur = true;
+        assert!(run(&project, "blur", &mut |_| true).unwrap().timing.unwrap().packet_replay.is_none());
+    });
+}
+
+#[test]
 fn incompatible_module_never_starts_the_helper() {
     let (dir, path) = earlier();
     let exporter = HardwareExporter::new(VideoHelperEncoder::new(|| panic!("incompatible request reached the helper")));
