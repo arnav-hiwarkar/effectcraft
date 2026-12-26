@@ -3,6 +3,9 @@
 
 pub mod surface;
 
+#[cfg(test)]
+mod tests;
+
 use rayon::prelude::*;
 
 /// `v / 255` for every 8-bit `v` (the same values as dividing).
@@ -31,9 +34,24 @@ pub const BLOCK: usize = 16;
 /// Cr differences (-0.5 to 0.5).
 #[inline(always)]
 pub fn luma_chroma<T, const N: usize>(rgba: &[[u8; 4]; N], luma: &mut [T; N], code: impl Fn(f32) -> T) -> [[f32; N]; 2] {
+    matrix(rgba, luma, code, |x| UNIT8[x as usize])
+}
+
+// Split 1/255 into an exact leading term and a small residual. A single
+// rounded reciprocal changes some half codes. The split matches division
+// for every byte and lets SIMD lanes normalize without indexed loads.
+#[cfg(any(test, target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+fn unit(x: u8) -> f32 {
+    let t = f32::from(x) * (1.0 / 256.0);
+    t.mul_add(1.0 / 255.0, t)
+}
+
+#[inline(always)]
+fn matrix<T, const N: usize>(rgba: &[[u8; 4]; N], luma: &mut [T; N], code: impl Fn(f32) -> T, normalize: impl Fn(u8) -> f32) -> [[f32; N]; 2] {
     let (mut r, mut g, mut b) = ([0.0; N], [0.0; N], [0.0; N]);
     for i in 0..N {
-        [r[i], g[i], b[i]] = [UNIT8[rgba[i][0] as usize], UNIT8[rgba[i][1] as usize], UNIT8[rgba[i][2] as usize]];
+        [r[i], g[i], b[i]] = [normalize(rgba[i][0]), normalize(rgba[i][1]), normalize(rgba[i][2])];
     }
     let mut chroma = [[0.0; N]; 2];
     for i in 0..N {
@@ -74,23 +92,57 @@ pub fn rgba_to_yuv420_pair(rgba: &[u8], y: &mut [u8], stride: usize, u: &mut [u8
 
 fn row_pair<T>(rgba: &[u8], y: &mut [T], stride: usize, u: &mut [T], v: &mut [T], quantize: impl Fn(f32) -> T) {
     let pixels = rgba.as_chunks::<4>().0;
-    let w = pixels.len() / 2;
-    let (top, bottom) = pixels.split_at(w);
+    let (top, bottom) = pixels.split_at(pixels.len() / 2);
     let (yt, yb) = y.split_at_mut(stride);
-    let (yt, yb) = (&mut yt[..w], &mut yb[..w]);
-    let whole = w / BLOCK * BLOCK;
-    rows::<T, BLOCK>([&top[..whole], &bottom[..whole]], [&mut yt[..whole], &mut yb[..whole]], [&mut u[..whole / 2], &mut v[..whole / 2]], &quantize);
-    rows::<T, 2>([&top[whole..], &bottom[whole..]], [&mut yt[whole..], &mut yb[whole..]], [&mut u[whole / 2..], &mut v[whole / 2..]], &quantize);
+    complete_cells([top, bottom], [yt, yb], [u, v], &quantize);
+}
+
+fn complete_cells<T>([top, bottom]: [&[[u8; 4]]; 2], [yt, yb]: [&mut [T]; 2], [u, v]: [&mut [T]; 2], quantize: &impl Fn(f32) -> T) {
+    let whole = top.len() / BLOCK * BLOCK;
+    if whole != 0 {
+        let src = [&top[..whole], &bottom[..whole]];
+        let dst = [&mut yt[..whole], &mut yb[..whole]];
+        let uv = [&mut u[..whole / 2], &mut v[..whole / 2]];
+        blocks(src, dst, uv, quantize);
+    }
+    let tail = [&top[whole..], &bottom[whole..]];
+    let dst = [&mut yt[whole..], &mut yb[whole..]];
+    rows::<T, 2>(tail, dst, [&mut u[whole / 2..], &mut v[whole / 2..]], quantize, |x| UNIT8[x as usize]);
+}
+
+#[inline]
+fn blocks<T>(src: [&[[u8; 4]]; 2], dst: [&mut [T]; 2], uv: [&mut [T]; 2], quantize: &impl Fn(f32) -> T) {
+    // Pulp caches detection and enters a target-feature function once for
+    // the entire run. Only loops inlined inside that boundary use AVX2/NEON.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let arch = pulp::Arch::new();
+        if !matches!(arch, pulp::Arch::Scalar) {
+            // One vector of chroma per block, two vectors of luma per row.
+            const WIDTH: usize = if cfg!(target_arch = "aarch64") { BLOCK / 2 } else { BLOCK };
+            return arch.dispatch(
+                #[inline(always)]
+                || rows::<T, WIDTH>(src, dst, uv, quantize, unit),
+            );
+        }
+    }
+    rows::<T, BLOCK>(src, dst, uv, quantize, |x| UNIT8[x as usize]);
 }
 
 /// [`yuv420_row_pair`] in blocks of `N` pixels (even).
 #[inline(always)]
-fn rows<T, const N: usize>([top, bottom]: [&[[u8; 4]]; 2], [yt, yb]: [&mut [T]; 2], [u, v]: [&mut [T]; 2], quantize: &impl Fn(f32) -> T) {
+fn rows<T, const N: usize>(
+    [top, bottom]: [&[[u8; 4]]; 2],
+    [yt, yb]: [&mut [T]; 2],
+    [u, v]: [&mut [T]; 2],
+    quantize: &impl Fn(f32) -> T,
+    normalize: impl Fn(u8) -> f32 + Copy,
+) {
     let src = top.as_chunks::<N>().0.iter().zip(bottom.as_chunks::<N>().0);
     let luma = yt.as_chunks_mut::<N>().0.iter_mut().zip(yb.as_chunks_mut::<N>().0);
     for (((a, b), (ya, yb)), (u, v)) in src.zip(luma).zip(u.chunks_exact_mut(N / 2).zip(v.chunks_exact_mut(N / 2))) {
         let code = |l| quantize(16.0 + 219.0 * l);
-        let (a, b) = (luma_chroma(a, ya, code), luma_chroma(b, yb, code));
+        let (a, b) = (matrix(a, ya, code, normalize), matrix(b, yb, code, normalize));
         chroma(&a[0], &b[0], u, quantize);
         chroma(&a[1], &b[1], v, quantize);
     }
@@ -98,74 +150,59 @@ fn rows<T, const N: usize>([top, bottom]: [&[[u8; 4]]; 2], [yt, yb]: [&mut [T]; 
 
 /// BT.709 limited-range 8-bit 4:2:0 from RGBA8 (2×2 chroma average; alpha ignored).
 pub fn rgba_to_yuv420(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut Vec<u8>, v: &mut Vec<u8>) {
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    // Limited-range codes are in 16..=240. Here adding half then truncating
-    // is exact for rounding, unlike for arbitrary inputs below 1.
-    let code = |v: f32| (v + 0.5).clamp(1.0, 254.0) as u8;
-    y.resize(w * h, 0);
-    u.resize(cw * ch, 0);
-    v.resize(cw * ch, 0);
-    y.par_chunks_mut(w * 2).zip(u.par_chunks_mut(cw).zip(v.par_chunks_mut(cw))).enumerate().for_each(|(cy, (yr, (ur, vr)))| {
-        if w.is_multiple_of(2) && h.is_multiple_of(2) {
-            rgba_to_yuv420_pair(&rgba[cy * 8 * w..][..8 * w], yr, w, ur, vr);
-            return;
-        }
-        let mut acc = vec![(0f32, 0f32, 0f32); cw];
-        for (dy, yrow) in yr.chunks_exact_mut(w).enumerate() {
-            let src = &rgba[(cy * 2 + dy) * w * 4..][..w * 4];
-            for (x, (s, yo)) in src.as_chunks::<4>().0.iter().zip(yrow.iter_mut()).enumerate() {
-                let (r, g, b) = (UNIT8[s[0] as usize], UNIT8[s[1] as usize], UNIT8[s[2] as usize]);
-                let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                *yo = code(16.0 + 219.0 * l);
-                let a = &mut acc[x / 2];
-                a.0 += (b - l) / 1.8556;
-                a.1 += (r - l) / 1.5748;
-                a.2 += 1.0;
-            }
-        }
-        for (cx, a) in acc.iter().enumerate() {
-            ur[cx] = code(128.0 + 224.0 * a.0 / a.2);
-            vr[cx] = code(128.0 + 224.0 * a.1 / a.2);
-        }
-    });
+    convert(rgba, w, h, y, u, v, |x| crate::whole(x + 0.5) as u8);
 }
 
 /// BT.709 limited-range 4:2:0 planes at `bits` (8 or 10) from RGBA8 (2×2 chroma average;
 /// alpha ignored). Chroma planes are `ceil(w/2)` × `ceil(h/2)`.
 pub fn rgba_to_yuv420_bits(rgba: &[u8], w: usize, h: usize, bits: u8, y: &mut Vec<u16>, u: &mut Vec<u16>, v: &mut Vec<u16>) {
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let scale = (1u32 << (bits - 8)) as f32;
-    let (lo, hi) = (scale, 254.0 * scale + (scale - 1.0));
-    // Limited-range 8/10-bit codes are positive and well below 1024.
-    // Add half after scaling, then truncate with the existing range limits.
-    let code = |v: f32| (v * scale + 0.5).clamp(lo, hi) as u16;
-    y.resize(w * h, 0);
-    u.resize(cw * ch, 0);
-    v.resize(cw * ch, 0);
+    if matches!(bits, 8 | 10) {
+        // Scale before rounding. Limited range stays inside both code spaces.
+        convert(rgba, w, h, y, u, v, |x| crate::whole(x * scale + 0.5) as u16);
+    } else {
+        let (lo, hi) = (scale, 254.0 * scale + (scale - 1.0));
+        convert(rgba, w, h, y, u, v, |x| (x * scale + 0.5).clamp(lo, hi) as u16);
+    }
+}
+
+fn convert<T: Default + Copy + Send>(rgba: &[u8], w: usize, h: usize, y: &mut Vec<T>, u: &mut Vec<T>, v: &mut Vec<T>, code: impl Fn(f32) -> T + Sync) {
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    y.resize(w * h, T::default());
+    u.resize(cw * ch, T::default());
+    v.resize(cw * ch, T::default());
+    if w == 0 || h == 0 {
+        return;
+    }
     y.par_chunks_mut(w * 2).zip(u.par_chunks_mut(cw).zip(v.par_chunks_mut(cw))).enumerate().for_each(|(cy, (yr, (ur, vr)))| {
-        if w.is_multiple_of(2) && h.is_multiple_of(2) && matches!(bits, 8 | 10) {
-            // Scale the unrounded code. Both depths stay in the positive
-            // limited range, so truncating after adding half rounds exactly.
-            yuv420_row_pair(&rgba[cy * 8 * w..][..8 * w], yr, ur, vr, |x| crate::whole(x * scale + 0.5) as u16);
-            return;
-        }
-        let rows = yr.len() / w;
-        let mut acc = vec![(0f32, 0f32, 0f32); cw];
-        for dy in 0..rows {
-            let src = &rgba[(cy * 2 + dy) * w * 4..][..w * 4];
-            for x in 0..w {
-                let (r, g, b) = (src[x * 4] as f32 / 255.0, src[x * 4 + 1] as f32 / 255.0, src[x * 4 + 2] as f32 / 255.0);
-                let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                yr[dy * w + x] = code(16.0 + 219.0 * l);
-                let a = &mut acc[x / 2];
-                a.0 += (b - l) / 1.8556;
-                a.1 += (r - l) / 1.5748;
-                a.2 += 1.0;
+        let src = &rgba.as_chunks::<4>().0[cy * 2 * w..][..yr.len()];
+        let start = if yr.len() == 2 * w {
+            let (top, bottom) = src.split_at(w);
+            let (yt, yb) = yr.split_at_mut(w);
+            let even = w & !1;
+            complete_cells([&top[..even], &bottom[..even]], [yt, yb], [ur, vr], &code);
+            even
+        } else {
+            0
+        };
+        // Only the last column or unpaired final row needs partial cells.
+        // Neither repeat missing pixels nor allocate an accumulator row.
+        for x in (start..w).step_by(2) {
+            let mut cb = 0.0;
+            let mut cr = 0.0;
+            let cols = (w - x).min(2);
+            for (row, dst) in src.chunks_exact(w).zip(yr.chunks_exact_mut(w)) {
+                for i in x..x + cols {
+                    let [r, g, b] = [0, 1, 2].map(|c| UNIT8[row[i][c] as usize]);
+                    let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    dst[i] = code(16.0 + 219.0 * l);
+                    cb += (b - l) / 1.8556;
+                    cr += (r - l) / 1.5748;
+                }
             }
-        }
-        for (cx, a) in acc.iter().enumerate() {
-            ur[cx] = code(128.0 + 224.0 * a.0 / a.2);
-            vr[cx] = code(128.0 + 224.0 * a.1 / a.2);
+            let count = (cols * (src.len() / w)) as f32;
+            ur[x / 2] = code(128.0 + 224.0 * cb / count);
+            vr[x / 2] = code(128.0 + 224.0 * cr / count);
         }
     });
 }
