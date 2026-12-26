@@ -26,7 +26,7 @@ impl Source {
         (self.width, self.height) == (3840, 2160)
     }
 
-    fn sizes(&self) -> io::Result<([u64; 3], u64)> {
+    pub(super) fn sizes(&self) -> io::Result<([u64; 3], u64)> {
         let y = u64::from(self.width) * u64::from(self.height);
         let total = y.checked_add(y / 2).and_then(|n| n.checked_mul(self.frames.into())).ok_or_else(|| invalid("clip too large"))?;
         Ok(([y, y / 4, y / 4], total))
@@ -59,22 +59,31 @@ fn psnr(mut reference: impl Read, mut decoded: impl Read, sizes: [u64; 3], frame
 }
 
 fn vmaf(csv: impl BufRead, frames: u32) -> io::Result<f64> {
+    let mut sum = 0.0;
+    read_vmaf(csv, frames, "vmaf", |value| sum += value)?;
+    Ok(sum / f64::from(frames))
+}
+
+pub(super) fn read_vmaf(csv: impl BufRead, frames: u32, model: &str, mut consume: impl FnMut(f64)) -> io::Result<()> {
     let mut lines = csv.lines();
     let header = lines.next().ok_or_else(|| invalid("empty VMAF log"))??;
-    let col = header.split(',').position(|name| name.trim() == "vmaf").ok_or_else(|| invalid("missing vmaf column"))?;
-    let mut sum = 0.0;
+    let mut columns = header.split(',').enumerate().filter(|(_, name)| name.trim() == model);
+    let (col, _) = columns.next().ok_or_else(|| invalid("missing requested VMAF model column"))?;
+    if col == 0 || columns.next().is_some() {
+        return Err(invalid("ambiguous VMAF model column"));
+    }
     for frame in 0..frames {
         let line = lines.next().ok_or_else(|| invalid("short VMAF log"))??;
         if line.split(',').next().map(str::trim).and_then(|s| s.parse::<u32>().ok()) != Some(frame) {
             return Err(invalid("misaligned VMAF frame"));
         }
         let value = line.split(',').nth(col).and_then(|s| s.trim().parse::<f64>().ok()).filter(|x| (0.0..=100.0).contains(x));
-        sum += value.ok_or_else(|| invalid("invalid VMAF score"))?;
+        consume(value.ok_or_else(|| invalid("invalid VMAF score"))?);
     }
     if lines.next().is_some() {
         return Err(invalid("long VMAF log"));
     }
-    Ok(sum / f64::from(frames))
+    Ok(())
 }
 
 fn ssimulacra2(dir: &Path, frames: u32) -> io::Result<f64> {

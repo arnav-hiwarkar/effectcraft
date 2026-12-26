@@ -3,6 +3,7 @@
 
 mod curve;
 mod measure;
+mod vt_v1;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead};
@@ -303,9 +304,8 @@ fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
     }
 }
 
-fn report() -> Result<Verdict, String> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    let run = Run::parse(&args)?;
+fn report(args: &[String]) -> Result<Verdict, String> {
+    let run = Run::parse(args)?;
     let mut corpus = Corpus::new(&run);
     for (i, line) in io::stdin().lock().lines().enumerate() {
         corpus.add(&run, &line.map_err(|e| e.to_string())?).map_err(|why| format!("row {} {why}", i + 1))?;
@@ -315,7 +315,13 @@ fn report() -> Result<Verdict, String> {
 }
 
 fn main() -> ExitCode {
-    match report() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [flag, rest @ ..] = args.as_slice()
+        && flag == "--vt-v1"
+    {
+        return vt_v1::main(rest);
+    }
+    match report(&args) {
         Ok(Verdict::Pass) => {
             println!("PASS numerical gate only");
             ExitCode::SUCCESS
