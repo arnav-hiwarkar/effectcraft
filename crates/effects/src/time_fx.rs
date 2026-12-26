@@ -209,28 +209,58 @@ fn fetch_grid(ctx: &EffectCtx, times: &[f64], effects: usize) -> Option<(Buf, Ti
     Some((grid, bufs))
 }
 
-fn place_frames(grid: Buf, bufs: &[(i64, Option<Buf>)], times: &[f64]) -> Frames {
-    let (w, h, scale) = (grid.img.width, grid.img.height, grid.scale);
-    let (x0, y0) = (-grid.offset[0], -grid.offset[1]);
-    let place = |b: &Buf| -> Image {
-        if (b.scale - scale).abs() < 1e-9 && b.img.width == w && b.img.height == h && (b.offset[0] + x0).abs() < 1e-6 && (b.offset[1] + y0).abs() < 1e-6 {
-            return b.img.clone();
+/// The mapping used both by dense time effects and by Echo's direct
+/// sampler. The whole-grid shortcut has its own offset tolerance.
+enum TimePlacement<'a> {
+    Whole(&'a Image),
+    Shift(&'a Image, i64, i64),
+    Bilinear(&'a Image, f64, f64, f64),
+}
+
+impl<'a> TimePlacement<'a> {
+    fn new(grid: &Buf, b: &'a Buf) -> Self {
+        let dx = b.offset[0] - grid.offset[0];
+        let dy = b.offset[1] - grid.offset[1];
+        if (b.scale - grid.scale).abs() < 1e-9
+            && b.img.width == grid.img.width
+            && b.img.height == grid.img.height
+            && dx.abs() < 1e-6
+            && dy.abs() < 1e-6
+        {
+            return Self::Whole(&b.img);
         }
-        let k = b.scale / scale;
-        let same_scale = (k - 1.0).abs() < 1e-9;
-        let dx = b.offset[0] + x0;
-        let dy = b.offset[1] + y0;
+        let k = b.scale / grid.scale;
+        if (k - 1.0).abs() < 1e-9 && dx.fract() == 0.0 && dy.fract() == 0.0 {
+            Self::Shift(&b.img, dx as i64, dy as i64)
+        } else {
+            Self::Bilinear(&b.img, k, dx, dy)
+        }
+    }
+
+    fn pixel(&self, x: usize, y: usize) -> Px {
+        match *self {
+            Self::Whole(img) => img.data[y * img.width as usize + x],
+            Self::Shift(img, dx, dy) => img.get((x as i64).saturating_add(dx), (y as i64).saturating_add(dy)),
+            Self::Bilinear(img, k, dx, dy) => {
+                let sx = (x as f64 + 0.5) * k + dx - 0.5;
+                let sy = (y as f64 + 0.5) * k + dy - 0.5;
+                img.sample_bilinear(sx + 0.5, sy + 0.5)
+            }
+        }
+    }
+}
+
+fn place_frames(grid: Buf, bufs: &[(i64, Option<Buf>)], times: &[f64]) -> Frames {
+    let (w, h) = (grid.img.width, grid.img.height);
+    let place = |b: &Buf| -> Image {
+        let source = TimePlacement::new(&grid, b);
+        if let TimePlacement::Whole(img) = source {
+            return img.clone();
+        }
         let mut out = Image::new(w, h);
-        let ow = w as usize;
-        out.data.par_chunks_mut(ow).enumerate().for_each(|(y, row)| {
+        out.rows_mut().for_each(|(y, row)| {
             for (x, px) in row.iter_mut().enumerate() {
-                *px = if same_scale && dx.fract() == 0.0 && dy.fract() == 0.0 {
-                    b.img.get(x as i64 + dx as i64, y as i64 + dy as i64)
-                } else {
-                    let sx = (x as f64 + 0.5) * k + dx - 0.5;
-                    let sy = (y as f64 + 0.5) * k + dy - 0.5;
-                    b.img.sample_bilinear(sx + 0.5, sy + 0.5)
-                };
+                *px = source.pixel(x, y);
             }
         });
         out
@@ -299,7 +329,7 @@ fn echo(ctx: &EffectCtx, b: Buf) -> Buf {
     if echo_aligned(&mut grid, &bufs, &times, &weights, op) {
         return grid;
     }
-    echo_placed(place_frames(grid, &bufs, &times), &weights, op)
+    echo_resampled(grid, &bufs, &times, &weights, op)
 }
 
 /// Each sample borrows its own rectangle. Duplicate times still contribute
@@ -365,6 +395,31 @@ fn echo_aligned(grid: &mut Buf, bufs: &[(i64, Option<Buf>)], times: &[f64], weig
     true
 }
 
+/// A fractional or differently scaled sample still needs the full grid,
+/// but only its current pixel must exist at the time of accumulation.
+fn echo_resampled(mut grid: Buf, bufs: &[(i64, Option<Buf>)], times: &[f64], weights: &[f32], op: u32) -> Buf {
+    let samples: Vec<_> = times
+        .iter()
+        .map(|t| {
+            let key = (t * 1e6).round() as i64;
+            let index = bufs.binary_search_by_key(&key, |entry| entry.0).ok()?;
+            Some(TimePlacement::new(&grid, bufs[index].1.as_ref()?))
+        })
+        .collect();
+    grid.img.rows_mut().for_each(|(y, row)| {
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let mut acc = if op == 2 { [f32::MAX; 4] } else { [0.0; 4] };
+            for (sample, &weight) in samples.iter().zip(weights) {
+                let p = sample.as_ref().map_or([0.0; 4], |s| s.pixel(x, y));
+                echo_sample(&mut acc, p, weight, op);
+            }
+            *pixel = echo_finish(acc, op);
+        }
+    });
+    grid
+}
+
+#[cfg(test)]
 fn echo_placed(fr: Frames, weights: &[f32], op: u32) -> Buf {
     let mut out = fr.grid;
     out.img.data.par_iter_mut().enumerate().for_each(|(i, o)| {
@@ -1345,6 +1400,18 @@ mod tests {
     }
 
     #[test]
+    fn fractional_echo_splits_a_pixel_and_preserves_near_identity_samples() {
+        let grid = Buf { img: Image::new(3, 1), offset: [0.0; 2], scale: 1.0 };
+        let mut near = grid.clone();
+        near.img.set(2, 0, [1.0; 4]);
+        near.offset[0] = 0.0000005;
+        let point = Buf { img: Image::filled(1, 1, [1.0; 4]), offset: [-0.5, 0.0], scale: 1.0 };
+        let inputs = [(0, Some(point)), (1_000_000, Some(near))];
+        let result = echo_resampled(grid, &inputs, &[1.0, 0.0], &[0.25, 1.0], 0);
+        assert_eq!(result.img.data, vec![[0.5; 4], [0.5; 4], [0.25; 4]]);
+    }
+
+    #[test]
     fn compact_echo_preserves_sparse_samples_in_time_order_and_black_gaps() {
         let part = |offset, pixel| Some(Buf { img: Image::filled(5, 3, pixel), offset, scale: 0.5 });
         let grid = Buf { img: Image::new(101, 47), offset: [3.0, -7.0], scale: 0.5 };
@@ -1372,6 +1439,11 @@ mod tests {
             let mut untouched = grid.clone();
             assert!(!echo_aligned(&mut untouched, &bad, &times, &weights, 0));
             assert_eq!(untouched.img.data, grid.img.data);
+            for op in 0..=6 {
+                let expected = echo_placed(place_frames(grid.clone(), &bad, &times), &weights, op);
+                let actual = echo_resampled(grid.clone(), &bad, &times, &weights, op);
+                assert_eq!(actual.img.data, expected.img.data, "resampled operator {op}");
+            }
         }
     }
 
