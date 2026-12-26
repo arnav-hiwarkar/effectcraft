@@ -749,7 +749,7 @@ impl Hardware<'_> {
                 if let Some(b1) = &mut self.b1 {
                     b1.observe(packet, slice.as_ref(), self.rate)?;
                 } else if self.job.uses_hardware_api() {
-                    self.readback.delivery(packet.data.len() as u64, packet.cto, self.samples.reorder, self.rate);
+                    self.readback.delivery(packet.data.len(), packet.cto, self.samples.reorder, self.rate);
                 }
             }
             if last {

@@ -1,7 +1,7 @@
 //! Cross-check the negotiated parameter sets and the slice headers they describe.
 //! This validates picture boundaries and metadata, not the compressed slice data.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use craft_media::bitstream::unescape_rbsp;
@@ -17,9 +17,7 @@ pub(super) struct Readback {
     bytes: u64,
     range: Option<(i32, i32)>,
     moved: Option<u64>,
-    recent: VecDeque<u64>,
-    recent_bytes: u64,
-    peak_bytes: u64,
+    rate: super::b1::RateWindow,
 }
 
 impl Readback {
@@ -30,35 +28,20 @@ impl Readback {
 
     // Samples::one has validated the timing and parse has charged these
     // bytes to the checked total. This counts actual movie samples only.
-    pub(super) fn delivery(&mut self, bytes: u64, cto: i32, reorder: i64, [num, den]: [u32; 2]) {
+    pub(super) fn delivery(&mut self, bytes: usize, cto: i32, reorder: i64, rate: [u32; 2]) {
         if reorder > 0 {
             // DTS starts at -reorder. A constant offset alone is no
             // evidence of reordering, and a moved sample need not be B.
-            *self.moved.get_or_insert(0) += u64::from(i64::from(cto) != reorder * i64::from(den));
+            *self.moved.get_or_insert(0) += u64::from(i64::from(cto) != reorder * i64::from(rate[1]));
         }
-        // Full, sliding decode-order windows spanning at least a second.
-        // Store only lengths and keep the MF bridge's 240 fps bound.
-        let span = num.div_ceil(den);
-        if !(1..=240).contains(&span) {
-            return;
-        }
-        if self.recent.len() == span as usize {
-            self.recent_bytes -= self.recent.pop_front().unwrap_or_default();
-        }
-        self.recent_bytes += bytes;
-        self.recent.push_back(bytes);
-        if self.recent.len() == span as usize {
-            self.peak_bytes = self.peak_bytes.max(self.recent_bytes);
-        }
+        self.rate.window(bytes, rate);
     }
 
     pub(super) fn summary(&self, frames: u64, [num, den]: [u32; 2]) -> Option<String> {
         let duration = u128::from(frames) * u128::from(den);
         let bps = (u128::from(self.bytes) * 8 * u128::from(num)).checked_div(duration)?;
         let mut text = format!("observed {} video sample bytes over {frames} frames ({bps} bit/s average)", self.bytes);
-        if self.peak_bytes != 0 {
-            let span = self.recent.len();
-            let peak = u128::from(self.peak_bytes) * 8 * u128::from(num) / (span as u128 * u128::from(den));
+        if let Some((peak, span)) = self.rate.peak() {
             text.push_str(&format!(", peak {peak} bit/s over sliding {span}-sample decode windows"));
         }
         if let Some(moved) = self.moved {
@@ -274,7 +257,7 @@ mod tests {
         let mut observed = Readback::default();
         let rate = [5, 2];
         for bytes in [100, 200] {
-            observed.bytes += bytes;
+            observed.bytes += bytes as u64;
             observed.delivery(bytes, 2, 1, rate);
         }
         let short = observed.summary(2, rate).unwrap();
@@ -283,7 +266,7 @@ mod tests {
         // A P/B swap in the middle. The peak is the middle three
         // samples, excluding the small pictures on either side.
         for (bytes, cto) in [(300, 4), (400, 0), (100, 2)] {
-            observed.bytes += bytes;
+            observed.bytes += bytes as u64;
             observed.delivery(bytes, cto, 1, rate);
         }
         let result = observed.summary(5, rate).unwrap();
