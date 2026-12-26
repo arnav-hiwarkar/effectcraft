@@ -1,0 +1,185 @@
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:11:1
+   |
+11 | repository = "https://github.com/storytold/effectcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 1 warning
+    Updating crates.io index
+warning: profile package spec `filmcraft-av1` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+warning: profile package spec `filmcraft-dnx` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-dng`
+warning: profile package spec `filmcraft-h264` in profile `dev` did not match any packages
+warning: profile package spec `filmcraft-hevc` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-geom`
+warning: profile package spec `filmcraft-vp9` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+   Compiling cfg-if v1.0.5
+   Compiling serde_core v1.0.229
+   Compiling syn v3.0.6
+   Compiling serde v1.0.229
+   Compiling crossbeam-utils v0.8.23
+   Compiling crossbeam-epoch v0.9.21
+   Compiling generic-array v0.14.7
+   Compiling typenum v1.20.1
+   Compiling crossbeam-deque v0.8.8
+   Compiling rayon-core v1.13.0
+   Compiling thiserror v2.0.21
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling either v1.18.0
+   Compiling libc v0.2.189
+   Compiling rand_core v0.10.1
+   Compiling memchr v2.8.3
+   Compiling rayon v1.12.0
+   Compiling zmij v1.0.23
+   Compiling num-traits v0.2.19
+   Compiling digest v0.10.7
+   Compiling getrandom v0.4.3
+   Compiling simd-adler32 v0.3.10
+   Compiling serde_json v1.0.154
+   Compiling adler2 v2.0.1
+   Compiling itoa v1.0.18
+   Compiling bitflags v2.13.2
+   Compiling miniz_oxide v0.9.1
+   Compiling md-5 v0.10.6
+   Compiling craft-cms v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling once_cell v1.21.4
+   Compiling crc32fast v1.5.2
+   Compiling rustix v1.1.6
+   Compiling flate2 v1.1.10
+   Compiling linux-raw-sys v0.12.1
+   Compiling matrixmultiply v0.3.11
+   Compiling constant_time_eq v0.6.2
+   Compiling equivalent v1.0.2
+   Compiling rawpointer v0.2.1
+   Compiling core_detect v1.0.0
+   Compiling hashbrown v0.17.1
+   Compiling fastrand v2.5.0
+   Compiling indexmap v2.14.2
+   Compiling tempfile v3.27.0
+   Compiling serde_derive v1.0.229
+   Compiling thiserror-impl v2.0.21
+   Compiling bytemuck_derive v1.12.1
+   Compiling bytemuck v1.25.2
+   Compiling font-types v0.12.5
+   Compiling encoding_rs v0.8.42
+   Compiling zeroize v1.9.1
+   Compiling num-integer v0.1.47
+   Compiling num-complex v0.4.6
+   Compiling typed-path v0.13.0
+   Compiling scopeguard v1.2.0
+   Compiling cpufeatures v0.2.17
+   Compiling simdutf8 v0.1.5
+   Compiling log v0.4.34
+   Compiling sha2 v0.10.9
+   Compiling zip v9.9.0
+   Compiling ndarray v0.17.2
+   Compiling craft-color v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-color-transform v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-geom v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/geom)
+   Compiling effectcraft-color v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/color)
+   Compiling arrayvec v0.7.8
+   Compiling craft-time v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling smallvec v1.16.2
+   Compiling polycool v0.4.0
+   Compiling effectcraft-keyframe v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/keyframe)
+   Compiling craft-exr v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-raster v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/raster)
+   Compiling kurbo v0.13.1
+   Compiling craft-media v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-ecproj-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling read-fonts v0.41.0
+   Compiling miniz_oxide v0.8.9
+   Compiling chrono v0.4.45
+   Compiling fdeflate v0.3.7
+   Compiling strict-num v0.1.1
+   Compiling pxfm v0.1.30
+   Compiling zune-core v0.5.3
+   Compiling arrayref v0.3.9
+   Compiling craft-codepage v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling moxcms v0.8.1
+   Compiling craft-mime v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling zerocopy v0.8.59
+   Compiling tiny-skia-path v0.12.0
+   Compiling zune-jpeg v0.5.15
+   Compiling png v0.18.1
+   Compiling effectcraft-project v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/project)
+   Compiling effectcraft-segment v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/segment)
+   Compiling craft-zip v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling web-time v1.1.0
+   Compiling rustc-hash v2.1.3
+   Compiling byteorder-lite v0.1.0
+   Compiling cpufeatures v0.3.1
+   Compiling zlib-rs v0.6.8
+   Compiling effectcraft-track v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/track)
+   Compiling craft-mesh v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling chacha20 v0.10.2
+   Compiling image v0.25.10
+   Compiling linesweeper v0.5.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling tiny-skia v0.12.0
+   Compiling harfrust v0.12.0
+   Compiling skrifa v0.44.0
+   Compiling rand v0.10.3
+   Compiling rand_xorshift v0.5.0
+   Compiling unicode-linebreak v0.1.5
+   Compiling regex-syntax v0.8.11
+   Compiling unicode-bidi v0.3.18
+   Compiling unarray v0.1.4
+   Compiling proptest v1.12.0
+   Compiling effectcraft-text v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/text)
+   Compiling effectcraft-path v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/path)
+   Compiling half v2.7.1
+   Compiling effectcraft-model v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/model)
+   Compiling effectcraft-effects v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/effects)
+   Compiling craft-texture v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling lz4_flex v0.14.0
+   Compiling effectcraft-render v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/render)
+    Finished `test` profile [unoptimized] target(s) in 2m 46s
+     Running unittests src/lib.rs (target/debug/build/effectcraft-render/4605a0d855aed885/out/effectcraft_render-4605a0d855aed885)
+
+running 3 tests
+test tests::mixed::mattes_with_pixels_that_are_no_numbers ... FAILED
+test tests::mixed::opacity_above_all_of_it ... FAILED
+test tests::shape_effects::paired_moments_of_a_matted_layer_are_rounded_once ... FAILED
+
+failures:
+
+---- tests::mixed::mattes_with_pixels_that_are_no_numbers stdout ----
+
+thread 'tests::mixed::mattes_with_pixels_that_are_no_numbers' (5854) panicked at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/num/f32.rs:1665:9:
+min > max, or either was NaN. min = 0.0, max = NaN
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::mixed::opacity_above_all_of_it stdout ----
+
+thread 'tests::mixed::opacity_above_all_of_it' (5855) panicked at crates/render/src/tests/mixed.rs:23:5:
+assertion `left == right` failed: Bpc8, a layer of 150% through a matte of 50%
+  left: Some((80, 30, [0.6, 0.7019608, 0.8000001, 1.0], [0.8000001, 0.85098046, 0.90196085, 1.0]))
+ right: None
+
+---- tests::shape_effects::paired_moments_of_a_matted_layer_are_rounded_once stdout ----
+
+thread 'tests::shape_effects::paired_moments_of_a_matted_layer_are_rounded_once' (5856) panicked at crates/render/src/tests/shape_effects.rs:427:5:
+assertion `left == right` failed
+  left: 2.0
+ right: 1.0
+
+
+failures:
+    tests::mixed::mattes_with_pixels_that_are_no_numbers
+    tests::mixed::opacity_above_all_of_it
+    tests::shape_effects::paired_moments_of_a_matted_layer_are_rounded_once
+
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 652 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `-p effectcraft-render --lib`
+error: 1 target failed:
+    `-p effectcraft-render --lib`
