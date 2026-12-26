@@ -244,8 +244,8 @@ and the helper carries on; it does not count.
   vendor probe. The in-memory cache holds up to 128 entries and includes the device identity,
   capabilities, complete open settings apart from job id, helper arguments and bridge rate,
   reorder, trial and upload queue options. Retry clears it and discards older in-flight
-  refusals. Resource errors, cancellation and broken
-  replies are never cached as unsupported. A bridge that maps transient errors to
+  refusals. Resource errors, cancellation and broken replies are never cached
+  as unsupported. A bridge that maps transient errors to
   `unsupported` can delay recovery until expiry. Each accepted session still needs a live open.
 - **A stopped helper's exchange file is never reused.** A child of the helper can map the exchange
   file too, and on Unix it can leave the process group (`setsid`), so EffectCraft does not try to

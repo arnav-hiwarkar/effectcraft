@@ -80,7 +80,7 @@ pub(super) fn verify(mut command: std::process::Command, plan: &super::Open, pac
     // Share the existing open deadline and kill the child on any early return.
     loop {
         if Instant::now() >= by {
-            return Err(invalid("D3D11 probe timed out"));
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "D3D11 probe timed out"));
         }
         if let Some(status) = child.0.try_wait()? {
             if !status.success() {

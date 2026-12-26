@@ -337,8 +337,8 @@ impl Job {
             let (mut job, trace) = Self::probe(install, plan.clone(), end, by, trial, alternate, recycled.take())?;
             // No movie input exists. Validate the trailing preroll and exit
             // without reserving or writing any exchange output.
-            job.encoder.close_input(by)?;
-            job.deliver(file, Region { offset: 0, len: 0 }, 0, by)?;
+            let drain = job.encoder.close_input(by).and_then(|()| job.deliver(file, Region { offset: 0, len: 0 }, 0, by));
+            drain.map_err(|error| job.encoder.probe_error(error))?;
             job.encoder.finish(by)?;
             // No movie input or retained surface has touched this picture.
             // Frame zero restores all luma. UV and P010 padding stay neutral.
@@ -354,7 +354,7 @@ impl Job {
 
     fn probe(install: &Install, plan: Open, end: u64, by: Instant, trial: Trial, alternate: bool, recycled: Option<Picture>) -> Result<(Self, Trace)> {
         if Instant::now() >= by {
-            return Err(invalid("encoder probe deadline exceeded"));
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "encoder probe deadline exceeded"));
         }
         let reorder = install.reorder;
         let preroll = install.preroll();
@@ -369,7 +369,7 @@ impl Job {
         let mut trace = Trace::default();
         #[cfg(windows)]
         let mut annex_b = Vec::new();
-        encoder.preroll(
+        let result = encoder.preroll(
             &mut picture,
             install.probe_inputs(),
             received,
@@ -407,7 +407,8 @@ impl Job {
                 }
                 Ok(())
             },
-        )?;
+        );
+        result.map_err(|error| encoder.probe_error(error))?;
         if reorder && !order.saw_b {
             return Err(invalid("no reordered B picture in the live probe"));
         }
@@ -538,6 +539,19 @@ fn request(input: &mut impl BufRead) -> Result<Option<Request>> {
     serde_json::from_slice(&buf).map(Some).map_err(|_| invalid("invalid video request"))
 }
 
+// A failed nested process used to look like a clean capability refusal.
+// End this one-job bridge on a confirmed crash or stall so the host charges
+// the selected device. Transient I/O errors must not seed the plan cache.
+fn open_error(job: u64, error: io::Error) -> Result<Value> {
+    let code = match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::ConnectionAborted => return Err(error),
+        io::ErrorKind::InvalidData => "unsupported",
+        io::ErrorKind::OutOfMemory => "out_of_memory",
+        _ => "encoder",
+    };
+    Ok(json!({"op":"error","job":job,"code":code,"message":error.to_string()}))
+}
+
 pub fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(std::ffi::OsStr::new("--effectcraft-helper")) {
@@ -610,7 +624,7 @@ pub fn run() -> Result<()> {
                         say(reply)?;
                         active = Some(job);
                     }
-                    Err(e) => say(json!({"op":"error","job":id,"code":"unsupported","message":e.to_string()}))?,
+                    Err(e) => say(open_error(id, e)?)?,
                 }
             }
             Request::Cancel { job } if job == id && id != 0 && !ended => {
@@ -660,6 +674,17 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_probe_crashes_and_stalls_cannot_turn_into_cacheable_refusals() {
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::ConnectionAborted] {
+            assert_eq!(open_error(1, kind.into()).unwrap_err().kind(), kind);
+        }
+        for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::OutOfMemory, io::ErrorKind::WouldBlock] {
+            assert_ne!(open_error(1, kind.into()).unwrap()["code"], "unsupported");
+        }
+        assert_eq!(open_error(1, invalid("unsupported profile")).unwrap()["code"], "unsupported");
+    }
 
     #[test]
     fn a_forced_cut_requires_the_previous_pair_to_close_before_the_idr() {

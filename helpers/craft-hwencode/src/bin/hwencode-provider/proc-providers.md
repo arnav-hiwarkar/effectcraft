@@ -100,6 +100,13 @@ layer and one temporal level with no reordering. The host validates the full
 configuration before input. An open refusal permits host fallback. Failures
 after submission abort the export. The helper never selects software.
 
+During open, a nested encoder I/O timeout or an observed Unix signal exit
+ends the one-job helper so the host counts the failure against that device.
+The exit check happens before cleanup. An ordinary exit code, including a
+negative Windows return code, cannot establish a crash. A broken pipe or
+resource error is retryable. Invalid settings and rejected packet evidence
+still use the short-lived unsupported result.
+
 For the opt-in VBR experiment, set `EFFECTCRAFT_HW_BFRAMES=1`. A moving
 probe must demonstrate a reordered pair before a second forced IDR.
 The provider reports a one-frame decode lead and an eight-frame output

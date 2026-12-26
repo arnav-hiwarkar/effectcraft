@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -359,7 +359,7 @@ pub(super) struct Encoder {
 fn receive<T>(rx: &Receiver<Output<T>>, by: Instant) -> Output<T> {
     rx.recv_timeout(by.saturating_duration_since(Instant::now())).map_err(|e| match e {
         mpsc::RecvTimeoutError::Timeout => io::Error::new(io::ErrorKind::TimedOut, "encoder stalled"),
-        mpsc::RecvTimeoutError::Disconnected => invalid("encoder stopped"),
+        mpsc::RecvTimeoutError::Disconnected => io::Error::new(io::ErrorKind::BrokenPipe, "encoder stopped"),
     })?
 }
 
@@ -377,9 +377,9 @@ fn probe_write(
     loop {
         while !pending.is_empty() {
             let packet = match output.try_recv() {
-                Ok(packet) => packet?.ok_or_else(|| invalid("encoder lost probe pictures"))?,
+                Ok(packet) => packet?.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "encoder lost probe pictures"))?,
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return Err(invalid("encoder stopped during probe")),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "encoder stopped during probe")),
             };
             check(pending.start, packet)?;
             pending.start += 1;
@@ -397,9 +397,15 @@ fn probe_write(
         match written.recv_timeout(wait) {
             Ok(ack) => picture = Some(ack?.ok_or_else(|| invalid("picture pipe closed early"))?),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(invalid("picture writer stopped")),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "picture writer stopped")),
         }
     }
+}
+
+// Never infer a crash from an ordinary nonzero exit (including negative
+// encoder return codes on Windows). On Unix, signal death has no exit code.
+fn exit_error(status: ExitStatus, otherwise: io::Error) -> io::Error {
+    if status.code().is_none() { io::Error::new(io::ErrorKind::ConnectionAborted, "encoder killed by signal") } else { otherwise }
 }
 
 impl Encoder {
@@ -458,15 +464,25 @@ impl Encoder {
         Ok(Self { child, input: Some(input), written, output })
     }
 
+    // Check before Guard kills the process. A pipe failure alone does not
+    // prove that the encoder crashed, and our own cleanup must never count.
+    pub fn probe_error(&mut self, error: io::Error) -> io::Error {
+        match self.child.0.try_wait() {
+            Ok(Some(status)) => exit_error(status, error),
+            _ => error,
+        }
+    }
+
     pub fn active(&mut self) -> Result<()> {
-        if self.child.0.try_wait()?.is_some() {
-            return Err(invalid("encoder exited during probe"));
+        if let Some(status) = self.child.0.try_wait()? {
+            return Err(exit_error(status, io::Error::new(io::ErrorKind::UnexpectedEof, "encoder exited during probe")));
         }
         Ok(())
     }
 
     fn submit(&self, frame: Vec<u8>) -> Result<()> {
-        self.input.as_ref().ok_or_else(|| invalid("input already closed"))?.try_send(frame).map_err(|_| invalid("picture writer unavailable"))
+        let input = self.input.as_ref().ok_or_else(|| invalid("input already closed"))?;
+        input.try_send(frame).map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "picture writer unavailable"))
     }
 
     pub fn write(&self, frame: Vec<u8>, by: Instant) -> Result<Vec<u8>> {
@@ -486,6 +502,11 @@ impl Encoder {
         let mut pending = 0..checks;
         for frame in 0..frames {
             paint(picture, frame);
+            // Time spent painting or on earlier trial sessions is not a
+            // stalled pipe. Do not submit another frame after the deadline.
+            if Instant::now() >= by {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "no probe time left"));
+            }
             self.submit(std::mem::take(&mut picture.bytes))?;
             picture.bytes = probe_write(&self.written, &self.output, by, &mut pending, &mut check)?;
         }
@@ -496,7 +517,7 @@ impl Encoder {
     }
 
     pub fn packet(&self, by: Instant) -> Result<Packet> {
-        receive(&self.output, by)?.ok_or_else(|| invalid("encoder lost pictures"))
+        receive(&self.output, by)?.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "encoder lost pictures"))
     }
 
     pub fn close_input(&mut self, by: Instant) -> Result<()> {
@@ -514,8 +535,8 @@ impl Encoder {
         loop {
             match self.child.0.try_wait()? {
                 Some(status) if status.success() => return Ok(()),
-                Some(_) => return Err(invalid("encoder failed on drain")),
-                None if Instant::now() >= by => return Err(invalid("encoder did not exit")),
+                Some(status) => return Err(exit_error(status, invalid("encoder failed on drain"))),
+                None if Instant::now() >= by => return Err(io::Error::new(io::ErrorKind::TimedOut, "encoder did not exit")),
                 None => thread::sleep(Duration::from_millis(5)),
             }
         }
@@ -525,6 +546,15 @@ impl Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_signal_death_upgrades_a_pipe_error_to_a_crash() {
+        use std::os::unix::process::ExitStatusExt;
+        let classify = |raw| exit_error(ExitStatus::from_raw(raw), io::ErrorKind::BrokenPipe.into()).kind();
+        assert_eq!(classify(1 << 8), io::ErrorKind::BrokenPipe);
+        assert_eq!(classify(9), io::ErrorKind::ConnectionAborted);
+    }
 
     #[test]
     fn a_rejected_packet_ends_preroll_even_if_the_picture_writer_is_stuck() {
