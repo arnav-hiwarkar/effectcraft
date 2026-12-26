@@ -138,3 +138,17 @@ fn matching_samples_are_insufficient_proof_and_dynamic_cover_is_refused() {
         }
     }
 }
+
+#[test]
+fn a_zero_blur_or_insufficient_budget_spends_no_speculative_draw() {
+    for (radius, budget) in [(0.0, 1 << 20), (8.0, 1024)] {
+        let (mut p, id) = scene("ec.noise.noise");
+        p.comp_mut(id).unwrap().layers[0].props.prop_mut("effects/#1/blurriness").unwrap().value = Value::Scalar(radius);
+        let (cache, plan) = (LayerCache::new(budget), EffectPlan::default());
+        let r = renderer(&p, &cache, &plan);
+        MASKED_SOURCE_BUILDS.set(0);
+        r.prepare_effects(id, &[Tick::ZERO, p.comp(id).unwrap().frame_duration()]);
+        assert_eq!(MASKED_SOURCE_BUILDS.get(), 0);
+        assert_eq!(r.comp_frame(id, Tick::ZERO), Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame(id, Tick::ZERO));
+    }
+}

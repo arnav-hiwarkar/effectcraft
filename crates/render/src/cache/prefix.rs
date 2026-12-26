@@ -30,7 +30,7 @@ struct Prefix {
     scale: u64,
     draft: bool,
     motion_blur: bool,
-    pipe: u64,
+    pipe: crate::color::Pipe,
     first: usize,
     key: u64,
     // The cache alone owns the pixels. Also verify the object on hits so a key
@@ -40,6 +40,9 @@ struct Prefix {
 
 const MAX_BYTES: usize = 160 << 20;
 const MAX_ATTEMPTS: usize = 2;
+// Do not start another speculative draw after this much planning. An in-flight
+// effect still runs to completion and its usable result can be retained.
+const PLAN_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
 
 // Bound the structural proof before computing keys. Never evaluate an expression to
 // decide whether to hoist it. The only allowed dynamic parameters are in the tail
@@ -54,8 +57,20 @@ fn properties(g: &PropGroup, depth: usize, left: &mut usize) -> Option<bool> {
         match node {
             Node::Group(child) => animated |= properties(child, depth + 1, left)?,
             Node::Prop(p) => {
-                if p.expr.is_some() || p.keys.len() > 256 || matches!(p.value, Value::Layer(_)) || p.keys.iter().any(|k| matches!(k.value, Value::Layer(_))) {
+                if p.expr.is_some() || p.keys.len() > 256 {
                     return None;
+                }
+                for value in std::iter::once(&p.value).chain(p.keys.iter().map(|k| &k.value)) {
+                    let units = match value {
+                        Value::Layer(_) => return None,
+                        Value::Path(path) => path.vertices.len().max(path.in_tangents.len()).max(path.out_tangents.len()).max(path.feather.len()),
+                        Value::Gradient(g) => g.colors.len().max(g.opacities.len()),
+                        Value::Text(doc) if doc.runs.is_empty() && doc.paragraphs.is_empty() && doc.variations.is_empty() => doc.text.len(),
+                        Value::Text(_) => return None,
+                        Value::Str(s) => s.len(),
+                        _ => 1,
+                    };
+                    *left = left.checked_sub(units)?;
                 }
                 animated |= !p.keys.is_empty();
             }
@@ -94,22 +109,25 @@ fn split(layer: &Layer) -> Option<usize> {
     let mut costly = false;
     for (i, g) in fx.groups().enumerate() {
         let GroupKind::Effect { effect } = &g.kind else { return None };
-        let expensive = matches!(
-            effect.as_str(),
-            "ec.blur.gaussian" | "ec.blur.fastbox" | "ec.blur.directional" | "ec.blur.radial" | "ec.blur.unsharp" | "ec.stylize.glow" | "ec.perspective.dropshadow"
-        );
-        let finishing = matches!(
-            effect.as_str(),
-            "ec.color.tint" | "ec.color.brightnesscontrast" | "ec.color.huesaturation" | "ec.color.exposure" | "ec.color.levels" | "ec.channel.invert"
-                | "ec.transition.linearwipe" | "ec.transition.radialwipe" | "ec.transition.venetian" | "ec.noise.noise"
-        );
-        if !g.enabled || !(expensive || finishing) {
+        if !g.enabled {
             return None;
         }
+        let cost_driver = match effect.as_str() {
+            "ec.blur.gaussian" => Some("blurriness"),
+            "ec.blur.fastbox" | "ec.blur.unsharp" | "ec.stylize.glow" => Some("radius"),
+            "ec.blur.directional" => Some("length"),
+            "ec.blur.radial" => Some("amount"),
+            "ec.perspective.dropshadow" => Some("softness"),
+            "ec.color.tint" | "ec.color.brightnesscontrast" | "ec.color.huesaturation" | "ec.color.exposure" | "ec.color.levels" | "ec.channel.invert"
+            | "ec.transition.linearwipe" | "ec.transition.radialwipe" | "ec.transition.venetian" | "ec.noise.noise" => None,
+            _ => return None,
+        };
         if properties(g, 0, &mut left)? || effectcraft_effects::is_time_dependent(effect) {
             first.get_or_insert(i);
         }
-        costly |= expensive && first.is_none();
+        if first.is_none() && let Some(driver) = cost_driver {
+            costly |= matches!(g.get(driver)?.value, Value::Scalar(v) if v.is_finite() && v >= 1.0);
+        }
     }
     first.filter(|_| costly)
 }
@@ -136,6 +154,7 @@ impl Renderer<'_> {
         if a == b || plan.started.swap(true, Ordering::Relaxed) || !self.prefix_available() {
             return;
         }
+        let started = web_time::Instant::now();
         let (Some(snapshot), Some(cache)) = (self.project.comp_arc(comp), self.cache) else { return };
         if snapshot.layers.len() > 256 {
             return;
@@ -152,7 +171,7 @@ impl Renderer<'_> {
         let mut prepared = Vec::new();
         let mut attempts = 0;
         for layer in self.visible_layers(&ctx) {
-            if attempts == MAX_ATTEMPTS || room < estimate || !self.prefix_available() {
+            if attempts == MAX_ATTEMPTS || room < estimate || started.elapsed() >= PLAN_WINDOW {
                 break;
             }
             if !matches!(layer.source, LayerSource::Solid { .. } | LayerSource::Text | LayerSource::Shape)
@@ -163,8 +182,14 @@ impl Renderer<'_> {
                 continue;
             }
             let Some(first) = split(layer) else { continue };
-            if ctx.opacity(layer) <= 0.0 || next.opacity(layer) <= 0.0 || (matches!(layer.source, LayerSource::Text) && !crate::text::plain_bundled_text(&ctx, layer)) {
+            if ctx.opacity(layer) <= 0.0
+                || next.opacity(layer) <= 0.0
+                || (matches!(layer.source, LayerSource::Text) && !crate::text::plain_bundled_text(&ctx, layer))
+            {
                 continue;
+            }
+            if !self.prefix_available() {
+                break;
             }
             attempts += 1;
             if let Some(prefix) = self.prepare_prefix(&ctx, &next, layer, first, &snapshot, &mut room) {
@@ -213,6 +238,10 @@ impl Renderer<'_> {
         if bytes > *room || !files.is_empty() || !files.is_complete() || files.is_unkeyed() || files.is_partial() || !self.prefix_available() {
             return None;
         }
+        let budget = cache.budget();
+        if bytes > budget / 4 || bytes > budget.saturating_sub(cache.stats().bytes) {
+            return None;
+        }
         let pixels = Arc::downgrade(&buf);
         let (stored, _) = cache.insert_mem(key, buf, self.unkeyed(&files), Some(started.elapsed()));
         if !std::ptr::eq(pixels.as_ptr(), Arc::as_ptr(&stored)) {
@@ -228,7 +257,7 @@ impl Renderer<'_> {
             scale: self.opts.scale.to_bits(),
             draft,
             motion_blur: self.opts.motion_blur,
-            pipe: self.pipe.key(),
+            pipe: self.pipe,
             first,
             key,
             pixels,
@@ -245,7 +274,7 @@ impl Renderer<'_> {
             || self.opts.scale.to_bits() != p.scale
             || self.opts.draft != p.draft
             || self.opts.motion_blur != p.motion_blur
-            || self.pipe.key() != p.pipe
+            || self.pipe != p.pipe
             || !self.independent_2d(ctx, layer)
             || !self.prefix_available()
         {
