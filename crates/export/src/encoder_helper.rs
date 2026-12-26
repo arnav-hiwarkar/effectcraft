@@ -1,4 +1,4 @@
-//! External encoder planning and v1 AV1 protocol. Export neither selects nor launches a helper.
+//! External encoder planning and v2 AV1 protocol. Export neither selects nor launches a helper.
 //! [`corpus`] evaluates supplied measurements only. Real whole-export sweeps across all
 //! ten classes are pending in fork CI once the SVT backend exists.
 
@@ -6,7 +6,7 @@ use std::io;
 use std::ops::RangeInclusive;
 
 use effectcraft_project::ProjectSettings;
-use effectcraft_project::render_queue::{OutputFormat, OutputModule, RateControlMode, WebmVideoCodec};
+use effectcraft_project::render_queue::{Channels, FieldRender, OutputFormat, OutputModule, RateControlMode, VideoCodecOptions, WebmVideoCodec};
 use effectcraft_time::FrameRate;
 
 pub mod bdrate;
@@ -17,7 +17,7 @@ pub mod ring;
 pub mod session;
 mod wire;
 pub use negotiate::{Backend, Chroma, Codec, Plan, Reason, Receipt, Refusal, Rejection, Request, negotiate};
-pub use wire::{MAX_PACKET_BYTES, Message, PROTOCOL};
+pub use wire::{MAX_PACKET_BYTES, Message, OpenReceipt, PROTOCOL};
 
 const MAX_PRESET: u8 = 10;
 const MAX_CRF: u8 = 63;
@@ -68,6 +68,9 @@ impl Av1Config {
         if om.format != OutputFormat::Av1 && !(om.format == OutputFormat::WebM && om.webm_codec == WebmVideoCodec::Av1) {
             return Err(invalid("expected AV1 output"));
         }
+        if om.channels == Channels::Rgba {
+            return Err(invalid("external AV1 cannot preserve alpha"));
+        }
         let codes = crate::encode::output_codes(project, om.channels);
         let rate_control = match om.codec.rate_control {
             RateControlMode::Quality => {
@@ -110,6 +113,39 @@ impl Av1Config {
     }
 }
 
+/// Explicit opt-in. Keep the output policy attached to the configuration up to Open.
+/// Mapping WebM or a wider profile for planning does not authorize a session.
+#[derive(Clone, Copy, Debug)]
+pub struct Mp4Request {
+    backend: Backend,
+    config: Av1Config,
+}
+
+impl Mp4Request {
+    pub fn new(
+        backend: Backend,
+        om: &OutputModule,
+        fields: FieldRender,
+        project: &ProjectSettings,
+        size: (u32, u32),
+        rate: FrameRate,
+        preset: u8,
+    ) -> io::Result<Self> {
+        if !matches!(backend, Backend::SvtAv1 | Backend::LibAom) || om.format != OutputFormat::Av1 || om.channels != Channels::Rgb || fields != FieldRender::Off {
+            return Err(invalid("expected progressive RGB AV1 MP4 with a software AV1 backend"));
+        }
+        let config = Av1Config::from_output(om, project, size, rate, Some(i32::from(preset)))?;
+        if config.bit_depth != 8 || config.color != [1, 1, 1] || config.rate_control != RateControl::BitrateKbps(om.bitrate_kbps) {
+            return Err(invalid("expected 8-bit Rec.709 at the requested target bitrate"));
+        }
+        let unsupported_level = om.codec.level.is_some_and(|l| !VideoCodecOptions::AV1_LEVELS.contains(&l));
+        if unsupported_level || config.preset != preset || config.keyframe_interval != om.keyint(rate.as_f64()) {
+            return Err(invalid("unsupported AV1 preset, keyframe interval or level"));
+        }
+        Ok(Self { backend, config })
+    }
+}
+
 #[cfg(test)]
 fn test_config() -> Av1Config {
     Av1Config::from_output(&OutputModule::for_format(OutputFormat::Av1), &ProjectSettings::default(), (1279, 719), FrameRate::new(24, 1), None).unwrap()
@@ -126,14 +162,42 @@ mod tests {
     }
 
     #[test]
-    fn v1_open_cannot_reduce_depth_or_chroma_to_fit_the_transport() {
-        let config = Av1Config { bit_depth: 8, ..mapped(&OutputModule::for_format(OutputFormat::Av1), None) };
+    fn mp4_open_cannot_reduce_depth_or_chroma_to_fit_the_transport() {
+        let om = OutputModule::for_format(OutputFormat::Av1);
+        let mp4 = Mp4Request::new(Backend::LibAom, &om, FieldRender::Off, &ProjectSettings::default(), (33, 17), FrameRate::new(30_000, 1001), 6).unwrap();
+        let config = mp4.config;
         let request = Request { codec: Codec::Av1, chroma: Chroma::Yuv420, bit_depth: 8, alpha: false };
         let names = ["libaom".into()];
-        let open = |format| negotiate(format, &names).unwrap().open_v1(config);
-        assert_eq!(open(request).unwrap(), Message::Open { backend: names[0].clone(), config });
+        let open = |format| negotiate(format, &names).unwrap().open_mp4(mp4, 4);
+        assert_eq!(open(request).unwrap(), Message::Open { backend: names[0].clone(), config, slots: 4 });
         assert!(open(Request { bit_depth: 10, ..request }).is_err());
         assert!(open(Request { chroma: Chroma::Yuv444, ..request }).is_err());
+        let preferred = negotiate(request, &["svt-av1".into(), "libaom".into()]).unwrap();
+        assert!(preferred.open_mp4(mp4, 4).is_err());
+    }
+
+    #[test]
+    fn mp4_opt_in_rejects_other_outputs_and_lossy_remapping() {
+        let project = ProjectSettings::default();
+        let rate = FrameRate::new(24, 1);
+        let request = |om: &OutputModule, fields| Mp4Request::new(Backend::LibAom, om, fields, &project, (1920, 1080), rate, 6);
+        let mut om = OutputModule::for_format(OutputFormat::Av1);
+        assert!(request(&om, FieldRender::UpperFirst).is_err());
+        om.channels = Channels::Rgba;
+        assert!(Av1Config::from_output(&om, &project, (1920, 1080), rate, None).is_err());
+        assert!(request(&om, FieldRender::Off).is_err());
+        om.channels = Channels::Alpha;
+        assert!(request(&om, FieldRender::Off).is_err());
+        om.channels = Channels::Rgb;
+        om.codec.profile = CodecProfile::Main10;
+        assert!(request(&om, FieldRender::Off).is_err());
+        om.codec.profile = CodecProfile::Main;
+        om.codec.rate_control = RateControlMode::Quality;
+        assert!(request(&om, FieldRender::Off).is_err());
+        om.codec.rate_control = RateControlMode::Bitrate;
+        om.format = OutputFormat::WebM;
+        om.webm_codec = WebmVideoCodec::Av1;
+        assert!(request(&om, FieldRender::Off).is_err());
     }
 
     #[test]

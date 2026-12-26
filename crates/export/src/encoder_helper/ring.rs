@@ -1,5 +1,5 @@
 //! Ownership metadata only. The caller provides the shared memory and synchronization.
-//! A v1 Frame echoes (slot, pts). Strictly increasing input PTS makes that pair unique
+//! A Frame echoes (slot, pts). Strictly increasing input PTS makes that pair unique
 //! for the lifetime of the connection without adding a generation field on the wire.
 
 use std::io;
