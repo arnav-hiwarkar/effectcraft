@@ -138,6 +138,17 @@ def subset_summary(scenes, metric, names):
                 worst_ratio=ratios[worst], worst_regression_pct=max(0, 100 * (1 / ratios[worst] - 1)))
 
 
+def rig_cost(scenes, held, decodes):
+    # Compare the two ways to drive the same pictures within each build.
+    # These jobs ran sequentially, so use whole-scene medians, not pairs.
+    rig, keyed = expression_scenes.RIGS
+    if rig in held or keyed in held:
+        return {"withheld": "one or both rig scenes held"}
+    if decodes[rig] != decodes[keyed]:
+        return {"withheld": "slider and keyframe movies decode differently"}
+    return {side: scenes[rig]["ns"][side] / scenes[keyed]["ns"][side] for side in ("base", "head")}
+
+
 def summary(report):
     lines = [f"## Fresh-process CPU export · {report['comparison']} · {report['status']}",
              "Five alternating pairs per scene, disk cache off. Ratios above 1 favour the candidate.",
@@ -165,12 +176,18 @@ def summary(report):
                              f"{s['worst']} | {s['worst_ratio']:.4f} |")
         leads = ", ".join(report["tenfold_scenes"]) or "none"
         lines.append(f"\nPassing scenes at least 10× faster in every pair — {leads}.")
+        cost = report["slider_over_keyed"]
+        if "withheld" in cost:
+            lines.append(f"\nRig comparison withheld because {cost['withheld']}.")
+        else:
+            lines.append(f"\nSlider / keyed wall time for matching decoded motion — base {cost['base']:.3f}×, "
+                         f"head {cost['head']:.3f}×. These are ratios of separate scene medians.")
     return "\n".join(lines) + "\n"
 
 
 def run(holds_profile=False):
     require(list(REGIMES) == list(FRAMES) and census.REPS == 5, "wrong census matrix")
-    scenes, held, errors, sources = {}, {}, {}, set()
+    scenes, held, errors, sources, decodes = {}, {}, {}, set(), {}
     for scene in FRAMES:
         try:
             # Only consume final rows from a successful invocation in this run.
@@ -178,6 +195,8 @@ def run(holds_profile=False):
             census.run_scene(scene)
             data = read(census.REPORT / f"{scene}.json")
             result, issues = evaluate(scene, data, holds_profile)
+            if scene in expression_scenes.RIGS:
+                decodes[scene] = {check["decoded"] for check in data["checks"].values()}
             source = data["sources"][scene + ".ecproj"]
             require(source not in sources, "duplicate project across scenes")
             sources.add(source)
@@ -194,6 +213,7 @@ def run(holds_profile=False):
                   max_increase_pct=LIMITS, ratio="median paired base/candidate",
                   scenes=scenes, held=held, errors=errors)
     if not errors:
+        report["slider_over_keyed"] = rig_cost(scenes, held, decodes)
         report["including_held"] = {key: aggregate(scenes, key) for key in LIMITS}
         report["original_including_held"] = {key: subset_summary(scenes, key, ORIGINAL) for key in LIMITS}
         report["previous_including_held"] = {key: subset_summary(scenes, key, PREVIOUS) for key in LIMITS}

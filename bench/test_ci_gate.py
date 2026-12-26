@@ -198,6 +198,27 @@ class GateTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(set(report["errors"]), {"rig", "rigkeys", "bounds4k"})
         self.assertNotIn("including_held", report)
+        self.assertNotIn("slider_over_keyed", report)
+
+    def test_rig_cost_needs_matching_decodes_between_projects(self):
+        def costly(scene, side, i, row):
+            if scene == "rig" and side == "base":
+                row["ns"] *= 12
+
+        code, report = self.trial(costly)
+        self.assertEqual(code, 0)
+        cost = report["slider_over_keyed"]
+        self.assertGreater(cost["base"], 10)
+        self.assertLess(cost["head"], cost["base"])
+
+        def changed(plan, path):
+            return dict(decoded=digest(plan["scene"]), pcm_sha256=digest("audio"),
+                        alpha_range=[0, 120], first_frame_luma_levels=512,
+                        sample_frames=list(expression_scenes.SAMPLES), sample_widths=[60, 90, 120, 60])
+
+        _, report = self.trial(costly, receipt_for=changed)
+        self.assertIn("withheld", report["slider_over_keyed"])
+        self.assertNotIn("base", report["slider_over_keyed"])
 
     def test_markers_must_move_when_the_plate_expands(self):
         def layout(half_width, blank=False):
