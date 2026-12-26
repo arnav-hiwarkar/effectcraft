@@ -495,7 +495,14 @@ fn uniform_stack(layer: &Layer) -> bool {
 /// the current encoder. A hardware hook can stay attached even on retry.
 /// Every source must pass solid_content before we sample any time. This
 /// also excludes all fallible media reads when strict footage is off.
-pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], reads: Option<&effectcraft_render::reads::ReadLog>) -> Option<Vec<Vec<Card>>> {
+pub(crate) fn cards(
+    cx: &crate::Cx<'_>,
+    previous: Option<u64>,
+    frames: &[u64],
+    reads: Option<&effectcraft_render::reads::ReadLog>,
+    mut times: Option<&mut Vec<(u64, f64)>>,
+) -> Option<Vec<Vec<Card>>> {
+    let mut start = times.as_ref().map(|_| web_time::Instant::now());
     let job = cx.job;
     let comp = cx.comp()?;
     if job.options.staged_timeline
@@ -586,6 +593,15 @@ pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], r
             }
         }
         poses.push(pose);
+        // Include setup and predecessor verification in the first
+        // requested frame. The predecessor gets no second log entry.
+        if poses.len() > usize::from(previous.is_some())
+            && let (Some(times), Some(start)) = (times.as_deref_mut(), start.as_mut())
+        {
+            let now = web_time::Instant::now();
+            times.push((index, now.duration_since(*start).as_secs_f64()));
+            *start = now;
+        }
     }
     Some(poses)
 }

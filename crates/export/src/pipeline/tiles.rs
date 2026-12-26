@@ -503,7 +503,6 @@ impl Cx<'_> {
     ) -> Option<(Mode, Vec<Arc<Pixels>>)> {
         let mode = Mode::new(self.project.settings.bit_depth, input)?;
         if !self.can_hold()
-            || self.frame_times.is_some()
             || self.choice()?.renderer != crate::JobRenderer::Cpu
             || !std::ptr::eq(comp, self.comp()?)
             || (w, h) != self.aperture(comp)?.size()
@@ -516,13 +515,17 @@ impl Cx<'_> {
         // Validate every requested sample before allocating any full planes.
         // Every pose of the pass is worked out here, the one held before it too.
         let log = self.kept.get().map(|k| k.log());
-        let poses = cards(self, tail.as_ref().map(|b| b.frame), ks, log.as_ref())?;
+        // Keep partial timings private until every conversion succeeds.
+        // On a decline the ordinary draw will record its own intervals.
+        let mut times = self.frame_times.as_ref().map(|_| Vec::new());
+        let poses = cards(self, tail.as_ref().map(|b| b.frame), ks, log.as_ref(), times.as_mut())?;
         let mut old = if tail.is_some() { Some(poses.first()?.as_slice()) } else { None };
         let mut picture = tail.map(|b| b.picture);
         let mut out = Vec::with_capacity(ks.len());
         let mut held = 0;
         let mut converted = 0;
-        for now in poses.iter().skip(usize::from(old.is_some())) {
+        for (i, now) in poses.iter().skip(usize::from(old.is_some())).enumerate() {
+            let start = times.as_ref().map(|_| web_time::Instant::now());
             if !self.can_hold() {
                 return None;
             }
@@ -537,9 +540,15 @@ impl Cx<'_> {
             }
             out.push(Arc::clone(picture.as_ref()?));
             old = Some(now);
+            if let (Some(rows), Some(start)) = (&mut times, start) {
+                rows.get_mut(i)?.1 += start.elapsed().as_secs_f64();
+            }
         }
         if !self.can_hold() || out.len() != ks.len() {
             return None;
+        }
+        if let (Some(log), Some(rows)) = (&self.frame_times, times) {
+            log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(rows);
         }
         if let (Some(kept), Some(log)) = (self.kept.get(), log) {
             let files = log.into_files();
@@ -800,6 +809,34 @@ mod tests {
     }
 
     #[test]
+    fn detailed_log_includes_holds_once_and_discards_a_failed_conversion() {
+        let (project, id) = scene(BitDepth::Bpc32);
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let mut job = job(&project, id, &settings, &output);
+        job.options.log = effectcraft_project::render_queue::RenderLog::PlusPerFrameInfo;
+        let mut cx = Cx::new(&job);
+        cx.sparse_tiles = true;
+        let comp = cx.comp().unwrap();
+        let size = (Channels::Rgb, comp.width, comp.height);
+        let log = cx.frame_times.as_ref().unwrap();
+        // Dense dither fails after the poses have all been evaluated.
+        let dither = Input::Surface { format: SurfaceFormat::Nv12 { dither: true }, lease: false };
+        assert!(cx.tile_movie(comp, &[0, 1], None, size, dither).is_none());
+        assert!(log.lock().unwrap().is_empty());
+
+        let input = Input::Surface { format: SurfaceFormat::P010Le, lease: false };
+        let held = Held::new();
+        let batch = |ks| block_on(cx.movie_frames(comp, ks, &held, size, input));
+        let first = batch(vec![0]);
+        let later = batch(vec![1, 3, 2]);
+        assert!(Arc::ptr_eq(&first[0], &later[0]));
+        assert!(matches!(held.last.lock().unwrap().as_ref().unwrap().proof, Some(Proof::Tiles(..))));
+        let indices: Vec<_> = log.lock().unwrap().iter().map(|&(index, _)| index).collect();
+        assert_eq!(indices, [0, 1, 3, 2]);
+    }
+
+    #[test]
     fn tiles_reach_a_queue_job_and_record_what_each_frame_was_drawn_from() {
         let (mut project, id) = scene(BitDepth::Bpc8);
         project.settings.gpu_acceleration = false;
@@ -917,7 +954,7 @@ mod tests {
             let mut job = job(project, id, &settings, &output);
             job.options.caches = Some(crate::JobCaches { cpu: &cache, gpu: &cache });
             job.expr = Some(&Unused);
-            cards(&Cx::new(&job), None, &[0], None)
+            cards(&Cx::new(&job), None, &[0], None, None)
         };
         let poses = proof(&project).unwrap();
         let image = Grid::new(3840, 2160, &[], &poses[0]).image(&poses[0], Pipe::of(&project.settings));
@@ -935,7 +972,7 @@ mod tests {
         let output = OutputModule::for_format(OutputFormat::Hevc);
         let admits = |project: &Project| {
             let job = job(project, id, &settings, &output);
-            cards(&Cx::new(&job), None, &[0, 1], None).is_some()
+            cards(&Cx::new(&job), None, &[0, 1], None, None).is_some()
         };
         assert!(admits(&project));
         let blur =
@@ -1200,7 +1237,7 @@ mod tests {
         let output = OutputModule::for_format(OutputFormat::Hevc);
         let admits = |project: &Project| {
             let job = job(project, id, &settings, &output);
-            cards(&Cx::new(&job), None, &[0, 1], None).is_some()
+            cards(&Cx::new(&job), None, &[0, 1], None, None).is_some()
         };
         assert!(admits(&project));
         for (name, value) in [("end", Value::Vec2([0.0001, 31.0])), ("shape", Value::Enum(1)), ("scatter", Value::Scalar(0.01))] {
