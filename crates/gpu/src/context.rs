@@ -2378,7 +2378,11 @@ impl<'g> Enc<'g> {
         );
         self.submit();
         self.g.drain_ahead();
-        let out = self.g.read_mapped(&buf, |view| read(view, row, padded as usize, h as usize)).map_err(|e| log::error!("gpu texture readback: {e}")).ok()?;
+        let out = self
+            .g
+            .read_mapped(&buf, |view| crate::regions::timed(|| read(view, row, padded as usize, h as usize)))
+            .map_err(|e| log::error!("gpu texture readback: {e}"))
+            .ok()?;
         // Keep a few staging buffers per size (frames read back at the same size every time).
         // Layers whose bounds change every frame read back at a new size each time: drop the
         // other sizes once over budget, or mapped host memory grows for the whole render (#2081).

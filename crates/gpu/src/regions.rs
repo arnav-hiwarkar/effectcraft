@@ -6,6 +6,16 @@ use std::sync::Mutex;
 
 type Seen = HashMap<(usize, u32, u32), (u64, Vec<Vec<u64>>)>;
 
+static COPY_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Time spent copying textures out of their mapped buffers.
+pub(crate) fn timed<T>(f: impl FnOnce() -> T) -> T {
+    let t = std::time::Instant::now();
+    let out = f();
+    COPY_US.fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    out
+}
+
 #[derive(Default)]
 pub(crate) struct Regions {
     seen: Mutex<Seen>,
@@ -54,6 +64,6 @@ impl Regions {
     pub(crate) fn report(&self) -> String {
         let c = self.count.lock().unwrap_or_else(|e| e.into_inner());
         let line = |c: &[u64; 3]| format!("{} pictures {} bytes, {} unchanged ({}%)", c[0], c[1], c[2], c[2] * 100 / c[1].max(1));
-        format!("uploads {}; planes {}", line(&c[0]), line(&c[1]))
+        format!("uploads {}; planes {}; texture copies {} ms", line(&c[0]), line(&c[1]), COPY_US.load(std::sync::atomic::Ordering::Relaxed) / 1000)
     }
 }
