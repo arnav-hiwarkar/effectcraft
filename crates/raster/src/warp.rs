@@ -210,13 +210,23 @@ impl<'a> WarpSource<'a> {
             || vec![[0.0; 4]; right - left],
             |scratch, (i, dst)| {
                 let y = top + i;
-                scratch.fill([0.0; 4]);
+                // A diagonal sweep can span the canvas while covering only
+                // a few pixels on each row. Draw reports every scratch write,
+                // including samples that subsequently cancel in the sum.
+                let mut touched = RowSpan::NONE;
                 for (range, row, count) in &rows {
                     if range.contains(&y) {
-                        row.draw(y, scratch, left, &ShutterSum { weight: k, count: *count });
+                        let span = row.draw(y, scratch, left, &ShutterSum { weight: k, count: *count });
+                        touched.a = touched.a.min(span.a);
+                        touched.b = touched.b.max(span.b);
                     }
                 }
-                Image::blend_span(&mut dst[left..right], scratch, (left, y), opts.mode, opts.opacity, opts.seed);
+                let RowSpan { a, b } = touched;
+                if a < b {
+                    let sum = &mut scratch[a - left..b - left];
+                    Image::blend_span(&mut dst[a..b], sum, (a, y), opts.mode, opts.opacity, opts.seed);
+                    sum.fill([0.0; 4]);
+                }
             },
         );
         true
@@ -1784,6 +1794,31 @@ mod tests {
                         "{mode:?} {sampling:?} {w}x{h}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn narrow_diagonal_shutter_keeps_both_extremes_and_clears_reused_rows() {
+        let src = test_image(23, 9, 71);
+        // The right-hand pose arrives first. Several rows are empty, others
+        // have disconnected landings, and the last pose overlaps only one.
+        let mats = [
+            Mat3::translate(vec2(295.25, 7.5)) * Mat3::rotate_deg(37.0),
+            Mat3::translate(vec2(6.5, 8.0)),
+            Mat3::translate(vec2(166.0, 59.0)) * Mat3::scale(vec2(-0.75, 1.5)),
+            Mat3::translate(vec2(11.25, 10.0)) * Mat3::rotate_deg(-24.0),
+        ];
+        let mut sum = Image::new(337, 91);
+        for m in &mats {
+            accumulate_warp(&mut sum, &src, m, Sampling::Bilinear, 1.0 / mats.len() as f32);
+        }
+        for mode in [BlendMode::Screen, BlendMode::Dissolve] {
+            let opts = WarpOpts { mode, opacity: 0.78, sampling: Sampling::Bilinear, ..Default::default() };
+            let mut expected = test_image(337, 91, 11);
+            let mut actual = expected.clone();
+            expected.blend_from(&sum, mode, opts.opacity, opts.seed);
+            assert!(WarpSource::new(&src).blend_shutter(&mut actual, &mats, &opts));
+            assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
         }
     }
 
