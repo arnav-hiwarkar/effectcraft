@@ -77,7 +77,7 @@ fn chroma<T, const N: usize>(top: &[f32; N], bottom: &[f32; N], out: &mut [T], q
 /// Each chroma cell is summed in raster order. Regrouping the sums
 /// can change which way a half-step rounds.
 pub fn yuv420_row_pair<T>(rgba: &[u8], y: &mut [T], u: &mut [T], v: &mut [T], quantize: impl Fn(f32) -> T) {
-    row_pair(rgba, y, rgba.len() / 8, u, v, quantize);
+    yuv420_row_pair_strided(rgba, y, rgba.len() / 8, u, v, quantize);
 }
 
 /// Convert two tightly packed, even-width RGBA8 rows into part of an 8-bit 4:2:0 picture.
@@ -87,10 +87,13 @@ pub fn rgba_to_yuv420_pair(rgba: &[u8], y: &mut [u8], stride: usize, u: &mut [u8
     // Limited-range codes are in [16, 240], so adding half and truncating
     // rounds exactly as round_pos without needing the safety clamp.
     let cw = rgba.len() / 16;
-    row_pair(rgba, y, stride, &mut u[..cw], &mut v[..cw], |x| crate::whole(x + 0.5) as u8);
+    yuv420_row_pair_strided(rgba, y, stride, &mut u[..cw], &mut v[..cw], |x| crate::whole(x + 0.5) as u8);
 }
 
-fn row_pair<T>(rgba: &[u8], y: &mut [T], stride: usize, u: &mut [T], v: &mut [T], quantize: impl Fn(f32) -> T) {
+/// Like [`yuv420_row_pair`] for a subrange of a wider output. Slice each
+/// plane at the first affected sample and supply the full luma stride in
+/// samples. Both chroma slices must cover exactly the converted cells.
+pub fn yuv420_row_pair_strided<T>(rgba: &[u8], y: &mut [T], stride: usize, u: &mut [T], v: &mut [T], quantize: impl Fn(f32) -> T) {
     let pixels = rgba.as_chunks::<4>().0;
     let (top, bottom) = pixels.split_at(pixels.len() / 2);
     let (yt, yb) = y.split_at_mut(stride);
@@ -335,7 +338,7 @@ fn over_pairs<T: Default + Copy + Send>(img: &crate::Image, bg: [f32; 3], dither
                 }
             }
             let end = (x + len) / 2;
-            row_pair(rgba, &mut ys[x..], w, &mut us[x / 2..end], &mut vs[x / 2..end], &quantize);
+            yuv420_row_pair_strided(rgba, &mut ys[x..], w, &mut us[x / 2..end], &mut vs[x / 2..end], &quantize);
         }
     });
     p

@@ -373,7 +373,7 @@ impl Route {
         if let Some((hit, predict)) = self.cached(target) {
             stats::hit();
             if predict
-                && install.prefetch
+                && install.prefetch()
                 && let Some(batch) = Batch::ahead(format, track, self.first, self.frames.len(), room, slots)
                 && !self.parked_contains(batch.target)
                 && let Some(permit) = process::Permit::acquire()
@@ -390,8 +390,8 @@ impl Route {
         }
         let pending = self.pending.take().filter(|job| job.matches(target, room, slots));
         let transfer = if cfg!(target_os = "macos") {
-            Transfer::surface(self.first, self.frames.len(), self.used, target)
-        } else if install.prefetch {
+            self.mac_transfer(target, install.pool)
+        } else if install.pool {
             Transfer::PooledSurface
         } else {
             Transfer::Full
