@@ -271,6 +271,14 @@ mod tests {
 
     const SIZE: (u32, u32) = (160, 110);
 
+    // The compositor multiplies by the rounded reciprocal. Image::quantize divides
+    // instead, which can change a float bit even in untouched background pixels.
+    fn canvas_round(img: &mut Image) {
+        for p in &mut img.data {
+            crate::quantize_px(p, 255.0, 1.0 / 255.0);
+        }
+    }
+
     /// A soft disc with a clear middle, rounded as an 8 bpc layer is.
     fn disc(w: u32, h: u32, tint: [f32; 3]) -> Image {
         let mut img = Image::new(w, h);
@@ -282,7 +290,7 @@ mod tests {
                 *p = [tint[0] * a, tint[1] * a * (x as f32 / w as f32), tint[2] * a, a];
             }
         });
-        img.quantize(255.0);
+        canvas_round(&mut img);
         img
     }
 
@@ -319,7 +327,7 @@ mod tests {
         let ways = [still, vec![at(0.3, 20.0, 1.1)], shutter(4.7, 1.2), shutter(1.3, 0.55), shutter(40.0, 1.0)];
         let mut below = disc(160, 110, [0.2, 0.3, 1.0]);
         below.data[..4000].fill([0.2, 0.4, 0.6, 1.0]);
-        below.quantize(255.0);
+        canvas_round(&mut below);
         let kinds = [None, Some(Matte::Alpha), Some(Matte::AlphaInverted), Some(Matte::Luma), Some(Matte::LumaInverted)];
         let blends = [(BlendMode::Normal, 1.0), (BlendMode::Normal, 0.6), (BlendMode::Screen, 0.8), (BlendMode::Dissolve, 0.7), (BlendMode::Color, 1.0)];
         for (i, matrices) in ways.iter().enumerate() {
@@ -345,7 +353,7 @@ mod tests {
                         }
                     };
                     want.blend_from(&alone, mode, opacity, 5);
-                    want.quantize(255.0);
+                    canvas_round(&mut want);
                     let clip = Rect::new(31.0, 17.0, 120.0, 90.0);
                     for clip in [None, Some(clip)] {
                         let through = how.map(|how| (place(&matte, over, Sampling::Bilinear, clip), how, 0.9));
