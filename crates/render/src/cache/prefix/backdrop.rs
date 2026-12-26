@@ -117,19 +117,15 @@ impl Renderer<'_> {
         Some(Backdrop { artifact, layers })
     }
 
-    /// Both samples must start from the same immutable artifact. Restrict
-    /// this probe to shared bytes so it never copies a float canvas.
+    /// Check the same immutable artifact at both times without making either
+    /// canvas writable. In particular a deep backdrop need not be cloned here.
     pub(crate) fn shared_backdrop_end(&self, now: &EvalCtx, then: &EvalCtx, above: &[&Layer], below: &[&Layer]) -> Option<usize> {
-        let p = self.effect_plan?.backdrop.get()?;
-        if !matches!(&p.artifact.pixels, super::PlannedPixels::Packed(_)) {
-            return None;
-        }
-        let (_, end) = self.planned_backdrop(now, above)?;
-        self.planned_backdrop(then, below)?;
+        let (_, end) = self.backdrop_pixels(now, above)?;
+        self.backdrop_pixels(then, below)?;
         Some(end)
     }
 
-    pub(crate) fn planned_backdrop(&self, ctx: &EvalCtx, visible: &[&Layer]) -> Option<(Canvas, usize)> {
+    fn backdrop_pixels(&self, ctx: &EvalCtx, visible: &[&Layer]) -> Option<(CachedPixels, usize)> {
         let p = self.effect_plan?.backdrop.get()?;
         if !self.backdrop_context() {
             return None;
@@ -148,9 +144,24 @@ impl Renderer<'_> {
                 }
             }
         }
-        let canvas = match self.artifact(ctx, &p.artifact)? {
+        Some((self.artifact(ctx, &p.artifact)?, n))
+    }
+
+    pub(crate) fn planned_backdrop(&self, ctx: &EvalCtx, visible: &[&Layer]) -> Option<(Canvas, usize)> {
+        let (pixels, n) = self.backdrop_pixels(ctx, visible)?;
+        let canvas = match pixels {
             CachedPixels::Glyph(_) => return None,
-            CachedPixels::Layer(buf) => Canvas::of(Arc::unwrap_or_clone(buf).img),
+            CachedPixels::Layer(buf) => {
+                // A spatial adjustment above this prefix still needs the
+                // exterior. Only discard it for a self-contained tile.
+                if let Some(rect) = self.clip
+                    && visible[n..].iter().all(|l| self.bounded(l))
+                    && let Some(tile) = Canvas::backdrop_tile(&buf.img, rect)
+                {
+                    return Some((tile, n));
+                }
+                Canvas::of(Arc::unwrap_or_clone(buf).img)
+            }
             CachedPixels::Backdrop(px) => {
                 let (w, h) = crate::frame_size(ctx.comp.width, ctx.comp.height, self.opts.scale);
                 Canvas::shared(w, h, px)?

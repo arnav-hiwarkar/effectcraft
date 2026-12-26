@@ -190,6 +190,15 @@ impl Canvas {
         Canvas { img: Some(img), ..canvas }
     }
 
+    /// Borrow a complete float backdrop and copy just the requested pixels.
+    /// Placement still uses the original canvas dimensions and coordinates.
+    pub fn backdrop_tile(img: &Image, rect: PxRect) -> Option<Canvas> {
+        let mut canvas = Self::clipped(img.width, img.height, rect);
+        let r = canvas.window?;
+        canvas.img = Some(img.crop(i64::from(r.x0), i64::from(r.y0), r.x1 - r.x0, r.y1 - r.y0));
+        Some(canvas)
+    }
+
     pub fn shared(width: u32, height: u32, px: Arc<Vec<[u8; 4]>>) -> Option<Canvas> {
         if width == 0 || height == 0 || (width as usize).checked_mul(height as usize)? != px.len() {
             return None;

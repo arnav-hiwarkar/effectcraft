@@ -424,6 +424,45 @@ fn a_mover_over_a_fixed_blur_only_replaces_its_old_and_new_footprints() {
 }
 
 #[test]
+fn deep_backdrop_tiles_keep_fractional_motion_and_recover_after_eviction() {
+    use crate::cache::{Damage, DrawnRects};
+    use crate::canvas::PointwisePixels;
+
+    for depth in [BitDepth::Bpc16, BitDepth::Bpc32] {
+        let (mut p, id) = adjusted("ec.channel.invert");
+        p.settings.bit_depth = depth;
+        p.settings.blend_linear = true;
+        let comp = p.comp_mut(id).unwrap();
+        let t = comp.frame_duration();
+        comp.layers[0].props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Vec3([27.5, 21.25, 0.0])), Keyframe::new(t, Value::Vec3([33.75, 22.5, 0.0]))];
+        let (cache, plan, rects) = (LayerCache::default(), EffectPlan::default(), DrawnRects::default());
+        let r = renderer(&p, &cache, &plan);
+        r.prepare_effects(id, &[Tick::ZERO, t]);
+        let Damage::Rect(rect) = r.damage(id, Tick::ZERO, t, &rects) else { panic!("deep backdrop should allow a local repair") };
+        let clipped = Renderer { clip: Some(rect), ..r };
+        let ctx = r.eval_ctx(id, t).unwrap();
+        let (mut canvas, _) = clipped.planned_backdrop(&ctx, &r.visible_layers(&ctx)).unwrap();
+        let (window, PointwisePixels::Floats(px)) = canvas.pointwise_pixels(Some(rect)) else { panic!("expected float storage") };
+        assert_eq!(window, rect);
+        assert_eq!(px.len(), ((rect.x1 - rect.x0) * (rect.y1 - rect.y0)) as usize);
+        let reference = Renderer::new(&p, &NoFootage, r.opts);
+        let mut patched = reference.comp_frame(id, Tick::ZERO);
+        let target = reference.comp_frame(id, t);
+        assert_ne!(patched, target);
+        let patch = r.comp_region(id, t, rect);
+        for (y, row) in patch.data.chunks(patch.width as usize).enumerate() {
+            let start = (rect.y0 as usize + y) * patched.width as usize + rect.x0 as usize;
+            patched.data[start..start + row.len()].copy_from_slice(row);
+        }
+        assert_eq!(patched, target);
+        cache.clear();
+        assert_eq!(r.comp_region(id, t, rect), patch);
+        assert_eq!(r.damage(id, Tick::ZERO, t, &rects), Damage::Whole);
+    }
+}
+
+#[test]
 fn damage_tiles_use_complete_blur_inputs_but_cannot_publish_them() {
     use crate::color::PxRect;
     use effectcraft_raster::Pack;
