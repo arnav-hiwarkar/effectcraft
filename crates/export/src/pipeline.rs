@@ -5579,6 +5579,92 @@ mod tests {
     }
 
     #[test]
+    fn av1_movie_inputs_keep_a_moving_solid_matte_on_the_byte_path() {
+        use crate::encode::{VideoEncoder, output_codes};
+        use effectcraft_color::{BlendMode, Label};
+        use effectcraft_project::render_queue::{CodecProfile, RenderSettings};
+        use effectcraft_project::{ItemKind, Keyframe, LayerSource, MatteKind, Solid, TrackMatte, Value, build};
+        use effectcraft_render::{NoFootage, passes::block_on};
+        use effectcraft_time::FrameRate;
+
+        let mut project = Project::default();
+        project.settings.bit_depth = BitDepth::Bpc8;
+        project.settings.working_space = None;
+        project.settings.blend_linear = false;
+        project.settings.gpu_acceleration = false;
+        let rate = FrameRate::FPS_25;
+        let (w, h) = (98, 54);
+        let mut comp = Comp::new(w, h, rate, rate.tick_of(5));
+        comp.background = [0.15, 0.2, 0.5];
+        comp.enable_motion_blur = true;
+        for (width, height, color) in [(19, 11, [0.35, 0.68, 0.49]), (w, h, [0.83, 0.27, 0.13])] {
+            let solid = Solid { width, height, color, pixel_aspect: 1.0 };
+            let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+            let layer = build::layer(&mut project, &comp, "Solid", LayerSource::Solid { item }, (width, height), None);
+            comp.layers.push(layer);
+        }
+        let provider = &mut comp.layers[0];
+        provider.switches.video = false;
+        provider.switches.motion_blur = true;
+        provider.props.prop_mut("transform/position").unwrap().keys = vec![
+            Keyframe::new(Tick::ZERO, Value::Vec3([2.25, 9.5, 0.0])),
+            Keyframe::new(rate.tick_of(4), Value::Vec3([95.75, 32.25, 0.0])),
+        ];
+        let matte = provider.id;
+        comp.layers[1].blend_mode = BlendMode::Screen;
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        for (strict, kind) in [(false, MatteKind::Alpha), (true, MatteKind::LumaInverted)] {
+            project.comp_mut(id).unwrap().layers[1].track_matte = Some(TrackMatte { layer: matte, kind });
+            for profile in [CodecProfile::Main, CodecProfile::Main10] {
+                let mut output = OutputModule::for_format(OutputFormat::Av1);
+                output.codec.profile = profile;
+                let job = Job {
+                    project: &project,
+                    comp: id,
+                    settings: &RenderSettings::default(),
+                    output: &output,
+                    path: "out.mp4",
+                    expr: None,
+                    footage: &NoFootage,
+                    accel: None,
+                    nested_switches: true,
+                    sink: None,
+                    options: crate::JobOptions { strict_footage: strict, ..Default::default() },
+                };
+                let mut cx = Cx::new(&job);
+                let codes = output_codes(&project.settings, Channels::Rgb);
+                let enc = crate::hevc_av1::Av1::for_job(&cx, w, h, rate, codes).unwrap();
+                let input = enc.input(project.settings.bit_depth);
+                let Input::Yuv420(to) = input else { panic!("expected planar AV1 input") };
+                let comp = project.comp(id).unwrap();
+                // Profiling uses ordinary rasterized solids, independent of byte admission.
+                let timings = Mutex::new(Vec::new());
+                let expected: Vec<_> = {
+                    let mut full = cx.renderer();
+                    full.cache = None;
+                    full.profile = Some(&timings);
+                    (0..5).map(|k| to.over(&full.comp_frame_cpu(id, rate.tick_of(k)), comp.background)).collect()
+                };
+                assert_ne!(expected[0], expected[4]);
+                for sink in [false, true] {
+                    cx.cpu_sink = sink;
+                    let comp = cx.comp().unwrap();
+                    if sink {
+                        assert!(cx.use_cpu_sink(Channels::Rgb, input));
+                        let direct = cx.cpu_sink_sample(comp, 2, crate::JobRenderer::Cpu, (w, h), input);
+                        assert!(matches!(direct, Ok(Pixels::Yuv420(_, p)) if p == expected[2]), "unexpected float fallback");
+                    }
+                    let pictures = block_on(cx.movie_frames(comp, (0..5).collect(), &Held::new(), (Channels::Rgb, w, h), input));
+                    assert_eq!(pictures.len(), expected.len());
+                    for (frame, want) in pictures.iter().zip(&expected) {
+                        assert_eq!(frame.planes(profile.bit_depth(), w, h).unwrap().as_ref(), want, "{profile:?} {kind:?} sink {sink}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn short_non_strict_cpu_movie_packs_fresh_surfaces_without_reusing_frames() {
         use crate::encode::ByteSurface;
         use effectcraft_color::Label;
