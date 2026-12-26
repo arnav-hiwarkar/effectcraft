@@ -11,7 +11,7 @@ pairs per scene on one runner. The reference at `a7e813c8e` needs two
 recorded build corrections for the helper workspace and worker callback.
 The candidate must build from its committed sources.
 
-The report records 15 scenes, including motion, 4K, alpha, Main10 and
+The report separates the original 15 scenes from the full 20 scenes, including motion, 4K, alpha, Main10 and
 odd dimensions. Inspect the manifest, decoded outputs, per-scene medians,
 geometric mean and worst regression together. A partial run cannot
 establish a combined gain. The cold comparison does not establish deep
