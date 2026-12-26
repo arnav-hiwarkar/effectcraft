@@ -3,14 +3,27 @@
 use std::ops::Range;
 
 use effectcraft_raster::whole;
-use effectcraft_raster::yuv::{Codes420, Frame420, Planes, yuv420_row_pair, yuv420_row_pair_strided};
+use effectcraft_raster::yuv::{Codes420, Frame420, Planes, Yuv420, mean_rows, yuv420_row_pair_strided};
 use effectcraft_render::ByteRows;
 use rayon::prelude::*;
 
 use super::{Input, Pixels};
 
-pub(super) fn pack(input: Input, rows: &ByteRows<'_>, (w, h): (u32, u32)) -> Option<Pixels> {
-    if rows.size() != (w, h) || w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+fn complete_cells(rows: &ByteRows<'_>, (w, h): (u32, u32)) -> bool {
+    rows.size() == (w, h) && w > 0 && h > 0 && w.is_multiple_of(2) && h.is_multiple_of(2)
+}
+
+/// VP9 averages RGB before computing chroma. Never send it through the
+/// difference-averaging matrix, even for the one-cell background fill.
+pub(super) fn pack_mean(to: Yuv420, rows: &ByteRows<'_>, size: (u32, u32)) -> Option<Pixels> {
+    if to.codes != Codes420::EightMean || to.dither || !complete_cells(rows, size) {
+        return None;
+    }
+    Some(Pixels::Yuv420(to, Frame420::Bits8(write_planes(rows, mean_rows)?)))
+}
+
+pub(super) fn pack(input: Input, rows: &ByteRows<'_>, size: (u32, u32)) -> Option<Pixels> {
+    if !complete_cells(rows, size) {
         return None;
     }
     match input {
@@ -65,20 +78,27 @@ fn trim_pair(scratch: &mut [[u8; 4]], cols: Range<usize>, fill: [u8; 4]) -> (Ran
 }
 
 fn planar<T: Default + Copy + Send + Sync>(rows: &ByteRows<'_>, code: impl Fn(f32) -> T + Sync) -> Option<Planes<T>> {
+    write_planes(rows, |pixels, _, stride, [y, u, v]| yuv420_row_pair_strided(pixels.as_flattened(), y, stride, u, v, &code))
+}
+
+fn write_planes<T: Default + Copy + Send + Sync>(
+    rows: &ByteRows<'_>,
+    write: impl Fn(&[[u8; 4]], usize, usize, [&mut [T]; 3]) + Sync,
+) -> Option<Planes<T>> {
     let (w, h) = rows.size();
     let w = w as usize;
     let n = w.checked_mul(h as usize)?;
     // Convert one actual 2×2 cell, including the four chroma additions.
     let (mut luma, mut cb, mut cr) = ([T::default(); 4], [T::default()], [T::default()]);
     let fill = rows.background();
-    yuv420_row_pair([fill; 4].as_flattened(), &mut luma, &mut cb, &mut cr, &code);
+    write(&[fill; 4], 2, 2, [&mut luma, &mut cb, &mut cr]);
     // Initialize untouched margins directly to their final codes.
     let mut p = Planes { y: vec![luma[0]; n], u: vec![cb[0]; n / 4], v: vec![cr[0]; n / 4] };
     let pairs = p.y.par_chunks_exact_mut(2 * w).zip(p.u.par_chunks_exact_mut(w / 2)).zip(p.v.par_chunks_exact_mut(w / 2));
     pairs.enumerate().for_each_init(Vec::new, |scratch, (i, ((y, u), v))| {
         for (cols, pixels) in packed_runs(rows, i, scratch, fill) {
             let uv = cols.start / 2..cols.end / 2;
-            yuv420_row_pair_strided(pixels.as_flattened(), &mut y[cols.start..], w, &mut u[uv.clone()], &mut v[uv], &code);
+            write(pixels, cols.len(), w, [&mut y[cols.start..], &mut u[uv.clone()], &mut v[uv]]);
         }
     });
     Some(p)
@@ -136,6 +156,14 @@ mod tests {
         let id = project.add_item("Comp", Label::Red, None, ItemKind::Comp(comp.into()));
         let renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
         let rgba = renderer.comp_frame_cpu_packed(id, Tick::ZERO, Pack::Over(bg));
+        // The opaque WebM caller dispatches to a separate mean-colour kernel.
+        let mean = Yuv420::from(Codes420::EightMean);
+        let vp9 = renderer.comp_frame_cpu_packed_with(id, Tick::ZERO, Pack::Over(bg), |rows| {
+            <Pixels as crate::pipeline::Picture>::from_rows(Input::Yuv420(mean), rows, (w, h))
+        });
+        let Ok(Pixels::Yuv420(mode, got)) = vp9 else { panic!("expected VP9 row input") };
+        assert_eq!(mode, mean);
+        assert_eq!(got, mean.convert(&rgba, w as usize, h as usize));
         for input in [
             Input::Yuv420(Codes420::Eight.into()),
             Input::Yuv420(Codes420::Ten.into()),

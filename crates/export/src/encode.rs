@@ -161,7 +161,7 @@ impl Input {
             && (to.codes != Codes420::Ten || depth == BitDepth::Bpc8)
         {
             let from_float = Yuv420 { dither: depth != BitDepth::Bpc8, ..to };
-            if let Some(frame) = from_float.over_pairs_fitted(img, comp.background, w, h) {
+            if let Some(frame) = from_float.over_movie_fitted(img, comp.background, w, h) {
                 return Pixels::Yuv420(to, frame);
             }
         }
@@ -293,7 +293,10 @@ impl crate::pipeline::Picture for Pixels {
     }
 
     fn from_rows(input: Input, rows: &effectcraft_render::ByteRows<'_>, size: (u32, u32)) -> Option<Self> {
-        rows::pack(input, rows, size)
+        match input {
+            Input::Yuv420(to) if to.codes == Codes420::EightMean => rows::pack_mean(to, rows, size),
+            _ => rows::pack(input, rows, size),
+        }
     }
 
     fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, size: (u32, u32), k: u64, history: &mut Self::History) -> Option<Arc<Self>> {
@@ -400,10 +403,27 @@ pub(crate) trait VideoEncoder: Send {
     }
 }
 
+/// AV1 can replay even a one-picture tail. Under round-robin scheduling
+/// only the first groups beyond the initial wave can revisit a lane. With
+/// dynamic assignment this is just a storage heuristic, never a replay proof.
+pub(crate) fn trim_av1_caches<E>(encoders: &mut [E], frames: std::ops::Range<u64>, keyint: u32, disable: impl FnMut(&mut E)) {
+    let interval = u64::from(keyint);
+    if interval == 0 || frames.is_empty() || !frames.start.is_multiple_of(interval) {
+        return;
+    }
+    let groups = (frames.end - frames.start).div_ceil(interval);
+    let returning = groups.saturating_sub(encoders.len() as u64).min(encoders.len() as u64);
+    encoders[returning as usize..].iter_mut().for_each(disable);
+}
+
 /// Gops::batch assigns full groups j, j+n, ... to lane j. A partial tail
 /// cannot consume the HEVC cache. Leave the absolute end of eligible runs alone.
 fn trim_gop_caches(format: OutputFormat, encoders: &mut [Box<dyn VideoEncoder + '_>], frames: std::ops::Range<u64>, keyint: u32) {
     let interval = u64::from(keyint);
+    if format == OutputFormat::Av1 {
+        trim_av1_caches(encoders, frames, keyint, |encoder| encoder.single_gop(interval));
+        return;
+    }
     if format != OutputFormat::Hevc || interval == 0 || frames.is_empty() || !frames.start.is_multiple_of(interval) {
         return;
     }
