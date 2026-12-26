@@ -12,6 +12,8 @@ use effectcraft_time::FrameRate;
 pub mod bdrate;
 mod negotiate;
 pub mod preset;
+pub mod ring;
+pub mod session;
 mod wire;
 pub use negotiate::{Backend, Chroma, Codec, Plan, Reason, Receipt, Refusal, Rejection, Request, negotiate};
 pub use wire::{MAX_PACKET_BYTES, Message, PROTOCOL};
@@ -105,6 +107,11 @@ impl Av1Config {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+fn test_config() -> Av1Config {
+    Av1Config::from_output(&OutputModule::for_format(OutputFormat::Av1), &ProjectSettings::default(), (1279, 719), FrameRate::new(24, 1), None).unwrap()
 }
 
 #[cfg(test)]
