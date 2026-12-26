@@ -1006,26 +1006,32 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
         return Err(ExportError::Cancelled);
     }
-    // Limit both encoder lookahead and the render window, even if capture is abandoned mid-group.
+    // Plan before either the parallel scheduler or serial render window can cross a hit.
+    // Keep the boundary even if storage is abandoned before reaching it.
     let mut fresh_end = total;
     let mut capture = None;
+    let splice = fmt == OutputFormat::Hevc && !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1");
     if fmt == OutputFormat::Hevc
         && keyint > 0
         && !cfg!(target_arch = "wasm32")
-        && std::env::var("EFFECTCRAFT_PERIOD_REPLAY").is_ok_and(|v| v == "1")
+        && (splice || std::env::var("EFFECTCRAFT_PERIOD_REPLAY").is_ok_and(|v| v == "1"))
+        && (1..=i64::from(u32::MAX)).contains(&rate.num)
+        && (1..=i64::from(u32::MAX)).contains(&rate.den)
+        && u16::try_from(w).is_ok()
+        && u16::try_from(h).is_ok()
         && !wants_audio(job)
         && stream.is_none()
         && job.options.kept.is_none()
         && job.options.hardware.is_none()
         && gops.first().repeatable_interval() == Some(keyint)
-        && let Some(period) = crate::pipeline::period::seed_frames(job, comp, total, keyint)
-        && (1..total).contains(&period)
-        && period.is_multiple_of(u64::from(keyint))
-        && total.is_multiple_of(period)
-        && let Some(store) = period_packets::PeriodPackets::new(job, period, keyint)
+        && let Some(store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice))
+        && let Some(end) = store.next_hit()
     {
-        fresh_end = period;
+        fresh_end = end;
         capture = Some(store);
+    }
+    if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err(ExportError::Cancelled);
     }
     let first_run = Some(runs.next(0)).filter(|part| !part.replay()).map(|part| part.end.min(fresh_end));
     match first_run {
@@ -1164,14 +1170,24 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
             break;
         }
         if i == fresh_end {
-            let seed = capture.take();
+            // No queued pictures straddle this IDR. The software HEVC encoder emits
+            // immediately and has no delayed samples to drain at an intermediate seam.
             fresh_end = total;
-            if job.sound()
-                && let Some(packets) = seed.as_ref().and_then(|store| store.complete())
-            {
-                // Whole aligned periods only. Preserve the ordinary track clock and cancellation
-                // boundary. The normal final flush and file publication still run after the loop.
-                while i < total {
+            if let Some(mut store) = capture.take() {
+                while job.sound()
+                    && job.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
+                    && let Some(at) = store.next_hit()
+                {
+                    if at > i {
+                        // Keep the dictionary across fresh groups, e.g. C in A B A C A.
+                        fresh_end = at;
+                        capture = Some(store);
+                        break;
+                    }
+                    let Some(packets) = store.take_group(i) else { break };
+                    // The plan includes only full groups inside the output span. Never
+                    // re-capture a hit or credit a prefetched picture a second time.
+                    let start = i;
                     for packet in packets {
                         if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
                             return Err(ExportError::Cancelled);
@@ -1180,13 +1196,21 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                         i += 1;
                         st.advance(1)?;
                     }
+                    log::debug!(target: "effectcraft_export", "Replayed closed HEVC group {start}..{i} from this export");
                 }
+            }
+            if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(ExportError::Cancelled);
+            }
+            if i == total {
+                // Run the ordinary final flush through runs.ended(total).
                 continue;
             }
-            // Seed refused. No prefetch crossed this IDR and this encoder has no delayed packets.
-            drop(seed);
-            gops = new_gops(i..total)?;
-            trim_gop_caches(fmt, gops.encoders(), i..total, keyint);
+            // On any refusal restart fresh through EOF. Otherwise both types of
+            // prefetch must stop at the next hit, even after a multi-batch miss.
+            drop(gops);
+            gops = new_gops(i..fresh_end)?;
+            trim_gop_caches(fmt, gops.encoders(), i..fresh_end, keyint);
         }
         let mut part = runs.next(i);
         if part.replay() {
