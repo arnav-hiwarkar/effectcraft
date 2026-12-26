@@ -966,10 +966,9 @@ impl<'a> Renderer<'a> {
         if pl.matrices.len() != 1 {
             // A shutter's weighted sum is blended after it, once.
             let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
-            let (acc, x, y) = WarpSource::new(&buf.img).isolated(size, &pl.matrices, &sum)?;
-            let mut img = Image::new(acc.width, acc.height);
-            img.blend_from(&acc, BlendMode::Normal, opacity, 0);
-            return Some((img, x, y));
+            let (mut acc, x, y) = WarpSource::new(&buf.img).isolated(size, &pl.matrices, &sum)?;
+            finish_isolated_shutter(&mut acc, opacity);
+            return Some((acc, x, y));
         }
         let opts = WarpOpts { sampling: pl.sampling, opacity, clip: self.clip.map(|c| c.to_rect()), ..Default::default() };
         WarpSource::new(&buf.img).isolated(size, &pl.matrices, &opts)
@@ -1632,6 +1631,15 @@ fn warp_stack(
     }
 }
 
+/// Normal over transparent black, reusing the owned shutter sum. Match
+/// Image::blend_from's coverage test *before* opacity, including hidden RGB
+/// at zero alpha. Scaling alone would also miss the blend's nonfinite math.
+fn finish_isolated_shutter(img: &mut Image, opacity: f32) {
+    img.data.par_iter_mut().with_min_len(4096).for_each(|p| {
+        *p = if p[3] <= 0.0 { [0.0; 4] } else { effectcraft_color::blend_pixel(BlendMode::Normal, [0.0; 4], p.map(|v| v * opacity), 0.5) };
+    });
+}
+
 fn apply_matte_pixel(p: &mut [f32; 4], q: [f32; 4], kind: MatteKind) {
     let k = match kind {
         MatteKind::Alpha => q[3],
@@ -1812,6 +1820,31 @@ fn narrow(footprint: Region, drawn: Option<[u32; 4]>) -> Region {
         Region::Rect(f) => {
             let q = color::PxRect { x0: r.x0.max(f.x0), y0: r.y0.max(f.y0), x1: r.x1.min(f.x1), y1: r.y1.min(f.y1) };
             if q.x0 >= q.x1 || q.y0 >= q.y1 { Region::Empty } else { Region::Rect(q) }
+        }
+    }
+}
+
+#[test]
+fn isolated_shutter_matches_normal_over_clear_before_matte() {
+    let sum = Image {
+        width: 3,
+        height: 2,
+        data: vec![
+            [0.9, 0.1, 0.7, 0.0],
+            [0.1, 0.2, 0.3, -0.01],
+            [0.28, 0.0, 0.39, 0.39],
+            [2.0, 0.33, -0.0, 1.0],
+            [f32::INFINITY, 0.0, -0.0, 0.5],
+            [0.15, 0.0, 0.0, f32::NAN],
+        ],
+    };
+    for opacity in [0.0, 0.73, 1.0] {
+        let mut expected = Image::new(sum.width, sum.height);
+        expected.blend_from(&sum, BlendMode::Normal, opacity, 0);
+        let mut actual = sum.clone();
+        finish_isolated_shutter(&mut actual, opacity);
+        for (a, b) in actual.data.iter().flatten().zip(expected.data.iter().flatten()) {
+            assert!(a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan());
         }
     }
 }
