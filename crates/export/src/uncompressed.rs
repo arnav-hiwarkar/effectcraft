@@ -21,6 +21,23 @@ pub(crate) struct Raw {
     alpha: bool,
 }
 
+/// Skip clear margins both in place and in a freshly zeroed destination.
+/// Inspect all four channels. Straight RGB can survive zero alpha.
+fn argb_span(row: &[[u8; 4]]) -> std::ops::Range<usize> {
+    const CLEAR: [[u8; 4]; 16] = [[0; 4]; 16];
+    let (blocks, tail) = row.as_chunks::<16>();
+    let first = blocks.iter().position(|b| b != &CLEAR).unwrap_or(blocks.len());
+    let start = first * 16;
+    if tail.iter().any(|p| *p != [0; 4]) {
+        return start..row.len();
+    }
+    if first == blocks.len() {
+        return 0..0;
+    }
+    let skip = blocks[first + 1..].iter().rev().take_while(|b| **b == CLEAR).count();
+    start..(blocks.len() - skip) * 16
+}
+
 impl Raw {
     /// `alpha`: write ARGB (depth 32); otherwise RGB (depth 24).
     pub(crate) fn new(w: u32, h: u32, alpha: bool) -> Result<Raw> {
@@ -98,14 +115,11 @@ impl VideoEncoder for Raw {
         }
         let mut data = std::mem::take(rgba);
         data.par_chunks_exact_mut(row).with_min_len(8).for_each(|line| {
-            // Clear margins already have the right order. Zero alpha alone
-            // is insufficient: straight colour may still carry RGB.
-            let (blocks, tail) = line.as_chunks::<64>();
-            if blocks.iter().any(|b| b != &[0; 64]) || tail.iter().any(|&v| v != 0) {
-                for pixel in line.as_chunks_mut::<4>().0 {
-                    let [r, g, b, a] = *pixel;
-                    *pixel = [a, r, g, b];
-                }
+            let pixels = line.as_chunks_mut::<4>().0;
+            let span = argb_span(pixels);
+            for pixel in &mut pixels[span] {
+                let [r, g, b, a] = *pixel;
+                *pixel = [a, r, g, b];
             }
         });
         Some(Packet { data, key: true, cto: 0 })
@@ -127,7 +141,9 @@ impl VideoEncoder for Raw {
         let mut data = vec![0u8; size];
         data.par_chunks_exact_mut(row).zip(pixels.par_chunks_exact(w)).with_min_len(8).for_each(|(out, src)| {
             if self.alpha {
-                for (o, &[r, g, b, a]) in out.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                let span = argb_span(src);
+                let dst = &mut out.as_chunks_mut::<4>().0[span.clone()];
+                for (o, &[r, g, b, a]) in dst.iter_mut().zip(&src[span]) {
                     *o = [a, r, g, b];
                 }
             } else {
@@ -182,6 +198,29 @@ mod tests {
             let mut input = Arc::new(Pixels::Rgba(bytes));
             assert!(raw.take_sample(&mut input).is_none());
             assert!(matches!(&*input, Pixels::Rgba(bytes) if bytes.len() == len && bytes.iter().all(|&v| v == 17)));
+        }
+    }
+
+    #[test]
+    fn sparse_argb_keeps_isolated_edge_pixels_and_hidden_colour_on_both_paths() {
+        for w in [1, 15, 16, 17, 33, 257] {
+            let mut raw = Raw::new(w, 1, true).unwrap();
+            let w = w as usize;
+            for x in 0..w {
+                let mut input = vec![0; 4 * w];
+                let mut expected = vec![0; 4 * w];
+                input[4 * x..4 * x + 4].copy_from_slice(&[9, 19, 29, 0]);
+                expected[4 * x..4 * x + 4].copy_from_slice(&[0, 9, 19, 29]);
+                // A second island across the clear interior.
+                let other = 4 * (w - x - 1);
+                if other != 4 * x {
+                    input[other + 3] = 127;
+                    expected[other] = 127;
+                }
+                let mut frame = Arc::new(Pixels::Rgba(input));
+                assert_eq!(raw.encode(&frame, 0).unwrap()[0].data, expected);
+                assert_eq!(raw.take_sample(&mut frame).unwrap().data, expected);
+            }
         }
     }
 
