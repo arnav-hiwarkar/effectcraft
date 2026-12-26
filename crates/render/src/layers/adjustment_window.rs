@@ -74,7 +74,7 @@ impl Renderer<'_> {
         // positive matte contributes zero everywhere outside its own landing.
         if let Some((m, kind)) = self.track_matte(ctx, layer)
             && layer.masks().is_none_or(|masks| masks.children.is_empty())
-            && !self.blurred(ctx, layer)
+            && self.single_placement(ctx, layer)
             && let Some(grid) = self.solid_grid(layer)
         {
             let window = SourceWindow { size: [grid.width, grid.height], offset: [0.0; 2], scale: grid.scale };

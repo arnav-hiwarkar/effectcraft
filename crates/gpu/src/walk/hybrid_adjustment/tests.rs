@@ -313,6 +313,7 @@ fn screen_overshoot_returns_the_unmodified_canvas_for_cpu_retry() {
 fn export_walk_bounds_a_full_adjustment_by_its_matte_without_an_opt_in() {
     let Some(g) = gpu() else { return };
     let mut s = Scene::new(BitDepth::Bpc32);
+    s.p.comp_mut(s.cid).unwrap().enable_motion_blur = true;
     let backdrop = s.solid([0.0; 3], 97, 61);
     s.push(backdrop);
     let mut m = s.solid([1.0; 3], 13, 11);
@@ -321,13 +322,15 @@ fn export_walk_bounds_a_full_adjustment_by_its_matte_without_an_opt_in() {
     let provider = s.push(m);
     let mut layer = s.solid([1.0; 3], 97, 61);
     layer.switches.adjustment = true;
+    layer.switches.motion_blur = true;
     layer.track_matte = Some(TrackMatte { layer: provider, kind: MatteKind::Alpha });
     s.effect(&mut layer, "ec.blur.gaussian", &[("blurriness", n(2.0))]);
     s.effect(&mut layer, "ec.channel.invert", &[]);
     s.push(layer);
     let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
     r.accel = Some(g);
-    r.job = Some(1);
+    // A non-strict export deliberately has no cache job number.
+    r.gpu_export = true;
     let expected = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, Tick::ZERO);
     let prior = ops::MATTE_PIXELS.with(std::cell::Cell::get);
     let result = g.render(&r, s.cid, Tick::ZERO).unwrap();

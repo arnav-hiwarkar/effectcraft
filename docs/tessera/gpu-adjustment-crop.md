@@ -1,7 +1,7 @@
 # GPU adjustment crops
 
-Native strict GPU exports automatically consider small pointwise and
-sampled Gaussian adjustments. Set `EFFECTCRAFT_GPU_ADJUST_CROP=0` to disable
+Native GPU exports automatically consider small pointwise and
+sampled Gaussian adjustments even when missing footage is allowed. Set `EFFECTCRAFT_GPU_ADJUST_CROP=0` to disable
 the hybrid path or `1` to include the wider experimental cases below.
 Deferred readback and browser renders keep ordinary placement. Enable trace logging for
 `effectcraft_gpu` to see the coverage and input rectangles, whole-canvas
