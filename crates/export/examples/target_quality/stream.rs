@@ -81,6 +81,29 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_complete_stream_still_requires_success_from_both_children() {
+        use std::fs::File;
+        use std::process::Command;
+
+        for (decoder_exit, metric_exit) in [("0", "0"), ("1", "0"), ("0", "1")] {
+            let dir = tempfile::tempdir().unwrap();
+            let decoded = dir.path().join("decoded.yuv");
+            let received = dir.path().join("received");
+            let mut decoder = Command::new("sh");
+            decoder.args(["-c", r#"printf abcd; exit "$1""#, "decoder", decoder_exit]);
+            let mut metric = Command::new("sh");
+            metric.args(["-c", r#"cat "$1" || exit 2; exit "$2""#, "metric"]).arg(&decoded).arg(metric_exit);
+            metric.stdout(File::create(&received).unwrap());
+            let result = super::score(decoder, metric, &decoded, 4, false);
+            assert_eq!(result.is_ok(), decoder_exit == "0" && metric_exit == "0");
+            if result.is_ok() {
+                assert_eq!(std::fs::read(&received).unwrap(), b"abcd");
+            }
+        }
+    }
+
     #[test]
     fn split_words_and_a_partial_last_block_relay_exactly_or_fail_closed() {
         let mut words = [255, 3].repeat(32771);

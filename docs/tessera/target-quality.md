@@ -1,6 +1,6 @@
 # Sampled delivery quality experiment
 
-The native `effectcraft-export` example `target_quality` has two modes.
+The native `effectcraft-export` example `target_quality` supports paired analysis and two tuning modes.
 `compare` measures already decoded CPU and VideoToolbox pictures.
 `tune` searches installed SVT-AV1 settings, encodes one silent MP4 with
 the selected setting, and evaluates every output picture before publication.
@@ -76,8 +76,26 @@ drawing conclusions. A threshold alone cannot demonstrate equivalence.
    the same filesystem. Hard-link failure ends the run without replacement.
 
 Use a private staging parent with room for every sample window, the movie,
-one raw decoded movie and metric logs. The tools are blocking subprocesses.
+metric logs and, in regular file mode, one raw decoded movie. The tools are blocking subprocesses.
 Apply lab time and disk limits externally. The example does not validate
 MP4 seek behavior, timestamps, player compatibility or audio. Review those
 independently before using a delivery. Retain unsuccessful attempts when
 reporting paired results and repeat alternating runs before claiming gains.
+
+## Streaming decoded pictures on Unix
+
+Replace `tune` with `tune-stream` to pass decoded raw video to the metric
+through a 64 KiB buffer in every trial, including full verification.
+This needs a working `/dev/stdin` and a scorer that accepts non-seekable
+raw input. The staging directory contains a private `.yuv` symlink to the
+scorer’s own stdin. Reference windows and the encoded movie still use files.
+If the installed tool cannot consume a pipe, the attempt fails. Run `tune`
+separately for the file-backed path.
+
+The relay reads exactly the planned byte count, checks 10-bit words even
+when split across reads, and requires EOF. Both processes must exit
+successfully. The same complete ordered CSV and shot gates apply. Keep
+external time limits on the entire process group. Compare all frame scores
+for matched recipes and identical input files before treating the modes as
+interchangeable. Different measured times may change the selected recipe.
+The stream saves decoded staging space but can increase CPU contention.
