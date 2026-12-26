@@ -1,10 +1,11 @@
+# Original fork generators from 10wh/bench-repeat 486c019cd. All media generated on the CI runner.
 import json,subprocess,sys,os
 W=os.environ['BENCH']; BIN=sys.argv[1]
+os.makedirs(f'{W}/proj',exist_ok=True)
 def build(name,c):
     a=f'{W}/proj/{name}.args'; open(a,'w').write(''.join(f'{i}\n{json.dumps(p)}\n' for i,p in c))
     r=subprocess.run([BIN,'--empty','run','--args-file',a,'--save-as',f'{W}/proj/{name}.ecproj'],capture_output=True,text=True)
-    print(name,r.returncode,r.stderr[-400:])
-    r.check_returncode()
+    if r.returncode: sys.exit(r.stdout + r.stderr)
 def comp(n,w,h,d): return ('comp.new',dict(name=n,width=w,height=h,frameRate=30,duration=d))
 def key(p,t,v): return ('prop.addKey',dict(path=p,time=t,value=v))
 def st(p,v): return ('prop.set',dict(path=p,value=v))
@@ -44,9 +45,23 @@ def cards(w,h,n=14,d=3.0):
     for i in range(2):
         c+=[('layer.newShape',dict(kind='star',size=[240*s,240*s],fill='#ff6644')),key('transform/position',0,[200*s,(300+400*i)*s,0]),key('transform/position',d,[1700*s,(300+400*i)*s,0]),key('transform/rotation',0,0),key('transform/rotation',d,180)]
     return c
-
-# Reuse the fork's authored procedural benchmarks (10wh/bench-draw2 8553f068d).
-# photo.png and every video here are generated in the temporary CI working directory.
+def nest(inner,w,h,d):
+    # `inner`'s comp as Board, and a new Main to put it in.
+    return [(i,dict(p,name='Board') if i=='comp.new' else p) for i,p in inner]+[comp('Main',w,h,d)]
+def zoom(w,h,d=3.0):
+    # A still board pushed in on slowly, with a blurred copy behind and a moving title over it.
+    still=[x for x in cards(w,h,14,d)]; cut=[i for i,x in enumerate(still) if x[0]=='layer.newShape'][-2]; s=w/1920
+    c=nest(still[:cut],w,h,d)
+    c+=[('layer.addItem',dict(item='Board')),st('transform/scale',[140,140,100]),fx('ec.blur.gaussian'),st('effects/#1/blurriness',30*s)]
+    c+=[('layer.addItem',dict(item='Board')),key('transform/scale',0,[80,80,100]),key('transform/scale',d,[95,95,100])]
+    c+=[('layer.newText',dict(text='Push in',size=int(120*s),fill='#ffcc55')),key('transform/position',0,[w*0.2,h*0.5,0]),key('transform/position',d,[w*0.8,h*0.5,0])]
+    return c
+def grid(w,h,d=2.0):
+    # One moving comp shown nine times.
+    c=nest(moving(w,h,6,d),w,h,d)
+    for i in range(9): c+=[('layer.addItem',dict(item='Board')),st('transform/scale',[32,32,100]),st('transform/position',[w*(i%3+0.5)/3,h*(i//3+0.5)/3,0])]
+    return c
+# Reuse our fork scene generators from 10wh/bench-draw2 8553f068d.
 def sw(n,v=True): return ('layer.setSwitch',dict(switch=n,value=v))
 def ren(n): return ('layer.rename',dict(name=n))
 def text(t,size,fill='#ffffff'): return ('layer.newText',dict(text=t,size=size,fill=fill))
@@ -97,28 +112,55 @@ def three(d=1.0,light=True):
         if light: c+=[('layer.castsShadows',dict(value=True))]
     if light: c+=[('layer.newLight',dict(kind='Spot',name='Key',castsShadows=True,intensity=110,coneAngle=100,shadowDiffusion=20,position=[600,-600,-1500],poi=[960,600,0])),('layer.newLight',dict(kind='Ambient',name='Fill',intensity=35))]
     return c+[('layer.newCamera',dict(name='Cam',type='twoNode',preset='35mm',poi=[960,560,0])),key('transform/position',0,[300,300,-2200]),key('transform/position',d,[1600,350,-1900])]
-def smoke(d=1.0):
-    # Moving noise behind, letters and a picture bent by turbulence and by the noise.
-    c=[comp('Noise',1920,1080,d),('layer.newSolid',dict(name='N',color='#000000')),fx('ec.noise.fractal'),key('effects/#1/evolution',0,0),key('effects/#1/evolution',d,180)]
-    c+=[comp('Main',1920,1080,d)]+kenburns(d,False)+[('layer.addItem',dict(item='Noise')),ren('Map'),('layer.setBlendMode',dict(mode='screen')),st('transform/opacity',40)]
-    c+=[text('SMOKE AND HEAT',220),fx('ec.distort.turbulentdisplace'),key('effects/#1/evolution',0,0),key('effects/#1/evolution',d,120)]
-    c+=[text('displaced',160),st('transform/position',[960,820,0]),fx('ec.distort.displacementmap'),st('effects/#1/displacementMapLayer',82),st('effects/#1/maxHorizontal',40),st('effects/#1/maxVertical',40)]
-    return c
 
-# The footage case reimports a movie of our generated moving scene, following
-# 10wh/bench-flow-bytes 7343fe764. No external media is fetched.
-for name, commands in {
-    'title': title(1920,1080), 'cards': cards(1920,1080), 'moving': moving(1920,1080),
-    'moving4k': moving(3840,2160,12,0.6), 'smoke': smoke(), 'three': three(),
-    'mattes': mattes(), 'mblur': mblur(),
-}.items():
-    build(name,commands)
-subprocess.run([BIN,'--demo','run','comp.open','{"comp":"EffectCraft Intro"}',
-                'comp.settings','{"name":"Main","duration":2.002}',
-                '--save-as', f'{W}/proj/demo.ecproj'],check=True)
-clip = f'{W}/proj/source.mp4'
-subprocess.run([BIN,'render','--project',f'{W}/proj/moving.ecproj','--comp','Main',
-                '--out',clip,'--format','h264','--bitrate','15000'],check=True)
-build('footage',[('file.import',dict(paths=[clip])),comp('Main',1920,1080,2.0),
-                 ('layer.addItem',dict(item='source.mp4'))])
-build('odd', moving(641,361,3,0.4))
+
+def footage():
+    # Original synthetic footage generated at run time with FFmpeg, as in
+    # 10wh/bench-flow-bytes 7343fe764. The noise track exercises AAC and A/V sync.
+    clip = f'{W}/proj/scene.mp4'
+    subprocess.run([
+        'ffmpeg','-v','error','-nostdin','-y','-f','lavfi','-i',
+        'mandelbrot=size=1920x1080:rate=30:start_scale=2:end_scale=0.4:end_pts=90,format=yuv420p',
+        '-f','lavfi','-i','anoisesrc=r=48000:seed=17:amplitude=0.05',
+        '-t','3','-c:v','libx264','-preset','veryfast','-g','30','-bf','2','-crf','20',
+        '-color_primaries','bt709','-color_trc','bt709','-colorspace','bt709',
+        '-color_range','tv','-c:a','aac','-ac','2',clip
+    ],check=True)
+    return [('file.import',dict(paths=[clip])),comp('Main',1920,1080,2),
+            ('layer.addItem',dict(item='scene.mp4')),
+            text('From the studio',96),key('transform/position',0,[100,880,0]),
+            key('transform/position',2,[920,880,0])]
+
+
+def alpha():
+    # Moving, antialiased edges at varying opacity against transparency.
+    return [comp('Main',1920,1080,2),shape('ellipse',640,640,'#f0e8ff'),
+            key('transform/opacity',0,5),key('transform/opacity',2,100),
+            key('transform/position',0,[480,540,0]),key('transform/position',2,[1440,540,0])]
+
+
+def fractal():
+    return [comp('Main',1920,1080,1),('layer.newSolid',dict(name='Noise',color='#000000')),
+            fx('ec.noise.fractal'),key('effects/#1/evolution',0,0),key('effects/#1/evolution',1,180)]
+
+
+P = dict(
+    title=lambda: title(1920,1080), cards=lambda: cards(1920,1080),
+    moving=lambda: moving(1920,1080), grid=lambda: grid(1920,1080),
+    moving4k=lambda: moving(3840,2160,12,1), cards4k=lambda: cards(3840,2160,14,1),
+    movinglong=lambda: moving(1920,1080,12,10), zoom=lambda: zoom(1920,1080),
+    titlemb=lambda: title(1920,1080,True), title4k=lambda: title(3840,2160),
+    zoom4k=lambda: zoom(3840,2160,1),
+    mattes=mattes, mblur=mblur, three=three, fractal=fractal,
+    footage=footage, alpha=alpha, odd=lambda: moving(1919,1079),
+    deep=lambda: [('file.projectSettings',dict(bitDepth=32))]+moving(1920,1080,12,1),
+)
+CORPUS = 'demo title cards moving grid footage fractal three mattes mblur moving4k cards4k alpha deep odd'.split()
+
+if __name__ == '__main__':
+    for n in sys.argv[2:] or CORPUS:
+        if n == 'demo':
+            subprocess.run([BIN,'--demo','run','comp.open',json.dumps(dict(comp='EffectCraft Intro')),
+                            '--save-as',f'{W}/proj/demo.ecproj'],check=True)
+        else:
+            build(n, P[n]())

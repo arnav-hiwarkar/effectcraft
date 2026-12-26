@@ -1,4 +1,5 @@
 """Paired end-to-end macOS exports. Fail on any fallback or missing result."""
+from fractions import Fraction
 import hashlib
 import json
 import os
@@ -24,10 +25,13 @@ def export(scene, codec, mode, rep, raw=None):
     output = work / "out" / f"{scene}-{mode}-{codec}-{rep}.mp4"
     kbps = "60000" if scene.endswith("4k") else "15000"
     env = os.environ.copy()
+    env["EC_FRAMES"] = str(SCENES[scene])
+    if scene == "footage":
+        env["EC_AUDIO"] = "1"
     if raw:
         env["EC_RAW_REFERENCE"] = str(raw)
     args = ["/usr/bin/time", "-l", bin_dir / "hardware_export", helpers[mode],
-            project, "Main", output, codec, kbps]
+            project, "EffectCraft Intro" if scene == "demo" else "Main", output, codec, kbps]
     started = time.perf_counter()
     proc = subprocess.run(args, text=True, capture_output=True, timeout=360, env=env)
     elapsed = time.perf_counter() - started
@@ -49,7 +53,7 @@ def export(scene, codec, mode, rep, raw=None):
 def capture(scene):
     width, height, fps, frames = spec(scene)
     expected = width * height * 3 // 2 * frames
-    if expected > 600_000_000 or shutil.disk_usage(work).free < 3 * expected:
+    if expected > 950_000_000 or shutil.disk_usage(work).free < 3 * expected:
         raise RuntimeError("reference exceeds disk budget")
     hashes = []
     for codec in CODECS:
@@ -72,7 +76,19 @@ def capture(scene):
     print(f"source {scene} {width}x{height} {fps} {frames} yuv420p limited bt709 {hashes[0]}")
 
 by_codec = {codec: {} for codec in CODECS}
+def check_source(scene, dimensions):
+    project = json.loads((work / "proj" / (scene + ".ecproj")).read_text())
+    comp = "EffectCraft Intro" if scene == "demo" else "Main"
+    record, = [item["kind"] for item in project["items"].values() if item["name"] == comp]
+    width, height, fps, count = dimensions
+    rate = record["frame_rate"]
+    if ((record["width"], record["height"]) != (width, height)
+            or Fraction(rate["num"], rate["den"]) != fps
+            or record["duration"] * fps != count * 254016000000):
+        raise RuntimeError(f"{scene} project geometry or timeline changed")
+
 for scene in SCENES:
+    check_source(scene, spec(scene))
     capture(scene)
     for codec in CODECS:
         samples = {"builtin": [], "vt": []}
@@ -89,23 +105,29 @@ for codec, speeds in by_codec.items():
 
 # Exceptional requests are never counted in performance. The existing output-size policy
 # crops each odd dimension by one before either encoder sees the picture.
+for scene, dimensions in [("odd", (1919, 1079, Fraction(30), 60)),
+                          ("alpha", (1920, 1080, Fraction(30), 60)),
+                          ("deep", (1920, 1080, Fraction(30), 30))]:
+    check_source(scene, dimensions)
 odd = work / "proj" / "odd.ecproj"
+alpha = work / "proj" / "alpha.ecproj"
+deep = work / "proj" / "deep.ecproj"
 for codec in CODECS:
     output = keep / f"odd-{codec}.mp4"
     args = [bin_dir / "hardware_export", vt, odd, "Main", output, codec, "2500"]
-    result = subprocess.run(args, text=True, capture_output=True, check=True, timeout=60)
+    result = subprocess.run(args, text=True, capture_output=True, check=True, timeout=180)
     if markers["vt"] not in result.stdout:
-        raise RuntimeError(f"odd size: expected 641x361 -> 640x360 on VT: {result.stdout}")
-    print("geometry", codec, "641x361 -> 640x360", result.stdout)
+        raise RuntimeError(f"odd size: expected 1919x1079 -> 1918x1078 on VT: {result.stdout}")
+    print("geometry", codec, "1919x1079 -> 1918x1078", result.stdout)
     params = json.dumps(dict(comp="Main", format=codec, channels="rgba"))
-    refused = subprocess.run([bin_dir.parent / "effectcraft-cli", "--project", odd, "exec",
+    refused = subprocess.run([bin_dir.parent / "effectcraft-cli", "--project", alpha, "exec",
                               "renderQueue.add", params], capture_output=True, text=True, timeout=30)
     if refused.returncode == 0 or "no alpha channel" not in refused.stderr + refused.stdout:
         raise RuntimeError(f"RGBA was not explicitly refused for {codec}: {refused.stderr}")
     print(codec, "RGBA refused before queueing")
 output = keep / "main10.mp4"
-result = subprocess.run([bin_dir / "main10_export", vt, odd, "Main", output, "hevc", "2500"],
-                        text=True, capture_output=True, check=True, timeout=60)
+result = subprocess.run([bin_dir / "main10_export", vt, deep, "Main", output, "hevc", "2500"],
+                        text=True, capture_output=True, check=True, timeout=180, env=dict(os.environ, EC_FRAMES="30"))
 if "hardware encoding was not used" not in result.stdout or "8-bit only" not in result.stdout:
     raise RuntimeError(f"Main10 fallback not declared: {result.stdout}")
 print("Main10 software fallback", result.stdout)

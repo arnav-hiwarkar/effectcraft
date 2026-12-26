@@ -16,6 +16,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { ref: '${{ env.APP }}', fetch-depth: 0 }
+      - name: Check synthetic footage and independent decoder prerequisites
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install --force-bottle ffmpeg
+          fi
+          ffmpeg -hide_banner -encoders 2>&1 | grep ' libx264 '
+          ffprobe -version
       - uses: Swatinem/rust-cache@v2
         with: { prefix-key: hw-mac, workspaces: ". -> target\nhelpers/videotoolbox -> target" }
       - run: cd helpers/videotoolbox && cargo clippy --all-targets -- -D warnings && cargo build --release
@@ -32,6 +39,13 @@ jobs:
           (cd /tmp/lib && git apply /tmp/lib.patch)
           echo 'paths = ["/tmp/lib/crates/video"]' > /tmp/video.toml
           cp /tmp/b/hw/null_helper.rs crates/host/examples/
+          # Identical test-only renderQueue options for both paths, matching the census GOPs.
+          sed -i '' '/let mut item = json!/a\
+              let frames = std::env::var("EC_FRAMES").unwrap_or_else(|_| "60".into()).parse::<u32>().map_err(|e| e.to_string())?;\
+              item["keyframeInterval"] = json!((frames / 3).min(30));\
+              item["audio"] = json!(std::env::var_os("EC_AUDIO").is_some());
+          ' crates/host/examples/hardware_export.rs
+          grep -F 'item["keyframeInterval"]' crates/host/examples/hardware_export.rs
           # A test-only driver requests Main10 through the real renderQueue API.
           sed 's/"rateControl": "bitrate"/"rateControl": "bitrate", "profile": "main10"/' crates/host/examples/hardware_export.rs > crates/host/examples/main10_export.rs
           cargo --config /tmp/video.toml build --release -p effectcraft-cli -p effectcraft-host --bins --example hardware_export --example null_helper --example main10_export --message-format=json-render-diagnostics > /tmp/build.jsonl
@@ -41,18 +55,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: observations, path: results.txt }
-      - uses: actions/upload-artifact@v4
-        with: { name: movies, path: /tmp/w/keep, compression-level: 0, retention-days: 1, if-no-files-found: error }
-  quality:
-    needs: mac
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with: { name: movies, path: m }
-      - run: sudo apt-get update -q && sudo apt-get install -qy ffmpeg
-      - run: bash hw/quality.sh m 2>&1 | tee quality.txt
+      - run: bash /tmp/b/hw/quality.sh /tmp/w/keep 2>&1 | tee quality.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: quality, path: quality.txt }

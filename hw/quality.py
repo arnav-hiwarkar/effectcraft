@@ -44,7 +44,7 @@ def inspect(path, codec, spec, depth=8):
     if any(frame["pts"] * tb != n / rate for n, frame in enumerate(frames)):
         raise RuntimeError(f"{path.name} presentation timeline differs from the source")
     keys = [n for n, frame in enumerate(frames) if frame["key_frame"]]
-    if count > math.ceil(rate * 2) and len(keys) == 1:
+    if max(b - a for a, b in zip(keys, keys[1:] + [count])) > min(count // 3, 30):
         raise RuntimeError(f"{path.name} missing the periodic sync sample")
     if len(keys) > 1:
         seek_check(path, keys[len(keys) // 2], rate, count)
@@ -64,6 +64,31 @@ def seek_check(path, index, rate, count):
         raise RuntimeError(f"{path.name} keyframe {index} is not independently seekable")
     print(path.name, "seeked from frame", index, "matches linear decode")
 
+def check_audio(scene, path):
+    data = json.loads(run(["ffprobe", "-v", "warning", "-select_streams", "a",
+                           "-show_streams", "-show_frames", "-show_entries",
+                           "stream=codec_name,channels,start_pts,duration_ts,time_base,sample_rate:frame=pts,nb_samples",
+                           "-of", "json", path]))
+    if scene != "footage":
+        if data.get("streams"):
+            raise RuntimeError(f"{path.name}: unexpected audio")
+        return None
+    stream, = data["streams"]
+    tb = Fraction(stream["time_base"])
+    if (stream["codec_name"] != "aac" or stream["channels"] != 2
+            or int(stream["sample_rate"]) != 48000 or stream["start_pts"] != 0
+            or stream["duration_ts"] * tb != 2):
+        raise RuntimeError(f"{path.name}: audio track changed")
+    n = 0
+    for frame in data["frames"]:
+        if frame["pts"] * tb != Fraction(n, 48000):
+            raise RuntimeError(f"{path.name}: audio timeline changed")
+        n += frame["nb_samples"]
+    if not 96000 <= n < 97024:
+        raise RuntimeError(f"{path.name}: unexpected AAC padding")
+    return run(["ffmpeg", "-nostdin", "-v", "warning", "-xerror", "-err_detect", "explode",
+                "-i", path, "-map", "0:a", "-f", "hash", "-"])
+
 def quality(scene, codec, mode, raw, directory):
     movie = root / f"{scene}-{mode}-{codec}.mp4"
     width, height, fps, frames = spec(scene)
@@ -77,7 +102,7 @@ def quality(scene, codec, mode, raw, directory):
     data = [dict(x.split(":") for x in line.split()) for line in stats.read_text().splitlines()]
     if len(data) != frames:
         raise RuntimeError(f"{movie} compared {len(data)} of {frames} frames")
-    return metadata.get("chroma_location"), movie.stat().st_size, data
+    return metadata.get("chroma_location"), movie.stat().st_size, data, check_audio(scene, movie)
 
 def compare(scene):
     with tempfile.TemporaryDirectory() as td:
@@ -95,8 +120,10 @@ def compare(scene):
         if raw.stat().st_size != expected or digest.hexdigest() != (root / f"{scene}.sha256").read_text():
             raise ValueError(f"{scene}: capture count or digest mismatch")
         for codec in CODECS:
-            loc_a, size_a, before = quality(scene, codec, "builtin", raw, directory)
-            loc_b, size_b, after = quality(scene, codec, "vt", raw, directory)
+            loc_a, size_a, before, audio_a = quality(scene, codec, "builtin", raw, directory)
+            loc_b, size_b, after, audio_b = quality(scene, codec, "vt", raw, directory)
+            if audio_a != audio_b:
+                raise ValueError(f"{scene}: decoded audio changed")
             if not loc_a or loc_a != loc_b:
                 raise ValueError(f"{scene}: chroma siting unknown or changed: {loc_a}, {loc_b}")
             print(scene, codec, "VT size / software", size_b / size_a)
@@ -114,7 +141,8 @@ for scene in SCENES:
         failures.append(f"{scene}: {exc}")
         print("ERROR", failures[-1])
 for filename, codec, depth in [("odd-h264.mp4", "h264", 8), ("odd-hevc.mp4", "hevc", 8), ("main10.mp4", "hevc", 10)]:
-    inspect(root / filename, codec, (640, 360, Fraction(30), 12), depth)
+    shape = (1920, 1080, Fraction(30), 30) if depth == 10 else (1918, 1078, Fraction(30), 60)
+    inspect(root / filename, codec, shape, depth)
     run(["ffmpeg", "-nostdin", "-v", "warning", "-xerror", "-err_detect", "explode",
          "-i", root / filename, "-map", "0:v", "-f", "null", "-"])
 if failures:
