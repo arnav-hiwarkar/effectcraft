@@ -6,11 +6,26 @@ use std::path::{Path, PathBuf};
 use effectcraft_color::Label;
 use effectcraft_project::build::{self, Ids};
 use effectcraft_project::{Comp, Footage, FootageKind, ItemId, ItemKind, Layer, LayerSource, Project, Solid, Value};
-use effectcraft_render::reads::{FileStamp, ReadFiles, ReadLog};
+use effectcraft_render::reads::{FileStamp, ReadFile, ReadFiles, ReadLog};
 use effectcraft_render::{LayerCache, RenderOpts, Renderer};
 use effectcraft_time::FrameRate;
 
 use crate::MediaPool;
+
+/// The pool keeps a decoded picture with the list [`super::captured`] gives, and notes that list
+/// on each later hit: the mark must come through both.
+#[test]
+fn an_unrepeatable_picture_is_not_kept_on_disk_even_when_served_from_memory() {
+    let file = ReadFile::new("movie.mp4", FileStamp::Native { len: 1, modified: None });
+    let ((), kept) = super::captured(|| {
+        super::note(file.clone());
+        super::note_unrepeatable();
+    });
+    let log = ReadLog::default();
+    super::recording(&log, &mut || super::note_all(&kept));
+    assert_eq!(log.files().files(), [file]);
+    assert!(effectcraft_render::disk_cache::EntryFiles::of(&log.files(), None).is_none());
+}
 
 const RATE: FrameRate = FrameRate::FPS_30;
 const SIZE: (u32, u32) = (16, 8);
