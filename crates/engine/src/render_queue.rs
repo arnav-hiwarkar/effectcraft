@@ -7,7 +7,7 @@
 //! it reports progress through [`JobShared`], and [`Session::poll_render`] copies item status /
 //! start time / render time back into the project.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -278,6 +278,19 @@ pub enum ItemUpdate {
 }
 
 impl ItemUpdate {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Started { id, .. } | Self::Output { id, .. } | Self::Finished { id, .. } => *id,
+        }
+    }
+
+    fn finished_id(&self) -> Option<u64> {
+        match self {
+            Self::Finished { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
     fn outcome(&self) -> Option<LastRenderItem> {
         match self {
             Self::Finished { id, status, seconds, .. } => Some(LastRenderItem { id: *id, status: status.clone(), seconds: *seconds }),
@@ -294,13 +307,24 @@ pub struct JobShared {
     pub updates: Mutex<Vec<ItemUpdate>>,
     /// A waiting control request retains its own items across requeue/removal/project edits.
     reply: Mutex<Option<RenderReply>>,
-    /// Each item's latest terminal status for this run, in finishing order. Polls drain
-    /// `updates` before the job ends, so the completion message reads these instead.
-    outcomes: Mutex<Vec<(u64, RenderStatus)>>,
+    /// Polls drain updates before the job ends. Keep the latest terminal
+    /// status and its arrival order independently of the live project.
+    outcomes: Mutex<Outcomes>,
     /// Each dispatched item's output outcomes for this run, by item id. History changes
     /// (undo, redo) can replace the project's copy while the job runs, so updates are
     /// applied here and the whole list is written back to the item.
-    outputs: Mutex<std::collections::HashMap<u64, Vec<OutputOutcome>>>,
+    outputs: Mutex<HashMap<u64, RunOutputs>>,
+}
+
+#[derive(Default)]
+struct Outcomes {
+    next: u64,
+    latest: HashMap<u64, (u64, RenderStatus)>,
+}
+
+struct RunOutputs {
+    list: Vec<OutputOutcome>,
+    touched: bool,
 }
 
 #[derive(Default)]
@@ -382,8 +406,9 @@ impl JobShared {
         let mut outcomes = lock(&self.outcomes);
         for update in updates {
             if let ItemUpdate::Finished { id, status, .. } = update {
-                outcomes.retain(|(seen, _)| seen != id);
-                outcomes.push((*id, status.clone()));
+                let order = outcomes.next;
+                outcomes.next += 1;
+                outcomes.latest.insert(*id, (order, status.clone()));
             }
         }
     }
@@ -392,53 +417,65 @@ impl JobShared {
     fn plan_outputs(&self, ids: &[u64], planned: &[Vec<OutputOutcome>]) {
         let mut outputs = lock(&self.outputs);
         outputs.clear();
-        outputs.extend(ids.iter().copied().zip(planned.iter().cloned()));
+        outputs.extend(ids.iter().zip(planned).map(|(&id, list)| (id, RunOutputs { list: list.clone(), touched: false })));
     }
 
-    /// Apply `updates` to this run's outcome lists. Returns the lists of the items they touch,
-    /// each once, in the order the items first appear.
-    fn record_outputs(&self, updates: &[ItemUpdate]) -> Vec<(u64, Vec<OutputOutcome>)> {
+    /// Consume output events after the retained reply has seen them. Leave
+    /// starts and finishes in order for the project and post-render actions.
+    /// Return each touched list once, in order of first touch.
+    fn record_outputs(&self, updates: &mut Vec<ItemUpdate>, finished: bool) -> Vec<(u64, Vec<OutputOutcome>)> {
         let mut outputs = lock(&self.outputs);
-        let mut touched: Vec<u64> = Vec::new();
-        for update in updates {
-            let id = match update {
-                ItemUpdate::Started { id, .. } => *id,
-                ItemUpdate::Output { id, index, outcome } => {
-                    if let Some(slot) = outputs.get_mut(id).and_then(|list| list.get_mut(*index)) {
-                        *slot = outcome.clone();
+        let mut touched = Vec::new();
+        updates.retain_mut(|update| {
+            let id = update.id();
+            let Some(row) = outputs.get_mut(&id) else { return !matches!(update, ItemUpdate::Output { .. }) };
+            if !row.touched {
+                row.touched = true;
+                touched.push(id);
+            }
+            match update {
+                ItemUpdate::Started { .. } => {}
+                ItemUpdate::Output { index, outcome, .. } => {
+                    if let Some(slot) = row.list.get_mut(*index) {
+                        std::mem::swap(slot, outcome);
                     }
-                    *id
+                    return false;
                 }
-                ItemUpdate::Finished { id, status, .. } => {
+                ItemUpdate::Finished { status, .. } => {
                     if let Some(state) = interrupted(status)
-                        && let Some(active) =
-                            outputs.get_mut(id).and_then(|list| list.iter_mut().find(|o| matches!(o.state, OutputState::Rendering | OutputState::Paused)))
+                        && let Some(active) = row.list.iter_mut().find(|o| matches!(o.state, OutputState::Rendering | OutputState::Paused))
                     {
                         active.state = state;
                     }
-                    *id
                 }
-            };
-            if outputs.contains_key(&id) && !touched.contains(&id) {
-                touched.push(id);
             }
-        }
-        touched.into_iter().filter_map(|id| outputs.get(&id).map(|list| (id, list.clone()))).collect()
+            true
+        });
+        // Undo can replace a live project row between polls. Only the last
+        // drain can transfer the authoritative list without retaining a copy.
+        touched
+            .into_iter()
+            .filter_map(|id| {
+                let row = outputs.get_mut(&id)?;
+                row.touched = false;
+                let list = if finished { std::mem::take(&mut row.list) } else { row.list.clone() };
+                Some((id, list))
+            })
+            .collect()
     }
 
-    /// Items with a terminal update in this run, applied or still pending.
-    pub(crate) fn ended(&self, id: u64) -> bool {
-        let applied = lock(&self.outcomes).iter().any(|(seen, _)| *seen == id);
-        applied || lock(&self.updates).iter().any(|u| matches!(u, ItemUpdate::Finished { id: seen, .. } if *seen == id))
+    /// The first worker item without a terminal update, applied or pending.
+    pub(crate) fn first_unfinished(&self, ids: &[u64]) -> Option<u64> {
+        let pending: HashSet<_> = lock(&self.updates).iter().filter_map(ItemUpdate::finished_id).collect();
+        let applied = lock(&self.outcomes);
+        ids.iter().copied().find(|id| !applied.latest.contains_key(id) && !pending.contains(id))
     }
 
     fn update_reply(&self, updates: &[ItemUpdate]) {
         let mut reply = lock(&self.reply);
         let Some(reply) = reply.as_mut() else { return };
         for update in updates {
-            let id = match update {
-                ItemUpdate::Started { id, .. } | ItemUpdate::Output { id, .. } | ItemUpdate::Finished { id, .. } => *id,
-            };
+            let id = update.id();
             let row = match &reply.first {
                 Some(index) => index.get(&id).and_then(|&i| reply.items.get_mut(i)),
                 None => reply.items.iter_mut().find(|item| item["id"].as_u64() == Some(id)),
@@ -696,6 +733,34 @@ fn queue_positions(queue: &[RenderQueueItem]) -> HashMap<u64, usize> {
         positions.entry(item.id).or_insert(index);
     }
     positions
+}
+
+#[test]
+fn a_final_drain_restores_prior_outputs_and_interrupts_only_the_active_segment() {
+    let shared = JobShared::default();
+    let project = Project::default();
+    let outcome = |segment, state| {
+        let item = RenderQueueItem::new(7, ItemId(1));
+        PlannedOutput { item, path: format!("part{segment}.mov"), module: 1, segment }.outcome(&project, state)
+    };
+    let plan: Vec<_> = (1..=3).map(|i| outcome(i, OutputState::NotRun)).collect();
+    shared.plan_outputs(&[7, 8], &[plan.clone(), plan]);
+    let mut updates = vec![
+        ItemUpdate::Started { id: 8, unix: 1 },
+        ItemUpdate::Output { id: 7, index: 0, outcome: outcome(1, OutputState::Done) },
+        ItemUpdate::Output { id: 7, index: 1, outcome: outcome(2, OutputState::Paused) },
+        ItemUpdate::Started { id: 8, unix: 2 },
+    ];
+    let mut live = shared.record_outputs(&mut updates, false);
+    assert_eq!(live.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [8, 7]);
+    // A history edit can discard the project's entire list between polls.
+    live[1].1.clear();
+    let mut final_batch = vec![ItemUpdate::Finished { id: 7, status: RenderStatus::UserStopped, seconds: 1.0, output: None, timing: None }];
+    let rows = shared.record_outputs(&mut final_batch, true);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, 7);
+    let states: Vec<_> = rows[0].1.iter().map(|o| o.state.clone()).collect();
+    assert_eq!(states, [OutputState::Done, OutputState::UserStopped, OutputState::NotRun]);
 }
 
 #[test]
@@ -1434,8 +1499,9 @@ impl Session {
                     }) {
                         let completed = lock(&sh.state).items_done;
                         let mut updates = lock(&sh.updates);
+                        let mut done: HashSet<_> = updates.iter().filter_map(ItemUpdate::finished_id).collect();
                         for id in pending.into_iter().skip(completed) {
-                            if !updates.iter().any(|u| matches!(u, ItemUpdate::Finished { id: done, .. } if *done == id)) {
+                            if done.insert(id) {
                                 updates.push(ItemUpdate::Finished {
                                     id,
                                     status: RenderStatus::Failed(error.to_string()),
@@ -1493,8 +1559,7 @@ impl Session {
                     self.drain_remote_render();
                     let Some(j) = self.render_job.as_ref() else { return true };
                     let Some(r) = j.remote.as_ref() else { return true };
-                    let pending: Vec<u64> =
-                        lock(&j.shared.updates).iter().filter_map(|u| if let ItemUpdate::Finished { id, .. } = u { Some(*id) } else { None }).collect();
+                    let pending: Vec<u64> = lock(&j.shared.updates).iter().filter_map(ItemUpdate::finished_id).collect();
                     // Index the snapshot outside the updates lock for bulk stops. A small
                     // job can finish near the front of a long queue and needs no index.
                     let queue = &self.project.render_queue;
@@ -1534,20 +1599,20 @@ impl Session {
         // Observe completion before draining updates so a worker finishing between the two
         // reads cannot leave its final item statuses behind when this job is removed.
         let finished = job.is_finished();
-        let updates = std::mem::take(&mut *lock(&job.shared.updates));
-        job.shared.update_reply(&updates);
-        job.shared.record_outcomes(&updates);
-        let outputs = job.shared.record_outputs(&updates);
+        let mut updates = std::mem::take(&mut *lock(&job.shared.updates));
         let changed = !updates.is_empty();
         let mut post: Vec<(u64, String)> = vec![];
         if changed {
+            job.shared.update_reply(&updates);
+            job.shared.record_outcomes(&updates);
+            let outputs = job.shared.record_outputs(&mut updates, finished);
             if let Some(last) = updates.iter().rev().find_map(ItemUpdate::outcome) {
                 self.last_render_item = Some(last);
             }
             self.edit_without_undo(|p| {
                 // The live queue may have moved since the worker started. Avoid
                 // rebuilding an index on every poll for just one or two updates.
-                let positions = (updates.len() >= 16).then(|| queue_positions(&p.render_queue));
+                let positions = (updates.len() + outputs.len() >= 16).then(|| queue_positions(&p.render_queue));
                 for u in &updates {
                     // Output updates are written from the run's own lists below.
                     let (ItemUpdate::Started { id, .. } | ItemUpdate::Finished { id, .. }) = u else { continue };
@@ -1605,14 +1670,27 @@ impl Session {
             let st = job.shared.snapshot();
             // Every outcome of the run, including those an earlier poll already applied.
             let outcomes = std::mem::take(&mut *lock(&job.shared.outcomes));
-            let failures: Vec<&str> =
-                outcomes.iter().filter_map(|(_, status)| if let RenderStatus::Failed(e) = status { Some(e.as_str()) } else { None }).collect();
-            let failed = failures.len();
-            let stopped = outcomes.iter().any(|(_, status)| matches!(status, RenderStatus::UserStopped));
+            // A replacement moves an ID to its most recent finish position.
+            // Derive the first surviving failure independently of hash order.
+            let mut failed = 0_usize;
+            let mut first: Option<(u64, &str)> = None;
+            let mut stopped = false;
+            for (order, status) in outcomes.latest.values() {
+                match status {
+                    RenderStatus::Failed(error) => {
+                        failed += 1;
+                        if first.is_none_or(|(earlier, _)| *order < earlier) {
+                            first = Some((*order, error.as_str()));
+                        }
+                    }
+                    RenderStatus::UserStopped => stopped = true,
+                    _ => {}
+                }
+            }
             // The reason is otherwise only in the Status column's tooltip (#568).
-            let msg = if let [only] = failures.as_slice() {
+            let msg = if let (1, Some((_, only))) = (failed, first) {
                 format!("Render finished with 1 failed item(s): {only}")
-            } else if let Some(first) = failures.first() {
+            } else if let Some((_, first)) = first {
                 format!("Render finished with {failed} failed item(s), first: {first}")
             } else if stopped {
                 "Render stopped".to_string()
