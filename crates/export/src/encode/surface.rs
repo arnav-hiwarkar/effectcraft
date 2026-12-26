@@ -1,4 +1,7 @@
 //! Hardware-only packing at the final opaque composition boundary.
+mod byte;
+
+pub(crate) use byte::ByteSurface;
 use effectcraft_raster::Image;
 use effectcraft_raster::yuv::surface::{Colour, Format, Plane, Surface};
 

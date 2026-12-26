@@ -26,7 +26,7 @@ use effectcraft_time::FrameRate;
 
 use self::headers::Headers;
 use crate::encode::priors::{Confidence, Priors, SolidPrior, Transition};
-use crate::encode::{Codes, Input, Packet, Pixels, VideoEncoder, planes_mismatch, tag_nclx_limited};
+use crate::encode::{ByteSurface, Codes, Input, Packet, Pixels, VideoEncoder, planes_mismatch, tag_nclx_limited};
 use crate::{Cx, ExportError, Result};
 
 /// The most frames an encoder may be apart from presentation order.
@@ -276,13 +276,14 @@ pub(crate) struct InputTraffic {
     pixels: u64,
     depth: u8,
     direct: bool,
+    render: BitDepth,
 }
 
 impl InputTraffic {
-    fn new(r: &HardwareRequest, direct: bool) -> Self {
+    fn new(r: &HardwareRequest, direct: bool, render: BitDepth) -> Self {
         Self {
             expected: r.frames, pixels: u64::from(r.width) * u64::from(r.height),
-            depth: r.bit_depth, direct, ..Self::default()
+            depth: r.bit_depth, direct, render, ..Self::default()
         }
     }
 
@@ -296,7 +297,8 @@ impl InputTraffic {
             ("NV12", "1.5", u128::from(self.pixels) * 3 / 2)
         };
         let offered = if self.direct { "planar or semiplanar" } else { "planar" };
-        format!("planned {} frames at {} bits ({offered}), submitted {planar} planar and {surface} {layout}, {} input bytes ({bpp} B/px)",
+        let source = if self.depth == 10 && self.render == BitDepth::Bpc8 { "8 bpc render, byte-derived 10-bit codes" } else { self.render.label() };
+        format!("planned {} frames at {} bits ({offered}, source {source}), submitted {planar} planar and {surface} {layout}, {} input bytes ({bpp} B/px)",
             self.expected, self.depth, accepted * bytes)
     }
 }
@@ -334,7 +336,7 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
             None
         };
         let job = hook.open(&request, cx.job.options.stop)?;
-        let hardware = Hardware::new(job, &request, codes).map_err(HardwareRefusal::Declined)?;
+        let hardware = Hardware::new(job, &request, codes, cx.project.settings.bit_depth).map_err(HardwareRefusal::Declined)?;
         #[cfg(not(target_arch = "wasm32"))]
         let hardware = Hardware { _grant: grant, ..hardware };
         Ok(hardware)
@@ -372,7 +374,7 @@ pub(crate) struct Hardware<'a> {
 }
 
 impl<'a> Hardware<'a> {
-    fn new(mut job: Box<dyn HardwareJob + 'a>, r: &HardwareRequest, codes: Codes) -> std::result::Result<Hardware<'a>, String> {
+    fn new(mut job: Box<dyn HardwareJob + 'a>, r: &HardwareRequest, codes: Codes, render: BitDepth) -> std::result::Result<Hardware<'a>, String> {
         if job.bit_depth() != r.bit_depth || job.quality_intent() != r.quality || (r.quality.is_some() && !job.on_hardware()) {
             let why = "hardware did not confirm requested depth and quality intent";
             job.reject(why);
@@ -397,7 +399,7 @@ impl<'a> Hardware<'a> {
         tag_nclx_limited(&mut entry, codes);
         let samples = Samples::new(r, reorder);
         Ok(Hardware {
-            traffic: Arc::new(InputTraffic::new(r, job.accepts_surface())),
+            traffic: Arc::new(InputTraffic::new(r, job.accepts_surface(), render)),
             job,
             bit_depth: r.bit_depth,
             width: r.width,
@@ -458,7 +460,9 @@ impl VideoEncoder for Hardware<'_> {
     fn input(&self, depth: BitDepth) -> Input {
         if self.job.accepts_surface() {
             match (self.bit_depth, depth) {
-                (8, _) => return Input::Surface(SurfaceFormat::Nv12 { dither: depth != BitDepth::Bpc8 }),
+                (8, BitDepth::Bpc8) => return Input::ByteSurface(ByteSurface::Nv12),
+                (10, BitDepth::Bpc8) => return Input::ByteSurface(ByteSurface::P010Le),
+                (8, _) => return Input::Surface(SurfaceFormat::Nv12 { dither: true }),
                 (10, BitDepth::Bpc16 | BitDepth::Bpc32) => return Input::Surface(SurfaceFormat::P010Le),
                 _ => {}
             }
@@ -477,8 +481,15 @@ impl VideoEncoder for Hardware<'_> {
         if index != self.samples.submitted {
             return Err(ExportError::Encode("hardware stream skipped or repeated a frame index".into()));
         }
-        if let Pixels::Surface(layout, bytes) = pixels {
-            if !self.job.accepts_surface() || (*layout == SurfaceFormat::P010Le) != (self.bit_depth == 10) {
+        let surface = match pixels {
+            Pixels::ByteSurface(layout, bytes) => Some((*layout == ByteSurface::P010Le, true, bytes)),
+            Pixels::Surface(layout, bytes) => Some((*layout == SurfaceFormat::P010Le, false, bytes)),
+            // Never let planes() manufacture a deep submission from RGBA8.
+            Pixels::Rgba(_) if self.bit_depth == 10 => return Err(planes_mismatch()),
+            _ => None,
+        };
+        if let Some((ten, byte_source, bytes)) = surface {
+            if !self.job.accepts_surface() || ten != (self.bit_depth == 10) || byte_source != (self.traffic.render == BitDepth::Bpc8) {
                 return Err(planes_mismatch());
             }
             self.job.submit_surface(bytes)?;

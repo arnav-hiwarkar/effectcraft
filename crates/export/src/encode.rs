@@ -22,6 +22,8 @@ use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
 use web_time::Instant;
 
+pub(crate) use surface::ByteSurface;
+
 use crate::kept::{Runs, Stream, StreamPlan};
 use crate::pipeline::{Beside, Stage};
 use crate::reuse::Reuse;
@@ -91,6 +93,9 @@ pub(crate) enum Input {
     Main10 {
         share_with_gop: bool,
     },
+    /// Only 8-bpc renders may enter through the packed CPU compositor.
+    ByteSurface(ByteSurface),
+    /// Deep renders keep the float path, including dither on 8-bit output.
     Surface(SurfaceFormat),
     ProRes(ChromaFormat),
 }
@@ -107,6 +112,7 @@ fn gop_packets(packets: Vec<Packet>) -> (Vec<Packet>, usize) {
 /// A frame for the movie encoder.
 pub(crate) enum Pixels {
     Rgba(Vec<u8>),
+    ByteSurface(ByteSurface, Vec<u8>),
     Surface(SurfaceFormat, Vec<u8>),
     Yuv420(Yuv420, Frame420),
     /// One packed picture shared by independent encoders in the same GOP scheduler pass.
@@ -121,6 +127,7 @@ impl Input {
     /// retry must retain the original float conversion for deep sources.
     pub(crate) fn planar(self) -> Self {
         match self {
+            Self::ByteSurface(layout) => Self::Yuv420(layout.codes().into()),
             Self::Surface(SurfaceFormat::Nv12 { .. }) => Self::Yuv420(Yuv420::default()),
             Self::Surface(SurfaceFormat::P010Le) => Self::Main10 { share_with_gop: false },
             other => other,
@@ -142,6 +149,18 @@ impl Input {
                     Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p))
                 }
             }
+            Self::ByteSurface(layout) => {
+                // A full float render (e.g. Auto or a GPU retry) can already go
+                // straight to NV12. Keep the result patchable in the next window.
+                if channels == Channels::Rgb
+                    && layout == ByteSurface::Nv12
+                    && let Some(bytes) = surface::pack(img, comp.background, SurfaceFormat::Nv12 { dither: false }, w, h)
+                {
+                    Pixels::ByteSurface(layout, bytes)
+                } else {
+                    self.of_rgba8(job.pixels(img, comp, channels, w, h), w, h)
+                }
+            }
             Self::Surface(format) => {
                 if channels == Channels::Rgb && let Some(bytes) = surface::pack(img, comp.background, format, w, h) {
                     Pixels::Surface(format, bytes)
@@ -156,6 +175,10 @@ impl Input {
     /// The input made from finished 8-bit pixels.
     pub(crate) fn of_rgba8(self, px: Vec<u8>, w: u32, h: u32) -> Pixels {
         match self {
+            Self::ByteSurface(layout) => match layout.pack(&px, w, h) {
+                Some(bytes) => Pixels::ByteSurface(layout, bytes),
+                None => self.planar().of_rgba8(px, w, h),
+            },
             Self::Yuv420(to) => Pixels::Yuv420(to, to.convert(&px, w as usize, h as usize)),
             _ => Pixels::Rgba(px),
         }
@@ -184,7 +207,7 @@ impl Pixels {
                 let to = Yuv420::from(if bits > 8 { Codes420::Ten } else { Codes420::Eight });
                 Cow::Owned(to.convert(rgba, w as usize, h as usize))
             }
-            Pixels::Surface(..) | Pixels::Hevc10(_) | Pixels::ProRes(_) => return Err(planes_mismatch()),
+            Pixels::ByteSurface(..) | Pixels::Surface(..) | Pixels::Hevc10(_) | Pixels::ProRes(_) => return Err(planes_mismatch()),
         };
         if matches!(*frame, Frame420::Bits10(_)) == (bits > 8) { Ok(frame) } else { Err(planes_mismatch()) }
     }
@@ -241,6 +264,7 @@ impl crate::pipeline::Picture for Pixels {
         }
         match self {
             Pixels::Rgba(rgba) => rgba.patched(part, rect, w).map(Pixels::Rgba),
+            Pixels::ByteSurface(layout, old) => layout.patch(old, part, rect, w).map(|bytes| Pixels::ByteSurface(*layout, bytes)),
             Pixels::Yuv420(to, frame) => {
                 if let (Codes420::Eight, Frame420::Bits8(old)) = (to.codes, frame)
                     && let Some(out) = patch_420_8(old, part, rect, w)
