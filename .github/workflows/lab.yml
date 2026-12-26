@@ -3,6 +3,24 @@ on: { push: { branches: ['10wh/lab-still264'] } }
 permissions: { contents: write, actions: read }
 defaults: { run: { shell: 'bash -eo pipefail {0}' } }
 jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -qy ffmpeg
+      - run: |
+          mkdir /tmp/lib && cd /tmp/lib && git init -q && git remote add origin https://github.com/storytold/craft-libs
+          git fetch -q --depth 1 origin a754ce614e68eaa6f767c8ede383085666f89264 && git checkout -q FETCH_HEAD && git apply $GITHUB_WORKSPACE/patches/lab.patch
+          (rustfmt --version; cargo fmt -p craft-video --check | head -40
+          cargo clippy -p craft-video --no-default-features --features h264,threads --all-targets 2>&1 | grep -A12 -E '^(warning|error)' | head -120
+          cargo clippy -p craft-video --no-default-features --features h264-encode 2>&1 | grep -A12 -E '^(warning|error)' | head -60
+          cargo test -p craft-video --no-default-features --features h264,threads h264 2>&1 | grep -E '^test .*FAILED|panicked|^test result|^error|differ' -A3 | head -120
+          cargo test -p craft-video --no-default-features --features h264 what_rests 2>&1 | grep -E '^test |panicked|^error' -A3 | head -60) 2>&1 | tee $GITHUB_WORKSPACE/results.txt
+          bash $GITHUB_WORKSPACE/bench/mutants.sh /tmp/lib 2>&1 | tee -a $GITHUB_WORKSPACE/results.txt
+      - run: bash bench/publish.sh labstill264-test results.txt
+        if: always()
+        env: { GH_TOKEN: '${{ github.token }}' }
   lab:
     strategy: { fail-fast: false, matrix: { scene: [title, cards, demo, moving] } }
     runs-on: ubuntu-24.04
