@@ -7,6 +7,7 @@ mod aac_worker;
 mod even;
 mod period_packets;
 pub(crate) mod priors;
+mod rows;
 mod surface;
 
 use std::borrow::Cow;
@@ -250,6 +251,15 @@ pub(crate) fn patch_420_8(old: &Planes<u8>, part: &[u8], rect: PxRect, w: u32) -
 
 impl crate::pipeline::Picture for Pixels {
     type History = crate::prior::Probe;
+    type Packing = Input;
+
+    fn from_bytes(input: Input, rgba: Vec<u8>, (w, h): (u32, u32)) -> Self {
+        input.of_rgba8(rgba, w, h)
+    }
+
+    fn from_rows(input: Input, rows: &effectcraft_render::ByteRows<'_>, size: (u32, u32)) -> Option<Self> {
+        rows::pack(input, rows, size)
+    }
 
     fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, size: (u32, u32), k: u64, history: &mut Self::History) -> Option<Arc<Self>> {
         if !matches!(self.as_ref(), Pixels::Yuv420(..)) {

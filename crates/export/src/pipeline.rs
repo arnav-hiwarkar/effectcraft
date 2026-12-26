@@ -405,6 +405,13 @@ impl<T> Held<T> {
 /// A finished frame that can take over a part of another one.
 pub(crate) trait Picture: Send + Sync + Sized {
     type History: Default + Send;
+    type Packing: Copy + Send + Sync;
+
+    fn from_bytes(input: Self::Packing, rgba: Vec<u8>, size: (u32, u32)) -> Self;
+
+    fn from_rows(_input: Self::Packing, _rows: &effectcraft_render::ByteRows<'_>, _size: (u32, u32)) -> Option<Self> {
+        None
+    }
 
     /// Apply a draw in frame order. Only movie planes can reuse an earlier patch.
     fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, (w, _): (u32, u32), _k: u64, _: &mut Self::History) -> Option<Arc<Self>> {
@@ -433,6 +440,11 @@ pub(crate) fn patch<T: Copy>(frame: &mut [T], part: &[T], rect: PxRect, w: u32, 
 
 impl Picture for Vec<u8> {
     type History = ();
+    type Packing = ();
+
+    fn from_bytes((): (), rgba: Vec<u8>, _: (u32, u32)) -> Self {
+        rgba
+    }
 
     fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self> {
         let mut out = self.clone();
@@ -1153,14 +1165,7 @@ impl<'a> Cx<'a> {
 
     /// One immutable picture for the entire interval. Both shared callers keep
     /// their packer fixed for the life of Held. No converted sample changes place.
-    fn certified_picture<T: Picture>(
-        &self,
-        comp: &Comp,
-        ks: &[u64],
-        before: Option<&Last<T>>,
-        renderer: &Renderer<'_>,
-        make: &(impl Fn(u64, Vec<u8>) -> T + Sync),
-    ) -> Option<Last<T>> {
+    fn certified_picture<T: Picture>(&self, comp: &Comp, ks: &[u64], before: Option<&Last<T>>, renderer: &Renderer<'_>, input: T::Packing) -> Option<Last<T>> {
         if !self.can_hold() || self.kept.is_some() || !std::ptr::eq(comp, self.comp()?) || self.choice()?.renderer != crate::JobRenderer::Cpu {
             return None;
         }
@@ -1178,8 +1183,10 @@ impl<'a> Cx<'a> {
             // shared(). There are no nested layers or reads in an admitted job.
             let FrameSample::Progressive(t) = self.job.settings.sample(comp, first) else { return None };
             let to = self.pack(comp, Channels::Rgb);
-            let draw = |_, _| renderer.comp_frame_cpu_packed(self.job.comp, t, to);
-            Arc::new(self.render_frames(vec![first], draw, make).pop()?)
+            let size = (comp.width, comp.height);
+            let draw =
+                |_, _| renderer.comp_frame_cpu_packed_with(self.job.comp, t, to, |rows| if self.cpu_sink { T::from_rows(input, rows, size) } else { None });
+            Arc::new(self.render_frames(vec![first], draw, |_, px| px.unwrap_or_else(|bytes| T::from_bytes(input, bytes, size))).pop()?)
         };
         if !self.can_hold() {
             return None;
@@ -1190,7 +1197,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Output frames `ks`, `w` × `h`, drawn only where they share little with the frame before
-    /// them: by `make` from their [`Cx::pixels`], or by `render` where nothing is known of how they
+    /// them: by packing their [`Cx::pixels`], or by `render` where nothing is known of how they
     /// are drawn. One frame of each run that shows one picture ([`Cx::runs`]) is made, and one that differs from the frame before in a part has that part drawn. `held` has the
     /// frames before `ks`.
     pub async fn shared<T: Picture>(
@@ -1199,7 +1206,7 @@ impl<'a> Cx<'a> {
         ks: Vec<u64>,
         held: &Held<T>,
         (channels, w, h): (Channels, u32, u32),
-        make: impl Fn(u64, Vec<u8>) -> T + Sync + Send,
+        input: T::Packing,
         render: impl AsyncFnOnce(Vec<u64>) -> Vec<T>,
     ) -> Vec<Arc<T>> {
         let t = Instant::now();
@@ -1217,7 +1224,7 @@ impl<'a> Cx<'a> {
             && channels == Channels::Rgb
             && (w, h) == (comp.width, comp.height)
             && let Some(r) = &plain
-            && let Some(last) = self.certified_picture(comp, &ks, before.as_ref(), r, &make)
+            && let Some(last) = self.certified_picture(comp, &ks, before.as_ref(), r, input)
         {
             let out = vec![Arc::clone(&last.picture); ks.len()];
             *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(last);
@@ -1265,7 +1272,7 @@ impl<'a> Cx<'a> {
             self.draw_nested(comp, &ks_new);
             // (parts and whole frames side by side: one after the other would leave cores idle)
             let part_of = |k: u64| draw.iter().find_map(|(first, d)| if let Damage::Rect(rect) = d { (*first == k).then_some(*rect) } else { None });
-            let logged = |k: u64, draw: &dyn Fn(&Renderer) -> Vec<u8>| {
+            let logged = |k: u64, draw: &dyn Fn(&Renderer) -> Result<T, Vec<u8>>| {
                 let Some(log) = self.kept.as_ref().map(|k| k.log()) else { return draw(r) };
                 let px = {
                     let mut own = self.renderer_on(on);
@@ -1279,20 +1286,29 @@ impl<'a> Cx<'a> {
                 Some(rect) => {
                     let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
                     let t = time(k)?;
-                    Some(logged(k, &|r| r.comp_region_packed(self.job.comp, t, rect, self.pack(comp, channels))))
+                    Some(logged(k, &|r| Err(r.comp_region_packed(self.job.comp, t, rect, self.pack(comp, channels)))))
                 }
                 None => Some(match time(k) {
                     Some(t) => {
                         let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
-                        logged(k, &|r| r.comp_frame_cpu_packed(self.job.comp, t, self.pack(comp, channels)))
+                        logged(k, &|r| {
+                            r.comp_frame_cpu_packed_with(self.job.comp, t, self.pack(comp, channels), |rows| {
+                                if self.cpu_sink && channels == Channels::Rgb && on == crate::JobRenderer::Cpu {
+                                    T::from_rows(input, rows, (w, h))
+                                } else {
+                                    None
+                                }
+                            })
+                        })
                     }
-                    None => self.pixels(&self.frame_on(comp, k, on), comp, channels, w, h),
+                    None => Err(self.pixels(&self.frame_on(comp, k, on), comp, channels, w, h)),
                 }),
             };
             let drawn = self.render_frames(ks_new, pixels, |k, px| {
-                Some(match part_of(k) {
-                    Some(rect) => Drawn::Part(rect, px?),
-                    None => Drawn::Whole(make(k, px?)),
+                Some(match (px?, part_of(k)) {
+                    (Ok(picture), _) => Drawn::Whole(picture),
+                    (Err(bytes), Some(rect)) => Drawn::Part(rect, bytes),
+                    (Err(bytes), None) => Drawn::Whole(T::from_bytes(input, bytes, (w, h))),
                 })
             });
             self.phases.add(Stage::Render, t);
@@ -2424,9 +2440,8 @@ impl<'a> Cx<'a> {
         {
             return out;
         }
-        let make = |_: u64, px: Vec<u8>| cpu_input.of_rgba8(px, w, h);
         let render = |_: u64, img: Image| cpu_input.pack(self, comp, &img, channels, w, h);
-        self.shared(comp, ks, held, (channels, w, h), make, async |ks| match self.plane_source(input) {
+        self.shared(comp, ks, held, (channels, w, h), cpu_input, async |ks| match self.plane_source(input) {
             _ if self.use_cpu_sink(channels, input) => self.cpu_sink_frames(comp, ks, (w, h), input),
             // Frames the accelerator can convert itself come back as planes (12 MB, 25 at 10 bits,
             // instead of 133 MB of RGBA f32 read back at 4K); everything else renders and converts.
