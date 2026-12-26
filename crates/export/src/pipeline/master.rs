@@ -53,13 +53,15 @@ impl Cx<'_> {
     }
 
     pub(super) fn master_frames(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), chroma: ChromaFormat) -> Vec<Pixels> {
+        let try_device = self.can_pack_master(comp, (w, h));
+        let direct_crop = self.use_master_crop();
         let to = match channels {
             Channels::Rgb => MoviePack::Over(comp.background),
             Channels::Rgba => MoviePack::Rgba(self.output.alpha_mode),
             Channels::Alpha => MoviePack::Matte,
         };
         let draw = |k, on| {
-            let gpu = on == crate::JobRenderer::Gpu;
+            let gpu = try_device && on == crate::JobRenderer::Gpu;
             if gpu {
                 let log = self.kept.get().map(|kept| kept.log());
                 if let Some(frame) = self.master_picture(comp, k, (w, h), chroma, to, log.as_ref()) {
@@ -67,9 +69,14 @@ impl Cx<'_> {
                 }
             }
             // Never route a declined deep request through byte RGBA.
-            let img = self.frame_on(comp, k, on);
+            let pixels = if direct_crop {
+                self.cropped_master(comp, k, on, (channels, w, h), chroma)
+            } else {
+                let img = self.frame_on(comp, k, on);
+                Input::ProRes(chroma).pack(self, comp, &img, channels, w, h)
+            };
             let files = self.kept.get().and_then(|kept| kept.files(k));
-            (Input::ProRes(chroma).pack(self, comp, &img, channels, w, h), gpu.then_some(false), files)
+            (pixels, gpu.then_some(false), files)
         };
         self.timed(Stage::Render, || {
             self.draw_nested(comp, &ks);

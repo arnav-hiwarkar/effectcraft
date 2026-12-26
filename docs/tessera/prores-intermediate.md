@@ -109,9 +109,11 @@ size, dimensions, chroma and alpha against the export. The frame header
 cannot establish source precision or straight versus premultiplied colour.
 Those details come from the render and packing settings.
 
-For a 16 or 32 bpc job settled on the CPU, `EFFECTCRAFT_TESSERA_SINK=1`
-lets the plane writer read a crop directly from the woven frame. Leave
-Resize and per-frame logging off. This avoids storing the cropped RGBA
+For a native 16 or 32 bpc master with Resize off, the CPU plane writer
+reads a crop directly from the woven frame. This also works during Auto,
+with per-frame logging and on a float retry after a GPU refusal. Set
+`EFFECTCRAFT_TESSERA_SINK=0` to compare against the materialized crop.
+Direct packing avoids storing the cropped RGBA
 float image. A crop of 3840 × 2160 has about 126.6 MiB of float pixels.
 That is an allocation estimate. Export time and peak memory are unmeasured.
 

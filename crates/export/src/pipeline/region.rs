@@ -356,13 +356,21 @@ fn deep_master_crop_matches_materialized_fields_for_clipped_and_full_draws() {
         let input = Input::ProRes(chroma);
         let expected = input.pack(&full, comp, &full.frame(comp, 3), channels, w, h);
         let Pixels::ProRes(Ok(reference)) = expected else { panic!("expected deep master") };
-        for clip in [false, true] {
-            let mut direct = Cx::new(&job);
+        for (clip, profile) in [(false, false), (true, false), (true, true)] {
+            let mut draw = Job { options: Default::default(), ..job };
+            if profile {
+                draw.options.log = RenderLog::PlusPerFrameInfo;
+            }
+            let mut direct = Cx::new(&draw);
             direct.clip_crop = clip;
             direct.cpu_sink = true;
             direct.decide_as_kept(crate::JobRenderer::Cpu);
             assert!(direct.use_master_crop());
             let frames = block_on(direct.movie_frames(direct.comp().unwrap(), vec![3], &Held::new(), (channels, w, h), input));
+            if profile {
+                let log = direct.frame_times.as_ref().unwrap().lock().unwrap();
+                assert!(matches!(log.as_slice(), [(3, _)]));
+            }
             let Pixels::ProRes(Ok(actual)) = frames[0].as_ref() else { panic!("lost deep master") };
             assert_eq!((&actual.y, &actual.cb, &actual.cr, &actual.alpha), (&reference.y, &reference.cb, &reference.cr, &reference.alpha));
         }

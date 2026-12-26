@@ -858,7 +858,8 @@ impl<'a> Cx<'a> {
             exact_holds: crate::switch::Exact::Holds.on(),
             gpu_planar_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_PLANAR_RESIZE").is_ok_and(|v| v == "1"),
             gpu_fused_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_FUSED_RESIZE").is_ok_and(|v| v == "1"),
-            cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
+            cpu_sink: !cfg!(target_arch = "wasm32")
+                && std::env::var_os("EFFECTCRAFT_TESSERA_SINK").map_or(job.output.format == OutputFormat::ProRes, |v| v == "1"),
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
@@ -3132,8 +3133,9 @@ impl<'a> Cx<'a> {
             // instead of 133 MB of RGBA f32 read back at 4K); everything else renders and converts.
             // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
             (Some(source), _) if channels == Channels::Rgb && !self.deferred() => self.yuv420_frames(comp, ks, (w, h), source, std::convert::identity, render),
-            (_, Input::ProRes(chroma)) if self.can_pack_master(comp, (w, h)) => self.master_frames(comp, ks, (channels, w, h), chroma),
-            (_, Input::ProRes(chroma)) if self.use_master_crop() => self.cropped_masters(comp, ks, (channels, w, h), chroma),
+            (_, Input::ProRes(chroma)) if self.use_master_crop() || self.can_pack_master(comp, (w, h)) => {
+                self.master_frames(comp, ks, (channels, w, h), chroma)
+            }
             _ => match self.movie_pack(comp, (channels, w, h), input) {
                 Some(to) => self.movie_bytes(comp, ks, (channels, w, h), to),
                 None => self.frames(comp, ks, render).await,

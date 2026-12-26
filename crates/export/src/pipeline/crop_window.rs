@@ -5,7 +5,7 @@ use craft_video::prores::ChromaFormat;
 use effectcraft_project::render_queue::{Channels, OutputFormat, Resize};
 use effectcraft_raster::yuv::Planes;
 
-use super::{BitDepth, Comp, Cx, Image, Input, Pixels, PxRect, Stage};
+use super::{BitDepth, Comp, Cx, Image, Input, Pixels, PxRect};
 use crate::deep::{Crop, Source};
 
 #[derive(Clone, Copy)]
@@ -91,36 +91,32 @@ impl Cx<'_> {
             && self.output.crop.enabled
             && !self.output.resize.enabled
             && self.project.settings.bit_depth != BitDepth::Bpc8
-            && self.frame_times.is_none()
             && !self.deferred()
-            && self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
     }
 
     /// Keep the original source and alpha precision until the existing
     /// 4:2:2 or 4:4:4:4 conversion. Only packed planes leave the render slot.
-    pub(super) fn cropped_masters(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), chroma: ChromaFormat) -> Vec<Pixels> {
-        let draw = |k, on| {
-            let (img, window) = effectcraft_render::passes::block_on(self.render_window(comp, k, on));
-            let (origin, visible) = match window {
-                Some(window) => (window.origin(), window.size),
-                None => {
-                    // A full draw can include adjustments, effects and footage.
-                    // Crop only after the renderer has resolved those inputs.
-                    let scale = self.output_scale();
-                    let (top, left, _, _) = self.output.crop.edges(img.width, img.height, scale);
-                    ((left, top), self.output.frame_size(img.width, img.height, scale))
-                }
-            };
-            if origin == (0, 0) && visible == (img.width, img.height) {
-                return Input::ProRes(chroma).pack(self, comp, &img, channels, w, h);
+    pub(super) fn cropped_master(&self, comp: &Comp, k: u64, on: crate::JobRenderer, (channels, w, h): (Channels, u32, u32), chroma: ChromaFormat) -> Pixels {
+        let start = web_time::Instant::now();
+        let (img, window) = effectcraft_render::passes::block_on(self.render_window(comp, k, on));
+        if let Some(ft) = &self.frame_times {
+            ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((k, start.elapsed().as_secs_f64()));
+        }
+        let (origin, visible) = match window {
+            Some(window) => (window.origin(), window.size),
+            None => {
+                // A full draw can include adjustments, effects and footage.
+                // Crop only after the renderer has resolved those inputs.
+                let scale = self.output_scale();
+                let (top, left, _, _) = self.output.crop.edges(img.width, img.height, scale);
+                ((left, top), self.output.frame_size(img.width, img.height, scale))
             }
-            let crop = Crop { img: &img, origin, visible };
-            let source = Source { img: &crop, channels, mode: self.output.alpha_mode, bg: comp.background };
-            Pixels::ProRes(source.prores(w, h, chroma))
         };
-        self.timed(Stage::Render, || {
-            self.draw_nested(comp, &ks);
-            self.render_frames(ks, draw, |_, pixels| pixels)
-        })
+        if origin == (0, 0) && visible == (img.width, img.height) {
+            return Input::ProRes(chroma).pack(self, comp, &img, channels, w, h);
+        }
+        let crop = Crop { img: &img, origin, visible };
+        let source = Source { img: &crop, channels, mode: self.output.alpha_mode, bg: comp.background };
+        Pixels::ProRes(source.prores(w, h, chroma))
     }
 }
