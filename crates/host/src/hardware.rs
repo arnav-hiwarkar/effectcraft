@@ -127,6 +127,7 @@ impl VideoAdapter {
             "aom-av1-good6",
             "aom-av1-rt8-screen",
             "aom-av1-rt10-screen",
+            "aom-av1-rt10-auto",
             "aom-av1-good6-screen",
             "kvazaar",
             "kvazaar-intra",
@@ -254,7 +255,7 @@ impl std::str::FromStr for VideoAdapter {
             VideoProvider::VideoToolbox
         } else {
             VideoProvider::advertised(api).ok_or(
-                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, aom-av1, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, aom-av1-rt8-screen, aom-av1-rt10-screen, aom-av1-good6-screen, kvazaar, kvazaar-intra, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
+                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, aom-av1, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, aom-av1-rt8-screen, aom-av1-rt10-screen, aom-av1-rt10-auto, aom-av1-good6-screen, kvazaar, kvazaar-intra, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
             )?
         };
         if provider == VideoProvider::MediaFoundation {
@@ -328,6 +329,28 @@ impl HardwareVideo for VideoHelperEncoder {
     }
 
     fn open<'a>(&'a self, r: &HardwareRequest, stop: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        self.open_for_scene(r, stop, false)
+    }
+}
+
+// Only a file export has a composition and span. Keep the hint on this
+// borrowed job so concurrent exports cannot affect each other's tune.
+#[cfg(target_os = "linux")]
+struct GraphicsExport<'a>(&'a VideoHelperEncoder);
+
+#[cfg(target_os = "linux")]
+impl HardwareVideo for GraphicsExport<'_> {
+    fn fallback_history(&self) -> bool {
+        self.0.fallback_history()
+    }
+
+    fn open<'a>(&'a self, r: &HardwareRequest, stop: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        self.0.open_for_scene(r, stop, true)
+    }
+}
+
+impl VideoHelperEncoder {
+    fn open_for_scene<'a>(&'a self, r: &HardwareRequest, stop: Option<&'a AtomicBool>, graphics: bool) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         running(stop)?;
         if self.vt_quality_permille.is_some_and(|q| !(1..=1000).contains(&q)) {
             return Err(HardwareRefusal::Declined("VT quality must be from 1 to 1000".into()));
@@ -354,7 +377,7 @@ impl HardwareVideo for VideoHelperEncoder {
             }
             let by = now + budget;
             let earlier = if declined.is_empty() { String::new() } else { format!(", earlier attempts declined ({})", declined.join(", ")) };
-            let result = self.try_any(adapter, r, by, stop, &earlier);
+            let result = self.try_any(adapter, r, by, stop, &earlier, graphics);
             running(stop)?;
             match result {
                 Ok(job) => return Ok(job),
@@ -379,10 +402,11 @@ impl VideoHelperEncoder {
         by: Instant,
         stop: Option<&'a AtomicBool>,
         earlier: &str,
+        _graphics: bool,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         #[cfg(target_os = "linux")]
         if let Some(software) = &adapter.software {
-            return software.open(r, by, stop, earlier);
+            return software.open(r, by, stop, earlier, _graphics);
         }
         let mut job = self.try_adapter(adapter, r, by, stop)?;
         if let Some(trial) = adapter.intel {
@@ -724,6 +748,15 @@ impl Exporter for HardwareExporter {
         effectcraft_engine::render::passes::block_on(self.export_async(job, progress))
     }
     fn export_async<'a>(&'a self, job: &'a ExportJob<'a>, progress: &'a mut dyn FnMut(u64, u64) -> bool) -> LocalFuture<'a, Result<ExportResult, String>> {
+        #[cfg(target_os = "linux")]
+        if self.hardware.adapters.iter().any(|a| a.software.as_ref().is_some_and(|s| s.auto_screen))
+            && job.project.comp(job.item.comp).is_some_and(|comp| software::graphics(comp, &job.item.settings))
+        {
+            return Box::pin(async move {
+                let graphics = GraphicsExport(&self.hardware);
+                self.files.export_with(job, None, Some(&graphics), progress).await
+            });
+        }
         self.files.export_with(job, None, Some(&self.hardware), progress)
     }
 }
