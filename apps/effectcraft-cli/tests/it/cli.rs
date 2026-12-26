@@ -1816,3 +1816,49 @@ fn mcp_opens_the_start_project_only_inside_its_roots() {
     let opened = start(&outside);
     assert_eq!(opened.status.code(), Some(0), "{}", String::from_utf8_lossy(&opened.stderr));
 }
+
+#[cfg(all(target_os = "linux", feature = "mimalloc-export"))]
+#[test]
+fn guarded_export_requires_a_baseline_and_preserves_the_destination_on_refusal() {
+    let dir = tmp("peak-guard");
+    std::fs::create_dir_all(&dir).unwrap();
+    let project = dir.join("peak.ecproj");
+    let p = project.to_str().unwrap();
+    ok_json(&["run", "comp.new", r#"{"name":"T","width":65,"height":37,"duration":1}"#, "layer.newSolid", "{}", "--empty", "--save-as", p]);
+    let out = dir.join("peak.gif");
+    let args = ["render", "--project", p, "--comp", "T", "--out", out.to_str().unwrap(), "--peak-rss"];
+    let baseline = ok_json(&args);
+    assert_eq!(baseline["memory"]["allocator"], "system");
+    assert!(baseline["memory"]["peak_kib"].as_u64().unwrap() > 0);
+    let original = std::fs::read(&out).unwrap();
+    std::fs::write(&out, b"previous delivery").unwrap();
+    let guarded = || {
+        let exe = std::env::var_os("NEXTEST_BIN_EXE_effectcraft_export_mi").unwrap_or_else(|| env!("CARGO_BIN_EXE_effectcraft-export-mi").into());
+        let mut command = Command::new(exe);
+        command.args(args).arg("--json").env_remove("EFFECTCRAFT_SYSTEM_PEAK_KIB");
+        command
+    };
+    // A missing baseline is a usage error. A real reading over the
+    // deliberately impossible budget must instead fail with a receipt.
+    assert_eq!(guarded().output().unwrap().status.code(), Some(2));
+    let refused = guarded().env("EFFECTCRAFT_SYSTEM_PEAK_KIB", "1").output().unwrap();
+    assert!(!refused.status.success());
+    let error: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    let memory = &error["memory"];
+    assert_eq!(memory["status"], "exceeded");
+    assert!(memory["peak_kib"].as_u64().unwrap() > memory["limit_kib"].as_u64().unwrap());
+    assert_eq!(std::fs::read(&out).unwrap(), b"previous delivery");
+    // Exercise successful delivery independently of machine-specific RSS
+    // variation. This synthetic ceiling is not a performance comparison.
+    std::fs::remove_file(&out).unwrap();
+    let delivered = guarded().env("EFFECTCRAFT_SYSTEM_PEAK_KIB", "1073741824").output().unwrap();
+    assert!(delivered.status.success(), "{}", String::from_utf8_lossy(&delivered.stderr));
+    let response: Value = serde_json::from_slice(&delivered.stdout).unwrap();
+    let memory = &response["memory"];
+    assert_eq!(memory["allocator"], "mimalloc");
+    assert_eq!(memory["status"], "within_limit");
+    assert!(memory["batch_budget_bytes"].is_u64());
+    assert!(memory["peak_kib"].as_u64().unwrap() <= memory["limit_kib"].as_u64().unwrap());
+    assert_eq!(std::fs::read(&out).unwrap(), original);
+    let _ = std::fs::remove_dir_all(dir);
+}
