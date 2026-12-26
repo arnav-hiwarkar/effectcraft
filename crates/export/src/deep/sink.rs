@@ -149,3 +149,49 @@ fn line(dst: &mut [u16], rgb: impl Fn(usize) -> [f32; 3]) -> [[f32; BLOCK]; 2] {
     }
     chroma
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deep::Source;
+    use effectcraft_project::render_queue::{AlphaMode, Channels};
+
+    #[test]
+    fn sparse_main10_matches_scalar_crop_on_odd_cells_and_black_padding() {
+        let mut img = Image::new(199, 113);
+        let bg = [0.022, 0.251, 0.76];
+        // One excluded bright row and column. Retain hidden colour and
+        // fractional coverage near both sides of a chroma block boundary.
+        for x in 0..img.width {
+            img.set(x, 2, [1.0; 4]);
+        }
+        for y in 0..img.height {
+            img.set(6, y, [1.0; 4]);
+        }
+        img.set(7, 3, [0.1, 0.8, 0.2, 0.4]);
+        img.set(25, 49, [0.31, 0.0, 0.0, 0.0]);
+        img.set(27, 50, [0.0, 0.05, 1.2, 0.25]);
+        img.set(197, 109, [0.7, 0.5, 0.4, 1.0]);
+        let (w, h) = (159, 93);
+        let resize = Resize { enabled: true, width: w, height: h, lock_aspect: false, quality: ResizeQuality::High };
+        let crop = img.crop(7, 3, 191, 107);
+        let (sx, sy) = (crop.width as f64 / w as f64, crop.height as f64 / h as f64);
+        let mut expected = Image::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let mut p = crop.sample_bicubic((x as f64 + 0.5) * sx, (y as f64 + 0.5) * sy);
+                p[3] = p[3].min(1.0);
+                expected.set(x, y, p);
+            }
+        }
+        let reference = Source { img: &expected, channels: Channels::Rgb, mode: AlphaMode::Straight, bg };
+        for (cw, ch) in [(w, h), (w - 1, h - 1), (w + 1, h + 1), (w + 17, h + 3)] {
+            let actual = main10_region(&img, bg, resize, (3, 7, 3, 1), (w, h), (cw, ch)).expect("direct planes");
+            let mut y = vec![0; (cw * ch) as usize];
+            let mut u = vec![0; (cw.div_ceil(2) * ch.div_ceil(2)) as usize];
+            let mut v = u.clone();
+            reference.pack::<2, 2>(cw as usize, &mut y, &mut u, &mut v);
+            assert_eq!((actual.y, actual.u, actual.v), (y, u, v));
+        }
+    }
+}
