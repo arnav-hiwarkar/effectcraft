@@ -74,6 +74,9 @@ impl PeriodPackets {
             (OutputFormat::Hevc, ReplayCodec::Hevc) | (OutputFormat::Av1, ReplayCodec::Av1(_)) => false,
             _ => return None,
         };
+        if !master && !splice && !period::period_candidate(job, comp, total, keyint) {
+            return None;
+        }
         let budget = job.options.cache_budget;
         let bytes = budget.unwrap_or(MAX_SEED_BYTES).min(MAX_SEED_BYTES);
         let claim = Claim::new(bytes)?;

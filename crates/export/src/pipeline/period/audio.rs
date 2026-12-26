@@ -72,10 +72,11 @@ fn job<'a>(project: &'a Project, comp: ItemId, settings: &'a RenderSettings, out
 #[test]
 fn ordinary_hevc_export_replays_complete_cycles_and_encodes_the_final_cut() {
     use effectcraft_project::{Keyframe, Value};
+    use effectcraft_render::{LayerCache, disk_cache::DiskCache};
 
     // A B A B A | tail. Only the center distinguishes A from B. The
     // singleton is a completely different pose, never part of the proof.
-    let centers = [16, 24, 48, 16, 40, 48, 16, 24, 48, 16, 40, 48, 16, 24, 48, 32];
+    let centers = [16_u32, 24, 48, 16, 40, 48, 16, 24, 48, 16, 40, 48, 16, 24, 48, 32];
     let (mut project, id, _) = scene();
     project.settings.gpu_acceleration = false;
     let comp = project.comp_mut(id).unwrap();
@@ -95,8 +96,15 @@ fn ordinary_hevc_export_replays_complete_cycles_and_encodes_the_final_cut() {
     let dir = tempfile::tempdir().unwrap();
     let render = |project: &Project, name: &str, strict| {
         let path = dir.path().join(name);
+        let disk = DiskCache::open(dir.path().join(format!("{name}-cache")), 32 << 20).unwrap();
+        let layers = LayerCache::new(1 << 20);
         let mut job = job(project, id, &settings, &output, path.to_str().unwrap());
         job.options.strict_footage = strict;
+        if strict {
+            job.accel = Some(&crate::pipeline::tests::NoAccel);
+            job.options.caches = Some(crate::JobCaches { cpu: &layers, gpu: &layers });
+            job.options.kept = Some(disk.as_ref());
+        }
         let mut done = 0;
         // Exercise the public queue entry without setting internal planner flags.
         let report = crate::export(&job, &mut |p| {
@@ -106,6 +114,8 @@ fn ordinary_hevc_export_replays_complete_cycles_and_encodes_the_final_cut() {
         })
         .unwrap();
         assert_eq!((report.frames, done), (FRAMES, FRAMES));
+        assert_eq!(report.timing.reused_frames, 0);
+        disk.flush();
         (std::fs::read(path).unwrap(), report.timing.packet_replay)
     };
     let (reference, cold) = render(&project, "reference.mp4", false);

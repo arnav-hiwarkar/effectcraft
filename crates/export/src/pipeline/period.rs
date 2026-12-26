@@ -15,6 +15,25 @@ const MAX_FRAMES: u64 = 4096;
 const MAX_SEED: u64 = 256;
 const MAX_LAYERS: usize = 8;
 
+/// Cheap common exclusions for the two exact period proofs. In particular
+/// an ordinary footage export should never claim packet storage just to
+/// learn that neither proof can describe its pictures. Splice and ProRes
+/// use different certificates and do not pass through this filter.
+pub(crate) fn period_candidate(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> bool {
+    let k = u64::from(keyint);
+    (1..=MAX_SEED).contains(&k)
+        && (2..=65_536).contains(&(total / k))
+        && job.project.settings.bit_depth == effectcraft_project::BitDepth::Bpc8
+        && (1..=64).contains(&comp.layers.len())
+        && !job.output.crop.enabled
+        && job.frame_times.is_none()
+        && comp.layers.iter().all(|layer| match layer.source {
+            LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text => true,
+            LayerSource::Footage { item } => job.project.item(item).is_some_and(|i| matches!(&i.kind, ItemKind::Footage(f) if !f.has_video && f.has_audio)),
+            _ => false,
+        })
+}
+
 fn transform_input(p: &Property, pos: &Property, opacity: Option<&Property>) -> bool {
     if p.expr.is_some() {
         return false;
