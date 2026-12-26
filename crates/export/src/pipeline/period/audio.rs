@@ -206,7 +206,7 @@ fn render(path: &Path, sr: u32, splice: bool, format: OutputFormat) -> (Vec<Vec<
         |cx| {
             cx.exact_holds = true;
             cx.splice_replay = splice;
-            cx.av1_hold_requested = false;
+            cx.av1_displays = None;
         },
         |_| {},
     ))
@@ -214,8 +214,13 @@ fn render(path: &Path, sr: u32, splice: bool, format: OutputFormat) -> (Vec<Vec<
     assert!(report.audio);
     assert_eq!(report.frames, FRAMES);
     if splice {
+        let replay = report.timing.packet_replay.unwrap();
+        assert_eq!(replay.planned_frames, 3 * u64::from(GROUP));
+        assert_eq!(replay.muxed_frames, replay.planned_frames);
+        assert!(replay.first_miss.is_none());
         assert!(report.timing.encoder.contains("planned 9 frames, muxed 9"), "{}", report.timing.encoder);
     } else {
+        assert!(report.timing.packet_replay.is_none());
         assert!(!report.timing.encoder.contains("in-movie replay"));
     }
 

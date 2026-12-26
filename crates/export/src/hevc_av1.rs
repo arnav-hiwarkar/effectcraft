@@ -513,7 +513,7 @@ mod tests {
         let mut encoder = make(32, CodecProfile::Main, RateControlMode::Quality);
         assert!(encoder.replay_codec(6, BitDepth::Bpc8).is_some());
         assert!(encoder.replay_codec(3, BitDepth::Bpc8).is_none());
-        encoder.hold = Some(hold::Hold::new(&encoder.enc, None).unwrap());
+        encoder.hold = Some(hold::Hold::new(&encoder.enc, None, Default::default()).unwrap());
         assert!(encoder.replay_codec(6, BitDepth::Bpc8).is_none());
         assert!(make(32, CodecProfile::Main, RateControlMode::Bitrate).replay_codec(6, BitDepth::Bpc8).is_none());
         assert!(make(32, CodecProfile::Main10, RateControlMode::Quality).replay_codec(6, BitDepth::Bpc8).is_none());
