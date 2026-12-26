@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use effectcraft_export::render_queue::{
     AudioOutput, CodecProfile, ColorDepth, OpusApplication, OutputFormat, OutputModule, RateControlMode, RenderSettings, TimeSpan, WebmVideoCodec,
 };
-use effectcraft_export::{ExportError, Job, JobOptions, export, export_av1_fanout};
+use effectcraft_export::{ExportError, Job, JobOptions, export, export_av1_copies, export_av1_fanout};
 use effectcraft_media::MediaPool;
 use effectcraft_project::{Footage, ItemId, Project};
 use effectcraft_raster::Image;
@@ -461,4 +461,70 @@ fn adjacent_matching_webms_mix_once_and_a_new_opus_rate_starts_a_new_stream() {
     export(&job((&source, id), &counted.pool, &settings, &different, &solo), &mut |_| true).unwrap();
     assert!(variants[2] == fs::read(solo).unwrap() && variants[2] == variants[3]);
     assert!(variants[0] != variants[2]);
+}
+
+#[test]
+fn identical_mp4s_share_one_audio_mix_and_stop_before_an_edited_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let tone = dir.path().join("tone.wav");
+    write_tone(&tone, 1.2);
+    let (project, id) = project(Some(&tone));
+    let settings = RenderSettings { frame_rate: Some(FrameRate::FPS_29_97), ..Default::default() };
+    let counted = Reads::default();
+    let master = OutputModule { audio: AudioOutput::On, audio_sample_rate: 44_100, ..OutputModule::for_format(OutputFormat::Av1) };
+    let copy = OutputModule { name: "Archive".into(), output: "archive.mp4".into(), ..master.clone() };
+    let edited = OutputModule { audio_sample_rate: 48_000, ..copy.clone() };
+    let solo = dir.path().join("solo.mp4");
+    export(&job((&project, id), &counted, &settings, &master, &solo), &mut |_| true).unwrap();
+    let mixed = counted.frames.swap(0, Ordering::Relaxed);
+    assert!(mixed > 0);
+
+    let path = dir.path().join("master.mp4");
+    let leader = job((&project, id), &counted, &settings, &master, &path);
+    let paths: Vec<_> = (0..13).map(|n| dir.path().join(format!("copy-{n}.mp4"))).collect();
+    let targets: Vec<_> = paths.iter().enumerate().map(|(n, p)| (if n == 11 { &edited } else { &copy }, p.to_str().unwrap())).collect();
+    let (report, stages) = block_on(export_av1_copies(&leader, &targets, &mut |_| true)).unwrap();
+    assert_eq!(stages.len(), 11);
+    assert!(report.audio && paths.iter().all(|p| !p.exists()));
+    let bytes = fs::read(&path).unwrap();
+    assert!(bytes == fs::read(solo).unwrap());
+    // A stage must not reopen or hard-link the public path.
+    fs::write(&path, b"changed after publication").unwrap();
+    for (stage, output) in stages.into_iter().zip(&paths) {
+        let delivered = stage.publish_for(&job((&project, id), &counted, &settings, &copy, output)).unwrap();
+        assert!(delivered.audio && delivered.frames == report.frames && delivered.bytes == report.bytes);
+        assert!(fs::read(output).unwrap() == bytes);
+        fs::write(output, b"independent edit").unwrap();
+    }
+    assert_eq!(counted.frames.load(Ordering::Relaxed), mixed);
+    assert!(!paths[11].exists() && !paths[12].exists());
+}
+
+#[test]
+fn mp4_stages_reject_cancelled_changed_or_occupied_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, id) = project(None);
+    let pool = MediaPool::new();
+    let settings = RenderSettings::default();
+    let module = OutputModule::for_format(OutputFormat::Av1);
+    let path = dir.path().join("leader.mp4");
+    let leader = job((&project, id), &pool, &settings, &module, &path);
+    let paths = ["edit.mp4", "late.mp4", "stop.mp4", "later.mp4"].map(|name| dir.path().join(name));
+    let targets = paths.each_ref().map(|p| (&module, p.to_str().unwrap()));
+    let result = block_on(export_av1_copies(&leader, &targets, &mut |p| p.done < p.total));
+    assert!(matches!(result, Err(ExportError::Cancelled)));
+    assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+
+    let (_, stages) = block_on(export_av1_copies(&leader, &targets, &mut |_| true)).unwrap();
+    let mut pending = stages.into_iter();
+    let edited = OutputModule { audio: AudioOutput::On, audio_sample_rate: 44_100, ..module.clone() };
+    let slot = job((&project, id), &pool, &settings, &edited, &paths[0]);
+    assert!(pending.next().unwrap().publish_for(&slot).is_err());
+    fs::write(&paths[1], b"late arrival").unwrap();
+    assert!(pending.next().unwrap().publish(None).is_err());
+    assert!(matches!(pending.next().unwrap().publish(Some(&AtomicBool::new(true))), Err(ExportError::Cancelled)));
+    drop(pending);
+    assert!(path.exists());
+    assert_eq!(fs::read(&paths[1]).unwrap(), b"late arrival");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }
