@@ -2834,13 +2834,19 @@ impl<'a> Cx<'a> {
             };
             return Ok(if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) });
         }
+        // Draw this sample from scratch. Strict footage is required for
+        // cross-frame damage, but no previous pixels enter this conversion.
         if on == crate::JobRenderer::Cpu
             && matches!(input, Input::Yuv420(Yuv420 { codes: Codes420::Eight | Codes420::Ten, dither: false }))
+            && self.project.settings.bit_depth == BitDepth::Bpc8
+            && self.frame_times.is_none()
+            && self.choice().is_some_and(|choice| choice.renderer == on)
             && w.is_multiple_of(2)
             && h.is_multiple_of(2)
+            && self.takes_planes(comp, size)
             && let FrameSample::Progressive(t) = self.job.settings.sample(comp, k)
-            && let Some(renderer) = self.part_renderer(comp, w, h)
         {
+            let renderer = self.renderer_on(on);
             let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
             return self.drawn_noting(k, &renderer, |r| {
                 if let Some(hit) = self.preview(r, t) {
@@ -5499,6 +5505,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn short_non_strict_hevc_draws_fresh_matte_rows_without_reusing_a_partial_frame() {
+        use effectcraft_color::{BlendMode, Label};
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_project::{ItemKind, Keyframe, LayerSource, MatteKind, Solid, TrackMatte, Value, build};
+        use effectcraft_render::{NoFootage, passes::block_on};
+        use effectcraft_time::FrameRate;
+
+        let rate = FrameRate::FPS_25;
+        let mut project = Project::default();
+        project.settings.gpu_acceleration = true;
+        project.settings.bit_depth = BitDepth::Bpc8;
+        project.settings.working_space = None;
+        project.settings.blend_linear = false;
+        let mut comp = Comp::new(128, 72, rate, rate.tick_of(3));
+        comp.enable_motion_blur = true;
+        let mut solid = |w, h| {
+            let solid = Solid { width: w, height: h, color: [0.9, 0.3, 0.2], pixel_aspect: 1.0 };
+            let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+            build::layer(&mut project, &comp, "Solid", LayerSource::Solid { item }, (w, h), None)
+        };
+        let mut fill = solid(128, 72);
+        let mut matte = solid(17, 13);
+        matte.switches.video = false;
+        matte.switches.motion_blur = true;
+        matte.props.prop_mut("transform/position").unwrap().keys =
+            [(0, 15.5), (1, 66.25), (2, 111.0)].into_iter().map(|(k, x)| Keyframe::new(rate.tick_of(k), Value::Vec3([x, 36.0, 0.0]))).collect();
+        fill.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
+        fill.blend_mode = BlendMode::Screen;
+        comp.layers.extend([fill, matte]);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let cpu = Mutex::new(Some(Backend::Cpu));
+        let job = Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::Hevc),
+            path: "out.mp4",
+            expr: None,
+            footage: &NoFootage,
+            accel: Some(&NoAccel),
+            nested_switches: true,
+            sink: None,
+            options: crate::JobOptions { strict_footage: false, renderer: Some(&cpu), ..Default::default() },
+        };
+        let mut cx = Cx::new(&job);
+        cx.cpu_sink = true;
+        cx.partial.store(true, std::sync::atomic::Ordering::Relaxed);
+        let comp = cx.comp().unwrap();
+        let to = Yuv420::default();
+        let input = Input::Yuv420(to);
+        assert!(!cx.draws_parts(comp, 128, 72));
+        assert!(cx.cpu_sink_sample(comp, 1, crate::JobRenderer::Cpu, (128, 72), input).is_ok());
+        assert!(matches!(cx.cpu_sink_sample(comp, 1, crate::JobRenderer::Cpu, (126, 72), input), Err(Sample::Full(_))));
+        let pictures = block_on(cx.movie_frames(comp, vec![0, 1, 2], &Held::new(), (Channels::Rgb, 128, 72), input));
+        assert_eq!(pictures.len(), 3);
+        let profile = Mutex::new(Vec::new());
+        let mut reference = cx.renderer();
+        reference.profile = Some(&profile);
+        for (k, picture) in pictures.iter().enumerate() {
+            let image = reference.comp_frame_cpu(id, rate.tick_of(k as i64));
+            let Pixels::Yuv420(_, planes) = picture.as_ref() else { panic!("expected a fresh planar frame") };
+            assert_eq!(*planes, to.over(&image, comp.background));
+        }
+        assert_ne!(pictures[0].planes(8, 128, 72).unwrap(), pictures[1].planes(8, 128, 72).unwrap());
+        assert!(!cx.sound());
     }
 
     #[test]
