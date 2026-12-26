@@ -280,6 +280,7 @@ impl<'a> WarpSource<'a> {
         }
         let mut dst = Image::new(w as u32, h as u32);
         let k = 1.0 / matrices.len() as f32;
+        let mut writes = [0; 4];
         for (m, mut inv, Landing { x, y, cols }, count) in samples {
             let (img, tiles) = self.level(m, &mut inv);
             if !inv.is_affine() {
@@ -287,11 +288,31 @@ impl<'a> WarpSource<'a> {
             }
             let opacity = if matrices.len() == 1 { opts.opacity } else { 1.0 };
             let rows = AffineRows { sampling: opts.sampling, opacity, quantize: None, bounds: [x.start, x.end, y.start, y.end], cols };
-            if matrices.len() == 1 {
-                affine_rows_at(&mut dst, (left, top), img, tiles, &inv, rows, &Over);
+            let changed = if matrices.len() == 1 {
+                affine_rows_at(&mut dst, (left, top), img, tiles, &inv, rows, &Over)
             } else {
-                affine_rows_at(&mut dst, (left, top), img, tiles, &inv, rows, &ShutterSum { weight: k, count });
+                affine_rows_at(&mut dst, (left, top), img, tiles, &inv, rows, &ShutterSum { weight: k, count })
+            };
+            writes = union(writes, changed);
+        }
+        // Every landing was sampled on the original grid. Pack the result only
+        // when it at least halves the work left for the matte and final blend.
+        // The tracked spans include all filter taps that actually contributed.
+        let [x0, y0, x1, y1] = writes;
+        if x0 >= x1 {
+            return Some((Image::new(0, 0), 0, 0));
+        }
+        let (cols, rows) = (x1 - x0, y1 - y0);
+        if cols * rows <= dst.data.len() / 2 {
+            // Moving up and left keeps later rows intact, even with overlap.
+            for j in 0..rows {
+                let src = (y0 - top + j) * w + (x0 - left);
+                dst.data.copy_within(src..src + cols, j * cols);
             }
+            dst.data.truncate(cols * rows);
+            dst.width = cols as u32;
+            dst.height = rows as u32;
+            return Some((dst, x0 as u32, y0 as u32));
         }
         Some((dst, left as u32, top as u32))
     }
@@ -1884,6 +1905,37 @@ mod tests {
                     assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
                         "{mode:?} {sampling:?} {w}x{h}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn isolated_shutter_packs_sparse_writes_without_rephasing_samples() {
+        let mut src = Image::new(151, 91);
+        for y in 33..40 {
+            for x in 68..79 {
+                src.data[y * 151 + x] = [0.1, 0.25, 0.4, 0.5];
+            }
+        }
+        let first = Mat3::translate(vec2(43.0, 74.0));
+        let turn = Mat3::translate(vec2(130.25, 48.5)) * Mat3::rotate_deg(31.0) * Mat3::scale(vec2(0.76, 1.25));
+        let miss = Mat3::translate(vec2(-500.0, 0.0));
+        let poses = [first, turn, turn, miss, first];
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            for matrices in [&poses[..1], &poses[..]] {
+                let mut full = Image::new(401, 301);
+                let opts = WarpOpts { sampling, ..Default::default() };
+                if let [m] = matrices {
+                    composite_warp(&mut full, &src, m, &opts);
+                } else {
+                    for m in matrices {
+                        accumulate_warp(&mut full, &src, m, sampling, 1.0 / matrices.len() as f32);
+                    }
+                }
+                let (crop, x, y) = WarpSource::new(&src).isolated((full.width, full.height), matrices, &opts).unwrap();
+                assert!(!crop.is_empty() && crop.data.len() < src.data.len() / 2);
+                let expanded = crop.crop(-i64::from(x), -i64::from(y), full.width, full.height);
+                assert!(full.data.iter().zip(&expanded.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
             }
         }
     }
