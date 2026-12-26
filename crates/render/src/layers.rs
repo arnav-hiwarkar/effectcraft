@@ -816,7 +816,7 @@ impl<'a> Renderer<'a> {
         if matte.is_some() || layer.preserve_transparency {
             let size = (canvas.width, canvas.height);
             // Zero times a nonfinite alpha can change even untouched pixels.
-            let finite = !layer.preserve_transparency || canvas.image().data.par_iter().all(|p| p[3].is_finite());
+            let finite = !layer.preserve_transparency || canvas.draws_bytes() || canvas.image().data.par_iter().all(|p| p[3].is_finite());
             // (a stencil's transparent pixels act on the canvas too)
             if finite && !layer.blend_mode.is_stencil() {
                 let crop = match matte {
@@ -825,8 +825,9 @@ impl<'a> Renderer<'a> {
                 };
                 if let Some((iso, x, y)) = crop {
                     let bounds = [x, y, x + iso.width, y + iso.height];
-                    let Some(crop) = self.defer_matte(layer, (iso, x, y), canvas, opacity) else { return Region::Empty };
-                    self.blend_matted_crop(layer, crop, canvas.image(), opacity);
+                    if self.blend_plain_crop(layer, (iso, x, y), canvas, opacity) {
+                        return Region::Empty;
+                    }
                     return narrow(footprint, Some(bounds));
                 }
             }
@@ -1164,21 +1165,20 @@ impl<'a> Renderer<'a> {
         (iso, x, y)
     }
 
-    /// Queue only the final blend of a plain matte. Return the crop for
-    /// immediate compositing when the byte path cannot accept it.
-    fn defer_matte(&self, layer: &Layer, (mut iso, x, y): (Image, u32, u32), canvas: &mut Canvas, opacity: f32) -> Option<(Image, u32, u32)> {
-        if !layer.preserve_transparency
-            && self.profile.is_none()
+    /// Return true if the deferred final blend also owns layer rounding.
+    fn blend_plain_crop(&self, layer: &Layer, (mut iso, x, y): (Image, u32, u32), canvas: &mut Canvas, opacity: f32) -> bool {
+        if self.profile.is_none()
             && self.pipe.levels == Some(255.0)
             && (0.0..=1.0).contains(&opacity)
             && iso.data.len() < (canvas.width as usize).saturating_mul(canvas.height as usize) / 4
             && canvas.draws_bytes()
+            && (!layer.preserve_transparency || canvas.preserve_byte_alpha(&mut iso, x, y))
         {
             // The matte and all shutter samples have already been applied.
             // An integral shift reads those pixels verbatim. Defer just the
             // final blend so a byte backdrop need not expand into floats.
             if iso.is_empty() {
-                return None;
+                return true;
             }
             let buf = Arc::new(Buf { img: iso, offset: [0.0; 2], scale: 1.0 });
             let shift = Mat3::translate(vec2(f64::from(x), f64::from(y)));
@@ -1188,11 +1188,14 @@ impl<'a> Renderer<'a> {
                 if let Some(warp) = warp {
                     canvas.draw(*warp);
                 }
-                return None;
+                return true;
             }
-            iso = Arc::unwrap_or_clone(buf).img;
+            // Preserve Transparency has already been applied to this crop.
+            canvas.image().blend_from_at(&buf.img, x, y, layer.blend_mode, opacity, layer.id.0 as u32);
+        } else {
+            self.blend_matted_crop(layer, (iso, x, y), canvas.image(), opacity);
         }
-        Some((iso, x, y))
+        false
     }
 
     /// With Preserve Transparency the canvas alpha has already been checked.

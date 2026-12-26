@@ -928,9 +928,16 @@ fn deferred_matte_shutters_match_immediate_blends_in_movie_rows_and_damage_tiles
     c.enable_motion_blur = true;
     c.layers.extend([fill, matte, back]);
     let tile = crate::color::PxRect { x0: 73, y0: 43, x1: 91, y1: 61 };
-    for (mode, kind) in [(BlendMode::Normal, MatteKind::Alpha), (BlendMode::Screen, MatteKind::Luma), (BlendMode::Dissolve, MatteKind::AlphaInverted)] {
+    for (mode, kind, preserve) in [
+        (BlendMode::Normal, MatteKind::Alpha, false),
+        (BlendMode::Screen, MatteKind::Luma, false),
+        (BlendMode::Dissolve, MatteKind::AlphaInverted, false),
+        (BlendMode::Screen, MatteKind::Alpha, true),
+        (BlendMode::Dissolve, MatteKind::LumaInverted, true),
+    ] {
         let fill = &mut p.comp_mut(cid).unwrap().layers[0];
         fill.blend_mode = mode;
+        fill.preserve_transparency = preserve;
         fill.track_matte = Some(TrackMatte { layer: matte_id, kind });
         let profile = std::sync::Mutex::new(Vec::new());
         let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());

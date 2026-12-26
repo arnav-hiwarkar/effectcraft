@@ -256,6 +256,34 @@ impl Canvas {
         self.img.is_none() && self.waiting.iter().all(Warp::draws_bytes)
     }
 
+    /// Multiply an isolated layer by the alpha already below it. Do not
+    /// materialize a full backing just to read a few alpha values. A refusal
+    /// leaves the crop untouched for the immediate float compositor.
+    pub fn preserve_byte_alpha(&mut self, crop: &mut Image, x: u32, y: u32) -> bool {
+        if !self.draws_bytes() || (!self.waiting.is_empty() && self.px.is_none() && self.window.is_none()) {
+            return false;
+        }
+        let (w, h, (left, top)) = self.storage();
+        let (Some(x), Some(y)) = (x.checked_sub(left), y.checked_sub(top)) else { return false };
+        if x > w || y > h || crop.width > w - x || crop.height > h - y {
+            return false;
+        }
+        // Pending draws may have changed alpha. Flush into the existing byte
+        // storage or a bounded window, with their original canvas origins.
+        self.draw_waiting(None);
+        let base = self.shared.as_deref().or(self.px.as_ref());
+        crop.rows_mut().for_each(|(j, row)| {
+            let start = (y as usize + j) * w as usize + x as usize;
+            for (i, p) in row.iter_mut().enumerate() {
+                let alpha = base.map_or(0.0, |pixels| expand_u8(pixels[start + i])[3]);
+                for v in p {
+                    *v *= alpha;
+                }
+            }
+        });
+        true
+    }
+
     pub fn byte_rows(&self, to: Pack) -> Option<ByteRows<'_>> {
         (self.window.is_none() && self.draws_bytes()).then_some(ByteRows {
             size: (self.width, self.height),
@@ -635,6 +663,35 @@ mod window_tests {
                 assert_eq!(render(true).pack_part(WINDOW, to), reference.packed(to));
             }
         }
+    }
+
+    #[test]
+    fn preserve_reads_the_latest_rounded_window_alpha_and_refuses_outside_it() {
+        let mut small = Canvas::clipped(SIZE.0, SIZE.1, WINDOW);
+        let mut full = Canvas::new(SIZE.0, SIZE.1);
+        for canvas in [&mut small, &mut full] {
+            draw(canvas, Some(WINDOW), Some(255.0), false);
+            // A small pending overlay changes alpha across the requested crop.
+            let img = Image::filled(9, 7, [0.18, 0.2, 0.31, 0.52]);
+            let src = Source(Arc::new(Buf { img, offset: [0.0; 2], scale: 1.0 }));
+            let known = Known { bytes: || None, clear: || None };
+            let at = Mat3::translate(vec2(52.5, 31.75));
+            let opts = WarpOpts { clip: Some(WINDOW.to_rect()), ..Default::default() };
+            let Planned::Later(warp) = Warp::plan(SIZE, src, known, &at, &opts, Some(255.0)) else { panic!("expected a pending overlay") };
+            canvas.draw(*warp);
+        }
+        let reference = full.finish();
+        let mut crop = Image::filled(17, 13, [0.3, 0.4, 0.2, 0.71]);
+        let original = crop.clone();
+        assert!(!small.preserve_byte_alpha(&mut crop, 36, 29));
+        assert_eq!(crop, original);
+        assert!(small.preserve_byte_alpha(&mut crop, 49, 29));
+        assert_ne!(reference.get(49, 29)[3], reference.get(55, 33)[3]);
+        for (i, (p, src)) in crop.data.iter().zip(&original.data).enumerate() {
+            let alpha = reference.get(49 + (i % 17) as i64, 29 + (i / 17) as i64)[3];
+            assert_eq!(p.map(f32::to_bits), src.map(|v| (v * alpha).to_bits()));
+        }
+        assert_eq!(small.finish_part(WINDOW), reference.crop(37, 19, 63, 49));
     }
 
     #[test]
