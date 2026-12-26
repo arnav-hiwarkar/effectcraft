@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 mod deep_nesting;
+mod export_reads;
 mod fuzz;
 
 use effectcraft_color::Label;
