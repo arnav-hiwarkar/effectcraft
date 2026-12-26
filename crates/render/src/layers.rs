@@ -20,6 +20,7 @@ use super::{
 
 #[cfg(test)]
 std::thread_local! {
+    pub(crate) static MASKED_FOOT_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static MATTE_WINDOW_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static WINDOW_MATRICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1032,6 +1033,11 @@ impl<'a> Renderer<'a> {
         if let Some(crop) = self.isolated_crop(size, pl, buf, 1.0, None) {
             return self.mask_crop(ctx, (m, kind), crop, size);
         }
+        self.large_matte_crop(ctx, (m, kind), pl, buf, size)
+    }
+
+    /// The consumer's geometric landing was too large for ordinary isolation.
+    fn large_matte_crop(&self, ctx: &EvalCtx, (m, kind): (&Layer, MatteKind), pl: &Placement, buf: &Buf, size: (u32, u32)) -> (Image, u32, u32) {
         // Inverse mattes cannot bound the fill. Track its actual writes first
         // so even a masked, canvas-sized fill can restrict the provider.
         if matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted) {
@@ -1206,20 +1212,27 @@ impl<'a> Renderer<'a> {
         if layer.blend_mode.is_stencil() {
             return Some(whole());
         }
-        let (image, x, y) = match track {
-            Some(matte) if masked => {
-                let crop = self.isolated_crop(size, &placement, &foot, 1.0, None);
-                let area = crop.as_ref().map_or_else(|| size.0 as usize * size.1 as usize, |c| c.0.data.len());
-                let crop = crop.unwrap_or_else(|| self.tracked_landing(size, &placement, &foot, 1.0));
-                let (image, x, y) = self.mask_crop(ctx, matte, crop, size);
-                // The final trim sets the origin for the adjustment kernel.
-                return Some(Coverage { image, x, y }.trimmed_against(area));
-            }
-            Some(matte) => self.matte_crop(ctx, matte, &placement, &foot, size),
-            None => {
-                let Some(crop) = self.isolated_crop(size, &placement, &foot, 1.0, None) else { return Some(whole().trimmed()) };
-                crop
-            }
+        let crop = self.isolated_crop(size, &placement, &foot, 1.0, None);
+        if masked
+            && crop.is_none()
+            && let Some(window) = matte_window::masked_window(size, &placement, &foot.img)
+            && let Some(small) = self.isolated_crop(size, &placement, &foot, 1.0, Some(window))
+        {
+            // Retry only the final warp, never the mask or its expressions.
+            #[cfg(test)]
+            MASKED_FOOT_PIXELS.set(small.0.data.len());
+            let (image, x, y) = match track {
+                Some(matte) => self.mask_crop(ctx, matte, small, size),
+                None => small,
+            };
+            // Retain the original trim threshold and adjustment kernel origin.
+            return Some(Coverage { image, x, y }.trimmed_against(size.0 as usize * size.1 as usize));
+        }
+        let (image, x, y) = match (track, crop) {
+            (Some(matte), Some(crop)) => self.mask_crop(ctx, matte, crop, size),
+            (Some(matte), None) => self.large_matte_crop(ctx, matte, &placement, &foot, size),
+            (None, Some(crop)) => crop,
+            (None, None) => return Some(whole().trimmed()),
         };
         Some(Coverage { image, x, y }.trimmed())
     }

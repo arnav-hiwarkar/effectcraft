@@ -1,6 +1,6 @@
 //! Bounds shared by consumer and provider placement.
 
-use super::{Mat3, Placement};
+use super::{Image, IndexedParallelIterator, Mat3, ParallelIterator, ParallelSlice, Placement, color::PxRect, join_rect};
 
 /// Check the inverse even for samples that miss the crop. Overflow in the
 /// skipped exterior could otherwise turn a transparent pixel into NaN.
@@ -9,10 +9,56 @@ pub(super) fn bounded_transforms(pl: &Placement) -> bool {
     pl.matrices.iter().all(|m| bounded(m) && m.inverse().as_ref().is_some_and(bounded))
 }
 
+/// A mask can leave a tiny patch in a canvas-sized adjustment. Inspect the
+/// *finished* alpha after expansion, feather and mask blur. Do not crop the
+/// source or alter the previously chosen placement or adaptive sample count.
+pub(super) fn masked_window(size: (u32, u32), pl: &Placement, image: &Image) -> Option<PxRect> {
+    let canvas = u64::from(size.0) * u64::from(size.1);
+    let translation = |m: &Mat3| {
+        let [[a, b, x], [c, d, y], last] = m.0;
+        [a, b, c, d] == [1.0, 0.0, 0.0, 1.0] && last == [0.0, 0.0, 1.0] && x.abs() <= f64::from(u32::MAX) && y.abs() <= f64::from(u32::MAX)
+    };
+    if image.is_empty() || image.data.len() as u64 > canvas.saturating_mul(2) || pl.matrices.is_empty() || !pl.matrices.iter().all(translation) {
+        return None;
+    }
+    // Include negative taps, arbitrarily faint alpha and nonfinite samples.
+    // A fully covered diagonal already spans the entire source.
+    let covered = |p: &effectcraft_raster::Px| p[3] != 0.0;
+    if covered(image.data.first()?) && covered(image.data.last()?) {
+        return None;
+    }
+    let source = image
+        .data
+        .par_chunks_exact(image.width as usize)
+        .enumerate()
+        .filter_map(|(y, row)| {
+            let x0 = row.iter().position(covered)? as u32;
+            let x1 = row.iter().rposition(covered)? as u32 + 1;
+            Some(PxRect { x0, x1, y0: y as u32, y1: y as u32 + 1 })
+        })
+        .reduce_with(join_rect)
+        .unwrap_or(PxRect { x0: 0, x1: 0, y0: 0, y1: 0 });
+    if source.x0 == source.x1 {
+        return Some(source);
+    }
+    let mut window = PxRect { x0: 0, x1: 0, y0: 0, y1: 0 };
+    for m in &pl.matrices {
+        // Unit translations never choose a mip level. Retain two pixels
+        // for the widest cubic tap and one for fractional edge rounding.
+        let (x, y) = (m.0[0][2], m.0[1][2]);
+        let r = PxRect::covering(x + f64::from(source.x0), y + f64::from(source.y0), x + f64::from(source.x1), y + f64::from(source.y1), 3.0)?;
+        window = join_rect(window, r.clamp_to(size.0, size.1));
+        if u64::from(window.x1 - window.x0) * u64::from(window.y1 - window.y0) > canvas / 4 {
+            return None;
+        }
+    }
+    Some(window)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Buf, Image, WarpOpts, color::PxRect, vec2};
+    use crate::{Buf, WarpOpts, vec2};
     use effectcraft_raster::warp::WarpSource;
     use effectcraft_raster::Sampling;
 
