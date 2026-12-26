@@ -136,3 +136,58 @@ impl Output {
         Ok(self.frames)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use craft_frame::PixelData;
+
+    use super::{Batch, Format, read};
+    use crate::craft_source::hardware::Codec;
+
+    fn batch(ten: bool) -> Batch {
+        Batch { format: Format { width: 2, height: 2, codec: Codec::Hevc, ten }, start: 3, target: 4, end: 5 }
+    }
+
+    // Two synthetic NV12 frames, including the preroll. Adler sums calculated
+    // independently from prefix sums of [1..6] and [7..12].
+    const RECEIPT: &str = "#tb 0: 1/25\n#codec_id 0: rawvideo\n#dimensions 0: 2x2\n#sar 0: 1/1\n0,0,0,1,6,0x00380015\n0,1,1,1,6,0x00b60039\n";
+
+    #[test]
+    fn only_publish_after_matching_preroll_and_final_receipt() {
+        let batch = batch(false);
+        let raw: Vec<u8> = (1..=12).collect();
+        let decode = |text: &str| read(batch, &raw[..])?.verify(batch.format, text.as_bytes());
+        let frames = decode(RECEIPT).unwrap();
+        let [only] = frames.as_slice() else { panic!("preroll escaped") };
+        let PixelData::Yuv8 { planes: [y, cb, cr], .. } = &only.data else { panic!("expected NV12 unpack") };
+        assert_eq!(y.as_slice(), &raw[6..10]);
+        assert_eq!(cb.as_slice(), &raw[10..11]);
+        assert_eq!(cr.as_slice(), &raw[11..]);
+        for bad in [
+            RECEIPT.replace("1/25", "1/24"),
+            RECEIPT.replace("1/1", "4/3"),
+            RECEIPT.replace("0,1,1,", "0,1,0,"),
+            RECEIPT.replace("00380015", "00380014"),
+            RECEIPT.replace("00b60039", "00b60038"),
+            format!("{RECEIPT}0,2,2,1,6,0x00000000\n"),
+        ] {
+            assert!(decode(&bad).is_err(), "invalid receipt accepted");
+        }
+        assert!(read(batch, &raw[..11]).is_err());
+        assert!(read(batch, &[0; 13][..]).is_err());
+    }
+
+    #[test]
+    fn p010_keeps_low_bits_and_chroma_order_but_rejects_padding_data() {
+        let batch = Batch { target: 3, end: 4, ..batch(true) };
+        let codes = [0u16, 1, 511, 1023, 513, 1022];
+        let mut raw: Vec<_> = codes.into_iter().flat_map(|c| (c << 6).to_le_bytes()).collect();
+        let decoded = read(batch, &raw[..]).unwrap();
+        let PixelData::Yuv16 { planes: [y, cb, cr], bits: 10, .. } = &decoded.frames[0].data else { panic!("expected ten-bit planes") };
+        assert_eq!(y.as_slice(), &codes[..4]);
+        assert_eq!(cb.as_slice(), &codes[4..5]);
+        assert_eq!(cr.as_slice(), &codes[5..]);
+        raw[10] |= 1;
+        assert!(read(batch, &raw[..]).is_err());
+    }
+}
