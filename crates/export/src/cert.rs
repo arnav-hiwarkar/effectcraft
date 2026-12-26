@@ -2,6 +2,7 @@
 //! Missing proof means render. Never use the closure hash as evidence of equality.
 
 pub mod saliency;
+mod visibility;
 #[cfg(test)]
 mod visibility_tests;
 
@@ -539,7 +540,9 @@ impl ExactBatch {
                 _ => return None,
             };
             let tr = layer.transform()?;
-            inputs.push((layer, tr.get("position")?, tr.get("opacity")?, tint));
+            // Use the original stack index even if splice omitted an audio layer.
+            let bit = 1u64 << (comp.layers.len() - 1 - i);
+            inputs.push((bit, layer, tr.get("position")?, tr.get("opacity")?, tint));
         }
 
         if inputs.is_empty() {
@@ -556,11 +559,12 @@ impl ExactBatch {
             }
             times.push(t);
         }
+        let hidden = visibility::hidden_positions(job, comp, &times)?;
         let mut slots = vec![0; times.len()];
         let mut distinct = Vec::with_capacity(times.len());
-        for (layer, position, opacity, tint) in inputs {
+        for (bit, layer, position, opacity, tint) in inputs {
             distinct.clear();
-            for (&t, slot) in times.iter().zip(&mut slots) {
+            for ((&t, slot), &covered) in times.iter().zip(&mut slots).zip(&hidden) {
                 if cancelled(job.options.stop) {
                     return None;
                 }
@@ -579,7 +583,11 @@ impl ExactBatch {
                         Some(prop) => percent(prop)?,
                         None => 0,
                     };
-                    Some((p.map(f64::to_bits), percent(opacity)?, amount))
+                    // A fully hidden or zero-opacity layer cannot contribute
+                    // its position. Keep activity, opacity and tint distinct.
+                    let alpha = percent(opacity)?;
+                    let visible = covered & bit == 0 && alpha != 0.0f64.to_bits();
+                    Some((visible.then(|| p.map(f64::to_bits)), alpha, amount))
                 } else {
                     None
                 };
@@ -842,12 +850,17 @@ impl<'a> Source<'a> {
         Some((rect, ctx.opacity(layer)))
     }
 
-    fn sample(&self, ctx: &EvalCtx<'_>, canvas: PxRect, hash: &mut Hash128) -> Option<(PxRect, f64)> {
+    fn opaque_rect(&self, ctx: &EvalCtx<'_>, canvas: PxRect) -> Option<PxRect> {
         let (rect, opacity) = self.placement(ctx, canvas)?;
         // Affine copies require complete local support at both poses.
         if opacity != 1.0 || !inside(rect, canvas) || (rect.x1 - rect.x0, rect.y1 - rect.y0) != self.size {
             return None;
         }
+        Some(rect)
+    }
+
+    fn sample(&self, ctx: &EvalCtx<'_>, canvas: PxRect, hash: &mut Hash128) -> Option<(PxRect, f64)> {
+        let rect = self.opaque_rect(ctx, canvas)?;
         let layer = self.layer;
         let amount = match self.amount {
             Some(p) => match ctx.value(layer, p) {
