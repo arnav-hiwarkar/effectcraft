@@ -452,6 +452,18 @@ fn export_with_cache(
     (project, comp): (&Project, ItemId),
     kept: Option<&DiskCache>,
 ) -> Result<ExportResult, String> {
+    export_with_budget(with, om, path, stop, progress, (project, comp), (kept, None))
+}
+
+fn export_with_budget(
+    with: &dyn Exporter,
+    om: &OutputModule,
+    path: &Path,
+    stop: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(u64) -> bool,
+    (project, comp): (&Project, ItemId),
+    (kept, cache_budget): (Option<&DiskCache>, Option<usize>),
+) -> Result<ExportResult, String> {
     let settings = RenderSettings { time_span: effectcraft_engine::project::render_queue::TimeSpan::LengthOfComp, ..Default::default() };
     let mut item = RenderQueueItem::new(1, comp);
     (item.settings, item.output, item.log) = (settings, om.clone(), RenderLog::ErrorsOnly);
@@ -473,7 +485,7 @@ fn export_with_cache(
         renderer: None,
         object_matte_warning: None,
         gpu_frames: None,
-        cache_budget: None,
+        cache_budget,
         kept,
     };
     with.export(&job, &mut |done, _| progress(done))
@@ -566,6 +578,76 @@ fn a_helper_neither_seeds_nor_consumes_software_packets() {
         assert_eq!(run(&software), FRAMES);
         let film = std::fs::read(&path).expect("movie");
         assert!(!film.windows(FILLER.len()).any(|w| w == FILLER));
+    });
+}
+
+#[test]
+fn streamed_fallback_keeps_the_previous_movie_on_stop_or_purge() {
+    let name = "streamed_fallback_keeps_the_previous_movie_on_stop_or_purge";
+    let env = [("EFFECTCRAFT_CONTINUOUS_SPILL", "1"), ("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0")];
+    isolated(name, None, &env, || {
+        let (dir, path) = earlier();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::open(cache_dir.path(), 1 << 26).unwrap();
+        let (project, comp) = project();
+        let om = module(OutputFormat::H264);
+        let mut refused = helper("refuses");
+        refused.fallback_history = true;
+        let exporter = HardwareExporter::new(refused);
+
+        // Seed with the ordinary buffered writer. Force the reader across the
+        // same boundary as a large movie without requiring a large free disk.
+        let cold = export_with_cache(&exporter, &om, &path, None, &mut |_| true, (&project, comp), Some(&cache)).unwrap();
+        cache.flush();
+        let initial = cold.timing.unwrap();
+        assert_eq!(initial.reused_frames, 0);
+        assert_eq!(initial.movie.as_ref().unwrap().choice, EncoderChoice::OpenDeclined);
+        assert!(!initial.encoder.contains("streamed complete video from disk"));
+        let movie = std::fs::read(&path).unwrap();
+        let low = |with: &dyn Exporter, progress: &mut dyn FnMut(u64) -> bool| {
+            export_with_budget(with, &om, &path, None, progress, (&project, comp), (Some(&cache), Some(1)))
+        };
+        let warm = low(&exporter, &mut |_| true).unwrap().timing.unwrap();
+        assert_eq!(warm.reused_frames, FRAMES);
+        assert_eq!(warm.movie.as_ref().unwrap().choice, EncoderChoice::CachedVideo);
+        assert!(warm.encoder.contains("streamed complete video from disk") && warm.encoder.contains("all encoder sessions are in use"), "{}", warm.encoder);
+        assert!(std::fs::read(&path).unwrap() == movie);
+        let direct = low(&FileExporter::default(), &mut |_| true).unwrap().timing.unwrap();
+        assert_eq!(direct.reused_frames, FRAMES);
+        assert!(direct.encoder.contains("streamed complete video from disk"));
+        assert!(std::fs::read(&path).unwrap() == movie);
+
+        let mut disabled = helper("refuses");
+        disabled.fallback_history = false;
+        assert_eq!(low(&HardwareExporter::new(disabled), &mut |_| true).unwrap().timing.unwrap().reused_frames, 0);
+
+        let mut live = helper("filler");
+        live.fallback_history = true;
+        let active = low(&HardwareExporter::new(live), &mut |_| true).unwrap().timing.unwrap();
+        assert_eq!(active.reused_frames, 0);
+        assert!(!active.encoder.contains("streamed complete video from disk"));
+        assert!(std::fs::read(&path).unwrap().windows(FILLER.len()).any(|w| w == FILLER));
+
+        std::fs::write(&path, EARLIER).unwrap();
+        let mut last = 0;
+        let stopped = low(&exporter, &mut |done| {
+            last = done;
+            done == 0
+        });
+        assert_eq!(stopped.unwrap_err(), CANCELLED);
+        assert!(last > 0 && last < FRAMES);
+        only_the_earlier_render(dir.path(), &path, "stopped during streamed replay");
+
+        let mut purged = false;
+        let invalidated = low(&exporter, &mut |done| {
+            if !purged && done > 0 && done < FRAMES {
+                let _ = cache.clear();
+                purged = true;
+            }
+            true
+        });
+        assert!(purged && invalidated.is_err());
+        only_the_earlier_render(dir.path(), &path, "purged during streamed replay");
     });
 }
 
@@ -672,6 +754,113 @@ fn quality_fallback_remakes_only_the_changed_tail_of_a_matted_movie() {
             assert_eq!(run(&original, &om, true).1.reused_frames, 0);
             assert_eq!(run(&changed, &om, true).1.reused_frames, 0);
         }
+    });
+}
+
+#[test]
+fn declined_hevc_can_replay_a_cold_hold_then_use_disk_history() {
+    let name = "declined_hevc_can_replay_a_cold_hold_then_use_disk_history";
+    let env = [
+        ("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0"),
+        ("EFFECTCRAFT_TESSERA_REPEATS", "0"),
+        ("EFFECTCRAFT_SPLICE_REPLAY", "1"),
+    ];
+    isolated(name, None, &env, || {
+        let (dir, path) = earlier();
+        let cache = DiskCache::open(dir.path().join("cache"), 1 << 26).unwrap();
+        let (mut project, comp) = project();
+        project.comp_mut(comp).unwrap().layers.truncate(1);
+        let mut om = module(OutputFormat::Hevc);
+        om.keyframe_interval = 5;
+        om.codec.rate_control = RateControlMode::Quality;
+        let run = |enabled: bool| {
+            let mut provider = helper("ok");
+            provider.fallback_history = enabled;
+            let exporter = HardwareExporter::new(provider);
+            let result = export_with_cache(&exporter, &om, &path, None, &mut |_| true, (&project, comp), Some(&cache)).unwrap();
+            cache.flush();
+            (std::fs::read(&path).unwrap(), result.timing.unwrap())
+        };
+
+        let (reference, off) = run(false);
+        assert!(off.packet_replay.is_none() && off.reused_frames == 0);
+        let (cold, first) = run(true);
+        assert!(cold == reference);
+        assert_eq!(first.reused_frames, 0);
+        let replay = first.packet_replay.expect("one fresh group and thirteen equal groups");
+        assert_eq!(replay.muxed_frames, FRAMES - u64::from(om.keyframe_interval));
+        assert_eq!(replay.planned_frames, replay.muxed_frames);
+        assert!(replay.first_miss.is_none());
+
+        // Disk hits own the next schedule. Do not count or emit them twice.
+        let (warm, second) = run(true);
+        assert!(warm == reference);
+        assert!(second.packet_replay.is_none());
+        assert_eq!(second.reused_frames, FRAMES);
+    });
+}
+
+#[test]
+fn a_hidden_alpha_matte_pulse_interrupts_fallback_replay() {
+    use effectcraft_project::{MatteKind, TrackMatte};
+
+    let name = "a_hidden_alpha_matte_pulse_interrupts_fallback_replay";
+    let env = [
+        ("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0"),
+        ("EFFECTCRAFT_TESSERA_REPEATS", "0"),
+        ("EFFECTCRAFT_SPLICE_REPLAY", "1"),
+    ];
+    isolated(name, None, &env, || {
+        let (dir, path) = earlier();
+        let (mut project, comp) = project();
+        let scene = project.comp_mut(comp).unwrap();
+        scene.layers.truncate(2);
+        let rate = scene.frame_rate;
+        scene.layers[0].switches.video = false;
+        scene.layers[0].in_point = rate.tick_of(37);
+        scene.layers[0].out_point = rate.tick_of(38);
+        let matte = scene.layers[0].id;
+        scene.layers[1].in_point = rate.tick_of(0);
+        scene.layers[1].track_matte = Some(TrackMatte { layer: matte, kind: MatteKind::Alpha });
+        let mut om = module(OutputFormat::Hevc);
+        om.keyframe_interval = 5;
+        om.codec.rate_control = RateControlMode::Quality;
+        let run = |project: &Project, name: &str, progress: &mut dyn FnMut(u64) -> bool| {
+            let cache = DiskCache::open(dir.path().join(name), 1 << 26).unwrap();
+            let mut provider = helper("ok");
+            provider.fallback_history = true;
+            export_with_cache(&HardwareExporter::new(provider), &om, &path, None, progress, (project, comp), Some(&cache))
+        };
+        // Stop on the first replayed sample, with the destination already present.
+        let mut last = 0;
+        let result = run(&project, "cancel", &mut |done| {
+            last = done;
+            done <= u64::from(om.keyframe_interval)
+        });
+        assert_eq!(last, u64::from(om.keyframe_interval) + 1);
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert_eq!(std::fs::read(&path).unwrap(), EARLIER);
+
+        let fresh = |project: &Project| {
+            export_with_cache(&FileExporter::default(), &om, &path, None, &mut |_| true, (project, comp), None).unwrap();
+            std::fs::read(&path).unwrap()
+        };
+        let mut absent = project.clone();
+        absent.comp_mut(comp).unwrap().layers[0].out_point = rate.tick_of(37);
+        let reference = fresh(&project);
+        assert!(reference != fresh(&absent), "the one-frame matte must affect the movie");
+        let timing = run(&project, "pulse", &mut |_| true).unwrap().timing.unwrap();
+        assert!(std::fs::read(&path).unwrap() == reference);
+        // One group supplies the blank and one contains the isolated pulse.
+        let replay = timing.packet_replay.unwrap();
+        assert_eq!(replay.muxed_frames, FRAMES - 2 * u64::from(om.keyframe_interval));
+        assert!(replay.first_miss.is_none());
+
+        // A shutter may sample a different matte state between ticks.
+        let scene = project.comp_mut(comp).unwrap();
+        scene.enable_motion_blur = true;
+        scene.layers[0].switches.motion_blur = true;
+        assert!(run(&project, "blur", &mut |_| true).unwrap().timing.unwrap().packet_replay.is_none());
     });
 }
 
