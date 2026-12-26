@@ -112,6 +112,8 @@ fn gop_packets(packets: Vec<Packet>) -> (Vec<Packet>, usize) {
 pub(crate) enum Pixels {
     Rgba(Vec<u8>),
     ByteSurface(ByteSurface, Vec<u8>),
+    /// Mean-colour planes and full-resolution coverage for the VP9 pair.
+    Vp9Alpha(Planes<u8>, Vec<u8>),
     Surface(SurfaceFormat, Vec<u8>),
     Mapped(effectcraft_render::SurfaceLease),
     Yuv420(Yuv420, Frame420),
@@ -204,7 +206,9 @@ impl Pixels {
                 let to = Yuv420::from(if bits > 8 { Codes420::Ten } else { Codes420::Eight });
                 Cow::Owned(to.convert(rgba, w as usize, h as usize))
             }
-            Pixels::ByteSurface(..) | Pixels::Surface(..) | Pixels::Mapped(_) | Pixels::Hevc10(_) | Pixels::ProRes(_) => return Err(planes_mismatch()),
+            Pixels::Vp9Alpha(..) | Pixels::ByteSurface(..) | Pixels::Surface(..) | Pixels::Mapped(_) | Pixels::Hevc10(_) | Pixels::ProRes(_) => {
+                return Err(planes_mismatch());
+            }
         };
         if matches!(*frame, Frame420::Bits10(_)) == (bits > 8) { Ok(frame) } else { Err(planes_mismatch()) }
     }
@@ -277,7 +281,7 @@ impl crate::pipeline::Picture for Pixels {
                 };
                 Some(Pixels::Yuv420(*to, patched))
             }
-            Pixels::Held420(_) | Pixels::Surface(..) | Pixels::Mapped(_) | Pixels::Hevc10(_) | Pixels::ProRes(_) => None,
+            Pixels::Held420(_) | Pixels::Vp9Alpha(..) | Pixels::Surface(..) | Pixels::Mapped(_) | Pixels::Hevc10(_) | Pixels::ProRes(_) => None,
         }
     }
 }

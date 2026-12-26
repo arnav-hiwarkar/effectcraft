@@ -1,4 +1,5 @@
-use effectcraft_raster::yuv::{Frame420, Yuv420};
+use effectcraft_project::render_queue::AlphaMode;
+use effectcraft_raster::yuv::{Frame420, Planes, Yuv420};
 
 use super::frames::content_bounds;
 use super::fx_host::MAX_FX_DEPTH;
@@ -88,6 +89,22 @@ impl<'a, T> Pending420<'a, T> {
     }
 }
 
+/// Byte outputs of a full progressive movie frame. Colour may be dithered
+/// before quantization. Coverage is always full resolution and undithered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MoviePack {
+    Over([f32; 3]),
+    Rgba(AlphaMode),
+    Matte,
+    /// Mean-colour BT.709 limited-range 4:2:0 with a separate coverage plane.
+    Vp9Alpha(AlphaMode),
+}
+
+pub enum MovieBytes {
+    Rgba(Vec<u8>),
+    Vp9Alpha(Planes<u8>, Vec<u8>),
+}
+
 /// A GPU (or other hardware) backend for the compositor. The CPU [`Renderer`] stays the
 /// reference: an accelerator renders what it supports and returns `None` for the rest, which
 /// then runs on the CPU. Implemented by `effectcraft-gpu`.
@@ -136,6 +153,11 @@ pub trait Accelerator: Send + Sync {
         _bg: [f32; 3],
         _format: effectcraft_raster::yuv::surface::Format,
     ) -> Option<Pending420<'_, SurfaceLease>> {
+        None
+    }
+    /// Pack only the byte input requested by the encoder. Decline if a full
+    /// frame cannot be returned. A deep encoder has a separate input contract.
+    fn comp_frame_movie8(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _to: MoviePack, _dither: bool) -> Option<MovieBytes> {
         None
     }
     /// The accelerator implements effect `id` with the CPU effect's semantics.

@@ -387,7 +387,9 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     let window = crate::admission::admit(job, comp, st.total);
     let mut frames = Vec::new();
     let channels = if alpha { Channels::Rgba } else { colour_channels };
-    // (with an alpha track the encoder needs the alpha too: RGBA)
+    // The byte input may also arrive as a GPU-packed colour and coverage pair.
+    // Share one neutral chroma plane across both channels and all packed frames.
+    let neutral = std::sync::OnceLock::new();
     let input = if alpha { Input::Rgba8 } else { Input::Yuv420(Codes420::EightMean.into()) };
     let packed = gops.parallel() && job.gpu_gop_planes();
     let render = |ks| job.gop_frames(comp, ks, (channels, w, h), input, packed);
@@ -405,7 +407,13 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
             }
             let mut planes = |p: &Planes<u8>| color_enc.encode_frame(&p.y, &p.u, &p.v, false);
             let (color, a) = match px {
-                Pixels::Yuv420(_, Frame420::Bits8(p)) => (planes(p), None),
+                Pixels::Vp9Alpha(p, a) if alpha => {
+                    let Some(ea) = alpha_enc.as_mut() else { return Err(planes_mismatch()) };
+                    let c = neutral.get_or_init(|| vec![128u8; w.div_ceil(2) as usize * h.div_ceil(2) as usize]);
+                    let mut encode_alpha = || Some(ea.encode_frame(a, c, c, false).data);
+                    if limited { (planes(p), encode_alpha()) } else { rayon::join(|| planes(p), encode_alpha) }
+                }
+                Pixels::Yuv420(_, Frame420::Bits8(p)) if !alpha => (planes(p), None),
                 Pixels::Held420(frame) if !alpha => {
                     let Frame420::Bits8(p) = frame.as_ref() else { return Err(planes_mismatch()) };
                     (planes(p), None)
@@ -761,6 +769,9 @@ mod tests {
                 .collect();
             let p = rgba_to_yuv420_mean(&rgba, w as usize, h as usize);
             assert!((p.y, p.u, p.v) == craft_video::vp9::rgba_to_yuv420(&rgba, w, h, false), "{w}x{h}");
+            let a: Vec<_> = rgba.chunks_exact(4).map(|p| p[3]).collect();
+            let neutral = vec![128; w.div_ceil(2) as usize * h.div_ceil(2) as usize];
+            assert_eq!((a, neutral.clone(), neutral), craft_video::vp9::alpha_to_yuv420(&rgba, w, h));
         }
     }
 

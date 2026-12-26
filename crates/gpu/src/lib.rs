@@ -100,7 +100,7 @@ use effectcraft_effects::Buf;
 use effectcraft_project::ItemId;
 use effectcraft_raster::Image;
 use effectcraft_raster::yuv::Yuv420;
-use effectcraft_render::{Accelerator, FxStep, Pending420, Renderer};
+use effectcraft_render::{Accelerator, FxStep, MovieBytes, MoviePack, Pending420, Renderer};
 use effectcraft_time::Tick;
 pub use wgpu;
 #[cfg(not(target_arch = "wasm32"))]
@@ -443,6 +443,10 @@ impl Accelerator for Gpu {
         format: effectcraft_raster::yuv::surface::Format,
     ) -> Option<Pending420<'_, effectcraft_render::SurfaceLease>> {
         self.start_surface(r, comp, t, bg, format)
+    }
+
+    fn comp_frame_movie8(&self, r: &Renderer, comp: ItemId, t: Tick, to: MoviePack, dither: bool) -> Option<MovieBytes> {
+        self.render_movie8(r, comp, t, to, dither)
     }
 
     fn supports_effect(&self, id: &str) -> bool {
