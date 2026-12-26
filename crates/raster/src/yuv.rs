@@ -57,10 +57,25 @@ fn chroma<T, const N: usize>(top: &[f32; N], bottom: &[f32; N], out: &mut [T], q
 /// Each chroma cell is summed in raster order. Regrouping the sums
 /// can change which way a half-step rounds.
 pub fn yuv420_row_pair<T>(rgba: &[u8], y: &mut [T], u: &mut [T], v: &mut [T], quantize: impl Fn(f32) -> T) {
+    row_pair(rgba, y, rgba.len() / 8, u, v, quantize);
+}
+
+/// Convert two tightly packed, even-width RGBA8 rows into part of an 8-bit 4:2:0 picture.
+/// Each output starts at the first affected sample. For a patch width of `w`, supply
+/// at least `stride + w` Y bytes and `w / 2` U and V bytes, with `stride >= w`.
+pub fn rgba_to_yuv420_pair(rgba: &[u8], y: &mut [u8], stride: usize, u: &mut [u8], v: &mut [u8]) {
+    // Limited-range codes are in [16, 240], so adding half and truncating
+    // rounds exactly as round_pos without needing the safety clamp.
+    let cw = rgba.len() / 16;
+    row_pair(rgba, y, stride, &mut u[..cw], &mut v[..cw], |x| crate::whole(x + 0.5) as u8);
+}
+
+fn row_pair<T>(rgba: &[u8], y: &mut [T], stride: usize, u: &mut [T], v: &mut [T], quantize: impl Fn(f32) -> T) {
     let pixels = rgba.as_chunks::<4>().0;
     let w = pixels.len() / 2;
     let (top, bottom) = pixels.split_at(w);
-    let (yt, yb) = y.split_at_mut(w);
+    let (yt, yb) = y.split_at_mut(stride);
+    let (yt, yb) = (&mut yt[..w], &mut yb[..w]);
     let whole = w / BLOCK * BLOCK;
     rows::<T, BLOCK>([&top[..whole], &bottom[..whole]], [&mut yt[..whole], &mut yb[..whole]], [&mut u[..whole / 2], &mut v[..whole / 2]], &quantize);
     rows::<T, 2>([&top[whole..], &bottom[whole..]], [&mut yt[whole..], &mut yb[whole..]], [&mut u[whole / 2..], &mut v[whole / 2..]], &quantize);
@@ -90,9 +105,7 @@ pub fn rgba_to_yuv420(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut 
     v.resize(cw * ch, 0);
     y.par_chunks_mut(w * 2).zip(u.par_chunks_mut(cw).zip(v.par_chunks_mut(cw))).enumerate().for_each(|(cy, (yr, (ur, vr)))| {
         if w.is_multiple_of(2) && h.is_multiple_of(2) {
-            // Limited-range codes are in [16, 240], so adding half and truncating
-            // rounds exactly as round_pos without needing the safety clamp.
-            yuv420_row_pair(&rgba[cy * 8 * w..][..8 * w], yr, ur, vr, |x| crate::whole(x + 0.5) as u8);
+            rgba_to_yuv420_pair(&rgba[cy * 8 * w..][..8 * w], yr, w, ur, vr);
             return;
         }
         let mut acc = vec![(0f32, 0f32, 0f32); cw];
