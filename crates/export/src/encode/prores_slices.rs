@@ -275,6 +275,24 @@ mod tests {
     }
 
     #[test]
+    fn expansion_refuses_a_single_byte_over_budget_or_a_coarser_quantizer() {
+        let mut enc = encoder(ProResProfile::Standard, WIDTH as u32, HEIGHT as u32);
+        let frame = Frame::new(enc.w, enc.h, enc.chroma(), 10, false).unwrap();
+        let mut packet = enc.enc.encode(&frame).unwrap();
+        let order = [0; 32];
+        let deliver = |bytes: &[u8], target| expand(bytes, &order, WIDTH as u16, (HEIGHT * order.len()) as u16, target);
+        let size = deliver(&packet, usize::MAX).unwrap().len();
+        assert!(deliver(&packet, size).is_some());
+        assert!(deliver(&packet, size - 1).is_none());
+
+        let (_, offset, _) = FrameHeader::parse(&packet).unwrap();
+        let ph = PictureHeader::parse(&packet[offset..]).unwrap();
+        let first_slice = offset + ph.header_size + 2 * ph.num_slices;
+        packet[first_slice + 1] = 2;
+        assert!(deliver(&packet, usize::MAX).is_none());
+    }
+
+    #[test]
     fn dense_and_short_horizontal_slices_decline() {
         let mut dense = vec![0; ROW_BYTES * HEIGHT * 32];
         for (id, slice) in dense.chunks_exact_mut(ROW_BYTES * HEIGHT).enumerate() {
