@@ -14,6 +14,7 @@ jobs:
       matrix:
         include:
           - { name: all, ref: 10wh/all, flags: '', patch: craft-libs-all }
+          - { name: draw2, ref: 10wh/draw2, flags: '', patch: craft-libs-all }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -67,7 +68,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [rects-corners+beside+cards+scattered, flight-demo, flight-moving, flight-fxstack, flight-mattes] }
+      matrix: { part: [draw2-comps, draw2-mattes, draw2-mblur, draw2-smoke, draw2-three, draw2-moving] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
