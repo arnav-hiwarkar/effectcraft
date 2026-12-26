@@ -733,6 +733,9 @@ impl<'a> VideoHelper<'a> {
             );
         }
         self.start_by = None;
+        let tuned_amf_qsv = hardware
+            && patch_api
+            && opened.bridge.as_ref().is_some_and(|b| b.requested_mode.is_some() && b.provider.eq_ignore_ascii_case(&p.device));
         let sparse = if self.vt_sparse_input && videotoolbox && hardware && surface && in_len >= 1 << 20 {
             slots.iter().map(|_| sparse::Slot::default()).collect()
         } else {
@@ -743,14 +746,15 @@ impl<'a> VideoHelper<'a> {
             JobState {
                 sparse,
                 elided_bytes: 0,
-                pressure: (videotoolbox && hardware && reorder == 0).then(pressure::Observed::default),
+                pressure: if tuned_amf_qsv {
+                    Some(pressure::Observed::amf_qsv())
+                } else {
+                    (videotoolbox && hardware && reorder == 0).then(pressure::Observed::default)
+                },
                 picture,
                 surface,
                 repeat_surface,
-                surface_patch: repeat_surface
-                    && hardware
-                    && patch_api
-                    && opened.bridge.as_ref().is_some_and(|b| b.surface_patch_v1 && b.requested_mode.is_some() && b.provider.eq_ignore_ascii_case(&p.device)),
+                surface_patch: repeat_surface && tuned_amf_qsv && opened.bridge.as_ref().is_some_and(|b| b.surface_patch_v1),
                 previous_surface: None,
                 slots,
                 flush,
@@ -853,6 +857,7 @@ impl<'a> VideoHelper<'a> {
         };
         let surface = matches!(input, Input::Surface(_) | Input::Repeat(_) | Input::Patch { .. });
         let upload = !matches!(input, Input::Repeat(_));
+        let dependent = matches!(input, Input::Repeat(_) | Input::Patch { .. });
         let start = Instant::now();
         let sent = self.write_picture(job, frame, slot, input).and_then(|(request, written)| {
             if upload && let Some(st) = self.state.get_mut(&job) {
@@ -869,6 +874,9 @@ impl<'a> VideoHelper<'a> {
         }
         sent?;
         if let Some(st) = self.state.get_mut(&job) {
+            if dependent && let Some(observed) = &mut st.pressure {
+                observed.dependent_input();
+            }
             st.previous_surface = (surface && st.repeat_surface).then_some(frame);
             st.sent.push_back(Instant::now());
         }

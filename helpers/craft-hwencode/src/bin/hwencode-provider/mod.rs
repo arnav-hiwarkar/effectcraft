@@ -529,16 +529,15 @@ impl Job {
         let out = if self.hold_frames.is_some() && frame > 0 {
             self.picture.verify_hold(&mut self.scratch, file, &self.plan, slot, input)?
         } else {
-            let out = self.picture.read(file, &self.plan, slot, input)?;
-            self.picture.bytes = self.encoder.write(std::mem::take(&mut self.picture.bytes), by)?;
+            let out = self.encoder.upload(&mut self.picture, file, &self.plan, slot, input, by)?;
             if self.hold_frames.is_some() {
                 self.encoder.close_input(by)?;
             }
             out
         };
         self.sent += 1;
-        // A write acknowledgement frees the host slot. Do not wait for a
-        // packet until the declared delay would otherwise be exceeded.
+        // All input bytes now belong to the helper. A slot reply can
+        // precede pipe completion, but the packet delay still applies.
         let due = self.sent.saturating_sub(DELAY);
         if due == 0 {
             return Ok(vec![]);
@@ -801,7 +800,11 @@ pub fn run() -> Result<()> {
                     Ok(packets) => {
                         say(json!({"op":"encode.packets","job":id,"frame":frame,"packets":packets}))?;
                         if frame.is_none() {
-                            say(json!({"op":"encode.flushed","job":id,"frames":j.sent,"video_bytes":j.bytes}))?;
+                            let mut receipt = json!({"op":"encode.flushed","job":id,"frames":j.sent,"video_bytes":j.bytes});
+                            if let Some(stats) = j.encoder.overlap_receipt() {
+                                receipt["amf_qsv_overlap_v1"] = stats;
+                            }
+                            say(receipt)?;
                             active = None;
                             ended = true;
                         }

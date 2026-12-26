@@ -149,6 +149,21 @@ successful patch becomes the next retained surface. A planar request
 breaks the chain. Bad input or a short read ends the job, including when
 an earlier span was already applied.
 
+A tuned AMF/QSV provider can return a slot while its writer still owns
+the complete validated picture. It must stop referencing the exchange
+input before the slot reply. No later write or successful flush may
+precede that write's success. A failure discovered after the slot reply
+fails the job. The optional `encode.flushed` field `amf_qsv_overlap_v1`
+reports integer counts `ready`, `ahead`, `dependent`, `fallback` and
+`wait_ns`. Each input after the first found a ready write, prepared a
+fresh read ahead, waited for a repeat or patch predecessor, or waited
+because spare storage was unavailable. These first four counts must
+sum to `max(frames - 1, 0)`. The host checks `frames` against the
+number of answered movie requests and bounds each kind of wait by the
+submitted input types. The last field sums time spent collecting writer
+results after a pending poll and during drain. Omission conveys no timing
+information.
+
 | `{"op":"encode.close","job":1}` | none | Free everything for the job. EffectCraft sends it after `encode.flushed` or `cancelled`, and frees or reuses the job's regions only then. If the helper was stopped first, there is no reply to wait for: the exchange file is dropped and its regions are never reused (see [stopping](#timeouts-and-errors)). |
 | `{"op":"cancel","job":1}` | `{"op":"cancelled","job":1}` | Stop now. After it sends `cancel`, EffectCraft ignores every reply for the job except `cancelled`, so replies for frames still in flight are not protocol breaks. The helper stops using the job's regions before it replies `cancelled`, and `cancelled` ends every frame of the job that is still outstanding. |
 

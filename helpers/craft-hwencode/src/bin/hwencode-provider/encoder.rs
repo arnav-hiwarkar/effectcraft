@@ -1,3 +1,5 @@
+mod overlap;
+
 use std::env;
 #[cfg(unix)]
 use std::fs::File;
@@ -405,6 +407,7 @@ pub(super) struct Encoder {
     child: Guard,
     input: Option<SyncSender<Vec<u8>>>,
     written: Receiver<Output<Vec<u8>>>,
+    overlap: Option<overlap::Overlap>,
     output: Receiver<Output<Packet>>,
     terminal: Arc<ReaderEnd>,
 }
@@ -549,7 +552,7 @@ impl Encoder {
                 }
             }
         })?;
-        Ok(Self { child, input: Some(input), written, output, terminal })
+        Ok(Self { child, input: Some(input), written, output, terminal, overlap: overlap::Overlap::trial(install, p) })
     }
 
     // Check before Guard kills the process. A pipe failure alone does not
@@ -588,11 +591,6 @@ impl Encoder {
         input.try_send(frame).map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "picture writer unavailable"))
     }
 
-    pub fn write(&self, frame: Vec<u8>, by: Instant) -> Result<Vec<u8>> {
-        self.submit(frame)?;
-        receive(&self.written, by)?.ok_or_else(|| invalid("picture pipe closed early"))
-    }
-
     pub fn preroll(
         &self,
         picture: &mut super::Picture,
@@ -625,6 +623,9 @@ impl Encoder {
     }
 
     pub fn close_input(&mut self, by: Instant) -> Result<()> {
+        if let Some(queue) = &mut self.overlap {
+            queue.join(&self.written)?;
+        }
         self.input.take();
         if receive(&self.written, by)?.is_some() {
             return Err(invalid("unexpected write acknowledgement"));
