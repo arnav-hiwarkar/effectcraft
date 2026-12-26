@@ -107,8 +107,8 @@ impl FxHost<'_, '_, '_> {
             let buf = sub.solo_3d(self.ctx, other);
             return Some(self.pixels(&sub, self.ctx, other, buf, false, within));
         }
-        // The cached layer buffer is shared; effects get their own copy.
-        let buf = if masks_and_effects { (*sub.content_buf(self.ctx, other)?).clone() } else { sub.source(self.ctx, other)? };
+        // Effects need ownership. Only copy if the cache or another reader retained the buffer.
+        let buf = if masks_and_effects { Arc::unwrap_or_clone(sub.content_buf(self.ctx, other)?) } else { sub.source(self.ctx, other)? };
         Some(self.pixels(&sub, self.ctx, other, buf, !masks_and_effects || !self.ctx.effects_in_comp(other), within))
     }
 
@@ -122,7 +122,7 @@ impl FxHost<'_, '_, '_> {
         if other.source.is_model() {
             return Some(self.pixels(&sub, self.ctx, other, sub.solo_3d(self.ctx, other), false, within));
         }
-        let buf = (*sub.layer_input(self.ctx, other, 0)?).clone();
+        let buf = Arc::unwrap_or_clone(sub.layer_input(self.ctx, other, 0)?);
         Some(self.pixels(&sub, self.ctx, other, buf, false, within))
     }
 
@@ -231,7 +231,8 @@ impl EffectHost for FxHost<'_, '_, '_> {
         let t = self.layer.comp_time(Tick::from_seconds_f64(layer_time));
         let ctx = self.ctx.at(t);
         let sub = Renderer { compact: self.r.compact_for(&ctx, self.layer), ..self.r.nested() };
-        sub.layer_input(&ctx, self.layer, n).map(|b| (*b).clone())
+        // A temporal input without a cache key can give up its pixels directly.
+        sub.layer_input(&ctx, self.layer, n).map(Arc::unwrap_or_clone)
     }
 
     fn aux(&self) -> Option<Arc<effectcraft_raster::AuxChannels>> {
@@ -293,12 +294,12 @@ impl EffectHost for FxHost<'_, '_, '_> {
             return Some(self.pixels(&sub, &ctx, other, sub.solo_3d(&ctx, other), false, None));
         }
         Some(if masks_and_effects {
-            self.pixels(&sub, &ctx, other, (*sub.content_buf(&ctx, other)?).clone(), !ctx.effects_in_comp(other), None)
+            self.pixels(&sub, &ctx, other, Arc::unwrap_or_clone(sub.content_buf(&ctx, other)?), !ctx.effects_in_comp(other), None)
         } else if other.id == self.layer.id {
             self.pixels(&sub, &ctx, other, sub.source(&ctx, other)?, true, None)
         } else {
             // Preserve other-layer reads: time effects historically see source + masks.
-            self.pixels(&sub, &ctx, other, (*sub.layer_input(&ctx, other, 0)?).clone(), false, None)
+            self.pixels(&sub, &ctx, other, Arc::unwrap_or_clone(sub.layer_input(&ctx, other, 0)?), false, None)
         })
     }
 
@@ -334,7 +335,7 @@ impl EffectHost for FxHost<'_, '_, '_> {
             return Some(self.pixels(&sub, &ctx, other, sub.solo_3d(&ctx, other), false, None));
         }
         // Source and masks without effects, as `layer_masks`: a self-reference can't recurse.
-        Some(self.pixels(&sub, &ctx, other, (*sub.layer_input(&ctx, other, 0)?).clone(), false, None))
+        Some(self.pixels(&sub, &ctx, other, Arc::unwrap_or_clone(sub.layer_input(&ctx, other, 0)?), false, None))
     }
 }
 
