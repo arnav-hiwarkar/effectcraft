@@ -655,6 +655,9 @@ impl<'a> Renderer<'a> {
         }
         // Sub-samples sum straight into one buffer (each warp is row-parallel).
         let mut source = WarpSource::new(&buf.img);
+        if source.blend_shutter(target, &pl.matrices, &opts) {
+            return None;
+        }
         // Like the whole shutter below, average all samples before applying opacity,
         // blend mode and the caller's eventual quantisation.
         let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
