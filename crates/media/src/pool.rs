@@ -1141,8 +1141,8 @@ impl MediaPool {
     }
 
     /// Enable or disable reading one frame ahead during sequential playback (on by default on
-    /// native builds; ignored on wasm32). It also lets a decoder decode ahead on the outgoing
-    /// GOP, within the pool's budget, when a source alternates between two GOPs.
+    /// native builds; ignored on wasm32). When two full-size movie positions alternate, this
+    /// also permits retaining decoded preroll within budget and reading ahead for Q8 requests.
     pub fn set_read_ahead(&self, on: bool) {
         self.inner.read_ahead.store(on && cfg!(not(target_arch = "wasm32")), Ordering::Relaxed);
     }
@@ -2322,9 +2322,16 @@ impl Inner {
                 } else {
                     1.0
                 };
-                let budget = if loc.key.q8 && w == 0 && self.read_ahead.load(Ordering::Relaxed) { self.budget() } else { 0 };
-                let vf = crate::craft_source::with_read_ahead(budget, || src.video_frame(mt, scale))
-                    .inspect_err(|e| self.note_problem(path, &slot, Work::Decode, footage.mpeg_picture_clock, &footage.codec, e))?;
+                // Both conversions can reuse exact decoded planes. Only Q8 can ask the
+                // outgoing decoder to read additional packets before a seek.
+                let budget = if w == 0 && self.read_ahead.load(Ordering::Relaxed) { self.budget() } else { 0 };
+                let read = || src.video_frame(mt, scale);
+                let vf = if loc.key.q8 {
+                    crate::craft_source::with_read_ahead(budget, read)
+                } else {
+                    crate::craft_source::with_preroll(budget, read)
+                }
+                .inspect_err(|e| self.note_problem(path, &slot, Work::Decode, footage.mpeg_picture_clock, &footage.codec, e))?;
                 if w > 0 && (vf.width(), vf.height()) == side((footage.width, footage.height)) {
                     // (8-bit levels of the float frame at that size, to the bit, #4782)
                     if loc.key.q8

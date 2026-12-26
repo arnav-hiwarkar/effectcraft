@@ -2131,20 +2131,34 @@ fn cached_picture(decoded: &[CachedFrame], pts: i64, want_draft: bool) -> Option
     decoded.iter().find(|c| c.pts == pts && !c.draft).or_else(|| decoded.iter().find(|c| c.pts == pts && want_draft))
 }
 
-// FrameRequest is shared with other readers. Pass the pool's optional read-ahead budget
+#[derive(Clone, Copy, Default)]
+struct MovieCache {
+    budget: usize,
+    prefetch: bool,
+}
+
+// FrameRequest is shared with other readers. Pass the pool's optional cache policy
 // only to this synchronous call, consuming it before the codec can yield to other work.
 thread_local! {
-    static READ_AHEAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static READ_AHEAD: std::cell::Cell<MovieCache> = const { std::cell::Cell::new(MovieCache { budget: 0, prefetch: false }) };
 }
 
 pub(crate) fn with_read_ahead<T>(budget: usize, read: impl FnOnce() -> T) -> T {
-    struct Restore(usize);
+    with_movie_cache(MovieCache { budget, prefetch: true }, read)
+}
+
+pub(crate) fn with_preroll<T>(budget: usize, read: impl FnOnce() -> T) -> T {
+    with_movie_cache(MovieCache { budget, prefetch: false }, read)
+}
+
+fn with_movie_cache<T>(policy: MovieCache, read: impl FnOnce() -> T) -> T {
+    struct Restore(MovieCache);
     impl Drop for Restore {
         fn drop(&mut self) {
             READ_AHEAD.set(self.0);
         }
     }
-    let _restore = Restore(READ_AHEAD.replace(budget));
+    let _restore = Restore(READ_AHEAD.replace(policy));
     read()
 }
 
@@ -2214,8 +2228,8 @@ struct PacketVideoState {
     /// Decoded bytes held in `decoded`, kept beside the vector so the eviction loop updates
     /// the total without re-measuring every cached frame.
     cached_bytes: usize,
-    /// Last successfully decoded full-size target in the active GOP.
-    last_target: Option<usize>,
+    /// Last full-size target decoded in this GOP and whether its request permitted extra reads.
+    last_target: Option<(usize, bool)>,
     warm: WarmBlock,
 }
 
@@ -2425,10 +2439,11 @@ impl CraftMediaSource {
     /// When two nearby runs alternate across GOPs, keep a block from the
     /// outgoing cursor. Forward reads can decode ahead. Reverse reads reuse
     /// only preroll already present at the reset.
-    fn warm_before_reset(&self, state: &mut PacketVideoState, video_idx: usize, sync: usize, target: usize, budget: usize) {
+    fn warm_before_reset(&self, state: &mut PacketVideoState, video_idx: usize, sync: usize, target: usize, policy: MovieCache) {
         let previous = state.warm.previous;
         state.warm.clear();
-        let Some(last) = state.last_target.take() else { return };
+        let Some((last, prefetch)) = state.last_target.take() else { return };
+        let budget = policy.budget;
         let ContainerFile::Isobmff(file) = &self.file else { return };
         if budget == 0
             || state.decoder.codec() != CodecId::H264
@@ -2460,6 +2475,10 @@ impl CraftMediaSource {
         }
         if target < index {
             state.park_reverse(track, last, limit);
+            return;
+        }
+        // Only speculate when both sides of the switch permit extra packet reads.
+        if !prefetch || !policy.prefetch {
             return;
         }
         // Parallel requests can arrive out of order within a batch.
@@ -2533,7 +2552,7 @@ impl MediaSource for CraftMediaSource {
     }
 
     fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>> {
-        let budget = READ_AHEAD.take();
+        let policy = READ_AHEAD.take();
         let (Some(video_idx), Some(video_mutex)) = (self.video_track_idx, &self.video) else {
             return Err(MediaError::NoStream("video"));
         };
@@ -2559,7 +2578,7 @@ impl MediaSource for CraftMediaSource {
         let want_draft = req.scale < 0.99 && supports_draft;
         // Release an over-budget warm block even on an active-cache hit, so a
         // zero-budget request does not retain it until the next miss.
-        if state.warm.bytes > budget / 2 {
+        if state.warm.bytes > policy.budget / 2 {
             state.warm.clear();
         }
         if let Some(hit) = cached_picture(&state.decoded, target_pts, want_draft) {
@@ -2622,7 +2641,7 @@ impl MediaSource for CraftMediaSource {
             if cancelled() {
                 return Err(MediaError::Cancelled);
             }
-            self.warm_before_reset(state, video_idx, sync_idx, target_idx, budget);
+            self.warm_before_reset(state, video_idx, sync_idx, target_idx, policy);
             stats::seek();
             stats::evicted(state.decoded.len() as u64);
             state.decoder.reset().map_err(video_decode_error)?;
@@ -2657,7 +2676,7 @@ impl MediaSource for CraftMediaSource {
         }
 
         if let Some(exact) = cached_picture(&state.decoded, target_pts, want_draft) {
-            state.last_target = (budget > 0 && !want_draft).then_some(target_idx);
+            state.last_target = (policy.budget > 0 && !want_draft).then_some((target_idx, policy.prefetch));
             return Ok(exact.frame.clone());
         }
         // Fallback: latest decoded frame at or before target_pts, or earliest available.
@@ -6148,6 +6167,45 @@ mod tests {
         assert_eq!(counts(), before, "alternating backwards restarted an already decoded GOP");
         read(56, 0);
         assert!(counts()[1] > before[1], "zero budget retained a parked picture");
+    }
+
+    #[test]
+    fn preroll_only_reuses_descending_frames_without_reading_future_packets() {
+        use std::sync::atomic::Ordering;
+
+        let mut movie = generated_h264_movie(80, 40, 0);
+        // Also count a packet beyond the decoder's normal delay but inside a Q8 forward window.
+        let parsed = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let future = &parsed.tracks[0].samples[50];
+        let probe = movie.keyframes.len();
+        movie.keyframes.push((future.offset, future.size as usize));
+        for (outgoing, incoming) in [(false, false), (false, true), (true, false), (true, true)] {
+            let source = Arc::new(CountingKeyReads {
+                bytes: movie.bytes.clone(),
+                reads: movie.keyframes.iter().map(|_| Default::default()).collect(),
+                keyframes: movie.keyframes.clone(),
+            });
+            let media = open_isobmff_with_workers("preroll.mp4", source.clone(), 1).unwrap().unwrap();
+            let read = |index, prefetch| {
+                let time = Tick::from_units(index, 25);
+                let request = || media.video_frame(FrameRequest::full(time));
+                let frame = if prefetch { with_read_ahead(12 << 20, request) } else { with_preroll(12 << 20, request) }.unwrap();
+                assert_eq!(frame.pts, time);
+            };
+            read(0, false);
+            read(40, outgoing);
+            let before = source.reads[probe].load(Ordering::Relaxed);
+            read(1, incoming);
+            assert_eq!(source.reads[probe].load(Ordering::Relaxed) > before, outgoing && incoming);
+            if !outgoing && !incoming {
+                for index in [30, 70, 29] {
+                    read(index, false);
+                }
+                let starts = source.reads[1].load(Ordering::Relaxed);
+                read(69, false);
+                assert_eq!(source.reads[1].load(Ordering::Relaxed), starts, "restarted instead of retaining preroll");
+            }
+        }
     }
 
     /// Alternate A0, B`ahead`, A1 so the second switch warms the outgoing GOP of the second position.
