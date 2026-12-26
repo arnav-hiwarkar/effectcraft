@@ -293,7 +293,10 @@ impl crate::pipeline::Picture for Pixels {
     }
 
     fn from_rows(input: Input, rows: &effectcraft_render::ByteRows<'_>, size: (u32, u32)) -> Option<Self> {
-        rows::pack(input, rows, size)
+        match input {
+            Input::Yuv420(to) if to.codes == Codes420::EightMean => rows::pack_mean(to, rows, size),
+            _ => rows::pack(input, rows, size),
+        }
     }
 
     fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, size: (u32, u32), k: u64, history: &mut Self::History) -> Option<Arc<Self>> {

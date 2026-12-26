@@ -2819,7 +2819,7 @@ impl<'a> Cx<'a> {
             && match input {
                 Input::Main10 { .. } => self.project.settings.bit_depth != BitDepth::Bpc8,
                 Input::ByteSurface(_) => self.project.settings.bit_depth == BitDepth::Bpc8,
-                Input::Yuv420(to) => to.codes == Codes420::Eight || (to.codes == Codes420::Ten && self.project.settings.bit_depth == BitDepth::Bpc8),
+                Input::Yuv420(to) => to.codes == Codes420::Eight || self.project.settings.bit_depth == BitDepth::Bpc8,
                 _ => false,
             }
     }
@@ -2843,7 +2843,7 @@ impl<'a> Cx<'a> {
             return Ok(if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) });
         }
         if on == crate::JobRenderer::Cpu
-            && matches!(input, Input::ByteSurface(_) | Input::Yuv420(Yuv420 { codes: Codes420::Eight | Codes420::Ten, dither: false }))
+            && matches!(input, Input::ByteSurface(_) | Input::Yuv420(Yuv420 { dither: false, .. }))
             && w.is_multiple_of(2)
             && h.is_multiple_of(2)
             && let FrameSample::Progressive(t) = self.job.settings.sample(comp, k)
