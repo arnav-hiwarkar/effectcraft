@@ -3,6 +3,7 @@
 mod output;
 mod prefetch;
 mod process;
+mod seek;
 
 use std::io::{self, Cursor};
 use std::sync::Arc;
@@ -12,13 +13,13 @@ use craft_frame::VideoFrame;
 use craft_media::ByteSource;
 use craft_media::isobmff::{self, Brand, CodecConfig, FragmentedWriter, Mp4File, SampleEntry, Track, TrackConfig, WriteSample, WriterOptions};
 use craft_media_source::{MediaError, Result, cancel::cancelled};
-use effectcraft_time::Tick;
 
 use super::{ISOBMFF_IDENTITY_MATRIX, stats, unescape_rbsp};
 
 const INPUT_LIMIT: usize = 16 << 20;
 const OUTPUT_LIMIT: usize = 384 << 20;
 const WINDOW_LIMIT: usize = 64 << 20;
+const INITIAL_FRAMES: usize = 16;
 const MAX_FRAMES: usize = 120;
 // The private fragment uses one unit per picture. Original timestamps never
 // leave the reader and are restored only after verifying every returned ordinal.
@@ -203,6 +204,7 @@ fn picture(codec: Codec, mut data: &[u8], sync: bool) -> bool {
 enum Transfer {
     Full,
     Surface,
+    PooledSurface,
     SequentialSurface,
 }
 
@@ -221,6 +223,7 @@ struct Batch {
     // First frame on the raw and framecrc pipes. Earlier pictures only
     // establish decoder references on backends that can trim on the device.
     download: usize,
+    // First retained picture. A reverse request selects the last one.
     target: usize,
     end: usize,
 }
@@ -232,8 +235,8 @@ impl Batch {
             return None;
         }
         let (download, max_keep, max_bytes) = match transfer {
-            Transfer::Full => (start, 16, WINDOW_LIMIT),
-            Transfer::Surface => (target, 16, WINDOW_LIMIT),
+            Transfer::Full => (start, INITIAL_FRAMES, WINDOW_LIMIT),
+            Transfer::Surface | Transfer::PooledSurface => (target, INITIAL_FRAMES, WINDOW_LIMIT),
             Transfer::SequentialSurface => (target, u64::BITS as usize, 4 * WINDOW_LIMIT),
         };
         let keep = slots.min(max_keep).min(room.min(max_bytes) / format.bytes());
@@ -294,6 +297,7 @@ pub(super) struct Route {
     tried: bool,
     ready: Option<(Format, Arc<process::Install>)>,
     pending: Option<prefetch::Pending>,
+    parked: seek::Window,
     forward: bool,
     first: usize,
     used: u64,
@@ -302,6 +306,11 @@ pub(super) struct Route {
 
 impl Route {
     pub(super) fn clear(&mut self) {
+        self.parked.clear();
+        self.clear_active();
+    }
+
+    fn clear_active(&mut self) {
         if !self.frames.is_empty() {
             log::debug!("media: hardware window served {} distinct pictures of {}", self.used.count_ones(), self.frames.len());
         }
@@ -354,16 +363,15 @@ impl Route {
             self.clear();
             return Err(MediaError::Cancelled);
         }
-        if let Some(i) = target.checked_sub(self.first)
-            && let Some(hit) = self.frames.get(i).cloned()
-        {
+        if let Some((hit, predict)) = self.cached(target) {
             stats::hit();
-            if self.record_hit(i)
+            if predict
                 && install.prefetch
                 && let Some(batch) = Batch::ahead(format, track, self.first, self.frames.len(), room, slots)
                 && let Some(permit) = process::Permit::acquire()
                 && let Some(input) = batch.fragment(file, source, index)
             {
+                self.parked.clear();
                 self.pending = prefetch::Pending::start(batch, move |stop| install.decode(batch, input, permit, stop)).ok();
             }
             if cancelled() {
@@ -376,19 +384,20 @@ impl Route {
         let transfer = if cfg!(target_os = "macos") {
             Transfer::surface(self.first, self.frames.len(), self.used, target)
         } else if install.prefetch {
-            Transfer::Surface
+            Transfer::PooledSurface
         } else {
             Transfer::Full
         };
-        self.clear();
         let started = stats::timer();
         let (batch, result, prefetched) = if let Some(job) = pending {
+            self.clear();
             (job.batch, job.finish(), true)
         } else {
-            let Some(batch) = Batch::plan(format, track, target, room, slots, transfer) else { return Ok(None) };
+            let Some(batch) = self.demand(format, track, target, room, slots, transfer) else { return Ok(None) };
             let Some(permit) = process::Permit::acquire() else { return Ok(None) };
             let Some(input) = batch.fragment(file, source, index) else {
                 if cancelled() {
+                    self.clear();
                     return Err(MediaError::Cancelled);
                 }
                 return Ok(None);
@@ -397,6 +406,7 @@ impl Route {
         };
         stats::add_decode_time(started);
         if cancelled() {
+            self.clear();
             return Err(MediaError::Cancelled);
         }
         match result {
@@ -404,17 +414,7 @@ impl Route {
                 stats::miss();
                 stats::decoded((batch.end - batch.start) as u64);
                 stats::frames((batch.end - batch.start) as u64);
-                self.first = target;
-                self.forward = true;
-                self.used = 1;
-                self.frames = pictures
-                    .into_iter()
-                    .zip(&track.samples[target..batch.end])
-                    .map(|(mut frame, sample)| {
-                        frame.pts = Tick::from_units(sample.pts, i64::from(track.timescale));
-                        Arc::new(frame)
-                    })
-                    .collect();
+                let hit = self.publish(batch, track, target, pictures);
                 log::debug!(
                     "media: hardware download verified, input_frames={} surface_preroll={} pipe_bytes={} cached_frames={} prefetched={prefetched} demand_us={}",
                     batch.end - batch.start,
@@ -423,7 +423,7 @@ impl Route {
                     self.frames.len(),
                     started.elapsed().as_micros()
                 );
-                Ok(self.frames.first().cloned())
+                Ok(hit)
             }
             // An earlier request may have been cancelled while this one
             // still wants its successor. Leave the route available.
