@@ -882,7 +882,8 @@ impl<'a> Cx<'a> {
                 }
                 let scheduled = self.sequence_overlap.load(std::sync::atomic::Ordering::Relaxed);
                 if scheduled > 0 {
-                    label.push_str(&format!(", {scheduled} pictures scheduled for overlapping compression"));
+                    let task = if self.job.output.format == OutputFormat::TargaSequence { "Targa packing" } else { "compression" };
+                    label.push_str(&format!(", {scheduled} pictures scheduled for overlapping {task}"));
                 }
                 if let Some(planned) = self.repeat_plan.get() {
                     let loaded = self.repeat_loaded.load(std::sync::atomic::Ordering::Relaxed);
@@ -894,7 +895,11 @@ impl<'a> Cx<'a> {
                 }
                 if let Some(planned) = self.replay_plan.get() {
                     let written = self.replay_written.load(std::sync::atomic::Ordering::Relaxed);
-                    label.push_str(&format!(", in-movie replay planned {planned} frames, muxed {written}"));
+                    if self.job.output.format == OutputFormat::PngSequence {
+                        label.push_str(&format!(", PNG cycle planned {planned} frames, wrote {written}"));
+                    } else {
+                        label.push_str(&format!(", in-movie replay planned {planned} frames, muxed {written}"));
+                    }
                 }
                 label
             },

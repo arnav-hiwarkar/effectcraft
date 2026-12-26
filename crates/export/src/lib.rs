@@ -607,7 +607,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     // exclusive. Otherwise keep the normal per-batch slot and hold behavior.
     // Preserve the cache's selected files, including when only part of the
     // sequence is warm. A cold cache can capture the proven repeats.
-    let mut cycle = if earlier.is_empty() && switch::Exact::PngCycle.on() { png_cycle::Cycle::new(cx, comp, st.total) } else { None };
+    let try_cycle = fmt == OutputFormat::PngSequence && earlier.is_empty() && switch::Exact::PngCycle.on();
+    let mut after_probe = try_cycle && cx.choice().is_none();
+    let mut cycle = if try_cycle && !after_probe { png_cycle::Cycle::new(cx, comp, st.total, 0) } else { None };
     let matte = if cycle.is_none() { sequence_matte::Matte::new(cx, (w, h), st.total, png) } else { None };
     let mut reuse = if cycle.is_none() { reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames) } else { None };
     let mut held: Option<reuse::HeldFile> = None;
@@ -618,33 +620,22 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     let mut bytes = 0u64;
     let mut i = 0;
     while i < st.total {
-        if cycle.as_ref().is_some_and(|store| i == store.frames()) {
-            let seed = cycle.take();
-            if cx.sound()
-                && let Some(files) = seed.as_ref().and_then(png_cycle::Cycle::complete)
-            {
-                for frame in files.iter().cycle().take((st.total - i) as usize) {
-                    if cx.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
-                        return Err(ExportError::Cancelled);
-                    }
-                    let path = sequence_path(cx.path, f0 + i as i64);
-                    bytes += cx.timed(pipeline::Stage::Render, || {
-                        if let (Some(stream), Some(kept), Some(reads)) = (&stream, &cx.kept, frame.reads) {
-                            kept.note(i, reads.clone());
-                            stream.put_file(&[i], frame.data);
-                        }
-                        cx.write_frame(&cx.place(&path, frame.data.len() as u64), frame.data)
-                    })?;
-                    st.advance(1)?;
-                    i += 1;
-                }
-                break;
+        // Auto may have chosen CPU in the last batch. Start one capture
+        // at the next requested frame without disturbing another cache.
+        if after_probe && cx.choice().is_some() {
+            after_probe = false;
+            if matte.is_none() && reuse.is_none() {
+                cycle = png_cycle::Cycle::new(cx, comp, st.total, i);
             }
-            // No complete seed. Leave the frames already delivered in place
-            // and resume at the first missing output without retaining bytes.
         }
-        // Auto settles after the initial batch. Never render past the seed boundary.
-        let limit = cycle.as_ref().map_or(st.total, png_cycle::Cycle::frames);
+        if let Some(seed) = cycle.take_if(|store| i == store.end())
+            && let Some(replayed) = seed.replay(cx, stream.as_ref(), st, f0)?
+        {
+            bytes += replayed;
+            break;
+        }
+        // An incomplete seed leaves prior files intact. Continue normally.
+        let limit = cycle.as_ref().map_or(st.total, png_cycle::Cycle::end);
         let end = (i + cx.choice().and_then(|_| cx.cpu_cap()).map_or(window.frames, |cap| window.frames.min(cap.max(1) as u64))).min(limit);
         let mut ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
         // Let the in-memory hold and period paths finish their own runs.
