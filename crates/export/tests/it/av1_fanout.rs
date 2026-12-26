@@ -256,6 +256,30 @@ fn ladder_shares_one_opus_mix_across_rates_but_keeps_distinct_recipes() {
         export(&job((&source.0, source.1), &reads.pool, &settings, output, &reference), &mut |_| true).unwrap();
         assert!(fs::read(path).unwrap() == fs::read(&reference).unwrap(), "Opus or picture mismatch for {path}");
     }
+
+    // With a silent master, the first audible follower must seed the mix.
+    // A single worker must never wait for a second worker to do that.
+    let silent = OutputModule { audio: AudioOutput::Off, ..master };
+    let path = dir.path().join("silent-master.webm");
+    let leader = job((&source.0, source.1), &reads, &settings, &silent, &path);
+    let variants: Vec<_> = (0..12).map(|i| OutputModule { opus_bitrate_kbps: 24 + i * 4, ..outputs[0].clone() }).collect();
+    let paths: Vec<_> = (0..variants.len()).map(|i| dir.path().join(format!("variant-{i}.webm"))).collect();
+    let targets: Vec<_> = variants.iter().zip(&paths).map(|(o, path)| (o, path.to_str().unwrap())).collect();
+    reads.frames.store(0, Ordering::Relaxed);
+    rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| {
+        let (report, stages) = block_on(export_av1_ladder(&leader, &targets, &mut |_| true)).unwrap();
+        assert!(!report.audio);
+        assert_eq!(stages.len(), targets.len());
+        assert_eq!(reads.frames.load(Ordering::Relaxed), one);
+        for stage in stages {
+            assert!(stage.publish(None).unwrap().audio);
+        }
+        // Compare with the same worker count so cluster boundaries agree.
+        let solo = dir.path().join("variant-solo.webm");
+        export(&job((&source.0, source.1), &reads.pool, &settings, &variants[2], &solo), &mut |_| true).unwrap();
+        assert!(fs::read(&paths[2]).unwrap() == fs::read(solo).unwrap());
+        assert!(fs::read(paths.first().unwrap()).unwrap() != fs::read(paths.last().unwrap()).unwrap());
+    });
 }
 
 fn same_packets(delivery: &Path, reference: &Path) {
