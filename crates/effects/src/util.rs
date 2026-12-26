@@ -54,17 +54,25 @@ impl Plane {
     }
     /// Bilinear sample at continuous pixel coordinates (centres at +0.5), edges clamped.
     pub fn sample(&self, x: f64, y: f64) -> f32 {
+        self.sample_at_origin(x, y, [0, 0])
+    }
+    /// Sample a cropped plane in the original pixel coordinates. Translate integer taps only
+    /// after computing the weights so a crop cannot change fractional displacement rounding.
+    #[inline]
+    pub fn sample_at_origin(&self, x: f64, y: f64, origin: [usize; 2]) -> f32 {
         let fx = x - 0.5;
         let fy = y - 0.5;
         let x0 = fx.floor();
         let y0 = fy.floor();
         let tx = (fx - x0) as f32;
         let ty = (fy - y0) as f32;
-        let (x0, y0) = (x0 as i64, y0 as i64);
+        let x0 = (x0 as i64).saturating_sub(origin[0] as i64);
+        let y0 = (y0 as i64).saturating_sub(origin[1] as i64);
+        let (x1, y1) = (x0.saturating_add(1), y0.saturating_add(1));
         let a = self.get_clamped(x0, y0);
-        let b = self.get_clamped(x0 + 1, y0);
-        let c = self.get_clamped(x0, y0 + 1);
-        let d = self.get_clamped(x0 + 1, y0 + 1);
+        let b = self.get_clamped(x1, y0);
+        let c = self.get_clamped(x0, y1);
+        let d = self.get_clamped(x1, y1);
         let top = a + (b - a) * tx;
         let bot = c + (d - c) * tx;
         top + (bot - top) * ty
