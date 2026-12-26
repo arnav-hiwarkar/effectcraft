@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - working-directory: helpers/software
         run: |
           rustfmt --edition 2024 --check src/bin/software-bd/main.rs
@@ -19,10 +19,19 @@ jobs:
           cargo build --bin software-bd
       - name: Compare with system tools
         run: |
-          docker run --rm -v "$PWD/helpers/software:/work:ro" -w /work archlinux:base bash -ec '
+          mkdir "$RUNNER_TEMP/jxl"
+          docker run --rm -v "$RUNNER_TEMP/jxl:/jxl" debian:trixie-slim bash -ec '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends libjxl-devtools > /tmp/install.log
+            dpkg-query -W libjxl-devtools
+            cp -L /usr/bin/ssimulacra2 $(ldd /usr/bin/ssimulacra2 | grep -oE "/[^ ]+") /jxl/
+          '
+          docker run --rm -v "$RUNNER_TEMP/jxl:/jxl:ro" -v "$PWD/helpers/software:/work:ro" -w /work archlinux:base bash -ec '
             pacman -Syu --noconfirm --needed ffmpeg libjxl python > /tmp/install.log || { tail -40 /tmp/install.log; exit 1; }
             pacman -Q ffmpeg vmaf libjxl
-            command -v ssimulacra2
+            echo "#!/bin/sh" > /usr/local/bin/ssimulacra2
+            echo "exec /jxl/ld-linux-x86-64.so.2 --library-path /jxl /jxl/ssimulacra2 \"\$@\"" >> /usr/local/bin/ssimulacra2
+            chmod +x /usr/local/bin/ssimulacra2
             ffmpeg -hide_banner -filters | grep libvmaf
             if test -f tests/quality_reference.py; then python tests/quality_reference.py; fi
           '
