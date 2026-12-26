@@ -1,6 +1,8 @@
 //! The crate's integration tests, one binary (each module is a former `tests/<name>.rs`).
 
 mod av1_encoder;
+#[cfg(not(target_arch = "wasm32"))]
+mod av1_fanout;
 mod banding;
 mod export_timing;
 mod exr_scene_linear;
