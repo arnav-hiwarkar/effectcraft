@@ -2560,6 +2560,10 @@ impl<'a> Cx<'a> {
             // Only the old file is certain here: the new size is an estimate.
             self.written().ensure_room(path, 0)?;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if policy == out::Policy::Strict && self.output.format.is_movie() {
+            return self.written().movie(path);
+        }
         self.written().stream(path, policy)
     }
 

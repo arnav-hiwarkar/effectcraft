@@ -38,6 +38,32 @@ impl Completion {
         }
     }
 
+    pub(super) fn attempt<T>(&self, mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        if self.error.get().is_some() {
+            return Err(self.failure());
+        }
+        loop {
+            match operation() {
+                Ok(value) => return Ok(value),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    let _ = self.error.set(error);
+                    return Err(self.failure());
+                }
+            }
+        }
+    }
+
+    pub(super) fn finish(&self, file: File) -> io::Result<u64> {
+        let metadata = file.sync_data().and_then(|()| file.metadata()).map_err(|error| {
+            let _ = self.error.set(error);
+            self.failure()
+        })?;
+        drop(file);
+        self.finished.store(true, Ordering::Release);
+        Ok(metadata.len())
+    }
+
     pub(super) fn ready(&self) -> io::Result<()> {
         if self.finished.load(Ordering::Acquire) {
             Ok(())
@@ -130,13 +156,7 @@ impl Writer {
     pub(super) fn finish(mut self) -> io::Result<u64> {
         self.flush()?;
         let file = self.join()?;
-        let metadata = file.sync_data().and_then(|()| file.metadata()).map_err(|error| {
-            let _ = self.completion.error.set(error);
-            self.completion.failure()
-        })?;
-        drop(file);
-        self.completion.finished.store(true, Ordering::Release);
-        Ok(metadata.len())
+        self.completion.finish(file)
     }
 }
 
