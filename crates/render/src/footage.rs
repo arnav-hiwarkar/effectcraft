@@ -91,6 +91,12 @@ pub trait FootageSource: Send + Sync {
     fn audio(&self, _item: ItemId, _footage: &Footage, _t: Tick, _frames: usize, _rate: u32) -> Option<Vec<f32>> {
         None
     }
+    /// Disjoint frame ranges within one stereo read starting at `t`. Supply
+    /// only if each block exactly matches slicing the contiguous audio and
+    /// all ranges can be read from one snapshot. Otherwise decline.
+    fn audio_windows(&self, _item: ItemId, _footage: &Footage, _t: Tick, _rate: u32, _windows: &[std::ops::Range<usize>]) -> Option<Vec<Vec<f32>>> {
+        None
+    }
     /// [`FootageSource::audio`], failing where the source can't be read instead of answering
     /// silence. Sources that can't fail keep the default.
     fn try_audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Result<Option<Vec<f32>>, String> {
@@ -284,6 +290,9 @@ impl FootageSource for CancellableFootage<'_> {
     }
     fn audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Option<Vec<f32>> {
         self.inner.audio(item, footage, t, frames, rate)
+    }
+    fn audio_windows(&self, item: ItemId, footage: &Footage, t: Tick, rate: u32, windows: &[std::ops::Range<usize>]) -> Option<Vec<Vec<f32>>> {
+        self.inner.audio_windows(item, footage, t, rate, windows)
     }
     fn try_audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Result<Option<Vec<f32>>, String> {
         self.inner.try_audio(item, footage, t, frames, rate)
