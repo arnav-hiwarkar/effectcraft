@@ -1,5 +1,5 @@
 diff --git a/crates/video/src/h264/encode/mod.rs b/crates/video/src/h264/encode/mod.rs
-index 1a97613ec985a3a7d009ed2bdc7db41fe3fff79e..bad987327520bcbe71789e49f36c3c0066f395b2 100644
+index 1a97613ec985a3a7d009ed2bdc7db41fe3fff79e..81ed874a74466af898d5487c4ad1ff0898ff8cde 100644
 --- a/crates/video/src/h264/encode/mod.rs
 +++ b/crates/video/src/h264/encode/mod.rs
 @@ -1134,7 +1134,9 @@ impl<P: Pixel> Core<P> {
@@ -13,11 +13,47 @@ index 1a97613ec985a3a7d009ed2bdc7db41fe3fff79e..bad987327520bcbe71789e49f36c3c00
                      let mut by = BandPlane { data: y, stride: ys, pad: LUMA_PAD };
                      let mut bu = BandPlane { data: u, stride: cs, pad: CHROMA_PAD };
                      let mut bv = BandPlane { data: v, stride: cs, pad: CHROMA_PAD };
+@@ -1218,11 +1220,12 @@ impl<P: Pixel> Core<P> {
+             rv.push(ReconFrame { pts: input.pts, y, u, v });
+         }
+         if is_ref && self.max_refs > 0 {
+-            let hp = self.hpel_pool.pop();
++            let previous = self.dpb.last();
++            let pool = &mut self.hpel_pool;
+             let depth = self.depth;
+             let hpel = self.pool.install(|| {
+                 rec.extend_edges();
+-                build_hpel(&rec.y, depth, hp)
++                build_hpel(&rec.y, depth, pool, previous)
+             });
+             self.ref_uid += 1;
+             let rp = RefPic { frame: rec, hpel, mbs, poc, id: self.ref_uid };
+@@ -1262,8 +1265,10 @@ impl<P: Pixel> Core<P> {
+
+     fn recycle_ref(&mut self, r: RefPic<P>) {
+         self.recycle(r.frame);
+-        if self.hpel_pool.len() < 4 {
+-            self.hpel_pool.push(r.hpel);
++        if self.hpel_pool.len() < 4
++            && let Some(planes) = std::sync::Arc::into_inner(r.hpel)
++        {
++            self.hpel_pool.push(planes);
+         }
+         self.recycle_mbs(r.mbs);
+     }
 diff --git a/crates/video/src/h264/encode/picture.rs b/crates/video/src/h264/encode/picture.rs
-index 813ade177450dd67f128db455b78c7bca577b3ed..5dea5f61fc4a263275f419ed116313f2e9f72800 100644
+index 813ade177450dd67f128db455b78c7bca577b3ed..2253b0096bfa7816c243c8ebba584b1c1ea874b0 100644
 --- a/crates/video/src/h264/encode/picture.rs
 +++ b/crates/video/src/h264/encode/picture.rs
-@@ -63,6 +63,19 @@ impl<P: Pixel> Frame<P> {
+@@ -1,5 +1,7 @@
+ //! Padded picture planes, reference pictures and motion-compensated prediction (§8.4.2.2).
+
++use std::sync::Arc;
++
+ use crate::h264::encode::mbinfo::{MbInfo, Mv};
+ use crate::h264::encode::pixel::{Depth, Pixel};
+
+@@ -63,6 +65,19 @@ impl<P: Pixel> Frame<P> {
      pub fn new(w: usize, h: usize) -> Self {
          Frame { y: Plane::new(w, h, LUMA_PAD), u: Plane::new(w / 2, h / 2, CHROMA_PAD), v: Plane::new(w / 2, h / 2, CHROMA_PAD) }
      }
@@ -37,7 +73,65 @@ index 813ade177450dd67f128db455b78c7bca577b3ed..5dea5f61fc4a263275f419ed116313f2
      pub fn extend_edges(&mut self) {
          self.y.extend_edges();
          self.u.extend_edges();
-@@ -321,3 +334,21 @@ pub fn avg_into<P: Pixel>(dst: &mut [P], src: &[P]) {
+@@ -74,7 +89,7 @@ impl<P: Pixel> Frame<P> {
+ pub struct RefPic<P> {
+     pub frame: Frame<P>,
+     /// Horizontal half (b), vertical half (h) and centre (j) planes, same geometry as luma.
+-    pub hpel: [Plane<P>; 3],
++    pub hpel: Arc<[Plane<P>; 3]>,
+     pub mbs: Vec<MbInfo>,
+     pub poc: i32,
+     pub id: u32,
+@@ -82,7 +97,19 @@ pub struct RefPic<P> {
+
+ /// Compute the H, V and centre half-sample planes over the whole padded area (clamped at the buffer edge,
+ /// which equals the normative picture-edge clamping because the padding is replicated).
+-pub fn build_hpel<P: Pixel>(f: &Plane<P>, d: Depth, reuse: Option<[Plane<P>; 3]>) -> [Plane<P>; 3] {
++pub fn build_hpel<P: Pixel>(f: &Plane<P>, d: Depth, pool: &mut Vec<[Plane<P>; 3]>, previous: Option<&RefPic<P>>) -> Arc<[Plane<P>; 3]> {
++    // Same stream, fixed depth. Only the extended reconstructed luma feeds
++    // these filters. Sharing planes must not alias frame or MB metadata.
++    let previous = previous.filter(|r| {
++        let y = &r.frame.y;
++        (y.w, y.h, y.pad, y.stride) == (f.w, f.h, f.pad, f.stride)
++    });
++    if let Some(r) = previous
++        && r.frame.y.data == f.data
++    {
++        return Arc::clone(&r.hpel);
++    }
++    let reuse = pool.pop();
+     let [mut hp, mut vp, mut cp] = reuse.filter(|r| r[0].data.len() == f.data.len()).unwrap_or_else(|| {
+         let mk = || Plane { data: vec![P::default(); f.data.len()], stride: f.stride, w: f.w, h: f.h, pad: f.pad };
+         [mk(), mk(), mk()]
+@@ -92,6 +119,18 @@ pub fn build_hpel<P: Pixel>(f: &Plane<P>, d: Depth, reuse: Option<[Plane<P>; 3]>
+     let work = |b: usize, hrows: &mut [P], vrows: &mut [P], crows: &mut [P], scratch: &mut HpelScratch<P>| {
+         let r0 = b * band;
+         let r1 = (r0 + band).min(rows);
++        if let Some(r) = previous {
++            // Vertical and centre six-tap filters read [-2,+3] relative
++            // to each output row. Compare the full padded width as well.
++            let input = r0.saturating_sub(2) * f.stride..(r1 + 3).min(rows) * f.stride;
++            if f.data[input.clone()] == r.frame.y.data[input] {
++                let output = r0 * f.stride..r1 * f.stride;
++                hrows.copy_from_slice(&r.hpel[0].data[output.clone()]);
++                vrows.copy_from_slice(&r.hpel[1].data[output.clone()]);
++                crows.copy_from_slice(&r.hpel[2].data[output]);
++                return;
++            }
++        }
+         hpel_rows(f, d, r0, r1, hrows, vrows, crows, scratch);
+     };
+     let chunk = band * f.stride;
+@@ -112,7 +151,7 @@ pub fn build_hpel<P: Pixel>(f: &Plane<P>, d: Depth, reuse: Option<[Plane<P>; 3]>
+             work(b, h, v, c, &mut s);
+         }
+     }
+-    [hp, vp, cp]
++    Arc::new([hp, vp, cp])
+ }
+
+ /// Per-worker buffers for `hpel_rows`, reused across bands.
+@@ -321,3 +360,49 @@ pub fn avg_into<P: Pixel>(dst: &mut [P], src: &[P]) {
          *d = d.avg(s);
      }
  }
@@ -45,6 +139,34 @@ index 813ade177450dd67f128db455b78c7bca577b3ed..5dea5f61fc4a263275f419ed116313f2
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++
++    #[test]
++    fn changed_filter_halo_matches_a_fresh_half_sample_build() {
++        let d = Depth::new(10);
++        let mut pool = Vec::new();
++        let mut frame = Frame::<u16>::new(32, 64);
++        frame.y.data.fill(512);
++        let hpel = build_hpel(&frame.y, d, &mut pool, None);
++        let r = RefPic { frame, hpel, mbs: Vec::new(), poc: 0, id: 1 };
++        let same = build_hpel(&r.frame.y, d, &mut pool, Some(&r));
++        assert!(Arc::ptr_eq(&same, &r.hpel));
++
++        // The [16,32) band depends on rows 14 and 34. Neither changed
++        // sample is in the output band itself.
++        for row in [14, 34] {
++            let mut changed = r.frame.y.clone();
++            let i = changed.idx(12, row);
++            changed.data[i] = 1023;
++            let expected = build_hpel(&changed, d, &mut Vec::new(), None);
++            let actual = build_hpel(&changed, d, &mut pool, Some(&r));
++            for (a, b) in actual.iter().zip(expected.iter()) {
++                assert_eq!(a.data, b.data);
++            }
++            if let Some(planes) = Arc::into_inner(actual) {
++                pool.push(planes);
++            }
++        }
++    }
 +
 +    #[test]
 +    fn held_band_ignores_search_padding_but_checks_last_chroma_sample() {

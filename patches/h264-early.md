@@ -76,3 +76,21 @@ zero vectors and no coefficients, internal deblocking strengths are zero.
 Rate control, picture timing, reference identities and drain still advance
 normally. Reject on a stream, metadata or reconstruction mismatch,
 including one chroma change or a B frame between different references.
+
+The same patch reuses half-sample filter results independently of the
+slice decision. After deblocking and edge extension, compare reconstructed
+luma against the newest live reference. An exact match shares its three
+immutable filtered planes. The pool only recovers uniquely owned buffers.
+A chroma-only change cannot authorize a slice skip, but can still share
+luma interpolation. On a partial match, copy a 16-row band only if the
+entire padded input width and all six vertical taps agree, including the
+two preceding and three following rows where present. A test mutates
+each outer tap and compares every resulting plane against fresh filtering.
+
+Count cold and steady-state costs separately. On a 3840 × 2160 frame
+the three padded 8-bit planes contain 27,236,352 samples in total.
+Sharing them avoids filtering and writing those samples again. This
+is a work count, not a measured speedup. Textured controls can pay for
+failed comparisons, an extra allocation for shared ownership and band
+copies. Tenfold whole-export improvement would require removing at least
+90% of the original elapsed time, including work outside the encoder.
