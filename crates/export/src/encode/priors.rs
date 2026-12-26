@@ -6,7 +6,7 @@ pub(crate) use search::Region;
 use effectcraft_project::render_queue::{Channels, FieldRender, OutputFormat, RenderSettings};
 use effectcraft_project::{AutoOrient, Comp, FrameBlend, GroupKind, ItemKind, Layer, LayerSource, Property, Renderer, Value};
 
-use super::{Cx, Packet, Pixels, PxRect, Result, VideoEncoder};
+use super::{Arc, Cx, Frame420, Packet, Pixels, PxRect, Result, VideoEncoder};
 
 /// One source observation and a bounded set of optional search regions.
 /// The evidence for the spatial probe is independent of the timeline model.
@@ -17,6 +17,17 @@ pub(crate) struct Priors {
     pub source: Option<SolidPrior>,
     pub repeated_rows: Option<Confidence>,
     pub search: Vec<Region>,
+}
+
+impl Priors {
+    /// A renderer-owned allocation is evidence about input conversion only.
+    /// The encoder must compare its identity with the source of its scratch.
+    pub(crate) fn shared<'a>(&self, pixels: &'a Pixels, index: u64, size: (u32, u32)) -> Option<&'a Arc<Frame420>> {
+        match pixels {
+            Pixels::Held420(shared) if self.index == index && self.size == size => Some(shared),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -221,7 +232,7 @@ impl<'a> Producer<'a> {
             log::trace!(target: "effectcraft_export", "prior index={index} layer={:?} region={:?} transition={:?} qp_delta={:?} confidence={:?}",
                 s.layer, s.region, s.transition, s.qp_delta, s.confidence);
         }
-        (source.is_some() || repeated_rows.is_some() || !hints.search.is_empty()).then_some(hints)
+        (source.is_some() || repeated_rows.is_some() || !hints.search.is_empty() || matches!(pixels, Pixels::Held420(_))).then_some(hints)
     }
 }
 
@@ -230,8 +241,8 @@ impl<'a> Producer<'a> {
 pub(crate) fn submit_av1(producer: Option<&Producer<'_>>, encoder: &mut dyn VideoEncoder, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
     let Some(producer) = producer else { return encoder.encode(pixels, index) };
     let hints = producer.for_frame(pixels, index);
-    if hints.is_some() {
-        log::debug!(target: "effectcraft_export", "WebM AV1 priors index={index} declined=unsupported");
+    if hints.as_ref().is_some_and(|h| h.source.is_some()) {
+        log::debug!(target: "effectcraft_export", "WebM AV1 search prior index={index} declined=unsupported");
     }
     encoder.encode_with_priors(pixels, index, hints.as_ref())
 }

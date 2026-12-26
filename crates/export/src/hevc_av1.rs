@@ -2,7 +2,7 @@
 //! movie writer (`hvc1` / `av01` sample entries) and AV1 in WebM, configured from the Output
 //! Module's [`VideoCodecOptions`].
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use craft_media::isobmff::{Av1Config, CodecConfig, FourCc, HevcConfig, SampleEntry};
@@ -24,17 +24,35 @@ fn planes_of(bits: u8) -> Yuv420 {
     if bits > 8 { Codes420::Ten.into() } else { Codes420::Eight.into() }
 }
 
-/// `frame` in the 16-bit words both encoders read: 8-bit codes are widened into `buf`.
-fn words<'a>(frame: &'a Frame420, buf: &'a mut Planes<u16>) -> &'a Planes<u16> {
-    match frame {
-        Frame420::Bits8(f) => {
-            for (to, from) in [(&mut buf.y, &f.y), (&mut buf.u, &f.u), (&mut buf.v, &f.v)] {
-                to.clear();
-                to.extend(from.iter().map(|&c| u16::from(c)));
-            }
-            buf
+/// Scratch belongs to one fixed-size, fixed-depth encoder. A weak handle
+/// prevents address recycling while letting the last strong owner drop all
+/// sample storage. An ordinary write invalidates the binding before reuse.
+#[derive(Default)]
+struct Words {
+    buf: Planes<u16>,
+    source: Option<Weak<Frame420>>,
+}
+
+impl Words {
+    fn prepare<'a>(&'a mut self, frame: &'a Frame420, shared: Option<&Arc<Frame420>>) -> &'a Planes<u16> {
+        let f = match frame {
+            Frame420::Bits8(f) => f,
+            Frame420::Bits10(deep) => return deep,
+        };
+        let shared = shared.filter(|p| std::ptr::eq(p.as_ref(), frame));
+        if let (Some(last), Some(now)) = (&self.source, shared)
+            && last.as_ptr() == Arc::as_ptr(now)
+        {
+            log::debug!(target: "effectcraft_export", "verified held 4:2:0 input, reused widened planes");
+            return &self.buf;
         }
-        Frame420::Bits10(f) => f,
+        self.source = shared.map(Arc::downgrade);
+        let buf = &mut self.buf;
+        for (to, from) in [(&mut buf.y, &f.y), (&mut buf.u, &f.u), (&mut buf.v, &f.v)] {
+            to.clear();
+            to.extend(from.iter().map(|&c| u16::from(c)));
+        }
+        buf
     }
 }
 
@@ -153,7 +171,7 @@ pub(crate) struct Hevc<'a> {
     h: u32,
     bits: u8,
     codes: Codes,
-    planes: Planes<u16>,
+    planes: Words,
     gop: Option<GopCache>,
     /// Absolute display index of the last fresh submission on this lane.
     previous: Option<u64>,
@@ -186,7 +204,7 @@ impl<'a> Hevc<'a> {
         let bits = cfg.profile.bit_depth();
         let enc = craft_video::hevc::Encoder::new(cfg).map_err(enc_err)?;
         let gop = GopCache::new(enc.config(), total);
-        Ok(Hevc { enc, w, h, bits, codes, planes: Planes::default(), gop, previous: None, stop })
+        Ok(Hevc { enc, w, h, bits, codes, planes: Words::default(), gop, previous: None, stop })
     }
 }
 
@@ -222,7 +240,8 @@ impl VideoEncoder for Hevc<'_> {
             Pixels::Hevc10(p) if self.bits == 10 => HevcPlanes::Shared(p),
             _ => {
                 frame = pixels.planes(self.bits, self.w, self.h)?;
-                HevcPlanes::Borrowed(words(&frame, &mut self.planes))
+                let shared = hints.and_then(|h| h.shared(pixels, index, (self.w, self.h)));
+                HevcPlanes::Borrowed(self.planes.prepare(&frame, shared))
             }
         };
         let w = self.w as usize;
@@ -276,7 +295,7 @@ pub(crate) struct Av1 {
     h: u32,
     bits: u8,
     codes: Codes,
-    planes: Planes<u16>,
+    planes: Words,
 }
 
 /// The AV1 encoder settings for an output module.
@@ -300,7 +319,7 @@ impl Av1 {
         (cfg.color_primaries, cfg.transfer_characteristics, cfg.matrix_coefficients) = (codes.primaries, codes.transfer, codes.matrix);
         let bits = cfg.bit_depth;
         let enc = craft_video::av1::Encoder::new(cfg).map_err(enc_err)?;
-        Ok(Av1 { enc, w, h, bits, codes, planes: Planes::default() })
+        Ok(Av1 { enc, w, h, bits, codes, planes: Words::default() })
     }
     /// The `av1C` record (also the WebM CodecPrivate).
     pub(crate) fn av1c(&self) -> Vec<u8> {
@@ -318,10 +337,14 @@ impl VideoEncoder for Av1 {
     fn input(&self, depth: BitDepth) -> Input {
         if self.bits == 10 && depth != BitDepth::Bpc8 { Input::Main10 { share_with_gop: false } } else { Input::Yuv420(planes_of(self.bits)) }
     }
-    fn encode(&mut self, pixels: &Pixels, _index: u64) -> Result<Vec<Packet>> {
+    fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
+        self.encode_with_priors(pixels, index, None)
+    }
+    fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
         let frame = pixels.planes(self.bits, self.w, self.h)?;
         let w = self.w as usize;
-        let p = words(&frame, &mut self.planes);
+        let shared = hints.and_then(|h| h.shared(pixels, index, (self.w, self.h)));
+        let p = self.planes.prepare(&frame, shared);
         let frame = craft_video::av1::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w.div_ceil(2) };
         let pk = self.enc.encode(&frame).map_err(enc_err)?;
         Ok(vec![Packet { data: pk.data, key: pk.keyframe, cto: 0 }])
@@ -336,6 +359,25 @@ mod tests {
     use effectcraft_raster::yuv::rgba_to_yuv420_bits;
 
     use super::*;
+
+    #[test]
+    fn held_words_follow_all_three_planes_and_release_the_input() {
+        let plane = |v| Arc::new(Frame420::Bits8(Planes { y: vec![16; 16], u: vec![128; 4], v: vec![v; 4] }));
+        let (first, second) = (plane(92), plane(93));
+        let mut words = Words::default();
+        let expected = words.prepare(&first, Some(&first)).clone();
+        assert_eq!(words.prepare(&first, Some(&first)), &expected);
+        assert_ne!(words.prepare(&second, Some(&second)), &expected);
+        assert_eq!(words.prepare(&first, Some(&first)), &expected);
+        assert_ne!(words.prepare(&second, None), &expected);
+        assert_eq!(words.prepare(&first, Some(&first)), &expected);
+        // A valid but unrelated receipt cannot relabel different bytes.
+        assert_ne!(words.prepare(&second, Some(&first)), &expected);
+        assert_eq!(words.prepare(&first, Some(&first)), &expected);
+        let observer = Arc::downgrade(&first);
+        drop(first);
+        assert!(observer.upgrade().is_none());
+    }
 
     fn check_hevc(profile: CodecProfile, mode: RateControlMode, interval: u32, frames: &[u8], skipped: usize) {
         let mut om = OutputModule::for_format(effectcraft_project::render_queue::OutputFormat::Hevc);
