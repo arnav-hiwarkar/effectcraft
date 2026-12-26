@@ -16,6 +16,8 @@ use std::time::SystemTime;
 use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{FrameSample, H264Preset, OutputFormat, OutputModule, RateControlMode};
 use effectcraft_render::cache::FrameKeys;
+#[cfg(not(target_arch = "wasm32"))]
+use effectcraft_render::disk_cache::history_read::{HistoryReader, Sources};
 use effectcraft_render::disk_cache::{DiskCache, EncodedPacket, EncodedUnit, Hash128, Kind};
 use effectcraft_render::reads::{ReadFiles, ReadLog};
 use rayon::prelude::*;
@@ -58,6 +60,8 @@ fn build() -> Option<u128> {
 /// A job's side of the cache: the source files its frames were drawn from, and counts.
 pub(crate) struct Kept<'a> {
     pub rate_reuse: RateReuse,
+    #[cfg(not(target_arch = "wasm32"))]
+    replay_sources: OnceLock<Sources>,
     cache: &'a DiskCache,
     build: u128,
     started: SystemTime,
@@ -97,6 +101,8 @@ impl<'a> Kept<'a> {
         }
         Some(Kept {
             rate_reuse: RateReuse::Groups,
+            #[cfg(not(target_arch = "wasm32"))]
+            replay_sources: OnceLock::new(),
             cache,
             build: build()?,
             started: SystemTime::now(),
@@ -105,6 +111,11 @@ impl<'a> Kept<'a> {
             reads: Mutex::default(),
             done: Mutex::default(),
         })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn replay_valid(&self) -> bool {
+        self.replay_sources.get().is_none_or(|sources| sources.unchanged(self.cache))
     }
 
     /// Where a frame notes the files it reads.
@@ -538,7 +549,7 @@ impl<'c, 'a> Stream<'c, 'a> {
 
     /// Read once, before choosing a renderer or sending any samples to the muxer.
     /// A full set of hits from different encodes could still splice rate histories.
-    fn history(&self) -> Option<(Piece, EncodedUnit)> {
+    fn history(&self) -> Option<(Piece, History)> {
         if !self.history_fits() || !self.kept.cache.has_encoded() {
             return None;
         }
@@ -550,10 +561,21 @@ impl<'c, 'a> Stream<'c, 'a> {
             let keys = FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp);
             let key = self.piece_key(0..self.total, &keys, on)?;
             let piece = Piece::Kept { start: 0, end: self.total, key };
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.spill_enabled() {
+                let bytes = self.kept.cache.encoded_bytes(key)?;
+                // The envelope alone may push a short movie just above the
+                // regular payload cap. It is still safe to index that movie.
+                if bytes > MAX_PIECE as u64 {
+                    let cursor = self.kept.cache.open_history(key, bytes, self.total as usize, self.cx.job.options.stop)?;
+                    self.cx.decide_as_kept(on);
+                    return Some((piece, History::File(Box::new(cursor))));
+                }
+            }
             let read = self.schedule(std::iter::once(Some(piece))).pop()??;
             let unit = self.read(read)?;
             self.cx.decide_as_kept(on);
-            Some((piece, unit))
+            Some((piece, History::Memory(unit)))
         })
     }
 
@@ -806,6 +828,12 @@ impl<'c, 'a> Stream<'c, 'a> {
     }
 }
 
+enum History {
+    Memory(EncodedUnit),
+    #[cfg(not(target_arch = "wasm32"))]
+    File(Box<HistoryReader>),
+}
+
 /// The part of an output that a frame is in ([`Runs::next`]).
 pub(crate) struct Part<'r> {
     pub start: u64,
@@ -815,6 +843,35 @@ pub(crate) struct Part<'r> {
     /// WebM moves payloads out as each frame reaches its cluster. Keep
     /// packet slots in place for later batches from the same group.
     pub unit: Option<&'r mut EncodedUnit>,
+    #[cfg(not(target_arch = "wasm32"))]
+    file: Option<&'r mut HistoryReader>,
+}
+
+impl Part<'_> {
+    pub fn replay(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.file.is_some() {
+            return true;
+        }
+        self.unit.is_some()
+    }
+
+    /// MP4 and MOV consume the whole part in decode order. Never replace a
+    /// partial replay with newly encoded samples after a late failure.
+    pub fn write_packets(&mut self, mut write: impl FnMut(u64, &EncodedPacket) -> crate::Result<()>) -> crate::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(reader) = self.file.as_mut() {
+            for i in 0..self.end - self.start {
+                write(i, reader.packet().map_err(crate::io)?)?;
+            }
+            return Ok(());
+        }
+        let unit = self.unit.as_ref().ok_or_else(|| crate::io("missing cached movie samples"))?;
+        for (i, packet) in unit.packets.iter().enumerate() {
+            write(i as u64, packet)?;
+        }
+        Ok(())
+    }
 }
 
 /// Goes through the pieces of an output: those that are kept, and between them the runs to make.
@@ -827,6 +884,8 @@ pub(crate) struct Runs<'s, 'c, 'a> {
     read: VecDeque<Option<EncodedUnit>>,
     now: Range<u64>,
     unit: Option<EncodedUnit>,
+    #[cfg(not(target_arch = "wasm32"))]
+    file: Option<Box<HistoryReader>>,
     /// Frames of the run at `now` are still to make.
     making: bool,
 }
@@ -834,11 +893,17 @@ pub(crate) struct Runs<'s, 'c, 'a> {
 impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
     pub fn new(stream: Option<&'s Stream<'c, 'a>>, total: u64, ahead: usize) -> Self {
         let mut read = VecDeque::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut file = None;
         let make = || vec![Piece::Make { start: 0, end: total }];
         let pieces = match stream {
             Some(s) if s.whole => match s.history() {
                 Some((piece, unit)) => {
-                    read.push_back(Some(unit));
+                    match unit {
+                        History::Memory(unit) => read.push_back(Some(unit)),
+                        #[cfg(not(target_arch = "wasm32"))]
+                        History::File(cursor) => file = Some(cursor),
+                    }
                     vec![piece]
                 }
                 None => make(),
@@ -847,7 +912,39 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
             None => make(),
         }
         .into();
-        Runs { stream, pieces, ahead: ahead.max(1), read, now: 0..0, unit: None, making: false }
+        Runs {
+            stream,
+            pieces,
+            ahead: ahead.max(1),
+            read,
+            now: 0..0,
+            unit: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            file,
+            making: false,
+        }
+    }
+
+    fn uses_file(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.file.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish_file(&mut self) -> crate::Result<()> {
+        if let Some(reader) = self.file.take() {
+            let stream = self.stream.ok_or_else(|| crate::io("missing cached history"))?;
+            let sources = reader.finish(stream.kept.cache).map_err(crate::io)?;
+            stream.kept.replay_sources.set(sources).map_err(|_| crate::io("multiple cached video histories"))?;
+            stream.reused(self.now.end - self.now.start);
+        }
+        Ok(())
     }
 
     /// The part frame `i` is in; `i` goes up. The frames of a kept one count as taken.
@@ -859,18 +956,25 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
             self.now = piece.range();
             // Release the last group before a refill allocates the next.
             self.unit = None;
-            if matches!(piece, Piece::Kept { .. }) {
+            if !self.uses_file() && matches!(piece, Piece::Kept { .. }) {
                 self.unit = self.stream.and_then(|s| self.take(s, &piece));
             }
-            fresh = self.unit.is_none();
+            fresh = self.unit.is_none() && !self.uses_file();
             self.making = fresh;
             match (self.stream, fresh) {
                 (Some(stream), true) => stream.begin(self.now.start),
-                (Some(stream), false) => stream.reused(self.now.end - self.now.start),
-                (None, _) => {}
+                (Some(stream), false) if !self.uses_file() => stream.reused(self.now.end - self.now.start),
+                _ => {}
             }
         }
-        Part { start: self.now.start, end: self.now.end, fresh, unit: self.unit.as_mut() }
+        Part {
+            start: self.now.start,
+            end: self.now.end,
+            fresh,
+            unit: self.unit.as_mut(),
+            #[cfg(not(target_arch = "wasm32"))]
+            file: self.file.as_deref_mut(),
+        }
     }
 
     fn take(&mut self, stream: &Stream, piece: &Piece) -> Option<EncodedUnit> {

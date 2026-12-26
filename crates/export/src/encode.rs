@@ -82,7 +82,9 @@ pub(crate) enum Input {
     /// 4:2:0 planes, converted on the render threads or by the accelerator.
     Yuv420(Yuv420),
     /// 10-bit 4:2:0 planes straight from a deep render.
-    Main10 { share_with_gop: bool },
+    Main10 {
+        share_with_gop: bool,
+    },
     ProRes(ChromaFormat),
 }
 
@@ -903,7 +905,10 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let plan = if brand == Brand::Mov { StreamPlan::independent(total) } else { StreamPlan::mp4(job.output, keyint, total) };
     let stream = Stream::new(job, comp, plan, || format!("{:?}", gops.first().sample_entry()));
     let mut runs = Runs::new(stream.as_ref(), total, plan.ahead(window.frames));
-    let first_run = Some(runs.next(0)).filter(|part| part.unit.is_none()).map(|part| part.end);
+    if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err(ExportError::Cancelled);
+    }
+    let first_run = Some(runs.next(0)).filter(|part| !part.replay()).map(|part| part.end);
     match first_run {
         Some(end) if end < total && brand == Brand::Mp4 => gops = new_gops(0..end)?,
         Some(_) => {}
@@ -1031,27 +1036,32 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         if i >= total {
             break;
         }
-        let part = runs.next(i);
-        if let Some(unit) = part.unit {
+        let mut part = runs.next(i);
+        if part.replay() {
+            let (start, end) = (part.start, part.end);
             let mut advanced = 0;
-            for (index, p) in unit.packets.iter().enumerate() {
+            part.write_packets(|index, p| {
+                if job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+                    return Err(ExportError::Cancelled);
+                }
                 // The sound that came before it when it was made comes before it now. (What was
                 // last in a shorter output need not be last in this one.)
-                let taken = if p.after == u32::MAX { part.end } else { (part.start + u64::from(p.after)).saturating_sub(1) };
+                let taken = if p.after == u32::MAX { end } else { (start + u64::from(p.after)).saturating_sub(1) };
                 audio_after(&mut mux, taken.min(total), &mut cursor)?;
                 job.timed(Stage::Write, || {
                     let sample = WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.offset, is_sync: p.key };
                     mux.write_sample(vt, sample).map_err(mux_err)
                 })?;
                 // A complete cached stream may be much longer than a GOP.
-                let written = index as u64 + 1;
-                if written - advanced == 64 && i + written < part.end {
+                let written = index + 1;
+                if written - advanced == 64 && i + written < end {
                     st.advance(written - advanced)?;
                     advanced = written;
                 }
-            }
-            st.advance(part.end - i - advanced)?;
-            i = part.end;
+                Ok(())
+            })?;
+            st.advance(end - i - advanced)?;
+            i = end;
             continue;
         }
         if part.fresh && brand == Brand::Mp4 {
@@ -1098,6 +1108,8 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let finished = mux.finish().map_err(mux_err).and_then(|out| out.flush().map_err(mux_err));
     job.add_time(Stage::Write, t);
     finished?;
+    #[cfg(not(target_arch = "wasm32"))]
+    runs.finish_file()?;
     let bytes = job.timed(Stage::Write, || file.finish())?;
     Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() })
 }
