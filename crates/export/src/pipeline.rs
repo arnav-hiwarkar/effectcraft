@@ -391,8 +391,14 @@ impl GopHold {
     }
 
     fn retain(index: u64, to: Yuv420, picture: &Arc<Frame420>, files: Option<ReadFiles>, budget: Option<usize>) -> Option<Self> {
-        let Frame420::Bits8(p) = picture.as_ref() else { return None };
-        let bytes = p.y.capacity().checked_add(p.u.capacity())?.checked_add(p.v.capacity())?;
+        fn bytes<T>(p: &effectcraft_raster::yuv::Planes<T>) -> Option<usize> {
+            p.y.capacity().checked_add(p.u.capacity())?.checked_add(p.v.capacity())?.checked_mul(size_of::<T>())
+        }
+        let bytes = match (to.codes, picture.as_ref()) {
+            (Codes420::Eight | Codes420::EightMean, Frame420::Bits8(p)) => bytes(p)?,
+            (Codes420::Ten, Frame420::Bits10(p)) => bytes(p)?,
+            _ => return None,
+        };
         let reservation = crate::reuse::Reservation::admit(bytes, Some(Self::limit(budget)))?;
         Some(Self { index, to, picture: Arc::clone(picture), files, _reservation: reservation })
     }
@@ -2605,7 +2611,9 @@ impl<'a> Cx<'a> {
             && (w, h) == crate::output_size(comp, self.settings, self.output)
             && channels == Channels::Rgb
             && !to.dither
-            && matches!(to.codes, Codes420::Eight | Codes420::EightMean))
+            // HEVC and AV1 negotiate Yuv420(Ten) for byte renders.
+            // A true deep render uses Main10 and cannot use these proofs.
+            && self.project.settings.bit_depth == BitDepth::Bpc8)
         .then_some(to)
     }
 
@@ -2696,12 +2704,15 @@ impl<'a> Cx<'a> {
     async fn exact_movie(&self, comp: &Comp, ks: &[u64], held: &Held<Pixels>, to: Yuv420) -> Option<Vec<Arc<Pixels>>> {
         let (&first, &frame) = ks.first().zip(ks.last())?;
         let (w, h) = crate::output_size(comp, self.settings, self.output);
+        let compatible = |px: &Pixels| {
+            matches!(px, Pixels::Yuv420(mode, frame) if *mode == to && PlaneSource::Rgb8(to).accepts(frame) && frame.fits(w, h))
+        };
         let carry = {
             let last = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             last.as_ref()
                 .filter(|b| b.proof == Some(Proof::Whole(self.number)) && b.frame.checked_add(1) == Some(first))
                 .filter(|b| self.exact_reads(b.files.as_ref()))
-                .filter(|b| matches!(b.picture.as_ref(), Pixels::Yuv420(mode, Frame420::Bits8(p)) if *mode == to && p.fits(w, h)))
+                .filter(|b| compatible(&b.picture))
                 .map(|b| (b.frame, Arc::clone(&b.picture), b.files.clone()))
         };
         let batch = self.timed(Stage::Render, || crate::cert::ExactBatch::for_pass(self, carry.as_ref().map(|c| c.0), ks))?;
@@ -2728,7 +2739,7 @@ impl<'a> Cx<'a> {
             self.timed(Stage::Render, || self.native_references(comp, batch.draw, to))?
         };
         for picture in made {
-            if !matches!(&picture, Pixels::Yuv420(mode, Frame420::Bits8(p)) if *mode == to && p.fits(w, h)) {
+            if !compatible(&picture) {
                 return None;
             }
             pictures.push(Arc::new(picture));
@@ -2751,7 +2762,7 @@ impl<'a> Cx<'a> {
         use crate::cert::ExactBatch;
 
         if !self.output.resize.enabled
-            && to.codes == Codes420::Eight
+            && matches!(to.codes, Codes420::Eight | Codes420::Ten)
             && let Some(movers) = self
                 .card_movers
                 .get_or_init(|| if crate::switch::Exact::CardHolds.on() { self.timed(Stage::Render, || crate::cert::card_movers(self.job)) } else { None })
@@ -2801,8 +2812,8 @@ impl<'a> Cx<'a> {
             planes.push(Arc::clone(&c.picture));
         }
         for picture in pictures {
-            let Pixels::Yuv420(mode, frame @ Frame420::Bits8(_)) = picture else { return None };
-            if mode != to || !frame.fits(w, h) {
+            let Pixels::Yuv420(mode, frame) = picture else { return None };
+            if mode != to || !PlaneSource::Rgb8(to).accepts(&frame) || !frame.fits(w, h) {
                 return None;
             }
             planes.push(Arc::new(frame));
@@ -5984,6 +5995,27 @@ mod tests {
             assert_eq!(*px.planes(8, comp.width, comp.height).unwrap(), expected, "frame {k}");
             assert!(kept.files(k).is_some(), "frame {k} has no record of its files");
         }
+        // Same source, different output representation. Neither the
+        // serial reference nor the sparse GOP may carry the old bytes.
+        let ten = Yuv420::from(Codes420::Ten);
+        let input = Input::Yuv420(ten);
+        let plateau = block_on(cx.movie_frames(comp, (7..24).collect(), &held, size, input));
+        assert_eq!(plateau.len(), 17);
+        assert!(plateau.iter().all(|p| Arc::ptr_eq(p, &plateau[0])));
+        let expected = ten.over(&full.comp_frame_cpu(id, rate.tick_of(7)), comp.background);
+        assert_eq!(*plateau[0].planes(10, comp.width, comp.height).unwrap(), expected);
+        let mut words = block_on(cx.gop_frames(comp, vec![16, 4, 8], size, input, false));
+        words.extend(block_on(cx.gop_frames(comp, vec![12], size, input, false)));
+        let [Pixels::Held420(a), Pixels::Held420(pulse), Pixels::Held420(b), Pixels::Held420(later)] = words.as_slice() else {
+            panic!("missing retained 10-bit pictures")
+        };
+        assert!(Arc::ptr_eq(a, b) && Arc::ptr_eq(a, later));
+        assert_eq!(a.as_ref(), &expected);
+        assert_ne!(a, pulse);
+        assert_eq!(pulse.as_ref(), &ten.over(&full.comp_frame_cpu(id, rate.tick_of(4)), comp.background));
+        assert!((7..24).all(|k| kept.files(k).is_some()));
+        assert!(cx.exact_input(comp, size, Input::Main10 { share_with_gop: true }).is_none());
+        assert!(cx.exact_input(comp, size, Input::Yuv420(Yuv420 { dither: true, ..ten })).is_none());
         let gpu = settled(crate::JobRenderer::Gpu);
         assert!(crate::cert::ExactBatch::for_pass(&gpu, None, &[2, 3]).is_none(), "a GPU picture is not a CPU one");
         assert!(crate::cert::ExactBatch::for_splice(&cx, &[2, 3]).is_none(), "replayed packets have no records");

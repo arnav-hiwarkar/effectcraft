@@ -6,7 +6,7 @@ use std::sync::Arc;
 use effectcraft_project::render_queue::FrameSample;
 use effectcraft_project::{Comp, LayerId};
 use effectcraft_raster::Pack;
-use effectcraft_raster::yuv::Yuv420;
+use effectcraft_raster::yuv::{Codes420, Yuv420};
 use effectcraft_time::Tick;
 
 use super::{Cx, GopHold};
@@ -17,7 +17,12 @@ impl Cx<'_> {
         let first = *ks.first()?;
         let (w, h) = (comp.width, comp.height);
         let pixels = (w as usize).checked_mul(h as usize)?;
-        if pixels.checked_add(pixels / 2)? > GopHold::limit(self.options.cache_budget) {
+        let sample_bytes = match to.codes {
+            Codes420::Eight => 1,
+            Codes420::Ten => 2,
+            Codes420::EightMean => return None,
+        };
+        if pixels.checked_add(pixels / 2)?.checked_mul(sample_bytes)? > GopHold::limit(self.options.cache_budget) {
             return None;
         }
         let renderer = self.part_renderer(comp, w, h)?;
@@ -79,7 +84,7 @@ impl Cx<'_> {
 mod tests {
     use super::*;
     use effectcraft_color::Label;
-    use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+    use effectcraft_project::render_queue::{Channels, OutputFormat, OutputModule, RenderSettings};
     use effectcraft_project::{ItemKind, Keyframe, LayerSource, Project, Value, build};
     use effectcraft_render::NoFootage;
     use effectcraft_time::FrameRate;
@@ -157,6 +162,22 @@ mod tests {
             let expected = to.over(&fused.renderer().comp_frame_cpu(id, rate.tick_of(k as i64)), comp.background);
             assert_eq!(held.as_ref(), &expected);
             assert!(fused.retained_gop_picture.lock().unwrap().as_ref().is_some_and(|p| p.index == k && Arc::ptr_eq(held, &p.picture)));
+        }
+        // Changing the output profile discards the byte reference. The
+        // following nonadjacent pass can then patch the new word planes.
+        let mut full = fused.renderer();
+        full.cache = None;
+        let ten = Yuv420::from(Codes420::Ten);
+        for k in [4, 7, 2] {
+            let pass = fused.gop_frames(comp, vec![k], (Channels::Rgb, w, h), crate::encode::Input::Yuv420(ten), false);
+            let pictures = effectcraft_render::passes::block_on(pass);
+            let [Pixels::Held420(held)] = pictures.as_slice() else { panic!("expected retained 10-bit card") };
+            let expected = ten.over(&full.comp_frame_cpu(id, rate.tick_of(k as i64)), comp.background);
+            assert_eq!(held.as_ref(), &expected);
+            let samples = (w * h * 3 / 2) as usize;
+            assert!(GopHold::retain(k, ten, held, None, Some(2 * samples - 1)).is_none());
+            assert!(GopHold::retain(k, to, held, None, None).is_none());
+            assert!(fused.retained_gop_picture.lock().unwrap().as_ref().is_some_and(|p| p.to == ten && Arc::ptr_eq(held, &p.picture)));
         }
         drop(fused);
         let mut trimmed = project.clone();
