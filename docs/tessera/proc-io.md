@@ -19,7 +19,13 @@ Keep the muxer's layout. This layer cannot bound a front-loaded `moov`, rewrite
 chunk offsets or safely recover from an oversized header. It must never guess a
 reservation and patch over payload.
 
-**Limits.** Only native strict file streams participate. Sinks, sequences, private
+**Limits.** Only native strict streams named with an MP4, MOV or WebM extension
+participate. The writer reserves 768 KiB for three 256 KiB blocks per stream.
+A debug log records worker start or synchronous fallback. The reported length
+comes from file metadata after drain and sync. Stage timings include producer
+waits and finalization, without separately measuring concurrent worker time.
+New names require exclusive rename on Unix, so an unsupported volume fails
+publication instead of exposing the usual empty placeholder. Sinks, sequences, private
 timeline outputs and the default path stay synchronous. Existing-file publication
 still copies in place with rollback. It is neither atomic to concurrent readers nor
 crash-atomic during that copy. New names retain exclusive publication. No directory

@@ -104,6 +104,8 @@ pub(crate) enum Delivery<'a> {
 /// One output file being written.
 pub(crate) enum Out<'a> {
     File(BufWriter<std::fs::File>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Async(Box<worker::Writer>),
     Mem { path: String, cur: Cursor<Vec<u8>>, delivery: Delivery<'a>, budget: Option<&'a SinkBudget> },
 }
 
@@ -128,6 +130,8 @@ pub(crate) fn write_diagnostic(sink: Option<&Sink>, path: &str, data: &[u8]) -> 
 }
 
 mod storage;
+#[cfg(not(target_arch = "wasm32"))]
+mod worker;
 pub(crate) use storage::{Policy, Written};
 
 /// Whether `path` already exists (never for a sink: it has no memory of earlier jobs).
@@ -151,6 +155,8 @@ impl Out<'_> {
     /// Flush and close, deferring strict sink delivery until publication. Returns the file size.
     pub(crate) fn finish(self) -> Result<u64> {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Out::Async(w) => w.finish().map_err(io),
             Out::File(mut w) => {
                 w.flush().map_err(io)?;
                 let f = w.into_inner().map_err(|e| ExportError::Io(e.to_string()))?;
@@ -180,6 +186,8 @@ impl Write for Out<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Out::File(w) => w.write(buf),
+            #[cfg(not(target_arch = "wasm32"))]
+            Out::Async(w) => w.write(buf),
             Out::Mem { cur, delivery, budget, .. } => {
                 // Stop a strict file growing past the budget while it is being encoded.
                 if let Delivery::AfterSuccess(pending) = delivery {
@@ -203,6 +211,8 @@ impl Write for Out<'_> {
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Out::File(w) => w.flush(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Out::Async(w) => w.flush(),
             Out::Mem { .. } => Ok(()),
         }
     }
@@ -212,6 +222,8 @@ impl Seek for Out<'_> {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         match self {
             Out::File(w) => w.seek(pos),
+            #[cfg(not(target_arch = "wasm32"))]
+            Out::Async(w) => w.seek(pos),
             Out::Mem { cur, .. } => cur.seek(pos),
         }
     }

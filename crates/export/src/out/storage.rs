@@ -17,6 +17,8 @@ use crate::{ExportError, Result, io as export_io};
 #[derive(Default)]
 pub(crate) struct Written {
     created: Vec<NewOutput>,
+    #[cfg(not(target_arch = "wasm32"))]
+    streams: Vec<std::sync::Arc<super::worker::Completion>>,
     cleanup: std::collections::HashMap<PathBuf, CleanupDir>,
     // Staged names are never reused, even after their file was published or discarded.
     staged: usize,
@@ -399,7 +401,7 @@ struct NewOutput {
 
 impl NewOutput {
     #[cfg(not(target_arch = "wasm32"))]
-    fn publish(&mut self, dir: &CleanupDir) -> io::Result<()> {
+    fn publish(&mut self, dir: &CleanupDir, require_atomic: bool) -> io::Result<()> {
         let Some(source) = self.staged.as_ref() else { return Ok(()) };
         dir.verify()?;
         let Direct::Owned(id) = &self.guard else { return Err(io::Error::other("missing staged file identity")) };
@@ -409,10 +411,17 @@ impl NewOutput {
         #[cfg(unix)]
         {
             let name = source.file_name().ok_or_else(|| io::Error::other("missing staged file name"))?;
-            rename_new(dir.exclusive, dir.handle.as_fd(), name, rustix::fs::CWD, self.path.as_ref())?;
+            if require_atomic {
+                // The ordinary fallback can expose an empty placeholder on
+                // volumes without exclusive rename. Fail closed for async movies.
+                (dir.exclusive)(dir.handle.as_fd(), name, rustix::fs::CWD, self.path.as_ref())?;
+            } else {
+                rename_new(dir.exclusive, dir.handle.as_fd(), name, rustix::fs::CWD, self.path.as_ref())?;
+            }
         }
         #[cfg(not(unix))]
         {
+            let _ = require_atomic;
             // Keep cleanup under the identity guard even on a failed rename.
             let mut temp = tempfile::TempPath::try_from_path(source)?;
             temp.disable_cleanup(true);
@@ -979,9 +988,37 @@ impl Written {
     }
 
     pub fn stream(&mut self, path: &str, policy: impl Into<Policy>) -> Result<Out<'static>> {
-        match self.open(path, policy)? {
-            Some(out) => Ok(out),
-            None => Ok(Out::File(BufWriter::new(self.spool(path)?.try_clone().map_err(export_io)?))),
+        let policy = policy.into();
+        let out = match self.open(path, policy)? {
+            Some(out) => out,
+            None => Out::File(BufWriter::new(self.spool(path)?.try_clone().map_err(export_io)?)),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if policy == Policy::Strict
+            && std::env::var("EFFECTCRAFT_ASYNC_IO").is_ok_and(|v| v == "1")
+            && let Some(ext) = Path::new(path).extension().and_then(|ext| ext.to_str())
+            && ["mp4", "mov", "webm"].iter().any(|kind| ext.eq_ignore_ascii_case(kind))
+        {
+            return Ok(self.start_writer(out, super::worker::Writer::start));
+        }
+        Ok(out)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_writer(&mut self, out: Out<'static>, start: impl FnOnce(&File) -> io::Result<super::worker::Writer>) -> Out<'static> {
+        // The freshly opened BufWriter has accepted no bytes. Only here can
+        // we safely fall back, including when the pool refuses a reservation.
+        let Out::File(file) = &out else { return out };
+        match start(file.get_ref()) {
+            Ok(writer) => {
+                self.streams.push(writer.completion());
+                log::debug!(target: "effectcraft_export", "Async movie writer started");
+                Out::Async(Box::new(writer))
+            }
+            Err(e) => {
+                log::debug!(target: "effectcraft_export", "Using synchronous movie writer: {e}");
+                out
+            }
         }
     }
 
@@ -1017,7 +1054,7 @@ impl Written {
             let dir = self.cleanup.get(parent(Path::new(path))).ok_or_else(|| export_io("missing staging directory"))?;
             let output = self.created.last_mut().ok_or_else(|| export_io("missing staged frame"))?;
             // The frame stays tracked: a failed or cancelled job removes only what it wrote.
-            output.publish(dir).map_err(|e| export_io(format!("cannot publish {path}: {e}")))?;
+            output.publish(dir, false).map_err(|e| export_io(format!("cannot publish {path}: {e}")))?;
             Ok(bytes)
         }
     }
@@ -1055,7 +1092,7 @@ impl Written {
             out.finish()?;
             let dir = self.cleanup.get(folder).ok_or_else(|| export_io("missing staging directory"))?;
             let output = self.created.last_mut().ok_or_else(|| export_io("missing staged frame"))?;
-            match output.publish(dir) {
+            match output.publish(dir, false) {
                 // The frame stays tracked: a failed or cancelled job removes only what it wrote.
                 Ok(()) => Ok(data.len() as u64),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -1088,12 +1125,16 @@ impl Written {
             if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) { Err(ExportError::Cancelled) } else { Ok(()) }
         };
         check_stop()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        for stream in &self.streams {
+            stream.ready().map_err(export_io)?;
+        }
         // Publish new names first. A later failure removes just the files
         // we still own, whether their name is private or already public.
         #[cfg(not(target_arch = "wasm32"))]
         for output in self.created.iter_mut().filter(|output| output.staged.is_some()) {
             let dir = self.cleanup.get(parent(Path::new(&output.path))).ok_or_else(|| export_io("missing staging directory"))?;
-            output.publish(dir).map_err(|e| export_io(format!("cannot publish {}: {e}", output.path)))?;
+            output.publish(dir, !self.streams.is_empty()).map_err(|e| export_io(format!("cannot publish {}: {e}", output.path)))?;
             check_stop()?;
         }
         let mut journals = std::mem::take(&mut self.journals);
@@ -1187,6 +1228,8 @@ impl Written {
     }
 
     pub fn remove(&mut self) -> Option<String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.streams.clear();
         self.journals.clear();
         self.replacements.clear();
         let mut failures = Vec::new();
@@ -2885,5 +2928,144 @@ mod cleanup_tests {
         assert!(result.is_err());
         assert!(files.remove().is_some_and(|why| why.contains(path.to_str().unwrap()) && why.contains("cannot verify cleanup")));
         assert_eq!(fs::read(&path).unwrap(), b"successor");
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod async_movies {
+    use super::*;
+    use crate::credits::Pool;
+    use crate::out::worker::Writer;
+
+    // Use independent credit pools without changing process-wide environment
+    // variables or racing concurrent tests for a nonblocking grant.
+    fn movie(files: &mut Written, name: &Path, pool: &'static Pool) -> Out<'static> {
+        let stream = files.stream(name.to_str().unwrap(), Policy::Strict).unwrap();
+        let out = files.start_writer(stream, |file| Writer::for_test(file, pool));
+        assert!(matches!(out, Out::Async(_)));
+        out
+    }
+
+    #[test]
+    fn seek_and_flush_order_payload_patches_and_drain_before_publication() {
+        static POOL: Pool = Pool::new(usize::MAX);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("movie");
+        let mut files = Written::default();
+        let mut out = movie(&mut files, &path, &POOL);
+        let held = POOL.receipt().live;
+        assert!(held > 0);
+        let payload = vec![0xa5; held * 2 + 1];
+        out.write_all(b"____").unwrap();
+        out.write_all(&payload).unwrap();
+        out.rewind().unwrap();
+        out.write_all(b"head").unwrap();
+        let end = out.seek(SeekFrom::End(0)).unwrap();
+        assert_eq!(end, (payload.len() + 4) as u64);
+        out.write_all(b"tail").unwrap();
+        out.flush().unwrap();
+        assert_eq!(POOL.receipt().live, held);
+        assert!(!path.exists());
+        assert!(files.publish(None).is_err());
+        out.rewind().unwrap();
+        let length = out.finish().unwrap();
+        assert_eq!(POOL.receipt().live, 0);
+        assert!(!path.exists());
+        files.publish(None).unwrap();
+        let bytes = fs::read(path).unwrap();
+        assert_eq!(length, bytes.len() as u64);
+        assert_eq!(&bytes[..4], b"head");
+        assert_eq!(&bytes[4..end as usize], payload.as_slice());
+        assert_eq!(&bytes[end as usize..], b"tail");
+    }
+
+    #[test]
+    fn replacement_stays_private_through_finish_and_publishes_the_whole_patched_file() {
+        static POOL: Pool = Pool::new(usize::MAX);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("movie");
+        fs::write(&path, b"previous movie").unwrap();
+        let mut files = Written::default();
+        let mut out = movie(&mut files, &path, &POOL);
+        out.write_all(b"___ movie").unwrap();
+        out.rewind().unwrap();
+        out.write_all(b"new").unwrap();
+        let len = out.finish().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"previous movie");
+        files.publish(None).unwrap();
+        let bytes = fs::read(path).unwrap();
+        assert_eq!(bytes, b"new movie");
+        assert_eq!(len, bytes.len() as u64);
+    }
+
+    #[test]
+    fn delayed_write_error_survives_ignored_flush_and_refuses_replacement() {
+        static POOL: Pool = Pool::new(usize::MAX);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("movie");
+        fs::write(&path, b"keep").unwrap();
+        let mut files = Written::default();
+        let stream = files.stream(path.to_str().unwrap(), Policy::Strict).unwrap();
+        // Force a real worker-side failure after the producer accepted the bytes.
+        let mut out = files.start_writer(stream, |_| Writer::for_test(&File::open(&path)?, &POOL));
+        assert!(matches!(out, Out::Async(_)));
+        out.write_all(b"queued").unwrap();
+        let first = out.flush().unwrap_err().to_string();
+        assert_eq!(out.rewind().unwrap_err().to_string(), first);
+        assert_eq!(out.write_all(b"later").unwrap_err().to_string(), first);
+        assert!(out.finish().unwrap_err().to_string().contains(&first));
+        assert!(files.publish(None).unwrap_err().to_string().contains(&first));
+        assert_eq!(POOL.receipt().live, 0);
+        assert_eq!(files.remove(), None);
+        assert_eq!(fs::read(path).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn dropped_writer_returns_credits_and_cannot_publish_an_incomplete_journal() {
+        static POOL: Pool = Pool::new(usize::MAX);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("movie");
+        fs::write(&path, b"keep").unwrap();
+        let mut files = Written::default();
+        let mut out = movie(&mut files, &path, &POOL);
+        out.write_all(&vec![7; POOL.receipt().live + 1]).unwrap();
+        drop(out);
+        assert_eq!(POOL.receipt().live, 0);
+        assert!(files.publish(None).is_err());
+        assert_eq!(files.remove(), None);
+        assert_eq!(fs::read(path).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn completed_movie_cannot_overwrite_a_late_arrival() {
+        static POOL: Pool = Pool::new(usize::MAX);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("movie");
+        let mut files = Written::default();
+        let mut out = movie(&mut files, &path, &POOL);
+        out.write_all(b"ours").unwrap();
+        out.finish().unwrap();
+        fs::write(&path, b"theirs").unwrap();
+        assert!(files.publish(None).is_err());
+        assert_eq!(files.remove(), None);
+        assert_eq!(fs::read(path).unwrap(), b"theirs");
+    }
+
+    #[test]
+    fn credit_refusal_before_the_first_byte_keeps_the_seekable_fallback() {
+        static POOL: Pool = Pool::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("movie");
+        fs::write(&path, b"keep").unwrap();
+        let mut files = Written::default();
+        let stream = files.stream(path.to_str().unwrap(), Policy::Strict).unwrap();
+        let mut out = files.start_writer(stream, |file| Writer::for_test(file, &POOL));
+        out.write_all(b"_ew").unwrap();
+        out.rewind().unwrap();
+        out.write_all(b"n").unwrap();
+        out.finish().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        files.publish(None).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"new");
     }
 }
