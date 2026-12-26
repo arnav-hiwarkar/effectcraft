@@ -28,3 +28,34 @@ jobs:
           EFFECTCRAFT_SEQUENCE_PARALLEL: '1'
         run: |
           cargo test --locked -p effectcraft-export --test it -- frame_reuse:: exr_scene_linear:: image_sequence
+      - name: Compare fresh CPU-model exports at matched bytes
+        env:
+          RAYON_NUM_THREADS: '4'
+        run: |
+          cargo build --locked -p effectcraft-export --example sequence_probe
+          python3 - <<'PY'
+          from pathlib import Path
+          from statistics import median
+          import os, subprocess, tempfile
+
+          for mode in ("rgb", "matte", "deep", "exr"):
+              ratios = []
+              for pair in range(5):
+                  times = {}
+                  with tempfile.TemporaryDirectory() as temp:
+                      for flag in ("01" if pair % 2 == 0 else "10"):
+                          out = Path(temp) / flag
+                          env = dict(os.environ, EFFECTCRAFT_SEQUENCE_PARALLEL=flag)
+                          line = subprocess.check_output(["target/debug/examples/sequence_probe", out, mode], env=env, text=True).strip()
+                          print(pair, flag, line, flush=True)
+                          _, frames, size, seconds, encoder = line.split(maxsplit=4)
+                          assert int(frames) == 8 and int(size) > 0
+                          assert ("overlapping compression" in encoder) == (flag == "1")
+                          names = sorted(out.iterdir())
+                          assert len(names) == int(frames) and sum(f.stat().st_size for f in names) == int(size)
+                          assert names[0].read_bytes() != names[-1].read_bytes()
+                          times[flag] = float(seconds)
+                      subprocess.run(["diff", "-qr", temp + "/0", temp + "/1"], check=True)
+                      ratios.append(times["0"] / times["1"])
+              print("CPU model, dev profile", mode, "median speed ratio", median(ratios), "pairs", ratios)
+          PY
