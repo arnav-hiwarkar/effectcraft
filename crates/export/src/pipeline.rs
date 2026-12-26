@@ -635,6 +635,8 @@ pub(crate) struct Cx<'a> {
     retained_gop_picture: Mutex<Option<GopHold>>,
     card_movers: std::sync::OnceLock<Option<Vec<effectcraft_project::LayerId>>>,
     exact_holds: bool,
+    /// Frames of one group pass with one picture key are drawn once ([`Cx::keyed_gop`]).
+    keyed_holds: bool,
     /// One policy for every encoder lane, restart and retained group address.
     pub(crate) av1_displays: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// Opt-in only. Filled after a completed variable-duration MP4 with
@@ -887,6 +889,7 @@ impl<'a> Cx<'a> {
             hevc_vfr: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_HEVC_VFR").is_ok_and(|v| v == "1")).then(Default::default),
             splice_replay: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1"),
             exact_holds: crate::switch::Exact::Holds.on(),
+            keyed_holds: crate::switch::Exact::Holds.allowed(),
             gpu_planar_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_PLANAR_RESIZE").is_ok_and(|v| v == "1"),
             gpu_fused_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_FUSED_RESIZE").is_ok_and(|v| v == "1"),
             cpu_sink: !cfg!(target_arch = "wasm32") && sink == Some(true),
@@ -3036,7 +3039,7 @@ impl<'a> Cx<'a> {
         {
             return pictures;
         }
-        if self.exact_holds
+        if self.keyed_holds
             && let Some(pictures) = self.keyed_gop(comp, &ks, (channels, w, h), input, packed).await
         {
             return pictures;
@@ -3050,7 +3053,13 @@ impl<'a> Cx<'a> {
     async fn keyed_gop(&self, comp: &Comp, ks: &[u64], size: (Channels, u32, u32), input: Input, packed: bool) -> Option<Vec<Pixels>> {
         use rayon::prelude::*;
         // (the encoders take these two as shared planes)
-        if ks.len() < 2 || !matches!(input, Input::Yuv420(_) | Input::Main10 { .. }) || !self.can_hold() {
+        if ks.len() < 2
+            || !self.job.options.strict_footage
+            || self.frame_times.is_some()
+            || size.0 != Channels::Rgb
+            || !matches!(input, Input::Yuv420(Yuv420 { dither: false, .. }) | Input::Main10 { .. })
+            || !self.can_hold()
+        {
             return None;
         }
         let keys: Vec<Option<u64>> = self.timed(Stage::Render, || ks.par_iter().map(|k| self.held_key(comp, *k)).collect());
@@ -4434,7 +4443,16 @@ mod tests {
 
         let mut project = Project::default();
         project.settings.gpu_acceleration = true;
-        let comp = Comp::new(16, 8, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        // Device deliberately returns different bytes at each requested time.
+        // Give those times different picture keys even with GOP reuse enabled.
+        use effectcraft_project::{Keyframe, LayerSource, Value, build};
+        let rate = FrameRate::FPS_25;
+        let mut comp = Comp::new(16, 8, rate, Tick::from_seconds_f64(1.0));
+        let mut card = build::layer(&mut project, &comp, "Indexed", LayerSource::Shape, (16, 8), None);
+        card.props.prop_mut("transform/opacity").unwrap().keys = [0, 4, 8, 12]
+            .map(|k| Keyframe::new(rate.tick_of(k), Value::Scalar(100.0 - k as f64)))
+            .to_vec();
+        comp.layers.push(card);
         let id = project.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
         let dir = tempfile::tempdir().unwrap();
         let cache = DiskCache::open(dir.path(), 1 << 20).unwrap();
@@ -5971,18 +5989,18 @@ mod tests {
             let mut cx = Cx::new(&job);
             let input = Input::Yuv420(Yuv420::default());
             let ks = [8, 4, 12, 16];
-            let pass = |cx: &mut Cx<'_>, holds| {
-                cx.exact_holds = holds;
+            let pass = |cx: &mut Cx<'_>| {
                 device.drawn.store(0, Ordering::Relaxed);
                 let pictures = block_on(cx.gop_frames(cx.comp().unwrap(), ks.to_vec(), (Channels::Rgb, 16, 8), input, true));
                 (pictures, device.drawn.load(Ordering::Relaxed))
             };
             // (the reusing pass first: the other one leaves a record for every frame)
-            let (reused, once) = pass(&mut cx, true);
+            let (reused, once) = pass(&mut cx);
             if let Some(kept) = cx.kept.get() {
                 assert!(ks.iter().all(|&k| kept.files(k).is_some()), "a frame has no record of its files");
             }
-            let (every, all) = pass(&mut cx, false);
+            cx.keyed_holds = false;
+            let (every, all) = pass(&mut cx);
             assert_eq!((every.len(), reused.len()), (ks.len(), ks.len()));
             assert!(once < all, "drew {once} of {all}");
             for (a, b) in every.iter().zip(&reused) {
