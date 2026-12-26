@@ -11,7 +11,7 @@ pub(super) fn pinned(
     sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
 ) -> io::Result<File> {
     let name = match provider {
-        Provider::SvtAv1P10 => "SvtAv1EncApp",
+        Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 => "SvtAv1EncApp",
         Provider::AomAv1Realtime8 => "aomenc",
         Provider::KvazaarHevcFast => "kvazaar",
     };
@@ -62,7 +62,7 @@ impl Request {
             }
         };
         match provider {
-            Provider::SvtAv1P10 => pairs(&[
+            Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 => pairs(&[
                 ("-i", "stdin"),
                 ("-b", "/dev/stdout"),
                 ("--progress", "0"),
@@ -129,6 +129,11 @@ impl Request {
                 ]);
                 args.extend(["--no-open-gop", "--aud"].map(String::from));
             }
+        }
+        if provider == Provider::SvtAv1P10Grain8 {
+            // Defaults differ across SVT releases. Always remove estimated
+            // noise before coding to avoid layering grain over coded noise.
+            args.extend(["--film-grain", "8", "--film-grain-denoise", "1"].map(String::from));
         }
         args
     }
