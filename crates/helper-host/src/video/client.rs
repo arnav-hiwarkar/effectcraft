@@ -1364,7 +1364,7 @@ impl<'a> VideoHelper<'a> {
             Input::Patch { previous, bytes, changes } => {
                 for &[lo, hi] in &changes.spans {
                     let part = bytes.get(lo as usize..hi as usize).ok_or_else(|| VideoError::Request("surface patch out of range".into()))?;
-                    self.write_at(planes[0].offset + u64::from(lo), part)?;
+                    write_at(self.exchange_file()?, planes[0].offset + u64::from(lo), part)?;
                 }
                 return Ok((VideoRequest::SurfacePatch { job, frame, slot, previous, spans: changes.spans }, changes.bytes));
             }
