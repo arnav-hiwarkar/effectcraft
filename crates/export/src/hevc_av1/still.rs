@@ -146,7 +146,7 @@ impl Still {
             return Ok(packet);
         }
         self.begin(enc, source)?;
-        let before = if repeat { snapshot(enc, self.budget) } else { None };
+        let before = if repeat { snapshot(enc, p, self.budget) } else { None };
         let width = enc.config().width as usize;
         let mut packet = encode_hevc(p, enc, width, regions)?;
         if self.coded != self.shown {
@@ -154,13 +154,12 @@ impl Still {
             // its POC trails the display clock until the next IDR.
             retime(&mut packet, self.coded, self.shown)?;
         }
-        if let Some((reference, grant)) = before
-            && enc.last_reconstruction() == Some(&reference)
+        if let Some(reference) = before
+            && enc.last_reconstruction().is_some_and(|after| reference.matches(after))
             && has_poc(&packet, self.shown)
             && packet.data.len() <= 1 << 20
         {
             drop(reference);
-            drop(grant);
             if let Some(reservation) = Reservation::admit(packet.data.len(), self.budget) {
                 self.stable = Some(Stable { packet: packet.clone(), _reservation: reservation });
             }
@@ -190,14 +189,36 @@ pub(super) fn submit(
     state.encode(enc, p, regions, source, false)
 }
 
-fn snapshot(enc: &Encoder, budget: Option<usize>) -> Option<([Vec<u16>; 3], Arc<dyn MemoryHolder>)> {
+// The source outlives this synchronous encode and is never mutated by it.
+// Only exact equality to the old filtered reference lets it stand in for
+// a snapshot. A lossy but stable reconstruction still needs its own copy.
+enum Reference<'a> {
+    Input(&'a Planes<u16>),
+    Copy([Vec<u16>; 3], Arc<dyn MemoryHolder>),
+}
+
+impl Reference<'_> {
+    fn matches(&self, reconstruction: &[Vec<u16>; 3]) -> bool {
+        match self {
+            Self::Input(p) => p.y == reconstruction[0] && p.u == reconstruction[1] && p.v == reconstruction[2],
+            Self::Copy(saved, _grant) => saved == reconstruction,
+        }
+    }
+}
+
+fn snapshot<'a>(enc: &Encoder, p: &'a Planes<u16>, budget: Option<usize>) -> Option<Reference<'a>> {
+    let reconstruction = enc.last_reconstruction()?;
+    let borrowed = Reference::Input(p);
+    if borrowed.matches(reconstruction) {
+        return Some(borrowed);
+    }
     let cfg = enc.config();
     let bytes = (cfg.width as usize).checked_mul(cfg.height as usize)?.checked_mul(3)?;
     if bytes > 32 << 20 {
         return None;
     }
     let grant = Reservation::admit(bytes, budget)?;
-    Some((enc.last_reconstruction()?.clone(), grant))
+    Some(Reference::Copy(reconstruction.clone(), grant))
 }
 
 // One length-prefixed TRAIL_R. The first two RBSP bytes contain first_slice=1,
@@ -259,6 +280,29 @@ mod tests {
         let ([a], [b]) = (actual.as_slice(), expected.as_slice()) else { panic!("expected one sample") };
         assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto), "display index {index}");
         assert_eq!(trial.enc.last_reconstruction(), plain.enc.last_reconstruction());
+    }
+
+    #[test]
+    fn exact_reference_needs_only_packet_space_but_a_one_bit_mismatch_needs_a_snapshot() {
+        for profile in [CodecProfile::Main, CodecProfile::Main10] {
+            let mut trial = movie(profile, 12, 10);
+            let mut plain = movie(profile, 12, 10);
+            // Less than the 16x16 reference, enough for a flat P packet.
+            let budget = Some(512);
+            trial.still = Some(Still::new(&trial.enc, budget).unwrap());
+            let flat = input(profile, 0);
+            for i in 0..10 {
+                compare(&mut trial, &mut plain, &flat, i);
+            }
+            let state = trial.still.as_ref().unwrap();
+            assert!(state.coded < state.shown);
+            let [y, u, v] = trial.enc.last_reconstruction().unwrap().clone();
+            let mut different = Planes { y, u, v };
+            *different.v.last_mut().unwrap() ^= 1;
+            assert!(snapshot(&trial.enc, &different, budget).is_none());
+            let saved = snapshot(&trial.enc, &different, None).unwrap();
+            assert!(saved.matches(trial.enc.last_reconstruction().unwrap()));
+        }
     }
 
     #[test]
