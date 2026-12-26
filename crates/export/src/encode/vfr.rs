@@ -1,6 +1,8 @@
 //! Native HEVC with variable sample durations. Prove every source instant
 //! before opening the destination. Nothing here reads or writes CFR groups.
 
+mod poses;
+
 use super::*;
 use crate::hevc_av1::Hevc;
 use effectcraft_project::render_queue::RateControlMode;
@@ -8,8 +10,9 @@ use effectcraft_project::render_queue::RateControlMode;
 pub(super) struct Holds<'a> {
     encoder: Hevc<'a>,
     entry: SampleEntry,
-    // One encoder call per contiguous pose, independent of seek spacing.
+    // One run per contiguous pose, independent of seek spacing.
     lengths: Vec<u32>,
+    returns: Option<poses::Returns>,
     group: u32,
 }
 
@@ -76,7 +79,8 @@ pub(super) fn plan<'a>(job: &Cx<'a>, setup: &MovieSetup<'_>) -> Option<Holds<'a>
     // Every submission must independently reset the decoder.
     let encoder = Hevc::new(w, h, rate, &output, setup.codes, 1, job.options.stop).ok()?;
     let entry = encoder.variable_entry()?;
-    Some(Holds { encoder, entry, lengths, group })
+    let returns = poses::Returns::plan(job, &lengths);
+    Some(Holds { encoder, entry, lengths, returns, group })
 }
 
 /// Preserve the native grid for readers that estimate it from the median
@@ -88,6 +92,33 @@ fn spans(length: u32) -> [u32; 3] {
         2 => [1, 1, 0],
         n => [1, n - 2, 1],
     }
+}
+
+fn check_renderer(job: &Cx<'_>) -> Result<()> {
+    check_movie_stop(job)?;
+    if !job.sound() || job.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu) {
+        return Err(enc("Renderer changed during a certified HEVC hold"));
+    }
+    Ok(())
+}
+
+async fn encode_pose(encoder: &mut Hevc<'_>, job: &Cx<'_>, comp: &Comp, index: u64, (w, h): (u32, u32), input: Input) -> Result<Packet> {
+    let frames = job.movie_frames(comp, vec![index], &crate::pipeline::Held::new(), (Channels::Rgb, w, h), input).await;
+    let [picture] = frames.as_slice() else { return Err(enc("Missing HEVC hold picture")) };
+    check_renderer(job)?;
+    if let Some(kept) = job.kept.get() {
+        let clean = kept.self_contained(index);
+        kept.forget(index);
+        if !clean {
+            return Err(enc("Untracked input to a certified HEVC hold"));
+        }
+    }
+    let packets = job.timed(Stage::Encode, || encoder.encode(picture, index))?;
+    let [packet]: [Packet; 1] = packets.try_into().map_err(|_| enc("Expected one HEVC hold access unit"))?;
+    if !period_packets::closed_sample(&packet, 0) {
+        return Err(enc("HEVC hold requires an independent IDR without reordering"));
+    }
+    Ok(packet)
 }
 
 impl Holds<'_> {
@@ -111,30 +142,20 @@ impl Holds<'_> {
         let mut index = 0;
         let mut heard = 0;
         let mut written = 0;
-        for &length in &self.lengths {
-            check_movie_stop(job)?;
-            let frames = job.movie_frames(comp, vec![index], &crate::pipeline::Held::new(), (Channels::Rgb, w, h), input).await;
-            let [picture] = frames.as_slice() else { return Err(enc("Missing HEVC hold picture")) };
-            check_movie_stop(job)?;
-            if let Some(kept) = job.kept.get() {
-                let clean = kept.self_contained(index);
-                kept.forget(index);
-                if !clean {
-                    return Err(enc("Untracked input to a certified HEVC hold"));
+        let mut encodes = 0;
+        for (run, &length) in self.lengths.iter().enumerate() {
+            check_renderer(job)?;
+            let mut fresh = None;
+            let packet = match self.returns.as_ref().and_then(|r| r.packet(run)) {
+                Some(saved) => saved,
+                None => {
+                    encodes += 1;
+                    fresh.insert(encode_pose(&mut self.encoder, job, comp, index, (w, h), input).await?)
                 }
-            }
-            if !job.sound() || job.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu) {
-                return Err(enc("Renderer changed during a certified HEVC hold"));
-            }
-            let packets = job.timed(Stage::Encode, || self.encoder.encode(picture, index))?;
-            let [packet] = packets.as_slice() else { return Err(enc("Expected one HEVC hold access unit")) };
-            if !period_packets::closed_sample(packet, 0) {
-                return Err(enc("HEVC hold requires an independent IDR without reordering"));
-            }
-            drop(frames);
+            };
             let mut remaining = length;
             while remaining != 0 {
-                check_movie_stop(job)?;
+                check_renderer(job)?;
                 let shown = remaining.min(self.group);
                 audio.drain(job, &mut mux)?;
                 job.timed(Stage::Write, || -> Result<()> {
@@ -156,6 +177,9 @@ impl Holds<'_> {
                 }
                 st.advance(u64::from(shown))?;
             }
+            if let Some(returns) = &mut self.returns {
+                returns.finish(run, fresh);
+            }
         }
         check_movie_stop(job)?;
         if index != total || !self.encoder.flush()?.is_empty() {
@@ -166,7 +190,7 @@ impl Holds<'_> {
         job.timed(Stage::Write, || mux.finish().map_err(mux_err).and_then(|out| out.flush().map_err(mux_err)))?;
         let bytes = job.timed(Stage::Write, || file.first.finish())?;
         if let Some(stats) = &job.hevc_vfr {
-            let _ = stats.set((self.lengths.len() as u64, written));
+            let _ = stats.set((encodes, written));
         }
         Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() })
     }
