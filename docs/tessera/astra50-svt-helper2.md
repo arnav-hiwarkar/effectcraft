@@ -110,3 +110,30 @@ checks and source identity remain required.
 **Verdict.** Hold every preset for shipment. A single-start 10× argument
 is disproven for this implementation. A long encoder-bound win remains
 untested. No corpus BD, RSS, durable publication or audio claim.
+
+## Follow-up design after db712b126
+
+The integrated serial encoder preserves shared picture allocations. Its
+retained-surface route covers semiplanar device input only. The SVT sidecar
+always reads slot i mod 2. A held title or alternating two-card pattern
+can therefore use a slot already containing the required Y/U/V planes.
+[Weak allocation identity](https://doc.rust-lang.org/std/sync/struct.Weak.html#method.ptr_eq)
+compares allocations without keeping the image alive.
+[Arc mutation rules](https://doc.rust-lang.org/std/sync/struct.Arc.html#method.make_mut)
+detach weak observers before in-place mutation can change the value.
+
+Hypothesis: reduce raw host writes at least 10× on 20 or more consecutive
+samples of A A A or A B A B with shared immutable planes. Prime two slots,
+then require an exact match against the allocation submitted two ordinals
+ago. A 30-frame 4K hold would write 24,883,200 instead of 373,248,000 bytes
+to tmpfs. This is an analytic bound on host writes. SVT still imports
+and encodes every picture, including all keys, with uninterrupted rate
+history. No compressed replay or wire change.
+
+Disprove by interleaving unshared submissions, replacing one plane, using
+distinct equal allocations, releasing the source early, or withholding
+credits across a wrap. Refuse stale generations. Compare stock and
+retained-slot decodes, samples and counters on each rung, including a cut
+at a key and an odd-length tail. Require the same independent BD and cold
+wall gates. Expect little benefit for unique motion, footage and costly
+effects. The alpha, odd and 10-bit controls stay outside this path.
