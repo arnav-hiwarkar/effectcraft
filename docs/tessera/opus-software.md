@@ -12,6 +12,8 @@ named, never found or downloaded:
     --video-helper aom-av1-rt10@sha256:HEX=/usr/bin/aomenc      AV1 in MP4, realtime 10
     --video-helper aom-av1-good6@sha256:HEX=/usr/bin/aomenc     AV1 in MP4, good 6
     --video-helper kvazaar=/usr/bin/kvazaar                     HEVC in MP4
+    --video-helper kvazaar-screen@sha256:HEX=/usr/bin/kvazaar       HEVC screen graphics
+    --video-helper kvazaar-screen-loop@sha256:HEX=/usr/bin/kvazaar  HEVC repeated closed groups
     --video-helper kvazaar-intra@sha256:HEX=/usr/bin/kvazaar    HEVC all-intra bitrate proxies
     --video-helper kvazaar-holds@sha256:HEX=/usr/bin/kvazaar    HEVC fixed-QP held frames
 
@@ -22,6 +24,10 @@ tile layout. Good 6 trades search time for potential coding efficiency
 within the same low-delay contract. Realtime 10 tests whether faster
 search saves time after charging the pipes and trial. Neither is a default.
 The log identifies the requested mode. See the [separate BD comparisons](software-bd.md).
+
+For screen graphics, match `--keyint` to the segment length. Read the
+[screen segment constraints and measurements](software-bd.md#screen-graphics-and-closed-segments)
+before trying loop reuse. The loop recipe can restart bitrate control.
 
 For a new display texture on a clean master, see the separate
 [pinned luma grain recipe](grain.md#adding-output-texture-to-a-clean-master).
@@ -43,6 +49,36 @@ For libaom and Kvazaar, a movie ending within one key period probes only its fir
 picture positions at the requested period. Kvazaar's live parameter sets must match the trial
 before the host removes them from MP4 samples. The [offline BD-rate gate](software-bd.md) compares
 these two providers with their same-build baselines using the stricter software trial budget.
+
+## Screen content tuning
+
+Experimental, Linux only, unmeasured. Replace HEX with the trusted
+program's SHA-256. Select a single fixed recipe for a controlled export.
+
+    --video-helper aom-av1-rt8-screen@sha256:HEX=/usr/bin/aomenc
+    --video-helper aom-av1-rt10-screen@sha256:HEX=/usr/bin/aomenc
+    --video-helper aom-av1-good6-screen@sha256:HEX=/usr/bin/aomenc
+    --video-helper aom-av1-rt10-auto@sha256:HEX=/usr/bin/aomenc
+
+The three fixed screen variants add `--tune-content=screen`,
+`--enable-palette=1` and `--enable-intrabc=1` to the corresponding
+realtime 8, realtime 10 and good 6 recipes. The
+[aomenc manual](https://manpages.debian.org/trixie/aom-tools/aomenc.1.en.html)
+already lists both tools as enabled by default. The content hint is the
+intended change. Actual use depends on the installed build, speed and
+picture. The log records requests. Output bytes may change.
+
+The automatic variant keeps realtime 10. It uses the screen recipe for
+a requested composition span containing only simple text, solids and
+flat shapes. Motion of those graphics is allowed. Overlapping footage,
+nested compositions, gradient paint, effects, masks, motion blur,
+proxy use and uncertain or oversized graphs keep the default tune.
+Selection happens once per export before trial and stays fixed through
+drain. Split a mixed timeline into separate exports to tune each span.
+Opening the helper without a composition uses the default tune.
+This is a prediction from layer structure. It cannot certify the palette
+of rendered pixels or guarantee a speedup. See the
+[matched-speed comparison](software-bd.md#screen-content-experiment).
 
 ## Repeating one keyframe group with libaom
 

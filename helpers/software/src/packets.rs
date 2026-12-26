@@ -23,6 +23,9 @@ pub(super) fn read(request: Request, stream: impl BufRead, mut consume: impl FnM
         if request.provider.is_hevc() && request.keyint == 1 && picture != Picture::HevcIdr {
             return Err(malformed("all-intra HEVC requires an IDR in every access unit"));
         }
+        if request.provider == crate::Provider::KvazaarHevcScreen && (picture == Picture::HevcIdr) != index.is_multiple_of(request.keyint) {
+            return Err(malformed("HEVC screen segment missed or shifted its IDR boundary"));
+        }
         let grid_pts = u64::from(index) * u64::from(request.fps_den);
         consume(Packet { index, grid_pts, picture, bytes })?;
         index += 1;
@@ -74,5 +77,32 @@ mod tests {
         assert_eq!(taken, 1);
         let inter = Request { provider: Provider::KvazaarHevcFast, keyint: 2, ..request };
         read(inter, mixed.as_slice(), |_| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn screen_requires_a_complete_refresh_exactly_at_each_splice() {
+        let request = Request {
+            provider: Provider::KvazaarHevcScreen,
+            width: 128,
+            height: 80,
+            frames: 5,
+            keyint: 2,
+            threads: 2,
+            target_kbps: 1000,
+            fps_num: 30,
+            fps_den: 1,
+        };
+        let unit = |kinds: &[u8]| kinds.iter().flat_map(|&kind| [0, 0, 1, kind << 1, 1, 0x80]).collect::<Vec<_>>();
+        let idr = unit(&[35, 32, 33, 34, 20]);
+        let trail = unit(&[35, 1]);
+        let accept = |second: &[u8], third: &[u8]| {
+            let stream = [idr.as_slice(), second, third, &trail, &idr].concat();
+            read(request, stream.as_slice(), |_| Ok(())).is_ok()
+        };
+        assert!(accept(&trail, &idr));
+        assert!(!accept(&idr, &idr));
+        assert!(!accept(&trail, &trail));
+        assert!(!accept(&trail, &unit(&[35, 19])));
+        assert!(!accept(&trail, &unit(&[35, 32, 33, 34, 21])));
     }
 }
