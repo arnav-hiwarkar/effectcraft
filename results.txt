@@ -1,0 +1,59 @@
+
+Running kernel seems to be up-to-date.
+
+No services need to be restarted.
+
+No containers need to be restarted.
+
+No user sessions are running outdated binaries.
+
+No VM guests are running outdated hypervisor (qemu) binaries on this host.
+total 171312
+-rw-r--r-- 1 runner runner 122420751 Dec 26 12:30 a.mov
+-rw-r--r-- 1 runner runner  11927747 Dec 26 12:30 a.mp4
+-rw-r--r-- 1 runner runner   8285477 Dec 26 12:30 a10.mp4
+-rw-r--r-- 1 runner runner  31019232 Dec 26 12:30 a4k.mp4
+-rw-r--r-- 1 runner runner   1759152 Dec 26 12:30 b.mp4
+clipcm 0 
+editcm 0 
+editlin 0 
+cardscm 0 
+clip 0 
+clippr 0 
+clip10 0 
+clip4k 0 
+edit 0 
+edit16 0 
+pr16 0 
+pip 0 
+levels 0 
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+all            moving    h264   wall    2.07 user    6.57 sys   0.81 rss    847MB flt     276k n1 3.12MB 9e8a1d5803 | export took 1.93 s for 60 frames (31.01 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.74 s, encoder 1.
+bytes          moving    h264   wall    2.29 user    6.80 sys   0.85 rss    848MB flt     286k n1 3.12MB 9e8a1d5803 | export took 2.21 s for 60 frames (27.18 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.95 s, encoder 1.
+all            moving    png    wall    1.77 user    4.13 sys   0.66 rss    813MB flt     263k n60 11.49MB 4a1df66ffc | export took 1.65 s for 60 frames (36.28 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+bytes          moving    png    wall    1.77 user    4.02 sys   0.69 rss    799MB flt     261k n60 11.49MB 4a1df66ffc | export took 1.63 s for 60 frames (36.78 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            moving    h264   wall    2.17 user    6.69 sys   0.78 rss    855MB flt     272k n1 3.12MB 9e8a1d5803 | export took 2.01 s for 60 frames (29.81 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.84 s, encoder 1.
+bytes          moving    h264   wall    2.18 user    6.83 sys   0.79 rss    838MB flt     273k n1 3.12MB 9e8a1d5803 | export took 2.01 s for 60 frames (29.85 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.81 s, encoder 1.
+all            moving    png    wall    1.36 user    4.25 sys   0.68 rss    799MB flt     256k n60 11.49MB 4a1df66ffc | export took 1.28 s for 60 frames (46.74 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+bytes          moving    png    wall    1.36 user    4.15 sys   0.64 rss    799MB flt     253k n60 11.49MB 4a1df66ffc | export took 1.25 s for 60 frames (48.14 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            moving    h264   wall    2.08 user    6.71 sys   0.81 rss    864MB flt     276k n1 3.12MB 9e8a1d5803 | export took 1.96 s for 60 frames (30.60 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.80 s, encoder 1.
+bytes          moving    h264   wall    2.09 user    6.79 sys   0.83 rss    858MB flt     286k n1 3.12MB 9e8a1d5803 | export took 2.00 s for 60 frames (30.01 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.77 s, encoder 1.
+all            moving    png    wall    1.37 user    4.22 sys   0.65 rss    799MB flt     258k n60 11.49MB 4a1df66ffc | export took 1.28 s for 60 frames (46.88 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+bytes          moving    png    wall    1.37 user    4.21 sys   0.62 rss    807MB flt     257k n60 11.49MB 4a1df66ffc | export took 1.26 s for 60 frames (47.74 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            moving    h264   wall    2.17 user    6.95 sys   0.81 rss    847MB flt     274k n1 3.12MB 9e8a1d5803 | export took 2.05 s for 60 frames (29.29 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.78 s, encoder 1.
+bytes          moving    h264   wall    2.16 user    6.83 sys   0.80 rss    846MB flt     272k n1 3.12MB 9e8a1d5803 | export took 2.02 s for 60 frames (29.67 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.75 s, encoder 1.
+all            moving    png    wall    1.36 user    4.18 sys   0.65 rss    845MB flt     271k n60 11.49MB 4a1df66ffc | export took 1.27 s for 60 frames (47.07 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+bytes          moving    png    wall    1.37 user    4.13 sys   0.64 rss    796MB flt     264k n60 11.49MB 4a1df66ffc | export took 1.25 s for 60 frames (48.04 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            moving    h264   wall    2.08 user    6.72 sys   0.83 rss    856MB flt     290k n1 3.12MB 9e8a1d5803 | export took 1.99 s for 60 frames (30.10 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.84 s, encoder 1.
+bytes          moving    h264   wall    2.07 user    6.66 sys   0.77 rss    851MB flt     274k n1 3.12MB 9e8a1d5803 | export took 1.96 s for 60 frames (30.58 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.76 s, encoder 1.
+all            moving    png    wall    1.37 user    4.19 sys   0.67 rss    822MB flt     272k n60 11.49MB 4a1df66ffc | export took 1.26 s for 60 frames (47.56 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+bytes          moving    png    wall    1.37 user    4.21 sys   0.64 rss    819MB flt     260k n60 11.49MB 4a1df66ffc | export took 1.29 s for 60 frames (46.68 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
