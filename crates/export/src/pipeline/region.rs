@@ -393,6 +393,43 @@ fn odd_byte_canvas_packs_moving_premultiplied_edges_and_transparent_extension_in
     }
 }
 
+#[test]
+fn a_small_crop_rejected_by_the_compositor_still_packs_byte_rows() {
+    use crate::encode::ByteSurface;
+
+    let (mut project, id) = artwork();
+    project.settings.bit_depth = BitDepth::Bpc8;
+    let comp = project.comp(id).unwrap().clone();
+    let later = Comp::new(97, 73, FrameRate::FPS_25, comp.duration);
+    let nested = project.add_item("Later", Label::Sandstone, None, ItemKind::Comp(later.into()));
+    let mut layer = build::layer(&mut project, &comp, "Later", LayerSource::Comp { item: nested }, (97, 73), None);
+    // A future nested layer prevents a whole-stack clip even on the current
+    // frame, where all the visible artwork can be drawn into byte rows.
+    layer.in_point = FrameRate::FPS_25.tick_of(8);
+    project.comp_mut(id).unwrap().layers.push(layer);
+    let settings = RenderSettings::default();
+    let crop = Crop { enabled: true, top: 13, left: 17, right: 48, bottom: 40, ..Default::default() };
+    let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+    let request = job(&project, id, &settings, &output);
+    let mut cx = Cx::new(&request);
+    cx.clip_crop = true;
+    cx.cpu_sink = false;
+    let comp = cx.comp().unwrap();
+    let size = output.output_size(comp, &settings);
+    let mut renderer = cx.renderer_on(crate::JobRenderer::Cpu);
+    assert!(cx.clip_output(&mut renderer).is_none());
+    let image = renderer.comp_frame_cpu(id, FrameRate::FPS_25.tick_of(3));
+    let expected = image.crop(17, 13, size.0, size.1).to_rgba8_over(comp.background);
+    for layout in [ByteSurface::Nv12, ByteSurface::P010Le] {
+        let input = Input::ByteSurface(layout);
+        let Ok(Pixels::ByteSurface(_, bytes)) = cx.cpu_sink_sample(comp, 3, crate::JobRenderer::Cpu, size, input) else {
+            panic!("unavailable compositor clip suppressed byte rows")
+        };
+        let Pixels::ByteSurface(_, want) = input.of_rgba8(expected.clone(), size.0, size.1) else { panic!("expected surface") };
+        assert_eq!(bytes, want);
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn short_nested_movie_reads_only_final_pixels_and_weaves_a_declined_field() {

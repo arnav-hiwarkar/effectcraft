@@ -2888,7 +2888,9 @@ impl<'a> Cx<'a> {
         if (t, l, b, r) == (0, 0, 0, 0) || om.frame_size(w, h, scale) != size {
             return None;
         }
-        if self.clip_crop && crop_window::Window::new((w, h), (t, l, b, r), BitDepth::Bpc8).is_some() {
+        // A small rectangle alone doesn't prove a clipped draw is possible.
+        // Nested layers and spatial effects can still use final byte rows.
+        if self.clip_crop && self.clip_output(&mut self.renderer_on(crate::JobRenderer::Cpu)).is_some() {
             return None;
         }
         Some((l, t))
