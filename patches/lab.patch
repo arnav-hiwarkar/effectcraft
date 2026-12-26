@@ -3095,7 +3095,7 @@ index ce63d316dc..d630752a18 100644
              }
          }
 diff --git a/crates/video/src/hevc/encode/frame.rs b/crates/video/src/hevc/encode/frame.rs
-index 349457edc0..4db174c0c0 100644
+index 349457edc0..4fc3afe65b 100644
 --- a/crates/video/src/hevc/encode/frame.rs
 +++ b/crates/video/src/hevc/encode/frame.rs
 @@ -2,6 +2,8 @@
@@ -3462,7 +3462,7 @@ index 349457edc0..4db174c0c0 100644
 +                    self.found[depth as usize] = Some(Found { x, y, n, mv });
 +                    // Only the better prediction is worth a full trial, or both when they are close.
 +                    let close = |satd: u64| satd.saturating_add(satd / 10);
-+                    if mv == merge[midx] || msatd <= close(asatd) {
++                    if on('C') || mv == merge[midx] || msatd <= close(asatd) {
 +                        self.try_mode(node, CuMode::Merge { idx: midx as u8 }, &e0, base, f64::INFINITY, &mut best);
 +                    }
 +                    if mv != merge[midx] && asatd < close(msatd) {
@@ -3504,7 +3504,7 @@ index 349457edc0..4db174c0c0 100644
          }
 -        let early = matches!(best, Some((_, _, _, CuMode::Skip { .. })));
 +        // Nothing is left to code, so smaller blocks would only cost more syntax; or they are unlikely.
-+        let early = best.as_ref().is_some_and(|b| b.bare || !on('N') && settled && depth as u8 > *self.depths.end());
++        let early = best.as_ref().is_some_and(|b| b.bare || on('U') && settled && depth as u8 > *self.depths.end());
          if can_split && (!leaf_ok || !early) {
 +            self.keep(x, y, n, &mut best);
              let mut e = est.clone();
@@ -3755,7 +3755,7 @@ index 349457edc0..4db174c0c0 100644
          let dst = intra && c == 0 && n == 4;
 -        transform::forward(&r[..n * n], &mut coef[..n * n], n, dst, self.bd);
 +        let still = self.still[(c > 0) as usize][log2 as usize - 2][intra as usize];
-+        transform::forward(&r[..n * n], &mut coef[..n * n], n, dst, self.bd, still);
++        transform::forward(&r[..n * n], &mut coef[..n * n], n, dst, self.bd, if on('Q') { 0 } else { still });
          let qp = if c == 0 { self.qp_y } else { self.qp_c };
          let off = self.coefs.len();
          self.coefs.resize(off + n * n, 0);
@@ -3821,7 +3821,7 @@ index 349457edc0..4db174c0c0 100644
              }
          }
          best
-@@ -937,28 +1209,46 @@ impl<'a> FrameCoder<'a> {
+@@ -937,28 +1209,51 @@ impl<'a> FrameCoder<'a> {
      /// Integer then fractional motion search. Returns (mv, mvp index, SATD cost).
      fn motion_search(&self, x: usize, y: usize, n: usize, amvp: &[[i16; 2]; 2], merge: &[[i16; 2]; MAX_MERGE_CAND]) -> ([i16; 2], u8, u64) {
          let Some(me) = self.me else { return (amvp[0], 0, u64::MAX / 4) };
@@ -3869,12 +3869,17 @@ index 349457edc0..4db174c0c0 100644
 +            if let Some(c) = sad_cost(v, best_cost) {
 +                (best, best_cost) = (v, c);
 +            }
++            // Nothing near fits well, so the block may move on its own.
++            let k = if on('P') { 2.0 } else if on('R') { 6.0 } else { f64::INFINITY };
++            if best_cost > k * ls * (n * n) as f64 {
++                step = 16;
++            }
 +        }
 +        while step >= 1 && best_cost > least {
              let mut moved = true;
              let mut iters = 0;
              while moved && iters < 4 {
-@@ -970,8 +1260,7 @@ impl<'a> FrameCoder<'a> {
+@@ -970,8 +1265,7 @@ impl<'a> FrameCoder<'a> {
                      if v == center {
                          continue;
                      }
@@ -3884,7 +3889,7 @@ index 349457edc0..4db174c0c0 100644
                          best_cost = c;
                          best = v;
                          moved = true;
-@@ -982,18 +1271,21 @@ impl<'a> FrameCoder<'a> {
+@@ -982,18 +1276,21 @@ impl<'a> FrameCoder<'a> {
          }
          // fractional refinement with SATD on the approximate interpolated planes
          let mut buf = vec![0u16; n * n];
@@ -3912,7 +3917,7 @@ index 349457edc0..4db174c0c0 100644
                      bc = c;
                      bq = v;
                  }
-@@ -1012,22 +1304,27 @@ impl<'a> FrameCoder<'a> {
+@@ -1012,22 +1309,27 @@ impl<'a> FrameCoder<'a> {
          let mpm = self.mpm(x, y);
          let mut buf = vec![0u16; n * n];
          let src = &self.src[0][y * self.w + x..];
@@ -3945,7 +3950,7 @@ index 349457edc0..4db174c0c0 100644
                      best = (m, c);
                  }
              }
-@@ -1038,8 +1335,7 @@ impl<'a> FrameCoder<'a> {
+@@ -1038,8 +1340,7 @@ impl<'a> FrameCoder<'a> {
                  for m in [center - d, center + d] {
                      if (2..=34).contains(&m) && !tried[m as usize] {
                          tried[m as usize] = true;
@@ -3955,7 +3960,7 @@ index 349457edc0..4db174c0c0 100644
                              best = (m as u32, c);
                          }
                      }
-@@ -1092,6 +1388,11 @@ fn scan_idx_for_mode(m: u32) -> u8 {
+@@ -1092,6 +1393,11 @@ fn scan_idx_for_mode(m: u32) -> u8 {
      }
  }
  
@@ -3967,7 +3972,7 @@ index 349457edc0..4db174c0c0 100644
  /// Approximate bits of one motion vector difference component.
  fn mvd_bits(v: i32) -> f64 {
      if v == 0 { 1.0 } else { (2 * (32 - (v.unsigned_abs()).leading_zeros()) + 1) as f64 }
-@@ -1184,8 +1485,29 @@ fn last_prefix(v: u32) -> (u32, u32, u32) {
+@@ -1184,8 +1490,29 @@ fn last_prefix(v: u32) -> (u32, u32, u32) {
      }
  }
  
@@ -3998,7 +4003,7 @@ index 349457edc0..4db174c0c0 100644
      let (xs, ys) = group;
      let (xp, yp) = pos;
      let (xc, yc) = (xs * 4 + xp, ys * 4 + yp);
-@@ -1236,9 +1558,10 @@ fn significance_context(group: (usize, usize), pos: (usize, usize), log2: u32, p
+@@ -1236,9 +1563,10 @@ fn significance_context(group: (usize, usize), pos: (usize, usize), log2: u32, p
      }
  }
  
@@ -4011,7 +4016,7 @@ index 349457edc0..4db174c0c0 100644
      let abs_at = |k: usize| at(sig[k] as usize).unsigned_abs();
      let mut ctx_set = if i == 0 || c > 0 { 0 } else { 2 };
      if *prev_g1 == Some(0) {
-@@ -1303,18 +1626,16 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
+@@ -1303,18 +1631,16 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
      let sb_w = 1usize << log2sb;
      let sb_scan = scan_order(log2sb, scan_idx);
      let pos_scan = &SCAN_4[scan_idx];
@@ -4039,7 +4044,7 @@ index 349457edc0..4db174c0c0 100644
      // Callers only code blocks with a nonzero level (coded_block_flag = 1).
      let Some((last_sb, last_pos)) = last else { return };
      let lx = sb_scan[last_sb].0 as u32 * 4 + pos_scan[last_pos].0 as u32;
-@@ -1346,8 +1667,9 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
+@@ -1346,8 +1672,9 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
          let right = if xs + 1 < sb_w { csbf[ys * 8 + xs + 1] } else { 0 };
          let below = if ys + 1 < sb_w { csbf[(ys + 1) * 8 + xs] } else { 0 };
          let mut infer_dc = false;
@@ -4050,7 +4055,7 @@ index 349457edc0..4db174c0c0 100644
              let inc = (right | below).min(1) as usize + if c > 0 { 2 } else { 0 };
              s.decision(CODED_SUB_BLOCK + inc, has as u32);
              csbf[ys * 8 + xs] = has as u8;
-@@ -1368,15 +1690,13 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
+@@ -1368,15 +1695,13 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
              15
          };
          let prev_csbf = right + (below << 1);
@@ -4069,7 +4074,7 @@ index 349457edc0..4db174c0c0 100644
                  if v {
                      sig[nsig] = p as u8;
                      nsig += 1;
-@@ -1392,22 +1712,32 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
+@@ -1392,22 +1717,32 @@ fn residual_coding<S: Sink>(s: &mut S, lv: &[i32], log2: u32, c: usize, scan_idx
          if nsig == 0 {
              continue;
          }
@@ -4109,7 +4114,7 @@ index 349457edc0..4db174c0c0 100644
  }
  
  fn satd4(src: &[u16], ss: usize, pred: &[u16], ps: usize) -> u32 {
-@@ -1435,46 +1765,74 @@ fn satd4(src: &[u16], ss: usize, pred: &[u16], ps: usize) -> u32 {
+@@ -1435,46 +1770,74 @@ fn satd4(src: &[u16], ss: usize, pred: &[u16], ps: usize) -> u32 {
      ((sum + 1) >> 1) as u32
  }
  
