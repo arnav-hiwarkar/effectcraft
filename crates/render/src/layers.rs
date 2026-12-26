@@ -2,7 +2,7 @@ use rayon::iter::IntoParallelIterator;
 use std::cell::RefCell;
 
 use effectcraft_raster::Stored;
-use effectcraft_raster::warp::{Known, Planned, Warp};
+use effectcraft_raster::warp::{Known, Later, Matte, Mixed, Placed, Planned, Warp};
 
 use super::canvas::{Canvas, Source};
 use super::frames::adaptive_samples;
@@ -686,11 +686,18 @@ impl<'a> Renderer<'a> {
             let quantize = if footprint == Region::Empty { None } else { self.pipe.levels };
             let blend = PlacementBlend { mode: layer.blend_mode, opacity, quantize };
             // (a profile times each layer's drawing)
-            let placed = (!self.has_matte(ctx, layer) && !layer.preserve_transparency && self.profile.is_none()).then(|| self.placement(ctx, layer, &st.body));
-            let later = placed.as_ref().and_then(|pl| self.later(&st, (canvas.width, canvas.height), pl, blend));
+            let size = (canvas.width, canvas.height);
+            let matte = self.has_matte(ctx, layer);
+            let placed = (!layer.preserve_transparency && self.profile.is_none()).then(|| self.placement(ctx, layer, &st.body));
+            let later = match &placed {
+                Some(pl) if matte || pl.matrices.len() > 1 => self.mixed(ctx, layer, &st, size, pl, blend).map(|mixed| Some(Later::Mixed(Box::new(mixed)))),
+                Some(pl) => self.later(&st, size, pl, blend).map(|warp| warp.map(Later::Warp)),
+                None => None,
+            };
+            let placed = placed.filter(|_| !matte);
             if let Some(warp) = later {
                 if let Some(warp) = warp {
-                    canvas.draw(*warp);
+                    canvas.draw(warp);
                 }
                 Region::Empty
             } else {
@@ -795,6 +802,35 @@ impl<'a> Renderer<'a> {
             Planned::Nothing => Some(None),
             Planned::Now(_) => None,
         }
+    }
+
+    /// A plain layer that moves while the shutter is open or has a track matte, to draw as
+    /// [`Self::later`] does. `None`: it takes whole pictures.
+    fn mixed(&self, ctx: &EvalCtx, layer: &Layer, st: &StyledLayer, size: (u32, u32), pl: &Placement, blend: PlacementBlend) -> Option<Mixed<Source>> {
+        let PlacementBlend { mode, opacity, .. } = blend;
+        let clip = self.clip.map(|c| c.to_rect());
+        let place = |buf: &Arc<Buf>, key: Option<u64>, pl: &Placement| {
+            Placed::new(size, Source(buf.clone()), || self.cache?.clear_tiles_of(key?, buf), &pl.matrices, pl.sampling, clip)
+        };
+        let placed = place(&st.body, st.key, pl)?;
+        let matte = match layer.track_matte.filter(|_| self.has_matte(ctx, layer)) {
+            None => None,
+            Some(tm) => {
+                // (a matte that is not finite spreads where it is not on the layer; a rounded one is)
+                self.pipe.levels?;
+                let matte = ctx.comp.layer(tm.layer)?;
+                let (buf, key, _) = if matte.is_active_at(ctx.time) { self.layer_buf_keyed(ctx, matte)? } else { return None };
+                let how = match tm.kind {
+                    MatteKind::Alpha => Matte::Alpha,
+                    MatteKind::AlphaInverted => Matte::AlphaInverted,
+                    MatteKind::Luma => Matte::Luma,
+                    MatteKind::LumaInverted => Matte::LumaInverted,
+                };
+                Some((place(&buf, key, &self.placement(ctx, matte, &buf))?, how, ctx.opacity(matte) as f32))
+            }
+        };
+        let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip };
+        Mixed::new(placed, matte, &opts, self.pipe.levels)
     }
 
     fn has_matte(&self, ctx: &EvalCtx, layer: &Layer) -> bool {

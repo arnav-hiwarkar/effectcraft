@@ -1883,16 +1883,26 @@ impl<'a> Renderer<'a> {
         let Some((width, height, offset)) = text::raster_window(bounds, scale, None) else { return empty() };
         let mut img = Image::new(width, height);
         let weight = 1.0 / transforms.len() as f32;
-        let mut warp = effectcraft_raster::warp::WarpSource::new(&source.img);
-        for matrix in transforms {
-            let m = effectcraft_geom::Mat3::translate(vec2(offset[0], offset[1]))
+        let place = |matrix: &effectcraft_geom::Mat3| {
+            effectcraft_geom::Mat3::translate(vec2(offset[0], offset[1]))
                 * effectcraft_geom::Mat3::scale(vec2(scale, scale))
                 * *matrix
                 * effectcraft_geom::Mat3::scale(vec2(1.0 / source.scale, 1.0 / source.scale))
-                * effectcraft_geom::Mat3::translate(vec2(-source.offset[0], -source.offset[1]));
-            match to.perspective {
-                Some((depth, _)) => accumulate_in_front(&mut img, source, &m, depth, self.sampling(layer), weight),
-                None => warp.accumulate(&mut img, &m, self.sampling(layer), weight),
+                * effectcraft_geom::Mat3::translate(vec2(-source.offset[0], -source.offset[1]))
+        };
+        let (matrices, sampling) = (transforms.iter().map(place).collect::<Vec<_>>(), self.sampling(layer));
+        let placed = (to.perspective.is_none() && matrices.len() > 1)
+            .then(|| effectcraft_raster::warp::Placed::new((width, height), &source.img, || None, &matrices, sampling, None))
+            .flatten();
+        if let Some(placed) = placed {
+            placed.draw(&mut img);
+        } else {
+            let mut warp = effectcraft_raster::warp::WarpSource::new(&source.img);
+            for m in &matrices {
+                match to.perspective {
+                    Some((depth, _)) => accumulate_in_front(&mut img, source, m, depth, sampling, weight),
+                    None => warp.accumulate(&mut img, m, sampling, weight),
+                }
             }
         }
         self.pipe.quantize(&mut img);
@@ -1925,7 +1935,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// The flattened layer buffer, its cache key and the source files it was made of.
-    fn layer_buf_keyed(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(Arc<Buf>, Option<u64>, Arc<ReadFiles>)> {
+    pub(crate) fn layer_buf_keyed(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(Arc<Buf>, Option<u64>, Arc<ReadFiles>)> {
         let st = self.styled(ctx, layer, None)?;
         if st.passes.is_empty() {
             return Some((st.body, st.key, st.files));

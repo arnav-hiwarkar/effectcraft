@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use effectcraft_effects::Buf;
-use effectcraft_raster::warp::{Warp, draw_warps, draw_warps_bytes};
+use effectcraft_raster::warp::{Later, draw_warps, draw_warps_bytes};
 use effectcraft_raster::{Image, Pack, expand_u8, quantize_px_u8};
 use rayon::prelude::*;
 
@@ -27,7 +27,7 @@ pub(crate) struct Canvas {
     /// bytes, a quarter of the size, or an image.
     px: Option<Vec<[u8; 4]>>,
     img: Option<Image>,
-    waiting: Vec<Warp<Source>>,
+    waiting: Vec<Later<Source>>,
     /// Bytes of the layers that wait.
     bytes: usize,
 }
@@ -52,7 +52,7 @@ impl Canvas {
     }
 
     /// Draw a layer on top, now or later.
-    pub fn draw(&mut self, warp: Warp<Source>) {
+    pub fn draw(&mut self, warp: Later<Source>) {
         self.bytes = self.bytes.saturating_add(warp.bytes());
         self.waiting.push(warp);
         let canvas = self.pixels().saturating_mul(size_of::<effectcraft_raster::Px>());
@@ -68,7 +68,7 @@ impl Canvas {
         if waiting.is_empty() && to.is_none() {
             return;
         }
-        if waiting.iter().all(Warp::draws_bytes) && self.img.is_none() {
+        if waiting.iter().all(Later::draws_bytes) && self.img.is_none() {
             let pixels = self.pixels();
             let px = self.px.get_or_insert_with(|| vec![[0; 4]; pixels]);
             draw_warps_bytes(px, self.width, &waiting, to);
@@ -104,7 +104,7 @@ impl Canvas {
     /// The bytes of [`Canvas::finish`]. The image need not exist for them, if all layers of an 8 bpc
     /// comp only had to be placed.
     pub fn pack(mut self, to: Pack) -> Vec<u8> {
-        let packed = self.waiting.iter().all(Warp::draws_bytes);
+        let packed = self.waiting.iter().all(Later::draws_bytes);
         if packed {
             self.use_bytes();
             self.draw_waiting(Some(to));

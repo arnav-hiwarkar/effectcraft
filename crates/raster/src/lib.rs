@@ -176,6 +176,12 @@ pub struct Image {
     pub data: Vec<Px>,
 }
 
+impl AsRef<Image> for Image {
+    fn as_ref(&self) -> &Image {
+        self
+    }
+}
+
 impl Image {
     pub fn new(width: u32, height: u32) -> Image {
         Image { width, height, data: vec![[0.0; 4]; width as usize * height as usize] }

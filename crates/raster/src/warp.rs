@@ -10,6 +10,10 @@ use rayon::prelude::*;
 use crate::over::{BLOCK, Bytes, Dot, faded, is_clear, over_bytes, over_row};
 use crate::{Image, Pack, Px, hash_noise};
 
+mod mixed;
+
+pub use mixed::{Matte, Mixed, Placed};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sampling {
     Nearest,
@@ -365,6 +369,8 @@ struct AffineRow<'a> {
     x1: usize,
     /// Columns to draw, within those.
     cols: std::ops::Range<usize>,
+    /// Column of the canvas that the rows it is given begin with.
+    left: usize,
 }
 
 /// Pure integer translation: every sample lands on a pixel centre, so all filters return the
@@ -447,7 +453,7 @@ impl AffineRow<'_> {
         let mut run = |x: usize, samples: &[Px]| {
             let Some(first) = samples.iter().position(|s| !is_clear(s)) else { return };
             let last = samples.iter().rposition(|s| !is_clear(s)).unwrap_or(first);
-            mix.run(&mut row[x + first..=x + last], &samples[first..=last], (x + first, y), self.opacity, self.levels);
+            mix.run(&mut row[x - self.left + first..=x - self.left + last], &samples[first..=last], (x + first, y), self.opacity, self.levels);
             changed.add(x + first);
             changed.add(x + last);
         };
@@ -557,7 +563,7 @@ fn affine_rows(dst: &mut Image, img: &Image, tiles: &mut Option<ClearTiles>, inv
     // Bilinear samples skip the transparent parts of the source (most of a thin shape's or a
     // glow-padded layer's buffer) without reading them.
     let clear = (sampling == Sampling::Bilinear && !is_whole_shift(inv)).then(|| &*tiles.get_or_insert_with(|| ClearTiles::new(img)));
-    let warp = AffineRow { img, clear, inv, sampling, opacity, levels, x0, x1, cols };
+    let warp = AffineRow { img, clear, inv, sampling, opacity, levels, x0, x1, cols, left: 0 };
     let empty = [usize::MAX, usize::MAX, 0, 0];
     dst.data
         .par_chunks_mut(w)
@@ -575,7 +581,7 @@ fn affine_rows(dst: &mut Image, img: &Image, tiles: &mut Option<ClearTiles>, inv
 /// cache to hold them while one warp after another goes over them.
 const BAND: usize = 16;
 
-/// A warp to draw later, with others: see [`draw_warps`].
+/// A warp to draw later: see [`Later`].
 pub struct Warp<S> {
     src: S,
     /// The source in bytes, when it is known that way too.
@@ -681,6 +687,7 @@ impl<S: AsRef<Image>> Warp<S> {
             x0: self.x.start,
             x1: self.x.end,
             cols: self.cols.clone(),
+            left: 0,
         };
         let first = self.y.start.saturating_sub(top);
         let rows = self.y.end.saturating_sub(top).saturating_sub(first);
@@ -722,16 +729,50 @@ fn bytes_row(warp: &AffineRow<'_>, bytes: &Bytes, y: usize, row: &mut [[u8; 4]])
     }
 }
 
+/// A layer to draw later, with others: see [`draw_warps`].
+pub enum Later<S> {
+    /// One placement of one picture.
+    Warp(Box<Warp<S>>),
+    /// Several placements, or one through a matte.
+    Mixed(Box<Mixed<S>>),
+}
+
+impl<S: AsRef<Image>> Later<S> {
+    /// Bytes of the pictures it keeps.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Later::Warp(warp) => warp.bytes(),
+            Later::Mixed(mixed) => mixed.bytes(),
+        }
+    }
+
+    /// Whether what it draws is rounded to bytes.
+    pub fn draws_bytes(&self) -> bool {
+        match self {
+            Later::Warp(warp) => warp.draws_bytes(),
+            Later::Mixed(mixed) => mixed.quantize() == Some(255.0),
+        }
+    }
+
+    fn band<D: Dot>(&self, top: usize, band: &mut [D], width: usize) {
+        match self {
+            Later::Warp(warp) if warp.y.start < top + BAND && top < warp.y.end => warp.band(top, band, width),
+            Later::Mixed(mixed) if mixed.touches(top..top + BAND) => mixed.band(top, band, width),
+            _ => {}
+        }
+    }
+}
+
 /// Draws `warps`, planned for `dst`'s size, one over the other. The result is that of drawing each
 /// of them on all of `dst` in turn; but a row is finished before the next ones are begun, so `dst`
 /// goes through memory once instead of once for each warp.
-pub fn draw_warps<S: AsRef<Image> + Sync>(dst: &mut Image, warps: &[Warp<S>]) {
+pub fn draw_warps<S: AsRef<Image> + Sync>(dst: &mut Image, warps: &[Later<S>]) {
     draw_bands(&mut dst.data, dst.width as usize, warps, |_| ());
 }
 
 /// [`draw_warps`] on a canvas of bytes, `width` to a row, for warps that all draw them
-/// ([`Warp::draws_bytes`]). With `to`, the canvas becomes the bytes of the image it was.
-pub fn draw_warps_bytes<S: AsRef<Image> + Sync>(dst: &mut [[u8; 4]], width: u32, warps: &[Warp<S>], to: Option<Pack>) {
+/// ([`Later::draws_bytes`]). With `to`, the canvas becomes the bytes of the image it was.
+pub fn draw_warps_bytes<S: AsRef<Image> + Sync>(dst: &mut [[u8; 4]], width: u32, warps: &[Later<S>], to: Option<Pack>) {
     draw_bands(dst, width as usize, warps, |band| {
         if let Some(to) = to {
             to.convert(band);
@@ -739,13 +780,13 @@ pub fn draw_warps_bytes<S: AsRef<Image> + Sync>(dst: &mut [[u8; 4]], width: u32,
     });
 }
 
-fn draw_bands<D: Dot, S: AsRef<Image> + Sync>(dst: &mut [D], width: usize, warps: &[Warp<S>], done: impl Fn(&mut [D]) + Sync) {
+fn draw_bands<D: Dot, S: AsRef<Image> + Sync>(dst: &mut [D], width: usize, warps: &[Later<S>], done: impl Fn(&mut [D]) + Sync) {
     if width == 0 {
         return;
     }
     dst.par_chunks_mut(width * BAND).enumerate().for_each(|(i, band)| {
         let top = i * BAND;
-        for warp in warps.iter().filter(|warp| warp.y.start < top + BAND && top < warp.y.end) {
+        for warp in warps {
             warp.band(top, band, width);
         }
         done(band);
@@ -1134,7 +1175,7 @@ mod tests {
             composite_warp_changed(&mut want, src, m, opts, *quantize);
             let seen = || tiles.iter().find(|t| t.size == (src.width, src.height)).cloned();
             match Warp::plan((160, 110), Borrowed(src), Known { bytes: || None, clear: seen }, m, opts, *quantize) {
-                Planned::Later(warp) => later.push(*warp),
+                Planned::Later(warp) => later.push(Later::Warp(warp)),
                 Planned::Nothing => assert!(m.0[0][2] > 1e3),
                 Planned::Now(_) => panic!("an affine warp can wait"),
             }
@@ -1182,7 +1223,7 @@ mod tests {
             let Planned::Later(warp) = Warp::plan((160, 110), Borrowed(src), Known { bytes: || bytes, clear: || None }, m, opts, Some(255.0)) else {
                 panic!("it can wait")
             };
-            later.push(*warp);
+            later.push(Later::Warp(warp));
         }
         let mut got = vec![[0; 4]; 160 * 110];
         draw_warps_bytes(&mut got, 160, &later[..3], None);
