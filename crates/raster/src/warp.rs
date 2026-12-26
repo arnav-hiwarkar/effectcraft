@@ -169,6 +169,9 @@ pub(crate) fn bilerp(a: Px, b: Px, c: Px, d: Px, tx: f32, ty: f32) -> Px {
 
 /// Side of the square source tiles of [`ClearTiles`].
 const TILE: usize = 16;
+/// Side of the larger squares, of whole tiles, that are looked at together: most of a thin ring's
+/// picture is far from what it shows.
+const WIDE: usize = 128;
 
 /// Which `TILE`×`TILE` source tiles are fully transparent, the one-pixel apron to their right
 /// and below included: the four taps of a bilinear sample whose top-left tap lies in such a
@@ -179,6 +182,8 @@ pub struct ClearTiles {
     cols: usize,
     /// [`UNSEEN`] until a sample lands in the tile, then [`CLEAR`] or [`DRAWN`].
     tiles: Vec<AtomicU8>,
+    /// The same of the [`WIDE`] squares with a clear tile that was seen.
+    wide: Vec<AtomicU8>,
 }
 
 const UNSEEN: u8 = 0;
@@ -187,13 +192,14 @@ const DRAWN: u8 = 2;
 
 impl ClearTiles {
     pub fn new(img: &Image) -> ClearTiles {
-        let (cols, rows) = ((img.width as usize).div_ceil(TILE), (img.height as usize).div_ceil(TILE));
-        ClearTiles { size: (img.width, img.height), cols, tiles: (0..cols * rows).map(|_| AtomicU8::new(UNSEEN)).collect() }
+        let count = |side: usize| (img.width as usize).div_ceil(side) * (img.height as usize).div_ceil(side);
+        let unseen = |n: usize| (0..n).map(|_| AtomicU8::new(UNSEEN)).collect();
+        ClearTiles { size: (img.width, img.height), cols: (img.width as usize).div_ceil(TILE), tiles: unseen(count(TILE)), wide: unseen(count(WIDE)) }
     }
 
     /// The bytes it takes.
     pub fn size(&self) -> usize {
-        self.tiles.len()
+        self.tiles.len() + self.wide.len()
     }
 
     /// Whether the tile of `img` (always the same one) that has pixel (`x`, `y`) is clear.
@@ -207,6 +213,25 @@ impl ClearTiles {
         }
     }
 
+    /// The side of a clear square around a pixel in a clear tile.
+    #[inline(always)]
+    fn clear_side(&self, img: &Image, x: usize, y: usize) -> usize {
+        let Some(wide) = self.wide.get(y / WIDE * (img.width as usize).div_ceil(WIDE) + x / WIDE) else { return TILE };
+        let clear = match wide.load(Ordering::Relaxed) {
+            UNSEEN => self.look_wide(img, x / WIDE, y / WIDE, wide),
+            state => state == CLEAR,
+        };
+        if clear { WIDE } else { TILE }
+    }
+
+    #[cold]
+    fn look_wide(&self, img: &Image, wx: usize, wy: usize, wide: &AtomicU8) -> bool {
+        let part = |i: usize, size: u32| (i * WIDE..((i + 1) * WIDE).min(size as usize)).step_by(TILE);
+        let clear = part(wy, img.height).all(|y| part(wx, img.width).all(|x| self.is_clear(img, x, y)));
+        wide.store(if clear { CLEAR } else { DRAWN }, Ordering::Relaxed);
+        clear
+    }
+
     #[cold]
     fn look(img: &Image, tx: usize, ty: usize, tile: &AtomicU8) -> bool {
         let (w, h) = (img.width as usize, img.height as usize);
@@ -217,35 +242,45 @@ impl ClearTiles {
     }
 }
 
-/// How many of the `max` samples after the one with top-left tap `(x, y)` have theirs in the
-/// same tile (or fewer, never more). `at(n)`: where sample `n` after it is, before its floor;
-/// `step`: the distance from one sample to the next.
-fn same_tile(size: (u32, u32), (x, y): (usize, usize), step: Vec2, max: usize, at: impl Fn(usize) -> Vec2) -> usize {
-    let start = at(0);
-    let room = |tap: usize, size: u32, p: f64, step: f64| {
-        let first = tap / TILE * TILE;
-        // (the last pixel is no top-left tap)
-        let edge = if step > 0.0 { (first + TILE).min(size as usize - 1) } else { first } as f64;
-        if step == 0.0 { f64::INFINITY } else { ((edge - p) / step).ceil() - 1.0 }
-    };
-    let n = room(x, size.0, start.x, step.x).min(room(y, size.1, start.y, step.y)).clamp(0.0, max as f64) as usize;
-    // Positions only grow or only shrink along a row, so where the last one is in the tile the
-    // ones before it are too, however they were rounded.
-    let end = at(n);
-    let inside = |p: f64, tap: usize, size: u32| p >= 0.0 && p as usize / TILE == tap / TILE && p as usize + 1 < size as usize;
-    if inside(end.x, x, size.0) && inside(end.y, y, size.1) { n } else { 0 }
+/// A run of samples along a row of the source.
+struct Steps {
+    /// From one sample to the next, and one over that.
+    step: Vec2,
+    inv: Vec2,
 }
 
-/// A bilinear sample: its colour, or the top-left tap of one whose taps are all in a clear tile.
-enum Tap {
-    Color(Px),
-    Clear(usize, usize),
+impl Steps {
+    /// How many of the `max` samples after the one with top-left tap `(x, y)` have theirs in the
+    /// same square of `side` (or fewer, never more). `at(n)`: where sample `n` after it is, before
+    /// its floor.
+    #[inline(always)]
+    fn same_square(&self, size: (u32, u32), (x, y): (usize, usize), side: usize, max: usize, at: impl Fn(usize) -> Vec2) -> usize {
+        let start = at(0);
+        let room = |tap: usize, size: u32, p: f64, step: f64, inv: f64| {
+            if step == 0.0 {
+                return max;
+            }
+            let first = tap / side * side;
+            // (the last pixel is no top-left tap)
+            let edge = if step > 0.0 { (first + side).min(size as usize - 1) } else { first };
+            let n = (edge as f64 - p) * inv;
+            // (one that lands on the edge is in the next square)
+            let whole = n as usize;
+            if whole as f64 == n { whole.saturating_sub(1) } else { whole }
+        };
+        let n = room(x, size.0, start.x, self.step.x, self.inv.x).min(room(y, size.1, start.y, self.step.y, self.inv.y)).min(max);
+        // Positions only grow or only shrink along a row, so where the last one is in the square the
+        // ones before it are too, however they were rounded.
+        let end = at(n);
+        let inside = |p: f64, tap: usize, size: u32| p >= 0.0 && p as usize / side == tap / side && p as usize + 1 < size as usize;
+        if inside(end.x, x, size.0) && inside(end.y, y, size.1) { n } else { 0 }
+    }
 }
 
-/// Bilinear sample with an unchecked interior fast path; [`Tap::Clear`] when every interior tap
-/// is in a [`ClearTiles`] tile (the sample would have zero alpha).
+/// Bilinear sample with an unchecked interior fast path; `None` when every interior tap is in a
+/// [`ClearTiles`] tile (the sample would have zero alpha).
 #[inline(always)]
-fn sample_bilinear_fast(img: &Image, clear: &ClearTiles, x: f64, y: f64) -> Tap {
+fn sample_bilinear_fast(img: &Image, clear: &ClearTiles, x: f64, y: f64) -> Option<Px> {
     let fx = x - 0.5;
     let fy = y - 0.5;
     let (w, h) = (img.width as usize, img.height as usize);
@@ -254,17 +289,17 @@ fn sample_bilinear_fast(img: &Image, clear: &ClearTiles, x: f64, y: f64) -> Tap 
         let (xi, yi) = (fx as usize, fy as usize);
         if xi + 1 < w && yi + 1 < h {
             if clear.is_clear(img, xi, yi) {
-                return Tap::Clear(xi, yi);
+                return None;
             }
             let tx = (fx - xi as f64) as f32;
             let ty = (fy - yi as f64) as f32;
             let i = yi * w + xi;
             let row0 = &img.data[i..i + 2];
             let row1 = &img.data[i + w..i + w + 2];
-            return Tap::Color(bilerp(row0[0], row0[1], row1[0], row1[1], tx, ty));
+            return Some(bilerp(row0[0], row0[1], row1[0], row1[1], tx, ty));
         }
     }
-    Tap::Color(img.sample_bilinear(x, y))
+    Some(img.sample_bilinear(x, y))
 }
 
 /// Index range `[lo, hi)` of `i` in `0..n` for which `p0 + i·s` may lie in `[min, max]`
@@ -433,48 +468,82 @@ impl AffineRow<'_> {
             return changed;
         }
         let (mut at, hi) = self.visible(y);
+        let line = self.line(y);
         while at < hi {
-            let n = RUN.min(hi - at);
+            if let Some(next) = line.after_clear(at, hi) {
+                at = next;
+                continue;
+            }
             let mut samples = [[0.0; 4]; RUN];
-            let next = self.sample(y, at, hi, &mut samples[..n]);
+            let n = line.sample(at, &mut samples[..RUN.min(hi - at)]);
             run(self.x0 + at, &samples[..n]);
-            at = next;
+            at += n.max(1);
         }
         changed
     }
 
-    /// The samples from column `at` (counted from `x0`) of row `y` on; the next column that may
-    /// have a visible one. Clear ones are left as they are.
-    #[inline(always)]
-    fn sample(&self, y: usize, at: usize, hi: usize, samples: &mut [Px]) -> usize {
-        let AffineRow { img, clear, sampling, .. } = *self;
-        let (m, p0) = (self.inv.0, self.start(y));
+    fn line(&self, y: usize) -> Line<'_> {
+        let m = self.inv.0;
         let step = vec2(m[0][0], m[1][0]);
+        Line { img: self.img, clear: self.clear, sampling: self.sampling, start: self.start(y), steps: Steps { step, inv: vec2(1.0 / step.x, 1.0 / step.y) } }
+    }
+}
+
+/// Where a row of the destination falls on the source.
+struct Line<'a> {
+    img: &'a Image,
+    clear: Option<&'a ClearTiles>,
+    sampling: Sampling,
+    start: Vec2,
+    steps: Steps,
+}
+
+impl Line<'_> {
+    /// Where sample `i` is.
+    #[inline(always)]
+    fn place(&self, i: usize) -> Vec2 {
+        vec2(self.start.x + self.steps.step.x * i as f64, self.start.y + self.steps.step.y * i as f64)
+    }
+
+    /// If sample `at` is in a clear tile: the next one, before `hi`, that may not be.
+    #[inline(always)]
+    fn after_clear(&self, at: usize, hi: usize) -> Option<usize> {
+        let clear = self.clear?;
+        let tap = |n: usize| self.place(at + n) - vec2(0.5, 0.5);
+        let (p, size) = (tap(0), (self.img.width, self.img.height));
+        if !(p.x >= 0.0 && p.y >= 0.0) {
+            return None;
+        }
+        let (x, y) = (p.x as usize, p.y as usize);
+        if x + 1 >= size.0 as usize || y + 1 >= size.1 as usize || !clear.is_clear(self.img, x, y) {
+            return None;
+        }
+        let side = clear.clear_side(self.img, x, y);
+        Some(at + 1 + self.steps.same_square(size, (x, y), side, hi - at - 1, tap))
+    }
+
+    /// The samples from `at` on, up to one in a clear tile; how many. Those off the source are left
+    /// as they are.
+    #[inline(always)]
+    fn sample(&self, at: usize, samples: &mut [Px]) -> usize {
+        let img = self.img;
         let (iw, ih) = (img.width as f64, img.height as f64);
-        let place = |i: usize| vec2(p0.x + step.x * i as f64, p0.y + step.y * i as f64);
-        let mut next = at;
-        while next < at + samples.len() {
-            let i = next;
-            next += 1;
-            let p = place(i);
+        for (i, to) in samples.iter_mut().enumerate() {
+            let p = self.place(at + i);
             if p.x < -1.0 || p.y < -1.0 || p.x > iw + 1.0 || p.y > ih + 1.0 {
                 continue;
             }
-            samples[i - at] = match (sampling, clear) {
+            *to = match (self.sampling, self.clear) {
                 (Sampling::Nearest, _) => img.get(p.x.floor() as i64, p.y.floor() as i64),
                 (Sampling::Bilinear, Some(clear)) => match sample_bilinear_fast(img, clear, p.x, p.y) {
-                    Tap::Color(s) => s,
-                    Tap::Clear(tx, ty) => {
-                        let tap = |n: usize| place(i + n) - vec2(0.5, 0.5);
-                        next += same_tile((img.width, img.height), (tx, ty), step, hi - next, tap);
-                        continue;
-                    }
+                    Some(s) => s,
+                    None => return i,
                 },
                 (Sampling::Bilinear, None) => img.sample_bilinear(p.x, p.y),
                 (Sampling::Bicubic, _) => img.sample_bicubic(p.x, p.y),
             };
         }
-        next
+        samples.len()
     }
 }
 
@@ -1001,6 +1070,26 @@ mod tests {
             }
         }
         assert!(skipped > 100 * 70, "the ring's empty middle is skipped: {skipped}");
+    }
+
+    /// Large clear squares are stepped over without losing what lies around them, whichever way the
+    /// rows run across the source.
+    #[test]
+    fn a_thin_ring_is_drawn_whole_around_its_large_clear_middle() {
+        let src = sparse_image(420, 390);
+        for (angle, scale) in [(0.0, 1.0), (31.0, 1.0), (90.0, 1.0), (180.0, 0.9), (-77.0, 1.7)] {
+            let centre = vec2(210.0, 195.0);
+            let m = Mat3::translate(centre + vec2(0.5, 0.25))
+                * Mat3::rotate_deg(angle)
+                * Mat3::scale(vec2(scale, scale))
+                * Mat3::translate(vec2(-centre.x, -centre.y));
+            let (mut got, mut want) = (Image::new(420, 390), Image::new(420, 390));
+            composite_warp(&mut got, &src, &m, &WarpOpts::default());
+            composite_warp_reference(&mut want, &src, &m, &WarpOpts::default());
+            let differ = got.data.iter().zip(&want.data).position(|(a, b)| (0..4).any(|c| (a[c] - b[c]).abs() > 1e-4));
+            assert_eq!(differ, None, "turned {angle}, scaled {scale}");
+            assert!(want.data.iter().any(|p| p[3] > 0.5));
+        }
     }
 
     /// Warps drawn together leave the bits they leave one after the other.
