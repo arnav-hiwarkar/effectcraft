@@ -1,0 +1,46 @@
+name: Repeat
+on: { push: { branches: ['10wh/bench-repeat'] } }
+permissions: { contents: write }
+concurrency: { group: bench-repeat, cancel-in-progress: true }
+defaults: { run: { shell: 'bash -eo pipefail {0}' } }
+jobs:
+  build:
+    strategy: { fail-fast: false, matrix: { include: [{ name: base, ref: 10wh/all-main }, { name: repeat, ref: 10wh/repeat }] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ matrix.ref }}', fetch-depth: 0 }
+      - run: git log -1 --format='%h %s'; sudo apt-get update -q; sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: bench-${{ matrix.name }}-${{ github.sha }}
+          restore-keys: |
+            bench-${{ matrix.name }}-
+            bench-
+      - run: |
+          mkdir /tmp/lib && cd /tmp/lib && git init -q && git remote add origin https://github.com/storytold/craft-libs
+          git fetch -q --depth 1 origin a754ce614e68eaa6f767c8ede383085666f89264 && git checkout -q FETCH_HEAD
+          git apply "$GITHUB_WORKSPACE/patches/craft-libs-all.patch"
+          mkdir -p ~/.cargo && echo 'paths = ["/tmp/lib/crates/video"]' >> ~/.cargo/config.toml
+      - run: cargo build --release -p effectcraft-cli && cp target/release/effectcraft-cli cli-${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with: { name: 'cli-${{ matrix.name }}', path: 'cli-${{ matrix.name }}' }
+  bench:
+    needs: build
+    strategy: { fail-fast: false, matrix: { part: [demo, title, moving] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env: { BENCH: '${{ github.workspace }}/b', GH_TOKEN: '${{ github.token }}' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: b, merge-multiple: true }
+      - run: sudo apt-get update -q && sudo apt-get install -qy ffmpeg libfontconfig1 libasound2t64
+      - run: chmod +x b/cli-*; mkdir -p b/proj b/out; nproc; python3 bench/repeat.py ${{ matrix.part }} 2>&1 | tee results.txt
+      - run: bash bench/publish.sh repeat-${{ matrix.part }} results.txt
+        if: always()
