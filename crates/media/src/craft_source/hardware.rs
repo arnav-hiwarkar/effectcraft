@@ -203,6 +203,9 @@ fn picture(codec: Codec, mut data: &[u8], sync: bool) -> bool {
 #[derive(Clone, Copy)]
 enum Transfer {
     Full,
+    // Synchronous VAAPI can discard device preroll without asking for
+    // prediction or decoding into the next independent GOP.
+    SingleGopSurface,
     Surface,
     PooledSurface,
     SequentialSurface,
@@ -236,16 +239,17 @@ impl Batch {
         }
         let (download, max_keep, max_bytes) = match transfer {
             Transfer::Full => (start, INITIAL_FRAMES, WINDOW_LIMIT),
-            Transfer::Surface | Transfer::PooledSurface => (target, INITIAL_FRAMES, WINDOW_LIMIT),
+            Transfer::SingleGopSurface | Transfer::Surface | Transfer::PooledSurface => (target, INITIAL_FRAMES, WINDOW_LIMIT),
             Transfer::SequentialSurface => (target, u64::BITS as usize, 4 * WINDOW_LIMIT),
         };
         let keep = slots.min(max_keep).min(room.min(max_bytes) / format.bytes());
         let limit = (target + keep).min(start + MAX_FRAMES).min(download + OUTPUT_LIMIT / format.bytes()).min(track.samples.len());
+        let single_gop = matches!(transfer, Transfer::Full | Transfer::SingleGopSurface);
         let mut bytes = 0;
         let mut end = start;
         while end < limit {
             let sample = &track.samples[end];
-            if (matches!(transfer, Transfer::Full) && sample.is_sync && end != start) || sample.size as usize > INPUT_LIMIT - bytes {
+            if (single_gop && sample.is_sync && end != start) || sample.size as usize > INPUT_LIMIT - bytes {
                 break;
             }
             bytes += sample.size as usize;
@@ -393,6 +397,8 @@ impl Route {
             self.mac_transfer(target, install.pool)
         } else if install.pool {
             Transfer::PooledSurface
+        } else if install.api == "vaapi" {
+            Transfer::SingleGopSurface
         } else {
             Transfer::Full
         };
@@ -472,6 +478,31 @@ mod tests {
         let reordered = generated_h264_movie(12, 12, 2);
         let file = isobmff::open(reordered.bytes.as_ref()).unwrap();
         assert!(!regular(&file.tracks[0]));
+    }
+
+    #[test]
+    fn synchronous_surface_seek_charges_only_the_suffix_and_stops_at_the_next_idr() {
+        let movie = generated_h264_movie(64, 60, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let next = track.samples.iter().enumerate().skip(1).find(|(_, sample)| sample.is_sync).unwrap().0;
+        let target = next - 2;
+        for ten in [false, true] {
+            let format = Format { width: 3840, height: 2160, codec: Codec::Hevc, ten };
+            let bytes = format.bytes();
+            let plan = |room, slots| Batch::plan(format, track, target, room, slots, Transfer::SingleGopSurface);
+            assert!(Batch::plan(format, track, target, WINDOW_LIMIT, 16, Transfer::Full).is_none());
+            let run = plan(WINDOW_LIMIT, 16).unwrap();
+            assert_eq!(run.start, track.sync_sample_before(target));
+            assert!(run.start < run.download);
+            assert_eq!(run.download, target);
+            assert_eq!(run.end, next);
+            assert!(plan(bytes - 1, 16).is_none());
+            assert!(plan(WINDOW_LIMIT, 0).is_none());
+            let one = plan(WINDOW_LIMIT, 1).unwrap();
+            assert_eq!(one.end - one.download, 1);
+            assert!(one.end - one.start > super::OUTPUT_LIMIT / bytes);
+        }
     }
 
     #[test]

@@ -214,6 +214,15 @@ impl Key {
         self.bytes(&[0xff]);
     }
 
+    fn image(&mut self, buf: &Buf) {
+        self.u64(buf.img.width as u64);
+        self.u64(buf.img.height as u64);
+        self.bytes(bytemuck::cast_slice(&buf.img.data));
+        self.f64(buf.offset[0]);
+        self.f64(buf.offset[1]);
+        self.f64(buf.scale);
+    }
+
     pub fn finish(&self) -> u128 {
         ((self.0.finish() as u128) << 64) | self.1.finish() as u128
     }
@@ -221,15 +230,11 @@ impl Key {
 
 /// Key of a GPU effect chain on `buf`: the input pixels and geometry, the bit depth, and every
 /// step's effect, parameters (sorted) and context.
-pub(crate) fn chain_key(chain: &[FxStep], buf: &Buf, levels: Option<f32>) -> u128 {
+pub(crate) fn chain_key(chain: &[FxStep], buf: &Buf, levels: Option<f32>, original_input: bool) -> u128 {
     let mut k = Key::new(1);
-    k.u64(buf.img.width as u64);
-    k.u64(buf.img.height as u64);
-    k.bytes(bytemuck::cast_slice(&buf.img.data));
-    k.f64(buf.offset[0]);
-    k.f64(buf.offset[1]);
-    k.f64(buf.scale);
+    k.image(buf);
     k.debug(&levels);
+    let mut previous_original: Option<&Buf> = None;
     for s in chain {
         let c = &s.ctx;
         k.bytes(s.spec.id.as_bytes());
@@ -247,6 +252,23 @@ pub(crate) fn chain_key(chain: &[FxStep], buf: &Buf, levels: Option<f32>) -> u12
         let e = &c.env;
         k.debug(&e.masks);
         k.u64(e.host.is_some() as u64);
+        // A CPU step can erase all evidence of the original from the current
+        // pixels. Include the auxiliary image once even if several steps use it.
+        if s.spec.id == "ec.channel.cccomposite" {
+            if original_input {
+                k.u64(1);
+            } else if let Some(source) = e.host.and_then(|host| host.original()) {
+                if previous_original.is_some_and(|last| std::ptr::eq(last, source)) {
+                    k.u64(2);
+                } else {
+                    k.u64(3);
+                    k.image(source);
+                    previous_original = Some(source);
+                }
+            } else {
+                k.u64(0);
+            }
+        }
         k.f64(e.comp_time);
         k.f64(e.frame_rate);
         k.u64(e.effect_index as u64);
@@ -261,6 +283,41 @@ pub(crate) fn chain_key(chain: &[FxStep], buf: &Buf, levels: Option<f32>) -> u12
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resumed_composite_readback_depends_on_the_original_pixels_and_grid() {
+        use effectcraft_effects::{EffectCtx, EffectEnv, EffectHost, LayerPixels, Params};
+        use effectcraft_raster::Image;
+
+        struct Host(Buf);
+        impl EffectHost for Host {
+            fn original(&self) -> Option<&Buf> {
+                Some(&self.0)
+            }
+            fn layer(&self, _: u64, _: bool) -> Option<LayerPixels> {
+                None
+            }
+            fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+                None
+            }
+        }
+        let current = Buf { img: Image::new(1, 1), offset: [0.0; 2], scale: 1.0 };
+        let params = Params::default();
+        let key = |host: &Host| {
+            let env = EffectEnv { host: Some(host), effect_index: 1, ..Default::default() };
+            let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [1.0; 2], seed: 0, adjustment: false, env };
+            let step = FxStep { spec: effectcraft_effects::find("ec.channel.cccomposite").unwrap(), ctx };
+            chain_key(&[step], &current, None, false)
+        };
+        let d = Arc::new(Deferred::default());
+        let mut host = Host(current.clone());
+        host.0.img.data[0] = [1.0; 4];
+        d.start(key(&host), 1, 1, [0.0; 2], 1.0)(Some(vec![0; 16]));
+        assert!(matches!(d.lookup(key(&Host(host.0.clone()))), Lookup::Ready(Some(_))));
+        host.0.offset[0] += 1.0;
+        assert!(matches!(d.lookup(key(&host)), Lookup::Absent));
+        assert!(matches!(d.lookup(key(&Host(current.clone()))), Lookup::Absent));
+    }
 
     struct WakeCount(std::sync::atomic::AtomicUsize);
     impl std::task::Wake for WakeCount {

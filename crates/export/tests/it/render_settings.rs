@@ -1487,3 +1487,51 @@ fn memory_pressure_reduces_batch_size_without_changing_video_or_audio() {
         assert!(data == expected, "{:?} changed when rendering one frame at a time", output.format);
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn strict_mp4_copies_share_the_native_compositor_but_respect_active_overflow() {
+    use effectcraft_export::export_av1_copies;
+    use effectcraft_render::passes::block_on;
+
+    let root = tempfile::tempdir().unwrap();
+    let (mut project, comp) = project(FrameRate::new(25, 1), |_, _| {});
+    project.settings.gpu_acceleration = true;
+    let gpu = GreenAccel::default();
+    let room = Room { overflow: root.path().join("overflow"), full: AtomicBool::new(true) };
+    let output = OutputModule::for_format(OutputFormat::Av1);
+    let copy = root.path().join("copy.mp4");
+    let targets = [(&output, copy.to_str().unwrap())];
+    let run = |name: &str, storage_overflow: bool| {
+        let path = root.path().join(name);
+        let settings = RenderSettings { storage_overflow, ..custom(0.0, 0.4) };
+        let job = Job {
+            project: &project,
+            footage: &NoFootage,
+            expr: None,
+            accel: Some(&gpu),
+            comp,
+            settings: &settings,
+            output: &output,
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions {
+                storage: Some(&room),
+                overflow: vec![room.overflow.to_string_lossy().into_owned()],
+                strict_footage: true,
+                ..Default::default()
+            },
+        };
+        block_on(export_av1_copies(&job, &targets, &mut |_| true)).unwrap()
+    };
+    let (redirected, declined) = run("redirect.mp4", true);
+    assert!(declined.is_empty() && std::path::Path::new(&redirected.path).starts_with(&room.overflow));
+    let single = gpu.frames.swap(0, Ordering::SeqCst);
+    assert!(single > 0);
+    let (leader, mut stages) = run("leader.mp4", false);
+    assert!(!copy.exists());
+    stages.pop().unwrap().publish(None).unwrap();
+    assert_eq!(gpu.frames.load(Ordering::SeqCst), single);
+    assert!(std::fs::read(copy).unwrap() == std::fs::read(leader.path).unwrap());
+}

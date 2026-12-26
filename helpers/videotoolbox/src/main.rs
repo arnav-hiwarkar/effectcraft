@@ -89,11 +89,11 @@ mod helper {
         fn report(&self, mode: Launch, reply: &mut Value) -> Result<(), String> {
             if let Target::QualityPermille(q) = self.config.target {
                 reply["vt_quality_permille"] = json!(q);
-                if matches!(mode, Launch::Exact(..)) {
-                    reply["vt_quality_f64_bits"] = json!(self.encoder.quality_readback(q)?);
-                    reply["vt_average_bps"] = json!(0);
-                    reply["hardware"] = json!(self.encoder.uses_hardware());
-                }
+            }
+            if let Some(q) = mode.exact_quality() {
+                reply["vt_quality_f64_bits"] = json!(self.encoder.quality_readback(q)?);
+                reply["vt_average_bps"] = json!(0);
+                reply["hardware"] = json!(self.encoder.uses_hardware());
             }
             let mut receipt = self.config.receipt();
             if let Some(guard) = self.guard {
@@ -187,7 +187,7 @@ mod helper {
                     }
                     let frame = if op == "encode.flush" { None } else { Some(number(&request, "frame")?) };
                     let done = match frame {
-                        Some(frame) => encode(job, file, frame, &request).map(|packets| (packets, None)),
+                        Some(frame) => encode(job, file, frame, &request, mode).map(|packets| (packets, None)),
                         None => flush(job, file, &request, mode).map(|(packets, reply)| (packets, Some(reply))),
                     };
                     match done {
@@ -234,7 +234,7 @@ mod helper {
                 Launch::Legacy(_) => ([64, 64], [MAX_SIDE, MAX_SIDE]),
                 Launch::Exact(..) => (size, size),
             };
-            match trial_record(probe, queue) {
+            match trial_record(probe, queue, mode) {
                 Ok(record) => {
                     offered.verified(probe, queue, record);
                     encode.push(json!({
@@ -290,7 +290,7 @@ mod helper {
             checked.push(Slot { input, out });
         }
         let slots = checked;
-        let record = offered.open_record(config, || trial_record(config, queue)).map_err(unsupported)?;
+        let record = offered.open_record(config, || trial_record(config, queue, mode)).map_err(unsupported)?;
         let encoder = VtEncoder::new(config, queue).map_err(unsupported)?;
         // Launch::open already binds the rate mode and size to this probe.
         let surface_offered = offered.offered(config.codec);
@@ -299,7 +299,7 @@ mod helper {
 
     // Only advertise a profile after a real hardware frame at the selected
     // depth. The disposable session cannot consume a live frame or timestamp.
-    fn trial_record(config: VtConfig, queue: Queue) -> Result<Vec<u8>, String> {
+    fn trial_record(config: VtConfig, queue: Queue, mode: Launch) -> Result<Vec<u8>, String> {
         let mut trial = VtEncoder::new(config, queue)?;
         let mut packets = trial.encode(0, Input::Planar(Picture::from(config).grey()))?;
         packets.extend(trial.flush()?);
@@ -307,6 +307,11 @@ mod helper {
             return Err("VideoToolbox trial did not return one initial IDR at time zero".into());
         }
         trial.confirm()?;
+        // Only cache or advertise an exact quality probe after verifying
+        // that the encoder did not switch rate modes during its first IDR.
+        if let Some(q) = mode.exact_quality() {
+            trial.quality_readback(q)?;
+        }
         record(config.codec, trial.parameter_sets())
     }
 
@@ -317,12 +322,13 @@ mod helper {
         let control = Queue::parse(None)?;
         let queue = Queue::parse(Some("8"))?;
         for codec in VtCodec::ALL {
-            let config = Launch::Legacy(None).probe(codec).unwrap();
-            if let Err(reason) = trial_record(config, control) {
+            let mode = Launch::Legacy(None);
+            let config = mode.probe(codec).unwrap();
+            if let Err(reason) = trial_record(config, control, mode) {
                 eprintln!("{codec:?} hardware control unavailable: {reason}");
                 continue;
             }
-            let announced = trial_record(config, queue)?;
+            let announced = trial_record(config, queue, mode)?;
             let mut encoder = VtEncoder::new(config, queue)?;
             let mut packets = Vec::new();
             let picture = Picture::from(config);
@@ -378,7 +384,7 @@ mod helper {
         Ok(out)
     }
 
-    fn encode(job: &mut Job, file: &mut File, frame: u64, r: &Value) -> Result<Vec<Value>, Refusal> {
+    fn encode(job: &mut Job, file: &mut File, frame: u64, r: &Value, mode: Launch) -> Result<Vec<Value>, Refusal> {
         let slot = usize::try_from(number(r, "slot").map_err(encoder_error)?)
             .ok()
             .and_then(|i| job.slots.get(i))
@@ -387,8 +393,13 @@ mod helper {
         let picture = Picture::from(job.config);
         let input = picture.input(r, slot.input.offset, file, job.surface_offered).map_err(encoder_error)?;
         let packets = job.encoder.encode(frame, input).map_err(encoder_error)?;
-        if frame == 0 && record(job.config.codec, job.encoder.parameter_sets()).map_err(encoder_error)? != job.record {
-            return Err(encoder_error("the first frame came with another codec configuration than announced"));
+        if frame == 0 {
+            if record(job.config.codec, job.encoder.parameter_sets()).map_err(encoder_error)? != job.record {
+                return Err(encoder_error("the first frame came with another codec configuration than announced"));
+            }
+            if let Some(q) = mode.exact_quality() {
+                job.encoder.quality_readback(q).map_err(encoder_error)?;
+            }
         }
         job.ready.extend(packets);
         let written = write(job, file, slot.out)?;
@@ -409,7 +420,7 @@ mod helper {
             guard.validate(job.frames, job.video_bytes).map_err(encoder_error)?;
         }
         let mut reply = json!({"op": "encode.flushed", "job": job.id, "vt_frames": job.frames, "vt_video_bytes": job.video_bytes});
-        if job.config.max_frame_qp.is_some() || matches!((mode, job.config.target), (Launch::Exact(..), Target::QualityPermille(_))) {
+        if job.config.max_frame_qp.is_some() || mode.exact_quality().is_some() {
             job.encoder.confirm().map_err(encoder_error)?;
             job.report(mode, &mut reply).map_err(encoder_error)?;
         }

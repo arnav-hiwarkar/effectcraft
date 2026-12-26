@@ -28,6 +28,8 @@ use crate::pipeline::{Beside, Stage};
 use crate::{Cx, ExportError, OutputModule, Report, Result, State, io, wants_audio_for};
 
 pub(crate) mod cluster;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod pcm;
 mod vp9;
 use cluster::{Packet, write_clusters};
 
@@ -268,6 +270,38 @@ fn opus_ns(samples: usize) -> u32 {
     ((samples as u64 * 1_000_000_000 + rate / 2) / rate) as u32
 }
 
+/// Shared by a single ladder admission group. Capture only the first
+/// four-second-or-shorter chunk. At very low video rates later chunks
+/// still take the ordinary bounded path, with the original mix boundaries.
+#[derive(Default)]
+pub(crate) struct OpusMix {
+    first: Option<(Tick, Vec<f32>)>,
+}
+
+impl OpusMix {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn fits_parallel_group(&self) -> bool {
+        self.first.as_ref().is_some_and(|(_, samples)| !samples.is_empty() && samples.len() <= 2 * OPUS_RATE as usize)
+    }
+
+    fn append(&mut self, job: &Cx, start: Tick, frames: usize, channels: u8, dst: &mut Vec<f32>) {
+        let (at, stereo) = self.first.get_or_insert_with(|| (start, crate::encode::mix_channels(job, start, frames, OPUS_RATE, 2)));
+        if *at != start || stereo.len() != frames * 2 {
+            dst.extend(crate::encode::mix_channels(job, start, frames, OPUS_RATE, channels));
+        } else {
+            Self::append_stereo(stereo, channels, dst);
+        }
+    }
+
+    fn append_stereo(stereo: &[f32], channels: u8, dst: &mut Vec<f32>) {
+        if channels == 1 {
+            dst.extend(crate::encode::mono(stereo));
+        } else {
+            dst.extend_from_slice(stereo);
+        }
+    }
+}
+
 pub(crate) struct OpusTrack {
     enc: Option<opus::Encoder>,
     cursor: i64,
@@ -302,9 +336,54 @@ impl OpusTrack {
         video.max(audio)
     }
 
-    pub(crate) fn until(&mut self, job: &Cx, until: Tick, finish: bool, mut push: impl FnMut(i64, Vec<u8>, u32)) -> Result<()> {
+    pub(crate) fn until(&mut self, job: &Cx, until: Tick, finish: bool, push: impl FnMut(i64, Vec<u8>, u32)) -> Result<()> {
+        self.until_mixed(job, until, finish, None, push)
+    }
+
+    fn boundary(&self, until: Tick, finish: bool) -> i64 {
+        if finish { self.end } else { until.to_units_floor(i64::from(OPUS_RATE)).min(self.end) }
+    }
+
+    /// A silent leader supplies no PCM. Mix the first audible follower's
+    /// interval once, before workers borrow it, without advancing any track.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn seed_mix(&self, job: &Cx, until: Tick, finish: bool, mix: &mut OpusMix) {
+        if mix.first.is_some() || !self.enabled() {
+            return;
+        }
+        let Some(n) = self.boundary(until, finish).checked_sub(self.cursor) else { return };
+        if (1..=i64::from(OPUS_RATE)).contains(&n) {
+            let start = Tick::from_units(self.cursor, i64::from(OPUS_RATE));
+            mix.first = Some((start, crate::encode::mix_channels(job, start, n as usize, OPUS_RATE, 2)));
+        }
+    }
+
+    /// Workers only see immutable, complete PCM. Decline before touching
+    /// history on a different interval, a slow frame or an empty last mix.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn encode_shared(&mut self, mix: &OpusMix, until: Tick, finish: bool, mut push: impl FnMut(i64, Vec<u8>, u32)) -> Option<Result<()>> {
+        let (start, stereo) = mix.first.as_ref()?;
+        let channels = self.enc.as_ref()?.channels();
+        let end = self.boundary(until, finish);
+        let frames = end.checked_sub(self.cursor)?;
+        if !mix.fits_parallel_group() || stereo.len() as i64 != frames.checked_mul(2)? || *start != Tick::from_units(self.cursor, i64::from(OPUS_RATE)) {
+            return None;
+        }
+        OpusMix::append_stereo(stereo, channels, &mut self.pcm);
+        self.cursor = end;
+        Some(self.encode_ready(finish, &mut push))
+    }
+
+    pub(crate) fn until_mixed(
+        &mut self,
+        job: &Cx,
+        until: Tick,
+        finish: bool,
+        mut shared: Option<&mut OpusMix>,
+        mut push: impl FnMut(i64, Vec<u8>, u32),
+    ) -> Result<()> {
         let Some(channels) = self.enc.as_ref().map(|enc| enc.channels()) else { return Ok(()) };
-        let end = if finish { self.end } else { until.to_units_floor(i64::from(OPUS_RATE)).min(self.end) };
+        let end = self.boundary(until, finish);
         loop {
             if job.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Err(ExportError::Cancelled);
@@ -313,7 +392,11 @@ impl OpusTrack {
             if end > self.cursor {
                 let n = (end - self.cursor).min(4 * i64::from(OPUS_RATE));
                 let start = Tick::from_units(self.cursor, i64::from(OPUS_RATE));
-                self.pcm.extend(crate::encode::mix_channels(job, start, n as usize, OPUS_RATE, channels));
+                if let Some(mix) = shared.take() {
+                    mix.append(job, start, n as usize, channels, &mut self.pcm);
+                } else {
+                    self.pcm.extend(crate::encode::mix_channels(job, start, n as usize, OPUS_RATE, channels));
+                }
                 self.cursor += n;
             }
             let done = self.cursor >= end;
@@ -480,6 +563,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     let plan = StreamPlan::vp9(&cfg, alpha, total);
     let stream = Stream::new(job, comp, plan, || format!("{codes:?}{cfg:?}"));
     let mut runs = Runs::new(stream.as_ref(), total, 1);
+    runs.repeat(gops.encoders().len());
     let mut i = 0;
     let mut pixels = Vec::new();
     while i < total {
@@ -569,6 +653,13 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
 
 // audio-only outputs
 
+/// Owned by the queue job. Only the normal audio writer advances the clock.
+pub(crate) trait PcmOutputs {
+    fn open(&mut self, job: &Cx, comp: &Comp, samples: u64, total: u64);
+    fn encode(&mut self, job: &Cx, start: Tick, frames: usize, rate: u32) -> Result<Vec<u8>>;
+    fn finish(&mut self);
+}
+
 fn bytes_per_sample(fmt: AudioFormat) -> u16 {
     match fmt {
         AudioFormat::S16 => 2,
@@ -614,7 +705,7 @@ fn audio_header(aiff: bool, channels: u16, sr: u32, fmt: AudioFormat, frames: u6
 
 /// WAV or AIFF: the comp's audio over the render span (Audio Output: sample rate, mono/stereo,
 /// 16/24-bit integer or 32-bit float; plain AIFF has no float, so 32-bit float is AIFF-C `fl32`).
-pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> Result<Report> {
+pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State, mut batch: Option<&mut dyn PcmOutputs>) -> Result<Report> {
     let sr = job.output.audio_sample_rate.clamp(8_000, 192_000);
     let channels = if job.output.audio_channels == 1 { 1u16 } else { 2 };
     let fmt = job.output.audio_format;
@@ -649,6 +740,9 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
     };
     let mut write = |bytes: &[u8]| job.timed(Stage::Write, || writer.write_all(bytes).map_err(io));
     write(&header)?;
+    if let Some(outputs) = &mut batch {
+        job.timed(Stage::Write, || outputs.open(job, comp, frames, st.total));
+    }
     // Mix in one-second blocks, reporting progress in frames.
     let mut done = 0u64;
     let mut reported = 0u64;
@@ -657,7 +751,11 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
         let sample = start + done as i64;
         let t = Tick::from_units(sample, i64::from(sr));
         let t = if t.to_units_floor(i64::from(sr)) < sample { Tick(t.0.saturating_add(1)) } else { t };
-        let pcm = job.timed(Stage::Audio, || pcm_bytes(&mix(job, t, k as usize, sr), fmt, aiff));
+        let pcm = if let Some(outputs) = &mut batch {
+            outputs.encode(job, t, k as usize, sr)?
+        } else {
+            job.timed(Stage::Audio, || pcm_bytes(&mix(job, t, k as usize, sr), fmt, aiff))
+        };
         write(&pcm)?;
         done += k;
         let now = (u128::from(done) * u128::from(st.total) / u128::from(frames)) as u64;
@@ -673,6 +771,9 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
         write(&[0])?;
     }
     let bytes = job.timed(Stage::Write, || {
+        if let Some(outputs) = batch {
+            outputs.finish();
+        }
         if let Some(file) = file {
             file.finish()
         } else {
@@ -687,6 +788,39 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn declined_ladder_mix_does_not_advance_opus_history() {
+        use effectcraft_project::render_queue::OutputFormat;
+
+        let tick = |n: i64| Tick::from_units(n, i64::from(OPUS_RATE));
+        let frame = opus::Encoder::FRAME_SIZE as i64;
+        let start = 17;
+        let split = start + frame + 13;
+        let end = split + frame;
+        let mut output = OutputModule::for_format(OutputFormat::WebM);
+        output.audio_channels = 2;
+        let make = || OpusTrack { enc: Some(opus_encoder(&output).unwrap()), cursor: start, end, pcm: vec![], packets: 0 };
+        let mut shared = make();
+        let mut direct = make();
+        let mut got = Vec::new();
+        let mut expected = Vec::new();
+        for (from, to, last) in [(start, split, false), (split, end, true)] {
+            let stereo: Vec<_> = (from..to).flat_map(|i| [(i % 31) as f32 / 32.0, -(i % 17) as f32 / 32.0]).collect();
+            direct.pcm.extend_from_slice(&stereo);
+            direct.encode_ready(last, &mut |ms, data, trim| expected.push((ms, data, trim))).unwrap();
+
+            let mut mix = OpusMix { first: Some((tick(from - 1), stereo)) };
+            let mut collect = |ms, data, trim| got.push((ms, data, trim));
+            assert!(shared.encode_shared(&mix, tick(to), last, &mut collect).is_none());
+            mix.first.as_mut().unwrap().0 = tick(from);
+            assert!(shared.encode_shared(&mix, tick(to - 1), false, &mut collect).is_none());
+            shared.encode_shared(&mix, tick(to), last, &mut collect).unwrap().unwrap();
+        }
+        assert!(expected.last().is_some_and(|p| p.2 > 0));
+        assert_eq!(got, expected);
+    }
 
     #[test]
     fn opus_tail_survives_a_cluster_boundary_and_an_empty_last_mix() {
