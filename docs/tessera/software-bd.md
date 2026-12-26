@@ -77,7 +77,9 @@ The binary lives in the standalone `helpers/software` package. Supply one
 headerless TSV on stdin. Commit and SHA-256 fields use full lowercase hex.
 
 ```text
-software-bd aom-av1 HEAD MANIFEST_SHA256 < av1.tsv
+software-bd aom-av1 HEAD RT8_MANIFEST_SHA256 < rt8.tsv
+software-bd aom-av1-rt10 HEAD RT10_MANIFEST_SHA256 < rt10.tsv
+software-bd aom-av1-good6 HEAD GOOD6_MANIFEST_SHA256 < good6.tsv
 software-bd kvazaar HEAD MANIFEST_SHA256 < hevc.tsv
 ```
 
@@ -87,7 +89,12 @@ Each positive row has 16 tab-separated fields in this order.
 head  manifest_sha256  scene  case_sha256  encoder  verified  kbps  video_bytes  psnr_y  psnr_u  psnr_v  us1  us2  us3  us4  us5
 ```
 
-Use `craft-av1` and `aom-av1` together, or `craft-hevc` and `kvazaar`.
+Use `craft-av1` and exactly one libaom recipe per report, or `craft-hevc` and `kvazaar`.
+The helper ID must match the selected recipe, including refusals. Run the
+three AV1 comparisons on the same pinned executable and common cases.
+Never choose the fastest recipe separately at each rate. A build can
+reject a setting or apply a different speed internally. Confirm effective
+settings separately before marking any row verified.
 Times are integer microseconds for whole exports. Negative rows contain
 only the first six fields, with the selected helper in field five and
 `declined` in field six. Every case needs its own digest. A positive case
@@ -99,7 +106,11 @@ For each scene and each of Y, U and V, order each encoder's points by
 requested kbps. Require strictly increasing actual bytes and PSNR. Flat,
 infinite, non-monotone and undersampled curves hold. Plan enough sweep
 points for at least four on **each** side inside the common quality range.
-A small overlap can still be unrepresentative. Inspect the printed dB
+For AV1, the two target kbps lists must also match within each scene and
+the common interval must cover at least half of each encoder’s measured
+PSNR span per plane. This conservative screen rejects four points crowded
+into a tail. It cannot detect points omitted from both sides. Check the
+planned sweep against both reports and inspect the printed dB
 intervals against the intended delivery range.
 
 Integrate shape-preserving cubic Hermite curves for log video bytes and log
@@ -178,3 +189,32 @@ helpers/software/Cargo.toml --bin software-bd`, then run
 small frames and compares the point against direct PSNR arithmetic,
 libvmaf JSON and separate per-frame SSIMULACRA2 calls. The incomplete
 single-point experiment must hold.
+
+## Pinned all-intra HEVC proxies
+
+For Linux proxy jobs with every frame independently seekable, select
+`--video-helper kvazaar-intra@sha256:HEX=/absolute/path/to/kvazaar`
+with `--keyint 1` and a bitrate. Supply the full hex SHA-256 of a trusted
+8-bit [Kvazaar 2.3.2](https://github.com/ultravideo/kvazaar/tree/v2.3.2)
+installation. The executable stays external. Its [BSD-3-Clause
+license](https://github.com/ultravideo/kvazaar/blob/v2.3.2/LICENSE) does
+not settle HEVC patent rights. This experiment changes encoded pixels and
+bytes. Delivery recipes keep their presets.
+
+The helper requests ultrafast, closed groups, repeated parameter sets,
+a worker limit and no encoder PSNR pass. With multiple workers and pictures
+it permits one extra picture in flight. The trial uses the first one or two
+synthetic pictures and the same overlap policy. A predicted access unit,
+missing sets at an IDR or a change from the trial sets fails the job.
+As with the other routes, verify the chosen provider in the receipt.
+
+Run `software-bd kvazaar-intra HEAD MANIFEST_SHA256` on the promotion TSV
+above. Use route IDs `craft-hevc-intra` and `kvazaar-intra` exclusively.
+Both exports must request a key interval of one and pass an independent
+seek and decode comparison at **every** picture. Record the actual encoder,
+key interval and probe evidence in the manifest. These remain producer
+attestations. The gate holds mismatched target ladders and kills any
+scene or plane above +10% BD-rate even when faster. The zero-regression
+and 3× promotion criteria still apply. Use the quality-only mode separately
+for the same two routes. A 10× claim needs measured cold whole-export
+results, including the trial, for each claimed regime.
