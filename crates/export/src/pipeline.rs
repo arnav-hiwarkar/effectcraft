@@ -644,6 +644,8 @@ pub(crate) struct Cx<'a> {
     pub(crate) splice_replay: bool,
     sparse_tiles: bool,
     clip_crop: bool,
+    /// The compact Main10 writer for an admitted matte crop only.
+    matte_main10: bool,
     cpu_sink: bool,
     gpu_fused_resize: bool,
     gpu_planar_resize: bool,
@@ -821,7 +823,10 @@ impl<'a> Cx<'a> {
         for r in [crate::JobRenderer::Gpu, crate::JobRenderer::Cpu] {
             caches.of(r).set_gate(job.accel.and_then(|a| a.miss_gate()));
         }
-        let cx = Cx {
+        let matte_crop = job.output.crop.enabled
+            && project.comp(job.comp).is_some_and(|c| c.layers.iter().any(|l| l.track_matte.is_some() || l.preserve_transparency));
+        let sink = std::env::var_os("EFFECTCRAFT_TESSERA_SINK");
+        let mut cx = Cx {
             sequence_overlap: Default::default(),
             sequence_repeats: Default::default(),
             matte_hits: Default::default(),
@@ -848,7 +853,8 @@ impl<'a> Cx<'a> {
             free: Default::default(),
             gop_holds: Default::default(),
             sparse_tiles: crate::switch::Exact::Tiles.on(),
-            clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.on(),
+            clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.on_by_default(matte_crop),
+            matte_main10: false,
             retained_gop_picture: Mutex::default(),
             card_movers: Default::default(),
             av1_displays: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_AV1_HOLDS").is_ok_and(|v| v == "1")).then(Default::default),
@@ -858,7 +864,7 @@ impl<'a> Cx<'a> {
             exact_holds: crate::switch::Exact::Holds.on(),
             gpu_planar_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_PLANAR_RESIZE").is_ok_and(|v| v == "1"),
             gpu_fused_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_FUSED_RESIZE").is_ok_and(|v| v == "1"),
-            cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
+            cpu_sink: !cfg!(target_arch = "wasm32") && sink.as_deref().is_some_and(|v| v == "1"),
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
@@ -887,6 +893,13 @@ impl<'a> Cx<'a> {
                 crate::kept::Kept::new(job).map_or_else(Default::default, std::sync::OnceLock::from)
             },
         };
+        // Prove locality against the job after its render overrides. Do not
+        // turn on the general row sink or admit nonlocal jobs by default.
+        if matte_crop && cx.clip_crop {
+            let admitted = cx.clip_output(&mut cx.renderer_on(crate::JobRenderer::Cpu)).is_some();
+            cx.clip_crop = admitted;
+            cx.matte_main10 = admitted && sink.is_none() && (!job.output.resize.enabled || job.output.resize.quality == ResizeQuality::High);
+        }
         if let Some(c) = cx.fixed_choice(std::env::var(RENDERER_ENV).ok().as_deref()) {
             cx.decide(c);
         }
@@ -2808,7 +2821,7 @@ impl<'a> Cx<'a> {
     /// Admit only a settled CPU job. Leave Auto measurements, deferred passes,
     /// per-frame render timings and non-RGB channel policies on the original path.
     fn use_cpu_sink(&self, channels: Channels, input: Input) -> bool {
-        self.cpu_sink
+        (self.cpu_sink || (self.matte_main10 && self.clip_crop && matches!(input, Input::Main10 { .. })))
             && channels == Channels::Rgb
             && self.frame_times.is_none()
             && !self.deferred()

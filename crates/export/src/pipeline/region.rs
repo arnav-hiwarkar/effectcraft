@@ -510,3 +510,52 @@ fn clipped_output_refuses_an_unsafe_hidden_provider_or_broken_matte_link() {
         assert!(matches!(block_on(cx.render_sample(cx.comp().unwrap(), 3, crate::JobRenderer::Cpu)), Sample::Full(_)));
     }
 }
+
+#[test]
+fn native_matte_movie_and_reordered_gops_honor_the_job_crop_policy() {
+    use effectcraft_project::render_queue::CodecProfile;
+
+    let (mut project, id) = matte_artwork();
+    project.settings.bit_depth = BitDepth::Bpc16;
+    let settings = RenderSettings { field_render: FieldRender::LowerFirst, ..Default::default() };
+    let crop = Crop { enabled: true, top: 13, left: -1, right: 56, bottom: 39, ..Default::default() };
+    let mut output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+    output.codec.profile = CodecProfile::Main10;
+    let mut job = job(&project, id, &settings, &output);
+    job.options.strict_footage = true;
+    let cx = Cx::new(&job);
+    let comp = cx.comp().unwrap();
+    let (w, h) = output.output_size(comp, &settings);
+    let size = (Channels::Rgb, w, h);
+    let input = Input::Main10 { share_with_gop: false };
+    // Leave the subject's switches untouched, including in a control run
+    // that explicitly opts out. Do not change process state across tests.
+    let enabled = |name| std::env::var_os(name).map(|v| v == "1");
+    let native = !cfg!(target_arch = "wasm32");
+    let clipped = native && enabled("EFFECTCRAFT_TESSERA_CROP").or_else(|| enabled("EFFECTCRAFT_TESSERA")).unwrap_or(true);
+    let sample = block_on(cx.render_sample(comp, 3, crate::JobRenderer::Cpu));
+    assert_eq!(matches!(sample, Sample::Cropped { .. }), clipped);
+    assert_eq!(cx.use_cpu_sink(Channels::Rgb, input), native && enabled("EFFECTCRAFT_TESSERA_SINK").unwrap_or(clipped));
+    assert!(!cx.use_cpu_sink(Channels::Rgba, input));
+
+    let mut full = Cx::new(&job);
+    full.clip_crop = false;
+    let reference = |k| {
+        let img = full.frame(full.comp().unwrap(), k);
+        let picture = input.pack(&full, comp, &img, Channels::Rgb, w, h);
+        let Frame420::Bits10(p) = picture.planes(10, w, h).unwrap().into_owned() else { panic!("lost depth") };
+        p
+    };
+    let movie = block_on(cx.movie_frames(comp, vec![2, 3, 4], &Held::new(), size, input));
+    assert_eq!(movie.len(), 3);
+    for (actual, k) in movie.iter().zip([2, 3, 4]) {
+        assert_eq!(actual.planes(10, w, h).unwrap().as_ref(), &Frame420::Bits10(reference(k)));
+    }
+    let shared = Input::Main10 { share_with_gop: true };
+    let gop = block_on(cx.gop_frames(comp, vec![4, 2, 3], size, shared, false));
+    assert_eq!(gop.len(), 3);
+    for (actual, k) in gop.iter().zip([4, 2, 3]) {
+        let Pixels::Hevc10(p) = actual else { panic!("lost shared planes") };
+        assert_eq!(p.as_ref(), &reference(k));
+    }
+}

@@ -1,6 +1,18 @@
 # One switch for the exact features
 
-**Unmeasured. No speed claim.** Off by default.
+**Unmeasured. No speed claim.** Most features are off by default.
+
+Native CPU exports automatically try a small output crop for generated
+artwork with a track matte or Preserve Transparency. The crop must cover
+at most a quarter of the render grid. The renderer checks hidden providers
+and declines nonlocal stacks. Eligible deep Main10 movies and GOPs can
+pack these windows directly after CPU selection, including high-quality
+resizes. Per-frame timing retains ordinary packing.
+
+Set `EFFECTCRAFT_TESSERA_CROP=0` to force full composition or
+`EFFECTCRAFT_TESSERA_SINK=0` to keep the crop and force ordinary packing.
+An explicit `EFFECTCRAFT_TESSERA=0` disables automatic crops unless the
+feature switch overrides it. Other artwork still requires crop opt-in.
 
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
 file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,
