@@ -3169,6 +3169,7 @@ dependencies = [
  "craft-time",
  "effectcraft-color",
  "effectcraft-effects",
+ "effectcraft-export",
  "effectcraft-geom",
  "effectcraft-keyframe",
  "effectcraft-project",

@@ -527,6 +527,50 @@ mod accel_tests {
         }
     }
 
+    /// A whole export of an encoder that takes planes reads back 1.5 bytes a pixel, 3 at 10 bits
+    /// (12.4 and 24.9 MB at 4K): one frame that comes back as RGBA f32 (16 bytes) breaks the bound.
+    #[test]
+    fn packed_exports_read_back_only_their_planes() {
+        use effectcraft_export::render_queue::{CodecProfile, OutputFormat, OutputModule, RenderSettings, TimeSpan};
+        let Some(g) = crate::tests::gpu() else { return };
+        let (w, h, frames) = (128, 64, 20);
+        let mut s = scene(w, h);
+        let rate = FrameRate::FPS_30;
+        let comp = s.p.comp_mut(s.cid).expect("the comp");
+        comp.duration = rate.tick_of(frames);
+        // Pictures that change during and after the first batch.
+        comp.layers[0].in_point = rate.tick_of(3);
+        comp.layers[1].in_point = rate.tick_of(18);
+        s.p.settings.gpu_acceleration = true;
+        let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+        for (format, profile, bytes) in
+            [(OutputFormat::H264, CodecProfile::Main, 3), (OutputFormat::Hevc, CodecProfile::Main, 3), (OutputFormat::Hevc, CodecProfile::Main10, 6)]
+        {
+            let mut output = OutputModule::for_format(format);
+            output.codec.profile = profile;
+            let renderer = std::sync::Mutex::new(Some(Backend::Gpu));
+            let job = effectcraft_export::Job {
+                project: &s.p,
+                footage: &Pattern,
+                expr: None,
+                accel: Some(g),
+                comp: s.cid,
+                settings: &settings,
+                output: &output,
+                path: "/out/packed.mp4",
+                sink: Some(&|_, _| ()),
+                nested_switches: true,
+                options: effectcraft_export::JobOptions { renderer: Some(&renderer), ..Default::default() },
+            };
+            let before = g.context().transfer_stats();
+            effectcraft_export::export(&job, &mut |_| true).expect("export");
+            let after = g.context().transfer_stats();
+            let (pictures, read) = (after.readbacks - before.readbacks, after.readback_bytes - before.readback_bytes);
+            assert!((1..=frames as u64).contains(&pictures), "{format:?} {profile:?}: {pictures} readbacks");
+            assert!(2 * read <= bytes * pictures * u64::from(w * h), "{format:?} {profile:?}: {read} bytes in {pictures} readbacks");
+        }
+    }
+
     #[test]
     fn comp_frame_yuv420_falls_back_when_pipeline_init_failed() {
         let Some(_) = crate::tests::gpu() else { return };
