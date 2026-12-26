@@ -141,10 +141,50 @@ pub(crate) fn image_period(job: &Cx<'_>, comp: &Comp, total: u64, mut room: usiz
     running(job).then_some(period)
 }
 
+/// Compare a complete group against the first group. Slot ids are local
+/// to one proof, so both sides of each comparison must be in that call.
+fn certified_prefix(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: usize) -> Option<Vec<Hit>> {
+    let k = u64::from(keyint);
+    if !job.exact_holds || k == 0 || k > MAX_SEED.min(total / 2) || total > MAX_FRAMES
+        || !running(job) || job.settings.frame_count(comp) != total
+        || job.options.staged_timeline || !std::ptr::eq(job.comp()?, comp)
+        || !job.options.strict_footage || job.frame_times.is_some() || job.kept.is_some()
+        || job.choice()?.renderer != crate::JobRenderer::Cpu
+    {
+        return None;
+    }
+    let started = web_time::Instant::now();
+    let mut hits = storage::<Hit>((total / k - 1) as usize, &mut room)?;
+    let mut pair = [0_u64; 64];
+    'group: for group in 1..total / k {
+        let at = group * k;
+        for offset in (0..k).step_by(32) {
+            if !running(job) || started.elapsed() >= std::time::Duration::from_millis(50) {
+                break 'group;
+            }
+            let count = (k - offset).min(32) as usize;
+            for i in 0..count {
+                pair[i] = offset + i as u64;
+                pair[count + i] = at + pair[i];
+            }
+            let Some(batch) = crate::cert::ExactBatch::new(job.job, None, &pair[..2 * count]) else {
+                break 'group;
+            };
+            if batch.slots.len() != 2 * count || batch.slots[..count] != batch.slots[count..] {
+                break 'group;
+            }
+        }
+        hits.push(Hit { at, source: 0, captured: k as usize });
+    }
+    (running(job) && !hits.is_empty()).then_some(hits)
+}
+
 /// An ordered list of complete groups to replay. Gaps (including any short tail)
 /// are made normally. No entry can name a picture in a future fresh run.
 pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: bool, mut room: usize) -> Option<Vec<Hit>> {
-    let k = eligible_interval(job, comp, total, keyint)?;
+    let Some(k) = eligible_interval(job, comp, total, keyint) else {
+        return if splice { certified_prefix(job, comp, total, keyint, room) } else { None };
+    };
     let mut hits = storage::<Hit>((total / k) as usize, &mut room)?;
     if splice {
         // Compare entire groups, frame-major then layer-major, including inactive layers.
@@ -220,6 +260,34 @@ mod tests {
     use effectcraft_project::{Project, Solid, build};
     use effectcraft_render::NoFootage;
     use effectcraft_time::FrameRate;
+
+    #[test]
+    fn an_interior_pulse_ends_shape_replay_before_the_changed_group() {
+        let rate = FrameRate::FPS_25;
+        let mut project = Project::default();
+        let mut comp = Comp::new(32, 16, rate, rate.tick_of(11));
+        let mut layer = build::layer(&mut project, &comp, "Card", LayerSource::Shape, (32, 16), None);
+        let ids = &mut build::Ids(&mut project.next_id);
+        let contents = layer.props.sub_mut("contents").unwrap();
+        contents.children.push(build::shape_rect(ids, [13.0, 7.0], [0.0; 2], 0.0).into());
+        contents.children.push(build::shape_fill(ids, [1.0, 0.0, 0.0, 1.0]).into());
+        layer.props.prop_mut("transform/opacity").unwrap().keys = [(6, 100.0), (7, 0.0), (8, 100.0)]
+            .into_iter().map(|(i, v)| Keyframe::new(rate.tick_of(i), Value::Scalar(v))).collect();
+        comp.layers.push(layer);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let job = crate::Job {
+            project: &project, footage: &NoFootage, expr: None, accel: None, comp: id,
+            settings: &RenderSettings::default(), output: &OutputModule::for_format(OutputFormat::Hevc),
+            path: "card.mp4", sink: None, nested_switches: true,
+            options: crate::JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let mut cx = Cx::new(&job);
+        cx.exact_holds = true;
+        let comp = cx.comp().unwrap();
+        let hits = plan(&cx, comp, 11, 3, true, 1 << 20).unwrap();
+        assert_eq!(hits.iter().map(|hit| hit.at).collect::<Vec<_>>(), [3]);
+        assert!(plan(&cx, comp, 11, 3, false, 1 << 20).is_none());
+    }
 
     #[test]
     fn shuffled_hits_use_fresh_offsets_and_compare_interior_frames_and_activation() {

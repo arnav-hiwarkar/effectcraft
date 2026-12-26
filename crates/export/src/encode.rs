@@ -1210,7 +1210,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         && (1..=i64::from(u32::MAX)).contains(&rate.den)
         && u16::try_from(w).is_ok()
         && u16::try_from(h).is_ok()
-        && !wants_audio(job)
+        && (splice || !wants_audio(job))
         && stream.is_none()
         && job.options.kept.is_none()
         && job.options.hardware.is_none()
@@ -1385,6 +1385,9 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                         }
                         job.timed(Stage::Write, || write_video(&mut mux, std::slice::from_ref(packet), i + 1, &mut capture))?;
                         i += 1;
+                        // Sound is never replayed. Use the same destination
+                        // boundaries as fresh pictures, including the final tail.
+                        audio_after(&mut mux, i, &mut cursor)?;
                         st.advance(1)?;
                     }
                     log::debug!(target: "effectcraft_export", "Replayed closed HEVC group {start}..{i} from this export");
