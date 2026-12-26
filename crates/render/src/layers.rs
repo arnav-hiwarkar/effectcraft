@@ -1293,18 +1293,24 @@ impl<'a> Renderer<'a> {
         let prepared = if let Some((m, kind)) = track
             && layer.switches.adjustment
             && !layer.blend_mode.is_stencil()
-            && self.clip.is_none()
+            // Only the pointwise path intersects every write with the
+            // clip, including the implicit unit exterior of an inverse.
+            && (self.clip.is_none() || (!layer.is_3d() && cache::pointwise(layer)))
             && layer.masks().is_none_or(|masks| masks.children.is_empty())
-            && !self.blurred(ctx, layer)
             && let Some(grid) = self.solid_grid(layer)
         {
             let window = SourceWindow { size: [grid.width, grid.height], offset: [0.0; 2], scale: grid.scale };
-            let matrix = self.window_matrix(ctx, layer, window);
-            if matrix.0[2] == [0.0, 0.0, 1.0] && covers_canvas(&matrix, window.size, size) {
+            // A stationary solid has a single placement even with its
+            // shutter enabled. Never substitute a centre pose for a sum.
+            let placement = self.window_placement(ctx, layer, window);
+            if let [matrix] = placement.matrices.as_slice()
+                && matrix.0[2] == [0.0, 0.0, 1.0]
+                && covers_canvas(matrix, window.size, size)
+            {
                 let landing = self.matte_landing(ctx, m, size);
                 return Some(Coverage::on_white(landing, kind, size));
             }
-            Some(Placement { matrices: vec![matrix], sampling: self.sampling(layer), seed: layer.id.0 as u32 })
+            Some(placement)
         } else {
             None
         };

@@ -1297,7 +1297,7 @@ fn a_layer_out_of_sight_is_left_out_unless_its_effects_or_motion_reach_the_frame
     }
 }
 
-/// A full-canvas clip forces an independently placed white adjustment foot.
+/// An inert mask forces an independently placed white adjustment foot.
 /// Compare it with the compact inverse, including rows wholly above/below
 /// the stored pixels and the first unmasked pixel to the right.
 #[test]
@@ -1314,9 +1314,11 @@ fn inverted_adjustment_patch_keeps_both_opaque_margins_without_a_canvas_allocati
     let mut spatial = point.clone();
     add_effect_200(&mut p, &mut point, "ec.channel.invert", &[]);
     add_effect_200(&mut p, &mut spatial, "ec.blur.gaussian", &[("blurriness", Value::Scalar(4.0))]);
+    let inert = build::mask(&mut Ids(&mut p.next_id), "Mask", ShapePath::rect([4.0, 6.0], 2.0, 3.0), MaskMode::None, [0; 3]);
+    p.comp_mut(cid).unwrap().enable_motion_blur = true;
     p.comp_mut(cid).unwrap().layers.extend([provider, point.clone()]);
-    let compact = Renderer::new(&p, &NoFootage, Default::default());
-    let full = Renderer { clip: Some(crate::color::PxRect { x0: 0, y0: 0, x1: 200, y1: 100 }), ..Renderer::new(&p, &NoFootage, Default::default()) };
+    let compact = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let full = Renderer { clip: Some(crate::color::PxRect { x0: 0, y0: 0, x1: 200, y1: 100 }), ..compact };
     let mut backdrop = crate::Image::new(200, 100);
     for (i, p) in backdrop.data.iter_mut().enumerate() {
         let v = (i * 73 % 1024) as f32 / 1023.0;
@@ -1327,8 +1329,11 @@ fn inverted_adjustment_patch_keeps_both_opaque_margins_without_a_canvas_allocati
         for kind in [MatteKind::AlphaInverted, MatteKind::LumaInverted] {
             for layer in [&mut point, &mut spatial] {
                 layer.track_matte = Some(TrackMatte { layer: id, kind });
+                layer.switches.motion_blur = true;
+                let mut reference = layer.clone();
+                reference.props.sub_mut("masks").unwrap().children.push(inert.clone().into());
                 let sparse = compact.make_adjustment_matte(&ctx, layer, (200, 100)).unwrap();
-                let dense = full.make_adjustment_matte(&ctx, layer, (200, 100)).unwrap();
+                let dense = full.make_adjustment_matte(&ctx, &reference, (200, 100)).unwrap();
                 assert_eq!(dense.image.data.len(), backdrop.data.len());
                 assert!(sparse.image.data.capacity() < dense.image.data.len() / 10);
                 assert_eq!(sparse.image.is_empty(), time != Tick::ZERO);
@@ -1336,7 +1341,8 @@ fn inverted_adjustment_patch_keeps_both_opaque_margins_without_a_canvas_allocati
                     layer.blend_mode = mode;
                     let (mut actual, mut expected) = (backdrop.clone(), backdrop.clone());
                     compact.draw_layer(&ctx, layer, &mut actual, false);
-                    full.draw_layer(&ctx, layer, &mut expected, false);
+                    reference.blend_mode = mode;
+                    full.draw_layer(&ctx, &reference, &mut expected, false);
                     assert_ne!(expected, backdrop);
                     assert!(
                         actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
