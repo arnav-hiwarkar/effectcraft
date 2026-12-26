@@ -49,3 +49,30 @@ a flattened alpha ramp, native 10-bit gradients and 4K. The smaller frame
 is even but needs macroblock padding. Odd 4:2:0 dimensions must fail.
 The pan is synthetic. Real camera footage, heavy effect graphs, alpha
 transport and the actual app demo still need separate export runs.
+
+## Exact held slices
+
+Apply [h264-holds.patch](h264-holds.patch) after the motion patch. Use the
+motion-only build as the additional control to isolate this change.
+
+A whole P slice qualifies when all its coded source samples equal list
+zero's reconstructed prediction at zero displacement. For B slices both
+references must match. This includes chroma and the macroblock crop
+extension. Equal consecutive source images alone prove nothing after
+lossy coding. A failed check leaves the normal path untouched.
+
+At a slice start the P skip predictor is zero. In spatial B direct mode
+the first block uses both lists with zero vectors. Subsequent blocks see
+only unavailable or identical zero-motion neighbours. Co-located zeroing
+cannot change those vectors. The current unweighted predictors therefore
+give zero residual at any picture or adaptive QP. This argument depends
+on the pinned encoder's reference policy, spatial direct mode and
+independent slice boundaries. Recheck it if any of those change.
+
+The shortcut still codes every CABAC skip and termination bin or the
+CAVLC skip run. It fills the reconstructed band and macroblock records,
+retains the slice QP and accounts for every block. With identical lists,
+zero vectors and no coefficients, internal deblocking strengths are zero.
+Rate control, picture timing, reference identities and drain still advance
+normally. Reject on a stream, metadata or reconstruction mismatch,
+including one chroma change or a B frame between different references.

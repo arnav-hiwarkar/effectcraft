@@ -1,0 +1,163 @@
+diff --git a/crates/video/src/h264/encode/mod.rs b/crates/video/src/h264/encode/mod.rs
+index 1a97613ec985a3a7d009ed2bdc7db41fe3fff79e..bad987327520bcbe71789e49f36c3c0066f395b2 100644
+--- a/crates/video/src/h264/encode/mod.rs
++++ b/crates/video/src/h264/encode/mod.rs
+@@ -1134,7 +1134,9 @@ impl<P: Pixel> Core<P> {
+             let cs = jobs_stride_c(mbw);
+             let run = |(pi, k, r0, r1, y, u, v, m): Task<P>| -> (usize, usize, SliceOut) {
+                 let out = SliceEnc::new(&fencs[pi], Band { y: &mut *y, u: &mut *u, v: &mut *v, ys, cs }, &mut *m, r0, r1, k as u16).encode();
+-                if deblock[pi] {
++                // No cross-slice filtering. A uniform skip slice has zero
++                // boundary strength at every internal edge.
++                if deblock[pi] && !out.uniform_skip {
+                     let mut by = BandPlane { data: y, stride: ys, pad: LUMA_PAD };
+                     let mut bu = BandPlane { data: u, stride: cs, pad: CHROMA_PAD };
+                     let mut bv = BandPlane { data: v, stride: cs, pad: CHROMA_PAD };
+diff --git a/crates/video/src/h264/encode/picture.rs b/crates/video/src/h264/encode/picture.rs
+index 813ade177450dd67f128db455b78c7bca577b3ed..5dea5f61fc4a263275f419ed116313f2e9f72800 100644
+--- a/crates/video/src/h264/encode/picture.rs
++++ b/crates/video/src/h264/encode/picture.rs
+@@ -63,6 +63,19 @@ impl<P: Pixel> Frame<P> {
+     pub fn new(w: usize, h: usize) -> Self {
+         Frame { y: Plane::new(w, h, LUMA_PAD), u: Plane::new(w / 2, h / 2, CHROMA_PAD), v: Plane::new(w / 2, h / 2, CHROMA_PAD) }
+     }
++    /// All coded samples, including the crop extension. The outer motion
++    /// search padding of imported frames need not have been initialized.
++    pub fn same_mb_rows(&self, other: &Self, start: usize, end: usize) -> bool {
++        let same = |a: &Plane<P>, b: &Plane<P>, scale: usize| {
++            (start * scale..end * scale).all(|y| {
++                let i = a.idx(0, y as isize);
++                let j = b.idx(0, y as isize);
++                a.data[i..i + a.w] == b.data[j..j + b.w]
++            })
++        };
++        same(&self.y, &other.y, 16) && same(&self.u, &other.u, 8) && same(&self.v, &other.v, 8)
++    }
++
+     pub fn extend_edges(&mut self) {
+         self.y.extend_edges();
+         self.u.extend_edges();
+@@ -321,3 +334,21 @@ pub fn avg_into<P: Pixel>(dst: &mut [P], src: &[P]) {
+         *d = d.avg(s);
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn held_band_ignores_search_padding_but_checks_last_chroma_sample() {
++        let a = Frame::<u16>::new(32, 48);
++        let mut b = a.clone();
++        b.v.data[0] = 1023;
++        assert!(a.same_mb_rows(&b, 0, 3));
++        let i = b.v.idx(15, 15);
++        b.v.data[i] = 1;
++        assert!(a.same_mb_rows(&b, 0, 1));
++        assert!(!a.same_mb_rows(&b, 1, 2));
++        assert!(a.same_mb_rows(&b, 2, 3));
++    }
++}
+diff --git a/crates/video/src/h264/encode/slice.rs b/crates/video/src/h264/encode/slice.rs
+index e80bc516f7debd1f85f35f328559959572fd5954..71381b09aa8cda41ef5bc5e1297d522401fc84c1 100644
+--- a/crates/video/src/h264/encode/slice.rs
++++ b/crates/video/src/h264/encode/slice.rs
+@@ -119,6 +119,8 @@ pub struct SliceStats {
+ }
+
+ pub struct SliceOut {
++    /// Every MB has the same reference lists, zero MVs and no residual.
++    pub uniform_skip: bool,
+     pub nal: Vec<u8>,
+     #[allow(dead_code)]
+     pub stats: SliceStats,
+@@ -255,13 +257,16 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+         } else {
+             self.cavlc = Some(bw);
+         }
+-        for my in self.y0..self.y1 {
+-            for mx in 0..mbw {
+-                self.encode_mb(mx, my);
+-                if let Some(c) = self.cabac.as_mut() {
+-                    let last = my + 1 == self.y1 && mx + 1 == mbw;
+-                    if !last {
+-                        c.terminate(0);
++        let uniform_skip = self.try_uniform_skip();
++        if !uniform_skip {
++            for my in self.y0..self.y1 {
++                for mx in 0..mbw {
++                    self.encode_mb(mx, my);
++                    if let Some(c) = self.cabac.as_mut() {
++                        let last = my + 1 == self.y1 && mx + 1 == mbw;
++                        if !last {
++                            c.terminate(0);
++                        }
+                     }
+                 }
+             }
+@@ -277,7 +282,63 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+             w.finish()
+         };
+         self.stats.bits = rbsp.len() as u64 * 8;
+-        SliceOut { nal: nal(f.nal_ref_idc, f.nal_type, &rbsp), stats: self.stats }
++        SliceOut { uniform_skip, nal: nal(f.nal_ref_idc, f.nal_type, &rbsp), stats: self.stats }
++    }
++
++    /// Slice boundaries reset neighbour availability. P_Skip starts at
++    /// zero and stays there. Spatial B direct starts with both lists at
++    /// index zero; all successive predictors are zero even when the
++    /// co-located block requests a zero vector. Equal references make
++    /// the bi-prediction exact too. No decision state changes on a miss.
++    fn try_uniform_skip(&mut self) -> bool {
++        let f = self.f;
++        if f.st == SliceType::I {
++            return false;
++        }
++        let matches = |r: &RefPic<P>| f.src.same_mb_rows(&r.frame, self.y0, self.y1);
++        let bi = f.st == SliceType::B;
++        if !f.l0.is_some_and(matches) || (bi && !f.l1.is_some_and(matches)) {
++            return false;
++        }
++
++        // Copy only coded samples. Edge extension still runs for references.
++        let copy = |p: &crate::h264::encode::picture::Plane<P>, scale: usize, dst: &mut [P], stride: usize| {
++            for (row, line) in dst.chunks_exact_mut(stride).enumerate() {
++                let i = p.idx(0, (self.y0 * scale + row) as isize);
++                line[p.pad..p.pad + p.w].copy_from_slice(&p.data[i..i + p.w]);
++            }
++        };
++        copy(&f.src.y, 16, self.band.y, self.band.ys);
++        copy(&f.src.u, 8, self.band.u, self.band.cs);
++        copy(&f.src.v, 8, self.band.v, self.band.cs);
++
++        // No coded delta QP, even with adaptive quantisation enabled.
++        let mb = MbInfo {
++            kind: if bi { MbKind::BSkip } else { MbKind::PSkip },
++            slice: self.slice_no + 1,
++            qp: self.last_qp,
++            ref_idx: [[0; 4], [if bi { 0 } else { -1 }; 4]],
++            ..MbInfo::default()
++        };
++        self.mbs.fill(mb);
++        let n = self.mbs.len() as u32;
++        self.stats.mbs = n;
++        self.stats.skip = n;
++        self.stats.qp_sum = u64::from(n) * u64::from(self.last_qp);
++        if let Some(cab) = self.cabac.as_mut() {
++            // For the skip context a skipped neighbour contributes the
++            // same zero as an unavailable one. Keep all termination bins.
++            let nb = NbCtx { left: None, top: None, cur: &mb, slice_type: f.st, prev_dqp_nz: false, t8x8_mode: f.p.t8x8 };
++            for i in 0..n {
++                cabac_mb::write_skip_flag(cab, &nb, true);
++                if i + 1 != n {
++                    cab.terminate(0);
++                }
++            }
++        } else {
++            self.skip_run = n;
++        }
++        true
+     }
+
+     // ------------------------------------------------------------------ neighbour access
