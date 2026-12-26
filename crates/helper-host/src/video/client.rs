@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use super::check_hello;
 use super::jobs::{Jobs, MAX_BYTES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, SendError, Verdict};
+use super::vt;
 use super::wire::{
-    Codec, Colour, ColourRange, Device, EncodeOpen, ErrorCode, HELPER_ARG, MAX_LINE, Plane, Region, Slot, VIDEO_VERSION, VideoReply, VideoRequest, parse_reply,
+    Codec, Colour, ColourRange, Device, EncodeOpen, ErrorCode, HELPER_ARG, MAX_LINE, Plane, Region, Slot, VIDEO_VERSION, VideoReply, VideoRequest, parse_with_json,
     request_line,
 };
 use crate::blocklist;
@@ -133,8 +134,14 @@ pub struct EncodedPacket {
     pub key: bool,
 }
 
+struct Incoming {
+    reply: VideoReply,
+    // Only opened and flushed can have a rate receipt. Never retain frame JSON.
+    receipt: String,
+}
+
 enum Line {
-    Reply(Result<VideoReply, String>),
+    Reply(Result<Incoming, String>),
     Closed,
 }
 
@@ -170,6 +177,7 @@ pub struct VideoHelper<'a> {
     shared: Option<Shared>,
     jobs: Jobs,
     state: HashMap<u64, JobState>,
+    vt: Option<vt::Trial>,
     devices: Vec<Device>,
     version: String,
     opts: Options,
@@ -239,6 +247,7 @@ impl<'a> VideoHelper<'a> {
             shared,
             jobs: Jobs::new(first),
             state: HashMap::new(),
+            vt: None,
             devices: vec![],
             version: String::new(),
             opts,
@@ -266,7 +275,7 @@ impl<'a> VideoHelper<'a> {
         let frames = self.shared.as_ref().map(|s| s.exchange.path().to_string_lossy().into_owned()).unwrap_or_default();
         let hello = VideoRequest::Hello { version: PROTOCOL_VERSION, frames, video: VIDEO_VERSION };
         self.send(&hello, self.start_wait())?;
-        let reply = self.next(self.start_wait())?.ok_or_else(|| self.broke("the video helper did not say hello in time".into()))?;
+        let Incoming { reply, .. } = self.next(self.start_wait())?.ok_or_else(|| self.broke("the video helper did not say hello in time".into()))?;
         if let VideoReply::Hello { helper_version, .. } = &reply {
             self.version.clone_from(helper_version);
         }
@@ -288,17 +297,24 @@ impl<'a> VideoHelper<'a> {
     /// cancelled, so every job's error reaches its own caller. Settings the device can't do are
     /// refused here too, before anything is opened.
     pub fn open_encoder(&mut self, p: &EncodeParams) -> Result<Opened, VideoError> {
-        self.open_with_limits(p, MAX_FRAMES_IN_FLIGHT, u64::MAX)
+        self.open_with_limits(p, MAX_FRAMES_IN_FLIGHT, u64::MAX, None)
     }
 
     /// For helpers that acknowledge copied inputs promptly, even when buffering output.
     /// Use at most two slots and bound this job's exchange regions, including flush space.
     /// This does not shrink an exchange file grown by a previous job.
     pub fn open_encoder_bounded(&mut self, p: &EncodeParams, max_exchange_bytes: u64) -> Result<Opened, VideoError> {
-        self.open_with_limits(p, 2, max_exchange_bytes)
+        self.open_with_limits(p, 2, max_exchange_bytes, None)
     }
 
-    fn open_with_limits(&mut self, p: &EncodeParams, max_slots: usize, max_exchange_bytes: u64) -> Result<Opened, VideoError> {
+    /// Require the exact probe, prepared properties and final sample totals for
+    /// the same point passed to the executable with [`vt::Point::argument`].
+    pub fn open_vt_encoder_bounded(&mut self, point: &vt::Point, max_exchange_bytes: u64) -> Result<Opened, VideoError> {
+        let params = point.params(&self.devices).map_err(|why| VideoError::Job { code: ErrorCode::Unsupported, message: why.into() })?;
+        self.open_with_limits(&params, 2, max_exchange_bytes, Some(vt::Trial::new(point)))
+    }
+
+    fn open_with_limits(&mut self, p: &EncodeParams, max_slots: usize, max_exchange_bytes: u64, vt: Option<vt::Trial>) -> Result<Opened, VideoError> {
         self.alive()?;
         if !self.state.is_empty() {
             return Err(VideoError::Request("a video job is already open on this helper: finish or cancel it first".into()));
@@ -338,6 +354,7 @@ impl<'a> VideoHelper<'a> {
         }
         self.grow(end)?;
         let msg = self.jobs.open(build).map_err(|e| VideoError::Request(e.to_string()))?;
+        self.vt = vt;
         let job = msg.job;
         NEXT_JOB.fetch_max(self.jobs.next_id(), std::sync::atomic::Ordering::Relaxed);
         self.send(&VideoRequest::EncodeOpen(msg), self.start_wait())?;
@@ -465,6 +482,7 @@ impl<'a> VideoHelper<'a> {
         self.jobs.close(job).map_err(|e| VideoError::Request(e.to_string()))?;
         self.send(&VideoRequest::EncodeClose { job }, self.control_wait())?;
         self.state.remove(&job);
+        self.vt = None;
         Ok(())
     }
 
@@ -589,7 +607,7 @@ impl<'a> VideoHelper<'a> {
             if spent {
                 return Ok(None);
             }
-            let Some(reply) = self.next(left)? else { return Ok(None) };
+            let Some(Incoming { reply, receipt }) = self.next(left)? else { return Ok(None) };
             match self.jobs.receive(&reply) {
                 Verdict::Dropped => {
                     dropped += 1;
@@ -598,6 +616,11 @@ impl<'a> VideoHelper<'a> {
                 Verdict::Break(why) => return Err(self.broke(why)),
                 verdict => {
                     self.apply(&verdict)?;
+                    if let Some(trial) = &mut self.vt
+                        && let Err(why) = trial.observe(&verdict, &receipt)
+                    {
+                        return Err(self.broke(why.into()));
+                    }
                     return Ok(Some(verdict));
                 }
             }
@@ -637,7 +660,7 @@ impl<'a> VideoHelper<'a> {
         Ok(())
     }
 
-    fn next(&mut self, timeout: Duration) -> Result<Option<VideoReply>, VideoError> {
+    fn next(&mut self, timeout: Duration) -> Result<Option<Incoming>, VideoError> {
         let end = deadline(timeout);
         let line = loop {
             self.check_stop()?;
@@ -822,8 +845,15 @@ fn spawn(cmd: &mut Command) -> Result<Conn, String> {
                 }
                 Ok(_) => {
                     let line = String::from_utf8_lossy(&buf);
-                    match parse_reply(&line) {
+                    match parse_with_json(&line) {
                         Some(reply) => {
+                            let reply = reply.map(|(reply, json)| {
+                                let receipt = match &reply {
+                                    VideoReply::EncodeOpened { .. } | VideoReply::EncodeFlushed { .. } => json.to_owned(),
+                                    _ => String::new(),
+                                };
+                                Incoming { reply, receipt }
+                            });
                             if tx.send(Line::Reply(reply)).is_err() {
                                 return;
                             }

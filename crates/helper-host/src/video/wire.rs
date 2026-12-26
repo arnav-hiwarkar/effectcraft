@@ -212,12 +212,18 @@ pub fn request_line(r: &VideoRequest) -> Result<String, String> {
 
 /// `None` for a line without [`MAGIC`]: the helper's own output, ignored.
 pub fn parse_reply(line: &str) -> Option<Result<VideoReply, String>> {
+    parse_with_json(line).map(|parsed| parsed.map(|(reply, _)| reply))
+}
+
+/// Keep the original object available for opt-in provider extensions without
+/// changing the v1 message constructors or reserializing away unknown fields.
+pub(super) fn parse_with_json(line: &str) -> Option<Result<(VideoReply, &str), String>> {
     let at = line.find(MAGIC)?;
     if line.len() > MAX_LINE {
         return Some(Err(format!("a reply line of {} bytes is longer than the {MAX_LINE} allowed", line.len())));
     }
     let json = line.get(at + MAGIC.len()..)?.trim_end();
-    Some(serde_json::from_str(json).map_err(|e| format!("bad reply from the video helper: {e}")))
+    Some(serde_json::from_str(json).map(|reply| (reply, json)).map_err(|e| format!("bad reply from the video helper: {e}")))
 }
 
 #[cfg(test)]
