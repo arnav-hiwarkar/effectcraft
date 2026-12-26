@@ -8,7 +8,7 @@
 
 use craft_color::{Matrix, Range};
 use effectcraft_project::{AlphaMode, Footage};
-use effectcraft_raster::{Image, Px, quantize_px_u8};
+use effectcraft_raster::{Image, Px, quantize_px_u8, whole};
 use effectcraft_render::FloatCurve;
 use effectcraft_render::disk_cache::Frame8;
 use filmcraft_frame::{Chroma, PixelData, VideoFrame};
@@ -206,12 +206,12 @@ pub(crate) fn frame_to_image_in<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp, mu
         PixelsRef::Yuv8 { planes, chroma, alpha } => {
             let yuv = Yuv::new(f.matrix, f.range, 8);
             let amax = 255.0;
-            convert_yuv(&mut img.data, YuvSource { size: (w, h), chroma, planes, alpha, amax }, &yuv, op, |p| p);
+            convert_yuv(&mut img.data, YuvSource { size: (w, h), chroma, planes, alpha, amax }, &yuv, op);
         }
         PixelsRef::Yuv16 { planes, chroma, bits, alpha } => {
             let yuv = Yuv::new(f.matrix, f.range, bits);
             let amax = ((1u32 << bits) - 1) as f32;
-            convert_yuv(&mut img.data, YuvSource { size: (w, h), chroma, planes, alpha, amax }, &yuv, op, |p| p);
+            convert_yuv(&mut img.data, YuvSource { size: (w, h), chroma, planes, alpha, amax }, &yuv, op);
         }
     }
     Ok(img)
@@ -229,7 +229,7 @@ pub(crate) fn frame_to_rgba8<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp) -> Op
         match f.data {
             PixelsRef::Rgba8(d) => convert_rgba8(&mut px, d, w, op, quantize_px_u8),
             PixelsRef::Yuv8 { planes, chroma, alpha } => {
-                convert_yuv(&mut px, YuvSource { size: (w, h), chroma, planes, alpha, amax: 255.0 }, &Yuv::new(f.matrix, f.range, 8), op, quantize_px_u8)
+                convert_yuv(&mut px, YuvSource { size: (w, h), chroma, planes, alpha, amax: 255.0 }, &Yuv::new(f.matrix, f.range, 8), op)
             }
             PixelsRef::Nv12(_) | PixelsRef::RgbaF32 { .. } | PixelsRef::Yuv16 { .. } => return None,
         }
@@ -395,6 +395,15 @@ impl Yuv {
     }
 }
 
+impl Yuv {
+    /// The colour of a luma code and the normalised Cb (`u`) and Cr (`v`).
+    #[inline(always)]
+    fn rgb(&self, luma: f32, u: f32, v: f32) -> [f32; 3] {
+        let yy = (luma - self.y_off) * self.y_scale;
+        [(yy + self.cr_r * v).clamp(0.0, 1.0), (yy - self.cr_g * v - self.cb_g * u).clamp(0.0, 1.0), (yy + self.cb_b * u).clamp(0.0, 1.0)]
+    }
+}
+
 trait Sample: Copy + Send + Sync {
     fn f(self) -> f32;
 }
@@ -448,8 +457,61 @@ struct YuvSource<'a, T> {
     amax: f32,
 }
 
-/// Y'CbCr into `out` (one `O` per pixel, made by `store` from the converted pixel).
-fn convert_yuv<T: Sample, O: Send>(out: &mut [O], source: YuvSource<'_, T>, k: &Yuv, op: AlphaOp, store: impl Fn(Px) -> O + Sync) {
+/// A pixel as [`convert_yuv`] writes it.
+trait Store: Copy + Send {
+    fn store(p: Px) -> Self;
+    /// [`Store::store`] of `N` opaque pixels, given as their red, green and blue.
+    #[inline(always)]
+    fn store_opaque<const N: usize>([r, g, b]: [[f32; N]; 3], out: &mut [Self; N]) {
+        for i in 0..N {
+            out[i] = Self::store([r[i], g[i], b[i], 1.0]);
+        }
+    }
+}
+impl Store for Px {
+    #[inline(always)]
+    fn store(p: Px) -> Px {
+        p
+    }
+}
+/// The levels an 8 bpc render quantises the pixel to.
+impl Store for [u8; 4] {
+    #[inline(always)]
+    fn store(p: Px) -> [u8; 4] {
+        quantize_px_u8(p)
+    }
+    /// The colours are in 0..=1, so nothing is clamped and each channel is rounded on its own.
+    #[inline(always)]
+    fn store_opaque<const N: usize>([r, g, b]: [[f32; N]; 3], out: &mut [[u8; 4]; N]) {
+        let level = |v: f32| whole(v * 255.0 + 0.5);
+        let mut px = [0; N];
+        for i in 0..N {
+            px[i] = level(r[i]) | level(g[i]) << 8 | level(b[i]) << 16 | 255 << 24;
+        }
+        for (out, px) in out.iter_mut().zip(px) {
+            *out = px.to_le_bytes();
+        }
+    }
+}
+
+/// Pixels of an opaque row converted together.
+const BLOCK: usize = 16;
+
+/// Opaque pixels of a row from their luma and their normalised Cb and Cr, in blocks of `N`.
+#[inline(always)]
+fn opaque_blocks<T: Sample, O: Store, const N: usize>(out: &mut [O], luma: &[T], [cb, cr]: [&[f32]; 2], k: &Yuv) {
+    let chroma = cb.as_chunks::<N>().0.iter().zip(cr.as_chunks::<N>().0);
+    for ((out, luma), (u, v)) in out.as_chunks_mut::<N>().0.iter_mut().zip(luma.as_chunks::<N>().0).zip(chroma) {
+        let mut c = [[0.0; N]; 3];
+        for i in 0..N {
+            [c[0][i], c[1][i], c[2][i]] = k.rgb(luma[i].f(), u[i], v[i]);
+        }
+        O::store_opaque(c, out);
+    }
+}
+
+/// Y'CbCr into `out`.
+fn convert_yuv<T: Sample, O: Store>(out: &mut [O], source: YuvSource<'_, T>, k: &Yuv, op: AlphaOp) {
     let YuvSource { size: (w, h), chroma, planes, alpha, amax } = source;
     let (sx, sy) = chroma.shifts();
     let cw = w.div_ceil(1 << sx);
@@ -482,23 +544,18 @@ fn convert_yuv<T: Sample, O: Send>(out: &mut [O], source: YuvSource<'_, T>, k: &
                 vf.copy_from_slice(&vc[..w]);
             }
             let yrow = &planes[0][y * w..y * w + w];
-            let rgb = |x: usize| {
-                let (u, v) = (uf[x], vf[x]);
-                let yy = (yrow[x].f() - k.y_off) * k.y_scale;
-                [(yy + k.cr_r * v).clamp(0.0, 1.0), (yy - k.cr_g * v - k.cb_g * u).clamp(0.0, 1.0), (yy + k.cb_b * u).clamp(0.0, 1.0)]
-            };
             match alpha {
                 // opaque: every alpha interpretation gives the colour itself
                 None => {
-                    for (x, o) in row.iter_mut().enumerate() {
-                        let c = rgb(x);
-                        *o = store([c[0], c[1], c[2], 1.0]);
-                    }
+                    let blocks = w / BLOCK * BLOCK;
+                    let ((out, rest), (luma, luma_rest)) = (row.split_at_mut(blocks), yrow.split_at(blocks));
+                    opaque_blocks::<T, O, BLOCK>(out, luma, [&uf[..blocks], &vf[..blocks]], k);
+                    opaque_blocks::<T, O, 1>(rest, luma_rest, [&uf[blocks..], &vf[blocks..]], k);
                 }
                 Some(al) => {
                     let arow = &al[y * w..y * w + w];
                     for (x, o) in row.iter_mut().enumerate() {
-                        *o = store(op.apply(rgb(x), (arow[x].f() * inv_amax).clamp(0.0, 1.0)));
+                        *o = O::store(op.apply(k.rgb(yrow[x].f(), uf[x], vf[x]), (arow[x].f() * inv_amax).clamp(0.0, 1.0)));
                     }
                 }
             }
@@ -740,6 +797,31 @@ mod tests {
 
     /// The 8-bit levels of a frame expand to the float frame quantised to 8 bpc, bit for bit:
     /// 4:2:0, 4:2:2 and 4:4:4 Y'CbCr and RGBA, under every alpha interpretation.
+    /// Opaque rows are converted in blocks, rows with an alpha plane one pixel at a time.
+    #[test]
+    fn opaque_rows_match_single_pixels() {
+        let bits =
+            |f: VideoFrame| frame_to_image(&f, AlphaOp::new(AlphaMode::Ignore, [0.0; 3])).data.into_iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
+        for w in [1, 2, 15, 16, 17, 32, 47] {
+            for chroma in [Chroma::C420, Chroma::C422, Chroma::C444] {
+                let (h, cw) = (6usize, w.div_ceil(1 << chroma.shifts().0));
+                let sizes = [w * h, cw * h.div_ceil(1 << chroma.shifts().1), cw * h.div_ceil(1 << chroma.shifts().1)];
+                let noise = |n: usize, seed: usize, max: usize| (0..n).map(move |i| (i * 7919 + seed * 104_729) % max);
+                let frame = |data| VideoFrame { width: w as u32, height: h as u32, data, color: ColorInfo::REC709, par: (1, 1), pts: Tick::ZERO };
+                let yuv8 = |alpha| {
+                    let plane = |i: usize| Arc::new(noise(sizes[i], i, 256).map(|v| v as u8).collect::<Vec<u8>>());
+                    frame(PixelData::Yuv8 { planes: [0, 1, 2].map(plane), chroma, alpha })
+                };
+                assert_eq!(bits(yuv8(None)), bits(yuv8(Some(Arc::new(vec![9; w * h])))), "8 bit, {w} wide");
+                let yuv10 = |alpha| {
+                    let plane = |i: usize| Arc::new(noise(sizes[i], i, 1024).map(|v| v as u16).collect::<Vec<u16>>());
+                    frame(PixelData::Yuv16 { planes: [0, 1, 2].map(plane), chroma, bits: 10, alpha })
+                };
+                assert_eq!(bits(yuv10(None)), bits(yuv10(Some(Arc::new(vec![9; w * h])))), "10 bit, {w} wide");
+            }
+        }
+    }
+
     #[test]
     fn rgba8_levels_are_the_quantised_float_frame() {
         let (w, h) = (37usize, 18usize);
