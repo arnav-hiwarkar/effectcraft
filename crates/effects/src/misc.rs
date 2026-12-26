@@ -75,13 +75,13 @@ fn box_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
 /// How many buffer pixels around a pixel a blur of an adjustment layer reads, in a buffer of
 /// `scale`. `None` for every other effect: it may read anywhere, or depend on where it is.
 pub fn blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
-    adjustment_blur(id, params, scale).map(|(reach, _)| reach)
+    blur_support(id, params, scale).map(|(reach, _)| reach)
 }
 
 /// Return the reach and whether changing the start of a row or column
 /// preserves rounding. A nonzero running sum can round differently even
 /// when the crop includes every input tap.
-pub fn adjustment_blur(id: &str, params: &crate::Params, scale: f64) -> Option<(u32, bool)> {
+fn blur_support(id: &str, params: &crate::Params, scale: f64) -> Option<(u32, bool)> {
     // A clamp or max in the kernel can turn NaN or infinity into a
     // plausible finite number. Never use that as a proof for a crop.
     if !scale.is_finite() || scale <= 0.0 {
@@ -105,7 +105,7 @@ pub fn adjustment_blur(id: &str, params: &crate::Params, scale: f64) -> Option<(
                 (box_radii(s, 3).into_iter().map(|r| r as f64).sum(), false)
             }
         }
-        // (a fraction of a pixel blends in the next radius)
+        // A fraction of a pixel can blend in the next radius on every pass.
         "ec.blur.fastbox" => {
             let radius = finite("radius")? * scale;
             if !radius.is_finite() {
@@ -116,6 +116,21 @@ pub fn adjustment_blur(id: &str, params: &crate::Params, scale: f64) -> Option<(
         _ => return None,
     };
     (0.0..=f64::from(u32::MAX)).contains(&reach).then_some((reach as u32, exact))
+}
+
+/// CPU adjustment input margins in buffer pixels. Use the kernels' dimension
+/// selection, including their both-axes fallback for unknown popup values.
+/// Layer padding or permission to skip a layer cover proves no adjustment
+/// bound for other effects such as Glow or Turbulent Displace.
+pub fn blur_reach_xy(id: &str, params: &crate::Params, scale: f64) -> Option<[u32; 2]> {
+    adjustment_blur(id, params, scale).map(|(reach, _)| reach)
+}
+
+/// Per-axis margins and whether the kernel preserves rounding in a window.
+pub fn adjustment_blur(id: &str, params: &crate::Params, scale: f64) -> Option<([u32; 2], bool)> {
+    let (radius, exact) = blur_support(id, params, scale)?;
+    let (x, y) = dims_xy(params.e("dimensions"));
+    Some(([x, y].map(|k| if k == 0.0 { 0 } else { radius }), exact))
 }
 
 fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -1125,6 +1140,21 @@ mod tests {
         // Valid inactive and fractional kernels still have bounded support.
         assert_eq!(blur_reach(gaussian, &params(0.0, 2.0, 3.0), 1.0), Some(0));
         assert!(blur_reach(fast, &params(3.0, 2.5, 3.0), 1.0) > blur_reach(fast, &params(3.0, 2.0, 3.0), 1.0));
+    }
+
+    #[test]
+    fn invalid_controls_cannot_shrink_adjustment_input_to_an_apparently_local_blur() {
+        for (id, key) in [("ec.blur.gaussian", "blurriness"), ("ec.blur.fastbox", "radius"), ("ec.blur.fastbox", "iterations")] {
+            let mut params = crate::Params::default();
+            for bad in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+                params.values.insert(key.to_owned(), num(bad));
+                assert!(blur_reach_xy(id, &params, 0.5).is_none(), "{key} = {bad}");
+            }
+            params.values.insert(key.to_owned(), num(4.0));
+            for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+                assert!(blur_reach_xy(id, &params, scale).is_none());
+            }
+        }
     }
 
     /// White left half, black right half (one vertical edge at x = 20).

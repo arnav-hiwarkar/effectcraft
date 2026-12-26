@@ -277,6 +277,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_new_slot_needs_a_separate_decode_and_a_repeat_still_checks_every_picture() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let movie = dir.path().join("joined.yuv");
+        let shots = [0, 2, 4].map(|start| Segment { frames: start..start + 2, class: crate::Class::Blur, trials: vec![] });
+        let selected = shots.iter().zip([0, 1, 0]).map(|(shot, slot)| (shot, 0, slot));
+        let mut calls = Vec::new();
+        let mut decode = |owner, slot, _, file: &Path| -> Result<()> {
+            calls.push((owner, slot));
+            fs::write(file, if slot == 0 { [1, 2] } else { [3, 4] })?;
+            Ok(())
+        };
+        fs::write(&movie, [1, 2, 3, 4, 1, 2])?;
+        compare(&movie, 1, selected.clone(), &mut decode)?;
+        fs::write(&movie, [1, 2, 3, 4, 1, 9])?;
+        let error = compare(&movie, 1, selected, &mut decode).unwrap_err();
+        assert!(error.to_string().contains("picture 5"));
+        assert_eq!(calls, [(0, 0), (0, 1), (0, 0), (0, 1)]);
+        Ok(())
+    }
+
+    #[test]
     fn missing_inter_scale_or_a_different_key_denom_cannot_pass_on_the_requested_flags() {
         // Synthetic fields generated here from the AV1 syntax, no media fixture.
         let line = |field, value| format!("[trace_headers @ test] 0 {field} bits = {value}\n");
