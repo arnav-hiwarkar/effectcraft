@@ -223,6 +223,8 @@ pub struct BridgeReceipt {
     nvenc_trial: Option<probe::NvencTrial>,
     #[serde(default, deserialize_with = "super::wire::nvenc_object")]
     nvenc_cq_probe: Option<probe::CqEvidence>,
+    #[serde(default, deserialize_with = "super::wire::nvenc_object")]
+    nvenc_tail: Option<probe::NvencTail>,
     provider: String,
     profile: String,
     bit_depth: u8,
@@ -420,6 +422,7 @@ pub struct VideoHelper<'a> {
     nvenc_trial: Option<std::ffi::OsString>,
     mf_rate: Option<std::ffi::OsString>,
     vt_sparse_input: bool,
+    nvenc_tail: Option<String>,
     devices: Vec<Device>,
     version: String,
     opts: Options,
@@ -487,6 +490,7 @@ impl<'a> VideoHelper<'a> {
         let mf_rate = isolation::setting(&cmd, "EFFECTCRAFT_HW_RATE");
         let vt_depth = vt_layout::Depth::from_command(&cmd);
         let vt_sparse_input = isolation::setting(&cmd, "EFFECTCRAFT_VT_SPARSE_INPUT").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let nvenc_tail = cmd.get_args().find_map(|arg| arg.to_str()?.strip_prefix("--nvenc-tail=").map(str::to_owned));
         let conn = spawn(&mut cmd).map_err(VideoError::Request)?;
         let first = NEXT_JOB.load(std::sync::atomic::Ordering::Relaxed);
         let shared = Some(Shared { exchange, file });
@@ -506,6 +510,7 @@ impl<'a> VideoHelper<'a> {
             nvenc_trial,
             mf_rate,
             vt_sparse_input,
+            nvenc_tail,
             devices: vec![],
             version: String::new(),
             opts,
@@ -700,7 +705,10 @@ impl<'a> VideoHelper<'a> {
         };
         let opened = Opened { job, surface, codec_config, delay, reorder, hardware, vt_quality_permille, bridge: self.bridge.take() };
         let requested = if nvenc { self.nvenc_trial.as_deref() } else { None };
-        if !opened.matches_nvenc_trial(requested, p, picture.bit_depth) || !opened.matches_nvenc_cq(nvenc_cq, p, picture.bit_depth) {
+        if !opened.matches_nvenc_trial(requested, p, picture.bit_depth)
+            || !opened.matches_nvenc_cq(nvenc_cq, p, picture.bit_depth)
+            || !opened.matches_nvenc_tail(self.nvenc_tail.as_deref(), p, picture.bit_depth)
+        {
             // A legacy bridge can ignore the setting or lack the new
             // contrast evidence. Refuse the job without blocking the device.
             self.stop(false);
@@ -742,6 +750,9 @@ impl<'a> VideoHelper<'a> {
             );
         }
         self.start_by = None;
+        let tuned_amf_qsv = hardware
+            && patch_api
+            && opened.bridge.as_ref().is_some_and(|b| b.requested_mode.is_some() && b.provider.eq_ignore_ascii_case(&p.device));
         let sparse = if self.vt_sparse_input && videotoolbox && hardware && surface && in_len >= 1 << 20 {
             slots.iter().map(|_| sparse::Slot::default()).collect()
         } else {
@@ -752,14 +763,15 @@ impl<'a> VideoHelper<'a> {
             JobState {
                 sparse,
                 elided_bytes: 0,
-                pressure: (videotoolbox && hardware && reorder == 0).then(pressure::Observed::default),
+                pressure: if tuned_amf_qsv {
+                    Some(pressure::Observed::amf_qsv())
+                } else {
+                    (videotoolbox && hardware && reorder == 0).then(pressure::Observed::default)
+                },
                 picture,
                 surface,
                 repeat_surface,
-                surface_patch: repeat_surface
-                    && hardware
-                    && patch_api
-                    && opened.bridge.as_ref().is_some_and(|b| b.surface_patch_v1 && b.requested_mode.is_some() && b.provider.eq_ignore_ascii_case(&p.device)),
+                surface_patch: repeat_surface && tuned_amf_qsv && opened.bridge.as_ref().is_some_and(|b| b.surface_patch_v1),
                 previous_surface: None,
                 slots,
                 flush,
@@ -862,6 +874,7 @@ impl<'a> VideoHelper<'a> {
         };
         let surface = matches!(input, Input::Surface(_) | Input::Repeat(_) | Input::Patch { .. });
         let upload = !matches!(input, Input::Repeat(_));
+        let dependent = matches!(input, Input::Repeat(_) | Input::Patch { .. });
         let start = Instant::now();
         let sent = self.write_picture(job, frame, slot, input).and_then(|(request, written)| {
             if upload && let Some(st) = self.state.get_mut(&job) {
@@ -878,6 +891,9 @@ impl<'a> VideoHelper<'a> {
         }
         sent?;
         if let Some(st) = self.state.get_mut(&job) {
+            if dependent && let Some(observed) = &mut st.pressure {
+                observed.dependent_input();
+            }
             st.previous_surface = (surface && st.repeat_surface).then_some(frame);
             st.sent.push_back(Instant::now());
         }
