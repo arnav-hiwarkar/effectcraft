@@ -13,6 +13,7 @@ pub(super) struct Headers {
 
 pub(super) struct Sample {
     pub data: Vec<u8>,
+    pub slice_len: usize,
     pub key: bool,
     pub b: bool,
 }
@@ -42,6 +43,7 @@ impl Headers {
 
     pub fn sample(&mut self, packet: &[u8], size: [u32; 2]) -> Result<Sample> {
         let mut data = Vec::with_capacity(packet.len());
+        let mut slice_len = 0;
         let mut key = None;
         let mut b = false;
         let mut rest = packet;
@@ -87,6 +89,7 @@ impl Headers {
                     if first != 0 || !allowed || slice.ue()? != self.pps_id {
                         return Err(invalid("unsupported slice type, boundary or PPS"));
                     }
+                    slice_len = nal.len();
                     key = Some(kind == 5);
                 }
                 6 | 9 if key.is_none() => {}
@@ -96,7 +99,7 @@ impl Headers {
             data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
             data.extend_from_slice(nal);
         }
-        Ok(Sample { data, b, key: key.ok_or_else(|| invalid("missing coded picture"))? })
+        Ok(Sample { data, slice_len, b, key: key.ok_or_else(|| invalid("missing coded picture"))? })
     }
 }
 

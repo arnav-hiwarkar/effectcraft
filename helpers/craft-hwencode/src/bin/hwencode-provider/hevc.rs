@@ -112,6 +112,7 @@ impl Headers {
 
     pub fn sample(&mut self, packet: &[u8], size: [u32; 2], depth: u8) -> Result<Sample> {
         let mut data = Vec::with_capacity(packet.len());
+        let mut slice_len = 0;
         let mut key = None;
         let mut b = false;
         let mut rest = packet;
@@ -144,6 +145,7 @@ impl Headers {
                     }
                     let cfg = self.config.as_ref().ok_or_else(|| invalid("missing HEVC configuration"))?;
                     b = cfg.slice(&nal[2..], idr, self.reorder)?;
+                    slice_len = nal.len();
                     key = Some(idr);
                 }
                 35 | 39 if key.is_none() => {}
@@ -154,7 +156,7 @@ impl Headers {
             data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
             data.extend_from_slice(nal);
         }
-        Ok(Sample { data, b, key: key.ok_or_else(|| invalid("missing HEVC picture"))? })
+        Ok(Sample { data, slice_len, b, key: key.ok_or_else(|| invalid("missing HEVC picture"))? })
     }
 }
 
@@ -214,6 +216,18 @@ mod tests {
             assert!(arrays.is_empty());
             assert!(!h.sample(&[0, 0, 1, 2, 1, 0xd4], SIZE, depth).unwrap().key);
         }
+    }
+
+    #[test]
+    fn auxiliary_nals_cannot_fake_a_coded_slice_length_change() {
+        let mut headers = Headers::default();
+        let mut packet = probe(1, 8);
+        let base = headers.sample(&packet, SIZE, 8).unwrap();
+        // Suffix SEI. The sample grows while the IDR is unchanged.
+        packet.extend_from_slice(&[0, 0, 1, 80, 1, 0x80]);
+        let extra = headers.sample(&packet, SIZE, 8).unwrap();
+        assert!(extra.data.len() > base.data.len());
+        assert_eq!(extra.slice_len, base.slice_len);
     }
 
     #[test]
