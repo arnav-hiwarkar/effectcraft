@@ -155,13 +155,17 @@ fn code(v: f32) -> u32 {
     return u32(clamp(round_pos(v), 1.0, 254.0));
 }
 
+// The high 24 flag bits select the first 64×16 group of a native update.
+// All movie kernels use absolute invocation IDs for reads, stores and dither.
+fn movie_invocation(id: vec3<u32>) -> vec3<u32> {
+    let offset = vec3<u32>((Y.size.w >> 8u) & 4095u, Y.size.w >> 20u, 0u);
+    return id + offset * 8u;
+}
+
 // One invocation: 4 chroma samples = 8 × 2 pixels. Samples past the frame's edge stay 0.
 @compute @workgroup_size(8, 8)
 fn yuv420(@builtin(global_invocation_id) local_id: vec3<u32>) {
-    // The high 24 flag bits select the first 64x16 group of an update.
-    // Use absolute invocation coordinates for all reads, stores and dither.
-    let offset = vec3<u32>((Y.size.w >> 8u) & 4095u, Y.size.w >> 20u, 0u);
-    let gid = local_id + offset * 8u;
+    let gid = movie_invocation(local_id);
     let w = Y.size.x;
     let h = Y.size.y;
     let stride = Y.size.z;
