@@ -1,8 +1,12 @@
 //! Offline measurements of independently decoded limited-range BT.709 I420 pairs.
+mod holds;
+
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use holds::{Holds, psnr};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Source {
@@ -37,27 +41,6 @@ fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
-fn psnr(mut reference: impl Read, mut decoded: impl Read, sizes: [u64; 3], frames: u32) -> io::Result<[f64; 3]> {
-    let mut sse = [0u128; 3];
-    let (mut a, mut b) = ([0u8; 16384], [0u8; 16384]);
-    for _ in 0..frames {
-        for (plane, mut left) in sizes.into_iter().enumerate() {
-            while left > 0 {
-                let n = left.min(a.len() as u64) as usize;
-                reference.read_exact(&mut a[..n])?;
-                decoded.read_exact(&mut b[..n])?;
-                let error: u64 = a[..n].iter().zip(&b[..n]).map(|(&x, &y)| u64::from(x.abs_diff(y)).pow(2)).sum();
-                sse[plane] += u128::from(error);
-                left -= n as u64;
-            }
-        }
-    }
-    if sse.contains(&0) {
-        return Err(invalid("lossless plane has infinite PSNR"));
-    }
-    Ok(std::array::from_fn(|i| 10.0 * (255.0_f64.powi(2) * sizes[i] as f64 * f64::from(frames) / sse[i] as f64).log10()))
-}
-
 fn vmaf(csv: impl BufRead, frames: u32) -> io::Result<f64> {
     let mut sum = 0.0;
     read_vmaf(csv, frames, "vmaf", |value| sum += value)?;
@@ -86,20 +69,26 @@ pub(super) fn read_vmaf(csv: impl BufRead, frames: u32, model: &str, mut consume
     Ok(())
 }
 
-fn ssimulacra2(dir: &Path, frames: u32) -> io::Result<f64> {
-    let mut sum = 0.0;
-    for i in 1..=frames {
+fn ssimulacra2(dir: &Path, frames: u32, holds: &Holds) -> io::Result<f64> {
+    let pairs = holds.pairs(frames);
+    for prefix in ["ref", "dist"] {
+        if dir.join(format!("{prefix}-{}.png", u64::from(pairs) + 1)).try_exists()? {
+            return Err(invalid("unexpected extra PNG after frame selection"));
+        }
+    }
+    let mean = holds.mean(frames, |i| {
         let output = Command::new("ssimulacra2").current_dir(dir).args([format!("ref-{i}.png"), format!("dist-{i}.png")]).output()?;
         if !output.status.success() {
             return Err(invalid("ssimulacra2 failed"));
         }
         let value = std::str::from_utf8(&output.stdout).ok().and_then(|s| s.trim().parse::<f64>().ok());
-        sum += value.filter(|x| x.is_finite() && *x <= 100.0).ok_or_else(|| invalid("invalid SSIMULACRA2 score"))?;
-    }
-    Ok(sum / f64::from(frames))
+        value.filter(|x| x.is_finite() && *x <= 100.0).ok_or_else(|| invalid("invalid SSIMULACRA2 score"))
+    })?;
+    println!("spatial PNG pairs scored {pairs}/{frames}");
+    Ok(mean)
 }
 
-fn perceptual(source: &Source, reference: &Path, decoded: &Path, dir: &Path) -> io::Result<[f64; 2]> {
+fn perceptual(source: &Source, reference: &Path, decoded: &Path, dir: &Path, holds: &Holds) -> io::Result<[f64; 2]> {
     let mut ffmpeg = Command::new("ffmpeg");
     ffmpeg.current_dir(dir).args(["-nostdin", "-v", "error", "-xerror"]);
     let size = format!("{}x{}", source.width, source.height);
@@ -109,8 +98,9 @@ fn perceptual(source: &Source, reference: &Path, decoded: &Path, dir: &Path) -> 
     // Split before RGB conversion so VMAF reads the original code values.
     let rgb =
         "colorspace=iall=bt709:irange=tv:all=bt709:trc=iec61966-2-1:range=tv:format=yuv444p,scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=rgb24";
+    let select = holds.filter();
     let graph = format!(
-        "[0:v]split[d][dp];[1:v]split[r][rp];[d][r]libvmaf=model=version=vmaf_v0.6.1:log_fmt=csv:log_path=scores.csv[v];[dp]{rgb}[dist];[rp]{rgb}[ref]"
+        "[0:v]split[d][dp];[1:v]split[r][rp];[d][r]libvmaf=model=version=vmaf_v0.6.1:log_fmt=csv:log_path=scores.csv[v];[dp]{select}{rgb}[dist];[rp]{select}{rgb}[ref]"
     );
     ffmpeg.args(["-filter_complex", &graph, "-map", "[v]", "-f", "null", "-"]);
     for (label, file) in [("[dist]", "dist-%d.png"), ("[ref]", "ref-%d.png")] {
@@ -119,7 +109,7 @@ fn perceptual(source: &Source, reference: &Path, decoded: &Path, dir: &Path) -> 
     if !ffmpeg.status()?.success() {
         return Err(invalid("ffmpeg failed, check libvmaf and colour conversion support"));
     }
-    Ok([vmaf(BufReader::new(File::open(dir.join("scores.csv"))?), source.frames)?, ssimulacra2(dir, source.frames)?])
+    Ok([vmaf(BufReader::new(File::open(dir.join("scores.csv"))?), source.frames)?, ssimulacra2(dir, source.frames, holds)?])
 }
 
 fn measure(source: &Source, distorted: &str) -> io::Result<Vec<f64>> {
@@ -132,13 +122,13 @@ fn measure(source: &Source, distorted: &str) -> io::Result<Vec<f64>> {
             return Err(invalid("wrong I420 length or non-file input"));
         }
     }
-    let planes = psnr(File::open(&reference)?, File::open(&decoded)?, sizes, source.frames)?;
+    let (planes, holds) = psnr(File::open(&reference)?, File::open(&decoded)?, sizes, source.frames)?;
     let dir = std::env::temp_dir().join(format!("software-bd-{}", std::process::id()));
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(&dir)?;
-    let result = perceptual(source, &reference, &decoded, &dir);
+    let result = perceptual(source, &reference, &decoded, &dir, &holds);
     fs::remove_dir_all(dir)?;
     Ok([planes.as_slice(), &result?].concat())
 }
@@ -159,7 +149,7 @@ mod tests {
         // Two original 2x2 frames. Mean square errors are 5, 4, and 16.
         let source = [80u8; 12];
         let decoded = [81, 81, 81, 81, 82, 84, 83, 83, 83, 83, 82, 84];
-        let scores = psnr(&source[..], &decoded[..], [4, 1, 1], 2).unwrap();
+        let (scores, _) = psnr(&source[..], &decoded[..], [4, 1, 1], 2).unwrap();
         for (actual, expected) in scores.into_iter().zip([41.141103565318915, 42.11020369539948, 36.08960378211985]) {
             assert!((actual - expected).abs() < 1e-10);
         }
