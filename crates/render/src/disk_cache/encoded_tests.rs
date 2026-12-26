@@ -328,6 +328,34 @@ fn complete_history_validates_before_replay_and_rejects_a_late_packet_change() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn history_rejects_a_short_read_even_when_the_previous_packet_supplies_the_missing_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path().join("cache"), 1 << 25).unwrap();
+    let original = EncodedUnit {
+        packets: vec![
+            EncodedPacket { data: vec![1; 32000], key: true, offset: 0, after: 1 },
+            EncodedPacket { data: vec![2; 17], key: false, offset: -3, after: 2 },
+            EncodedPacket { data: vec![3; 96000], key: false, offset: 3, after: 3 },
+            EncodedPacket { data: vec![3; 96000], key: false, offset: 0, after: u32::MAX },
+        ],
+    };
+    assert!(dc.put_encoded(1, original.clone(), &ReadFiles::default(), dc.drop_generation(), SystemTime::now()));
+    dc.flush();
+    let bytes = dc.encoded_bytes(1).unwrap();
+    let mut reader = dc.open_history(1, bytes, original.packets.len(), None).unwrap();
+    for expected in &original.packets[..3] {
+        assert_eq!(reader.packet().unwrap(), expected);
+    }
+    // Drop the footer and part of the identical final payload. A partial
+    // read into the previous packet could otherwise pass the checksum.
+    let file = fs::OpenOptions::new().write(true).open(dc.path(Kind::Encoded, 1)).unwrap();
+    file.set_len(bytes - 8 - 32000).unwrap();
+    assert!(reader.packet().is_err());
+    assert!(reader.finish(&dc).is_err());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn replayed_movie_depends_on_sources_through_publication() {
     let dir = tempfile::tempdir().unwrap();
     let dc = DiskCache::open(dir.path().join("cache"), 1 << 25).unwrap();

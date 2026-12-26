@@ -228,8 +228,10 @@ impl HistoryReader {
         }
         let len = packet_len(&header);
         let packet = &mut self.packet;
-        packet.data.clear();
-        packet.data.try_reserve_exact(len).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        // Keep the initialized prefix. Only growth needs zeroing, and no
+        // borrowed packet escapes until read_exact overwrites every byte.
+        let growth = len.saturating_sub(packet.data.len());
+        packet.data.try_reserve_exact(growth).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         packet.data.resize(len, 0);
         self.file.read_exact(&mut packet.data)?;
         if checksum(&packet.data) != record.sum {
