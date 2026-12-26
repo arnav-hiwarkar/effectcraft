@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
 use effectcraft_effects::Buf;
-use effectcraft_project::{GroupKind, Layer, LayerSource, Quality};
+use effectcraft_project::{FootageKind, GroupKind, ItemKind, Layer, LayerSource, Quality};
 use effectcraft_time::Tick;
 use rayon::prelude::*;
 
@@ -328,15 +328,27 @@ impl<'a> Renderer<'a> {
         let mut seen = std::collections::HashSet::new();
         let mut todo = vec![comp];
         while let Some(comp) = todo.pop().filter(|_| self.vector_failure.is_some()) {
-            for l in self.project.comp(comp).iter().flat_map(|c| &c.layers) {
+            if self.proxy_for(comp).is_some() {
+                return true;
+            }
+            let Some(c) = self.project.comp(comp) else { continue };
+            for l in &c.layers {
                 match l.source {
-                    LayerSource::Footage { .. } => return true,
+                    // (Essential Properties may put a movie in place of a still)
+                    LayerSource::Footage { item } if c.essential.is_some() || self.fails_unread(item) => return true,
                     LayerSource::Comp { item } if seen.insert(item) => todo.push(item),
                     _ => {}
                 }
             }
         }
         false
+    }
+
+    /// Does a strict export fail when footage `item`, or its proxy, can't be read? It does for movies
+    /// and vector pictures (`note_picture_failure`), not for stills.
+    pub(crate) fn fails_unread(&self, item: effectcraft_project::ItemId) -> bool {
+        let Some(ItemKind::Footage(f)) = self.project.item(item).map(|i| &i.kind) else { return false };
+        [Some(f), self.proxy_for(item)].into_iter().flatten().any(|f| f.has_video && (f.kind == FootageKind::Video || crate::is_vector_footage(f)))
     }
 
     /// Is what `layer` draws bounded by its rectangle, and all it depends on in its key?
