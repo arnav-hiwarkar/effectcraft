@@ -4877,6 +4877,7 @@ mod tests {
         let settled = |renderer| {
             let mut cx = Cx::new(&job);
             cx.exact_holds = true;
+            *cx.choice.get_mut().unwrap() = None;
             cx.decide(Choice { renderer, gpu_ms: None, cpu_ms: None, why: "test" });
             cx
         };
