@@ -170,6 +170,25 @@ fn picture(codec: Codec, mut data: &[u8], sync: bool) -> bool {
 }
 
 #[derive(Clone, Copy)]
+enum Transfer {
+    Full,
+    Surface,
+    SequentialSurface,
+}
+
+impl Transfer {
+    // Larger downloads only after the previous window was used in full.
+    // Count distinct frame requests so a held frame cannot earn read-ahead.
+    fn surface(first: usize, len: usize, used: u64, target: usize) -> Self {
+        if len > 1 && target == first + len && used.count_ones() as usize == len {
+            Self::SequentialSurface
+        } else {
+            Self::Surface
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Batch {
     format: Format,
     start: usize,
@@ -181,19 +200,23 @@ struct Batch {
 }
 
 impl Batch {
-    fn plan(format: Format, track: &Track, target: usize, room: usize, slots: usize, surface_trim: bool) -> Option<Self> {
+    fn plan(format: Format, track: &Track, target: usize, room: usize, slots: usize, transfer: Transfer) -> Option<Self> {
         let start = track.sync_sample_before(target);
         if start > target || !track.samples.get(start)?.is_sync {
             return None;
         }
-        let download = if surface_trim { target } else { start };
-        let keep = slots.min(16).min(room.min(WINDOW_LIMIT) / format.bytes());
+        let (download, max_keep, max_bytes) = match transfer {
+            Transfer::Full => (start, 16, WINDOW_LIMIT),
+            Transfer::Surface => (target, 16, WINDOW_LIMIT),
+            Transfer::SequentialSurface => (target, u64::BITS as usize, 4 * WINDOW_LIMIT),
+        };
+        let keep = slots.min(max_keep).min(room.min(max_bytes) / format.bytes());
         let limit = (target + keep).min(start + MAX_FRAMES).min(download + OUTPUT_LIMIT / format.bytes()).min(track.samples.len());
         let mut bytes = 0;
         let mut end = start;
         while end < limit {
             let sample = &track.samples[end];
-            if (!surface_trim && sample.is_sync && end != start) || sample.size as usize > INPUT_LIMIT - bytes {
+            if (matches!(transfer, Transfer::Full) && sample.is_sync && end != start) || sample.size as usize > INPUT_LIMIT - bytes {
                 break;
             }
             bytes += sample.size as usize;
@@ -234,13 +257,18 @@ pub(super) struct Route {
     tried: bool,
     ready: Option<(Format, process::Install)>,
     first: usize,
+    used: u64,
     frames: Vec<Arc<VideoFrame>>,
 }
 
 impl Route {
     pub(super) fn clear(&mut self) {
+        if !self.frames.is_empty() {
+            log::debug!("media: hardware window served {} distinct pictures of {}", self.used.count_ones(), self.frames.len());
+        }
         stats::evicted(self.frames.len() as u64);
         self.frames.clear();
+        self.used = 0;
     }
 
     pub(super) fn frame(
@@ -271,13 +299,21 @@ impl Route {
         if cancelled() {
             return Err(MediaError::Cancelled);
         }
-        if let Some(hit) = target.checked_sub(self.first).and_then(|i| self.frames.get(i)) {
+        if let Some(i) = target.checked_sub(self.first)
+            && let Some(hit) = self.frames.get(i)
+        {
+            self.used |= 1u64 << i;
             stats::hit();
             return Ok(Some(hit.clone()));
         }
+        let transfer = if cfg!(target_os = "macos") {
+            Transfer::surface(self.first, self.frames.len(), self.used, target)
+        } else {
+            Transfer::Full
+        };
         self.clear();
         let Some((format, install)) = &self.ready else { return Ok(None) };
-        let Some(batch) = Batch::plan(*format, track, target, room, slots, cfg!(target_os = "macos")) else { return Ok(None) };
+        let Some(batch) = Batch::plan(*format, track, target, room, slots, transfer) else { return Ok(None) };
         let Some(permit) = process::Permit::acquire() else { return Ok(None) };
         let Some(input) = batch.fragment(file, source, index) else {
             if cancelled() {
@@ -297,11 +333,19 @@ impl Route {
                 stats::decoded((batch.end - batch.start) as u64);
                 stats::frames((batch.end - batch.start) as u64);
                 self.first = target;
+                self.used = 1;
                 self.frames = pictures.into_iter().zip(&track.samples[target..batch.end]).map(|(mut frame, sample)| {
                     frame.pts = Tick::from_units(sample.pts, i64::from(track.timescale));
                     Arc::new(frame)
                 }).collect();
-                log::debug!("media: hardware download verified for {} pictures", self.frames.len());
+                log::debug!(
+                    "media: hardware download verified, input_frames={} surface_preroll={} pipe_bytes={} cached_frames={} process_us={}",
+                    batch.end - batch.start,
+                    batch.download - batch.start,
+                    (batch.end - batch.download) * batch.format.bytes(),
+                    self.frames.len(),
+                    started.elapsed().as_micros()
+                );
                 Ok(self.frames.first().cloned())
             }
             Err(error) => {
@@ -315,7 +359,7 @@ impl Route {
 
 #[cfg(test)]
 mod tests {
-    use super::{Batch, Codec, Format, WINDOW_LIMIT, colour, isobmff, picture, regular};
+    use super::{Batch, Codec, Format, Transfer, WINDOW_LIMIT, colour, isobmff, picture, regular};
     use crate::craft_source::tests::generated_h264_movie;
 
     #[test]
@@ -326,15 +370,15 @@ mod tests {
         assert!(regular(track));
         let format = Format { width: track.width, height: track.height, codec: Codec::Avc, ten: false };
         for target in [10, 5, 0, 7, 2, 9] {
-            let run = Batch::plan(format, track, target, WINDOW_LIMIT, 16, false).unwrap();
+            let run = Batch::plan(format, track, target, WINDOW_LIMIT, 16, Transfer::Full).unwrap();
             assert_eq!(run.start, track.sync_sample_before(target));
             assert!(run.start <= target && target < run.end);
             assert!(track.samples[run.start].is_sync);
             assert!(track.samples[run.start + 1..run.end].iter().all(|s| !s.is_sync));
             assert!(run.end == track.samples.len() || track.samples[run.end].is_sync);
-            assert!(Batch::plan(format, track, target, format.bytes() - 1, 16, false).is_none());
-            assert!(Batch::plan(format, track, target, WINDOW_LIMIT, 0, false).is_none());
-            let one = Batch::plan(format, track, target, format.bytes(), 16, false).unwrap();
+            assert!(Batch::plan(format, track, target, format.bytes() - 1, 16, Transfer::Full).is_none());
+            assert!(Batch::plan(format, track, target, WINDOW_LIMIT, 0, Transfer::Full).is_none());
+            let one = Batch::plan(format, track, target, format.bytes(), 16, Transfer::Full).unwrap();
             assert_eq!(one.end, target + 1);
         }
         let reordered = generated_h264_movie(12, 12, 2);
@@ -349,7 +393,7 @@ mod tests {
         let track = &file.tracks[0];
         let format = Format { width: track.width, height: track.height, codec: Codec::Avc, ten: false };
         let target = 3;
-        let run = Batch::plan(format, track, target, format.bytes() * 3, 16, true).unwrap();
+        let run = Batch::plan(format, track, target, format.bytes() * 3, 16, Transfer::Surface).unwrap();
         assert!(run.start < run.download);
         assert_eq!(run.download, target);
         assert_eq!(run.end - run.download, 3);
@@ -358,7 +402,19 @@ mod tests {
         let movie = generated_h264_movie(60, 60, 0);
         let file = isobmff::open(movie.bytes.as_ref()).unwrap();
         let track = &file.tracks[0];
-        let tail = Batch::plan(deep, track, 59, WINDOW_LIMIT, 16, true).unwrap();
+        // Two different requests at the start of a contiguous run earn a
+        // larger window. A hold, jump, or tight cache still limits it.
+        let planned = |used, target, room| {
+            let transfer = Transfer::surface(0, 2, used, target);
+            let batch = Batch::plan(deep, track, target, room, 64, transfer).unwrap();
+            batch.end - batch.download
+        };
+        let sequential = planned(0b11, 2, super::OUTPUT_LIMIT);
+        assert!(sequential > planned(0b01, 2, super::OUTPUT_LIMIT));
+        assert!(sequential > planned(0b11, 9, super::OUTPUT_LIMIT));
+        assert_eq!(planned(0b11, 2, deep.bytes()), 1);
+
+        let tail = Batch::plan(deep, track, 59, WINDOW_LIMIT, 16, Transfer::Surface).unwrap();
         assert!((tail.end - tail.start) * deep.bytes() > super::OUTPUT_LIMIT);
         assert_eq!(tail.end - tail.download, 1);
     }
