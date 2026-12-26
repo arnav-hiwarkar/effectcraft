@@ -762,7 +762,7 @@ impl VtEncoder {
         if index != self.submitted {
             return Err(format!("expected input frame {}, got {index}", self.submitted));
         }
-        let retain = !matches!(input, Input::Planar(_));
+        let retain = matches!(input, Input::Surface(_) | Input::Repeat);
         let buffer = match input {
             Input::Repeat => self.previous.take().ok_or("no retained surface in this job")?,
             fresh => {

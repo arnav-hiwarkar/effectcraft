@@ -301,7 +301,7 @@ mod helper {
     // depth. The disposable session cannot consume a live frame or timestamp.
     fn trial_record(config: VtConfig, queue: Queue) -> Result<Vec<u8>, String> {
         let mut trial = VtEncoder::new(config, queue)?;
-        let mut packets = trial.encode(0, Input::Planar(&mut Picture::from(config).grey().as_slice()))?;
+        let mut packets = trial.encode(0, Input::Grey)?;
         packets.extend(trial.flush()?);
         if !matches!(packets.as_slice(), [p] if p.key && p.pts == 0 && p.dts == 0) {
             return Err("VideoToolbox trial did not return one initial IDR at time zero".into());
@@ -339,7 +339,7 @@ mod helper {
             packets.extend(encoder.flush()?);
             assert_eq!(encoder.pending(), 0);
             assert!(encoder.flush().is_err());
-            assert!(encoder.encode(count, Input::Planar(&mut picture.grey().as_slice())).is_err());
+            assert!(encoder.encode(count, Input::Grey).is_err());
             encoder.confirm()?;
             assert_eq!(packets.len() as u64, count);
             assert!(packets[0].key);
