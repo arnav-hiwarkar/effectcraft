@@ -17,13 +17,6 @@ struct Record {
     sum: u64,
 }
 
-struct Verified<T> {
-    body: T,
-    sources: Sources,
-    file: BufReader<File>,
-    sum: u64,
-}
-
 /// Retained until publication. Recheck source stamps even after the last packet.
 pub struct Sources {
     files: EntryFiles,
@@ -120,25 +113,6 @@ impl DiskCache {
     /// Return a cursor only after verifying the complete entry, its embedded
     /// key, dependencies and advertised length. A miss never deletes a file.
     pub fn open_history(&self, key: u128, expected: u64, count: usize, stop: Option<&AtomicBool>) -> Option<HistoryReader> {
-        let verified = self.read_history(key, expected, count, |reader, bytes| Some((index(reader, bytes, count, stop)?, bytes as u64)))?;
-        let Verified { body: (records, body), sources, mut file, sum } = verified;
-        // Body includes its count. The last eight file bytes are the checksum.
-        file.seek(SeekFrom::Start(expected.checked_sub(8 + body)?.checked_add(4)?)).ok()?;
-        let packet = EncodedPacket { data: Vec::new(), key: false, offset: 0, after: 0 };
-        Some(HistoryReader { file, sum, length: expected, records: records.into_iter(), packet, sources })
-    }
-
-    /// Read a bounded group straight into the muxer's owned packet buffers.
-    /// Nothing escapes until the same envelope as a streamed history verifies.
-    pub fn read_group(&self, key: u128, expected: u64, count: usize, max_payload: usize, stop: Option<&AtomicBool>) -> Option<(EncodedUnit, Sources)> {
-        let verified = self.read_history(key, expected, count, |reader, bytes| {
-            let unit = encoded_read::packets(reader, bytes, Some((count, max_payload.min(MAX_PACKET))), stop)?;
-            unit.packets.iter().all(|p| !p.data.is_empty()).then_some(unit)
-        })?;
-        Some((verified.body, verified.sources))
-    }
-
-    fn read_history<T>(&self, key: u128, expected: u64, count: usize, decode: impl FnOnce(&mut dyn Read, usize) -> Option<T>) -> Option<Verified<T>> {
         let open = || {
             let generation = self.replay_generation()?;
             let drops = self.drops_now();
@@ -151,16 +125,18 @@ impl DiskCache {
                 return None;
             }
             let mut file = BufReader::new(file);
-            let (body, files, sum) = encoded_read::read_entry(&mut file, usize::try_from(expected).ok()?, key, count, MAX_LIST, decode)?;
+            let ((records, body), files, sum) = encoded_read::read_entry(&mut file, usize::try_from(expected).ok()?, key, count, MAX_LIST, |reader, bytes| {
+                Some((index(reader, bytes, count, stop)?, bytes as u64))
+            })?;
+            // Body includes its count. The last eight file bytes are the checksum.
+            file.seek(SeekFrom::Start(expected.checked_sub(8 + body)?.checked_add(4)?)).ok()?;
             self.file_checks.fetch_add(files.len() as u64, Ordering::Relaxed);
-            let mut sources = Sources { files, generation, drops };
+            let sources = Sources { files, generation, drops };
             if !sources.unchanged(self) {
                 return None;
             }
-            // Pending paths already passed against this immutable list.
-            // Keep the generation for reloads during delivery.
-            sources.drops.1 = Vec::new();
-            Some(Verified { body, sources, file, sum })
+            let packet = EncodedPacket { data: Vec::new(), key: false, offset: 0, after: 0 };
+            Some(HistoryReader { file, sum, length: expected, records: records.into_iter(), packet, sources })
         };
         let reader = open();
         if reader.is_none() {
@@ -172,7 +148,21 @@ impl DiskCache {
     }
 }
 
+impl Record {
+    fn timing(&self) -> (bool, i32, u32) {
+        let [_, _, _, _, key, a, b, c, d, e, f, g, h] = self.header;
+        (key == 1, i32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]))
+    }
+}
+
 impl HistoryReader {
+    /// Sync flag, composition offset and input count for each remaining packet.
+    /// Preflight a splice without reading payloads again. Packet delivery checks
+    /// that the header still matches the one indexed here.
+    pub fn timings(&self) -> impl ExactSizeIterator<Item = (bool, i32, u32)> + '_ {
+        self.records.as_slice().iter().map(Record::timing)
+    }
+
     /// Consume exactly one verified packet. A borrowed result cannot outlive
     /// the reusable buffer or be kept across the next call.
     pub fn packet(&mut self) -> io::Result<&EncodedPacket> {
@@ -191,9 +181,7 @@ impl HistoryReader {
         if checksum(&packet.data) != record.sum {
             return Err(invalid());
         }
-        packet.key = header[4] == 1;
-        packet.offset = i32::from_le_bytes(header[5..9].try_into().map_err(|_| invalid())?);
-        packet.after = u32::from_le_bytes(header[9..13].try_into().map_err(|_| invalid())?);
+        (packet.key, packet.offset, packet.after) = record.timing();
         let _ = self.records.next();
         Ok(packet)
     }

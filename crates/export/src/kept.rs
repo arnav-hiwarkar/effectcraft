@@ -235,6 +235,13 @@ pub(crate) enum Grid {
     Cuts(u64),
 }
 
+/// The MP4 track has one edit for all its groups, including a singleton tail.
+#[derive(Clone, Copy)]
+struct TrackClock {
+    step: i64,
+    delay: i64,
+}
+
 /// How this encoder divides the output. The muxer's final track description can still change
 /// after encoding the first picture. This plan only describes the units we can try to reuse.
 #[derive(Clone, Copy)]
@@ -245,7 +252,7 @@ pub(crate) struct StreamPlan {
     total: u64,
     /// Each group has its own encoder and rate control ([`StreamPlan::even`]): the length of a
     /// frame in the track's timescale, to check the order of pictures by.
-    even: Option<i64>,
+    even: Option<TrackClock>,
 }
 
 impl StreamPlan {
@@ -273,8 +280,8 @@ impl StreamPlan {
 
     /// A bitrate movie whose groups each start their own rate control. What came before a group
     /// does not show in it, though it may hold reordered pictures.
-    pub fn even(keyint: u32, total: u64, step: i64) -> Self {
-        Self { grid: Grid::Every(keyint.into()), placed: false, per_frame: 1, total, even: Some(step) }
+    pub fn even(keyint: u32, total: u64, step: i64, delay: i64) -> Self {
+        Self { grid: Grid::Every(keyint.into()), placed: false, per_frame: 1, total, even: Some(TrackClock { step, delay }) }
     }
 
     fn reusable(self) -> bool {
@@ -533,7 +540,7 @@ pub(crate) struct Stream<'c, 'a> {
     placed: bool,
     whole: bool,
     /// [`StreamPlan::even`]
-    even: Option<i64>,
+    even: Option<TrackClock>,
     keys: OnceLock<StreamKeys>,
     open: Mutex<Open>,
 }
@@ -569,8 +576,10 @@ impl<'c, 'a> Stream<'c, 'a> {
                 h.write(b"single-rate-history-v1");
                 h.write_u64(total);
             }
-            if even.is_some() {
-                h.write(b"even-group-rate-v1");
+            if let Some(clock) = even {
+                h.write(b"even-group-rate-v2");
+                h.write(&clock.step.to_le_bytes());
+                h.write(&clock.delay.to_le_bytes());
             }
             // Older one-frame movies cached the sample before the track's reorder edit.
             if total == 1 && module.format == OutputFormat::H264 && module.h264_preset != H264Preset::Speed {
@@ -1206,12 +1215,12 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
     fn take(&mut self, stream: &Stream, piece: &Piece) -> Option<EncodedUnit> {
         #[cfg(not(target_arch = "wasm32"))]
         if stream.independent() && !stream.cx.job.options.staged_timeline {
-            let read = stream.group_read(*piece)?;
-            if read.bytes > MAX_PIECE as u64 && stream.segment_spill() {
-                self.segment = Some(stream.segment(read)?);
+            let segment = stream.segment(*piece)?;
+            if segment.large() && stream.segment_spill() {
+                self.segment = Some(segment);
                 return None;
             }
-            return stream.buffered_group(read);
+            return segment.buffered(stream.kept);
         }
         if self.read.is_empty() {
             let next = self.pieces.iter().take_while(|p| matches!(p, Piece::Kept { .. })).take(self.ahead - 1);

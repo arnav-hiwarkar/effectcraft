@@ -290,14 +290,6 @@ fn complete_history_validates_before_replay_and_rejects_a_late_packet_change() {
     dc.flush();
     let length = dc.encoded_bytes(1).unwrap();
     let open = || dc.open_history(1, length, 2, None).unwrap();
-    let buffered = |cap, stop| dc.read_group(1, length, 2, cap, stop);
-    let stopped = AtomicBool::new(true);
-    assert!(buffered(original.len(), Some(&stopped)).is_none());
-    stopped.store(false, Ordering::Relaxed);
-    assert!(buffered(original.len() - 1, None).is_none());
-    let (owned, sources) = buffered(original.len(), Some(&stopped)).unwrap();
-    assert_eq!(owned, original);
-    assert!(sources.unchanged(&dc));
     assert!(dc.open_history(1, length, 3, None).is_none());
     assert!(dc.open_history(1, length - 1, 2, None).is_none());
     assert!(dc.open_history(1, length, 2, Some(&AtomicBool::new(true))).is_none());
@@ -321,8 +313,6 @@ fn complete_history_validates_before_replay_and_rejects_a_late_packet_change() {
     assert!(reader.packet().is_err());
     assert!(reader.finish(&dc).is_err());
     assert!(dc.open_history(1, length, 2, None).is_none());
-    assert!(buffered(original.len(), None).is_none());
-    assert_eq!(owned, original);
     assert!(path.exists());
 }
 
