@@ -96,3 +96,30 @@ BD-rate, exercise interrupted overwrites, or reproduce all G6 stress scenes.
 Keep these gates open until the corresponding evidence exists. Scripts
 consume trusted local CI artifacts. They do not authenticate externally
 supplied logs or inspect how captures were produced.
+
+## Matched-quality diagnostic
+
+Run `python3 bench/rate_gate.py study.json` separately for every scene and
+rate mode. Each study is a trusted manifest with `run` (ID and attempt),
+`scene`, `mode` (`cq` or `bitrate`), and the movie plan fields from
+`codec_name` through `audio` above. Include `reference` (path to native
+unpadded, display-order, pre-encode YUV) and `reference_sha256`. The
+reference must be the same for both builds. Do not use a decoded movie
+as the source. Supply a `base` and `head` object, each containing a
+`commit` SHA and a `movies` list. Each list entry contains the encoder
+`setting`, `path` and `sha256`. Paths are relative to the manifest. Use
+at least four distinct settings per build in increasing order of measured
+video payload size. The script measures video packet bytes directly and
+excludes audio and container overhead.
+
+This tool handles 8-bit and 10-bit planar YUV 4:2:0 only. Both builds must
+meet the same metadata, timing and geometry plan. The script computes
+per-frame Y, U and V PSNR from ffmpeg's rounded frame statistics and pools
+normalized squared errors for each plane. It integrates piecewise-linear
+log payload size against pooled PSNR over the shared quality range. Duration
+is fixed, so the fractional size difference equals the fractional bitrate
+difference. For each frame the tool compares PSNR at the combined rate
+knots inside the shared size interval. It reports the largest drop, frame
+number, matched size and overlap widths without extrapolation. Flat curves,
+infinite scores, no shared interval or invalid inputs block scoring. The
+report always marks the remaining quality and corpus checks as open.

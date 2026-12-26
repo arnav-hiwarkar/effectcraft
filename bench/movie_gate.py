@@ -18,10 +18,10 @@ def require(ok, why):
         raise Rejected(why)
 
 
-def run(tool, *args):
+def run(tool, *args, stdin=None):
     result = subprocess.run(
         [tool, "-v", "warning", *args], capture_output=True, text=True,
-        timeout=900, check=True,
+        timeout=900, check=True, stdin=stdin,
     )
     require(not result.stderr.strip(), f"{tool} diagnostic: {result.stderr[:500]}")
     return result.stdout

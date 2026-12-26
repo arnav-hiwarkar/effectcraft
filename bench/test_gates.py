@@ -8,6 +8,7 @@ from pathlib import Path
 
 from corpus_gate import CLASSES, REPS, digest, summarize, validate
 from movie_gate import Rejected, inspect_movie
+from rate_gate import compare, diagnose, point
 
 
 class Movie(unittest.TestCase):
@@ -42,6 +43,19 @@ class Movie(unittest.TestCase):
             with self.assertRaisesRegex(Rejected, "audio duration"):
                 inspect_movie(movie, dict(plan, audio=dict(plan["audio"], samples=3839)))
             self.assertNotEqual(frames[0], frames[-1])
+            # The known one-code offset on every plane gives equal finite PSNR.
+            shifted = root / "shifted.yuv"
+            shifted.write_bytes(bytes(value + 1 for value in pixels))
+            bad = dict(plan, mode="cq", run="123.1", scene="drift", reference=shifted.name,
+                       reference_sha256=hashlib.sha256(pixels).hexdigest(),
+                       base={"commit": "a"*40}, head={"commit": "b"*40})
+            with self.assertRaisesRegex(Rejected, "reference mismatch"):
+                diagnose(bad, root)
+            sample = point(movie, shifted, plan)
+            self.assertGreater(sample["video_bytes"], 0)
+            self.assertLess(sample["video_bytes"], movie.stat().st_size)
+            self.assertEqual(sample["y"], sample["u"])
+            self.assertEqual(sample["v"], sample["u"])
             raw.write_bytes(bytes([pixels[0] + 1]) + pixels[1:])
             with self.assertRaisesRegex(Rejected, "reconstruction mismatch at frame 0"):
                 inspect_movie(movie, plan, raw)
@@ -98,6 +112,31 @@ class Aggregate(unittest.TestCase):
                      [dict(rows[0], head=dict(metric, audio=digest(42)))] + rows[1:]):
             with self.assertRaises(Rejected):
                 summarize(plan, case)
+
+
+class Rate(unittest.TestCase):
+    def test_matched_rate_catches_frame_pop_and_known_shift(self):
+        base = [dict(video_bytes=100 * 2**i, y=[30 + 2*i] * 100) for i in range(4)]
+        shifted = [dict(row, video_bytes=row["video_bytes"] * 2) for row in base]
+        result = compare(base, shifted, "y", 100)
+        self.assertAlmostEqual(result["bd_rate_pct"], 100)
+        self.assertAlmostEqual(result["worst_frame_delta_db"], -2)
+        self.assertAlmostEqual(result["matched_video_bytes"][0], shifted[0]["video_bytes"])
+        self.assertAlmostEqual(result["matched_video_bytes"][-1], base[-1]["video_bytes"])
+
+        pop = [dict(row, y=row["y"].copy()) for row in base]
+        pop[2]["y"][47] -= 3
+        result = compare(base, pop, "y", 100)
+        self.assertEqual(result["worst_frame"], 47)
+        self.assertAlmostEqual(result["worst_frame_delta_db"], -3)
+        self.assertLess(result["bd_rate_pct"], 1)
+
+        for bad in (base[:3], list(reversed(base)), base[:3] + [base[2]],
+                    [dict(row, y=[v+10 for v in row["y"]]) for row in base],
+                    [dict(row, video_bytes=row["video_bytes"] * 100) for row in base],
+                    [dict(base[0], y=[float("inf")]*100)] + base[1:]):
+            with self.assertRaises(Rejected):
+                compare(base, bad, "y", 100)
 
 
 if __name__ == "__main__":
