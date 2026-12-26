@@ -751,6 +751,59 @@ impl<'a> Renderer<'a> {
         Some(SolidBlur { item, quality: self.quality(layer), radius: radius.to_bits(), iterations: iterations.to_bits(), dimensions, repeat_edge })
     }
 
+    /// A translated solid has no filter footprint outside the source pixels
+    /// under the clip. Do not populate a whole-layer cache entry with a piece.
+    fn draw_clipped_solid(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Canvas, opacity: f32, blank: bool) -> Option<Region> {
+        let r = self.clip?;
+        if self.job.is_none()
+            || self.depth != 0
+            || self.profile.is_some()
+            || self.opts.backend != crate::Backend::Cpu
+            || self.whole_raster
+            || !self.top
+            || !r.within(canvas.width, canvas.height)
+            || !matches!(layer.source, LayerSource::Solid { .. })
+            || layer.blend_mode != BlendMode::Normal
+            || layer.track_matte.is_some()
+            || layer.preserve_transparency
+            || layer.switches.collapse
+            || layer.layer_styles().is_some()
+            || layer.masks().is_some_and(|m| !m.children.is_empty())
+            || layer.effects().is_some_and(|fx| !fx.children.is_empty())
+            || !self.independent_2d(ctx, layer)
+            || self.blurred(ctx, layer)
+            || cache::has_expression(&layer.props)
+            || self.pipe.to_blend().is_some()
+        {
+            return None;
+        }
+        let grid = self.solid_grid(layer)?;
+        let area = u64::from(r.x1 - r.x0) * u64::from(r.y1 - r.y0);
+        if area > u64::from(grid.width) * u64::from(grid.height) / 16 {
+            return None;
+        }
+        let window = SourceWindow { size: [grid.width, grid.height], offset: [0.0; 2], scale: grid.scale };
+        let m = self.window_matrix(ctx, layer, window);
+        if !whole_pixel_shift(&m) || m.0[2] != [0.0, 0.0, 1.0] || !m.0[0][2].is_finite() || !m.0[1][2].is_finite() {
+            return None;
+        }
+        // The whole-shift raster path samples by direct indexing, including
+        // at the first and last visible pixels. Fractional placement must
+        // retain the original neighbour samples and takes the ordinary path.
+        let axis = |lo, hi, shift: f64, extent: u32| {
+            let at = |v: u32| (f64::from(v) - shift).clamp(0.0, f64::from(extent)) as u32;
+            (at(lo), at(hi))
+        };
+        let (x0, x1) = axis(r.x0, r.x1, m.0[0][2], grid.width);
+        let (y0, y1) = axis(r.y0, r.y1, m.0[1][2], grid.height);
+        if x0 == x1 || y0 == y1 {
+            return Some(Region::Empty);
+        }
+        let img = Image::filled(x1 - x0, y1 - y0, grid.pixel);
+        let buf = Arc::new(Buf { img, offset: [-f64::from(x0), -f64::from(y0)], scale: grid.scale });
+        Some(self.draw_plain(ctx, layer, (&buf, None), canvas, opacity, blank))
+    }
+
     fn draw_plain(&self, ctx: &EvalCtx, layer: &Layer, (buf, key): (&Arc<Buf>, Option<u64>), canvas: &mut Canvas, opacity: f32, blank: bool) -> Region {
         // Worked out once, for the bounds and the warp: with motion blur it evaluates the layer's
         // transform, its expressions and its parents' at every probe and sub-sample.
@@ -845,6 +898,11 @@ impl<'a> Renderer<'a> {
                 *canvas = accumulated;
             }
             return Region::Full;
+        }
+        if self.clip.is_some()
+            && let Some(changed) = self.draw_clipped_solid(ctx, layer, canvas, opacity, blank)
+        {
+            return changed;
         }
         // Only the finished pixels are shared. Placement, opacity, blend and
         // quantisation still belong to this layer. Release a miss before building.
@@ -1316,7 +1374,15 @@ impl<'a> Renderer<'a> {
         }
         let whole = color::PxRect { x0: 0, y0: 0, x1: size.0, y1: size.1 };
         let covered = matte.as_deref().map_or(whole, Coverage::rect);
-        if covered.x0 >= covered.x1 || covered.y0 >= covered.y1 {
+        let empty = covered.x0 >= covered.x1 || covered.y0 >= covered.y1;
+        // A stateful effect expression still observes this sample when the
+        // moving footprint leaves the canvas. It also rules out a bounded
+        // reach below. Keep the empty fast path for expression-free stacks.
+        if empty {
+            let stateful = layer.switches.effects && layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled && cache::has_expression(g)));
+            if stateful {
+                let _ = self.adjusted_backdrop(ctx, layer, canvas.image(), whole);
+            }
             return Region::Empty;
         }
         let canvas = canvas.image();
@@ -1447,9 +1513,15 @@ impl<'a> Renderer<'a> {
         if self.active_accel().is_some() || fx.any_prop(&mut |p| p.has_expression()) {
             return None;
         }
+        // A different starting point for a running box sum can move the
+        // result across a hard edge threshold. Keep those mixed stacks whole.
+        let edge_sensitive = fx.groups().any(|g| {
+            let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return false };
+            g.enabled && matches!(effect.as_str(), "ec.blur.smart" | "ec.blur.bilateral")
+        });
         // Each effect reads what the one before it made. Noise needs the
         // canvas coordinates even though it reads no neighbouring pixels.
-        let (mut uses_origin, mut running_sum) = (false, false);
+        let (mut uses_origin, mut other_spatial) = (false, false);
         let reach = fx.groups().filter(|g| g.enabled).try_fold([0_u32; 2], |reach, g| {
             let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return None };
             if cache::pointwise_effect(effect) || effectcraft_effects::audio_fx::is_audio_effect(effect) {
@@ -1460,17 +1532,21 @@ impl<'a> Renderer<'a> {
                 uses_origin = true;
                 return Some(reach);
             }
-            let [x, y] = effectcraft_effects::blur_reach_xy(effect, &params, self.opts.scale)?;
+            let [x, y] = if edge_sensitive {
+                [effectcraft_effects::edge_blur_reach(effect, &params, self.opts.scale)?; 2]
+            } else {
+                effectcraft_effects::blur_reach_xy(effect, &params, self.opts.scale)?
+            };
             if effect == "ec.blur.directional" {
                 uses_origin = true;
             } else {
-                running_sum |= x != 0 || y != 0;
+                other_spatial |= x != 0 || y != 0;
             }
             Some([reach[0].checked_add(x)?, reach[1].checked_add(y)?])
         })?;
         // Keep the full-canvas running-sum start when combined with
         // a previously unbounded origin-dependent effect.
-        (!(uses_origin && running_sum)).then_some(reach)
+        (!(uses_origin && other_spatial)).then_some(reach)
     }
 
     /// Does the adjustment layer cover every canvas pixel fully? The usual one does: a solid of
