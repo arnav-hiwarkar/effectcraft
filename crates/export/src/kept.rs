@@ -404,13 +404,14 @@ impl<'c, 'a> Stream<'c, 'a> {
 
     /// The next frame's packets (in decoding order), written when the encoder had taken the
     /// frames before `taken` (`u64::MAX`: at the end of the stream).
-    pub fn add(&self, packets: &[EncodedPacket], taken: u64) {
-        if packets.first().is_some_and(|p| p.key) {
+    /// Borrow the muxer's bytes until the entire frame, including alpha, fits.
+    pub fn add(&self, data: &[u8], alpha: Option<&[u8]>, key: bool, offset: i32, taken: u64) {
+        if key {
             self.finish();
         }
         let mut open = lock(&self.open);
         open.frames += 1;
-        open.bytes = open.bytes.saturating_add(packets.iter().map(|p| p.data.len()).sum());
+        open.bytes = open.bytes.saturating_add(data.len()).saturating_add(alpha.map_or(0, <[u8]>::len));
         if open.bytes > MAX_PIECE {
             open.packets.clear();
         } else {
@@ -420,7 +421,9 @@ impl<'c, 'a> Stream<'c, 'a> {
                 Grid::Cuts(_) => u32::try_from(taken.saturating_sub(open.start)).unwrap_or(u32::MAX),
                 Grid::Each | Grid::Every(_) => open.frames as u32,
             };
-            open.packets.extend(packets.iter().map(|p| EncodedPacket { after, ..p.clone() }));
+            for bytes in std::iter::once(data).chain(alpha) {
+                open.packets.push(EncodedPacket { data: bytes.to_vec(), key, offset, after });
+            }
         }
         drop(open);
         if self.grid == Grid::Each {
@@ -435,7 +438,8 @@ impl<'c, 'a> Stream<'c, 'a> {
         let Some((frames, packets)) = whole else { return };
         let files = self.kept.take_files(frames.clone());
         if let Some(files) = files.filter(|_| packets.len() as u64 == (frames.end - frames.start) * self.per_frame as u64) {
-            self.put(frames, EncodedUnit { packets }, &files);
+            let unit = EncodedUnit { packets };
+            self.put(frames, unit.len() as u64, &files, || unit);
         }
     }
 
@@ -446,8 +450,8 @@ impl<'c, 'a> Stream<'c, 'a> {
         matches!(self.grid, Grid::Cuts(_)) && open.frames <= 1 && open.start + 1 == end && end < self.total
     }
 
-    fn put(&self, frames: Range<u64>, unit: EncodedUnit, files: &ReadFiles) {
-        let (kept, bytes) = (self.kept, unit.len() as u64);
+    fn put(&self, frames: Range<u64>, bytes: u64, files: &ReadFiles, unit: impl FnOnce() -> EncodedUnit) {
+        let kept = self.kept;
         if !self.cx.sound() || kept.room.load(Ordering::Relaxed) < bytes {
             return;
         }
@@ -464,7 +468,7 @@ impl<'c, 'a> Stream<'c, 'a> {
         }
         let key = Self::ended(h, count);
         if known.is_some() {
-            try_keep(&kept.room, &kept.done, key, bytes, || kept.cache.put_encoded(key, unit, files, kept.cache.drop_generation(), kept.started));
+            try_keep(&kept.room, &kept.done, key, bytes, || kept.cache.put_encoded(key, unit(), files, kept.cache.drop_generation(), kept.started));
         }
     }
 
@@ -474,8 +478,12 @@ impl<'c, 'a> Stream<'c, 'a> {
         let _ = self.kept.take_files(frames.iter().copied());
         let Some(files) = files.filter(|_| data.len() <= MAX_PIECE) else { return };
         for k in frames {
-            let packet = EncodedPacket { data: data.to_vec(), key: true, offset: 0, after: 1 };
-            self.put(*k..k + 1, EncodedUnit { packets: vec![packet] }, &files);
+            // Held frames may share a key. Copy the file only after reserving
+            // room for a key this job has not already stored.
+            self.put(*k..k + 1, data.len() as u64, &files, || {
+                let packet = EncodedPacket { data: data.to_vec(), key: true, offset: 0, after: 1 };
+                EncodedUnit { packets: vec![packet] }
+            });
         }
     }
 }
