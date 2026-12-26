@@ -146,8 +146,7 @@ impl Software {
             Failure::Late => HardwareRefusal::Declined("its trial timed out".into()),
             Failure::Io(e) => HardwareRefusal::Declined(format!("its trial failed: {e}")),
         };
-        let keyint = whole.keyint.min(TRIAL_KEYINT);
-        let request = Request { frames: keyint + 2, keyint, ..whole };
+        let request = trial_request(whole);
         let limits = Limits { stop, by: Some(by) };
         let mut stream = Stream::start(request, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
         let luma = (request.width * request.height) as usize;
@@ -164,6 +163,16 @@ impl Software {
         packets.extend(stream.finish(limits).map_err(failed)?);
         Trial::from_packets(request, &packets, r).map_err(declined)
     }
+}
+
+fn trial_request(whole: Request) -> Request {
+    // For a single group there is no second key deadline to probe. Keep
+    // the real period and exercise an inter picture if the movie has one.
+    if matches!(whole.provider, Provider::AomAv1Realtime8 | Provider::KvazaarHevcFast) && whole.frames <= whole.keyint {
+        return Request { frames: whole.frames.min(2), ..whole };
+    }
+    let keyint = whole.keyint.min(TRIAL_KEYINT);
+    Request { frames: keyint + 2, keyint, ..whole }
 }
 
 /// The live session must keep the trial's parameter sets. Kvazaar's sets are
@@ -488,6 +497,22 @@ mod tests {
             assert!(name(&format!("aom-av1@{bad}")).is_some_and(|r| r.is_err()), "{bad}");
         }
         assert!(Software::parse("svt-av1", "SvtAv1EncApp").is_some_and(|r| r.is_err()));
+    }
+
+    #[test]
+    fn trial_crosses_a_second_key_only_when_the_movie_needs_it() {
+        for (api, codec) in [("aom-av1", HardwareCodec::Av1), ("kvazaar", HardwareCodec::Hevc)] {
+            let encoder = Software::parse(api, "/opt/enc").unwrap().unwrap();
+            let whole = encoder.request(&request(codec)).unwrap();
+            let single = Request { frames: 1, ..whole };
+            assert_eq!(trial_request(single), single);
+            let group = Request { frames: whole.keyint, ..whole };
+            let short = trial_request(group);
+            assert_eq!(short.keyint, whole.keyint);
+            assert!(short.frames > 1 && short.frames < group.frames);
+            let long = trial_request(Request { frames: group.frames + 1, ..whole });
+            assert!(long.frames > long.keyint && long.frames < group.frames);
+        }
     }
 
     #[test]
