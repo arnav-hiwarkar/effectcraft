@@ -208,6 +208,7 @@ pub(crate) struct Producer<'a> {
     size: (u32, u32),
     translation: Option<Translation<'a>>,
     search_job: Option<&'a crate::Job<'a>>,
+    saliency: Option<crate::cert::saliency::Plan<'a>>,
 }
 
 impl<'a> Producer<'a> {
@@ -220,7 +221,9 @@ impl<'a> Producer<'a> {
             && job.options.hardware.is_none()
             && size == (comp.width, comp.height)
             && std::ptr::eq(job.comp()?, comp);
-        Some(Self { size, translation: Translation::new(job, comp, size), search_job: search.then_some(job.job) })
+        let search_job = search.then_some(job.job);
+        let saliency = search_job.filter(|_| std::env::var("EFFECTCRAFT_SALIENCY_ROI").as_deref() == Ok("1")).and_then(crate::cert::saliency::Plan::new);
+        Some(Self { size, translation: Translation::new(job, comp, size), search_job, saliency })
     }
 
     pub(crate) fn for_frame(&self, pixels: &Pixels, index: u64) -> Option<Priors> {
@@ -229,7 +232,10 @@ impl<'a> Producer<'a> {
             Pixels::Rgba(bytes) if probe(bytes, self.size) => Some(Confidence::Sampled),
             _ => None,
         };
-        let search = search::plane(self, index, source.zip(before));
+        let mut search = search::plane(self, index, source.zip(before));
+        if index > 0 && search.is_empty() && let Some(plan) = &self.saliency {
+            search::protect(plan, pixels, self.size, index, &mut search);
+        }
         let hints = Priors { index, size: self.size, source, repeated_rows, search };
         if let Some(s) = hints.source {
             log::trace!(target: "effectcraft_export", "prior index={index} layer={:?} region={:?} transition={:?} qp_delta={:?} confidence={:?}",
