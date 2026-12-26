@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use effectcraft_engine::project::{Comp, Heard, ItemId, ItemKind, Node, Project, PropGroup};
+use effectcraft_engine::render::cache::preview::Frame as PreviewFrame;
 use effectcraft_engine::render::disk_cache::{self, DiskCache};
 use effectcraft_engine::render::reads::{ReadFiles, ReadLog};
 use effectcraft_engine::render::{AutoTicket, CancellableFootage, ExprHost, FootageSource, LayerCache, RenderOpts, Renderer};
@@ -2379,8 +2380,8 @@ impl Worker {
             slot = None;
         }
         // `files`: the source files the frame was made of (see `render::reads`).
-        let (ci, files) = match from_disk {
-            Some(hit) => hit,
+        let (ci, files, preview) = match from_disk {
+            Some((ci, files)) => (ci, files, None),
             None => match self.render_guarded(&job).filter(|_| !job.cancel.load(Ordering::Relaxed)) {
                 Some(rendered) => rendered,
                 // Called off (frames it read may be missing) or failed: not cached, and not
@@ -2398,6 +2399,9 @@ impl Worker {
             // Made of a file as it was before File ▸ Reload Footage dropped it: shown, but its
             // list can't vouch for it, so neither this worker nor `persist_missing` stores it.
             files.mark_incomplete();
+        }
+        if let Some(preview) = preview {
+            preview.finish(&job.src.layer_cache, job.key.revision, &files);
         }
         let files = Arc::new(files);
         // Publish the shared frame and wake the viewer before optional RGBA conversion
@@ -2536,11 +2540,12 @@ impl Worker {
 
     /// [`Worker::render_job`], again on the CPU if it panicked (the panic hook has logged it);
     /// `None` if that panicked too. With the source files the frame was made of.
-    fn render_guarded(&self, job: &Job) -> Option<(FrameImage, ReadFiles)> {
+    fn render_guarded(&self, job: &Job) -> Option<(FrameImage, ReadFiles, Option<PreviewFrame>)> {
         let attempt = |gpu: bool| {
             let files = ReadLog::new();
-            let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.render_job(job, gpu, &files))).ok()?;
-            Some((img, files.into_files()))
+            let mut preview = None;
+            let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.render_observed(job, gpu, &files, &mut preview))).ok()?;
+            Some((img, files.into_files(), preview))
         };
         let img = attempt(true).or_else(|| {
             log::error!("a frame render panicked (frame {})", job.key.frame);
@@ -2620,6 +2625,10 @@ impl Worker {
     /// Render a frame; `gpu: false` keeps it off the GPU compositor. The source files it reads
     /// are noted in `files` (a GPU attempt that falls back to the CPU notes both renders').
     fn render_job(&self, job: &Job, gpu: bool, files: &ReadLog) -> FrameImage {
+        self.render_observed(job, gpu, files, &mut None)
+    }
+
+    fn render_observed(&self, job: &Job, gpu: bool, files: &ReadLog, preview: &mut Option<PreviewFrame>) -> FrameImage {
         let footage = job.footage();
         let mut r = Renderer::new(&job.src.project, &footage, job.opts);
         r.expr = job.src.expr.as_deref();
@@ -2686,6 +2695,8 @@ impl Worker {
             }
             return img;
         }
+        *preview = PreviewFrame::begin(&r);
+        r.preview = preview.as_ref();
         if let Some(g) = gpu {
             // The GPU composites and the frame is read back.
             return match r.comp_frame_scoped(job.comp, job.t, |a| gpu_attempt(g, || a.comp_frame(&r, job.comp, job.t))) {

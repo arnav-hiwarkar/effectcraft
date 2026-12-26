@@ -37,6 +37,7 @@ mod damage;
 mod dependencies;
 mod held;
 mod nested;
+pub mod preview;
 
 pub use across::FrameKeys;
 pub(crate) use damage::pointwise;
@@ -49,6 +50,8 @@ pub use damage::{Damage, DrawnRects};
 /// unchanged, #3184).
 pub struct LayerCache {
     inner: Mutex<Inner>,
+    previews: std::sync::OnceLock<Box<Mutex<preview::Inventory>>>,
+    demand: std::sync::OnceLock<Box<Mutex<preview::Census>>>,
     disk: Mutex<Option<Arc<crate::disk_cache::DiskCache>>>,
     /// Another persistent store when there is no disk cache (the browser's, [`PrefetchStore`]).
     store: Mutex<Option<Arc<dyn LayerStore>>>,
@@ -244,6 +247,8 @@ impl LayerCache {
     /// A cache holding at most `budget` bytes of pixels.
     pub fn new(budget: usize) -> LayerCache {
         LayerCache {
+            previews: Default::default(),
+            demand: Default::default(),
             inner: Mutex::new(Inner {
                 map: HashMap::new(),
                 order: Default::default(),

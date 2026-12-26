@@ -599,6 +599,7 @@ struct Work {
     cache_budget: usize,
     /// The session's disk cache ([`ExportJob::kept`]).
     disk_cache: Option<std::sync::Arc<effectcraft_render::disk_cache::DiskCache>>,
+    preview: Option<effectcraft_render::cache::preview::Snapshot>,
 }
 
 /// Where a relative render output goes when there is no default folder and the project is unsaved:
@@ -643,6 +644,7 @@ pub(crate) async fn run_items(
         gpu_frames: s.prefs.memory.gpu_frames(),
         cache_budget: s.export_cache_budget(),
         disk_cache: s.disk_cache.clone(),
+        preview: None,
     };
     run_work(work, shared, notify).await;
 }
@@ -687,6 +689,11 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         s.items_total = w.items.len();
     }
     let caches = RunCaches::new(w.cache_budget);
+    if let Some(preview) = w.preview {
+        caches.cpu.count_preview_demand(preview);
+    }
+    let mut requested_frames = 0_u64;
+    let mut complete = true;
     // (a second output draws the same frames again, so what it may reuse is kept)
     if w.items.iter().map(Vec::len).sum::<usize>() == 1 {
         for cache in [&caches.gpu, &caches.cpu] {
@@ -719,6 +726,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             }
             let PlannedOutput { item: mitem, path, module, segment } = planned;
             let mut outcome = planned.outcome(&w.project, OutputState::Rendering);
+            requested_frames = requested_frames.saturating_add(outcome.frames_total);
             let report = |outcome| lock(&shared.updates).push(ItemUpdate::Output { id: item.id, index: mi, outcome });
             report(outcome.clone());
             let output_start = web_time::Instant::now();
@@ -830,6 +838,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             }
         }
         let seconds = active_seconds(&t1, item_paused);
+        complete &= r.is_ok();
         let up = match r {
             Ok(res) => ItemUpdate::Finished { id: item.id, status: RenderStatus::Done, seconds, output: Some(res.path), timing: res.timing },
             Err(e) if e == CANCELLED => ItemUpdate::Finished { id: item.id, status: RenderStatus::UserStopped, seconds, output: None, timing: None },
@@ -841,6 +850,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         lock(&shared.updates).push(up);
         notify(shared);
     }
+    caches.cpu.report_preview_demand(requested_frames, complete && !shared.cancel.load(Ordering::Relaxed));
     let mut s = lock(&shared.state);
     s.items_done = w.items.len();
     s.current = None;
@@ -1338,6 +1348,11 @@ impl Session {
             gpu_frames: self.prefs.memory.gpu_frames(),
             cache_budget: self.export_cache_budget(),
             disk_cache: self.disk_cache.clone(),
+            preview: if !allow_missing && (self.accel.is_none() || !self.project.settings.gpu_acceleration) {
+                self.layer_cache.preview_snapshot(self.revision)
+            } else {
+                None
+            },
         };
         let shared = Arc::new(JobShared::default());
         if wait {

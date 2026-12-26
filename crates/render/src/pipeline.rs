@@ -269,6 +269,7 @@ impl<'a> Renderer<'a> {
             expr: None,
             opts,
             cache: None,
+            preview: None,
             reads: None,
             object_matte_warning: None,
             vector_failure: None,
@@ -2114,6 +2115,9 @@ impl<'a> Renderer<'a> {
             self.note_unkeyed();
         }
         if let Some((b, files)) = self.cached(key) {
+            if let Some(mut census) = self.cache.and_then(LayerCache::preview_demand) {
+                census.hit();
+            }
             if let Some(t) = timing.as_deref_mut() {
                 t.cached = true;
             }
@@ -2131,8 +2135,16 @@ impl<'a> Renderer<'a> {
             Some(r.apply_effects_timed(ctx, layer, buf, false, usize::MAX, timing.map(|t| &mut t.effects)))
         });
         let files = if nested.is_some() { self.unkeyed(&files) } else { files };
-        let (buf, files) = self.keep(key, Arc::new(buf?), &files);
-        Some((buf, key, files))
+        if let Some(mut census) = self.cache.and_then(LayerCache::preview_demand) {
+            census.miss(self, ctx, layer, key, buf.as_ref(), &files);
+        }
+        let (buf, kept_files) = self.keep(key, Arc::new(buf?), &files);
+        if let Some(frame) = self.preview
+            && Arc::ptr_eq(&files, &kept_files)
+        {
+            frame.drawn(self, ctx, layer, key, &buf, &files);
+        }
+        Some((buf, key, kept_files))
     }
 
     /// Whether [`Self::layer_input`] of `layer` (through its first `effects` effects) is kept in the
