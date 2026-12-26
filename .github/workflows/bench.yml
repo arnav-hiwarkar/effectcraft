@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
-        with: { ref: 10wh/hw-encode, fetch-depth: 0 }
+        with: { ref: 10wh/hw-vt, fetch-depth: 0 }
       - uses: Swatinem/rust-cache@v2
         with: { prefix-key: hw-mac, workspaces: ". -> target\nhelpers/videotoolbox -> target" }
       # (the helper first: it fails fast and is all that is new)
