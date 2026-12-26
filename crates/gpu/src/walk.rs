@@ -783,6 +783,9 @@ pub(crate) fn place_uploaded(
     if let [m] = pl.matrices.as_slice() {
         return ops::warp_q(e, target, src, m, ops::WarpOptions { sampling: pl.sampling, mode, opacity, seed: pl.seed }, None, levels);
     }
+    if let Some(blended) = ops::blend_shutter(e, target, src, pl, mode, opacity, levels) {
+        return blended;
+    }
     let acc = e.zeros(target.width, target.height);
     let acc = ops::accumulate_warps(e, acc, src, &pl.matrices, pl.sampling);
     ops::blend_full(e, target, &acc, mode, opacity, pl.seed, levels)

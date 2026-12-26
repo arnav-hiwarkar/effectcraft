@@ -2,6 +2,8 @@
 //! dependencies. Keep each source snapshot until the job commits, even if
 //! another export replaces the cache entry under the same picture address.
 
+use effectcraft_project::render_queue::GroupMissStage;
+
 use super::{EncodedPacket, EncodedUnit, HistoryReader, Kept, MAX_FILE, MAX_PIECE, Ordering, Piece, Read, Sources, Stream, TrackClock, history, lock};
 
 /// Charge streamed lists by their serialized size and buffered ones by their
@@ -147,23 +149,23 @@ impl Stream<'_, '_> {
     }
 
     /// All samples are owned before submission, so validate them in one pass.
-    pub(super) fn buffered_group(&self, read: Read, repeated: bool) -> Option<EncodedUnit> {
+    pub(super) fn buffered_group(&self, read: Read, repeated: bool) -> Result<EncodedUnit, GroupMissStage> {
         let cache = self.kept.cache;
         let generation = cache.drop_generation();
         if cache.is_dropping() {
-            return None;
+            return Err(GroupMissStage::CacheChanged);
         }
-        let (unit, sources) = cache.read_group(read.key, read.bytes, read.packets, MAX_PIECE, self.cx.job.options.stop)?;
-        self.preflight_group(unit.packets.iter().map(|p| (p.key, p.offset, p.after)))?;
+        let (unit, sources) = cache.read_group(read.key, read.bytes, read.packets, MAX_PIECE, self.cx.job.options.stop).ok_or(GroupMissStage::Read)?;
+        self.preflight_group(unit.packets.iter().map(|p| (p.key, p.offset, p.after))).ok_or(GroupMissStage::PacketTiming)?;
         if cache.drop_generation() != generation || cache.is_dropping() || !self.kept.replay_valid_revision() {
-            return None;
+            return Err(GroupMissStage::CacheChanged);
         }
         let mut proofs = lock(&self.kept.segments);
-        if repeated && !sources.matches_files(proofs.originals.get(&read.key)?) {
-            return None;
+        if repeated && !sources.matches_files(proofs.originals.get(&read.key).ok_or(GroupMissStage::OriginalMissing)?) {
+            return Err(GroupMissStage::SourcesDiffer);
         }
-        proofs.retain(sources)?;
-        Some(unit)
+        proofs.retain(sources).ok_or(GroupMissStage::ProofBudget)?;
+        Ok(unit)
     }
 
     pub(super) fn segment(&self, Read { key, bytes, packets: count }: Read) -> Option<Box<Segment>> {
@@ -353,7 +355,12 @@ mod tests {
                     let rest = runs.next(3);
                     assert!(rest.fresh);
                     assert_eq!((rest.start, rest.end), (3, 9));
-                    assert!(stream.cx.timing(0.0, 3).encoder.contains("planned 6 frames, loaded 0"));
+                    let receipt = stream.cx.timing(0.0, 3);
+                    assert!(receipt.encoder.contains("planned 6 frames, loaded 0"));
+                    let groups = receipt.group_repeats.unwrap();
+                    assert!(groups.loaded_frames < groups.planned_frames);
+                    assert_eq!(groups.first_miss.unwrap().frame, rest.start);
+                    assert!(receipt.packet_replay.is_none());
                     return;
                 }
                 for start in [3, 6] {
@@ -366,7 +373,11 @@ mod tests {
                         .unwrap();
                     assert_eq!(bytes, [1, 2, 3]);
                 }
-                let label = stream.cx.timing(0.0, 9).encoder;
+                let receipt = stream.cx.timing(0.0, 9);
+                let groups = receipt.group_repeats.unwrap();
+                assert_eq!(groups.planned_frames, groups.loaded_frames);
+                assert!(groups.first_miss.is_none());
+                let label = receipt.encoder;
                 assert!(label.contains("planned 6 frames, loaded 6"), "{label}");
                 assert!(!label.contains("muxed"), "{label}");
                 assert_eq!(stream.kept.reused.load(Ordering::Relaxed), 0, "nothing came from an earlier export");
@@ -432,7 +443,9 @@ mod tests {
             cache.flush();
             assert!(cache.holds_encoded(key));
             assert!(runs.next(3).fresh);
-            assert!(stream.cx.timing(0.0, 3).encoder.contains("planned 3 frames, loaded 0"));
+            let receipt = stream.cx.timing(0.0, 3);
+            assert!(receipt.encoder.contains("planned 3 frames, loaded 0"));
+            assert_eq!(receipt.group_repeats.unwrap().first_miss.unwrap().stage, GroupMissStage::SourcesDiffer);
         });
     }
 
@@ -734,7 +747,7 @@ mod tests {
             let mut runs = Runs::new(Some(stream), 5, 1);
             let read = stream.group_read(runs.pieces[0]).unwrap();
             assert!(stream.segment(read).is_none());
-            assert!(stream.buffered_group(read, false).is_none());
+            assert!(matches!(stream.buffered_group(read, false), Err(GroupMissStage::PacketTiming)));
             assert!(runs.next(0).fresh);
             assert!(runs.ended(3));
             assert!(runs.next(3).replay());

@@ -40,18 +40,29 @@ struct Vp9Pair {
     _permit: Option<crate::credits::Permit>,
 }
 
+impl Drop for Vp9Pair {
+    fn drop(&mut self) {
+        self.color.report("colour");
+        if let Some(alpha) = &self.alpha {
+            alpha.report("alpha");
+        }
+    }
+}
+
 impl Vp9Pair {
-    fn new(cfg: &craft_video::vp9::EncoderConfig, alpha: bool, reuse: bool) -> Self {
+    fn new(tracks: &vp9::Tracks, reuse: bool) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
-        let permit = vp9::Lane::scratch(cfg)
-            .filter(|_| reuse)
-            .and_then(|bytes| crate::credits::try_acquire(crate::credits::Stage::Encode, bytes * (1 + usize::from(alpha))));
+        let bytes = tracks.scratch(reuse);
         #[cfg(not(target_arch = "wasm32"))]
-        let reuse = permit.is_some();
-        let make = || vp9::Lane::new(cfg, reuse);
+        let permit = if bytes == 0 { None } else { crate::credits::try_acquire(crate::credits::Stage::Encode, bytes) };
+        #[cfg(not(target_arch = "wasm32"))]
+        let admitted = permit.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let admitted = false;
+        let make = |cfg| vp9::Lane::new(cfg, admitted && reuse, admitted && tracks.screen);
         Self {
-            color: make(),
-            alpha: alpha.then(make),
+            color: make(&tracks.color),
+            alpha: tracks.alpha.as_ref().map(make),
             #[cfg(not(target_arch = "wasm32"))]
             _permit: permit,
         }
@@ -472,9 +483,17 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         frame_rate: fps,
         loop_filter: true,
     };
+    let lossless_alpha = alpha && std::env::var("EFFECTCRAFT_VP9_LOSSLESS_ALPHA").is_ok_and(|v| v == "1");
     let window = crate::admission::admit(job, comp, st.total);
-    let reuse = !cfg!(target_arch = "wasm32") && !window.limited() && std::env::var("EFFECTCRAFT_VP9_HOLDS").is_ok_and(|v| v == "1");
-    let new_gops = |frames| crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, frames, || Ok(Vp9Pair::new(&cfg, alpha, reuse)));
+    let can_retain = !cfg!(target_arch = "wasm32") && !window.limited();
+    let screen = can_retain && std::env::var("EFFECTCRAFT_VP9_SCREEN").is_ok_and(|v| v == "1");
+    let tracks = vp9::Tracks::new(cfg, alpha, lossless_alpha, screen);
+    let cfg = &tracks.color;
+    if lossless_alpha {
+        log::debug!(target: "effectcraft_export", "WebM VP9 lossless alpha outside colour bitrate target");
+    }
+    let reuse = can_retain && std::env::var("EFFECTCRAFT_VP9_HOLDS").is_ok_and(|v| v == "1");
+    let new_gops = |frames| crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, frames, || Ok(Vp9Pair::new(&tracks, reuse)));
     let mut gops = new_gops(0..st.total)?;
     let (span_start, span_end) = job.settings.span(comp);
     let mut audio = OpusTrack::new(job, span_start, span_end)?;
@@ -503,6 +522,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     // The byte input may also arrive as a GPU-packed colour and coverage pair.
     // Share one neutral chroma plane across both channels and all packed frames.
     let neutral = std::sync::OnceLock::new();
+    let chroma = || neutral.get_or_init(|| vec![128u8; w.div_ceil(2) as usize * h.div_ceil(2) as usize]);
     let input = if alpha { Input::Rgba8 } else { Input::Yuv420(Codes420::EightMean.into()) };
     let packed = gops.parallel() && job.gpu_gop_planes();
     let render = |ks| job.gop_frames(comp, ks, (channels, w, h), input, packed);
@@ -521,7 +541,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         let (color, a) = match px {
             Pixels::Vp9Alpha(p, a) if alpha => {
                 let Some(ea) = alpha_enc.as_mut() else { return Err(planes_mismatch()) };
-                let c = neutral.get_or_init(|| vec![128u8; w.div_ceil(2) as usize * h.div_ceil(2) as usize]);
+                let c = chroma();
                 let mut encode_alpha = || Some(ea.encode(a, c, c));
                 if limited { (planes(p), encode_alpha()) } else { rayon::join(|| planes(p), encode_alpha) }
             }
@@ -541,27 +561,20 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
                     }
                     planes(&rgba_to_yuv420_mean(px, w as usize, h as usize))
                 };
-                let mut encode_alpha = || {
-                    alpha_enc.as_mut().map(|ea| {
-                        let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
-                        ea.encode(&y, &u, &vv)
-                    })
-                };
-                if limited { (encode_color(), encode_alpha()) } else { rayon::join(encode_color, encode_alpha) }
+                let mut encode_alpha = || alpha_enc.as_mut().map(|ea| ea.encode_coverage(px, chroma()));
+                if limited || !alpha { (encode_color(), encode_alpha()) } else { rayon::join(encode_color, encode_alpha) }
             }
             _ => return Err(planes_mismatch()),
         };
         let color = color?;
         let coverage = a.transpose()?;
-        if color.is_empty() || coverage.as_ref().is_some_and(|packet| packet.is_empty() || packet.key != color.key) {
-            return Err(ExportError::Encode("empty or unsynchronised WebM VP9 packet".into()));
-        }
+        tracks.validate(k, &color, coverage.as_ref())?;
         let a = coverage.map(|packet| packet.data);
         Ok(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a, discard_ns: 0 })
     };
     let beside = Beside::shared();
-    let plan = StreamPlan::vp9(&cfg, alpha, total);
-    let stream = Stream::new(job, comp, plan, || format!("{codes:?}{cfg:?}"));
+    let plan = StreamPlan::vp9(cfg, alpha, total);
+    let stream = Stream::new(job, comp, plan, || tracks.description(&codes));
     let mut runs = Runs::new(stream.as_ref(), total, 1);
     runs.repeat(gops.encoders().len());
     let mut i = 0;

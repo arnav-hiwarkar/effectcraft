@@ -12,24 +12,33 @@ Use a native CLI render with `--gpu` and an explicit trusted
 `--video-helper`. Use a GPU-enabled project and confirm which renderer
 actually ran. Set `EFFECTCRAFT_GPU_SURFACE_LEASE=1` for the export.
 Devices without MAPPABLE_PRIMARY_BUFFERS copy tight packed storage into
-a readback buffer and lend that mapping to the helper. To request direct
+a readback buffer and borrow it for the exchange write. To request direct
 storage mapping on a supported headless device, also set
 `EFFECTCRAFT_GPU_DIRECT_MAP=1` before device creation. Compare both
 routes on discrete GPUs. [wgpu's feature guide](https://docs.rs/wgpu/latest/wgpu/struct.Features.html#associatedconstant.MAPPABLE_PRIMARY_BUFFERS)
 warns that mapping primary buffers can be expensive on separate memory.
+Check the staging counters to distinguish these paths.
 The standalone host example alone does not attach a GPU.
 
 The job must report hardware use and accept the exact semiplanar layout.
-Keep the existing progressive RGB, limited BT.709, full-size, uncropped
-and unscaled admission. Skip persistent read logging and CPU adapters.
+Use progressive RGB, limited BT.709 and no crop. Skip persistent read
+logging and CPU adapters.
 NV12 requires width divisible by four. P010LE requires even width, a
 deep project, direct float conversion and valid high-aligned limited codes.
 Both require even height. Preserve 8-bit RGB dithering for deep projects
-delivering NV12. An 8-bit project delivering Main10 keeps the planar
-RGB8 conversion. A missing capability or busy surface credit can still
-use the ordinary packed GPU route. A bad map or invalid completed input
-takes the existing render retry before submission. A failed hardware
-submission aborts the movie.
+delivering NV12. An 8-bit project delivering Main10 keeps byte-derived
+codes. A missing capability or busy surface credit can still use the
+ordinary packed GPU route at unchanged dimensions. A bad map or invalid
+completed input takes the existing render retry before submission.
+After dispatch, preserve the hardware job’s error and drain policy.
+
+With `EFFECTCRAFT_GPU_FUSED_RESIZE=1`, an output resize can run in
+the packing shader when each reduction is at most 2× and the requested
+size matches the visible output exactly. If both leases are pinned or
+a lease exceeds its budget, a temporary slot can run the same filter,
+copy the tight result and unmap before delivery. If that also fails,
+preserve the output-module filter on fallback. Never deliver an unscaled
+picture at the requested size.
 
 The packing shader writes tight Y followed by CbCr. Each invocation owns
 complete output words. The queue pins submitted work separately from the
@@ -46,7 +55,17 @@ The opt-in queue caps lookahead at two. Record any lost overlap.
 
 The v1 host borrows the map for a synchronous exchange-file write. The
 helper reads its own slot and may retain its encoder input independently.
-This is zero owned host-plane copies on the producer for admitted frames.
+Leases eliminate the owned producer copy. Temporary pictures pay it.
+
+With `EFFECTCRAFT_RETAIN_SURFACE=1` and negotiated `repeat_surface`,
+consecutive submissions sharing the same immutable picture can use
+`encode.repeat_surface`. The host keeps only a weak identity. A different
+picture, planar input or new job breaks the chain. Each repeat takes its
+own display timestamp, output slot and acknowledgement. VideoToolbox
+resubmits its retained pixel buffer. The pipe bridge reuses its last
+validated bytes but still writes a complete picture to the encoder pipe.
+Older helpers keep receiving full pictures.
+
 There is **no cross-process GPU handle import**. No device handle, mapping
 address or queue index travels over JSON. File slot reuse cannot signal
 native surface release. An actual import would require an exportable
@@ -65,15 +84,48 @@ interleaves U and V and uses the high ten bits for P010. Both layouts
 can occupy the same number of bytes, so a reused allocation alone
 cannot identify the packing.
 
-Odd planar frames and mean-colour chroma keep the original conversion.
-Odd hardware surfaces are still refused. Software GPU adapters keep the
+Odd planar frames use the one, two or four pixels present in each
+chroma cell. Mean-colour chroma keeps the original planar conversion.
+Odd hardware output is refused before shader creation. An odd input may
+still resize to a supported even output. Software GPU adapters keep the
 ordinary renderer. Both layouts admit integer translations and bilinear
-pans. Each fractional axis adds one pixel to the filter footprint before
-clipping. The shader samples one texel for an aligned draw, two for a
-one-axis pan and four for diagonal motion. Exterior taps are transparent.
+pans. Bilinear filtering keeps all four taps, including neighbours
+with zero weight that can still produce NaNs. For small source buffers
+(up to 4096 pixels) with a verified safe channel range, aligned axes
+skip the second tap. Exterior taps are transparent.
 Bicubic sampling, fractional nearest-neighbour placement, scaling,
 rotation, multiple shutter samples and an unavailable fused pipeline
 use the prepared layer in the original warp.
+
+For a native GPU render with progressive RGB and an encoder taking
+separate planes, try `EFFECTCRAFT_GPU_PLANAR_RESIZE=1`. This is independent
+of surface leases and hardware acceleration in the encoder. The first
+batch, queued submissions and packed GOP draws use the same admission.
+Require the visible and coded sizes to agree, no cropping, no persistent
+read tracking and at most 2× reduction per axis. A failed or malformed map
+takes the original render and output filter for that picture. The ordinary
+unscaled kernel cannot substitute here.
+
+The filter sees premultiplied pixels before background compositing.
+Keep destination-coordinate dither, repeated edges for mean chroma,
+byte-derived ten-bit codes for RGB8 and unquantized float input for
+deep Main10. The resized planar route can produce odd visible dimensions
+for a codec accepting them. Only semiplanar slots use tight CbCr sizing.
+
+## Byte movies and coverage
+
+The same final draw can feed the existing byte movie converter on
+native hardware GPUs. Uncompressed and ProRes byte inputs keep the
+selected background, straight RGBA, premultiplied RGBA or matte mode.
+VP9 alpha keeps a separate full-resolution coverage plane. Its chroma
+mean repeats the last column or row at odd edges. Luma and coverage
+are written once per real pixel. Colour can be dithered and coverage
+keeps its original undithered rounding.
+
+This route requires the exporter's existing progressive, uncropped,
+unscaled byte input admission. Deep encoder inputs retain their existing
+paths. A missing fused pipeline reuses the prepared layer in the normal
+warp before byte conversion. NV12 and P010 carry no alpha plane.
 
 ## Byte ledger
 
@@ -90,9 +142,29 @@ held capacity add no copy by themselves.
 | Owned host plane copy | 2A | 2A | 0 | 0 |
 | Producer subtotal, 8-bit / 10-bit | 23.5 / 31 | 20.5 / 25 | 20.5 / 25 | 17.5 / 19 |
 | Host to file | 2A | 2A | 2A | 2A |
-| File to VT input or scratch | 2A | 2A | 2A | 2A |
-| VT planar scratch to CoreVideo | 2A | 2A | 0 | 0 |
-| Through VT input, 8-bit / 10-bit | 32.5 / 49 | 29.5 / 43 | 26.5 / 37 | 23.5 / 31 |
+| File to VT input | 2A | 2A | 2A | 2A |
+| VT planar row scratch and interleave | 4A/3 | 4A/3 | 0 | 0 |
+| VT planar luma shift, 10-bit only | 4A/3 | 4A/3 | 0 | 0 |
+| Through VT input, 8-bit / 10-bit | 31.5 / 51 | 28.5 / 45 | 26.5 / 37 | 23.5 / 31 |
+
+At integration revision 603256018 the VT reader places Y and the two
+halves of each chroma row directly in the pitched destination. Chroma
+occupies A/3. Copying each row into scratch and interleaving it back
+moves that payload twice, each time reading and writing it. Ten-bit
+planar luma occupies 2A/3 and shifts in place. The table excludes
+validation reads on both layouts. See
+[the VT reader](../../helpers/videotoolbox/src/picture.rs).
+
+For the [pipe bridge](../../helpers/craft-hwencode/src/bin/hwencode-provider/picture.rs),
+charge 4A for both sides of the exchange and another 2A for the pipe
+writer through its kernel buffer. The planar reader places Y directly,
+then interleaves the chroma scratch once (2A/3), shifting ten-bit luma in
+place (4A/3). A retained repeat still costs the pipe writer 2A. The
+separate MF whole-movie hold can omit later pipe writes after preflight.
+Count unchanged full submissions there as fresh exchanges plus a comparison.
+Exclude process-side reads, startup probes and device upload from this
+boundary. The application writes borrowed planes directly on little-endian
+hosts. Charge another 2A for the ten-bit swap on big-endian planar input.
 
 For the final translated Normal draw, compare the whole sequence
 from the backdrop onward. Fusing this draw into either packing kernel removes
@@ -102,14 +174,73 @@ read. The blank texture can still be allocated and bound. Multilayer
 draws retain the backdrop read. The table starts at an already rendered
 canvas and excludes these savings.
 
-These are logical payload passes for the bundled VT helper. Exclude
-allocation zeroing, validation scans, control traffic, padding, driver
-copies, cache effects and encoder reads. P010 has range or alignment
-checks in export, host and helper. Other helpers may repack. Map access
-can be slow on discrete devices. The modeled savings against direct
-planar are **6 or 12 B/px** through VT input, assuming one lease per
-display frame. For N repeats charge the producer once and delivery N
-times. CPU fallback must be accounted separately.
+These are logical payload passes for the bundled VT helper at unchanged
+dimensions. Exclude allocation zeroing, validation scans, control traffic,
+padding, driver copies, cache effects and encoder reads. P010 has range
+or alignment checks in export, host and helper. Other helpers may repack.
+Mapping primary storage can be slow on discrete devices.
+
+For resized output, replace 16 with 16 times the filter tap count
+(4 low, 16 high) per output pixel. A temporary semiplanar copy adds 2A
+to the corresponding lease column. If the control downloads an entire
+3840×2160 RGBA32F source, the map spans 132,710,400 bytes. Packing to
+1920×1080 maps 3,110,400 or 6,220,800 bytes. Those ratios of 42.67
+and 21.33 apply to mapped spans only. Discard this comparison if the
+control already downloads packed output.
+
+Count every producer invocation, including any remaps. For F fresh
+uploads and H retained submissions at fixed dimensions, exchange payload
+averages A × F / (F + H) per displayed pixel. One upload serving ten
+timestamps yields 0.15 or 0.30 B/px. Each fresh VT surface adds 4A of
+logical delivery traffic. Retained submissions add no exchange payload.
+Account for CPU fallback separately.
+
+### Remaining copies by producer
+
+Start at a completed image, count both ends of each explicit copy, and
+stop before helper I/O. A transform has separate input and output traffic.
+D is the pitched packed allocation divided by visible output pixels.
+For planar output with sample width b bytes and visible dimensions W×H,
+A = b × (WH + 2 ceil(W/2) ceil(H/2)) / WH. Use the actual padded
+storage size for D. The on-device filter reads T logical float taps.
+These formulas cover full aligned work unless indicated.
+
+| Producer | Explicit copies | Logical producer B/px |
+|---|---|---|
+| CPU RGBA8 canvas to planar or surface | 0 | 4 + A |
+| CPU float to byte RGBA then planar | 0, one RGBA8 intermediate | 16 + 8 + A |
+| CPU float to packed surface or deep planar | 0 | 16 + A |
+| GPU direct planar | 1 host | 16T + D + 2A |
+| GPU staged planar | 1 staging, 1 host | 16T + 3D + 2A |
+| GPU direct or staged lease | 0 or 1 staging | 16T + A or 16T + 3A |
+| GPU temporary surface | lease costs plus 1 host | add 2A |
+| GPU RGBA or matte | 1 host, optional staging | 28 direct, 36 staged |
+| GPU VP9 colour plus alpha | 1 host, optional staging | planar formula with A = 2.5 and D including coverage for even dimensions |
+| GPU float download before CPU fallback | 1 texture to staging, 1 host | 64 per source pixel before CPU work |
+| Device-local compute consumer | 0 packed readback copies | 16 + D before consumer, no hardware encoder import |
+| Held packed remap | 0 staging, 0 or 1 host | 0 for a lease, 2A for an owned result |
+| Reuse of the same submitted picture | 0 producer | 0, account for helper delivery separately |
+
+On odd mean-colour or VP9-alpha edges replace the one-tap pixel count
+with four taps per chroma cell. For damage, charge actual kernel reads
+and storage writes, both ends of each staged band, and the whole host
+copy when owned. A remap still spans the entire buffer. Final GPU
+composition fusion changes the texture inputs as described above.
+A float fallback with crop, resize, effects or field weaving can add
+further reads and writes. Decode, encoding, audio and file publication
+are outside this producer boundary.
+
+At 4K→1080p the float download costs 256 logical copy B/output pixel
+before filtering. The aligned staged planar route instead pays 6 or 12
+copy B/px, direct planar 3 or 6. The staged route still pays 64 or 256
+filter tap B/px and a packed write. Cache locality, synchronization and
+the CPU filter it replaces determine whether this saves any wall time.
+A single extra 2A copy accounts for at most 6/256 = 2.35% of the float
+control traffic if present. An RGBA8 round trip accounts for at most
+8/256 = 3.13%. Park both as isolated 8% byte targets in this regime.
+Likewise, even on unscaled UHD, removing planar row padding saves zero
+when the rows are already aligned. These bounds say nothing about a
+slow mapping wait or real bus bandwidth.
 
 The historical 41 B/px estimate starts at footage decode and uses a
 different pipeline. Its 12–16 B/px target assumes a byte canvas and a
@@ -122,28 +253,39 @@ canvas write 5.5, canvas read and final plane write 5.5, encoder read
 
 ## Prove it wrong
 
-Compare planar output and leases with and without staging on the same host
-and adapter. Alternate order for at least five cold pairs per scene.
+Compare staged and direct modes with and without leases on the same
+host and adapter. Vary retention and resize separately. Alternate order
+for at least five cold pairs per scene.
 Keep depth, encoder, GOP, rate, quality, audio, concurrency and delivery
 settings fixed. Include startup, drain, validation and publication.
 Run diagnostics separately with
 `RUST_LOG=effectcraft_gpu=debug,effectcraft_helper_host=debug`.
 Use a fresh process or subtract cumulative counters on an isolated
-context. The GPU record gives submitted pixels, mapped span, explicit
-copy bytes, allocation and copy time excluding map waits, and completed
-lease bytes. The hardware receipt counts accepted submissions, including
-holds. The helper-host record times successful input writes excluding
-slot waits and control sends. These intervals can overlap. Never add
+context. The GPU record separates planar, resized planar, leased,
+temporary, RGBA and VP9-alpha requests. Each path reports logical B/px
+and copy B/px, including held remaps and abandoned work. Multiply
+`staging_payload + host_payload` by two for copy traffic. Never add
+`map_bytes` to it. Compare `TransferStats.frame_payload` against the
+resized path to detect a return to full float downloads. It is a subset
+of completed synchronous `float_payload`, which includes intermediates.
+The corresponding pitched span is `float_map_bytes`. A top-level preview
+on the same context can also contribute, so isolate the job. The temporary slot counters `copied_surface_frames` and
+`copied_surface_bytes` distinguish pressure from planar fallback. The
+bytes already count in both host reads and writes. The hardware receipt
+reports retained submissions separately from full uploads. The helper-host
+record times successful input writes excluding slot waits and control
+sends. These intervals can overlap. Never add
 them to infer exposed wall time. A zero mapping count proves no trial.
 
 | Regime | Expected limitation or disproof |
 |---|---|
 | Demo and heavy effects | Draw or intermediate downloads may dominate. Count every fallback. |
-| Static titles and cards | Holds amortize producer work. Every display sample still needs delivery. |
+| Static titles and cards | Compare shared pictures with identical independent allocations. Verify each timestamp. |
 | Moving artwork and footage | Fresh frames expose the most producer copies. Decode uploads can dominate. |
 | 4K | More bytes saved per frame. Compare discrete and shared memory separately. |
 | Deep 10-bit | Check sub-byte ramps, CbCr order and all alignment bits. Include validation cost. |
-| Alpha, odd dimensions, crop, resize and fields | Preserve existing refusal or fallback. No credit for silently changed output. |
+| Resize under pressure | Hold two leases. Verify map spans, filter quality and every output size. |
+| Alpha, odd dimensions, crop and fields | Preserve existing refusal or fallback. No credit for silently changed output. |
 
 Reject changed dimensions, colour, depth, PTS, keyframe or audio alignment
 on independent decode. Exercise delayed replies, cancel, loss, trim,
@@ -161,3 +303,12 @@ Park that software regime. Historical fork capture 71753ae34 used a CPU
 compositor and a null helper. Its two-slot UHD transport cost 3.94 ms
 per frame versus 0.51 ms for a plain copy. Neither experiment measures
 a physical GPU with a real encoder. The hardware kill verdict is open.
+
+In [the archived fork run](https://github.com/arnav-hiwarkar/effectcraft/actions/runs/51940120036)
+the H.264 null-helper moving trials spent at most 0.15/2.23 = 6.73%
+of export time in the encoder stage. Moving UHD peaked at 0.17/3.40 =
+5.00%. Even treating every busy encoder second as removable falls below
+8% in those trials. Park encoder-side transport alone there. Cards UHD
+reached 0.28/3.24 = 8.64% in one trial, so this argument cannot kill
+it. A null helper emits no usable movie. No current timing, throughput
+or quality result follows from these historical controls.

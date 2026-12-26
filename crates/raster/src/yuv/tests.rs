@@ -1,4 +1,4 @@
-use super::{Planes, rgba_to_yuv420, rgba_to_yuv420_bits, rgba_to_yuv420_pair, unit};
+use super::{Planes, rgba_to_yuv420, rgba_to_yuv420_bits, rgba_to_yuv420_mean, rgba_to_yuv420_pair, unit};
 
 #[test]
 fn split_reciprocal_matches_division_for_every_input_byte() {
@@ -103,5 +103,71 @@ fn converted_patch_preserves_neighbours_at_every_block_remainder() {
             }
             assert_eq!(actual, want, "width {w}");
         }
+    }
+}
+
+fn check_surface<const N: usize>(rgba: &[u8], w: usize, scale: f32, store: impl Fn(u16) -> [u8; N]) {
+    let (top, bottom) = rgba.as_chunks::<4>().0.split_at(w);
+    let mut y = vec![[0; N]; 2 * w + 2];
+    let mut uv = vec![[0; N]; w + 2];
+    let (yt, yb) = y[1..1 + 2 * w].split_at_mut(w);
+    let code = |v| store(crate::whole(scale * v + 0.5) as u16);
+    super::surface::rgba8_pair([top, bottom], [yt, yb], &mut uv[1..1 + w], code).unwrap();
+    let reference = scalar(rgba, w, 2, scale);
+    let expected_y: Vec<_> = reference.y.into_iter().map(&store).collect();
+    let expected_uv: Vec<_> = reference.u.into_iter().zip(reference.v).flat_map(|(u, v)| [store(u), store(v)]).collect();
+    assert_eq!(&y[1..1 + 2 * w], expected_y, "luma width {w}, scale {scale}");
+    assert_eq!(&uv[1..1 + w], expected_uv, "chroma width {w}, scale {scale}");
+}
+
+#[test]
+fn byte_surfaces_match_independent_codes_across_native_suffixes() {
+    // Also put the four adversarial cells just after the first 16 columns.
+    // Shift the source by one byte and the outputs by a whole sample.
+    for w in (8..=50).step_by(2) {
+        let mut src = vec![0];
+        src.extend(picture(w, 2));
+        let rgba = &mut src[1..];
+        if w >= 24 {
+            for row in rgba.chunks_exact_mut(w * 4) {
+                row.copy_within(..32, 64);
+            }
+        }
+        check_surface(rgba, w, 1.0, |v| [v as u8]);
+        check_surface(rgba, w, 4.0, |v| (v << 6).to_le_bytes());
+
+        let stride = w + 5;
+        let mut y = vec![0; 2 * stride];
+        let (mut u, mut v) = (vec![0; w / 2], vec![0; w / 2]);
+        super::yuv420_row_pair_strided(rgba, &mut y[3..], stride, &mut u, &mut v, |x| crate::whole(4.0 * x + 0.5) as u16);
+        let expected = scalar(rgba, w, 2, 4.0);
+        let mut padded = vec![0; 2 * stride];
+        for (row, values) in padded.chunks_exact_mut(stride).zip(expected.y.chunks_exact(w)) {
+            row[3..3 + w].copy_from_slice(values);
+        }
+        assert_eq!((y, u, v), (padded, expected.u, expected.v), "width {w}");
+    }
+}
+
+#[test]
+fn mean_chroma_bands_match_individually_converted_pairs_and_odd_tail() {
+    for w in [1, 17, 128] {
+        let pair = picture(w, 2);
+        let mut changed = pair.clone();
+        // Only the final blue sample changes. A prefix comparison would
+        // miss both this transition and the return to the original band.
+        changed[8 * w - 2] ^= 255;
+        let mut rgba = pair.repeat(31);
+        rgba.extend(changed.repeat(27));
+        rgba.extend(pair.repeat(37));
+        rgba.extend_from_slice(&pair[..4 * w]);
+        let mut expected = Planes::default();
+        for rows in rgba.chunks(8 * w) {
+            let part = rgba_to_yuv420_mean(rows, w, rows.len() / (4 * w));
+            expected.y.extend(part.y);
+            expected.u.extend(part.u);
+            expected.v.extend(part.v);
+        }
+        assert_eq!(rgba_to_yuv420_mean(&rgba, w, rgba.len() / (4 * w)), expected);
     }
 }

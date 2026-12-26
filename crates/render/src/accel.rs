@@ -63,6 +63,23 @@ pub struct FxStep<'x> {
 /// commands are with the device, so the caller can start another frame before it waits for this one.
 pub struct Pending420<'a, T = Frame420>(Box<dyn FnOnce() -> Option<T> + Send + 'a>);
 
+/// Ten-bit output can take either byte or floating-point RGB. Only the former
+/// has an RGB quantisation step that can be dithered.
+#[derive(Clone, Copy)]
+pub enum Conversion420 {
+    Rgb8(Yuv420),
+    Main10,
+}
+
+impl Conversion420 {
+    pub fn output(self) -> Yuv420 {
+        match self {
+            Self::Rgb8(to) => to,
+            Self::Main10 => effectcraft_raster::yuv::Codes420::Ten.into(),
+        }
+    }
+}
+
 /// Output-module filtering of a complete premultiplied render before surface packing.
 #[derive(Clone, Copy, Debug)]
 pub struct SurfaceResize {
@@ -157,6 +174,20 @@ pub trait Accelerator: Send + Sync {
     fn comp_frame_main10(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _bg: [f32; 3]) -> Option<Pending420<'_>> {
         None
     }
+    /// Resize the premultiplied render before planar conversion. Preserve
+    /// the distinct byte and float rounding contracts above, even when both
+    /// produce ten-bit output. Decline unsupported filters or sizes.
+    fn comp_frame_resized_yuv420(
+        &self,
+        _r: &Renderer,
+        _comp: ItemId,
+        _t: Tick,
+        _bg: [f32; 3],
+        _conversion: Conversion420,
+        _resize: SurfaceResize,
+    ) -> Option<Pending420<'_>> {
+        None
+    }
     /// Like the corresponding planar operation, but return a completed
     /// read-only mapping of tight limited BT.709 Y then interleaved CbCr.
     /// P010LE takes the float route with codes in the high ten bits.
@@ -190,6 +221,21 @@ pub trait Accelerator: Send + Sync {
     ) -> Option<Pending420<'_, SurfaceLease>> {
         None
     }
+    /// When a resized surface cannot stay mapped, a temporary readback
+    /// slot can still deliver the same tight NV12 or P010LE bytes. Return
+    /// the slot before publishing the owned picture.
+    fn comp_frame_resized_surface_copy(
+        &self,
+        _r: &Renderer,
+        _comp: ItemId,
+        _t: Tick,
+        _bg: [f32; 3],
+        _format: effectcraft_raster::yuv::surface::Format,
+        _resize: SurfaceResize,
+    ) -> Option<Pending420<'_, Vec<u8>>> {
+        None
+    }
+
     /// The accelerator implements effect `id` with the CPU effect's semantics.
     fn supports_effect(&self, id: &str) -> bool;
     /// Run a chain of supported effects on `buf`, clamping and quantising to `levels` after
@@ -238,6 +284,13 @@ pub trait Accelerator: Send + Sync {
     /// sizes its frames in flight by. `None` where it isn't known (no allocator report, no
     /// budget): the export then renders one frame at a time.
     fn frame_memory(&self) -> Option<FrameMemory> {
+        None
+    }
+    /// An optional working-set estimate for GPU scheduling on shared memory
+    /// when no allocator report exists. The caller supplies the render canvas
+    /// before output crop or resize and must also check available host memory.
+    /// Keep estimates out of CPU measurements and the device allocator gate.
+    fn shared_frame_estimate(&self, _canvas: (u32, u32)) -> Option<FrameMemory> {
         None
     }
     /// Whether the accelerator can still render frames. `false` once it has stopped for good
@@ -461,16 +514,17 @@ impl<'a> Renderer<'a> {
         Some(self.ctx(comp_id, self.project.comp(comp_id)?, t))
     }
 
+    /// The visibility switches are constant for a batch. In/out points
+    /// still have to be tested at each sample.
+    pub(crate) fn includes_video(&self, layer: &Layer, any_solo: bool) -> bool {
+        layer.has_video() && !layer.environment && (!any_solo || layer.switches.solo) && (self.opts.guides || !layer.switches.guide)
+    }
+
     /// The layers drawn at the context time, bottom to top (solo, guides and visibility
     /// applied).
     pub fn visible_layers(&self, ctx: &EvalCtx<'a>) -> Vec<&'a Layer> {
-        let (comp, t) = (ctx.comp, ctx.time);
-        let any_solo = comp.any_solo();
-        comp.layers
-            .iter()
-            .rev()
-            .filter(|l| l.is_active_at(t) && l.has_video() && !l.environment && (!any_solo || l.switches.solo) && (self.opts.guides || !l.switches.guide))
-            .collect()
+        let any_solo = ctx.comp.any_solo();
+        ctx.comp.layers.iter().rev().filter(|l| l.is_active_at(ctx.time) && self.includes_video(l, any_solo)).collect()
     }
 
     /// Draw a run of consecutive 3D layers into `canvas` (CPU).

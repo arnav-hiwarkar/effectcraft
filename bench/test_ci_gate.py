@@ -9,9 +9,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import ci_gate
+import replay_probe as replay
 from ci_gate import census
 from corpus import FRAMES, expected_plan
 from corpus_report import read
+import expression_scenes
 
 
 def digest(value):
@@ -30,7 +32,7 @@ class GateTest(unittest.TestCase):
                 raise RuntimeError("export failed")
             return {}
 
-        measure = ci_gate.with_holds(inspect)
+        measure = ci_gate.with_switches(inspect, ci_gate.hold_environment)
         with patch.dict(os.environ, {"EFFECTCRAFT_TESSERA_SINK": "1"}, clear=True):
             original = dict(os.environ)
             with self.assertRaises(RuntimeError):
@@ -58,11 +60,12 @@ class GateTest(unittest.TestCase):
             return row
 
         receipt = dict(decoded=digest("decoded"), pcm_sha256=digest("audio"),
-                       alpha_range=[0, 120], first_frame_luma_levels=512)
+                       alpha_range=[0, 120], first_frame_luma_levels=512,
+                       sample_frames=list(expression_scenes.SAMPLES), sample_widths=[60, 90, 120, 60])
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             stack.enter_context(patch.multiple(census, REPORT=Path(tmp), plan_for=plan_for,
                                                inputs=lambda: sources,
-                                               export=ci_gate.with_holds(export) if holds_profile else export,
+                                               export=ci_gate.with_switches(export, ci_gate.hold_environment) if holds_profile else export,
                                                check_output=receipt_for or (lambda *_: receipt)))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
@@ -162,6 +165,7 @@ class GateTest(unittest.TestCase):
         self.assertEqual(set(report["errors"]), {"title", "moving", "deep"})
         self.assertNotIn("including_held", report)
         self.assertNotIn("original_including_held", report)
+        self.assertNotIn("previous_including_held", report)
         self.assertNotIn("tenfold_scenes", report)
         self.assertNotIn("Geomean", ci_gate.summary(report))
 
@@ -176,12 +180,137 @@ class GateTest(unittest.TestCase):
             if plan["scene"] == "deep":
                 raise ValueError("bad 10-bit decode")
             return dict(decoded=digest("decoded"), pcm_sha256=digest("audio"),
-                        alpha_range=[0, 120], first_frame_luma_levels=512)
+                        alpha_range=[0, 120], first_frame_luma_levels=512,
+                        sample_frames=list(expression_scenes.SAMPLES), sample_widths=[60, 90, 120, 60])
 
         code, report = self.trial(lambda *_: None, plan_for=wrong_plan, receipt_for=check)
         self.assertEqual(code, 2)
         self.assertEqual(set(report["errors"]), {"odd", "deep"})
         self.assertIn("bad 10-bit decode", report["errors"]["deep"])
+
+    def test_identical_frozen_expression_outputs_cannot_score(self):
+        def frozen(plan, path):
+            return dict(decoded=digest("same fallback"), pcm_sha256=digest("audio"),
+                        alpha_range=[0, 120], first_frame_luma_levels=512,
+                        sample_frames=list(expression_scenes.SAMPLES), sample_widths=[90] * 4)
+
+        code, report = self.trial(lambda *_: None, receipt_for=frozen)
+        self.assertEqual(code, 2)
+        self.assertEqual(set(report["errors"]), {"rig", "rigkeys", "bounds4k"})
+        self.assertNotIn("including_held", report)
+        self.assertNotIn("slider_over_keyed", report)
+
+    def test_rig_cost_needs_matching_decodes_between_projects(self):
+        def costly(scene, side, i, row):
+            if scene == "rig" and side == "base":
+                row["ns"] *= 12
+
+        code, report = self.trial(costly)
+        self.assertEqual(code, 0)
+        cost = report["slider_over_keyed"]
+        self.assertGreater(cost["base"], 10)
+        self.assertLess(cost["head"], cost["base"])
+
+        def changed(plan, path):
+            return dict(decoded=digest(plan["scene"]), pcm_sha256=digest("audio"),
+                        alpha_range=[0, 120], first_frame_luma_levels=512,
+                        sample_frames=list(expression_scenes.SAMPLES), sample_widths=[60, 90, 120, 60])
+
+        _, report = self.trial(costly, receipt_for=changed)
+        self.assertIn("withheld", report["slider_over_keyed"])
+        self.assertNotIn("base", report["slider_over_keyed"])
+
+    def test_markers_must_move_when_the_plate_expands(self):
+        def layout(half_width, blank=False):
+            line = bytearray(3840)
+            for start, end in ((1420, 1460), (1920 - half_width, 1920 + half_width), (2380, 2420)):
+                line[start:end] = bytes([220]) * (end - start)
+            plane = line * 1271
+            if not blank:
+                for y in range(1020, 1120):
+                    for x in (1640, 2180):
+                        start = y * 3840 + x
+                        plane[start:start + 20] = bytes(20)
+            return expression_scenes.layout("bounds4k", 15, plane, 3840)
+
+        self.assertGreater(layout(400), 0)
+        with self.assertRaisesRegex(ValueError, "stale shape bounds"):
+            layout(440)
+        with self.assertRaisesRegex(ValueError, "headline missing"):
+            layout(400, blank=True)
+
+    def test_rig_rejects_one_tile_with_default_scale(self):
+        plane = bytearray(1920 * 1080)
+        for row in range(5):
+            start = (108 + 216 * row) * 1920 + (128 if row % 2 == 0 else 64)
+            for centre in range(start, start + 1920, 192):
+                plane[centre - 60:centre + 60] = b"\xff" * 120
+        self.assertGreater(expression_scenes.layout("rig", 15, plane, 1920), 0)
+        with self.assertRaisesRegex(ValueError, "wrong rig position"):
+            expression_scenes.layout("rigkeys", 9, plane, 1920)
+        plane[centre - 60:centre - 50] = plane[centre + 50:centre + 60] = bytes(10)
+        with self.assertRaisesRegex(ValueError, "wrong rig scale"):
+            expression_scenes.layout("rig", 15, plane, 1920)
+
+    def test_packed_layout_matches_full_planes_and_refuses_wrong_rows(self):
+        packed, expected = bytearray(), []
+        for frame, shift, radius in ((3, -32, 30), (9, 0, 45), (15, 32, 60), (27, -32, 30)):
+            plane = bytearray([190]) * (1920 * 1080)
+            for row in range(5):
+                start = (108 + 216 * row) * 1920
+                line = bytearray(1920)
+                for col in range(10):
+                    x = 96 + col * 192 + (-shift if row % 2 else shift)
+                    line[x-radius:x+radius] = bytes([220]) * (2 * radius)
+                plane[start:start + 1920] = line
+                packed.extend(line)
+            expected.append(expression_scenes.layout("rig", frame, plane, 1920))
+        self.assertEqual(expression_scenes.sampled_widths("rig", 1920, packed), expected)
+        for invalid in (packed[:-1], packed + b"\0", packed[1920:] + packed[:1920]):
+            with self.assertRaises(ValueError):
+                expression_scenes.sampled_widths("rig", 1920, invalid)
+
+
+class ReplayTest(unittest.TestCase):
+    def test_dropped_pulse_and_shifted_pulse_fail_even_with_matching_endpoints(self):
+        groups = [[(offset, 0) for offset in range(replay.INTERVAL)] for _ in range(replay.GROUPS)]
+        middle = replay.INTERVAL // 2
+        for index, group in enumerate(groups):
+            group[middle] = (middle, index % 2)
+
+        def verify():
+            replay.verify_motion("pulse", [picture for group in groups for picture in group])
+
+        with self.assertRaises(ValueError):
+            verify()
+        pulse = replay.GROUPS // 2
+        groups[pulse][middle] = (middle, 2)
+        verify()
+        groups[pulse], groups[pulse + 2] = groups[pulse + 2], groups[pulse]
+        with self.assertRaises(ValueError):
+            verify()
+
+    def test_fast_replay_needs_muxed_frames_and_a_clean_control(self):
+        def row(side, i, replayed):
+            label = "built-in software encoder (not a hardware encoder)"
+            if side == "plain":
+                label += f", in-movie replay planned {replayed} frames, muxed {replayed}"
+            timing = dict(frames=replay.FRAMES, encoder=label, renderer="Software Rendering")
+            return dict(timing=timing, switches=replay.switches(side), cache=0,
+                        ns=(1000 + i) * (12 if side == "base" else 1), kib=1000,
+                        bytes=500, digest=digest("output"))
+
+        count = replay.FRAMES - 2 * replay.INTERVAL
+        rows = [{s: row(s, i, count) for s in (census.SIDES if i % 2 == 0 else census.SIDES[::-1])}
+                for i in range(census.REPS)]
+        data = dict(rows=rows, issues=[], checks={digest("output"): dict(decoded=digest("decoded"))})
+        score, issues = replay.evaluate("alternate", data)
+        self.assertFalse(issues)
+        self.assertGreater(score["ns"]["ratio"], 10)
+        self.assertTrue(replay.evaluate("unique", data)[1])
+        timing = rows[-1]["plain"]["timing"]
+        timing["encoder"] = timing["encoder"].replace(f"muxed {count}", "muxed 0")
+        self.assertTrue(replay.evaluate("alternate", data)[1])
 
 
 if __name__ == "__main__":

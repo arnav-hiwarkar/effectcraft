@@ -219,3 +219,147 @@ audit too. Report abstentions separately from wins.
   Test the memory boundary and a short eligible span separately.
 - Alpha, true 10-bit delivery, padded odd dimensions, audio and hardware
   routes are out of scope. Require explicit refusal and no output.
+
+## Deadline proxies from the CLI
+
+To get a review movie first and spend remaining time on larger versions,
+supply a positive integer budget in milliseconds and one to four unique
+proxy filenames. All destinations, including the final one, must be unused.
+Keep their parent directories present and stable. Relative paths use the
+working directory. Give the proxy files the movie container extension.
+
+```sh
+effectcraft-cli render main.ecproj --comp Main --out final.mp4 \
+  --deadline-ms 30000 --proxy-out quarter.mp4 --proxy-out half.mp4 \
+  --proxy-estimate-ms 2000 --delivery-estimate-ms 18000 --json
+```
+
+This first attempts a quarter-scale movie, then can go directly to full
+resolution if the budget allows. A single proxy path means half scale.
+Omitting an estimate removes its meaningful admission floor. The exporter
+will still use measured cost for upgrades. The deadline starts at the
+exporter's first poll, after project loading and queue setup. It includes
+rendering, audio, writer finalization and publication. A slow callback
+also spends the budget for the next level. Blocking work can overrun.
+Use one strict, unsegmented render with the native writer and continuous
+rate control. Queue batches, missing-input exceptions, video helpers,
+crop, fixed resize, overflow folders and extra log files are unsupported.
+
+Each completed movie emits `published` followed by JSON on stderr.
+`index` is the original zero-based level, even when intermediate levels
+are skipped. `proxy`, `halfRate`, rational `fps` as [numerator, denominator],
+`frames`, `width`, `height`, `audio`, `bytes`, `path`, `publishedSeconds` and
+`onTime` describe that specific file. Progress counts requested delivery
+frames only. Drain stderr while processing events.
+
+With `--json`, inspect `deadline.publications` and
+`deadline.availableBeforeDeadline` even after an error. The latter is
+null if no link returned before the cutoff. A forecast rejection can stop
+early with `status` equal to `notAdmitted` and `deadlineMissed` false.
+Only `deliveryFulfilled` confirms that the requested movie finished on time.
+The CLI exits 1 on a proxy-only outcome. A preflight failure before the
+exporter runs can have no deadline receipt.
+
+### Optional half-rate first proxy
+
+Add `--proxy-half-rate` only if missing odd frames is acceptable for
+review. The first movie stores original samples 0, 2, 4 and so on at half
+the frame rate with the same playback duration. All larger versions keep
+the requested rate. The selection must have an even number of frames,
+start on the slower grid, end on a frame boundary, and be progressive.
+The composition must permit a rate override. The output rate before
+halving must be at least 2 fps. The proof compares each retained tick and
+the exclusive end on spans up to 65,536 original samples. Invalid requests
+fail before publication. The native equivalent is `export_proxy_async`
+with `ProxyLadder::half_rate_first` enabled.
+
+There is no interpolation or motion sidecar. A moving card with a known
+translation can be shifted to predict a midpoint. A one-frame flash at
+that midpoint can have exactly the same sampled endpoints. A player
+cannot infer which movie was intended. Keep the original rate to review
+cuts, strobing, particle effects, shutter changes and single-frame marks.
+
+With two proxy paths, quarter scale at half rate has about 1/32 of the
+original coded pixel samples before rounding. A tenfold first-publication
+gain would require fixed work below about 7.1% of the original cost under
+a linear model. Neither wall time nor visual quality has been measured.
+
+## Buying a complete movie first
+
+For a native caller that can use a smaller movie, call
+`frontier::export_adaptive_async(&[quarter, half], first_estimate, delivery, budget, cancel, notify)`.
+Supply one to four unused preview paths, ordered from smallest to largest.
+Each step doubles the render scale, ending at the requested delivery. The
+example reserves indices 0 and 1 for quarter and half scale on both axes,
+then 2 for delivery. The frame clock, span, codec, output channel policy,
+audio and render settings apart from scale remain the same. The output
+module still applies its usual dimension rounding. A fixed resize, crop,
+external encoder or repeated coded dimension invalidates the request.
+
+The first estimate is a positive minimum cost for each preview. Delivery
+has its own minimum. Charge planning, callbacks and staging to one budget.
+Publish the smallest movie first even when the delivery estimate fits.
+Then select the largest remaining size projected to fit. If the first movie
+took T through its link at A coded pixel samples, project T × B / A at B
+samples. Count width × height × frames for each version. With two completed
+movies, use the observed extra time per additional pixel sample
+to estimate the next increment. Never credit a negative slope or go below
+the larger observed cost of those two movies. A skipped level stays skipped.
+
+This can protect against an optimistic delivery estimate. It can also miss
+a delivery that would have fit alone. The first estimate can itself be
+wrong, and fixed costs can make the area forecast pessimistic. Render
+complexity, codec behavior, storage and thread contention can all change
+between passes. A higher resolution does not establish better perceptual
+quality. Thin text, grain and small moving marks require particular care.
+
+## Keeping full resolution for held artwork
+
+Call `frontier::export_held_async(offer, delivery, budget, cancel, notify)`
+with `HeldPreview { path, min_stride: 10, estimate }` to offer a separate
+full-size MOV only if at least ten consecutive original samples can be
+represented by each stored sample. Supply an estimate for the most
+expensive acceptable preview. Index 0 is the optional movie, index 1 the
+unchanged delivery. Both use the ordinary continuous exporter. The first
+movie has a lower frame rate and is unsuitable when the consumer requires
+the original cadence, even if every change occurs at the same instant.
+
+The original span must align to the source clock, with at most 65,536
+output times. Consider strides from the requested minimum through 64,
+keeping at least one stored picture per second. Require an integer number
+of strides before and within the selected interval. Classify every original
+picture in batches of 64 using the existing generated-art equality proof.
+Carry the previous index into each batch. A changed class at index i rules
+out every stride that does not divide i. Select the largest remaining stride
+whose slower rate preserves each retained tick, sample count ratio and
+exclusive end. A pulse inside a proposed hold invalidates it even when both
+ends match. No packet is repeated or taken from another movie.
+
+The proof is restricted to native-size CPU RGB at 8-bit render depth,
+without external inputs, attached caches, expression host or accelerator.
+Only uncompressed MOV and ProRes are considered. An ineligible job, an
+unproved hold or an initial preview estimate above budget skips the offer
+and tries the original job under the remaining budget. A failed export
+stops the request. The proof checks the render inputs. It cannot certify
+independent players, the compressed picture or audio decoding.
+
+## Handoff and disproof
+
+Consume `Event::Published` immediately. After the run, use
+`outcome.available_before(budget)` for the last link known to have finished
+strictly before the deadline. `frontier()` also includes a late link.
+Only `delivery_fulfilled()` confirms the requested delivery on time.
+Publication is cooperative. No complete movie is guaranteed for an
+arbitrary budget. Keep public files stable until consumers finish.
+
+Neither method has measured speed or quality results. At quarter scale a
+16-fold reduction in pixel count can yield a 10× first-movie gain only if
+unscaled work takes at most 4% of the original time in a linear model. A
+stride of 15 removes 14 of every 15 raw picture payloads. An exporter that
+already draws held frames once may save mostly storage traffic. Count both
+passes and earlier proof time when comparing time to final delivery.
+Pair direct and deadline exports on the same machine. Record misses,
+bytes, peak memory, first usable movie and delivery time separately.
+Reject on any wrong sample, altered transition time, missing audio or
+alpha, lost previous movie, overwrite or false delivery. Read the last
+frame and seek across every transition using an independent decoder.

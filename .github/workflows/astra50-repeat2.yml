@@ -1,6 +1,7 @@
 name: Repeat cache checks
 on:
-  workflow_dispatch:
+  push:
+    branches: [10wh/astra50-repeat2]
 permissions:
   contents: read
 jobs:

@@ -80,6 +80,7 @@ macro_rules! note {
     }};
 }
 
+mod deadline;
 #[cfg(unix)]
 mod warm;
 
@@ -128,6 +129,7 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
   render [--comp C] --out FILE [--format F] [--start S] [--end S] [--work-area] [--fps N]
          [--resolution full|half|third|quarter|K] [--quality best|draft] [--channels rgb|rgba]
          [--video-helper API=ABSOLUTE_PATH]... [--vt-quality-permille 1..1000]
+         [--deadline-ms N --proxy-out FILE ... [--proxy-half-rate] [--proxy-estimate-ms N] [--delivery-estimate-ms N]]
          [--jpeg-quality N] [--bitrate KBPS] [--prores PROFILE] [--audio auto|on|off]
          [--profile main|main10] [--level auto|4.1] [--rate-control bitrate|quality] [--video-quality N]
          [--keyint FRAMES] [--webm-codec vp9|av1] [--audio-bitrate KBPS] [--opus-app audio|voice]
@@ -139,6 +141,10 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            (default zip; pxr24 on float, b44/b44a on half and dwaa/dwab are lossy),
                                            --exr-depth (default float): OpenEXR)
                                            a relative --out is relative to the working directory
+                                           --deadline-ms: cooperative export budget from first worker poll. Give 1-4 fresh
+                                           --proxy-out paths in increasing size (two = quarter, half). Fresh --out required.
+                                           --proxy-half-rate drops odd pictures on the first proxy only. Estimates are
+                                           optional positive floors. Preview-only exits 1. Inspect --json deadline.
                                            --allow-missing: render an item whose footage is missing or unreadable
                                            anyway (it fails with exit 1 otherwise)
                                            --video-helper: run trusted executables in order for one H.264, HEVC or
@@ -157,13 +163,22 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            restarts bitrate control and may change the output. Experimental.
                                            Linux kvazaar-intra@sha256:HEX requires --keyint 1 and requests
                                            experimental ultrafast all-intra HEVC for proxies. Output bytes may change.
+                                           Linux kvazaar-holds@sha256:HEX requires --keyint 1 and HEVC quality mode.
+                                           It reuses independent fixed-QP pictures for identical consecutive inputs.
                                            Linux svt-av1-grain8@sha256:HEX requests experimental denoise and
                                            AV1 film grain for noisy footage. This changes pixels and encoded bytes.
+                                           Linux aom-av1-luma-grain@sha256:HEX requests added AV1 luma grain
+                                           for clean masters. It changes displayed pixels and keeps all effects.
                                            Add -intent to the API name (e.g. vt-intent) to try an uncalibrated
                                            HEVC quality mapping or a guarded bitrate. A video size miss over
                                            5% aborts publication. This does not establish equal image quality.
                                            For HEVC quality, nvenc-cqp, amf-cqp, qsv-cqp and vaapi-cqp try fixed
                                            luma QP with probe and movie slice checks and the same 5% size guard.
+                                           nvenc-auto uses composition metadata to try temporal AQ and up to three
+                                           lookahead frames for bitrate jobs. Requires VBR, no B frames, keyint >= 7
+                                           and no manual NVENC trial. Quality and speed are unmeasured.
+                                           nvenc-cq tries HEVC target quality under a peak bitrate with the same
+                                           size guard. Probe size changes do not certify visual quality.
                                            ROI is off. Native driver settings remain unverified.
                                            --vt-quality-permille: try only vt at this point, keeping the original
                                            bitrate for software fallback. No other helper uses this quality scale.
@@ -176,7 +191,18 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            suffixes. VBR needs a bitrate. CQP needs HEVC quality. Both keep
                                            the 5% guard and require a live probe. Insert clone- before the
                                            preset (qsv-clone-lp7-cqp or amf-clone-speed-vbr) to send one
-                                           black frame for preroll. See docs/tessera/amf-qsv.md.
+                                           black frame for preroll. For HEVC CQP, hold- before the preset
+                                           (qsv-hold-lp7-cqp or amf-hold-speed-cqp) enables encoded replay
+                                           of repeated surfaces. For VBR, qsv-b1-lp7-vbr or amf-b1-speed-vbr
+                                           requests one B picture and checks the live reordered probe.
+                                           See docs/tessera/amf-qsv.md.
+                                           On Linux, vaapi-surface-lp4-vbr or vaapi-surface-std4-cqp
+                                           repeats one uploaded probe surface. Intel levels 1..7, no B
+                                           frames. VBR needs bitrate and CQP needs HEVC quality. See
+                                           docs/tessera/intel-low-power.md.
+                                           Linux vaapi-hold-probe requests one movie upload for a static
+                                           CPU picture over 2..600 bitrate frames. No B frames. A changed
+                                           submission ends the export. See docs/tessera/hardware.md.
                                            --disk-cache: keep rendered layers and encoded frames in DIR, so
                                            the next render can reuse unchanged pictures. Bitrate-controlled
                                            video (including H.264) is reused only as a complete stream.
@@ -249,6 +275,10 @@ const VALUED: &[&str] = &[
     "--args-file",
     "--commands",
     // render
+    "--deadline-ms",
+    "--proxy-out",
+    "--proxy-estimate-ms",
+    "--delivery-estimate-ms",
     "--template",
     "--values",
     "--format",
@@ -306,6 +336,7 @@ const FLAGS: &[&str] = &[
     "--keep-going",
     "--progress",
     "--peak-rss",
+    "--proxy-half-rate",
     "--allow-missing-effects",
 ];
 
@@ -422,8 +453,8 @@ pub(crate) fn main() {
             Ok(()) if !stdout_broken() => return,
             Ok(()) => std::process::exit(1),
             Err(Failure::Usage(e)) => fail_usage(&e),
-            Err(Failure::Error(e)) => {
-                note!("effectcraft-cli render: {}", diagnostic(e, true));
+            Err(error) => {
+                note!("effectcraft-cli render: {}", diagnostic(error.message(), true));
                 std::process::exit(1);
             }
         }
@@ -442,8 +473,13 @@ pub(crate) fn main() {
         Ok(()) if stdout_broken() => std::process::exit(1),
         Ok(()) => {}
         Err(Failure::Usage(e)) => fail_usage(&diagnostic(e, progress)),
-        Err(Failure::Error(e)) => {
-            let mut response = json!({"error": e});
+        Err(error) => {
+            let mut response = match &error {
+                Failure::Deadline(_, receipt) => json!({"deadline": receipt}),
+                _ => json!({}),
+            };
+            let e = error.message();
+            response["error"] = json!(e);
             memory::on_error(&mut response, &args);
             if json_out {
                 say!("{response}");
@@ -464,12 +500,13 @@ fn fail_usage(e: &str) -> ! {
 enum Failure {
     Usage(String),
     Error(String),
+    Deadline(String, Value),
 }
 impl Failure {
     /// The message, without the usage hint.
     fn message(self) -> String {
         match self {
-            Failure::Usage(m) | Failure::Error(m) => m,
+            Failure::Usage(m) | Failure::Error(m) | Failure::Deadline(m, _) => m,
         }
     }
 }
@@ -765,6 +802,7 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
         return usage_err("video helpers require a single headless render with --out");
     }
     template::validate(cmd, args)?;
+    deadline::validate(cmd, args)?;
     match cmd {
         "render" => render(args, json_out)?,
         "bench" => bench_cmd(args)?,
@@ -1178,7 +1216,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
 /// Return only after drain and final queue status. A private worker also observes
 /// its parent's pipe closing while the normal render loop owns the session.
 fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, Failure> {
-    use effectcraft_engine::project::render_queue::{OutputFormat, RenderStatus};
+    use effectcraft_engine::project::render_queue::OutputFormat;
     let progress = piped_progress(args);
     if args.opt("--bridge").is_some() {
         return usage_err("render runs headless; use `exec renderQueue.add` / `renderQueue.render` with --bridge");
@@ -1293,6 +1331,7 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
     refuse_missing_effects(&s, args)?;
     let attempted: std::collections::HashSet<u64> = s.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| i.id).collect();
     memory::admit(&s, args)?;
+    let exporter = deadline::install(args, &mut s)?;
     let started = std::time::Instant::now();
     s.execute("renderQueue.render", json!({"wait": false, "allowMissing": args.flag("--allow-missing")})).map_err(err)?;
     let total = wait_for_render(&mut s, &attempted, progress, started, disconnected);
@@ -1300,6 +1339,19 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
         // (what is still queued would be lost with the process)
         cache.flush();
     }
+    let result = render_receipt(&s, args, &attempted, progress, started, total);
+    deadline::attach(result, exporter.as_deref())
+}
+
+fn render_receipt(
+    s: &Session,
+    args: &Args,
+    attempted: &std::collections::HashSet<u64>,
+    progress: bool,
+    started: std::time::Instant,
+    total: Option<u64>,
+) -> Result<Value, Failure> {
+    use effectcraft_engine::project::render_queue::RenderStatus;
     let mut results = vec![];
     let mut failed = vec![];
     for it in s.project.render_queue.iter().filter(|i| attempted.contains(&i.id)) {
@@ -1313,7 +1365,7 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
                 if let Some(t) = &it.last_timing {
                     note!("timing: {}", diagnostic(t.summary(), progress));
                 }
-                results.push(json!({"comp": name, "output": it.last_output, "seconds": it.render_time, "timing": it.last_timing, "timingSummary": it.last_timing.as_ref().map(|t| t.summary())}));
+                results.push(rendered_item(&name, it));
             }
             RenderStatus::Failed(e) => failed.push(format!("{name}: {e}")),
             other => failed.push(format!("{name}: {}", other.label())),
@@ -1329,6 +1381,55 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
         note!("progress {total} {total} {:.1} 0.0", started.elapsed().as_secs_f64());
     }
     Ok(receipt)
+}
+
+fn rendered_item(name: &str, item: &effectcraft_engine::project::render_queue::RenderQueueItem) -> Value {
+    let mut row = json!({
+        "comp": name, "output": item.last_output, "seconds": item.render_time,
+        "timing": item.last_timing, "timingSummary": item.last_timing.as_ref().map(|t| t.summary()),
+    });
+    // Preserve the first-output contract of timing. Include later segments
+    // without copying output paths, encoder strings or a list of misses.
+    if item.last_outputs.len() > 1 {
+        let timings = item.last_outputs.iter().filter_map(|o| Some((o.module, o.segment, o.receipt.as_ref()?.timing.as_ref()?)));
+        if let Some(summary) = repeat_summary(timings) {
+            row["repeatSummary"] = summary;
+        }
+    }
+    row
+}
+
+fn repeat_summary<'a>(timings: impl Iterator<Item = (usize, usize, &'a effectcraft_engine::project::render_queue::RenderTiming)>) -> Option<Value> {
+    let (mut groups, mut loaded, mut packets, mut muxed) = (0_u64, 0_u64, 0_u64, 0_u64);
+    let mut group_miss = None;
+    let mut packet_miss = None;
+    for (module, segment, timing) in timings {
+        if let Some(plan) = timing.group_repeats {
+            groups = groups.saturating_add(plan.planned_frames);
+            loaded = loaded.saturating_add(plan.loaded_frames);
+            if let Some(miss) = plan.first_miss {
+                group_miss.get_or_insert_with(|| json!({"module": module, "segment": segment, "frame": miss.frame, "stage": miss.stage}));
+            }
+        }
+        if let Some(plan) = timing.packet_replay {
+            packets = packets.saturating_add(plan.planned_frames);
+            muxed = muxed.saturating_add(plan.muxed_frames);
+            if let Some(stage) = plan.first_miss {
+                packet_miss.get_or_insert_with(|| json!({"module": module, "segment": segment, "stage": stage}));
+            }
+        }
+    }
+    if groups == 0 && packets == 0 {
+        return None;
+    }
+    let mut summary = json!({});
+    if groups > 0 {
+        summary["group_repeats"] = json!({"planned_frames": groups, "loaded_frames": loaded, "first_miss": group_miss});
+    }
+    if packets > 0 {
+        summary["packet_replay"] = json!({"planned_frames": packets, "muxed_frames": muxed, "first_miss": packet_miss});
+    }
+    Some(summary)
 }
 
 fn output_frames(s: &Session, item: &effectcraft_engine::project::render_queue::RenderQueueItem) -> Option<u64> {
@@ -2058,6 +2159,28 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Args, String> {
         Args::parse(args.iter().map(|a| a.to_string()).collect())
+    }
+
+    #[test]
+    fn repeat_summary_keeps_the_first_miss_and_separates_loads_from_mux_submissions() {
+        use effectcraft_engine::project::render_queue::{GroupMiss, GroupMissStage, GroupRepeats, PacketReplay, RenderTiming};
+
+        let cache = RenderTiming { reused_frames: 8, ..Default::default() };
+        assert!(repeat_summary([(1, 1, &cache)].into_iter()).is_none());
+        let groups = RenderTiming {
+            group_repeats: Some(GroupRepeats {
+                planned_frames: 9,
+                loaded_frames: 3,
+                first_miss: Some(GroupMiss { frame: 6, stage: GroupMissStage::NotReady }),
+            }),
+            ..Default::default()
+        };
+        let packets = RenderTiming { packet_replay: Some(PacketReplay { planned_frames: 4, muxed_frames: 4, first_miss: None }), ..Default::default() };
+        let summary = repeat_summary([(1, 1, &cache), (2, 1, &groups), (2, 2, &groups), (3, 1, &packets)].into_iter()).unwrap();
+        assert_eq!(summary["group_repeats"]["first_miss"], json!({"module":2, "segment":1, "frame":6, "stage":"NotReady"}));
+        assert_eq!(summary["group_repeats"]["loaded_frames"], 6);
+        assert_eq!(summary["packet_replay"]["muxed_frames"], 4);
+        assert!(summary["packet_replay"]["first_miss"].is_null());
     }
 
     #[test]

@@ -58,6 +58,7 @@ pub mod peak;
 mod pipeline;
 pub mod plan;
 mod png_cycle;
+mod preset;
 mod prior;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod qos;
@@ -79,7 +80,7 @@ mod webm_av1;
 #[cfg(not(target_arch = "wasm32"))]
 pub use webm::pcm::export_pcm_fanout;
 #[cfg(not(target_arch = "wasm32"))]
-pub use webm_av1::fanout::{StagedFile, StagedMovie, StagedWebm, export_av1_copies, export_av1_fanout, export_av1_ladder};
+pub use webm_av1::fanout::{StagedFile, StagedMovie, StagedWebm, export_av1_copies, export_av1_fanout, export_av1_ladder, export_av1_superres_ladder};
 
 #[derive(Default)]
 struct Fanout<'a> {
@@ -515,6 +516,9 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
     let comp = cx.comp().ok_or(ExportError::NoComp)?;
     let plan = ExportPlan::resolve(comp, cx.settings, cx.output, cx.project.settings.bit_depth);
     plan.validate_channels()?;
+    if let Some(host) = cx.job.expr {
+        cx.planned_expr.get_or_init(|| plan.expression_graph(&cx.project, cx.job.comp, host));
+    }
     let total = plan.frames();
     let mut st = State { t0, total, done: 0, progress, vector_failure: &cx.vector_failure };
     st.advance(0)?;
