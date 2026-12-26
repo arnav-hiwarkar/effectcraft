@@ -1883,6 +1883,26 @@ fn selector_cache_distinguishes_sibling_media_read_only_after_the_first_characte
 }
 
 #[test]
+fn selector_can_see_two_comp_times_during_one_stretched_layer_tick() {
+    use effectcraft_render::ExprHost;
+
+    let mut f = fx();
+    opacity_selector(&mut f, "textIndex > 1 && time > 0 ? 100 : 0");
+    f.layer_mut(f.title).stretch = 200.0;
+    let c = f.p.comp(f.cid).unwrap();
+    let title = c.layer(f.title).unwrap();
+    let amount = title.props.prop(SELECTOR_AMOUNT).unwrap();
+    let first = EvalCtx { expr: Some(&Expressions), ..EvalCtx::new(&f.p, f.cid, c, Tick::ZERO) };
+    let next = first.at(Tick(1));
+    assert_eq!(title.layer_time(first.time), title.layer_time(next.time));
+    assert_eq!(first.value(title, amount), next.value(title, amount));
+    let second = |ctx: &EvalCtx<'_>| Expressions.eval_text_selector(ctx, title, amount, 1, 5, [100.0; 3]).unwrap();
+    assert_ne!(second(&first), second(&next));
+    let key = |ctx: &EvalCtx<'_>| effectcraft_render::cache::layer_key(ctx, title, 1.0, false, false).unwrap();
+    assert_ne!(key(&first), key(&next));
+}
+
+#[test]
 fn collapsed_titles_keep_distinct_selector_histories_at_the_same_current_value() {
     use effectcraft_project::essential::{self, EgControl, EgKind, EssentialGraphics};
 
