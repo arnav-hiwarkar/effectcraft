@@ -46,3 +46,19 @@ picture after the mux accepts the sample. Keep this count separate from
 disk hits in the render log and queue timing, even if a later storage
 refusal makes the rest of the movie fresh. A planned hit never proves
 that the file was delivered. Final status determines publication.
+
+## Long intros with animated solids
+
+The solid splice planner keeps the most recent whole fresh groups that fit
+in a 256-picture window. It continues looking after that window fills.
+Each recorded hit names an absolute fresh packet offset, so replacing
+a comparison slot cannot redirect earlier hits. A partial tail stays fresh.
+The separate whole-period experiment still needs a period of 256 pictures
+or fewer.
+
+For example, nine distinct introductory groups of 30 pictures followed by
+121 repeats of a new group have 130 groups in total. If every proof and
+packet check passes, ten groups need encoding. The other 120 still pay
+for planning, packet handling, destination audio and muxing. This is a
+work count. Wall time is unmeasured. On unique motion the planner now
+compares more inputs, up to the existing 4,096-picture limit.
