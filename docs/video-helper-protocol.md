@@ -412,9 +412,9 @@ The hook is whole-request-or-nothing, and the choice of encoder is made once, be
 
 ### VideoToolbox queue receipt
 
-For fixed or automatic bounded depth, the VideoToolbox helper adds an
+For default, fixed or automatic depth, the VideoToolbox helper adds an
 optional `vt_queue_v1` object beside `vt_frames` in `encode.flushed`.
-The unset control and older helpers may omit it. Only the zero-reorder
+The `legacy` control and older helpers may omit it. Only the zero-reorder
 hardware session on a VideoToolbox device reports this data to the export.
 The host verifies the frame count, open delay and observed packet backlog.
 A packet may wait for room in an exchange slot after its callback. Thus

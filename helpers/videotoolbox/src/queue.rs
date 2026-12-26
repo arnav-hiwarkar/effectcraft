@@ -3,19 +3,25 @@
 #[derive(Clone, Copy, Debug)]
 pub enum Queue {
     Legacy,
+    // Same delay and optional session pool as Legacy. Callback deadlines,
+    // receipts and exact probe reuse do not require a pool threshold.
+    Standard,
     Fixed(u8),
     Auto(u8),
 }
 
 impl Queue {
     pub fn parse(value: Option<&str>) -> Result<Self, String> {
-        let Some(value) = value else { return Ok(Self::Legacy) };
+        let Some(value) = value else { return Ok(Self::Standard) };
+        if value == "legacy" {
+            return Ok(Self::Legacy);
+        }
         if value == "auto" {
             return Ok(Self::Auto(8));
         }
         match value.parse::<u8>() {
             Ok(n @ 1..=8) => Ok(Self::Fixed(n)),
-            _ => Err("EFFECTCRAFT_VT_ASYNC_DEPTH must be auto or 1..8".into()),
+            _ => Err("EFFECTCRAFT_VT_ASYNC_DEPTH must be legacy, auto or 1..8".into()),
         }
     }
 
@@ -32,7 +38,7 @@ impl Queue {
 
     pub fn delay(self) -> u64 {
         match self {
-            Self::Legacy => 4,
+            Self::Legacy | Self::Standard => 4,
             Self::Fixed(n) | Self::Auto(n) => u64::from(n),
         }
     }
@@ -40,9 +46,13 @@ impl Queue {
     // Allow the next submission even if VT holds every delayed source.
     pub fn threshold(self) -> Option<i32> {
         match self {
-            Self::Legacy => None,
+            Self::Legacy | Self::Standard => None,
             Self::Fixed(n) | Self::Auto(n) => Some(i32::from(n) + 1),
         }
+    }
+
+    pub fn tracks_callbacks(self) -> bool {
+        !matches!(self, Self::Legacy)
     }
 
     /// Index of the last picture we must have before replying. Frame zero
@@ -52,7 +62,14 @@ impl Queue {
     }
 
     pub fn force_through(self, submitted: u64, returned: u64) -> Option<u64> {
-        self.required(submitted).filter(|&index| matches!(self, Self::Legacy) || returned <= index)
+        self.required(submitted).filter(|&index| !self.tracks_callbacks() || returned <= index)
+    }
+
+    // Snapshot the callback queue only when the last reply did not already
+    // satisfy this deadline. Validation of the batch still happens at drain.
+    pub fn pending_deadline(self, submitted: u64, returned: u64, ready: impl FnOnce() -> u64) -> Option<u64> {
+        let index = self.force_through(submitted, returned)?;
+        (!self.tracks_callbacks() || ready() <= index - returned).then_some(index)
     }
 
     pub fn check(self, submitted: u64, returned: u64) -> Result<(), String> {
@@ -304,8 +321,30 @@ mod tests {
     }
 
     #[test]
+    fn normal_exports_skip_satisfied_deadlines_without_requiring_a_pool() {
+        let control = Queue::parse(Some("legacy")).unwrap();
+        let normal = Queue::parse(None).unwrap();
+        assert_eq!(normal.delay(), control.delay());
+        assert!(normal.threshold().is_none());
+        assert_eq!(normal.force_through(1, 0), Some(0));
+        assert_eq!(normal.force_through(1, 1), None);
+        assert!(normal.check(1, 0).is_err());
+        let due = normal.delay() + 2;
+        assert_eq!(normal.pending_deadline(due, 1, || 0), Some(1));
+        assert_eq!(normal.pending_deadline(due, 1, || 1), None);
+        assert_eq!(normal.pending_deadline(due, 2, || panic!("already returned")), None);
+        assert_eq!(control.pending_deadline(due, 2, || panic!("legacy control")), Some(1));
+        for latency in [0, 1, 4, 8, 12] {
+            let (before, forced) = wall(control, 1, latency);
+            let (after, fewer) = wall(normal, 1, latency);
+            assert_eq!(before, after);
+            assert!(fewer < forced);
+        }
+    }
+
+    #[test]
     fn overlap_helps_only_when_delayed_work_is_exposed() {
-        let control = Queue::parse(None).unwrap();
+        let control = Queue::parse(Some("legacy")).unwrap();
         let deep = Queue::parse(Some("8")).unwrap();
         let (base, _) = wall(control, 1, 8);
         let (candidate, _) = wall(deep, 1, 8);

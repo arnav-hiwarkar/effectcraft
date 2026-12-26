@@ -734,7 +734,7 @@ impl VtEncoder {
     }
 
     pub fn queue_receipt(&self, tail: u64, drain: Duration) -> Option<serde_json::Value> {
-        self.limit.as_ref().map(|_| self.pressure.receipt(tail, drain))
+        self.queue.tracks_callbacks().then(|| self.pressure.receipt(tail, drain))
     }
 
     fn new_buffer(&self, wait: &mut Wait) -> Result<CFRetained<CVImageBuffer>, String> {
@@ -755,7 +755,7 @@ impl VtEncoder {
                 },
             );
         }
-        // Only the legacy mode permits individual allocations.
+        // Standard and legacy allow individual allocations when VT offers no pool.
         let mut raw = std::ptr::null_mut();
         // SAFETY: attrs contains CF types and raw is a valid out-pointer.
         let status = unsafe {
@@ -824,8 +824,7 @@ impl VtEncoder {
         // Count callbacks before deciding to block. A failure in the queue
         // will be reported by drain. Never hold this mutex across a VT call.
         let target = self.pressure.target();
-        let ready = if self.limit.is_some() && target.required(self.submitted).is_some() { self.ready() } else { 0 };
-        if let Some(i) = target.force_through(self.submitted, self.returned + ready) {
+        if let Some(i) = target.pending_deadline(self.submitted, self.returned, || self.ready()) {
             let until = self.timestamp(i)?;
             let start = self.last_reply.map(|_| Instant::now());
             // SAFETY: the session is valid.
@@ -837,7 +836,7 @@ impl VtEncoder {
         if self.submitted == 1 {
             self.confirm()?;
         }
-        if self.limit.is_some() {
+        if self.queue.tracks_callbacks() {
             let now = Instant::now();
             if let Some(last) = self.last_reply.replace(now) {
                 let pending = self.pending();

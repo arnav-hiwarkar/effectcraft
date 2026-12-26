@@ -148,14 +148,17 @@ No device result or speedup is claimed here.
 ## Testing asynchronous input depth
 
 The standalone Mac helper reads `EFFECTCRAFT_VT_ASYNC_DEPTH` at startup.
-Leave it unset for the existing four-picture control. Set an integer from
-1 through 8 for a fixed queue or use `auto` for live sizing. To isolate
-the effect of the pool and callback policy, compare 4 against the unset
-control before testing other depths on the same calibrated job.
+With no setting, the helper keeps a four-picture delay, skips completion
+calls for callbacks already returned or queued, and reports live waits.
+It uses the session pool when available and permits individual allocations
+otherwise. Set `legacy` for the original four-picture control with
+unconditional completion calls and separate open probes. Compare the
+unset mode with `4` to isolate the allocation threshold at equal depth.
 The depth limits the pictures still owed after a frame reply.
 The helper reports it in `encode.opened.delay`. Reordering remains zero.
 
-The experiment requires a session pool with IOSurface backing. CoreVideo
+Set an integer from 1 through 8 for a fixed queue or use `auto` for live
+sizing. These explicit modes require an IOSurface session pool. CoreVideo
 can recycle a buffer once its owners release it. The helper requests a
 fresh allocation only below a threshold of depth plus one. If the pool
 refuses because it reached the threshold and pictures are outstanding,
@@ -166,7 +169,7 @@ picture to keep in flight, it completes all outstanding work and retries
 once. Persistent exhaustion fails the job. A driver that holds every
 surface until full completion can make this extra call a net loss.
 
-For an exact match on the first validated open in this mode, the verified
+For an exact match on the first validated open outside `legacy`, the verified
 hello trial also supplies the configuration record. Other opens still run
 a disposable trial. The helper retains only the record bytes. Every live
 stream gets a new compression session and independent property readback.

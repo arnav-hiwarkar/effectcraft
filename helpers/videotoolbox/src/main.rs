@@ -357,8 +357,7 @@ mod helper {
     // profile that passes the unchanged control probe and report refusals.
     #[test]
     fn asynchronous_streams_preserve_the_control_profiles_and_frame_order() -> Result<(), String> {
-        let control = Queue::parse(None)?;
-        let queue = Queue::parse(Some("8"))?;
+        let control = Queue::parse(Some("legacy"))?;
         for codec in VtCodec::ALL {
             let mode = Launch::Legacy(None);
             let config = mode.probe(codec).unwrap();
@@ -366,32 +365,38 @@ mod helper {
                 eprintln!("{codec:?} hardware control unavailable: {reason}");
                 continue;
             }
-            let announced = trial_record(config, queue, mode)?;
-            let mut encoder = VtEncoder::new(config, queue)?;
-            let mut packets = Vec::new();
-            let picture = Picture::from(config);
-            let count = 3 * queue.delay() + 1;
-            for index in 0..count {
-                let mut plane = picture.grey();
-                plane[0] = 64 + index as u8;
-                packets.extend(encoder.encode(index, Input::Planar(&mut plane.as_slice()))?);
-                if index == 0 {
-                    assert_eq!(record(codec, encoder.parameter_sets())?, announced);
+            for queue in [Queue::parse(None)?, Queue::parse(Some("8"))?] {
+                let announced = trial_record(config, queue, mode)?;
+                let mut encoder = VtEncoder::new(config, queue)?;
+                let mut packets = Vec::new();
+                let picture = Picture::from(config);
+                let count = 3 * queue.delay() + 1;
+                for index in 0..count {
+                    let mut plane = picture.grey();
+                    plane[0] = 64 + index as u8;
+                    packets.extend(encoder.encode(index, Input::Planar(&mut plane.as_slice()))?);
+                    if index == 0 {
+                        assert_eq!(record(codec, encoder.parameter_sets())?, announced);
+                    }
+                    assert!(encoder.pending() <= queue.delay());
                 }
-                assert!(encoder.pending() <= queue.delay());
+                let tail = encoder.pending();
+                packets.extend(encoder.flush()?);
+                let receipt = encoder.queue_receipt(tail, std::time::Duration::ZERO).unwrap();
+                assert_eq!(receipt["tail"], tail);
+                assert_eq!(receipt["cap"], queue.delay());
+                assert_eq!(encoder.pending(), 0);
+                assert!(encoder.flush().is_err());
+                assert!(encoder.encode(count, Input::Grey).is_err());
+                encoder.confirm()?;
+                assert_eq!(packets.len() as u64, count);
+                assert!(packets[0].key);
+                for (index, packet) in packets.iter().enumerate() {
+                    assert_eq!(packet.pts, index as i64 * i64::from(config.frame_duration));
+                    assert_eq!(packet.pts, packet.dts);
+                }
+                eprintln!("{codec:?} hardware streamed and drained {count} pictures");
             }
-            packets.extend(encoder.flush()?);
-            assert_eq!(encoder.pending(), 0);
-            assert!(encoder.flush().is_err());
-            assert!(encoder.encode(count, Input::Grey).is_err());
-            encoder.confirm()?;
-            assert_eq!(packets.len() as u64, count);
-            assert!(packets[0].key);
-            for (index, packet) in packets.iter().enumerate() {
-                assert_eq!(packet.pts, index as i64 * i64::from(config.frame_duration));
-                assert_eq!(packet.pts, packet.dts);
-            }
-            eprintln!("{codec:?} hardware streamed and drained {count} pictures");
         }
         Ok(())
     }

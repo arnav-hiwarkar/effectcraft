@@ -14,7 +14,7 @@ impl Probes {
     // and device are fixed at process startup.
     pub fn verified(&mut self, config: VtConfig, queue: Queue, record: Vec<u8>) {
         self.codecs.push(config.codec);
-        if queue.threshold().is_some() {
+        if queue.tracks_callbacks() {
             self.records.push((config, record));
         }
     }
@@ -41,7 +41,7 @@ mod tests {
     #[test]
     fn only_reuse_a_matching_trial_once_and_keep_surface_offers() {
         let config = Launch::Legacy(None).probe(VtCodec::HevcMain10).unwrap();
-        for depth in [None, Some("4")] {
+        for depth in [Some("legacy"), None, Some("4")] {
             let queue = Queue::parse(depth).unwrap();
             let mut probes = Probes::default();
             for codec in VtCodec::ALL {
@@ -53,9 +53,9 @@ mod tests {
                 Ok(vec![0])
             };
             let record = probes.open_record(config, &mut trial).unwrap();
-            assert_eq!(record, if depth.is_some() { vec![config.codec.depth()] } else { vec![0] });
+            assert_eq!(record, if depth != Some("legacy") { vec![config.codec.depth()] } else { vec![0] });
             assert_eq!(probes.open_record(config, trial).unwrap(), vec![0]);
-            assert_eq!(trials, if depth.is_some() { 1 } else { 2 });
+            assert_eq!(trials, if depth != Some("legacy") { 1 } else { 2 });
             assert!(probes.offered(config.codec));
         }
     }
