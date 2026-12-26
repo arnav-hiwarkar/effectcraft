@@ -2,10 +2,21 @@
 # One part of the measurements: exports with each build or allocator interleaved, or profiles.
 D=$(dirname "$0"); mkdir -p $BENCH/proj $BENCH/out; L=/usr/lib/x86_64-linux-gnu
 R="timeout 900 python3 $D/run.py"
-[ -e $BENCH/cli-base ] || cp $BENCH/cli-skip $BENCH/cli-base
-case $1 in flow*) sudo apt-get install -qy ffmpeg >/dev/null; bash $D/clips.sh;; esac
+[ -e $BENCH/cli-base ] || cp $BENCH/cli-all $BENCH/cli-base
+case $1 in flow*|bytes*|cm*) sudo apt-get install -qy ffmpeg >/dev/null; bash $D/clips.sh;; esac
 python3 $D/gen.py $BENCH/cli-base
 case $1 in
+bytes-*)
+  for rep in 1 2 3 4 5; do for f in h264 png prores; do for b in all bytes; do $R $b cli-$b ${1#bytes-} $f; done; done; done
+  for f in webm hevc; do for b in all bytes; do $R $b cli-$b ${1#bytes-} $f; done; done;;
+cm-*)
+  p=${1#*-}; S=(--project $BENCH/proj/$p.ecproj --comp Main); P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
+  for rep in 1 2 3; do for f in h264 png; do for b in all bytes; do $R $b cli-$b $p $f; done; done; done
+  for f in h264 png; do
+    o=$BENCH/out/x.mp4; [ $f = png ] && { mkdir -p $BENCH/out/s; o="$BENCH/out/s/x_[#####].png"; }
+    $P record -q -F 999 -g -e cpu-clock -o $BENCH/perf.data $BENCH/cli-count render "${S[@]}" --out "$o" --format $f 2>&1 | grep timing
+    echo "#### $p $f"; $P script -i $BENCH/perf.data -F tid,time,ip,sym 2>/dev/null | c++filt | python3 $D/phases.py
+  done;;
 flow-*)
   p=${1#*-}; S=(--project $BENCH/proj/$p.ecproj --comp Main); P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
   for rep in 1 2 3; do for f in h264 prores hevc png; do for b in base all; do [ $rep != 1 ] && [ $f = hevc ] && continue; $R $b cli-$b $p $f; done; done; done

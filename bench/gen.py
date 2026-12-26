@@ -62,8 +62,8 @@ def grid(w,h,d=2.0):
     c=nest(moving(w,h,6,d),w,h,d)
     for i in range(9): c+=[('layer.addItem',dict(item='Board')),st('transform/scale',[32,32,100]),st('transform/position',[w*(i%3+0.5)/3,h*(i//3+0.5)/3,0])]
     return c
-def footage(files,w=1920,h=1080,d=4.0,scale=None,edit=False,pip=False,depth=None):
-    c=[('file.projectSettings',dict(bitDepth=depth))] if depth else []
+def footage(files,w=1920,h=1080,d=4.0,scale=None,edit=False,pip=False,depth=None,cm=None):
+    c=[('file.projectSettings',dict(cm or {},bitDepth=depth or 8))] if depth or cm else []
     c+=[('file.import',dict(paths=[f'{W}/clips/{f}' for f in files])),comp('Main',w,h,d),('layer.addItem',dict(item=files[0]))]
     if scale: c.append(st('transform/scale',[scale,scale,100]))
     if pip: c+=[('layer.addItem',dict(item=files[1])),st('transform/scale',[36,36,100]),key('transform/position',0,[w*0.78,h*0.24,0]),key('transform/position',d,[w*0.74,h*0.30,0]),fx('ec.perspective.dropshadow'),st('effects/#1/softness',24)]
@@ -72,5 +72,7 @@ def footage(files,w=1920,h=1080,d=4.0,scale=None,edit=False,pip=False,depth=None
         c+=[('layer.newShape',dict(kind='rect',size=[760,150],fill='#101820')),st('transform/opacity',80),key('transform/position',0.2,[-400,900,0]),key('transform/position',0.9,[480,900,0])]
         c+=[('layer.newText',dict(text='Jane Example, Director',size=60,fill='#f4f0e8')),key('transform/position',0.3,[-400,900,0]),key('transform/position',1.0,[480,900,0])]
     return c
-P=dict(clip=footage(['a.mp4']),clippr=footage(['a.mov']),clip10=footage(['a10.mp4']),clip4k=footage(['a4k.mp4'],d=2.0,scale=50),edit=footage(['a.mp4'],edit=True),edit16=footage(['a.mp4'],edit=True,depth=16),pr16=footage(['a.mov'],edit=True,depth=16),pip=footage(['a.mp4','b.mp4'],pip=True,edit=True),levels=levels(1920,1080),zoom=zoom(1920,1080),zoom4k=zoom(3840,2160,1.0),grid=grid(1920,1080),cards=cards(1920,1080),cards4k=cards(3840,2160,14,1.0),title=title(1920,1080),title4k=title(3840,2160),moving=moving(1920,1080),moving4k=moving(3840,2160,12,0.6),titlemb=title(1920,1080,True))
+CM=dict(workingSpace='p3',outputSpace='rec709')
+LIN=dict(workingSpace='rec709',outputSpace='rec709',linearize=True)
+P=dict(clipcm=footage(['a.mp4'],cm=CM),editcm=footage(['a.mp4'],edit=True,cm=CM),editlin=footage(['a.mp4'],edit=True,depth=16,cm=LIN),cardscm=[('file.projectSettings',dict(CM,bitDepth=8))]+cards(1920,1080),clip=footage(['a.mp4']),clippr=footage(['a.mov']),clip10=footage(['a10.mp4']),clip4k=footage(['a4k.mp4'],d=2.0,scale=50),edit=footage(['a.mp4'],edit=True),edit16=footage(['a.mp4'],edit=True,depth=16),pr16=footage(['a.mov'],edit=True,depth=16),pip=footage(['a.mp4','b.mp4'],pip=True,edit=True),levels=levels(1920,1080),zoom=zoom(1920,1080),zoom4k=zoom(3840,2160,1.0),grid=grid(1920,1080),cards=cards(1920,1080),cards4k=cards(3840,2160,14,1.0),title=title(1920,1080),title4k=title(3840,2160),moving=moving(1920,1080),moving4k=moving(3840,2160,12,0.6),titlemb=title(1920,1080,True))
 for n in sys.argv[2:] or P: build(n,P[n])

@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: base, ref: 10wh/base, flags: '' }
+          - { name: bytes, ref: 10wh/flow-bytes, flags: '', patch: craft-libs-all }
           - { name: all, ref: 10wh/all, flags: '', patch: craft-libs-all }
           - { name: count, ref: 10wh/flow-count, flags: '-Cforce-frame-pointers=yes', patch: craft-libs-all }
     runs-on: ubuntu-24.04
@@ -69,7 +69,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [flow-clip, flow-clippr, flow-clip10, flow-clip4k, flow-edit, flow-edit16, flow-pr16, flow-pip] }
+      matrix: { part: [bytes-clip, bytes-clippr, bytes-clip10, bytes-clip4k, bytes-edit, bytes-pip, bytes-moving, bytes-cards, bytes-edit16, cm-clipcm, cm-editcm, cm-editlin, cm-cardscm] }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
