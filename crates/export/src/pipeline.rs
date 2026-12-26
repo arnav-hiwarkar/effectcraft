@@ -2752,12 +2752,17 @@ impl<'a> Cx<'a> {
     /// Admit only a settled CPU job. Leave Auto measurements, deferred passes,
     /// per-frame render timings and non-RGB channel policies on the original path.
     fn use_cpu_sink(&self, channels: Channels, input: Input) -> bool {
-        self.cpu_sink
+        let surface_crop = matches!(input, Input::Surface { .. })
+            && self.project.settings.bit_depth != BitDepth::Bpc8
+            && self.job.output.crop.enabled
+            && !self.job.output.resize.enabled;
+        (self.cpu_sink || surface_crop)
             && channels == Channels::Rgb
             && self.frame_times.is_none()
             && !self.deferred()
             && self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
             && match input {
+                Input::Surface { .. } => surface_crop,
                 Input::Main10 { .. } => self.project.settings.bit_depth != BitDepth::Bpc8,
                 Input::Yuv420(to) => to.codes == Codes420::Eight || (to.codes == Codes420::Ten && self.project.settings.bit_depth == BitDepth::Bpc8),
                 _ => false,
@@ -2804,6 +2809,11 @@ impl<'a> Cx<'a> {
                 Err(sample) => sample,
             };
             if let Sample::Full(img) = &sample {
+                if matches!(input, Input::Surface { .. })
+                    && let Some(pixels) = input.pack_surface_crop(img, comp.background, self.job.output, self.output_scale(), (w, h))
+                {
+                    return pixels;
+                }
                 if let Some(pixels) = program.as_ref().and_then(|p| p.run(img, comp.background)) {
                     return pixels;
                 }

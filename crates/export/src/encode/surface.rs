@@ -2,11 +2,35 @@
 mod byte;
 
 pub(crate) use byte::ByteSurface;
+use super::{Input, Pixels};
+use effectcraft_project::render_queue::OutputModule;
 use effectcraft_raster::Image;
 use effectcraft_raster::yuv::surface::{Colour, Format, Plane, Surface, WriteError};
 
 pub(super) fn pack(img: &Image, bg: [f32; 3], format: Format, w: u32, h: u32) -> Option<Vec<u8>> {
     pack_with(img, format, w, h, |dst| dst.write_over(img, bg))
+}
+
+impl Input {
+    /// Pack an in-bounds crop after field weaving, before allocating a cropped
+    /// float image. Padding and codec rounding still go through the usual fit.
+    pub(crate) fn pack_surface_crop(self, img: &Image, bg: [f32; 3], om: &OutputModule, scale: f64, (w, h): (u32, u32)) -> Option<Pixels> {
+        let Self::Surface { format, .. } = self else { return None };
+        if om.resize.enabled || !om.crop.enabled {
+            return None;
+        }
+        let (top, left, bottom, right) = om.crop.edges(img.width, img.height, scale);
+        if [top, left, bottom, right].iter().any(|&v| v < 0)
+            || (w, h) == (img.width, img.height)
+            || img.width.checked_sub(left as u32)?.checked_sub(right as u32)? != w
+            || img.height.checked_sub(top as u32)?.checked_sub(bottom as u32)? != h
+        {
+            return None;
+        }
+        let origin = (left as u32, top as u32);
+        let bytes = allocate(format, w, h, |dst| dst.write_over_window(img, bg, origin))?;
+        Some(Pixels::Surface(format, bytes))
+    }
 }
 
 impl ByteSurface {
@@ -22,7 +46,14 @@ impl ByteSurface {
 /// Even output and exact geometry only. In particular do not reinterpret a
 /// padded codec frame as an already cropped or scaled source.
 fn pack_with(img: &Image, format: Format, w: u32, h: u32, write: impl FnOnce(&mut Surface<'_>) -> Result<(), WriteError>) -> Option<Vec<u8>> {
-    if (img.width, img.height) != (w, h) || w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+    if (img.width, img.height) != (w, h) {
+        return None;
+    }
+    allocate(format, w, h, write)
+}
+
+fn allocate(format: Format, w: u32, h: u32, write: impl FnOnce(&mut Surface<'_>) -> Result<(), WriteError>) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
         return None;
     }
     let stride = (w as usize).checked_mul(if format == Format::P010Le { 2 } else { 1 })?;
@@ -40,6 +71,42 @@ fn pack_with(img: &Image, format: Format, w: u32, h: u32, write: impl FnOnce(&mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn odd_crop_origins_restart_chroma_and_dither_at_the_first_visible_sample() {
+        use effectcraft_project::render_queue::OutputFormat;
+
+        let mut om = OutputModule::for_format(OutputFormat::Hevc);
+        om.crop.enabled = true;
+        om.crop.left = 3;
+        om.crop.top = 1;
+        om.crop.right = 2;
+        om.crop.bottom = 2;
+        let mut image = Image::new(135, 9);
+        for (i, px) in image.data.iter_mut().enumerate() {
+            let a = ((i * 193) % 1024) as f32 / 1023.0;
+            *px = [a * 0.75, a * 0.3, a * 1.1, a];
+        }
+        image.set(3, 1, [0.0001, 0.0, 0.0, 0.0002]);
+        image.set(132, 6, [0.7, f32::NAN, -0.1, 0.93]);
+        image.set(131, 6, [0.1, 0.9, 0.4, f32::NAN]);
+        let cropped = crate::pipeline::crop(&image, 1, 3, 2, 2);
+        let bg = [0.71, 0.09, 0.31];
+        for format in [Format::P010Le, Format::Nv12 { dither: true }] {
+            let input = Input::Surface { format, lease: false };
+            let actual = input.pack_surface_crop(&image, bg, &om, 1.0, (130, 6)).unwrap();
+            let Pixels::Surface(layout, bytes) = actual else { panic!("lost surface negotiation") };
+            assert_eq!(layout, format);
+            assert_eq!(bytes, pack(&cropped, bg, format, 130, 6).unwrap());
+            assert!(input.pack_surface_crop(&image, bg, &om, 1.0, (132, 6)).is_none());
+            om.resize.enabled = true;
+            assert!(input.pack_surface_crop(&image, bg, &om, 1.0, (130, 6)).is_none());
+            om.resize.enabled = false;
+            om.crop.left = -1;
+            assert!(input.pack_surface_crop(&image, bg, &om, 1.0, (134, 6)).is_none());
+            om.crop.left = 3;
+        }
+    }
 
     #[test]
     fn direct_input_preserves_sub_byte_detail_and_refuses_implicit_padding() {

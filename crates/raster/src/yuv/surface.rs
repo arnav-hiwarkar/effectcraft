@@ -90,10 +90,22 @@ impl Surface<'_> {
     /// `2 * ceil(width / 2)` UV samples for each of `ceil(height / 2)` chroma rows.
     /// P010 strides must be even. Padding and trailing bytes are never written.
     pub fn write_over(&mut self, img: &Image, bg: [f32; 3]) -> Result<(), WriteError> {
+        self.write_region(img, bg, None)
+    }
+
+    /// Like [`Self::write_over`] for a fully contained source window the
+    /// size of this surface. Chroma pairs and dither start at output (0, 0),
+    /// including when the source origin falls inside a chroma cell.
+    pub fn write_over_window(&mut self, img: &Image, bg: [f32; 3], origin: (u32, u32)) -> Result<(), WriteError> {
+        self.write_region(img, bg, Some(origin))
+    }
+
+    fn write_region(&mut self, img: &Image, bg: [f32; 3], origin: Option<(u32, u32)>) -> Result<(), WriteError> {
         match self.format {
-            Format::Nv12 { .. } => self.write_over_rgb8(img, bg),
+            Format::Nv12 { .. } => self.write_rgb8_region(img, bg, origin),
             Format::P010Le => self.write(
                 img,
+                origin,
                 |p, _, _| {
                     // Deep RGB treats NaN alpha as transparent and NaN colour as black.
                     let unit = |v: f32| if v > 0.0 { v.min(1.0) } else { 0.0 };
@@ -109,6 +121,10 @@ impl Surface<'_> {
     /// grid before the matrix. Use for 8-bpc renders even on a P010 destination.
     /// A deep render targeting ten bits must use [`Self::write_over`] instead.
     pub fn write_over_rgb8(&mut self, img: &Image, bg: [f32; 3]) -> Result<(), WriteError> {
+        self.write_rgb8_region(img, bg, None)
+    }
+
+    fn write_rgb8_region(&mut self, img: &Image, bg: [f32; 3], origin: Option<(u32, u32)>) -> Result<(), WriteError> {
         let dither = matches!(self.format, Format::Nv12 { dither: true });
         let rgb = |p: Px, x, y| {
             // As in Image::to_rgba8_over, NaN alpha makes all three bytes zero.
@@ -120,24 +136,31 @@ impl Surface<'_> {
             })
         };
         match self.format {
-            Format::Nv12 { .. } => self.write(img, rgb, |v| [crate::whole(v + 0.5) as u8]),
-            Format::P010Le => self.write(img, rgb, p010),
+            Format::Nv12 { .. } => self.write(img, origin, rgb, |v| [crate::whole(v + 0.5) as u8]),
+            Format::P010Le => self.write(img, origin, rgb, p010),
         }
     }
 
     fn write<const N: usize>(
         &mut self,
         img: &Image,
+        origin: Option<(u32, u32)>,
         rgb: impl Fn(Px, u32, u32) -> [f32; 3] + Sync,
         code: impl Fn(f32) -> [u8; N] + Sync,
     ) -> Result<(), WriteError> {
         if self.colour != Colour::BT709_LIMITED {
             return Err(WriteError::UnsupportedColour);
         }
-        if img.is_empty() || (self.width, self.height) != (img.width, img.height) {
+        let (left, top) = origin.unwrap_or_default();
+        if self.width == 0
+            || self.height == 0
+            || (origin.is_none() && (self.width, self.height) != (img.width, img.height))
+            || left.checked_add(self.width).is_none_or(|end| end > img.width)
+            || top.checked_add(self.height).is_none_or(|end| end > img.height)
+        {
             return Err(WriteError::InvalidDimensions);
         }
-        if (self.width as usize).checked_mul(self.height as usize) != Some(img.data.len()) {
+        if (img.width as usize).checked_mul(img.height as usize) != Some(img.data.len()) {
             return Err(WriteError::InvalidSourceLength);
         }
 
@@ -149,19 +172,23 @@ impl Surface<'_> {
         let y = self.y.rows(w, h, N).ok_or(WriteError::InvalidLumaPlane)?;
         let uv = self.uv.rows(uv_samples, h.div_ceil(2), N).ok_or(WriteError::InvalidChromaPlane)?;
 
-        // Checked source length bounds 2*w. Plane pitches fit isize, so 2*ys fits usize.
+        // Both native and scalar paths see the same output-local row pair.
+        // Keep the source stride through the last row, including on odd heights.
+        let (left, top, stride) = (left as usize, top as usize, img.width as usize);
+        let source = &img.data[top * stride..(top + h) * stride];
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let cpu = super::dispatch::detect(w);
-        let pairs = img.data.par_chunks(2 * w).zip(y.par_chunks_mut(2 * ys)).zip(uv.par_chunks_mut(uvs));
+        let pairs = source.par_chunks(2 * stride).zip(y.par_chunks_mut(2 * ys)).zip(uv.par_chunks_mut(uvs));
         pairs.enumerate().for_each(|(cy, ((src, luma), chroma))| {
-            let rows = if src.len() == w { 1 } else { 2 };
+            let rows = if src.len() == stride { 1 } else { 2 };
             let uv = &mut chroma.as_chunks_mut::<N>().0[..uv_samples];
             let start = 0;
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             let start = if rows == 2
                 && let Some(cpu) = cpu
             {
-                let (top, bottom) = src.split_at(w);
+                let (top, bottom) = src.split_at(stride);
+                let (top, bottom) = (&top[left..left + w], &bottom[left..left + w]);
                 let (yt, yb) = luma.split_at_mut(ys);
                 let dst = [yt.as_chunks_mut::<N>().0, yb.as_chunks_mut::<N>().0];
                 native::run(cpu, [top, bottom], dst, uv, dither.then_some((2 * cy) as u32), &rgb, &code);
@@ -174,10 +201,10 @@ impl Surface<'_> {
                 let cols = (w - x).min(2);
                 let (mut cb, mut cr) = (0.0, 0.0);
                 // Keep TL, TR, BL, BR addition order even on half-code ties.
-                for (dy, (row, dst)) in src.chunks_exact(w).zip(luma.chunks_mut(ys)).enumerate() {
+                for (dy, (row, dst)) in src.chunks_exact(stride).zip(luma.chunks_mut(ys)).enumerate() {
                     let out = &mut dst.as_chunks_mut::<N>().0[x..x + cols];
                     for (dx, sample) in out.iter_mut().enumerate() {
-                        let [r, g, b] = rgb(row[x + dx], (x + dx) as u32, (2 * cy + dy) as u32);
+                        let [r, g, b] = rgb(row[left + x + dx], (x + dx) as u32, (2 * cy + dy) as u32);
                         let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
                         *sample = code(16.0 + 219.0 * l);
                         cb += (b - l) / 1.8556;

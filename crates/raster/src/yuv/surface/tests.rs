@@ -43,6 +43,34 @@ fn padded_over(img: &Image, bg: [f32; 3], format: Format, rgb8: bool) -> Result<
 }
 
 #[test]
+fn a_strided_window_keeps_partial_cells_and_never_writes_on_refusal() -> Result<(), WriteError> {
+    let mut img = Image::new(42, 8);
+    for (i, p) in img.data.iter_mut().enumerate() {
+        let v = (i % 37) as f32 / 37.0;
+        *p = [0.42 * v, 0.7 * v, 0.13 * v, v];
+    }
+    let bg = [0.6, 0.07, 0.3];
+    let mut y = vec![POISON; 80 * 5];
+    let mut uv = vec![POISON; 82 * 3];
+    let mut dst = Surface {
+        format: Format::P010Le,
+        colour: Colour::BT709_LIMITED,
+        width: 39,
+        height: 5,
+        y: Plane { bytes: &mut y, stride: 80 },
+        uv: Plane { bytes: &mut uv, stride: 82 },
+    };
+    for origin in [(4, 3), (3, 4), (u32::MAX, 0), (0, u32::MAX)] {
+        assert_eq!(dst.write_over_window(&img, bg, origin), Err(WriteError::InvalidDimensions));
+    }
+    assert!(dst.y.bytes.iter().chain(dst.uv.bytes.iter()).all(|&b| b == POISON));
+    dst.write_over_window(&img, bg, (3, 3))?;
+    let expected = padded(&img.crop(3, 3, 39, 5), bg, Format::P010Le)?;
+    assert_eq!((active(&y, 80, 78, 5), active(&uv, 82, 80, 3)), expected);
+    Ok(())
+}
+
+#[test]
 fn nv12_matches_planar_over_at_edges_and_dither_coordinates() -> Result<(), WriteError> {
     let bg = [0.19, 0.7, 0.37];
     for (w, h) in [(1, 1), (9, 3), (130, 4), (1, 7)] {
