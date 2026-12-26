@@ -1032,11 +1032,7 @@ impl<'a> Renderer<'a> {
         let mut canvas = Canvas::new(w, h);
         let ctx = self.ctx(comp_id, comp, t);
         let checks = CycleChecks::default();
-        // A backdrop proved fixed during damage analysis can be evicted
-        // before drawing. Rebuild spatial inputs in full on a miss. The
-        // caller still crops the final canvas to the requested rectangle.
-        let clip = self.clip.filter(|_| self.depth != 0 || !comp.layers.iter().any(|l| l.switches.adjustment && !cache::pointwise(l)));
-        Renderer { clip, cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
+        Renderer { cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
         canvas
     }
 
@@ -1270,6 +1266,13 @@ impl<'a> Renderer<'a> {
     }
 
     pub(crate) fn draw_visible(&self, ctx: &EvalCtx<'a>, canvas: &mut Canvas, visible: &[&'a Layer], mut blank: bool, blank_start: bool) {
+        // Only the live stack can read neighbours. An inactive adjustment
+        // or one already baked into a complete backdrop needs no halo.
+        // Eviction puts the spatial adjustment back in this slice, so the
+        // whole input is rebuilt before the caller crops the final image.
+        if self.depth == 0 && self.clip.is_some() && visible.iter().any(|l| l.switches.adjustment && !cache::pointwise(l)) {
+            return Renderer { clip: None, ..*self }.draw_visible(ctx, canvas, visible, blank, blank_start);
+        }
         let mut skip_adjustments = None;
         let mut previous_blur = None;
         let mut i = 0;

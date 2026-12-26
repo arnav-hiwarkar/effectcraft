@@ -161,11 +161,16 @@ fn split(layer: &Layer) -> Option<usize> {
 }
 
 impl Renderer<'_> {
+    // Only a full draw can publish a plan. A damage tile may consume
+    // the same complete inputs, with all snapshot and eviction checks.
     fn prefix_available(&self) -> bool {
+        self.clip.is_none() && self.prefix_readable()
+    }
+
+    fn prefix_readable(&self) -> bool {
         self.job.is_some()
             && self.opts.backend == Backend::Cpu
             && self.depth == 0
-            && self.clip.is_none()
             && self.part.is_none()
             && self.opts.roi.is_none()
             && self.paired_effect_source.is_none()
@@ -179,7 +184,7 @@ impl Renderer<'_> {
     pub fn prepare_effects(&self, comp: ItemId, times: &[Tick]) {
         let Some(plan) = self.effect_plan else { return };
         let [a, b, ..] = times else { return };
-        if a == b || plan.started.swap(true, Ordering::Relaxed) || !self.prefix_available() {
+        if a == b || self.clip.is_some() || plan.started.swap(true, Ordering::Relaxed) || !self.prefix_available() {
             return;
         }
         let started = web_time::Instant::now();
@@ -329,7 +334,7 @@ impl Renderer<'_> {
             || self.opts.draft != p.draft
             || self.opts.motion_blur != p.motion_blur
             || self.pipe != p.pipe
-            || !self.prefix_available()
+            || !self.prefix_readable()
         {
             return None;
         }

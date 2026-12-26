@@ -422,3 +422,33 @@ fn a_mover_over_a_fixed_blur_only_replaces_its_old_and_new_footprints() {
     assert!(ADJUSTMENT_PASSES.get() > 0);
     assert_eq!(r.damage(id, Tick::ZERO, t, &rects), Damage::Whole);
 }
+
+#[test]
+fn damage_tiles_use_complete_blur_inputs_but_cannot_publish_them() {
+    use crate::color::PxRect;
+    use effectcraft_raster::Pack;
+
+    let (p, id) = scene("ec.transition.linearwipe");
+    let t = p.comp(id).unwrap().frame_duration();
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let r = renderer(&p, &cache, &plan);
+    let rect = PxRect { x0: 13, y0: 9, x1: 49, y1: 34 };
+    let clipped = Renderer { clip: Some(rect), ..r };
+    let reference = Renderer::new(&p, &NoFootage, r.opts);
+    let want = |time| reference.comp_frame(id, time).crop(13, 9, 36, 25);
+    let first = want(Tick::ZERO);
+    let second = want(t);
+    assert_ne!(first, second);
+    MASKED_SOURCE_BUILDS.set(0);
+    clipped.prepare_effects(id, &[Tick::ZERO, t]);
+    assert_eq!(MASKED_SOURCE_BUILDS.get(), 0);
+    r.prepare_effects(id, &[Tick::ZERO, t]);
+    let built = MASKED_SOURCE_BUILDS.get();
+    assert!(built > 0);
+    assert_eq!(r.comp_region(id, Tick::ZERO, rect), first);
+    assert_eq!(r.comp_region_packed(id, t, rect, Pack::Straight), second.packed(Pack::Straight));
+    assert_eq!(MASKED_SOURCE_BUILDS.get(), built);
+    cache.clear();
+    assert_eq!(r.comp_region(id, t, rect), second);
+    assert!(MASKED_SOURCE_BUILDS.get() > built);
+}
