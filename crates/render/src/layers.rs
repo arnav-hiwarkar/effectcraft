@@ -1,4 +1,5 @@
 pub(crate) mod content;
+pub(crate) mod shared_matte;
 
 use rayon::iter::IntoParallelIterator;
 use std::cell::RefCell;
@@ -1012,15 +1013,9 @@ impl<'a> Renderer<'a> {
         {
             let mo = ctx.opacity(m) as f32;
             let pl = self.placement(ctx, m, &buf);
-            if let Some((img, left, top)) = self.isolated_crop(size, &pl, &buf, mo) {
-                (img, left, top, None)
-            } else {
-                let mut img = Image::new(size.0, size.1);
-                let drawn = self.place_changed(&pl, &buf, &mut img, PlacementBlend { mode: BlendMode::Normal, opacity: mo, quantize: None });
-                (img, 0, 0, drawn)
-            }
+            self.placed_matte(ctx, m.id, size, &buf, pl, mo)
         } else {
-            (Image::new(0, 0), 0, 0, None)
+            (Arc::new(Image::new(0, 0)), 0, 0, None)
         };
         let bounds = [x.saturating_sub(mx), y.saturating_sub(my), (x + iso.width).saturating_sub(mx), (y + iso.height).saturating_sub(my)];
         if !matte_bounds_safe(&matte, drawn, bounds) {

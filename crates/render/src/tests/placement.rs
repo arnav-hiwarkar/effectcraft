@@ -450,6 +450,75 @@ fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
 }
 
 #[test]
+fn shared_matte_reuses_only_the_same_processed_picture_and_complete_shutter() {
+    use std::sync::Arc;
+
+    let (mut p, cid, comp) = setup();
+    let mut matte = solid(&mut p, &comp, [0.25, 0.8, 0.5], 43, 27);
+    matte.switches.video = false;
+    matte.switches.motion_blur = true;
+    matte.props.prop_mut("transform/position").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Vec3([5.5, 50.0, 0.0])),
+        Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([195.0, 50.0, 0.0])),
+    ];
+    let mut fills = Vec::new();
+    for (i, kind) in MatteKind::ALL.into_iter().enumerate() {
+        let mut fill = solid(&mut p, &comp, [0.9, 0.3, 0.4], 17, 21);
+        fill.props.prop_mut("transform/position").unwrap().value = Value::Vec3([76.0 + 16.0 * i as f64, 50.0, 0.0]);
+        fill.track_matte = Some(TrackMatte { layer: matte.id, kind });
+        fill.blend_mode = BlendMode::Screen;
+        fills.push(fill);
+    }
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.motion_blur_samples = 8;
+    c.layers.push(matte);
+    c.layers.extend(fills);
+    let c = p.comp(cid).unwrap();
+    let lookup = crate::eval::FrameLookup::new(c);
+    let cache = crate::LayerCache::new(1 << 20);
+    let opts = RenderOpts { motion_blur: true, ..Default::default() };
+    let r = Renderer { frame_lookup: Some(&lookup), cache: Some(&cache), ..Renderer::new(&p, &NoFootage, opts) };
+    let fresh = Renderer::new(&p, &NoFootage, opts);
+    let ctx = r.ctx(cid, c, Tick::from_seconds_f64(0.5));
+    let mut actual = crate::Image::new(200, 100);
+    let mut expected = actual.clone();
+    for layer in &c.layers[1..] {
+        r.draw_layer(&ctx, layer, &mut actual, false);
+        fresh.draw_layer(&ctx, layer, &mut expected, false);
+        assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+    }
+    let m = &c.layers[0];
+    let buf = r.layer_buf(&ctx, m).unwrap();
+    let pl = r.placement(&ctx, m, &buf);
+    assert!(pl.matrices.len() > 2);
+    let size = (200, 100);
+    let saved = r.placed_matte(&ctx, m.id, size, &buf, pl.clone(), 1.0).0;
+    let same = r.placed_matte(&ctx, m.id, size, &buf, pl.clone(), 1.0).0;
+    assert!(Arc::ptr_eq(&saved, &same));
+    let mut changed = pl.clone();
+    changed.matrices[1].0[0][2] += 4.0;
+    let moved = r.placed_matte(&ctx, m.id, size, &buf, changed, 1.0).0;
+    assert_ne!(saved.data, moved.data);
+    let faded = r.placed_matte(&ctx, m.id, size, &buf, pl.clone(), 0.5).0;
+    assert_ne!(saved.data, faded.data);
+    let mut resampled = pl.clone();
+    resampled.sampling = match pl.sampling {
+        effectcraft_raster::Sampling::Nearest => effectcraft_raster::Sampling::Bilinear,
+        _ => effectcraft_raster::Sampling::Nearest,
+    };
+    assert!(!Arc::ptr_eq(&saved, &r.placed_matte(&ctx, m.id, size, &buf, resampled, 1.0).0));
+    let smaller = r.placed_matte(&ctx, m.id, (99, 100), &buf, pl.clone(), 1.0).0;
+    assert!(smaller.width < saved.width);
+    let clipped = Renderer { clip: Some(crate::color::PxRect { x0: 70, y0: 0, x1: 90, y1: 100 }), ..r };
+    assert!(!Arc::ptr_eq(&saved, &clipped.placed_matte(&ctx, m.id, size, &buf, pl.clone(), 1.0).0));
+    let mut replacement = (*buf).clone();
+    replacement.img.data.fill([0.0; 4]);
+    let empty = r.placed_matte(&ctx, m.id, size, &Arc::new(replacement), pl, 1.0).0;
+    assert!(empty.data.iter().all(|p| p[3] == 0.0));
+}
+
+#[test]
 fn parented_matte_shutter_keeps_the_feather_outside_the_source_and_the_blur_tail() {
     let (mut p, cid, comp) = setup();
     let end = Tick::from_seconds_f64(1.0);

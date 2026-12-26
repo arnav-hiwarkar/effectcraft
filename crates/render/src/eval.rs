@@ -18,11 +18,12 @@ pub(crate) struct FrameLookup<'a> {
     comp: &'a Comp,
     indices: OnceLock<HashMap<LayerId, usize>>,
     pub(crate) reads_pixels: OnceLock<bool>,
+    pub(crate) matte: crate::layers::shared_matte::SharedMatte,
 }
 
 impl<'a> FrameLookup<'a> {
     pub(crate) fn new(comp: &'a Comp) -> Self {
-        Self { comp, indices: OnceLock::new(), reads_pixels: OnceLock::new() }
+        Self { comp, indices: OnceLock::new(), reads_pixels: OnceLock::new(), matte: Default::default() }
     }
 
     fn layer(&self, id: LayerId) -> Option<&'a Layer> {
