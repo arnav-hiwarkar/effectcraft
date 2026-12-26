@@ -18,7 +18,7 @@ impl HevcOrder {
     /// Start with the movie's validated hvcC. The SPS bound fixes the
     /// entire track's edit, including an incomplete final group.
     pub fn new(request: &HardwareRequest, config: &[u8]) -> Result<Self, String> {
-        let (_, headers) = request.configuration(config, 0)?;
+        let (_, headers) = request.configuration(config, 0, false)?;
         let Headers::Hevc { sps, .. } = &headers else { return Err("expected HEVC".into()) };
         let lead = sps.max_num_reorder;
         if !(1..=8).contains(&lead)
