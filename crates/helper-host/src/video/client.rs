@@ -132,6 +132,24 @@ enum Input<'a> {
     Repeat(u64),
 }
 
+// The length check in validate precedes this scan. OR preserves every
+// invalid bit and keeps the validity branch out of the hot loop. Bound
+// the work before rejecting malformed input to one more 64 KiB block.
+fn valid_p010(bytes: &[u8]) -> bool {
+    if !bytes.len().is_multiple_of(2) {
+        return false;
+    }
+    bytes.chunks(64 * 1024).all(|block| {
+        let (words, tail) = block.as_chunks::<8>();
+        let bits = words.iter().fold(0u64, |bits, &word| bits | u64::from_le_bytes(word));
+        bits & 0x003f_003f_003f_003f == 0 && tail.chunks_exact(2).all(|word| word[0] & 0x3f == 0)
+    })
+}
+
+fn valid_planar_ten(samples: &[u16]) -> bool {
+    samples.chunks(32 * 1024).all(|block| block.iter().fold(0u16, |bits, &sample| bits | sample) <= 1023)
+}
+
 impl Input<'_> {
     fn validate(&self, state: &JobState) -> Result<(), VideoError> {
         let layout = state.picture;
@@ -149,7 +167,7 @@ impl Input<'_> {
                 if bytes.len() as u64 != layout.len {
                     return Err(VideoError::Request(format!("{} input needs {} bytes, got {}", format.name(), layout.len, bytes.len())));
                 }
-                if format == SurfaceLayout::P010le && bytes.iter().step_by(2).any(|byte| byte & 0x3f != 0) {
+                if format == SurfaceLayout::P010le && !valid_p010(bytes) {
                     return Err(VideoError::Request("a P010LE sample has nonzero low six bits".into()));
                 }
                 return Ok(());
@@ -162,7 +180,7 @@ impl Input<'_> {
             return Err(VideoError::Request("the picture does not match the job's size".into()));
         }
         if let Self::Ten(data) = self
-            && data.iter().any(|plane| plane.iter().any(|&sample| sample > 1023))
+            && !data.iter().all(|plane| valid_planar_ten(plane))
         {
             return Err(VideoError::Request("a 10-bit sample is outside 0..=1023".into()));
         }
@@ -1348,6 +1366,36 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ten_bit_validation_matches_scalar_at_every_lane_and_block_seam() {
+        let cases = (0..8).flat_map(|offset| [16, 18, 20, 22].map(|len| (offset, len))).chain([(3, 65550)]);
+        for (offset, len) in cases {
+            let mut storage = vec![0; offset + len];
+            let bytes = &mut storage[offset..];
+            for (i, word) in bytes.chunks_exact_mut(2).enumerate() {
+                word.copy_from_slice(&(((i % 1024) as u16) << 6).to_le_bytes());
+            }
+            assert!(valid_p010(bytes));
+            assert!(!valid_p010(&bytes[..len - 1]));
+            for at in len.saturating_sub(22)..len {
+                for bit in 0..8 {
+                    bytes[at] ^= 1 << bit;
+                    let valid = bytes.chunks_exact(2).all(|word| u16::from_le_bytes([word[0], word[1]]) & 63 == 0);
+                    assert_eq!(valid_p010(bytes), valid, "offset {offset}, byte {at}, bit {bit}");
+                    bytes[at] ^= 1 << bit;
+                }
+            }
+        }
+        let mut plane = vec![1023; 32770];
+        for at in [0, 32767, 32768, 32769] {
+            for bit in 0..16 {
+                plane[at] ^= 1 << bit;
+                assert_eq!(valid_planar_ten(&plane), plane.iter().all(|&s| s <= 1023));
+                plane[at] ^= 1 << bit;
+            }
+        }
+    }
 
     #[test]
     fn a_bridge_receipt_binds_the_requested_profile_and_rate() {
