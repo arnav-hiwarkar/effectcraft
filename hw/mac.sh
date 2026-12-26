@@ -7,5 +7,10 @@ mkdir -p "$BENCH"/{proj,out,cfg,keep}
 sw_vers
 sysctl -n machdep.cpu.brand_string hw.ncpu
 git rev-parse HEAD
+# The hook logs its refusal, while the native helper can also name the exact
+# unsupported VideoToolbox session property. Record both in the fork job.
+: > "$BENCH/out/probe"
+printf '%s\n' '{"op":"hello","frames":"/tmp/w/out/probe"}' '{"op":"shutdown"}' |
+  "$PWD/helpers/videotoolbox/target/release/effectcraft-helper-videotoolbox" --effectcraft-helper
 python3 /tmp/b/bench/gen.py "$PWD/target/release/effectcraft-cli"
 python3 -u /tmp/b/hw/measure.py
