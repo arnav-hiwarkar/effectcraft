@@ -38,6 +38,7 @@
 mod admission;
 pub mod cert;
 mod deep;
+mod egraph;
 mod encode;
 pub mod exr_out;
 pub mod frontier;
