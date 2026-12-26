@@ -45,7 +45,7 @@ fn keep(stream: &Option<Stream<'_, '_>>, p: &Packet) {
 pub(crate) trait Renditions: Send {
     fn open(&mut self, job: &Cx);
     fn needs_image(&self) -> bool;
-    fn prepare(&mut self, job: &Cx, comp: &Comp, image: &effectcraft_raster::Image, input: Input);
+    fn prepare(&mut self, job: &Cx, comp: &Comp, image: effectcraft_raster::Image, input: Input, size: (u32, u32)) -> effectcraft_raster::Image;
     fn picture(&mut self, job: &Cx, index: u64, pixels: &Pixels, packets: &[Packet]);
     fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block], mix: &mut OpusMix);
 }
@@ -127,8 +127,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
                     }
                     let image = job.ladder_source(comp, first).ok_or_else(|| io("missing ladder source frame"))?;
                     job.timed(Stage::Render, || {
-                        rungs.prepare(job, comp, &image, input);
-                        let leader = job.resize_cropped(image, w, h);
+                        let leader = rungs.prepare(job, comp, image, input, (w, h));
                         input.pack(job, comp, &leader, channels, w, h)
                     })
                 };

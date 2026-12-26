@@ -6,6 +6,7 @@ import sys
 import traceback
 from pathlib import Path
 
+import expression_scenes
 from corpus import FRAMES, aggregate, comparison
 from corpus_report import read, require, score_scene
 
@@ -40,8 +41,11 @@ EXTRA = {
     "title4k": (180, "4k/text"),
     "movinglong": (300, "motion/long"),
 }
-require(list(ORIGINAL) == list(FRAMES) == census.CORPUS and not EXTRA.keys() & FRAMES.keys(),
+PREVIOUS = list(ORIGINAL) + list(EXTRA)
+require(list(ORIGINAL) == list(FRAMES) == census.CORPUS and not EXTRA.keys() & FRAMES.keys()
+        and not expression_scenes.SCENES.keys().intersection(PREVIOUS),
         "unexpected pinned corpus")
+EXTRA.update(expression_scenes.SCENES)
 FRAMES.update({name: frames for name, (frames, _) in EXTRA.items()})
 REGIMES = ORIGINAL | {name: regime for name, (_, regime) in EXTRA.items()}
 # Candidate increase in percent. Speed ratios emitted by corpus.py are base/head.
@@ -57,11 +61,11 @@ def hold_environment(side):
             "EFFECTCRAFT_TESSERA_HOLDS": enabled, "EFFECTCRAFT_TESSERA_CARD_HOLDS": enabled}
 
 
-def with_holds(export):
+def with_switches(export, environment):
     # The pinned producer runs each arm synchronously in a fresh process.
     # Scope switches to that call, outside the timer and away from generation.
     def measure(plan, root, side):
-        flags = hold_environment(side)
+        flags = environment(side)
         previous = {key: os.environ.get(key) for key in flags}
         try:
             os.environ.update(flags)
@@ -82,10 +86,17 @@ def evaluate(scene, data, holds_profile=False):
     # Reuse the offline validator for source, decode, plan, order, per-arm
     # telemetry, duplicate trials, cache, fallback and output stability checks.
     score_scene(scene, data, False, issues)
+    if scene in expression_scenes.SCENES:
+        for receipt in data["checks"].values():
+            expression_scenes.verify_receipt(receipt)
     # Replace only the old zero-tolerance timing diagnostics. All other
     # observations, including new ones from the verifier, remain blocking.
     legacy = {"elapsed regression", "plain/ns regression", "plain/kib regression"}
     holds = [issue for issue in issues if issue not in legacy]
+    return compare(data, REGIMES[scene], holds, hold_environment if holds_profile else None)
+
+
+def compare(data, regime, holds, environment):
     rows = data["rows"]
     scores = comparison(rows, paired=True)
     # Compare the three base-first and two candidate-first pairs separately.
@@ -99,8 +110,8 @@ def evaluate(scene, data, holds_profile=False):
                                         for pair in rows)
     for pair in rows:
         for side, row in pair.items():
-            if holds_profile:
-                require(row["switches"] == hold_environment(side), "wrong hold switches")
+            if environment:
+                require(row["switches"] == environment(side), "wrong comparison switches")
             timing = row["timing"]
             require(timing["renderer"].startswith("Software Rendering"), "expected CPU renderer")
             require("built-in software encoder (not a hardware encoder)" in timing["encoder"],
@@ -116,15 +127,26 @@ def evaluate(scene, data, holds_profile=False):
     decoded = {receipt["decoded"] for receipt in data["checks"].values()}
     output = ("identical bytes" if len(data["checks"]) == 1 else
               "identical decode" if len(decoded) == 1 else "different decode")
-    return dict(regime=REGIMES[scene], output=output, **scores), holds
+    return dict(regime=regime, output=output, **scores), holds
 
 
-def original_summary(scenes, metric):
+def subset_summary(scenes, metric, names):
     # Preserve the comparison with historical runs even as coverage grows.
-    ratios = {name: scenes[name][metric]["ratio"] for name in ORIGINAL}
+    ratios = {name: scenes[name][metric]["ratio"] for name in names}
     worst = min(ratios, key=ratios.get)
     return dict(geomean=statistics.geometric_mean(ratios.values()), worst=worst,
                 worst_ratio=ratios[worst], worst_regression_pct=max(0, 100 * (1 / ratios[worst] - 1)))
+
+
+def rig_cost(scenes, held, decodes):
+    # Compare the two ways to drive the same pictures within each build.
+    # These jobs ran sequentially, so use whole-scene medians, not pairs.
+    rig, keyed = expression_scenes.RIGS
+    if rig in held or keyed in held:
+        return {"withheld": "one or both rig scenes held"}
+    if decodes[rig] != decodes[keyed]:
+        return {"withheld": "slider and keyframe movies decode differently"}
+    return {side: scenes[rig]["ns"][side] / scenes[keyed]["ns"][side] for side in ("base", "head")}
 
 
 def summary(report):
@@ -146,19 +168,26 @@ def summary(report):
     else:
         lines += ["", "| Coverage including holds | Metric | Geomean × | Worst scene | Worst × |",
                   "|---|---|---:|---|---:|"]
-        for key, coverage in (("original_including_held", "Original 15"), ("including_held", "All scenes")):
+        for key, coverage in (("original_including_held", "Original 15"),
+                              ("previous_including_held", "Previous 20"), ("including_held", "All scenes")):
             for metric, label in (("ns", "Wall"), ("kib", "Peak RSS")):
                 s = report[key][metric]
                 lines.append(f"| {coverage} | {label} | {s['geomean']:.4f} | "
                              f"{s['worst']} | {s['worst_ratio']:.4f} |")
         leads = ", ".join(report["tenfold_scenes"]) or "none"
         lines.append(f"\nPassing scenes at least 10× faster in every pair — {leads}.")
+        cost = report["slider_over_keyed"]
+        if "withheld" in cost:
+            lines.append(f"\nRig comparison withheld because {cost['withheld']}.")
+        else:
+            lines.append(f"\nSlider / keyed wall time for matching decoded motion — base {cost['base']:.3f}×, "
+                         f"head {cost['head']:.3f}×. These are ratios of separate scene medians.")
     return "\n".join(lines) + "\n"
 
 
 def run(holds_profile=False):
     require(list(REGIMES) == list(FRAMES) and census.REPS == 5, "wrong census matrix")
-    scenes, held, errors, sources = {}, {}, {}, set()
+    scenes, held, errors, sources, decodes = {}, {}, {}, set(), {}
     for scene in FRAMES:
         try:
             # Only consume final rows from a successful invocation in this run.
@@ -166,6 +195,8 @@ def run(holds_profile=False):
             census.run_scene(scene)
             data = read(census.REPORT / f"{scene}.json")
             result, issues = evaluate(scene, data, holds_profile)
+            if scene in expression_scenes.RIGS:
+                decodes[scene] = {check["decoded"] for check in data["checks"].values()}
             source = data["sources"][scene + ".ecproj"]
             require(source not in sources, "duplicate project across scenes")
             sources.add(source)
@@ -182,8 +213,10 @@ def run(holds_profile=False):
                   max_increase_pct=LIMITS, ratio="median paired base/candidate",
                   scenes=scenes, held=held, errors=errors)
     if not errors:
+        report["slider_over_keyed"] = rig_cost(scenes, held, decodes)
         report["including_held"] = {key: aggregate(scenes, key) for key in LIMITS}
-        report["original_including_held"] = {key: original_summary(scenes, key) for key in LIMITS}
+        report["original_including_held"] = {key: subset_summary(scenes, key, ORIGINAL) for key in LIMITS}
+        report["previous_including_held"] = {key: subset_summary(scenes, key, PREVIOUS) for key in LIMITS}
         report["tenfold_scenes"] = [name for name, scene in scenes.items()
                                     if name not in held and scene["ns"]["tenfold_pairs"] == census.REPS]
     census.save("gate", report)
@@ -194,30 +227,38 @@ def run(holds_profile=False):
     return 2 if errors else 1 if held else 0
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--holds", action="store_true", help="compare one head binary with holds off and on")
-    holds = parser.parse_args().holds
-    if holds:
+def prepare_run(profile=None, environment=None):
+    if profile:
         require(all(binary.samefile("dist/head") for binary in (census.BASE, census.HEAD)),
-                "both hold arms must use the head binary")
-        census.REPORT = Path("report/holds")
-        census.export = with_holds(census.export)
+                "both profile arms must use the head binary")
+        census.REPORT = Path("report") / profile
+        census.export = with_switches(census.export, environment)
     census.REPORT.mkdir()
     run_id = f"{os.environ['GITHUB_RUN_ID']}.{os.environ['GITHUB_RUN_ATTEMPT']}"
     manifest = dict(run=run_id, gate=Path("bench/gate.rev").read_text().strip(),
                     generator=os.environ["GENERATOR"], census=os.environ["CENSUS"])
     for side, binary, ref in (("base", census.BASE, "BASE_SHA"), ("head", census.HEAD, "GITHUB_SHA")):
-        prefix = Path("dist") / ("head" if holds else side)
-        if holds:
+        prefix = Path("dist") / ("head" if profile else side)
+        if profile:
             ref = "GITHUB_SHA"
         require(prefix.with_suffix(".rev").read_text().strip() == os.environ[ref], "wrong revision")
         require(prefix.with_suffix(".run").read_text().strip() == run_id, "mixed build attempts")
         manifest[side] = dict(revision=os.environ[ref], sha256=census.sha(binary))
-        if holds:
-            manifest[side]["switches"] = hold_environment("base" if side == "base" else "plain")
+        if profile:
+            manifest[side]["switches"] = environment("base" if side == "base" else "plain")
         census.invoke(binary, "--help")
     census.save("manifest", manifest)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--holds", action="store_true", help="compare one head binary with holds off and on")
+    holds = parser.parse_args().holds
+    if holds:
+        prepare_run("holds", hold_environment)
+    else:
+        prepare_run()
+    expression_scenes.install(census)
     return run(holds)
 
 
