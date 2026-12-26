@@ -520,7 +520,7 @@ fn box_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let (kx, ky) = dims_xy(ctx.params.e("dimensions"));
     let repeat = ctx.params.b("repeatEdge");
     if !repeat && !ctx.adjustment {
-        b.pad(e, effectcraft_effects::box_blur_pad(r, it))?;
+        b.pad(e, effectcraft_effects::blur_pad(r, it))?;
     } else if repeat && !ctx.adjustment {
         // The edge it repeats is the layer's, not the painted content's (#1205).
         b.cover(e, ctx.layer_size)?;

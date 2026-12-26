@@ -103,7 +103,7 @@ use effectcraft_project::build::Ids;
 use effectcraft_project::{GroupKind, ParamUi, PropGroup, Property};
 pub use effectcraft_raster::{AuxChannels, Image};
 pub use misc::{
-    GLOW_GAIN, GLOW_KNEE, INVERT_ALPHA, INVERT_CHANNELS, blur_reach, blur_reach_xy, drop_shadow_pad, glow_ab_t, glow_operation, glow_sigma,
+    GLOW_GAIN, GLOW_KNEE, INVERT_ALPHA, INVERT_CHANNELS, blur_pad, blur_reach, blur_reach_xy, drop_shadow_pad, glow_ab_t, glow_operation, glow_sigma,
     linear_wipe_axis, linear_wipe_sigma, radial_wipe_sigma, radial_wipe_wedge, venetian_cover, venetian_origin,
 };
 pub use sim::particle_state;
@@ -410,12 +410,6 @@ impl Buf {
 fn pixel_budget(w: f64, h: f64) -> f64 {
     const MIN_BUDGET: f64 = 16_777_216.0;
     MIN_BUDGET.max(4.0 * w * h)
-}
-
-/// Fast Box grows by one radius per pass plus an outer pixel. Saturate
-/// before narrowing so a large reach still hits the shared buffer budget.
-pub fn box_blur_pad(radius: usize, passes: usize) -> u32 {
-    u32::try_from(radius.saturating_mul(passes)).unwrap_or(u32::MAX).saturating_add(1)
 }
 
 /// `pad` on every side of a `w` × `h` effect buffer, cut so the padded buffer stays within
@@ -740,6 +734,9 @@ pub struct AdjustmentWindow {
     pub x: u32,
     pub y: u32,
     pub canvas_width: u32,
+    /// Only the final step can return this smaller half-open output,
+    /// in pixels relative to the input window.
+    pub output: Option<[u32; 4]>,
 }
 
 /// Extra context the renderer may supply (all optional; `Default` is "nothing known").
