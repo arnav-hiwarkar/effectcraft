@@ -33,5 +33,5 @@ jobs:
             echo "exec /jxl/ld-linux-x86-64.so.2 --library-path /jxl /jxl/ssimulacra2 \"\$@\"" >> /usr/local/bin/ssimulacra2
             chmod +x /usr/local/bin/ssimulacra2
             ffmpeg -hide_banner -filters | grep libvmaf
-            if test -f tests/quality_reference.py; then python tests/quality_reference.py; fi
+            python tests/quality_reference.py
           '
