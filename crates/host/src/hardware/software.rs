@@ -59,7 +59,7 @@ fn pin(text: &str) -> Result<[u8; 32], String> {
 }
 
 impl Software {
-    /// The experimental grain recipe and shared SVT presets require a pin.
+    /// Experimental recipes require an explicit program pin.
     pub fn parse(api: &str, program: &str) -> Option<Result<Self, String>> {
         let (name, digest) = api.split_once('@').map_or((api, None), |(name, digest)| (name, Some(digest)));
         let name = name.to_ascii_lowercase();
@@ -82,6 +82,9 @@ impl Software {
             "aom-av1" => Provider::AomAv1Realtime8,
             "aom-av1-rt10" | "aom-av1-rt10-loop" => Provider::AomAv1Realtime10,
             "aom-av1-good6" => Provider::AomAv1Good6,
+            "aom-av1-rt8-screen" => Provider::AomAv1Realtime8Screen,
+            "aom-av1-rt10-screen" => Provider::AomAv1Realtime10Screen,
+            "aom-av1-good6-screen" => Provider::AomAv1Good6Screen,
             "kvazaar" => Provider::KvazaarHevcFast,
             "kvazaar-intra" => Provider::KvazaarHevcIntra,
             "kvazaar-wpp" => Provider::KvazaarHevcWpp,
@@ -89,6 +92,9 @@ impl Software {
             "kvazaar-b8" => Provider::KvazaarHevcB8,
             _ => return None,
         };
+        if matches!(provider, Provider::AomAv1Realtime8Screen | Provider::AomAv1Realtime10Screen | Provider::AomAv1Good6Screen) && digest.is_none() {
+            return Some(Err("the experimental libaom screen helper requires @sha256:HEX".into()));
+        }
         let program = PathBuf::from(program);
         if !program.is_absolute() {
             return Some(Err("a software encoder needs an absolute executable path".into()));
@@ -109,6 +115,9 @@ impl Software {
             Provider::AomAv1Realtime8 => "libaom (realtime 8 requested)",
             Provider::AomAv1Realtime10 => "libaom (realtime 10 requested)",
             Provider::AomAv1Good6 => "libaom (good 6 requested)",
+            Provider::AomAv1Realtime8Screen => "libaom (realtime 8 screen, palette and intra-block copy requested)",
+            Provider::AomAv1Realtime10Screen => "libaom (realtime 10 screen, palette and intra-block copy requested)",
+            Provider::AomAv1Good6Screen => "libaom (good 6 screen, palette and intra-block copy requested)",
             Provider::KvazaarHevcFast => "Kvazaar",
             Provider::KvazaarHevcIntra => "Kvazaar (experimental ultrafast all-intra, output bytes may change)",
             Provider::KvazaarHevcWpp => "Kvazaar (wavefront)",
@@ -243,6 +252,9 @@ fn trial_request(whole: Request) -> Request {
         Provider::AomAv1Realtime8
             | Provider::AomAv1Realtime10
             | Provider::AomAv1Good6
+            | Provider::AomAv1Realtime8Screen
+            | Provider::AomAv1Realtime10Screen
+            | Provider::AomAv1Good6Screen
             | Provider::KvazaarHevcFast
             | Provider::KvazaarHevcWpp
             | Provider::KvazaarHevcTiles
@@ -709,6 +721,25 @@ mod tests {
             assert!(name(&format!("aom-av1@{bad}")).is_some_and(|r| r.is_err()), "{bad}");
         }
         assert!(Software::parse("svt-av1", "SvtAv1EncApp").is_some_and(|r| r.is_err()));
+    }
+
+    #[test]
+    fn screen_trials_keep_the_requested_tune_and_refuse_unsupported_input() {
+        let av1 = request(HardwareCodec::Av1);
+        for api in ["aom-av1-rt8-screen", "aom-av1-rt10-screen", "aom-av1-good6-screen"] {
+            let parse = |name| Software::parse(name, "/opt/aomenc").unwrap();
+            assert!(parse(api).is_err());
+            let encoder = parse(&format!("{api}@sha256:{}", "ab".repeat(32))).unwrap();
+            assert!(encoder.name().contains("screen"));
+            let whole = encoder.request(&av1).unwrap();
+            let short = trial_request(Request { frames: whole.keyint, ..whole });
+            assert!(short.frames < whole.keyint);
+            assert_eq!(short.provider, whole.provider);
+            assert_eq!(trial_request(whole).provider, whole.provider);
+            for r in [HardwareRequest { bit_depth: 10, ..av1 }, HardwareRequest { width: 1919, ..av1 }, HardwareRequest { height: 1079, ..av1 }] {
+                assert!(encoder.request(&r).is_err());
+            }
+        }
     }
 
     #[test]

@@ -8,7 +8,12 @@ use crate::{HevcParallelism, Install, Provider, Request, invalid};
 pub(super) fn pinned(provider: Provider, install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {
     let name = match provider {
         Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 => "SvtAv1EncApp",
-        Provider::AomAv1Realtime8 | Provider::AomAv1Realtime10 | Provider::AomAv1Good6 => "aomenc",
+        Provider::AomAv1Realtime8
+        | Provider::AomAv1Realtime10
+        | Provider::AomAv1Good6
+        | Provider::AomAv1Realtime8Screen
+        | Provider::AomAv1Realtime10Screen
+        | Provider::AomAv1Good6Screen => "aomenc",
         Provider::KvazaarHevcFast | Provider::KvazaarHevcIntra | Provider::KvazaarHevcB8 | Provider::KvazaarHevcWpp | Provider::KvazaarHevcTiles => "kvazaar",
     };
     pinned_program(name, install, sha256)
@@ -79,7 +84,14 @@ impl Request {
                 ("--matrix-coefficients", "1"),
                 ("--color-range", "0"),
             ]),
-            Provider::AomAv1Realtime8 | Provider::AomAv1Realtime10 | Provider::AomAv1Good6 => {
+            Provider::AomAv1Realtime8
+            | Provider::AomAv1Realtime10
+            | Provider::AomAv1Good6
+            | Provider::AomAv1Realtime8Screen
+            | Provider::AomAv1Realtime10Screen
+            | Provider::AomAv1Good6Screen => {
+                let good = matches!(provider, Provider::AomAv1Good6 | Provider::AomAv1Good6Screen);
+                let screen = matches!(provider, Provider::AomAv1Realtime8Screen | Provider::AomAv1Realtime10Screen | Provider::AomAv1Good6Screen);
                 args.extend(
                     [
                         "--codec=av1",
@@ -88,10 +100,10 @@ impl Request {
                         "--bit-depth=8",
                         "--input-bit-depth=8",
                         "--passes=1",
-                        if provider == Provider::AomAv1Good6 { "--good" } else { "--rt" },
+                        if good { "--good" } else { "--rt" },
                         match provider {
-                            Provider::AomAv1Good6 => "--cpu-used=6",
-                            Provider::AomAv1Realtime10 => "--cpu-used=10",
+                            Provider::AomAv1Good6 | Provider::AomAv1Good6Screen => "--cpu-used=6",
+                            Provider::AomAv1Realtime10 | Provider::AomAv1Realtime10Screen => "--cpu-used=10",
                             _ => "--cpu-used=8",
                         },
                         "--lag-in-frames=0",
@@ -103,6 +115,11 @@ impl Request {
                     ]
                     .map(String::from),
                 );
+                if screen {
+                    // These switches permit the tools. Speed features and
+                    // block decisions still determine whether they are used.
+                    args.extend(["--tune-content=screen", "--enable-palette=1", "--enable-intrabc=1"].map(String::from));
+                }
                 args.extend([
                     format!("--width={width}"),
                     format!("--height={height}"),
@@ -173,6 +190,26 @@ mod tests {
 
     fn request(provider: Provider, width: u32, height: u32, threads: u32) -> Request {
         Request { provider, width, height, fps_num: 30000, fps_den: 1001, frames: 120, target_kbps: 4000, keyint: 60, threads }
+    }
+
+    #[test]
+    fn screen_tuning_preserves_the_entire_speed_matched_recipe() {
+        for (base, screen) in [
+            (Provider::AomAv1Realtime8, Provider::AomAv1Realtime8Screen),
+            (Provider::AomAv1Realtime10, Provider::AomAv1Realtime10Screen),
+            (Provider::AomAv1Good6, Provider::AomAv1Good6Screen),
+        ] {
+            for (width, height) in [(640, 360), (1920, 1080), (3840, 2160)] {
+                let movie = request(base, width, height, 4);
+                let mut args = Request { provider: screen, ..movie }.argv();
+                for flag in ["--tune-content=screen", "--enable-palette=1", "--enable-intrabc=1"] {
+                    let index = args.iter().position(|arg| arg == flag).unwrap();
+                    assert!(index < args.iter().position(|arg| arg == "-o").unwrap());
+                    args.remove(index);
+                }
+                assert_eq!(args, movie.argv());
+            }
+        }
     }
 
     #[test]
