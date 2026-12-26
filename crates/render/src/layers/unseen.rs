@@ -3,7 +3,7 @@
 //! around them.
 
 use effectcraft_geom::Vec2;
-use effectcraft_project::{AlphaMode, FootageKind, GroupKind, ItemKind};
+use effectcraft_project::{AlphaMode, FootageKind, GroupKind, ItemId, ItemKind};
 use effectcraft_raster::Sampling;
 
 use super::{BlendMode, EvalCtx, Layer, LayerSource, Quality, Renderer, SourceWindow, styles, vec2};
@@ -68,12 +68,8 @@ impl Renderer<'_> {
         if top == 0 {
             return 0;
         }
-        // A hidden expression can still affect later evaluations. Do not
-        // speculate across a nested timeline or a separate matte evaluation
-        // when an expression host is present.
-        if self.expr.is_some() && visible[..top].iter().any(|l| {
-            matches!(l.source, LayerSource::Comp { .. }) || l.track_matte.is_some() || !settled(ctx, l)
-        }) {
+        // A hidden expression can still affect later evaluations.
+        if visible[..top].iter().any(|l| self.evaluates(ctx, l)) {
             return 0;
         }
         if !self.must_read(ctx.comp_id) {
@@ -83,6 +79,32 @@ impl Renderer<'_> {
             Some(first) if first < top => topmost(first + 1),
             _ => top,
         }
+    }
+
+    /// Could drawing `layer` evaluate an expression: its own, its matte's, or one in a comp that either
+    /// shows? An export always has an expression host, so that there is one says nothing.
+    fn evaluates(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        let shows = |l: &Layer| !settled(ctx, l) || matches!(l.source, LayerSource::Comp { item } if self.has_expressions(item));
+        self.expr.is_some() && (shows(layer) || self.track_matte(ctx, layer).is_some_and(|(m, _)| m.track_matte.is_some() || shows(m)))
+    }
+
+    /// Is there an expression in `comp` or a comp inside it?
+    fn has_expressions(&self, comp: ItemId) -> bool {
+        let mut seen = std::collections::HashSet::from([comp]);
+        let mut todo = vec![comp];
+        while let Some(comp) = todo.pop() {
+            for l in self.project.comp(comp).iter().flat_map(|c| &c.layers) {
+                if l.props.any_prop(&mut |p| p.has_expression()) {
+                    return true;
+                }
+                if let LayerSource::Comp { item } = l.source
+                    && seen.insert(item)
+                {
+                    todo.push(item);
+                }
+            }
+        }
+        false
     }
 
     /// Read the footage of `hidden` layers that are not drawn, in a strict export: it fails when a
@@ -225,7 +247,6 @@ impl Renderer<'_> {
             || layer.blend_mode.is_stencil()
             || !ctx.media_overrides.is_empty()
             || !settled(ctx, layer)
-            || (self.expr.is_some() && (layer.track_matte.is_some() || matches!(layer.source, LayerSource::Comp { .. })))
             || styles::active(ctx, layer)
             || self.vector_failure.is_some() && self.track_matte(ctx, layer).is_some_and(|(m, _)| self.reads_footage(m))
         {
@@ -241,7 +262,7 @@ impl Renderer<'_> {
             })
         };
         // One in sight at the frame's own time is drawn, without a look at the rest of its shutter.
-        outside(1) && (!self.blurred(ctx, layer) || outside(self.mb_samples(ctx, layer, painted)))
+        outside(1) && (!self.blurred(ctx, layer) || outside(self.mb_samples(ctx, layer, painted))) && !self.evaluates(ctx, layer)
     }
 
     /// The most `layer` paints before it is placed.
