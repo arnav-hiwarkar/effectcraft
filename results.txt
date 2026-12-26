@@ -1,0 +1,21 @@
+levels 0 
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+moving8 0 
+odd 0 
+deep 0 
+regions moving h264  46d3657a907f lost 0 | gpu transfers: 261 uploads (529600288 bytes), 68 readbacks (197662048 bytes) so far | gpu regions: uploads 261 pictures 529600288 bytes, 197080864 unchanged (37%); planes 60 pictures 186624000 bytes, 142066944 unchanged (76%); texture copies 1 ms | 2 GPU frame(s) | timing: export took 25.61 s for 60 frames (2.34 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 25.53 s, encoder 1.31 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); a
+regions moving4k h264  5c038cb3b765 lost 0 | gpu transfers: 93 uploads (969833136 bytes), 26 readbacks (261745040 bytes) so far | gpu regions: uploads 93 pictures 969833136 bytes, 342626016 unchanged (35%); planes 18 pictures 223948800 bytes, 172027392 unchanged (76%); texture copies 7 ms | 1 GPU frame(s) | timing: export took 27.49 s for 18 frames (0.65 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 27.36 s, encoder 1.14 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); a
+regions cards h264  2295f4d2a231 lost 0 | gpu transfers: 38 uploads (82308000 bytes), 97 readbacks (300644352 bytes) so far | gpu regions: uploads 38 pictures 82308000 bytes, 10896896 unchanged (13%); planes 90 pictures 279936000 bytes, 260746752 unchanged (93%); texture copies 3 ms | 3 GPU frame(s) | timing: export took 28.61 s for 90 frames (3.15 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 28.59 s, encoder 2.09 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); a
+regions title h264  60d3c5ef6416 lost 0 | gpu transfers: 11 uploads (55544768 bytes), 59 readbacks (188502416 bytes) so far | gpu regions: uploads 11 pictures 55544768 bytes, 8295456 unchanged (14%); planes 52 pictures 161740800 bytes, 133452288 unchanged (82%); texture copies 12 ms | 3 GPU frame(s) | timing: export took 5.26 s for 180 frames (34.20 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 4.54 s, encoder 2.34 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); a
+regions moving4k prores  af4b6b3ba2ed lost 0 | gpu transfers: 93 uploads (969833136 bytes), 26 readbacks (2426583440 bytes) so far | gpu regions: uploads 93 pictures 969833136 bytes, 342626016 unchanged (35%); planes 0 pictures 0 bytes, 0 unchanged (0%); texture copies 910 ms | 1 GPU frame(s) | timing: export took 27.11 s for 18 frames (0.66 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 26.97 s, encoder 1.28 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); a
+regions moving4k png  1313b386dae1 lost 0 | gpu transfers: 93 uploads (969833136 bytes), 26 readbacks (2426583440 bytes) so far | gpu regions: uploads 93 pictures 969833136 bytes, 342626016 unchanged (35%); planes 0 pictures 0 bytes, 0 unchanged (0%); texture copies 897 ms | 1 GPU frame(s) | timing: export took 26.42 s for 18 frames (0.68 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing measured together 26.42 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); attache
+regions demo h264  32b681c93bcf lost 0 | gpu transfers: 364 uploads (3628180432 bytes), 303 readbacks (980075312 bytes) so far | gpu regions: uploads 364 pictures 3628180432 bytes, 3072607376 unchanged (84%); planes 300 pictures 933120000 bytes, 689348352 unchanged (73%); texture copies 17 ms | 3 GPU frame(s) | timing: export took 43.24 s for 300 frames (6.94 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 43.19 s, encoder 8.54 s, writing output 0.01 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); 
