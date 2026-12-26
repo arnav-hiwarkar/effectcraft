@@ -148,6 +148,98 @@ mod tests {
     }
 
     #[test]
+    fn mixed_shared_and_staged_inputs_follow_one_checked_hevc_clock() {
+        use super::super::{BitDepth, Codes, Hardware, HardwareCodec, HardwareJob, HardwarePacket, HardwareRequest, Result, VideoEncoder};
+        use craft_video::hevc;
+
+        struct Writer {
+            encoder: hevc::Encoder,
+            config: Vec<u8>,
+            original: Weak<Pixels>,
+            queued: Vec<HardwarePacket>,
+            next: i64,
+        }
+        impl HardwareJob for Writer {
+            fn description(&self) -> String {
+                "test".into()
+            }
+            fn on_hardware(&self) -> bool {
+                false
+            }
+            fn codec_config(&self) -> &[u8] {
+                &self.config
+            }
+            fn reorder(&self) -> u32 {
+                0
+            }
+            fn accepts_shared_i420(&self) -> bool {
+                true
+            }
+            fn submit_shared_i420(&mut self, picture: SharedI420) -> Result<()> {
+                assert!(self.original.ptr_eq(&Arc::downgrade(&picture.0)));
+                let [y, u, v] = picture.planes().unwrap();
+                self.submit(y, u, v)
+            }
+            fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<()> {
+                assert_eq!(v[1023], if self.next == 1 { 171 } else { 150 });
+                let words = |p: &[u8]| p.iter().copied().map(u16::from).collect::<Vec<_>>();
+                let frame = hevc::Frame { y: &words(y), u: &words(u), v: &words(v), y_stride: 64, uv_stride: 32 };
+                let packet = self.encoder.encode(&frame).unwrap();
+                let at = self.next * 1001;
+                self.queued.push(HardwarePacket { data: packet.data, key: packet.keyframe, pts: at, dts: at });
+                self.next += 1;
+                Ok(())
+            }
+            fn take_packets(&mut self) -> Result<Vec<HardwarePacket>> {
+                Ok(self.queued.drain(..self.queued.len().saturating_sub(1)).collect())
+            }
+            fn finish(&mut self) -> Result<Vec<HardwarePacket>> {
+                Ok(std::mem::take(&mut self.queued))
+            }
+            fn reject(&mut self, why: &str) {
+                panic!("{why}")
+            }
+        }
+
+        let r = HardwareRequest {
+            codec: HardwareCodec::Hevc,
+            bit_depth: 8,
+            quality: None,
+            frames: 3,
+            width: 64,
+            height: 64,
+            rate: [30000, 1001],
+            bitrate_kbps: 1000,
+            keyint: 2,
+            primaries: 1,
+            transfer: 1,
+            matrix: 1,
+        };
+        let mut cfg = hevc::EncoderConfig::new(64, 64, 30000, 1001);
+        cfg.keyint = 2;
+        cfg.profile = hevc::Profile::Main;
+        (cfg.colour_primaries, cfg.transfer_characteristics, cfg.matrix_coeffs) = (1, 1, 1);
+        let encoder = hevc::Encoder::new(cfg).unwrap();
+        let mut p = Planes { y: vec![32; 4096], u: vec![90; 1024], v: vec![150; 1024] };
+        let shared = Arc::new(Pixels::Yuv420(Yuv420::default(), Frame420::Bits8(p.clone())));
+        p.v[1023] = 171;
+        p.v.reserve(1);
+        let staged = Arc::new(Pixels::Yuv420(Yuv420::default(), Frame420::Bits8(p)));
+        let job = Writer { config: encoder.hvcc(), encoder, original: Arc::downgrade(&shared), queued: Vec::new(), next: 0 };
+        let mut hw = Hardware::new(Box::new(job), &r, Codes { primaries: 1, transfer: 1, matrix: 1 }, BitDepth::Bpc8).unwrap();
+        assert!(hw.encode_shared(&shared, 1, None).is_err());
+        let mut packets = Vec::new();
+        for (i, picture) in [&shared, &staged, &shared].into_iter().enumerate() {
+            packets.extend(hw.encode_shared(picture, i as u64, None).unwrap());
+        }
+        packets.extend(hw.flush().unwrap());
+        assert_eq!(packets.len() as u64, r.frames);
+        assert_eq!(hw.traffic.shared_i420.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(hw.traffic.planar.load(std::sync::atomic::Ordering::Relaxed), r.frames);
+        assert!(packets.iter().all(|packet| packet.cto == 0));
+    }
+
+    #[test]
     fn alternating_pictures_require_the_exact_previous_generation() {
         let picture = || Arc::new(Pixels::Yuv420(Yuv420::default(), Frame420::Bits8(Planes::default())));
         let (a, b) = (picture(), picture());

@@ -91,10 +91,31 @@ the number of pictures replayed. The trial alone cannot predict it.
 The trial and the movie each own at most two tight I420 input buffers in
 the host-to-writer path. For 3840×2160 that is 24,883,200 sample bytes
 across both buffers, excluding the renderer, encoder and compressed
-packets. The host still copies each input plane. The writer returns a
-buffer only after writing all three planes. This wakes a waiting producer
+packets. The Linux Kvazaar routes can pass an immutable, already packed
+8-bit picture through the existing slot. The host releases its writer
+reference after all three planes are written. Trials, conversions,
+unshared submissions, oversized allocations and rebuilt screen prefixes
+use owned buffers. The pipe still transfers the same bytes. The writer
+returns a buffer only after writing all three planes. This wakes a waiting producer
 without a fixed retry sleep. An outstanding picture still counts against
 the packet window until the parser accepts its output.
+
+The receipt counts shared inputs and their logical bytes. A shared
+3840×2160 picture sent to Kvazaar avoids a 12,441,600-byte staging copy.
+A replay hit can also count as shared and already avoided that upload.
+Keep the two counters separate. Held IDRs use the same immutable owner
+for their last input. A screen loop stores weak identities per seed
+position and keeps the bounded reconstruction for any changed prefix.
+Identity can prove equality for a live allocation. Different owners
+still require exact plane comparison. A change to the last chroma
+sample must invalidate the match.
+
+Compare whole exports on the same pinned build with identical decoded
+pictures, video bytes, timing and key positions. Include unique frames,
+alternating holds and dense motion. Check peak memory and time spent
+waiting for credits alongside wall time. Heavy matte, blur, adjustment
+or expression work can dominate any savings here. This optimization
+does not remove rendering or the child process transfer. Unmeasured.
 
 The child must exit successfully after its output closes. When the first
 exit check finds it still running, the next check starts after a 100 µs
