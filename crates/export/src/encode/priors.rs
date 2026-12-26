@@ -1,18 +1,22 @@
 //! Disposable, job-local advice. No reference picture or codec state lives here.
 
-use effectcraft_project::render_queue::{FieldRender, RenderSettings};
+mod search;
+
+pub(crate) use search::Region;
+use effectcraft_project::render_queue::{Channels, FieldRender, OutputFormat, RenderSettings};
 use effectcraft_project::{AutoOrient, Comp, FrameBlend, GroupKind, ItemKind, Layer, LayerSource, Property, Renderer, Value};
 
 use super::{Cx, Packet, Pixels, PxRect, Result, VideoEncoder};
 
-/// A sparse plane with at most one region. Outside the region there is no prediction.
+/// One source observation and a bounded set of optional search regions.
 /// The evidence for the spatial probe is independent of the timeline model.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Priors {
     pub index: u64,
     pub size: (u32, u32),
     pub source: Option<SolidPrior>,
     pub repeated_rows: Option<Confidence>,
+    pub search: Vec<Region>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -189,6 +193,7 @@ impl<'a> Translation<'a> {
 pub(crate) struct Producer<'a> {
     size: (u32, u32),
     translation: Option<Translation<'a>>,
+    search_job: Option<&'a crate::Job<'a>>,
 }
 
 impl<'a> Producer<'a> {
@@ -196,7 +201,12 @@ impl<'a> Producer<'a> {
         if cfg!(target_arch = "wasm32") || !std::env::var("EFFECTCRAFT_ENCODER_PRIORS").is_ok_and(|v| v == "1") {
             return None;
         }
-        Some(Self { size, translation: Translation::new(job, comp, size) })
+        let search = job.output.format == OutputFormat::Hevc
+            && job.output.channels == Channels::Rgb
+            && job.options.hardware.is_none()
+            && size == (comp.width, comp.height)
+            && std::ptr::eq(job.comp()?, comp);
+        Some(Self { size, translation: Translation::new(job, comp, size), search_job: search.then_some(job.job) })
     }
 
     pub(crate) fn for_frame(&self, pixels: &Pixels, index: u64) -> Option<Priors> {
@@ -205,12 +215,13 @@ impl<'a> Producer<'a> {
             Pixels::Rgba(bytes) if probe(bytes, self.size) => Some(Confidence::Sampled),
             _ => None,
         };
-        let hints = Priors { index, size: self.size, source, repeated_rows };
+        let search = search::plane(self, index, source);
+        let hints = Priors { index, size: self.size, source, repeated_rows, search };
         if let Some(s) = hints.source {
             log::trace!(target: "effectcraft_export", "prior index={index} layer={:?} region={:?} transition={:?} qp_delta={:?} confidence={:?}",
                 s.layer, s.region, s.transition, s.qp_delta, s.confidence);
         }
-        (source.is_some() || repeated_rows.is_some()).then_some(hints)
+        (source.is_some() || repeated_rows.is_some() || !hints.search.is_empty()).then_some(hints)
     }
 }
 
