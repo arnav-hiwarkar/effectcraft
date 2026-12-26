@@ -372,6 +372,16 @@ fn fill(pb: &CVImageBuffer, config: VtConfig, mut input: Option<Input<'_>>) -> R
     Ok(())
 }
 
+fn source_attributes(config: VtConfig) -> CFRetained<CFDictionary<CFString, CFType>> {
+    let (codec, w, h) = (config.codec, config.width, config.height);
+    let (pf, cw, ch) = (CFNumber::new_i32(pixel_format(codec) as i32), CFNumber::new_i32(w as i32), CFNumber::new_i32(h as i32));
+    let io = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
+    // SAFETY: reading immutable framework constants.
+    let (pf_key, w_key, h_key, io_key): (&CFString, &CFString, &CFString, &CFString) =
+        unsafe { (kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey) };
+    CFDictionary::<CFString, CFType>::from_slices(&[pf_key, w_key, h_key, io_key], &[pf.as_ref(), cw.as_ref(), ch.as_ref(), io.as_ref()])
+}
+
 fn pool_limit(count: i32) -> CFRetained<CFDictionary<CFString, CFType>> {
     // SAFETY: immutable CoreVideo key with static lifetime.
     let key = unsafe { kCVPixelBufferPoolAllocationThresholdKey };
@@ -462,13 +472,7 @@ impl VtEncoder {
         let require_key: &CFString = unsafe { kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder };
         let spec = CFDictionary::<CFString, CFType>::from_slices(&[require_key], &[CFBoolean::new(true).as_ref()]);
 
-        let (pf, cw, ch) = (CFNumber::new_i32(pixel_format(codec) as i32), CFNumber::new_i32(w as i32), CFNumber::new_i32(h as i32));
-        let io = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
-        // SAFETY: reading immutable framework constants.
-        let (pf_key, w_key, h_key, io_key): (&CFString, &CFString, &CFString, &CFString) =
-            unsafe { (kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey) };
-        let attrs = CFDictionary::<CFString, CFType>::from_slices(&[pf_key, w_key, h_key, io_key], &[pf.as_ref(), cw.as_ref(), ch.as_ref(), io.as_ref()]);
-
+        let attrs = source_attributes(config);
         let mut out: *mut VTCompressionSession = std::ptr::null_mut();
         // SAFETY: every pointer is valid for the call (VideoToolbox copies what it keeps); the
         // callback's refcon points into `shared`, which the returned `Session` keeps alive until
@@ -788,5 +792,46 @@ impl VtEncoder {
     /// Pictures submitted whose compressed frames have not been returned.
     pub fn pending(&self) -> u64 {
         self.submitted.saturating_sub(self.returned)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rate::Launch;
+
+    // Exercise a real CoreVideo pool even on runners without a hardware codec.
+    #[test]
+    fn only_recycle_released_iosurfaces_under_pressure() {
+        for codec in [VtCodec::H264, VtCodec::HevcMain10] {
+            let mut config = Launch::Legacy(None).probe(codec).unwrap();
+            (config.width, config.height) = (128, 72);
+            let attrs = source_attributes(config);
+            let mut raw = std::ptr::null_mut();
+            // SAFETY: the attributes contain the same CF types used to create a session.
+            // The out-pointer stays writable throughout pool creation.
+            let status = unsafe { CVPixelBufferPool::create(None, None, Some(attrs.as_ref()), NonNull::from(&mut raw)) };
+            assert_eq!(status, 0);
+            // SAFETY: a successful Create returns a retained pool.
+            let pool = unsafe { CFRetained::from_raw(NonNull::new(raw).unwrap()) };
+            let queue = Queue::parse(Some("1")).unwrap();
+            let limit = pool_limit(queue.threshold().unwrap());
+            let take = || pooled_buffer(&pool, Some(&limit));
+            let id = |buffer: &CVImageBuffer| CVPixelBufferGetIOSurface(Some(buffer)).unwrap().id();
+            let held = take().unwrap().unwrap();
+            let next = take().unwrap().unwrap();
+            let free_id = id(&next);
+            assert_ne!(id(&held), free_id);
+            assert!(take().unwrap().is_none());
+            let recycled = acquire(1, take, || {
+                drop(next);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(id(&recycled), free_id);
+            fill(&recycled, config, Some(Input::Planar(Picture::from(config).grey()))).unwrap();
+            assert!(take().unwrap().is_none());
+            assert_ne!(id(&held), id(&recycled));
+        }
     }
 }
