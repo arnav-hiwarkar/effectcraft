@@ -308,13 +308,11 @@ fn glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if !ctx.adjustment {
         b.pad(((radius * 1.5).ceil() as u32).saturating_add(2));
     }
-    // Bright pass.
-    let mut bright = b.img.clone();
-    bright.data.par_iter_mut().for_each(|px| {
+    // Generate the bright pass directly, without a full copy of the padded source.
+    let project = |px: &[f32; 4]| {
         let a = px[3];
         if a <= 0.0 {
-            *px = [0.0; 4];
-            return;
+            return [0.0; 4];
         }
         // Glow Based On: brightness from the colours, or from the alpha channel.
         let l = if alpha_based { a } else { luminance(px[0] / a, px[1] / a, px[2] / a) };
@@ -325,19 +323,20 @@ fn glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
         if let Some(map) = &arbitrary {
             let t = glow_ab_t(l, looping, loops, phase, mid);
             let c = map.iter().map(|cv| cv.as_ref().map_or(t, |cv| cv.eval(t))).collect::<Vec<f32>>();
-            *px = [c[0] * k * a, c[1] * k * a, c[2] * k * a, ga];
+            [c[0] * k * a, c[1] * k * a, c[2] * k * a, ga]
         } else if use_colors {
             let t = glow_ab_t(l, looping, loops, phase, mid);
             let c = [ca[0] + (cb[0] - ca[0]) * t, ca[1] + (cb[1] - ca[1]) * t, ca[2] + (cb[2] - ca[2]) * t];
-            *px = [c[0] * k * a, c[1] * k * a, c[2] * k * a, ga];
+            [c[0] * k * a, c[1] * k * a, c[2] * k * a, ga]
         } else if alpha_based {
-            *px = [px[0] * k, px[1] * k, px[2] * k, ga];
+            [px[0] * k, px[1] * k, px[2] * k, ga]
         } else {
             // Original colours: each channel of the straight colour against the threshold.
             let c = [px[0] / a, px[1] / a, px[2] / a].map(|v| glow_bright_channel(v, thr) * a);
-            *px = [c[0], c[1], c[2], ga];
+            [c[0], c[1], c[2], ga]
         }
-    });
+    };
+    let bright = Image { width: b.img.width, height: b.img.height, data: b.img.data.par_iter().map(project).collect() };
     let s = glow_sigma(radius);
     let mode = ctx.params.e("operation");
     glow_runs::composite(&mut b.img, &bright, s * kx, s * ky, |o, g| {
