@@ -422,17 +422,12 @@ impl Payload {
                 if !files.unchanged(None) {
                     return;
                 }
-                let piece = encode_unit(&unit);
-                drop(unit);
-                let mut payload = Vec::new();
-                files.encode(&mut payload);
-                payload.extend_from_slice(&key.to_le_bytes());
-                // Reserve after the variable-length list, and release the
-                // temporary piece before sealing another full-size buffer.
-                payload.reserve_exact(piece.len());
-                payload.extend_from_slice(&piece);
-                drop(piece);
-                cache.write_format(kind, key, format, &payload);
+                let Some(len) = encoded_payload_len(&files, &unit) else { return };
+                cache.write_entry(kind, key, format, len, |out| {
+                    files.encode(out);
+                    out.extend_from_slice(&key.to_le_bytes());
+                    encode_unit(out, unit);
+                });
             }
             Payload::Lz4(raw) => one(key, &|| lz4_flex::compress_prepend_size(&raw)),
         }
@@ -1824,6 +1819,11 @@ impl DiskCache {
 
     /// Write an entry now (atomic rename), then evict down to the limit.
     fn write_format(&self, kind: Kind, key: u128, format: u8, payload: &[u8]) {
+        self.write_entry(kind, key, format, payload.len(), |out| out.extend_from_slice(payload));
+    }
+
+    /// Append exactly `payload_len` bytes into the sealed entry after the size check.
+    fn write_entry(&self, kind: Kind, key: u128, format: u8, payload_len: usize, append: impl FnOnce(&mut Vec<u8>)) {
         // (a folder being deleted takes nothing new: see `pending_name`)
         if (kind != Kind::Encoded && self.contains(kind, key)) || pending(&self.dir, kind) {
             return;
@@ -1835,12 +1835,12 @@ impl DiskCache {
             return;
         }
         // An entry that cannot fit would be evicted straight away (asked before it is sealed).
-        if payload.len().saturating_add(16) as u64 > self.limit_bytes() {
+        if payload_len.saturating_add(16) as u64 > self.limit_bytes() {
             return;
         }
         // (no memory for the sealed entry just now: it isn't written; a plane is decoded from its
         // file next time)
-        let Some(data) = try_seal_format(kind, format, payload) else { return };
+        let Some(data) = try_seal_format(kind, format, payload_len, append) else { return };
         // Stage an encoded piece without evicting good entries for a write that
         // may still fail. Skip it if staging would eat into the disk reserve.
         if kind == Kind::Encoded {
@@ -2475,30 +2475,30 @@ fn writer(dc: std::sync::Weak<DiskCache>, q: Arc<(Mutex<Queue>, Condvar)>) {
 /// [`FORMAT_LAYER_FILES`] for layer buffers), payload, checksum.
 fn seal_format(kind: Kind, format: u8, payload: &[u8]) -> Vec<u8> {
     let mut data = Vec::with_capacity(payload.len() + 16);
-    seal_into(&mut data, kind, format, payload);
+    seal_into(&mut data, kind, format, |out| out.extend_from_slice(payload));
     data
 }
 
 /// [`seal_format`] with its memory taken fallibly: `None` when the system can't give it (a
 /// poorly compressible 16K plane's entry is about 1 GiB), and the entry is then not written.
-fn try_seal_format(kind: Kind, format: u8, payload: &[u8]) -> Option<Vec<u8>> {
-    let len = payload.len().checked_add(16)?;
+fn try_seal_format(kind: Kind, format: u8, payload_len: usize, append: impl FnOnce(&mut Vec<u8>)) -> Option<Vec<u8>> {
+    let len = payload_len.checked_add(16)?;
     #[cfg(test)]
     if len > NO_SEAL_OVER.with(std::cell::Cell::get) {
         return None;
     }
     let mut data = Vec::new();
     data.try_reserve_exact(len).ok()?;
-    seal_into(&mut data, kind, format, payload);
-    Some(data)
+    seal_into(&mut data, kind, format, append);
+    (data.len() == len).then_some(data)
 }
 
-/// The header, `payload` and checksum of an entry appended to `data` (room for them reserved).
-fn seal_into(data: &mut Vec<u8>, kind: Kind, format: u8, payload: &[u8]) {
+/// The header, payload and checksum of an entry appended to `data` (room for them reserved).
+fn seal_into(data: &mut Vec<u8>, kind: Kind, format: u8, append: impl FnOnce(&mut Vec<u8>)) {
     data.extend_from_slice(MAGIC);
     data.push(kind.tag());
     data.extend_from_slice(&[format, 0, 0]);
-    data.extend_from_slice(payload);
+    append(data);
     let sum = checksum(data.as_slice());
     data.extend_from_slice(&sum.to_le_bytes());
 }
@@ -2571,19 +2571,33 @@ fn unit_fits(unit: &EncodedUnit) -> bool {
     !unit.is_empty() && bytes <= MAX_ENTRY_BYTES
 }
 
-/// The piece as an entry keeps it: the packets, each after its length (`u32`), key flag, offset
-/// and place.
-fn encode_unit(unit: &EncodedUnit) -> Vec<u8> {
-    let mut out = Vec::with_capacity(unit.len() + unit.packets.len() * 13 + 4);
+/// Size the source list, key and piece before reserving the single output buffer.
+fn encoded_payload_len(files: &EntryFiles, unit: &EncodedUnit) -> Option<usize> {
+    let list = files.files().iter().try_fold(4usize, |len, file| {
+        // EntryFiles::encode writes a path length, the path, a tag and the stamp fields.
+        let fields = match file.stamp {
+            EntryStamp::Native { .. } => 8 + 1 + 16,
+            EntryStamp::Virtual { .. } => 8 + 8,
+            EntryStamp::Missing => 0,
+            EntryStamp::Settled { .. } => 8 + 1 + 16 + 16 + 8,
+        };
+        len.checked_add(4 + 1 + fields)?.checked_add(file.path.len())
+    })?;
+    let records = unit.packets.len().checked_mul(13)?;
+    list.checked_add(16 + 4)?.checked_add(records)?.checked_add(unit.len())
+}
+
+/// Append each packet after its length (`u32`), key flag, offset and place. Release its
+/// data as soon as it has been copied into the sealed entry.
+fn encode_unit(out: &mut Vec<u8>, unit: EncodedUnit) {
     out.extend_from_slice(&(unit.packets.len() as u32).to_le_bytes());
-    for p in &unit.packets {
+    for p in unit.packets {
         out.extend_from_slice(&(p.data.len() as u32).to_le_bytes());
         out.push(u8::from(p.key));
         out.extend_from_slice(&p.offset.to_le_bytes());
         out.extend_from_slice(&p.after.to_le_bytes());
         out.extend_from_slice(&p.data);
     }
-    out
 }
 
 /// Charge the actual file before allocation. Detect both short reads and
@@ -3341,6 +3355,67 @@ mod tests {
     }
 
     #[test]
+    fn encoded_writer_matches_the_previous_keyed_entry_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let dc = DiskCache::open(dir.path().join("cache"), 1 << 20).unwrap();
+        let (native, _) = plane_source(&dir.path().join("source"));
+        let settled = native.clone().settled(std::time::SystemTime::now()).unwrap();
+        let unit = EncodedUnit {
+            packets: vec![
+                EncodedPacket { data: vec![0, 255, 1], key: true, offset: -37, after: 2 },
+                EncodedPacket { data: Vec::new(), key: false, offset: 543, after: u32::MAX },
+            ],
+        };
+        // Build the piece separately as before, independent of the writer's append path.
+        let mut piece = (unit.packets.len() as u32).to_le_bytes().to_vec();
+        for packet in &unit.packets {
+            piece.extend_from_slice(&(packet.data.len() as u32).to_le_bytes());
+            piece.push(u8::from(packet.key));
+            piece.extend_from_slice(&packet.offset.to_le_bytes());
+            piece.extend_from_slice(&packet.after.to_le_bytes());
+            piece.extend_from_slice(&packet.data);
+        }
+        for (i, files) in [EntryFiles::default(), native, settled].into_iter().enumerate() {
+            let key = (1u128 << 120) + i as u128;
+            let mut payload = Vec::new();
+            files.encode(&mut payload);
+            payload.extend_from_slice(&key.to_le_bytes());
+            payload.extend_from_slice(&piece);
+            let expected = seal_format(Kind::Encoded, FORMAT_ENCODED_FILES, &payload);
+            Payload::Encoded(unit.clone(), files).write(&dc, Kind::Encoded, key, FORMAT_ENCODED_FILES);
+            assert_eq!(std::fs::read(dc.path(Kind::Encoded, key)).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn encoded_writer_preserves_the_prior_entry_when_reservation_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let dc = DiskCache::open(dir.path(), 1 << 20).unwrap();
+        let unit = |byte| EncodedUnit { packets: vec![EncodedPacket { data: vec![byte; 300], key: true, offset: 0, after: 1 }] };
+        let write = |key, byte| Payload::Encoded(unit(byte), EntryFiles::default()).write(&dc, Kind::Encoded, key, FORMAT_ENCODED_FILES);
+        write(1, 7);
+        let path = dc.path(Kind::Encoded, 1);
+        let original = std::fs::read(&path).unwrap();
+        let before = dc.stats();
+        // The fault is thread-local, so run the writer synchronously for both jobs.
+        NO_SEAL_OVER.with(|limit| {
+            let previous = limit.replace(original.len() - 1);
+            write(1, 8);
+            write(2, 9);
+            limit.set(previous);
+        });
+        assert_eq!(dc.stats(), before);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(!dc.path(Kind::Encoded, 2).exists());
+        NO_SEAL_OVER.with(|limit| {
+            let previous = limit.replace(original.len());
+            write(1, 8);
+            limit.set(previous);
+        });
+        assert_eq!(dc.get_encoded(1), Some(unit(8)));
+    }
+
+    #[test]
     fn encoded_pieces_come_back_while_their_files_are_unchanged() {
         use crate::reads::{FileStamp, ReadFile};
         let dir = tempfile::tempdir().unwrap();
@@ -3390,7 +3465,8 @@ mod tests {
         let _ = dc.clear().delete(|_, _| true);
         assert_eq!(dc.get_encoded(2), None, "purged");
 
-        let bytes = encode_unit(&unit);
+        let mut bytes = Vec::new();
+        encode_unit(&mut bytes, unit.clone());
         assert_eq!(decode_unit(&bytes), Some(unit));
         assert!((0..bytes.len()).all(|n| decode_unit(&bytes[..n]).is_none()), "cut short");
     }
@@ -3658,7 +3734,8 @@ mod tests {
         files.encode(&mut entry);
         let entry = encode_plane_after(entry, 32, 32, "A.id", &noise).unwrap();
         assert!(entry.len() > 2048);
-        assert_eq!(try_seal_format(Kind::Plane, FORMAT_PLANES_FILES, &entry), Some(seal_format(Kind::Plane, FORMAT_PLANES_FILES, &entry)), "the same bytes");
+        let sealed = try_seal_format(Kind::Plane, FORMAT_PLANES_FILES, entry.len(), |out| out.extend_from_slice(&entry));
+        assert_eq!(sealed, Some(seal_format(Kind::Plane, FORMAT_PLANES_FILES, &entry)), "the same bytes");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
