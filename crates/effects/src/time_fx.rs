@@ -174,6 +174,15 @@ fn fetch(ctx: &EffectCtx, times: &[f64]) -> Option<Frames> {
 
 /// [`fetch`] with the first `effects` effects of the stack only (0: source and masks).
 fn fetch_with(ctx: &EffectCtx, times: &[f64], effects: usize) -> Option<Frames> {
+    let (grid, bufs) = fetch_grid(ctx, times, effects)?;
+    Some(place_frames(grid, &bufs, times))
+}
+
+type TimedBuffers = Vec<(i64, Option<Buf>)>;
+
+/// Measure the union from the pixels returned at each requested time. In
+/// particular, a remap can put an interior sample beyond both endpoints.
+fn fetch_grid(ctx: &EffectCtx, times: &[f64], effects: usize) -> Option<(Buf, TimedBuffers)> {
     let host = ctx.env.host?;
     // Dedupe times (sub-microsecond differences are the same frame), but ask the host for a time as given: the
     // microsecond can round a frame's start down into the frame before (at 24 fps every third frame, #4617).
@@ -197,6 +206,12 @@ fn fetch_with(ctx: &EffectCtx, times: &[f64], effects: usize) -> Option<Frames> 
     let w = ((x1.ceil() - x0) as u32).clamp(1, 16384);
     let h = ((y1.ceil() - y0) as u32).clamp(1, 16384);
     let grid = Buf { img: Image::new(w, h), offset: [-x0, -y0], scale };
+    Some((grid, bufs))
+}
+
+fn place_frames(grid: Buf, bufs: &[(i64, Option<Buf>)], times: &[f64]) -> Frames {
+    let (w, h, scale) = (grid.img.width, grid.img.height, grid.scale);
+    let (x0, y0) = (-grid.offset[0], -grid.offset[1]);
     let place = |b: &Buf| -> Image {
         if (b.scale - scale).abs() < 1e-9 && b.img.width == w && b.img.height == h && (b.offset[0] + x0).abs() < 1e-6 && (b.offset[1] + y0).abs() < 1e-6 {
             return b.img.clone();
@@ -228,7 +243,7 @@ fn fetch_with(ctx: &EffectCtx, times: &[f64], effects: usize) -> Option<Frames> 
             placed.iter().find(|(q, _)| *q == k).map(|(_, i)| i.clone()).unwrap_or_else(|| Image::new(w, h))
         })
         .collect();
-    Some(Frames { grid, imgs })
+    Frames { grid, imgs }
 }
 
 /// The layer's frames at layer times `times` placed on one grid (the GPU Echo / Posterize Time,
@@ -279,56 +294,128 @@ fn echo(ctx: &EffectCtx, b: Buf) -> Buf {
     let decay = ctx.params.f("decay").clamp(0.0, 1.0) as f32;
     let op = ctx.params.e("echoOperator");
     let times: Vec<f64> = (0..=n).map(|i| ctx.time + i as f64 * dt).collect();
-    let Some(fr) = fetch(ctx, &times) else { return b };
+    let Some((mut grid, bufs)) = fetch_grid(ctx, &times, usize::MAX) else { return b };
     let weights: Vec<f32> = (0..=n).map(|i| start * decay.powi(i as i32)).collect();
-    let w = fr.grid.img.width;
-    let h = fr.grid.img.height;
-    let mut out = Image::new(w, h);
-    let imgs = &fr.imgs;
-    out.data.par_iter_mut().enumerate().for_each(|(i, o)| {
-        let mut acc: Px = match op {
-            2 => [f32::MAX; 4],
-            _ => [0.0; 4],
+    if echo_aligned(&mut grid, &bufs, &times, &weights, op) {
+        return grid;
+    }
+    echo_placed(place_frames(grid, &bufs, &times), &weights, op)
+}
+
+/// Each sample borrows its own rectangle. Duplicate times still contribute
+/// once per weight. Check every rectangle before touching the output so a
+/// fractional offset or a clipped union can use the original resampler.
+fn echo_aligned(grid: &mut Buf, bufs: &[(i64, Option<Buf>)], times: &[f64], weights: &[f32], op: u32) -> bool {
+    if !grid.scale.is_finite() || grid.scale <= 0.0 || grid.img.is_empty() {
+        return false;
+    }
+    let mut layers = Vec::with_capacity(times.len());
+    for (&time, &weight) in times.iter().zip(weights) {
+        let key = (time * 1e6).round() as i64;
+        let Ok(index) = bufs.binary_search_by_key(&key, |entry| entry.0) else { return false };
+        let Some(b) = &bufs[index].1 else {
+            layers.push((None, weight));
+            continue;
         };
-        for (f, &k) in imgs.iter().zip(&weights) {
-            let p = f.data[i];
-            let q = [p[0] * k, p[1] * k, p[2] * k, p[3] * k];
-            match op {
-                // Maximum / Minimum
-                1 => (0..4).for_each(|c| acc[c] = acc[c].max(q[c])),
-                2 => (0..4).for_each(|c| acc[c] = acc[c].min(q[c])),
-                // Screen
-                3 => (0..4).for_each(|c| acc[c] = acc[c] + q[c] - acc[c] * q[c]),
-                // Composite In Back: the layer goes in back, each echo is composited over what
-                // is there, the oldest on top, with its weight as opacity (After Effects 2026,
-                // opaque layer, one and three echoes). Whether the weight scales the alpha of a
-                // transparent layer's echo or fades it is not measured.
-                4 => {
-                    let ia = 1.0 - q[3];
-                    (0..4).for_each(|c| acc[c] = q[c] + acc[c] * ia);
+        let x = grid.offset[0] - b.offset[0];
+        let y = grid.offset[1] - b.offset[1];
+        if b.scale != grid.scale
+            || x.fract() != 0.0
+            || y.fract() != 0.0
+            || x < 0.0
+            || y < 0.0
+            || x + f64::from(b.img.width) > f64::from(grid.img.width)
+            || y + f64::from(b.img.height) > f64::from(grid.img.height)
+            || (b.img.width as usize).checked_mul(b.img.height as usize) != Some(b.img.data.len())
+        {
+            return false;
+        }
+        layers.push((Some((&b.img, x as usize, y as usize)), weight));
+    }
+    grid.img.data.par_chunks_mut(grid.img.width as usize).enumerate().for_each(|(y, row)| {
+        if op == 2 {
+            row.fill([f32::MAX; 4]);
+        }
+        for &(layer, weight) in &layers {
+            let (left, src) = match layer {
+                Some((img, x, top)) if y >= top && y - top < img.height as usize => {
+                    let width = img.width as usize;
+                    let at = (y - top) * width;
+                    (x, &img.data[at..at + width])
                 }
-                // Composite In Front: the layer stays in front, each echo goes behind what is
-                // there (After Effects 2026: an opaque layer hides its echo).
-                5 => {
-                    let ia = 1.0 - acc[3];
-                    (0..4).for_each(|c| acc[c] += q[c] * ia);
+                _ => (0, &[][..]),
+            };
+            let (before, rest) = row.split_at_mut(left);
+            let (span, after) = rest.split_at_mut(src.len());
+            // Minimum includes transparent neighbours. Screen and both
+            // composites can depend on zero operands with nonfinite values.
+            if !matches!(op, 0 | 1 | 6) || !weight.is_finite() {
+                for acc in before.iter_mut().chain(after) {
+                    echo_sample(acc, [0.0; 4], weight, op);
                 }
-                // Add, and Blend: After Effects 2026 sums the weighted frames for Blend as well,
-                // with no normalisation (3 echoes at intensity 1 give 4x the layer; intensity
-                // 0.5, decay 0.5 and 2 echoes give alpha 0.875).
-                _ => (0..4).for_each(|c| acc[c] += q[c]),
+            }
+            for (acc, &pixel) in span.iter_mut().zip(src) {
+                echo_sample(acc, pixel, weight, op);
             }
         }
-        if op == 2 && acc[0] == f32::MAX {
-            acc = [0.0; 4];
+        for acc in row {
+            *acc = echo_finish(*acc, op);
         }
-        acc[3] = acc[3].clamp(0.0, 1.0);
-        for c in 0..3 {
-            acc[c] = acc[c].max(0.0);
-        }
-        *o = acc;
     });
-    with_img(fr.grid, out)
+    true
+}
+
+fn echo_placed(fr: Frames, weights: &[f32], op: u32) -> Buf {
+    let mut out = fr.grid;
+    out.img.data.par_iter_mut().enumerate().for_each(|(i, o)| {
+        let mut acc = if op == 2 { [f32::MAX; 4] } else { [0.0; 4] };
+        for (f, &k) in fr.imgs.iter().zip(weights) {
+            echo_sample(&mut acc, f.data[i], k, op);
+        }
+        *o = echo_finish(acc, op);
+    });
+    out
+}
+
+#[inline]
+fn echo_sample(acc: &mut Px, p: Px, k: f32, op: u32) {
+    let q = [p[0] * k, p[1] * k, p[2] * k, p[3] * k];
+    match op {
+        // Maximum / Minimum
+        1 => (0..4).for_each(|c| acc[c] = acc[c].max(q[c])),
+        2 => (0..4).for_each(|c| acc[c] = acc[c].min(q[c])),
+        // Screen
+        3 => (0..4).for_each(|c| acc[c] = acc[c] + q[c] - acc[c] * q[c]),
+        // Composite In Back: the layer goes in back, each echo is composited over what
+        // is there, the oldest on top, with its weight as opacity (After Effects 2026,
+        // opaque layer, one and three echoes). Whether the weight scales the alpha of a
+        // transparent layer's echo or fades it is not measured.
+        4 => {
+            let ia = 1.0 - q[3];
+            (0..4).for_each(|c| acc[c] = q[c] + acc[c] * ia);
+        }
+        // Composite In Front: the layer stays in front, each echo goes behind what is
+        // there (After Effects 2026: an opaque layer hides its echo).
+        5 => {
+            let ia = 1.0 - acc[3];
+            (0..4).for_each(|c| acc[c] += q[c] * ia);
+        }
+        // Add, and Blend: After Effects 2026 sums the weighted frames for Blend as well,
+        // with no normalisation (3 echoes at intensity 1 give 4x the layer; intensity
+        // 0.5, decay 0.5 and 2 echoes give alpha 0.875).
+        _ => (0..4).for_each(|c| acc[c] += q[c]),
+    }
+}
+
+fn echo_finish(mut acc: Px, op: u32) -> Px {
+    if op == 2 && acc[0] == f32::MAX {
+        acc = [0.0; 4];
+    }
+    acc[3] = acc[3].clamp(0.0, 1.0);
+    for c in 0..3 {
+        acc[c] = acc[c].max(0.0);
+    }
+    acc
 }
 
 /// The layer time Posterize Time holds at `t` for `rate` frames per second.
@@ -1254,6 +1341,37 @@ mod tests {
         for (t, held) in [(0.0, 0.0), (0.1, 0.0), (0.24, 0.0), (0.25, 0.25), (0.49, 0.25), (0.5, 0.5)] {
             let out = run("ec.time.posterizetime", &[("frameRate", num(4.0))], t, &h);
             assert!((out.img.data[0][0] - held).abs() < 1e-5, "t={t}: {}", out.img.data[0][0]);
+        }
+    }
+
+    #[test]
+    fn compact_echo_preserves_sparse_samples_in_time_order_and_black_gaps() {
+        let part = |offset, pixel| Some(Buf { img: Image::filled(5, 3, pixel), offset, scale: 0.5 });
+        let grid = Buf { img: Image::new(101, 47), offset: [3.0, -7.0], scale: 0.5 };
+        let bufs = [
+            (-1_000_000, part([3.0, -7.0], [-0.25, 0.2, 1.3, 0.4])),
+            (0, None),
+            (1_000_000, part([-93.0, -51.0], [0.6, 0.3, 0.8, 1.0])),
+            (2_000_000, part([1.0, -8.0], [0.2, 0.7, 0.1, 0.7])),
+        ];
+        // Only the middle sample reaches the far edge. The near edge
+        // includes overlapping sources and a repeated time with a new weight.
+        let times = [2.0, 0.0, 1.0, -1.0, 2.0000001];
+        let weights = [1.0, 0.8, 0.64, 0.512, 0.4096];
+        for op in 0..=6 {
+            let mut actual = grid.clone();
+            assert!(echo_aligned(&mut actual, &bufs, &times, &weights, op));
+            let expected = echo_placed(place_frames(grid.clone(), &bufs, &times), &weights, op);
+            assert_eq!(actual.img.data, expected.img.data, "operator {op}");
+        }
+        for (x, scale) in [(-93.25, 0.5), (-94.0, 0.5), (-93.0, 1.0)] {
+            let mut bad = bufs.clone();
+            let last = bad[2].1.as_mut().unwrap();
+            last.offset[0] = x;
+            last.scale = scale;
+            let mut untouched = grid.clone();
+            assert!(!echo_aligned(&mut untouched, &bad, &times, &weights, 0));
+            assert_eq!(untouched.img.data, grid.img.data);
         }
     }
 
