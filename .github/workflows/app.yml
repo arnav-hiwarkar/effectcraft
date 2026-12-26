@@ -1,0 +1,18 @@
+name: App
+on: { push: { branches: ['10wh/bench-app'] } }
+permissions: { contents: write, actions: read }
+defaults: { run: { shell: 'bash -eo pipefail {0}' } }
+jobs:
+  app:
+    strategy: { fail-fast: false, matrix: { part: [start, length, repeat] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env: { BENCH: '${{ github.workspace }}/b', GH_TOKEN: '${{ github.token }}' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: cli-short, path: b, run-id: 51933501355, github-token: '${{ github.token }}' }
+      - run: sudo apt-get update -q && sudo apt-get install -qy ffmpeg libfontconfig1 libasound2t64 linux-tools-azure strace
+      - run: bash bench/app.sh ${{ matrix.part }} 2>&1 | tee results.txt
+      - run: bash bench/publish.sh app-${{ matrix.part }} results.txt b/prof*.txt
+        if: always()
