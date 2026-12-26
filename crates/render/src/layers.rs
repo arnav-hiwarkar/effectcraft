@@ -36,6 +36,19 @@ impl SourceWindow {
     fn of(buf: &Buf) -> Self {
         Self { size: [buf.img.width, buf.img.height], offset: buf.offset, scale: buf.scale }
     }
+
+    // The cache-key probe and the painted shutter must agree on both
+    // the fractional origin and the decision to use a single sample.
+    fn union(mut windows: impl Iterator<Item = Self> + Clone) -> Option<Self> {
+        let scale = windows.clone().next()?.scale;
+        let offset = [0, 1].map(|i| windows.clone().map(|b| b.offset[i]).fold(f64::MIN, f64::max));
+        let extent = |i: usize| windows.clone().map(|b| offset[i] - b.offset[i] + b.size[i] as f64).fold(0.0, f64::max).ceil();
+        let (w, h) = (extent(0), extent(1));
+        if windows.any(|b| (b.scale - scale).abs() > 1e-9) || !(w * h).is_finite() || w * h > (1u64 << 26) as f64 {
+            return None;
+        }
+        Some(Self { size: [w as u32, h as u32], offset, scale })
+    }
 }
 
 /// One CPU box blur, valid only within a single draw of an immutable composition.
@@ -352,14 +365,8 @@ impl<'a> Renderer<'a> {
         };
         let Some(times) = times else { return at(ctx) };
         let windows: Vec<_> = times.iter().filter_map(|time| at(&ctx.at(*time))).collect();
-        let scale = windows.first()?.scale;
-        let offset = [0, 1].map(|axis| windows.iter().map(|window| window.offset[axis]).fold(f64::MIN, f64::max));
-        let width = windows.iter().map(|window| offset[0] - window.offset[0] + window.size[0] as f64).fold(0.0, f64::max).ceil();
-        let height = windows.iter().map(|window| offset[1] - window.offset[1] + window.size[1] as f64).fold(0.0, f64::max).ceil();
-        if windows.iter().any(|window| (window.scale - scale).abs() > 1e-9) || !(width * height).is_finite() || width * height > (1u64 << 26) as f64 {
-            return at(ctx);
-        }
-        Some(SourceWindow { size: [width as u32, height as u32], offset, scale })
+        windows.first()?;
+        SourceWindow::union(windows.iter().copied()).or_else(|| at(ctx))
     }
 
     /// Whether a comp-space shape effect needs child and collapsed-ancestor motion sampled together.

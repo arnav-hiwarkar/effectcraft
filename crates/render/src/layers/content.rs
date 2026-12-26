@@ -88,15 +88,12 @@ impl Renderer<'_> {
     /// evaluated geometry and a window from the same layout operation.
     pub(crate) fn blurred_source(&self, ctx: &EvalCtx, layer: &Layer, times: &[Tick]) -> Option<Buf> {
         let samples: Vec<_> = times.iter().filter_map(|t| self.content_sample(&ctx.at(*t), layer, true)).collect();
-        let scale = samples.first()?.window.scale;
-        let off = [0, 1].map(|i| samples.iter().map(|b| b.window.offset[i]).fold(f64::MIN, f64::max));
-        let extent = |i: usize| samples.iter().map(|b| off[i] - b.window.offset[i] + b.window.size[i] as f64).fold(0.0, f64::max).ceil();
-        let (w, h) = (extent(0), extent(1));
-        if samples.iter().any(|b| (b.window.scale - scale).abs() > 1e-9) || !(w * h).is_finite() || w * h > (1u64 << 26) as f64 {
+        samples.first()?;
+        let Some(SourceWindow { size: [w, h], offset: off, scale }) = SourceWindow::union(samples.iter().map(|s| s.window)) else {
             drop(samples);
             return self.source(ctx, layer);
-        }
-        let mut acc = Image::new(w as u32, h as u32);
+        };
+        let mut acc = Image::new(w, h);
         let k = 1.0 / samples.len() as f32;
         // Sample order is part of the f32 result. Drop the source before
         // painting the next one, including when the plan was already painted.

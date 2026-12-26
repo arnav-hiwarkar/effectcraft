@@ -72,6 +72,7 @@ fn glyph_shutter_keeps_empty_samples_in_the_denominator() {
         vec![Keyframe::new(times[0], doc("Ink")), Keyframe::new(times[1], doc("")), Keyframe::new(times[2], doc("Type"))];
     let r = Renderer::new(&project, &NoFootage, RenderOpts::default());
     let ctx = EvalCtx::new(&project, id, &comp, Tick::ZERO);
+    assert!(matches!(r.content_sample(&ctx.at(times[2]), &layer, true).unwrap().source, Source::Deferred(_)));
     let blank = r.source(&ctx.at(times[1]), &layer).unwrap();
     assert!(blank.img.data.iter().all(|p| p[3] == 0.0));
     let expected = eager(&r, &ctx, &layer, &times);
