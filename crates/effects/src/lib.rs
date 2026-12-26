@@ -375,15 +375,11 @@ impl Buf {
     /// picture except where the buffer ended: it resamples and blurs as before.
     pub fn trim(&mut self) {
         let (w, h) = (self.img.width, self.img.height);
-        let [x0, y0, x1, y1] = drawn_rect(&self.img);
-        let from = |v: u32| v.saturating_sub(2) / GRID_ALIGN * GRID_ALIGN;
-        let to = |v: u32, end: u32| v.saturating_add(2).div_ceil(GRID_ALIGN).saturating_mul(GRID_ALIGN).min(end);
-        let (x0, y0, x1, y1) = (from(x0), from(y0), to(x1, w), to(y1, h));
-        let area = self.img.data.len();
-        let (nw, nh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
-        if nw == 0 || nh == 0 || nw as usize * nh as usize > area - area / 4 {
+        let [x0, y0, x1, y1] = trim_rect(w, h, drawn_rect(&self.img));
+        if [x0, y0, x1, y1] == [0, 0, w, h] {
             return;
         }
+        let (nw, nh) = (x1 - x0, y1 - y0);
         let mut data = Vec::with_capacity(nw as usize * nh as usize);
         for row in self.img.data.chunks_exact(w as usize).take(y1 as usize).skip(y0 as usize) {
             data.extend_from_slice(&row[x0 as usize..x1 as usize]);
@@ -403,6 +399,17 @@ impl Buf {
         self.offset[0] += eff as f64;
         self.offset[1] += eff as f64;
     }
+}
+
+/// Same guard pixels, grid phase and minimum saving whether we found
+/// the bounds from pixels or know them before allocating the image.
+fn trim_rect(w: u32, h: u32, [x0, y0, x1, y1]: [u32; 4]) -> [u32; 4] {
+    let from = |v: u32| v.saturating_sub(2) / GRID_ALIGN * GRID_ALIGN;
+    let to = |v: u32, end: u32| v.saturating_add(2).div_ceil(GRID_ALIGN).saturating_mul(GRID_ALIGN).min(end);
+    let (x0, y0, x1, y1) = (from(x0), from(y0), to(x1, w), to(y1, h));
+    let area = u64::from(w) * u64::from(h);
+    let kept = u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0));
+    if kept == 0 || kept > area - area / 4 { [0, 0, w, h] } else { [x0, y0, x1, y1] }
 }
 
 /// The rectangle `[x0, y0, x1, y1]` outside which every channel of `img` is zero (NaN is not). An
