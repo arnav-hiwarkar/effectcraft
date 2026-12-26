@@ -163,3 +163,10 @@ if __name__ == "__main__":
     patched, _ = encode(*args, bands=True, reuse=True)
     assert decoded(full, 320, 180, len(pattern), pattern) == decoded(patched, 320, 180, len(pattern), pattern)
     print("P8 moving Y/U/V strips across a key, sparse and full uploads decode identically", flush=True)
+
+    # Static delivery reuses the complete closed group. Compare a continuous
+    # independent decode with restarting at every key, including all chroma.
+    seed, _ = encode(sys.argv[1], 2, 320, 180, 8, 8, [0] * 8, reuse=True)
+    one = decoded(seed, 320, 180, 8, [0] * 8)
+    assert decoded(seed * 3, 320, 180, 24, [0] * 24) == one * 3
+    print("P8 static groups decode identically continuously and from sync", flush=True)
