@@ -538,15 +538,15 @@ fn composite_src(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, shape:
     // A small body stays local even for a dense, distant or absent mask.
     // Plan before acquiring the mask so dense bodies can release their
     // input first. Evaluate a stateful placement only once on either path.
-    if let Some(body) = ops::Isolation::new(canvas, &src, &at, 1.0) {
+    if let Some(body) = ops::Isolation::new((canvas.width, canvas.height), &src, &at, 1.0) {
         let (iso, origin) = match track {
             None => body.local(e),
             Some((m, kind)) => match MatteSource::prepare(e, r, ctx, m)? {
-                Some(mask) => match mask.crop(canvas) {
+                Some(mask) => match mask.crop((canvas.width, canvas.height)) {
                     Some(crop) => body.masked(e, canvas, crop, kind),
                     None => {
                         let (img, origin) = body.local(e);
-                        let full = mask.full(e, canvas);
+                        let full = mask.full(e, (canvas.width, canvas.height));
                         ops::matte_at(e, (&img, origin), (&full, [0, 0]), kind)
                     }
                 },
@@ -710,12 +710,12 @@ impl MatteSource {
         Some(Some(Self { src: e.g.upload_buf(&buf)?, at: r.placement(ctx, m, &buf), opacity }))
     }
 
-    fn crop(&self, canvas: &GpuImage) -> Option<ops::Isolation<'_>> {
-        ops::Isolation::new(canvas, &self.src, &self.at, self.opacity)
+    fn crop(&self, size: (u32, u32)) -> Option<ops::Isolation<'_>> {
+        ops::Isolation::new(size, &self.src, &self.at, self.opacity)
     }
 
-    fn full(&self, e: &mut Enc, canvas: &GpuImage) -> GpuImage {
-        let clear = e.zeros(canvas.width, canvas.height);
+    fn full(&self, e: &mut Enc, size: (u32, u32)) -> GpuImage {
+        let clear = e.zeros(size.0, size.1);
         place_uploaded(e, &clear, &self.src, &self.at, BlendMode::Normal, self.opacity, None)
     }
 }
@@ -729,25 +729,18 @@ fn track_matte(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, img: Gpu
     }
     // The output remains canvas-sized. A styled, 3D or adjustment body
     // can still use a small 2D matte without expanding the matte itself.
-    let (mask, origin) = match MatteSource::prepare(e, r, ctx, m)? {
-        Some(mask) => match mask.crop(&img) {
-            Some(crop) => crop.local(e),
-            None => (mask.full(e, &img), [0, 0]),
-        },
-        None => (e.zeros(1, 1), [0, 0]),
-    };
+    let (mask, origin) = placed_matte(e, r, ctx, m, (img.width, img.height))?;
     Some(ops::matte_at(e, (&img, [0, 0]), (&mask, origin), kind).0)
 }
 
-/// The movie packer can apply the placed matte while blending the final layer.
-pub(crate) fn placed_matte(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, m: &Layer, (w, h): (u32, u32)) -> Option<GpuImage> {
-    let blank = e.zeros(w, h);
-    if m.is_active_at(ctx.time)
-        && let Some(mb) = r.layer_buf(ctx, m)
-    {
-        return place(e, r, ctx, m, &mb, &blank, BlendMode::Normal, ctx.opacity(m) as f32, None);
-    }
-    Some(blank)
+/// Return the placement and its canvas origin. The movie packer reads
+/// directly from this texture, including when its final draw is deferred.
+pub(crate) fn placed_matte(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, m: &Layer, size: (u32, u32)) -> Option<(GpuImage, [u32; 2])> {
+    let Some(mask) = MatteSource::prepare(e, r, ctx, m)? else { return Some((e.zeros(1, 1), [0, 0])) };
+    Some(match mask.crop(size) {
+        Some(crop) => crop.local(e),
+        None => (mask.full(e, size), [0, 0]),
+    })
 }
 
 /// A styled layer's buffer on the GPU (none when empty) and where it lands.

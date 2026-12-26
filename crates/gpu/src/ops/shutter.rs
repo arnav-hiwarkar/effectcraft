@@ -108,8 +108,8 @@ pub(crate) struct Isolation<'a> {
 }
 
 impl<'a> Isolation<'a> {
-    pub(crate) fn new(dst: &GpuImage, src: &'a GpuImage, at: &'a Placement, opacity: f32) -> Option<Self> {
-        let crop = plan((dst.width, dst.height), (src.width, src.height), at, opacity)?;
+    pub(crate) fn new(size: (u32, u32), src: &'a GpuImage, at: &'a Placement, opacity: f32) -> Option<Self> {
+        let crop = plan(size, (src.width, src.height), at, opacity)?;
         Some(Self { src, at, opacity, crop })
     }
 
@@ -257,8 +257,8 @@ mod tests {
             for kind in MatteKind::ALL {
                 let iso = ops::matte(&mut e, &body, &track, kind);
                 let dense = ops::blend_full(&mut e, &dst, &iso, mode, 0.83, at.seed, levels);
-                let a = Isolation::new(&dst, &src, at, 1.0).unwrap();
-                let b = Isolation::new(&dst, &mask, pos, 0.71).unwrap();
+                let a = Isolation::new((dst.width, dst.height), &src, at, 1.0).unwrap();
+                let b = Isolation::new((dst.width, dst.height), &mask, pos, 0.71).unwrap();
                 let (image, origin) = a.masked(&mut e, &dst, b, kind);
                 let local = blend_at(&mut e, &dst, (&image, origin), (mode, false), 0.83, at.seed, levels);
                 let want = e.download(&dense).unwrap();

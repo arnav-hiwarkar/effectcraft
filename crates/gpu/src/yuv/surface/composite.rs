@@ -41,8 +41,8 @@ impl Variant {
     fn words(self) -> usize {
         match self {
             Self::Single => 8,
-            Self::Translated => 12 + 4 * MAX_SHIFTS,
-            Self::Affine => 12 + 12 * MAX_SHIFTS,
+            Self::Translated => HEADER_WORDS + 4 * MAX_SHIFTS,
+            Self::Affine => HEADER_WORDS + 12 * MAX_SHIFTS,
         }
     }
 }
@@ -186,7 +186,7 @@ struct Draw {
     src: GpuImage,
     opacity: f32,
     bounded: bool,
-    matte: Option<(GpuImage, MatteKind)>,
+    matte: Option<(GpuImage, [u32; 2], MatteKind)>,
     preserve: bool,
 }
 
@@ -237,7 +237,10 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, 
         (r.placement(ctx, layer, &st.body), e.g.upload_buf(&st.body)?, bounded_sprite(&st.body.img))
     };
     let matte = match r.track_matte(ctx, layer) {
-        Some((m, kind)) => Some((walk::placed_matte(e, r, ctx, m, size)?, kind)),
+        Some((m, kind)) => {
+            let (img, origin) = walk::placed_matte(e, r, ctx, m, size)?;
+            Some((img, origin, kind))
+        }
         None => None,
     };
     Some(Draw { at, src, opacity, bounded, matte, preserve: layer.preserve_transparency })
@@ -264,11 +267,12 @@ fn origin(m: &Mat3, sampling: Sampling, src: &GpuImage, size: (u32, u32)) -> Opt
 
 // Uniform layout in movie_shutter.wgsl. Keep the original eight-word
 // binding for ordinary single draws, even on drivers without the loop.
+const HEADER_WORDS: usize = 16;
 const MAX_SHIFTS: usize = 32;
 
 struct Plan {
     variant: Variant,
-    words: [u32; 12 + 12 * MAX_SHIFTS],
+    words: [u32; HEADER_WORDS + 12 * MAX_SHIFTS],
     loads: u64,
 }
 
@@ -315,12 +319,18 @@ impl Draw {
         if self.matte.is_none() && !self.preserve {
             return walk::place_uploaded(e, canvas, &self.src, &self.at, BlendMode::Normal, self.opacity, levels);
         }
-        let blank = e.zeros(canvas.width, canvas.height);
-        let mut iso = walk::place_uploaded(e, &blank, &self.src, &self.at, BlendMode::Normal, 1.0, None);
-        if let Some((img, kind)) = &self.matte {
-            iso = ops::matte(e, &iso, img, *kind);
+        let size = (canvas.width, canvas.height);
+        let (mut iso, mut origin) = match ops::Isolation::new(size, &self.src, &self.at, 1.0) {
+            Some(body) => body.local(e),
+            None => {
+                let blank = e.zeros(size.0, size.1);
+                (walk::place_uploaded(e, &blank, &self.src, &self.at, BlendMode::Normal, 1.0, None), [0, 0])
+            }
+        };
+        if let Some((img, offset, kind)) = &self.matte {
+            (iso, origin) = ops::matte_at(e, (&iso, origin), (img, *offset), *kind);
         }
-        ops::blend_at(e, canvas, (&iso, [0, 0]), (BlendMode::Normal, self.preserve), self.opacity, self.at.seed, levels)
+        ops::blend_at(e, canvas, (&iso, origin), (BlendMode::Normal, self.preserve), self.opacity, self.at.seed, levels)
     }
 
     fn plan(&self, size: (u32, u32), levels: Option<f32>, clear: bool, repeat: bool) -> Option<Plan> {
@@ -332,13 +342,22 @@ impl Draw {
         let samples = |len: u32| u64::from(len) + u64::from(repeat && !len.is_multiple_of(2));
         let canvas = samples(size.0) * samples(size.1);
         let mut loads = if clear { 0 } else { canvas };
+        let mut mask_bounds = [0; 4];
         let matte = match &self.matte {
             None => 0,
-            Some((img, kind)) => {
-                if (img.width, img.height) != size {
+            Some((img, [x, y], kind)) => {
+                let right = x.checked_add(img.width)?;
+                let bottom = y.checked_add(img.height)?;
+                let extent = img.texture.size();
+                if right > size.0 || bottom > size.1 || (extent.width, extent.height) != (img.width, img.height) {
                     return None;
                 }
-                loads += canvas;
+                mask_bounds = [*x, *y, right, bottom];
+                // VP9 alpha repeats the last row/column only at odd canvas
+                // edges. Interior odd crop sizes do not imply extra reads.
+                let width = u64::from(img.width) + u64::from(repeat && right == size.0 && !right.is_multiple_of(2));
+                let height = u64::from(img.height) + u64::from(repeat && bottom == size.1 && !bottom.is_multiple_of(2));
+                loads += width * height;
                 match kind {
                     MatteKind::Alpha => 1,
                     MatteKind::AlphaInverted => 2,
@@ -348,7 +367,7 @@ impl Draw {
             }
         };
         let variant = self.variant();
-        let mut words = [0; 12 + 12 * MAX_SHIFTS];
+        let mut words = [0; HEADER_WORDS + 12 * MAX_SHIFTS];
         let q = levels.unwrap_or(0.0).to_bits();
         let inv = levels.map_or(0.0, |l| 1.0 / l).to_bits();
         let full = matches!(self.at.sampling, Sampling::Bilinear) && !self.bounded;
@@ -359,7 +378,7 @@ impl Draw {
             // a subset of the shutter or switch sources between samples.
             let ([left, top, right, bottom], taps) = if variant == Variant::Affine {
                 let record = self.affine(m, size)?;
-                let base = 12 + 12 * i;
+                let base = HEADER_WORDS + 12 * i;
                 words[base..base + 12].copy_from_slice(&record);
                 ([record[8], record[9], record[10], record[11]], 4)
             } else {
@@ -369,7 +388,7 @@ impl Draw {
                 if variant == Variant::Single {
                     words[..8].copy_from_slice(&[x.to_bits(), y.to_bits(), self.opacity.min(1.0).to_bits(), q, inv, u32::from(clear), dx, dy]);
                 } else {
-                    let base = 12 + 4 * i;
+                    let base = HEADER_WORDS + 4 * i;
                     words[base..base + 4].copy_from_slice(&[x.to_bits(), y.to_bits(), dx, dy]);
                 }
                 let span = |start: f32, len: u32, bound: u32, extra: u32| {
@@ -390,7 +409,7 @@ impl Draw {
             // bounds. Reuse only consecutive poses, never reorder the sum.
             if i > 0 {
                 let stride = if variant == Variant::Affine { 12 } else { 4 };
-                let base = 12 + stride * i;
+                let base = HEADER_WORDS + stride * i;
                 if words[base - stride..base] == words[base..base + stride] {
                     flags |= 1u32 << i;
                     continue;
@@ -410,6 +429,7 @@ impl Draw {
         words[..4].copy_from_slice(&[opacity.to_bits(), q, inv, (1.0 / n as f32).to_bits()]);
         words[4..8].copy_from_slice(&[flags, n as u32, u32::from(self.preserve), matte]);
         words[8..12].copy_from_slice(&bounds);
+        words[12..HEADER_WORDS].copy_from_slice(&mask_bounds);
         Some(Plan { variant, words, loads })
     }
 }
@@ -420,7 +440,7 @@ impl CompositePipe {
         let uniform = e.g.buffer_init(Some("surface layer"), bytemuck::cast_slice(params), wgpu::BufferUsages::UNIFORM);
         e.uses(&draw.src);
         let view = draw.src.texture.create_view(&Default::default());
-        let matte = draw.matte.as_ref().map(|(img, _)| {
+        let matte = draw.matte.as_ref().map(|(img, _, _)| {
             e.uses(img);
             img.clone()
         });
@@ -571,6 +591,62 @@ mod tests {
             assert_eq!(actual, requests, "repeated footage at {samples} {matte:?}");
             if admitted {
                 assert!(new < old, "no intermediate passes removed at {samples} {matte:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cropped_movie_matte_keeps_main10_codes_and_counts_only_covered_edge_repeats() {
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let size = (67, 35);
+        let backdrop = g.upload_image(&crate::tests::pattern(8, size.0, size.1)).unwrap();
+        let src = g.upload_image(&Image::filled(size.0, size.1, [0.7, 0.2, 0.4, 0.87])).unwrap();
+        let crop = crate::tests::pattern(3, 19, 19);
+        let mask = g.upload_image(&crop).unwrap();
+        let pack = |draw: &Draw, fuse: bool| {
+            crate::yuv::start(&mut Enc::new(g), pipe, size, [0.2; 3], Conversion::Main10, |e| {
+                if !fuse {
+                    return Some(MovieInput::from(draw.place(e, &backdrop, None)));
+                }
+                let plan = draw.plan(size, None, false, false)?;
+                let pipeline = pipe.composite_pipe(&g.device, Output::Planar, plan.variant)?;
+                Some(MovieInput { canvas: backdrop.clone(), composite: Some(pipeline.bind(e, draw, &plan)) })
+            })
+            .unwrap()
+            .finish()
+            .unwrap()
+        };
+        let mirror = Mat3([[-1.0, 0.0, 67.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        for (pos, transform) in [([16, 0], Mat3::IDENTITY), ([48, 16], mirror)] {
+            let full = crop.crop(-i64::from(pos[0]), -i64::from(pos[1]), size.0, size.1);
+            let padded = g.upload_image(&full).unwrap();
+            let mut draw = Draw {
+                at: Placement { matrices: vec![transform; 2], sampling: Sampling::Bilinear, seed: 0 },
+                src: src.clone(),
+                opacity: 0.81,
+                bounded: true,
+                matte: None,
+                preserve: false,
+            };
+            let reads = |d: &Draw| d.plan(size, None, false, true).unwrap().loads;
+            let base = reads(&draw);
+            for kind in MatteKind::ALL {
+                draw.matte = Some((padded.clone(), [0, 0], kind));
+                let reference = pack(&draw, false);
+                let dense_reads = reads(&draw);
+                draw.matte = Some((mask.clone(), pos, kind));
+                assert_eq!(pack(&draw, true), reference, "packed {pos:?} {kind:?}");
+                assert_eq!(pack(&draw, false), reference, "fallback {pos:?} {kind:?}");
+                assert!(reads(&draw) < dense_reads);
+                let width = crop.width + u32::from(pos[0] + crop.width == size.0);
+                let height = crop.height + u32::from(pos[1] + crop.height == size.1);
+                assert_eq!(reads(&draw) - base, u64::from(width) * u64::from(height));
+            }
+            for bad in [[49, 16], [48, 17], [u32::MAX, 0]] {
+                draw.matte = Some((mask.clone(), bad, MatteKind::Alpha));
+                assert!(draw.plan(size, None, false, false).is_none());
             }
         }
     }
