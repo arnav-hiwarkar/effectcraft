@@ -642,7 +642,7 @@ fn only_the_last_directional_pass_can_drop_the_adjustment_halo() {
         *px = [a, a * a, 0.25 * a, a];
     }
     let buf = crate::Buf { img, offset: [-4.5, 1.25], scale: 1.0 };
-    let window = effectcraft_effects::AdjustmentWindow { x: 0, y: 0, canvas_width: 43, output: Some([36, 22, 43, 27]) };
+    let window = effectcraft_effects::AdjustmentWindow { x: 0, y: 0, canvas_width: 43, canvas_height: 27, output: Some([36, 22, 43, 27]) };
     for terminal in [true, false] {
         if !terminal {
             add_effect_200(&mut p, &mut layer, "ec.channel.invert", &[]);
@@ -728,6 +728,14 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
         (vec![("ec.channel.invert", vec![])], 0.0),
         // The crop follows the matte, but the noise field must stay on the canvas.
         (vec![("ec.noise.addgrain", vec![])], 0.0),
+        (vec![("ec.noise.addgrain", vec![("preset", Value::Enum(3))])], 0.0),
+        (
+            vec![
+                ("ec.noise.addgrain", vec![("tweaking/softness", Value::Scalar(3.25)), ("tweaking/aspectRatio", Value::Scalar(1.75))]),
+                ("ec.blur.directional", vec![("direction", Value::Scalar(52.5)), ("length", Value::Scalar(6.25))]),
+            ],
+            0.0,
+        ),
         (vec![("ec.channel.invert", vec![]), ("ec.noise.addgrain", vec![("preset", Value::Enum(2))])], 0.0),
         (
             vec![
@@ -778,6 +786,11 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
         *px = [v * 0.5, v * 0.25, 0.1 * v, v];
     }
     for (n, (layer, tolerance)) in layers.iter_mut().enumerate() {
+        if layer.effects().is_some_and(|fx| {
+            fx.groups().any(|g| matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect } if effect == "ec.noise.addgrain"))
+        }) {
+            assert!(r.adjustment_reach(&ctx, layer).is_some(), "eligible grain stack {n} fell back to the full canvas");
+        }
         let adjusted = r.apply_effects(&ctx, layer, crate::Buf { img: backdrop.clone(), offset: [0.0; 2], scale: 1.0 }, true).img;
         for (shutter, kind) in [(false, None), (true, None), (false, Some(MatteKind::Alpha)), (true, Some(MatteKind::LumaInverted))] {
             layer.switches.motion_blur = shutter;

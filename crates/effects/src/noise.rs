@@ -1,5 +1,7 @@
 //! Noise & Grain effects: film grain, median-family filters, denoising and procedural noise.
 
+mod window;
+
 use effectcraft_color::{hsl_to_rgb, luminance, rgb_to_hsl};
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
@@ -416,21 +418,23 @@ impl GrainGrid {
     }
 }
 
-/// These CPU effects depend on position, so they cannot share results by
-/// colour. They can render a subrectangle if given its original pixel grid.
+/// With both canvas dimensions, the grain filter can reconstruct its
+/// procedural inputs outside the crop. Preview borders, fitted masks and
+/// blurred blend mattes still need the original backdrop.
+pub fn grain_accepts_canvas_window(params: &crate::Params) -> bool {
+    if params.get("viewingMode").is_some_and(|v| v.as_enum() != 2) {
+        return false;
+    }
+    !(params.f("blendWithOriginal/amount") > 0.0
+        && (params.get(crate::grain_shared::MASK_LAYER).and_then(Value::as_layer).is_some() || params.f("blendWithOriginal/blurMatte") > 0.0))
+}
+
+/// Noise that only requires the pixel origin and row stride. Filtered
+/// grain additionally needs the original height to repeat the bottom edge.
 pub fn noise_accepts_window(id: &str, params: &crate::Params, scale: f64) -> bool {
     match id {
         "ec.noise.noise" | "ec.noise.noisealpha" | "ec.noise.noisehls" | "ec.noise.noisehlsauto" => true,
-        "ec.noise.addgrain" => {
-            // Preview edges, a fitted mask and blurred mattes keep the full canvas.
-            if params.get("viewingMode").is_some_and(|v| v.as_enum() != 2) {
-                return false;
-            }
-            if params.f("blendWithOriginal/amount") > 0.0
-                && (params.get(crate::grain_shared::MASK_LAYER).and_then(Value::as_layer).is_some() || params.f("blendWithOriginal/blurMatte") > 0.0)
-            {
-                return false;
-            }
+        "ec.noise.addgrain" if grain_accepts_canvas_window(params) => {
             let softness = params.f("tweaking/softness") + GrainLook::preset(params.e("preset")).map_or(0.0, |p| p.2);
             let aspect = params.f("tweaking/aspectRatio").max(0.05) as f32;
             GrainLook::smoothing(softness, aspect, scale).is_none()
@@ -472,13 +476,21 @@ fn add_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
         Some(OriginalWeight::Matte(p)) if p.data.len() == len => Some(p.data[i]),
         _ => None,
     };
-    // A real filter needs the entire noise field if even one pixel takes
-    // grain. A fully restored or transparent frame consumes no samples.
+    // A fully restored or transparent frame consumes no samples.
     // Preserve the blend below even on hidden RGB and nonfinite weights.
     let filtered = GrainLook::smoothing(look.softness, look.aspect, b.scale).is_some()
         && b.img.data.par_iter().enumerate().any(|(i, px)| px[3] > 0.0 && !matches!(keep_at(i), Some(t) if t >= 1.0));
     // Keep the dense fallback's zero fill for malformed plane lengths.
-    let planes = (!rectangular || filtered).then(|| look.planes(w, h, size, b.scale, 101));
+    let planes = (!rectangular || filtered).then(|| {
+        if rectangular
+            && ctx.adjustment
+            && let Some(window) = ctx.env.adjustment_window
+            && let Some(planes) = look.window_planes(window, w, h, size, b.scale)
+        {
+            return planes;
+        }
+        look.planes(w, h, size, b.scale, 101)
+    });
     let grid = GrainGrid::new(&look, size);
     let (left, top) = noise_origin(ctx);
     let apply = |px: &mut Px, x: usize, y: usize| {
@@ -1191,13 +1203,63 @@ mod tests {
             let full = render(source.clone(), [-3.25, -2.5], None);
             assert_ne!(full, source, "{id}");
             for (x, y) in [(0, 0), (11, 7), (24, 14)] {
-                let window = crate::AdjustmentWindow { x, y, canvas_width: source.width, output: None };
+                let window = crate::AdjustmentWindow { x, y, canvas_width: source.width, canvas_height: source.height, output: None };
                 let crop = |img: &Image| img.crop(i64::from(x), i64::from(y), 13, 9);
                 let got = render(crop(&source), [-3.25 - f64::from(x), -2.5 - f64::from(y)], Some(window));
                 let expected = crop(&full);
                 assert_eq!(got.data.len(), expected.data.len());
                 for (a, b) in got.data.iter().zip(expected.data) {
                     assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{id} at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn softened_adjustment_grain_keeps_the_original_sum_and_edge_pixels() {
+        let spec = crate::find("ec.noise.addgrain").unwrap();
+        let mut source = Image::new(137, 79);
+        for (i, px) in source.data.iter_mut().enumerate() {
+            let a = (i * 31 % 1024) as f32 / 1023.0;
+            *px = [1.5 * a, -0.2 * a, a * a, a];
+        }
+        // Preset softness, horizontal only, vertical only, both axes,
+        // then a radius exceeding the raster with monochromatic grain.
+        for (preset, softness, aspect, scale, mono) in [
+            (3, 0.0, 1.0, 1.0, false),
+            (0, 0.8, 2.0, 0.5, false),
+            (0, 0.8, 0.5, 1.0, false),
+            (0, 3.7, 1.35, 0.75, false),
+            (0, 95.0, 2.0, 1.0, true),
+        ] {
+            let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+            for (id, v) in [
+                ("preset", Value::Enum(preset)),
+                ("tweaking/softness", num(softness)),
+                ("tweaking/aspectRatio", num(aspect)),
+                ("color/monochromatic", Value::Bool(mono)),
+                ("blendWithOriginal/amount", num(43.0)),
+                ("blendWithOriginal/colorMatching/matchingSoftness", num(20.0)),
+            ] {
+                params.values.insert(id.into(), v);
+            }
+            assert!(!noise_accepts_window(spec.id, &params, scale));
+            assert!(grain_accepts_canvas_window(&params));
+            let render = |img, adjustment_window| {
+                let env = crate::EffectEnv { adjustment_window, ..Default::default() };
+                let ctx = EffectCtx { params: &params, time: -0.173, layer_size: [137.0, 79.0], seed: 947, adjustment: true, env };
+                crate::apply(spec, &ctx, Buf { img, offset: [-0.25, 3.75], scale }).img
+            };
+            let full = render(source.clone(), None);
+            assert_ne!(full, source);
+            for (x, y, w, h) in [(0, 0, 19, 7), (47, 13, 33, 21), (124, 70, 13, 9), (136, 78, 1, 1)] {
+                let window = crate::AdjustmentWindow { x, y, canvas_width: source.width, canvas_height: source.height, output: None };
+                let crop = |img: &Image| img.crop(i64::from(x), i64::from(y), w, h);
+                let actual = render(crop(&source), Some(window));
+                let expected = crop(&full);
+                assert_eq!((actual.width, actual.height), (w, h));
+                for (a, b) in actual.data.iter().zip(expected.data) {
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{x},{y} softness {softness} aspect {aspect}");
                 }
             }
         }
@@ -1216,13 +1278,16 @@ mod tests {
         params.values.insert("preset".into(), Value::Enum(0));
         params.values.insert("viewingMode".into(), Value::Enum(0));
         assert!(!noise_accepts_window(id, &params, 1.0));
+        assert!(!grain_accepts_canvas_window(&params));
         params.values.insert("viewingMode".into(), Value::Enum(2));
         params.values.insert("blendWithOriginal/amount".into(), num(60.0));
         params.values.insert("blendWithOriginal/blurMatte".into(), num(2.0));
         assert!(!noise_accepts_window(id, &params, 1.0));
+        assert!(!grain_accepts_canvas_window(&params));
         params.values.insert("blendWithOriginal/blurMatte".into(), num(0.0));
         params.values.insert(crate::grain_shared::MASK_LAYER.into(), Value::Layer(Some(7)));
         assert!(!noise_accepts_window(id, &params, 1.0));
+        assert!(!grain_accepts_canvas_window(&params));
     }
 
     #[test]

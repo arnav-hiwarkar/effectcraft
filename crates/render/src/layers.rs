@@ -1545,7 +1545,7 @@ impl<'a> Renderer<'a> {
         let mut adjusted = if seen == whole && output.is_none() {
             self.apply_effects(ctx, layer, below, true)
         } else {
-            let window = effectcraft_effects::AdjustmentWindow { x: seen.x0, y: seen.y0, canvas_width: size.0, output };
+            let window = effectcraft_effects::AdjustmentWindow { x: seen.x0, y: seen.y0, canvas_width: size.0, canvas_height: size.1, output };
             self.adjust_window(ctx, layer, below, window)
         };
         // Accept a compact result only on the exact requested grid. All
@@ -1592,7 +1592,12 @@ impl<'a> Renderer<'a> {
                 return Some(reach);
             }
             let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
-            if effectcraft_effects::noise_accepts_window(effect, &params, self.opts.scale) {
+            let local_noise = if effect == "ec.noise.addgrain" {
+                effectcraft_effects::grain_accepts_canvas_window(&params)
+            } else {
+                effectcraft_effects::noise_accepts_window(effect, &params, self.opts.scale)
+            };
+            if local_noise {
                 uses_origin = true;
                 return Some(reach);
             }

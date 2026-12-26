@@ -119,7 +119,7 @@ pub use generate3::{
     scribble_style,
 };
 pub use keying::primary as key_primary;
-pub use noise::{GrainLook, MEDIAN_MAX_RADIUS, noise_accepts_window};
+pub use noise::{GrainLook, MEDIAN_MAX_RADIUS, grain_accepts_canvas_window, noise_accepts_window};
 pub use textfx::{BoltPlan, TextLook, TextPass, bolt_plan, glyph_strokes, text_passes};
 pub use transition::{GridWipe, max_corner_dist, place_layer};
 pub use vr::eyes as vr_eyes;
@@ -734,6 +734,7 @@ pub struct AdjustmentWindow {
     pub x: u32,
     pub y: u32,
     pub canvas_width: u32,
+    pub canvas_height: u32,
     /// Only the final step can return this smaller half-open output,
     /// in pixels relative to the input window.
     pub output: Option<[u32; 4]>,

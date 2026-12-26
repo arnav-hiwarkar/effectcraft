@@ -112,7 +112,7 @@ impl Plane {
 }
 
 /// Box mean of radius `r` along each row (window 2r+1, edge pixels repeated).
-fn box_row(src: &[f32], dst: &mut [f32], r: usize) {
+pub(crate) fn box_row(src: &[f32], dst: &mut [f32], r: usize) {
     let n = src.len();
     if n == 0 {
         return;
