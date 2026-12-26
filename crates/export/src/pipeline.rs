@@ -6158,6 +6158,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn filtered_crop_matches_staged_alpha_and_main10_at_both_boundaries() {
+        use crate::deep::Source;
+        use effectcraft_project::render_queue::{Crop, Resize};
+
+        let bg = [0.2, 0.08, 0.5];
+        let mut src = Image::new(47, 23);
+        for (i, pixel) in src.data.iter_mut().enumerate() {
+            let (x, y) = (i % 47, i / 47);
+            // An excluded guard band must not shine through the first crop.
+            let a = [0.0, 0.0001, 0.27, 1.0, 1.0][(x + y * 2) % 5];
+            *pixel = if (3..43).contains(&x) && (1..21).contains(&y) { [-0.2 * a, 1.8 * a, 0.7 * a, a] } else { [8.0, 0.0, 0.0, 1.0] };
+        }
+        for ((top, left, bottom, right), (w, h)) in [((1, 3, 2, 4), (33, 17)), ((-1, -2, 1, 2), (53, 27)), ((0, 1, 0, 1), (3, 17))] {
+            let crop_edges = Crop { enabled: true, top, left, bottom, right, ..Default::default() };
+            let resize = Resize { enabled: true, width: w, height: h, lock_aspect: false, quality: ResizeQuality::High };
+            let om = OutputModule { crop: crop_edges, resize, ..OutputModule::for_format(OutputFormat::Hevc) };
+            let staged = crop(&src, top, left, bottom, right);
+            let expected = resize_output(&staged, w, h, resize.quality);
+            let actual = run_crop_resize(src.clone(), &om, 1.0);
+            assert_eq!((actual.width, actual.height), (w, h));
+            for (a, b) in actual.data.iter().zip(&expected.data) {
+                assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+            }
+            for (channels, mode) in [(Channels::Alpha, AlphaMode::Straight), (Channels::Rgba, AlphaMode::Straight), (Channels::Rgba, AlphaMode::Premultiplied)] {
+                let still = |img: &Image| Source { img, channels, mode, bg }.still(w, h).0;
+                assert_eq!(still(&actual), still(&expected));
+            }
+            let reference = Source { img: &expected, channels: Channels::Rgb, mode: AlphaMode::Straight, bg };
+            // Codec padding is black. Transparent crop padding shows the background.
+            for (cw, ch) in [(w, h), (w - 1, h - 1), (w + 1, h + 1)] {
+                let packed = crate::deep::sink::main10(&src, bg, &om, 1.0, (cw, ch)).expect("direct cropped Main10");
+                let mut y = vec![0; (cw * ch) as usize];
+                let mut u = vec![0; (cw.div_ceil(2) * ch.div_ceil(2)) as usize];
+                let mut v = u.clone();
+                reference.pack::<2, 2>(cw as usize, &mut y, &mut u, &mut v);
+                assert_eq!((packed.y, packed.u, packed.v), (y, u, v));
+            }
+        }
+    }
+
     /// Match predicted dimensions across crop, padding, ROI scale, aspect locks and resize qualities.
     #[test]
     fn crop_resize_dimensions_match_the_output_module() {
