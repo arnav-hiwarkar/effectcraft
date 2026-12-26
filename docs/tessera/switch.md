@@ -1,6 +1,8 @@
 # One switch for the exact features
 
-**Unmeasured. No speed claim.** Off by default.
+**Unmeasured. No speed claim.** Off by default, but for one part of exact holds: frames of one
+parallel group pass that have the same picture key are drawn once in every export, as consecutive
+frames always were. `EFFECTCRAFT_TESSERA_HOLDS=0` or `EFFECTCRAFT_TESSERA=0` turns that off too.
 
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
 file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,
