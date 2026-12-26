@@ -189,11 +189,13 @@ pub struct BridgeReceipt {
     bit_depth: u8,
     probe_frames: u32,
     d3d11va_verified_frames: Option<u32>,
-    #[serde(default, deserialize_with = "probe::compact_object")]
+    #[serde(default, deserialize_with = "probe::named_object")]
     mf_compact: Option<probe::CompactProbe>,
     /// Optional operator-selected speed trial. Effective settings are unknown.
     pub requested_intel: Option<String>,
     requested_mode: Option<String>,
+    #[serde(default, deserialize_with = "probe::named_object")]
+    requested_vaapi: Option<probe::VaapiQueue>,
     probe_inputs: Option<u32>,
     requested_rate: BridgeRate,
     cqp_probe: Option<[String; 3]>,

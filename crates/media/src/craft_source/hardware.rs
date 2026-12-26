@@ -384,6 +384,7 @@ impl Route {
             self.clear();
             return Err(MediaError::Cancelled);
         }
+        self.trim_hold(format, room, slots);
         if let Some((hit, predict)) = self.lookup(target, install.pool) {
             stats::hit();
             if predict
