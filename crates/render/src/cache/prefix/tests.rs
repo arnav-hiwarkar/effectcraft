@@ -1,0 +1,140 @@
+use effectcraft_color::Label;
+use effectcraft_keyframe::{Keyframe, ShapePath, Value};
+use effectcraft_project::{BitDepth, Comp, ItemId, ItemKind, LayerSource, MaskMode, Project, Solid, build};
+use effectcraft_time::{FrameRate, Tick};
+
+use super::EffectPlan;
+use crate::pipeline::MASKED_SOURCE_BUILDS;
+use crate::{EvalCtx, LayerCache, NoFootage, PropertyOverride, RenderOpts, Renderer};
+
+fn scene(tail: &str) -> (Project, ItemId) {
+    let mut p = Project::default();
+    let mut comp = Comp::new(73, 49, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+    let solid = Solid { color: [0.4, 0.6, 0.8], width: 63, height: 41, pixel_aspect: 1.0 };
+    let item = p.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+    let mut layer = build::layer(&mut p, &comp, "Card", LayerSource::Solid { item }, (63, 41), None);
+    let mut ids = build::Ids(&mut p.next_id);
+    let mask = build::mask(&mut ids, "Inset", ShapePath::rect([30.0, 20.0], 35.0, 21.0), MaskMode::Add, [255, 0, 0]);
+    layer.props.sub_mut("masks").unwrap().children.push(mask.into());
+    let mut effect = |name: &str| {
+        let spec = effectcraft_effects::find(name).unwrap();
+        effectcraft_effects::instantiate(spec, &mut ids, spec.name, [63.0, 41.0])
+    };
+    let mut blur = effect("ec.blur.gaussian");
+    blur.get_mut("blurriness").unwrap().value = Value::Scalar(8.0);
+    let mut finish = effect(tail);
+    match tail {
+        "ec.noise.noise" => finish.get_mut("amount").unwrap().value = Value::Scalar(30.0),
+        "ec.transition.linearwipe" => {
+            finish.get_mut("completion").unwrap().keys =
+                vec![Keyframe::new(Tick::ZERO, Value::Scalar(15.0)), Keyframe::new(comp.frame_duration(), Value::Scalar(65.0))];
+        }
+        _ => {}
+    }
+    layer.props.sub_mut("effects").unwrap().children.extend([blur.into(), finish.into()]);
+    comp.layers.push(layer);
+    let id = p.add_item("Comp", Label::Red, None, ItemKind::Comp(comp.into()));
+    (p, id)
+}
+
+fn renderer<'a>(p: &'a Project, cache: &'a LayerCache, plan: &'a EffectPlan) -> Renderer<'a> {
+    let mut r = Renderer::new(p, &NoFootage, RenderOpts::default());
+    r.job = Some(1);
+    r.cache = Some(cache);
+    r.effect_plan = Some(plan);
+    r
+}
+
+#[test]
+fn planned_blur_is_shared_but_wipe_and_clock_noise_still_move() {
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for tail in ["ec.transition.linearwipe", "ec.noise.noise"] {
+            let (mut p, id) = scene(tail);
+            p.settings.bit_depth = depth;
+            let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+            let r = renderer(&p, &cache, &plan);
+            let times = [Tick::ZERO, p.comp(id).unwrap().frame_duration()];
+            MASKED_SOURCE_BUILDS.set(0);
+            r.prepare_effects(id, &times);
+            let prepared = MASKED_SOURCE_BUILDS.get();
+            assert!(prepared > 0, "materialise before the first worker");
+            let frames = times.map(|t| r.comp_frame(id, t));
+            assert_eq!(MASKED_SOURCE_BUILDS.get(), prepared, "neither worker should rebuild the masked source");
+            assert_ne!(frames[0], frames[1], "{tail} must remain live");
+            let reference = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            for (frame, t) in frames.iter().zip(times) {
+                assert_eq!(frame, &reference.comp_frame(id, t));
+                assert!(frame.data.iter().any(|px| px[3] > 0.0 && px[3] < 1.0));
+            }
+        }
+    }
+}
+
+#[test]
+fn eviction_never_pins_or_rebuilds_a_speculative_input() {
+    let (p, id) = scene("ec.noise.noise");
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let r = renderer(&p, &cache, &plan);
+    let ctx = r.eval_ctx(id, Tick::ZERO).unwrap();
+    let times = [ctx.time, ctx.comp.frame_duration()];
+    r.prepare_effects(id, &times);
+    let layer = &ctx.comp.layers[0];
+    assert!(r.planned_input(&ctx, layer).is_some());
+    cache.clear();
+    MASKED_SOURCE_BUILDS.set(0);
+    r.prepare_effects(id, &times);
+    assert!(r.planned_input(&ctx, layer).is_none());
+    assert_eq!(MASKED_SOURCE_BUILDS.get(), 0);
+    let actual = r.comp_frame(id, times[1]);
+    assert!(MASKED_SOURCE_BUILDS.get() > 0, "the ordinary path should take over");
+    assert_eq!(actual, Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame(id, times[1]));
+}
+
+#[test]
+fn a_plan_rejects_instance_overrides_and_edits_outside_the_snapshot() {
+    let (mut p, id) = scene("ec.noise.noise");
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let r = renderer(&p, &cache, &plan);
+    let ctx = r.eval_ctx(id, Tick::ZERO).unwrap();
+    let layer = &ctx.comp.layers[0];
+    r.prepare_effects(id, &[ctx.time, ctx.comp.frame_duration()]);
+    assert!(r.planned_input(&ctx, layer).is_some());
+    let prop = layer.props.prop("effects/#1/blurriness").unwrap().uid;
+    let overrides = [PropertyOverride { layer: layer.id, prop, value: Value::Scalar(0.0), keys: vec![], font: false }];
+    let instance = EvalCtx { property_overrides: &overrides, ..ctx };
+    assert!(r.planned_input(&instance, layer).is_none());
+    let item = layer.source.item().unwrap();
+    if let ItemKind::Solid(s) = &mut p.item_mut(item).unwrap().kind {
+        s.color = [1.0, 0.0, 0.0];
+    }
+    let r = renderer(&p, &cache, &plan);
+    let ctx = r.eval_ctx(id, Tick::ZERO).unwrap();
+    assert!(r.planned_input(&ctx, &ctx.comp.layers[0]).is_none());
+    assert_eq!(r.comp_frame(id, ctx.time), Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame(id, ctx.time));
+}
+
+#[test]
+fn matching_samples_are_insufficient_proof_and_dynamic_cover_is_refused() {
+    for tail in ["ec.noise.noise", "ec.generate.fill"] {
+        let (mut p, id) = scene(tail);
+        let t = p.comp(id).unwrap().frame_duration();
+        let layer = &mut p.comp_mut(id).unwrap().layers[0];
+        if tail == "ec.noise.noise" {
+            // Both planned samples see the same blur. A third frame changes it.
+            layer.props.prop_mut("effects/#1/blurriness").unwrap().keys =
+                vec![Keyframe::new(t, Value::Scalar(8.0)), Keyframe::new(t + t, Value::Scalar(0.0))];
+        } else {
+            layer.props.prop_mut("effects/#2/invert").unwrap().keys =
+                vec![Keyframe::new(Tick::ZERO, Value::Bool(false)), Keyframe::new(t, Value::Bool(true))];
+        }
+        let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+        let r = renderer(&p, &cache, &plan);
+        MASKED_SOURCE_BUILDS.set(0);
+        r.prepare_effects(id, &[Tick::ZERO, t]);
+        assert_eq!(MASKED_SOURCE_BUILDS.get(), 0, "reject before drawing");
+        let reference = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        for at in [Tick::ZERO, t, t + t] {
+            assert_eq!(r.comp_frame(id, at), reference.comp_frame(id, at));
+        }
+    }
+}

@@ -262,3 +262,6 @@ impl Renderer<'_> {
         std::ptr::eq(p.pixels.as_ptr(), Arc::as_ptr(&buf)).then_some((buf, p.first))
     }
 }
+
+#[cfg(test)]
+mod tests;
