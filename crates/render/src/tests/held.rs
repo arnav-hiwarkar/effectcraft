@@ -115,6 +115,40 @@ fn a_dense_shutter_hold_keeps_both_keys_and_splits_at_a_reversed_step() {
     // A shutter that can see the jump cannot join either hold.
     let edge = r.held_key(cid, at(15)).unwrap();
     assert!(edge != before.0 && edge != after.0);
+
+    let probe = super::ProbeAccel(Default::default());
+    let cache = crate::LayerCache::new(1 << 20);
+    let queued = Renderer { accel: Some(&probe), cache: Some(&cache), ..r };
+    assert_eq!(queued.held_key(cid, at(8)).unwrap(), queued.held_key(cid, at(9)).unwrap());
+}
+
+#[test]
+fn a_cached_layer_can_change_its_static_status_before_the_shutter_reaches_a_key() {
+    use effectcraft_keyframe::ShapePath;
+    use effectcraft_project::{GroupKind, MaskMode, MaskMotionBlur};
+
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    let (p, cid) = scene(|p, comp, layer| {
+        comp.enable_motion_blur = true;
+        layer.switches.motion_blur = true;
+        layer.props.prop_mut("transform/position").unwrap().keys.clear();
+        let path = ShapePath::rect([20.0, 20.0], 10.0, 10.0);
+        let mut mask = build::mask(&mut build::Ids(&mut p.next_id), "Mask", path, MaskMode::Add, [255, 0, 0]);
+        let GroupKind::Mask { motion_blur, .. } = &mut mask.kind else { panic!() };
+        *motion_blur = MaskMotionBlur::Off;
+        let end = Tick((at(6).0 + at(7).0) / 2);
+        mask.get_mut("opacity").unwrap().keys = vec![Keyframe::new(at(0), Value::Scalar(0.0)), Keyframe::new(end, Value::Scalar(100.0))];
+        layer.props.sub_mut("masks").unwrap().children.push(mask.into());
+    });
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let probe = super::ProbeAccel(Default::default());
+    let cache = crate::LayerCache::new(1 << 20);
+    r.cache = Some(&cache);
+    assert_eq!(r.held_key(cid, at(10)).unwrap(), r.held_key(cid, at(11)).unwrap());
+    r.accel = Some(&probe);
+    // Frame 10's earliest probe at 7 compares against 6, still on the
+    // ramp. Frame 11's earliest comparison is 8 against 7, both held.
+    assert_ne!(r.held_key(cid, at(10)).unwrap(), r.held_key(cid, at(11)).unwrap());
 }
 
 #[test]

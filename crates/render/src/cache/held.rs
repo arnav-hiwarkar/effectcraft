@@ -47,12 +47,20 @@ fn constant_segment(keys: &[Keyframe], start: Tick, end: Tick) -> bool {
 /// With fixed activity and properties, the remaining inputs to Walk::layer
 /// must also be independent of time. In particular, a LUT may change on disk
 /// during the walk even when its path is static.
-fn fixed_source(layer: &Layer) -> bool {
-    matches!(layer.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text | LayerSource::Null)
-        && layer.auto_orient == AutoOrient::Off
-        && !may_read_time(layer)
-        && !time_dependent(layer, true)
-        && !per_character_expressions(layer)
+fn fixed_source(layer: &Layer, compare_previous: bool) -> bool {
+    if !matches!(layer.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text | LayerSource::Null)
+        || layer.auto_orient != AutoOrient::Off
+        || time_dependent(layer, true)
+        || per_character_expressions(layer)
+    {
+        return false;
+    }
+    if compare_previous {
+        // layer_is_static checks two clipped layer keys at the same scale.
+        // Exclude camera clips, mask shutter times and effect dependencies.
+        return !layer.is_3d() && !mask_motion_blur(layer, true) && layer.effects().is_none_or(|fx| fx.children.is_empty());
+    }
+    !may_read_time(layer)
         && !layer.effects().is_some_and(|fx| {
             fx.groups().any(|g| g.enabled && matches!(&g.kind, GroupKind::Effect { effect } if !effectcraft_effects::lut_params(effect).is_empty()))
         })
@@ -166,21 +174,23 @@ impl<'r, 'a> Walk<'r, 'a> {
         if after.max(before).0 > SHUTTER_REACH * frame {
             return Some(false);
         }
-        // A GPU key additionally compares layer caches with the previous
-        // frame. Keep that walk, and any instance-specific overrides, intact.
-        let mut fixed = self.r.accel.is_none() && ctx.property_overrides.is_empty() && ctx.media_overrides.is_empty();
+        // Even CPU jobs can have an accelerator attached. The first probe
+        // then compares its layer key with one frame before the envelope.
+        let compare_previous = self.r.accel.is_some() && self.r.cache.is_some();
+        let earliest = if compare_previous { from - Tick(frame) } else { from };
+        let mut fixed = ctx.property_overrides.is_empty() && ctx.media_overrides.is_empty();
         for l in &ctx.comp.layers {
             let mut moves = matches!(l.source, LayerSource::Comp { .. }) || inside(l.in_point) || inside(l.out_point);
             l.props.visit_props(&mut |p| {
                 moves |= p.has_expression() || p.keys.iter().any(|k| inside(l.comp_time(k.time)));
                 if fixed && !moves && !p.keys.is_empty() {
-                    fixed = constant_segment(&p.keys, l.layer_time(from), l.layer_time(to));
+                    fixed = constant_segment(&p.keys, l.layer_time(earliest), l.layer_time(to));
                 }
             });
             if moves {
                 return Some(false);
             }
-            fixed = fixed && fixed_source(l);
+            fixed = fixed && fixed_source(l, compare_previous);
         }
         // The existing centre walk already hashed every input. Replaying it
         // 48 times can exhaust MAX_VISITS even on a completely static card.
