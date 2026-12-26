@@ -36,6 +36,30 @@ fn say(r: &VideoReply) {
     }
 }
 
+// The capped stand-in returns one delayed eight-byte sample per picture.
+fn capped_receipt(job: u64, flushed: bool) {
+    let mut reply = serde_json::json!({
+        "op": if flushed { "encode.flushed" } else { "encode.opened" },
+        "job":job, "hardware":true, "vt_quality_permille":825,
+        "vt_quality_f64_bits":0.825_f64.to_bits(), "vt_average_bps":0,
+        "vt_rate_v1":{
+            "codec":"h264", "profile":"high", "bit_depth":8, "width":WIDTH, "height":HEIGHT,
+            "rate":[30,1], "keyint":30, "vt_quality_permille":825, "data_rate_limits":[1000,1]
+        }
+    });
+    if flushed {
+        reply["vt_frames"] = 6.into();
+        reply["vt_video_bytes"] = 48.into();
+    } else {
+        reply["codec_config"] = "AQID".into();
+        reply["delay"] = 1.into();
+        reply["reorder"] = 0.into();
+    }
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{MAGIC}{reply}");
+    let _ = out.flush();
+}
+
 /// What the stand-in remembers between requests.
 struct Fake {
     scenario: String,
@@ -53,7 +77,7 @@ impl Fake {
     }
 
     fn paired(&self) -> bool {
-        matches!(self.scenario.as_str(), "bounded" | "main10" | "nv12" | "p010le")
+        matches!(self.scenario.as_str(), "bounded" | "main10" | "nv12" | "p010le" | "vt_sparse" | "patch")
     }
 
     fn read_byte(&mut self, at: u64) -> u8 {
@@ -86,7 +110,13 @@ impl Fake {
         };
         let nv12 = EncodeCaps { surface_formats: vec!["nv12".into()], ..caps.clone() };
         let encode = match self.scenario.as_str() {
-            "nv12" => vec![caps, EncodeCaps { repeat_surface: true, ..nv12 }],
+            "vt_capped" => vec![EncodeCaps {
+                min_size: [WIDTH, HEIGHT],
+                max_size: [WIDTH, HEIGHT],
+                rate_control: vec!["vt_quality_permille".into()],
+                ..caps
+            }],
+            "nv12" | "vt_sparse" | "patch" => vec![caps, EncodeCaps { repeat_surface: true, ..nv12 }],
             "surface_refused" => vec![nv12],
             "p010le" => {
                 vec![EncodeCaps {
@@ -124,7 +154,18 @@ impl Fake {
             _ => vec![caps],
         };
         let driver = if self.is("new_driver") { "2.0" } else { "1.0" };
-        let device = Device { id: "nvenc:0".into(), name: "Fake GPU".into(), api: "nvenc".into(), driver: driver.into(), encode, decode: vec![] };
+        let (id, api) = if self.is("vt_single") || self.is("vt_capped") {
+            ("vt:0", "VideoToolbox")
+        } else if self.is("vt_sparse") {
+            ("videotoolbox:0", "VideoToolbox")
+        } else if self.is("patch") {
+            ("qsv", "qsv")
+        } else if self.scenario.starts_with("drain_") {
+            ("nvenc", "nvenc")
+        } else {
+            ("nvenc:0", "nvenc")
+        };
+        let device = Device { id: id.into(), name: "Fake GPU".into(), api: api.into(), driver: driver.into(), encode, decode: vec![] };
         let mut devices = vec![device.clone()];
         if self.is("two_devices") {
             devices.push(Device { id: "nvenc:1".into(), ..device });
@@ -198,13 +239,21 @@ impl Fake {
         if self.is("surface_refused") {
             return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::DeviceLost, message: "surface lost".into() });
         }
-        let valid = matches!((self.scenario.as_str(), layout), ("nv12", SurfaceLayout::Nv12) | ("p010le", SurfaceLayout::P010le));
+        let valid = matches!((self.scenario.as_str(), layout), ("nv12" | "vt_sparse" | "patch", SurfaceLayout::Nv12) | ("p010le", SurfaceLayout::P010le));
         let input = self.slots.get(slot as usize).map(|s| s.input);
         let Some(bytes) = input.filter(|_| valid).and_then(|region| self.read_input(region)) else {
             return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Encoder, message: "bad surface request".into() });
         };
         if layout == SurfaceLayout::P010le && bytes.iter().step_by(2).any(|low| low & 63 != 0) {
             return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Encoder, message: "bad P010 padding".into() });
+        }
+        if self.is("vt_sparse") {
+            // The whole input exceeds one output slot. Compare it here and
+            // delay just a frame marker so the normal packet rules still apply.
+            if bytes != sparse_frame(frame as usize) {
+                return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Encoder, message: "stale VT slot bytes".into() });
+            }
+            return self.answer(job, frame, slot, vec![frame as u8]);
         }
         self.answer(job, frame, slot, bytes);
     }
@@ -229,15 +278,28 @@ impl Fake {
     }
 
     fn flush(&mut self, job: u64, out: Region) {
+        if self.scenario.starts_with("drain_") {
+            let end = self.slots.last().unwrap().out.end().unwrap();
+            let reused = self.is("drain_reuse") || self.is("drain_extend");
+            assert_eq!(out.offset, if reused { 0 } else { end });
+            assert_eq!(out.len, (2 + u64::from(self.is("drain_extend"))) * self.slots[0].out.len);
+            assert_eq!(self.file.as_ref().unwrap().metadata().unwrap().len(), end.max(out.end().unwrap()));
+        }
         let slow = self.is("slow_flush");
         if slow {
             std::thread::sleep(Duration::from_millis(300));
         }
         let mut packets = vec![];
         if let Some((pts, bytes)) = self.held.take() {
-            self.write(out.offset, &bytes);
-            packets.push(PacketRef { offset: 0, len: bytes.len() as u64, pts: pts as i64, dts: pts as i64, key: pts == 0 });
+            let offset = match self.scenario.as_str() {
+                "drain_reuse" => self.slots[0].out.offset,
+                "drain_extend" => out.len - bytes.len() as u64,
+                _ => 0,
+            };
+            self.write(out.offset + offset, &bytes);
+            packets.push(PacketRef { offset, len: bytes.len() as u64, pts: pts as i64, dts: pts as i64, key: pts == 0 });
         }
+        let frames = packets.first().map(|p| p.pts + 1).unwrap_or_default();
         say(&VideoReply::EncodePackets { job, frame: None, packets: packets.clone() });
         if self.is("double_batch") {
             say(&VideoReply::EncodePackets { job, frame: None, packets });
@@ -245,12 +307,55 @@ impl Fake {
         if slow {
             std::thread::sleep(Duration::from_millis(300));
         }
-        say(&VideoReply::EncodeFlushed { job });
+        if self.is("vt_capped") {
+            capped_receipt(job, true);
+        } else if self.is("vt_sparse") {
+            let reply = serde_json::json!({
+                "op":"encode.flushed", "job":job, "vt_frames":frames,
+                "vt_queue_v1":{
+                    "auto":false, "cap":1, "target":1, "trial":false, "peak":1,
+                    "forced":0, "forced_ns":0, "submit_ns":0, "pool_prefix":0, "pool_full":0, "pool_ns":0,
+                    "tail":1, "drain_ns":0, "windows":0, "sampled_depth":0, "sampled_mfps":0, "baseline_mfps":0
+                }
+            });
+            println!("{MAGIC}{reply}");
+            std::io::stdout().flush().unwrap();
+        } else {
+            say(&VideoReply::EncodeFlushed { job });
+        }
     }
 
     fn handle(&mut self, request: VideoRequest) -> bool {
         match request {
             VideoRequest::Hello { frames, .. } => self.hello(&frames),
+            VideoRequest::EncodeOpen(open) if self.scenario.starts_with("drain_") => {
+                self.slots = open.slots;
+                let mut reply = serde_json::json!({
+                    "op":"encode.opened", "job":open.job, "codec_config":"AQID", "delay":1, "reorder":0, "hardware":true,
+                    "provider":"nvenc", "profile":open.profile, "bit_depth":open.bit_depth, "probe_frames":4,
+                    "live_probe":{"kind":"forced_idr","codec":open.codec,"width":open.width,"height":open.height,
+                                  "rate":open.rate,"keyint":open.keyint,"checked_packets":3},
+                    "requested_rate":{"mode":"cbr","average_kbps":5000,"peak_kbps":5000,"buffer_kbits":5000,"driver_readback":false}
+                });
+                if !self.is("drain_legacy") {
+                    let excess = u64::from(self.is("drain_wrong_len"));
+                    reply["flush_reuse_bytes"] = serde_json::json!(2 * self.slots[0].out.len + excess);
+                }
+                if self.is("drain_stale_probe") {
+                    reply["live_probe"]["width"] = serde_json::json!(open.width + 2);
+                }
+                if self.is("drain_extend") {
+                    reply["delay"] = serde_json::json!(2);
+                    reply["probe_frames"] = serde_json::json!(5);
+                    reply["flush_reuse_bytes"] = serde_json::json!(3 * self.slots[0].out.len);
+                }
+                if self.is("drain_changed_delay") {
+                    reply["delay"] = serde_json::json!(2);
+                }
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{MAGIC}{reply}");
+                let _ = out.flush();
+            }
             VideoRequest::EncodeOpen(open) if self.is("cqp") => {
                 // Opaque synthetic config and probe bytes. Echo the actual wire
                 // values so a lost QP or a leaked bitrate fails negotiation.
@@ -300,6 +405,28 @@ impl Fake {
             VideoRequest::EncodeOpen(open) if self.paired() && (open.slots.len() != 2 || !self.slots.is_empty()) => {
                 say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Encoder, message: "wrong slot count or previous job still open".into() });
             }
+            VideoRequest::EncodeOpen(open) if self.is("vt_single") && (open.slots.len() != 1 || !self.slots.is_empty()) => {
+                say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Encoder, message: "expected one fresh VT slot".into() });
+            }
+            VideoRequest::EncodeOpen(open) if self.is("vt_capped") => {
+                if open.slots.len() != 2 || open.slots.iter().any(|slot| slot.out.len != 1000) {
+                    return false;
+                }
+                self.slots = open.slots;
+                capped_receipt(open.job, false);
+            }
+            VideoRequest::EncodeOpen(open) if self.is("patch") => {
+                self.slots = open.slots;
+                let reply = serde_json::json!({
+                    "op":"encode.opened","job":open.job,"codec_config":"AQID","delay":1,"reorder":0,"hardware":true,
+                    "provider":"qsv","profile":"high","bit_depth":8,"probe_frames":4,"requested_mode":"lp7-vbr","surface_patch_v1":true,
+                    "live_probe":{"kind":"forced_idr","codec":"h264","width":open.width,"height":open.height,"rate":open.rate,"keyint":30,"checked_packets":3},
+                    "requested_rate":{"mode":"vbr","average_kbps":5000,"peak_kbps":10000,"buffer_kbits":10000,"driver_readback":false}
+                });
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{MAGIC}{reply}");
+                let _ = out.flush();
+            }
             VideoRequest::EncodeOpen(open) => {
                 self.slots = open.slots;
                 self.held = None;
@@ -309,12 +436,23 @@ impl Fake {
                     codec_config: "AQID".into(),
                     delay: 1,
                     reorder: Some(0),
-                    hardware: self.is("vt_quality"),
+                    hardware: self.is("vt_quality") || self.is("vt_single") || self.is("vt_sparse"),
                     vt_quality_permille: open.vt_quality_permille,
                 });
             }
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, planes),
             VideoRequest::EncodeSurface { job, frame, slot, layout } => self.surface(job, frame, slot, layout),
+            VideoRequest::SurfacePatch { job, frame, slot, previous, spans } => {
+                assert!(self.is("patch"));
+                let (index, mut bytes) = self.held.clone().unwrap();
+                assert_eq!((previous, frame), (index, index + 1));
+                let input = self.slots[slot as usize].input;
+                for [lo, hi] in spans {
+                    let region = Region { offset: input.offset + u64::from(lo), len: u64::from(hi - lo) };
+                    bytes[lo as usize..hi as usize].copy_from_slice(&self.read_input(region).unwrap());
+                }
+                self.answer(job, frame, slot, bytes);
+            }
             VideoRequest::RepeatSurface { job, frame, slot, previous } => {
                 let (index, bytes) = self.held.clone().expect("expected a retained picture");
                 assert_eq!(index, previous);
@@ -428,6 +566,40 @@ fn expected(frame: u8) -> Vec<u8> {
     vec![0, 0, 0, 4, frame, 10 + frame, 20 + frame, 30 + frame]
 }
 
+fn vt_single_slot(h: &mut VideoHelper) -> Result<bool, VideoError> {
+    let p = EncodeParams { device: "vt:0".into(), ..params() };
+    // The stand-in reports delay one regardless of the launch estimate.
+    // One slot, two drain outputs. Even one byte less must close the job.
+    let budget = u64::from(WIDTH * HEIGHT * 3 / 2) + (3 << 20);
+    if !matches!(h.open_encoder_bounded(&p, budget - 1), Err(VideoError::Job { code: ErrorCode::Unsupported, .. })) {
+        return Ok(false);
+    }
+    let job = h.open_encoder_bounded(&p, budget)?.job;
+    vt_delayed_packets(h, job)
+}
+
+fn vt_capped_pair(h: &mut VideoHelper) -> Result<bool, VideoError> {
+    let point = serde_json::from_value(serde_json::json!({
+        "codec":"h264", "profile":"high", "bit_depth":8, "width":WIDTH, "height":HEIGHT,
+        "rate":[30,1], "keyint":30, "vt_quality_permille":825, "max_kbps":8, "bitrate_kbps":0, "fallback_kbps":5000
+    }))
+    .map_err(|e| VideoError::Request(e.to_string()))?;
+    // Room for the aligned pair and even the largest supported VT queue,
+    // but far less than a single ordinary 1 MiB output slot.
+    let job = h.open_vt_encoder_bounded(&point, 40_000)?.job;
+    vt_delayed_packets(h, job)
+}
+
+fn vt_delayed_packets(h: &mut VideoHelper, job: u64) -> Result<bool, VideoError> {
+    for frame in 0..6 {
+        let (y, u, v) = picture(frame);
+        h.submit(job, &Picture { y: &y, u: &u, v: &v })?;
+    }
+    let packets = h.finish(job)?;
+    Ok(packets.len() == 6
+        && packets.iter().enumerate().all(|(i, p)| p.pts == i as i64 && p.dts == p.pts && p.key == (i == 0) && p.data == expected(i as u8)))
+}
+
 fn bounded_jobs(h: &mut VideoHelper) -> Result<bool, VideoError> {
     // An unaligned input, two output slots and another two outputs for a delay of one.
     let p = EncodeParams { width: 130, height: 66, ..params() };
@@ -497,6 +669,87 @@ fn main10_job(h: &mut VideoHelper) -> Result<bool, VideoError> {
     }
     let packets = h.finish(job)?;
     Ok(packets.len() == expected.len() && packets.iter().zip(expected).enumerate().all(|(i, (packet, bytes))| packet.pts == i as i64 && packet.data == bytes))
+}
+
+const SPARSE_PIXELS: usize = 1024 * 768;
+
+fn sparse_frame(frame: usize) -> Vec<u8> {
+    let mut picture = vec![128; SPARSE_PIXELS * 3 / 2];
+    picture[..SPARSE_PIXELS].fill(16 + (frame % 2) as u8);
+    picture[frame * 47_127] = 210;
+    picture[SPARSE_PIXELS + frame * 24_037] = 72;
+    picture
+}
+
+fn sparse_vt(exe: &Path) -> Result<bool, VideoError> {
+    blocklist::clear();
+    let mut cmd = command(exe, "vt_sparse");
+    cmd.env("EFFECTCRAFT_VT_SPARSE_INPUT", "1");
+    let mut h = VideoHelper::start_with(cmd, options(5_000)).map_err(VideoError::Helper)?;
+    let p = EncodeParams { device: "videotoolbox:0".into(), width: 1024, height: 768, ..params() };
+    let job = h.open_encoder_bounded(&p, 8 << 20)?.job;
+    for frame in 0..8 {
+        match frame {
+            3 => {
+                if !h.repeat_surface(job)? {
+                    return Ok(false);
+                }
+            }
+            4 => {
+                let data = vec![93; SPARSE_PIXELS];
+                let chroma = &data[..SPARSE_PIXELS / 4];
+                h.submit(job, &Picture { y: &data, u: chroma, v: chroma })?;
+            }
+            _ => h.submit_surface(job, &sparse_frame(frame))?,
+        }
+    }
+    let packets = h.finish(job)?;
+    let written = h.backpressure(job).and_then(|line| line.split_once("host input ")?.1.split_whitespace().next()?.parse::<usize>().ok());
+    Ok(written.is_some_and(|n| n > 0 && n < 7 * SPARSE_PIXELS * 3 / 2)
+        && packets.len() == 8
+        && packets.iter().enumerate().all(|(i, p)| {
+            let marker = match i {
+                3 => 2,
+                4 => 93,
+                _ => i as u8,
+            };
+            p.pts == i as i64 && p.dts == p.pts && p.data.last() == Some(&marker)
+        }))
+}
+
+// The fake withholds each even reply until the odd request arrives.
+// Neither alternating slot contains a trustworthy complete predecessor.
+fn patched_surfaces(h: &mut VideoHelper) -> Result<bool, VideoError> {
+    let p = EncodeParams { device: "qsv".into(), width: 256, height: 128, ..params() };
+    let job = h.open_encoder_bounded(&p, 8 << 20)?.job;
+    let y = (p.width * p.height) as usize;
+    let base = vec![16; y * 3 / 2];
+    let mut pulse = base.clone();
+    pulse[0] ^= 64;
+    pulse[y + 1] ^= 128;
+    let dense = vec![222; base.len()];
+    let mut tail = dense.clone();
+    *tail.last_mut().unwrap() ^= 1;
+    h.submit_surface(job, &base)?;
+    if !h.supports_surface_patch(job) || h.submit_surface_changes(job, 1, &base, &pulse)?.is_some() {
+        return Ok(false);
+    }
+    for (previous, before, after) in [(0, &base, &pulse), (1, &pulse, &pulse), (2, &pulse, &base)] {
+        let Some(written) = h.submit_surface_changes(job, previous, before, after)? else { return Ok(false) };
+        if (written == 0) != (before == after) || written >= base.len() as u64 {
+            return Ok(false);
+        }
+    }
+    if h.submit_surface_changes(job, 3, &base, &dense)?.is_some() {
+        return Ok(false);
+    }
+    h.submit_surface(job, &dense)?;
+    if h.submit_surface_changes(job, 4, &dense, &tail)?.is_none() {
+        return Ok(false);
+    }
+    let expected = [&base, &pulse, &pulse, &base, &dense, &tail];
+    let output = h.finish(job)?;
+    Ok(output.len() == expected.len() && output.iter().zip(expected).enumerate().all(|(i, (p, data))| p.pts == i as i64 && &p.data == data))
 }
 
 fn mixed_surfaces(h: &mut VideoHelper, ten: bool) -> Result<bool, VideoError> {
@@ -794,10 +1047,53 @@ fn check_probe_refusals(exe: &Path) -> bool {
     all
 }
 
+fn check_retired_slots(exe: &Path) -> bool {
+    blocklist::clear();
+    let slots = 2 * (u64::from(WIDTH * HEIGHT) * 3 / 2 + (1 << 20));
+    let run = |scenario: &str, budget| -> Result<Vec<EncodedPacket>, VideoError> {
+        let mut cmd = command(exe, scenario);
+        cmd.env_remove("EFFECTCRAFT_NVENC_TRIAL");
+        let mut h = named(cmd)?;
+        let p = EncodeParams { device: "nvenc".into(), ..params() };
+        let job = h.open_encoder_bounded(&p, budget)?.job;
+        // Leave packets queued until finish. The flush can overwrite a
+        // packet region, so frame replies must remain independently owned.
+        for frame in 0..6 {
+            let (y, u, v) = picture(frame);
+            h.submit(job, &Picture { y: &y, u: &u, v: &v })?;
+        }
+        h.finish(job)
+    };
+    let legacy = run("drain_legacy", slots + (2 << 20));
+    let reused = run("drain_reuse", slots);
+    let mut all = check(
+        "video: reusing retired slots preserves all packets including the delayed tail",
+        matches!(&legacy, Ok(packets) if packets.len() == 6) && reused == legacy,
+        (&legacy, &reused),
+    );
+    let extended = run("drain_extend", 3 << 20);
+    let short = run("drain_extend", (3 << 20) - 1);
+    all &= check(
+        "video: a larger drain uses its last reserved byte and refuses a short budget before input",
+        extended.is_ok() && extended == legacy && matches!(short, Err(VideoError::Job { code: ErrorCode::Unsupported, .. })),
+        (&extended, &short),
+    );
+    for scenario in ["drain_legacy", "drain_wrong_len", "drain_stale_probe", "drain_changed_delay"] {
+        let result = run(scenario, slots);
+        all &= check(
+            "video: only a matching live drain receipt can avoid separate flush space",
+            matches!(result, Err(VideoError::Job { code: ErrorCode::Unsupported, .. })),
+            (scenario, &result),
+        );
+    }
+    all
+}
+
 pub fn run_checks(exe: &Path) -> bool {
     let mut all = check_probe_isolation(exe);
     all &= check_malformed_probes(exe);
     all &= check_probe_refusals(exe);
+    all &= check_retired_slots(exe);
 
     // A job: more frames than fit in flight, so the helper's pace sets ours.
     let mut h = start(exe, "ok", 20_000).ok();
@@ -810,8 +1106,16 @@ pub fn run_checks(exe: &Path) -> bool {
     all &= check("video: opened gives the codec config and the delay", matches!(opened, Some(Ok((c, 1))) if c == [1, 2, 3]), "");
     drop(h);
 
+    let sparse = sparse_vt(exe);
+    all &= check("video: VT writes fewer bytes and preserves paired slots across repeat, planar and drain", matches!(sparse, Ok(true)), &sparse);
+
     let bounded = start(exe, "bounded", 5_000).map(|mut h| bounded_jobs(&mut h));
     all &= check("video: the exchange budget includes alignment and delayed output, and a refusal closes the job", matches!(bounded, Ok(Ok(true))), &bounded);
+
+    let single = start(exe, "vt_single", 5_000).map(|mut h| vt_single_slot(&mut h));
+    all &= check("video: one VT slot preserves ordered bytes and reserves the complete live drain", matches!(single, Ok(Ok(true))), &single);
+    let capped = start(exe, "vt_capped", 5_000).map(|mut h| vt_capped_pair(&mut h));
+    all &= check("video: a capped VT pair preserves packets and exact quality receipts under a small budget", matches!(capped, Ok(Ok(true))), &capped);
 
     let main10 = start(exe, "main10", 5_000).map(|mut h| main10_job(&mut h));
     all &= check("video: bounded Main10 preserves every Y, U and V word through slot reuse and drain", matches!(main10, Ok(Ok(true))), &main10);
@@ -824,6 +1128,8 @@ pub fn run_checks(exe: &Path) -> bool {
         let result = start(exe, scenario, 5_000).map(|mut h| mixed_surfaces(&mut h, scenario == "p010le"));
         all &= check(&format!("video: mixed {scenario} and planar frames preserve bytes and order through flush"), matches!(result, Ok(Ok(true))), &result);
     }
+    let patch = start(exe, "patch", 5_000).map(|mut h| patched_surfaces(&mut h));
+    all &= check("video: sparse two-slot updates survive a pulse, repeat, full replacement and drain", matches!(patch, Ok(Ok(true))), &patch);
     let refusal = start(exe, "surface_refused", 5_000).map(|mut h| surface_refusal(&mut h));
     all &= check("video: a surface refusal ends the correct job and leaves the helper usable", matches!(refusal, Ok(Ok(true))), &refusal);
 

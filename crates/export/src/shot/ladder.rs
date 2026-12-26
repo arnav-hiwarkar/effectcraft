@@ -33,7 +33,7 @@ impl Setting {
 /// measured against the source at display resolution, in presentation order.
 pub type ErrorFrame = [u32; 3];
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Trial {
     pub setting: Setting,
     pub bytes: u64,
