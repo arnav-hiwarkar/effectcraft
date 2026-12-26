@@ -1123,7 +1123,7 @@ impl MovieAudio {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((audio @ Audio::Pending, track)) = self.track.as_mut() {
             let worker = self.worker.as_ref().ok_or_else(|| enc("Missing pending AAC worker"))?;
-            let (encoder, packets, elapsed) = worker.receive()?;
+            let aac_worker::Done { encoder, packets, elapsed } = worker.receive()?;
             _job.audio_work(elapsed);
             *audio = Audio::Aac(encoder);
             write_audio(_job, _mux, *track, &packets)?;

@@ -15,10 +15,10 @@ struct Work {
     pcm: Vec<f32>,
 }
 
-struct Done {
-    encoder: Box<Encoder>,
-    packets: Vec<AudioSample>,
-    elapsed: Duration,
+pub(super) struct Done {
+    pub encoder: Box<Encoder>,
+    pub packets: Vec<AudioSample>,
+    pub elapsed: Duration,
 }
 
 pub(super) struct Worker {
@@ -54,9 +54,10 @@ impl Worker {
         self.tx.as_ref().ok_or_else(|| enc("AAC worker closed"))?.send(Work { encoder, pcm }).map_err(|_| enc("AAC worker stopped before submission"))
     }
 
-    pub(super) fn receive(&self) -> Result<(Box<Encoder>, Vec<AudioSample>, Duration)> {
-        let Done { encoder, packets, elapsed } = self.rx.recv().map_err(|_| enc("AAC worker stopped before returning packets"))?;
-        Ok((encoder, packets, elapsed))
+    pub(super) fn receive(&self) -> Result<Done> {
+        let done = self.rx.recv().map_err(|_| enc("AAC worker stopped before returning packets"))?;
+        log::debug!(target: "effectcraft_export::aac_worker", "Received {} AAC packets in {:?}", done.packets.len(), done.elapsed);
+        Ok(done)
     }
 }
 
@@ -85,7 +86,7 @@ mod tests {
             i += count;
             worker.submit(parallel, pcm.clone()).unwrap();
             let expected = encode_aac(&mut serial, &pcm, 1);
-            let (encoder, packets, _) = worker.receive().unwrap();
+            let Done { encoder, packets, .. } = worker.receive().unwrap();
             assert_eq!(packets, expected);
             parallel = encoder;
         }
