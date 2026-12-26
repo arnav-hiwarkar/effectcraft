@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use effectcraft_engine::project::render_queue::{RenderSettings, TimeSpan};
 use effectcraft_engine::project::{BitDepth, ItemId, ItemKind, LayerSource, Project, Renderer};
@@ -73,7 +73,7 @@ impl Scene {
                 LayerSource::Solid { item } => matches!(project.item(*item).map(|i| &i.kind), Some(ItemKind::Solid(_))),
                 _ => false,
             };
-            if !generated || layer.props.any_prop(&mut |p| p.has_expression()) || layer.effects().is_some_and(|fx| fx.groups().next().is_some()) {
+            if !generated || layer.props.any_prop(&mut |p| p.expr.is_some()) || layer.effects().is_some_and(|fx| fx.groups().next().is_some()) {
                 return Err(io::Error::other("only shape, solid and null layers without expressions or effects are supported"));
             }
         }
@@ -118,11 +118,16 @@ impl Sequence<'_> {
         Ok(())
     }
 
-    fn finish(self, scene: &Scene, started: Instant) -> io::Result<Value> {
+    fn finish(self, scene: &Scene, started: Instant, peer: Option<&Peer<'_>>) -> io::Result<Value> {
         if self.hashes.iter().any(Option::is_none) {
             return Err(io::Error::other("incomplete sequence"));
         }
         let report = json!({
+            "mode": if peer.is_some() { "host" } else { "local" },
+            "workerFrames": peer.map_or(0, |p| p.accepted),
+            "workerProbeUs": peer.and_then(|p| p.remote_us),
+            "hostProbeUs": peer.map(|p| p.local_us),
+            "fallback": peer.and_then(|p| p.fallback.as_deref()),
             "frames": scene.frames, "width": scene.width, "height": scene.height,
             "fps": [scene.rate.num, scene.rate.den], "elapsedMs": started.elapsed().as_millis(),
         });
@@ -133,14 +138,273 @@ impl Sequence<'_> {
     }
 }
 
-pub(super) fn run(args: &Args) -> io::Result<Value> {
+// Rendezvous over a private, operator-authenticated mount. The digest pins the job
+// out of band. Anyone with access to the share can impersonate a participant.
+const PROFILE: &str = concat!("generated-png-v1/", env!("CARGO_PKG_VERSION"));
+const MAX_PACKET: usize = 2048;
+const MAX_LEASE: usize = 24;
+const IDLE: Duration = Duration::from_secs(30);
+const HARD: Duration = Duration::from_secs(180);
+
+struct Job<'a> {
+    dir: &'a Path,
+    pin: String,
+}
+
+fn packet(dir: &Path, name: &str, body: Value) -> io::Result<()> {
+    publish(dir, name, body.to_string().as_bytes())
+}
+
+fn receive(dir: &Path, name: &str) -> io::Result<Option<Value>> {
+    let path = dir.join(name);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let bytes = read_file(&path, MAX_PACKET)?;
+    serde_json::from_slice(&bytes).map(Some).map_err(io::Error::other)
+}
+
+fn check_pin(bytes: &[u8], expected: &str) -> io::Result<()> {
+    if sha256::hex(bytes) != expected {
+        return Err(io::Error::other("farm digest mismatch"));
+    }
+    Ok(())
+}
+
+impl<'a> Job<'a> {
+    fn create(dir: &'a Path, scene: &Scene, bundle: &[u8]) -> io::Result<Self> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
+        let manifest = json!({
+            "profile": PROFILE, "comp": scene.id.0, "projectSha256": sha256::hex(bundle),
+            "run": format!("{}-{}", now.as_nanos(), std::process::id())
+        })
+        .to_string();
+        fs::create_dir(dir)?;
+        publish(dir, "project.ecproj", bundle)?;
+        publish(dir, "job.json", manifest.as_bytes())?;
+        let pin = sha256::hex(manifest.as_bytes());
+        note!("farm-host pairing digest (send separately to the trusted worker): {pin}");
+        Ok(Self { dir, pin })
+    }
+
+    fn join(dir: &'a Path, pin: &str) -> io::Result<(Self, Scene)> {
+        let manifest = read_file(&dir.join("job.json"), MAX_PACKET)?;
+        check_pin(&manifest, pin)?;
+        let job: Value = serde_json::from_slice(&manifest).map_err(io::Error::other)?;
+        if job["profile"] != PROFILE || dir.join("stop").try_exists()? {
+            return Err(io::Error::other("incompatible or closed farm job"));
+        }
+        let id = job["comp"].as_u64().ok_or_else(|| io::Error::other("invalid farm composition"))?;
+        let bundle = read_file(&dir.join("project.ecproj"), MAX_PROJECT)?;
+        check_pin(&bundle, job["projectSha256"].as_str().unwrap_or_default())?;
+        let scene = Scene::open(&bundle, ItemId(id))?;
+        fs::create_dir(dir.join("worker"))?;
+        Ok((Self { dir, pin: pin.to_owned() }, scene))
+    }
+
+    fn stop(&self) {
+        if let Err(e) = publish(self.dir, "stop", b"") {
+            note!("farm-host could not signal worker shutdown: {e}");
+        }
+    }
+
+    fn stopped(&self) -> io::Result<bool> {
+        self.dir.join("stop").try_exists()
+    }
+
+    fn work(&self, scene: &Scene) -> io::Result<Value> {
+        let start = Instant::now();
+        let digest = scene.render(0)?.digest;
+        let us = start.elapsed().as_micros().max(1);
+        packet(self.dir, "ready", json!([self.pin, digest, us]))?;
+        let mut end = scene.frames;
+        let mut waiting = Instant::now();
+        while !self.stopped()? {
+            let Some(lease) = receive(self.dir, &format!("lease-{end}"))? else {
+                if waiting.elapsed() >= HARD {
+                    return Err(io::Error::other("farm host idle timeout"));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            let begin = lease_start(&lease, &self.pin, end)?;
+            for index in (begin..end).rev() {
+                if self.stopped()? {
+                    break;
+                }
+                let frame = scene.render(index)?;
+                if self.stopped()? {
+                    break;
+                }
+                publish(self.dir, &format!("data-{index}"), &frame.png)?;
+                packet(self.dir, &format!("done-{index}"), json!([self.pin, end, index, frame.digest]))?;
+            }
+            if self.stopped()? {
+                break;
+            }
+            end = begin;
+            waiting = Instant::now();
+        }
+        Ok(json!({"worker": "stopped", "probeUs": us}))
+    }
+}
+
+// Descending, non-overlapping ranges. The exclusive end doubles as a generation
+// number. Neither side ever accepts a retry under the same lease.
+fn lease_start(lease: &Value, pin: &str, end: usize) -> io::Result<usize> {
+    let begin = lease[2].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+    if begin == 0 || begin >= end || end - begin > MAX_LEASE || *lease != json!([pin, end, begin]) {
+        return Err(io::Error::other("invalid farm lease"));
+    }
+    Ok(begin)
+}
+
+struct Lease {
+    begin: usize,
+    end: usize,
+    issued: Instant,
+    progress: Instant,
+    sample: String,
+}
+
+impl Lease {
+    fn live(&self, now: Instant) -> io::Result<()> {
+        if now.duration_since(self.progress) >= IDLE || now.duration_since(self.issued) >= HARD {
+            return Err(io::Error::other("farm lease expired"));
+        }
+        Ok(())
+    }
+
+    fn read(&self, job: &Job<'_>, scene: &Scene, index: usize) -> io::Result<Option<Frame>> {
+        self.live(Instant::now())?;
+        let Some(receipt) = receive(job.dir, &format!("done-{index}"))? else {
+            return Ok(None);
+        };
+        let limit = scene.width as usize * scene.height as usize * 5 + 65536;
+        let png = read_file(&job.dir.join(format!("data-{index}")), limit)?;
+        let digest = sha256::hex(&png);
+        if receipt != json!([job.pin, self.end, index, digest]) || (index == self.end - 1 && digest != self.sample) {
+            return Err(io::Error::other("farm receipt or reference frame mismatch"));
+        }
+        self.live(Instant::now())?;
+        Ok(Some(Frame { png, digest }))
+    }
+}
+
+struct Peer<'a> {
+    job: Job<'a>,
+    probe: String,
+    local_us: u128,
+    remote_us: Option<u64>,
+    lease: Option<Lease>,
+    accepted: usize,
+    fallback: Option<String>,
+}
+
+impl Drop for Peer<'_> {
+    fn drop(&mut self) {
+        if self.fallback.is_none() {
+            self.job.stop();
+        }
+    }
+}
+
+impl Peer<'_> {
+    fn offer(&mut self, scene: &Scene, next: usize, end: usize) -> io::Result<()> {
+        if end - next < 4 {
+            return Ok(());
+        }
+        let remote = match self.remote_us {
+            Some(us) => us,
+            None => {
+                let Some(ready) = receive(self.job.dir, "ready")? else {
+                    return Ok(());
+                };
+                let us = ready[2].as_u64().unwrap_or_default();
+                if us == 0 || ready != json!([self.job.pin, self.probe, us]) {
+                    return Err(io::Error::other("farm worker failed first-frame probe"));
+                }
+                self.remote_us = Some(us);
+                us
+            }
+        };
+        let share = (end - next) as u128 * self.local_us / (self.local_us + u128::from(remote));
+        let count = share.clamp(2, MAX_LEASE as u128) as usize;
+        let begin = end - count;
+        let issued = Instant::now();
+        packet(self.job.dir, &format!("lease-{end}"), json!([self.job.pin, end, begin]))?;
+        // Render the first returned frame independently, in parallel with the worker.
+        let sample = scene.render(end - 1)?.digest;
+        self.lease = Some(Lease { begin, end, issued, progress: issued, sample });
+        Ok(())
+    }
+
+    fn poll(&mut self, scene: &Scene, next: usize, end: usize) -> io::Result<Option<Frame>> {
+        if self.lease.is_none() {
+            self.offer(scene, next, end)?;
+        }
+        let Some(lease) = &mut self.lease else {
+            return Ok(None);
+        };
+        let index = end - 1;
+        let Some(frame) = lease.read(&self.job, scene, index)? else {
+            return Ok(None);
+        };
+        lease.progress = Instant::now();
+        if index == lease.begin {
+            self.lease = None;
+        }
+        // The host owns a verified buffer now. Keep the shared spool small.
+        let _ = fs::remove_file(self.job.dir.join(format!("data-{index}")));
+        Ok(Some(frame))
+    }
+}
+
+// The host consumes a prefix and verifies a descending suffix. If it catches up
+// with the worker, race the remaining frames locally instead of blocking on it.
+fn export(scene: &Scene, sequence: &mut Sequence<'_>, peer: &mut Peer<'_>) -> io::Result<()> {
+    let (mut next, mut end) = (1, scene.frames);
+    while next < end {
+        if peer.fallback.is_none() {
+            match peer.poll(scene, next, end) {
+                Ok(Some(frame)) => {
+                    end -= 1;
+                    sequence.write(end, frame)?;
+                    peer.accepted += 1;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    note!("farm-host finishing locally: {error}");
+                    peer.fallback = Some(error.to_string());
+                    peer.job.stop();
+                }
+            }
+        }
+        sequence.write(next, scene.render(next)?)?;
+        next += 1;
+    }
+    Ok(())
+}
+
+pub(super) fn run(cmd: &str, args: &Args) -> io::Result<Value> {
     let started = Instant::now();
     for (key, _) in &args.opts {
         if !matches!(key.as_str(), "--project" | "--comp" | "--out" | "--json") || args.opts(key).len() > 1 {
             return Err(io::Error::other(format!("unsupported or repeated option {key}")));
         }
     }
-    if !args.pos.is_empty() {
+    if cmd == "farm-worker" {
+        let [dir, pin] = args.pos.as_slice() else {
+            return Err(io::Error::other("expected JOB_DIR and pairing digest"));
+        };
+        if args.project.is_some() || args.opts.iter().any(|(key, _)| key != "--json") {
+            return Err(io::Error::other("farm-worker only accepts --json"));
+        }
+        let (job, scene) = Job::join(Path::new(dir), pin)?;
+        return job.work(&scene);
+    }
+    if args.pos.len() != usize::from(cmd == "farm-host") {
         return Err(io::Error::other("unexpected positional arguments"));
     }
     let project = args.project.as_deref().ok_or_else(|| io::Error::other("missing project"))?;
@@ -150,8 +414,26 @@ pub(super) fn run(args: &Args) -> io::Result<Value> {
     let scene = Scene::open(&bundle, ItemId(id))?;
     fs::create_dir(out)?;
     let mut sequence = Sequence { out, hashes: vec![None; scene.frames] };
-    for index in 0..scene.frames {
-        sequence.write(index, scene.render(index)?)?;
+    if let Some(dir) = args.pos.first() {
+        let job = Job::create(Path::new(dir), &scene, &bundle)?;
+        let start = Instant::now();
+        let first = scene.render(0).inspect_err(|_| job.stop())?;
+        let mut peer = Peer {
+            job,
+            probe: first.digest.clone(),
+            local_us: start.elapsed().as_micros().max(1),
+            remote_us: None,
+            lease: None,
+            accepted: 0,
+            fallback: None,
+        };
+        sequence.write(0, first)?;
+        export(&scene, &mut sequence, &mut peer)?;
+        sequence.finish(&scene, started, Some(&peer))
+    } else {
+        for index in 0..scene.frames {
+            sequence.write(index, scene.render(index)?)?;
+        }
+        sequence.finish(&scene, started, None)
     }
-    sequence.finish(&scene, started)
 }
