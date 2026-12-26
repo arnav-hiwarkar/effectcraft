@@ -743,7 +743,7 @@ impl<'a> Renderer<'a> {
             // (a stencil's transparent pixels act on the canvas too)
             if finite
                 && !layer.blend_mode.is_stencil()
-                && let Some(crop) = self.isolated_crop(size, &pl, buf, 1.0)
+                && let Some(crop) = self.isolated_crop(size, &pl, buf, 1.0, None)
             {
                 self.blend_matted_crop(ctx, layer, matte, crop, canvas, opacity);
                 return footprint;
@@ -953,30 +953,44 @@ impl<'a> Renderer<'a> {
     }
 
     /// What [`Self::place_changed`] draws on transparent black in Normal mode, and its origin.
-    fn isolated_crop(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32) -> Option<(Image, u32, u32)> {
+    fn isolated_crop(
+        &self,
+        size: (u32, u32),
+        pl: &Placement,
+        buf: &Buf,
+        opacity: f32,
+        window: Option<color::PxRect>,
+    ) -> Option<(Image, u32, u32)> {
         if pl.matrices.len() != 1 {
-            // A shutter's weighted sum is blended after it, once.
-            let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
+            // The same consumer reads each shutter sample. Keep the full
+            // sample count as the denominator, even for clipped-away poses.
+            let sum = WarpOpts { sampling: pl.sampling, clip: window.map(|r| r.to_rect()), ..Default::default() };
             let (acc, x, y) = WarpSource::new(&buf.img).isolated(size, &pl.matrices, &sum)?;
             let mut img = Image::new(acc.width, acc.height);
             img.blend_from(&acc, BlendMode::Normal, opacity, 0);
             return Some((img, x, y));
         }
-        let opts = WarpOpts { sampling: pl.sampling, opacity, clip: self.clip.map(|c| c.to_rect()), ..Default::default() };
+        let clip = match (window, self.clip) {
+            (Some(a), Some(b)) => Some(a.intersect(b)),
+            (a, b) => a.or(b),
+        };
+        let opts = WarpOpts { sampling: pl.sampling, opacity, clip: clip.map(|c| c.to_rect()), ..Default::default() };
         WarpSource::new(&buf.img).isolated(size, &pl.matrices, &opts)
     }
 
     /// [`Self::apply_track_matte`] on a layer drawn alone at an origin of a canvas of `size`.
-    /// Keep the two landings independent. The matte may extend beyond the layer,
-    /// and an inverted matte still acts where its own picture is transparent.
+    /// Clip only the matte's destination. The layer stays intact so an
+    /// inverted matte still acts wherever its own picture is transparent.
     fn matte_crop(&self, ctx: &EvalCtx, (m, kind): (&Layer, MatteKind), crop: (Image, u32, u32), size: (u32, u32)) -> (Image, u32, u32) {
         let (mut iso, mut x, mut y) = crop;
+        let area = color::PxRect { x0: x, y0: y, x1: x.saturating_add(iso.width), y1: y.saturating_add(iso.height) };
         let (matte, mx, my, drawn) = if m.is_active_at(ctx.time)
             && let Some(buf) = self.layer_buf(ctx, m)
         {
             let mo = ctx.opacity(m) as f32;
             let pl = self.placement(ctx, m, &buf);
-            if let Some((img, left, top)) = self.isolated_crop(size, &pl, &buf, mo) {
+            let window = matte_window(size, area, &pl, &buf, mo);
+            if let Some((img, left, top)) = self.isolated_crop(size, &pl, &buf, mo, window) {
                 (img, left, top, None)
             } else {
                 let mut img = Image::new(size.0, size.1);
@@ -986,7 +1000,7 @@ impl<'a> Renderer<'a> {
         } else {
             (Image::new(0, 0), 0, 0, None)
         };
-        let bounds = [x.saturating_sub(mx), y.saturating_sub(my), (x + iso.width).saturating_sub(mx), (y + iso.height).saturating_sub(my)];
+        let bounds = [x.saturating_sub(mx), y.saturating_sub(my), area.x1.saturating_sub(mx), area.y1.saturating_sub(my)];
         if !matte_bounds_safe(&matte, drawn, bounds) {
             // A nonfinite matte can change even transparent pixels outside the
             // crop. Restore them without evaluating the layer or matte twice.
@@ -1086,7 +1100,7 @@ impl<'a> Renderer<'a> {
         if layer.blend_mode.is_stencil() {
             return Some(whole());
         }
-        let Some(crop) = self.isolated_crop(size, &placement, &foot, 1.0) else { return Some(whole().trimmed()) };
+        let Some(crop) = self.isolated_crop(size, &placement, &foot, 1.0, None) else { return Some(whole().trimmed()) };
         let matte = layer.track_matte.and_then(|tm| ctx.comp.layer(tm.layer).filter(|m| m.id != layer.id).map(|m| (m, tm.kind)));
         let (image, x, y) = match matte {
             Some(matte) => self.matte_crop(ctx, matte, crop, size),
@@ -1634,6 +1648,28 @@ fn apply_matte_pixel(p: &mut [f32; 4], q: [f32; 4], kind: MatteKind) {
     for c in p.iter_mut() {
         *c *= k;
     }
+}
+
+/// A matte is pointwise *after* the warp. Use the consumer's pixel edges
+/// directly, leaving all filter taps, mip levels and row origins unchanged.
+/// A small or heavily minified matte is cheaper to place independently than
+/// to inspect the source for nonfinite values.
+pub(super) fn matte_window(size: (u32, u32), area: color::PxRect, pl: &Placement, buf: &Buf, opacity: f32) -> Option<color::PxRect> {
+    let pixels = |r: color::PxRect| u64::from(r.x1 - r.x0) * u64::from(r.y1 - r.y0);
+    if !area.within(size.0, size.1) || !(0.0..=1.0).contains(&opacity) || pl.matrices.iter().any(|m| !m.is_affine()) {
+        return None;
+    }
+    let landing = pixels(checked_landing(pl, buf, size)?);
+    if landing == 0 || pixels(area) > landing / 4 || (buf.img.data.len() as u64).div_ceil(2) > landing {
+        return None;
+    }
+    // Finite alone is insufficient: e.g. a difference between opposite
+    // f32 extremes overflows in bilerp. Leave ample headroom for box sums,
+    // 16 cubic taps, weighted shutter accumulation and conversion to luma.
+    let bounded = |p: &effectcraft_raster::Px| p.iter().all(|v| v.abs() <= 65536.0);
+    let data = &buf.img.data;
+    let safe = if data.len() < 16384 { data.iter().all(bounded) } else { data.par_chunks(4096).all(|chunk| chunk.iter().all(bounded)) };
+    safe.then_some(area)
 }
 
 /// A NaN matte factor turns even transparent black into NaNs. Check the matte's

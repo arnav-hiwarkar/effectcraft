@@ -580,3 +580,63 @@ fn odd_rotated_landings_cover_every_drawn_pixel_without_filling_offscreen_shutte
         assert_eq!(bounds(vec![m]), crate::color::PxRect { x0: 0, y0: 0, x1: w, y1: h });
     }
 }
+
+#[test]
+fn a_rotating_matte_clipped_to_an_odd_card_matches_a_full_canvas() {
+    let (mut p, cid, mut comp) = setup();
+    let (w, h) = (201, 101);
+    (comp.width, comp.height) = (w, h);
+    let mut matte = solid(&mut p, &comp, [0.2, 0.91, 0.6], 55, 27);
+    matte.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([-380.0, 380.0, 100.0]);
+    matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.5, 50.5, 0.0]);
+    matte.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(79.0);
+    matte.props.prop_mut("transform/rotation").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Scalar(-90.0)), Keyframe::new(Tick::from_seconds_f64(1.0), Value::Scalar(150.0))];
+    matte.switches.motion_blur = true;
+    let mut card = solid(&mut p, &comp, [0.93, 0.24, 0.72], 19, 13);
+    card.props.prop_mut("transform/position").unwrap().value = Value::Vec3([76.25, 94.5, 0.0]);
+    card.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(17.0);
+    comp.enable_motion_blur = true;
+    comp.layers.extend([matte, card]);
+    *p.comp_mut(cid).unwrap() = comp;
+    let mut backdrop = crate::Image::new(w, h);
+    for (i, px) in backdrop.data.iter_mut().enumerate() {
+        let a = (i % 1024) as f32 / 1023.0;
+        *px = [a * 0.3, a * 0.5, a * 0.7, a];
+    }
+    for motion_blur in [false, true] {
+        let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur, ..Default::default() });
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+        let m = &ctx.comp.layers[0];
+        let buf = r.layer_buf(&ctx, m).unwrap();
+        let pl = r.placement(&ctx, m, &buf);
+        assert_eq!(pl.matrices.len() > 1, motion_blur);
+        let area = crate::color::PxRect { x0: 63, y0: 83, x1: 90, y1: h };
+        let window = |buf: &crate::Buf| crate::layers::matte_window((w, h), area, &pl, buf, 0.79);
+        assert_eq!(window(&buf), Some(area));
+        let mut unsafe_matte = (*buf).clone();
+        for v in [f32::NAN, f32::INFINITY, f32::MAX] {
+            unsafe_matte.img.data[0][0] = v;
+            assert!(window(&unsafe_matte).is_none());
+        }
+        let mut layer = ctx.comp.layers[1].clone();
+        for kind in [MatteKind::Alpha, MatteKind::LumaInverted] {
+            layer.track_matte = Some(TrackMatte { layer: m.id, kind });
+            for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve] {
+                layer.blend_mode = mode;
+                let mut actual = backdrop.clone();
+                let mut full = backdrop.clone();
+                let mut iso = crate::Image::new(w, h);
+                let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+                r.place(&ctx, &layer, &st.body, &mut iso, BlendMode::Normal, 1.0);
+                r.composite_iso(&ctx, &layer, iso, &mut full, ctx.opacity(&layer) as f32);
+                r.draw_layer(&ctx, &layer, &mut actual, false);
+                assert_ne!(full.data, backdrop.data);
+                assert!(
+                    actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
+                    "{mode:?}, {kind:?}, shutter {motion_blur}"
+                );
+            }
+        }
+    }
+}
