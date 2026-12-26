@@ -148,6 +148,19 @@ fn draw_comp<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, canvas: &mut 
     draw_layers(e, r, ctx, canvas, |_, _, _| false)
 }
 
+/// The first of the `visible` layers that is not hidden by one above it. Footage hides those below
+/// only with its picture at hand, from which it is then drawn.
+fn first_seen(r: &Renderer, ctx: &EvalCtx, visible: &[&Layer], size: (u32, u32)) -> usize {
+    let solid = r.covered_below(ctx, visible, size);
+    let above = &visible[solid..];
+    // (with linear blending the layer is drawn from another picture than the one looked at here)
+    let footage = if r.pipe().to_blend().is_some() { 0 } else { r.covered_by_footage(ctx, above, size, true) };
+    let read = |l: &Layer| movie_levels(r, ctx, l).is_some() || picture(r, ctx, l).is_some_and(|p| !p.img.is_empty());
+    let first = if footage > 0 && above.get(footage).is_some_and(|l| read(l)) { solid + footage } else { solid };
+    r.read_hidden(ctx, &visible[..first]);
+    first
+}
+
 fn draw_layers<'a>(
     e: &mut Enc,
     r: &Renderer<'a>,
@@ -157,7 +170,7 @@ fn draw_layers<'a>(
 ) -> Option<()> {
     let visible = r.visible_layers(ctx);
     let levels = r.pipe().levels;
-    let mut i = 0;
+    let mut i = first_seen(r, ctx, &visible, (canvas.width, canvas.height));
     while i < visible.len() {
         // A device that ran out of memory (or was lost) on an earlier layer fails every later
         // one: give the frame back to the CPU now instead of drawing the rest of the comp.
@@ -314,7 +327,7 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
         return Some(());
     }
     let opacity = r.layer_opacity(ctx, layer);
-    if opacity <= 0.0 {
+    if opacity <= 0.0 || r.out_of_sight(ctx, layer, (canvas.width, canvas.height)) {
         return Some(());
     }
     if r.paired_effect_motion(ctx, layer) {

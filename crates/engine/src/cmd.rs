@@ -283,10 +283,26 @@ pub fn builtin_preset_list() -> Vec<(String, String, String)> {
     anim_presets::preset_names()
 }
 
+type CommandIndex = OnceLock<std::collections::HashMap<&'static str, usize>>;
+
 pub fn find(id: &str) -> Option<&'static CommandSpec> {
     // Every command execution looks its spec up: index the ~2,000 ids once.
-    static INDEX: OnceLock<std::collections::HashMap<&'static str, usize>> = OnceLock::new();
-    let index = INDEX.get_or_init(|| {
+    static INDEX: CommandIndex = OnceLock::new();
+    lookup(id, &INDEX)
+}
+
+fn lookup(id: &str, index: &CommandIndex) -> Option<&'static CommandSpec> {
+    if let Some(ready) = index.get() {
+        return ready.get(id).map(|&i| &command_specs()[i]);
+    }
+    // A headless render can open the project and drain the queue without ever
+    // needing the editor registry. Share the declarations with specs() so both
+    // paths run exactly the same commands through Session::execute.
+    static RENDER: [CommandSpec; 4] = [file::OPEN, file::OPEN_DEMO, render_queue::ADD, render_queue::RENDER];
+    if let Some(spec) = RENDER.iter().find(|spec| spec.id == id) {
+        return Some(spec);
+    }
+    let index = index.get_or_init(|| {
         let mut m = std::collections::HashMap::new();
         for (i, c) in command_specs().iter().enumerate() {
             m.entry(c.id).or_insert(i);
@@ -305,4 +321,18 @@ pub fn text_presets() -> Vec<(String, String)> {
 /// Built-in animation presets (Effects & Presets ▸ * Animation Presets): (id, name, category).
 pub fn animation_presets() -> Vec<(String, String, String)> {
     commands::builtin_preset_list()
+}
+
+#[test]
+fn a_render_can_finish_before_the_editor_index_is_needed() {
+    // A private index makes this independent of other tests running commands.
+    let index = CommandIndex::new();
+    for id in ["file.open", "file.openDemoProject", "renderQueue.add", "renderQueue.render"] {
+        assert!(lookup(id, &index).is_some());
+    }
+    assert!(index.get().is_none());
+    assert!(lookup("file.save", &index).is_some());
+    assert!(index.get().is_some());
+    assert!(lookup("renderQueue.render", &index).is_some());
+    assert!(lookup("renderQueue.unknown", &index).is_none());
 }
