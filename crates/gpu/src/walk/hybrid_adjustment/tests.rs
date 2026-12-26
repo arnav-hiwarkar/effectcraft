@@ -240,3 +240,49 @@ fn full_white_adjustment_uses_only_positive_matte_landings() {
         }
     }
 }
+
+#[test]
+fn packed_alpha_matches_texture_mix_and_accounts_for_odd_rows() {
+    let Some(g) = gpu() else { return };
+    let mut enc = Enc::new(&g.ctx);
+    for (w, h) in [(1, 1), (3, 1), (1, 17), (37, 23)] {
+        let mut mask = pattern(8, w, h);
+        for (i, p) in mask.data.iter_mut().enumerate() {
+            p[3] = [0.375, -0.25, 1.25, 0.0, 1.0][i % 5];
+        }
+        let before = g.ctx.transfer_stats();
+        let alpha = upload_alpha(&enc, mask.clone()).unwrap();
+        let after = g.ctx.transfer_stats();
+        assert_eq!(after.uploads - before.uploads, 1);
+        assert_eq!(after.upload_bytes - before.upload_bytes, u64::from((w * h * 4).max(16)));
+        let texture = g.ctx.upload_image(&mask).unwrap();
+        let canvas = g.ctx.upload_image(&Image::filled(w, h, [0.25, 0.125, 0.5, 0.75])).unwrap();
+        // Dyadic inputs isolate row addressing from rounding-boundary flips.
+        let mut foreground = Image::filled(w, h, [0.25, 0.5, 0.0, 0.5]);
+        if h > 1 {
+            foreground.set(0, h - 1, [0.0; 4]);
+        }
+        let adjusted = g.ctx.upload_image(&foreground).unwrap();
+        for mode in [BlendMode::Normal, BlendMode::Screen] {
+            let opacity = 0.625;
+            let reference = if mode == BlendMode::Normal {
+                ops::adjust_mix(&mut enc, &canvas, &adjusted, &texture, opacity)
+            } else {
+                let iso = ops::matte(&mut enc, &adjusted, &texture, MatteKind::Alpha);
+                ops::blend_full(&mut enc, &canvas, &iso, mode, opacity, 0, None)
+            };
+            for levels in [None, Some(255.0), Some(32768.0)] {
+                let expected = match levels {
+                    Some(v) => ops::quantize(&mut enc, &reference, v),
+                    None => reference.clone(),
+                };
+                let patch = mix(&mut enc, &canvas, &adjusted, &alpha, mode, opacity, levels);
+                assert_eq!(patch.levels, levels);
+                let expected = enc.download(&expected).unwrap();
+                let actual = enc.download(&patch).unwrap();
+                let d = diff(&expected, &actual, 1e-6);
+                assert_eq!(d.over, 0, "{w}x{h} {mode:?} {levels:?}, worst {:?}", d.worst);
+            }
+        }
+    }
+}

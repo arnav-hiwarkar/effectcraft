@@ -44,11 +44,11 @@ impl Renderer<'_> {
             x1: covered.x1.saturating_add(reach).min(size.0),
             y1: covered.y1.saturating_add(reach).min(size.1),
         };
-        // The hybrid path uploads a fresh RGBA32F mask. Keep that transfer
-        // under 8 MiB and leave large sweeps on resident device placement.
+        // Limit the trimmed host image to 8 MiB and its packed f32
+        // coverage upload to 2 MiB. Leave large sweeps on the device.
         let pixels = u64::from(input.x1 - input.x0) * u64::from(input.y1 - input.y0);
         if pixels > u64::from(size.0) * u64::from(size.1) / 2 || matte.image.data.len() > 512 * 1024 {
-            return Err("input exceeds half the canvas or coverage upload exceeds 8 MiB");
+            return Err("input exceeds half the canvas or coverage upload exceeds 2 MiB");
         }
         Ok((matte.image, covered, input))
     }
