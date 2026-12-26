@@ -30,6 +30,9 @@ impl Draw {
 pub(crate) struct Frame {
     stack: Vec<Draw>,
     image: GpuImage,
+    // Cumulative bounds back to a few recent canvases. The movie pool may
+    // return its slots in a different order from the rendering submissions.
+    changes: Vec<(Weak<Frame>, [u32; 4])>,
     #[cfg(test)]
     groups: usize,
     #[cfg(test)]
@@ -37,6 +40,23 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
+    pub(crate) fn changed_since(&self, prior: &Weak<Self>) -> Option<[u32; 4]> {
+        self.changes.iter().find(|(frame, _)| frame.ptr_eq(prior)).map(|(_, bounds)| *bounds)
+    }
+
+    // Half-open pixel bounds. Only a sparse copy establishes ancestry.
+    // A full redraw breaks the chain, even if some layers matched.
+    fn changes_from(old: &Arc<Self>, ids: &[usize], cols: u32) -> Vec<(Weak<Self>, [u32; 4])> {
+        let mut bounds = [u32::MAX, u32::MAX, 0, 0];
+        for &id in ids {
+            let (x, y) = (id as u32 % cols * SIDE, id as u32 / cols * SIDE);
+            bounds = union(bounds, [x, y, x + SIDE, y + SIDE]);
+        }
+        let mut changes = vec![(Arc::downgrade(old), bounds)];
+        changes.extend(old.changes.iter().take(2).map(|(frame, rect)| (frame.clone(), union(bounds, *rect))));
+        changes
+    }
+
     /// A packer can reuse our proof only if it consumes the very same
     /// texture. Colour transforms and HDR readback replace that texture.
     /// A different worker may already have displaced a hold from history.
@@ -47,6 +67,10 @@ impl Frame {
         };
         (frame.image.texture == canvas.texture).then_some(frame)
     }
+}
+
+fn union(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
 }
 
 const SIDE: u32 = 16;
@@ -245,6 +269,7 @@ pub(crate) fn draw<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (
     let routing = if can_tile && stack.len() > 2 { routes(cols, stack.len(), &current, patch.as_ref().map(|(_, ids)| ids.as_slice())) } else { None };
     let tiled = can_tile && (routing.is_some() || patch.is_some()) && e.g.has_kernel("warp_tiles");
     let groups = if tiled { count } else { total };
+    let changes = patch.as_ref().filter(|_| tiled).map_or_else(Vec::new, |(old, ids)| Frame::changes_from(old, ids, cols));
     #[cfg(test)]
     let warps = routing.as_ref().filter(|_| tiled).map_or(groups as usize * stack.len(), |route| route.warps);
     let mut canvas = e.zeros(w, h);
@@ -282,6 +307,7 @@ pub(crate) fn draw<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (
     canvas.escape();
     e.damage = Some(Arc::new(Frame {
         stack,
+        changes,
         image: canvas.clone(),
         #[cfg(test)]
         groups: groups as usize,

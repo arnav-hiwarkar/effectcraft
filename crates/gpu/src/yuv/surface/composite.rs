@@ -1,26 +1,28 @@
-//! Consume a final pixel-aligned Normal layer in the surface packer. This
+//! Consume a final translated Normal layer in the 4:2:0 packer. This
 //! removes the intermediate RGBA32F write and read, even with a complex
 //! backdrop. Keep the ordinary walk available on every admission failure.
 
 use effectcraft_color::BlendMode;
 use effectcraft_effects::Buf;
 use effectcraft_project::{ItemId, Layer, LayerSource, Quality};
+use effectcraft_raster::yuv::Codes420;
 use effectcraft_raster::{Image, Sampling};
 use effectcraft_render::{EvalCtx, Placement, Renderer, styles};
 use effectcraft_time::Tick;
 
 use crate::context::{Enc, GpuImage, init_resource};
 use crate::walk;
-use crate::yuv::{Composite, MovieInput, YuvPipe};
+use crate::yuv::{Composite, Conversion, MovieInput, YuvPipe};
 
 pub(in crate::yuv) struct CompositePipe {
+    semiplanar: bool,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
 }
 
 impl YuvPipe {
-    fn composite_pipe(&self, device: &wgpu::Device) -> Option<&CompositePipe> {
-        self.composite
+    fn composite_pipe(&self, device: &wgpu::Device, semiplanar: bool) -> Option<&CompositePipe> {
+        self.composite[usize::from(semiplanar)]
             .get_or_init(|| {
                 init_resource(device, "surface composite", || {
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -59,11 +61,14 @@ impl YuvPipe {
                         label: Some("surface composite"),
                         layout: Some(&bindings),
                         module: &module,
-                        entry_point: Some("yuv420"),
-                        compilation_options: wgpu::PipelineCompilationOptions { constants: &[("SEMIPLANAR", 1.0)], ..Default::default() },
+                        entry_point: Some("composite420"),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &[("SEMIPLANAR", if semiplanar { 1.0 } else { 0.0 })],
+                            ..Default::default()
+                        },
                         cache: None,
                     });
-                    CompositePipe { layout, pipeline }
+                    CompositePipe { semiplanar, layout, pipeline }
                 })
                 .map_err(|err| log::warn!(target: "effectcraft_gpu", "surface composite unavailable: {err}"))
                 .ok()
@@ -72,17 +77,44 @@ impl YuvPipe {
     }
 }
 
-pub(super) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: ItemId, t: Tick, size: (u32, u32)) -> Option<MovieInput> {
+/// The planar encoder still accepts odd sizes and mean-colour chroma.
+/// Those need edge replication or a different averaging rule, so leave
+/// them on the original renderer before attempting to fetch a layer.
+pub(in crate::yuv) fn planar(
+    e: &mut Enc,
+    pipe: &YuvPipe,
+    r: &Renderer,
+    comp: ItemId,
+    t: Tick,
+    (w, h): (u32, u32),
+    conversion: Conversion,
+) -> Option<MovieInput> {
+    let codes = conversion.output().codes;
+    let columns = if codes == Codes420::Ten { 32 } else { 64 };
+    if !w.is_multiple_of(2)
+        || !h.is_multiple_of(2)
+        || codes == Codes420::EightMean
+        || w.div_ceil(columns) > e.g.device.limits().max_compute_workgroups_per_dimension
+    {
+        return walk::render(e, r, comp, t).map(MovieInput::from);
+    }
+    render(e, pipe, r, comp, t, (w, h), false)
+}
+
+pub(super) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: ItemId, t: Tick, size: (u32, u32), semiplanar: bool) -> Option<MovieInput> {
     let mut tail = None;
-    let mut canvas = walk::render_with_tail(e, r, comp, t, |e, ctx, layer| {
-        tail = prepare(e, r, ctx, layer);
+    let mut canvas = walk::render_with_tail(e, r, comp, t, |e, ctx, layer, first| {
+        tail = prepare(e, r, ctx, layer).map(|draw| (draw, first));
         tail.is_some()
     })?;
-    let Some((at, src, opacity)) = tail else { return Some(canvas.into()) };
+    let Some(((at, src, opacity), clear)) = tail else { return Some(canvas.into()) };
     let levels = r.pipe().levels;
-    let composite = origin(&at, &src, size).and_then(|xy| pipe.composite_pipe(&e.g.device)?.bind(e, &src, size, xy, opacity.min(1.0), levels));
+    let composite = origin(&at, &src, size).and_then(|origin| {
+        let layer = LayerInput { origin, opacity: opacity.min(1.0), levels, clear };
+        pipe.composite_pipe(&e.g.device, semiplanar)?.bind(e, &src, size, layer)
+    });
     if composite.is_none() {
-        // A fractional transform or unavailable pipeline must not cause
+        // An unsupported transform or unavailable pipeline must not cause
         // another frame request, upload or layer render.
         canvas = walk::place_uploaded(e, &canvas, &src, &at, BlendMode::Normal, opacity, levels);
         if let Some(levels) = levels {
@@ -130,14 +162,15 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<(P
     Some((at, src, opacity))
 }
 
-fn origin(at: &Placement, src: &GpuImage, size: (u32, u32)) -> Option<[i32; 2]> {
+fn origin(at: &Placement, src: &GpuImage, size: (u32, u32)) -> Option<[f32; 2]> {
     let [m] = at.matrices.as_slice() else { return None };
     let [[a, b, x], [c, d, y], last] = m.0;
     if matches!(at.sampling, Sampling::Bicubic)
         || [a, b, c, d] != [1.0, 0.0, 0.0, 1.0]
         || last != [0.0, 0.0, 1.0]
-        || x.fract() != 0.0
-        || y.fract() != 0.0
+        || !x.is_finite()
+        || !y.is_finite()
+        || (!matches!(at.sampling, Sampling::Bilinear) && (x.fract() != 0.0 || y.fract() != 0.0))
         || x >= f64::from(size.0)
         || y >= f64::from(size.1)
         || x <= -f64::from(src.width)
@@ -145,16 +178,38 @@ fn origin(at: &Placement, src: &GpuImage, size: (u32, u32)) -> Option<[i32; 2]> 
     {
         return None;
     }
-    Some([x as i32, y as i32])
+    // Match the precision of the inverse translation uploaded by warp_plan.
+    Some([x as f32, y as f32])
+}
+
+struct LayerInput {
+    origin: [f32; 2],
+    opacity: f32,
+    levels: Option<f32>,
+    clear: bool,
 }
 
 impl CompositePipe {
-    fn bind(&self, e: &Enc, src: &GpuImage, size: (u32, u32), [x, y]: [i32; 2], opacity: f32, levels: Option<f32>) -> Option<Composite> {
+    fn bind(&self, e: &Enc, src: &GpuImage, size: (u32, u32), layer: LayerInput) -> Option<Composite> {
+        let LayerInput { origin: [x, y], opacity, levels, clear } = layer;
         let extent = src.texture.size();
         if (extent.width, extent.height) != (src.width, src.height) {
             return None;
         }
-        let params = [x as u32, y as u32, opacity.to_bits(), levels.unwrap_or(0.0).to_bits(), levels.map_or(0.0, |l| 1.0 / l).to_bits(), 0, 0, 0];
+        // Each fractional axis extends the footprint by one pixel and
+        // requires two taps. Aligned axes need no interpolation.
+        let dx = u32::from(x.fract() != 0.0);
+        let dy = u32::from(y.fract() != 0.0);
+        let params = [
+            x.to_bits(),
+            y.to_bits(),
+            opacity.to_bits(),
+            levels.unwrap_or(0.0).to_bits(),
+            levels.map_or(0.0, |l| 1.0 / l).to_bits(),
+            u32::from(clear),
+            dx,
+            dy,
+        ];
         let uniform = e.g.buffer_init(Some("surface layer"), bytemuck::cast_slice(&params), wgpu::BufferUsages::UNIFORM);
         e.uses(src);
         let view = src.texture.create_view(&Default::default());
@@ -166,12 +221,14 @@ impl CompositePipe {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
             ],
         });
-        let span = |start: i32, len: u32, bound: u32| {
-            let start = i64::from(start);
-            (i64::from(bound).min(start + i64::from(len)) - start.max(0)).max(0) as u64
+        let span = |start: f32, len: u32, bound: u32| {
+            let end = start.ceil() as i64 + i64::from(len);
+            (i64::from(bound).min(end) - (start.floor() as i64).max(0)).max(0) as u64
         };
-        let loads = span(x, src.width, size.0) * span(y, src.height, size.1);
-        Some(Composite { pipeline: self.pipeline.clone(), group, loads })
+        let backdrop = if clear { 0 } else { u64::from(size.0) * u64::from(size.1) };
+        let taps = u64::from((1 + dx) * (1 + dy));
+        let loads = backdrop + taps * span(x, src.width, size.0) * span(y, src.height, size.1);
+        Some(Composite { semiplanar: self.semiplanar, pipeline: self.pipeline.clone(), group, loads })
     }
 }
 
@@ -205,47 +262,162 @@ mod tests {
         let pipe = g.yuv_pipe().unwrap();
         let pipeline = pipe.surface_pipeline(&g.device, None).unwrap();
         let bg = [0.21, 0.67, 0.45];
-        for (depth, format, w) in
-            [(BitDepth::Bpc8, Format::Nv12 { dither: false }, 68), (BitDepth::Bpc16, Format::Nv12 { dither: true }, 68), (BitDepth::Bpc32, Format::P010Le, 66)]
-        {
+        for (depth, format, w, backdrop) in [
+            (BitDepth::Bpc8, Format::Nv12 { dither: false }, 68, true),
+            (BitDepth::Bpc16, Format::Nv12 { dither: true }, 68, true),
+            (BitDepth::Bpc32, Format::P010Le, 66, true),
+            (BitDepth::Bpc32, Format::P010Le, 3840, true),
+            (BitDepth::Bpc32, Format::P010Le, 3840, false),
+            (BitDepth::Bpc8, Format::Nv12 { dither: false }, 68, false),
+        ] {
             let mut s = Scene::new(depth);
             s.comp.width = w;
             s.comp.height = 34;
             *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
-            let mut card = s.solid([0.17, 0.39, 0.52], w, 34);
-            set(&mut card, "transform/opacity", Value::Scalar(43.0));
-            s.push(card);
+            if backdrop {
+                let mut card = s.solid([0.17, 0.39, 0.52], w, 34);
+                set(&mut card, "transform/opacity", Value::Scalar(43.0));
+                s.push(card);
+            }
             let mut top = s.footage(40, 24);
             set(&mut top, "transform/opacity", Value::Scalar(73.0));
             s.push(top);
-            for (x, admitted) in [(13.0, true), (58.0, true), (30.25, false)] {
-                set(&mut s.p.comp_mut(s.cid).unwrap().layers[0], "transform/position", v3(x, 24.0));
+            // The 40x24 layer is anchored at (20, 12). Count the visible
+            // filter footprint, including transparent taps at either edge.
+            for (x, y, taps) in [
+                (13.0, 24.0, Some(33 * 22_u64)),
+                (f64::from(w) - 8.0, 24.0, Some(28 * 22)),
+                (30.25, 24.0, Some(41 * 22 * 2)),
+                (13.0, 24.25, Some(33 * 22 * 2)),
+                (1.25, 24.25, Some(22 * 22 * 4)),
+                (f64::from(w) - 1.25, 24.25, Some(22 * 22 * 4)),
+                (30.25, 24.0, None),
+            ] {
+                let layer = &mut s.p.comp_mut(s.cid).unwrap().layers[0];
+                layer.switches.sampling = if taps.is_some() { effectcraft_project::Sampling::Bilinear } else { effectcraft_project::Sampling::Bicubic };
+                set(layer, "transform/position", v3(x, y));
                 let source = Counted::default();
                 let mut r = Renderer::new(&s.p, &source, RenderOpts { backend: Backend::Gpu, ..opts() });
                 r.accel = Some(gpu);
-                let pack = |fuse| {
+                let pack = |fuse: bool| {
                     // Exercise the same shader on adapters without direct mapping.
-                    let packing = Packing { target: Target::Staged, pipeline, resize: None };
+                    let packing = Packing { target: Target::StagedSurface, pipeline, resize: None };
                     let pending = start_for(&mut Enc::new(g), pipe, (w, 34), bg, conversion(format), packing, |e| {
                         if fuse {
-                            let input = render(e, pipe, &r, s.cid, Tick::ZERO, (w, 34))?;
-                            assert_eq!(input.composite.is_some(), admitted, "{depth:?} at {x}");
+                            let input = render(e, pipe, &r, s.cid, Tick::ZERO, (w, 34), true)?;
+                            assert_eq!(input.composite.is_some(), taps.is_some(), "{depth:?} at {x},{y}");
                             Some(input)
                         } else {
                             walk::render(e, &r, s.cid, Tick::ZERO).map(MovieInput::from)
                         }
                     })
                     .unwrap();
-                    let n = pending.layout.surface_bytes().unwrap() as usize;
-                    g.read_queued(pending.map, |view| Ok(view[..n].to_vec())).unwrap()
+                    pending.lease(format).unwrap().bytes().to_vec()
                 };
                 let expected = pack(false);
                 let requests = source.0.swap(0, Ordering::Relaxed);
+                let before = g.packed_movie_traffic();
                 let got = pack(true);
-                assert_eq!(source.0.load(Ordering::Relaxed), requests, "repeated source read at {x}");
-                assert_eq!(got, expected, "{depth:?} at {x}");
+                let reads = g.packed_movie_traffic().texture_reads - before.texture_reads;
+                if let Some(taps) = taps {
+                    let full = 16 * u64::from(w) * 34;
+                    assert!(if backdrop { reads > full } else { reads < full });
+                    assert_eq!(reads, 16 * taps + if backdrop { full } else { 0 }, "{depth:?} at {x},{y}");
+                }
+                assert_eq!(source.0.load(Ordering::Relaxed), requests, "repeated source read at {x},{y}");
+                assert_eq!(got, expected, "{depth:?} at {x},{y}");
             }
         }
+    }
+
+    #[test]
+    fn planar_fusion_matches_two_pass_words_including_row_padding() {
+        use effectcraft_raster::yuv::Yuv420;
+
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let bg = [0.17, 0.41, 0.83];
+        // Exercise a partial luma word, a partial chroma word, a full
+        // workgroup and both odd-axis fallbacks on translucent footage.
+        for (w, h, pan) in [(66, 18, false), (70, 18, false), (70, 18, true), (128, 32, false), (67, 18, false), (68, 17, false)] {
+            let mut s = Scene::new(BitDepth::Bpc32);
+            s.comp.width = w;
+            s.comp.height = h;
+            *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+            let mut top = s.footage(w, h);
+            if pan {
+                set(&mut top, "transform/position", v3(34.3, 9.6));
+            }
+            s.push(top);
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(gpu);
+            for mode in [
+                Conversion::Rgb8(Yuv420 { codes: Codes420::Eight, dither: true }),
+                Conversion::Rgb8(Codes420::Ten.into()),
+                Conversion::Main10,
+                Conversion::Rgb8(Codes420::EightMean.into()),
+            ] {
+                let pack = |fuse: bool| {
+                    let pending = crate::yuv::start(&mut Enc::new(g), pipe, (w, h), bg, mode, |e| {
+                        if !fuse {
+                            return walk::render(e, &r, s.cid, Tick::ZERO).map(MovieInput::from);
+                        }
+                        let input = planar(e, pipe, &r, s.cid, Tick::ZERO, (w, h), mode)?;
+                        let admitted = w.is_multiple_of(2) && h.is_multiple_of(2) && mode.output().codes != Codes420::EightMean;
+                        assert_eq!(input.composite.is_some(), admitted);
+                        Some(input)
+                    })
+                    .unwrap();
+                    // Compare storage before the reader strips padding.
+                    pending.finish_with(|view, _| Ok(view.to_vec())).unwrap()
+                };
+                let expected = pack(false);
+                assert_eq!(pack(true), expected, "{w}x{h} {:?}", mode.output());
+            }
+        }
+    }
+
+    #[test]
+    fn alternating_main10_and_p010_changes_layout_on_the_same_storage() {
+        use effectcraft_raster::yuv::Frame420;
+
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        pipe.trim();
+        let surface = pipe.surface_pipeline(&g.device, None).unwrap();
+        let mut s = Scene::new(BitDepth::Bpc32);
+        let size = (128, 32);
+        s.comp.width = size.0;
+        s.comp.height = size.1;
+        *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+        let top = s.footage(size.0, size.1);
+        s.push(top);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(gpu);
+        let pack = |uv: bool| {
+            let (target, pipeline) = if uv { (Target::StagedSurface, surface) } else { (Target::Staged, &pipe.pipe) };
+            let packing = Packing { target, pipeline, resize: None };
+            start_for(&mut Enc::new(g), pipe, size, [0.11, 0.25, 0.74], Conversion::Main10, packing, |e| {
+                let input = render(e, pipe, &r, s.cid, Tick::ZERO, size, uv)?;
+                assert!(input.composite.is_some());
+                Some(input)
+            })
+            .unwrap()
+        };
+        let first = pack(false);
+        let storage = first.buffers.output.storage.clone();
+        let planes = first.finish().unwrap();
+        let Frame420::Bits10(p) = &planes else { panic!("expected Main10") };
+        let interleaved = p.u.iter().zip(&p.v).flat_map(|(u, v)| [u, v]);
+        let expected: Vec<_> = p.y.iter().chain(interleaved).flat_map(|&code| (code << 6).to_le_bytes()).collect();
+        let next = pack(true);
+        assert_eq!(next.buffers.output.storage, storage);
+        assert_eq!(next.lease(Format::P010Le).unwrap().bytes(), expected);
+        let last = pack(false);
+        assert_eq!(last.buffers.output.storage, storage);
+        assert_eq!(last.finish().unwrap(), planes);
     }
 
     #[test]
@@ -256,11 +428,13 @@ mod tests {
         let pipeline = pipe.surface_pipeline(&g.device, None).unwrap();
         for format in [Format::Nv12 { dither: false }, Format::P010Le] {
             for size in [(67, 34), (68, 33), (1, 1), (3840, 2159)] {
-                let packing = Packing { target: Target::Surface, pipeline, resize: None };
-                let pending = start_for(&mut Enc::new(g), pipe, size, [0.0; 3], conversion(format), packing, |_| -> Option<MovieInput> {
-                    panic!("odd surface reached the compositor")
-                });
-                assert!(pending.is_none());
+                for target in [Target::Surface, Target::StagedSurface] {
+                    let packing = Packing { target, pipeline, resize: None };
+                    let pending = start_for(&mut Enc::new(g), pipe, size, [0.0; 3], conversion(format), packing, |_| -> Option<MovieInput> {
+                        panic!("odd surface reached the compositor")
+                    });
+                    assert!(pending.is_none());
+                }
             }
         }
     }

@@ -271,6 +271,12 @@ impl VideoEncoder for Hevc<'_> {
         let covered = self.bits == 8 || (self.bits == 10 && depth == BitDepth::Bpc8);
         (covered && matches!(cfg.rate, craft_video::hevc::RateControl::ConstantQp(_))).then_some(cfg.keyint)
     }
+    fn shorten_unstarted(&mut self, end: u64) -> bool {
+        // Only the optional picture cache depends on the movie length.
+        // Resolve it before selecting Main10 shared input for this run.
+        self.gop = GopCache::new(self.enc.config(), end);
+        true
+    }
     fn single_gop(&mut self, keyint: u64) {
         // The cache interval comes from the effective encoder configuration.
         if self.gop.as_ref().is_some_and(|cache| cache.interval == keyint) {
@@ -375,8 +381,8 @@ impl Av1 {
 
     pub(crate) fn for_job(job: &crate::Cx<'_>, w: u32, h: u32, rate: FrameRate, codes: Codes) -> Result<Self> {
         let mut av1 = Self::new(w, h, rate, job.output, codes)?;
-        if job.av1_holds() {
-            av1.hold = hold::Hold::new(&av1.enc, job.options.cache_budget);
+        if let Some(displays) = job.av1_holds() {
+            av1.hold = hold::Hold::new(&av1.enc, job.options.cache_budget, Arc::clone(displays));
         }
         Ok(av1)
     }
@@ -387,6 +393,10 @@ impl Av1 {
 }
 
 impl VideoEncoder for Av1 {
+    fn shorten_unstarted(&mut self, _end: u64) -> bool {
+        // Neither the encoder nor its hold policy takes a run length.
+        true
+    }
     fn webm_private(&self) -> Option<Vec<u8>> {
         Some(self.av1c())
     }
@@ -402,13 +412,21 @@ impl VideoEncoder for Av1 {
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
         self.encode_with_priors(pixels, index, None)
     }
-    fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
-        let frame = pixels.planes(self.bits, self.w, self.h)?;
-        if let Some(hold) = &mut self.hold
-            && let Some(packet) = hold.display(&mut self.enc, index, &frame, &self.planes.buf)?
-        {
-            return Ok(vec![packet]);
+    fn encode_shared(&mut self, pixels: &Arc<Pixels>, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
+        let packets = self.encode_with_priors(pixels, index, hints)?;
+        if let Some(hold) = &mut self.hold {
+            hold.bind(pixels);
         }
+        Ok(packets)
+    }
+    fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
+        let frame = match &mut self.hold {
+            Some(hold) => match hold.decide(&mut self.enc, index, pixels, &self.planes.buf)? {
+                hold::Decision::Display(packet) => return Ok(vec![packet]),
+                hold::Decision::Encode(frame) => frame,
+            },
+            None => pixels.planes(self.bits, self.w, self.h)?,
+        };
         let w = self.w as usize;
         let shared = hints.and_then(|h| h.shared(pixels, index, (self.w, self.h)));
         let p = self.planes.prepare(&frame, shared);
@@ -556,6 +574,26 @@ mod tests {
                 assert!(Arc::ptr_eq(&cached[0].input, &cached[1].input));
                 assert!(!Arc::ptr_eq(&cached[i % 3].input, shared), "hit replaced the retained input");
             }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shortening_the_unsubmitted_hevc_run_matches_fresh_main10_sharing() {
+        let mut om = OutputModule::for_format(effectcraft_project::render_queue::OutputFormat::Hevc);
+        om.codec.profile = CodecProfile::Main10;
+        om.codec.rate_control = RateControlMode::Quality;
+        om.keyframe_interval = 3;
+        let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+        let make = |end| Hevc::new(16, 16, FrameRate::new(30, 1), &om, codes, end, None).unwrap();
+        let shares = |encoder: &Hevc<'_>| matches!(encoder.input(BitDepth::Bpc32), Input::Main10 { share_with_gop: true });
+        for end in [3, 7] {
+            let mut initial = make(12);
+            assert!(shares(&initial));
+            assert!(initial.shorten_unstarted(end));
+            let fresh = make(end);
+            assert_eq!(shares(&initial), shares(&fresh));
+            assert_eq!(initial.gop.map(|g| g.end), fresh.gop.map(|g| g.end));
         }
     }
 

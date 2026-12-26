@@ -53,6 +53,8 @@ mod encoded_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod encoded_writer;
 mod entry_files;
+mod preview;
+pub use preview::{PreviewCache, PreviewFrame};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod history;
 #[cfg(not(target_arch = "wasm32"))]
@@ -232,6 +234,8 @@ struct Meta {
 #[derive(Default)]
 pub struct DiskIndex {
     map: HashMap<(Kind, u128), Meta>,
+    // A cold export can decline replay without walking unrelated frame and layer entries.
+    encoded: usize,
     total: u64,
     clock: u64,
 }
@@ -243,6 +247,8 @@ impl DiskIndex {
         let c = self.clock;
         if let Some(old) = self.map.insert((kind, key), Meta { bytes, last_use: c }) {
             self.total -= old.bytes;
+        } else if kind == Kind::Encoded {
+            self.encoded += 1;
         }
         self.total += bytes;
     }
@@ -264,6 +270,9 @@ impl DiskIndex {
     pub fn remove(&mut self, kind: Kind, key: u128) -> Option<u64> {
         let m = self.map.remove(&(kind, key))?;
         self.total -= m.bytes;
+        if kind == Kind::Encoded {
+            self.encoded -= 1;
+        }
         Some(m.bytes)
     }
 
@@ -625,6 +634,8 @@ impl Queue {
 }
 
 pub struct DiskCache {
+    /// An opt-in index of live CPU frames, independent of persistent viewer entries.
+    pub previews: Option<PreviewCache>,
     dir: PathBuf,
     index: Mutex<DiskIndex>,
     max_bytes: AtomicU64,
@@ -1203,6 +1214,7 @@ impl DiskCache {
         let dir = folder.as_ref().join(VERSION);
         std::fs::create_dir_all(&dir)?;
         let dc = Arc::new(DiskCache {
+            previews: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_PREVIEW_SHARE").is_ok_and(|v| v == "1")).then(PreviewCache::default),
             dir,
             index: Mutex::new(DiskIndex::default()),
             max_bytes: AtomicU64::new(max_bytes),
@@ -1459,6 +1471,9 @@ impl DiskCache {
     /// never served from; nothing is written to the folder meanwhile. Pending
     /// [`DiskCache::drop_files`] are done: nothing is left to sweep.
     pub fn clear(&self) -> Purged {
+        if let Some(previews) = &self.previews {
+            previews.clear();
+        }
         let (m, cv) = &*self.queue;
         let mut q = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         q.purges += 1;
@@ -2279,7 +2294,7 @@ impl DiskCache {
 
     /// Avoid deriving every frame key on a cold cache without copying the index.
     pub fn has_encoded(&self) -> bool {
-        self.index.lock().is_ok_and(|index| index.map.keys().any(|(kind, _)| *kind == Kind::Encoded))
+        self.index.lock().is_ok_and(|index| index.encoded != 0)
     }
 
     /// Size hint for scheduling encoded reads. A replacement can change this
@@ -3565,6 +3580,27 @@ mod tests {
         std::fs::rename(&new, &path).unwrap();
         assert_eq!(FileStamp::native(&name), files.files().first().map(|f| f.stamp));
         assert!(!dc.holds_encoded(1) && dc.get_encoded(1).is_none());
+    }
+
+    #[test]
+    fn encoded_count_matches_the_directory_after_replacement_eviction_and_clear() {
+        let mut index = DiskIndex::default();
+        for i in 0..128 {
+            let key = i % 11;
+            index.insert(Kind::Layer, key, 20);
+            index.insert(Kind::Encoded, key, 10);
+            index.insert(Kind::Encoded, key, 13);
+            if i % 3 == 0 {
+                index.remove(Kind::Encoded, (key + 3) % 11);
+            }
+            if i % 7 == 0 {
+                index.evict(180);
+            }
+            if i % 31 == 0 {
+                index.clear();
+            }
+            assert_eq!(index.encoded, index.keys(Kind::Encoded).len());
+        }
     }
 
     #[test]
