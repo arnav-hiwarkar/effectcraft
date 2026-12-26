@@ -1,0 +1,308 @@
+//! Optional Linux hardware reads. One private, seek-independent video fragment per
+//! batch. A failed batch has no effect on the software decoder or its cache.
+mod output;
+mod process;
+
+use std::io::Cursor;
+use std::sync::Arc;
+
+use craft_frame::VideoFrame;
+use craft_media::ByteSource;
+use craft_media::isobmff::{self, Brand, CodecConfig, FragmentedWriter, Mp4File, SampleEntry, Track, TrackConfig, WriteSample, WriterOptions};
+use craft_media_source::{MediaError, Result, cancel::cancelled};
+use effectcraft_time::Tick;
+
+use super::{stats, unescape_rbsp, ISOBMFF_IDENTITY_MATRIX};
+
+const INPUT_LIMIT: usize = 16 << 20;
+const OUTPUT_LIMIT: usize = 384 << 20;
+const WINDOW_LIMIT: usize = 64 << 20;
+const MAX_FRAMES: usize = 120;
+// The private fragment uses one unit per picture. Original timestamps never
+// leave the reader and are restored only after verifying every returned ordinal.
+const CLOCK: u32 = 25;
+
+#[derive(Clone, Copy)]
+enum Codec {
+    Avc,
+    Hevc,
+}
+
+#[derive(Clone, Copy)]
+struct Format {
+    width: u32,
+    height: u32,
+    codec: Codec,
+    ten: bool,
+}
+
+impl Format {
+    fn bytes(self) -> usize {
+        self.width as usize * self.height as usize * 3 / if self.ten { 1 } else { 2 }
+    }
+
+    fn admit(file: &Mp4File, track: &Track) -> Option<Self> {
+        let [entry] = track.entries.as_slice() else { return None };
+        let v = entry.video.as_ref()?;
+        let (width, height) = (u32::from(v.width), u32::from(v.height));
+        if file.fragmented || !track.edits.is_empty() || track.edit_offset != 0 || !regular(track)
+            || track.matrix != ISOBMFF_IDENTITY_MATRIX || (track.width, track.height) != (width, height)
+            || !(2..=4096).contains(&width) || !(2..=2160).contains(&height) || (width | height) & 1 != 0
+            || v.depth == 32 || v.pixel_aspect.is_some_and(|par| par != (1, 1)) || v.clean_aperture.is_some() || v.field_info.is_some()
+            || v.dolby_vision.is_some() || v.mastering_display.is_some() || v.content_light.is_some()
+            || !matches!(v.color.as_ref(), Some(isobmff::ColorInfo::Nclx { primaries: 1, transfer: 1, matrix: 1, full_range: false }))
+        {
+            return None;
+        }
+        let (codec, ten) = match &entry.codec {
+            CodecConfig::Avc(c) if entry.format.0 == *b"avc1" && avc(c, width, height) => (Codec::Avc, false),
+            CodecConfig::Hevc(c) if entry.format.0 == *b"hvc1" => (Codec::Hevc, hevc(c, width, height)?),
+            _ => return None,
+        };
+        Some(Self { width, height, codec, ten })
+    }
+}
+
+fn regular(track: &Track) -> bool {
+    let Some(first) = track.samples.first() else { return false };
+    let step = i64::from(first.duration);
+    track.timescale != 0 && step > 0 && first.is_sync && track.samples.len() <= 1_000_000
+        && track.duration == step as u64 * track.samples.len() as u64
+        && track.samples.iter().enumerate().all(|(i, s)| {
+            s.description_index == 1 && s.duration == first.duration && s.pts == s.dts && s.pts == i as i64 * step && s.size != 0
+        })
+}
+
+// H.273 code 2 delegates that component to the explicit nclx record.
+fn colour(full: bool, codes: [u8; 3]) -> bool {
+    !full && codes.into_iter().all(|code| matches!(code, 1 | 2))
+}
+
+fn avc(c: &isobmff::AvcConfig, w: u32, h: u32) -> bool {
+    use craft_video::h264::decode::params::{Pps, Sps};
+    let ([s], [p], 4) = (c.sps.as_slice(), c.pps.as_slice(), c.length_size) else { return false };
+    if !(2..=4096).contains(&s.len()) || !(2..=4096).contains(&p.len()) || s[0] & 0x9f != 7 || p[0] & 0x9f != 8 {
+        return false;
+    }
+    let Ok(sps) = Sps::parse(&unescape_rbsp(&s[1..])) else { return false };
+    if !matches!(sps.profile_idc, 66 | 77 | 100) || (c.profile, c.compatibility, c.level) != (sps.profile_idc, sps.constraint_flags, sps.level_idc)
+        || !sps.frame_mbs_only || (sps.chroma_format_idc, sps.bit_depth_luma, sps.bit_depth_chroma) != (1, 8, 8)
+        || sps.crop_rect() != (0, 0, w, h) || sps.width() > w.next_multiple_of(16) || sps.height() > h.next_multiple_of(16)
+        || sps.vui.as_ref().is_some_and(|v| !colour(v.full_range, [v.colour_primaries, v.transfer_characteristics, v.matrix_coefficients]))
+    {
+        return false;
+    }
+    let mut sets = vec![None; 32];
+    let Some(slot) = sets.get_mut(sps.id as usize) else { return false };
+    *slot = Some(sps);
+    Pps::parse(&unescape_rbsp(&p[1..]), &sets).is_ok_and(|pps| pps.num_slice_groups == 1)
+}
+
+fn hevc(c: &isobmff::HevcConfig, w: u32, h: u32) -> Option<bool> {
+    use craft_video::hevc::decode::params::{Pps, Sps, Vps};
+    if c.length_size != 4 || c.arrays.len() != 3 || c.arrays.iter().any(|a| {
+        let [n] = a.nalus.as_slice() else { return true };
+        !(3..=4096).contains(&n.len()) || n[0] != a.nal_type << 1 || n[1] != 1
+    }) {
+        return None;
+    }
+    let (v, s, p) = (c.vps(), c.sps(), c.pps());
+    let ([v], [s], [p]) = (v.as_slice(), s.as_slice(), p.as_slice()) else { return None };
+    let info = isobmff::HevcSps::parse(s).ok()?;
+    let depth = match (info.profile_idc, info.bit_depth_luma, info.bit_depth_chroma) {
+        (1, 8, 8) => 8,
+        (2, 10, 10) => 10,
+        _ => return None,
+    };
+    let sps = Sps::parse(&unescape_rbsp(&s[2..])).ok()?;
+    let vps = Vps::parse(&unescape_rbsp(&v[2..])).ok()?;
+    let pps = Pps::parse(&unescape_rbsp(&p[2..])).ok()?;
+    if (c.chroma_format_idc, u32::from(c.bit_depth_luma), u32::from(c.bit_depth_chroma)) != (1, depth, depth)
+        || c.general_profile_idc != sps.ptl.profile_idc || sps.ptl.interlaced_source || info.chroma_format_idc != 1
+        || vps.id != sps.vps_id || pps.sps_id != sps.id || sps.crop_rect() != (0, 0, w, h)
+        || sps.width > w.next_multiple_of(sps.ctb_size()) || sps.height > h.next_multiple_of(sps.ctb_size())
+        || sps.vui.as_ref().is_some_and(|v| v.field_seq || !colour(v.full_range, [v.colour_primaries, v.transfer_characteristics, v.matrix_coefficients]))
+    {
+        return None;
+    }
+    Some(depth == 10)
+}
+
+// One VCL NAL per sample. Exclude configuration changes, auxiliary layers,
+// leading pictures, open GOPs and additional pictures hidden inside one sample.
+fn picture(codec: Codec, mut data: &[u8], sync: bool) -> bool {
+    let mut seen = false;
+    for _ in 0..32 {
+        if data.is_empty() {
+            return seen;
+        }
+        let Some((len, tail)) = data.split_first_chunk::<4>() else { return false };
+        let Some((nal, rest)) = tail.split_at_checked(u32::from_be_bytes(*len) as usize) else { return false };
+        data = rest;
+        if nal.len() < 3 || nal[0] & 0x80 != 0 || nal.windows(3).any(|b| b == [0, 0, 1]) {
+            return false;
+        }
+        match codec {
+            Codec::Avc => match nal[0] & 31 {
+                9 if !seen => continue,
+                5 if sync && nal[0] & 0x60 != 0 => {}
+                1 if !sync => {}
+                _ => return false,
+            },
+            Codec::Hevc if nal[0] & 1 == 0 && nal[1] == 1 => match nal[0] >> 1 {
+                35 if !seen => continue,
+                19 | 20 if sync => {}
+                0 | 1 if !sync => {}
+                _ => return false,
+            },
+            Codec::Hevc => return false,
+        }
+        let first = match codec {
+            Codec::Avc => nal[1],
+            Codec::Hevc => nal[2],
+        };
+        if seen || first & 0x80 == 0 {
+            return false;
+        }
+        seen = true;
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+struct Batch {
+    format: Format,
+    start: usize,
+    target: usize,
+    end: usize,
+}
+
+impl Batch {
+    fn plan(format: Format, track: &Track, target: usize, room: usize, slots: usize) -> Option<Self> {
+        let start = track.sync_sample_before(target);
+        let keep = slots.min(16).min(room.min(WINDOW_LIMIT) / format.bytes());
+        let cap = MAX_FRAMES.min(OUTPUT_LIMIT / format.bytes());
+        let limit = (target + keep).min(start + cap).min(track.samples.len());
+        let mut bytes = 0;
+        let mut end = start;
+        while end < limit {
+            let sample = &track.samples[end];
+            if sample.is_sync != (end == start) || sample.size as usize > INPUT_LIMIT - bytes {
+                break;
+            }
+            bytes += sample.size as usize;
+            end += 1;
+        }
+        (start <= target && target < end).then_some(Self { format, start, target, end })
+    }
+
+    fn fragment(self, file: &Mp4File, source: &dyn ByteSource, index: usize) -> Option<Vec<u8>> {
+        let track = &file.tracks[index];
+        let (w, h) = (self.format.width as u16, self.format.height as u16);
+        let mut entry = match &track.entries.first()?.codec {
+            CodecConfig::Avc(c) => SampleEntry::avc(isobmff::AvcConfig::new(c.sps.clone(), c.pps.clone(), 4), w, h),
+            CodecConfig::Hevc(c) => SampleEntry::hevc(c.clone(), w, h),
+            _ => return None,
+        };
+        entry.video.as_mut()?.color = Some(isobmff::ColorInfo::Nclx { primaries: 1, transfer: 1, matrix: 1, full_range: false });
+        let mut writer = FragmentedWriter::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4));
+        let id = writer.add_track(TrackConfig::new(entry, CLOCK)).ok()?;
+        for i in self.start..self.end {
+            if cancelled() {
+                return None;
+            }
+            let data = file.read_sample(source, index, i).ok()?;
+            let is_sync = i == self.start;
+            if !picture(self.format.codec, &data, is_sync) {
+                return None;
+            }
+            writer.write_sample(id, WriteSample { data: &data, duration: 1, composition_offset: 0, is_sync }).ok()?;
+        }
+        let data = writer.finish().ok()?.into_inner();
+        (data.len() <= INPUT_LIMIT + (1 << 20)).then_some(data)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Route {
+    tried: bool,
+    ready: Option<(Format, process::Install)>,
+    first: usize,
+    frames: Vec<Arc<VideoFrame>>,
+}
+
+impl Route {
+    pub(super) fn clear(&mut self) {
+        stats::evicted(self.frames.len() as u64);
+        self.frames.clear();
+    }
+
+    pub(super) fn frame(
+        &mut self,
+        file: &Mp4File,
+        source: &dyn ByteSource,
+        index: usize,
+        target: usize,
+        room: usize,
+        slots: usize,
+    ) -> Result<Option<Arc<VideoFrame>>> {
+        let track = &file.tracks[index];
+        if !self.tried {
+            self.tried = true;
+            if std::env::var_os("EFFECTCRAFT_HW_DECODE").is_some() {
+                self.ready = Format::admit(file, track).and_then(|f| match process::Install::load() {
+                    Ok(install) => Some((f, install)),
+                    Err(error) => {
+                        log::warn!("media: hardware decode unavailable ({error}), using software");
+                        None
+                    }
+                });
+            }
+        }
+        if self.ready.is_none() {
+            return Ok(None);
+        }
+        if cancelled() {
+            return Err(MediaError::Cancelled);
+        }
+        if let Some(hit) = target.checked_sub(self.first).and_then(|i| self.frames.get(i)) {
+            stats::hit();
+            return Ok(Some(hit.clone()));
+        }
+        self.clear();
+        let Some((format, install)) = &self.ready else { return Ok(None) };
+        let Some(batch) = Batch::plan(*format, track, target, room, slots) else { return Ok(None) };
+        let Some(permit) = process::Permit::acquire() else { return Ok(None) };
+        let Some(input) = batch.fragment(file, source, index) else {
+            if cancelled() {
+                return Err(MediaError::Cancelled);
+            }
+            return Ok(None);
+        };
+        let started = stats::timer();
+        let result = install.decode(batch, input, permit);
+        stats::add_decode_time(started);
+        if cancelled() {
+            return Err(MediaError::Cancelled);
+        }
+        match result {
+            Ok(pictures) => {
+                stats::miss();
+                stats::decoded((batch.end - batch.start) as u64);
+                stats::frames((batch.end - batch.start) as u64);
+                self.first = target;
+                self.frames = pictures.into_iter().zip(&track.samples[target..batch.end]).map(|(mut frame, sample)| {
+                    frame.pts = Tick::from_units(sample.pts, i64::from(track.timescale));
+                    Arc::new(frame)
+                }).collect();
+                log::debug!("media: hardware download verified for {} pictures", self.frames.len());
+                Ok(self.frames.first().cloned())
+            }
+            Err(error) => {
+                log::warn!("media: hardware decode failed ({error}), using software for this source");
+                self.ready = None;
+                Ok(None)
+            }
+        }
+    }
+}
