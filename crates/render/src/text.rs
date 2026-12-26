@@ -1235,22 +1235,34 @@ fn grown_coverage(paths: &[BezPath], mm: &Mat3, w: u32, h: u32, d: f64) -> Mask 
     cov
 }
 
-/// Colour and blur stay live even when the outline mask was reused.
-fn raster_pass(g: &PlacedGlyph, stroke: bool, cov: &Mask, blur_px: [f64; 2]) -> Image {
-    let col = if stroke { g.stroke } else { g.fill };
-    let op = (g.xf.opacity / 100.0).clamp(0.0, 1.0) as f32;
-    let a = col[3] * op;
-    let mut img = Image::new(cov.width, cov.height);
-    for (px, c) in img.data.iter_mut().zip(&cov.data) {
+/// Repaint a cached mask with this frame's ink. Only blur needs a separate RGBA patch.
+/// The caller has already intersected the patch rectangle with the destination.
+fn paint_pass(dst: &mut Image, at: [i64; 2], mode: BlendMode, cov: &Mask, col: [f32; 4], opacity: f64, blur_px: [f64; 2]) {
+    let a = col[3] * (opacity / 100.0).clamp(0.0, 1.0) as f32;
+    let tint = |c: f32| {
         let k = c * a;
-        if k > 0.0 {
-            *px = [col[0] * k, col[1] * k, col[2] * k, k];
+        (k > 0.0).then(|| [col[0] * k, col[1] * k, col[2] * k, k])
+    };
+    if blur_px[0] > 0.05 || blur_px[1] > 0.05 {
+        let mut img = Image::new(cov.width, cov.height);
+        for (px, &c) in img.data.iter_mut().zip(&cov.data) {
+            if let Some(s) = tint(c) {
+                *px = s;
+            }
+        }
+        let blurred = effectcraft_raster::gaussian_blur(&img, blur_px[0] / 2.0, blur_px[1] / 2.0, false);
+        blit(dst, &blurred, at, mode);
+        return;
+    }
+    let width = cov.width as usize;
+    for (y, row) in cov.data.chunks_exact(width).enumerate() {
+        let start = (at[1] as usize + y) * dst.width as usize + at[0] as usize;
+        for (d, &c) in dst.data[start..start + width].iter_mut().zip(row) {
+            if let Some(s) = tint(c) {
+                *d = effectcraft_color::blend_pixel(mode, *d, s, 0.5);
+            }
         }
     }
-    if blur_px[0] > 0.05 || blur_px[1] > 0.05 {
-        img = effectcraft_raster::gaussian_blur(&img, blur_px[0] / 2.0, blur_px[1] / 2.0, false);
-    }
-    img
 }
 
 fn blit(dst: &mut Image, src: &Image, at: [i64; 2], mode: BlendMode) {
@@ -1354,8 +1366,9 @@ fn draw_glyphs(geom: &TextGeom, img: &mut Image, to_px: &Mat3, s: f64, only: Opt
             stroke: stroke.then_some((g.stroke_width, g.join)),
         };
         let mask = raster.mask(cache);
-        let patch = raster_pass(g, stroke, &mask, blur);
-        blit(img, &patch, [rect[0], rect[1]], if only.is_some() { BlendMode::Normal } else { geom.blend });
+        let mode = if only.is_some() { BlendMode::Normal } else { geom.blend };
+        let col = if stroke { g.stroke } else { g.fill };
+        paint_pass(img, [rect[0], rect[1]], mode, &mask, col, g.xf.opacity, blur);
     }
 }
 

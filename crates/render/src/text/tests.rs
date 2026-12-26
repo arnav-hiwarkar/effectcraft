@@ -1276,6 +1276,50 @@ proptest::proptest! {
     }
 }
 
+#[test]
+fn joined_outlines_accept_new_ink_across_frames_and_clipped_windows() {
+    let (mut p, cid, comp) = setup(97, 61);
+    let mut doc = TextDoc { text: "ff Title".into(), size: 39.0, fill: [1.0, 0.0, 0.0, 1.0], ..Default::default() };
+    let l = text_layer(&mut p, &comp, doc.clone());
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let cache = crate::LayerCache::new(8 << 20);
+    let draw = |p: &Project, time, clip| render_cached(&ctx(p, cid, time), &p.comp(cid).unwrap().layers[0], 1.25, clip, Some(&cache));
+    let first = draw(&p, 0.0, None);
+    let before = cache.stats();
+    assert!(before.entries > 0);
+    doc.fill = [0.0, 0.25, 1.0, 1.0];
+    set(&mut p.comp_mut(cid).unwrap().layers[0], "text/sourceText", Value::Text(Box::new(doc)));
+    let changed = draw(&p, 0.5, None);
+    assert_ne!(first.img.data, changed.img.data);
+    assert_eq!(cache.stats().entries, before.entries);
+    for clip in [None, Some(kurbo::Rect::new(2.5, -29.25, 39.0, 8.0))] {
+        let warm = draw(&p, 1.0, clip);
+        let cold = render_in(&ctx(&p, cid, 1.0), &p.comp(cid).unwrap().layers[0], 1.25, clip);
+        assert_eq!(warm.offset, cold.offset);
+        assert_eq!(warm.img.data, cold.img.data);
+    }
+}
+
+#[test]
+fn tinting_directly_matches_a_premultiplied_patch_on_translucent_pixels() {
+    let mut mask = Mask::new(5, 3, 0.0);
+    let mut patch = Image::new(mask.width, mask.height);
+    let col = [1.125, 0.125, 0.875, 0.75];
+    for (i, (c, pixel)) in mask.data.iter_mut().zip(&mut patch.data).enumerate() {
+        *c = (i % 5) as f32 * 0.25;
+        let a = *c * (col[3] * 0.625);
+        *pixel = [col[0] * a, col[1] * a, col[2] * a, a];
+    }
+    for mode in [BlendMode::Normal, BlendMode::Multiply] {
+        let mut actual = Image::new(9, 7);
+        actual.data.fill([0.2, 0.3, 0.1, 0.5]);
+        let mut expected = actual.clone();
+        blit(&mut expected, &patch, [4, 4], mode);
+        paint_pass(&mut actual, [4, 4], mode, &mask, col, 62.5, [0.0; 2]);
+        assert_eq!(actual.data, expected.data);
+    }
+}
+
 /// Glyphs that touch or overlap are drawn as one outline, as After Effects draws a line of text:
 /// no light seam where their anti-aliased edges meet (the crossbars of "ff", #415).
 #[test]
