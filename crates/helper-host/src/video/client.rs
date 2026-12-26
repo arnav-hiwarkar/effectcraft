@@ -15,6 +15,7 @@ mod isolation;
 mod pressure;
 mod probe;
 mod reservation;
+mod vt_layout;
 
 use super::check_hello;
 use super::jobs::{Jobs, MAX_BYTES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, SendError, Verdict};
@@ -133,6 +134,24 @@ enum Input<'a> {
     Repeat(u64),
 }
 
+// The length check in validate precedes this scan. OR preserves every
+// invalid bit and keeps the validity branch out of the hot loop. Bound
+// the work before rejecting malformed input to one more 64 KiB block.
+fn valid_p010(bytes: &[u8]) -> bool {
+    if !bytes.len().is_multiple_of(2) {
+        return false;
+    }
+    bytes.chunks(64 * 1024).all(|block| {
+        let (words, tail) = block.as_chunks::<8>();
+        let bits = words.iter().fold(0u64, |bits, &word| bits | u64::from_le_bytes(word));
+        bits & 0x003f_003f_003f_003f == 0 && tail.chunks_exact(2).all(|word| word[0] & 0x3f == 0)
+    })
+}
+
+fn valid_planar_ten(samples: &[u16]) -> bool {
+    samples.chunks(32 * 1024).all(|block| block.iter().fold(0u16, |bits, &sample| bits | sample) <= 1023)
+}
+
 impl Input<'_> {
     fn validate(&self, state: &JobState) -> Result<(), VideoError> {
         let layout = state.picture;
@@ -150,7 +169,7 @@ impl Input<'_> {
                 if bytes.len() as u64 != layout.len {
                     return Err(VideoError::Request(format!("{} input needs {} bytes, got {}", format.name(), layout.len, bytes.len())));
                 }
-                if format == SurfaceLayout::P010le && bytes.iter().step_by(2).any(|byte| byte & 0x3f != 0) {
+                if format == SurfaceLayout::P010le && !valid_p010(bytes) {
                     return Err(VideoError::Request("a P010LE sample has nonzero low six bits".into()));
                 }
                 return Ok(());
@@ -163,7 +182,7 @@ impl Input<'_> {
             return Err(VideoError::Request("the picture does not match the job's size".into()));
         }
         if let Self::Ten(data) = self
-            && data.iter().any(|plane| plane.iter().any(|&sample| sample > 1023))
+            && !data.iter().all(|plane| valid_planar_ten(plane))
         {
             return Err(VideoError::Request("a 10-bit sample is outside 0..=1023".into()));
         }
@@ -366,6 +385,7 @@ pub struct VideoHelper<'a> {
     undispatched: Option<u64>,
     dedicated_export: Option<u64>,
     vt: Option<vt::Trial>,
+    vt_depth: vt_layout::Depth,
     last_pressure: Option<(u64, String)>,
     bridge: Option<BridgeReceipt>,
     nvenc_trial: Option<std::ffi::OsString>,
@@ -433,6 +453,7 @@ impl<'a> VideoHelper<'a> {
             return Err(VideoError::Request("no time left to start the video helper".into()));
         }
         let nvenc_trial = isolation::setting(&cmd, "EFFECTCRAFT_NVENC_TRIAL");
+        let vt_depth = vt_layout::Depth::from_command(&cmd);
         let conn = spawn(&mut cmd).map_err(VideoError::Request)?;
         let first = NEXT_JOB.load(std::sync::atomic::Ordering::Relaxed);
         let shared = Some(Shared { exchange, file });
@@ -446,6 +467,7 @@ impl<'a> VideoHelper<'a> {
             undispatched: None,
             dedicated_export: None,
             vt: None,
+            vt_depth,
             last_pressure: None,
             bridge: None,
             nvenc_trial,
@@ -568,14 +590,26 @@ impl<'a> VideoHelper<'a> {
             let message = format!("a {}×{} picture is larger than {} MiB", p.width, p.height, MAX_BYTES_IN_FLIGHT >> 20);
             return Err(VideoError::Job { code: ErrorCode::Unsupported, message });
         }
-        let out_len = (in_len / 4).max(1 << 20);
-        let count = (MAX_BYTES_IN_FLIGHT / in_len).clamp(1, max_slots as u64);
-        let (slots, end) = layout(0, in_len, out_len, count);
         let (hevc_cqp, nvenc_cq) = match hevc {
             Some(HevcRate::Fixed(qp)) => (Some(qp), None),
             Some(HevcRate::Target(target)) => (None, Some(target)),
             None => (None, None),
         };
+        self.check_stop()?;
+        let (device, surface, repeat_surface) = self.negotiate_input(p, picture, hevc)?;
+        let nvenc = device.api.eq_ignore_ascii_case("nvenc");
+        let videotoolbox = device.api.eq_ignore_ascii_case("VideoToolbox");
+        let mut out_len = (in_len / 4).max(1 << 20);
+        let mut count = (MAX_BYTES_IN_FLIGHT / in_len).clamp(1, max_slots as u64);
+        if videotoolbox && max_slots == 2 {
+            if let Some(limit) = vt.as_ref().and_then(vt::Trial::packet_limit) {
+                out_len = out_len.min(limit);
+            }
+            if count == 2 && !self.vt_depth.fits_pair(in_len, out_len, max_exchange_bytes) {
+                count = 1;
+            }
+        }
+        let (slots, end) = layout(0, in_len, out_len, count);
         let build = |job| EncodeOpen {
             job,
             device: p.device.clone(),
@@ -595,13 +629,9 @@ impl<'a> VideoHelper<'a> {
         };
         // A request that can't be written is found before the job, the ids and the regions exist.
         request_line(&VideoRequest::EncodeOpen(build(self.jobs.next_id()))).map_err(VideoError::Request)?;
-        self.check_stop()?;
-        let (device, surface, repeat_surface) = self.negotiate_input(p, picture, hevc)?;
         let process_bridge = self.adapter.is_some()
             && device.api.eq_ignore_ascii_case(&p.device)
             && matches!(p.device.as_str(), "nvenc" | "qsv" | "vaapi" | "amf" | "mf");
-        let nvenc = device.api.eq_ignore_ascii_case("nvenc");
-        let videotoolbox = device.api.eq_ignore_ascii_case("VideoToolbox");
         let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &build(0), self.start_wait())).transpose()?;
         let over_budget =
             || VideoError::Job { code: ErrorCode::Unsupported, message: format!("the video job needs more than {max_exchange_bytes} bytes of exchange space") };
@@ -662,6 +692,13 @@ impl<'a> VideoHelper<'a> {
                 let _ = self.cancel(job);
             }
             return Err(e);
+        }
+        if videotoolbox {
+            log::debug!(
+                target: "effectcraft_helper_host",
+                "VT exchange job {job}: {count} slots, {in_len} input and {out_len} output bytes each, delay {delay}, {} drain bytes",
+                flush.len
+            );
         }
         self.start_by = None;
         self.state.insert(
@@ -1432,6 +1469,36 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ten_bit_validation_matches_scalar_at_every_lane_and_block_seam() {
+        let cases = (0..8).flat_map(|offset| [16, 18, 20, 22].map(|len| (offset, len))).chain([(3, 65550)]);
+        for (offset, len) in cases {
+            let mut storage = vec![0; offset + len];
+            let bytes = &mut storage[offset..];
+            for (i, word) in bytes.chunks_exact_mut(2).enumerate() {
+                word.copy_from_slice(&(((i % 1024) as u16) << 6).to_le_bytes());
+            }
+            assert!(valid_p010(bytes));
+            assert!(!valid_p010(&bytes[..len - 1]));
+            for at in len.saturating_sub(22)..len {
+                for bit in 0..8 {
+                    bytes[at] ^= 1 << bit;
+                    let valid = bytes.chunks_exact(2).all(|word| u16::from_le_bytes([word[0], word[1]]) & 63 == 0);
+                    assert_eq!(valid_p010(bytes), valid, "offset {offset}, byte {at}, bit {bit}");
+                    bytes[at] ^= 1 << bit;
+                }
+            }
+        }
+        let mut plane = vec![1023; 32770];
+        for at in [0, 32767, 32768, 32769] {
+            for bit in 0..16 {
+                plane[at] ^= 1 << bit;
+                assert_eq!(valid_planar_ten(&plane), plane.iter().all(|&s| s <= 1023));
+                plane[at] ^= 1 << bit;
+            }
+        }
+    }
 
     #[test]
     fn a_bridge_receipt_binds_the_requested_profile_and_rate() {

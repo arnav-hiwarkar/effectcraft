@@ -992,15 +992,29 @@ fn encode_batch<T: Sync>(
 }
 
 /// Distinct output ticks can sample the same source picture. Compare the final, packed
-/// ProRes inputs within a batch, without retaining any of the borrowed bytes.
+/// inputs within a batch, without retaining any of the borrowed bytes.
 #[derive(Default)]
-struct RgbaComparison {
+pub(crate) struct PackedComparison {
     skip: u8,
 }
 
-impl RgbaComparison {
+impl PackedComparison {
     fn equal(&mut self, a: &Pixels, b: &Pixels) -> bool {
         let (Pixels::Rgba(a), Pixels::Rgba(b)) = (a, b) else { return false };
+        self.equal_bytes(a, b)
+    }
+
+    /// Compare only owned final surfaces with identical packing. A mapped
+    /// lease can be reused by allocation identity but is never read here.
+    pub(crate) fn equal_surface(&mut self, a: &Pixels, b: &Pixels) -> bool {
+        match (a, b) {
+            (Pixels::ByteSurface(x, a), Pixels::ByteSurface(y, b)) if x == y => self.equal_bytes(a, b),
+            (Pixels::Surface(x, a), Pixels::Surface(y, b)) if x == y => self.equal_bytes(a, b),
+            _ => false,
+        }
+    }
+
+    fn equal_bytes(&mut self, a: &[u8], b: &[u8]) -> bool {
         if self.skip > 0 {
             self.skip -= 1;
             return false;
@@ -1080,7 +1094,7 @@ impl PacketRun {
 struct Repeats<'a> {
     producer: Option<&'a priors::Producer<'a>>,
     independent: bool,
-    compare: Option<RgbaComparison>,
+    compare: Option<PackedComparison>,
     /// The last batch's last picture with its sample, for a hold that goes on.
     last: Option<(Arc<Pixels>, Arc<Packet>)>,
 }
@@ -1091,7 +1105,7 @@ impl Repeats<'_> {
         Self {
             producer: None,
             independent: matches!(format, OutputFormat::ProRes | OutputFormat::Uncompressed),
-            compare: compare.then(RgbaComparison::default),
+            compare: compare.then(PackedComparison::default),
             last: None,
         }
     }
@@ -2377,7 +2391,7 @@ mod tests {
 
     #[test]
     fn scattered_changes_pause_full_comparisons_then_allow_holds_again() {
-        let mut compare = RgbaComparison::default();
+        let mut compare = PackedComparison::default();
         let mut bytes = vec![0; 2048];
         let original = Pixels::Rgba(bytes.clone());
         bytes[1903] = 1;
