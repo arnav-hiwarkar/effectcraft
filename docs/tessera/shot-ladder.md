@@ -39,7 +39,26 @@ For each decoded picture, measure mean absolute error separately on Y, U and V a
 
 These thresholds are experimental. Plane averages can miss a thin stroke or a small face. The selector in `effectcraft_export::shot::ladder` accepts a caller-supplied guard and requires complete, ordered observations. Its byte objective compares like-for-like segment containers. It never grants splice permission to a live encoder.
 
-The join copies selected packets without re-encoding and replaces local timestamps with a consecutive global clock. The verifier requires consistent IVF dimensions, time base and packet coverage. It probes the displayed frame grid, depth and opening keys and compares every joined decoded picture byte-for-byte with its separately decoded segment. The reported uniform size deducts duplicate IVF headers. This control includes the same shot restarts as the selected movie.
+The join copies selected packets without re-encoding and replaces local timestamps with a consecutive global clock. The verifier requires consistent IVF dimensions, time base and packet coverage. It probes the displayed frame grid, depth and opening keys and checks every joined picture against an independent decode of the selected segment. The reported uniform size deducts duplicate IVF headers. This control includes the same shot restarts as the selected movie.
+
+## Exact repeats in one sweep
+
+Set `EFFECTCRAFT_SHOT_REUSE=1` for a master with repeated, independently encoded segments. Leave it unset or use `0` for the uncached control. Use a different destination for each run. This experiment can save trial work on recurring bumpers, short loops and interstitials. A hold within a single shot earns no hit.
+
+The sweep keeps up to 32 recently used raw shots on disk beside the destination, with a combined 1 GiB limit in addition to the active shot and other staging files. An oversized shot runs normally. The cache expires before selection. No input path or file timestamp can authorize reuse. Format, color, time base, encoder flags and base QP are fixed for a run. Protected and soft shots use separate trial grids. Blur and background have the same grid.
+
+The first, middle and last 64 bytes rule out obvious misses. Up to two recent matches of the same length and grid undergo a complete byte comparison with the previously staged input. A one-bit change anywhere forces a miss against that entry. More collisions can cost a reuse opportunity. A hit references the original IVF files and copies their measured sizes and per-picture errors. Every occurrence gets its own seam decision, byte charge, timeline and key check.
+
+The [transcoding cache study](https://shiftleft.com/mirrors/www.hpl.hp.com/techreports/2002/HPL-2002-210R1.pdf#page=5) distinguishes a hit for a specific encoded version from a hit on the underlying content. Here the selected version matters again during verification. Decode each distinct selected IVF independently once. Compare its first occurrence byte-for-byte with that decode. For every later use of the same file, compare all joined pictures against that verified range through a separate file handle. A different selected QP or width requires its own independent decode. The full joined decode and presentation probe always run.
+
+### Falsification protocol
+
+Alternate reuse off and on for identical masters and cuts. Record `trial_encodes`, `trials_saved`, `hits`, `standalone_decodes`, `peak_retained_bytes`, `sweep_ms` and `total_ms`. The `compared_bytes` counter counts bytes on one side of each attempted comparison, including rejected blocks. Measure actual disk traffic separately. Compare the settings, decoded frames, keys and time grid against the uncached run under deterministic encoder settings. Treat any difference as a failed equivalence result until explained.
+
+- Repeat one eligible soft loop 16 times under the retention limit. Predict 10 trial encodes, traces and trial decodes apiece instead of 160 apiece. This is a work count, not a timing result. A stage sped up 16× must occupy at least 96% of baseline time to reach 10× overall even with zero overhead.
+- Interleave a returning soft shot with a width transition and a protected card. Require separate choices wherever the step guard demands them. Alternate protected and soft labels over identical pictures to challenge grid isolation.
+- Flip an unsampled low bit in the final chroma plane, add moving overlays, and run unique camera motion. Require no false hits. Report overhead for zero hits, cache eviction and 4K 10-bit segments over budget.
+- Reject the 10× hypothesis if elapsed time exceeds one tenth of the identical uncached ladder. Also time one continuous encode and the complete render-to-publication path. Accelerating an exhaustive search alone cannot establish a production export win.
 
 ## Rejecting the hypothesis
 
