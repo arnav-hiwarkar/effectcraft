@@ -43,7 +43,7 @@ struct Scale {
 }
 
 struct Rung {
-    encoder: Av1,
+    encoder: Av1<'static>,
     writer: Writer,
     share_opus: bool,
     scale: Option<usize>,

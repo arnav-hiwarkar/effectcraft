@@ -1,0 +1,211 @@
+//! Byte-exact replay for constant-input AV1 groups. With the pinned encoder
+//! a ConstantQ key reads no previous reconstruction, MVs or CDFs. The frame
+//! counter only selects keys. A skipped *whole* interval is therefore invisible
+//! to the next encode. A skipped prefix must be rebuilt before a changed frame.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use craft_video::av1::{Encoder, Frame, Packet, RateControl};
+use effectcraft_raster::yuv::{Frame420, Planes};
+use effectcraft_render::memory::MemoryHolder;
+
+use super::{ExportError, Result, enc_err, hold};
+use crate::reuse::Reservation;
+
+const PACKET_ROOM: usize = 1 << 20;
+
+struct Seed {
+    packets: Vec<Packet>,
+    remaining: usize,
+    // Eight-bit submissions already leave a complete witness in Words.
+    deep: Option<Planes<u16>>,
+    _room: Arc<dyn MemoryHolder>,
+}
+
+pub(super) struct Replay<'a> {
+    interval: usize,
+    next: usize,
+    budget: Option<usize>,
+    stop: Option<&'a AtomicBool>,
+    seed: Option<Seed>,
+    #[cfg(test)]
+    hits: usize,
+}
+
+impl<'a> Replay<'a> {
+    pub(super) fn new(enc: &Encoder, total: u64, budget: Option<usize>, stop: Option<&'a AtomicBool>) -> Option<Self> {
+        let cfg = enc.config();
+        if cfg!(target_arch = "wasm32")
+            || !matches!(cfg.rate, RateControl::ConstantQ(_))
+            || !(1..=120).contains(&cfg.keyint)
+            || total < 2 * u64::from(cfg.keyint)
+        {
+            return None;
+        }
+        Some(Self {
+            interval: cfg.keyint as usize,
+            next: 0,
+            budget,
+            stop,
+            seed: None,
+            #[cfg(test)]
+            hits: 0,
+        })
+    }
+
+    // Count only submissions to this encoder. Other workers can own
+    // intervening groups, and the final group can end at any ordinal.
+    pub(super) fn probe(&mut self, enc: &mut Encoder, frame: &Frame420, words: &Planes<u16>) -> Result<Option<Packet>> {
+        let Some(seed) = &self.seed else { return Ok(None) };
+        let witness = seed.deep.as_ref().unwrap_or(words);
+        let complete = seed.packets.len() == self.interval;
+        if hold::same(frame, witness) {
+            if !complete {
+                return Ok(None);
+            }
+            let packet = seed.packets[self.next].clone();
+            self.next = (self.next + 1) % self.interval;
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return Ok(Some(packet));
+        }
+        if complete && self.next != 0 {
+            let w = enc.config().width as usize;
+            let input = Frame { y: &witness.y, u: &witness.u, v: &witness.v, y_stride: w, uv_stride: w.div_ceil(2) };
+            for expected in &seed.packets[..self.next] {
+                if self.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    return Err(ExportError::Cancelled);
+                }
+                if enc.encode(&input).map_err(enc_err)? != *expected {
+                    return Err(enc_err("AV1 group prefix changed during reconstruction"));
+                }
+            }
+        }
+        self.seed = None;
+        Ok(None)
+    }
+
+    pub(super) fn observe(&mut self, frame: &Frame420, packet: &Packet) {
+        let ordinal = self.next;
+        self.next = (ordinal + 1) % self.interval;
+        if packet.keyframe != (ordinal == 0) || packet.data.len() > PACKET_ROOM {
+            self.seed = None;
+            return;
+        }
+        if ordinal == 0 {
+            self.seed = Seed::new(frame, self.interval, self.budget);
+        }
+        if let Some(seed) = &mut self.seed {
+            let Some(left) = seed.remaining.checked_sub(packet.data.len()) else {
+                self.seed = None;
+                return;
+            };
+            seed.remaining = left;
+            seed.packets.push(packet.clone());
+        }
+    }
+}
+
+impl Seed {
+    fn new(frame: &Frame420, interval: usize, budget: Option<usize>) -> Option<Self> {
+        let deep = match frame {
+            Frame420::Bits8(_) => None,
+            Frame420::Bits10(p) => Some(p),
+        };
+        let samples = deep.map_or(0, |p| p.y.len() + p.u.len() + p.v.len());
+        let bytes = (PACKET_ROOM + interval * size_of::<Packet>()).checked_add(samples.checked_mul(size_of::<u16>())?)?;
+        let room = Reservation::admit(bytes, budget)?;
+        Some(Self { packets: Vec::with_capacity(interval), remaining: PACKET_ROOM, deep: deep.cloned(), _room: room })
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::encode::{Codes, Pixels, VideoEncoder};
+    use crate::hevc_av1::Av1;
+    use effectcraft_project::render_queue::{CodecProfile, OutputFormat, OutputModule, RateControlMode};
+    use effectcraft_time::FrameRate;
+
+    fn encoder(profile: CodecProfile, keyint: u32, rate: RateControlMode) -> Av1<'static> {
+        let mut output = OutputModule::for_format(OutputFormat::Av1);
+        output.codec.profile = profile;
+        output.codec.rate_control = rate;
+        output.keyframe_interval = keyint;
+        let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+        Av1::new(17, 15, FrameRate::FPS_25, &output, codes).unwrap()
+    }
+
+    fn input(profile: CodecProfile, edit: Option<usize>) -> Pixels {
+        let mut p = Planes { y: vec![96u8; 17 * 15], u: vec![110; 9 * 8], v: vec![150; 9 * 8] };
+        if let Some(i) = edit {
+            let plane = [&mut p.y, &mut p.u, &mut p.v][i].as_mut_slice();
+            *plane.last_mut().unwrap() += 80;
+        }
+        let frame = if profile == CodecProfile::Main10 {
+            let deep = |v: &[u8]| v.iter().map(|&x| u16::from(x) * 4 + 1).collect();
+            Frame420::Bits10(Planes { y: deep(&p.y), u: deep(&p.u), v: deep(&p.v) })
+        } else {
+            Frame420::Bits8(p)
+        };
+        Pixels::Held420(Arc::new(frame))
+    }
+
+    #[test]
+    fn late_plane_edits_rebuild_before_the_changed_inter_and_next_reference() {
+        for profile in [CodecProfile::Main, CodecProfile::Main10] {
+            let mut cached = encoder(profile, 4, RateControlMode::Quality);
+            let mut fresh = encoder(profile, 4, RateControlMode::Quality);
+            cached.replay = Replay::new(&cached.enc, 64, None, None);
+            for plane in 0..3 {
+                // Another worker takes the intervening groups. Each input
+                // here is a new allocation, including every matching one.
+                for i in 0..12 {
+                    let index = plane as u64 * 24 + (i / 4) * 8 + i % 4;
+                    let pixels = input(profile, (i == 10).then_some(plane));
+                    let a = cached.encode(&pixels, index).unwrap().pop().unwrap();
+                    let b = fresh.encode(&pixels, index).unwrap().pop().unwrap();
+                    assert_eq!((a.data, a.key, a.cto), (b.data, b.key, b.cto));
+                }
+                // A whole group and a two-frame prefix. Even a lossy
+                // encoder that hides the edit must miss on its input.
+                assert_eq!(cached.replay.as_ref().unwrap().hits, (plane + 1) * 6);
+            }
+        }
+    }
+
+    #[test]
+    fn all_intra_replay_requires_quality_and_storage() {
+        let profile = CodecProfile::Main;
+        let rate = encoder(profile, 1, RateControlMode::Bitrate);
+        assert!(Replay::new(&rate.enc, 8, None, None).is_none());
+        for budget in [None, Some(0)] {
+            let mut cached = encoder(profile, 1, RateControlMode::Quality);
+            cached.replay = Replay::new(&cached.enc, 8, budget, None);
+            let mut fresh = encoder(profile, 1, RateControlMode::Quality);
+            for i in 0..8 {
+                let pixels = input(profile, (i == 4).then_some(2));
+                let a = cached.encode(&pixels, i).unwrap().pop().unwrap();
+                let b = fresh.encode(&pixels, i).unwrap().pop().unwrap();
+                assert!(a.key && a.data == b.data);
+            }
+            assert_eq!(cached.replay.as_ref().unwrap().hits > 0, budget.is_none());
+        }
+    }
+
+    #[test]
+    fn a_rebuilt_prefix_must_match_the_packet_already_emitted() {
+        let profile = CodecProfile::Main;
+        let mut cached = encoder(profile, 3, RateControlMode::Quality);
+        cached.replay = Replay::new(&cached.enc, 6, None, None);
+        for i in 0..3 {
+            cached.encode(&input(profile, None), i).unwrap();
+        }
+        cached.replay.as_mut().unwrap().seed.as_mut().unwrap().packets[0].data.push(0);
+        cached.encode(&input(profile, None), 3).unwrap();
+        assert!(matches!(cached.encode(&input(profile, Some(1)), 4), Err(ExportError::Encode(_))));
+    }
+}

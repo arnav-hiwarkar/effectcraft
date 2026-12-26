@@ -4,6 +4,7 @@
 
 mod changes;
 mod hold;
+mod static_group;
 mod still;
 
 use changes::Changes;
@@ -381,7 +382,7 @@ impl Hevc<'_> {
     }
 }
 
-pub(crate) struct Av1 {
+pub(crate) struct Av1<'a> {
     enc: craft_video::av1::Encoder,
     w: u32,
     h: u32,
@@ -389,6 +390,7 @@ pub(crate) struct Av1 {
     codes: Codes,
     planes: Words,
     hold: Option<hold::Hold>,
+    replay: Option<static_group::Replay<'a>>,
 }
 
 /// The AV1 encoder settings for an output module.
@@ -406,19 +408,21 @@ pub(crate) fn av1_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule) -> 
     cfg
 }
 
-impl Av1 {
-    pub(crate) fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes) -> Result<Av1> {
+impl<'a> Av1<'a> {
+    pub(crate) fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes) -> Result<Self> {
         let mut cfg = av1_config(w, h, rate, om);
         (cfg.color_primaries, cfg.transfer_characteristics, cfg.matrix_coefficients) = (codes.primaries, codes.transfer, codes.matrix);
         let bits = cfg.bit_depth;
         let enc = craft_video::av1::Encoder::new(cfg).map_err(enc_err)?;
-        Ok(Av1 { enc, w, h, bits, codes, planes: Words::default(), hold: None })
+        Ok(Av1 { enc, w, h, bits, codes, planes: Words::default(), hold: None, replay: None })
     }
 
-    pub(crate) fn for_job(job: &crate::Cx<'_>, w: u32, h: u32, rate: FrameRate, codes: Codes) -> Result<Self> {
+    pub(crate) fn for_job(job: &crate::Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Codes) -> Result<Self> {
         let mut av1 = Self::new(w, h, rate, job.output, codes)?;
         if let Some(displays) = job.av1_holds() {
             av1.hold = hold::Hold::new(&av1.enc, job.options.cache_budget, Arc::clone(displays));
+        } else if let Some(comp) = job.comp() {
+            av1.replay = static_group::Replay::new(&av1.enc, job.settings.frame_count(comp), job.options.cache_budget, job.options.stop);
         }
         Ok(av1)
     }
@@ -428,9 +432,9 @@ impl Av1 {
     }
 }
 
-impl VideoEncoder for Av1 {
+impl VideoEncoder for Av1<'_> {
     fn shorten_unstarted(&mut self, _end: u64) -> bool {
-        // Neither the encoder nor its hold policy takes a run length.
+        // Replay admission uses length only as a cost heuristic.
         true
     }
     fn webm_private(&self) -> Option<Vec<u8>> {
@@ -463,6 +467,13 @@ impl VideoEncoder for Av1 {
             },
             None => pixels.planes(self.bits, self.w, self.h)?,
         };
+        // A late miss must rebuild from the previous input before prepare
+        // overwrites the widened eight-bit planes.
+        if let Some(replay) = &mut self.replay
+            && let Some(pk) = replay.probe(&mut self.enc, &frame, &self.planes.buf)?
+        {
+            return Ok(vec![Packet { data: pk.data, key: pk.keyframe, cto: 0 }]);
+        }
         let w = self.w as usize;
         let shared = hints.and_then(|h| h.shared(pixels, index, (self.w, self.h)));
         let p = self.planes.prepare(&frame, shared);
@@ -470,6 +481,8 @@ impl VideoEncoder for Av1 {
         let pk = self.enc.encode(&input).map_err(enc_err)?;
         if let Some(hold) = &mut self.hold {
             hold.observe(index, &pk, &frame, &mut self.planes.buf);
+        } else if let Some(replay) = &mut self.replay {
+            replay.observe(&frame, &pk);
         }
         Ok(vec![Packet { data: pk.data, key: pk.keyframe, cto: 0 }])
     }
