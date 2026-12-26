@@ -27,3 +27,25 @@ Reject on any packet or metadata difference. Compare against the existing
 early-exit patch alone, especially on noisy moving input where a partial
 sum might rarely reject. A kernel speedup cannot establish a whole-export
 speedup. The app's normal CI alone does not execute this patch.
+
+## Differential probe
+
+Use [the probe](h264_early_probe.rs) as the same standalone example in
+two isolated copies of the pinned library with the H.264 encoder and
+threads enabled. Give each run its own **new** output directory. Compare
+every file byte for byte, including the packet ledger (PTS, DTS, keyframe,
+picture type, QP and payload length). Repeat separately with
+`H264_PROBE_RECON=1` to compare reconstructed planes in coding order.
+Capture forces extra work on B pictures, so exclude those runs from timing.
+Use matched release settings and alternate the order on the same idle host.
+The last column is microseconds inside encode and drain, excluding pixel
+generation and serialization. This does not time rendering, audio or mux.
+
+The controls are original generated samples. Neutral holds exercise B and
+P pictures, Baseline CAVLC and High 10. Two nearly identical clips change
+only the bottom right luma or Cr sample on one picture. Other cases model
+a demo, title, stepped cards, moving geometry, textured pan, heavy noise,
+a flattened alpha ramp, native 10-bit gradients and 4K. The smaller frame
+is even but needs macroblock padding. Odd 4:2:0 dimensions must fail.
+The pan is synthetic. Real camera footage, heavy effect graphs, alpha
+transport and the actual app demo still need separate export runs.
