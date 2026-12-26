@@ -2,6 +2,7 @@
 //! offers every written file as a download; tests).
 
 use std::io::{BufWriter, Cursor, Seek, SeekFrom, Write};
+use std::sync::Arc;
 
 use crate::{ExportError, Result, io};
 
@@ -49,10 +50,12 @@ impl SinkBudget {
     }
 }
 
+type PendingFile = (String, Arc<Vec<u8>>);
+
 /// A strict sink job's finished files, held until the module succeeds.
 #[derive(Default)]
 pub(crate) struct Pending {
-    files: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+    files: std::sync::Mutex<Vec<PendingFile>>,
     /// Total encoded bytes across finished files and open writers.
     held: std::sync::atomic::AtomicU64,
     /// `JobOptions::strict_sink_budget`.
@@ -82,7 +85,7 @@ impl Pending {
         ))
     }
 
-    fn hold(&self, path: String, data: Vec<u8>) {
+    fn hold(&self, path: String, data: Arc<Vec<u8>>) {
         self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((path, data));
     }
 
@@ -90,7 +93,7 @@ impl Pending {
     pub(crate) fn take(&self) -> Vec<(String, Vec<u8>)> {
         let files = std::mem::take(&mut *self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         self.held.store(0, std::sync::atomic::Ordering::Relaxed);
-        files
+        files.into_iter().map(|(path, data)| (path, Arc::unwrap_or_clone(data))).collect()
     }
 }
 
@@ -159,6 +162,12 @@ impl Out<'_> {
 
     /// Flush and close, deferring strict sink delivery until publication. Returns the file size.
     pub(crate) fn finish(self) -> Result<u64> {
+        self.finish_with(|_| Ok(()))
+    }
+
+    /// A sequence can borrow its last pending file across batches. Drop
+    /// that reference before publication so the sink takes ownership.
+    pub(crate) fn finish_with(self, keep: impl FnOnce(Arc<Vec<u8>>) -> Result<()>) -> Result<u64> {
         match self {
             Out::File(mut w) => {
                 w.flush().map_err(io)?;
@@ -173,7 +182,11 @@ impl Out<'_> {
                 let n = data.len() as u64;
                 match delivery {
                     Delivery::Now(sink) => sink(&path, data),
-                    Delivery::AfterSuccess(pending) => pending.hold(path, data),
+                    Delivery::AfterSuccess(pending) => {
+                        let data = Arc::new(data);
+                        pending.hold(path, data.clone());
+                        keep(data)?;
+                    }
                     Delivery::Refused(reason) => return Err(io(reason)),
                 }
                 Ok(n)
@@ -221,6 +234,33 @@ impl Seek for Out<'_> {
             Out::Mem { cur, .. } => cur.seek(pos),
         }
     }
+}
+
+#[test]
+fn borrowing_a_finished_still_charges_each_output_and_returns_the_original_storage() {
+    let pending = Pending::new(Some(6));
+    let budget = SinkBudget::new(6);
+    let open = |name: &str| Out::Mem { path: name.into(), cur: Cursor::default(), delivery: Delivery::AfterSuccess(&pending), budget: Some(&budget) };
+    let mut first = open("a");
+    first.write_all(b"abc").unwrap();
+    let mut held = None;
+    first
+        .finish_with(|data| {
+            held = Some(data);
+            Ok(())
+        })
+        .unwrap();
+    let data = held.unwrap();
+    let storage = data.as_ptr();
+    let mut second = open("b");
+    second.write_all(&data).unwrap();
+    second.finish().unwrap();
+    drop(data);
+    assert!(open("c").check_size(1).is_err());
+    assert!(budget.reserve_log(1).is_err());
+    let files = pending.take();
+    assert_eq!(files[0].1.as_ptr(), storage);
+    assert_eq!(files, [("a".to_owned(), b"abc".to_vec()), ("b".to_owned(), b"abc".to_vec())]);
 }
 
 #[test]

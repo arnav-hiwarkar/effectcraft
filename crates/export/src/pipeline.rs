@@ -755,7 +755,7 @@ impl<'a> Cx<'a> {
     /// two). `None`: not known, or the job is still choosing its compositor, which measures
     /// frames as they come. Neither is it known when a read may fail unnoticed (the picture may
     /// be a one-off), nor needed when the log times every frame.
-    fn held_key(&self, comp: &Comp, i: u64) -> Option<u64> {
+    pub(super) fn held_key(&self, comp: &Comp, i: u64) -> Option<u64> {
         if !self.job.options.strict_footage || self.frame_times.is_some() {
             return None;
         }

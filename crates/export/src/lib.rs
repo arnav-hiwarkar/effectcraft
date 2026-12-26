@@ -432,6 +432,7 @@ fn first_frame_number(job: &Job, comp: &Comp) -> i64 {
 
 async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
     use rayon::prelude::*;
+    use std::sync::Arc;
     let f0 = first_frame_number(cx, comp);
     let fmt = cx.output.format;
     let channels = match cx.output.channels {
@@ -442,7 +443,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     // All frames in a batch borrow the same previous PNG. Budget a second
     // pair until every write has succeeded and the replacement can take over.
     let mut reuse = reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total);
-    let mut held: Option<(u64, Vec<u8>)> = None;
+    let mut held: Option<(u64, Arc<Vec<u8>>)> = None;
     let pictures = pipeline::Held::new();
     let mut bytes = 0u64;
     let mut i = 0;
@@ -455,7 +456,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         // Frames that show one picture are one file's bytes, written once per frame. (A strict
         // job into memory writes as it encodes, each file on its own budget.)
         let streamed = cx.sink.is_some() && cx.options.strict_footage;
-        let runs = if streamed { ks.iter().map(|k| (None, vec![*k])).collect() } else { cx.timed(pipeline::Stage::Render, || cx.runs(comp, &ks)) };
+        let runs = cx.timed(pipeline::Stage::Render, || cx.runs(comp, &ks));
         let write_all = |run: &[u64], data: &[u8]| -> Result<u64> {
             run.iter().map(|k| cx.write_frame(&cx.place(&sequence_path(cx.path, f0 + *k as i64), data.len() as u64), data)).sum()
         };
@@ -464,11 +465,25 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
             bytes += cx.timed(pipeline::Stage::Render, || write_all(run, data))?;
         }
         let runs = &runs[usize::from(going_on.is_some())..];
+        if runs.is_empty() {
+            // No new picture to draw, hash again or compress.
+            held = going_on;
+            st.advance(end - i)?;
+            i = end;
+            continue;
+        }
         let run_of = |k: u64| runs.iter().find(|(_, run)| run.first() == Some(&k)).map_or(&[] as &[u64], |(_, run)| run);
-        // The bytes of a last run long enough to go on in the next batch.
+        // A strict sink already holds the last file. On disk retain a
+        // singleton only if the next batch starts with the same picture.
         let kept = std::sync::OnceLock::new();
-        let last_run = runs.last().filter(|(_, run)| run.len() > 1).and_then(|(key, run)| Some(((*key)?, *run.first()?)));
-        let keep = |k: u64, data: Vec<u8>| {
+        let last_run = runs.last().and_then(|(key, run)| {
+            let key = (*key)?;
+            if end == st.total || reuse.is_some() || !(streamed || run.len() > 1 || cx.held_key(comp, end) == Some(key)) {
+                return None;
+            }
+            Some((key, *run.first()?))
+        });
+        let keep = |k: u64, data: Arc<Vec<u8>>| {
             if let Some((key, first)) = last_run
                 && first == k
             {
@@ -496,7 +511,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                         write_pixels(&mut buf, &px, output)?;
                         let data = buf.into_inner();
                         let n = write_all(run_of(*k), &data)?;
-                        keep(*k, data);
+                        keep(*k, Arc::new(data));
                         Ok(n)
                     })
                     .collect()
@@ -506,14 +521,24 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 // Do not open a file for a failed draw.
                 check_vector_draw(&cx.vector_failure)?;
                 let path = sequence_path(cx.path, f0 + k as i64);
-                if cx.sink.is_some() && cx.options.strict_footage {
+                if streamed {
                     // Charge parallel encoders as they grow, before holding a complete frame.
                     let mut file = cx.create(&path)?;
                     write_still(cx, &mut file, frame, comp, output)?;
+                    let mut bytes = 0;
                     if let out::Out::Mem { path, cur, .. } = &mut file {
                         *path = cx.place(path, cur.get_ref().len() as u64);
                     }
-                    return file.finish();
+                    let n = file.finish_with(|data| {
+                        // Every repeat still passes through its own budgeted
+                        // writer. A refusal aborts before any sink callback.
+                        if let Some((_, rest)) = run_of(k).split_first() {
+                            bytes = write_all(rest, &data)?;
+                        }
+                        keep(k, data);
+                        Ok(())
+                    })?;
+                    return Ok(n + bytes);
                 }
                 if let (Some(slot), StillFrame::Packed(rgba)) = (&reuse, &frame) {
                     let write = |data: &[u8]| write_all(run_of(k), data);
@@ -538,12 +563,12 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 write_still(cx, &mut buf, frame, comp, output)?;
                 let data = buf.into_inner();
                 let n = write_all(run_of(k), &data)?;
-                keep(k, data);
+                keep(k, Arc::new(data));
                 Ok(n)
             })
             .await
         };
-        held = kept.into_inner().or_else(|| going_on.filter(|_| runs.is_empty()));
+        held = kept.into_inner();
         for r in written {
             bytes += r?;
         }
@@ -813,6 +838,50 @@ fn validate_gif_dimensions(w: u32, h: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_stills_match_individual_files_across_holds_and_a_cut() {
+        use effectcraft_color::Label;
+        use effectcraft_project::{ItemKind, LayerSource, Solid, build};
+        use effectcraft_time::{FrameRate, Tick};
+        use std::sync::{Arc, Mutex};
+
+        let mut p = Project::default();
+        let mut comp = Comp::new(43, 31, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let solid = Solid { color: [0.8, 0.2, 0.1], width: 13, height: 9, pixel_aspect: 1.0 };
+        let item = p.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+        let mut layer = build::layer(&mut p, &comp, "Solid", LayerSource::Solid { item }, (13, 9), None);
+        layer.in_point = comp.frame_rate.tick_of(5);
+        comp.layers.push(layer);
+        let cid = p.add_item("Comp", Label::Red, None, ItemKind::Comp(comp.into()));
+        let render = |strict_footage| {
+            let files = Arc::new(Mutex::new(Vec::new()));
+            let saved = files.clone();
+            let sink = move |name: &str, data: Vec<u8>| saved.lock().unwrap().push((name.to_owned(), data));
+            let job = Job {
+                project: &p,
+                footage: &effectcraft_render::NoFootage,
+                expr: None,
+                accel: None,
+                comp: cid,
+                settings: &RenderSettings { time_span: render_queue::TimeSpan::LengthOfComp, ..Default::default() },
+                output: &OutputModule::for_format(OutputFormat::JpegSequence),
+                path: "frame_[#####].jpg",
+                sink: Some(&sink),
+                nested_switches: true,
+                options: JobOptions { strict_footage, ..Default::default() },
+            };
+            let report = export(&job, &mut |_| true).unwrap();
+            let mut files = std::mem::take(&mut *files.lock().unwrap());
+            files.sort_unstable();
+            assert_eq!(files.len() as u64, report.frames);
+            assert_eq!(files.iter().map(|(_, bytes)| bytes.len() as u64).sum::<u64>(), report.bytes);
+            files
+        };
+        let held = render(true);
+        assert!(held[4].1 != held[5].1);
+        assert!(held == render(false));
+    }
 
     #[test]
     fn exr_preparation_keeps_highlights_and_pads_before_flattening() {
