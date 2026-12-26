@@ -75,7 +75,8 @@ pub struct ExportJob<'a> {
     /// ([`Session::export_cache_budget`], #3941); `None`: the exporter's default.
     pub cache_budget: Option<usize>,
     /// Where an export keeps encoded video for the next one. A private queue cache
-    /// can serve adjacent copies when there is no session disk cache.
+    /// can serve adjacent video deliveries when there is no session disk cache.
+    /// Each output still mixes audio and publishes independently.
     pub kept: Option<&'a effectcraft_render::disk_cache::DiskCache>,
 }
 
@@ -856,6 +857,12 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                     }
                 }
                 Err(e) => {
+                    // A strict draw can leave intermediates before it reports
+                    // a late failure. The next item must establish its own reads.
+                    if w.strict_footage {
+                        caches.cpu.clear();
+                        caches.gpu.clear();
+                    }
                     r = Err(e);
                     break;
                 }
