@@ -43,6 +43,12 @@ fn has_effects(layer: &Layer) -> bool {
 }
 
 impl Renderer<'_> {
+    /// A speculative GPU stack walk can fall back to drawing these layers
+    /// again. Check parent transforms as well as the layer before probing.
+    pub fn can_preflight_layer(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        self.expr.is_none() || (ctx.property_overrides.is_empty() && settled(ctx, layer))
+    }
+
     /// How many of the `visible` layers (bottom first) are hidden by a solid above them on a canvas of
     /// `size`. Whoever leaves them out calls [`Self::read_hidden`] for them.
     pub fn covered_below(&self, ctx: &EvalCtx, visible: &[&Layer], size: (u32, u32)) -> usize {

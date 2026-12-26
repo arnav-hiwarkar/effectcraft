@@ -4,9 +4,8 @@
 
 use std::sync::{Arc, Weak};
 
-use effectcraft_color::BlendMode;
 use effectcraft_effects::Buf;
-use effectcraft_project::{Layer, LayerSource, Quality};
+use effectcraft_project::{GroupKind, Layer, LayerSource, Quality};
 use effectcraft_render::{EvalCtx, Renderer, styles};
 
 use crate::context::{Enc, GpuImage, KernelImages};
@@ -140,8 +139,8 @@ fn union(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
 const SIDE: u32 = 16;
 
 // One bit per admitted layer, in bottom-to-top order. Use the shader's
-// clipped, inflated bounds including the sampling margin. A Normal warp
-// outside these bounds only stores its already quantized backdrop.
+// clipped, inflated bounds including the sampling margin. A non-stencil
+// warp outside these bounds only stores its already quantized backdrop.
 fn coverage(size: (u32, u32), stack: &[Draw]) -> Vec<u32> {
     let cols = size.0.div_ceil(SIDE);
     let mut tiles = vec![0; (cols * size.1.div_ceil(SIDE)) as usize];
@@ -243,22 +242,31 @@ fn replay(e: &mut Enc, stack: &[Draw], sources: Vec<Arc<Buf>>, clear: GpuImage, 
     Some(canvas)
 }
 
+// draw_resident_fx leaves static stacks on the cached styled-buffer path.
+// Limit this to local blurs with no secondary layer or temporal reads.
+fn cached_source(r: &Renderer, ctx: &EvalCtx, l: &Layer) -> bool {
+    let Some(fx) = l.effects().filter(|fx| l.switches.effects && !fx.children.is_empty()) else { return true };
+    let local = fx.groups().filter(|g| g.enabled).all(|g| {
+        let GroupKind::Effect { effect } = &g.kind else { return false };
+        matches!(effect.as_str(), "ec.blur.gaussian" | "ec.blur.fastbox")
+    });
+    local && r.layer_is_static(ctx, l)
+}
+
 /// Only replace the plain styled-buffer branch of the walk.
 fn eligible(r: &Renderer, ctx: &EvalCtx, l: &Layer) -> bool {
     matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text)
         && !l.is_3d()
         && !l.switches.adjustment
-        && l.blend_mode == BlendMode::Normal
+        && !l.blend_mode.is_stencil()
         && !l.preserve_transparency
         && l.track_matte.is_none()
-        && (!l.switches.effects || l.effects().is_none_or(|fx| fx.children.is_empty()))
-        // A budget miss can restart the walk. Avoid a speculative second
-        // evaluation of an expression on this layer or one of its parents.
-        && (r.expr.is_none() || (l.parent.is_none() && !l.props.any_prop(&mut |p| p.has_expression())))
+        && r.can_preflight_layer(ctx, l)
         && r.single_placement(ctx, l)
         && r.quality(l) != Quality::Wireframe
         && !styles::active(ctx, l)
         && !r.paired_effect_motion(ctx, l)
+        && cached_source(r, ctx, l)
 }
 
 /// The finished body includes masks and working-space conversion. Keep
@@ -307,7 +315,7 @@ pub(crate) fn draw(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, size: (u32, u32), v
     let partial = count != visible.len();
     // Preserve single-layer movie fusion and the opt-in preview policy.
     // Nested scheduling only pays off when routing can skip some layers.
-    if (partial && !r.gpu_export) || ((partial || e.g.damage_export_only) && count < 2) || (r.depth() != 0 && count < 3) {
+    if (partial && (!r.gpu_export || count == 0)) || (e.g.damage_export_only && visible.len() < 2) || (r.depth() != 0 && count < 3) {
         return None;
     }
     let (stack, sources) = prepare(r, ctx, size, e.g.upload_budget(), &visible[..count])?;
@@ -424,6 +432,7 @@ mod tests {
     use super::*;
     use crate::Gpu;
     use crate::tests::{Pattern, Scene, gpu, set, v3};
+    use effectcraft_color::BlendMode;
     use effectcraft_keyframe::{Keyframe, Value};
     use effectcraft_project::BitDepth;
     use effectcraft_render::{Accelerator, Backend, LayerCache, RenderOpts};
@@ -595,6 +604,61 @@ mod tests {
         set(&mut cover, "transform/position", v3(14.5, 13.5));
         s.push(cover);
         s
+    }
+
+    #[test]
+    fn parented_blends_and_cached_blur_follow_the_full_gpu_walk() {
+        use effectcraft_project::{Expression, Property, build};
+
+        struct Host;
+        impl effectcraft_render::ExprHost for Host {
+            fn eval(&self, _: &EvalCtx, _: &Layer, _: &Property, value: &Value) -> Result<Value, String> {
+                Ok(value.clone())
+            }
+        }
+
+        let Some(g) = gpu() else { return };
+        let mut ctx = g.ctx.without_kernel("pointwise");
+        ctx.damage = Some(Default::default());
+        ctx.damage_export_only = true;
+        let tiled = Gpu::from_context(ctx);
+        let dense = Gpu::from_context(g.ctx.without_kernel("warp_tiles"));
+        let mut s = scene(BitDepth::Bpc16);
+        let mut parent = build::layer(&mut s.p, &s.comp, "Parent", LayerSource::Null, (100, 100), None);
+        set(&mut parent, "transform/anchor", v3(0.0, 0.0));
+        parent.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, v3(0.0, 0.0)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(21.5, 8.25))];
+        let pid = s.push(parent);
+        let mut blur = s.solid([0.7, 0.2, 0.5], 19, 13);
+        blur.blend_mode = BlendMode::Screen;
+        s.effect(&mut blur, "ec.blur.gaussian", &[("blurriness", Value::Scalar(4.0))]);
+        s.push(blur);
+        for mode in [BlendMode::Multiply, BlendMode::Dissolve] {
+            let mut over = s.solid([0.6, 0.8, 0.2], 17, 9);
+            over.parent = Some(pid);
+            over.blend_mode = mode;
+            set(&mut over, "transform/opacity", Value::Scalar(58.0));
+            s.push(over);
+        }
+        for live in [false, true] {
+            if live {
+                let layer = s.p.comp_mut(s.cid).unwrap().layers.iter_mut().find(|l| l.id == pid).unwrap();
+                layer.props.prop_mut("transform/position").unwrap().expr = Some(Expression { text: "value".into(), enabled: true });
+            }
+            let cache = LayerCache::new(8 << 20);
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: false, ..Default::default() });
+            r.cache = Some(&cache);
+            r.gpu_export = true;
+            r.expr = Some(&Host);
+            for t in [Tick::ZERO, Tick::from_seconds_f64(0.5)] {
+                assert_eq!(tiled.render(&r, s.cid, t).unwrap(), dense.render(&r, s.cid, t).unwrap());
+                let history = tiled.ctx.damage.as_ref().unwrap().lock().unwrap();
+                let stack = &history.as_ref().unwrap().stack;
+                let contains = |mode| stack.iter().any(|d| d.plan.params.u[0][0] == crate::ops::mode_id(mode));
+                assert!(contains(BlendMode::Screen));
+                assert_eq!(contains(BlendMode::Dissolve), !live);
+            }
+        }
     }
 
     #[test]
