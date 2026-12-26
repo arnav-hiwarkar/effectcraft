@@ -1,0 +1,80 @@
+levels 0 
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+moving8 0 
+odd 0 
+deep 0 
+before moving8 h264  b351c42b9578 lost 0 | gpu transfers: 116 uploads (121281984 bytes), 32 readbacks (39109888 bytes) so far |  | 3 GPU frame(s) | timing: export took 8.50 s for 24 frames (2.82 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 8.45 s, encoder 0.44 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); att
+bench/all.sh: line 11: [: =: unary operator expected
+cat: '/home/runner/work/effectcraft/effectcraft/b/out/g/*': No such file or directory
+gpu moving8 f.mp4 gpu moving8 f.mp4 e3b0c44298fc lost 0 |  |  |  | 
+before moving8 hevc  4f2fe3116c9d lost 0 | gpu transfers: 116 uploads (121281984 bytes), 32 readbacks (359826688 bytes) so far |  | 3 GPU frame(s) | timing: export took 6.33 s for 24 frames (3.79 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 5.62 s, encoder 3.84 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); att
+bench/all.sh: line 11: [: =: unary operator expected
+cat: '/home/runner/work/effectcraft/effectcraft/b/out/g/*': No such file or directory
+gpu moving8 f.mp4 gpu moving8 f.mp4 e3b0c44298fc lost 0 |  |  |  | 
+before moving8 hevc --profile main10 69f8f83e9945 lost 0 | gpu transfers: 116 uploads (121281984 bytes), 32 readbacks (359826688 bytes) so far |  | 3 GPU frame(s) | timing: export took 6.23 s for 24 frames (3.85 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 5.54 s, encoder 3.85 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); att
+bench/all.sh: line 11: [: =: unary operator expected
+cat: '/home/runner/work/effectcraft/effectcraft/b/out/g/*': No such file or directory
+gpu moving8 f.mp4 gpu moving8 f.mp4 e3b0c44298fc lost 0 |  |  |  | 
+before moving8 av1 --profile main10 f419a2892bd8 lost 16 | gpu transfers: 64 uploads (78681408 bytes), 19 readbacks (168133888 bytes) so far |  | 3 GPU frame(s) | timing: export took 3.93 s for 24 frames (6.10 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 3.24 s, encoder 1.85 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); att
+thread '<unnamed>' (3387) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+2026-12-26T12:57:41.891Z ERROR [?] effectcraft_gpu::readback: GPU operation failed (If the queue is empty, the current submission index (92) should be at least the wait submission index (94)); context retired
+bench/all.sh: line 11: [: =: unary operator expected
+cat: '/home/runner/work/effectcraft/effectcraft/b/out/g/*': No such file or directory
+gpu moving8 f.mp4 gpu moving8 f.mp4 e3b0c44298fc lost 0 |  |  |  | 
+before moving8 webm  9639380edf2f lost 16 | gpu transfers: 64 uploads (78681408 bytes), 19 readbacks (168133888 bytes) so far |  | 3 GPU frame(s) | timing: export took 3.19 s for 24 frames (7.52 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 3.02 s, encoder 0.79 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); att
+thread '<unnamed>' (3468) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/resource.rs:948:17:
+2026-12-26T12:57:47.074Z ERROR [?] effectcraft_gpu::readback: GPU operation failed (If the queue is empty, the current submission index (108) should be at least the wait submission index (110)); context retired
+bench/all.sh: line 11: [: =: unary operator expected
+cat: '/home/runner/work/effectcraft/effectcraft/b/out/g/*': No such file or directory
+gpu moving8 f.webm gpu moving8 f.webm e3b0c44298fc lost 0 |  |  |  | 
+before odd h264  9510241e2b5d lost 0 | gpu transfers: 116 uploads (34115744 bytes), 32 readbacks (91515072 bytes) so far |  | 3 GPU frame(s) | timing: export took 2.80 s for 24 frames (8.58 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.78 s, encoder 0.14 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); att
+bench/all.sh: line 11: [: =: unary operator expected
+cat: '/home/runner/work/effectcraft/effectcraft/b/out/g/*': No such file or directory
+gpu odd f.mp4 gpu odd f.mp4 e3b0c44298fc lost 0 |  |  |  | 
+before odd hevc  ba306aef6aa6 lost 0 | gpu transfers: 116 uploads (34115744 bytes), 32 readbacks (91515072 bytes) so far |  | 3 GPU frame(s) | timing: export took 2.16 s for 24 frames (11.13 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.93 s, encoder 1.33 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); at
+bench/all.sh: line 11: [: =: unary operator expected
+cat: '/home/runner/work/effectcraft/effectcraft/b/out/g/*': No such file or directory
+gpu odd f.mp4 gpu odd f.mp4 e3b0c44298fc lost 0 |  |  |  | 
+before odd hevc --profile main10 64f12cb78f8a lost 0 | gpu transfers: 116 uploads (34115744 bytes), 32 readbacks (91515072 bytes) so far |  | 3 GPU frame(s) | timing: export took 2.18 s for 24 frames (11.02 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.94 s, encoder 1.35 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); at
+bench/all.sh: line 11: [: =: unary operator expected
+cat: '/home/runner/work/effectcraft/effectcraft/b/out/g/*': No such file or directory
+gpu odd f.mp4 gpu odd f.mp4 e3b0c44298fc lost 0 |  |  |  | 
+before odd av1 --profile main10 68bbbe9af9c4 lost 0 | gpu transfers: 116 uploads (34115744 bytes), 32 readbacks (91515072 bytes) so far |  | 3 GPU frame(s) | timing: export took 1.99 s for 24 frames (12.05 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.86 s, encoder 0.83 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); at
+bench/all.sh: line 11: [: =: unary operator expected
+cat: '/home/runner/work/effectcraft/effectcraft/b/out/g/*': No such file or directory
+gpu odd f.mp4 gpu odd f.mp4 e3b0c44298fc lost 0 |  |  |  | 
+before odd webm  adc756589d4f lost 0 | gpu transfers: 116 uploads (34115744 bytes), 32 readbacks (91515072 bytes) so far |  | 3 GPU frame(s) | timing: export took 1.74 s for 24 frames (13.83 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.70 s, encoder 0.24 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); at
+bench/all.sh: line 11: [: =: unary operator expected
+cat: '/home/runner/work/effectcraft/effectcraft/b/out/g/*': No such file or directory
+gpu odd f.webm gpu odd f.webm e3b0c44298fc lost 0 |  |  |  | 
+before deep h264  f8a43a9a337d lost 0 | gpu transfers: 116 uploads (33441216 bytes), 32 readbacks (90477952 bytes) so far |  | 3 GPU frame(s) | timing: export took 2.75 s for 24 frames (8.73 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.72 s, encoder 0.17 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); att
+bench/all.sh: line 11: [: =: unary operator expected
+cat: '/home/runner/work/effectcraft/effectcraft/b/out/g/*': No such file or directory
+gpu deep f.mp4 gpu deep f.mp4 e3b0c44298fc lost 0 |  |  |  | 
+before deep hevc  ea70f8fd61ca lost 0 | gpu transfers: 116 uploads (33441216 bytes), 32 readbacks (90477952 bytes) so far |  | 3 GPU frame(s) | timing: export took 2.49 s for 24 frames (9.63 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.01 s, encoder 2.00 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); att
+bench/all.sh: line 11: [: =: unary operator expected
+cat: '/home/runner/work/effectcraft/effectcraft/b/out/g/*': No such file or directory
+gpu deep f.mp4 gpu deep f.mp4 e3b0c44298fc lost 0 |  |  |  | 
+before deep hevc --profile main10 0089ecdd25a5 lost 0 | gpu transfers: 116 uploads (33441216 bytes), 32 readbacks (90477952 bytes) so far |  | 3 GPU frame(s) | timing: export took 2.52 s for 24 frames (9.52 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.01 s, encoder 2.07 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); att
+bench/all.sh: line 11: [: =: unary operator expected
+cat: '/home/runner/work/effectcraft/effectcraft/b/out/g/*': No such file or directory
+gpu deep f.mp4 gpu deep f.mp4 e3b0c44298fc lost 0 |  |  |  | 
+before deep av1 --profile main10 b65f26c6cdcd lost 0 | gpu transfers: 116 uploads (33441216 bytes), 32 readbacks (90477952 bytes) so far |  | 3 GPU frame(s) | timing: export took 2.20 s for 24 frames (10.90 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.01 s, encoder 1.25 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); at
+bench/all.sh: line 11: [: =: unary operator expected
+cat: '/home/runner/work/effectcraft/effectcraft/b/out/g/*': No such file or directory
+gpu deep f.mp4 gpu deep f.mp4 e3b0c44298fc lost 0 |  |  |  | 
+before deep webm  a4d98cf8c63c lost 0 | gpu transfers: 116 uploads (33441216 bytes), 32 readbacks (90477952 bytes) so far |  | 3 GPU frame(s) | timing: export took 1.76 s for 24 frames (13.61 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.72 s, encoder 0.32 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); at
+bench/all.sh: line 11: [: =: unary operator expected
+cat: '/home/runner/work/effectcraft/effectcraft/b/out/g/*': No such file or directory
+gpu deep f.webm gpu deep f.webm e3b0c44298fc lost 0 |  |  |  | 
+before moving4k hevc --profile main10 f07b5df3f28e lost 0 | gpu transfers: 93 uploads (969833136 bytes), 26 readbacks (2426583440 bytes) so far |  | 1 GPU frame(s) | timing: export took 37.77 s for 18 frames (0.48 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 36.03 s, encoder 15.31 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); 
+gpu moving4k hevc --profile main10 f07b5df3f28e lost 0 | gpu transfers: 93 uploads (969833136 bytes), 26 readbacks (485693840 bytes) so far |  | 1 GPU frame(s) | timing: export took 36.84 s for 18 frames (0.49 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 35.16 s, encoder 15.39 s, writing output 0.00 s. Initial compositor: GPU Acceleration (set by EFFECTCRAFT_RQ_RENDERER); 
