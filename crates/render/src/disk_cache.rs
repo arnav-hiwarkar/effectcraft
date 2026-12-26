@@ -416,14 +416,19 @@ impl Payload {
                     }
                 }
             }
-            Payload::Encoded(unit, files) => one(key, &|| {
+            Payload::Encoded(unit, files) => {
+                // The same key can name an older source snapshot. A late job
+                // from that snapshot must not displace a fresh piece either.
+                if !files.unchanged(None) {
+                    return;
+                }
                 let piece = encode_unit(&unit);
                 let mut payload = Vec::with_capacity(piece.len() + 80);
                 files.encode(&mut payload);
                 payload.extend_from_slice(&key.to_le_bytes());
                 payload.extend_from_slice(&piece);
-                payload
-            }),
+                cache.write_format(kind, key, format, &payload);
+            }
             Payload::Lz4(raw) => one(key, &|| lz4_flex::compress_prepend_size(&raw)),
         }
     }
@@ -1799,7 +1804,7 @@ impl DiskCache {
     /// Write an entry now (atomic rename), then evict down to the limit.
     fn write_format(&self, kind: Kind, key: u128, format: u8, payload: &[u8]) {
         // (a folder being deleted takes nothing new: see `pending_name`)
-        if self.contains(kind, key) || pending(&self.dir, kind) {
+        if (kind != Kind::Encoded && self.contains(kind, key)) || pending(&self.dir, kind) {
             return;
         }
         let path = self.path(kind, key);
@@ -2223,9 +2228,7 @@ impl DiskCache {
         let Some(entry) = EntryFiles::of(files, None) else { return false };
         // (from a buffer an earlier render made, too)
         let since = files.since().map_or(since, |s| s.min(since));
-        self.contains(Kind::Encoded, key)
-            || self.accepts_writes()
-                && self.enqueue_format(Kind::Encoded, key, FORMAT_ENCODED_FILES, Payload::Encoded(unit, entry.clone()), Some((&entry, since)))
+        self.accepts_writes() && self.enqueue_format(Kind::Encoded, key, FORMAT_ENCODED_FILES, Payload::Encoded(unit, entry.clone()), Some((&entry, since)))
     }
 
     /// The most plane bytes one queued write of decoded footage channels holds: a caller copying
