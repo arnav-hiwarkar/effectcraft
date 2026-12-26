@@ -60,6 +60,7 @@ mod bokeh;
 mod classic3d;
 mod command_budget;
 mod context;
+mod damage;
 pub mod deferred;
 mod diagnostics;
 mod effects;
