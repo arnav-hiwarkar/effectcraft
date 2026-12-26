@@ -735,7 +735,11 @@ pub(crate) fn mix(cx: &Cx, start: effectcraft_time::Tick, n: usize, sr: u32) -> 
 
 pub(crate) fn mix_channels(cx: &Cx, start: Tick, n: usize, sr: u32, channels: u8) -> Vec<f32> {
     let st = effectcraft_render::audio::mix_comp(&cx.project, cx.footage, cx.expr, cx.comp, start, n, sr);
-    if channels == 1 { st.as_chunks::<2>().0.iter().map(|p| (p[0] + p[1]) * 0.5).collect() } else { st }
+    if channels == 1 { mono(&st).collect() } else { st }
+}
+
+pub(crate) fn mono(stereo: &[f32]) -> impl Iterator<Item = f32> {
+    stereo.as_chunks::<2>().0.iter().map(|p| (p[0] + p[1]) * 0.5)
 }
 
 /// PCM bytes of samples in `fmt` (little or big endian).
