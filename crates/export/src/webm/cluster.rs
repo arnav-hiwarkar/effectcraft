@@ -67,9 +67,9 @@ impl Element {
 }
 
 /// Coalesce adjacent headers before calling Out. The longest prefix is the
-/// reference (4), additions (10), more (9), add ID (3) and additional (9).
+/// reference (10), additions (10), more (9), add ID (3) and additional (9).
 fn prefix(out: &mut impl Write, fill: impl FnOnce(&mut &mut [u8]) -> io::Result<()>) -> Result<()> {
-    let mut buf = [0; 40];
+    let mut buf = [0; 48];
     let mut dst = &mut buf[..];
     fill(&mut dst).map_err(crate::io)?;
     let remaining = dst.len();
@@ -78,7 +78,7 @@ fn prefix(out: &mut impl Write, fill: impl FnOnce(&mut &mut [u8]) -> io::Result<
 
 struct AlphaGroup<'a> {
     outer: Element,
-    reference: Option<i16>,
+    reference: Option<i64>,
     additions: Element,
     more: Element,
     additional: Element,
@@ -86,12 +86,12 @@ struct AlphaGroup<'a> {
 }
 
 impl<'a> AlphaGroup<'a> {
-    fn new(block: &Element, reference: Option<i16>, alpha: &'a [u8]) -> Result<Self> {
+    fn new(block: &Element, reference: Option<i64>, alpha: &'a [u8]) -> Result<Self> {
         let additional = Element::new(0xA5, alpha.len() as u64)?;
-        // BlockAddID is always EE 81 01. ReferenceBlock is FB 82 and a signed i16.
+        // BlockAddID is always EE 81 01. Sparse video can need a signed reference wider than i16.
         let more = Element::new(0xA6, 3 + additional.total)?;
         let additions = Element::new(0x75A1, more.total)?;
-        let reference_len = if reference.is_some() { 4 } else { 0 };
+        let reference_len = reference.map_or(0, |delta| if i16::try_from(delta).is_ok() { 4 } else { 10 });
         // Even two maximum-sized children plus the reference fit in u64.
         // Each parent must itself fit the smaller EBML limit.
         let outer = Element::new(0xA0, block.total + reference_len + additions.total)?;
@@ -101,8 +101,13 @@ impl<'a> AlphaGroup<'a> {
     fn write_tail(&self, out: &mut impl Write) -> Result<()> {
         prefix(out, |dst| {
             if let Some(delta) = self.reference {
-                dst.write_all(&[0xFB, 0x82])?;
-                dst.write_all(&delta.to_be_bytes())?;
+                if let Ok(short) = i16::try_from(delta) {
+                    dst.write_all(&[0xFB, 0x82])?;
+                    dst.write_all(&short.to_be_bytes())?;
+                } else {
+                    dst.write_all(&[0xFB, 0x88])?;
+                    dst.write_all(&delta.to_be_bytes())?;
+                }
             }
             self.additions.header(dst)?;
             self.more.header(dst)?;
@@ -157,7 +162,7 @@ impl<'a> Packet<'a> {
             }
             Some(Group::Tail { outer: Element::new(0xA0, block.total + 7)?, discard_ns: self.discard_ns as i32 })
         } else if let Some(alpha) = self.alpha {
-            let reference = self.prev_ms.filter(|_| !self.key).map(|p| p.saturating_sub(self.ms).clamp(i64::from(i16::MIN), -1) as i16);
+            let reference = self.prev_ms.filter(|_| !self.key).map(|p| p.saturating_sub(self.ms).min(-1));
             Some(Group::Alpha(AlphaGroup::new(&block, reference, alpha)?))
         } else {
             None
@@ -185,10 +190,36 @@ impl<'a> Packet<'a> {
     }
 }
 
+/// A render batch can exceed the signed 16-bit Block timecode range, even
+/// with just one video frame and its interleaved Opus packets. Keep the fast
+/// single-cluster route for ordinary batches. Split only after interleaving.
+pub(crate) fn write_clusters<T>(out: &mut impl Write, seg_len: &mut u64, frames: &mut [T], packet: impl Fn(&T) -> Packet<'_>) -> Result<()> {
+    let limit = i64::from(i16::MAX);
+    let (min, max) = frames.iter().map(|f| packet(f).ms).fold((i64::MAX, i64::MIN), |(lo, hi), t| (lo.min(t), hi.max(t)));
+    if max.saturating_sub(min) <= limit {
+        return write_cluster(out, seg_len, frames, packet);
+    }
+    frames.sort_by_key(|f| {
+        let p = packet(f);
+        (p.ms, p.track)
+    });
+    let mut remaining = frames;
+    let mut len = *seg_len;
+    while let Some(first) = remaining.first() {
+        let last = packet(first).ms.saturating_add(limit);
+        let count = remaining.partition_point(|f| packet(f).ms <= last);
+        let (group, rest) = remaining.split_at_mut(count);
+        write_cluster(out, &mut len, group, &packet)?;
+        remaining = rest;
+    }
+    *seg_len = len;
+    Ok(())
+}
+
 /// Preserve insertion order for packets with identical track and timestamp.
 /// Preflight the whole Segment before writing even the Cluster ID. A write
 /// failure aborts the export through the caller's existing cleanup path.
-pub(crate) fn write_cluster<T>(out: &mut impl Write, seg_len: &mut u64, frames: &mut [T], packet: impl Fn(&T) -> Packet<'_>) -> Result<()> {
+fn write_cluster<T>(out: &mut impl Write, seg_len: &mut u64, frames: &mut [T], packet: impl Fn(&T) -> Packet<'_>) -> Result<()> {
     frames.sort_by_key(|frame| {
         let p = packet(frame);
         (p.ms, p.track)
