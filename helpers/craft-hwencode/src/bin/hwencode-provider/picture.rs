@@ -1,17 +1,16 @@
-//! Exchange slots contain tightly packed planar Y, U, V. Only the encoder
-//! pipe consumes semiplanar NV12 or P010. Strides and offsets are in bytes.
+//! Tight planar Y, U, V or pipe-ready NV12/P010LE in the same exchange slots.
+//! Strides and offsets are in bytes.
 use std::fs::File;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use super::windows::FileExt;
 
-use super::{Open, Result, invalid};
+use super::{Input, Open, Region, Result, Surface, invalid};
 
 pub(super) struct Picture {
     pub bytes: Vec<u8>,
     chroma: Vec<u8>,
-    ten: bool,
 }
 
 impl Picture {
@@ -28,14 +27,39 @@ impl Picture {
                 plane.fill(code);
             }
         }
-        Self { bytes, chroma: vec![0; len / 3], ten }
+        Self { bytes, chroma: Vec::new() }
     }
 
-    pub fn read(&mut self, file: &File, offset: u64) -> Result<()> {
-        let (y, uv) = self.bytes.split_at_mut(self.chroma.len() * 2);
-        file.read_exact_at(y, offset)?;
-        file.read_exact_at(&mut self.chroma, offset + y.len() as u64)?;
-        pack(y, &self.chroma, uv, self.ten)
+    pub fn read(&mut self, file: &File, plan: &Open, index: usize, input: Input<'_>) -> Result<Region> {
+        match input {
+            Input::Planar(planes) => {
+                let slot = plan.slot(index, planes)?;
+                let y_len = self.bytes.len() * 2 / 3;
+                let (y, uv) = self.bytes.split_at_mut(y_len);
+                file.read_exact_at(y, slot.input.offset)?;
+                // Allocate once, only if this job ever submits a planar frame.
+                self.chroma.resize(uv.len(), 0);
+                file.read_exact_at(&mut self.chroma, slot.input.offset + y.len() as u64)?;
+                pack(y, &self.chroma, uv, plan.bit_depth == 10)?;
+                Ok(slot.out)
+            }
+            Input::Surface(layout) => {
+                if layout != Surface::for_depth(plan.bit_depth) {
+                    return Err(invalid("surface layout does not match the open format"));
+                }
+                // Open validated the exact input length and disjoint regions.
+                let slot = plan.slots.get(index).ok_or_else(|| invalid("unknown slot"))?;
+                file.read_exact_at(&mut self.bytes, slot.input.offset)?;
+                if layout == Surface::P010le {
+                    // Reduce the low bytes across Y and UV without rewriting any samples.
+                    let low = self.bytes.chunks_exact(2).fold(0, |bits, word| bits | word[0]);
+                    if low & 0x3f != 0 {
+                        return Err(invalid("expected high-aligned P010LE samples"));
+                    }
+                }
+                Ok(slot.out)
+            }
+        }
     }
 }
 
@@ -69,6 +93,97 @@ fn pack(y: &mut [u8], chroma: &[u8], uv: &mut [u8], ten: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::{Plane, Request};
+    use serde_json::json;
+
+    #[test]
+    fn surface_requests_cannot_override_the_slot_layout() {
+        let mut raw = json!({"op":"encode.surface","job":1,"frame":0,"slot":0,"layout":"nv12"});
+        for malformed in [json!(0), json!({"nv12":null})] {
+            let mut request = raw.clone();
+            request["layout"] = malformed;
+            assert!(serde_json::from_value::<Request>(request).is_err());
+        }
+        raw["planes"] = json!([]);
+        assert!(serde_json::from_value::<Request>(raw.clone()).is_err());
+        raw.as_object_mut().unwrap().remove("planes");
+        raw["stride"] = json!(256);
+        assert!(serde_json::from_value::<Request>(raw).is_err());
+    }
+
+    #[test]
+    fn mixed_slots_preserve_pipe_bytes_and_reject_bad_surfaces() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("hwencode-slots-{}", std::process::id()));
+        let file = File::create_new(&path)?;
+        for (profile, depth, layout, wrong) in [
+            ("main", 8, "nv12", Surface::P010le),
+            ("main10", 10, "p010le", Surface::Nv12),
+        ] {
+            let ten = depth == 10;
+            let stride = if ten { 256u32 } else { 128 };
+            let y = u64::from(stride) * 128;
+            let len = y * 3 / 2;
+            let at = len + 4096;
+            let plan: Open = serde_json::from_value(json!({
+                "job":1,"device":"qsv","codec":"hevc","profile":profile,"bit_depth":depth,
+                "width":128,"height":128,"rate":[30,1],"bitrate_kbps":1000,"keyint":30,
+                "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
+                "slots":[
+                    {"in":{"offset":0,"len":len},"out":{"offset":len,"len":4096}},
+                    {"in":{"offset":at,"len":len},"out":{"offset":at+len,"len":4096}}
+                ]
+            })).unwrap();
+            file.set_len(at * 2)?;
+            plan.validate("qsv", file.metadata()?.len())?;
+            let Request::Surface { slot, layout, .. } = serde_json::from_value(json!({
+                "op":"encode.surface","job":1,"frame":0,"slot":1,"layout":layout
+            })).unwrap() else { panic!("expected surface") };
+            let planes = [
+                Plane { offset: 0, stride, size: [128, 128], len: y },
+                Plane { offset: y, stride: stride / 2, size: [64, 64], len: y / 4 },
+                Plane { offset: y + y / 4, stride: stride / 2, size: [64, 64], len: y / 4 },
+            ];
+            let mut planar = Vec::new();
+            for (count, code) in [(128u16 * 128, 85u16), (64 * 64, 99), (64 * 64, 176)] {
+                for i in 0..count {
+                    if ten {
+                        planar.extend((code * 4 + i % 4).to_le_bytes());
+                    } else {
+                        planar.push((code + i % 4) as u8);
+                    }
+                }
+            }
+            file.write_all_at(&planar, 0)?;
+            let mut oracle = Picture::black(&plan);
+            oracle.read(&file, &plan, 0, Input::Planar(&planes))?;
+            file.write_all_at(&oracle.bytes, at)?;
+            let mut picture = Picture::black(&plan);
+            let out = picture.read(&file, &plan, slot, Input::Surface(layout))?;
+            assert_eq!(out.offset, plan.slots[slot].out.offset);
+            assert_eq!(picture.bytes, oracle.bytes);
+            assert_eq!(picture.chroma.capacity(), 0);
+            file.write_all_at(&[0, 0], 0)?;
+            picture.read(&file, &plan, 0, Input::Planar(&planes))?;
+            assert_ne!(picture.bytes, oracle.bytes);
+            picture.read(&file, &plan, slot, Input::Surface(layout))?;
+            assert_eq!(picture.bytes, oracle.bytes);
+            assert!(picture.read(&file, &plan, slot, Input::Surface(wrong)).is_err());
+            let unknown = serde_json::from_value(json!("nv21")).unwrap();
+            assert!(picture.read(&file, &plan, slot, Input::Surface(unknown)).is_err());
+            assert!(picture.read(&file, &plan, slot + 1, Input::Surface(layout)).is_err());
+            if ten {
+                for offset in [0, y, len - 2] {
+                    file.write_all_at(&[0x20], at + offset)?;
+                    assert!(picture.read(&file, &plan, slot, Input::Surface(layout)).is_err());
+                    file.write_all_at(&[0], at + offset)?;
+                }
+            }
+            file.set_len(at + len - 1)?;
+            assert!(picture.read(&file, &plan, slot, Input::Surface(layout)).is_err());
+        }
+        drop(file);
+        std::fs::remove_file(path)
+    }
 
     #[test]
     fn p010_preserves_low_bits_and_interleaves_u_first() {
