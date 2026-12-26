@@ -477,6 +477,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     let plan = StreamPlan::vp9(&cfg, alpha, total);
     let stream = Stream::new(job, comp, plan, || format!("{codes:?}{cfg:?}"));
     let mut runs = Runs::new(stream.as_ref(), total, 1);
+    runs.repeat(gops.encoders().len());
     let mut i = 0;
     let mut pixels = Vec::new();
     while i < total {

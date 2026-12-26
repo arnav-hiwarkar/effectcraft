@@ -1561,6 +1561,7 @@ async fn movie_attempt(
     let mut gops = encoders.start(job, &tracks, workers, external)?;
     let MovieRuns { plan, stream, mut fresh_end, mut capture } = movie_runs(job, comp, &tracks, keyint, even, gops.first().as_ref())?;
     let mut runs = Runs::new(stream.as_ref(), total, plan.ahead(window.frames));
+    runs.repeat(gops.encoders().len());
     let first_run = Some(runs.next(0)).filter(|part| !part.replay()).map(|part| part.end.min(fresh_end));
     match first_run {
         Some(end) if end < total && brand == Brand::Mp4 => {
@@ -1727,7 +1728,7 @@ async fn movie_attempt(
             fresh_end = replay_groups(job, &mut i, total, &mut capture, |packet, taken| {
                 // A replay never enters the capture dictionary a second time.
                 write_video(&mut audio, &mut mux, std::slice::from_ref(packet), taken, &mut None)?;
-                job.wrote_replay();
+                job.wrote_replay(1);
                 audio_after(&mut audio, &mut mux, taken, &mut cursor)?;
                 st.advance(1)
             })?;

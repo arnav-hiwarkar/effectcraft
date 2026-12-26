@@ -826,8 +826,8 @@ impl<'a> Cx<'a> {
         let _ = self.replay_plan.set(frames);
     }
 
-    pub(crate) fn wrote_replay(&self) {
-        self.replay_written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    pub(crate) fn wrote_replay(&self, frames: u64) {
+        self.replay_written.fetch_add(frames, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Where the job's time went, for the render log and the [`crate::Report`].
@@ -957,7 +957,7 @@ impl<'a> Cx<'a> {
     }
 
     /// The compositor frames render on: the choice, or the project's until it is made.
-    fn backend(&self) -> crate::JobRenderer {
+    pub(crate) fn backend(&self) -> crate::JobRenderer {
         self.choice().map_or_else(|| self.project_renderer(), |c| c.renderer)
     }
 

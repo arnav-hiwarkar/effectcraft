@@ -252,6 +252,10 @@ mod tests {
     // Original synthetic packets exercise the cache and mux boundary only.
     // The export integration tests cover the software codecs and decoding.
     fn with_stream(test: impl FnOnce(&Stream<'_, '_>, &str)) {
+        with_frames(5, test);
+    }
+
+    fn with_frames(total: u64, test: impl FnOnce(&Stream<'_, '_>, &str)) {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("input");
         fs::write(&source, b"original").unwrap();
@@ -276,7 +280,7 @@ mod tests {
             options: JobOptions { strict_footage: true, kept: Some(&cache), ..Default::default() },
         };
         let cx = Cx::new(&job);
-        let stream = Stream::new(&cx, cx.comp().unwrap(), StreamPlan::mp4(&output, 3, 5), || "test".into()).unwrap();
+        let stream = Stream::new(&cx, cx.comp().unwrap(), StreamPlan::mp4(&output, 3, total), || "test".into()).unwrap();
         test(&stream, source.to_str().unwrap());
     }
 
@@ -293,6 +297,76 @@ mod tests {
         }
         stream.finish();
         stream.kept.cache.flush();
+    }
+
+    /// Groups of three frames that all show the same picture. Only the first is made, unless
+    /// what it was drawn from is not known: then all of them are, in one run.
+    #[test]
+    fn a_group_shown_again_is_read_back_and_a_lost_one_rejoins_the_rest() {
+        for known in [true, false] {
+            with_frames(9, |stream, _| {
+                let mut runs = Runs::new(Some(stream), 9, 1);
+                runs.plan_repeats(1);
+                let first = runs.next(0);
+                assert!(first.fresh);
+                assert_eq!((first.start, first.end), (0, 3));
+                for k in 0..3 {
+                    if known || k != 1 {
+                        stream.kept.note(k, ReadFiles::default());
+                    }
+                    stream.add(&[k as u8 + 1], None, k == 0, 0, k + 1);
+                }
+                assert!(runs.ended(3));
+                stream.finish();
+                // (not flushed: the reader waits for the writer)
+                if !known {
+                    let rest = runs.next(3);
+                    assert!(rest.fresh);
+                    assert_eq!((rest.start, rest.end), (3, 9));
+                    return;
+                }
+                for start in [3, 6] {
+                    let mut bytes = Vec::new();
+                    runs.next(start)
+                        .write_packets(|_, packet| {
+                            bytes.extend_from_slice(&packet.data);
+                            Ok(())
+                        })
+                        .unwrap();
+                    assert_eq!(bytes, [1, 2, 3]);
+                }
+                assert_eq!(stream.kept.reused.load(Ordering::Relaxed), 0, "nothing came from an earlier export");
+                assert!(stream.kept.replay_valid());
+            });
+        }
+    }
+
+    #[test]
+    fn repeats_are_set_apart_only_where_no_round_of_groups_is_added() {
+        let rounds = |pieces: &[Piece], lanes: u64| -> u64 {
+            pieces.iter().filter(|p| matches!(p, Piece::Make { .. })).map(|p| (p.range().end - p.range().start).div_ceil(2).div_ceil(lanes)).sum()
+        };
+        for groups in 1..=9u32 {
+            // The last group is one frame short.
+            let total = u64::from(groups) * 2 - 1;
+            for bits in 0..1u32 << groups {
+                let again: Vec<bool> = (0..groups).map(|g| (bits >> g) & 1 == 1).collect();
+                for lanes in 1..=5 {
+                    let mut pieces = Vec::new();
+                    super::super::cut_repeats(0..total, 2, &again, lanes, &mut pieces);
+                    let mut at = 0;
+                    for piece in &pieces {
+                        assert_eq!(piece.range().start, at);
+                        at = piece.range().end;
+                        if let Piece::Again { start, .. } = piece {
+                            assert!(again[*start as usize / 2], "a new group was left out");
+                        }
+                    }
+                    assert_eq!(at, total);
+                    assert!(rounds(&pieces, lanes as u64) <= rounds(&[Piece::Make { start: 0, end: total }], lanes as u64), "{again:?} on {lanes}");
+                }
+            }
+        }
     }
 
     #[test]
