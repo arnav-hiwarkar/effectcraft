@@ -71,6 +71,8 @@ fn grey(o: &EncodeOpen) -> (Vec<u8>, [Vec<u8>; 2]) {
 }
 
 fn helper() {
+    // Untimed reference export. The same 8-bit planar pictures go to both real encoders.
+    let mut reference = std::env::var_os("EC_RAW_REFERENCE").map(|p| File::create_new(p).unwrap());
     let (mut file, mut open, mut two) = (None::<File>, None::<EncodeOpen>, Default::default());
     let (mut buf, mut busy, mut n) = (vec![], Duration::ZERO, 0u32);
     for line in std::io::stdin().lock().lines() {
@@ -85,7 +87,7 @@ fn helper() {
                 let (config, samples) = grey(&o);
                 two = samples;
                 buf = vec![0u8; (o.width * o.height * 3 / 2) as usize];
-                say(&VideoReply::EncodeOpened { job: o.job, codec_config: base64(&config), delay: 0, reorder: None });
+                say(&VideoReply::EncodeOpened { job: o.job, codec_config: base64(&config), delay: 0, reorder: None, hardware: false });
                 open = Some(o);
             }
             VideoRequest::EncodeFrame { job, frame, slot, planes } => {
@@ -98,6 +100,10 @@ fn helper() {
                     at += p.len as usize;
                 }
                 std::hint::black_box(&buf);
+                if let Some(output) = &mut reference {
+                    assert!(at == buf.len() && frame < 300);
+                    output.write_all(&buf).unwrap();
+                }
                 let data: &Vec<u8> = &two[frame as usize % 2];
                 f.seek(SeekFrom::Start(o.slots[slot as usize].out.offset)).unwrap();
                 f.write_all(data).unwrap();

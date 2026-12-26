@@ -3,32 +3,46 @@ on:
   push:
     branches: ['10wh/bench-hw-vt']
 permissions:
-  contents: write
+  contents: read
 defaults:
   run: { shell: 'bash -eo pipefail {0}' }
 jobs:
   mac:
     runs-on: macos-26
     timeout-minutes: 100
+    env:
+      APP: 46b4f4f5bf68db51e4081f41b676b5b7e2277d50
+      PATCH_REF: 03bec56907355febbcae70b06b7f8e2b18c24d8c
     steps:
       - uses: actions/checkout@v4
-        with: { ref: 10wh/hw-vt, fetch-depth: 0 }
+        with: { ref: '${{ env.APP }}', fetch-depth: 0 }
       - uses: Swatinem/rust-cache@v2
         with: { prefix-key: hw-mac, workspaces: ". -> target\nhelpers/videotoolbox -> target" }
-      # (the helper first: it fails fast and is all that is new)
       - run: cd helpers/videotoolbox && cargo clippy --all-targets -- -D warnings && cargo build --release
       - run: |
-          git fetch -q origin ${{ github.sha }}
-          mkdir /tmp/b && git archive ${{ github.sha }} hw bench | tar x -C /tmp/b
+          test "$(git rev-parse HEAD)" = "$APP"
+          mkdir /tmp/b
+          git archive "$GITHUB_SHA" hw bench | tar x -C /tmp/b
+          git show "$PATCH_REF":patches/allfast.patch > /tmp/lib.patch
+          echo 'c9d6cddcd02a171e05dc8a2bc8856c00246c833e8d14e3b9a0b95352ecfef98d  /tmp/lib.patch' | shasum -a 256 -c -
+          # Use the existing pinned Cargo dependency as the base. Verify the active override.
+          cargo fetch --locked
+          mkdir /tmp/lib
+          git -C "$HOME"/.cargo/git/checkouts/craft-libs-*/a754ce6 archive a754ce614e68eaa6f767c8ede383085666f89264 | tar x -C /tmp/lib
+          (cd /tmp/lib && git apply /tmp/lib.patch)
+          echo 'paths = ["/tmp/lib/crates/video"]' > /tmp/video.toml
           cp /tmp/b/hw/null_helper.rs crates/host/examples/
-          cargo build --release -p effectcraft-cli
-          cargo build --release -p effectcraft-host --examples
-      - run: bash /tmp/b/hw/mac.sh 2>&1 | tee results.txt
-      - if: always()
-        run: bash /tmp/b/bench/publish.sh hw-vt-export results.txt
-        env: { GH_TOKEN: '${{ github.token }}' }
+          # A test-only driver requests Main10 through the real renderQueue API.
+          sed 's/"rateControl": "bitrate"/"rateControl": "bitrate", "profile": "main10"/' crates/host/examples/hardware_export.rs > crates/host/examples/main10_export.rs
+          cargo --config /tmp/video.toml build --release -p effectcraft-cli -p effectcraft-host --bins --example hardware_export --example null_helper --example main10_export --message-format=json-render-diagnostics > /tmp/build.jsonl
+          grep -E '"manifest_path":"(/private)?/tmp/lib/crates/video/Cargo.toml"' /tmp/build.jsonl | cut -c1-200
+      - run: |
+          bash /tmp/b/hw/mac.sh 2>&1 | tee results.txt
       - uses: actions/upload-artifact@v4
-        with: { name: movies, path: /tmp/w/keep }
+        if: always()
+        with: { name: observations, path: results.txt }
+      - uses: actions/upload-artifact@v4
+        with: { name: movies, path: /tmp/w/keep, compression-level: 0, retention-days: 1, if-no-files-found: error }
   quality:
     needs: mac
     runs-on: ubuntu-24.04
@@ -39,6 +53,6 @@ jobs:
         with: { name: movies, path: m }
       - run: sudo apt-get update -q && sudo apt-get install -qy ffmpeg
       - run: bash hw/quality.sh m 2>&1 | tee quality.txt
-      - if: always()
-        run: bash bench/publish.sh hw-vt-quality quality.txt
-        env: { GH_TOKEN: '${{ github.token }}' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: quality, path: quality.txt }
