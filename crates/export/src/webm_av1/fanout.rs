@@ -157,8 +157,9 @@ impl Writer {
     }
 
     fn write_group<'a>(&mut self, video: &'a [Block], sound: impl IntoIterator<Item = &'a Block>) -> Result<()> {
-        // Sorting the borrowed list cannot affect another track's interleave.
-        let mut blocks: Vec<_> = video.iter().chain(sound).collect();
+        // A borrowed leader group is already interleaved. Select its video
+        // alone before adding this file's own (possibly silent) soundtrack.
+        let mut blocks: Vec<_> = video.iter().filter(|b| b.track == 1).chain(sound).collect();
         write_clusters(&mut self.file, &mut self.len, &mut blocks, |b| b.packet())
     }
 
