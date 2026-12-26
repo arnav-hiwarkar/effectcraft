@@ -8,11 +8,21 @@ use craft_media::bitstream::unescape_rbsp;
 use craft_media::isobmff::{AvcConfig, HevcConfig};
 use craft_video::{h264::decode as avc, hevc::decode as hevc};
 
-use super::{HardwareRequest, next_nal};
+use super::{HardwareRequest, next_nal, obu};
 
 pub(super) enum Headers {
-    Avc { sps: Box<avc::params::Sps>, sets: BTreeMap<u32, avc::params::Pps> },
-    Hevc { sps: Arc<hevc::params::Sps>, sets: BTreeMap<u32, Arc<hevc::params::Pps>> },
+    Avc {
+        sps: Box<avc::params::Sps>,
+        sets: BTreeMap<u32, avc::params::Pps>,
+    },
+    Hevc {
+        sps: Arc<hevc::params::Sps>,
+        sets: BTreeMap<u32, Arc<hevc::params::Pps>>,
+    },
+    /// The sequence header unit of the configuration.
+    Av1 {
+        sequence: Vec<u8>,
+    },
 }
 
 // VUI code 2 leaves the value unspecified. The container supplies it in that case.
@@ -97,6 +107,9 @@ impl Headers {
 
     /// Called after the structural check has established one start and valid NAL lengths.
     pub(super) fn validate(&self, mut rest: &[u8]) -> Result<(), String> {
+        if let Self::Av1 { sequence } = self {
+            return obu::validate(sequence, rest);
+        }
         // Never allocate a second packet-sized buffer for a slice. Larger headers fail closed.
         let prefix = |bytes: &[u8]| unescape_rbsp(&bytes[..bytes.len().min(256 * 1024)]);
         let mut avc_prev: Option<avc::slice::SliceHeader> = None;
@@ -105,6 +118,7 @@ impl Headers {
         while !rest.is_empty() {
             let nal = next_nal(&mut rest).ok_or("broken NAL length")?;
             match self {
+                Self::Av1 { .. } => {}
                 Self::Avc { sps, sets } => {
                     let (&byte, data) = nal.split_first().ok_or("empty NAL unit")?;
                     let header = avc::slice::NalHeader::parse(byte).map_err(|e| e.to_string())?;
