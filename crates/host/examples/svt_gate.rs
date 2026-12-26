@@ -90,7 +90,7 @@ fn means(points: &[Point], plane: usize, lo: f64, hi: f64) -> Result<[f64; 2]> {
 }
 
 // Log speed (conservative across planes) and log rate ratios Y/U/V.
-fn compare(base: &[Point], svt: &[Point]) -> Result<[f64; 4]> {
+fn compare(name: &str, base: &[Point], svt: &[Point]) -> Result<[f64; 4]> {
     if base.len() != svt.len() || base.iter().zip(svt).any(|(a, b)| a.kbps != b.kbps) {
         return Err("different bitrate sweeps");
     }
@@ -105,9 +105,18 @@ fn compare(base: &[Point], svt: &[Point]) -> Result<[f64; 4]> {
         }
         let [bytes, time] = means(base, plane, lo, hi)?;
         let [new_bytes, new_time] = means(svt, plane, lo, hi)?;
-        // Take the worse result per scene and plane before aggregation.
-        result[0] = result[0].min(time - new_time).min(cubic.log_speed.ok_or("missing cubic time")?);
-        result[plane + 1] = (new_bytes - bytes).max(cubic.log_rate);
+        let timing = cubic.time.ok_or("missing cubic time")?;
+        println!(
+            "{name} {} fitted peak rate {:+.3}% at {:.4} dB, minimum speed {:.4}x at {:.4} dB",
+            ["Y", "U", "V"][plane],
+            cubic.rate.peak_log.exp_m1() * 100.0,
+            cubic.rate.peak_quality,
+            (-timing.peak_log).exp(),
+            timing.peak_quality
+        );
+        // Take the worse mean per scene and plane before aggregation.
+        result[0] = result[0].min(time - new_time).min(-timing.mean_log);
+        result[plane + 1] = (new_bytes - bytes).max(cubic.rate.mean_log);
     }
     Ok(result)
 }
@@ -124,7 +133,7 @@ fn scene(v: &Value, name: &str, frames: u64, backend: &str) -> Result<[f64; 4]> 
     let source = hash(&v["source"])?;
     let native = curve(&v["native"], "native", source)?;
     let candidate = curve(&v["svt"], backend, source)?;
-    compare(&native, &candidate)
+    compare(name, &native, &candidate)
 }
 
 fn report(label: &str, row: [f64; 4]) {

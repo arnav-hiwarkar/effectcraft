@@ -84,6 +84,9 @@ fn h264_preset_survives_edits_and_rejects_invalid_options() {
     let set = "renderQueue.setOutputModule";
     s.execute(set, json!({"item":id, "bitrate":5000})).unwrap();
     assert_eq!(s.project.render_queue[0].output.h264_preset, H264Preset::Speed);
+    s.execute(set, json!({"item":id, "h264Preset":"auto"})).unwrap();
+    s.execute(set, json!({"item":id, "bitrate":8000})).unwrap();
+    assert_eq!(s.project.render_queue[0].output.h264_preset, H264Preset::Auto);
     for bad in [json!("fastest"), json!(42), json!({})] {
         assert!(s.execute(set, json!({"item":id, "h264Preset":bad})).is_err());
     }
