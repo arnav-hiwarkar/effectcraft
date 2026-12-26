@@ -2656,6 +2656,15 @@ mod tests {
         let writes = source.blend_shutter_at(&mut bounded, (43, 11), (159, 79), &poses, &opts, None).unwrap();
         assert_eq!(source.blend_shutter_changed(&mut full, &poses, &opts, None), Some(writes));
         assert_eq!(bounded, full.crop(43, 11, 83, 29));
+
+        // Clipping removes the late pose, but it still contributes to the
+        // sample count. The same small target is now sufficient.
+        let opts = WarpOpts { mode: BlendMode::Normal, clip: Some(Rect::new(54.0, 17.0, 82.0, 36.0)), ..opts };
+        let mut clipped = test_image(159, 79, 13);
+        let writes = source.blend_shutter_at(&mut small, (43, 11), (159, 79), &poses, &opts, None).unwrap();
+        assert_eq!(source.blend_shutter_changed(&mut clipped, &poses, &opts, None), Some(writes));
+        assert_eq!(small, clipped.crop(43, 11, 41, 29));
+        assert_ne!(small, before);
     }
 
     #[test]
