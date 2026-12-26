@@ -199,7 +199,7 @@ impl Holds {
     }
 
     fn convert_idr(samples: &mut Samples, bytes: &[u8]) -> Result<Vec<u8>, Failure> {
-        let (data, key) = samples.convert(bytes).map_err(|why| Failure::Io(io::Error::new(io::ErrorKind::InvalidData, why)))?;
+        let (data, key) = samples.convert_hevc(bytes).map_err(|why| Failure::Io(io::Error::new(io::ErrorKind::InvalidData, why)))?;
         if !key {
             return Err(invalid("missing IDR in held HEVC picture"));
         }
@@ -326,7 +326,7 @@ mod tests {
                 .collect::<Vec<u8>>()
         };
         let mut trial = Samples::new(Provider::KvazaarHevcFixed(20));
-        let (expected, _) = trial.convert(&unit(4, 19)).unwrap();
+        let (expected, _) = trial.convert_hevc(&unit(4, 19)).unwrap();
         assert_eq!(Holds::convert_idr(&mut trial, &unit(4, 19)).unwrap(), expected);
         assert!(Holds::convert_idr(&mut trial, &unit(5, 19)).is_err());
         assert!(Holds::convert_idr(&mut trial, &unit(4, 1)).is_err());

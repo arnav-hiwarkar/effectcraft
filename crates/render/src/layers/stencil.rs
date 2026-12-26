@@ -90,8 +90,8 @@ fn separate_landings_match_a_padded_blend_even_with_nonfinite_coverage() {
         for mode in [BlendMode::StencilAlpha, BlendMode::StencilLuma, BlendMode::SilhouetteAlpha, BlendMode::SilhouetteLuma] {
             for preserve in [false, true] {
                 for (sx, mx, empty) in [(1, 10, false), (10, 1, false), (2, 3, false), (2, 0, true)] {
-                    let src = Coverage { image: Image::filled(3, 3, [0.3, 0.7, 0.1, 0.8]), x: sx, y: 3 };
-                    let mut mask = Coverage { image: Image::new(0, 0), x: mx, y: 5 };
+                    let src = Coverage::placed(Image::filled(3, 3, [0.3, 0.7, 0.1, 0.8]), sx, 3);
+                    let mut mask = Coverage::placed(Image::new(0, 0), mx, 5);
                     if !empty {
                         mask.image = Image::filled(3, 2, [0.2, 0.5, 0.1, 0.7]);
                         mask.image.data[0] = [f32::NAN, 0.0, 0.0, 0.0];

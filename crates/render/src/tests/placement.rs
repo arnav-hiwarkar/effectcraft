@@ -97,6 +97,87 @@ fn shutter_distinguishes_placement_from_animated_or_clock_driven_content() {
 }
 
 #[test]
+fn returning_artwork_keeps_the_quarter_shutter_crop_and_distinguishes_a_hold() {
+    let (mut p, cid, mut comp) = setup();
+    comp.enable_motion_blur = true;
+    comp.shutter_angle = 360.0;
+    comp.shutter_phase = 0.0;
+    comp.motion_blur_samples = 5;
+    let mut shape = build::layer(&mut p, &comp, "pulse", LayerSource::Shape, (0, 0), None);
+    shape.switches.motion_blur = true;
+    let quarter = Tick::from_seconds_f64(comp.frame_duration().seconds() / 4.0);
+    let mut ids = Ids(&mut p.next_id);
+    let mut rect = build::shape_rect(&mut ids, [11.0, 9.0], [0.0; 2], 0.0);
+    rect.prop_mut("position").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Vec2([0.0; 2])),
+        Keyframe::new(quarter, Value::Vec2([42.0, 0.0])),
+        Keyframe::new(quarter + quarter, Value::Vec2([0.0; 2])),
+    ];
+    let fill = build::shape_fill(&mut ids, [1.0; 4]);
+    let group = build::shape_group(&mut ids, "pulse", vec![rect, fill]);
+    shape.props.sub_mut("contents").unwrap().children.push(group.into());
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = EvalCtx::new(&p, cid, &comp, Tick::ZERO);
+    let held = ctx.at(comp.frame_duration());
+    let base = |at: &EvalCtx| crate::cache::layer_key(at, &shape, 1.0, false, false).unwrap();
+    let frame_key = base(&ctx);
+    assert_eq!(frame_key, base(&held));
+    crate::cache::LAYER_KEYS.set(0);
+    assert_ne!(r.content_key(&ctx, &shape, Some(frame_key)), r.content_key(&held, &shape, Some(frame_key)));
+    assert_eq!(crate::cache::LAYER_KEYS.get(), 0, "no rehash of the static artwork and its keyframe history");
+    assert!(r.content_times(&held, &shape).is_none());
+    let alpha = |at: &EvalCtx, x| {
+        let buf = r.masked_source(at, &shape).unwrap();
+        let (x, y) = buf.to_px([x, 0.0]);
+        buf.img.get(x as i64, y as i64)[3]
+    };
+    let excursion = alpha(&ctx, 42.0);
+    assert!(excursion > 0.0 && excursion < alpha(&ctx, 0.0));
+    assert_eq!(alpha(&held, 42.0), 0.0);
+
+    // The entire open shutter now sees the resting rectangle even though
+    // the nominal frame is at the peak of the excursion.
+    let mut delayed = comp.clone();
+    delayed.shutter_phase = 180.0;
+    let delayed = EvalCtx::new(&p, cid, &delayed, quarter);
+    assert!(alpha(&delayed, 0.0) > 0.99);
+    assert_eq!(alpha(&delayed, 42.0), 0.0);
+}
+
+#[test]
+fn fixed_local_blurs_skip_shutter_keys_but_returning_radii_and_turns_do_not() {
+    let (mut p, cid, mut comp) = setup();
+    comp.enable_motion_blur = true;
+    comp.shutter_angle = 360.0;
+    comp.shutter_phase = 0.0;
+    comp.motion_blur_samples = 5;
+    let mut shape = build::layer(&mut p, &comp, "blur", LayerSource::Shape, (0, 0), None);
+    shape.switches.motion_blur = true;
+    add_effect_200(&mut p, &mut shape, "ec.blur.gaussian", &[("blurriness", Value::Scalar(4.0))]);
+    add_effect_200(&mut p, &mut shape, "ec.blur.fastbox", &[("radius", Value::Scalar(2.25))]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = EvalCtx::new(&p, cid, &comp, Tick::ZERO);
+    crate::cache::LAYER_KEYS.set(0);
+    assert!(r.effect_source_times(&ctx, &shape).is_none());
+    assert_eq!(crate::cache::LAYER_KEYS.get(), 0);
+
+    let quarter = Tick::from_seconds_f64(comp.frame_duration().seconds() / 4.0);
+    let pulse = |rest, peak| {
+        vec![
+            Keyframe::new(Tick::ZERO, Value::Scalar(rest)),
+            Keyframe::new(quarter, Value::Scalar(peak)),
+            Keyframe::new(quarter + quarter, Value::Scalar(rest)),
+        ]
+    };
+    let mut turn = shape.clone();
+    turn.props.prop_mut("transform/rotation").unwrap().keys = pulse(0.0, 65.0);
+    assert!(r.effect_source_times(&ctx, &turn).is_some());
+    let effectcraft_project::Node::Group(blur) = &mut shape.props.sub_mut("effects").unwrap().children[1] else { panic!("box blur") };
+    blur.prop_mut("radius").unwrap().keys = pulse(2.25, 14.5);
+    assert!(r.effect_source_times(&ctx, &shape).unwrap().contains(&quarter));
+}
+
+#[test]
 fn only_coincident_opaque_solids_skip_sources_during_a_strict_export() {
     use crate::pipeline::MASKED_SOURCE_BUILDS;
     use effectcraft_raster::Pack;
@@ -318,6 +399,87 @@ fn reused_placement_matches_identity_parent_through_clipping_and_shutter_samplin
 }
 
 #[test]
+fn odd_rotated_damage_includes_every_pose_and_refuses_camera_crossings() {
+    use effectcraft_geom::{Mat3, vec2};
+    use effectcraft_raster::{Sampling, WarpOpts, composite_warp};
+
+    let buf = crate::Buf { img: crate::Image::filled(17, 9, [1.0; 4]), offset: [0.0; 2], scale: 1.0 };
+    let (w, h) = (103, 71);
+    let poses = [
+        Mat3::translate(vec2(2.25, 7.5)) * Mat3::rotate_deg(89.999),
+        Mat3::translate(vec2(79.5, 68.75)) * Mat3::rotate_deg(-42.5) * Mat3::scale(vec2(-1.25, 0.75)),
+    ];
+    let mut at = crate::Placement { matrices: poses.to_vec(), sampling: Sampling::Bicubic, seed: 0 };
+    let rect = crate::layers::land_rect(&at, &buf, w, h);
+    assert!(rect.x1 < w || rect.y1 < h);
+    for pose in poses {
+        let mut image = crate::Image::new(w, h);
+        composite_warp(&mut image, &buf.img, &pose, &WarpOpts { sampling: at.sampling, ..Default::default() });
+        assert!(image.data.iter().any(|p| p[3] > 0.0));
+        for (i, px) in image.data.iter().enumerate().filter(|(_, p)| p[3] > 0.0) {
+            let (x, y) = (i as u32 % w, i as u32 / w);
+            assert!((rect.x0..rect.x1).contains(&x) && (rect.y0..rect.y1).contains(&y), "{px:?} at {x},{y}");
+        }
+    }
+    for depth in [[-1.0, 0.0, 17.0], [-1.0, 0.0, 8.0], [f64::INFINITY, 0.0, 1.0]] {
+        at.matrices.push(Mat3([[1.0, 0.0, 1.0], [0.0, 1.0, 1.0], depth]));
+        let r = crate::layers::land_rect(&at, &buf, w, h);
+        assert_eq!([r.x0, r.y0, r.x1, r.y1], [0, 0, w, h]);
+        at.matrices.pop();
+    }
+}
+
+#[test]
+fn a_small_rotating_shutter_keeps_the_byte_backdrop_until_movie_packing() {
+    use crate::canvas::Canvas;
+    use effectcraft_raster::Pack;
+    use std::sync::Arc;
+
+    let (mut p, cid, mut comp) = setup();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    p.settings.working_space = None;
+    p.settings.blend_linear = false;
+    comp.enable_motion_blur = true;
+    (comp.width, comp.height) = (321, 193);
+    let mut layer = solid(&mut p, &comp, [0.2, 0.9, 0.7], 15, 11);
+    layer.switches.motion_blur = true;
+    layer.switches.sampling = effectcraft_project::Sampling::Bicubic;
+    layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(64.0);
+    layer.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([-125.0, 90.0, 100.0]);
+    let end = Tick::from_seconds_f64(1.0);
+    layer.props.prop_mut("transform/rotation").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(end, Value::Scalar(410.0))];
+    add_effect(&mut p, &mut layer, "ec.blur.gaussian", [15.0, 11.0], &[("blurriness", Value::Scalar(2.0))]);
+    let ctx = EvalCtx::new(&p, cid, &comp, Tick::from_seconds_f64(0.5));
+    let base = Arc::new(vec![[23, 57, 19, 113]; (comp.width * comp.height) as usize]);
+    let profile = Default::default();
+    for (x, shared) in [(122.25, true), (319.5, false)] {
+        layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 66.75, 0.0]);
+        for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve] {
+            layer.blend_mode = mode;
+            let draw = |immediate: bool| {
+                let mut r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+                if immediate {
+                    r.profile = Some(&profile);
+                }
+                let mut canvas = if shared {
+                    Canvas::shared(comp.width, comp.height, base.clone()).unwrap()
+                } else {
+                    Canvas::new(comp.width, comp.height)
+                };
+                let left = r.draw_layer_reusing(&ctx, &layer, &mut canvas, !shared, &mut None);
+                assert_eq!(left, crate::color::Region::Empty);
+                assert_eq!(canvas.byte_rows(Pack::Straight).is_some(), !immediate);
+                canvas
+            };
+            let expected = draw(true).finish();
+            assert!(expected.data.iter().any(|p| p[3] > 0.5));
+            assert_eq!(draw(false).finish().data, expected.data, "{mode:?} at {x}");
+            assert_eq!(draw(false).pack(Pack::Straight), expected.packed(Pack::Straight), "{mode:?} at {x}");
+        }
+    }
+}
+
+#[test]
 fn a_blurred_layer_leaves_only_where_it_lands_to_requantise() {
     use crate::color::Region;
 
@@ -479,6 +641,39 @@ fn adjustment_bounds_fail_closed_on_overflow_and_expression_driven_reach() {
 }
 
 #[test]
+fn only_the_last_directional_pass_can_drop_the_adjustment_halo() {
+    let (mut p, cid, comp) = setup();
+    let mut layer = solid(&mut p, &comp, [1.0; 3], 7, 5);
+    layer.switches.adjustment = true;
+    let blur = |a, len| [("direction", Value::Scalar(a)), ("length", Value::Scalar(len))];
+    add_effect_200(&mut p, &mut layer, "ec.blur.directional", &blur(81.5, 5.25));
+    add_effect_200(&mut p, &mut layer, "ec.blur.directional", &blur(-46.0, 145.5));
+    let mut img = crate::Image::new(43, 27);
+    for (i, px) in img.data.iter_mut().enumerate() {
+        let a = (i * 37 % 1024) as f32 / 1023.0;
+        *px = [a, a * a, 0.25 * a, a];
+    }
+    let buf = crate::Buf { img, offset: [-4.5, 1.25], scale: 1.0 };
+    let window = effectcraft_effects::AdjustmentWindow { x: 0, y: 0, canvas_width: 43, output: Some([36, 22, 43, 27]) };
+    for terminal in [true, false] {
+        if !terminal {
+            add_effect_200(&mut p, &mut layer, "ec.channel.invert", &[]);
+        }
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let ctx = EvalCtx::new(&p, cid, &comp, Tick::ZERO);
+        let full = r.apply_effects(&ctx, &layer, buf.clone(), true);
+        let out = r.adjust_window(&ctx, &layer, buf.clone(), window);
+        if terminal {
+            assert_eq!(out.offset, [buf.offset[0] - 36.0, buf.offset[1] - 22.0]);
+            assert_eq!(out.img, full.img.crop(36, 22, 7, 5));
+        } else {
+            assert_eq!(out.offset, full.offset);
+            assert_eq!(out.img, full.img);
+        }
+    }
+}
+
+#[test]
 fn linear_blend_converts_the_covered_output_of_local_and_full_input_stacks() {
     let (mut p, cid, comp) = setup();
     p.settings.blend_linear = true;
@@ -487,7 +682,7 @@ fn linear_blend_converts_the_covered_output_of_local_and_full_input_stacks() {
         let v = ((i * 37 + i / 200) % 1024) as f32 / 1023.0;
         *px = [0.4 * v, 0.17 * v, 0.08, 0.5];
     }
-    for glow in [false, true] {
+    for (glow, directional) in [(false, false), (true, false), (false, true)] {
         let mut small = solid(&mut p, &comp, [1.0; 3], 32, 10);
         small.props.prop_mut("transform/position").unwrap().value = Value::Vec3([168.0, 74.0, 0.0]);
         let mut whole = solid(&mut p, &comp, [1.0; 3], 200, 100);
@@ -495,6 +690,8 @@ fn linear_blend_converts_the_covered_output_of_local_and_full_input_stacks() {
             layer.switches.adjustment = true;
             if glow {
                 add_effect_200(&mut p, layer, "ec.stylize.glow", &[("threshold", Value::Scalar(12.0))]);
+            } else if directional {
+                add_effect_200(&mut p, layer, "ec.blur.directional", &[("direction", Value::Scalar(42.5)), ("length", Value::Scalar(25.25))]);
             } else {
                 for (dim, radius) in [(1, 4.0), (2, 2.0)] {
                     add_effect_200(&mut p, layer, "ec.blur.gaussian", &[("dimensions", Value::Enum(dim)), ("blurriness", Value::Scalar(radius))]);
@@ -515,7 +712,7 @@ fn linear_blend_converts_the_covered_output_of_local_and_full_input_stacks() {
             for (i, &pixel) in actual.data.iter().enumerate() {
                 let (x, y) = (i % 200, i / 200);
                 let expected = if (152..184).contains(&x) && (69..79).contains(&y) { reference.data[i] } else { backdrop.data[i] };
-                assert_eq!(pixel, expected, "glow {glow}, {mode:?}, ({x},{y})");
+                assert_eq!(pixel, expected, "glow {glow}, directional {directional}, {mode:?}, ({x},{y})");
             }
         }
     }
@@ -552,6 +749,17 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
             ],
             0.0,
         ),
+        (
+            vec![
+                ("ec.blur.directional", vec![("direction", Value::Scalar(33.75)), ("length", Value::Scalar(7.5))]),
+                ("ec.noise.addgrain", vec![]),
+                ("ec.blur.directional", vec![("direction", Value::Scalar(-68.0)), ("length", Value::Scalar(4.25))]),
+            ],
+            0.0,
+        ),
+        (vec![("ec.blur.directional", vec![("direction", Value::Scalar(-48.5)), ("length", Value::Scalar(31.5))])], 0.0),
+        (vec![("ec.blur.gaussian", vec![("blurriness", Value::Scalar(4.0)), ("dimensions", Value::Enum(2))])], 0.0),
+        (vec![("ec.blur.fastbox", vec![("radius", Value::Scalar(1.75)), ("dimensions", Value::Enum(1))])], 1e-5),
         (vec![blur(4.0), ("ec.channel.invert", vec![]), blur(5.0)], 0.0),
         (vec![blur(14.0), ("ec.blur.fastbox", vec![("radius", Value::Scalar(2.5)), ("iterations", Value::Scalar(3.0))])], 1e-5),
     ];
@@ -560,6 +768,10 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
         for base in [&small, &masked] {
             let mut layer = base.clone();
             layer.switches.adjustment = true;
+            if stack.iter().any(|(id, _)| *id == "ec.blur.directional") {
+                layer.props.prop_mut("transform/rotation").unwrap().keys =
+                    vec![Keyframe::new(Tick::ZERO, Value::Scalar(-21.0)), Keyframe::new(end, Value::Scalar(94.0))];
+            }
             for (id, params) in stack {
                 add_effect_200(&mut p, &mut layer, id, params);
             }
@@ -992,5 +1204,158 @@ fn spatial_adjustments_between_grades_still_see_the_distant_backdrop() {
             pixel
         };
         assert_ne!(center(0.0), center(1.0), "{id} needs a nonlocal witness");
+    }
+}
+
+/// The frame with every layer drawn: a profile lists them all.
+fn every_layer_drawn(p: &Project, cid: ItemId, t: Tick) -> crate::Image {
+    let profile = Default::default();
+    let mut r = Renderer::new(p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    r.profile = Some(&profile);
+    r.comp_frame_cpu(cid, t)
+}
+
+/// Whatever lies under a solid that hides the canvas is not drawn, and under one that does not, is.
+#[test]
+fn only_layers_that_nothing_shows_of_are_left_out_under_a_solid() {
+    let (mut p, cid, comp) = setup();
+    let mut inner = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    inner.layers.push(solid(&mut p, &comp, [0.2, 0.9, 0.4], 90, 70));
+    let item = p.add_item("Inner", Label::Red, None, ItemKind::Comp(inner.into()));
+    let pre = build::layer(&mut p, &comp, "Pre", LayerSource::Comp { item }, (200, 100), None);
+    let mut soft = solid(&mut p, &comp, [0.9, 0.3, 0.1], 200, 100);
+    add_effect_200(&mut p, &mut soft, "ec.blur.gaussian", &[("blurriness", Value::Scalar(9.0))]);
+    let cover = solid(&mut p, &comp, [0.25, 0.5, 0.75], 200, 100);
+    let mut above = solid(&mut p, &comp, [0.8, 0.6, 0.3], 60, 40);
+    above.blend_mode = BlendMode::Multiply;
+    let t = Tick::from_seconds_f64(0.5);
+    let mut draw = |change: &dyn Fn(&mut effectcraft_project::Layer)| {
+        let mut cover = cover.clone();
+        change(&mut cover);
+        let c = p.comp_mut(cid).unwrap();
+        c.enable_motion_blur = true;
+        c.layers = Default::default();
+        c.layers.extend([above.clone(), cover, pre.clone(), soft.clone()]);
+        let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), t);
+        let hidden = r.covered_below(&ctx, &r.visible_layers(&ctx), (200, 100));
+        assert_eq!(r.comp_frame_cpu(cid, t).data, every_layer_drawn(&p, cid, t).data);
+        hidden
+    };
+    assert_eq!(draw(&|_| ()), 2);
+    let set = |path: &'static str, v: Value| move |l: &mut effectcraft_project::Layer| l.props.prop_mut(path).unwrap().value = v.clone();
+    assert_eq!(draw(&set("transform/opacity", Value::Scalar(99.0))), 0);
+    assert_eq!(draw(&set("transform/position", Value::Vec3([101.0, 50.0, 0.0]))), 0);
+    assert_eq!(draw(&set("transform/position", Value::Vec3([100.5, 50.0, 0.0]))), 0);
+    assert_eq!(draw(&set("transform/rotation", Value::Scalar(3.0))), 0);
+    assert_eq!(draw(&|l| l.blend_mode = BlendMode::Screen), 0);
+    assert_eq!(draw(&|l| l.preserve_transparency = true), 0);
+    let end = Tick::from_seconds_f64(1.0);
+    let moving = vec![Keyframe::new(Tick::ZERO, Value::Vec3([0.0, 50.0, 0.0])), Keyframe::new(end, Value::Vec3([200.0, 50.0, 0.0]))];
+    assert_eq!(
+        draw(&|l| {
+            l.props.prop_mut("transform/position").unwrap().keys = moving.clone();
+            l.switches.motion_blur = true;
+        }),
+        0
+    );
+}
+
+/// A layer outside the frame is left out only when its shadow, blur and motion stay outside too.
+#[test]
+fn a_layer_out_of_sight_is_left_out_unless_its_effects_or_motion_reach_the_frame() {
+    let (mut p, cid, comp) = setup();
+    let mut inner = Comp::new(40, 30, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    inner.layers.push(solid(&mut p, &comp, [0.2, 0.9, 0.4], 40, 30));
+    let item = p.add_item("Inner", Label::Red, None, ItemKind::Comp(inner.into()));
+    let mut pre = build::layer(&mut p, &comp, "Pre", LayerSource::Comp { item }, (40, 30), None);
+    add_effect(&mut p, &mut pre, "ec.blur.gaussian", [40.0, 30.0], &[("blurriness", Value::Scalar(20.0))]);
+    let mut shape = build::layer(&mut p, &comp, "Shape", LayerSource::Shape, (200, 100), None);
+    let mut ids = Ids(&mut p.next_id);
+    let rect = build::shape_rect(&mut ids, [40.0, 30.0], [0.0, 0.0], 0.0);
+    let fill = build::shape_fill(&mut ids, [1.0; 4]);
+    let group = build::shape_group(&mut ids, "Rectangle", vec![rect, fill]);
+    shape.props.sub_mut("contents").unwrap().children.push(group.into());
+    let shadow = [("distance", Value::Scalar(60.0)), ("softness", Value::Scalar(10.0)), ("direction", Value::Scalar(90.0))];
+    add_effect_200(&mut p, &mut shape, "ec.perspective.dropshadow", &shadow);
+    let mut fast = solid(&mut p, &comp, [0.9, 0.3, 0.1], 40, 30);
+    fast.switches.motion_blur = true;
+    let t = Tick::from_seconds_f64(0.5);
+    let mut draw = |layer: &effectcraft_project::Layer, x: f64, by: f64| {
+        let mut l = layer.clone();
+        let pos = l.props.prop_mut("transform/position").unwrap();
+        pos.value = Value::Vec3([x, 50.0, 0.0]);
+        if by != 0.0 {
+            pos.keys = vec![
+                Keyframe::new(Tick::ZERO, Value::Vec3([x - by, 50.0, 0.0])),
+                Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([x + by, 50.0, 0.0])),
+            ];
+        }
+        let c = p.comp_mut(cid).unwrap();
+        c.enable_motion_blur = true;
+        c.layers = Default::default();
+        c.layers.push(l);
+        let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), t);
+        let img = r.comp_frame_cpu(cid, t);
+        assert_eq!(img.data, every_layer_drawn(&p, cid, t).data, "at {x}");
+        (r.out_of_sight(&ctx, &ctx.comp.layers[0], (200, 100)), img.data.iter().any(|c| c[3] > 0.0))
+    };
+    for (layer, near, by) in [(&pre, -40.0, 0.0), (&shape, -45.0, 0.0), (&fast, -60.0, 3000.0)] {
+        assert_eq!(draw(layer, -900.0, by), (true, false));
+        assert_eq!(draw(layer, 1100.0, by), (true, false));
+        // The layer itself is outside: only what is added around it shows.
+        assert_eq!(draw(layer, near, by), (false, true));
+    }
+}
+
+/// A full-canvas clip forces an independently placed white adjustment foot.
+/// Compare it with the compact inverse, including rows wholly above/below
+/// the stored pixels and the first unmasked pixel to the right.
+#[test]
+fn inverted_adjustment_patch_keeps_both_opaque_margins_without_a_canvas_allocation() {
+    let (mut p, cid, comp) = setup();
+    let mut provider = solid(&mut p, &comp, [0.8, 0.5, 0.25], 17, 9);
+    provider.switches.video = false;
+    provider.props.prop_mut("transform/position").unwrap().value = Value::Vec3([127.25, 34.75, 0.0]);
+    provider.out_point = Tick::from_seconds_f64(0.75);
+    let id = provider.id;
+    let mut point = solid(&mut p, &comp, [0.0; 3], 200, 100);
+    point.switches.adjustment = true;
+    point.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(63.0);
+    let mut spatial = point.clone();
+    add_effect_200(&mut p, &mut point, "ec.channel.invert", &[]);
+    add_effect_200(&mut p, &mut spatial, "ec.blur.gaussian", &[("blurriness", Value::Scalar(4.0))]);
+    p.comp_mut(cid).unwrap().layers.extend([provider, point.clone()]);
+    let compact = Renderer::new(&p, &NoFootage, Default::default());
+    let full = Renderer { clip: Some(crate::color::PxRect { x0: 0, y0: 0, x1: 200, y1: 100 }), ..Renderer::new(&p, &NoFootage, Default::default()) };
+    let mut backdrop = crate::Image::new(200, 100);
+    for (i, p) in backdrop.data.iter_mut().enumerate() {
+        let v = (i * 73 % 1024) as f32 / 1023.0;
+        *p = [0.4 * v, 0.2 * (1.0 - v), 0.35, 0.7];
+    }
+    for time in [Tick::ZERO, Tick::from_seconds_f64(1.0)] {
+        let ctx = compact.ctx(cid, p.comp(cid).unwrap(), time);
+        for kind in [MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+            for layer in [&mut point, &mut spatial] {
+                layer.track_matte = Some(TrackMatte { layer: id, kind });
+                let sparse = compact.make_adjustment_matte(&ctx, layer, (200, 100)).unwrap();
+                let dense = full.make_adjustment_matte(&ctx, layer, (200, 100)).unwrap();
+                assert_eq!(dense.image.data.len(), backdrop.data.len());
+                assert!(sparse.image.data.capacity() < dense.image.data.len() / 10);
+                assert_eq!(sparse.image.is_empty(), time != Tick::ZERO);
+                for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve] {
+                    layer.blend_mode = mode;
+                    let (mut actual, mut expected) = (backdrop.clone(), backdrop.clone());
+                    compact.draw_layer(&ctx, layer, &mut actual, false);
+                    full.draw_layer(&ctx, layer, &mut expected, false);
+                    assert_ne!(expected, backdrop);
+                    assert!(
+                        actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
+                        "{kind:?} {mode:?} at {time:?}"
+                    );
+                }
+            }
+        }
     }
 }
