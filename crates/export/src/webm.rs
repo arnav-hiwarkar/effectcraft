@@ -572,10 +572,19 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     // Probe only when the actual worker can use immutable planes. A
     // subsequent run has the same tracks and key interval as this one.
     #[cfg(not(target_arch = "wasm32"))]
-    let certify = channels == Channels::Rgb && gops.encoders().first().is_some_and(|p| p.shared.is_some()) && crate::switch::Exact::Holds.on_or(true);
+    let admitted = gops.encoders().first().is_some_and(|p| p.shared.is_some());
     #[cfg(target_arch = "wasm32")]
-    let certify = false;
-    log::debug!(target: "effectcraft_export", "WebM VP9 parallel={} packed={packed} certify_rgb={certify} limited={}", gops.parallel(), window.limited());
+    let admitted = false;
+    let certify = admitted && channels == Channels::Rgb && crate::switch::Exact::Holds.on_or(true);
+    log::debug!(
+        target: "effectcraft_export",
+        "WebM VP9 parallel={} packed={packed} shared={admitted} certify_rgb={certify} limited={} screen={} bitrate={} interval={}",
+        gops.parallel(),
+        window.limited(),
+        tracks.screen,
+        cfg.target_kbps.is_some(),
+        cfg.keyframe_interval
+    );
     let render = |ks| job.vp9_gop_frames(comp, ks, (channels, w, h), input, packed, certify);
     let held = crate::pipeline::Held::new();
     let batch_frames = |ks| job.movie_frames(comp, ks, &held, (channels, w, h), input);

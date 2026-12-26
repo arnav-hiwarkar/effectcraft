@@ -70,6 +70,11 @@ pub(in crate::webm) struct Shared {
     scratch: usize,
     acquire: fn(usize) -> Option<Permit>,
     skipped: bool,
+    requested: u64,
+    owned: u64,
+    repeated: u64,
+    probes: u64,
+    refused: u64,
     hits: u64,
 }
 
@@ -86,6 +91,11 @@ impl Shared {
             scratch: tracks.scratch(true),
             acquire: |bytes| credits::try_acquire(Stage::Encode, bytes),
             skipped: false,
+            requested: 0,
+            owned: 0,
+            repeated: 0,
+            probes: 0,
+            refused: 0,
             hits: 0,
         })
     }
@@ -103,6 +113,9 @@ impl Shared {
         let offset = k % interval;
         let current = Source::new(source.0, source.1);
         let repeated = self.previous.as_ref().zip(current.as_ref()).is_some_and(|(a, b)| a.same(b));
+        self.requested += 1;
+        self.owned += u64::from(current.is_some());
+        self.repeated += u64::from(repeated && offset > 0);
         self.previous = current;
         if offset == 0 {
             self.proof = Proof::Cold;
@@ -160,12 +173,14 @@ impl Shared {
         };
         match prior {
             Proof::Cold => {
-                if let Some(permit) = (self.acquire)(self.scratch)
-                    && let Some(last) = last()
-                {
-                    let packets = Packets { color: frame.data.clone(), alpha: frame.alpha.clone() };
-                    self.proof = Proof::Probe { packets, last, permit, retried: false };
-                }
+                let Some(permit) = (self.acquire)(self.scratch) else {
+                    self.refused += 1;
+                    return;
+                };
+                let Some(last) = last() else { return };
+                self.probes += 1;
+                let packets = Packets { color: frame.data.clone(), alpha: frame.alpha.clone() };
+                self.proof = Proof::Probe { packets, last, permit, retried: false };
             }
             Proof::Probe { packets, last: before, mut permit, retried } => {
                 let bytes = |color: &[u8], alpha: &Option<Vec<u8>>| color.len() + alpha.as_ref().map_or(0, Vec::len);
@@ -174,6 +189,7 @@ impl Shared {
                     // old references before taking the new paired snapshot.
                     drop((before, packets));
                     if let Some(last) = last() {
+                        self.probes += 1;
                         let packets = Packets { color: frame.data.clone(), alpha: frame.alpha.clone() };
                         self.proof = Proof::Probe { packets, last, permit, retried: true };
                     }
@@ -190,8 +206,17 @@ impl Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        if self.hits > 0 {
-            log::debug!(target: "effectcraft_export", "VP9 shared input replayed_pairs={}", self.hits);
+        if self.requested > 0 {
+            log::debug!(
+                target: "effectcraft_export",
+                "VP9 shared input replayed_pairs={} requested={} with_owner={} repeated_inter={} probes={} credit_refusals={}",
+                self.hits,
+                self.requested,
+                self.owned,
+                self.repeated,
+                self.probes,
+                self.refused
+            );
         }
     }
 }
@@ -327,6 +352,21 @@ mod tests {
             }
         }
         assert_eq!(POOL.receipt().live, 0);
+    }
+
+    #[test]
+    fn oversized_first_inter_waits_without_credit_but_unknown_refresh_declines() {
+        let cfg = tracks(false);
+        let mut pair = Vp9Pair::new(&cfg, false, true);
+        let shared = pair.shared.as_mut().unwrap();
+        shared.acquire = |_| panic!("should not snapshot this packet");
+        let mut frame = Packets { color: vec![0x87, 0x01], alpha: None }.timed(RATE, 1);
+        frame.data.resize(PACKET_LIMIT + 1, 0);
+        shared.observe(&pair.color, None, &frame, true);
+        assert!(matches!(shared.proof, Proof::Cold));
+        frame.data[1] = 0;
+        shared.observe(&pair.color, None, &frame, true);
+        assert!(matches!(shared.proof, Proof::Declined));
     }
 
     #[test]
