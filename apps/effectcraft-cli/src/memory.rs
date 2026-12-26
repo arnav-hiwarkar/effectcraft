@@ -68,7 +68,7 @@ fn credit_report() -> Value {
         "automatic": credits::enabled(),
         "limit_bytes": r.limit, "peak_bytes": r.peak, "live_bytes": r.live,
         "grants": r.grants, "denied": r.denied, "busy": r.busy,
-        "fallbacks": r.fallbacks, "unfunded": r.unfunded,
+        "fallbacks": r.fallbacks, "unfunded": r.unfunded, "fallback_bytes": r.fallback_bytes,
         "stage_peak_bytes": {
             "decode": r.stage(Stage::Decode).peak,
             "composite": r.stage(Stage::Composite).peak,
