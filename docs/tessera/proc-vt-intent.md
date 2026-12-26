@@ -6,7 +6,8 @@ size or decoded-quality gain has been established.
 
 The standalone VT helper probes one exact plan and reports prepared
 properties and final totals. The host now consumes these receipts and supports
-[Main10](full-vt10.md). An HEVC quality table must bind the project quality,
+[Main10](full-vt10.md). See [session admission and the engine probe plan](vt-scheduling.md)
+for concurrent exports. An HEVC quality table must bind the project quality,
 peak and reference size. The separate [automatic trial](full-intent.md) uses
 the project quality setting and does not infer a VT point from kbps.
 
@@ -237,10 +238,14 @@ zero reorder and uniform spacing, a half-open second contains at most
 expires before the next enters the sum. Capped scalar points requiring
 more than 65,536 retained sample lengths are unsupported.
 
-For a guarded point, reject as soon as the total exceeds 105% of the
-reference. With a peak, group the remaining packets by the same window
-length and allow even the last partial group the full one-second budget.
-If this optimistic total falls below 95%, no suffix can recover. This
+For a guarded scalar point, each remaining picture needs at least one byte
+because the protocol rejects empty samples. Reject when this minimum total
+exceeds 105% of the reference or the first burst leaves too little space
+for the rest of its window. Take the shorter of the clip and one second
+as the window length in pictures. After reserving one byte per picture,
+each remaining group can add at most the peak minus that window length.
+Even a partial tail fits inside a window ending at the last sample.
+If the optimistic total falls below 95%, no suffix can recover. This
 also catches impossible tables before launch. At 30000/1001 fps, 31
 pictures with a 1000-byte peak and a 2000-byte reference can still fit
 after a 900-byte opening picture. An 899-byte opener leaves at most
