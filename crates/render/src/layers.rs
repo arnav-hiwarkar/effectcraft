@@ -1573,18 +1573,21 @@ impl Coverage {
         color::PxRect { x0: self.x, y0: self.y, x1: self.x + self.image.width, y1: self.y + self.image.height }
     }
 
-    /// Without the rows and columns that cover nothing (a mask on a solid of the comp's size
-    /// leaves many), when they are worth a copy. NaN is not nothing.
-    fn trimmed(self) -> Self {
+    /// Bounds relative to the image. A NaN alpha cannot be discarded.
+    fn support(image: &Image) -> Option<[u32; 4]> {
         let covers = |p: &effectcraft_raster::Px| p[3] != 0.0;
-        let bounds = self
-            .image
+        image
             .data
-            .par_chunks(self.image.width.max(1) as usize)
+            .par_chunks(image.width.max(1) as usize)
             .enumerate()
             .filter_map(|(y, row)| Some([row.iter().position(covers)? as u32, y as u32, row.iter().rposition(covers)? as u32 + 1, y as u32 + 1]))
-            .reduce_with(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
-        let Some([x0, y0, x1, y1]) = bounds else { return Coverage { image: Image::new(0, 0), x: 0, y: 0 } };
+            .reduce_with(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+    }
+
+    /// Without the rows and columns that cover nothing (a mask on a solid of the comp's size
+    /// leaves many), when they are worth a copy.
+    fn trimmed(self) -> Self {
+        let Some([x0, y0, x1, y1]) = Self::support(&self.image) else { return Coverage { image: Image::new(0, 0), x: 0, y: 0 } };
         let (w, h) = (x1 - x0, y1 - y0);
         let area = self.image.data.len();
         if w as usize * h as usize > area - area / 4 {
