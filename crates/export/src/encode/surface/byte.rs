@@ -110,13 +110,41 @@ impl ByteSurface {
             return None;
         }
         let (y, uv) = dst.split_at_mut(dst.len() / 3 * 2);
-        let y = y[top * stride..end * stride].par_chunks_exact_mut(2 * stride);
-        let uv = uv[top / 2 * stride..end / 2 * stride].par_chunks_exact_mut(stride);
-        y.zip(uv).zip(rgba.par_chunks_exact(pair)).for_each(|((y, uv), src)| {
+        let y = &mut y[top * stride..end * stride];
+        let uv = &mut uv[top / 2 * stride..end / 2 * stride];
+        // Only whole rows can copy both pitches. A leading repeat suggests
+        // batching, but each reuse below still requires both rows to match.
+        let (first, rest) = rgba.split_at(pair);
+        if width == w as usize && rest.starts_with(first) {
+            let band = ((end - top) / 2 / rayon::current_num_threads()).min(16);
+            if band > 1 {
+                let bands = y.par_chunks_mut(2 * stride * band).zip(uv.par_chunks_mut(stride * band));
+                bands.zip(rgba.par_chunks(pair * band)).for_each(|((y, uv), src)| self.write_band(src, width, y, uv, stride));
+                return Some(());
+            }
+        }
+        let pairs = y.par_chunks_exact_mut(2 * stride).zip(uv.par_chunks_exact_mut(stride));
+        pairs.zip(rgba.par_chunks_exact(pair)).for_each(|((y, uv), src)| {
             let rows = src.as_chunks::<4>().0.split_at(width);
             self.pair(rows, y, uv, x);
         });
         Some(())
+    }
+
+    fn write_band(self, rgba: &[u8], width: usize, y: &mut [u8], uv: &mut [u8], stride: usize) {
+        let mut previous: Option<(&[u8], &[u8], &[u8])> = None;
+        let pairs = y.chunks_exact_mut(2 * stride).zip(uv.chunks_exact_mut(stride));
+        for ((y, uv), src) in pairs.zip(rgba.chunks_exact(8 * width)) {
+            if let Some((pixels, luma, chroma)) = previous
+                && pixels == src
+            {
+                y.copy_from_slice(luma);
+                uv.copy_from_slice(chroma);
+                continue;
+            }
+            self.pair(src.as_chunks::<4>().0.split_at(width), y, uv, 0);
+            previous = Some((src, y, uv));
+        }
     }
 }
 
@@ -168,6 +196,31 @@ mod tests {
             let Pixels::ByteSurface(_, old) = held else { panic!("missing held surface") };
             assert_eq!(old, reference(layout, &rgba, w, h));
             assert_ne!(bytes, old);
+        }
+    }
+
+    #[test]
+    fn repeated_byte_rows_preserve_exceptions_and_patch_margins() {
+        // A single worker gives several full bands followed by a short band.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let (w, h) = (98usize, 70usize);
+        let pair: Vec<u8> = (0..2 * w).flat_map(|i| [(i % 16) as u8, (i / w * 211) as u8, (i % 8 * 31) as u8, 255]).collect();
+        let mut rgba = pair.repeat(h / 2);
+        // Break the last pixel of a repeated horizontal block, the final
+        // scalar cell, a band boundary and the short last band.
+        for (x, y) in [(47, 5), (97, 31), (0, 32), (17, 69)] {
+            rgba[(y * w + x) * 4] = 255;
+        }
+        let rect = PxRect { x0: 2, y0: 0, x1: w as u32 - 2, y1: h as u32 };
+        let patch = [166, 168, 0, 255].repeat((w - 4) * h);
+        let (w, h) = (w as u32, h as u32);
+        let mut full = rgba.clone();
+        crate::pipeline::patch(&mut full, &patch, rect, w, 4);
+        for layout in [ByteSurface::Nv12, ByteSurface::P010Le] {
+            let old = pool.install(|| layout.pack(&rgba, w, h)).unwrap();
+            assert_eq!(old, reference(layout, &rgba, w, h));
+            let changed = pool.install(|| layout.patch(&old, &patch, rect, w)).unwrap();
+            assert_eq!(changed, reference(layout, &full, w, h));
         }
     }
 
