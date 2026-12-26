@@ -85,7 +85,7 @@ guarded translation, per-provider receipt fields and failure behavior.
 ## Encoding
 
 ```
-encode.open → encode.opened → (encode.frame → encode.packets)… → encode.flush → encode.flushed
+encode.open → encode.opened → ((encode.frame | encode.surface) → encode.packets)… → encode.flush → encode.flushed
               → encode.close
 ```
 
@@ -94,6 +94,18 @@ encode.open → encode.opened → (encode.frame → encode.packets)… → encod
 | `{"op":"encode.open","job":1,"device":"nvenc:0","codec":"h264","width":1920,"height":1080,"rate":[30,1],"bitrate_kbps":15000,"profile":"high","keyint":60,"colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[{"in":{"offset":0,"len":3110400},"out":{"offset":3110400,"len":1048576}},…]}` | `{"op":"encode.opened","job":1,"codec_config":"<base64 avcC>","delay":2}` | `job` is chosen by EffectCraft and is never reused. `slots` is the memory the helper may use, decided by EffectCraft. `codec_config` is the `avcC` (H.264) or `hvcC` (HEVC) record for the MP4 sample entry. `delay` is the number of frames the encoder holds back (B-frames), at most 64; a larger `delay` is a protocol break. The optional `reorder` (default: `delay`, and never more) is how many frames early every `dts` is; an encoder that only buffers and never reorders says 0. `hardware` (default false) is true only when the encoder's own API reports, for this job, that it runs on hardware; the render log says "hardware encoder" only then. |
 | `{"op":"encode.frame","job":1,"frame":0,"slot":0,"planes":[{"offset":0,"stride":1920,"size":[1920,1080],"len":2073600},{"offset":2073600,"stride":960,"size":[960,540],"len":518400},{"offset":2592000,"stride":960,"size":[960,540],"len":518400}]}` | `{"op":"encode.packets","job":1,"frame":0,"packets":[{"offset":0,"len":41230,"pts":0,"dts":-2,"key":true}]}` | The picture is in `slots[0].in`. `planes` lists Y, U and V: `offset` is from the start of the file, `size` is in samples, `len` is `stride × height` bytes. EffectCraft sets them, and the helper reads only them. The reply means the slot may be reused and says where the packets are, inside `slots[0].out`. It may hold no packets (the encoder is still holding frames) or several. |
 | `{"op":"encode.flush","job":1,"out":{"offset":…,"len":…}}` | `{"op":"encode.packets","job":1,"frame":null,"packets":[…]}` then `{"op":"encode.flushed","job":1}` | EffectCraft sends it only after every `encode.frame` has been answered, and after it sends only `cancel` or `encode.close`. The helper answers with exactly one `encode.packets` with `"frame":null` (its `packets` may be empty), then exactly one `encode.flushed`. The packets are the rest of the stream, inside `out`, and their offsets are counted from it. EffectCraft sizes `out` for the frames the encoder still holds: at least `(delay + 1)` times the length of a slot's `out` region. If the encoder's output still does not fit, the helper answers `error` with code `packet_too_large`. |
+
+An optional [semiplanar input](tessera/m5-transport.md) uses the same v1
+slots, deadlines, frame numbers, output bounds and acknowledgements. Every
+rule below for a pending frame applies equally to either request. The
+matching encode entry must advertise the exact layout in `surface_formats`.
+A session can switch layouts per picture. Existing clients can keep sending
+three planes. For example, `{"op":"encode.surface","job":1,"frame":0,"slot":0,"layout":"nv12"}`
+has no plane descriptors. Starting at the slot input offset, send tight Y
+then interleaved UV at the same byte pitch. Use width bytes for NV12 and
+twice width for P010LE (`p010le`, high ten bits, low six zero). This
+extension transfers bytes through the exchange file. It carries no GPU handle.
+
 | `{"op":"encode.close","job":1}` | none | Free everything for the job. EffectCraft sends it after `encode.flushed` or `cancelled`, and frees or reuses the job's regions only then. If the helper was stopped first, there is no reply to wait for: the exchange file is dropped and its regions are never reused (see [stopping](#timeouts-and-errors)). |
 | `{"op":"cancel","job":1}` | `{"op":"cancelled","job":1}` | Stop now. After it sends `cancel`, EffectCraft ignores every reply for the job except `cancelled`, so replies for frames still in flight are not protocol breaks. The helper stops using the job's regions before it replies `cancelled`, and `cancelled` ends every frame of the job that is still outstanding. |
 
