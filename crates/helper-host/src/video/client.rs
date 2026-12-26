@@ -15,8 +15,8 @@ use super::check_hello;
 use super::jobs::{Jobs, MAX_BYTES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, SendError, Verdict};
 use super::vt;
 use super::wire::{
-    Codec, Colour, ColourRange, Device, EncodeOpen, ErrorCode, HELPER_ARG, MAX_LINE, PictureLayout, Plane, Region, Slot, VIDEO_VERSION, VideoReply, VideoRequest,
-    parse_with_json, request_line,
+    Codec, Colour, ColourRange, Device, EncodeOpen, ErrorCode, HELPER_ARG, MAX_LINE, PictureLayout, Region, Slot, SurfaceLayout, VIDEO_VERSION, VideoReply,
+    VideoRequest, parse_with_json, request_line,
 };
 use crate::blocklist;
 use crate::frames::Exchange;
@@ -115,13 +115,28 @@ pub struct Picture<'a> {
 enum Input<'a> {
     Eight([&'a [u8]; 3]),
     Ten([&'a [u16]; 3]),
+    Surface(&'a [u8]),
 }
 
 impl Input<'_> {
-    fn validate(&self, layout: PictureLayout) -> Result<(), VideoError> {
+    fn validate(&self, state: &JobState) -> Result<(), VideoError> {
+        let layout = state.picture;
         let (depth, lengths) = match self {
             Self::Eight(data) => (8, data.map(|p| p.len() as u64)),
             Self::Ten(data) => (10, data.map(|p| p.len() as u64)),
+            Self::Surface(bytes) => {
+                let format = layout.surface_layout();
+                if !state.surface {
+                    return Err(VideoError::Request(format!("this video job did not negotiate {} input", format.name())));
+                }
+                if bytes.len() as u64 != layout.len {
+                    return Err(VideoError::Request(format!("{} input needs {} bytes, got {}", format.name(), layout.len, bytes.len())));
+                }
+                if format == SurfaceLayout::P010le && bytes.iter().step_by(2).any(|byte| byte & 0x3f != 0) {
+                    return Err(VideoError::Request("a P010LE sample has nonzero low six bits".into()));
+                }
+                return Ok(());
+            }
         };
         if depth != layout.bit_depth {
             return Err(VideoError::Request(format!("the video job requires {}-bit samples", layout.bit_depth)));
@@ -178,6 +193,8 @@ impl BridgeReceipt {
 pub struct Opened {
     pub bridge: Option<BridgeReceipt>,
     pub job: u64,
+    /// This job accepts NV12 (8-bit) or P010LE (Main10) in addition to planar pictures.
+    pub surface: bool,
     /// The `avcC` (H.264) or `hvcC` (HEVC) record for the MP4 sample entry.
     pub codec_config: Vec<u8>,
     /// Frames the encoder can hold back.
@@ -226,6 +243,7 @@ struct Shared {
 
 struct JobState {
     picture: PictureLayout,
+    surface: bool,
     slots: Vec<Slot>,
     flush: Region,
     sent: VecDeque<Instant>,
@@ -411,7 +429,7 @@ impl<'a> VideoHelper<'a> {
         };
         // A request that can't be written is found before the job, the ids and the regions exist.
         request_line(&VideoRequest::EncodeOpen(build(self.jobs.next_id()))).map_err(VideoError::Request)?;
-        self.check_supported(p, picture.bit_depth)?;
+        let surface = self.negotiate_input(p, picture)?;
         let over_budget =
             || VideoError::Job { code: ErrorCode::Unsupported, message: format!("the video job needs more than {max_exchange_bytes} bytes of exchange space") };
         if end > max_exchange_bytes {
@@ -455,9 +473,9 @@ impl<'a> VideoHelper<'a> {
         self.start_by = None;
         self.state.insert(
             job,
-            JobState { picture, slots, flush, sent: VecDeque::new(), packets: VecDeque::new(), delay: u64::from(delay), held: 0 },
+            JobState { picture, surface, slots, flush, sent: VecDeque::new(), packets: VecDeque::new(), delay: u64::from(delay), held: 0 },
         );
-        Ok(Opened { job, codec_config, delay, reorder, hardware, vt_quality_permille, bridge: self.bridge.take() })
+        Ok(Opened { job, surface, codec_config, delay, reorder, hardware, vt_quality_permille, bridge: self.bridge.take() })
     }
 
     /// Send one picture. Waits for a reply when the slot or byte limit is reached.
@@ -470,11 +488,16 @@ impl<'a> VideoHelper<'a> {
         self.submit_input(job, Input::Ten([y, u, v]))
     }
 
+    /// When [`Opened::surface`] is true, send tight Y then interleaved UV, with no row padding.
+    /// 8-bit jobs take NV12. Main10 takes P010LE with each code in the high ten bits.
+    /// Planar and surface pictures share a frame sequence and may alternate in one job.
+    pub fn submit_surface(&mut self, job: u64, bytes: &[u8]) -> Result<(), VideoError> {
+        self.submit_input(job, Input::Surface(bytes))
+    }
+
     fn submit_input(&mut self, job: u64, input: Input<'_>) -> Result<(), VideoError> {
         self.alive()?;
-        self.drain(job)?;
-        let picture = self.state.get(&job).ok_or_else(|| VideoError::Request("no such video job".into()))?.picture;
-        input.validate(picture)?;
+        input.validate(self.drain(job)?)?;
         let (frame, slot) = loop {
             match self.jobs.start_frame(job) {
                 Ok(x) => break x,
@@ -482,16 +505,12 @@ impl<'a> VideoHelper<'a> {
                 Err(e) => return Err(VideoError::Request(e.to_string())),
             }
         };
-        let planes = self.state.get(&job).and_then(|st| st.slots.get(slot as usize)).and_then(|s| picture.at(s.input));
-        let Some(planes) = planes else {
+        let sent = self.write_picture(job, frame, slot, input).and_then(|request| self.send(&request, self.opts.frame_timeout));
+        if matches!(sent, Err(VideoError::Request(_))) {
+            // A local failure precedes dispatch. A pipe failure stops the helper instead.
             self.jobs.abandon_frame(job);
-            return Err(VideoError::Request("the picture does not fit the reserved slot".into()));
-        };
-        if let Err(e) = self.write_picture(planes, input) {
-            self.jobs.abandon_frame(job);
-            return Err(e);
         }
-        self.send(&VideoRequest::EncodeFrame { job, frame, slot, planes }, self.opts.frame_timeout)?;
+        sent?;
         if let Some(st) = self.state.get_mut(&job) {
             st.sent.push_back(Instant::now());
         }
@@ -500,8 +519,7 @@ impl<'a> VideoHelper<'a> {
 
     pub fn take_packets(&mut self, job: u64) -> Result<Vec<EncodedPacket>, VideoError> {
         self.alive()?;
-        self.drain(job)?;
-        let st = self.state.get_mut(&job).ok_or_else(|| VideoError::Request("no such video job".into()))?;
+        let st = self.drain(job)?;
         Ok(st.packets.drain(..).collect())
     }
 
@@ -561,7 +579,9 @@ impl<'a> VideoHelper<'a> {
         if self.conn.is_some() { Ok(()) } else { Err(VideoError::Helper("the video helper has stopped".into())) }
     }
 
-    fn check_supported(&self, p: &EncodeParams, depth: u8) -> Result<(), VideoError> {
+    /// Reject unsupported jobs, otherwise report whether this job also accepts surfaces.
+    fn negotiate_input(&self, p: &EncodeParams, picture: PictureLayout) -> Result<bool, VideoError> {
+        let depth = picture.bit_depth;
         let refuse = |why: String| Err(VideoError::Job { code: ErrorCode::Unsupported, message: why });
         let codec = match p.codec {
             Codec::H264 => "h264",
@@ -583,17 +603,25 @@ impl<'a> VideoHelper<'a> {
         }
         // A device can advertise several configurations for a codec. Never combine
         // the size of one with the profile, depth or rate control of another.
-        if !device.encode.iter().any(|caps| {
-            caps.codec == codec
-                && (caps.min_size[0]..=caps.max_size[0]).contains(&p.width)
-                && (caps.min_size[1]..=caps.max_size[1]).contains(&p.height)
-                && caps.profiles.contains(&p.profile)
-                && caps.bit_depths.contains(&u32::from(depth))
-                && caps.rate_control.iter().any(|mode| mode == control)
-        }) {
+        let mut matching = device
+            .encode
+            .iter()
+            .filter(|caps| {
+                caps.codec == codec
+                    && (caps.min_size[0]..=caps.max_size[0]).contains(&p.width)
+                    && (caps.min_size[1]..=caps.max_size[1]).contains(&p.height)
+                    && caps.profiles.contains(&p.profile)
+                    && caps.bit_depths.contains(&u32::from(depth))
+                    && caps.rate_control.iter().any(|mode| mode == control)
+            })
+            .peekable();
+        if matching.peek().is_none() {
             return refuse(format!("{} can't encode {depth}-bit {codec} profile {} at {}×{} with {control} control", device.name, p.profile, p.width, p.height));
         }
-        Ok(())
+        let layout = picture.surface_layout().name();
+        let colour = p.colour;
+        Ok((colour.primaries, colour.transfer, colour.matrix) == (1, 1, 1)
+            && matching.any(|caps| caps.surface_formats.iter().any(|format| format == layout)))
     }
 
     fn wait_for_reply(&mut self, job: u64) -> Result<(), VideoError> {
@@ -607,11 +635,15 @@ impl<'a> VideoHelper<'a> {
         }
     }
 
-    fn drain(&mut self, job: u64) -> Result<(), VideoError> {
+    fn drain(&mut self, job: u64) -> Result<&mut JobState, VideoError> {
+        // A stale id must not drain a refusal intended for the current job.
+        if !self.state.contains_key(&job) {
+            return Err(VideoError::Request("no such video job".into()));
+        }
         while let Some(v) = self.receive(Duration::ZERO)? {
             self.unexpected(job, v)?;
         }
-        Ok(())
+        self.state.get_mut(&job).ok_or_else(|| VideoError::Request("no such video job".into()))
     }
 
     /// A refused job is cancelled and closed; the other verdicts need nothing here, their effect
@@ -835,8 +867,17 @@ impl<'a> VideoHelper<'a> {
         self.shared.as_mut().map(|s| &mut s.file).ok_or_else(|| VideoError::Helper("the video helper has stopped".into()))
     }
 
-    fn write_picture(&mut self, planes: [Plane; 3], input: Input<'_>) -> Result<(), VideoError> {
+    fn write_picture(&mut self, job: u64, frame: u64, slot: u32, input: Input<'_>) -> Result<VideoRequest, VideoError> {
+        let state = self.state.get(&job).ok_or_else(|| VideoError::Request("no such video job".into()))?;
+        let picture = state.picture;
+        let Some(planes) = state.slots.get(slot as usize).and_then(|s| picture.at(s.input)) else {
+            return Err(VideoError::Request("the picture does not fit the reserved slot".into()));
+        };
         match input {
+            Input::Surface(bytes) => {
+                self.write_at(planes[0].offset, bytes)?;
+                return Ok(VideoRequest::EncodeSurface { job, frame, slot, layout: picture.surface_layout() });
+            }
             Input::Eight(data) => {
                 for (plane, bytes) in planes.into_iter().zip(data) {
                     self.write_at(plane.offset, bytes)?;
@@ -862,7 +903,7 @@ impl<'a> VideoHelper<'a> {
                 }
             }
         }
-        Ok(())
+        Ok(VideoRequest::EncodeFrame { job, frame, slot, planes })
     }
 
     fn write_at(&mut self, at: u64, bytes: &[u8]) -> Result<(), VideoError> {
