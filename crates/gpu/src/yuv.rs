@@ -465,11 +465,16 @@ fn parameters(layout: Layout, bg: [f32; 3], conversion: Conversion) -> [u8; 32] 
     params
 }
 
+struct Dispatch {
+    extent: Layout,
+    readers: usize,
+}
+
 fn record<'e>(
     e: &'e mut Enc<'_>,
     yp: &YuvPipe,
     img: &GpuImage,
-    layout: Layout,
+    dispatch: Dispatch,
     output: &Output,
     pipeline: &wgpu::ComputePipeline,
     extra: Option<&wgpu::BindGroup>,
@@ -485,7 +490,7 @@ fn record<'e>(
             wgpu::BindGroupEntry { binding: 2, resource: output.storage.as_entire_binding() },
         ],
     });
-    let enc = e.record_pair(img);
+    let enc = e.record_conversion(img, dispatch.readers);
     {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("yuv420"), timestamp_writes: None });
         pass.set_pipeline(pipeline);
@@ -493,7 +498,7 @@ fn record<'e>(
         if let Some(extra) = extra {
             pass.set_bind_group(1, extra, &[]);
         }
-        let (x, y) = layout.groups();
+        let (x, y) = dispatch.extent.groups();
         pass.dispatch_workgroups(x, y, 1);
     }
     enc
@@ -626,6 +631,7 @@ fn submit<'a, I: Into<MovieInput>>(
     // A fused layer contributes more than the canvas. Never stamp it.
     let frame = if extra.is_none() { crate::damage::Frame::for_canvas(e, &img) } else { None };
     let (packed, work) = damage::plan(frame, cached.as_ref(), &kernel, target);
+    let mut staged = 0;
     let mut buffers = if let damage::Work::Hold = work {
         cached?
     } else {
@@ -633,12 +639,22 @@ fn submit<'a, I: Into<MovieInput>>(
             damage::Work::Patch(p) => (p.extent, p.params),
             _ => (layout, params),
         };
-        let buffers = Buffers::prepare(&g.device, size, params, cached, target)
-            .map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}"))
-            .ok()?;
-        let encoder = record(e, yp, &img, extent, &buffers.output, pipe, extra);
+        let buffers =
+            Buffers::prepare(&g.device, size, params, cached, target).map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}")).ok()?;
+        // Only the planar shader uses Y, U and V spans. A surface or byte
+        // kernel can use a different physical layout at the same size.
+        let bands = match &work {
+            damage::Work::Patch(p) if buffers.staging.is_some() && pipe == &yp.pipe && extent.h < h => Some(p.bands(layout)),
+            _ => None,
+        };
+        let dispatch = Dispatch { extent, readers: bands.as_ref().map_or(1, |rows| rows.len()) };
+        let encoder = record(e, yp, &img, dispatch, &buffers.output, pipe, extra);
         if let Some(staging) = &buffers.staging {
-            encoder.copy_buffer_to_buffer(&buffers.output.storage, 0, staging, 0, size);
+            let all = [(0, size)];
+            for &(start, len) in bands.as_ref().map_or(all.as_slice(), |rows| rows.as_slice()) {
+                encoder.copy_buffer_to_buffer(&buffers.output.storage, start, staging, start, len);
+                staged += len;
+            }
         }
         buffers
     };
@@ -646,7 +662,6 @@ fn submit<'a, I: Into<MovieInput>>(
     e.submit();
     g.check_health().ok()?;
     let pixels = u64::from(w) * u64::from(h);
-    let staged = if buffers.staging.is_some() { size } else { 0 };
     match work {
         damage::Work::Hold => yp.held(pixels),
         damage::Work::Patch(p) => yp.submitted(p.writes, p.active, p.loads, pixels, staged),
