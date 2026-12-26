@@ -194,10 +194,8 @@ impl<'a> Renderer<'a> {
             if old == Some(key) && !moving {
                 continue;
             }
-            if l.switches.adjustment {
-                return None;
-            }
-            if old.is_some()
+            if !l.switches.adjustment
+                && old.is_some()
                 && !moving
                 && let Some(r) = self.changed_inside(&then, &now, l, rects)
             {
@@ -212,9 +210,6 @@ impl<'a> Renderer<'a> {
             }
         }
         for l in below.iter().filter(|b| !above.iter().any(|a| a.id == b.id)) {
-            if l.switches.adjustment {
-                return None;
-            }
             let moving = blurred && (l.switches.motion_blur || mask_motion_blur(l, true));
             let key = walk_then.alone(&then, l, blurred)?;
             add(self.drawn_rect(&then, l, key, (!moving).then_some(rects), (w, h))?)?;
@@ -291,6 +286,23 @@ impl<'a> Renderer<'a> {
 
     /// The canvas pixels `layer` may change at the context time.
     fn drawn_rect(&self, ctx: &EvalCtx<'a>, layer: &'a Layer, key: u64, rects: Option<&DrawnRects>, (w, h): (u32, u32)) -> Option<PxRect> {
+        if layer.switches.adjustment {
+            // bounded() has proved that the grade reads only the pixel below.
+            // Bound its coverage, never its graded input (the whole backdrop).
+            // Use the same white source grid as make_adjustment_matte, including
+            // every shutter placement, without allocating or grading the solid.
+            if !self.independent_2d(ctx, layer)
+                || layer.track_matte.is_some()
+                || layer.masks().is_some_and(|m| !m.children.is_empty())
+                || cache::has_expression(&layer.props)
+            {
+                return None;
+            }
+            let grid = self.solid_grid(layer)?;
+            let img = Image { width: grid.width, height: grid.height, data: vec![] };
+            let foot = Buf { img, scale: grid.scale, offset: [0.0; 2] };
+            return Some(crate::layers::land_rect(&self.placement(ctx, layer, &foot), &foot, w, h));
+        }
         // (a comp may be shown at several scales, and a copy of one may have its layers' ids)
         let key = [ctx.comp_id.0, self.opts.scale.to_bits()].into_iter().fold(key, cache::derive);
         if let Some(r) = rects.and_then(|r| r.0.lock().unwrap_or_else(PoisonError::into_inner).get(&key).copied()) {

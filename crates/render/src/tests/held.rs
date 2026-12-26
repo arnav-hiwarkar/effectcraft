@@ -239,6 +239,48 @@ fn frames_patched_from_the_frame_before_match_frames_drawn_whole() {
     }
 }
 
+#[test]
+fn moving_pointwise_adjustment_repairs_both_footprints_across_tile_and_odd_canvas_edges() {
+    use effectcraft_color::BlendMode;
+    use effectcraft_project::BitDepth;
+
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    for (mode, blur) in [(BlendMode::Normal, false), (BlendMode::Screen, true)] {
+        let (mut p, cid, mut comp) = setup();
+        (comp.width, comp.height) = (201, 101);
+        comp.enable_motion_blur = blur;
+        let mut grade = solid(&mut p, &comp, [1.0; 3], 23, 17);
+        grade.switches.adjustment = true;
+        grade.switches.motion_blur = blur;
+        grade.blend_mode = mode;
+        grade.in_point = at(1);
+        grade.out_point = at(5);
+        position(&mut grade, &[(at(1), 57.25), (at(2), 72.75), (at(3), 129.0), (at(4), 197.5)]);
+        add_effect_200(&mut p, &mut grade, "ec.color.brightnesscontrast", &[("brightness", Value::Scalar(25.0))]);
+        let floor = solid(&mut p, &comp, [0.2, 0.3, 0.6], 201, 101);
+        comp.layers.extend([grade, floor]);
+        *p.comp_mut(cid).unwrap() = comp;
+        for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+            p.settings.bit_depth = depth;
+            let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            let rects = DrawnRects::default();
+            let mut last = r.comp_frame(cid, at(0));
+            for k in 1..=5 {
+                let Damage::Rect(rect) = r.damage(cid, at(k - 1), at(k), &rects) else { panic!("expected a local grade at frame {k}") };
+                let whole = r.comp_frame(cid, at(k));
+                assert!(whole != last);
+                let part = r.comp_region(cid, at(k), rect);
+                assert!(r.comp_region_packed(cid, at(k), rect, Pack::Straight) == part.packed(Pack::Straight));
+                for (y, row) in part.data.chunks(part.width as usize).enumerate() {
+                    let i = (rect.y0 as usize + y) * last.width as usize + rect.x0 as usize;
+                    last.data[i..i + row.len()].copy_from_slice(row);
+                }
+                assert!(last == whole, "{mode:?} {depth:?} frame {k}");
+            }
+        }
+    }
+}
+
 /// A frame drawn without a picture that may be there by now, or through a file that may have been
 /// edited since, is not what the next one is patched from.
 #[test]
