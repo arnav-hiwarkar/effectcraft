@@ -9,6 +9,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use craft_media::isobmff::WriteSample;
 use effectcraft_project::render_queue::{OpusApplication, WebmVideoCodec};
 use effectcraft_time::{FrameRate, Tick};
 
@@ -16,7 +17,7 @@ use self::broadcast::Broadcast;
 use super::Block;
 use crate::admission::Window;
 use crate::credits::{self, Permit, Stage};
-use crate::encode::{Av1Muxes, Packet, output_codes};
+use crate::encode::{Av1Muxes, output_codes};
 use crate::out::{Out, Written};
 use crate::webm::cluster::{Packet as WebmPacket, write_clusters};
 use crate::webm::{OpusTrack, frame_ms, patch_segment, video_track, webm_head};
@@ -250,7 +251,7 @@ impl Av1Muxes for Batch<'_> {
         }
     }
 
-    fn sample(&mut self, job: &Cx, packet: &Packet, window: &Window<'_>) {
+    fn sample(&mut self, job: &Cx, packet: WriteSample<'_>, window: &Window<'_>) {
         if self.seen >= self.total {
             self.ready.clear();
             return;
@@ -258,9 +259,9 @@ impl Av1Muxes for Batch<'_> {
         if self.active.is_empty() {
             return;
         }
-        if packet.cto != 0
+        if packet.composition_offset != 0
             || packet.data.is_empty()
-            || (self.seen == 0 && !packet.key)
+            || (self.seen == 0 && !packet.is_sync)
             || !job.sound()
             || job.options.stop.is_some_and(|s| s.load(Ordering::Relaxed))
         {
@@ -277,7 +278,7 @@ impl Av1Muxes for Batch<'_> {
         let split = self.seen < end;
         if split && packet.data.len() <= MAX_GROUP_BYTES - self.bytes && self.reserve(packet.data.len()) {
             self.bytes += packet.data.len();
-            self.group.push(Block { ms, track: 1, key: packet.key, data: packet.data.clone(), discard_ns: 0 });
+            self.group.push(Block { ms, track: 1, key: packet.is_sync, data: packet.data.to_vec(), discard_ns: 0 });
             return;
         }
         let Some(comp) = job.comp() else {
@@ -288,7 +289,7 @@ impl Av1Muxes for Batch<'_> {
         let until = if last { job.settings.span(comp).1 } else { job.settings.frame_time(comp, end) };
         let next_ms = split.then(|| frame_ms(self.rate, self.seen));
         self.splits += u64::from(split);
-        let tail = WebmPacket { ms, track: 1, key: packet.key, prev_ms: None, data: &packet.data, alpha: None, discard_ns: 0 };
+        let tail = WebmPacket { ms, track: 1, key: packet.is_sync, prev_ms: None, data: packet.data, alpha: None, discard_ns: 0 };
         // Writes consume the borrow here. Only the bounded file worker may
         // buffer output, never a task waiting on the encoder pool.
         // The active list can only lose a suffix. Each run therefore keeps
@@ -342,7 +343,9 @@ fn targets<'a>(
         && !job.settings.skip_existing
         && !options.staged_timeline
         && options.hardware.is_none()
-        && options.kept.is_none()
+        // Cached MP4 samples also reach the packet muxes. A ladder needs
+        // actual source images, which a cached WebM leader can skip.
+        && (options.kept.is_none() || job.output.format == OutputFormat::Av1)
         && options.storage.is_none()
         && options.overflow.is_empty()
         && job.sink.is_none()
