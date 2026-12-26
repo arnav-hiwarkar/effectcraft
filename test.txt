@@ -1,0 +1,249 @@
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:11:1
+   |
+11 | repository = "https://github.com/storytold/effectcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 1 warning
+    Updating crates.io index
+warning: profile package spec `filmcraft-av1` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+warning: profile package spec `filmcraft-dnx` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-dng`
+warning: profile package spec `filmcraft-h264` in profile `dev` did not match any packages
+warning: profile package spec `filmcraft-hevc` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-geom`
+warning: profile package spec `filmcraft-vp9` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+   Compiling serde_core v1.0.229
+   Compiling cfg-if v1.0.5
+   Compiling bytemuck v1.25.2
+   Compiling thiserror v2.0.21
+   Compiling num-traits v0.2.19
+   Compiling bitflags v2.13.2
+   Compiling log v0.4.34
+   Compiling crossbeam-utils v0.8.23
+   Compiling num-complex v0.4.6
+   Compiling simd-adler32 v0.3.10
+   Compiling adler2 v2.0.1
+   Compiling crossbeam-epoch v0.9.21
+   Compiling lazy_static v1.5.1
+   Compiling miniz_oxide v0.9.1
+   Compiling memchr v2.8.3
+   Compiling crossbeam-deque v0.8.8
+   Compiling serde v1.0.229
+   Compiling rayon-core v1.13.0
+   Compiling smallvec v1.16.2
+   Compiling crc32fast v1.5.2
+   Compiling zlib-rs v0.6.8
+   Compiling either v1.18.0
+   Compiling rayon v1.12.0
+   Compiling arrayvec v0.7.8
+   Compiling typenum v1.20.1
+   Compiling itoa v1.0.18
+   Compiling zerocopy v0.8.59
+   Compiling generic-array v0.14.7
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling digest v0.10.7
+   Compiling zmij v1.0.23
+   Compiling serde_json v1.0.154
+   Compiling symphonia-core v0.6.1
+   Compiling flate2 v1.1.10
+   Compiling half v2.7.1
+   Compiling craft-color v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling miniz_oxide v0.8.9
+   Compiling libm v0.2.16
+   Compiling md-5 v0.10.6
+   Compiling raw-cpuid v11.6.0
+   Compiling scopeguard v1.2.0
+   Compiling simdutf8 v0.1.5
+   Compiling reborrow v0.5.5
+   Compiling core_detect v1.0.0
+   Compiling pulp-wasm-simd-flag v0.1.1
+   Compiling encoding_rs v0.8.42
+   Compiling pulp v0.22.3
+   Compiling craft-cms v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling zune-inflate v0.2.54
+   Compiling bit_field v0.10.3
+   Compiling lebe v0.5.3
+   Compiling craft-time v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling exr v1.74.2
+   Compiling craft-color-transform v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling chrono v0.4.45
+   Compiling weezl v0.1.12
+   Compiling regex-lite v0.1.9
+   Compiling zune-core v0.5.3
+   Compiling once_cell v1.21.4
+   Compiling symphonia-metadata v0.6.1
+   Compiling zune-jpeg v0.5.15
+   Compiling quick-error v2.0.1
+   Compiling bitflags v1.3.2
+   Compiling symphonia-core v0.5.5
+   Compiling libc v0.2.189
+   Compiling symphonia-common v0.6.1
+   Compiling craft-media v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling fax v0.2.7
+   Compiling getrandom v0.4.3
+   Compiling tiff v0.11.3
+   Compiling polycool v0.4.0
+   Compiling effectcraft-geom v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/geom)
+   Compiling kurbo v0.13.1
+   Compiling effectcraft-color v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/color)
+   Compiling quick-xml v0.41.0
+   Compiling fdeflate v0.3.7
+   Compiling pxfm v0.1.30
+   Compiling color_quant v1.1.0
+   Compiling byteorder-lite v0.1.0
+   Compiling image-webp v0.2.4
+   Compiling gif v0.14.2
+   Compiling moxcms v0.8.1
+   Compiling png v0.18.1
+   Compiling symphonia-metadata v0.5.5
+   Compiling craft-exr v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling qoi v0.4.1
+   Compiling font-types v0.12.5
+   Compiling linux-raw-sys v0.12.1
+   Compiling rustc-hash v2.1.3
+   Compiling rustix v1.1.6
+   Compiling image v0.25.10
+   Compiling effectcraft-keyframe v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/keyframe)
+   Compiling craft-ecproj-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling web-time v1.1.0
+   Compiling extended v0.1.0
+   Compiling cpufeatures v0.2.17
+   Compiling fastrand v2.5.0
+   Compiling tempfile v3.27.0
+   Compiling sha2 v0.10.9
+   Compiling craft-xml v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-raster v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/raster)
+   Compiling linesweeper v0.5.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling symphonia-utils-xiph v0.5.5
+   Compiling craft-tiff v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling strict-num v0.1.1
+   Compiling unicode-bidi v0.3.18
+   Compiling equivalent v1.0.2
+   Compiling rawpointer v0.2.1
+   Compiling arrayref v0.3.9
+   Compiling hashbrown v0.17.1
+   Compiling alloc-no-stdlib v3.0.0
+   Compiling alloc-stdlib v0.3.0
+   Compiling tiny-skia-path v0.12.0
+   Compiling indexmap v2.14.2
+   Compiling matrixmultiply v0.3.11
+   Compiling zeroize v1.9.1
+   Compiling constant_time_eq v0.6.2
+   Compiling symphonia-format-riff v0.6.1
+   Compiling read-fonts v0.41.0
+   Compiling symphonia-format-ogg v0.6.1
+   Compiling symphonia-format-mkv v0.6.1
+   Compiling symphonia-codec-alac v0.6.1
+   Compiling symphonia-format-isomp4 v0.6.1
+   Compiling symphonia-codec-vorbis v0.6.1
+   Compiling symphonia-bundle-flac v0.6.1
+   Compiling symphonia-codec-aac v0.6.1
+   Compiling symphonia-format-caf v0.6.1
+   Compiling symphonia-codec-adpcm v0.6.1
+   Compiling symphonia-bundle-mp3 v0.6.1
+   Compiling symphonia-codec-pcm v0.6.1
+   Compiling num-integer v0.1.47
+   Compiling typed-path v0.13.0
+   Compiling tinyvec v1.13.3
+   Compiling craft-codepage v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling constant_time_eq v0.4.2
+   Compiling cpufeatures v0.3.1
+   Compiling blake3 v1.8.7
+   Compiling zip v9.9.0
+   Compiling unicode-normalization v0.1.25
+   Compiling ndarray v0.17.2
+   Compiling symphonia v0.6.1
+   Compiling tiny-skia v0.12.0
+   Compiling brotli-decompressor v6.4.0
+   Compiling craft-timeline v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-video v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-geom v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-vectorcraft-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-pcraft-format v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling unicode-properties v0.1.4
+   Compiling ruzstd v0.9.1
+   Compiling stringprep v0.1.5
+   Compiling craft-doc v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-pathops v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling filmcraft-time v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling effectcraft-segment v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/segment)
+   Compiling craft-metadata v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-path v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/path)
+   Compiling craft-zip v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-audio v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-mime v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling skrifa v0.44.0
+   Compiling harfrust v0.12.0
+   Compiling craft-raw v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-project v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/project)
+   Compiling read-fonts v0.44.0
+   Compiling filmcraft-color v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling craft-frame v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-psd v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-dds v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling roxmltree v0.21.2
+   Compiling craft-jpeg v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-y4m v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling ryu v1.0.23
+   Compiling unicode-linebreak v0.1.5
+   Compiling jpeg-encoder v0.7.1
+   Compiling effectcraft-text v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/text)
+   Compiling craft-image-codecs v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling pdf-writer v0.15.0
+   Compiling craft-media-source v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-svg v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling skrifa v0.47.0
+   Compiling filmcraft-frame v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling effectcraft-track v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/track)
+   Compiling filmcraft-dng v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling craft-mesh v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling hayro-syntax v0.7.2 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling symphonia-bundle-flac v0.5.5
+   Compiling symphonia-codec-vorbis v0.5.5
+   Compiling symphonia-format-ogg v0.5.5
+   Compiling symphonia-format-isomp4 v0.5.5
+   Compiling symphonia-format-riff v0.5.5
+   Compiling symphonia-bundle-mp3 v0.5.5
+   Compiling symphonia-codec-pcm v0.5.5
+   Compiling symphonia-codec-aac v0.5.5
+   Compiling symphonia-codec-alac v0.5.5
+   Compiling craft-hdr v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-tga v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-dpx v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-sniff v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-eps v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling filmcraft-media v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling craft-ps v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling symphonia v0.5.5
+   Compiling craft-pdf v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-model v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/model)
+   Compiling effectcraft-effects v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/effects)
+   Compiling effectcraft-svg v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/svg)
+   Compiling filmcraft-matroska v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling filmcraft-isobmff v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling filmcraft-bitstream v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling craft-texture v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling lz4_flex v0.14.0
+   Compiling filmcraft-codecs v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+   Compiling effectcraft-pdf v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/pdf)
+   Compiling effectcraft-psd v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/psd)
+   Compiling craft-webp v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-render v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/render)
+   Compiling craft-gif v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling craft-docpath v0.1.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+   Compiling effectcraft-media v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/media)
+   Compiling effectcraft-export v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/export)
+    Finished `test` profile [unoptimized] target(s) in 7m 25s
+  Executable unittests src/lib.rs (target/debug/build/effectcraft-export/3ee02f401a76fcf6/out/effectcraft_export-3ee02f401a76fcf6)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 120 filtered out; finished in 0.16s
+runs that failed = 0 of 20
