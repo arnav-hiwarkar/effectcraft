@@ -532,6 +532,43 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
     }
 }
 
+#[test]
+fn scalar_adjustment_coverage_preserves_feather_tails_and_disjoint_masks() {
+    let (mut p, cid, mut comp) = setup();
+    let mut adj = solid(&mut p, &comp, [0.0; 3], 200, 100);
+    adj.switches.adjustment = true;
+    adj.switches.motion_blur = false;
+    add_effect_200(&mut p, &mut adj, "ec.channel.invert", &[]);
+    let mut ids = Ids(&mut p.next_id);
+    for (center, mode, opacity) in [
+        ([1.5, 10.25], MaskMode::Add, 72.0),
+        ([2.5, 9.0], MaskMode::Subtract, 46.0),
+        ([71.5, 19.25], MaskMode::Add, 0.00001),
+    ] {
+        let mut mask = build::mask(&mut ids, "Island", ShapePath::ellipse(center, 17.0, 13.0), mode, [255, 0, 0]);
+        mask.get_mut("opacity").unwrap().value = Value::Scalar(opacity);
+        mask.get_mut("feather").unwrap().value = Value::Vec2([4.5, 2.5]);
+        adj.props.sub_mut("masks").unwrap().children.push(mask.into());
+    }
+    comp.layers.push(adj);
+    for dx in [0.0, 0.375] {
+        comp.layers[0].props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.0 + dx, 50.0, 0.0]);
+        let layer = &comp.layers[0];
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let ctx = r.ctx(cid, &comp, Tick::ZERO);
+        let mut src = r.layer_source(&ctx, layer).unwrap();
+        assert!(crate::masks::apply(&ctx, layer, &mut src, r.mask_blur(&ctx, layer)));
+        let mut placed = crate::Image::new(200, 100);
+        r.place(&ctx, layer, &src, &mut placed, BlendMode::Normal, 1.0);
+        assert!(placed.get(71, 19)[3] > 0.0 && placed.get(71, 19)[3] < 1e-6);
+        let mut actual = crate::Image::filled(200, 100, [0.0, 0.0, 0.0, 1.0]);
+        crate::layers::WINDOW_MATRICES.set(0);
+        r.draw_layer(&ctx, layer, &mut actual, false);
+        assert_eq!(crate::layers::WINDOW_MATRICES.get(), 1, "a declined copy must reuse placement");
+        assert!(actual.data.iter().zip(&placed.data).all(|(p, mask)| p[0] == mask[3]), "offset {dx}");
+    }
+}
+
 /// A moving stack on a cached 8 bpc backdrop must leave that backdrop reusable
 /// and the final canvas directly consumable by the movie row packer.
 #[test]

@@ -9,6 +9,7 @@ use effectcraft_raster::{Mask, box_blur_mask};
 use rayon::prelude::*;
 
 use crate::eval::EvalCtx;
+use crate::layers::SourceWindow;
 
 /// What mask motion blur may do in a render (from the renderer's motion blur gate).
 #[derive(Clone, Copy, Debug, Default)]
@@ -25,7 +26,7 @@ pub struct MaskBlur {
 /// Coverage of one mask in buffer pixels (before mode/opacity/invert). With mask motion blur
 /// (Layer ▸ Mask ▸ Motion Blur: On, or Same As Layer with the layer's switch on) an animated
 /// path is averaged over the comp's shutter.
-fn coverage(ctx: &EvalCtx, layer: &Layer, g: &effectcraft_project::PropGroup, buf: &Buf, blur: MaskBlur) -> Option<Mask> {
+fn coverage(ctx: &EvalCtx, layer: &Layer, g: &effectcraft_project::PropGroup, buf: SourceWindow, blur: MaskBlur) -> Option<Mask> {
     let mb = blur.allowed
         && match g.kind {
             GroupKind::Mask { motion_blur, .. } => match motion_blur {
@@ -199,14 +200,14 @@ fn crop(grid: &Mask, ax: Axis, ay: Axis, w: u32, h: u32) -> Mask {
     out
 }
 
-fn coverage_at(ctx: &EvalCtx, layer: &Layer, g: &effectcraft_project::PropGroup, buf: &Buf) -> Option<Mask> {
+fn coverage_at(ctx: &EvalCtx, layer: &Layer, g: &effectcraft_project::PropGroup, buf: SourceWindow) -> Option<Mask> {
     let Value::Path(sp) = ctx.group_value(layer, g, "path")? else { return None };
     let m = Mat3::translate(vec2(buf.offset[0], buf.offset[1])) * Mat3::scale(vec2(buf.scale, buf.scale));
     let exp = ctx.f(layer, g, "expansion", 0.0);
     let linear = matches!(g.kind, GroupKind::Mask { feather_falloff: FeatherFalloff::Linear, .. });
     let feather = ctx.v2(layer, g, "feather", [0.0; 2]);
     let feather = [feather[0] * buf.scale, feather[1] * buf.scale];
-    Some(feathered(&sp, &m, (buf.img.width, buf.img.height), exp, feather, linear, MAX_GRID_PX))
+    Some(feathered(&sp, &m, buf.size.into(), exp, feather, linear, MAX_GRID_PX))
 }
 
 /// The padded grid for a `w x h` buffer: the axes as given, or coarsened together (by 2, 4, …)
@@ -306,18 +307,27 @@ pub fn shapes(ctx: &EvalCtx, layer: &Layer) -> Vec<effectcraft_effects::MaskShap
 /// Apply the layer's masks to its buffer.
 /// Returns whether any mask was applied.
 pub fn apply(ctx: &EvalCtx, layer: &Layer, buf: &mut Buf, blur: MaskBlur) -> bool {
-    let Some(masks) = layer.masks() else { return false };
+    let Some(mask) = combined(ctx, layer, SourceWindow::of(buf), blur) else { return false };
+    buf.img.mul_mask(&mask.data);
+    true
+}
+
+/// The same coverage before multiplication by source pixels. Mask sampling
+/// needs only the buffer's original geometry, including for shutter subframes.
+pub(crate) fn combined(ctx: &EvalCtx, layer: &Layer, buf: SourceWindow, blur: MaskBlur) -> Option<Mask> {
+    let masks = layer.masks()?;
     // An open mask (a path the Pen is still drawing) makes no transparency: the layer shows
     // whole until the path is closed (After Effects; effects still use it as a path).
     let closed = |g: &effectcraft_project::PropGroup| matches!(ctx.group_value(layer, g, "path"), Some(Value::Path(sp)) if sp.closed);
     let list: Vec<_> = masks.groups().filter(|g| g.enabled && matches!(g.kind, GroupKind::Mask { mode, .. } if mode != MaskMode::None) && closed(g)).collect();
     if list.is_empty() {
-        return false;
+        return None;
     }
     // Masks may extend past the source: the buffer keeps its size (pixels outside the layer stay
     // empty), but a feathered mask is blurred on a padded grid, so the feather of an edge outside
     // the buffer still reaches into it (`coverage_at`).
-    let n = (buf.img.width * buf.img.height) as usize;
+    let [width, height] = buf.size;
+    let n = width as usize * height as usize;
     let first_sub = matches!(list[0].kind, GroupKind::Mask { mode: MaskMode::Subtract, .. });
     let mut acc = vec![if first_sub { 1.0f32 } else { 0.0 }; n];
     // The first mask has nothing to combine with. Intersect and Darken would multiply or
@@ -349,8 +359,7 @@ pub fn apply(ctx: &EvalCtx, layer: &Layer, buf: &mut Buf, blur: MaskBlur) -> boo
             };
         });
     }
-    buf.img.mul_mask(&acc);
-    true
+    Some(Mask { width, height, data: acc })
 }
 
 #[cfg(test)]

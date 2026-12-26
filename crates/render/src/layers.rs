@@ -26,14 +26,14 @@ const SHUTTER_PROBES: usize = 8;
 
 /// Source raster geometry, kept separate from its pixels so cache lookup does not draw it.
 #[derive(Clone, Copy)]
-struct SourceWindow {
-    size: [u32; 2],
-    offset: [f64; 2],
-    scale: f64,
+pub(crate) struct SourceWindow {
+    pub(crate) size: [u32; 2],
+    pub(crate) offset: [f64; 2],
+    pub(crate) scale: f64,
 }
 
 impl SourceWindow {
-    fn of(buf: &Buf) -> Self {
+    pub(crate) fn of(buf: &Buf) -> Self {
         Self { size: [buf.img.width, buf.img.height], offset: buf.offset, scale: buf.scale }
     }
 
@@ -1106,10 +1106,35 @@ impl<'a> Renderer<'a> {
 
     /// Coverage alone, before the frame's effects, opacity and blend with the canvas.
     pub(crate) fn make_adjustment_matte(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<Coverage> {
-        let mut foot = self.source(ctx, layer)?;
-        let _ = masks::apply(ctx, layer, &mut foot, self.mask_blur(ctx, layer));
-        // A declined crop must not evaluate a stateful transform a second time.
-        let placement = self.placement(ctx, layer, &foot);
+        // An adjustment solid is white in all four channels. Rasterize its
+        // masks on the original grid before allocating a colour plane. Keep
+        // the evaluated placement and mask even if the direct copy declines.
+        let (foot, placement) = if layer.switches.adjustment
+            && !layer.is_3d()
+            && !layer.blend_mode.is_stencil()
+            && layer.track_matte.is_none()
+            && self.clip.is_none()
+            && layer.masks().is_some_and(|m| !m.children.is_empty())
+            && let Some(grid) = self.solid_grid(layer)
+            && (grid.width, grid.height) == size
+        {
+            let window = SourceWindow { size: [grid.width, grid.height], offset: [0.0; 2], scale: grid.scale };
+            let mask = masks::combined(ctx, layer, window, self.mask_blur(ctx, layer));
+            let placement = self.window_placement(ctx, layer, window);
+            if placement.matrices.as_slice() == [Mat3::IDENTITY]
+                && let Some(alpha) = &mask
+                && alpha.data.par_iter().all(|a| (0.0..=1.0).contains(a))
+            {
+                return Some(Coverage::from_mask(alpha));
+            }
+            let img = mask.map_or_else(|| Image::filled(grid.width, grid.height, grid.pixel), |m| m.to_image());
+            (Buf { img, offset: window.offset, scale: window.scale }, placement)
+        } else {
+            let mut foot = self.source(ctx, layer)?;
+            let _ = masks::apply(ctx, layer, &mut foot, self.mask_blur(ctx, layer));
+            let placement = self.placement(ctx, layer, &foot);
+            (foot, placement)
+        };
         let whole = || {
             let mut image = Image::new(size.0, size.1);
             self.place_changed(&placement, &foot, &mut image, PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None });
@@ -1518,17 +1543,40 @@ impl Coverage {
         });
     }
 
+    fn bounds<T: Sync>(data: &[T], width: u32, covers: impl Fn(&T) -> bool + Copy + Sync) -> Option<[u32; 4]> {
+        data.par_chunks(width.max(1) as usize)
+            .enumerate()
+            .filter_map(|(y, row)| Some([row.iter().position(covers)? as u32, y as u32, row.iter().rposition(covers)? as u32 + 1, y as u32 + 1]))
+            .reduce_with(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+    }
+
+    /// Whole-pixel white over transparent black is exactly [coverage; 4].
+    /// Trim the scalar plane first, preserving even sub-byte feather tails.
+    fn from_mask(mask: &effectcraft_raster::Mask) -> Self {
+        let Some([x, y, right, bottom]) = Self::bounds(&mask.data, mask.width, |&a| a != 0.0) else {
+            return Coverage { image: Image::new(0, 0), x: 0, y: 0 };
+        };
+        let (w, h) = (right - x, bottom - y);
+        // Keep the same input origin and extent as trimmed(), including
+        // near-full masks whose blur running sums start at the canvas edge.
+        let area = mask.data.len();
+        if w as usize * h as usize > area - area / 4 {
+            return Coverage { image: mask.to_image(), x: 0, y: 0 };
+        }
+        let mut image = Image::new(w, h);
+        image.rows_mut().for_each(|(j, row)| {
+            let start = (y as usize + j) * mask.width as usize + x as usize;
+            for (p, &a) in row.iter_mut().zip(&mask.data[start..]) {
+                *p = [a; 4];
+            }
+        });
+        Coverage { image, x, y }
+    }
+
     /// Without the rows and columns that cover nothing (a mask on a solid of the comp's size
     /// leaves many), when they are worth a copy. NaN is not nothing.
     fn trimmed(self) -> Self {
-        let covers = |p: &effectcraft_raster::Px| p[3] != 0.0;
-        let bounds = self
-            .image
-            .data
-            .par_chunks(self.image.width.max(1) as usize)
-            .enumerate()
-            .filter_map(|(y, row)| Some([row.iter().position(covers)? as u32, y as u32, row.iter().rposition(covers)? as u32 + 1, y as u32 + 1]))
-            .reduce_with(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
+        let bounds = Self::bounds(&self.image.data, self.image.width, |p| p[3] != 0.0);
         let Some([x0, y0, x1, y1]) = bounds else { return Coverage { image: Image::new(0, 0), x: 0, y: 0 } };
         let (w, h) = (x1 - x0, y1 - y0);
         let area = self.image.data.len();
