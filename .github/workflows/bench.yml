@@ -1,89 +1,168 @@
-name: Bench
+name: Dither and partial export census
 on:
   push:
-    branches: ['10wh/bench*']
+    branches: [10wh/bench-dirty16]
 permissions:
-  contents: write
-concurrency: { group: 'bench-${{ github.ref }}', cancel-in-progress: true }
+  contents: read
+env:
+  HARNESS: 486c019cdd8cf24e9835091876913c64e688c9b6
+  BASE: 394954b1812fbcb63c06ed9d2153716b1a4284bc
+  HEAD_REV: 7770fe41e628114d00a96961c49a59f18849ba2e
+  PATCH: 87dacba88e7f07c35005985f0459eb9e84a2dd470bd5890ad49f4f4f7376150c
+  LIB_REV: a754ce614e68eaa6f767c8ede383085666f89264
 defaults:
-  run: { shell: 'bash -eo pipefail {0}' }
+  run:
+    shell: bash
 jobs:
   build:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: all, ref: 10wh/all, flags: '', patch: craft-libs-all }
-          - { name: dirty16, ref: 10wh/dirty16, flags: '', patch: craft-libs-all }
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+        side: [base, head]
+    env:
+      SIDE: ${{ matrix.side }}
     steps:
       - uses: actions/checkout@v4
-        with: { ref: '${{ matrix.ref }}', fetch-depth: 0 }
+        with:
+          ref: ${{ matrix.side == 'base' && env.BASE || env.HEAD_REV }}
+          persist-credentials: false
       - run: |
+          set -euo pipefail
           sudo apt-get update -q
           sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
-      - uses: actions/cache@v4
+          patch=patches/craft-libs-all.patch
+          echo "$PATCH  $patch" | sha256sum -c -
+          git init -q /tmp/lib
+          git -C /tmp/lib fetch -q --depth 1 https://github.com/storytold/craft-libs "$LIB_REV"
+          git -C /tmp/lib checkout -q FETCH_HEAD
+          git -C /tmp/lib apply "$PWD/$patch"
+          printf '\npaths = ["/tmp/lib/crates/video"]\n' > /tmp/census.toml
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: bench-${{ matrix.name }}-${{ github.sha }}
-          restore-keys: |
-            bench-${{ matrix.name }}-
-            bench-
-      - if: matrix.patch
-        run: |
-          git fetch -q origin ${{ github.sha }}
-          git show ${{ github.sha }}:patches/${{ matrix.patch }}.patch > /tmp/lib.patch
-          mkdir /tmp/lib && cd /tmp/lib && git init -q && git remote add origin https://github.com/storytold/craft-libs
-          git fetch -q --depth 1 origin a754ce614e68eaa6f767c8ede383085666f89264 && git checkout -q FETCH_HEAD && git apply /tmp/lib.patch
-          mkdir -p ~/.cargo && echo 'paths = ["/tmp/lib/crates/video"]' >> ~/.cargo/config.toml
+          key: census-${{ env.PATCH }}
       - run: |
-          export RUSTFLAGS="$FLAGS"
-          if [ -n "$PGO" ]; then
-            rustup component add llvm-tools
-            git fetch -q origin 10wh/bench-cpu && git archive FETCH_HEAD bench | tar x -C /tmp
-            mkdir -p /tmp/w/proj /tmp/prof
-            RUSTFLAGS="$FLAGS -Cprofile-generate=/tmp/prof" cargo build --release -p effectcraft-cli --target-dir target-gen
-            C=target-gen/release/effectcraft-cli
-            BENCH=/tmp/w python3 /tmp/bench/gen.py $C title moving cards
-            for p in title moving cards; do for f in h264 prores; do
-              e=mp4; [ $f = prores ] && e=mov
-              $C render --project /tmp/w/proj/$p.ecproj --comp Main --out /tmp/w/$p.$e --format $f | tail -1
-            done; done
-            rm -rf target-gen
-            $(find $(rustc --print sysroot) -name llvm-profdata | head -1) merge -o /tmp/all.profdata /tmp/prof
-            export RUSTFLAGS="$FLAGS -Cprofile-use=/tmp/all.profdata"
-          fi
-          cargo build --release -p effectcraft-cli
-        env: { FLAGS: '${{ matrix.flags }}', PGO: '${{ matrix.pgo }}' }
-      - run: cp target/release/effectcraft-cli cli-${{ matrix.name }}
+          set -euo pipefail
+          mkdir -p dist
+          cargo --config /tmp/census.toml tree --locked -p effectcraft-cli --prefix none > "dist/$SIDE.tree"
+          grep '^craft-video .*[(]/tmp/lib/crates/video[)]' "dist/$SIDE.tree"
+          cargo --config /tmp/census.toml build --locked --release -p effectcraft-cli
+          cp target/release/effectcraft-cli "dist/$SIDE"
+          git rev-parse HEAD > "dist/$SIDE.rev"
+          sha256sum "dist/$SIDE" > "dist/$SIDE.sha256"
+          rustc -vV > "dist/$SIDE.rustc"
+          echo "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" > "dist/$SIDE.run"
       - uses: actions/upload-artifact@v4
         with:
-          name: cli-${{ matrix.name }}
-          path: cli-${{ matrix.name }}
-  bench:
+          name: census-${{ matrix.side }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+  measure:
     needs: build
-    strategy:
-      fail-fast: false
-      matrix: { part: [dirty16-cards16, dirty16-cards32, dirty16-title16, dirty16-moving16, dirty16-moving32, dirty16-look16, dirty16-scattered16, dirty16-typing16, dirty16-mattes32, dirty16-comps16, dirty16-cards] }
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 170
+    env:
+      RAYON_NUM_THREADS: 4
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HARNESS }}
+          path: tools
+          sparse-checkout: bench
+          persist-credentials: false
       - uses: actions/download-artifact@v4
-        with: { path: b, merge-multiple: true }
+        with:
+          pattern: census-*-${{ github.run_attempt }}
+          merge-multiple: true
+          path: dist/
       - run: |
+          set -euo pipefail
           sudo apt-get update -q
-          sudo apt-get install -qy libfontconfig1 libasound2t64 libjemalloc2 libmimalloc2.0 libtcmalloc-minimal4t64
-          sudo apt-get install -qy linux-tools-$(uname -r) || sudo apt-get install -qy linux-tools-azure
-          sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          chmod +x b/cli-*
-          nproc; free -m; lscpu | grep -i 'model name'
-      - run: bash bench/all.sh ${{ matrix.part }} 2>&1 | tee results.txt
-        env: { BENCH: '${{ github.workspace }}/b' }
-      - run: bash bench/publish.sh ${{ matrix.part }} results.txt b/perf-*.txt
+          sudo apt-get install -qy ffmpeg time libfontconfig1 libasound2t64
+          sha256sum -c dist/*.sha256
+          cmp dist/base.rustc dist/head.rustc
+          chmod +x dist/base dist/head
+          mkdir report
+          lscpu > report/cpu.txt
+          ffmpeg -version > report/decoder.txt
+          test "$(git -C tools rev-parse HEAD)" = "$HARNESS"
+          cp dist/*.* report/
+          ln -s base dist/cli-base
+          ln -s head dist/cli-repeat
+          BENCH="$PWD/dist" PYTHONPATH="$PWD/tools/bench" python3 -P -u bench/dirty16.py "$PWD/dist/base"
+      - uses: actions/upload-artifact@v4
         if: always()
-        env: { GH_TOKEN: '${{ github.token }}' }
+        with:
+          name: measurements-${{ github.run_attempt }}
+          path: report/
+          if-no-files-found: error
+  correctness:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      EFFECTCRAFT_FFMPEG_REQUIRED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HEAD_REV }}
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_REV"
+          sudo apt-get update -q
+          sudo apt-get install -qy ffmpeg libfontconfig1-dev libfreetype-dev libasound2-dev
+          rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dirty16-checks
+      - name: Verify full-frame and partial paths with the project's pinned dependencies
+        id: tests
+        run: |
+          set -euo pipefail
+          cargo test --locked --no-fail-fast -p effectcraft-raster -p effectcraft-render -p effectcraft-export 2>&1 | tee tests.txt
+          grep -F 'test movie_bytes::frames_drawn_in_part_above_8_bpc_are_dithered_as_whole_ones ... ok' tests.txt
+          grep -F 'dithered_tiles_agree_at_frame_coordinates ... ok' tests.txt
+      - name: Lint
+        if: always()
+        run: |
+          set -euo pipefail
+          cargo fmt --all --check
+          cargo clippy --locked -p effectcraft-raster -p effectcraft-render -p effectcraft-effects -p effectcraft-export --all-targets -- -D warnings 2>&1 | tee lint.txt
+      - name: Wasm
+        if: always()
+        run: cargo check --locked -p effectcraft-export --target wasm32-unknown-unknown 2>&1 | tee wasm.txt
+      - name: Require an actual assertion failure when a region loses its origin
+        if: always() && steps.tests.outcome == 'success'
+        run: |
+          set -euo pipefail
+          file=crates/export/src/pipeline.rs
+          test "$(grep -Fc 'let from = [at.x0, at.y0];' "$file")" -eq 1
+          sed -i 's/let from = \[at.x0, at.y0\];/let from = [0, 0];/' "$file"
+          git diff --exit-code -- "$file" && exit 1
+          name=movie_bytes::frames_drawn_in_part_above_8_bpc_are_dithered_as_whole_ones
+          if cargo test --locked -p effectcraft-export --test it "$name" -- --exact > fault.txt 2>&1; then
+            cat fault.txt
+            exit 1
+          fi
+          cat fault.txt
+          grep -F "test $name ... FAILED" fault.txt
+          grep -F "thread '$name'" fault.txt
+          grep -E 'Bpc(16|32) (Rgb|Rgba|Alpha) (Straight|Premultiplied)' fault.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checks-${{ github.run_attempt }}
+          path: |
+            tests.txt
+            lint.txt
+            wasm.txt
+            fault.txt
+          if-no-files-found: error
