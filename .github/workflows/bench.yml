@@ -13,7 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: all, ref: 10wh/all, flags: '-Cforce-frame-pointers=yes', patch: craft-libs-all }
+          - { name: all, ref: 10wh/all, flags: '-Cforce-frame-pointers=yes', patch: short }
+          - { name: count, ref: 10wh/dirty-count, flags: '-Cforce-frame-pointers=yes', patch: short }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -67,9 +68,9 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      matrix: { part: [draw-look, draw-fxstack, draw-fxanim, draw-mattes, draw-mblur, draw-three, draw-threeflat, draw-masks, draw-comps, draw-typing, draw-smoke, draw-particles, draw-scattered, draw-moving, draw-moving16, draw-moving32, draw-cards16, draw-look16] }
+      matrix: { part: [dirty-demo, dirty-title, dirty-moving, dirty-cards, dirty-zoom, dirty-scattered, dirty-typing, dirty-look16, dirty-mattes, dirty-threeflat, dirty-look, dirty-cards16, dirty-moving16] }
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

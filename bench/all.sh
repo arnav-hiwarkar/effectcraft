@@ -3,7 +3,7 @@
 D=$(dirname "$0"); mkdir -p $BENCH/proj $BENCH/out; L=/usr/lib/x86_64-linux-gnu
 R="timeout 900 python3 $D/run.py"
 [ -e $BENCH/cli-base ] || cp $BENCH/cli-all $BENCH/cli-base
-case $1 in draw-*) python3 $D/gen.py $BENCH/cli-base ${1#draw-};; *) python3 $D/gen.py $BENCH/cli-base;; esac
+case $1 in draw-*) python3 $D/gen.py $BENCH/cli-base ${1#draw-};; dirty-demo) ;; dirty-*) python3 $D/gen.py $BENCH/cli-base ${1#dirty-};; *) python3 $D/gen.py $BENCH/cli-base;; esac
 case $1 in
 profile)
   P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}
@@ -36,6 +36,18 @@ all-*)
   for rep in 1 2 3; do for p in $ps; do for f in $fs; do for b in base basev2 all allv3; do $R $b cli-$b $p $f; done; done; done; done;;
 head-*)
   for rep in 1 2 3; do for f in h264 prores png; do for b in base all h264; do $R $b cli-$b ${1#head-} $f; done; done; done;;
+dirty-*)
+  p=${1#*-}; S=(--project $BENCH/proj/$p.ecproj --comp Main); [ $p = demo ] && S=(--demo --comp "EffectCraft Intro")
+  P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-*tools*/perf 2>/dev/null | head -1); P=${P:-perf}; mkdir -p $BENCH/out/s
+  for f in png h264 prores hevc webm av1; do
+    case $f in h264|hevc|av1) o=$BENCH/out/x.mp4;; prores) o=$BENCH/out/x.mov;; webm) o=$BENCH/out/x.webm;; *) o="$BENCH/out/s/x_[#####].png";; esac
+    for b in all count; do
+      for rep in 1 2; do $R $b cli-$b $p $f; done
+      $P record -q -F 499 -g -e cpu-clock -o $BENCH/perf.data $BENCH/cli-$b render "${S[@]}" --out "$o" --format $f >/dev/null 2>&1
+      echo "#### $p $f $b"; $P script -i $BENCH/perf.data -F tid,time,ip,sym 2>/dev/null | c++filt | python3 $D/phases.py; rm -f $BENCH/perf.data
+    done
+    echo "## counts $p $f"; EC_DIRTY=1 $BENCH/cli-count render "${S[@]}" --out "$o" --format $f 2>&1 | grep -a DIRTY || true
+  done;;
 draw-*)
   p=${1#*-}; [ $p = demo ] || [ $p = moving ] || true
   for rep in 1 2 3; do for f in png h264; do $R all cli-all $p $f; done; done
