@@ -115,14 +115,20 @@ impl Fake {
             "second_caps" => vec![EncodeCaps { max_size: [64, 64], ..caps.clone() }, caps],
             _ => vec![caps],
         };
-        let device = Device { id: "nvenc:0".into(), name: "Fake GPU".into(), api: "nvenc".into(), driver: "1.0".into(), encode, decode: vec![] };
+        let driver = if self.is("new_driver") { "2.0" } else { "1.0" };
+        let device = Device { id: "nvenc:0".into(), name: "Fake GPU".into(), api: "nvenc".into(), driver: driver.into(), encode, decode: vec![] };
+        let mut devices = vec![device.clone()];
+        if self.is("two_devices") {
+            devices.push(Device { id: "nvenc:1".into(), ..device });
+        }
         let (video_version, app_min) = match self.scenario.as_str() {
             "hello_video_v2" => (2, "0.0.1"),
             "hello_old_app" => (1, "99.0.0"),
             _ => (1, "0.0.1"),
         };
-        let video = (!self.is("hello_no_video")).then_some(VideoHello { version: video_version, app_min: app_min.into(), devices: vec![device] });
-        say(&VideoReply::Hello { version: 1, name: "Fake video".into(), helper_version: "0.1.0".into(), loads: vec![], video });
+        let video = (!self.is("hello_no_video")).then_some(VideoHello { version: video_version, app_min: app_min.into(), devices });
+        let version = if self.is("new_helper") { "0.2.0" } else { "0.1.0" };
+        say(&VideoReply::Hello { version: 1, name: "Fake video".into(), helper_version: version.into(), loads: vec![], video });
     }
 
     fn read_main10(&mut self, slot: u32, planes: [Plane; 3]) -> Option<Vec<u8>> {
@@ -250,6 +256,10 @@ impl Fake {
                 let mut out = std::io::stdout().lock();
                 let _ = writeln!(out, "{MAGIC}{reply}");
                 let _ = out.flush();
+            }
+            VideoRequest::EncodeOpen(_) if self.is("crash_at_open") => std::process::exit(3),
+            VideoRequest::EncodeOpen(open) if self.is("busy") => {
+                say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::OutOfMemory, message: "busy".into() });
             }
             VideoRequest::EncodeOpen(open) if self.is("open_unsupported") => {
                 say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Unsupported, message: "no".into() });
@@ -624,8 +634,82 @@ fn check_capabilities(exe: &Path) -> bool {
     all
 }
 
-pub fn run_checks(exe: &Path) -> bool {
+fn named(cmd: Command) -> Result<VideoHelper<'static>, VideoError> {
+    VideoHelper::start_adapter(cmd, options(5_000), Instant::now() + Duration::from_secs(20), None)
+}
+
+fn probe(exe: &Path, scenario: &str, p: &EncodeParams) -> Result<(), VideoError> {
+    let mut cmd = command(exe, scenario);
+    cmd.env_remove("EFFECTCRAFT_HW_RATE");
+    named(cmd)?.open_encoder_bounded(p, u64::MAX).map(|_| ())
+}
+
+fn check_probe_isolation(exe: &Path) -> bool {
+    blocklist::clear();
     let mut all = true;
+    for _ in 0..blocklist::CRASH_LIMIT {
+        let result = probe(exe, "crash_at_open", &params());
+        all &= check("video: a crashing probe stops its child", matches!(result, Err(VideoError::Helper(_))), &result);
+    }
+    let siblings = named(command(exe, "two_devices")).and_then(|mut h| {
+        let blocked = h.open_encoder_bounded(&EncodeParams { bitrate_kbps: 9000, ..params() }, u64::MAX);
+        if !matches!(blocked, Err(VideoError::DeviceBlocked)) {
+            return Ok(false);
+        }
+        h.open_encoder_bounded(&EncodeParams { device: "nvenc:1".into(), ..params() }, u64::MAX)?;
+        Ok(true)
+    });
+    all &= check("video: a device block covers other plans and leaves sibling devices usable", siblings == Ok(true), &siblings);
+    for scenario in ["new_driver", "new_helper"] {
+        let result = probe(exe, scenario, &params());
+        all &= check("video: a driver or helper upgrade can recover from a probe crash", result.is_ok(), &result);
+    }
+    blocklist::clear();
+    let retry = probe(exe, "ok", &params());
+    all &= check("video: retry clears the selected device block", retry.is_ok(), &retry);
+    all
+}
+
+fn check_probe_refusals(exe: &Path) -> bool {
+    blocklist::clear();
+    let busy = probe(exe, "busy", &params());
+    let fresh = probe(exe, "ok", &params());
+    let mut all = check(
+        "video: a resource refusal is transient",
+        matches!(busy, Err(VideoError::Job { code: ErrorCode::OutOfMemory, .. })) && fresh.is_ok(),
+        (&busy, &fresh),
+    );
+    let first = probe(exe, "open_unsupported", &params());
+    let repeat = probe(exe, "ok", &params());
+    all &= check(
+        "video: success is never reused and an unsupported open suppresses an identical new job",
+        matches!(first, Err(VideoError::Job { code: ErrorCode::Unsupported, .. })) && repeat == Err(VideoError::CachedUnsupported),
+        (&first, &repeat),
+    );
+    for (scenario, request) in [
+        ("new_driver", params()),
+        ("new_helper", params()),
+        ("second_caps", params()),
+        ("ok", EncodeParams { rate: [30000, 1001], ..params() }),
+        ("ok", EncodeParams { bitrate_kbps: 9000, ..params() }),
+        ("ok", EncodeParams { width: WIDTH + 2, ..params() }),
+    ] {
+        let result = probe(exe, scenario, &request);
+        all &= check("video: a changed device, capability or plan probes again", result.is_ok(), &result);
+    }
+    let mut cmd = command(exe, "ok");
+    cmd.env("EFFECTCRAFT_HW_RATE", "cbr");
+    let changed = named(cmd).and_then(|mut h| h.open_encoder_bounded(&params(), u64::MAX).map(|_| ()));
+    all &= check("video: changing bridge rate mode invalidates a refusal", changed.is_ok(), &changed);
+    blocklist::clear();
+    let retry = probe(exe, "ok", &params());
+    all &= check("video: retry forgets cached refusals", retry.is_ok(), &retry);
+    all
+}
+
+pub fn run_checks(exe: &Path) -> bool {
+    let mut all = check_probe_isolation(exe);
+    all &= check_probe_refusals(exe);
 
     // A job: more frames than fit in flight, so the helper's pace sets ours.
     let mut h = start(exe, "ok", 20_000).ok();

@@ -155,6 +155,8 @@ impl VideoAdapter {
             VideoError::Stopped => return HardwareRefusal::Stopped,
             e if self.provider.is_none() => e.to_string(),
             VideoError::Job { code, .. } => format!("refused ({code:?})"),
+            VideoError::DeviceBlocked => "device blocked after repeated helper failures, retry in Settings".into(),
+            VideoError::CachedUnsupported => "recent probe refused the same settings (Unsupported)".into(),
             VideoError::Helper(_) => "blocked, stopped or invalid reply".into(),
             VideoError::Request(_) => "could not start or reserve exchange space".into(),
         };
@@ -444,7 +446,7 @@ impl VideoHelperEncoder {
                 Err(VideoError::Job { .. }) if cqp.is_some() && !helper.is_running() => {
                     return Err(HardwareRefusal::Declined("could not verify the fixed-QP receipt and IDR/P/IDR probe".into()));
                 }
-                Err(e @ VideoError::Job { .. }) if helper.is_running() => {
+                Err(e @ (VideoError::Job { .. } | VideoError::DeviceBlocked | VideoError::CachedUnsupported)) if helper.is_running() => {
                     why = adapter.refusal(e);
                     continue;
                 }
