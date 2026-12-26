@@ -498,13 +498,17 @@ impl Pool {
         self.free.entry((t.width(), t.height())).or_default().push_back((t, self.stamp));
     }
 
-    /// An output frame is done: sizes not asked for since age towards [`STALE_FRAMES`].
-    /// Returns the evicted bytes the caller should wait for: 0 when none still count, or when a
-    /// previous wait cleared none and none has been freed since.
-    fn frame_end(&mut self) -> usize {
+    /// Age unused sizes even when this frame had no work on the device.
+    fn age(&mut self) {
         self.frame += 1;
         let (frame, free) = (self.frame, &self.free);
         self.asked.retain(|k, f| frame - *f < STALE_FRAMES || free.contains_key(k));
+    }
+
+    /// Returns the evicted bytes the caller should wait for: 0 when none still count, or when a
+    /// previous wait cleared none and none has been freed since.
+    fn frame_end(&mut self) -> usize {
+        self.age();
         let d = self.dying.load(std::sync::atomic::Ordering::Relaxed);
         if d == 0 {
             self.stalled = 0;
@@ -1868,6 +1872,14 @@ impl GpuContext {
     pub fn trim_pool(&self) {
         if let Ok(mut p) = self.pool.lock() {
             p.clear();
+        }
+    }
+
+    /// A CPU-only frame added no work or evictions. Leave pending callbacks
+    /// and the wait decision to the next GPU user, even during Auto timing.
+    pub(crate) fn pool_cpu_frame_end(&self) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.age();
         }
     }
 

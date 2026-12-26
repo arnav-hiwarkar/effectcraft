@@ -2574,6 +2574,26 @@ fn stale_sizes_do_not_starve_a_steady_size() {
 }
 
 #[test]
+fn software_frames_leave_viewer_evictions_for_the_gpu() {
+    let Some(g) = private_gpu(8 << 20) else { return };
+    let ctx = g.context();
+    let mut project = Project::default();
+    let comp = Comp::new(17, 13, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+    let id = project.add_item("Software", Label::Red, None, ItemKind::Comp(comp.into()));
+    let mut r = Renderer::new(&project, &effectcraft_render::NoFootage, RenderOpts::default());
+    r.accel = Some(&g);
+    let waits = ctx.pool_waits();
+    ctx.pool_charge_dying(1 << 20);
+    let image = effectcraft_render::passes::block_on(effectcraft_render::passes::comp_frame(&r, id, Tick::ZERO));
+    assert_eq!((image.width, image.height), (17, 13));
+    assert_eq!(ctx.pool_waits(), waits, "software work must not drain the shared queue");
+    r.opts.backend = Backend::Gpu;
+    let _ = effectcraft_render::passes::block_on(effectcraft_render::passes::comp_frame(&r, id, Tick::ZERO));
+    assert!(ctx.pool_waits() > waits, "the next GPU frame must still see the outstanding eviction");
+    ctx.pool_charge_dying(-(1 << 20));
+}
+
+#[test]
 fn a_wait_without_progress_is_not_repeated() {
     let Some(g) = private_gpu(8 << 20) else { return };
     let ctx = g.context();

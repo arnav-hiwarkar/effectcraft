@@ -79,10 +79,19 @@ impl Drop for FrameEnd<'_> {
     }
 }
 
+/// End a software-only frame, including on early return or unwind. Never
+/// use this guard for a GPU attempt, even one that yields no picture.
+pub struct CpuFrameEnd<'a>(pub &'a dyn Accelerator);
+impl Drop for CpuFrameEnd<'_> {
+    fn drop(&mut self) {
+        self.0.cpu_frame_end();
+    }
+}
+
 /// A top-level comp frame through [`in_passes`] ([`Renderer::comp_frame`] in passes). Backend
 /// Auto picks CPU or GPU for the whole frame (all its passes) and is timed as a whole, as the
-/// frame workers do. Ends the frame for the accelerator ([`Accelerator::frame_end`]) on every
-/// exit, including a panic.
+/// frame workers do. Ends the frame on every exit, including a panic. Explicit software
+/// draws on synchronous devices use [`Accelerator::cpu_frame_end`].
 pub async fn comp_frame(r: &Renderer<'_>, comp: ItemId, t: Tick) -> Image {
     comp_frame_noting_gpu_loss(r, comp, t).await.0
 }
@@ -91,8 +100,13 @@ pub async fn comp_frame(r: &Renderer<'_>, comp: ItemId, t: Tick) -> Image {
 /// ([`Renderer::comp_frame_noting_gpu_loss`]).
 pub async fn comp_frame_noting_gpu_loss(r: &Renderer<'_>, comp: ItemId, t: Tick) -> (Image, bool) {
     let Some(a) = r.accel else { return r.comp_frame_noting_gpu_loss(comp, t) };
+    let deferred = a.miss_gate().is_some();
+    if !deferred && r.opts.backend == Backend::Cpu {
+        let _end = CpuFrameEnd(a);
+        return r.comp_frame_noting_gpu_loss(comp, t);
+    }
     let _end = FrameEnd(a);
-    if a.miss_gate().is_none() {
+    if !deferred {
         return r.comp_frame_noting_gpu_loss(comp, t);
     }
     let mut opts = r.opts;
