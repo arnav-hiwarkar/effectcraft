@@ -18,7 +18,7 @@ use effectcraft_raster::{Image, Pack};
 use effectcraft_render::cache::{Damage, DrawnRects, EffectPlan};
 use effectcraft_render::color::PxRect;
 use effectcraft_render::reads::{ReadFiles, ReadLog};
-use effectcraft_render::{Backend, LayerCache, Pending420, RenderOpts, Renderer};
+use effectcraft_render::{Backend, LayerCache, Pending420, RenderOpts, Renderer, SurfaceResize};
 use effectcraft_time::Tick;
 use web_time::Instant;
 
@@ -544,6 +544,7 @@ pub(crate) struct Cx<'a> {
     exact_holds: bool,
     sparse_tiles: bool,
     cpu_sink: bool,
+    gpu_fused_resize: bool,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
@@ -727,6 +728,7 @@ impl<'a> Cx<'a> {
             sparse_tiles: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_TILES").is_ok_and(|v| v == "1"),
             retained_gop_picture: Mutex::default(),
             exact_holds: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_HOLDS").is_ok_and(|v| v == "1"),
+            gpu_fused_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_FUSED_RESIZE").is_ok_and(|v| v == "1"),
             cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
             frame_times,
             overflowed: Mutex::new(vec![]),
@@ -1623,6 +1625,31 @@ impl<'a> Cx<'a> {
             && om.crop.edges(w, h, scale) == (0, 0, 0, 0)
     }
 
+    /// A resized lease must match the visible frame exactly. A codec-rounded
+    /// size is padding, not an instruction to stretch the image.
+    fn surface_resize(&self, comp: &Comp, size: (u32, u32), source: PlaneSource) -> Option<SurfaceResize> {
+        let PlaneSource::Surface(format) = source else { return None };
+        let om = self.job.output;
+        if !self.gpu_fused_resize
+            || !om.resize.enabled
+            || self.deferred()
+            || self.job.settings.field_render != FieldRender::Off
+            || om.channels != Channels::Rgb
+            || !size.1.is_multiple_of(2)
+            || !size.0.is_multiple_of(if format == SurfaceFormat::P010Le { 2 } else { 4 })
+        {
+            return None;
+        }
+        let scale = self.job.settings.effective_scale(comp);
+        let (w, h) = effectcraft_render::frame_size(comp.width, comp.height, scale);
+        let resize = SurfaceResize { size, quality: om.resize.quality };
+        (resize.supported((w, h)) && om.crop.edges(w, h, scale) == (0, 0, 0, 0) && om.frame_size(w, h, scale) == size).then_some(resize)
+    }
+
+    fn takes_picture(&self, comp: &Comp, size: (u32, u32), source: PlaneSource) -> bool {
+        self.takes_planes(comp, size) || self.surface_resize(comp, size, source).is_some()
+    }
+
     /// Keep persistent Main10 encodes on the existing CPU conversion. Their key
     /// does not distinguish the rounding at a GPU half-code boundary.
     fn plane_source(&self, input: Input) -> Option<PlaneSource> {
@@ -1647,7 +1674,12 @@ impl<'a> Cx<'a> {
     fn start_yuv420(&self, comp: &Comp, i: u64, size: (u32, u32), source: PlaneSource, on: crate::JobRenderer) -> Option<PendingPicture<'_>> {
         let FrameSample::Progressive(t) = self.job.settings.sample(comp, i) else { return None };
         if !self.takes_planes(comp, size) {
-            return None;
+            // Never retry at the unscaled planar dimensions. A declined lease
+            // must go through frame_on, including the CPU output-module filter.
+            let resize = self.surface_resize(comp, size, source)?;
+            let PlaneSource::Surface(format) = source else { return None };
+            let r = self.renderer_on(on);
+            return r.active_accel()?.comp_frame_resized_surface(&r, self.job.comp, t, comp.background, format, resize).map(PendingPicture::Mapped);
         }
         let r = self.renderer_on(on);
         let accel = r.active_accel()?;
@@ -1742,7 +1774,7 @@ impl<'a> Cx<'a> {
             |k, on| finish(k, on, start(k, on)),
             convert,
             |mut ks, on, whole| {
-                if on != crate::JobRenderer::Gpu || self.frame_times.is_some() || !self.takes_planes(comp, size) {
+                if on != crate::JobRenderer::Gpu || self.frame_times.is_some() || !self.takes_picture(comp, size, source) {
                     return whole(ks);
                 }
                 let mut out = Vec::with_capacity(ks.len());
@@ -1826,12 +1858,11 @@ impl<'a> Cx<'a> {
     /// Only stream after the first batch has settled the compositor. A blocking
     /// receiver needs an independent encode pool, including on a one-core host.
     pub(crate) fn stream_planes(&self, beside: &Beside, comp: &Comp, size: (u32, u32), input: Input) -> bool {
-        self.plane_source(input).is_some()
+        self.plane_source(input).is_some_and(|source| self.takes_picture(comp, size, source))
             && self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Gpu)
             && self.job.accel.is_some_and(|a| a.available())
             && !self.slow_planes.load(std::sync::atomic::Ordering::Relaxed)
             && self.frame_times.is_none()
-            && self.takes_planes(comp, size)
             && beside.0.as_ref().is_some_and(|pools| pools.encode.current_thread_index().is_none())
     }
 
@@ -2194,7 +2225,7 @@ impl<'a> Cx<'a> {
             && self.job.options.kept.is_none()
             && let Some(source) = self.plane_source(input)
             && channels == Channels::Rgb
-            && self.takes_planes(comp, (w, h))
+            && self.takes_picture(comp, (w, h), source)
             && self.job.accel.is_some_and(|a| a.available())
         {
             let t = Instant::now();
@@ -3657,6 +3688,21 @@ mod tests {
                     Some(effectcraft_render::SurfaceLease { format, size: (16, 8), storage: Box::new(vec![k; 192]) })
                 }))
             }
+            fn comp_frame_resized_surface(
+                &self,
+                _: &Renderer,
+                _: effectcraft_project::ItemId,
+                t: Tick,
+                _: [f32; 3],
+                format: SurfaceFormat,
+                resize: SurfaceResize,
+            ) -> Option<Pending420<'_, effectcraft_render::SurfaceLease>> {
+                let k = FrameRate::FPS_25.frame_at(t) as u8;
+                assert_eq!(resize.quality, ResizeQuality::High);
+                let size = resize.size;
+                let bytes = (size.0 * size.1 * 3 / 2) as usize;
+                (k != 7).then(|| Pending420::new(move || Some(effectcraft_render::SurfaceLease { format, size, storage: Box::new(vec![k; bytes]) })))
+            }
             fn supports_effect(&self, _: &str) -> bool {
                 false
             }
@@ -3742,6 +3788,39 @@ mod tests {
             assert_eq!(sent, [(6, 6), (7, 7), (8, 8), (9, 9)]);
             maps.high.store(0, Ordering::Relaxed);
         }
+
+        // A resized lease failure must render and resize that picture on its
+        // own. The ordinary map and planar methods both produce 16x8 here.
+        let mut output = OutputModule::for_format(OutputFormat::H264);
+        output.resize.enabled = true;
+        output.resize.width = 8;
+        drop(cx);
+        let job = Job { output: &output, ..job };
+        let mut cx = Cx::new(&job);
+        let format = SurfaceFormat::Nv12 { dither: false };
+        let input = Input::Surface { format, lease: true };
+        let source = cx.plane_source(input).unwrap();
+        cx.gpu_fused_resize = false;
+        assert!(!cx.takes_picture(cx.comp().unwrap(), (8, 4), source));
+        cx.gpu_fused_resize = true;
+        let comp = cx.comp().unwrap();
+        assert!(!cx.takes_picture(comp, (8, 6), source));
+        assert!(!cx.takes_picture(comp, (8, 4), source.planar()));
+        let mut sent = Vec::new();
+        cx.send_planes(comp, &[6, 7, 8], &Held::new(), (8, 4), input, |k, px| {
+            match &*px {
+                Pixels::Mapped(lease) if k != 7 => assert_eq!(u64::from(lease.bytes()[0]), k),
+                Pixels::Surface(f, bytes) if k == 7 => {
+                    assert_eq!(*f, format);
+                    assert_eq!(bytes.len(), 8 * 4 * 3 / 2);
+                }
+                _ => panic!("wrong resized fallback for frame {k}"),
+            }
+            sent.push(k);
+            true
+        })
+        .unwrap();
+        assert_eq!(sent, [6, 7, 8]);
     }
 
     /// An accelerator whose planes come back converted to 4:2:0 after a short wait (the GPU).
