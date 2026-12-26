@@ -30,7 +30,7 @@ const ENTRIES: &[&str] = &[
 /// (building all ~200 up front kept Chrome's GPU process busy past its watchdog, #1590, and
 /// FXC took over a minute, #613), and one that fails to build (a driver's shader compiler
 /// rejecting it) leaves its effects to the CPU instead of turning the whole compositor off.
-const EFFECT_ENTRIES: &[&str] = &["box_h", "box_v", "directional", "glow_bright", "glow_combine", "shadow_make", "shadow_combine", "pointwise"];
+const EFFECT_ENTRIES: &[&str] = &["warp_tiles", "box_h", "box_v", "directional", "glow_bright", "glow_combine", "shadow_make", "shadow_combine", "pointwise"];
 
 /// Entry points that also bind group 1 (four read-only storage buffers; see
 /// [`Enc::dispatch_ext`]). Like the effect kernels, one that fails to build (FXC on DirectX 12
@@ -789,6 +789,7 @@ pub struct GpuContext {
     dummy: wgpu::Texture,
     dummy_tex: wgpu::TextureView,
     dummy_buf: wgpu::Buffer,
+    pub(crate) damage: Option<Mutex<Option<Arc<crate::damage::Frame>>>>,
     uploads: Mutex<Uploads>,
     pub(crate) lut_tables: Mutex<crate::fx_lut::ResidentTables>,
     /// Uploaded footage pictures, shared by the layers that show them (see [`crate::upload`]).
@@ -1175,6 +1176,7 @@ impl GpuContext {
             staging: Default::default(),
             transfers: Default::default(),
             ahead: Default::default(),
+            damage: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_DAMAGE").is_ok_and(|v| v == "1")).then(Default::default),
             zeros: Default::default(),
             adv3d: std::sync::OnceLock::new(),
             yuv: std::sync::OnceLock::new(),
@@ -1741,6 +1743,7 @@ impl GpuContext {
             staging: Default::default(),
             transfers: Default::default(),
             ahead: Default::default(),
+            damage: None,
             zeros: Default::default(),
             adv3d: std::sync::OnceLock::new(),
             adv3d_raster: self.adv3d_raster,
@@ -2075,6 +2078,11 @@ impl GpuContext {
 
     /// Forget uploaded layer textures.
     pub fn clear_uploads(&self) {
+        if let Some(cache) = &self.damage
+            && let Ok(mut history) = cache.lock()
+        {
+            *history = None;
+        }
         if let Ok(mut u) = self.uploads.lock() {
             u.map.clear();
             u.bytes = 0;
@@ -2119,6 +2127,8 @@ pub(crate) struct Enc<'g> {
     /// Last source-resolution Z texture used in this render. The weak key identifies its
     /// decoded frame without keeping the host's channels alive.
     pub(crate) depth_source: Option<(Weak<AuxChannels>, GpuImage)>,
+    /// A candidate for reuse only after the queue accepted its writes.
+    pub(crate) damage: Option<Arc<crate::damage::Frame>>,
     /// The open command encoder and its id in the texture pool.
     enc: Option<(wgpu::CommandEncoder, u64)>,
     last_submit: Option<wgpu::SubmissionIndex>,
@@ -2163,7 +2173,7 @@ impl<'g> Enc<'g> {
 
     pub fn new(g: &'g GpuContext) -> Enc<'g> {
         let owner = g.pool.lock().map(|mut p| p.register()).unwrap_or(0);
-        Enc { g, depth_source: None, enc: None, last_submit: None, pending: 0, missing: false, resident_only: false, owner, lent: false }
+        Enc { g, depth_source: None, damage: None, enc: None, last_submit: None, pending: 0, missing: false, resident_only: false, owner, lent: false }
     }
 
     /// An `Enc` for self-contained work (an effect chain): once it is dropped, its working
@@ -2175,7 +2185,7 @@ impl<'g> Enc<'g> {
     /// effect's intermediates stayed allocated until the frame ended.
     pub(crate) fn lent(g: &'g GpuContext) -> Enc<'g> {
         let owner = g.pool.lock().map(|mut p| p.lend()).unwrap_or(0);
-        Enc { g, depth_source: None, enc: None, last_submit: None, pending: 0, missing: false, resident_only: false, owner, lent: true }
+        Enc { g, depth_source: None, damage: None, enc: None, last_submit: None, pending: 0, missing: false, resident_only: false, owner, lent: true }
     }
 
     /// `img` is used by this `Enc`: if another `Enc` made it, that one must not reuse it at once
@@ -2409,6 +2419,15 @@ impl<'g> Enc<'g> {
             // the workers' batches together pass Metal's limit and the device is lost (#2746).
             let _share = self.g.command_budget.take(self.pending);
             self.last_submit = self.g.readbacks.run_device(|| submit(enc)).ok();
+            if let Some(frame) = self.damage.take()
+                && self.last_submit.is_some()
+                && !self.missing
+                && self.g.check_health().is_ok()
+                && let Some(cache) = &self.g.damage
+                && let Ok(mut history) = cache.lock()
+            {
+                *history = Some(frame);
+            }
             if let Ok(mut p) = self.g.pool.lock() {
                 p.close(id);
             }

@@ -9,12 +9,25 @@ fn out_dims() -> vec2<i32> {
 
 // ---------------------------------------------------------------- compositing
 
+// Each pair in data names the canvas origin of one dirty 16x16 group.
+// Only the destination work is compacted. Sampling stays in full-frame space.
+@compute @workgroup_size(16, 16)
+fn warp_tiles(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = 2u * wg.x;
+    let origin = vec2<u32>(u32(data[i]), u32(data[i + 1u]));
+    warp_at(origin + lid.xy);
+}
+
 // Warp `src` by the inverse matrix (output pixel → source pixel) and blend over `aux`
 // (raster::composite_warp / accumulate_warp).
 // u[0] = (mode, sampling, seed, flags: 1 accumulate, 2 clear outside bounds)
 // f[0..3] = inverse rows; f[3] = (opacity, weight, levels, 1/levels); f[4] = bounds (x0, y0, x1, y1)
 @compute @workgroup_size(16, 16)
 fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
+    warp_at(gid.xy);
+}
+
+fn warp_at(gid: vec2<u32>) {
     let dims = out_dims();
     let x = i32(gid.x);
     let y = i32(gid.y);
