@@ -953,7 +953,7 @@ impl VideoEncoder for Hardware<'_> {
                 self.traffic.patch_declined.fetch_add(1, Ordering::Relaxed);
                 return self.encode_with_priors(pixels, index, hints);
             };
-            if current.packed {
+            if current.packing == patch::Packing::Packed {
                 self.traffic.patch_packed.fetch_add(1, Ordering::Relaxed);
             }
             let written = if let Some((source, prior, bytes)) = baseline.pair(&current.picture, index) {
@@ -963,7 +963,12 @@ impl VideoEncoder for Hardware<'_> {
             };
             let packets = match written {
                 None => self.encode_with_priors(&current.picture, index, hints)?,
-                Some(0) => self.retained()?,
+                Some(0) => {
+                    if current.packing == patch::Packing::EqualCodes {
+                        self.traffic.equal_surfaces.fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.retained()?
+                }
                 Some(n) => {
                     let bytes = self.traffic.pixels * 3 / if self.bit_depth == 10 { 1 } else { 2 };
                     let saved = bytes.checked_sub(n).ok_or_else(|| ExportError::Encode("invalid surface patch byte count".into()))?;
@@ -1438,7 +1443,8 @@ mod tests {
         assert!(weak.upgrade().is_none());
         hw.encode_shared(&native, 7, None).unwrap();
         assert_eq!(hw.samples.submitted, r.frames);
-        assert_eq!(hw.traffic.patch_packed.load(Ordering::Relaxed), 3);
+        assert_eq!(hw.traffic.patch_packed.load(Ordering::Relaxed), 1);
+        assert_eq!(hw.traffic.equal_surfaces.load(Ordering::Relaxed), 2);
         assert_eq!(hw.traffic.patch_copied.load(Ordering::Relaxed), 2);
         assert_eq!(hw.traffic.repeated.load(Ordering::Relaxed), 5);
         assert_eq!(hw.traffic.patches.load(Ordering::Relaxed), 2);

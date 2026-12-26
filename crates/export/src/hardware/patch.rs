@@ -47,9 +47,17 @@ impl Origin {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Packing {
+    Direct,
+    SameAllocation,
+    EqualCodes,
+    Packed,
+}
+
 pub(super) struct Prepared {
     pub picture: Arc<Pixels>,
-    pub packed: bool,
+    pub packing: Packing,
     origin: Option<Origin>,
     _scratch: Option<Budget>,
 }
@@ -88,29 +96,35 @@ impl Baseline {
             Pixels::Held420(frame) => (frame.as_ref(), Origin::Held(Arc::downgrade(frame))),
             _ => {
                 self.view(pixels)?;
-                return Some(Prepared { picture: Arc::clone(pixels), packed: false, origin: None, _scratch: None });
+                return Some(Prepared { picture: Arc::clone(pixels), packing: Packing::Direct, origin: None, _scratch: None });
             }
         };
-        if let Some((_, prior)) = &self.last
-            && self.origin.as_ref().is_some_and(|old| old.same(&origin))
-        {
-            return Some(Prepared { picture: Arc::clone(prior), packed: false, origin: Some(origin), _scratch: None });
-        }
         if !frame.fits(self.size.0, self.size.1) || matches!(frame, Frame420::Bits10(_)) != (depth == 10) {
             return None;
+        }
+        if let Some((_, prior)) = &self.last
+            && let Some((ten, byte_source, bytes)) = self.view(prior)
+            && ten == (depth == 10)
+            && byte_source == (render == BitDepth::Bpc8)
+        {
+            let same = self.origin.as_ref().is_some_and(|old| old.same(&origin));
+            if same || same_codes(frame, bytes) {
+                let packing = if same { Packing::SameAllocation } else { Packing::EqualCodes };
+                return Some(Prepared { picture: Arc::clone(prior), packing, origin: Some(origin), _scratch: None });
+            }
         }
         // The first packing can use the retention grant. Subsequent
         // packings temporarily coexist with the previous owned bytes.
         let scratch = if self.last.is_some() { Some(Budget::acquire(self.bytes)?) } else { None };
         let picture = Arc::new(pack(frame, render, self.buffer()?)?);
-        Some(Prepared { picture, packed: true, origin: Some(origin), _scratch: scratch })
+        Some(Prepared { picture, packing: Packing::Packed, origin: Some(origin), _scratch: scratch })
     }
 
     // Compare exactly the depth and source distinctions checked by
     // Hardware::encode_with_priors on the first full upload.
     fn view<'a>(&self, picture: &'a Pixels) -> Option<(bool, bool, &'a [u8])> {
         let (format, bytes) = match picture {
-            Pixels::ByteSurface(layout, data) => return (data.len() == self.bytes).then_some((*layout == ByteSurface::P010Le, true, data)),
+            Pixels::ByteSurface(layout, data) => return (data.len() == self.bytes).then_some((*layout == ByteSurface::P010Le, true, data.as_slice())),
             Pixels::Surface(format, data) => (*format, data.as_slice()),
             Pixels::Mapped(lease) if lease.size == self.size => (lease.format, lease.bytes()),
             _ => return None,
@@ -168,6 +182,24 @@ impl Baseline {
     }
 }
 
+// A fresh readback can repeat even when the previous render window is
+// gone. Compare in place before reserving scratch for another packing.
+fn same_codes(frame: &Frame420, packed: &[u8]) -> bool {
+    match frame {
+        Frame420::Bits8(p) => {
+            let Some(uv) = packed.strip_prefix(p.y.as_slice()) else { return false };
+            uv.iter().copied().eq(p.u.iter().zip(&p.v).flat_map(|(&u, &v)| [u, v]))
+        }
+        Frame420::Bits10(p) => {
+            let uv = p.u.iter().zip(&p.v).flat_map(|(&u, &v)| [u, v]);
+            let words = packed.chunks_exact(2);
+            words.remainder().is_empty()
+                && words.len() == p.y.len() + p.u.len() + p.v.len()
+                && words.zip(p.y.iter().copied().chain(uv)).all(|(word, code)| code.checked_mul(64) == Some(u16::from_le_bytes([word[0], word[1]])))
+        }
+    }
+}
+
 // Match the helper's planar-to-pipe layout. Codes are already composited,
 // dithered and quantized. Reject overflow before a shift could discard it.
 fn pack(frame: &Frame420, render: BitDepth, mut out: Vec<u8>) -> Option<Pixels> {
@@ -210,6 +242,13 @@ mod tests {
             };
             let words = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
             assert_eq!(words, [0, 64, 128, 192, 4096, 32704, 60160, 65472, 32768, 61440, 32832, 4160]);
+            assert!(same_codes(&Frame420::Bits10(planes.clone()), &bytes));
+            let mut changed = planes.clone();
+            changed.v[1] ^= 1;
+            assert!(!same_codes(&Frame420::Bits10(changed), &bytes));
+            let mut high = planes.clone();
+            high.y[0] = 1024;
+            assert!(!same_codes(&Frame420::Bits10(high), &bytes));
         }
         planes.v[1] = 1024;
         assert!(pack(&Frame420::Bits10(planes), BitDepth::Bpc16, Vec::new()).is_none());
