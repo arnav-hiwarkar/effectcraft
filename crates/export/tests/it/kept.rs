@@ -1057,3 +1057,66 @@ fn auto_h264_shares_only_the_selected_presets_history() {
     let (replayed, repeat) = run(H264Preset::Speed, Some(cache.as_ref()));
     assert!(replayed == speed && repeat.reused_frames == decision.frames);
 }
+
+#[test]
+fn queued_webm_only_starts_other_rates_on_a_complete_live_history() {
+    use effectcraft_export::export_av1_ladder;
+    use effectcraft_export::render_queue::{Resize, ResizeQuality};
+    use effectcraft_render::passes::block_on;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let (source, comp) = project(dir);
+    let changed = edited(&source, comp);
+    let cache = DiskCache::open(dir.join("queued-ladder"), 1 << 28).unwrap();
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let master = OutputModule {
+        webm_codec: WebmVideoCodec::Av1,
+        keyframe_interval: KEYINT,
+        audio: AudioOutput::Off,
+        bitrate_kbps: 500,
+        ..OutputModule::for_format(OutputFormat::WebM)
+    };
+    let scaled = OutputModule {
+        bitrate_kbps: 90,
+        resize: Resize { enabled: true, width: 33, height: 25, lock_aspect: false, quality: ResizeQuality::High },
+        ..master.clone()
+    };
+    for (name, project, warm) in [("cold", &source, false), ("warm", &source, true), ("edit", &changed, false)] {
+        let paths = ["master", "copy", "scaled", "later"].map(|s| dir.join(format!("{name}-{s}.webm")));
+        let renderer = std::sync::Mutex::new(None);
+        let job = Job {
+            project,
+            footage: &MediaPool::new(),
+            expr: None,
+            accel: None,
+            comp,
+            settings: &settings,
+            output: &master,
+            path: paths[0].to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, renderer: Some(&renderer), kept: Some(&cache), ..Default::default() },
+        };
+        let targets: Vec<_> = [&master, &scaled, &master].into_iter().zip(&paths[1..]).map(|(o, p)| (o, p.to_str().unwrap())).collect();
+        let (report, stages) = block_on(export_av1_ladder(&job, &targets, &mut |_| true)).unwrap();
+        cache.flush();
+        assert_eq!(report.timing.reused_frames, if warm { FRAMES } else { 0 });
+        assert_eq!(stages.len(), if warm { 1 } else { targets.len() });
+        assert!(paths[1..].iter().all(|p| !p.exists()));
+        for stage in stages {
+            stage.publish(None).unwrap();
+        }
+        let expected = run_with_policy(dir, (project, comp), &master, None, Policy::Continuous).0;
+        for path in &paths[..2] {
+            assert!(std::fs::read(path).unwrap() == expected[0]);
+        }
+        if warm {
+            assert!(!paths[2].exists() && !paths[3].exists());
+        } else {
+            assert!(std::fs::read(&paths[3]).unwrap() == expected[0]);
+            let solo = run_with_policy(dir, (project, comp), &scaled, None, Policy::Continuous).0;
+            assert!(std::fs::read(&paths[2]).unwrap() == solo[0]);
+        }
+    }
+}
