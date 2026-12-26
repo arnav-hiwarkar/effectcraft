@@ -4,9 +4,9 @@
 video helper, as decided in [RFC-0031][rfc-0031] (hardware video in a helper process). The host
 side is in `crates/helper-host` (`video`), and export has the hook for it
 (`crates/export/src/hardware.rs`, `JobOptions::hardware`, `crates/host/src/hardware.rs`), with test source
-for a stand-in helper. It is **off by default**: no setting, environment variable, command or
-project field reaches the hook; only tests and an example given the helper's path by hand build
-it. The standalone Mac prototype also supports an opt-in [quality experiment](vt-rate.md). Phase 1
+for a stand-in helper. The native CLI accepts explicit [provider commands](tessera/hardware.md)
+through `--video-helper API=ABSOLUTE_PATH`. A project cannot select a binary. The Mac
+prototype supports [rate control and quality readback](tessera/arena-5.md). Phase 1
 covers **encoding**; decoding is reserved for phase 2
 ([decoding](#decoding-phase-2)). Where this page is more specific than the RFC or differs from it,
 [Differences from RFC-0031](#differences-from-rfc-0031) lists it.
@@ -19,7 +19,7 @@ turned off. This page covers only what is different for video.
 
 ## Proposed installation and consent
 
-These rules describe the intended product. Only the explicit test host and example supply a command today.
+These rules describe the intended product. The CLI, example and test host require explicit operator configuration.
 
 - **The user decides.** Starting a video helper needs the same consent as an effect helper (see
   [Using helpers](external-helpers.md#using-helpers)). Opening a project whose output module says
