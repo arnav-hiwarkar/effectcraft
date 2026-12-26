@@ -1635,10 +1635,21 @@ fn warp_stack(
 /// samples missing the window entirely. Apply opacity once after averaging.
 fn shutter_crop(size: (u32, u32), pl: &Placement, src: &Image, opacity: f32, window: Option<color::PxRect>) -> Option<(Image, u32, u32)> {
     let sum = WarpOpts { sampling: pl.sampling, clip: window.map(color::PxRect::to_rect), ..Default::default() };
-    let (acc, x, y) = WarpSource::new(src).isolated(size, &pl.matrices, &sum)?;
-    let mut img = Image::new(acc.width, acc.height);
-    img.blend_from(&acc, BlendMode::Normal, opacity, 0);
-    Some((img, x, y))
+    let (mut acc, x, y) = WarpSource::new(src).isolated(size, &pl.matrices, &sum)?;
+    finish_shutter_crop(&mut acc, opacity);
+    Some((acc, x, y))
+}
+
+/// Normal onto transparent black as in Image::blend_from, reusing the sum.
+/// Test alpha before fading, and retain the blend's signed-zero arithmetic.
+fn finish_shutter_crop(acc: &mut Image, opacity: f32) {
+    acc.data.par_iter_mut().with_min_len(4096).for_each(|p| {
+        *p = if p[3] <= 0.0 {
+            [0.0; 4]
+        } else {
+            effectcraft_color::blend_pixel(BlendMode::Normal, [0.0; 4], p.map(|c| c * opacity), 0.5)
+        };
+    });
 }
 
 /// A large matte shutter refused ordinary isolation. A small foreground only
@@ -1854,6 +1865,27 @@ fn narrow(footprint: Region, drawn: Option<[u32; 4]>) -> Region {
 #[cfg(test)]
 mod matte_shutter_tests {
     use super::*;
+
+    #[test]
+    fn reusing_the_sum_matches_normal_over_clear_even_for_hidden_color() {
+        let mut sum = Image::new(5, 1);
+        sum.data.copy_from_slice(&[
+            [0.3, -0.0, -0.1, 0.7],
+            [0.0, 0.1, 0.2, -0.0],
+            [1.0, 1.0, 0.0, -0.1],
+            [0.0, -0.0, 4.0, 1.25],
+            [0.1, 0.2, 0.3, f32::NAN],
+        ]);
+        for opacity in [0.0, 0.73, 1.0] {
+            let mut expected = Image::new(sum.width, sum.height);
+            expected.blend_from(&sum, BlendMode::Normal, opacity, 0);
+            let mut actual = sum.clone();
+            finish_shutter_crop(&mut actual, opacity);
+            for (p, q) in actual.data.iter().flatten().zip(expected.data.iter().flatten()) {
+                assert!(p.to_bits() == q.to_bits() || (p.is_nan() && q.is_nan()));
+            }
+        }
+    }
 
     #[test]
     fn missed_samples_still_count_and_unsafe_pixels_outside_the_window_force_full_placement() {
