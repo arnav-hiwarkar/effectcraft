@@ -45,6 +45,40 @@ one-picture mapped-plane channel. Deferred readbacks, denied overlap and
 a single worker retain serial scheduling. The helper's asynchronous depth,
 exchange slots and [rate checks](proc-vt-intent.md) remain independent.
 
+## Equal pictures
+
+When the VT helper advertises both the requested surface format and
+`repeat_surface`, the host reuses identical consecutive inputs by default.
+Set `EFFECTCRAFT_RETAIN_SURFACE=0` to force full uploads for comparison.
+The helper resubmits its last immutable CoreVideo buffer with the new
+timestamp. Each tick still consumes a slot, reaches VT and participates in
+the normal packet, keyframe, rate and drain checks.
+
+The host keeps only a weak reference to the last accepted picture. The
+same allocation can repeat immediately, including a GPU lease. For distinct
+owned CPU buffers the packing and all bytes must match. Five small probes
+can reject motion. A change missed by the probes forces a fresh upload and
+pauses full comparisons for seven pairs. The host never scans a GPU mapping
+to detect a hold. Expired references, a switch to planar input or a declined
+repeat require fresh input. There is no retained copy across batch boundaries.
+
+The receipt counts repeats and identifies those requiring a full comparison.
+Ten consecutive equal pictures with a live predecessor at every step need one
+full upload instead of ten. At UHD that would avoid 111,974,400 bytes of NV12
+or 223,948,800 bytes of P010LE exchange input. The comparison itself reads
+two buffers. This arithmetic excludes rendering, setup, output and encoding.
+It predicts neither bandwidth nor elapsed time.
+
+Compare the control and default on the same device, including fractional
+frame-rate holds, independently allocated equal inputs, sparse chroma edits,
+busy footage and a cut exactly at the batch boundary. Verify every decoded
+picture and timestamp, video size guards, colour and depth. Count attempted
+and accepted repeats separately from encoder throughput. For fresh Main10
+inputs the host still checks every sample in bounded blocks before dispatch.
+Test invalid bits at both ends of Y and UV and across the block boundary.
+Reject a speed claim for any changed timing, missed edit, unverified helper,
+fallback, or lack of a whole-export improvement.
+
 ## Probe design for video and ProRes
 
 Apple lists [separate video and ProRes engines](https://support.apple.com/en-ie/121553)
