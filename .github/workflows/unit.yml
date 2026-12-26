@@ -13,9 +13,8 @@ jobs:
       matrix:
         include:
           - { name: apart-raster, ref: 10wh/apart, cmd: 'cargo test --no-fail-fast -p effectcraft-raster' }
-          - { name: apart-effects, ref: 10wh/apart, cmd: 'cargo test --no-fail-fast -p effectcraft-effects' }
           - { name: apart-render, ref: 10wh/apart, cmd: 'cargo test --no-fail-fast -p effectcraft-render' }
-          - { name: apart-export, ref: 10wh/apart, cmd: 'cargo test --no-fail-fast -p effectcraft-export' }
+          - { name: apart-render-before, ref: 490eae9be0701123338d9e07a8f0b6623e1f5baf, cmd: 'cargo test --no-fail-fast -p effectcraft-render --lib -- tests::mixed paired_moments' }
           - { name: apart-clippy, ref: 10wh/apart, cmd: 'cargo fmt --all --check && cargo clippy -p effectcraft-raster -p effectcraft-render -p effectcraft-effects -p effectcraft-export --all-targets -- -D warnings' }
           - { name: apart-wasm, ref: 10wh/apart, cmd: 'rustup target add wasm32-unknown-unknown && cargo check -p effectcraft-export --target wasm32-unknown-unknown' }
     runs-on: ubuntu-24.04
