@@ -338,7 +338,7 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
     let Some(k) = eligible_interval(job, comp, total, keyint, splice) else {
         // After an open refusal, a blurred solid must pass the dedicated
         // shutter proof below. Never substitute a center-only certificate.
-        if !splice || !job.exact_holds || (job.fallback_replay.get().is_some() && comp.layers.iter().any(|l| l.switches.motion_blur)) {
+        if !splice || !job.exact_holds || (job.fallback_replay_allowed() && comp.layers.iter().any(|l| l.switches.motion_blur)) {
             return None;
         }
         return certified_runs(job, comp, total, keyint, room, |frames| crate::cert::ExactBatch::for_splice(job, frames));
