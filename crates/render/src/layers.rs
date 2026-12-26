@@ -629,12 +629,12 @@ impl<'a> Renderer<'a> {
     }
 
     fn placement_matrices<'b>(&'b self, ctx: &'b EvalCtx, layer: &'b Layer, window: SourceWindow, samples: usize) -> impl Iterator<Item = Mat3> + 'b {
-        let shutter = self.shutter(ctx);
-        (0..samples).map(move |i| {
-            if samples == 1 {
-                self.window_matrix(ctx, layer, window)
-            } else {
+        let shutter = (samples > 1).then(|| self.shutter(ctx));
+        (0..samples.max(1)).map(move |i| {
+            if let Some(shutter) = shutter {
                 self.window_matrix_at(ctx, layer, window, shutter.offset(i, samples))
+            } else {
+                self.window_matrix(ctx, layer, window)
             }
         })
     }
@@ -652,7 +652,7 @@ impl<'a> Renderer<'a> {
         let window = SourceWindow { size: [w, h], offset: [0.0; 2], scale };
         let other = ctx.at(other);
         let samples = self.window_samples(ctx, layer, window);
-        if samples != self.window_samples(&other, layer, window) {
+        if samples == 0 || samples != self.window_samples(&other, layer, window) {
             return false;
         }
         let first = self.placement_matrices(ctx, layer, window, samples);

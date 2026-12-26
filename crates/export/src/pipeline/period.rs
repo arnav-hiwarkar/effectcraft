@@ -217,6 +217,11 @@ fn certified_runs(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, mut room: 
     (running(job) && !hits.is_empty()).then_some(hits)
 }
 
+// Eligibility has already ruled out every other animated property.
+fn moving_shutter(layer: &Layer) -> bool {
+    layer.switches.motion_blur && layer.transform().and_then(|tr| tr.get("position")).is_some_and(Property::is_animated)
+}
+
 /// Frame centers have already matched across the entire stack. Only the animated
 /// solid transforms can change during exposure. Include hidden matte providers.
 /// A stream of unequal shutters with identical centers can otherwise make this
@@ -238,7 +243,7 @@ fn same_shutters(
         let FrameSample::Progressive(b) = job.settings.sample(comp, at + offset) else { return None };
         let ctx = EvalCtx::new(&job.project, job.job.comp, comp, a);
         for layer in &comp.layers {
-            if layer.switches.motion_blur && layer.transform()?.get("position")?.is_animated() {
+            if moving_shutter(layer) {
                 *remaining = remaining.checked_sub(1)?;
                 if !renderer.same_solid_placement(&ctx, layer, b) {
                     return Some(false);
@@ -269,7 +274,7 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
         // alone lose that time as soon as an earlier group was replayed.
         let mut sources = storage::<(usize, u64)>(slots, &mut room)?;
         let mut inputs = storage::<Sample>((slots + 1).checked_mul(width)?, &mut room)?;
-        let shutter = comp.layers.iter().any(|l| l.switches.motion_blur).then(|| job.renderer_on(crate::JobRenderer::Cpu));
+        let shutter = (comp.enable_motion_blur && comp.layers.iter().any(moving_shutter)).then(|| job.renderer_on(crate::JobRenderer::Cpu));
         let mut remaining = 2 * MAX_FRAMES;
         let mut fresh = 0;
         'groups: for group in 0..total / k {
