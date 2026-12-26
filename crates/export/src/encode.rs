@@ -1239,9 +1239,9 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     // Only a dedicated encode pool can wait for maps. Never cross a replay
     // boundary, or use this handoff for a job that must retain input read logs.
     let streaming = || match input {
-        Input::Yuv420(to)
+        Input::Yuv420(_) | Input::Main10 { .. }
             if brand == Brand::Mp4 && channels == Channels::Rgb && job.options.kept.is_none()
-                && window.frames > 1 && job.stream_planes(beside, comp, (w, h)) => Some(to),
+                && window.frames > 1 && job.stream_planes(beside, comp, (w, h), input) => Some(input),
         _ => None,
     };
     // Single-stream encoders overlap each batch with the next render.
@@ -1423,14 +1423,14 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                 job.timed(Stage::Write, || write_video(&mut mux, &ps, end, &mut capture))?;
             }
             audio_after(&mut mux, end, &mut cursor)?;
-        } else if ready.is_empty() && let Some(to) = streaming() {
+        } else if ready.is_empty() && let Some(source) = streaming() {
             // A one-picture handoff releases each CPU copy as soon as the encoder
             // accepts it. Dropping either endpoint releases its blocked peer.
             let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Arc<Pixels>)>(1);
             let held = &held;
             let produce = async move {
                 let frames = (i..end).collect::<Vec<_>>();
-                job.send_planes(comp, &frames, held, (w, h), to, |k, picture| tx.send((k, picture)).is_ok())
+                job.send_planes(comp, &frames, held, (w, h), source, |k, picture| tx.send((k, picture)).is_ok())
             };
             let (encoded_end, rendered) = job.beside(beside, produce, || -> Result<u64> {
                 let mut next = i;

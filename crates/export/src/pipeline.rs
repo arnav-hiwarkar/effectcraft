@@ -1686,8 +1686,9 @@ impl<'a> Cx<'a> {
 
     /// Only stream after the first batch has settled the compositor. A blocking
     /// receiver needs an independent encode pool, including on a one-core host.
-    pub(crate) fn stream_planes(&self, beside: &Beside, comp: &Comp, size: (u32, u32)) -> bool {
-        self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Gpu)
+    pub(crate) fn stream_planes(&self, beside: &Beside, comp: &Comp, size: (u32, u32), input: Input) -> bool {
+        self.plane_source(input).is_some()
+            && self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Gpu)
             && self.job.accel.is_some_and(|a| a.available())
             && !self.slow_planes.load(std::sync::atomic::Ordering::Relaxed)
             && self.frame_times.is_none()
@@ -1703,9 +1704,10 @@ impl<'a> Cx<'a> {
         ks: &[u64],
         held: &Held<Pixels>,
         (w, h): (u32, u32),
-        to: Yuv420,
+        input: Input,
         mut send: impl FnMut(u64, Arc<Pixels>) -> bool,
     ) -> crate::Result<()> {
+        let source = self.plane_source(input).ok_or_else(|| crate::ExportError::Encode("unsupported packed input".into()))?;
         let on = crate::JobRenderer::Gpu;
         let t = Instant::now();
         self.caches.of(on).next_batch();
@@ -1717,7 +1719,7 @@ impl<'a> Cx<'a> {
             .map(|l| l.picture.clone());
         let draw: Vec<_> = runs.iter().skip(usize::from(continued.is_some())).filter_map(|(_, run)| run.first().copied()).collect();
         self.draw_nested(comp, &draw);
-        let mut queue = self.queued_planes(comp, &draw, (w, h), PlaneSource::Rgb8(to));
+        let mut queue = self.queued_planes(comp, &draw, (w, h), source);
         self.add_time(Stage::Render, t);
         for (key, run) in runs {
             if self.job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -1727,13 +1729,14 @@ impl<'a> Cx<'a> {
             let picture = if let Some(picture) = continued.take() {
                 picture
             } else {
-                self.timed(Stage::Render, || {
+                self.timed(Stage::Render, || -> crate::Result<_> {
                     let frame = match queue.next() {
-                        Some((_, Some(p))) => Pixels::Yuv420(to, p),
-                        _ => Input::Yuv420(to).pack(self, comp, &self.frame_on(comp, first, on), Channels::Rgb, w, h),
+                        Some((k, _)) if k != first => return Err(crate::ExportError::Encode("out-of-order GPU map".into())),
+                        Some((_, Some(p))) => Pixels::Yuv420(source.output(), p),
+                        _ => input.pack(self, comp, &self.frame_on(comp, first, on), Channels::Rgb, w, h),
                     };
-                    Arc::new(frame)
-                })
+                    Ok(Arc::new(frame))
+                })?
             };
             for k in run {
                 if !send(k, picture.clone()) {
@@ -3242,6 +3245,15 @@ mod tests {
         retries.sort_unstable();
         assert_eq!(*retries, [1, 2, 2, 3, 4, 5, 5, 6]);
         assert_eq!(device.ended.load(Ordering::Relaxed), frames.len() + gop.len());
+        drop(retries);
+        let mut sent = Vec::new();
+        cx.send_planes(comp, &indices, &Held::new(), (16, 8), input, |k, picture| {
+            check(&picture, k);
+            sent.push(k);
+            true
+        }).unwrap();
+        assert_eq!(sent.as_slice(), &indices);
+        assert_eq!(device.ended.load(Ordering::Relaxed), frames.len() + gop.len() + indices.len());
     }
 
     /// A map can fail with later frames already submitted. Their planes still belong to
@@ -3339,7 +3351,7 @@ mod tests {
             // when there is room, including on a single render worker.
             let held = Held::new();
             let mut sent = Vec::new();
-            cx.send_planes(comp, &[6, 7, 8, 9], &held, (16, 8), Yuv420::default(), |k, px| {
+            cx.send_planes(comp, &[6, 7, 8, 9], &held, (16, 8), Input::Yuv420(Yuv420::default()), |k, px| {
                 if sent.is_empty() {
                     assert_eq!(maps.busy.load(Ordering::Relaxed) > 0, depth > 1);
                 }

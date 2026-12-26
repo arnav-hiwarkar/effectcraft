@@ -15,3 +15,14 @@ The conversion consumes premultiplied RGB in the render's output space. It uses 
 ## Later rejection test
 
 Compare all three planes against the CPU float converter on odd edges, partial workgroups, ramps, saturated colours, transparency, out-of-range and nonfinite samples. Require distinct sub-byte grey steps, nominal range, exact software-adapter results and at most one code of hardware rounding error. Alternate byte and deep requests of the same size. Induce device loss, bad maps and malformed planes with later frames queued, then reject any wrong-index fallback, duplicate frame end or silent depth loss. Measure wall time, transfer bytes, peak memory and independently decoded output on the same head before claiming a gain.
+
+## Steady-state delivery
+
+The serial MP4 writer can overlap a Main10 map and the preceding encode
+once the first batch chooses a GPU. Keep the original input type through
+the one-picture channel. Reconstructing it from the output plane layout
+would turn a failed deep map into an eight-bit RGB fallback. Match the map
+index before delivery and retain the normal deep packer on every decline.
+Reject on any shifted delivery, depth loss, hang on cancellation or excess
+readback retention. Persistent cache and replay stay outside the channel.
+This optimization still requires host mapping and is unmeasured.
