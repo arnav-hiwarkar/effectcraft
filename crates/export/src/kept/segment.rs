@@ -377,13 +377,14 @@ mod tests {
                 assert!(spill.finish(cache, &files, stream.kept.started).unwrap().enqueue(cache, key));
                 cache.flush();
                 let mut runs = Runs::new(Some(stream), 5, 1);
-                let segment = stream.segment(runs.pieces[0]).unwrap();
-                if !segment.cursor.settled_before(stream.kept.started) {
+                let bytes = cache.encoded_bytes(key).unwrap();
+                let cursor = cache.open_history(key, bytes, 3, None).unwrap();
+                if !cursor.settled_before(stream.kept.started) {
                     // No file number and change time. Direct delivery must be refused.
                     assert!(!cfg!(unix));
                     return;
                 }
-                runs.segment = Some(segment);
+                runs.segment = Some(Box::new(Segment { cursor, bytes, count: 3, per_frame: 1 }));
                 let mut written = 0;
                 let result = runs.next(0).write_packets(|i, _| {
                     written += 1;
