@@ -45,9 +45,8 @@ impl ByteRows<'_> {
         (self.canvas.width, self.canvas.height)
     }
 
-    /// Fill colour for omitted columns. With a populated base draw_pair
-    /// supplies every column. Its first pixel is only a candidate for
-    /// consumers that verify constant margins after drawing.
+    /// Packed fill colour for omitted columns. A populated base uses
+    /// its first pixel, verified against both rows before omitting pixels.
     pub fn background(&self) -> [u8; 4] {
         let base = self.canvas.shared.as_deref().or(self.canvas.px.as_ref());
         let mut px = [base.and_then(|pixels| pixels.first().copied()).unwrap_or_default()];
@@ -58,25 +57,47 @@ impl ByteRows<'_> {
     /// Two tightly packed rows covering just the returned luma columns.
     /// The sides are even for 4:2:0. Other cells use [`Self::background`].
     pub fn draw_pair(&self, pair: usize, scratch: &mut Vec<[u8; 4]>) -> std::ops::Range<usize> {
+        self.pair(pair, scratch, false)
+    }
+
+    /// As [`Self::draw_pair`], but allow omitted background columns even on
+    /// a populated canvas. Fill them with [`Self::background`].
+    pub fn draw_pair_compact(&self, pair: usize, scratch: &mut Vec<[u8; 4]>) -> std::ops::Range<usize> {
+        self.pair(pair, scratch, true)
+    }
+
+    fn pair(&self, pair: usize, scratch: &mut Vec<[u8; 4]>, compact: bool) -> std::ops::Range<usize> {
         let (w, h) = self.size();
-        if pair >= h as usize / 2 || !w.is_multiple_of(2) {
+        if w == 0 || pair >= h as usize / 2 || !w.is_multiple_of(2) {
             scratch.clear();
             return 0..0;
         }
         let cols = if let Some(base) = self.canvas.shared.as_deref().or(self.canvas.px.as_ref()) {
-            // A retained adjustment or earlier byte flush can populate every column.
-            // Composite into both complete rows and pack only after blending.
             let stride = 2 * w as usize;
-            scratch.clear();
-            scratch.extend_from_slice(&base[pair * stride..(pair + 1) * stride]);
-            effectcraft_raster::warp::draw_byte_pair_over(&self.canvas.waiting, 2 * pair, scratch);
-            0..w as usize
+            let pixels = &base[pair * stride..(pair + 1) * stride];
+            // Compare the two rows before packing. The deferred layers
+            // must blend with the original premultiplied fill, not its
+            // flattened output colour. Include the final partial block.
+            if compact && uniform_pair(pixels, base[0]) {
+                effectcraft_raster::warp::draw_byte_pair_on(&self.canvas.waiting, 2 * pair, base[0], scratch)
+            } else {
+                scratch.clear();
+                scratch.extend_from_slice(pixels);
+                effectcraft_raster::warp::draw_byte_pair_over(&self.canvas.waiting, 2 * pair, scratch);
+                0..w as usize
+            }
         } else {
             effectcraft_raster::warp::draw_byte_pair(&self.canvas.waiting, 2 * pair, scratch)
         };
         self.to.convert(scratch);
         cols
     }
+}
+
+fn uniform_pair(pixels: &[[u8; 4]], fill: [u8; 4]) -> bool {
+    let (blocks, tail) = pixels.as_chunks::<16>();
+    let block = [fill; 16];
+    blocks.iter().all(|chunk| *chunk == block) && tail == &block[..tail.len()]
 }
 
 /// Layers that may wait: they hold at most this part of a float canvas, as each would be freed once
@@ -230,14 +251,14 @@ impl Canvas {
 
     /// [`Canvas::finish`], only the pixels of `r`.
     pub fn finish_part(mut self, r: PxRect) -> Image {
-        // Without a backing store the deferred stack is the entire picture.
-        // Materialize only the requested rows and columns, even at odd origins.
-        if self.img.is_none() && self.px.is_none() && self.shared.is_none() {
-            return effectcraft_raster::warp::draw_warps_region(&self.waiting, (r.x0, r.y0), (r.x1 - r.x0, r.y1 - r.y0));
-        }
         if let Some(part) = self.shared_part(r, None) {
             let data = part.into_par_iter().with_min_len(4096).map(expand_u8).collect();
             return Image { width: r.x1 - r.x0, height: r.y1 - r.y0, data };
+        }
+        // Without a backing store the deferred stack is the entire picture.
+        // Materialize only the requested rows and columns, even at odd origins.
+        if self.img.is_none() && self.px.is_none() && self.shared.is_none() {
+            return effectcraft_raster::warp::draw_warps_region(self.waiting, (r.x0, r.y0), (r.x1 - r.x0, r.y1 - r.y0));
         }
         self.draw_waiting(None);
         let Some(px) = self.px.take() else {
@@ -270,4 +291,29 @@ pub(crate) fn exact_bytes(img: &Image) -> Option<Vec<[u8; 4]>> {
         same
     });
     same.then_some(px)
+}
+
+#[test]
+fn compact_rows_require_the_entire_raw_pair_to_match_the_background() {
+    let width = 34;
+    let fill = [37, 61, 80, 119];
+    let mut pixels = vec![fill; 6 * width];
+    // The last pixel of the second row lies beyond four complete blocks.
+    pixels[2 * width - 1][2] = 0;
+    // Uniform, but different from the fill used by the output planes.
+    pixels[2 * width..4 * width].fill([13, 27, 40, 91]);
+    let canvas = Canvas::shared(width as u32, 6, Arc::new(pixels)).unwrap();
+    let rows = canvas.byte_rows(Pack::Over([0.8, 0.2, 0.3])).unwrap();
+    let (mut full, mut compact) = (Vec::new(), Vec::new());
+    for i in 0..3 {
+        assert_eq!(rows.draw_pair(i, &mut full), 0..width);
+        let cols = rows.draw_pair_compact(i, &mut compact);
+        if i == 2 {
+            assert!(cols.is_empty() && compact.is_empty());
+            assert!(full.iter().all(|p| *p == rows.background()));
+        } else {
+            assert_eq!(cols, 0..width);
+            assert_eq!(compact, full);
+        }
+    }
 }
