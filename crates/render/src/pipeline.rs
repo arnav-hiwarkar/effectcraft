@@ -305,6 +305,7 @@ impl<'a> Renderer<'a> {
     pub fn new(project: &'a Project, footage: &'a dyn FootageSource, opts: RenderOpts) -> Renderer<'a> {
         Renderer {
             frame_lookup: None,
+            software_preview: false,
             project,
             cycle_checks: None,
             footage,

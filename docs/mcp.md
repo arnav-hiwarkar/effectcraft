@@ -331,6 +331,13 @@ without fetching the full queue. Once the job finishes, the same command returns
 status and time in `lastItem`. Use `renderQueue.stop` to stop it. Use a direct blocking command call
 for an MCP-cancellable render.
 
+`outputElapsed` counts active seconds for this segment. After two distinct
+positive frame counts, `remaining` estimates the time to the last frame from
+the rate since the first positive count. This avoids charging setup to every
+batch. While rendering, `predictedFrameSeconds` is the estimated total active
+time to that frame, including setup. Estimates are null when unavailable.
+Neither estimate includes a prediction for final draining or publication.
+
 For native background renders, `renderQueue.pause {}` requests a pause at the
 next output boundary or exporter progress callback. Poll `renderQueue.progress`
 for `stage`, `module` and `segment`. The stage changes from `Pausing` to `Paused`
@@ -348,3 +355,17 @@ recorded outcomes. Reopening a running or paused snapshot marks the interrupted
 work failed and keeps completed results. Use `renderQueue.setRender` with
 `{"item": 1, "render": true}` (substitute the queue id) to restart the entire
 item. A saved outcome never authorizes skipping an output.
+
+Each new successful segment has a `receipt` with its format, dimensions and
+audio flag. `delivery` distinguishes `Individual`, `GroupLeader` (includes
+shared work) and `Staged` (only publication happens in this slot). When
+available, `timing` records the renderer, encoder, fallback and reuse counts
+and stage busy times. `busiest_stage` identifies the largest positive timer.
+Stages can overlap and combined timers cannot isolate a single stage.
+
+The optional `forecast` preserves the first available prediction at or after
+one eighth of the frames. Compare `forecast.predicted_seconds` with
+`frames_complete_seconds` at the last frame callback and the outcome's
+`seconds` through delivery. The forecast also records `frames_done` and
+`elapsed_seconds` at prediction time. Staged publications omit frame times.
+Earlier successful receipts survive a later failure in the same item.
