@@ -453,13 +453,23 @@ impl VideoEncoder for Av1<'_> {
         self.encode_with_priors(pixels, index, None)
     }
     fn encode_shared(&mut self, pixels: &Arc<Pixels>, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
-        let packets = self.encode_with_priors(pixels, index, hints)?;
+        let packets = self.picture(pixels, index, hints, Some(pixels))?;
         if let Some(hold) = &mut self.hold {
             hold.bind(pixels);
         }
         Ok(packets)
     }
     fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
+        self.picture(pixels, index, hints, None)
+    }
+    fn flush(&mut self) -> Result<Vec<Packet>> {
+        Ok(vec![])
+    }
+}
+
+impl Av1<'_> {
+    fn picture(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>, serial: Option<&Arc<Pixels>>) -> Result<Vec<Packet>> {
+        use static_group::Decision;
         let frame = match &mut self.hold {
             Some(hold) => match hold.decide(&mut self.enc, index, pixels, &self.planes.buf)? {
                 hold::Decision::Display(packet) => return Ok(vec![packet]),
@@ -469,14 +479,19 @@ impl VideoEncoder for Av1<'_> {
         };
         // A late miss must rebuild from the previous input before prepare
         // overwrites the widened eight-bit planes.
-        if let Some(replay) = &mut self.replay
-            && let Some(pk) = replay.probe(&mut self.enc, &frame, &self.planes.buf)?
-        {
-            return Ok(vec![Packet { data: pk.data, key: pk.keyframe, cto: 0 }]);
-        }
+        let decision = match &mut self.replay {
+            Some(replay) => replay.probe(&mut self.enc, &frame, &self.planes.buf, still::Source::new(pixels, serial))?,
+            None => Decision::Fresh,
+        };
         let w = self.w as usize;
-        let shared = hints.and_then(|h| h.shared(pixels, index, (self.w, self.h)));
-        let p = self.planes.prepare(&frame, shared);
+        let p = match decision {
+            Decision::Replay(pk) => return Ok(vec![Packet { data: pk.data, key: pk.keyframe, cto: 0 }]),
+            Decision::Widened => &self.planes.buf,
+            Decision::Fresh => {
+                let shared = hints.and_then(|h| h.shared(pixels, index, (self.w, self.h)));
+                self.planes.prepare(&frame, shared)
+            }
+        };
         let input = craft_video::av1::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w.div_ceil(2) };
         let pk = self.enc.encode(&input).map_err(enc_err)?;
         if let Some(hold) = &mut self.hold {
@@ -485,9 +500,6 @@ impl VideoEncoder for Av1<'_> {
             replay.observe(&frame, &pk);
         }
         Ok(vec![Packet { data: pk.data, key: pk.keyframe, cto: 0 }])
-    }
-    fn flush(&mut self) -> Result<Vec<Packet>> {
-        Ok(vec![])
     }
 }
 

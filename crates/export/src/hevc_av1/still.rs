@@ -30,7 +30,7 @@ impl Source {
         }
     }
 
-    fn same(&self, other: &Self) -> bool {
+    pub(super) fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Packed(a), Self::Packed(b)) => a.ptr_eq(b),
             (Self::Deep(a), Self::Deep(b)) => a.ptr_eq(b),

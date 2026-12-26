@@ -10,10 +10,17 @@ use craft_video::av1::{Encoder, Frame, Packet, RateControl};
 use effectcraft_raster::yuv::{Frame420, Planes};
 use effectcraft_render::memory::MemoryHolder;
 
+use super::still::Source;
 use super::{ExportError, Result, enc_err, hold};
 use crate::reuse::Reservation;
 
 const PACKET_ROOM: usize = 1 << 20;
+
+pub(super) enum Decision {
+    Fresh,
+    Widened,
+    Replay(Packet),
+}
 
 struct Seed {
     packets: Vec<Packet>,
@@ -29,6 +36,7 @@ pub(super) struct Replay<'a> {
     budget: Option<usize>,
     stop: Option<&'a AtomicBool>,
     seed: Option<Seed>,
+    previous: Option<Source>,
     #[cfg(test)]
     hits: usize,
 }
@@ -49,6 +57,7 @@ impl<'a> Replay<'a> {
             budget,
             stop,
             seed: None,
+            previous: None,
             #[cfg(test)]
             hits: 0,
         })
@@ -56,13 +65,19 @@ impl<'a> Replay<'a> {
 
     // Count only submissions to this encoder. Other workers can own
     // intervening groups, and the final group can end at any ordinal.
-    pub(super) fn probe(&mut self, enc: &mut Encoder, frame: &Frame420, words: &Planes<u16>) -> Result<Option<Packet>> {
-        let Some(seed) = &self.seed else { return Ok(None) };
+    pub(super) fn probe(&mut self, enc: &mut Encoder, frame: &Frame420, words: &Planes<u16>, source: Option<Source>) -> Result<Decision> {
+        // A live seed implies the immediately preceding input was its
+        // witness. Replace even on unshared submissions and seed misses.
+        let last = std::mem::replace(&mut self.previous, source);
+        let Some(seed) = &self.seed else { return Ok(Decision::Fresh) };
         let witness = seed.deep.as_ref().unwrap_or(words);
         let complete = seed.packets.len() == self.interval;
-        if hold::same(frame, witness) {
+        let shared = last.zip(self.previous.as_ref()).is_some_and(|(a, b)| a.same(b));
+        if shared || hold::same(frame, witness) {
             if !complete {
-                return Ok(None);
+                // During collection we still need a real inter encode.
+                // Only an eight-bit input ever writes the widened scratch.
+                return Ok(if seed.deep.is_none() { Decision::Widened } else { Decision::Fresh });
             }
             let packet = seed.packets[self.next].clone();
             self.next = (self.next + 1) % self.interval;
@@ -70,7 +85,7 @@ impl<'a> Replay<'a> {
             {
                 self.hits += 1;
             }
-            return Ok(Some(packet));
+            return Ok(Decision::Replay(packet));
         }
         if complete && self.next != 0 {
             let w = enc.config().width as usize;
@@ -85,7 +100,7 @@ impl<'a> Replay<'a> {
             }
         }
         self.seed = None;
-        Ok(None)
+        Ok(Decision::Fresh)
     }
 
     pub(super) fn observe(&mut self, frame: &Frame420, packet: &Packet) {
@@ -194,6 +209,51 @@ mod tests {
             }
             assert_eq!(cached.replay.as_ref().unwrap().hits > 0, budget.is_none());
         }
+    }
+
+    #[test]
+    fn a_shared_picture_must_detach_before_a_chroma_edit() {
+        let profile = CodecProfile::Main;
+        let mut cached = encoder(profile, 2, RateControlMode::Quality);
+        let mut fresh = encoder(profile, 2, RateControlMode::Quality);
+        cached.replay = Replay::new(&cached.enc, 8, None, None);
+        let mut pixels = input(profile, None);
+        for i in 0..4 {
+            if i == 3 {
+                let Pixels::Held420(frame) = &mut pixels else { unreachable!() };
+                let Frame420::Bits8(p) = Arc::make_mut(frame) else { unreachable!() };
+                p.v.fill(32);
+            }
+            let a = cached.encode(&pixels, i).unwrap().pop().unwrap();
+            let b = fresh.encode(&pixels, i).unwrap().pop().unwrap();
+            assert_eq!(a.data, b.data);
+        }
+        assert_eq!(cached.replay.as_ref().unwrap().hits, 1);
+        let Pixels::Held420(frame) = pixels else { unreachable!() };
+        let serial = Arc::new(Pixels::Yuv420(effectcraft_raster::yuv::Codes420::Eight.into(), (*frame).clone()));
+        let observer = Arc::downgrade(&serial);
+        for i in 4..7 {
+            let a = cached.encode_shared(&serial, i, None).unwrap().pop().unwrap();
+            let b = fresh.encode(&serial, i).unwrap().pop().unwrap();
+            assert_eq!(a.data, b.data);
+        }
+        drop(serial);
+        assert!(observer.upgrade().is_none());
+        let changed = input(profile, None);
+        assert_eq!(cached.encode(&changed, 7).unwrap()[0].data, fresh.encode(&changed, 7).unwrap()[0].data);
+        assert_eq!(cached.replay.as_ref().unwrap().hits, 2);
+    }
+
+    #[test]
+    fn a_stop_request_interrupts_prefix_reconstruction() {
+        static STOP: AtomicBool = AtomicBool::new(true);
+        let profile = CodecProfile::Main;
+        let mut cached = encoder(profile, 2, RateControlMode::Quality);
+        cached.replay = Replay::new(&cached.enc, 4, None, Some(&STOP));
+        for i in 0..3 {
+            cached.encode(&input(profile, None), i).unwrap();
+        }
+        assert!(matches!(cached.encode(&input(profile, Some(0)), 3), Err(ExportError::Cancelled)));
     }
 
     #[test]
