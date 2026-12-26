@@ -150,12 +150,9 @@ impl Input {
                 }
             }
             Self::ByteSurface(layout) => {
-                // A full float render (e.g. Auto or a GPU retry) can already go
-                // straight to NV12. Keep the result patchable in the next window.
-                if channels == Channels::Rgb
-                    && layout == ByteSurface::Nv12
-                    && let Some(bytes) = surface::pack(img, comp.background, SurfaceFormat::Nv12 { dither: false }, w, h)
-                {
+                // Auto and GPU retries can return floats even at 8 bpc. Keep the
+                // byte rounding and a patchable result across the next window.
+                if channels == Channels::Rgb && let Some(bytes) = layout.pack_over(img, comp.background, w, h) {
                     Pixels::ByteSurface(layout, bytes)
                 } else {
                     self.of_rgba8(job.pixels(img, comp, channels, w, h), w, h)
