@@ -38,7 +38,7 @@ impl Reach {
         enabled.peek()?;
         for group in enabled {
             let GroupKind::Effect { effect } = &group.kind else { return None };
-            if !crate::effects::supports(effect) {
+            if !crate::effects::supports(effect) || r.active_accel().is_some_and(|a| !a.supports_effect(effect)) {
                 return None;
             }
             if effectcraft_render::cache::pointwise_effect(effect) && matches!(effect.as_str(), "ec.channel.invert" | "ec.color.levels" | "ec.color.tint") {
@@ -97,7 +97,7 @@ pub(super) fn cropped(
     footprint: ops::Isolation<'_>,
     opacity: f32,
 ) -> Option<Option<GpuImage>> {
-    if !opacity.is_finite() {
+    if !opacity.is_finite() || r.active_accel().is_none() {
         return None;
     }
     let reach = Reach::for_stack(r, ctx, layer)?;
@@ -108,8 +108,10 @@ pub(super) fn cropped(
     let (iw, ih) = (input.x1 - input.x0, input.y1 - input.y0);
     log::trace!(target: "effectcraft_gpu", "adjustment {w}x{h} at ({x},{y}), effect input {iw}x{ih} at ({},{})", input.x0, input.y0);
     let below = e.crop(canvas, i64::from(input.x0), i64::from(input.y0), iw, ih);
-    let origin = [-f64::from(input.x0), -f64::from(input.y0)];
-    let Some(adjusted) = super::adjusted(e, r, ctx, layer, &below, origin) else { return Some(None) };
+    let Some(adjusted) = super::adjusted(e, r, ctx, layer, &below, Some([input.x0, input.y0])) else {
+        log::debug!(target: "effectcraft_gpu", "GPU adjustment crop declined, retrying the layer on the original canvas");
+        return Some(None);
+    };
     let patch = |e: &mut Enc, img: &GpuImage| {
         if covered == input { img.clone() } else { e.crop(img, i64::from(x - input.x0), i64::from(y - input.y0), w, h) }
     };
@@ -218,7 +220,7 @@ mod tests {
             let opacity = r.layer_opacity(&ctx, layer);
             let clear = e.zeros(97, 61);
             let matte = walk::place_uploaded(&mut e, &clear, &src, &at, BlendMode::Normal, 1.0, None);
-            let adjusted = walk::adjusted(&mut e, &r, &ctx, layer, &canvas, [0.0; 2]).unwrap();
+            let adjusted = walk::adjusted(&mut e, &r, &ctx, layer, &canvas, None).unwrap();
             let full = walk::mix(&mut e, layer, &canvas, &adjusted, &matte, opacity);
             let full = ops::quantize(&mut e, &full, levels);
             let window = ops::Isolation::new(&canvas, &src, &at, 1.0).unwrap();

@@ -647,12 +647,13 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
         place_uploaded(e, &clear, &src, &at, BlendMode::Normal, 1.0, None)
     };
     let matte = track_matte(e, r, ctx, layer, matte, None)?;
-    let adjusted = adjusted(e, r, ctx, layer, canvas, [0.0; 2])?;
+    let adjusted = adjusted(e, r, ctx, layer, canvas, None)?;
     *canvas = mix(e, layer, canvas, &adjusted, &matte, opacity);
     Some(())
 }
 
-fn adjusted(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &GpuImage, origin: [f64; 2]) -> Option<GpuImage> {
+fn adjusted(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &GpuImage, window: Option<[u32; 2]>) -> Option<GpuImage> {
+    let origin = window.map_or([0.0; 2], |[x, y]| [-f64::from(x), -f64::from(y)]);
     let (w, h) = (canvas.width, canvas.height);
     let pipe = r.pipe();
     // Effects run in the working space, not the linear blending space.
@@ -661,8 +662,16 @@ fn adjusted(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &Gp
         None => canvas.clone(),
     };
     let mut fx = crate::effects::GpuFx::new(e, below, origin, r.opts.scale, pipe.levels);
+    if window.is_some() {
+        // Only the GPU kernels were proved local. A late decline must
+        // restart the layer on the intact canvas, never on a cropped input.
+        fx.require_resident();
+    }
     r.run_effects_on(ctx, layer, true, &mut fx);
-    let (mut adjusted, offset, _) = fx.finish()?;
+    let (mut adjusted, offset, scale) = fx.finish()?;
+    if window.is_some() && (offset != origin || scale != r.opts.scale || (adjusted.width, adjusted.height) != (w, h)) {
+        return None;
+    }
     // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
     if let Some((dx, dy)) = effectcraft_effects::adjustment_crop(offset, origin, (adjusted.width, adjusted.height), (w, h)) {
         adjusted = e.crop(&adjusted, dx, dy, w, h);
