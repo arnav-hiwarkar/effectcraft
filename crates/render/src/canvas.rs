@@ -176,26 +176,32 @@ impl Canvas {
         }
     }
 
+    /// Seed a dirty span directly from the backdrop. Keep the original
+    /// coordinates for interpolation and seeded blends.
+    fn shared_part(&self, r: PxRect, to: Option<Pack>) -> Option<Vec<[u8; 4]>> {
+        let base = self.shared.as_ref()?;
+        if !r.within(self.width, self.height) || r.x0 == r.x1 || !self.waiting.iter().all(Warp::draws_bytes) {
+            return None;
+        }
+        let stride = self.width as usize;
+        let left = r.x0 as usize;
+        let width = (r.x1 - r.x0) as usize;
+        let mut part = vec![[0; 4]; width * (r.y1 - r.y0) as usize];
+        part.par_chunks_exact_mut(width).enumerate().for_each(|(i, dst)| {
+            let y = r.y0 as usize + i;
+            let start = y * stride + left;
+            dst.copy_from_slice(&base[start..start + width]);
+            effectcraft_raster::warp::draw_byte_span_over(&self.waiting, y, left, dst);
+            if let Some(to) = to {
+                to.convert(dst);
+            }
+        });
+        Some(part)
+    }
+
     /// The bytes of [`Canvas::finish_part`].
     pub fn pack_part(mut self, r: PxRect, to: Pack) -> Vec<u8> {
-        if let Some(base) = &self.shared
-            && self.waiting.iter().all(Warp::draws_bytes)
-            && r.within(self.width, self.height)
-            && r.x0 < r.x1
-        {
-            // Draw only dirty rows, retaining their original x coordinates
-            // for affine sampling. Convert just the span the encoder needs.
-            let stride = self.width as usize;
-            let width = (r.x1 - r.x0) as usize;
-            let mut part = vec![[0; 4]; width * (r.y1 - r.y0) as usize];
-            part.par_chunks_exact_mut(width).enumerate().for_each_init(Vec::new, |scratch, (i, dst)| {
-                let y = r.y0 as usize + i;
-                scratch.clear();
-                scratch.extend_from_slice(&base[y * stride..(y + 1) * stride]);
-                effectcraft_raster::warp::draw_byte_band_over(&self.waiting, y, stride, scratch);
-                dst.copy_from_slice(&scratch[r.x0 as usize..r.x1 as usize]);
-                to.convert(dst);
-            });
+        if let Some(part) = self.shared_part(r, Some(to)) {
             return part.into_flattened();
         }
         self.draw_waiting(None);
@@ -221,6 +227,10 @@ impl Canvas {
 
     /// [`Canvas::finish`], only the pixels of `r`.
     pub fn finish_part(mut self, r: PxRect) -> Image {
+        if let Some(part) = self.shared_part(r, None) {
+            let data = part.into_par_iter().with_min_len(4096).map(expand_u8).collect();
+            return Image { width: r.x1 - r.x0, height: r.y1 - r.y0, data };
+        }
         self.draw_waiting(None);
         let Some(px) = self.px.take() else {
             return self.finish().crop(i64::from(r.x0), i64::from(r.y0), r.x1 - r.x0, r.y1 - r.y0);

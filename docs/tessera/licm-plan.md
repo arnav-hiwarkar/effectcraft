@@ -52,8 +52,10 @@ warps over populated row pairs. Other consumers can materialize the canvas.
 
 For eligible partial exports, prepare before the damage walk. When both
 samples use the same byte artifact, bound changes in just the remaining
-layers. Compose affected rows at their original coordinates and pack the
-requested columns. Even a small rectangle may require copying the previous
+layers. Seed only the affected spans from the shared bytes. Preserve global
+sampling and noise coordinates as the remaining warps draw into each span.
+For colour conversion expand only the patch to float. For direct output pack
+the patch in place. A small rectangle may still require copying the previous
 encoded input picture. If eviction intervenes, draw the complete spatial
 input before cropping. Test by patching an older frame and comparing it to
 a full render, including the last row of an odd-sized image.
