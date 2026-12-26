@@ -2938,7 +2938,7 @@ index 99264d9ef0..66e9979f56 100644
      }
  }
 diff --git a/crates/video/src/h264/encode/mod.rs b/crates/video/src/h264/encode/mod.rs
-index 2ebe89d3e1..93d25afe41 100644
+index 2ebe89d3e1..3db83df6ef 100644
 --- a/crates/video/src/h264/encode/mod.rs
 +++ b/crates/video/src/h264/encode/mod.rs
 @@ -34,23 +34,26 @@ mod nal;
@@ -3525,7 +3525,7 @@ index 2ebe89d3e1..93d25afe41 100644
      results: Vec<SliceOut>,
  }
  
-@@ -1626,6 +1816,114 @@ mod tests {
+@@ -1626,6 +1816,128 @@ mod tests {
          assert_eq!(count_sei(&second[0]), 1);
      }
  
@@ -3556,7 +3556,7 @@ index 2ebe89d3e1..93d25afe41 100644
 +        pictures
 +    }
 +
-+    /// The packets and reconstructions of `pictures`, and whether one of them was coded as a repeat.
++    /// The packets and reconstructions of `pictures`, and whether a whole P reference was reused.
 +    fn coded(cfg: &EncoderConfig, pictures: &[Vec<u8>], use_rest: bool) -> (Vec<Packet>, Vec<ReconFrame>, bool) {
 +        let (w, h) = (cfg.width as usize, cfg.height as usize);
 +        let mut enc = Encoder::new(cfg.clone()).unwrap();
@@ -3571,6 +3571,24 @@ index 2ebe89d3e1..93d25afe41 100644
 +        packets.extend(enc.flush());
 +        let repeated = core!(&enc.core, c => c.skipped_mbs.is_some());
 +        (packets, enc.take_recon(), repeated)
++    }
++
++    fn compare_coding(cfg: &EncoderConfig, pictures: &[Vec<u8>]) -> bool {
++        let (packets, recon, repeated) = coded(cfg, pictures, true);
++        let (all_packets, all_recon, control_repeated) = coded(cfg, pictures, false);
++        assert!(!control_repeated, "{cfg:?}: control used a repeated reference");
++        assert_eq!(packets.len(), pictures.len());
++        assert_eq!(all_packets.len(), pictures.len());
++        for (i, (a, b)) in packets.iter().zip(&all_packets).enumerate() {
++            assert_eq!((a.frame_type, a.keyframe), (b.frame_type, b.keyframe));
++            assert!((a.pts, a.dts, a.qp) == (b.pts, b.dts, b.qp) && a.data == b.data, "{cfg:?}: packet {i}, picture {}, differs", a.pts);
++        }
++        assert_eq!(recon.len(), pictures.len());
++        assert_eq!(recon.len(), all_recon.len());
++        for (a, b) in recon.iter().zip(&all_recon) {
++            assert!(a.pts == b.pts && a.y == b.y && a.u == b.u && a.v == b.v, "{cfg:?}: picture {} is held differently", a.pts);
++        }
++        repeated
 +    }
 +
 +    /// Leaving alone what did not change changes nothing: neither the stream nor what the encoder holds.
@@ -3590,6 +3608,7 @@ index 2ebe89d3e1..93d25afe41 100644
 +            (high10, Balanced, Crf(23.0), 2, 2, 72, 48),
 +            (high10, Balanced, Vbr { target_kbps: 300, max_kbps: 450 }, 0, 1, 64, 48),
 +        ];
++        let mut textured_repeat = false;
 +        for (profile, preset, rate, bframes, slices, w, h) in cases {
 +            // (the small pictures have what moves in the middle of them)
 +            let pictures = resting(w.max(64), h.max(48));
@@ -3604,21 +3623,16 @@ index 2ebe89d3e1..93d25afe41 100644
 +                let mut cfg = EncoderConfig::new(w as u32, h as u32, 30, 1);
 +                (cfg.profile, cfg.preset, cfg.rate, cfg.bframes, cfg.slices, cfg.keyint) = (profile, preset, rate, bframes, slices, keyint);
 +                cfg.bit_depth = if profile == high10 { 10 } else { 8 };
-+                let (packets, recon, repeated) = coded(&cfg, &pictures, true);
-+                let (all_packets, all_recon, _) = coded(&cfg, &pictures, false);
-+                assert_eq!(packets.len(), pictures.len());
-+                assert_eq!(all_packets.len(), pictures.len());
-+                for (i, (a, b)) in packets.iter().zip(&all_packets).enumerate() {
-+                    assert!((a.pts, a.dts, a.qp) == (b.pts, b.dts, b.qp) && a.data == b.data, "{cfg:?}: packet {i}, picture {}, differs", a.pts);
-+                }
-+                assert_eq!(recon.len(), pictures.len());
-+                assert_eq!(recon.len(), all_recon.len());
-+                for (a, b) in recon.iter().zip(&all_recon) {
-+                    assert!(a.pts == b.pts && a.y == b.y && a.u == b.u && a.v == b.v, "{cfg:?}: picture {} is held differently", a.pts);
-+                }
++                textured_repeat |= compare_coding(&cfg, &pictures);
++
++                // Textured holds can still need residuals. Start afresh with an exact neutral IDR.
++                // The first P establishes zero-motion skips and the next P must reuse them.
++                let neutral = vec![vec![128; w * h * 3 / 2]; 1 + 2 * (usize::from(bframes) + 1)];
++                let repeated = compare_coding(&cfg, &neutral);
 +                assert!(repeated, "{cfg:?}: no picture was coded as a repeat");
 +            }
 +        }
++        assert!(textured_repeat, "no textured picture was coded as a repeat");
 +    }
 +
 +    /// What was skipped at one quantiser may have levels at a coarser one, which tries the other transform: the B
