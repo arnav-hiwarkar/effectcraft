@@ -115,6 +115,10 @@ pub struct WarpSource<'a> {
     reduced: Vec<(Image, Option<ClearTiles>)>,
 }
 
+fn finite_affine(m: &Mat3) -> bool {
+    m.is_affine() && m.0.iter().flatten().all(|x| x.is_finite())
+}
+
 // Stepped animation can visit the same pose many times within a shutter.
 // Never group across another pose or approximate a subpixel transform.
 fn shutter_runs(matrices: &[Mat3]) -> impl Iterator<Item = (&Mat3, usize)> {
@@ -155,18 +159,17 @@ impl<'a> WarpSource<'a> {
         // singular transform must send the *entire* shutter to the fallback.
         let mut samples = Vec::with_capacity(matrices.len());
         let mut bounds = [0; 4];
-        let affine = |m: &Mat3| m.is_affine() && m.0.iter().flatten().all(|x| x.is_finite());
         for (m, count) in shutter_runs(matrices) {
-            if !affine(m) {
+            if !finite_affine(m) {
                 return false;
             }
-            let Some(mut inv) = m.inverse().filter(affine) else { return false };
+            let Some(mut inv) = m.inverse().filter(finite_affine) else { return false };
             let Some(at) = Landing::new((dst.width, dst.height), self.src, m, None) else { continue };
             if at.cols.is_empty() || at.y.is_empty() {
                 continue;
             }
             let depth = warp_level(m, &mut inv, self.src.width, self.src.height);
-            if !affine(&inv) {
+            if !finite_affine(&inv) {
                 return false;
             }
             let (img, tiles) = self.level_at(depth);
@@ -232,10 +235,10 @@ impl<'a> WarpSource<'a> {
         let mut bounds = [0; 4];
         let mut samples = Vec::with_capacity(matrices.len());
         for (m, count) in shutter_runs(matrices) {
-            if !m.is_affine() || !m.0.iter().flatten().all(|v| v.is_finite()) {
+            if !finite_affine(m) {
                 return None;
             }
-            let inv = m.inverse().filter(Mat3::is_affine)?;
+            let inv = m.inverse().filter(finite_affine)?;
             if let Some(at) = Landing::new(size, self.src, m, opts.clip)
                 && !at.cols.is_empty()
                 && !at.y.is_empty()
@@ -257,7 +260,7 @@ impl<'a> WarpSource<'a> {
         let k = 1.0 / matrices.len() as f32;
         for (m, mut inv, Landing { x, y, cols }, count) in samples {
             let (img, tiles) = self.level(m, &mut inv);
-            if !inv.is_affine() {
+            if !finite_affine(&inv) {
                 return None;
             }
             let opacity = if matrices.len() == 1 { opts.opacity } else { 1.0 };
@@ -444,7 +447,10 @@ fn sample_bilinear_fast(img: &Image, clear: &ClearTiles, x: f64, y: f64) -> Opti
 /// (conservative by one step on each side; callers still check per pixel).
 fn span(p0: f64, s: f64, min: f64, max: f64, n: usize) -> (usize, usize) {
     if s.abs() < 1e-12 {
-        return if p0 >= min - 1e-9 && p0 <= max + 1e-9 { (0, n) } else { (0, 0) };
+        // A nearly perpendicular row can still enter the source at the
+        // far end. Use the same evaluation order as Line::place.
+        let last = p0 + s * n.saturating_sub(1) as f64;
+        return if p0.max(last) >= min - 1e-9 && p0.min(last) <= max + 1e-9 { (0, n) } else { (0, 0) };
     }
     let (a, b) = ((min - p0) / s, (max - p0) / s);
     let (a, b) = if a < b { (a, b) } else { (b, a) };
@@ -598,12 +604,13 @@ impl AffineRow<'_> {
     fn shifted(&self, y: usize) -> Option<(std::ops::Range<usize>, usize)> {
         let (lo, hi) = self.visible(y);
         let m = self.inv.0;
-        let (width, sy, dx) = (self.img.width as i64, y as i64 + m[1][2] as i64, m[0][2] as i64);
+        let sy = (y as i64).checked_add(m[1][2] as i64)?;
+        let (width, dx) = (self.img.width as i64, m[0][2] as i64);
         if lo >= hi || sy < 0 || sy >= self.img.height as i64 {
             return None;
         }
-        let from = ((self.x0 + lo) as i64).max(-dx).max(0);
-        let to = ((self.x0 + hi) as i64).min(width - dx);
+        let from = ((self.x0 + lo) as i64).max(dx.saturating_neg()).max(0);
+        let to = ((self.x0 + hi) as i64).min(width.saturating_sub(dx));
         (from < to).then(|| (from as usize..to as usize, (sy * width + from + dx) as usize))
     }
 
@@ -1771,6 +1778,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn nearly_perpendicular_rows_can_cross_the_edge_at_the_far_end() {
+        let n = 8191;
+        for (p, step) in [(-1.0 - 2e-9, 5e-13), (18.0 + 2e-9, -5e-13)] {
+            let (lo, hi) = span(p, step, -1.0, 18.0, n);
+            let hit = |i: usize| (-1.0..=18.0).contains(&(p + step * i as f64));
+            assert!(!hit(0) && hit(n - 1));
+            assert!((0..n).filter(|&i| hit(i)).all(|i| (lo..hi).contains(&i)));
+        }
+    }
+
+    #[test]
+    fn isolated_shutter_declines_an_overflowing_inverse() {
+        let src = test_image(17, 9, 3);
+        let huge = Mat3([[1e-200, 0.0, 1e150], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let poses = [Mat3::IDENTITY, huge];
+        assert!(WarpSource::new(&src).isolated((93, 57), &poses, &WarpOpts::default()).is_none());
     }
 
     #[test]
