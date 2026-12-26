@@ -619,6 +619,45 @@ fn a_missing_original_with_sound_behind_a_proxy_fails_an_output_with_audio() {
     }
 }
 
+#[test]
+fn repeated_preflight_walks_preserve_audio_proxy_and_job_order_and_recheck_disk() {
+    use effectcraft_project::render_queue::{AudioOutput, ProxyUse};
+
+    let mut f = Fixture::new("preflight-groups");
+    let clip = f.footage("original.mov");
+    queue(&mut f, "Main", clip, "main.mp4");
+    f.write("proxy.mov", b"PROXY");
+    let proxy = Footage { path: f.text("proxy.mov"), kind: FootageKind::Video, has_video: true, ..Default::default() };
+    let item = Arc::make_mut(&mut f.s.project).item_mut(clip).unwrap();
+    item.proxy = Some(Box::new(effectcraft_project::Proxy { footage: proxy, enabled: true }));
+    let ItemKind::Footage(original) = &mut item.kind else { panic!("footage") };
+    original.has_audio = true;
+
+    let mut silent = f.s.outputs_of(&f.s.project.render_queue[0], None).unwrap();
+    silent[0].item.settings.proxy_use = ProxyUse::UseAll;
+    silent[0].item.output.audio = AudioOutput::Off;
+    let mut mixed = silent.clone();
+    mixed[0].item.id = 21;
+    mixed.push(mixed[0].clone());
+    mixed[1].item.output.audio = AudioOutput::Auto;
+    let mut full = silent.clone();
+    full[0].item.id = 22;
+    full[0].item.settings.proxy_use = ProxyUse::UseNone;
+    let silent_id = silent[0].item.id;
+    let jobs = [silent.clone(), mixed.clone(), full, silent, mixed];
+
+    std::fs::remove_file(f.path("original.mov")).unwrap();
+    let failed = f.s.unreadable_footage(&jobs, &[]);
+    assert_eq!(failed.iter().map(|r| r.item).collect::<Vec<_>>(), [21, 22, 21]);
+    assert!(failed.iter().all(|r| r.reason.contains("original.mov")));
+
+    f.write("original.mov", b"RESTORED");
+    std::fs::remove_file(f.path("proxy.mov")).unwrap();
+    let failed = f.s.unreadable_footage(&jobs, &[]);
+    assert_eq!(failed.iter().map(|r| r.item).collect::<Vec<_>>(), [silent_id, 21, silent_id, 21]);
+    assert!(failed.iter().all(|r| r.reason.contains("proxy.mov") && !r.reason.contains("original.mov")));
+}
+
 /// The renderer reads each frame a sequence lists: one that is gone fails the item although
 /// the others are there.
 #[test]

@@ -11,7 +11,7 @@
 //! whose output would replace a source does. `allowMissing` on `renderQueue.render` renders them
 //! anyway.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use effectcraft_project::render_queue::AudioOutput;
 use effectcraft_project::render_queue::RenderQueueItem;
@@ -185,12 +185,12 @@ impl Session {
     }
 
     /// Whether the output module of `queued` writes an audio track, as the exporter decides.
-    fn writes_audio(&self, queued: &RenderQueueItem) -> bool {
+    fn writes_audio(&self, queued: &RenderQueueItem, auto: &mut HashMap<ItemId, bool>) -> bool {
         queued.output.format.supports_audio()
             && match queued.output.audio {
                 AudioOutput::On => true,
                 AudioOutput::Off => false,
-                AudioOutput::Auto => effectcraft_render::audio::comp_has_audio(&self.project, queued.comp),
+                AudioOutput::Auto => *auto.entry(queued.comp).or_insert_with(|| effectcraft_render::audio::comp_has_audio(&self.project, queued.comp)),
             }
     }
 
@@ -271,13 +271,26 @@ impl Session {
     pub(crate) fn unreadable_footage(&self, items: &[Vec<PlannedOutput>], skip: &[Refused]) -> Vec<Refused> {
         // Check each distinct use once across the queue.
         let mut files: BTreeMap<Read, (Option<String>, usize)> = BTreeMap::new();
-        let mut reads: Vec<(u64, Vec<Read>)> = Vec::new();
+        let mut auto = HashMap::new();
+        let mut groups = HashMap::new();
+        let mut dependencies = Vec::new();
+        let mut jobs = Vec::with_capacity(items.len());
         let mut expressions = None;
         for (ordinal, modules) in items.iter().enumerate() {
             let Some(queued) = modules.first().map(|o| &o.item).filter(|q| !skip.iter().any(|r| r.item == q.id)) else { continue };
+            // Only these inputs vary between walks of the same immutable project.
+            // Resolution determines the scale of continuous vector draws. Sound
+            // depends on every module, including those after a silent first one.
+            let sound = modules.iter().any(|o| self.writes_audio(&o.item, &mut auto));
+            let signature = (queued.comp, queued.settings.proxy_use, queued.settings.resolution.to_bits(), sound);
+            let group = if items.len() == 1 { 0 } else { *groups.entry(signature).or_insert(dependencies.len()) };
+            jobs.push((queued.id, group));
+            if group < dependencies.len() {
+                continue;
+            }
             let mut read = self.footage_read_by(queued, &mut expressions);
             // Sound is mixed from the originals, whatever proxy the picture is drawn from.
-            if modules.iter().any(|o| self.writes_audio(&o.item)) {
+            if sound {
                 read.extend(self.sound_read_by(queued.comp).into_iter().map(|(id, f)| (Read { id, proxy: false, draw: Draw::Ordinary }, f)));
             }
             let mut keys = Vec::new();
@@ -290,7 +303,7 @@ impl Session {
                     keys.push(key);
                 }
             }
-            reads.push((queued.id, keys));
+            dependencies.push(keys);
         }
         // The files nothing refuses yet: are they there?
         let (keys, sources): (Vec<Read>, Vec<availability::Source>) = files
@@ -315,15 +328,17 @@ impl Session {
                 *entry = Some(missing_text(&absent, key.proxy));
             }
         }
-        reads
+        // Format once per walk, then replay in queue order, including repeated IDs.
+        let reasons: Vec<_> = dependencies
             .into_iter()
-            .filter_map(|(item, keys)| {
+            .map(|keys| {
                 // A missing file can affect both drawing modes of the same layer source.
                 let mut seen = BTreeSet::new();
                 let unreadable: Vec<&str> = keys.iter().filter_map(|key| files.get(key)?.0.as_deref()).filter(|why| seen.insert(*why)).collect();
-                (!unreadable.is_empty()).then(|| Refused { item, reason: reason(&unreadable) })
+                (!unreadable.is_empty()).then(|| reason(&unreadable))
             })
-            .collect()
+            .collect();
+        jobs.into_iter().filter_map(|(item, group)| Some(Refused { item, reason: reasons[group].clone()? })).collect()
     }
 
     fn read_refusal(&self, key: Read, f: &Footage) -> Option<String> {
