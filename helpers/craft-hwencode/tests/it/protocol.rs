@@ -1,0 +1,41 @@
+use super::*;
+
+pub(super) fn request() -> ProbeRequest {
+    VideoHello { version: VIDEO_VERSION, app_min: "0.27.1".into(), devices: vec![device()] }
+        .request(1, env!("CARGO_PKG_VERSION"), Backend::Mock, plan())
+        .unwrap()
+}
+
+#[test]
+fn wire_refusal_keeps_its_reason_and_cannot_answer_another_request() {
+    let req = request();
+    let json = serde_json::to_string(&req).unwrap();
+    assert_eq!(serde_json::from_str::<ProbeRequest>(&json).unwrap(), req);
+    let reply = r#"{"version":2,"id":1,"result":{"status":"refused","reason":"session_limit"}}"#;
+    let response: ProbeResponse = serde_json::from_str(reply).unwrap();
+    assert_eq!(response.clone().checked(&req), Err(Refusal::SessionLimit));
+    let other = ProbeRequest { id: req.id + 1, ..req };
+    assert_eq!(response.checked(&other), Err(Refusal::InvalidMessage));
+    for invalid in [reply.replace("session_limit", "unknown"), reply.replace(r#","reason":"session_limit""#, ""), reply.replace("refused", "accepted")] {
+        assert!(serde_json::from_str::<ProbeResponse>(&invalid).is_err());
+    }
+}
+
+#[test]
+fn v1_or_stale_claims_cannot_authorize_a_probe() {
+    let mut req = request();
+    let mut caps = device();
+    caps.driver.push_str("-new");
+    assert_eq!(req.check(&caps, env!("CARGO_PKG_VERSION")), Err(Refusal::AdapterMismatch));
+    req.version = 1;
+    assert_eq!(req.check(&device(), env!("CARGO_PKG_VERSION")), Err(Refusal::VersionMismatch));
+}
+
+#[test]
+fn fallback_is_explicit_and_cancellation_is_final() {
+    let missing = || Err::<(), _>(Refusal::HelperMissing);
+    assert_eq!(Policy::Auto.start(missing), Ok(Selection::Software(Refusal::HelperMissing)));
+    assert_eq!(Policy::Required.start(missing), Err(Refusal::HelperMissing));
+    assert_eq!(Policy::Auto.start(|| Err::<(), _>(Refusal::Cancelled)), Err(Refusal::Cancelled));
+    assert_eq!(Policy::Off.start::<()>(|| panic!("disabled probe ran")), Ok(Selection::Software(Refusal::Disabled)));
+}

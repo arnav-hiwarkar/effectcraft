@@ -6,10 +6,12 @@
 
 mod caps;
 mod plan;
+mod probe;
 mod rate;
 mod reason;
 
 pub use caps::*;
 pub use plan::*;
+pub use probe::*;
 pub use rate::*;
 pub use reason::Refusal;
