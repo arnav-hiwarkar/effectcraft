@@ -980,7 +980,10 @@ impl<'a> Renderer<'a> {
     /// over the drawn part of `canvas`, rounded to the project's depth: a band of rows at a time,
     /// from the copy of what is below to the rounding, so that it all stays in the cache.
     fn adjust_in_bands<P: Stored>(&self, ctx: &EvalCtx, layer: &Layer, (canvas, (width, height)): (&mut [P], (u32, u32)), matte: Option<&Image>, opacity: f32) {
-        let r = self.clip.unwrap_or(color::PxRect { x0: 0, y0: 0, x1: width, y1: height });
+        let r = self.clip.unwrap_or(color::PxRect { x0: 0, y0: 0, x1: width, y1: height }).clamp_to(width, height);
+        if r.x0 >= r.x1 || r.y0 >= r.y1 {
+            return;
+        }
         let [x0, y0, x1, y1] = [r.x0, r.y0, r.x1, r.y1].map(|v| v as usize);
         let origin = self.roi_offset().map_or([0.0; 2], |(x, y, _, _)| [-x, -y]);
         let stride = width as usize;

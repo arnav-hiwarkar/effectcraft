@@ -664,8 +664,11 @@ fn draw_bands<D: Dot, S: AsRef<Image> + Sync>(dst: &mut [D], width: usize, warps
         if clear {
             // (what no warp lands on stays unused)
             let cols = here().map(|w| w.cols.clone()).reduce(|a, b| a.start.min(b.start)..a.end.max(b.end)).unwrap_or(0..0);
-            for row in band.chunks_mut(width) {
-                row[cols.clone()].fill(D::default());
+            // (small ones far apart leave most of it unused too)
+            if cols.len() <= 2 * here().map(|w| w.cols.len()).sum::<usize>() {
+                for row in band.chunks_exact_mut(width) {
+                    row[cols.clone()].fill(D::default());
+                }
             }
         }
         for warp in here() {

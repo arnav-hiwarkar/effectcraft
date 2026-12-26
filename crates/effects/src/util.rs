@@ -296,7 +296,7 @@ pub fn unpremul(p: Px) -> ([f32; 3], f32) {
 /// 1/255, and `f` of each step is found once for all pixels. Any other value goes to `f`.
 pub fn by_step<F: Fn(f32) -> f32 + Sync>(img: &Image, f: F) -> impl Fn(f32) -> f32 + Sync + use<F> {
     let steps: Vec<(u32, f32)> =
-        if img.data.len() < 1024 { vec![] } else { (0..=255u8).map(|n| effectcraft_raster::expand_u8([n; 4])[0]).map(|v| (v.to_bits(), f(v))).collect() };
+        if img.data.len() < 1 << 14 { vec![] } else { (0..=255u8).map(|n| effectcraft_raster::expand_u8([n; 4])[0]).map(|v| (v.to_bits(), f(v))).collect() };
     move |v| match steps.get((v * 255.0 + 0.5) as usize) {
         Some((step, to)) if *step == v.to_bits() => *to,
         _ => f(v),
@@ -1067,7 +1067,7 @@ mod tests {
     /// are no step.
     #[test]
     fn values_found_by_step_are_the_functions_own() {
-        let img = Image::new(64, 64);
+        let img = Image::new(128, 128);
         let f = |v: f32| if v.is_sign_negative() { -1.0 } else { v.powf(0.37) };
         let map = by_step(&img, f);
         let steps = (0..=255u8).map(|n| effectcraft_raster::expand_u8([n; 4])[0]);

@@ -361,7 +361,7 @@ impl PxRect {
         let (x1, y1) = (self.x1.min(o.x1), self.y1.min(o.y1));
         PxRect { x0: self.x0.max(o.x0).min(x1), y0: self.y0.max(o.y0).min(y1), x1, y1 }
     }
-    fn clamp_to(self, w: u32, h: u32) -> PxRect {
+    pub(crate) fn clamp_to(self, w: u32, h: u32) -> PxRect {
         let (x1, y1) = (self.x1.min(w), self.y1.min(h));
         PxRect { x0: self.x0.min(x1), y0: self.y0.min(y1), x1, y1 }
     }
