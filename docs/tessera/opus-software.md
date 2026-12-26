@@ -133,8 +133,8 @@ the packet window until the parser accepts its output.
 The receipt counts shared inputs and their logical bytes. A shared
 3840×2160 picture sent to Kvazaar avoids a 12,441,600-byte staging copy.
 A replay hit can also count as shared and already avoided that upload.
-Keep the two counters separate. Held IDRs use the same immutable owner
-for their last input. A screen loop stores weak identities per seed
+Keep the two counters separate. Held IDRs can retain immutable owners
+for up to two input states within the [hold budget](software-bd.md#fixed-qp-held-titles-and-cards). A screen loop stores weak identities per seed
 position and keeps the bounded reconstruction for any changed prefix.
 Identity can prove equality for a live allocation. Different owners
 still require exact plane comparison. A change to the last chroma

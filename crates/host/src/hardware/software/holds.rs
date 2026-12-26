@@ -33,7 +33,7 @@ struct Alternate {
 }
 
 impl Alternate {
-    fn retain(entry: Entry, limit: usize) -> Option<Self> {
+    fn retain(entry: Entry, limit: usize, accounted: bool) -> Option<Self> {
         let raw = match &entry.input {
             Upload::Owned(frame) => [frame.y.capacity(), frame.u.capacity(), frame.v.capacity()],
             // SharedI420 admission requires exact plane capacities.
@@ -43,7 +43,7 @@ impl Alternate {
         if bytes > limit {
             return None;
         }
-        let grant = if resources::enabled() || effectcraft_export::credits::enabled() {
+        let grant = if accounted {
             Some(resources::try_acquire(0, bytes, 0)?)
         } else {
             None
@@ -237,7 +237,9 @@ impl Holds {
 
     /// False leaves this picture unconsumed for the continuous encoder.
     fn submit(&mut self, input: Input<'_>, encode: impl FnOnce(&Self) -> Result<Vec<u8>, Failure>) -> Result<bool, Failure> {
-        self.submit_with(input, encode, |entry| Alternate::retain(entry, EXTRA_BYTES))
+        self.submit_with(input, encode, |entry| {
+            Alternate::retain(entry, EXTRA_BYTES, resources::enabled() || effectcraft_export::credits::enabled())
+        })
     }
 
     fn submit_with(
@@ -386,7 +388,7 @@ mod tests {
                     calls += 1;
                     Ok(vec![level])
                 },
-                |entry| Some(Alternate { entry, _grant: None }),
+                |entry| Alternate::retain(entry, EXTRA_BYTES, false),
             );
             assert!(accepted.unwrap());
             let mut packet = held.take().unwrap().pop().unwrap();
@@ -409,7 +411,7 @@ mod tests {
             let y = [level; 4096];
             let input = Input::Planes([&y, &c, &c]);
             // The raw picture fits but there is no room for its MP4 sample.
-            assert!(held.submit_with(input, |_| Ok(vec![level]), |entry| Alternate::retain(entry, 6144)).unwrap());
+            assert!(held.submit_with(input, |_| Ok(vec![level]), |entry| Alternate::retain(entry, 6144, false)).unwrap());
             assert!(held.alternate.is_none());
             assert_eq!(held.take().unwrap()[0].data, [level]);
         }
