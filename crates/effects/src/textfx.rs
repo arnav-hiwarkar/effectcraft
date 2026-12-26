@@ -13,7 +13,7 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
-use crate::generate3::{Seg, mask_px, poly_segs, raster_segs};
+use crate::generate3::{Seg, mask_px, poly_segs, raster_segs, raster_segs_at};
 use crate::keying::spec;
 use crate::util::{Plane, gauss_plane, hash1, over, poly_length, poly_point_at};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, pct, popup, slider};
@@ -203,9 +203,47 @@ fn tint(c: [f32; 4], a: f32) -> Px {
     [c[0] * a, c[1] * a, c[2] * a, a]
 }
 
+/// The largest stroke dictates the rasterizer's candidate rectangle.
+/// Keep one zero sample for an empty or completely offscreen GPU upload.
+#[derive(Clone, Copy)]
+struct GlyphWindow {
+    origin: [usize; 2],
+    w: usize,
+    h: usize,
+}
+
+impl GlyphWindow {
+    fn full(img: &Image) -> Self {
+        Self { origin: [0, 0], w: img.width as usize, h: img.height as usize }
+    }
+
+    fn clipped(img: &Image, polys: &[Vec<[f64; 2]>], r: f64, look: &TextLook) -> Self {
+        let full = Self::full(img);
+        let stroke = if look.display == 0 { 0.0 } else { look.stroke_w.max(0.0) };
+        let pad = (r + stroke * 0.5).max(0.05) + 1.0;
+        if !r.is_finite() || !pad.is_finite() || img.is_empty() {
+            return full;
+        }
+        let (mut left, mut top, mut right, mut bottom) = (full.w, full.h, 0, 0);
+        for &[x, y] in polys.iter().flatten() {
+            if !x.is_finite() || !y.is_finite() {
+                return full;
+            }
+            left = left.min((x - pad).floor() as usize);
+            top = top.min((y - pad).floor() as usize);
+            right = right.max((x + pad).ceil() as usize);
+            bottom = bottom.max((y + pad).ceil() as usize);
+        }
+        let w = right.min(full.w).saturating_sub(left);
+        let h = bottom.min(full.h).saturating_sub(top);
+        if w == 0 || h == 0 { Self { origin: [0, 0], w: 1, h: 1 } } else { Self { origin: [left, top], w, h } }
+    }
+}
+
 /// Coverage of text polylines (`r` = glyph stroke radius in px): the fill and, when the look
 /// strokes, the stroke ring.
-fn text_coverage(w: usize, h: usize, polys: &[Vec<[f64; 2]>], r: f64, look: &TextLook) -> (Plane, Option<Plane>) {
+fn text_coverage(window: GlyphWindow, polys: &[Vec<[f64; 2]>], r: f64, look: &TextLook) -> (Plane, Option<Plane>) {
+    let GlyphWindow { origin, w, h } = window;
     let segs_at = |rad: f64| {
         let mut s = Vec::new();
         for pl in polys {
@@ -213,13 +251,13 @@ fn text_coverage(w: usize, h: usize, polys: &[Vec<[f64; 2]>], r: f64, look: &Tex
         }
         s
     };
-    let fill = raster_segs(w, h, &segs_at(r), 1.0);
+    let fill = raster_segs_at(w, h, origin, &segs_at(r), 1.0);
     let sw = look.stroke_w.max(0.0);
     let ring = if look.display == 0 || sw <= 0.0 {
         None
     } else {
-        let outer = raster_segs(w, h, &segs_at(r + sw * 0.5), 1.0);
-        let inner = if r - sw * 0.5 > 0.05 { raster_segs(w, h, &segs_at(r - sw * 0.5), 1.0) } else { Plane::new(w, h) };
+        let outer = raster_segs_at(w, h, origin, &segs_at(r + sw * 0.5), 1.0);
+        let inner = if r - sw * 0.5 > 0.05 { raster_segs_at(w, h, origin, &segs_at(r - sw * 0.5), 1.0) } else { Plane::new(w, h) };
         Some(outer.zip_map(&inner, |a, b| (a - b).max(0.0)))
     };
     (fill, ring)
@@ -243,14 +281,42 @@ fn text_px(px: Px, f: f32, s: f32, look: &TextLook) -> Px {
     out
 }
 
-/// Draw text polylines with the given look (`r` = glyph stroke radius in px).
-fn draw_text(b: &mut Buf, polys: &[Vec<[f64; 2]>], r: f64, look: &TextLook) {
-    let (fill, ring) = text_coverage(b.img.width as usize, b.img.height as usize, polys, r, look);
+/// Preserve the original first pass over the margins, including signed
+/// zeros. Subsequent ordinary Path Text fades only touch their own glyphs.
+fn draw_text(b: &mut Buf, pass: &TextPass, skip_margins: bool) {
+    let TextPass { polys, r, look } = pass;
+    let window = GlyphWindow::clipped(&b.img, polys, *r, look);
+    let (fill, ring) = text_coverage(window, polys, *r, look);
+    let GlyphWindow { origin: [left, top], w, h } = window;
+    let stride = b.img.width as usize;
+    let (start, end) = if skip_margins { (top, top + h) } else { (0, b.img.height as usize) };
     let op = look.opacity;
-    b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
-        let f = fill.data[i] * op;
-        let s = ring.as_ref().map(|r| r.data[i]).unwrap_or(0.0) * op;
-        *px = text_px(*px, f, s, look);
+    let margin = |row: &mut [Px]| {
+        if !skip_margins {
+            if look.on_original {
+                for px in row {
+                    *px = text_px(*px, 0.0 * op, 0.0 * op, look);
+                }
+            } else {
+                row.fill(text_px([0.0; 4], 0.0 * op, 0.0 * op, look));
+            }
+        }
+    };
+    b.img.data[start * stride..end * stride].par_chunks_mut(stride.max(1)).enumerate().for_each(|(dy, row)| {
+        let y = start + dy;
+        if y < top || y >= top + h {
+            margin(row);
+            return;
+        }
+        margin(&mut row[..left]);
+        margin(&mut row[left + w..]);
+        let base = (y - top) * w;
+        for (dx, px) in row[left..left + w].iter_mut().enumerate() {
+            let i = base + dx;
+            let f = fill.data[i] * op;
+            let s = ring.as_ref().map_or(0.0, |r| r.data[i]) * op;
+            *px = text_px(*px, f, s, look);
+        }
     });
 }
 
@@ -423,16 +489,24 @@ fn box_px(px: Px, x: usize, y: usize, (r, bc, a): ([f64; 4], [f32; 4], f32)) -> 
 
 fn draw_plan(mut b: Buf, plan: &TextPlan) -> Buf {
     let w = b.img.width as usize;
-    let (fill, ring) = text_coverage(w, b.img.height as usize, &plan.polys, plan.r, &plan.look);
+    let window = GlyphWindow::clipped(&b.img, &plan.polys, plan.r, &plan.look);
+    let (fill, ring) = text_coverage(window, &plan.polys, plan.r, &plan.look);
+    let [left, top] = window.origin;
     let op = plan.look.opacity;
-    b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
-        let mut o = if plan.keep { *px } else { [0.0; 4] };
-        if let Some(bx) = plan.boxed {
-            o = box_px(o, i % w.max(1), i / w.max(1), bx);
+    b.img.data.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
+        for (x, px) in row.iter_mut().enumerate() {
+            let mut o = if plan.keep { *px } else { [0.0; 4] };
+            if let Some(bx) = plan.boxed {
+                o = box_px(o, x, y, bx);
+            }
+            let (f, s) = if (top..top + window.h).contains(&y) && (left..left + window.w).contains(&x) {
+                let i = (y - top) * window.w + x - left;
+                (fill.data[i], ring.as_ref().map_or(0.0, |r| r.data[i]))
+            } else {
+                (0.0, 0.0)
+            };
+            *px = text_px(o, f * op, s * op, &plan.look);
         }
-        let f = fill.data[i] * op;
-        let s = ring.as_ref().map(|r| r.data[i]).unwrap_or(0.0) * op;
-        *px = text_px(o, f, s, &plan.look);
     });
     b
 }
@@ -466,8 +540,7 @@ pub fn text_layer(id: &str, ctx: &EffectCtx, b: &Buf) -> Option<TextLayer> {
         "ec.text.timecode" => timecode_plan(ctx, b),
         _ => return None,
     };
-    let (w, h) = (b.img.width as usize, b.img.height as usize);
-    let (fill, ring) = text_coverage(w, h, &plan.polys, plan.r, &plan.look);
+    let (fill, ring) = text_coverage(GlyphWindow::full(&b.img), &plan.polys, plan.r, &plan.look);
     let op = plan.look.opacity;
     let mut coverage = Image::new(b.img.width, b.img.height);
     coverage.data.par_iter_mut().enumerate().for_each(|(i, px)| {
@@ -537,7 +610,7 @@ fn timecode_fx(ctx: &EffectCtx, b: Buf) -> Buf {
 
 fn basic_text(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let pass = basic_text_pass(ctx, &b);
-    draw_text(&mut b, &pass.polys, pass.r, &pass.look);
+    draw_text(&mut b, &pass, false);
     b
 }
 
@@ -566,10 +639,24 @@ fn basic_text_pass(ctx: &EffectCtx, b: &Buf) -> TextPass {
 }
 
 fn path_text(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    for pass in path_text_passes(ctx, &b) {
-        draw_text(&mut b, &pass.polys, pass.r, &pass.look);
-    }
+    let passes = path_text_passes(ctx, &b);
+    draw_path_passes(&mut b, &passes);
     b
+}
+
+fn draw_path_passes(b: &mut Buf, passes: &[TextPass]) {
+    let Some((first, rest)) = passes.split_first() else { return };
+    draw_text(b, first, false);
+    // For ordinary tints, source-over adds +0 even in transparent pixels.
+    // The first full pass has therefore normalized any -0 in the source.
+    // Non-finite inputs or signed colours keep the full blending sequence.
+    let ordinary = |v: f32| v.is_sign_positive() && v <= 1.0;
+    let sparse = !rest.is_empty()
+        && passes.iter().all(|p| p.look.fill.into_iter().chain(p.look.stroke).chain([p.look.opacity]).all(ordinary))
+        && (!first.look.on_original || b.img.data.par_iter().all(|px| px.iter().all(|v| v.is_finite())));
+    for pass in rest {
+        draw_text(b, pass, sparse && pass.look.on_original);
+    }
 }
 
 fn path_text_passes(ctx: &EffectCtx, b: &Buf) -> Vec<TextPass> {
@@ -1204,6 +1291,52 @@ mod tests {
         let t = run("ec.obsolete.basictext", &[("text", Value::Str("Hi".into())), ("compositeOnOriginal", Value::Bool(false))], img, 0.0);
         assert_eq!(t.img.get(1, 1)[3], 0.0);
         assert!(ink(&t.img) > 10.0);
+    }
+
+    #[test]
+    fn cropped_fade_passes_match_full_strokes_even_at_clipped_edges() {
+        let img = Image::filled(169, 87, [1.7, -0.0, -0.2, 0.375]);
+        let source = Buf { img, offset: [-1.5, 8.25], scale: 0.5 };
+        let shapes = [
+            vec![[32.125, 27.5], [47.375, 42.751]],
+            vec![[50.875, 38.875], [35.1, 41.4]],
+            vec![[169.5, 84.25]],
+            vec![[-5.0, 7.0], [8.0, -1.0]],
+            vec![[192.5, 74.0]],
+            vec![],
+        ];
+        for display in 0..4 {
+            for (keep, stroke_w, green) in [(false, 0.0, 0.6), (true, 0.375, 0.7), (false, 6.5, 0.5), (true, 5.25, -0.1)] {
+                let mut reference = source.clone();
+                let mut passes = Vec::new();
+                for (i, points) in shapes.iter().enumerate() {
+                    let look = TextLook {
+                        display,
+                        fill: [0.1, green, 1.0, 0.5],
+                        stroke: [1.0, 0.125, 0.3, 0.875],
+                        stroke_w,
+                        on_original: keep || i > 0,
+                        opacity: (i + 1) as f32 / 7.0,
+                    };
+                    let polys = vec![points.clone()];
+                    let r = 1.125;
+                    let clip = GlyphWindow::clipped(&source.img, &polys, r, &look);
+                    assert!(clip.w * clip.h < source.img.data.len() / 4);
+                    let (fill, ring) = text_coverage(GlyphWindow::full(&source.img), &polys, r, &look);
+                    for (j, px) in reference.img.data.iter_mut().enumerate() {
+                        let f = fill.data[j] * look.opacity;
+                        let s = ring.as_ref().map_or(0.0, |p| p.data[j]) * look.opacity;
+                        *px = text_px(*px, f, s, &look);
+                    }
+                    passes.push(TextPass { polys, r, look });
+                }
+                let mut actual = source.clone();
+                draw_path_passes(&mut actual, &passes);
+                for (i, (a, b)) in actual.img.data.iter().zip(&reference.img.data).enumerate() {
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "display {display}, keep {keep}, stroke {stroke_w}, pixel {i}");
+                }
+            }
+        }
     }
 
     #[test]
