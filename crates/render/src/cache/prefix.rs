@@ -22,6 +22,21 @@ pub struct EffectPlan {
     started: AtomicBool,
     backdrop: OnceLock<backdrop::Backdrop>,
     prepared: OnceLock<Vec<Prefix>>,
+    backdrop_only: bool,
+}
+
+impl EffectPlan {
+    /// Share a completed static adjustment without speculating on inputs
+    /// inside individual layers, even if the backdrop cannot be retained.
+    pub fn backdrop_only() -> Self {
+        Self { backdrop_only: true, ..Self::default() }
+    }
+
+    /// A scheduling hint only. The draw revalidates both cache residency
+    /// and the visible stack before it may actually use these pixels.
+    pub fn prepared_backdrop(&self) -> bool {
+        self.backdrop.get().is_some()
+    }
 }
 
 struct Prefix {
@@ -222,7 +237,6 @@ impl Renderer<'_> {
         }
         let Some(ctx) = self.eval_ctx(comp, *a) else { return };
         let next = ctx.at(*b);
-        let mut prepared = Vec::new();
         let visible = self.visible_layers(&ctx);
         let mut attempts = 0;
         if let Some(end) = self.backdrop_end(&ctx, &next, &visible, room) {
@@ -231,6 +245,10 @@ impl Renderer<'_> {
                 let _ = plan.backdrop.set(backdrop);
             }
         }
+        if plan.backdrop_only {
+            return;
+        }
+        let mut prepared = Vec::new();
         for layer in visible {
             if attempts == MAX_ATTEMPTS || room < estimate || started.elapsed() >= PLAN_WINDOW {
                 break;

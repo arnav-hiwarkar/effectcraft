@@ -448,6 +448,21 @@ fn deferred_pairs_start_with_the_adjusted_background_even_outside_the_mover() {
 }
 
 #[test]
+fn a_declined_backdrop_does_not_speculate_on_individual_layer_inputs() {
+    let (mut p, id) = scene("ec.transition.linearwipe");
+    p.settings.bit_depth = BitDepth::Bpc8;
+    let (cache, plan) = (LayerCache::default(), EffectPlan::backdrop_only());
+    let r = renderer(&p, &cache, &plan);
+    let t = p.comp(id).unwrap().frame_duration();
+    MASKED_SOURCE_BUILDS.set(0);
+    r.prepare_effects(id, &[Tick::ZERO, t]);
+    assert!(!plan.prepared_backdrop());
+    assert_eq!(MASKED_SOURCE_BUILDS.get(), 0);
+    let expected = Renderer::new(&p, &NoFootage, r.opts).comp_frame(id, t);
+    assert_eq!(r.comp_frame(id, t), expected);
+}
+
+#[test]
 fn full_grades_over_a_prepared_backdrop_reach_the_movie_row_consumer() {
     use effectcraft_raster::Pack;
 
@@ -467,9 +482,10 @@ fn full_grades_over_a_prepared_backdrop_reach_the_movie_row_consumer() {
         comp.layers.insert(1, layer);
         let t = comp.frame_duration();
         *p.comp_mut(id).unwrap() = comp;
-        let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+        let (cache, plan) = (LayerCache::default(), EffectPlan::backdrop_only());
         let r = renderer(&p, &cache, &plan);
         r.prepare_effects(id, &[Tick::ZERO, t]);
+        assert!(plan.prepared_backdrop());
         let ctx = r.eval_ctx(id, t).unwrap();
         let visible = r.visible_layers(&ctx);
         let (held, end) = r.planned_backdrop(&ctx, &visible).unwrap();

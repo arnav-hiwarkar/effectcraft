@@ -837,6 +837,22 @@ impl<'a> Cx<'a> {
         for r in [crate::JobRenderer::Gpu, crate::JobRenderer::Cpu] {
             caches.of(r).set_gate(job.accel.and_then(|a| a.miss_gate()));
         }
+        // The CPU renderer still proves the visible stack and its dependencies
+        // at the first two actual demands. Never opt other jobs into prefix work.
+        let effect_plan = if job.options.strict_footage && frame_times.is_none() {
+            match crate::switch::Exact::EffectPlan.setting() {
+                Some(true) => Some(EffectPlan::default()),
+                None if job.output.format.is_movie()
+                    && project.settings.bit_depth == BitDepth::Bpc8
+                    && project.comp(job.comp).is_some_and(|c| c.layers.len() <= 256 && c.layers.iter().any(|l| l.switches.adjustment)) =>
+                {
+                    Some(EffectPlan::backdrop_only())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let cx = Cx {
             sequence_overlap: Default::default(),
             sequence_repeats: Default::default(),
@@ -852,8 +868,7 @@ impl<'a> Cx<'a> {
             object_matte_warning: std::sync::Once::new(),
             caches,
             previews: job.options.kept.and_then(|cache| cache.previews.as_ref()),
-            effect_plan: (!cfg!(target_arch = "wasm32") && job.options.strict_footage && frame_times.is_none() && crate::switch::Exact::EffectPlan.on())
-                .then(EffectPlan::default),
+            effect_plan,
             number: JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             choice: Mutex::new(None),
             gpu_frames: Mutex::new(None),
@@ -1642,6 +1657,13 @@ impl<'a> Cx<'a> {
         let ks_new: Vec<u64> = draw.iter().map(|(k, _)| *k).collect();
         let drawn: Vec<Option<Drawn<T>>> = if let (Some(r), Some(on)) = (&plain, self.choice().map(|c| c.renderer)) {
             self.draw_nested(comp, &ks_new);
+            // Already drawing a complete byte picture over a prepared
+            // adjustment. Offer it directly without changing the scheduler.
+            // A refusal still packs the very same canvas below.
+            let offer_rows = self.cpu_sink
+                || (r.effect_plan.is_some_and(EffectPlan::prepared_backdrop)
+                    && self.job.output.format.is_movie()
+                    && std::env::var_os("EFFECTCRAFT_TESSERA_SINK").is_none());
             // (parts and whole frames side by side: one after the other would leave cores idle)
             let part_of = |k: u64| draw.iter().find_map(|(first, d)| if let Damage::Rect(rect) = d { (*first == k).then_some(*rect) } else { None });
             let logged = |k: u64, draw: &dyn Fn(&Renderer) -> Result<T, Vec<u8>>| {
@@ -1669,7 +1691,7 @@ impl<'a> Cx<'a> {
                                 return Err(self.packed_region(r, t, view.source, self.pack(comp, channels)));
                             }
                             self.packed_with(r, t, self.pack(comp, channels), |rows| {
-                                if self.cpu_sink && channels == Channels::Rgb && on == crate::JobRenderer::Cpu {
+                                if offer_rows && channels == Channels::Rgb && on == crate::JobRenderer::Cpu {
                                     T::from_rows(input, rows, (w, h))
                                 } else {
                                     None
@@ -5517,6 +5539,64 @@ mod tests {
             let c = cx.comp().unwrap();
             cx.frame_on(c, 0, crate::JobRenderer::Gpu);
             assert_eq!(cx.gpu_cap(), Some(want), "setting {pref:?}");
+        }
+    }
+
+    #[test]
+    fn strict_movie_reuses_a_static_adjustment_below_moving_artwork() {
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_project::{ItemKind, Keyframe, LayerSource, Solid, Value, build};
+        use effectcraft_render::{NoFootage, passes::block_on};
+        use effectcraft_time::FrameRate;
+
+        let mut project = Project::default();
+        project.settings.bit_depth = BitDepth::Bpc8;
+        let rate = FrameRate::FPS_25;
+        let (w, h) = (98, 54);
+        let mut comp = Comp::new(w, h, rate, rate.tick_of(8));
+        for (width, height) in [(11, 7), (41, 23), (80, 44)] {
+            let solid = Solid { width, height, color: [0.2, 0.7, 0.3], pixel_aspect: 1.0 };
+            let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+            let layer = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (width, height), None);
+            comp.layers.push(layer);
+        }
+        comp.layers[0].props.prop_mut("transform/position").unwrap().keys = vec![
+            Keyframe::new(Tick::ZERO, Value::Vec3([4.5, 8.5, 0.0])),
+            Keyframe::new(rate.tick_of(3), Value::Vec3([39.5, 22.0, 0.0])),
+        ];
+        let adjustment = &mut comp.layers[1];
+        adjustment.switches.adjustment = true;
+        let spec = effectcraft_effects::find("ec.blur.gaussian").unwrap();
+        let mut blur = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut project.next_id), spec.name, [41.0, 23.0]);
+        blur.get_mut("blurriness").unwrap().value = Value::Scalar(8.0);
+        adjustment.props.sub_mut("effects").unwrap().children.push(blur.into());
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let job = Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::H264),
+            path: "out.mp4",
+            expr: None,
+            footage: &NoFootage,
+            accel: None,
+            nested_switches: true,
+            sink: None,
+            options: crate::JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let to = Yuv420::default();
+        let frames = block_on(cx.movie_frames(comp, vec![0, 1, 2], &Held::new(), (Channels::Rgb, w, h), Input::Yuv420(to)));
+        assert_eq!(frames.len(), 3);
+        let enabled = crate::switch::Exact::EffectPlan.setting() != Some(false);
+        assert_eq!(cx.effect_plan.as_ref().is_some_and(EffectPlan::prepared_backdrop), enabled);
+        let reference = Renderer::new(&project, &NoFootage, cx.renderer().opts);
+        for (k, frame) in frames.iter().enumerate() {
+            let image = reference.comp_frame_cpu(id, rate.tick_of(k as i64));
+            let Pixels::Yuv420(_, actual) = frame.as_ref() else { panic!("missing movie planes") };
+            assert_eq!(actual, &to.convert(&image.to_rgba8_over(comp.background), w as usize, h as usize));
         }
     }
 

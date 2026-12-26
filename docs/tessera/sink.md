@@ -1,7 +1,10 @@
 # CPU movie output in row pairs
 
-The deferred compositor and geometry optimizations are opt-in on native CPU
-exports with `EFFECTCRAFT_TESSERA_SINK=1`. The common planar encoder input
+On native CPU movie exports with a prepared adjustment backdrop, the shared
+8 bpc compositor offers complete RGB frames to the row converter by default.
+An unsupported layout or a declined conversion packs the same canvas.
+Set `EFFECTCRAFT_TESSERA_SINK=0` to disable this offer or
+`EFFECTCRAFT_TESSERA_SINK=1` for the broader CPU sink. The common planar encoder input
 also uses bounded row pairs independently of that switch when it receives
 a float image for opaque RGB output, including VP9 mean-colour chroma.
 Both are unmeasured.

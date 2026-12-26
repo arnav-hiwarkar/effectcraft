@@ -1,6 +1,8 @@
 # One switch for the exact features
 
-**Unmeasured. No speed claim.** Off by default.
+**Unmeasured.** With both switches unset, strict native CPU movie exports
+at 8 bpc can prepare a static adjustment backdrop. Per-layer effect
+planning still requires an opt-in. See [effect planning](licm-plan.md).
 
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
 file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,
@@ -10,7 +12,7 @@ HEVC and AV1 period replay, group repeats, sequence repeats, PNG cycles and matt
 
 Not in it, on purpose:
 
-* the CPU sink (`EFFECTCRAFT_TESSERA_SINK`), which can run alongside card holds but still needs paired measurements
+* the CPU sink (`EFFECTCRAFT_TESSERA_SINK`), including a narrow default row offer for [prepared adjustment backdrops](sink.md)
 * parallel image sequences, which lost on 16-bit PNG and have no wide measurement
 * splice replay, even groups, encoder priors, saliency, AV1 holds and PNG levels, which change the file
 * GPU switches and the memory and process budgets, which need their own trials

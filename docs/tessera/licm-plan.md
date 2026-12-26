@@ -1,8 +1,11 @@
 # Planning static effect inputs for a CPU export
 
-**Opt-in, unmeasured.** Set `EFFECTCRAFT_TESSERA_LICM=1` for a strict native
-CPU export. Per-frame timing jobs bypass preparation. No encoder, output
-format, transfer function or precision setting changes.
+**Unmeasured.** Strict native CPU movie exports at 8 bpc try to share a
+static adjustment backdrop by default. Per-frame timing jobs bypass
+preparation. Set `EFFECTCRAFT_TESSERA_LICM=0` to opt out or
+`EFFECTCRAFT_TESSERA_LICM=1` to include per-layer input planning in
+strict native CPU exports. The feature setting takes precedence over
+`EFFECTCRAFT_TESSERA`. Both explicit settings override the default.
 
 ## Where work disappears
 

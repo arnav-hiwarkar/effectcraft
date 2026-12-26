@@ -59,8 +59,18 @@ impl Exact {
     }
 
     pub fn on(self) -> bool {
+        self.setting().unwrap_or(false)
+    }
+
+    /// Distinguish an explicit opt-out from an unset switch for features
+    /// with a narrower default than their full experimental mode.
+    pub fn setting(self) -> Option<bool> {
+        if cfg!(target_arch = "wasm32") {
+            return Some(false);
+        }
         let read = |name| std::env::var_os(name).map(|v| v == "1");
-        !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA"))
+        let (own, all) = (read(self.variable()), read("EFFECTCRAFT_TESSERA"));
+        (own.is_some() || all.is_some()).then(|| decide(own, all))
     }
 }
 
