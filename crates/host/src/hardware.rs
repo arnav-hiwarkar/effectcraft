@@ -168,6 +168,7 @@ impl VideoAdapter {
             VideoError::Job { code, .. } => format!("refused ({code:?})"),
             VideoError::DeviceBlocked => "device blocked after repeated helper failures, retry in Settings".into(),
             VideoError::CachedUnsupported => "recent probe refused the same settings (Unsupported)".into(),
+            VideoError::CachedTimeout => "recent probe timed out with the same settings, retry in Settings".into(),
             VideoError::Helper(_) => "blocked, stopped or invalid reply".into(),
             VideoError::Request(_) => "could not start or reserve exchange space".into(),
         };
@@ -431,6 +432,8 @@ impl VideoHelperEncoder {
     }
 
     fn try_adapter<'a>(&self, adapter: &VideoAdapter, r: &HardwareRequest, by: Instant, stop: Option<&'a AtomicBool>) -> Result<Job<'a>, HardwareRefusal> {
+        use VideoError::{CachedTimeout, CachedUnsupported, DeviceBlocked};
+
         let (codec, profile) = match (r.codec, r.bit_depth) {
             (HardwareCodec::H264, _) => (Codec::H264, "high"),
             (HardwareCodec::Hevc, 10) => (Codec::Hevc, "main10"),
@@ -551,7 +554,7 @@ impl VideoHelperEncoder {
                 Err(VideoError::Job { .. }) if cqp.is_some() && !helper.is_running() => {
                     return Err(HardwareRefusal::Declined("could not verify the fixed-QP receipt and IDR/P/IDR probe".into()));
                 }
-                Err(e @ (VideoError::Job { .. } | VideoError::DeviceBlocked | VideoError::CachedUnsupported)) if helper.is_running() => {
+                Err(e @ (VideoError::Job { .. } | DeviceBlocked | CachedUnsupported | CachedTimeout)) if helper.is_running() => {
                     why = adapter.refusal(e);
                     continue;
                 }

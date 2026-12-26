@@ -14,10 +14,10 @@ struct Level<'a> {
     pixels: u32,
 }
 
-fn preview<'a>(source: &Job<'a>, path: &'a str, settings: &'a RenderSettings) -> Job<'a> {
+pub(super) fn preview<'a>(source: &Job<'a>, path: &'a str, settings: &'a RenderSettings) -> Job<'a> {
     // Preflight already refused overflow. In particular, keep both the
     // delivery stop flag and strict footage policy on every smaller movie.
-    let options = JobOptions { label: source.options.label.clone(), overflow: Vec::new(), ..source.options };
+    let options = JobOptions { label: source.options.label.clone(), overflow: Vec::new(), renderer: None, ..source.options };
     Job { settings, path, options, ..*source }
 }
 
