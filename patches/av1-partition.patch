@@ -144,7 +144,129 @@
              *node = coded;
              cost += more;
          }
-@@ -680,10 +777,9 @@
+@@ -473,18 +570,41 @@
+         }
+         let after_inter = self.snapshot(r, c, n4);
+         self.restore_flags(&before, r, c, n4);
+-        let (intra, cost_intra) = self.intra_leaf(r, c, bsize);
+-        if cost_intra < cost_inter {
++        if let Some(intra) = self.try_intra_leaf(r, c, bsize, cost_inter) {
+             self.set_mvs(r, c, n4, [0, 0]);
+-            (intra, cost_intra)
+-        } else {
+-            self.restore(&after_inter, r, c, n4);
+-            self.set_mvs(r, c, n4, inter.mv);
+-            (inter, cost_inter)
++            return intra;
+         }
++        self.restore(&after_inter, r, c, n4);
++        self.set_mvs(r, c, n4, inter.mv);
++        (inter, cost_inter)
++    }
++
++    fn intra_bits(skip: bool, y: f64, u: f64, v: f64) -> f64 {
++        let residual = if skip { 1.0 } else { y + u + v + 1.0 };
++        residual + MODE_BITS_INTRA + 2.0
+     }
+
+     fn intra_leaf(&mut self, r: usize, c: usize, bsize: usize) -> (Leaf, f64) {
++        // Every ranked mode tries DCT_DCT. Keep the previous infinite
++        // price fallback if an unbounded search ever has no candidate.
++        self.try_intra_leaf(r, c, bsize, f64::INFINITY).unwrap_or_else(|| {
++            let leaf = Leaf {
++                bsize,
++                is_inter: false,
++                y_mode: DC_PRED,
++                uv_mode: DC_PRED,
++                tx_type_y: DCT_DCT,
++                mv: [0, 0],
++                skip: true,
++                coefs: Default::default(),
++            };
++            (leaf, f64::INFINITY)
++        })
++    }
++
++    /// Return only a strictly cheaper intra leaf. A caller with a finite
++    /// limit restores its inter snapshot on rejection, even after UV coding.
++    fn try_intra_leaf(&mut self, r: usize, c: usize, bsize: usize, limit: f64) -> Option<(Leaf, f64)> {
+         let n4 = NUM_4X4_BLOCKS_WIDE[bsize] as usize;
+         let log2 = (n4 * 4).trailing_zeros();
+         let (sbr, sbc) = ((r & 15) as isize, (c & 15) as isize);
+@@ -524,6 +644,11 @@
+         let mut best: Option<(f64, usize, usize, TxEval, bool)> = None;
+         let mut sc = self.scratch.take().unwrap_or_default();
+         for &(_, mode) in &ranked {
++            let mode_bits = if mode == DC_PRED { 1.0 } else { MODE_BITS_INTRA };
++            // At least one bit for the transform, even when all levels are zero.
++            if best.as_ref().is_some_and(|b| b.0 <= self.lambda * (1.0 + mode_bits)) {
++                continue;
++            }
+             predict_intra(&ed, &e, mode, &mut pred);
+             let mut types = [DCT_DCT; 2];
+             let mut n_types = 1;
+@@ -542,7 +667,6 @@
+                 } else {
+                     2.0
+                 };
+-                let mode_bits = if mode == DC_PRED { 1.0 } else { MODE_BITS_INTRA };
+                 let cost = res.dist + self.lambda * (res.bits + type_bits + mode_bits);
+                 if best.as_ref().is_none_or(|b| cost < b.0) {
+                     best_pred[..n * n].copy_from_slice(&pred[..n * n]);
+@@ -555,21 +679,14 @@
+             }
+         }
+         self.scratch = Some(sc);
+-        // Every ranked mode tries DCT_DCT, so `best` is always set; without a candidate the block
+-        // can't be coded intra (an infinite cost keeps it from being chosen).
+-        let Some((_, y_mode, tx_type_y, ty, has_recon)) = best else {
+-            let leaf = Leaf {
+-                bsize,
+-                is_inter: false,
+-                y_mode: DC_PRED,
+-                uv_mode: DC_PRED,
+-                tx_type_y: DCT_DCT,
+-                mv: [0, 0],
+-                skip: true,
+-                coefs: Default::default(),
+-            };
+-            return (leaf, f64::INFINITY);
+-        };
++        let (_, y_mode, tx_type_y, ty, has_recon) = best?;
++        // Price the chosen luma using the final leaf estimator. Nonzero
++        // luma forces both UV transforms (at least one bit each), otherwise
++        // whole-block skip is still possible. Inter wins ties.
++        let min_bits = Self::intra_bits(!ty.nonzero, ty.bits, 1.0, 1.0);
++        if ty.dist + self.lambda * min_bits >= limit {
++            return None;
++        }
+         self.put(0, c * 4, r * 4, n, if has_recon { &best_recon[..n * n] } else { &best_pred[..n * n] });
+         let ty = TxResult { levels: best_levels[..n * n].to_vec(), nonzero: ty.nonzero, dist: ty.dist, bits: ty.bits };
+         let tx_type_y = if ty.nonzero { tx_type_y } else { DCT_DCT };
+@@ -601,6 +718,9 @@
+             });
+             if let Some(sad) = sad {
+                 best_uv = (sad as f64 + bits, mode);
++                if mode == DC_PRED && sad == 0 {
++                    break;
++                }
+             }
+         }
+         let uv_mode = best_uv.1;
+@@ -616,9 +736,10 @@
+         let v = code_uv(1);
+         let skip = !ty.nonzero && !u.nonzero && !v.nonzero;
+         let dist = ty.dist + u.dist + v.dist;
+-        let bits = if skip { 1.0 } else { ty.bits + u.bits + v.bits + 1.0 } + MODE_BITS_INTRA + 2.0;
++        let bits = Self::intra_bits(skip, ty.bits, u.bits, v.bits);
+         let leaf = Leaf { bsize, is_inter: false, y_mode, uv_mode, tx_type_y, mv: [0, 0], skip, coefs: [ty.levels, u.levels, v.levels] };
+-        (leaf, dist + self.lambda * bits)
++        let cost = dist + self.lambda * bits;
++        (cost < limit).then_some((leaf, cost))
+     }
+
+     fn inter_leaf(&mut self, r: usize, c: usize, bsize: usize, parent_mv: Option<[i32; 2]>) -> (Leaf, f64) {
+@@ -680,10 +801,9 @@
          let g = self.g;
          let Some(refr) = self.refr else { return ([0, 0], 0.0) };
          let mi = |rr: usize, cc: usize| self.mvs[(rr - self.mv_top) * g.mi_cols + cc];
@@ -156,10 +278,34 @@
              cands.push(pred_mv);
          }
          if r > 0 {
-@@ -1178,6 +1274,85 @@
+@@ -1178,6 +1298,109 @@
      use super::*;
      use crate::av1::encode::tables::{AC_QLOOKUP, DC_QLOOKUP};
 
++    #[test]
++    fn intra_bound_keeps_winners_and_rejects_ties_before_chroma() {
++        let g = FrameGeom::new(64, 64);
++        for residual in [false, true] {
++            let mut src = [Plane::new(64, 64), Plane::new(32, 32), Plane::new(32, 32)];
++            for p in &mut src {
++                p.data.fill(128);
++            }
++            if residual {
++                src[0].data[0] = 235;
++            }
++            let make = || Decider::new(&g, 8, 1, false, &src, None);
++            let (expected, cost) = make().intra_leaf(0, 0, BLOCK_8X8);
++            assert_eq!(expected.skip, !residual);
++            let mut tied = make();
++            assert!(tied.try_intra_leaf(0, 0, BLOCK_8X8, cost).is_none());
++            // Neutral UV attains the lower bound, so a tie writes no planes.
++            assert!(tied.rec.iter().all(|pl| pl.data.iter().all(|&v| v == 0)));
++            let (winner, price) = make().try_intra_leaf(0, 0, BLOCK_8X8, cost.next_up()).unwrap();
++            assert_eq!(price, cost);
++            assert_eq!(winner.coefs, expected.coefs);
++        }
++    }
++
 +    fn reference(g: &FrameGeom, planes: [Plane; 3]) -> RefFrame {
 +        RefFrame {
 +            planes,
