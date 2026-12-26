@@ -4,6 +4,7 @@ std::thread_local! {
 }
 
 use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
+use super::canvas::Canvas;
 use super::footage::{FootageSource, RenderRead, continuously_rasterised};
 use super::frames::{blend_frames, cineon_frame, content_bounds, field_frame, frame_blend_mode, frame_position, frame_size, interpret_pixels, roi_inside};
 use super::fx_host::{FxHost, essential_overrides};
@@ -600,7 +601,7 @@ impl<'a> Renderer<'a> {
     /// that then takes the precomp layer's track matte, Preserve Transparency and blend mode.
     /// Returns the region left to re-quantise (nested layers drawn straight into `canvas`
     /// quantise their own footprints).
-    pub(crate) fn draw_collapsed(&self, ctx: &EvalCtx<'a>, layer: &'a Layer, collapsed: &Collapsed, canvas: &mut Image, blank: bool) -> Region {
+    pub(crate) fn draw_collapsed(&self, ctx: &EvalCtx<'a>, layer: &'a Layer, collapsed: &Collapsed, canvas: &mut Canvas, blank: bool) -> Region {
         let opacity = ctx.opacity(layer) as f32 * self.opacity_mul;
         if opacity <= 0.0 {
             return Region::Empty;
@@ -613,9 +614,9 @@ impl<'a> Renderer<'a> {
             return Region::Empty;
         }
         let Some((sub, nctx)) = self.collapse_into(ctx, layer, collapsed, 1.0) else { return Region::Empty };
-        let mut iso = Image::new(canvas.width, canvas.height);
+        let mut iso = Canvas::new(canvas.width, canvas.height);
         sub.draw_comp(&nctx, &mut iso, true);
-        self.composite_iso(ctx, layer, iso, canvas, opacity);
+        self.composite_iso(ctx, layer, iso.finish(), canvas.image(), opacity);
         Region::Full
     }
 
@@ -916,14 +917,14 @@ impl<'a> Renderer<'a> {
             Some((_, _, rw, rh)) => (rw, rh),
             None => (w, h),
         };
-        let mut canvas = Image::new(w, h);
         if self.depth > 16 {
-            return canvas;
+            return Image::new(w, h);
         }
-        let ctx = self.ctx(comp_id, comp, t);
-        let checks = CycleChecks::default();
-        Renderer { cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
-        if let Some(c) = self.clip.filter(|_| self.depth == 0) {
+        let canvas = self.drawn(comp_id, comp, t, (w, h));
+        let clip = self.clip.filter(|c| self.depth == 0 && c.x0 <= c.x1 && c.y0 <= c.y1 && c.x1 <= w && c.y1 <= h);
+        let mut canvas = if let Some(c) = clip { canvas.finish_part(c) } else { canvas.finish() };
+        self.pipe.quantize_region(&mut canvas, Region::Empty, self.clip);
+        if let Some(c) = self.clip.filter(|_| self.depth == 0 && clip.is_none()) {
             canvas = canvas.crop(i64::from(c.x0), i64::from(c.y0), c.x1 - c.x0, c.y1 - c.y0);
         }
         // The canvas is already quantised after every layer; only re-encoding changes it.
@@ -946,14 +947,39 @@ impl<'a> Renderer<'a> {
         canvas
     }
 
+    /// All layers of `comp`, on a canvas of their own.
+    fn drawn(&self, comp_id: ItemId, comp: &'a Comp, t: Tick, (w, h): (u32, u32)) -> Canvas {
+        let mut canvas = Canvas::new(w, h);
+        let ctx = self.ctx(comp_id, comp, t);
+        let checks = CycleChecks::default();
+        Renderer { cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
+        canvas
+    }
+
+    /// The bytes of [`Self::comp_frame_cpu`]'s image. Where nothing is done to the whole frame once
+    /// its layers are drawn, the image itself (33 MB at 1080p) need not be made.
+    pub fn comp_frame_cpu_packed(&self, comp_id: ItemId, t: Tick, to: effectcraft_raster::Pack) -> Vec<u8> {
+        let out = self.output_pipe();
+        let as_drawn = self.depth == 0
+            && self.opts.roi.is_none()
+            && self.clip.is_none()
+            && self.pipe.from_blend().is_none()
+            && out.output().is_none()
+            && out.output_hdr().is_none();
+        match self.project.comp(comp_id) {
+            Some(comp) if as_drawn => self.drawn(comp_id, comp, t, frame_size(comp.width, comp.height, self.opts.scale)).pack(to),
+            _ => self.comp_frame_cpu(comp_id, t).packed(to),
+        }
+    }
+
     /// Draw a comp's layers (bottom to top) into `canvas` (blending space).
     /// `blank`: the canvas is fully transparent (lets the first layer skip re-quantising).
-    fn draw_comp(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, blank: bool) {
+    fn draw_comp(&self, ctx: &EvalCtx<'a>, canvas: &mut Canvas, blank: bool) {
         let lookup = crate::eval::FrameLookup::new(ctx.comp);
         Renderer { frame_lookup: Some(&lookup), ..*self }.draw_layers(ctx, canvas, blank);
     }
 
-    fn draw_layers(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, mut blank: bool) {
+    fn draw_layers(&self, ctx: &EvalCtx<'a>, canvas: &mut Canvas, mut blank: bool) {
         // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first).
         let visible = self.visible_layers(ctx);
         let mut i = 0;
@@ -963,19 +989,21 @@ impl<'a> Renderer<'a> {
                 while j < visible.len() && visible[j].is_3d() {
                     j += 1;
                 }
-                three_d::compose::draw_run(self, ctx, &visible[i..j], canvas);
+                three_d::compose::draw_run(self, ctx, &visible[i..j], canvas.image());
                 i = j;
-                self.pipe.quantize(canvas);
+                self.pipe.quantize(canvas.image());
                 blank = false;
             } else {
                 let changed = match self.collapsed(ctx, visible[i]) {
                     Some(collapsed) => self.draw_collapsed(ctx, visible[i], &collapsed, canvas, blank),
-                    None => self.draw_layer(ctx, visible[i], canvas, blank),
+                    None => self.draw_layer_on(ctx, visible[i], canvas, blank),
                 };
                 i += 1;
                 // 8/16 bpc: the comp is an integer buffer after every layer (only the pixels the
                 // layer touched need re-quantising).
-                self.pipe.quantize_region(canvas, changed, self.clip);
+                if changed != Region::Empty {
+                    self.pipe.quantize_region(canvas.image(), changed, self.clip);
+                }
                 blank = false;
             }
         }

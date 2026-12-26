@@ -1,0 +1,155 @@
+//! What a comp's layers are drawn on.
+
+use std::sync::Arc;
+
+use effectcraft_effects::Buf;
+use effectcraft_raster::warp::{Warp, draw_warps, draw_warps_bytes};
+use effectcraft_raster::{Image, Pack, expand_u8, quantize_px_u8};
+use rayon::prelude::*;
+
+use crate::color::PxRect;
+
+/// A layer's pixels, kept until they are drawn.
+pub(crate) struct Source(pub Arc<Buf>);
+
+impl AsRef<Image> for Source {
+    fn as_ref(&self) -> &Image {
+        &self.0.img
+    }
+}
+
+/// An image that layers are drawn on, from the bottom up. Those that only have to be placed wait
+/// until something needs the pixels, and are then all drawn together: see [`draw_warps`].
+pub(crate) struct Canvas {
+    pub width: u32,
+    pub height: u32,
+    /// What was drawn so far (nothing yet when neither is there): the pixels of an 8 bpc comp in
+    /// bytes, a quarter of the size, or an image.
+    px: Option<Vec<[u8; 4]>>,
+    img: Option<Image>,
+    waiting: Vec<Warp<Source>>,
+    /// Bytes of the layers that wait.
+    bytes: usize,
+}
+
+/// Layers that may wait: they hold at most this part of a float canvas, as each would be freed once
+/// it is drawn, and every band of rows looks at all of them.
+const WAITING_PART: usize = 4;
+const WAITING_LAYERS: usize = 512;
+
+impl Canvas {
+    /// A clear one.
+    pub fn new(width: u32, height: u32) -> Canvas {
+        Canvas { width, height, px: None, img: None, waiting: Vec::new(), bytes: 0 }
+    }
+
+    pub fn of(img: Image) -> Canvas {
+        Canvas { width: img.width, height: img.height, px: None, img: Some(img), waiting: Vec::new(), bytes: 0 }
+    }
+
+    fn pixels(&self) -> usize {
+        (self.width as usize).saturating_mul(self.height as usize)
+    }
+
+    /// Draw a layer on top, now or later.
+    pub fn draw(&mut self, warp: Warp<Source>) {
+        self.bytes = self.bytes.saturating_add(warp.bytes());
+        self.waiting.push(warp);
+        let canvas = self.pixels().saturating_mul(size_of::<effectcraft_raster::Px>());
+        if self.bytes >= canvas / WAITING_PART || self.waiting.len() >= WAITING_LAYERS {
+            self.draw_waiting(None);
+        }
+    }
+
+    /// Draw the layers that wait. With `to`, bytes become those of the image they were.
+    fn draw_waiting(&mut self, to: Option<Pack>) {
+        let waiting = std::mem::take(&mut self.waiting);
+        self.bytes = 0;
+        if waiting.is_empty() && to.is_none() {
+            return;
+        }
+        if waiting.iter().all(Warp::draws_bytes) && self.img.is_none() {
+            let pixels = self.pixels();
+            let px = self.px.get_or_insert_with(|| vec![[0; 4]; pixels]);
+            draw_warps_bytes(px, self.width, &waiting, to);
+        } else {
+            draw_warps(self.as_image(), &waiting);
+        }
+    }
+
+    /// What was drawn so far, as an image.
+    fn as_image(&mut self) -> &mut Image {
+        let (w, h, px) = (self.width, self.height, self.px.take());
+        self.img.get_or_insert_with(|| {
+            let mut img = Image::new(w, h);
+            if let Some(px) = px {
+                img.data.par_iter_mut().zip(&px).with_min_len(4096).for_each(|(to, p)| *to = expand_u8(*p));
+            }
+            img
+        })
+    }
+
+    /// The image with all that was drawn so far.
+    pub fn image(&mut self) -> &mut Image {
+        self.draw_waiting(None);
+        self.as_image()
+    }
+
+    /// The bytes of [`Canvas::finish`]. The image need not exist for them, if all layers of an 8 bpc
+    /// comp only had to be placed.
+    pub fn pack(mut self, to: Pack) -> Vec<u8> {
+        let packed = self.waiting.iter().all(Warp::draws_bytes);
+        if packed {
+            self.use_bytes();
+            self.draw_waiting(Some(to));
+        }
+        match self.px.take() {
+            Some(px) if packed => px.into_flattened(),
+            px => Canvas { px, ..self }.finish().packed(to),
+        }
+    }
+
+    /// Keep the image in bytes if they hold all of it, for the layers that wait: those are then drawn
+    /// faster.
+    fn use_bytes(&mut self) {
+        if !self.waiting.is_empty()
+            && let Some(px) = self.img.as_ref().and_then(exact_bytes)
+        {
+            (self.px, self.img) = (Some(px), None);
+        }
+    }
+
+    /// [`Canvas::finish`], only the pixels of `r`.
+    pub fn finish_part(mut self, r: PxRect) -> Image {
+        self.draw_waiting(None);
+        let Some(px) = self.px.take() else {
+            return self.finish().crop(i64::from(r.x0), i64::from(r.y0), r.x1 - r.x0, r.y1 - r.y0);
+        };
+        let mut img = Image::new(r.x1 - r.x0, r.y1 - r.y0);
+        let (from, to) = (self.width.max(1) as usize, img.width.max(1) as usize);
+        for (to, from) in img.data.chunks_exact_mut(to).zip(px.chunks_exact(from).skip(r.y0 as usize)) {
+            for (to, p) in to.iter_mut().zip(&from[r.x0 as usize..]) {
+                *to = expand_u8(*p);
+            }
+        }
+        img
+    }
+
+    pub fn finish(mut self) -> Image {
+        std::mem::take(self.image())
+    }
+}
+
+/// The pixels of an 8 bpc image in bytes; `None` if there is one they don't hold.
+fn exact_bytes(img: &Image) -> Option<Vec<[u8; 4]>> {
+    let mut px = vec![[0; 4]; img.data.len()];
+    let same = px.par_chunks_mut(4096).zip(img.data.par_chunks(4096)).all(|(to, from)| {
+        let mut same = true;
+        for (to, p) in to.iter_mut().zip(from) {
+            *to = quantize_px_u8(*p);
+            same &= expand_u8(*to) == *p;
+        }
+        same
+    });
+    same.then_some(px)
+}

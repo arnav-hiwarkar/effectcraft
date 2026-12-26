@@ -1,6 +1,9 @@
 use rayon::iter::IntoParallelIterator;
 use std::cell::RefCell;
 
+use effectcraft_raster::warp::{Planned, Warp};
+
+use super::canvas::{Canvas, Source};
 use super::frames::adaptive_samples;
 use super::opts::{LayerTiming, Through};
 use super::{
@@ -27,6 +30,7 @@ impl SourceWindow {
 }
 
 /// Blend policy for placing a layer, including optional output-depth quantization.
+#[derive(Clone, Copy)]
 struct PlacementBlend {
     mode: BlendMode,
     opacity: f32,
@@ -606,8 +610,12 @@ impl<'a> Renderer<'a> {
     /// [`Self::place`], returning the target pixels it changed when the warp tracked them (then
     /// also quantised to `quantize` levels; see [`composite_warp_changed`]).
     fn place_changed(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, target: &mut Image, blend: PlacementBlend) -> Option<[u32; 4]> {
+        self.place_at(buf, target, &self.placement(ctx, layer, buf), blend)
+    }
+
+    /// [`Self::place_changed`] where the layer is known to land.
+    fn place_at(&self, buf: &Buf, target: &mut Image, pl: &Placement, blend: PlacementBlend) -> Option<[u32; 4]> {
         let PlacementBlend { mode, opacity, quantize } = blend;
-        let pl = self.placement(ctx, layer, buf);
         let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: self.clip.map(|c| c.to_rect()) };
         if let [m] = pl.matrices.as_slice() {
             return composite_warp_changed(target, &buf.img, m, &opts, quantize);
@@ -623,20 +631,30 @@ impl<'a> Renderer<'a> {
         None
     }
 
-    /// Draw a 2D layer into `canvas`; returns the region it may have changed.
-    pub(crate) fn draw_layer(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Image, blank: bool) -> Region {
+    /// [`Self::draw_layer_on`] an image.
+    pub(crate) fn draw_layer(&self, ctx: &EvalCtx, layer: &Layer, image: &mut Image, blank: bool) -> Region {
+        let mut canvas = Canvas::of(std::mem::replace(image, Image::new(0, 0)));
+        let changed = self.draw_layer_on(ctx, layer, &mut canvas, blank);
+        *image = canvas.finish();
+        changed
+    }
+
+    /// Draw a 2D layer on `canvas`; returns the region it may have changed that is left to
+    /// re-quantise.
+    pub(crate) fn draw_layer_on(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Canvas, blank: bool) -> Region {
         let opacity = ctx.opacity(layer) as f32 * self.opacity_mul;
         if self.quality(layer) == Quality::Wireframe && !layer.switches.adjustment {
-            self.draw_wireframe(ctx, layer, canvas);
+            self.draw_wireframe(ctx, layer, canvas.image());
             return Region::Full;
         }
         if opacity <= 0.0 && !layer.switches.adjustment {
             return Region::Empty;
         }
         if layer.switches.adjustment {
-            return self.draw_adjustment(ctx, layer, canvas, opacity);
+            return self.draw_adjustment(ctx, layer, canvas.image(), opacity);
         }
         if self.paired_effect_motion(ctx, layer) {
+            let canvas = canvas.image();
             let backdrop = canvas.clone();
             let mut accumulated = Image::new(canvas.width, canvas.height);
             let mut sample_canvas = backdrop.clone();
@@ -665,12 +683,27 @@ impl<'a> Renderer<'a> {
             // footprint is still needed when it doesn't, or when no pixel needs quantising.
             let footprint = self.footprint(ctx, layer, &st.body, opacity, blank);
             let quantize = if footprint == Region::Empty { None } else { self.pipe.levels };
-            match self.composite_layer(ctx, layer, &st.body, canvas, opacity, quantize) {
-                Some(_) if quantize.is_some() => Region::Empty,
-                drawn => narrow(footprint, drawn),
+            let blend = PlacementBlend { mode: layer.blend_mode, opacity, quantize };
+            // (a profile times each layer's drawing)
+            let placed = (!self.has_matte(ctx, layer) && !layer.preserve_transparency && self.profile.is_none()).then(|| self.placement(ctx, layer, &st.body));
+            let later = placed.as_ref().and_then(|pl| self.later(&st, (canvas.width, canvas.height), pl, blend));
+            if let Some(warp) = later {
+                if let Some(warp) = warp {
+                    canvas.draw(*warp);
+                }
+                Region::Empty
+            } else {
+                let drawn = match &placed {
+                    Some(pl) => self.place_at(&st.body, canvas.image(), pl, blend),
+                    None => self.composite_layer(ctx, layer, &st.body, canvas.image(), opacity, quantize),
+                };
+                match drawn {
+                    Some(_) if quantize.is_some() => Region::Empty,
+                    drawn => narrow(footprint, drawn),
+                }
             }
         } else {
-            self.composite_styled(ctx, layer, &st, canvas, opacity);
+            self.composite_styled(ctx, layer, &st, canvas.image(), opacity);
             Region::Full
         };
         if let (Some(prof), Some(mut timing)) = (self.profile, timing) {
@@ -744,6 +777,27 @@ impl<'a> Renderer<'a> {
                 }
             },
         );
+    }
+
+    /// How to place a plain layer on a canvas of `size` once more layers are ready, when that is all
+    /// there is to it. `Some(None)`: there is nothing to draw.
+    fn later(&self, st: &StyledLayer, size: (u32, u32), pl: &Placement, blend: PlacementBlend) -> Option<Option<Box<Warp<Source>>>> {
+        let PlacementBlend { mode, opacity, quantize } = blend;
+        let [m] = pl.matrices.as_slice() else { return None };
+        let opts = WarpOpts { sampling: pl.sampling, opacity, mode, seed: pl.seed, clip: self.clip.map(|c| c.to_rect()) };
+        // The footprint has nothing to round where the layer's own rounded pixels are copied onto a
+        // clear canvas. Rounding them again changes nothing, and a canvas of bytes takes them.
+        let quantize = quantize.or(self.pipe.levels.filter(|_| Warp::<Source>::is_copy(m, &opts)));
+        let bytes = || self.cache?.bytes_of(st.key?, &st.body);
+        match Warp::plan(size, Source(st.body.clone()), bytes, m, &opts, quantize) {
+            Planned::Later(warp) => Some(Some(warp)),
+            Planned::Nothing => Some(None),
+            Planned::Now(_) => None,
+        }
+    }
+
+    fn has_matte(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some())
     }
 
     /// Composite a plain layer; returns the canvas pixels it changed when they are known (then
@@ -955,7 +1009,7 @@ impl<'a> Renderer<'a> {
                     }
                 }
                 if let Some(levels) = self.pipe.levels {
-                    row.iter_mut().for_each(|p| effectcraft_raster::quantize_px(p, levels, 1.0 / levels));
+                    effectcraft_raster::quantize_row(row, levels);
                 }
             }
         });

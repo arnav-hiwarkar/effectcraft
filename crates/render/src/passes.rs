@@ -72,7 +72,7 @@ pub async fn in_passes<'a, T>(accel: Option<&'a dyn Accelerator>, mut render: im
 
 /// Ends the frame for the accelerator ([`Accelerator::frame_end`]) when dropped: also when the
 /// render panics or the future is dropped between passes.
-struct FrameEnd<'a>(&'a dyn Accelerator);
+pub struct FrameEnd<'a>(pub &'a dyn Accelerator);
 impl Drop for FrameEnd<'_> {
     fn drop(&mut self) {
         self.0.frame_end();

@@ -10,9 +10,12 @@ pub mod channels3d;
 pub mod cuts;
 pub mod flow;
 pub mod inpaint;
+mod over;
 pub mod scopes;
 pub mod warp;
 pub mod yuv;
+
+pub use over::{Bytes, quantize_row};
 
 use effectcraft_color::{BlendMode, blend_pixel};
 use rayon::prelude::*;
@@ -75,7 +78,7 @@ fn round_half_up(v: f32) -> f32 {
         v.floor()
     } else if cfg!(target_arch = "x86_64") {
         let n = (v + WHOLE) - WHOLE;
-        if n > v { n - 1.0 } else { n }
+        n - if n > v { 1.0 } else { 0.0 }
     } else {
         v as u32 as f32
     }
@@ -101,6 +104,69 @@ pub fn whole(v: f32) -> u32 {
 #[inline(always)]
 fn byte(v: f32) -> u32 {
     whole(v.max(0.0).min(1.0) * 255.0 + 0.5)
+}
+
+/// How pixels become 8-bit RGBA.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pack {
+    /// Straight alpha ([`Image::to_rgba8`]).
+    Straight,
+    /// Opaque, over a background colour ([`Image::to_rgba8_over`]).
+    Over([f32; 3]),
+}
+
+impl Pack {
+    /// Write the bytes of `px` to `out`.
+    pub(crate) fn write(self, px: &[Px], out: &mut [u8]) {
+        match self {
+            Pack::Straight => pack(px, out, |p| {
+                let inv = if p[3] > 0.0 { 1.0 / p[3] } else { 0.0 };
+                [byte(p[0] * inv), byte(p[1] * inv), byte(p[2] * inv), byte(p[3])]
+            }),
+            Pack::Over(bg) => pack(px, out, |p| {
+                let k = 1.0 - p[3].clamp(0.0, 1.0);
+                [byte(p[0] + bg[0] * k), byte(p[1] + bg[1] * k), byte(p[2] + bg[2] * k), 255]
+            }),
+        }
+    }
+}
+
+impl Pack {
+    /// Turn an 8 bpc canvas (premultiplied) into the bytes of its image.
+    pub(crate) fn convert(self, px: &mut [[u8; 4]]) {
+        // (an opaque pixel shows no background: the same either way, but 0 x infinity is not 0)
+        let finite = match self {
+            Pack::Straight => true,
+            Pack::Over(bg) => bg.iter().all(|v| v.is_finite()),
+        };
+        for px in px.chunks_mut(16) {
+            if finite && px.iter().fold(255, |all, p| all & p[3]) == 255 {
+                continue;
+            }
+            let mut float = [[0.0; 4]; 16];
+            for (f, p) in float.iter_mut().zip(px.iter()) {
+                *f = expand_u8(*p);
+            }
+            self.write(&float[..px.len()], px.as_flattened_mut());
+        }
+    }
+}
+
+/// Each pixel's bytes from `f`. Four pixels at a time, so their sixteen values are computed and
+/// packed together.
+#[inline(always)]
+fn pack(px: &[Px], out: &mut [u8], f: impl Fn(&Px) -> [u32; 4]) {
+    let (blocks, rest) = px.as_chunks::<4>();
+    let (block_bytes, rest_bytes) = out.split_at_mut(blocks.len() * 16);
+    for (o, block) in block_bytes.as_chunks_mut::<16>().0.iter_mut().zip(blocks) {
+        let values = [f(&block[0]), f(&block[1]), f(&block[2]), f(&block[3])];
+        for (o, v) in o.iter_mut().zip(values.as_flattened()) {
+            *o = *v as u8;
+        }
+    }
+    for (o, p) in rest_bytes.as_chunks_mut::<4>().0.iter_mut().zip(rest) {
+        *o = f(p).map(|v| v as u8);
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -375,10 +441,7 @@ impl Image {
     }
     /// Straight-alpha 8-bit RGBA (sRGB-encoded values as stored).
     pub fn to_rgba8(&self) -> Vec<u8> {
-        self.bytes(|p| {
-            let inv = if p[3] > 0.0 { 1.0 / p[3] } else { 0.0 };
-            [byte(p[0] * inv), byte(p[1] * inv), byte(p[2] * inv), byte(p[3])]
-        })
+        self.packed(Pack::Straight)
     }
     /// Dimensions and straight-alpha bytes sampled from the origin at an integer stride
     /// chosen to fit the longer side within `max_px` (at least one).
@@ -410,10 +473,7 @@ impl Image {
     }
     /// Composite over an opaque background colour and return opaque 8-bit RGBA.
     pub fn to_rgba8_over(&self, bg: [f32; 3]) -> Vec<u8> {
-        self.bytes(|p| {
-            let k = 1.0 - p[3].clamp(0.0, 1.0);
-            [byte(p[0] + bg[0] * k), byte(p[1] + bg[1] * k), byte(p[2] + bg[2] * k), 255]
-        })
+        self.packed(Pack::Over(bg))
     }
     /// [`Image::to_rgba8_over`] with the colour dithered ([`dither_u8`]).
     pub fn to_rgba8_over_dithered(&self, bg: [f32; 3]) -> Vec<u8> {
@@ -425,24 +485,11 @@ impl Image {
             o[3] = 255;
         })
     }
-    /// 8-bit RGBA with each pixel's bytes from `f`, row-parallel. Four pixels at a time, so their
-    /// sixteen values are computed and packed together.
-    fn bytes(&self, f: impl Fn(&Px) -> [u32; 4] + Sync) -> Vec<u8> {
+    /// 8-bit RGBA, row-parallel.
+    pub fn packed(&self, to: Pack) -> Vec<u8> {
         let mut out = vec![0u8; self.data.len() * 4];
         let w = self.width.max(1) as usize;
-        out.par_chunks_mut(w * 4).zip(self.data.par_chunks(w)).for_each(|(o, row)| {
-            let (blocks, rest) = row.as_chunks::<4>();
-            let (block_bytes, rest_bytes) = o.split_at_mut(blocks.len() * 16);
-            for (o, block) in block_bytes.as_chunks_mut::<16>().0.iter_mut().zip(blocks) {
-                let values = [f(&block[0]), f(&block[1]), f(&block[2]), f(&block[3])];
-                for (o, v) in o.iter_mut().zip(values.as_flattened()) {
-                    *o = *v as u8;
-                }
-            }
-            for (o, p) in rest_bytes.as_chunks_mut::<4>().0.iter_mut().zip(rest) {
-                *o = f(p).map(|v| v as u8);
-            }
-        });
+        out.par_chunks_mut(w * 4).zip(self.data.par_chunks(w)).for_each(|(o, row)| to.write(row, o));
         out
     }
     /// 8-bit RGBA with each pixel written by `f` (given its x and y), row-parallel.

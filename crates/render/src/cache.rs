@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use effectcraft_effects::Buf;
 use effectcraft_keyframe::Value;
 use effectcraft_project::{FootageKind, ItemKind, Layer, LayerSource, Node, PropGroup};
+use effectcraft_raster::Bytes;
 
 use crate::disk_cache::{EntryFiles, SharedVirtualFileId, VirtualFileId, layer_disk_key};
 use crate::eval::EvalCtx;
@@ -67,6 +68,8 @@ struct Entry {
     cost_us: u64,
     /// Asked for again since it was kept.
     reused: bool,
+    /// Its pixels in bytes, once somebody asked ([`LayerCache::bytes_of`]).
+    whole: Option<Option<Arc<Bytes>>>,
 }
 
 struct Inner {
@@ -292,6 +295,47 @@ impl LayerCache {
             }
         }
         g.evict_unused();
+    }
+
+    /// The pixels of `buf`, kept under `key`, in bytes. `None` for a buffer nobody asked for again
+    /// (it would take as long to make them as they save), and one that bytes don't hold.
+    pub(crate) fn bytes_of(&self, key: u64, buf: &Arc<Buf>) -> Option<Arc<Bytes>> {
+        {
+            let mut g = self.inner.lock().ok()?;
+            let e = g.map.get_mut(&key).filter(|e| Arc::ptr_eq(&e.buf, buf))?;
+            if let Some(whole) = &e.whole {
+                return whole.clone();
+            }
+            if !e.reused {
+                return None;
+            }
+            // (one render makes them; others meanwhile do without)
+            e.whole = Some(None);
+        }
+        let whole = Arc::new(Bytes::new(&buf.img)?);
+        let size = whole.size();
+        {
+            let mut g = self.inner.lock().ok()?;
+            let g = &mut *g;
+            let e = g.map.get_mut(&key).filter(|e| Arc::ptr_eq(&e.buf, buf))?;
+            // (the entry may have left and come back meanwhile, and got them from another render)
+            if let Some(Some(whole)) = &e.whole {
+                return Some(whole.clone());
+            }
+            e.whole = Some(Some(whole.clone()));
+            e.bytes = e.bytes.saturating_add(size);
+            g.bytes = g.bytes.saturating_add(size);
+            if !e.reused {
+                g.unused = g.unused.saturating_add(size);
+                g.evict_unused();
+            }
+            if g.bytes > g.budget {
+                let target = g.budget / 4 * 3;
+                g.evict_to(target);
+            }
+        }
+        crate::memory::Accountant::global().note_growth(size);
+        Some(whole)
     }
 
     /// Whether a buffer of `pixels` pixels is small enough to be kept.
@@ -547,7 +591,7 @@ impl LayerCache {
                 g.evict(victim);
             }
         }
-        g.put(key, Entry { buf: buf.clone(), files: files.clone(), bytes, last_use: now, used: crate::memory::tick(), cost_us, reused: false });
+        g.put(key, Entry { buf: buf.clone(), files: files.clone(), bytes, last_use: now, used: crate::memory::tick(), cost_us, reused: false, whole: None });
         g.evict_unused();
         if g.bytes > g.budget {
             // Evict least-recently used entries down to 3/4 of the budget.
@@ -1316,6 +1360,24 @@ mod shared_insert_tests {
     use super::LayerCache;
     use effectcraft_effects::Buf;
     use effectcraft_raster::Image;
+
+    /// Bytes are made for a picture that is used again, are counted, and leave with it.
+    #[test]
+    fn pictures_used_again_are_kept_in_bytes_too() {
+        let cache = LayerCache::new(1 << 20);
+        let mut img = Image::new(40, 4);
+        img.set(3, 2, [0.2, 0.4, 0.0, 1.0]);
+        let buf = Arc::new(Buf { img, offset: [0.0; 2], scale: 1.0 });
+        cache.insert(7, buf.clone(), Default::default());
+        assert!(cache.bytes_of(7, &buf).is_none(), "nobody asked for it again");
+        let before = cache.stats().bytes;
+        cache.get(7);
+        assert!(cache.bytes_of(7, &Arc::new((*buf).clone())).is_none(), "another picture");
+        let bytes = cache.bytes_of(7, &buf).expect("it holds whole steps");
+        assert_eq!(cache.stats().bytes, before + bytes.size());
+        cache.set_budget(0);
+        assert_eq!(cache.stats().bytes, 0);
+    }
 
     #[test]
     fn a_repeated_layer_scan_over_budget_keeps_reusable_pixels() {
