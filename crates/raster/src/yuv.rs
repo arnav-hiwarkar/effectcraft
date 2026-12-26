@@ -1,6 +1,8 @@
 //! BT.709 limited-range 4:2:0, the input of the H.264, HEVC, AV1 and VP9 exports. Shared by the
 //! export and by the GPU compositor's tests, which hold its kernel to these functions.
 
+pub mod surface;
+
 use rayon::prelude::*;
 
 /// `v / 255` for every 8-bit `v` (the same values as dividing).
