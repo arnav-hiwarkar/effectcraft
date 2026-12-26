@@ -102,6 +102,68 @@ fn imported_proxy_keeps_every_sample_and_a_profile_change_reencodes() {
 }
 
 #[test]
+fn full_chroma_trims_preserve_promoted_alpha_and_xq_samples_at_odd_sizes() {
+    use ProResProfile::{Hq, P4444, P4444Xq};
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("cut.mov");
+    let path = dest.to_str().unwrap();
+    let settings = RenderSettings::default();
+    let (mut source, id) = crate::support::project(None);
+    source.settings.bit_depth = BitDepth::Bpc32;
+    let comp = source.comp_mut(id).unwrap();
+    comp.width += 1;
+    comp.height += 1;
+    comp.layers[0].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(50.05);
+    for (profile, channels) in [(Hq, Channels::Rgba), (P4444Xq, Channels::Rgba), (P4444, Channels::Rgb)] {
+        let pool = MediaPool::new();
+        let output = OutputModule { channels, prores_profile: profile, ..proxy() };
+        let capture = job(&source, id, &pool, &settings, &output, "source.mov");
+        let clip = block_on(ProResIntermediate::render(capture, 1 << 20, &mut |_| true)).unwrap();
+        let original = clip.bytes();
+        let movie = craft_media::isobmff::open(original.as_ref()).unwrap();
+        let (mut p, cid, _) = import(&pool, &clip, "clip.mov");
+        p.settings = source.settings.clone();
+        let comp = p.comp_mut(cid).unwrap();
+        comp.work_area = (comp.frame_rate.tick_of(4), comp.frame_rate.tick_of(7));
+        let cut = job(&p, cid, &pool, &settings, &output, path);
+        let report = block_on(clip.export(&cut, &mut |_| true)).unwrap();
+        assert!(report.timing.encoder.contains("remuxed original samples"), "{:?}", report.timing);
+        assert!(report.timing.encoder.contains(output.effective_prores_profile().label()));
+        let bytes = std::fs::read(&dest).unwrap();
+        let delivered = craft_media::isobmff::open(bytes.as_slice()).unwrap();
+        assert_eq!(delivered.tracks[0].entries, movie.tracks[0].entries);
+        assert_eq!(delivered.tracks[0].samples.len(), 3);
+        for (i, src) in (4..7).enumerate() {
+            assert_eq!(delivered.read_sample(bytes.as_slice(), 0, i).unwrap(), movie.read_sample(original.as_ref(), 0, src).unwrap());
+        }
+        let frame = craft_video::prores::decode_frame(&delivered.read_sample(bytes.as_slice(), 0, 2).unwrap()).unwrap();
+        assert_eq!(frame.cb.len(), frame.y.len());
+        assert_eq!(frame.alpha.is_some(), channels == Channels::Rgba);
+        if let Some(alpha) = frame.alpha {
+            assert!(alpha.iter().min() < alpha.iter().max());
+        }
+    }
+}
+
+#[test]
+fn a_matte_or_premultiplied_capture_cannot_bypass_import_interpretation() {
+    use effectcraft_export::render_queue::AlphaMode;
+
+    for (channels, alpha_mode) in [(Channels::Alpha, AlphaMode::Straight), (Channels::Rgba, AlphaMode::Premultiplied)] {
+        let pool = MediaPool::new();
+        let settings = RenderSettings::default();
+        let output = OutputModule { channels, alpha_mode, prores_profile: ProResProfile::P4444, ..proxy() };
+        let clip = make(&pool, &output);
+        let (p, id, _) = import(&pool, &clip, "clip.mov");
+        let mut j = job(&p, id, &pool, &settings, &output, "deliver.mov");
+        j.sink = Some(&|_, _| {});
+        let report = block_on(clip.export(&j, &mut |_| true)).unwrap();
+        assert!(!report.timing.encoder.contains("passthrough"));
+    }
+}
+
+#[test]
 fn one_changed_parameter_always_defeats_passthrough() {
     let pool = MediaPool::new();
     let settings = RenderSettings::default();
@@ -370,4 +432,30 @@ fn straight_cuts_follow_timeline_order_even_when_the_output_has_the_original_len
     }
     assert!(run(&p).contains("original MOV bytes"));
     assert_eq!(std::fs::read(path).unwrap(), original.as_ref());
+}
+
+#[test]
+fn replacing_registered_bytes_requires_a_fresh_native_interpretation() {
+    use effectcraft_render::FootageSource;
+
+    let pool = MediaPool::new();
+    let output = proxy();
+    let clip = make(&pool, &output);
+    let (p, id, item) = import(&pool, &clip, "same.mov");
+    let ItemKind::Footage(f) = &p.item(item).unwrap().kind else { panic!("expected footage") };
+    assert!(pool.matches_movie(item, f, &clip.bytes()));
+
+    // Same path and codec, but a different duration. The old interpretation
+    // must not vouch for these new bytes even when their Arc is shared.
+    let settings = RenderSettings { time_span: TimeSpan::Custom { start: Tick::ZERO, end: f.frame_rate.tick_of(3) }, ..Default::default() };
+    let j = job(&p, id, &pool, &settings, &output, "short.mov");
+    let short = block_on(ProResIntermediate::render(j, 1 << 20, &mut |_| true)).unwrap();
+    pool.add_bytes(&f.path, short.bytes());
+    assert!(!pool.matches_movie(item, f, &short.bytes()));
+    let native = effectcraft_media::probe_bytes(&f.path, short.bytes()).unwrap();
+    assert!(pool.matches_movie(item, &native, &short.bytes()));
+    assert!(!pool.matches_movie(item, f, &clip.bytes()));
+    // A byte-identical independent allocation is also a valid match.
+    let copy: Arc<[u8]> = short.bytes().to_vec().into();
+    assert!(pool.matches_movie(item, &native, &copy));
 }
