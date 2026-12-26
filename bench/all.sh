@@ -2,7 +2,7 @@
 # One part of the measurements: exports with each build or allocator interleaved, or profiles.
 D=$(dirname "$0"); mkdir -p $BENCH/proj $BENCH/out; L=/usr/lib/x86_64-linux-gnu
 R="timeout 900 python3 $D/run.py"
-[ -e $BENCH/cli-base ] || cp $BENCH/cli-skip $BENCH/cli-base
+[ -e $BENCH/cli-base ] || cp $BENCH/cli-all $BENCH/cli-base
 python3 $D/gen.py $BENCH/cli-base
 case $1 in
 profile)
@@ -38,8 +38,8 @@ head-*)
   for rep in 1 2 3; do for f in h264 prores png; do for b in base all h264; do $R $b cli-$b ${1#head-} $f; done; done; done;;
 grade-*)
   for rep in 1 2 3 4 5; do for f in png h264; do for b in fast grade; do $R $b cli-$b ${1#grade-} $f; done; done; done;;
-flat-*)
-  for rep in 1 2 3 4 5; do for f in png h264; do for b in skip flat; do $R $b cli-$b ${1#flat-} $f; done; done; done;;
+dirty16-*)
+  for rep in 1 2 3 4 5; do for f in png h264; do for b in all dirty16; do $R $b cli-$b ${1#dirty16-} $f; done; done; done;;
 touch-*)
   for rep in 1 2 3 4 5; do for f in png h264; do for b in fast touch; do $R $b cli-$b ${1#touch-} $f; done; done; done;;
 now-*)
