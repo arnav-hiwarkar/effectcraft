@@ -935,7 +935,8 @@ impl<'a> Cx<'a> {
             loaded_frames: self.repeat_loaded.load(std::sync::atomic::Ordering::Relaxed),
             first_miss: self.repeat_miss.get().copied(),
         });
-        let packet_replay = self.replay_plan.get().filter(|_| self.job.output.format == OutputFormat::Hevc).map(|&planned_frames| PacketReplay {
+        let movie_replay = matches!(self.job.output.format, OutputFormat::Hevc | OutputFormat::ProRes);
+        let packet_replay = self.replay_plan.get().filter(|_| movie_replay).map(|&planned_frames| PacketReplay {
             planned_frames,
             muxed_frames: self.replay_written.load(std::sync::atomic::Ordering::Relaxed),
             first_miss: self.replay_miss.get().copied(),
@@ -2378,12 +2379,15 @@ impl<'a> Cx<'a> {
     /// Keep this experiment to generated 2D artwork. In particular no file reads to repeat or
     /// attribute to another frame, temporal effects, shutter samples or expression evaluation.
     fn gop_hold_source(&self, comp: &Comp) -> bool {
+        self.project.settings.bit_depth == BitDepth::Bpc8 && self.generated_hold_source(comp)
+    }
+
+    fn generated_hold_source(&self, comp: &Comp) -> bool {
         use effectcraft_project::{AutoOrient, FrameBlend, GroupKind, ItemKind, LayerSource, Node};
         // (the caller checks that the CPU draws: an attached GPU does not matter)
         self.job.options.hardware.is_none()
             && self.job.options.strict_footage
             && self.frame_times.is_none()
-            && self.project.settings.bit_depth == BitDepth::Bpc8
             && !self.job.output.crop.enabled
             && self.project.item(self.job.comp).is_some_and(|item| item.proxy.is_none())
             && comp.layers.iter().all(|layer| {

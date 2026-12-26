@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use effectcraft_project::render_queue::ReplayMiss;
+use effectcraft_project::render_queue::{OutputFormat, ReplayMiss};
 use effectcraft_render::memory::MemoryHolder;
 
 use super::Packet;
@@ -47,6 +47,7 @@ struct Seed {
 /// Count *all* fresh packets, including unretained intros and gaps, to keep
 /// offsets in the planner's coordinate system.
 struct Dictionary {
+    accepts: fn(&Packet, usize) -> bool,
     // Fresh start and last destination. Packet slots stay stable even
     // after their payloads have been released.
     sources: Vec<(usize, u64)>,
@@ -68,13 +69,22 @@ enum Refusal {
 
 impl PeriodPackets {
     pub(super) fn new(job: &crate::Cx<'_>, comp: &effectcraft_project::Comp, total: u64, keyint: u32, splice: bool) -> Option<Self> {
+        let master = job.output.format == OutputFormat::ProRes;
+        if master && (keyint != 1 || !period::master_candidate(job, comp, total)) {
+            return None;
+        }
         let budget = job.options.cache_budget;
         let bytes = budget.unwrap_or(MAX_SEED_BYTES).min(MAX_SEED_BYTES);
         let claim = Claim::new(bytes)?;
         let reservation = Reservation::admit(bytes, budget)?;
-        let mut hits = period::plan(job, comp, total, keyint, splice, bytes)?;
+        let mut hits = if master { period::master_hits(job, comp, total, bytes)? } else { period::plan(job, comp, total, keyint, splice, bytes)? };
         let remaining = bytes.checked_sub(hits.capacity().checked_mul(size_of::<Hit>())?)?;
-        let dictionary = Dictionary::new(&hits, keyint as usize, remaining)?;
+        let mut dictionary = Dictionary::new(&hits, keyint as usize, remaining)?;
+        if master {
+            // write_video has already checked every ProRes header against
+            // the output module. The first batch may contain several samples.
+            dictionary.accepts = |p, ordinal| ordinal == 0 && super::independent_sample(std::slice::from_ref(p)) && !p.data.is_empty();
+        }
         job.plan_replay(u64::try_from(hits.len()).ok()?.checked_mul(u64::from(keyint))?);
         hits.reverse();
         let seed = Seed { hits, dictionary, _reservation: reservation, _claim: claim };
@@ -97,11 +107,11 @@ impl PeriodPackets {
             Ok(()) => {}
             Err(Refusal::Overflow) => {
                 let _ = job.replay_miss.set(ReplayMiss::Storage);
-                log::debug!(target: "effectcraft_export", "HEVC group exceeded replay storage, encoding its repeats fresh");
+                log::debug!(target: "effectcraft_export", "Movie samples exceeded replay storage, encoding their repeats fresh");
             }
             Err(Refusal::Invalid) => {
                 let _ = job.replay_miss.set(ReplayMiss::Capture);
-                log::debug!(target: "effectcraft_export", "Abandoned HEVC replay after a packet refusal");
+                log::debug!(target: "effectcraft_export", "Abandoned movie replay after a packet refusal");
                 self.seed = None;
             }
         }
@@ -167,7 +177,7 @@ impl Dictionary {
         let mut packets = Vec::new();
         packets.try_reserve_exact(frames).ok()?;
         let remaining = room.checked_sub(packets.capacity().checked_mul(size_of::<Packet>())?)?;
-        Some(Self { sources, retired: None, keyint, fresh: 0, bypass: 0, remaining, packets })
+        Some(Self { accepts: closed_sample, sources, retired: None, keyint, fresh: 0, bypass: 0, remaining, packets })
     }
 
     // The caller borrows the group until muxing finishes. Only the next
@@ -226,14 +236,14 @@ impl Dictionary {
         for packet in packets {
             if self.bypass != 0 {
                 let ordinal = (self.keyint - self.bypass % self.keyint) % self.keyint;
-                if !closed_sample(packet, ordinal) {
+                if !(self.accepts)(packet, ordinal) {
                     return Err(Refusal::Invalid);
                 }
                 self.bypass -= 1;
                 continue;
             }
             let ordinal = self.fresh % self.keyint;
-            if !closed_sample(packet, ordinal) {
+            if !(self.accepts)(packet, ordinal) {
                 return Err(Refusal::Invalid);
             }
             let source = self.fresh - ordinal;

@@ -12,7 +12,7 @@ const MAX_FRAMES: u64 = 4096;
 const MAX_SEED: u64 = 256;
 const MAX_LAYERS: usize = 8;
 
-fn transform_input(p: &Property, pos: &Property) -> bool {
+fn transform_input(p: &Property, pos: &Property, opacity: Option<&Property>) -> bool {
     if p.expr.is_some() {
         return false;
     }
@@ -20,6 +20,11 @@ fn transform_input(p: &Property, pos: &Property) -> bool {
         return matches!(p.value, Value::Vec3(_))
             && p.keys.len() <= MAX_FRAMES as usize
             && p.keys.iter().all(|k| !k.muted && matches!(k.value, Value::Vec3(_)));
+    }
+    if opacity.is_some_and(|alpha| std::ptr::eq(p, alpha)) {
+        return matches!(p.value, Value::Scalar(_))
+            && p.keys.len() <= MAX_FRAMES as usize
+            && p.keys.iter().all(|k| !k.muted && matches!(k.value, Value::Scalar(_)));
     }
     if p.is_animated() {
         return false;
@@ -34,10 +39,11 @@ fn transform_input(p: &Property, pos: &Property) -> bool {
 
 /// Accept only the plain groups of a newly built solid. In particular no styles, remap,
 /// Essential Properties, separated dimensions or alternate animated property with the same id.
-fn position(layer: &Layer) -> Option<&Property> {
+fn position(layer: &Layer, allow_opacity: bool) -> Option<&Property> {
     let tr = layer.transform()?;
     let pos = tr.get("position")?;
-    if !matches!(layer.props.kind, GroupKind::Plain) || layer.props.children.len() > 4 || tr.get("opacity").is_none() {
+    let opacity = tr.get("opacity")?;
+    if !matches!(layer.props.kind, GroupKind::Plain) || layer.props.children.len() > 4 {
         return None;
     }
     for node in &layer.props.children {
@@ -48,7 +54,11 @@ fn position(layer: &Layer) -> Option<&Property> {
         let plain = match g.match_id.as_str() {
             "masks" | "effects" => g.children.is_empty(),
             "materialOptions" => g.children.len() <= 9 && g.children.iter().all(|n| n.as_prop().is_some_and(|p| p.expr.is_none() && !p.is_animated())),
-            "transform" => std::ptr::eq(g, tr) && g.children.len() <= 8 && g.children.iter().all(|n| n.as_prop().is_some_and(|p| transform_input(p, pos))),
+            "transform" => {
+                std::ptr::eq(g, tr)
+                    && g.children.len() <= 8
+                    && g.children.iter().all(|n| n.as_prop().is_some_and(|p| transform_input(p, pos, allow_opacity.then_some(opacity))))
+            }
             _ => false,
         };
         if !plain {
@@ -126,7 +136,7 @@ fn eligible_interval(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32) -> Opti
         || comp.renderer != Renderer::Classic3D
         || comp.essential.is_some()
         || !(1..=MAX_LAYERS).contains(&comp.layers.len())
-        || !comp.layers.iter().all(|layer| solid(job, layer) && position(layer).is_some())
+        || !comp.layers.iter().all(|layer| solid(job, layer) && position(layer, false).is_some())
         || !job.gop_hold_source(comp)
     {
         return None;
@@ -222,51 +232,100 @@ pub(crate) fn plan(job: &Cx<'_>, comp: &Comp, total: u64, keyint: u32, splice: b
     let Some(k) = eligible_interval(job, comp, total, keyint) else {
         return if splice { certified_runs(job, comp, total, keyint, room) } else { None };
     };
-    let mut hits = storage::<Hit>((total / k) as usize, &mut room)?;
     if splice {
-        // Compare entire groups, frame-major then layer-major, including inactive layers.
-        // Append a candidate after the dictionary. Only a miss advances the window.
-        let layers = comp.layers.len();
-        let width = (k as usize).checked_mul(layers)?;
-        // The proof window can wrap independently of the packet dictionary.
-        // A hit recorded before eviction must still name the original fresh
-        // mux offset. Replaying a group neither advances nor refreshes a slot.
-        let slots = (MAX_SEED / k) as usize;
-        let mut sources = storage::<usize>(slots, &mut room)?;
-        let mut inputs = storage::<Sample>((slots + 1).checked_mul(width)?, &mut room)?;
-        let mut fresh = 0;
-        for group in 0..total / k {
-            let at = group * k;
-            let start = inputs.len();
-            for i in at..at + k {
-                if !running(job) {
-                    return None;
-                }
-                for layer in &comp.layers {
-                    inputs.push(sample(job, comp, layer, i)?);
-                }
-            }
-            let (dictionary, candidate) = inputs.split_at(start);
-            if let Some(slot) = dictionary.chunks_exact(width).position(|prior| prior == candidate) {
-                hits.push(Hit { at, source: sources[slot], captured: fresh });
-                inputs.truncate(start);
-                continue;
-            }
-            if sources.len() == slots {
-                let slot = (fresh / k as usize) % slots;
-                sources[slot] = fresh;
-                inputs.copy_within(start.., slot * width);
-                inputs.truncate(start);
-            } else {
-                sources.push(fresh);
-            }
-            fresh += k as usize;
+        return splice_hits(job, comp, total, k, room, |layer, i| sample(job, comp, layer, i));
+    }
+    let mut hits = storage::<Hit>((total / k) as usize, &mut room)?;
+    let period = seed_frames(job, comp, total, k, Unit::Gop, &mut room)?;
+    for at in (period..total).step_by(k as usize) {
+        hits.push(Hit { at, source: (at % period) as usize, captured: period as usize });
+    }
+    (running(job) && !hits.is_empty()).then_some(hits)
+}
+
+/// Unlike the 8-bit GOP proof, a solid master may animate opacity. Compare
+/// its actual scalar bits alongside position and visibility before packing.
+/// Depth and alpha interpretation stay fixed for the entire MOV.
+pub(crate) fn master_candidate(job: &Cx<'_>, comp: &Comp, total: u64) -> bool {
+    if !(3..=MAX_FRAMES).contains(&total)
+        || !job.comp().is_some_and(|c| std::ptr::eq(c, comp))
+        || job.settings.frame_count(comp) != total
+        || job.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu)
+        || comp.renderer != Renderer::Classic3D
+        || comp.essential.is_some()
+        || !(1..=MAX_LAYERS).contains(&comp.layers.len())
+        || !comp.layers.iter().all(|layer| solid(job, layer) && position(layer, true).is_some())
+        || !job.generated_hold_source(comp)
+    {
+        return false;
+    }
+    comp.layers.iter().any(|layer| layer.props.any_prop(&mut |p| p.is_animated()) || layer.in_point > effectcraft_time::Tick::ZERO || layer.out_point < comp.duration)
+}
+
+pub(crate) fn master_hits(job: &Cx<'_>, comp: &Comp, total: u64, room: usize) -> Option<Vec<Hit>> {
+    let started = web_time::Instant::now();
+    let hits = splice_hits(job, comp, total, 1, room, |layer, i| {
+        if started.elapsed() >= std::time::Duration::from_millis(50) {
+            return None;
         }
-    } else {
-        let period = seed_frames(job, comp, total, k, Unit::Gop, &mut room)?;
-        for at in (period..total).step_by(k as usize) {
-            hits.push(Hit { at, source: (at % period) as usize, captured: period as usize });
+        let FrameSample::Progressive(t) = job.settings.sample(comp, i) else { return None };
+        let ctx = EvalCtx::new(&job.project, job.job.comp, comp, t);
+        let tr = layer.transform()?;
+        let Value::Vec3(pos) = ctx.value(layer, tr.get("position")?) else { return None };
+        let Value::Scalar(alpha) = ctx.value(layer, tr.get("opacity")?) else { return None };
+        (alpha.is_finite() && pos.iter().all(|x| x.is_finite())).then(|| (layer.is_active_at(t), pos.map(f64::to_bits), alpha.to_bits()))
+    })?;
+    // Ordinary adjacent holds already share a packet. Avoid splitting the
+    // render window for a handful of hits or for a single static picture.
+    (hits.len() * 2 >= total as usize && hits.iter().any(|h| h.source + 1 < h.captured)).then_some(hits)
+}
+
+fn splice_hits<T: Copy + PartialEq>(
+    job: &Cx<'_>,
+    comp: &Comp,
+    total: u64,
+    k: u64,
+    mut room: usize,
+    read: impl Fn(&Layer, u64) -> Option<T>,
+) -> Option<Vec<Hit>> {
+    let mut hits = storage::<Hit>((total / k) as usize, &mut room)?;
+    // Compare entire groups, frame-major then layer-major, including inactive layers.
+    // Append a candidate after the dictionary. Only a miss advances the window.
+    let layers = comp.layers.len();
+    let width = (k as usize).checked_mul(layers)?;
+    // The proof window can wrap independently of the packet dictionary.
+    // A hit recorded before eviction must still name the original fresh
+    // mux offset. Replaying a group neither advances nor refreshes a slot.
+    let slots = (MAX_SEED / k) as usize;
+    let mut sources = storage::<usize>(slots, &mut room)?;
+    let mut inputs = storage::<T>((slots + 1).checked_mul(width)?, &mut room)?;
+    let mut fresh = 0;
+    for group in 0..total / k {
+        let at = group * k;
+        let start = inputs.len();
+        for i in at..at + k {
+            if !running(job) {
+                return None;
+            }
+            for layer in &comp.layers {
+                inputs.push(read(layer, i)?);
+            }
         }
+        let (dictionary, candidate) = inputs.split_at(start);
+        if let Some(slot) = dictionary.chunks_exact(width).position(|prior| prior == candidate) {
+            hits.push(Hit { at, source: sources[slot], captured: fresh });
+            inputs.truncate(start);
+            continue;
+        }
+        if sources.len() == slots {
+            let slot = (fresh / k as usize) % slots;
+            sources[slot] = fresh;
+            inputs.copy_within(start.., slot * width);
+            inputs.truncate(start);
+        } else {
+            sources.push(fresh);
+        }
+        fresh += k as usize;
     }
     (running(job) && !hits.is_empty()).then_some(hits)
 }
