@@ -161,7 +161,7 @@ impl Input {
             && (to.codes != Codes420::Ten || depth == BitDepth::Bpc8)
         {
             let from_float = Yuv420 { dither: depth != BitDepth::Bpc8, ..to };
-            if let Some(frame) = from_float.over_pairs_fitted(img, comp.background, w, h) {
+            if let Some(frame) = from_float.over_movie_fitted(img, comp.background, w, h) {
                 return Pixels::Yuv420(to, frame);
             }
         }
@@ -293,7 +293,10 @@ impl crate::pipeline::Picture for Pixels {
     }
 
     fn from_rows(input: Input, rows: &effectcraft_render::ByteRows<'_>, size: (u32, u32)) -> Option<Self> {
-        rows::pack(input, rows, size)
+        match input {
+            Input::Yuv420(to) if to.codes == Codes420::EightMean => rows::pack_mean(to, rows, size),
+            _ => rows::pack(input, rows, size),
+        }
     }
 
     fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, size: (u32, u32), k: u64, history: &mut Self::History) -> Option<Arc<Self>> {
