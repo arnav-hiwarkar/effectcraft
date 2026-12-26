@@ -808,6 +808,34 @@ fn alternating_files_after_reopen(dir: &Path, project: &mut Project, comp: ItemI
         let expected: &[u8] = if matches!(k, 8 | 9) { b"keep" } else { data };
         assert_eq!(std::fs::read(sequence_path(path, k as i64)).unwrap(), expected, "frame {k}");
     }
+
+    // The first envelope fits by itself. The second cannot be retained
+    // beside it. Releasing the set must leave regular reads available.
+    let size = cache.keys(effectcraft_render::disk_cache::Kind::Encoded).into_iter().map(|key| cache.encoded_bytes(key).unwrap()).max().unwrap();
+    let mut replacement = Job {
+        settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+        options: JobOptions { strict_footage: true, kept: Some(&cache), cache_budget: Some(size as usize), ..Default::default() },
+        ..job
+    };
+    let before = cache.stats().hits;
+    assert_eq!(export(&replacement, &mut |_| true).unwrap().timing.reused_frames, FRAMES);
+    assert!(cache.stats().hits - before > 2, "the aggregate budget must force ordinary reads");
+    for (k, data) in cold.iter().enumerate() {
+        assert_eq!(&std::fs::read(sequence_path(path, k as i64)).unwrap(), data);
+    }
+
+    // A purge at the last callback must still protect an existing output.
+    replacement.options.cache_budget = None;
+    let marker = sequence_path(path, 1);
+    std::fs::write(&marker, b"previous export").unwrap();
+    let result = export(&replacement, &mut |progress| {
+        if progress.done == FRAMES {
+            let _ = cache.clear();
+        }
+        true
+    });
+    assert!(result.unwrap_err().to_string().contains("source changed while replaying"));
+    assert_eq!(std::fs::read(marker).unwrap(), b"previous export");
 }
 
 #[test]

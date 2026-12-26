@@ -78,6 +78,14 @@ writes. The earlier-export count stays separate. Compare both a recurring
 scene and continuous motion. Each new address can cost an extra key walk and
 source checks, and replay still pays for disk reads and destination writes.
 
+On a fully warm CPU sequence the same switch also recognizes two to eight
+distinct files when the number of runs is at least ten times the number of
+files. Every position must name a complete file. The planner checks each
+distinct header once and the reader loads each file on its first use. The
+set shares a 64 MiB limit and respects smaller job budgets. Each batch
+rechecks the original source snapshots of the files it uses. If the set
+does not fit, ordinary cache reads resume. Destination files stay independent.
+
 ## Image sequence controls
 
 Use `EFFECTCRAFT_PNG_CYCLE=1` to isolate PNG8 cycles. The proof checks every requested
@@ -97,7 +105,8 @@ changed last frame. Compare `matte covered`, `matte footage` and `matte title` f
 moving color over an opaque solid, a decoded generated PNG and text. Each uses the
 CPU compositor and a fresh disk cache. The reported export time excludes setup and
 the final cache flush. Check whole-process time as well as file identity.
-### Reading repeat receipts
+
+## Reading repeat receipts
 
 In `effectcraft-cli render --json`, read `rendered[].timing` for the first output.
 In a queue reply, read `items[].last_outputs[].receipt.timing` for each successful
