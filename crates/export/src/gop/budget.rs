@@ -51,6 +51,14 @@ impl Queued {
         self.bytes >= WATERMARK
     }
 
+    /// Read only while holding Growth. Other queues can drain, but cannot grow
+    /// until this pass has transferred its packet charges.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn remaining(&self, _growth: &Growth) -> usize {
+        let queued = self.shared.map_or(self.bytes, |shared| shared.usage().queued);
+        WATERMARK.saturating_sub(queued) as usize
+    }
+
     /// Claim the remaining space before scheduling optional pictures. Packet sizes are not
     /// known until after encode, when it is too late to discard an advanced encoder's output.
     /// Even under contention the caller always produces the next picture due.
