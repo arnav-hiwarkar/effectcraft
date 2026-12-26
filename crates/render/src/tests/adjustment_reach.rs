@@ -51,6 +51,64 @@ fn one_unbounded_step_in_the_middle_requires_the_full_backdrop() {
 }
 
 #[test]
+fn fitted_providers_keep_their_coordinates_when_only_the_adjustment_input_shrinks() {
+    let (mut p, cid, mut comp) = setup();
+    let mut provider = solid(&mut p, &comp, [0.9, 0.1, 0.2], 73, 45);
+    let edge = build::mask(&mut Ids(&mut p.next_id), "Edge", ShapePath::rect([18.0, 22.0], 37.0, 45.0), MaskMode::Add, [255, 0, 0]);
+    provider.props.sub_mut("masks").unwrap().children.push(edge.into());
+    let source = Value::Layer(Some(provider.id.0));
+    comp.layers.push(provider);
+    let mut base = solid(&mut p, &comp, [1.0; 3], 200, 100);
+    base.switches.adjustment = true;
+    let mask = build::mask(&mut Ids(&mut p.next_id), "Area", ShapePath::rect([98.5, 48.5], 31.0, 19.0), MaskMode::Add, [255, 0, 0]);
+    base.props.sub_mut("masks").unwrap().children.push(mask.into());
+    for (id, key, extra) in [
+        ("ec.channel.setmatte", "takeMatteFromLayer", Some(("stretchMatteToFit", true))),
+        ("ec.channel.setmatte", "takeMatteFromLayer", Some(("stretchMatteToFit", false))),
+        ("ec.channel.combiner", "sourceLayer", Some(("useSecondLayer", true))),
+        ("ec.channel.blend", "blendWithLayer", None),
+        ("ec.channel.calculations", "secondLayer", None),
+        ("ec.channel.compoundarithmetic", "secondSource", None),
+    ] {
+        let mut layer = base.clone();
+        let mut params = vec![(key, source.clone())];
+        if let Some((name, value)) = extra {
+            params.push((name, Value::Bool(value)));
+        }
+        add_effect_200(&mut p, &mut layer, id, &params);
+        add_effect_200(&mut p, &mut layer, "ec.blur.gaussian", &[("blurriness", Value::Scalar(3.0))]);
+        // Without an expression host the property retains its value. Its
+        // expression still forces the renderer to use the full backdrop.
+        let mut full = layer.clone();
+        full.props.prop_mut("effects/#2/blurriness").unwrap().expr = Some(Expression { text: "value".into(), enabled: true });
+        let shifted = Renderer::new(&p, &NoFootage, RenderOpts { roi: Some([3.0, 5.0, 180.0, 90.0]), ..Default::default() });
+        assert!(shifted.adjustment_reach(&shifted.ctx(cid, &comp, Tick::ZERO), &layer).is_none(), "{id}");
+        for scale in [1.0, 0.75] {
+            let r = Renderer::new(&p, &NoFootage, RenderOpts { scale, ..Default::default() });
+            let ctx = r.ctx(cid, &comp, Tick::ZERO);
+            let size = ((200.0 * scale) as u32, (100.0 * scale) as u32);
+            let input = crate::Image::filled(size.0, size.1, [0.12, 0.3, 0.5, 0.8]);
+            let draw = |l| {
+                let mut canvas = input.clone();
+                crate::layers::ADJUSTMENT_INPUT.set(None);
+                r.draw_layer(&ctx, l, &mut canvas, false);
+                (canvas, crate::layers::ADJUSTMENT_INPUT.get().unwrap())
+            };
+            let (expected, whole) = draw(&full);
+            let (actual, small) = draw(&layer);
+            assert_eq!(whole, size);
+            assert!(small.0 < whole.0 && small.1 < whole.1, "{id} at {scale}");
+            assert!(expected.data != input.data, "{id} at {scale} did no work");
+            assert!(actual.data == expected.data, "{id} at {scale} with {extra:?}");
+        }
+    }
+    let mut channels = base;
+    add_effect_200(&mut p, &mut channels, "ec.channel.setchannels", &[("sourceLayer1", source)]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    assert_eq!(backdrop(&r, &r.ctx(cid, &comp, Tick::ZERO), &channels), (200, 100));
+}
+
+#[test]
 fn a_running_sum_cannot_change_the_rounding_at_a_key_threshold() {
     let (mut p, cid, comp) = setup();
     for (id, amount, value) in [("ec.blur.gaussian", "blurriness", 14.0), ("ec.blur.fastbox", "radius", 1.5)] {

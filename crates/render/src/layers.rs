@@ -1418,6 +1418,19 @@ impl<'a> Renderer<'a> {
             if cache::pointwise_effect(effect) || effectcraft_effects::audio_fx::is_audio_effect(effect) {
                 return Some(reach);
             }
+            // These read a complete secondary layer through layer_param. The
+            // only backdrop read is the current pixel. With no output offset,
+            // x + 0.5 - (-crop_x) restores the same centre before any scale
+            // or stretch. Keep the real host. Set Channels instead requests
+            // a source rectangle and cannot use this proof.
+            let fitted = matches!(
+                effect.as_str(),
+                "ec.channel.setmatte" | "ec.channel.combiner" | "ec.channel.blend" | "ec.channel.calculations" | "ec.channel.compoundarithmetic"
+            ) && self.out_offset() == (0.0, 0.0);
+            if fitted {
+                conditional = true;
+                return Some(reach);
+            }
             let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
             // Source Composite samples the saved stack input on this same grid.
             // Keep a halo for the bilinear taps, even those with zero weight.
@@ -1430,8 +1443,6 @@ impl<'a> Renderer<'a> {
                 conditional = true;
                 return Some([reach[0].checked_add(1)?, reach[1].checked_add(1)?]);
             }
-            // Use the same live parameter predicates as CPU effect fusion.
-            // One spatial or host-dependent step invalidates the entire crop.
             if crate::pointwise::conditional_adjustment(effect, has_masks).is_some_and(|accept| accept(&params)) {
                 conditional = true;
                 return Some(reach);
