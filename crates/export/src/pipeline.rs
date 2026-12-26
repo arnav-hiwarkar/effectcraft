@@ -655,6 +655,8 @@ pub(crate) struct Cx<'a> {
     pub overflowed: Mutex<Vec<String>>,
     written: Mutex<out::Written>,
     hardware: std::sync::OnceLock<Result<crate::hardware::Receipt, String>>,
+    /// Only a refusal at open precedes all speculative drawing and submission.
+    pub(crate) hardware_open_refused: std::sync::OnceLock<()>,
     // Intra-movie replay has no relationship to the disk cache hit counter.
     repeat_plan: std::sync::OnceLock<u64>,
     repeat_loaded: std::sync::atomic::AtomicU64,
@@ -878,6 +880,7 @@ impl<'a> Cx<'a> {
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
             hardware: Default::default(),
+            hardware_open_refused: Default::default(),
             repeat_plan: Default::default(),
             repeat_loaded: Default::default(),
             repeat_miss: Default::default(),

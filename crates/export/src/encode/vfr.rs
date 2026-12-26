@@ -22,7 +22,7 @@ pub(super) fn plan<'a>(job: &Cx<'a>, setup: &MovieSetup<'_>) -> Option<Holds<'a>
         || job.output.codec.rate_control != RateControlMode::Quality
         || setup.channels != Channels::Rgb
         || setup.external.is_some()
-        || job.options.hardware.is_some()
+        || (job.options.hardware.is_some() && job.hardware_open_refused.get().is_none())
         || job.sink.is_some()
         || job.frame_times.is_some()
         || job.deferred()
