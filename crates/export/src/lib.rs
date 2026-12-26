@@ -600,18 +600,20 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     let _ = cx.png.set(png);
     cx.check_replacement_room(f0, st.total)?;
     let window = admission::admit(cx, comp, st.total);
+    let stream = kept::Stream::new(cx, comp, kept::StreamPlan::independent(st.total), || png.description());
+    let earlier: std::collections::HashMap<u64, kept::Piece> =
+        stream.iter().flat_map(|s| s.pieces()).filter(|p| matches!(p, kept::Piece::Kept { .. })).map(|p| (p.range().start, p)).collect();
     // A certified multi-picture period and the adjacent RGBA slot are mutually
     // exclusive. Otherwise keep the normal per-batch slot and hold behavior.
-    let mut cycle = png_cycle::Cycle::new(cx, comp, st.total);
+    // Preserve the cache's selected files, including when only part of the
+    // sequence is warm. A cold cache can capture the proven repeats.
+    let mut cycle = if earlier.is_empty() && switch::Exact::PngCycle.on() { png_cycle::Cycle::new(cx, comp, st.total) } else { None };
     let matte = if cycle.is_none() { sequence_matte::Matte::new(cx, (w, h), st.total, png) } else { None };
     let mut reuse = if cycle.is_none() { reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames) } else { None };
     let mut held: Option<reuse::HeldFile> = None;
     #[cfg(not(target_arch = "wasm32"))]
     let mut replay = kept::RepeatFile::default();
     let mut previous_single = None;
-    let stream = kept::Stream::new(cx, comp, kept::StreamPlan::independent(st.total), || png.description());
-    let earlier: std::collections::HashMap<u64, kept::Piece> =
-        stream.iter().flat_map(|s| s.pieces()).filter(|p| matches!(p, kept::Piece::Kept { .. })).map(|p| (p.range().start, p)).collect();
     let pictures = pipeline::Held::new();
     let mut bytes = 0u64;
     let mut i = 0;
@@ -621,16 +623,20 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
             if cx.sound()
                 && let Some(files) = seed.as_ref().and_then(png_cycle::Cycle::complete)
             {
-                while i < st.total {
-                    for data in &files {
-                        if cx.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
-                            return Err(ExportError::Cancelled);
-                        }
-                        let path = sequence_path(cx.path, f0 + i as i64);
-                        bytes += cx.timed(pipeline::Stage::Render, || cx.write_frame(&cx.place(&path, data.len() as u64), data))?;
-                        st.advance(1)?;
-                        i += 1;
+                for frame in files.iter().cycle().take((st.total - i) as usize) {
+                    if cx.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
+                        return Err(ExportError::Cancelled);
                     }
+                    let path = sequence_path(cx.path, f0 + i as i64);
+                    bytes += cx.timed(pipeline::Stage::Render, || {
+                        if let (Some(stream), Some(kept), Some(reads)) = (&stream, &cx.kept, frame.reads) {
+                            kept.note(i, reads.clone());
+                            stream.put_file(&[i], frame.data);
+                        }
+                        cx.write_frame(&cx.place(&path, frame.data.len() as u64), frame.data)
+                    })?;
+                    st.advance(1)?;
+                    i += 1;
                 }
                 break;
             }
@@ -694,6 +700,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         let runs = if streamed { ks.iter().map(|k| (None, vec![*k])).collect() } else { cx.timed(pipeline::Stage::Render, || cx.runs(comp, &ks)) };
         let write_all = |run: &[u64], data: &[u8]| -> Result<u64> {
             if let Some(stream) = &stream {
+                if let Some(store) = &cycle {
+                    store.note_reads(cx, run);
+                }
                 stream.put_file(run, data);
             }
             run.iter().map(|k| cx.write_frame(&cx.place(&sequence_path(cx.path, f0 + *k as i64), data.len() as u64), data)).sum()
