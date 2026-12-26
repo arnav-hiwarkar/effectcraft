@@ -63,3 +63,94 @@ late, the receipt includes the complete file with its publication time and
 reports `Deadline`. The job stop flag is polled cooperatively. For a stop
 that waits out a concurrent commit, use `Cancellation::cancel`. No callback
 runs while that commit lock is held.
+
+## Sharing encoder inputs and auditing ranked previews
+
+These are native Rust opt-ins. The ordered and forecast-only entry points keep
+their previous policies. No speed or visual result has been measured.
+
+Use `frontier::export_shared_async` with the same passes as the ordered API
+and a cache byte limit before the time budget. It can carry exact 8-bit
+4:2:0 encoder inputs from a completed preview through later previews and
+delivery. Every movie still has its own continuous encoder, audio, muxer,
+progress and fresh destination. No viewer pixels, public files or earlier
+rate decisions supply pictures. Read `Publication::shared_frames` separately
+from encoded packet hits.
+
+All passes must use one immutable project, composition, sample clock, render
+settings and output module apart from names, paths, H.264 preset and bitrate.
+The source must be empty or pass the restricted generated solid and shape
+proof. No attached accelerator, expression host, external encoder, layer
+cache, persistent packet cache or proxy. Ordinary ordered rendering remains
+available when sharing is ineligible. A missing, oversized or unproven picture
+prevents the entire cache from being read. A later pass never borrows a
+prefix and guesses the rest.
+
+Reserve a slot index for at most 65,536 frames and room for complete plane
+sets within the caller and job limits, the common accountant, one quarter
+of known free memory on the delivery job and 256 MiB. An ordered pass can
+share consecutive times that already own the same immutable allocation.
+A distinct allocation costs another slot even for equal pixels. With 4K UHD
+at 12,441,600 bytes per packed frame, 256 MiB admits at most 21 distinct
+pictures before overhead. The reservation covers retained inputs. Decoder
+buffers, encoder working sets and render batches add to peak memory.
+
+### Audited ranking
+
+Call `frontier::ranked::export_audited_async` with a `frontier::Audit`
+after the ranking. If delivery fits, the scheduler goes straight to the
+ordinary requested delivery. Otherwise it considers silent CPU H.264
+previews with room for a distinct picture at every time. Use the existing
+ranker's complete shot partition, semantic exclusions and one concrete
+setting per movie. Price verification in the forecast overhead. Set every
+loss, including the loss of no movie, in units of summed squared 8-bit
+Y, Cb and Cr code differences across all samples in that shot. Each shot
+also needs a caller-calibrated maximum absolute code error for any sample.
+Zero requires an exact decode. No masking credit is inferred.
+
+After writer drain, reopen the private MP4 and check its single video track,
+sample clock, presentation edit, dimensions, colour, planned sync boundaries,
+group and total payload bits, and measured encoder time. Decode through flush
+in display order. Compare all three planes with the actual inputs, ignoring
+stride padding. Require every shot to meet its own loss and peak limits.
+Against the previous preview, no shot may worsen in either metric and at
+least one must improve in squared error. Use these observations as the next
+ranking baseline. `Publication::observations` holds one record per audited
+shot. Direct delivery and ordinary previews have no observations.
+
+A failed audit stops the request before the link. Earlier movies remain
+available. Poll cancellation and elapsed time between samples and pictures
+and recheck immediately before publication. Blocking decode, file access
+and a link already in progress can overrun the budget. An extra scene-cut
+IDR can reject an otherwise playable movie. The bundled decoder is one
+implementation. Independent playback and visual inspection remain necessary.
+A code ceiling cannot establish a just-noticeable difference, prevent all
+temporal flicker or detect a misclassified mark. No QP map is applied.
+
+### How this could lose
+
+For two passes costing R + E1 and R + E2 with the same render and pack cost R,
+perfect sharing removes at most R. Even free caching cannot reach 2× combined
+speedup with positive encode costs. A 10× incremental warm pass requires
+R ≥ 9 E2 plus ten times any additional lookup and verification cost. A slow
+audit can erase that opportunity. Charge the first preview, every discarded
+upgrade and the entire audit. Compare time to first usable movie separately
+from time to requested delivery.
+
+| Regime | Prediction to challenge |
+| --- | --- |
+| Demo and mixed compositions | Nested or external sources fall back. Count refusals. |
+| Titles and logos | Protected or unknown shots must never reach ranked compression. |
+| Cards and moving shapes | Compare shared and fresh delivery across a one-frame pulse and changed crop. |
+| Footage and heavy effects | No reuse credit for unproven inputs. Look for admission overhead. |
+| 4K | Contrast one actual held allocation with a moving span that exceeds the cap. |
+| Alpha, 10-bit, odd dimensions | Preserve the ordinary format contract. No audited precision conversion or odd-size crop. |
+
+Later, pair cold, ordered, shared and audited runs. Record each scene,
+geometric mean and worst regression in elapsed time, memory, bitrate,
+first publication and deadline misses. Inject a short decoder tail,
+off-grid keyframe, wrong edit, single damaged chroma sample, over-cap
+group, cancellation during audit and destination race. Reject any corrupt
+publication, missing previous receipt, stale picture, visible degradation
+in paused or moving playback, or concealed miss. Disable the performance
+claim if total paired costs increase at the same useful quality.
