@@ -126,7 +126,7 @@ impl Software {
         let description = format!(
             "{} (installed software encoder, sha256 {} {verified}), {} kbps requested, trial of {frames} frames passed{earlier}",
             self.name(),
-            &hex(&sha256)[..16],
+            hex(&sha256),
             request.target_kbps,
         );
         Ok(Box::new(Job { stream, config, stop, description, den: i64::from(request.fps_den), samples, rejected: false }))
