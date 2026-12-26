@@ -207,3 +207,11 @@ scene or plane above +10% BD-rate even when faster. The zero-regression
 and 3× promotion criteria still apply. Use the quality-only mode separately
 for the same two routes. A 10× claim needs measured cold whole-export
 results, including the trial, for each claimed regime.
+
+To check the elementary stream separately, run the Linux `hevc_parallel`
+example with the trusted executable path, a new empty output directory and
+`--intra`. Then run `bash helpers/software/examples/check-hevc-intra.sh DIR`
+with that directory. This needs FFmpeg, ffprobe and GNU coreutils. It
+compares six individual decodes to continuous decoding per case and checks
+colour, geometry and motion for a single worker, overlapping pictures at
+1026×514 and 3840×2160. It measures neither MP4 publication nor speed.
