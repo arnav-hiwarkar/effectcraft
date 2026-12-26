@@ -393,16 +393,28 @@ impl Draw {
         let full = matches!(self.at.sampling, Sampling::Bilinear) && !self.bounded;
         let mut bounds = [size.0, size.1, 0, 0];
         let mut flags = u32::from(clear);
-        for (i, m) in self.at.matrices.iter().enumerate() {
-            // Reject the entire sequence on a miss. Never renormalize
-            // a subset of the shutter or switch sources between samples.
+        let mut active = 0;
+        for m in &self.at.matrices {
+            let i = active;
             let ([left, top, right, bottom], taps) = if variant.affine() {
                 let record = self.affine(m, size)?;
                 let base = HEADER_WORDS + 12 * i;
                 words[base..base + 12].copy_from_slice(&record);
                 ([record[8], record[9], record[10], record[11]], 4)
             } else {
-                let [x, y] = origin(m, self.at.sampling, &self.src, size)?;
+                let Some([x, y]) = origin(m, self.at.sampling, &self.src, size) else {
+                    // Only discard a translated shutter pose that the full
+                    // accumulator also skips. The inflated warp bounds keep
+                    // edge and zero-weight filter taps on the ordinary path.
+                    if n == 1 || m.0[2] != [0.0, 0.0, 1.0] || !m.0.iter().flatten().all(|v| v.is_finite()) || self.at.sampling == Sampling::Bicubic {
+                        return None;
+                    }
+                    let opts = ops::WarpOptions { sampling: self.at.sampling, mode: BlendMode::Normal, opacity: 1.0, seed: 0 };
+                    if ops::warp_plan(size, (self.src.width, self.src.height), m, opts, Some(1.0 / n as f32), None).is_some() {
+                        return None;
+                    }
+                    continue;
+                };
                 let dx = u32::from(full || x.fract() != 0.0);
                 let dy = u32::from(full || y.fract() != 0.0);
                 if variant == Variant::Single {
@@ -424,6 +436,7 @@ impl Draw {
             if left >= right || top >= bottom || right > size.0 || bottom > size.1 {
                 return None;
             }
+            active += 1;
             // The foreground and sampler are fixed within this dispatch.
             // Compare the device records, including filter axes or clip
             // bounds. Reuse only consecutive poses, never reorder the sum.
@@ -442,12 +455,16 @@ impl Draw {
             let height = u64::from(bottom - top) + u64::from(repeat && !size.1.is_multiple_of(2) && bottom == size.1);
             loads += u64::from(taps) * width * height;
         }
+        if active == 0 {
+            return None;
+        }
         if variant == Variant::Single {
             return Some(Plan { variant, words, loads });
         }
         let opacity = if n == 1 && self.matte.is_none() && !self.preserve { self.opacity.min(1.0) } else { self.opacity };
         words[..4].copy_from_slice(&[opacity.to_bits(), q, inv, (1.0 / n as f32).to_bits()]);
-        words[4..8].copy_from_slice(&[flags, n as u32, u32::from(self.preserve), matte]);
+        // Iterate compacted records, but keep each pose's original 1/n weight.
+        words[4..8].copy_from_slice(&[flags, active as u32, u32::from(self.preserve), matte]);
         words[8..12].copy_from_slice(&bounds);
         words[12..HEADER_WORDS].copy_from_slice(&mask_bounds);
         Some(Plan { variant, words, loads })
@@ -810,6 +827,57 @@ mod tests {
             draw.at.matrices[31].0[0][2] = f64::from(0.25_f32.next_up());
             assert!(reads(&draw) > revisit);
             assert_eq!(pack(&draw, true), pack(&draw, false));
+        }
+    }
+
+    #[test]
+    fn translated_shutter_keeps_the_denominator_across_missing_and_repeated_poses() {
+        use effectcraft_geom::vec2;
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let size = (69, 37);
+        let backdrop = g.upload_image(&Image::filled(size.0, size.1, [0.17, 0.25, 0.31, 0.44])).unwrap();
+        let src = g.upload_image(&crate::tests::pattern(7, 17, 13)).unwrap();
+        let mask = g.upload_image(&crate::tests::pattern(9, 15, 11)).unwrap();
+        let a = Mat3::translate(vec2(9.25, 7.0));
+        let b = Mat3::translate(vec2(13.5, 8.25));
+        let miss = Mat3::translate(vec2(-30.0, 3.0));
+        let mut draw = Draw {
+            mode: BlendMode::Screen,
+            at: Placement { matrices: vec![a, b], sampling: Sampling::Bilinear, seed: 0 },
+            src,
+            opacity: 0.87,
+            bounded: true,
+            matte: Some((mask, [10, 7], MatteKind::LumaInverted)),
+            preserve: true,
+        };
+        let pack = |draw: &Draw, fuse: bool| {
+            crate::yuv::start(&mut Enc::new(g), pipe, size, [0.2; 3], Conversion::Main10, |e| {
+                if !fuse {
+                    return Some(MovieInput::from(draw.place(e, &backdrop, None)));
+                }
+                let plan = draw.plan(size, None, false, false)?;
+                let pipeline = pipe.composite_pipe(&g.device, Output::Planar, plan.variant)?;
+                Some(MovieInput { canvas: backdrop.clone(), composite: Some(pipeline.bind(e, draw, &plan)) })
+            })
+            .unwrap()
+            .finish()
+            .unwrap()
+        };
+        let plan = |draw: &Draw| draw.plan(size, None, false, false);
+        let two = plan(&draw).unwrap().loads;
+        draw.at.matrices = vec![miss, a, miss, a, b, miss];
+        assert_eq!(plan(&draw).unwrap().loads, two);
+        assert_eq!(pack(&draw, true), pack(&draw, false));
+        draw.at.matrices = vec![miss, a, miss];
+        assert!(plan(&draw).unwrap().loads < two);
+        assert_eq!(pack(&draw, true), pack(&draw, false));
+        draw.at.matrices = vec![miss, miss];
+        assert!(plan(&draw).is_none());
+        for invalid in [Mat3::translate(vec2(f64::NAN, 1.0)), Mat3::translate(vec2(-17.0, 1.0))] {
+            draw.at.matrices = vec![a, invalid, b];
+            assert!(plan(&draw).is_none());
         }
     }
 

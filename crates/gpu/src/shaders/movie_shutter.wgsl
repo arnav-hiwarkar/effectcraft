@@ -21,7 +21,9 @@ fn shutter_pixel(pos: vec2<u32>) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
     var colour = shutter_sample(pos, shutter.shifts[0]);
-    if (shutter.count == 1u) { return colour; }
+    // A shutter can have a single visible pose and additional misses.
+    // Only an actual one-sample placement bypasses weighted accumulation.
+    if (shutter.weight == 1.0) { return colour; }
     // Include hidden RGB in every sample. Opacity, matte and coverage
     // belong to the accumulated picture, never to individual samples.
     var sum = vec4<f32>(0.0) + colour * shutter.weight;
