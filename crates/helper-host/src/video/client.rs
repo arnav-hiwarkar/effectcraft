@@ -15,8 +15,8 @@ use super::check_hello;
 use super::jobs::{Jobs, MAX_BYTES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, SendError, Verdict};
 use super::vt;
 use super::wire::{
-    Codec, Colour, ColourRange, Device, EncodeOpen, ErrorCode, HELPER_ARG, MAX_LINE, Plane, Region, Slot, VIDEO_VERSION, VideoReply, VideoRequest, parse_with_json,
-    request_line,
+    Codec, Colour, ColourRange, Device, EncodeOpen, ErrorCode, HELPER_ARG, MAX_LINE, PictureLayout, Plane, Region, Slot, VIDEO_VERSION, VideoReply, VideoRequest,
+    parse_with_json, request_line,
 };
 use crate::blocklist;
 use crate::frames::Exchange;
@@ -99,6 +99,7 @@ pub struct EncodeParams {
     pub bitrate_kbps: u32,
     /// Experimental hardware-only quality point. Mutually exclusive with a positive bitrate.
     pub vt_quality_permille: Option<u16>,
+    /// HEVC `main10` selects 10-bit input. All other supported profiles use 8 bits.
     pub profile: String,
     pub keyint: u32,
     pub colour: Colour,
@@ -109,6 +110,32 @@ pub struct Picture<'a> {
     pub y: &'a [u8],
     pub u: &'a [u8],
     pub v: &'a [u8],
+}
+
+enum Input<'a> {
+    Eight([&'a [u8]; 3]),
+    Ten([&'a [u16]; 3]),
+}
+
+impl Input<'_> {
+    fn validate(&self, layout: PictureLayout) -> Result<(), VideoError> {
+        let (depth, lengths) = match self {
+            Self::Eight(data) => (8, data.map(|p| p.len() as u64)),
+            Self::Ten(data) => (10, data.map(|p| p.len() as u64)),
+        };
+        if depth != layout.bit_depth {
+            return Err(VideoError::Request(format!("the video job requires {}-bit samples", layout.bit_depth)));
+        }
+        if lengths != layout.samples() {
+            return Err(VideoError::Request("the picture does not match the job's size".into()));
+        }
+        if let Self::Ten(data) = self
+            && data.iter().any(|plane| plane.iter().any(|&sample| sample > 1023))
+        {
+            return Err(VideoError::Request("a 10-bit sample is outside 0..=1023".into()));
+        }
+        Ok(())
+    }
 }
 
 pub struct Opened {
@@ -160,8 +187,7 @@ struct Shared {
 }
 
 struct JobState {
-    width: u32,
-    height: u32,
+    picture: PictureLayout,
     slots: Vec<Slot>,
     flush: Region,
     sent: VecDeque<Instant>,
@@ -319,14 +345,12 @@ impl<'a> VideoHelper<'a> {
         if !self.state.is_empty() {
             return Err(VideoError::Request("a video job is already open on this helper: finish or cancel it first".into()));
         }
-        if p.width == 0 || p.height == 0 || !p.width.is_multiple_of(2) || !p.height.is_multiple_of(2) {
-            return Err(VideoError::Job { code: ErrorCode::Unsupported, message: format!("{}×{} is not an even size", p.width, p.height) });
-        }
-        let in_len = u64::from(p.width).checked_mul(u64::from(p.height)).and_then(|n| n.checked_mul(3)).map(|n| n / 2).filter(|n| *n <= MAX_BYTES_IN_FLIGHT);
-        let Some(in_len) = in_len else {
+        let picture = PictureLayout::new(p.codec, &p.profile, p.width, p.height).map_err(|message| VideoError::Job { code: ErrorCode::Unsupported, message })?;
+        let in_len = picture.len;
+        if in_len > MAX_BYTES_IN_FLIGHT {
             let message = format!("a {}×{} picture is larger than {} MiB", p.width, p.height, MAX_BYTES_IN_FLIGHT >> 20);
             return Err(VideoError::Job { code: ErrorCode::Unsupported, message });
-        };
+        }
         let out_len = (in_len / 4).max(1 << 20);
         let count = (MAX_BYTES_IN_FLIGHT / in_len).clamp(1, max_slots as u64);
         let (slots, end) = layout(0, in_len, out_len, count);
@@ -340,13 +364,14 @@ impl<'a> VideoHelper<'a> {
             bitrate_kbps: p.bitrate_kbps,
             vt_quality_permille: p.vt_quality_permille,
             profile: p.profile.clone(),
+            bit_depth: picture.bit_depth,
             keyint: p.keyint,
             colour: p.colour,
             slots: slots.clone(),
         };
         // A request that can't be written is found before the job, the ids and the regions exist.
         request_line(&VideoRequest::EncodeOpen(build(self.jobs.next_id()))).map_err(VideoError::Request)?;
-        self.check_supported(p)?;
+        self.check_supported(p, picture.bit_depth)?;
         let over_budget =
             || VideoError::Job { code: ErrorCode::Unsupported, message: format!("the video job needs more than {max_exchange_bytes} bytes of exchange space") };
         if end > max_exchange_bytes {
@@ -389,21 +414,26 @@ impl<'a> VideoHelper<'a> {
         self.start_by = None;
         self.state.insert(
             job,
-            JobState { width: p.width, height: p.height, slots, flush, sent: VecDeque::new(), packets: VecDeque::new(), delay: u64::from(delay), held: 0 },
+            JobState { picture, slots, flush, sent: VecDeque::new(), packets: VecDeque::new(), delay: u64::from(delay), held: 0 },
         );
         Ok(Opened { job, codec_config, delay, reorder, hardware, vt_quality_permille })
     }
 
     /// Send one picture. Waits for a reply when the slot or byte limit is reached.
     pub fn submit(&mut self, job: u64, picture: &Picture) -> Result<(), VideoError> {
+        self.submit_input(job, Input::Eight([picture.y, picture.u, picture.v]))
+    }
+
+    /// Send tightly packed 4:2:0 planes of low-aligned 10-bit codes for an HEVC Main10 job.
+    pub fn submit10(&mut self, job: u64, y: &[u16], u: &[u16], v: &[u16]) -> Result<(), VideoError> {
+        self.submit_input(job, Input::Ten([y, u, v]))
+    }
+
+    fn submit_input(&mut self, job: u64, input: Input<'_>) -> Result<(), VideoError> {
         self.alive()?;
         self.drain(job)?;
-        let (width, height) = self.state.get(&job).map(|st| (st.width, st.height)).ok_or_else(|| VideoError::Request("no such video job".into()))?;
-        let (w, h) = (u64::from(width), u64::from(height));
-        let sizes = [(picture.y.len(), w * h), (picture.u.len(), w * h / 4), (picture.v.len(), w * h / 4)];
-        if sizes.iter().any(|(got, want)| *got as u64 != *want) {
-            return Err(VideoError::Request("the picture does not match the job's size".into()));
-        }
+        let picture = self.state.get(&job).ok_or_else(|| VideoError::Request("no such video job".into()))?.picture;
+        input.validate(picture)?;
         let (frame, slot) = loop {
             match self.jobs.start_frame(job) {
                 Ok(x) => break x,
@@ -411,14 +441,14 @@ impl<'a> VideoHelper<'a> {
                 Err(e) => return Err(VideoError::Request(e.to_string())),
             }
         };
-        let base = self.state.get(&job).and_then(|st| st.slots.get(slot as usize)).map(|s| s.input.offset);
-        let base = base.ok_or_else(|| VideoError::Request("no such slot".into()))?;
-        let planes = planes(base, width, height);
-        for (plane, data) in planes.iter().zip([picture.y, picture.u, picture.v]) {
-            if let Err(e) = self.write_at(plane.offset, data) {
-                self.jobs.abandon_frame(job);
-                return Err(e);
-            }
+        let planes = self.state.get(&job).and_then(|st| st.slots.get(slot as usize)).and_then(|s| picture.at(s.input));
+        let Some(planes) = planes else {
+            self.jobs.abandon_frame(job);
+            return Err(VideoError::Request("the picture does not fit the reserved slot".into()));
+        };
+        if let Err(e) = self.write_picture(planes, input) {
+            self.jobs.abandon_frame(job);
+            return Err(e);
         }
         self.send(&VideoRequest::EncodeFrame { job, frame, slot, planes }, self.opts.frame_timeout)?;
         if let Some(st) = self.state.get_mut(&job) {
@@ -490,7 +520,7 @@ impl<'a> VideoHelper<'a> {
         if self.conn.is_some() { Ok(()) } else { Err(VideoError::Helper("the video helper has stopped".into())) }
     }
 
-    fn check_supported(&self, p: &EncodeParams) -> Result<(), VideoError> {
+    fn check_supported(&self, p: &EncodeParams, depth: u8) -> Result<(), VideoError> {
         let refuse = |why: String| Err(VideoError::Job { code: ErrorCode::Unsupported, message: why });
         let codec = match p.codec {
             Codec::H264 => "h264",
@@ -517,10 +547,10 @@ impl<'a> VideoHelper<'a> {
                 && (caps.min_size[0]..=caps.max_size[0]).contains(&p.width)
                 && (caps.min_size[1]..=caps.max_size[1]).contains(&p.height)
                 && caps.profiles.contains(&p.profile)
-                && caps.bit_depths.contains(&8)
+                && caps.bit_depths.contains(&u32::from(depth))
                 && caps.rate_control.iter().any(|mode| mode == control)
         }) {
-            return refuse(format!("{} can't encode 8-bit {codec} profile {} at {}×{} with {control} control", device.name, p.profile, p.width, p.height));
+            return refuse(format!("{} can't encode {depth}-bit {codec} profile {} at {}×{} with {control} control", device.name, p.profile, p.width, p.height));
         }
         Ok(())
     }
@@ -759,6 +789,36 @@ impl<'a> VideoHelper<'a> {
         self.shared.as_mut().map(|s| &mut s.file).ok_or_else(|| VideoError::Helper("the video helper has stopped".into()))
     }
 
+    fn write_picture(&mut self, planes: [Plane; 3], input: Input<'_>) -> Result<(), VideoError> {
+        match input {
+            Input::Eight(data) => {
+                for (plane, bytes) in planes.into_iter().zip(data) {
+                    self.write_at(plane.offset, bytes)?;
+                }
+            }
+            Input::Ten(data) => {
+                for (plane, samples) in planes.into_iter().zip(data) {
+                    #[cfg(target_endian = "little")]
+                    self.write_at(plane.offset, bytemuck::cast_slice(samples))?;
+                    #[cfg(target_endian = "big")]
+                    {
+                        // Bound the byte swap buffer independently of the picture size.
+                        let mut bytes = Vec::with_capacity(64 << 10);
+                        let mut at = plane.offset;
+                        for chunk in samples.chunks(32 << 10) {
+                            self.check_stop()?;
+                            bytes.clear();
+                            bytes.extend(chunk.iter().flat_map(|s| s.to_le_bytes()));
+                            self.write_at(at, &bytes)?;
+                            at += bytes.len() as u64;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn write_at(&mut self, at: u64, bytes: &[u8]) -> Result<(), VideoError> {
         let Some(s) = self.shared.as_mut() else { return Err(VideoError::Helper("the video helper has stopped".into())) };
         s.file.seek(SeekFrom::Start(at)).and_then(|_| s.file.write_all(bytes)).map_err(|e| VideoError::Request(format!("frame exchange: {e}")))
@@ -809,14 +869,6 @@ fn layout(base: u64, in_len: u64, out_len: u64, count: u64) -> (Vec<Slot>, u64) 
         })
         .collect();
     (slots, at)
-}
-
-fn planes(base: u64, width: u32, height: u32) -> [Plane; 3] {
-    let (w, h) = (u64::from(width), u64::from(height));
-    let y = Plane { offset: base, stride: width, size: [width, height], len: w * h };
-    let u = Plane { offset: y.offset + y.len, stride: width / 2, size: [width / 2, height / 2], len: w * h / 4 };
-    let v = Plane { offset: u.offset + u.len, ..u };
-    [y, u, v]
 }
 
 fn spawn(cmd: &mut Command) -> Result<Conn, String> {
@@ -970,7 +1022,8 @@ mod tests {
     /// them reads the whole picture and nothing else.
     #[test]
     fn planes_fill_the_picture_region_without_gaps() {
-        let [y, u, v] = planes(640, 1920, 1080);
+        let layout = PictureLayout::new(Codec::H264, "high", 1920, 1080).unwrap();
+        let [y, u, v] = layout.at(Region { offset: 640, len: layout.len }).unwrap();
         assert_eq!(y.offset, 640);
         assert_eq!(u.offset, y.offset + y.len);
         assert_eq!(v.offset, u.offset + u.len);
