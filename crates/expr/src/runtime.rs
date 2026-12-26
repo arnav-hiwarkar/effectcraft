@@ -27,6 +27,8 @@ const STACK_LIMIT: &str = "maximum stack size";
 /// Memoized host answers and pending misses of one expression evaluation.
 #[derive(Default)]
 pub struct Frame {
+    /// Owned by the job and shared only while this expression is running.
+    pub graph: Option<std::sync::Arc<crate::export::Graph>>,
     pub memo: HashMap<Req, Answer>,
     pub misses: Vec<Req>,
     /// What this frame evaluates: an evaluation that needs itself is a cycle.
@@ -34,6 +36,33 @@ pub struct Frame {
     /// Answers given ahead that the script asked for. Each saved a run, and counts as one towards
     /// the limits: whether an expression reaches them must not depend on what its thread ran before.
     pub foreseen: usize,
+}
+
+impl Frame {
+    fn request(&mut self, req: Req) -> Option<Resp> {
+        use std::collections::hash_map::Entry;
+
+        // Bound direct answers even inside a single long script. On a miss
+        // resume the ordinary pending path with its pass and time checks.
+        let room = self.memo.len() < crate::MAX_PASSES;
+        let answer = match self.memo.entry(req) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let direct = self.graph.as_ref().filter(|_| room && self.misses.is_empty() && RUNS.with(|n| n.get() < crate::MAX_RUNS));
+                let Some(resp) = direct.and_then(|g| g.answer(entry.key())) else {
+                    self.misses.push(entry.into_key());
+                    return None;
+                };
+                entry.insert(Answer { resp, asked: false, foreseen: true })
+            }
+        };
+        if answer.foreseen && !answer.asked {
+            self.foreseen += 1;
+            RUNS.with(|r| r.set(r.get().saturating_add(1)));
+        }
+        answer.asked = true;
+        Some(answer.resp.clone())
+    }
 }
 
 /// A host answer in a [`Frame`].
@@ -219,24 +248,7 @@ fn native_host(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
         16 => Req::Ancestor { comp: id(args, 1, ctx)?, layer: id(args, 2, ctx)?, path: string(args, 3, ctx)?, up: num(args, 4, ctx)? as i64 },
         _ => return Err(JsNativeError::typ().with_message("unknown host request").into()),
     };
-    let found = FRAMES.with(|f| {
-        let mut f = f.borrow_mut();
-        let frame = f.last_mut()?;
-        match frame.memo.get_mut(&req) {
-            Some(a) => {
-                if a.foreseen && !a.asked {
-                    frame.foreseen += 1;
-                    RUNS.with(|r| r.set(r.get().saturating_add(1)));
-                }
-                a.asked = true;
-                Some(a.resp.clone())
-            }
-            None => {
-                frame.misses.push(req);
-                None
-            }
-        }
-    });
+    let found = FRAMES.with(|f| f.borrow_mut().last_mut()?.request(req));
     match found {
         Some(r) => Ok(to_js(&r, ctx)),
         None => Err(JsNativeError::error().with_message(PENDING).into()),

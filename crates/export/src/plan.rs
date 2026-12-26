@@ -40,6 +40,20 @@ pub struct ExportPlan<'a> {
 }
 
 impl<'a> ExportPlan<'a> {
+    /// Specialize the expression host once for all workers drawing this plan.
+    /// Bind to the actual render snapshot, after applying queue overrides.
+    pub(crate) fn expression_graph(
+        &self,
+        project: &std::sync::Arc<effectcraft_project::Project>,
+        id: effectcraft_project::ItemId,
+        host: &dyn effectcraft_render::ExprHost,
+    ) -> Option<Box<dyn effectcraft_render::ExprHost>> {
+        if self.format().is_audio_only() || self.frames == 0 || !std::ptr::eq(project.comp(id)?, self.comp) {
+            return None;
+        }
+        host.for_export(project, id)
+    }
+
     /// Inspect a job without selecting a runtime device. Render overrides to
     /// layer switches do not change the output clock or geometry.
     pub fn compile(job: &'a Job<'_>) -> Result<Self> {
