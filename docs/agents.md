@@ -938,10 +938,16 @@ effectcraft-cli exec layer.newNull --bridge 9877                 # same commands
 effectcraft-cli exec file.exportLottie '{"comp":"Main","path":"main.json","includeExpressions":true}' main.ecproj --json
 effectcraft-cli exec file.importLottie '{"path":"anim.json"}' main.ecproj --save
 effectcraft-cli render main.ecproj --comp Main --out main.mov --format prores --progress   # progress lines on stderr for a program that reads them
+effectcraft-cli render main.ecproj --out final.mp4 --deadline-ms 30000 --proxy-out review.mp4 --json
 effectcraft-cli render main.ecproj --comp Main --out 'main_[#####].exr' --exr-compression piz --exr-depth half   # half-float PIZ OpenEXR frames
 EFFECTCRAFT_HELPERS=1 effectcraft-cli render main.ecproj --comp Main --out main.mov   # starts the external effect helpers first
 effectcraft-cli render main.ecproj --comp Main --out main.mov --allow-missing-effects   # renders although an effect is not installed
 ```
+
+For a [deadline render](tessera/frontier.md#deadline-proxies-from-the-cli), use fresh movie names.
+Read each `published` JSON line on stderr for immediate handoff. A proxy can survive a failed
+delivery. Check `deadline.availableBeforeDeadline` in the final JSON even after exit 1.
+The budget starts in the exporter and excludes project opening and queue setup.
 
 Runs that save over the project they opened (`--save`, or `--save-as` the same file) take turns, so
 parallel scripts don't lose edits. Each holds an OS lock on `.<name>.lock` next to the project from

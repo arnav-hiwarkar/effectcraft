@@ -326,7 +326,9 @@ struct Job {
 impl Job {
     fn open(install: &Install, mut plan: Open, file: &File) -> Result<Self> {
         let end = plan.validate(install.api, file.metadata()?.len())?;
-        plan.vaapi_queue = vaapi::Queue::negotiate(&plan, install.reorder, std::env::var_os("EFFECTCRAFT_VAAPI_ASYNC").as_deref())?;
+        let requested = std::env::var_os("EFFECTCRAFT_VAAPI_ASYNC");
+        let default = install.vaapi_loop().then_some(std::ffi::OsStr::new("1"));
+        plan.vaapi_queue = vaapi::Queue::negotiate(&plan, install.reorder, requested.as_deref().or(default))?;
         let by = Instant::now() + Duration::from_secs(15);
         let reorder = install.reorder;
         if install.api == "nvenc" && install.tail.is_some() && (plan.bitrate_kbps == 0 || plan.keyint < 2) {
@@ -719,6 +721,10 @@ pub fn run() -> Result<()> {
                         }
                         if let Some(queue) = job.plan.vaapi_queue {
                             reply["requested_vaapi"] = queue.receipt(&job.plan);
+                            if let Some(tail) = job.tail {
+                                reply["requested_vaapi"]["hold_frames"] = json!(tail.frames);
+                                reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
+                            }
                         }
                         if install.modes.b1() {
                             reply["b1_probe"] = json!(std::mem::take(&mut job.b1_probe));

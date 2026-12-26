@@ -20,7 +20,7 @@ use super::jobs::{Jobs, MAX_BYTES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, SendError, Ve
 use super::vt;
 use super::wire::{
     Codec, Colour, ColourRange, Device, EncodeOpen, ErrorCode, HELPER_ARG, MAX_LINE, NvencCq, PictureLayout, Region, Slot, SurfaceLayout, VIDEO_VERSION,
-    VideoReply, VideoRequest, parse_with_json, request_line,
+    VideoReply, VideoRequest, parse_stdout, request_line,
 };
 use crate::blocklist;
 use crate::frames::Exchange;
@@ -69,8 +69,8 @@ impl Default for Options {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VideoError {
-    /// The helper refused this job, or the settings were declined before it was opened. The job is
-    /// over and the helper is fine.
+    /// A job refusal or unsupported settings. This carries no crash strike.
+    /// A dedicated export helper may already have been retired.
     Job {
         code: ErrorCode,
         message: String,
@@ -191,11 +191,13 @@ pub struct BridgeReceipt {
     bit_depth: u8,
     probe_frames: u32,
     d3d11va_verified_frames: Option<u32>,
-    #[serde(default, deserialize_with = "probe::compact_object")]
+    #[serde(default, deserialize_with = "probe::named_object")]
     mf_compact: Option<probe::CompactProbe>,
     /// Optional operator-selected speed trial. Effective settings are unknown.
     pub requested_intel: Option<String>,
     requested_mode: Option<String>,
+    #[serde(default, deserialize_with = "probe::named_object")]
+    requested_vaapi: Option<probe::VaapiQueue>,
     probe_inputs: Option<u32>,
     requested_rate: BridgeRate,
     cqp_probe: Option<[String; 3]>,
@@ -224,9 +226,14 @@ impl BridgeReceipt {
             && !self.requested_rate.driver_readback
     }
 
+    fn vaapi_hold(&self) -> Option<u64> {
+        self.requested_vaapi.as_ref()?.hold_frames
+    }
+
     fn matches_cqp(&self, api: &str, profile: &str, depth: u8, qp: u8) -> bool {
         let rate = &self.requested_rate;
         self.matches_session(api, profile, depth)
+            && self.vaapi_hold().is_none()
             && self.b1_probe.is_none()
             && matches!((profile, depth), ("main", 8) | ("main10", 10))
             && (1..=51).contains(&qp)
@@ -252,6 +259,14 @@ impl BridgeReceipt {
     }
 
     pub fn confirmed_request(&self, api: &str, profile: &str, depth: u8, average: u32) -> Option<&'static str> {
+        // A held VAAPI movie must be selected explicitly with its exact length.
+        if self.vaapi_hold().is_some() {
+            return None;
+        }
+        self.bitrate_request(api, profile, depth, average)
+    }
+
+    fn bitrate_request(&self, api: &str, profile: &str, depth: u8, average: u32) -> Option<&'static str> {
         let rate = &self.requested_rate;
         if !self.matches_session(api, profile, depth)
             || rate.average_kbps != average
@@ -349,6 +364,7 @@ pub struct VideoHelper<'a> {
     state: HashMap<u64, JobState>,
     // Keep the proof across a pre-dispatch refusal that closes the job.
     undispatched: Option<u64>,
+    dedicated_export: Option<u64>,
     vt: Option<vt::Trial>,
     last_pressure: Option<(u64, String)>,
     bridge: Option<BridgeReceipt>,
@@ -401,8 +417,11 @@ impl<'a> VideoHelper<'a> {
         stop: Option<&'a AtomicBool>,
         adapter: Option<isolation::Adapter>,
     ) -> Result<Self, VideoError> {
-        let block_id = adapter.as_ref().map_or(BLOCK_ID, isolation::Adapter::launch_id);
-        if blocklist::is_blocked(block_id) {
+        let blocked = match &adapter {
+            Some(adapter) => blocklist::video_blocked(adapter.launch_id()),
+            None => blocklist::is_blocked(BLOCK_ID),
+        };
+        if blocked {
             return Err(VideoError::Helper("the video helper was turned off after it stopped 3 times; retry it in Settings".into()));
         }
         let failed = |what: &str, e: std::io::Error| VideoError::Request(format!("can't {what} the frame exchange file: {e}"));
@@ -427,6 +446,7 @@ impl<'a> VideoHelper<'a> {
             jobs: Jobs::new(first),
             state: HashMap::new(),
             undispatched: None,
+            dedicated_export: None,
             vt: None,
             last_pressure: None,
             bridge: None,
@@ -659,6 +679,12 @@ impl<'a> VideoHelper<'a> {
         );
         self.undispatched = Some(job);
         Ok(opened)
+    }
+
+    /// The owner will drop this process at the end of this one export.
+    /// A terminal input or flush error therefore needs no exchange reuse handshake.
+    pub fn dedicate_to_export(&mut self, job: u64) {
+        self.dedicated_export = Some(job);
     }
 
     /// After a failed submit, the caller can discard this session and restart
@@ -923,10 +949,22 @@ impl<'a> VideoHelper<'a> {
         result
     }
 
-    /// A refused job is cancelled and closed; the other verdicts need nothing here, their effect
-    /// was applied when they arrived. The error is returned only for the job the caller is using.
+    /// Retire the failed job. Other verdicts took effect on arrival.
+    /// Return the job error only to its caller.
     fn unexpected(&mut self, job: u64, v: Verdict) -> Result<(), VideoError> {
-        let Verdict::JobError { job: failed, code, message, .. } = v else { return Ok(()) };
+        let Verdict::JobError { job: failed, frame, code, message } = v else { return Ok(()) };
+        // A device reset can leave the helper unable to answer cancel.
+        // Only retire a dedicated process after dispatch. Open refusals
+        // still need a clean handshake before they can be cached.
+        if failed == job && self.dedicated_export == Some(job) && self.state.len() == 1 && !self.no_input_dispatched(job) {
+            self.stop(false);
+            self.check_stop()?;
+            let message = match frame {
+                Some(index) => format!("input frame index {index}: {message}"),
+                None => format!("encoder drain: {message}"),
+            };
+            return Err(VideoError::Job { code, message });
+        }
         if self.jobs.cancel(failed).is_ok() {
             match self.cancel_sent(failed) {
                 // (the first error says what went wrong, even when the helper then breaks down)
@@ -1150,8 +1188,14 @@ impl<'a> VideoHelper<'a> {
                 log::warn!("video helper: could not wait for the killed child: {e}");
             }
         }
-        let id = self.active_device.as_deref().or_else(|| self.adapter.as_ref().map(isolation::Adapter::launch_id)).unwrap_or(BLOCK_ID);
-        if count && blocklist::note_crash(id) {
+        if !count {
+            return;
+        }
+        let blocked = match &self.adapter {
+            Some(adapter) => blocklist::note_video_crash(self.active_device.as_deref().unwrap_or_else(|| adapter.launch_id())),
+            None => blocklist::note_crash(BLOCK_ID),
+        };
+        if blocked {
             log::warn!("video helper: stopped {} times, turned off", blocklist::CRASH_LIMIT);
         }
     }
@@ -1296,24 +1340,22 @@ fn spawn(cmd: &mut Command) -> Result<Conn, String> {
                     let _ = tx.send(Line::Closed);
                     return;
                 }
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buf);
-                    match parse_with_json(&line) {
-                        Some(reply) => {
-                            let reply = reply.map(|(reply, json)| {
-                                let receipt = match &reply {
-                                    VideoReply::EncodeOpened { .. } | VideoReply::EncodeFlushed { .. } => json.to_owned(),
-                                    _ => String::new(),
-                                };
-                                Incoming { reply, receipt }
-                            });
-                            if tx.send(Line::Reply(reply)).is_err() {
-                                return;
-                            }
+                Ok(_) => match parse_stdout(&buf) {
+                    Some(reply) => {
+                        let reply = reply.map(|(reply, json)| {
+                            let receipt = match &reply {
+                                VideoReply::EncodeOpened { .. } | VideoReply::EncodeFlushed { .. } => json.to_owned(),
+                                _ => String::new(),
+                            };
+                            Incoming { reply, receipt }
+                        });
+                        let broken = reply.is_err();
+                        if tx.send(Line::Reply(reply)).is_err() || broken {
+                            return;
                         }
-                        None => log::info!("video helper: {}", line.trim_end()),
                     }
-                }
+                    None => log::info!("video helper: {}", String::from_utf8_lossy(&buf).trim_end()),
+                },
             }
         }
     });
