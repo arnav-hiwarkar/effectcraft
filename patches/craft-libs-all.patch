@@ -4204,7 +4204,7 @@ index bd98d339c1..004bfd377c 100644
 +    }
 +}
 diff --git a/crates/video/src/hevc/encode/mod.rs b/crates/video/src/hevc/encode/mod.rs
-index bdbc9cdb50..c2bc7c970e 100644
+index bdbc9cdb50..fd58a4f40b 100644
 --- a/crates/video/src/hevc/encode/mod.rs
 +++ b/crates/video/src/hevc/encode/mod.rs
 @@ -220,7 +220,8 @@ pub struct Encoder {
@@ -4217,7 +4217,7 @@ index bdbc9cdb50..c2bc7c970e 100644
      rc: Option<RateCtl>,
  }
  
-@@ -279,7 +280,7 @@ impl Encoder {
+@@ -279,13 +280,22 @@ impl Encoder {
          };
          let sets = [params::vps(&seq), params::sps(&seq), params::pps()];
          let rc = kbps.map(|k| RateCtl::new(k, &cfg));
@@ -4226,7 +4226,22 @@ index bdbc9cdb50..c2bc7c970e 100644
      }
  
      pub fn config(&self) -> &EncoderConfig {
-@@ -311,7 +312,13 @@ impl Encoder {
+         &self.cfg
+     }
+ 
++    /// The quantiser of the pictures to come, with [`RateControl::ConstantQp`].
++    pub fn set_qp(&mut self, qp: u8) -> Result<(), Error> {
++        if qp > 51 || self.rc.is_some() {
++            return Err(Error::InvalidConfig(format!("QP {qp} cannot be set")));
++        }
++        self.cfg.rate = RateControl::ConstantQp(qp);
++        Ok(())
++    }
++
+     /// VPS, SPS, PPS NAL units (2-byte NAL header, emulation prevention, no start codes or length
+     /// prefixes).
+     pub fn parameter_sets(&self) -> [Vec<u8>; 3] {
+@@ -311,7 +321,13 @@ impl Encoder {
      /// `[Y, Cb, Cr]` with strides `width` and `width / 2`. For tests.
      #[doc(hidden)]
      pub fn last_reconstruction(&self) -> Option<&[Vec<u16>; 3]> {
@@ -4241,7 +4256,7 @@ index bdbc9cdb50..c2bc7c970e 100644
      }
  
      /// Copy the input into coded-size planes, replicating the right / bottom edges.
-@@ -406,13 +413,8 @@ impl Encoder {
+@@ -406,13 +422,8 @@ impl Encoder {
          if let Some(rc) = &mut self.rc {
              rc.update(idr, qp, data.len() as f64 * 8.0);
          }
