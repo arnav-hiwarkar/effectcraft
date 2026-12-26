@@ -1,6 +1,8 @@
 //! BT.709 limited-range 4:2:0, the input of the H.264, HEVC, AV1 and VP9 exports. Shared by the
 //! export and by the GPU compositor's tests, which hold its kernel to these functions.
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod packed;
 pub mod surface;
 
 #[cfg(test)]
@@ -34,24 +36,9 @@ pub const BLOCK: usize = 16;
 /// Cr differences (-0.5 to 0.5).
 #[inline(always)]
 pub fn luma_chroma<T, const N: usize>(rgba: &[[u8; 4]; N], luma: &mut [T; N], code: impl Fn(f32) -> T) -> [[f32; N]; 2] {
-    matrix(rgba, luma, code, |x| UNIT8[x as usize])
-}
-
-// Split 1/255 into an exact leading term and a small residual. A single
-// rounded reciprocal changes some half codes. The split matches division
-// for every byte and lets SIMD lanes normalize without indexed loads.
-#[cfg(any(test, target_arch = "x86_64", target_arch = "aarch64"))]
-#[inline(always)]
-fn unit(x: u8) -> f32 {
-    let t = f32::from(x) * (1.0 / 256.0);
-    t.mul_add(1.0 / 255.0, t)
-}
-
-#[inline(always)]
-fn matrix<T, const N: usize>(rgba: &[[u8; 4]; N], luma: &mut [T; N], code: impl Fn(f32) -> T, normalize: impl Fn(u8) -> f32) -> [[f32; N]; 2] {
     let (mut r, mut g, mut b) = ([0.0; N], [0.0; N], [0.0; N]);
     for i in 0..N {
-        [r[i], g[i], b[i]] = [normalize(rgba[i][0]), normalize(rgba[i][1]), normalize(rgba[i][2])];
+        [r[i], g[i], b[i]] = [UNIT8[rgba[i][0] as usize], UNIT8[rgba[i][1] as usize], UNIT8[rgba[i][2] as usize]];
     }
     let mut chroma = [[0.0; N]; 2];
     for i in 0..N {
@@ -107,42 +94,29 @@ fn complete_cells<T>([top, bottom]: [&[[u8; 4]]; 2], [yt, yb]: [&mut [T]; 2], [u
     }
     let tail = [&top[whole..], &bottom[whole..]];
     let dst = [&mut yt[whole..], &mut yb[whole..]];
-    rows::<T, 2>(tail, dst, [&mut u[whole / 2..], &mut v[whole / 2..]], quantize, |x| UNIT8[x as usize]);
+    rows::<T, 2>(tail, dst, [&mut u[whole / 2..], &mut v[whole / 2..]], quantize);
 }
 
 #[inline]
 fn blocks<T>(src: [&[[u8; 4]]; 2], dst: [&mut [T]; 2], uv: [&mut [T]; 2], quantize: &impl Fn(f32) -> T) {
-    // Pulp caches detection and enters a target-feature function once for
-    // the entire run. Only loops inlined inside that boundary use AVX2/NEON.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    {
-        let arch = pulp::Arch::new();
-        if !matches!(arch, pulp::Arch::Scalar) {
-            // One vector of chroma per block, two vectors of luma per row.
-            const WIDTH: usize = if cfg!(target_arch = "aarch64") { BLOCK / 2 } else { BLOCK };
-            return arch.dispatch(
-                #[inline(always)]
-                || rows::<T, WIDTH>(src, dst, uv, quantize, unit),
-            );
-        }
+    if let Some(cpu) = packed::Cpu::try_new() {
+        return cpu.vectorize(
+            #[inline(always)]
+            || packed::run(cpu, src, dst, uv, quantize),
+        );
     }
-    rows::<T, BLOCK>(src, dst, uv, quantize, |x| UNIT8[x as usize]);
+    rows::<T, BLOCK>(src, dst, uv, quantize);
 }
 
 /// [`yuv420_row_pair`] in blocks of `N` pixels (even).
 #[inline(always)]
-fn rows<T, const N: usize>(
-    [top, bottom]: [&[[u8; 4]]; 2],
-    [yt, yb]: [&mut [T]; 2],
-    [u, v]: [&mut [T]; 2],
-    quantize: &impl Fn(f32) -> T,
-    normalize: impl Fn(u8) -> f32 + Copy,
-) {
+fn rows<T, const N: usize>([top, bottom]: [&[[u8; 4]]; 2], [yt, yb]: [&mut [T]; 2], [u, v]: [&mut [T]; 2], quantize: &impl Fn(f32) -> T) {
     let src = top.as_chunks::<N>().0.iter().zip(bottom.as_chunks::<N>().0);
     let luma = yt.as_chunks_mut::<N>().0.iter_mut().zip(yb.as_chunks_mut::<N>().0);
     for (((a, b), (ya, yb)), (u, v)) in src.zip(luma).zip(u.chunks_exact_mut(N / 2).zip(v.chunks_exact_mut(N / 2))) {
         let code = |l| quantize(16.0 + 219.0 * l);
-        let (a, b) = (matrix(a, ya, code, normalize), matrix(b, yb, code, normalize));
+        let (a, b) = (luma_chroma(a, ya, code), luma_chroma(b, yb, code));
         chroma(&a[0], &b[0], u, quantize);
         chroma(&a[1], &b[1], v, quantize);
     }

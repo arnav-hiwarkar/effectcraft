@@ -1,11 +1,4 @@
-use super::{Planes, rgba_to_yuv420, rgba_to_yuv420_bits, rgba_to_yuv420_pair, unit};
-
-#[test]
-fn split_reciprocal_matches_division_for_every_input_byte() {
-    for x in 0..=255u8 {
-        assert_eq!(unit(x).to_bits(), (f32::from(x) / 255.0).to_bits(), "byte {x}");
-    }
-}
+use super::{Planes, rgba_to_yuv420, rgba_to_yuv420_bits, rgba_to_yuv420_pair};
 
 // Independent reference. Divide each channel directly, sum differences in
 // raster order, count only real pixels, and round after scaling to depth.
