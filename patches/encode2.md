@@ -1,0 +1,8 @@
+# Lane encode2 (SW encoders, builder) — started 2026-12-26 ~16:50 IST
+Base: fork 10wh/all 394954b18 (gpu merged + patches/craft-libs-all.patch = all-fast b0e26111b3).
+Branch 10wh/encode2 pushed at base (wt-encode2). Libs lab: ~/workspace/effectcraft-10wh-libs-encode2 branch encode2-lab (own, not libs-lab). Bench: wt-b-encode2 branch 10wh/lab-av1b, results bench-results/labav1b-<scene>.
+Known: AV1 biggest sink demo 215 CPU-s/300fr pre-overhaul; split-limit K exact but whole-export only 1.00-1.04x (51936134018); HEVC wavefront+shortcuts 3.5-6.2x vs orig; VP9/H264/ProRes parallel done. Research: rav1e BSD in-tree (av1-large-encode, speed 6 default, tiles=threads) never re-baselined vs current craft; SVT amber licence; x264/x265 oracle only.
+Round 3+4 lab (in flight): L split lower-bound (3.4λ/child+15.9λ), E intra chroma bound (exact by construction: so_far=dist+λ(6+bits) <= intra total), B/C skip-split 32/64λ, N no-intra if inter<24λ, T 1 intra RD mode, G good-enough motion (avg SAD<=2/px skip diamond+subpel), H diamond step cap 4px. Combos LEGHN, LETGHNBC. QP40/90/150, 40fr, 7 scenes (yuv-1 cache, ProRes-sourced clips: lab gains overstated before, whole-export verify winners).
+rav1e oracle in same run: speeds 6/8/10 x quant 60/100/140/180, ms/fr+bytes+ffmpeg PSNR y/u/v. Ship bar: >=1.5x wall at BD<=+2%.
+Next: read lab, pick winners -> whole-export bench vs 10wh/all; Astra prove-wrong on L/E; then VP9/H264 preset ladder check.
+- Astra via astra.sh failed: gpt-6.3-astra model_not_found on ChatGPT account (log lanes/encode2-astra.log); prove-wrong rerun via Opus 5.6 medium claude CLI.
