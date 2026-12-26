@@ -124,7 +124,8 @@ struct Plane {
     /// anywhere in this box, even if it jumped over them between frames.
     swept: PxRect,
     fixed_destination: bool,
-    epsilon: f64,
+    /// Any change is advisory, independently of the numeric error bound.
+    changed_tint: Option<f64>,
 }
 
 /// Prepared once per reference and short interval. No project clone, pixel
@@ -169,6 +170,9 @@ impl<'a> Certifier<'a> {
         let mut times = Vec::new();
         times.try_reserve_exact(count as usize).ok()?;
         for index in valid_frames.clone() {
+            if cancelled(job.options.stop) {
+                return None;
+            }
             let t = sample(index)?;
             hash.write_u64(t.0 as u64);
             times.push(t);
@@ -180,12 +184,24 @@ impl<'a> Certifier<'a> {
                 return None;
             }
             let source = Source::read(job, layer, &mut hash)?;
+            // Even a trimmed AV layer can solo out the entire visible stack.
+            // Only prune after checking IDs, switches, dependencies and schema.
+            if !layer.is_active_at(before) {
+                if !layer.effects()?.children.is_empty() || times.iter().any(|&t| layer.is_active_at(t)) {
+                    return None;
+                }
+                hash.write(b"inactive");
+                continue;
+            }
             let at = |t, h: &mut Hash128| source.sample(&EvalCtx::new(job.project, job.comp, comp, t), canvas, h);
             let (old, amount) = at(before, &mut hash)?;
             let mut sweep = None;
             let mut fixed_destination = true;
-            let mut epsilon = 0.0_f64;
+            let mut changed_tint = None;
             for &time in &times {
+                if cancelled(job.options.stop) {
+                    return None;
+                }
                 let (current, a) = at(time, &mut hash)?;
                 if let Some(previous) = sweep {
                     fixed_destination &= previous == current;
@@ -194,12 +210,37 @@ impl<'a> Certifier<'a> {
                 if a.to_bits() != amount.to_bits() {
                     // Only the final Tint amount can vary. Its target and input
                     // are fixed unit RGB. Include output rounding at both ends.
-                    epsilon = epsilon.max(((a - amount).abs() / 100.0 + 2.0 / 255.0).min(1.0));
+                    let bound = ((a - amount).abs() / 100.0 + 2.0 / 255.0).min(1.0);
+                    changed_tint = Some(f64::max(changed_tint.unwrap_or_default(), bound));
                 }
             }
-            planes.push(Plane { before: old, swept: sweep?, fixed_destination, epsilon });
+            planes.push(Plane { before: old, swept: sweep?, fixed_destination, changed_tint });
         }
         Some(Self { stop: job.options.stop, reference, valid_frames, canvas, planes, hash })
+    }
+
+    /// Prove one picture at unchanged canvas coordinates for this entire batch.
+    /// The caller must supply a completed reference from the same job and packer.
+    pub(crate) fn holds_batch(job: &'a Job<'_>, reference: u64, frames: &[u64]) -> bool {
+        let Some(&first) = frames.first() else { return false };
+        if frames.len() > MAX_FRAMES as usize || frames.windows(2).any(|pair| pair[0].checked_add(1) != Some(pair[1])) {
+            return false;
+        }
+        let Some(end) = first.checked_add(frames.len() as u64) else { return false };
+        let Some(proof) = Self::new(job, reference, first..end) else { return false };
+        // Decline every changed Tint, even one behind a fixed cover.
+        if proof.planes.iter().any(|p| p.changed_tint.is_some()) {
+            return false;
+        }
+        match proof.damage() {
+            Damage::Whole => false,
+            Damage::Nothing => true,
+            // Outside the union no footprint or input changed. Inside, require
+            // the same opaque owner over both vacated and newly occupied pixels.
+            Damage::Rect(r) => proof.tile(r).is_some_and(|tile| {
+                tile.kind() == Kind::Identical && frames.iter().all(|&k| tile.exact_source(k) == Some(r))
+            }),
+        }
     }
 
     /// Union of vacated and newly painted footprints over the entire interval.
@@ -209,7 +250,7 @@ impl<'a> Certifier<'a> {
         }
         self.planes
             .iter()
-            .filter(|p| !p.fixed_destination || p.swept != p.before || p.epsilon != 0.0)
+            .filter(|p| !p.fixed_destination || p.swept != p.before || p.changed_tint.is_some())
             .map(|p| union(p.before, p.swept))
             .reduce(union)
             .map_or(Damage::Nothing, Damage::Rect)
@@ -233,8 +274,8 @@ impl<'a> Certifier<'a> {
         if !inside(support, old) || self.planes.iter().take(i).any(|p| intersects(p.before, support)) {
             return None;
         }
-        let kind = if plane.epsilon != 0.0 {
-            Kind::Bounded { epsilon: plane.epsilon }
+        let kind = if let Some(epsilon) = plane.changed_tint {
+            Kind::Bounded { epsilon }
         } else if old == new {
             Kind::Identical
         } else {
@@ -482,4 +523,62 @@ fn pointwise_stack<'a>(layer: &'a Layer, hash: &mut Hash128) -> Option<Option<&'
         }
     }
     Some(amount)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use effectcraft_color::Label;
+    use effectcraft_project::render_queue::{OutputModule, RenderSettings};
+    use effectcraft_project::{Keyframe, Project, Solid, build};
+    use effectcraft_time::FrameRate;
+
+    #[test]
+    fn inactive_layers_still_veto_holds_and_changed_tint_cannot_authorize_one() {
+        let rate = FrameRate::FPS_25;
+        let mut project = Project::default();
+        let mut comp = Comp::new(16, 8, rate, Tick::from_seconds_f64(1.0));
+        let solid = Solid { color: [1.0, 0.0, 0.0], width: 16, height: 8, pixel_aspect: 1.0 };
+        let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+        let mut trimmed = build::layer(&mut project, &comp, "Trimmed", LayerSource::Solid { item }, (16, 8), None);
+        trimmed.in_point = rate.tick_of(4);
+        trimmed.out_point = rate.tick_of(5);
+        comp.layers.push(trimmed);
+        let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (16, 8), None);
+        let spec = effectcraft_effects::find("ec.color.tint").unwrap();
+        let mut tint = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut project.next_id), "Tint", [16.0, 8.0]);
+        tint.get_mut("amount").unwrap().keys = vec![
+            Keyframe::new(rate.tick_of(5), Value::Scalar(0.0)),
+            Keyframe::new(rate.tick_of(6), Value::Scalar(100.0)),
+        ];
+        card.props.sub_mut("effects").unwrap().children.push(tint.into());
+        comp.layers.push(card);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let stop = AtomicBool::new(false);
+        let holds = |project: &Project, reference, frames: &[u64]| {
+            let job = Job {
+                project,
+                comp: id,
+                settings: &RenderSettings::default(),
+                output: &OutputModule::default(),
+                path: "out.mp4",
+                expr: None,
+                footage: &effectcraft_render::NoFootage,
+                accel: None,
+                nested_switches: true,
+                sink: None,
+                options: crate::JobOptions { strict_footage: true, stop: Some(&stop), ..Default::default() },
+            };
+            Certifier::holds_batch(&job, reference, frames)
+        };
+        assert!(holds(&project, 0, &[1, 2]));
+        assert!(!holds(&project, 0, &[1, 3]), "gaps");
+        assert!(!holds(&project, 2, &[3, 4, 5]), "interior activation");
+        assert!(!holds(&project, 5, &[6]), "changed Tint");
+        project.comp_mut(id).unwrap().layers[0].switches.solo = true;
+        assert!(!holds(&project, 0, &[1, 2]), "trimmed solo layer");
+        project.comp_mut(id).unwrap().layers[0].switches.solo = false;
+        stop.store(true, Ordering::Relaxed);
+        assert!(!holds(&project, 0, &[1, 2]), "cancelled job");
+    }
 }
