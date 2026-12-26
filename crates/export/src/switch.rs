@@ -59,8 +59,13 @@ impl Exact {
     }
 
     pub fn on(self) -> bool {
+        self.on_or(false)
+    }
+
+    /// A proven job-specific default never overrides an explicit opt-out.
+    pub(crate) fn on_or(self, default: bool) -> bool {
         let read = |name| std::env::var_os(name).map(|v| v == "1");
-        !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA"))
+        !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA").or(Some(default)))
     }
 }
 

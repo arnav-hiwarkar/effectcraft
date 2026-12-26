@@ -964,6 +964,14 @@ impl<'a> Renderer<'a> {
 
     /// [`Self::comp_frame`] on the CPU compositor only.
     pub fn comp_frame_cpu(&self, comp_id: ItemId, t: Tick) -> Image {
+        // Independent GOPs and cold crops enter here without comp_region.
+        // Pass the canvas-space window once, as the tile's explicit bounds.
+        if let Some(rect) = self.clip
+            && self.depth == 0
+            && let Some(tile) = (Renderer { clip: None, ..*self }).solid_matte_tile(comp_id, t, rect)
+        {
+            return tile;
+        }
         let Some(comp) = self.project.comp(comp_id) else { return Image::new(1, 1) };
         let s = self.opts.scale;
         let (w, h) = frame_size(comp.width, comp.height, s);

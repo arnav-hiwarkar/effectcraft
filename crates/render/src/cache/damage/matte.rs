@@ -45,6 +45,34 @@ impl Renderer<'_> {
         Some((matte, kind))
     }
 
+    /// Cold-crop admission is independent of the current frame. Check every
+    /// layer, including inactive ones, before ignoring any off-window motion.
+    pub fn can_clip_solid_matte(&self, id: ItemId) -> bool {
+        let Some(comp) = self.project.comp(id) else { return false };
+        if !(2..=3).contains(&comp.layers.len())
+            || self.opts.backend != crate::Backend::Cpu
+            || self.clip.is_some()
+            || self.part.is_some()
+            || self.profile.is_some()
+            || self.pipe.levels != Some(255.0)
+            || self.pipe.space.is_some()
+            || !self.output_as_drawn()
+        {
+            return false;
+        }
+        let ctx = self.ctx(id, comp, Tick::ZERO);
+        let mut pairs = comp.layers.iter().filter(|l| l.track_matte.is_some());
+        let Some(fill) = pairs.next() else { return false };
+        pairs.next().is_none()
+            && self.solid_pair(&ctx, fill).is_some()
+            && comp.layers.iter().enumerate().all(|(i, l)| {
+                self.plain_matte_solid(&ctx, l)
+                    && self.bounded(l)
+                    && self.solid_grid(l).is_some()
+                    && !comp.layers.iter().take(i).any(|other| other.id == l.id)
+            })
+    }
+
     // Use the very same scaled source extent and ordered placements as the
     // warp. A second evaluation of an expression is not a proof of equality.
     fn solid_landing(&self, ctx: &EvalCtx, layer: &Layer, (w, h): (u32, u32)) -> Option<Landing> {

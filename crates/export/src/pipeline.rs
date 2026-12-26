@@ -821,7 +821,7 @@ impl<'a> Cx<'a> {
         for r in [crate::JobRenderer::Gpu, crate::JobRenderer::Cpu] {
             caches.of(r).set_gate(job.accel.and_then(|a| a.miss_gate()));
         }
-        let cx = Cx {
+        let mut cx = Cx {
             sequence_overlap: Default::default(),
             sequence_repeats: Default::default(),
             matte_hits: Default::default(),
@@ -848,7 +848,7 @@ impl<'a> Cx<'a> {
             free: Default::default(),
             gop_holds: Default::default(),
             sparse_tiles: crate::switch::Exact::Tiles.on(),
-            clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.on(),
+            clip_crop: false,
             retained_gop_picture: Mutex::default(),
             card_movers: Default::default(),
             av1_displays: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_AV1_HOLDS").is_ok_and(|v| v == "1")).then(Default::default),
@@ -889,6 +889,18 @@ impl<'a> Cx<'a> {
         };
         if let Some(c) = cx.fixed_choice(std::env::var(RENDERER_ENV).ok().as_deref()) {
             cx.decide(c);
+        }
+        if job.output.crop.enabled {
+            // The generated pair has no external reads, stateful effects
+            // or cross-pixel sampling after placement. Preserve the ordinary
+            // opt-in for other crops and both explicit opt-outs.
+            let local_matte = job.options.strict_footage
+                && cx.frame_times.is_none()
+                && !job.output.resize.enabled
+                && job.settings.field_render == FieldRender::Off
+                && cx.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
+                && cx.renderer_on(crate::JobRenderer::Cpu).can_clip_solid_matte(job.comp);
+            cx.clip_crop = crate::switch::Exact::Crop.on_or(local_matte);
         }
         cx
     }

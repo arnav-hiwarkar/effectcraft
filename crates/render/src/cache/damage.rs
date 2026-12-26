@@ -428,7 +428,8 @@ impl<'a> Renderer<'a> {
         if self.opts.backend != crate::Backend::Cpu || self.opts.roi.is_some() || self.clip.is_some() || self.depth != 0 {
             return false;
         }
-        let Some(comp) = self.project.comp(comp) else { return false };
+        let id = comp;
+        let Some(comp) = self.project.comp(id) else { return false };
         let (w, h) = crate::frame_size(comp.width, comp.height, self.opts.scale);
         if !rect.within(w, h) || area(rect) == 0 {
             return false;
@@ -452,7 +453,7 @@ impl<'a> Renderer<'a> {
                 && self.bounded(l)
                 && !cache::has_expression(&l.props)
         };
-        if !comp.layers.iter().all(local) {
+        if !comp.layers.iter().all(local) && !self.can_clip_solid_matte(id) {
             return false;
         }
         self.clip = Some(rect);
@@ -462,9 +463,6 @@ impl<'a> Renderer<'a> {
     /// The pixels of `rect` of `comp`'s frame at `t`, as [`Renderer::comp_frame`] renders them.
     /// For a rectangle [`Renderer::damage`] gave.
     pub fn comp_region(&self, comp: effectcraft_project::ItemId, t: Tick, rect: PxRect) -> Image {
-        if let Some(tile) = self.solid_matte_tile(comp, t, rect) {
-            return tile;
-        }
         Renderer { clip: Some(rect), ..*self }.comp_frame_cpu(comp, t)
     }
 

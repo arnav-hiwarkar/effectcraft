@@ -402,3 +402,70 @@ fn signed_grade_filters_virtual_margins_and_preserves_the_box_fallback() {
         assert_eq!(actual.planes(10, w, h).unwrap(), expected.planes(10, w, h).unwrap());
     }
 }
+
+fn shutter_card() -> (Project, ItemId) {
+    use effectcraft_project::{MatteKind, TrackMatte};
+
+    let (mut p, id) = artwork();
+    p.settings.bit_depth = BitDepth::Bpc8;
+    let mut comp = p.comp(id).unwrap().clone();
+    comp.enable_motion_blur = true;
+    comp.shutter_phase = 0.0;
+    let mask = &mut comp.layers[0];
+    mask.switches.video = false;
+    mask.switches.motion_blur = true;
+    mask.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([38.0, 18.0, 100.0]);
+    mask.props.prop_mut("transform/position").unwrap().keys = [4.0, 10.0, 35.0, 43.5, 61.0, 89.0]
+        .into_iter()
+        .enumerate()
+        .map(|(k, x)| Keyframe::new(FrameRate::FPS_25.tick_of(k as i64), Value::Vec3([x, 22.0, 0.0])))
+        .collect();
+    let layer = mask.id;
+    let size = (comp.width, comp.height);
+    let solid = Solid { width: size.0, height: size.1, color: [0.84, 0.36, 0.5], pixel_aspect: 1.0 };
+    let item = p.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+    let mut fill = build::layer(&mut p, &comp, "Card", LayerSource::Solid { item }, size, None);
+    fill.track_matte = Some(TrackMatte { layer, kind: MatteKind::Luma });
+    comp.layers.push(fill);
+    *p.comp_mut(id).unwrap() = comp;
+    (p, id)
+}
+
+/// Use normal job construction, not a test override of crop admission.
+/// A real movie batch must share a picture when both exposures are
+/// outside the aperture, then erase the old edge on re-entry and exit.
+#[test]
+fn queued_matte_crop_reaches_movie_batches_and_independent_gops() {
+    let (p, id) = shutter_card();
+    let settings = RenderSettings::default();
+    let crop = Crop { enabled: true, top: 13, left: 33, right: 31, bottom: 43, ..Default::default() };
+    for format in [OutputFormat::Hevc, OutputFormat::Av1] {
+        let output = OutputModule { crop, ..OutputModule::for_format(format) };
+        let mut job = job(&p, id, &settings, &output);
+        job.options.strict_footage = true;
+        let cx = Cx::new(&job);
+        let mut full = Cx::new(&job);
+        full.clip_crop = false;
+        let comp = cx.comp().unwrap();
+        let (w, h) = output.output_size(comp, &settings);
+        let size = (Channels::Rgb, w, h);
+        let enabled = crate::switch::Exact::Crop.on_or(true);
+        assert_eq!(cx.draws_parts(comp, w, h), enabled);
+        let input = Input::Yuv420(Yuv420::default());
+        let held = Held::new();
+        let mut batch = block_on(cx.movie_frames(comp, vec![0], &held, size, input));
+        batch.extend(block_on(cx.movie_frames(comp, vec![1, 2, 3, 4, 5], &held, size, input)));
+        assert_eq!(batch.len(), 6);
+        assert_eq!(Arc::ptr_eq(&batch[0], &batch[1]), enabled);
+        let order = vec![5, 2, 0, 3, 4, 1];
+        let gop = block_on(cx.gop_frames(comp, order.clone(), size, input, false));
+        assert_eq!(gop.len(), order.len());
+        for (k, independent) in order.into_iter().zip(gop) {
+            let image = full.frame(full.comp().unwrap(), k);
+            let expected = input.pack(&full, full.comp().unwrap(), &image, Channels::Rgb, w, h);
+            let planes = expected.planes(8, w, h).unwrap();
+            assert_eq!(batch[k as usize].planes(8, w, h).unwrap(), planes, "{format:?} movie {k}");
+            assert_eq!(independent.planes(8, w, h).unwrap(), planes, "{format:?} GOP {k}");
+        }
+    }
+}
