@@ -294,6 +294,37 @@ fn reused_placement_matches_identity_parent_through_clipping_and_shutter_samplin
 }
 
 #[test]
+fn odd_rotated_damage_includes_every_pose_and_refuses_camera_crossings() {
+    use effectcraft_geom::{Mat3, vec2};
+    use effectcraft_raster::{Sampling, WarpOpts, composite_warp};
+
+    let buf = crate::Buf { img: crate::Image::filled(17, 9, [1.0; 4]), offset: [0.0; 2], scale: 1.0 };
+    let (w, h) = (103, 71);
+    let poses = [
+        Mat3::translate(vec2(2.25, 7.5)) * Mat3::rotate_deg(89.999),
+        Mat3::translate(vec2(79.5, 68.75)) * Mat3::rotate_deg(-42.5) * Mat3::scale(vec2(-1.25, 0.75)),
+    ];
+    let mut at = crate::Placement { matrices: poses.to_vec(), sampling: Sampling::Bicubic, seed: 0 };
+    let rect = crate::layers::land_rect(&at, &buf, w, h);
+    assert!(rect.x1 < w || rect.y1 < h);
+    for pose in poses {
+        let mut image = crate::Image::new(w, h);
+        composite_warp(&mut image, &buf.img, &pose, &WarpOpts { sampling: at.sampling, ..Default::default() });
+        assert!(image.data.iter().any(|p| p[3] > 0.0));
+        for (i, px) in image.data.iter().enumerate().filter(|(_, p)| p[3] > 0.0) {
+            let (x, y) = (i as u32 % w, i as u32 / w);
+            assert!((rect.x0..rect.x1).contains(&x) && (rect.y0..rect.y1).contains(&y), "{px:?} at {x},{y}");
+        }
+    }
+    for depth in [[-1.0, 0.0, 17.0], [-1.0, 0.0, 8.0], [f64::INFINITY, 0.0, 1.0]] {
+        at.matrices.push(Mat3([[1.0, 0.0, 1.0], [0.0, 1.0, 1.0], depth]));
+        let r = crate::layers::land_rect(&at, &buf, w, h);
+        assert_eq!([r.x0, r.y0, r.x1, r.y1], [0, 0, w, h]);
+        at.matrices.pop();
+    }
+}
+
+#[test]
 fn a_blurred_layer_leaves_only_where_it_lands_to_requantise() {
     use crate::color::Region;
 

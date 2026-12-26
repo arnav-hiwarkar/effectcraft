@@ -577,10 +577,7 @@ impl<'a> Renderer<'a> {
         let (w, h) = (buf.img.width as f64, buf.img.height as f64);
         let mut covered: Option<color::PxRect> = None;
         for m in &pl.matrices {
-            let c = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| m.apply(vec2(x, y)));
-            let (x0, x1) = (c.iter().map(|p| p.x).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max));
-            let (y0, y1) = (c.iter().map(|p| p.y).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max));
-            let Some(r) = color::PxRect::covering(x0, y0, x1, y1, 3.0) else { return Region::Full };
+            let Some(r) = placement_rect(m, w, h) else { return Region::Full };
             covered = Some(covered.map_or(r, |o| color::PxRect { x0: o.x0.min(r.x0), y0: o.y0.min(r.y0), x1: o.x1.max(r.x1), y1: o.y1.max(r.y1) }));
         }
         covered.map_or(Region::Full, Region::Rect)
@@ -1751,18 +1748,38 @@ pub(crate) fn styled_rect(layer: &Layer, st: &StyledLayer, pl: &StyledPlacement,
     r
 }
 
+/// Bound a transformed buffer only when the entire rectangle lies in
+/// front of the camera. The homogeneous denominator is affine, so its
+/// minimum is at a corner. Mat3::apply alone returns a finite numerator
+/// at zero depth, and min/max can otherwise discard NaN corners.
+fn placement_rect(m: &Mat3, width: f64, height: f64) -> Option<color::PxRect> {
+    let [a, b, c] = m.0[2];
+    let (mut x0, mut x1) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (x, y) in [(0.0, 0.0), (width, 0.0), (0.0, height), (width, height)] {
+        let depth = a * x + b * y + c;
+        if !depth.is_finite() || depth <= 0.0 {
+            return None;
+        }
+        let p = m.apply(vec2(x, y));
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return None;
+        }
+        x0 = x0.min(p.x);
+        x1 = x1.max(p.x);
+        y0 = y0.min(p.y);
+        y1 = y1.max(p.y);
+    }
+    color::PxRect::covering(x0, y0, x1, y1, 3.0)
+}
+
 /// Canvas pixels (of `w` × `h`) that `buf` may cover at any of `at`'s sub-samples.
 pub(crate) fn land_rect(at: &Placement, buf: &Buf, w: u32, h: u32) -> color::PxRect {
     let empty = color::PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
     let (bw, bh) = (buf.img.width as f64, buf.img.height as f64);
     let mut r = empty;
     for m in &at.matrices {
-        let c = [(0.0, 0.0), (bw, 0.0), (0.0, bh), (bw, bh)].map(|(x, y)| m.apply(vec2(x, y)));
-        let (x0, x1) = (c.iter().map(|p| p.x).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max));
-        let (y0, y1) = (c.iter().map(|p| p.y).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max));
-        // A corner at or behind the camera plane lands nowhere finite; the buffer may then
-        // cover any of the canvas, so do not narrow the work to a rectangle.
-        let Some(q) = color::PxRect::covering(x0, y0, x1, y1, 3.0) else {
+        let Some(q) = placement_rect(m, bw, bh) else {
             return color::PxRect { x0: 0, y0: 0, x1: w, y1: h };
         };
         r = join_rect(r, q);
