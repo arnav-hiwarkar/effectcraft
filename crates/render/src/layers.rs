@@ -1004,11 +1004,18 @@ impl<'a> Renderer<'a> {
     /// What [`Self::place_changed`] draws on transparent black in Normal mode, and its origin.
     fn isolated_crop(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32) -> Option<(Image, u32, u32)> {
         if pl.matrices.len() != 1 {
-            // A shutter's weighted sum is blended after it, once.
+            // Resolve the weighted sum over transparent black in place. Keep
+            // the alpha test before opacity and the same blend arithmetic as
+            // Image::blend_from (including nonfinite and signed-zero inputs).
             let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
-            let (acc, x, y) = WarpSource::new(&buf.img).isolated(size, &pl.matrices, &sum)?;
-            let mut img = Image::new(acc.width, acc.height);
-            img.blend_from(&acc, BlendMode::Normal, opacity, 0);
+            let (mut img, x, y) = WarpSource::new(&buf.img).isolated(size, &pl.matrices, &sum)?;
+            img.data.par_iter_mut().with_min_len(1024).for_each(|p| {
+                *p = if p[3] <= 0.0 {
+                    [0.0; 4]
+                } else {
+                    effectcraft_color::blend_pixel(BlendMode::Normal, [0.0; 4], p.map(|c| c * opacity), 0.5)
+                };
+            });
             return Some((img, x, y));
         }
         let opts = WarpOpts { sampling: pl.sampling, opacity, clip: self.clip.map(|c| c.to_rect()), ..Default::default() };
