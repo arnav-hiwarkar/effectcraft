@@ -25,6 +25,9 @@ pub enum Provider {
     AomAv1LumaGrain,
     AomAv1Realtime10,
     AomAv1Good6,
+    AomAv1Realtime8Screen,
+    AomAv1Realtime10Screen,
+    AomAv1Good6Screen,
     KvazaarHevcFast,
     /// Main screen content with periodic closed IDRs and no fractional search.
     KvazaarHevcScreen,

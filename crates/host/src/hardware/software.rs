@@ -10,7 +10,10 @@
 
 mod aom_loop;
 mod holds;
+mod screen;
 mod svt;
+
+pub(super) use screen::graphics;
 
 use std::io;
 use std::path::PathBuf;
@@ -33,6 +36,7 @@ pub(super) struct Software {
     provider: Provider,
     shared: Option<svt::Preset>,
     loop_seed: bool,
+    pub(super) auto_screen: bool,
     holds: bool,
     program: PathBuf,
     /// The program must have this SHA-256. Without one the export states what it ran.
@@ -61,11 +65,12 @@ fn pin(text: &str) -> Result<[u8; 32], String> {
 }
 
 impl Software {
-    /// The experimental grain recipes and shared SVT presets require a pin.
+    /// Experimental recipes require an explicit program pin.
     pub fn parse(api: &str, program: &str) -> Option<Result<Self, String>> {
         let (name, digest) = api.split_once('@').map_or((api, None), |(name, digest)| (name, Some(digest)));
         let name = name.to_ascii_lowercase();
         let shared = svt::Preset::parse(&name);
+        let auto_screen = name == "aom-av1-rt10-auto";
         let loop_seed = matches!(name.as_str(), "aom-av1-rt10-loop" | "kvazaar-screen-loop");
         if loop_seed && digest.is_none() {
             return Some(Err("the experimental loop helper requires @sha256:HEX".into()));
@@ -90,8 +95,11 @@ impl Software {
             "svt-av1-grain8" => Provider::SvtAv1P10Grain8,
             "aom-av1" => Provider::AomAv1Realtime8,
             "aom-av1-luma-grain" => Provider::AomAv1LumaGrain,
-            "aom-av1-rt10" | "aom-av1-rt10-loop" => Provider::AomAv1Realtime10,
+            "aom-av1-rt10" | "aom-av1-rt10-loop" | "aom-av1-rt10-auto" => Provider::AomAv1Realtime10,
             "aom-av1-good6" => Provider::AomAv1Good6,
+            "aom-av1-rt8-screen" => Provider::AomAv1Realtime8Screen,
+            "aom-av1-rt10-screen" => Provider::AomAv1Realtime10Screen,
+            "aom-av1-good6-screen" => Provider::AomAv1Good6Screen,
             "kvazaar" => Provider::KvazaarHevcFast,
             "kvazaar-screen" | "kvazaar-screen-loop" => Provider::KvazaarHevcScreen,
             "kvazaar-intra" | "kvazaar-holds" => Provider::KvazaarHevcIntra,
@@ -100,11 +108,15 @@ impl Software {
             "kvazaar-b8" => Provider::KvazaarHevcB8,
             _ => return None,
         };
+        let screen = matches!(provider, Provider::AomAv1Realtime8Screen | Provider::AomAv1Realtime10Screen | Provider::AomAv1Good6Screen);
+        if (screen || auto_screen) && digest.is_none() {
+            return Some(Err("the experimental libaom screen helper requires @sha256:HEX".into()));
+        }
         let program = PathBuf::from(program);
         if !program.is_absolute() {
             return Some(Err("a software encoder needs an absolute executable path".into()));
         }
-        Some(digest.map(pin).transpose().map(|pin| Self { provider, program, pin, shared, loop_seed, holds }))
+        Some(digest.map(pin).transpose().map(|pin| Self { provider, program, pin, shared, loop_seed, auto_screen, holds }))
     }
 
     pub fn name(&self) -> &'static str {
@@ -117,6 +129,9 @@ impl Software {
         if self.loop_seed {
             return "libaom (experimental realtime 10 loop, bitrate history may restart, bytes may change)";
         }
+        if self.auto_screen {
+            return "libaom (realtime 10 automatic content tune)";
+        }
         match self.provider {
             Provider::SvtAv1P10 => "SVT-AV1",
             Provider::SvtAv1P10Grain8 => "SVT-AV1 P10 (experimental denoise + film grain 8 requested, changes pixels)",
@@ -124,6 +139,9 @@ impl Software {
             Provider::AomAv1LumaGrain => "libaom (realtime 8, experimental added luma grain requested, changes pixels)",
             Provider::AomAv1Realtime10 => "libaom (realtime 10 requested)",
             Provider::AomAv1Good6 => "libaom (good 6 requested)",
+            Provider::AomAv1Realtime8Screen => "libaom (realtime 8 screen, palette and intra-block copy requested)",
+            Provider::AomAv1Realtime10Screen => "libaom (realtime 10 screen, palette and intra-block copy requested)",
+            Provider::AomAv1Good6Screen => "libaom (good 6 screen, palette and intra-block copy requested)",
             Provider::KvazaarHevcFast => "Kvazaar",
             Provider::KvazaarHevcScreen => "Kvazaar (experimental screen, transform skip requested, integer motion search)",
             Provider::KvazaarHevcIntra if self.holds => "Kvazaar (experimental held IDRs, output bytes may change)",
@@ -175,6 +193,18 @@ impl Software {
         Ok(request)
     }
 
+    fn tuned(&self, mut request: Request, graphics: bool) -> (Request, &'static str) {
+        if !self.auto_screen {
+            return (request, self.name());
+        }
+        if graphics {
+            request.provider = Provider::AomAv1Realtime10Screen;
+            (request, "libaom (automatic realtime 10, screen, palette and intra-block copy requested)")
+        } else {
+            (request, "libaom (automatic realtime 10, default content tune)")
+        }
+    }
+
     /// Run the trial and start the encoder for the whole movie.
     pub fn open<'a>(
         &self,
@@ -182,9 +212,10 @@ impl Software {
         by: Instant,
         stop: Option<&'a AtomicBool>,
         earlier: &str,
+        graphics: bool,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         let declined = HardwareRefusal::Declined;
-        let request = self.request(r).map_err(declined)?;
+        let (request, name) = self.tuned(self.request(r).map_err(declined)?, graphics);
         if let Some(preset) = self.shared {
             let expected_sha256 = self.pin.ok_or_else(|| declined("missing SVT helper pin".into()))?;
             let install = Install { executable: &self.program, expected_sha256 };
@@ -218,7 +249,7 @@ impl Software {
         };
         let description = format!(
             "{} (installed software encoder, sha256 {} {verified}), {rate}, trial of {frames} frames passed{timing}{parallel}{earlier}",
-            self.name(),
+            name,
             hex(&sha256),
         );
         let job = Job { stream, config, stop, description, den: i64::from(request.fps_den), samples, groups, probe, quality: r.quality, rejected: false };
@@ -275,6 +306,9 @@ fn trial_request(whole: Request) -> Request {
             | Provider::AomAv1LumaGrain
             | Provider::AomAv1Realtime10
             | Provider::AomAv1Good6
+            | Provider::AomAv1Realtime8Screen
+            | Provider::AomAv1Realtime10Screen
+            | Provider::AomAv1Good6Screen
             | Provider::KvazaarHevcFast
             | Provider::KvazaarHevcScreen
             | Provider::KvazaarHevcWpp
@@ -829,6 +863,43 @@ mod tests {
             assert!(name(&format!("aom-av1@{bad}")).is_some_and(|r| r.is_err()), "{bad}");
         }
         assert!(Software::parse("svt-av1", "SvtAv1EncApp").is_some_and(|r| r.is_err()));
+    }
+
+    #[test]
+    fn graphics_hint_is_local_to_the_automatic_recipe_and_one_job() {
+        let parse = |api: &str| Software::parse(&format!("{api}@sha256:{}", "ab".repeat(32)), "/opt/aomenc").unwrap().unwrap();
+        let av1 = HardwareRequest { frames: 120, ..request(HardwareCodec::Av1) };
+        assert!(Software::parse("aom-av1-rt10-auto", "/opt/aomenc").unwrap().is_err());
+        let auto = parse("aom-av1-rt10-auto");
+        let base = auto.request(&av1).unwrap();
+        let (graphics, label) = auto.tuned(base, true);
+        assert!(label.contains("screen"));
+        assert_eq!(graphics, Request { provider: Provider::AomAv1Realtime10Screen, ..base });
+        assert_eq!(auto.tuned(base, false).0, base);
+        for api in ["aom-av1-rt10", "aom-av1-good6-screen", "aom-av1-rt10-loop"] {
+            let fixed = parse(api);
+            let whole = fixed.request(&av1).unwrap();
+            assert_eq!(fixed.tuned(whole, true), fixed.tuned(whole, false));
+        }
+    }
+
+    #[test]
+    fn screen_trials_keep_the_requested_tune_and_refuse_unsupported_input() {
+        let av1 = request(HardwareCodec::Av1);
+        for api in ["aom-av1-rt8-screen", "aom-av1-rt10-screen", "aom-av1-good6-screen"] {
+            let parse = |name| Software::parse(name, "/opt/aomenc").unwrap();
+            assert!(parse(api).is_err());
+            let encoder = parse(&format!("{api}@sha256:{}", "ab".repeat(32))).unwrap();
+            assert!(encoder.name().contains("screen"));
+            let whole = encoder.request(&av1).unwrap();
+            let short = trial_request(Request { frames: whole.keyint, ..whole });
+            assert!(short.frames < whole.keyint);
+            assert_eq!(short.provider, whole.provider);
+            assert_eq!(trial_request(whole).provider, whole.provider);
+            for r in [HardwareRequest { bit_depth: 10, ..av1 }, HardwareRequest { width: 1919, ..av1 }, HardwareRequest { height: 1079, ..av1 }] {
+                assert!(encoder.request(&r).is_err());
+            }
+        }
     }
 
     #[test]

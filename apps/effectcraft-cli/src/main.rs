@@ -158,6 +158,10 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            Add -probe to vt, nvenc, amf, qsv or vaapi for a live bitrate trial.
                                            Each bridge receives its own API selection. Probe packets alone cannot
                                            confirm hardware execution. See docs/tessera/hardware.md.
+                                           Linux aom-av1-rt8-screen, aom-av1-rt10-screen and aom-av1-good6-screen
+                                           require @sha256:HEX and request screen tuning, palette and intra-block copy.
+                                           aom-av1-rt10-auto@sha256:HEX selects screen tuning for simple graphics
+                                           spans and default realtime 10 tuning for mixed or uncertain content.
                                            Linux aom-av1-rt10-loop@sha256:HEX replays matching AV1 keyframe groups.
                                            Requires at least two complete groups of 2 to 300 frames. A mismatch
                                            restarts bitrate control and may change the output. Experimental.
