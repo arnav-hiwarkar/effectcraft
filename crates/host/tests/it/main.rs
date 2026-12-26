@@ -7,6 +7,8 @@ mod dolby_vision;
 mod exr_layers;
 mod footage_reload;
 mod gif_animates;
+#[cfg(not(target_arch = "wasm32"))]
+mod hardware_video;
 mod library;
 mod memory_budget;
 mod path_nulls;
