@@ -73,7 +73,17 @@ impl YuvPipe {
         }
         let mut params = parameters(layout, bg, Conversion::Main10);
         params[12] |= mode | (u8::from(full) << 4);
-        Some(MovieKernel { pipe: self.master_pipe(device)?, layout, params, size, active, loads: pixels, input_size: dst.size, patch_codes: None })
+        Some(MovieKernel {
+            path: super::Path::Master,
+            pipe: self.master_pipe(device)?,
+            layout,
+            params,
+            size,
+            active,
+            loads: pixels,
+            input_size: dst.size,
+            patch_codes: None,
+        })
     }
 }
 

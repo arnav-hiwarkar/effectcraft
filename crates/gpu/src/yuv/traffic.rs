@@ -41,6 +41,7 @@ pub(super) enum Path {
     TemporarySurface,
     Rgba,
     Vp9Alpha,
+    Master,
 }
 
 /// Cumulative byte counts for packed movie conversions on one context.
@@ -93,6 +94,7 @@ pub struct PackedTraffic {
     pub temporary_surface: PackedPathTraffic,
     pub rgba: PackedPathTraffic,
     pub vp9_alpha: PackedPathTraffic,
+    pub master: PackedPathTraffic,
 }
 
 impl PackedTraffic {
@@ -106,6 +108,7 @@ impl PackedTraffic {
             Path::TemporarySurface => &mut self.temporary_surface,
             Path::Rgba => &mut self.rgba,
             Path::Vp9Alpha => &mut self.vp9_alpha,
+            Path::Master => &mut self.master,
         }
     }
 
