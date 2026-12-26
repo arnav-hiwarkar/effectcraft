@@ -1516,11 +1516,11 @@ impl<'a> Renderer<'a> {
         match canvas.bytes() {
             Some(px) => table.map_bytes(px, |row| {
                 let storage = color::PxRect { x0: 0, y0: 0, x1: row.len() as u32, y1: 1 };
-                self.adjust_in_bands(ctx, run, (row, storage), None);
+                self.adjust_in_bands(ctx, run, (row, storage), None, false);
             }),
             None => table.map_floats(&mut canvas.image().data, |row| {
                 let storage = color::PxRect { x0: 0, y0: 0, x1: row.len() as u32, y1: 1 };
-                self.adjust_in_bands(ctx, run, (row, storage), None);
+                self.adjust_in_bands(ctx, run, (row, storage), None, false);
             }),
         }
         true
@@ -1705,14 +1705,21 @@ impl<'a> Renderer<'a> {
     fn adjust_canvas(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], canvas: &mut Canvas, matte: Option<&Coverage>) {
         canvas.with_pointwise(
             self.clip,
-            |px, storage| self.adjust_in_bands(ctx, run, (px, storage), matte),
-            |px, storage| self.adjust_in_bands(ctx, run, (px, storage), matte),
+            |px, storage| self.adjust_in_bands(ctx, run, (px, storage), matte, true),
+            |px, storage| self.adjust_in_bands(ctx, run, (px, storage), matte, false),
         );
     }
 
     /// Pointwise adjustments over the drawn part of the canvas. A matte
     /// belongs to a single adjustment and always ends a full-coverage run.
-    fn adjust_in_bands<P: Stored>(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], (canvas, storage): (&mut [P], color::PxRect), matte: Option<&Coverage>) {
+    fn adjust_in_bands<P: Stored>(
+        &self,
+        ctx: &EvalCtx,
+        run: &[(&Layer, f32)],
+        (canvas, storage): (&mut [P], color::PxRect),
+        matte: Option<&Coverage>,
+        byte_canvas: bool,
+    ) {
         let r = self.clip.map_or(storage, |clip| clip.intersect(storage));
         // Where nothing is covered the canvas stays as it is.
         let r = matte.map_or(r, |m| m.rect().intersect(r));
@@ -1735,6 +1742,18 @@ impl<'a> Renderer<'a> {
             }
             _ => None,
         };
+        // A zero matte leaves already rounded bytes unchanged. The grade is
+        // finite after integer quantization and no later transfer intervenes.
+        // Float backdrops may still need rounding, and stencils can clear them.
+        let sparse = matte.filter(|m| {
+            byte_canvas
+                && (x1 - x0) * (y1 - y0) >= 64 * 1024
+                && m.opaque_extent.is_none()
+                && self.pipe.levels == Some(255.0)
+                && !self.pipe.linear_blend
+                && self.active_accel().is_none()
+                && matches!(run, [(l, alpha)] if alpha.is_finite() && !l.blend_mode.is_stencil() && l.parent.is_none() && !cache::has_expression(&l.props))
+        });
         // The pointwise allowlist excludes effects that read mask paths.
         let anywhere = matte.is_none();
         canvas[y0 * stride..y1 * stride].par_chunks_mut(band * stride).enumerate().for_each(|(b, rows)| {
@@ -1747,9 +1766,14 @@ impl<'a> Renderer<'a> {
                 colours.spread(rows, stride, x0..x1);
                 return;
             }
-            let matte = matte.map(|m| (m, r.x0 as usize, top));
+            let active = sparse.map_or(0..x1 - x0, |m| m.band_columns(r.x0 as usize, top, x1 - x0, rows.len() / stride));
+            if active.is_empty() {
+                return;
+            }
+            let matte = matte.map(|m| (m, r.x0 as usize + active.start, top));
+            let cols = x0 + active.start..x0 + active.end;
             for &(layer, opacity) in run {
-                self.adjust_band(ctx, layer, rows, Band { stride, cols: x0..x1, matte, grade: grade.as_ref() }, opacity);
+                self.adjust_band(ctx, layer, rows, Band { stride, cols: cols.clone(), matte, grade: grade.as_ref() }, opacity);
             }
         });
     }
@@ -1896,6 +1920,31 @@ impl Coverage {
         }
         let first = (y - top) * stride + (start - left);
         (start - x, &self.image.data[first..first + (end - start)])
+    }
+
+    /// Columns touched in this band, relative to its left edge. The outer
+    /// rectangle can span a whole canvas for just two distant mask islands.
+    fn band_columns(&self, x: usize, top: usize, width: usize, height: usize) -> std::ops::Range<usize> {
+        let mut left = width;
+        let mut right = 0;
+        for y in top..top + height {
+            let (_, row) = self.row(y, x, width);
+            if row.len() != width {
+                return 0..width;
+            }
+            if let Some(i) = row[..left].iter().position(|p| p[3] != 0.0) {
+                left = i;
+            } else if left == width {
+                continue;
+            }
+            if let Some(i) = row[right..].iter().rposition(|p| p[3] != 0.0) {
+                right += i + 1;
+            }
+            if left == 0 && right == width {
+                break;
+            }
+        }
+        left.min(right)..right
     }
 
     /// Non-Normal blends receive the adjusted image at rect()'s origin.
@@ -2470,5 +2519,49 @@ fn inverse_edge_stripes_match_expanded_coverage_and_trim_before_mixing() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn separated_mask_islands_grade_the_same_bytes_as_the_dense_rectangle() {
+    use effectcraft_color::Label;
+    use effectcraft_project::{BitDepth, Project, Solid, build};
+    use effectcraft_time::FrameRate;
+
+    let mut p = Project::default();
+    p.settings.bit_depth = BitDepth::Bpc8;
+    let mut comp = Comp::new(1024, 768, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+    let solid = Solid { width: 1024, height: 768, color: [1.0; 3], pixel_aspect: 1.0 };
+    let item = p.add_item("Grade", Label::Red, None, ItemKind::Solid(solid));
+    let mut layer = build::layer(&mut p, &comp, "Grade", LayerSource::Solid { item }, (1024, 768), None);
+    layer.switches.adjustment = true;
+    let spec = effectcraft_effects::find("ec.channel.invert").unwrap();
+    let grade = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut p.next_id), spec.name, [1024.0, 768.0]);
+    layer.props.sub_mut("effects").unwrap().children.push(grade.into());
+    comp.layers.push(layer);
+    let cid = p.add_item("Islands", Label::Red, None, ItemKind::Comp(comp.into()));
+    let r = Renderer::new(&p, &crate::NoFootage, Default::default());
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let storage = color::PxRect { x0: 71, y0: 43, x1: 584, y1: 444 };
+    let mut coverage = Image::new(501, 395);
+    coverage.set(1, 2, [0.57; 4]);
+    coverage.set(498, 391, [1.0; 4]);
+    coverage.set(53, 301, [f32::from_bits(1); 4]);
+    coverage.set(405, 313, [f32::NAN; 4]);
+    let matte = Coverage::placed(coverage, 76, 47);
+    assert!(matte.band_columns(76, 174, 501, 127).is_empty());
+    let exceptional = matte.band_columns(76, 301, 501, 127);
+    assert!(exceptional.contains(&53) && exceptional.contains(&405) && exceptional.len() < 501);
+    let mut layer = ctx.comp.layers[0].clone();
+    for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::StencilAlpha] {
+        layer.blend_mode = mode;
+        let draw = |sparse| {
+            let mut pixels = vec![[23u8, 58, 91, 177]; 513 * 401];
+            r.adjust_in_bands(&ctx, &[(&layer, 0.71)], (&mut pixels, storage), Some(&matte), sparse);
+            pixels
+        };
+        let expected = draw(false);
+        assert_ne!(expected[6 * 513 + 6], [23, 58, 91, 177]);
+        assert!(draw(true) == expected, "{mode:?}");
     }
 }
