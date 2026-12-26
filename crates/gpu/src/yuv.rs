@@ -9,6 +9,9 @@ use wgpu::util::DeviceExt;
 
 use crate::context::{Enc, GpuImage};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod lease;
+
 pub(crate) struct YuvPipe {
     bgl: wgpu::BindGroupLayout,
     pipe: wgpu::ComputePipeline,
