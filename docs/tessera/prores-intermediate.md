@@ -115,8 +115,9 @@ Resize and per-frame logging off. This avoids storing the cropped RGBA
 float image. A crop of 3840 × 2160 has about 126.6 MiB of float pixels.
 That is an allocation estimate. Export time and peak memory are unmeasured.
 
-With `EFFECTCRAFT_TESSERA_CROP=1`, small local artwork can also render
-only the intersecting source rectangle. The renderer chooses fields by
+Native CPU jobs can also render small crops of local artwork inside
+the intersecting source rectangle by default. Set `EFFECTCRAFT_TESSERA_CROP=0`
+for full-frame drawing. The renderer chooses fields by
 original row number. The writer starts chroma pairs at the left edge of
 the output, even with an odd cut or pad. Negative edges add transparent
 pixels. RGB shows the composition background there, while RGBA retains

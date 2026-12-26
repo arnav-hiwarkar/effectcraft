@@ -1,6 +1,9 @@
 # One switch for the exact features
 
-**Unmeasured. No speed claim.** Off by default, but for one part of exact holds: eligible strict RGB frames of one
+**Unmeasured. No speed claim.** Two paths run by default on native exports.
+Small CPU output crops can draw local artwork inside the requested window.
+Set `EFFECTCRAFT_TESSERA_CROP=0` to compare against full-frame drawing.
+For exact holds, eligible strict RGB frames of one
 parallel group pass that have the same picture key are drawn once, as consecutive
 frames always were. `EFFECTCRAFT_TESSERA_HOLDS=0` or `EFFECTCRAFT_TESSERA=0` turns that off too.
 
@@ -29,6 +32,7 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |---|---|
 |Exact holds, one stream|Yes, once the job has settled on the CPU. Each reused picture passes on the record of the files it was drawn from.|
 |Exact holds, parallel groups|Settled CPU or GPU jobs with strict footage and undithered RGB-to-4:2:0 input can group a pass by picture key. Missing keys require their own draws. Per-frame logging, ProRes and VP9 with alpha stay on the ordinary path.|
+|Output crop|Yes, when the CPU draws a small crop of a local layer stack. Both fields retain the source row coordinates.|
 |Tiles, card holds|Yes, on the same terms.|
 |Sequence repeats|Yes, for strict CPU image sequences with a disk cache. Each hit needs a file already stored in an earlier batch of this job.|
 |Group repeats|Yes, and only there: they need the disk cache. With a settled CPU renderer or a single GPU encoding lane.|

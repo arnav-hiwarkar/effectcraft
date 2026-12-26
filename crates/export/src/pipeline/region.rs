@@ -43,6 +43,26 @@ fn job<'a>(project: &'a Project, comp: ItemId, settings: &'a RenderSettings, out
 }
 
 #[test]
+fn short_cpu_export_uses_eligible_crops_unless_disabled() {
+    let (mut project, id) = artwork();
+    project.comp_mut(id).unwrap().work_area = (Tick::ZERO, FrameRate::FPS_25.tick_of(7));
+    let crop = Crop { enabled: true, top: 13, left: 17, right: 47, bottom: 39, ..Default::default() };
+    let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+    let settings = RenderSettings::default();
+    let enabled = !cfg!(target_arch = "wasm32")
+        && std::env::var_os("EFFECTCRAFT_TESSERA_CROP").or_else(|| std::env::var_os("EFFECTCRAFT_TESSERA")).is_none_or(|v| v == "1");
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        project.settings.bit_depth = depth;
+        let job = job(&project, id, &settings, &output);
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        assert!(settings.frame_count(comp) < PROBE_MIN_JOB);
+        let sample = block_on(cx.render_sample(comp, 3, crate::JobRenderer::Cpu));
+        assert_eq!(matches!(sample, Sample::Cropped { .. }), enabled, "{depth:?}");
+    }
+}
+
+#[test]
 fn short_cpu_stencil_export_keeps_odd_field_crops_and_movie_planes() {
     use effectcraft_color::BlendMode;
 
