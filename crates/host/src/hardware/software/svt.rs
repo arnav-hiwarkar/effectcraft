@@ -242,6 +242,18 @@ impl Job<'_> {
     fn active(&self) -> Result<(), ExportError> {
         if self.ended { Err(ExportError::Encode("SVT stream ended".into())) } else { Ok(()) }
     }
+
+    // Reusing slot contents saves only the three positioned writes. Keep
+    // backpressure, cancellation, ordinal submission and drain identical.
+    fn send(&mut self, prepare: impl FnOnce(&mut Ring) -> io::Result<u32>) -> Result<(), ExportError> {
+        self.active()?;
+        while self.ring.full() {
+            self.event(false).map_err(|e| self.failure(e))?;
+        }
+        self.peer.check(Instant::now() + STALL).map_err(|e| self.failure(e))?;
+        let index = prepare(&mut self.ring).map_err(|e| self.failure(e))?;
+        self.peer.wire.write_all(&index.to_le_bytes()).map_err(|e| self.failure(e))
+    }
 }
 
 impl HardwareJob for Job<'_> {
@@ -258,13 +270,14 @@ impl HardwareJob for Job<'_> {
         0
     }
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
-        self.active()?;
-        while self.ring.full() {
-            self.event(false).map_err(|e| self.failure(e))?;
-        }
-        self.peer.check(Instant::now() + STALL).map_err(|e| self.failure(e))?;
-        let index = self.ring.write(y, u, v).map_err(|e| self.failure(e))?;
-        self.peer.wire.write_all(&index.to_le_bytes()).map_err(|e| self.failure(e))
+        self.send(|ring| ring.write(y, u, v))
+    }
+    fn retains_planar_pair(&self) -> bool {
+        true
+    }
+    fn repeat_planar(&mut self, source: u64) -> Result<bool, ExportError> {
+        self.send(|ring| ring.reuse(source))?;
+        Ok(true)
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.active()?;
