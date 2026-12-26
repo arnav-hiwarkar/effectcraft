@@ -364,7 +364,11 @@ impl<'a> Resolver<'a> {
     }
 
     pub fn resolve(&self, req: &Req) -> Resp {
-        self.try_resolve(req).unwrap_or(Resp::Null)
+        self.resolve_with_samples(req, &mut crate::sample::Samples::default())
+    }
+
+    pub(crate) fn resolve_with_samples(&self, req: &Req, samples: &mut crate::sample::Samples) -> Resp {
+        self.try_resolve(req, samples).unwrap_or(Resp::Null)
     }
 
     /// Resolve an ancestor from its UID path while preserving child indexing.
@@ -422,7 +426,7 @@ impl<'a> Resolver<'a> {
         Some(node_resp(path, n, index))
     }
 
-    fn try_resolve(&self, req: &Req) -> Option<Resp> {
+    fn try_resolve(&self, req: &Req, samples: &mut crate::sample::Samples) -> Option<Resp> {
         let project = self.ctx.project;
         Some(match req {
             Req::CompInfo { comp } => {
@@ -621,7 +625,8 @@ impl<'a> Resolver<'a> {
             Req::Sample { comp, layer, x, y, rx, ry, post, t } => {
                 let l = self.layer(*comp, *layer)?;
                 let f = |b: &Secs| f64::from_bits(*b);
-                Resp::nums(crate::sample::sample_image(self.ctx, ItemId(*comp), l, [f(x), f(y)], [f(rx), f(ry)], *post, f(t))?.map(|v| v as f64))
+                let area = ([f(x), f(y)], [f(rx), f(ry)]);
+                Resp::nums(samples.sample_image(self.ctx, ItemId(*comp), l, area, *post, f(t))?.map(|v| v as f64))
             }
             Req::Markers { comp, layer } => {
                 let marks: Vec<(f64, &effectcraft_project::Marker)> = match layer {

@@ -94,7 +94,7 @@ impl ExprHost for Expressions {
     fn cycles_through(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, watched: Uid) -> Option<bool> {
         let watch = Watch { watched, cycle: AtomicBool::new(false), failed: AtomicBool::new(false) };
         // Its own value doesn't matter, only what it asks for on the way.
-        let _ = sample::apart(|| watch.eval(ctx, layer, prop, &prop.value_at(layer.layer_time(ctx.time))));
+        let _ = watch.eval(ctx, layer, prop, &prop.value_at(layer.layer_time(ctx.time)));
         let cycle = watch.cycle.into_inner();
         (cycle || !watch.failed.into_inner()).then_some(cycle)
     }
@@ -262,6 +262,7 @@ fn evaluate_out(
     foresee::answer(&resolver, text, now, &mut frame);
     FRAMES.with(|f| f.borrow_mut().push(frame));
     let _guard = FrameGuard;
+    let mut samples = sample::Samples::default();
     let mut missed = false;
     for pass in 0..MAX_PASSES {
         budget_left()?;
@@ -288,7 +289,7 @@ fn evaluate_out(
                 let misses = FRAMES.with(|f| f.borrow_mut().get_mut(depth).map(|fr| std::mem::take(&mut fr.misses)).unwrap_or_default());
                 for m in misses {
                     // May evaluate other expressions (nested frames above ours).
-                    let r = resolver.resolve(&m);
+                    let r = resolver.resolve_with_samples(&m, &mut samples);
                     FRAMES.with(|f| f.borrow_mut().get_mut(depth).map(|fr| fr.memo.insert(m, runtime::Answer { resp: r, asked: true, foreseen: false })));
                 }
             }

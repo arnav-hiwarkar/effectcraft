@@ -10,6 +10,7 @@ use effectcraft_project::{Comp, Expression, GroupKind, ItemId, ItemKind, Layer, 
 use effectcraft_render::{EvalCtx, NoFootage, RenderOpts, Renderer};
 use effectcraft_time::{FrameRate, Tick};
 
+use crate::sample::Samples;
 use crate::{Expressions, check_syntax, eval_property, eval_standalone};
 
 const ROT: &str = "transform/rotation";
@@ -2200,6 +2201,65 @@ fn sample_image_reads_rendered_pixels() {
     assert_close!(f.num(&code("thisComp.layer(\"B\").sampleImage([-50, -50])"), 0.0), 0.0);
 }
 
+#[test]
+fn sample_image_sees_an_edit_outside_the_sampled_layer() {
+    let mut f = fx();
+    let mask = f.layer_mut(f.a).props.sub_mut("masks").unwrap().children[0].as_group_mut().unwrap();
+    mask.prop_mut("opacity").unwrap().expr = Some(Expression { text: "thisComp.layer('B').transform.opacity".into(), enabled: true });
+    f.set_expr(f.b, ROT, "thisComp.layer('A').sampleImage([10, 10])[3]");
+    for opacity in [100.0, 0.0, 100.0] {
+        f.layer_mut(f.b).props.prop_mut(OPA).unwrap().value = Value::Scalar(opacity);
+        let alpha = eval_property(&f.p, f.cid, f.b, ROT, 0.0).unwrap().as_f64();
+        assert_close!(alpha, opacity / 100.0);
+    }
+}
+
+#[test]
+fn sample_image_shares_a_decode_across_points_but_follows_each_instances_media() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Clip {
+        replacement: ItemId,
+        calls: AtomicUsize,
+    }
+    impl effectcraft_render::FootageSource for Clip {
+        fn frame(&self, item: ItemId, f: &effectcraft_project::Footage, _: Tick) -> Option<Arc<effectcraft_render::Image>> {
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                return None;
+            }
+            let mut img = effectcraft_render::Image::new(f.width, f.height);
+            img.data.fill(if item == self.replacement { [0.0, 0.0, 1.0, 1.0] } else { [1.0, 0.0, 0.0, 1.0] });
+            Some(Arc::new(img))
+        }
+        fn recording(&self, _: &effectcraft_render::reads::ReadLog, f: &mut dyn FnMut()) {
+            f();
+        }
+    }
+
+    let mut f = fx();
+    let comp = f.p.comp(f.cid).unwrap().clone();
+    let (clip, replacement) = replacement_clip(&mut f.p, &comp);
+    let media = [effectcraft_render::MediaOverride::new(clip.id, replacement)];
+    f.p.comp_mut(f.cid).unwrap().layers.push(clip);
+    for post in ["true", "false"] {
+        let source = Clip { replacement, calls: AtomicUsize::new(0) };
+        let script = format!("var c = thisComp.layer('Clip'); c.sampleImage([3,3],[0.5,0.5],{post})[0] + c.sampleImage([6,6],[0.5,0.5],{post})[0]");
+        f.set_expr(f.a, ROT, &script);
+        let c = f.p.comp(f.cid).unwrap();
+        let a = c.layer(f.a).unwrap();
+        let base = EvalCtx { expr: Some(&Expressions), footage: Some(&source), ..EvalCtx::new(&f.p, f.cid, c, Tick::ZERO) };
+        let swapped = EvalCtx { media_overrides: &media, ..base };
+        // The first point's decode fails. The second point must try again.
+        assert_close!(base.value(a, a.props.prop(ROT).unwrap()).as_f64(), 1.0);
+        for (ctx, red) in [(base, 2.0), (swapped, 0.0), (base, 2.0)] {
+            let before = source.calls.load(Ordering::Relaxed);
+            assert_close!(ctx.value(a, a.props.prop(ROT).unwrap()).as_f64(), red);
+            assert_eq!(source.calls.load(Ordering::Relaxed) - before, 1, "two points share a single picture");
+        }
+    }
+}
+
 /// Looking for a cycle in a project that may be taken back leaves no sampled pixels behind, though
 /// they depend on more than the sampled layer (here on how many layers there are).
 #[test]
@@ -2238,8 +2298,9 @@ fn sample_image_maps_shape_points_into_composition_effect_pixels() {
         let comp = f.p.comp(f.cid).unwrap();
         let layer = comp.layer(f.shape).unwrap();
         let ctx = EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO);
-        let post = crate::sample::sample_image(ctx, f.cid, layer, [0.0; 2], [0.5; 2], true, 0.0).unwrap();
-        let source = crate::sample::sample_image(ctx, f.cid, layer, [0.0; 2], [0.5; 2], false, 0.0).unwrap();
+        let mut pixels = Samples::default();
+        let post = pixels.sample_image(ctx, f.cid, layer, ([0.0; 2], [0.5; 2]), true, 0.0).unwrap();
+        let source = pixels.sample_image(ctx, f.cid, layer, ([0.0; 2], [0.5; 2]), false, 0.0).unwrap();
         assert!(source[0] > 0.99 && source[1] < 0.01 && source[3] > 0.99, "bare shape source {source:?}");
         assert!(post[3] > 0.99);
         samples.push(post[0]);
@@ -2254,7 +2315,7 @@ fn sample_image_maps_shape_points_into_composition_effect_pixels() {
         let comp = f.p.comp(f.cid).unwrap();
         let layer = comp.layer(f.shape).unwrap();
         let ctx = EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO);
-        parented.push(crate::sample::sample_image(ctx, f.cid, layer, [0.0; 2], [0.5; 2], true, 0.0).unwrap()[0]);
+        parented.push(Samples::default().sample_image(ctx, f.cid, layer, ([0.0; 2], [0.5; 2]), true, 0.0).unwrap()[0]);
     }
     assert!(parented[1] > parented[0] + 0.2, "moving a parent invalidates the sampled pixels: {parented:?}");
 }
@@ -2271,7 +2332,8 @@ fn sample_image_invalidates_shape_pixels_when_composition_pixel_aspect_changes()
     layer.props.prop_mut(POS).unwrap().value = Value::Vec3([160.0, 50.0, 0.0]);
     let sample = |f: &Fx| {
         let comp = f.p.comp(f.cid).unwrap();
-        crate::sample::sample_image(EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO), f.cid, comp.layer(f.shape).unwrap(), [20.0, 0.0], [0.5; 2], true, 0.0).unwrap()
+        let ctx = EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO);
+        Samples::default().sample_image(ctx, f.cid, comp.layer(f.shape).unwrap(), ([20.0, 0.0], [0.5; 2]), true, 0.0).unwrap()
     };
     let square = sample(&f);
     assert_eq!(sample(&f), square, "an unchanged composition keeps its sampled result");
@@ -2282,7 +2344,7 @@ fn sample_image_invalidates_shape_pixels_when_composition_pixel_aspect_changes()
 }
 
 /// The footage `sampleImage` renders is a file the evaluating render read (#3184): it is noted in
-/// the render's log, also when the sampled buffer comes from the per-thread cache.
+/// the render's log, also when the sampled buffer comes from the same evaluation’s cache.
 #[test]
 fn sample_image_notes_the_files_it_reads() {
     use effectcraft_render::reads::{FileStamp, ReadFile, ReadLog};
@@ -2307,10 +2369,11 @@ fn sample_image_notes_the_files_it_reads() {
     let layer = build::layer(&mut p, &comp, "Clip", LayerSource::Footage { item }, (8, 8), None);
     let cid = p.add_item("C", Label::Sandstone, None, ItemKind::Comp(comp.into()));
     let c = p.comp(cid).unwrap();
+    let mut pixels = Samples::default();
     for pass in ["rendered", "cached"] {
         let log = ReadLog::new();
         let ctx = EvalCtx { footage: Some(&Clip), reads: Some(&log), ..EvalCtx::new(&p, cid, c, Tick::ZERO) };
-        let px = crate::sample::sample_image(ctx, cid, &layer, [4.0, 4.0], [0.5, 0.5], false, 0.0).unwrap();
+        let px = pixels.sample_image(ctx, cid, &layer, ([4.0, 4.0], [0.5, 0.5]), false, 0.0).unwrap();
         assert!((px[0] - 0.5).abs() < 1e-3 && px[3] > 0.99, "{pass}: {px:?}");
         let files = log.into_files();
         assert_eq!(files.files().iter().map(|f| &*f.path).collect::<Vec<_>>(), ["/clip.png"], "{pass}");
@@ -2960,7 +3023,7 @@ fn sample_image_reads_3d_shape_behind_camera_before_and_after_effects() {
     let layer = &comp.layers[0];
     let ctx = EvalCtx::new(&p, cid, comp, Tick::ZERO);
     for post in [false, true] {
-        let pixel = crate::sample::sample_image(ctx, cid, layer, [0.0, 0.0], [0.5, 0.5], post, 0.0).unwrap();
+        let pixel = Samples::default().sample_image(ctx, cid, layer, ([0.0, 0.0], [0.5, 0.5]), post, 0.0).unwrap();
         assert!(pixel[0] > 0.99 && pixel[3] > 0.99, "postEffect={post}: {pixel:?}");
     }
 }
