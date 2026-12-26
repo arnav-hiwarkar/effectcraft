@@ -419,9 +419,14 @@ async fn export_with_setup(
     let mut cx = Cx::new(job);
     cx.even_groups = even_groups;
     prepare(&mut cx);
-    if let Some(kept) = cx.kept.get_mut() {
-        kept.rate_reuse = policy;
-    }
+    // A configured provider may decline later, creating Kept during
+    // movie admission. Preserve explicit spill permission across that
+    // boundary, but never splice bitrate histories on fallback.
+    cx.rate_reuse = if policy == kept::RateReuse::Groups && job.options.hardware.is_some() && hardware::takes(job.output.format) {
+        kept::RateReuse::Whole
+    } else {
+        policy
+    };
     // A job of a Render Queue run leaves the pooled working textures warm for the next one.
     let render = RenderEnd(job.accel.filter(|_| job.options.caches.is_none()));
     if let Some(a) = job.accel {
