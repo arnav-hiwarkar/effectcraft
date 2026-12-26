@@ -86,10 +86,13 @@ fn local_adjustment_effects_and_inverted_matte_match_cpu_at_odd_edges() {
             adj.props.prop_mut("transform/position").unwrap().keys =
                 vec![Keyframe::new(Tick::ZERO, v3(74.0, 50.0)), Keyframe::new(Tick::from_seconds_f64(0.25), v3(96.0, 59.0))];
             let before = crate::ops::ADJUSTED_PIXELS.with(std::cell::Cell::get);
+            let mixed_before = crate::ops::MIX_PIXELS.with(std::cell::Cell::get);
             let result = compare_at(&s, RenderOpts { scale, ..opts() }, Tick::from_seconds_f64(0.2));
             let pixels = crate::ops::ADJUSTED_PIXELS.with(std::cell::Cell::get) - before;
+            let mixed = crate::ops::MIX_PIXELS.with(std::cell::Cell::get) - mixed_before;
             let (w, h) = effectcraft_render::frame_size(97, 61, scale);
             assert!(pixels > 0 && pixels < u64::from(w) * u64::from(h));
+            assert!(mixed > 0 && mixed < pixels, "the blur halo must stay outside the patch");
             check(&format!("local adjustment {depth:?} at {scale}"), result, 0.0);
         }
     }
@@ -107,6 +110,73 @@ fn one_pixel_adjustment_keeps_the_rest_of_the_canvas_and_rounds_the_mix() {
     s.effect(&mut adj, "ec.channel.invert", &[]);
     s.push(adj);
     check("single adjusted pixel", compare_at(&s, opts(), Tick::ZERO), 0.0);
+}
+
+#[test]
+fn overlapping_adjustment_patches_match_full_mixes_without_changing_shared_inputs() {
+    use crate::context::Enc;
+    use crate::ops;
+    use effectcraft_raster::Image;
+    use effectcraft_render::{AdjustmentRegion, color::PxRect};
+
+    let Some(g) = gpu() else { return };
+    let ctx = g.context();
+    let mut e = Enc::new(ctx);
+    let source = ctx.upload_image(&Image::filled(79, 53, [0.11, 0.4, 0.21, 0.63])).unwrap();
+    let bits = |img: Image| img.data.into_iter().map(|px| px.map(f32::to_bits)).collect::<Vec<_>>();
+    let pixels = || ops::MIX_PIXELS.with(std::cell::Cell::get);
+    for levels in [None, Some(255.0), Some(32768.0)] {
+        let mut canvas = || {
+            let base = e.image(79, 53);
+            e.copy_into(&source, &base, 0, 0);
+            if let Some(l) = levels { ops::quantize(&mut e, &base, l) } else { base }
+        };
+        let mut local = canvas();
+        let mut full = canvas();
+        for (x, y) in [(61, 41), (64, 43), (70, 46), (3, 5), (63, 44)] {
+            let covered = PxRect { x0: x, y0: y, x1: x + 9, y1: y + 7 };
+            let input = PxRect { x0: x - 2, y0: y - 3, x1: (x + 11).min(79), y1: (y + 10).min(53) };
+            let mut img = Image::new(input.x1 - input.x0, input.y1 - input.y0);
+            for (i, p) in img.data.iter_mut().enumerate() {
+                *p = [(i % 11) as f32 / 15.0, (i % 17) as f32 / 24.0, 0.1, 0.75];
+            }
+            let adjusted = ctx.upload_image(&img).unwrap();
+            let window = AdjustmentRegion { covered, input, alpha: (0..63).map(|i| (i % 7) as f32 / 6.0).collect() };
+            let saved = full.clone();
+            let prior = bits(e.download(&saved).unwrap());
+            let before = pixels();
+            ops::adjust_window(&mut e, &mut local, &adjusted, &window, 0.73, levels);
+            let middle = pixels();
+            ops::adjust_window(&mut e, &mut full, &adjusted, &window, 0.73, levels);
+            assert!(10 * (middle - before) < pixels() - middle);
+            assert_eq!(prior, bits(e.download(&saved).unwrap()));
+            assert_eq!(bits(e.download(&local).unwrap()), bits(e.download(&full).unwrap()), "at {x},{y}, levels {levels:?}");
+        }
+    }
+}
+
+#[test]
+fn an_open_foreign_read_prevents_adjustment_writes_after_the_clone_drops() {
+    use crate::context::Enc;
+
+    let Some(g) = gpu() else { return };
+    let ctx = g.context();
+    let mut owner = Enc::new(ctx);
+    let mut reader = Enc::new(ctx);
+    let mut canvas = owner.image(7, 5);
+    assert!(owner.private_canvas(&mut canvas));
+    assert!(!reader.private_canvas(&mut canvas));
+    let alias = canvas.clone();
+    assert!(!owner.private_canvas(&mut canvas));
+    let read = reader.image(7, 5);
+    reader.copy_into(&alias, &read, 0, 0);
+    drop(alias);
+    assert!(!owner.private_canvas(&mut canvas));
+    let mut shared_zero = owner.zeros(7, 5);
+    assert!(!owner.private_canvas(&mut shared_zero));
+    let mut lent = Enc::lent(ctx);
+    let mut transient = lent.image(7, 5);
+    assert!(!lent.private_canvas(&mut transient));
 }
 
 fn adjustment_scene(depth: BitDepth, stack: &[(&str, Vec<(&str, Value)>)], masked: bool) -> Scene {
