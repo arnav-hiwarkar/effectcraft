@@ -668,3 +668,35 @@ fn webm_soundtracks_borrow_two_interleaved_video_histories_under_one_extra_encod
     assert!(fs::read(&paths[4]).unwrap() == fs::read(path).unwrap());
     assert!(!paths[5].exists() && !paths[6].exists());
 }
+
+#[test]
+fn twelve_h264_deliveries_mix_once_and_stop_at_a_new_video_recipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let tone = dir.path().join("tone.wav");
+    write_tone(&tone, 1.2);
+    let (project, id) = project(Some(&tone));
+    let settings = RenderSettings::default();
+    let reads = Reads::default();
+    let master = OutputModule { audio: AudioOutput::On, ..OutputModule::for_format(OutputFormat::H264) };
+    let edited = OutputModule { bitrate_kbps: master.bitrate_kbps + 100, ..master.clone() };
+    let reference = dir.path().join("solo.mp4");
+    export(&job((&project, id), &reads, &settings, &master, &reference), &mut |_| true).unwrap();
+    let once = reads.frames.swap(0, Ordering::Relaxed);
+    assert!(once > 0);
+
+    let path = dir.path().join("leader.mp4");
+    let leader = job((&project, id), &reads, &settings, &master, &path);
+    let paths: Vec<_> = (0..13).map(|n| dir.path().join(format!("{n}.mp4"))).collect();
+    let targets: Vec<_> = paths.iter().enumerate().map(|(n, p)| (if n == 11 { &edited } else { &master }, p.to_str().unwrap())).collect();
+    let (_, stages) = block_on(effectcraft_export::export_mp4_copies(&leader, &targets, &mut |_| true)).unwrap();
+    assert_eq!(stages.len(), 11);
+    assert_eq!(reads.frames.load(Ordering::Relaxed), once);
+    assert!(paths.iter().all(|p| !p.exists()));
+    let expected = fs::read(&path).unwrap();
+    assert!(expected == fs::read(reference).unwrap());
+    for (stage, target) in stages.into_iter().zip(&paths) {
+        stage.publish_for(&job((&project, id), &reads, &settings, &master, target)).unwrap();
+        assert!(fs::read(target).unwrap() == expected);
+    }
+    assert!(!paths[11].exists() && !paths[12].exists());
+}

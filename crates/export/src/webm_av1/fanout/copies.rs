@@ -62,8 +62,26 @@ pub async fn export_av1_copies(
     followers: &[(&OutputModule, &str)],
     progress: &mut dyn FnMut(&Progress) -> bool,
 ) -> Result<(Report, Vec<StagedMovie>)> {
+    let followers = if job.output.format == OutputFormat::Av1 { followers } else { &[] };
+    export_mp4_copies(job, followers, progress).await
+}
+
+/// Mirror a software H.264, HEVC or AV1 MP4 to independent files while
+/// muxing. The first change to any recipe field except path or name ends
+/// the run. Explicit HEVC variable-duration encoding keeps its own writer.
+pub async fn export_mp4_copies(
+    job: &Job<'_>,
+    followers: &[(&OutputModule, &str)],
+    progress: &mut dyn FnMut(&Progress) -> bool,
+) -> Result<(Report, Vec<StagedMovie>)> {
     let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
-    let targets = if job.output.format == OutputFormat::Av1 && job.output.channels != Channels::Rgba && !job.output.include_project_link {
+    let format = job.output.format;
+    let vfr = format == OutputFormat::Hevc && std::env::var("EFFECTCRAFT_HEVC_VFR").is_ok_and(|v| v == "1");
+    let targets = if matches!(format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
+        && !vfr
+        && job.output.channels != Channels::Rgba
+        && !job.output.include_project_link
+    {
         super::targets(job, followers, job.settings.frame_count(comp), identical)
     } else {
         Vec::new()
@@ -84,7 +102,7 @@ pub async fn export_av1_copies(
             report.audio = leader.audio;
             report.timing.frames = leader.frames;
             report.timing.renderer.clone_from(&leader.timing.renderer);
-            report.timing.encoder = "shared AV1 MP4 stream".into();
+            report.timing.encoder = format!("shared {} MP4 stream", format.label());
         }
     }
     if batch.closed > 0 {

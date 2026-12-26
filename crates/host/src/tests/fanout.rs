@@ -32,13 +32,17 @@ fn pair(dir: &Path, leader: &str, follower: &str, overflow: bool, grouped: bool)
     let mut params = output(leader, &first);
     params["storageOverflow"] = json!(overflow);
     session.execute("renderQueue.add", params).unwrap();
-    session.execute("render.addOutputModule", output(follower, &second)).unwrap();
+    let next = if leader == follower { json!({"output": second}) } else { output(follower, &second) };
+    session.execute("render.addOutputModule", next).unwrap();
     session.execute("renderQueue.render", json!({"wait": true, "allowMissing": false})).unwrap();
     session.poll_render();
     let slots = &session.project.render_queue[0].last_outputs;
     let delivery: Vec<_> = slots.iter().map(|slot| slot.receipt.as_ref().unwrap().delivery).collect();
     let expected = if grouped { [Delivery::GroupLeader, Delivery::Staged] } else { [Delivery::Individual; 2] };
     assert_eq!(delivery, expected, "{leader} to {follower}, overflow={overflow}");
+    if grouped && matches!(leader, "h264" | "hevc") {
+        assert!(std::fs::read(&first).unwrap() == std::fs::read(&second).unwrap());
+    }
     for (slot, path) in slots.iter().zip([&first, &second]) {
         assert_eq!(slot.file.as_deref(), path.to_str());
         assert_eq!(slot.bytes, Some(path.metadata().unwrap().len()));
@@ -50,7 +54,7 @@ fn native_queue_shares_without_switches_and_respects_serial_or_routed_jobs() {
     const CHILD: &str = "EFFECTCRAFT_QUEUE_FANOUT_CHILD";
     if let Ok(mode) = std::env::var(CHILD) {
         let dir = tempfile::tempdir().unwrap();
-        for (leader, follower) in [("wav", "aiff"), ("av1", "webm"), ("webm", "webm")] {
+        for (leader, follower) in [("wav", "aiff"), ("av1", "webm"), ("webm", "webm"), ("h264", "h264"), ("hevc", "hevc")] {
             pair(dir.path(), leader, follower, false, mode == "automatic");
         }
         pair(dir.path(), "wav", "aiff", true, false);
@@ -60,8 +64,8 @@ fn native_queue_shares_without_switches_and_respects_serial_or_routed_jobs() {
     for mode in ["automatic", "serial"] {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command.args(["--exact", "tests::fanout::native_queue_shares_without_switches_and_respects_serial_or_routed_jobs"]).env(CHILD, mode);
-        command.env_remove("EFFECTCRAFT_TESSERA_EVEN_GROUPS").env_remove("EFFECTCRAFT_FANOUT");
-        for key in ["EFFECTCRAFT_PCM_FANOUT", "EFFECTCRAFT_AV1_FANOUT", "EFFECTCRAFT_AV1_LADDER"] {
+        command.env_remove("EFFECTCRAFT_HEVC_VFR").env_remove("EFFECTCRAFT_TESSERA_EVEN_GROUPS").env_remove("EFFECTCRAFT_FANOUT");
+        for key in ["EFFECTCRAFT_PCM_FANOUT", "EFFECTCRAFT_AV1_FANOUT", "EFFECTCRAFT_AV1_LADDER", "EFFECTCRAFT_MP4_COPIES"] {
             if mode == "automatic" {
                 command.env_remove(key);
             } else {

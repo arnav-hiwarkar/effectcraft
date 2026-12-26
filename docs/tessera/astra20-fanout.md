@@ -14,11 +14,11 @@ The public Rust entry point `export_av1_fanout` returns the MP4 report and a pre
 
 ## Identical MP4 deliveries
 
-Place up to 15 adjacent AV1 MP4 copies after an AV1 MP4 leader in one strict native queue item. Use the same settings, including the soundtrack and all metadata controls. Only the module name and destination template can differ. The first follower selects either MP4 copies or WebM companions. A different container, a split module or an edited output ends that run. The queue resumes at the first unstaged slot.
+Place up to 15 adjacent copies after an H.264, HEVC or AV1 MP4 leader in one strict native queue item. Set `EFFECTCRAFT_MP4_COPIES=0` to disable mirroring for all three codecs. The AV1 switch also disables AV1 copies. Use the same settings, including the soundtrack and all metadata controls. Only the module name and destination template can differ. The first follower selects either MP4 copies or, for AV1, WebM companions. A different container, a split module or an edited output ends that run. The queue resumes at the first unstaged slot.
 
-The MP4 copy path accepts an attached synchronous compositor in the native GUI. Deferred readback, active quota routing, external encoders, RGBA, project links, sinks and timeline staging are excluded. Use fresh absolute sibling paths and stable source files. With an attached quota hook, turn off storage overflow. The host still respects the queue's progress and cancellation barriers.
+The MP4 copy path accepts an attached synchronous compositor in the native GUI. Deferred readback, active quota routing, external encoders, RGBA, project links, sinks and timeline staging are excluded. Use fresh absolute sibling paths and stable source files. With an attached quota hook, turn off storage overflow. The host still respects the queue's progress and cancellation barriers. Even-group rate control, explicit HEVC variable frame duration and continuous spill with a cache retain their own export paths.
 
-`export_av1_copies` uses one video stream, PCM mix, AAC encoder and mux. Every accepted write and backpatch goes to independent private files. Position queries need no follower seek. The output worker must finish and confirm the file length before a copy is eligible. A failed write retires that copy and its suffix. A failed leader yields no stages. Stage publication checks the destination and output module again. Each file consumes disk space and writer capacity. No delivery reads back a published path or shares its inode.
+`export_mp4_copies` uses one video stream, PCM mix, AAC encoder and mux. Every accepted write and backpatch goes to independent private files. Position queries need no follower seek. The output worker must finish and confirm the file length before a copy is eligible. A failed write retires that copy and its suffix. A failed leader yields no stages. Stage publication checks the destination and output module again. Each file consumes disk space and writer capacity. No delivery reads back a published path or shares its inode.
 
 ## Data and failure boundaries
 
@@ -40,7 +40,7 @@ Let V be a shared video pass, D the average per-output audio, mux and write cost
 | Heavy effects, 4K | Potentially high avoided work. Watch peak memory, mux credit refusal, group size and disk pressure. |
 | Alpha | An identical alpha-only matte can share. RGBA and VP9 alpha take ordinary export. |
 | 10-bit, odd sizes | Match the profile and crop exactly. Compare deep Main10 odd output with standalone delivery, including colour and timing. |
-| Other codecs, WebM first, mismatched or split outputs | Ordinary queue control. Verify no shared receipt. |
+| Mixed video codecs, VP9 WebM, mismatched or split outputs | Ordinary queue control. Verify no shared receipt. |
 
 Separate the following comparisons before aggregating results.
 

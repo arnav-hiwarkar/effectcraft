@@ -37,6 +37,7 @@ fn automatic(key: &str) -> bool {
 /// but cannot start other encoders that would need the skipped images.
 pub(super) struct Stages {
     packets: bool,
+    copies: bool,
     ladder: bool,
     pcm: bool,
     pending: VecDeque<Publication>,
@@ -46,6 +47,7 @@ impl Stages {
     pub(super) fn new() -> Self {
         Self {
             packets: automatic("EFFECTCRAFT_AV1_FANOUT"),
+            copies: automatic("EFFECTCRAFT_MP4_COPIES"),
             ladder: automatic("EFFECTCRAFT_AV1_LADDER"),
             pcm: automatic("EFFECTCRAFT_PCM_FANOUT"),
             pending: VecDeque::new(),
@@ -70,11 +72,16 @@ impl Stages {
             }
             let result = publish(job);
             if let Ok(output) = &result {
-                log::info!("queue fanout published staged {} output ({} frames)", job.item.output.format.label(), output.frames);
+                let format = match job.item.output.format {
+                    OutputFormat::WebM => "AV1 WebM",
+                    format => format.label(),
+                };
+                log::info!("queue fanout published staged {format} output ({} frames)", output.frames);
             }
             return Some(result);
         }
         let enabled = match job.item.output.format {
+            OutputFormat::H264 | OutputFormat::Hevc => self.copies,
             OutputFormat::Av1 => self.packets,
             OutputFormat::Wav | OutputFormat::Aiff => self.pcm,
             OutputFormat::WebM => self.ladder && job.item.output.webm_codec == WebmVideoCodec::Av1,
@@ -85,6 +92,9 @@ impl Stages {
         }
         let followers = companions(remaining);
         let next = followers.first()?;
+        if next.item.output.format == OutputFormat::Av1 && !self.copies {
+            return None;
+        }
         // MP4 packets never include the WebM reconstruction. All compatible
         // cross-container followers must have the same video settings.
         if job.item.output.format == OutputFormat::Av1 && needs_reconstruction(job.project, next) {
@@ -128,7 +138,7 @@ fn compatible_format(leader: &OutputModule, next: &OutputModule) -> bool {
     if leader.format.is_audio_only() {
         next.format.is_audio_only() && leader.audio_sample_rate == next.audio_sample_rate
     } else {
-        next.format == OutputFormat::WebM && next.webm_codec == WebmVideoCodec::Av1
+        matches!(leader.format, OutputFormat::Av1 | OutputFormat::WebM) && next.format == OutputFormat::WebM && next.webm_codec == WebmVideoCodec::Av1
     }
 }
 
@@ -141,7 +151,9 @@ fn companions(outputs: &[PlannedOutput]) -> &[PlannedOutput] {
     }
     // A batch either mirrors MP4 bytes or muxes WebM packets. Never skip
     // over an intervening module to find a later match.
-    let copies = item.output.format == OutputFormat::Av1 && rest.first().is_some_and(|next| next.item.output.format == OutputFormat::Av1);
+    let format = item.output.format;
+    let copies =
+        matches!(format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1) && rest.first().is_some_and(|next| next.item.output.format == format);
     let mut count = 0;
     for (index, next) in rest.iter().take(15).enumerate() {
         if first.module.checked_add(index + 1) != Some(next.module)
@@ -151,7 +163,7 @@ fn companions(outputs: &[PlannedOutput]) -> &[PlannedOutput] {
             || next.item.comp != item.comp
             || next.item.settings != item.settings
             || next.item.log != RenderLog::ErrorsOnly
-            || (copies && next.item.output.format != OutputFormat::Av1)
+            || (copies && next.item.output.format != format)
             || (!copies && !compatible_format(&item.output, &next.item.output))
         {
             break;

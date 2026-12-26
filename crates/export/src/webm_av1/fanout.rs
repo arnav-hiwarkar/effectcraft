@@ -3,7 +3,7 @@
 
 mod copies;
 mod ladder;
-pub use copies::export_av1_copies;
+pub use copies::{export_av1_copies, export_mp4_copies};
 pub use ladder::{export_av1_ladder, export_av1_superres_ladder};
 
 use std::io::Write;
