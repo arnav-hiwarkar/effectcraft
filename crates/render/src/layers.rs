@@ -36,6 +36,19 @@ impl SourceWindow {
     fn of(buf: &Buf) -> Self {
         Self { size: [buf.img.width, buf.img.height], offset: buf.offset, scale: buf.scale }
     }
+
+    // The cache-key probe and the painted shutter must agree on both
+    // the fractional origin and the decision to use a single sample.
+    fn union(mut windows: impl Iterator<Item = Self> + Clone) -> Option<Self> {
+        let scale = windows.clone().next()?.scale;
+        let offset = [0, 1].map(|i| windows.clone().map(|b| b.offset[i]).fold(f64::MIN, f64::max));
+        let extent = |i: usize| windows.clone().map(|b| offset[i] - b.offset[i] + b.size[i] as f64).fold(0.0, f64::max).ceil();
+        let (w, h) = (extent(0), extent(1));
+        if windows.any(|b| (b.scale - scale).abs() > 1e-9) || !(w * h).is_finite() || w * h > (1u64 << 26) as f64 {
+            return None;
+        }
+        Some(Self { size: [w as u32, h as u32], offset, scale })
+    }
 }
 
 /// One CPU box blur, valid only within a single draw of an immutable composition.
@@ -343,14 +356,8 @@ impl<'a> Renderer<'a> {
         };
         let Some(times) = times else { return at(ctx) };
         let windows: Vec<_> = times.iter().filter_map(|time| at(&ctx.at(*time))).collect();
-        let scale = windows.first()?.scale;
-        let offset = [0, 1].map(|axis| windows.iter().map(|window| window.offset[axis]).fold(f64::MIN, f64::max));
-        let width = windows.iter().map(|window| offset[0] - window.offset[0] + window.size[0] as f64).fold(0.0, f64::max).ceil();
-        let height = windows.iter().map(|window| offset[1] - window.offset[1] + window.size[1] as f64).fold(0.0, f64::max).ceil();
-        if windows.iter().any(|window| (window.scale - scale).abs() > 1e-9) || !(width * height).is_finite() || width * height > (1u64 << 26) as f64 {
-            return at(ctx);
-        }
-        Some(SourceWindow { size: [width as u32, height as u32], offset, scale })
+        windows.first()?;
+        SourceWindow::union(windows.iter().copied()).or_else(|| at(ctx))
     }
 
     /// Whether a comp-space shape effect needs child and collapsed-ancestor motion sampled together.
@@ -1275,7 +1282,12 @@ impl<'a> Renderer<'a> {
         if let Some(c) = self.pipe.from_blend() {
             color::convert(&mut below.img, &c);
         }
-        let mut adjusted = self.apply_effects(ctx, layer, below, true);
+        let mut adjusted = if seen == whole {
+            self.apply_effects(ctx, layer, below, true)
+        } else {
+            let window = effectcraft_effects::AdjustmentWindow { x: seen.x0, y: seen.y0, canvas_width: size.0 };
+            self.adjust_window(ctx, layer, below, window)
+        };
         // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
         if let Some((dx, dy)) =
             effectcraft_effects::adjustment_crop(adjusted.offset, o, (adjusted.img.width, adjusted.img.height), (width, height))
@@ -1332,15 +1344,24 @@ impl<'a> Renderer<'a> {
         if self.active_accel().is_some() || fx.any_prop(&mut |p| p.has_expression()) {
             return None;
         }
-        // Each effect reads what the one before it made.
-        fx.groups().filter(|g| g.enabled).try_fold(0u32, |reach, g| {
+        // Each effect reads what the one before it made. Noise needs the
+        // canvas coordinates even though it reads no neighbouring pixels.
+        let mut noise = false;
+        let reach = fx.groups().filter(|g| g.enabled).try_fold(0u32, |reach, g| {
             let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return None };
             if cache::pointwise_effect(effect) {
                 return Some(reach);
             }
             let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
+            if effectcraft_effects::noise_accepts_window(effect, &params, self.opts.scale) {
+                noise = true;
+                return Some(reach);
+            }
             Some(reach.saturating_add(effectcraft_effects::blur_reach(effect, &params, self.opts.scale)?))
-        })
+        })?;
+        // Do not introduce a different running-sum start into a formerly
+        // full-canvas blur mixed with grain.
+        (!noise || reach == 0).then_some(reach)
     }
 
     /// Does the adjustment layer cover every canvas pixel fully? The usual one does: a solid of

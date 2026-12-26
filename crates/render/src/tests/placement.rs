@@ -475,6 +475,17 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
     let stacks = [
         (vec![], 0.0),
         (vec![("ec.channel.invert", vec![])], 0.0),
+        // The crop follows the matte, but the noise field must stay on the canvas.
+        (vec![("ec.noise.addgrain", vec![])], 0.0),
+        (vec![("ec.channel.invert", vec![]), ("ec.noise.addgrain", vec![("preset", Value::Enum(2))])], 0.0),
+        (
+            vec![
+                ("ec.noise.noise", vec![("amount", Value::Scalar(33.0))]),
+                ("ec.noise.noisealpha", vec![("amount", Value::Scalar(27.0)), ("noise", Value::Enum(2))]),
+                ("ec.noise.noisehlsauto", vec![("lightness", Value::Scalar(39.0)), ("noise", Value::Enum(2))]),
+            ],
+            0.0,
+        ),
         (vec![blur(4.0), ("ec.channel.invert", vec![]), blur(5.0)], 0.0),
         (vec![blur(14.0), ("ec.blur.fastbox", vec![("radius", Value::Scalar(2.5)), ("iterations", Value::Scalar(3.0))])], 1e-5),
     ];
