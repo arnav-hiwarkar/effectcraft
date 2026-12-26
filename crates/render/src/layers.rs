@@ -1151,6 +1151,7 @@ impl<'a> Renderer<'a> {
             return 0;
         }
         let size = (canvas.width, canvas.height);
+        let whole = color::PxRect { x0: 0, y0: 0, x1: size.0, y1: size.1 };
         let run: Vec<_> = layers
             .iter()
             .copied()
@@ -1160,7 +1161,7 @@ impl<'a> Renderer<'a> {
                     && l.parent.is_none()
                     && !l.props.any_prop(&mut |p| p.has_expression())
                     && cache::pointwise(l)
-                    && self.adjusts_all(ctx, l, size)
+                    && self.adjustment_rect(ctx, l, size) == Some(whole)
             })
             .map(|l| (l, ctx.opacity(l) as f32 * self.opacity_mul))
             .collect();
@@ -1240,8 +1241,20 @@ impl<'a> Renderer<'a> {
         if size.0 == 0 || size.1 == 0 || self.clip.is_some_and(|c| c.x0 >= c.x1 || c.y0 >= c.y1) {
             return Region::Empty;
         }
-        let matte = if self.adjusts_all(ctx, layer, size) {
+        let whole = color::PxRect { x0: 0, y0: 0, x1: size.0, y1: size.1 };
+        let rect = self.adjustment_rect(ctx, layer, size);
+        let matte = if rect == Some(whole) {
             None
+        } else if let Some(r) = rect
+            && self.direct_adjustment(ctx, layer)
+        {
+            // Exact unit coverage. Keep the canvas stride and coordinate
+            // system while omitting both the solid buffer and its matte.
+            let clip = self.clip.map_or(r, |c| r.intersect(c));
+            if clip.x0 < clip.x1 && clip.y0 < clip.y1 {
+                Renderer { clip: Some(clip), ..*self }.adjust_canvas(ctx, &[(layer, opacity)], canvas, None);
+            }
+            return Region::Empty;
         } else {
             let Some(matte) = self.adjustment_matte(ctx, layer, size) else { return Region::Full };
             Some(matte)
@@ -1252,7 +1265,6 @@ impl<'a> Renderer<'a> {
             self.adjust_canvas(ctx, &[(layer, opacity)], canvas, matte.as_deref());
             return Region::Empty;
         }
-        let whole = color::PxRect { x0: 0, y0: 0, x1: size.0, y1: size.1 };
         let covered = matte.as_deref().map_or(whole, Coverage::rect);
         if covered.x0 >= covered.x1 || covered.y0 >= covered.y1 {
             return Region::Empty;
@@ -1354,22 +1366,41 @@ impl<'a> Renderer<'a> {
         (!noise || reach == 0).then_some(reach)
     }
 
-    /// Does the adjustment layer cover every canvas pixel fully? The usual one does: a solid of
-    /// the comp's size that was not moved, masked or matted.
-    fn adjusts_all(&self, ctx: &EvalCtx, layer: &Layer, (width, height): (u32, u32)) -> bool {
-        let LayerSource::Solid { item } = &layer.source else { return false };
-        let Some(ItemKind::Solid(solid)) = self.project.item(*item).map(|i| &i.kind) else { return false };
+    /// A partial rectangle can replace the drawn coverage only when the
+    /// effect and blend cannot read or write outside the covered pixels.
+    pub(super) fn direct_adjustment(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        layer.switches.adjustment
+            && self.active_accel().is_none()
+            && self.independent_2d(ctx, layer)
+            && !layer.switches.collapse
+            && !layer.blend_mode.is_stencil()
+            && layer.masks().is_some_and(|m| m.children.is_empty())
+            && !cache::has_expression(&layer.props)
+            && cache::pointwise(layer)
+    }
+
+    /// Exact coverage of a plain adjustment solid in output coordinates.
+    /// Full coverage also permits the existing shared adjustment run.
+    pub(super) fn adjustment_rect(&self, ctx: &EvalCtx, layer: &Layer, (width, height): (u32, u32)) -> Option<color::PxRect> {
+        let LayerSource::Solid { item } = layer.source else { return None };
+        let ItemKind::Solid(solid) = &self.project.item(item)?.kind else { return None };
         let masked = layer.masks().is_some_and(|m| {
             m.groups().any(|g| g.enabled && !matches!(g.kind, effectcraft_project::GroupKind::Mask { mode: effectcraft_project::MaskMode::None, .. }))
         });
         if masked || layer.track_matte.is_some() || self.blurred(ctx, layer) {
-            return false;
+            return None;
         }
         let (scale, w, h) = super::pipeline::solid_size(solid.width, solid.height, self.opts.scale);
         let m = self.window_matrix(ctx, layer, SourceWindow { size: [w, h], offset: [0.0; 2], scale });
-        let spans = |at: f64, size: u32, canvas: u32| at == at.round() && at <= 0.0 && at + f64::from(size) >= f64::from(canvas);
-        let k = &m.0;
-        m.is_affine() && [k[0][0], k[0][1], k[1][0], k[1][1]] == [1.0, 0.0, 0.0, 1.0] && spans(k[0][2], w, width) && spans(k[1][2], h, height)
+        if !m.is_affine() || !whole_pixel_shift(&m) {
+            return None;
+        }
+        let (x, y) = (m.0[0][2], m.0[1][2]);
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        // Translate both ends before saturating to the unsigned canvas.
+        Some(color::PxRect { x0: x as u32, y0: y as u32, x1: (x + f64::from(w)) as u32, y1: (y + f64::from(h)) as u32 }.clamp_to(width, height))
     }
 
     fn adjust_canvas(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], canvas: &mut Canvas, matte: Option<&Coverage>) {

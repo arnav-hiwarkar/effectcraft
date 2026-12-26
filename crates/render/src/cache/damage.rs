@@ -202,7 +202,16 @@ impl<'a> Renderer<'a> {
                 continue;
             }
             if l.switches.adjustment {
-                return None;
+                // The backdrop has its own damage. An independent pointwise
+                // grade can change only the pixels it covered at either time.
+                if !self.direct_adjustment(&now, l) {
+                    return None;
+                }
+                add(self.adjustment_rect(&now, l, (w, h))?)?;
+                if was_visible {
+                    add(self.adjustment_rect(&then, l, (w, h))?)?;
+                }
+                continue;
             }
             if old.is_some()
                 && !moving
@@ -220,7 +229,12 @@ impl<'a> Renderer<'a> {
         }
         for l in below.iter().filter(|b| !above.iter().any(|a| a.id == b.id)) {
             if l.switches.adjustment {
-                return None;
+                if !self.direct_adjustment(&then, l) {
+                    return None;
+                }
+                walk_then.alone(&then, l, blurred)?;
+                add(self.adjustment_rect(&then, l, (w, h))?)?;
+                continue;
             }
             let moving = blurred && (l.switches.motion_blur || mask_motion_blur(l, true));
             let key = walk_then.alone(&then, l, blurred)?;
