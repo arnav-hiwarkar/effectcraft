@@ -226,3 +226,34 @@ with that directory. This needs FFmpeg, ffprobe and GNU coreutils. It
 compares six individual decodes to continuous decoding per case and checks
 colour, geometry and motion for a single worker, overlapping pictures at
 1026×514 and 3840×2160. It measures neither MP4 publication nor speed.
+
+## Fixed-QP held titles and cards
+
+Select `--video-helper kvazaar-holds@sha256:HEX=/absolute/path/to/kvazaar`
+with `--rate-control quality --video-quality N --keyint 1`. This Linux
+experiment uses the built-in HEVC quality-to-QP mapping. It disables
+bitrate control, fixes the intra offset at zero and requests ultrafast.
+The host checks the trial IDRs and the exporter checks every output slice
+for the requested luma QP. Parameter sets allowing local QP changes are
+ineligible. Matching QP alone makes no promise about decoded quality.
+
+The host keeps one complete input and its independent IDR. Only exact
+equality of all Y, U and V samples can avoid an encode. Each hit still
+gets its own sample and time. Each change initially costs a fresh process
+and a new executable pin check. On the third consecutive miss the same
+recipe streams all remaining frames in one process. This limits startup
+cost for continuous motion. Frequent brief holds can still incur many
+starts. Compare alternating pairs and long titles separately. Include
+source rendering, plane comparison, output checks and copying in timing.
+The bitrate recipe never reuses a packet.
+
+For `software-bd kvazaar-holds HEAD MANIFEST_SHA256` the two route IDs are
+`craft-hevc-holds` and `kvazaar-holds`. Use the same quality settings
+on both sides. Column seven holds the requested **quality from 1 to 100**
+for these two routes, including in the quality-only comparison. Choose
+distinct mapped QPs across the sweep. Keep actual video bytes in column
+eight. The same corpus, controls and all-intra rejection criteria apply.
+Both all-intra promotion comparisons require a common interval covering
+at least half of each measured quality span as well as four points from
+each curve. Inspect every decoded IDR at scene boundaries and compare
+held runs against fresh encodes at the same QP before trusting a speedup.
