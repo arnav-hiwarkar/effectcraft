@@ -1,7 +1,8 @@
 //! Evaluate the shutter once. Keep the less expensive of evaluated geometry
 //! and painted pixels until we know the union's exact fractional origin.
 
-use super::{Buf, EvalCtx, Image, Layer, LayerSource, Mat3, Renderer, Sampling, SourceWindow, Tick, cache, vec2};
+use super::{Buf, EvalCtx, Image, Layer, LayerSource, Mat3, Renderer, SourceWindow, Tick, cache, vec2};
+use effectcraft_raster::Sampling;
 
 pub(crate) trait Artwork: Sized + 'static {
     fn paint(self, size: [u32; 2], offset: [f64; 2], scale: f64) -> Image;
@@ -107,3 +108,6 @@ impl Renderer<'_> {
         Some(Buf { img: acc, offset: off, scale })
     }
 }
+
+#[cfg(test)]
+mod tests;
