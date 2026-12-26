@@ -662,6 +662,88 @@ mod tests {
         }
     }
 
+    fn shallow_ramp() -> (Project, ItemId) {
+        let mut project = Project::default();
+        let rate = FrameRate::FPS_25;
+        let mut comp = Comp::new(256, 144, rate, rate.tick_of(4));
+        comp.background = [0.0; 3];
+        let solid = Solid { width: 63, height: 31, color: [0.0; 3], pixel_aspect: 1.0 };
+        let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+        let mut layer = build::layer(&mut project, &comp, "Ramp", LayerSource::Solid { item }, (63, 31), None);
+        layer.out_point = rate.tick_of(2);
+        layer.props.prop_mut("transform/position").unwrap().keys = vec![
+            Keyframe::new(Tick::ZERO, Value::Vec3([48.5, 36.5, 0.0])),
+            Keyframe::new(rate.tick_of(1), Value::Vec3([142.5, 36.5, 0.0])),
+        ];
+        let spec = effectcraft_effects::find("ec.generate.gradientramp").unwrap();
+        let mut ramp = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut project.next_id), "Ramp", [63.0, 31.0]);
+        ramp.get_mut("start").unwrap().value = Value::Vec2([0.0; 2]);
+        ramp.get_mut("end").unwrap().keys = vec![
+            Keyframe::new(Tick::ZERO, Value::Vec2([63.0, 0.0])),
+            Keyframe::new(rate.tick_of(1), Value::Vec2([0.0, 31.0])),
+        ];
+        // Both end colours round to the same undithered RGB byte.
+        for (name, gray) in [("startColor", 0.5001), ("endColor", 0.5013)] {
+            ramp.get_mut(name).unwrap().value = Value::Color([gray, gray, gray, 1.0]);
+        }
+        layer.props.sub_mut("effects").unwrap().children.push(ramp.into());
+        comp.layers.push(layer);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        (project, id)
+    }
+
+    #[test]
+    fn sub_byte_ramps_keep_native_luma_and_dither_phase_through_axis_changes_and_cuts() {
+        let (project, id) = shallow_ramp();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let order = [0, 1, 2, 0, 2, 1];
+        for color_depth in [ColorDepth::Bpc16, ColorDepth::Bpc32] {
+            let settings = RenderSettings { color_depth, ..Default::default() };
+            let job = job(&project, id, &settings, &output);
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            let mut full = cx.renderer();
+            full.cache = None;
+            for input in [Input::Main10 { share_with_gop: false }, Input::Yuv420(Codes420::Eight.into()), Input::Yuv420(Codes420::Ten.into())] {
+                let (_, pictures) = cx.tile_movie(comp, &order, None, (Channels::Rgb, comp.width, comp.height), input).unwrap();
+                if matches!(input, Input::Main10 { .. }) {
+                    let Pixels::Yuv420(_, Frame420::Bits10(planes)) = pictures[0].as_ref() else { panic!() };
+                    let start = 21 * comp.width as usize + 17;
+                    assert!(planes.y[start] < planes.y[start + 62], "a byte test would flatten the ramp");
+                }
+                for (k, actual) in order.into_iter().zip(pictures) {
+                    let img = full.comp_frame(id, comp.frame_rate.tick_of(k as i64));
+                    let expected = input.pack(&cx, comp, &img, Channels::Rgb, comp.width, comp.height);
+                    let (Pixels::Yuv420(_, got), Pixels::Yuv420(_, want)) = (actual.as_ref(), expected) else { panic!() };
+                    assert_eq!(*got, want, "depth {color_depth:?}, frame {k}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_oblique_sample_radial_shape_or_scatter_vetoes_strip_reuse() {
+        let (project, id) = shallow_ramp();
+        let settings = RenderSettings { color_depth: ColorDepth::Bpc32, ..Default::default() };
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let admits = |project: &Project| {
+            let job = job(project, id, &settings, &output);
+            cards(&Cx::new(&job), None, &[0, 1], None).is_some()
+        };
+        assert!(admits(&project));
+        for (name, value) in [("end", Value::Vec2([0.0001, 31.0])), ("shape", Value::Enum(1)), ("scatter", Value::Scalar(0.01))] {
+            let mut edited = project.clone();
+            let props = &mut edited.comp_mut(id).unwrap().layers[0].props;
+            let prop = props.prop_mut(&format!("effects/#1/{name}")).unwrap();
+            if name == "end" {
+                prop.keys[1].value = value;
+            } else {
+                prop.value = value;
+            }
+            assert!(!admits(&edited), "{name} varies in both dimensions");
+        }
+    }
+
     #[test]
     fn sparse_dither_preserves_canvas_coordinates_and_erases_old_noise_on_a_cut() {
         let rate = FrameRate::FPS_25;
