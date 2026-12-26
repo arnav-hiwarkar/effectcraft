@@ -104,7 +104,7 @@ guarded translation, per-provider receipt fields and failure behavior.
 ## Encoding
 
 ```
-encode.open → encode.opened → ((encode.frame | encode.surface | encode.repeat_surface) → encode.packets)… → encode.flush → encode.flushed
+encode.open → encode.opened → ((encode.frame | encode.surface | encode.repeat_surface | encode.surface_patch) → encode.packets)… → encode.flush → encode.flushed
               → encode.close
 ```
 
@@ -128,12 +128,26 @@ extension transfers bytes through the exchange file. It carries no GPU handle.
 An entry that also advertises `"repeat_surface":true` accepts
 `{"op":"encode.repeat_surface","job":1,"frame":1,"slot":1,"previous":0}`.
 Reuse the immediately preceding input of this job, which must itself have
-been a surface or a repeat. Reject frame zero, a stale predecessor, a planar
+been a surface, repeat or surface patch. Reject frame zero, a stale predecessor, a planar
 predecessor or an invalid slot. Read no bytes from the slot. Encode a fresh
 picture with the next timestamp and normal packet, delay and output credit
 rules. A helper may retain one immutable input independently of the exchange
 slot. Release that reference before filling another picture or ending the job.
 Without this capability the host sends each picture in full.
+
+A tuned AMF or QSV session may also return `"surface_patch_v1":true` in
+`encode.opened`. This requires the negotiated surface format and repeat
+support. For example, `{"op":"encode.surface_patch","job":1,"frame":2,"slot":0,"previous":1,"spans":[[0,4096],[8192,12288]]}`
+requests a fresh encode from the preceding retained surface with two byte
+ranges replaced. Each pair is a half-open interval relative to the current
+slot's input start and the same offset in the retained surface. Read only
+these bytes. Every other byte of the exchange slot may be stale. Require
+1 through 128 nonempty, sorted, disjoint, even-aligned ranges within the
+opened picture length. Enforce P010 padding on changed words. Use the
+same predecessor, slot, deadline and output rules as for a repeat. A
+successful patch becomes the next retained surface. A planar request
+breaks the chain. Bad input or a short read ends the job, including when
+an earlier span was already applied.
 
 | `{"op":"encode.close","job":1}` | none | Free everything for the job. EffectCraft sends it after `encode.flushed` or `cancelled`, and frees or reuses the job's regions only then. If the helper was stopped first, there is no reply to wait for: the exchange file is dropped and its regions are never reused (see [stopping](#timeouts-and-errors)). |
 | `{"op":"cancel","job":1}` | `{"op":"cancelled","job":1}` | Stop now. After it sends `cancel`, EffectCraft ignores every reply for the job except `cancelled`, so replies for frames still in flight are not protocol breaks. The helper stops using the job's regions before it replies `cancelled`, and `cancelled` ends every frame of the job that is still outstanding. |
