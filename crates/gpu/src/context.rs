@@ -1356,8 +1356,11 @@ impl GpuContext {
         let ticket = self.readbacks.queue(move |r| {
             let _ = tx.send(r);
         })?;
-        let mapping = self.readbacks.run_device(|| map_for_read(buffer, ticket.clone(), |_, _| Ok(Vec::new())))?;
-        Ok(QueuedMap { buffer: buffer.clone(), mapping, ticket, rx })
+        // (made inside: a context retired meanwhile must still cancel the map)
+        self.readbacks.run_device(|| {
+            let mapping = map_for_read(buffer, ticket.clone(), |_, _| Ok(Vec::new()));
+            QueuedMap { buffer: buffer.clone(), mapping, ticket, rx }
+        })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
