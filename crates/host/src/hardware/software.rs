@@ -1,12 +1,13 @@
 //! AV1 and HEVC through a software encoder the operator installed: SVT-AV1, libaom or Kvazaar.
 //!
-//! The encoder's own command line program is the child process ([`effectcraft_software`]). Nothing is
+//! The CLI paths use the encoder's own program ([`effectcraft_software`]). Nothing is
 //! bundled, found or downloaded. A short trial on the same settings runs before the export's first
 //! frame: it shows that this build takes them, gives the codec configuration, and checks where the
 //! key frames land, so a program that does not fit leaves the built-in encoder to do the work.
 
-// The explicitly pinned SVT shared-memory helper instead provides its
-// sequence header at open, before receiving real pictures.
+//! The explicitly pinned SVT shared-memory helper instead provides its
+//! sequence header at open, before receiving real pictures.
+
 mod svt;
 
 use std::io;
@@ -56,7 +57,7 @@ fn pin(text: &str) -> Result<[u8; 32], String> {
 }
 
 impl Software {
-    /// `api` is `svt-av1`, `aom-av1` or `kvazaar`, then optionally `@sha256:HEX`. `None`: another API.
+    /// CLI encoders take an optional pin. The shared SVT presets require one.
     pub fn parse(api: &str, program: &str) -> Option<Result<Self, String>> {
         let (name, digest) = api.split_once('@').map_or((api, None), |(name, digest)| (name, Some(digest)));
         let name = name.to_ascii_lowercase();
@@ -466,6 +467,25 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn shared_input_requires_a_pin_and_preserves_the_av1_refusals() {
+        let parse = |api| Software::parse(api, "/opt/effectcraft-svt");
+        assert!(parse("svt-shm-p8").is_some_and(|r| r.is_err()));
+        assert!(parse("svt-shm-p12").is_none());
+        let av1 = request(HardwareCodec::Av1);
+        let api = format!("svt-shm-p8@sha256:{}", "fe".repeat(32));
+        let enc = parse(&api).expect("shared helper").expect("pin");
+        assert!(enc.request(&av1).is_ok());
+        for bad in [
+            HardwareRequest { bit_depth: 10, ..av1 },
+            HardwareRequest { quality: Some(60), ..av1 },
+            HardwareRequest { width: 127, ..av1 },
+            HardwareRequest { codec: HardwareCodec::Hevc, ..av1 },
+        ] {
+            assert!(enc.request(&bad).is_err());
+        }
+    }
+
     fn request(codec: HardwareCodec) -> HardwareRequest {
         HardwareRequest {
             codec,
@@ -494,25 +514,6 @@ mod tests {
             assert!(name(&format!("aom-av1@{bad}")).is_some_and(|r| r.is_err()), "{bad}");
         }
         assert!(Software::parse("svt-av1", "SvtAv1EncApp").is_some_and(|r| r.is_err()));
-    }
-
-    #[test]
-    fn shared_input_requires_a_pin_and_preserves_the_av1_refusals() {
-        let parse = |api| Software::parse(api, "/opt/effectcraft-svt");
-        assert!(parse("svt-shm-p8").is_some_and(|r| r.is_err()));
-        assert!(parse("svt-shm-p12").is_none());
-        let av1 = request(HardwareCodec::Av1);
-        let api = format!("svt-shm-p8@sha256:{}", "fe".repeat(32));
-        let enc = parse(&api).expect("shared helper").expect("pin");
-        assert!(enc.request(&av1).is_ok());
-        for bad in [
-            HardwareRequest { bit_depth: 10, ..av1 },
-            HardwareRequest { quality: Some(60), ..av1 },
-            HardwareRequest { width: 127, ..av1 },
-            HardwareRequest { codec: HardwareCodec::Hevc, ..av1 },
-        ] {
-            assert!(enc.request(&bad).is_err());
-        }
     }
 
     #[test]

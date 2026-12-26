@@ -8,13 +8,13 @@ use std::os::unix::fs::FileExt;
 use super::bad;
 
 const SLOTS: u32 = 2;
-const WINDOW: u32 = 8;
+pub(super) const WINDOW: u32 = 8;
 
 pub(super) struct Ring {
     pub file: File,
     pixels: usize,
     frames: u32,
-    pub sent: u32,
+    sent: u32,
     consumed: u32,
     packets: u32,
 }
@@ -61,6 +61,10 @@ impl Ring {
         }
         self.packets += 1;
         Ok(())
+    }
+
+    pub fn submitted_all(&self) -> bool {
+        self.sent == self.frames
     }
 
     pub fn drained(&self, count: u32) -> bool {
