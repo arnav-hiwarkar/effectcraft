@@ -15,6 +15,11 @@ pub(crate) fn apply(e: &mut Enc, src: &GpuImage, d: &PlaneDof) -> Option<GpuImag
     if !e.g.fits(w.saturating_add(1), h) || d.radius.len() != w as usize * h as usize || d.levels.is_empty() {
         return None;
     }
+    // A missing pass invalidates the blur as a whole. Let the caller draw the
+    // run on the CPU before encoding any passes that depend on it.
+    if !e.g.has_kernel("bokeh_prefix") || !e.g.has_kernel("bokeh_gather") || (d.highlight.gain > 0.0 && !e.g.has_kernel("bokeh_boost")) {
+        return None;
+    }
     let padded = e.image(w, h);
     e.copy_into(src, &padded, d.pad, d.pad);
     let boosted = if d.highlight.gain > 0.0 {
