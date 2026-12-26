@@ -81,8 +81,14 @@ submission order, audio or timestamps.
    codes per luma row and a single code per chroma plane. Copy the complete
    two-row Y pattern and single-row U and V patterns within each band until
    its last row, including any partial final doubling. This avoids cloning
-   the previous planes before overwriting the changed rectangles. Equal ordered
-   card lists can skip the compact draw entirely. Even when distinct sources
+   the previous planes before overwriting the changed rectangles.
+   An exclusively owned movie tail can instead supply the backing vectors
+   for an in-place patch of changed rectangles. Consume both the picture
+   and any nested HEVC plane owner. A surviving strong alias at either level
+   requires new buffers. Publish changed pictures with fresh identities so
+   weak encoder references cannot see a different frame. Keep contiguous
+   expansion when every column is distinct. Equal ordered card lists can
+   skip the compact draw entirely. Even when distinct sources
    round to the same output, the next partition uses the latest geometry.
 6. A movie tail must come from this path, job, conversion, size and immediately
    preceding index. GOP passes have no tail. They evaluate the actual requested
@@ -111,8 +117,11 @@ or less than 1% of the original cell count. This arithmetic excludes the
 layer walk, memory traffic and encoding. It is **not a throughput estimate**.
 Dither refinement can change the aspect ratio and adds up to two extra
 compact draws. Each float image stays within 66,564 pixels. A changed 4K
-Main10 picture still costs 24,883,200 bytes of plane storage. Serial expansion and copies
-can lose to parallel full draws, particularly on tiny or dense scenes.
+Main10 picture still costs 24,883,200 bytes of plane storage. A shared
+predecessor still requires a complete write on a miss. Repeating rows may
+lose to copying a mostly unchanged picture on fragmented grids. A uniquely
+owned tail can save that write on clean tiles only at a batch boundary.
+Serial expansion can lose to parallel full draws on tiny or dense scenes.
 
 ## How to disprove it
 
@@ -124,13 +133,15 @@ multiple render depths. A dim card cut to black checks the previous dither
 pattern and odd-edge movement across three byte-based converters. The
 shallow ramp case checks a single-byte plateau against varying Main10 luma
 through motion, a direction change and cuts. A full-canvas version must
-decline dense byte dither even when native rows can repeat. These tests
-do not time a complete export.
+decline dense byte dither even when native rows can repeat. Uneven band
+heights and a bottom-right-only change challenge row repetition. Consecutive
+movie batches exercise weak picture observers and a live inner HEVC owner.
+These tests do not time a complete export.
 
 For a later paired comparison, use `RUST_LOG=effectcraft_export=debug`
 to identify admitted batches. The `tiles420` line reports requested frames,
 held allocations, total canvas cells and converted representatives. Trace
-adds written cells and whether a full copy was needed per compact draw.
+adds written cells and whether a changed picture recycled plane storage.
 Measure with logging off. Compare with the same fork head and flag off,
 and independently with full uncached draws. Include every scene above,
 trims, one-frame pulses, resolution and depth overrides, cancellation and

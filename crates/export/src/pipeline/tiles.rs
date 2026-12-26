@@ -1,7 +1,6 @@
 //! Exact CPU movie tiles for translated solid layers. A tile is a run
 //! of identical 2×2 cells in both axes, not an estimate from sampled pixels.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use effectcraft_project::render_queue::Channels;
@@ -225,65 +224,106 @@ impl Grid {
         dst
     }
 
-    /// A shared predecessor cannot be patched. On a miss, write each
-    /// output code once from the compact picture or its expanded rows.
-    fn expand<'a, T: Copy + Eq>(&self, src: &Planes<T>, previous: Option<&'a Planes<T>>) -> Option<Cow<'a, Planes<T>>> {
-        let (cw, ch) = (*self.x.last()?, *self.y.last()?);
+    fn same<T: Eq>(&self, src: &Planes<T>, old: &Planes<T>, cw: usize) -> bool {
         let sw = self.x.len() - 1;
-        if let Some(old) = previous {
-            let same = if sw == cw && self.y.len() == 2 {
-                old.y.starts_with(&src.y) && old.u.starts_with(&src.u) && old.v.starts_with(&src.v)
-            } else {
-                (0..self.y.len() - 1).all(|j| (0..sw).all(|i| self.matches_cell(src, old, i, j, cw)))
-            };
-            if same {
-                return Some(Cow::Borrowed(old));
+        if sw == cw && self.y.len() == 2 {
+            old.y.starts_with(&src.y) && old.u.starts_with(&src.u) && old.v.starts_with(&src.v)
+        } else {
+            (0..self.y.len() - 1).all(|j| (0..sw).all(|i| self.matches_cell(src, old, i, j, cw)))
+        }
+    }
+
+    /// The old picture is owned outright here. Recheck each representative
+    /// against its own disjoint destination before writing the dirty tiles.
+    fn patch<T: Copy + Eq>(&self, src: &Planes<T>, dst: &mut Planes<T>, cw: usize) -> usize {
+        let sw = self.x.len() - 1;
+        let mut written = 0;
+        for (j, ys) in self.y.windows(2).enumerate() {
+            for (i, xs) in self.x.windows(2).enumerate() {
+                if self.matches_cell(src, dst, i, j, cw) {
+                    continue;
+                }
+                let c = j * sw + i;
+                let y = 4 * j * sw + 2 * i;
+                written += (xs[1] - xs[0]) * (ys[1] - ys[0]);
+                for cy in ys[0]..ys[1] {
+                    let chroma = cy * cw + xs[0]..cy * cw + xs[1];
+                    dst.u[chroma.clone()].fill(src.u[c]);
+                    dst.v[chroma].fill(src.v[c]);
+                    for dy in 0..2 {
+                        let at = y + dy * 2 * sw;
+                        let start = (2 * cy + dy) * 2 * cw;
+                        let row = &mut dst.y[start + 2 * xs[0]..start + 2 * xs[1]];
+                        row.as_chunks_mut::<2>().0.fill([src.y[at], src.y[at + 1]]);
+                    }
+                }
             }
         }
-        log::trace!(target: "effectcraft_export", "tiles420 cells={} converted={} written={} copied=false", cw * ch, src.u.len(), cw * ch);
-        Some(Cow::Owned(Planes {
+        written
+    }
+
+    fn expand<T: Copy + Eq>(&self, src: &Planes<T>, recycled: Option<Planes<T>>) -> Option<Planes<T>> {
+        let (cw, ch) = (*self.x.last()?, *self.y.last()?);
+        // For full-width strips use contiguous rows even if a tail is
+        // available. A column walk would stride across the entire picture.
+        if let Some(mut dst) = recycled
+            && self.x.len() - 1 < cw
+        {
+            let written = self.patch(src, &mut dst, cw);
+            log::trace!(target: "effectcraft_export", "tiles420 cells={} converted={} written={written} recycled=true", cw * ch, src.u.len());
+            return Some(dst);
+        }
+        log::trace!(target: "effectcraft_export", "tiles420 cells={} converted={} written={} recycled=false", cw * ch, src.u.len(), cw * ch);
+        Some(Planes {
             y: self.plane(src.y.as_chunks::<2>().0, 2, cw, ch).into_flattened(),
             u: self.plane(&src.u, 1, cw, ch),
             v: self.plane(&src.v, 1, cw, ch),
-        }))
+        })
     }
 
-    fn picture(&self, small: Pixels, previous: Option<&Arc<Pixels>>) -> Option<Arc<Pixels>> {
-        fn finish<T: Clone>(p: Cow<'_, Planes<T>>, wrap: impl FnOnce(Planes<T>) -> Pixels) -> Option<Pixels> {
-            match p {
-                Cow::Borrowed(_) => None,
-                Cow::Owned(p) => Some(wrap(p)),
+    fn picture(&self, small: Pixels, previous: Option<Arc<Pixels>>) -> Option<(Arc<Pixels>, bool)> {
+        let cw = *self.x.last()?;
+        if let Some(old) = &previous {
+            let same = match (&small, old.as_ref()) {
+                (Pixels::Yuv420(_, Frame420::Bits8(src)), Pixels::Yuv420(_, Frame420::Bits8(p))) => self.same(src, p, cw),
+                (Pixels::Yuv420(_, Frame420::Bits10(src)), Pixels::Yuv420(_, Frame420::Bits10(p))) => self.same(src, p, cw),
+                (Pixels::Hevc10(src), Pixels::Hevc10(p)) => self.same(src, p, cw),
+                _ => return None,
+            };
+            if same {
+                return Some((Arc::clone(old), true));
             }
         }
-        let old = previous.map(Arc::as_ref);
+
+        // Encoders may identify an input by a Weak at either level. Move
+        // uniquely owned buffers out of those identities on a change. An
+        // in-flight strong owner forces a fresh expansion, never a clone.
+        let recycled = previous.and_then(Arc::into_inner);
         let next = match small {
             Pixels::Yuv420(to, Frame420::Bits8(src)) => {
-                let prior = match old {
+                let prior = match recycled {
                     Some(Pixels::Yuv420(_, Frame420::Bits8(p))) => Some(p),
-                    None => None,
-                    _ => return None,
+                    _ => None,
                 };
-                finish(self.expand(&src, prior)?, |p| Pixels::Yuv420(to, Frame420::Bits8(p)))
+                Pixels::Yuv420(to, Frame420::Bits8(self.expand(&src, prior)?))
             }
             Pixels::Yuv420(to, Frame420::Bits10(src)) => {
-                let prior = match old {
+                let prior = match recycled {
                     Some(Pixels::Yuv420(_, Frame420::Bits10(p))) => Some(p),
-                    None => None,
-                    _ => return None,
+                    _ => None,
                 };
-                finish(self.expand(&src, prior)?, |p| Pixels::Yuv420(to, Frame420::Bits10(p)))
+                Pixels::Yuv420(to, Frame420::Bits10(self.expand(&src, prior)?))
             }
             Pixels::Hevc10(src) => {
-                let prior = match old {
-                    Some(Pixels::Hevc10(p)) => Some(p.as_ref()),
-                    None => None,
-                    _ => return None,
+                let prior = match recycled {
+                    Some(Pixels::Hevc10(p)) => Arc::into_inner(p),
+                    _ => None,
                 };
-                finish(self.expand(&src, prior)?, |p| Pixels::Hevc10(Arc::new(p)))
+                Pixels::Hevc10(Arc::new(self.expand(&src, prior)?))
             }
             _ => return None,
         };
-        next.map(Arc::new).or_else(|| previous.cloned())
+        Some((Arc::new(next), false))
     }
 }
 
@@ -350,8 +390,8 @@ impl Cx<'_> {
             if old != Some(now.as_slice()) {
                 let (grid, small) = Grid::convert(self, comp, old, now, mode, input)?;
                 converted += (grid.x.len() - 1) * (grid.y.len() - 1);
-                let next = grid.picture(small, picture.as_ref())?;
-                held += usize::from(picture.as_ref().is_some_and(|p| Arc::ptr_eq(p, &next)));
+                let (next, unchanged) = grid.picture(small, picture)?;
+                held += usize::from(unchanged);
                 picture = Some(next);
             } else {
                 held += 1;
@@ -664,14 +704,67 @@ mod tests {
     }
 
     #[test]
+    fn consumed_tail_recycles_planes_but_never_changes_an_encoders_picture() {
+        let (project, id) = scene(BitDepth::Bpc32);
+        let settings = RenderSettings { color_depth: ColorDepth::Bpc32, ..Default::default() };
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let job = job(&project, id, &settings, &output);
+        let mut cx = Cx::new(&job);
+        cx.sparse_tiles = true;
+        cx.exact_holds = false;
+        let comp = cx.comp().unwrap();
+        let size = (Channels::Rgb, comp.width, comp.height);
+        let input = Input::Main10 { share_with_gop: true };
+        let held = Held::new();
+        let render = |k| block_on(cx.movie_frames(comp, vec![k], &held, size, input)).pop().unwrap();
+        let mut full = cx.renderer();
+        full.cache = None;
+        let expected = |k| {
+            let image = full.comp_frame(id, comp.frame_rate.tick_of(k));
+            let Pixels::Hevc10(p) = input.pack(&cx, comp, &image, Channels::Rgb, comp.width, comp.height) else { panic!() };
+            p
+        };
+
+        let first = render(1);
+        let Pixels::Hevc10(planes) = first.as_ref() else { panic!() };
+        let buffers = |p: &Planes<u16>| (p.y.as_ptr(), p.u.as_ptr(), p.v.as_ptr());
+        let storage = buffers(planes);
+        let outer = Arc::downgrade(&first);
+        let inner = Arc::downgrade(planes);
+        drop(first);
+
+        // With only weak observers the previous vectors can move, but
+        // neither identity may now point at the moving card's new pose.
+        let second = render(2);
+        let Pixels::Hevc10(planes) = second.as_ref() else { panic!() };
+        assert_eq!(buffers(planes), storage);
+        assert!(outer.upgrade().is_none() && inner.upgrade().is_none());
+        assert_eq!(planes, &expected(2));
+
+        // An encoder can retain the inner picture alone. A one-pixel
+        // change in the last cell must survive without changing that input.
+        let submitted = Arc::clone(planes);
+        drop(second);
+        let third = render(3);
+        let Pixels::Hevc10(planes) = third.as_ref() else { panic!() };
+        assert_ne!(buffers(planes), storage);
+        assert_ne!(planes, &submitted);
+        assert_eq!(planes, &expected(3));
+        assert_eq!(submitted, expected(2));
+    }
+
+    #[test]
     fn unequal_bands_repeat_complete_row_pairs_and_replace_every_phase() {
         let grid = Grid { x: vec![0, 1, 5, 7], y: vec![0, 3, 4, 9] };
         let mut src = Planes { y: (400u16..436).collect(), u: (500..509).collect(), v: (600..609).collect() };
-        let old = grid.expand(&src, None).unwrap().into_owned();
+        let old = grid.expand(&src, None).unwrap();
         // Last mixed cell, bottom right only. A top-row probe would hold.
         *src.y.last_mut().unwrap() += 1;
-        let out = grid.expand(&src, Some(&old)).unwrap();
-        assert_ne!(*out, old);
+        assert!(!grid.same(&src, &old, 7));
+        let mut out = old.clone();
+        let written = grid.patch(&src, &mut out, 7);
+        assert!(written > 0 && written < old.u.len());
+        assert_ne!(out, old);
         let mut expected = Planes { y: Vec::new(), u: Vec::new(), v: Vec::new() };
         for j in [0, 0, 0, 1, 2, 2, 2, 2, 2] {
             for dy in 0..2 {
@@ -685,21 +778,23 @@ mod tests {
                 }
             }
         }
-        assert_eq!(*out, expected);
-        assert!(matches!(grid.expand(&src, Some(&expected)), Some(Cow::Borrowed(_))));
+        assert_eq!(out, expected);
+        assert_eq!(grid.expand(&src, None).unwrap(), expected);
+        assert!(grid.same(&src, &expected, 7));
     }
 
     #[test]
     fn matching_luma_cannot_hide_a_chroma_change() {
         let grid = Grid::new(12, 6, &[], &[]);
         let mut cell = Planes { y: vec![501u16; 4], u: vec![512], v: vec![512] };
-        let old = grid.expand(&cell, None).unwrap().into_owned();
+        let old = grid.expand(&cell, None).unwrap();
         for u in [true, false] {
             let code = if u { &mut cell.u[0] } else { &mut cell.v[0] };
             *code += 1;
-            let patched = grid.expand(&cell, Some(&old)).unwrap();
-            assert_ne!(*patched, old);
-            assert_eq!(*patched, *grid.expand(&cell, None).unwrap());
+            assert!(!grid.same(&cell, &old, 6));
+            let patched = grid.expand(&cell, Some(old.clone())).unwrap();
+            assert_ne!(patched, old);
+            assert_eq!(patched, grid.expand(&cell, None).unwrap());
             cell.u[0] = 512;
             cell.v[0] = 512;
         }
