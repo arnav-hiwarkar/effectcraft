@@ -163,24 +163,31 @@ impl Styled {
     /// the exterior passes bottom first, each in its own mode, with the outside of a Stroke
     /// combined beside the body rather than under it.
     pub fn flatten(&self) -> Buf {
-        if self.passes.is_empty() {
-            return self.body.clone();
-        }
-        let (w, h) = (self.body.img.width, self.body.img.height);
-        let mut img = Image::new(w, h);
-        let mut beside = None;
-        for (p, blend) in &self.passes {
-            match blend.coverage {
-                PassCoverage::Own => img.blend_from(&p.img, blend.mode, 1.0, 0),
-                PassCoverage::BodyGap => beside = Some((p, blend.mode)),
-            }
-        }
-        match beside {
-            Some((p, mode)) => blend_beside_body(&mut img, &self.body.img, &p.img, BlendMode::Normal, mode, 0, [0, 0, w, h]),
-            None => img.blend_from(&self.body.img, BlendMode::Normal, 1.0, 0),
-        }
-        Buf { img, offset: self.body.offset, scale: self.body.scale }
+        flatten_passes(&self.body, &self.passes)
     }
+}
+
+/// Flatten either freshly rendered buffers or shared cache entries directly.
+/// A track matte or 3D surface only needs to own the combined result.
+pub(crate) fn flatten_passes<B: std::borrow::Borrow<Buf>>(body: &Buf, passes: &[(B, PassBlend)]) -> Buf {
+    if passes.is_empty() {
+        return body.clone();
+    }
+    let (w, h) = (body.img.width, body.img.height);
+    let mut img = Image::new(w, h);
+    let mut beside = None;
+    for (p, blend) in passes {
+        let p: &Buf = p.borrow();
+        match blend.coverage {
+            PassCoverage::Own => img.blend_from(&p.img, blend.mode, 1.0, 0),
+            PassCoverage::BodyGap => beside = Some((p, blend.mode)),
+        }
+    }
+    match beside {
+        Some((p, mode)) => blend_beside_body(&mut img, &body.img, &p.img, BlendMode::Normal, mode, 0, [0, 0, w, h]),
+        None => img.blend_from(&body.img, BlendMode::Normal, 1.0, 0),
+    }
+    Buf { img, offset: body.offset, scale: body.scale }
 }
 
 /// Advanced Blending options evaluated at a time.
