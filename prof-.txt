@@ -1,0 +1,27 @@
+    10.01%  lab      lab                [.] craft_video::hevc::encode::transform::inverse
+     9.45%  lab      lab                [.] craft_video::hevc::encode::frame::satd_strip
+     8.45%  lab      lab                [.] craft_video::hevc::encode::frame::residual_coding::<craft_video::hevc::encode::cabac::Estimator>
+     6.89%  lab      lab                [.] craft_video::hevc::encode::intra::predict
+     6.29%  lab      lab                [.] craft_video::hevc::encode::transform::sign_hiding
+     5.66%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::code_tb
+     5.11%  lab      lab                [.] craft_video::hevc::encode::transform::forward
+     4.71%  lab      lab                [.] <craft_video::hevc::encode::me::MeRef>::sad::<<craft_video::hevc::encode::frame::FrameCoder>::motion_search::{closure#2}::{closure#1}>
+     4.13%  lab      lab                [.] craft_video::hevc::encode::inter::mc_luma
+     3.37%  lab      lab                [.] <craft_video::hevc::encode::me::MeRef>::approx_pred
+     2.58%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::search_intra_mode::{closure#0}
+     2.49%  lab      lab                [.] <craft_video::hevc::encode::cabac::CabacEncoder as craft_video::hevc::encode::cabac::Sink>::decision
+     1.99%  lab      lab                [.] core::array::try_from_fn::<core::ops::try_trait::NeverShortCircuit<i32>, 16, <core::ops::try_trait::NeverShortCircuit<i32>>::wrap_mut_1<usize, craft_video::hevc::encode::frame::residual_coding<craft_video::hevc::encode::cabac::CabacEncoder>::{closure#0}::{closure#1}>::{closure#0}>
+     1.77%  lab      lab                [.] craft_video::hevc::encode::frame::residual_coding::<craft_video::hevc::encode::cabac::CabacEncoder>
+     1.74%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::build_refs
+     1.65%  lab      lab                [.] craft_video::hevc::encode::transform::quantize
+     1.51%  lab      lab                [.] <&mut core::array::drain::Drain<[i32; 4], <core::ops::try_trait::NeverShortCircuit<[i32; 4]>>::wrap_mut_1<[i32; 4], craft_video::hevc::encode::transform::product4::{closure#0}>::{closure#0}> as core::ops::function::FnMut<(usize,)>>::call_mut
+     1.34%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::decide
+     1.17%  lab      lab                [.] craft_video::hevc::encode::inter::mc_chroma
+     1.12%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::try_mode
+     1.08%  lab      lab                [.] craft_video::hevc::encode::transform::dequantize
+     1.05%  lab      lab                [.] <craft_media::bitstream::BitWriter>::write_bit
+     0.80%  lab      lab                [.] <craft_video::hevc::encode::frame::FrameCoder>::motion_search::{closure#5}
+     0.73%  lab      lab                [.] <[usize; 16]>::try_map::<core::ops::try_trait::NeverShortCircuit<i32>, <core::ops::try_trait::NeverShortCircuit<i32>>::wrap_mut_1<usize, craft_video::hevc::encode::transform::sign_hiding::{closure#3}>::{closure#0}>
+     0.71%  lab      libc.so.6          [.] 0x00000000001a1644
+
+
