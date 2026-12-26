@@ -6,11 +6,11 @@ use std::sync::Arc;
 use effectcraft_project::render_queue::FrameSample;
 use effectcraft_project::{Comp, LayerId};
 use effectcraft_raster::Pack;
-use effectcraft_raster::yuv::{Frame420, Yuv420};
+use effectcraft_raster::yuv::Yuv420;
 use effectcraft_time::Tick;
 
 use super::{Cx, GopHold};
-use crate::encode::{Pixels, patch_420_8};
+use crate::encode::{Pixels, patch_420};
 
 impl Cx<'_> {
     pub(super) fn card_frames(&self, comp: &Comp, ks: &[u64], to: Yuv420, movers: &[LayerId]) -> Option<Vec<Pixels>> {
@@ -36,7 +36,7 @@ impl Cx<'_> {
             }
             let t = time(k)?;
             let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
-            let picture = if let Some((before, Frame420::Bits8(old))) = reference
+            let picture = if let Some((before, old)) = reference
                 && let Some(rect) = renderer.shape_damage(self.job.comp, before, t, movers)
             {
                 let part = self.drawn_noting(k, &renderer, |r| self.packed_region(r, t, rect, pack));
@@ -50,10 +50,10 @@ impl Cx<'_> {
                         _ => kept.forget(k),
                     }
                 }
-                let patched = patch_420_8(old, &part, rect, w)?;
+                let patched = patch_420(to, old, &part, rect, w)?;
                 let drawn = u64::from(rect.x1 - rect.x0) * u64::from(rect.y1 - rect.y0);
                 log::debug!(target: "effectcraft_export", "Card frame {k} redrew {drawn} of {} pixels", u64::from(w) * u64::from(h));
-                Frame420::Bits8(patched)
+                patched
             } else {
                 self.drawn_noting(k, &renderer, |r| self.reference_420(r, comp, t, to))
                     .unwrap_or_else(|rgba| to.convert(&rgba, w as usize, h as usize))

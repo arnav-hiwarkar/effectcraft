@@ -257,7 +257,22 @@ impl Pixels {
 
 /// Write full chroma cells straight into a copy of the previous picture. The source
 /// rows are packed to the patch width, but the destination strides belong to the canvas.
-pub(crate) fn patch_420_8(old: &Planes<u8>, part: &[u8], rect: PxRect, w: u32) -> Option<Planes<u8>> {
+pub(crate) fn patch_420(to: Yuv420, old: &Frame420, part: &[u8], rect: PxRect, w: u32) -> Option<Frame420> {
+    match (to.codes, old) {
+        (Codes420::Eight, Frame420::Bits8(p)) => patch_420_8(p, part, rect, w).map(Frame420::Bits8),
+        (Codes420::Ten, Frame420::Bits10(p)) => {
+            // Scale before rounding, exactly as rgba_to_yuv420_bits.
+            patch_pairs(p, part, rect, w, |x| effectcraft_raster::whole(4.0 * x + 0.5) as u16).map(Frame420::Bits10)
+        }
+        _ => None,
+    }
+}
+
+fn patch_420_8(old: &Planes<u8>, part: &[u8], rect: PxRect, w: u32) -> Option<Planes<u8>> {
+    patch_pairs(old, part, rect, w, |x| effectcraft_raster::whole(x + 0.5) as u8)
+}
+
+fn patch_pairs<T: Copy + Send>(old: &Planes<T>, part: &[u8], rect: PxRect, w: u32, code: impl Fn(f32) -> T + Sync) -> Option<Planes<T>> {
     let PxRect { x0, y0, x1, y1 } = rect;
     if [x0, y0, x1, y1].iter().any(|n| !n.is_multiple_of(2)) || x0 >= x1 || y0 >= y1 || x1 > w {
         return None;
@@ -275,7 +290,8 @@ pub(crate) fn patch_420_8(old: &Planes<u8>, part: &[u8], rect: PxRect, w: u32) -
     let u = out.u.get_mut(chroma.clone())?.par_chunks_exact_mut(cw);
     let v = out.v.get_mut(chroma)?.par_chunks_exact_mut(cw);
     y.zip(u.zip(v)).zip(part.par_chunks_exact(bytes)).for_each(|((y, (u, v)), rgba)| {
-        effectcraft_raster::yuv::rgba_to_yuv420_pair(rgba, &mut y[x..], w, &mut u[x / 2..], &mut v[x / 2..]);
+        let uv = x / 2..(x + pw) / 2;
+        effectcraft_raster::yuv::yuv420_row_pair_strided(rgba, &mut y[x..], w, &mut u[uv.clone()], &mut v[uv], &code);
     });
     Some(out)
 }
@@ -335,10 +351,8 @@ impl crate::pipeline::Picture for Pixels {
             Pixels::Rgba(rgba) => rgba.patched(part, rect, w).map(Pixels::Rgba),
             Pixels::ByteSurface(layout, old) => layout.patch(old, part, rect, w).map(|bytes| Pixels::ByteSurface(*layout, bytes)),
             Pixels::Yuv420(to, frame) => {
-                if let (Codes420::Eight, Frame420::Bits8(old)) = (to.codes, frame)
-                    && let Some(out) = patch_420_8(old, part, rect, w)
-                {
-                    return Some(Pixels::Yuv420(*to, Frame420::Bits8(out)));
+                if let Some(out) = patch_420(*to, frame, part, rect, w) {
+                    return Some(Pixels::Yuv420(*to, out));
                 }
                 let new = to.convert(part, (rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
                 let patched = match (frame, &new) {
@@ -3053,6 +3067,28 @@ mod tests {
                 assert_eq!(patched, expected, "{codes:?} {rect:?}");
             }
         }
+    }
+
+    #[test]
+    fn ten_bit_patch_respects_stride_tail_and_both_chroma_margins() {
+        let to = Yuv420::from(Codes420::Ten);
+        let (w, h) = (269, 9);
+        let mut rgba: Vec<u8> = (0..w * h * 4).map(|i| (i * 137 + i / 17) as u8).collect();
+        let before = to.convert(&rgba, w, h);
+        let rect = PxRect { x0: 6, y0: 2, x1: 264, y1: 8 };
+        let mut part = Vec::new();
+        for row in rgba.chunks_exact_mut(4 * w).take(8).skip(2) {
+            let span = &mut row[6 * 4..264 * 4];
+            for (i, b) in span.iter_mut().enumerate() {
+                *b ^= (i + 85) as u8;
+            }
+            part.extend_from_slice(span);
+        }
+        let direct = patch_420(to, &before, &part, rect, w as u32).unwrap();
+        assert_eq!(direct, to.convert(&rgba, w, h));
+        assert!(patch_420(to, &before, &part[1..], rect, w as u32).is_none());
+        assert!(patch_420(to, &before, &part, PxRect { x0: 5, x1: 263, ..rect }, w as u32).is_none());
+        assert!(patch_420(Yuv420::default(), &before, &part, rect, w as u32).is_none());
     }
 
     #[test]
