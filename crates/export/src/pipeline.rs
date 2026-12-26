@@ -2434,14 +2434,6 @@ impl<'a> Cx<'a> {
                 return if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) };
             }
             let img = self.crop_resize(img);
-            if let Input::Yuv420(to) = input
-                && (img.width, img.height) == (w, h)
-            {
-                let from_float = Yuv420 { dither: self.project.settings.bit_depth != BitDepth::Bpc8, ..to };
-                if let Some(p) = from_float.over_pairs(&img, comp.background) {
-                    return Pixels::Yuv420(to, p);
-                }
-            }
             input.pack(self, comp, &img, Channels::Rgb, w, h)
         };
         self.timed(Stage::Render, || {

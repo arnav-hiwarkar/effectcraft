@@ -143,6 +143,21 @@ impl Input {
     }
 
     pub(crate) fn pack(self, job: &Cx, comp: &Comp, img: &effectcraft_raster::Image, channels: Channels, w: u32, h: u32) -> Pixels {
+        // A compositor fallback already has the final float picture. With
+        // identity fit, flatten RGB in the 4:2:0 writer instead of allocating
+        // a frame of RGBA8. Match Cx::pixels' resolved render depth while
+        // retaining the negotiated mode for later holds and patches.
+        let depth = job.project.settings.bit_depth;
+        if let Self::Yuv420(to) = self
+            && channels == Channels::Rgb
+            && (img.width, img.height) == (w, h)
+            && (to.codes != Codes420::Ten || depth == BitDepth::Bpc8)
+        {
+            let from_float = Yuv420 { dither: depth != BitDepth::Bpc8, ..to };
+            if let Some(frame) = from_float.over_pairs(img, comp.background) {
+                return Pixels::Yuv420(to, frame);
+            }
+        }
         let source = crate::deep::Source { img, channels, mode: job.output.alpha_mode, bg: comp.background };
         match self {
             Self::Rgba8 | Self::Yuv420(_) => self.of_rgba8(job.pixels(img, comp, channels, w, h), w, h),
@@ -2462,6 +2477,60 @@ mod tests {
         let (mut y, mut u, mut v) = (vec![], vec![], vec![]);
         rgba_to_yuv420(&grey, 512, 1, &mut y, &mut u, &mut v);
         assert_eq!((y, u, v), yuv420_reference(&grey, 512, 1));
+    }
+
+    #[test]
+    fn planar_movie_input_matches_staged_rgb_across_runs_and_depth_overrides() {
+        use effectcraft_project::render_queue::{ColorDepth, RenderSettings};
+        use effectcraft_project::{ItemId, Project};
+
+        // Two complete runs and a final cell. Dither must not restart at a run boundary.
+        let mut comp = Comp::new(258, 6, FrameRate::new(25, 1), Tick::from_seconds_f64(1.0));
+        comp.background = [0.35, 0.02, 0.85];
+        let mut img = effectcraft_raster::Image::new(comp.width, comp.height);
+        for (i, pixel) in img.data.iter_mut().enumerate() {
+            let a = (i % 19) as f32 / 18.0;
+            let v = (i % 127) as f32 / 126.0;
+            *pixel = [v * a, (1.0 - v) * a, 1.3 * v * a, a];
+        }
+        // A half-code in eight-bit luma exposes premature rounding in ten-bit output.
+        img.data[0] = [166.0 / 255.0, 168.0 / 255.0, 0.0, 1.0];
+        // A chroma cell sensitive to addition order in the final run.
+        for (i, rgb) in [(256, [182, 111, 196]), (257, [157, 35, 177]), (514, [88, 80, 243]), (515, [215, 23, 101])] {
+            let [r, g, b] = rgb.map(|x| x as f32 / 255.0);
+            img.data[i] = [r, g, b, 1.0];
+        }
+        let project = Project::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        for (color_depth, codes) in [
+            (ColorDepth::Bpc8, Codes420::Eight),
+            (ColorDepth::Bpc8, Codes420::Ten),
+            (ColorDepth::Bpc16, Codes420::Eight),
+            (ColorDepth::Bpc32, Codes420::Eight),
+        ] {
+            let settings = RenderSettings { color_depth, ..Default::default() };
+            let job = crate::Job {
+                project: &project,
+                footage: &effectcraft_render::NoFootage,
+                expr: None,
+                accel: None,
+                comp: ItemId(0),
+                settings: &settings,
+                output: &output,
+                path: "/a/movie.mp4",
+                sink: None,
+                nested_switches: true,
+                options: Default::default(),
+            };
+            let cx = Cx::new(&job);
+            let to = Yuv420::from(codes);
+            for (channels, w, h) in [(Channels::Rgb, 258, 6), (Channels::Rgb, 256, 8), (Channels::Alpha, 258, 6)] {
+                let rgba = cx.pixels(&img, &comp, channels, w, h);
+                let Pixels::Yuv420(mode, frame) = Input::Yuv420(to).pack(&cx, &comp, &img, channels, w, h) else { panic!("expected planes") };
+                assert_eq!(mode, to);
+                assert_eq!(frame, to.convert(&rgba, w as usize, h as usize), "{color_depth:?} {codes:?} {channels:?} {w}x{h}");
+            }
+        }
     }
 
     #[test]
