@@ -480,6 +480,9 @@ impl<'a> Renderer<'a> {
         // Queue jobs share this cache but may override Proxy Use differently. The item's
         // proxy switch alone does not describe the source a renderer actually reads.
         let k = key?;
+        // The viewer can run effects on a GPU even on CPU-composited frames.
+        // Its old layer buffers do not attest which device made them.
+        let k = if self.software_preview { cache::derive(k, 0x7072_6576_6370_7501) } else { k };
         let k = match self.opts.proxy {
             effectcraft_project::render_queue::ProxyUse::CurrentSettings => k,
             effectcraft_project::render_queue::ProxyUse::UseAll => cache::derive(k, 0x7072_6f78_7901),
@@ -579,50 +582,37 @@ impl<'a> Renderer<'a> {
         travel.into_iter().fold(0.0, f64::max)
     }
 
-    /// Canvas pixels that compositing `buf` for `layer` can change: the transformed buffer's
-    /// bounds plus the resampling footprint. Stencil/silhouette modes, motion blur and
-    /// perspective fall back to the whole canvas.
+    /// Canvas pixels that compositing `buf` for `layer` at `pl` can change: the transformed
+    /// buffer's bounds plus the resampling footprint, at every motion-blur sub-sample.
+    /// Stencil/silhouette modes and perspective fall back to the whole canvas.
     ///
     /// A quantised buffer placed pixel-exactly (integer translation, Normal, 100%) over a blank
     /// canvas leaves exactly its own (quantised) pixels: nothing to re-quantise.
-    fn footprint(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, opacity: f32, blank: bool, placement: Option<&Placement>) -> Region {
-        if layer.blend_mode.is_stencil() {
+    fn footprint(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, opacity: f32, blank: bool, pl: &Placement) -> Region {
+        if layer.blend_mode.is_stencil() || pl.matrices.iter().any(|m| !m.is_affine()) {
             return Region::Full;
         }
-        let m = match placement {
-            Some(pl) => {
-                let [matrix] = pl.matrices.as_slice() else { return Region::Full };
-                *matrix
-            }
-            None if self.mb_samples(ctx, layer, buf) > 1 => return Region::Full,
-            None => self.buf_matrix(ctx, layer, buf),
-        };
-        if !m.is_affine() {
-            return Region::Full;
-        }
-        let matte = layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some());
-        let k = &m.0;
-        let integral = |v: f64| v == v.round();
         if blank
+            && let [m] = pl.matrices.as_slice()
             && layer.blend_mode == BlendMode::Normal
             && opacity == 1.0
-            && !matte
+            && !layer.track_matte.is_some_and(|tm| tm.layer != layer.id && ctx.comp.layer(tm.layer).is_some())
             && !layer.preserve_transparency
             && self.pipe.to_blend().is_none()
-            && k[0][0] == 1.0
-            && k[1][1] == 1.0
-            && k[0][1] == 0.0
-            && k[1][0] == 0.0
-            && integral(k[0][2])
-            && integral(k[1][2])
+            && whole_pixel_shift(m)
         {
             return Region::Empty;
         }
         let (w, h) = (buf.img.width as f64, buf.img.height as f64);
-        let c = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| m.apply(vec2(x, y)));
-        let (x0, x1) = (c.iter().map(|p| p.x).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max));
-        let (y0, y1) = (c.iter().map(|p| p.y).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max));
-        color::PxRect::covering(x0, y0, x1, y1, 3.0).map_or(Region::Full, Region::Rect)
+        let mut covered: Option<color::PxRect> = None;
+        for m in &pl.matrices {
+            let c = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| m.apply(vec2(x, y)));
+            let (x0, x1) = (c.iter().map(|p| p.x).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max));
+            let (y0, y1) = (c.iter().map(|p| p.y).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max));
+            let Some(r) = color::PxRect::covering(x0, y0, x1, y1, 3.0) else { return Region::Full };
+            covered = Some(covered.map_or(r, |o| color::PxRect { x0: o.x0.min(r.x0), y0: o.y0.min(r.y0), x1: o.x1.max(r.x1), y1: o.y1.max(r.y1) }));
+        }
+        covered.map_or(Region::Full, Region::Rect)
     }
 
     /// How a processed layer buffer lands in the output: one buffer → output matrix, or one per
@@ -665,6 +655,9 @@ impl<'a> Renderer<'a> {
         }
         // Sub-samples sum straight into one buffer (each warp is row-parallel).
         let mut source = WarpSource::new(&buf.img);
+        if source.blend_shutter(target, &pl.matrices, &opts) {
+            return None;
+        }
         // Like the whole shutter below, average all samples before applying opacity,
         // blend mode and the caller's eventual quantisation.
         let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
@@ -742,18 +735,16 @@ impl<'a> Renderer<'a> {
     }
 
     fn draw_plain(&self, ctx: &EvalCtx, layer: &Layer, (buf, key): (&Arc<Buf>, Option<u64>), canvas: &mut Canvas, opacity: f32, blank: bool) -> Region {
-        // Reuse the warp's actual samples for bounds. Preserve evaluation order
-        // for expressions, inherited transforms and isolated composites.
-        let reuse = layer.track_matte.is_none() && !layer.preserve_transparency && self.independent_2d(ctx, layer) && !cache::has_expression(&layer.props);
-        let placement = reuse.then(|| self.placement(ctx, layer, buf));
+        // Worked out once, for the bounds and the warp: with motion blur it evaluates the layer's
+        // transform, its expressions and its parents' at every probe and sub-sample.
+        let pl = self.placement(ctx, layer, buf);
         // Pixels the warp tracks are quantised as it blends them (nothing left to do); the
         // footprint is still needed when it doesn't, or when no pixel needs quantising.
-        let footprint = self.footprint(ctx, layer, buf, opacity, blank, placement.as_ref());
+        let footprint = self.footprint(ctx, layer, buf, opacity, blank, &pl);
         let quantize = if footprint == Region::Empty { None } else { self.pipe.levels };
         let matte = self.track_matte(ctx, layer);
         if matte.is_some() || layer.preserve_transparency {
             let canvas = canvas.image();
-            let pl = self.placement(ctx, layer, buf);
             let size = (canvas.width, canvas.height);
             if let Some((m, kind)) = matte
                 && layer.blend_mode == BlendMode::Normal
@@ -793,7 +784,6 @@ impl<'a> Renderer<'a> {
             }
             return footprint;
         }
-        let pl = placement.unwrap_or_else(|| self.placement(ctx, layer, buf));
         let blend = PlacementBlend { mode: layer.blend_mode, opacity, quantize };
         // (a profile times each layer's drawing)
         if self.profile.is_none()
@@ -1676,6 +1666,13 @@ fn average_samples(backdrop: &Image, samples: usize, rect: color::PxRect, draw: 
         out.data[span].copy_from_slice(&acc[j * cols.len()..(j + 1) * cols.len()]);
     }
     out
+}
+
+/// A move by whole pixels and nothing else.
+fn whole_pixel_shift(m: &Mat3) -> bool {
+    let k = &m.0;
+    let whole = |v: f64| v == v.round();
+    k[0][0] == 1.0 && k[1][1] == 1.0 && k[0][1] == 0.0 && k[1][0] == 0.0 && whole(k[0][2]) && whole(k[1][2])
 }
 
 /// The part of `footprint` a warp actually changed (`drawn`, see [`composite_warp_changed`]):

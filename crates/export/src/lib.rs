@@ -59,6 +59,7 @@ pub mod peak;
 mod pipeline;
 pub mod plan;
 mod png_cycle;
+mod preset;
 mod prior;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod qos;
@@ -78,12 +79,15 @@ mod uncompressed;
 mod webm;
 mod webm_av1;
 #[cfg(not(target_arch = "wasm32"))]
-pub use webm_av1::fanout::{StagedWebm, export_av1_fanout, export_av1_ladder};
+pub use webm::pcm::export_pcm_fanout;
+#[cfg(not(target_arch = "wasm32"))]
+pub use webm_av1::fanout::{StagedFile, StagedMovie, StagedWebm, export_av1_copies, export_av1_fanout, export_av1_ladder, export_av1_superres_ladder};
 
 #[derive(Default)]
 struct Fanout<'a> {
     packets: Option<&'a mut dyn encode::Av1Muxes>,
     ladder: Option<&'a mut dyn webm_av1::Renditions>,
+    pcm: Option<&'a mut dyn webm::PcmOutputs>,
 }
 
 use web_time::Instant;
@@ -388,7 +392,7 @@ async fn export_with_policy(
     companions: Option<&mut dyn encode::Av1Muxes>,
     delivered: impl FnOnce(&Cx<'_>),
 ) -> Result<Report> {
-    export_with_setup(job, progress, policy, even_groups, Fanout { packets: companions, ladder: None }, |_| {}, delivered).await
+    export_with_setup(job, progress, policy, even_groups, Fanout { packets: companions, ..Default::default() }, |_| {}, delivered).await
 }
 
 async fn export_with_setup(
@@ -526,8 +530,8 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
         Writer::Gif => gif_export(cx, comp, w, h, &mut st).await?,
         Writer::WebM if cx.output.webm_codec == render_queue::WebmVideoCodec::Av1 => webm_av1::webm_av1(cx, comp, w, h, &mut st, companions.ladder).await?,
         Writer::WebM => webm::webm(cx, comp, w, h, &mut st).await?,
-        Writer::Wav => webm::audio_file(cx, comp, false, &mut st)?,
-        Writer::Aiff => webm::audio_file(cx, comp, true, &mut st)?,
+        Writer::Wav => webm::audio_file(cx, comp, false, &mut st, companions.pcm)?,
+        Writer::Aiff => webm::audio_file(cx, comp, true, &mut st, companions.pcm)?,
         Writer::Sequence => sequence(cx, comp, w, h, &mut st).await?,
     };
     report.seconds = t0.elapsed().as_secs_f64();
@@ -645,7 +649,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         // Let the in-memory hold and period paths finish their own runs.
         let recent = stream
             .as_ref()
-            .filter(|s| cycle.is_none() && held.is_none() && s.can_repeat_files())
+            .filter(|s| earlier.len() as u64 != st.total && cycle.is_none() && held.is_none() && s.can_repeat_files())
             .map(|s| cx.timed(pipeline::Stage::Render, || s.recent_files(&ks, &earlier)))
             .unwrap_or_default();
         if let Some(stream) = stream.as_ref().filter(|_| !earlier.is_empty() || !recent.is_empty()) {
@@ -655,8 +659,8 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                     Some(cx.write_frame(&place, data))
                 };
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(data) = replay.batch(stream, &ks, &earlier) {
-                    return ks.par_iter().map(|&k| write(k, data)).collect();
+                if let Some(files) = replay.batch(stream, &ks, &earlier) {
+                    return ks.par_iter().zip(files.into_par_iter()).map(|(&k, data)| write(k, data)).collect();
                 }
                 let mut pending = ks.as_slice();
                 let mut results = Vec::with_capacity(ks.len());

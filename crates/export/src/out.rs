@@ -138,9 +138,11 @@ pub(crate) fn write_diagnostic(sink: Option<&Sink>, path: &str, data: &[u8]) -> 
 
 #[cfg(not(target_arch = "wasm32"))]
 mod movie;
+mod broadcast;
 mod storage;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;
+pub(crate) use broadcast::Broadcast;
 pub(crate) use storage::{Policy, Written};
 
 /// Whether `path` already exists (never for a sink: it has no memory of earlier jobs).
