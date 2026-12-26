@@ -163,6 +163,7 @@ pub struct BridgeReceipt {
     profile: String,
     bit_depth: u8,
     probe_frames: u32,
+    d3d11va_verified_frames: Option<u32>,
     /// Optional operator-selected speed trial. Effective settings are unknown.
     pub requested_intel: Option<String>,
     requested_rate: BridgeRate,
@@ -182,16 +183,22 @@ struct BridgeRate {
 
 impl BridgeReceipt {
     fn matches_session(&self, api: &str, profile: &str, depth: u8) -> bool {
-        self.provider.eq_ignore_ascii_case(api) && self.profile == profile && self.bit_depth == depth
-            && (3..=128).contains(&self.probe_frames) && !self.requested_rate.driver_readback
+        self.provider.eq_ignore_ascii_case(api)
+            && self.profile == profile
+            && self.bit_depth == depth
+            && (3..=128).contains(&self.probe_frames)
+            && !self.requested_rate.driver_readback
     }
 
     /// Bind the requested control to this open. The caller must still parse
     /// the three length-prefixed samples and enforce QP throughout the job.
     fn cqp_probe(&self, api: &str, profile: &str, depth: u8, qp: u8) -> Option<[Vec<u8>; 3]> {
         let rate = &self.requested_rate;
-        if !self.matches_session(api, profile, depth) || !matches!((profile, depth), ("main", 8) | ("main10", 10))
-            || !(1..=51).contains(&qp) || rate.mode != "cqp" || rate.hevc_cqp != Some(qp)
+        if !self.matches_session(api, profile, depth)
+            || !matches!((profile, depth), ("main", 8) | ("main10", 10))
+            || !(1..=51).contains(&qp)
+            || rate.mode != "cqp"
+            || rate.hevc_cqp != Some(qp)
             || (rate.average_kbps, rate.peak_kbps, rate.buffer_kbits) != (0, 0, 0)
         {
             return None;
@@ -208,8 +215,12 @@ impl BridgeReceipt {
 
     pub fn confirmed_request(&self, api: &str, profile: &str, depth: u8, average: u32) -> Option<&'static str> {
         let rate = &self.requested_rate;
-        if !self.matches_session(api, profile, depth) || rate.average_kbps != average || average == 0
-            || rate.buffer_kbits != rate.peak_kbps || rate.hevc_cqp.is_some() || self.cqp_probe.is_some()
+        if !self.matches_session(api, profile, depth)
+            || rate.average_kbps != average
+            || average == 0
+            || rate.buffer_kbits != rate.peak_kbps
+            || rate.hevc_cqp.is_some()
+            || self.cqp_probe.is_some()
         {
             return None;
         }
@@ -467,13 +478,19 @@ impl<'a> VideoHelper<'a> {
     }
 
     fn open_with_limits(
-        &mut self, p: &EncodeParams, max_slots: usize, max_exchange_bytes: u64, vt: Option<vt::Trial>, hevc_cqp: Option<u8>,
+        &mut self,
+        p: &EncodeParams,
+        max_slots: usize,
+        max_exchange_bytes: u64,
+        vt: Option<vt::Trial>,
+        hevc_cqp: Option<u8>,
     ) -> Result<Opened, VideoError> {
         self.alive()?;
         if !self.state.is_empty() {
             return Err(VideoError::Request("a video job is already open on this helper: finish or cancel it first".into()));
         }
-        let picture = PictureLayout::new(p.codec, &p.profile, p.width, p.height).map_err(|message| VideoError::Job { code: ErrorCode::Unsupported, message })?;
+        let picture =
+            PictureLayout::new(p.codec, &p.profile, p.width, p.height).map_err(|message| VideoError::Job { code: ErrorCode::Unsupported, message })?;
         let in_len = picture.len;
         if in_len > MAX_BYTES_IN_FLIGHT {
             let message = format!("a {}×{} picture is larger than {} MiB", p.width, p.height, MAX_BYTES_IN_FLIGHT >> 20);
@@ -714,12 +731,14 @@ impl<'a> VideoHelper<'a> {
             })
             .peekable();
         if matching.peek().is_none() {
-            return refuse(format!("{} can't encode {depth}-bit {codec} profile {} at {}×{} with {control} control", device.name, p.profile, p.width, p.height));
+            return refuse(format!(
+                "{} can't encode {depth}-bit {codec} profile {} at {}×{} with {control} control",
+                device.name, p.profile, p.width, p.height
+            ));
         }
         let layout = picture.surface_layout().name();
         let colour = p.colour;
-        Ok((colour.primaries, colour.transfer, colour.matrix) == (1, 1, 1)
-            && matching.any(|caps| caps.surface_formats.iter().any(|format| format == layout)))
+        Ok((colour.primaries, colour.transfer, colour.matrix) == (1, 1, 1) && matching.any(|caps| caps.surface_formats.iter().any(|format| format == layout)))
     }
 
     fn wait_for_reply(&mut self, job: u64) -> Result<(), VideoError> {
@@ -1177,7 +1196,8 @@ mod tests {
         let mut receipt: BridgeReceipt = serde_json::from_value(serde_json::json!({
             "provider":"vaapi", "profile":"main10", "bit_depth":10, "probe_frames":11,
             "requested_rate":{"mode":"vbr","average_kbps":4000,"peak_kbps":8000,"buffer_kbits":8000,"driver_readback":false}
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(receipt.confirmed_request("VAAPI", "main10", 10, 4000).is_some());
         assert!(receipt.confirmed_request("QSV", "main10", 10, 4000).is_none());
         assert!(receipt.confirmed_request("VAAPI", "main", 8, 4000).is_none());
@@ -1194,7 +1214,8 @@ mod tests {
         let mut receipt: BridgeReceipt = serde_json::from_value(serde_json::json!({
             "provider":"nvenc", "profile":"main", "bit_depth":8, "probe_frames":11,
             "requested_rate":{"mode":"cqp","hevc_cqp":21,"average_kbps":0,"peak_kbps":0,"buffer_kbits":0,"driver_readback":false}
-        })).unwrap();
+        }))
+        .unwrap();
         let probe = |r: &BridgeReceipt| r.cqp_probe("NVENC", "main", 8, 21);
         assert!(probe(&receipt).is_none());
         receipt.cqp_probe = Some(["AQ==".into(), "Ag==".into(), "Aw==".into()]);

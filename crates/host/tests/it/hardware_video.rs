@@ -208,6 +208,9 @@ impl StandIn {
                     "rate":open.rate,"keyint":open.keyint,"checked_packets":checked}
             });
             value.as_object_mut().unwrap().extend(metadata.as_object().unwrap().clone());
+            if self.is("bridge_mf") {
+                value["d3d11va_verified_frames"] = serde_json::json!(checked);
+            }
             if self.is("bridge_stale") {
                 value["live_probe"]["rate"] = serde_json::json!([30, 1]);
             }
@@ -653,6 +656,29 @@ fn live_probe_rejects_false_evidence_and_never_certifies_software_packets_as_har
             }
             assert!(std::fs::read(&path).expect("movie") == want);
         }
+    });
+}
+
+#[test]
+fn mf_requires_distinct_round_trip_evidence_bound_to_its_own_session() {
+    alone("mf_requires_distinct_round_trip_evidence_bound_to_its_own_session", None, || {
+        let (dir, path) = earlier();
+        let om = module(OutputFormat::Hevc);
+        let want = software(&om, dir.path());
+        let encoder = VideoHelperEncoder::from_adapters(vec![
+            bridge(VideoProvider::MediaFoundation, "bridge_ok"),
+            bridge(VideoProvider::Qsv, "bridge_mf"),
+            bridge(VideoProvider::MediaFoundation, "bridge_mf"),
+        ])
+        .expect("probe candidates");
+        let result = export(&HardwareExporter::new(encoder), &om, &path, None, &mut |_| true).expect("movie");
+        let receipt = result.timing.expect("timing").encoder;
+        for expected in
+            ["MF missing or inconsistent live probe", "QSV missing or inconsistent live probe", "helper verified D3D11VA", "hardware execution unverified"]
+        {
+            assert!(receipt.contains(expected), "{receipt}");
+        }
+        assert!(std::fs::read(&path).expect("movie") == want);
     });
 }
 

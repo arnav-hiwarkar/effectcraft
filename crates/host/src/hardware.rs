@@ -30,8 +30,7 @@ use crate::FileExporter;
 /// packets of the frames the encoder holds back.
 const MAX_EXCHANGE: u64 = 256 << 20;
 
-/// The API an operator expects an adapter to advertise. Only the VideoToolbox
-/// implementation is included in this repository. The others need external adapters.
+/// The API an operator expects a trusted video helper to advertise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoProvider {
     VideoToolbox,
@@ -39,6 +38,7 @@ pub enum VideoProvider {
     Amf,
     Qsv,
     Vaapi,
+    MediaFoundation,
 }
 
 impl VideoProvider {
@@ -49,11 +49,12 @@ impl VideoProvider {
             Self::Amf => "AMF",
             Self::Qsv => "QSV",
             Self::Vaapi => "VAAPI",
+            Self::MediaFoundation => "MF",
         }
     }
 
     fn advertised(api: &str) -> Option<Self> {
-        [Self::VideoToolbox, Self::Nvenc, Self::Amf, Self::Qsv, Self::Vaapi].into_iter().find(|p| p.name().eq_ignore_ascii_case(api))
+        [Self::VideoToolbox, Self::Nvenc, Self::Amf, Self::Qsv, Self::Vaapi, Self::MediaFoundation].into_iter().find(|p| p.name().eq_ignore_ascii_case(api))
     }
 }
 
@@ -113,9 +114,21 @@ impl VideoAdapter {
     #[cfg(not(target_os = "linux"))]
     fn software(api: &str, _: &str) -> Option<Result<Self, String>> {
         let name = api.split('@').next().unwrap_or(api);
-        let known = ["svt-av1", "svt-av1-grain8", "aom-av1", "kvazaar", "kvazaar-b8", "kvazaar-wpp", "kvazaar-tiles", "svt-shm-p4", "svt-shm-p6", "svt-shm-p8", "svt-shm-p10"]
-            .iter()
-            .any(|n| n.eq_ignore_ascii_case(name));
+        let known = [
+            "svt-av1",
+            "svt-av1-grain8",
+            "aom-av1",
+            "kvazaar",
+            "kvazaar-b8",
+            "kvazaar-wpp",
+            "kvazaar-tiles",
+            "svt-shm-p4",
+            "svt-shm-p6",
+            "svt-shm-p8",
+            "svt-shm-p10",
+        ]
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(name));
         known.then(|| Err("installed software encoders run on Linux only".into()))
     }
 
@@ -170,8 +183,11 @@ impl std::str::FromStr for VideoAdapter {
             let provider = if name.eq_ignore_ascii_case("vt") {
                 VideoProvider::VideoToolbox
             } else {
-                VideoProvider::advertised(name).ok_or("expected vt, nvenc, amf, qsv or vaapi for a live video probe")?
+                VideoProvider::advertised(name).ok_or("expected vt, nvenc, amf, qsv, vaapi or mf for a live video probe")?
             };
+            if provider == VideoProvider::MediaFoundation && !cfg!(windows) {
+                return Err("mf-probe requires Windows".into());
+            }
             return Ok(Self { probe: true, ..Self::at(provider, path.into())? });
         }
         if api.eq_ignore_ascii_case("vt-rate-v1") {
@@ -204,6 +220,9 @@ impl std::str::FromStr for VideoAdapter {
                 "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-grain8, aom-av1, kvazaar, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
             )?
         };
+        if provider == VideoProvider::MediaFoundation {
+            return Err("use mf-probe for a verified D3D11 round trip".into());
+        }
         if policy == RatePolicy::FixedQp && provider == VideoProvider::VideoToolbox {
             return Err("fixed QP requires nvenc, amf, qsv or vaapi".into());
         }
@@ -324,6 +343,9 @@ impl VideoHelperEncoder {
             job.description.push_str(", ");
             job.description.push_str(&detail);
         }
+        if adapter.provider == Some(VideoProvider::MediaFoundation) {
+            job.description.push_str(", helper verified D3D11VA NV12 round trip");
+        }
         job.description.push_str(earlier);
         Ok(Box::new(job))
     }
@@ -335,6 +357,9 @@ impl VideoHelperEncoder {
             (HardwareCodec::Hevc, _) => (Codec::Hevc, "main"),
             (HardwareCodec::Av1, _) => return Err(HardwareRefusal::Declined("the video helper protocol has no AV1".into())),
         };
+        if adapter.provider == Some(VideoProvider::MediaFoundation) && (!adapter.probe || r.bit_depth != 8) {
+            return Err(HardwareRefusal::Declined("MF requires an 8-bit live probe".into()));
+        }
         if adapter.probe {
             if r.quality.is_some() || self.vt_quality_permille.is_some() {
                 return Err(HardwareRefusal::Declined("live probe requires bitrate control".into()));
@@ -408,6 +433,9 @@ impl VideoHelperEncoder {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }
             let api = VideoProvider::advertised(&device.api);
+            if api == Some(VideoProvider::MediaFoundation) && !adapter.probe {
+                continue;
+            }
             if (adapter.provider.is_some() && adapter.provider != api) || (self.vt_quality_permille.is_some() && api != Some(VideoProvider::VideoToolbox)) {
                 continue;
             }
@@ -424,9 +452,7 @@ impl VideoHelperEncoder {
                 colour: Colour { primaries: r.primaries.into(), transfer: r.transfer.into(), matrix: r.matrix.into(), range: ColourRange::Limited },
             };
             let result = match cqp {
-                Some(qp) => helper.open_cqp_encoder_bounded(&params, qp, MAX_EXCHANGE, |config, samples| {
-                    r.validate_cqp_probe(config, samples).is_ok()
-                }),
+                Some(qp) => helper.open_cqp_encoder_bounded(&params, qp, MAX_EXCHANGE, |config, samples| r.validate_cqp_probe(config, samples).is_ok()),
                 None => helper.open_encoder_bounded(&params, MAX_EXCHANGE),
             };
             let opened = match result {
@@ -452,7 +478,9 @@ impl VideoHelperEncoder {
                 return Err(HardwareRefusal::Declined(reason));
             }
             let description = if let Some(provider) = adapter.provider {
-                if cqp.is_none() && let Err(reason) = r.validate_configuration(&opened.codec_config, opened.reorder) {
+                if cqp.is_none()
+                    && let Err(reason) = r.validate_configuration(&opened.codec_config, opened.reorder)
+                {
                     helper.reject(&reason);
                     return Err(HardwareRefusal::Declined("invalid codec configuration or reorder depth".into()));
                 }
@@ -492,12 +520,19 @@ impl VideoHelperEncoder {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }
             let description = if let (Some(p), Some(qp)) = (plan, cqp) {
-                format!("{description}, fixed luma QP {qp} requested and observed in probe, 5% size guard around {} estimated video bytes, no ROI requested, driver controls unverified", p.bytes)
+                format!(
+                    "{description}, fixed luma QP {qp} requested and observed in probe, 5% size guard around {} estimated video bytes, no ROI requested, driver controls unverified",
+                    p.bytes
+                )
             } else if let Some(p) = plan {
-                let mode = adapter.provider.and_then(|provider| {
-                    opened.bridge.as_ref()?.confirmed_request(provider.name(), profile, r.bit_depth, p.average)
-                }).ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent provider rate receipt".into()))?;
-                format!("{description}, {}-bit, {mode} request {} kbps, 5% video size guard, no ROI requested, driver controls unverified", r.bit_depth, p.average)
+                let mode = adapter
+                    .provider
+                    .and_then(|provider| opened.bridge.as_ref()?.confirmed_request(provider.name(), profile, r.bit_depth, p.average))
+                    .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent provider rate receipt".into()))?;
+                format!(
+                    "{description}, {}-bit, {mode} request {} kbps, 5% video size guard, no ROI requested, driver controls unverified",
+                    r.bit_depth, p.average
+                )
             } else if let Some(provider) = adapter.provider.filter(|p| *p != VideoProvider::VideoToolbox) {
                 let mode = opened.bridge.as_ref().and_then(|receipt| receipt.confirmed_request(provider.name(), profile, r.bit_depth, r.bitrate_kbps));
                 let control = mode.unwrap_or("bitrate");

@@ -13,7 +13,8 @@ pub(super) enum LiveProbe {
 // Never downgrade a malformed extension to a legacy reply. Check the raw
 // receipt first with typed deserialization so duplicate fields also fail.
 pub(super) fn claims_bridge(json: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| ["requested_rate", "probe_frames", "live_probe"].iter().any(|key| v.get(key).is_some()))
+    serde_json::from_str::<serde_json::Value>(json)
+        .is_ok_and(|v| ["requested_rate", "probe_frames", "live_probe", "d3d11va_verified_frames"].iter().any(|key| v.get(key).is_some()))
 }
 
 impl Opened {
@@ -24,7 +25,12 @@ impl Opened {
         let bridge = self.bridge.as_ref()?;
         let &LiveProbe::ForcedIdr { codec, width, height, rate, keyint, checked_packets } = bridge.live_probe.as_ref()?;
         let mode = bridge.confirmed_request(api, &p.profile, depth, p.bitrate_kbps)?;
-        if !self.hardware
+        // The MF bridge always round-trips the complete zero-reorder probe.
+        // Never accept a generic IDR receipt or credit the decode to another API.
+        let mf = api.eq_ignore_ascii_case("mf");
+        if bridge.d3d11va_verified_frames != mf.then_some(checked_packets)
+            || (mf && (self.reorder != 0 || depth != 8 || bridge.requested_intel.is_some()))
+            || !self.hardware
             || p.vt_quality_permille.is_some()
             || !p.device.eq_ignore_ascii_case(api)
             || (codec, width, height, rate, keyint) != (p.codec, p.width, p.height, p.rate, p.keyint)
