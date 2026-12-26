@@ -1,6 +1,8 @@
 //! GPU effects: the same steps as the CPU effects in `effectcraft-effects` (padding, blur
 //! radii, parameter conversions), with the pixel loops as compute kernels.
 
+use std::borrow::Cow;
+
 use effectcraft_effects::{Buf, EffectCtx};
 use effectcraft_raster::Sampling;
 use effectcraft_render::FxStep;
@@ -107,16 +109,28 @@ impl GBuf {
 
 /// Keep a handle to the last valid texture until the next effect and its depth
 /// conversion both succeed. Cloning a GBuf shares its GPU lease, not its pixels.
-fn advance(e: &mut Enc, chain: &[FxStep], b: &mut GBuf, levels: Option<f32>, resident_only: bool, original: Option<&GBuf>) -> usize {
+fn advance(
+    e: &mut Enc,
+    chain: &[FxStep],
+    b: &mut GBuf,
+    levels: Option<f32>,
+    resident_only: bool,
+    original: Option<&GBuf>,
+    mut uploaded: Option<Cow<'_, Buf>>,
+) -> usize {
     e.take_missing();
     let mut i = 0;
     while let Some(step) = chain.get(i) {
+        // Only the first operation sees the pixels that were uploaded. Take
+        // them even for a multi-effect dispatch and release them immediately.
+        let tone_input = uploaded.take().filter(|_| crate::fx_tone::IDS.contains(&step.spec.id));
         let (count, next) = if let Some((count, img)) = grade_chain(e, &chain[i..], &b.img, levels) {
             (count, Some(GBuf { img, offset: b.offset, scale: b.scale }))
         } else {
-            let run = |e: &mut Enc| apply(e, step.spec.id, &step.ctx, b.clone(), original, levels);
+            let run = |e: &mut Enc| apply(e, step.spec.id, &step.ctx, b.clone(), original, levels, tone_input.as_deref());
             (1, if resident_only { e.without_downloads(run) } else { run(e) })
         };
+        drop(tone_input);
         let Some(mut next) = next else {
             e.take_missing();
             return i;
@@ -173,7 +187,8 @@ pub(crate) fn run_chain(e: &mut Enc, chain: &[FxStep], buf: &Buf, levels: Option
     // An upload after a CPU barrier may already include arbitrary effects.
     let keep_original = original_input && chain.iter().any(|s| s.spec.id == "ec.channel.cccomposite");
     let original = keep_original.then(|| b.clone());
-    let done = advance(e, chain, &mut b, levels, false, original.as_ref());
+    let input = deferred.is_none().then_some(Cow::Borrowed(buf));
+    let done = advance(e, chain, &mut b, levels, false, original.as_ref(), input);
     if done < chain.len() && (matches!(mode, ChainMode::Atomic) || done == 0 || deferred.is_some()) {
         return None;
     }
@@ -225,25 +240,25 @@ impl<'e, 'g> GpuFx<'e, 'g> {
         self.require_resident = true;
     }
 
-    fn upload_pending(&mut self) {
-        if let Some(buf) = self.host.take() {
-            self.b = self.e.g.upload_image(&buf.img).map(|img| GBuf { img, offset: buf.offset, scale: buf.scale });
-        }
+    fn upload_pending(&mut self) -> Option<Buf> {
+        let buf = self.host.take()?;
+        self.b = self.e.g.upload_image(&buf.img).map(|img| GBuf { img, offset: buf.offset, scale: buf.scale });
+        Some(buf)
     }
 
     /// The result: (image, offset, scale); `None` when a step failed.
     pub fn finish(mut self) -> Option<(GpuImage, [f64; 2], f64)> {
-        self.upload_pending();
+        drop(self.upload_pending());
         self.b.map(|b| (b.img, b.offset, b.scale))
     }
 }
 
 impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     fn gpu(&mut self, steps: &[FxStep]) -> bool {
-        self.upload_pending();
+        let input = self.upload_pending().filter(|_| !self.require_resident && self.e.g.can_wait()).map(Cow::Owned);
         let Some(b) = &mut self.b else { return false };
         let original = b.clone();
-        if advance(self.e, steps, b, self.levels, self.require_resident, self.original.as_ref()) == steps.len() {
+        if advance(self.e, steps, b, self.levels, self.require_resident, self.original.as_ref(), input) == steps.len() {
             return true;
         }
         self.b = Some(original);
@@ -258,9 +273,9 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
         if needs_cpu(steps) {
             return 0;
         }
-        self.upload_pending();
+        let input = self.upload_pending().filter(|_| self.e.g.can_wait()).map(Cow::Owned);
         let Some(b) = &mut self.b else { return 0 };
-        advance(self.e, steps, b, self.levels, false, self.original.as_ref())
+        advance(self.e, steps, b, self.levels, false, self.original.as_ref(), input)
     }
 
     fn cpu(&mut self, f: &mut dyn FnMut(Buf) -> Buf) {
@@ -305,7 +320,7 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     /// GBuf::cover, like `pad`: a bigger texture with the old one copied into place, no
     /// readback. Decline the stack if the device cannot cover all required pixels.
     fn cover(&mut self, size: [f64; 2]) {
-        self.upload_pending();
+        drop(self.upload_pending());
         let Some(mut b) = self.b.take() else { return };
         if b.cover(self.e, size).is_some() {
             self.b = Some(b);
@@ -315,7 +330,7 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     /// [`effectcraft_effects::Buf::align`] on the device: a texture grown left/top, the old one
     /// copied in. Decline when the device cannot maintain the required phase.
     fn align(&mut self, size: [f64; 2]) {
-        self.upload_pending();
+        drop(self.upload_pending());
         let Some(b) = self.b.take() else { return };
         let out = match effectcraft_effects::align_plan(b.offset, b.scale, size, b.img.width, b.img.height) {
             Some((l, t)) if self.e.g.fits(b.img.width + l, b.img.height + t) => {
@@ -330,10 +345,13 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     }
 }
 
-fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, original: Option<&GBuf>, levels: Option<f32>) -> Option<GBuf> {
+fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, original: Option<&GBuf>, levels: Option<f32>, tone_input: Option<&Buf>) -> Option<GBuf> {
     // Controls the kernels do not implement render on the CPU.
     if !effectcraft_effects::catalog::gpu_supported(id, ctx) {
         return None;
+    }
+    if tone_input.is_some() {
+        return crate::fx_tone::apply_with_input(e, id, ctx, b, tone_input);
     }
     match id {
         "ec.channel.cccomposite" => crate::fx_pixel2::point(e, id, ctx, b, original),
