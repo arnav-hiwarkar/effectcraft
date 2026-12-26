@@ -251,6 +251,13 @@ impl Launch {
         Ok(Self::Exact(config, guard))
     }
 
+    pub fn exact_quality(self) -> Option<u16> {
+        match self {
+            Self::Exact(VtConfig { target: Target::QualityPermille(q), .. }, _) => Some(q),
+            _ => None,
+        }
+    }
+
     pub fn probe(self, codec: VtCodec) -> Option<VtConfig> {
         match self {
             Self::Exact(c, _) => (c.codec == codec).then_some(c),
@@ -493,6 +500,8 @@ mod tests {
         let mut plan = open.clone();
         plan["max_kbps"] = json!(20001);
         let capped = exact(&plan).unwrap();
+        assert_eq!(capped.exact_quality().map(u64::from), open["vt_quality_permille"].as_u64());
+        assert!(legacy.exact_quality().is_none());
         let (c, _) = capped.open(&open).unwrap();
         assert_eq!(uncapped.target, c.target);
         assert_eq!(c.receipt()["data_rate_limits"], json!([20001 * 1000 / 8, 1]));
