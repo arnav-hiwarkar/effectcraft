@@ -252,6 +252,7 @@ mod tests {
             assert_eq!(lease(&gpu, t).bytes(), lease(&full, t).bytes());
             let after = gpu.ctx.packed_movie_traffic();
             let copied = after.staging_writes - before.staging_writes;
+            assert_eq!(after.padding, before.padding, "tight semiplanar patches have no planar word padding");
             assert!(copied > 0 && copied < after.map_bytes - before.map_bytes);
         }
     }
