@@ -804,6 +804,23 @@ pub fn draw_warps_bytes<S: AsRef<Image> + Sync>(dst: &mut [[u8; 4]], width: u32,
     });
 }
 
+/// Draw a pair of rows at its original canvas coordinates, using the same
+/// layer order as [`draw_warps_bytes`]. The caller has checked that all
+/// warps draw bytes. If nothing intersects, leave scratch untouched so
+/// the consumer can reuse an already converted background.
+pub fn draw_byte_pair<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, width: usize, scratch: &mut Vec<[u8; 4]>) -> bool {
+    let mut active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end).peekable();
+    if active.peek().is_none() {
+        return false;
+    }
+    scratch.clear();
+    scratch.resize(2 * width, [0; 4]);
+    for warp in active {
+        warp.band(top, scratch, width);
+    }
+    true
+}
+
 fn draw_bands<D: Dot, S: AsRef<Image> + Sync>(dst: &mut [D], width: usize, warps: &[Warp<S>], done: impl Fn(&mut [D]) + Sync) {
     if width == 0 {
         return;
@@ -1253,6 +1270,14 @@ mod tests {
         draw_warps_bytes(&mut got, 160, &later[..3], None);
         draw_warps_bytes(&mut got, 160, &later[3..], None);
         assert!(got.iter().map(|p| crate::expand_u8(*p)).eq(want.data.iter().copied()));
+        let mut scratch = Vec::new();
+        for (pair, expected) in got.chunks_exact(320).enumerate() {
+            if draw_byte_pair(&later, pair * 2, 160, &mut scratch) {
+                assert_eq!(scratch, expected);
+            } else {
+                assert!(expected.iter().all(|p| *p == [0; 4]));
+            }
+        }
         for to in [Pack::Straight, Pack::Premultiplied, Pack::Alpha, Pack::Over([0.2, 0.4, 0.9]), Pack::Over([f32::INFINITY, 0.0, 0.0])] {
             let mut packed = vec![[0; 4]; 160 * 110];
             draw_warps_bytes(&mut packed, 160, &later, Some(to));

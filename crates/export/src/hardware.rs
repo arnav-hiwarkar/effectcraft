@@ -11,6 +11,7 @@
 mod headers;
 mod hevc_order;
 mod obu;
+pub(crate) use obu::next as next_obu;
 
 pub use hevc_order::HevcOrder;
 
@@ -205,6 +206,12 @@ pub trait HardwareJob: Send {
     /// lacking vendor readback of the implementation that ran the session.
     fn uses_hardware_api(&self) -> bool {
         self.on_hardware()
+    }
+    /// After a submit error, can the provider prove that no frame request
+    /// ever reached this session? A lost reply or uncertain write cannot
+    /// establish this. The default keeps any submission failure terminal.
+    fn no_input_dispatched(&self) -> bool {
+        false
     }
     /// True only for an explicit software recipe requiring grain signaling.
     /// Never infer this permission from the encoder's bytes.
@@ -440,18 +447,7 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
         return Err(ExportError::Cancelled);
     }
     match opened {
-        Ok(hardware) => {
-            let what = if hardware.job.on_hardware() {
-                "hardware encoder"
-            } else if hardware.job.uses_hardware_api() {
-                "external encoder (hardware execution unverified)"
-            } else {
-                "external encoder (it does not say that it is hardware)"
-            };
-            let description = format!("{what}: {}", hardware.job.description());
-            cx.note_hardware(Ok(Receipt { description, traffic: hardware.traffic.clone(), quality_point: hardware.job.quality_point() }));
-            Ok(Some(hardware))
-        }
+        Ok(hardware) => Ok(Some(hardware)),
         Err(HardwareRefusal::Declined(why)) => {
             cx.note_hardware(Err(why));
             Ok(None)
@@ -536,6 +532,18 @@ impl<'a> Hardware<'a> {
 }
 
 impl Hardware<'_> {
+    pub(crate) fn receipt(&self) -> Receipt {
+        let what = if self.job.on_hardware() {
+            "hardware encoder"
+        } else if self.job.uses_hardware_api() {
+            "external encoder (hardware execution unverified)"
+        } else {
+            "external encoder (it does not say that it is hardware)"
+        };
+        let description = format!("{what}: {}", self.job.description());
+        Receipt { description, traffic: self.traffic.clone(), quality_point: self.job.quality_point() }
+    }
+
     fn checked(&mut self, packets: Vec<HardwarePacket>, last: bool) -> Result<Vec<Packet>> {
         let first = self.samples.taken == 0;
         let checked = self.samples.check(packets).and_then(|packets| {
@@ -581,6 +589,10 @@ fn analytic_prior(hints: &Priors, index: u64, size: (u32, u32)) -> Option<SolidP
 }
 
 impl VideoEncoder for Hardware<'_> {
+    fn no_input_dispatched(&self) -> bool {
+        self.samples.submitted == 0 && self.job.no_input_dispatched()
+    }
+
     fn sample_entry(&self) -> SampleEntry {
         self.entry.clone()
     }
