@@ -19,6 +19,7 @@ use crate::{ops, walk};
 #[derive(Clone, Copy)]
 pub(in crate::yuv) enum Output {
     Planar,
+    PlanarMean,
     Surface,
     Bytes(MoviePack),
 }
@@ -57,7 +58,7 @@ pub(in crate::yuv) struct CompositePipe {
 impl YuvPipe {
     fn composite_pipe(&self, device: &wgpu::Device, output: Output, variant: Variant) -> Option<&CompositePipe> {
         let (index, entry, shader) = match output {
-            Output::Planar => (0, "composite420", include_str!("../../shaders/yuv_composite.wgsl")),
+            Output::Planar | Output::PlanarMean => (0, "composite420", include_str!("../../shaders/yuv_composite.wgsl")),
             Output::Surface => (1, "composite420", include_str!("../../shaders/yuv_composite.wgsl")),
             Output::Bytes(_) => (2, "movie8", include_str!("../../shaders/movie8.wgsl")),
         };
@@ -119,8 +120,8 @@ impl YuvPipe {
     }
 }
 
+/// Mean-colour VP9 repeats the last column and row before averaging RGB.
 /// Ordinary planar chroma averages just the pixels present at odd edges.
-/// Mean-colour encoders need a different rounding and replication rule.
 pub(in crate::yuv) fn planar(
     e: &mut Enc,
     pipe: &YuvPipe,
@@ -132,10 +133,11 @@ pub(in crate::yuv) fn planar(
 ) -> Option<MovieInput> {
     let codes = conversion.output().codes;
     let columns = if codes == Codes420::Ten { 32 } else { 64 };
-    if codes == Codes420::EightMean || w.div_ceil(columns) > e.g.device.limits().max_compute_workgroups_per_dimension {
+    if w.div_ceil(columns) > e.g.device.limits().max_compute_workgroups_per_dimension {
         return walk::render(e, r, comp, t).map(MovieInput::from);
     }
-    render(e, pipe, r, comp, t, (w, h), Output::Planar)
+    let output = if codes == Codes420::EightMean { Output::PlanarMean } else { Output::Planar };
+    render(e, pipe, r, comp, t, (w, h), output)
 }
 
 pub(in crate::yuv) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: ItemId, t: Tick, size: (u32, u32), output: Output) -> Option<MovieInput> {
@@ -150,7 +152,7 @@ pub(in crate::yuv) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: It
         Some((Prepared::Empty, _)) | None => return Some(canvas.into()),
     };
     let levels = r.pipe().levels;
-    let repeat = matches!(output, Output::Bytes(MoviePack::Vp9Alpha(_)));
+    let repeat = matches!(output, Output::PlanarMean | Output::Bytes(MoviePack::Vp9Alpha(_)));
     // Raw UNORM must be expanded before any interpolation, matte,
     // accumulation or blend. Only a lone integer translation can carry
     // the original codes straight to the final packer.
@@ -1032,6 +1034,7 @@ mod tests {
                 Conversion::Rgb8(Codes420::Ten.into()),
                 Conversion::Main10,
                 Conversion::Rgb8(Codes420::EightMean.into()),
+                Conversion::Rgb8(Yuv420 { codes: Codes420::EightMean, dither: true }),
             ] {
                 let pack = |fuse: bool| {
                     let pending = crate::yuv::start(&mut Enc::new(g), pipe, (w, h), bg, mode, |e| {
@@ -1039,8 +1042,7 @@ mod tests {
                             return walk::render(e, &r, s.cid, Tick::ZERO).map(MovieInput::from);
                         }
                         let input = planar(e, pipe, &r, s.cid, Tick::ZERO, (w, h), mode)?;
-                        let admitted = mode.output().codes != Codes420::EightMean;
-                        assert_eq!(input.composite.is_some(), admitted);
+                        assert!(input.composite.is_some(), "missed fused planar output at {w}x{h} {:?}", mode.output());
                         Some(input)
                     })
                     .unwrap();
