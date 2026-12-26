@@ -49,7 +49,8 @@ at 32 MiB per lane. Release it before retaining a sample of at most 1 MiB.
 Each allocation needs a memory reservation. When denied, continue ordinary
 encoding. Repeated failed probes can cost memory bandwidth. A hit can
 avoid widening when no group cache needs the packed picture. During
-group capture the full input checks and payload accounting still run.
+group capture, a verified owner can also borrow the retained full planes.
+Each sample still counts toward the payload budget.
 Complete group hits bypass the lane clock. A late miss rebuilds the prefix
 without any still hints. The debug target `effectcraft_export` reports
 `HEVC fixed reference replay` for each bypass.
@@ -75,3 +76,37 @@ continuously shared source. Even at equal per-picture cost, a tenfold
 encode gain needs the remaining 58 submissions together to cost no more
 than four ordinary encodes. Rendering, audio and output remain. No speedup
 or broad-corpus quality result is claimed.
+
+## Immutable inputs in the built-in HEVC group cache
+
+The serial constant-QP group cache works independently of the experimental
+still switch. Cache slots can record a weak handle to the packed picture
+after a successful encode or full comparison. Such a handle keeps an
+allocation identity unique while releasing the owner's sample storage
+when the last strong reference disappears. A changed allocation, including
+copy-on-write, requires ordinary input checks. The existing retained full
+pictures and lossless patches remain subject to the same cache limit.
+
+During group fill, a matching owner can supply an already widened full
+picture. A patch's base alone cannot supply that picture. During replay,
+a matching owner can bypass widening and all three plane comparisons. A
+fresh owner verified in a neighboring slot can also qualify if both slots
+share the very same base and the same patch, or both share the base with
+no patch. Each hit emits the requested slot's own timed sample. The
+ordinary encoder handles partial tails and the cache remains disabled for
+single-group lanes.
+
+On divergence the encoder still processes the entire matching prefix.
+The first sparse submission seeds one scratch picture from the group
+base. For the next sparse input with the same base, restore the previous
+patch's changed blocks from that base, then apply the next patch. Identical
+patches can reuse scratch unchanged. Full pictures pass straight through
+without overwriting scratch. Discard scratch when repair ends.
+
+For a replay trial, compare warm repeated groups to renewed allocations
+and to a continuous encode. Include one late chroma change, alternating
+sparse patches on a common base and a final partial group. Report time in
+cache lookups and in prefix reconstruction separately from encode and
+total export. The opportunity is largest on held 4K graphics. A short
+movie, fresh pictures throughout or a single-group lane can see little
+benefit. Neither speed nor packet equivalence has been measured here.
