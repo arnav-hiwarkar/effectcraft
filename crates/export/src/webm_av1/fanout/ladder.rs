@@ -1,13 +1,14 @@
 //! One cropped CPU image per clock tick. Never resize from another rendition
 //! or restart a bitrate controller at a cluster or keyframe boundary.
 
+use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{RateControlMode, ResizeQuality, WebmVideoCodec};
 use effectcraft_raster::Image;
 use effectcraft_time::{FrameRate, Tick};
 
 use super::{Block, MAX_GROUP_BYTES, StagedWebm, Writer, frame_ms, same_picture, targets, video_track};
 use crate::credits::{self, Permit, Stage};
-use crate::encode::{Packet, Pixels, VideoEncoder, output_codes};
+use crate::encode::{Input, Packet, Pixels, VideoEncoder, output_codes};
 use crate::hevc_av1::Av1;
 use crate::pipeline::{Stage as Phase, resize_output};
 use crate::webm_av1::Renditions;
@@ -28,12 +29,19 @@ fn compatible(leader: &OutputModule, other: &OutputModule) -> bool {
     same_picture(&projected, other)
 }
 
+// Admission fixes the crop, channel selection, depth, colour and AV1 input
+// layout. Only the resolved size and filter can change the packed picture.
+struct Scale {
+    size: (u32, u32),
+    quality: ResizeQuality,
+    pixels: Option<Pixels>,
+}
+
 struct Rung {
     encoder: Av1,
     writer: Writer,
     share_opus: bool,
-    size: (u32, u32),
-    resize: Option<ResizeQuality>,
+    scale: Option<usize>,
     kbps: u32,
     group: Vec<Block>,
     mux: Vec<Permit>,
@@ -41,7 +49,7 @@ struct Rung {
 }
 
 impl Rung {
-    fn open(job: &Cx, output: &OutputModule, path: &str, rate: FrameRate, total: u64, room: &mut u64) -> Result<Self> {
+    fn open(job: &Cx, output: &OutputModule, path: &str, rate: FrameRate, total: u64, room: &mut u64, scales: &mut Vec<Scale>) -> Result<Self> {
         let comp = job.comp().ok_or(ExportError::NoComp)?;
         let (w, h) = output.output_size(comp, job.settings);
         let (width, height) = job.output.output_size(comp, job.settings);
@@ -49,17 +57,21 @@ impl Rung {
         // the scaled image and the possible 2x bicubic prefilter surface.
         let work = 40 * u64::from(w.max(128)) * u64::from(h.max(128));
         let resize = ((w, h) != (width, height)).then_some(output.resize.quality);
+        // The first user owns the conversion permit. Prefix truncation can
+        // never retire that user while another rung still needs the planes.
+        let shared = resize.and_then(|quality| scales.iter().position(|s| s.size == (w, h) && s.quality == quality));
         let surfaces = match resize {
             None => 0,
+            Some(_) if shared.is_some() => 0,
             Some(ResizeQuality::High) if width > 2 * w && height > 2 * h => 5,
             Some(_) => 1,
         };
-        let scale = surfaces * 16 * u64::from(w) * u64::from(h);
-        if w > width || h > height || work + scale > *room {
+        let scratch = surfaces * 16 * u64::from(w) * u64::from(h);
+        if w > width || h > height || work + scratch > *room {
             return Err(ExportError::Unsupported("AV1 ladder dimensions or encoder budget exceeded".into()));
         }
         let permit = if credits::enabled() {
-            let request = [(Stage::Encode, work as usize), (Stage::Convert, scale as usize)];
+            let request = [(Stage::Encode, work as usize), (Stage::Convert, scratch as usize)];
             Some(credits::try_acquire_set(&request).ok_or_else(|| ExportError::Unsupported("AV1 ladder credits unavailable".into()))?)
         } else {
             None
@@ -77,29 +89,15 @@ impl Rung {
             && output.audio_channels == job.output.audio_channels
             && output.opus_application == job.output.opus_application
             && output.opus_bitrate_kbps == job.output.opus_bitrate_kbps;
-        *room -= work + scale;
-        Ok(Self {
-            encoder,
-            writer,
-            share_opus,
-            size: (w, h),
-            resize,
-            kbps: output.bitrate_kbps,
-            group: vec![],
-            mux: vec![],
-            _working_set: permit,
-        })
-    }
-
-    fn encode(&mut self, job: &Cx, index: u64, image: Option<&Image>, pixels: &Pixels) -> Result<Vec<Packet>> {
-        let (w, h) = self.size;
-        let Some(quality) = self.resize else { return self.encoder.encode(pixels, index) };
-        let image = image.ok_or_else(|| ExportError::Encode("missing AV1 ladder resize source".into()))?;
-        let comp = job.comp().ok_or(ExportError::NoComp)?;
-        let scaled = resize_output(image, w, h, quality);
-        let input = self.encoder.input(job.project.settings.bit_depth);
-        let converted = input.pack(job, comp, &scaled, job.output.channels, w, h);
-        self.encoder.encode(&converted, index)
+        *room -= work + scratch;
+        let scale = shared.or_else(|| {
+            resize.map(|quality| {
+                let slot = scales.len();
+                scales.push(Scale { size: (w, h), quality, pixels: None });
+                slot
+            })
+        });
+        Ok(Self { encoder, writer, share_opus, scale, kbps: output.bitrate_kbps, group: vec![], mux: vec![], _working_set: permit })
     }
 }
 
@@ -108,10 +106,20 @@ struct Ladder<'a> {
     rate: FrameRate,
     total: u64,
     seen: u64,
+    scales: Vec<Scale>,
+    packs: u64,
     active: Vec<Rung>,
     ready: Vec<StagedWebm>,
     remaining: usize,
     pool: Option<&'static credits::Pool>,
+}
+
+impl Ladder<'_> {
+    fn truncate(&mut self, keep: usize) {
+        let slots = self.active.iter().take(keep).filter_map(|r| r.scale).max().map_or(0, |i| i + 1);
+        self.scales.truncate(slots);
+        self.active.truncate(keep);
+    }
 }
 
 impl Renditions for Ladder<'_> {
@@ -121,7 +129,7 @@ impl Renditions for Ladder<'_> {
             if stopped(job) {
                 break;
             }
-            match Rung::open(job, output, path, self.rate, self.total, &mut room) {
+            match Rung::open(job, output, path, self.rate, self.total, &mut room, &mut self.scales) {
                 Ok(rung) => self.active.push(rung),
                 Err(error) => {
                     log::info!("AV1 ladder stopped admitting outputs: {error}");
@@ -132,16 +140,29 @@ impl Renditions for Ladder<'_> {
     }
 
     fn needs_image(&self) -> bool {
-        self.active.iter().any(|rung| rung.resize.is_some())
+        !self.scales.is_empty()
     }
 
-    fn picture(&mut self, job: &Cx, index: u64, image: Option<&Image>, pixels: &Pixels, packets: &[Packet]) {
+    fn prepare(&mut self, job: &Cx, comp: &Comp, image: &Image, input: Input) {
+        for scale in &mut self.scales {
+            scale.pixels = None;
+            if stopped(job) {
+                continue;
+            }
+            let (w, h) = scale.size;
+            let scaled = resize_output(image, w, h, scale.quality);
+            scale.pixels = Some(input.pack(job, comp, &scaled, job.output.channels, w, h));
+            self.packs += 1;
+        }
+    }
+
+    fn picture(&mut self, job: &Cx, index: u64, pixels: &Pixels, packets: &[Packet]) {
         let [leader] = packets else {
-            self.active.clear();
+            self.truncate(0);
             return;
         };
         if index != self.seen || index >= self.total || leader.cto != 0 || leader.data.is_empty() || (index == 0 && !leader.key) || !job.sound() {
-            self.active.clear();
+            self.truncate(0);
             return;
         }
         self.seen += 1;
@@ -152,7 +173,12 @@ impl Renditions for Ladder<'_> {
             if stopped(job) {
                 break;
             }
-            let Ok(mut output) = job.timed(Phase::Encode, || rung.encode(job, index, image, pixels)) else { break };
+            let input = match rung.scale {
+                Some(slot) => self.scales.get(slot).and_then(|s| s.pixels.as_ref()),
+                None => Some(pixels),
+            };
+            let Some(input) = input else { break };
+            let Ok(mut output) = job.timed(Phase::Encode, || rung.encoder.encode(input, index)) else { break };
             let Some(packet) = output.pop() else { break };
             let bytes = packet.data.capacity();
             if !output.is_empty() || packet.key != leader.key || packet.cto != 0 || packet.data.is_empty() || bytes > self.remaining {
@@ -167,7 +193,7 @@ impl Renditions for Ladder<'_> {
             rung.group.push(Block { ms: frame_ms(self.rate, index), track: 1, key: packet.key, data: packet.data, discard_ns: 0 });
             keep += 1;
         }
-        self.active.truncate(keep);
+        self.truncate(keep);
     }
 
     fn drain(&mut self, job: &Cx, until: Tick, last: bool, leader: &[Block]) {
@@ -193,9 +219,10 @@ impl Renditions for Ladder<'_> {
             rung.mux.clear();
             keep += 1;
         }
-        self.active.truncate(keep);
+        self.truncate(keep);
         self.remaining = MAX_GROUP_BYTES;
         if last && self.seen == self.total && job.sound() {
+            self.scales.clear();
             for mut rung in self.active.drain(..) {
                 if stopped(job) || !rung.encoder.flush().is_ok_and(|tail| tail.is_empty()) {
                     break;
@@ -240,10 +267,26 @@ async fn run(
     if targets.is_empty() {
         return crate::export_continuous_async(job, progress).await.map(|report| (report, vec![]));
     }
-    let mut ladder = Ladder { targets, rate: job.settings.rate(comp), total, seen: 0, active: vec![], ready: vec![], remaining: MAX_GROUP_BYTES, pool };
+    let mut ladder = Ladder {
+        targets,
+        rate: job.settings.rate(comp),
+        total,
+        seen: 0,
+        scales: vec![],
+        packs: 0,
+        active: vec![],
+        ready: vec![],
+        remaining: MAX_GROUP_BYTES,
+        pool,
+    };
     let outputs = Fanout { packets: None, ladder: Some(&mut ladder) };
     let mut report = crate::export_with_setup(job, progress, crate::kept::RateReuse::Whole, false, outputs, |_| {}, |_| {}).await?;
-    report.timing.encoder.push_str(&format!(", staged {} of {} AV1 ladder outputs", ladder.ready.len(), ladder.targets.len()));
+    report.timing.encoder.push_str(&format!(
+        ", staged {} of {} AV1 ladder outputs, {} scaled pictures packed",
+        ladder.ready.len(),
+        ladder.targets.len(),
+        ladder.packs
+    ));
     Ok((report, ladder.ready))
 }
 
