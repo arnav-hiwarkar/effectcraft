@@ -78,6 +78,8 @@ enum Policy {
     Continuous,
     Even,
     Scene { even: bool, expected: Tune },
+    #[cfg(not(target_arch = "wasm32"))]
+    SceneSpill(Tune),
 }
 
 fn run_with_policy(dir: &Path, project: (&Project, ItemId), om: &OutputModule, kept: Option<&Arc<DiskCache>>, policy: Policy) -> (Vec<Vec<u8>>, u64) {
@@ -122,6 +124,16 @@ fn run_with_settings(
         Policy::Default => export(&job, &mut progress),
         Policy::Continuous => block_on(effectcraft_export::export_continuous_async(&job, &mut progress)),
         Policy::Even => block_on(effectcraft_export::export_even_groups_async(&job, &mut progress)),
+        #[cfg(not(target_arch = "wasm32"))]
+        Policy::SceneSpill(expected) => {
+            // Force a small ordinary history through the disk cursor too.
+            let mut job = job;
+            job.options.cache_budget = Some(1);
+            block_on(h264_scene::export_continuous_spill(&job, &mut progress)).map(|(report, selected)| {
+                assert_eq!(selected, expected);
+                report
+            })
+        }
         Policy::Scene { even, expected } => block_on(h264_scene::export(&job, even, &mut progress)).map(|(report, selected)| {
             assert_eq!(selected, expected);
             report
@@ -331,6 +343,10 @@ fn h264_scene_tuning_isolates_packets_and_checks_the_layer_after_motion() {
                 assert!(first == original);
             } else {
                 assert_eq!(hits, 0);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if !even {
+                assert!(render(Policy::SceneSpill(expected)) == (first.clone(), FRAMES));
             }
             assert!(render(tuned) == (first, FRAMES));
             assert!(render(plain) == (original, FRAMES));

@@ -68,6 +68,11 @@ groups. Each changed recipe adds a version tag to the retained stream key.
 Standard keeps the existing cache namespace. Bump a recipe tag if its settings
 change. Classification grants no permission to repeat or omit a picture.
 
+For native continuous exports, `EFFECTCRAFT_CONTINUOUS_SPILL=1` can be
+combined with scene tuning. The host keeps the same strict file and cache
+requirements as ordinary disk-backed export. Both storage modes use the same
+recipe-specific key. Independent groups retain their own rate policy.
+
 ## What would disprove the hypothesis
 
 The encoder raises the quantizer on high-variance blocks. Reducing this
