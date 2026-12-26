@@ -1,0 +1,76 @@
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+always [madvise] never
+timing: export took 4.23 s for 60 frames (14.19 frames/s). Busy time per stage (the stages
+#### moving h264
+samples 8023 {'new': '7.5%', 'wp': '0.8%'}
+## read first, then written
+  0.3%  effectcraft_raster::over::over_part::< < effectcraft_raster::warp::Over>::{closure#0} < effectcraft_raster::warp::draw_warps_bytes<effectcraft_render::canvas::Source>::{closure#0}>::{closure#0}>> < effectcraft_raster::warp::draw_warps_bytes<effectcraft_render::canvas::Source>::{closure#0}>::{closure#0}>>::{closure#1}
+  0.1%  effectcraft_render::shapes::paint::<effectcraft_render::shapes::render_in::{closure#7}>::{closure#0} < effectcraft_render::shapes::paint<effectcraft_render::shapes::render_in::{closure#7}>::{closure#1}>> < effectcraft_render::shapes::paint<effectcraft_render::shapes::render_in::{closure#7}>::{closure#1}>>::{closure#1} < effectcr
+  0.1%  effectcraft_raster::warp::Each<effectcraft_raster::warp::composite_warp_impl::{closure#1}>>::{closure#0} < effectcraft_raster::warp::affine_rows<effectcraft_raster::warp::Each<effectcraft_raster::warp::composite_warp_impl::{closure#1}>>::{closure#2}>> < effectcraft_raster::warp::affine_rows<effectcraft_raster::warp::Each<effectc
+  0.1%  <effectcraft_effects::Buf>::pad_sides < <effectcraft_effects::Buf>::align < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::align < <effectcraft_render::Renderer>::run_effect_stack
+  0.1%  effectcraft_raster::warp::Each<effectcraft_raster::warp::composite_warp_impl::{closure#1}>>::{closure#0} < effectcraft_raster::warp::affine_rows<effectcraft_raster::warp::Each<effectcraft_raster::warp::composite_warp_impl::{closure#1}>>::{closure#2}>> < effectcraft_raster::warp::affine_rows<effectcraft_raster::warp::Each<effectc
+  0.0%  effectcraft_effects::misc::drop_shadow < <effectcraft_render::Renderer>::run_effect_stack < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu < <effectcraft_render::Renderer>::effect_space_stack
+  0.0%  effectcraft_render::shapes::paint::<effectcraft_render::shapes::render_in::{closure#7}>::{closure#0} < effectcraft_render::shapes::paint<effectcraft_render::shapes::render_in::{closure#7}>::{closure#1}>> < effectcraft_render::shapes::paint<effectcraft_render::shapes::render_in::{closure#7}>::{closure#1}>>::{closure#1} < effectcr
+  0.0%  <effectcraft_render::Renderer>::warp_effect_source < <effectcraft_render::Renderer>::effect_source < <effectcraft_render::Renderer>::content_buf_timed < <effectcraft_render::Renderer>::styled
+  0.0%  effectcraft_raster::blur::gaussian_blur < effectcraft_effects::misc::drop_shadow < <effectcraft_render::Renderer>::run_effect_stack < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu
+  0.0%  <effectcraft_render::Renderer>::comp_frame_cpu < <effectcraft_render::Renderer>::comp_region < effectcraft_export::webm::webm::{closure#0}::{closure#6}::{closure#1}>::{closure#0}::{closure#15} < effectcraft_export::encode::movie::{closure#0}::{closure#4}::{closure#0}::{closure#0}>::{closure#0}::{closure#16}>::{closure#0}>>
+  0.0%  effectcraft_raster::blur::gaussian_blur < effectcraft_effects::misc::gaussian < <effectcraft_render::Renderer>::run_effect_stack < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu
+  0.0%  effectcraft_render::text::render_in < <effectcraft_render::Renderer>::source_with < <effectcraft_render::Renderer>::masked_source < <effectcraft_render::Renderer>::content_buf_timed
+  0.0%  <effectcraft_render::canvas::Canvas>::draw < <effectcraft_render::Renderer>::draw_layer_on < <effectcraft_render::Renderer>::draw_comp < <effectcraft_render::Renderer>::drawn
+## first touch
+  4.6%  <effectcraft_render::canvas::Canvas>::as_image < <effectcraft_render::Renderer>::draw_layer_on < <effectcraft_render::Renderer>::draw_comp < <effectcraft_render::Renderer>::drawn
+  0.5%  <effectcraft_render::Renderer>::comp_frame_cpu < <effectcraft_render::Renderer>::comp_region < effectcraft_export::webm::webm::{closure#0}::{closure#6}::{closure#1}>::{closure#0}::{closure#15} < effectcraft_export::encode::movie::{closure#0}::{closure#4}::{closure#0}::{closure#0}>::{closure#0}::{closure#16}>::{closure#0}>>
+  0.3%  <effectcraft_render::Renderer>::source_with < <effectcraft_render::Renderer>::masked_source < <effectcraft_render::Renderer>::content_buf_timed < <effectcraft_render::Renderer>::styled
+  0.2%  <effectcraft_effects::Buf>::pad < effectcraft_effects::misc::drop_shadow < <effectcraft_render::Renderer>::run_effect_stack < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu
+  0.2%  effectcraft_raster::over::over_part::< < effectcraft_raster::warp::Over>::{closure#0} < effectcraft_raster::warp::draw_warps_bytes<effectcraft_render::canvas::Source>::{closure#0}>::{closure#0}>> < effectcraft_raster::warp::draw_warps_bytes<effectcraft_render::canvas::Source>::{closure#0}>::{closure#0}>>::{closure#1}
+  0.1%  effectcraft_raster::blur::strips::rows<4>::{closure#1}>> < effectcraft_raster::blur::strips::rows<4>::{closure#1}>>::{closure#1} < effectcraft_raster::blur::box_passes < effectcraft_raster::blur::gaussian_blur
+  0.1%  effectcraft_effects::misc::drop_shadow::{closure#0}::{closure#0}>> < effectcraft_effects::misc::drop_shadow::{closure#0}::{closure#0}>>::{closure#1} < effectcraft_effects::misc::drop_shadow < <effectcraft_render::Renderer>::run_effect_stack
+  0.1%  effectcraft_raster::warp::bytes_row < effectcraft_raster::warp::draw_warps_bytes<effectcraft_render::canvas::Source>::{closure#0}>::{closure#0}>> < effectcraft_raster::warp::draw_warps_bytes<effectcraft_render::canvas::Source>::{closure#0}>::{closure#0}>>::{closure#1} < <effectcraft_render::canvas::Canvas>::draw_waiting
+  0.1%  <effectcraft_render::canvas::Canvas>::draw < <effectcraft_render::Renderer>::draw_layer_on < <effectcraft_render::Renderer>::draw_comp < <effectcraft_render::Renderer>::drawn
+  0.1%  effectcraft_raster::blur::strips::cols<4 < effectcraft_raster::blur::box_passes < effectcraft_raster::blur::gaussian_blur < effectcraft_effects::misc::drop_shadow
+  0.1%  <effectcraft_raster::Image>::crop < <effectcraft_render::Renderer>::comp_frame_cpu < <effectcraft_render::Renderer>::comp_region < effectcraft_export::webm::webm::{closure#0}::{closure#6}::{closure#1}>::{closure#0}::{closure#15}
+  0.1%  <effectcraft_effects::Buf>::pad < effectcraft_effects::misc::gaussian < <effectcraft_render::Renderer>::run_effect_stack < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu
+  0.1%  <effectcraft_raster::Pack>::write < <effectcraft_raster::Image>::packed < <effectcraft_render::Renderer>::comp_frame_cpu_packed < effectcraft_export::webm::webm::{closure#0}::{closure#6}::{closure#1}>::{closure#0}::{closure#15}
+  0.1%  effectcraft_raster::blur::gaussian_blur < effectcraft_effects::misc::drop_shadow < <effectcraft_render::Renderer>::run_effect_stack < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu
+  0.1%  effectcraft_export::encode::movie::{closure#0}::{closure#4}::{closure#0}::{closure#0}>::{closure#0} < effectcraft_export::encode::movie::{closure#0}::{closure#4}::{closure#0}::<i16> < effectcraft_render::passes::block_on::<effectcraft_export::encode::movie::{closure#0}::{closure#4}::{closure#0}<i16>> < effectcraft_export::encode
+  0.0%  effectcraft_raster::warp::Each<effectcraft_raster::warp::composite_warp_impl::{closure#1}>>::{closure#0} < effectcraft_raster::warp::affine_rows<effectcraft_raster::warp::Each<effectcraft_raster::warp::composite_warp_impl::{closure#1}>>::{closure#2}>> < effectcraft_raster::warp::affine_rows<effectcraft_raster::warp::Each<effectc
+timing: export took 3.21 s for 60 frames (18.69 frames/s). Busy time per stage (the stages
+#### moving png
+samples 6130 {'new': '11.7%', 'wp': '0.7%'}
+## read first, then written
+  0.3%  effectcraft_raster::over::over_part::< < effectcraft_raster::warp::Over>::{closure#0} < effectcraft_raster::warp::draw_warps_bytes<effectcraft_render::canvas::Source>::{closure#0}>::{closure#0}>> < effectcraft_raster::warp::draw_warps_bytes<effectcraft_render::canvas::Source>::{closure#0}>::{closure#0}>>::{closure#1}
+  0.1%  effectcraft_render::shapes::paint::<effectcraft_render::shapes::render_in::{closure#7}>::{closure#0} < effectcraft_render::shapes::paint<effectcraft_render::shapes::render_in::{closure#7}>::{closure#1}>> < effectcraft_render::shapes::paint<effectcraft_render::shapes::render_in::{closure#7}>::{closure#1}>>::{closure#1} < effectcr
+  0.1%  effectcraft_raster::warp::Each<effectcraft_raster::warp::composite_warp_impl::{closure#1}>>::{closure#0} < effectcraft_raster::warp::affine_rows<effectcraft_raster::warp::Each<effectcraft_raster::warp::composite_warp_impl::{closure#1}>>::{closure#2}>> < effectcraft_raster::warp::affine_rows<effectcraft_raster::warp::Each<effectc
+  0.1%  effectcraft_raster::warp::Each<effectcraft_raster::warp::composite_warp_impl::{closure#1}>>::{closure#0} < effectcraft_raster::warp::affine_rows<effectcraft_raster::warp::Each<effectcraft_raster::warp::composite_warp_impl::{closure#1}>>::{closure#2}>> < effectcraft_raster::warp::affine_rows<effectcraft_raster::warp::Each<effectc
+  0.0%  effectcraft_effects::misc::drop_shadow < <effectcraft_render::Renderer>::run_effect_stack < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu < <effectcraft_render::Renderer>::effect_space_stack
+  0.0%  effectcraft_render::shapes::paint::<effectcraft_render::shapes::render_in::{closure#7}>::{closure#0} < effectcraft_render::shapes::paint<effectcraft_render::shapes::render_in::{closure#7}>::{closure#1}>> < effectcraft_render::shapes::paint<effectcraft_render::shapes::render_in::{closure#7}>::{closure#1}>>::{closure#1} < effectcr
+  0.0%  effectcraft_effects::misc::gaussian < <effectcraft_render::Renderer>::run_effect_stack < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu < <effectcraft_render::Renderer>::effect_space_stack
+  0.0%  effectcraft_export::write_pixels::<core::io::cursor::Cursor<alloc::vec::Vec<u8>>> < effectcraft_export::sequence::{closure#0}::{closure#17}>> < effectcraft_export::ExportError>>>>::{closure#0} < effectcraft_export::ExportError>>>>
+  0.0%  <effectcraft_effects::Buf>::pad < effectcraft_effects::misc::drop_shadow < <effectcraft_render::Renderer>::run_effect_stack < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu
+  0.0%  <effectcraft_render::Renderer>::comp_frame_cpu < <effectcraft_render::Renderer>::comp_region < effectcraft_export::webm::webm::{closure#0}::{closure#6}::{closure#1}>::{closure#0}::{closure#15} < effectcraft_export::sequence::{closure#0}::{closure#16}>::{closure#0}::{closure#16}>::{closure#0}>>
+## first touch
+  8.3%  <effectcraft_render::canvas::Canvas>::as_image < <effectcraft_render::Renderer>::draw_layer_on < <effectcraft_render::Renderer>::draw_comp < <effectcraft_render::Renderer>::drawn
+  0.5%  <effectcraft_render::Renderer>::source_with < <effectcraft_render::Renderer>::masked_source < <effectcraft_render::Renderer>::content_buf_timed < <effectcraft_render::Renderer>::styled
+  0.5%  <effectcraft_render::Renderer>::comp_frame_cpu < <effectcraft_render::Renderer>::comp_region < effectcraft_export::webm::webm::{closure#0}::{closure#6}::{closure#1}>::{closure#0}::{closure#15} < effectcraft_export::sequence::{closure#0}::{closure#16}>::{closure#0}::{closure#16}>::{closure#0}>>
+  0.2%  <effectcraft_effects::Buf>::pad < effectcraft_effects::misc::drop_shadow < <effectcraft_render::Renderer>::run_effect_stack < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu
+  0.2%  <effectcraft_render::canvas::Canvas>::draw < <effectcraft_render::Renderer>::draw_layer_on < <effectcraft_render::Renderer>::draw_comp < <effectcraft_render::Renderer>::drawn
+  0.2%  <effectcraft_raster::Image>::crop < <effectcraft_render::Renderer>::comp_frame_cpu < <effectcraft_render::Renderer>::comp_region < effectcraft_export::webm::webm::{closure#0}::{closure#6}::{closure#1}>::{closure#0}::{closure#15}
+  0.2%  effectcraft_raster::blur::strips::rows<4>::{closure#1}>> < effectcraft_raster::blur::strips::rows<4>::{closure#1}>>::{closure#1} < effectcraft_raster::blur::box_passes < effectcraft_raster::blur::gaussian_blur
+  0.1%  effectcraft_effects::misc::drop_shadow::{closure#0}::{closure#0}>> < effectcraft_effects::misc::drop_shadow::{closure#0}::{closure#0}>>::{closure#1} < effectcraft_effects::misc::drop_shadow < <effectcraft_render::Renderer>::run_effect_stack
+  0.1%  effectcraft_raster::blur::strips::cols<4 < effectcraft_raster::blur::box_passes < effectcraft_raster::blur::gaussian_blur < effectcraft_effects::misc::drop_shadow
+  0.1%  effectcraft_export::ExportError>>>>
+  0.1%  effectcraft_raster::over::over_part::< < effectcraft_raster::warp::Over>::{closure#0} < effectcraft_raster::warp::draw_warps_bytes<effectcraft_render::canvas::Source>::{closure#0}>::{closure#0}>> < effectcraft_raster::warp::draw_warps_bytes<effectcraft_render::canvas::Source>::{closure#0}>::{closure#0}>>::{closure#1}
+  0.1%  effectcraft_export::write_pixels::<core::io::cursor::Cursor<alloc::vec::Vec<u8>>> < effectcraft_export::sequence::{closure#0}::{closure#17}>> < effectcraft_export::ExportError>>>>
+  0.1%  effectcraft_raster::blur::gaussian_blur < effectcraft_effects::misc::drop_shadow < <effectcraft_render::Renderer>::run_effect_stack < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu
+  0.1%  effectcraft_raster::warp::bytes_row < effectcraft_raster::warp::draw_warps_bytes<effectcraft_render::canvas::Source>::{closure#0}>::{closure#0}>> < effectcraft_raster::warp::draw_warps_bytes<effectcraft_render::canvas::Source>::{closure#0}>::{closure#0}>>::{closure#1} < <effectcraft_render::canvas::Canvas>::draw_waiting
+  0.1%  effectcraft_effects::misc::drop_shadow < <effectcraft_render::Renderer>::run_effect_stack < <effectcraft_render::accel::CpuFx as effectcraft_render::accel::FxTarget>::cpu < <effectcraft_render::Renderer>::effect_space_stack
+  0.1%  effectcraft_export::sequence::{closure#0}::{closure#16}>::{closure#0} < effectcraft_export::export_with::{closure#0} < <effectcraft_host::FileExporter>::export_with < effectcraft_engine::render_queue::run_work::{closure#0}
