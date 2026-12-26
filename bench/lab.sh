@@ -33,7 +33,7 @@ compare() {
         # Reverse the order on the second pair. First pair also captures raw
         # reconstruction outside the timer. Only report fully verified pairs.
         run=0
-        for mode in base S S base; do
+        for mode in base S S base base S S base base S; do
             run=$((run + 1))
             if (( run <= 2 )); then export RECON="$work/rec"; else unset RECON; fi
             LAB=$mode ./lab "$enc" "$file" "$w" "$h" "$count" "$rate" "$work/out.hevc" | tee "$work/$run.log"
@@ -43,16 +43,19 @@ compare() {
                 cmp "$work/base.hevc" "$work/out.hevc"
             fi
             if (( run <= 2 )); then
-                ffmpeg -nostdin -v error -xerror -i "$work/out.hevc" -fps_mode passthrough -pix_fmt "$pixel" -f rawvideo - | cmp "$work/rec" -
+                [[ $(stat -c %s "$work/rec") == $(stat -c %s "$file") ]]
+                ffmpeg -nostdin -v error -xerror -err_detect explode -i "$work/out.hevc" -fps_mode passthrough -pix_fmt "$pixel" -f rawvideo - | cmp "$work/rec" -
                 rm "$work/rec"
             fi
         done
         awk -v scene="$name" -v r="$rate" -v codec="$enc" '
             $1 == codec && $2 == r && $5 == "ms," { time[++n]=$4 }
             END {
-                if (n != 4) exit 1
-                for (i=1; i<=4; i++) if (time[i] <= 0) exit 1
-                printf "HINT %s %d %.3f %.3f %.3f %.3f\n",scene,r,time[1],time[2],time[3],time[4]
+                if (n != 10) exit 1
+                for (i=1; i<=n; i++) if (time[i] <= 0) exit 1
+                printf "HINT %s %d",scene,r
+                for (i=1; i<=n; i++) printf " %.3f",time[i]
+                print ""
             }' "$work"/{1,2,3,4}.log
     done
 }

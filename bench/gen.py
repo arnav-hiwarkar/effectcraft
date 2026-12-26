@@ -3,7 +3,7 @@ W=os.environ['BENCH']; BIN=sys.argv[1]
 def build(name,c):
     a=f'{W}/proj/{name}.args'; open(a,'w').write(''.join(f'{i}\n{json.dumps(p)}\n' for i,p in c))
     r=subprocess.run([BIN,'--empty','run','--args-file',a,'--save-as',f'{W}/proj/{name}.ecproj'],capture_output=True,text=True)
-    print(name,r.returncode,r.stderr[-400:])
+    if r.returncode: sys.exit(r.stdout + r.stderr)
 def comp(n,w,h,d): return ('comp.new',dict(name=n,width=w,height=h,frameRate=30,duration=d))
 def key(p,t,v): return ('prop.addKey',dict(path=p,time=t,value=v))
 def st(p,v): return ('prop.set',dict(path=p,value=v))

@@ -1,32 +1,86 @@
-name: Lab
+name: HEVC exact reuse
 on: { push: { branches: ['10wh/lab-still'] } }
-permissions: { contents: write, actions: read }
+permissions: { contents: read, actions: read }
 defaults: { run: { shell: 'bash -eo pipefail {0}' } }
+env:
+  CRAFT_MEDIA_REQUIRE_ORACLES: '1'
 jobs:
-  lab:
-    strategy: { fail-fast: false, matrix: { scene: [title, cards, demo, moving] } }
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -qy ffmpeg libfontconfig1 libasound2t64 linux-tools-azure pkg-config
-      - uses: actions/download-artifact@v4
-        with: { name: cli-fast, path: b, run-id: 51916407397, github-token: '${{ github.token }}' }
-      # (from stills: ProRes would change blocks that don't)
-      - env: { P: '${{ matrix.scene }}', BENCH: '${{ github.workspace }}/b' }
-        run: |
-          chmod +x b/cli-fast; mkdir -p b/proj b/f; python3 bench/gen.py b/cli-fast
-          S=(--project b/proj/$P.ecproj --comp Main); [ $P = demo ] && S=(--demo --comp "EffectCraft Intro")
-          b/cli-fast render "${S[@]}" --out 'b/f/f_[#####].png' --format png | tail -1
-          F=$(ls b/f | head -1); I=$(echo $F | grep -o '[0-9]*'); 
-          ffmpeg -v error -start_number $I -i b/f/f_%05d.png -vf scale=1920:1080:flags=neighbor -pix_fmt yuv420p -f rawvideo $P.yuv
-          rm -r b/f; ls -l *.yuv
+        with: { persist-credentials: false }
       - run: |
           mkdir /tmp/lib && cd /tmp/lib && git init -q && git remote add origin https://github.com/storytold/craft-libs
           git fetch -q --depth 1 origin a754ce614e68eaa6f767c8ede383085666f89264 && git checkout -q FETCH_HEAD && git apply $GITHUB_WORKSPACE/patches/lab.patch
           CARGO_PROFILE_RELEASE_DEBUG=1 cargo build --release -p craft-video --no-default-features --features h264-encode,hevc-encode,vp9-encode,av1-encode,threads --example still_lab
           cp target/release/examples/still_lab $GITHUB_WORKSPACE/lab
-      - run: bash bench/lab.sh ${{ matrix.scene }} 2>&1 | tee results.txt
-      - run: bash bench/publish.sh labstill-${{ matrix.scene }} results.txt
+          cd "$GITHUB_WORKSPACE"
+          sha256sum lab patches/lab.patch > lab.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lab-${{ github.run_attempt }}
+          path: |
+            lab
+            lab.sha256
+          if-no-files-found: error
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: sudo apt-get update -q && sudo apt-get install -qy ffmpeg
+      - run: |
+          mkdir /tmp/lib && cd /tmp/lib && git init -q && git remote add origin https://github.com/storytold/craft-libs
+          git fetch -q --depth 1 origin a754ce614e68eaa6f767c8ede383085666f89264 && git checkout -q FETCH_HEAD && git apply $GITHUB_WORKSPACE/patches/lab.patch
+          cargo test -p craft-video --no-default-features --features hevc,threads hevc 2>&1 | tee "$GITHUB_WORKSPACE/results.txt"
+          grep -F 'a_moving_neighbour_improves_a_previously_skipped_block ... ok' "$GITHUB_WORKSPACE/results.txt"
+          grep -F 'rest_matches_search_and_the_decoder ... ok' "$GITHUB_WORKSPACE/results.txt"
+          cargo test -p craft-video --no-default-features --features hevc-encode rest_matches_search_and_the_decoder
+      - uses: actions/upload-artifact@v4
         if: always()
-        env: { GH_TOKEN: '${{ github.token }}' }
+        with: { name: 'test-${{ github.run_attempt }}', path: results.txt, if-no-files-found: error }
+  lab:
+    needs: build
+    strategy: { fail-fast: false, matrix: { scene: [title, cards, demo, moving] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: sudo apt-get update -q && sudo apt-get install -qy ffmpeg libfontconfig1 libasound2t64 time
+      - uses: actions/download-artifact@v4
+        with: { name: cli-fast, path: b, run-id: 51916407397, github-token: '${{ github.token }}' }
+      # (from stills: ProRes would change blocks that don't)
+      - env: { P: '${{ matrix.scene }}', BENCH: '${{ github.workspace }}/b' }
+        run: |
+          chmod +x b/cli-fast; mkdir -p b/proj b/f
+          if [[ "$P" != demo ]]; then python3 bench/gen.py b/cli-fast "$P"; fi
+          S=(--project b/proj/$P.ecproj --comp Main); [ $P = demo ] && S=(--demo --comp "EffectCraft Intro")
+          b/cli-fast render "${S[@]}" --out 'b/f/f_[#####].png' --format png | tail -1
+          case "$P" in
+            demo) n=300 ;; title) n=180 ;; cards) n=90 ;; moving) n=60 ;; *) exit 1 ;;
+          esac
+          [[ $(find b/f -name '*.png' | wc -l) == "$n" ]]
+          I=0
+          ffmpeg -nostdin -xerror -v error -start_number $I -i b/f/f_%05d.png -vf scale=1920:1080:flags=neighbor -pix_fmt yuv420p -f rawvideo $P.yuv
+          [[ $(stat -c %s "$P.yuv") == $((3110400 * n)) ]]
+          sha256sum "$P.yuv"
+      - uses: actions/download-artifact@v4
+        with: { name: 'lab-${{ github.run_attempt }}' }
+      - run: sha256sum -c lab.sha256 && chmod +x lab
+      - run: bash bench/lab.sh ${{ matrix.scene }} 2>&1 | tee results.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'labstill-${{ matrix.scene }}-${{ github.run_attempt }}', path: results.txt, if-no-files-found: error }
+  summary:
+    needs: lab
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { pattern: 'labstill-*-${{ github.run_attempt }}', path: results }
+      - run: python3 bench/lab-summary.py results/*/results.txt
