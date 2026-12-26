@@ -1,0 +1,40 @@
+name: HEVC parallel lane
+on:
+  push:
+    branches: [10wh/astra20b-hevc-wavefront-tiles]
+permissions:
+  contents: read
+jobs:
+  live:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test the software adapter
+        working-directory: helpers/software
+        run: |
+          cargo test --lib
+          cargo build --example hevc_parallel
+      - name: Exercise actual Kvazaar and FFmpeg
+        working-directory: helpers/software
+        run: |
+          docker run --rm -v "$PWD:/work:ro" debian:trixie-slim bash -euc '
+            apt-get update -qq
+            apt-get install -qq --no-install-recommends kvazaar ffmpeg >/dev/null
+            kvazaar --version
+            mkdir /tmp/movies
+            /work/target/debug/examples/hevc_parallel /usr/bin/kvazaar /tmp/movies
+            bash /work/examples/check-hevc-parallel.sh /tmp/movies'
+  host:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test admission and parameter sets
+        run: CARGO_PROFILE_TEST_DEBUG=0 cargo test -p effectcraft-host --lib hardware::software::tests
