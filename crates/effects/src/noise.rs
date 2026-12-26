@@ -579,30 +579,42 @@ pub(crate) fn median_in_place(ctx: &EffectCtx, b: &mut Buf, straight: bool, emit
     median_rows(&mut b.img, &q, r, emit);
 }
 
+/// Visit each clamped coordinate once with its multiplicity. A one-pixel
+/// axis owns both tails. The product of the two axis counts fits in u32
+/// because the entire window is bounded by MEDIAN_MAX_RADIUS.
+#[inline]
+fn median_axis(center: usize, len: usize, r: usize, mut visit: impl FnMut(usize, u32)) {
+    let first = center.saturating_sub(r);
+    let last = (center + r).min(len - 1);
+    if first == last {
+        visit(first, (2 * r + 1) as u32);
+        return;
+    }
+    visit(first, 1 + r.saturating_sub(center) as u32);
+    for i in first + 1..last {
+        visit(i, 1);
+    }
+    visit(last, 1 + (center + r - last) as u32);
+}
+
 /// Per-channel median over a (2r+1)² window, quantized to 512 levels in
 /// 0..1 with repeated edges. Emit the final pixel while the row is hot.
 fn median_rows(out: &mut Image, q: &[[u16; 4]], r: usize, emit: impl Fn(Px, Px) -> Px + Sync) {
     let (w, h) = (out.width as usize, out.height as usize);
     let n = (2 * r + 1) * (2 * r + 1);
     let half = n / 2;
-    let ri = r as i64;
     out.rows_mut().for_each(|(y, row)| {
         let mut hist = vec![0u32; NB * 4];
         let mut med = [0usize; 4];
         let mut lt = [0usize; 4];
-        let at = |x: i64, y: i64| q[y.clamp(0, h as i64 - 1) as usize * w + x.clamp(0, w as i64 - 1) as usize];
-        let col = |x: i64, f: &mut dyn FnMut([u16; 4])| {
-            for dy in -ri..=ri {
-                f(at(x, y as i64 + dy));
-            }
-        };
-        for dx in -ri..=ri {
-            col(dx, &mut |v| {
+        median_axis(y, h, r, |sy, ny| {
+            median_axis(0, w, r, |sx, nx| {
+                let v = q[sy * w + sx];
                 for c in 0..4 {
-                    hist[c * NB + v[c] as usize] += 1;
+                    hist[c * NB + v[c] as usize] += nx * ny;
                 }
             });
-        }
+        });
         let rebalance = |hist: &[u32], med: &mut [usize; 4], lt: &mut [usize; 4]| {
             for c in 0..4 {
                 let hc = &hist[c * NB..(c + 1) * NB];
@@ -617,24 +629,30 @@ fn median_rows(out: &mut Image, q: &[[u16; 4]], r: usize, emit: impl Fn(Px, Px) 
             }
         };
         rebalance(&hist, &mut med, &mut lt);
-        for x in 0..w {
-            row[x] = emit(row[x], med.map(|m| m as f32 / (NB - 1) as f32));
+        for (x, pixel) in row.iter_mut().enumerate() {
+            *pixel = emit(*pixel, med.map(|m| m as f32 / (NB - 1) as f32));
             if x + 1 == w {
                 break;
             }
-            col(x as i64 - ri, &mut |v| {
-                for c in 0..4 {
-                    hist[c * NB + v[c] as usize] -= 1;
-                    if (v[c] as usize) < med[c] {
-                        lt[c] -= 1;
-                    }
+            // Sliding one pixel replaces one column, even when the initial
+            // window counted several copies of it at a clamped edge.
+            let left = x.saturating_sub(r);
+            let right = (x + r + 1).min(w - 1);
+            median_axis(y, h, r, |sy, count| {
+                let old = q[sy * w + left];
+                let new = q[sy * w + right];
+                if old == new {
+                    return;
                 }
-            });
-            col(x as i64 + ri + 1, &mut |v| {
                 for c in 0..4 {
-                    hist[c * NB + v[c] as usize] += 1;
-                    if (v[c] as usize) < med[c] {
-                        lt[c] += 1;
+                    let (a, b) = (old[c] as usize, new[c] as usize);
+                    hist[c * NB + a] -= count;
+                    hist[c * NB + b] += count;
+                    if a < med[c] {
+                        lt[c] -= count as usize;
+                    }
+                    if b < med[c] {
+                        lt[c] += count as usize;
                     }
                 }
             });
@@ -1165,6 +1183,36 @@ mod tests {
                         let want = vals[vals.len() / 2];
                         let got = m.data[y as usize * w as usize + x as usize][c];
                         assert!((want - got).abs() < 1e-4, "r={r} ({x},{y}) c={c}: {want} vs {got}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_border_counts_match_explicit_sorted_windows() {
+        for (w, h) in [(1, 1), (1, 7), (8, 1), (4, 3), (7, 5)] {
+            let mut img = Image::new(w, h);
+            for (i, px) in img.data.iter_mut().enumerate() {
+                let v = |k: usize| (i * k % 31) as f32 / 30.0;
+                *px = [v(9), v(7), v(3), v(19)];
+            }
+            for r in [1, 3, 9] {
+                let m = median_image(&img, r);
+                let r = r as i64;
+                for y in 0..i64::from(h) {
+                    for x in 0..i64::from(w) {
+                        let mut window = Vec::new();
+                        for dy in -r..=r {
+                            for dx in -r..=r {
+                                window.push(img.get_clamped(x + dx, y + dy).map(quant));
+                            }
+                        }
+                        let expected: Px = std::array::from_fn(|c| {
+                            window.sort_unstable_by_key(|v| v[c]);
+                            f32::from(window[window.len() / 2][c]) / (NB - 1) as f32
+                        });
+                        assert_eq!(m.get(x, y), expected, "{w}x{h}, r={r}, ({x},{y})");
                     }
                 }
             }
