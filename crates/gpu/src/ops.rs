@@ -77,23 +77,43 @@ fn warp_into(
     accumulate: Option<f32>,
     levels: Option<f32>,
 ) -> Option<GpuImage> {
+    let plan = warp_plan((dst.width, dst.height), (src.width, src.height), m, opts, accumulate, levels)?;
+    let img = plan.prefilter(e, src, reduced);
+    let mut out = e.scratch(dst.width, dst.height);
+    e.pixels("warp_blend", &plan.params, img, Some(dst), &out, None);
+    out.levels = levels;
+    Some(out)
+}
+
+/// The shader's exact footprint and inputs, shared by full and tiled dispatch.
+pub(crate) struct WarpPlan {
+    pub params: Params,
+    pub depth: usize,
+}
+
+impl WarpPlan {
+    pub fn prefilter<'a>(&self, e: &mut Enc, src: &'a GpuImage, reduced: &'a mut Vec<GpuImage>) -> &'a GpuImage {
+        while reduced.len() < self.depth {
+            reduced.push(half(e, reduced.last().unwrap_or(src)));
+        }
+        if self.depth == 0 { src } else { &reduced[self.depth - 1] }
+    }
+}
+
+pub(crate) fn warp_plan(dst: (u32, u32), src: (u32, u32), m: &Mat3, opts: WarpOptions, accumulate: Option<f32>, levels: Option<f32>) -> Option<WarpPlan> {
     let WarpOptions { sampling, mode, opacity, seed } = opts;
-    if src.width == 0 || src.height == 0 || opacity <= 0.0 {
+    if src.0 == 0 || src.1 == 0 || opacity <= 0.0 {
         return None;
     }
     let mut inv = m.inverse()?;
-    let bounds = m.map_rect(&Rect::from_size(src.width as f64, src.height as f64)).inflate(1.0).round_out();
-    let area = bounds.intersect(&Rect::from_size(dst.width as f64, dst.height as f64));
+    let bounds = m.map_rect(&Rect::from_size(src.0 as f64, src.1 as f64)).inflate(1.0).round_out();
+    let area = bounds.intersect(&Rect::from_size(dst.0 as f64, dst.1 as f64));
     if area.is_empty() {
         return None;
     }
-    let depth = effectcraft_raster::warp::warp_level(m, &mut inv, src.width, src.height);
-    while reduced.len() < depth {
-        reduced.push(half(e, reduced.last().unwrap_or(src)));
-    }
-    let img = if depth == 0 { src } else { &reduced[depth - 1] };
-    let (x0, x1) = (area.x0.max(0.0) as u32, area.x1.min(dst.width as f64) as u32);
-    let (y0, y1) = (area.y0.max(0.0) as u32, area.y1.min(dst.height as f64) as u32);
+    let depth = effectcraft_raster::warp::warp_level(m, &mut inv, src.0, src.1);
+    let (x0, x1) = (area.x0.max(0.0) as u32, area.x1.min(dst.0 as f64) as u32);
+    let (y0, y1) = (area.y0.max(0.0) as u32, area.y1.min(dst.1 as f64) as u32);
     let mut p = Params::default();
     let clear = matches!(mode, BlendMode::StencilAlpha | BlendMode::StencilLuma);
     let flags = u32::from(accumulate.is_some()) | if clear && accumulate.is_none() { 2 } else { 0 };
@@ -104,10 +124,7 @@ fn warp_into(
     p.f[2] = r[2];
     p.f[3] = [opacity, accumulate.unwrap_or(1.0), levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v)];
     p.f[4] = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
-    let mut out = e.scratch(dst.width, dst.height);
-    e.pixels("warp_blend", &p, img, Some(dst), &out, None);
-    out.levels = levels;
-    Some(out)
+    Some(WarpPlan { params: p, depth })
 }
 
 /// `Image::blend_from`: blend `src` (same size) onto `dst`, clamping and quantising the result
