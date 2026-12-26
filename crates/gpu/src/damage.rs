@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 
 use effectcraft_color::BlendMode;
 use effectcraft_effects::Buf;
-use effectcraft_project::{LayerSource, Quality};
+use effectcraft_project::{Layer, LayerSource, Quality};
 use effectcraft_render::{EvalCtx, Renderer, styles};
 
 use crate::context::{Enc, GpuImage, KernelImages};
@@ -243,33 +243,32 @@ fn replay(e: &mut Enc, stack: &[Draw], sources: Vec<Arc<Buf>>, clear: GpuImage, 
     Some(canvas)
 }
 
-/// Only replace the plain styled-buffer branch of the walk. The finished
-/// body includes masks and working-space conversion. Keep sources alive
-/// during planning only, subject to the existing upload budget.
-fn prepare<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (u32, u32), mut budget: usize) -> Option<(Vec<Draw>, Vec<Arc<Buf>>)> {
-    let layers = r.visible_layers(ctx);
-    if layers.len() > u32::BITS as usize
-        || layers.iter().any(|l| {
-            !matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text)
-                || l.is_3d()
-                || l.switches.adjustment
-                || l.blend_mode != BlendMode::Normal
-                || l.preserve_transparency
-                || l.track_matte.is_some()
-                || r.quality(l) == Quality::Wireframe
-                || (l.switches.effects && l.effects().is_some_and(|fx| !fx.children.is_empty()))
-                || (r.opts.motion_blur && ctx.comp.enable_motion_blur && l.switches.motion_blur)
-                || styles::active(ctx, l)
-                || r.paired_effect_motion(ctx, l)
-        })
-    {
-        return None;
-    }
+/// Only replace the plain styled-buffer branch of the walk.
+fn eligible(r: &Renderer, ctx: &EvalCtx, l: &Layer) -> bool {
+    matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text)
+        && !l.is_3d()
+        && !l.switches.adjustment
+        && l.blend_mode == BlendMode::Normal
+        && !l.preserve_transparency
+        && l.track_matte.is_none()
+        && (!l.switches.effects || l.effects().is_none_or(|fx| fx.children.is_empty()))
+        // A budget miss can restart the walk. Avoid a speculative second
+        // evaluation of an expression on this layer or one of its parents.
+        && (r.expr.is_none() || (l.parent.is_none() && !l.props.any_prop(&mut |p| p.has_expression())))
+        && r.single_placement(ctx, l)
+        && r.quality(l) != Quality::Wireframe
+        && !styles::active(ctx, l)
+        && !r.paired_effect_motion(ctx, l)
+}
+
+/// The finished body includes masks and working-space conversion. Keep
+/// sources alive during planning only, subject to the upload budget.
+fn prepare(r: &Renderer, ctx: &EvalCtx, size: (u32, u32), mut budget: usize, layers: &[&Layer]) -> Option<(Vec<Draw>, Vec<Arc<Buf>>)> {
     let mut stack = Vec::new();
     let mut sources = Vec::new();
-    for layer in layers {
+    for &layer in layers {
         let opacity = r.layer_opacity(ctx, layer);
-        if opacity <= 0.0 {
+        if opacity <= 0.0 || r.out_of_sight(ctx, layer, size) {
             continue;
         }
         let Some(st) = r.styled_layer(ctx, layer) else { continue };
@@ -288,12 +287,12 @@ fn prepare<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (u32, u32), mut budget
     Some((stack, sources))
 }
 
-/// None declines to the ordinary walk. A failed GPU operation after admission
-/// is a frame failure, just as in draw_layer.
-pub(crate) fn draw<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (u32, u32)) -> Option<Option<GpuImage>> {
-    let cache = e.g.damage.as_ref()?;
+/// Return the number of visible layers consumed, including empty or offscreen
+/// ones. A failed GPU operation after admission still fails the whole frame.
+pub(crate) fn draw(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, size: (u32, u32), visible: &[&Layer]) -> Option<(usize, Option<GpuImage>)> {
+    e.g.damage.as_ref()?;
     let (w, h) = size;
-    if r.depth() != 0
+    if (!r.gpu_export && (e.g.damage_export_only || r.depth() != 0))
         || r.opts.roi.is_some()
         || r.cache.is_none()
         || r.profile.is_some()
@@ -302,13 +301,33 @@ pub(crate) fn draw<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (
     {
         return None;
     }
-    let (stack, sources) = prepare(r, ctx, size, e.g.upload_budget())?;
+    // Stop before an unsupported draw. Never skip across a matte, adjustment,
+    // 3D run or precomp. The movie sink can still fuse the final layer.
+    let count = visible.iter().take(u32::BITS as usize).take_while(|l| eligible(r, ctx, l)).count();
+    let partial = count != visible.len();
+    // Preserve single-layer movie fusion and the opt-in preview policy.
+    // Nested scheduling only pays off when routing can skip some layers.
+    if (partial && !r.gpu_export) || ((partial || e.g.damage_export_only) && count < 2) || (r.depth() != 0 && count < 3) {
+        return None;
+    }
+    let (stack, sources) = prepare(r, ctx, size, e.g.upload_budget(), &visible[..count])?;
+    let image = draw_stack(e, r, size, stack, sources)?;
+    Some((count, image))
+}
+
+fn draw_stack(e: &mut Enc, r: &Renderer, size: (u32, u32), stack: Vec<Draw>, sources: Vec<Arc<Buf>>) -> Option<Option<GpuImage>> {
+    let cache = e.g.damage.as_ref()?;
+    let (w, h) = size;
+    let root = r.depth() == 0;
     let levels = r.pipe().levels;
     if stack.is_empty() {
         // The shared transparent image is already exact at every bit depth.
         // Stamp it for this encoder even if no GPU work needs submitting.
         let mut image = e.zeros(w, h);
         image.levels = levels;
+        if !root {
+            return Some(Some(image));
+        }
         e.damage = Some(Arc::new(Frame {
             stack: stack.into(),
             image: image.clone(),
@@ -320,7 +339,10 @@ pub(crate) fn draw<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (
         }));
         return Some(Some(image));
     }
-    let previous = cache.lock().ok()?.clone().filter(|f| (f.image.width, f.image.height) == size && f.image.levels == levels);
+    // A flattened child can route its own sparse stack, but cannot consume
+    // or publish the root's history or stamp a movie slot.
+    let previous = if root { cache.lock().ok()?.clone() } else { None };
+    let previous = previous.filter(|f| (f.image.width, f.image.height) == size && f.image.levels == levels);
     let cols = w.div_ceil(SIDE);
     let total = cols * h.div_ceil(SIDE);
     if let Some(old) = &previous
@@ -381,6 +403,9 @@ pub(crate) fn draw<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, size: (
         }
     }
     canvas.levels = levels;
+    if !root {
+        return Some(Some(canvas));
+    }
     canvas.escape();
     e.damage = Some(Arc::new(Frame {
         stack: stack.into(),
@@ -570,6 +595,138 @@ mod tests {
         set(&mut cover, "transform/position", v3(14.5, 13.5));
         s.push(cover);
         s
+    }
+
+    #[test]
+    fn automatic_export_reuses_logged_deep_frames_without_enabling_preview_reuse() {
+        let Some(g) = gpu() else { return };
+        let mut ctx = g.ctx.without_kernel("pointwise");
+        ctx.damage = Some(Default::default());
+        ctx.damage_export_only = true;
+        let tiled = Gpu::from_context(ctx);
+        let s = scene(BitDepth::Bpc16);
+        let cache = LayerCache::new(8 << 20);
+        let reads = effectcraft_render::reads::ReadLog::new();
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..Default::default() });
+        r.cache = Some(&cache);
+        r.reads = Some(&reads);
+        r.accel = Some(&tiled);
+        let bg = [0.1, 0.3, 0.6];
+        let pack = |r: &Renderer| tiled.comp_frame_main10(r, s.cid, Tick::ZERO, bg).unwrap().finish().unwrap();
+        let expected = pack(&r);
+        let history = || tiled.ctx.damage.as_ref().unwrap().lock().unwrap().clone();
+        assert!(history().is_none());
+        // A short, non-strict export has no job number or probe warm-up.
+        r.gpu_export = true;
+        assert_eq!(pack(&r), expected);
+        assert!(history().is_some());
+        let first = tiled.ctx.packed_movie_traffic();
+        assert_eq!(pack(&r), expected);
+        let second = tiled.ctx.packed_movie_traffic();
+        assert!(second.held_pixels > first.held_pixels);
+        assert_eq!(second.submissions, first.submissions);
+    }
+
+    #[test]
+    fn held_export_backdrop_does_not_freeze_a_moving_matte_or_movie_tail() {
+        use effectcraft_project::{MatteKind, TrackMatte};
+
+        let Some(g) = gpu() else { return };
+        let mut ctx = g.ctx.without_kernel("pointwise");
+        ctx.damage = Some(Default::default());
+        ctx.damage_export_only = true;
+        let tiled = Gpu::from_context(ctx);
+        let dense = Gpu::from_context(g.ctx.without_kernel("warp_tiles"));
+        let history = || tiled.ctx.damage.as_ref().unwrap().lock().unwrap().clone().unwrap();
+        for matte in [false, true] {
+            let mut s = scene(BitDepth::Bpc16);
+            let comp = s.p.comp_mut(s.cid).unwrap();
+            comp.enable_motion_blur = true;
+            set(&mut comp.layers[0], "transform/opacity", Value::Scalar(51.0));
+            for layer in &mut comp.layers {
+                layer.switches.motion_blur = true;
+                layer.props.prop_mut("transform/position").unwrap().keys.clear();
+            }
+            // A skipped draw is still part of the prefix. Resuming by the
+            // number of warps would draw the translucent cover twice.
+            let mut hidden = s.solid([0.4, 0.1, 0.7], 7, 7);
+            set(&mut hidden, "transform/position", v3(-40.0, -40.0));
+            s.p.comp_mut(s.cid).unwrap().layers.insert(1, hidden);
+            let mut top = s.footage(19, 13);
+            top.props.prop_mut("transform/position").unwrap().keys =
+                vec![Keyframe::new(Tick::ZERO, v3(15.0, 13.0)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(75.0, 41.0))];
+            if matte {
+                let mut mask = s.solid([0.7, 0.2, 0.4], 17, 15);
+                mask.switches.video = false;
+                top.track_matte = Some(TrackMatte { layer: s.push(mask), kind: MatteKind::LumaInverted });
+                top.switches.motion_blur = true;
+                top.blend_mode = BlendMode::Screen;
+            }
+            s.push(top);
+            let cache = LayerCache::new(8 << 20);
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: true, ..Default::default() });
+            r.cache = Some(&cache);
+            r.gpu_export = true;
+            r.job = Some(17);
+            let render = |time| {
+                let t = Tick::from_seconds_f64(time);
+                let pack = |device: &Gpu| device.comp_frame_main10(&r, s.cid, t, [0.2, 0.4, 0.9]).unwrap().finish().unwrap();
+                let result = pack(&tiled);
+                assert_eq!(result, pack(&dense));
+                result
+            };
+            let start = render(0.1);
+            let base = history();
+            let before = tiled.ctx.packed_movie_traffic();
+            assert_ne!(start, render(0.4));
+            assert!(Arc::ptr_eq(&base, &history()));
+            assert_eq!(before.held_pixels, tiled.ctx.packed_movie_traffic().held_pixels);
+            assert_eq!(start, render(0.1));
+        }
+    }
+
+    #[test]
+    fn nested_export_cards_cannot_replace_the_submitted_root_backdrop() {
+        use effectcraft_color::Label;
+        use effectcraft_project::{Comp, ItemKind, build};
+        use effectcraft_time::FrameRate;
+
+        let Some(g) = gpu() else { return };
+        let mut ctx = g.ctx.without_kernel("pointwise");
+        ctx.damage = Some(Default::default());
+        ctx.damage_export_only = true;
+        let tiled = Gpu::from_context(ctx);
+        let dense = Gpu::from_context(g.ctx.without_kernel("warp_tiles"));
+        let mut s = scene(BitDepth::Bpc32);
+        let child = Comp::new(63, 47, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        let item = s.p.add_item("Cards", Label::Sandstone, None, ItemKind::Comp(child.into()));
+        for i in 0..8 {
+            let mut card = s.solid([0.1, 0.2, 0.7], 5, 3);
+            set(&mut card, "transform/position", v3(7.5 + 16.0 * f64::from(i % 4), 8.5 + 16.0 * f64::from(i / 4)));
+            s.p.comp_mut(item).unwrap().layers.push(card);
+        }
+        let pre = build::layer(&mut s.p, &s.comp, "Nested", LayerSource::Comp { item }, (63, 47), None);
+        let id = s.push(pre);
+        let cache = LayerCache::new(8 << 20);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..Default::default() });
+        r.cache = Some(&cache);
+        r.gpu_export = true;
+        let t = Tick::ZERO;
+        let image = tiled.render(&r, s.cid, t).unwrap();
+        assert_eq!(image, dense.render(&r, s.cid, t).unwrap());
+        let history = || tiled.ctx.damage.as_ref().unwrap().lock().unwrap().clone().unwrap();
+        let root = history();
+        assert_eq!((root.image.width, root.image.height), (image.width, image.height));
+        let outer = r.eval_ctx(s.cid, t).unwrap();
+        let (sub, cid, at, _) = r.precomp_source(&outer, outer.comp.layer(id).unwrap()).unwrap();
+        let inner = sub.eval_ctx(cid, at).unwrap();
+        let visible = sub.visible_layers(&inner);
+        let mut e = Enc::new(tiled.context());
+        let (count, child) = draw(&mut e, &sub, &inner, (63, 47), &visible).unwrap();
+        assert_eq!(count, visible.len());
+        let child = e.download(&child.unwrap()).unwrap();
+        assert_eq!(child, dense.render(&sub, cid, at).unwrap());
+        assert!(Arc::ptr_eq(&root, &history()));
     }
 
     #[test]
