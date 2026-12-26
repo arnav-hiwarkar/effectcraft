@@ -617,6 +617,9 @@ impl HardwareJob for Job<'_> {
     fn submit_surface(&mut self, bytes: &[u8]) -> Result<(), ExportError> {
         self.helper.submit_surface(self.opened.job, bytes).map_err(failure)
     }
+    fn repeat_surface(&mut self) -> Result<bool, ExportError> {
+        self.helper.repeat_surface(self.opened.job).map_err(failure)
+    }
     fn submit10(&mut self, y: &[u16], u: &[u16], v: &[u16]) -> Result<(), ExportError> {
         self.helper.submit10(self.opened.job, y, u, v).map_err(failure)
     }

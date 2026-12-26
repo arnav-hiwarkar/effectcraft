@@ -101,7 +101,7 @@ impl StandIn {
             VideoRequest::Hello { frames, .. } => self.hello(&frames),
             VideoRequest::EncodeOpen(open) => self.open(open),
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, &planes),
-            VideoRequest::EncodeSurface { job, frame, .. } => {
+            VideoRequest::EncodeSurface { job, frame, .. } | VideoRequest::RepeatSurface { job, frame, .. } => {
                 say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Unsupported, message: "only planar input was advertised".into() });
             }
             VideoRequest::EncodeFlush { job, out } => self.flush(job, out),
@@ -128,6 +128,7 @@ impl StandIn {
             max_size: if self.is("small_only") { [32, 32] } else { [8192, 8192] },
             rate_control: vec!["bitrate".into()],
             surface_formats: vec![],
+            repeat_surface: false,
         };
         let encode = vec![caps("h264", "high"), caps("hevc", "main")];
         let bridge = self.scenario.starts_with("bridge_").then(|| std::env::var("EFFECTCRAFT_HW_PROVIDER").expect("per-child API"));
