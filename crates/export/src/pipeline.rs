@@ -598,6 +598,7 @@ pub(crate) struct Cx<'a> {
     pub(crate) sequence_repeats: std::sync::atomic::AtomicU64,
     pub(crate) matte_hits: std::sync::atomic::AtomicU64,
     pub png: std::sync::OnceLock<crate::sequence_encode::Png>,
+    pub(crate) pcm_level: std::sync::OnceLock<String>,
     pub h264_auto: std::sync::OnceLock<crate::preset::Decision>,
     pub vector_failure: std::sync::OnceLock<String>,
     /// [`Renderer::partial`]
@@ -636,6 +637,9 @@ pub(crate) struct Cx<'a> {
     exact_holds: bool,
     /// One policy for every encoder lane, restart and retained group address.
     pub(crate) av1_displays: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// Opt-in only. Filled after a completed variable-duration MP4 with
+    /// (actual IDR encodes, written video samples).
+    pub(crate) hevc_vfr: Option<std::sync::OnceLock<(u64, u64)>>,
     pub(crate) splice_replay: bool,
     sparse_tiles: bool,
     clip_crop: bool,
@@ -819,6 +823,7 @@ impl<'a> Cx<'a> {
             sequence_repeats: Default::default(),
             matte_hits: Default::default(),
             png: Default::default(),
+            pcm_level: Default::default(),
             h264_auto: Default::default(),
             vector_failure: Default::default(),
             partial: Default::default(),
@@ -844,6 +849,7 @@ impl<'a> Cx<'a> {
             retained_gop_picture: Mutex::default(),
             card_movers: Default::default(),
             av1_displays: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_AV1_HOLDS").is_ok_and(|v| v == "1")).then(Default::default),
+            hevc_vfr: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_HEVC_VFR").is_ok_and(|v| v == "1")).then(Default::default),
             splice_replay: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1"),
             exact_holds: crate::switch::Exact::Holds.on(),
             gpu_planar_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_PLANAR_RESIZE").is_ok_and(|v| v == "1"),
@@ -966,13 +972,20 @@ impl<'a> Cx<'a> {
             encoder: if let Some(method) = self.passed_through.get() {
                 format!("{}, intermediate passthrough ({method})", self.master_description())
             } else {
-                let mut label = if self.job.output.format == OutputFormat::ProRes {
-                    format!("QuickTime (ProRes), {}, built-in software encoder", self.master_description())
-                } else {
-                    describe_encoder(self.job.output, self.hardware.get())
-                };
-                if frames > 0 && reused_frames == frames && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
-                    label.push_str(", complete cached software video reused");
+                let mut label = describe_encoder(self.job.output, self.hardware.get());
+                if self.job.output.format == OutputFormat::ProRes {
+                    label.push_str(", ");
+                    label.push_str(&self.master_description());
+                }
+                if let Some(level) = self.pcm_level.get() {
+                    label.push_str(&format!(", {level}"));
+                }
+                if reused_frames > 0 && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
+                    if reused_frames == frames {
+                        label.push_str(", complete cached software video reused");
+                    } else if reused_frames < frames {
+                        label.push_str(&format!(", cached software groups reused for {reused_frames} of {frames} frames"));
+                    }
                 }
                 if let Some(choice) = self.h264_auto.get() {
                     label.push_str(&choice.summary());
@@ -984,6 +997,9 @@ impl<'a> Cx<'a> {
                 }
                 if let Some(png @ crate::sequence_encode::Png::Level(_)) = self.png.get() {
                     label.push_str(&format!(", {}", png.description()));
+                }
+                if let Some((encodes, samples)) = self.hevc_vfr.as_ref().and_then(|v| v.get()) {
+                    label.push_str(&format!(", VFR, {encodes} IDR encodes, {samples} video samples"));
                 }
                 if let Some(displays) = &self.av1_displays {
                     let skipped = displays.load(std::sync::atomic::Ordering::Relaxed);
@@ -3015,12 +3031,13 @@ impl<'a> Cx<'a> {
             return out;
         }
         let render = |_: u64, img: Image| cpu_input.pack(self, comp, &img, channels, w, h);
-        self.shared(comp, ks, held, (channels, w, h), cpu_input, async |ks| match self.plane_source(input) {
+        self.shared(comp, ks, held, (channels, w, h), cpu_input, async |ks| match (self.plane_source(input), input) {
             _ if self.use_cpu_sink(channels, input) => self.cpu_sink_frames(comp, ks, (w, h), input),
             // Frames the accelerator can convert itself come back as planes (12 MB, 25 at 10 bits,
             // instead of 133 MB of RGBA f32 read back at 4K); everything else renders and converts.
             // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
-            Some(source) if channels == Channels::Rgb && !self.deferred() => self.yuv420_frames(comp, ks, (w, h), source, std::convert::identity, render),
+            (Some(source), _) if channels == Channels::Rgb && !self.deferred() => self.yuv420_frames(comp, ks, (w, h), source, std::convert::identity, render),
+            (_, Input::ProRes(chroma)) if self.can_pack_master(comp, (w, h)) => self.master_frames(comp, ks, (channels, w, h), chroma),
             _ => match self.movie_pack(comp, (channels, w, h), input) {
                 Some(to) => self.movie_bytes(comp, ks, (channels, w, h), to),
                 None => self.frames(comp, ks, render).await,

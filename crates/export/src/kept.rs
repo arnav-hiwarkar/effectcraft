@@ -70,21 +70,21 @@ fn build() -> Option<u128> {
     })
 }
 
-/// Only open-time fallback may use the ordinary built-in bitrate history.
-/// Keep the entire rate history indivisible even for a legacy splice caller.
-/// Kept::new still requires strict footage and a non-deferred renderer.
+/// Only an open refusal can arm the ordinary built-in MP4 cache.
+/// Kept::new requires strict footage and a non-deferred renderer.
 pub(crate) fn enable_fallback_history(cx: &Cx<'_>) {
     use effectcraft_project::render_queue::RenderLog;
 
     if cx.even_groups || cx.sink.is_some() || cx.options.staged_timeline || cx.options.log == RenderLog::PlusPerFrameInfo {
         return;
     }
-    let bitrate = match cx.output.format {
-        OutputFormat::H264 => true,
-        OutputFormat::Hevc | OutputFormat::Av1 => cx.output.codec.rate_control == RateControlMode::Bitrate,
-        _ => false,
-    };
-    if bitrate && let Some(kept) = Kept::new(cx.job) {
+    // Install after the caller sets the job's reuse policy. Keep Kept's
+    // Whole default even for a legacy splice caller. StreamPlan::mp4 marks
+    // H.264 and all bitrate streams as placed, so only constant-quality
+    // HEVC and AV1 can restart at independent groups.
+    if crate::hardware::takes(cx.output.format)
+        && let Some(kept) = Kept::new(cx.job)
+    {
         let _ = cx.kept.set(kept);
     }
 }

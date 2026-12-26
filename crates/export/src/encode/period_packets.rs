@@ -133,7 +133,7 @@ impl PeriodPackets {
 
 // The pinned software HEVC encoder emits one length-prefixed slice, layer and
 // temporal id zero, PPS 0. Check the first-slice flag and the slice type too.
-fn closed_sample(packet: &Packet, ordinal: usize) -> bool {
+pub(super) fn closed_sample(packet: &Packet, ordinal: usize) -> bool {
     let Some((length, nal)) = packet.data.split_first_chunk::<4>() else { return false };
     let [kind, 1, first, second, ..] = nal else { return false };
     if packet.key != (ordinal == 0) || packet.cto != 0 || u32::from_be_bytes(*length) as usize != nal.len() {
