@@ -10,8 +10,7 @@
 //! ([`comp_content_key`]), and any edit changes it.
 //!
 //! Some comps have no such keys at all ([`FrameKeys::new`]): with an expression in reach (it may
-//! read the date or anything in the project), a plug-in's effect, or an effect that sees the
-//! numbers of the layers.
+//! read the date or anything in the project), or an effect of a plug-in or an installed model.
 //!
 //! What is left out is named here, field by field; everything else counts through its `Debug`
 //! form, a field added later too.
@@ -22,7 +21,7 @@ use std::sync::{OnceLock, PoisonError, RwLock};
 
 use effectcraft_effects::{object_matte, roto};
 use effectcraft_keyframe::Value;
-use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, Layers, Node, Project, PropGroup};
+use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerSource, Layers, Node, Project, PropGroup};
 use effectcraft_time::Tick;
 
 use super::held::Walk;
@@ -31,8 +30,11 @@ use crate::Renderer;
 use crate::disk_cache::{Hash128, RENDER_VERSION, comp_content_key};
 use crate::eval::EvalCtx;
 
+#[cfg(test)]
+mod tests;
+
 /// Changes with what a frame's key is made of.
-const VERSION: &str = "frame-key-2";
+const VERSION: &str = "frame-key-3";
 
 /// A 128-bit [`KeyState`]: these keys are kept on disk, where many come together.
 #[derive(Default)]
@@ -82,10 +84,11 @@ enum Part {
 /// unchanged project, kept from the first frame that needs them.
 pub struct FrameKeys {
     comp: ItemId,
-    /// The renderer: its options, the project's settings.
-    base: u128,
-    /// Something the comp may show can't be told by a key.
-    unknown: bool,
+    /// The renderer, project settings and generated channel dependencies.
+    /// Absent when the source graph is unsafe to reuse across sessions.
+    base: Option<u128>,
+    /// The comps it shows, itself among them.
+    comps: BTreeSet<ItemId>,
     /// The whole content of the comp ([`comp_content_key`]).
     whole: OnceLock<u128>,
     parts: RwLock<HashMap<Part, u128>>,
@@ -94,6 +97,36 @@ pub struct FrameKeys {
 impl FrameKeys {
     /// For frames of `comp` by `r`, or a renderer with the same project and options.
     pub fn new(r: &Renderer, comp: ItemId) -> FrameKeys {
+        let (base, comps) = Self::base(r, comp).map_or_else(Default::default, |(base, comps)| (Some(base), comps));
+        FrameKeys { comp, base, comps, whole: OnceLock::new(), parts: RwLock::default() }
+    }
+
+    /// Check the source graph once. The time-specific walk can stop at a blended
+    /// precomp, proxy or override and never see what draws its other samples.
+    fn base(r: &Renderer, comp: ItemId) -> Option<(u128, BTreeSet<ItemId>)> {
+        let mut pending = vec![comp];
+        let mut visited = BTreeSet::new();
+        let mut numbered = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let mut ids = HashSet::new();
+            for layer in &r.project.comp(id)?.layers {
+                // Part::Layer assumes unique IDs. Expressions can see data the
+                // whole-comp fallback omits, or fail on a later evaluation.
+                if !ids.insert(layer.id) || made_by_others(layer) || super::has_expression(&layer.props) {
+                    return None;
+                }
+                if let LayerSource::Comp { item } = layer.source {
+                    pending.push(item);
+                    if enabled_effects(layer).any(|e| e.starts_with("ec.3d.")) {
+                        numbered.insert(item);
+                    }
+                }
+            }
+        }
+
         let base = wide(|h| {
             VERSION.hash(h);
             RENDER_VERSION.hash(h);
@@ -103,9 +136,20 @@ impl FrameKeys {
             hash_debug(h, &r.opts);
             r.expr.is_some().hash(h);
             r.active_accel().map(|a| a.build()).hash(h);
+            // Object IDs count even hidden layers. Keep ordinary precomps
+            // independent of insertions outside the frame's time span.
+            numbered.len().hash(h);
+            for id in numbered {
+                if let Some(source) = r.project.comp(id) {
+                    id.hash(h);
+                    source.layers.len().hash(h);
+                    for layer in &source.layers {
+                        layer.id.hash(h);
+                    }
+                }
+            }
         });
-        let unknown = drawn_comps(r.project, comp).is_none_or(|all| all.iter().any(|(_, c)| c.layers.iter().any(made_by_others) || repeats_an_id(c)));
-        FrameKeys { comp, base, unknown, whole: OnceLock::new(), parts: RwLock::default() }
+        Some((base, visited))
     }
 
     fn part(&self, part: Part, make: impl FnOnce(&mut WideHasher)) -> u128 {
@@ -132,7 +176,7 @@ impl FrameKeys {
     pub(super) fn layer(&self, ctx: &EvalCtx, layer: &Layer) -> u128 {
         self.part(Part::Layer(ctx.comp_id, layer.id.0), |h| {
             let mut form = layer.picture_form(false).unwrap_or_else(|| layer.clone());
-            // (read by expressions alone, whose values count)
+            // Read by expressions alone, excluded above.
             form.markers.clear();
             leave_out_keys(&mut form.props);
             hash_debug(h, &form);
@@ -145,7 +189,7 @@ impl FrameKeys {
         *self.whole.get_or_init(|| {
             wide(|h| {
                 comp_content_key(project, self.comp).hash(h);
-                for (_, c) in drawn_comps(project, self.comp).iter().flatten() {
+                for c in self.comps.iter().filter_map(|id| project.comp(*id)) {
                     c.layers.iter().for_each(|l| hash_fonts(h, l));
                 }
             })
@@ -158,26 +202,14 @@ impl FrameKeys {
             id.0.hash(h);
             let Some(item) = project.item(id) else { return };
             hash_debug(h, &item.proxy);
-            match &item.kind {
-                // (its outline can be drawn at times it doesn't cover)
-                ItemKind::Comp(c) => hash_debug(h, &(c.width, c.height, c.pixel_aspect)),
-                kind => hash_debug(h, kind),
+            if let ItemKind::Comp(comp) = &item.kind {
+                // A wireframe still draws the bounds outside the source duration.
+                (comp.width, comp.height, comp.pixel_aspect.to_bits()).hash(h);
+            } else {
+                hash_debug(h, &item.kind);
             }
         })
     }
-}
-
-/// The comps `comp` shows, itself among them. `None`: not known, or an expression is among them.
-fn drawn_comps(project: &Project, comp: ItemId) -> Option<Vec<(ItemId, &Comp)>> {
-    let reach = project.pixel_reach(comp, &project.heard_layers());
-    let items = reach.items.filter(|_| !reach.expressions)?;
-    Some(items.into_iter().filter_map(|id| Some((id, project.comp(id)?))).collect())
-}
-
-/// Do two layers of the comp share an id? (A damaged project: parts are kept by id.)
-fn repeats_an_id(comp: &Comp) -> bool {
-    let mut seen = HashSet::new();
-    !comp.layers.iter().all(|l| seen.insert(l.id))
 }
 
 /// The font each style of `layer`'s texts is drawn with: a face installed later may be nearer to
@@ -239,16 +271,15 @@ fn enabled_effects(layer: &Layer) -> impl Iterator<Item = &str> {
 }
 
 /// Has the layer an effect that looks at one other time whatever the frame's is (so it doesn't
-/// count as reading the clock)?
+/// count as reading the clock), or at the numbers and names of a comp's layers?
 pub(super) fn looks_elsewhere(layer: &Layer) -> bool {
-    enabled_effects(layer).any(effectcraft_effects::reads_fixed_time)
+    enabled_effects(layer).any(|e| effectcraft_effects::reads_fixed_time(e) || e.starts_with("ec.3d."))
 }
 
 /// Has the layer an effect of another plug-in, or one that a separately installed model draws?
-/// Either may give other pixels in the next session. Or one that sees the numbers of the layers,
-/// which also a layer that shows nowhere changes?
+/// Either may give other pixels in the next session.
 fn made_by_others(layer: &Layer) -> bool {
-    enabled_effects(layer).any(|e| !e.starts_with("ec.") || e.starts_with("ec.3d.") || e == roto::ID || e == object_matte::ID)
+    enabled_effects(layer).any(|e| !e.starts_with("ec.") || e == roto::ID || e == object_matte::ID)
 }
 
 impl Renderer<'_> {
@@ -256,12 +287,13 @@ impl Renderer<'_> {
     /// long as the files the picture is made of stay the same: with the same key the same pixels.
     /// `keys` is this comp's ([`FrameKeys::new`]). `None`: not known (render the frame).
     pub fn frame_key(&self, comp: ItemId, t: Tick, keys: &FrameKeys) -> Option<u128> {
-        if comp != keys.comp || keys.unknown || self.partial.is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed)) {
+        if comp != keys.comp || self.partial.is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed)) {
             return None;
         }
+        let base = keys.base?;
         let ctx = self.ctx(comp, self.project.comp(comp)?, t);
         let mut h = WideHasher::start();
-        keys.base.hash(&mut h);
+        base.hash(&mut h);
         let mut walk = Walk::across(self, keys);
         walk.comp(&mut h, &ctx, self.comp_motion_blur(&ctx), 0)?;
         if walk.other_times() {

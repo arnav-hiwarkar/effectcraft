@@ -1,0 +1,225 @@
+use std::fs;
+use std::time::SystemTime;
+
+use super::*;
+use crate::reads::{FileStamp, ReadFile};
+
+fn unit(byte: u8) -> EncodedUnit {
+    let mut unit = EncodedUnit::default();
+    unit.packets.push(EncodedPacket { data: vec![byte; 128], key: true, offset: 0, after: 1 });
+    unit
+}
+
+fn store(dc: &DiskCache, key: u128, byte: u8, files: &ReadFiles) {
+    assert!(dc.put_encoded(key, unit(byte), files, dc.drop_generation(), SystemTime::now()));
+    dc.flush();
+    assert_eq!(dc.get_encoded(key), Some(unit(byte)));
+}
+
+fn source(path: &str) -> ReadFiles {
+    [ReadFile::new(path, FileStamp::native(path).unwrap())].into_iter().collect()
+}
+
+#[test]
+fn a_fresh_segment_replaces_a_stale_one_without_a_prior_get() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let dc = DiskCache::open(&cache, 1 << 20).unwrap();
+    let file = dir.path().join("source");
+    let path = file.to_str().unwrap();
+    fs::write(path, b"old").unwrap();
+    let old = source(path);
+    store(&dc, 1, 1, &old);
+    store(&dc, 2, 2, &old);
+
+    fs::write(path, b"changed").unwrap();
+    assert_eq!(dc.get_encoded(1), None, "changed stamp");
+    // Planning can skip a stale unit without issuing a full read for key 2.
+    store(&dc, 2, 3, &source(path));
+    drop(dc);
+    let dc = DiskCache::open(cache, 1 << 20).unwrap();
+    assert_eq!(dc.get_encoded(2), Some(unit(3)));
+    assert_eq!(dc.get_encoded(1), None);
+}
+
+#[test]
+fn a_valid_segment_under_another_key_is_a_miss() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path(), 1 << 20).unwrap();
+    store(&dc, 1, 1, &ReadFiles::default());
+    store(&dc, 2, 2, &ReadFiles::default());
+    fs::copy(dc.path(Kind::Encoded, 1), dc.path(Kind::Encoded, 2)).unwrap();
+    assert_eq!(dc.get_encoded(2), None);
+    assert_eq!(dc.get_encoded(1), Some(unit(1)));
+}
+
+#[test]
+fn damaged_segments_miss_and_leave_the_good_segment_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path(), 1 << 20).unwrap();
+    store(&dc, 1, 1, &ReadFiles::default());
+    let good = dc.path(Kind::Encoded, 1);
+    let original = fs::read(&good).unwrap();
+    for fault in ["payload", "checksum", "truncated", "short header", "wrong kind", "wrong format", "short packet", "trailing byte", "missing"] {
+        store(&dc, 2, 2, &ReadFiles::default());
+        let path = dc.path(Kind::Encoded, 2);
+        let mut data = fs::read(&path).unwrap();
+        let end = data.len() - 8;
+        match fault {
+            "payload" => data[end - 1] ^= 1,
+            "checksum" => data[end] ^= 1,
+            "truncated" => data.truncate(end - 1),
+            "short header" => data.truncate(5),
+            // Seal these again so only the kind or format check can catch the mix-up.
+            "wrong kind" => data = seal_format(Kind::Layer, FORMAT_ENCODED_FILES, &data[8..end]),
+            "wrong format" => data = seal_format(Kind::Encoded, FORMAT_LAYER_FILES, &data[8..end]),
+            // A valid envelope must still contain exactly one complete piece.
+            "short packet" => data = seal_format(Kind::Encoded, FORMAT_ENCODED_FILES, &data[8..end - 1]),
+            "trailing byte" => data = seal_format(Kind::Encoded, FORMAT_ENCODED_FILES, &data[8..=end]),
+            "missing" => fs::remove_file(&path).unwrap(),
+            _ => unreachable!(),
+        }
+        if fault != "missing" {
+            fs::write(&path, data).unwrap();
+        }
+        assert_eq!(dc.get_encoded(2), None, "{fault}");
+        assert_eq!(fs::read(&good).unwrap(), original, "{fault}");
+        assert_eq!(dc.get_encoded(1), Some(unit(1)), "{fault}");
+    }
+}
+
+#[test]
+fn a_temporary_source_outage_does_not_delete_a_good_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path().join("cache"), 1 << 20).unwrap();
+    // (its folder goes away: moving the file itself changes when it was last changed)
+    let disk = dir.path().join("disk");
+    let away = dir.path().join("offline");
+    fs::create_dir(&disk).unwrap();
+    let path = disk.join("source");
+    fs::write(&path, b"source").unwrap();
+    store(&dc, 1, 1, &source(path.to_str().unwrap()));
+    fs::rename(&disk, &away).unwrap();
+    assert_eq!(dc.get_encoded(1), None);
+    fs::rename(away, disk).unwrap();
+    assert_eq!(dc.get_encoded(1), Some(unit(1)));
+}
+
+#[test]
+fn a_late_write_with_old_stamps_cannot_displace_a_fresh_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path().join("cache"), 1 << 20).unwrap();
+    let file = dir.path().join("source");
+    let path = file.to_str().unwrap();
+    fs::write(path, b"old").unwrap();
+    let before = source(path);
+    fs::write(path, b"changed").unwrap();
+    store(&dc, 1, 2, &source(path));
+    dc.put_encoded(1, unit(1), &before, dc.drop_generation(), SystemTime::now());
+    dc.flush();
+    assert_eq!(dc.get_encoded(1), Some(unit(2)));
+}
+
+fn next_temp(dc: &DiskCache, key: u128) -> PathBuf {
+    let n = dc.tmp_counter.load(Ordering::Relaxed);
+    dc.path(Kind::Encoded, key).with_file_name(format!("{key:032x}.tmp.{}.{n}", std::process::id()))
+}
+
+#[test]
+fn failed_publication_preserves_the_only_segment_at_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path(), 1 << 20).unwrap();
+    let files = ReadFiles::default();
+    store(&dc, 1, 1, &files);
+    let path = dc.path(Kind::Encoded, 1);
+    let original = fs::read(&path).unwrap();
+    dc.set_max_bytes(dc.stats().bytes);
+    // Fail both a new insertion and a replacement after staging but before rename.
+    for key in [2, 1] {
+        let tmp = next_temp(&dc, key);
+        *dc.hook.lock().unwrap() = Some(Arc::new(move |at| {
+            if at == At::WriteBeforePublish {
+                let _ = fs::remove_file(&tmp);
+            }
+        }));
+        let before = dc.stats();
+        assert!(dc.put_encoded(key, unit(3), &files, dc.drop_generation(), SystemTime::now()));
+        dc.flush();
+        assert!(dc.stats().failed > before.failed);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(dc.get_encoded(1), Some(unit(1)));
+        assert_eq!(dc.get_encoded(2), None);
+    }
+    *dc.hook.lock().unwrap() = None;
+    store(&dc, 2, 2, &files);
+    assert!(dc.stats().bytes <= dc.limit_bytes());
+    assert_eq!(dc.get_encoded(1), None);
+}
+
+#[test]
+fn an_occupied_temporary_name_cannot_truncate_a_prior_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path().join("cache"), 1 << 20).unwrap();
+    let output = dir.path().join("prior.mov");
+    fs::write(&output, b"completed movie").unwrap();
+    store(&dc, 1, 1, &ReadFiles::default());
+    let tmp = next_temp(&dc, 2);
+    fs::hard_link(&output, &tmp).unwrap();
+    assert!(dc.put_encoded(2, unit(2), &ReadFiles::default(), dc.drop_generation(), SystemTime::now()));
+    dc.flush();
+    assert_eq!(fs::read(output).unwrap(), b"completed movie");
+    assert_eq!(fs::read(tmp).unwrap(), b"completed movie");
+    assert_eq!(dc.get_encoded(1), Some(unit(1)));
+}
+
+#[test]
+fn a_failed_decode_cannot_unlink_a_concurrent_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path(), 1 << 20).unwrap();
+    store(&dc, 1, 1, &ReadFiles::default());
+    // Publish while the reader still holds the old bytes, then fail decoding them.
+    let result = dc.get_checked(Kind::Encoded, 1, FORMAT_ENCODED_FILES, None, |_| {
+        store(&dc, 1, 2, &ReadFiles::default());
+        None::<EncodedUnit>
+    });
+    assert!(result.is_none());
+    assert_eq!(dc.get_encoded(1), Some(unit(2)));
+}
+
+#[test]
+fn a_segment_needs_staging_space_above_the_disk_reserve() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path(), 1 << 20).unwrap();
+    store(&dc, 1, 1, &ReadFiles::default());
+    dc.set_max_bytes(dc.stats().bytes);
+    let total = 100 << 30;
+    dc.set_disk_space(Some((total, disk_reserve(total))));
+    // The replacement fits the quota, but even a temporary copy would breach the reserve.
+    dc.put_encoded(1, unit(2), &ReadFiles::default(), dc.drop_generation(), SystemTime::now());
+    dc.flush();
+    assert_eq!(dc.get_encoded(1), Some(unit(1)));
+    dc.set_disk_space(None);
+    store(&dc, 1, 2, &ReadFiles::default());
+}
+
+#[test]
+fn refused_replacements_leave_a_good_piece_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path(), 1 << 20).unwrap();
+    store(&dc, 1, 1, &ReadFiles::default());
+    let since = dc.drop_generation();
+    let mut partial = ReadFiles::default();
+    partial.mark_partial();
+    assert!(!dc.put_encoded(1, unit(2), &partial, since, SystemTime::now()));
+    assert!(!dc.put_encoded(1, EncodedUnit::default(), &ReadFiles::default(), since, SystemTime::now()));
+    let file = dir.path().join("source");
+    let path = file.to_str().unwrap();
+    fs::write(path, b"old").unwrap();
+    let mut stale = source(path);
+    stale.note_since(since);
+    dc.drop_files([path]);
+    dc.flush();
+    assert!(!dc.put_encoded(1, unit(2), &stale, dc.drop_generation(), SystemTime::now()));
+    dc.flush();
+    assert_eq!(dc.get_encoded(1), Some(unit(1)));
+}

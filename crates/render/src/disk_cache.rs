@@ -22,11 +22,11 @@
 //!   buffers (format 7, their source files first) as `f32` RGBA with the bytes shuffled into
 //!   planes (exact, so cached and fresh renders are bit-identical), Roto Brush / Object Matte segmentations as
 //!   `FrameSeg::to_bytes` (keyed by their content-keyed chain key and scale, so they are
-//!   reused whenever the same frames, settings and prompt come back, also after a restart). Every file ends in a checksum; damaged files read as misses and
-//!   are deleted.
+//!   reused whenever the same frames, settings and prompt come back, also after a restart).
+//!   Every file ends in a checksum. Damaged files read as misses.
 //! * What an export encoded ([`EncodedUnit`]: a picture's file or packet, a closed group of a
-//!   movie's packets) is kept too, as it is, with its source files (format 8), so the next export
-//!   takes unchanged ones from here.
+//!   movie's packets) is kept with its source files and key. A fresh piece can replace a
+//!   stale one without a prior lookup. Only a successful rename displaces the old file.
 //! * Size limit with least-recently-used eviction, down to 90% of the limit so the eviction scan
 //!   runs once per tenth of the limit written, not on every write. The limit shrinks to keep
 //!   free space on the cache's disk ([`DiskCache::set_disk_space`]). The in-memory index is
@@ -47,6 +47,8 @@ use effectcraft_raster::Image;
 
 use crate::reads::ReadFiles;
 
+#[cfg(test)]
+mod encoded_tests;
 mod entry_files;
 pub use entry_files::{EntryFile, EntryFiles, EntryStamp};
 
@@ -169,8 +171,9 @@ const FORMAT_LAYER_FILES: u8 = 7;
 /// Plane entries: their source file ([`EntryFiles`]), then one named plane ([`encode_plane_after`]).
 /// (5, several `f32` planes per entry, reads as a miss and is deleted.)
 const FORMAT_PLANES_FILES: u8 = 6;
-/// Encoded entries: their source files ([`EntryFiles`]), then the piece ([`encode_unit`]).
-const FORMAT_ENCODED_FILES: u8 = 8;
+/// Encoded entries: source files, the lookup key and the piece ([`encode_unit`]).
+/// Format 8 did not bind the piece to its key.
+const FORMAT_ENCODED_FILES: u8 = 10;
 
 /// The most plane bytes one queued write of decoded footage channels holds
 /// ([`DiskCache::put_planes`]).
@@ -413,7 +416,24 @@ impl Payload {
                     }
                 }
             }
-            Payload::Encoded(unit, files) => one(key, &|| with_files(&files, encode_unit(&unit))),
+            Payload::Encoded(unit, files) => {
+                // The same key can name an older source snapshot. A late job
+                // from that snapshot must not displace a fresh piece either.
+                if !files.unchanged(None) {
+                    return;
+                }
+                let piece = encode_unit(&unit);
+                drop(unit);
+                let mut payload = Vec::new();
+                files.encode(&mut payload);
+                payload.extend_from_slice(&key.to_le_bytes());
+                // Reserve after the variable-length list, and release the
+                // temporary piece before sealing another full-size buffer.
+                payload.reserve_exact(piece.len());
+                payload.extend_from_slice(&piece);
+                drop(piece);
+                cache.write_format(kind, key, format, &payload);
+            }
             Payload::Lz4(raw) => one(key, &|| lz4_flex::compress_prepend_size(&raw)),
         }
     }
@@ -1628,8 +1648,8 @@ impl DiskCache {
         entry
     }
 
-    /// An entry's payload and format byte, without counting it as a hit or miss. A damaged file
-    /// is deleted; a missing one forgotten.
+    /// An entry's payload and format byte, without counting it as a hit or miss. Except for encoded
+    /// pieces, a damaged file is deleted and a missing one forgotten.
     /// Borrow the verified payload from the caller's buffer so checked reads can
     /// decode directly, without copying the compressed frame and dependency list.
     fn load<'a>(&self, kind: Kind, key: u128, data: &'a mut Vec<u8>) -> Option<(u8, &'a [u8])> {
@@ -1639,12 +1659,14 @@ impl DiskCache {
         let path = self.path(kind, key);
         let t0 = web_time::Instant::now();
         let Ok(bytes) = std::fs::read(&path) else {
-            self.forget(kind, key);
+            if kind != Kind::Encoded {
+                self.forget(kind, key);
+            }
             return None;
         };
         *data = bytes;
         let Some(payload) = verify(data, kind) else {
-            self.discard(kind, key);
+            self.discard_on_miss(kind, key);
             return None;
         };
         self.note_read(payload.len(), u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -1665,7 +1687,7 @@ impl DiskCache {
 
     /// An entry of `kind` and `format` whose source files are unchanged, decoded by `decode`,
     /// with those files. An entry whose files changed, of the format before #3184, or damaged,
-    /// is a miss and is deleted (it renders again and is stored anew). A frame entry of the
+    /// is a miss (see [`DiskCache::discard_on_miss`]). A frame entry of the
     /// other current frame format (8-bit and half-float frames have keys of their own) is a miss
     /// and stays.
     fn get_checked<T>(
@@ -1688,25 +1710,34 @@ impl DiskCache {
         if found != format {
             let other_frame_format = kind == Kind::Frame && (found == FORMAT_RGBA8_FILES || found == FORMAT_F16_FILES);
             if !other_frame_format {
-                self.discard(kind, key);
+                self.discard_on_miss(kind, key);
             }
             return miss();
         }
         let Some((files, body)) = EntryFiles::decode(payload) else {
-            self.discard(kind, key);
+            self.discard_on_miss(kind, key);
             return miss();
         };
         self.file_checks.fetch_add(files.len() as u64, Ordering::Relaxed);
         if self.made_of_dropped(&files, &drops) || !files.unchanged(virtual_id) {
-            self.discard(kind, key);
+            self.discard_on_miss(kind, key);
             return miss();
         }
         let Some(value) = decode(body) else {
-            self.discard(kind, key);
+            self.discard_on_miss(kind, key);
             return miss();
         };
         self.hit(kind, key);
         Some((value, files.to_read_files()))
+    }
+
+    /// Encoded pieces can be replaced under the same key. Never unlink a newer
+    /// publication after reading an older one, or lose a piece on a transient
+    /// source outage. Reload Footage and eviction still discard them explicitly.
+    fn discard_on_miss(&self, kind: Kind, key: u128) {
+        if kind != Kind::Encoded {
+            self.discard(kind, key);
+        }
     }
 
     /// Source files looked at so far to check frame and layer entries before using them (one per
@@ -1778,7 +1809,7 @@ impl DiskCache {
     /// Write an entry now (atomic rename), then evict down to the limit.
     fn write_format(&self, kind: Kind, key: u128, format: u8, payload: &[u8]) {
         // (a folder being deleted takes nothing new: see `pending_name`)
-        if self.contains(kind, key) || pending(&self.dir, kind) {
+        if (kind != Kind::Encoded && self.contains(kind, key)) || pending(&self.dir, kind) {
             return;
         }
         let path = self.path(kind, key);
@@ -1794,17 +1825,43 @@ impl DiskCache {
         // (no memory for the sealed entry just now: it isn't written; a plane is decoded from its
         // file next time)
         let Some(data) = try_seal_format(kind, format, payload) else { return };
-        // Make room first, so the cache never exceeds its limit (or the free-space reserve).
-        self.evict_to(self.limit_bytes().saturating_sub(data.len() as u64));
+        // Stage an encoded piece without evicting good entries for a write that
+        // may still fail. Skip it if staging would eat into the disk reserve.
+        if kind == Kind::Encoded {
+            let cap = self.disk_cap.load(Ordering::Relaxed);
+            if cap != u64::MAX && self.stats().bytes.saturating_add(data.len() as u64) > cap {
+                return;
+            }
+        } else {
+            self.evict_to(self.limit_bytes().saturating_sub(data.len() as u64));
+        }
         let n = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!("{key:032x}.tmp.{}.{n}", std::process::id()));
-        let written = std::fs::write(&tmp, &data);
+        let written = if kind == Kind::Encoded {
+            // Two caches opened on the same folder can choose the same name.
+            use std::io::Write;
+            match std::fs::File::create_new(&tmp) {
+                Ok(mut file) => file.write_all(&data),
+                Err(e) => {
+                    self.write_failed(&e);
+                    return;
+                }
+            }
+        } else {
+            std::fs::write(&tmp, &data)
+        };
         #[cfg(test)]
         self.at(At::WriteBeforePublish);
         if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, &path)) {
             let _ = std::fs::remove_file(&tmp);
             self.write_failed(&e);
             return;
+        }
+        if kind == Kind::Encoded {
+            // The old index record now names the newly published file. Never
+            // select that path as a victim while making room for its new size.
+            self.forget(kind, key);
+            self.evict_to(self.limit_bytes().saturating_sub(data.len() as u64));
         }
         self.writes.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut g) = self.index.lock() {
@@ -2163,28 +2220,23 @@ impl DiskCache {
     /// A piece of an exported stream whose source files are unchanged, as
     /// [`DiskCache::get_checked`].
     pub fn get_encoded(&self, key: u128) -> Option<EncodedUnit> {
-        self.get_checked(Kind::Encoded, key, FORMAT_ENCODED_FILES, None, decode_unit).map(|(unit, _)| unit)
+        self.get_checked(Kind::Encoded, key, FORMAT_ENCODED_FILES, None, |body| decode_unit(body.strip_prefix(&key.to_le_bytes())?)).map(|(unit, _)| unit)
     }
 
     /// Whether [`DiskCache::get_encoded`] has a piece, by the head of its entry: its source files
-    /// are looked at, its packets are not. (It may be gone or found damaged when it is read.) A
-    /// piece of files that changed is deleted: it is about to be made again.
+    /// are looked at, its key and packets are not. (It may be gone or found damaged when it is
+    /// read.)
     pub fn holds_encoded(&self, key: u128) -> bool {
         let drops = self.drops_now();
-        if !self.contains(Kind::Encoded, key) {
-            return false;
-        }
-        let good = self.entry_files(Kind::Encoded, key).is_some_and(|files| !self.made_of_dropped(&files, &drops) && files.unchanged(None));
-        if !good {
-            self.discard(Kind::Encoded, key);
-        }
-        good
+        self.contains(Kind::Encoded, key)
+            && self.entry_files(Kind::Encoded, key).is_some_and(|files| !self.made_of_dropped(&files, &drops) && files.unchanged(None))
     }
 
     /// Queue a piece of an exported stream for writing with the source files its pictures were
     /// made of, whose reads started at drop generation `since`, after `started`. `false`: not
     /// stored (a file that was dropped or changed since, a list that can't be checked later, a
-    /// picture made without a file it needs, no room).
+    /// picture made without a file it needs, no room). `true` means queued. The writer rechecks
+    /// source stamps and staging space before replacing any existing piece.
     pub fn put_encoded(&self, key: u128, unit: EncodedUnit, files: &ReadFiles, since: u64, started: std::time::SystemTime) -> bool {
         if files.is_partial() || files.files().iter().any(|f| f.stamp == crate::reads::FileStamp::Missing) || !unit_fits(&unit) {
             return false;
@@ -2192,9 +2244,7 @@ impl DiskCache {
         let Some(entry) = EntryFiles::of(files, None).and_then(|f| f.settled(started)) else { return false };
         // (from a buffer an earlier render made, too)
         let since = files.since().map_or(since, |s| s.min(since));
-        self.holds_encoded(key)
-            || self.accepts_writes()
-                && self.enqueue_format(Kind::Encoded, key, FORMAT_ENCODED_FILES, Payload::Encoded(unit, entry.clone()), Some((&entry, since)))
+        self.accepts_writes() && self.enqueue_format(Kind::Encoded, key, FORMAT_ENCODED_FILES, Payload::Encoded(unit, entry.clone()), Some((&entry, since)))
     }
 
     /// The most plane bytes one queued write of decoded footage channels holds: a caller copying

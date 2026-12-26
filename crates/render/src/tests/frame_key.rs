@@ -198,7 +198,7 @@ fn a_camera_that_is_off_counts() {
 }
 
 /// What the frame's own values can't tell: what an expression reads, what draws a plug-in's effect
-/// in the next session, the number a layer has. A comp that holds such a layer in a nested one the
+/// in the next session. A comp that holds such a layer in a nested one the
 /// walk doesn't look into has no keys either.
 #[test]
 fn what_a_key_cannot_tell_has_none() {
@@ -220,12 +220,8 @@ fn what_a_key_cannot_tell_has_none() {
         comp.layers[0].props.prop_mut("transform/opacity").unwrap().expr = Some(effectcraft_project::Expression { text, enabled: true });
     };
     let twice = |_: &mut Project, comp: &mut Comp| comp.layers[1].id = comp.layers[0].id;
-    let scenes: [(&str, &dyn Fn(&mut Project, &mut Comp)); 4] = [
-        ("a plug-in", &effect("org.example.glow")),
-        ("a layer's number", &effect("ec.3d.idmatte")),
-        ("an expression", &expression),
-        ("an id used twice", &twice),
-    ];
+    let scenes: [(&str, &dyn Fn(&mut Project, &mut Comp)); 3] =
+        [("a plug-in", &effect("org.example.glow")), ("an expression", &expression), ("an id used twice", &twice)];
     for (what, edit) in scenes {
         let (mut p, cid) = stack(|p, comp| edit(p, comp));
         assert!(frames(&p, cid).iter().all(|f| f.0.is_none()), "{what}");
@@ -245,7 +241,7 @@ fn the_size_of_a_comp_past_its_end_counts() {
     p.comp_mut(cid).unwrap().duration = at(5);
     let mut outer = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
     let mut nest = build::layer(&mut p, &outer, "Inner", LayerSource::Comp { item: cid }, (200, 100), None);
-    nest.quality = effectcraft_project::Quality::Wireframe;
+    nest.switches.quality = effectcraft_project::Quality::Wireframe;
     nest.out_point = outer.duration;
     outer.layers.push(nest);
     let top = p.add_item("Outer", Label::Red, None, ItemKind::Comp(outer.into()));
