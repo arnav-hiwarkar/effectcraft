@@ -262,6 +262,32 @@ fn frames_after_the_accelerator_stops_render_on_the_cpu() {
     assert!(a == c);
 }
 
+/// The first batch settles the renderer, then one frame leads the encoder. Lose
+/// the device while filling the ring, with another batch still to render.
+#[test]
+fn mp4_survives_device_loss_during_streaming_and_drains_the_short_tail() {
+    let d = out_dir("gpu-yuv-stream-stop");
+    let (mut p, cid) = project();
+    let comp = p.comp_mut(cid).unwrap();
+    comp.duration = comp.frame_rate.tick_of(15);
+    comp.layers[0].in_point = comp.frame_rate.tick_of(6);
+    comp.layers[0].out_point = comp.frame_rate.tick_of(11);
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let cpu = pool.install(|| run(&p, cid, None, &settings, &d.join("cpu.mp4")));
+    for stop in [7, usize::MAX] {
+        let accel = Fake::new(true, false, stop);
+        let file = pool.install(|| run(&p, cid, Some(&accel), &settings, &d.join(format!("{stop}.mp4"))));
+        assert!(file == cpu, "frames shifted across the handoff at {stop}");
+        assert_eq!(accel.frame_ends.load(Ordering::SeqCst), 15);
+        assert_eq!(accel.pending.load(Ordering::SeqCst), 0);
+        assert_eq!(accel.yuv_frames.load(Ordering::SeqCst), stop.min(15));
+        if stop < 15 {
+            assert!(accel.most_after_stop.load(Ordering::SeqCst) > 1);
+        }
+    }
+}
+
 #[test]
 fn webm_cancellation_discards_one_batch_of_rendered_frames() {
     use effectcraft_export::ExportError;

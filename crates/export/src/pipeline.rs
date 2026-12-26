@@ -297,6 +297,11 @@ struct Last<T> {
 }
 
 impl<T> Held<T> {
+    pub(crate) fn last_picture(&self, frame: u64) -> Option<Arc<T>> {
+        let last = self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        last.as_ref().filter(|l| l.frame == frame).map(|l| l.picture.clone())
+    }
+
     pub fn new() -> Held<T> {
         Held { last: Mutex::new(None), rects: DrawnRects::default(), looks: Mutex::default() }
     }
@@ -518,7 +523,7 @@ impl<'a> Cx<'a> {
             choice: Mutex::new(None),
             gpu_frames: Mutex::new(None),
             gpu_rendered: Default::default(),
-            slow_planes: Default::default(),
+            slow_planes: std::sync::atomic::AtomicBool::new(true),
             gpu_fallback_frames: Default::default(),
             cpu_frames: Mutex::new(None),
             frame_times,
@@ -1055,9 +1060,9 @@ impl<'a> Cx<'a> {
     pub async fn beside<T: Send, A: Send>(
         &self,
         beside: &Beside,
-        frames: impl std::future::Future<Output = Vec<T>>,
+        frames: impl std::future::Future<Output = T>,
         encode: impl FnOnce() -> A + Send,
-    ) -> crate::Result<(A, Vec<T>)> {
+    ) -> crate::Result<(A, T)> {
         match &beside.0 {
             Some(pool) if !self.deferred() => {
                 let mut done = None;
@@ -1284,42 +1289,49 @@ impl<'a> Cx<'a> {
                     let rest = ks.split_off(1);
                     out.extend(whole(std::mem::replace(&mut ks, rest)));
                 }
-                let (depth, workers) = self.plane_window(size, to);
-                // Compositor textures return to the pool on submission. The ring holds only
-                // packed buffers while the encoder works on the preceding batch in `Cx::beside`.
-                // Consume in presentation order, even if callbacks ran in another order.
-                let mut pending = std::collections::VecDeque::with_capacity(depth);
-                let mut rest = ks.as_slice();
-                let submit = |&k: &u64| (k, start(k, on));
-                while !rest.is_empty() && self.job.accel.is_some_and(|a| a.available()) {
-                    let slow = self.slow_planes.load(std::sync::atomic::Ordering::Relaxed);
-                    let count = if slow { 1 } else { workers.min(rest.len()) };
-                    if (slow || pending.len() + count > depth)
-                        && let Some((k, frame)) = pending.pop_front()
-                    {
-                        out.push(finish(k, on, frame));
-                        continue;
-                    }
-                    let (next, tail) = rest.split_at(count);
-                    if let [k] = next {
-                        pending.push_back(submit(k));
-                    } else {
-                        use rayon::prelude::*;
-                        pending.extend(next.par_iter().map(submit).collect::<Vec<_>>());
-                    }
-                    rest = tail;
+                let before = out.len();
+                for (k, frame) in self.queued_planes(comp, &ks, size, to) {
+                    out.push(match frame {
+                        Some(p) => planes(p),
+                        None => fallback(k, self.frame_on(comp, k, on)),
+                    });
                 }
-                for (k, frame) in pending {
-                    out.push(finish(k, on, frame));
-                }
-                if !rest.is_empty() {
-                    out.extend(whole(rest.to_vec()));
+                let done = out.len() - before;
+                if done < ks.len() {
+                    out.extend(whole(ks.split_off(done)));
                 }
                 out
             },
         );
         self.phases.add(Stage::Render, t);
         out
+    }
+
+    /// Fill before returning the oldest frame. The producer never needs an acknowledgement
+    /// from the encoder to finish a map. Dropping the iterator cancels outstanding maps.
+    fn queued_planes<'s>(&'s self, comp: &'s Comp, mut rest: &'s [u64], size: (u32, u32), to: Yuv420) -> impl Iterator<Item = (u64, Option<Frame420>)> + 's {
+        let (depth, workers) = self.plane_window(size, to);
+        let mut pending = std::collections::VecDeque::with_capacity(depth);
+        let submit = move |&k: &u64| (k, Instant::now(), self.start_yuv420(comp, k, size, to, crate::JobRenderer::Gpu));
+        std::iter::from_fn(move || {
+            while !rest.is_empty() && self.job.accel.is_some_and(|a| a.available()) {
+                let slow = self.slow_planes.load(std::sync::atomic::Ordering::Relaxed);
+                let count = if slow { 1 } else { workers.min(rest.len()) };
+                if (slow && !pending.is_empty()) || pending.len() + count > depth {
+                    break;
+                }
+                let (next, tail) = rest.split_at(count);
+                if let [k] = next {
+                    pending.push_back(submit(k));
+                } else {
+                    use rayon::prelude::*;
+                    pending.extend(next.par_iter().map(submit).collect::<Vec<_>>());
+                }
+                rest = tail;
+            }
+            let (k, t0, started) = pending.pop_front()?;
+            Some((k, started.and_then(|p| self.finish_yuv420(k, size, to, t0, p))))
+        })
     }
 
     /// Pending packed frames and simultaneous compositor recordings. Reserve space for
@@ -1337,6 +1349,69 @@ impl<'a> Cx<'a> {
         let parallel = memory.is_some_and(|m| accel.yuv420_slots(w, h, to, room.saturating_sub(m.frame)) >= depth);
         let workers = if parallel && depth > 2 && caps.gpu.is_some_and(|n| n > 1) { 2 } else { 1 };
         (depth, workers)
+    }
+
+    /// Only stream after the first batch has settled the compositor. A blocking
+    /// receiver needs an independent encode pool, including on a one-core host.
+    pub(crate) fn stream_planes(&self, beside: &Beside, comp: &Comp, size: (u32, u32)) -> bool {
+        self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Gpu)
+            && self.job.accel.is_some_and(|a| a.available())
+            && !self.slow_planes.load(std::sync::atomic::Ordering::Relaxed)
+            && self.frame_times.is_none()
+            && self.takes_planes(comp, size)
+            && beside.0.as_ref().is_some_and(|pool| pool.current_thread_index().is_none())
+    }
+
+    /// Steady-state RGB movie frames, with the same held poses as `shared`. Deliver
+    /// each picture as soon as its map finishes, even when later maps are pending.
+    pub(crate) fn send_planes(
+        &self,
+        comp: &Comp,
+        ks: &[u64],
+        held: &Held<Pixels>,
+        (w, h): (u32, u32),
+        to: Yuv420,
+        mut send: impl FnMut(u64, Arc<Pixels>) -> bool,
+    ) -> crate::Result<()> {
+        let on = crate::JobRenderer::Gpu;
+        let t = Instant::now();
+        self.caches.of(on).next_batch();
+        let runs = self.runs(comp, ks);
+        let mut last = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let mut continued = last
+            .as_ref()
+            .filter(|l| l.key.is_some() && runs.first().is_some_and(|(key, _)| l.key == *key) && ks.first() == Some(&(l.frame + 1)))
+            .map(|l| l.picture.clone());
+        let draw: Vec<_> = runs.iter().skip(usize::from(continued.is_some())).filter_map(|(_, run)| run.first().copied()).collect();
+        self.draw_nested(comp, &draw);
+        let mut queue = self.queued_planes(comp, &draw, (w, h), to);
+        self.add_time(Stage::Render, t);
+        for (key, run) in runs {
+            if self.job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(crate::ExportError::Cancelled);
+            }
+            let Some((&first, &end)) = run.first().zip(run.last()) else { continue };
+            let picture = if let Some(picture) = continued.take() {
+                picture
+            } else {
+                self.timed(Stage::Render, || {
+                    let frame = match queue.next() {
+                        Some((_, Some(p))) => Pixels::Yuv420(to, p),
+                        _ => Pixels::of(self.pixels(&self.frame_on(comp, first, on), comp, Channels::Rgb, w, h), w, h, Some(to)),
+                    };
+                    Arc::new(frame)
+                })
+            };
+            for k in run {
+                if !send(k, picture.clone()) {
+                    // The encoder's error is reported by the caller.
+                    return Ok(());
+                }
+            }
+            last = Some(Last { picture, key, frame: end });
+        }
+        *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = last;
+        Ok(())
     }
 
     /// Output frames `ks` as a movie encoder takes them: RGBA8, or `yuv` planes. `held` has the
@@ -2280,6 +2355,23 @@ mod tests {
             } else if cx.cpu_cap() != Some(1) {
                 assert!(depth > 1);
             }
+            // The first encoder handoff must happen with later maps still outstanding
+            // when there is room, including on a single render worker.
+            let held = Held::new();
+            let mut sent = Vec::new();
+            cx.send_planes(comp, &[6, 7, 8, 9], &held, (16, 8), Yuv420::default(), |k, px| {
+                if sent.is_empty() {
+                    assert_eq!(maps.busy.load(Ordering::Relaxed) > 0, depth > 1);
+                }
+                let Pixels::Yuv420(_, Frame420::Bits8(p)) = &*px else { panic!("wrong depth") };
+                assert_eq!(u64::from(p.y[0]), k);
+                sent.push(k);
+                true
+            })
+            .unwrap();
+            assert_eq!(sent, [6, 7, 8, 9]);
+            assert!(held.last_picture(9).is_some());
+            maps.high.store(0, Ordering::Relaxed);
         }
     }
 

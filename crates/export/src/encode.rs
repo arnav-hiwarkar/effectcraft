@@ -593,7 +593,10 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let first_end = batch.min(total);
     let mut repeats = Repeats { independent: brand == Brand::Mov, last: None };
     let mut first: Vec<Arc<Pixels>> = batch_frames((0..first_end).collect()).await;
-    let next_end = (first_end + batch).min(total);
+    // Once the GPU has won the probe, hand each completed map directly to the
+    // encoder. Other paths keep rendering one whole batch ahead.
+    let mut stream = yuv.filter(|_| channels == Channels::Rgb && job.stream_planes(beside, comp, (w, h)));
+    let next_end = (first_end + if stream.is_some() { 1 } else { batch }).min(total);
     let cap = encode_cap();
     let (pending, mut ready) = job
         .beside(beside, batch_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
@@ -733,6 +736,46 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let mut i = first_end;
     while i < total {
         let end = (i + batch).min(total);
+        if stream.is_some() && !job.stream_planes(beside, comp, (w, h)) {
+            // On device loss return to the CPU's parallel renderer. Only the first
+            // picture of this batch was prepared by the streaming producer.
+            stream = None;
+            ready.extend(batch_frames((i + 1..end).collect()).await);
+        }
+        if let Some(to) = stream {
+            // Carry the first picture into each batch so the encoder can start while
+            // the GPU fills the ring. Backpressure holds at most one picture in transit.
+            let first = std::mem::take(&mut ready);
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let held = &held;
+            let produce = async move {
+                let ks = (i + 1..end.saturating_add(1).min(total)).collect::<Vec<_>>();
+                job.send_planes(comp, &ks, held, (w, h), to, |k, picture| k == end || tx.send(picture).is_ok())
+            };
+            let (encoded, rendered) = job
+                .beside(beside, produce, || -> Result<u64> {
+                    let mut k = i;
+                    for px in first.into_iter().chain(rx) {
+                        let packets = job.timed(Stage::Encode, || encode_pixels(encoders[0].as_mut(), &px, k))?;
+                        job.timed(Stage::Write, || write_video(&mut mux, &packets))?;
+                        k += 1;
+                    }
+                    Ok(k)
+                })
+                .await?;
+            let written = encoded?;
+            rendered?;
+            if written != end {
+                return Err(enc("incomplete packed frame batch"));
+            }
+            if end < total {
+                ready.push(held.last_picture(end).ok_or_else(|| enc("missing next packed frame"))?);
+            }
+            audio_until(&mut mux, frame_end_time(end), &mut cursor)?;
+            st.advance(end - i)?;
+            i = end;
+            continue;
+        }
         let next_end = (end + batch).min(total);
         let frames = std::mem::take(&mut ready);
         let cap = encode_cap();
