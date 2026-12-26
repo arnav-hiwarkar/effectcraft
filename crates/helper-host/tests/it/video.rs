@@ -105,6 +105,7 @@ impl Fake {
             },
             ("too_large", 1) => return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::PacketTooLarge, message: "does not fit".into() }),
             ("device_lost", 1) => return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::DeviceLost, message: "gone".into() }),
+            ("holds_too_many", _) => return say(&VideoReply::EncodePackets { job, frame: Some(frame), packets: vec![] }),
             ("wrong_order", 0) => return say(&VideoReply::EncodePackets { job, frame: Some(5), packets: vec![] }),
             ("never_issued", 0) => return say(&VideoReply::EncodePackets { job: 9999, frame: Some(0), packets: vec![] }),
             ("slow", _) => std::thread::sleep(Duration::from_millis(100)),
@@ -163,7 +164,7 @@ impl Fake {
                 self.slots = open.slots;
                 self.held = None;
                 self.unsent = None;
-                say(&VideoReply::EncodeOpened { job: open.job, codec_config: "AQID".into(), delay: 1, reorder: Some(0) });
+                say(&VideoReply::EncodeOpened { job: open.job, codec_config: "AQID".into(), delay: 1, reorder: Some(0), hardware: false });
             }
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, planes.map(|p| p.offset)),
             VideoRequest::EncodeFlush { job, out } => self.flush(job, out),
@@ -399,7 +400,13 @@ pub fn run_checks(exe: &Path) -> bool {
         matches!(&hang, Some((VideoError::Helper(m), false)) if m.contains("did not answer")) && t0.elapsed() < Duration::from_secs(30),
         &hang,
     );
-    let breaks = [("wrong_order", "oldest unanswered"), ("oob_packet", "outside its"), ("never_issued", "never issued"), ("double_batch", "nobody asked for")];
+    let breaks = [
+        ("holds_too_many", "may wait"),
+        ("wrong_order", "oldest unanswered"),
+        ("oob_packet", "outside its"),
+        ("never_issued", "never issued"),
+        ("double_batch", "nobody asked for"),
+    ];
     for (scenario, why) in breaks {
         let r = failure(exe, scenario, 5_000);
         all &= check(&format!("video: {scenario} is a protocol break"), matches!(&r, Some((VideoError::Helper(m), false)) if m.contains(why)), &r);

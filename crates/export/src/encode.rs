@@ -147,10 +147,6 @@ pub(crate) trait VideoEncoder: Send {
     }
 }
 
-pub(crate) fn h264_keyint(rate: FrameRate) -> u32 {
-    (rate.as_f64() * 2.0).round().max(1.0) as u32
-}
-
 struct H264 {
     enc: craft_video::h264::Encoder,
     w: u32,
@@ -164,7 +160,7 @@ impl H264 {
         let mut cfg = craft_video::h264::EncoderConfig::new(w, h, rate.num as u32, rate.den as u32);
         cfg.format = craft_video::h264::PacketFormat::LengthPrefixed;
         cfg.aud = false;
-        cfg.keyint = h264_keyint(rate);
+        cfg.keyint = (rate.as_f64() * 2.0).round().max(1.0) as u32;
         let kbps = kbps.max(100);
         cfg.rate = craft_video::h264::RateControl::Vbr { target_kbps: kbps, max_kbps: kbps * 3 / 2 };
         cfg.color = craft_video::h264::ColorConfig { primaries: codes.primaries, transfer: codes.transfer, matrix: codes.matrix, full_range: false };

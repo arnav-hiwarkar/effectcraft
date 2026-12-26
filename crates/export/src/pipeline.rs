@@ -1451,7 +1451,7 @@ impl<'a> Cx<'a> {
 
     pub(crate) fn note_hardware(&self, encoder: Result<String, String>) {
         match &encoder {
-            Ok(d) => log::info!(target: "effectcraft_export", "{}: hardware encoder: {d}", self.job.options.label),
+            Ok(d) => log::info!(target: "effectcraft_export", "{}: {d}", self.job.options.label),
             Err(why) => log::warn!(target: "effectcraft_export", "{}: hardware encoding was not used: {why}", self.job.options.label),
         }
         let _ = self.hardware.set(encoder);
@@ -1472,7 +1472,7 @@ impl<'a> Cx<'a> {
         let mut file = if self.sink.is_some() {
             self.create(path)?
         } else {
-            match self.written().frame(path, self.job.options.strict_footage, data)? {
+            match self.written().frame(path, self.stages_replacements(), data)? {
                 Some(file) => file,
                 None => return Ok(data.len() as u64),
             }
@@ -1637,7 +1637,7 @@ pub(crate) fn describe_encoder(om: &OutputModule, hardware: Option<&Result<Strin
         _ => String::new(),
     };
     match hardware {
-        Some(Ok(encoder)) => format!("{label}{settings}, hardware encoder: {encoder}"),
+        Some(Ok(encoder)) => format!("{label}{settings}, {encoder}"),
         Some(Err(why)) => format!("{label}{settings}, built-in software encoder (hardware encoding was not used: {why})"),
         None => format!("{label}{settings}, built-in software encoder (not a hardware encoder)"),
     }

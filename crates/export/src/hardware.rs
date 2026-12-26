@@ -10,13 +10,13 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
-use craft_media::bitstream::{length_prefixed_nals, unescape_rbsp};
+use craft_media::bitstream::unescape_rbsp;
 use craft_media::isobmff::{AvcConfig, HevcConfig, HevcSps, SampleEntry};
 use effectcraft_project::render_queue::{CodecProfile, FieldRender, OutputFormat, RateControlMode};
 use effectcraft_raster::yuv::{Frame420, Yuv420};
 use effectcraft_time::FrameRate;
 
-use crate::encode::{Codes, Packet, VideoEncoder, h264_keyint, planes_mismatch, tag_nclx_limited};
+use crate::encode::{Codes, Packet, VideoEncoder, planes_mismatch, tag_nclx_limited};
 use crate::{Cx, ExportError, Result};
 
 /// The most frames an encoder may be apart from presentation order.
@@ -73,6 +73,8 @@ pub trait HardwareVideo: Send + Sync {
 pub trait HardwareJob: Send {
     /// For the render log, e.g. "VA-API (Intel Iris Xe Graphics), helper 0.1.0".
     fn description(&self) -> String;
+    /// Whether the encoder itself says that this job runs on video hardware.
+    fn on_hardware(&self) -> bool;
     /// The `avcC` or `hvcC` record.
     fn codec_config(&self) -> &[u8];
     /// How many frames early every sample's `dts` is, so that reordered frames still have
@@ -133,10 +135,8 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
     let (Ok(num), Ok(den)) = (u32::try_from(rate.num), u32::try_from(rate.den)) else {
         return Err("the frame rate is too large for hardware encoding".into());
     };
-    let (bitrate_kbps, keyint) = match codec {
-        HardwareCodec::H264 => (om.bitrate_kbps.max(100), h264_keyint(rate)),
-        HardwareCodec::Hevc => (om.bitrate_kbps.max(50), om.keyint(rate.as_f64())),
-    };
+    let bitrate_kbps = om.bitrate_kbps;
+    let keyint = om.keyint(rate.as_f64());
     let Codes { primaries, transfer, matrix } = codes;
     Ok(HardwareRequest { codec, width: w, height: h, rate: [num, den], bitrate_kbps, keyint, primaries, transfer, matrix })
 }
@@ -150,7 +150,8 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
     });
     match opened {
         Ok(hardware) => {
-            cx.note_hardware(Ok(hardware.job.description()));
+            let what = if hardware.job.on_hardware() { "hardware encoder" } else { "external encoder (it does not say that it is hardware)" };
+            cx.note_hardware(Ok(format!("{what}: {}", hardware.job.description())));
             Ok(Some(hardware))
         }
         Err(HardwareRefusal::Declined(why)) => {
@@ -170,7 +171,11 @@ pub(crate) struct Hardware<'a> {
 impl<'a> Hardware<'a> {
     fn new(mut job: Box<dyn HardwareJob + 'a>, r: &HardwareRequest, codes: Codes) -> std::result::Result<Hardware<'a>, String> {
         let reorder = job.reorder();
-        let entry = sample_entry(job.codec_config(), r).and_then(|e| if reorder > MAX_REORDER { Err(format!("it reorders {reorder} frames")) } else { Ok(e) });
+        let entry = sample_entry(job.codec_config(), r).and_then(|e| {
+            // (a sample's time offset is at most two such leads, and MP4 has 31 bits for it)
+            let lead = u64::from(reorder) * u64::from(r.rate[1]);
+            if reorder > MAX_REORDER || lead > i32::MAX as u64 / 2 { Err(format!("it reorders {reorder} frames")) } else { Ok(e) }
+        });
         let mut entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
@@ -237,6 +242,9 @@ fn sample_entry(config: &[u8], r: &HardwareRequest) -> std::result::Result<Sampl
             let ([sps], [_, ..], 4) = (&c.sps[..], &c.pps[..], c.length_size) else {
                 return Err("it needs one SPS, a PPS and 4-byte NAL lengths".into());
             };
+            if c.pps.iter().any(|n| n.len() < 2 || n[0] & 0x9f != 8) {
+                return Err("its PPS is not one".into());
+            }
             let nal = sps.split_first().filter(|(b, _)| **b & 0x1f == 7).map(|(_, rest)| unescape_rbsp(rest)).ok_or("its SPS is not one")?;
             let sps = craft_video::h264::decode::params::Sps::parse(&nal).map_err(|e| e.to_string())?;
             if sps.profile_idc != 100 || !sps.frame_mbs_only {
@@ -252,6 +260,9 @@ fn sample_entry(config: &[u8], r: &HardwareRequest) -> std::result::Result<Sampl
             let ([_, ..], [sps], [_, ..], 4) = (&vps[..], &sps[..], &pps[..], c.length_size) else {
                 return Err("it needs a VPS, one SPS, a PPS and 4-byte NAL lengths".into());
             };
+            if vps.iter().any(|n| n.len() < 3 || n[0] >> 1 != 32) || pps.iter().any(|n| n.len() < 3 || n[0] >> 1 != 34) {
+                return Err("its VPS or PPS is not one".into());
+            }
             let sps = HevcSps::parse(sps).map_err(|e| e.to_string())?;
             if sps.profile_idc != 1 || sps.tier {
                 return Err(format!("profile {} where Main (1), Main tier was asked for", sps.profile_idc));
@@ -262,7 +273,8 @@ fn sample_entry(config: &[u8], r: &HardwareRequest) -> std::result::Result<Sampl
     }
 }
 
-/// Checks a hardware encoder's samples: each is one whole picture, they are in decoding order a
+/// Checks a hardware encoder's samples as far as their structure shows it (only a decoder can tell
+/// whether the picture is right): each is one picture of whole NAL units, they are in decoding order a
 /// frame apart, and every submitted frame comes back exactly once.
 struct Samples {
     codec: HardwareCodec,
@@ -332,15 +344,28 @@ impl Samples {
     }
 }
 
-/// Whether `sample`, which must be one whole picture, is a clean start for decoding.
+/// The next NAL unit of `rest`: never more than one at a time, as nothing here is trusted.
+fn next_nal<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (len, tail) = rest.split_first_chunk::<4>()?;
+    let (nal, tail) = tail.split_at_checked(u32::from_be_bytes(*len) as usize)?;
+    *rest = tail;
+    Some(nal)
+}
+
+/// Whether `sample`, which must be one picture of whole NAL units, is a clean start for decoding.
 fn picture(codec: HardwareCodec, sample: &[u8]) -> std::result::Result<bool, String> {
-    let nals = length_prefixed_nals(sample, 4).map_err(|e| format!("its NAL units are broken ({e})"))?;
+    let mut rest = sample;
     let (mut starts, mut key, mut other) = (0, false, false);
-    for nal in nals {
+    while !rest.is_empty() {
+        let nal = next_nal(&mut rest).ok_or("its NAL units are broken")?;
         let header = if codec == HardwareCodec::H264 { 1 } else { 2 };
         let (Some(&first), Some(&slice)) = (nal.first(), nal.get(header)) else { return Err("it has an empty NAL unit".into()) };
         if first & 0x80 != 0 {
             return Err("it has a broken NAL unit".into());
+        }
+        // (HEVC: the one layer, and a temporal id that may exist)
+        if codec == HardwareCodec::Hevc && (first & 1 != 0 || nal[1] >> 3 != 0 || nal[1] & 7 == 0) {
+            return Err("it has a NAL unit of another layer".into());
         }
         let kind = if codec == HardwareCodec::H264 { first & 0x1f } else { first >> 1 & 0x3f };
         let vcl = match (codec, kind) {
@@ -348,6 +373,8 @@ fn picture(codec: HardwareCodec, sample: &[u8]) -> std::result::Result<bool, Str
             (HardwareCodec::H264, 1) | (HardwareCodec::Hevc, 0..=5) => Some(false),
             // (delimiters, filler and supplemental information)
             (HardwareCodec::H264, 6 | 9 | 12) | (HardwareCodec::Hevc, 35 | 38..=40) => None,
+            // (the end of a sequence, after its last picture)
+            (HardwareCodec::H264, 10 | 11) | (HardwareCodec::Hevc, 36 | 37) if starts > 0 => None,
             (HardwareCodec::H264, 7 | 8) | (HardwareCodec::Hevc, 32..=34) => return Err("it repeats parameter sets".into()),
             _ => return Err(format!("it has a NAL unit of type {kind}")),
         };
@@ -419,7 +446,9 @@ mod tests {
         for (codec, nals, key) in ok {
             assert_eq!(picture(codec, &sample(nals)), Ok(key), "{nals:x?}");
         }
-        let bad: [(HardwareCodec, &[&[u8]]); 9] = [
+        let bad: [(HardwareCodec, &[&[u8]]); 11] = [
+            (Hevc, &[&[0x26, 0, 0x80]]),
+            (Hevc, &[&[0x26, 9, 0x80]]),
             (H264, &[]),
             (H264, &[&[0x06, 5, 1]]),
             (H264, &[&[0x65, 0x80], &[0x41, 0x80]]),

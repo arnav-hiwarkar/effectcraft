@@ -101,7 +101,9 @@ mod helper {
                     let id = number(&request, "job")?;
                     match open(id, &request) {
                         Ok(new) => {
-                            say(&json!({"op": "encode.opened", "job": id, "codec_config": base64(&new.record), "delay": MAX_PENDING, "reorder": 0}))?;
+                            say(
+                                &json!({"op": "encode.opened", "job": id, "codec_config": base64(&new.record), "delay": MAX_PENDING, "reorder": 0, "hardware": new.encoder.uses_hardware()}),
+                            )?;
                             job = Some(new);
                         }
                         Err((code, message)) => say(&json!({"op": "error", "job": id, "code": code, "message": message}))?,

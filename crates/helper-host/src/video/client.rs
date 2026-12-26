@@ -116,6 +116,8 @@ pub struct Opened {
     pub delay: u32,
     /// How many frames early a packet's `dts` is.
     pub reorder: u32,
+    /// The helper's encoder API says this job runs on hardware.
+    pub hardware: bool,
 }
 
 /// One MP4 sample: length-prefixed NAL units.
@@ -153,6 +155,9 @@ struct JobState {
     flush: Region,
     sent: VecDeque<Instant>,
     packets: VecDeque<EncodedPacket>,
+    delay: u64,
+    /// Frames answered whose packets have not come.
+    held: u64,
 }
 
 pub struct VideoHelper<'a> {
@@ -308,9 +313,9 @@ impl<'a> VideoHelper<'a> {
         let job = msg.job;
         NEXT_JOB.fetch_max(self.jobs.next_id(), std::sync::atomic::Ordering::Relaxed);
         self.send(&VideoRequest::EncodeOpen(msg), self.start_wait())?;
-        let (config, delay, reorder) = loop {
+        let (config, delay, reorder, hardware) = loop {
             match self.receive(self.start_wait())? {
-                Some(Verdict::Opened { job: j, codec_config, delay, reorder }) if j == job => break (codec_config, delay, reorder),
+                Some(Verdict::Opened { job: j, codec_config, delay, reorder, hardware }) if j == job => break (codec_config, delay, reorder, hardware),
                 Some(other) => self.unexpected(job, other)?,
                 None => return Err(self.broke("the video helper did not answer encode.open in time".into())),
             }
@@ -326,12 +331,20 @@ impl<'a> VideoHelper<'a> {
             None => Err(over_budget()),
         };
         if let Err(e) = reserved {
-            self.cancel(job)?;
+            // (an export opens one job and has no time left to wait: its helper just ends)
+            if self.start_by.is_some() {
+                self.stop(false);
+            } else {
+                let _ = self.cancel(job);
+            }
             return Err(e);
         }
         self.start_by = None;
-        self.state.insert(job, JobState { width: p.width, height: p.height, slots, flush, sent: VecDeque::new(), packets: VecDeque::new() });
-        Ok(Opened { job, codec_config, delay, reorder })
+        self.state.insert(
+            job,
+            JobState { width: p.width, height: p.height, slots, flush, sent: VecDeque::new(), packets: VecDeque::new(), delay: u64::from(delay), held: 0 },
+        );
+        Ok(Opened { job, codec_config, delay, reorder, hardware })
     }
 
     /// Send one picture. Waits for a reply when the slot or byte limit is reached.
@@ -569,6 +582,13 @@ impl<'a> VideoHelper<'a> {
             taken.push(EncodedPacket { data, pts: p.pts, dts: p.dts, key: p.key });
         }
         if let Some(st) = self.state.get_mut(job) {
+            let due = st.held + u64::from(frame.is_some());
+            let left = due.checked_sub(taken.len() as u64).filter(|n| *n <= if frame.is_some() { st.delay } else { 0 });
+            let Some(left) = left else {
+                let why = format!("the video helper returned {} packets where {due} were due and at most {} may wait", taken.len(), st.delay);
+                return Err(self.broke(why));
+            };
+            st.held = left;
             st.packets.extend(taken);
             if frame.is_some() {
                 st.sent.pop_front();
@@ -627,6 +647,10 @@ impl<'a> VideoHelper<'a> {
     }
 
     fn broke(&mut self, why: String) -> VideoError {
+        // (what goes wrong once the user asked to stop is not the helper's fault)
+        if let Err(stopped) = self.check_stop() {
+            return stopped;
+        }
         self.stop(true);
         VideoError::Helper(why)
     }

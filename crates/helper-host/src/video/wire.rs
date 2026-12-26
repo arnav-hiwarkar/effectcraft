@@ -167,7 +167,8 @@ pub enum VideoReply {
     },
     /// `codec_config` is the base64 `avcC` (H.264) or `hvcC` (HEVC) record. `delay` is how many
     /// frames the encoder can hold back, `reorder` how many frames early a packet's `dts` is
-    /// (left out: the same as `delay`).
+    /// (left out: the same as `delay`). `hardware` is true only when the encoder's own API said so
+    /// for this job, not when a device was merely asked for.
     #[serde(rename = "encode.opened")]
     EncodeOpened {
         job: u64,
@@ -175,6 +176,8 @@ pub enum VideoReply {
         delay: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reorder: Option<u32>,
+        #[serde(default)]
+        hardware: bool,
     },
     /// `frame` is `null` for the batch that answers `encode.flush`.
     #[serde(rename = "encode.packets")]

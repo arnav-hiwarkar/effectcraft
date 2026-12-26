@@ -100,6 +100,9 @@ impl HardwareJob for Job<'_> {
     fn description(&self) -> String {
         self.description.clone()
     }
+    fn on_hardware(&self) -> bool {
+        self.opened.hardware
+    }
     fn codec_config(&self) -> &[u8] {
         &self.opened.codec_config
     }

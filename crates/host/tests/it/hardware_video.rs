@@ -27,6 +27,8 @@ use effectcraft_time::FrameRate;
 
 const SCENARIO: &str = "EC_STAND_IN";
 const ALONE: &str = "EC_ALONE";
+/// A file the stand-in writes its process id to once it hangs.
+const MARK: &str = "EC_STAND_IN_MARK";
 const FRAMES: u64 = 70;
 
 // --- the stand-in helper --------------------------------------------------------------------
@@ -47,7 +49,7 @@ fn stand_in() {
 
 enum Encoder {
     H264(h264::Encoder),
-    Hevc(hevc::Encoder),
+    Hevc(Box<hevc::Encoder>),
 }
 
 struct StandIn {
@@ -67,6 +69,10 @@ fn say(reply: &VideoReply) {
 }
 
 fn hang() {
+    // (the test may wait for this moment, and then for the end of this process)
+    if let Ok(mark) = std::env::var(MARK) {
+        std::fs::write(mark, std::process::id().to_string()).expect("mark the moment");
+    }
     std::thread::sleep(Duration::from_secs(3600));
 }
 
@@ -147,11 +153,17 @@ impl StandIn {
                 (c.format, c.aud, c.keyint) = (h264::PacketFormat::LengthPrefixed, false, open.keyint);
                 if self.is("no_key_frames") {
                     c.keyint = u32::MAX;
+                    c.scenecut = false;
+                }
+                // Drop a known packet even when the encoder normally emits groups of three.
+                let drop_packet = self.is("drops_one") || self.is("drops_the_last");
+                if drop_packet {
+                    c.bframes = 0;
                 }
                 c.rate = h264::RateControl::Vbr { target_kbps: open.bitrate_kbps, max_kbps: open.bitrate_kbps * 3 / 2 };
                 c.color = h264::ColorConfig { primaries: 1, transfer: 1, matrix: 1, full_range: false };
                 let e = h264::Encoder::new(c).expect("H.264 encoder");
-                (config, delay, reorder) = (e.avcc(), e.delay() as u32, u32::from(e.delay() > 0));
+                (config, delay, reorder) = (e.avcc(), if drop_packet { 1 } else { e.delay() as u32 }, u32::from(e.delay() > 0));
                 Encoder::H264(e)
             }
             Codec::Hevc => {
@@ -160,11 +172,11 @@ impl StandIn {
                 (c.colour_primaries, c.transfer_characteristics, c.matrix_coeffs) = (1, 1, 1);
                 let e = hevc::Encoder::new(c).expect("HEVC encoder");
                 (config, delay, reorder) = (e.hvcc(), 0, 0);
-                Encoder::Hevc(e)
+                Encoder::Hevc(Box::new(e))
             }
         };
         self.encoder = Some(encoder);
-        say(&VideoReply::EncodeOpened { job: open.job, codec_config: base64(&config), delay, reorder: Some(reorder) });
+        say(&VideoReply::EncodeOpened { job: open.job, codec_config: base64(&config), delay, reorder: Some(reorder), hardware: false });
         self.open = Some(open);
     }
 
@@ -219,9 +231,6 @@ impl StandIn {
         if let Some(Encoder::H264(e)) = self.encoder.as_mut() {
             self.ready.extend(e.flush());
         }
-        if self.is("drops_the_last") {
-            self.ready.pop();
-        }
         self.answer(job, None, out);
         say(&VideoReply::EncodeFlushed { job });
     }
@@ -231,12 +240,16 @@ impl StandIn {
         let mut ready = std::mem::take(&mut self.ready);
         if self.frame >= 40 {
             match self.scenario.as_str() {
-                "drops_one" if self.frame == 40 => ready.clear(),
-                "swapped_times" if self.frame == 40 => ready.iter_mut().for_each(|p| p.pts += 1),
+                "drops_one" if frame == Some(40) => ready.clear(),
+                "drops_the_last" if frame == Some(FRAMES - 1) => ready.clear(),
+                "swapped_times" => ready.iter_mut().for_each(|p| p.pts += 1),
                 "cut_sample" => ready.iter_mut().for_each(|p| p.data.truncate(p.data.len() - 1)),
                 "two_in_one" => ready.iter_mut().for_each(|p| p.data.extend(p.data.clone())),
                 _ => {}
             }
+        }
+        if self.is("filler") {
+            ready.iter_mut().for_each(|p| p.data.extend(FILLER));
         }
         if self.is("large") {
             // A filler NAL unit, which a decoder skips: 200 kB a frame.
@@ -281,9 +294,13 @@ fn alone(name: &str, kib: Option<u32>, test: impl FnOnce()) {
 }
 
 fn helper(scenario: &'static str) -> VideoHelperEncoder {
+    helper_marking(scenario, None)
+}
+
+fn helper_marking(scenario: &'static str, mark: Option<PathBuf>) -> VideoHelperEncoder {
     let mut e = VideoHelperEncoder::new(move || {
         let mut c = Command::new(std::env::current_exe().expect("this binary"));
-        c.args(["--exact", "hardware_video::stand_in", "--nocapture"]).env(SCENARIO, scenario);
+        c.args(["--exact", "hardware_video::stand_in", "--nocapture"]).env(SCENARIO, scenario).envs(mark.iter().map(|m| (MARK, m)));
         c
     });
     if scenario.starts_with("hang") {
@@ -361,6 +378,9 @@ fn software(om: &OutputModule, dir: &Path) -> Vec<u8> {
     bytes
 }
 
+/// A filler NAL unit no encoder here writes.
+const FILLER: &[u8] = b"\0\0\0\x0a\x0c\xff\xff\xff\xff\xff\xff\xff\xff\x80";
+
 const EARLIER: &[u8] = b"an earlier render";
 
 /// A folder with an earlier render at the output path.
@@ -389,9 +409,24 @@ fn a_movie_through_the_helper_is_the_software_movie_byte_for_byte() {
             let r = export(&HardwareExporter::new(helper("ok")), &module(format), &path, None, &mut |_| true).expect("export");
             assert_eq!(r.frames, FRAMES);
             let encoder = r.timing.expect("timing").encoder;
-            assert!(encoder.contains("hardware encoder: stand-in, not hardware") && encoder.contains("helper 0.0.1"), "{encoder}");
+            assert!(
+                encoder.contains("external encoder (it does not say that it is hardware): stand-in, not hardware")
+                    && !encoder.contains("hardware encoder:")
+                    && encoder.contains("helper 0.0.1"),
+                "{encoder}"
+            );
             assert!(std::fs::read(&path).expect("the movie") == want, "{format:?} differs from the software movie");
         }
+    });
+}
+
+#[test]
+fn the_movie_holds_the_helpers_own_packets() {
+    alone("the_movie_holds_the_helpers_own_packets", None, || {
+        let (_dir, path) = earlier();
+        export(&HardwareExporter::new(helper("filler")), &module(OutputFormat::H264), &path, None, &mut |_| true).expect("export");
+        let movie = std::fs::read(&path).expect("the movie");
+        assert_eq!(movie.windows(FILLER.len()).filter(|w| *w == FILLER).count() as u64, FRAMES);
     });
 }
 
@@ -438,7 +473,7 @@ fn after_the_first_frame_every_failure_ends_the_export_and_keeps_the_earlier_ren
             ("crash_at_flush", "stopped"),
             ("hang_at_flush", "in time"),
             ("drops_one", "decoding time"),
-            ("drops_the_last", "gave back 69 samples"),
+            ("drops_the_last", "were due"),
             ("swapped_times", "no frame is due"),
             ("cut_sample", "NAL units are broken"),
             ("two_in_one", "holds 2 pictures"),
@@ -462,11 +497,24 @@ fn after_the_first_frame_every_failure_ends_the_export_and_keeps_the_earlier_ren
 }
 
 #[test]
+fn cancelling_a_fallback_sequence_preserves_existing_frames() {
+    let dir = tempfile::tempdir().expect("output folder");
+    let path = dir.path().join("frames_[#####].png");
+    let earlier = dir.path().join("frames_00000.png");
+    std::fs::write(&earlier, EARLIER).expect("earlier frame");
+    let om = module(OutputFormat::PngSequence);
+    let r = export(&HardwareExporter::new(helper("ok")), &om, &path, None, &mut |done| done < 20);
+    assert_eq!(r.map(|r| r.path), Err(CANCELLED.to_string()));
+    only_the_earlier_render(dir.path(), &earlier, "cancelled sequence");
+}
+
+#[test]
 fn stopping_the_export_ends_the_helper_at_once_even_when_it_hangs() {
     alone("stopping_the_export_ends_the_helper_at_once_even_when_it_hangs", None, || {
         for scenario in ["hang_at_start", "hang_at_open", "hang_at_frame", "hang_at_flush", "ok"] {
             let (dir, path) = earlier();
-            let mut encoder = helper(scenario);
+            let mark = dir.path().join("mark.log");
+            let mut encoder = helper_marking(scenario, Some(mark.clone()));
             encoder.options.frame_timeout = Duration::from_secs(600);
             encoder.options.load_timeout = Duration::from_secs(600);
             encoder.start_timeout = Duration::from_secs(600);
@@ -474,14 +522,20 @@ fn stopping_the_export_ends_the_helper_at_once_even_when_it_hangs() {
             let started = Instant::now();
             let r = std::thread::scope(|s| {
                 s.spawn(|| {
-                    std::thread::sleep(Duration::from_secs(4));
-                    stop.store(true, Ordering::Relaxed);
+                    while scenario != "ok" && !std::fs::read(&mark).is_ok_and(|pid| !pid.is_empty()) && started.elapsed() < Duration::from_secs(60) {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    stop.store(scenario != "ok", Ordering::Relaxed);
                 });
                 // (the healthy helper is stopped by the progress callback, as a cancel button does)
                 export(&HardwareExporter::new(encoder), &module(OutputFormat::H264), &path, Some(&stop), &mut |done| scenario != "ok" || done < 20)
             });
             assert_eq!(r.map(|r| r.path), Err(CANCELLED.to_string()), "{scenario}");
             assert!(started.elapsed() < Duration::from_secs(60), "{scenario}");
+            if scenario != "ok" {
+                let pid = std::fs::read_to_string(&mark).expect("the helper got as far as it should");
+                assert!(!cfg!(target_os = "linux") || !Path::new("/proc").join(pid).exists(), "{scenario}: the helper still runs");
+            }
             only_the_earlier_render(dir.path(), &path, scenario);
         }
         assert!(!effectcraft_helper_host::blocklist::is_blocked("effectcraft-helper-video"), "a stop is not the helper's fault");
