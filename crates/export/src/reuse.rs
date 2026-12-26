@@ -1,5 +1,5 @@
-//! A single export may reuse compression after comparing every final RGBA byte.
-//! Dimensions and output settings are constant for the lifetime of the slot.
+//! Within one export, reuse compression for a known hold or after comparing every final
+//! RGBA byte. Dimensions and output settings are constant for the lifetime of the slot.
 
 use std::sync::Arc;
 
@@ -17,6 +17,18 @@ pub static REUSE_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 /// any staged replacement, so other caches can give way as they grow.
 struct Reservation(usize);
 
+impl Reservation {
+    fn admit(bytes: usize, budget: Option<usize>) -> Option<Arc<dyn MemoryHolder>> {
+        if budget.is_some_and(|limit| bytes > limit) {
+            return None;
+        }
+        let accountant = Accountant::global();
+        let reservation: Arc<dyn MemoryHolder> = Arc::new(Self(bytes));
+        accountant.register(&reservation);
+        (accountant.total() <= accountant.budget()).then_some(reservation)
+    }
+}
+
 impl MemoryHolder for Reservation {
     fn name(&self) -> &'static str {
         "Export frame reuse"
@@ -32,6 +44,39 @@ impl MemoryHolder for Reservation {
 
     fn drop_oldest(&self) -> usize {
         0
+    }
+}
+
+/// The encoded last run of a sequence. A hold seen only across single-frame batches
+/// must give up its bytes before any other picture is drawn.
+///
+/// For a known hold of N pictures from frame zero in one-frame batches, a successful
+/// seed changes N PNG compressions to one. All N files are still placed and written.
+/// Later holds need two matching keys before seeding to avoid retaining each moving
+/// picture. These are operation counts only. Disk bandwidth can still dominate.
+/// The extra reservation applies only to native disk PNGs outside persistent reuse.
+pub(crate) struct HeldFile {
+    key: u64,
+    pub data: Vec<u8>,
+    single: Option<Arc<dyn MemoryHolder>>,
+}
+
+impl HeldFile {
+    pub fn new(key: u64, data: Vec<u8>, singleton: bool, cx: &Cx) -> Option<Self> {
+        let single = if singleton {
+            let bytes = data.capacity();
+            if !cx.sound() || bytes > PAIR_BYTES || cx.free_memory().is_some_and(|free| bytes as u64 > free / 2) {
+                return None;
+            }
+            Some(Reservation::admit(bytes, cx.options.cache_budget)?)
+        } else {
+            None
+        };
+        Some(Self { key, data, single })
+    }
+
+    pub fn continues(&self, first: Option<u64>, singleton: Option<u64>) -> bool {
+        first == Some(self.key) && (self.single.is_none() || singleton == first)
     }
 }
 
@@ -58,16 +103,10 @@ impl<T> Reuse<T> {
             || total <= batch
             || u64::from(w) * u64::from(h) > 2_097_152
             || cx.choice()?.renderer != JobRenderer::Cpu
-            || cx.options.cache_budget.is_some_and(|budget| budget < bytes)
         {
             return None;
         }
-        let accountant = Accountant::global();
-        let reservation: Arc<dyn MemoryHolder> = Arc::new(Reservation(bytes));
-        accountant.register(&reservation);
-        if accountant.total() > accountant.budget() {
-            return None;
-        }
+        let reservation = Reservation::admit(bytes, cx.options.cache_budget)?;
         Some(Self { reservation, previous: None, missed: false })
     }
 
@@ -98,6 +137,34 @@ impl<T> Reuse<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_single_png_only_continues_on_an_eligible_match_and_charges_capacity() {
+        use crate::{Job, JobOptions, OutputModule, Project, RenderSettings};
+        let mut job = Job {
+            project: &Project::default(),
+            comp: effectcraft_project::ItemId(0),
+            settings: &RenderSettings::default(),
+            footage: &effectcraft_render::NoFootage,
+            output: &OutputModule::for_format(OutputFormat::PngSequence),
+            expr: None,
+            accel: None,
+            nested_switches: true,
+            path: "test.png",
+            sink: None,
+            options: JobOptions { strict_footage: true, cache_budget: Some(128), ..Default::default() },
+        };
+        let mut data = Vec::with_capacity(64);
+        data.push(1);
+        let file = HeldFile::new(5, data, true, &Cx::new(&job)).unwrap();
+        assert!(file.continues(Some(5), Some(5)));
+        assert!(!file.continues(Some(6), Some(6)));
+        assert!(!file.continues(None, None));
+        assert!(!file.continues(Some(5), None));
+        job.options.cache_budget = Some(file.data.len());
+        assert!(HeldFile::new(5, file.data, true, &Cx::new(&job)).is_none());
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

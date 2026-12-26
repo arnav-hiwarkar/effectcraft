@@ -476,7 +476,8 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     // All frames in a batch borrow the same previous PNG. Budget a second
     // pair until every write has succeeded and the replacement can take over.
     let mut reuse = reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames);
-    let mut held: Option<(u64, Vec<u8>)> = None;
+    let mut held: Option<reuse::HeldFile> = None;
+    let mut previous_single = None;
     let stream = kept::Stream::new(cx, comp, kept::StreamPlan::independent(st.total), String::new);
     let earlier: std::collections::HashMap<u64, kept::Piece> =
         stream.iter().flat_map(|s| s.pieces()).filter(|p| matches!(p, kept::Piece::Kept { .. })).map(|p| (p.range().start, p)).collect();
@@ -530,20 +531,39 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
             }
             run.iter().map(|k| cx.write_frame(&cx.place(&sequence_path(cx.path, f0 + *k as i64), data.len() as u64), data)).sum()
         };
-        let going_on = held.take().filter(|(key, _)| runs.first().is_some_and(|(k, _)| *k == Some(*key)));
-        if let (Some((_, data)), Some((_, run))) = (&going_on, runs.first()) {
-            bytes += cx.timed(pipeline::Stage::Render, || write_all(run, data))?;
+        let first = runs.first().and_then(|(key, _)| *key);
+        // A known key already requires strict footage, a settled renderer and no per-frame
+        // log. A skipped singleton has no first key. Leave disk-cache read provenance alone.
+        let single = first.filter(|_| {
+            end == i + 1
+                && fmt == OutputFormat::PngSequence
+                && !cfg!(target_arch = "wasm32")
+                && cx.sink.is_none()
+                && cx.options.kept.is_none()
+                && reuse.is_none()
+                && !cx.deferred()
+                && cx.sound()
+                && cx.choice().is_some_and(|c| c.renderer == JobRenderer::Cpu || cx.accel.is_some_and(|a| a.available()))
+        });
+        // Try the first picture once. After a miss, wait for evidence of a hold before
+        // keeping another file. Never look ahead of the next progress callback.
+        let seed = single.is_some() && end < st.total && (i == 0 || single == previous_single);
+        previous_single = single;
+        let going_on = held.take().filter(|file| file.continues(first, single));
+        if let (Some(file), Some((_, run))) = (&going_on, runs.first()) {
+            bytes += cx.timed(pipeline::Stage::Render, || write_all(run, &file.data))?;
         }
         let runs = &runs[usize::from(going_on.is_some())..];
         let run_of = |k: u64| runs.iter().find(|(_, run)| run.first() == Some(&k)).map_or(&[] as &[u64], |(_, run)| run);
         // The bytes of a last run long enough to go on in the next batch.
         let kept = std::sync::OnceLock::new();
-        let last_run = runs.last().filter(|(_, run)| run.len() > 1).and_then(|(key, run)| Some(((*key)?, *run.first()?)));
+        let last_run = runs.last().filter(|(_, run)| run.len() > 1 || seed).and_then(|(key, run)| Some(((*key)?, *run.first()?)));
         let keep = |k: u64, data: Vec<u8>| {
             if let Some((key, first)) = last_run
                 && first == k
+                && let Some(file) = reuse::HeldFile::new(key, data, seed, cx)
             {
-                let _ = kept.set((key, data));
+                let _ = kept.set(file);
             }
         };
         let ks: Vec<u64> = runs.iter().filter_map(|(_, run)| run.first().copied()).collect();
