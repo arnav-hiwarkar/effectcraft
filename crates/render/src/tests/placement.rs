@@ -543,3 +543,51 @@ fn echoes_of_a_mostly_empty_precomp_match_and_take_less_memory() {
     assert!(worst <= 1e-4, "{worst}");
     assert!(some < all, "{some} of {all} bytes");
 }
+
+/// Only the interior Echo time remaps to a fractional source frame. Its
+/// two neighbours occupy opposite sides of the picture. Seek out and back
+/// with the same job cache so stale bounds lose a visible contribution.
+#[test]
+fn remapped_echo_keeps_both_frame_mix_neighbours_across_seeks() {
+    let (mut p, cid, comp) = setup();
+    let at = |n| FrameRate::FPS_30.tick_of(n);
+    let mut inner = comp.clone();
+    let mut dot = solid(&mut p, &inner, [0.6, 0.3, 0.2], 10, 10);
+    dot.props.prop_mut("transform/position").unwrap().keys = [(0, 20.0, 20.0), (1, 90.0, 82.0), (2, 184.0, 16.0)]
+        .into_iter()
+        .map(|(frame, x, y)| Keyframe::new(at(frame), Value::Vec3([x, y, 0.0])).hold())
+        .collect();
+    inner.layers.push(dot);
+    let item = p.add_item("Inner", Label::Red, None, ItemKind::Comp(inner.into()));
+    let mut pre = build::layer(&mut p, &comp, "Remapped", LayerSource::Comp { item }, (200, 100), None);
+    pre.switches.frame_blend = effectcraft_project::FrameBlend::FrameMix;
+    let mut remap = Ids(&mut p.next_id).prop("timeRemap", "Time Remap", Value::Scalar(0.0));
+    remap.keys = [(0, 0.0), (10, 1.5), (11, 0.0)]
+        .into_iter()
+        .map(|(n, source)| Keyframe::new(at(n), Value::Scalar(source / 30.0)).hold())
+        .collect();
+    pre.props.children.push(remap.into());
+    add_effect_200(&mut p, &mut pre, "ec.time.echo", &[("numberOfEchoes", Value::Scalar(2.0))]);
+    let mut whole = pre.clone();
+    add_effect_200(&mut p, &mut whole, "ec.color.brightnesscontrast", &[]);
+    let outer = p.comp_mut(cid).unwrap();
+    outer.enable_frame_blending = true;
+    outer.layers.push(pre);
+    let mut reference = p.clone();
+    reference.comp_mut(cid).unwrap().layers[0] = whole;
+    let cache = crate::LayerCache::default();
+    let mut renderer = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    renderer.cache = Some(&cache);
+    renderer.job = Some(1);
+    for n in [13, 11, 9, 12, 13, 11] {
+        let actual = renderer.comp_frame(cid, at(n));
+        let expected = Renderer::new(&reference, &NoFootage, RenderOpts::default()).comp_frame(cid, at(n));
+        let worst = actual.data.iter().flatten().zip(expected.data.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(worst <= 1e-5, "frame {n}, difference {worst}");
+        for (x, y) in [(90, 82), (184, 16)] {
+            let alpha = actual.get(x, y)[3];
+            let want = if (10..=12).contains(&n) { 0.5 } else { 0.0 };
+            assert!((alpha - want).abs() < 1e-5, "frame {n} at {x},{y}: {alpha}");
+        }
+    }
+}

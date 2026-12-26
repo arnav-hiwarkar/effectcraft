@@ -185,6 +185,26 @@ fn pixel_motion_beats_frame_mix_on_moving_footage() {
 }
 
 #[test]
+fn precomp_mix_keeps_the_second_frames_new_bounds_and_hidden_colour() {
+    let mut a = Image::new(389, 193);
+    let mut b = a.clone();
+    a.set(129, 129, [0.3, 0.2, 0.4, 0.7]);
+    a.set(134, 130, [0.0, 0.0, 0.8, 0.8]);
+    b.set(129, 129, [0.1, 0.3, 1.1, 0.6]);
+    b.set(0, 0, [1.0, 0.0, 0.0, 0.0]);
+    b.set(388, 192, [0.0, 0.3, 0.0, 0.5]);
+    b.set(9, 129, [0.2; 4]);
+    for weight in [0.25, 0.73, 1.0] {
+        let expected = effectcraft_raster::flow::mix(&a, &b, weight);
+        for compact in [false, true] {
+            let actual = crate::frames::mix_precomp(a.clone(), || b.clone(), weight, 0.5, compact);
+            assert_eq!(actual.img.data, expected.data);
+            assert_eq!(actual.offset, [0.0; 2]);
+        }
+    }
+}
+
+#[test]
 fn time_stretched_precomp_frame_mixes() {
     // Inner comp: a white solid moving 10 px per frame from x = 10. The precomp is stretched to
     // 200%, so odd outer frames fall halfway between inner frames.

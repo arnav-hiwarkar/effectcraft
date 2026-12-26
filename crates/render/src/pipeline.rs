@@ -1733,7 +1733,11 @@ impl<'a> Renderer<'a> {
             let (i, w) = frame_position(lt, nc.frame_rate);
             if w > 1e-6 {
                 let a = sub.comp_frame(item, nc.frame_rate.tick_of(i));
-                let b = sub.comp_frame(item, nc.frame_rate.tick_of(i + 1));
+                let next = || sub.comp_frame(item, nc.frame_rate.tick_of(i + 1));
+                if mode == FrameBlend::FrameMix {
+                    return Some(super::frames::mix_precomp(a, next, w as f32, bs, self.compacts(ctx, layer)));
+                }
+                let b = next();
                 return Some(Buf { img: blend_frames(mode, &a, &b, w as f32), offset: [0.0; 2], scale: bs });
             }
         }

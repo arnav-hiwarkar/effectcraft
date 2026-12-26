@@ -1,6 +1,6 @@
 use super::footage::NoFootage;
 use super::opts::RenderOpts;
-use super::{Arc, EvalCtx, Footage, FrameBlend, FrameRate, Image, ItemId, Layer, LayerSource, Project, Renderer, TICKS_PER_SECOND, Tick, shapes, text};
+use super::{Arc, Buf, EvalCtx, Footage, FrameBlend, FrameRate, Image, ItemId, Layer, LayerSource, Project, Renderer, TICKS_PER_SECOND, Tick, shapes, text};
 use rayon::prelude::*;
 
 /// The layer's frame blending mode, if the comp's Enable Frame Blending switch is on.
@@ -191,6 +191,49 @@ pub fn blend_frames(mode: FrameBlend, a: &Image, b: &Image, w: f32) -> Image {
         FrameBlend::PixelMotion => effectcraft_raster::flow::interpolate(a, b, w),
         _ => effectcraft_raster::flow::mix(a, b, w),
     }
+}
+
+/// Mix two rendered precomp frames in the second allocation. Temporal
+/// effects can release the first canvas before drawing the next frame.
+/// The second frame stays full size until both contributions have landed.
+pub(crate) fn mix_precomp(first: Image, next: impl FnOnce() -> Image, weight: f32, scale: f64, compact: bool) -> Buf {
+    let size = (first.width, first.height);
+    let mut a = Buf { img: first, scale, offset: [0.0; 2] };
+    if compact {
+        a.trim();
+    }
+    let mut b = Buf { img: next(), scale, offset: [0.0; 2] };
+    if size != (b.img.width, b.img.height) {
+        return if weight < 0.5 { a } else { b };
+    }
+    let (left, top) = (-a.offset[0] as usize, -a.offset[1] as usize);
+    let width = a.img.width as usize;
+    b.img.rows_mut().for_each(|(y, row)| {
+        let (x, src) = if y >= top && y - top < a.img.height as usize {
+            let start = (y - top) * width;
+            (left, &a.img.data[start..start + width])
+        } else {
+            (0, &[][..])
+        };
+        let (before, rest) = row.split_at_mut(x);
+        let (overlap, after) = rest.split_at_mut(src.len());
+        let mix = |dst: &mut [f32; 4], p: [f32; 4]| {
+            for c in 0..4 {
+                dst[c] = p[c] + (dst[c] - p[c]) * weight;
+            }
+        };
+        for (dst, &p) in overlap.iter_mut().zip(src) {
+            mix(dst, p);
+        }
+        // A time jump may reveal new content anywhere outside A, including
+        // colour with zero alpha. Never infer B's support from A's bounds.
+        for dst in before.iter_mut().chain(after) {
+            if *dst != [0.0; 4] {
+                mix(dst, [0.0; 4]);
+            }
+        }
+    });
+    b
 }
 
 /// Convenience: render one frame of a comp with no footage source.
