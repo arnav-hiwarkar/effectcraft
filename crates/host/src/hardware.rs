@@ -162,6 +162,7 @@ impl VideoAdapter {
             "svt-shm-p4",
             "svt-shm-p6",
             "svt-shm-p8",
+            "svt-shm-p8-hold",
             "svt-shm-p10",
         ]
         .iter()
@@ -400,7 +401,8 @@ impl HardwareVideo for VideoHelperEncoder {
 }
 
 #[derive(Clone, Copy)]
-struct SceneHints {
+struct SceneHints<'a> {
+    one_picture: &'a dyn Fn(Duration) -> bool,
     nvenc: nvenc::Scene,
     #[cfg(target_os = "linux")]
     graphics: bool,
@@ -451,6 +453,12 @@ impl VideoHelperEncoder {
                 break;
             }
             let by = now + budget;
+            let hints = SceneHints {
+                nvenc: scene,
+                one_picture,
+                #[cfg(target_os = "linux")]
+                graphics: _graphics,
+            };
             if adapter.movie_hold {
                 let vaapi = adapter.provider == Some(VideoProvider::Vaapi);
                 let api = if vaapi { "VAAPI" } else { "MF" };
@@ -463,7 +471,7 @@ impl VideoHelperEncoder {
                     declined.push(format!("{api} hold requires 2 to 600 supported H.264 or HEVC bitrate frames"));
                     continue;
                 }
-                if !one_picture(by.saturating_duration_since(Instant::now())) {
+                if !(hints.one_picture)(by.saturating_duration_since(Instant::now())) {
                     declined.push(format!("{api} hold could not establish one static CPU picture"));
                     continue;
                 }
@@ -474,11 +482,6 @@ impl VideoHelperEncoder {
                 }
             }
             let earlier = if declined.is_empty() { String::new() } else { format!(", earlier attempts declined ({})", declined.join(", ")) };
-            let hints = SceneHints {
-                nvenc: scene,
-                #[cfg(target_os = "linux")]
-                graphics: _graphics,
-            };
             let result = self.try_any(adapter, r, by, stop, &earlier, hints);
             running(stop)?;
             match result {
@@ -502,11 +505,11 @@ impl VideoHelperEncoder {
         by: Instant,
         stop: Option<&'a AtomicBool>,
         earlier: &str,
-        hints: SceneHints,
+        hints: SceneHints<'_>,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         #[cfg(target_os = "linux")]
         if let Some(software) = &adapter.software {
-            return software.open(r, by, stop, earlier, hints.graphics);
+            return software.open(r, by, stop, earlier, hints.graphics, hints.one_picture);
         }
         let selection = if adapter.nvenc_auto { Some(hints.nvenc.select(r)?) } else { None };
         let mut job = self.try_adapter(adapter, r, by, stop, selection)?;
