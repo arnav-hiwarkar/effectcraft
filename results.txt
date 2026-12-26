@@ -1,0 +1,85 @@
+movinglong 0 
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+queue png 1  bool|{preset?, width?, height?, lockAspect?, quality?: low|high}, resizeWidth?, resizeHeight?, postRenderAction?: none|import|importAndReplace|setProxy, includeProjectLink?: bool, audio?: auto|on|off, sampleRate?, audioChannels?: mono|stereo, audioFormat?: 16|24|32, loop?: bool, output?}) (step 1) 
+queue tiff 1  bool|{preset?, width?, height?, lockAspect?, quality?: low|high}, resizeWidth?, resizeHeight?, postRenderAction?: none|import|importAndReplace|setProxy, includeProjectLink?: bool, audio?: auto|on|off, sampleRate?, audioChannels?: mono|stereo, audioFormat?: 16|24|32, loop?: bool, output?}) (step 1) 
+all    cards   png              wall    0.52 user    1.57 rss    227MB n90 16.16MB d4546ee3e2 | 
+tails  cards   png              wall    0.52 user    1.36 rss    211MB n90 28.53MB f35c36345b | 
+all    cards   jpeg             wall    1.72 user    6.24 rss    223MB n90 15.08MB bf80ed6455 | 
+tails  cards   jpeg             wall    0.62 user    1.92 rss    204MB n90 15.09MB b5eb02df48 | 
+all    cards   tiff             wall    0.52 user    1.50 rss    249MB n90 559.90MB fd89dbef15 | 
+tails  cards   tiff             wall    0.52 user    1.52 rss    225MB n90 559.90MB fd89dbef15 | 
+all    cards   tga              wall    0.52 user    1.59 rss    239MB n90 559.87MB c1a51b8fa7 | 
+tails  cards   tga              wall    0.52 user    1.56 rss    229MB n90 559.87MB c1a51b8fa7 | 
+all    cards   png-alpha        wall    0.52 user    1.28 rss    247MB n90 1.16MB 3aba2236f1 | 
+tails  cards   png-alpha        wall    0.42 user    1.10 rss    213MB n90 1.23MB 0bb908fa05 | 
+all    cards   png-premul       wall    0.00 user    0.00 rss     28MB n0 0.00MB e3b0c44298 | b'effectcraft-cli render: cannot read /home/runner/work/effectcraft/effectcraft/b/png.ecproj: No such file or directory (os error 2)\n'
+tails  cards   png-premul       wall    0.00 user    0.00 rss     28MB n0 0.00MB e3b0c44298 | b'effectcraft-cli render: cannot read /home/runner/work/effectcraft/effectcraft/b/png.ecproj: No such file or directory (os error 2)\n'
+all    cards   tiff-premul      wall    0.00 user    0.00 rss     28MB n0 0.00MB e3b0c44298 | b'effectcraft-cli render: cannot read /home/runner/work/effectcraft/effectcraft/b/tiff.ecproj: No such file or directory (os error 2)\n'
+tails  cards   tiff-premul      wall    0.00 user    0.00 rss     28MB n0 0.00MB e3b0c44298 | b'effectcraft-cli render: cannot read /home/runner/work/effectcraft/effectcraft/b/tiff.ecproj: No such file or directory (os error 2)\n'
+all    cards   prores-proxy     wall    6.74 user   20.57 rss    410MB n1 16.89MB 64b5a6601c | 
+tails  cards   prores-proxy     wall    1.62 user    5.90 rss    317MB n1 16.89MB 64b5a6601c | 
+all    cards   prores-lt        wall    1.83 user    7.05 rss    392MB n1 36.65MB f4754b7b23 | 
+tails  cards   prores-lt        wall    1.03 user    3.37 rss    315MB n1 36.65MB f4754b7b23 | 
+all    cards   prores-standard  wall    1.84 user    7.03 rss    399MB n1 36.65MB 80cacbb796 | 
+tails  cards   prores-standard  wall    1.02 user    3.36 rss    304MB n1 36.65MB 80cacbb796 | 
+all    cards   prores-hq        wall    1.93 user    7.05 rss    397MB n1 36.65MB 213b7095e2 | 
+tails  cards   prores-hq        wall    1.22 user    3.38 rss    312MB n1 36.65MB 213b7095e2 | 
+all    cards   prores-4444      wall    3.84 user   10.82 rss    459MB n1 46.11MB 4432d82733 | 
+tails  cards   prores-4444      wall    1.53 user    4.83 rss    329MB n1 46.11MB 4432d82733 | 
+tails  cards   png              wall    0.52 user    1.37 rss    214MB n90 28.53MB f35c36345b | 
+all    cards   png              wall    0.52 user    1.57 rss    225MB n90 16.16MB d4546ee3e2 | 
+tails  cards   jpeg             wall    0.62 user    1.96 rss    206MB n90 15.09MB b5eb02df48 | 
+all    cards   jpeg             wall    1.72 user    6.27 rss    237MB n90 15.08MB bf80ed6455 | 
+tails  cards   tiff             wall    0.52 user    1.53 rss    223MB n90 559.90MB fd89dbef15 | 
+all    cards   tiff             wall    0.52 user    1.51 rss    249MB n90 559.90MB fd89dbef15 | 
+tails  cards   tga              wall    0.52 user    1.62 rss    240MB n90 559.87MB c1a51b8fa7 | 
+all    cards   tga              wall    0.52 user    1.60 rss    243MB n90 559.87MB c1a51b8fa7 | 
+tails  cards   png-alpha        wall    0.42 user    1.10 rss    205MB n90 1.23MB 0bb908fa05 | 
+all    cards   png-alpha        wall    0.52 user    1.29 rss    250MB n90 1.16MB 3aba2236f1 | 
+tails  cards   png-premul       wall    0.00 user    0.00 rss    104MB n0 0.00MB e3b0c44298 | b'effectcraft-cli render: cannot read /home/runner/work/effectcraft/effectcraft/b/png.ecproj: No such file or directory (os error 2)\n'
+all    cards   png-premul       wall    0.00 user    0.00 rss    104MB n0 0.00MB e3b0c44298 | b'effectcraft-cli render: cannot read /home/runner/work/effectcraft/effectcraft/b/png.ecproj: No such file or directory (os error 2)\n'
+tails  cards   tiff-premul      wall    0.00 user    0.00 rss    104MB n0 0.00MB e3b0c44298 | b'effectcraft-cli render: cannot read /home/runner/work/effectcraft/effectcraft/b/tiff.ecproj: No such file or directory (os error 2)\n'
+all    cards   tiff-premul      wall    0.00 user    0.00 rss    104MB n0 0.00MB e3b0c44298 | b'effectcraft-cli render: cannot read /home/runner/work/effectcraft/effectcraft/b/tiff.ecproj: No such file or directory (os error 2)\n'
+tails  cards   prores-proxy     wall    1.62 user    5.92 rss    323MB n1 16.89MB 64b5a6601c | 
+all    cards   prores-proxy     wall    5.33 user   20.86 rss    390MB n1 16.89MB 64b5a6601c | 
+tails  cards   prores-lt        wall    1.02 user    3.44 rss    313MB n1 36.65MB f4754b7b23 | 
+all    cards   prores-lt        wall    1.93 user    7.05 rss    410MB n1 36.65MB f4754b7b23 | 
+tails  cards   prores-standard  wall    1.02 user    3.41 rss    314MB n1 36.65MB 80cacbb796 | 
+all    cards   prores-standard  wall    1.83 user    7.05 rss    391MB n1 36.65MB 80cacbb796 | 
+tails  cards   prores-hq        wall    1.02 user    3.38 rss    305MB n1 36.65MB 213b7095e2 | 
+all    cards   prores-hq        wall    1.83 user    7.08 rss    419MB n1 36.65MB 213b7095e2 | 
+tails  cards   prores-4444      wall    1.43 user    4.89 rss    330MB n1 46.11MB 4432d82733 | 
+all    cards   prores-4444      wall    2.93 user   11.00 rss    430MB n1 46.11MB 4432d82733 | 
+all    cards   png              wall    0.52 user    1.57 rss    223MB n90 16.16MB d4546ee3e2 | 
+tails  cards   png              wall    0.52 user    1.38 rss    213MB n90 28.53MB f35c36345b | 
+all    cards   jpeg             wall    1.72 user    6.29 rss    218MB n90 15.08MB bf80ed6455 | 
+tails  cards   jpeg             wall    0.62 user    1.99 rss    203MB n90 15.09MB b5eb02df48 | 
+all    cards   tiff             wall    0.52 user    1.53 rss    251MB n90 559.90MB fd89dbef15 | 
+tails  cards   tiff             wall    0.52 user    1.50 rss    223MB n90 559.90MB fd89dbef15 | 
+all    cards   tga              wall    0.52 user    1.60 rss    247MB n90 559.87MB c1a51b8fa7 | 
+tails  cards   tga              wall    0.52 user    1.61 rss    240MB n90 559.87MB c1a51b8fa7 | 
+all    cards   png-alpha        wall    0.52 user    1.31 rss    250MB n90 1.16MB 3aba2236f1 | 
+tails  cards   png-alpha        wall    0.42 user    1.11 rss    206MB n90 1.23MB 0bb908fa05 | 
+all    cards   png-premul       wall    0.00 user    0.00 rss    104MB n0 0.00MB e3b0c44298 | b'effectcraft-cli render: cannot read /home/runner/work/effectcraft/effectcraft/b/png.ecproj: No such file or directory (os error 2)\n'
+tails  cards   png-premul       wall    0.00 user    0.00 rss    104MB n0 0.00MB e3b0c44298 | b'effectcraft-cli render: cannot read /home/runner/work/effectcraft/effectcraft/b/png.ecproj: No such file or directory (os error 2)\n'
+all    cards   tiff-premul      wall    0.00 user    0.00 rss    104MB n0 0.00MB e3b0c44298 | b'effectcraft-cli render: cannot read /home/runner/work/effectcraft/effectcraft/b/tiff.ecproj: No such file or directory (os error 2)\n'
+tails  cards   tiff-premul      wall    0.00 user    0.00 rss    104MB n0 0.00MB e3b0c44298 | b'effectcraft-cli render: cannot read /home/runner/work/effectcraft/effectcraft/b/tiff.ecproj: No such file or directory (os error 2)\n'
+all    cards   prores-proxy     wall    5.33 user   20.92 rss    394MB n1 16.89MB 64b5a6601c | 
+tails  cards   prores-proxy     wall    1.63 user    5.94 rss    312MB n1 16.89MB 64b5a6601c | 
+all    cards   prores-lt        wall    1.93 user    7.09 rss    388MB n1 36.65MB f4754b7b23 | 
+tails  cards   prores-lt        wall    1.03 user    3.46 rss    304MB n1 36.65MB f4754b7b23 | 
+all    cards   prores-standard  wall    1.83 user    7.04 rss    395MB n1 36.65MB 80cacbb796 | 
+tails  cards   prores-standard  wall    1.02 user    3.45 rss    311MB n1 36.65MB 80cacbb796 | 
+all    cards   prores-hq        wall    1.83 user    7.04 rss    388MB n1 36.65MB 213b7095e2 | 
+tails  cards   prores-hq        wall    1.03 user    3.40 rss    309MB n1 36.65MB 213b7095e2 | 
+all    cards   prores-4444      wall    3.02 user   11.04 rss    439MB n1 46.11MB 4432d82733 | 
+tails  cards   prores-4444      wall    1.43 user    5.09 rss    329MB n1 46.11MB 4432d82733 | 
