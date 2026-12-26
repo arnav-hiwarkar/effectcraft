@@ -97,7 +97,10 @@ pub(super) fn matte_for(r: &Renderer, ctx: &EvalCtx, layer: &Layer, out: (u32, u
         solo.track_matte = None;
         solo.preserve_transparency = false;
         solo.blend_mode = BlendMode::Normal;
-        let its = prepare_all(r, ctx, &solo, 0, out, true, None);
+        // The accelerator receives the finished factors, never the solo
+        // plane's deferred blur plan. Sample its padded, blurred buffer here.
+        let software = Renderer { defer_dof: false, ..*r };
+        let its = prepare_all(&software, ctx, &solo, 0, out, true, None);
         let area = projected_bounds(&its);
         let count = (area.x1 - area.x0) as usize * (area.y1 - area.y0) as usize;
         let mut values = vec![matte_factor([0.0; 4], tm.kind); count];

@@ -560,6 +560,30 @@ fn depth_of_field_blurs_out_of_focus_layers() {
     assert!(b.get(66, 50)[3] > 0.01);
 }
 
+#[test]
+fn accelerator_matte_includes_the_projected_providers_soft_edge() {
+    use effectcraft_project::{MatteKind, TrackMatte};
+
+    let (mut p, cid) = dof_scene(zoom() * 0.5, (60, 60), 100.0);
+    let comp = p.comp(cid).unwrap().clone();
+    let mut fill = solid3(&mut p, &comp, [1.0; 3], W, H, [100.0, 50.0, 0.0]);
+    fill.track_matte = Some(TrackMatte { layer: comp.layers[1].id, kind: MatteKind::Alpha });
+    push(&mut p, cid, fill);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let mut expected = effectcraft_raster::Image::new(W, H);
+    super::compose::draw_run(&r, &ctx, &[&ctx.comp.layers[1]], &mut expected);
+    assert!(expected.get(66, 50)[3] > 0.01);
+    let prepared = super::compose::gpu_run(&r, &ctx, &[&ctx.comp.layers[2]], (W, H)).unwrap();
+    let plane = &prepared.planes[0];
+    assert!(plane.dof.is_some(), "the consumer still defers its own blur");
+    let factors = plane.matte.as_ref().unwrap();
+    assert_eq!(factors.len(), expected.data.len());
+    for (k, pixel) in factors.iter().zip(expected.data) {
+        assert_eq!(k.to_bits(), pixel[3].clamp(0.0, 1.0).to_bits());
+    }
+}
+
 /// A non-finite Focus Distance doesn't reach the blur: the camera focuses on the property's
 /// default plane (`zoom`) instead.
 #[test]
