@@ -1346,10 +1346,7 @@ struct MovieSetup<'a> {
 fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64, try_external: bool) -> Result<MovieSetup<'a>> {
     let rate = job.settings.rate(comp);
     let fmt = job.output.format;
-    let channels = match job.output.channels {
-        Channels::Rgba if !matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) => Channels::Rgb,
-        c => c,
-    };
+    let channels = job.output.channels;
     let codes = output_codes(&job.project.settings, channels);
 
     let window = crate::admission::admit(job, comp, total);

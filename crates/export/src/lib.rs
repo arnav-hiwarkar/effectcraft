@@ -507,6 +507,7 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
 
     let comp = cx.comp().ok_or(ExportError::NoComp)?;
     let plan = ExportPlan::resolve(comp, cx.settings, cx.output, cx.project.settings.bit_depth);
+    plan.validate_channels()?;
     let total = plan.frames();
     let mut st = State { t0, total, done: 0, progress, vector_failure: &cx.vector_failure };
     st.advance(0)?;
@@ -588,10 +589,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     use rayon::prelude::*;
     let f0 = first_frame_number(cx, comp);
     let fmt = cx.output.format;
-    let channels = match cx.output.channels {
-        Channels::Rgba if !fmt.supports_alpha() => Channels::Rgb,
-        c => c,
-    };
+    let channels = cx.output.channels;
     // PNG16 already packs rows in parallel. Overlapping its compression
     // with more renders regressed all five matched-size probe pairs.
     let parallel = !cfg!(target_arch = "wasm32")

@@ -10,7 +10,6 @@ pub(crate) mod fanout;
 use std::io::Write;
 
 use effectcraft_project::Comp;
-use effectcraft_project::render_queue::Channels;
 use effectcraft_time::Tick;
 
 use crate::encode::{Packet, VideoEncoder, priors};
@@ -86,7 +85,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     };
     let mut blocks = vec![];
     // RGB, or the alpha matte alone (Channels: Alpha); AV1 in WebM carries no alpha track.
-    let channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
+    let channels = job.output.channels;
     let input = gops.first().input(job.project.settings.bit_depth);
     let producer = priors::Producer::new(job, comp, (w, h));
     let packed = gops.parallel() && job.gpu_gop_planes();
