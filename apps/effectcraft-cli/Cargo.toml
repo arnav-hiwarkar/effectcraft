@@ -2,6 +2,7 @@
 name = "effectcraft-cli"
 description = "EffectCraft headless CLI: render frames and sequences, run commands, MCP server"
 version.workspace = true
+default-run = "effectcraft-cli"
 edition.workspace = true
 license.workspace = true
 
@@ -11,6 +12,17 @@ workspace = true
 [[bin]]
 name = "effectcraft-cli"
 path = "src/main.rs"
+
+[features]
+mimalloc-export = ["dep:mimalloc"]
+
+[[bin]]
+name = "effectcraft-export-mi"
+path = "src/guarded.rs"
+required-features = ["mimalloc-export"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false, optional = true }
 
 [dependencies]
 effectcraft-engine = { workspace = true }

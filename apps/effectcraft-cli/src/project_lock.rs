@@ -10,7 +10,7 @@
 //! the process ends, however it ends, so a crash leaves nothing stale. The file itself stays, since
 //! removing it would let one run wait on the old file while another locks a new one.
 
-use crate::{Args, Failure};
+use super::{Args, Failure};
 use std::fs::{File, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
