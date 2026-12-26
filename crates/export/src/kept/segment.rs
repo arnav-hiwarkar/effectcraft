@@ -101,6 +101,9 @@ impl Stream<'_, '_> {
         if cache.drop_generation() != generation || cache.is_dropping() || !self.kept.replay_valid_revision() {
             return None;
         }
+        if bytes > MAX_PIECE as u64 && self.segment_spill() && !cursor.settled_before(self.kept.started) {
+            return None;
+        }
         // Even oversized groups can fall back before submitting a prefix.
         let mut order = Order::new(self.even, frames as usize)?;
         for (i, (sync, offset, after)) in cursor.timings().enumerate() {
@@ -334,6 +337,56 @@ mod tests {
             assert!(runs.ended(3));
             assert!(runs.next(3).replay());
         });
+    }
+
+    #[test]
+    fn replacing_a_source_or_dropping_it_mid_spool_aborts_direct_delivery() {
+        for replace in [false, true] {
+            with_stream(|stream, source| {
+                let stamp = FileStamp::native(source).unwrap();
+                let files = [ReadFile::new(source, stamp)].into_iter().collect();
+                capture(stream, Some(ReadFiles::default()));
+                let Piece::Kept { key, .. } = stream.pieces()[0] else { panic!() };
+
+                // Use the real private spill and publication path with tiny
+                // synthetic records. Force direct delivery below the size cap.
+                let cache = stream.kept.cache;
+                let mut spill = history::Capture::begin(cache, cache.history_epoch(), 3, 0, |dir| tempfile::tempfile_in(dir), |_| Some(u64::MAX)).unwrap();
+                for i in 0..3 {
+                    spill = spill.append(cache, &[i as u8 + 1], i == 0, 0, i + 1).unwrap();
+                }
+                assert!(spill.finish(cache, &files, stream.kept.started).unwrap().enqueue(cache, key));
+                cache.flush();
+                let mut runs = Runs::new(Some(stream), 5, 1);
+                let segment = stream.segment(runs.pieces[0]).unwrap();
+                if !segment.cursor.settled_before(stream.kept.started) {
+                    // No file number and change time. Direct delivery must be refused.
+                    assert!(!cfg!(unix));
+                    return;
+                }
+                runs.segment = Some(segment);
+                let mut written = 0;
+                let result = runs.next(0).write_packets(|i, _| {
+                    written += 1;
+                    if i == 0 {
+                        if replace {
+                            let modified = fs::metadata(source).unwrap().modified().unwrap();
+                            let other = format!("{source}.new");
+                            fs::write(&other, b"replaced").unwrap();
+                            fs::File::options().write(true).open(&other).unwrap().set_modified(modified).unwrap();
+                            fs::rename(other, source).unwrap();
+                            assert_eq!(FileStamp::native(source), Some(stamp));
+                        } else {
+                            cache.drop_files([source]);
+                        }
+                    }
+                    Ok(())
+                });
+                assert!(written > 0 && result.is_err());
+                assert_eq!(stream.kept.reused.load(Ordering::Relaxed), 0);
+                assert!(runs.segment.is_none());
+            });
+        }
     }
 
     #[test]
