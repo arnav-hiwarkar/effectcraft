@@ -66,7 +66,8 @@ impl YuvPipe {
             })
             .as_ref()?;
         let path = if alpha { super::Path::Vp9Alpha } else { super::Path::Rgba };
-        Some(MovieKernel { path, pipe, layout, params, size, active, loads, input_size: (w, h), patch_codes: None })
+        let patch = if alpha { super::damage::Footprint::Vp9Alpha } else { super::damage::Footprint::Rgba };
+        Some(MovieKernel { path, pipe, layout, params, size, active, loads, input_size: (w, h), patch: Some(patch) })
     }
 }
 
@@ -126,17 +127,19 @@ mod tests {
         use crate::yuv::MovieInput;
         use crate::yuv::surface::composite::{Output, render};
         use effectcraft_keyframe::Value;
-        use effectcraft_project::BitDepth;
+        use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
         use effectcraft_render::{Backend, RenderOpts};
 
         let Some(gpu) = crate::tests::gpu() else { return };
         let g = gpu.context();
         let pipe = g.yuv_pipe().unwrap();
-        for (w, h, card, depth) in [
-            (1, 1, false, BitDepth::Bpc8),
-            (65, 17, true, BitDepth::Bpc16),
-            (66, 18, false, BitDepth::Bpc32),
-            (3839, 17, true, BitDepth::Bpc32),
+        for (w, h, card, depth, matte) in [
+            (1, 1, false, BitDepth::Bpc8, false),
+            (65, 17, true, BitDepth::Bpc16, false),
+            (66, 18, false, BitDepth::Bpc32, false),
+            (3839, 17, true, BitDepth::Bpc32, false),
+            (67, 19, true, BitDepth::Bpc16, true),
+            (65, 17, false, BitDepth::Bpc32, true),
         ] {
             let mut s = Scene::new(depth);
             s.comp.width = w;
@@ -148,6 +151,14 @@ mod tests {
                 s.push(base);
             }
             let mut top = s.footage(8, 6);
+            if matte {
+                let mut mask = s.solid([0.8, 0.2, 0.5], 7, 7);
+                mask.switches.video = false;
+                set(&mut mask, "transform/opacity", Value::Scalar(57.0));
+                set(&mut mask, "transform/position", v3(f64::from(w) - 1.0, f64::from(h) - 1.0));
+                top.track_matte = Some(TrackMatte { layer: s.push(mask), kind: MatteKind::Alpha });
+                top.preserve_transparency = card;
+            }
             set(&mut top, "transform/opacity", Value::Scalar(73.0));
             set(&mut top, "transform/position", v3(f64::from(w) - 0.75, f64::from(h) - 0.25));
             s.push(top);
@@ -172,8 +183,8 @@ mod tests {
                         // final five columns and four rows. Only VP9 repeats.
                         let repeat = matches!(to, MoviePack::Vp9Alpha(_));
                         let columns = |n: u32, limit: u32| u64::from(n.min(limit)) + u64::from(repeat && !n.is_multiple_of(2));
-                        let backdrop = if card { columns(w, w) * columns(h, h) } else { 0 };
-                        assert_eq!(input.composite.as_ref()?.loads, backdrop + 4 * columns(w, 5) * columns(h, 4));
+                        let full = (u64::from(card) + u64::from(matte)) * columns(w, w) * columns(h, h);
+                        assert_eq!(input.composite.as_ref()?.loads, full + 4 * columns(w, 5) * columns(h, 4));
                         Some(input)
                     })
                     .unwrap()
