@@ -639,6 +639,145 @@ impl Repeats {
     }
 }
 
+/// Track descriptions and edit lists for the full movie, independent of
+/// which stretches we encode and which were already on disk.
+struct MovieTracks {
+    brand: Brand,
+    w: u32,
+    h: u32,
+    total: u64,
+    rate: FrameRate,
+    movie_ts: i128,
+    sr: u32,
+    samples: i64,
+    with_audio: bool,
+}
+
+struct MovieAudio {
+    track: Option<(Audio, usize)>,
+    sr: u32,
+    chans: u32,
+    afmt: AudioFormat,
+}
+
+impl MovieTracks {
+    fn add(self, job: &Cx, comp: &Comp, encoder: &dyn VideoEncoder, mux: &mut Writer) -> Result<(usize, MovieAudio)> {
+        let Self { brand, w, h, total, rate, movie_ts, sr, samples, with_audio } = self;
+        let mut entry = encoder.sample_entry();
+        if brand == Brand::Mov && job.settings.field_render != FieldRender::Off {
+            let (fw, fh) = job.settings.output_size(comp);
+            let (top, left, bottom, right) = job.output.crop.edges(fw, fh, job.settings.effective_scale(comp));
+            let cropped_width = (fw as i32 - left - right).max(1) as u32;
+            let cropped_height = (fh as i32 - top - bottom).max(1) as u32;
+            // Resize works on the woven frame. Changing its height mixes the fields. Low quality
+            // also halves both axes as a prefilter at mean scale < 0.5 (sqrt of the scale product),
+            // even at unchanged height when the new width is less than a quarter of the old one.
+            let mixes_rows = h != cropped_height || (job.output.resize.quality == ResizeQuality::Low && w * 4 < cropped_width);
+            if !mixes_rows {
+                tag_fields(&mut entry, job.settings.field_render, top);
+            }
+        }
+        let mut vcfg = TrackConfig::new(entry, rate.num as u32);
+        if let Some(start) = encoder.media_start() {
+            // An explicit edit: the convenience `media_start` edit would subtract the B-frame delay
+            // from the media duration and drop the last frame.
+            let frames_ts = total as i128 * rate.den as i128;
+            let seg = (frames_ts * movie_ts + rate.num as i128 / 2) / rate.num as i128;
+            vcfg.edits = vec![craft_media::isobmff::Edit { segment_duration: seg as u64, media_time: start, media_rate: 0x10000 }];
+        }
+        let vt = mux.add_track(vcfg).map_err(mux_err)?;
+        let chans = if job.output.audio_channels == 1 { 1u32 } else { 2 };
+        let afmt = job.output.audio_format;
+        let mut audio = None;
+        if with_audio {
+            let (a, entry, start) = if brand == Brand::Mp4 {
+                let e = craft_audio::aac::Encoder::new(craft_audio::aac::EncoderConfig::cbr(sr, chans as usize, job.output.aac_target_kbps() * 1000))
+                    .map_err(enc)?;
+                let entry = SampleEntry::aac(e.audio_specific_config(), chans, sr);
+                let priming = e.priming_samples() as i64;
+                (Audio::Aac(Box::new(e)), entry, Some(priming))
+            } else {
+                let (bits, float) = match afmt {
+                    AudioFormat::S16 => (16, false),
+                    AudioFormat::S24 => (24, false),
+                    AudioFormat::F32 => (32, true),
+                };
+                let pcm = PcmConfig { bits, float, big_endian: false, signed: true, channels: chans, sample_rate: sr as f64 };
+                (Audio::Pcm, SampleEntry::pcm(pcm), None)
+            };
+            let mut c = TrackConfig::new(entry, sr);
+            if let Some(priming) = start {
+                // Keep full AAC packets but present only the mixed range after encoder priming.
+                // A start-only edit would also play the final packet's padding.
+                let segment_duration = samples as u64 * (movie_ts as u64 / u64::from(sr));
+                c.edits = vec![craft_media::isobmff::Edit { segment_duration, media_time: priming, media_rate: 0x10000 }];
+            }
+            let at = mux.add_track(c).map_err(mux_err)?;
+            audio = Some((a, at));
+        }
+
+        Ok((vt, MovieAudio { track: audio, sr, chans, afmt }))
+    }
+}
+
+impl MovieAudio {
+    fn until(&mut self, job: &Cx, mux: &mut Writer, until: Tick, cursor: &mut i64) -> Result<()> {
+        let (sr, chans, afmt) = (self.sr, self.chans, self.afmt);
+        let Some((a, at)) = self.track.as_mut() else { return Ok(()) };
+        let end = until.to_units_floor(sr as i64);
+        if end <= *cursor {
+            return Ok(());
+        }
+        audio_step(job, mux, *at, || {
+            let n = (end - *cursor) as usize;
+            let start = Tick::from_units(*cursor, i64::from(sr));
+            let start = if start.to_units_floor(i64::from(sr)) < *cursor { Tick(start.0.saturating_add(1)) } else { start };
+            let buf = mix(job, start, n, sr);
+            *cursor = end;
+            Ok(match a {
+                Audio::Aac(e) => {
+                    let planar = deinterleave(&buf, chans as usize);
+                    let refs: Vec<&[f32]> = planar.iter().map(Vec::as_slice).collect();
+                    e.encode(&refs).into_iter().map(|au| (au, 1024)).collect()
+                }
+                Audio::Pcm => vec![(pcm_bytes(&buf, afmt, false), n as u32)],
+            })
+        })
+    }
+}
+
+/// One serial batch with the previous picture available for comparison.
+fn encode_reusing(
+    job: &Cx,
+    encoder: &mut dyn VideoEncoder,
+    reuse: &mut Option<Reuse<Packet>>,
+    frames: Vec<Arc<Pixels>>,
+    i: u64,
+    mut write_video: impl FnMut(&[Packet]) -> Result<()>,
+) -> Result<()> {
+    for (k, px) in frames.into_iter().enumerate() {
+        if let (Some(slot), Pixels::Rgba(rgba)) = (&mut *reuse, &*px)
+            && let Some(packet) = job.timed(Stage::Encode, || slot.lookup(rgba))
+        {
+            job.timed(Stage::Write, || write_video(std::slice::from_ref(packet)))?;
+            slot.hit();
+            continue;
+        }
+        let mut ps = job.timed(Stage::Encode, || encoder.encode(&px, i + k as u64))?;
+        job.timed(Stage::Write, || write_video(&ps))?;
+        if let Some(slot) = &*reuse {
+            *reuse = match ps.as_slice() {
+                [packet] if independent_sample(&ps) => {
+                    let capacity = packet.data.capacity();
+                    ps.pop().zip(px.into_rgba()).and_then(|(p, rgba)| slot.replacement(rgba, p, capacity))
+                }
+                _ => None,
+            };
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
     let rate = job.settings.rate(comp);
     let fmt = job.output.format;
@@ -769,58 +908,8 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let mux = Mp4Writer::new(&mut file, opts).map_err(mux_err);
     job.add_time(Stage::Write, t);
     let mut mux: Writer = mux?;
-    let mut entry = gops.first().sample_entry();
-    if brand == Brand::Mov && job.settings.field_render != FieldRender::Off {
-        let (fw, fh) = job.settings.output_size(comp);
-        let (top, left, bottom, right) = job.output.crop.edges(fw, fh, job.settings.effective_scale(comp));
-        let cropped_width = (fw as i32 - left - right).max(1) as u32;
-        let cropped_height = (fh as i32 - top - bottom).max(1) as u32;
-        // Resize works on the woven frame. Changing its height mixes the fields. Low quality
-        // also halves both axes as a prefilter at mean scale < 0.5 (sqrt of the scale product),
-        // even at unchanged height when the new width is less than a quarter of the old one.
-        let mixes_rows = h != cropped_height || (job.output.resize.quality == ResizeQuality::Low && w * 4 < cropped_width);
-        if !mixes_rows {
-            tag_fields(&mut entry, job.settings.field_render, top);
-        }
-    }
-    let mut vcfg = TrackConfig::new(entry, rate.num as u32);
-    if let Some(start) = gops.first().media_start() {
-        // An explicit edit: the convenience `media_start` edit would subtract the B-frame delay
-        // from the media duration and drop the last frame.
-        let frames_ts = st.total as i128 * rate.den as i128;
-        let seg = (frames_ts * movie_ts + rate.num as i128 / 2) / rate.num as i128;
-        vcfg.edits = vec![craft_media::isobmff::Edit { segment_duration: seg as u64, media_time: start, media_rate: 0x10000 }];
-    }
-    let vt = mux.add_track(vcfg).map_err(mux_err)?;
-    let chans = if job.output.audio_channels == 1 { 1u32 } else { 2 };
-    let afmt = job.output.audio_format;
-    let mut audio = None;
-    if with_audio {
-        let (a, entry, start) = if brand == Brand::Mp4 {
-            let e =
-                craft_audio::aac::Encoder::new(craft_audio::aac::EncoderConfig::cbr(sr, chans as usize, job.output.aac_target_kbps() * 1000)).map_err(enc)?;
-            let entry = SampleEntry::aac(e.audio_specific_config(), chans, sr);
-            let priming = e.priming_samples() as i64;
-            (Audio::Aac(Box::new(e)), entry, Some(priming))
-        } else {
-            let (bits, float) = match afmt {
-                AudioFormat::S16 => (16, false),
-                AudioFormat::S24 => (24, false),
-                AudioFormat::F32 => (32, true),
-            };
-            let pcm = PcmConfig { bits, float, big_endian: false, signed: true, channels: chans, sample_rate: sr as f64 };
-            (Audio::Pcm, SampleEntry::pcm(pcm), None)
-        };
-        let mut c = TrackConfig::new(entry, sr);
-        if let Some(priming) = start {
-            // Keep full AAC packets but present only the mixed range after encoder priming.
-            // A start-only edit would also play the final packet's padding.
-            let segment_duration = samples as u64 * (movie_ts as u64 / u64::from(sr));
-            c.edits = vec![craft_media::isobmff::Edit { segment_duration, media_time: priming, media_rate: 0x10000 }];
-        }
-        let at = mux.add_track(c).map_err(mux_err)?;
-        audio = Some((a, at));
-    }
+    let tracks = MovieTracks { brand, w, h, total, rate, movie_ts, sr, samples, with_audio };
+    let (vt, mut audio) = tracks.add(job, comp, gops.first().as_ref(), &mut mux)?;
 
     // `taken`: the frames given to the encoder by then ([`Stream::add`]).
     let write_video = |mux: &mut Writer, ps: &[Packet], taken: u64| -> Result<()> {
@@ -832,34 +921,12 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         }
         Ok(())
     };
-    let mut audio_until = |mux: &mut Writer, until: Tick, cursor: &mut i64| -> Result<()> {
-        let Some((a, at)) = audio.as_mut() else { return Ok(()) };
-        let end = until.to_units_floor(sr as i64);
-        if end <= *cursor {
-            return Ok(());
-        }
-        audio_step(job, mux, *at, || {
-            let n = (end - *cursor) as usize;
-            let start = Tick::from_units(*cursor, i64::from(sr));
-            let start = if start.to_units_floor(i64::from(sr)) < *cursor { Tick(start.0.saturating_add(1)) } else { start };
-            let buf = mix(job, start, n, sr);
-            *cursor = end;
-            Ok(match a {
-                Audio::Aac(e) => {
-                    let planar = deinterleave(&buf, chans as usize);
-                    let refs: Vec<&[f32]> = planar.iter().map(Vec::as_slice).collect();
-                    e.encode(&refs).into_iter().map(|au| (au, 1024)).collect()
-                }
-                Audio::Pcm => vec![(pcm_bytes(&buf, afmt, false), n as u32)],
-            })
-        })
-    };
     // The sound up to each boundary not yet reached by `end`.
     let mut heard = 0;
     let mut audio_after = |mux: &mut Writer, end: u64, cursor: &mut i64| -> Result<()> {
         while let Some(next) = window.next_end(heard, total).filter(|next| *next <= end) {
             let until = if next == total { span_end } else { job.settings.frame_time(comp, next) };
-            audio_until(mux, until, cursor)?;
+            audio.until(job, mux, until, cursor)?;
             heard = next;
         }
         Ok(())
@@ -923,26 +990,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
             let (done, next) = job
                 .beside(beside, next_frames((end..next_end).collect()), || -> Result<()> {
                     if reuse.is_some() {
-                        for (k, px) in frames.into_iter().enumerate() {
-                            if let (Some(slot), Pixels::Rgba(rgba)) = (&mut reuse, &*px)
-                                && let Some(packet) = job.timed(Stage::Encode, || slot.lookup(rgba))
-                            {
-                                job.timed(Stage::Write, || write_video(&mut mux, std::slice::from_ref(packet), end))?;
-                                slot.hit();
-                                continue;
-                            }
-                            let mut ps = job.timed(Stage::Encode, || gops.first().encode(&px, i + k as u64))?;
-                            job.timed(Stage::Write, || write_video(&mut mux, &ps, end))?;
-                            if let Some(slot) = &reuse {
-                                reuse = match ps.as_slice() {
-                                    [packet] if independent_sample(&ps) => {
-                                        let capacity = packet.data.capacity();
-                                        ps.pop().zip(px.into_rgba()).and_then(|(p, rgba)| slot.replacement(rgba, p, capacity))
-                                    }
-                                    _ => None,
-                                };
-                            }
-                        }
+                        encode_reusing(job, gops.first().as_mut(), &mut reuse, frames, i, |ps| write_video(&mut mux, ps, end))?;
                     } else {
                         repeats.encode(gops.encoders(), &frames, i, cap, encoded, |ps| job.timed(Stage::Write, || write_video(&mut mux, &ps, end)))?;
                     }
@@ -956,9 +1004,9 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         i = end;
     }
     audio_after(&mut mux, total, &mut cursor)?;
-    audio_until(&mut mux, span_end, &mut cursor)?;
+    audio.until(job, &mut mux, span_end, &mut cursor)?;
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
-    if let Some((Audio::Aac(e), at)) = audio.as_mut() {
+    if let Some((Audio::Aac(e), at)) = audio.track.as_mut() {
         audio_step(job, &mut mux, *at, || Ok(e.flush().into_iter().map(|au| (au, 1024)).collect()))?;
     }
     let t = Instant::now();
