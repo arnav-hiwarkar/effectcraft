@@ -932,12 +932,14 @@ impl<'c, 'a> Stream<'c, 'a> {
                 #[cfg(not(target_arch = "wasm32"))]
                 if alpha.is_none() && open.epoch.is_some() {
                     let after = self.after(&open, taken);
-                    if open.append_history(self, data, key, offset, after).is_some() {
-                        return;
+                    if open.append_history(self, data, key, offset, after).is_none() {
+                        open.refuse_history();
                     }
+                } else {
+                    open.refuse_history();
                 }
+                #[cfg(target_arch = "wasm32")]
                 open.refuse_history();
-                return;
             }
         }
         if open.bytes > MAX_PIECE {
@@ -948,8 +950,12 @@ impl<'c, 'a> Stream<'c, 'a> {
                 open.packets.push(EncodedPacket { data: bytes.to_vec(), key, offset, after });
             }
         }
+        // Do not wait for the next keyframe to seal a known closed group.
+        // A stop or a mux failure at this boundary can otherwise lose a whole
+        // GOP. Continuous rate histories and early cuts still need finish().
+        let complete = self.grid == Grid::Each || (self.independent() && self.capture_frames(open.start) == Some(open.frames));
         drop(open);
-        if self.grid == Grid::Each {
+        if complete {
             self.finish();
         }
     }
