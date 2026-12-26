@@ -123,6 +123,11 @@ fn shutter_runs(matrices: &[Mat3]) -> impl Iterator<Item = (&Mat3, usize)> {
         .map(|run| (&run[0], run.len()))
 }
 
+// The affine bottom row alone does not rule out overflow in inverse cofactors.
+fn finite_affine(m: &Mat3) -> bool {
+    m.is_affine() && m.0.iter().flatten().all(|x| x.is_finite())
+}
+
 impl<'a> WarpSource<'a> {
     pub fn new(src: &'a Image) -> Self {
         Self { src, clear: None, reduced: Vec::new() }
@@ -155,18 +160,17 @@ impl<'a> WarpSource<'a> {
         // singular transform must send the *entire* shutter to the fallback.
         let mut samples = Vec::with_capacity(matrices.len());
         let mut bounds = [0; 4];
-        let affine = |m: &Mat3| m.is_affine() && m.0.iter().flatten().all(|x| x.is_finite());
         for (m, count) in shutter_runs(matrices) {
-            if !affine(m) {
+            if !finite_affine(m) {
                 return false;
             }
-            let Some(mut inv) = m.inverse().filter(affine) else { return false };
+            let Some(mut inv) = m.inverse().filter(finite_affine) else { return false };
             let Some(at) = Landing::new((dst.width, dst.height), self.src, m, None) else { continue };
             if at.cols.is_empty() || at.y.is_empty() {
                 continue;
             }
             let depth = warp_level(m, &mut inv, self.src.width, self.src.height);
-            if !affine(&inv) {
+            if !finite_affine(&inv) {
                 return false;
             }
             let (img, tiles) = self.level_at(depth);
@@ -258,10 +262,10 @@ impl<'a> WarpSource<'a> {
         let mut bounds = [0; 4];
         let mut samples = Vec::with_capacity(matrices.len());
         for (m, count) in shutter_runs(matrices) {
-            if !m.is_affine() || !m.0.iter().flatten().all(|v| v.is_finite()) {
+            if !finite_affine(m) {
                 return None;
             }
-            let inv = m.inverse().filter(Mat3::is_affine)?;
+            let inv = m.inverse().filter(finite_affine)?;
             if let Some(at) = Landing::new(size, self.src, m, opts.clip)
                 && !at.cols.is_empty()
                 && !at.y.is_empty()
@@ -283,7 +287,7 @@ impl<'a> WarpSource<'a> {
         let k = 1.0 / matrices.len() as f32;
         for (m, mut inv, Landing { x, y, cols }, count) in samples {
             let (img, tiles) = self.level(m, &mut inv);
-            if !inv.is_affine() {
+            if !finite_affine(&inv) {
                 return None;
             }
             let opacity = if matrices.len() == 1 { opts.opacity } else { 1.0 };
@@ -436,7 +440,7 @@ impl Steps {
         // Positions only grow or only shrink along a row, so where the last one is in the square the
         // ones before it are too, however they were rounded.
         let end = at(n);
-        let inside = |p: f64, tap: usize, size: u32| p >= 0.0 && p as usize / side == tap / side && p as usize + 1 < size as usize;
+        let inside = |p: f64, tap: usize, size: u32| p >= 0.0 && p as usize / side == tap / side && (p as usize) < size.saturating_sub(1) as usize;
         if inside(end.x, x, size.0) && inside(end.y, y, size.1) { n } else { 0 }
     }
 }
@@ -451,7 +455,7 @@ fn sample_bilinear_fast(img: &Image, clear: &ClearTiles, x: f64, y: f64) -> Opti
     // (from 0 up the conversion rounds down; x86-64's baseline has no instruction for `floor`)
     if fx >= 0.0 && fy >= 0.0 {
         let (xi, yi) = (fx as usize, fy as usize);
-        if xi + 1 < w && yi + 1 < h {
+        if xi < w.saturating_sub(1) && yi < h.saturating_sub(1) {
             if clear.is_clear(img, xi, yi) {
                 return None;
             }
@@ -469,8 +473,18 @@ fn sample_bilinear_fast(img: &Image, clear: &ClearTiles, x: f64, y: f64) -> Opti
 /// Index range `[lo, hi)` of `i` in `0..n` for which `p0 + i·s` may lie in `[min, max]`
 /// (conservative by one step on each side; callers still check per pixel).
 fn span(p0: f64, s: f64, min: f64, max: f64, n: usize) -> (usize, usize) {
-    if s.abs() < 1e-12 {
-        return if p0 >= min - 1e-9 && p0 <= max + 1e-9 { (0, n) } else { (0, 0) };
+    if !p0.is_finite() || !s.is_finite() || n == 0 {
+        return (0, 0);
+    }
+    if s == 0.0 {
+        return if p0 >= min && p0 <= max { (0, n) } else { (0, 0) };
+    }
+    // Near a quarter turn, a tiny step can still cross the edge of a wide
+    // row. When one step is close to the rounding error at either boundary,
+    // compare the two actual endpoints and let Line::sample check the taps.
+    if s.abs() <= (4.0 * f64::EPSILON * min.abs().max(max.abs())).max(1e-12) {
+        let last = p0 + s * (n - 1) as f64;
+        return if p0.max(last) >= min && p0.min(last) <= max { (0, n) } else { (0, 0) };
     }
     let (a, b) = ((min - p0) / s, (max - p0) / s);
     let (a, b) = if a < b { (a, b) } else { (b, a) };
@@ -637,12 +651,13 @@ impl AffineRow<'_> {
     fn shifted(&self, y: usize) -> Option<(std::ops::Range<usize>, usize)> {
         let (lo, hi) = self.visible(y);
         let m = self.inv.0;
-        let (width, sy, dx) = (self.img.width as i64, y as i64 + m[1][2] as i64, m[0][2] as i64);
+        // Casts of very large translations can saturate to either i64 limit.
+        let (width, sy, dx) = (self.img.width as i64, (y as i64).saturating_add(m[1][2] as i64), m[0][2] as i64);
         if lo >= hi || sy < 0 || sy >= self.img.height as i64 {
             return None;
         }
-        let from = ((self.x0 + lo) as i64).max(-dx).max(0);
-        let to = ((self.x0 + hi) as i64).min(width - dx);
+        let from = ((self.x0 + lo) as i64).max(dx.saturating_neg());
+        let to = ((self.x0 + hi) as i64).min(width.saturating_sub(dx));
         (from < to).then(|| (from as usize..to as usize, (sy * width + from + dx) as usize))
     }
 
@@ -851,7 +866,7 @@ impl<S: AsRef<Image>> Warp<S> {
             reduced = Some(half(reduced.as_ref().unwrap_or(img)));
         }
         // (once the inverse is the smaller size's: an extreme one may overflow on the way)
-        if !inv.is_affine() {
+        if !finite_affine(&inv) {
             return Planned::Now(src);
         }
         let clear = (opts.sampling == Sampling::Bilinear && !is_whole_shift(&inv)).then(|| match &reduced {
@@ -1459,6 +1474,27 @@ mod tests {
             assert_eq!(differ, None, "turned {angle}, scaled {scale}");
             assert!(want.data.iter().any(|p| p[3] > 0.5));
         }
+    }
+
+    #[test]
+    fn nearly_parallel_spans_keep_edge_crossings_in_both_directions() {
+        let n = 4097;
+        for (p0, step) in [(-1.0 - 2e-9, 9e-13), (18.0 + 2e-9, -9e-13)] {
+            let (lo, hi) = span(p0, step, -1.0, 18.0, n);
+            let hits = (0..n).filter(|i| (-1.0..=18.0).contains(&(p0 + step * *i as f64)));
+            assert!(hits.clone().next().is_some());
+            for i in hits {
+                assert!((lo..hi).contains(&i));
+            }
+        }
+    }
+
+    #[test]
+    fn a_finite_transform_with_an_overflowed_inverse_declines_isolation() {
+        let src = test_image(3, 5, 9);
+        let m = Mat3([[1.0, 1e155, -1e155], [0.0, 1e155, -1e155], [0.0, 0.0, 1.0]]);
+        let mut source = WarpSource::new(&src);
+        assert!(source.isolated((17, 13), &[Mat3::IDENTITY, m], &WarpOpts::default()).is_none());
     }
 
     #[test]
