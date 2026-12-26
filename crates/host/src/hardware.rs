@@ -780,6 +780,15 @@ impl HardwareJob for Job<'_> {
     fn accepts_surface(&self) -> bool {
         self.opened.surface
     }
+    fn accepts_surface_changes(&self) -> bool {
+        self.hold.is_none() && self.helper.supports_surface_patch(self.opened.job) && std::env::var("EFFECTCRAFT_AMF_QSV_PATCH").is_ok_and(|v| v == "1")
+    }
+    fn submit_surface_changes(&mut self, previous: u64, prior: &[u8], bytes: &[u8]) -> Result<Option<u64>, ExportError> {
+        if self.hold.is_some() {
+            return Ok(None);
+        }
+        self.helper.submit_surface_changes(self.opened.job, previous, prior, bytes).map_err(failure)
+    }
     fn replayed_surfaces(&self) -> Option<u64> {
         self.hold.as_ref().map(hold::Hold::replayed)
     }
