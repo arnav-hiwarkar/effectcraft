@@ -1256,8 +1256,53 @@ pub fn draw_byte_pair_on<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, fill: [
 /// rows. Group by pair start so no warp is split or drawn twice. A warp
 /// crossing the midpoint can close the gap. The canvas width must be even.
 pub fn draw_byte_pair_runs<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, width: usize, scratch: &mut Vec<[u8; 4]>) -> [std::ops::Range<usize>; 2] {
-    let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end && !warp.cols.is_empty());
+    draw_runs(warps, top, width, None, [0..0, 0..0], scratch)
+}
+
+/// Include an existing premultiplied background in the two runs. Find
+/// occupied blocks on both sides of an even cut so a single changed pixel
+/// at either edge does not force a copy of the gap between them.
+pub fn draw_byte_pair_runs_over<S: AsRef<Image>>(
+    warps: &[Warp<S>],
+    top: usize,
+    base: &[[u8; 4]],
+    fill: [u8; 4],
+    scratch: &mut Vec<[u8; 4]>,
+) -> [std::ops::Range<usize>; 2] {
+    let width = base.len() / 2;
+    if width == 0 || !base.len().is_multiple_of(4) {
+        scratch.clear();
+        return [0..0, 0..0];
+    }
+    let (a, b) = base.split_at(width);
+    let cut = (width / 2) & !1;
     let mut runs = [0usize..0, 0..0];
+    for (run, half) in runs.iter_mut().zip([0..cut, cut..width]) {
+        let occupied = paired_content(&a[half.clone()], &b[half.clone()], fill);
+        if !occupied.is_empty() {
+            *run = half.start + occupied.start..half.start + occupied.end;
+        }
+    }
+    // Dense pairs already have to visit almost every cell. Avoid a
+    // second traversal of the layer stack and a fragmented copy.
+    if width - runs[0].len() - runs[1].len() < 64 {
+        scratch.clear();
+        scratch.extend_from_slice(base);
+        draw_byte_pair_over(warps, top, scratch);
+        return [0..width, 0..0];
+    }
+    draw_runs(warps, top, width, Some(base), runs, scratch)
+}
+
+fn draw_runs<S: AsRef<Image>>(
+    warps: &[Warp<S>],
+    top: usize,
+    width: usize,
+    base: Option<&[[u8; 4]]>,
+    mut runs: [std::ops::Range<usize>; 2],
+    scratch: &mut Vec<[u8; 4]>,
+) -> [std::ops::Range<usize>; 2] {
+    let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end && !warp.cols.is_empty());
     for warp in active.clone() {
         let Some(pair) = warp.pair_columns(top) else { continue };
         let cols = &mut runs[usize::from(pair.start >= width / 2)];
@@ -1277,7 +1322,17 @@ pub fn draw_byte_pair_runs<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, width
         left.end = left.end.max(right.end);
         right = 0..0;
     }
-    scratch.resize(2 * (left.len() + right.len()), [0; 4]);
+    let len = 2 * (left.len() + right.len());
+    if let Some(base) = base {
+        scratch.reserve(len);
+        let (a, b) = base.split_at(width);
+        for cols in [&left, &right] {
+            scratch.extend_from_slice(&a[cols.clone()]);
+            scratch.extend_from_slice(&b[cols.clone()]);
+        }
+    } else {
+        scratch.resize(len, [0; 4]);
+    }
     let (a, b) = scratch.split_at_mut(2 * left.len());
     for warp in active {
         // A diagonal can start on the left of the canvas but land entirely
@@ -1297,9 +1352,13 @@ pub fn draw_byte_pair_runs<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, width
 /// Stop at the first occupied block on each side. Every skipped block
 /// must match on both rows, including a short tail.
 pub fn byte_pair_content(pair: &[[u8; 4]], fill: [u8; 4]) -> std::ops::Range<usize> {
+    let (a, b) = pair.split_at(pair.len() / 2);
+    paired_content(a, b, fill)
+}
+
+fn paired_content(a: &[[u8; 4]], b: &[[u8; 4]], fill: [u8; 4]) -> std::ops::Range<usize> {
     const RUN: usize = 16;
-    let width = pair.len() / 2;
-    let (a, b) = pair.split_at(width);
+    let width = a.len();
     let blank = [fill; RUN];
     let mut changed = a.chunks(RUN).zip(b.chunks(RUN)).enumerate().filter_map(|(i, (top, bottom))| {
         let x = i * RUN;
