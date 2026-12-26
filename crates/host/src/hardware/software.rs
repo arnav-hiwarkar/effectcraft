@@ -104,6 +104,9 @@ impl Software {
     }
 
     pub fn name(&self) -> &'static str {
+        if matches!(self.shared, Some(svt::Preset::P8Hold)) {
+            return "SVT-AV1 static group replay";
+        }
         if self.shared.is_some() {
             return "SVT-AV1 shared input";
         }
@@ -161,6 +164,11 @@ impl Software {
             threads,
         };
         request.validate().map_err(|e| e.to_string())?;
+        if matches!(self.shared, Some(svt::Preset::P8Hold))
+            && (request.frames > 600 || request.keyint < 2 || request.frames / request.keyint < 2 || !request.frames.is_multiple_of(request.keyint))
+        {
+            return Err("SVT hold needs at least two whole groups of two or more frames, at most 600 frames total".into());
+        }
         if self.loop_seed {
             aom_loop::validate(request)?;
         }
@@ -174,10 +182,20 @@ impl Software {
         by: Instant,
         stop: Option<&'a AtomicBool>,
         earlier: &str,
+        one_picture: &dyn Fn(Duration) -> bool,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         let declined = HardwareRefusal::Declined;
         let request = self.request(r).map_err(declined)?;
         if let Some(preset) = self.shared {
+            if matches!(preset, svt::Preset::P8Hold) {
+                let proven = one_picture(by.saturating_duration_since(Instant::now()));
+                if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    return Err(HardwareRefusal::Stopped);
+                }
+                if !proven || Instant::now() >= by {
+                    return Err(declined("SVT hold could not establish one static CPU picture within the startup budget".into()));
+                }
+            }
             let expected_sha256 = self.pin.ok_or_else(|| declined("missing SVT helper pin".into()))?;
             let install = Install { executable: &self.program, expected_sha256 };
             return svt::open(preset, install, request, r, by, stop, earlier);

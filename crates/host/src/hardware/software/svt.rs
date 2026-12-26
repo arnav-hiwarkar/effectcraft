@@ -1,6 +1,7 @@
 //! Linux lab sidecar. Only command words and compressed packets cross the
 //! socket. File descriptor 0 gives the child a read-only view of the slots.
 
+mod hold;
 mod ring;
 
 use std::fs::File;
@@ -30,6 +31,7 @@ pub(super) enum Preset {
     P6 = 6,
     P8 = 8,
     P10 = 10,
+    P8Hold,
 }
 
 impl Preset {
@@ -38,6 +40,7 @@ impl Preset {
             "svt-shm-p4" => Some(Self::P4),
             "svt-shm-p6" => Some(Self::P6),
             "svt-shm-p8" => Some(Self::P8),
+            "svt-shm-p8-hold" => Some(Self::P8Hold),
             "svt-shm-p10" => Some(Self::P10),
             _ => None,
         }
@@ -148,19 +151,22 @@ pub(super) fn open<'a>(
     earlier: &str,
 ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
     let declined = |e: io::Error| HardwareRefusal::Declined(format!("SVT shared input failed to open: {e}"));
+    let hold = matches!(preset, Preset::P8Hold).then(|| hold::Plan::reserve(request)).transpose()?;
+    let frames = if hold.is_some() { request.keyint } else { request.frames };
+    let number = if hold.is_some() { Preset::P8 as u32 } else { preset as u32 };
     let binary = pinned_svt_sidecar(&install, digest).map_err(declined)?;
-    let ring = Ring::new(request.width, request.height, request.frames).map_err(declined)?;
+    let ring = Ring::new(request.width, request.height, frames).map_err(declined)?;
     let mut peer = Peer::start(binary, &ring, stop).map_err(declined)?;
     // SVT 4's level of parallelism is a level, not a thread count.
     let level = if request.threads >= 8 && request.width >= 1920 { 2 } else { 1 };
     let words = [
         u32::from_le_bytes(*b"SVT1"),
-        preset as u32,
+        number,
         request.width,
         request.height,
         request.fps_num,
         request.fps_den,
-        request.frames,
+        frames,
         request.target_kbps,
         request.keyint,
         level,
@@ -181,13 +187,17 @@ pub(super) fn open<'a>(
         return Err(declined(bad("expected an SVT probe key frame")));
     }
     let config = r.av1_configuration(sample).map_err(HardwareRefusal::Declined)?;
+    let suffix = if hold.is_some() { "-hold" } else { "" };
     let description = format!(
-        "SVT-AV1 4.0.0 shared input (experimental, one probe frame), svt-shm-p{}@sha256:{}, parallelism {level}, {} kbps CBR requested{earlier}",
-        preset as u32,
+        "SVT-AV1 4.0.0 shared input (experimental, one probe frame), svt-shm-p{number}{suffix}@sha256:{}, parallelism {level}, {} kbps CBR requested{earlier}",
         hex(&install.expected_sha256),
         request.target_kbps,
     );
-    Ok(Box::new(Job { peer, ring, config, description, den: i64::from(request.fps_den), ready: Vec::new(), ended: false }))
+    let job = Job { peer, ring, config, description, den: i64::from(request.fps_den), ready: Vec::new(), ended: false };
+    if let Some(plan) = hold {
+        return Ok(Box::new(plan.start(job)));
+    }
+    Ok(Box::new(job))
 }
 
 struct Job<'a> {

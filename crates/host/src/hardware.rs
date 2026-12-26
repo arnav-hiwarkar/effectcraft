@@ -156,6 +156,7 @@ impl VideoAdapter {
             "svt-shm-p4",
             "svt-shm-p6",
             "svt-shm-p8",
+            "svt-shm-p8-hold",
             "svt-shm-p10",
         ]
         .iter()
@@ -438,7 +439,11 @@ impl VideoHelperEncoder {
                 }
             }
             let earlier = if declined.is_empty() { String::new() } else { format!(", earlier attempts declined ({})", declined.join(", ")) };
-            let result = self.try_any(adapter, r, by, stop, &earlier, scene);
+            #[cfg(target_os = "linux")]
+            let installed = adapter.software.as_ref().map(|software| software.open(r, by, stop, &earlier, one_picture));
+            #[cfg(not(target_os = "linux"))]
+            let installed = None;
+            let result = installed.unwrap_or_else(|| self.try_any(adapter, r, by, stop, &earlier, scene));
             running(stop)?;
             match result {
                 Ok(job) => return Ok(job),
@@ -463,10 +468,6 @@ impl VideoHelperEncoder {
         earlier: &str,
         scene: nvenc::Scene,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
-        #[cfg(target_os = "linux")]
-        if let Some(software) = &adapter.software {
-            return software.open(r, by, stop, earlier);
-        }
         let selection = if adapter.nvenc_auto { Some(scene.select(r)?) } else { None };
         let mut job = self.try_adapter(adapter, r, by, stop, selection)?;
         if let Some(trial) = adapter.intel {
