@@ -1,4 +1,4 @@
-//! One cropped CPU image per clock tick. Never resize from another rendition
+//! One source per clock tick. Never resize from another rendition
 //! or restart a bitrate controller at a cluster or keyframe boundary.
 
 mod poses;
@@ -24,6 +24,60 @@ use crate::{Channels, Cx, ExportError, Fanout, Job, OutputFormat, OutputModule, 
 
 fn webm_av1(output: &OutputModule) -> bool {
     output.format == OutputFormat::WebM && output.webm_codec == WebmVideoCodec::Av1 && output.channels != Channels::Rgba
+}
+
+/// The command API allows missing footage by default. Share a live frame
+/// across rates only when no visual or audio input can be a file. Walk even
+/// hidden layers and matte providers. This grants no cross-time reuse.
+pub(super) fn generated_queue(job: &Job<'_>) -> bool {
+    use std::collections::HashSet;
+
+    use effectcraft_project::{GroupKind, ItemKind, LayerSource, Node};
+
+    if !webm_av1(job.output) || job.options.renderer.is_none() {
+        return false;
+    }
+    let mut seen = HashSet::from([job.comp]);
+    let mut pending = vec![job.comp];
+    let mut remaining = 4096;
+    while let Some(id) = pending.pop() {
+        let Some(item) = job.project.item(id) else { return false };
+        let ItemKind::Comp(comp) = &item.kind else { return false };
+        if item.id != id || item.proxy.is_some() || comp.essential.is_some() || comp.layers.len() > remaining {
+            return false;
+        }
+        remaining -= comp.layers.len();
+        for layer in &comp.layers {
+            if layer.props.any_prop(&mut |p| p.has_expression()) {
+                return false;
+            }
+            if layer.effects().is_some_and(|fx| {
+                !fx.children.iter().all(|node| {
+                    let Node::Group(group) = node else { return false };
+                    let GroupKind::Effect { effect } = &group.kind else { return false };
+                    matches!(effect.as_str(), "ec.blur.fastbox" | "ec.stylize.glow" | "ec.perspective.dropshadow")
+                })
+            }) {
+                return false;
+            }
+            match layer.source {
+                LayerSource::Comp { item } => {
+                    if seen.insert(item) {
+                        pending.push(item);
+                    }
+                }
+                LayerSource::Solid { item } => {
+                    let Some(solid) = job.project.item(item) else { return false };
+                    if solid.id != item || solid.proxy.is_some() || !matches!(solid.kind, ItemKind::Solid(_)) {
+                        return false;
+                    }
+                }
+                LayerSource::Shape | LayerSource::Null | LayerSource::Camera | LayerSource::Light { .. } => {}
+                _ => return false,
+            }
+        }
+    }
+    true
 }
 
 fn rated(output: &OutputModule) -> bool {

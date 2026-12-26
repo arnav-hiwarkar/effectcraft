@@ -372,7 +372,7 @@ fn file_targets<'a>(
     let options = &job.options;
     let mut targets: Vec<(&OutputModule, &str)> = Vec::new();
     if total > 0
-        && options.strict_footage
+        && (options.strict_footage || ladder::generated_queue(job))
         && options.log == RenderLog::ErrorsOnly
         && !job.settings.skip_existing
         && !options.staged_timeline

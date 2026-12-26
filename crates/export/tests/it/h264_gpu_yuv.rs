@@ -421,7 +421,8 @@ fn short_nested_av1_queue_keeps_the_chosen_renderer_and_direct_gpu_conversion() 
         resize: Resize { enabled: true, width: 33, height: 25, lock_aspect: false, quality: ResizeQuality::High },
         ..rate.clone()
     };
-    for (backend, logged_deep) in [(Backend::Cpu, false), (Backend::Gpu, false), (Backend::Gpu, true)] {
+    let cases = [(Backend::Cpu, false, true), (Backend::Cpu, false, false), (Backend::Gpu, false, true), (Backend::Gpu, true, true)];
+    for (backend, logged_deep, strict) in cases {
         let profile = if logged_deep { CodecProfile::Main10 } else { CodecProfile::Main };
         let [master, rate, scaled] = [master.clone(), rate.clone(), scaled.clone()].map(|mut output| {
             output.codec.profile = profile;
@@ -430,7 +431,7 @@ fn short_nested_av1_queue_keeps_the_chosen_renderer_and_direct_gpu_conversion() 
         let cache = logged_deep.then(|| effectcraft_render::disk_cache::DiskCache::open(dir.path().join("deep-cache"), 1 << 26).unwrap());
         let accel = Fake::new(true, false, usize::MAX);
         let renderer = std::sync::Mutex::new(Some(backend));
-        let paths = ["leader", "rate", "scaled"].map(|s| dir.path().join(format!("{backend:?}-{profile:?}-{s}.webm")));
+        let paths = ["leader", "rate", "scaled"].map(|s| dir.path().join(format!("{backend:?}-{profile:?}-{strict}-{s}.webm")));
         let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, color_depth: ColorDepth::Bpc16, ..Default::default() };
         let job = Job {
             project: &project,
@@ -443,7 +444,7 @@ fn short_nested_av1_queue_keeps_the_chosen_renderer_and_direct_gpu_conversion() 
             path: paths[0].to_str().unwrap(),
             sink: None,
             nested_switches: true,
-            options: JobOptions { strict_footage: true, renderer: Some(&renderer), kept: cache.as_deref(), ..Default::default() },
+            options: JobOptions { strict_footage: strict, renderer: Some(&renderer), kept: cache.as_deref(), ..Default::default() },
         };
         let targets = [(&rate, paths[1].to_str().unwrap()), (&scaled, paths[2].to_str().unwrap())];
         let (report, stages) = block_on(export_av1_ladder(&job, &targets, &mut |_| true)).unwrap();
@@ -464,11 +465,65 @@ fn short_nested_av1_queue_keeps_the_chosen_renderer_and_direct_gpu_conversion() 
             let reference = Job {
                 output,
                 path: solo.to_str().unwrap(),
-                options: JobOptions { strict_footage: true, renderer: Some(&renderer), ..Default::default() },
+                options: JobOptions { strict_footage: strict, renderer: Some(&renderer), ..Default::default() },
                 ..job
             };
             export(&reference, &mut |_| true).unwrap();
             assert!(std::fs::read(path).unwrap() == std::fs::read(solo).unwrap());
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn allowing_missing_inputs_does_not_share_an_unread_nested_file() {
+    use effectcraft_export::render_queue::AudioOutput;
+    use effectcraft_export::{JobOptions, export_av1_ladder};
+    use effectcraft_project::Footage;
+    use effectcraft_render::passes::block_on;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut project, inner) = project();
+    let footage = project.add_item("External", Label::Red, None, ItemKind::Footage(Footage::default()));
+    let mut outer = Comp::new(64, 48, FrameRate::new(10, 1), Tick::from_seconds_f64(0.6));
+    let nested = build::layer(&mut project, &outer, "Nested", LayerSource::Comp { item: inner }, (64, 48), None);
+    outer.layers.push(nested);
+    let comp = project.add_item("Outer", Label::Sandstone, None, ItemKind::Comp(outer.into()));
+    let master = OutputModule {
+        audio: AudioOutput::Off,
+        webm_codec: WebmVideoCodec::Av1,
+        bitrate_kbps: 800,
+        ..OutputModule::for_format(OutputFormat::WebM)
+    };
+    let rate = OutputModule { bitrate_kbps: 110, ..master.clone() };
+    let stage_count = |project: &Project, label| {
+        let path = dir.path().join(format!("{label}.webm"));
+        let follower = dir.path().join("other.webm");
+        let renderer = std::sync::Mutex::new(None);
+        let job = Job {
+            project,
+            comp,
+            output: &master,
+            path: path.to_str().unwrap(),
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            settings: &RenderSettings::default(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage: false, renderer: Some(&renderer), ..Default::default() },
+        };
+        let targets = [(&rate, follower.to_str().unwrap())];
+        let (_, stages) = block_on(export_av1_ladder(&job, &targets, &mut |_| true)).unwrap();
+        stages.len()
+    };
+    // An unused project item is harmless. Even a hidden nested file layer
+    // prevents proving the whole graph independent of footage.
+    assert_eq!(stage_count(&project, "unrelated"), 1);
+    let template = project.comp(inner).unwrap().clone();
+    let mut layer = build::layer(&mut project, &template, "External", LayerSource::Footage { item: footage }, (64, 48), None);
+    layer.switches.video = false;
+    layer.switches.audio = false;
+    project.comp_mut(inner).unwrap().layers.push(layer);
+    assert_eq!(stage_count(&project, "reachable"), 0);
 }
