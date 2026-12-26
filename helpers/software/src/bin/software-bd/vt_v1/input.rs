@@ -144,6 +144,8 @@ impl Session {
             return Err(format!("ffprobe failed on {}: {}", path.display(), String::from_utf8_lossy(&probe.stderr)).into());
         }
         let payload = payload(clip, std::str::from_utf8(&probe.stdout)?)?;
+        // Release the per-frame metadata before starting either metric.
+        drop(probe);
         let probe_us = start.elapsed().as_micros();
         let scores = match self.backend {
             Backend::Staged => self.staged(clip, &path)?,

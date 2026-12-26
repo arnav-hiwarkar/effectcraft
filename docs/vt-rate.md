@@ -95,15 +95,51 @@ changes the [five-metric BD gate](tessera/software-bd.md). Exit 0 applies
 only to the supplied pairs. Exit 1 holds incomplete or unmatched evidence.
 It is possible to score one pair without a bitrate ladder.
 
-Supply trusted local FFprobe, FFmpeg and the [libvmaf CLI](https://github.com/Netflix/vmaf/blob/master/libvmaf/tools/README.md)
-on PATH, plus a directory containing the official [SDR v1.0.16 models](https://github.com/Netflix/vmaf/blob/master/resource/doc/models_v1.md).
+Supply trusted local FFprobe and FFmpeg on PATH and a directory containing
+the official [SDR v1.0.16 models](https://github.com/Netflix/vmaf/blob/master/resource/doc/models_v1.md).
 The tool requests `vmaf_v1.0.16_3d0h.json` at 1920×1080 and
 `vmaf_v1.0.16_1d5h_2160.json` at 3840×2160. Both use a 0–100 scale.
-Use a UTF-8 model path without colons. The input reference is headerless,
-tightly packed 8-bit I420 in presentation order with limited-range BT.709
-color. Allow temporary disk for one decoded movie (1.5 bytes per pixel per
-frame) under TMPDIR. A missing tool, model or requested CSV column holds
-the run. No automatic model download or substitution occurs.
+Each row uses one private copy of the selected model under TMPDIR.
+Keep the reference and movies immutable throughout the run. The reference
+is headerless, tightly packed 8-bit I420 in presentation order with
+limited-range BT.709 color. A missing tool, model or requested CSV column
+holds the run. No automatic model download or substitution occurs.
+
+### Choosing how to score a movie
+
+The default writes one decoded movie at a time under TMPDIR and scores
+it with the [libvmaf CLI](https://github.com/Netflix/vmaf/blob/master/libvmaf/tools/README.md).
+This needs 1.5 bytes per pixel per frame in temporary disk space.
+
+Use `--filter` to feed the native decode straight to FFmpeg's
+[libvmaf filter](https://ffmpeg.org/ffmpeg-filters.html#libvmaf). This path
+requires an FFmpeg build with v1 model support. It avoids both the
+temporary I420 movie and the separate metric process. For 180 frames at
+3840×2160 that removes a 2,239,488,000-byte file per route. The independent
+FFprobe pass still decodes every picture to check presentation timestamps,
+duration, format, color and video sample bytes. The scoring graph uses the
+declared rational frame rate for the reference. It disables automatic
+format conversion and last-frame extension and requires the full sequence
+of named frame scores. A failed filter holds the comparison.
+
+Use `--parity` to run both paths on every supplied movie. Any frame score
+difference at CSV precision holds the row, even with identical pooled
+statistics. Matching paths alone cannot qualify a proxy or a provider.
+The two flags work for `retro`, `93` and `95`. For example, with the
+variables and TSV described below, run
+
+```sh
+software-bd --vt-v1 --parity "$MODELS" "$APP_HEAD" "$MANIFEST" retro < pairs.tsv
+software-bd --vt-v1 --filter "$MODELS" "$APP_HEAD" "$MANIFEST" retro < pairs.tsv
+```
+
+For timing, alternate default and filter runs on the same files. Record
+the tool builds and model hashes. Each movie reports `probe_us`,
+`decode_score_us`, `raw_file_bytes` and `total_us`. The total covers the
+probe and scoring paths for that movie. It excludes row setup, model
+copying, and the original export. Parity runs always score the staged
+path first and include both paths in the total. Use them for correctness
+only. No speedup has been measured.
 
 ### Historical comparison
 
@@ -146,7 +182,7 @@ stage scene codec case_sha256 fps frames original|proxy reference.yuv cpu.mp4 cp
   compressed video sample per picture, constant cadence starting at zero
   and unrotated progressive 4:2:0 SDR pictures. Verify rotation, scan and
   reference alignment separately. FFprobe supplies decoded frame metadata
-  and packet sizes in presentation order. FFmpeg emits unscaled raw video
+  and packet sizes in presentation order. FFmpeg decodes at native size
   without frame duplication. The scorer checks every frame index.
 * Report `demo`, `title`, `cards`, `moving`, `footage`, `heavy` and `short`
   at 1080p. Use `title4k`, `cards4k`, `moving4k` and `footage4k` at UHD.
