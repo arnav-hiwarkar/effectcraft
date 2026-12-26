@@ -441,6 +441,8 @@ impl PlaneSource {
 /// A job being exported: the job, the project with the Render Settings overrides applied, the
 /// job's layer cache and per-frame timing for the render log.
 pub(crate) struct Cx<'a> {
+    /// Each closed group gets an even share of the bitrate ([`crate::export_even_groups_async`]).
+    pub even_groups: bool,
     pub vector_failure: std::sync::OnceLock<String>,
     /// [`Renderer::partial`]
     partial: std::sync::atomic::AtomicBool,
@@ -652,6 +654,7 @@ impl<'a> Cx<'a> {
             hardware: Default::default(),
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
+            even_groups: false,
             // (a log of every frame's time wants every frame rendered)
             // A helper owns all predictions and rate history. Never inspect or publish
             // cached software packets on that request, even when open declines it.

@@ -243,17 +243,20 @@ pub(crate) struct StreamPlan {
     placed: bool,
     per_frame: usize,
     total: u64,
+    /// Each group has its own encoder and rate control ([`StreamPlan::even`]): the length of a
+    /// frame in the track's timescale, to check the order of pictures by.
+    even: Option<i64>,
 }
 
 impl StreamPlan {
     pub fn independent(total: u64) -> Self {
-        Self { grid: Grid::Each, placed: false, per_frame: 1, total }
+        Self { grid: Grid::Each, placed: false, per_frame: 1, total, even: None }
     }
 
     /// AVC always uses rate control and may insert an early IDR.
     pub fn mp4(output: &OutputModule, keyint: u32, total: u64) -> Self {
         if output.format == OutputFormat::H264 {
-            Self { grid: Grid::Cuts(keyint.into()), placed: true, per_frame: 1, total }
+            Self { grid: Grid::Cuts(keyint.into()), placed: true, per_frame: 1, total, even: None }
         } else {
             Self::closed(output.codec.rate_control, keyint, total)
         }
@@ -261,11 +264,17 @@ impl StreamPlan {
 
     /// HEVC and AV1, including AV1 in WebM.
     pub fn closed(rate: RateControlMode, keyint: u32, total: u64) -> Self {
-        Self { grid: Grid::Every(keyint.into()), placed: rate == RateControlMode::Bitrate, per_frame: 1, total }
+        Self { grid: Grid::Every(keyint.into()), placed: rate == RateControlMode::Bitrate, per_frame: 1, total, even: None }
     }
 
     pub fn vp9(cfg: &craft_video::vp9::EncoderConfig, alpha: bool, total: u64) -> Self {
-        Self { grid: Grid::Every(cfg.keyframe_interval.into()), placed: cfg.target_kbps.is_some(), per_frame: 1 + usize::from(alpha), total }
+        Self { grid: Grid::Every(cfg.keyframe_interval.into()), placed: cfg.target_kbps.is_some(), per_frame: 1 + usize::from(alpha), total, even: None }
+    }
+
+    /// A bitrate movie whose groups each start their own rate control. What came before a group
+    /// does not show in it, though it may hold reordered pictures.
+    pub fn even(keyint: u32, total: u64, step: i64) -> Self {
+        Self { grid: Grid::Every(keyint.into()), placed: false, per_frame: 1, total, even: Some(step) }
     }
 
     fn reusable(self) -> bool {
@@ -523,6 +532,8 @@ pub(crate) struct Stream<'c, 'a> {
     /// its place.
     placed: bool,
     whole: bool,
+    /// [`StreamPlan::even`]
+    even: Option<i64>,
     keys: OnceLock<StreamKeys>,
     open: Mutex<Open>,
 }
@@ -537,7 +548,7 @@ impl<'c, 'a> Stream<'c, 'a> {
     /// Ask the encoder for its initial description only when the job can keep this stream.
     pub fn new(cx: &'c Cx<'a>, comp: &'c Comp, plan: StreamPlan, describe: impl FnOnce() -> String) -> Option<Self> {
         let kept = cx.kept.as_ref().filter(|_| plan.reusable())?;
-        let StreamPlan { grid, placed, per_frame, total } = plan;
+        let StreamPlan { grid, placed, per_frame, total, even } = plan;
         let whole = placed && kept.rate_reuse != RateReuse::Groups;
         let about = describe();
         // Where it is written and the sound beside it change no picture.
@@ -558,6 +569,9 @@ impl<'c, 'a> Stream<'c, 'a> {
                 h.write(b"single-rate-history-v1");
                 h.write_u64(total);
             }
+            if even.is_some() {
+                h.write(b"even-group-rate-v1");
+            }
             // Older one-frame movies cached the sample before the track's reorder edit.
             if total == 1 && module.format == OutputFormat::H264 && module.h264_preset != H264Preset::Speed {
                 h.write(b"avc-singleton-edit-v2");
@@ -568,7 +582,7 @@ impl<'c, 'a> Stream<'c, 'a> {
                 format!("{module:?}|{:?}|{:?}|{:?}|{grid:?}|{placed}|{about}", cx.settings.field_render, cx.settings.rate(comp), comp.background).as_bytes(),
             );
         });
-        Some(Stream { cx, kept, comp, grid, per_frame, total, key, placed, whole, keys: OnceLock::new(), open: Mutex::default() })
+        Some(Stream { cx, kept, comp, grid, per_frame, total, key, placed, whole, even, keys: OnceLock::new(), open: Mutex::default() })
     }
 
     fn frame_key(&self, keys: &FrameKeys, on: JobRenderer, k: u64) -> Option<u128> {
@@ -893,7 +907,7 @@ impl<'c, 'a> Stream<'c, 'a> {
                 || (open.frames == 1 && !key)
                 || self.per_frame != 1 + usize::from(alpha.is_some())
                 || alpha.is_some_and(<[u8]>::is_empty)
-                || (self.independent() && offset != 0)
+                || (self.independent() && self.even.is_none() && offset != 0)
             {
                 open.refuse_history();
                 return;
@@ -901,7 +915,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             if open.bytes > MAX_PIECE {
                 #[cfg(not(target_arch = "wasm32"))]
                 if alpha.is_none() && open.epoch.is_some() {
-                    let after = open.after(self.grid, taken);
+                    let after = self.after(&open, taken);
                     if open.append_history(self, data, key, offset, after).is_some() {
                         return;
                     }
@@ -913,7 +927,7 @@ impl<'c, 'a> Stream<'c, 'a> {
         if open.bytes > MAX_PIECE {
             open.packets.clear();
         } else {
-            let after = open.after(self.grid, taken);
+            let after = self.after(&open, taken);
             for bytes in std::iter::once(data).chain(alpha) {
                 open.packets.push(EncodedPacket { data: bytes.to_vec(), key, offset, after });
             }
@@ -922,6 +936,16 @@ impl<'c, 'a> Stream<'c, 'a> {
         if self.grid == Grid::Each {
             self.finish();
         }
+    }
+
+    fn after(&self, open: &Open, taken: u64) -> u32 {
+        if self.even.is_none() {
+            return open.after(self.grid, taken);
+        }
+        // Its encoder may hold pictures back until the group ends. A batch can run on past
+        // the group, but no sound is written within a batch, so the group's end stands for it.
+        let group = self.capture_frames(open.start).unwrap_or(open.frames);
+        taken.saturating_sub(open.start).clamp(open.frames.min(group), group) as u32
     }
 
     /// The stream ends here, or goes on with a kept piece: what is open is whole.

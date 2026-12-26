@@ -32,6 +32,47 @@ pub(super) struct Segment {
     bytes: u64,
     count: usize,
     per_frame: usize,
+    order: Order,
+}
+
+/// The order a closed group's pictures are shown in, checked as its samples pass.
+enum Order {
+    /// As they are coded.
+    Coded,
+    /// Reordered within the group, each `step` long.
+    Shown { step: i64, first: i64, seen: Vec<bool> },
+}
+
+impl Order {
+    fn new(even: Option<i64>, pictures: usize) -> Option<Self> {
+        let Some(step) = even else { return Some(Self::Coded) };
+        let mut seen = Vec::new();
+        seen.try_reserve_exact(pictures).ok()?;
+        seen.resize(pictures, false);
+        (step > 0).then_some(Self::Shown { step, first: 0, seen })
+    }
+
+    /// Whether `p` may be sample `i` of the group. Every place taken once is a whole group.
+    fn takes(&mut self, i: usize, p: &EncodedPacket) -> bool {
+        let Self::Shown { step, first, seen } = self else {
+            return p.offset == 0 && p.after as usize == i + 1;
+        };
+        let offset = i64::from(p.offset);
+        if i == 0 {
+            // The key picture is shown first. Its offset is the delay the track's edit skips:
+            // none, or one frame.
+            if offset != 0 && offset != *step {
+                return false;
+            }
+            *first = offset;
+        }
+        let moved = offset - *first;
+        if offset < 0 || moved % *step != 0 || !(i + 1..=seen.len()).contains(&(p.after as usize)) {
+            return false;
+        }
+        let place = usize::try_from(i as i64 + moved / *step).ok().and_then(|at| seen.get_mut(at));
+        place.is_some_and(|seen| !std::mem::replace(seen, true))
+    }
 }
 
 impl Stream<'_, '_> {
@@ -62,7 +103,7 @@ impl Stream<'_, '_> {
         if cache.drop_generation() != generation || cache.is_dropping() || !self.kept.replay_valid_revision() {
             return None;
         }
-        Some(Box::new(Segment { cursor, bytes, count, per_frame: self.per_frame }))
+        Some(Box::new(Segment { cursor, bytes, count, per_frame: self.per_frame, order: Order::new(self.even, count)? }))
     }
 }
 
@@ -96,7 +137,7 @@ impl Segment {
         for i in 0..self.count {
             let p = self.cursor.packet().map_err(crate::io)?;
             let picture = i / self.per_frame;
-            if p.key != (picture == 0) || p.offset != 0 || p.after as usize != picture + 1 {
+            if p.key != (picture == 0) || !self.order.takes(picture, p) {
                 return Err(crate::io("invalid closed group sample order"));
             }
             payload += p.data.len() as u64;
@@ -145,6 +186,20 @@ mod tests {
     use super::*;
     use crate::kept::{Runs, StreamPlan};
     use crate::{Cx, Job, JobOptions};
+
+    #[test]
+    fn reordered_samples_must_fill_their_group_exactly() {
+        // Shown as I P B B, each two units long, behind a delay of one frame.
+        let group = |offsets: [i32; 4]| {
+            let mut order = Order::new(Some(2), 4).unwrap();
+            offsets.into_iter().enumerate().all(|(i, offset)| order.takes(i, &EncodedPacket { data: vec![1], key: i == 0, offset, after: 4 }))
+        };
+        assert!(group([2, 6, 0, 0]));
+        assert!(group([2, 2, 2, 2]));
+        for bad in [[2, 6, 0, 2], [2, 8, 0, 0], [4, 8, 2, 2], [2, 5, 0, 0], [2, 6, 0, -2]] {
+            assert!(!group(bad), "{bad:?}");
+        }
+    }
 
     // Original synthetic packets exercise the cache and mux boundary only.
     // The export integration tests cover the software codecs and decoding.

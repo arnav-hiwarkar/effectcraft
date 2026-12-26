@@ -20,6 +20,7 @@ use crate::{Cx, Result};
 
 fn workers(om: &OutputModule, w: u32, h: u32, keyint: u64, total: u64, threads: usize) -> usize {
     // Bitrate controllers carry debt across keyframes, even for a closed GOP.
+    // (an encoder for each group has none to carry: [`Cx::even_groups`])
     let quality = match om.format {
         OutputFormat::WebM => match om.webm_codec {
             WebmVideoCodec::Vp9 => !om.webm_bitrate,
@@ -28,7 +29,12 @@ fn workers(om: &OutputModule, w: u32, h: u32, keyint: u64, total: u64, threads: 
         OutputFormat::Hevc | OutputFormat::Av1 => om.codec.rate_control == RateControlMode::Quality,
         _ => false,
     };
-    if !quality || keyint == 0 || total <= keyint {
+    if quality { lanes(om, w, h, keyint, total, threads) } else { 1 }
+}
+
+/// How many of a stream's independent groups to encode at once.
+fn lanes(om: &OutputModule, w: u32, h: u32, keyint: u64, total: u64, threads: usize) -> usize {
+    if keyint == 0 || total <= keyint {
         return 1;
     }
     // Estimate the encoder working sets (RGBA, planes, references and motion
@@ -84,7 +90,9 @@ impl<E: Send, P: Send> Gops<E, P> {
         let n = if job.deferred() || job.draws_movies() || keyint == 0 || !frames.start.is_multiple_of(keyint) {
             1
         } else {
-            workers(job.output, w, h, keyint, frames.end.saturating_sub(frames.start), threads)
+            // (an H.264 encoder already codes the slices of a picture on all cores)
+            let count = if job.even_groups && job.output.format == OutputFormat::Av1 { lanes } else { workers };
+            count(job.output, w, h, keyint, frames.end.saturating_sub(frames.start), threads)
         };
         let encoders: Vec<E> = (0..n).map(|_| make()).collect::<Result<_>>()?;
         Ok(Self {
