@@ -22,6 +22,8 @@ pub enum Provider {
     SvtAv1P10Grain8,
     AomAv1Realtime8,
     KvazaarHevcFast,
+    /// Ultrafast all-IDR proxy encoding. Requires a one-picture key interval.
+    KvazaarHevcIntra,
     KvazaarHevcWpp,
     KvazaarHevcTiles,
     /// Closed random-access groups. Only a POC-aware consumer can mux these.
@@ -30,7 +32,7 @@ pub enum Provider {
 
 impl Provider {
     pub fn is_hevc(self) -> bool {
-        matches!(self, Self::KvazaarHevcFast | Self::KvazaarHevcB8 | Self::KvazaarHevcWpp | Self::KvazaarHevcTiles)
+        matches!(self, Self::KvazaarHevcFast | Self::KvazaarHevcIntra | Self::KvazaarHevcB8 | Self::KvazaarHevcWpp | Self::KvazaarHevcTiles)
     }
 }
 
@@ -112,6 +114,9 @@ impl Request {
         }
         if !(1..=100_000).contains(&self.keyint) {
             return Err(invalid("expected a key picture every 1..100000 frames"));
+        }
+        if self.provider == Provider::KvazaarHevcIntra && self.keyint != 1 {
+            return Err(invalid("all-intra HEVC requires a key frame interval of one"));
         }
         if self.period() == 0 {
             return Err(invalid("closed B groups require room for an IDR and eight pictures"));

@@ -102,3 +102,31 @@ fn a_single_perceptual_regression_vetoes_equal_psnr_without_timing_claims() {
     corpus.scenes.get_mut("moving4k").unwrap().base.truncate(3);
     assert_eq!(evaluate(corpus, run.mode), Verdict::Hold);
 }
+
+#[test]
+fn intra_screen_holds_an_unpaired_target_and_kills_a_fast_but_expensive_plane() {
+    let corpus = experiment("kvazaar-intra", true);
+    assert_eq!(evaluate(corpus.clone(), Mode::Intra), Verdict::Pass);
+    let mut sparse = corpus.clone();
+    sparse.scenes.get_mut("cards").unwrap().candidate.pop();
+    // Four overlapping points remain, but the missing pair must block promotion.
+    assert_eq!(evaluate(sparse, Mode::Intra), Verdict::Hold);
+    let mut larger = corpus;
+    for p in &mut larger.scenes.get_mut("moving4k").unwrap().candidate {
+        p.bytes *= 2;
+        p.quality[2] -= 0.2;
+    }
+    // A 0.2 dB shift costs 2^0.2 - 1 at the same V PSNR on this ladder.
+    assert_eq!(evaluate(larger, Mode::Intra), Verdict::IntraPenalty);
+}
+
+#[test]
+fn intra_screen_cannot_mix_delivery_or_inter_baselines() {
+    let args = ["kvazaar-intra".into(), "a".repeat(40), "b".repeat(64)];
+    let run = Run::parse(&args).unwrap();
+    let mut corpus = Corpus::default();
+    for route in ["craft-hevc", "kvazaar", "kvazaar-wpp"] {
+        let row = format!("{}\t{}\tdemo\t{}\t{route}\tverified\t100\t400\t30\t31\t32\t1\t2\t3\t4\t5", run.head, run.manifest, "c".repeat(64));
+        assert!(corpus.add(&run, &row).is_err());
+    }
+}
