@@ -2178,11 +2178,13 @@ pub(crate) fn land_rect(at: &Placement, buf: &Buf, w: u32, h: u32) -> color::PxR
 /// Clip *each* sample before union so a jump between opposite offscreen
 /// edges does not add the entire span to the quantization or damage pass.
 fn checked_landing(at: &Placement, buf: &Buf, (w, h): (u32, u32)) -> Option<color::PxRect> {
-    checked_grid_landing(at, (buf.img.width, buf.img.height), (w, h))
+    checked_grid_landing(at, (buf.img.width, buf.img.height), color::PxRect { x0: 0, y0: 0, x1: w, y1: h })
 }
 
 /// Damage planning also has the source extent before the first pixel allocation.
-pub(crate) fn checked_grid_landing(at: &Placement, (width, height): (u32, u32), (w, h): (u32, u32)) -> Option<color::PxRect> {
+/// Intersect each pose separately. Joining first would count the empty
+/// gap when a held pose jumps from one side of an output crop to the other.
+pub(crate) fn checked_grid_landing(at: &Placement, (width, height): (u32, u32), window: color::PxRect) -> Option<color::PxRect> {
     let (bw, bh) = (f64::from(width), f64::from(height));
     let mut r = color::PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
     for m in &at.matrices {
@@ -2200,7 +2202,7 @@ pub(crate) fn checked_grid_landing(at: &Placement, (width, height): (u32, u32), 
         }
         // Retain the original raster margin and round out before clipping.
         let sample = color::PxRect::covering(bounds.x0, bounds.y0, bounds.x1, bounds.y1, 3.0)?;
-        r = join_rect(r, sample.clamp_to(w, h));
+        r = join_rect(r, sample.intersect(window));
     }
     Some(r)
 }

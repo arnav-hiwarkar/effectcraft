@@ -75,7 +75,7 @@ impl Renderer<'_> {
 
     // Use the very same scaled source extent and ordered placements as the
     // warp. A second evaluation of an expression is not a proof of equality.
-    fn solid_landing(&self, ctx: &EvalCtx, layer: &Layer, (w, h): (u32, u32)) -> Option<Landing> {
+    fn solid_landing(&self, ctx: &EvalCtx, layer: &Layer, window: PxRect) -> Option<Landing> {
         let grid = self.solid_grid(layer)?;
         let opacity = ctx.opacity(layer) as f32;
         if !grid.pixel.iter().all(|v| v.is_finite()) || !(0.0..=1.0).contains(&opacity) {
@@ -85,21 +85,21 @@ impl Renderer<'_> {
         if !placement.matrices.iter().all(|m| m.is_affine() && m.0.iter().flatten().all(|v| v.is_finite())) {
             return None;
         }
-        let rect = checked_grid_landing(&placement, (grid.width, grid.height), (w, h))?;
+        let rect = checked_grid_landing(&placement, (grid.width, grid.height), window)?;
         Some(Landing { rect, placement, opacity })
     }
 
     /// The matte can be active even with its video switch off. It can
     /// also have its own motion blur, which a center-time key cannot see.
-    pub(super) fn changing_fill_damage(&self, then: &EvalCtx, now: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<PxRect> {
+    pub(super) fn changing_fill_damage(&self, then: &EvalCtx, now: &EvalCtx, layer: &Layer, window: PxRect) -> Option<PxRect> {
         let (matte, kind) = self.solid_pair(now, layer)?;
         let inverted = matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted);
         let evaluate = |ctx: &EvalCtx| {
             if !layer.is_active_at(ctx.time) {
                 return Some(None);
             }
-            let fill = self.solid_landing(ctx, layer, size)?;
-            let mask = if matte.is_active_at(ctx.time) { Some(self.solid_landing(ctx, matte, size)?) } else { None };
+            let fill = self.solid_landing(ctx, layer, window)?;
+            let mask = if matte.is_active_at(ctx.time) { Some(self.solid_landing(ctx, matte, window)?) } else { None };
             Some(Some((fill, mask)))
         };
         let old = evaluate(then)?;

@@ -154,10 +154,18 @@ impl<'a> Renderer<'a> {
     /// What of `comp`'s frame at `t` differs from its frame at `before`, in canvas pixels grown
     /// to even ones. Only for the CPU compositor.
     pub fn damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects) -> Damage {
-        self.find_damage(comp, before, t, rects).unwrap_or(Damage::Whole)
+        self.find_damage(comp, before, t, rects, None).unwrap_or(Damage::Whole)
     }
 
-    fn find_damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects) -> Option<Damage> {
+    /// Like [Self::damage], for a consumer that sees only this window.
+    /// Bounds remain in canvas coordinates. The consumer must intersect
+    /// them and align chroma cells again after translating to its own grid.
+    pub fn damage_in(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects, window: PxRect) -> Damage {
+        let limit = self.can_clip_solid_matte(comp).then_some(window);
+        self.find_damage(comp, before, t, rects, limit).unwrap_or(Damage::Whole)
+    }
+
+    fn find_damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects, limit: Option<PxRect>) -> Option<Damage> {
         // (the frame before may lack a picture that can be read by now)
         if self.partial.is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed)) {
             return None;
@@ -165,6 +173,10 @@ impl<'a> Renderer<'a> {
         let now = self.ctx(comp, self.project.comp(comp)?, t);
         let then = now.at(before);
         let (w, h) = crate::frame_size(now.comp.width, now.comp.height, self.opts.scale);
+        let window = limit.unwrap_or(PxRect { x0: 0, y0: 0, x1: w, y1: h });
+        if !window.within(w, h) || area(window) == 0 {
+            return None;
+        }
         let blurred = self.opts.motion_blur && self.comp_motion_blur(&now);
         let (above, below) = (self.visible_layers(&now), self.visible_layers(&then));
         // Changes above a fixed backdrop cannot feed back through its blur.
@@ -182,6 +194,7 @@ impl<'a> Renderer<'a> {
         let (mut walk_now, mut walk_then) = (Walk::between_frames(self), Walk::between_frames(self));
         let mut all: Option<PxRect> = None;
         let mut add = |r: PxRect| -> Option<()> {
+            let r = limit.map_or(r, |crop| r.intersect(crop));
             if area(r) > 0 {
                 all = Some(all.map_or(r, |a| crate::layers::join_rect(a, r)));
             }
@@ -194,9 +207,9 @@ impl<'a> Renderer<'a> {
             // include both fill footprints, even outside an inverted matte.
             if l.track_matte.is_some() && matches!(l.source, LayerSource::Solid { .. }) {
                 let damage = if present && !l.props.any_animated() {
-                    self.solid_matte_damage(&then, &now, l, (w, h))
+                    self.solid_matte_damage(&then, &now, l, window)
                 } else {
-                    self.changing_fill_damage(&then, &now, l, (w, h))
+                    self.changing_fill_damage(&then, &now, l, window)
                 };
                 if let Some(r) = damage {
                     add(r)?;
@@ -232,7 +245,7 @@ impl<'a> Renderer<'a> {
                 return None;
             }
             if l.track_matte.is_some()
-                && let Some(r) = self.changing_fill_damage(&then, &now, l, (w, h))
+                && let Some(r) = self.changing_fill_damage(&then, &now, l, window)
             {
                 add(r)?;
                 continue;
@@ -247,7 +260,7 @@ impl<'a> Renderer<'a> {
     /// Outside both matte landings the multiplier is unchanged, even for
     /// inverted mattes. Only use that fact for a fixed fill visible at both
     /// times. A blurred provider cannot be compared by its centre key.
-    fn solid_matte_damage(&self, then: &EvalCtx, now: &EvalCtx, fill: &Layer, (w, h): (u32, u32)) -> Option<PxRect> {
+    fn solid_matte_damage(&self, then: &EvalCtx, now: &EvalCtx, fill: &Layer, window: PxRect) -> Option<PxRect> {
         let (matte, _) = self.track_matte(now, fill)?;
         let plain = |l: &Layer| {
             matches!(l.source, LayerSource::Solid { .. })
@@ -287,13 +300,13 @@ impl<'a> Renderer<'a> {
             if !opacity.is_finite() || !at.matrices.iter().all(|m| m.is_affine() && m.0.iter().flatten().all(|v| v.is_finite())) {
                 return None;
             }
-            let r = crate::layers::checked_grid_landing(&at, (grid.width, grid.height), (w, h))?;
+            let r = crate::layers::checked_grid_landing(&at, (grid.width, grid.height), window)?;
             changed = crate::layers::join_rect(changed, r);
         }
         // A large provider must not enlarge the old small-fill bound.
         let body = self.solid_grid(fill)?;
         let at = self.solid_grid_placement(now, fill, body);
-        Some(changed.intersect(crate::layers::checked_grid_landing(&at, (body.width, body.height), (w, h))?))
+        Some(changed.intersect(crate::layers::checked_grid_landing(&at, (body.width, body.height), window)?))
     }
 
     /// The canvas pixels that change with the comp shown by a precomp layer that is otherwise the
@@ -303,7 +316,7 @@ impl<'a> Renderer<'a> {
         if a.item != b.item || a.at != b.at || then.opacity(layer) != now.opacity(layer) {
             return None;
         }
-        let r = match b.sub.find_damage(b.item, a.time, b.time, rects)? {
+        let r = match b.sub.find_damage(b.item, a.time, b.time, rects, None)? {
             Damage::Nothing => PxRect { x0: 0, y0: 0, x1: 0, y1: 0 },
             Damage::Rect(r) => r,
             Damage::Whole => return None,

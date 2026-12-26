@@ -469,3 +469,48 @@ fn queued_matte_crop_reaches_movie_batches_and_independent_gops() {
         }
     }
 }
+
+#[test]
+fn crop_skips_a_shutter_jump_but_sees_a_sweep_through_the_same_gap() {
+    let (mut p, id) = shutter_card();
+    let rate = FrameRate::FPS_25;
+    let step = rate.tick_of(1).0;
+    let mask = &mut p.comp_mut(id).unwrap().layers[0];
+    let key = |time, x| Keyframe::new(Tick(time), Value::Vec3([x, 22.0, 0.0]));
+    mask.props.prop_mut("transform/position").unwrap().keys = vec![
+        key(0, 7.0).hold(),
+        key(step + step / 8, 89.0).hold(),
+        key(2 * step, 89.0),
+        key(2 * step + step / 2, 7.0),
+    ];
+    let settings = RenderSettings::default();
+    let crop = Crop { enabled: true, top: 13, left: 33, right: 31, bottom: 43, ..Default::default() };
+    let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Av1) };
+    let mut job = job(&p, id, &settings, &output);
+    job.options.strict_footage = true;
+    let mut cx = Cx::new(&job);
+    cx.clip_crop = true;
+    let comp = cx.comp().unwrap();
+    let view = cx.aperture(comp).unwrap();
+    let r = cx.renderer_on(crate::JobRenderer::Cpu);
+    let rects = DrawnRects::default();
+    let bounds = |k| r.damage_in(id, rate.tick_of(k - 1), rate.tick_of(k), &rects, view.source);
+    assert_ne!(view.damage(r.damage(id, Tick::ZERO, rate.tick_of(1), &rects)), Damage::Nothing);
+    assert_eq!(bounds(1), Damage::Nothing);
+    assert_ne!(view.damage(bounds(2)), Damage::Nothing);
+
+    let (w, h) = view.size();
+    let input = Input::Yuv420(Yuv420::default());
+    let held = Held::new();
+    let frames = block_on(cx.movie_frames(comp, vec![0, 1, 2], &held, (Channels::Rgb, w, h), input));
+    assert_eq!(frames.len(), 3);
+    assert!(Arc::ptr_eq(&frames[0], &frames[1]));
+    assert_ne!(frames[1].planes(8, w, h).unwrap(), frames[2].planes(8, w, h).unwrap());
+    let mut full = Cx::new(&job);
+    full.clip_crop = false;
+    for (k, picture) in frames.iter().enumerate() {
+        let image = full.frame(full.comp().unwrap(), k as u64);
+        let expected = input.pack(&full, full.comp().unwrap(), &image, Channels::Rgb, w, h);
+        assert_eq!(picture.planes(8, w, h).unwrap(), expected.planes(8, w, h).unwrap());
+    }
+}
