@@ -408,11 +408,23 @@ impl Image {
     }
     /// Sub-rectangle copy (clipped).
     pub fn crop(&self, x: i64, y: i64, w: u32, h: u32) -> Image {
+        // A transformed origin may be at either i64 limit. Clip by the
+        // two leading skips, without forming the far edge in signed space.
+        let axis = |origin: i64, src: u32, dst: u32| {
+            let from = origin.clamp(0, i64::from(src)) as u32;
+            let to = origin.saturating_neg().clamp(0, i64::from(dst)) as u32;
+            let len = (src - from).min(dst - to);
+            (from as usize, to as usize, len as usize)
+        };
+        let (sx, dx, cols) = axis(x, self.width, w);
+        let (sy, dy, rows) = axis(y, self.height, h);
         let mut out = Image::new(w, h);
-        out.rows_mut().for_each(|(oy, row)| {
-            for (ox, px) in row.iter_mut().enumerate() {
-                *px = self.get(x + ox as i64, y + oy as i64);
-            }
+        if cols == 0 || rows == 0 {
+            return out;
+        }
+        let src = self.data.par_chunks_exact(self.width as usize).skip(sy).take(rows);
+        out.data.par_chunks_exact_mut(w as usize).skip(dy).take(rows).zip(src).for_each(|(dst, src)| {
+            dst[dx..dx + cols].copy_from_slice(&src[sx..sx + cols]);
         });
         out
     }
@@ -775,6 +787,26 @@ mod tests {
                 assert!((a[3] as i32 - b[3] as i32).abs() <= 1);
             }
         }
+    }
+
+    #[test]
+    fn odd_crops_preserve_hidden_channels_and_clip_saturated_origins() {
+        let mut img = Image::new(7, 5);
+        for (i, px) in img.data.iter_mut().enumerate() {
+            *px = [i as f32, -0.0, f32::NAN, (i % 2) as f32];
+        }
+        for (x, y) in [(1, 1), (-3, -2), (5, 3), (-1, 4), (i64::MAX, 0), (0, i64::MAX - 1), (i64::MIN, i64::MIN)] {
+            let out = img.crop(x, y, 5, 3);
+            for j in 0..3 {
+                for i in 0..5 {
+                    let (u, v) = (i128::from(x) + i128::from(i), i128::from(y) + i128::from(j));
+                    let expected = if (0..7).contains(&u) && (0..5).contains(&v) { img.get(u as i64, v as i64) } else { [0.0; 4] };
+                    assert_eq!(out.get(i, j).map(f32::to_bits), expected.map(f32::to_bits), "origin {x},{y} pixel {i},{j}");
+                }
+            }
+        }
+        assert!(img.crop(0, 0, 0, 3).is_empty());
+        assert_eq!(Image::new(0, 0).crop(-1, 1, 5, 3), Image::new(5, 3));
     }
 
     #[test]
