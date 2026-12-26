@@ -444,7 +444,7 @@ impl LayerCache {
     }
 
     /// The persistent store behind the memory: the disk cache, else the other store.
-    fn persistent(&self) -> Option<Arc<dyn LayerStore>> {
+    pub(super) fn persistent(&self) -> Option<Arc<dyn LayerStore>> {
         if let Some(dc) = self.disk.lock().ok()?.as_ref() {
             return Some(dc.clone() as Arc<dyn LayerStore>);
         }
