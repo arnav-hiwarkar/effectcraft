@@ -151,6 +151,31 @@ impl Pixels {
     }
 }
 
+/// Write full chroma cells straight into a copy of the previous picture. The source
+/// rows are packed to the patch width, but the destination strides belong to the canvas.
+fn patch_420_8(old: &Planes<u8>, part: &[u8], rect: PxRect, w: u32) -> Option<Planes<u8>> {
+    let PxRect { x0, y0, x1, y1 } = rect;
+    if [x0, y0, x1, y1].iter().any(|n| !n.is_multiple_of(2)) || x0 >= x1 || y0 >= y1 || x1 > w {
+        return None;
+    }
+    let (w, cw) = (w as usize, w.div_ceil(2) as usize);
+    let (x, pw) = (x0 as usize, (x1 - x0) as usize);
+    let (top, end) = (y0 as usize, y1 as usize);
+    let bytes = pw.checked_mul(8)?;
+    if part.len() != bytes.checked_mul((end - top) / 2)? || end.checked_mul(w)? > old.y.len() {
+        return None;
+    }
+    let mut out = old.clone();
+    let y = out.y[top * w..end * w].par_chunks_exact_mut(2 * w);
+    let chroma = top / 2 * cw..end / 2 * cw;
+    let u = out.u.get_mut(chroma.clone())?.par_chunks_exact_mut(cw);
+    let v = out.v.get_mut(chroma)?.par_chunks_exact_mut(cw);
+    y.zip(u.zip(v)).zip(part.par_chunks_exact(bytes)).for_each(|((y, (u, v)), rgba)| {
+        effectcraft_raster::yuv::rgba_to_yuv420_pair(rgba, &mut y[x..], w, &mut u[x / 2..], &mut v[x / 2..]);
+    });
+    Some(out)
+}
+
 impl crate::pipeline::Picture for Pixels {
     fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self> {
         /// `frame` with `new` in place of `rect` (which covers whole chroma cells).
@@ -167,6 +192,11 @@ impl crate::pipeline::Picture for Pixels {
         match self {
             Pixels::Rgba(rgba) => rgba.patched(part, rect, w).map(Pixels::Rgba),
             Pixels::Yuv420(to, frame) => {
+                if let (Codes420::Eight, Frame420::Bits8(old)) = (to.codes, frame)
+                    && let Some(out) = patch_420_8(old, part, rect, w)
+                {
+                    return Some(Pixels::Yuv420(*to, Frame420::Bits8(out)));
+                }
                 let new = to.convert(part, (rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
                 let patched = match (frame, &new) {
                     (Frame420::Bits8(old), Frame420::Bits8(new)) => Frame420::Bits8(planes(old, new, rect, w)),
@@ -1282,6 +1312,45 @@ mod tests {
         let (mut y, mut u, mut v) = (vec![], vec![], vec![]);
         rgba_to_yuv420(&grey, 512, 1, &mut y, &mut u, &mut v);
         assert_eq!((y, u, v), yuv420_reference(&grey, 512, 1));
+    }
+
+    #[test]
+    fn movie_patches_match_full_conversion_across_strides_and_clipped_cells() {
+        use crate::pipeline::Picture;
+
+        // The interior rectangle spans a block and a tail on an odd-stride canvas.
+        let (w, h) = (25usize, 11usize);
+        let original: Vec<u8> = (0..w * h * 4).map(|i| (i * 73 + i / 7) as u8).collect();
+        for (x0, y0, x1, y1) in [(4, 2, 22, 8), (0, 0, 2, 2), (20, 2, 25, 6), (2, 8, 8, 11), (24, 10, 25, 11)] {
+            let rect = PxRect { x0, y0, x1, y1 };
+            let mut whole = original.clone();
+            let mut part = Vec::new();
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = (y as usize * w + x as usize) * 4;
+                    let pixel = [(x * 11) as u8, (y * 31) as u8, (x + 7 * y) as u8, (i * 3) as u8];
+                    whole[i..i + 4].copy_from_slice(&pixel);
+                    part.extend_from_slice(&pixel);
+                }
+            }
+            for codes in [Codes420::Eight, Codes420::EightMean, Codes420::Ten] {
+                let to = Yuv420::from(codes);
+                let before = to.convert(&original, w, h);
+                let expected = to.convert(&whole, w, h);
+                if let (Codes420::Eight, Frame420::Bits8(old)) = (codes, &before) {
+                    let direct = patch_420_8(old, &part, rect, w as u32);
+                    if x1.is_multiple_of(2) && y1.is_multiple_of(2) {
+                        assert_eq!(Frame420::Bits8(direct.unwrap()), expected);
+                    } else {
+                        assert!(direct.is_none());
+                    }
+                }
+                let picture = Pixels::Yuv420(to, before);
+                let Some(Pixels::Yuv420(mode, patched)) = picture.patched(&part, rect, w as u32) else { panic!("missing patch") };
+                assert_eq!(mode, to);
+                assert_eq!(patched, expected, "{codes:?} {rect:?}");
+            }
+        }
     }
 
     #[test]
