@@ -564,7 +564,7 @@ impl Av1<'_> {
         // A late miss must rebuild from the previous input before prepare
         // overwrites the widened eight-bit planes.
         let decision = match &mut self.replay {
-            Some(replay) => replay.probe(&mut self.enc, &frame, &self.planes.buf, still::Source::new(pixels, serial))?,
+            Some(replay) => replay.probe(&mut self.enc, &frame, &mut self.planes, still::Source::new(pixels, serial))?,
             None => Decision::Fresh,
         };
         let w = self.w as usize;

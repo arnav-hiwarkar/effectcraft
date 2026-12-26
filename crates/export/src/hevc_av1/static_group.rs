@@ -1,7 +1,9 @@
-//! Byte-exact replay for constant-input AV1 groups. With the pinned encoder
+//! Byte-exact replay for static or sparsely changing AV1 groups. With the pinned encoder
 //! a ConstantQ key reads no previous reconstruction, MVs or CDFs. The frame
 //! counter only selects keys. A skipped *whole* interval is therefore invisible
 //! to the next encode. A skipped prefix must be rebuilt before a changed frame.
+
+mod trail;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +13,7 @@ use effectcraft_raster::yuv::{Frame420, Planes};
 use effectcraft_render::memory::MemoryHolder;
 
 use super::still::Source;
-use super::{ExportError, Result, enc_err, hold};
+use super::{ExportError, Result, Words, enc_err, hold};
 use crate::reuse::Reservation;
 
 const PACKET_ROOM: usize = 1 << 20;
@@ -27,7 +29,8 @@ struct Seed {
     remaining: usize,
     // Eight-bit submissions already leave a complete witness in Words.
     deep: Option<Planes<u16>>,
-    _room: Arc<dyn MemoryHolder>,
+    trail: Option<trail::Trail>,
+    room: Arc<dyn MemoryHolder>,
 }
 
 pub(super) struct Replay<'a> {
@@ -39,6 +42,7 @@ pub(super) struct Replay<'a> {
     previous: Option<Source>,
     hits: usize,
     rebuilt: usize,
+    moving_hits: usize,
 }
 
 impl<'a> Replay<'a> {
@@ -60,37 +64,78 @@ impl<'a> Replay<'a> {
             previous: None,
             hits: 0,
             rebuilt: 0,
+            moving_hits: 0,
         })
     }
 
     // Count only submissions to this encoder. Other workers can own
     // intervening groups, and the final group can end at any ordinal.
-    pub(super) fn probe(&mut self, enc: &mut Encoder, frame: &Frame420, words: &Planes<u16>, source: Option<Source>) -> Result<Decision> {
-        // A live seed implies the immediately preceding input was its
-        // witness. Replace even on unshared submissions and seed misses.
+    pub(super) fn probe(&mut self, enc: &mut Encoder, frame: &Frame420, words: &mut Words, source: Option<Source>) -> Result<Decision> {
         let last = std::mem::replace(&mut self.previous, source);
-        let Some(seed) = &self.seed else { return Ok(Decision::Fresh) };
-        let witness = seed.deep.as_ref().unwrap_or(words);
-        let complete = seed.packets.len() == self.interval;
+        let Some(seed) = &mut self.seed else { return Ok(Decision::Fresh) };
         let shared = last.zip(self.previous.as_ref()).is_some_and(|(a, b)| a.same(b));
-        if shared || hold::same(frame, witness) {
-            if !complete {
-                // During collection we still need a real inter encode.
-                // Only an eight-bit input ever writes the widened scratch.
-                return Ok(if seed.deep.is_none() { Decision::Widened } else { Decision::Fresh });
+        if seed.packets.len() < self.interval {
+            let witness = seed.deep.as_mut().unwrap_or(&mut words.buf);
+            if shared || hold::same(frame, witness) {
+                if let Some(trail) = &mut seed.trail {
+                    trail.hold(self.next);
+                }
+            } else {
+                let budget = self.budget.map(|n| n.saturating_sub(seed.room.bytes()));
+                if !trail::dense(witness, frame) {
+                    if seed.trail.is_none() {
+                        seed.trail = trail::Trail::new(witness, self.interval, budget);
+                    }
+                    if let Some(trail) = &mut seed.trail
+                        && trail.record(self.next, witness, frame).is_some()
+                    {
+                        // Both capture and later seeks change scratch outside
+                        // Words::prepare. Its old allocation binding is stale.
+                        words.source = None;
+                        return Ok(widened(frame));
+                    }
+                }
+                self.seed = None;
+                return Ok(Decision::Fresh);
             }
+            return Ok(widened(frame));
+        }
+
+        let witness = seed.deep.as_mut().unwrap_or(&mut words.buf);
+        // An identical owner only proves the preceding input. Moving the
+        // expected picture invalidates that shortcut, even across a wrap.
+        let moved = seed.trail.as_mut().is_some_and(|trail| {
+            if self.next == 0 {
+                trail.rewind(witness, self.interval - 1);
+                true
+            } else {
+                trail.advance(witness, self.next)
+            }
+        });
+        if (shared && !moved) || hold::same(frame, witness) {
             let packet = seed.packets[self.next].clone();
             self.next = (self.next + 1) % self.interval;
             self.hits = self.hits.saturating_add(1);
+            if seed.trail.is_some() {
+                self.moving_hits = self.moving_hits.saturating_add(1);
+            }
             return Ok(Decision::Replay(packet));
         }
-        if complete && self.next != 0 {
+        if self.next != 0 {
+            if let Some(trail) = &mut seed.trail {
+                trail.rewind(witness, self.next);
+            }
             let w = enc.config().width as usize;
-            let input = Frame { y: &witness.y, u: &witness.u, v: &witness.v, y_stride: w, uv_stride: w.div_ceil(2) };
-            for expected in &seed.packets[..self.next] {
+            for (ordinal, expected) in seed.packets[..self.next].iter().enumerate() {
                 if self.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                     return Err(ExportError::Cancelled);
                 }
+                if ordinal != 0
+                    && let Some(trail) = &mut seed.trail
+                {
+                    trail.advance(witness, ordinal);
+                }
+                let input = Frame { y: &witness.y, u: &witness.u, v: &witness.v, y_stride: w, uv_stride: w.div_ceil(2) };
                 self.rebuilt = self.rebuilt.saturating_add(1);
                 if enc.encode(&input).map_err(enc_err)? != *expected {
                     return Err(enc_err("AV1 group prefix changed during reconstruction"));
@@ -127,11 +172,18 @@ impl<'a> Replay<'a> {
     }
 }
 
+fn widened(frame: &Frame420) -> Decision {
+    match frame {
+        Frame420::Bits8(_) => Decision::Widened,
+        Frame420::Bits10(_) => Decision::Fresh,
+    }
+}
+
 impl Drop for Replay<'_> {
     fn drop(&mut self) {
         if self.hits > 0 {
-            log::debug!(target: "effectcraft_export", "AV1 static group lane replayed={} rebuilt={} encodes_avoided={}",
-                self.hits, self.rebuilt, self.hits.saturating_sub(self.rebuilt));
+            log::debug!(target: "effectcraft_export", "AV1 group lane replayed={} moving_group_hits={} rebuilt={} encodes_avoided={}",
+                self.hits, self.moving_hits, self.rebuilt, self.hits.saturating_sub(self.rebuilt));
         }
     }
 }
@@ -145,7 +197,7 @@ impl Seed {
         let samples = deep.map_or(0, |p| p.y.len() + p.u.len() + p.v.len());
         let bytes = (PACKET_ROOM + interval * size_of::<Packet>()).checked_add(samples.checked_mul(size_of::<u16>())?)?;
         let room = Reservation::admit(bytes, budget)?;
-        Some(Self { packets: Vec::with_capacity(interval), remaining: PACKET_ROOM, deep: deep.cloned(), _room: room })
+        Some(Self { packets: Vec::with_capacity(interval), remaining: PACKET_ROOM, deep: deep.cloned(), trail: None, room })
     }
 }
 
@@ -206,6 +258,33 @@ mod tests {
                 let replay = cached.replay.as_ref().unwrap();
                 assert_eq!(replay.hits, (plane + 1) * 6);
                 assert_eq!(replay.rebuilt, (plane + 1) * 2);
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_motion_wraps_and_a_held_input_cannot_hide_a_missing_edit() {
+        for profile in [CodecProfile::Main, CodecProfile::Main10] {
+            // Tail cells overlap on successive changes, then the U edit
+            // holds for one picture. The last picture differs from the key.
+            let pictures = [input(profile, None), input(profile, Some(0)), input(profile, Some(1)), input(profile, Some(2))];
+            let order = [0, 1, 2, 2, 3, 1];
+            for miss in [0, 1, 4] {
+                let mut cached = encoder(profile, 6, RateControlMode::Quality);
+                let mut fresh = encoder(profile, 6, RateControlMode::Quality);
+                cached.replay = Replay::new(&cached.enc, 24, None, None);
+                for i in 0..24 {
+                    // Repeat the previous allocation precisely when a
+                    // different picture is expected, including at wrap.
+                    let pos = if i == 18 + miss { i - 1 } else { i };
+                    let pixels = &pictures[order[pos % 6]];
+                    let a = cached.encode(pixels, i as u64).unwrap().pop().unwrap();
+                    let b = fresh.encode(pixels, i as u64).unwrap().pop().unwrap();
+                    assert_eq!((a.data, a.key, a.cto), (b.data, b.key, b.cto));
+                }
+                let replay = cached.replay.as_ref().unwrap();
+                assert_eq!(replay.moving_hits, 12 + miss);
+                assert_eq!(replay.rebuilt, miss);
             }
         }
     }
