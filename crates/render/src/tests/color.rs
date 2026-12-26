@@ -712,7 +712,7 @@ fn animated_spatial_settings_split_pointwise_runs_without_replaying_expressions(
                 let buf = effectcraft_effects::Buf { img: img.clone(), offset: [-3.0, 1.0], scale: 1.0 };
                 let mut target = CpuFx { accel: None, levels: r.pipe.levels, buf: Some(buf) };
                 let mut timings = Vec::new();
-                let stack = EffectStack { first: 0, adjustment: true, limit: usize::MAX, origin: [0.0; 2] };
+                let stack = EffectStack { first: 0, adjustment: true, window: None, limit: usize::MAX, origin: [0.0; 2] };
                 r.run_effect_stack(&ctx, &layer, stack, timed.then_some(&mut timings), &mut target);
                 target.buf.unwrap().img
             };

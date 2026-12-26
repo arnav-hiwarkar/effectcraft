@@ -4,6 +4,7 @@
 
 mod cards;
 mod crop_window;
+mod limited;
 mod master;
 pub(crate) mod period;
 #[cfg(test)]
@@ -493,13 +494,7 @@ fn valid_surface_bytes(bytes: &[u8], format: SurfaceFormat, (w, h): (u32, u32)) 
     // Preserve the planar Main10 precision and video-range guard. A
     // low-aligned picture has the same byte length as a P010 surface.
     let (y, uv) = bytes.split_at(pixels as usize * 2);
-    let valid = |plane: &[u8], max| {
-        plane.as_chunks::<2>().0.iter().all(|word| {
-            let v = u16::from_le_bytes([word[0], word[1]]);
-            v & 63 == 0 && (64..=max).contains(&(v >> 6))
-        })
-    };
-    valid(y, 940) && valid(uv, 960)
+    limited::p010(y, uv)
 }
 
 impl PlaneSource {
@@ -523,7 +518,7 @@ impl PlaneSource {
         match (self.planar(), frame) {
             (Self::Main10, Frame420::Bits10(p)) => {
                 // Reject full-range or high-aligned samples before the encoder sees them.
-                p.y.iter().all(|y| (64..=940).contains(y)) && p.u.iter().chain(&p.v).all(|c| (64..=960).contains(c))
+                limited::planar(&p.y, &p.u, &p.v)
             }
             (Self::Main10 | Self::Surface(_), _) => false,
             (Self::Rgb8(to), _) => matches!(frame, Frame420::Bits10(_)) == (to.codes == Codes420::Ten),
@@ -1277,11 +1272,11 @@ impl<'a> Cx<'a> {
         Some(hit)
     }
 
-    /// Keep packed draws in bytes. A preview has already been composited,
-    /// so it takes the ordinary complete-buffer branch of the row consumer.
+    /// Both live previews and freshly composited frames can supply row pairs
+    /// directly, with full packed bytes on refusal.
     fn packed_with<T>(&self, r: &Renderer, t: Tick, to: Pack, consume: impl FnOnce(&effectcraft_render::ByteRows<'_>) -> Option<T>) -> Result<T, Vec<u8>> {
         if let Some(hit) = self.preview(r, t) {
-            return Err(hit.packed(to));
+            return hit.packed_with(to, consume);
         }
         r.comp_frame_cpu_packed_with(self.job.comp, t, to, consume)
     }
@@ -1295,7 +1290,7 @@ impl<'a> Cx<'a> {
         if !clipped && let Some(hit) = self.preview(r, t) {
             // Like the normal pass, retire a frame even on an attached but
             // idle accelerator. The caller records the empty source log.
-            let _end = r.accel.map(effectcraft_render::passes::FrameEnd);
+            let _end = r.accel.map(effectcraft_render::passes::CpuFrameEnd);
             return (hit.expanded(), false);
         }
         // With deferred GPU readbacks (a browser worker) the frame renders in passes.
@@ -1403,6 +1398,24 @@ impl<'a> Cx<'a> {
         (1..frames).all(|i| ready() && self.held_key(comp, i) == Some(key)) && ready()
     }
 
+    /// Count the final contiguous run only. A preceding uncertain or
+    /// different picture remains a real input. Never use a key comparison
+    /// alone as permission to publish a repeated picture.
+    pub(crate) fn movie_tail(&self, frames: u64, budget: std::time::Duration) -> u64 {
+        let start = Instant::now();
+        let ready = || self.can_hold() && start.elapsed() < budget;
+        if frames < 2 || self.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu) || !ready() {
+            return 0;
+        }
+        let Some(comp) = self.comp() else { return 0 };
+        let Some(key) = self.held_key(comp, frames - 1) else { return 0 };
+        let mut held = 1;
+        while held < frames.min(600) && ready() && self.held_key(comp, frames - 1 - held) == Some(key) {
+            held += 1;
+        }
+        if held >= 2 && ready() { held } else { 0 }
+    }
+
     /// The runs of consecutive frames of `ks` that show one picture, with its key.
     pub fn runs(&self, comp: &Comp, ks: &[u64]) -> Vec<(Option<u64>, Vec<u64>)> {
         use rayon::prelude::*;
@@ -1463,7 +1476,7 @@ impl<'a> Cx<'a> {
             let to = self.pack(comp, Channels::Rgb);
             let size = (comp.width, comp.height);
             let draw = |k, _| {
-                let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
+                let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
                 self.drawn_noting(k, renderer, |r| {
                     self.packed_with(r, t, to, |rows| if self.cpu_sink { T::from_rows(input, rows, size) } else { None })
                 })
@@ -1582,13 +1595,13 @@ impl<'a> Cx<'a> {
             };
             let pixels = |k: u64, on| match part_of(k) {
                 Some(rect) => {
-                    let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
+                    let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
                     let t = time(k)?;
                     Some(logged(k, &|r| Err(self.packed_region(r, t, rect, self.pack(comp, channels)))))
                 }
                 None => Some(match time(k) {
                     Some(t) => {
-                        let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
+                        let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
                         logged(k, &|r| {
                             self.packed_with(r, t, self.pack(comp, channels), |rows| {
                                 if self.cpu_sink && channels == Channels::Rgb && on == crate::JobRenderer::Cpu {
@@ -2605,7 +2618,7 @@ impl<'a> Cx<'a> {
         let renderer = self.part_renderer(comp, w, h)?;
         let draw = |k, _| {
             let FrameSample::Progressive(t) = self.job.settings.sample(comp, k) else { return None };
-            let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
+            let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
             Some(self.drawn_noting(k, &renderer, |r| self.reference_420(r, comp, t, to)))
         };
         self.render_frames(ks, draw, |_, picture| {
@@ -2786,10 +2799,11 @@ impl<'a> Cx<'a> {
             && let FrameSample::Progressive(t) = self.job.settings.sample(comp, k)
             && let Some(renderer) = self.part_renderer(comp, w, h)
         {
-            let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
+            let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
             return self.drawn_noting(k, &renderer, |r| {
                 if let Some(hit) = self.preview(r, t) {
-                    return Ok(Pixels::from_bytes(input, hit.packed(Pack::Over(comp.background)), size));
+                    let pixels = hit.packed_with(Pack::Over(comp.background), |rows| Pixels::from_rows(input, rows, size));
+                    return Ok(pixels.unwrap_or_else(|rgba| Pixels::from_bytes(input, rgba, size)));
                 }
                 r.comp_frame_cpu_over_with(self.job.comp, t, comp.background, |rows| Pixels::from_rows(input, rows, size))
             }).map_err(Sample::Full);
@@ -5795,6 +5809,13 @@ mod tests {
         assert!(cx.one_movie_picture(4, std::time::Duration::MAX));
         assert!(!cx.one_movie_picture(7, std::time::Duration::MAX));
         assert!(!cx.one_movie_picture(4, std::time::Duration::ZERO));
+        // Equal endpoints must never absorb the middle pulse. At frame
+        // five the new run is only one picture long.
+        assert_eq!(cx.movie_tail(4, std::time::Duration::MAX), 4);
+        assert_eq!(cx.movie_tail(6, std::time::Duration::MAX), 0);
+        assert_eq!(cx.movie_tail(7, std::time::Duration::MAX), 2);
+        assert_eq!(cx.movie_tail(7, std::time::Duration::ZERO), 0);
+        assert_eq!(settled(crate::JobRenderer::Gpu).movie_tail(7, std::time::Duration::MAX), 0);
         let comp = cx.comp().unwrap();
         let size = (Channels::Rgb, comp.width, comp.height);
         let to = Yuv420::default();
@@ -5923,6 +5944,29 @@ mod tests {
         use effectcraft_render::{NoFootage, disk_cache::DiskCache, passes::block_on};
         use effectcraft_time::FrameRate;
 
+        struct Attached(AtomicUsize);
+        impl effectcraft_render::Accelerator for Attached {
+            fn name(&self) -> String {
+                "attached".into()
+            }
+            fn comp_frame(&self, _: &Renderer, _: effectcraft_project::ItemId, _: Tick) -> Option<Image> {
+                panic!("software export requested a GPU frame")
+            }
+            fn supports_effect(&self, _: &str) -> bool {
+                false
+            }
+            fn effects(&self, _: &[effectcraft_render::FxStep], _: &effectcraft_effects::Buf, _: Option<f32>) -> Option<effectcraft_effects::Buf> {
+                None
+            }
+            fn frame_end(&self) {
+                panic!("software export requested GPU cleanup")
+            }
+            fn cpu_frame_end(&self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let attached = Attached(AtomicUsize::new(0));
         let mut project = Project::default();
         project.settings.gpu_acceleration = false;
         let mut comp = Comp::new(33, 19, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
@@ -5941,7 +5985,7 @@ mod tests {
             path: "preview_[#####].png",
             expr: None,
             footage: &NoFootage,
-            accel: Some(&NoAccel),
+            accel: Some(&attached),
             nested_switches: true,
             sink: None,
             options: crate::JobOptions { strict_footage: true, kept: Some(&disk), ..Default::default() },
@@ -5959,10 +6003,13 @@ mod tests {
         let stats = || cx.caches.of(crate::JobRenderer::Cpu).stats();
         let before = stats();
         assert_eq!(cx.frame(comp, 0).data, expected.data);
+        let ends = attached.0.load(Ordering::Relaxed);
+        assert!(ends > 0, "float preview must age the pool");
         let held = Held::<Vec<u8>>::new();
         let size = (Channels::Rgba, comp.width, comp.height);
         let packed = block_on(cx.shared(comp, vec![0], &held, size, (), async |_| Vec::new()));
         assert_eq!(packed[0].as_ref(), &expected.packed(cx.pack(comp, Channels::Rgba)));
+        assert!(attached.0.load(Ordering::Relaxed) > ends, "packed preview must age the pool");
         assert_eq!(stats(), before, "neither path drew a layer");
         let files = cx.kept.get().unwrap().files(0).unwrap();
         assert!(files.is_empty() && files.is_complete() && files.since().is_some());

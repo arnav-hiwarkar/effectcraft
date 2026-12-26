@@ -4,6 +4,7 @@
 
 mod changes;
 mod hold;
+mod recurrent;
 mod still;
 
 use changes::Changes;
@@ -126,6 +127,7 @@ impl HevcPlanes<'_> {
 struct CachedFrame {
     // Bound only after encoding or exact comparison against this slot.
     source: Option<still::Source>,
+    probe: recurrent::Probe,
     // Either the complete input or the first picture that changes refer to.
     input: Arc<Planes<u16>>,
     changes: Option<Arc<Changes>>,
@@ -203,19 +205,18 @@ impl GopCache {
         self.frames[pos].packet.clone()
     }
 
-    // Rebinding a fresh owner at the beginning of a run also verifies the
-    // next identical cached picture. Always return the requested slot's
-    // own packet, even when every input in the group is the same.
+    // A freshly verified owner can also prove another slot referring to
+    // exactly the same retained picture. Emit the requested slot's own
+    // packet, even when the owner recurs after intervening motion.
     fn known_hit(&mut self, index: u64, source: &still::Source) -> Option<Packet> {
         if self.frames.len() != self.interval as usize {
             return None;
         }
         let pos = (index % self.interval) as usize;
         let slot = &self.frames[pos];
-        let prior = &self.frames[if pos == 0 { self.frames.len() - 1 } else { pos - 1 }];
         if slot.bound_to(source) {
             Some(self.hit(pos, None))
-        } else if prior.bound_to(source) && prior.same_picture(slot) {
+        } else if self.frames.iter().any(|f| f.bound_to(source) && f.same_picture(slot)) {
             Some(self.hit(pos, Some(source.clone())))
         } else {
             None
@@ -233,12 +234,18 @@ impl GopCache {
         let full = (p.y.len() + p.u.len() + p.v.len()) * size_of::<u16>();
         // Reserve a single reusable catch-up picture with the first patch.
         let reserve = if self.frames.iter().any(|f| f.changes.is_some()) { 0 } else { full };
-        let (input, changes) = if let Some(held) = last.filter(|f| source.as_ref().is_some_and(|s| f.bound_to(s)) || f.matches(p)) {
+        let tight = full > budget / self.interval as usize;
+        let bound = source.as_ref().and_then(|owner| self.bound_frame(owner));
+        let probe = bound.map_or_else(|| recurrent::Probe::read(p), |f| f.probe);
+        let held = bound
+            .or_else(|| last.filter(|f| f.probe == probe && f.matches(p)))
+            .or_else(|| if tight { self.recurrent(p, probe) } else { None });
+        let (input, changes) = if let Some(held) = held {
             (Arc::clone(&held.input), held.changes.clone())
         } else if let Some(first) = self.frames.first()
             // Avoid scanning small groups that fit already. Give up quickly
             // on dense motion. A full picture may still fit after a hold.
-            && full > budget / self.interval as usize
+            && tight
             && let Some(room) = available.checked_sub(reserve)
             && let Some(delta) = Changes::between(&first.input, p, room.min(full / 16))
         {
@@ -250,7 +257,7 @@ impl GopCache {
         } else {
             return false;
         };
-        self.frames.push(CachedFrame { source, input, changes, packet: packet.clone(), bytes });
+        self.frames.push(CachedFrame { source, probe, input, changes, packet: packet.clone(), bytes });
         true
     }
 }
@@ -403,8 +410,11 @@ impl Hevc<'_> {
         // While filling a group, an unchanged owner can borrow its already
         // widened full picture. A delta's base is never the ready picture.
         let retained = self.gop.as_ref().and_then(|gop| {
-            let last = gop.frames.last()?;
-            (gop.frames.len() < gop.interval as usize && last.changes.is_none() && last.bound_to(source.as_ref()?)).then(|| Arc::clone(&last.input))
+            if gop.frames.len() == gop.interval as usize {
+                return None;
+            }
+            let known = gop.bound_frame(source.as_ref()?)?;
+            known.changes.is_none().then(|| Arc::clone(&known.input))
         });
         let frame;
         let picture = match (pixels, &retained) {
