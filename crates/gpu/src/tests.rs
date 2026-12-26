@@ -2574,6 +2574,36 @@ fn stale_sizes_do_not_starve_a_steady_size() {
 }
 
 #[test]
+fn frame_estimate_counts_reused_textures_but_leaves_idle_viewer_allocations_in_the_pool() {
+    let Some(g) = private_gpu(8 << 20) else { return };
+    let ctx = g.context();
+    let draw = |n| {
+        let mut enc = crate::context::Enc::lent(ctx);
+        let pictures: Vec<_> = (0..n).map(|_| enc.image(256, 256)).collect();
+        drop(pictures);
+    };
+    draw(1);
+    let one = ctx.pool_retained_bytes();
+    draw(3);
+    let all = ctx.pool_retained_bytes();
+    assert!(all > one && one > 0);
+    effectcraft_render::Accelerator::render_begin(&g);
+    assert_eq!(ctx.pool_frame_bytes(), all, "no sample yet");
+    draw(1);
+    draw(1);
+    assert_eq!(ctx.pool_frame_bytes(), one, "the same warm texture was returned twice");
+    assert_eq!(ctx.pool_retained_bytes(), all, "idle textures remain available");
+    draw(3);
+    assert_eq!(ctx.pool_frame_bytes(), all, "the larger working set counts as soon as it is used");
+
+    effectcraft_render::Accelerator::render_begin(&g);
+    draw(1);
+    assert_eq!(ctx.pool_frame_bytes(), one, "a new job measures afresh");
+    drop(crate::context::Enc::lent(ctx).image(1024, 1024));
+    assert_eq!(ctx.pool_frame_bytes(), all, "a texture too large to retain invalidates the discount");
+}
+
+#[test]
 fn software_frames_leave_viewer_evictions_for_the_gpu() {
     let Some(g) = private_gpu(8 << 20) else { return };
     let ctx = g.context();
