@@ -2065,6 +2065,7 @@ impl<'a> Cx<'a> {
             {
                 let compatible = match (input, b.picture.as_ref()) {
                     (Input::Yuv420(to), Pixels::Yuv420(mode, planes)) => to == *mode && planes.fits(w, h),
+                    (Input::ByteSurface(to), Pixels::ByteSurface(mode, bytes)) => to == *mode && to.byte_len(w, h) == Some(bytes.len()),
                     (Input::Rgba8, Pixels::Rgba(_)) => true,
                     _ => false,
                 };
@@ -4111,6 +4112,26 @@ mod tests {
             let expected = to.convert(&rgba, comp.width as usize, comp.height as usize);
             let Pixels::Yuv420(_, actual) = picture.as_ref() else { panic!("missing movie planes") };
             assert_eq!(actual, &expected, "frame {k}");
+        }
+
+        use crate::encode::ByteSurface::{Nv12, P010Le};
+
+        // The same certificate may span submission windows, but only for
+        // the exact layout. Changing the input must invalidate that tail.
+        let held = Held { certify: true, ..Held::new() };
+        let batch = |ks, layout| block_on(cx.movie_frames(comp, ks, &held, (Channels::Rgb, comp.width, comp.height), Input::ByteSurface(layout)));
+        let first = batch(vec![0, 1], Nv12);
+        let second = batch(vec![2, 3], Nv12);
+        assert!(Arc::ptr_eq(&first[0], &second[1]));
+        let mut next = batch(vec![4], P010Le);
+        next.extend(batch(vec![5, 6], P010Le));
+        assert_eq!(next.len(), 3);
+        for (i, picture) in next.iter().enumerate() {
+            let img = full.comp_frame(id, rate.tick_of(4 + i as i64));
+            let expected = Input::ByteSurface(P010Le).of_rgba8(img.to_rgba8_over(comp.background), comp.width, comp.height);
+            let Pixels::ByteSurface(P010Le, actual) = picture.as_ref() else { panic!("wrong surface") };
+            let Pixels::ByteSurface(_, expected) = expected else { panic!("missing reference") };
+            assert_eq!(*actual, expected);
         }
     }
 

@@ -26,11 +26,19 @@ impl ByteSurface {
         (w as usize).checked_mul(if self == Self::Nv12 { 1 } else { 2 })
     }
 
+    pub(crate) fn byte_len(self, w: u32, h: u32) -> Option<usize> {
+        if h == 0 || !h.is_multiple_of(2) {
+            return None;
+        }
+        let y = self.stride(w)?.checked_mul(h as usize)?;
+        y.checked_add(y / 2)
+    }
+
     pub(in crate::encode) fn pack(self, rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
-        let len = self.stride(w)?.checked_mul(h as usize)?;
+        let len = self.byte_len(w, h)?;
         let mut dst = Vec::new();
-        dst.try_reserve_exact(len.checked_add(len / 2)?).ok()?;
-        dst.resize(len + len / 2, 0);
+        dst.try_reserve_exact(len).ok()?;
+        dst.resize(len, 0);
         self.write(&mut dst, rgba, PxRect { x0: 0, y0: 0, x1: w, y1: h }, w)?;
         Some(dst)
     }
