@@ -101,19 +101,14 @@ impl Order {
         let Self::Shown { clock, seen, taken } = self else {
             return offset == 0 && after as usize == i + 1;
         };
-        let offset = i64::from(offset);
         let after = after as usize;
-        if offset < 0 || (i == 0 && offset != clock.delay) || after < *taken || !(i + 1..=seen.len()).contains(&after) {
+        if after < *taken || !(i + 1..=seen.len()).contains(&after) {
             return false;
         }
         *taken = after;
-        let moved = offset - clock.delay;
-        if moved % clock.step != 0 {
-            return false;
-        }
         // A future reference picture can be coded early, but cannot be
         // emitted before its input has reached the encoder.
-        let place = usize::try_from(i as i64 + moved / clock.step).ok().filter(|&at| at < after).and_then(|at| seen.get_mut(at));
+        let place = clock.shown(i, offset).filter(|&at| at < after).and_then(|at| seen.get_mut(at));
         place.is_some_and(|seen| !std::mem::replace(seen, true))
     }
 }

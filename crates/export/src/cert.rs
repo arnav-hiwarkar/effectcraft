@@ -535,13 +535,15 @@ impl ExactBatch {
     pub(crate) fn for_splice(cx: &crate::Cx<'_>, frames: &[u64]) -> Option<Self> {
         use effectcraft_project::render_queue::{OutputFormat, RateControlMode};
 
-        // Only the HEVC mux path can suspend disk capture while emitting
-        // an undrawn group. Other callers must still be detached.
-        let queued_hevc = cx.splice_replay
-            && cx.output.format == OutputFormat::Hevc
-            && cx.output.codec.rate_control == RateControlMode::Quality
-            && cx.job.sink.is_none();
-        if !queued_hevc && !detached(cx.job) {
+        // The muxer suspends disk capture over undrawn closed groups.
+        // Continuous AVC cannot resume without its earlier rate history.
+        let independent = match cx.output.format {
+            OutputFormat::Hevc => cx.output.codec.rate_control == RateControlMode::Quality,
+            OutputFormat::H264 => cx.even_groups,
+            _ => false,
+        };
+        let queued = cx.splice_replay && independent && cx.job.sink.is_none();
+        if !queued && !detached(cx.job) {
             return None;
         }
         Self::for_movie(cx, None, frames, true)

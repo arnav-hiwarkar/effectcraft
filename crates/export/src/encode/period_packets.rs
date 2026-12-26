@@ -9,6 +9,7 @@ use effectcraft_project::render_queue::ReplayMiss;
 use effectcraft_render::memory::MemoryHolder;
 
 use super::Packet;
+use crate::kept::TrackClock;
 use crate::pipeline::period::{self, Hit};
 use crate::reuse::Reservation;
 
@@ -47,6 +48,8 @@ struct Seed {
 /// Count *all* fresh packets, including unretained intros and gaps, to keep
 /// offsets in the planner's coordinate system.
 struct Dictionary {
+    /// Present only for independent software AVC groups, including B pictures.
+    avc: Option<TrackClock>,
     // Fresh start and last destination. Packet slots stay stable even
     // after their payloads have been released.
     sources: Vec<(usize, u64)>,
@@ -67,14 +70,22 @@ enum Refusal {
 }
 
 impl PeriodPackets {
-    pub(super) fn new(job: &crate::Cx<'_>, comp: &effectcraft_project::Comp, total: u64, keyint: u32, splice: bool) -> Option<Self> {
+    pub(super) fn new(
+        job: &crate::Cx<'_>,
+        comp: &effectcraft_project::Comp,
+        total: u64,
+        keyint: u32,
+        splice: bool,
+        avc: Option<TrackClock>,
+    ) -> Option<Self> {
         let budget = job.options.cache_budget;
         let bytes = budget.unwrap_or(MAX_SEED_BYTES).min(MAX_SEED_BYTES);
         let claim = Claim::new(bytes)?;
         let reservation = Reservation::admit(bytes, budget)?;
         let mut hits = period::plan(job, comp, total, keyint, splice, bytes)?;
         let remaining = bytes.checked_sub(hits.capacity().checked_mul(size_of::<Hit>())?)?;
-        let dictionary = Dictionary::new(&hits, keyint as usize, remaining)?;
+        let mut dictionary = Dictionary::new(&hits, keyint as usize, remaining)?;
+        dictionary.avc = avc;
         job.plan_replay(u64::try_from(hits.len()).ok()?.checked_mul(u64::from(keyint))?);
         hits.reverse();
         let seed = Seed { hits, dictionary, _reservation: reservation, _claim: claim };
@@ -97,11 +108,11 @@ impl PeriodPackets {
             Ok(()) => {}
             Err(Refusal::Overflow) => {
                 let _ = job.replay_miss.set(ReplayMiss::Storage);
-                log::debug!(target: "effectcraft_export", "HEVC group exceeded replay storage, encoding its repeats fresh");
+                log::debug!(target: "effectcraft_export", "Group exceeded replay storage, encoding its repeats fresh");
             }
             Err(Refusal::Invalid) => {
                 let _ = job.replay_miss.set(ReplayMiss::Capture);
-                log::debug!(target: "effectcraft_export", "Abandoned HEVC replay after a packet refusal");
+                log::debug!(target: "effectcraft_export", "Abandoned group replay after a packet refusal");
                 self.seed = None;
             }
         }
@@ -120,7 +131,7 @@ impl PeriodPackets {
     }
 }
 
-// The pinned software encoder emits one length-prefixed slice, layer and
+// The pinned software HEVC encoder emits one length-prefixed slice, layer and
 // temporal id zero, PPS 0. Check the first-slice flag and the slice type too.
 fn closed_sample(packet: &Packet, ordinal: usize) -> bool {
     let Some((length, nal)) = packet.data.split_first_chunk::<4>() else { return false };
@@ -136,6 +147,22 @@ fn closed_sample(packet: &Packet, ordinal: usize) -> bool {
         let poc = ((*first & 7) << 5) | (*second >> 3);
         *kind == 1 << 1 && *first >> 3 == 0b11010 && usize::from(poc) == ordinal
     }
+}
+
+/// Validate the actual length-prefixed picture, including multi-slice
+/// outputs, before trusting the encoder's sync bit at a new boundary.
+fn avc_sample(packet: &Packet, ordinal: usize) -> bool {
+    packet.key == (ordinal == 0) && crate::hardware::picture(crate::HardwareCodec::H264, &packet.data) == Ok(packet.key)
+}
+
+/// The source has already been drained. Every display tick must occur
+/// exactly once within this complete interval before the first mux write.
+fn avc_clock(clock: TrackClock, packets: &[Packet]) -> bool {
+    let mut seen = [false; 256];
+    let Some(slots) = seen.get_mut(..packets.len()) else { return false };
+    packets.len() >= 2 && packets.iter().enumerate().all(|(i, p)| {
+        clock.shown(i, p.cto).and_then(|at| slots.get_mut(at)).is_some_and(|used| !std::mem::replace(used, true))
+    })
 }
 
 impl Dictionary {
@@ -167,7 +194,7 @@ impl Dictionary {
         let mut packets = Vec::new();
         packets.try_reserve_exact(frames).ok()?;
         let remaining = room.checked_sub(packets.capacity().checked_mul(size_of::<Packet>())?)?;
-        Some(Self { sources, retired: None, keyint, fresh: 0, bypass: 0, remaining, packets })
+        Some(Self { avc: None, sources, retired: None, keyint, fresh: 0, bypass: 0, remaining, packets })
     }
 
     // The caller borrows the group until muxing finishes. Only the next
@@ -207,7 +234,7 @@ impl Dictionary {
         let slot = self.sources.binary_search_by_key(&hit.source, |s| s.0).ok()?;
         let start = slot.checked_mul(self.keyint)?;
         let group = self.packets.get(start..start.checked_add(self.keyint)?)?;
-        if group.iter().any(|p| p.data.is_empty()) {
+        if group.iter().any(|p| p.data.is_empty()) || self.avc.is_some_and(|clock| !avc_clock(clock, group)) {
             return None;
         }
         if self.sources[slot].1 == hit.at {
@@ -223,17 +250,18 @@ impl Dictionary {
             return Err(Refusal::Invalid);
         }
         let mut result = Ok(());
+        let valid = if self.avc.is_some() { avc_sample } else { closed_sample };
         for packet in packets {
             if self.bypass != 0 {
                 let ordinal = (self.keyint - self.bypass % self.keyint) % self.keyint;
-                if !closed_sample(packet, ordinal) {
+                if !valid(packet, ordinal) {
                     return Err(Refusal::Invalid);
                 }
                 self.bypass -= 1;
                 continue;
             }
             let ordinal = self.fresh % self.keyint;
-            if !closed_sample(packet, ordinal) {
+            if !valid(packet, ordinal) {
                 return Err(Refusal::Invalid);
             }
             let source = self.fresh - ordinal;

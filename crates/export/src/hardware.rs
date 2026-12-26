@@ -1009,7 +1009,7 @@ fn next_nal<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
 }
 
 /// Whether `sample`, which must be one picture of whole NAL units, is a clean start for decoding.
-fn picture(codec: HardwareCodec, sample: &[u8]) -> std::result::Result<bool, String> {
+pub(crate) fn picture(codec: HardwareCodec, sample: &[u8]) -> std::result::Result<bool, String> {
     if codec == HardwareCodec::Av1 {
         return obu::picture(sample);
     }

@@ -1525,7 +1525,15 @@ fn movie_stream<'c, 'a>(
     (plan, stream)
 }
 
-fn movie_runs(job: &Cx, comp: &Comp, tracks: &MovieTracks, keyint: u32, encoder: &dyn VideoEncoder, runs: &mut Runs<'_, '_, '_>) -> Result<MovieRuns> {
+fn movie_runs(
+    job: &Cx,
+    comp: &Comp,
+    tracks: &MovieTracks,
+    keyint: u32,
+    plan: StreamPlan,
+    encoder: &dyn VideoEncoder,
+    runs: &mut Runs<'_, '_, '_>,
+) -> Result<MovieRuns> {
     let MovieTracks { w, h, rate, total, .. } = *tracks;
     let fmt = job.output.format;
     check_movie_stop(job)?;
@@ -1536,8 +1544,16 @@ fn movie_runs(job: &Cx, comp: &Comp, tracks: &MovieTracks, keyint: u32, encoder:
     // Keep the boundary even if storage is abandoned before reaching it.
     let mut fresh_end = total;
     let mut capture = None;
-    let splice = fmt == OutputFormat::Hevc && job.splice_replay;
-    if fmt == OutputFormat::Hevc
+    // An IDR alone does not reset continuous VBR. Only EvenGroups guarantees
+    // a new controller and a complete drain, including reordered pictures.
+    let avc = plan.even.filter(|_| {
+        fmt == OutputFormat::H264
+            && job.output.h264_preset != H264Preset::Auto
+            && keyint >= 2
+            && job.settings.color_depth.resolve(job.project.settings.bit_depth) == BitDepth::Bpc8
+    });
+    let splice = job.splice_replay;
+    if (avc.is_some() || fmt == OutputFormat::Hevc)
         && keyint > 0
         && !cfg!(target_arch = "wasm32")
         && (splice || crate::switch::Exact::PeriodReplay.on())
@@ -1545,15 +1561,15 @@ fn movie_runs(job: &Cx, comp: &Comp, tracks: &MovieTracks, keyint: u32, encoder:
         && (1..=i64::from(u32::MAX)).contains(&rate.den)
         && u16::try_from(w).is_ok()
         && u16::try_from(h).is_ok()
-        && (splice || !wants_audio(job))
+        && ((splice && fmt == OutputFormat::Hevc) || !wants_audio(job))
         && first == Some(total)
         && job.output.channels == Channels::Rgb
         && !job.options.staged_timeline
         && job.sink.is_none()
         && (job.options.kept.is_none() || runs.allows_local_splice())
         && job.options.hardware.is_none()
-        && encoder.repeatable_interval(job.project.settings.bit_depth) == Some(keyint)
-        && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice))
+        && (avc.is_some() || encoder.repeatable_interval(job.project.settings.bit_depth) == Some(keyint))
+        && let Some(mut store) = job.timed(Stage::Render, || period_packets::PeriodPackets::new(job, comp, total, keyint, splice, avc))
         && let Some(end) = store.next_hit()
     {
         fresh_end = end;
@@ -1602,7 +1618,7 @@ fn replay_groups(
             emit(packet, *at + 1)?;
             *at += 1;
         }
-        log::debug!(target: "effectcraft_export", "Replayed closed HEVC group {start}..{} from this export", *at);
+        log::debug!(target: "effectcraft_export", "Replayed closed {:?} group {start}..{} from this export", job.output.format, *at);
     }
     if let Some(stream) = stream {
         stream.begin(*at);
@@ -1751,7 +1767,7 @@ async fn movie_attempt<'a>(
     check_movie_stop(job)?;
     let mut runs = Runs::new(stream.as_ref(), total, plan.ahead(window.frames));
     runs.repeat(opening.lanes());
-    let MovieRuns { first_run, mut fresh_end, mut capture } = movie_runs(job, comp, &tracks, keyint, opening.first()?.as_ref(), &mut runs)?;
+    let MovieRuns { first_run, mut fresh_end, mut capture } = movie_runs(job, comp, &tracks, keyint, plan, opening.first()?.as_ref(), &mut runs)?;
     let replay_parallel = first_run.is_none() && opening.parallel();
     let mut gops = encoders.initial_run(job, &tracks, opening, first_run)?;
     if first_run.is_none() {
@@ -1925,8 +1941,8 @@ async fn movie_attempt<'a>(
             break;
         }
         if i == fresh_end {
-            // No queued pictures straddle this IDR. The software HEVC encoder emits
-            // immediately and has no delayed samples to drain at an intermediate seam.
+            // No queued pictures straddle this IDR. HEVC emits immediately,
+            // and EvenGroups drains AVC on the last input of each interval.
             fresh_end = replay_groups(job, &mut i, total, &mut capture, stream.as_ref(), |packet, taken| {
                 // Replayed packets already have a source and must never re-enter either capture.
                 let sample = WriteSample { data: &packet.data, duration: rate.den as u32, composition_offset: packet.cto, is_sync: packet.key };

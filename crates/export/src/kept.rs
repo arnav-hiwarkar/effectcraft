@@ -283,9 +283,24 @@ pub(crate) enum Grid {
 
 /// The MP4 track has one edit for all its groups, including a singleton tail.
 #[derive(Clone, Copy)]
-struct TrackClock {
+pub(crate) struct TrackClock {
     step: i64,
     delay: i64,
+}
+
+impl TrackClock {
+    /// Group-relative display position under the movie's single track edit.
+    pub(crate) fn shown(self, i: usize, offset: i32) -> Option<usize> {
+        let offset = i64::from(offset);
+        if self.step <= 0 || (self.delay != 0 && self.delay != self.step) || offset < 0 || (i == 0 && offset != self.delay) {
+            return None;
+        }
+        let moved = offset - self.delay;
+        if moved % self.step != 0 {
+            return None;
+        }
+        usize::try_from(i64::try_from(i).ok()?.checked_add(moved / self.step)?).ok()
+    }
 }
 
 /// How this encoder divides the output. The muxer's final track description can still change
@@ -298,7 +313,7 @@ pub(crate) struct StreamPlan {
     total: u64,
     /// Each group has its own encoder and rate control ([`StreamPlan::even`]): the length of a
     /// frame in the track's timescale, to check the order of pictures by.
-    even: Option<TrackClock>,
+    pub(crate) even: Option<TrackClock>,
 }
 
 impl StreamPlan {
@@ -1530,7 +1545,10 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
     pub(crate) fn allows_local_splice(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.stream.is_some_and(|stream| stream.segment_spill() && stream.even.is_none() && stream.kept.idle.is_none())
+            self.stream.is_some_and(|stream| {
+                let avc = stream.cx.output.format == OutputFormat::H264 && stream.even.is_some() && stream.independent();
+                stream.kept.idle.is_none() && (avc || (stream.segment_spill() && stream.even.is_none()))
+            })
         }
         #[cfg(target_arch = "wasm32")]
         {
