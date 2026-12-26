@@ -389,16 +389,16 @@ index 0000000000..0f1b439e4f
 +    }
 +}
 diff --git a/crates/video/src/av1/encode/README.md b/crates/video/src/av1/encode/README.md
-index 0fd60c50fd..e63f1c27e1 100644
+index 0fd60c50fd..2d226c6892 100644
 --- a/crates/video/src/av1/encode/README.md
 +++ b/crates/video/src/av1/encode/README.md
 @@ -46,6 +46,9 @@ the feature and supports 8- and 10-bit input.
    from neighbour / co-located / parent candidates, a whole-sample diamond search and half- then
    quarter-sample refinement (`allow_high_precision_mv` = 0); the normative 8-tap `EIGHTTAP`
    prediction for luma and chroma; skip blocks; per-block intra / inter choice.
-+- **At rest**: a superblock whose source didn't change, nor that around it, and that the last search
-+  skipped without motion, is skipped again without a search. A frame of only those has loop filter
-+  level 0, so that it is the frame before, and nothing else is done.
++- **At rest**: an unchanged superblock with unchanged neighbours can skip a search at the
++  same or a coarser quantiser if the last search skipped it without motion and deblocking
++  left its samples unchanged. A picture of only such blocks uses loop filter level 0.
  - **Residual**: one transform per plane and block (4x4 ... 32x32): for intra luma `DCT_DCT` or
    the mode's preferred `ADST` combination (rate-distortion choice over the two best modes), the
    mode-dependent type for intra chroma, `DCT_DCT` for inter blocks; dead-zone quantisation with the
@@ -1779,7 +1779,7 @@ index 47136418ff..e8cdfc702a 100644
 +    })
 +}
 diff --git a/crates/video/src/av1/encode/mod.rs b/crates/video/src/av1/encode/mod.rs
-index d6632a94dc..acf5666b87 100644
+index d6632a94dc..8078df5060 100644
 --- a/crates/video/src/av1/encode/mod.rs
 +++ b/crates/video/src/av1/encode/mod.rs
 @@ -18,6 +18,8 @@ mod pred;
@@ -1859,7 +1859,7 @@ index d6632a94dc..acf5666b87 100644
 +        let [y, u, v] = [0, 1, 2].map(|p| self.geom.visible(p));
 +        let view = |data, stride, (w, h)| View { data, stride, w, h };
 +        let now = [view(frame.y, frame.y_stride, y), view(frame.u, frame.uv_stride, u), view(frame.v, frame.uv_stride, v)];
-+        self.source.as_ref().is_some_and(|source| rest::same(now, self.views(source)))
++        self.source.as_ref().is_some_and(|source| rest::same(now, self.views(source), (1u16 << self.cfg.bit_depth) - 1))
 +    }
 +
 +    /// Codes a frame all of which rests as the last one, `refr`.
@@ -1909,7 +1909,7 @@ index d6632a94dc..acf5666b87 100644
 -        loop_filter(&mut dec.rec, &tw.lf_info(), [lf_level; 4], self.cfg.bit_depth as u32, false, 1);
 +        loop_filter(&mut dec.rec, &tw.lf_info(), [lf_level; 4], self.cfg.bit_depth as u32);
 +        let mut rest = refr.map_or_else(Default::default, |r| r.rest.clone());
-+        rest.coded(self.views(src), refr.map(|r| self.views(&r.planes)), &still, qidx, |r, c| tw.at_rest(r * 16, c * 16));
++        rest.coded(self.views(src), refr.map(|r| self.views(&r.planes)), self.views(&dec.rec), &still, qidx, |r, c| tw.at_rest(r * 16, c * 16));
          let (tile, cdfs) = tw.finish();
 +        let rf = RefFrame { planes: Arc::new(dec.rec), mvs: dec.mvs, lf_level, cdfs, rest };
 +        (self.frame_obu(key, qidx, lf_level, &tile), rf)
@@ -2015,6 +2015,71 @@ index d6632a94dc..acf5666b87 100644
          let first = self.frame_num == 0;
          let (budget, q_start) = rc.frame_budget(self.cfg.keyint, key);
          // pay back the accumulated deviation over the next RC_PAYBACK frames
+@@ -709,3 +773,64 @@ impl Encoder {
+         }))
+     }
+ }
++
++#[cfg(test)]
++mod rest_tests {
++    use super::*;
++
++    #[test]
++    fn rest_waits_for_the_second_beneficial_filter_pass() {
++        for bit_depth in [8, 10] {
++            let scale = 1u16 << (bit_depth - 8);
++            let cfg = EncoderConfig { bit_depth, rate: RateControl::ConstantQ(255), ..EncoderConfig::new(16, 8, 30, 1) };
++            let mut enc = Encoder::new(cfg).unwrap();
++            let uv = [128 * scale; 32];
++            let neutral = [128 * scale; 128];
++            let key = Frame { y: &neutral, u: &uv, v: &uv, y_stride: 16, uv_stride: 8 };
++            assert!(enc.encode(&key).unwrap().keyframe);
++            // Start with a step across two skipped 8x8 blocks. The wide filter rounds at
++            // the coded bit depth, so the 10-bit target is not just the 8-bit row scaled up.
++            let plane = &mut Arc::get_mut(&mut enc.refr.as_mut().unwrap().planes).unwrap()[0];
++            for row in plane.data.chunks_mut(plane.stride) {
++                row[8..].fill(170 * scale);
++            }
++            let mut row = [128 * scale; 16];
++            row[0] += scale;
++            row[5..11].copy_from_slice(if bit_depth == 8 { &[133, 139, 145, 153, 160, 165] } else { &[533, 554, 580, 612, 638, 659] });
++            row[11..].fill(170 * scale);
++            let y = row.repeat(8);
++            let frame = Frame { y: &y, ..key };
++            let mut encode = || {
++                enc.encode(&frame).unwrap();
++                let sse = enc.last_reconstruction().unwrap()[0].iter().zip(&y).map(|(&a, &b)| u32::from(a.abs_diff(b)).pow(2)).sum::<u32>();
++                let rf = enc.refr.as_ref().unwrap();
++                (rf.lf_level, sse, rf.rest.was_kept())
++            };
++            let (first, a, _) = encode();
++            let (second, b, kept) = encode();
++            assert!(first > 0 && second > 0 && !kept && b < a, "{bit_depth}-bit luma SSE {a} -> {b}");
++            assert!(!encode().2);
++            assert!(encode().2);
++        }
++    }
++
++    #[test]
++    fn rest_compares_clamped_samples_and_ignores_padding_but_checks_u() {
++        for bit_depth in [8, 10] {
++            let cfg = EncoderConfig { bit_depth, ..EncoderConfig::new(8, 8, 30, 1) };
++            let mut enc = Encoder::new(cfg).unwrap();
++            let max = (1u16 << bit_depth) - 1;
++            let mut u = [max + 1; 19];
++            let y = [max / 2; 64];
++            let v = [max / 2; 19];
++            let key = Frame { y: &y, u: &u, v: &v, y_stride: 8, uv_stride: 5 };
++            enc.encode(&key).unwrap();
++            assert!(enc.unchanged(&key));
++            u[4] = 0;
++            u[18] = max;
++            assert!(enc.unchanged(&Frame { y: &y, u: &u, v: &v, y_stride: 8, uv_stride: 5 }));
++            u[18] -= 1;
++            assert!(!enc.unchanged(&Frame { y: &y, u: &u, v: &v, y_stride: 8, uv_stride: 5 }));
++        }
++    }
++}
 diff --git a/crates/video/src/av1/encode/pred.rs b/crates/video/src/av1/encode/pred.rs
 index 6c2bf3b0ce..d4c69d6ec7 100644
 --- a/crates/video/src/av1/encode/pred.rs
@@ -6117,10 +6182,10 @@ index 50f4fcdcda..3ed5b2e9dd 100644
  
 diff --git a/crates/video/src/par.rs b/crates/video/src/par.rs
 new file mode 100644
-index 0000000000..156f3d8988
+index 0000000000..cbd41f9174
 --- /dev/null
 +++ b/crates/video/src/par.rs
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,115 @@
 +//! Work done side by side with the `threads` feature, one after the other without.
 +
 +/// `f` of every item.
@@ -6156,6 +6221,9 @@ index 0000000000..156f3d8988
 +            rayon::scope(|scope| wave.run(scope, 0, 0));
 +        }
 +    }
++    // In raster order the entire preceding row is complete for either dependency.
++    #[cfg(not(feature = "threads"))]
++    let _ = corner;
 +    #[cfg(not(feature = "threads"))]
 +    for r in 0..rows {
 +        for c in 0..cols {
@@ -6235,14 +6303,15 @@ index 0000000000..156f3d8988
 +}
 diff --git a/crates/video/src/rest.rs b/crates/video/src/rest.rs
 new file mode 100644
-index 0000000000..142f237a57
+index 0000000000..f9ad848d96
 --- /dev/null
 +++ b/crates/video/src/rest.rs
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,270 @@
 +//! Which 64x64 blocks of a picture can be left as the picture before has them, without looking for
 +//! a better coding. Such a block rests: its source and that of the blocks around it haven't changed,
 +//! and the last full search of it found that skipping all of it, without motion, was the best that the
-+//! quantiser of the time, or a finer one than now, could do.
++//! quantiser of the time, or a finer one than now, could do. Deblocking must also have left its
++//! visible samples unchanged.
 +
 +use crate::par;
 +
@@ -6310,9 +6379,10 @@ index 0000000000..142f237a57
 +    par::map((0..p[0].h.div_ceil(SIZE)).collect(), |r| (0..cols).map(|c| f(r, c)).collect::<Vec<_>>()).into_iter().flatten().collect()
 +}
 +
-+/// Whether two pictures are the same.
-+pub(crate) fn same<S: Sample>(a: Views<S>, b: Views<S>) -> bool {
-+    !lab('0') && a.into_iter().zip(b).all(|(a, b)| a.rows().eq(b.rows()))
++/// Compare input with the stored source in the same sample range used when loading the planes.
++pub(crate) fn same<S: Sample + Ord>(input: Views<S>, source: Views<S>, max: S) -> bool {
++    !lab('0')
++        && input.into_iter().zip(source).all(|(a, b)| a.rows().zip(b.rows()).all(|(a, b)| a == b || a.iter().zip(b).all(|(&x, &y)| x.min(max) == y)))
 +}
 +
 +/// What a full search found: that skipping the block is best at this quantiser, which leaves this
@@ -6365,11 +6435,12 @@ index 0000000000..142f237a57
 +
 +    /// The last picture was coded: the blocks `still` as they were before, the others at `q`, and of
 +    /// those `skipped(row, column)` without motion or a residual. `before` is what it was predicted
-+    /// from, if anything.
++    /// from, if anything, and `after` is its filtered reconstruction.
 +    pub fn coded<S: Sample>(
 +        &mut self,
 +        src: Views<S>,
 +        before: Option<Views<S>>,
++        after: Views<S>,
 +        still: &[bool],
 +        q: u8,
 +        skipped: impl Fn(usize, usize) -> bool + Sync + Send,
@@ -6380,12 +6451,28 @@ index 0000000000..142f237a57
 +        let cols = src[0].w.div_ceil(SIZE);
 +        let found = each(src, |r, c| {
 +            let i = r * cols + c;
-+            if still.get(i).is_some_and(|&still| still) {
++            let before = before?;
++            let reused = still.get(i).copied().unwrap_or(false);
++            if !reused && !skipped(r, c) {
++                return None;
++            }
++            // A zero-motion skip copies the reference. Even a beneficial filter change needs
++            // another search: the same edge can improve again on the next picture. This also
++            // applies to a previously resting block filtered beside a moving neighbour.
++            if !rows(before, r, c).eq(rows(after, r, c)) {
++                return None;
++            }
++            if reused {
 +                return self.found.get(i).copied().flatten();
 +            }
-+            before.filter(|_| skipped(r, c)).map(|before| Found { q, error: error(src, before, r, c) })
++            Some(Found { q, error: error(src, after, r, c) })
 +        });
 +        *self = Rest { found, kept: false };
++    }
++
++    #[cfg(test)]
++    pub(crate) fn was_kept(&self) -> bool {
++        self.kept
 +    }
 +
 +    /// The last picture was coded as the one before it.
@@ -6426,7 +6513,7 @@ index 0000000000..142f237a57
 +        let before = src.with(0, 130, 70, 3);
 +        let mut rest = Rest::default();
 +        assert!(!rest.whole(src.views(), before.views(), 50));
-+        rest.coded(src.views(), Some(before.views()), &[], 50, |r, c| (r, c) != (0, 5));
++        rest.coded(src.views(), Some(before.views()), before.views(), &[], 50, |r, c| (r, c) != (0, 5));
 +        let still = |rest: &Rest, src: &Picture, before: &Picture, q: u8| -> Vec<usize> {
 +            let still = rest.still(src.views(), source().views(), before.views(), q);
 +            still.iter().enumerate().filter_map(|(i, &still)| (!still).then_some(i)).collect()
@@ -6440,12 +6527,50 @@ index 0000000000..142f237a57
 +        assert_eq!(still(&rest, &src, &before.with(0, 131, 70, 1), 50), [5, 8]);
 +        // What rested keeps what its search found, however often it rested.
 +        let once: Vec<bool> = (0..18).map(|i| i != 5).collect();
-+        rest.coded(src.views(), Some(before.views()), &once, 70, |_, _| true);
++        rest.coded(src.views(), Some(before.views()), before.views(), &once, 70, |_, _| true);
 +        assert_eq!(still(&rest, &src, &before, 69), [5]);
 +        assert!(rest.whole(src.views(), before.views(), 70) && !rest.whole(src.views(), before.views(), 69));
 +        // Nothing rests after a picture that was predicted from nothing.
-+        rest.coded(src.views(), None::<Views<u8>>, &[], 50, |_, _| true);
++        rest.coded(src.views(), None::<Views<u8>>, src.views(), &[], 50, |_, _| true);
 +        assert_eq!(still(&rest, &src, &before, 50), all);
++    }
++
++    #[test]
++    fn filtering_even_one_chroma_sample_revokes_rest_until_a_stable_search() {
++        let src = source();
++        let previous = src.with(1, 164, 69, 2);
++        let filtered = src.with(1, 164, 69, 1);
++        let mut rest = Rest::default();
++        let eligible = |rest: &Rest, reference: &Picture| rest.still(src.views(), src.views(), reference.views(), 50);
++        rest.coded(src.views(), Some(previous.views()), filtered.views(), &[], 50, |_, _| true);
++        let still = eligible(&rest, &filtered);
++        assert!(still[..17].iter().all(|&v| v) && !still[17]);
++        assert!(!rest.whole(src.views(), filtered.views(), 50));
++        rest.coded(src.views(), Some(filtered.views()), filtered.views(), &still, 50, |_, _| true);
++        assert!(rest.whole(src.views(), filtered.views(), 50));
++        rest.keep();
++        // Neighbouring activity changes the reconstruction of a reused block in a mixed frame.
++        let mut mixed = eligible(&rest, &filtered);
++        mixed[0] = false;
++        rest.coded(src.views(), Some(filtered.views()), src.views(), &mixed, 50, |_, _| true);
++        assert!(!eligible(&rest, &src)[17]);
++    }
++
++    #[test]
++    fn drift_limit_survives_a_kept_picture_then_a_mixed_one() {
++        let src = source();
++        let before = src.with(0, 0, 0, 40);
++        let mut rest = Rest::default();
++        rest.coded(src.views(), Some(before.views()), before.views(), &[], 50, |_, _| true);
++        assert!(rest.whole(src.views(), before.views(), 50));
++        rest.keep();
++        let mut mixed = vec![true; 18];
++        mixed[1] = false;
++        rest.coded(src.views(), Some(before.views()), before.views(), &mixed, 70, |_, _| true);
++        let limit = before.with(0, 1, 0, 10);
++        let beyond = limit.with(0, 2, 0, 1);
++        assert!(rest.still(src.views(), src.views(), limit.views(), 50)[0]);
++        assert!(!rest.still(src.views(), src.views(), beyond.views(), 50)[0]);
 +    }
 +
 +    fn source() -> Picture {
@@ -6453,16 +6578,16 @@ index 0000000000..142f237a57
 +    }
 +}
 diff --git a/crates/video/src/vp9/encode/README.md b/crates/video/src/vp9/encode/README.md
-index 38d4589a6b..e51ebd8136 100644
+index 38d4589a6b..41eeb3c7bc 100644
 --- a/crates/video/src/vp9/encode/README.md
 +++ b/crates/video/src/vp9/encode/README.md
 @@ -13,6 +13,9 @@ A small VP9 encoder for WebM export (profile 0, 8-bit 4:2:0, BT.709).
    (`error_resilient_mode` = 1: no dependence on earlier probability contexts or motion vectors),
    so `UsePrevFrameMvs` is never needed. No high-precision (1/8) vectors, no compound prediction,
    no intra blocks inside inter frames.
-+* **At rest**: a 64×64 superblock whose source didn't change, nor that around it, and that the last
-+  search skipped without motion, is skipped again as one block without a search. A picture of only
-+  those is written with loop filter level 0, so that it is the picture before, and nothing else is done.
++* **At rest**: an unchanged superblock with unchanged neighbours can skip a search at the
++  same or a coarser quantiser if the last search skipped it without motion and deblocking
++  left its samples unchanged. A picture of only such blocks uses loop filter level 0.
  * **Loop filter**: the in-loop deblocking filter (§8.8) on every lossy frame; the level is the
    best of three trials against the source (sharpness 0, no mode/reference deltas).
  * **Probabilities**: per-frame forward updates in the compressed header (`diff_update_prob` /
@@ -6759,7 +6884,7 @@ index 25ba6d43e0..9604f86ebb 100644
              }
          }
 diff --git a/crates/video/src/vp9/encode/mod.rs b/crates/video/src/vp9/encode/mod.rs
-index cbd5a5256e..37bfa95945 100644
+index cbd5a5256e..04587f1650 100644
 --- a/crates/video/src/vp9/encode/mod.rs
 +++ b/crates/video/src/vp9/encode/mod.rs
 @@ -7,6 +7,8 @@
@@ -6882,7 +7007,7 @@ index cbd5a5256e..37bfa95945 100644
 +        let last = self.reference.as_ref().filter(|_| !key);
 +        let input = [(y, w, h), (u, cw, ch), (v, cw, ch)].map(|(data, w, h)| View { data, stride: w, w, h });
 +        if let Some(last) = last
-+            && rest::same(input, views(last, |p| &p.src))
++            && rest::same(input, views(last, |p| &p.src), u8::MAX)
 +            && self.rest.whole(input, views(last, |p| &p.rec), qidx)
 +        {
 +            let tile_count = tiles.len();
@@ -6974,7 +7099,7 @@ index cbd5a5256e..37bfa95945 100644
 +            let rows = mi.chunks(mi_cols).skip(r * 8).take(8);
 +            rows.flat_map(|row| &row[c * 8..mi_cols.min(c * 8 + 8)]).all(|m| m.inter && m.skip && m.mv == Mv::ZERO)
 +        };
-+        self.rest.coded(views(&planes, |p| &p.src), last.map(|last| views(last, |p| &p.rec)), &still, qidx, skipped);
++        self.rest.coded(views(&planes, |p| &p.src), last.map(|last| views(last, |p| &p.rec)), views(&planes, |p| &p.rec), &still, qidx, skipped);
 +        self.reference = Some(planes);
 +        self.count(key, qidx, data.len());
 +        EncodedFrame { data, key, q_idx: qidx, filter_level: level }
@@ -7252,7 +7377,37 @@ index cbd5a5256e..37bfa95945 100644
  }
  
  /// The alpha channel as a luma plane (full range) with neutral chroma — the second VP9 stream of
-@@ -527,4 +683,82 @@ mod tests {
+@@ -514,6 +670,29 @@ pub fn alpha_to_yuv420(rgba: &[u8], w: u32, h: u32) -> (Vec<u8>, Vec<u8>, Vec<u8
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn rest_waits_for_the_second_beneficial_filter_pass() {
++        let mut enc = Vp9Encoder::new(EncoderConfig { width: 16, height: 8, quality: 15, ..Default::default() });
++        let uv = [128; 32];
++        assert!(enc.encode_frame(&[128; 128], &uv, &uv, false).key);
++        // Seed the predictor directly so this test is independent of key-frame quantisation.
++        let plane = &mut enc.reference.as_mut().unwrap()[0];
++        for row in plane.rec.chunks_mut(plane.w) {
++            row[8..].fill(170);
++        }
++        let y = [129, 128, 128, 128, 128, 128, 136, 144, 154, 162, 170, 170, 170, 170, 170, 170].repeat(8);
++        let mut encode = || {
++            let packet = enc.encode_frame(&y, &uv, &uv, false);
++            let sse = enc.reconstruction().unwrap()[0].iter().zip(&y).map(|(&a, &b)| u32::from(a.abs_diff(b)).pow(2)).sum::<u32>();
++            (packet.filter_level, sse, enc.rest.was_kept())
++        };
++        let (first, a, _) = encode();
++        let (second, b, kept) = encode();
++        assert!(first > 0 && second > 0 && !kept && b < a, "luma SSE {a} -> {b}");
++        assert!(!encode().2);
++        assert!(encode().2);
++    }
++
+     /// A frame whose planes are shorter than the configured size is refused before any coding
+     /// plane is allocated (65536 x 65536 would be 4 GiB of source and as much reconstruction).
+     #[test]
+@@ -527,4 +706,82 @@ mod tests {
          }
          assert!(!enc.encode_frame(&[128; 256], &[128; 64], &[128; 64], true).is_empty());
      }
@@ -7409,7 +7564,7 @@ index fc91c34737..4ba25070bb 100644
  /// `mode_2_counter` indexed by y mode (intra modes 0..=9, then NEARESTMV, NEARMV, ZEROMV, NEWMV).
  pub const MODE_2_COUNTER: [u8; 14] = [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 0, 0, 3, 1];
 diff --git a/crates/video/src/vp9/encode/tile.rs b/crates/video/src/vp9/encode/tile.rs
-index d5ecec7531..d0c0293f36 100644
+index d5ecec7531..be5913e29b 100644
 --- a/crates/video/src/vp9/encode/tile.rs
 +++ b/crates/video/src/vp9/encode/tile.rs
 @@ -3,17 +3,20 @@
@@ -8324,7 +8479,7 @@ index d5ecec7531..d0c0293f36 100644
          if diff.row != 0 {
              self.write_mv_component(0, diff.row);
          }
-@@ -922,19 +1158,19 @@ impl<'a> Tile<'a> {
+@@ -922,19 +1158,64 @@ impl<'a> Tile<'a> {
          debug_assert!(v != 0 && v & 1 == 0, "vectors are even without high precision");
          let offset = v.unsigned_abs() - 1;
          let c = mv_class(offset);
@@ -8347,6 +8502,51 @@ index d5ecec7531..d0c0293f36 100644
              }
 -            self.w.tree(&MV_FR_TREE, fr, |k| P::Ctx((probs::MV_FR + i * 3 + k) as u16));
 +            self.sym().tree(&MV_FR_TREE, fr, |k| P::Ctx((probs::MV_FR + i * 3 + k) as u16));
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn rest_uses_the_large_block_neighbour_and_resets_coefficient_contexts() {
++        let planes = [128, 64, 64].map(|w| Plane::new(&[128], 1, 1, w, w / 2, 0, 0));
++        let f = FrameParams {
++            planes: &planes,
++            tiles: vec![0],
++            key: false,
++            quant: Quant { dcq: 4, acq: 4, lossless: true, round_dc: 0.5, round_ac: 0.5 },
++            mi_cols: 16,
++            mi_rows: 8,
++            refs: None,
++            phases: None,
++            prev_mvs: None,
++            lambda_sad: 0.0,
++            lambda_sse: 0.0,
++            still: &[],
++        };
++        let mut row = SbRow::new(&f, 0);
++        row.start_tile(0);
++        let left = Mi { inter: true, mode: NEARESTMV, size: BLOCK_8X8, ..Mi::default() };
++        for r in 0..8 {
++            row.set_mi(r, 7, 1, left);
++        }
++        // The 64x64 context looks three positions down its left edge. A 16x16
++        // context would miss a change there and write a different probability.
++        let context = row.mv_refs(0, 8, BLOCK_64X64).2;
++        row.set_mi(3, 7, 1, Mi { mode: NEWMV, mv: Mv::new(0, 8), ..left });
++        assert_ne!(row.mv_refs(0, 8, BLOCK_64X64).2, context);
++        row.left_nz = [[1; 16]; 3];
++        for above in &mut row.above_nz {
++            above.fill(1);
++        }
++        row.rest(0, 8, BLOCK_64X64);
++        for (p, n) in [16, 8, 8].into_iter().enumerate() {
++            assert!(row.left_nz[p][..n].iter().all(|&v| v == 0));
++            assert!(row.above_nz[p][n..2 * n].iter().all(|&v| v == 0));
++            assert!(row.above_nz[p][..n].iter().all(|&v| v != 0));
          }
      }
  }
@@ -8420,10 +8620,10 @@ index 20996d60b5..8b23016763 100644
          for ty in 0..4u8 {
 diff --git a/crates/video/tests/it/at_rest.rs b/crates/video/tests/it/at_rest.rs
 new file mode 100644
-index 0000000000..2094c4b1c4
+index 0000000000..c9830495de
 --- /dev/null
 +++ b/crates/video/tests/it/at_rest.rs
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,141 @@
 +//! Pictures that stay as they are, in whole and in part, as VP9 and AV1: ffmpeg decodes what the
 +//! encoder holds, and what is new in one is shown at once.
 +
@@ -8431,6 +8631,7 @@ index 0000000000..2094c4b1c4
 +
 +struct Coded {
 +    data: Vec<u8>,
++    key: bool,
 +    /// What the encoder holds, planes one after the other.
 +    shown: [Vec<u16>; 3],
 +}
@@ -8480,8 +8681,11 @@ index 0000000000..2094c4b1c4
 +    frames.extend(vec![still.clone(); 6]);
 +    frames.extend(vec![picture(w, h, depth, 1); 8]);
 +    let key = frames.len() - 4;
++    frames.extend(vec![still.clone(); 4]);
++    frames.extend(vec![with(1, 7, 11, 3, 250); 4]);
 +    let coded: Vec<_> = frames.iter().enumerate().map(|(t, f)| encode(f, t == key)).collect();
 +    let name = String::from_utf8_lossy(codec);
++    assert!(coded[key].key && !coded[key - 1].key, "{name} did not honour the forced key frame");
 +    let path =
 +        craft_media_testkit::fixture_subdir("at_rest").join(format!("{name}-{}-{w}x{h}-{depth}-{}.ivf", std::process::id(), coded[0].data.len()));
 +    std::fs::write(&path, ivf(codec, w, h, &coded)).unwrap();
@@ -8514,8 +8718,8 @@ index 0000000000..2094c4b1c4
 +    let mut enc = Vp9Encoder::new(cfg);
 +    move |f, key| {
 +        let [y, u, v] = f.each_ref().map(|p| p.iter().map(|&v| v as u8).collect::<Vec<_>>());
-+        let data = enc.encode_frame(&y, &u, &v, key).data;
-+        Coded { data, shown: enc.reconstruction().unwrap().map(|p| p.into_iter().map(u16::from).collect()) }
++        let packet = enc.encode_frame(&y, &u, &v, key);
++        Coded { data: packet.data, key: packet.key, shown: enc.reconstruction().unwrap().map(|p| p.into_iter().map(u16::from).collect()) }
 +    }
 +}
 +
@@ -8534,7 +8738,9 @@ index 0000000000..2094c4b1c4
 +#[cfg(feature = "vp9-encode")]
 +#[test]
 +fn vp9_at_rest_in_tiles_decodes_as_reconstructed() {
-+    check(b"VP90", 4168, 40, 8, &mut vp9(4168, 40, None, 80));
++    for h in [40, 72] {
++        check(b"VP90", 4168, h, 8, &mut vp9(4168, h, None, 80));
++    }
 +}
 +
 +#[cfg(feature = "av1-encode")]
@@ -8542,8 +8748,8 @@ index 0000000000..2094c4b1c4
 +    use craft_video::av1::{Encoder, EncoderConfig, Frame};
 +    let mut enc = Encoder::new(EncoderConfig { bit_depth, rate, ..EncoderConfig::new(w as u32, h as u32, 30, 1) }).unwrap();
 +    move |[y, u, v], key| {
-+        let data = enc.encode_with_key(&Frame { y, u, v, y_stride: w, uv_stride: w.div_ceil(2) }, key).unwrap().data;
-+        Coded { data, shown: enc.last_reconstruction().unwrap() }
++        let packet = enc.encode_with_key(&Frame { y, u, v, y_stride: w, uv_stride: w.div_ceil(2) }, key).unwrap();
++        Coded { data: packet.data, key: packet.keyframe, shown: enc.last_reconstruction().unwrap() }
 +    }
 +}
 +
