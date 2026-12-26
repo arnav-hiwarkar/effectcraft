@@ -101,3 +101,58 @@ pub(super) fn matte_for(r: &Renderer, ctx: &EvalCtx, layer: &Layer, out: (u32, u
     };
     Some(Arc::new(ScreenMatte::from_landing(img, x, y, tm.kind, out)))
 }
+
+#[test]
+fn flat_providers_match_whole_placement_for_cpu_and_accelerator() {
+    use crate::three_d::tests::{setup_sized, solid3};
+    use crate::{NoFootage, RenderOpts};
+    use effectcraft_keyframe::Value;
+    use effectcraft_project::TrackMatte;
+    use effectcraft_time::Tick;
+
+    let out = (91, 49);
+    let stride = out.0 as usize;
+    let centre = [45.5, 24.5, 0.0];
+    for (pos, size, opacity, active) in [
+        ([61.25, 18.75, 0.0], (9, 5), 63.0, true),
+        ([1.25, 47.5, 0.0], (9, 5), 63.0, true),
+        ([-100.0, 0.0, 0.0], (9, 5), 63.0, true),
+        (centre, out, 63.0, false),
+        (centre, out, 0.0, true),
+        (centre, out, 63.0, true),
+    ] {
+        let (mut p, cid, comp) = setup_sized(out.0, out.1);
+        let mut mask = solid3(&mut p, &comp, [0.8, 0.4, 0.1], size.0, size.1, pos);
+        mask.switches.three_d = false;
+        mask.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(opacity);
+        if !active {
+            mask.in_point = Tick::from_seconds_f64(1.0);
+        }
+        let mut layer = solid3(&mut p, &comp, [1.0; 3], out.0, out.1, centre);
+        p.comp_mut(cid).unwrap().layers.push(mask);
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+        let m = &ctx.comp.layers[0];
+        let mut full = Image::new(out.0, out.1);
+        if active {
+            let buf = r.layer_buf(&ctx, m).unwrap();
+            r.place(&ctx, m, &buf, &mut full, BlendMode::Normal, ctx.opacity(m) as f32);
+        }
+        for kind in [MatteKind::Alpha, MatteKind::AlphaInverted, MatteKind::Luma, MatteKind::LumaInverted] {
+            layer.track_matte = Some(TrackMatte { layer: m.id, kind });
+            let matte = matte_for(&r, &ctx, &layer, out).unwrap();
+            if size != out || !active || opacity == 0.0 {
+                let ScreenMatte::Window { values, expanded, .. } = &*matte else { panic!("unexpected dense matte") };
+                assert!(values.len() < full.data.len() / 4 && expanded.get().is_none());
+            }
+            let dense = matte.dense(out);
+            assert!(Arc::ptr_eq(&dense, &matte.dense(out)));
+            assert_eq!(dense.len(), full.data.len());
+            for (i, &px) in full.data.iter().enumerate() {
+                let expected = matte_factor(px, kind).to_bits();
+                assert_eq!(matte.factor(i % stride, i / stride, stride).to_bits(), expected, "{kind:?} {pos:?} at {i}");
+                assert_eq!(dense[i].to_bits(), expected);
+            }
+        }
+    }
+}

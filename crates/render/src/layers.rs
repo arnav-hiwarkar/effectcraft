@@ -988,6 +988,11 @@ impl<'a> Renderer<'a> {
             img.blend_from(&acc, BlendMode::Normal, opacity, 0);
             return Some((img, x, y));
         }
+        // The single-warp compositor returns before sampling for zero
+        // opacity. A shutter instead scales its sum, which may be nonfinite.
+        if opacity <= 0.0 {
+            return Some((Image::new(0, 0), 0, 0));
+        }
         let opts = WarpOpts { sampling: pl.sampling, opacity, clip: self.clip.map(|c| c.to_rect()), ..Default::default() };
         WarpSource::new(&buf.img).isolated(size, &pl.matrices, &opts)
     }

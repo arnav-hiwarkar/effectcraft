@@ -17,7 +17,7 @@ fn setup() -> (Project, ItemId, Comp) {
 }
 
 /// [`setup`] with a `w`×`h` comp.
-fn setup_sized(w: u32, h: u32) -> (Project, ItemId, Comp) {
+pub(super) fn setup_sized(w: u32, h: u32) -> (Project, ItemId, Comp) {
     let mut p = Project::default();
     // Exact float maths; 8/16 bpc quantisation has its own tests (tests_color).
     p.settings.bit_depth = effectcraft_project::BitDepth::Bpc32;
@@ -27,7 +27,7 @@ fn setup_sized(w: u32, h: u32) -> (Project, ItemId, Comp) {
 }
 
 /// A 3D solid of `w`×`h` centred at `pos`.
-fn solid3(p: &mut Project, comp: &Comp, color: [f32; 3], w: u32, h: u32, pos: [f64; 3]) -> Layer {
+pub(super) fn solid3(p: &mut Project, comp: &Comp, color: [f32; 3], w: u32, h: u32, pos: [f64; 3]) -> Layer {
     let sid = p.add_item("Solid", Label::Red, None, ItemKind::Solid(Solid { color, width: w, height: h, pixel_aspect: 1.0 }));
     let mut l = build::layer(p, comp, "Solid", LayerSource::Solid { item: sid }, (w, h), None);
     l.switches.three_d = true;
