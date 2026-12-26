@@ -381,6 +381,34 @@ fn footage_kept_as_8_bit_levels_renders_the_same_pixels() {
     }
 }
 
+/// A frame of a job draws a movie layer straight from its 8-bit levels: the pixels of the float
+/// buffer, wherever the layer is placed.
+#[test]
+fn movies_drawn_from_their_bytes_render_the_same_pixels() {
+    use effectcraft_keyframe::Value;
+    let (mut p, cid) = project(BitDepth::Bpc8, false);
+    for (scale, turn, opacity) in [(100.0, 0.0, 100.0), (100.0, 0.0, 40.0), (130.0, 0.0, 100.0), (37.0, 21.0, 70.0)] {
+        let layer = p.comp_mut(cid).unwrap().layers.first_mut().unwrap();
+        for (path, value) in [
+            ("transform/scale", Value::Vec3([scale, scale, 100.0])),
+            ("transform/rotation", Value::Scalar(turn)),
+            ("transform/opacity", Value::Scalar(opacity)),
+        ] {
+            layer.props.prop_mut(path).unwrap().value = value;
+        }
+        let clip = Clip8 { asked: Default::default() };
+        let mut r = Renderer::new(&p, &clip, RenderOpts::default());
+        let want = r.comp_frame(cid, Tick::ZERO);
+        r.job = Some(1);
+        let got = r.comp_frame(cid, Tick::ZERO);
+        assert!(got.data.iter().zip(&want.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{scale} {turn} {opacity}");
+        assert!(want.data.iter().any(|p| p[3] > 0.0));
+        let comp = p.comp(cid).unwrap();
+        let ctx = r.ctx(cid, comp, Tick::ZERO);
+        assert!(r.movie_warp(&ctx, &comp.layers[0], (96, 54), 1.0).is_some_and(|warp| warp.is_some()), "it is drawn from its bytes");
+    }
+}
+
 /// #4782: at Half, Third and Quarter an 8 bpc render takes the 8-bit levels of the frame the
 /// source resampled itself, at the size it asks for, and renders the same pixels to the bit as
 /// from the float frame (laid out at the render's scale, as that frame is: footage 98 wide is

@@ -237,22 +237,7 @@ impl Image {
         if let Some(p) = self.bilinear_inside(fx, fy) {
             return p;
         }
-        let x0 = fx.floor();
-        let y0 = fy.floor();
-        let tx = (fx - x0) as f32;
-        let ty = (fy - y0) as f32;
-        let (x0, y0) = (x0 as i64, y0 as i64);
-        let a = self.get(x0, y0);
-        let b = self.get(x0.saturating_add(1), y0);
-        let c = self.get(x0, y0.saturating_add(1));
-        let d = self.get(x0.saturating_add(1), y0.saturating_add(1));
-        let mut o = [0.0; 4];
-        for i in 0..4 {
-            let top = a[i] + (b[i] - a[i]) * tx;
-            let bot = c[i] + (d[i] - c[i]) * tx;
-            o[i] = top + (bot - top) * ty;
-        }
-        o
+        warp::bilinear_of(|x, y| self.get(x, y), fx, fy)
     }
     /// Bilinear with edge pixels repeated outside the image.
     #[inline]

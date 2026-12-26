@@ -474,7 +474,7 @@ impl<'a> Renderer<'a> {
         if self.paired_effect_source_for(ctx, layer).is_some() || !self.blurred(ctx, layer) {
             return 1;
         }
-        let travel = self.shutter_travel(ctx, layer, buf);
+        let travel = self.window_shutter_travel(ctx, layer, SourceWindow::of(buf));
         if travel < 1e-3 {
             return 1;
         }
@@ -512,10 +512,6 @@ impl<'a> Renderer<'a> {
 
     /// Largest distance (output pixels) a corner of the layer buffer moves during the shutter,
     /// measured along the path at a few points.
-    fn shutter_travel(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf) -> f64 {
-        self.window_shutter_travel(ctx, layer, SourceWindow::of(buf))
-    }
-
     fn window_shutter_travel(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> f64 {
         let shutter = self.shutter(ctx);
         Self::corner_travel(window, |i| self.window_matrix_at(ctx, layer, window, shutter.offset(i, SHUTTER_PROBES)))
@@ -674,6 +670,12 @@ impl<'a> Renderer<'a> {
             }
             return Region::Full;
         }
+        if let Some(warp) = self.movie_warp(ctx, layer, (canvas.width, canvas.height), opacity) {
+            if let Some(warp) = warp {
+                canvas.draw(*warp);
+            }
+            return Region::Empty;
+        }
         let mut timing = self.profile.map(|_| LayerTiming { depth: self.depth, layer: layer.name.clone(), ..Default::default() });
         let t0 = web_time::Instant::now();
         let Some(st) = self.for_part(ctx, layer).styled(ctx, layer, timing.as_mut()) else { return Region::Empty };
@@ -778,6 +780,43 @@ impl<'a> Renderer<'a> {
                 }
             },
         );
+    }
+
+    /// [`Self::later`] of a movie layer that only has to be placed in a frame of a job, from its
+    /// decoded bytes: each picture is shown for a frame or two, so making a float buffer of it for
+    /// one drawing costs more than the drawing. `None`: it is drawn the usual way.
+    pub(crate) fn movie_warp(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32), opacity: f32) -> Option<Option<Box<Warp<Source>>>> {
+        let effects = layer.switches.effects && layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled));
+        if self.job.is_none()
+            || self.profile.is_some()
+            || !matches!(layer.source, LayerSource::Footage { .. })
+            || effects
+            || ctx.effects_in_comp(layer)
+            || styles::active(ctx, layer)
+            || self.has_matte(ctx, layer)
+            || layer.preserve_transparency
+            || layer.blend_mode.is_stencil()
+            || self.pipe.to_blend().is_some()
+            || self.sampling(layer) != effectcraft_raster::Sampling::Bilinear
+            || self.blurred(ctx, layer)
+        {
+            return None;
+        }
+        // (before the picture is read: what is drawn the usual way reads it itself)
+        let unit = self.window_matrix(ctx, layer, SourceWindow { size: [1; 2], offset: [0.0; 2], scale: 1.0 });
+        if !unit.is_affine() || unit.inverse().is_none() {
+            return None;
+        }
+        let (levels, scale) = self.movie_levels(&self.with_reads(ctx), layer)?;
+        let window = SourceWindow { size: [levels.width, levels.height], offset: [0.0; 2], scale };
+        let opts = WarpOpts {
+            sampling: effectcraft_raster::Sampling::Bilinear,
+            opacity,
+            mode: layer.blend_mode,
+            seed: layer.id.0 as u32,
+            clip: self.clip.map(|c| c.to_rect()),
+        };
+        Warp::plan_bytes(size, levels, &self.window_matrix(ctx, layer, window), &opts)
     }
 
     /// How to place a plain layer on a canvas of `size` once more layers are ready, when that is all

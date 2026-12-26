@@ -5,6 +5,7 @@ std::thread_local! {
 
 use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
 use super::canvas::Canvas;
+use super::disk_cache::Frame8;
 use super::footage::{FootageSource, RenderRead, continuously_rasterised};
 use super::frames::{blend_frames, cineon_frame, content_bounds, field_frame, frame_blend_mode, frame_position, frame_size, interpret_pixels, roi_inside};
 use super::fx_host::{FxHost, essential_overrides};
@@ -1432,6 +1433,15 @@ impl<'a> Renderer<'a> {
     // frame; derive one from the other in the pool if a comp like that turns out common.
     #[allow(clippy::too_many_arguments)]
     fn footage_buf8(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId, pf: &Footage, f: &Footage, t: Tick) -> Option<Buf> {
+        let (fr, scale) = self.footage_levels(ctx, layer, item, pf, f, t)?;
+        use effectcraft_raster::warp::ByteImage;
+        use rayon::prelude::*;
+        let data = fr.pixels().par_iter().map(|&p| effectcraft_raster::expand_u8(p)).collect();
+        Some(Buf { img: Image { width: fr.width, height: fr.height, data }, offset: [0.0; 2], scale })
+    }
+
+    /// The 8-bit levels [`Renderer::footage_buf8`] makes its buffer from, and that buffer's scale.
+    fn footage_levels(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId, pf: &Footage, f: &Footage, t: Tick) -> Option<(Arc<Frame8>, f64)> {
         let plain = self.pipe.levels == Some(255.0)
             && Self::prequantized_footage(layer)
             && self.pipe.media_in(pf).is_none()
@@ -1452,14 +1462,19 @@ impl<'a> Renderer<'a> {
             Some(s) if (fr.width, fr.height) == s => self.opts.scale,
             Some(_) => return None,
         };
-        let n = (fr.width as usize).checked_mul(fr.height as usize)?;
-        let px = fr.rgba.as_chunks::<4>().0;
-        if px.len() != n {
+        let n = (fr.width as usize).checked_mul(fr.height as usize)?.checked_mul(4)?;
+        (fr.rgba.len() == n).then_some((fr, scale))
+    }
+
+    /// [`Renderer::footage_levels`] of a movie layer whose picture is drawn as it is decoded.
+    pub(crate) fn movie_levels(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(Arc<Frame8>, f64)> {
+        let LayerSource::Footage { item } = &layer.source else { return None };
+        let item = ctx.media_item(layer, *item);
+        let ItemKind::Footage(f) = &self.project.item(item)?.kind else { return None };
+        if !f.has_video || f.kind != FootageKind::Video {
             return None;
         }
-        use rayon::prelude::*;
-        let data = px.par_iter().map(|&p| effectcraft_raster::expand_u8(p)).collect();
-        Some(Buf { img: Image { width: fr.width, height: fr.height, data }, offset: [0.0; 2], scale })
+        self.footage_levels(ctx, layer, item, self.proxy_for(item).unwrap_or(f), f, ctx.source_time(layer))
     }
 
     /// The layer's source is footage that [`Renderer::source`] hands over already quantised

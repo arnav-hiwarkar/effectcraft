@@ -41,17 +41,22 @@ thread_local! {
 
 /// Box-filter halving (for minification).
 fn half(src: &Image) -> Image {
+    half_of((src.width, src.height), |x, y| src.get_clamped(x, y))
+}
+
+/// [`half`] of the image of that size whose pixels `get` gives, the ones at the edge repeated.
+fn half_of((width, height): (u32, u32), get: impl Fn(i64, i64) -> Px + Sync) -> Image {
     #[cfg(test)]
     HALF_CALLS.set(HALF_CALLS.get() + 1);
-    let w = src.width.div_ceil(2).max(1);
-    let h = src.height.div_ceil(2).max(1);
+    let w = width.div_ceil(2).max(1);
+    let h = height.div_ceil(2).max(1);
     let mut out = Image::new(w, h);
     out.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
             let (sx, sy) = (2 * x as i64, 2 * y as i64);
             let mut acc = [0.0f32; 4];
             for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                let p = src.get_clamped(sx + dx, sy + dy);
+                let p = get(sx + dx, sy + dy);
                 for c in 0..4 {
                     acc[c] += p[c];
                 }
@@ -165,6 +170,17 @@ pub(crate) fn bilerp(a: Px, b: Px, c: Px, d: Px, tx: f32, ty: f32) -> Px {
         o[i] = top + (bot - top) * ty;
     }
     o
+}
+
+/// The bilinear sample whose top-left tap is at `(fx, fy)` before rounding down, of the pixels `get`
+/// gives.
+#[inline(always)]
+pub(crate) fn bilinear_of(get: impl Fn(i64, i64) -> Px, fx: f64, fy: f64) -> Px {
+    let (x0, y0) = (fx.floor(), fy.floor());
+    let (tx, ty) = ((fx - x0) as f32, (fy - y0) as f32);
+    let (x0, y0) = (x0 as i64, y0 as i64);
+    let (x1, y1) = (x0.saturating_add(1), y0.saturating_add(1));
+    bilerp(get(x0, y0), get(x1, y0), get(x0, y1), get(x1, y1), tx, ty)
 }
 
 /// Side of the square source tiles of [`ClearTiles`].
@@ -355,11 +371,18 @@ struct AffineRows {
 struct AffineRow<'a> {
     img: &'a Image,
     clear: Option<&'a ClearTiles>,
-    inv: &'a Mat3,
     sampling: Sampling,
     opacity: f32,
     /// To quantise to, and one over them.
     levels: Option<(f32, f32)>,
+    path: Path<'a>,
+}
+
+/// Where the rows of the destination fall on a source.
+struct Path<'a> {
+    /// The source's width and height.
+    size: (u32, u32),
+    inv: &'a Mat3,
     /// Columns the positions count over.
     x0: usize,
     x1: usize,
@@ -405,15 +428,15 @@ impl<F: Fn(Px, Px, u32, u32) -> Px + Sync> Mix for Each<F> {
 /// Samples taken before they are blended together.
 const RUN: usize = 64;
 
-impl AffineRow<'_> {
+impl Path<'_> {
     /// The columns of row `y` that may show the source, counted from `x0`.
     #[inline(always)]
     fn visible(&self, y: usize) -> (usize, usize) {
         let m = self.inv.0;
         let p0 = self.start(y);
         let n = self.x1 - self.x0;
-        let (ax, bx) = span(p0.x, m[0][0], -1.0, self.img.width as f64 + 1.0, n);
-        let (ay, by) = span(p0.y, m[1][0], -1.0, self.img.height as f64 + 1.0, n);
+        let (ax, bx) = span(p0.x, m[0][0], -1.0, f64::from(self.size.0) + 1.0, n);
+        let (ay, by) = span(p0.y, m[1][0], -1.0, f64::from(self.size.1) + 1.0, n);
         (ax.max(ay).max(self.cols.start - self.x0), bx.min(by).min(self.cols.end - self.x0))
     }
 
@@ -431,8 +454,8 @@ impl AffineRow<'_> {
     fn shifted(&self, y: usize) -> Option<(std::ops::Range<usize>, usize)> {
         let (lo, hi) = self.visible(y);
         let m = self.inv.0;
-        let (width, sy, dx) = (self.img.width as i64, y as i64 + m[1][2] as i64, m[0][2] as i64);
-        if lo >= hi || sy < 0 || sy >= self.img.height as i64 {
+        let (width, sy, dx) = (i64::from(self.size.0), y as i64 + m[1][2] as i64, m[0][2] as i64);
+        if lo >= hi || sy < 0 || sy >= i64::from(self.size.1) {
             return None;
         }
         let from = ((self.x0 + lo) as i64).max(-dx).max(0);
@@ -440,6 +463,14 @@ impl AffineRow<'_> {
         (from < to).then(|| (from as usize..to as usize, (sy * width + from + dx) as usize))
     }
 
+    /// From one sample of a row to the next.
+    #[inline(always)]
+    fn step(&self) -> Vec2 {
+        vec2(self.inv.0[0][0], self.inv.0[1][0])
+    }
+}
+
+impl AffineRow<'_> {
     /// Blend the visible source samples into destination row `y`; the columns changed.
     #[inline(always)]
     fn draw<D: Dot>(&self, y: usize, row: &mut [D], mix: &impl Mix) -> RowSpan {
@@ -451,8 +482,8 @@ impl AffineRow<'_> {
             changed.add(x + first);
             changed.add(x + last);
         };
-        if is_whole_shift(self.inv) {
-            let Some((cols, from)) = self.shifted(y) else { return RowSpan::NONE };
+        if is_whole_shift(self.path.inv) {
+            let Some((cols, from)) = self.path.shifted(y) else { return RowSpan::NONE };
             let samples = &self.img.data[from..from + cols.len()];
             if self.sampling != Sampling::Bicubic {
                 run(cols.start, samples);
@@ -467,7 +498,7 @@ impl AffineRow<'_> {
             }
             return changed;
         }
-        let (mut at, hi) = self.visible(y);
+        let (mut at, hi) = self.path.visible(y);
         let line = self.line(y);
         while at < hi {
             if let Some(next) = line.after_clear(at, hi) {
@@ -476,16 +507,21 @@ impl AffineRow<'_> {
             }
             let mut samples = [[0.0; 4]; RUN];
             let n = line.sample(at, &mut samples[..RUN.min(hi - at)]);
-            run(self.x0 + at, &samples[..n]);
+            run(self.path.x0 + at, &samples[..n]);
             at += n.max(1);
         }
         changed
     }
 
     fn line(&self, y: usize) -> Line<'_> {
-        let m = self.inv.0;
-        let step = vec2(m[0][0], m[1][0]);
-        Line { img: self.img, clear: self.clear, sampling: self.sampling, start: self.start(y), steps: Steps { step, inv: vec2(1.0 / step.x, 1.0 / step.y) } }
+        let step = self.path.step();
+        Line {
+            img: self.img,
+            clear: self.clear,
+            sampling: self.sampling,
+            start: self.path.start(y),
+            steps: Steps { step, inv: vec2(1.0 / step.x, 1.0 / step.y) },
+        }
     }
 }
 
@@ -557,7 +593,7 @@ fn affine_rows(dst: &mut Image, img: &Image, tiles: &mut Option<ClearTiles>, inv
     // Bilinear samples skip the transparent parts of the source (most of a thin shape's or a
     // glow-padded layer's buffer) without reading them.
     let clear = (sampling == Sampling::Bilinear && !is_whole_shift(inv)).then(|| &*tiles.get_or_insert_with(|| ClearTiles::new(img)));
-    let warp = AffineRow { img, clear, inv, sampling, opacity, levels, x0, x1, cols };
+    let warp = AffineRow { img, clear, sampling, opacity, levels, path: Path { size: (img.width, img.height), inv, x0, x1, cols } };
     let empty = [usize::MAX, usize::MAX, 0, 0];
     dst.data
         .par_chunks_mut(w)
@@ -575,9 +611,25 @@ fn affine_rows(dst: &mut Image, img: &Image, tiles: &mut Option<ClearTiles>, inv
 /// cache to hold them while one warp after another goes over them.
 const BAND: usize = 16;
 
+/// An image kept as premultiplied steps of 1/255 (no colour above its alpha), a quarter of an [`Image`]'s size: the one whose
+/// pixels are [`crate::expand_u8`] of these.
+pub trait ByteImage: Send + Sync {
+    fn size(&self) -> (u32, u32);
+    /// Row by row, without gaps.
+    fn pixels(&self) -> &[[u8; 4]];
+}
+
+/// What a warp draws.
+enum Held<S> {
+    Image(S),
+    Bytes(Arc<dyn ByteImage>),
+    /// Only the smaller one ([`Warp::reduced`]).
+    Reduced,
+}
+
 /// A warp to draw later, with others: see [`draw_warps`].
 pub struct Warp<S> {
-    src: S,
+    src: Held<S>,
     /// The source in bytes, when it is known that way too.
     bytes: Option<Arc<Bytes>>,
     /// The source at a smaller size, for a warp that shrinks it.
@@ -624,7 +676,7 @@ impl<S: AsRef<Image>> Warp<S> {
             return Planned::Nothing;
         }
         let Some(mut inv) = m.inverse().filter(|_| !opts.mode.is_stencil() && !img.is_empty()) else { return Planned::Now(src) };
-        let Some(Landing { x, y, cols }) = Landing::new((width, height), img, m, opts.clip) else { return Planned::Nothing };
+        let Some(Landing { x, y, cols }) = Landing::new((width, height), (img.width, img.height), m, opts.clip) else { return Planned::Nothing };
         let mut reduced = None;
         for _ in 0..warp_level(m, &mut inv, img.width, img.height) {
             reduced = Some(half(reduced.as_ref().unwrap_or(img)));
@@ -639,7 +691,35 @@ impl<S: AsRef<Image>> Warp<S> {
         });
         let reads = reduced.is_none() && quantize == Some(255.0) && Self::is_copy(&inv, opts) && opts.sampling != Sampling::Bicubic;
         let bytes = if reads { (known.bytes)().filter(|b| b.width == img.width && b.px.len() == img.data.len()) } else { None };
-        Planned::Later(Box::new(Warp { bytes, reduced, clear, inv, opts: *opts, quantize, x, y, cols, src }))
+        Planned::Later(Box::new(Warp { bytes, reduced, clear, inv, opts: *opts, quantize, x, y, cols, src: Held::Image(src) }))
+    }
+
+    /// [`Warp::plan`] of the image `src` stands for, rounded to 8 bpc, without making that image.
+    /// `None`: that cannot be; `Some(None)`: it changes nothing.
+    pub fn plan_bytes((width, height): (u32, u32), src: Arc<dyn ByteImage>, m: &Mat3, opts: &WarpOpts) -> Option<Option<Box<Warp<S>>>> {
+        let (w, h) = src.size();
+        if width == 0 || height == 0 || opts.opacity <= 0.0 {
+            return Some(None);
+        }
+        if opts.sampling != Sampling::Bilinear || opts.mode.is_stencil() || w == 0 || h == 0 || src.pixels().len() != w as usize * h as usize {
+            return None;
+        }
+        let mut inv = m.inverse()?;
+        let Some(Landing { x, y, cols }) = Landing::new((width, height), (w, h), m, opts.clip) else { return Some(None) };
+        let mut reduced = None;
+        for _ in 0..warp_level(m, &mut inv, w, h) {
+            let clamped = |x: i64, y: i64| {
+                let (x, y) = (x.clamp(0, i64::from(w) - 1) as usize, y.clamp(0, i64::from(h) - 1) as usize);
+                src.pixels()[y * w as usize + x].px()
+            };
+            reduced = Some(reduced.as_ref().map_or_else(|| half_of((w, h), clamped), half));
+        }
+        if !inv.is_affine() {
+            return None;
+        }
+        let clear = reduced.as_ref().filter(|_| !is_whole_shift(&inv)).map(|small| Arc::new(ClearTiles::new(small)));
+        let src = if reduced.is_none() { Held::Bytes(src) } else { Held::Reduced };
+        Some(Some(Box::new(Warp { bytes: None, reduced, clear, inv, opts: *opts, quantize: Some(255.0), x, y, cols, src })))
     }
 
     /// Whether a warp by `m` puts its source's pixels over the ones below as they are.
@@ -650,7 +730,12 @@ impl<S: AsRef<Image>> Warp<S> {
     /// Bytes of the source it keeps.
     pub fn bytes(&self) -> usize {
         let px = |img: &Image| std::mem::size_of_val(img.data.as_slice());
-        self.reduced.as_ref().map_or(0, px) + px(self.src.as_ref())
+        let src = match &self.src {
+            Held::Image(src) => px(src.as_ref()),
+            Held::Bytes(src) => size_of_val(src.pixels()),
+            Held::Reduced => 0,
+        };
+        self.reduced.as_ref().map_or(0, px) + src
     }
 
     /// Whether what it draws is rounded to bytes.
@@ -671,34 +756,115 @@ impl<S: AsRef<Image>> Warp<S> {
     }
 
     fn rows<D: Dot>(&self, top: usize, band: &mut [D], width: usize, mix: &impl Mix) {
+        let first = self.y.start.saturating_sub(top);
+        let rows = self.y.end.saturating_sub(top).saturating_sub(first);
+        let rows = band.chunks_exact_mut(width).enumerate().skip(first).take(rows).map(|(i, row)| (top + i, row));
+        let path = |size| Path { size, inv: &self.inv, x0: self.x.start, x1: self.x.end, cols: self.cols.clone() };
+        let img = match (&self.reduced, &self.src) {
+            (Some(img), _) => img,
+            (None, Held::Image(src)) => src.as_ref(),
+            (None, Held::Reduced) => return,
+            (None, Held::Bytes(src)) => {
+                let texels = Texels { px: src.pixels(), copy: Self::is_copy(&self.inv, &self.opts), opacity: self.opts.opacity, path: path(src.size()) };
+                rows.for_each(|(y, row)| texels.draw(y, row, mix));
+                return;
+            }
+        };
         let warp = AffineRow {
-            img: self.reduced.as_ref().unwrap_or(self.src.as_ref()),
+            img,
             clear: self.clear.as_deref(),
-            inv: &self.inv,
             sampling: self.opts.sampling,
             opacity: self.opts.opacity,
             levels: self.quantize.map(|l| (l, 1.0 / l)),
-            x0: self.x.start,
-            x1: self.x.end,
-            cols: self.cols.clone(),
+            path: path((img.width, img.height)),
         };
-        let first = self.y.start.saturating_sub(top);
-        let rows = self.y.end.saturating_sub(top).saturating_sub(first);
-        for (i, row) in band.chunks_exact_mut(width).enumerate().skip(first).take(rows) {
+        for (y, row) in rows {
             match (&self.bytes, D::bytes(row)) {
-                (Some(bytes), Some(row)) => bytes_row(&warp, bytes, top + i, row),
+                (Some(bytes), Some(row)) => bytes_row(&warp, bytes, y, row),
                 _ => {
-                    warp.draw(top + i, row, mix);
+                    warp.draw(y, row, mix);
                 }
             }
         }
     }
 }
 
+/// One row at a time of an affine warp of a [`ByteImage`], as [`AffineRow`] draws its image.
+struct Texels<'a> {
+    px: &'a [[u8; 4]],
+    /// Its pixels go over the ones below as they are ([`Warp::is_copy`]).
+    copy: bool,
+    opacity: f32,
+    path: Path<'a>,
+}
+
+impl Texels<'_> {
+    fn draw<D: Dot>(&self, y: usize, row: &mut [D], mix: &impl Mix) {
+        let mut samples = [[0.0; 4]; RUN];
+        let levels = Some((255.0, 1.0 / 255.0));
+        if is_whole_shift(self.path.inv) {
+            let Some((cols, from)) = self.path.shifted(y) else { return };
+            let px = &self.px[from..from + cols.len()];
+            if self.copy
+                && let Some(row) = D::bytes(row)
+            {
+                over_bytes(&mut row[cols], px);
+                return;
+            }
+            for (i, px) in px.chunks(RUN).enumerate() {
+                for (to, p) in samples.iter_mut().zip(px) {
+                    *to = p.px();
+                }
+                let x = cols.start + i * RUN;
+                mix.run(&mut row[x..x + px.len()], &samples[..px.len()], (x, y), self.opacity, levels);
+            }
+            return;
+        }
+        let (mut at, hi) = self.path.visible(y);
+        let (start, step) = (self.path.start(y), self.path.step());
+        while at < hi {
+            let n = RUN.min(hi - at);
+            for (i, to) in samples[..n].iter_mut().enumerate() {
+                let k = (at + i) as f64;
+                *to = self.bilinear(start.x + step.x * k, start.y + step.y * k);
+            }
+            let x = self.path.x0 + at;
+            mix.run(&mut row[x..x + n], &samples[..n], (x, y), self.opacity, levels);
+            at += n;
+        }
+    }
+
+    /// [`Image::sample_bilinear`].
+    #[inline(always)]
+    fn bilinear(&self, x: f64, y: f64) -> Px {
+        let (w, h) = (self.path.size.0 as usize, self.path.size.1 as usize);
+        let (fx, fy) = (x - 0.5, y - 0.5);
+        if fx >= 0.0 && fy >= 0.0 {
+            // (from 0 up the conversion rounds down)
+            let (xi, yi) = (fx as usize, fy as usize);
+            if xi < w - 1 && yi < h - 1 {
+                let i = yi * w + xi;
+                let (top, below) = (&self.px[i..i + 2], &self.px[i + w..i + w + 2]);
+                let taps = <[u8; 4]>::load(&[top[0], top[1], below[0], below[1]]);
+                let (tx, ty) = ((fx - xi as f64) as f32, (fy - yi as f64) as f32);
+                return taps.map(|[a, b, c, d]| {
+                    let (top, below) = (a + (b - a) * tx, c + (d - c) * tx);
+                    top + (below - top) * ty
+                });
+            }
+        }
+        if !fx.is_finite() || !fy.is_finite() {
+            return [0.0; 4];
+        }
+        let get = |x: i64, y: i64| if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 { [0.0; 4] } else { self.px[y as usize * w + x as usize].px() };
+        bilinear_of(get, fx, fy)
+    }
+}
+
 /// [`AffineRow::draw`] of an opaque whole shift on a byte canvas, from the source's bytes where they
 /// draw the same.
 fn bytes_row(warp: &AffineRow<'_>, bytes: &Bytes, y: usize, row: &mut [[u8; 4]]) {
-    let Some((cols, from)) = warp.shifted(y) else { return };
+    let Some((cols, from)) = warp.path.shifted(y) else { return };
     let width = bytes.width as usize;
     let line = from / width;
     let same = &bytes.same[line * width.div_ceil(BLOCK)..];
@@ -765,9 +931,9 @@ struct Landing {
 
 impl Landing {
     /// `None`: on no pixel.
-    fn new((width, height): (u32, u32), src: &Image, m: &Mat3, clip: Option<Rect>) -> Option<Landing> {
+    fn new((width, height): (u32, u32), src: (u32, u32), m: &Mat3, clip: Option<Rect>) -> Option<Landing> {
         let (w, h) = (width as f64, height as f64);
-        let bounds = m.map_rect(&Rect::from_size(src.width as f64, src.height as f64)).inflate(1.0).round_out();
+        let bounds = m.map_rect(&Rect::from_size(f64::from(src.0), f64::from(src.1))).inflate(1.0).round_out();
         let area = bounds.intersect(&Rect::from_size(w, h));
         let clipped = clip.map_or(area, |c| area.intersect(&c));
         if clipped.is_empty() {
@@ -818,7 +984,9 @@ fn composite_warp_impl(
         return miss(dst, opts.mode, opts.clip);
     }
     let Some(mut inv) = m.inverse() else { return miss(dst, opts.mode, opts.clip) };
-    let Some(Landing { x, y, cols }) = Landing::new((dst.width, dst.height), src, m, opts.clip) else { return miss(dst, opts.mode, opts.clip) };
+    let Some(Landing { x, y, cols }) = Landing::new((dst.width, dst.height), (src.width, src.height), m, opts.clip) else {
+        return miss(dst, opts.mode, opts.clip);
+    };
     let (x0, x1, y0, y1) = (x.start, x.end, y.start, y.end);
     let (img, tiles) = source.level(m, &mut inv);
     let w = dst.width as usize;
@@ -1193,6 +1361,67 @@ mod tests {
             draw_warps_bytes(&mut packed, 160, &later, Some(to));
             assert!(packed.as_flattened() == want.packed(to));
         }
+    }
+
+    /// An image kept in bytes draws what the image of its steps draws, on both kinds of canvas.
+    #[test]
+    fn byte_images_draw_as_their_images() {
+        struct Texture(Vec<[u8; 4]>);
+        impl ByteImage for Texture {
+            fn size(&self) -> (u32, u32) {
+                (150, 97)
+            }
+            fn pixels(&self) -> &[[u8; 4]] {
+                &self.0
+            }
+        }
+        let mut img = test_image(150, 97, 3);
+        // (transparent, partly covered and opaque parts)
+        img.data.iter_mut().enumerate().for_each(|(i, p)| match i % 150 {
+            0..30 => *p = [0.0; 4],
+            100.. => p[3] = 1.0,
+            _ => {}
+        });
+        img.quantize(255.0);
+        let bytes: Arc<dyn ByteImage> = Arc::new(Texture(img.data.iter().map(|p| crate::quantize_px_u8(*p)).collect()));
+        let shift = |x, y| Mat3::translate(vec2(x, y));
+        let sized = |x, y| Mat3::scale(vec2(x, y));
+        let turned = shift(80.0, 60.0) * Mat3::rotate_deg(33.0) * shift(-70.0, -45.0);
+        let clip = Some(Rect::new(20.0, 10.0, 121.0, 77.0));
+        let some = WarpOpts { opacity: 0.55, ..Default::default() };
+        let warps = [
+            (Mat3::IDENTITY, WarpOpts::default()),
+            (shift(-7.0, 12.0), WarpOpts::default()),
+            (shift(-7.0, 12.0), some),
+            (shift(31.0, -20.0), WarpOpts { mode: BlendMode::Screen, clip, ..Default::default() }),
+            (shift(2.5, 3.25), WarpOpts::default()),
+            (sized(1.3, 1.6), WarpOpts { clip, ..Default::default() }),
+            (sized(0.7, 0.6), some),
+            (sized(0.3, 0.2), WarpOpts::default()),
+            (turned, WarpOpts { mode: BlendMode::Multiply, ..Default::default() }),
+            (turned, WarpOpts { mode: BlendMode::Dissolve, seed: 7, ..some }),
+            // (columns that fall on the source beyond what an index holds)
+            (sized(1e-20, 1e20) * shift(0.0, -2.0), WarpOpts::default()),
+        ];
+        for (i, (m, opts)) in warps.iter().enumerate() {
+            // (the first layer is what the one looked at is drawn over)
+            let below = || Warp::plan_bytes((160, 110), bytes.clone(), &shift(4.0, 5.0), &WarpOpts::default()).flatten().map(|w| *w).expect("a shift");
+            let above = Warp::<Borrowed>::plan_bytes((160, 110), bytes.clone(), m, opts).flatten().expect("it can wait");
+            let mut want = Image::new(160, 110);
+            composite_warp_changed(&mut want, &img, &shift(4.0, 5.0), &WarpOpts::default(), Some(255.0));
+            composite_warp_changed(&mut want, &img, m, opts, Some(255.0));
+            let warps = [below(), *above];
+            let mut float = Image::new(160, 110);
+            draw_warps(&mut float, &warps);
+            assert!(float.data == want.data, "{i}: on an image");
+            let mut got = vec![[0; 4]; 160 * 110];
+            draw_warps_bytes(&mut got, 160, &warps, None);
+            assert!(got.iter().map(|p| crate::expand_u8(*p)).eq(want.data.iter().copied()), "{i}: on bytes");
+        }
+        let plan = |m: &Mat3, opts: &WarpOpts| Warp::<Borrowed>::plan_bytes((160, 110), bytes.clone(), m, opts);
+        assert!(matches!(plan(&shift(1e4, 0.0), &WarpOpts::default()), Some(None)));
+        assert!(plan(&turned, &WarpOpts { sampling: Sampling::Bicubic, ..Default::default() }).is_none());
+        assert!(plan(&turned, &WarpOpts { mode: BlendMode::StencilAlpha, ..Default::default() }).is_none());
     }
 
     struct Borrowed<'a>(&'a Image);

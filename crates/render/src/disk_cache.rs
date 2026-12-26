@@ -107,6 +107,15 @@ pub struct Frame8 {
     pub rgba: Vec<u8>,
 }
 
+impl effectcraft_raster::warp::ByteImage for Frame8 {
+    fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+    fn pixels(&self) -> &[[u8; 4]] {
+        self.rgba.as_chunks().0
+    }
+}
+
 /// A cached 32 bpc viewer frame: premultiplied RGBA half floats (IEEE binary16 bits), four
 /// per pixel.
 #[derive(Clone, Debug, PartialEq, Eq)]
