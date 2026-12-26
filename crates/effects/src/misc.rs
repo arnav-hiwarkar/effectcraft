@@ -10,6 +10,8 @@ use crate::keying::spec;
 use crate::util::dims_xy;
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
+mod glow_runs;
+
 /// AE's Blurriness is roughly a radius; our Gaussian uses sigma = blurriness / 2.
 fn blur_sigma(blurriness: f64) -> f64 {
     blurriness.max(0.0) * 0.5
@@ -44,26 +46,55 @@ fn blur_pad(radius: usize, passes: usize) -> u32 {
     u32::try_from(radius.saturating_mul(passes)).unwrap_or(u32::MAX).saturating_add(1)
 }
 
-fn box_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let radius = (ctx.params.f("radius") * b.scale).max(0.0);
+fn box_kernel(params: &crate::Params, scale: f64) -> (usize, f32, usize) {
+    let radius = (params.f("radius") * scale).max(0.0);
     if !radius.is_finite() {
-        return b;
+        return (0, 0.0, 0);
     }
-    // The raster kernel normalizes by the full width 2r + 1.
     let r = (radius.floor() as usize).min(usize::MAX / 2);
-    // Take the fraction before saturating to the platform index range.
     let frac = radius.fract() as f32;
-    // Fractional radius: blend the two neighbouring integer radii so the result changes continuously (#1939).
-    let frac = if frac < 1e-4 { 0.0 } else { frac };
+    let it = params.f("iterations").round().clamp(1.0, 50.0) as usize;
+    (r, if frac < 1e-4 { 0.0 } else { frac }, it)
+}
+
+fn box_pad(r: usize, frac: f32, it: usize) -> u32 {
+    if r == 0 && frac == 0.0 {
+        return 0;
+    }
+    let reach = r.saturating_add(usize::from(frac > 0.0));
+    blur_pad(reach, it)
+}
+
+/// Growth on each side of a full, untrimmed source. Placement samples use
+/// this extent even when the CPU filters only the nonempty part of the source.
+/// Unlike the adjustment read halo, this includes the box filter's extra pixel.
+pub fn blur_padding(id: &str, params: &crate::Params, scale: f64, size: [u32; 2]) -> Option<u32> {
+    let requested = match id {
+        "ec.blur.gaussian" => (blur_sigma(params.f("blurriness")) * scale * 3.0).ceil() as u32,
+        "ec.blur.fastbox" => {
+            let (r, frac, it) = box_kernel(params, scale);
+            box_pad(r, frac, it)
+        }
+        _ => return None,
+    };
+    if params.b("repeatEdge") {
+        return Some(0);
+    }
+    let [width, height] = size;
+    let extent = Image { width, height, data: Vec::new() };
+    Some(extent.effective_pad(crate::pad_within_budget(width, height, requested)))
+}
+
+fn box_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
+    // Fractional radius blends the two neighbouring integer radii (#1939).
+    let (r, frac, it) = box_kernel(ctx.params, b.scale);
     if r == 0 && frac == 0.0 {
         return b;
     }
-    let it = ctx.params.f("iterations").round().clamp(1.0, 50.0) as usize;
     let (kx, ky) = dims_xy(ctx.params.e("dimensions"));
     let repeat = ctx.params.b("repeatEdge");
     if !repeat && !ctx.adjustment {
-        let reach = r.saturating_add(usize::from(frac > 0.0));
-        b.pad(blur_pad(reach, it));
+        b.pad(box_pad(r, frac, it));
     } else if repeat && !ctx.adjustment {
         // The edge it repeats is the layer's, not the painted content's (#1205).
         b.cover(ctx.layer_size);
@@ -123,20 +154,20 @@ pub fn blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
     (0.0..=f64::from(u32::MAX)).contains(&reach).then_some(reach as u32)
 }
 
-/// CPU adjustment input margins in buffer pixels. Use the kernels' dimension
-/// selection, including their both-axes fallback for unknown popup values.
-/// Layer padding or permission to skip a layer cover proves no adjustment
-/// bound for other effects such as Glow or Turbulent Displace.
+/// Input halo in canvas pixels per axis for an adjustment. The layer's
+/// transform affects coverage only. Filters run on the untransformed backdrop.
 pub fn blur_reach_xy(id: &str, params: &crate::Params, scale: f64) -> Option<[u32; 2]> {
     if id == "ec.blur.directional" {
         if !scale.is_finite() || scale <= 0.0 {
             return None;
         }
-        return effectcraft_raster::directional_reach(params.f("direction"), params.f("length") * scale);
+        let reach = effectcraft_raster::directional_reach(params.f("direction"), params.f("length") * scale)?;
+        // Saturated raster margins are safe only for whole-image work.
+        return (!reach.contains(&u32::MAX)).then_some(reach);
     }
     let radius = blur_reach(id, params, scale)?;
     let (x, y) = dims_xy(params.e("dimensions"));
-    Some([x, y].map(|k| if k == 0.0 { 0 } else { radius }))
+    Some([x, y].map(|axis| if axis == 0.0 { 0 } else { radius }))
 }
 
 fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -335,13 +366,11 @@ fn glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if !ctx.adjustment {
         b.pad(((radius * 1.5).ceil() as u32).saturating_add(2));
     }
-    // Bright pass.
-    let mut bright = b.img.clone();
-    bright.data.par_iter_mut().for_each(|px| {
+    // Generate the bright pass directly, without a full copy of the padded source.
+    let project = |px: &[f32; 4]| {
         let a = px[3];
         if a <= 0.0 {
-            *px = [0.0; 4];
-            return;
+            return [0.0; 4];
         }
         // Glow Based On: brightness from the colours, or from the alpha channel.
         let l = if alpha_based { a } else { luminance(px[0] / a, px[1] / a, px[2] / a) };
@@ -352,23 +381,23 @@ fn glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
         if let Some(map) = &arbitrary {
             let t = glow_ab_t(l, looping, loops, phase, mid);
             let c = map.iter().map(|cv| cv.as_ref().map_or(t, |cv| cv.eval(t))).collect::<Vec<f32>>();
-            *px = [c[0] * k * a, c[1] * k * a, c[2] * k * a, ga];
+            [c[0] * k * a, c[1] * k * a, c[2] * k * a, ga]
         } else if use_colors {
             let t = glow_ab_t(l, looping, loops, phase, mid);
             let c = [ca[0] + (cb[0] - ca[0]) * t, ca[1] + (cb[1] - ca[1]) * t, ca[2] + (cb[2] - ca[2]) * t];
-            *px = [c[0] * k * a, c[1] * k * a, c[2] * k * a, ga];
+            [c[0] * k * a, c[1] * k * a, c[2] * k * a, ga]
         } else if alpha_based {
-            *px = [px[0] * k, px[1] * k, px[2] * k, ga];
+            [px[0] * k, px[1] * k, px[2] * k, ga]
         } else {
             // Original colours: each channel of the straight colour against the threshold.
             let c = [px[0] / a, px[1] / a, px[2] / a].map(|v| glow_bright_channel(v, thr) * a);
-            *px = [c[0], c[1], c[2], ga];
+            [c[0], c[1], c[2], ga]
         }
-    });
+    };
+    let bright = Image { width: b.img.width, height: b.img.height, data: b.img.data.par_iter().map(project).collect() };
     let s = glow_sigma(radius);
-    let blurred = gaussian_blur(&bright, s * kx, s * ky, false);
     let mode = ctx.params.e("operation");
-    b.img.data.par_iter_mut().zip(blurred.data.par_iter()).for_each(|(o, g)| {
+    glow_runs::composite(&mut b.img, &bright, s * kx, s * ky, |o, g| {
         // Intensity scales the glow's colour; with the colour channels its coverage stays.
         let g = [g[0] * intensity, g[1] * intensity, g[2] * intensity, if alpha_based { g[3] * intensity } else { g[3] }];
         match mode {
@@ -1141,7 +1170,13 @@ mod tests {
 
     #[test]
     fn invalid_controls_cannot_shrink_adjustment_input_to_an_apparently_local_blur() {
-        for (id, key) in [("ec.blur.gaussian", "blurriness"), ("ec.blur.fastbox", "radius"), ("ec.blur.fastbox", "iterations")] {
+        for (id, key) in [
+            ("ec.blur.gaussian", "blurriness"),
+            ("ec.blur.fastbox", "radius"),
+            ("ec.blur.fastbox", "iterations"),
+            ("ec.blur.directional", "length"),
+            ("ec.blur.directional", "direction"),
+        ] {
             let mut params = crate::Params::default();
             for bad in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
                 params.values.insert(key.to_owned(), num(bad));
@@ -1182,6 +1217,21 @@ mod tests {
             assert_eq!(out.offset, [f64::from(out.img.width - w) / 2.0, f64::from(out.img.height - 1) / 2.0]);
             assert!(out.img.data.iter().flatten().all(|v| v.is_finite()));
         }
+    }
+
+    #[test]
+    fn directional_halo_follows_the_scaled_segment_and_declines_overflow() {
+        let mut params = crate::Params::default();
+        let id = "ec.blur.directional";
+        params.values.insert("length".into(), num(77.25));
+        params.values.insert("direction".into(), num(0.0));
+        let [x, y] = blur_reach_xy(id, &params, 0.5).unwrap();
+        assert!(x < y && f64::from(y) >= 77.25 / 4.0);
+        params.values.insert("direction".into(), num(90.0));
+        let [x, y] = blur_reach_xy(id, &params, 0.5).unwrap();
+        assert!(x > y && f64::from(x) >= 77.25 / 4.0);
+        params.values.insert("length".into(), num(2.0 * f64::from(u32::MAX)));
+        assert!(blur_reach_xy(id, &params, 1.0).is_none());
     }
 
     /// White left half, black right half (one vertical edge at x = 20).

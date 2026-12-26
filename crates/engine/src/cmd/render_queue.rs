@@ -1496,17 +1496,28 @@ fn set_overflow(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"folders": s.project.render_prefs.overflow_folders}))
 }
 
+pub(super) const ADD: CommandSpec = cmd!(
+    "renderQueue.add",
+    "Add to Render Queue",
+    ["Composition"],
+    ["Cmd+M", "Cmd+Shift+/"],
+    "{comp?: id|name, comps?: [id|name, …] (one item each, one undo step), unqueueExisting?: bool (uncheck previously queued items), template?: Render Settings template, format?: h264|hevc|av1|prores|uncompressed|webm|png|png-libdeflate|qoi|jxl|jpeg|tiff|exr|tga|gif|wav|aiff, output?: path|template, log?: errorsOnly|plusSettings|plusPerFrameInfo, quality?: best|draft|1-100 (jpeg, webm), resolution?: full|half|third|quarter|scale, proxyUse?, effects?, solo?, guideLayers?, colorDepth?, frameBlending?, fieldRender?, pulldown?, motionBlur?, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool, channels?: rgb|rgba|alpha, color?, bitrate?: kbps, h264Preset?: auto|speed|balanced|quality, webmBitrate?, keyframeInterval?, proresProfile?, exrCompression?, stillBitDepth?, exrBitDepth?, profile?, level?, rateControl?, webmCodec?, audioBitrate?: WebM Opus kbps, opusApplication?, crop?, resize?, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?, audioFormat?, loop?: bool (values as in setRenderSettings / setOutputModule)}",
+    can_add,
+    add
+);
+pub(super) const RENDER: CommandSpec = cmd!(
+    "renderQueue.render",
+    "Render",
+    [],
+    None,
+    "{wait?: bool (default true; the UI renders in the background), allowMissing?: bool (default true; false refuses an item whose footage is missing or unreadable; MCP and the CLI default to false)}",
+    has_queued,
+    render
+);
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(
-            "renderQueue.add",
-            "Add to Render Queue",
-            ["Composition"],
-            ["Cmd+M", "Cmd+Shift+/"],
-            "{comp?: id|name, comps?: [id|name, …] (one item each, one undo step), unqueueExisting?: bool (uncheck previously queued items), template?: Render Settings template, format?: h264|hevc|av1|prores|uncompressed|webm|png|png-libdeflate|qoi|jxl|jpeg|tiff|exr|tga|gif|wav|aiff, output?: path|template, log?: errorsOnly|plusSettings|plusPerFrameInfo, quality?: best|draft|1-100 (jpeg, webm), resolution?: full|half|third|quarter|scale, proxyUse?, effects?, solo?, guideLayers?, colorDepth?, frameBlending?, fieldRender?, pulldown?, motionBlur?, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool, channels?: rgb|rgba|alpha, color?, bitrate?: kbps, h264Preset?: auto|speed|balanced|quality, webmBitrate?, keyframeInterval?, proresProfile?, exrCompression?, stillBitDepth?, exrBitDepth?, profile?, level?, rateControl?, webmCodec?, audioBitrate?: WebM Opus kbps, opusApplication?, crop?, resize?, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?, audioFormat?, loop?: bool (values as in setRenderSettings / setOutputModule)}",
-            can_add,
-            add
-        ),
+        ADD,
         cmd!("renderQueue.remove", "Remove from Render Queue", [], None, "{item?: id, index?: n, items?: [id, …]}", has_items, remove),
         cmd!(
             "renderQueue.setRender",
@@ -1565,15 +1576,7 @@ pub fn specs() -> Vec<CommandSpec> {
             move_item
         ),
         cmd!("renderQueue.duplicate", "Duplicate Render Item", [], None, "{item?|index?}", has_items, duplicate),
-        cmd!(
-            "renderQueue.render",
-            "Render",
-            [],
-            None,
-            "{wait?: bool (default true; the UI renders in the background), allowMissing?: bool (default true; false refuses an item whose footage is missing or unreadable; MCP and the CLI default to false)}",
-            has_queued,
-            render
-        ),
+        RENDER,
         cmd!("renderQueue.pause", "Pause Rendering", [], None, "{}", |s| pause_enabled(s, true), |s, _| request_pause(s, true)),
         cmd!("renderQueue.resume", "Resume Rendering", [], None, "{}", |s| pause_enabled(s, false), |s, _| request_pause(s, false)),
         cmd!("renderQueue.stop", "Stop Rendering", [], None, "{}", rendering, stop),

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
 use effectcraft_effects::Buf;
-use effectcraft_project::{GroupKind, Layer, LayerSource, Quality};
+use effectcraft_project::{FootageKind, GroupKind, ItemKind, Layer, LayerSource, Quality};
 use effectcraft_time::Tick;
 use rayon::prelude::*;
 
@@ -328,15 +328,27 @@ impl<'a> Renderer<'a> {
         let mut seen = std::collections::HashSet::new();
         let mut todo = vec![comp];
         while let Some(comp) = todo.pop().filter(|_| self.vector_failure.is_some()) {
-            for l in self.project.comp(comp).iter().flat_map(|c| &c.layers) {
+            if self.proxy_for(comp).is_some() {
+                return true;
+            }
+            let Some(c) = self.project.comp(comp) else { continue };
+            for l in &c.layers {
                 match l.source {
-                    LayerSource::Footage { .. } => return true,
+                    // (Essential Properties may put a movie in place of a still)
+                    LayerSource::Footage { item } if c.essential.is_some() || self.fails_unread(item) => return true,
                     LayerSource::Comp { item } if seen.insert(item) => todo.push(item),
                     _ => {}
                 }
             }
         }
         false
+    }
+
+    /// Does a strict export fail when footage `item`, or its proxy, can't be read? It does for movies
+    /// and vector pictures (`note_picture_failure`), not for stills.
+    pub(crate) fn fails_unread(&self, item: effectcraft_project::ItemId) -> bool {
+        let Some(ItemKind::Footage(f)) = self.project.item(item).map(|i| &i.kind) else { return false };
+        [Some(f), self.proxy_for(item)].into_iter().flatten().any(|f| f.has_video && (f.kind == FootageKind::Video || crate::is_vector_footage(f)))
     }
 
     /// Is what `layer` draws bounded by its rectangle, and all it depends on in its key?
@@ -347,6 +359,27 @@ impl<'a> Renderer<'a> {
             && !reads_comp_scene(layer)
             && self.quality(layer) != Quality::Wireframe
             && (!layer.switches.adjustment || pointwise(layer))
+    }
+
+    /// A strict CPU job can already hold the trimmed, post-mask precomp
+    /// that placement will draw. Only look in memory. A miss must not render
+    /// the nested picture or change the cache's admission statistics.
+    fn cached_shutter_source(&self, ctx: &EvalCtx, layer: &Layer, nested: &effectcraft_project::Comp) -> Option<std::sync::Arc<Buf>> {
+        let cache = self.cache_to_keep()?;
+        if self.job.is_none()
+            || cache.gated()
+            || !self.mb_on(ctx, layer)
+            || layer.layer_styles().is_some()
+            || cache::has_expression(&layer.props)
+            || nested.layers.iter().any(|l| {
+                !matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text | LayerSource::Null)
+                    || cache::has_expression(&l.props)
+            })
+        {
+            return None;
+        }
+        let (buf, files) = cache.kept(self.nested_content_key(ctx, layer)?, false)?;
+        (files.is_empty() && files.is_complete() && !files.is_partial()).then_some(buf)
     }
 
     /// The canvas pixels `layer` may change at the context time.
@@ -377,8 +410,12 @@ impl<'a> Renderer<'a> {
                 // (a proxy, frame blending, Essential Properties: another picture than the comp's)
                 let (_, _, _, scale) = self.precomp_source(ctx, layer)?;
                 let (width, height) = crate::frame_size(nc.width, nc.height, scale);
-                let buf = Buf { img: Image { width, height, data: vec![] }, offset: [0.0; 2], scale };
-                let r = crate::layers::land_rect(&self.placement(ctx, layer, &buf), &buf, w, h);
+                let full = Buf { img: Image { width, height, data: vec![] }, offset: [0.0; 2], scale };
+                // Placement still sizes the shutter from the full precomp.
+                // Only the landing at each of those times becomes smaller.
+                let kept = self.cached_shutter_source(ctx, layer, nc);
+                let buf = kept.as_deref().unwrap_or(&full);
+                let r = crate::layers::land_rect(&self.placement(ctx, layer, buf), buf, w, h);
                 if area(r) == 0 && self.must_read(item) {
                     return None;
                 }

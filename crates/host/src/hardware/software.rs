@@ -77,7 +77,7 @@ impl Software {
             return Some(Err("the experimental loop helper requires @sha256:HEX".into()));
         }
         let scene_grain = name == "svt-av1-scene-grain";
-        if (shared.is_some() || scene_grain || name == "svt-av1-grain8") && digest.is_none() {
+        if (shared.is_some() || scene_grain || matches!(name.as_str(), "svt-av1-grain8" | "svt-av1-scene")) && digest.is_none() {
             return Some(Err("the experimental SVT helper requires @sha256:HEX".into()));
         }
         if name == "kvazaar-screen" && digest.is_none() {
@@ -103,6 +103,7 @@ impl Software {
             // Share the existing SVT input validation. Only the CLI uses its argv.
             _ if shared.is_some() => Provider::SvtAv1P10,
             "svt-av1" => Provider::SvtAv1P10,
+            "svt-av1-scene" => Provider::SvtAv1P10Screen,
             // Prove grain signalling on a synthetic trial at level 8. The
             // scene recipe must reselect its live level from actual input.
             "svt-av1-grain8" | "svt-av1-scene-grain" => Provider::SvtAv1P10Grain8,
@@ -137,6 +138,9 @@ impl Software {
     }
 
     pub fn name(&self) -> &'static str {
+        if matches!(self.shared, Some(svt::Preset::P8Card)) {
+            return "SVT-AV1 static card replay";
+        }
         if matches!(self.shared, Some(svt::Preset::P8Hold)) {
             return "SVT-AV1 static group replay";
         }
@@ -157,6 +161,7 @@ impl Software {
         }
         match self.provider {
             Provider::SvtAv1P10 => "SVT-AV1",
+            Provider::SvtAv1P10Screen => "SVT-AV1 P10 (experimental scene selection)",
             Provider::SvtAv1P10Grain8 => "SVT-AV1 P10 (experimental denoise + film grain 8 requested, changes pixels)",
             Provider::SvtAv1SceneGrain(_) => "SVT-AV1 P10 (experimental scene grain, changes pixels)",
             Provider::AomAv1Realtime8 => "libaom (realtime 8 requested)",
@@ -200,7 +205,7 @@ impl Software {
         if (r.primaries, r.transfer, r.matrix) != (1, 1, 1) {
             return Err("takes Rec. 709 pictures only".into());
         }
-        let request = Request {
+        let mut request = Request {
             provider,
             width: r.width,
             height: r.height,
@@ -212,6 +217,15 @@ impl Software {
             threads,
         };
         request.validate().map_err(|e| e.to_string())?;
+        if matches!(self.shared, Some(svt::Preset::P8Card)) {
+            if !(4..=600).contains(&request.frames) || request.keyint < 2 {
+                return Err("SVT card needs 4 to 600 frames and a key interval of at least two".into());
+            }
+            // Key spacing is a maximum. Prefer a whole-group divisor near
+            // the cap to avoid an extra key-heavy prefix on short cards.
+            let cap = request.keyint.min(24).min(request.frames / 2);
+            request.keyint = ((cap / 2 + 1)..=cap).rev().find(|&k| request.frames.is_multiple_of(k)).unwrap_or(cap);
+        }
         if matches!(self.shared, Some(svt::Preset::P8Hold))
             && (request.frames > 600 || request.keyint < 2 || request.frames / request.keyint < 2 || !request.frames.is_multiple_of(request.keyint))
         {
@@ -221,6 +235,21 @@ impl Software {
             aom_loop::validate(request)?;
         }
         Ok(request)
+    }
+
+    /// Resolve once, before making the trial from the movie request. An
+    /// unknown graph uses the installed encoder's ordinary P10 defaults.
+    fn scene_request(&self, r: &HardwareRequest, screen_graphics: &dyn Fn() -> bool) -> Result<(Request, &'static str), String> {
+        let mut request = self.request(r)?;
+        if request.provider != Provider::SvtAv1P10Screen {
+            return Ok((request, ""));
+        }
+        if screen_graphics() {
+            Ok((request, ", graphics span, palette and intra block copy requested, tool use unverified, bytes may change"))
+        } else {
+            request.provider = Provider::SvtAv1P10;
+            Ok((request, ", no graphics hint, standard P10 settings"))
+        }
     }
 
     fn tuned(&self, mut request: Request, graphics: bool) -> (Request, &'static str) {
@@ -236,25 +265,25 @@ impl Software {
     }
 
     /// Run the trial and start the encoder for the whole movie.
-    pub fn open<'a>(
+    pub(super) fn open<'a>(
         &self,
         r: &HardwareRequest,
         by: Instant,
         stop: Option<&'a AtomicBool>,
         earlier: &str,
-        graphics: bool,
-        one_picture: &dyn Fn(Duration) -> bool,
+        hints: super::SceneHints<'_>,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         let declined = HardwareRefusal::Declined;
-        let (request, name) = self.tuned(self.request(r).map_err(declined)?, graphics);
+        let (request, scene) = self.scene_request(r, hints.screen_graphics).map_err(declined)?;
+        let (request, name) = self.tuned(request, hints.graphics);
         if let Some(preset) = self.shared {
-            if matches!(preset, svt::Preset::P8Hold) {
-                let proven = one_picture(by.saturating_duration_since(Instant::now()));
+            if preset.static_delivery() {
+                let proven = (hints.one_picture)(by.saturating_duration_since(Instant::now()));
                 if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                     return Err(HardwareRefusal::Stopped);
                 }
                 if !proven || Instant::now() >= by {
-                    return Err(declined("SVT hold could not establish one static CPU picture within the startup budget".into()));
+                    return Err(declined("SVT hold could not establish one static CPU picture or GPU picture for each possible renderer in time".into()));
                 }
             }
             let expected_sha256 = self.pin.ok_or_else(|| declined("missing SVT helper pin".into()))?;
@@ -295,7 +324,7 @@ impl Software {
             None => format!("{} kbps requested", request.target_kbps),
         };
         let description = format!(
-            "{} (installed software encoder, sha256 {} {verified}), {rate}, trial of {frames} frames passed{timing}{parallel}{scale}{earlier}",
+            "{} (installed software encoder, sha256 {} {verified}), {rate}, trial of {frames} frames passed{timing}{parallel}{scale}{scene}{earlier}",
             name,
             hex(&sha256),
         );
@@ -833,9 +862,12 @@ impl HardwareJob for Job<'_> {
     fn accepts_shared_i420(&self) -> bool {
         // Held HEVC compares the immutable input itself. AV1 lending
         // requires the ordinary pipe, outside loop and SVT transports.
-        matches!(self.stream, Session::Running(_)) && (self.samples.provider.is_hevc()
-            || (!matches!(self.samples.provider, Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_))
-                && matches!(self.stream, Session::Running(holds::Session::Pipe { .. }))))
+        let svt = matches!(
+            self.samples.provider,
+            Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_)
+        );
+        matches!(self.stream, Session::Running(_))
+            && (self.samples.provider.is_hevc() || (!svt && matches!(self.stream, Session::Running(holds::Session::Pipe { .. }))))
     }
     fn submit_shared_i420(&mut self, picture: SharedI420) -> Result<(), ExportError> {
         self.usable()?;
@@ -922,8 +954,32 @@ mod tests {
         ] {
             assert!(enc.request(&bad).is_err());
         }
-        let result = enc.open(&av1, Instant::now() + Duration::from_secs(1), None, "", false, &|_| false);
+        let hints = super::super::SceneHints::new(super::super::nvenc::Scene::Unknown, false, &|_| false, &|_| 0, &|| false);
+        let result = enc.open(&av1, Instant::now() + Duration::from_secs(1), None, "", hints);
         assert!(matches!(result, Err(HardwareRefusal::Declined(why)) if why.contains("static CPU picture")));
+    }
+
+    #[test]
+    fn pinned_svt_card_bounds_the_seed_and_keeps_the_caller_sync_limit() {
+        let parse = |api| Software::parse(api, "/unused/effectcraft-svt");
+        assert!(parse("svt-shm-p8-card").unwrap().is_err());
+        let enc = parse(&format!("svt-shm-p8-card@sha256:{}", "42".repeat(32))).unwrap().unwrap();
+        let av1 = request(HardwareCodec::Av1);
+        for frames in [4, 5, 11, 12, 59, 60, 121, 599, 600] {
+            for keyint in [2, 7, 60] {
+                let r = HardwareRequest { frames, keyint, ..av1 };
+                let seed = enc.request(&r).unwrap().keyint;
+                assert!((2..=keyint).contains(&seed));
+                assert!(2 * u64::from(seed) <= frames);
+            }
+        }
+        let short = HardwareRequest { frames: 11, ..av1 };
+        let hints = super::super::SceneHints::new(super::super::nvenc::Scene::Unknown, false, &|_| false, &|_| 0, &|| false);
+        let refused = enc.open(&short, Instant::now() + Duration::from_secs(1), None, "", hints);
+        assert!(matches!(refused, Err(HardwareRefusal::Declined(why)) if why.contains("static")));
+        for bad in [av1, HardwareRequest { frames: 601, ..av1 }, HardwareRequest { keyint: 1, ..short }, HardwareRequest { bit_depth: 10, ..short }] {
+            assert!(enc.request(&bad).is_err());
+        }
     }
 
     #[test]
@@ -959,6 +1015,32 @@ mod tests {
             primaries: 1,
             transfer: 1,
             matrix: 1,
+        }
+    }
+
+    #[test]
+    fn only_a_pinned_scene_recipe_queries_graphics_and_the_trial_follows_the_movie() {
+        let parse = |name| Software::parse(name, "/opt/SvtAv1EncApp").unwrap();
+        assert!(parse("svt-av1-scene").is_err());
+        let scene = parse(&format!("svt-av1-scene@sha256:{}", "ab".repeat(32))).unwrap();
+        let plain = parse("svt-av1").unwrap();
+        let av1 = request(HardwareCodec::Av1);
+        let unused = || -> bool { panic!("unexpected graph query") };
+        let (baseline, _) = plain.scene_request(&av1, &unused).unwrap();
+        let (ordinary, _) = scene.scene_request(&av1, &|| false).unwrap();
+        let (graphics, _) = scene.scene_request(&av1, &|| true).unwrap();
+        assert_eq!(ordinary.provider, baseline.provider);
+        assert_ne!(graphics.provider, baseline.provider);
+        assert_eq!(trial_request(graphics).provider, graphics.provider);
+        assert_eq!(trial_request(ordinary).provider, baseline.provider);
+        for bad in [
+            HardwareRequest { bit_depth: 10, ..av1 },
+            HardwareRequest { width: 127, ..av1 },
+            HardwareRequest { quality: Some(80), ..av1 },
+            HardwareRequest { transfer: 16, ..av1 },
+            HardwareRequest { codec: HardwareCodec::Hevc, ..av1 },
+        ] {
+            assert!(scene.scene_request(&bad, &unused).is_err());
         }
     }
 

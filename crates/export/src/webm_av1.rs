@@ -11,6 +11,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use effectcraft_project::Comp;
+use effectcraft_render::reads::ReadFiles;
 use effectcraft_time::Tick;
 
 use crate::encode::{Input, Packet, Pixels, VideoEncoder, priors};
@@ -44,7 +45,7 @@ fn keep(stream: &Option<Stream<'_, '_>>, p: &Packet) {
 /// A native ladder borrows each source image only until the next picture.
 /// Packet sharing in the MP4 path is separate and never sees these pixels.
 pub(crate) trait Renditions: Send {
-    fn open(&mut self, job: &Cx, video_track: &[u8]);
+    fn open(&mut self, job: &Cx, video_track: &[u8], live: bool);
     fn needs_image(&self) -> bool;
     fn prepare(&mut self, job: &Cx, comp: &Comp, first: u64, input: Input, size: (u32, u32)) -> Result<Arc<Pixels>>;
     fn picture(&mut self, job: &Cx, index: u64, encoder: &crate::hevc_av1::Av1, pixels: &Pixels, packets: &[Packet]);
@@ -105,14 +106,18 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     // description. Never allocate the other lanes until a fresh range starts.
     let mut initial = Some(opening);
     let mut active = None;
-    if let Some(rungs) = &mut ladder {
-        rungs.open(job, &v);
-    }
     let mut i = 0;
     let mut pixels = Vec::new();
-    let mut previous: Option<(u64, Arc<Pixels>)> = None;
+    let mut previous: Option<(u64, Arc<Pixels>, Option<ReadFiles>)> = None;
     while i < total {
         let part = runs.next(i);
+        if i == 0
+            && let Some(rungs) = &mut ladder
+        {
+            // A cache handle does not tell us whether this run will replay.
+            // New controllers require one uninterrupted live range from zero.
+            rungs.open(job, &v, part.fresh && part.start == 0 && part.end == total);
+        }
         let end = window.movie_end(i, part.end);
         let advanced = if let Some(unit) = part.unit {
             // Neither the track encoder nor a completed range is needed
@@ -136,7 +141,9 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
                     }
                     None => crate::gop::Opening::new(job, keyint, w, h, part.start..part.end, make)?,
                 };
-                active = Some(opening.finish(true, make)?);
+                let mut gops = opening.finish(true, make)?;
+                crate::encode::trim_av1_caches(gops.encoders(), part.start..part.end, keyint, |encoder| encoder.single_gop(u64::from(keyint)));
+                active = Some(gops);
             }
             let gops = active.as_mut().ok_or_else(|| io("missing AV1 encoder for fresh range"))?;
             // Parallel GOPs render their own frames. A single stream renders one batch ahead.
@@ -146,27 +153,40 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
                 // inputs across windows, never a float image or a coded packet.
                 for (key, run) in job.runs(comp, &(i..end).collect::<Vec<_>>()) {
                     let Some(&first) = run.first() else { continue };
-                    let held = previous.take().filter(|(last, _)| Some(*last) == key);
-                    let px = if let Some((_, px)) = held {
-                        px
+                    let held = previous.take().filter(|(last, _, _)| Some(*last) == key);
+                    let carried = held.is_some();
+                    let (px, files) = if let Some((_, px, files)) = held {
+                        (px, files)
                     } else {
                         if job.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
                             return Err(crate::ExportError::Cancelled);
                         }
-                        rungs.prepare(job, comp, first, input, (w, h))?
+                        let px = rungs.prepare(job, comp, first, input, (w, h))?;
+                        // Stream::add consumes the record for each submitted
+                        // tick. Carry the original record through held windows.
+                        (px, key.and_then(|_| job.kept.get()?.files(first)))
                     };
                     // Every presentation tick still advances every bitrate history.
                     for k in run {
                         if job.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
                             return Err(crate::ExportError::Cancelled);
                         }
+                        if (carried || k != first)
+                            && let Some(kept) = job.kept.get()
+                        {
+                            match &files {
+                                Some(files) => kept.note(k, files.clone()),
+                                None => kept.forget(k),
+                            }
+                        }
                         let packets = job.timed(Stage::Encode, || priors::submit_av1(producer.as_ref(), gops.first(), &px, k))?;
                         rungs.picture(job, k, gops.first(), &px, &packets);
                         for p in packets {
+                            keep(&stream, &p);
                             blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, discard_ns: 0, data: p.data });
                         }
                     }
-                    previous = key.map(|key| (key, px));
+                    previous = key.map(|key| (key, px, files));
                 }
             } else if parallel {
                 let packets = gops.batch(job, i..end, render, |enc, px, k| priors::submit_av1_gop(producer.as_ref(), enc, px, k), |n| st.advance(n)).await?;

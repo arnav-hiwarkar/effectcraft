@@ -603,6 +603,7 @@ pub(crate) struct Cx<'a> {
     /// [`Renderer::partial`]
     partial: std::sync::atomic::AtomicBool,
     pub job: &'a Job<'a>,
+    /// Share the immutable render snapshot with the expression graph.
     pub project: Arc<Project>,
     pub(crate) planned_expr: std::sync::OnceLock<Option<Box<dyn effectcraft_render::ExprHost>>>,
     object_matte_warning: std::sync::Once,
@@ -634,17 +635,21 @@ pub(crate) struct Cx<'a> {
     retained_gop_picture: Mutex<Option<GopHold>>,
     card_movers: std::sync::OnceLock<Option<Vec<effectcraft_project::LayerId>>>,
     exact_holds: bool,
+    /// Frames of one group pass with one picture key are drawn once ([`Cx::keyed_gop`]).
+    keyed_holds: bool,
     /// One policy for every encoder lane, restart and retained group address.
     pub(crate) av1_displays: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// Opt-in only. Filled after a completed variable-duration MP4 with
-    /// (actual IDR encodes, written video samples).
-    pub(crate) hevc_vfr: Option<std::sync::OnceLock<(u64, u64)>>,
+    /// (actual IDR encodes, written video samples, duration proof).
+    pub(crate) hevc_vfr: Option<std::sync::OnceLock<(u64, u64, &'static str)>>,
     /// Opt-in raw MOV. Counts full video payloads omitted on successful finish.
     pub(crate) raw_mov_vfr: Option<std::sync::OnceLock<u64>>,
     pub(crate) splice_replay: bool,
     sparse_tiles: bool,
     clip_crop: bool,
     cpu_sink: bool,
+    main10_geometry: bool,
+    main10_packs: std::sync::atomic::AtomicU64,
     gpu_fused_resize: bool,
     gpu_planar_resize: bool,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
@@ -653,6 +658,8 @@ pub(crate) struct Cx<'a> {
     pub overflowed: Mutex<Vec<String>>,
     written: Mutex<out::Written>,
     hardware: std::sync::OnceLock<Result<crate::hardware::Receipt, String>>,
+    /// Only a refusal at open precedes all speculative drawing and submission.
+    pub(crate) hardware_open_refused: std::sync::OnceLock<()>,
     // Intra-movie replay has no relationship to the disk cache hit counter.
     repeat_plan: std::sync::OnceLock<u64>,
     repeat_loaded: std::sync::atomic::AtomicU64,
@@ -738,46 +745,65 @@ impl<'a> std::ops::Deref for Cx<'a> {
     }
 }
 
-/// The project as the Render Settings render it: Effects All On / All Off, Solo Switches All
-/// Off, Frame Blending and Motion Blur "On for Checked Layers" (the composition switches on).
-fn apply_overrides(p: &mut Project, s: &effectcraft_project::render_queue::RenderSettings) {
+/// Resolve project-wide render settings before the first frame. Best Settings
+/// requests both composition switches on, which is already the usual state.
+/// Preserve the immutable job snapshot and each unchanged composition in it.
+fn render_project(source: &Project, s: &effectcraft_project::render_queue::RenderSettings, snapshot: Option<&Arc<Project>>) -> Arc<Project> {
+    // A derivative job can replace its project but inherit the old options.
+    // Graph evaluation relies on identity, not just matching composition IDs.
+    let mut project = match snapshot {
+        Some(owner) if std::ptr::eq(owner.as_ref(), source) => Arc::clone(owner),
+        _ => Arc::new(source.clone()),
+    };
+    // Depth applies to every layer and effect, including nested comps (#2022).
+    let depth = s.color_depth.resolve(source.settings.bit_depth);
+    if depth != source.settings.bit_depth {
+        Arc::make_mut(&mut project).settings.bit_depth = depth;
+    }
+    let force = |setting| match setting {
+        SwitchOverride::Current => None,
+        SwitchOverride::OnForChecked => Some(true),
+        SwitchOverride::OffForAll => Some(false),
+    };
+    let blending = force(s.frame_blending);
+    let blur = force(s.motion_blur_override());
     let effects = match s.effects {
         EffectsMode::Current => None,
         EffectsMode::AllOn => Some(true),
         EffectsMode::AllOff => Some(false),
     };
     let clear_solo = s.solo == CurrentOrOff::AllOff;
-    // Keep the original composition snapshots for an unmodified render.
-    // Even requesting comp_mut would detach every shared Arc.
-    if effects.is_none() && !clear_solo && s.frame_blending == SwitchOverride::Current && s.motion_blur_override() == SwitchOverride::Current {
-        return;
+    let check_layers = effects.is_some() || clear_solo;
+    if !check_layers && blending.is_none() && blur.is_none() {
+        return project;
     }
-    let ids: Vec<_> = p.comps().map(|(i, _)| *i).collect();
-    for id in ids {
-        let Some(c) = p.comp_mut(id) else { continue };
-        match s.frame_blending {
-            SwitchOverride::Current => {}
-            SwitchOverride::OnForChecked => c.enable_frame_blending = true,
-            SwitchOverride::OffForAll => c.enable_frame_blending = false,
-        }
-        match s.motion_blur_override() {
-            SwitchOverride::Current => {}
-            SwitchOverride::OnForChecked => c.enable_motion_blur = true,
-            SwitchOverride::OffForAll => c.enable_motion_blur = false,
-        }
-        if effects.is_none() && !clear_solo {
+    let changes_layer = |l: &effectcraft_project::Layer| effects.is_some_and(|on| l.switches.effects != on) || (clear_solo && l.switches.solo);
+    for (id, original) in source.comps() {
+        let frame_blending = blending.unwrap_or(original.enable_frame_blending);
+        let motion_blur = blur.unwrap_or(original.enable_motion_blur);
+        // Even comp_mut alone would detach a shared composition. Inspect the
+        // source before touching either level of the copy-on-write snapshot.
+        if frame_blending == original.enable_frame_blending
+            && motion_blur == original.enable_motion_blur
+            && (!check_layers || !original.layers.iter().any(changes_layer))
+        {
             continue;
         }
-        // Keep unchanged layers shared with the source project.
-        for l in c.layers.iter_mut_where(|l| effects.is_some_and(|on| l.switches.effects != on) || (clear_solo && l.switches.solo)) {
-            if let Some(on) = effects {
-                l.switches.effects = on;
-            }
-            if clear_solo {
-                l.switches.solo = false;
+        let Some(c) = Arc::make_mut(&mut project).comp_mut(*id) else { continue };
+        c.enable_frame_blending = frame_blending;
+        c.enable_motion_blur = motion_blur;
+        if check_layers {
+            for l in c.layers.iter_mut_where(changes_layer) {
+                if let Some(on) = effects {
+                    l.switches.effects = on;
+                }
+                if clear_solo {
+                    l.switches.solo = false;
+                }
             }
         }
     }
+    project
 }
 
 impl Drop for Cx<'_> {
@@ -796,12 +822,19 @@ fn stream_bytes(om: &OutputModule, w: u32, h: u32, frames: u64, fps: f64, with_a
 
 impl<'a> Cx<'a> {
     pub fn new(job: &'a Job<'a>) -> Cx<'a> {
-        let mut project = job.project.clone();
-        apply_overrides(&mut project, job.settings);
-        // Render Settings ▸ Color Depth overrides the project's depth for the whole render (every
-        // layer and effect quantises at it), not just the finished frame (#2022).
-        project.settings.bit_depth = job.settings.color_depth.resolve(project.settings.bit_depth);
+        Self::with_sink_setting(job, std::env::var_os("EFFECTCRAFT_TESSERA_SINK").map(|v| v == "1"))
+    }
+
+    fn with_sink_setting(job: &'a Job<'a>, sink: Option<bool>) -> Cx<'a> {
+        let project = render_project(job.project, job.settings, job.options.project_snapshot);
         let frame_times = (job.options.log == RenderLog::PlusPerFrameInfo).then(|| Mutex::new(Vec::new()));
+        let resize = job.output.resize;
+        // The native Main10 writer can apply geometry in the final float-to-code
+        // pass. Keep the other sink experiments separate and honour an opt-out.
+        let main10_geometry = !cfg!(target_arch = "wasm32")
+            && sink.is_none()
+            && (job.output.crop.enabled || resize.enabled)
+            && (!resize.enabled || resize.quality == ResizeQuality::High);
         let caches = match job.options.caches {
             Some(c) => Caches::Run(c),
             None => {
@@ -831,7 +864,7 @@ impl<'a> Cx<'a> {
             vector_failure: Default::default(),
             partial: Default::default(),
             job,
-            project: Arc::new(project),
+            project,
             planned_expr: Default::default(),
             object_matte_warning: std::sync::Once::new(),
             caches,
@@ -856,13 +889,17 @@ impl<'a> Cx<'a> {
             hevc_vfr: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_HEVC_VFR").is_ok_and(|v| v == "1")).then(Default::default),
             splice_replay: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1"),
             exact_holds: crate::switch::Exact::Holds.on(),
+            keyed_holds: crate::switch::Exact::Holds.allowed(),
             gpu_planar_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_PLANAR_RESIZE").is_ok_and(|v| v == "1"),
             gpu_fused_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_FUSED_RESIZE").is_ok_and(|v| v == "1"),
-            cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
+            cpu_sink: !cfg!(target_arch = "wasm32") && sink == Some(true),
+            main10_geometry,
+            main10_packs: Default::default(),
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
             hardware: Default::default(),
+            hardware_open_refused: Default::default(),
             repeat_plan: Default::default(),
             repeat_loaded: Default::default(),
             repeat_miss: Default::default(),
@@ -1028,8 +1065,14 @@ impl<'a> Cx<'a> {
                 if let Some(saved) = self.raw_mov_vfr.as_ref().and_then(|v| v.get()) {
                     label.push_str(&format!(", raw MOV VFR, {saved} duplicate samples omitted"));
                 }
-                if let Some((encodes, samples)) = self.hevc_vfr.as_ref().and_then(|v| v.get()) {
-                    label.push_str(&format!(", VFR, {encodes} IDR encodes, {samples} video samples"));
+                if let Some((encodes, samples, proof)) = self.hevc_vfr.as_ref().and_then(|v| v.get()) {
+                    label.push_str(&format!(", VFR, {encodes} IDR encodes, {samples} video samples, duration proof by {proof}"));
+                } else if self.output.format == OutputFormat::Hevc && self.hevc_vfr.is_some() && frames > 0 {
+                    label.push_str(", variable durations requested but unused");
+                }
+                let packs = self.main10_packs.load(std::sync::atomic::Ordering::Relaxed);
+                if packs > 0 {
+                    label.push_str(&format!(", {packs} direct CPU Main10 packs"));
                 }
                 if let Some(displays) = &self.av1_displays {
                     let skipped = displays.load(std::sync::atomic::Ordering::Relaxed);
@@ -1243,6 +1286,7 @@ impl<'a> Cx<'a> {
             _ => self.job.expr,
         };
         r.accel = self.job.accel;
+        r.gpu_export = on == crate::JobRenderer::Gpu;
         r.cache = Some(self.caches.of(on));
         // (a read that fails unnoticed may make a picture a one-off)
         r.job = self.job.options.strict_footage.then_some(self.number);
@@ -1410,6 +1454,40 @@ impl<'a> Cx<'a> {
         (1..frames).all(|i| ready() && self.held_key(comp, i) == Some(key)) && ready()
     }
 
+    /// The AV1 helper opens before the first movie batch chooses a renderer.
+    /// Require a constant picture independently on every possible winner.
+    /// The keys need not match across renderers: only the winner's frames
+    /// are submitted, and the helper still checks every packed picture.
+    /// Per-frame timings are fine since this preflight suppresses no draws.
+    pub(crate) fn one_av1_picture(&self, frames: u64, budget: std::time::Duration) -> bool {
+        use crate::JobRenderer::{Cpu, Gpu};
+
+        let start = Instant::now();
+        let ready = || self.can_hold() && start.elapsed() < budget;
+        if !(2..=600).contains(&frames) || !self.job.options.strict_footage || !ready() {
+            return false;
+        }
+        let Some(comp) = self.comp() else { return false };
+        let constant = |on| {
+            let renderer = self.renderer_on(on);
+            let mut first = None;
+            (0..frames).all(|i| {
+                if !ready() {
+                    return false;
+                }
+                let FrameSample::Progressive(t) = self.job.settings.sample(comp, i) else { return false };
+                let Some(key) = renderer.held_key(self.job.comp, t) else { return false };
+                *first.get_or_insert(key) == key
+            })
+        };
+        let proven = match self.choice() {
+            Some(c) => constant(c.renderer),
+            None if self.job.settings.frame_count(comp) < PROBE_MIN_JOB => constant(Gpu),
+            None => constant(Cpu) && constant(Gpu),
+        };
+        proven && ready()
+    }
+
     /// Count the final contiguous run only. A preceding uncertain or
     /// different picture remains a real input. Never use a key comparison
     /// alone as permission to publish a repeated picture.
@@ -1447,8 +1525,7 @@ impl<'a> Cx<'a> {
         self.shared_renderer(comp, w, h, true).is_some()
     }
 
-    /// Full-canvas consumers (row sinks, certified references and GOPs)
-    /// rely on identical placement and output coordinates.
+    /// Certified references and card patches rely on identical placement and output coordinates.
     fn part_renderer(&self, comp: &Comp, w: u32, h: u32) -> Option<Renderer<'_>> {
         self.shared_renderer(comp, w, h, false).map(|(r, _)| r)
     }
@@ -1456,11 +1533,19 @@ impl<'a> Cx<'a> {
     /// Keep the damage walker unclipped so it sees the old and new
     /// footprints in the same space. Only the actual draw gets the clip.
     fn shared_renderer(&self, comp: &Comp, w: u32, h: u32, crops: bool) -> Option<(Renderer<'_>, Option<aperture::Aperture>)> {
+        if !self.job.options.strict_footage {
+            return None;
+        }
+        self.byte_renderer(comp, w, h, crops)
+    }
+
+    /// A fresh draw can pack its own pixels even if a footage failure could go
+    /// unnoticed. Only the strict caller above can reuse a picture or ask for patches.
+    fn byte_renderer(&self, comp: &Comp, w: u32, h: u32, crops: bool) -> Option<(Renderer<'_>, Option<aperture::Aperture>)> {
         let om = self.job.output;
         let scale = self.job.settings.effective_scale(comp);
         let on = self.choice()?.renderer;
-        if !self.job.options.strict_footage
-            || self.frame_times.is_some()
+        if self.frame_times.is_some()
             || self.deferred()
             || (on == crate::JobRenderer::Gpu && self.job.accel.is_some())
             || self.project.settings.bit_depth != BitDepth::Bpc8
@@ -2811,16 +2896,22 @@ impl<'a> Cx<'a> {
     /// Admit only a settled CPU job. Leave Auto measurements, deferred passes,
     /// per-frame render timings and non-RGB channel policies on the original path.
     fn use_cpu_sink(&self, channels: Channels, input: Input) -> bool {
-        self.cpu_sink
+        (self.cpu_sink || (self.main10_geometry && matches!(input, Input::Main10 { .. })))
             && channels == Channels::Rgb
             && self.frame_times.is_none()
             && !self.deferred()
             && self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
             && match input {
                 Input::Main10 { .. } => self.project.settings.bit_depth != BitDepth::Bpc8,
-                Input::Yuv420(to) => to.codes == Codes420::Eight || (to.codes == Codes420::Ten && self.project.settings.bit_depth == BitDepth::Bpc8),
+                Input::ByteSurface(_) => self.project.settings.bit_depth == BitDepth::Bpc8,
+                Input::Yuv420(to) => to.codes == Codes420::Eight || self.project.settings.bit_depth == BitDepth::Bpc8,
                 _ => false,
             }
+    }
+
+    fn main10_picture(&self, planes: effectcraft_raster::yuv::Planes<u16>, share_with_gop: bool) -> Pixels {
+        self.main10_packs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if share_with_gop { Pixels::Hevc10(Arc::new(planes)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(planes)) }
     }
 
     /// GOP requests can bypass shared(), including sparse and reordered
@@ -2839,14 +2930,14 @@ impl<'a> Cx<'a> {
             let Some(p) = window.main10(&img, comp.background, self.job.output.resize, visible, size) else {
                 return Err(Sample::Cropped { visible, img: window.finish(img) });
             };
-            return Ok(if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) });
+            return Ok(self.main10_picture(p, share_with_gop));
         }
         if on == crate::JobRenderer::Cpu
-            && matches!(input, Input::Yuv420(Yuv420 { codes: Codes420::Eight | Codes420::Ten, dither: false }))
+            && matches!(input, Input::ByteSurface(_) | Input::Yuv420(Yuv420 { dither: false, .. }))
             && w.is_multiple_of(2)
             && h.is_multiple_of(2)
             && let FrameSample::Progressive(t) = self.job.settings.sample(comp, k)
-            && let Some(renderer) = self.part_renderer(comp, w, h)
+            && let Some((renderer, None)) = self.byte_renderer(comp, w, h, false)
         {
             let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
             return self.drawn_noting(k, &renderer, |r| {
@@ -2888,7 +2979,7 @@ impl<'a> Cx<'a> {
                     Sample::Cropped { img, visible } => crate::deep::sink::main10_region(img, comp.background, om.resize, (0, 0, 0, 0), *visible, (w, h)),
                 };
                 if let Some(p) = planes {
-                    return if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) };
+                    return self.main10_picture(p, share_with_gop);
                 }
             }
             let img = sample.finish(self);
@@ -2985,7 +3076,7 @@ impl<'a> Cx<'a> {
         {
             return pictures;
         }
-        if self.exact_holds
+        if self.keyed_holds
             && let Some(pictures) = self.keyed_gop(comp, &ks, (channels, w, h), input, packed).await
         {
             return pictures;
@@ -2999,7 +3090,13 @@ impl<'a> Cx<'a> {
     async fn keyed_gop(&self, comp: &Comp, ks: &[u64], size: (Channels, u32, u32), input: Input, packed: bool) -> Option<Vec<Pixels>> {
         use rayon::prelude::*;
         // (the encoders take these two as shared planes)
-        if ks.len() < 2 || !matches!(input, Input::Yuv420(_) | Input::Main10 { .. }) || !self.can_hold() {
+        if ks.len() < 2
+            || !self.job.options.strict_footage
+            || self.frame_times.is_some()
+            || size.0 != Channels::Rgb
+            || !matches!(input, Input::Yuv420(Yuv420 { dither: false, .. }) | Input::Main10 { .. })
+            || !self.can_hold()
+        {
             return None;
         }
         let keys: Vec<Option<u64>> = self.timed(Stage::Render, || ks.par_iter().map(|k| self.held_key(comp, *k)).collect());
@@ -3130,7 +3227,7 @@ impl<'a> Cx<'a> {
         }
         let render = |_: u64, img: Image| cpu_input.pack(self, comp, &img, channels, w, h);
         self.shared(comp, ks, held, (channels, w, h), cpu_input, async |ks| match (self.plane_source(input), input) {
-            _ if self.use_cpu_sink(channels, input) => self.cpu_sink_frames(comp, ks, (w, h), input),
+            _ if self.use_cpu_sink(channels, cpu_input) => self.cpu_sink_frames(comp, ks, (w, h), cpu_input),
             // Frames the accelerator can convert itself come back as planes (12 MB, 25 at 10 bits,
             // instead of 133 MB of RGBA f32 read back at 4K); everything else renders and converts.
             // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
@@ -3149,8 +3246,38 @@ impl<'a> Cx<'a> {
         self.comp().map(|c| self.job.settings.effective_scale(c)).unwrap_or_else(|| self.job.settings.resolution.clamp(0.01, 4.0))
     }
 
+    /// A scaled ladder branches from the float canvas. Do not silently replace
+    /// direct GPU plane conversion or a device resize with the CPU packer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn ladder_resize_compatible(&self, other: &OutputModule) -> bool {
+        let Some(comp) = self.comp() else { return false };
+        if self.choice().is_none() {
+            // Match the first single-frame ladder draw. The normal probe sets
+            // the queue's shared choice, including its short-job GPU rule.
+            self.timed(Stage::Render, || {
+                let draw = |k, on| effectcraft_render::passes::block_on(self.render_region(comp, k, on));
+                drop(self.probe(&[0], &draw));
+            });
+        }
+        if self.backend() == crate::JobRenderer::Cpu || self.job.accel.is_none() {
+            return true;
+        }
+        if self.output.channels != Channels::Rgb || self.settings.field_render != FieldRender::Off {
+            return true;
+        }
+        // Both recipes have the same crop, depth and profile. Match the
+        // exclusions in takes_planes, plane_source and packed_resize.
+        let scale = self.output_scale();
+        let (w, h) = effectcraft_render::frame_size(comp.width, comp.height, scale);
+        let logged = self.kept.get().is_some();
+        let deep = self.project.settings.bit_depth != BitDepth::Bpc8 && self.output.codec.profile == effectcraft_project::render_queue::CodecProfile::Main10;
+        self.output.crop.edges(w, h, scale) != (0, 0, 0, 0)
+            || (deep && logged)
+            || (self.output.resize.enabled && other.resize.enabled && (!self.gpu_planar_resize || logged))
+    }
+
     /// Software ladders need the woven, cropped image before any output
-    /// resize. Their admission excludes accelerators and per-frame logging.
+    /// resize. Their admission excludes deferred readback and per-frame logging.
     pub(crate) fn ladder_source(&self, comp: &Comp, i: u64) -> Option<Image> {
         self.timed(Stage::Render, || {
             let render = |k, on| effectcraft_render::passes::block_on(self.render_region(comp, k, on));
@@ -3160,7 +3287,7 @@ impl<'a> Cx<'a> {
 
     fn crop_output(&self, img: Image, scale: f64) -> Image {
         let (t, l, b, r) = self.job.output.crop.edges(img.width, img.height, scale);
-        if (t, l, b, r) == (0, 0, 0, 0) { img } else { crop(&img, t, l, b, r) }
+        if (t, l, b, r) == (0, 0, 0, 0) { img } else { crop(img, t, l, b, r) }
     }
 
     /// Output Module ▸ Crop, then Resize.
@@ -3553,10 +3680,10 @@ pub(crate) fn interleave(first: Image, second: &Image, upper_first: bool) -> Ima
 }
 
 /// Remove `t`/`l`/`b`/`r` pixels from the edges (negative values add transparent pixels).
-pub(crate) fn crop(img: &Image, t: i32, l: i32, b: i32, r: i32) -> Image {
-    let w = (img.width as i32 - l - r).max(1) as u32;
-    let h = (img.height as i32 - t - b).max(1) as u32;
-    img.crop(i64::from(l), i64::from(t), w, h)
+fn crop(img: Image, t: i32, l: i32, b: i32, r: i32) -> Image {
+    let w = (img.width as i32).saturating_sub(l).saturating_sub(r).max(1) as u32;
+    let h = (img.height as i32).saturating_sub(t).saturating_sub(b).max(1) as u32;
+    img.into_crop(i64::from(l), i64::from(t), w, h)
 }
 
 /// The crop's extent controls the prefilter and the interpolation phase.
@@ -3747,8 +3874,7 @@ mod tests {
         let id = p.add_item("Comp", Label::Red, None, ItemKind::Comp(comp.into()));
         for effects in [EffectsMode::Current, EffectsMode::AllOn, EffectsMode::AllOff] {
             for solo in [CurrentOrOff::Current, CurrentOrOff::AllOff] {
-                let mut export = p.clone();
-                apply_overrides(&mut export, &RenderSettings { effects, solo, ..Default::default() });
+                let export = render_project(&p, &RenderSettings { effects, solo, ..Default::default() }, None);
                 for (before, after) in p.comp(id).unwrap().layers.iter().zip(export.comp(id).unwrap().layers.iter()) {
                     let mut expected = before.clone();
                     expected.switches.effects = effects == EffectsMode::AllOn || (effects == EffectsMode::Current && before.switches.effects);
@@ -3758,6 +3884,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn best_settings_borrow_matching_comps_and_isolate_only_real_overrides() {
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::{ColorDepth, RenderSettings};
+        use effectcraft_project::{ItemKind, render_templates::builtin_render_settings};
+        use effectcraft_time::FrameRate;
+
+        let mut source = Project::default();
+        source.settings.bit_depth = BitDepth::Bpc16;
+        let comp = Comp::new(17, 9, FrameRate::new(24, 1), Tick::from_seconds_f64(1.0));
+        let main = source.add_item("Main", Label::Red, None, ItemKind::Comp(comp.clone().into()));
+        let nested = source.add_item("Nested", Label::Red, None, ItemKind::Comp(comp.into()));
+        let best = builtin_render_settings().into_iter().find(|s| s.name == "Best Settings").unwrap();
+        let output = OutputModule::default();
+        let mut source = Arc::new(source);
+        {
+            let job = Job {
+                project: &source,
+                footage: &effectcraft_render::NoFootage,
+                expr: None,
+                accel: None,
+                comp: main,
+                settings: &best,
+                output: &output,
+                path: "unused.png",
+                sink: None,
+                nested_switches: true,
+                options: crate::JobOptions { project_snapshot: Some(&source), ..Default::default() },
+            };
+            let cx = Cx::new(&job);
+            assert!(Arc::ptr_eq(&cx.project, &source), "matching Best Settings should not copy the queue or project");
+            drop(cx);
+            let mut other = (*source).clone();
+            other.settings.bit_depth = BitDepth::Bpc32;
+            let derived = Job { project: &other, ..job };
+            let other_cx = Cx::new(&derived);
+            assert!(!Arc::ptr_eq(&other_cx.project, &source));
+            assert_eq!(*other_cx.project, other, "an inherited owner must never override the job's actual project");
+        }
+        Arc::make_mut(&mut source).comp_mut(nested).unwrap().enable_frame_blending = false;
+        Arc::make_mut(&mut source).comp_mut(nested).unwrap().enable_motion_blur = false;
+        let original = (*source).clone();
+        for frame_blending in SwitchOverride::ALL {
+            for motion_blur_mode in SwitchOverride::ALL {
+                for motion_blur in [true, false] {
+                    for color_depth in ColorDepth::ALL {
+                        let settings = RenderSettings { frame_blending, motion_blur_mode, motion_blur, color_depth, ..Default::default() };
+                        let actual = render_project(&source, &settings, Some(&source));
+                        let mut eager = (*source).clone();
+                        eager.settings.bit_depth = color_depth.resolve(source.settings.bit_depth);
+                        for id in [main, nested] {
+                            let c = eager.comp_mut(id).unwrap();
+                            if frame_blending != SwitchOverride::Current {
+                                c.enable_frame_blending = frame_blending == SwitchOverride::OnForChecked;
+                            }
+                            if !motion_blur || motion_blur_mode != SwitchOverride::Current {
+                                c.enable_motion_blur = motion_blur && motion_blur_mode == SwitchOverride::OnForChecked;
+                            }
+                            let before = source.comp(id).unwrap();
+                            assert_eq!(std::ptr::eq(actual.comp(id).unwrap(), before), *c == *before);
+                        }
+                        assert_eq!(&*actual, &eager);
+                        assert_eq!(Arc::ptr_eq(&actual, &source), eager == *source);
+                    }
+                }
+            }
+        }
+        assert_eq!(*source, original);
     }
 
     #[test]
@@ -4314,7 +4510,16 @@ mod tests {
 
         let mut project = Project::default();
         project.settings.gpu_acceleration = true;
-        let comp = Comp::new(16, 8, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        // Device deliberately returns different bytes at each requested time.
+        // Give those times different picture keys even with GOP reuse enabled.
+        use effectcraft_project::{Keyframe, LayerSource, Value, build};
+        let rate = FrameRate::FPS_25;
+        let mut comp = Comp::new(16, 8, rate, Tick::from_seconds_f64(1.0));
+        let mut card = build::layer(&mut project, &comp, "Indexed", LayerSource::Shape, (16, 8), None);
+        card.props.prop_mut("transform/opacity").unwrap().keys = [0, 4, 8, 12]
+            .map(|k| Keyframe::new(rate.tick_of(k), Value::Scalar(100.0 - k as f64)))
+            .to_vec();
+        comp.layers.push(card);
         let id = project.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
         let dir = tempfile::tempdir().unwrap();
         let cache = DiskCache::open(dir.path(), 1 << 20).unwrap();
@@ -5489,6 +5694,62 @@ mod tests {
     }
 
     #[test]
+    fn short_non_strict_cpu_movie_packs_fresh_surfaces_without_reusing_frames() {
+        use crate::encode::ByteSurface;
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_project::{ItemKind, LayerSource, Solid, build};
+        use effectcraft_render::{NoFootage, passes::block_on};
+        use effectcraft_time::FrameRate;
+
+        let mut project = Project::default();
+        project.settings.gpu_acceleration = true;
+        project.settings.bit_depth = BitDepth::Bpc8;
+        let rate = FrameRate::FPS_25;
+        let (w, h) = (98, 54);
+        let mut comp = Comp::new(w, h, rate, rate.tick_of(3));
+        comp.background = [0.12, 0.3, 0.63];
+        let solid = Solid { width: 12, height: 8, color: [166.0 / 255.0, 168.0 / 255.0, 0.0], pixel_aspect: 1.0 };
+        let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+        let layer = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (12, 8), None);
+        comp.layers.push(layer);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let choice = Mutex::new(Some(Backend::Cpu));
+        let job = Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::Hevc),
+            path: "out.mp4",
+            expr: None,
+            footage: &NoFootage,
+            accel: Some(&NoAccel),
+            nested_switches: true,
+            sink: None,
+            options: crate::JobOptions { strict_footage: false, renderer: Some(&choice), ..Default::default() },
+        };
+        let mut cx = Cx::new(&job);
+        cx.cpu_sink = true;
+        let comp = cx.comp().unwrap();
+        assert!(!cx.draws_parts(comp, w, h));
+        let rgba = cx.renderer().comp_frame_cpu(id, Tick::ZERO).to_rgba8_over(comp.background);
+        for layout in [ByteSurface::Nv12, ByteSurface::P010Le] {
+            let input = Input::ByteSurface(layout);
+            let Pixels::ByteSurface(_, expected) = input.of_rgba8(rgba.clone(), w, h) else { panic!("expected packed reference") };
+            let Ok(Pixels::ByteSurface(_, bytes)) = cx.cpu_sink_sample(comp, 0, crate::JobRenderer::Cpu, (w, h), input) else {
+                panic!("fresh byte draw declined");
+            };
+            assert_eq!(bytes, expected);
+            let pictures = block_on(cx.movie_frames(comp, vec![0, 1, 2], &Held::new(), (Channels::Rgb, w, h), input));
+            assert_eq!(pictures.len(), 3);
+            assert!(!Arc::ptr_eq(&pictures[0], &pictures[1]));
+            for picture in pictures {
+                assert!(matches!(picture.as_ref(), Pixels::ByteSurface(mode, data) if *mode == layout && data == &expected));
+            }
+        }
+    }
+
+    #[test]
     fn hidden_motion_shares_one_picture_until_a_middle_sample_escapes() {
         use effectcraft_color::Label;
         use effectcraft_project::render_queue::RenderSettings;
@@ -5795,24 +6056,92 @@ mod tests {
             let mut cx = Cx::new(&job);
             let input = Input::Yuv420(Yuv420::default());
             let ks = [8, 4, 12, 16];
-            let pass = |cx: &mut Cx<'_>, holds| {
-                cx.exact_holds = holds;
+            let pass = |cx: &mut Cx<'_>| {
                 device.drawn.store(0, Ordering::Relaxed);
                 let pictures = block_on(cx.gop_frames(cx.comp().unwrap(), ks.to_vec(), (Channels::Rgb, 16, 8), input, true));
                 (pictures, device.drawn.load(Ordering::Relaxed))
             };
             // (the reusing pass first: the other one leaves a record for every frame)
-            let (reused, once) = pass(&mut cx, true);
+            let (reused, once) = pass(&mut cx);
             if let Some(kept) = cx.kept.get() {
                 assert!(ks.iter().all(|&k| kept.files(k).is_some()), "a frame has no record of its files");
             }
-            let (every, all) = pass(&mut cx, false);
+            cx.keyed_holds = false;
+            let (every, all) = pass(&mut cx);
             assert_eq!((every.len(), reused.len()), (ks.len(), ks.len()));
             assert!(once < all, "drew {once} of {all}");
             for (a, b) in every.iter().zip(&reused) {
                 assert_eq!(a.planes(8, 16, 8).unwrap(), b.planes(8, 16, 8).unwrap());
             }
             assert_ne!(reused[0].planes(8, 16, 8).unwrap(), reused[1].planes(8, 16, 8).unwrap(), "the pulse");
+        }
+    }
+
+    #[test]
+    fn av1_open_can_prove_a_short_logged_nested_card_before_the_gpu_choice() {
+        use crate::{HardwareJob, HardwareRefusal, HardwareRequest, HardwareVideo};
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_project::{ItemKind, LayerSource, build};
+        use effectcraft_render::NoFootage;
+        use effectcraft_time::FrameRate;
+
+        struct Probe(Mutex<Option<bool>>);
+        impl HardwareVideo for Probe {
+            fn open<'a>(&'a self, _: &HardwareRequest, _: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+                panic!("expected the picture hint")
+            }
+
+            fn open_with_hold_hint<'a>(
+                &'a self,
+                r: &HardwareRequest,
+                _: Option<&'a AtomicBool>,
+                one: &dyn Fn(std::time::Duration) -> bool,
+            ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+                assert!(r.frames < PROBE_MIN_JOB && r.bit_depth == 8);
+                *self.0.lock().unwrap() = Some(one(std::time::Duration::MAX));
+                Err(HardwareRefusal::Declined("preflight only".into()))
+            }
+        }
+
+        let mut project = Project::default();
+        project.settings.gpu_acceleration = true;
+        project.settings.bit_depth = BitDepth::Bpc16;
+        let rate = FrameRate::FPS_25;
+        let mut child = Comp::new(128, 80, rate, rate.tick_of(11));
+        let mut shape = build::layer(&mut project, &child, "Card", LayerSource::Shape, (128, 80), None);
+        let ids = &mut build::Ids(&mut project.next_id);
+        let contents = shape.props.sub_mut("contents").unwrap();
+        contents.children.push(build::shape_rect(ids, [32.0, 24.0], [0.0; 2], 0.0).into());
+        contents.children.push(build::shape_fill(ids, [0.4, 0.25, 0.0, 1.0]).into());
+        child.layers.push(shape);
+        let item = project.add_item("Card", Label::Red, None, ItemKind::Comp(child.into()));
+        let mut parent = Comp::new(128, 80, rate, rate.tick_of(11));
+        let nested = build::layer(&mut project, &parent, "Nested", LayerSource::Comp { item }, (128, 80), None);
+        parent.layers.push(nested);
+        let id = project.add_item("Parent", Label::Red, None, ItemKind::Comp(parent.into()));
+        for strict_footage in [true, false] {
+            let probe = Probe(Mutex::new(None));
+            let job = Job {
+                project: &project,
+                comp: id,
+                settings: &RenderSettings::default(),
+                output: &OutputModule::for_format(OutputFormat::Av1),
+                path: "card.mp4",
+                expr: None,
+                footage: &NoFootage,
+                accel: Some(&NoAccel),
+                nested_switches: true,
+                sink: None,
+                options: crate::JobOptions { strict_footage, hardware: Some(&probe), log: RenderLog::PlusPerFrameInfo, ..Default::default() },
+            };
+            let mut cx = Cx::new(&job);
+            *cx.choice.get_mut().unwrap() = None;
+            let codes = crate::encode::output_codes(&project.settings, Channels::Rgb);
+            assert!(crate::hardware::open(&cx, 128, 80, rate, codes).unwrap().is_none());
+            assert_eq!(*probe.0.lock().unwrap(), Some(strict_footage));
+            assert!(cx.choice().is_none());
+            assert!(cx.frame_times.as_ref().unwrap().lock().unwrap().is_empty());
         }
     }
 
@@ -5876,6 +6205,19 @@ mod tests {
         assert!(cx.one_movie_picture(4, std::time::Duration::MAX));
         assert!(!cx.one_movie_picture(7, std::time::Duration::MAX));
         assert!(!cx.one_movie_picture(4, std::time::Duration::ZERO));
+        // External AV1 opens before the automatic selection probe. Checking
+        // a static prefix must neither choose a compositor nor hide a pulse.
+        let mut auto = Cx::new(&job);
+        *auto.choice.get_mut().unwrap() = None;
+        auto.frame_times = Some(Mutex::default());
+        assert!(auto.one_av1_picture(4, std::time::Duration::MAX));
+        assert!(!auto.one_av1_picture(7, std::time::Duration::MAX));
+        assert!(!auto.one_av1_picture(4, std::time::Duration::ZERO));
+        assert!(auto.choice().is_none());
+        assert!(auto.frame_times.as_ref().unwrap().lock().unwrap().is_empty());
+        let gpu = settled(crate::JobRenderer::Gpu);
+        assert!(gpu.one_av1_picture(4, std::time::Duration::MAX));
+        assert!(!gpu.one_av1_picture(7, std::time::Duration::MAX));
         // Equal endpoints must never absorb the middle pulse. At frame
         // five the new run is only one picture long.
         assert_eq!(cx.movie_tail(4, std::time::Duration::MAX), 4);
@@ -6282,7 +6624,7 @@ mod tests {
             let crop_edges = Crop { enabled: true, top, left, bottom, right, ..Default::default() };
             let resize = Resize { enabled: true, width: w, height: h, lock_aspect: false, quality: ResizeQuality::High };
             let om = OutputModule { crop: crop_edges, resize, ..OutputModule::for_format(OutputFormat::Hevc) };
-            let staged = crop(&src, top, left, bottom, right);
+            let staged = crop(src.clone(), top, left, bottom, right);
             let expected = resize_output(&staged, w, h, resize.quality);
             let actual = run_crop_resize(src.clone(), &om, 1.0);
             assert_eq!((actual.width, actual.height), (w, h));
@@ -6323,7 +6665,7 @@ mod tests {
         let crop_edges = Crop { enabled: true, top: 1, left: 1, bottom: 1, right: 1, ..Default::default() };
         let resize = Resize { enabled: true, width: 5, height: 4, lock_aspect: false, quality: ResizeQuality::High };
         let om = OutputModule { crop: crop_edges, resize, ..OutputModule::default() };
-        let staged = crop(&src, 1, 1, 1, 1);
+        let staged = crop(src.clone(), 1, 1, 1, 1);
         let expected = resize_output(&staged, 5, 4, resize.quality);
         assert!(expected.data.iter().any(|p| p[3] > 0.0));
         assert!(crate::deep::sink::main10(&src, [0.0; 3], &om, 1.0, (6, 4)).is_none());
@@ -6380,15 +6722,52 @@ mod tests {
     }
 
     #[test]
+    fn owned_crops_match_signed_sampling_and_bound_retained_space() {
+        use effectcraft_project::render_queue::Crop;
+        let mut source = Image::new(17, 13);
+        for (i, p) in source.data.iter_mut().enumerate() {
+            *p = [i as f32 - 90.5, -0.0, f32::from_bits(0x7fc0_0000 + i as u32), (i % 5) as f32 / 4.0];
+        }
+        for (top, left, bottom, right, reuse) in [
+            (0, 0, 1, 0, true),   // truncate only
+            (1, 0, 1, 0, true),   // overlapping contiguous rows
+            (0, 1, 0, 1, true),   // overlap within a row
+            (1, 0, 0, 1, true),   // different strides
+            (3, 4, 4, 2, false),  // retaining the source would waste space
+            (-1, 2, 3, -2, false),
+            (1, -2, -1, 2, false),
+            (0, 17, 0, 0, false),
+            (0, -20, 0, 30, false),
+            (13, 0, 1, 0, false),
+            (0, 16, 0, 4, false),
+        ] {
+            let crop = Crop { enabled: true, top, left, bottom, right, ..Default::default() };
+            let output = OutputModule { crop, ..Default::default() };
+            let input = source.clone();
+            let storage = input.data.as_ptr();
+            let actual = run_crop_resize(input, &output, 1.0);
+            assert_eq!(actual.data.as_ptr() == storage, reuse, "{crop:?}");
+            assert_eq!((actual.width, actual.height), output.frame_size(source.width, source.height, 1.0));
+            assert_eq!(actual.data.len(), actual.width as usize * actual.height as usize);
+            for y in 0..actual.height {
+                for x in 0..actual.width {
+                    let expected = source.get(i64::from(x) + i64::from(left), i64::from(y) + i64::from(top));
+                    assert_eq!(actual.data[actual.idx(x, y)].map(f32::to_bits), expected.map(f32::to_bits), "{crop:?} at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn crop_and_pad() {
         let mut img = Image::new(4, 3);
         for (i, p) in img.data.iter_mut().enumerate() {
             *p = [i as f32, 0.0, 0.0, 1.0];
         }
-        let c = crop(&img, 1, 1, 0, 1);
+        let c = crop(img.clone(), 1, 1, 0, 1);
         assert_eq!((c.width, c.height), (2, 2));
         assert_eq!(c.data[0][0], 5.0);
-        let p = crop(&img, -1, 0, 0, 0);
+        let p = crop(img, -1, 0, 0, 0);
         assert_eq!((p.width, p.height), (4, 4));
         assert_eq!(p.data[0], [0.0; 4]);
         assert_eq!(p.data[4][0], 0.0);

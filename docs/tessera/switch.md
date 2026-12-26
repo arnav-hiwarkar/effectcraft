@@ -5,6 +5,10 @@ PNG cycles, generated sequence poses and matte reuse by default.
 `EFFECTCRAFT_TESSERA=0` disables these defaults. A feature's own switch
 still has priority.
 
+Frames in one parallel group pass that share a picture key also draw
+once by default. Set `EFFECTCRAFT_TESSERA_HOLDS=0` or `EFFECTCRAFT_TESSERA=0`
+to turn that off.
+
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
 file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,
 HEVC and AV1 period replay, group repeats, sequence repeats, PNG cycles, generated poses and matte reuse. A feature's own variable wins over it, so
@@ -13,7 +17,11 @@ HEVC and AV1 period replay, group repeats, sequence repeats, PNG cycles, generat
 
 Not in it, on purpose:
 
-* the CPU sink (`EFFECTCRAFT_TESSERA_SINK`), which can run alongside card holds but still needs paired measurements
+* the CPU sink (`EFFECTCRAFT_TESSERA_SINK`), which can run alongside card holds but still needs paired measurements.
+  With this variable unset, native deep RGB Main10 planar jobs on a settled CPU can pack cropped or
+  high-quality resized frames directly. Set it to `0` to compare with staged packing or `1` to also
+  enable the broader sink experiment. The encoder timing label counts successful direct Main10 packs,
+  including repeated work in separate passes. Unsupported geometry still uses staged packing.
 * parallel image sequences, controlled independently by `EFFECTCRAFT_SEQUENCE_PARALLEL`
 * splice replay, even groups, encoder priors, saliency, AV1 holds and PNG levels, which change the file
 * GPU switches and the memory and process budgets, which need their own trials

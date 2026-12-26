@@ -103,7 +103,7 @@ use effectcraft_project::build::Ids;
 use effectcraft_project::{GroupKind, ParamUi, PropGroup, Property};
 pub use effectcraft_raster::{AuxChannels, Image};
 pub use misc::{
-    GLOW_GAIN, GLOW_KNEE, INVERT_ALPHA, INVERT_CHANNELS, blur_reach, blur_reach_xy, drop_shadow_pad, glow_ab_t, glow_operation, glow_sigma,
+    GLOW_GAIN, GLOW_KNEE, INVERT_ALPHA, INVERT_CHANNELS, blur_padding, blur_reach, blur_reach_xy, drop_shadow_pad, glow_ab_t, glow_operation, glow_sigma,
     linear_wipe_axis, linear_wipe_sigma, radial_wipe_sigma, radial_wipe_wedge, venetian_cover, venetian_origin,
 };
 pub use sim::particle_state;
@@ -129,7 +129,7 @@ pub use keying2::{InnerOuterPlan, inner_outer_plan};
 pub use noise::remove_grain_level;
 pub use noise3::{FractalGpu, NOISE_CELL, OCTAVE_SCALE_MAX, fractal_gpu, noise_offset_px, sub_scaling_ratio};
 pub use stylize3::{BumpLight, HexTile, block_reveal_passes, block_reveal_size, bump_layer_id};
-pub use textfx::{TextLayer, text_layer};
+pub use textfx::{TextLayer, text_layer, text_layer_window};
 pub use time_fx::{PixelMotion, TimewarpPlan, TwStep, pmb_plan, posterized_time, time_frames, timewarp_crop, timewarp_plan};
 // effectcraft-gpu fx_tone.
 pub use ocio::color_stabilizer_maps;
@@ -372,13 +372,9 @@ impl Buf {
     }
     /// Window for [`Buf::trim`] given the half-open bounds of all nonzero channels.
     /// A renderer that knows the bounds before drawing can allocate just this window.
-    pub fn trim_window((w, h): (u32, u32), [x0, y0, x1, y1]: [u32; 4]) -> Option<[u32; 4]> {
-        let from = |v: u32| v.saturating_sub(2) / GRID_ALIGN * GRID_ALIGN;
-        let to = |v: u32, end: u32| v.saturating_add(2).div_ceil(GRID_ALIGN).saturating_mul(GRID_ALIGN).min(end);
-        let (x0, y0, x1, y1) = (from(x0), from(y0), to(x1, w), to(y1, h));
-        let area = u64::from(w) * u64::from(h);
-        let (nw, nh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
-        (nw != 0 && nh != 0 && u64::from(nw) * u64::from(nh) <= area - area / 4).then_some([x0, y0, x1, y1])
+    pub fn trim_window((w, h): (u32, u32), bounds: [u32; 4]) -> Option<[u32; 4]> {
+        let rect = trim_rect(w, h, bounds);
+        (rect != [0, 0, w, h]).then_some(rect)
     }
     /// Finish an image drawn into a conservative [`Buf::trim_window`] of a
     /// zero-origin frame. Quantisation, cancellation or entirely transparent
@@ -418,14 +414,31 @@ impl Buf {
     /// Grow by `pad` transparent pixels on every side, within [`pad_within_budget`] and as
     /// clamped by [`Image::effective_pad`].
     pub fn pad(&mut self, pad: u32) {
-        let eff = self.img.effective_pad(pad_within_budget(self.img.width, self.img.height, pad));
-        if eff == 0 {
-            return;
+        if let Some(padded) = self.grown_copy(pad) {
+            *self = padded;
         }
-        self.img = self.img.padded(eff);
-        self.offset[0] += eff as f64;
-        self.offset[1] += eff as f64;
     }
+    /// Owned copy with the same limits and offset adjustment as [`Buf::pad`], without an
+    /// intermediate copy of the unpadded pixels.
+    pub fn padded(&self, pad: u32) -> Self {
+        self.grown_copy(pad).unwrap_or_else(|| self.clone())
+    }
+
+    fn grown_copy(&self, pad: u32) -> Option<Self> {
+        let eff = self.img.effective_pad(pad_within_budget(self.img.width, self.img.height, pad));
+        (eff > 0).then(|| Self { img: self.img.padded(eff), offset: self.offset.map(|v| v + eff as f64), scale: self.scale })
+    }
+}
+
+/// Same guard pixels, grid phase and minimum saving whether we found
+/// the bounds from pixels or know them before allocating the image.
+fn trim_rect(w: u32, h: u32, [x0, y0, x1, y1]: [u32; 4]) -> [u32; 4] {
+    let from = |v: u32| v.saturating_sub(2) / GRID_ALIGN * GRID_ALIGN;
+    let to = |v: u32, end: u32| v.saturating_add(2).div_ceil(GRID_ALIGN).saturating_mul(GRID_ALIGN).min(end);
+    let (x0, y0, x1, y1) = (from(x0), from(y0), to(x1, w), to(y1, h));
+    let area = u64::from(w) * u64::from(h);
+    let kept = u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0));
+    if kept == 0 || kept > area - area / 4 { [0, 0, w, h] } else { [x0, y0, x1, y1] }
 }
 
 /// The most pixels a `w` × `h` effect buffer may grow to: 16 Mpx (256 MiB of f32 RGBA) or four

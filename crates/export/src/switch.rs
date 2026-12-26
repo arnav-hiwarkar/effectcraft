@@ -68,6 +68,13 @@ impl Exact {
         let automatic = matches!(self, Self::SequenceRepeats | Self::PngCycle | Self::SequencePoses | Self::MatteReuse);
         !cfg!(target_arch = "wasm32") && decide(read(self.variable()), read("EFFECTCRAFT_TESSERA").or(automatic.then_some(true)))
     }
+
+    /// For a part of the feature that relies on nothing but what every export relies on already: on,
+    /// unless the feature or all of them are turned off.
+    pub fn allowed(self) -> bool {
+        let read = |name| std::env::var_os(name).map(|v| v == "1");
+        !cfg!(target_arch = "wasm32") && read(self.variable()).or(read("EFFECTCRAFT_TESSERA")).unwrap_or(true)
+    }
 }
 
 fn decide(own: Option<bool>, all: Option<bool>) -> bool {

@@ -1,4 +1,4 @@
-//! One cropped CPU image per clock tick. Never resize from another rendition
+//! One source per clock tick. Never resize from another rendition
 //! or restart a bitrate controller at a cluster or keyframe boundary.
 
 mod poses;
@@ -12,7 +12,7 @@ use effectcraft_raster::Image;
 use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::{IndexedParallelIterator, IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
 
-use super::{Block, MAX_GROUP_BYTES, StagedWebm, Writer, frame_ms, same_picture, targets, video_track};
+use super::{Block, MAX_GROUP_BYTES, StagedWebm, Writer, file_targets, frame_ms, same_picture, video_track};
 use crate::credits::{self, Permit, Stage};
 use crate::encode::{Input, Packet, Pixels, VideoEncoder, output_codes};
 use crate::hevc_av1::Av1;
@@ -26,11 +26,65 @@ fn webm_av1(output: &OutputModule) -> bool {
     output.format == OutputFormat::WebM && output.webm_codec == WebmVideoCodec::Av1 && output.channels != Channels::Rgba
 }
 
+/// The command API allows missing footage by default. Share a live frame
+/// across rates only when no visual or audio input can be a file. Walk even
+/// hidden layers and matte providers. This grants no cross-time reuse.
+pub(super) fn generated_queue(job: &Job<'_>) -> bool {
+    use std::collections::HashSet;
+
+    use effectcraft_project::{GroupKind, ItemKind, LayerSource, Node};
+
+    if !webm_av1(job.output) || job.options.renderer.is_none() {
+        return false;
+    }
+    let mut seen = HashSet::from([job.comp]);
+    let mut pending = vec![job.comp];
+    let mut remaining = 4096;
+    while let Some(id) = pending.pop() {
+        let Some(item) = job.project.item(id) else { return false };
+        let ItemKind::Comp(comp) = &item.kind else { return false };
+        if item.id != id || item.proxy.is_some() || comp.essential.is_some() || comp.layers.len() > remaining {
+            return false;
+        }
+        remaining -= comp.layers.len();
+        for layer in &comp.layers {
+            if layer.props.any_prop(&mut |p| p.has_expression()) {
+                return false;
+            }
+            if layer.effects().is_some_and(|fx| {
+                !fx.children.iter().all(|node| {
+                    let Node::Group(group) = node else { return false };
+                    let GroupKind::Effect { effect } = &group.kind else { return false };
+                    matches!(effect.as_str(), "ec.blur.fastbox" | "ec.stylize.glow" | "ec.perspective.dropshadow")
+                })
+            }) {
+                return false;
+            }
+            match layer.source {
+                LayerSource::Comp { item } => {
+                    if seen.insert(item) {
+                        pending.push(item);
+                    }
+                }
+                LayerSource::Solid { item } => {
+                    let Some(solid) = job.project.item(item) else { return false };
+                    if solid.id != item || solid.proxy.is_some() || !matches!(solid.kind, ItemKind::Solid(_)) {
+                        return false;
+                    }
+                }
+                LayerSource::Shape | LayerSource::Null | LayerSource::Camera | LayerSource::Light { .. } => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 fn rated(output: &OutputModule) -> bool {
     webm_av1(output) && output.codec.rate_control == RateControlMode::Bitrate && output.bitrate_kbps >= 50
 }
 
-fn compatible(leader: &OutputModule, other: &OutputModule, retained: bool) -> bool {
+fn compatible(leader: &OutputModule, other: &OutputModule, copies_only: bool) -> bool {
     // Parallel quality GOPs and cache hits can bypass picture() entirely.
     // Only exact video copies can consume their completed groups.
     if leader.codec.rate_control == RateControlMode::Quality {
@@ -39,7 +93,7 @@ fn compatible(leader: &OutputModule, other: &OutputModule, retained: bool) -> bo
     if !rated(leader) || !rated(other) {
         return false;
     }
-    if retained {
+    if copies_only {
         return same_picture(leader, other);
     }
     let projected = OutputModule { bitrate_kbps: other.bitrate_kbps, resize: other.resize, ..leader.clone() };
@@ -97,7 +151,7 @@ impl Rung {
 struct Video {
     first: usize,
     track: Vec<u8>,
-    encoder: Av1,
+    encoder: Av1<'static>,
     scale: Option<usize>,
     packet_room: usize,
     pending: Option<Packet>,
@@ -333,10 +387,19 @@ impl Ladder<'_> {
 }
 
 impl Renditions for Ladder<'_> {
-    fn open(&mut self, job: &Cx, video_track: &[u8]) {
+    fn open(&mut self, job: &Cx, video_track: &[u8], live: bool) {
         let mut room = job.free_memory().map_or(320 << 20, |bytes| (bytes / 4).min(320 << 20));
         for index in 0..self.targets.len() {
             if stopped(job) {
+                break;
+            }
+            let output = self.targets[index].0;
+            if !live && !same_picture(job.output, output) {
+                log::info!("AV1 ladder stopped at a different video recipe during leader replay");
+                break;
+            }
+            if job.output.resize != output.resize && !job.ladder_resize_compatible(output) {
+                log::info!("AV1 ladder kept the device conversion for a different resize");
                 break;
             }
             match self.open_rung(job, video_track, index, &mut room) {
@@ -358,7 +421,7 @@ impl Renditions for Ladder<'_> {
     fn prepare(&mut self, job: &Cx, comp: &Comp, first: u64, input: Input, size: (u32, u32)) -> Result<Arc<Pixels>> {
         let pose = self.poses.representative(job, first, self.total);
         if let Some(owner) = pose
-            && let Some(leader) = self.poses.restore(owner, &mut self.scales)
+            && let Some(leader) = self.poses.restore(job, owner, first, &mut self.scales)
         {
             return Ok(leader);
         }
@@ -372,7 +435,7 @@ impl Renditions for Ladder<'_> {
             && job.sound()
             && !stopped(job)
         {
-            self.poses.save(owner, first, &leader, &self.scales);
+            self.poses.save(job, owner, first, &leader, &self.scales);
         }
         Ok(leader)
     }
@@ -575,7 +638,14 @@ async fn run(
 ) -> Result<(Report, Vec<StagedWebm>)> {
     let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
     let total = job.settings.frame_count(comp);
-    let targets = targets(job, followers, total, |leader, other| compatible(leader, other, job.options.kept.is_some()));
+    // A native queue shares the renderer decision across output modules.
+    // Keep the packet-only contract for isolated calls with disk history.
+    let copies_only = job.options.kept.is_some() && job.options.renderer.is_none();
+    let targets = if effectcraft_render::passes::is_deferred(job.accel) || (job.options.storage.is_some() && job.settings.storage_overflow) {
+        Vec::new()
+    } else {
+        file_targets(job, followers, total, |leader, other| compatible(leader, other, copies_only))
+    };
     // Use identical reconstruction for a leader, a follower and its solo
     // retry. Never look up ordinary encoded history for reconstructed frames.
     let superres = superres

@@ -425,6 +425,37 @@ impl Image {
         });
         out
     }
+
+    /// Like [`Image::crop`], reusing an owned canvas for a large interior crop.
+    /// Limit spare capacity to 25% so small outputs don't pin their full source.
+    pub fn into_crop(mut self, x: i64, y: i64, w: u32, h: u32) -> Image {
+        let (Ok(sx), Ok(sy)) = (u32::try_from(x), u32::try_from(y)) else { return self.crop(x, y, w, h) };
+        if w == 0 || h == 0 || w > self.width.saturating_sub(sx) || h > self.height.saturating_sub(sy) {
+            return self.crop(x, y, w, h);
+        }
+        let len = w as usize * h as usize;
+        if self.data.capacity() > len + len / 4 {
+            return self.crop(x, y, w, h);
+        }
+        // Every row moves toward the front. Even when the ranges overlap,
+        // no write can reach the next unread source row.
+        if w == self.width {
+            let start = self.idx(0, sy);
+            if start != 0 {
+                self.data.copy_within(start..start + len, 0);
+            }
+        } else {
+            for row in 0..h {
+                let start = self.idx(sx, sy + row);
+                self.data.copy_within(start..start + w as usize, row as usize * w as usize);
+            }
+        }
+        self.data.truncate(len);
+        self.width = w;
+        self.height = h;
+        self
+    }
+
     /// Multiply every pixel (premultiplied) by `k`.
     pub fn scale_alpha(&mut self, k: f32) {
         if (k - 1.0).abs() < 1e-7 {
@@ -748,6 +779,34 @@ mod tests {
                 for i in 0..w {
                     let expected = img.get(x.saturating_add(i64::from(i)), y.saturating_add(i64::from(j)));
                     assert_eq!(result.data[result.idx(i, j)].map(f32::to_bits), expected.map(f32::to_bits));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn signed_crop_intersections_match_individual_samples() {
+        let mut source = Image::new(9, 7);
+        for (i, px) in source.data.iter_mut().enumerate() {
+            *px = [i as f32, -1.0, 2.0, 0.5];
+        }
+        for (x, y, w, h) in [
+            (i64::MIN, 1, 5, 2),
+            (1, i64::MAX, 2, 5),
+            (-3, 2, 15, 7),
+            (1, -3, 4, 4),
+            (3, 0, 0, 4),
+            (0, 7, 9, 0),
+            (0, 1, 9, 6),
+            (1, 0, 8, 7),
+        ] {
+            let borrowed = source.crop(x, y, w, h);
+            let owned = source.clone().into_crop(x, y, w, h);
+            assert_eq!(owned, borrowed);
+            for row in 0..h {
+                for col in 0..w {
+                    let expected = source.get(x.saturating_add(i64::from(col)), y.saturating_add(i64::from(row)));
+                    assert_eq!(owned.data[owned.idx(col, row)], expected);
                 }
             }
         }
