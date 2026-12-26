@@ -98,7 +98,16 @@ fn oversized_idle_work_can_be_bypassed_but_foreground_keeps_headroom() {
     assert!(matches!(dispatch(&scheduler, &POOL, &DEMAND), Err(Blocked::NoCredit)));
     drop(held);
     assert_eq!(dispatch(&scheduler, &POOL, &DEMAND).unwrap().id(), 3);
-    assert_eq!(dispatch(&scheduler, &POOL, &DEMAND).unwrap().id(), 2);
+    scheduler.enqueue(4, Qos::Speculative, 6).unwrap();
+    for _ in 0..=AGE_AFTER {
+        let shard = dispatch(&scheduler, &POOL, &DEMAND).unwrap();
+        if shard.id() == 2 {
+            assert!(shard.aged());
+            break;
+        }
+        assert!(shard.requeue());
+    }
+    assert_eq!(scheduler.cancel(2), Cancel::Unknown, "the background shard should have drained");
     assert_eq!(scheduler.cancel(1), Cancel::Removed);
 }
 
