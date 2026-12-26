@@ -187,3 +187,45 @@ fn validate_sps(bytes: &[u8], [width, height]: [u32; 2]) -> Result<u32> {
     }
     Ok(id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Hand-written header prefixes for these tests only, without slice data.
+    // Progressive 8-bit 128x128, POC mode 2, parameter sets zero.
+    const PROBE: &[u8] = &[
+        0, 0, 0, 1, 0x67, 100, 0, 30, 0xac, 0xb4, 0x10, 0x23, 0x20,
+        0, 0, 1, 0x68, 0xe0,
+        0, 0, 1, 0x65, 0xb8, 1, 2, 3,
+    ];
+
+    #[test]
+    fn annex_b_keeps_configuration_out_of_movie_samples() {
+        let mut headers = Headers::default();
+        let first = headers.sample(PROBE, [128, 128]).unwrap();
+        assert!(first.key);
+        assert_eq!(first.data, [0, 0, 0, 5, 0x65, 0xb8, 1, 2, 3]);
+        let record = headers.record().unwrap();
+        assert!(record.windows(9).any(|bytes| bytes == &PROBE[4..13]));
+        let next = headers.sample(&[0, 0, 1, 0x41, 0xe0, 1, 2, 3], [128, 128]).unwrap();
+        assert!(!next.key);
+        let mut changed = PROBE.to_vec();
+        changed[7] += 1;
+        assert!(headers.sample(&changed, [128, 128]).is_err());
+    }
+
+    #[test]
+    fn decline_wrong_geometry_depth_and_ambiguous_access_units() {
+        let mut headers = Headers::default();
+        assert!(headers.sample(PROBE, [128, 126]).is_err());
+        let mut depth = PROBE.to_vec();
+        depth[8] = 0xa4; // bit_depth_luma_minus8 starts with a zero
+        assert!(Headers::default().sample(&depth, [128, 128]).is_err());
+        headers.sample(PROBE, [128, 128]).unwrap();
+        let p = [0, 0, 1, 0x41, 0xe0, 1, 2, 3];
+        assert!(headers.sample(&p.repeat(2), [128, 128]).is_err());
+        let b_slice = [0, 0, 1, 0x41, 0xa8, 1, 2, 3];
+        assert!(headers.sample(&b_slice, [128, 128]).is_err());
+    }
+}
