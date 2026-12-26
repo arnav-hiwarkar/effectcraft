@@ -55,7 +55,7 @@ def verify_decode(opts, work, parts, video, durations):
     stream, = info["streams"]
     require((stream["codec_name"], stream["width"], stream["height"], stream["pix_fmt"])
             == ("hevc", opts.width, opts.height, opts.format), "changed geometry or precision")
-    if opts.mode == "vfr":
+    if opts.timed:
         verify_clock(info, opts.fps, opts.frames, opts.splice, durations)
         expanded = [h for h, ticks in zip(expected, durations, strict=True) for _ in range(ticks)]
         require(frame_hashes(work, video, ["-vf", f"fps={opts.fps}"]) == expanded,
@@ -65,7 +65,7 @@ def verify_decode(opts, work, parts, video, durations):
 def quality(opts, work, video):
     # The elementary stream has no container clock. Compare by display index after
     # independent count/order checks. Use the source timebase on both inputs.
-    playback = f"fps={opts.fps}," if opts.mode == "vfr" else ""
+    playback = f"fps={opts.fps}," if opts.timed else ""
     graph = (f"[0:v]{playback}settb={1 / opts.fps},setpts=N,split[d][dp];"
              "[1:v]split[r][rp];"
              "[d][r]libvmaf=model=version=vmaf_v0.6.1:log_fmt=json:log_path=vmaf.json[v];"
@@ -172,26 +172,67 @@ def verify_clock(info, fps, frames, splice, durations):
     require(now == frames, "incomplete timeline")
 
 
-def trial(opts, work, candidate):
-    work.mkdir()
+def batch_encode(opts, work, video):
+    durations = []
+    starts = []
+    packed = work / "packed.yuv"
+    with opts.source.open("rb") as raw, packed.open("xb") as out:
+        for offset in range(0, opts.frames, opts.splice):
+            starts.append(len(durations))
+            count = min(opts.splice, opts.frames - offset)
+            durations.extend(pack_holds(raw, out, count, opts.frame_bytes))
+    schedule = work / "batch.vfr"
+    schedule.write_text(timescale(opts.fps, durations))
+    keys = work / "keys.txt"
+    keys.write_text("".join(f"{i} I\n" for i in starts))
+    encode(opts, work, video, packed, 0, len(durations), opts.splice,
+           ["--bframes", "0", "--vfr-file", schedule, "--qpfile", keys])
+    packed.unlink()
+    return starts, durations
+
+
+def cut_for_decode(work, video, starts, count):
+    # Verification only. Slice on observed elementary packet offsets so a
+    # remuxer cannot add headers and mask an invalid random-access point.
+    probe = run(work, "ffprobe", "-v", "error", "-show_entries", "packet=pos,flags",
+                "-of", "json", video)
+    packets = json.loads(probe.stdout)["packets"]
+    require(len(packets) == count, "wrong batch packet count")
+    require(all("K" in packets[i]["flags"] for i in starts), "non-key batch boundary")
+    bounds = [int(packets[i]["pos"]) for i in starts] + [video.stat().st_size]
+    require(bounds[0] == 0, "unexpected leading data")
+    parts = []
+    with video.open("rb") as stream:
+        for i, end in enumerate([*starts[1:], count]):
+            length = bounds[i + 1] - bounds[i]
+            require(length > 0, "invalid batch offsets")
+            part = work / f"cut-{i}.hevc"
+            with part.open("xb") as out:
+                while length:
+                    chunk = stream.read(min(length, 1024 * 1024))
+                    require(chunk, "truncated batch")
+                    out.write(chunk)
+                    length -= len(chunk)
+            parts.append((part, end - starts[i]))
+    return parts
+
+
+def cold_encode(opts, work, video, candidate):
     parts = []
     extra = []
-    timed = opts.mode == "vfr"
-    if timed:
+    if opts.timed:
         # Packet index must equal display index for the explicit MP4 clock.
         extra = ["--bframes", "0"]
     elif candidate:
         extra = ["--ml-ctu-pred", "--ml-model-dir", opts.models]
-    group = opts.splice if opts.mode in ("splice", "vfr") else opts.frames
-    keyint = {"intra": 1, "splice": opts.splice, "normal": 250, "vfr": opts.splice}[opts.mode]
+    group = opts.frames if opts.mode in ("normal", "intra") else opts.splice
+    keyint = {"intra": 1, "normal": 250}.get(opts.mode, opts.splice)
     durations = []
-    video = work / "joined.hevc"
-    begin = time.perf_counter_ns()
     with video.open("xb") as joined, opts.source.open("rb") as raw:
         for offset in range(0, opts.frames, group):
             count = min(group, opts.frames - offset)
             path = work / f"part-{offset}.hevc"
-            if timed and candidate:
+            if opts.mode == "batch" or (opts.mode == "vfr" and candidate):
                 packed = work / "packed.yuv"
                 with packed.open("wb") as out:
                     runs = pack_holds(raw, out, count, opts.frame_bytes)
@@ -207,18 +248,33 @@ def trial(opts, work, candidate):
             with path.open("rb") as stream:
                 shutil.copyfileobj(stream, joined)
             parts.append((path, len(runs)))
-    if timed:
-        video = mux_clock(work, video, opts.fps, durations)
+    return parts, durations
+
+
+def trial(opts, work, candidate):
+    work.mkdir()
+    elementary = work / "joined.hevc"
+    batched = opts.mode == "batch" and candidate
+    begin = time.perf_counter_ns()
+    if batched:
+        starts, durations = batch_encode(opts, work, elementary)
+    else:
+        parts, durations = cold_encode(opts, work, elementary, candidate)
+    video = mux_clock(work, elementary, opts.fps, durations) if opts.timed else elementary
     elapsed = time.perf_counter_ns() - begin
+    if batched:
+        parts = cut_for_decode(work, elementary, starts, len(durations))
     verify_decode(opts, work, parts, video, durations)
     return {"wall_ns": elapsed, "bytes": video.stat().st_size,
+            "launches": 1 if batched else len(parts),
+            "elementary_bytes": elementary.stat().st_size,
             "pictures": sum(count for _, count in parts), **quality(opts, work, video)}
 
 
 def compare(base, trial):
     drop = max(a - b for a, b in zip(base["vmaf"], trial["vmaf"], strict=True))
     losses = []
-    if trial["bytes"] * 100 > base["bytes"] * 102:
+    if any(trial[k] * 100 > base[k] * 102 for k in ("bytes", "elementary_bytes")):
         losses.append("size")
     if base["mean_vmaf"] - trial["mean_vmaf"] > 0.1 or drop > 1:
         losses.append("VMAF")
@@ -237,7 +293,8 @@ def arguments():
     parser.add_argument("--x265", type=Path, required=True)
     parser.add_argument("--models", type=Path)
     parser.add_argument("--scene", required=True)
-    parser.add_argument("--mode", choices=["intra", "splice", "normal", "vfr"], required=True)
+    parser.add_argument("--mode", choices=["intra", "splice", "normal", "vfr", "batch"],
+                        required=True)
     parser.add_argument("--format", choices=["yuv420p", "yuv420p10le"], required=True)
     parser.add_argument("--width", type=int, required=True)
     parser.add_argument("--height", type=int, required=True)
@@ -250,7 +307,8 @@ def arguments():
     opts.source = opts.source.resolve(strict=True)
     opts.out = opts.out.resolve()
     opts.x265 = opts.x265.resolve(strict=True)
-    if opts.mode != "vfr":
+    opts.timed = opts.mode in ("vfr", "batch")
+    if not opts.timed:
         require(opts.models, "ML arm requires --models")
         opts.models = opts.models.resolve(strict=True)
         require(any(opts.models.glob("x265_ctu_pred_qp*.onnx")), "missing x265 models")
@@ -290,7 +348,7 @@ def main():
     with opts.source.open("rb") as source:
         require(hashlib.file_digest(source, "sha256").hexdigest() == digest, "source changed")
     speed = median(r["speedup"] for r in results)
-    verdict = "review player seeks" if opts.mode == "vfr" else "review ML logs"
+    verdict = "review player seeks" if opts.timed else "review ML logs"
     if speed < 1.2 or any(r["reject"] for r in results):
         verdict = "reject"
     report = {"scene": opts.scene, "mode": opts.mode, "pairs": results,
