@@ -1,9 +1,13 @@
 # Video helper protocol (proposed)
 
-**Status: proposed.** This page specifies how EffectCraft talks to a hardware video helper, as
-decided in [RFC-0031][rfc-0031] (hardware video in a helper process). The host side is in
-`crates/helper-host` (`video`), tested against a stand-in helper; there is no real helper yet and
-export does not use it. Phase 1 covers **encoding**; decoding is reserved for phase 2
+**Status: proposed, host side built.** This page specifies how EffectCraft talks to a hardware
+video helper, as decided in [RFC-0031][rfc-0031] (hardware video in a helper process). The host
+side is in `crates/helper-host` (`video`), and export has the hook for it
+(`crates/export/src/hardware.rs`, `JobOptions::hardware`, `crates/host/src/hardware.rs`), tested
+against a stand-in helper. It is **off by default**: no setting, environment variable, command or
+project field reaches the hook; only tests and an example given the helper's path by hand build
+it. There is no real helper yet, so no vendor encoder has run through this protocol. Phase 1
+covers **encoding**; decoding is reserved for phase 2
 ([decoding](#decoding-phase-2)). Where this page is more specific than the RFC or differs from it,
 [Differences from RFC-0031](#differences-from-rfc-0031) lists it.
 
@@ -211,6 +215,100 @@ describes the frame format. This page follows it, with these differences and add
 - **Replies for a cancelled or old job** are ignored, as D3 says, but only for ids EffectCraft has
   issued. A reply for a job id it never issued is a protocol break.
 - **Limits** D3 leaves open ("a few frames", "a cap on the bytes") are 8 frames and 256 MiB.
+
+## The negotiated plan (what export checks today)
+
+The hook is whole-request-or-nothing, and the choice of encoder is made once, before frame 1:
+
+- **Declined in `export`, before any process starts:** codecs other than H.264/HEVC; HEVC Main10,
+  constant quality or a chosen level; colour other than what this page states; odd, zero or
+  over-16384 sizes; exports to a sink (web). One `encode` capability entry must cover codec,
+  profile, size, 8-bit depth and bitrate rate control, or `encode.open` must answer `error`.
+  There is no "opened, but with Main instead of High" reply: `codec_config` is parsed and its
+  SPS must show the asked profile, size, 4:2:0 and 8 bits, or the job is refused.
+- **Fallback only before frame 1.** Everything up to and including `encode.opened`, the check of
+  its configuration and the reservation (and filling) of all exchange memory happens before the
+  first frame is submitted. Any failure there (no helper, wrong version, crash, hang, refusal,
+  no memory) runs the built-in encoder, with the reason in the render log and in the result's
+  `encoder` text. A user's stop during open is a stop, not a fallback. From the first submit on
+  there is no path back to software, and hardware and software packets never share a file.
+- **Packets are checked, not believed.** Each sample: whole length-prefixed NAL units, none
+  empty, only NAL types allowed in a sample, no parameter sets differing from the configuration,
+  no parameter sets in samples at all, `key` exactly when the sample holds an IDR/IRAP slice,
+  the first sample a key, one whole picture per sample, frame 0 first, `dts` up by exactly one
+  frame, each `pts` belonging to a submitted frame and arriving exactly once, the key interval
+  honoured, and at the end samples = frames. What checks cannot prove: that a sample decodes to
+  the right picture, and that the bitrate is honoured. Only a decode on real hardware shows it.
+- **Bounded memory.** At most 2 pictures in the exchange file (31 MiB at 4K, plus flush space of
+  `(delay + 1) × 3 MiB`), hard limit 256 MiB per job, refused before frame 1 if over. The file is
+  filled when reserved, so a full `/dev/shm` is a refusal, not a failure at frame 40.
+- **No hang.** Waits (hello, open, frame, flush) watch the stop flag every 50 ms; a stop kills
+  the helper. Frame timeout 30 s; the whole of start-up shares one 30 s deadline for an export
+  (not the 600 s load timeout: nobody waits 10 minutes before the first frame).
+- **One helper process per export**, killed at the end. Publishing goes through the existing
+  strict replacement (folder lock, identity check, journal, one commit after all checks), also
+  when the built-in encoder had to step in, so a failed export leaves any existing destination
+  file as it was.
+- **Open, for VideoToolbox:** it only gives a configuration with the first frame, so the helper
+  encodes one throw-away picture in a second session with the same settings to answer
+  `encode.opened`, and checks the real first frame gives the same configuration (else `error`
+  for frame 0, which is after frame 1 was submitted, so the export fails rather than falling
+  back; that is the price of the check and it is stated here, not hidden).
+
+## Protocol v2 (design only, not implemented)
+
+Version 1 is deliberately narrow (8-bit 4:2:0, bitrate only, H.264/HEVC, pictures through the
+exchange file). A v2 helper speaks to real vendor encoders — VideoToolbox (macOS), NVENC
+(Windows/Linux, NVIDIA), AMF/VCN (AMD), oneVPL/QSV (Intel), VAAPI (Linux) — under these rules,
+which v1 already follows in miniature:
+
+- **Probe, don't trust lists.** Capability means: a probe process started the vendor API, opened
+  a real session with the exact settings, and encoded one probe frame whose packets parsed.
+  Drivers list codecs they cannot encode and crash on session creation, so `hello` capabilities
+  are a claim the probe then verifies, cached by (device, driver, helper version), with a
+  blacklist for device/driver pairs that crashed. A probe crash is a refusal with a reason,
+  never a host crash.
+- **Negotiate the whole plan or refuse with a stated reason, before frame 1.** The plan carries
+  intent (codec, profile, bit depth, chroma, alpha, size, rate, rate-control intent, key
+  interval, colour, HDR metadata); the helper answers accepted-with-actual-settings or refused
+  with one reason (`no_device`, `driver_too_old`, `codec_unsupported`, `profile_unsupported`,
+  `bit_depth_unsupported`, `chroma_unsupported`, `alpha_unsupported`, `rate_mode_unsupported`,
+  `resolution_unsupported`, `session_limit`, `probe_crashed`, `blacklisted`, `helper_missing`,
+  `version_mismatch`, `surface_import_failed`, `quality_policy`). Auto then falls back to the
+  built-in encoder and says why, in the log and the result; Required refuses the job up front.
+  Nothing is silently downgraded: not depth, chroma, alpha, rate mode or profile, and the
+  actual vendor settings are echoed in `encode.opened` and the render log.
+- **Rate control is intent, mapped per vendor, never by number.** Bitrate+peak, CBR, constant
+  quality and quality-with-cap map differently on each API (VideoToolbox quality is Apple
+  Silicon only; AMF constant quality is a CQP approximation and must be labelled approximate;
+  VAAPI must say whether it used ICQ or CQP). A mapping that cannot honour the intent is a
+  refusal, not an approximation. Preset names are vendor-local; the plan carries
+  Draft/Balanced/Quality/Archive intent plus explicit overrides.
+- **Unsafe code lives only in the helper.** The app workspace keeps `unsafe_code = "forbid"`.
+  The helper is a separate program whose only unsafe modules are the named vendor FFI/session
+  modules, each block with a `// SAFETY:` invariant, RAII ownership of sessions and surfaces,
+  callbacks under `catch_unwind`, vendor libraries loaded at run time from explicit system paths
+  (never the current folder or `PATH`), hand-written ABI declarations so no vendor SDK headers
+  are redistributed, and every byte from the host validated as untrusted. A driver crash then
+  kills the helper, not the project.
+- **Pictures: shared memory first, surfaces only if measured.** V1's exchange file (packed
+  NV12/P010 with explicit strides in v2, credit-bounded slots) costs roughly half a millisecond
+  of copy per 4K frame, small against any encoder. Zero-copy surface pools (IOSurface,
+  D3D11 shared handles, DMA-BUF) are per-platform v2 work, adopted only if they beat the
+  exchange file by more than 5% end-to-end at 4K on named hardware. A slot or surface is
+  retained until the encoder acknowledges it; recycling early corrupts frames.
+- **Small and big machines are different plans, both stated.** On a small machine (laptop iGPU)
+  hardware encoding is the biggest relative win but shares memory bandwidth and thermals with
+  compositing: bounded pool bytes, shallow async depth, a low-power entrypoint when offered,
+  one helper reused across queue jobs, and sustained (not burst) frame rate as the gate. On a
+  big machine, multi-session or segmented parallel encoding and deeper lookahead are negotiated
+  modes with a stated quality cost at segment boundaries, off until measured; encoding on a
+  different GPU than the one compositing is a measured choice, never an accidental cross-GPU
+  copy. Which GPU Auto picks is still open (below); the render log always says which ran.
+- **Quality is labelled from measurements, not assumed.** Hardware presets are compared against
+  the built-in encoders on the demo scenes at matched size (PSNR reported) before any preset is
+  offered as equivalent; a preset that needs the built-in encoder for quality says so
+  (`quality_policy`) instead of quietly running slower or worse.
 
 ## Decoding (phase 2)
 
