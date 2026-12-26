@@ -13,6 +13,8 @@ use crate::render_queue::{H264Preset, OutputModule, RenderSettings, TimeSpan};
 use crate::shot::{Budget, GopCap, RdPoint, ShotCurve};
 use crate::{Job, JobOptions, Report};
 
+mod anytime;
+
 const WINDOW: Duration = Duration::from_secs(600);
 
 fn run(

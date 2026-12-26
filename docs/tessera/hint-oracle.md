@@ -4,6 +4,9 @@ Status is source only. No build, patch application, timing, bitrate or
 independent decode result exists for this experiment. The native opt-in is
 `EFFECTCRAFT_ENCODER_PRIORS=1`. Keep it off by default.
 
+For the separate stock HEVC experiment, see [replaying a stable P picture](hevc-stills.md).
+It has its own switch and requires no codec patch.
+
 ## Two different savings
 
 * **Stock HEVC and AV1, shared 8-bit GOP input.** The renderer sometimes
