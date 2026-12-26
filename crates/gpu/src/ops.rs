@@ -152,6 +152,7 @@ fn blend_at(e: &mut Enc, dst: &GpuImage, (src, origin): (&GpuImage, [u32; 2]), m
 #[cfg(test)]
 thread_local! {
     pub(crate) static MATTE_PIXELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static ADJUSTED_PIXELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Multiply an isolated layer by its track matte.
@@ -232,6 +233,8 @@ pub(crate) fn adjust_window(
     p.u[1] = [c.x0, c.y0, c.x1, c.y1];
     p.f[0] = [opacity, levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0];
     let alpha = e.data(&window.alpha);
+    #[cfg(test)]
+    ADJUSTED_PIXELS.with(|count| count.set(count.get() + u64::from(adjusted.width) * u64::from(adjusted.height)));
     let mut out = e.scratch(canvas.width, canvas.height);
     e.pixels("adjust_mix", &p, canvas, Some(adjusted), &out, Some(&alpha));
     out.levels = levels;

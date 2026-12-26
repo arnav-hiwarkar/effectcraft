@@ -1,13 +1,103 @@
 //! Adjustment layers on the GPU vs the CPU: GPU-only stacks (resident on the device), mixed
 //! stacks (CPU effects in between read back and upload), masks, opacity, colour management.
 
-use effectcraft_keyframe::{ShapePath, Value};
+use effectcraft_keyframe::{Keyframe, ShapePath, Value};
 use effectcraft_project::build::{self, Ids};
 use effectcraft_project::{BitDepth, ColorSpace, MaskMode, MatteKind, TrackMatte};
 use effectcraft_render::{Backend, FxStep, FxTarget, RenderOpts, Renderer};
 use effectcraft_time::Tick;
 
-use crate::tests::{Pattern, Scene, c, check, compare_at, gpu, n, opts, set};
+use crate::tests::{Pattern, Scene, c, check, compare_at, gpu, n, opts, set, v3};
+
+fn edge_adjustment(depth: BitDepth, stack: &[(&str, Vec<(&str, Value)>)]) -> Scene {
+    let mut s = Scene::new(depth);
+    let bg = s.footage(97, 61);
+    s.push(bg);
+    let mut m = s.solid([0.1, 0.8, 0.3], 7, 6);
+    m.switches.video = false;
+    set(&mut m, "transform/position", v3(86.25, 54.75));
+    let mut adj = s.solid([1.0; 3], 19, 15);
+    adj.switches.adjustment = true;
+    adj.track_matte = Some(TrackMatte { layer: s.push(m), kind: MatteKind::LumaInverted });
+    set(&mut adj, "transform/position", v3(93.5, 57.5));
+    set(&mut adj, "transform/opacity", n(67.0));
+    let mask = build::mask(&mut Ids(&mut s.p.next_id), "Mask", ShapePath::ellipse([9.5, 7.5], 18.0, 14.0), MaskMode::Add, [255, 255, 0]);
+    adj.props.sub_mut("masks").unwrap().children.push(mask.into());
+    for (name, values) in stack {
+        s.effect(&mut adj, name, values);
+    }
+    s.push(adj);
+    s
+}
+
+#[test]
+fn adjustment_halos_add_at_the_clipped_edge_and_decline_spatial_remapping() {
+    let plan = |scene: &Scene| {
+        let r = Renderer::new(&scene.p, &Pattern, opts());
+        let ctx = r.eval_ctx(scene.cid, Tick::ZERO).unwrap();
+        let layer = ctx.comp.layers.iter().find(|l| l.switches.adjustment).unwrap();
+        r.adjustment_window(&ctx, layer, (97, 61))
+    };
+    let blur = ("ec.blur.gaussian", vec![("blurriness", n(2.0))]);
+    let once = plan(&edge_adjustment(BitDepth::Bpc32, std::slice::from_ref(&blur))).unwrap();
+    let twice = plan(&edge_adjustment(BitDepth::Bpc32, &[blur.clone(), blur])).unwrap();
+    let c = once.covered;
+    assert_eq!(twice.covered, c);
+    assert!(!once.alpha.is_empty());
+    assert_eq!(once.alpha.len(), ((c.x1 - c.x0) * (c.y1 - c.y0)) as usize);
+    assert!(once.input.x0 < c.x0 && twice.input.x0 < once.input.x0);
+    assert_eq!(c.x0 - twice.input.x0, 2 * (c.x0 - once.input.x0));
+    assert_eq!((twice.input.x1, twice.input.y1), (97, 61));
+    let unsupported = edge_adjustment(BitDepth::Bpc32, &[("ec.distort.rollingshutterrepair", vec![])]);
+    assert!(plan(&unsupported).is_none());
+    let mut screen = edge_adjustment(BitDepth::Bpc32, &[]);
+    let adj = screen.p.comp_mut(screen.cid).unwrap().layers.find_mut(|l| l.switches.adjustment).unwrap();
+    adj.blend_mode = effectcraft_color::BlendMode::Screen;
+    assert!(plan(&screen).is_none());
+}
+
+#[test]
+fn local_adjustment_effects_and_inverted_matte_match_cpu_at_odd_edges() {
+    if gpu().is_none() {
+        return;
+    }
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for scale in [1.0, 0.5] {
+            let stack = [
+                ("ec.blur.gaussian", vec![("blurriness", n(2.0))]),
+                ("ec.blur.fastbox", vec![("radius", n(2.0)), ("iterations", n(2.0))]),
+                ("ec.color.levels", vec![("gamma", n(1.4))]),
+            ];
+            let mut s = edge_adjustment(depth, &stack);
+            let comp = s.p.comp_mut(s.cid).unwrap();
+            comp.enable_motion_blur = true;
+            let adj = comp.layers.find_mut(|l| l.switches.adjustment).unwrap();
+            adj.switches.motion_blur = true;
+            adj.props.prop_mut("transform/position").unwrap().keys =
+                vec![Keyframe::new(Tick::ZERO, v3(74.0, 50.0)), Keyframe::new(Tick::from_seconds_f64(0.25), v3(96.0, 59.0))];
+            let before = crate::ops::ADJUSTED_PIXELS.with(std::cell::Cell::get);
+            let result = compare_at(&s, RenderOpts { scale, ..opts() }, Tick::from_seconds_f64(0.2));
+            let pixels = crate::ops::ADJUSTED_PIXELS.with(std::cell::Cell::get) - before;
+            let (w, h) = effectcraft_render::frame_size(97, 61, scale);
+            assert!(pixels > 0 && pixels < u64::from(w) * u64::from(h));
+            check(&format!("local adjustment {depth:?} at {scale}"), result, 0.0);
+        }
+    }
+}
+
+#[test]
+fn one_pixel_adjustment_keeps_the_rest_of_the_canvas_and_rounds_the_mix() {
+    let mut s = Scene::new(BitDepth::Bpc8);
+    let bg = s.footage(97, 61);
+    s.push(bg);
+    let mut adj = s.solid([1.0; 3], 1, 1);
+    adj.switches.adjustment = true;
+    set(&mut adj, "transform/position", v3(96.5, 60.5));
+    set(&mut adj, "transform/opacity", n(42.0));
+    s.effect(&mut adj, "ec.channel.invert", &[]);
+    s.push(adj);
+    check("single adjusted pixel", compare_at(&s, opts(), Tick::ZERO), 0.0);
+}
 
 fn adjustment_scene(depth: BitDepth, stack: &[(&str, Vec<(&str, Value)>)], masked: bool) -> Scene {
     let mut s = Scene::new(depth);
