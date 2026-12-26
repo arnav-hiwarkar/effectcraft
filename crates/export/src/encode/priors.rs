@@ -176,19 +176,21 @@ impl<'a> Translation<'a> {
         (x.is_finite() && y.is_finite()).then(|| (self.layer.is_active_at(t), [x, y]))
     }
 
-    fn prior(&self, index: u64) -> Option<SolidPrior> {
+    fn footprint(&self, position: [f64; 2]) -> Option<PxRect> {
+        let x = position[0] - self.anchor[0];
+        let y = position[1] - self.anchor[1];
+        let mut r = PxRect::covering(x, y, x + f64::from(self.extent.0), y + f64::from(self.extent.1), 0.0)?;
+        r.x1 = r.x1.min(self.comp.width);
+        r.y1 = r.y1.min(self.comp.height);
+        (r.x0 < r.x1 && r.y0 < r.y1).then_some(r)
+    }
+
+    fn prior(&self, index: u64) -> Option<(SolidPrior, Option<PxRect>)> {
         let (active, position) = self.sample(index)?;
-        let region = if active {
-            let x = position[0] - self.anchor[0];
-            let y = position[1] - self.anchor[1];
-            let mut r = PxRect::covering(x, y, x + f64::from(self.extent.0), y + f64::from(self.extent.1), 0.0)?;
-            r.x1 = r.x1.min(self.comp.width);
-            r.y1 = r.y1.min(self.comp.height);
-            (r.x0 < r.x1 && r.y0 < r.y1).then_some(r)
-        } else {
-            None
-        };
-        let transition = index.checked_sub(1).and_then(|i| self.sample(i)).and_then(|(was_active, previous)| {
+        let region = active.then(|| self.footprint(position)).flatten();
+        let prior = index.checked_sub(1).and_then(|i| self.sample(i));
+        let before = prior.filter(|(visible, _)| *visible).and_then(|(_, p)| self.footprint(p));
+        let transition = prior.and_then(|(was_active, previous)| {
             if was_active != active {
                 Some(Transition::PossibleCut)
             } else if region.is_some() {
@@ -197,7 +199,8 @@ impl<'a> Translation<'a> {
                 None
             }
         });
-        Some(SolidPrior { layer: self.layer.id, region, transition, qp_delta: region.map(|_| -1), confidence: Confidence::Analytic })
+        let source = SolidPrior { layer: self.layer.id, region, transition, qp_delta: region.map(|_| -1), confidence: Confidence::Analytic };
+        Some((source, before))
     }
 }
 
@@ -221,12 +224,12 @@ impl<'a> Producer<'a> {
     }
 
     pub(crate) fn for_frame(&self, pixels: &Pixels, index: u64) -> Option<Priors> {
-        let source = self.translation.as_ref().and_then(|model| model.prior(index));
+        let (source, before) = self.translation.as_ref().and_then(|model| model.prior(index)).unzip();
         let repeated_rows = match pixels {
             Pixels::Rgba(bytes) if probe(bytes, self.size) => Some(Confidence::Sampled),
             _ => None,
         };
-        let search = search::plane(self, index, source);
+        let search = search::plane(self, index, source.zip(before));
         let hints = Priors { index, size: self.size, source, repeated_rows, search };
         if let Some(s) = hints.source {
             log::trace!(target: "effectcraft_export", "prior index={index} layer={:?} region={:?} transition={:?} qp_delta={:?} confidence={:?}",
