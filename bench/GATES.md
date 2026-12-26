@@ -103,9 +103,22 @@ Run `python3 bench/rate_gate.py study.json` separately for every scene and
 rate mode. Each study is a trusted manifest with `run` (ID and attempt),
 `scene`, `mode` (`cq` or `bitrate`), and the movie plan fields from
 `codec_name` through `audio` above. Include `reference` (path to native
-unpadded, display-order, pre-encode YUV) and `reference_sha256`. The
-reference must be the same for both builds. Do not use a decoded movie
-as the source. Supply a `base` and `head` object, each containing a
+unpadded, display-order, pre-encode YUV), `reference_sha256` and
+`reference_color_range`. The reference must be the same for both builds.
+Do not use a decoded movie as the source.
+
+Record `reference_color_range` from the producer of the captured planes,
+using `tv` for limited range or `pc` for full range. For example, the
+limited-range conversion in `crates/raster/src/yuv.rs` produces `tv`.
+Raw planes have no range tag. Do not infer it from sample extrema or
+copy it from the movie. Missing or conflicting range evidence blocks
+scoring. The verifier requires the movie stream and every decoded frame
+to match the planned `color_range`. It attaches the producer's matching
+metadata to the raw filter input only, without rescaling either signal.
+The raw input queue holds up to 128 frames and 256 MiB of packed data.
+Any FFmpeg warning, including queue saturation, still blocks scoring.
+
+Supply a `base` and `head` object, each containing a
 `commit` SHA and a `movies` list. Each list entry contains the encoder
 `setting`, `path` and `sha256`. Paths are relative to the manifest. Use
 at least four distinct settings per build in increasing order of measured

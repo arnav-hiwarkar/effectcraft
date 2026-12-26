@@ -17,8 +17,9 @@ class Movie(unittest.TestCase):
             root = Path(tmp)
             raw = root / "source.yuv"
             movie = root / "clip.mkv"
-            # Own 12-frame pattern with distinct RAPs. A lossless encoder reconstructs
-            # exactly its input, providing an oracle independent of our decode.
+            # Own limited-range pattern, with Y starting at studio black and
+            # neutral chroma. The one-code shift below stays in that range.
+            # A lossless encoder reconstructs exactly this input across RAPs.
             pixels = b"".join(bytes([16 + i]) * (64 * 64) + bytes([128]) * 2048
                               for i in range(12))
             raw.write_bytes(pixels)
@@ -33,7 +34,8 @@ class Movie(unittest.TestCase):
                 "bt709", movie,
             ], check=True)
             plan = dict(codec_name="ffv1", width=64, height=64, frames=12, fps="25",
-                        color_range="tv", color_primaries="bt709", color_transfer="bt709",
+                        reference_color_range="tv", color_range="tv",
+                        color_primaries="bt709", color_transfer="bt709",
                         color_space="bt709", sample_aspect_ratio="1:1", pix_fmt="yuv420p",
                         audio=dict(codec_name="flac", sample_rate="8000", start="0",
                                    channels=1, samples=3840))

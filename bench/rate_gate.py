@@ -12,6 +12,8 @@ from movie_gate import inspect_movie, probe, rational, require, run
 
 
 PLANES = ("y", "u", "v")
+REFERENCE_RANGES = {"tv": "limited", "pc": "full"}
+REFERENCE_QUEUE_BYTES = 256 << 20
 
 
 def interpolate(curve, x):
@@ -75,8 +77,27 @@ def compare(base, head, plane, count):
     }
 
 
+def reference_input(source, plan):
+    """Rawvideo has no tags. Only the producer can declare its signal range."""
+    signal = plan.get("reference_color_range")
+    require(signal in ("tv", "pc"), "missing or unsupported reference color range")
+    require(signal == plan["color_range"], "reference and movie color ranges differ")
+    w, h, fmt = plan["width"], plan["height"], plan["pix_fmt"]
+    require(all(type(x) is int and x > 0 for x in (w, h, plan["frames"])), "source shape")
+    require(fmt in ("yuv420p", "yuv420p10le"), "unsupported source pixel format")
+    samples = w * h + 2 * ((w + 1) // 2) * ((h + 1) // 2)
+    stride = samples * (2 if fmt == "yuv420p10le" else 1)
+    require(source.stat().st_size == stride * plan["frames"], "source byte count")
+    # The raw demuxer emits one packet per frame. Bound both bytes and slots,
+    # even for a long study or a tiny fixture. A single frame must fit.
+    slots = min(plan["frames"] + 1, 128, REFERENCE_QUEUE_BYTES // stride)
+    require(slots > 0, "reference frame exceeds input queue budget")
+    return str(slots), REFERENCE_RANGES[signal]
+
+
 def point(movie, source, plan):
     """Calculate PSNR from independent decode against raw pre-encode planes."""
+    queue, signal = reference_input(source, plan)
     inspect_movie(movie, plan)
     packets = probe(movie, "-select_streams", "v:0", "-show_packets",
                     "-show_entries", "packet=size")["packets"]
@@ -89,9 +110,9 @@ def point(movie, source, plan):
     with source.open("rb") as raw:
         stats = run(
             "ffmpeg", "-nostdin", "-xerror", "-err_detect", "explode", "-i", movie,
-            "-f", "rawvideo", "-pixel_format", plan["pix_fmt"], "-video_size",
+            "-thread_queue_size", queue, "-f", "rawvideo", "-pixel_format", plan["pix_fmt"], "-video_size",
             f'{plan["width"]}x{plan["height"]}', "-framerate", plan["fps"], "-i", "pipe:0",
-            "-lavfi", f"[0:v]{align}[a];[1:v]{align}[b];"
+            "-lavfi", f"[0:v]{align}[a];[1:v]{align},setparams=range={signal}[b];"
             "[a][b]psnr=stats_file=-:shortest=1:repeatlast=0",
             "-an", "-fps_mode", "passthrough", "-f", "null", "-", stdin=raw,
         )
@@ -115,12 +136,6 @@ def diagnose(plan, folder):
     require(plan["base"]["commit"] != plan["head"]["commit"], "same build commit")
     source = (folder / plan["reference"]).resolve(strict=True)
     require(file_hash(source) == plan["reference_sha256"], "source reference mismatch")
-    w, h, fmt = plan["width"], plan["height"], plan["pix_fmt"]
-    require(all(type(x) is int and x > 0 for x in (w, h, plan["frames"])), "source shape")
-    require(fmt in ("yuv420p", "yuv420p10le"), "unsupported source pixel format")
-    samples = w * h + 2 * ((w + 1) // 2) * ((h + 1) // 2)
-    stride = samples * (2 if fmt == "yuv420p10le" else 1)
-    require(source.stat().st_size == stride * plan["frames"], "source byte count")
     evidence = {}
     for side in SIDES:
         build = plan[side]
