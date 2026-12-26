@@ -266,6 +266,15 @@ impl Opened {
         self.compact_mf(p, None)
     }
 
+    /// Only use this after the held MF open has been confirmed. Surface
+    /// repeats also need their own negotiated capability on the live job.
+    pub fn held_mf_surface(&self) -> bool {
+        self.surface
+            && self.bridge.as_ref().is_some_and(|bridge| {
+                bridge.provider.eq_ignore_ascii_case("mf") && bridge.mf_compact.as_ref().is_some_and(|probe| probe.hold_frames.is_some())
+            })
+    }
+
     /// A finite movie hold requires an exact count and explicit selection.
     pub fn confirmed_held_mf(&self, p: &EncodeParams, frames: u64) -> Option<(&'static str, u32)> {
         if !(2..=600).contains(&frames) {
@@ -768,9 +777,13 @@ mod tests {
         receipt["mf_compact"] = json!({"inputs":4,"readback":[480,270]});
         assert!(session(&receipt).confirmed_compact_mf(&params).is_some());
         assert!(session(&receipt).confirmed_held_mf(&params, 40).is_none());
+        assert!(!session(&receipt).held_mf_surface());
         let mut held = receipt.clone();
         held["mf_compact"]["hold_frames"] = json!(40);
         assert!(session(&held).confirmed_held_mf(&params, 40).is_some());
+        assert!(session(&held).held_mf_surface());
+        let planar = Opened { surface: false, ..session(&held) };
+        assert!(!planar.held_mf_surface());
         assert!(session(&held).confirmed_held_mf(&params, 39).is_none());
         assert!(session(&held).confirmed_compact_mf(&params).is_none());
         assert!(session(&held).confirmed_probe("MF", &params, 8).is_none());

@@ -891,6 +891,9 @@ impl HardwareJob for Job<'_> {
     fn accepts_surface(&self) -> bool {
         self.opened.surface
     }
+    fn holds_one_surface(&self) -> bool {
+        self.opened.held_mf_surface() && self.helper.supports_surface_repeat(self.opened.job)
+    }
     fn replayed_surfaces(&self) -> Option<u64> {
         self.hold.as_ref().map(hold::Hold::replayed)
     }
