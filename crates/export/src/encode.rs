@@ -1274,7 +1274,7 @@ pub(crate) async fn movie(
     // Keep the boundary even if storage is abandoned before reaching it.
     let mut fresh_end = total;
     let mut capture = None;
-    let splice = fmt == OutputFormat::Hevc && !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1");
+    let splice = fmt == OutputFormat::Hevc && job.splice_replay;
     if fmt == OutputFormat::Hevc
         && keyint > 0
         && !cfg!(target_arch = "wasm32")

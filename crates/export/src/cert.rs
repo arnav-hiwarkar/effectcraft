@@ -419,29 +419,43 @@ pub(crate) struct ExactBatch {
 impl ExactBatch {
     pub fn new(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
         let comp = job.project.comp(job.comp)?;
-        Self::classify(job, comp, native_plan(job, comp)?, previous, frames)
+        Self::classify(job, comp, native_plan(job, comp)?, previous, frames, false)
     }
 
     /// A queue attaches layer caches and an expression host even to generated
     /// artwork. Neither is a source of proof. Require an expression-free tree
     /// and keep the completed planes and packets private to this Cx.
     pub(crate) fn for_pass(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
+        Self::for_movie(cx, previous, frames, false)
+    }
+
+    pub(crate) fn for_splice(cx: &crate::Cx<'_>, frames: &[u64]) -> Option<Self> {
+        Self::for_movie(cx, None, frames, true)
+    }
+
+    fn for_movie(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], splice: bool) -> Option<Self> {
         if !cx.options.strict_footage || cx.options.staged_timeline || !cx.sound() || cx.kept.is_some() {
             return None;
         }
         let job = cx.job;
         let comp = job.project.comp(job.comp)?;
-        Self::classify(job, comp, movie_plan(job, comp)?, previous, frames)
+        Self::classify(job, comp, movie_plan(job, comp)?, previous, frames, splice)
     }
 
-    fn classify(job: &Job<'_>, comp: &Comp, plan: ExportPlan<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
+    fn classify(job: &Job<'_>, comp: &Comp, plan: ExportPlan<'_>, previous: Option<u64>, frames: &[u64], splice: bool) -> Option<Self> {
         if frames.is_empty() || frames.len() > MAX_FRAMES as usize || !job.output.format.is_movie() {
             return None;
         }
         let mut inputs = Vec::new();
         inputs.try_reserve_exact(comp.layers.len()).ok()?;
         for (i, layer) in comp.layers.iter().enumerate() {
-            if cancelled(job.options.stop) || comp.layers.iter().take(i).any(|l| l.id == layer.id) || !independent(layer) || !plain_properties(layer, true) {
+            if cancelled(job.options.stop) || comp.layers.iter().take(i).any(|l| l.id == layer.id) {
+                return None;
+            }
+            if splice && soundtrack(job, layer) {
+                continue;
+            }
+            if !independent(layer) || !plain_properties(layer, true) {
                 return None;
             }
             let tint = match layer.source {
@@ -461,6 +475,9 @@ impl ExactBatch {
             inputs.push((layer, tr.get("position")?, tr.get("opacity")?, tint));
         }
 
+        if inputs.is_empty() {
+            return None;
+        }
         // Refine the sample equivalence classes one layer at a time. Keep only
         // the current layer's values and the previous class for each sample.
         let mut times = Vec::new();
@@ -645,10 +662,32 @@ fn fixed_shape(group: &PropGroup, depth: usize, remaining: &mut usize) -> bool {
     })
 }
 
+// The renderer returns no source image for audio-only footage. A proxy,
+// adjustment, matte or solo switch can still affect other pixels. Require
+// ordinary unconnected layers on both sides of this exception. Sound stays
+// on the destination timeline and is never part of the packet dictionary.
+fn soundtrack(job: &Job<'_>, layer: &Layer) -> bool {
+    let LayerSource::Footage { item } = layer.source else { return false };
+    let Some(source) = job.project.item(item) else { return false };
+    source.proxy.is_none()
+        && matches!(&source.kind, ItemKind::Footage(f) if f.has_audio && !f.has_video && !f.missing)
+        && independent_settings(layer)
+        && plain_properties(layer, true)
+        && layer.effects().is_some_and(|fx| fx.children.is_empty())
+        && layer.props.sub("audio").is_some_and(|audio| {
+            matches!(audio.kind, GroupKind::Plain)
+                && audio.children.len() == 1
+                && audio.get("levels").is_some_and(|p| p.expr.is_none())
+        })
+}
+
 fn independent(layer: &Layer) -> bool {
+    layer.has_video() && independent_settings(layer)
+}
+
+fn independent_settings(layer: &Layer) -> bool {
     let sw = &layer.switches;
-    layer.has_video()
-        && !sw.solo
+    !sw.solo
         && !sw.guide
         && !sw.collapse
         && !sw.adjustment
@@ -775,7 +814,7 @@ fn plain_properties(layer: &Layer, sample_opacity: bool) -> bool {
 
 fn transform_properties(layer: &Layer, sample_opacity: bool, sample_rotation: bool) -> bool {
     let root = &layer.props;
-    let content = matches!(layer.source, LayerSource::Shape | LayerSource::Text);
+    let content = matches!(layer.source, LayerSource::Shape | LayerSource::Text | LayerSource::Footage { .. });
     if !matches!(root.kind, GroupKind::Plain) || root.children.len() != 4 + usize::from(content) {
         return false;
     }
