@@ -754,8 +754,7 @@ impl<'a> Renderer<'a> {
                 && !layer.blend_mode.is_stencil()
                 && let Some(crop) = self.isolated_with_matte(ctx, matte, size, &pl, buf)
             {
-                self.blend_matted_crop(layer, crop, canvas, opacity);
-                return footprint;
+                return self.blend_matted_crop(layer, crop, canvas, opacity);
             }
             // Render in isolation, then matte / preserve transparency, then blend.
             let mut iso = Image::new(canvas.width, canvas.height);
@@ -1058,7 +1057,10 @@ impl<'a> Renderer<'a> {
     }
 
     /// With Preserve Transparency the canvas alpha is finite.
-    fn blend_matted_crop(&self, layer: &Layer, (mut iso, x, y): (Image, u32, u32), canvas: &mut Image, opacity: f32) {
+    fn blend_matted_crop(&self, layer: &Layer, (mut iso, x, y): (Image, u32, u32), canvas: &mut Image, opacity: f32) -> Region {
+        if iso.is_empty() {
+            return Region::Empty;
+        }
         if layer.preserve_transparency {
             let below = &*canvas;
             iso.rows_mut().for_each(|(j, row)| {
@@ -1071,6 +1073,9 @@ impl<'a> Renderer<'a> {
             });
         }
         canvas.blend_from_at(&iso, x, y, layer.blend_mode, opacity, layer.id.0 as u32);
+        // Only this placement can need rounding. The original footprint can
+        // be a full frame behind a small matte, or smaller after NaN recovery.
+        Region::Rect(color::PxRect { x0: x, y0: y, x1: x + iso.width, y1: y + iso.height })
     }
 
     /// Apply the track matte / preserve transparency to an isolated layer render, then blend.

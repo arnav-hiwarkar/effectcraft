@@ -437,6 +437,41 @@ fn a_large_fill_and_small_moving_matte_match_independent_full_placements() {
 }
 
 #[test]
+fn matte_rounding_tracks_the_blend_including_the_inverted_exterior() {
+    use crate::color::Region;
+    use effectcraft_project::BitDepth;
+
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16] {
+        let (mut p, cid, comp) = setup();
+        p.settings.bit_depth = depth;
+        let mut matte = solid(&mut p, &comp, [0.31, 0.18, 0.87], 17, 13);
+        matte.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(61.0);
+        matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([37.5, 60.5, 0.0]);
+        let mut fill = solid(&mut p, &comp, [0.72, 0.43, 0.54], 200, 100);
+        fill.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(79.0);
+        let id = matte.id;
+        p.comp_mut(cid).unwrap().layers.extend([matte, fill]);
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+        let mut layer = ctx.comp.layers[1].clone();
+        for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+            layer.track_matte = Some(TrackMatte { layer: id, kind });
+            let mut image = crate::Image::new(200, 100);
+            let changed = r.draw_layer(&ctx, &layer, &mut image, true);
+            let mut full = image.clone();
+            r.pipe.quantize(&mut full);
+            assert_ne!(image.data, full.data, "{depth:?} {kind:?} must exercise rounding");
+            if matches!(kind, MatteKind::Alpha | MatteKind::Luma) {
+                let Region::Rect(rect) = changed else { panic!("expected a compact blend for {kind:?}") };
+                assert!((rect.x1 - rect.x0) * (rect.y1 - rect.y0) < image.width * image.height / 4);
+            }
+            r.pipe.quantize_region(&mut image, changed, None);
+            assert_eq!(image.data, full.data, "{depth:?} {kind:?} {changed:?}");
+        }
+    }
+}
+
+#[test]
 fn a_canvas_sized_matte_crossing_a_small_fill_matches_full_placement() {
     for opacity in [0.0, 58.0, 100.0] {
         let (mut p, cid, comp) = setup();
