@@ -2,6 +2,7 @@
 //! guide layers, frame blending, motion blur), field rendering with 3:2 pulldown, colour depth,
 //! the Output Module's crop and resize, alpha handling, storage overflow and the render log.
 
+mod cards;
 pub(crate) mod period;
 
 use std::sync::{Arc, Mutex};
@@ -369,10 +370,14 @@ struct GopHold {
 }
 
 impl GopHold {
+    fn limit(budget: Option<usize>) -> usize {
+        budget.unwrap_or(usize::MAX).min(16 << 20)
+    }
+
     fn retain(index: u64, to: Yuv420, picture: &Arc<Frame420>, budget: Option<usize>) -> Option<Self> {
         let Frame420::Bits8(p) = picture.as_ref() else { return None };
         let bytes = p.y.capacity().checked_add(p.u.capacity())?.checked_add(p.v.capacity())?;
-        let reservation = crate::reuse::Reservation::admit(bytes, Some(budget.unwrap_or(usize::MAX).min(16 << 20)))?;
+        let reservation = crate::reuse::Reservation::admit(bytes, Some(Self::limit(budget)))?;
         Some(Self { index, to, picture: Arc::clone(picture), _reservation: reservation })
     }
 }
@@ -491,6 +496,7 @@ pub(crate) struct Cx<'a> {
     /// Static eligibility only. Each GOP pass still checks the renderer and its own frame keys.
     gop_holds: std::sync::OnceLock<bool>,
     retained_gop_picture: Mutex<Option<GopHold>>,
+    card_movers: std::sync::OnceLock<Option<Vec<effectcraft_project::LayerId>>>,
     exact_holds: bool,
     cpu_sink: bool,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
@@ -669,6 +675,7 @@ impl<'a> Cx<'a> {
             free: Default::default(),
             gop_holds: Default::default(),
             retained_gop_picture: Mutex::default(),
+            card_movers: Default::default(),
             exact_holds: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_HOLDS").is_ok_and(|v| v == "1"),
             cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
             frame_times,
@@ -1938,6 +1945,18 @@ impl<'a> Cx<'a> {
     async fn exact_gop(&self, comp: &Comp, ks: &[u64], to: Yuv420) -> Option<Vec<Pixels>> {
         use crate::cert::ExactBatch;
 
+        if to.codes == Codes420::Eight
+            && !self.cpu_sink
+            && let Some(movers) = self.card_movers.get_or_init(|| {
+                if std::env::var("EFFECTCRAFT_TESSERA_CARD_HOLDS").is_ok_and(|v| v == "1") {
+                    self.timed(Stage::Render, || crate::cert::card_movers(self.job))
+                } else {
+                    None
+                }
+            })
+        {
+            return self.timed(Stage::Render, || self.card_frames(comp, ks, to, movers));
+        }
         let (w, h) = (comp.width, comp.height);
         let slot = || self.retained_gop_picture.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let carry = slot().take().filter(|c| c.to == to && c.picture.fits(w, h));
