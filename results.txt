@@ -1,0 +1,20 @@
+movinglong 0 
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+Main → /home/runner/work/effectcraft/effectcraft/b/ref.mov (1920×1080, 60 frames, Apple ProRes 422 HQ · RGB)
+done: Main → /home/runner/work/effectcraft/effectcraft/b/ref.mov in 1.91s
+timing: export took 1.91 s for 60 frames (31.45 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.82 s, encoder 1.31 s, writing output 0.01 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: QuickTime (ProRes), profile Apple ProRes 422 HQ, built-in software encoder (not a hardware encoder)
+fast           moving    av1    wall    5.79 user   13.66 sys   1.09 rss   1009MB flt     324k n1 2.41MB e08bb60624 | export took 5.65 s for 60 frames (10.63 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.23 s, encoder 5.
+limit          moving    av1    wall    4.88 user   13.09 sys   1.01 rss    928MB flt     292k n1 2.41MB e08bb60624 | export took 4.77 s for 60 frames (12.58 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.74 s, encoder 4.
+fast           moving    av1    wall    4.99 user   13.23 sys   1.09 rss    973MB flt     315k n1 2.41MB e08bb60624 | export took 4.86 s for 60 frames (12.35 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.68 s, encoder 4.
+limit          moving    av1    wall    4.79 user   12.99 sys   0.99 rss    924MB flt     289k n1 2.41MB e08bb60624 | export took 4.71 s for 60 frames (12.73 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.77 s, encoder 4.
+fast           moving    av1    wall    4.90 user   13.32 sys   1.05 rss    968MB flt     316k n1 2.41MB e08bb60624 | export took 4.82 s for 60 frames (12.44 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.76 s, encoder 4.
+limit          moving    av1    wall    4.89 user   13.29 sys   1.01 rss    929MB flt     292k n1 2.41MB e08bb60624 | export took 4.81 s for 60 frames (12.48 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 1.79 s, encoder 4.
