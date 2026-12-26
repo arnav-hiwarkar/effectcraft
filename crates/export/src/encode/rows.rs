@@ -30,24 +30,16 @@ pub(super) fn pack(input: Input, rows: &ByteRows<'_>, (w, h): (u32, u32)) -> Opt
 /// BOTH rows. On dense images the first and last blocks usually differ
 /// immediately, so there is no interior scan or extra copy.
 pub(super) fn trim_pair(scratch: &mut Vec<[u8; 4]>, cols: std::ops::Range<usize>, fill: [u8; 4]) -> std::ops::Range<usize> {
-    const BLOCK: usize = 16;
     let width = cols.len();
-    if width < BLOCK {
+    if width < 16 {
         return cols;
     }
-    let (a, b) = scratch.split_at(width);
-    let blank = [fill; BLOCK];
-    let mut changed = a.chunks(BLOCK).zip(b.chunks(BLOCK)).enumerate().filter_map(|(i, (top, bottom))| {
-        let bg = &blank[..top.len()];
-        (top != bg || bottom != bg).then_some(i)
-    });
-    let Some(first) = changed.next() else {
+    let changed = effectcraft_raster::warp::byte_pair_content(scratch, fill);
+    if changed.is_empty() {
         scratch.clear();
         return 0..0;
-    };
-    let last = changed.next_back().unwrap_or(first);
-    let start = first * BLOCK;
-    let end = ((last + 1) * BLOCK).min(width);
+    }
+    let (start, end) = (changed.start, changed.end);
     let len = end - start;
     // Limit relocation to at most the number of pixels saved.
     if len > width / 2 {

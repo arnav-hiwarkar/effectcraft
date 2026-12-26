@@ -86,11 +86,10 @@ impl<'a> ByteRows<'a> {
         let cols = if let Some(base) = self.base {
             let stride = 2 * w as usize;
             let pixels = &base[pair * stride..(pair + 1) * stride];
-            // Compare the two rows before packing. The deferred layers
-            // must blend with the original premultiplied fill, not its
-            // flattened output colour. Include the final partial block.
-            if compact && uniform_pair(pixels, base[0]) {
-                effectcraft_raster::warp::draw_byte_pair_on(self.waiting, 2 * pair, base[0], scratch)
+            // Compare before packing. Deferred layers must blend with the
+            // premultiplied base, including any nonuniform interior.
+            if compact {
+                effectcraft_raster::warp::draw_sparse_byte_pair_over(self.waiting, 2 * pair, pixels, base[0], scratch)
             } else {
                 scratch.clear();
                 scratch.extend_from_slice(pixels);
@@ -103,12 +102,6 @@ impl<'a> ByteRows<'a> {
         self.to.convert(scratch);
         cols
     }
-}
-
-fn uniform_pair(pixels: &[[u8; 4]], fill: [u8; 4]) -> bool {
-    let (blocks, tail) = pixels.as_chunks::<16>();
-    let block = [fill; 16];
-    blocks.iter().all(|chunk| *chunk == block) && tail == &block[..tail.len()]
 }
 
 /// Layers that may wait: they hold at most this part of a float canvas, as each would be freed once
@@ -330,6 +323,38 @@ fn compact_rows_require_the_entire_raw_pair_to_match_the_background() {
         } else {
             assert_eq!(cols, 0..width);
             assert_eq!(compact, full);
+        }
+    }
+}
+
+#[test]
+fn sparse_rows_reconstruct_flushed_and_shared_translucent_bases() {
+    let width = 130;
+    let mut pixels = vec![[37, 61, 80, 119]; 6 * width];
+    pixels[2 * width + 65][0] += 1;
+    pixels[6 * width - 1][3] += 1;
+    let shared = Canvas::shared(width as u32, 6, Arc::new(pixels.clone())).unwrap();
+    let mut flushed = Canvas::new(width as u32, 6);
+    flushed.px = Some(pixels);
+    for canvas in [shared, flushed] {
+        for to in [Pack::Over([0.1, 0.8, 0.3]), Pack::Premultiplied, Pack::Alpha] {
+            let rows = canvas.byte_rows(to).unwrap();
+            let mut full = Vec::new();
+            let mut sparse = Vec::new();
+            for pair in [2, 0, 1, 2] {
+                rows.draw_pair(pair, &mut full);
+                let cols = rows.draw_pair_compact(pair, &mut sparse);
+                assert_eq!(sparse.len(), 2 * cols.len());
+                assert_eq!(cols.is_empty(), pair == 0);
+                assert!(cols.len() < width && cols.start.is_multiple_of(2) && cols.end.is_multiple_of(2));
+                let mut restored = vec![rows.background(); 2 * width];
+                if !cols.is_empty() {
+                    for (row, src) in restored.chunks_exact_mut(width).zip(sparse.chunks_exact(cols.len())) {
+                        row[cols.clone()].copy_from_slice(src);
+                    }
+                }
+                assert_eq!(restored, full);
+            }
         }
     }
 }
