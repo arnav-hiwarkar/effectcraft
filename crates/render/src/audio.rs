@@ -335,6 +335,13 @@ impl MixEnv<'_, '_> {
         let start = fx_clock(l, sample_tick(b0, self.rate));
         for (index, (id, g, p)) in fx.iter().enumerate() {
             // Only the last effect can discard history output. Earlier stages feed it downstream.
+            if index + 1 == fx.len()
+                && *id == "ec.audio.delay"
+                && let Some(tail) = audio_fx::DelayTail::new(p, self.rate, pre, n)
+                && let Some(output) = tail.render(tail.windows().iter().map(|r| &buf[r.start * 2..r.end * 2]))
+            {
+                return output;
+            }
             if index + 1 == fx.len() && *id == "ec.audio.compressor" {
                 let (history, output) = buf.split_at_mut(pre * 2);
                 audio_fx::compressor(p, history, output, self.rate);
