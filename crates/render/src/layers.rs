@@ -327,6 +327,10 @@ impl<'a> Renderer<'a> {
         if !ctx.effects_in_comp(layer) || !self.mb_on(ctx, layer) {
             return content;
         }
+        // Content can still animate independently of the baked transform.
+        if self.independent_2d(ctx, layer) && layer.transform().is_some_and(|tr| !tr.any_animated()) {
+            return content;
+        }
         let sh = self.shutter(ctx);
         if sh.angle <= 0.0 {
             return content;

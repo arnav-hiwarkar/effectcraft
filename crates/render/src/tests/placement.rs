@@ -121,6 +121,39 @@ fn returning_artwork_keeps_the_quarter_shutter_crop_and_distinguishes_a_hold() {
 }
 
 #[test]
+fn fixed_local_blurs_skip_shutter_keys_but_returning_radii_and_turns_do_not() {
+    let (mut p, cid, mut comp) = setup();
+    comp.enable_motion_blur = true;
+    comp.shutter_angle = 360.0;
+    comp.shutter_phase = 0.0;
+    comp.motion_blur_samples = 5;
+    let mut shape = build::layer(&mut p, &comp, "blur", LayerSource::Shape, (0, 0), None);
+    shape.switches.motion_blur = true;
+    add_effect_200(&mut p, &mut shape, "ec.blur.gaussian", &[("blurriness", Value::Scalar(4.0))]);
+    add_effect_200(&mut p, &mut shape, "ec.blur.fastbox", &[("radius", Value::Scalar(2.25))]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = EvalCtx::new(&p, cid, &comp, Tick::ZERO);
+    crate::cache::LAYER_KEYS.set(0);
+    assert!(r.effect_source_times(&ctx, &shape).is_none());
+    assert_eq!(crate::cache::LAYER_KEYS.get(), 0);
+
+    let quarter = Tick::from_seconds_f64(comp.frame_duration().seconds() / 4.0);
+    let pulse = |rest, peak| {
+        vec![
+            Keyframe::new(Tick::ZERO, Value::Scalar(rest)),
+            Keyframe::new(quarter, Value::Scalar(peak)),
+            Keyframe::new(quarter + quarter, Value::Scalar(rest)),
+        ]
+    };
+    let mut turn = shape.clone();
+    turn.props.prop_mut("transform/rotation").unwrap().keys = pulse(0.0, 65.0);
+    assert!(r.effect_source_times(&ctx, &turn).is_some());
+    let effectcraft_project::Node::Group(blur) = &mut shape.props.sub_mut("effects").unwrap().children[1] else { panic!("box blur") };
+    blur.prop_mut("radius").unwrap().keys = pulse(2.25, 14.5);
+    assert!(r.effect_source_times(&ctx, &shape).unwrap().contains(&quarter));
+}
+
+#[test]
 fn only_coincident_opaque_solids_skip_sources_during_a_strict_export() {
     use crate::pipeline::MASKED_SOURCE_BUILDS;
     use effectcraft_raster::Pack;

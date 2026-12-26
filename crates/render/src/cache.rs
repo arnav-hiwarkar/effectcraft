@@ -1045,14 +1045,17 @@ pub(super) fn shutter_values(layer: &Layer) -> Option<impl Fn(&EvalCtx) -> u64 +
 /// A sufficient condition for identical shape/text keys across the shutter. Only
 /// transform keys may vary, and without effects they are applied after the source.
 pub(super) fn static_content(layer: &Layer) -> bool {
-    layer.effects().is_none_or(|g| g.children.is_empty())
-        && layer.masks().is_none_or(|g| g.children.is_empty())
-        && layer.props.children.iter().all(|node| match node {
-            Node::Group(g) if g.match_id == "transform" => !has_expression(g),
-            Node::Group(g) => !g.any_animated(),
-            Node::Prop(p) => !p.is_animated() && !p.has_expression(),
-        })
-        && !time_dependent(layer, false)
+    // Fixed masks and local blurs cannot add motion to fixed artwork.
+    // Composition-space effects also see the transform, so in this case
+    // require every property to be stationary, including placement.
+    if layer.effects().is_some_and(|g| !g.children.is_empty()) || layer.masks().is_some_and(|g| !g.children.is_empty()) {
+        return !layer.props.any_animated() && super::pipeline::local_blur_stack(layer) && !time_dependent(layer, false);
+    }
+    layer.props.children.iter().all(|node| match node {
+        Node::Group(g) if g.match_id == "transform" => !has_expression(g),
+        Node::Group(g) => !g.any_animated(),
+        Node::Prop(p) => !p.is_animated() && !p.has_expression(),
+    }) && !time_dependent(layer, false)
 }
 
 /// Time-based layer content: does any part of the source/effects read the clock directly
