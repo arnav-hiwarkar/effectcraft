@@ -381,7 +381,7 @@ fn h264_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes,
             cfg.bframes = 0;
             Preset::Speed
         }
-        H264Preset::Balanced => Preset::Balanced,
+        H264Preset::Balanced | H264Preset::Auto => Preset::Balanced,
         H264Preset::Quality => Preset::Quality,
     };
     if let Some(threads) = threads {
@@ -1462,19 +1462,23 @@ impl MovieEncoders {
     fn make<'a>(&self, job: &Cx<'a>, end: u64) -> Result<Box<dyn VideoEncoder + 'a>> {
         let Self { w, h, rate, codes, channels, keyint, even, threads, .. } = *self;
         let om = job.job.output;
+        let om = match job.h264_auto.get() {
+            Some(choice) => Cow::Owned(OutputModule { h264_preset: choice.preset, ..om.clone() }),
+            None => Cow::Borrowed(om),
+        };
         let fmt = om.format;
         if even {
             let make: even::Make<'_> = Box::new(move || -> Result<Box<dyn VideoEncoder + '_>> {
                 Ok(match fmt {
-                    OutputFormat::H264 => Box::new(H264::one_group(w, h, rate, om, codes, threads)?),
-                    _ => Box::new(crate::hevc_av1::Av1::new(w, h, rate, om, codes)?),
+                    OutputFormat::H264 => Box::new(H264::one_group(w, h, rate, &om, codes, threads)?),
+                    _ => Box::new(crate::hevc_av1::Av1::new(w, h, rate, &om, codes)?),
                 })
             });
             return Ok(Box::new(even::EvenGroups::new(make, keyint, end)?));
         }
         Ok(match fmt {
-            OutputFormat::H264 => Box::new(H264::new(w, h, rate, om, codes, threads)?),
-            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, om, codes, end, job.job.options.stop)?),
+            OutputFormat::H264 => Box::new(H264::new(w, h, rate, &om, codes, threads)?),
+            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, &om, codes, end, job.job.options.stop)?),
             OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::for_job(job, w, h, rate, codes)?),
             OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
             _ => Box::new(ProRes::new(w, h, om.effective_prores_profile(), channels, prores_colr(codes))),
@@ -1539,6 +1543,11 @@ async fn movie_attempt(
     let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, mut reuse, even, beside, limits, window } = setup;
     let MovieTracks { rate, brand, movie_ts, total, w, h, .. } = tracks;
     let using_external = external.is_some();
+    // A helper may still decline before its first submission. Wait for
+    // readmission so software sees its own worker limit, never the helper's.
+    if !using_external && fmt == OutputFormat::H264 && job.output.h264_preset == H264Preset::Auto {
+        job.h264_auto.get_or_init(|| crate::preset::decide(job, comp, (w, h), rate, total, limits.h264));
+    }
     let with_audio = tracks.audio.is_some();
     let workers = limits.mov;
     let encoders = MovieEncoders { w, h, rate, codes, channels, keyint, even, threads: limits.h264, gop_pool: limits.gop_pool };

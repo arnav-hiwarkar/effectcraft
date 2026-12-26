@@ -58,6 +58,7 @@ pub mod peak;
 mod pipeline;
 pub mod plan;
 mod png_cycle;
+mod preset;
 mod prior;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod qos;

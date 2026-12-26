@@ -532,6 +532,7 @@ pub(crate) struct Cx<'a> {
     sequence_overlap: std::sync::atomic::AtomicU64,
     pub(crate) matte_hits: std::sync::atomic::AtomicU64,
     pub png: std::sync::OnceLock<crate::sequence_encode::Png>,
+    pub h264_auto: std::sync::OnceLock<crate::preset::Decision>,
     pub vector_failure: std::sync::OnceLock<String>,
     /// [`Renderer::partial`]
     partial: std::sync::atomic::AtomicBool,
@@ -735,6 +736,7 @@ impl<'a> Cx<'a> {
             sequence_overlap: Default::default(),
             matte_hits: Default::default(),
             png: Default::default(),
+            h264_auto: Default::default(),
             vector_failure: Default::default(),
             partial: Default::default(),
             job,
@@ -849,6 +851,14 @@ impl<'a> Cx<'a> {
                 format!("{}, intermediate passthrough ({method})", self.job.output.prores_profile.label())
             } else {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
+                if let Some(choice) = self.h264_auto.get() {
+                    label.push_str(&choice.summary());
+                } else if self.output.format == OutputFormat::H264
+                    && self.output.h264_preset == crate::render_queue::H264Preset::Auto
+                    && matches!(self.hardware.get(), Some(Ok(_)))
+                {
+                    label.push_str(", Auto accepted the configured provider's settings");
+                }
                 if let Some(png @ crate::sequence_encode::Png::Level(_)) = self.png.get() {
                     label.push_str(&format!(", {}", png.description()));
                 }
