@@ -1244,6 +1244,16 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let samples = (span_end.to_units_floor(i64::from(sr)) - cursor).max(0) as u64;
     let with_audio = requested && samples > 0;
     let movie_ts = movie_clock(rate, with_audio.then_some(sr))?;
+    // Silent ProRes has no track edit. Keep the original MOV header clock
+    // when it represents the complete duration exactly. Sample timing always
+    // uses the native track clock, including for fractional frame rates.
+    let movie_ts = if fmt == OutputFormat::ProRes && !with_audio {
+        let default = WriterOptions::new(brand).movie_timescale;
+        let ticks = u128::from(total) * rate.den as u128 * u128::from(default);
+        if ticks.is_multiple_of(rate.num as u128) { default } else { movie_ts }
+    } else {
+        movie_ts
+    };
     let prepared = with_audio.then(|| prepare_audio(brand, job.output, samples, movie_ts)).transpose()?;
     let prores = (fmt == OutputFormat::ProRes).then_some(job.output.effective_prores_profile());
     let keyint = job.output.keyint(rate.as_f64());

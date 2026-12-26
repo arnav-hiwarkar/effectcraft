@@ -48,6 +48,25 @@ fn import(pool: &MediaPool, movie: &ProResIntermediate, path: &str) -> (Project,
 }
 
 #[test]
+fn fractional_proxy_duration_survives_the_movie_clock() {
+    let pool = MediaPool::new();
+    let output = proxy();
+    let settings = RenderSettings::default();
+    let (mut p, id) = crate::support::project(None);
+    let rate = FrameRate::FPS_29_97;
+    let comp = p.comp_mut(id).unwrap();
+    comp.frame_rate = rate;
+    comp.duration = rate.tick_of(7);
+    comp.work_area = (Tick::ZERO, comp.duration);
+    let source = job(&p, id, &pool, &settings, &output, "fractional.mov");
+    let clip = block_on(ProResIntermediate::render(source, 1 << 20, &mut |_| true)).unwrap();
+    let bytes = clip.bytes();
+    let mov = craft_media::isobmff::open(bytes.as_ref()).unwrap();
+    assert_eq!(mov.duration * rate.num as u64, 7 * rate.den as u64 * u64::from(mov.timescale));
+    assert_eq!(mov.tracks[0].tkhd_duration, mov.duration);
+}
+
+#[test]
 fn imported_proxy_keeps_every_sample_and_a_profile_change_reencodes() {
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("out.mov");
