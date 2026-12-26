@@ -711,11 +711,14 @@ async fn gif_export(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_
     let mut clock = 0.0f64;
     let mut emitted = 0u64;
     let batch = batch_size();
+    let whole = effectcraft_render::color::PxRect { x0: 0, y0: 0, x1: w, y1: h };
     let mut i = 0;
     while i < st.total {
         let end = (i + batch).min(st.total);
         let frames: Vec<std::result::Result<PreparedFrame, craft_gif::write::Error>> = job
-            .frames(comp, (i..end).collect(), |_, img| craft_gif::write::prepare_frame(w, h, job.pixels_with(&img, comp, job.output.channels, w, h, false), 10))
+            .frames(comp, (i..end).collect(), |_, img| {
+                craft_gif::write::prepare_frame(w, h, job.pixels_with(&img, comp, job.output.channels, whole, false), 10)
+            })
             .await;
         let t = Instant::now();
         let wrote = frames.into_iter().try_for_each(|frame| {

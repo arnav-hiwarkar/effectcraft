@@ -460,9 +460,10 @@ impl Image {
         }
         ([w, h], thumb.to_rgba8())
     }
-    /// [`Image::to_rgba8`] with the colour dithered ([`dither_u8`]); alpha is rounded.
-    pub fn to_rgba8_dithered(&self) -> Vec<u8> {
-        self.map_rgba8(|o, p, x, y| {
+    /// [`Image::to_rgba8`] with the colour dithered ([`dither_u8`]); alpha is rounded. `at`: where
+    /// in the frame the image's first pixel is (it may be a part of one).
+    pub fn to_rgba8_dithered(&self, at: [u32; 2]) -> Vec<u8> {
+        self.map_rgba8(at, |o, p, x, y| {
             let a = p[3].clamp(0.0, 1.0);
             let inv = if a > 0.0 { 1.0 / p[3] } else { 0.0 };
             for c in 0..3 {
@@ -475,9 +476,9 @@ impl Image {
     pub fn to_rgba8_over(&self, bg: [f32; 3]) -> Vec<u8> {
         self.packed(Pack::Over(bg))
     }
-    /// [`Image::to_rgba8_over`] with the colour dithered ([`dither_u8`]).
-    pub fn to_rgba8_over_dithered(&self, bg: [f32; 3]) -> Vec<u8> {
-        self.map_rgba8(|o, p, x, y| {
+    /// [`Image::to_rgba8_over`] with the colour dithered as in [`Image::to_rgba8_dithered`].
+    pub fn to_rgba8_over_dithered(&self, bg: [f32; 3], at: [u32; 2]) -> Vec<u8> {
+        self.map_rgba8(at, |o, p, x, y| {
             let k = 1.0 - p[3].clamp(0.0, 1.0);
             for c in 0..3 {
                 o[c] = dither_u8(p[c] + bg[c] * k, x, y);
@@ -492,13 +493,13 @@ impl Image {
         out.par_chunks_mut(w * 4).zip(self.data.par_chunks(w)).for_each(|(o, row)| to.write(row, o));
         out
     }
-    /// 8-bit RGBA with each pixel written by `f` (given its x and y), row-parallel.
-    fn map_rgba8(&self, f: impl Fn(&mut [u8; 4], &Px, u32, u32) + Sync) -> Vec<u8> {
+    /// 8-bit RGBA with each pixel written by `f` (given its x and y from `at` on), row-parallel.
+    fn map_rgba8(&self, [x0, y0]: [u32; 2], f: impl Fn(&mut [u8; 4], &Px, u32, u32) + Sync) -> Vec<u8> {
         let mut out = vec![0u8; self.data.len() * 4];
         let w = self.width.max(1) as usize;
         out.par_chunks_mut(w * 4).zip(self.data.par_chunks(w)).enumerate().for_each(|(y, (o, row))| {
             for (x, (o, p)) in o.as_chunks_mut::<4>().0.iter_mut().zip(row).enumerate() {
-                f(o, p, x as u32, y as u32);
+                f(o, p, x0 + x as u32, y0 + y as u32);
             }
         });
         out
@@ -691,8 +692,8 @@ mod tests {
     fn dithered_conversions_match_the_plain_ones_on_exact_codes() {
         let src: Vec<u8> = vec![255, 128, 0, 255, 10, 20, 30, 255, 0, 0, 0, 255, 1, 2, 3, 255];
         let img = Image::from_rgba8(2, 2, &src);
-        assert_eq!(img.to_rgba8_dithered(), img.to_rgba8());
-        assert_eq!(img.to_rgba8_over_dithered([0.0; 3]), img.to_rgba8_over([0.0; 3]));
+        assert_eq!(img.to_rgba8_dithered([0; 2]), img.to_rgba8());
+        assert_eq!(img.to_rgba8_over_dithered([0.0; 3], [0; 2]), img.to_rgba8_over([0.0; 3]));
     }
 
     #[test]
