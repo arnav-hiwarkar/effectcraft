@@ -1,0 +1,549 @@
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:11:1
+   |
+11 | repository = "https://github.com/storytold/effectcraft"
+   | ^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 1 warning
+    Updating crates.io index
+    Updating crates.io index
+warning: patch `craft-affinity v0.1.0 (/tmp/lib/crates/affinity)` was not used in the crate graph
+warning: patch `craft-affinity-fuzz v0.0.0 (/tmp/lib/crates/affinity/fuzz)` was not used in the crate graph
+warning: patch `craft-ai v0.1.0 (/tmp/lib/crates/ai)` was not used in the crate graph
+warning: patch `craft-ai-core v0.1.0 (/tmp/lib/crates/ai-core)` was not used in the crate graph
+warning: patch `craft-android-res v0.1.0 (/tmp/lib/crates/android-res)` was not used in the crate graph
+warning: patch `craft-anicraft-format v0.1.0 (/tmp/lib/crates/anicraft-format)` was not used in the crate graph
+warning: patch `craft-asr v0.1.0 (/tmp/lib/crates/asr)` was not used in the crate graph
+warning: patch `craft-assuan v0.1.0 (/tmp/lib/crates/assuan)` was not used in the crate graph
+warning: patch `craft-audio-dsp v0.1.0 (/tmp/lib/crates/audio-dsp)` was not used in the crate graph
+warning: patch `craft-avid-media-composer v0.1.0 (/tmp/lib/crates/avid-media-composer)` was not used in the crate graph
+warning: patch `craft-ber v0.1.0 (/tmp/lib/crates/ber)` was not used in the crate graph
+warning: patch `craft-browse v0.1.0 (/tmp/lib/crates/browse)` was not used in the crate graph
+warning: patch `craft-captions v0.1.0 (/tmp/lib/crates/captions)` was not used in the crate graph
+warning: patch `craft-cdr v0.1.0 (/tmp/lib/crates/cdr)` was not used in the crate graph
+warning: patch `craft-cloud v0.1.0 (/tmp/lib/crates/cloud)` was not used in the crate graph
+warning: patch `craft-cloud-local v0.1.0 (/tmp/lib/crates/cloud-local)` was not used in the crate graph
+warning: patch `craft-color-ui v0.1.0 (/tmp/lib/crates/color-ui)` was not used in the crate graph
+warning: patch `craft-crop-geom v0.1.0 (/tmp/lib/crates/crop-geom)` was not used in the crate graph
+warning: patch `craft-crs v0.1.0 (/tmp/lib/crates/crs)` was not used in the crate graph
+warning: patch `craft-crw v0.1.0 (/tmp/lib/crates/crw)` was not used in the crate graph
+warning: patch `craft-csv v0.1.0 (/tmp/lib/crates/csv)` was not used in the crate graph
+warning: patch `craft-dav v0.1.0 (/tmp/lib/crates/dav)` was not used in the crate graph
+warning: patch `craft-deckcraft-format v0.1.0 (/tmp/lib/crates/deckcraft-format)` was not used in the crate graph
+warning: patch `craft-design-lint v0.1.0 (/tmp/lib/crates/design-lint)` was not used in the crate graph
+warning: patch `craft-designcraft-format v0.1.0 (/tmp/lib/crates/designcraft-format)` was not used in the crate graph
+warning: patch `craft-develop v0.1.0 (/tmp/lib/crates/develop)` was not used in the crate graph
+warning: patch `craft-develop-model v0.1.0 (/tmp/lib/crates/develop-model)` was not used in the crate graph
+warning: patch `craft-dex v0.1.0 (/tmp/lib/crates/dex)` was not used in the crate graph
+warning: patch `craft-dialogs v0.1.0 (/tmp/lib/crates/dialogs)` was not used in the crate graph
+warning: patch `craft-doc-binary v0.1.0 (/tmp/lib/crates/doc-binary)` was not used in the crate graph
+warning: patch `craft-document-bundle v0.1.0 (/tmp/lib/crates/document-bundle)` was not used in the crate graph
+warning: patch `craft-docx v0.1.0 (/tmp/lib/crates/docx)` was not used in the crate graph
+warning: patch `craft-draw v0.1.0 (/tmp/lib/crates/draw)` was not used in the crate graph
+warning: patch `craft-drawingml v0.1.0 (/tmp/lib/crates/drawingml)` was not used in the crate graph
+warning: patch `craft-dwg v0.1.0 (/tmp/lib/crates/dwg)` was not used in the crate graph
+warning: patch `craft-dxf v0.1.0 (/tmp/lib/crates/dxf)` was not used in the crate graph
+warning: patch `craft-ease v0.1.0 (/tmp/lib/crates/ease)` was not used in the crate graph
+warning: patch `craft-elf v0.1.0 (/tmp/lib/crates/elf)` was not used in the crate graph
+warning: patch `craft-embroidery v0.1.0 (/tmp/lib/crates/embroidery)` was not used in the crate graph
+warning: patch `craft-epub v0.1.0 (/tmp/lib/crates/epub)` was not used in the crate graph
+warning: patch `craft-esign v0.1.0 (/tmp/lib/crates/esign)` was not used in the crate graph
+warning: patch `craft-evm v0.1.0 (/tmp/lib/crates/evm)` was not used in the crate graph
+warning: patch `craft-ews v0.1.0 (/tmp/lib/crates/ews)` was not used in the crate graph
+warning: patch `craft-fcproj-format v0.1.0 (/tmp/lib/crates/fcproj-format)` was not used in the crate graph
+warning: patch `craft-fig v0.1.0 (/tmp/lib/crates/fig)` was not used in the crate graph
+warning: patch `craft-figcraft-format v0.1.0 (/tmp/lib/crates/figcraft-format)` was not used in the crate graph
+warning: patch `craft-figma-rest v0.1.0 (/tmp/lib/crates/figma-rest)` was not used in the crate graph
+warning: patch `craft-file-formats v0.1.0 (/tmp/lib/crates/file-formats)` was not used in the crate graph
+warning: patch `craft-file-import v0.1.0 (/tmp/lib/crates/file-import)` was not used in the crate graph
+warning: patch `craft-flow v0.1.0 (/tmp/lib/crates/flow)` was not used in the crate graph
+warning: patch `craft-font-features v0.1.0 (/tmp/lib/crates/font-features)` was not used in the crate graph
+warning: patch `craft-font-manager v0.1.0 (/tmp/lib/crates/font-manager)` was not used in the crate graph
+warning: patch `craft-font-os-windows v0.1.0 (/tmp/lib/crates/font-os-windows)` was not used in the crate graph
+warning: patch `craft-font-store v0.1.0 (/tmp/lib/crates/font-store)` was not used in the crate graph
+warning: patch `craft-font-subset v0.1.0 (/tmp/lib/crates/font-subset)` was not used in the crate graph
+warning: patch `craft-fonts-build-consumer v0.1.0 (/tmp/lib/crates/fonts-build/tests/consumer)` was not used in the crate graph
+warning: patch `craft-format v0.1.0 (/tmp/lib/crates/format)` was not used in the crate graph
+warning: patch `craft-gainmap v0.1.0 (/tmp/lib/crates/gainmap)` was not used in the crate graph
+warning: patch `craft-gcode v0.1.0 (/tmp/lib/crates/gcode)` was not used in the crate graph
+warning: patch `craft-gpu v0.1.0 (/tmp/lib/crates/gpu)` was not used in the crate graph
+warning: patch `craft-gpu-device v0.1.0 (/tmp/lib/crates/gpu-device)` was not used in the crate graph
+warning: patch `craft-gpu-null v0.1.0 (/tmp/lib/crates/gpu-null)` was not used in the crate graph
+warning: patch `craft-gpu-providers v0.1.0 (/tmp/lib/crates/gpu-providers)` was not used in the crate graph
+warning: patch `craft-gpu-wgpu v0.1.0 (/tmp/lib/crates/gpu-wgpu)` was not used in the crate graph
+warning: patch `craft-gpu-yuv v0.1.0 (/tmp/lib/crates/gpu-yuv)` was not used in the crate graph
+warning: patch `craft-gridcraft-format v0.1.0 (/tmp/lib/crates/gridcraft-format)` was not used in the crate graph
+warning: patch `craft-gzip v0.1.0 (/tmp/lib/crates/gzip)` was not used in the crate graph
+warning: patch `craft-har v0.1.0 (/tmp/lib/crates/har)` was not used in the crate graph
+warning: patch `craft-heif v0.1.0 (/tmp/lib/crates/heif)` was not used in the crate graph
+warning: patch `craft-html v0.1.0 (/tmp/lib/crates/html)` was not used in the crate graph
+warning: patch `craft-http-url v0.1.0 (/tmp/lib/crates/http-url)` was not used in the crate graph
+warning: patch `craft-i18n-build v0.1.0 (/tmp/lib/crates/i18n-build)` was not used in the crate graph
+warning: patch `craft-i18n-build-consumer v0.1.0 (/tmp/lib/crates/i18n-build/tests/consumer)` was not used in the crate graph
+warning: patch `craft-ical v0.1.0 (/tmp/lib/crates/ical)` was not used in the crate graph
+warning: patch `craft-idml v0.1.0 (/tmp/lib/crates/idml)` was not used in the crate graph
+warning: patch `craft-image-codecs-fuzz v0.0.0 (/tmp/lib/crates/image-codecs/fuzz)` was not used in the crate graph
+warning: patch `craft-imaging v0.1.0 (/tmp/lib/crates/imaging)` was not used in the crate graph
+warning: patch `craft-indd v0.1.0 (/tmp/lib/crates/indd)` was not used in the crate graph
+warning: patch `craft-ipc v0.1.0 (/tmp/lib/crates/ipc)` was not used in the crate graph
+warning: patch `craft-ipp v0.1.0 (/tmp/lib/crates/ipp)` was not used in the crate graph
+warning: patch `craft-java-class v0.1.0 (/tmp/lib/crates/java-class)` was not used in the crate graph
+warning: patch `craft-jmap v0.1.0 (/tmp/lib/crates/jmap)` was not used in the crate graph
+warning: patch `craft-jpeg-fuzz v0.0.0 (/tmp/lib/crates/jpeg/fuzz)` was not used in the crate graph
+warning: patch `craft-jsonc v0.1.0 (/tmp/lib/crates/jsonc)` was not used in the crate graph
+warning: patch `craft-jxl v0.1.0 (/tmp/lib/crates/jxl)` was not used in the crate graph
+warning: patch `craft-kiwi v0.1.0 (/tmp/lib/crates/kiwi)` was not used in the crate graph
+warning: patch `craft-kra v0.1.0 (/tmp/lib/crates/kra)` was not used in the crate graph
+warning: patch `craft-latex v0.1.0 (/tmp/lib/crates/latex)` was not used in the crate graph
+warning: patch `craft-layers v0.1.0 (/tmp/lib/crates/layers)` was not used in the crate graph
+warning: patch `craft-macho v0.1.0 (/tmp/lib/crates/macho)` was not used in the crate graph
+warning: patch `craft-markdown v0.1.0 (/tmp/lib/crates/markdown)` was not used in the crate graph
+warning: patch `craft-material-graph v0.1.0 (/tmp/lib/crates/material-graph)` was not used in the crate graph
+warning: patch `craft-materialx v0.1.0 (/tmp/lib/crates/materialx)` was not used in the crate graph
+warning: patch `craft-math v0.1.0 (/tmp/lib/crates/math)` was not used in the crate graph
+warning: patch `craft-mcmat v0.1.0 (/tmp/lib/crates/mcmat)` was not used in the crate graph
+warning: patch `craft-mcp v0.1.0 (/tmp/lib/crates/mcp)` was not used in the crate graph
+warning: patch `craft-mcp-server v0.1.0 (/tmp/lib/crates/mcp-server)` was not used in the crate graph
+warning: patch `craft-media-catalog v0.1.0 (/tmp/lib/crates/media-catalog)` was not used in the crate graph
+warning: patch `craft-media-testkit v0.1.0 (/tmp/lib/crates/media-testkit)` was not used in the crate graph
+warning: patch `craft-menu v0.1.0 (/tmp/lib/crates/menu)` was not used in the crate graph
+warning: patch `craft-mesh-ops v0.1.0 (/tmp/lib/crates/mesh-ops)` was not used in the crate graph
+warning: patch `craft-metafile v0.1.0 (/tmp/lib/crates/metafile)` was not used in the crate graph
+warning: patch `craft-midi v0.1.0 (/tmp/lib/crates/midi)` was not used in the crate graph
+warning: patch `craft-naming v0.1.0 (/tmp/lib/crates/naming)` was not used in the crate graph
+warning: patch `craft-nest v0.1.0 (/tmp/lib/crates/nest)` was not used in the crate graph
+warning: patch `craft-odf v0.1.0 (/tmp/lib/crates/odf)` was not used in the crate graph
+warning: patch `craft-ods v0.1.0 (/tmp/lib/crates/ods)` was not used in the crate graph
+warning: patch `craft-offcrypto v0.1.0 (/tmp/lib/crates/offcrypto)` was not used in the crate graph
+warning: patch `craft-opc v0.1.0 (/tmp/lib/crates/opc)` was not used in the crate graph
+warning: patch `craft-openpgp v0.1.0 (/tmp/lib/crates/openpgp)` was not used in the crate graph
+warning: patch `craft-ora v0.1.0 (/tmp/lib/crates/ora)` was not used in the crate graph
+warning: patch `craft-pages v0.1.0 (/tmp/lib/crates/pages)` was not used in the crate graph
+warning: patch `craft-palette v0.1.0 (/tmp/lib/crates/palette)` was not used in the crate graph
+warning: patch `craft-pbr v0.1.0 (/tmp/lib/crates/pbr)` was not used in the crate graph
+warning: patch `craft-pcap v0.1.0 (/tmp/lib/crates/pcap)` was not used in the crate graph
+warning: patch `craft-pcraft-bundle v0.1.0 (/tmp/lib/crates/pcraft-bundle)` was not used in the crate graph
+warning: patch `craft-pdf-fuzz v0.0.0 (/tmp/lib/crates/pdf/fuzz)` was not used in the crate graph
+warning: patch `craft-pdf-read-only-contract v0.0.0 (/tmp/lib/crates/pdf/read-only-contract)` was not used in the crate graph
+warning: patch `craft-pdn v0.1.0 (/tmp/lib/crates/pdn)` was not used in the crate graph
+warning: patch `craft-pe v0.1.0 (/tmp/lib/crates/pe)` was not used in the crate graph
+warning: patch `craft-penpot v0.1.0 (/tmp/lib/crates/penpot)` was not used in the crate graph
+warning: patch `craft-pkcs7 v0.1.0 (/tmp/lib/crates/pkcs7)` was not used in the crate graph
+warning: patch `craft-plate-test v0.1.0 (/tmp/lib/crates/plate-test)` was not used in the crate graph
+warning: patch `craft-plist v0.1.0 (/tmp/lib/crates/plist)` was not used in the crate graph
+warning: patch `craft-plotter v0.1.0 (/tmp/lib/crates/plotter)` was not used in the crate graph
+warning: patch `craft-ppt-binary v0.1.0 (/tmp/lib/crates/ppt-binary)` was not used in the crate graph
+warning: patch `craft-pptx v0.1.0 (/tmp/lib/crates/pptx)` was not used in the crate graph
+warning: patch `craft-prc v0.1.0 (/tmp/lib/crates/prc)` was not used in the crate graph
+warning: patch `craft-prepress v0.1.0 (/tmp/lib/crates/prepress)` was not used in the crate graph
+warning: patch `craft-press-print v0.1.0 (/tmp/lib/crates/press-print)` was not used in the crate graph
+warning: patch `craft-print v0.1.0 (/tmp/lib/crates/print)` was not used in the crate graph
+warning: patch `craft-proof v0.1.0 (/tmp/lib/crates/proof)` was not used in the crate graph
+warning: patch `craft-proto v0.1.0 (/tmp/lib/crates/proto)` was not used in the crate graph
+warning: patch `craft-psd-fuzz v0.0.0 (/tmp/lib/crates/psd/fuzz)` was not used in the crate graph
+warning: patch `craft-pst v0.1.0 (/tmp/lib/crates/pst)` was not used in the crate graph
+warning: patch `craft-raster-codecs v0.1.0 (/tmp/lib/crates/raster-codecs)` was not used in the crate graph
+warning: patch `craft-raster3d v0.1.0 (/tmp/lib/crates/raster3d)` was not used in the crate graph
+warning: patch `craft-render-parity v0.1.0 (/tmp/lib/crates/render-parity)` was not used in the crate graph
+warning: patch `craft-review v0.1.0 (/tmp/lib/crates/review)` was not used in the crate graph
+warning: patch `craft-rtf v0.1.0 (/tmp/lib/crates/rtf)` was not used in the crate graph
+warning: patch `craft-sbs v0.1.0 (/tmp/lib/crates/sbs)` was not used in the crate graph
+warning: patch `craft-scopes v0.1.0 (/tmp/lib/crates/scopes)` was not used in the crate graph
+warning: patch `craft-score v0.1.0 (/tmp/lib/crates/score)` was not used in the crate graph
+warning: patch `craft-scraft-format v0.1.0 (/tmp/lib/crates/scraft-format)` was not used in the crate graph
+warning: patch `craft-sf2 v0.1.0 (/tmp/lib/crates/sf2)` was not used in the crate graph
+warning: patch `craft-shared-vec v0.1.0 (/tmp/lib/crates/shared-vec)` was not used in the crate graph
+warning: patch `craft-sheet v0.1.0 (/tmp/lib/crates/sheet)` was not used in the crate graph
+warning: patch `craft-shx v0.1.0 (/tmp/lib/crates/shx)` was not used in the crate graph
+warning: patch `craft-silhouette-studio v0.1.0 (/tmp/lib/crates/silhouette-studio)` was not used in the crate graph
+warning: patch `craft-sketch v0.1.0 (/tmp/lib/crates/sketch)` was not used in the crate graph
+warning: patch `craft-smime v0.1.0 (/tmp/lib/crates/smime)` was not used in the crate graph
+warning: patch `craft-snappy v0.1.0 (/tmp/lib/crates/snappy)` was not used in the crate graph
+warning: patch `craft-sourcemap v0.1.0 (/tmp/lib/crates/sourcemap)` was not used in the crate graph
+warning: patch `craft-sqlite v0.1.0 (/tmp/lib/crates/sqlite)` was not used in the crate graph
+warning: patch `craft-ssip v0.1.0 (/tmp/lib/crates/ssip)` was not used in the crate graph
+warning: patch `craft-stencilcraft-document v0.1.0 (/tmp/lib/crates/stencilcraft-document)` was not used in the crate graph
+warning: patch `craft-stencilcraft-format v0.1.0 (/tmp/lib/crates/stencilcraft-format)` was not used in the crate graph
+warning: patch `craft-stream-codecs v0.1.0 (/tmp/lib/crates/stream-codecs)` was not used in the crate graph
+warning: patch `craft-suite-account v0.1.0 (/tmp/lib/crates/suite-account)` was not used in the crate graph
+warning: patch `craft-svg-paths v0.1.0 (/tmp/lib/crates/svg-paths)` was not used in the crate graph
+warning: patch `craft-table v0.1.0 (/tmp/lib/crates/table)` was not used in the crate graph
+warning: patch `craft-tablet v0.1.0 (/tmp/lib/crates/tablet)` was not used in the crate graph
+warning: patch `craft-tar v0.1.0 (/tmp/lib/crates/tar)` was not used in the crate graph
+warning: patch `craft-tcraft v0.1.0 (/tmp/lib/crates/tcraft)` was not used in the crate graph
+warning: patch `craft-testkit v0.1.0 (/tmp/lib/crates/testkit)` was not used in the crate graph
+warning: patch `craft-text v0.1.0 (/tmp/lib/crates/text)` was not used in the crate graph
+warning: patch `craft-theme-editor v0.1.0 (/tmp/lib/crates/theme-editor)` was not used in the crate graph
+warning: patch `craft-theme-store v0.1.0 (/tmp/lib/crates/theme-store)` was not used in the crate graph
+warning: patch `craft-trace v0.1.0 (/tmp/lib/crates/trace)` was not used in the crate graph
+warning: patch `craft-ui-bench v0.1.0 (/tmp/lib/crates/ui-bench)` was not used in the crate graph
+warning: patch `craft-ui-gallery v0.1.0 (/tmp/lib/crates/ui-gallery)` was not used in the crate graph
+warning: patch `craft-ui-test-kit v0.1.0 (/tmp/lib/crates/ui-test-kit)` was not used in the crate graph
+warning: patch `craft-usd v0.1.0 (/tmp/lib/crates/usd)` was not used in the crate graph
+warning: patch `craft-vcard v0.1.0 (/tmp/lib/crates/vcard)` was not used in the crate graph
+warning: patch `craft-vectordrawable v0.1.0 (/tmp/lib/crates/vectordrawable)` was not used in the crate graph
+warning: patch `craft-wasm v0.1.0 (/tmp/lib/crates/wasm)` was not used in the crate graph
+warning: patch `craft-web-api v0.1.0 (/tmp/lib/crates/web-api)` was not used in the crate graph
+warning: patch `craft-web-host v0.1.0 (/tmp/lib/crates/web-host)` was not used in the crate graph
+warning: patch `craft-wordmodel v0.1.0 (/tmp/lib/crates/wordmodel)` was not used in the crate graph
+warning: patch `craft-xcf v0.1.0 (/tmp/lib/crates/xcf)` was not used in the crate graph
+warning: patch `craft-xfa v0.1.0 (/tmp/lib/crates/xfa)` was not used in the crate graph
+warning: patch `craft-xfdf v0.1.0 (/tmp/lib/crates/xfdf)` was not used in the crate graph
+warning: patch `craft-xfl v0.1.0 (/tmp/lib/crates/xfl)` was not used in the crate graph
+warning: patch `craft-xls v0.1.0 (/tmp/lib/crates/xls)` was not used in the crate graph
+warning: patch `craft-xlsx v0.1.0 (/tmp/lib/crates/xlsx)` was not used in the crate graph
+warning: patch `craft-xtask v0.1.0 (/tmp/lib/crates/xtask)` was not used in the crate graph
+help: Check that the patched package version and available features are compatible
+      with the dependency requirements. If the patch has a different version from
+      what is locked in the Cargo.lock file, run `cargo update` to use the new
+      version. This may also occur with an optional dependency that is not enabled.
+     Locking 81 packages to highest Rust 1.95 compatible versions
+      Adding craft-aaf v0.1.0 (/tmp/lib/crates/aaf)
+      Adding craft-aep v0.1.0 (/tmp/lib/crates/aep)
+      Adding craft-appkit v0.1.0 (/tmp/lib/crates/appkit)
+      Adding craft-atomic v0.1.0 (/tmp/lib/crates/atomic)
+      Adding craft-audio v0.1.0 (/tmp/lib/crates/audio)
+      Adding craft-automation v0.1.0 (/tmp/lib/crates/automation)
+      Adding craft-behavior v0.1.0 (/tmp/lib/crates/behavior)
+      Adding craft-cfb v0.1.0 (/tmp/lib/crates/cfb)
+      Adding craft-cloud-ui v0.1.0 (/tmp/lib/crates/cloud-ui)
+      Adding craft-cms v0.1.0 (/tmp/lib/crates/cms)
+      Adding craft-codepage v0.1.0 (/tmp/lib/crates/codepage)
+      Adding craft-color v0.1.0 (/tmp/lib/crates/color)
+      Adding craft-color-transform v0.1.0 (/tmp/lib/crates/color-transform)
+      Adding craft-control v0.1.0 (/tmp/lib/crates/control)
+      Adding craft-control-protocol v0.1.0 (/tmp/lib/crates/control-protocol)
+      Adding craft-dds v0.1.0 (/tmp/lib/crates/dds)
+      Adding craft-doc v0.1.0 (/tmp/lib/crates/doc)
+      Adding craft-docpath v0.1.0 (/tmp/lib/crates/docpath)
+      Adding craft-dpx v0.1.0 (/tmp/lib/crates/dpx)
+      Adding craft-ecproj-format v0.1.0 (/tmp/lib/crates/ecproj-format)
+      Adding craft-eps v0.1.0 (/tmp/lib/crates/eps)
+      Adding craft-exr v0.1.0 (/tmp/lib/crates/exr)
+      Adding craft-flags v0.1.0 (/tmp/lib/crates/flags)
+      Adding craft-font-catalog v0.1.0 (/tmp/lib/crates/font-catalog)
+      Adding craft-fonts-build v0.1.0 (/tmp/lib/crates/fonts-build)
+      Adding craft-frame v0.1.0 (/tmp/lib/crates/frame)
+      Adding craft-geom v0.1.0 (/tmp/lib/crates/geom)
+      Adding craft-gif v0.1.0 (/tmp/lib/crates/gif)
+      Adding craft-hdr v0.1.0 (/tmp/lib/crates/hdr)
+      Adding craft-host v0.1.0 (/tmp/lib/crates/host)
+      Adding craft-i18n v0.1.0 (/tmp/lib/crates/i18n)
+      Adding craft-image-codecs v0.1.0 (/tmp/lib/crates/image-codecs)
+      Adding craft-jpeg v0.1.0 (/tmp/lib/crates/jpeg)
+      Adding craft-jsonrpc v0.1.0 (/tmp/lib/crates/jsonrpc)
+      Adding craft-keymap v0.1.0 (/tmp/lib/crates/keymap)
+      Adding craft-lottie v0.1.0 (/tmp/lib/crates/lottie)
+      Adding craft-media v0.1.0 (/tmp/lib/crates/media)
+      Adding craft-media-source v0.1.0 (/tmp/lib/crates/media-source)
+      Adding craft-mesh v0.1.0 (/tmp/lib/crates/mesh)
+      Adding craft-metadata v0.1.0 (/tmp/lib/crates/metadata)
+      Adding craft-mime v0.1.0 (/tmp/lib/crates/mime)
+      Adding craft-nightly v0.1.0 (/tmp/lib/crates/nightly)
+      Adding craft-pathops v0.1.0 (/tmp/lib/crates/pathops)
+      Adding craft-pcraft-format v0.1.0 (/tmp/lib/crates/pcraft-format)
+      Adding craft-pdf v0.1.0 (/tmp/lib/crates/pdf)
+      Adding craft-platform v0.1.0 (/tmp/lib/crates/platform)
+      Adding craft-png v0.1.0 (/tmp/lib/crates/png)
+      Adding craft-preview-policy v0.1.0 (/tmp/lib/crates/preview-policy)
+      Adding craft-prproj v0.1.0 (/tmp/lib/crates/prproj)
+      Adding craft-ps v0.1.0 (/tmp/lib/crates/ps)
+      Adding craft-psd v0.1.0 (/tmp/lib/crates/psd)
+      Adding craft-quit v0.1.0 (/tmp/lib/crates/quit)
+      Adding craft-raw v0.1.0 (/tmp/lib/crates/raw)
+      Adding craft-settings v0.1.0 (/tmp/lib/crates/settings)
+      Adding craft-sniff v0.1.0 (/tmp/lib/crates/sniff)
+      Adding craft-svg v0.1.0 (/tmp/lib/crates/svg)
+      Adding craft-texture v0.1.0 (/tmp/lib/crates/texture)
+      Adding craft-tga v0.1.0 (/tmp/lib/crates/tga)
+      Adding craft-theme v0.1.0 (/tmp/lib/crates/theme)
+      Adding craft-tiff v0.1.0 (/tmp/lib/crates/tiff)
+      Adding craft-time v0.1.0 (/tmp/lib/crates/time)
+      Adding craft-timeline v0.1.0 (/tmp/lib/crates/timeline)
+      Adding craft-tracked v0.1.0 (/tmp/lib/crates/tracked)
+      Adding craft-ui v0.1.0 (/tmp/lib/crates/ui)
+      Adding craft-ui-canvas v0.1.0 (/tmp/lib/crates/ui-canvas)
+      Adding craft-ui-contract v0.1.0 (/tmp/lib/crates/ui-contract)
+      Adding craft-ui-macros v0.1.0 (/tmp/lib/crates/ui-macros)
+      Adding craft-ui-panels v0.1.0 (/tmp/lib/crates/ui-panels)
+      Adding craft-ui-patterns v0.1.0 (/tmp/lib/crates/ui-patterns)
+      Adding craft-ui-shell v0.1.0 (/tmp/lib/crates/ui-shell)
+      Adding craft-ui-widgets v0.1.0 (/tmp/lib/crates/ui-widgets)
+      Adding craft-update v0.1.0 (/tmp/lib/crates/update)
+      Adding craft-vectorcraft-format v0.1.0 (/tmp/lib/crates/vectorcraft-format)
+      Adding craft-video v0.1.0 (/tmp/lib/crates/video)
+      Adding craft-wayland v0.1.0 (/tmp/lib/crates/wayland)
+      Adding craft-webp v0.1.0 (/tmp/lib/crates/webp)
+      Adding craft-win32 v0.1.0 (/tmp/lib/crates/win32)
+      Adding craft-window v0.1.0 (/tmp/lib/crates/window)
+      Adding craft-xml v0.1.0 (/tmp/lib/crates/xml)
+      Adding craft-y4m v0.1.0 (/tmp/lib/crates/y4m)
+      Adding craft-zip v0.1.0 (/tmp/lib/crates/zip)
+warning: profile package spec `filmcraft-av1` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+warning: profile package spec `filmcraft-dnx` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-dng`
+warning: profile package spec `filmcraft-h264` in profile `dev` did not match any packages
+warning: profile package spec `filmcraft-hevc` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-geom`
+warning: profile package spec `filmcraft-vp9` in profile `dev` did not match any packages
+
+help: a package with a similar name exists: `filmcraft-cfb`
+    Checking serde_core v1.0.229
+    Checking cfg-if v1.0.5
+    Checking bytemuck v1.25.2
+    Checking num-traits v0.2.19
+    Checking thiserror v2.0.21
+    Checking bitflags v2.13.2
+    Checking crossbeam-utils v0.8.23
+    Checking log v0.4.34
+    Checking num-complex v0.4.6
+    Checking simd-adler32 v0.3.10
+    Checking adler2 v2.0.1
+    Checking memchr v2.8.3
+    Checking crossbeam-epoch v0.9.21
+    Checking miniz_oxide v0.9.1
+    Checking crossbeam-deque v0.8.8
+    Checking rayon-core v1.13.0
+    Checking crc32fast v1.5.2
+    Checking zlib-rs v0.6.8
+    Checking serde v1.0.229
+    Checking either v1.18.0
+    Checking lazy_static v1.5.1
+    Checking typenum v1.20.1
+    Checking rayon v1.12.0
+    Checking smallvec v1.16.2
+    Checking arrayvec v0.7.8
+    Checking generic-array v0.14.7
+    Checking itoa v1.0.18
+    Checking zerocopy v0.8.59
+    Checking flate2 v1.1.10
+    Checking crypto-common v0.1.7
+    Checking block-buffer v0.10.4
+   Compiling serde_json v1.0.154
+    Checking digest v0.10.7
+    Checking zmij v1.0.23
+   Compiling paste v1.0.15
+   Compiling libm v0.2.16
+    Checking half v2.7.1
+    Checking craft-color v0.1.0 (/tmp/lib/crates/color)
+    Checking miniz_oxide v0.8.9
+   Compiling pulp v0.22.3
+    Checking md-5 v0.10.6
+    Checking raw-cpuid v11.6.0
+    Checking reborrow v0.5.5
+    Checking core_detect v1.0.0
+    Checking pulp-wasm-simd-flag v0.1.1
+    Checking craft-cms v0.1.0 (/tmp/lib/crates/cms)
+    Checking zune-inflate v0.2.54
+    Checking simdutf8 v0.1.5
+    Checking lebe v0.5.3
+    Checking rand_core v0.10.1
+    Checking bit_field v0.10.3
+    Checking scopeguard v1.2.0
+    Checking encoding_rs v0.8.42
+    Checking symphonia-core v0.6.1
+    Checking libc v0.2.189
+    Checking craft-time v0.1.0 (/tmp/lib/crates/time)
+    Checking craft-color-transform v0.1.0 (/tmp/lib/crates/color-transform)
+    Checking chrono v0.4.45
+    Checking weezl v0.1.12
+    Checking once_cell v1.21.4
+    Checking getrandom v0.4.3
+    Checking zune-core v0.5.3
+    Checking regex-lite v0.1.9
+    Checking zune-jpeg v0.5.15
+    Checking quick-error v2.0.1
+    Checking craft-media v0.1.0 (/tmp/lib/crates/media)
+    Checking symphonia-metadata v0.6.1
+    Checking fax v0.2.7
+    Checking tiff v0.11.3
+    Checking exr v1.74.2
+    Checking effectcraft-geom v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/geom)
+    Checking symphonia-common v0.6.1
+    Checking effectcraft-color v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/color)
+    Checking polycool v0.4.0
+   Compiling rustix v1.1.6
+    Checking bitflags v1.3.2
+    Checking symphonia-core v0.5.5
+    Checking kurbo v0.13.1
+    Checking fdeflate v0.3.7
+    Checking pxfm v0.1.30
+    Checking craft-exr v0.1.0 (/tmp/lib/crates/exr)
+    Checking color_quant v1.1.0
+    Checking linux-raw-sys v0.12.1
+    Checking byteorder-lite v0.1.0
+    Checking image-webp v0.2.4
+    Checking gif v0.14.2
+    Checking png v0.18.1
+    Checking qoi v0.4.1
+    Checking font-types v0.12.5
+    Checking moxcms v0.8.1
+    Checking rustc-hash v2.1.3
+    Checking fastrand v2.5.0
+    Checking effectcraft-keyframe v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/keyframe)
+    Checking craft-ecproj-format v0.1.0 (/tmp/lib/crates/ecproj-format)
+    Checking quick-xml v0.41.0
+    Checking tempfile v3.27.0
+    Checking cpufeatures v0.2.17
+    Checking web-time v1.1.0
+    Checking sha2 v0.10.9
+    Checking effectcraft-raster v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/raster)
+    Checking linesweeper v0.5.0 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking symphonia-metadata v0.5.5
+    Checking unicode-bidi v0.3.18
+    Checking equivalent v1.0.2
+    Checking rawpointer v0.2.1
+    Checking hashbrown v0.17.1
+    Checking strict-num v0.1.1
+    Checking extended v0.1.0
+    Checking cpufeatures v0.3.1
+    Checking arrayref v0.3.9
+    Checking tiny-skia-path v0.12.0
+    Checking matrixmultiply v0.3.11
+    Checking indexmap v2.14.2
+    Checking zeroize v1.9.1
+    Checking craft-xml v0.1.0 (/tmp/lib/crates/xml)
+    Checking constant_time_eq v0.6.2
+    Checking read-fonts v0.41.0
+    Checking num-integer v0.1.47
+    Checking image v0.25.10
+    Checking craft-codepage v0.1.0 (/tmp/lib/crates/codepage)
+    Checking typed-path v0.13.0
+   Compiling find-msvc-tools v0.1.14
+   Compiling shlex v2.0.1
+   Compiling cc v1.5.1
+    Checking zip v9.9.0
+    Checking ndarray v0.17.2
+    Checking tiny-skia v0.12.0
+    Checking effectcraft-path v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/path)
+    Checking craft-zip v0.1.0 (/tmp/lib/crates/zip)
+    Checking craft-mime v0.1.0 (/tmp/lib/crates/mime)
+    Checking symphonia-format-riff v0.6.1
+    Checking symphonia-utils-xiph v0.5.5
+    Checking effectcraft-segment v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/segment)
+    Checking effectcraft-project v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/project)
+    Checking symphonia-codec-vorbis v0.6.1
+    Checking symphonia-bundle-flac v0.6.1
+    Checking skrifa v0.44.0
+    Checking harfrust v0.12.0
+   Compiling blake3 v1.8.7
+    Checking symphonia-codec-alac v0.6.1
+    Checking symphonia-codec-aac v0.6.1
+    Checking symphonia-format-ogg v0.6.1
+    Checking symphonia-format-mkv v0.6.1
+    Checking symphonia-format-isomp4 v0.6.1
+    Checking symphonia-format-caf v0.6.1
+    Checking craft-tiff v0.1.0 (/tmp/lib/crates/tiff)
+    Checking symphonia-bundle-mp3 v0.6.1
+    Checking symphonia-codec-pcm v0.6.1
+    Checking symphonia-codec-adpcm v0.6.1
+    Checking alloc-no-stdlib v3.0.0
+    Checking unicode-linebreak v0.1.5
+    Checking alloc-stdlib v0.3.0
+    Checking effectcraft-text v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/text)
+    Checking symphonia v0.6.1
+    Checking effectcraft-track v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/track)
+    Checking craft-mesh v0.1.0 (/tmp/lib/crates/mesh)
+    Checking craft-video v0.1.0 (/tmp/lib/crates/video)
+    Checking constant_time_eq v0.4.2
+    Checking tinyvec v1.13.3
+    Checking unicode-normalization v0.1.25
+    Checking effectcraft-model v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/model)
+    Checking craft-audio v0.1.0 (/tmp/lib/crates/audio)
+    Checking brotli-decompressor v6.4.0
+    Checking effectcraft-effects v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/effects)
+    Checking craft-timeline v0.1.0 (/tmp/lib/crates/timeline)
+    Checking craft-geom v0.1.0 (/tmp/lib/crates/geom)
+    Checking craft-vectorcraft-format v0.1.0 (/tmp/lib/crates/vectorcraft-format)
+    Checking craft-pcraft-format v0.1.0 (/tmp/lib/crates/pcraft-format)
+    Checking craft-texture v0.1.0 (/tmp/lib/crates/texture)
+    Checking lz4_flex v0.14.0
+    Checking ruzstd v0.9.1
+    Checking unicode-properties v0.1.4
+    Checking stringprep v0.1.5
+    Checking craft-pathops v0.1.0 (/tmp/lib/crates/pathops)
+    Checking craft-doc v0.1.0 (/tmp/lib/crates/doc)
+    Checking filmcraft-time v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking craft-metadata v0.1.0 (/tmp/lib/crates/metadata)
+    Checking craft-raw v0.1.0 (/tmp/lib/crates/raw)
+    Checking read-fonts v0.44.0
+    Checking craft-frame v0.1.0 (/tmp/lib/crates/frame)
+    Checking filmcraft-color v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking craft-psd v0.1.0 (/tmp/lib/crates/psd)
+    Checking craft-dds v0.1.0 (/tmp/lib/crates/dds)
+    Checking roxmltree v0.21.2
+    Checking craft-jpeg v0.1.0 (/tmp/lib/crates/jpeg)
+    Checking craft-y4m v0.1.0 (/tmp/lib/crates/y4m)
+    Checking craft-tga v0.1.0 (/tmp/lib/crates/tga)
+    Checking ryu v1.0.23
+    Checking jpeg-encoder v0.7.1
+    Checking pdf-writer v0.15.0
+    Checking craft-image-codecs v0.1.0 (/tmp/lib/crates/image-codecs)
+    Checking craft-media-source v0.1.0 (/tmp/lib/crates/media-source)
+    Checking craft-svg v0.1.0 (/tmp/lib/crates/svg)
+    Checking filmcraft-dng v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking filmcraft-frame v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking effectcraft-render v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/render)
+    Checking hayro-syntax v0.7.2 (https://github.com/storytold/craft-libs?rev=a754ce614e68eaa6f767c8ede383085666f89264#a754ce61)
+    Checking symphonia-bundle-flac v0.5.5
+    Checking symphonia-codec-vorbis v0.5.5
+    Checking symphonia-format-ogg v0.5.5
+    Checking skrifa v0.47.0
+    Checking symphonia-format-isomp4 v0.5.5
+    Checking symphonia-format-riff v0.5.5
+    Checking symphonia-bundle-mp3 v0.5.5
+    Checking symphonia-codec-aac v0.5.5
+    Checking symphonia-codec-alac v0.5.5
+    Checking symphonia-codec-pcm v0.5.5
+    Checking craft-hdr v0.1.0 (/tmp/lib/crates/hdr)
+    Checking craft-dpx v0.1.0 (/tmp/lib/crates/dpx)
+    Checking craft-eps v0.1.0 (/tmp/lib/crates/eps)
+    Checking craft-sniff v0.1.0 (/tmp/lib/crates/sniff)
+    Checking filmcraft-media v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking symphonia v0.5.5
+    Checking craft-pdf v0.1.0 (/tmp/lib/crates/pdf)
+    Checking craft-ps v0.1.0 (/tmp/lib/crates/ps)
+    Checking effectcraft-svg v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/svg)
+    Checking craft-gif v0.1.0 (/tmp/lib/crates/gif)
+    Checking filmcraft-bitstream v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking filmcraft-matroska v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking filmcraft-isobmff v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking filmcraft-codecs v0.21.1 (https://github.com/storytold/filmcraft?rev=0b5bcb0c69209a7e224a3752d76fe932ae82191e#0b5bcb0c)
+    Checking effectcraft-psd v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/psd)
+    Checking craft-webp v0.1.0 (/tmp/lib/crates/webp)
+    Checking chacha20 v0.10.2
+    Checking rand v0.10.3
+    Checking rand_xorshift v0.5.0
+    Checking craft-docpath v0.1.0 (/tmp/lib/crates/docpath)
+    Checking effectcraft-pdf v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/pdf)
+    Checking regex-syntax v0.8.11
+    Checking unarray v0.1.4
+    Checking effectcraft-export v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/export)
+    Checking effectcraft-media v0.27.1 (/home/runner/work/effectcraft/effectcraft/crates/media)
+    Checking proptest v1.12.0
+error: using `chunks_exact` with a constant chunk size
+   --> crates/export/src/encode.rs:978:49
+    |
+978 |         assert!(alpha.iter().copied().eq(pixels.chunks_exact(4).map(|p| (f32::from(p[3]) * 1023.0 / 255.0).round() as u16)));
+    |                                                 ^^^^^^^^^^^^^^^ help: consider using `as_chunks` instead: `as_chunks::<4>().0.iter()`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#chunks_exact_to_as_chunks
+    = note: `-D clippy::chunks-exact-to-as-chunks` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(clippy::chunks_exact_to_as_chunks)]`
+
+error: using `chunks_exact` with a constant chunk size
+   --> crates/export/src/lib.rs:939:57
+    |
+939 |             assert!(decoded.as_bytes().iter().eq(pixels.chunks_exact(4).flat_map(|p| &p[..n])));
+    |                                                         ^^^^^^^^^^^^^^^ help: consider using `as_chunks` instead: `as_chunks::<4>().0.iter()`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#chunks_exact_to_as_chunks
+
+error: could not compile `effectcraft-export` (lib test) due to 2 previous errors
+warning: build failed, waiting for other jobs to finish...
