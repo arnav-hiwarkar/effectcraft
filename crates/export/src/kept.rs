@@ -32,6 +32,10 @@ use crate::{Cx, Job, JobRenderer};
 mod merkle;
 #[cfg(not(target_arch = "wasm32"))]
 mod segment;
+#[cfg(not(target_arch = "wasm32"))]
+mod sequence;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use sequence::RepeatFile;
 
 /// Changes with how pieces are cut and put together.
 const VERSION: &str = "export-2";
@@ -89,7 +93,7 @@ pub(crate) fn enable_fallback_history(cx: &Cx<'_>) {
 pub(crate) struct Kept<'a> {
     pub rate_reuse: RateReuse,
     #[cfg(not(target_arch = "wasm32"))]
-    revision: Option<crate::speculate::Revision>,
+    idle: Option<crate::speculate::Session>,
     #[cfg(not(target_arch = "wasm32"))]
     replay_sources: OnceLock<Sources>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -136,9 +140,9 @@ impl<'a> Kept<'a> {
         // Only the idle writer's private, bounded sink may capture packets.
         // Its foreground reader must never populate the spool with misses.
         #[cfg(not(target_arch = "wasm32"))]
-        let revision = crate::speculate::revision(cache);
+        let idle = crate::speculate::session(cache);
         #[cfg(not(target_arch = "wasm32"))]
-        let private = revision.is_some();
+        let private = idle.is_some();
         #[cfg(target_arch = "wasm32")]
         let private = false;
         if job.sink.is_some() && !private {
@@ -147,7 +151,7 @@ impl<'a> Kept<'a> {
         Some(Kept {
             rate_reuse: RateReuse::Whole,
             #[cfg(not(target_arch = "wasm32"))]
-            revision,
+            idle,
             #[cfg(not(target_arch = "wasm32"))]
             replay_sources: OnceLock::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -166,7 +170,7 @@ impl<'a> Kept<'a> {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn replay_valid_revision(&self) -> bool {
-        self.revision.as_ref().is_none_or(crate::speculate::Revision::current)
+        self.idle.as_ref().is_none_or(crate::speculate::Session::current)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -192,6 +196,12 @@ impl<'a> Kept<'a> {
     /// What frame `k` was drawn from, if it was.
     pub fn files(&self, k: u64) -> Option<ReadFiles> {
         lock(&self.reads).get(&k).cloned()
+    }
+
+    /// A held buffer carries no source stamps of its own. Only a known
+    /// self-contained draw can safely cross a progress callback this way.
+    pub fn self_contained(&self, k: u64) -> bool {
+        lock(&self.reads).get(&k).is_some_and(|files| files.is_complete() && files.is_empty() && !files.is_partial() && !files.is_unkeyed())
     }
 
     /// The files of all `frames`, no longer needed here. `None`: not known of one.
@@ -407,7 +417,7 @@ fn cut_misses_reserve_entire_windows_even_for_unknown_frames() {
     let grid = Grid::Cuts(u32::MAX.into());
     for frames in [[Some(7); 6], [None; 6]] {
         let mut starts = Vec::new();
-        let pieces = Stream::cut_with_budget(grid, &frames, &HashSet::from([0]), 6 + 5, |start| {
+        let pieces = Stream::cut_with_budget(grid, &frames, &|key| key == 0, 6 + 5, |start| {
             starts.push(start);
             Hash128::default()
         });
@@ -431,7 +441,8 @@ fn cut_search_keeps_the_longest_hits_and_makes_the_entire_unsearched_suffix() {
         Stream::ended(h, end - start)
     };
     let kept = |start, end| Piece::Kept { start, end, key: key(start, end) };
-    let have = HashSet::from([key(0, 2), key(0, 3), key(5, 8), key(8, 9)]);
+    let keys = HashSet::from([key(0, 2), key(0, 3), key(5, 8), key(8, 9)]);
+    let have = |key| keys.contains(&key);
     let mut frames = [Some(7); 9];
     let grid = Grid::Cuts(9);
     let plan = |grid, budget| Stream::cut_with_budget(grid, &frames, &have, budget, started);
@@ -623,6 +634,8 @@ pub(crate) struct Stream<'c, 'a> {
     whole: bool,
     /// [`StreamPlan::even`]
     even: Option<TrackClock>,
+    /// Stop looking up this sequence's own writes after a source reload.
+    sequence_generation: Option<u64>,
     keys: OnceLock<StreamKeys>,
     open: Mutex<Open>,
 }
@@ -631,6 +644,56 @@ struct StreamKeys {
     on: JobRenderer,
     frames: FrameKeys,
     actions: Option<merkle::Memo>,
+    recurring_files: bool,
+}
+
+/// Keep this shortcut small even on million-frame timelines. Only a
+/// completely populated sequence with enough returns to amortize storage
+/// can bypass the ordinary adjacent-run preflight.
+const MAX_RECURRING_FILES: usize = 8;
+
+fn recurring_files(pieces: &[Piece], holds: impl Fn(u128) -> bool + Sync) -> bool {
+    let mut distinct = Vec::new();
+    let mut previous = None;
+    let mut runs = 0;
+    for (i, piece) in pieces.iter().enumerate() {
+        let Piece::Kept { start, end, key } = *piece else { return false };
+        if start != i as u64 || end != start + 1 {
+            return false;
+        }
+        if previous == Some(key) {
+            continue;
+        }
+        previous = Some(key);
+        runs += 1;
+        if !distinct.contains(&key) {
+            if distinct.len() == MAX_RECURRING_FILES {
+                return false;
+            }
+            distinct.push(key);
+        }
+    }
+    // A long uninterrupted hold already has its own single-buffer path.
+    distinct.len() > 1 && runs >= 10 * distinct.len() && distinct.par_iter().all(|&key| holds(key))
+}
+
+#[test]
+fn recurring_preflight_checks_every_distinct_file_and_declines_holes_or_stale_interiors() {
+    let mut timeline: Vec<_> = (0..128).map(|start| Piece::Kept { start, end: start + 1, key: u128::from(start % 2) }).collect();
+    timeline[67] = Piece::Kept { start: 67, end: 68, key: 2 };
+    let probes = Mutex::new(Vec::new());
+    assert!(recurring_files(&timeline, |key| {
+        lock(&probes).push(key);
+        true
+    }));
+    let mut probes = probes.into_inner().unwrap();
+    probes.sort_unstable();
+    assert_eq!(probes, [0, 1, 2]);
+    assert!(!recurring_files(&timeline, |key| key != 2));
+    timeline[67] = Piece::Make { start: 67, end: 68 };
+    assert!(!recurring_files(&timeline, |_| true));
+    timeline.remove(67);
+    assert!(!recurring_files(&timeline, |_| true));
 }
 
 impl<'c, 'a> Stream<'c, 'a> {
@@ -656,7 +719,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             h.write(&kept.build.to_le_bytes());
             // Displaying LAST freezes the inter reconstruction and its CDFs.
             // The sample entry alone cannot distinguish these two encodes.
-            if cx.av1_holds() {
+            if cx.av1_holds().is_some() {
                 h.write(b"av1-display-last-v1");
             }
             if whole {
@@ -678,7 +741,14 @@ impl<'c, 'a> Stream<'c, 'a> {
                 format!("{module:?}|{:?}|{:?}|{:?}|{grid:?}|{placed}|{about}", cx.settings.field_render, cx.settings.rate(comp), comp.background).as_bytes(),
             );
         });
-        Some(Stream { cx, kept, comp, grid, per_frame, total, key, placed, whole, even, keys: OnceLock::new(), open: Mutex::default() })
+        let repeat = grid == Grid::Each
+            && cx.output.format.is_sequence()
+            && cx.sink.is_none()
+            && !cx.options.staged_timeline
+            && cx.frame_times.is_none()
+            && crate::switch::Exact::SequenceRepeats.on();
+        let sequence_generation = repeat.then(|| kept.cache.drop_generation());
+        Some(Stream { cx, kept, comp, grid, per_frame, total, key, placed, whole, even, sequence_generation, keys: OnceLock::new(), open: Mutex::default() })
     }
 
     fn frame_key(&self, keys: &FrameKeys, on: JobRenderer, k: u64) -> Option<u128> {
@@ -762,6 +832,13 @@ impl<'c, 'a> Stream<'c, 'a> {
     }
 
     fn piece_key(&self, frames: Range<u64>, keys: &FrameKeys, on: JobRenderer) -> Option<u128> {
+        // Independent files need no parallel collection or temporary vector.
+        // Both capture and a later same-job probe use this exact address.
+        if self.grid == Grid::Each && frames.end.checked_sub(frames.start) == Some(1) {
+            let mut h = self.started(frames.start);
+            h.write(&self.frame_key(keys, on, frames.start)?.to_le_bytes());
+            return Some(Self::ended(h, 1));
+        }
         let fixed = merkle::Fixed::new(self, on);
         if let Some(fixed) = fixed {
             fixed.index(&frames)?;
@@ -818,23 +895,41 @@ impl<'c, 'a> Stream<'c, 'a> {
         if self.total == 0 || self.total > MAX_FRAMES {
             return all;
         }
-        let have: HashSet<u128> = self.kept.cache.keys(Kind::Encoded).into_iter().collect();
-        if have.is_empty() {
+        let cache = self.kept.cache;
+        if !cache.has_encoded() {
             return all;
         }
+        // Fixed grids make one membership probe per output unit. Avoid
+        // copying the entire cache, even for a one-picture export. Variable
+        // cuts can make millions of overlapping probes, so snapshot once.
+        // Idle jobs may consume only the groups admitted by their session.
+        #[cfg(not(target_arch = "wasm32"))]
+        let admitted = self.kept.idle.as_ref().map(|idle| idle.actions().collect::<HashSet<_>>());
+        #[cfg(target_arch = "wasm32")]
+        let admitted: Option<HashSet<u128>> = None;
+        let cuts = admitted.or_else(|| matches!(self.grid, Grid::Cuts(_)).then(|| cache.keys(Kind::Encoded).into_iter().collect()));
+        let have = |key| match &cuts {
+            Some(keys) => keys.contains(&key),
+            None => cache.contains(Kind::Encoded, key),
+        };
         let choice = self.cx.choice();
         let on = |on: JobRenderer| {
             let keys = FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp);
             let fixed = merkle::Fixed::new(self, on);
-            let mut actions = fixed.and_then(|f| f.memo(self));
+            let mut actions = fixed.and_then(|f| f.memo(self, &keys));
             let frames: Vec<Option<u128>> = (0..self.total).into_par_iter().map(|k| self.frame_key(&keys, on, k)).collect();
             let candidates = match fixed {
                 Some(f) => f.cut(&frames, &have, actions.as_mut()),
                 None => self.cut(&frames, &have),
             };
-            let pieces = Self::checked(candidates, |key| self.kept.cache.holds_encoded(key));
+            let holds = |key| cache.holds_encoded(key);
+            let recurring_files = self.sequence_generation.is_some()
+                && on == JobRenderer::Cpu
+                && keys.stable_inputs()
+                && recurring_files(&candidates, holds);
+            let pieces = if recurring_files { candidates } else { Self::checked(candidates, holds) };
             let kept: u64 = pieces.iter().filter(|p| matches!(p, Piece::Kept { .. })).map(|p| p.range().end - p.range().start).sum();
-            (kept, StreamKeys { on, frames: keys, actions }, pieces)
+            (kept, StreamKeys { on, frames: keys, actions, recurring_files }, pieces)
         };
         let choices = match choice {
             Some(c) => vec![c.renderer],
@@ -905,12 +1000,12 @@ impl<'c, 'a> Stream<'c, 'a> {
     }
 
     /// The output cut into the pieces of `have` and the rest.
-    fn cut(&self, frames: &[Option<u128>], have: &HashSet<u128>) -> Vec<Piece> {
+    fn cut(&self, frames: &[Option<u128>], have: &impl Fn(u128) -> bool) -> Vec<Piece> {
         // Each renderer gets its own allowance, even if the first one found nothing.
         Self::cut_with_budget(self.grid, frames, have, 8 * MAX_FRAMES, |start| self.started(start))
     }
 
-    fn cut_with_budget(grid: Grid, frames: &[Option<u128>], have: &HashSet<u128>, budget: u64, mut started: impl FnMut(u64) -> Hash128) -> Vec<Piece> {
+    fn cut_with_budget(grid: Grid, frames: &[Option<u128>], have: &impl Fn(u128) -> bool, budget: u64, mut started: impl FnMut(u64) -> Hash128) -> Vec<Piece> {
         Self::cut_by(grid, frames.len() as u64, budget, |start| Self::piece_at(grid, start, frames, have, started(start)))
     }
 
@@ -944,7 +1039,7 @@ impl<'c, 'a> Stream<'c, 'a> {
         pieces
     }
 
-    fn piece_at(grid: Grid, start: u64, frames: &[Option<u128>], have: &HashSet<u128>, mut h: Hash128) -> Option<(u64, u128)> {
+    fn piece_at(grid: Grid, start: u64, frames: &[Option<u128>], have: &impl Fn(u128) -> bool, mut h: Hash128) -> Option<(u64, u128)> {
         let frames = frames.get(start as usize..)?;
         let (shortest, longest) = match grid {
             Grid::Each => (1, 1),
@@ -957,7 +1052,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             h.write(&frame.to_le_bytes());
             if n >= shortest {
                 let key = Self::ended(h, n);
-                if have.contains(&key) {
+                if have(key) {
                     found = Some((start + n, key));
                 }
             }
@@ -992,11 +1087,69 @@ impl<'c, 'a> Stream<'c, 'a> {
         out
     }
 
+    pub fn can_repeat_files(&self) -> bool {
+        self.sequence_generation.is_some_and(|generation| self.kept.cache.drop_generation() == generation)
+    }
+
+    /// Revisit only misses in this admission window. A previous batch may
+    /// have queued a matching file since planning. The writer never waits
+    /// for us and we never flush it. Membership is only a hint, so these
+    /// pieces still go through schedule, sealed reads and publication checks.
+    pub fn recent_files(&self, frames: &[u64], earlier: &HashMap<u64, Piece>) -> HashMap<u64, Piece> {
+        let mut recent = HashMap::new();
+        let Some(plan) = self.keys.get() else { return recent };
+        // Changing the batch shape may change GPU packing. Leave that path alone.
+        if plan.recurring_files
+            || plan.on != JobRenderer::Cpu
+            || !self.cx.sound()
+            || !plan.frames.stable_inputs()
+            || self.cx.choice().is_none_or(|choice| choice.renderer != plan.on)
+            || lock(&self.kept.done).is_empty()
+        {
+            return recent;
+        }
+        for &start in frames {
+            if start >= self.total || earlier.contains_key(&start) {
+                continue;
+            }
+            let end = start + 1;
+            if let Some(key) = self.piece_key(start..end, &plan.frames, plan.on)
+                && lock(&self.kept.done).contains(&key)
+            {
+                recent.insert(start, Piece::Kept { start, end, key });
+            }
+        }
+        recent
+    }
+
+    /// A sequence file is a one-packet closed group. A same-job hit must
+    /// also match the exact source stamps retained when it was enqueued.
+    pub fn read_file(&self, read: Read, repeated: bool) -> Option<EncodedUnit> {
+        if !repeated {
+            return self.read(read);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let unit = self.buffered_group(read, true)?;
+            self.can_repeat_files().then_some(unit)
+        }
+        #[cfg(target_arch = "wasm32")]
+        None
+    }
+
     /// Schedule a nonempty prefix for any nonempty input. A missing
     /// file still occupies the position of its piece.
     pub fn schedule(&self, pieces: impl Iterator<Item = Option<Piece>>) -> Vec<Option<Read>> {
         let reads = pieces.map(|piece| {
             let Piece::Kept { start, end, key } = piece? else { return None };
+            if self.grid == Grid::Each {
+                let plan = self.keys.get()?;
+                // A file parameter may change after planning, including one
+                // observed by the key walk but absent from the rendered log.
+                if self.cx.choice()?.renderer != plan.on || (!plan.frames.stable_inputs() && self.piece_key(start..end, &plan.frames, plan.on)? != key) {
+                    return None;
+                }
+            }
             let bytes = self.kept.cache.encoded_bytes(key).filter(|&n| n <= MAX_FILE)?;
             let packets = usize::try_from(end.checked_sub(start)?).ok()?.checked_mul(self.per_frame)?;
             Some(Read { key, bytes, packets })
@@ -1163,14 +1316,19 @@ impl<'c, 'a> Stream<'c, 'a> {
     fn store(&self, frames: Range<u64>, bytes: u64, files: &ReadFiles, enqueue: impl FnOnce(u128) -> bool) {
         let kept = self.kept;
         #[cfg(not(target_arch = "wasm32"))]
-        if kept.revision.as_ref().is_some_and(|revision| !revision.current() || !files.is_empty()) {
+        if kept.idle.as_ref().is_some_and(|idle| !idle.current() || !files.is_empty()) {
             return;
         }
         if !self.cx.sound() || kept.room.load(Ordering::Relaxed) < bytes || !files.is_complete() || files.is_partial() || files.is_unkeyed() {
             return;
         }
         let Some(on) = self.cx.choice().map(|c| c.renderer) else { return };
-        let keys = self.keys.get_or_init(|| StreamKeys { on, frames: FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp), actions: None });
+        let keys = self.keys.get_or_init(|| StreamKeys {
+            on,
+            frames: FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp),
+            actions: None,
+            recurring_files: false,
+        });
         if keys.on != on {
             return;
         }
@@ -1181,7 +1339,7 @@ impl<'c, 'a> Stream<'c, 'a> {
                     return false;
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                if self.cx.repeats_planned()
+                if (self.cx.repeats_planned() || (self.sequence_generation.is_some() && on == JobRenderer::Cpu && keys.frames.stable_inputs()))
                     && let Some(original) = effectcraft_render::disk_cache::EntryFiles::of(files, None).and_then(|f| f.settled(kept.started))
                 {
                     lock(&kept.segments).remember(key, original);
@@ -1344,6 +1502,19 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
         }
     }
 
+    /// A replayed GOP creates a hole in disk history. Only independent
+    /// foreground groups may reopen capture without carrying rate state.
+    pub(crate) fn allows_local_splice(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.stream.is_some_and(|stream| stream.segment_spill() && stream.even.is_none() && stream.kept.idle.is_none())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
     fn plan_repeats(&mut self, lanes: usize) {
         let Some(stream) = self.stream else { return };
         let pieces = std::mem::take(&mut self.pieces).into();
@@ -1451,7 +1622,11 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
                 self.segment = Some(stream.segment(read)?);
                 return None;
             }
-            return stream.buffered_group(read, again).map_err(miss).ok();
+            let unit = stream.buffered_group(read, again).map_err(miss).ok()?;
+            if let Some(idle) = &stream.kept.idle {
+                idle.replay(read.key);
+            }
+            return Some(unit);
         }
         if self.read.is_empty() {
             let next = self.pieces.iter().take_while(|p| matches!(p, Piece::Kept { .. })).take(self.ahead - 1);

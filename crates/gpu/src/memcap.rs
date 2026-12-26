@@ -56,8 +56,11 @@ pub(crate) struct MemCap {
     floor: AtomicU64,
     /// Set after the first over-cap sample where non-reclaimable memory alone exceeds the cap.
     warned: AtomicBool,
-    /// The most the allocator held in any sample (what frames in flight are sized by, #3335).
+    /// The most the allocator held in any sample since the last [`MemCap::restart`] (what frames
+    /// in flight are sized by, #3335).
     peak: AtomicU64,
+    /// `waits` at the last [`MemCap::restart`].
+    settled: AtomicU64,
     #[cfg(test)]
     timeout_ns: AtomicU64,
 }
@@ -104,6 +107,7 @@ impl MemCap {
             floor: AtomicU64::new(0),
             warned: AtomicBool::new(false),
             peak: AtomicU64::new(0),
+            settled: AtomicU64::new(0),
             #[cfg(test)]
             timeout_ns: AtomicU64::new(crate::readback::TIMEOUT.as_nanos() as u64),
         }
@@ -121,6 +125,7 @@ impl MemCap {
             floor: AtomicU64::new(0),
             warned: AtomicBool::new(false),
             peak: AtomicU64::new(0),
+            settled: AtomicU64::new(0),
             timeout_ns: AtomicU64::new(self.timeout_ns.load(Relaxed)),
         }
     }
@@ -134,19 +139,28 @@ impl MemCap {
         self.upload
     }
 
-    /// Remember an allocator sample: the peak only grows.
+    /// Measure afresh, with `allocated` bytes held now: the peak and the waits so far belong to
+    /// other renders on this device (the viewer, an earlier export). The next gate call samples.
+    pub(crate) fn restart(&self, allocated: u64) {
+        self.peak.store(allocated, Relaxed);
+        self.settled.store(self.waits.load(Relaxed), Relaxed);
+        self.calls.store(0, Relaxed);
+    }
+
+    /// Remember an allocator sample: the peak only grows until the next [`MemCap::restart`].
     pub(crate) fn note(&self, allocated: u64) {
         self.peak.fetch_max(allocated, Relaxed);
     }
 
-    /// The most the allocator held in any sample so far.
+    /// The most the allocator held in any sample since the last [`MemCap::restart`].
     pub(crate) fn peak(&self) -> u64 {
         self.peak.load(Relaxed)
     }
 
-    /// Whether frames have had to wait for memory (the device ran over the cap).
+    /// Whether frames have had to wait for memory (the device ran over the cap) since the last
+    /// [`MemCap::restart`].
     pub(crate) fn pressed(&self) -> bool {
-        self.waits.load(Relaxed) > 0
+        self.waits.load(Relaxed) > self.settled.load(Relaxed)
     }
 
     /// Whether to sample the allocator on this call.
@@ -580,6 +594,21 @@ mod tests {
         // Once the other thread finishes and reclaimable memory drops, the floor drops with it.
         assert!(!m.should_wait(kept + 16 * MIB, kept));
         assert!(m.should_wait(kept + (16 + 256) * MIB, kept));
+    }
+
+    #[test]
+    fn a_new_render_is_not_sized_by_an_earlier_ones_memory() {
+        let m = MemCap::from_env(Some("2048"), wgpu::DeviceType::IntegratedGpu, None);
+        m.note(3 * GIB);
+        m.record_wait(GIB, GIB);
+        assert!(m.pressed());
+        m.restart(GIB);
+        assert!(!m.pressed(), "the viewer's wait is not the export's");
+        assert!(m.due(), "the first gate call of the export samples the allocator");
+        m.note(GIB + GIB / 2);
+        assert!(m.peak() < 2 * GIB, "the viewer's peak is not the export's");
+        m.record_wait(GIB, GIB);
+        assert!(m.pressed(), "a wait during the export still counts");
     }
 
     #[test]

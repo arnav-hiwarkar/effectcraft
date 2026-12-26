@@ -164,6 +164,39 @@ fn uncompressed_rgba_straight() {
 }
 
 #[test]
+fn a_fresh_sparse_movie_matches_dense_replacement_with_alpha_and_pcm() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("tone.wav");
+    write_tone(&wav, 1.0);
+    let (mut p, cid) = project(Some(&wav));
+    // Enlarge the canvas around the existing solid. Each transparent
+    // picture spans multiple blocks and ends on a partial block.
+    let comp = p.comp_mut(cid).unwrap();
+    (comp.width, comp.height) = (513, 257);
+    let pool = MediaPool::new();
+    let om = OutputModule { channels: Channels::Rgba, audio: AudioOutput::Auto, ..OutputModule::for_format(OutputFormat::Uncompressed) };
+    let path = dir.path().join("sparse.mov");
+    let first = run(&p, cid, &pool, &om, &path);
+    let fresh = std::fs::read(&path).unwrap();
+    assert!(first.audio);
+    assert_eq!(fresh.len() as u64, first.bytes);
+    let movie = craft_media::isobmff::open(fresh.as_slice()).unwrap();
+    let track = movie.tracks.iter().find(|track| track.kind == TrackKind::Video).unwrap();
+    assert_eq!(track.samples.len() as u64, FRAMES);
+    let picture = |k: usize| {
+        let sample = &track.samples[k];
+        &fresh[sample.offset as usize..][..sample.size as usize]
+    };
+    assert!(picture(0).iter().all(|&byte| byte == 0));
+    assert!(picture(3).iter().any(|&byte| byte != 0));
+    // Force the journal route even on Linux. Compare the whole file so
+    // incorrect video, PCM offsets and size patches all fail this check.
+    let replacement = run(&p, cid, &pool, &om, &path);
+    assert_eq!(replacement.bytes, first.bytes);
+    assert!(std::fs::read(path).unwrap() == fresh);
+}
+
+#[test]
 fn uncompressed_with_pcm_audio() {
     let d = out_dir("uncompressed-audio");
     let wav = d.join("tone.wav");

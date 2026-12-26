@@ -34,20 +34,26 @@ impl Proofs {
     }
 
     /// Parallel readers must book their proof before releasing the packets.
-    /// Failure here is still an ordinary miss.
-    pub(super) fn retain(&mut self, sources: Sources) -> Option<()> {
+    /// The returned index stays valid until publication. A held sequence
+    /// rechecks this exact list even if the cache overwrites its entry.
+    pub(super) fn retain(&mut self, sources: Sources) -> Option<usize> {
         // Even different pictures can depend on the same footage. Compare
         // every stamp and both generations, never just a path or cache key.
         if self.snapshots.last() == Some(&sources) {
-            return Some(());
+            return self.snapshots.len().checked_sub(1);
         }
         let bytes = sources.list_bytes() as u64;
         if !self.reserve(bytes) {
             return None;
         }
         self.charged += bytes;
+        let index = self.snapshots.len();
         self.snapshots.push(sources);
-        Some(())
+        Some(index)
+    }
+
+    pub(super) fn unchanged(&self, index: usize, cache: &super::DiskCache) -> bool {
+        self.snapshots.get(index).is_some_and(|sources| sources.unchanged(cache))
     }
 
     pub(super) fn valid(&self, cache: &super::DiskCache) -> bool {
@@ -399,6 +405,60 @@ mod tests {
     }
 
     #[test]
+    fn held_bytes_cannot_outlive_a_missing_or_external_read_record() {
+        with_stream(|stream, source| {
+            let kept = stream.kept;
+            assert!(!kept.self_contained(0));
+            kept.note(0, ReadFiles::default());
+            assert!(kept.self_contained(0));
+            let file = ReadFile::new(source, FileStamp::native(source).unwrap());
+            kept.note(0, [file].into_iter().collect());
+            assert!(!kept.self_contained(0));
+            let mut unknown = ReadFiles::default();
+            unknown.mark_unkeyed();
+            kept.note(0, unknown);
+            assert!(!kept.self_contained(0));
+        });
+    }
+
+    #[test]
+    fn a_first_export_can_revisit_a_file_but_cannot_adopt_another_exports_sources() {
+        with_stream(|original, source| {
+            let cache = original.kept.cache;
+            let output = OutputModule::for_format(OutputFormat::PngSequence);
+            let job = Job {
+                output: &output,
+                options: JobOptions { strict_footage: true, kept: Some(cache), ..Default::default() },
+                ..*original.cx.job
+            };
+            let cx = Cx::new(&job);
+            let mut stream = Stream::new(&cx, cx.comp().unwrap(), StreamPlan::independent(5), || "test".into()).unwrap();
+            stream.sequence_generation = Some(cache.drop_generation());
+            let file = ReadFile::new(source, FileStamp::native(source).unwrap());
+            stream.kept.note(0, [file].into_iter().collect());
+            stream.put_file(&[0], &[7, 8]);
+            cache.flush();
+            let recent = stream.recent_files(&[2, 4], &Default::default());
+            let Piece::Kept { key, .. } = recent[&2] else { panic!() };
+            let probe = || {
+                let read = stream.schedule(std::iter::once(Some(recent[&4]))).pop().flatten()?;
+                stream.read_file(read, true)
+            };
+            let mut replacement = probe().unwrap();
+            assert_eq!(replacement.packets[0].data, [7, 8]);
+            replacement.packets[0].data[0] ^= 1;
+            assert!(cache.put_encoded(key, replacement, &ReadFiles::default(), cache.drop_generation(), std::time::SystemTime::now()));
+            cache.flush();
+            assert!(cache.holds_encoded(key));
+            assert!(probe().is_none());
+            assert!(stream.kept.replay_valid());
+            cache.drop_files([source]);
+            assert!(!stream.can_repeat_files());
+            assert!(!stream.kept.replay_valid(), "the first hit must keep its own evidence");
+        });
+    }
+
+    #[test]
     fn repeats_are_set_apart_only_where_no_round_of_groups_is_added() {
         let rounds = |pieces: &[Piece], lanes: u64| -> u64 {
             pieces.iter().filter(|p| matches!(p, Piece::Make { .. })).map(|p| (p.range().end - p.range().start).div_ceil(2).div_ceil(lanes)).sum()
@@ -443,9 +503,9 @@ mod tests {
                     ..*original.cx.job
                 };
                 let plan = StreamPlan::closed(output.codec.rate_control, 3, 5);
-                let retry = |enabled, seed| {
+                let retry = |enabled: bool, seed| {
                     let mut cx = Cx::new(&job);
-                    cx.av1_hold_requested = enabled;
+                    cx.av1_displays = enabled.then(Default::default);
                     let stream = Stream::new(&cx, cx.comp().unwrap(), plan, || "same sequence header".into()).unwrap();
                     if seed {
                         capture(&stream, Some(ReadFiles::default()));
@@ -510,6 +570,42 @@ mod tests {
                 assert_eq!(bytes, [4, 5]);
             });
         }
+    }
+
+    #[test]
+    fn an_independent_file_rechecks_a_lut_seen_only_during_key_planning() {
+        use effectcraft_keyframe::Value;
+        use effectcraft_project::{LayerSource, build};
+
+        with_stream(|original, source| {
+            let mut project = original.cx.job.project.clone();
+            let id = original.cx.job.comp;
+            let comp = project.comp(id).unwrap().clone();
+            let mut layer = build::layer(&mut project, &comp, "Grade", LayerSource::Null, (16, 16), None);
+            let spec = effectcraft_effects::find("ec.utility.applylut").unwrap();
+            let mut lut = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut project.next_id), spec.name, [16.0, 16.0]);
+            lut.prop_mut("lut").unwrap().value = Value::Str(source.into());
+            layer.props.sub_mut("effects").unwrap().children.push(lut.into());
+            project.comp_mut(id).unwrap().layers.push(layer);
+            let output = OutputModule::for_format(OutputFormat::PngSequence);
+            let job = Job {
+                project: &project,
+                output: &output,
+                options: JobOptions { strict_footage: true, kept: Some(original.kept.cache), ..Default::default() },
+                ..*original.cx.job
+            };
+            let cx = Cx::new(&job);
+            let stream = Stream::new(&cx, cx.comp().unwrap(), StreamPlan::independent(1), || "test".into()).unwrap();
+            // A null's effect contributes to the key, but no pixels read it.
+            stream.kept.note(0, ReadFiles::default());
+            stream.put_file(&[0], &[1]);
+            stream.kept.cache.flush();
+            let piece = stream.pieces()[0];
+            let schedule = || stream.schedule(std::iter::once(Some(piece))).pop().flatten();
+            assert!(schedule().is_some());
+            fs::write(source, b"changed length").unwrap();
+            assert!(schedule().is_none());
+        });
     }
 
     #[test]

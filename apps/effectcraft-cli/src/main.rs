@@ -152,6 +152,9 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            Add -probe to vt, nvenc, amf, qsv or vaapi for a live bitrate trial.
                                            Each bridge receives its own API selection. Probe packets alone cannot
                                            confirm hardware execution. See docs/tessera/hardware.md.
+                                           Linux aom-av1-rt10-loop@sha256:HEX replays matching AV1 keyframe groups.
+                                           Requires at least two complete groups of 2 to 300 frames. A mismatch
+                                           restarts bitrate control and may change the output. Experimental.
                                            Linux kvazaar-intra@sha256:HEX requires --keyint 1 and requests
                                            experimental ultrafast all-intra HEVC for proxies. Output bytes may change.
                                            Linux svt-av1-grain8@sha256:HEX requests experimental denoise and
