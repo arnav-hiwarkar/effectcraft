@@ -7,7 +7,7 @@ use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
 use crate::generate::{fade, lattice, lattice_coordinate, value_noise};
-use crate::grain_shared::sampling_boxes;
+use crate::grain_shared::{OriginalWeight, blend_weights, sampling_boxes};
 use crate::util::{Plane, gauss_plane, guided_filter, hash1, join, lerp, lerp4, premul, smoothstep, split, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, num, p, pct, popup, slider};
 
@@ -132,13 +132,20 @@ impl GrainLook {
     /// With no spatial filter each sample is consumed once. Finish the matte
     /// before mutating any pixels, then retain just the current original.
     fn add_unfiltered(&self, ctx: &EffectCtx, b: &mut Buf, size: f32) {
-        let back = crate::grain_shared::original_weight(ctx, b, &b.img);
-        let weights = back.as_ref().filter(|p| p.data.len() == b.img.data.len());
+        let weights = blend_weights(ctx, b, &b.img);
+        if matches!(weights, Some(OriginalWeight::Uniform(t)) if t >= 1.0) {
+            return;
+        }
+        let len = b.img.data.len();
         let grid = GrainGrid::new(self, size);
         let w = b.img.width as usize;
         b.img.data.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
             for (x, px) in row.iter_mut().enumerate() {
-                let keep = weights.map(|p| p.data[y * w + x]);
+                let keep = match &weights {
+                    Some(OriginalWeight::Uniform(t)) => Some(*t),
+                    Some(OriginalWeight::Matte(p)) if p.data.len() == len => Some(p.data[y * w + x]),
+                    _ => None,
+                };
                 if keep.is_some_and(|t| t >= 1.0) {
                     continue;
                 }
@@ -1273,6 +1280,7 @@ mod tests {
         }
         for (scale, time, mono, green_size, blend, tolerance) in [
             (1.0, 0.0, false, 1.0, 0.0, 0.0),
+            (1.0, 0.17, false, 1.0, 100.0, 0.0),
             (0.5, -0.13, false, 1.0, 100.0, 12.0),
             (0.25, 0.07, true, 2.0, 35.0, 0.0),
             (1.0, 0.125, false, 1.001, 43.0, 0.0),
