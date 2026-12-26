@@ -1122,6 +1122,10 @@ impl Written {
         mut write: impl FnMut(&mut File, &mut File, Range<u64>) -> io::Result<()>,
     ) -> Result<()> {
         let check_stop = || {
+            // Catch delayed encoder peaks before publication, and keep
+            // rollback armed through the backup and the very last copy.
+            #[cfg(target_os = "linux")]
+            crate::peak::enforce()?;
             if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) { Err(ExportError::Cancelled) } else { Ok(()) }
         };
         check_stop()?;

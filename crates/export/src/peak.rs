@@ -7,19 +7,31 @@ use crate::{ExportError, Result};
 
 static GUARD: OnceLock<Mutex<Receipt>> = OnceLock::new();
 
-/// All values in KiB, as reported in /proc/self/status.
+/// RSS values are in KiB, as reported in /proc/self/status.
 #[derive(Clone, Copy, Debug)]
 pub struct Receipt {
     pub system_peak_kib: u64,
     pub limit_kib: u64,
     pub peak_kib: Option<u64>,
     pub unavailable: bool,
+    /// Effective limit used for the frame window, before the one-frame floor.
+    pub batch_budget_bytes: Option<u64>,
 }
 
 impl Receipt {
     fn new(system_peak_kib: u64) -> Option<Self> {
         let limit_kib = system_peak_kib.checked_add(system_peak_kib / 5)?;
-        (system_peak_kib > 0).then_some(Self { system_peak_kib, limit_kib, peak_kib: None, unavailable: false })
+        (system_peak_kib > 0).then_some(Self { system_peak_kib, limit_kib, peak_kib: None, unavailable: false, batch_budget_bytes: None })
+    }
+
+    fn batch_budget(&mut self, budget: u64) -> u64 {
+        // The initial progress event samples the process before admission.
+        // Conservatively count even pages that have since been released.
+        let peak = self.peak_kib.unwrap_or(self.limit_kib);
+        let headroom = self.limit_kib.saturating_sub(peak).saturating_mul(1024);
+        let limit = if self.unavailable { 0 } else { budget.min(headroom) };
+        self.batch_budget_bytes = Some(limit);
+        limit
     }
 
     fn record(&mut self, reading: Option<u64>) -> Result<()> {
@@ -49,6 +61,10 @@ pub fn install(system_peak_kib: u64) -> Result<()> {
 
 pub fn receipt() -> Option<Receipt> {
     GUARD.get().map(|guard| *guard.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+pub(crate) fn batch_budget(budget: u64) -> u64 {
+    GUARD.get().map_or(budget, |guard| guard.lock().unwrap_or_else(PoisonError::into_inner).batch_budget(budget))
 }
 
 /// Sticky on both lost telemetry and excess. The CLI also calls this while
@@ -87,6 +103,16 @@ mod tests {
         assert!(guard.record(Some(900)).is_err());
         assert!(Receipt::new(0).is_none());
         assert!(Receipt::new(u64::MAX).is_none());
+    }
+
+    #[test]
+    fn batch_headroom_can_only_narrow_the_existing_budget() {
+        let mut guard = Receipt::new(1000).unwrap();
+        guard.record(Some(1100)).unwrap();
+        assert_eq!(guard.batch_budget(50 * 1024), 50 * 1024);
+        assert_eq!(guard.batch_budget(200 * 1024), 100 * 1024);
+        guard.record(Some(1200)).unwrap();
+        assert_eq!(guard.batch_budget(u64::MAX), 0);
     }
 
     #[test]
