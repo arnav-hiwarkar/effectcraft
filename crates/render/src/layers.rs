@@ -1252,7 +1252,7 @@ impl<'a> Renderer<'a> {
             let mut image = Image::new(size.0, size.1);
             self.place_changed(&placement, &foot, &mut image, PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None });
             self.apply_track_matte(ctx, layer, &mut image, None);
-            Coverage { image, x: 0, y: 0 }
+            Coverage::placed(image, 0, 0)
         };
         // A stencil also acts where the layer covers nothing.
         if layer.blend_mode.is_stencil() {
@@ -1265,7 +1265,7 @@ impl<'a> Renderer<'a> {
                 crop
             }
         };
-        Some(Coverage { image, x, y }.trimmed())
+        Some(Coverage::placed(image, x, y).trimmed())
     }
 
     /// Consecutive full-canvas adjustments can share the same colour index.
@@ -1408,11 +1408,7 @@ impl<'a> Renderer<'a> {
                 iso = iso.crop(i64::from(left), i64::from(top), covered.x1 - covered.x0, covered.y1 - covered.y0);
             }
             if let Some(matte) = &matte {
-                iso.data.par_iter_mut().zip(matte.image.data.par_iter()).for_each(|(p, m)| {
-                    for c in p.iter_mut() {
-                        *c *= m[3];
-                    }
-                });
+                matte.multiply(&mut iso);
             }
             canvas.blend_from_at(&iso, covered.x0, covered.y0, layer.blend_mode, opacity, layer.id.0 as u32);
             return Region::Rect(covered);
@@ -1421,13 +1417,13 @@ impl<'a> Renderer<'a> {
         let cols = covered.x0 as usize..covered.x1 as usize;
         canvas.data[covered.y0 as usize * stride..covered.y1 as usize * stride].par_chunks_mut(stride).enumerate().for_each(|(j, row)| {
             let adjusted = &adjusted.data[(top as usize + j) * from + left as usize..];
-            let matte = matte.as_ref().map(|m| &m.image.data[j * m.image.width as usize..]);
-            for (x, (c, a)) in row[cols.clone()].iter_mut().zip(adjusted).enumerate() {
-                let k = matte.map_or(1.0, |m| m[x][3]) * opacity;
+            let mask = matte.as_deref().map(|m| (m, covered.y0 as usize + j));
+            mix_covered_row(&mut row[cols.clone()], adjusted, mask, cols.start, |c, a, coverage| {
+                let k = coverage * opacity;
                 for i in 0..4 {
                     c[i] += (a[i] - c[i]) * k;
                 }
-            }
+            });
         });
         Region::Rect(covered)
     }
@@ -1613,10 +1609,7 @@ impl<'a> Renderer<'a> {
                 colours.spread(rows, stride, x0..x1);
                 return;
             }
-            let matte = matte.map(|m| {
-                let w = m.image.width as usize;
-                (&m.image.data[(top - m.y as usize) * w + x0 - m.x as usize..], w)
-            });
+            let matte = matte.map(|m| (m, top));
             for &(layer, opacity) in run {
                 self.adjust_band(ctx, layer, rows, Band { stride, cols: x0..x1, matte, grade: grade.as_ref() }, opacity);
             }
@@ -1662,27 +1655,51 @@ impl<'a> Renderer<'a> {
             let mix = |p: &mut [f32; 4], a: &[f32; 4], coverage: f32| {
                 *p = mix_adjustment(*p, *a, layer.blend_mode, opacity, coverage);
             };
-            match matte {
-                None => row.iter_mut().zip(adjusted).for_each(|(p, a)| mix(p, a, 1.0)),
-                Some((m, w)) => row.iter_mut().zip(adjusted).zip(&m[j * w..]).for_each(|((p, a), m)| mix(p, a, m[3])),
-            }
+            mix_covered_row(&mut row, adjusted, matte.map(|(m, top)| (m, top + j)), cols.start, mix);
             P::write(stored, &row, self.pipe.levels);
         }
     }
 }
 
-/// Where an adjustment layer acts: the alpha of `image`, at its origin on the canvas, and
-/// nowhere else.
+/// Mix the full covered row, including both opaque margins of an inverted
+/// patch. A dense matte always spans the requested interval.
+fn mix_covered_row(
+    dst: &mut [[f32; 4]],
+    adjusted: &[[f32; 4]],
+    mask: Option<(&Coverage, usize)>,
+    x: usize,
+    mix: impl Fn(&mut [f32; 4], &[f32; 4], f32),
+) {
+    let (left, alpha) = mask.map_or((0, &[][..]), |(m, y)| m.row(y, x, dst.len()));
+    let mut pairs = dst.iter_mut().zip(adjusted);
+    for (p, a) in pairs.by_ref().take(left) {
+        mix(p, a, 1.0);
+    }
+    // Drive zip from the mask so its end cannot consume a trailing pixel.
+    for (m, (p, a)) in alpha.iter().zip(pairs.by_ref()) {
+        mix(p, a, m[3]);
+    }
+    for (p, a) in pairs {
+        mix(p, a, 1.0);
+    }
+}
+
+/// Coverage stored at a canvas origin. Ordinarily only the stored area
+/// participates. A small inverted patch over white has a unit exterior.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Coverage {
     pub(crate) image: Image,
     x: u32,
     y: u32,
+    opaque_extent: Option<color::PxRect>,
 }
 
 impl Coverage {
-    /// The provider itself can become the coverage buffer. Only inverted
-    /// mattes need an extra opaque exterior when the provider is small.
+    fn placed(image: Image, x: u32, y: u32) -> Self {
+        Self { image, x, y, opaque_extent: None }
+    }
+
+    /// The provider itself can become the coverage buffer.
     fn on_white((mut image, x, y): (Image, u32, u32), kind: MatteKind, size: (u32, u32)) -> Self {
         image.data.par_iter_mut().for_each(|q| {
             let mut p = [1.0; 4];
@@ -1690,40 +1707,97 @@ impl Coverage {
             *q = p;
         });
         if matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted) && (image.width, image.height) != size {
-            let mut full = Image::filled(size.0, size.1, [1.0; 4]);
-            full.rows_mut().skip(y as usize).zip(image.data.par_chunks(image.width.max(1) as usize)).for_each(|((_, dst), src)| {
-                dst[x as usize..][..src.len()].copy_from_slice(src);
-            });
-            // Only a provider spanning a complete axis can remove
-            // an entire row or column of the opaque exterior.
-            let coverage = Coverage { image: full, x: 0, y: 0 };
-            return if image.width == size.0 || image.height == size.1 { coverage.trimmed() } else { coverage };
+            let mut patch = Self::placed(image, x, y);
+            patch.opaque_extent = Some(patch.inverse_extent(size));
+            return patch;
         }
-        Coverage { image, x, y }.trimmed()
+        Self::placed(image, x, y).trimmed()
+    }
+
+    /// Match trimming a canvas of ones with the stored rectangle pasted
+    /// into it. Only a stripe spanning a complete axis can remove an edge.
+    fn inverse_extent(&self, (width, height): (u32, u32)) -> color::PxRect {
+        let whole = color::PxRect { x0: 0, y0: 0, x1: width, y1: height };
+        let (w, h) = (self.image.width, self.image.height);
+        let vertical = h == height && (self.x == 0 || self.x + w == width);
+        let horizontal = w == width && (self.y == 0 || self.y + h == height);
+        let area = u64::from(width) * u64::from(height);
+        if !(vertical || horizontal) || u64::from(w) * u64::from(h) < area / 4 {
+            return whole;
+        }
+        // A fully masked stripe has no surviving pixel within its bounds.
+        let [l, t, r, b] = self.nonzero_bounds().unwrap_or([w, h, 0, 0]);
+        let mut kept = whole;
+        if vertical {
+            if self.x == 0 {
+                kept.x0 = l;
+            } else {
+                kept.x1 = self.x + r;
+            }
+        } else if self.y == 0 {
+            kept.y0 = t;
+        } else {
+            kept.y1 = self.y + b;
+        }
+        let remaining = u64::from(kept.x1 - kept.x0) * u64::from(kept.y1 - kept.y0);
+        if remaining > area - area / 4 { whole } else { kept }
     }
 
     fn rect(&self) -> color::PxRect {
-        color::PxRect { x0: self.x, y0: self.y, x1: self.x + self.image.width, y1: self.y + self.image.height }
+        self.opaque_extent.unwrap_or(color::PxRect { x0: self.x, y0: self.y, x1: self.x + self.image.width, y1: self.y + self.image.height })
     }
 
-    /// Without the rows and columns that cover nothing (a mask on a solid of the comp's size
-    /// leaves many), when they are worth a copy. NaN is not nothing.
-    fn trimmed(self) -> Self {
+    /// Stored portion of a covered row and its offset in the requested span.
+    fn row(&self, y: usize, x: usize, width: usize) -> (usize, &[effectcraft_raster::Px]) {
+        let (left, top) = (self.x as usize, self.y as usize);
+        let stride = self.image.width as usize;
+        let (start, end) = (x.max(left), (x + width).min(left + stride));
+        if y < top || y >= top + self.image.height as usize || start >= end {
+            return (0, &[]);
+        }
+        let first = (y - top) * stride + (start - left);
+        (start - x, &self.image.data[first..first + (end - start)])
+    }
+
+    /// Non-Normal blends receive the adjusted image at rect()'s origin.
+    /// Its opaque exterior is already correct without a multiply pass.
+    fn multiply(&self, iso: &mut Image) {
+        let extent = self.rect();
+        let top = self.y.max(extent.y0);
+        let bottom = (self.y + self.image.height).min(extent.y1);
+        if top >= bottom {
+            return;
+        }
+        iso.rows_mut().skip((top - extent.y0) as usize).take((bottom - top) as usize).for_each(|(j, row)| {
+            let (x, masks) = self.row(extent.y0 as usize + j, extent.x0 as usize, row.len());
+            for (p, m) in row[x..].iter_mut().zip(masks) {
+                for c in p {
+                    *c *= m[3];
+                }
+            }
+        });
+    }
+
+    /// NaN is not empty, and even subnormal nonzero coverage matters.
+    fn nonzero_bounds(&self) -> Option<[u32; 4]> {
         let covers = |p: &effectcraft_raster::Px| p[3] != 0.0;
-        let bounds = self
-            .image
+        self.image
             .data
             .par_chunks(self.image.width.max(1) as usize)
             .enumerate()
             .filter_map(|(y, row)| Some([row.iter().position(covers)? as u32, y as u32, row.iter().rposition(covers)? as u32 + 1, y as u32 + 1]))
-            .reduce_with(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
-        let Some([x0, y0, x1, y1]) = bounds else { return Coverage { image: Image::new(0, 0), x: 0, y: 0 } };
+            .reduce_with(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+    }
+
+    /// Drop clear margins only when the smaller image is worth a copy.
+    fn trimmed(self) -> Self {
+        let Some([x0, y0, x1, y1]) = self.nonzero_bounds() else { return Self::placed(Image::new(0, 0), 0, 0) };
         let (w, h) = (x1 - x0, y1 - y0);
         let area = self.image.data.len();
         if w as usize * h as usize > area - area / 4 {
             return self;
         }
-        Coverage { image: self.image.crop(i64::from(x0), i64::from(y0), w, h), x: self.x + x0, y: self.y + y0 }
+        Self::placed(self.image.crop(i64::from(x0), i64::from(y0), w, h), self.x + x0, self.y + y0)
     }
 }
 
@@ -1763,8 +1837,8 @@ struct Band<'a> {
     cols: std::ops::Range<usize>,
     /// Optional channel table up to the layer blend.
     grade: Option<&'a Channels>,
-    /// The layer's, from the first of those pixels on, and its own pixels to a row.
-    matte: Option<(&'a [effectcraft_raster::Px], usize)>,
+    /// Coverage and the first canvas row of this band.
+    matte: Option<(&'a Coverage, usize)>,
 }
 
 /// The colours of some rows. Where a pixel is made of that pixel alone, equal ones become equal
@@ -2173,5 +2247,44 @@ fn empty_positive_matte_must_still_multiply_nonfinite_source_alpha() {
         let (img, x, y) = draw(&source);
         assert!(img.get(38 - i64::from(x), 19 - i64::from(y))[3].is_nan());
         source.img.set(38, 19, [1.0; 4]);
+    }
+}
+
+#[test]
+fn inverse_edge_stripes_match_expanded_coverage_and_trim_before_mixing() {
+    let size = (19, 13);
+    for (x, y, w, h) in [(0, 0, 8, 13), (11, 0, 8, 13), (0, 0, 19, 7), (0, 6, 19, 7), (3, 0, 8, 13), (0, 12, 19, 1)] {
+        for residual in [None, Some(0.75), Some(f32::NAN)] {
+            let mut provider = Image::filled(w, h, [1.0; 4]);
+            if let Some(a) = residual {
+                let i = if x == 0 { w - 1 } else { 0 };
+                let j = if y == 0 { h - 1 } else { 0 };
+                provider.set(i.into(), j.into(), [a; 4]);
+            }
+            let mut full = Image::filled(size.0, size.1, [1.0; 4]);
+            for j in 0..h {
+                for i in 0..w {
+                    let q = provider.get(i.into(), j.into());
+                    full.set((x + i).into(), (y + j).into(), [1.0 - q[3]; 4]);
+                }
+            }
+            let expected = Coverage::placed(full, 0, 0).trimmed();
+            let sparse = Coverage::on_white((provider, x, y), MatteKind::AlphaInverted, size);
+            let r = expected.rect();
+            assert_eq!(sparse.rect(), r);
+            assert_eq!(sparse.image.data.len(), (w * h) as usize);
+            let mut scaled = Image::filled(r.x1 - r.x0, r.y1 - r.y0, [1.0; 4]);
+            sparse.multiply(&mut scaled);
+            let mut mixed = Image::new(scaled.width, scaled.height);
+            for (j, row) in mixed.data.chunks_mut(mixed.width as usize).enumerate() {
+                let source = vec![[1.0; 4]; row.len()];
+                mix_covered_row(row, &source, Some((&sparse, r.y0 as usize + j)), r.x0 as usize, |p, a, k| *p = a.map(|v| v * k));
+            }
+            for actual in [&mixed, &scaled] {
+                for (p, q) in actual.data.iter().zip(&expected.image.data) {
+                    assert!(p[3] == q[3] || (p[3].is_nan() && q[3].is_nan()), "{x} {y} {w} {h} {residual:?}");
+                }
+            }
+        }
     }
 }
