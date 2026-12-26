@@ -39,20 +39,31 @@ pub(crate) struct Canvas {
 /// A byte canvas and any deferred layers above it. Consumers can finish
 /// row pairs without expanding to float. Valid only during the render call.
 pub struct ByteRows<'a> {
-    canvas: &'a Canvas,
+    size: (u32, u32),
+    base: Option<&'a [[u8; 4]]>,
+    waiting: &'a [Warp<Source>],
     to: Pack,
 }
 
-impl ByteRows<'_> {
+impl<'a> ByteRows<'a> {
+    /// Borrow a complete premultiplied viewer image for the existing row sinks.
+    pub(crate) fn preview(size: (u32, u32), bytes: &'a [u8], to: Pack) -> Option<Self> {
+        let (w, h) = size;
+        let (pixels, tail) = bytes.as_chunks::<4>();
+        if w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) || !tail.is_empty() || (w as usize).checked_mul(h as usize)? != pixels.len() {
+            return None;
+        }
+        Some(Self { size, base: Some(pixels), waiting: &[], to })
+    }
+
     pub fn size(&self) -> (u32, u32) {
-        (self.canvas.width, self.canvas.height)
+        self.size
     }
 
     /// Packed fill colour for omitted columns. A populated base uses
     /// its first pixel, verified against both rows before omitting pixels.
     pub fn background(&self) -> [u8; 4] {
-        let base = self.canvas.shared.as_deref().or(self.canvas.px.as_ref());
-        let mut px = [base.and_then(|pixels| pixels.first().copied()).unwrap_or_default()];
+        let mut px = [self.base.and_then(|pixels| pixels.first().copied()).unwrap_or_default()];
         self.to.convert(&mut px);
         px[0]
     }
@@ -69,27 +80,39 @@ impl ByteRows<'_> {
         self.pair(pair, scratch, true)
     }
 
+    /// Two sorted, disjoint spans, each stored as two tightly packed rows.
+    /// Empty spans take no storage. Fill all omitted cells with [`Self::background`].
+    pub fn draw_pair_runs(&self, pair: usize, scratch: &mut Vec<[u8; 4]>) -> [std::ops::Range<usize>; 2] {
+        let (w, h) = self.size();
+        if w >= 256 && w.is_multiple_of(2) && pair < h as usize / 2 && self.waiting.len() >= 2 && self.base.is_none() {
+            let spans = effectcraft_raster::warp::draw_byte_pair_runs(self.waiting, 2 * pair, w as usize, scratch);
+            self.to.convert(scratch);
+            return spans;
+        }
+        [self.draw_pair_compact(pair, scratch), 0..0]
+    }
+
     fn pair(&self, pair: usize, scratch: &mut Vec<[u8; 4]>, compact: bool) -> std::ops::Range<usize> {
         let (w, h) = self.size();
         if w == 0 || pair >= h as usize / 2 || !w.is_multiple_of(2) {
             scratch.clear();
             return 0..0;
         }
-        let cols = if let Some(base) = self.canvas.shared.as_deref().or(self.canvas.px.as_ref()) {
+        let cols = if let Some(base) = self.base {
             let stride = 2 * w as usize;
             let pixels = &base[pair * stride..(pair + 1) * stride];
             // Compare before packing. Deferred layers must blend with the
             // premultiplied base, including any nonuniform interior.
             if compact {
-                effectcraft_raster::warp::draw_sparse_byte_pair_over(&self.canvas.waiting, 2 * pair, pixels, base[0], scratch)
+                effectcraft_raster::warp::draw_sparse_byte_pair_over(self.waiting, 2 * pair, pixels, base[0], scratch)
             } else {
                 scratch.clear();
                 scratch.extend_from_slice(pixels);
-                effectcraft_raster::warp::draw_byte_pair_over(&self.canvas.waiting, 2 * pair, scratch);
+                effectcraft_raster::warp::draw_byte_pair_over(self.waiting, 2 * pair, scratch);
                 0..w as usize
             }
         } else {
-            effectcraft_raster::warp::draw_byte_pair(&self.canvas.waiting, 2 * pair, scratch)
+            effectcraft_raster::warp::draw_byte_pair(self.waiting, 2 * pair, scratch)
         };
         self.to.convert(scratch);
         cols
@@ -230,7 +253,12 @@ impl Canvas {
     }
 
     pub fn byte_rows(&self, to: Pack) -> Option<ByteRows<'_>> {
-        (self.window.is_none() && self.img.is_none() && self.waiting.iter().all(Warp::draws_bytes)).then_some(ByteRows { canvas: self, to })
+        (self.window.is_none() && self.img.is_none() && self.waiting.iter().all(Warp::draws_bytes)).then_some(ByteRows {
+            size: (self.width, self.height),
+            base: self.shared.as_deref().or(self.px.as_ref()).map(Vec::as_slice),
+            waiting: &self.waiting,
+            to,
+        })
     }
 
     /// The bytes of [`Canvas::finish`]. The image need not exist for them, if all layers of an 8 bpc
