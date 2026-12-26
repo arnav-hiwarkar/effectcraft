@@ -161,9 +161,9 @@ impl Grid {
         rgba
     }
 
-    fn convert(cx: &Cx<'_>, comp: &Comp, old: Option<&[Card]>, now: &[Card], mode: Mode, input: Input) -> Option<(Self, Pixels)> {
+    fn convert(cx: &Cx<'_>, comp: &Comp, (w, h): (u32, u32), old: Option<&[Card]>, now: &[Card], mode: Mode, input: Input) -> Option<(Self, Pixels)> {
         let pipe = Pipe::of(&cx.project.settings);
-        let mut grid = Self::new(comp.width, comp.height, old.unwrap_or_default(), now);
+        let mut grid = Self::new(w, h, old.unwrap_or_default(), now);
         // A direction change across a cut can split both axes. Bound
         // the product before creating even the first compact picture.
         if (grid.x.len() - 1).checked_mul(grid.y.len() - 1)? > Self::MAX_CELLS {
@@ -327,7 +327,7 @@ impl Cx<'_> {
             || self.frame_times.is_some()
             || self.choice()?.renderer != crate::JobRenderer::Cpu
             || !std::ptr::eq(comp, self.comp()?)
-            || (w, h) != (comp.width, comp.height)
+            || (w, h) != self.aperture(comp)?.size()
             || channels != Channels::Rgb
         {
             return None;
@@ -348,7 +348,7 @@ impl Cx<'_> {
                 return None;
             }
             if old != Some(now.as_slice()) {
-                let (grid, small) = Grid::convert(self, comp, old, now, mode, input)?;
+                let (grid, small) = Grid::convert(self, comp, (w, h), old, now, mode, input)?;
                 converted += (grid.x.len() - 1) * (grid.y.len() - 1);
                 let next = grid.picture(small, picture.as_ref())?;
                 held += usize::from(picture.as_ref().is_some_and(|p| Arc::ptr_eq(p, &next)));
@@ -733,6 +733,43 @@ mod tests {
         comp.layers.push(layer);
         let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
         (project, id)
+    }
+
+    #[test]
+    fn odd_crop_rebases_both_ramp_axes_and_erases_the_previous_pose_after_a_cut() {
+        use effectcraft_project::render_queue::Crop;
+
+        let (project, id) = shallow_ramp();
+        let settings = RenderSettings { color_depth: ColorDepth::Bpc32, ..Default::default() };
+        // 177 × 113 is fitted to 176 × 112. Both ramps lose leading
+        // samples, and their phases differ from those on the full canvas.
+        let crop = Crop { enabled: true, left: 31, top: 27, right: 48, bottom: 4, ..Default::default() };
+        let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+        let job = job(&project, id, &settings, &output);
+        let mut cx = Cx::new(&job);
+        cx.clip_crop = true;
+        cx.sparse_tiles = true;
+        let comp = cx.comp().unwrap();
+        let (w, h) = output.output_size(comp, &settings);
+        let size = (Channels::Rgb, w, h);
+        let mut full = cx.renderer();
+        full.cache = None;
+        for input in [Input::Main10 { share_with_gop: false }, Input::Yuv420(Codes420::Eight.into())] {
+            let held = Held::new();
+            let mut frames = block_on(cx.movie_frames(comp, vec![0], &held, size, input));
+            frames.extend(block_on(cx.movie_frames(comp, vec![1, 2, 3], &held, size, input)));
+            assert!(matches!(held.last.lock().unwrap().as_ref().unwrap().proof, Some(Proof::Tiles(..))));
+            assert!(Arc::ptr_eq(&frames[2], &frames[3]));
+            for (k, actual) in frames.iter().enumerate() {
+                let full_image = full.comp_frame(id, comp.frame_rate.tick_of(k as i64));
+                let image = full_image.crop(31, 27, 177, 113);
+                let expected = input.pack(&cx, comp, &image, Channels::Rgb, w, h);
+                let (Pixels::Yuv420(_, got), Pixels::Yuv420(_, want)) = (actual.as_ref(), expected) else { panic!("expected planes") };
+                assert_eq!(*got, want, "frame {k}");
+            }
+        }
+        let input = Input::Yuv420(Codes420::Eight.into());
+        assert!(cx.tile_movie(comp, &[0], None, (Channels::Rgb, comp.width, comp.height), input).is_none());
     }
 
     #[test]
