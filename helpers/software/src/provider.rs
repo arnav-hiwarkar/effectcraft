@@ -15,6 +15,14 @@ pub(super) fn pinned(
         Provider::AomAv1Realtime8 => "aomenc",
         Provider::KvazaarHevcFast => "kvazaar",
     };
+    pinned_program(name, install, sha256)
+}
+
+pub(super) fn pinned_program(
+    name: &str,
+    install: &Install<'_>,
+    sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
+) -> io::Result<File> {
     let path = install.executable;
     if !path.is_absolute() || path.file_name() != Some(OsStr::new(name)) {
         return Err(invalid("expected the absolute path of the selected encoder"));
