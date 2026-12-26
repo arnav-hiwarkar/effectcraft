@@ -4,6 +4,7 @@
 
 pub mod client;
 pub mod jobs;
+pub mod vt;
 pub mod wire;
 
 use std::path::{Path, PathBuf};
