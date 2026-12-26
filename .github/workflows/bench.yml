@@ -1,93 +1,30 @@
 name: Bench
 on:
   push:
-    branches: ['10wh/bench*']
+    branches: ['10wh/bench-hw*']
 permissions:
   contents: write
-concurrency: { group: bench, cancel-in-progress: true }
 defaults:
   run: { shell: 'bash -eo pipefail {0}' }
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: base, ref: 10wh/base }
-          - { name: backdrop, ref: 10wh/backdrop }
-          - { name: held, ref: 10wh/held-frames }
+  handoff:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-        with: { ref: '${{ matrix.ref }}', fetch-depth: 0 }
+        with: { ref: 10wh/hw-encode, fetch-depth: 0 }
       - run: |
           sudo apt-get update -q
           sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: bench-${{ matrix.name }}-${{ github.sha }}
-          restore-keys: |
-            bench-${{ matrix.name }}-
-            bench-
-      - run: cargo build --release -p effectcraft-cli
-      - run: cp target/release/effectcraft-cli cli-${{ matrix.name }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cli-${{ matrix.name }}
-          path: cli-${{ matrix.name }}
-  test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-        with: { ref: 10wh/backdrop, fetch-depth: 0 }
+      - uses: Swatinem/rust-cache@v2
+        with: { prefix-key: hw-release }
       - run: |
-          sudo apt-get update -q
-          sudo apt-get install -qy pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libasound2-dev
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: benchtest-${{ github.sha }}
-          restore-keys: benchtest-
-      - run: cargo fmt --all --check 2>&1 | tee -a test.txt
-      - run: cargo clippy -p effectcraft-render -p effectcraft-export -p effectcraft-effects --all-targets -- -D warnings 2>&1 | tee -a test.txt
-        if: always()
-      - run: cargo test --no-fail-fast -p effectcraft-render -p effectcraft-export -p effectcraft-effects 2>&1 | tee -a test.txt
-        if: always()
-        env: { CARGO_PROFILE_DEV_DEBUG: '0' }
-      - run: |
-          git fetch -q origin 10wh/bench && git show FETCH_HEAD:bench/publish.sh > publish.sh
-          bash publish.sh test test.txt
-        if: always()
-        env: { GH_TOKEN: '${{ github.token }}' }
-  bench:
-    needs: build
-    strategy:
-      fail-fast: false
-      matrix: { part: [profile, held, backdrop, alloc, formats] }
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with: { path: b, merge-multiple: true }
-      - run: |
-          sudo apt-get update -q
-          sudo apt-get install -qy libfontconfig1 libasound2t64 libjemalloc2 libmimalloc2.0 libtcmalloc-minimal4t64
-          sudo apt-get install -qy linux-tools-$(uname -r) || sudo apt-get install -qy linux-tools-azure
-          sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          chmod +x b/cli-*
-          nproc; free -m; lscpu | grep -i 'model name'
-      - run: bash bench/all.sh ${{ matrix.part }} 2>&1 | tee results.txt
-        env: { BENCH: '${{ github.workspace }}/b' }
-      - run: bash bench/publish.sh ${{ matrix.part }} results.txt b/perf-*.txt
-        if: always()
+          git fetch -q origin ${{ github.sha }}
+          mkdir /tmp/b && git archive ${{ github.sha }} hw bench | tar x -C /tmp/b
+          cp /tmp/b/hw/null_helper.rs crates/host/examples/
+          cargo build --release -p effectcraft-cli
+          cargo build --release -p effectcraft-host --examples
+      - run: bash /tmp/b/hw/run.sh 2>&1 | tee results.txt
+      - if: always()
+        run: bash /tmp/b/bench/publish.sh hw-handoff results.txt
         env: { GH_TOKEN: '${{ github.token }}' }
