@@ -239,3 +239,25 @@ fn eyedropper_reads_only_the_clipped_sample() {
     let Some((extra, _)) = super::effect_readback_bytes("ec.generate.eyedropperfill", &[("samplePoint", pt(-30.0, 8.0))]) else { return };
     assert_eq!(extra, 0);
 }
+
+#[test]
+fn overlapping_fades_on_sparse_tiles_match_separate_cpu_passes() {
+    for overlay in [off(), on()] {
+        env_case(
+            "ec.obsolete.pathtext",
+            &[
+                ("text", text("  ABCDEFGHIJK")),
+                ("pathOptions/shapeType", e(3)),
+                ("pathOptions/controlPoints/vertex1", pt(6.125, 26.25)),
+                ("pathOptions/controlPoints/vertex2", pt(69.0, 26.25)),
+                ("character/size", n(11.0)),
+                ("character/tracking", n(-3.5)),
+                ("fillAndStroke/displayOptions", e(3)),
+                ("fillAndStroke/strokeWidth", n(2.25)),
+                ("advanced/visibleCharacters", n(12.875)),
+                ("advanced/fadeTime", n(100.0)),
+                ("compositeOnOriginal", overlay),
+            ],
+        );
+    }
+}

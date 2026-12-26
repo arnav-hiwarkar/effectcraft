@@ -292,39 +292,28 @@ fn fg2_adv_bolt(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// textfx::text_px over the previous pass: aux = (fill, outer, inner) coverages.
-// u[0] = (display, keep the layer, stroked, inner ring); f[0] = fill, f[1] = stroke colour;
-// f[2].x = opacity.
+// textfx::text_px over the previous pass. u[2] = display, keep the layer,
+// stroked, inner ring. f[4] = fill, f[5] = stroke, f[6].x = first opacity.
 fn fg2_tint(c: vec4<f32>, a0: f32) -> vec4<f32> {
     let a = clamp(a0 * c.w, 0.0, 1.0);
     return vec4<f32>(c.xyz * a, a);
 }
 
-@compute @workgroup_size(16, 16)
-fn fg2_text(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let p = vec2<i32>(gid.xy);
-    if (!fg2_inside(p)) {
-        return;
-    }
-    let cov = textureLoad(aux, p, 0);
-    let op = P.f[2].x;
+fn fg2_text_over(base: vec4<f32>, cov: vec4<f32>, op: f32) -> vec4<f32> {
     let f = cov.x * op;
     var ring = 0.0;
-    if (P.u[0].z != 0u) {
+    if (P.u[2].z != 0u) {
         var inner = 0.0;
-        if (P.u[0].w != 0u) {
+        if (P.u[2].w != 0u) {
             inner = cov.z;
         }
         ring = max(cov.y - inner, 0.0);
     }
     let s = ring * op;
-    var o = vec4<f32>(0.0);
-    if (P.u[0].y != 0u) {
-        o = textureLoad(src, p, 0);
-    }
-    let fill = fg2_tint(P.f[0], f);
-    let stroke = fg2_tint(P.f[1], s);
-    switch P.u[0].x {
+    var o = base;
+    let fill = fg2_tint(P.f[4], f);
+    let stroke = fg2_tint(P.f[5], s);
+    switch P.u[2].x {
         case 1u: {
             o = fg2_over(o, stroke);
         }
@@ -337,6 +326,53 @@ fn fg2_text(@builtin(global_invocation_id) gid: vec3<u32>) {
         default: {
             o = fg2_over(o, fill);
         }
+    }
+    return o;
+}
+
+@compute @workgroup_size(16, 16)
+fn fg2_text(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let p = vec2<i32>(gid.xy);
+    if (!fg2_inside(p)) {
+        return;
+    }
+    var o = vec4<f32>(0.0);
+    if (P.u[2].y != 0u) {
+        o = textureLoad(src, p, 0);
+    }
+    let rg = fg2_tile(p, P.u[0].z);
+    let stride = P.u[0].y;
+    if (stride == 10u) {
+        textureStore(out, p, fg2_text_over(o, fg2_coverage(p, rg), P.f[6].x));
+        return;
+    }
+
+    // Grouped segments carry the pass ordinal and opacity at slots 6 and 7.
+    // Each tile lists only touching passes, in order. Apply the first pass
+    // even on empty tiles, since it may clear the underlying layer.
+    var k = rg.x;
+    var first = true;
+    while (k < rg.y) {
+        let at = P.u[0].x + u32(data[k]) * stride;
+        let ordinal = data[at + 6u];
+        if (first && ordinal != 0.0) {
+            o = fg2_text_over(o, vec4<f32>(0.0), P.f[6].x);
+        }
+        first = false;
+        let start = k;
+        k++;
+        while (k < rg.y) {
+            let next_at = P.u[0].x + u32(data[k]) * stride;
+            if (data[next_at + 6u] != ordinal) {
+                break;
+            }
+            k++;
+        }
+        let cov = fg2_coverage(p, vec2<u32>(start, k));
+        o = fg2_text_over(o, cov, data[at + 7u]);
+    }
+    if (first) {
+        o = fg2_text_over(o, vec4<f32>(0.0), P.f[6].x);
     }
     textureStore(out, p, o);
 }
