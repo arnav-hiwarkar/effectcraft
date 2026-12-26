@@ -17,7 +17,7 @@ pub use hevc_order::HevcOrder;
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use craft_media::bitstream::unescape_rbsp;
 use craft_media::isobmff::{Av1Config, AvcConfig, CodecConfig, FourCc, HevcConfig, HevcNalArray, HevcSps, SampleEntry};
@@ -242,6 +242,11 @@ pub trait HardwareJob: Send {
     fn submit_surface(&mut self, _bytes: &[u8]) -> Result<()> {
         Err(ExportError::Unsupported("no semiplanar transport".into()))
     }
+    /// Submit the preceding immutable surface again at the next display
+    /// index. False consumes nothing and requests a normal upload.
+    fn repeat_surface(&mut self) -> Result<bool> {
+        Ok(false)
+    }
     /// Low-aligned planar 10-bit codes in the same order as submit.
     fn submit10(&mut self, _y: &[u16], _u: &[u16], _v: &[u16]) -> Result<()> {
         Err(ExportError::Unsupported("no hardware Main10 input".into()))
@@ -350,6 +355,7 @@ pub(crate) struct InputTraffic {
     planar: AtomicU64,
     surface: AtomicU64,
     mapped: AtomicU64,
+    repeated: AtomicU64,
     expected: u64,
     pixels: u64,
     depth: u8,
@@ -367,6 +373,7 @@ impl InputTraffic {
         let planar = self.planar.load(Ordering::Relaxed);
         let surface = self.surface.load(Ordering::Relaxed);
         let mapped = self.mapped.load(Ordering::Relaxed);
+        let repeated = self.repeated.load(Ordering::Relaxed);
         let accepted = u128::from(planar) + u128::from(surface);
         let (layout, bpp, bytes) =
             if self.depth == 10 { ("P010LE", "3", u128::from(self.pixels) * 3) } else { ("NV12", "1.5", u128::from(self.pixels) * 3 / 2) };
@@ -378,6 +385,14 @@ impl InputTraffic {
             self.depth,
             accepted * bytes
         );
+        if repeated != 0 {
+            let all = accepted + u128::from(repeated);
+            let avg = (accepted * bytes) as f64 / (all * u128::from(self.pixels)) as f64;
+            summary.push_str(&format!(
+                ", {repeated} additional retained submissions ({} input bytes avoided, {avg:.3} B/px across all submissions)",
+                u128::from(repeated) * bytes
+            ));
+        }
         if mapped != 0 {
             summary.push_str(&format!(", {mapped} from GPU mappings ({} bytes borrowed, helper transfer remains)", u128::from(mapped) * bytes));
         }
@@ -443,6 +458,8 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
 
 pub(crate) struct Hardware<'a> {
     job: Box<dyn HardwareJob + 'a>,
+    // Weak identity prevents address reuse without pinning the GPU slot.
+    previous: Option<Weak<Pixels>>,
     traffic: Arc<InputTraffic>,
     bit_depth: u8,
     width: u32,
@@ -496,6 +513,7 @@ impl<'a> Hardware<'a> {
         tag_nclx_limited(&mut entry, codes);
         let samples = Samples::new(r, reorder);
         Ok(Hardware {
+            previous: (job.accepts_surface() && job.uses_hardware_api() && std::env::var("EFFECTCRAFT_RETAIN_SURFACE").is_ok_and(|v| v == "1")).then(Weak::new),
             traffic: Arc::new(InputTraffic::new(r, job.accepts_surface(), render)),
             job,
             bit_depth: r.bit_depth,
@@ -598,8 +616,28 @@ impl VideoEncoder for Hardware<'_> {
     fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
         self.encode_with_priors(pixels, index, None)
     }
+    fn encode_shared(&mut self, pixels: &Arc<Pixels>, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
+        if let Some(previous) = &self.previous
+            && matches!(&**pixels, Pixels::ByteSurface(..) | Pixels::Surface(..) | Pixels::Mapped(_))
+        {
+            let current = Arc::downgrade(pixels);
+            if index == self.samples.submitted && previous.ptr_eq(&current) && self.job.repeat_surface()? {
+                self.traffic.repeated.fetch_add(1, Ordering::Relaxed);
+                self.samples.submitted += 1;
+                let packets = self.job.take_packets()?;
+                return self.checked(packets, false);
+            }
+            let packets = self.encode_with_priors(pixels, index, hints)?;
+            self.previous = Some(current);
+            return Ok(packets);
+        }
+        self.encode_with_priors(pixels, index, hints)
+    }
     fn encode_with_priors(&mut self, pixels: &Pixels, index: u64, hints: Option<&Priors>) -> Result<Vec<Packet>> {
-        // Even on a held frame the helper must receive its own picture and timestamp.
+        // A planar or unshared submission also breaks the chain.
+        if let Some(previous) = &mut self.previous {
+            *previous = Weak::new();
+        }
         if index != self.samples.submitted {
             return Err(ExportError::Encode("hardware stream skipped or repeated a frame index".into()));
         }
