@@ -75,6 +75,8 @@ pub(crate) struct Kept<'a> {
 pub(crate) enum RateReuse {
     Groups,
     Whole,
+    #[cfg(not(target_arch = "wasm32"))]
+    Spill,
 }
 
 // Bound packet descriptors and the frame-key walk independently of payload size.
@@ -447,7 +449,7 @@ impl<'c, 'a> Stream<'c, 'a> {
     pub fn new(cx: &'c Cx<'a>, comp: &'c Comp, plan: StreamPlan, describe: impl FnOnce() -> String) -> Option<Self> {
         let kept = cx.kept.as_ref().filter(|_| plan.reusable())?;
         let StreamPlan { grid, placed, per_frame, total } = plan;
-        let whole = placed && kept.rate_reuse == RateReuse::Whole;
+        let whole = placed && kept.rate_reuse != RateReuse::Groups;
         let about = describe();
         // Where it is written and the sound beside it change no picture.
         let module = OutputModule {
@@ -508,6 +510,16 @@ impl<'c, 'a> Stream<'c, 'a> {
     fn ended(mut h: Hash128, frames: u64) -> u128 {
         h.write_u64(frames);
         h.finish()
+    }
+
+    /// Only a strict MP4 output can discard a staged movie after a late read failure.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spill_enabled(&self) -> bool {
+        self.whole
+            && self.kept.rate_reuse == RateReuse::Spill
+            && self.per_frame == 1
+            && !self.cx.job.options.staged_timeline
+            && matches!(self.cx.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
     }
 
     fn history_fits(&self) -> bool {

@@ -294,6 +294,14 @@ pub async fn export_continuous_async(job: &Job<'_>, progress: &mut dyn FnMut(&Pr
     export_with_policy(job, progress, kept::RateReuse::Whole).await
 }
 
+/// Like [`export_continuous_async`], opting into disk-backed complete histories for
+/// privately staged, rate-controlled MP4. Cache capacity and free space can still
+/// prevent reuse. Other formats and independent groups keep their usual limits.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn export_continuous_spill_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
+    export_with_policy(job, progress, kept::RateReuse::Spill).await
+}
+
 async fn export_with_policy(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool, policy: kept::RateReuse) -> Result<Report> {
     let t0 = Instant::now();
     let mut cx = Cx::new(job);
