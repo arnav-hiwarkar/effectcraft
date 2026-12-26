@@ -1410,6 +1410,40 @@ impl<'a> Cx<'a> {
         (1..frames).all(|i| ready() && self.held_key(comp, i) == Some(key)) && ready()
     }
 
+    /// The AV1 helper opens before the first movie batch chooses a renderer.
+    /// Require a constant picture independently on every possible winner.
+    /// The keys need not match across renderers: only the winner's frames
+    /// are submitted, and the helper still checks every packed picture.
+    /// Per-frame timings are fine since this preflight suppresses no draws.
+    pub(crate) fn one_av1_picture(&self, frames: u64, budget: std::time::Duration) -> bool {
+        use crate::JobRenderer::{Cpu, Gpu};
+
+        let start = Instant::now();
+        let ready = || self.can_hold() && start.elapsed() < budget;
+        if !(2..=600).contains(&frames) || !self.job.options.strict_footage || !ready() {
+            return false;
+        }
+        let Some(comp) = self.comp() else { return false };
+        let constant = |on| {
+            let renderer = self.renderer_on(on);
+            let mut first = None;
+            (0..frames).all(|i| {
+                if !ready() {
+                    return false;
+                }
+                let FrameSample::Progressive(t) = self.job.settings.sample(comp, i) else { return false };
+                let Some(key) = renderer.held_key(self.job.comp, t) else { return false };
+                *first.get_or_insert(key) == key
+            })
+        };
+        let proven = match self.choice() {
+            Some(c) => constant(c.renderer),
+            None if self.job.settings.frame_count(comp) < PROBE_MIN_JOB => constant(Gpu),
+            None => constant(Cpu) && constant(Gpu),
+        };
+        proven && ready()
+    }
+
     /// Count the final contiguous run only. A preceding uncertain or
     /// different picture remains a real input. Never use a key comparison
     /// alone as permission to publish a repeated picture.
@@ -5873,6 +5907,19 @@ mod tests {
         assert!(cx.one_movie_picture(4, std::time::Duration::MAX));
         assert!(!cx.one_movie_picture(7, std::time::Duration::MAX));
         assert!(!cx.one_movie_picture(4, std::time::Duration::ZERO));
+        // External AV1 opens before the automatic selection probe. Checking
+        // a static prefix must neither choose a compositor nor hide a pulse.
+        let mut auto = Cx::new(&job);
+        *auto.choice.get_mut().unwrap() = None;
+        auto.frame_times = Some(Mutex::default());
+        assert!(auto.one_av1_picture(4, std::time::Duration::MAX));
+        assert!(!auto.one_av1_picture(7, std::time::Duration::MAX));
+        assert!(!auto.one_av1_picture(4, std::time::Duration::ZERO));
+        assert!(auto.choice().is_none());
+        assert!(auto.frame_times.as_ref().unwrap().lock().unwrap().is_empty());
+        let gpu = settled(crate::JobRenderer::Gpu);
+        assert!(gpu.one_av1_picture(4, std::time::Duration::MAX));
+        assert!(!gpu.one_av1_picture(7, std::time::Duration::MAX));
         // Equal endpoints must never absorb the middle pulse. At frame
         // five the new run is only one picture long.
         assert_eq!(cx.movie_tail(4, std::time::Duration::MAX), 4);

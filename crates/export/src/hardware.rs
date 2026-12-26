@@ -636,7 +636,12 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
             None
         };
         let hint = std::cell::OnceCell::new();
-        let one_picture = |budget| *hint.get_or_init(|| cx.one_movie_picture(request.frames, budget));
+        let one_picture = |budget| {
+            *hint.get_or_init(|| match request.codec {
+                HardwareCodec::Av1 => cx.one_av1_picture(request.frames, budget),
+                _ => cx.one_movie_picture(request.frames, budget),
+            })
+        };
         let suffix = std::cell::OnceCell::new();
         let tail = |budget| *suffix.get_or_init(|| cx.movie_tail(request.frames, budget));
         let job = hook.open_with_picture_hints(&request, cx.job.options.stop, &one_picture, &tail)?;

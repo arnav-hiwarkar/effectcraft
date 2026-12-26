@@ -254,7 +254,7 @@ impl Software {
                     return Err(HardwareRefusal::Stopped);
                 }
                 if !proven || Instant::now() >= by {
-                    return Err(declined("SVT hold could not establish one static CPU picture within the startup budget".into()));
+                    return Err(declined("SVT hold could not establish one static CPU picture or GPU picture for each possible renderer in time".into()));
                 }
             }
             let expected_sha256 = self.pin.ok_or_else(|| declined("missing SVT helper pin".into()))?;
