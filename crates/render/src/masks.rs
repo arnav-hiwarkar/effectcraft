@@ -368,39 +368,56 @@ pub fn apply(ctx: &EvalCtx, layer: &Layer, buf: &mut Buf, blur: MaskBlur) -> boo
     // Masks may extend past the source: the buffer keeps its size (pixels outside the layer stay
     // empty), but a feathered mask is blurred on a padded grid, so the feather of an edge outside
     // the buffer still reaches into it (`feathered`).
-    let n = (buf.img.width * buf.img.height) as usize;
     let first_sub = matches!(list[0].kind, GroupKind::Mask { mode: MaskMode::Subtract, .. });
-    let mut acc = vec![if first_sub { 1.0f32 } else { 0.0 }; n];
+    let initial = if first_sub { 1.0f32 } else { 0.0 };
+    let single = list.len() == 1;
+    let mut acc: Option<Vec<f32>> = None;
     // The first mask has nothing to combine with. Intersect and Darken would multiply or
     // minimise against that empty coverage and hide the layer; they cover like Add instead.
     // Lighten and Difference already do. Filling the accumulator first would make Add show
     // the whole layer.
-    let mut first = true;
     for g in list {
         let GroupKind::Mask { mode, inverted, .. } = g.kind else { continue };
         let Some(mut cov) = coverage(ctx, layer, g, buf, blur) else { continue };
-        let mode = if first && matches!(mode, MaskMode::Intersect | MaskMode::Darken) { MaskMode::Add } else { mode };
-        first = false;
+        let mode = if acc.is_none() && matches!(mode, MaskMode::Intersect | MaskMode::Darken) { MaskMode::Add } else { mode };
         let op = (ctx.f(layer, g, "opacity", 100.0) / 100.0) as f32;
-        cov.data.par_iter_mut().for_each(|c| {
-            if inverted {
-                *c = 1.0 - *c;
-            }
-            *c *= op;
-        });
-        acc.par_iter_mut().zip(cov.data.par_iter()).for_each(|(a, &c)| {
-            *a = match mode {
-                MaskMode::Add => *a + c - *a * c,
-                MaskMode::Subtract => *a * (1.0 - c),
-                MaskMode::Intersect => *a * c,
+        let combine = |a: f32, coverage: f32| {
+            let c = (if inverted { 1.0 - coverage } else { coverage }) * op;
+            match mode {
+                MaskMode::Add => a + c - a * c,
+                MaskMode::Subtract => a * (1.0 - c),
+                MaskMode::Intersect => a * c,
                 MaskMode::Lighten => a.max(c),
                 MaskMode::Darken => a.min(c),
-                MaskMode::Difference => (*a - c).abs(),
-                MaskMode::None => *a,
-            };
-        });
+                MaskMode::Difference => (a - c).abs(),
+                MaskMode::None => a,
+            }
+        };
+        // A lone mask can go straight onto the pixels. For a stack, keep the
+        // first coverage as the accumulator until all masks have been resolved.
+        if single {
+            buf.img.data.par_iter_mut().zip(&cov.data).for_each(|(p, &v)| {
+                let factor = combine(initial, v);
+                for c in p {
+                    *c *= factor;
+                }
+            });
+            return true;
+        }
+        if let Some(a) = &mut acc {
+            a.par_iter_mut().zip(&cov.data).for_each(|(a, &v)| *a = combine(*a, v));
+        } else {
+            cov.data.par_iter_mut().for_each(|v| *v = combine(initial, *v));
+            acc = Some(cov.data);
+        }
     }
-    buf.img.mul_mask(&acc);
+    if let Some(a) = acc {
+        buf.img.mul_mask(&a);
+    } else {
+        // Every path disappeared at the sampled times. Keep the initial value
+        // of the first enabled mask, including the full Subtract backdrop.
+        buf.img.mul_mask(&vec![initial; buf.img.data.len()]);
+    }
     true
 }
 

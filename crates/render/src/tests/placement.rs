@@ -425,6 +425,68 @@ fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
     }
 }
 
+#[test]
+fn parented_matte_shutter_keeps_the_feather_outside_the_source_and_the_blur_tail() {
+    let (mut p, cid, comp) = setup();
+    let end = Tick::from_seconds_f64(1.0);
+    let moving = |x, y, dx| {
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([x - dx, y, 0.0])), Keyframe::new(end, Value::Vec3([x + dx, y, 0.0]))]
+    };
+    let mut parent = solid(&mut p, &comp, [1.0; 3], 10, 10);
+    parent.props.prop_mut("transform/position").unwrap().keys = moving(5.0, 5.0, 180.0);
+    let mut matte = solid(&mut p, &comp, [0.2, 0.8, 0.5], 31, 19);
+    matte.parent = Some(parent.id);
+    matte.switches.motion_blur = true;
+    let mut ids = Ids(&mut p.next_id);
+    // The path itself misses the entire layer. Only its padded feather reaches in.
+    let path = ShapePath::rect([35.0, 9.5], 6.0, 30.0);
+    let mut mask = build::mask(&mut ids, "Outside", path.clone(), MaskMode::Subtract, [255, 0, 0]);
+    if let effectcraft_project::GroupKind::Mask { inverted, .. } = &mut mask.kind {
+        *inverted = true;
+    }
+    mask.prop_mut("feather").unwrap().value = Value::Vec2([11.0, 3.0]);
+    mask.prop_mut("path").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Path(path.clone())), Keyframe::new(end, Value::Path(path.clone()))];
+    matte.props.sub_mut("masks").unwrap().children.push(mask.into());
+    let mut neutral = build::mask(&mut ids, "Zero", path, MaskMode::Add, [255, 0, 0]);
+    neutral.prop_mut("opacity").unwrap().value = Value::Scalar(0.0);
+    add_effect_200(&mut p, &mut matte, "ec.blur.gaussian", &[("blurriness", Value::Scalar(4.0))]);
+    let mut stacked = matte.clone();
+    stacked.props.sub_mut("masks").unwrap().children.push(neutral.into());
+    let mut fill = solid(&mut p, &comp, [0.8, 0.2, 0.7], 23, 17);
+    fill.props.prop_mut("transform/position").unwrap().keys = moving(115.25, 50.5, -120.0);
+    fill.switches.motion_blur = true;
+    fill.blend_mode = BlendMode::Screen;
+    fill.preserve_transparency = true;
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.shutter_angle = 360.0;
+    c.shutter_phase = -180.0;
+    c.motion_blur_samples = 11;
+    c.layers.extend([matte, fill, parent]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+    // Force the stacked mask accumulator and full canvas placement as the oracle.
+    let provider = r.layer_buf(&ctx, &stacked).unwrap();
+    assert!(r.placement(&ctx, &stacked, &provider).matrices.len() > 1);
+    let mut full_matte = crate::Image::new(200, 100);
+    r.place(&ctx, &stacked, &provider, &mut full_matte, BlendMode::Normal, 1.0);
+    assert!(full_matte.data.iter().any(|p| p[3] > 0.0));
+    let mut layer = ctx.comp.layers[1].clone();
+    let source = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+    assert!(r.placement(&ctx, &layer, &source.body).matrices.len() > 1);
+    let mut iso = crate::Image::new(200, 100);
+    r.place(&ctx, &layer, &source.body, &mut iso, BlendMode::Normal, 1.0);
+    let backdrop = crate::Image::filled(200, 100, [0.1, 0.2, 0.3, 0.6]);
+    for kind in MatteKind::ALL {
+        layer.track_matte = Some(TrackMatte { layer: stacked.id, kind });
+        let (mut actual, mut full) = (backdrop.clone(), backdrop.clone());
+        r.composite_iso_with(&ctx, &layer, iso.clone(), &mut full, 1.0, Some(full_matte.clone()));
+        r.draw_layer(&ctx, &layer, &mut actual, false);
+        assert_ne!(full.data, backdrop.data);
+        assert!(actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?}");
+    }
+}
+
 /// Only what an adjustment layer covers, and what its blur reads around that, is worked out.
 #[test]
 fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
