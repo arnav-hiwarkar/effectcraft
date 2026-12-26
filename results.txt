@@ -1,0 +1,1048 @@
+#### moving4k png-rgb
+exit 0 wall 2.57 cpu 8.06 cores 3.14 rss 1601MB
+exit 0 wall 3.09 cpu 8.19 cores 2.65 rss 1518MB
+10 MB written
+timing: export took 2.94 s for 18 frames (6.13 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing measured together 2.80 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: PNG Sequence, built-in software encoder (not a hardware encoder)
+samples 8168, in the program 5564
+## functions
+  7.9%  raster/src/blur/strips.rs 
+  5.1%  raster/src/blur/strips.rs {closure#1}
+  4.7%  raster/src/lib.rs round_half_up
+  4.0%  raster/src/warp.rs bilerp
+  3.9%  raster/src/warp.rs sample_bilinear_fast
+  2.7%  raster/src/over.rs {closure#0}
+  2.5%  effects/src/misc.rs {closure#0}
+  2.4%  render/src/layers.rs spread
+  1.9%  raster/src/warp.rs sample
+  1.7%  export/src/lib.rs Vec>>
+  1.6%  raster/src/lib.rs bilinear_inside
+  1.5%  raster/src/over.rs put
+  1.5%  render/src/layers.rs of
+  1.4%  raster/src/lib.rs whole
+  1.2%  (library) effectcraft_raster::over::quantize_part (.llvm.17308389185133098127)
+  1.1%  raster/src/warp.rs is_clear
+  1.0%  raster/src/blur/strips.rs {closure#2}
+  1.0%  raster/src/warp.rs {closure#0}
+  1.0%  render/src/shapes.rs {closure#0}
+  1.0%  (library) ss::Compressor<core::io::cursor::Cursor<alloc::vec::Vec>>>::write_data
+  0.9%  effects/src/misc.rs {closure#1}
+  0.9%  raster/src/lib.rs sample_bilinear
+  0.8%  raster/src/blur.rs {closure#2}
+  0.8%  (library) png::filter::filter_internal
+  0.8%  (library) {closure#0}
+  0.6%  effects/src/util.rs {closure#2}
+  0.6%  (library) filter_paeth_fpnge
+  0.6%  raster/src/warp.rs run
+## outermost
+  8.1%  raster/src/blur/strips.rs effectcraft_raster::blur::strips::pass::
+  6.4%  raster/src/over.rs effectcraft_raster::over::over_part::
+  5.5%  raster/src/warp.rs {closure#2}<effectcraft_raster::warp::Each>
+  5.3%  raster/src/blur/strips.rs {closure#1}
+  5.3%  raster/src/warp.rs effectcraft_raster::warp::draw_warps_bytes::{closure_env#0}>
+  4.5%  render/src/layers.rs {closure#3}
+  3.8%  raster/src/lib.rs ::sample_bilinear
+  3.0%  raster/src/over.rs {closure#0}
+  2.8%  raster/src/over.rs aft_raster::over::quantize_part (.llvm.17308389185133098127)
+  2.5%  effects/src/misc.rs {closure#0}
+  1.7%  export/src/lib.rs t::write_pixels::<core::io::cursor::Cursor<alloc::vec::Vec>>
+  1.2%  raster/src/blur/strips.rs {closure#2}
+  1.1%  render/src/shapes.rs effectcraft_render::shapes::paint::::{closure#0}
+  1.0%  raster/src/warp.rs raw::<[f32; 4], effectcraft_raster::warp::Each>::{closure#0}
+  0.9%  effects/src/color2.rs effectcraft_effects::color2::curves::{closure#2}
+  0.9%  effects/src/misc.rs {closure#1}
+  0.9%  render/src/color.rs {closure#0}
+  0.8%  raster/src/blur.rs {closure#2}
+  0.6%  raster/src/lib.rs ::convert
+  0.5%  raster/src/warp.rs effectcraft_raster::warp::bytes_row
+  0.5%  effects/src/color2.rs {closure#0}
+  0.5%  raster/src/blur.rs {closure#3}
+  0.4%  raster/src/warp.rs ::draw::::{closure#0}
+  0.3%  render/src/text.rs effectcraft_render::text::draw_glyphs
+## lines
+  5.0%  raster/src/blur/strips.rs:45
+  3.2%  raster/src/lib.rs:81
+  2.3%  raster/src/blur/strips.rs:44
+  2.2%  render/src/layers.rs:1081
+  1.9%  raster/src/warp.rs:165
+  1.9%  effects/src/misc.rs:352
+  1.9%  raster/src/blur/strips.rs:119
+  1.8%  raster/src/warp.rs:163
+  1.7%  export/src/lib.rs:664
+  1.4%  raster/src/warp.rs:0
+  1.4%  render/src/layers.rs:1062
+  1.3%  raster/src/warp.rs:299
+  1.2%  raster/src/lib.rs:99
+  1.2%  raster/src/lib.rs:80
+  1.0%  raster/src/warp.rs:538
+  0.9%  raster/src/warp.rs:289
+  0.9%  effects/src/misc.rs:373
+  0.8%  raster/src/over.rs:150
+  0.8%  raster/src/blur/strips.rs:78
+  0.7%  raster/src/blur.rs:249
+  0.7%  raster/src/lib.rs:220
+  0.7%  raster/src/over.rs:138
+  0.7%  raster/src/blur/strips.rs:129
+  0.7%  raster/src/blur/strips.rs:110
+#### moving4k jpeg-rgb
+exit 0 wall 3.98 cpu 12.10 cores 3.04 rss 1636MB
+exit 0 wall 3.48 cpu 12.20 cores 3.51 rss 1582MB
+6 MB written
+timing: export took 3.32 s for 18 frames (5.43 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing measured together 3.20 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: JPEG Sequence, built-in software encoder (not a hardware encoder)
+samples 12197, in the program 9646
+## functions
+  9.0%  export/src/lib.rs Vec>>
+  7.2%  (library) image::codecs::jpeg::transform::fdct
+  4.8%  raster/src/blur/strips.rs 
+  4.8%  (library) rgb_to_ycbcr<image::color::Rgb>
+  3.4%  (library) roundf
+  3.1%  raster/src/lib.rs round_half_up
+  3.1%  raster/src/blur/strips.rs {closure#1}
+  2.6%  (library) itWriter<&mut core::io::cursor::Cursor<alloc::vec::Vec>>>::write_block
+  2.6%  raster/src/warp.rs sample_bilinear_fast
+  2.5%  raster/src/warp.rs bilerp
+  1.9%  raster/src/over.rs {closure#0}
+  1.6%  render/src/layers.rs spread
+  1.6%  effects/src/misc.rs {closure#0}
+  1.4%  raster/src/warp.rs sample
+  1.3%  (library) ::from_bits
+  1.2%  raster/src/lib.rs whole
+  1.2%  raster/src/over.rs put
+  1.2%  (library) get_pixel<image::color::Rgb, &[u8]>
+  1.2%  (library) ::bitxor
+  1.1%  raster/src/lib.rs bilinear_inside
+  1.0%  (library) _ycbcr::<image::images::buffer::ImageBuffer<image::color::Rgb, &[u8]>>
+  0.9%  render/src/layers.rs of
+  0.8%  (library) next
+  0.8%  raster/src/blur/strips.rs {closure#2}
+  0.7%  (library) BitWriter<&mut core::io::cursor::Cursor<alloc::vec::Vec>>>::write_bits
+  0.7%  (library) effectcraft_raster::over::quantize_part (.llvm.17308389185133098127)
+  0.6%  (library) n_bounds<image::images::buffer::ImageBuffer<image::color::Rgb, &[u8]>>
+  0.6%  render/src/shapes.rs {closure#0}
+## outermost
+  9.0%  export/src/lib.rs t::write_pixels::<core::io::cursor::Cursor<alloc::vec::Vec>>
+  4.9%  raster/src/blur/strips.rs effectcraft_raster::blur::strips::pass::
+  4.5%  raster/src/over.rs effectcraft_raster::over::over_part::
+  3.8%  raster/src/warp.rs {closure#2}<effectcraft_raster::warp::Each>
+  3.3%  raster/src/warp.rs effectcraft_raster::warp::draw_warps_bytes::{closure_env#0}>
+  3.3%  raster/src/blur/strips.rs {closure#1}
+  2.9%  render/src/layers.rs {closure#3}
+  2.5%  raster/src/over.rs {closure#0}
+  2.3%  raster/src/lib.rs ::sample_bilinear
+  2.0%  raster/src/over.rs aft_raster::over::quantize_part (.llvm.17308389185133098127)
+  1.6%  effects/src/misc.rs {closure#0}
+  0.9%  raster/src/blur/strips.rs {closure#2}
+  0.7%  render/src/shapes.rs effectcraft_render::shapes::paint::::{closure#0}
+  0.6%  raster/src/warp.rs raw::<[f32; 4], effectcraft_raster::warp::Each>::{closure#0}
+  0.6%  raster/src/blur.rs {closure#2}
+  0.6%  effects/src/color2.rs effectcraft_effects::color2::curves::{closure#2}
+  0.5%  effects/src/misc.rs {closure#1}
+  0.5%  raster/src/warp.rs effectcraft_raster::warp::bytes_row
+  0.5%  render/src/color.rs {closure#0}
+  0.4%  raster/src/lib.rs ::convert
+  0.3%  effects/src/color2.rs {closure#0}
+  0.3%  render/src/layers.rs ::adjust_band::
+  0.3%  raster/src/blur.rs {closure#3}
+  0.2%  render/src/text.rs effectcraft_render::text::draw_glyphs
+## lines
+  7.7%  export/src/lib.rs:657
+  3.0%  raster/src/blur/strips.rs:45
+  1.8%  raster/src/lib.rs:81
+  1.5%  render/src/layers.rs:1081
+  1.4%  raster/src/blur/strips.rs:44
+  1.3%  export/src/lib.rs:655
+  1.2%  effects/src/misc.rs:352
+  1.1%  raster/src/warp.rs:163
+  1.1%  raster/src/warp.rs:165
+  1.1%  raster/src/blur/strips.rs:119
+  1.0%  raster/src/lib.rs:99
+  0.9%  raster/src/warp.rs:0
+  0.8%  raster/src/lib.rs:80
+  0.8%  render/src/layers.rs:1062
+  0.8%  raster/src/warp.rs:538
+  0.8%  raster/src/warp.rs:299
+  0.7%  raster/src/warp.rs:289
+  0.6%  raster/src/blur/strips.rs:78
+  0.6%  raster/src/blur/strips.rs:129
+  0.6%  raster/src/over.rs:138
+  0.5%  raster/src/lib.rs:220
+  0.5%  effects/src/misc.rs:373
+  0.5%  raster/src/over.rs:150
+  0.5%  raster/src/blur.rs:249
+#### moving4k tiff-rgb
+exit 0 wall 2.42 cpu 8.30 cores 3.43 rss 1655MB
+exit 0 wall 2.41 cpu 8.16 cores 3.39 rss 1645MB
+428 MB written
+timing: export took 2.29 s for 18 frames (7.85 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing measured together 2.18 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: TIFF Sequence, built-in software encoder (not a hardware encoder)
+samples 8114, in the program 5195
+## functions
+  8.0%  raster/src/blur/strips.rs 
+  5.3%  raster/src/lib.rs round_half_up
+  4.4%  raster/src/blur/strips.rs {closure#1}
+  4.1%  raster/src/warp.rs bilerp
+  3.9%  raster/src/warp.rs sample_bilinear_fast
+  3.1%  raster/src/over.rs {closure#0}
+  2.4%  render/src/layers.rs spread
+  2.3%  effects/src/misc.rs {closure#0}
+  2.1%  raster/src/warp.rs sample
+  1.8%  raster/src/lib.rs whole
+  1.7%  export/src/lib.rs Vec>>
+  1.7%  raster/src/lib.rs bilinear_inside
+  1.5%  raster/src/over.rs put
+  1.3%  raster/src/blur/strips.rs {closure#2}
+  1.3%  render/src/layers.rs of
+  1.2%  raster/src/warp.rs is_clear
+  1.1%  (library) effectcraft_raster::over::quantize_part (.llvm.17308389185133098127)
+  1.0%  effects/src/misc.rs {closure#1}
+  0.8%  raster/src/lib.rs sample_bilinear
+  0.8%  raster/src/blur.rs {closure#2}
+  0.8%  render/src/shapes.rs {closure#0}
+  0.8%  raster/src/over.rs quantize_part (.llvm.17308389185133098127)
+  0.7%  (library) {closure#0}
+  0.7%  raster/src/warp.rs {closure#0}
+  0.7%  effects/src/util.rs {closure#2}
+  0.6%  raster/src/over.rs {closure#1}
+  0.6%  raster/src/over.rs same
+  0.6%  raster/src/over.rs quantize_row
+## outermost
+  8.1%  raster/src/blur/strips.rs effectcraft_raster::blur::strips::pass::
+  7.1%  raster/src/over.rs effectcraft_raster::over::over_part::
+  5.7%  raster/src/warp.rs {closure#2}<effectcraft_raster::warp::Each>
+  5.2%  raster/src/warp.rs effectcraft_raster::warp::draw_warps_bytes::{closure_env#0}>
+  4.7%  raster/src/blur/strips.rs {closure#1}
+  4.2%  render/src/layers.rs {closure#3}
+  3.9%  raster/src/lib.rs ::sample_bilinear
+  3.7%  raster/src/over.rs {closure#0}
+  3.0%  raster/src/over.rs aft_raster::over::quantize_part (.llvm.17308389185133098127)
+  2.3%  effects/src/misc.rs {closure#0}
+  1.7%  export/src/lib.rs t::write_pixels::<core::io::cursor::Cursor<alloc::vec::Vec>>
+  1.3%  raster/src/blur/strips.rs {closure#2}
+  1.0%  effects/src/misc.rs {closure#1}
+  0.9%  render/src/shapes.rs effectcraft_render::shapes::paint::::{closure#0}
+  0.8%  effects/src/color2.rs effectcraft_effects::color2::curves::{closure#2}
+  0.8%  raster/src/blur.rs {closure#2}
+  0.8%  render/src/color.rs {closure#0}
+  0.8%  raster/src/warp.rs raw::<[f32; 4], effectcraft_raster::warp::Each>::{closure#0}
+  0.8%  raster/src/warp.rs effectcraft_raster::warp::bytes_row
+  0.6%  raster/src/lib.rs ::convert
+  0.5%  render/src/layers.rs ::adjust_band::
+  0.5%  effects/src/color2.rs {closure#0}
+  0.4%  raster/src/blur.rs {closure#3}
+  0.3%  raster/src/warp.rs ::draw::::{closure#0}
+## lines
+  5.0%  raster/src/blur/strips.rs:45
+  3.5%  raster/src/lib.rs:81
+  2.1%  render/src/layers.rs:1081
+  2.1%  raster/src/blur/strips.rs:44
+  2.0%  raster/src/warp.rs:163
+  1.8%  raster/src/warp.rs:165
+  1.8%  effects/src/misc.rs:352
+  1.7%  export/src/lib.rs:664
+  1.6%  raster/src/lib.rs:99
+  1.5%  raster/src/blur/strips.rs:119
+  1.4%  raster/src/warp.rs:0
+  1.3%  raster/src/lib.rs:80
+  1.2%  raster/src/warp.rs:299
+  1.2%  raster/src/warp.rs:538
+  1.1%  render/src/layers.rs:1062
+  1.0%  raster/src/blur/strips.rs:129
+  1.0%  raster/src/warp.rs:289
+  1.0%  effects/src/misc.rs:373
+  0.9%  raster/src/lib.rs:220
+  0.9%  raster/src/over.rs:138
+  0.8%  raster/src/over.rs:150
+  0.8%  raster/src/warp.rs:209
+  0.7%  raster/src/blur.rs:249
+  0.7%  raster/src/over.rs:87
+#### moving4k tga-rgb
+exit 0 wall 2.51 cpu 8.49 cores 3.39 rss 1651MB
+exit 0 wall 2.48 cpu 8.48 cores 3.42 rss 1611MB
+428 MB written
+timing: export took 2.37 s for 18 frames (7.58 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing measured together 2.25 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: Targa Sequence, built-in software encoder (not a hardware encoder)
+samples 8115, in the program 5147
+## functions
+  7.4%  raster/src/blur/strips.rs 
+  5.3%  raster/src/lib.rs round_half_up
+  4.3%  raster/src/blur/strips.rs {closure#1}
+  3.8%  raster/src/warp.rs sample_bilinear_fast
+  3.8%  raster/src/warp.rs bilerp
+  2.8%  export/src/lib.rs Vec>>
+  2.6%  raster/src/over.rs {closure#0}
+  2.2%  render/src/layers.rs spread
+  2.1%  effects/src/misc.rs {closure#0}
+  2.1%  raster/src/warp.rs sample
+  1.6%  raster/src/lib.rs whole
+  1.5%  raster/src/lib.rs bilinear_inside
+  1.5%  raster/src/over.rs put
+  1.4%  render/src/layers.rs of
+  1.2%  (library) effectcraft_raster::over::quantize_part (.llvm.17308389185133098127)
+  1.1%  raster/src/blur/strips.rs {closure#2}
+  1.1%  raster/src/blur.rs {closure#2}
+  0.9%  render/src/shapes.rs {closure#0}
+  0.9%  raster/src/warp.rs is_clear
+  0.9%  effects/src/misc.rs {closure#1}
+  0.8%  raster/src/warp.rs {closure#0}
+  0.8%  raster/src/lib.rs sample_bilinear
+  0.7%  raster/src/blur/strips.rs {closure#0}
+  0.6%  raster/src/over.rs quantize_row
+  0.6%  raster/src/over.rs same
+  0.6%  (library) {closure#0}
+  0.6%  raster/src/over.rs quantize_part (.llvm.17308389185133098127)
+  0.5%  effects/src/color2.rs {closure#0}
+## outermost
+  7.7%  raster/src/blur/strips.rs effectcraft_raster::blur::strips::pass::
+  6.9%  raster/src/over.rs effectcraft_raster::over::over_part::
+  5.4%  raster/src/warp.rs {closure#2}<effectcraft_raster::warp::Each>
+  5.2%  raster/src/warp.rs effectcraft_raster::warp::draw_warps_bytes::{closure_env#0}>
+  4.6%  raster/src/blur/strips.rs {closure#1}
+  4.2%  render/src/layers.rs {closure#3}
+  3.6%  raster/src/over.rs {closure#0}
+  3.5%  raster/src/lib.rs ::sample_bilinear
+  2.8%  export/src/lib.rs t::write_pixels::<core::io::cursor::Cursor<alloc::vec::Vec>>
+  2.8%  raster/src/over.rs aft_raster::over::quantize_part (.llvm.17308389185133098127)
+  2.1%  effects/src/misc.rs {closure#0}
+  1.2%  raster/src/blur/strips.rs {closure#2}
+  1.1%  raster/src/blur.rs {closure#2}
+  1.0%  render/src/shapes.rs effectcraft_render::shapes::paint::::{closure#0}
+  0.9%  raster/src/warp.rs raw::<[f32; 4], effectcraft_raster::warp::Each>::{closure#0}
+  0.9%  effects/src/misc.rs {closure#1}
+  0.8%  render/src/color.rs {closure#0}
+  0.8%  effects/src/color2.rs effectcraft_effects::color2::curves::{closure#2}
+  0.7%  raster/src/warp.rs effectcraft_raster::warp::bytes_row
+  0.6%  effects/src/color2.rs {closure#0}
+  0.5%  raster/src/blur.rs {closure#3}
+  0.5%  raster/src/lib.rs ::convert
+  0.5%  render/src/layers.rs ::adjust_band::
+  0.3%  raster/src/warp.rs ::draw::::{closure#0}
+## lines
+  4.6%  raster/src/blur/strips.rs:45
+  3.3%  raster/src/lib.rs:81
+  2.1%  render/src/layers.rs:1081
+  2.0%  raster/src/blur/strips.rs:44
+  1.8%  export/src/lib.rs:664
+  1.8%  raster/src/warp.rs:165
+  1.7%  effects/src/misc.rs:352
+  1.6%  raster/src/warp.rs:163
+  1.5%  raster/src/lib.rs:80
+  1.4%  raster/src/blur/strips.rs:119
+  1.3%  render/src/layers.rs:1062
+  1.3%  raster/src/lib.rs:99
+  1.2%  raster/src/warp.rs:0
+  1.2%  raster/src/warp.rs:299
+  1.0%  raster/src/warp.rs:289
+  1.0%  export/src/lib.rs:676
+  1.0%  raster/src/blur.rs:249
+  0.9%  raster/src/warp.rs:538
+  0.9%  raster/src/blur/strips.rs:129
+  0.9%  effects/src/misc.rs:373
+  0.8%  raster/src/over.rs:87
+  0.8%  raster/src/blur/strips.rs:78
+  0.7%  raster/src/over.rs:150
+  0.7%  raster/src/lib.rs:220
+#### moving4k png-rgba
+exit 0 wall 2.37 cpu 8.14 cores 3.43 rss 1560MB
+exit 0 wall 2.26 cpu 7.74 cores 3.42 rss 1580MB
+12 MB written
+timing: export took 2.15 s for 18 frames (8.36 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing measured together 2.04 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: PNG Sequence, built-in software encoder (not a hardware encoder)
+samples 7901, in the program 5420
+## functions
+  7.9%  raster/src/blur/strips.rs 
+  5.2%  raster/src/lib.rs round_half_up
+  4.4%  raster/src/warp.rs sample_bilinear_fast
+  4.4%  raster/src/blur/strips.rs {closure#1}
+  3.8%  raster/src/warp.rs bilerp
+  3.3%  raster/src/over.rs {closure#0}
+  2.4%  effects/src/misc.rs {closure#0}
+  2.2%  render/src/layers.rs spread
+  1.9%  raster/src/warp.rs sample
+  1.6%  raster/src/lib.rs whole
+  1.6%  render/src/layers.rs of
+  1.6%  raster/src/lib.rs bilinear_inside
+  1.5%  raster/src/over.rs put
+  1.3%  (library) effectcraft_raster::over::quantize_part (.llvm.17308389185133098127)
+  1.2%  (library) ss::Compressor<core::io::cursor::Cursor<alloc::vec::Vec>>>::write_data
+  1.1%  (library) filter_paeth_fpnge
+  1.1%  raster/src/warp.rs is_clear
+  1.0%  (library) png::filter::filter_internal
+  0.9%  raster/src/lib.rs sample_bilinear
+  0.9%  raster/src/blur/strips.rs {closure#2}
+  0.8%  effects/src/misc.rs {closure#1}
+  0.8%  render/src/shapes.rs {closure#0}
+  0.8%  raster/src/warp.rs {closure#0}
+  0.8%  raster/src/blur.rs {closure#2}
+  0.8%  raster/src/over.rs same
+  0.7%  raster/src/over.rs quantize_part (.llvm.17308389185133098127)
+  0.6%  effects/src/color2.rs {closure#0}
+  0.6%  (library) saturating_add
+## outermost
+  8.1%  raster/src/blur/strips.rs effectcraft_raster::blur::strips::pass::
+  7.2%  raster/src/over.rs effectcraft_raster::over::over_part::
+  5.9%  raster/src/warp.rs {closure#2}<effectcraft_raster::warp::Each>
+  5.4%  raster/src/warp.rs effectcraft_raster::warp::draw_warps_bytes::{closure_env#0}>
+  4.7%  raster/src/blur/strips.rs {closure#1}
+  4.5%  render/src/layers.rs {closure#3}
+  3.8%  raster/src/over.rs {closure#0}
+  3.7%  raster/src/lib.rs ::sample_bilinear
+  2.8%  raster/src/over.rs aft_raster::over::quantize_part (.llvm.17308389185133098127)
+  2.4%  effects/src/misc.rs {closure#0}
+  1.0%  raster/src/blur/strips.rs {closure#2}
+  0.9%  render/src/shapes.rs effectcraft_render::shapes::paint::::{closure#0}
+  0.9%  raster/src/warp.rs raw::<[f32; 4], effectcraft_raster::warp::Each>::{closure#0}
+  0.8%  effects/src/misc.rs {closure#1}
+  0.8%  raster/src/blur.rs {closure#2}
+  0.7%  raster/src/warp.rs effectcraft_raster::warp::bytes_row
+  0.7%  effects/src/color2.rs effectcraft_effects::color2::curves::{closure#2}
+  0.7%  render/src/color.rs {closure#0}
+  0.7%  effects/src/color2.rs {closure#0}
+  0.5%  raster/src/lib.rs ::convert
+  0.4%  raster/src/blur.rs {closure#3}
+  0.3%  render/src/layers.rs ::adjust_band::
+  0.3%  raster/src/warp.rs ::draw::::{closure#0}
+  0.3%  render/src/text.rs effectcraft_render::text::draw_glyphs
+## lines
+  4.9%  raster/src/blur/strips.rs:45
+  3.4%  raster/src/lib.rs:81
+  2.1%  raster/src/blur/strips.rs:44
+  2.0%  render/src/layers.rs:1081
+  1.8%  effects/src/misc.rs:352
+  1.7%  raster/src/warp.rs:163
+  1.7%  raster/src/warp.rs:165
+  1.6%  raster/src/blur/strips.rs:119
+  1.5%  raster/src/warp.rs:299
+  1.4%  raster/src/warp.rs:0
+  1.4%  render/src/layers.rs:1062
+  1.4%  raster/src/lib.rs:99
+  1.3%  raster/src/lib.rs:80
+  1.1%  raster/src/warp.rs:289
+  1.1%  raster/src/warp.rs:538
+  0.8%  raster/src/blur/strips.rs:78
+  0.8%  effects/src/misc.rs:373
+  0.8%  raster/src/over.rs:87
+  0.8%  raster/src/over.rs:210
+  0.7%  raster/src/over.rs:138
+  0.7%  raster/src/warp.rs:209
+  0.7%  raster/src/blur.rs:249
+  0.7%  raster/src/lib.rs:220
+  0.7%  raster/src/blur/strips.rs:129
+#### moving4k png-alpha
+exit 0 wall 2.72 cpu 9.00 cores 3.31 rss 1703MB
+exit 0 wall 2.57 cpu 8.53 cores 3.31 rss 1690MB
+1 MB written
+timing: export took 2.43 s for 18 frames (7.40 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing measured together 2.32 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: PNG Sequence, built-in software encoder (not a hardware encoder)
+samples 8353, in the program 5395
+## functions
+  7.3%  raster/src/blur/strips.rs 
+  5.1%  raster/src/lib.rs round_half_up
+  4.5%  raster/src/blur/strips.rs {closure#1}
+  3.8%  raster/src/warp.rs bilerp
+  3.8%  raster/src/warp.rs sample_bilinear_fast
+  2.5%  raster/src/over.rs {closure#0}
+  2.2%  effects/src/misc.rs {closure#0}
+  2.1%  export/src/pipeline.rs {closure#0}
+  2.0%  raster/src/warp.rs sample
+  2.0%  render/src/layers.rs spread
+  1.5%  raster/src/over.rs put
+  1.5%  render/src/layers.rs of
+  1.4%  raster/src/lib.rs bilinear_inside
+  1.4%  render/src/canvas.rs {closure#0}
+  1.4%  raster/src/lib.rs whole
+  1.2%  raster/src/blur/strips.rs {closure#2}
+  1.1%  raster/src/warp.rs is_clear
+  1.0%  render/src/canvas.rs finish_part
+  0.9%  (library) raft_export::write_pixels::<core::io::cursor::Cursor<alloc::vec::Vec>>
+  0.9%  (library) effectcraft_raster::over::quantize_part (.llvm.17308389185133098127)
+  0.8%  effects/src/misc.rs {closure#1}
+  0.8%  raster/src/blur.rs {closure#2}
+  0.8%  render/src/shapes.rs {closure#0}
+  0.7%  raster/src/lib.rs sample_bilinear
+  0.7%  raster/src/warp.rs {closure#0}
+  0.7%  (library) {closure#0}
+  0.7%  raster/src/over.rs same
+  0.6%  raster/src/over.rs quantize_part (.llvm.17308389185133098127)
+## outermost
+  7.5%  raster/src/blur/strips.rs effectcraft_raster::blur::strips::pass::
+  6.2%  raster/src/over.rs effectcraft_raster::over::over_part::
+  5.4%  raster/src/warp.rs effectcraft_raster::warp::draw_warps_bytes::{closure_env#0}>
+  5.2%  raster/src/warp.rs {closure#2}<effectcraft_raster::warp::Each>
+  4.8%  raster/src/blur/strips.rs {closure#1}
+  4.2%  render/src/layers.rs {closure#3}
+  3.5%  raster/src/lib.rs ::sample_bilinear
+  3.3%  raster/src/over.rs {closure#0}
+  2.9%  raster/src/over.rs aft_raster::over::quantize_part (.llvm.17308389185133098127)
+  2.4%  export/src/pipeline.rs ::pixels_with
+  2.2%  effects/src/misc.rs {closure#0}
+  1.4%  render/src/canvas.rs {closure#0}
+  1.2%  raster/src/blur/strips.rs {closure#2}
+  1.0%  render/src/canvas.rs ::finish_part
+  0.9%  render/src/shapes.rs effectcraft_render::shapes::paint::::{closure#0}
+  0.9%  effects/src/color2.rs effectcraft_effects::color2::curves::{closure#2}
+  0.8%  effects/src/misc.rs {closure#1}
+  0.8%  raster/src/blur.rs {closure#2}
+  0.8%  raster/src/warp.rs raw::<[f32; 4], effectcraft_raster::warp::Each>::{closure#0}
+  0.7%  render/src/color.rs {closure#0}
+  0.6%  raster/src/warp.rs effectcraft_raster::warp::bytes_row
+  0.5%  raster/src/blur.rs {closure#3}
+  0.4%  render/src/layers.rs ::adjust_band::
+  0.4%  effects/src/color2.rs {closure#0}
+## lines
+  4.6%  raster/src/blur/strips.rs:45
+  3.4%  raster/src/lib.rs:81
+  1.9%  raster/src/blur/strips.rs:44
+  1.8%  render/src/layers.rs:1081
+  1.7%  raster/src/warp.rs:165
+  1.7%  raster/src/warp.rs:163
+  1.7%  raster/src/blur/strips.rs:119
+  1.6%  effects/src/misc.rs:352
+  1.4%  export/src/pipeline.rs:1306
+  1.4%  render/src/canvas.rs:86
+  1.3%  render/src/layers.rs:1062
+  1.3%  raster/src/warp.rs:299
+  1.2%  raster/src/lib.rs:80
+  1.1%  raster/src/warp.rs:0
+  1.1%  raster/src/warp.rs:289
+  1.1%  raster/src/warp.rs:538
+  1.1%  raster/src/lib.rs:99
+  0.9%  render/src/canvas.rs:151
+  0.8%  raster/src/warp.rs:209
+  0.8%  effects/src/misc.rs:373
+  0.8%  raster/src/over.rs:138
+  0.7%  raster/src/blur.rs:249
+  0.7%  raster/src/blur/strips.rs:78
+  0.7%  raster/src/blur/strips.rs:129
+effectcraft-cli run: renderQueue.add: invalid parameters for `renderQueue.add`: unknown parameter(s) `alphaMode`; accepted: comp, comps, template, format, output, log, quality, resolution, proxyUse, effects, solo, guideLayers, colorDepth, frameBlending, fieldRender, pulldown, motionBlur, timeSpan, s
+#### moving4k png-premultiplied
+exit 1 wall 0.01 cpu 0.00 cores 0.92 rss 18MB
+exit 1 wall 0.01 cpu 0.00 cores 0.92 rss 19MB
+1 MB written
+samples 4, in the program 0
+## functions
+## outermost
+## lines
+effectcraft-cli run: renderQueue.add: invalid parameters for `renderQueue.add`: unknown parameter(s) `alphaMode`; accepted: comp, comps, template, format, output, log, quality, resolution, proxyUse, effects, solo, guideLayers, colorDepth, frameBlending, fieldRender, pulldown, motionBlur, timeSpan, s
+#### moving4k tiff-premultiplied
+exit 1 wall 0.01 cpu 0.00 cores 0.92 rss 19MB
+exit 1 wall 0.01 cpu 0.00 cores 0.92 rss 18MB
+1 MB written
+samples 4, in the program 0
+## functions
+## outermost
+## lines
+#### moving4k prores-proxy
+exit 0 wall 3.50 cpu 12.87 cores 3.67 rss 1673MB
+exit 0 wall 3.54 cpu 13.06 cores 3.69 rss 1691MB
+12 MB written
+timing: export took 3.42 s for 18 frames (5.26 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 3.10 s, encoder 2.67 s, writing output 0.00 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: QuickTime (ProRes), profile Apple ProRes 422 Proxy, built-in software encoder (not a hardware encoder)
+   LABP 18 frames; prepare 0.70 s, choose 0.95 s, write 0.68 s
+   quantiser histogram {1: 9, 2: 9} probes 27 last probe / budget 0.80
+samples 13104, in the program 9949
+## functions
+ 11.1%  video/src/prores/encode.rs quantise
+ 10.2%  video/src/prores/encode.rs encode_component
+  4.8%  raster/src/blur/strips.rs 
+  4.6%  video/src/prores/dct.rs fdct8x8
+  3.5%  video/src/prores/encode.rs load_block
+  3.3%  raster/src/lib.rs round_half_up
+  3.0%  raster/src/blur/strips.rs {closure#1}
+  2.8%  raster/src/warp.rs sample_bilinear_fast
+  2.5%  raster/src/warp.rs bilerp
+  1.8%  raster/src/over.rs {closure#0}
+  1.7%  raster/src/lib.rs whole
+  1.5%  raster/src/yuv.rs {closure_env#0}>
+  1.4%  effects/src/misc.rs {closure#0}
+  1.4%  render/src/layers.rs spread
+  1.3%  raster/src/warp.rs sample
+  1.3%  video/src/prores/bits.rs put
+  1.2%  raster/src/over.rs put
+  1.1%  raster/src/lib.rs bilinear_inside
+  0.8%  render/src/layers.rs of
+  0.8%  export/src/encode.rs prores_sample
+  0.7%  raster/src/blur/strips.rs {closure#2}
+  0.7%  video/src/prores/bits.rs put_cw
+  0.6%  raster/src/lib.rs sample_bilinear
+  0.6%  video/src/prores/bits.rs cw_len
+  0.6%  (library) effectcraft_raster::over::quantize_part (.llvm.17308389185133098127)
+  0.6%  render/src/shapes.rs {closure#0}
+  0.6%  effects/src/misc.rs {closure#1}
+  0.6%  raster/src/warp.rs is_clear
+## outermost
+ 13.4%  video/src/prores/encode.rs craft_video::prores::encode::slice_bits
+  9.0%  video/src/prores/encode.rs craft_video::prores::encode::write_slice
+  8.1%  video/src/prores/encode.rs craft_video::prores::encode::load_block
+  5.0%  raster/src/blur/strips.rs effectcraft_raster::blur::strips::pass::
+  4.5%  raster/src/over.rs effectcraft_raster::over::over_part::
+  3.7%  raster/src/warp.rs {closure#2}<effectcraft_raster::warp::Each>
+  3.5%  export/src/encode.rs {closure#0}
+  3.5%  raster/src/warp.rs effectcraft_raster::warp::draw_warps_bytes::{closure_env#0}>
+  3.2%  raster/src/blur/strips.rs {closure#1}
+  2.6%  render/src/layers.rs {closure#3}
+  2.5%  raster/src/lib.rs ::sample_bilinear
+  2.3%  raster/src/over.rs {closure#0}
+  2.0%  raster/src/over.rs aft_raster::over::quantize_part (.llvm.17308389185133098127)
+  1.7%  video/src/prores/bits.rs ::put_cw
+  1.4%  effects/src/misc.rs {closure#0}
+  0.8%  raster/src/blur/strips.rs {closure#2}
+  0.8%  render/src/shapes.rs effectcraft_render::shapes::paint::::{closure#0}
+  0.6%  raster/src/warp.rs raw::<[f32; 4], effectcraft_raster::warp::Each>::{closure#0}
+  0.6%  effects/src/misc.rs {closure#1}
+  0.5%  effects/src/color2.rs effectcraft_effects::color2::curves::{closure#2}
+  0.5%  raster/src/blur.rs {closure#2}
+  0.5%  raster/src/warp.rs effectcraft_raster::warp::bytes_row
+  0.4%  render/src/color.rs {closure#0}
+  0.4%  effects/src/color2.rs {closure#0}
+## lines
+  7.3%  video/src/prores/encode.rs:234
+  3.5%  video/src/prores/encode.rs:276
+  2.9%  raster/src/blur/strips.rs:45
+  2.4%  video/src/prores/encode.rs:274
+  2.2%  video/src/prores/dct.rs:81
+  2.1%  video/src/prores/encode.rs:275
+  2.1%  raster/src/lib.rs:81
+  1.8%  video/src/prores/dct.rs:92
+  1.7%  video/src/prores/encode.rs:215
+  1.6%  video/src/prores/encode.rs:235
+  1.4%  raster/src/blur/strips.rs:44
+  1.4%  raster/src/lib.rs:99
+  1.3%  render/src/layers.rs:1081
+  1.2%  raster/src/warp.rs:163
+  1.1%  raster/src/blur/strips.rs:119
+  1.0%  effects/src/misc.rs:352
+  1.0%  raster/src/warp.rs:165
+  0.9%  video/src/prores/encode.rs:218
+  0.9%  raster/src/warp.rs:0
+  0.9%  raster/src/warp.rs:299
+  0.9%  raster/src/yuv.rs:34
+  0.9%  raster/src/warp.rs:289
+  0.8%  raster/src/lib.rs:80
+  0.8%  export/src/encode.rs:341
+#### moving4k prores-standard
+exit 0 wall 3.49 cpu 12.70 cores 3.64 rss 1686MB
+exit 0 wall 3.42 cpu 12.35 cores 3.61 rss 1735MB
+13 MB written
+timing: export took 3.30 s for 18 frames (5.46 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.98 s, encoder 2.35 s, writing output 0.00 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: QuickTime (ProRes), profile Apple ProRes 422, built-in software encoder (not a hardware encoder)
+   LABP 18 frames; prepare 0.70 s, choose 0.54 s, write 0.74 s
+   quantiser histogram {1: 18} probes 18 last probe / budget 0.28
+samples 12550, in the program 9265
+## functions
+  9.2%  video/src/prores/encode.rs quantise
+  8.4%  video/src/prores/encode.rs encode_component
+  4.9%  raster/src/blur/strips.rs 
+  4.6%  video/src/prores/dct.rs fdct8x8
+  3.7%  raster/src/lib.rs round_half_up
+  3.6%  video/src/prores/encode.rs load_block
+  3.0%  raster/src/blur/strips.rs {closure#1}
+  2.9%  raster/src/warp.rs sample_bilinear_fast
+  2.4%  raster/src/warp.rs bilerp
+  2.0%  raster/src/lib.rs whole
+  1.9%  raster/src/over.rs {closure#0}
+  1.6%  raster/src/yuv.rs {closure_env#0}>
+  1.5%  video/src/prores/bits.rs put
+  1.4%  effects/src/misc.rs {closure#0}
+  1.4%  render/src/layers.rs spread
+  1.3%  raster/src/warp.rs sample
+  1.0%  raster/src/lib.rs bilinear_inside
+  1.0%  render/src/layers.rs of
+  1.0%  raster/src/over.rs put
+  0.9%  video/src/prores/bits.rs put_cw
+  0.7%  export/src/encode.rs prores_sample
+  0.7%  raster/src/warp.rs is_clear
+  0.7%  raster/src/blur/strips.rs {closure#2}
+  0.7%  (library) effectcraft_raster::over::quantize_part (.llvm.17308389185133098127)
+  0.6%  raster/src/blur.rs {closure#2}
+  0.6%  render/src/shapes.rs {closure#0}
+  0.6%  raster/src/warp.rs {closure#0}
+  0.6%  raster/src/lib.rs sample_bilinear
+## outermost
+  9.2%  video/src/prores/encode.rs craft_video::prores::encode::write_slice
+  9.2%  video/src/prores/encode.rs craft_video::prores::encode::slice_bits
+  8.2%  video/src/prores/encode.rs craft_video::prores::encode::load_block
+  5.0%  raster/src/blur/strips.rs effectcraft_raster::blur::strips::pass::
+  4.7%  raster/src/over.rs effectcraft_raster::over::over_part::
+  3.8%  raster/src/warp.rs {closure#2}<effectcraft_raster::warp::Each>
+  3.6%  export/src/encode.rs {closure#0}
+  3.5%  raster/src/warp.rs effectcraft_raster::warp::draw_warps_bytes::{closure_env#0}>
+  3.3%  raster/src/blur/strips.rs {closure#1}
+  2.8%  render/src/layers.rs {closure#3}
+  2.4%  raster/src/over.rs {closure#0}
+  2.3%  raster/src/lib.rs ::sample_bilinear
+  2.1%  video/src/prores/bits.rs ::put_cw
+  2.0%  raster/src/over.rs aft_raster::over::quantize_part (.llvm.17308389185133098127)
+  1.4%  effects/src/misc.rs {closure#0}
+  0.7%  raster/src/blur/strips.rs {closure#2}
+  0.6%  render/src/shapes.rs effectcraft_render::shapes::paint::::{closure#0}
+  0.6%  render/src/color.rs {closure#0}
+  0.6%  raster/src/blur.rs {closure#2}
+  0.6%  raster/src/warp.rs raw::<[f32; 4], effectcraft_raster::warp::Each>::{closure#0}
+  0.6%  raster/src/warp.rs effectcraft_raster::warp::bytes_row
+  0.5%  effects/src/misc.rs {closure#1}
+  0.5%  effects/src/color2.rs effectcraft_effects::color2::curves::{closure#2}
+  0.4%  raster/src/lib.rs ::convert
+## lines
+  6.0%  video/src/prores/encode.rs:234
+  2.9%  raster/src/blur/strips.rs:45
+  2.3%  raster/src/lib.rs:81
+  2.1%  video/src/prores/encode.rs:276
+  2.1%  video/src/prores/encode.rs:275
+  2.0%  video/src/prores/encode.rs:274
+  1.9%  video/src/prores/dct.rs:92
+  1.9%  video/src/prores/dct.rs:81
+  1.6%  video/src/prores/encode.rs:215
+  1.6%  raster/src/lib.rs:99
+  1.6%  raster/src/blur/strips.rs:44
+  1.3%  video/src/prores/encode.rs:235
+  1.3%  render/src/layers.rs:1081
+  1.2%  raster/src/warp.rs:163
+  1.1%  raster/src/blur/strips.rs:119
+  1.1%  effects/src/misc.rs:352
+  1.0%  raster/src/lib.rs:80
+  1.0%  raster/src/yuv.rs:34
+  1.0%  raster/src/warp.rs:165
+  1.0%  video/src/prores/encode.rs:218
+  0.9%  raster/src/warp.rs:0
+  0.9%  render/src/layers.rs:1062
+  0.9%  raster/src/warp.rs:299
+  0.8%  raster/src/warp.rs:289
+#### moving4k prores-hq
+exit 0 wall 3.50 cpu 12.62 cores 3.61 rss 1700MB
+exit 0 wall 3.43 cpu 12.54 cores 3.66 rss 1755MB
+13 MB written
+timing: export took 3.31 s for 18 frames (5.44 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 3.00 s, encoder 2.22 s, writing output 0.00 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: QuickTime (ProRes), profile Apple ProRes 422 HQ, built-in software encoder (not a hardware encoder)
+   LABP 18 frames; prepare 0.67 s, choose 0.56 s, write 0.69 s
+   quantiser histogram {1: 18} probes 18 last probe / budget 0.19
+samples 12433, in the program 9220
+## functions
+  9.2%  video/src/prores/encode.rs quantise
+  8.3%  video/src/prores/encode.rs encode_component
+  5.2%  raster/src/blur/strips.rs 
+  4.7%  video/src/prores/dct.rs fdct8x8
+  3.6%  video/src/prores/encode.rs load_block
+  3.6%  raster/src/lib.rs round_half_up
+  2.8%  raster/src/blur/strips.rs {closure#1}
+  2.7%  raster/src/warp.rs bilerp
+  2.7%  raster/src/warp.rs sample_bilinear_fast
+  1.9%  raster/src/over.rs {closure#0}
+  1.8%  raster/src/lib.rs whole
+  1.6%  raster/src/yuv.rs {closure_env#0}>
+  1.5%  effects/src/misc.rs {closure#0}
+  1.5%  render/src/layers.rs spread
+  1.5%  video/src/prores/bits.rs put
+  1.4%  raster/src/warp.rs sample
+  1.3%  raster/src/over.rs put
+  1.1%  raster/src/lib.rs bilinear_inside
+  0.9%  render/src/layers.rs of
+  0.9%  video/src/prores/bits.rs put_cw
+  0.8%  export/src/encode.rs prores_sample
+  0.8%  raster/src/blur/strips.rs {closure#2}
+  0.6%  raster/src/warp.rs is_clear
+  0.6%  render/src/shapes.rs {closure#0}
+  0.6%  raster/src/lib.rs sample_bilinear
+  0.6%  effects/src/misc.rs {closure#1}
+  0.6%  (library) effectcraft_raster::over::quantize_part (.llvm.17308389185133098127)
+  0.5%  raster/src/warp.rs {closure#0}
+## outermost
+  9.3%  video/src/prores/encode.rs craft_video::prores::encode::slice_bits
+  9.1%  video/src/prores/encode.rs craft_video::prores::encode::write_slice
+  8.3%  video/src/prores/encode.rs craft_video::prores::encode::load_block
+  5.3%  raster/src/blur/strips.rs effectcraft_raster::blur::strips::pass::
+  4.8%  raster/src/over.rs effectcraft_raster::over::over_part::
+  3.9%  raster/src/warp.rs {closure#2}<effectcraft_raster::warp::Each>
+  3.6%  export/src/encode.rs {closure#0}
+  3.4%  raster/src/warp.rs effectcraft_raster::warp::draw_warps_bytes::{closure_env#0}>
+  3.0%  raster/src/blur/strips.rs {closure#1}
+  2.8%  render/src/layers.rs {closure#3}
+  2.5%  raster/src/lib.rs ::sample_bilinear
+  2.4%  raster/src/over.rs {closure#0}
+  2.1%  video/src/prores/bits.rs ::put_cw
+  2.0%  raster/src/over.rs aft_raster::over::quantize_part (.llvm.17308389185133098127)
+  1.5%  effects/src/misc.rs {closure#0}
+  0.8%  raster/src/blur/strips.rs {closure#2}
+  0.6%  render/src/shapes.rs effectcraft_render::shapes::paint::::{closure#0}
+  0.6%  raster/src/warp.rs raw::<[f32; 4], effectcraft_raster::warp::Each>::{closure#0}
+  0.6%  effects/src/color2.rs effectcraft_effects::color2::curves::{closure#2}
+  0.6%  render/src/color.rs {closure#0}
+  0.6%  effects/src/misc.rs {closure#1}
+  0.4%  raster/src/blur.rs {closure#2}
+  0.4%  raster/src/warp.rs effectcraft_raster::warp::bytes_row
+  0.4%  raster/src/lib.rs ::convert
+## lines
+  6.1%  video/src/prores/encode.rs:234
+  3.2%  raster/src/blur/strips.rs:45
+  2.3%  raster/src/lib.rs:81
+  2.3%  video/src/prores/encode.rs:275
+  2.2%  video/src/prores/encode.rs:274
+  2.1%  video/src/prores/dct.rs:92
+  2.0%  video/src/prores/dct.rs:81
+  1.9%  video/src/prores/encode.rs:276
+  1.7%  video/src/prores/encode.rs:215
+  1.6%  raster/src/lib.rs:99
+  1.4%  raster/src/blur/strips.rs:44
+  1.3%  video/src/prores/encode.rs:235
+  1.3%  render/src/layers.rs:1081
+  1.3%  effects/src/misc.rs:352
+  1.3%  raster/src/warp.rs:163
+  1.2%  raster/src/warp.rs:165
+  1.0%  video/src/prores/encode.rs:218
+  1.0%  raster/src/warp.rs:0
+  1.0%  raster/src/blur/strips.rs:119
+  0.9%  raster/src/warp.rs:299
+  0.9%  raster/src/yuv.rs:34
+  0.9%  raster/src/lib.rs:80
+  0.8%  export/src/encode.rs:341
+  0.8%  render/src/layers.rs:1062
+#### moving4k prores-4444-rgba
+exit 0 wall 4.14 cpu 15.46 cores 3.74 rss 1839MB
+exit 0 wall 4.09 cpu 15.11 cores 3.69 rss 1812MB
+17 MB written
+timing: export took 3.98 s for 18 frames (4.53 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 3.31 s, encoder 3.18 s, writing output 0.01 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: QuickTime (ProRes), profile Apple ProRes 4444, built-in software encoder (not a hardware encoder)
+   LABP 18 frames; prepare 0.87 s, choose 0.69 s, write 0.97 s
+   quantiser histogram {1: 18} probes 18 last probe / budget 0.17
+samples 15445, in the program 12054
+## functions
+ 10.5%  video/src/prores/encode.rs quantise
+ 10.1%  video/src/prores/encode.rs encode_component
+  5.9%  video/src/prores/dct.rs fdct8x8
+  4.3%  raster/src/blur/strips.rs 
+  4.2%  raster/src/lib.rs whole
+  3.8%  video/src/prores/encode.rs load_block
+  3.1%  raster/src/lib.rs round_half_up
+  2.4%  raster/src/blur/strips.rs {closure#1}
+  2.3%  raster/src/warp.rs sample_bilinear_fast
+  2.2%  raster/src/warp.rs bilerp
+  1.5%  video/src/prores/bits.rs put
+  1.4%  effects/src/misc.rs {closure#0}
+  1.3%  raster/src/over.rs {closure#0}
+  1.3%  render/src/layers.rs spread
+  1.2%  raster/src/yuv.rs {closure_env#0}>
+  1.1%  export/src/encode.rs prores_sample
+  1.1%  raster/src/warp.rs sample
+  1.1%  video/src/prores/encode.rs encode_alpha_slice
+  1.1%  video/src/prores/encode.rs {closure#0}
+  1.0%  video/src/prores/bits.rs put_cw
+  1.0%  raster/src/lib.rs bilinear_inside
+  1.0%  video/src/prores/encode.rs encode_alpha
+  0.8%  raster/src/over.rs put
+  0.7%  render/src/layers.rs of
+  0.7%  export/src/encode.rs {closure#0}
+  0.7%  raster/src/blur/strips.rs {closure#2}
+  0.6%  (library) effectcraft_raster::over::quantize_part (.llvm.17308389185133098127)
+  0.5%  raster/src/warp.rs is_clear
+## outermost
+ 10.9%  video/src/prores/encode.rs craft_video::prores::encode::write_slice
+ 10.7%  video/src/prores/encode.rs craft_video::prores::encode::slice_bits
+  9.7%  video/src/prores/encode.rs craft_video::prores::encode::load_block
+  6.3%  export/src/encode.rs {closure#0}
+  4.4%  raster/src/blur/strips.rs effectcraft_raster::blur::strips::pass::
+  3.6%  raster/src/over.rs effectcraft_raster::over::over_part::
+  3.4%  video/src/prores/encode.rs ::encode::{closure#0}
+  3.2%  raster/src/warp.rs {closure#2}<effectcraft_raster::warp::Each>
+  2.9%  raster/src/warp.rs effectcraft_raster::warp::draw_warps_bytes::{closure_env#0}>
+  2.6%  raster/src/blur/strips.rs {closure#1}
+  2.3%  render/src/layers.rs {closure#3}
+  2.1%  raster/src/lib.rs ::sample_bilinear
+  2.1%  video/src/prores/bits.rs ::put_cw
+  2.0%  raster/src/over.rs {closure#0}
+  1.8%  raster/src/over.rs aft_raster::over::quantize_part (.llvm.17308389185133098127)
+  1.4%  effects/src/misc.rs {closure#0}
+  0.7%  raster/src/blur/strips.rs {closure#2}
+  0.6%  render/src/shapes.rs effectcraft_render::shapes::paint::::{closure#0}
+  0.5%  raster/src/warp.rs raw::<[f32; 4], effectcraft_raster::warp::Each>::{closure#0}
+  0.5%  effects/src/misc.rs {closure#1}
+  0.5%  export/src/encode.rs ::encode
+  0.4%  raster/src/blur.rs {closure#2}
+  0.4%  effects/src/color2.rs effectcraft_effects::color2::curves::{closure#2}
+  0.4%  render/src/color.rs {closure#0}
+## lines
+  7.5%  video/src/prores/encode.rs:234
+  4.0%  raster/src/lib.rs:99
+  2.7%  video/src/prores/encode.rs:276
+  2.6%  raster/src/blur/strips.rs:45
+  2.6%  video/src/prores/encode.rs:275
+  2.6%  video/src/prores/encode.rs:274
+  2.5%  video/src/prores/dct.rs:92
+  2.4%  video/src/prores/dct.rs:81
+  1.9%  raster/src/lib.rs:81
+  1.8%  video/src/prores/encode.rs:215
+  1.7%  video/src/prores/encode.rs:235
+  1.2%  render/src/layers.rs:1081
+  1.1%  export/src/encode.rs:341
+  1.1%  video/src/prores/encode.rs:218
+  1.1%  raster/src/blur/strips.rs:44
+  1.1%  effects/src/misc.rs:352
+  1.0%  raster/src/warp.rs:165
+  1.0%  raster/src/warp.rs:163
+  0.9%  video/src/prores/encode.rs:523
+  0.9%  raster/src/lib.rs:80
+  0.8%  raster/src/warp.rs:0
+  0.8%  raster/src/blur/strips.rs:119
+  0.8%  video/src/prores/encode.rs:488
+  0.7%  raster/src/yuv.rs:34
+#### moving4k webm
+exit 0 wall 4.61 cpu 17.00 cores 3.69 rss 1863MB
+exit 0 wall 4.59 cpu 16.70 cores 3.64 rss 1871MB
+2 MB written
+timing: export took 4.43 s for 18 frames (4.06 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.93 s, encoder 3.89 s, writing output 0.00 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: WebM (VP9 + Opus), Vp9, built-in software encoder (not a hardware encoder)
+   LABV 18 frames; setup 0.03 s, code 2.54 s, filterluma 0.68 s, filter 0.82 s, write 0.32 s, join 0.82 s, rest 0.00 s, bytes 1601803
+samples 16749, in the program 13535
+## functions
+ 11.5%  video/src/vp9/encode/mc.rs filt_chunk
+  5.5%  video/src/vp9/encode/lf.rs filter_group
+  4.0%  video/src/vp9/encode/mod.rs {closure#0}
+  3.6%  raster/src/blur/strips.rs 
+  2.5%  raster/src/blur/strips.rs {closure#1}
+  2.5%  raster/src/lib.rs round_half_up
+  2.4%  video/src/vp9/encode/tile.rs sad_n
+  2.4%  video/src/vp9/encode/mod.rs code
+  2.3%  video/src/vp9/encode/mc.rs filt8
+  2.3%  video/src/vp9/encode/tile.rs inter_block
+  2.2%  video/src/vp9/encode/mc.rs eq
+  2.1%  raster/src/warp.rs sample_bilinear_fast
+  1.9%  raster/src/warp.rs bilerp
+  1.6%  video/src/vp9/encode/lf.rs sb_plane
+  1.4%  raster/src/over.rs {closure#0}
+  1.2%  effects/src/misc.rs {closure#0}
+  1.1%  raster/src/warp.rs sample
+  1.1%  video/src/vp9/encode/tile.rs {closure#2}
+  1.1%  render/src/layers.rs spread
+  1.0%  video/src/vp9/encode/tile.rs {closure#3}
+  0.9%  video/src/vp9/encode/tile.rs {closure#4}
+  0.9%  video/src/vp9/encode/bool.rs write
+  0.8%  raster/src/lib.rs bilinear_inside
+  0.8%  raster/src/over.rs put
+  0.8%  video/src/vp9/encode/transform.rs levels
+  0.7%  raster/src/lib.rs whole
+  0.6%  raster/src/blur/strips.rs {closure#2}
+  0.6%  video/src/vp9/encode/tile.rs search
+## outermost
+ 13.9%  video/src/vp9/encode/mc.rs craft_video::vp9::encode::mc::filt8
+  8.1%  video/src/vp9/encode/lf.rs craft_video::vp9::encode::lf::filter_plane
+  7.2%  video/src/vp9/encode/mod.rs {closure#0}
+  4.6%  video/src/vp9/encode/tile.rs ::search::{closure#4}
+  3.7%  raster/src/blur/strips.rs effectcraft_raster::blur::strips::pass::
+  3.7%  video/src/vp9/encode/tile.rs ::inter_block
+  3.3%  video/src/vp9/encode/tile.rs ::cost::{closure#1}
+  3.2%  raster/src/over.rs effectcraft_raster::over::over_part::
+  2.9%  raster/src/warp.rs {closure#2}<effectcraft_raster::warp::Each>
+  2.7%  raster/src/warp.rs effectcraft_raster::warp::draw_warps_bytes::{closure_env#0}>
+  2.7%  raster/src/blur/strips.rs {closure#1}
+  2.0%  render/src/layers.rs {closure#3}
+  1.9%  raster/src/lib.rs ::sample_bilinear
+  1.6%  raster/src/over.rs {closure#0}
+  1.5%  raster/src/over.rs aft_raster::over::quantize_part (.llvm.17308389185133098127)
+  1.2%  effects/src/misc.rs {closure#0}
+  1.0%  video/src/vp9/encode/mod.rs {closure#2}
+  0.9%  video/src/vp9/encode/bool.rs ::write
+  0.8%  video/src/vp9/encode/transform.rs ::levels
+  0.8%  video/src/vp9/encode/tile.rs ::search
+  0.7%  raster/src/blur/strips.rs {closure#2}
+  0.6%  video/src/vp9/encode/tile.rs craft_video::vp9::encode::tile::mv_cost
+  0.6%  video/src/vp9/encode/tile.rs ::partition
+  0.5%  video/src/vp9/encode/probs.rs craft_video::vp9::encode::probs::tree_path::walk
+## lines
+  6.4%  video/src/vp9/encode/mc.rs:251
+  2.4%  video/src/vp9/encode/mc.rs:256
+  2.3%  video/src/vp9/encode/tile.rs:0
+  2.2%  video/src/vp9/encode/mc.rs:10
+  2.2%  raster/src/blur/strips.rs:45
+  1.7%  video/src/vp9/encode/mc.rs:0
+  1.6%  raster/src/lib.rs:81
+  1.5%  video/src/vp9/encode/lf.rs:113
+  1.5%  video/src/vp9/encode/lf.rs:107
+  1.5%  video/src/vp9/encode/mod.rs:557
+  1.3%  video/src/vp9/encode/mod.rs:480
+  1.2%  video/src/vp9/encode/mc.rs:249
+  1.1%  video/src/vp9/encode/tile.rs:961
+  1.1%  video/src/vp9/encode/mod.rs:582
+  1.1%  raster/src/blur/strips.rs:44
+  1.0%  video/src/vp9/encode/mc.rs:232
+  1.0%  render/src/layers.rs:1081
+  1.0%  video/src/vp9/encode/mod.rs:567
+  1.0%  effects/src/misc.rs:352
+  1.0%  raster/src/blur/strips.rs:119
+  0.9%  raster/src/warp.rs:163
+  0.8%  raster/src/warp.rs:165
+  0.8%  raster/src/warp.rs:0
+  0.7%  video/src/vp9/encode/lf.rs:198
+#### moving4k webm-rgba
+exit 0 wall 5.56 cpu 20.70 cores 3.72 rss 1852MB
+exit 0 wall 5.49 cpu 20.61 cores 3.75 rss 1944MB
+2 MB written
+timing: export took 5.34 s for 18 frames (3.37 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 3.55 s, encoder 4.80 s, writing output 0.00 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: WebM (VP9 + Opus), Vp9, built-in software encoder (not a hardware encoder)
+   LABV 36 frames; setup 0.07 s, code 4.83 s, filterluma 1.84 s, filter 2.02 s, write 0.63 s, join 2.02 s, rest 0.01 s, bytes 1649430
+samples 20732, in the program 16878
+## functions
+  9.5%  video/src/vp9/encode/mc.rs filt_chunk
+  7.6%  video/src/vp9/encode/lf.rs filter_group
+  4.2%  video/src/vp9/encode/mod.rs {closure#0}
+  3.7%  video/src/vp9/encode/tile.rs inter_block
+  3.1%  raster/src/blur/strips.rs 
+  3.1%  video/src/vp9/encode/mc.rs eq
+  2.4%  video/src/vp9/encode/lf.rs sb_plane
+  2.4%  video/src/vp9/encode/tile.rs sad_n
+  2.1%  raster/src/lib.rs round_half_up
+  2.1%  raster/src/blur/strips.rs {closure#1}
+  1.9%  video/src/vp9/encode/tile.rs {closure#2}
+  1.8%  video/src/vp9/encode/mc.rs filt8
+  1.8%  video/src/vp9/encode/mod.rs code
+  1.7%  raster/src/warp.rs sample_bilinear_fast
+  1.7%  raster/src/warp.rs bilerp
+  1.2%  raster/src/over.rs {closure#0}
+  1.2%  video/src/vp9/encode/tile.rs {closure#3}
+  1.2%  video/src/vp9/encode/tile.rs {closure#4}
+  1.0%  video/src/vp9/encode/transform.rs levels
+  0.9%  effects/src/misc.rs {closure#0}
+  0.9%  render/src/layers.rs spread
+  0.8%  raster/src/warp.rs sample
+  0.8%  video/src/vp9/encode/probs.rs walk
+  0.7%  video/src/vp9/encode/bool.rs write
+  0.7%  video/src/vp9/encode/tile.rs {closure#0}
+  0.7%  raster/src/lib.rs bilinear_inside
+  0.7%  video/src/vp9/encode/tile.rs predict_intra
+  0.7%  video/src/vp9/encode/tile.rs search
+## outermost
+ 11.4%  video/src/vp9/encode/mc.rs craft_video::vp9::encode::mc::filt8
+ 11.2%  video/src/vp9/encode/lf.rs craft_video::vp9::encode::lf::filter_plane
+  6.0%  video/src/vp9/encode/tile.rs ::inter_block
+  5.9%  video/src/vp9/encode/tile.rs ::search::{closure#4}
+  5.6%  video/src/vp9/encode/mod.rs {closure#0}
+  3.2%  raster/src/blur/strips.rs effectcraft_raster::blur::strips::pass::
+  3.1%  video/src/vp9/encode/tile.rs ::cost::{closure#1}
+  2.8%  raster/src/over.rs effectcraft_raster::over::over_part::
+  2.5%  raster/src/warp.rs {closure#2}<effectcraft_raster::warp::Each>
+  2.2%  raster/src/blur/strips.rs {closure#1}
+  2.1%  raster/src/warp.rs effectcraft_raster::warp::draw_warps_bytes::{closure_env#0}>
+  1.7%  render/src/layers.rs {closure#3}
+  1.6%  video/src/vp9/encode/mod.rs {closure#2}
+  1.6%  raster/src/lib.rs ::sample_bilinear
+  1.3%  raster/src/over.rs aft_raster::over::quantize_part (.llvm.17308389185133098127)
+  1.3%  raster/src/over.rs {closure#0}
+  1.0%  video/src/vp9/encode/transform.rs ::levels
+  0.9%  video/src/vp9/encode/tile.rs ::partition
+  0.9%  effects/src/misc.rs {closure#0}
+  0.9%  video/src/vp9/encode/tile.rs ::search
+  0.9%  video/src/vp9/encode/tile.rs craft_video::vp9::encode::tile::mv_cost
+  0.8%  video/src/vp9/encode/probs.rs craft_video::vp9::encode::probs::tree_path::walk
+  0.8%  video/src/vp9/encode/bool.rs ::write
+  0.7%  video/src/vp9/encode/probs.rs craft_video::vp9::encode::probs::tree_cost
+## lines
+  5.3%  video/src/vp9/encode/mc.rs:251
+  3.1%  video/src/vp9/encode/mc.rs:10
+  2.3%  video/src/vp9/encode/lf.rs:113
+  2.2%  video/src/vp9/encode/tile.rs:0
+  2.2%  video/src/vp9/encode/lf.rs:107
+  2.1%  video/src/vp9/encode/mod.rs:480
+  2.0%  video/src/vp9/encode/tile.rs:961
+  1.9%  raster/src/blur/strips.rs:45
+  1.9%  video/src/vp9/encode/mc.rs:256
+  1.3%  raster/src/lib.rs:81
+  1.3%  video/src/vp9/encode/mc.rs:0
+  1.1%  video/src/vp9/encode/mc.rs:249
+  1.1%  video/src/vp9/encode/mod.rs:557
+  0.9%  raster/src/blur/strips.rs:44
+  0.9%  video/src/vp9/encode/mod.rs:582
+  0.9%  video/src/vp9/encode/lf.rs:198
+  0.9%  render/src/layers.rs:1081
+  0.8%  video/src/vp9/encode/mc.rs:232
+  0.8%  raster/src/warp.rs:163
+  0.8%  video/src/vp9/encode/tile.rs:794
+  0.7%  raster/src/blur/strips.rs:119
+  0.7%  effects/src/misc.rs:352
+  0.7%  video/src/vp9/encode/tile.rs:802
+  0.7%  raster/src/warp.rs:165
