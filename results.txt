@@ -1,0 +1,338 @@
+threeflat 0 
+all            threeflat png    wall    2.03 user    5.73 sys   1.75 rss   1065MB flt     661k n30 2.67MB 38860ffc2f | export took 1.98 s for 30 frames (15.12 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            threeflat h264   wall    2.44 user    7.53 sys   1.47 rss   1000MB flt     508k n1 1.01MB ee60cc4819 | export took 2.36 s for 30 frames (12.71 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.26 s, encoder 1.
+all            threeflat png    wall    2.13 user    5.72 sys   1.78 rss   1065MB flt     660k n30 2.67MB 38860ffc2f | export took 2.02 s for 30 frames (14.88 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            threeflat h264   wall    2.76 user    7.55 sys   1.55 rss    985MB flt     532k n1 1.01MB ee60cc4819 | export took 2.63 s for 30 frames (11.42 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.53 s, encoder 1.
+all            threeflat png    wall    2.34 user    5.72 sys   1.12 rss    909MB flt     401k n30 2.67MB 38860ffc2f | export took 2.28 s for 30 frames (13.18 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering, encoding and writing mea
+all            threeflat h264   wall    3.04 user    7.51 sys   1.49 rss    791MB flt     504k n1 1.01MB ee60cc4819 | export took 2.96 s for 30 frames (10.14 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 2.82 s, encoder 2.
+30
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+look 0 
+fxstack 0 
+fxanim 0 
+mattes 0 
+mblur 0 
+three 0 
+threeflat 0 
+masks 0 
+comps 0 
+typing 0 
+smoke 0 
+particles 0 
+scattered 0 
+moving16 0 
+moving32 0 
+cards16 0 
+look16 0 
+always [madvise] never
+timing: export took 2.41 s for 30 frames (12.45 frames/s). Busy time per stage (the stages
+#### threeflat h264
+samples 4533
+compositing 57.2%, encoder 20.6%, layer pictures 9.6%, export 8.3%, other 4.3%
+## nearest named function
+ 34.5%  render::three_d::compose::composite
+ 17.8%  <raster::Image>::sample_bilinear
+  9.3%  craft_video::h264::encode::slice::SliceEnc
+  6.2%  <render::Renderer>::source_with
+  4.5%  <raster::Pack>::write
+  3.5%  <render::canvas::Canvas>::as_image
+  3.2%  color::blend::blend_pixel
+  2.4%  craft_video::h264::encode::dsp::satd
+  2.0%  raster::over::quantize_part
+  2.0%  raster::yuv::rgba_to_yuv420
+  1.2%  craft_video::h264::encode::Core
+  1.2%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+  1.2%  craft_video::h264::encode::lookahead::complexity
+  1.1%  craft_video::h264::encode::picture::build_hpel
+  0.9%  craft_video::h264::encode::picture::RefPic
+  0.9%  render::disk_cache::Frame8
+  0.8%  craft_video::h264::encode::lookahead::aq_offsets
+  0.8%  <render::Renderer>::comp_frame_cpu_packed
+  0.7%  render::shapes::render_in
+  0.7%  engine::system::sysinfo::process_memory
+  0.6%  render::color::quantize_rect
+  0.6%  craft_video::h264::encode::dsp::block_var
+  0.6%  render::text::draw_glyphs
+  0.5%  <craft_video::h264::encode::lookahead::LowRes>::new
+  0.4%  <export::encode::Yuv420>::from_rgba
+  0.4%  craft_video::h264::encode::cabac::CabacEncoder
+  0.3%  craft_video::h264::encode::deblock::bs_inter
+  0.2%  finish_task_switch.isra.0
+  0.2%  craft_video::h264::encode::transform::fdct8
+  0.1%  text::layout_doc
+  0.1%  path::fill_coverage
+  0.1%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::bypass
+  0.1%  craft_video::h264::encode::transform::idct8
+  0.1%  craft_video::h264::encode::dsp::sad16
+## own time and callers
+ 27.9%  render::three_d::compose::composite  <=  render::three_d::compose::draw_run < <render::Renderer>::draw_comp < <render::Renderer>::drawn
+ 16.3%  <raster::Image>::sample_bilinear  <=  render::three_d::compose::composite < render::three_d::compose::draw_run < <render::Renderer>::draw_comp
+  8.1%  craft_video::h264::encode::slice::SliceEnc  <=  craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  5.3%  PAGE FAULT  <=  <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed < <render::Renderer>::styled
+  3.9%  PAGE FAULT  <=  render::three_d::compose::composite < render::three_d::compose::draw_run < <render::Renderer>::draw_comp < <render::Renderer>::drawn
+  3.2%  <raster::Pack>::write  <=  <raster::Image>::packed < <render::Renderer>::comp_frame_cpu_packed < export::webm::webm
+  3.0%  PAGE FAULT  <=  <render::canvas::Canvas>::as_image < <render::Renderer>::draw_comp < <render::Renderer>::drawn < <render::Renderer>::comp_frame_cpu_packed
+  2.8%  color::blend::blend_pixel  <=  render::three_d::compose::composite < render::three_d::compose::draw_run < <render::Renderer>::draw_comp
+  2.3%  craft_video::h264::encode::dsp::satd  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.4%  raster::over::quantize_part  <=  render::color::quantize_rect < <render::Renderer>::draw_comp < <render::Renderer>::drawn
+  1.3%  raster::yuv::rgba_to_yuv420  <=  <export::encode::Yuv420>::from_rgba < export::encode::movie < export::encode::Pixels
+  1.3%  render::three_d::compose::composite  <=  
+  1.2%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision  <=  craft_video::h264::encode::cabac::CabacEncoder < craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core
+  1.1%  [unknown]  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  1.0%  <raster::Image>::sample_bilinear  <=  render::three_d::compose::composite
+  0.9%    <=  <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed < <render::Renderer>::styled
+  0.9%  craft_video::h264::encode::picture::RefPic  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  0.9%  render::three_d::compose::composite  <=  export::encode::Pixels < export::encode::movie
+  0.7%  craft_video::h264::encode::picture::build_hpel  <=  
+  0.5%  PAGE FAULT  <=  render::shapes::render_in < <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed
+  0.5%  [unknown]  <=  craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  0.5%  craft_video::h264::encode::lookahead::complexity  <=  craft_video::h264::encode::lookahead::Complexity
+  0.5%  floor  <=  render::three_d::compose::composite < render::three_d::compose::draw_run < <render::Renderer>::draw_comp < <render::Renderer>::drawn
+  0.5%  <raster::Pack>::write  <=  <raster::Image>::packed
+  0.5%  [unknown]  <=  <render::canvas::Canvas>::as_image < <render::Renderer>::draw_comp < <render::Renderer>::drawn < <render::Renderer>::comp_frame_cpu_packed
+  0.5%  <raster::Image>::sample_bilinear  <=  render::three_d::compose::composite < export::encode::Pixels < export::encode::movie
+  0.4%  <craft_video::h264::encode::lookahead::LowRes>::new  <=  craft_video::h264::encode::lookahead::Complexity
+  0.4%  craft_video::h264::encode::lookahead::aq_offsets  <=  craft_video::h264::encode::Core
+  0.4%  craft_video::h264::encode::cabac::CabacEncoder  <=  craft_video::h264::encode::slice::SliceEnc < craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  0.4%  raster::yuv::rgba_to_yuv420  <=  
+  0.4%  render::color::quantize_rect  <=  <render::Renderer>::draw_comp < <render::Renderer>::drawn < <render::Renderer>::comp_frame_cpu_packed
+  0.3%  PAGE FAULT  <=  <raster::Pack>::write < <raster::Image>::packed < <render::Renderer>::comp_frame_cpu_packed < export::webm::webm
+  0.3%  craft_video::h264::encode::lookahead::aq_offsets  <=  
+  0.3%  craft_video::h264::encode::dsp::block_var  <=  craft_video::h264::encode::lookahead::aq_offsets < craft_video::h264::encode::Core
+  0.3%  craft_video::h264::encode::lookahead::complexity  <=  
+  0.3%  craft_video::h264::encode::picture::build_hpel  <=  craft_video::h264::encode::Core < craft_video::h264::encode::picture::Plane
+  0.3%  craft_video::h264::encode::deblock::bs_inter  <=  craft_video::h264::encode::Core < craft_video::h264::encode::slice::SliceOut
+  0.3%  PAGE FAULT  <=  render::text::draw_glyphs < render::text::render_in < <render::Renderer>::source_with < <render::Renderer>::masked_source
+  0.3%  PAGE FAULT  <=  <export::encode::Yuv420>::from_rgba < export::encode::movie < export::encode::Pixels
+  0.2%  render::text::draw_glyphs  <=  render::text::render_in < <render::Renderer>::source_with < <render::Renderer>::masked_source
+## with callees
+ 74.5%  export::encode::Pixels
+ 74.4%  export::encode::movie
+ 70.6%  <render::Renderer>::comp_frame_cpu_packed
+ 70.6%  export::webm::webm
+ 66.3%  <render::Renderer>::draw_comp
+ 66.3%  <render::Renderer>::drawn
+ 60.7%  render::three_d::compose::draw_run
+ 55.6%  render::three_d::compose::composite
+ 17.8%  <raster::Image>::sample_bilinear
+ 17.5%  craft_video::h264::encode::Core
+ 15.8%  craft_video::h264::encode::slice::SliceOut
+ 14.7%  craft_video::h264::encode::slice::SliceEnc
+  9.6%  render::three_d::compose::prepare_all
+  9.6%  render::three_d::compose::gather
+  9.6%  render::three_d::compose::Item
+  9.6%  <render::Renderer>::content_buf_timed
+  9.6%  <render::Renderer>::styled
+  9.6%  <render::Renderer>::layer_buf_keyed
+  8.0%  <render::Renderer>::masked_source
+  7.8%  <render::Renderer>::source_with
+  4.5%  <raster::Image>::packed
+  4.5%  <raster::Pack>::write
+  3.5%  <render::canvas::Canvas>::as_image
+  3.2%  color::blend::blend_pixel
+  2.8%  render::color::quantize_rect
+  2.4%  craft_video::h264::encode::dsp::satd
+  2.0%  raster::over::quantize_part
+  2.0%  raster::yuv::rgba_to_yuv420
+  1.7%  <export::encode::Yuv420>::from_rgba
+  1.7%  craft_video::h264::encode::cabac::CabacEncoder
+  1.5%  craft_video::h264::encode::lookahead::aq_offsets
+  1.3%  <render::cache::LayerCache>::insert
+  1.3%  <render::Renderer>::keep
+  1.3%  craft_video::h264::encode::lookahead::complexity
+  1.2%  craft_video::h264::encode::lookahead::Complexity
+  1.2%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::decision
+  1.1%  craft_video::h264::encode::picture::build_hpel
+  0.9%  craft_video::h264::encode::picture::RefPic
+  0.9%  render::disk_cache::Frame8
+  0.8%  render::shapes::render_in
+  0.7%  render::text::render_in
+  0.7%  render::text::draw_glyphs
+  0.7%  engine::system::sysinfo::process_memory
+  0.7%  <render::memory::Accountant>::balance
+  0.7%  <render::cache::LayerCache>::insert_mem
+  0.6%  craft_video::h264::encode::dsp::block_var
+  0.5%  <craft_video::h264::encode::lookahead::LowRes>::new
+  0.4%  craft_video::h264::encode::picture::Plane
+  0.3%  craft_video::h264::encode::deblock::bs_inter
+  0.2%  render::frames::content_bounds
+  0.2%  <render::Renderer>::raster_clip
+  0.2%  <render::Renderer>::raster_scale
+  0.2%  render::cache::LayerCache
+  0.2%  engine::render_queue::run_work
+  0.2%  <engine::Session>::start_render_with
+  0.2%  render::three_d::compose::visible_clip
+  0.2%  craft_video::h264::encode::transform::fdct8
+  0.2%  render::text::geom_and_placement
+  0.2%  render::text::glyph_paths
+  0.1%  text::layout_doc
+  0.1%  render::text::grown_coverage
+  0.1%  path::fill_coverage
+  0.1%  <export::encode::H264 as export::encode::VideoEncoder>::encode_yuv420
+  0.1%  <craft_video::h264::encode::cabac::CabacEncoder as craft_video::h264::encode::cabac::BinSink>::bypass
+  0.1%  cli::main
+  0.1%  craft_video::h264::encode::transform::idct8
+  0.1%  craft_video::h264::encode::dsp::sad16
+  0.1%  <engine::Session>::execute
+  0.1%  cli::render
+  0.1%  cli::run
+timing: export took 2.01 s for 30 frames (14.90 frames/s). Busy time per stage (the stages
+#### threeflat png
+samples 3775
+compositing 67.4%, layer pictures 20.1%, export 9.2%, other 3.3%
+## nearest named function
+ 40.9%  render::three_d::compose::composite
+ 21.1%  <raster::Image>::sample_bilinear
+ 15.0%  <render::Renderer>::source_with
+  5.4%  <raster::Pack>::write
+  3.6%  color::blend::blend_pixel
+  3.1%  export::write_pixels
+  2.4%  raster::over::quantize_part
+  2.0%  render::disk_cache::Frame8
+  1.3%  <render::canvas::Canvas>::as_image
+  1.2%  render::color::quantize_rect
+  0.9%  render::shapes::render_in
+  0.7%  engine::system::sysinfo::process_memory
+  0.6%  render::text::draw_glyphs
+  0.4%  path::fill_coverage
+  0.3%  <render::Renderer>::comp_frame_cpu_packed
+  0.2%  export::ExportError
+  0.1%  <geom::Mat4 as core::ops::arith::Mul>::mul
+  0.1%  export::pipeline::Drawn
+  0.1%  <&project::props::Property as core::fmt::Debug>::fmt
+  0.1%  render::text::grown_coverage
+  0.1%  <render::cache::KeyHasher as core::fmt::Write>::write_str
+  0.0%  PAGE FAULT
+  0.0%  project::item::ItemKind
+  0.0%  <craft_ecproj_format::Head>::read
+  0.0%  render::shapes::content_bounds
+  0.0%  text::layout::layout_rich
+  0.0%  render::text::render_in
+  0.0%  x64_sys_call
+  0.0%  export::sequence
+  0.0%  <export::out::storage::Written>::open
+  0.0%  render::frames::content_bounds
+  0.0%  text::layout_doc
+  0.0%  text::TextLayout
+  0.0%  project::props::Node
+## own time and callers
+ 34.5%  render::three_d::compose::composite  <=  render::three_d::compose::draw_run < <render::Renderer>::draw_comp < <render::Renderer>::drawn
+ 19.8%  <raster::Image>::sample_bilinear  <=  render::three_d::compose::composite < render::three_d::compose::draw_run < <render::Renderer>::draw_comp
+ 13.2%  PAGE FAULT  <=  <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed < <render::Renderer>::styled
+  4.5%  PAGE FAULT  <=  render::three_d::compose::composite < render::three_d::compose::draw_run < <render::Renderer>::draw_comp < <render::Renderer>::drawn
+  4.3%  <raster::Pack>::write  <=  <raster::Image>::packed < <render::Renderer>::comp_frame_cpu_packed < export::webm::webm
+  3.3%  color::blend::blend_pixel  <=  render::three_d::compose::composite < render::three_d::compose::draw_run < <render::Renderer>::draw_comp
+  1.8%  raster::over::quantize_part  <=  render::color::quantize_rect < <render::Renderer>::draw_comp < <render::Renderer>::drawn
+  1.7%    <=  <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed < <render::Renderer>::styled
+  1.2%  <raster::Image>::sample_bilinear  <=  render::three_d::compose::composite
+  1.1%  export::write_pixels  <=  export::sequence < export::ExportError
+  1.1%  [unknown]  <=  <render::canvas::Canvas>::as_image < <render::Renderer>::draw_comp < <render::Renderer>::drawn < <render::Renderer>::comp_frame_cpu_packed
+  1.0%  render::three_d::compose::composite  <=  
+  0.9%  png::filter::filter_internal  <=  export::write_pixels < export::sequence < export::ExportError
+  0.8%  render::color::quantize_rect  <=  <render::Renderer>::draw_comp < <render::Renderer>::drawn < <render::Renderer>::comp_frame_cpu_packed
+  0.7%  floor  <=  render::three_d::compose::composite < render::three_d::compose::draw_run < <render::Renderer>::draw_comp < <render::Renderer>::drawn
+  0.6%  _raw_spin_unlock_irqrestore  <=  render::disk_cache::Frame8 < <render::cache::LayerCache>::insert < <render::Renderer>::keep < <render::Renderer>::content_buf_timed
+  0.5%  PAGE FAULT  <=  render::shapes::render_in < <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed
+  0.5%  PAGE FAULT  <=  <raster::Pack>::write < <raster::Image>::packed < <render::Renderer>::comp_frame_cpu_packed < export::webm::webm
+  0.5%    <=  export::write_pixels < export::sequence < export::ExportError
+  0.4%  <raster::Pack>::write  <=  <raster::Image>::packed
+  0.4%  png::filter::filter  <=  export::write_pixels < export::sequence < export::ExportError
+  0.4%  PAGE FAULT  <=  render::text::draw_glyphs < render::text::render_in < <render::Renderer>::source_with < <render::Renderer>::masked_source
+  0.3%  render::shapes::render_in  <=  <render::Renderer>::source_with < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed
+  0.3%  zap_present_ptes.constprop.0  <=  render::disk_cache::Frame8 < <render::cache::LayerCache>::insert < <render::Renderer>::keep < <render::Renderer>::content_buf_timed
+  0.3%  raster::over::quantize_part  <=  render::color::quantize_rect < <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed
+  0.3%  smaps_account  <=  engine::system::sysinfo::process_memory < <render::memory::Accountant>::balance < <render::cache::LayerCache>::insert_mem < <render::cache::LayerCache>::insert
+  0.3%  render::text::draw_glyphs  <=  render::text::render_in < <render::Renderer>::source_with < <render::Renderer>::masked_source
+  0.3%  PAGE FAULT  <=  <render::canvas::Canvas>::as_image < <render::Renderer>::draw_comp < <render::Renderer>::drawn < <render::Renderer>::comp_frame_cpu_packed
+  0.2%  smaps_pte_entry  <=  engine::system::sysinfo::process_memory < <render::memory::Accountant>::balance < <render::cache::LayerCache>::insert_mem < <render::cache::LayerCache>::insert
+  0.1%  PAGE FAULT  <=  render::color::quantize_rect < <render::Renderer>::draw_comp < <render::Renderer>::drawn < <render::Renderer>::comp_frame_cpu_packed
+  0.1%  PAGE FAULT  <=  export::write_pixels < export::sequence < export::ExportError
+  0.1%  vm_normal_page  <=  engine::system::sysinfo::process_memory < <render::memory::Accountant>::balance < <render::cache::LayerCache>::insert_mem < <render::cache::LayerCache>::insert
+  0.1%  <raster::Pack>::write  <=  <raster::Image>::packed < export::pipeline::Drawn < export::sequence
+  0.1%  PAGE FAULT  <=  <render::Renderer>::comp_frame_cpu_packed < export::webm::webm < export::sequence < export::pipeline::Drawn
+  0.1%  [unknown]  <=  <render::Renderer>::comp_frame_cpu_packed < export::webm::webm < export::sequence < export::pipeline::Drawn
+  0.1%  lruvec_stat_mod_folio  <=  render::disk_cache::Frame8 < <render::cache::LayerCache>::insert < <render::Renderer>::keep < <render::Renderer>::content_buf_timed
+  0.1%  PAGE FAULT  <=  path::fill_coverage < render::shapes::draw_coverage < render::shapes::render_in < <render::Renderer>::source_with
+  0.1%  color::blend::blend_pixel  <=  render::text::render_in < <render::Renderer>::source_with < <render::Renderer>::masked_source
+  0.1%  render::color::quantize_rect  <=  <render::Renderer>::masked_source < <render::Renderer>::content_buf_timed < <render::Renderer>::styled
+  0.1%  _raw_spin_unlock_irqrestore  <=  render::disk_cache::Frame8 < render::three_d::compose::Item < render::three_d::compose::Gathered < render::three_d::compose::draw_run
+## with callees
+ 96.3%  export::sequence
+ 93.3%  export::pipeline::Drawn
+ 92.8%  <render::Renderer>::comp_frame_cpu_packed
+ 92.8%  export::webm::webm
+ 87.5%  <render::Renderer>::draw_comp
+ 87.5%  <render::Renderer>::drawn
+ 83.3%  render::three_d::compose::draw_run
+ 65.5%  render::three_d::compose::composite
+ 21.1%  <raster::Image>::sample_bilinear
+ 20.5%  render::three_d::compose::Item
+ 20.2%  render::three_d::compose::prepare_all
+ 20.2%  render::three_d::compose::gather
+ 20.1%  <render::Renderer>::content_buf_timed
+ 20.1%  <render::Renderer>::styled
+ 20.1%  <render::Renderer>::layer_buf_keyed
+ 17.6%  <render::Renderer>::masked_source
+ 17.1%  <render::Renderer>::source_with
+  5.7%  <raster::Image>::packed
+  5.4%  <raster::Pack>::write
+  3.6%  color::blend::blend_pixel
+  3.6%  render::color::quantize_rect
+  3.3%  export::ExportError
+  3.1%  export::write_pixels
+  2.4%  raster::over::quantize_part
+  2.1%  <render::cache::LayerCache>::insert
+  2.1%  <render::Renderer>::keep
+  2.0%  render::disk_cache::Frame8
+  1.3%  <render::canvas::Canvas>::as_image
+  1.1%  render::text::render_in
+  1.0%  render::shapes::render_in
+  1.0%  render::text::draw_glyphs
+  0.7%  engine::system::sysinfo::process_memory
+  0.7%  <render::memory::Accountant>::balance
+  0.7%  <render::cache::LayerCache>::insert_mem
+  0.4%  path::fill_coverage
+  0.3%  render::text::grown_coverage
+  0.3%  engine::render_queue::run_work
+  0.3%  <engine::Session>::start_render_with
+  0.3%  render::three_d::compose::Gathered
+  0.3%  render::cache::LayerCache
+  0.2%  render::frames::content_bounds
+  0.2%  <render::Renderer>::raster_scale
+  0.2%  render::cache::key_any
+  0.2%  render::cache::layer_key
+  0.1%  render::text::glyph_paths
+  0.1%  project::props::Node
+  0.1%  <project::props::PropGroup as core::fmt::Debug>::fmt
+  0.1%  <&project::props::Node as core::fmt::Debug>::fmt
+  0.1%  render::shapes::draw_coverage
+  0.1%  <render::Renderer>::raster_clip
+  0.1%  render::text::geom_and_placement
+  0.1%  <&project::props::Property as core::fmt::Debug>::fmt
+  0.1%  cli::render
+  0.1%  cli::run
+  0.1%  cli::main
+  0.1%  <geom::Mat4 as core::ops::arith::Mul>::mul
+  0.1%  engine::cmd::file::open
+  0.1%  <engine::Session>::execute
+  0.1%  render::shapes::content_bounds
+  0.1%  render::three_d::compose::visible_clip
+  0.1%  <render::Renderer>::clipped_key
+  0.1%  text::layout_doc
+  0.1%  <render::eval::EvalCtx>::local_matrix_par
+  0.1%  <render::eval::EvalCtx>::world_matrix_with
+  0.1%  render::three_d::camera::basis_view
+  0.1%  render::three_d::camera::layer_camera
+  0.1%  <render::cache::KeyHasher as core::fmt::Write>::write_str
+  0.1%  export::export_with
+  0.1%  <host::FileExporter>::export_with
+  0.0%  <engine::Session>::apply_cache_budgets
