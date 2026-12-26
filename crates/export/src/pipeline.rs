@@ -790,7 +790,7 @@ impl<'a> Cx<'a> {
         &self,
         comp: &Comp,
         ks: Vec<u64>,
-        output: crate::StillOutput,
+        output: crate::StillOutput<'_>,
         encode: impl Fn(u64, crate::StillFrame) -> T + Sync + Send,
     ) -> Vec<T> {
         use crate::StillFrame;
@@ -2646,7 +2646,7 @@ mod tests {
         let img = cx.frame(comp, 0);
         for channels in [Channels::Rgba, Channels::Alpha, Channels::Rgb] {
             for (w, h) in [(35, 23), (36, 24)] {
-                let out = StillOutput { format: OutputFormat::PngSequence, channels, size: (w, h), quality: 90 };
+                let out = StillOutput { format: OutputFormat::PngSequence, channels, size: (w, h), jpeg: None };
                 let frames = effectcraft_render::passes::block_on(cx.still_frames(comp, vec![0], out, |_, frame| frame));
                 let [StillFrame::Packed(px)] = frames.as_slice() else { panic!("missing still") };
                 assert_eq!(px, &cx.pixels(&img, comp, channels, w, h));

@@ -11,17 +11,40 @@ const SIDE: usize = 8;
 /// A block's coefficients or samples, eight at a time.
 type Block = [[i32; SIDE]; SIDE];
 
-/// Write the RGB of `px` (RGBA, `w` × `h`) as a JPEG file of `quality` (1-100).
-pub fn write(mut file: impl Write, px: &[u8], w: u32, h: u32, quality: u8) -> Result<(), ImageError> {
-    use rayon::prelude::*;
-    let (px, tail) = px.as_chunks::<4>();
-    let sides = u16::try_from(w).ok().zip(u16::try_from(h).ok()).filter(|(w, h)| *w > 0 && *h > 0);
-    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid JPEG dimensions");
-    let size = sides.ok_or_else(invalid)?;
-    if !tail.is_empty() || px.len() != w as usize * h as usize {
-        return Err(invalid().into());
+/// Dimensions and quality are fixed for a sequence. Derive the header
+/// and coding tables once, before the parallel frame loop. Predictors and
+/// restart indices, in contrast, are local to each file.
+pub(super) struct Encoder {
+    size: (u32, u32),
+    quality: u8,
+    header: Option<Box<(Vec<u8>, Tables)>>,
+}
+
+fn invalid() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid JPEG dimensions")
+}
+
+impl Encoder {
+    pub(super) fn new(w: u32, h: u32, quality: u8) -> Result<Self, ImageError> {
+        let sides = u16::try_from(w).ok().zip(u16::try_from(h).ok()).filter(|(w, h)| *w > 0 && *h > 0);
+        let size = sides.ok_or_else(invalid)?;
+        let quality = quality.clamp(1, 100);
+        Ok(Self { size: (w, h), quality, header: Tables::new(size, quality).map(Box::new) })
     }
-    if let Some((start, tables)) = Tables::new(size, quality) {
+
+    /// Write the RGB of one RGBA frame.
+    pub(super) fn write(&self, mut file: impl Write, px: &[u8]) -> Result<(), ImageError> {
+        use rayon::prelude::*;
+        let (w, h) = self.size;
+        let (px, tail) = px.as_chunks::<4>();
+        if !tail.is_empty() || px.len() != w as usize * h as usize {
+            return Err(invalid().into());
+        }
+        let Some((start, tables)) = self.header.as_deref() else {
+            // Fall back if the reference encoder changes its table layout.
+            let rgb: Vec<u8> = px.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+            return JpegEncoder::new_with_quality(file, self.quality).encode(&rgb, w, h, ExtendedColorType::Rgb8);
+        };
         let width = w as usize;
         let columns = width.div_ceil(SIDE);
         // At most one very wide block row or about 128K pixels. DRI counts
@@ -34,7 +57,7 @@ pub fn write(mut file: impl Write, px: &[u8], w: u32, h: u32, quality: u8) -> Re
             file.write_all(&[0xff, 0xdd, 0, 4, hi, lo])?;
             file.write_all(&start[tables.sos..])?;
         } else {
-            file.write_all(&start)?;
+            file.write_all(start)?;
         }
         // Bound scratch even for the strict in-memory sink. A restart resets
         // all three predictors and starts the next scan segment byte-aligned.
@@ -50,11 +73,8 @@ pub fn write(mut file: impl Write, px: &[u8], w: u32, h: u32, quality: u8) -> Re
             }
         }
         file.write_all(&[0xff, 0xd9])?;
-        return Ok(());
+        Ok(())
     }
-    // Fall back if the reference encoder changes its table layout.
-    let rgb: Vec<u8> = px.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-    JpegEncoder::new_with_quality(file, quality).encode(&rgb, w, h, ExtendedColorType::Rgb8)
 }
 
 /// A Huffman code: its bits and how many.
@@ -107,6 +127,8 @@ impl Tables {
         let none = ComponentTables { inverse: [[0.0; SIDE]; SIDE], dc: [Code::default(); 256], ac: [Code::default(); 256] };
         let mut tables = [none.clone(), none];
         let mut at = 2;
+        let mut components = None;
+        let mut seen = 0u8;
         let sos = loop {
             let [0xff, marker, a, b] = *start.get(at..)?.first_chunk::<4>()? else { return None };
             let end = at + 2 + usize::from(u16::from_be_bytes([a, b]));
@@ -114,14 +136,21 @@ impl Tables {
             match marker {
                 // SOF0: precision, height, width
                 0xc0 => {
+                    // One Y, Cb and Cr block per MCU, with quantisers 0,1,1.
+                    let [8, _, _, _, _, 3, y, 0x11, 0, u, 0x11, 1, v, 0x11, 1] = &*body else { return None };
+                    components = Some([*y, *u, *v]);
                     body.get_mut(1..3)?.copy_from_slice(&h.to_be_bytes());
                     body.get_mut(3..5)?.copy_from_slice(&w.to_be_bytes());
                 }
                 // DQT
                 0xdb => {
                     let (id, steps) = body.split_first()?;
+                    if steps.len() != 64 || steps.contains(&0) {
+                        return None;
+                    }
                     let inverse = tables.get_mut(usize::from(*id))?.inverse.as_flattened_mut();
-                    for (place, step) in ZIGZAG.iter().zip(steps.first_chunk::<64>()?) {
+                    seen |= 1 << *id;
+                    for (place, step) in ZIGZAG.iter().zip(steps) {
                         inverse[usize::from(*place)] = 1.0 / f32::from(*step);
                     }
                 }
@@ -131,6 +160,10 @@ impl Tables {
                     let table = tables.get_mut(usize::from(id & 15))?;
                     let codes = if id >> 4 == 0 { &mut table.dc } else { &mut table.ac };
                     let (counts, values) = rest.split_first_chunk::<16>()?;
+                    if id >> 4 > 1 || values.len() != counts.iter().map(|&n| usize::from(n)).sum::<usize>() {
+                        return None;
+                    }
+                    seen |= 1 << (2 + (id & 15) + 2 * (id >> 4));
                     let mut values = values.iter();
                     let mut bits = 0;
                     for (len, count) in (1..).zip(counts) {
@@ -141,11 +174,16 @@ impl Tables {
                         bits <<= 1;
                     }
                 }
-                _ => {}
-            }
-            if marker == 0xda {
-                start.truncate(end);
-                break at;
+                0xda => {
+                    let [y, u, v] = components?;
+                    if seen != 0b11_11_11 || *body != [3, y, 0, u, 0x11, v, 0x11, 0, 63, 0] {
+                        return None;
+                    }
+                    start.truncate(end);
+                    break at;
+                }
+                0xe0..=0xef | 0xfe => {}
+                _ => return None,
             }
             at = end;
         };
@@ -353,6 +391,26 @@ impl Bits {
 mod tests {
     use super::*;
 
+    fn write(file: impl Write, px: &[u8], w: u32, h: u32, quality: u8) -> Result<(), ImageError> {
+        Encoder::new(w, h, quality)?.write(file, px)
+    }
+
+    #[test]
+    fn sequence_tables_are_shared_but_scan_state_starts_fresh() {
+        let encoder = Encoder::new(33, 19, 95).unwrap();
+        assert!(encoder.header.is_some(), "unexpected JPEG table layout");
+        let mut first = vec![];
+        let mut last = vec![];
+        let pixels = [217; 33 * 19 * 4];
+        encoder.write(&mut first, &pixels).unwrap();
+        encoder.write(Vec::new(), &[0; 33 * 19 * 4]).unwrap();
+        assert!(encoder.write(Vec::new(), &pixels[1..]).is_err());
+        encoder.write(&mut last, &pixels).unwrap();
+        assert!(first == last);
+        let decoded = image::load_from_memory(&last).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (33, 19));
+    }
+
     /// Every file is the one the `image` crate writes.
     #[test]
     fn files_are_those_of_the_image_crate() {
@@ -372,7 +430,7 @@ mod tests {
                     px.extend(match kind {
                         0 => noise().to_le_bytes(),
                         // black and white, the largest coefficients
-                        1 => [if noise() % 2 == 0 { 0 } else { 255 }; 4],
+                        1 => [if noise().is_multiple_of(2) { 0 } else { 255 }; 4],
                         2 => [(x * 3) as u8, (y * 5) as u8, (x + y) as u8, 255],
                         // areas of one colour
                         3 => {

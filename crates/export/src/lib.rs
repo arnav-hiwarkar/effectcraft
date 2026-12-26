@@ -439,6 +439,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         Channels::Rgba if !fmt.supports_alpha() => Channels::Rgb,
         c => c,
     };
+    let jpeg =
+        (fmt == OutputFormat::JpegSequence).then(|| jpeg::Encoder::new(w, h, cx.output.quality)).transpose().map_err(|e| ExportError::Encode(e.to_string()))?;
+    let output = StillOutput { format: fmt, channels, size: (w, h), jpeg: jpeg.as_ref() };
     let batch = batch_size();
     // All frames in a batch borrow the same previous PNG. Budget a second
     // pair until every write has succeeded and the replacement can take over.
@@ -495,7 +498,6 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         let hit = std::sync::atomic::AtomicBool::new(false);
         // The last frame's pixels and PNG when it missed (`None` inside: too large to keep).
         let staged = std::sync::OnceLock::new();
-        let output = StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality };
         // Frames of 8-bit pixels that change in part take the rest from the frame before.
         let parts = pixel_channels(output).filter(|_| !streamed && reuse.is_none() && cx.draws_parts(comp, w, h));
         let written: Vec<Result<u64>> = if let Some(channels) = parts {
@@ -604,11 +606,11 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
 }
 
 #[derive(Clone, Copy)]
-struct StillOutput {
+struct StillOutput<'a> {
     format: OutputFormat,
     channels: Channels,
     size: (u32, u32),
-    quality: u8,
+    jpeg: Option<&'a jpeg::Encoder>,
 }
 
 /// Flat art often has long runs of equal pixels or rows. Avoid scoring
@@ -655,7 +657,7 @@ enum StillFrame {
     Float(Image),
 }
 
-fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, frame: StillFrame, comp: &Comp, output: StillOutput) -> Result<()> {
+fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, frame: StillFrame, comp: &Comp, output: StillOutput<'_>) -> Result<()> {
     let StillOutput { format: fmt, channels, size: (w, h), .. } = output;
     match frame {
         StillFrame::Float(img) if fmt == OutputFormat::ExrSequence => {
@@ -711,7 +713,7 @@ fn exr_pixels(mut img: Image, size: (u32, u32), channels: Channels, background: 
 
 /// The channels of the 8-bit pixels an image file is written from, `None` for formats that keep
 /// finer values.
-fn pixel_channels(output: StillOutput) -> Option<Channels> {
+fn pixel_channels(output: StillOutput<'_>) -> Option<Channels> {
     match output.format {
         OutputFormat::JpegSequence if output.channels != Channels::Alpha => Some(Channels::Rgb),
         OutputFormat::JpegSequence | OutputFormat::PngSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => Some(output.channels),
@@ -732,11 +734,13 @@ fn still_channels<const N: usize>(px: &[u8], select: impl Fn([u8; 4]) -> [u8; N]
 }
 
 /// Write one image file from its pixels ([`pixel_channels`]).
-fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: &[u8], output: StillOutput) -> Result<()> {
-    let StillOutput { format: fmt, channels, size: (w, h), quality } = output;
+fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: &[u8], output: StillOutput<'_>) -> Result<()> {
+    let StillOutput { format: fmt, channels, size: (w, h), jpeg } = output;
     use image::{ExtendedColorType, ImageEncoder};
     match fmt {
-        OutputFormat::JpegSequence => jpeg::write(file, px, w, h, quality.clamp(1, 100)).map_err(|e| ExportError::Encode(e.to_string())),
+        OutputFormat::JpegSequence => {
+            jpeg.ok_or_else(|| ExportError::Encode("missing JPEG tables".into()))?.write(file, px).map_err(|e| ExportError::Encode(e.to_string()))
+        }
         OutputFormat::PngSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => {
             // A held or partially redrawn frame is shared with the next one. Borrow
             // its RGBA, or write just the requested channels in independent bands.
@@ -928,7 +932,7 @@ mod tests {
         let pixels: Vec<u8> = (0..w * h).flat_map(|i| [i as u8, (i / w) as u8, (i / 7) as u8, (i / 13) as u8]).collect();
         for (channels, n) in [(Channels::Rgb, 3), (Channels::Rgba, 4), (Channels::Alpha, 1)] {
             let mut file = std::io::Cursor::new(Vec::new());
-            let output = StillOutput { format: OutputFormat::PngSequence, channels, size: (w, h), quality: 90 };
+            let output = StillOutput { format: OutputFormat::PngSequence, channels, size: (w, h), jpeg: None };
             write_pixels(&mut file, &pixels, output).unwrap();
             let decoded = image::load_from_memory(file.get_ref()).unwrap();
             assert_eq!((decoded.width(), decoded.height()), (w, h));
