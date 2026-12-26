@@ -29,6 +29,22 @@ struct Inputs {
     scale: u64,
     sampling: Sampling,
     pipe: u64,
+    provider: Option<Provider>,
+}
+
+/// A provider has its own lifetime and solid item. Luma can change when
+/// only the item's colour changes, without editing either layer.
+struct Provider {
+    layer: Weak<Layer>,
+    solid: (u32, u32, u64),
+    color: [u32; 3],
+    sampling: Sampling,
+}
+
+impl PartialEq for Provider {
+    fn eq(&self, other: &Self) -> bool {
+        self.layer.ptr_eq(&other.layer) && self.solid == other.solid && self.color == other.color && self.sampling == other.sampling
+    }
 }
 
 pub(super) struct Prepared {
@@ -74,13 +90,15 @@ enum Plan {
     Prepare(Inputs, Weak<Layer>),
 }
 
-/// Placement reads Transform (except opacity), including any separated position
-/// channels. Masks read only their own flat property groups. Do not walk effects
-/// or evaluate any property to decide eligibility.
-fn invariant(layer: &Layer) -> bool {
+/// The adjustment's opacity is mixed after coverage. A provider's opacity
+/// is baked into its pixels. Neither placement nor a mask may read a clock.
+fn invariant(layer: &Layer, adjustment: bool) -> bool {
     let flat = |g: &PropGroup, transform: bool| {
         g.children.len() <= 32
-            && g.children.iter().all(|n| matches!(n, Node::Prop(p) if p.expr.is_none() && (p.keys.is_empty() || (transform && p.match_id == "opacity"))))
+            && g.children.iter().all(|n| {
+                let Node::Prop(p) = n else { return false };
+                p.expr.is_none() && (p.keys.is_empty() || (adjustment && transform && p.match_id == "opacity"))
+            })
     };
     layer.props.children.len() <= 32
         && layer.transform().is_some_and(|g| flat(g, true))
@@ -92,19 +110,46 @@ impl Renderer<'_> {
         self.cache_to_keep().is_some() && !cache.gated() && !self.partial.is_some_and(|p| p.load(Ordering::Relaxed))
     }
 
+    fn fixed_provider(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Provider> {
+        let track = layer.track_matte?;
+        let provider = ctx.comp.layers.as_arcs().iter().take(256).find(|l| l.id == track.layer)?;
+        let LayerSource::Solid { item } = provider.source else { return None };
+        // Visibility as a layer does not control a matte read. Recheck the
+        // in/out points even for a cache hit, before looking up the pixels.
+        if provider.id == layer.id
+            || !provider.is_active_at(ctx.time)
+            || provider.switches.adjustment
+            || provider.switches.collapse
+            || provider.track_matte.is_some()
+            || provider.layer_styles().is_some()
+            || provider.effects().is_some_and(|fx| !fx.children.is_empty())
+            || !self.independent_2d(ctx, provider)
+            || !invariant(provider, false)
+        {
+            return None;
+        }
+        let source = self.project.item(item)?;
+        let ItemKind::Solid(s) = &source.kind else { return None };
+        source.proxy.is_none().then(|| Provider {
+            layer: Arc::downgrade(provider),
+            solid: (s.width, s.height, s.pixel_aspect.to_bits()),
+            color: s.color.map(f32::to_bits),
+            sampling: self.sampling(provider),
+        })
+    }
+
     fn matte_plan(&self, cache: &LayerCache, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<Plan> {
         let job = self.job?;
         let LayerSource::Solid { item } = layer.source else { return None };
         if !layer.switches.adjustment
-            || layer.switches.motion_blur
             || layer.switches.collapse
-            || layer.track_matte.is_some()
             || self.opts.backend != Backend::Cpu
             || self.opts.roi.is_some()
             || self.clip.is_some()
             || self.part.is_some()
             || self.depth != 0
             || !self.independent_2d(ctx, layer)
+            || !self.single_placement(ctx, layer)
             || !self.matte_available(cache)
         {
             return None;
@@ -120,6 +165,7 @@ impl Renderer<'_> {
             scale: self.opts.scale.to_bits(),
             sampling: self.sampling(layer),
             pipe: self.pipe.key(),
+            provider: if layer.track_matte.is_some() { Some(self.fixed_provider(ctx, layer)?) } else { None },
         };
         {
             let mut g = cache.inner.lock().ok()?;
@@ -132,7 +178,7 @@ impl Renderer<'_> {
                 return None;
             }
         }
-        if !invariant(layer) {
+        if !invariant(layer, true) {
             return None;
         }
         let owner = ctx.comp.layers.as_arcs().iter().take(256).find(|l| std::ptr::eq(Arc::as_ptr(l), layer))?;

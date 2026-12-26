@@ -139,3 +139,59 @@ fn deferred_passes_jobs_and_memory_pressure_bound_reuse() {
     assert_eq!(r.adjustment_matte(&ctx, l, SIZE).unwrap(), second);
     assert_eq!(cache.bytes(), 0);
 }
+
+#[test]
+fn still_track_reuses_coverage_but_not_the_grade_provider_edits_or_inactive_time() {
+    use effectcraft_project::{MatteKind, TrackMatte};
+
+    let (mut p, id) = scene();
+    let comp = p.comp(id).unwrap().clone();
+    let solid = Solid { width: 26, height: 18, color: [0.8, 0.25, 0.1], pixel_aspect: 1.0 };
+    let item = p.add_item("Provider", Label::Red, None, ItemKind::Solid(solid));
+    let mut provider = build::layer(&mut p, &comp, "Provider", LayerSource::Solid { item }, (26, 18), None);
+    let step = comp.frame_duration();
+    provider.out_point = step + step;
+    provider.switches.video = false;
+    provider.switches.motion_blur = true;
+    provider.props.prop_mut("transform/position").unwrap().value = Value::Vec3([18.25, 22.75, 0.0]);
+    let c = p.comp_mut(id).unwrap();
+    c.enable_motion_blur = true;
+    let grade = &mut c.layers[0];
+    grade.switches.motion_blur = true;
+    grade.props.prop_mut("transform/opacity").unwrap().keys.clear();
+    grade.track_matte = Some(TrackMatte { layer: provider.id, kind: MatteKind::LumaInverted });
+    c.layers.push(provider);
+
+    let cache = LayerCache::default();
+    let sample = |p: &Project, t: Tick, value: f32| {
+        let r = renderer(p, &cache);
+        let ctx = r.ctx(id, p.comp(id).unwrap(), t);
+        let layer = &ctx.comp.layers[0];
+        let coverage = r.adjustment_matte(&ctx, layer, SIZE).unwrap();
+        let reference = Renderer::new(p, &NoFootage, RenderOpts::default());
+        assert_eq!(*coverage, reference.make_adjustment_matte(&ctx, layer, SIZE).unwrap());
+        let mut expected = Image::filled(SIZE.0, SIZE.1, [value, 0.3, 0.5, 1.0]);
+        let mut actual = expected.clone();
+        reference.draw_layer(&ctx, layer, &mut expected, false);
+        r.draw_layer(&ctx, layer, &mut actual, false);
+        assert_eq!(actual, expected);
+        (coverage, actual)
+    };
+    let (cold, first) = sample(&p, Tick::ZERO, 0.2);
+    let (warm, second) = sample(&p, step, 0.6);
+    assert!(Arc::ptr_eq(&cold, &warm));
+    assert_ne!(first.get(18, 22)[1], second.get(18, 22)[1]);
+    assert_ne!(sample(&p, step + step, 0.6).0, warm);
+
+    let ItemKind::Solid(s) = &mut p.item_mut(item).unwrap().kind else { panic!("solid") };
+    s.color = [0.0, 1.0, 0.0];
+    let (green, _) = sample(&p, step, 0.6);
+    assert_ne!(green, warm);
+    let provider = &mut p.comp_mut(id).unwrap().layers[1];
+    provider.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(55.0);
+    let (dim, _) = sample(&p, step, 0.6);
+    assert_ne!(dim, green);
+    p.comp_mut(id).unwrap().layers[1].props.prop_mut("transform/opacity").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Scalar(70.0)), Keyframe::new(step, Value::Scalar(20.0))];
+    assert_ne!(sample(&p, Tick::ZERO, 0.6).0, sample(&p, step, 0.6).0);
+}
