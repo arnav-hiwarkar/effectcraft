@@ -102,8 +102,8 @@ mod tests {
 
     use effectcraft_color::Label;
     use effectcraft_project::build::{self, Ids};
-    use effectcraft_project::render_queue::{OutputFormat, RenderTiming};
-    use effectcraft_project::{Comp, ItemKind, LayerSource, Project, Solid, Value};
+    use effectcraft_project::render_queue::{OutputFormat, OutputState, RenderTiming};
+    use effectcraft_project::{Comp, ItemId, ItemKind, LayerSource, Project, Solid, Value};
     use effectcraft_render::{Backend, CacheStats, NoFootage, RenderOpts, Renderer, passes::block_on};
     use effectcraft_time::FrameRate;
 
@@ -116,6 +116,8 @@ mod tests {
     #[derive(Default)]
     struct Draw {
         draw: Mutex<Option<Observation>>,
+        entries: Mutex<Vec<usize>>,
+        fail_path: Option<String>,
         fail: AtomicBool,
         redirect: AtomicBool,
     }
@@ -128,6 +130,7 @@ mod tests {
         fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
             let comp = job.project.comp(job.item.comp).ok_or("missing comp")?;
             let cpu = &job.caches.ok_or("missing run caches")?.cpu;
+            lock(&self.entries).push(cpu.stats().entries);
             let s = &job.item.settings;
             let opts = RenderOpts { proxy: s.proxy_use, nested_switches: job.nested_switches, ..Default::default() };
             let mut r = Renderer::new(job.project, job.footage, opts);
@@ -138,7 +141,7 @@ mod tests {
             *lock(job.renderer.ok_or("missing renderer")?) = Some(Backend::Cpu);
             let image = r.comp_frame(job.item.comp, s.frame_time(comp, 0));
             *lock(&self.draw) = Some((cpu.stats(), image.data.iter().map(|p| p.map(f32::to_bits)).collect()));
-            if self.fail.load(Ordering::Relaxed) || !progress(1, 1) {
+            if !progress(1, 1) || self.fail.load(Ordering::Relaxed) || self.fail_path.as_deref() == Some(job.path) {
                 return Err("failed after draw".into());
             }
             let actual = if self.redirect.load(Ordering::Relaxed) { "redirect_###.png" } else { job.path };
@@ -154,8 +157,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn repeat_reuses_only_a_successful_draw_with_unchanged_solid_and_module() -> Result<(), String> {
+    fn one_blur() -> Result<(Project, RenderQueueItem, ItemId), String> {
         let mut p = Project::default();
         let rate = FrameRate::FPS_30;
         let mut comp = Comp::new(64, 48, rate, rate.tick_of(1));
@@ -171,6 +173,56 @@ mod tests {
         let mut item = RenderQueueItem::new(1, cid);
         item.output.format = OutputFormat::PngSequence;
         item.output.output = "title_###.png".into();
+        Ok((p, item, sid))
+    }
+
+    #[test]
+    fn a_late_failure_ends_sharing_but_keeps_the_earlier_output_and_runs_the_next_item() -> Result<(), String> {
+        let (p, item, _) = one_blur()?;
+        let plan = |id, module, path: &str| {
+            let mut item = item.clone();
+            item.id = id;
+            item.output.output = path.into();
+            PlannedOutput { item, module, segment: 1, path: path.into() }
+        };
+        let first = vec![plan(1, 1, "first_###.png"), plan(1, 2, "fail_###.png"), plan(1, 3, "later_###.png")];
+        let next = vec![plan(2, 1, "next_###.png")];
+        let items = vec![first, next];
+        let shared = JobShared::default();
+        let outcomes: Vec<_> = items.iter().map(|outputs| outputs.iter().map(|o| o.outcome(&p, OutputState::NotRun)).collect()).collect();
+        shared.plan_outputs(&[1, 2], &outcomes);
+        let exporter = Arc::new(Draw { fail_path: Some("fail_###.png".into()), ..Default::default() });
+        let work = Work {
+            strict_footage: true,
+            project: Arc::new(p),
+            footage: Arc::new(NoFootage),
+            expr: None,
+            accel: None,
+            exporter: exporter.clone(),
+            storage: None,
+            items,
+            nested_switches: true,
+            gpu_frames: None,
+            cache_budget: 1 << 20,
+            disk_cache: None,
+            blur: None,
+        };
+        block_on(run_work(work, &shared, &mut |_| {}));
+        let outcomes = shared.record_outputs(&lock(&shared.updates));
+        let first = &outcomes[0].1;
+        assert_eq!(first[0].state, OutputState::Done);
+        assert_eq!(first[1].state, OutputState::Failed("failed after draw".into()));
+        assert_eq!(first[2].state, OutputState::NotRun);
+        assert_eq!(outcomes[1].1[0].state, OutputState::Done);
+        let entries = lock(&exporter.entries);
+        assert!(entries[1] > entries[0]);
+        assert_eq!(entries[2], entries[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn repeat_reuses_only_a_successful_draw_with_unchanged_solid_and_module() -> Result<(), String> {
+        let (mut p, mut item, sid) = one_blur()?;
         let exporter = Arc::new(Draw::default());
         let cache = Arc::new(LayerCache::default());
         let closed = Arc::new(AtomicBool::new(false));
