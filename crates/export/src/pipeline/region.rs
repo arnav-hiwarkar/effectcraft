@@ -402,3 +402,69 @@ fn signed_grade_filters_virtual_margins_and_preserves_the_box_fallback() {
         assert_eq!(actual.planes(10, w, h).unwrap(), expected.planes(10, w, h).unwrap());
     }
 }
+
+/// Exercise the actual movie batch, including its pre-render damage walk.
+/// The two different blur radii have no shared finished-layer key.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn strict_movie_shares_masked_blur_before_damage_and_preserves_packed_alpha() {
+    use effectcraft_keyframe::ShapePath;
+    use effectcraft_project::MaskMode;
+
+    let (mut p, id) = artwork();
+    p.settings.bit_depth = BitDepth::Bpc8;
+    let mut ids = build::Ids(&mut p.next_id);
+    let mask = build::mask(&mut ids, "Inset", ShapePath::rect([6.5, 16.0], 9.0, 23.0), MaskMode::Add, [255, 0, 0]);
+    let spec = effectcraft_effects::find("ec.blur.gaussian").unwrap();
+    let mut blur = effectcraft_effects::instantiate(spec, &mut ids, spec.name, [13.0, 32.0]);
+    blur.get_mut("blurriness").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Scalar(1.5)),
+        Keyframe::new(FrameRate::FPS_25.tick_of(2), Value::Scalar(6.0)),
+    ];
+    let comp = p.comp_mut(id).unwrap();
+    (comp.width, comp.height) = (98, 74);
+    comp.enable_motion_blur = true;
+    let bar = &mut comp.layers[0];
+    bar.switches.motion_blur = true;
+    bar.props.sub_mut("masks").unwrap().children.push(mask.into());
+    bar.props.sub_mut("effects").unwrap().children.push(blur.into());
+
+    let settings = RenderSettings::default();
+    let output = OutputModule::for_format(OutputFormat::WebM);
+    let mut job = job(&p, id, &settings, &output);
+    assert!(export_effect_plan(&p, &job, None).is_none());
+    job.options.strict_footage = true;
+    assert!(export_effect_plan(&p, &job, Some(false)).is_none());
+    job.options.log = RenderLog::PlusPerFrameInfo;
+    assert!(export_effect_plan(&p, &job, Some(true)).is_none());
+    job.options.log = RenderLog::default();
+    let render = |enabled: bool| {
+        let mut cx = Cx::new(&job);
+        // Exercise the unset policy even when the test process explicitly
+        // enabled or disabled all the experiments.
+        if !enabled || crate::switch::Exact::EffectPlan.configured().is_some() {
+            cx.effect_plan = export_effect_plan(&cx.project, &job, (!enabled).then_some(false));
+        }
+        cx.exact_holds = false;
+        cx.sparse_tiles = false;
+        let comp = cx.comp().unwrap();
+        let (w, h) = output.output_size(comp, &settings);
+        assert!(cx.draws_parts(comp, w, h));
+        let held = Held::new();
+        let frames = block_on(cx.movie_frames(comp, vec![0, 1], &held, (Channels::Rgba, w, h), Input::Rgba8));
+        let pixels: Vec<_> = frames
+            .iter()
+            .map(|frame| {
+                let Pixels::Rgba(bytes) = frame.as_ref() else { panic!("expected RGBA movie input") };
+                bytes.clone()
+            })
+            .collect();
+        (pixels, cx.caches.of(crate::JobRenderer::Cpu).stats())
+    };
+    let (reference, ordinary) = render(false);
+    let (actual, planned) = render(true);
+    assert_ne!(reference[0], reference[1]);
+    assert_eq!(actual, reference);
+    assert!(planned.entries > ordinary.entries, "damage must not populate both finished keys before preparation");
+    assert!(planned.hits > ordinary.hits, "the movie must actually consume the prepared input");
+}
