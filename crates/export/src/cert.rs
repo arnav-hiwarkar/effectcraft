@@ -1,6 +1,8 @@
 //! Job-local proofs about opaque CPU canvas pixels, before packing or encoding.
 //! Missing proof means render. Never use the closure hash as evidence of equality.
 
+pub mod saliency;
+
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
