@@ -206,7 +206,7 @@ fn frames_patched_from_the_frame_before_match_frames_drawn_whole() {
     let scenes =
         [("beside", &beside as Edit), ("plain", &busy), ("blurred", &blur), ("shadow", &shadow), ("turned", &turned), ("jump", &jump), ("inside", &inside)];
     for (what, edit) in scenes {
-        for (depth, linear) in [(BitDepth::Bpc8, false), (BitDepth::Bpc32, false), (BitDepth::Bpc32, true)] {
+        for (depth, linear) in [(BitDepth::Bpc8, false), (BitDepth::Bpc16, false), (BitDepth::Bpc32, false), (BitDepth::Bpc32, true)] {
             let (mut p, cid) = scene(|p, c, l| edit(p, c, l));
             p.settings.bit_depth = depth;
             p.settings.blend_linear = linear;
@@ -262,6 +262,37 @@ fn frames_that_may_be_out_of_date_are_not_patched() {
     assert_eq!(damage(true), Damage::Whole);
     missing.store(true, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(damage(false), Damage::Whole);
+}
+
+/// A matte of values without a number, which only 32 bpc keeps, reaches past the layer it cuts out;
+/// and one of footage is read for a layer that is out of sight.
+#[test]
+fn mattes_that_reach_past_their_layer_are_not_patched() {
+    use effectcraft_project::{BitDepth, Footage, FootageKind, ItemKind, MatteKind, TrackMatte};
+    let strict = std::sync::OnceLock::new();
+    let damage = |depth, level: f32, footage: bool| {
+        let (mut p, cid) = scene(|p, comp, l| {
+            let mut matte = solid(p, comp, [level, 0.5, 0.5], 200, 100);
+            if footage {
+                let f = Footage { path: "x".into(), kind: FootageKind::Still, width: 200, height: 100, has_video: true, ..Default::default() };
+                let item = p.add_item("Still", effectcraft_color::Label::Aqua, None, ItemKind::Footage(f));
+                matte.source = LayerSource::Footage { item };
+                position(l, &[(FrameRate::FPS_30.tick_of(0), 900.0), (FrameRate::FPS_30.tick_of(5), 950.0)]);
+            }
+            matte.switches.video = false;
+            l.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Luma });
+            comp.layers.push(matte);
+        });
+        p.settings.bit_depth = depth;
+        let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        r.vector_failure = footage.then_some(&strict);
+        r.damage(cid, FrameRate::FPS_30.tick_of(1), FrameRate::FPS_30.tick_of(2), &DrawnRects::default())
+    };
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        assert!(matches!(damage(depth, 0.5, false), Damage::Rect(_)), "{depth:?}");
+        assert_eq!(damage(depth, f32::NAN, false) == Damage::Whole, depth == BitDepth::Bpc32, "{depth:?}");
+        assert_eq!(damage(depth, 0.5, true), Damage::Whole, "{depth:?}");
+    }
 }
 
 /// Precomps that hold still for a time, come twice, are blurred, tinted or echoed: frames of one

@@ -11,6 +11,7 @@ use std::sync::{Mutex, PoisonError};
 use effectcraft_effects::Buf;
 use effectcraft_project::{GroupKind, Layer, LayerSource, Quality};
 use effectcraft_time::Tick;
+use rayon::prelude::*;
 
 use super::held::Walk;
 use super::{mask_motion_blur, reads_comp_scene};
@@ -158,6 +159,28 @@ impl<'a> Renderer<'a> {
         (area(r) == 0 || area(seen) > 0 || !self.must_read(b.item)).then_some(seen)
     }
 
+    /// Does drawing `layer`, whose picture lands in `r`, leave the rest of the canvas as it is, and
+    /// must its track matte not be read even if it lands nowhere?
+    fn stays_inside(&self, ctx: &EvalCtx<'a>, layer: &'a Layer, r: PxRect) -> bool {
+        let matte = layer.track_matte.and_then(|m| ctx.comp.layer(m.layer)).filter(|m| m.id != layer.id);
+        if area(r) == 0
+            && let Some(m) = matte
+            && self.vector_failure.is_some()
+            && match m.source {
+                LayerSource::Footage { .. } => true,
+                LayerSource::Comp { item } => self.must_read(item),
+                _ => false,
+            }
+        {
+            return false;
+        }
+        // Without levels to round to, a matte or a canvas may hold values that are not finite, and
+        // those times transparent black are not transparent.
+        self.pipe.levels.is_some()
+            || !layer.preserve_transparency
+                && matte.is_none_or(|m| self.layer_buf(ctx, m).is_none_or(|b| b.img.data.par_iter().all(|p| p.iter().all(|v| v.is_finite()))))
+    }
+
     /// Is there footage in the comp that fails the export when it can't be read? Then the comp is
     /// drawn (with the whole frame) even when what changed in it is out of sight.
     fn must_read(&self, comp: effectcraft_project::ItemId) -> bool {
@@ -230,6 +253,9 @@ impl<'a> Renderer<'a> {
                 }
             },
         };
+        if !self.stays_inside(ctx, layer, r) {
+            return None;
+        }
         if let Some(rects) = rects {
             let mut kept = rects.0.lock().unwrap_or_else(PoisonError::into_inner);
             if kept.len() >= MAX_RECTS {
