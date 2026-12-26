@@ -189,11 +189,13 @@ pub struct BridgeReceipt {
     bit_depth: u8,
     probe_frames: u32,
     d3d11va_verified_frames: Option<u32>,
-    #[serde(default, deserialize_with = "probe::compact_object")]
+    #[serde(default, deserialize_with = "probe::named_object")]
     mf_compact: Option<probe::CompactProbe>,
     /// Optional operator-selected speed trial. Effective settings are unknown.
     pub requested_intel: Option<String>,
     requested_mode: Option<String>,
+    #[serde(default, deserialize_with = "probe::named_object")]
+    requested_vaapi: Option<probe::VaapiQueue>,
     probe_inputs: Option<u32>,
     requested_rate: BridgeRate,
     cqp_probe: Option<[String; 3]>,
@@ -222,9 +224,14 @@ impl BridgeReceipt {
             && !self.requested_rate.driver_readback
     }
 
+    fn vaapi_hold(&self) -> Option<u64> {
+        self.requested_vaapi.as_ref()?.hold_frames
+    }
+
     fn matches_cqp(&self, api: &str, profile: &str, depth: u8, qp: u8) -> bool {
         let rate = &self.requested_rate;
         self.matches_session(api, profile, depth)
+            && self.vaapi_hold().is_none()
             && self.b1_probe.is_none()
             && matches!((profile, depth), ("main", 8) | ("main10", 10))
             && (1..=51).contains(&qp)
@@ -250,6 +257,14 @@ impl BridgeReceipt {
     }
 
     pub fn confirmed_request(&self, api: &str, profile: &str, depth: u8, average: u32) -> Option<&'static str> {
+        // A held VAAPI movie must be selected explicitly with its exact length.
+        if self.vaapi_hold().is_some() {
+            return None;
+        }
+        self.bitrate_request(api, profile, depth, average)
+    }
+
+    fn bitrate_request(&self, api: &str, profile: &str, depth: u8, average: u32) -> Option<&'static str> {
         let rate = &self.requested_rate;
         if !self.matches_session(api, profile, depth)
             || rate.average_kbps != average

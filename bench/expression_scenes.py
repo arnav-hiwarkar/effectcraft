@@ -1,5 +1,6 @@
 """Original command-generated expression workloads and decoded layout checks."""
 import json
+import subprocess
 from collections import Counter
 from fractions import Fraction
 
@@ -11,6 +12,8 @@ SCENES = {"rig": (30, "expressions/50 tiles + motion blur"),
           "bounds4k": (30, "4k/expressions/text and shape bounds")}
 RIGS = ("rig", "rigkeys")
 SAMPLES = (3, 9, 15, 27)
+TILE_ROWS = tuple(range(108, 1080, 216))
+TITLE_ROWS = range(930, 1271)
 
 
 def expression(layer, path, text):
@@ -125,14 +128,18 @@ def spans(line):
             start = None
 
 
-def layout(scene, frame, luma, width):
+def layout(scene, frame, luma, width, rows=None):
+    def line(y):
+        offset = (rows.index(y) if rows is not None else y) * width
+        return luma[offset:offset + width]
+
     def scan(y):
-        return list(spans(luma[y * width:(y + 1) * width]))
+        return list(spans(bytes(line(y))))
 
     if scene in RIGS:
         delta, size = {3: (-32, 60), 9: (0, 90), 15: (32, 120), 27: (-32, 60)}[frame]
-        for row in range(5):
-            cells = scan(108 + 216 * row)
+        for row, y in enumerate(TILE_ROWS):
+            cells = scan(y)
             require(len(cells) == 10, f"missing tiles at frame {frame}, row {row}")
             shift = delta * (-1 if row % 2 else 1)
             for col, (left, right) in enumerate(cells):
@@ -150,11 +157,42 @@ def layout(scene, frame, luma, width):
             f"stale shape bounds at frame {frame}")
     # The glyphs define the box. Reject an empty or stale headline even if
     # the plate and both markers happen to trace the expected animation.
-    ink = [x for y in range(930, 1220, 3) for x in range(plate[0] + 32, plate[1] - 32, 3)
-           if luma[y * width + x] < 100]
+    ink = [x for band in map(line, range(930, 1220, 3))
+           for x in range(plate[0] + 32, plate[1] - 32, 3) if band[x] < 100]
     require(ink and abs((max(ink) - min(ink)) + 240 - (plate[1] - plate[0])) < 48,
             f"headline missing or does not fit plate at frame {frame}")
     return plate[1] - plate[0]
+
+
+def sampled_widths(scene, width, raw):
+    rows = TILE_ROWS if scene in RIGS else TITLE_ROWS
+    stride = width * len(rows)
+    require(len(raw) == stride * len(SAMPLES), "wrong decoded layout byte count")
+    data = memoryview(raw)
+    return [layout(scene, frame, data[i * stride:(i + 1) * stride], width, rows)
+            for i, frame in enumerate(SAMPLES)]
+
+
+def read_layout(plan, movie):
+    # The full decode and random access check already ran. For the extra
+    # geometry oracle preserve original luma values and display order, but
+    # never ship the unused parts of the canvas across the pipe.
+    select = "+".join(f"eq(n,{frame})" for frame in SAMPLES)
+    graph = f"[0:v:0]select='{select}',extractplanes=y,"
+    if plan["scene"] in RIGS:
+        count = len(TILE_ROWS)
+        graph += f"split={count}" + "".join(f"[in{i}]" for i in range(count))
+        graph += "".join(f";[in{i}]crop=iw:1:0:{y}[row{i}]" for i, y in enumerate(TILE_ROWS))
+        graph += ";" + "".join(f"[row{i}]" for i in range(count)) + f"vstack=inputs={count}"
+    else:
+        graph += f"crop=iw:{len(TITLE_ROWS)}:0:{TITLE_ROWS.start}"
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-xerror", "-i", movie,
+         "-filter_complex", graph + "[samples]", "-map", "[samples]", "-fps_mode", "passthrough",
+         "-pix_fmt", "+gray", "-threads:v", "1", "-f", "rawvideo", "-"],
+        check=True, timeout=90, stdout=subprocess.PIPE,
+    ).stdout
+    return sampled_widths(plan["scene"], plan["width"], raw)
 
 
 def verify_receipt(receipt):
@@ -175,13 +213,8 @@ def install(census):
         result = check_original(plan, path)
         scene = plan["scene"]
         if scene in SCENES:
-            widths = []
-            for frame in SAMPLES:
-                plane = census.sample("-i", path / "movie.mp4", "-vf", f"select='eq(n,{frame})',extractplanes=y")
-                require(len(plane) == plan["width"] * plan["height"], "missing decoded luma")
-                widths.append(layout(scene, frame, plane, plan["width"]))
             result["sample_frames"] = list(SAMPLES)
-            result["sample_widths"] = widths
+            result["sample_widths"] = read_layout(plan, path / "movie.mp4")
         return result
 
     census.plan_for, census.check_output = plan_for, check
