@@ -28,6 +28,9 @@ pub struct Calibration {
 pub struct Point {
     #[serde(skip_serializing)]
     pub fallback_kbps: u32,
+    /// Optional software quality lookup key. Never sent as a VT property.
+    #[serde(default, deserialize_with = "present", skip_serializing)]
+    pub project_quality: Option<u8>,
     pub codec: Codec,
     profile: String,
     pub bit_depth: u8,
@@ -73,6 +76,11 @@ impl Point {
         }
         if self.max_kbps.is_some_and(|n| n == 0 || n < self.bitrate_kbps || n > i32::MAX as u32 / 125) {
             return Err("invalid VT rate v1 maximum bitrate");
+        }
+        if let Some(q) = self.project_quality
+            && (!(1..=100).contains(&q) || self.codec != Codec::Hevc || self.frames.is_none() || self.max_kbps.is_none() || self.vt_quality_permille.is_none())
+        {
+            return Err("HEVC quality translation requires a VT point, peak and matched video budget");
         }
         match (self.frames, self.match_video_bytes) {
             (None, None) => Ok(()),

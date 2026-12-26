@@ -3,6 +3,7 @@
 //! Native CLI renders can explicitly name trusted executables in preference order.
 //! Normal sessions use [`crate::FileExporter`]. Projects cannot supply programs.
 
+mod intent;
 mod vt;
 
 use std::collections::HashSet;
@@ -58,11 +59,12 @@ pub struct VideoAdapter {
     provider: Option<VideoProvider>,
     command: Box<dyn Fn() -> Command + Send + Sync>,
     vt_points: Option<Vec<Point>>,
+    translate: bool,
 }
 
 impl VideoAdapter {
     pub fn new(provider: VideoProvider, command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
-        Self { provider: Some(provider), command: Box::new(command), vt_points: None }
+        Self { provider: Some(provider), command: Box::new(command), vt_points: None, translate: false }
     }
 
     /// Keep raw paths and untrusted reply text out of the selected encoder's receipt.
@@ -98,12 +100,16 @@ impl std::str::FromStr for VideoAdapter {
         if api.eq_ignore_ascii_case("vt-rate-v1") {
             return Self::calibrated_vt(path);
         }
+        let base = api.strip_suffix("-intent");
+        let api = base.unwrap_or(api);
         let provider = if api.eq_ignore_ascii_case("vt") {
             VideoProvider::VideoToolbox
         } else {
             VideoProvider::advertised(api).ok_or("expected vt, vt-rate-v1, nvenc, amf, qsv or vaapi for the video helper")?
         };
-        Self::at(provider, path.into())
+        let mut adapter = Self::at(provider, path.into())?;
+        adapter.translate = base.is_some();
+        Ok(adapter)
     }
 }
 
@@ -119,7 +125,7 @@ pub struct VideoHelperEncoder {
 impl VideoHelperEncoder {
     /// Single unpinned helper for the protocol example, including software stand-ins.
     pub fn new(command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
-        Self::configured(vec![VideoAdapter { provider: None, command: Box::new(command), vt_points: None }])
+        Self::configured(vec![VideoAdapter { provider: None, command: Box::new(command), vt_points: None, translate: false }])
     }
 
     /// Try one explicit path at a time, in order. Only hardware-confirmed jobs qualify.
@@ -204,12 +210,23 @@ impl VideoHelperEncoder {
         if adapter.provider.is_none() && r.bit_depth != 8 {
             return Err(HardwareRefusal::Declined("the unpinned example helper is 8-bit only".into()));
         }
-        if r.quality.is_some() {
-            return Err(HardwareRefusal::Declined("this helper did not negotiate constant quality".into()));
-        }
         if let Some(points) = &adapter.vt_points {
             return self.open_calibrated_vt(adapter, points, r, by, stop);
         }
+        let plan = if adapter.translate {
+            if self.vt_quality_permille.is_some() {
+                return Err(HardwareRefusal::Declined("rate intent conflicts with a raw VT point".into()));
+            }
+            let plan = intent::Plan::new(r)?;
+            if adapter.provider == Some(VideoProvider::VideoToolbox) {
+                return self.open_calibrated_vt(adapter, &[plan.point(r)?], r, by, stop);
+            }
+            Some(plan)
+        } else if r.quality.is_some() {
+            return Err(HardwareRefusal::Declined("this helper did not negotiate constant quality".into()));
+        } else {
+            None
+        };
         let mut command = (adapter.command)();
         if let Some(q) = self.vt_quality_permille {
             command.arg(format!("--vt-quality-permille={q}"));
@@ -249,7 +266,7 @@ impl VideoHelperEncoder {
                 width: r.width,
                 height: r.height,
                 rate: r.rate,
-                bitrate_kbps: if self.vt_quality_permille.is_some() { 0 } else { r.bitrate_kbps },
+                bitrate_kbps: if self.vt_quality_permille.is_some() { 0 } else { plan.map_or(r.bitrate_kbps, |p| p.average) },
                 vt_quality_permille: self.vt_quality_permille,
                 profile: profile.into(),
                 keyint: r.keyint,
@@ -286,7 +303,12 @@ impl VideoHelperEncoder {
             if Instant::now() >= by {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }
-            return Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: None });
+            let description = if let Some(p) = plan {
+                format!("{description}, {}-bit, translated average {} kbps, 5% video size guard, driver controls unverified", r.bit_depth, p.average)
+            } else {
+                description
+            };
+            return Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: plan.map(intent::Plan::guard) });
         }
         Err(why)
     }
@@ -299,6 +321,7 @@ struct Job<'a> {
     description: String,
     bit_depth: u8,
     quality: Option<u8>,
+    guard: Option<intent::Guard>,
 }
 
 fn packets(from: Vec<EncodedPacket>) -> Vec<HardwarePacket> {
@@ -334,10 +357,18 @@ impl HardwareJob for Job<'_> {
         self.helper.submit(self.opened.job, &Picture { y, u, v }).map_err(failure)
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
-        self.helper.take_packets(self.opened.job).map(packets).map_err(failure)
+        let batch = self.helper.take_packets(self.opened.job).map_err(failure)?;
+        if let Some(guard) = &mut self.guard {
+            guard.observe(&batch, false)?;
+        }
+        Ok(packets(batch))
     }
     fn finish(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
-        self.helper.finish(self.opened.job).map(packets).map_err(failure)
+        let batch = self.helper.finish(self.opened.job).map_err(failure)?;
+        if let Some(guard) = &mut self.guard {
+            guard.observe(&batch, true)?;
+        }
+        Ok(packets(batch))
     }
     fn reject(&mut self, why: &str) {
         self.helper.reject(why);

@@ -144,6 +144,9 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            output (up to five). vt uses the separate macOS prototype. nvenc, amf,
                                            qsv and vaapi need external video protocol adapters. Software fallback
                                            is possible only before input. Check timing.encoder for the actual choice.
+                                           Add -intent to the API name (e.g. vt-intent) to try an uncalibrated
+                                           HEVC quality mapping or a guarded bitrate. A video size miss over
+                                           5% aborts publication. This does not establish equal image quality.
                                            --vt-quality-permille: try only vt at this point, keeping the original
                                            bitrate for software fallback. No other helper uses this quality scale.
                                            --disk-cache: keep rendered layers and encoded frames in DIR, so

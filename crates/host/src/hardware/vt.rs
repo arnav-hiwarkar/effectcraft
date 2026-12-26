@@ -32,7 +32,7 @@ fn select<'a>(points: &'a [Point], r: &HardwareRequest) -> Result<&'a Point, Har
         HardwareCodec::Hevc => Codec::Hevc,
     };
     let mut candidates = points.iter().filter(|p| {
-        p.bit_depth == r.bit_depth && p.frames.is_none_or(|n| n == r.frames) && p.codec == codec && p.width == r.width && p.height == r.height && p.rate == r.rate && p.keyint == r.keyint && p.fallback_kbps == r.bitrate_kbps
+        p.project_quality == r.quality && p.bit_depth == r.bit_depth && p.frames.is_none_or(|n| n == r.frames) && p.codec == codec && p.width == r.width && p.height == r.height && p.rate == r.rate && p.keyint == r.keyint && p.fallback_kbps == r.bitrate_kbps
     });
     let Some(point) = candidates.next() else {
         return Err(HardwareRefusal::Declined(format!(
@@ -79,7 +79,7 @@ impl VideoHelperEncoder {
         // never a claim about delivered bytes before the final flush.
         let plan = argument.trim_start_matches("--vt-rate-v1=");
         let description = format!("VideoToolbox (hardware and VT rate v1 settings reported by helper, prepared {plan})");
-        Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality })
+        Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: None })
     }
 }
 
@@ -132,6 +132,7 @@ mod tests {
         let selected = select(points, &r).map_err(|why| format!("{why:?}"))?;
         assert!(selected.argument()?.contains("\"vt_quality_permille\":825"));
         for changed in [
+            HardwareRequest { quality: Some(70), ..r },
             HardwareRequest { bit_depth: 10, ..r },
             HardwareRequest { width: 1920, ..r },
             HardwareRequest { height: 1080, ..r },
