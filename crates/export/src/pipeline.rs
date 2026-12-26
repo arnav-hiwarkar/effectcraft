@@ -26,8 +26,8 @@ use crate::{Job, RenderQuality, out};
 pub(crate) const GPU_INFLIGHT_DEFAULT: usize = 1;
 /// The most GPU frames Auto renders at once (#3335: four and more measured no faster).
 pub const GPU_INFLIGHT_MAX: usize = 3;
-/// Frames that take longer than this are waited for before the next one starts: two in the device's
-/// queue would share the readback deadline (`effectcraft_gpu`'s `TIMEOUT`, 10 s).
+/// Stop recording ahead on slow frames. A mid-frame readback can still have to
+/// drain earlier submissions before it gets its own deadline.
 const AHEAD_MAX_FRAME: std::time::Duration = std::time::Duration::from_secs(2);
 /// Overrides Settings ▸ Memory & CPU ▸ GPU Frames Rendered at Once: a whole number of frames,
 /// at least 1.
@@ -352,6 +352,8 @@ pub(crate) struct Cx<'a> {
     gpu_frames: Mutex<Option<(usize, String)>>,
     /// A frame has rendered on the GPU compositor: its memory can be measured.
     gpu_rendered: std::sync::atomic::AtomicBool,
+    /// A slow pack or readback reduces lookahead until a single frame is fast again.
+    slow_planes: std::sync::atomic::AtomicBool,
     /// Frames asked of the GPU compositor that ended with the GPU unavailable: they fell back
     /// to the CPU after the job started.
     gpu_fallback_frames: std::sync::atomic::AtomicU64,
@@ -516,6 +518,7 @@ impl<'a> Cx<'a> {
             choice: Mutex::new(None),
             gpu_frames: Mutex::new(None),
             gpu_rendered: Default::default(),
+            slow_planes: Default::default(),
             gpu_fallback_frames: Default::default(),
             cpu_frames: Mutex::new(None),
             frame_times,
@@ -1239,6 +1242,7 @@ impl<'a> Cx<'a> {
         if let Some(ft) = &self.frame_times {
             ft.lock().unwrap_or_else(|e| e.into_inner()).push((i, t0.elapsed().as_secs_f64()));
         }
+        self.slow_planes.store(t0.elapsed() > AHEAD_MAX_FRAME, std::sync::atomic::Ordering::Relaxed);
         Some(planes)
     }
 
@@ -1270,47 +1274,47 @@ impl<'a> Cx<'a> {
             |k, on| finish(k, on, start(k, on)),
             |_, frame| frame,
             |mut ks, on, whole| {
-                let ahead = || self.frame_times.is_none() && self.takes_planes(comp, size) && self.room_ahead(size, to);
-                if !ahead() {
+                if on != crate::JobRenderer::Gpu || self.frame_times.is_some() || !self.takes_planes(comp, size) {
                     return whole(ks);
                 }
                 let mut out = Vec::with_capacity(ks.len());
-                // The job's first GPU frame measures the memory the next ones have.
+                // Measure one full frame before admitting lookahead. A compositor probe may
+                // already have done this. Do not restart the warm-up on each encoder batch.
                 if !self.gpu_rendered.load(std::sync::atomic::Ordering::Relaxed) && !ks.is_empty() {
                     let rest = ks.split_off(1);
                     out.extend(whole(std::mem::replace(&mut ks, rest)));
-                    if !ahead() {
-                        out.extend(whole(ks));
-                        return out;
-                    }
                 }
-                // One frame at a time on the GPU: while it works, the next is recorded. (The
-                // frame's working textures are free for the next one as soon as it is submitted:
-                // the device runs them in order. Only its planes are held twice.)
-                let mut wait = |(k, frame): (u64, (Instant, Option<Pending420>))| {
-                    let t0 = frame.0;
-                    out.push(finish(k, on, frame));
-                    t0.elapsed() > AHEAD_MAX_FRAME
-                };
-                let mut pending = None;
-                let mut slow = true; // (until a frame has been timed)
-                let mut ks = ks.into_iter();
-                while self.job.accel.is_some_and(|a| a.available()) {
-                    let Some(k) = ks.next() else { break };
-                    let next = (k, start(k, on));
-                    if let Some(frame) = pending.take() {
-                        slow = wait(frame);
+                let (depth, workers) = self.plane_window(size, to);
+                // Compositor textures return to the pool on submission. The ring holds only
+                // packed buffers while the encoder works on the preceding batch in `Cx::beside`.
+                // Consume in presentation order, even if callbacks ran in another order.
+                let mut pending = std::collections::VecDeque::with_capacity(depth);
+                let mut rest = ks.as_slice();
+                let submit = |&k: &u64| (k, start(k, on));
+                while !rest.is_empty() && self.job.accel.is_some_and(|a| a.available()) {
+                    let slow = self.slow_planes.load(std::sync::atomic::Ordering::Relaxed);
+                    let count = if slow { 1 } else { workers.min(rest.len()) };
+                    if (slow || pending.len() + count > depth)
+                        && let Some((k, frame)) = pending.pop_front()
+                    {
+                        out.push(finish(k, on, frame));
+                        continue;
                     }
-                    if slow {
-                        slow = wait(next);
+                    let (next, tail) = rest.split_at(count);
+                    if let [k] = next {
+                        pending.push_back(submit(k));
                     } else {
-                        pending = Some(next);
+                        use rayon::prelude::*;
+                        pending.extend(next.par_iter().map(submit).collect::<Vec<_>>());
                     }
+                    rest = tail;
                 }
-                if let Some(frame) = pending {
-                    wait(frame);
+                for (k, frame) in pending {
+                    out.push(finish(k, on, frame));
                 }
-                out.extend(whole(ks.collect()));
+                if !rest.is_empty() {
+                    out.extend(whole(rest.to_vec()));
+                }
                 out
             },
         );
@@ -1318,22 +1322,21 @@ impl<'a> Cx<'a> {
         out
     }
 
-    /// Whether the GPU, rendering one frame at a time, may be given the next frame's commands while
-    /// it works on one: beyond what the caches may still grow by, its memory has room for the
-    /// planes of a second frame (a storage buffer and the one read back), as far as it is known.
-    fn room_ahead(&self, (w, h): (u32, u32), to: Yuv420) -> bool {
+    /// Pending packed frames and simultaneous compositor recordings. Reserve space for
+    /// cache growth and all pairs, even if the allocator sampled a peak between packs.
+    /// Without an allocator report use at most double buffering.
+    fn plane_window(&self, (w, h): (u32, u32), to: Yuv420) -> (usize, usize) {
+        let Some(accel) = self.job.accel else { return (1, 1) };
         let caps = self.inflight();
-        let sample = if to.codes == Codes420::Ten { 2 } else { 1 };
-        // (two frames' buffers, in case the peak was sampled without the first one's; the device pads
-        // the rows)
-        let planes = 2 * 2 * 2 * sample * u64::from(w).next_multiple_of(8) * u64::from(h.next_multiple_of(2));
-        caps.gpu == Some(1)
-            && caps.cpu.is_none_or(|n| n > 1)
-            && self
-                .job
-                .accel
-                .and_then(|a| a.frame_memory())
-                .is_none_or(|m| m.frame < m.budget && m.budget.saturating_sub(m.peak).saturating_sub(m.reserve) >= planes)
+        let memory = accel.frame_memory();
+        let room = memory.map_or(u64::MAX, |m| if m.frame >= m.budget { 0 } else { m.budget.saturating_sub(m.peak).saturating_sub(m.reserve) });
+        let max = if memory.is_some() { GPU_INFLIGHT_MAX } else { 2 };
+        let depth = accel.yuv420_slots(w, h, to, room).min(max).min(caps.cpu.unwrap_or(max)).max(1);
+        // Leave one slot submitted while parallel workers record the next group. Count
+        // their additional working textures against the same room as the ring.
+        let parallel = memory.is_some_and(|m| accel.yuv420_slots(w, h, to, room.saturating_sub(m.frame)) >= depth);
+        let workers = if parallel && depth > 2 && caps.gpu.is_some_and(|n| n > 1) { 2 } else { 1 };
+        (depth, workers)
     }
 
     /// Output frames `ks` as a movie encoder takes them: RGBA8, or `yuv` planes. `held` has the
@@ -2183,6 +2186,100 @@ mod tests {
             let later = cx.render_frames((n..12).collect(), |_, on| on, |_, on| on);
             assert!(later.iter().all(|on| *on == crate::JobRenderer::Gpu));
             assert_eq!(Cx::new(&job).backend(), crate::JobRenderer::Gpu, "the next output module follows");
+        }
+    }
+
+    /// A map can fail with later frames already submitted. Their planes still belong to
+    /// those frames, and only the failed one should take the ordinary rendering path.
+    #[test]
+    fn packed_frames_overlap_in_order_and_shrink_to_one_under_pressure() {
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_render::FrameMemory;
+        use effectcraft_time::FrameRate;
+        struct Maps {
+            busy: AtomicUsize,
+            high: AtomicUsize,
+            pressed: AtomicBool,
+        }
+        impl effectcraft_render::Accelerator for Maps {
+            fn name(&self) -> String {
+                "maps".into()
+            }
+            fn frame_memory(&self) -> Option<FrameMemory> {
+                Some(FrameMemory { budget: 1024, peak: 256, frame: 100, reserve: if self.pressed.load(Ordering::Relaxed) { 768 } else { 0 } })
+            }
+            fn yuv420_slots(&self, _: u32, _: u32, _: Yuv420, budget: u64) -> usize {
+                (budget / 200).min(3) as usize
+            }
+            fn comp_frame(&self, _: &Renderer, _: effectcraft_project::ItemId, _: Tick) -> Option<Image> {
+                None
+            }
+            fn comp_frame_yuv420(&self, _: &Renderer, _: effectcraft_project::ItemId, t: Tick, _: [f32; 3], _: Yuv420) -> Option<Pending420<'_>> {
+                let active = self.busy.fetch_add(1, Ordering::Relaxed) + 1;
+                self.high.fetch_max(active, Ordering::Relaxed);
+                Some(Pending420::new(move || {
+                    self.busy.fetch_sub(1, Ordering::Relaxed);
+                    let k = (t.seconds() * 25.0).round() as u8;
+                    if k == 4 {
+                        return None;
+                    }
+                    Some(Frame420::Bits8(effectcraft_raster::yuv::Planes { y: vec![k; 128], u: vec![0; 32], v: vec![0; 32] }))
+                }))
+            }
+            fn supports_effect(&self, _: &str) -> bool {
+                false
+            }
+            fn effects(&self, _: &[effectcraft_render::FxStep], _: &effectcraft_effects::Buf, _: Option<f32>) -> Option<effectcraft_effects::Buf> {
+                None
+            }
+        }
+        let maps = Maps { busy: AtomicUsize::new(0), high: AtomicUsize::new(0), pressed: AtomicBool::new(false) };
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::H264));
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = true;
+        let comp = Comp::new(16, 8, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let shared = Mutex::new(Some(Backend::Gpu));
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: Some(&maps),
+            comp: cid,
+            settings: &settings,
+            output: &output,
+            path: "/h/f.mp4",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { renderer: Some(&shared), ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        for pressed in [false, true] {
+            maps.pressed.store(pressed, Ordering::Relaxed);
+            let out = cx.yuv420_frames(
+                comp,
+                (0..12).collect(),
+                (16, 8),
+                Yuv420::default(),
+                |p| {
+                    let Frame420::Bits8(p) = p else { panic!("wrong depth") };
+                    p.y[0]
+                },
+                |k, _| {
+                    assert_eq!(k, 4);
+                    255
+                },
+            );
+            assert_eq!(out, (0..12).map(|k| if k == 4 { 255 } else { k }).collect::<Vec<_>>());
+            assert_eq!(maps.busy.load(Ordering::Relaxed), 0);
+            let depth = cx.plane_window((16, 8), Yuv420::default()).0;
+            assert_eq!(maps.high.swap(0, Ordering::Relaxed), depth);
+            if pressed {
+                assert_eq!(depth, 1);
+            } else if cx.cpu_cap() != Some(1) {
+                assert!(depth > 1);
+            }
         }
     }
 
