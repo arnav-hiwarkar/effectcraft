@@ -27,6 +27,9 @@ use crate::Renderer;
 use crate::disk_cache::{Hash128, RENDER_VERSION, comp_content_key};
 use crate::eval::EvalCtx;
 
+#[cfg(test)]
+mod tests;
+
 /// Changes with what a frame's key is made of.
 const VERSION: &str = "frame-key-1";
 
