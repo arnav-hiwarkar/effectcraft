@@ -1408,6 +1408,24 @@ impl<'a> Cx<'a> {
         (1..frames).all(|i| ready() && self.held_key(comp, i) == Some(key)) && ready()
     }
 
+    /// Count the final contiguous run only. A preceding uncertain or
+    /// different picture remains a real input. Never use a key comparison
+    /// alone as permission to publish a repeated picture.
+    pub(crate) fn movie_tail(&self, frames: u64, budget: std::time::Duration) -> u64 {
+        let start = Instant::now();
+        let ready = || self.can_hold() && start.elapsed() < budget;
+        if frames < 2 || self.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu) || !ready() {
+            return 0;
+        }
+        let Some(comp) = self.comp() else { return 0 };
+        let Some(key) = self.held_key(comp, frames - 1) else { return 0 };
+        let mut held = 1;
+        while held < frames.min(600) && ready() && self.held_key(comp, frames - 1 - held) == Some(key) {
+            held += 1;
+        }
+        if held >= 2 && ready() { held } else { 0 }
+    }
+
     /// The runs of consecutive frames of `ks` that show one picture, with its key.
     pub fn runs(&self, comp: &Comp, ks: &[u64]) -> Vec<(Option<u64>, Vec<u64>)> {
         use rayon::prelude::*;
@@ -5781,6 +5799,13 @@ mod tests {
         assert!(cx.one_movie_picture(4, std::time::Duration::MAX));
         assert!(!cx.one_movie_picture(7, std::time::Duration::MAX));
         assert!(!cx.one_movie_picture(4, std::time::Duration::ZERO));
+        // Equal endpoints must never absorb the middle pulse. At frame
+        // five the new run is only one picture long.
+        assert_eq!(cx.movie_tail(4, std::time::Duration::MAX), 4);
+        assert_eq!(cx.movie_tail(6, std::time::Duration::MAX), 0);
+        assert_eq!(cx.movie_tail(7, std::time::Duration::MAX), 2);
+        assert_eq!(cx.movie_tail(7, std::time::Duration::ZERO), 0);
+        assert_eq!(settled(crate::JobRenderer::Gpu).movie_tail(7, std::time::Duration::MAX), 0);
         let comp = cx.comp().unwrap();
         let size = (Channels::Rgb, comp.width, comp.height);
         let to = Yuv420::default();

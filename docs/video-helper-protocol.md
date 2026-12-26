@@ -66,6 +66,18 @@ helper answers with the usual fields plus a `video` object:
   Only this extension includes `cqp_probe`, three base64 strings holding complete disposable
   length-prefixed IDR/P/IDR samples, each at most 192 KiB decoded. Movie packets stay in the
   exchange file. The host parses both probe and movie headers against the returned hvcC.
+- The optional NVENC final still trial uses ordinary VBR with key interval at least two.
+  The host starts the trusted provider with `--nvenc-tail=300:282` for a 300-frame movie
+  ending in 282 identical pictures. Only that launch may return
+  `"nvenc_tail":{"frames":300,"held":282,"movie_inputs":19}` in `encode.opened`.
+  Require the exact named counts, with `2 <= held <= min(frames, 600)`,
+  `frames <= 4294967295` and `movie_inputs = frames - held + 1`. The receipt must
+  match the hardware session, profile, depth, bitrate and forced-IDR probe, with
+  one raw probe input, eleven coded probe frames, three checked packets, delay eight
+  and zero reorder. Omit AQ, comparison and quality controls. The first held picture
+  is a real input. The host submits all logical frames. The helper verifies every
+  subsequent picture against that input before releasing its output. A count or
+  picture mismatch fails the job, even if the encoder has already produced clones.
 - The experimental `nvenc_cq` control requires its own HEVC entry, Main or Main10, key interval
   at least two, zero `bitrate_kbps` and an `nvenc_cq` object with integer `quality` from 1 to 51
   and `peak_kbps` from 1 to 1,250,000. Omit `hevc_cqp` and `vt_quality_permille`. The bridge

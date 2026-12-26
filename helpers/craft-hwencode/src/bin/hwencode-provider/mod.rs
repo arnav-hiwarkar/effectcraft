@@ -10,6 +10,7 @@ mod nvenc;
 mod nvenc_cq;
 mod packets;
 mod picture;
+mod tail;
 mod vaapi;
 #[cfg(windows)]
 mod windows;
@@ -341,11 +342,11 @@ struct Job {
     encoder: Encoder,
     headers: Headers,
     picture: Picture,
-    hold_frames: Option<u64>,
-    scratch: Option<Picture>,
+    tail: Option<tail::Tail>,
+    scratch: Option<Vec<u8>>,
     cqp_probe: Vec<String>,
-    b1_probe: Vec<(i64, i64, String)>,
     cq_evidence: Option<nvenc_cq::Evidence>,
+    b1_probe: Vec<(i64, i64, String)>,
     sent: u64,
     // Counts probe packets too. Movie timestamps start at the next IDR.
     received: u64,
@@ -363,6 +364,9 @@ impl Job {
         plan.vaapi_queue = vaapi::Queue::negotiate(&plan, install.reorder, requested.as_deref().or(default))?;
         let by = Instant::now() + Duration::from_secs(15);
         let reorder = install.reorder;
+        if install.api == "nvenc" && install.tail.is_some() && (plan.bitrate_kbps == 0 || plan.keyint < 2) {
+            return Err(invalid("NVENC tail requires bitrate and a predicted picture"));
+        }
         if install.api == "mf" && reorder && plan.codec != Codec::H264 {
             return Err(invalid("MF B trial requires H.264 High"));
         }
@@ -463,7 +467,8 @@ impl Job {
                 }
                 trace[index as usize] = sample.slice_len;
                 let forced = index == 0 || index == install.forced_probe();
-                if (trial != Trial::Off || plan.nvenc_cq.is_some()) && sample.key && !forced {
+                let nvenc_tail = install.api == "nvenc" && install.tail.is_some();
+                if (trial != Trial::Off || plan.nvenc_cq.is_some() || nvenc_tail) && sample.key && !forced {
                     return Err(invalid("unexpected IDR in NVENC comparison"));
                 }
                 order.accept(index, packet.pts, sample.key, sample.b, forced)?;
@@ -496,14 +501,14 @@ impl Job {
             mf::verify(install.program.command(), &plan, annex_b, install.mf_compact, reorder, by)?;
         }
         encoder.active(by)?;
-        let hold_frames = install.hold_frames;
+        let tail = install.tail;
         let job = Self {
             plan,
             end,
             encoder,
             headers,
             picture,
-            hold_frames,
+            tail,
             scratch: None,
             cqp_probe,
             b1_probe,
@@ -523,14 +528,12 @@ impl Job {
             return Err(invalid("invalid input frame number"));
         }
         let by = Instant::now() + Duration::from_secs(20);
-        if self.hold_frames.is_some_and(|count| frame >= count) {
-            return Err(invalid("too many held movie submissions"));
-        }
-        let out = if self.hold_frames.is_some() && frame > 0 {
+        let verify_only = self.tail.map(|tail| tail.verify_only(frame)).transpose()?.unwrap_or(false);
+        let out = if verify_only {
             self.picture.verify_hold(&mut self.scratch, file, &self.plan, slot, input)?
         } else {
             let out = self.encoder.upload(&mut self.picture, file, &self.plan, slot, input, by)?;
-            if self.hold_frames.is_some() {
+            if self.tail.is_some_and(|tail| frame + 1 == tail.inputs()) {
                 self.encoder.close_input(by)?;
             }
             out
@@ -548,9 +551,9 @@ impl Job {
     fn flush(&mut self, file: &File, out: Region) -> Result<Vec<Value>> {
         self.plan.check_flush(out, self.end, file.metadata()?.len())?;
         let by = Instant::now() + Duration::from_secs(20);
-        match self.hold_frames {
-            Some(n) if n != self.sent => return Err(invalid("incomplete held movie submissions")),
-            Some(_) => {} // EOF was sent with movie frame zero.
+        match self.tail {
+            Some(tail) if tail.frames != self.sent => return Err(invalid("incomplete held movie submissions")),
+            Some(_) => {} // EOF was sent with the first picture of the suffix.
             None => self.encoder.close_input(by)?,
         }
         let batch = self.deliver(file, out, self.sent, by)?;
@@ -738,10 +741,14 @@ pub fn run() -> Result<()> {
                                     "inputs":install.probe_inputs(&job.plan),
                                     "readback":mf::readback(job.plan.width, job.plan.height)
                                 });
-                                if let Some(frames) = job.hold_frames {
-                                    reply["mf_compact"]["hold_frames"] = json!(frames);
+                                if let Some(tail) = job.tail {
+                                    reply["mf_compact"]["hold_frames"] = json!(tail.frames);
                                 }
                             }
+                        }
+                        if install.api == "nvenc" && let Some(tail) = job.tail {
+                            reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
+                            reply["nvenc_tail"] = json!({"frames":tail.frames,"held":tail.held,"movie_inputs":tail.inputs()});
                         }
                         if let Some(evidence) = job.cq_evidence.take() {
                             reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
@@ -752,8 +759,8 @@ pub fn run() -> Result<()> {
                         }
                         if let Some(queue) = job.plan.vaapi_queue {
                             reply["requested_vaapi"] = queue.receipt(&job.plan);
-                            if let Some(frames) = job.hold_frames {
-                                reply["requested_vaapi"]["hold_frames"] = json!(frames);
+                            if let Some(tail) = job.tail {
+                                reply["requested_vaapi"]["hold_frames"] = json!(tail.frames);
                                 reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
                             }
                         }
