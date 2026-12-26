@@ -2,7 +2,7 @@
 
 Native WebM export can try `EFFECTCRAFT_VP9_HOLDS=1`. It is off by default. Each admitted fixed-quality worker handles its own colour and optional alpha stream. Bitrate control keeps its history across keyframes and always encodes directly. A limited render window, refused encode credits, a zero interval or a picture larger than 4096 × 2160 samples disables the shortcut. No extra workers, reordered movie reads or different cluster boundaries are required.
 
-## What can be replayed
+## Byte-identical holds
 
 For the pinned encoder at a754ce6, the inter prediction state is the visible reconstruction in LAST and the motion map. The encoder writes error-resilient inter frames without earlier motion predictors or entropy context. Equal inter bytes give equal motion maps. Equal reconstructed planes then establish that encoding the latest source left prediction state unchanged. Check all three input planes before repeating that packet. Review these assumptions when changing the encoder. The [VP9 bitstream specification](https://storage.googleapis.com/downloads.webmproject.org/docs/vp9/vp9-bitstream-specification-v0.7-20170222-draft.pdf) describes the reference and probability rules. The encoder's actual state is an additional implementation constraint.
 
@@ -10,10 +10,21 @@ A constant group can retain its first four packets, including the key, up to 64 
 
 The alpha encoder makes its own decisions. CPU and GPU coverage share neutral chroma. CPU coverage may also borrow previously saved luma after an exact comparison of every alpha byte. Empty output or inconsistent key flags stop the export.
 
-## Reading the experiment
+## Lossless alpha and screen holds
+
+Two independent experiments are off by default. Each effective policy gets a separate retained-output cache identity.
+
+* `EFFECTCRAFT_VP9_LOSSLESS_ALPHA=1` sets the auxiliary VP9 encoder of an RGBA export to quality 100 with no bitrate target. The 8-bit coverage samples occupy luma, with neutral chroma. The colour controller keeps its settings. Alpha bytes are outside its target and can make size estimates optimistic. Alpha-only greyscale output has no auxiliary stream.
+* `EFFECTCRAFT_VP9_SCREEN=1` lets a native worker display an exact match to the previous reconstruction using VP9 `show_existing_frame`. This applies separately to each stream already at quality 100 without a bitrate target, with at least two pictures per key interval. It can accelerate a stationary matte over moving lossy colour. The colour comparison is after 8-bit 4:2:0 conversion, so RGB detail lost during conversion stays lost.
+
+Screen mode takes precedence over byte-identical holds on eligible streams. It requires the same render window, area and memory admission. Under pressure the encoder can submit every picture directly, preserving the requested alpha quality. A worker always submits a new key at the scheduled boundary. Between keys it can display slot zero only after a recognised refresh with zero quantizer and loop filter and a complete match of all three visible planes. A display packet leaves references intact. An edit resumes encoding from the last submitted picture. The muxer still writes each timed sample and its optional [alpha addition](https://www.matroska.org/technical/block_additional_mappings.html) on the original clock.
+
+## Reading the experiments
 
 The `effectcraft_export` debug target emits one `VP9 worker retired` line per active admitted stream, including on failure or cancellation. Sum by track. `direct + replayed` counts requested pictures processed by those workers. `direct + rebuilt` counts physical encoder submissions. `replayed_keys` is a subset of `replayed`. A replay followed by a rebuild saves no submission for that picture. Speculative work can be discarded. Neither count measures completed output or elapsed time.
 
-Compare fresh exports with the switch off and on, using the same CPU cap, input, key interval, audio and render backend. Compare whole WebM bytes, seek and decode from every key, and check the separate coverage track. Include a final odd chroma sample change just after a key. Test constant titles and cards across many waves, demo, heavy effects, moving footage, 4K and changing alpha. The encoder produces 8-bit profile 0. A deep project exercises the existing conversion. Native 10-bit VP9 is unavailable.
+Compare fresh exports with one switch changed at a time, using the same CPU cap, input, key interval, audio and render backend. Seek and decode from every key as well as continuously. Include a final odd chroma sample change just after a key. Test constant titles and cards across many waves, demo, heavy effects, moving footage, 4K and changing alpha. The encoder produces 8-bit profile 0. A deep project exercises the existing conversion. Native 10-bit VP9 is unavailable.
 
-No speedup is established. Reject a single byte or seek mismatch. Report paired median time by scene, geometric mean and worst slowdown. A 10× reduction in submissions alone cannot establish a 10× export speedup.
+For byte-identical holds reject any WebM byte difference. For lossless alpha require unchanged colour packets and exact decoded coverage against the source. For screen mode expect different bytes. Compare every decoded plane with the direct lossless baseline, including on an independent decoder. Reject any timestamp, key, seek or decoded sample mismatch. Check reported `screen=true` workers separately from workers using byte-identical holds.
+
+An admitted stream with 60 identical pictures in one 60-picture GOP could use one encoder submission and 59 display packets. Reconstruction copies, comparisons, rendering and writing still cost time. Report paired median time by scene, geometric mean and worst slowdown. No speedup or independent decoder compatibility has been measured.
