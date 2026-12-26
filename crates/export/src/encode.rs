@@ -198,8 +198,8 @@ struct H264 {
     h: u32,
     rate: FrameRate,
     codes: Codes,
-    /// The first frame taken, and how many.
-    taken: (u64, u64),
+    /// Pictures accepted by this encoder run, which can be only part of the movie.
+    taken: u64,
 }
 
 fn h264_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, threads: Option<usize>) -> craft_video::h264::EncoderConfig {
@@ -234,7 +234,7 @@ impl H264 {
     fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, beside: &Beside) -> Result<H264> {
         let cfg = h264_config(w, h, rate, om, codes, beside.encoder_threads());
         let enc = craft_video::h264::Encoder::new(cfg).map_err(enc)?;
-        Ok(H264 { enc, w, h, rate, codes, taken: (0, 0) })
+        Ok(H264 { enc, w, h, rate, codes, taken: 0 })
     }
     fn packets(&self, ps: Vec<craft_video::h264::Packet>) -> Vec<Packet> {
         ps.into_iter().map(|p| Packet { data: p.data, key: p.keyframe, cto: (p.pts - p.dts) as i32 }).collect()
@@ -259,15 +259,16 @@ impl VideoEncoder for H264 {
         let Frame420::Bits8(p) = &*frame else { return Err(planes_mismatch()) };
         let (w, cw) = (self.w as usize, (self.w as usize).div_ceil(2));
         let frame = craft_video::h264::YuvFrame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: cw };
-        self.taken = (if self.taken.1 == 0 { index } else { self.taken.0 }, self.taken.1 + 1);
         let ps = self.enc.try_encode(&frame, index as i64 * self.rate.den).map_err(enc)?;
+        self.taken += 1;
         Ok(self.packets(ps))
     }
     fn flush(&mut self) -> Result<Vec<Packet>> {
         let ps = self.enc.flush();
         let mut ps = self.packets(ps);
-        // A single frame leaves the encoder without the delay of the frames it follows.
-        if let ((1.., 1), Some(delay)) = (self.taken, self.media_start()) {
+        // With no second timestamp the encoder can't infer the reorder delay. The track
+        // edit still skips that interval, even when this run is the entire movie.
+        if let (1, Some(delay)) = (self.taken, self.media_start()) {
             ps.iter_mut().for_each(|p| p.cto = delay as i32);
         }
         Ok(ps)
