@@ -165,6 +165,7 @@ pub struct BridgeReceipt {
     probe_frames: u32,
     /// Optional operator-selected speed trial. Effective settings are unknown.
     pub requested_intel: Option<String>,
+    requested_mode: Option<String>,
     requested_rate: BridgeRate,
     cqp_probe: Option<[String; 3]>,
 }
@@ -189,17 +190,20 @@ impl BridgeReceipt {
             && !self.requested_rate.driver_readback
     }
 
+    fn matches_cqp(&self, api: &str, profile: &str, depth: u8, qp: u8) -> bool {
+        let rate = &self.requested_rate;
+        self.matches_session(api, profile, depth)
+            && matches!((profile, depth), ("main", 8) | ("main10", 10))
+            && (1..=51).contains(&qp)
+            && rate.mode == "cqp"
+            && rate.hevc_cqp == Some(qp)
+            && (rate.average_kbps, rate.peak_kbps, rate.buffer_kbits) == (0, 0, 0)
+    }
+
     /// Bind the requested control to this open. The caller must still parse
     /// the three length-prefixed samples and enforce QP throughout the job.
     fn cqp_probe(&self, api: &str, profile: &str, depth: u8, qp: u8) -> Option<[Vec<u8>; 3]> {
-        let rate = &self.requested_rate;
-        if !self.matches_session(api, profile, depth)
-            || !matches!((profile, depth), ("main", 8) | ("main10", 10))
-            || !(1..=51).contains(&qp)
-            || rate.mode != "cqp"
-            || rate.hevc_cqp != Some(qp)
-            || (rate.average_kbps, rate.peak_kbps, rate.buffer_kbits) != (0, 0, 0)
-        {
+        if !self.matches_cqp(api, profile, depth, qp) {
             return None;
         }
         let decode = |s: &String| {
