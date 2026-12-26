@@ -75,9 +75,21 @@ fn box_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
 /// How many buffer pixels around a pixel a blur of an adjustment layer reads, in a buffer of
 /// `scale`. `None` for every other effect: it may read anywhere, or depend on where it is.
 pub fn blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
+    // A clamp or max in the kernel can turn NaN or infinity into a
+    // plausible finite number. Never use that as a proof for a crop.
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let finite = |key| {
+        let &Value::Scalar(v) = params.get(key)? else { return None };
+        v.is_finite().then_some(v)
+    };
     let reach = match id {
         "ec.blur.gaussian" => {
-            let s = blur_sigma(params.f("blurriness")) * scale;
+            let s = blur_sigma(finite("blurriness")?) * scale;
+            if !s.is_finite() {
+                return None;
+            }
             if s <= 0.0 {
                 0.0
             } else if effectcraft_raster::gaussian_is_exact(s, s) {
@@ -87,10 +99,16 @@ pub fn blur_reach(id: &str, params: &crate::Params, scale: f64) -> Option<u32> {
             }
         }
         // (a fraction of a pixel blends in the next radius)
-        "ec.blur.fastbox" => (params.f("radius") * scale).max(0.0).ceil() * params.f("iterations").round().clamp(1.0, 50.0),
+        "ec.blur.fastbox" => {
+            let radius = finite("radius")? * scale;
+            if !radius.is_finite() {
+                return None;
+            }
+            radius.max(0.0).ceil() * finite("iterations")?.round().clamp(1.0, 50.0)
+        }
         _ => return None,
     };
-    reach.is_finite().then_some(reach as u32)
+    (0.0..=f64::from(u32::MAX)).contains(&reach).then_some(reach as u32)
 }
 
 fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -1078,6 +1096,26 @@ pub fn specs() -> Vec<EffectSpec> {
 mod tests {
     use super::*;
     use crate::{EffectEnv, run_fx};
+
+    #[test]
+    fn adjustment_support_rejects_nonfinite_controls_before_kernel_clamping() {
+        let params = |blur, radius, iterations| crate::Params {
+            values: [("blurriness".into(), num(blur)), ("radius".into(), num(radius)), ("iterations".into(), num(iterations))].into(),
+        };
+        let gaussian = "ec.blur.gaussian";
+        let fast = "ec.blur.fastbox";
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(blur_reach(gaussian, &params(bad, 2.0, 3.0), 1.0).is_none());
+            assert!(blur_reach(fast, &params(3.0, bad, 3.0), 1.0).is_none());
+            assert!(blur_reach(fast, &params(3.0, 2.0, bad), 1.0).is_none());
+            assert!(blur_reach(gaussian, &params(0.0, 2.0, 3.0), bad).is_none());
+        }
+        assert!(blur_reach(fast, &params(3.0, f64::from(u32::MAX), 2.0), 1.0).is_none());
+        assert!(blur_reach(gaussian, &params(f64::MAX, 2.0, 3.0), 4.0).is_none());
+        // Valid inactive and fractional kernels still have bounded support.
+        assert_eq!(blur_reach(gaussian, &params(0.0, 2.0, 3.0), 1.0), Some(0));
+        assert!(blur_reach(fast, &params(3.0, 2.5, 3.0), 1.0) > blur_reach(fast, &params(3.0, 2.0, 3.0), 1.0));
+    }
 
     /// White left half, black right half (one vertical edge at x = 20).
     fn edge() -> effectcraft_raster::Image {
