@@ -430,6 +430,7 @@ pub(crate) struct Cx<'a> {
     free: std::sync::OnceLock<Option<u64>>,
     /// Static eligibility only. Each GOP pass still checks the renderer and its own frame keys.
     gop_holds: std::sync::OnceLock<bool>,
+    cpu_sink: bool,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
@@ -601,6 +602,7 @@ impl<'a> Cx<'a> {
             cpu_frames: Mutex::new(None),
             free: Default::default(),
             gop_holds: Default::default(),
+            cpu_sink: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_TESSERA_SINK").is_ok_and(|v| v == "1"),
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
@@ -1361,6 +1363,15 @@ impl<'a> Cx<'a> {
 
     async fn frame_async_on(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> Image {
         let t0 = Instant::now();
+        let img = self.crop_resize(self.render_sample(comp, i, on).await);
+        if let Some(ft) = &self.frame_times {
+            ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, t0.elapsed().as_secs_f64()));
+        }
+        img
+    }
+
+    /// Keep field weaving and dependency accounting common to both output paths.
+    async fn render_sample(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> Image {
         let gpu = on == crate::JobRenderer::Gpu && self.job.accel.is_some();
         let log = self.kept.as_ref().map(|k| k.log());
         let (img, lost) = match self.job.settings.sample(comp, i) {
@@ -1384,10 +1395,6 @@ impl<'a> Cx<'a> {
         let chose_gpu = self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Gpu);
         if lost && chose_gpu {
             self.gpu_fallback_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        let img = self.crop_resize(img);
-        if let Some(ft) = &self.frame_times {
-            ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, t0.elapsed().as_secs_f64()));
         }
         img
     }
@@ -1628,6 +1635,48 @@ impl<'a> Cx<'a> {
         (out.len() == ks.len()).then_some(out)
     }
 
+    /// Admit only a settled CPU job. Leave Auto measurements, deferred passes,
+    /// per-frame render timings and non-RGB channel policies on the original path.
+    fn use_cpu_sink(&self, channels: Channels, input: Input) -> bool {
+        self.cpu_sink
+            && channels == Channels::Rgb
+            && self.frame_times.is_none()
+            && !self.deferred()
+            && self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Cpu)
+            && match input {
+                Input::Main10 { .. } => self.project.settings.bit_depth != BitDepth::Bpc8,
+                Input::Yuv420(to) => to.codes == Codes420::Eight || (to.codes == Codes420::Ten && self.project.settings.bit_depth == BitDepth::Bpc8),
+                _ => false,
+            }
+    }
+
+    /// Finish before returning the render slot, including on a geometry miss.
+    /// Only packed pictures can accumulate in a capped render window.
+    fn cpu_sink_frames(&self, comp: &Comp, ks: Vec<u64>, (w, h): (u32, u32), input: Input) -> Vec<Pixels> {
+        let draw = |k, on| {
+            let img = effectcraft_render::passes::block_on(self.render_sample(comp, k, on));
+            if let Input::Main10 { share_with_gop } = input
+                && let Some(p) = crate::deep::sink::main10(&img, comp.background, self.job.output, self.output_scale(), (w, h))
+            {
+                return if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) };
+            }
+            let img = self.crop_resize(img);
+            if let Input::Yuv420(to) = input
+                && (img.width, img.height) == (w, h)
+            {
+                let from_float = Yuv420 { dither: self.project.settings.bit_depth != BitDepth::Bpc8, ..to };
+                if let Some(p) = from_float.over_pairs(&img, comp.background) {
+                    return Pixels::Yuv420(to, p);
+                }
+            }
+            input.pack(self, comp, &img, Channels::Rgb, w, h)
+        };
+        self.timed(Stage::Render, || {
+            self.draw_nested(comp, &ks);
+            self.render_frames(ks, draw, |_, pixels| pixels)
+        })
+    }
+
     /// The parallel GOP scheduler supplies independent indices and already owns the lookahead.
     /// Finish each request in its render slot, without a second queue.
     /// GPU rounding may differ, so leave jobs configured to keep encoded pictures on their
@@ -1643,6 +1692,9 @@ impl<'a> Cx<'a> {
             && let Some(pictures) = self.held_gop_frames(comp, &ks, (w, h), input).await
         {
             return pictures;
+        }
+        if self.use_cpu_sink(channels, input) {
+            return self.cpu_sink_frames(comp, ks, (w, h), input);
         }
         let render = |_: u64, img: Image| input.pack(self, comp, &img, channels, w, h);
         if packed
@@ -1681,6 +1733,7 @@ impl<'a> Cx<'a> {
         let make = |_: u64, px: Vec<u8>| input.of_rgba8(px, w, h);
         let render = |_: u64, img: Image| input.pack(self, comp, &img, channels, w, h);
         self.shared(comp, ks, held, (channels, w, h), make, async |ks| match input {
+            _ if self.use_cpu_sink(channels, input) => self.cpu_sink_frames(comp, ks, (w, h), input),
             // Frames the accelerator can convert itself come back as planes (12 MB, 25 at 10 bits,
             // instead of 133 MB of RGBA f32 read back at 4K); everything else renders and converts.
             // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
@@ -1690,10 +1743,14 @@ impl<'a> Cx<'a> {
         .await
     }
 
+    fn output_scale(&self) -> f64 {
+        self.comp().map(|c| self.job.settings.effective_scale(c)).unwrap_or_else(|| self.job.settings.resolution.clamp(0.01, 4.0))
+    }
+
     /// Output Module ▸ Crop, then Resize.
     fn crop_resize(&self, img: Image) -> Image {
         let om = self.job.output;
-        let scale = self.comp().map(|c| self.job.settings.effective_scale(c)).unwrap_or_else(|| self.job.settings.resolution.clamp(0.01, 4.0));
+        let scale = self.output_scale();
         // frame_size applies crop itself: use the original frame and the same scale as edges.
         let (w, h) = om.frame_size(img.width, img.height, scale);
         let (t, l, b, r) = om.crop.edges(img.width, img.height, scale);

@@ -1,0 +1,125 @@
+//! CPU RGB Main10. Keep the final geometry and background composite in the plane writer.
+
+use effectcraft_project::render_queue::{OutputModule, ResizeQuality};
+use effectcraft_raster::yuv::{BLOCK, Planes};
+use effectcraft_raster::{Image, whole};
+use rayon::prelude::*;
+
+use super::{limited, unit};
+
+/// Geometry is derived from the actual render, as in Cx::crop_resize. A declined
+/// geometry leaves the original image available for that path.
+pub(crate) fn main10(img: &Image, bg: [f32; 3], om: &OutputModule, scale: f64, coded: (u32, u32)) -> Option<Planes<u16>> {
+    if img.is_empty() || coded.0 == 0 || coded.1 == 0 || img.data.len() != (img.width as usize).checked_mul(img.height as usize)? {
+        return None;
+    }
+    let (w, h) = om.frame_size(img.width, img.height, scale);
+    let edges = om.crop.edges(img.width, img.height, scale);
+    let (top, left, _, _) = edges;
+    let over = |p: [f32; 4]| {
+        let k = 1.0 - unit(p[3]);
+        [0, 1, 2].map(|i| unit(p[i] + bg[i] * k))
+    };
+    let inside = |x: usize, y: usize| x < w as usize && y < h as usize;
+    // Cropping changes the filter's exterior taps, even on a resize back to the source size.
+    if om.resize.enabled && edges != (0, 0, 0, 0) {
+        return None;
+    }
+    if om.resize.enabled && (w, h) != (img.width, img.height) {
+        // Large reductions require a box pass.
+        if om.resize.quality != ResizeQuality::High || (img.width > w * 2 && img.height > h * 2) {
+            return None;
+        }
+        let sx = img.width as f64 / w as f64;
+        let sy = img.height as f64 / h as f64;
+        return planes(coded, |x, y| {
+            if !inside(x, y) {
+                return [0.0; 3];
+            }
+            let fx = ((x as f64 + 0.5) * sx).clamp(0.5, img.width as f64 - 0.5);
+            let fy = ((y as f64 + 0.5) * sy).clamp(0.5, img.height as f64 - 0.5);
+            let mut p = img.sample_bicubic(fx, fy);
+            p[3] = p[3].min(1.0);
+            over(p)
+        });
+    }
+    // Most pictures (including positive crops) need no bounds decisions inside a block.
+    if left >= 0
+        && top >= 0
+        && coded.0 <= w
+        && coded.1 <= h
+        && i64::from(left) + i64::from(coded.0) <= i64::from(img.width)
+        && i64::from(top) + i64::from(coded.1) <= i64::from(img.height)
+    {
+        let stride = img.width as usize;
+        let start = top as usize * stride + left as usize;
+        return planes(coded, |x, y| over(img.data[start + y * stride + x]));
+    }
+    // Outside the crop is codec black. Outside the source but inside the crop
+    // is a transparent pixel, which must show the composition background.
+    planes(coded, |x, y| if inside(x, y) { over(img.get(x as i64 + i64::from(left), y as i64 + i64::from(top))) } else { [0.0; 3] })
+}
+
+// The finite unit RGB inputs give nominal Y 64..940 and Cb/Cr 64..960.
+// In this domain whole after adding half agrees with sample(code, 1.0)
+// and avoids a saturating float-to-word cast per lane on x86-64.
+#[inline]
+fn code(v: f32) -> u16 {
+    whole(v + 0.5) as u16
+}
+
+fn planes((w, h): (u32, u32), rgb: impl Fn(usize, usize) -> [f32; 3] + Sync) -> Option<Planes<u16>> {
+    let (w, h) = (w as usize, h as usize);
+    let cw = w.div_ceil(2);
+    let area = w.checked_mul(h)?;
+    if area > isize::MAX as usize / size_of::<u16>() {
+        return None;
+    }
+    let chroma = cw * h.div_ceil(2);
+    let mut p = Planes { y: vec![0; area], u: vec![0; chroma], v: vec![0; chroma] };
+    p.y.par_chunks_mut(2 * w).zip(p.u.par_chunks_mut(cw)).zip(p.v.par_chunks_mut(cw)).enumerate().for_each(|(cy, ((ys, us), vs))| {
+        let row = 2 * cy;
+        let (top, bottom) = ys.split_at_mut(w);
+        let full = if bottom.is_empty() { 0 } else { w / BLOCK * BLOCK };
+        for x in (0..full).step_by(BLOCK) {
+            let a = line(&mut top[x..x + BLOCK], |i| rgb(x + i, row));
+            let b = line(&mut bottom[x..x + BLOCK], |i| rgb(x + i, row + 1));
+            for (dst, t, b) in [(&mut us[x / 2..], &a[0], &b[0]), (&mut vs[x / 2..], &a[1], &b[1])] {
+                for (out, (t, b)) in dst.iter_mut().zip(t.as_chunks::<2>().0.iter().zip(b.as_chunks::<2>().0)) {
+                    // Keep the scalar order. A pair of row sums can round differently.
+                    *out = code(512.0 + 896.0 * (t[0] + t[1] + b[0] + b[1]) / 4.0);
+                }
+            }
+        }
+        // Last partial block or unpaired row. Never count missing neighbours.
+        for x in (full..w).step_by(2) {
+            let (mut cb, mut cr) = (0.0, 0.0);
+            let cols = (w - x).min(2);
+            let mut count = 0.0;
+            for (dy, dst) in ys.chunks_exact_mut(w).enumerate() {
+                for (dx, out) in dst[x..x + cols].iter_mut().enumerate() {
+                    let (l, u, v) = limited(rgb(x + dx, row + dy));
+                    *out = code(l);
+                    cb += u;
+                    cr += v;
+                    count += 1.0;
+                }
+            }
+            us[x / 2] = code(512.0 + 896.0 * cb / count);
+            vs[x / 2] = code(512.0 + 896.0 * cr / count);
+        }
+    });
+    Some(p)
+}
+
+#[inline]
+fn line(dst: &mut [u16], rgb: impl Fn(usize) -> [f32; 3]) -> [[f32; BLOCK]; 2] {
+    let mut chroma = [[0.0; BLOCK]; 2];
+    for (i, out) in dst.iter_mut().enumerate() {
+        let (l, u, v) = limited(rgb(i));
+        *out = code(l);
+        chroma[0][i] = u;
+        chroma[1][i] = v;
+    }
+    chroma
+}

@@ -1,6 +1,8 @@
 //! Pack premultiplied renders directly into 16-bit stills or limited-range BT.709 video planes.
 //! No intermediate integer RGB or dither. The codec's sample grid determines the average.
 
+pub(crate) mod sink;
+
 use effectcraft_project::render_queue::{AlphaMode, Channels};
 use effectcraft_raster::Image;
 use rayon::prelude::*;
@@ -17,6 +19,12 @@ pub(crate) struct Source<'a> {
 #[inline]
 fn unit(v: f32) -> f32 {
     if v > 0.0 { v.min(1.0) } else { 0.0 }
+}
+
+#[inline]
+fn limited([r, g, b]: [f32; 3]) -> (f32, f32, f32) {
+    let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    (64.0 + 876.0 * l, (b - l) / 1.8556, (r - l) / 1.5748)
 }
 
 impl Source<'_> {
@@ -67,8 +75,7 @@ impl Source<'_> {
     #[inline]
     fn yuv(&self, x: usize, row: usize) -> (f32, f32, f32) {
         let [r, g, b, _] = self.pixel(x, row);
-        let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        (64.0 + 876.0 * l, (b - l) / 1.8556, (r - l) / 1.5748)
+        limited([r, g, b])
     }
 
     /// Use 12 bits for ProRes 4:4:4 and 10 for 4:2:2 and 4:2:0.
