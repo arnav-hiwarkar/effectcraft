@@ -2,7 +2,9 @@
 //! guide layers, frame blending, motion blur), field rendering with 3:2 pulldown, colour depth,
 //! the Output Module's crop and resize, alpha handling, storage overflow and the render log.
 
+mod aperture;
 mod cards;
+mod crop_window;
 mod limited;
 mod master;
 pub(crate) mod period;
@@ -414,6 +416,9 @@ pub(crate) trait Picture: Send + Sync + Sized {
     type History: Default + Send;
     type Packing: Copy + Send + Sync;
 
+    /// Can a crop be patched directly from independently packed RGBA8?
+    fn crop_patches(input: Self::Packing) -> bool;
+
     fn from_bytes(input: Self::Packing, rgba: Vec<u8>, size: (u32, u32)) -> Self;
 
     fn from_rows(_input: Self::Packing, _rows: &effectcraft_render::ByteRows<'_>, _size: (u32, u32)) -> Option<Self> {
@@ -448,6 +453,10 @@ pub(crate) fn patch<T: Copy>(frame: &mut [T], part: &[T], rect: PxRect, w: u32, 
 impl Picture for Vec<u8> {
     type History = ();
     type Packing = ();
+
+    fn crop_patches((): ()) -> bool {
+        true
+    }
 
     fn from_bytes((): (), rgba: Vec<u8>, _: (u32, u32)) -> Self {
         rgba
@@ -1244,28 +1253,17 @@ impl<'a> Cx<'a> {
         r
     }
 
-    /// Small in-bounds crops only. Padding and collapsed crops need the full
-    /// path's transparent exterior. Keep larger draws eligible for whole-canvas
-    /// optimizations that clipping disables.
-    fn clip_output(&self, r: &mut Renderer<'_>) -> Option<PxRect> {
+    /// Clip only the source intersection. The output can also contain transparent
+    /// padding, which belongs after field weaving and before the first resize.
+    fn clip_output(&self, r: &mut Renderer<'_>) -> Option<crop_window::Window> {
         let crop = &self.job.output.crop;
         if !self.clip_crop || !crop.enabled || r.opts.backend != Backend::Cpu || self.deferred() {
             return None;
         }
         let comp = self.comp()?;
         let (w, h) = self.job.settings.output_size(comp);
-        let (t, l, b, right) = crop.edges(w, h, r.opts.scale);
-        let rect = PxRect {
-            x0: l.try_into().ok()?,
-            y0: t.try_into().ok()?,
-            x1: w.checked_sub(right.try_into().ok()?)?,
-            y1: h.checked_sub(b.try_into().ok()?)?,
-        };
-        let area = u64::from(rect.x1.checked_sub(rect.x0)?) * u64::from(rect.y1.checked_sub(rect.y0)?);
-        if area > u64::from(w) * u64::from(h) / 4 {
-            return None;
-        }
-        r.clip_output(self.job.comp, rect).then_some(rect)
+        let window = crop_window::Window::new((w, h), crop.edges(w, h, r.opts.scale), self.project.settings.bit_depth)?;
+        r.clip_output(self.job.comp, window.source).then_some(window)
     }
 
     /// Only settled CPU jobs may borrow viewer pixels. Keep the Auto probe,
@@ -1446,26 +1444,46 @@ impl<'a> Cx<'a> {
 
     /// Whether [`Cx::shared`] may draw frames in part.
     pub fn draws_parts(&self, comp: &Comp, w: u32, h: u32) -> bool {
-        self.part_renderer(comp, w, h).is_some()
+        self.shared_renderer(comp, w, h, true).is_some()
     }
 
-    /// The renderer whose frames can be drawn in part ([`Renderer::damage`]) and end up as
-    /// [`Cx::pixels`] makes them: on the CPU compositor, with nothing done to a whole frame after
-    /// it is drawn. (Dither goes by a pixel's place in the frame.)
+    /// Full-canvas consumers (row sinks, certified references and GOPs)
+    /// rely on identical placement and output coordinates.
     fn part_renderer(&self, comp: &Comp, w: u32, h: u32) -> Option<Renderer<'_>> {
+        self.shared_renderer(comp, w, h, false).map(|(r, _)| r)
+    }
+
+    /// Keep the damage walker unclipped so it sees the old and new
+    /// footprints in the same space. Only the actual draw gets the clip.
+    fn shared_renderer(&self, comp: &Comp, w: u32, h: u32, crops: bool) -> Option<(Renderer<'_>, Option<aperture::Aperture>)> {
         let om = self.job.output;
         let scale = self.job.settings.effective_scale(comp);
         let on = self.choice()?.renderer;
-        let whole = !self.job.options.strict_footage
+        if !self.job.options.strict_footage
             || self.frame_times.is_some()
             || self.deferred()
             || (on == crate::JobRenderer::Gpu && self.job.accel.is_some())
             || self.project.settings.bit_depth != BitDepth::Bpc8
             || (!om.format.is_movie() && om.output_bits() > 8)
             || om.resize.enabled
-            || om.crop.edges(w, h, scale) != (0, 0, 0, 0)
-            || effectcraft_render::frame_size(comp.width, comp.height, scale) != (w, h);
-        (!whole).then(|| self.renderer_on(on))
+        {
+            return None;
+        }
+        let canvas = effectcraft_render::frame_size(comp.width, comp.height, scale);
+        if canvas == (w, h) && om.crop.edges(w, h, scale) == (0, 0, 0, 0) {
+            return Some((self.renderer_on(on), None));
+        }
+        if !crops || !self.clip_crop || on != crate::JobRenderer::Cpu || self.settings.field_render != FieldRender::Off || !self.can_hold() {
+            return None;
+        }
+        let view = self.aperture(comp)?;
+        if view.size() != (w, h) || canvas != self.settings.output_size(comp) {
+            return None;
+        }
+        // The same admission as a cold crop excludes external reads,
+        // expressions and cross-layer effects before dismissing off-crop motion.
+        self.clip_output(&mut self.renderer_on(on))?;
+        Some((self.renderer_on(on), Some(view)))
     }
 
     /// One immutable picture for the entire interval. Both shared callers keep
@@ -1535,8 +1553,10 @@ impl<'a> Cx<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .filter(|l| !matches!(l.proof, Some(Proof::Tiles(..))) && ks.first().is_some_and(|&first| l.frame.checked_add(1) == Some(first)));
-        let plain = self.part_renderer(comp, w, h);
-        if held.certify
+        let (plain, crop) = self.shared_renderer(comp, w, h, T::crop_patches(input)).unzip();
+        let crop = crop.flatten();
+        if crop.is_none()
+            && held.certify
             && channels == Channels::Rgb
             && (w, h) == (comp.width, comp.height)
             && let Some(r) = &plain
@@ -1578,7 +1598,8 @@ impl<'a> Cx<'a> {
                 return Damage::Whole;
             }
             let (Some(then), Some(now)) = (time(first - 1), time(*first)) else { return Damage::Whole };
-            r.damage(self.job.comp, then, now, &held.rects)
+            let changed = r.damage(self.job.comp, then, now, &held.rects);
+            crop.map_or(changed, |view| view.damage(changed))
         };
         let new: Vec<Damage> = if renderer.is_some() {
             self.render_frames((0..runs.len() as u64).collect(), |i, _| damage(i as usize), |_, d| d)
@@ -1611,12 +1632,16 @@ impl<'a> Cx<'a> {
                 Some(rect) => {
                     let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
                     let t = time(k)?;
-                    Some(logged(k, &|r| Err(self.packed_region(r, t, rect, self.pack(comp, channels)))))
+                    let source = crop.map_or(rect, |view| view.canvas(rect));
+                    Some(logged(k, &|r| Err(self.packed_region(r, t, source, self.pack(comp, channels)))))
                 }
                 None => Some(match time(k) {
                     Some(t) => {
                         let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
                         logged(k, &|r| {
+                            if let Some(view) = crop {
+                                return Err(self.packed_region(r, t, view.source, self.pack(comp, channels)));
+                            }
                             self.packed_with(r, t, self.pack(comp, channels), |rows| {
                                 if self.cpu_sink && channels == Channels::Rgb && on == crate::JobRenderer::Cpu {
                                     T::from_rows(input, rows, (w, h))
@@ -2032,6 +2057,15 @@ impl<'a> Cx<'a> {
     /// Return the woven source and whether the crop is already applied.
     /// Ladder outputs must branch here, before the leader's resize.
     async fn render_region(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> (Image, bool) {
+        match self.render_window(comp, i, on).await {
+            (img, Some(window)) => (window.finish(img), true),
+            (img, None) => (img, false),
+        }
+    }
+
+    /// Weave in source coordinates. A plane writer can consume the compact
+    /// image before the transparent margins are materialized.
+    async fn render_window(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> (Image, Option<crop_window::Window>) {
         let gpu = on == crate::JobRenderer::Gpu && self.job.accel.is_some();
         let log = self.kept.get().map(|k| k.log());
         let mut r = self.renderer_on(on);
@@ -2048,7 +2082,7 @@ impl<'a> Cx<'a> {
                     let (b, lost_b) = draw(second).await;
                     // Preserve the source row's field even when the first
                     // retained row is the second field's local row zero.
-                    let odd_top = region.is_some_and(|rect| !rect.y0.is_multiple_of(2));
+                    let odd_top = region.is_some_and(|window| !window.source.y0.is_multiple_of(2));
                     (interleave(a, &b, upper_first ^ odd_top), lost || lost_b)
                 }
             }
@@ -2063,7 +2097,8 @@ impl<'a> Cx<'a> {
         if lost && chose_gpu {
             self.gpu_fallback_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        (img, region.is_some())
+        let region = region.filter(|window| window.matches(&img));
+        (img, region)
     }
 
     /// Output frame `i` was drawn from the files of `log`.
@@ -2786,6 +2821,19 @@ impl<'a> Cx<'a> {
     /// as render_sample. A decline returns the already rendered float image.
     fn cpu_sink_sample(&self, comp: &Comp, k: u64, on: crate::JobRenderer, size: (u32, u32), input: Input) -> Result<Pixels, Sample> {
         let (w, h) = size;
+        if on == crate::JobRenderer::Cpu
+            && self.clip_crop
+            && !self.job.output.resize.enabled
+            && let Input::Main10 { share_with_gop } = input
+        {
+            let (img, window) = effectcraft_render::passes::block_on(self.render_window(comp, k, on));
+            let Some(window) = window else { return Err(Sample::Full(img)) };
+            let Some(p) = window.main10(&img, comp.background, size) else {
+                let img = window.finish(img);
+                return Err(Sample::Cropped { visible: (img.width, img.height), img });
+            };
+            return Ok(if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) });
+        }
         if on == crate::JobRenderer::Cpu
             && matches!(input, Input::Yuv420(Yuv420 { codes: Codes420::Eight | Codes420::Ten, dither: false }))
             && w.is_multiple_of(2)
