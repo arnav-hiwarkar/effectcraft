@@ -2,7 +2,7 @@
 //! and decoded, displayed pictures can satisfy the publication limits.
 use std::fs::File;
 
-use craft_media::isobmff::{CodecConfig, ColorInfo, TrackKind, open};
+use craft_media::isobmff::{CodecConfig, ColorInfo, Track, TrackKind, open};
 use craft_video::h264::decode::{Decoder, Picture};
 use effectcraft_raster::yuv::Planes;
 
@@ -89,23 +89,72 @@ impl Observation {
 }
 
 impl Review<'_> {
+    // Loss and peak can only rise as more pictures arrive. Equality can
+    // still pass when a different shot improves, so defer that decision.
+    fn check_prefix(&self, index: usize, actual: &Observation) -> Result<bool, Status> {
+        let floor = self.floors.get(index).ok_or_else(|| reject("missing shot floor"))?;
+        let previous = self.previous.and_then(|p| p.get(index));
+        let baseline = previous.map_or(floor.missing_loss, |p| p.loss);
+        if actual.loss > floor.max_loss || actual.loss > baseline || previous.is_some_and(|p| actual.peak_error > p.peak_error) {
+            return Err(reject("decoded preview regresses a shot or exceeds its floor"));
+        }
+        Ok(actual.loss < baseline)
+    }
+
     fn accept(&self, observations: &[Observation]) -> Result<(), Status> {
         if observations.len() != self.floors.len() || self.previous.is_some_and(|old| old.len() != observations.len()) {
             return Err(reject("missing shot measurements"));
         }
         let mut better = false;
-        for (index, (shot, actual)) in self.floors.iter().zip(observations).enumerate() {
-            let previous = self.previous.and_then(|p| p.get(index));
-            let baseline = previous.map_or(shot.missing_loss, |p| p.loss);
-            if actual.loss > shot.max_loss || actual.loss > baseline || previous.is_some_and(|p| actual.peak_error > p.peak_error) {
-                return Err(reject("decoded preview regresses a shot or exceeds its floor"));
-            }
-            better |= actual.loss < baseline;
+        for (index, actual) in observations.iter().enumerate() {
+            better |= self.check_prefix(index, actual)?;
         }
         if !better {
             return Err(reject("decoded preview has no measured improvement"));
         }
         Ok(())
+    }
+
+    // Check every group against the already parsed sample table before
+    // opening the decoder. A late oversized packet can veto the entire pass.
+    fn payloads(&self, track: &Track, step: i64, run: &Run<'_>, job: &Job<'_>) -> Result<Vec<Observation>, Status> {
+        let mut observations = vec![Observation::default(); self.floors.len()];
+        let mut total = 0_u64;
+        let mut start = 0_u64;
+        let mut shot = 0_usize;
+        for group in self.groups {
+            run.remaining(job)?;
+            let mut bits = 0_u64;
+            for i in start..group.end {
+                let sample = track.samples.get(i as usize).ok_or_else(|| reject("missing preview sample"))?;
+                let pts = sample.pts.checked_add(track.edit_offset).ok_or_else(|| reject("invalid preview timestamp"))?;
+                if sample.size == 0
+                    || sample.description_index != 1
+                    || sample.is_sync != (i == start)
+                    || sample.dts != i as i64 * step
+                    || i64::from(sample.duration) != step
+                    || !(start as i64 * step..group.end as i64 * step).contains(&pts)
+                {
+                    return Err(reject("preview samples diverge from the planned GOPs"));
+                }
+                // At most 65,536 samples, each with a u32 byte count.
+                bits += u64::from(sample.size) * 8;
+            }
+            total += bits;
+            if bits > group.max_bits || total > self.budget.max_bits {
+                return Err(reject("staged preview exceeds the group or movie bit budget"));
+            }
+            let observation = observations.get_mut(shot).ok_or_else(|| reject("extra preview group"))?;
+            observation.video_bits += bits;
+            start = group.end;
+            if start == self.floors[shot].frames.end {
+                shot += 1;
+            }
+        }
+        if start != track.samples.len() as u64 || shot != self.floors.len() {
+            return Err(reject("incomplete preview groups"));
+        }
+        Ok(observations)
     }
 
     pub(super) fn inspect(&self, run: &Run<'_>, job: &Job<'_>, report: &Report, pictures: &Pictures) -> Result<Vec<Observation>, Status> {
@@ -146,11 +195,11 @@ impl Review<'_> {
             return Err(reject("unexpected preview edit list"));
         }
 
+        let mut observations = self.payloads(track, rate.den, run, job)?;
         let mut decoder = Decoder::with_threads(1);
         decoder.set_memory_budget(256 << 20);
         decoder.set_max_picture_luma_samples(u64::from(w.div_ceil(16)) * u64::from(h.div_ceil(16)) * 256);
         decoder.configure_avcc(&config.to_bytes()).map_err(failed)?;
-        let mut observations = vec![Observation::default(); self.floors.len()];
         let mut displayed = 0_u64;
         let mut display_shot = 0_usize;
         let mut consume = |picture: Picture| -> Result<(), Status> {
@@ -168,6 +217,7 @@ impl Review<'_> {
             }
             let shot = observations.get_mut(display_shot).ok_or_else(|| reject("extra decoded picture"))?;
             shot.compare(source, &picture, self.limits[display_shot])?;
+            self.check_prefix(display_shot, shot)?;
             displayed += 1;
             if displayed == self.floors[display_shot].frames.end {
                 display_shot += 1;
@@ -175,39 +225,13 @@ impl Review<'_> {
             Ok(())
         };
 
-        let mut payloads = vec![0_u64; self.floors.len()];
-        let mut total = 0_u64;
-        let mut start = 0_u64;
-        let mut shot = 0_usize;
-        for group in self.groups {
-            let mut bits = 0_u64;
-            for i in start..group.end {
-                run.remaining(job)?;
-                let sample = &track.samples[i as usize];
-                let pts = sample.pts.checked_add(track.edit_offset).ok_or_else(|| reject("invalid preview timestamp"))?;
-                if sample.size == 0
-                    || sample.description_index != 1
-                    || sample.is_sync != (i == start)
-                    || sample.dts != i as i64 * rate.den
-                    || i64::from(sample.duration) != rate.den
-                    || !(start as i64 * rate.den..group.end as i64 * rate.den).contains(&pts)
-                {
-                    return Err(reject("preview samples diverge from the planned GOPs"));
-                }
-                bits += u64::from(sample.size) * 8;
-                if bits > group.max_bits || total + bits > self.budget.max_bits {
-                    return Err(reject("staged preview exceeds the group or movie bit budget"));
-                }
-                let bytes = movie.read_sample(&file, 0, i as usize).map_err(failed)?;
-                for picture in decoder.decode(&bytes, pts).map_err(failed)? {
-                    consume(picture)?;
-                }
-            }
-            payloads[shot] += bits;
-            total += bits;
-            start = group.end;
-            if start == self.floors[shot].frames.end {
-                shot += 1;
+        for (i, sample) in track.samples.iter().enumerate() {
+            run.remaining(job)?;
+            // The immutable sample table and edit offset were checked above.
+            let pts = sample.pts + track.edit_offset;
+            let bytes = movie.read_sample(&file, 0, i).map_err(failed)?;
+            for picture in decoder.decode(&bytes, pts).map_err(failed)? {
+                consume(picture)?;
             }
         }
         for picture in decoder.flush() {
@@ -216,11 +240,8 @@ impl Review<'_> {
         if let Some(error) = decoder.take_error() {
             return Err(failed(error));
         }
-        if displayed != report.frames || display_shot != self.floors.len() || shot != self.floors.len() {
+        if displayed != report.frames || display_shot != self.floors.len() {
             return Err(reject("incomplete preview decode"));
-        }
-        for (observation, bits) in observations.iter_mut().zip(payloads) {
-            observation.video_bits = bits;
         }
         self.accept(&observations)?;
         Ok(observations)
@@ -266,6 +287,24 @@ mod tests {
             assert_eq!(dense.peak_error, *source.iter().max().unwrap());
             assert!(dense.plane(&source, &decoded[..last], width, stride, 255).is_err());
         }
+    }
+
+    #[test]
+    fn shot_prefix_can_veto_a_regression_but_cannot_require_an_early_improvement() {
+        let floors = [0, 1].map(|i| Floor { frames: 2 * i..2 * i + 2, class: Class::Background, max_loss: 25, missing_loss: 100 });
+        let previous = [Observation { loss: 20, peak_error: 4, video_bits: 64 }; 2];
+        let review = Review { floors: &floors, groups: &[], budget: Budget { max_bits: 256, max_encode_us: 1000 }, limits: &[8, 8], previous: Some(&previous) };
+        assert!(review.check_prefix(0, &previous[0]).is_ok());
+        assert!(review.accept(&previous).is_err());
+        let mut candidate = previous;
+        candidate[1].loss -= 1;
+        assert!(review.accept(&candidate).is_ok());
+        candidate[0].loss += 1;
+        assert!(review.check_prefix(0, &candidate[0]).is_err());
+        let first = Review { previous: None, ..review };
+        assert!(first.check_prefix(0, &candidate[0]).is_ok());
+        candidate[0].loss = floors[0].max_loss + 1;
+        assert!(first.check_prefix(0, &candidate[0]).is_err());
     }
 
     #[test]
