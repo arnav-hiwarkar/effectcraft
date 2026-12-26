@@ -19,6 +19,8 @@ use crate::color::PxRect;
 use crate::eval::EvalCtx;
 use crate::{Image, Renderer, cache, styles};
 
+mod matte;
+
 /// The part of a frame that differs from another frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Damage {
@@ -187,6 +189,14 @@ impl<'a> Renderer<'a> {
             all.is_none_or(|a| area(a) * 4 < u64::from(w) * u64::from(h) * 3).then_some(())
         };
         for l in above {
+            // A matte's center key cannot describe its shutter. Try the
+            // geometric proof before walking the generic dependencies.
+            if l.track_matte.is_some()
+                && let Some(r) = self.matte_damage(&then, &now, l, (w, h))
+            {
+                add(r)?;
+                continue;
+            }
             let key = walk_now.alone(&now, l, blurred)?;
             let old = if below.iter().any(|b| b.id == l.id) { Some(walk_then.alone(&then, l, blurred)?) } else { None };
             // A blurred layer shows its motion around the time, which its key does not hold.
@@ -214,6 +224,12 @@ impl<'a> Renderer<'a> {
         for l in below.iter().filter(|b| !above.iter().any(|a| a.id == b.id)) {
             if l.switches.adjustment {
                 return None;
+            }
+            if l.track_matte.is_some()
+                && let Some(r) = self.matte_damage(&then, &now, l, (w, h))
+            {
+                add(r)?;
+                continue;
             }
             let moving = blurred && (l.switches.motion_blur || mask_motion_blur(l, true));
             let key = walk_then.alone(&then, l, blurred)?;

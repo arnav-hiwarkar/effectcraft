@@ -559,3 +559,67 @@ fn precomp_planning_skips_unrelated_expressions_but_tracks_late_visibility() {
     assert!(calls.take() > 0, "rendering still evaluates the sibling");
     assert_eq!(frame, Renderer::new(&p, &NoFootage, r.opts).comp_frame(comp, times[3]));
 }
+
+/// Equal center poses, different shutter motion, right-edge clipping, then
+/// first the provider and then the consumer dropping out of the composition.
+#[test]
+fn a_hidden_shutter_matte_damages_both_landings_even_at_an_odd_edge() {
+    use effectcraft_color::BlendMode;
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    for (kind, mode, depth) in [
+        (MatteKind::Alpha, BlendMode::Normal, BitDepth::Bpc8),
+        (MatteKind::Luma, BlendMode::Screen, BitDepth::Bpc8),
+        (MatteKind::Alpha, BlendMode::Screen, BitDepth::Bpc16),
+    ] {
+        let (mut p, id, mut comp) = setup();
+        p.settings.bit_depth = depth;
+        comp.width = 201;
+        comp.height = 101;
+        comp.enable_motion_blur = true;
+        comp.shutter_phase = 0.0;
+        let mut matte = solid(&mut p, &comp, [0.3, 0.6, 0.9], 17, 13);
+        matte.switches.video = false;
+        matte.switches.motion_blur = true;
+        matte.out_point = at(3);
+        position(&mut matte, &[(at(0), 197.25), (at(1), 197.25), (Tick(at(1).0 + at(1).0 / 4), 165.5), (at(2), 197.25)]);
+        let mut fill = solid(&mut p, &comp, [0.9, 0.1, 0.4], 201, 101);
+        fill.track_matte = Some(TrackMatte { layer: matte.id, kind });
+        fill.blend_mode = mode;
+        fill.out_point = at(4);
+        fill.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(64.0);
+        comp.layers.extend([matte, fill]);
+        if mode == BlendMode::Screen {
+            let back = solid(&mut p, &comp, [0.1, 0.2, 0.3], 201, 101);
+            comp.layers.push(back);
+        }
+        *p.comp_mut(id).unwrap() = comp;
+        let opts = RenderOpts { motion_blur: true, ..Default::default() };
+        let r = Renderer::new(&p, &NoFootage, opts);
+        let rects = DrawnRects::default();
+        let mut last = r.comp_frame(id, at(0));
+        for k in 1..=3 {
+            let whole = r.comp_frame(id, at(k));
+            assert!(last != whole);
+            let Damage::Rect(c) = r.damage(id, at(k - 1), at(k), &rects) else { panic!("missed matte damage at {k}") };
+            assert!(c.x0 > 0 && c.x0 % 2 == 0 && c.x1 == whole.width && c.y0 > 0 && c.y1 < whole.height);
+            let part = r.comp_region(id, at(k), c);
+            for to in [Pack::Straight, Pack::Premultiplied, Pack::Alpha, Pack::Over([0.2, 0.5, 0.7])] {
+                assert_eq!(r.comp_region_packed(id, at(k), c, to), part.packed(to));
+            }
+            for (y, row) in part.data.chunks(part.width as usize).enumerate() {
+                let i = (c.y0 as usize + y) * last.width as usize + c.x0 as usize;
+                last.data[i..i + row.len()].copy_from_slice(row);
+            }
+            assert!(last == whole, "{kind:?} {mode:?} {depth:?} frame {k}");
+        }
+        assert_eq!(r.damage(id, at(3), at(4), &rects), Damage::Nothing);
+        assert_eq!(r.damage(id, at(2), at(2), &rects), Damage::Nothing);
+        // A blurred provider has no safe generic center key. Inversion
+        // must not reuse the positive-support shortcut.
+        p.comp_mut(id).unwrap().layers[1].track_matte.as_mut().unwrap().kind = MatteKind::AlphaInverted;
+        let inverted = Renderer::new(&p, &NoFootage, opts);
+        assert_eq!(inverted.damage(id, at(0), at(1), &DrawnRects::default()), Damage::Whole);
+    }
+}
