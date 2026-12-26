@@ -152,30 +152,15 @@ impl Pixels {
 }
 
 impl crate::pipeline::Picture for Pixels {
-    fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self> {
-        /// `frame` with `new` in place of `rect` (which covers whole chroma cells).
-        fn planes<T: Copy>(frame: &Planes<T>, new: &Planes<T>, rect: PxRect, w: u32) -> Planes<T> {
-            let half = PxRect { x0: rect.x0 / 2, y0: rect.y0 / 2, x1: rect.x1.div_ceil(2), y1: rect.y1.div_ceil(2) };
-            let plane = |old: &[T], new: &[T], rect, w| {
-                let mut out = old.to_vec();
-                crate::pipeline::patch(&mut out, new, rect, w, 1);
-                out
-            };
-            let cw = w.div_ceil(2);
-            Planes { y: plane(&frame.y, &new.y, rect, w), u: plane(&frame.u, &new.u, half, cw), v: plane(&frame.v, &new.v, half, cw) }
-        }
-        match self {
-            Pixels::Rgba(rgba) => rgba.patched(part, rect, w).map(Pixels::Rgba),
-            Pixels::Yuv420(to, frame) => {
-                let new = to.convert(part, (rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
-                let patched = match (frame, &new) {
-                    (Frame420::Bits8(old), Frame420::Bits8(new)) => Frame420::Bits8(planes(old, new, rect, w)),
-                    (Frame420::Bits10(old), Frame420::Bits10(new)) => Frame420::Bits10(planes(old, new, rect, w)),
-                    // (`to` made both)
-                    (old, _) => old.clone(),
-                };
-                Some(Pixels::Yuv420(*to, patched))
-            }
+    type History = crate::prior::Probe;
+
+    fn patched(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, w: u32, history: &mut Self::History) -> Option<Arc<Self>> {
+        match self.as_ref() {
+            Pixels::Rgba(rgba) => Some(Arc::new(Pixels::Rgba(crate::pipeline::patch_rgba(rgba, &part, rect, w)))),
+            Pixels::Yuv420(to, frame) => Some(match history.patch(*to, frame, part, rect, w)? {
+                Cow::Owned(new) => Arc::new(Pixels::Yuv420(*to, new)),
+                Cow::Borrowed(_) => Arc::clone(self),
+            }),
             Pixels::ProRes(_) => None,
         }
     }

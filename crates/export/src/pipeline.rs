@@ -360,12 +360,13 @@ impl<T> Held<T> {
 }
 
 /// A finished frame that can take over a part of another one.
-pub(crate) trait Picture: Send + Sync {
+pub(crate) trait Picture: Send + Sync + Sized {
+    /// Evidence from the preceding partial draw, local to one batch.
+    type History: Default + Send;
+
     /// This `w`-pixel wide frame with `rect` replaced by the RGBA pixels `part`; `None` for frames
     /// of finer values, which are never drawn in part.
-    fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self>
-    where
-        Self: Sized;
+    fn patched(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, w: u32, history: &mut Self::History) -> Option<Arc<Self>>;
 }
 
 /// What [`Cx::shared`] drew of a frame: all of it, or the RGBA pixels of a rectangle.
@@ -383,11 +384,17 @@ pub(crate) fn patch<T: Copy>(frame: &mut [T], part: &[T], rect: PxRect, w: u32, 
     }
 }
 
+pub(crate) fn patch_rgba(frame: &[u8], part: &[u8], rect: PxRect, w: u32) -> Vec<u8> {
+    let mut out = frame.to_vec();
+    patch(&mut out, part, rect, w, 4);
+    out
+}
+
 impl Picture for Vec<u8> {
-    fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self> {
-        let mut out = self.clone();
-        patch(&mut out, part, rect, w, 4);
-        Some(out)
+    type History = ();
+
+    fn patched(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, w: u32, _: &mut ()) -> Option<Arc<Self>> {
+        Some(Arc::new(patch_rgba(self, &part, rect, w)))
     }
 }
 
@@ -1018,14 +1025,18 @@ impl<'a> Cx<'a> {
             render(ks_new).await.into_iter().map(|picture| Some(Drawn::Whole(picture))).collect()
         };
         let mut drawn = drawn.into_iter();
+        let mut history = T::History::default();
         let (mut last, files) = before.map(|b| (b.picture, b.files)).unzip();
         let mut files = files.flatten();
         let mut out = Vec::with_capacity(ks.len());
         for ((_, run), new) in runs.iter().zip(&new) {
             if *new != Damage::Nothing {
                 last = match (drawn.next().flatten(), last) {
-                    (Some(Drawn::Whole(picture)), _) => Some(Arc::new(picture)),
-                    (Some(Drawn::Part(rect, part)), Some(last)) => last.patched(&part, rect, w).map(Arc::new),
+                    (Some(Drawn::Whole(picture)), _) => {
+                        history = T::History::default();
+                        Some(Arc::new(picture))
+                    }
+                    (Some(Drawn::Part(rect, part)), Some(last)) => last.patched(part, rect, w, &mut history),
                     _ => None,
                 };
             }
