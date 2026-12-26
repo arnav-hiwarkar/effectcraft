@@ -8,8 +8,15 @@ use crate::{HevcParallelism, Install, Provider, Request, invalid};
 pub(super) fn pinned(provider: Provider, install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {
     let name = match provider {
         Provider::SvtAv1P10 | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_) => "SvtAv1EncApp",
-        Provider::AomAv1Realtime8 | Provider::AomAv1LumaGrain | Provider::AomAv1Realtime10 | Provider::AomAv1Good6 => "aomenc",
+        Provider::AomAv1Realtime8
+        | Provider::AomAv1LumaGrain
+        | Provider::AomAv1Realtime10
+        | Provider::AomAv1Good6
+        | Provider::AomAv1Realtime8Screen
+        | Provider::AomAv1Realtime10Screen
+        | Provider::AomAv1Good6Screen | Provider::AomAv1Superres(_) => "aomenc",
         Provider::KvazaarHevcFast
+        | Provider::KvazaarHevcScreen
         | Provider::KvazaarHevcIntra
         | Provider::KvazaarHevcFixed(_)
         | Provider::KvazaarHevcB8
@@ -84,7 +91,15 @@ impl Request {
                 ("--matrix-coefficients", "1"),
                 ("--color-range", "0"),
             ]),
-            Provider::AomAv1Realtime8 | Provider::AomAv1LumaGrain | Provider::AomAv1Realtime10 | Provider::AomAv1Good6 => {
+            Provider::AomAv1Realtime8
+            | Provider::AomAv1LumaGrain
+            | Provider::AomAv1Realtime10
+            | Provider::AomAv1Good6
+            | Provider::AomAv1Realtime8Screen
+            | Provider::AomAv1Realtime10Screen
+            | Provider::AomAv1Good6Screen | Provider::AomAv1Superres(_) => {
+                let good = matches!(provider, Provider::AomAv1Good6 | Provider::AomAv1Good6Screen | Provider::AomAv1Superres(_));
+                let screen = matches!(provider, Provider::AomAv1Realtime8Screen | Provider::AomAv1Realtime10Screen | Provider::AomAv1Good6Screen);
                 args.extend(
                     [
                         "--codec=av1",
@@ -93,10 +108,10 @@ impl Request {
                         "--bit-depth=8",
                         "--input-bit-depth=8",
                         "--passes=1",
-                        if provider == Provider::AomAv1Good6 { "--good" } else { "--rt" },
+                        if good { "--good" } else { "--rt" },
                         match provider {
-                            Provider::AomAv1Good6 => "--cpu-used=6",
-                            Provider::AomAv1Realtime10 => "--cpu-used=10",
+                            Provider::AomAv1Good6 | Provider::AomAv1Good6Screen | Provider::AomAv1Superres(_) => "--cpu-used=6",
+                            Provider::AomAv1Realtime10 | Provider::AomAv1Realtime10Screen => "--cpu-used=10",
                             _ => "--cpu-used=8",
                         },
                         "--lag-in-frames=0",
@@ -108,6 +123,14 @@ impl Request {
                     ]
                     .map(String::from),
                 );
+                if screen {
+                    // These switches permit the tools. Speed features and
+                    // block decisions still determine whether they are used.
+                    args.extend(["--tune-content=screen", "--enable-palette=1", "--enable-intrabc=1"].map(String::from));
+                }
+                if let Provider::AomAv1Superres(denom) = provider {
+                    args.extend(["--superres-mode=1".into(), format!("--superres-denominator={denom}"), format!("--superres-kf-denominator={denom}")]);
+                }
                 args.extend([
                     format!("--width={width}"),
                     format!("--height={height}"),
@@ -125,6 +148,7 @@ impl Request {
                 ]);
             }
             Provider::KvazaarHevcFast
+            | Provider::KvazaarHevcScreen
             | Provider::KvazaarHevcIntra
             | Provider::KvazaarHevcFixed(_)
             | Provider::KvazaarHevcB8
@@ -153,7 +177,12 @@ impl Request {
                     ("--range", "tv"),
                 ]);
                 args.extend(["--no-open-gop", "--aud"].map(String::from));
-                if intra {
+                if provider == Provider::KvazaarHevcScreen {
+                    // Override the preset last. Integer scrolling needs no
+                    // fractional search. Offer transform skip for sharp edges.
+                    args.extend(["--transform-skip", "--subme", "0", "--ref", "1", "--no-info"].map(String::from));
+                }
+                if intra || provider == Provider::KvazaarHevcScreen {
                     // The offline gate measures quality after independent decode.
                     args.extend(["--threads".into(), threads.to_string(), "--no-psnr".into()]);
                 }
@@ -192,6 +221,47 @@ mod tests {
 
     fn request(provider: Provider, width: u32, height: u32, threads: u32) -> Request {
         Request { provider, width, height, fps_num: 30000, fps_den: 1001, frames: 120, target_kbps: 4000, keyint: 60, threads }
+    }
+
+    #[test]
+    fn screen_tuning_preserves_the_entire_speed_matched_recipe() {
+        for (base, screen) in [
+            (Provider::AomAv1Realtime8, Provider::AomAv1Realtime8Screen),
+            (Provider::AomAv1Realtime10, Provider::AomAv1Realtime10Screen),
+            (Provider::AomAv1Good6, Provider::AomAv1Good6Screen),
+        ] {
+            for (width, height) in [(640, 360), (1920, 1080), (3840, 2160)] {
+                let movie = request(base, width, height, 4);
+                let mut args = Request { provider: screen, ..movie }.argv();
+                for flag in ["--tune-content=screen", "--enable-palette=1", "--enable-intrabc=1"] {
+                    let index = args.iter().position(|arg| arg == flag).unwrap();
+                    assert!(index < args.iter().position(|arg| arg == "-o").unwrap());
+                    args.remove(index);
+                }
+                assert_eq!(args, movie.argv());
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_scale_keeps_both_odd_chroma_edges_in_the_input_budget() {
+        use crate::{InputPicture, ring::Slots};
+
+        let r = request(Provider::AomAv1Superres(16), 641, 359, 2);
+        r.validate().unwrap();
+        let chroma = 321 * 180;
+        let budget = 2 * (641 * 359 + 2 * chroma);
+        assert!(Slots::reusable(r, budget - 1).is_err());
+        let mut slots = Slots::reusable(r, budget).unwrap();
+        let mut frame = slots.free.pop_front().unwrap();
+        assert_eq!((frame.y.len(), frame.u.len(), frame.v.len()), (641 * 359, chroma, chroma));
+        frame.view().unwrap().validate(r, 0).unwrap();
+        frame.v.pop();
+        assert!(frame.view().unwrap().validate(r, 0).is_err());
+
+        for provider in [Provider::AomAv1Good6, Provider::AomAv1Superres(8), Provider::AomAv1Superres(17)] {
+            assert!(Request { provider, ..r }.validate().is_err());
+        }
     }
 
     #[test]

@@ -275,6 +275,12 @@ impl Trial {
         Self { expected: point.receipt(), budget: point.vt_quality_permille.map(|_| budget::Budget::new(point)), frames: 0, bytes: 0 }
     }
 
+    /// Every scalar sample belongs to a rolling second checked by Budget.
+    /// No such proof follows from a requested average or an offline QP.
+    pub(super) fn packet_limit(&self) -> Option<u64> {
+        self.budget.as_ref()?.packet_limit()
+    }
+
     pub(super) fn observe(&mut self, verdict: &Verdict, json: &str) -> Result<(), Rejection> {
         match verdict {
             Verdict::Opened { hardware, reorder, .. } => {

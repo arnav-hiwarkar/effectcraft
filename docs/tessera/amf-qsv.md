@@ -97,6 +97,49 @@ A window peak can exceed a configured rate without proving a VBV violation.
 None of these observations identifies an effective driver control, or
 proves decoded quality, energy savings or faster encoding.
 
+## Partial surface uploads for moving graphics
+
+Set `EFFECTCRAFT_AMF_QSV_PATCH=1` with a tuned AMF or QSV selector such
+as `amf-speed-vbr` or `qsv-std4-cqp`. Compare with the same selector and
+the switch unset. The [helper extension](../video-helper-protocol.md)
+requires both retained surfaces and negotiated patch support. Earlier
+helpers continue to receive full uploads. The held-GOP experiment stays
+separate. Planar input, mapped GPU leases and unshared submissions never
+participate in this comparison.
+
+The exporter keeps one immutable owned surface, subject to a 32 MiB cap
+and active memory credits. It compares consecutive packed NV12 or P010LE
+pictures with the same source layout. A new allocation containing the
+same bytes qualifies for a normal repeat. For different bytes, compare
+all 4096-byte blocks including the short tail and coalesce adjacent
+changed blocks. More than 128 runs or more than one quarter of the input
+changed at block granularity triggers an ordinary full upload. This
+bounds scattered writes and permits early exit on dense changes.
+
+The helper applies the replacement ranges to the exact allocation
+returned by the pipe writer. The rest of the current slot is ignored.
+Every display tick still sends one complete input to the encoder.
+No pixel conversion, quantization, timestamps or encoder settings change.
+The log counts actual input-slot payload and saved bytes from partial
+uploads. Count retained submissions separately. The byte figures exclude
+metadata, compares, pipe writes, uploads to the device and compressed
+output.
+
+For a hypothetical 60-picture UHD NV12 sequence with 128 changed blocks
+in each picture after the first, the original exchange payload is
+746,496,000 bytes. One full input plus 59 × 524,288 bytes gives
+43,374,592 bytes, about 17.2× less traffic on that link. This is arithmetic
+only. It requires sparse changes and says nothing about wall time. The
+comparison reads both full surfaces on a sparse hit. Extra CPU reads,
+seeks or retained memory could make the export slower.
+
+Falsify by comparing every reconstructed input byte against full uploads
+across a one-frame pulse and its reversal, chroma-only changes, a dense
+cut, alternating stale slots, odd final block lengths in **words**, planar
+interruptions and Main10 low-bit changes. Include the first full frame,
+declined patches, slot waits and drain in timing. Reject on any difference
+in packed input, lost frame, stuck slot or increased end-to-end time.
+
 ## Falsification plan
 
 Compare `qsv-lp7` against `qsv-lp7-vbr` with identical VBR to isolate
