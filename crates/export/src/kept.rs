@@ -67,7 +67,7 @@ fn build() -> Option<u128> {
 pub(crate) struct Kept<'a> {
     pub rate_reuse: RateReuse,
     #[cfg(not(target_arch = "wasm32"))]
-    revision: Option<crate::speculate::Revision>,
+    idle: Option<crate::speculate::Session>,
     #[cfg(not(target_arch = "wasm32"))]
     replay_sources: OnceLock<Sources>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -114,9 +114,9 @@ impl<'a> Kept<'a> {
         // Only the idle writer's private, bounded sink may capture packets.
         // Its foreground reader must never populate the spool with misses.
         #[cfg(not(target_arch = "wasm32"))]
-        let revision = crate::speculate::revision(cache);
+        let idle = crate::speculate::session(cache);
         #[cfg(not(target_arch = "wasm32"))]
-        let private = revision.is_some();
+        let private = idle.is_some();
         #[cfg(target_arch = "wasm32")]
         let private = false;
         if job.sink.is_some() && !private {
@@ -125,7 +125,7 @@ impl<'a> Kept<'a> {
         Some(Kept {
             rate_reuse: RateReuse::Whole,
             #[cfg(not(target_arch = "wasm32"))]
-            revision,
+            idle,
             #[cfg(not(target_arch = "wasm32"))]
             replay_sources: OnceLock::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -144,7 +144,7 @@ impl<'a> Kept<'a> {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn replay_valid_revision(&self) -> bool {
-        self.revision.as_ref().is_none_or(crate::speculate::Revision::current)
+        self.idle.as_ref().is_none_or(crate::speculate::Session::current)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -774,7 +774,11 @@ impl<'c, 'a> Stream<'c, 'a> {
         if self.total == 0 || self.total > MAX_FRAMES {
             return all;
         }
-        let have: HashSet<u128> = self.kept.cache.keys(Kind::Encoded).into_iter().collect();
+        let available = || self.kept.cache.keys(Kind::Encoded).into_iter().collect::<HashSet<_>>();
+        #[cfg(not(target_arch = "wasm32"))]
+        let have = self.kept.idle.as_ref().map_or_else(available, |idle| idle.actions().collect());
+        #[cfg(target_arch = "wasm32")]
+        let have = available();
         if have.is_empty() {
             return all;
         }
@@ -1068,7 +1072,7 @@ impl<'c, 'a> Stream<'c, 'a> {
     fn store(&self, frames: Range<u64>, bytes: u64, files: &ReadFiles, enqueue: impl FnOnce(u128) -> bool) {
         let kept = self.kept;
         #[cfg(not(target_arch = "wasm32"))]
-        if kept.revision.as_ref().is_some_and(|revision| !revision.current() || !files.is_empty()) {
+        if kept.idle.as_ref().is_some_and(|idle| !idle.current() || !files.is_empty()) {
             return;
         }
         if !self.cx.sound() || kept.room.load(Ordering::Relaxed) < bytes || !files.is_complete() || files.is_partial() || files.is_unkeyed() {
@@ -1276,7 +1280,11 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
                 self.segment = Some(stream.segment(read)?);
                 return None;
             }
-            return stream.buffered_group(read);
+            let unit = stream.buffered_group(read)?;
+            if let Some(idle) = &stream.kept.idle {
+                idle.replay(read.key);
+            }
+            return Some(unit);
         }
         if self.read.is_empty() {
             let next = self.pieces.iter().take_while(|p| matches!(p, Piece::Kept { .. })).take(self.ahead - 1);
