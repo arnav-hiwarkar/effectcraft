@@ -283,3 +283,5 @@ fn a_nearer_font_changes_the_key() {
     let after = frames(&p, cid);
     assert!(before.iter().zip(&after).all(|(a, b)| a.0.is_some() && a.0 != b.0));
 }
+
+mod dag;

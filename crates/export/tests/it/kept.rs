@@ -490,3 +490,51 @@ fn replaying_a_webm_group_across_many_clusters_keeps_every_payload() {
         }
     });
 }
+
+#[test]
+fn repeat_dag_a_shared_leaf_invalidates_both_time_windows_and_undo_replays() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (mut p, leaf) = project(dir);
+    let comp = || Comp::new(W, H, FrameRate::new(10, 1), at(FRAMES as i64));
+    // One direct edge and one through another composition. The square in the
+    // shared source is visible in two non-adjacent groups, each at a different
+    // output time. The last group is short and unaffected by the edit.
+    let mut wrapper = comp();
+    let nested = build::layer(&mut p, &wrapper, "Nested", LayerSource::Comp { item: leaf }, (W, H), None);
+    wrapper.layers.push(nested);
+    let wrapper = p.add_item("Wrapper", Label::Red, None, ItemKind::Comp(wrapper.into()));
+    let mut outer = comp();
+    let mut first = build::layer(&mut p, &outer, "First", LayerSource::Comp { item: leaf }, (W, H), None);
+    let mut second = build::layer(&mut p, &outer, "Second", LayerSource::Comp { item: wrapper }, (W, H), None);
+    first.out_point = at(12);
+    second.start_time = first.out_point;
+    second.in_point = first.out_point;
+    outer.layers.extend([first, second]);
+    let root = p.add_item("Root", Label::Red, None, ItemKind::Comp(outer.into()));
+    let changed = edited(&p, leaf);
+    for format in [OutputFormat::PngSequence, OutputFormat::Hevc] {
+        let mut om = OutputModule::for_format(format);
+        om.keyframe_interval = KEYINT;
+        om.codec.rate_control = RateControlMode::Quality;
+        om.audio = effectcraft_export::render_queue::AudioOutput::Off;
+        let cache_path = dir.join(format!("dag-{format:?}"));
+        let cache = DiskCache::open(&cache_path, 1 << 28).unwrap();
+        let export = |project: &Project, cache: Option<&Arc<DiskCache>>| run_with_policy(dir, (project, root), &om, cache, Policy::Default);
+        let original = export(&p, Some(&cache)).0;
+        drop(cache);
+        let cache = DiskCache::open(&cache_path, 1 << 28).unwrap();
+        let cold = export(&changed, None).0;
+        assert!(original != cold, "{format:?} must show the leaf edit");
+        if format.is_sequence() {
+            let affected: Vec<_> = original.iter().zip(&cold).enumerate().filter_map(|(i, (a, b))| (a != b).then_some(i)).collect();
+            assert_eq!(affected, [8, 9, 20, 21]);
+        }
+        let (warm, hits) = export(&changed, Some(&cache));
+        assert!(warm == cold, "{format:?} stale shared descendant");
+        let missed = if format.is_sequence() { 4 } else { 2 * u64::from(KEYINT) };
+        assert_eq!(hits, FRAMES - missed, "{format:?} unrelated groups should survive");
+        assert!(export(&changed, Some(&cache)) == (cold, FRAMES), "{format:?} repeat");
+        assert!(export(&p, Some(&cache)) == (original, FRAMES), "{format:?} undo");
+    }
+}
