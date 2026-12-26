@@ -120,6 +120,13 @@ mod tests {
     }
 
     #[test]
+    fn clipped_wall_time_integral_flattens_at_the_turning_points() {
+        // First piece is 2x - x², the second falls symmetrically from 1 to 0.
+        let area = integral(&[0.0, 1.0, 2.0, 3.0], &[0.0, 1.0, 0.0, 1.0], 0.5, 2.0);
+        assert!((area - (11.0 / 24.0 + 0.5)).abs() < 1e-10);
+    }
+
+    #[test]
     fn no_extrapolation_or_silent_chroma_repair() {
         let a = ladder(&[0, 1, 2, 3, 4], 1, 100);
         let mut b = ladder(&[2, 3, 4, 5], 1, 100);
