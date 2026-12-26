@@ -37,6 +37,8 @@ struct Vp9Pair {
     color: vp9::Lane,
     alpha: Option<vp9::Lane>,
     #[cfg(not(target_arch = "wasm32"))]
+    shared: Option<vp9::shared::Shared>,
+    #[cfg(not(target_arch = "wasm32"))]
     _permit: Option<crate::credits::Permit>,
 }
 
@@ -50,7 +52,7 @@ impl Drop for Vp9Pair {
 }
 
 impl Vp9Pair {
-    fn new(tracks: &vp9::Tracks, reuse: bool) -> Self {
+    fn new(tracks: &vp9::Tracks, reuse: bool, _shared: bool) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         let bytes = tracks.scratch(reuse);
         #[cfg(not(target_arch = "wasm32"))]
@@ -63,6 +65,8 @@ impl Vp9Pair {
         Self {
             color: make(&tracks.color),
             alpha: tracks.alpha.as_ref().map(make),
+            #[cfg(not(target_arch = "wasm32"))]
+            shared: if _shared && !reuse { vp9::shared::Shared::new(tracks) } else { None },
             #[cfg(not(target_arch = "wasm32"))]
             _permit: permit,
         }
@@ -529,7 +533,8 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         log::debug!(target: "effectcraft_export", "WebM VP9 lossless alpha outside colour bitrate target");
     }
     let reuse = can_retain && std::env::var("EFFECTCRAFT_VP9_HOLDS").is_ok_and(|v| v == "1");
-    let new_gops = |frames| crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, frames, || Ok(Vp9Pair::new(&tracks, reuse)));
+    let shared = can_retain && !std::env::var("EFFECTCRAFT_VP9_SHARED").is_ok_and(|v| v == "0");
+    let new_gops = |frames| crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, frames, || Ok(Vp9Pair::new(&tracks, reuse, shared)));
     let mut gops = new_gops(0..st.total)?;
     let (span_start, span_end) = job.settings.span(comp);
     let mut audio = OpusTrack::new(job, span_start, span_end)?;
@@ -568,7 +573,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     // Under pressure keep VP9 scratch on the calling thread: no colour/alpha join.
     let limited = window.limited();
     let producer = priors::Producer::new(job, comp, (w, h));
-    let encode_frame = |Vp9Pair { color: color_enc, alpha: alpha_enc, .. }: &mut Vp9Pair, px: &Pixels, k: u64| -> Result<Frame> {
+    let submit = |color_enc: &mut vp9::Lane, alpha_enc: &mut Option<vp9::Lane>, px: &Pixels, k: u64| -> Result<Frame> {
         let hints = producer.as_ref().and_then(|producer| producer.for_frame(px, k));
         if hints.as_ref().is_some_and(|h| h.source.is_some()) {
             log::debug!(target: "effectcraft_export", "WebM VP9 scene prior index={k} declined=unsupported");
@@ -608,6 +613,13 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         let a = coverage.map(|packet| packet.data);
         Ok(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a, discard_ns: 0 })
     };
+    let encode_frame = |pair: &mut Vp9Pair, px: &Pixels, _serial: Option<&std::sync::Arc<Pixels>>, k: u64| {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(shared) = &mut pair.shared {
+            return shared.encode((&mut pair.color, &mut pair.alpha), (px, _serial), k, rate, |color, alpha| submit(color, alpha, px, k));
+        }
+        submit(&mut pair.color, &mut pair.alpha, px, k)
+    };
     let beside = Beside::shared();
     let plan = StreamPlan::vp9(cfg, alpha, total);
     let stream = Stream::new(job, comp, plan, || tracks.description(&codes));
@@ -634,7 +646,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
                 i..end,
                 render,
                 |encoders, px, k| {
-                    let frame = encode_frame(encoders, px, k)?;
+                    let frame = encode_frame(encoders, px, None, k)?;
                     let bytes = frame.data.capacity() + frame.alpha.as_ref().map_or(0, Vec::capacity);
                     Ok((frame, bytes))
                 },
@@ -650,7 +662,9 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
             let encoders = gops.first();
             let ready = std::mem::take(&mut pixels);
             let encode = || {
-                job.timed(Stage::Encode, || ready.into_iter().enumerate().map(|(j, px)| encode_frame(encoders, &px, i + j as u64)).collect::<Result<Vec<_>>>())
+                job.timed(Stage::Encode, || {
+                    ready.into_iter().enumerate().map(|(j, px)| encode_frame(encoders, &px, Some(&px), i + j as u64)).collect::<Result<Vec<_>>>()
+                })
             };
             let (encoded, next) = job.beside(beside, batch_frames((end..next_end).collect()), encode).await?;
             pixels = next;
