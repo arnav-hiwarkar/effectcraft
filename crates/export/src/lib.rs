@@ -460,7 +460,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     // pair until every write has succeeded and the replacement can take over.
     let mut reuse = reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames);
     let mut held: Option<(u64, Vec<u8>)> = None;
-    let stream = kept::Stream::new(cx, comp, kept::Grid::Each, false, 1, st.total, "");
+    let stream = kept::Stream::new(cx, comp, kept::StreamPlan::independent(st.total), String::new);
     let earlier: std::collections::HashMap<u64, kept::Piece> =
         stream.iter().flat_map(|s| s.pieces()).filter(|p| matches!(p, kept::Piece::Kept { .. })).map(|p| (p.range().start, p)).collect();
     let pictures = pipeline::Held::new();

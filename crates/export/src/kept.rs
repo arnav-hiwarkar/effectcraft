@@ -14,7 +14,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 use effectcraft_project::Comp;
-use effectcraft_project::render_queue::{FrameSample, OutputFormat, OutputModule};
+use effectcraft_project::render_queue::{FrameSample, OutputFormat, OutputModule, RateControlMode};
 use effectcraft_render::cache::FrameKeys;
 use effectcraft_render::disk_cache::{DiskCache, EncodedPacket, EncodedUnit, Hash128, Kind};
 use effectcraft_render::reads::{ReadFiles, ReadLog};
@@ -177,6 +177,104 @@ pub(crate) enum Grid {
     Cuts(u64),
 }
 
+/// How this encoder divides the output. The muxer's final track description can still change
+/// after encoding the first picture. This plan only describes the units we can try to reuse.
+#[derive(Clone, Copy)]
+pub(crate) struct StreamPlan {
+    grid: Grid,
+    placed: bool,
+    per_frame: usize,
+    total: u64,
+}
+
+impl StreamPlan {
+    pub fn independent(total: u64) -> Self {
+        Self { grid: Grid::Each, placed: false, per_frame: 1, total }
+    }
+
+    /// AVC always uses rate control and may insert an early IDR.
+    pub fn mp4(output: &OutputModule, keyint: u32, total: u64) -> Self {
+        if output.format == OutputFormat::H264 {
+            Self { grid: Grid::Cuts(keyint.into()), placed: true, per_frame: 1, total }
+        } else {
+            Self::closed(output.codec.rate_control, keyint, total)
+        }
+    }
+
+    /// HEVC and AV1, including AV1 in WebM.
+    pub fn closed(rate: RateControlMode, keyint: u32, total: u64) -> Self {
+        Self { grid: Grid::Every(keyint.into()), placed: rate == RateControlMode::Bitrate, per_frame: 1, total }
+    }
+
+    pub fn vp9(cfg: &craft_video::vp9::EncoderConfig, alpha: bool, total: u64) -> Self {
+        Self { grid: Grid::Every(cfg.keyframe_interval.into()), placed: cfg.target_kbps.is_some(), per_frame: 1 + usize::from(alpha), total }
+    }
+
+    fn reusable(self) -> bool {
+        !matches!(self.grid, Grid::Every(0) | Grid::Cuts(0 | 1))
+    }
+
+    /// Read a batch of independent samples together, but only one group at a time.
+    pub fn ahead(self, frames: u64) -> usize {
+        if self.grid == Grid::Each { frames as usize } else { 1 }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn only_reusable_streams_request_a_description_and_rate_control_binds_the_piece_to_its_start() {
+    use effectcraft_project::{ItemKind, Project, render_queue::RenderSettings};
+    use effectcraft_time::{FrameRate, Tick};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = DiskCache::open(dir.path(), 1 << 30).unwrap();
+    let mut project = Project::default();
+    let comp = Comp::new(16, 16, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+    let id = project.add_item("Comp", effectcraft_color::Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    // Even when quality is requested, AVC uses bitrate control. An interval of one makes
+    // consecutive IDRs unsafe to splice. HEVC can keep single-picture groups.
+    for (format, mode, interval, enabled, placed) in [
+        (OutputFormat::H264, RateControlMode::Quality, 6, false, None),
+        (OutputFormat::H264, RateControlMode::Quality, 1, true, None),
+        (OutputFormat::H264, RateControlMode::Quality, 6, true, Some(true)),
+        (OutputFormat::Hevc, RateControlMode::Quality, 1, true, Some(false)),
+        (OutputFormat::Hevc, RateControlMode::Bitrate, 6, true, Some(true)),
+    ] {
+        let mut output = OutputModule::for_format(format);
+        output.codec.rate_control = mode;
+        output.keyframe_interval = interval;
+        let job = Job {
+            project: &project,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: None,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &output,
+            path: "movie.mp4",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { strict_footage: true, kept: enabled.then_some(&*cache), ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let plan = StreamPlan::mp4(&output, output.keyint(25.0), 25);
+        let mut described = false;
+        let stream = Stream::new(&cx, comp, plan, || {
+            described = true;
+            String::from("first configuration")
+        });
+        assert_eq!(described, placed.is_some());
+        assert_eq!(stream.is_some(), placed.is_some());
+        if let Some(stream) = stream {
+            let shifted = stream.started(0).finish() != stream.started(interval.into()).finish();
+            assert_eq!(Some(shifted), placed);
+            let changed = Stream::new(&cx, comp, plan, || String::from("changed configuration")).unwrap();
+            assert_ne!(stream.key, changed.key);
+        }
+    }
+}
+
 /// A part of the output, in order.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Piece {
@@ -278,9 +376,11 @@ pub(crate) struct Stream<'c, 'a> {
 }
 
 impl<'c, 'a> Stream<'c, 'a> {
-    /// `about`: what the stream says of itself outside its samples. `None`: the job keeps nothing.
-    pub fn new(cx: &'c Cx<'a>, comp: &'c Comp, grid: Grid, placed: bool, per_frame: usize, total: u64, about: &str) -> Option<Self> {
-        let kept = cx.kept.as_ref().filter(|_| !matches!(grid, Grid::Every(0) | Grid::Cuts(0 | 1)))?;
+    /// Ask the encoder for its initial description only when the job can keep this stream.
+    pub fn new(cx: &'c Cx<'a>, comp: &'c Comp, plan: StreamPlan, describe: impl FnOnce() -> String) -> Option<Self> {
+        let kept = cx.kept.as_ref().filter(|_| plan.reusable())?;
+        let StreamPlan { grid, placed, per_frame, total } = plan;
+        let about = describe();
         // Where it is written and the sound beside it change no picture.
         let module = OutputModule {
             name: String::new(),

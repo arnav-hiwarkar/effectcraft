@@ -8,9 +8,7 @@ use std::sync::Arc;
 
 use craft_media::isobmff::{Brand, CodecConfig, ColorInfo, FieldInfo, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use craft_video::prores::{ChromaFormat, Frame};
-use effectcraft_project::render_queue::{
-    AudioFormat, Channels, FieldRender, H264Preset, OutputFormat, OutputModule, ProResProfile, RateControlMode, ResizeQuality,
-};
+use effectcraft_project::render_queue::{AudioFormat, Channels, FieldRender, H264Preset, OutputFormat, OutputModule, ProResProfile, ResizeQuality};
 use effectcraft_project::{BitDepth, Comp, ProjectSettings};
 use effectcraft_raster::yuv::{BLOCK, Codes420, Frame420, Planes, Yuv420, luma_chroma};
 use effectcraft_render::color::PxRect;
@@ -18,7 +16,7 @@ use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
 use web_time::Instant;
 
-use crate::kept::{Grid, Runs, Stream};
+use crate::kept::{Runs, Stream, StreamPlan};
 use crate::pipeline::{Beside, Stage};
 use crate::reuse::Reuse;
 use crate::{Cx, ExportError, Report, Result, State, wants_audio};
@@ -816,15 +814,9 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     };
     // What an earlier export encoded is taken from there. The rest is made in runs, each a stream
     // of its own: a closed group needs nothing before it.
-    let grid = match fmt {
-        _ if brand == Brand::Mov => Grid::Each,
-        OutputFormat::H264 => Grid::Cuts(keyint.into()),
-        _ => Grid::Every(keyint.into()),
-    };
-    let placed = fmt == OutputFormat::H264 || (brand == Brand::Mp4 && job.output.codec.rate_control == RateControlMode::Bitrate);
-    let stream = Stream::new(job, comp, grid, placed, 1, total, &format!("{:?}", gops.first().sample_entry()));
-    // (frames of their own are many and small)
-    let mut runs = Runs::new(stream.as_ref(), total, if grid == Grid::Each { window.frames as usize } else { 1 });
+    let plan = if brand == Brand::Mov { StreamPlan::independent(total) } else { StreamPlan::mp4(job.output, keyint, total) };
+    let stream = Stream::new(job, comp, plan, || format!("{:?}", gops.first().sample_entry()));
+    let mut runs = Runs::new(stream.as_ref(), total, plan.ahead(window.frames));
     let first_run = Some(runs.next(0)).filter(|part| part.unit.is_none()).map(|part| part.end);
     match first_run {
         Some(end) if end < total && brand == Brand::Mp4 => gops = new_gops(0..end)?,
