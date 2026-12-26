@@ -186,20 +186,28 @@ fn cc_composite(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let m = ctx.params.e("compositeOriginal");
     let rgb_only = ctx.params.b("rgbOnly");
     let mode = cc_composite_mode(m);
-    // Top Layer: a chosen layer takes the place of the original as what is composited.
-    let top = ctx.layer_param("topLayer", true).map(|o| crate::util::fit_layer(ctx, &b, &o, true));
-    let original = top.or_else(|| ctx.env.host.and_then(|h| h.original()).map(|o| crate::util::fit_buffer(o, b.img.width, b.img.height, b.offset, b.scale)));
-    b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
-        let result = *px;
-        let orig = original.as_ref().and_then(|o| o.data.get(i)).copied().unwrap_or(result).map(|v| v * op);
+    let composite = |result: effectcraft_raster::Px, original: effectcraft_raster::Px| {
+        let orig = original.map(|v| v * op);
         let mut o = if m == 1 { blend_pixel(BlendMode::Normal, orig, result, 0.5) } else { blend_pixel(mode, result, orig, 0.5) };
         o[3] = o[3].clamp(0.0, 1.0);
         if rgb_only {
             let (c, _) = unpremul(o);
             o = premul(c, result[3]);
         }
-        *px = o;
-    });
+        o
+    };
+    if let Some(layer) = ctx.layer_param("topLayer", true) {
+        // A chosen layer replaces the original and uses its own stretch mapping.
+        let top = crate::util::fit_layer(ctx, &b, &layer, true);
+        b.img.data.par_iter_mut().zip(top.data.par_iter()).for_each(|(px, &src)| *px = composite(*px, src));
+    } else if let Some(original) = ctx.env.host.and_then(|h| h.original()) {
+        // The host holds the immutable pre-stack pixels. Consume each bilinear
+        // sample here instead of writing and rereading a second fitted image.
+        let sample = crate::util::buffer_sampler(original, b.offset, b.scale);
+        crate::util::map_xy(&mut b.img, |x, y, px| composite(px, sample(x, y)));
+    } else {
+        b.img.data.par_iter_mut().for_each(|px| *px = composite(*px, *px));
+    }
     b
 }
 
@@ -459,6 +467,35 @@ mod original_tests {
             None
         }
     }
+
+    #[test]
+    fn compositing_a_shifted_original_matches_fitting_it_before_the_blend() {
+        let spec = crate::find("ec.channel.cccomposite").unwrap();
+        let mut params = crate::Params { values: spec.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+        params.values.insert("compositeOriginal".into(), Value::Enum(4));
+        params.values.insert("opacity".into(), num(63.0));
+        let host = Original(Buf { img: super::tests::sample(), offset: [-0.25, 1.75], scale: 0.75 });
+        let ctx = EffectCtx {
+            params: &params,
+            time: 0.0,
+            layer_size: [11.0, 7.0],
+            seed: 0,
+            adjustment: true,
+            env: EffectEnv { host: Some(&host), ..Default::default() },
+        };
+        let input = Buf { img: Image::filled(11, 7, [0.08, 0.22, 0.3, 0.41]), offset: [1.125, -0.5], scale: 0.875 };
+        let fitted = crate::util::fit_buffer(&host.0, 11, 7, input.offset, input.scale);
+        let expected: Vec<_> = input
+            .img
+            .data
+            .iter()
+            .zip(&fitted.data)
+            .map(|(&px, &src)| blend_pixel(BlendMode::Screen, px, src.map(|v| v * 0.63), 0.5))
+            .collect();
+        let got = cc_composite(&ctx, input);
+        assert_eq!(got.img.data, expected);
+    }
+
     #[test]
     fn composite_preserves_alpha_opacity_and_padded_alignment() {
         let spec = crate::find("ec.channel.cccomposite").unwrap();
