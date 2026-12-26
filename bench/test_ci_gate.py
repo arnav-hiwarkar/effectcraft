@@ -166,6 +166,8 @@ class GateTest(unittest.TestCase):
         self.assertNotIn("including_held", report)
         self.assertNotIn("original_including_held", report)
         self.assertNotIn("previous_including_held", report)
+        self.assertNotIn("before_mattes_including_held", report)
+        self.assertNotIn("matte_cost", report)
         self.assertNotIn("tenfold_scenes", report)
         self.assertNotIn("Geomean", ci_gate.summary(report))
 
@@ -196,7 +198,7 @@ class GateTest(unittest.TestCase):
 
         code, report = self.trial(lambda *_: None, receipt_for=frozen)
         self.assertEqual(code, 2)
-        self.assertEqual(set(report["errors"]), {"rig", "rigkeys", "bounds4k"})
+        self.assertEqual(set(report["errors"]), set(expression_scenes.SCENES))
         self.assertNotIn("including_held", report)
         self.assertNotIn("slider_over_keyed", report)
 
@@ -238,6 +240,47 @@ class GateTest(unittest.TestCase):
             layout(440)
         with self.assertRaisesRegex(ValueError, "headline missing"):
             layout(400, blank=True)
+
+    def test_matte_cost_requires_matching_outputs_and_visible_blur(self):
+        def seed(scene, side, i, row):
+            if scene == "rigmattemb":
+                row["ns"] *= 6 if side == "base" else 2
+
+        def receipt(plan, path):
+            kind = "blur" if plan["scene"] in ("rig", "rigkeys", "rigmattemb") else "sharp"
+            return dict(decoded=digest(kind), pcm_sha256=digest("audio"),
+                        alpha_range=[0, 120], first_frame_luma_levels=512,
+                        sample_frames=list(expression_scenes.SAMPLES), sample_widths=[60, 90, 120, 60])
+
+        code, report = self.trial(seed, receipt_for=receipt)
+        self.assertEqual(code, 0)
+        self.assertTrue(report["matte_cost"]["base"]["over_fivefold"])
+        self.assertFalse(report["matte_cost"]["head"]["over_fivefold"])
+        self.assertGreater(report["including_held"]["ns"]["geomean"],
+                           report["before_mattes_including_held"]["ns"]["geomean"])
+
+        def wrong(plan, path):
+            result = receipt(plan, path)
+            if plan["scene"] == "rigmattemb":
+                result["decoded"] = digest("wrong matte")
+            return result
+
+        _, mismatch = self.trial(seed, receipt_for=wrong)
+        self.assertIn("withheld", mismatch["matte_cost"])
+        _, frozen = self.trial(seed)
+        self.assertIn("withheld", frozen["matte_cost"])
+
+    def test_reused_matte_on_the_wrong_tile_is_rejected(self):
+        layers = []
+        for i in range(50):
+            tile = dict(name=f"Tile {i}", id=i, switches=dict(video=False, motion_blur=True))
+            fill = dict(name=f"Fill Tile {i}", switches=dict(video=True), track_matte=dict(layer=i, kind="Alpha"))
+            layers.extend([tile, fill])
+        item = dict(layers=layers, enable_motion_blur=True, shutter_angle=180)
+        expression_scenes.verify_rig("rigmattemb", item)
+        layers[-1]["track_matte"]["layer"] = 0
+        with self.assertRaisesRegex(ValueError, "wrong tile matte"):
+            expression_scenes.verify_rig("rigmattemb", item)
 
     def test_rig_rejects_one_tile_with_default_scale(self):
         plane = bytearray(1920 * 1080)

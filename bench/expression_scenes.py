@@ -7,10 +7,15 @@ from fractions import Fraction
 from corpus import expected_plan
 from corpus_report import read, require
 
-SCENES = {"rig": (30, "expressions/50 tiles + motion blur"),
-          "rigkeys": (30, "control/50 keyed tiles + motion blur"),
-          "bounds4k": (30, "4k/expressions/text and shape bounds")}
-RIGS = ("rig", "rigkeys")
+EXPRESSION_SCENES = {"rig": (30, "expressions/50 tiles + motion blur"),
+                     "rigkeys": (30, "control/50 keyed tiles + motion blur"),
+                     "bounds4k": (30, "4k/expressions/text and shape bounds")}
+SCENES = EXPRESSION_SCENES | {"rigsharp": (30, "control/50 keyed tiles"),
+                              "rigmatte": (30, "alpha matte/50 keyed tiles"),
+                              "rigmattemb": (30, "alpha matte/50 keyed tiles + motion blur")}
+RIGS = ("rig", "rigkeys", "rigsharp", "rigmatte", "rigmattemb")
+MATTED = ("rigmatte", "rigmattemb")
+BLURRED = ("rig", "rigkeys", "rigmattemb")
 SAMPLES = (3, 9, 15, 27)
 TILE_ROWS = tuple(range(108, 1080, 216))
 TITLE_ROWS = range(930, 1271)
@@ -20,7 +25,7 @@ def expression(layer, path, text):
     return "prop.setExpression", dict(layer=layer, path=path, expression=text)
 
 
-def rig(keyed):
+def rig(scene):
     from gen import comp, key
 
     commands = [comp("Main", 1920, 1080, 1),
@@ -40,9 +45,15 @@ def rig(keyed):
         for col in range(10):
             name = f"Tile {row+1}-{col+1}"
             x, y = 96 + 192 * col, 108 + 216 * row
+            color = "#ffce68" if row % 2 else "#c6f6ff"
+            # Each opaque fill covers the tile's entire shutter sweep (at
+            # most 184 x 87), so only the moving alpha determines coverage.
+            if scene in MATTED:
+                commands.append(("layer.newShape", dict(name="Fill " + name, kind="rect", size=[190, 120],
+                                                         position=[x, y], fill=color)))
             commands.append(("layer.newShape", dict(name=name, kind="rect", size=[100, 72],
-                                                     position=[x, y], fill="#ffce68" if row % 2 else "#c6f6ff")))
-            if keyed:
+                                                     position=[x, y], fill=color)))
+            if scene != "rig":
                 for t, shift, scale in poses:
                     centre = x - shift if row % 2 else x + shift
                     commands += [key("transform/position", t, [centre, y, 0]),
@@ -55,7 +66,9 @@ def rig(keyed):
                     expression(name, "transform/scale",
                                'var s = thisComp.layer("Rig").effect(2)("Slider").value; [s, s, 100]'),
                 ]
-            commands.append(("layer.setSwitch", dict(layer=name, switch="motionBlur", value=True)))
+            commands.append(("layer.setSwitch", dict(layer=name, switch="motionBlur", value=scene in BLURRED)))
+            if scene in MATTED:
+                commands.append(("layer.setTrackMatte", dict(layer="Fill " + name, matte=name, kind="alpha")))
     return commands + [("comp.setSwitch", dict(switch="motionBlur", value=True))]
 
 
@@ -93,9 +106,24 @@ def enabled(node):
         yield from enabled(child)
 
 
+def verify_rig(scene, item):
+    layers = {layer["name"]: layer for layer in item["layers"]}
+    tiles = [name for name in layers if name.startswith("Tile ")]
+    require(item["enable_motion_blur"] and item["shutter_angle"] > 0 and len(tiles) == 50,
+            "wrong rig size or shutter")
+    for name in tiles:
+        tile = layers[name]
+        require(tile["switches"]["motion_blur"] == (scene in BLURRED), "wrong tile blur")
+        require(tile["switches"]["video"] == (scene not in MATTED), "wrong tile visibility")
+        if scene in MATTED:
+            fill = layers["Fill " + name]
+            require(fill["switches"]["video"] and
+                    fill["track_matte"] == {"layer": tile["id"], "kind": "Alpha"}, "wrong tile matte")
+
+
 def generate(census, scene):
     plan = expected_plan(scene)
-    commands = rig(keyed=scene == "rigkeys") if scene in RIGS else bounds()
+    commands = rig(scene) if scene in RIGS else bounds()
     args = census.PROJ / f"{scene}.args"
     args.write_text("".join(f"{cmd}\n{json.dumps(params)}\n" for cmd, params in commands))
     project = census.PROJ / f"{scene}.ecproj"
@@ -109,9 +137,7 @@ def generate(census, scene):
     expected = Counter((p["layer"], p["expression"]) for cmd, p in commands if cmd == "prop.setExpression")
     require(actual == expected, "missing, disabled or misplaced expression")
     if scene in RIGS:
-        tiles = [layer for layer in item["layers"] if layer["name"].startswith("Tile ")]
-        require(item["enable_motion_blur"] and item["shutter_angle"] > 0 and len(tiles) == 50 and
-                all(layer["switches"]["motion_blur"] for layer in tiles), "motion blur disabled")
+        verify_rig(scene, item)
     return plan
 
 

@@ -42,6 +42,7 @@ EXTRA = {
     "movinglong": (300, "motion/long"),
 }
 PREVIOUS = list(ORIGINAL) + list(EXTRA)
+BEFORE_MATTES = PREVIOUS + list(expression_scenes.EXPRESSION_SCENES)
 require(list(ORIGINAL) == list(FRAMES) == census.CORPUS and not EXTRA.keys() & FRAMES.keys()
         and not expression_scenes.SCENES.keys().intersection(PREVIOUS),
         "unexpected pinned corpus")
@@ -141,12 +142,32 @@ def subset_summary(scenes, metric, names):
 def rig_cost(scenes, held, decodes):
     # Compare the two ways to drive the same pictures within each build.
     # These jobs ran sequentially, so use whole-scene medians, not pairs.
-    rig, keyed = expression_scenes.RIGS
+    rig, keyed = "rig", "rigkeys"
     if rig in held or keyed in held:
         return {"withheld": "one or both rig scenes held"}
     if decodes[rig] != decodes[keyed]:
         return {"withheld": "slider and keyframe movies decode differently"}
     return {side: scenes[rig]["ns"][side] / scenes[keyed]["ns"][side] for side in ("base", "head")}
+
+
+def matte_cost(scenes, held, decodes):
+    # Within each blur setting the keyed tile and masked fill must decode
+    # alike. Between settings the moving edges must actually change.
+    pairs = (("rigmatte", "rigsharp"), ("rigmattemb", "rigkeys"))
+    for masked, direct in pairs:
+        if masked in held or direct in held:
+            return {"withheld": "a matte or control scene held"}
+        if decodes[masked] != decodes[direct]:
+            return {"withheld": f"{masked} differs from {direct} after decode"}
+    if decodes["rigkeys"] == decodes["rigsharp"]:
+        return {"withheld": "motion blur did not change the decoded movie"}
+    result = {}
+    for side in ("base", "head"):
+        sharp, blurred, matte, both = (scenes[name]["ns"][side] for name in
+                                      ("rigsharp", "rigkeys", "rigmatte", "rigmattemb"))
+        result[side] = dict(matte_over_sharp=matte / sharp, matte_blur_over_blur=both / blurred,
+                            combined_over_sharp=both / sharp, over_fivefold=both > 5 * sharp)
+    return result
 
 
 def summary(report):
@@ -169,7 +190,8 @@ def summary(report):
         lines += ["", "| Coverage including holds | Metric | Geomean × | Worst scene | Worst × |",
                   "|---|---|---:|---|---:|"]
         for key, coverage in (("original_including_held", "Original 15"),
-                              ("previous_including_held", "Previous 20"), ("including_held", "All scenes")):
+                              ("previous_including_held", "Previous 20"),
+                              ("before_mattes_including_held", "Previous 23"), ("including_held", "All scenes")):
             for metric, label in (("ns", "Wall"), ("kib", "Peak RSS")):
                 s = report[key][metric]
                 lines.append(f"| {coverage} | {label} | {s['geomean']:.4f} | "
@@ -182,6 +204,18 @@ def summary(report):
         else:
             lines.append(f"\nSlider / keyed wall time for matching decoded motion — base {cost['base']:.3f}×, "
                          f"head {cost['head']:.3f}×. These are ratios of separate scene medians.")
+        matte = report["matte_cost"]
+        if "withheld" in matte:
+            lines.append(f"\nMatte comparison withheld because {matte['withheld']}.")
+        else:
+            lines += ["", "Matte cost from separate wall medians. Above 1 means slower. "
+                      "Only the combined column compares different pictures.",
+                      "", "| Build | Matte / plain | Blurred matte / blurred plain | Combined / sharp plain |",
+                      "|---|---:|---:|---:|"]
+            for side, cost in matte.items():
+                flag = " (over 5×)" if cost["over_fivefold"] else ""
+                lines.append(f"| {side} | {cost['matte_over_sharp']:.3f}× | {cost['matte_blur_over_blur']:.3f}× | "
+                             f"{cost['combined_over_sharp']:.3f}×{flag} |")
     return "\n".join(lines) + "\n"
 
 
@@ -214,9 +248,11 @@ def run(holds_profile=False):
                   scenes=scenes, held=held, errors=errors)
     if not errors:
         report["slider_over_keyed"] = rig_cost(scenes, held, decodes)
+        report["matte_cost"] = matte_cost(scenes, held, decodes)
         report["including_held"] = {key: aggregate(scenes, key) for key in LIMITS}
         report["original_including_held"] = {key: subset_summary(scenes, key, ORIGINAL) for key in LIMITS}
         report["previous_including_held"] = {key: subset_summary(scenes, key, PREVIOUS) for key in LIMITS}
+        report["before_mattes_including_held"] = {key: subset_summary(scenes, key, BEFORE_MATTES) for key in LIMITS}
         report["tenfold_scenes"] = [name for name, scene in scenes.items()
                                     if name not in held and scene["ns"]["tenfold_pairs"] == census.REPS]
     census.save("gate", report)
