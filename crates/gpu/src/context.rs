@@ -1,5 +1,7 @@
 //! Device, pipelines, textures, uploads and readback.
 
+mod metal;
+
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
@@ -276,6 +278,7 @@ impl Drop for Lease {
 /// it was released has been submitted (or dropped).
 #[derive(Default)]
 pub(crate) struct Pool {
+    metal: Option<metal::WorkingSet>,
     /// Free textures by size, each with the [`Pool::stamp`] at which it was freed (oldest first).
     free: HashMap<(u32, u32), std::collections::VecDeque<(wgpu::Texture, u64)>>,
     /// Counts frees, so the free list evicts the oldest texture first.
@@ -502,6 +505,9 @@ impl Pool {
     /// Returns the evicted bytes the caller should wait for: 0 when none still count, or when a
     /// previous wait cleared none and none has been freed since.
     fn frame_end(&mut self) -> usize {
+        if let Some(work) = &mut self.metal {
+            work.finish();
+        }
         self.frame += 1;
         let (frame, free) = (self.frame, &self.free);
         self.asked.retain(|k, f| frame - *f < STALE_FRAMES || free.contains_key(k));
@@ -1144,7 +1150,8 @@ impl GpuContext {
         let max_dim = device.limits().max_texture_dimension_2d;
         let memcap = crate::memcap::MemCap::new(&info);
         let pool_budget = if memcap.cap() > 0 { POOL_BUDGET.min((memcap.cap() / 4) as usize) } else { 0 };
-        let pool = Arc::new(Mutex::new(Pool { queue: Some(queue.clone()), budget: pool_budget, ..Default::default() }));
+        let metal = metal::WorkingSet::for_adapter(&info, memcap.cap());
+        let pool = Arc::new(Mutex::new(Pool { metal, queue: Some(queue.clone()), budget: pool_budget, ..Default::default() }));
         Ok(GpuContext {
             device,
             queue,
@@ -1321,6 +1328,11 @@ impl GpuContext {
     /// Forget what earlier renders on this device needed, for [`Self::frame_memory`].
     pub(crate) fn restart_frame_memory(&self) {
         self.memcap.restart(self.allocated_bytes());
+        if let Ok(mut pool) = self.pool.lock()
+            && let Some(work) = &mut pool.metal
+        {
+            work.restart();
+        }
     }
 
     /// Bytes held by wgpu's device allocator (`0` on backends that do not report).
@@ -1337,10 +1349,14 @@ impl GpuContext {
     fn kept_bytes(&self, owner: u64, closing_enc: Option<u64>) -> u64 {
         // (uploaded layer and footage textures are pooled: the pool's leases count them)
         let pool = self.pool.lock().map(|p| p.kept_after_flush(owner, closing_enc) as u64).unwrap_or(0);
+        pool.saturating_add(self.auxiliary_bytes())
+    }
+
+    fn auxiliary_bytes(&self) -> u64 {
         let staging: u64 = self.staging.lock().map(|s| s.iter().map(|(k, v)| k * v.len() as u64).sum()).unwrap_or(0);
         let zeros: u64 = self.zeros.lock().map(|z| z.keys().map(|&(w, h)| w as u64 * h as u64 * 16).sum()).unwrap_or(0);
         let luts = self.lut_tables.lock().map(|t| t.bytes()).unwrap_or_default();
-        pool + staging + self.packed_bytes() + self.upload_staging.bytes() + zeros + luts
+        staging + self.packed_bytes() + self.upload_staging.bytes() + zeros + luts
     }
 
     #[cfg(test)]
@@ -1812,7 +1828,14 @@ impl GpuContext {
             .pool
             .lock()
             .map(|mut p| {
-                let t = p.take_owned(owner, w, h).or_else(|| p.take(w, h));
+                let t = p.take_owned(owner, w, h).or_else(|| {
+                    if owner != UPLOAD_OWNER
+                        && let Some(work) = &mut p.metal
+                    {
+                        work.take(bytes);
+                    }
+                    p.take(w, h)
+                });
                 p.leased += bytes;
                 (t, p.generation)
             })

@@ -80,9 +80,19 @@ impl<P> Drop for Batch<'_, P> {
     }
 }
 
-impl<E: Send, P: Send> Gops<E, P> {
-    /// For a stream of the output `frames`, which start with a key frame.
-    pub fn new(job: &Cx, keyint: u32, w: u32, h: u32, frames: Range<u64>, make: impl Fn() -> Result<E>) -> Result<Self> {
+/// Only the first encoder is required for the stream description. Freeze
+/// the lane count before replay planning can settle the renderer choice.
+pub(crate) struct Opening<E> {
+    encoders: Vec<E>,
+    lanes: usize,
+    frames: Range<u64>,
+    keyint: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    size: (u32, u32),
+}
+
+impl<E: Send> Opening<E> {
+    pub fn new(job: &Cx, keyint: u32, w: u32, h: u32, frames: Range<u64>, make: impl FnOnce() -> Result<E>) -> Result<Self> {
         let keyint = u64::from(keyint);
         // Each lane holds a frame while it encodes, so the CPU frames-in-flight cap (#1615)
         // bounds the lanes too.
@@ -94,18 +104,77 @@ impl<E: Send, P: Send> Gops<E, P> {
             let count = if job.even_groups && job.output.format == OutputFormat::Av1 { lanes } else { workers };
             count(job.output, w, h, keyint, frames.end.saturating_sub(frames.start), threads)
         };
-        let encoders: Vec<E> = (0..n).map(|_| make()).collect::<Result<_>>()?;
+        let mut encoders = Vec::with_capacity(n);
+        encoders.push(make()?);
         Ok(Self {
+            encoders,
+            lanes: n,
+            frames,
+            keyint,
+            #[cfg(not(target_arch = "wasm32"))]
+            size: (w, h),
+        })
+    }
+
+    /// Already open, caller-scheduled encoders (MOV or a single stream).
+    pub fn serial(encoders: Vec<E>) -> Self {
+        Self {
+            lanes: encoders.len(),
+            encoders,
+            frames: 0..0,
+            keyint: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            size: (0, 0),
+        }
+    }
+
+    pub fn first(&self) -> Result<&E> {
+        self.encoders.first().ok_or_else(|| crate::ExportError::Encode("missing initial movie encoder".into()))
+    }
+
+    /// Consume the description before any lane has received a picture.
+    pub fn into_first(self) -> Option<E> {
+        self.encoders.into_iter().next()
+    }
+
+    pub fn lanes(&self) -> usize {
+        self.lanes
+    }
+
+    pub fn parallel(&self) -> bool {
+        self.keyint != 0 && self.lanes > 1
+    }
+
+    /// A replay prefix needs only the track description. Any later miss
+    /// gets a new scheduler for the actual fresh range.
+    pub fn finish<P: Send>(self, fresh: bool, mut make: impl FnMut() -> Result<E>) -> Result<Gops<E, P>> {
+        if !fresh || !self.parallel() {
+            return Ok(Gops::serial(self.encoders));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let (w, h) = self.size;
+        let Self { mut encoders, lanes: n, keyint, frames, .. } = self;
+        while encoders.len() < n {
+            encoders.push(make()?);
+        }
+        Ok(Gops {
             ready: encoders.iter().map(|_| VecDeque::new()).collect(),
             encoders,
-            keyint: keyint.max(1),
-            start: frames.start / keyint.max(1),
+            keyint,
+            start: frames.start / keyint,
             total: frames.end,
-            buffered: budget::Queued::new(n > 1),
-            closed: n > 1,
+            buffered: budget::Queued::new(true),
+            closed: true,
             #[cfg(not(target_arch = "wasm32"))]
-            shards: (n > 1 && std::env::var("EFFECTCRAFT_GOP_SHARDS").is_ok_and(|v| v == "1")).then(|| shards::Shards::new(frames, keyint, n, w, h)),
+            shards: std::env::var("EFFECTCRAFT_GOP_SHARDS").is_ok_and(|v| v == "1").then(|| shards::Shards::new(frames, keyint, n, w, h)),
         })
+    }
+}
+
+impl<E: Send, P: Send> Gops<E, P> {
+    /// For a stream of the output `frames`, which start with a key frame.
+    pub fn new(job: &Cx, keyint: u32, w: u32, h: u32, frames: Range<u64>, make: impl Fn() -> Result<E>) -> Result<Self> {
+        Opening::new(job, keyint, w, h, frames, &make)?.finish(true, make)
     }
 
     /// Encoders that frames reach by a caller's own scheme (not [`Gops::batch`]).
@@ -279,6 +348,29 @@ mod tests {
             options: Default::default(),
         };
         f(Cx::new(&job));
+    }
+
+    #[test]
+    fn replay_uses_only_the_description_and_a_fresh_run_keeps_that_encoder() {
+        with_job(|cx| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+            let open = || pool.install(|| Opening::new(&cx, 4, 16, 16, 0..13, || Ok(0usize))).unwrap();
+            let opening = open();
+            let lanes = opening.lanes();
+            assert!(lanes > 1);
+            let replay = opening.finish::<()>(false, || panic!("unused lane opened")).unwrap();
+            assert!(replay.encoders.len() < lanes);
+            let mut opened = 0;
+            let fresh = open()
+                .finish::<()>(true, || {
+                    opened += 1;
+                    Ok(opened)
+                })
+                .unwrap();
+            assert_eq!(fresh.encoders.len(), lanes);
+            assert_eq!(opened + 1, lanes);
+            assert_eq!(fresh.encoders, (0..lanes).collect::<Vec<_>>());
+        });
     }
 
     #[test]

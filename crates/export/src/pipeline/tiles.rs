@@ -11,7 +11,7 @@ use effectcraft_raster::{Image, dither_over_at, over_pixel, uniform_dither_over}
 use effectcraft_render::color::Pipe;
 
 use super::{Cx, Last, Proof};
-use crate::cert::{Card, cards};
+use crate::cert::{Card, Paint, cards};
 use crate::encode::{Input, Pixels};
 
 /// Byte-derived Ten and native Main10 have different rounding. Keep them
@@ -54,17 +54,29 @@ struct Grid {
 }
 
 impl Grid {
+    // Two poses × 16 layers × two edges × two cuts, plus one interval.
+    const MAX_CELLS: usize = 129 * 129;
+
     fn new(w: u32, h: u32, old: &[Card], now: &[Card]) -> Self {
-        let axis = |end: u32, edges: fn(&Card) -> [u32; 2]| {
+        let axis = |end: u32, edges: fn(&Card) -> [u32; 2], varies: fn(&Card) -> bool| {
             let mut cuts = vec![0, end as usize / 2];
-            for edge in old.iter().chain(now).flat_map(edges) {
-                cuts.extend([(edge / 2) as usize, edge.div_ceil(2) as usize]);
+            for card in old.iter().chain(now) {
+                let bounds = edges(card);
+                for edge in bounds {
+                    cuts.extend([(edge / 2) as usize, edge.div_ceil(2) as usize]);
+                }
+                if varies(card) {
+                    cuts.extend((bounds[0] / 2) as usize..bounds[1].div_ceil(2) as usize);
+                }
             }
             cuts.sort_unstable();
             cuts.dedup();
             cuts
         };
-        Self { x: axis(w, |c| [c.rect.x0, c.rect.x1]), y: axis(h, |c| [c.rect.y0, c.rect.y1]) }
+        Self {
+            x: axis(w, |c| [c.rect.x0, c.rect.x1], |c| matches!(c.paint, Paint::Row(_))),
+            y: axis(h, |c| [c.rect.y0, c.rect.y1], |c| matches!(c.paint, Paint::Column(_))),
+        }
     }
 
     /// Each output cell has exactly the same four layer memberships as its
@@ -80,7 +92,12 @@ impl Grid {
                 for card in now.iter().rev() {
                     let r = card.rect;
                     if r.x0 <= x && x < r.x1 && r.y0 <= y && y < r.y1 {
-                        *pixel = if card.pixel[3] == 1.0 { card.pixel } else { pipe.quantize_px(over_pixel(*pixel, card.pixel)) };
+                        let src = match &card.paint {
+                            Paint::Flat(p) => *p,
+                            Paint::Row(row) => row[(x - r.x0) as usize],
+                            Paint::Column(column) => column[(y - r.y0) as usize],
+                        };
+                        *pixel = if src[3] == 1.0 { src } else { pipe.quantize_px(over_pixel(*pixel, src)) };
                     }
                 }
             }
@@ -111,7 +128,7 @@ impl Grid {
         // Cap the Cartesian product before allocating, even for disjoint
         // one-pixel strips. Dense dither belongs on the regular renderer.
         let canvas = self.x.last()?.checked_mul(*self.y.last()?)?;
-        if cols.checked_mul(rows)? > (canvas / 4).min(16_641) {
+        if cols.checked_mul(rows)? > (canvas / 4).min(Self::MAX_CELLS) {
             return None;
         }
         if cols == split_x.len() && rows == split_y.len() {
@@ -147,6 +164,11 @@ impl Grid {
     fn convert(cx: &Cx<'_>, comp: &Comp, old: Option<&[Card]>, now: &[Card], mode: Mode, input: Input) -> Option<(Self, Pixels)> {
         let pipe = Pipe::of(&cx.project.settings);
         let mut grid = Self::new(comp.width, comp.height, old.unwrap_or_default(), now);
+        // A direction change across a cut can split both axes. Bound
+        // the product before creating even the first compact picture.
+        if (grid.x.len() - 1).checked_mul(grid.y.len() - 1)? > Self::MAX_CELLS {
+            return None;
+        }
         let mut img = grid.image(now, pipe);
         let small = if matches!(mode, Mode::Dithered(_)) {
             let prior = old.map(|cards| grid.image(cards, pipe));
@@ -166,6 +188,21 @@ impl Grid {
     fn expand<'a, T: Copy + Eq + Default>(&self, src: &Planes<T>, previous: Option<&'a Planes<T>>) -> Option<Cow<'a, Planes<T>>> {
         let (cw, ch) = (*self.x.last()?, *self.y.last()?);
         let sw = self.x.len() - 1;
+        // A full-width horizontal ramp produces one complete row pair.
+        // Both poses have the same row pattern throughout the frame or
+        // their joint grid would have more Y cuts. Compare every column,
+        // then expand contiguously instead of walking the frame by column.
+        if sw == cw && self.y.len() == 2 {
+            if let Some(old) = previous
+                && old.y.starts_with(&src.y)
+                && old.u.starts_with(&src.u)
+                && old.v.starts_with(&src.v)
+            {
+                return Some(Cow::Borrowed(old));
+            }
+            log::trace!(target: "effectcraft_export", "tiles420 cells={} converted={cw} written={} copied=false", cw * ch, cw * ch);
+            return Some(Cow::Owned(Planes { y: src.y.repeat(ch), u: src.u.repeat(ch), v: src.v.repeat(ch) }));
+        }
         let mut out = match previous {
             Some(p) => Cow::Borrowed(p),
             None => Cow::Owned(Planes { y: vec![T::default(); 4 * cw * ch], u: vec![T::default(); cw * ch], v: vec![T::default(); cw * ch] }),
@@ -637,6 +674,120 @@ mod tests {
             assert_eq!(*patched, *grid.expand(&cell, None).unwrap());
             cell.u[0] = 512;
             cell.v[0] = 512;
+        }
+    }
+
+    fn shallow_ramp() -> (Project, ItemId) {
+        let mut project = Project::default();
+        let rate = FrameRate::FPS_25;
+        let mut comp = Comp::new(256, 144, rate, rate.tick_of(4));
+        comp.background = [0.0; 3];
+        let solid = Solid { width: 63, height: 31, color: [0.0; 3], pixel_aspect: 1.0 };
+        let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+        let mut layer = build::layer(&mut project, &comp, "Ramp", LayerSource::Solid { item }, (63, 31), None);
+        layer.out_point = rate.tick_of(2);
+        layer.props.prop_mut("transform/position").unwrap().keys = vec![
+            Keyframe::new(Tick::ZERO, Value::Vec3([48.5, 36.5, 0.0])),
+            Keyframe::new(rate.tick_of(1), Value::Vec3([142.5, 36.5, 0.0])),
+        ];
+        let spec = effectcraft_effects::find("ec.generate.gradientramp").unwrap();
+        let mut ramp = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut project.next_id), "Ramp", [63.0, 31.0]);
+        ramp.get_mut("start").unwrap().value = Value::Vec2([0.0; 2]);
+        ramp.get_mut("end").unwrap().keys = vec![
+            Keyframe::new(Tick::ZERO, Value::Vec2([63.0, 0.0])),
+            Keyframe::new(rate.tick_of(1), Value::Vec2([0.0, 31.0])),
+        ];
+        // Both end colours round to the same undithered RGB byte.
+        for (name, gray) in [("startColor", 0.5001), ("endColor", 0.5013)] {
+            ramp.get_mut(name).unwrap().value = Value::Color([gray, gray, gray, 1.0]);
+        }
+        layer.props.sub_mut("effects").unwrap().children.push(ramp.into());
+        comp.layers.push(layer);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        (project, id)
+    }
+
+    #[test]
+    fn sub_byte_ramps_keep_native_luma_and_dither_phase_through_axis_changes_and_cuts() {
+        let (project, id) = shallow_ramp();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let order = [0, 1, 2, 0, 2, 1];
+        for color_depth in [ColorDepth::Bpc16, ColorDepth::Bpc32] {
+            let settings = RenderSettings { color_depth, ..Default::default() };
+            let job = job(&project, id, &settings, &output);
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            let mut full = cx.renderer();
+            full.cache = None;
+            for input in [Input::Main10 { share_with_gop: false }, Input::Yuv420(Codes420::Eight.into()), Input::Yuv420(Codes420::Ten.into())] {
+                let (_, pictures) = cx.tile_movie(comp, &order, None, (Channels::Rgb, comp.width, comp.height), input).unwrap();
+                if matches!(input, Input::Main10 { .. }) {
+                    let Pixels::Yuv420(_, Frame420::Bits10(planes)) = pictures[0].as_ref() else { panic!() };
+                    let start = 21 * comp.width as usize + 17;
+                    assert!(planes.y[start] < planes.y[start + 62], "a byte test would flatten the ramp");
+                }
+                for (k, actual) in order.into_iter().zip(pictures) {
+                    let img = full.comp_frame(id, comp.frame_rate.tick_of(k as i64));
+                    let expected = input.pack(&cx, comp, &img, Channels::Rgb, comp.width, comp.height);
+                    let (Pixels::Yuv420(_, got), Pixels::Yuv420(_, want)) = (actual.as_ref(), expected) else { panic!() };
+                    assert_eq!(*got, want, "depth {color_depth:?}, frame {k}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_width_ramp_repeats_native_rows_but_never_repeats_dense_dither() {
+        let (mut project, id) = shallow_ramp();
+        let comp = project.comp_mut(id).unwrap();
+        (comp.width, comp.height) = (64, 32);
+        let layer = &mut comp.layers[0];
+        let position = layer.props.prop_mut("transform/position").unwrap();
+        position.keys.clear();
+        position.value = Value::Vec3([31.5, 15.5, 0.0]);
+        let LayerSource::Solid { item } = layer.source else { panic!() };
+        let ItemKind::Solid(solid) = &mut project.item_mut(item).unwrap().kind else { panic!() };
+        (solid.width, solid.height) = (64, 32);
+        let settings = RenderSettings { color_depth: ColorDepth::Bpc32, ..Default::default() };
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let job = job(&project, id, &settings, &output);
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let size = (Channels::Rgb, comp.width, comp.height);
+        let order = [0, 2, 0];
+        assert!(cx.tile_movie(comp, &order, None, size, Input::Yuv420(Codes420::Eight.into())).is_none());
+        let input = Input::Main10 { share_with_gop: true };
+        let (_, pictures) = cx.tile_movie(comp, &order, None, size, input).unwrap();
+        let mut full = cx.renderer();
+        full.cache = None;
+        for (k, actual) in order.into_iter().zip(pictures) {
+            let image = full.comp_frame(id, comp.frame_rate.tick_of(k as i64));
+            let expected = input.pack(&cx, comp, &image, Channels::Rgb, comp.width, comp.height);
+            let (Pixels::Hevc10(got), Pixels::Hevc10(want)) = (actual.as_ref(), expected) else { panic!() };
+            assert_eq!(got, &want, "frame {k}");
+        }
+    }
+
+    #[test]
+    fn a_single_oblique_sample_radial_shape_or_scatter_vetoes_strip_reuse() {
+        let (project, id) = shallow_ramp();
+        let settings = RenderSettings { color_depth: ColorDepth::Bpc32, ..Default::default() };
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let admits = |project: &Project| {
+            let job = job(project, id, &settings, &output);
+            cards(&Cx::new(&job), None, &[0, 1], None).is_some()
+        };
+        assert!(admits(&project));
+        for (name, value) in [("end", Value::Vec2([0.0001, 31.0])), ("shape", Value::Enum(1)), ("scatter", Value::Scalar(0.01))] {
+            let mut edited = project.clone();
+            let props = &mut edited.comp_mut(id).unwrap().layers[0].props;
+            let prop = props.prop_mut(&format!("effects/#1/{name}")).unwrap();
+            if name == "end" {
+                prop.keys[1].value = value;
+            } else {
+                prop.value = value;
+            }
+            assert!(!admits(&edited), "{name} varies in both dimensions");
         }
     }
 

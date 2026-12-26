@@ -55,8 +55,9 @@ impl Window<'_> {
     fn with_credits(mut self, pool: &'static Pool, cost: &FrameCost<'_>, limit: usize) -> Self {
         let mut frames = self.frames;
         loop {
-            if let Some(request) = cost.request(frames, self.group)
-                && let Some(permit) = pool.acquire(&request, limit)
+            let request = cost.request(frames, self.group);
+            if let Some(request) = &request
+                && let Some(permit) = pool.acquire(request, limit)
             {
                 self.permit = Some(permit);
                 break;
@@ -64,7 +65,7 @@ impl Window<'_> {
             if frames == 1 {
                 // No full vector fits. Keep the soft one-frame exception
                 // charged to RESERVED, never report it as a credit grant.
-                self.unfunded = Some(pool.fallback());
+                self.unfunded = Some(pool.fallback(request.as_ref().map(|r| r.as_slice()), limit));
                 break;
             }
             frames = batch_size(self.group, frames - 1, cost.output.format.is_movie());
@@ -192,6 +193,14 @@ pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'sta
     let frame = cost.legacy();
     let requested = rayon::current_num_threads().clamp(2, 16) as u64;
     let requested = requested.min(total).max(1);
+    // Only the private idle writer can have both a sink and a Kept
+    // stream. Its foreground reader retains ordinary mux boundaries.
+    #[cfg(not(target_arch = "wasm32"))]
+    let requested = if job.sink.is_some() && job.kept.is_some() {
+        crate::speculate::render_window(job.settings.output_size(comp), total, requested)
+    } else {
+        requested
+    };
     // A system query can start a subprocess. A single frame must run anyway.
     let free = if requested > 1 { job.free_memory() } else { None };
     // Free RAM already excludes resident caches. Leave half for their growth

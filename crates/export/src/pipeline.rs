@@ -3,14 +3,17 @@
 //! the Output Module's crop and resize, alpha handling, storage overflow and the render log.
 
 mod cards;
+mod master;
 pub(crate) mod period;
+#[cfg(test)]
+mod region;
 mod tiles;
 
 use std::sync::{Arc, Mutex};
 
 use effectcraft_project::render_queue::{
-    AlphaMode, Channels, CurrentOrOff, EffectsMode, FieldRender, FrameSample, OutputFormat, OutputModule, RenderLog, RenderTiming, ResizeQuality,
-    SwitchOverride, log_path,
+    AlphaMode, Channels, CurrentOrOff, EffectsMode, FieldRender, FrameSample, GroupMiss, GroupRepeats, OutputFormat, OutputModule, PacketReplay, RenderLog,
+    RenderTiming, ReplayMiss, ResizeQuality, SwitchOverride, log_path,
 };
 use effectcraft_project::{BitDepth, Comp, Project};
 use effectcraft_raster::yuv::surface::Format as SurfaceFormat;
@@ -18,8 +21,9 @@ use effectcraft_raster::yuv::{Codes420, Frame420, Yuv420};
 use effectcraft_raster::{Image, Pack};
 use effectcraft_render::cache::{Damage, DrawnRects, EffectPlan};
 use effectcraft_render::color::PxRect;
+use effectcraft_render::disk_cache::{PreviewCache, PreviewFrame};
 use effectcraft_render::reads::{ReadFiles, ReadLog};
-use effectcraft_render::{Backend, LayerCache, MovieBytes, MoviePack, Pending420, RenderOpts, Renderer, SurfaceResize};
+use effectcraft_render::{Backend, FrameMemory, LayerCache, MovieBytes, MoviePack, Pending420, RenderOpts, Renderer, SurfaceResize};
 use effectcraft_time::Tick;
 use web_time::Instant;
 
@@ -466,13 +470,17 @@ enum PlaneSource {
 enum PendingPicture<'a> {
     Planar(Pending420<'a>),
     Mapped(Pending420<'a, effectcraft_render::SurfaceLease>),
+    SurfaceCopy(Pending420<'a, Vec<u8>>),
 }
 
 fn valid_surface(lease: &effectcraft_render::SurfaceLease, format: SurfaceFormat, (w, h): (u32, u32)) -> bool {
-    if lease.size != (w, h) || lease.format != format || w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+    lease.size == (w, h) && lease.format == format && valid_surface_bytes(lease.bytes(), format, (w, h))
+}
+
+fn valid_surface_bytes(bytes: &[u8], format: SurfaceFormat, (w, h): (u32, u32)) -> bool {
+    if w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
         return false;
     }
-    let bytes = lease.bytes();
     let pixels = u64::from(w) * u64::from(h);
     let Some(samples) = pixels.checked_add(pixels / 2) else { return false };
     if format != SurfaceFormat::P010Le {
@@ -522,12 +530,54 @@ impl PlaneSource {
     }
 }
 
+/// Only a full canvas may enter a sink that applies the output crop itself.
+enum Sample {
+    Full(Image),
+    Output(Image),
+}
+
+impl Sample {
+    fn finish(self, cx: &Cx<'_>) -> Image {
+        match self {
+            Self::Full(img) => cx.crop_resize(img),
+            Self::Output(img) => img,
+        }
+    }
+}
+
+struct GpuLimit {
+    frames: usize,
+    reason: String,
+    estimated: bool,
+}
+
+// Pending maps may still have the submitting frame's textures in use.
+// Price each extra recording and every storage/staging pair together.
+fn estimated_plane_window(memory: FrameMemory, caps: Inflight, slots: impl Fn(u64) -> usize) -> (usize, usize) {
+    if memory.frame == 0 || memory.peak == 0 {
+        return (1, 1);
+    }
+    let room = memory.budget.saturating_sub(memory.peak).saturating_sub(memory.reserve);
+    let max = if caps.gpu.is_some_and(|n| n > 1) { GPU_INFLIGHT_MAX } else { 2 };
+    let max = max.min(caps.cpu.unwrap_or(max));
+    for depth in (2..=max).rev() {
+        let extra = memory.frame.saturating_mul((depth - 1) as u64);
+        if let Some(left) = room.checked_sub(extra)
+            && slots(left) >= depth
+        {
+            return (depth, if depth > 2 { 2 } else { 1 });
+        }
+    }
+    (1, 1)
+}
+
 /// A job being exported: the job, the project with the Render Settings overrides applied, the
 /// job's layer cache and per-frame timing for the render log.
 pub(crate) struct Cx<'a> {
     /// Each closed group gets an even share of the bitrate ([`crate::export_even_groups_async`]).
     pub even_groups: bool,
     pub(crate) intermediate: Option<Box<crate::ProResIntermediate>>,
+    master: master::Master,
     pub(crate) passed_through: std::sync::OnceLock<&'static str>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) frontier_pictures: Option<Arc<crate::frontier::Pictures>>,
@@ -535,6 +585,7 @@ pub(crate) struct Cx<'a> {
     pub(crate) sequence_repeats: std::sync::atomic::AtomicU64,
     pub(crate) matte_hits: std::sync::atomic::AtomicU64,
     pub png: std::sync::OnceLock<crate::sequence_encode::Png>,
+    pub h264_auto: std::sync::OnceLock<crate::preset::Decision>,
     pub vector_failure: std::sync::OnceLock<String>,
     /// [`Renderer::partial`]
     partial: std::sync::atomic::AtomicBool,
@@ -545,13 +596,14 @@ pub(crate) struct Cx<'a> {
     /// and transform-only layers render once per job (the GPU compositor then uploads them
     /// once). One per compositor; the job's own (dropped with it) or a Render Queue run's.
     caches: Caches<'a>,
+    previews: Option<&'a PreviewCache>,
     effect_plan: Option<EffectPlan>,
     /// This job's own ([`Renderer::job`]).
     number: u64,
     /// The compositor the job renders on, once chosen ([`Cx::backend`]).
     choice: Mutex<Option<Choice>>,
     /// GPU frames rendered at once and why, once settled ([`Cx::gpu_inflight`]).
-    gpu_frames: Mutex<Option<(usize, String)>>,
+    gpu_frames: Mutex<Option<GpuLimit>>,
     /// A frame has rendered on the GPU compositor: its memory can be measured.
     gpu_rendered: std::sync::atomic::AtomicBool,
     /// A slow pack or readback reduces lookahead until a single frame is fast again.
@@ -572,6 +624,7 @@ pub(crate) struct Cx<'a> {
     pub(crate) av1_displays: Option<Arc<std::sync::atomic::AtomicU64>>,
     pub(crate) splice_replay: bool,
     sparse_tiles: bool,
+    clip_crop: bool,
     cpu_sink: bool,
     gpu_fused_resize: bool,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
@@ -583,8 +636,10 @@ pub(crate) struct Cx<'a> {
     // Intra-movie replay has no relationship to the disk cache hit counter.
     repeat_plan: std::sync::OnceLock<u64>,
     repeat_loaded: std::sync::atomic::AtomicU64,
+    pub(crate) repeat_miss: std::sync::OnceLock<GroupMiss>,
     replay_plan: std::sync::OnceLock<u64>,
     replay_written: std::sync::atomic::AtomicU64,
+    pub(crate) replay_miss: std::sync::OnceLock<ReplayMiss>,
     pending: out::Pending,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
@@ -670,6 +725,11 @@ fn apply_overrides(p: &mut Project, s: &effectcraft_project::render_queue::Rende
         EffectsMode::AllOff => Some(false),
     };
     let clear_solo = s.solo == CurrentOrOff::AllOff;
+    // Keep the original composition snapshots for an unmodified render.
+    // Even requesting comp_mut would detach every shared Arc.
+    if effects.is_none() && !clear_solo && s.frame_blending == SwitchOverride::Current && s.motion_blur_override() == SwitchOverride::Current {
+        return;
+    }
     let ids: Vec<_> = p.comps().map(|(i, _)| *i).collect();
     for id in ids {
         let Some(c) = p.comp_mut(id) else { continue };
@@ -744,12 +804,14 @@ impl<'a> Cx<'a> {
             sequence_repeats: Default::default(),
             matte_hits: Default::default(),
             png: Default::default(),
+            h264_auto: Default::default(),
             vector_failure: Default::default(),
             partial: Default::default(),
             job,
             project,
             object_matte_warning: std::sync::Once::new(),
             caches,
+            previews: job.options.kept.and_then(|cache| cache.previews.as_ref()),
             effect_plan: (!cfg!(target_arch = "wasm32") && job.options.strict_footage && frame_times.is_none() && crate::switch::Exact::EffectPlan.on())
                 .then(EffectPlan::default),
             number: JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -762,6 +824,7 @@ impl<'a> Cx<'a> {
             free: Default::default(),
             gop_holds: Default::default(),
             sparse_tiles: crate::switch::Exact::Tiles.on(),
+            clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.on(),
             retained_gop_picture: Mutex::default(),
             card_movers: Default::default(),
             av1_displays: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_AV1_HOLDS").is_ok_and(|v| v == "1")).then(Default::default),
@@ -775,12 +838,15 @@ impl<'a> Cx<'a> {
             hardware: Default::default(),
             repeat_plan: Default::default(),
             repeat_loaded: Default::default(),
+            repeat_miss: Default::default(),
             replay_plan: Default::default(),
             replay_written: Default::default(),
+            replay_miss: Default::default(),
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
             even_groups: false,
             intermediate: None,
+            master: Default::default(),
             passed_through: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             frontier_pictures: None,
@@ -854,6 +920,16 @@ impl<'a> Cx<'a> {
     /// Where the job's time went, for the render log and the [`crate::Report`].
     pub(crate) fn timing(&self, wall: f64, frames: u64) -> RenderTiming {
         let reused_frames = self.kept.get().map_or(0, |k| k.reused.load(std::sync::atomic::Ordering::Relaxed));
+        let group_repeats = self.repeat_plan.get().map(|&planned_frames| GroupRepeats {
+            planned_frames,
+            loaded_frames: self.repeat_loaded.load(std::sync::atomic::Ordering::Relaxed),
+            first_miss: self.repeat_miss.get().copied(),
+        });
+        let packet_replay = self.replay_plan.get().filter(|_| self.job.output.format == OutputFormat::Hevc).map(|&planned_frames| PacketReplay {
+            planned_frames,
+            muxed_frames: self.replay_written.load(std::sync::atomic::Ordering::Relaxed),
+            first_miss: self.replay_miss.get().copied(),
+        });
         RenderTiming {
             wall_seconds: wall,
             render_seconds: self.phases.seconds(Stage::Render),
@@ -866,12 +942,26 @@ impl<'a> Cx<'a> {
             renderer: self.choice().filter(|_| self.passed_through.get().is_none()).map_or_else(|| "none was needed".to_string(), |c| self.describe(&c)),
             gpu_fallback_frames: self.gpu_fallback_frames.load(std::sync::atomic::Ordering::Relaxed),
             reused_frames,
+            group_repeats,
+            packet_replay,
             encoder: if let Some(method) = self.passed_through.get() {
-                format!("{}, intermediate passthrough ({method})", self.job.output.prores_profile.label())
+                format!("{}, intermediate passthrough ({method})", self.master_description())
             } else {
-                let mut label = describe_encoder(self.job.output, self.hardware.get());
+                let mut label = if self.job.output.format == OutputFormat::ProRes {
+                    format!("QuickTime (ProRes), {}, built-in software encoder", self.master_description())
+                } else {
+                    describe_encoder(self.job.output, self.hardware.get())
+                };
                 if frames > 0 && reused_frames == frames && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
                     label.push_str(", complete cached software video reused");
+                }
+                if let Some(choice) = self.h264_auto.get() {
+                    label.push_str(&choice.summary());
+                } else if self.output.format == OutputFormat::H264
+                    && self.output.h264_preset == crate::render_queue::H264Preset::Auto
+                    && matches!(self.hardware.get(), Some(Ok(_)))
+                {
+                    label.push_str(", Auto accepted the configured provider's settings");
                 }
                 if let Some(png @ crate::sequence_encode::Png::Level(_)) = self.png.get() {
                     label.push_str(&format!(", {}", png.description()));
@@ -891,20 +981,24 @@ impl<'a> Cx<'a> {
                     let task = if self.job.output.format == OutputFormat::TargaSequence { "Targa packing" } else { "compression" };
                     label.push_str(&format!(", {scheduled} pictures scheduled for overlapping {task}"));
                 }
-                if let Some(planned) = self.repeat_plan.get() {
-                    let loaded = self.repeat_loaded.load(std::sync::atomic::Ordering::Relaxed);
-                    label.push_str(&format!(", repeated groups planned {planned} frames, loaded {loaded}"));
+                if let Some(groups) = group_repeats {
+                    label.push_str(&format!(", repeated groups planned {} frames, loaded {}", groups.planned_frames, groups.loaded_frames));
+                    if let Some(miss) = groups.first_miss {
+                        label.push_str(&format!(", first repeat miss at frame {} ({:?})", miss.frame, miss.stage));
+                    }
                 }
                 let repeats = self.sequence_repeats.load(std::sync::atomic::Ordering::Relaxed);
                 if repeats > 0 {
                     label.push_str(&format!(", {repeats} files reused within this sequence"));
                 }
-                if let Some(planned) = self.replay_plan.get() {
+                if self.job.output.format == OutputFormat::PngSequence && let Some(planned) = self.replay_plan.get() {
                     let written = self.replay_written.load(std::sync::atomic::Ordering::Relaxed);
-                    if self.job.output.format == OutputFormat::PngSequence {
-                        label.push_str(&format!(", PNG cycle planned {planned} frames, wrote {written}"));
-                    } else {
-                        label.push_str(&format!(", in-movie replay planned {planned} frames, muxed {written}"));
+                    label.push_str(&format!(", PNG cycle planned {planned} frames, wrote {written}"));
+                }
+                if let Some(replay) = packet_replay {
+                    label.push_str(&format!(", in-movie replay planned {} frames, muxed {}", replay.planned_frames, replay.muxed_frames));
+                    if let Some(miss) = replay.first_miss {
+                        label.push_str(&format!(", first replay miss ({miss:?})"));
                     }
                 }
                 label
@@ -1091,12 +1185,71 @@ impl<'a> Cx<'a> {
         r
     }
 
+    /// Small in-bounds crops only. Padding and collapsed crops need the full
+    /// path's transparent exterior. Keep larger draws eligible for whole-canvas
+    /// optimizations that clipping disables.
+    fn clip_output(&self, r: &mut Renderer<'_>) -> Option<PxRect> {
+        let crop = &self.job.output.crop;
+        if !self.clip_crop || !crop.enabled || r.opts.backend != Backend::Cpu || self.deferred() {
+            return None;
+        }
+        let comp = self.comp()?;
+        let (w, h) = self.job.settings.output_size(comp);
+        let (t, l, b, right) = crop.edges(w, h, r.opts.scale);
+        let rect = PxRect {
+            x0: l.try_into().ok()?,
+            y0: t.try_into().ok()?,
+            x1: w.checked_sub(right.try_into().ok()?)?,
+            y1: h.checked_sub(b.try_into().ok()?)?,
+        };
+        let area = u64::from(rect.x1.checked_sub(rect.x0)?) * u64::from(rect.y1.checked_sub(rect.y0)?);
+        if area > u64::from(w) * u64::from(h) / 4 {
+            return None;
+        }
+        r.clip_output(self.job.comp, rect).then_some(rect)
+    }
+
+    /// Only settled CPU jobs may borrow viewer pixels. Keep the Auto probe,
+    /// per-frame profiling and strict export failures independent of cache warmth.
+    fn preview(&self, r: &Renderer, t: Tick) -> Option<PreviewFrame> {
+        let cache = self.previews?;
+        if r.opts.backend != Backend::Cpu
+            || !self.job.options.strict_footage
+            || self.frame_times.is_some()
+            || self.deferred()
+            || self.choice()?.renderer != crate::JobRenderer::Cpu
+            || !self.can_hold()
+        {
+            return None;
+        }
+        let hit = cache.get(r, self.job.comp, t)?;
+        log::debug!(target: "effectcraft_export", "Reused CPU preview at tick {}", t.0);
+        Some(hit)
+    }
+
+    /// Keep packed draws in bytes. A preview has already been composited,
+    /// so it takes the ordinary complete-buffer branch of the row consumer.
+    fn packed_with<T>(&self, r: &Renderer, t: Tick, to: Pack, consume: impl FnOnce(&effectcraft_render::ByteRows<'_>) -> Option<T>) -> Result<T, Vec<u8>> {
+        if let Some(hit) = self.preview(r, t) {
+            return Err(hit.packed(to));
+        }
+        r.comp_frame_cpu_packed_with(self.job.comp, t, to, consume)
+    }
+
+    fn packed_region(&self, r: &Renderer, t: Tick, rect: PxRect, to: Pack) -> Vec<u8> {
+        self.preview(r, t).and_then(|hit| hit.packed_region(rect, to)).unwrap_or_else(|| r.comp_region_packed(self.job.comp, t, rect, to))
+    }
+
     /// A frame at `t`, and whether the CPU rendered it because the GPU was lost meanwhile.
-    async fn render_at(&self, t: Tick, on: crate::JobRenderer, reads: Option<&ReadLog>) -> (Image, bool) {
-        let mut r = self.renderer_on(on);
-        r.reads = reads;
+    async fn render_at(&self, r: &Renderer<'_>, t: Tick, clipped: bool) -> (Image, bool) {
+        if !clipped && let Some(hit) = self.preview(r, t) {
+            // Like the normal pass, retire a frame even on an attached but
+            // idle accelerator. The caller records the empty source log.
+            let _end = r.accel.map(effectcraft_render::passes::FrameEnd);
+            return (hit.expanded(), false);
+        }
         // With deferred GPU readbacks (a browser worker) the frame renders in passes.
-        effectcraft_render::passes::comp_frame_noting_gpu_loss(&r, self.job.comp, t).await
+        effectcraft_render::passes::comp_frame_noting_gpu_loss(r, self.job.comp, t).await
     }
 
     /// Whether frames render in passes (an accelerator with deferred readbacks).
@@ -1187,6 +1340,19 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// A bounded preflight hint for an encoder that independently checks
+    /// the final packed pixels. Stop as soon as one sample is uncertain.
+    pub(crate) fn one_movie_picture(&self, frames: u64, budget: std::time::Duration) -> bool {
+        let start = Instant::now();
+        let ready = || self.can_hold() && start.elapsed() < budget;
+        if !(2..=600).contains(&frames) || self.choice().is_none_or(|c| c.renderer != crate::JobRenderer::Cpu) || !ready() {
+            return false;
+        }
+        let Some(comp) = self.comp() else { return false };
+        let Some(key) = self.held_key(comp, 0) else { return false };
+        (1..frames).all(|i| ready() && self.held_key(comp, i) == Some(key)) && ready()
+    }
+
     /// The runs of consecutive frames of `ks` that show one picture, with its key.
     pub fn runs(&self, comp: &Comp, ks: &[u64]) -> Vec<(Option<u64>, Vec<u64>)> {
         use rayon::prelude::*;
@@ -1249,7 +1415,7 @@ impl<'a> Cx<'a> {
             let draw = |k, _| {
                 let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
                 self.drawn_noting(k, renderer, |r| {
-                    r.comp_frame_cpu_packed_with(self.job.comp, t, to, |rows| if self.cpu_sink { T::from_rows(input, rows, size) } else { None })
+                    self.packed_with(r, t, to, |rows| if self.cpu_sink { T::from_rows(input, rows, size) } else { None })
                 })
             };
             let px = self.render_frames(vec![first], draw, |_, px| px.unwrap_or_else(|bytes| T::from_bytes(input, bytes, size))).pop()?;
@@ -1368,13 +1534,13 @@ impl<'a> Cx<'a> {
                 Some(rect) => {
                     let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
                     let t = time(k)?;
-                    Some(logged(k, &|r| Err(r.comp_region_packed(self.job.comp, t, rect, self.pack(comp, channels)))))
+                    Some(logged(k, &|r| Err(self.packed_region(r, t, rect, self.pack(comp, channels)))))
                 }
                 None => Some(match time(k) {
                     Some(t) => {
                         let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
                         logged(k, &|r| {
-                            r.comp_frame_cpu_packed_with(self.job.comp, t, self.pack(comp, channels), |rows| {
+                            self.packed_with(r, t, self.pack(comp, channels), |rows| {
                                 if self.cpu_sink && channels == Channels::Rgb && on == crate::JobRenderer::Cpu {
                                     T::from_rows(input, rows, (w, h))
                                 } else {
@@ -1628,23 +1794,67 @@ impl<'a> Cx<'a> {
         (self.job.accel.is_some() && self.backend() == crate::JobRenderer::Gpu).then(|| self.gpu_inflight())
     }
 
-    /// GPU frames in flight ([`resolve_gpu_frames`]): [`GPU_INFLIGHT_DEFAULT`] until settled,
-    /// which Auto is after the job's first GPU frame.
-    fn gpu_inflight(&self) -> usize {
-        if let Some((n, _)) = &*self.gpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            return *n;
+    // Use the original render canvas even when the encoder sees a tiny crop.
+    // The host shares recent OS readings across jobs. The initial admission
+    // snapshot can be stale by the time an effect-heavy frame arrives.
+    fn shared_estimate(&self) -> Option<FrameMemory> {
+        let canvas = self.job.settings.output_size(self.comp()?);
+        let mut m = self.job.accel?.shared_frame_estimate(canvas)?;
+        let read = self.job.options.recent_free_memory.or(self.job.options.free_memory);
+        let free = read.and_then(|read| read()).unwrap_or(0);
+        m.budget = m.budget.min(m.peak.saturating_add(free / 2));
+        Some(m)
+    }
+
+    fn resolve_gpu_limit(&self) -> Option<GpuLimit> {
+        let env = std::env::var(GPU_INFLIGHT_ENV).ok();
+        if let Some((frames, reason)) = resolve_gpu_frames(env.as_deref(), self.job.options.gpu_frames, None) {
+            return Some(GpuLimit { frames, reason, estimated: false });
         }
-        // Measured outside the lock (the allocator report walks every allocation).
-        let measured = self.gpu_rendered.load(std::sync::atomic::Ordering::Relaxed).then(|| self.job.accel.and_then(|a| a.frame_memory()));
-        let Some((n, why)) = resolve_gpu_frames(std::env::var(GPU_INFLIGHT_ENV).ok().as_deref(), self.job.options.gpu_frames, measured) else {
-            return GPU_INFLIGHT_DEFAULT;
-        };
-        let mut slot = self.gpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        slot.get_or_insert_with(|| {
-            log::info!(target: "effectcraft_export", "{}: {n} GPU frame(s) at once ({why})", self.job.options.label);
-            (n, why)
-        })
-        .0
+        if !self.gpu_rendered.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let measured = self.job.accel.and_then(|a| a.frame_memory());
+        if measured.is_none()
+            && let Some(m) = self.shared_estimate()
+        {
+            // No allocator back-pressure on this path. Limit speculative
+            // recording to one extra frame, even if three appear affordable.
+            let frames = auto_gpu_frames(Some(m)).min(2);
+            let reason = if m.frame == u64::MAX {
+                "Auto: no reliable shared memory estimate".into()
+            } else {
+                let available = m.budget.saturating_sub(m.peak).saturating_sub(m.reserve);
+                format!("Auto: shared memory estimate, {} MiB per frame, {} MiB available after reserves", m.frame >> 20, available >> 20)
+            };
+            return Some(GpuLimit { frames, reason, estimated: true });
+        }
+        resolve_gpu_frames(None, None, Some(measured)).map(|(frames, reason)| GpuLimit { frames, reason, estimated: false })
+    }
+
+    /// Keep settings and allocator measurements stable. Revisit estimates
+    /// between batches so later cuts or host pressure can reduce overlap.
+    fn gpu_inflight(&self) -> usize {
+        let lock = || self.gpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(limit) = &*lock()
+            && !limit.estimated
+        {
+            return limit.frames;
+        }
+        // No GPU, allocator or system query under the render log lock.
+        let Some(limit) = self.resolve_gpu_limit() else { return GPU_INFLIGHT_DEFAULT };
+        let mut slot = lock();
+        if let Some(previous) = &*slot
+            && !previous.estimated
+        {
+            return previous.frames;
+        }
+        let frames = limit.frames;
+        if slot.as_ref().is_none_or(|previous| previous.frames != frames) {
+            log::info!(target: "effectcraft_export", "{}: {frames} GPU frame(s) at once ({})", self.job.options.label, limit.reason);
+        }
+        *slot = Some(limit);
+        frames
     }
 
     /// The GPU and CPU frames-in-flight caps every frame loop shares (#1615).
@@ -1713,7 +1923,7 @@ impl<'a> Cx<'a> {
 
     async fn frame_async_on(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> Image {
         let t0 = Instant::now();
-        let img = self.crop_resize(self.render_sample(comp, i, on).await);
+        let img = self.render_sample(comp, i, on).await.finish(self);
         if let Some(ft) = &self.frame_times {
             ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, t0.elapsed().as_secs_f64()));
         }
@@ -1721,18 +1931,38 @@ impl<'a> Cx<'a> {
     }
 
     /// Keep field weaving and dependency accounting common to both output paths.
-    async fn render_sample(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> Image {
+    async fn render_sample(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> Sample {
+        let (img, clipped) = self.render_region(comp, i, on).await;
+        if clipped {
+            let (w, h) = self.job.settings.output_size(comp);
+            let (w, h) = self.job.output.frame_size(w, h, self.output_scale());
+            Sample::Output(self.resize_cropped(img, w, h))
+        } else {
+            Sample::Full(img)
+        }
+    }
+
+    /// Return the woven source and whether the crop is already applied.
+    /// Ladder outputs must branch here, before the leader's resize.
+    async fn render_region(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> (Image, bool) {
         let gpu = on == crate::JobRenderer::Gpu && self.job.accel.is_some();
         let log = self.kept.get().map(|k| k.log());
+        let mut r = self.renderer_on(on);
+        r.reads = log.as_ref();
+        let region = self.clip_output(&mut r);
+        let draw = |t| self.render_at(&r, t, region.is_some());
         let (img, lost) = match self.job.settings.sample(comp, i) {
-            FrameSample::Progressive(t) => self.render_at(t, on, log.as_ref()).await,
+            FrameSample::Progressive(t) => draw(t).await,
             FrameSample::Fields { first, second, upper_first } => {
-                let (a, lost) = self.render_at(first, on, log.as_ref()).await;
+                let (a, lost) = draw(first).await;
                 if second == first {
                     (a, lost)
                 } else {
-                    let (b, lost_b) = self.render_at(second, on, log.as_ref()).await;
-                    (interleave(a, &b, upper_first), lost || lost_b)
+                    let (b, lost_b) = draw(second).await;
+                    // Preserve the source row's field even when the first
+                    // retained row is the second field's local row zero.
+                    let odd_top = region.is_some_and(|rect| !rect.y0.is_multiple_of(2));
+                    (interleave(a, &b, upper_first ^ odd_top), lost || lost_b)
                 }
             }
         };
@@ -1746,7 +1976,7 @@ impl<'a> Cx<'a> {
         if lost && chose_gpu {
             self.gpu_fallback_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        img
+        (img, region.is_some())
     }
 
     /// Output frame `i` was drawn from the files of `log`.
@@ -1819,12 +2049,16 @@ impl<'a> Cx<'a> {
     fn start_yuv420(&self, comp: &Comp, i: u64, size: (u32, u32), source: PlaneSource, on: crate::JobRenderer) -> Option<PendingPicture<'_>> {
         let FrameSample::Progressive(t) = self.job.settings.sample(comp, i) else { return None };
         if !self.takes_planes(comp, size) {
-            // Never retry at the unscaled planar dimensions. A declined lease
-            // must go through frame_on, including the CPU output-module filter.
+            // Retry only at the requested output size. A transient slot can
+            // keep the filter on the device even when both leases are pinned.
             let resize = self.surface_resize(comp, size, source)?;
             let PlaneSource::Surface(format) = source else { return None };
             let r = self.renderer_on(on);
-            return r.active_accel()?.comp_frame_resized_surface(&r, self.job.comp, t, comp.background, format, resize).map(PendingPicture::Mapped);
+            let accel = r.active_accel()?;
+            if let Some(surface) = accel.comp_frame_resized_surface(&r, self.job.comp, t, comp.background, format, resize) {
+                return Some(PendingPicture::Mapped(surface));
+            }
+            return accel.comp_frame_resized_surface_copy(&r, self.job.comp, t, comp.background, format, resize).map(PendingPicture::SurfaceCopy);
         }
         let r = self.renderer_on(on);
         let accel = r.active_accel()?;
@@ -1861,6 +2095,14 @@ impl<'a> Cx<'a> {
             PendingPicture::Planar(pending) => {
                 let p = pending.finish().filter(|p| p.fits(w, h) && source.accepts(p))?;
                 Pixels::Yuv420(source.output(), p)
+            }
+            PendingPicture::SurfaceCopy(pending) => {
+                let PlaneSource::Surface(format) = source else { return None };
+                let bytes = pending.finish()?;
+                if !valid_surface_bytes(&bytes, format, (w, h)) {
+                    return None;
+                }
+                Pixels::Surface(format, bytes)
             }
             PendingPicture::Mapped(pending) => {
                 let PlaneSource::Surface(format) = source else { return None };
@@ -1993,11 +2235,19 @@ impl<'a> Cx<'a> {
 
     /// Pending packed frames and simultaneous compositor recordings. Reserve space for
     /// cache growth and all pairs, even if the allocator sampled a peak between packs.
-    /// Without an allocator report use at most double buffering.
+    /// Without a report or opt-in estimate use at most double buffering.
     fn plane_window(&self, (w, h): (u32, u32), to: Yuv420) -> (usize, usize) {
         let Some(accel) = self.job.accel else { return (1, 1) };
         let caps = self.inflight();
         let memory = accel.frame_memory();
+        if memory.is_none()
+            && let Some(estimate) = self.shared_estimate()
+        {
+            if !self.gpu_rendered.load(std::sync::atomic::Ordering::Relaxed) {
+                return (1, 1);
+            }
+            return estimated_plane_window(estimate, caps, |room| accel.yuv420_slots(w, h, to, room));
+        }
         let room = memory.map_or(u64::MAX, |m| if m.frame >= m.budget { 0 } else { m.budget.saturating_sub(m.peak).saturating_sub(m.reserve) });
         let max = if memory.is_some() { GPU_INFLIGHT_MAX } else { 2 };
         let depth = accel.yuv420_slots(w, h, to, room).min(max).min(caps.cpu.unwrap_or(max)).max(1);
@@ -2187,13 +2437,22 @@ impl<'a> Cx<'a> {
         (self.can_hold()
             && self.job.options.strict_footage
             && self.frame_times.is_none()
+            && !self.deferred()
             && self.choice()?.renderer == crate::JobRenderer::Cpu
             && std::ptr::eq(comp, self.comp()?)
-            && (w, h) == (comp.width, comp.height)
+            && (w, h) == crate::output_size(comp, self.settings, self.output)
             && channels == Channels::Rgb
             && !to.dither
             && matches!(to.codes, Codes420::Eight | Codes420::EightMean))
         .then_some(to)
+    }
+
+    /// The mux may have consumed the original log. Require the saved copy
+    /// to show the resized reference has no external or untracked inputs.
+    fn exact_reads(&self, files: Option<&ReadFiles>) -> bool {
+        !self.output.resize.enabled
+            || self.kept.get().is_none()
+            || files.is_some_and(|f| f.is_complete() && f.is_empty() && !f.is_partial() && !f.is_unkeyed())
     }
 
     /// `draw` with the CPU `renderer`, noting what frame `k` was drawn from in a job that keeps
@@ -2214,6 +2473,14 @@ impl<'a> Cx<'a> {
         carried.into_iter().chain(drawn.iter().map(|&k| self.kept.get()?.files(k))).collect()
     }
 
+    fn exact_slot_files(&self, carried: Option<Option<ReadFiles>>, drawn: &[u64]) -> Option<Vec<Option<ReadFiles>>> {
+        let files = self.slot_files(carried, drawn);
+        if self.output.resize.enabled && !files.iter().all(|f| self.exact_reads(f.as_ref())) {
+            return None;
+        }
+        Some(files)
+    }
+
     /// A frame that shows a slot's picture was drawn from the slot's files. Where those are not
     /// known the frame has no record, and what is encoded from it is not kept for a later export.
     fn note_slots(&self, ks: &[u64], slots: &[usize], files: &[Option<ReadFiles>]) {
@@ -2230,7 +2497,7 @@ impl<'a> Cx<'a> {
     /// will patch the resulting planes. Return ordinary RGBA on refusal
     /// so the caller retains its usual conversion scheduling.
     fn reference_420(&self, renderer: &Renderer<'_>, comp: &Comp, t: Tick, to: Yuv420) -> Result<Frame420, Vec<u8>> {
-        renderer.comp_frame_cpu_packed_with(self.job.comp, t, Pack::Over(comp.background), |rows| {
+        self.packed_with(renderer, t, Pack::Over(comp.background), |rows| {
             if !self.cpu_sink {
                 return None;
             }
@@ -2241,31 +2508,42 @@ impl<'a> Cx<'a> {
         })
     }
 
-    /// Draw whole references through the same packed CPU path as shared().
-    /// Only the previous completed movie tail can occupy slot zero without a draw.
-    fn exact_movie(&self, comp: &Comp, ks: &[u64], held: &Held<Pixels>, to: Yuv420) -> Option<Vec<Arc<Pixels>>> {
-        let (&first, &frame) = ks.first().zip(ks.last())?;
+    /// Native references keep the same packed CPU path as shared().
+    fn native_references(&self, comp: &Comp, ks: Vec<u64>, to: Yuv420) -> Option<Vec<Pixels>> {
         let (w, h) = (comp.width, comp.height);
         let renderer = self.part_renderer(comp, w, h)?;
+        let draw = |k, _| {
+            let FrameSample::Progressive(t) = self.job.settings.sample(comp, k) else { return None };
+            let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
+            Some(self.drawn_noting(k, &renderer, |r| self.reference_420(r, comp, t, to)))
+        };
+        self.render_frames(ks, draw, |_, picture| {
+            let planes = picture?.unwrap_or_else(|rgba| to.convert(&rgba, w as usize, h as usize));
+            Some(Pixels::Yuv420(to, planes))
+        })
+        .into_iter()
+        .collect()
+    }
+
+    /// Only the previous completed movie tail can occupy slot zero without a draw.
+    async fn exact_movie(&self, comp: &Comp, ks: &[u64], held: &Held<Pixels>, to: Yuv420) -> Option<Vec<Arc<Pixels>>> {
+        let (&first, &frame) = ks.first().zip(ks.last())?;
+        let (w, h) = crate::output_size(comp, self.settings, self.output);
         let carry = {
             let last = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             last.as_ref()
                 .filter(|b| b.proof == Some(Proof::Whole(self.number)) && b.frame.checked_add(1) == Some(first))
+                .filter(|b| self.exact_reads(b.files.as_ref()))
                 .filter(|b| matches!(b.picture.as_ref(), Pixels::Yuv420(mode, Frame420::Bits8(p)) if *mode == to && p.fits(w, h)))
                 .map(|b| (b.frame, Arc::clone(&b.picture), b.files.clone()))
         };
-        let batch = crate::cert::ExactBatch::for_pass(self, carry.as_ref().map(|c| c.0), ks)?;
+        let batch = self.timed(Stage::Render, || crate::cert::ExactBatch::for_pass(self, carry.as_ref().map(|c| c.0), ks))?;
         // Keep partial redraws for moving batches. A cold singleton can seed
         // the next window even under a one-frame admission cap.
         if (batch.draw.len() == ks.len() && (ks.len() > 1 || carry.is_some())) || !self.can_hold() {
             return None;
         }
         self.caches.of(crate::JobRenderer::Cpu).next_batch();
-        let draw = |k, _| {
-            let FrameSample::Progressive(t) = self.job.settings.sample(comp, k) else { return None };
-            let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
-            Some(self.drawn_noting(k, &renderer, |r| self.reference_420(r, comp, t, to)))
-        };
         let drawn = batch.draw.clone();
         let mut pictures = Vec::with_capacity(batch.draw.len() + usize::from(carry.is_some()));
         let mut carried = None;
@@ -2273,18 +2551,26 @@ impl<'a> Cx<'a> {
             pictures.push(picture);
             carried = Some(files);
         }
-        let made = self.render_frames(batch.draw, draw, |_, picture| {
-            let planes = picture?.unwrap_or_else(|rgba| to.convert(&rgba, w as usize, h as usize));
-            planes.fits(w, h).then(|| Arc::new(Pixels::Yuv420(to, planes)))
-        });
+        let made = if batch.draw.is_empty() {
+            Vec::new()
+        } else if self.output.resize.enabled {
+            // Render, resize and pad each distinct canvas exactly as the full
+            // CPU job would. Retain only the resulting coded planes.
+            self.draw_gop(comp, batch.draw, (Channels::Rgb, w, h), Input::Yuv420(to), false).await
+        } else {
+            self.timed(Stage::Render, || self.native_references(comp, batch.draw, to))?
+        };
         for picture in made {
-            pictures.push(picture?);
+            if !matches!(&picture, Pixels::Yuv420(mode, Frame420::Bits8(p)) if *mode == to && p.fits(w, h)) {
+                return None;
+            }
+            pictures.push(Arc::new(picture));
         }
         if !self.can_hold() {
             return None;
         }
         let out = batch.slots.iter().map(|&i| pictures.get(i).cloned()).collect::<Option<Vec<_>>>()?;
-        let files = self.slot_files(carried, &drawn);
+        let files = self.exact_slot_files(carried, &drawn)?;
         self.note_slots(ks, &batch.slots, &files);
         let files = batch.slots.last().and_then(|&slot| files.get(slot).cloned().flatten());
         let last = Last { frame, proof: Some(Proof::Whole(self.number)), key: None, picture: Arc::clone(out.last()?), files };
@@ -2297,16 +2583,17 @@ impl<'a> Cx<'a> {
     async fn exact_gop(&self, comp: &Comp, ks: &[u64], to: Yuv420) -> Option<Vec<Pixels>> {
         use crate::cert::ExactBatch;
 
-        if to.codes == Codes420::Eight
+        if !self.output.resize.enabled
+            && to.codes == Codes420::Eight
             && let Some(movers) = self
                 .card_movers
                 .get_or_init(|| if crate::switch::Exact::CardHolds.on() { self.timed(Stage::Render, || crate::cert::card_movers(self.job)) } else { None })
         {
             return self.timed(Stage::Render, || self.card_frames(comp, ks, to, movers));
         }
-        let (w, h) = (comp.width, comp.height);
+        let (w, h) = crate::output_size(comp, self.settings, self.output);
         let slot = || self.retained_gop_picture.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let carry = slot().take().filter(|c| c.to == to && c.picture.fits(w, h));
+        let carry = slot().take().filter(|c| c.to == to && c.picture.fits(w, h) && self.exact_reads(c.files.as_ref()));
         let previous = carry.as_ref().map(|c| c.index);
         let batch = self.timed(Stage::Render, || ExactBatch::for_pass(self, previous, ks))?;
         // A repeated pose in this pass is a useful seed. For a pass with just
@@ -2333,14 +2620,11 @@ impl<'a> Cx<'a> {
         if (!hit && seed.is_none()) || !self.can_hold() {
             return None;
         }
-        let input = Input::Yuv420(to);
         let drawn = batch.draw.clone();
         let pictures = if batch.draw.is_empty() {
             Vec::new()
-        } else if self.use_cpu_sink(Channels::Rgb, input) {
-            self.cpu_sink_frames(comp, batch.draw, (w, h), input)
         } else {
-            self.frames(comp, batch.draw, |_, img| input.pack(self, comp, &img, Channels::Rgb, w, h)).await
+            self.draw_gop(comp, batch.draw, (Channels::Rgb, w, h), Input::Yuv420(to), false).await
         };
         if !self.can_hold() {
             return None;
@@ -2357,7 +2641,7 @@ impl<'a> Cx<'a> {
             planes.push(Arc::new(frame));
         }
         let out = batch.slots.iter().map(|&i| planes.get(i).cloned().map(Pixels::Held420)).collect::<Option<Vec<_>>>()?;
-        let files = self.slot_files(carry.as_ref().map(|c| c.files.clone()), &drawn);
+        let files = self.exact_slot_files(carry.as_ref().map(|c| c.files.clone()), &drawn)?;
         self.note_slots(ks, &batch.slots, &files);
         if hit {
             let reused = batch.slots.iter().filter(|&&s| s == 0).count();
@@ -2392,7 +2676,7 @@ impl<'a> Cx<'a> {
     /// GOP requests can bypass shared(), including sparse and reordered
     /// passes. Preserve the same read log and accelerator frame lifetime
     /// as render_sample. A decline returns the already rendered float image.
-    fn cpu_sink_sample(&self, comp: &Comp, k: u64, on: crate::JobRenderer, size: (u32, u32), input: Input) -> Result<Pixels, Image> {
+    fn cpu_sink_sample(&self, comp: &Comp, k: u64, on: crate::JobRenderer, size: (u32, u32), input: Input) -> Result<Pixels, Sample> {
         let (w, h) = size;
         if on == crate::JobRenderer::Cpu
             && matches!(input, Input::Yuv420(Yuv420 { codes: Codes420::Eight | Codes420::Ten, dither: false }))
@@ -2403,8 +2687,11 @@ impl<'a> Cx<'a> {
         {
             let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
             return self.drawn_noting(k, &renderer, |r| {
+                if let Some(hit) = self.preview(r, t) {
+                    return Ok(Pixels::from_bytes(input, hit.packed(Pack::Over(comp.background)), size));
+                }
                 r.comp_frame_cpu_over_with(self.job.comp, t, comp.background, |rows| Pixels::from_rows(input, rows, size))
-            });
+            }).map_err(Sample::Full);
         }
         Err(effectcraft_render::passes::block_on(self.render_sample(comp, k, on)))
     }
@@ -2421,27 +2708,21 @@ impl<'a> Cx<'a> {
             (w, h),
         );
         let draw = |k, on| {
-            let img = match self.cpu_sink_sample(comp, k, on, (w, h), input) {
+            let sample = match self.cpu_sink_sample(comp, k, on, (w, h), input) {
                 Ok(pixels) => return pixels,
-                Err(img) => img,
+                Err(sample) => sample,
             };
-            if let Some(pixels) = program.as_ref().and_then(|p| p.run(&img, comp.background)) {
-                return pixels;
-            }
-            if let Input::Main10 { share_with_gop } = input
-                && let Some(p) = crate::deep::sink::main10(&img, comp.background, self.job.output, self.output_scale(), (w, h))
-            {
-                return if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) };
-            }
-            let img = self.crop_resize(img);
-            if let Input::Yuv420(to) = input
-                && (img.width, img.height) == (w, h)
-            {
-                let from_float = Yuv420 { dither: self.project.settings.bit_depth != BitDepth::Bpc8, ..to };
-                if let Some(p) = from_float.over_pairs(&img, comp.background) {
-                    return Pixels::Yuv420(to, p);
+            if let Sample::Full(img) = &sample {
+                if let Some(pixels) = program.as_ref().and_then(|p| p.run(img, comp.background)) {
+                    return pixels;
+                }
+                if let Input::Main10 { share_with_gop } = input
+                    && let Some(p) = crate::deep::sink::main10(img, comp.background, self.job.output, self.output_scale(), (w, h))
+                {
+                    return if share_with_gop { Pixels::Hevc10(Arc::new(p)) } else { Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(p)) };
                 }
             }
+            let img = sample.finish(self);
             input.pack(self, comp, &img, Channels::Rgb, w, h)
         };
         self.timed(Stage::Render, || {
@@ -2649,6 +2930,7 @@ impl<'a> Cx<'a> {
             (Input::Surface { .. }, Input::Yuv420(to), BitDepth::Bpc8) if to.codes == Codes420::Eight => Input::ByteSurface(crate::encode::ByteSurface::Nv12),
             _ => input,
         };
+        let exact = if self.exact_holds { self.exact_input(comp, (channels, w, h), input) } else { None };
         // The generic partial-draw fallback also consumes this tail. Never
         // let it patch or carry a certified reference from another conversion.
         if self.exact_holds || held.certify {
@@ -2662,14 +2944,18 @@ impl<'a> Cx<'a> {
                     (Input::Rgba8, Pixels::Rgba(_)) => true,
                     _ => false,
                 };
-                if job != self.number || channels != Channels::Rgb || (w, h) != (comp.width, comp.height) || !compatible {
+                if job != self.number
+                    || channels != Channels::Rgb
+                    || (w, h) != crate::output_size(comp, self.settings, self.output)
+                    || !compatible
+                    || (self.output.resize.enabled && (exact.is_none() || !self.exact_reads(b.files.as_ref())))
+                {
                     *last = None;
                 }
             }
         }
-        if self.exact_holds
-            && let Some(to) = self.exact_input(comp, (channels, w, h), input)
-            && let Some(out) = self.timed(Stage::Render, || self.exact_movie(comp, &ks, held, to))
+        if let Some(to) = exact
+            && let Some(out) = self.exact_movie(comp, &ks, held, to).await
         {
             return out;
         }
@@ -2696,8 +2982,8 @@ impl<'a> Cx<'a> {
     /// resize. Their admission excludes accelerators and per-frame logging.
     pub(crate) fn ladder_source(&self, comp: &Comp, i: u64) -> Option<Image> {
         self.timed(Stage::Render, || {
-            let render = |k, on| effectcraft_render::passes::block_on(self.render_sample(comp, k, on));
-            self.render_frames(vec![i], render, |_, img| self.crop_output(img, self.output_scale())).pop()
+            let render = |k, on| effectcraft_render::passes::block_on(self.render_region(comp, k, on));
+            self.render_frames(vec![i], render, |_, (img, clipped)| if clipped { img } else { self.crop_output(img, self.output_scale()) }).pop()
         })
     }
 
@@ -2775,6 +3061,10 @@ impl<'a> Cx<'a> {
         if policy != out::Policy::Shared {
             // Only the old file is certain here: the new size is an estimate.
             self.written().ensure_room(path, 0)?;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if policy == out::Policy::Strict && self.output.format.is_movie() {
+            return self.written().movie(path, self.output.format == OutputFormat::Uncompressed);
         }
         self.written().stream(path, policy)
     }
@@ -2969,7 +3259,7 @@ impl<'a> Cx<'a> {
             ));
         }
         if self.backend() == crate::JobRenderer::Gpu
-            && let Some((n, why)) = &*self.gpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            && let Some(GpuLimit { frames: n, reason: why, .. }) = &*self.gpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         {
             s.push_str(&format!("GPU frames rendered at once: {n} ({why})\n"));
         }
@@ -4090,7 +4380,6 @@ mod tests {
     #[test]
     fn packed_frames_overlap_in_order_and_shrink_to_one_under_pressure() {
         use effectcraft_project::render_queue::RenderSettings;
-        use effectcraft_render::FrameMemory;
         use effectcraft_time::FrameRate;
         struct Maps {
             busy: AtomicUsize,
@@ -4149,7 +4438,20 @@ mod tests {
                 assert_eq!(resize.quality, ResizeQuality::High);
                 let size = resize.size;
                 let bytes = (size.0 * size.1 * 3 / 2) as usize;
-                (k != 7).then(|| Pending420::new(move || Some(effectcraft_render::SurfaceLease { format, size, storage: Box::new(vec![k; bytes]) })))
+                (k != 7 && k != 9).then(|| Pending420::new(move || Some(effectcraft_render::SurfaceLease { format, size, storage: Box::new(vec![k; bytes]) })))
+            }
+            fn comp_frame_resized_surface_copy(
+                &self,
+                _: &Renderer,
+                _: effectcraft_project::ItemId,
+                t: Tick,
+                _: [f32; 3],
+                _: SurfaceFormat,
+                resize: SurfaceResize,
+            ) -> Option<Pending420<'_, Vec<u8>>> {
+                let k = FrameRate::FPS_25.frame_at(t) as u8;
+                let len = (resize.size.0 * resize.size.1 * 3 / 2) as usize;
+                (k == 9).then(|| Pending420::new(move || Some(vec![k; len])))
             }
             fn supports_effect(&self, _: &str) -> bool {
                 false
@@ -4269,6 +4571,13 @@ mod tests {
         })
         .unwrap();
         assert_eq!(sent, [6, 7, 8]);
+        cx.send_planes(comp, &[9], &Held::new(), (8, 4), input, |k, px| {
+            let Pixels::Surface(f, bytes) = px.as_ref() else { panic!("lost resized copy") };
+            assert_eq!(*f, format);
+            assert_eq!(bytes.as_slice(), &[k as u8; 8 * 4 * 3 / 2]);
+            true
+        })
+        .unwrap();
     }
 
     /// An accelerator whose planes come back converted to 4:2:0 after a short wait (the GPU).
@@ -4710,7 +5019,6 @@ mod tests {
     #[test]
     fn auto_gpu_frames_follow_the_memory_budget() {
         // #3335: Auto renders as many GPU frames at once as the budget has room for, 1 to 3.
-        use effectcraft_render::FrameMemory;
         const GIB: u64 = 1 << 30;
         let m = |budget: u64, peak: u64, frame: u64, reserve: u64| Some(FrameMemory { budget, peak, frame, reserve });
         // Unknown memory (no allocator report, no budget): one frame.
@@ -4734,7 +5042,6 @@ mod tests {
 
     #[test]
     fn gpu_frames_come_from_the_environment_the_setting_or_auto() {
-        use effectcraft_render::FrameMemory;
         let ample = Some(Some(FrameMemory { budget: 3 << 30, peak: 1 << 29, frame: 1 << 28, reserve: 1 << 28 }));
         let n = |env, pref, measured| resolve_gpu_frames(env, pref, measured).map(|(n, _)| n);
         // Auto: unsettled until a GPU frame rendered, then measured.
@@ -4772,6 +5079,81 @@ mod tests {
         fn frame_memory(&self) -> Option<effectcraft_render::FrameMemory> {
             Some(self.0)
         }
+    }
+
+    #[test]
+    fn shared_memory_after_warmup_prices_the_uncropped_frame_and_all_pending_pairs() {
+        use effectcraft_project::render_queue::RenderSettings;
+        if overridden(&[GPU_INFLIGHT_ENV, CPU_INFLIGHT_ENV, RENDERER_ENV]) {
+            return;
+        }
+        struct Shared;
+        impl effectcraft_render::Accelerator for Shared {
+            fn name(&self) -> String {
+                "shared".into()
+            }
+            fn comp_frame(&self, _: &Renderer, _: effectcraft_project::ItemId, _: Tick) -> Option<Image> {
+                Some(Image::filled(65, 37, [0.0; 4]))
+            }
+            fn supports_effect(&self, _: &str) -> bool {
+                false
+            }
+            fn effects(&self, _: &[effectcraft_render::FxStep], _: &effectcraft_effects::Buf, _: Option<f32>) -> Option<effectcraft_effects::Buf> {
+                None
+            }
+            fn shared_frame_estimate(&self, canvas: (u32, u32)) -> Option<FrameMemory> {
+                assert_eq!(canvas, (65, 37));
+                Some(FrameMemory { budget: 2048, peak: 256, frame: 256, reserve: 128 })
+            }
+            fn yuv420_slots(&self, w: u32, h: u32, _: Yuv420, room: u64) -> usize {
+                assert_eq!((w, h), (16, 8));
+                (room / 64).min(3) as usize
+            }
+        }
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = true;
+        let comp = Comp::new(65, 37, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let mut output = OutputModule::for_format(OutputFormat::H264);
+        output.crop.enabled = true;
+        output.crop.right = 49;
+        output.crop.bottom = 29;
+        let free = AtomicUsize::new(4096);
+        let read = || Some(free.load(Ordering::Relaxed) as u64).filter(|&n| n != 0);
+        let renderer = Mutex::new(Some(Backend::Gpu));
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: Some(&Shared),
+            comp: cid,
+            settings: &RenderSettings::default(),
+            output: &output,
+            path: "/h/f.mp4",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { renderer: Some(&renderer), recent_free_memory: Some(&read), ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let size = output.output_size(comp, job.settings);
+        let window = || cx.plane_window(size, Yuv420::default());
+        assert_eq!(cx.gpu_cap(), Some(1));
+        assert_eq!(window(), (1, 1));
+        cx.frame_on(comp, 0, crate::JobRenderer::Gpu);
+        assert!(cx.gpu_cap().unwrap() > 1);
+        assert!(window().1 > 1);
+        // Half the free memory covers cache growth, one extra frame and two pairs.
+        let pair_room = 2 * (128 + 256 + 2 * 64);
+        free.store(pair_room, Ordering::Relaxed);
+        assert_eq!(window(), (2, 1));
+        free.store(pair_room - 1, Ordering::Relaxed);
+        assert_eq!(window(), (1, 1));
+        free.store(0, Ordering::Relaxed);
+        assert_eq!(cx.gpu_cap(), Some(1), "lost host telemetry");
+        assert_eq!(window(), (1, 1));
+        free.store(4096, Ordering::Relaxed);
+        assert!(window().1 > 1, "the next batch can recover");
     }
 
     #[test]
@@ -4867,7 +5249,7 @@ mod tests {
                     let Ok(Pixels::Yuv420(_, actual)) = picture else { panic!("expected direct byte rows") };
                     assert_eq!(actual, to.over(&image, comp.background));
                 } else {
-                    assert!(matches!(picture, Err(original) if original == image));
+                    assert!(matches!(picture, Err(Sample::Full(original)) if original == image));
                 }
             }
         }
@@ -5256,6 +5638,11 @@ mod tests {
             cx
         };
         let cx = settled(crate::JobRenderer::Cpu);
+        // The first and last keys agree across this pulse. Preflight must
+        // also inspect the intervening frames before offering a movie hold.
+        assert!(cx.one_movie_picture(4, std::time::Duration::MAX));
+        assert!(!cx.one_movie_picture(7, std::time::Duration::MAX));
+        assert!(!cx.one_movie_picture(4, std::time::Duration::ZERO));
         let comp = cx.comp().unwrap();
         let size = (Channels::Rgb, comp.width, comp.height);
         let to = Yuv420::default();
@@ -5282,6 +5669,154 @@ mod tests {
         let gpu = settled(crate::JobRenderer::Gpu);
         assert!(crate::cert::ExactBatch::for_pass(&gpu, None, &[2, 3]).is_none(), "a GPU picture is not a CPU one");
         assert!(crate::cert::ExactBatch::for_splice(&cx, &[2, 3]).is_none(), "replayed packets have no records");
+    }
+
+    #[test]
+    fn resized_exact_poses_share_only_the_delivered_planes_and_carry_their_reads() {
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::{RenderSettings, Resize};
+        use effectcraft_project::{ItemKind, Keyframe, LayerSource, Solid, Value, build};
+        use effectcraft_render::{NoFootage, disk_cache::DiskCache, passes::block_on};
+        use effectcraft_time::FrameRate;
+
+        let rate = FrameRate::FPS_25;
+        let mut project = Project::default();
+        let mut comp = Comp::new(32, 16, rate, rate.tick_of(25));
+        let solid = Solid { width: 12, height: 8, color: [1.0, 0.1, 0.0], pixel_aspect: 1.0 };
+        let item = project.add_item("Red", Label::Red, None, ItemKind::Solid(solid));
+        let mut layer = build::layer(&mut project, &comp, "Red", LayerSource::Solid { item }, (12, 8), None);
+        layer.props.prop_mut("transform/opacity").unwrap().keys =
+            [(3, 100.0), (4, 0.0), (5, 100.0)].into_iter().map(|(k, v)| Keyframe::new(rate.tick_of(k), Value::Scalar(v))).collect();
+        comp.layers.push(layer);
+        let id = project.add_item("Card", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::open(dir.path(), 1 << 20).unwrap();
+        for (width, height, quality) in [(18, 10, ResizeQuality::Low), (45, 23, ResizeQuality::High)] {
+            let mut output = OutputModule::for_format(OutputFormat::H264);
+            output.resize = Resize { enabled: true, width, height, quality, lock_aspect: false };
+            let job = Job {
+                project: &project,
+                comp: id,
+                settings: &RenderSettings::default(),
+                output: &output,
+                path: "resized.mp4",
+                expr: None,
+                footage: &NoFootage,
+                accel: Some(&NoAccel),
+                nested_switches: true,
+                sink: None,
+                options: crate::JobOptions { strict_footage: true, kept: Some(cache.as_ref()), ..Default::default() },
+            };
+            let mut cx = Cx::new(&job);
+            cx.exact_holds = true;
+            cx.cpu_sink = quality == ResizeQuality::Low;
+            cx.sparse_tiles = false;
+            *cx.choice.get_mut().unwrap() = None;
+            assert!(crate::cert::ExactBatch::for_pass(&cx, None, &[2, 3]).is_none());
+            cx.decide(Choice { renderer: crate::JobRenderer::Gpu, gpu_ms: None, cpu_ms: None, why: "test" });
+            assert!(crate::cert::ExactBatch::for_pass(&cx, None, &[2, 3]).is_none());
+            *cx.choice.get_mut().unwrap() = None;
+            cx.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: None, cpu_ms: None, why: "test" });
+            cx.frame_times = Some(Mutex::default());
+            assert!(crate::cert::ExactBatch::for_pass(&cx, None, &[2, 3]).is_none());
+            cx.frame_times = None;
+            let comp = cx.comp().unwrap();
+            let (w, h) = output.output_size(comp, job.settings);
+            let size = (Channels::Rgb, w, h);
+            let input = Input::Yuv420(Yuv420::default());
+            assert!(cx.exact_input(comp, (Channels::Rgb, h, w), input).is_none());
+            let kept = cx.kept.get().unwrap();
+            let held = Held::new();
+            let serial = |ks| block_on(cx.movie_frames(comp, ks, &held, size, input));
+            let first = serial(vec![2]);
+            let since = kept.files(2).unwrap().since();
+            kept.forget(2);
+            let window = serial(vec![3, 4, 5]);
+            assert!(Arc::ptr_eq(&first[0], &window[0]) && Arc::ptr_eq(&window[0], &window[2]));
+            assert_ne!(window[0].planes(8, w, h).unwrap(), window[1].planes(8, w, h).unwrap());
+            assert_eq!(kept.files(3).unwrap().since(), since);
+            held.last.lock().unwrap().as_mut().unwrap().files.as_mut().unwrap().mark_unkeyed();
+            let next = serial(vec![6]);
+            assert!(!Arc::ptr_eq(&next[0], &window[2]));
+            assert!(kept.self_contained(6));
+            let pass = |ks| block_on(cx.gop_frames(comp, ks, size, input, false));
+            let sparse = pass(vec![16, 4, 8]);
+            kept.forget(8);
+            let later = pass(vec![12]);
+            let [Pixels::Held420(a), Pixels::Held420(pulse), Pixels::Held420(b)] = sparse.as_slice() else { panic!("unshared sparse poses") };
+            let [Pixels::Held420(c)] = later.as_slice() else { panic!("missing cross-pass picture") };
+            assert!(Arc::ptr_eq(a, b) && Arc::ptr_eq(b, c));
+            assert_ne!(a, pulse);
+            assert!(kept.self_contained(12));
+            let mut full = cx.renderer();
+            full.cache = None;
+            for (k, px) in (3..=5).zip(window.iter().map(Arc::as_ref)).chain([16, 4, 8].into_iter().zip(&sparse)) {
+                let image = cx.crop_resize(full.comp_frame_cpu(id, rate.tick_of(k)));
+                let expected = input.pack(&cx, comp, &image, Channels::Rgb, w, h);
+                assert_eq!(px.planes(8, w, h).unwrap(), expected.planes(8, w, h).unwrap());
+            }
+            kept.forget(12);
+            cx.retained_gop_picture.lock().unwrap().as_mut().unwrap().files = None;
+            let redrawn = pass(vec![13]);
+            assert!(!matches!(redrawn.as_slice(), [Pixels::Held420(p)] if Arc::ptr_eq(p, c)));
+            assert!(kept.self_contained(13));
+        }
+    }
+
+    #[test]
+    fn resident_preview_supplies_float_and_packed_draws_until_eviction() {
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_project::{ItemKind, LayerSource, Solid, build};
+        use effectcraft_render::{NoFootage, disk_cache::DiskCache, passes::block_on};
+        use effectcraft_time::FrameRate;
+
+        let mut project = Project::default();
+        project.settings.gpu_acceleration = false;
+        let mut comp = Comp::new(33, 19, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let solid = Solid { color: [0.1, 0.7, 0.3], width: 13, height: 9, pixel_aspect: 1.0 };
+        let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+        let layer = build::layer(&mut project, &comp, "Solid", LayerSource::Solid { item }, (13, 9), None);
+        comp.layers.push(layer);
+        let id = project.add_item("Comp", Label::Red, None, ItemKind::Comp(comp.into()));
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::open(dir.path(), 1 << 20).unwrap();
+        let job = Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::PngSequence),
+            path: "preview_[#####].png",
+            expr: None,
+            footage: &NoFootage,
+            accel: Some(&NoAccel),
+            nested_switches: true,
+            sink: None,
+            options: crate::JobOptions { strict_footage: true, kept: Some(&disk), ..Default::default() },
+        };
+        let previews = PreviewCache::default();
+        let reads = ReadLog::new();
+        let mut r = Renderer::new(&project, &NoFootage, RenderOpts { backend: Backend::Auto, guides: true, ..Default::default() });
+        r.reads = Some(&reads);
+        r.accel = job.accel;
+        let live = previews.render(&r, id, Tick::ZERO, |img| Arc::new(img.packed(Pack::Premultiplied)), Vec::as_slice).unwrap();
+        let mut cx = Cx::new(&job);
+        cx.previews = Some(&previews);
+        let comp = cx.comp().unwrap();
+        let expected = r.comp_frame(id, Tick::ZERO);
+        let stats = || cx.caches.of(crate::JobRenderer::Cpu).stats();
+        let before = stats();
+        assert_eq!(cx.frame(comp, 0).data, expected.data);
+        let held = Held::<Vec<u8>>::new();
+        let size = (Channels::Rgba, comp.width, comp.height);
+        let packed = block_on(cx.shared(comp, vec![0], &held, size, (), async |_| Vec::new()));
+        assert_eq!(packed[0].as_ref(), &expected.packed(cx.pack(comp, Channels::Rgba)));
+        assert_eq!(stats(), before, "neither path drew a layer");
+        let files = cx.kept.get().unwrap().files(0).unwrap();
+        assert!(files.is_empty() && files.is_complete() && files.since().is_some());
+        drop(live);
+        assert_eq!(cx.frame(comp, 0).data, expected.data);
+        assert!(stats().misses > before.misses, "a cold frame renders normally");
     }
 
     #[test]
