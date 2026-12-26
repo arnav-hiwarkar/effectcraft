@@ -268,6 +268,27 @@ impl Canvas {
         self.px.as_deref_mut()
     }
 
+    /// Is every pixel (of `part`, when only that is drawn) opaque?
+    pub fn is_opaque(&mut self, part: Option<PxRect>) -> bool {
+        // A retained tile is not evidence for the full picture, and its
+        // backing stride can differ from the canvas width.
+        if self.window.is_some() {
+            return false;
+        }
+        self.draw_waiting(None);
+        let (w, h) = (self.width, self.height);
+        let r = part.unwrap_or(PxRect { x0: 0, y0: 0, x1: w, y1: h }).clamp_to(w, h);
+        if r.x0 >= r.x1 || r.y0 >= r.y1 {
+            return false;
+        }
+        let stride = w as usize;
+        let (rows, cols) = (r.y0 as usize * stride..r.y1 as usize * stride, r.x0 as usize..r.x1 as usize);
+        if let Some(px) = &self.px {
+            return px[rows].par_chunks(stride).all(|row| row[cols.clone()].iter().all(|p| p[3] == u8::MAX));
+        }
+        self.img.as_ref().is_some_and(|img| img.data[rows].par_chunks(stride).all(|row| row[cols.clone()].iter().all(|p| p[3].to_bits() == 1.0f32.to_bits())))
+    }
+
     /// The image with all that was drawn so far.
     pub fn image(&mut self) -> &mut Image {
         self.expand_window();
@@ -394,27 +415,35 @@ impl Canvas {
         if self.finish_window(r) {
             return self.finish();
         }
-        if self.shared.is_some() && let Some(part) = self.byte_part(r, None) {
-            let data = part.into_par_iter().with_min_len(4096).map(expand_u8).collect();
-            return Image { width: r.x1 - r.x0, height: r.y1 - r.y0, data };
-        }
-        // Without a backing store the deferred stack is the entire picture.
-        // Materialize only the requested rows and columns, even at odd origins.
-        if self.img.is_none() && self.px.is_none() && self.shared.is_none() {
-            return effectcraft_raster::warp::draw_warps_region(self.waiting, (r.x0, r.y0), (r.x1 - r.x0, r.y1 - r.y0));
-        }
-        self.draw_waiting(None);
-        let Some(px) = self.px.take() else {
-            return self.finish().crop(i64::from(r.x0), i64::from(r.y0), r.x1 - r.x0, r.y1 - r.y0);
-        };
-        let mut img = Image::new(r.x1 - r.x0, r.y1 - r.y0);
-        let (from, to) = (self.width.max(1) as usize, img.width.max(1) as usize);
-        for (to, from) in img.data.chunks_exact_mut(to).zip(px.chunks_exact(from).skip(r.y0 as usize)) {
-            for (to, p) in to.iter_mut().zip(&from[r.x0 as usize..]) {
-                *to = expand_u8(*p);
+        let (w, h) = (r.x1 - r.x0, r.y1 - r.y0);
+        let origin = (r.x0, r.y0);
+        let mut part = if let Some(img) = self.img.take() {
+            img.into_crop(i64::from(r.x0), i64::from(r.y0), w, h)
+        } else if let Some(base) = self.shared.as_deref().or(self.px.as_ref()) {
+            if !self.waiting.is_empty()
+                && let Some(bytes) = self.byte_part(r, None)
+            {
+                let data = bytes.into_par_iter().with_min_len(4096).map(expand_u8).collect();
+                return Image { width: w, height: h, data };
             }
+            // Mixed-precision warps require a float backdrop. Expand only
+            // the requested span, preserving the same per-layer quantization.
+            let mut img = Image::new(w, h);
+            let stride = self.width as usize;
+            img.rows_mut().for_each(|(row, dst)| {
+                let start = (r.y0 as usize + row) * stride + r.x0 as usize;
+                for (p, b) in dst.iter_mut().zip(&base[start..start + w as usize]) {
+                    *p = expand_u8(*b);
+                }
+            });
+            img
+        } else {
+            return effectcraft_raster::warp::draw_warps_region(self.waiting, origin, (w, h));
+        };
+        if !self.waiting.is_empty() {
+            draw_warps_at(&mut part, origin, &self.waiting);
         }
-        img
+        part
     }
 
     pub fn finish(mut self) -> Image {
@@ -480,6 +509,56 @@ fn compact_rows_require_the_entire_raw_pair_to_match_the_background() {
         } else {
             assert_eq!(cols, 0..width);
             assert_eq!(compact, full);
+        }
+    }
+}
+
+/// A partial draw can start from transparent pixels, either byte store,
+/// or the float result of an earlier matte or adjustment.
+#[test]
+fn finishing_a_span_matches_finishing_the_entire_deferred_canvas() {
+    use effectcraft_color::BlendMode;
+    use effectcraft_geom::{Mat3, vec2};
+    use effectcraft_raster::warp::{Known, Planned, WarpOpts};
+
+    let (w, h) = (97, 65);
+    let rect = PxRect { x0: 13, y0: 11, x1: 32, y1: 26 };
+    let bytes: Vec<_> = (0..w * h).map(|i| [(i % 73) as u8, (i % 5) as u8, 7, 111]).collect();
+    let mut source = Image::new(27, 15);
+    for (i, p) in source.data.iter_mut().enumerate() {
+        *p = if i % 5 == 0 { [0.0; 4] } else { [0.1, 0.13, (i % 9) as f32 / 18.0, 0.6] };
+    }
+    let layer = Arc::new(Buf { img: source, scale: 1.0, offset: [0.0; 2] });
+    for backdrop in ["clear", "owned", "shared", "float"] {
+        for levels in [Some(255.0), Some(32768.0), None] {
+            let build = || {
+                let mut canvas = match backdrop {
+                    "owned" => Canvas { px: Some(bytes.clone()), ..Canvas::new(w, h) },
+                    "shared" => Canvas::shared(w, h, Arc::new(bytes.clone())).unwrap(),
+                    "float" => Canvas::of(Image::filled(w, h, [-0.25, 1.25, 0.3, 0.7])),
+                    _ => Canvas::new(w, h),
+                };
+                for (mode, x, y, depth) in [(BlendMode::Normal, 7.0, 9.0, Some(255.0)), (BlendMode::Dissolve, 19.5, 13.25, levels)] {
+                    let opts = WarpOpts { mode, seed: 713, ..Default::default() };
+                    let known = Known { bytes: || None, clear: || None };
+                    let matrix = Mat3::translate(vec2(x, y));
+                    let Planned::Later(warp) = Warp::plan((w, h), Source(layer.clone()), known, &matrix, &opts, depth) else {
+                        panic!("the test placement must be deferred")
+                    };
+                    canvas.draw(*warp);
+                }
+                assert!(!canvas.waiting.is_empty());
+                canvas
+            };
+            let full = build().finish();
+            let expected = full.crop(13, 11, 19, 15);
+            let part = build().finish_part(rect);
+            assert_eq!((part.width, part.height), (expected.width, expected.height));
+            let bits = |img: &Image| img.data.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
+            assert_eq!(bits(&part), bits(&expected), "{backdrop}, {levels:?}");
+            for to in [Pack::Straight, Pack::Premultiplied, Pack::Alpha, Pack::Over([0.2, 0.5, 0.8])] {
+                assert_eq!(build().pack_part(rect, to), expected.packed(to), "{backdrop}, {levels:?}, {to:?}");
+            }
         }
     }
 }

@@ -169,9 +169,13 @@ fn cropped_collapsed_children_match_full_isolation_under_a_parented_shutter_matt
             let mut iso = Canvas::new(w, h);
             sub.draw_comp(&at, &mut iso, true);
             let rect = if moving {
-                // An ordinary full-image canvas materializes on the first
-                // shutter. The isolated group must keep the compact target.
-                assert!(iso.deferred_crop().is_none());
+                // A byte canvas can queue a small shutter, too. The deeper
+                // reference still needs the full target for the moving edge.
+                let edge = &at.comp.layers[0];
+                assert!(sub.placement(&at, edge, &sub.layer_buf(&at, edge).unwrap()).matrices.len() > 1);
+                if depth != BitDepth::Bpc8 {
+                    assert!(iso.deferred_crop().is_none());
+                }
                 let mut compact = Canvas::isolation(w, h);
                 sub.draw_comp(&at, &mut compact, true);
                 compact.deferred_crop().unwrap()
