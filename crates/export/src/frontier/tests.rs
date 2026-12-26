@@ -182,9 +182,13 @@ fn cancelling_upgrade_at_final_progress_keeps_the_first_movie() -> std::io::Resu
         2 => Some(forecast(&request, [10, 10], 5)),
         _ => None,
     };
-    let outcome = run(dir.path(), Duration::MAX, Class::Background, &mut predict, &mut |event| {
-        !matches!(event, Event::Progress { index: 2, progress } if progress.done == progress.total)
-    });
+    let outcome = run(
+        dir.path(),
+        Duration::MAX,
+        Class::Background,
+        &mut predict,
+        &mut |event| !matches!(event, Event::Progress { index: 2, progress } if progress.done == progress.total),
+    );
     assert!(matches!(outcome.status, Status::Cancelled));
     assert!(matches!(outcome.published.as_slice(), [p] if p.report.path.ends_with("fast.mp4")));
     assert!(dir.path().join("fast.mp4").metadata()?.len() > 0);
@@ -291,6 +295,68 @@ fn a_cheap_forecast_cannot_publish_an_over_cap_movie() -> std::io::Result<()> {
             assert!(matches!(outcome.status, Status::NotAdmitted { .. }));
             assert!(matches!(outcome.published.as_slice(), [p] if p.observations.len() == 2 && p.observations.iter().all(|o| o.video_bits > 1)));
             assert!(dir.path().join("fast.mp4").is_file());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn autotune_publishes_only_the_winning_preset_after_actual_decode() -> std::io::Result<()> {
+    let mut project = Project::default();
+    let rate = FrameRate::FPS_25;
+    let comp = Comp::new(64, 64, rate, rate.tick_of(2));
+    let id = project.add_item("Movie", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let output = OutputModule { keyframe_interval: 1, ..Default::default() };
+    for cap in [1, 1_000_000] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tuned.mp4").to_string_lossy().into_owned();
+        let job = Job {
+            project: &project,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: id,
+            settings: &settings,
+            output: &output,
+            path: &path,
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let mut seen = Vec::new();
+        let mut predict = |request: Request<'_, '_>| {
+            seen.push(request.job.output.h264_preset);
+            assert_eq!(request.job.output.bitrate_kbps, output.bitrate_kbps);
+            // Quality would win by distortion, but its all-in cost cannot fit.
+            // Balanced is slower and bigger for the same loss as Speed.
+            let mut price = match request.index {
+                2 => forecast(&request, [0, 0], WINDOW.as_secs()),
+                1 => forecast(&request, [1, 1], 2),
+                _ => forecast(&request, [1, 1], 1),
+            };
+            for curve in &mut price.curves {
+                curve.alternatives[0].preset = request.index as u8;
+                curve.alternatives[0].estimated_gop_bits = vec![cap.min(1 + request.index as u64)];
+            }
+            Some(price)
+        };
+        let shots = [0, 1].map(|i| Floor { frames: i..i + 1, class: Class::Background, missing_loss: u64::MAX, max_loss: 500_000_000 });
+        let groups = [1, 2].map(|end| GopCap { end, max_bits: cap });
+        let ranking = Ranking { shots: &shots, groups: &groups, video: Budget { max_bits: 2 * cap, max_encode_us: 10_000_000 }, predict: &mut predict };
+        let audit = super::Audit { cache_bytes: 1 << 20, max_error: &[255, 255] };
+        let pass = Pass { job, estimate: Duration::from_millis(1) };
+        let tuned = block_on(super::ranked::export_autotuned_async(pass, ranking, audit, WINDOW, &Cancellation::default(), &mut |_| true));
+        assert_eq!(seen, [H264Preset::Speed, H264Preset::Balanced, H264Preset::Quality]);
+        assert_eq!(tuned.selected, Some(H264Preset::Speed));
+        assert_eq!(output.h264_preset, H264Preset::Balanced);
+        if cap == 1 {
+            assert!(matches!(tuned.outcome.status, Status::Failed(_)));
+            assert!(tuned.outcome.published.is_empty() && dir.path().read_dir()?.next().is_none());
+        } else {
+            assert!(tuned.outcome.delivery_fulfilled(), "{:?}", tuned.outcome);
+            assert!(matches!(tuned.outcome.published.as_slice(), [p] if p.observations.len() == 2 && p.report.path == path));
+            assert!(Path::new(&path).is_file());
         }
     }
     Ok(())
