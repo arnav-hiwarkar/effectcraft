@@ -1625,13 +1625,22 @@ impl<'a> Cx<'a> {
             FrameSample::Fields { .. } => None,
         };
         // A shared spatial adjustment can make the remaining damage local.
-        // Plan before the damage walk, using the first two distinct demands.
+        // A memory-limited export may never submit two runs together. Its
+        // adjacent retained frame is a real demand too. Skip a continuing
+        // hold and never speculate across an omitted frame or a field.
         if let Some(r) = renderer.filter(|r| r.effect_plan.is_some())
-            && let [(_, first), (_, second), ..] = runs.as_slice()
             && comp.layers.iter().any(|l| l.switches.adjustment)
-            && let (Some(a), Some(b)) = (first.first().copied().and_then(time), second.first().copied().and_then(time))
         {
-            r.prepare_effects(self.job.comp, &[a, b]);
+            let demands = match runs.as_slice() {
+                [(_, first), (_, second), ..] => first.first().zip(second.first()),
+                [(key, run)] => before.as_ref().filter(|last| key.is_none() || *key != last.key).map(|last| &last.frame).zip(run.first()),
+                _ => None,
+            };
+            if let Some((&a, &b)) = demands
+                && let (Some(a), Some(b)) = (time(a), time(b))
+            {
+                r.prepare_effects(self.job.comp, &[a, b]);
+            }
         }
         let damage = |i: usize| -> Damage {
             let (Some((key, run)), Some(r)) = (runs.get(i), renderer) else { return Damage::Whole };

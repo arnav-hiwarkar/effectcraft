@@ -236,6 +236,59 @@ fn cropped_damage_reuses_misses_and_repaints_both_edges_on_the_output_grid() {
 }
 
 #[test]
+fn single_picture_movie_windows_prepare_a_fixed_blur_before_the_next_repair() {
+    let (mut project, id) = artwork();
+    let mut comp = project.comp(id).unwrap().clone();
+    (comp.width, comp.height) = (98, 74);
+    let source = comp.layers[0].source.clone();
+    let mut grade = build::layer(&mut project, &comp, "Blur", source.clone(), (13, 32), None);
+    grade.switches.adjustment = true;
+    grade.switches.motion_blur = false;
+    let mut ids = build::Ids(&mut project.next_id);
+    let spec = effectcraft_effects::find("ec.blur.gaussian").unwrap();
+    let mut blur = effectcraft_effects::instantiate(spec, &mut ids, spec.name, [13.0, 32.0]);
+    blur.get_mut("blurriness").unwrap().value = Value::Scalar(7.0);
+    grade.props.sub_mut("effects").unwrap().children.push(blur.into());
+    let mut floor = build::layer(&mut project, &comp, "Card", source, (13, 32), None);
+    floor.switches.motion_blur = false;
+    comp.layers.extend([grade, floor]);
+    *project.comp_mut(id).unwrap() = comp;
+    let settings = RenderSettings::default();
+    let output = OutputModule::for_format(OutputFormat::Hevc);
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
+        project.settings.bit_depth = depth;
+        let mut job = job(&project, id, &settings, &output);
+        job.options.strict_footage = true;
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let (w, h) = output.output_size(comp, &settings);
+        let input = if depth == BitDepth::Bpc8 {
+            Input::ByteSurface(crate::encode::ByteSurface::Nv12)
+        } else {
+            Input::Surface { format: SurfaceFormat::Nv12 { dither: true }, lease: false }
+        };
+        let mut reference = Cx::new(&job);
+        reference.effect_plan = None;
+        let held = Held::new();
+        let r = cx.renderer_on(crate::JobRenderer::Cpu);
+        let damage = || r.damage(id, Tick::ZERO, comp.frame_duration(), &DrawnRects::default());
+        assert_eq!(damage(), Damage::Whole);
+        for k in 0..3 {
+            let frames = block_on(cx.movie_frames(comp, vec![k], &held, (Channels::Rgb, w, h), input));
+            let original = reference.comp().unwrap();
+            let expected = input.pack(&reference, original, &reference.frame(original, k), Channels::Rgb, w, h);
+            match (&*frames[0], expected) {
+                (Pixels::ByteSurface(_, got), Pixels::ByteSurface(_, want)) | (Pixels::Surface(_, got), Pixels::Surface(_, want)) => {
+                    assert_eq!(got, &want, "{depth:?} frame {k}");
+                }
+                _ => panic!("expected an owned NV12 picture"),
+            }
+        }
+        assert_eq!(matches!(damage(), Damage::Rect(_)), crate::switch::Exact::EffectPlan.on_or(true));
+    }
+}
+
+#[test]
 fn deep_nv12_repairs_dither_at_the_delivered_pixel_after_an_odd_crop() {
     let (mut project, id) = artwork();
     let layer = &mut project.comp_mut(id).unwrap().layers[0];
