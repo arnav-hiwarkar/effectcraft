@@ -438,6 +438,9 @@ impl<'a> Renderer<'a> {
     /// depends on the content at every sub-sample).
     pub(crate) fn content_key(&self, ctx: &EvalCtx, layer: &Layer, key: Option<u64>) -> Option<u64> {
         let k = self.mask_gate_key(ctx, layer, key)?;
+        // A later style or different placement policy can need the entire
+        // logical rectangle even when the effect parameters are unchanged.
+        let k = if self.compact_paint(ctx, layer) { cache::derive(k, 0x7061_696e_745f_7631) } else { k };
         // A layer that reads other layers through its effects' layer parameters gets them drawn
         // by this renderer: the switches it passes down (Switches Affect Nested Comps, what the
         // comps above pass down, motion blur on) change those pixels, not just the layers' own.
