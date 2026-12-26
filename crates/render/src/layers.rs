@@ -1510,7 +1510,9 @@ fn warp_stack(
     }
 }
 
-fn apply_matte_pixel(p: &mut [f32; 4], q: [f32; 4], kind: MatteKind) {
+/// Apply the renderer's track matte to one isolated, premultiplied
+/// source sample. The matte sample includes its own layer opacity.
+pub fn apply_matte_pixel(p: &mut [f32; 4], q: [f32; 4], kind: MatteKind) {
     let k = match kind {
         MatteKind::Alpha => q[3],
         MatteKind::AlphaInverted => 1.0 - q[3],

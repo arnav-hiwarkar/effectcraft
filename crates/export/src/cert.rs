@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use effectcraft_project::render_queue::{Channels, EffectsMode, FieldRender, FrameSample, RenderQuality};
 use effectcraft_project::{
-    AutoOrient, BitDepth, Comp, FrameBlend, GroupKind, ItemKind, Layer, LayerSource, PropGroup, Property, Quality, Renderer, Sampling, Value,
+    AutoOrient, BitDepth, Comp, FrameBlend, GroupKind, ItemKind, Layer, LayerId, LayerSource, PropGroup, Property, Quality, Renderer, Sampling, TrackMatte, Value,
 };
 use effectcraft_raster::{Image, WarpOpts, warp::Warp};
 use effectcraft_render::{
@@ -398,8 +398,34 @@ pub(crate) enum Paint {
 
 #[derive(PartialEq)]
 pub(crate) struct Card {
+    pub id: LayerId,
+    pub visible: bool,
     pub rect: PxRect,
     pub paint: Paint,
+    pub isolation: Option<Isolation>,
+}
+
+/// Ordinary cards (including matte inputs) already include their opacity.
+/// Isolated cards apply it only after the matte and backdrop coverage.
+#[derive(PartialEq)]
+pub(crate) struct Isolation {
+    pub matte: Option<TrackMatte>,
+    pub preserve: bool,
+    pub opacity: f32,
+}
+
+impl Card {
+    pub fn sample(&self, x: u32, y: u32) -> Option<[f32; 4]> {
+        let r = self.rect;
+        if x < r.x0 || x >= r.x1 || y < r.y0 || y >= r.y1 {
+            return None;
+        }
+        Some(match &self.paint {
+            Paint::Flat(p) => *p,
+            Paint::Row(row) => row[(x - r.x0) as usize],
+            Paint::Column(column) => column[(y - r.y0) as usize],
+        })
+    }
 }
 
 /// Only a standalone ramp. Check all parameters before evaluating any,
@@ -479,7 +505,21 @@ pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], r
             return None;
         }
         has_ramp |= ramp;
-        let source = Source::solid(job, layer, true)?;
+        // One level only. Validate even inactive and video-disabled inputs
+        // before a missing sample can be interpreted as transparent black.
+        if !card_settings(layer) {
+            return None;
+        }
+        if let Some(tm) = layer.track_matte {
+            let matte = comp.layer(tm.layer)?;
+            if matte.id == layer.id || matte.track_matte.is_some() || matte.preserve_transparency {
+                return None;
+            }
+        }
+        if !layer.has_video() && !comp.layers.iter().any(|l| l.track_matte.is_some_and(|tm| tm.layer == layer.id)) {
+            return None;
+        }
+        let source = Source::solid_content(job, layer, true)?;
         let [r, g, b] = source.color;
         sources.push((source, pipe.quantize_px([r, g, b, 1.0]), ramp));
     }
@@ -499,8 +539,14 @@ pub(crate) fn cards(cx: &crate::Cx<'_>, previous: Option<u64>, frames: &[u64], r
                 }
                 let opacity = opacity as f32;
                 if opacity > 0.0 && inside(rect, canvas) {
-                    let paint = source.paint(&renderer, &ctx, rect, *color, opacity, *ramp)?;
-                    pose.push(Card { rect, paint });
+                    let layer = source.layer;
+                    let isolation = (layer.track_matte.is_some() || layer.preserve_transparency).then_some(Isolation {
+                        matte: layer.track_matte,
+                        preserve: layer.preserve_transparency,
+                        opacity,
+                    });
+                    let paint = source.paint(&renderer, &ctx, rect, *color, if isolation.is_some() { 1.0 } else { opacity }, *ramp)?;
+                    pose.push(Card { id: layer.id, visible: layer.has_video(), rect, paint, isolation });
                 }
             }
         }
@@ -824,6 +870,10 @@ fn independent(layer: &Layer) -> bool {
 }
 
 fn independent_settings(layer: &Layer) -> bool {
+    layer.track_matte.is_none() && !layer.preserve_transparency && card_settings(layer)
+}
+
+fn card_settings(layer: &Layer) -> bool {
     let sw = &layer.switches;
     !sw.solo
         && !sw.guide
@@ -835,10 +885,8 @@ fn independent_settings(layer: &Layer) -> bool {
         && sw.sampling == Sampling::Bilinear
         && !layer.is_3d()
         && layer.parent.is_none()
-        && layer.track_matte.is_none()
         && layer.auto_orient == AutoOrient::Off
         && layer.blend_mode == WarpOpts::default().mode
-        && !layer.preserve_transparency
         && !layer.environment
         && !layer.environment_background
         && layer.stretch == 100.0
@@ -870,6 +918,13 @@ struct Source<'a> {
 
 impl<'a> Source<'a> {
     fn solid(job: &Job<'_>, layer: &'a Layer, sample_opacity: bool) -> Option<Self> {
+        if !independent(layer) {
+            return None;
+        }
+        Self::solid_content(job, layer, sample_opacity)
+    }
+
+    fn solid_content(job: &Job<'_>, layer: &'a Layer, sample_opacity: bool) -> Option<Self> {
         let LayerSource::Solid { item } = layer.source else { return None };
         let source = job.project.item(item)?;
         let ItemKind::Solid(solid) = &source.kind else { return None };
@@ -880,7 +935,6 @@ impl<'a> Source<'a> {
             // Stay below the renderer's solid_size downscaling threshold.
             || u64::from(solid.width) * u64::from(solid.height) > 16_000_000
             || !solid.color.iter().all(|c| c.to_bits() <= 1.0_f32.to_bits())
-            || !independent(layer)
             || !plain_properties(layer, sample_opacity)
         {
             return None;

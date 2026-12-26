@@ -81,6 +81,17 @@ impl Grid {
     /// Each output cell has exactly the same four layer memberships as its
     /// representative. Keep transparent canvas pixels for the real RGB packer.
     fn image(&self, now: &[Card], pipe: Pipe) -> Image {
+        // Video-disabled mattes still split the grid and supply samples.
+        // Resolve links once per pose, including forward references.
+        let layers: Vec<_> = now
+            .iter()
+            .rev()
+            .filter(|card| card.visible)
+            .map(|card| {
+                let matte = card.isolation.as_ref().and_then(|iso| iso.matte).and_then(|tm| now.iter().find(|m| m.id == tm.layer));
+                (card, matte)
+            })
+            .collect();
         let mut img = Image::new(2 * (self.x.len() - 1) as u32, 2 * (self.y.len() - 1) as u32);
         for (j, row) in img.data.chunks_exact_mut(img.width as usize).enumerate() {
             let y = (2 * self.y[j / 2] + j % 2) as u32;
@@ -88,16 +99,24 @@ impl Grid {
                 let x = (2 * self.x[i / 2] + i % 2) as u32;
                 // Normal over must round after each layer, even if the
                 // encoder ultimately wants fewer bits than the project.
-                for card in now.iter().rev() {
-                    let r = card.rect;
-                    if r.x0 <= x && x < r.x1 && r.y0 <= y && y < r.y1 {
-                        let src = match &card.paint {
-                            Paint::Flat(p) => *p,
-                            Paint::Row(row) => row[(x - r.x0) as usize],
-                            Paint::Column(column) => column[(y - r.y0) as usize],
-                        };
-                        *pixel = if src[3] == 1.0 { src } else { pipe.quantize_px(over_pixel(*pixel, src)) };
+                for &(card, matte) in &layers {
+                    let Some(mut src) = card.sample(x, y) else { continue };
+                    if let Some(iso) = &card.isolation {
+                        if let Some(tm) = iso.matte {
+                            // Outside an active matte (or outside its trim)
+                            // inverted coverage still acts across the fill.
+                            let q = matte.and_then(|m| m.sample(x, y)).unwrap_or([0.0; 4]);
+                            effectcraft_render::apply_matte_pixel(&mut src, q, tm.kind);
+                        }
+                        if iso.preserve {
+                            src = src.map(|c| c * pixel[3]);
+                        }
+                        if src[3] <= 0.0 {
+                            continue;
+                        }
+                        src = src.map(|c| c * iso.opacity);
                     }
+                    *pixel = if src[3] == 1.0 { src } else { pipe.quantize_px(over_pixel(*pixel, src)) };
                 }
             }
         }
