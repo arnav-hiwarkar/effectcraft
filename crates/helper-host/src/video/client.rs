@@ -96,6 +96,8 @@ pub struct EncodeParams {
     pub height: u32,
     pub rate: [u32; 2],
     pub bitrate_kbps: u32,
+    /// Experimental hardware-only quality point. Mutually exclusive with a positive bitrate.
+    pub vt_quality_permille: Option<u16>,
     pub profile: String,
     pub keyint: u32,
     pub colour: Colour,
@@ -295,6 +297,7 @@ impl<'a> VideoHelper<'a> {
             height: p.height,
             rate: p.rate,
             bitrate_kbps: p.bitrate_kbps,
+            vt_quality_permille: p.vt_quality_permille,
             profile: p.profile.clone(),
             keyint: p.keyint,
             colour: p.colour,
@@ -451,9 +454,14 @@ impl<'a> VideoHelper<'a> {
         let Some(device) = self.devices.iter().find(|d| d.id == p.device) else {
             return refuse(format!("the video helper has no device {}", p.device));
         };
-        if p.rate.contains(&0) || p.bitrate_kbps == 0 || p.keyint == 0 {
-            return refuse("the frame rate, bitrate and keyframe interval must be positive".into());
+        if p.rate.contains(&0) || p.keyint == 0 {
+            return refuse("the frame rate and keyframe interval must be positive".into());
         }
+        let control = match (p.vt_quality_permille, p.bitrate_kbps) {
+            (None, 1..) => "bitrate",
+            (Some(1..=1000), 0) => "vt_quality_permille",
+            _ => return refuse("choose a positive bitrate or a VT quality point from 1 to 1000".into()),
+        };
         if p.colour.range != ColourRange::Limited {
             return refuse("the video helper requires limited range".into());
         }
@@ -465,9 +473,9 @@ impl<'a> VideoHelper<'a> {
                 && (caps.min_size[1]..=caps.max_size[1]).contains(&p.height)
                 && caps.profiles.contains(&p.profile)
                 && caps.bit_depths.contains(&8)
-                && caps.rate_control.iter().any(|mode| mode == "bitrate")
+                && caps.rate_control.iter().any(|mode| mode == control)
         }) {
-            return refuse(format!("{} can't encode 8-bit {codec} profile {} at {}×{} with bitrate control", device.name, p.profile, p.width, p.height));
+            return refuse(format!("{} can't encode 8-bit {codec} profile {} at {}×{} with {control} control", device.name, p.profile, p.width, p.height));
         }
         Ok(())
     }

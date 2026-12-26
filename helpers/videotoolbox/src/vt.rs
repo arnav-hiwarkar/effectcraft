@@ -2,7 +2,7 @@
 //!
 //! Taken from FilmCraft (<https://github.com/storytold/filmcraft>, commit ec4c71fc8c73,
 //! `crates/platform/src/videotoolbox_encode.rs`, MIT OR Apache-2.0) and reduced to what the video
-//! helper protocol asks for: 8-bit 4:2:0 in, H.264 High or HEVC Main out, an average bitrate.
+//! helper protocol asks for: 8-bit 4:2:0 in, H.264 High or HEVC Main out, bitrate or opt-in quality.
 //! Changed here: an encoder never has more than [`MAX_PENDING`] pictures waiting, only IDR
 //! pictures count as key frames, and there is no RGB input or constant bitrate.
 //!
@@ -53,6 +53,27 @@ pub enum VtCodec {
     Hevc,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum RateControl {
+    BitrateKbps(u32),
+    QualityPermille(u16),
+}
+
+impl RateControl {
+    pub fn quality(self) -> Option<u16> {
+        match self {
+            Self::BitrateKbps(_) => None,
+            Self::QualityPermille(q) => Some(q),
+        }
+    }
+}
+
+// Use the CFString key through the existing safe property wrappers. A missing key,
+// rejected setting or unavailable readback disqualifies the session.
+fn quality_key() -> CFRetained<CFString> {
+    CFString::from_str("Quality")
+}
+
 /// Times are in a timescale of `timescale` units per second, one frame lasting `frame_duration`.
 #[derive(Clone, Debug)]
 pub struct VtConfig {
@@ -62,7 +83,7 @@ pub struct VtConfig {
     pub timescale: u32,
     pub frame_duration: u32,
     pub keyframe_interval: u32,
-    pub kbps: u32,
+    pub control: RateControl,
 }
 
 /// One compressed frame in decoding order, which is presentation order (times in the config's timescale).
@@ -388,7 +409,7 @@ fn set_bool(session: &VTCompressionSession, key: &CFString, on: bool) -> i32 {
 }
 
 fn set_value(session: &VTCompressionSession, key: &CFString, value: &CFType) -> i32 {
-    // SAFETY: the session is valid, `key` is a framework constant and `value` a live CF object.
+    // SAFETY: the session is valid, and both the key string and value live through this call.
     unsafe { VTSessionSetProperty(session.as_ref(), key, Some(value)) }
 }
 
@@ -460,6 +481,13 @@ impl VtEncoder {
         if !encoder.uses_hardware() {
             return Err("VideoToolbox did not give a hardware encoder".into());
         }
+        if let Some(q) = encoder.config.control.quality() {
+            let actual = encoder.property(&quality_key()).and_then(|v| v.downcast_ref::<CFNumber>()?.as_f64());
+            // Allow a single-precision round trip, never a neighbouring requested point.
+            if !actual.is_some_and(|v| (v - f64::from(q) / 1000.0).abs() <= f64::from(f32::EPSILON)) {
+                return Err(format!("VideoToolbox did not confirm quality {q}/1000 (read back {actual:?})"));
+            }
+        }
         Ok(encoder)
     }
 
@@ -495,14 +523,29 @@ impl VtEncoder {
         let fps = f64::from(c.timescale) / f64::from(c.frame_duration);
         let _ = set_value(session, fps_key, CFNumber::new_f64(fps).as_ref());
 
+        Self::configure_rate(session, c.control)?;
+        Self::configure_colour(session)
+    }
+
+    fn configure_rate(session: &VTCompressionSession, control: RateControl) -> Result<(), String> {
+        let kbps = match control {
+            RateControl::QualityPermille(q) => {
+                let value = CFNumber::new_f64(f64::from(q) / 1000.0);
+                return require(set_value(session, &quality_key(), value.as_ref()), "quality control");
+            }
+            RateControl::BitrateKbps(kbps) => kbps,
+        };
         // SAFETY: reading immutable framework constants.
         let (avg_key, limits_key) = unsafe { (kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_DataRateLimits) };
-        let bps = i32::try_from(u64::from(c.kbps) * 1000).map_err(|_| "the bitrate is too high")?;
+        let bps = i32::try_from(u64::from(kbps) * 1000).map_err(|_| "the bitrate is too high")?;
         require(set_value(session, avg_key, CFNumber::new_i32(bps).as_ref()), "the bitrate")?;
         // At most one and a half times the average over a second, as the built-in H.264 encoder.
         let limits = CFArray::<CFType>::from_objects(&[CFNumber::new_i32(bps / 16 * 3).as_ref(), CFNumber::new_f64(1.0).as_ref()]);
         let _ = set_value(session, limits_key, limits.as_ref());
+        Ok(())
+    }
 
+    fn configure_colour(session: &VTCompressionSession) -> Result<(), String> {
         // BT.709, like the pictures we convert: written to the stream's VUI
         // SAFETY: reading immutable framework constants.
         let (pk, tk, mk, pv, tv, mv): (&CFString, &CFString, &CFString, &CFString, &CFString, &CFString) = unsafe {
@@ -527,14 +570,18 @@ impl VtEncoder {
     pub fn uses_hardware(&self) -> bool {
         // SAFETY: reading an immutable framework constant.
         let key: &CFString = unsafe { kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder };
+        self.property(key).is_some_and(|v| v.downcast_ref::<CFBoolean>().is_some_and(CFBoolean::as_bool))
+    }
+
+    fn property(&self, key: &CFString) -> Option<CFRetained<CFType>> {
         let mut value: *mut CFType = std::ptr::null_mut();
         // SAFETY: the session is valid and `value` is a valid out-pointer for the CFTypeRef the
         // property is copied to (returned retained, +1); it stays null when the call fails.
         let status = unsafe { VTSessionCopyProperty(self.session.session.as_ref(), key, None, (&raw mut value).cast()) };
-        let Some(value) = NonNull::new(value).filter(|_| status == 0) else { return false };
+        let value = NonNull::new(value).filter(|_| status == 0)?;
         // SAFETY: a copied property is returned retained (+1); `CFRetained` takes that reference over.
         let value = unsafe { CFRetained::from_raw(value) };
-        value.downcast_ref::<CFBoolean>().is_some_and(CFBoolean::as_bool)
+        Some(value)
     }
 
     /// The stream's parameter sets, known once the first compressed frame came out.

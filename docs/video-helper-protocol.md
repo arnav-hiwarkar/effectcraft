@@ -6,7 +6,7 @@ side is in `crates/helper-host` (`video`), and export has the hook for it
 (`crates/export/src/hardware.rs`, `JobOptions::hardware`, `crates/host/src/hardware.rs`), tested
 against a stand-in helper. It is **off by default**: no setting, environment variable, command or
 project field reaches the hook; only tests and an example given the helper's path by hand build
-it. There is no real helper yet, so no vendor encoder has run through this protocol. Phase 1
+it. The standalone Mac prototype also supports an opt-in [quality experiment](vt-rate.md). Phase 1
 covers **encoding**; decoding is reserved for phase 2
 ([decoding](#decoding-phase-2)). Where this page is more specific than the RFC or differs from it,
 [Differences from RFC-0031](#differences-from-rfc-0031) lists it.
@@ -54,6 +54,9 @@ helper answers with the usual fields plus a `video` object:
 - A single `encode` entry on the chosen device must cover the codec, size, profile, 8-bit
   depth and `bitrate` rate control. An omitted list advertises no support. Both frame rate
   components, the bitrate and the keyframe interval must be positive.
+  The [experimental VT extension](vt-rate.md) replaces `bitrate` with
+  `vt_quality_permille` in that entry. Only this mode sends zero bitrate alongside
+  a quality point and requires the same point and hardware confirmation in the reply.
 - The helper answers `describe` with no effects.
 - **Start-up order.** The helper starts its hardware APIs (CUDA, VA-API and others) on one thread,
   in a fixed order, before it answers `hello`. Starting NVENC and VA-API on two threads at once
@@ -227,7 +230,7 @@ The hook is whole-request-or-nothing, and the choice of encoder is made once, be
 - **Declined in `export`, before any process starts:** codecs other than H.264/HEVC; HEVC Main10,
   constant quality or a chosen level; colour other than what this page states; odd or zero
   sizes and sizes over 65535; exports to a sink (web). One `encode` capability entry must cover codec,
-  profile, size, 8-bit depth and bitrate rate control, or `encode.open` must answer `error`.
+  profile, size, 8-bit depth and the requested rate control, or `encode.open` must answer `error`.
   There is no "opened, but with Main instead of High" reply: `codec_config` is parsed and its
   SPS must show the asked profile, size, 4:2:0 and 8 bits, or the job is refused.
 - **Fallback only before frame 1.** Everything up to and including `encode.opened`, the check of
@@ -262,7 +265,7 @@ The hook is whole-request-or-nothing, and the choice of encoder is made once, be
 
 ## Protocol v2 (design only, not implemented)
 
-Version 1 is deliberately narrow (8-bit 4:2:0, bitrate only, H.264/HEVC, pictures through the
+Base version 1 is deliberately narrow (8-bit 4:2:0, bitrate only, H.264/HEVC, pictures through the
 exchange file). A v2 helper speaks to real vendor encoders — VideoToolbox (macOS), NVENC
 (Windows/Linux, NVIDIA), AMF/VCN (AMD), oneVPL/QSV (Intel), VAAPI (Linux) — under these rules,
 which v1 already follows in miniature:

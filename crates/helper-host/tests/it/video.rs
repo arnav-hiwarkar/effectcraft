@@ -78,6 +78,7 @@ impl Fake {
             rate_control: vec!["bitrate".into()],
         };
         let encode = match self.scenario.as_str() {
+            "vt_quality" => vec![EncodeCaps { rate_control: vec!["vt_quality_permille".into()], ..caps }],
             "split_caps" => vec![
                 EncodeCaps { bit_depths: vec![10], ..caps.clone() },
                 EncodeCaps { profiles: vec!["main".into()], ..caps.clone() },
@@ -164,7 +165,14 @@ impl Fake {
                 self.slots = open.slots;
                 self.held = None;
                 self.unsent = None;
-                say(&VideoReply::EncodeOpened { job: open.job, codec_config: "AQID".into(), delay: 1, reorder: Some(0), hardware: false });
+                say(&VideoReply::EncodeOpened {
+                    job: open.job,
+                    codec_config: "AQID".into(),
+                    delay: 1,
+                    reorder: Some(0),
+                    hardware: self.is("vt_quality"),
+                    vt_quality_permille: open.vt_quality_permille,
+                });
             }
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, planes.map(|p| p.offset)),
             VideoRequest::EncodeFlush { job, out } => self.flush(job, out),
@@ -239,6 +247,7 @@ fn params() -> EncodeParams {
         height: HEIGHT,
         rate: [30, 1],
         bitrate_kbps: 5000,
+        vt_quality_permille: None,
         profile: "high".into(),
         keyint: 30,
         colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
@@ -322,6 +331,7 @@ fn check_capabilities(exe: &Path) -> bool {
         EncodeParams { rate: [30, 0], ..params() },
         EncodeParams { keyint: 0, ..params() },
         EncodeParams { bitrate_kbps: 0, ..params() },
+        EncodeParams { bitrate_kbps: 0, vt_quality_permille: Some(800), ..params() },
         EncodeParams { profile: "main".into(), ..params() },
         EncodeParams { colour: Colour { range: ColourRange::Full, ..params().colour }, ..params() },
     ];
@@ -329,6 +339,18 @@ fn check_capabilities(exe: &Path) -> bool {
     let after = h.as_mut().map(|h| encode(h, 3).map(|p| p.len()));
     all &= check("video: invalid settings leave a later matching capability usable", refused && matches!(after, Some(Ok(3))), &after);
     drop(h);
+
+    let mut h = start(exe, "vt_quality", 20_000).ok();
+    let invalid = [
+        params(),
+        EncodeParams { vt_quality_permille: Some(800), ..params() },
+        EncodeParams { bitrate_kbps: 0, vt_quality_permille: Some(0), ..params() },
+        EncodeParams { bitrate_kbps: 0, vt_quality_permille: Some(1001), ..params() },
+    ];
+    let refused = invalid.iter().all(|p| matches!(h.as_mut().map(|h| h.open_encoder(p)), Some(Err(VideoError::Job { code: ErrorCode::Unsupported, .. }))));
+    let point = EncodeParams { bitrate_kbps: 0, vt_quality_permille: Some(800), ..params() };
+    let opened = h.as_mut().map(|h| h.open_encoder(&point).map(|job| job.hardware));
+    all &= check("video: VT quality requires a matching capability and exactly one rate mode", refused && matches!(opened, Some(Ok(true))), &opened);
 
     all
 }

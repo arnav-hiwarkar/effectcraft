@@ -176,7 +176,14 @@ impl StandIn {
             }
         };
         self.encoder = Some(encoder);
-        say(&VideoReply::EncodeOpened { job: open.job, codec_config: base64(&config), delay, reorder: Some(reorder), hardware: false });
+        say(&VideoReply::EncodeOpened {
+            job: open.job,
+            codec_config: base64(&config),
+            delay,
+            reorder: Some(reorder),
+            hardware: false,
+            vt_quality_permille: None,
+        });
         self.open = Some(open);
     }
 

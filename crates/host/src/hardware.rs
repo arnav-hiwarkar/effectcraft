@@ -1,6 +1,6 @@
 //! Exports through a hardware video helper (`docs/video-helper-protocol.md`).
 //!
-//! **Not used by EffectCraft.** There is no helper program yet, and no setting, environment
+//! **Not used by EffectCraft.** The helper is a standalone prototype. No setting, environment
 //! variable, command or project turns this on: [`crate::session`] exports with
 //! [`crate::FileExporter`]. Tests and the `hardware_export` example build a [`HardwareExporter`]
 //! themselves and name the program it runs.
@@ -26,6 +26,8 @@ const MAX_EXCHANGE: u64 = 256 << 20;
 pub struct VideoHelperEncoder {
     command: Box<dyn Fn() -> Command + Send + Sync>,
     pub options: Options,
+    /// Opt in to the VT helper experiment. The original bitrate remains the software fallback.
+    pub vt_quality_permille: Option<u16>,
     /// What starting the helper and opening the encoder may take together.
     pub start_timeout: Duration,
 }
@@ -33,7 +35,12 @@ pub struct VideoHelperEncoder {
 impl VideoHelperEncoder {
     pub fn new(command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
         let load_timeout = Duration::from_secs(60);
-        Self { command: Box::new(command), options: Options { load_timeout, ..Options::default() }, start_timeout: Duration::from_secs(30) }
+        Self {
+            command: Box::new(command),
+            options: Options { load_timeout, ..Options::default() },
+            start_timeout: Duration::from_secs(30),
+            vt_quality_permille: None,
+        }
     }
 }
 
@@ -53,9 +60,20 @@ fn failure(e: VideoError) -> ExportError {
 
 impl HardwareVideo for VideoHelperEncoder {
     fn open<'a>(&'a self, r: &HardwareRequest, stop: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
-        let mut helper = VideoHelper::start_for_export((self.command)(), self.options, self.start_timeout, stop).map_err(refusal)?;
+        let mut command = (self.command)();
         let mut why = "the video helper found no hardware encoder".to_string();
+        if let Some(q) = self.vt_quality_permille {
+            if !(1..=1000).contains(&q) {
+                return Err(HardwareRefusal::Declined("VT quality must be from 1 to 1000".into()));
+            }
+            command.arg(format!("--vt-quality-permille={q}"));
+            why = format!("no hardware encoder advertised VT quality {q}/1000");
+        }
+        let mut helper = VideoHelper::start_for_export(command, self.options, self.start_timeout, stop).map_err(refusal)?;
         for device in helper.devices().to_vec() {
+            if self.vt_quality_permille.is_some() && device.api != "VideoToolbox" {
+                continue;
+            }
             let (codec, profile) = match r.codec {
                 HardwareCodec::H264 => (Codec::H264, "high"),
                 HardwareCodec::Hevc => (Codec::Hevc, "main"),
@@ -66,14 +84,18 @@ impl HardwareVideo for VideoHelperEncoder {
                 width: r.width,
                 height: r.height,
                 rate: r.rate,
-                bitrate_kbps: r.bitrate_kbps,
+                bitrate_kbps: if self.vt_quality_permille.is_some() { 0 } else { r.bitrate_kbps },
+                vt_quality_permille: self.vt_quality_permille,
                 profile: profile.into(),
                 keyint: r.keyint,
                 colour: Colour { primaries: r.primaries.into(), transfer: r.transfer.into(), matrix: r.matrix.into(), range: ColourRange::Limited },
             };
             match helper.open_encoder_bounded(&params, MAX_EXCHANGE) {
                 Ok(opened) => {
-                    let description = format!("{} ({}, {}), helper {}", device.api, device.name, device.driver, helper.version());
+                    let mut description = format!("{} ({}, {}), helper {}", device.api, device.name, device.driver, helper.version());
+                    if let Some(q) = self.vt_quality_permille {
+                        description.push_str(&format!(", VT quality {q}/1000"));
+                    }
                     return Ok(Box::new(Job { helper, opened, description }));
                 }
                 // (the next device may take it)

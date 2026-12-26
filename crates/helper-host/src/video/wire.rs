@@ -71,6 +71,9 @@ pub struct EncodeOpen {
     pub height: u32,
     pub rate: [u32; 2],
     pub bitrate_kbps: u32,
+    /// Experimental VT quality replaces bitrate. A quality job puts zero in bitrate_kbps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vt_quality_permille: Option<u16>,
     pub profile: String,
     pub keyint: u32,
     pub colour: Colour,
@@ -178,6 +181,8 @@ pub enum VideoReply {
         reorder: Option<u32>,
         #[serde(default)]
         hardware: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vt_quality_permille: Option<u16>,
     },
     /// `frame` is `null` for the batch that answers `encode.flush`.
     #[serde(rename = "encode.packets")]
@@ -263,6 +268,7 @@ mod tests {
             height: 1080,
             rate: [30, 1],
             bitrate_kbps: 15_000,
+            vt_quality_permille: None,
             profile: "high".into(),
             keyint: 60,
             colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },

@@ -1,7 +1,7 @@
 //! Export a composition through a video helper program, for people who write or test one
 //! (`docs/video-helper-protocol.md`). EffectCraft itself never starts a video helper.
 //!
-//! `hardware_export HELPER PROJECT COMP OUTPUT h264|hevc [KBPS]`; with `-` for HELPER the built-in
+//! `hardware_export HELPER PROJECT COMP OUTPUT h264|hevc [KBPS [--vt-quality-permille=Q]]`; with `-` for HELPER the built-in
 //! encoder runs, to compare. It prints which encoder ran and, when it was not the helper, why.
 
 use std::process::{Command, ExitCode};
@@ -23,17 +23,26 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [helper, project, comp, output, format, rest @ ..] = &args[..] else {
-        return Err("usage: hardware_export HELPER|- PROJECT COMP OUTPUT h264|hevc [KBPS]".into());
+    let usage = "usage: hardware_export HELPER|- PROJECT COMP OUTPUT h264|hevc [KBPS [--vt-quality-permille=1..1000]]";
+    let [helper, project, comp, output, format, rest @ ..] = &args[..] else { return Err(usage.into()) };
+    let quality = match rest {
+        [] | [_] => None,
+        [_, flag] if helper != "-" && matches!(format.as_str(), "h264" | "hevc") => {
+            let q = flag.strip_prefix("--vt-quality-permille=").and_then(|v| v.parse::<u16>().ok()).filter(|q| (1..=1000).contains(q));
+            Some(q.ok_or(usage)?)
+        }
+        _ => return Err(usage.into()),
     };
     let mut s = effectcraft_host::headless_session();
     if helper != "-" {
         let program = std::path::absolute(helper).map_err(|e| e.to_string())?;
-        s.exporter = Some(Arc::new(HardwareExporter::new(VideoHelperEncoder::new(move || {
+        let mut encoder = VideoHelperEncoder::new(move || {
             let mut c = Command::new(&program);
             c.arg("--effectcraft-helper");
             c
-        }))));
+        });
+        encoder.vt_quality_permille = quality;
+        s.exporter = Some(Arc::new(HardwareExporter::new(encoder)));
     }
     s.execute("file.open", json!({"path": project})).map_err(|e| e.to_string())?;
     for k in 0..s.project.render_queue.len() {

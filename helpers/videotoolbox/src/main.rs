@@ -38,7 +38,7 @@ mod helper {
 
     use serde_json::{Value, json};
 
-    use crate::vt::{MAX_PENDING, MAX_SIDE, ParamSets, VtCodec, VtConfig, VtEncoder, VtPacket};
+    use crate::vt::{MAX_PENDING, MAX_SIDE, ParamSets, RateControl, VtCodec, VtConfig, VtEncoder, VtPacket};
 
     /// What every protocol line starts with.
     const MAGIC: &str = "@ec-helper ";
@@ -87,6 +87,18 @@ mod helper {
 
     /// Requests come from EffectCraft; one that does not fit the protocol ends the helper.
     pub fn run() -> Result<(), String> {
+        // Probe only the requested mode. Ordinary clients incur no quality probe or settings.
+        let mut quality = None;
+        for arg in std::env::args_os().skip(1) {
+            let arg = arg.to_str().ok_or("invalid helper argument")?;
+            if arg == "--effectcraft-helper" {
+                continue;
+            }
+            let q = arg.strip_prefix("--vt-quality-permille=").and_then(|v| v.parse::<u16>().ok()).filter(|q| (1..=1000).contains(q));
+            if quality.replace(q.ok_or("expected --vt-quality-permille=1..1000")?).is_some() {
+                return Err("multiple quality settings".into());
+            }
+        }
         let (mut file, mut job) = (None::<File>, None::<Job>);
         for line in std::io::stdin().lock().lines() {
             let request: Value = serde_json::from_str(&line.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -95,15 +107,20 @@ mod helper {
                 "hello" => {
                     let path = request["frames"].as_str().ok_or("no exchange file")?;
                     file = Some(File::options().read(true).write(true).open(path).map_err(|e| e.to_string())?);
-                    say(&hello())?;
+                    say(&hello(quality))?;
                 }
                 "encode.open" => {
                     let id = number(&request, "job")?;
-                    match open(id, &request) {
+                    match open(id, &request, quality) {
                         Ok(new) => {
-                            say(
-                                &json!({"op": "encode.opened", "job": id, "codec_config": base64(&new.record), "delay": MAX_PENDING, "reorder": 0, "hardware": new.encoder.uses_hardware()}),
-                            )?;
+                            let mut reply = json!({
+                                "op": "encode.opened", "job": id, "codec_config": base64(&new.record),
+                                "delay": MAX_PENDING, "reorder": 0, "hardware": new.encoder.uses_hardware(),
+                            });
+                            if let Some(q) = new.config.control.quality() {
+                                reply["vt_quality_permille"] = json!(q);
+                            }
+                            say(&reply)?;
                             job = Some(new);
                         }
                         Err((code, message)) => say(&json!({"op": "error", "job": id, "code": code, "message": message}))?,
@@ -154,14 +171,18 @@ mod helper {
     }
 
     /// Codecs that open a hardware session on this machine, not a list of what might.
-    fn hello() -> Value {
+    fn hello(quality: Option<u16>) -> Value {
+        let (control, mode) = match quality {
+            Some(q) => (RateControl::QualityPermille(q), "vt_quality_permille"),
+            None => (RateControl::BitrateKbps(10_000), "bitrate"),
+        };
         let mut encode = vec![];
         for (codec, name, profile) in [(VtCodec::H264, "h264", "high"), (VtCodec::Hevc, "hevc", "main")] {
-            let probe = VtConfig { codec, width: 1920, height: 1080, timescale: 30, frame_duration: 1, keyframe_interval: 60, kbps: 10_000 };
+            let probe = VtConfig { codec, width: 1920, height: 1080, timescale: 30, frame_duration: 1, keyframe_interval: 60, control };
             match VtEncoder::new(probe) {
                 Ok(_) => encode.push(json!({
                     "codec": name, "profiles": [profile], "bit_depths": [8], "min_size": [64, 64],
-                    "max_size": [MAX_SIDE, MAX_SIDE], "rate_control": ["bitrate"],
+                    "max_size": [MAX_SIDE, MAX_SIDE], "rate_control": [mode],
                 })),
                 Err(e) => eprintln!("no hardware {name}: {e}"),
             }
@@ -179,7 +200,7 @@ mod helper {
         })
     }
 
-    fn open(id: u64, r: &Value) -> Result<Job, Refusal> {
+    fn open(id: u64, r: &Value, quality: Option<u16>) -> Result<Job, Refusal> {
         let unsupported = |why: String| ("unsupported", why);
         let codec = match (r["codec"].as_str(), r["profile"].as_str()) {
             (Some("h264"), Some("high")) => VtCodec::H264,
@@ -192,6 +213,11 @@ mod helper {
         }
         let read = || -> Result<(VtConfig, Vec<Region>), String> {
             let rate = |i: usize| r["rate"][i].as_u64().and_then(|v| u32::try_from(v).ok()).ok_or("rate is missing");
+            let control = match (quality, r.get("vt_quality_permille"), small(r, "bitrate_kbps")?) {
+                (None, None, kbps @ 1..) => RateControl::BitrateKbps(kbps),
+                (Some(q), Some(value), 0) if value.as_u64() == Some(u64::from(q)) => RateControl::QualityPermille(q),
+                _ => return Err("rate control differs from the probed mode or quality".into()),
+            };
             let config = VtConfig {
                 codec,
                 width: small(r, "width")?,
@@ -199,7 +225,7 @@ mod helper {
                 timescale: rate(0)?,
                 frame_duration: rate(1)?,
                 keyframe_interval: small(r, "keyint")?,
-                kbps: small(r, "bitrate_kbps")?,
+                control,
             };
             let slots = r["slots"].as_array().ok_or("slots are missing")?;
             Ok((config, slots.iter().map(|s| region(&s["out"])).collect::<Result<_, _>>()?))
