@@ -259,6 +259,72 @@ mod tests {
     }
 
     #[test]
+    fn a_spliced_movie_and_seeks_into_each_group_decode_like_a_continuous_encode() {
+        use craft_video::hevc::{Encoder, EncoderConfig, Frame, RateControl, decode::Decoder};
+
+        // Original 16x16 planes. Groups A and B differ only in the chroma
+        // of their interior picture. X A | A | B | B A | short tail.
+        let chroma = [40, 50, 60, 100, 80, 100, 100, 80, 100, 100, 180, 100, 100, 180, 100, 100, 80, 100, 200];
+        let make = || {
+            let mut cfg = EncoderConfig::new(16, 16, 30_000, 1001);
+            cfg.keyint = 3;
+            cfg.rate = RateControl::ConstantQp(24);
+            Encoder::new(cfg).unwrap()
+        };
+        let picture = |encoder: &mut Encoder, u| {
+            let frame = Frame { y: &[96; 256], u: &[u; 64], v: &[128; 64], y_stride: 16, uv_stride: 8 };
+            let p = encoder.encode(&frame).unwrap();
+            Packet { data: p.data, key: p.keyframe, cto: 0 }
+        };
+        let mut continuous = make();
+        let hvcc = continuous.hvcc();
+        let mut reference = Vec::new();
+        for &u in &chroma {
+            picture(&mut continuous, u);
+            reference.push(continuous.last_reconstruction().unwrap().clone());
+        }
+        let fresh = |samples: &[u16]| {
+            let mut encoder = make();
+            samples.iter().map(|&u| picture(&mut encoder, u)).collect::<Vec<_>>()
+        };
+        let hits = [Hit { at: 6, source: 3, captured: 6 }, Hit { at: 12, source: 6, captured: 9 }, Hit { at: 15, source: 3, captured: 9 }];
+        let mut dict = Dictionary::new(&hits, 3, 1 << 20).unwrap();
+        let mut movie = Vec::new();
+        let mut write = |packets: &[Packet]| movie.extend(packets.iter().map(|p| p.data.clone()));
+        let intro = fresh(&chroma[..6]);
+        dict.append(&intro[..4], 6).unwrap();
+        dict.append(&intro[4..], 6).unwrap();
+        write(&intro);
+        write(dict.group(&hits[0]).unwrap());
+        let changed = fresh(&chroma[9..12]);
+        dict.append(&changed, 9).unwrap();
+        write(&changed);
+        write(dict.group(&hits[1]).unwrap());
+        write(dict.group(&hits[2]).unwrap());
+        write(&fresh(&chroma[18..]));
+        assert_eq!(movie.len(), reference.len());
+
+        for start in (0..movie.len()).step_by(3) {
+            let mut decoder = Decoder::from_hvcc(&hvcc).unwrap();
+            let mut decoded = Vec::new();
+            for (i, data) in movie.iter().enumerate().skip(start) {
+                decoded.extend(decoder.decode(data, i as i64 * 1001).unwrap());
+            }
+            decoded.extend(decoder.flush());
+            assert_eq!(decoded.len(), reference.len() - start);
+            for (i, frame) in (start..).zip(decoded) {
+                assert_eq!(frame.pts, i as i64 * 1001);
+                for (c, plane) in [&frame.y, &frame.u, &frame.v].into_iter().enumerate() {
+                    let (width, stride) = if c == 0 { (16, frame.y_stride) } else { (8, frame.uv_stride) };
+                    for (at, &value) in reference[i][c].iter().enumerate() {
+                        assert_eq!(plane.get(at / width * stride + at % width), value, "seek {start}, frame {i}, plane {c}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sync_flags_alone_cannot_authorize_reordered_or_non_idr_groups() {
         use craft_video::hevc::{Encoder, EncoderConfig, Frame, RateControl};
 
