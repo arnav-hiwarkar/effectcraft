@@ -1367,6 +1367,34 @@ fn registry_badges_match_the_gpu_implementation() {
 }
 
 #[test]
+fn point_effect_store_matches_separate_depth_rounding() {
+    use effectcraft_render::{Accelerator, FxStep};
+    let Some(g) = gpu() else { return };
+    if !g.ctx.has_kernel("pointwise") {
+        return;
+    }
+    let id = "ec.generate.fill";
+    let spec = effectcraft_effects::find(id).unwrap();
+    let params = particles::params(id, &[("color", c(0.25, 0.5, 0.75)), ("opacity", n(50.0))]);
+    let ctx = effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: [73.0, 41.0], seed: 0, adjustment: false, env: Default::default() };
+    let chain = [FxStep { spec, ctx }];
+    let mut input = effectcraft_effects::Buf { img: pattern(13, 73, 41), offset: [0.0; 2], scale: 1.0 };
+    for (i, p) in input.img.data.iter_mut().enumerate() {
+        p[3] = (i % 321) as f32 / 128.0;
+    }
+    let float = g.effects(&chain, &input, None).unwrap();
+    assert!(float.img.data.iter().any(|p| p[3] > 1.0));
+    for levels in [255.0, 32768.0] {
+        let mut e = crate::context::Enc::new(&g.ctx);
+        let src = g.ctx.upload_image(&float.img).unwrap();
+        let separate = crate::ops::quantize(&mut e, &src, levels);
+        let want = e.download(&separate).unwrap();
+        let fused = g.effects(&chain, &input, Some(levels)).unwrap();
+        assert_eq!(fused.img, want);
+    }
+}
+
+#[test]
 fn quantization_preserves_cpu_levels_and_half_step_neighbors() {
     let Some(g) = gpu() else { return };
     for levels in [255.0_f32, 32768.0] {

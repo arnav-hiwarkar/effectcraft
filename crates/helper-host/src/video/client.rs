@@ -19,8 +19,8 @@ use super::check_hello;
 use super::jobs::{Jobs, MAX_BYTES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, SendError, Verdict};
 use super::vt;
 use super::wire::{
-    Codec, Colour, ColourRange, Device, EncodeOpen, ErrorCode, HELPER_ARG, MAX_LINE, PictureLayout, Region, Slot, SurfaceLayout, VIDEO_VERSION, VideoReply,
-    VideoRequest, parse_with_json, request_line,
+    Codec, Colour, ColourRange, Device, EncodeOpen, ErrorCode, HELPER_ARG, MAX_LINE, NvencCq, PictureLayout, Region, Slot, SurfaceLayout, VIDEO_VERSION,
+    VideoReply, VideoRequest, parse_stdout, request_line,
 };
 use crate::blocklist;
 use crate::frames::Exchange;
@@ -170,24 +170,36 @@ impl Input<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HevcRate {
+    Fixed(u8),
+    Target(NvencCq),
+}
+
 /// Rate request prepared by the operator's bridge. This is not a driver measurement.
 #[derive(serde::Deserialize)]
 pub struct BridgeReceipt {
     live_probe: Option<probe::LiveProbe>,
+    #[serde(default, deserialize_with = "super::wire::nvenc_object")]
     nvenc_trial: Option<probe::NvencTrial>,
+    #[serde(default, deserialize_with = "super::wire::nvenc_object")]
+    nvenc_cq_probe: Option<probe::CqEvidence>,
     provider: String,
     profile: String,
     bit_depth: u8,
     probe_frames: u32,
     d3d11va_verified_frames: Option<u32>,
-    #[serde(default, deserialize_with = "probe::compact_object")]
+    #[serde(default, deserialize_with = "probe::named_object")]
     mf_compact: Option<probe::CompactProbe>,
     /// Optional operator-selected speed trial. Effective settings are unknown.
     pub requested_intel: Option<String>,
     requested_mode: Option<String>,
+    #[serde(default, deserialize_with = "probe::named_object")]
+    requested_vaapi: Option<probe::VaapiQueue>,
     probe_inputs: Option<u32>,
     requested_rate: BridgeRate,
     cqp_probe: Option<[String; 3]>,
+    b1_probe: Option<[(i64, i64, String); 4]>,
 }
 
 #[derive(serde::Deserialize)]
@@ -199,6 +211,8 @@ struct BridgeRate {
     buffer_kbits: u32,
     driver_readback: bool,
     hevc_cqp: Option<u8>,
+    #[serde(default, deserialize_with = "super::wire::nvenc_object")]
+    nvenc_cq: Option<NvencCq>,
 }
 
 impl BridgeReceipt {
@@ -210,9 +224,15 @@ impl BridgeReceipt {
             && !self.requested_rate.driver_readback
     }
 
+    fn vaapi_hold(&self) -> Option<u64> {
+        self.requested_vaapi.as_ref()?.hold_frames
+    }
+
     fn matches_cqp(&self, api: &str, profile: &str, depth: u8, qp: u8) -> bool {
         let rate = &self.requested_rate;
         self.matches_session(api, profile, depth)
+            && self.vaapi_hold().is_none()
+            && self.b1_probe.is_none()
             && matches!((profile, depth), ("main", 8) | ("main10", 10))
             && (1..=51).contains(&qp)
             && rate.mode == "cqp"
@@ -237,6 +257,14 @@ impl BridgeReceipt {
     }
 
     pub fn confirmed_request(&self, api: &str, profile: &str, depth: u8, average: u32) -> Option<&'static str> {
+        // A held VAAPI movie must be selected explicitly with its exact length.
+        if self.vaapi_hold().is_some() {
+            return None;
+        }
+        self.bitrate_request(api, profile, depth, average)
+    }
+
+    fn bitrate_request(&self, api: &str, profile: &str, depth: u8, average: u32) -> Option<&'static str> {
         let rate = &self.requested_rate;
         if !self.matches_session(api, profile, depth)
             || rate.average_kbps != average
@@ -386,8 +414,11 @@ impl<'a> VideoHelper<'a> {
         stop: Option<&'a AtomicBool>,
         adapter: Option<isolation::Adapter>,
     ) -> Result<Self, VideoError> {
-        let block_id = adapter.as_ref().map_or(BLOCK_ID, isolation::Adapter::launch_id);
-        if blocklist::is_blocked(block_id) {
+        let blocked = match &adapter {
+            Some(adapter) => blocklist::video_blocked(adapter.launch_id()),
+            None => blocklist::is_blocked(BLOCK_ID),
+        };
+        if blocked {
             return Err(VideoError::Helper("the video helper was turned off after it stopped 3 times; retry it in Settings".into()));
         }
         let failed = |what: &str, e: std::io::Error| VideoError::Request(format!("can't {what} the frame exchange file: {e}"));
@@ -482,6 +513,11 @@ impl<'a> VideoHelper<'a> {
         self.open_with_limits(&params, 2, max_exchange_bytes, Some(vt::Trial::new(point)), None)
     }
 
+    /// Require the capped quality capability and a live differential probe.
+    pub fn open_nvenc_cq(&mut self, p: &EncodeParams, target: NvencCq, max_exchange_bytes: u64) -> Result<Opened, VideoError> {
+        self.open_with_limits(p, 2, max_exchange_bytes, None, Some(HevcRate::Target(target)))
+    }
+
     /// Refuse the session before returning a usable job unless the bridge
     /// receipt matches and the caller verifies the coded samples against hvcC.
     pub fn open_cqp_encoder_bounded(
@@ -491,7 +527,7 @@ impl<'a> VideoHelper<'a> {
         max_exchange_bytes: u64,
         verify: impl FnOnce(&[u8], &[Vec<u8>; 3]) -> bool,
     ) -> Result<Opened, VideoError> {
-        let mut opened = self.open_with_limits(p, 2, max_exchange_bytes, None, Some(qp))?;
+        let mut opened = self.open_with_limits(p, 2, max_exchange_bytes, None, Some(HevcRate::Fixed(qp)))?;
         let probe = opened.bridge.as_ref().and_then(|receipt| {
             let device = self.devices.iter().find(|device| device.id == p.device)?;
             let depth = if p.profile == "main10" { 10 } else { 8 };
@@ -517,7 +553,7 @@ impl<'a> VideoHelper<'a> {
         max_slots: usize,
         max_exchange_bytes: u64,
         vt: Option<vt::Trial>,
-        hevc_cqp: Option<u8>,
+        hevc: Option<HevcRate>,
     ) -> Result<Opened, VideoError> {
         self.alive()?;
         if !self.state.is_empty() {
@@ -533,6 +569,11 @@ impl<'a> VideoHelper<'a> {
         let out_len = (in_len / 4).max(1 << 20);
         let count = (MAX_BYTES_IN_FLIGHT / in_len).clamp(1, max_slots as u64);
         let (slots, end) = layout(0, in_len, out_len, count);
+        let (hevc_cqp, nvenc_cq) = match hevc {
+            Some(HevcRate::Fixed(qp)) => (Some(qp), None),
+            Some(HevcRate::Target(target)) => (None, Some(target)),
+            None => (None, None),
+        };
         let build = |job| EncodeOpen {
             job,
             device: p.device.clone(),
@@ -542,6 +583,7 @@ impl<'a> VideoHelper<'a> {
             rate: p.rate,
             bitrate_kbps: p.bitrate_kbps,
             hevc_cqp,
+            nvenc_cq,
             vt_quality_permille: p.vt_quality_permille,
             profile: p.profile.clone(),
             bit_depth: picture.bit_depth,
@@ -552,7 +594,7 @@ impl<'a> VideoHelper<'a> {
         // A request that can't be written is found before the job, the ids and the regions exist.
         request_line(&VideoRequest::EncodeOpen(build(self.jobs.next_id()))).map_err(VideoError::Request)?;
         self.check_stop()?;
-        let (device, surface, repeat_surface) = self.negotiate_input(p, picture, hevc_cqp)?;
+        let (device, surface, repeat_surface) = self.negotiate_input(p, picture, hevc)?;
         let nvenc = device.api.eq_ignore_ascii_case("nvenc");
         let videotoolbox = device.api.eq_ignore_ascii_case("VideoToolbox");
         let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &build(0), self.start_wait())).transpose()?;
@@ -586,7 +628,7 @@ impl<'a> VideoHelper<'a> {
         };
         let opened = Opened { job, surface, codec_config, delay, reorder, hardware, vt_quality_permille, bridge: self.bridge.take() };
         let requested = if nvenc { self.nvenc_trial.as_deref() } else { None };
-        if !opened.matches_nvenc_trial(requested, p, picture.bit_depth) {
+        if !opened.matches_nvenc_trial(requested, p, picture.bit_depth) || !opened.matches_nvenc_cq(nvenc_cq, p, picture.bit_depth) {
             // A legacy bridge can ignore the setting or lack the new
             // contrast evidence. Refuse the job without blocking the device.
             self.stop(false);
@@ -659,6 +701,12 @@ impl<'a> VideoHelper<'a> {
     /// Planar and surface pictures share a frame sequence and may alternate in one job.
     pub fn submit_surface(&mut self, job: u64, bytes: &[u8]) -> Result<(), VideoError> {
         self.submit_input(job, Input::Surface(bytes))
+    }
+
+    /// Retention is negotiated independently of surface upload support.
+    /// A new job has no previous surface yet, even when repeats are available.
+    pub fn supports_surface_repeat(&self, job: u64) -> bool {
+        self.state.get(&job).is_some_and(|state| state.repeat_surface)
     }
 
     /// Submit another display tick for the last surface. False means the caller
@@ -786,7 +834,7 @@ impl<'a> VideoHelper<'a> {
     }
 
     /// Reject unsupported jobs, otherwise report whether this job also accepts surfaces.
-    fn negotiate_input(&self, p: &EncodeParams, picture: PictureLayout, hevc_cqp: Option<u8>) -> Result<(&Device, bool, bool), VideoError> {
+    fn negotiate_input(&self, p: &EncodeParams, picture: PictureLayout, hevc: Option<HevcRate>) -> Result<(&Device, bool, bool), VideoError> {
         let depth = picture.bit_depth;
         let refuse = |why: String| Err(VideoError::Job { code: ErrorCode::Unsupported, message: why });
         let codec = match p.codec {
@@ -799,11 +847,16 @@ impl<'a> VideoHelper<'a> {
         if p.rate.contains(&0) || p.keyint == 0 {
             return refuse("the frame rate and keyframe interval must be positive".into());
         }
-        let control = match (p.vt_quality_permille, p.bitrate_kbps, hevc_cqp) {
+        let control = match (p.vt_quality_permille, p.bitrate_kbps, hevc) {
             (None, 1.., None) => "bitrate",
             (Some(1..=1000), 0, None) => "vt_quality_permille",
-            (None, 0, Some(1..=51)) if p.codec == Codec::Hevc && p.keyint >= 2 => "hevc_cqp",
-            _ => return refuse("choose one supported bitrate, VT quality or HEVC fixed-QP setting".into()),
+            (None, 0, Some(HevcRate::Fixed(1..=51))) if p.codec == Codec::Hevc && p.keyint >= 2 => "hevc_cqp",
+            (None, 0, Some(HevcRate::Target(NvencCq { quality: 1..=51, peak_kbps: 1..=1_250_000 })))
+                if p.codec == Codec::Hevc && p.keyint >= 2 && device.api.eq_ignore_ascii_case("nvenc") && self.nvenc_trial.is_none() =>
+            {
+                "nvenc_cq"
+            }
+            _ => return refuse("choose one supported bitrate, VT quality, HEVC fixed QP or NVENC target quality setting".into()),
         };
         if p.colour.range != ColourRange::Limited {
             return refuse("the video helper requires limited range".into());
@@ -1127,8 +1180,14 @@ impl<'a> VideoHelper<'a> {
                 log::warn!("video helper: could not wait for the killed child: {e}");
             }
         }
-        let id = self.active_device.as_deref().or_else(|| self.adapter.as_ref().map(isolation::Adapter::launch_id)).unwrap_or(BLOCK_ID);
-        if count && blocklist::note_crash(id) {
+        if !count {
+            return;
+        }
+        let blocked = match &self.adapter {
+            Some(adapter) => blocklist::note_video_crash(self.active_device.as_deref().unwrap_or_else(|| adapter.launch_id())),
+            None => blocklist::note_crash(BLOCK_ID),
+        };
+        if blocked {
             log::warn!("video helper: stopped {} times, turned off", blocklist::CRASH_LIMIT);
         }
     }
@@ -1273,24 +1332,22 @@ fn spawn(cmd: &mut Command) -> Result<Conn, String> {
                     let _ = tx.send(Line::Closed);
                     return;
                 }
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buf);
-                    match parse_with_json(&line) {
-                        Some(reply) => {
-                            let reply = reply.map(|(reply, json)| {
-                                let receipt = match &reply {
-                                    VideoReply::EncodeOpened { .. } | VideoReply::EncodeFlushed { .. } => json.to_owned(),
-                                    _ => String::new(),
-                                };
-                                Incoming { reply, receipt }
-                            });
-                            if tx.send(Line::Reply(reply)).is_err() {
-                                return;
-                            }
+                Ok(_) => match parse_stdout(&buf) {
+                    Some(reply) => {
+                        let reply = reply.map(|(reply, json)| {
+                            let receipt = match &reply {
+                                VideoReply::EncodeOpened { .. } | VideoReply::EncodeFlushed { .. } => json.to_owned(),
+                                _ => String::new(),
+                            };
+                            Incoming { reply, receipt }
+                        });
+                        let broken = reply.is_err();
+                        if tx.send(Line::Reply(reply)).is_err() || broken {
+                            return;
                         }
-                        None => log::info!("video helper: {}", line.trim_end()),
                     }
-                }
+                    None => log::info!("video helper: {}", String::from_utf8_lossy(&buf).trim_end()),
+                },
             }
         }
     });
