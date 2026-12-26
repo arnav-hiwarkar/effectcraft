@@ -1,5 +1,5 @@
 //! Classic 3D runs on the GPU (`classic3d.wgsl`): the CPU prepares the planes
-//! ([`Renderer::prepare_3d_run`](effectcraft_render::Renderer::prepare_3d_run): layer buffers,
+//! ([`Renderer::prepare_3d_run_windowed`](effectcraft_render::Renderer::prepare_3d_run_windowed): layer buffers,
 //! homographies, materials, lights, track mattes, bokeh depth of field), the GPU packs the
 //! buffers into one atlas texture and runs the per-pixel depth sort, lighting, ray-cast shadows
 //! and blending of `render::three_d::compose` in one kernel.
@@ -10,7 +10,7 @@ use std::sync::{Arc, Weak};
 use effectcraft_effects::Buf;
 use effectcraft_geom::Mat4;
 use effectcraft_project::LightKind;
-use effectcraft_render::three_d::{LightState, PlaneGeo, Run3d};
+use effectcraft_render::three_d::{LightState, Matte3d, PlaneGeo, Run3d};
 
 use crate::context::{Enc, GpuImage, Params};
 use crate::ops::mode_id;
@@ -121,32 +121,71 @@ fn write_light(w: &mut Words, l: &LightState) {
     w.d([l.shadow_darkness, l.shadow_diffusion, 0.0, 0.0]);
 }
 
-const PLANE_BYTES: usize = 12 * 16;
+const PLANE_BYTES: usize = 13 * 16;
 const GEO_BYTES: usize = 10 * 16;
 const LIGHT_BYTES: usize = 6 * 16;
 
-/// One-based shader indices (zero means no matte) and the distinct masks in
-/// binding order. Validate before uploading planes or copying any mask pixels.
-fn matte_layout<'a>(planes: impl Iterator<Item = Option<&'a Arc<Vec<f32>>>>, pixels: usize, limit: u64) -> Option<(Vec<u32>, Vec<&'a [f32]>)> {
+/// Dense preparation remains available to callers with full-size masks.
+pub(crate) trait Matte {
+    fn factors(&self) -> &Arc<Vec<f32>>;
+    fn window(&self, out: (u32, u32)) -> ([u32; 4], bool);
+}
+
+impl Matte for Arc<Vec<f32>> {
+    fn factors(&self) -> &Arc<Vec<f32>> {
+        self
+    }
+
+    fn window(&self, out: (u32, u32)) -> ([u32; 4], bool) {
+        ([0, 0, out.0, out.1], false)
+    }
+}
+
+impl Matte for Matte3d {
+    fn factors(&self) -> &Arc<Vec<f32>> {
+        &self.values
+    }
+
+    fn window(&self, _: (u32, u32)) -> ([u32; 4], bool) {
+        (self.rect, self.inverted)
+    }
+}
+
+/// One-based mask indices (zero means no matte) and the distinct arrays in
+/// binding order. Validate every view, even when it reuses an allocation.
+fn matte_layout<'a, M: Matte + 'a>(
+    planes: impl Iterator<Item = Option<&'a M>>,
+    out: (u32, u32),
+    limit: u64,
+) -> Option<(Vec<u32>, Vec<&'a [f32]>)> {
     let mut indices = Vec::with_capacity(planes.size_hint().0);
     let mut masks = Vec::new();
     let mut seen = HashMap::new();
+    let mut count = 0usize;
     for matte in planes {
         let Some(m) = matte else {
             indices.push(0);
             continue;
         };
-        if m.len() != pixels {
+        let ([x, y, w, h], _) = m.window(out);
+        let values = m.factors();
+        if x.checked_add(w)? > out.0 || y.checked_add(h)? > out.1 || (w as usize).checked_mul(h as usize)? != values.len() {
             return None;
         }
-        let index = *seen.entry(Arc::as_ptr(m)).or_insert_with(|| {
-            masks.push(m.as_slice());
-            masks.len()
-        });
-        indices.push(u32::try_from(index).ok()?);
+        let index = match seen.entry(Arc::as_ptr(values)) {
+            std::collections::hash_map::Entry::Occupied(i) => *i.get(),
+            std::collections::hash_map::Entry::Vacant(i) => {
+                count = count.checked_add(values.len())?;
+                masks.push(values.as_slice());
+                *i.insert(u32::try_from(masks.len()).ok()?)
+            }
+        };
+        indices.push(index);
     }
-    let bytes = masks.len().checked_mul(pixels)?.checked_mul(size_of::<f32>())?;
-    (bytes as u64 <= limit).then_some((indices, masks))
+    // One-based offsets reserve zero for no matte. Empty windows can
+    // occur after the last stored value. Enc::data pads to four words.
+    let bytes = count.max(4).checked_mul(size_of::<f32>())?;
+    (count < u32::MAX as usize && bytes as u64 <= limit).then_some((indices, masks))
 }
 
 #[derive(Clone, Copy)]
@@ -167,7 +206,7 @@ impl Atlas {
         self.image.width as usize * self.image.height as usize * 16
     }
 
-    fn regions(&self, run: &Run3d) -> Option<Vec<Region>> {
+    fn regions<M>(&self, run: &Run3d<M>) -> Option<Vec<Region>> {
         run.planes
             .iter()
             .map(|p| {
@@ -178,7 +217,7 @@ impl Atlas {
     }
 }
 
-fn plane_textures(e: &mut Enc, run: &Run3d) -> Option<(GpuImage, Vec<Region>)> {
+fn plane_textures<M>(e: &mut Enc, run: &Run3d<M>) -> Option<(GpuImage, Vec<Region>)> {
     // The circle of confusion depends on the current view. A source allocation
     // alone can only prove a plane without an accelerator-side blur.
     let plain = run.planes.iter().all(|p| p.dof.is_none());
@@ -245,7 +284,7 @@ fn plane_textures(e: &mut Enc, run: &Run3d) -> Option<(GpuImage, Vec<Region>)> {
 
 /// Composite a prepared Classic 3D run over `canvas`. `None` when it cannot run here (the
 /// caller draws it on the CPU).
-pub(crate) fn draw_run(e: &mut Enc, run: &Run3d, canvas: &GpuImage) -> Option<GpuImage> {
+pub(crate) fn draw_run<M: Matte>(e: &mut Enc, run: &Run3d<M>, canvas: &GpuImage) -> Option<GpuImage> {
     // FXC (DirectX 12) may fail to build the kernel (#613): the caller renders the run on the CPU.
     if !e.g.has_kernel("classic3d") {
         return None;
@@ -260,15 +299,31 @@ pub(crate) fn draw_run(e: &mut Enc, run: &Run3d, canvas: &GpuImage) -> Option<Gp
     {
         return None;
     }
-    let pixels = (w as usize).checked_mul(h as usize)?;
     let limits = e.g.device.limits();
-    let (matte_indices, masks) =
-        matte_layout(run.planes.iter().map(|p| p.matte.as_ref()), pixels, limits.max_storage_buffer_binding_size.min(limits.max_buffer_size))?;
-    let (atlas, regions) = plane_textures(e, run)?;
-    let mut mattes = Vec::with_capacity(masks.len() * pixels);
-    for mask in masks {
-        mattes.extend_from_slice(mask);
+    let limit = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+    if run.planes.len().checked_mul(PLANE_BYTES)? as u64 > limit {
+        return None;
     }
+    let (matte_indices, masks) = matte_layout(run.planes.iter().map(|p| p.matte.as_ref()), (w, h), limit)?;
+    let mut offsets = vec![0u32];
+    let mut next = 1u32;
+    for mask in &masks {
+        offsets.push(next);
+        next += mask.len() as u32;
+    }
+    let mut packed = Vec::new();
+    let mattes = match masks.as_slice() {
+        [] => &[][..],
+        [only] => *only,
+        _ => {
+            packed.try_reserve_exact((next - 1) as usize).ok()?;
+            for &mask in &masks {
+                packed.extend_from_slice(mask);
+            }
+            packed.as_slice()
+        }
+    };
+    let (atlas, regions) = plane_textures(e, run)?;
     let mut planes = Words::default();
     let mut geos = Words::default();
     let mut n_geos = 0u32;
@@ -284,7 +339,9 @@ pub(crate) fn draw_run(e: &mut Enc, run: &Run3d, canvas: &GpuImage) -> Option<Gp
         let flags = p.draw as u32 | (p.preserve as u32) << 1 | (p.mat.accepts_lights as u32) << 2;
         planes.u([n_geos, p.geos.len() as u32, flags, mode_id(p.mode)]);
         planes.u([p.mat.casts_shadows, p.mat.accepts_shadows, p.layer_id, p.order as u32]);
-        planes.u([matte, run.seed ^ p.layer_id, p.samples.max(p.geos.len()) as u32, 0]);
+        let (rect, inverted) = p.matte.as_ref().map_or(([0; 4], false), |m| m.window((w, h)));
+        planes.u([offsets[matte as usize], run.seed ^ p.layer_id, p.samples.max(p.geos.len()) as u32, u32::from(inverted)]);
+        planes.u(rect);
         for g in &p.geos {
             write_geo(&mut geos, g);
         }
@@ -302,7 +359,7 @@ pub(crate) fn draw_run(e: &mut Enc, run: &Run3d, canvas: &GpuImage) -> Option<Gp
     let gb = e.bytes(geos.at_least(GEO_BYTES));
     let lb = e.bytes(lights.at_least(LIGHT_BYTES));
     let cb = e.bytes(casters.at_least(16));
-    let mb = e.data(&mattes);
+    let mb = e.data(mattes);
     let mut p = Params::default();
     p.u[0] = [run.planes.len() as u32, run.lights.len() as u32, run.casters.len() as u32, 0];
     let out = e.scratch(w, h);
@@ -328,12 +385,12 @@ mod tests {
         let distinct = Arc::new((*a).clone());
         let planes = [Some(&a), None, Some(&distinct), Some(&shared)];
         let cap = (2 * size_of_val(a.as_slice())) as u64;
-        let (indices, masks) = matte_layout(planes.into_iter(), a.len(), cap).unwrap();
+        let (indices, masks) = matte_layout(planes.into_iter(), (a.len() as u32, 1), cap).unwrap();
         assert_eq!(indices, [1, 0, 2, 1]);
         assert!(std::ptr::eq(masks[0], a.as_slice()));
         assert!(std::ptr::eq(masks[1], distinct.as_slice()));
-        assert!(matte_layout(planes.into_iter(), a.len(), cap - 1).is_none());
-        assert!(matte_layout(planes.into_iter(), a.len() + 1, cap).is_none());
+        assert!(matte_layout(planes.into_iter(), (a.len() as u32, 1), cap - 1).is_none());
+        assert!(matte_layout(planes.into_iter(), (a.len() as u32 + 1, 1), cap).is_none());
     }
 
     #[test]

@@ -890,13 +890,25 @@ fn occlusion(c: &Item, p: Vec3, l: &LightState) -> [f32; 3] {
 
 // accelerator export
 
+/// A screen-space matte with its constant exterior. The factors inside
+/// the rectangle already include any inversion.
+#[derive(Clone, Debug)]
+pub struct Matte3d {
+    /// Row-major factors shared by all planes of one layer.
+    pub values: Arc<Vec<f32>>,
+    /// Output origin and stored dimensions, [x, y, width, height].
+    pub rect: [u32; 4],
+    /// Use one outside the rectangle when set, zero otherwise.
+    pub inverted: bool,
+}
+
 /// A Classic 3D run prepared for an accelerator ([`Renderer::prepare_3d_run`]): every plane
 /// with its geometry, material and buffer, ready for the per-pixel depth sort, lighting and
 /// ray-cast shadows of `draw_run` on another device.
 #[derive(Clone, Debug)]
-pub struct Run3d {
+pub struct Run3d<M = Arc<Vec<f32>>> {
     /// Drawn planes in stack order, then shadow casters from outside the run (`draw` false).
-    pub planes: Vec<Plane3d>,
+    pub planes: Vec<Plane3d<M>>,
     /// Indices (into `planes`) of the shadow casters, in the CPU's order.
     pub casters: Vec<usize>,
     pub lights: Vec<LightState>,
@@ -906,7 +918,7 @@ pub struct Run3d {
 
 /// One plane of a [`Run3d`].
 #[derive(Clone, Debug)]
-pub struct Plane3d {
+pub struct Plane3d<M = Arc<Vec<f32>>> {
     /// The layer buffer (blending space; depth of field already applied unless `dof` is set).
     pub buf: Arc<Buf>,
     /// Depth of field for the accelerator to apply to `buf` (`bounds` are then the padded
@@ -921,8 +933,8 @@ pub struct Plane3d {
     pub mat: Material,
     pub opacity: f32,
     pub draw: bool,
-    /// Screen-space track matte factor (output size, row-major).
-    pub matte: Option<Arc<Vec<f32>>>,
+    /// Screen-space factors, dense by default or a shared [`Matte3d`] window.
+    pub matte: Option<M>,
     pub preserve: bool,
     /// World → layer, and the (blurred) buffer's layer-space bounds.
     pub winv: Mat4,
@@ -938,6 +950,14 @@ pub struct Plane3d {
 /// Prepare a run of 3D layers for an accelerator. `None` when the run must be drawn on the CPU
 /// (adjustment, wireframe or environment background layers, Advanced 3D).
 pub(crate) fn gpu_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32)) -> Option<Run3d> {
+    prepare_run(r, ctx, run, out, |m| m.dense(out))
+}
+
+pub(crate) fn gpu_run_windowed(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32)) -> Option<Run3d<Matte3d>> {
+    prepare_run(r, ctx, run, out, |m| m.window(out))
+}
+
+fn prepare_run<M>(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32), pack: impl Fn(&ScreenMatte) -> M) -> Option<Run3d<M>> {
     if run.is_empty() || run.iter().any(|l| l.switches.adjustment || l.environment_background || r.quality(l) == effectcraft_project::Quality::Wireframe) {
         return None;
     }
@@ -947,7 +967,7 @@ pub(crate) fn gpu_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u3
     // Depth of field is left to the accelerator (its blur runs where the planes are drawn).
     let rd = Renderer { defer_dof: true, ..*r };
     let g = gather(&rd, ctx, run, out);
-    let planes: Vec<Plane3d> = g
+    let planes: Vec<Plane3d<M>> = g
         .items
         .into_iter()
         .chain(g.extra)
@@ -962,7 +982,7 @@ pub(crate) fn gpu_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u3
             mat: it.mat,
             opacity: it.opacity,
             draw: it.draw,
-            matte: it.matte.map(|m| m.dense(out)),
+            matte: it.matte.as_deref().map(&pack),
             preserve: it.preserve,
             winv: it.winv,
             bounds: it.bounds,

@@ -6,7 +6,7 @@ use effectcraft_color::BlendMode;
 use effectcraft_project::{Layer, MatteKind};
 use rayon::prelude::*;
 
-use super::{Item, Surface, composite_into, prepare_all, scene_lights};
+use super::{Item, Matte3d, Surface, composite_into, prepare_all, scene_lights};
 use crate::color::PxRect;
 use crate::layers::{join_rect, matte_factor};
 use crate::{EvalCtx, Renderer};
@@ -18,7 +18,7 @@ pub(super) enum ScreenMatte {
         y: usize,
         width: usize,
         height: usize,
-        values: Vec<f32>,
+        values: Arc<Vec<f32>>,
         outside: f32,
         expanded: OnceLock<Arc<Vec<f32>>>,
     },
@@ -35,7 +35,7 @@ impl ScreenMatte {
             y: area.y0 as usize,
             width: width as usize,
             height: height as usize,
-            values,
+            values: Arc::new(values),
             outside: matte_factor([0.0; 4], kind),
             expanded: OnceLock::new(),
         }
@@ -52,8 +52,18 @@ impl ScreenMatte {
         }
     }
 
-    /// The accelerator still takes a dense array. Materialize it only for
-    /// that caller, once even when a layer yields several planes.
+    pub(super) fn window(&self, out: (u32, u32)) -> Matte3d {
+        match self {
+            Self::Full(values) => Matte3d { values: values.clone(), rect: [0, 0, out.0, out.1], inverted: false },
+            Self::Window { x, y, width, height, values, outside, .. } => Matte3d {
+                values: values.clone(),
+                rect: [*x as u32, *y as u32, *width as u32, *height as u32],
+                inverted: *outside == 1.0,
+            },
+        }
+    }
+
+    /// Compatibility for dense consumers. Expand only once per layer.
     pub(super) fn dense(&self, out: (u32, u32)) -> Arc<Vec<f32>> {
         match self {
             Self::Full(values) => values.clone(),
