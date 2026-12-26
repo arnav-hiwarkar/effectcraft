@@ -975,7 +975,7 @@ mod tests {
         let frame =
             craft_video::prores::decode_frame_with(&actual[0].data, &craft_video::prores::DecodeOptions { bit_depth: Some(10), threads: false }).unwrap();
         let alpha = frame.alpha.unwrap();
-        assert!(alpha.iter().copied().eq(pixels.chunks_exact(4).map(|p| (f32::from(p[3]) * 1023.0 / 255.0).round() as u16)));
+        assert!(alpha.iter().copied().eq(pixels.as_chunks::<4>().0.iter().map(|p| (f32::from(p[3]) * 1023.0 / 255.0).round() as u16)));
         assert!(encoder.encode(&pixels[1..], 2).is_err());
     }
 

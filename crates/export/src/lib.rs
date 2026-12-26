@@ -936,7 +936,7 @@ mod tests {
             let decoded = image::load_from_memory(file.get_ref()).unwrap();
             assert_eq!((decoded.width(), decoded.height()), (w, h));
             assert_eq!(decoded.color().bits_per_pixel(), (8 * n) as u16);
-            assert!(decoded.as_bytes().iter().eq(pixels.chunks_exact(4).flat_map(|p| &p[..n])));
+            assert!(decoded.as_bytes().iter().eq(pixels.as_chunks::<4>().0.iter().flat_map(|p| &p[..n])));
         }
     }
 
