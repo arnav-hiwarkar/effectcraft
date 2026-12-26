@@ -67,8 +67,8 @@ pub(crate) fn render<'g>(e: &mut Enc<'g>, r: &Renderer, comp_id: ItemId, t: Tick
     render_with_tail(e, r, comp_id, t, |_, _, _, _| false)
 }
 
-/// A movie sink may consume the last 2D draw itself. Offer it only after
-/// damage reuse declines and when no colour transform follows that draw.
+/// A movie sink may consume the last 2D draw itself when it lies above the
+/// reusable prefix and no colour transform follows that draw.
 /// The sink is responsible for the final layer's bit-depth quantization.
 /// The last argument tells it whether this is also the first draw on the
 /// transparent root canvas. A nested or collapsed draw cannot claim this.
@@ -88,25 +88,26 @@ pub(crate) fn render_with_tail<'a>(
     if r.depth() > 16 || !e.g.fits(w, h) {
         return None;
     }
-    let mut canvas = match crate::damage::draw(e, r, &ctx, (w, h)) {
-        Some(result) => result?,
-        None => {
-            let mut canvas = e.zeros(w, h);
-            let mut deferred = false;
-            draw_layers(e, r, &ctx, &mut canvas, |e, layer, first| {
-                deferred = r.depth() == 0
-                    && r.pipe().from_blend().is_none()
-                    && r.output_pipe().output().is_none()
-                    && r.output_pipe().output_hdr().is_none()
-                    && defer(e, &ctx, layer, first);
-                deferred
-            })?;
-            if deferred {
-                return Some(canvas);
-            }
-            canvas
-        }
+    let visible = r.visible_layers(&ctx);
+    // Resolve occlusion and required hidden reads before preparing a prefix.
+    // Keep the original indices for 3D runs and the movie tail's first flag.
+    let first = first_seen(r, &ctx, &visible, (w, h));
+    let (start, mut canvas) = match crate::damage::draw(e, r, &ctx, (w, h), &visible[first..]) {
+        Some((count, result)) => (first + count, result?),
+        None => (first, e.zeros(w, h)),
     };
+    let mut deferred = false;
+    draw_layers(e, r, &ctx, &mut canvas, &visible, start, |e, layer, first| {
+        deferred = r.depth() == 0
+            && r.pipe().from_blend().is_none()
+            && r.output_pipe().output().is_none()
+            && r.output_pipe().output_hdr().is_none()
+            && defer(e, &ctx, layer, first);
+        deferred
+    })?;
+    if deferred {
+        return Some(canvas);
+    }
     let pipe = r.pipe();
     if let Some(c) = pipe.from_blend() {
         canvas = ops::convert(e, &canvas, &c);
@@ -143,7 +144,9 @@ fn on_cpu(e: &mut Enc, canvas: &mut GpuImage, f: impl FnOnce(&mut Image)) -> Opt
 }
 
 fn draw_comp<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, canvas: &mut GpuImage) -> Option<()> {
-    draw_layers(e, r, ctx, canvas, |_, _, _| false)
+    let visible = r.visible_layers(ctx);
+    let first = first_seen(r, ctx, &visible, (canvas.width, canvas.height));
+    draw_layers(e, r, ctx, canvas, &visible, first, |_, _, _| false)
 }
 
 /// The first of the `visible` layers that is not hidden by one above it. Footage hides those below
@@ -164,11 +167,11 @@ fn draw_layers<'a>(
     r: &Renderer<'a>,
     ctx: &EvalCtx<'a>,
     canvas: &mut GpuImage,
+    visible: &[&'a Layer],
+    mut i: usize,
     mut defer: impl FnMut(&mut Enc, &'a Layer, bool) -> bool,
 ) -> Option<()> {
-    let visible = r.visible_layers(ctx);
     let levels = r.pipe().levels;
-    let mut i = first_seen(r, ctx, &visible, (canvas.width, canvas.height));
     while i < visible.len() {
         // A device that ran out of memory (or was lost) on an earlier layer fails every later
         // one: give the frame back to the CPU now instead of drawing the rest of the comp.
@@ -236,7 +239,7 @@ fn draw_3d<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Laye
         }
         return Some(());
     }
-    match r.prepare_3d_run(ctx, run, (canvas.width, canvas.height)).and_then(|prep| crate::classic3d::draw_run(e, &prep, canvas)) {
+    match r.prepare_3d_run_windowed(ctx, run, (canvas.width, canvas.height)).and_then(|prep| crate::classic3d::draw_run(e, &prep, canvas)) {
         Some(img) => *canvas = img,
         None => on_cpu(e, canvas, |img| r.draw_3d_run(ctx, run, img))?,
     }
