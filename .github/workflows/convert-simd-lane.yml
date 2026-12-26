@@ -21,6 +21,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 12
       - run: |
           lscpu
           rustc -Vv
@@ -30,3 +31,53 @@ jobs:
       - run: cargo test --locked -p effectcraft-raster
       - run: cargo clippy --locked -p effectcraft-raster --all-targets -- -D warnings
       - run: cargo fmt -p effectcraft-raster --check
+      - name: Paired single-worker conversion screen against pixel-lanes
+        env:
+          RAYON_NUM_THREADS: '1'
+        run: |
+          git show a7e813c8e87c8aa0e01f90034e86f9f78b7de3ec:crates/raster/src/yuv.rs | sed '/^pub mod surface;/d' > crates/raster/src/pixel_lanes.rs
+          echo 'pub mod pixel_lanes;' >> crates/raster/src/lib.rs
+          cat >> crates/raster/src/yuv/tests.rs <<'RS'
+
+          #[test]
+          fn paired_screen() {
+              use std::{hint::black_box, time::Instant};
+              let arch = pulp::Arch::new();
+              println!("native {arch:?}");
+              assert!(!matches!(arch, pulp::Arch::Scalar));
+              for (w,h) in [(1920,1080), (1919,1079), (3840,2160), (32,1080)] {
+                  let rgba = picture(w,h);
+                  for bits in [8,10] {
+                      let mut bytes = [Planes::default(),Planes::default()];
+                      let mut words = [Planes::default(),Planes::default()];
+                      let mut samples = vec![];
+                      let repeat = 1 + 16_000_000 / (w*h);
+                      for trial in 0..8 {
+                          let mut ns = [0.0;2];
+                          for k in [trial % 2, 1 - trial % 2] {
+                              let start = Instant::now();
+                              for _ in 0..repeat {
+                                  if bits == 8 {
+                                      let f = [crate::pixel_lanes::rgba_to_yuv420, rgba_to_yuv420][k];
+                                      let p = &mut bytes[k];
+                                      f(black_box(&rgba), w,h,&mut p.y,&mut p.u,&mut p.v);
+                                      black_box(p);
+                                  } else {
+                                      let f = [crate::pixel_lanes::rgba_to_yuv420_bits, rgba_to_yuv420_bits][k];
+                                      let p = &mut words[k];
+                                      f(black_box(&rgba), w,h,10,&mut p.y,&mut p.u,&mut p.v);
+                                      black_box(p);
+                                  }
+                              }
+                              ns[k] = start.elapsed().as_nanos() as f64 / (repeat * w * h) as f64;
+                          }
+                          assert!(bytes[0] == bytes[1] && words[0] == words[1]);
+                          if trial != 0 {samples.push(ns[0]/ns[1]);}
+                      }
+                      samples.sort_by(f64::total_cmp);
+                      println!("paired {w}x{h} {bits}-bit base/new median {:.3}x range {:.3}..{:.3}",samples[3],samples[0],samples[6]);
+                  }
+              }
+          }
+          RS
+          cargo test --locked -p effectcraft-raster --lib paired_screen -- --nocapture
