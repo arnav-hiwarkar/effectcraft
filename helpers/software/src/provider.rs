@@ -1,0 +1,114 @@
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, Read, Seek};
+use std::os::unix::fs::MetadataExt;
+
+use crate::{Install, Provider, Request, invalid};
+
+pub(super) fn pinned(
+    provider: Provider,
+    install: &Install<'_>,
+    sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>,
+) -> io::Result<File> {
+    let name = match provider {
+        Provider::SvtAv1P10 => "SvtAv1EncApp",
+        Provider::AomAv1Realtime8 => "aomenc",
+        Provider::KvazaarHevcFast => "kvazaar",
+    };
+    let path = install.executable;
+    if !path.is_absolute() || path.file_name() != Some(OsStr::new(name)) {
+        return Err(invalid("expected the absolute path of the selected encoder"));
+    }
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || meta.mode() & 0o6022 != 0 || meta.mode() & 0o111 == 0 {
+        return Err(invalid("expected a regular executable without set-id or group/world write"));
+    }
+    // Require an immutable trusted installation. Execute this descriptor, never
+    // resolve the name again after fingerprinting it.
+    let mut file = File::open(path)?;
+    let identity = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec());
+    if identity(&meta) != identity(&file.metadata()?) {
+        return Err(invalid("encoder changed while opening"));
+    }
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic)?;
+    if &magic != b"\x7fELF" {
+        return Err(invalid("expected a native ELF encoder"));
+    }
+    file.rewind()?;
+    if sha256(&mut file)? != install.expected_sha256 || identity(&meta) != identity(&file.metadata()?) {
+        return Err(invalid("encoder pin mismatch or executable changed during hashing"));
+    }
+    Ok(file)
+}
+
+impl Request {
+    pub(super) fn argv(self) -> Vec<String> {
+        let Self { provider, width, height, fps_num, fps_den, frames, target_kbps } = self;
+        let fps = format!("{fps_num}/{fps_den}");
+        let mut args = Vec::new();
+        let mut pairs = |items: &[(&str, &str)]| {
+            for &(flag, value) in items {
+                args.push(flag.to_owned());
+                args.push(value.to_owned());
+            }
+        };
+        match provider {
+            Provider::SvtAv1P10 => pairs(&[
+                ("-i", "stdin"),
+                ("-b", "/dev/stdout"),
+                ("--progress", "0"),
+                ("-w", &width.to_string()),
+                ("-h", &height.to_string()),
+                ("-n", &frames.to_string()),
+                ("--fps-num", &fps_num.to_string()),
+                ("--fps-denom", &fps_den.to_string()),
+                ("--input-depth", "8"),
+                ("--preset", "10"),
+                ("--pred-struct", "1"),
+                ("--lookahead", "0"),
+                ("--rc", "2"),
+                ("--tbr", &target_kbps.to_string()),
+                ("--color-primaries", "1"),
+                ("--transfer-characteristics", "1"),
+                ("--matrix-coefficients", "1"),
+                ("--color-range", "0"),
+            ]),
+            Provider::AomAv1Realtime8 => {
+                args.extend([
+                    "--codec=av1", "--ivf", "--i420", "--bit-depth=8", "--input-bit-depth=8",
+                    "--passes=1", "--rt", "--cpu-used=8", "--lag-in-frames=0", "--end-usage=cbr",
+                    "--color-primaries=bt709", "--transfer-characteristics=bt709",
+                    "--matrix-coefficients=bt709", "--color-range=studio",
+                ].map(String::from));
+                args.extend([
+                    format!("--width={width}"),
+                    format!("--height={height}"),
+                    format!("--fps={fps}"),
+                    format!("--timebase={fps_den}/{fps_num}"),
+                    format!("--target-bitrate={target_kbps}"),
+                    "-o".into(), "-".into(), "-".into(),
+                ]);
+            }
+            Provider::KvazaarHevcFast => {
+                pairs(&[
+                    ("--input", "-"),
+                    ("--output", "-"),
+                    ("--input-res", &format!("{width}x{height}")),
+                    ("--input-fps", &fps),
+                    ("--input-bitdepth", "8"),
+                    ("--preset", "fast"),
+                    ("--gop", "0"),
+                    ("--owf", "0"),
+                    ("--bitrate", &(target_kbps * 1000).to_string()),
+                    ("--colorprim", "bt709"),
+                    ("--transfer", "bt709"),
+                    ("--colormatrix", "bt709"),
+                    ("--range", "tv"),
+                ]);
+                args.extend(["--no-open-gop", "--aud"].map(String::from));
+            }
+        }
+        args
+    }
+}
