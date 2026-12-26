@@ -37,8 +37,8 @@ pub(super) struct Replay<'a> {
     stop: Option<&'a AtomicBool>,
     seed: Option<Seed>,
     previous: Option<Source>,
-    #[cfg(test)]
     hits: usize,
+    rebuilt: usize,
 }
 
 impl<'a> Replay<'a> {
@@ -58,8 +58,8 @@ impl<'a> Replay<'a> {
             stop,
             seed: None,
             previous: None,
-            #[cfg(test)]
             hits: 0,
+            rebuilt: 0,
         })
     }
 
@@ -81,10 +81,7 @@ impl<'a> Replay<'a> {
             }
             let packet = seed.packets[self.next].clone();
             self.next = (self.next + 1) % self.interval;
-            #[cfg(test)]
-            {
-                self.hits += 1;
-            }
+            self.hits = self.hits.saturating_add(1);
             return Ok(Decision::Replay(packet));
         }
         if complete && self.next != 0 {
@@ -94,6 +91,7 @@ impl<'a> Replay<'a> {
                 if self.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                     return Err(ExportError::Cancelled);
                 }
+                self.rebuilt = self.rebuilt.saturating_add(1);
                 if enc.encode(&input).map_err(enc_err)? != *expected {
                     return Err(enc_err("AV1 group prefix changed during reconstruction"));
                 }
@@ -125,6 +123,15 @@ impl<'a> Replay<'a> {
             };
             seed.remaining = left;
             seed.packets.push(packet.clone());
+        }
+    }
+}
+
+impl Drop for Replay<'_> {
+    fn drop(&mut self) {
+        if self.hits > 0 {
+            log::debug!(target: "effectcraft_export", "AV1 static group lane replayed={} rebuilt={} encodes_avoided={}",
+                self.hits, self.rebuilt, self.hits.saturating_sub(self.rebuilt));
         }
     }
 }
@@ -196,7 +203,9 @@ mod tests {
                 }
                 // A whole group and a two-frame prefix. Even a lossy
                 // encoder that hides the edit must miss on its input.
-                assert_eq!(cached.replay.as_ref().unwrap().hits, (plane + 1) * 6);
+                let replay = cached.replay.as_ref().unwrap();
+                assert_eq!(replay.hits, (plane + 1) * 6);
+                assert_eq!(replay.rebuilt, (plane + 1) * 2);
             }
         }
     }
