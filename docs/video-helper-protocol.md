@@ -348,8 +348,10 @@ The hook is whole-request-or-nothing, and the choice of encoder is made once, be
   fail closed. Header checks cannot establish reconstruction quality or achieved bitrate.
 - **Bounded memory.** At most two input pictures in the exchange file, with a 256 MiB per-job
   limit. At 3840×2160 Main10 with delay eight, negotiated reuse needs 62,208,000 bytes
-  instead of 118,195,200 bytes. The file is filled when reserved so a full `/dev/shm`
-  causes refusal before input.
+  instead of 118,195,200 bytes. On Linux the host reserves new space with default-mode
+  `fallocate` in chunks of at most 1 MiB. Unsupported filesystems and other platforms use
+  zero writes. Both paths reserve space before input, so a full `/dev/shm` causes refusal
+  before frame zero. Cancellation and startup time are checked between chunks.
 - **No hang.** Waits (hello, open, frame, flush) watch the stop flag every 50 ms; a stop kills
   the helper. Frame timeout 30 s; the whole of start-up shares one 30 s deadline for an export
   (not the 600 s load timeout: nobody waits 10 minutes before the first frame).

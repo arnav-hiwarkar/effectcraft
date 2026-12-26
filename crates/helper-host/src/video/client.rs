@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 mod isolation;
 mod pressure;
 mod probe;
+mod reservation;
 
 use super::check_hello;
 use super::jobs::{Jobs, MAX_BYTES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, SendError, Verdict};
@@ -1209,9 +1210,9 @@ impl<'a> VideoHelper<'a> {
     fn grow(&mut self, len: u64) -> Result<(), VideoError> {
         let failed = |e| VideoError::Request(format!("can't reserve {} MiB for the frame exchange: {e}", len.div_ceil(1 << 20)));
         let mut at = self.exchange_file()?.seek(SeekFrom::End(0)).map_err(failed)?;
-        // Fill the file before handing it to the encoder. Revisit cancellation and
-        // the provider's share of startup time between writes, including flush space.
-        let zeros = vec![0; len.saturating_sub(at).min(1 << 20) as usize];
+        // Reserve real space before input. Check cancellation and the
+        // provider's remaining startup time between chunks, including flush.
+        let mut reservation = reservation::Growth::default();
         loop {
             self.check_stop()?;
             if self.start_by.is_some() && self.start_wait().is_zero() {
@@ -1220,9 +1221,7 @@ impl<'a> VideoHelper<'a> {
             if at >= len {
                 return Ok(());
             }
-            let n = zeros.len().min(usize::try_from(len - at).unwrap_or(zeros.len()));
-            self.exchange_file()?.write_all(zeros.get(..n).unwrap_or_default()).map_err(failed)?;
-            at += n as u64;
+            at += reservation.extend(self.exchange_file()?, at, len - at).map_err(failed)?;
         }
     }
 
