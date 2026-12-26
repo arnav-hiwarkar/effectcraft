@@ -1046,7 +1046,7 @@ impl<'a> Renderer<'a> {
 
     /// Clip only the matte's destination. The layer stays intact so an
     /// inverted matte still acts wherever its own picture is transparent.
-    fn mask_crop(&self, ctx: &EvalCtx, (m, kind): (&Layer, MatteKind), crop: (Image, u32, u32), size: (u32, u32)) -> (Image, u32, u32) {
+    pub(crate) fn mask_crop(&self, ctx: &EvalCtx, (m, kind): (&Layer, MatteKind), crop: (Image, u32, u32), size: (u32, u32)) -> (Image, u32, u32) {
         let (ref iso, x, y) = crop;
         let area = color::PxRect { x0: x, y0: y, x1: x.saturating_add(iso.width), y1: y.saturating_add(iso.height) };
         // A large constant provider does not need a source plane or a

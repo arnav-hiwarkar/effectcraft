@@ -775,3 +775,62 @@ fn a_hidden_shutter_matte_damages_both_landings_even_at_an_odd_edge() {
         assert_eq!(inverted.damage(id, at(0), at(1), &DrawnRects::default()), Damage::Whole);
     }
 }
+
+/// A moving card can stay local even if the provider is a full-size
+/// solid or an inverted shutter that vanishes before the card does.
+#[test]
+fn moving_card_tiles_rebuild_the_exterior_of_an_inverted_matte() {
+    use effectcraft_color::BlendMode;
+    use effectcraft_project::{BitDepth, MatteKind, TrackMatte};
+
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    for (kind, moving) in [
+        (MatteKind::Luma, false),
+        (MatteKind::AlphaInverted, true),
+        (MatteKind::LumaInverted, true),
+    ] {
+        let (mut p, id, mut comp) = setup();
+        p.settings.bit_depth = BitDepth::Bpc8;
+        comp.width = 201;
+        comp.height = 101;
+        comp.enable_motion_blur = true;
+        let (w, h) = if moving { (13, 9) } else { (comp.width, comp.height) };
+        let mut mask = solid(&mut p, &comp, [0.8, 0.47, 0.2], w, h);
+        mask.switches.video = false;
+        mask.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(71.0);
+        if moving {
+            mask.switches.motion_blur = true;
+            mask.out_point = at(2);
+            position(&mut mask, &[(at(0), 35.25), (at(2), 5.75)]);
+        }
+        let mut card = solid(&mut p, &comp, [0.86, 0.13, 0.45], 33, 19);
+        card.switches.motion_blur = true;
+        card.track_matte = Some(TrackMatte { layer: mask.id, kind });
+        card.blend_mode = BlendMode::Screen;
+        position(&mut card, &[(at(0), 4.25), (at(3), 97.5)]);
+        let base = solid(&mut p, &comp, [0.2, 0.1, 0.25], comp.width, comp.height);
+        comp.layers.extend([card, mask, base]);
+        *p.comp_mut(id).unwrap() = comp;
+        for scale in [1.0, 0.5] {
+            let r = Renderer::new(&p, &NoFootage, RenderOpts { scale, ..Default::default() });
+            // Profiling forces the reference to materialize the provider.
+            let timings = std::sync::Mutex::default();
+            let reference = Renderer { profile: Some(&timings), ..r };
+            let mut last = reference.comp_frame_cpu(id, at(0));
+            let rects = DrawnRects::default();
+            for k in 1..=3 {
+                let next = reference.comp_frame_cpu(id, at(k));
+                assert_ne!(last, next);
+                let Damage::Rect(c) = r.damage(id, at(k - 1), at(k), &rects) else { panic!("lost card for {kind:?} at {k}") };
+                let patch = r.solid_matte_tile(id, at(k), c).expect("card must avoid the whole canvas");
+                let crop = next.crop(i64::from(c.x0), i64::from(c.y0), c.x1 - c.x0, c.y1 - c.y0);
+                assert_eq!(r.comp_region_packed(id, at(k), c, Pack::Straight), crop.packed(Pack::Straight));
+                for (j, row) in patch.data.chunks_exact(patch.width as usize).enumerate() {
+                    let i = (c.y0 as usize + j) * last.width as usize + c.x0 as usize;
+                    last.data[i..i + row.len()].copy_from_slice(row);
+                }
+                assert!(last.data.iter().zip(&next.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?}, {scale}, {k}");
+            }
+        }
+    }
+}

@@ -190,8 +190,8 @@ impl<'a> Renderer<'a> {
         };
         for l in above {
             let present = below.iter().any(|b| b.id == l.id);
-            // A fixed fill permits even inverted mattes. Changing or
-            // entering fills need the positive pair's two-time bounds.
+            // With a fixed fill only the provider can change. Otherwise
+            // include both fill footprints, even outside an inverted matte.
             if l.track_matte.is_some() {
                 let damage = if present && !l.props.any_animated() {
                     self.solid_matte_damage(&then, &now, l, (w, h))

@@ -29,10 +29,9 @@ impl Landing {
 }
 
 impl Renderer<'_> {
-    fn positive_pair<'a>(&self, ctx: &EvalCtx<'a>, layer: &Layer) -> Option<(&'a Layer, MatteKind)> {
+    fn solid_pair<'a>(&self, ctx: &EvalCtx<'a>, layer: &Layer) -> Option<(&'a Layer, MatteKind)> {
         let (matte, kind) = self.track_matte(ctx, layer)?;
-        if !matches!(kind, MatteKind::Alpha | MatteKind::Luma)
-            || !matches!(layer.blend_mode, BlendMode::Normal | BlendMode::Screen)
+        if !matches!(layer.blend_mode, BlendMode::Normal | BlendMode::Screen)
             || matte.track_matte.is_some()
             || self.pipe.levels.is_none()
             || self.pipe.to_blend().is_some()
@@ -65,27 +64,93 @@ impl Renderer<'_> {
     /// The matte can be active even with its video switch off. It can
     /// also have its own motion blur, which a center-time key cannot see.
     pub(super) fn matte_damage(&self, then: &EvalCtx, now: &EvalCtx, layer: &Layer, size: (u32, u32)) -> Option<PxRect> {
-        let (matte, _) = self.positive_pair(now, layer)?;
+        let (matte, kind) = self.solid_pair(now, layer)?;
+        let inverted = matches!(kind, MatteKind::AlphaInverted | MatteKind::LumaInverted);
         let evaluate = |ctx: &EvalCtx| {
             if !layer.is_active_at(ctx.time) {
                 return Some(None);
             }
             let fill = self.solid_landing(ctx, layer, size)?;
-            if !matte.is_active_at(ctx.time) {
-                return Some(None);
-            }
-            Some(Some((fill, self.solid_landing(ctx, matte, size)?)))
+            let mask = if matte.is_active_at(ctx.time) { Some(self.solid_landing(ctx, matte, size)?) } else { None };
+            Some(Some((fill, mask)))
         };
         let old = evaluate(then)?;
         let new = evaluate(now)?;
         if let (Some((a, b)), Some((c, d))) = (&old, &new)
             && a.same(c)
-            && b.same(d)
+            && (match (b, d) {
+                (Some(b), Some(d)) => b.same(d),
+                (None, None) => true,
+                _ => false,
+            })
         {
             return Some(EMPTY);
         }
-        let support = |(a, b): (Landing, Landing)| a.rect.intersect(b.rect);
+        // An inverted provider can reveal the entire fill, including
+        // when it is inactive. Never clip that fill to the provider.
+        let support = |(fill, mask): (Landing, Option<Landing>)| {
+            if inverted { fill.rect } else { mask.map_or(EMPTY, |m| fill.rect.intersect(m.rect)) }
+        };
         Some(join_rect(old.map_or(EMPTY, support), new.map_or(EMPTY, support)))
+    }
+
+    /// Render a single solid foreground on transparent black. Avoid
+    /// generating the plane when its pixel is uniform across the patch.
+    /// A large nonaligned foreground stays on the ordinary canvas path.
+    fn patch_foreground(&self, ctx: &EvalCtx, layer: &Layer, rect: PxRect, size: (u32, u32)) -> Option<(Image, u32, u32)> {
+        let grid = self.solid_grid(layer)?;
+        if u64::from(grid.width) * u64::from(grid.height) > u64::from(size.0) * u64::from(size.1) / 2 {
+            let pixel = self.covering_pixel(ctx, layer, rect)?;
+            return Some((Image::filled(rect.x1 - rect.x0, rect.y1 - rect.y0, pixel), rect.x0, rect.y0));
+        }
+        let buf = self.layer_buf(ctx, layer)?;
+        let pl = self.placement(ctx, layer, &buf);
+        self.isolated_crop(size, &pl, &buf, 1.0, Some(rect))
+    }
+
+    /// Only a positive matte can discard the fill outside its own landing.
+    /// In that case a uniform fill can reuse the provider's allocation.
+    fn matted_patch(
+        &self,
+        ctx: &EvalCtx,
+        layer: &Layer,
+        (matte, kind): (&Layer, MatteKind),
+        rect: PxRect,
+        size: (u32, u32),
+    ) -> Option<(Image, u32, u32)> {
+        let active = matte.is_active_at(ctx.time);
+        let mo = if active { ctx.opacity(matte) as f32 } else { 0.0 };
+        if !(0.0..=1.0).contains(&mo) || !self.solid_grid(matte)?.pixel.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let positive = matches!(kind, MatteKind::Alpha | MatteKind::Luma);
+        if mo == 0.0 {
+            return if positive { Some((Image::new(0, 0), 0, 0)) } else { self.patch_foreground(ctx, layer, rect, size) };
+        }
+        let grid = self.solid_grid(layer)?;
+        if positive
+            && grid.width >= rect.x1 - rect.x0
+            && grid.height >= rect.y1 - rect.y0
+            && let Some(fill) = self.covering_pixel(ctx, layer, rect)
+        {
+            if let Some(q) = self.uniform_matte_pixel(ctx, matte, rect) {
+                let mut pixel = fill;
+                apply_matte_pixel(&mut pixel, q, kind);
+                return Some((Image::filled(rect.x1 - rect.x0, rect.y1 - rect.y0, pixel), rect.x0, rect.y0));
+            }
+            let buf = self.layer_buf(ctx, matte)?;
+            let pl = self.placement(ctx, matte, &buf);
+            let (mut mask, x, y) = self.isolated_crop(size, &pl, &buf, mo, Some(rect))?;
+            for q in &mut mask.data {
+                let mut p = fill;
+                apply_matte_pixel(&mut p, *q, kind);
+                *q = p;
+            }
+            return Some((mask, x, y));
+        }
+        let crop = self.patch_foreground(ctx, layer, rect, size)?;
+        let clipped = Renderer { clip: Some(rect), ..*self };
+        Some(clipped.mask_crop(ctx, (matte, kind), crop, size))
     }
 
     /// Avoid expanding the canvas or generating an entire fill for a small
@@ -116,8 +181,7 @@ impl Renderer<'_> {
             [back, fill] => (*fill, Some(*back)),
             _ => return None,
         };
-        let (matte, kind) = self.positive_pair(&ctx, layer)?;
-        let fill = self.covering_pixel(&ctx, layer, rect)?;
+        let pair = self.solid_pair(&ctx, layer)?;
         let opacity = self.layer_opacity(&ctx, layer);
         if !(0.0..=1.0).contains(&opacity) {
             return None;
@@ -130,33 +194,20 @@ impl Renderer<'_> {
         } else {
             [0.0; 4]
         };
-        let mut tile = Image::filled(rect.x1 - rect.x0, rect.y1 - rect.y0, background);
-        if opacity == 0.0 || !matte.is_active_at(t) {
-            return Some(tile);
+        let (w, h) = (rect.x1 - rect.x0, rect.y1 - rect.y0);
+        if opacity == 0.0 {
+            return Some(Image::filled(w, h, background));
         }
-        let mo = ctx.opacity(matte) as f32;
-        if !(0.0..=1.0).contains(&mo) || !self.solid_grid(matte)?.pixel.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-        if mo == 0.0 {
-            return Some(tile);
-        }
-        let buf = self.layer_buf(&ctx, matte)?;
-        let pl = self.placement(&ctx, matte, &buf);
-        let (mut mask, x, y) = self.isolated_crop(size, &pl, &buf, mo, Some(rect))?;
-        if mask.is_empty() {
-            return Some(tile);
+        let (src, x, y) = self.matted_patch(&ctx, layer, pair, rect, size)?;
+        if src.is_empty() {
+            return Some(Image::filled(w, h, background));
         }
         let (dx, dy) = (x.checked_sub(rect.x0)?, y.checked_sub(rect.y0)?);
-        if dx.checked_add(mask.width)? > tile.width || dy.checked_add(mask.height)? > tile.height {
+        if dx.checked_add(src.width)? > w || dy.checked_add(src.height)? > h {
             return None;
         }
-        for q in &mut mask.data {
-            let mut p = fill;
-            apply_matte_pixel(&mut p, *q, kind);
-            *q = p;
-        }
-        tile.blend_from_at(&mask, dx, dy, layer.blend_mode, opacity, layer.id.0 as u32);
+        let mut tile = Image::filled(w, h, background);
+        tile.blend_from_at(&src, dx, dy, layer.blend_mode, opacity, layer.id.0 as u32);
         self.pipe.quantize(&mut tile);
         Some(tile)
     }
