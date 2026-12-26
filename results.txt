@@ -1,0 +1,19 @@
+movinglong 0 
+zoom 0 
+zoom4k 0 
+grid 0 
+cards 0 
+cards4k 0 
+title 0 
+title4k 0 
+moving 0 
+moving4k 0 
+titlemb 0 
+EffectCraft Intro → /home/runner/work/effectcraft/effectcraft/b/ref.mov (1920×1080, 300 frames, Apple ProRes 422 HQ · RGB)
+done: EffectCraft Intro → /home/runner/work/effectcraft/effectcraft/b/ref.mov in 16.67s
+timing: export took 16.67 s for 300 frames (18.00 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 15.19 s, encoder 15.47 s, writing output 0.07 s. Initial compositor: Software Rendering (no GPU compositor is attached to this session). Encoder: QuickTime (ProRes), profile Apple ProRes 422 HQ, built-in software encoder (not a hardware encoder)
+base           demo      webm   wall   50.17 user   77.44 sys   9.38 rss   3927MB flt    2335k n1 4.23MB fdf2247a91 [PSNR y:40.946324 u:49.930553 v:51.746903 average:42.485515 min:33.663250 max:53.308850 decoded ['300'] packets 300 video 4.226MB] | export took 49.86 s for 300 frames (6.02 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 14.10 s, encoder 
+gops           demo      webm   wall   21.56 user   67.89 sys   6.00 rss   2583MB flt    1419k n1 4.23MB 94b4d3cdaa [PSNR y:40.946324 u:49.930553 v:51.746903 average:42.485515 min:33.663250 max:53.308850 decoded ['300'] packets 300 video 4.226MB] | export took 21.36 s for 300 frames (14.05 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 19.14 s, encoder
+fast           demo      webm   wall   20.15 user   67.83 sys   4.71 rss   1082MB flt    1037k n1 4.23MB fdf2247a91 [PSNR y:40.946324 u:49.930553 v:51.746903 average:42.485515 min:33.663250 max:53.308850 decoded ['300'] packets 300 video 4.226MB] | export took 20.03 s for 300 frames (14.97 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 11.34 s, encoder
+gops           demo      webm   wall   19.80 user   67.85 sys   5.95 rss   2573MB flt    1537k n1 4.23MB 94b4d3cdaa [PSNR y:40.946324 u:49.930553 v:51.746903 average:42.485515 min:33.663250 max:53.308850 decoded ['300'] packets 300 video 4.226MB] | export took 19.60 s for 300 frames (15.31 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 17.65 s, encoder
+fast           demo      webm   wall   19.95 user   67.89 sys   3.96 rss   1059MB flt     756k n1 4.23MB fdf2247a91 [PSNR y:40.946324 u:49.930553 v:51.746903 average:42.485515 min:33.663250 max:53.308850 decoded ['300'] packets 300 video 4.226MB] | export took 19.87 s for 300 frames (15.10 frames/s). Busy time per stage (the stages overlap, so this is not a sum): rendering frames 11.02 s, encoder
