@@ -99,11 +99,28 @@ pictures and lossless patches remain subject to the same cache limit.
 During group fill, a matching owner can supply an already widened full
 picture. A patch's base alone cannot supply that picture. During replay,
 a matching owner can bypass widening and all three plane comparisons. A
-fresh owner verified in a neighboring slot can also qualify if both slots
+fresh owner verified in any slot can also qualify if both slots
 share the very same base and the same patch, or both share the base with
 no patch. Each hit emits the requested slot's own timed sample. The
 ordinary encoder handles partial tails and the cache remains disabled for
 single-group lanes.
+
+Alternating graphics can recur within one group. When retaining a full
+picture at each position would exceed the payload budget, capture also
+looks for earlier matching pictures beyond the immediately preceding
+one. With a new owner, three samples per plane and the first changed
+block of each patched plane can rule candidates out. At most two older
+candidates get a full comparison, including every unchanged span. A miss
+takes the usual patch, full storage or cache refusal path. Sharing saves
+only input storage. Every position retains and pays for its own packet.
+
+For example, five distinct buffers holding 3840 × 2160 4:2:0 words take
+124,416,000 bytes before packets, above the 96 MiB cache ceiling. Two
+retained pictures for an alternating A–B sequence take 49,766,400 bytes
+plus packets. This is a storage calculation. For a tenfold encoder-stage
+gain over twelve equal-cost groups, first capture and all eleven verified
+replays together must cost at most 1.2 ordinary groups. Include fresh
+allocations and a moving subject on a common background in the trial.
 
 On divergence the encoder still processes the entire matching prefix.
 The first sparse submission seeds one scratch picture from the group
