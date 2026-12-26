@@ -192,6 +192,54 @@ impl Piece {
     }
 }
 
+#[test]
+fn cut_misses_reserve_entire_windows_even_for_unknown_frames() {
+    let grid = Grid::Cuts(u32::MAX.into());
+    for frames in [[Some(7); 6], [None; 6]] {
+        let mut starts = Vec::new();
+        let pieces = Stream::cut_with_budget(grid, &frames, &HashSet::from([0]), 6 + 5, |start| {
+            starts.push(start);
+            Hash128::default()
+        });
+        assert_eq!(starts, [0, 1]);
+        assert_eq!(pieces, [Piece::Make { start: 0, end: 6 }]);
+    }
+}
+
+#[test]
+fn cut_search_keeps_the_longest_hits_and_makes_the_entire_unsearched_suffix() {
+    let started = |start| {
+        let mut h = Hash128::default();
+        h.write_u64(start);
+        h
+    };
+    let key = |start, end| {
+        let mut h = started(start);
+        for _ in start..end {
+            h.write(&7_u128.to_le_bytes());
+        }
+        Stream::ended(h, end - start)
+    };
+    let kept = |start, end| Piece::Kept { start, end, key: key(start, end) };
+    let have = HashSet::from([key(0, 2), key(0, 3), key(5, 8), key(8, 9)]);
+    let mut frames = [Some(7); 9];
+    let grid = Grid::Cuts(9);
+    let plan = |grid, budget| Stream::cut_with_budget(grid, &frames, &have, budget, started);
+    // The first hit costs nine visits. Two misses then leave three visits, enough to
+    // see 5..8 but not to finish that window. The gap starts at three, not five.
+    assert_eq!(plan(grid, 9 + 6 + 5 + 3), [kept(0, 3), Piece::Make { start: 3, end: 9 }]);
+    let gap = Piece::Make { start: 3, end: 5 };
+    assert_eq!(plan(grid, 9 + 6 + 5 + 4), [kept(0, 3), gap, kept(5, 8), Piece::Make { start: 8, end: 9 }]);
+    assert_eq!(plan(grid, 9 + 6 + 5 + 4 + 1), [kept(0, 3), gap, kept(5, 8), kept(8, 9)]);
+    let first = [kept(0, 3), Piece::Make { start: 3, end: 9 }];
+    assert_eq!(plan(Grid::Cuts(3), 3), first);
+    assert_eq!(plan(Grid::Every(3), 0), first);
+    assert_eq!(plan(Grid::Each, 0), [Piece::Make { start: 0, end: 8 }, kept(8, 9)]);
+    // An unknown stops the search but leaves an earlier complete match valid.
+    frames[2] = None;
+    assert_eq!(Stream::cut_with_budget(grid, &frames, &have, 9, started), [kept(0, 2), Piece::Make { start: 2, end: 9 }]);
+}
+
 /// The packets since the last key frame.
 #[derive(Default)]
 struct Open {
@@ -320,37 +368,50 @@ impl<'c, 'a> Stream<'c, 'a> {
 
     /// The output cut into the pieces of `have` and the rest.
     fn cut(&self, frames: &[Option<u128>], have: &HashSet<u128>) -> Vec<Piece> {
+        // Each renderer gets its own allowance, even if the first one found nothing.
+        Self::cut_with_budget(self.grid, frames, have, 8 * MAX_FRAMES, |start| self.started(start))
+    }
+
+    fn cut_with_budget(grid: Grid, frames: &[Option<u128>], have: &HashSet<u128>, mut budget: u64, mut started: impl FnMut(u64) -> Hash128) -> Vec<Piece> {
+        let total = frames.len() as u64;
         let mut pieces = Vec::new();
         let (mut start, mut make) = (0, 0);
-        while start < self.total {
-            if let Some((end, key)) = self.piece_at(start, frames, have) {
+        while start < total {
+            // Overlapping cut searches can visit quadratically many frames. Reserve a whole
+            // window even if an unknown frame might end it early: never settle for a shorter
+            // match on exhaustion. The suffix below includes any gap since the last hit.
+            if let Grid::Cuts(n) = grid {
+                let Some(left) = budget.checked_sub(n.min(total - start)) else { break };
+                budget = left;
+            }
+            if let Some((end, key)) = Self::piece_at(grid, start, frames, have, started(start)) {
                 if make < start {
                     pieces.push(Piece::Make { start: make, end: start });
                 }
                 pieces.push(Piece::Kept { start, end, key });
                 (start, make) = (end, end);
             } else {
-                start = match self.grid {
+                start = match grid {
                     Grid::Each | Grid::Cuts(_) => start + 1,
                     Grid::Every(n) => (start / n + 1) * n,
                 };
             }
         }
-        if make < self.total {
-            pieces.push(Piece::Make { start: make, end: self.total });
+        if make < total {
+            pieces.push(Piece::Make { start: make, end: total });
         }
         pieces
     }
 
-    fn piece_at(&self, start: u64, frames: &[Option<u128>], have: &HashSet<u128>) -> Option<(u64, u128)> {
-        let (shortest, longest) = match self.grid {
+    fn piece_at(grid: Grid, start: u64, frames: &[Option<u128>], have: &HashSet<u128>, mut h: Hash128) -> Option<(u64, u128)> {
+        let frames = frames.get(start as usize..)?;
+        let (shortest, longest) = match grid {
             Grid::Each => (1, 1),
-            Grid::Every(n) => (n.min(self.total - start), n),
-            Grid::Cuts(n) => (2.min(self.total - start), n),
+            Grid::Every(n) => (n.min(frames.len() as u64), n),
+            Grid::Cuts(n) => (2.min(frames.len() as u64), n),
         };
-        let mut h = self.started(start);
         let mut found = None;
-        for (n, frame) in (1..=longest).zip(frames.get(start as usize..)?) {
+        for (n, frame) in (1..=longest).zip(frames) {
             let Some(frame) = frame else { break };
             h.write(&frame.to_le_bytes());
             if n >= shortest {
