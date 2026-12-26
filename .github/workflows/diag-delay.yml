@@ -22,20 +22,38 @@ jobs:
         run: |
           set -euo pipefail
           mkdir evidence
+          echo "$GITHUB_SHA" > evidence/harness.txt
           repo=repos/arnav-hiwarkar/effectcraft/actions
+          digest=7f22e1343166d4872dd2a0c6f079e20b8400413c5d030c447ee097c52539fe65
           gh api "$repo/jobs/160596460069" --jq '{id,run_id,run_attempt,head_sha,name,conclusion}' > evidence/build.json
           jq -e '.id==160596460069 and .run_id==51942643700 and .run_attempt==1 and .head_sha=="03bec56907355febbcae70b06b7f8e2b18c24d8c" and .conclusion=="success"' evidence/build.json
-          gh api "$repo/jobs/160596460069/logs" > build.log
-          grep -F ' f76da53f59a68fb20c9d6edd3e37b1cb5f20c02f' build.log > evidence/source.txt
-          grep -F '03bec56907355febbcae70b06b7f8e2b18c24d8c:patches/allfast.patch' build.log >> evidence/source.txt
-          grep -F 'Compiling craft-video v0.1.0 (/tmp/lib/crates/video)' build.log >> evidence/source.txt
-          grep -F 'Artifact cli-main.zip successfully finalized. Artifact ID 17912907901' build.log >> evidence/source.txt
-          gh api "$repo/artifacts/17912907901/zip" > cli.zip
-          echo '7f22e1343166d4872dd2a0c6f079e20b8400413c5d030c447ee097c52539fe65  cli.zip' | sha256sum -c -
+
+          # Both the ANSI log and binary ZIP can contain escape bytes. Redirect
+          # them directly to files. Only fixed receipt strings enter evidence.
+          gh api "$repo/jobs/160596460069/logs" --allow-escape-sequences > build.log
+          sha256sum build.log > evidence/digests.txt
+          record_receipt() {
+            LC_ALL=C grep -aFq -- "$1" build.log
+            printf '%s\n' "$1" >> evidence/source.txt
+          }
+          record_receipt ' f76da53f59a68fb20c9d6edd3e37b1cb5f20c02f'
+          record_receipt '03bec56907355febbcae70b06b7f8e2b18c24d8c:patches/allfast.patch'
+          record_receipt 'Compiling craft-video v0.1.0 (/tmp/lib/crates/video)'
+          record_receipt 'Artifact cli-main.zip successfully finalized. Artifact ID 17912907901'
+
+          gh api "$repo/artifacts/17912907901" --jq '{id,name,expired,digest,size_in_bytes,workflow_run}' > evidence/artifact.json
+          jq -e --arg digest "sha256:$digest" '
+            .id==17912907901 and .name=="cli-main" and .expired==false and .digest==$digest
+            and .size_in_bytes==61351420 and .workflow_run.id==51942643700
+            and .workflow_run.head_sha=="03bec56907355febbcae70b06b7f8e2b18c24d8c"
+          ' evidence/artifact.json
+          gh api "$repo/artifacts/17912907901/zip" --allow-escape-sequences > cli.zip
+          sha256sum cli.zip >> evidence/digests.txt
+          printf '%s  cli.zip\n' "$digest" | sha256sum -c -
           unzip -p cli.zip cli-main > cli-main
+          test -s cli-main
           chmod 755 cli-main
-          sha256sum cli-main cli.zip bench/delay.py > evidence/digests.txt
-          echo "$GITHUB_SHA" > evidence/harness.txt
+          sha256sum cli-main bench/delay.py >> evidence/digests.txt
       - name: Install runner tools
         run: |
           sudo apt-get update -q
