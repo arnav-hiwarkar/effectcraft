@@ -221,6 +221,16 @@ impl<'a> WarpSource<'a> {
         if matrices.len() < 2 {
             return None;
         }
+        let (plan, mut crop) = self.isolated_plan(size, matrices, sampling, clip)?;
+        let [left, top, _, _] = plan.bounds;
+        let opts = WarpOpts { sampling, opacity, ..Default::default() };
+        self.draw_shutter(&mut crop, (left, top), plan, &opts, None);
+        Some((crop, left as u32, top as u32))
+    }
+
+    // Apply the storage limit to the part of each rotated pose that the
+    // sampler can actually visit. Missing poses still count in plan.weight.
+    fn isolated_plan(&self, size: (u32, u32), matrices: &[Mat3], sampling: Sampling, clip: Option<Rect>) -> Option<(ShutterPlan, Image)> {
         let plan = self.plan_shutter(size, matrices, sampling, clip)?;
         let [left, top, right, bottom] = plan.bounds;
         let (w, h) = (right - left, bottom - top);
@@ -228,14 +238,13 @@ impl<'a> WarpSource<'a> {
         if w as u64 * h as u64 > area - area / 4 {
             return None;
         }
+        // A small fraction of a virtual canvas can still overflow the
+        // pixel count on 32-bit targets or the byte layout on 64-bit ones.
         let pixels = w.checked_mul(h)?;
         let mut data = Vec::new();
         data.try_reserve_exact(pixels).ok()?;
         data.resize(pixels, [0.0; 4]);
-        let mut crop = Image { width: w as u32, height: h as u32, data };
-        let opts = WarpOpts { sampling, opacity, ..Default::default() };
-        self.draw_shutter(&mut crop, (left, top), plan, &opts, None);
-        Some((crop, left as u32, top as u32))
+        Some((plan, Image { width: w as u32, height: h as u32, data }))
     }
 
     // Finish planning every sample before touching the destination or building
@@ -255,13 +264,16 @@ impl<'a> WarpSource<'a> {
             if !inv.0.iter().flatten().all(|v| v.abs() <= limit) {
                 return None;
             }
-            let Some(at) = Landing::new(size, self.src, m, clip) else { continue };
+            let Some(mut at) = Landing::new(size, self.src, m, clip) else { continue };
             if at.cols.is_empty() || at.y.is_empty() {
                 continue;
             }
             let depth = warp_level(m, &mut inv, self.src.width, self.src.height);
             if !finite_affine(&inv) {
                 return None;
+            }
+            if !at.trim_corner(size, clip, &inv, self.src, depth) {
+                continue;
             }
             let skip_clear = ClearTiles::use_for(sampling, &inv, at.cols.len(), at.y.len());
             bounds = union(bounds, [at.cols.start, at.y.start, at.cols.end, at.y.end]);
@@ -353,23 +365,8 @@ impl<'a> WarpSource<'a> {
         if opts.mode != BlendMode::Normal || opts.opacity <= 0.0 {
             return None;
         }
-        let ShutterPlan { poses, bounds, weight } = self.plan_shutter(size, matrices, opts.sampling, opts.clip)?;
-        let [left, top, right, bottom] = bounds;
-        let (w, h) = (right - left, bottom - top);
-        if w == 0 || h == 0 {
-            return Some((Image::new(0, 0), 0, 0));
-        }
-        let area = u64::from(size.0) * u64::from(size.1);
-        if w as u64 * h as u64 > area - area / 4 {
-            return None;
-        }
-        // A small fraction of a virtual canvas can still overflow the
-        // pixel count on 32-bit targets or the byte layout on 64-bit ones.
-        let pixels = w.checked_mul(h)?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(pixels).ok()?;
-        data.resize(pixels, [0.0; 4]);
-        let mut dst = Image { width: w as u32, height: h as u32, data };
+        let (plan, mut dst) = self.isolated_plan(size, matrices, opts.sampling, opts.clip)?;
+        let ShutterPlan { poses, bounds: [left, top, _, _], weight } = plan;
         let mut local = self.local_level(&poses, opts.sampling);
         for ShutterPose { at: Landing { x, y, cols }, inv, depth, count, .. } in poses {
             let (source, tiles) = if let Some(level) = &mut local {
@@ -591,7 +588,7 @@ fn sample_bilinear_fast(img: &Image, clear: &ClearTiles, x: f64, y: f64) -> Opti
 /// (conservative by one step on each side; callers still check per pixel).
 fn span(p0: f64, s: f64, min: f64, max: f64, n: usize) -> (usize, usize) {
     if !p0.is_finite() || !s.is_finite() || n == 0 {
-        return (0, 0);
+        return (0, n);
     }
     if s == 0.0 {
         return if p0 >= min && p0 <= max { (0, n) } else { (0, 0) };
@@ -770,17 +767,20 @@ impl Mix for ShutterSum {
 /// Samples taken before they are blended together.
 const RUN: usize = 64;
 
+#[inline(always)]
+fn visible_columns(inv: &Mat3, x: std::ops::Range<usize>, cols: &std::ops::Range<usize>, size: (u32, u32), y: usize) -> (usize, usize) {
+    let p0 = window::start(inv, x.start, y);
+    let (ax, bx) = span(p0.x, inv.0[0][0], -1.0, size.0 as f64 + 1.0, x.len());
+    let (ay, by) = span(p0.y, inv.0[1][0], -1.0, size.1 as f64 + 1.0, x.len());
+    (ax.max(ay).max(cols.start - x.start), bx.min(by).min(cols.end - x.start))
+}
+
 impl AffineRow<'_> {
     /// The columns of row `y` that may show the source, counted from `x0`.
     #[inline(always)]
     fn visible(&self, y: usize) -> (usize, usize) {
-        let m = self.inv.0;
-        let p0 = self.start(y);
-        let n = self.x1 - self.x0;
-        let (w, h) = self.window.map_or((self.img.width, self.img.height), |window| window.size);
-        let (ax, bx) = span(p0.x, m[0][0], -1.0, f64::from(w) + 1.0, n);
-        let (ay, by) = span(p0.y, m[1][0], -1.0, f64::from(h) + 1.0, n);
-        (ax.max(ay).max(self.cols.start - self.x0), bx.min(by).min(self.cols.end - self.x0))
+        let size = self.window.map_or((self.img.width, self.img.height), |window| window.size);
+        visible_columns(self.inv, self.x0..self.x1, &self.cols, size, y)
     }
 
     /// Where row `y` begins in the source.
@@ -1016,12 +1016,15 @@ impl<S: AsRef<Image>> Warp<S> {
             return Planned::Nothing;
         }
         let Some(mut inv) = m.inverse().filter(|_| !opts.mode.is_stencil() && !img.is_empty()) else { return Planned::Now(src) };
-        let Some(at) = Landing::new((width, height), img, m, opts.clip) else { return Planned::Nothing };
+        let Some(mut at) = Landing::new((width, height), img, m, opts.clip) else { return Planned::Nothing };
         let depth = warp_level(m, &mut inv, img.width, img.height);
         // A cofactor may overflow even when the bottom row looks affine.
         // Decline before allocating any reduced pixels.
         if !finite_affine(&inv) {
             return Planned::Now(src);
+        }
+        if !at.trim_corner((width, height), opts.clip, &inv, img, depth) {
+            return Planned::Nothing;
         }
         let (reduced, window) = if depth > 0 && let Some((small, window)) = window::reduce(img, std::iter::once((depth, &inv, &at))) {
             (Some(small), Some(window))
@@ -1253,8 +1256,53 @@ pub fn draw_byte_pair_on<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, fill: [
 /// rows. Group by pair start so no warp is split or drawn twice. A warp
 /// crossing the midpoint can close the gap. The canvas width must be even.
 pub fn draw_byte_pair_runs<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, width: usize, scratch: &mut Vec<[u8; 4]>) -> [std::ops::Range<usize>; 2] {
-    let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end && !warp.cols.is_empty());
+    draw_runs(warps, top, width, None, [0..0, 0..0], scratch)
+}
+
+/// Include an existing premultiplied background in the two runs. Find
+/// occupied blocks on both sides of an even cut so a single changed pixel
+/// at either edge does not force a copy of the gap between them.
+pub fn draw_byte_pair_runs_over<S: AsRef<Image>>(
+    warps: &[Warp<S>],
+    top: usize,
+    base: &[[u8; 4]],
+    fill: [u8; 4],
+    scratch: &mut Vec<[u8; 4]>,
+) -> [std::ops::Range<usize>; 2] {
+    let width = base.len() / 2;
+    if width == 0 || !base.len().is_multiple_of(4) {
+        scratch.clear();
+        return [0..0, 0..0];
+    }
+    let (a, b) = base.split_at(width);
+    let cut = (width / 2) & !1;
     let mut runs = [0usize..0, 0..0];
+    for (run, half) in runs.iter_mut().zip([0..cut, cut..width]) {
+        let occupied = paired_content(&a[half.clone()], &b[half.clone()], fill);
+        if !occupied.is_empty() {
+            *run = half.start + occupied.start..half.start + occupied.end;
+        }
+    }
+    // Dense pairs already have to visit almost every cell. Avoid a
+    // second traversal of the layer stack and a fragmented copy.
+    if width - runs[0].len() - runs[1].len() < 64 {
+        scratch.clear();
+        scratch.extend_from_slice(base);
+        draw_byte_pair_over(warps, top, scratch);
+        return [0..width, 0..0];
+    }
+    draw_runs(warps, top, width, Some(base), runs, scratch)
+}
+
+fn draw_runs<S: AsRef<Image>>(
+    warps: &[Warp<S>],
+    top: usize,
+    width: usize,
+    base: Option<&[[u8; 4]]>,
+    mut runs: [std::ops::Range<usize>; 2],
+    scratch: &mut Vec<[u8; 4]>,
+) -> [std::ops::Range<usize>; 2] {
+    let active = warps.iter().filter(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end && !warp.cols.is_empty());
     for warp in active.clone() {
         let Some(pair) = warp.pair_columns(top) else { continue };
         let cols = &mut runs[usize::from(pair.start >= width / 2)];
@@ -1274,7 +1322,17 @@ pub fn draw_byte_pair_runs<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, width
         left.end = left.end.max(right.end);
         right = 0..0;
     }
-    scratch.resize(2 * (left.len() + right.len()), [0; 4]);
+    let len = 2 * (left.len() + right.len());
+    if let Some(base) = base {
+        scratch.reserve(len);
+        let (a, b) = base.split_at(width);
+        for cols in [&left, &right] {
+            scratch.extend_from_slice(&a[cols.clone()]);
+            scratch.extend_from_slice(&b[cols.clone()]);
+        }
+    } else {
+        scratch.resize(len, [0; 4]);
+    }
     let (a, b) = scratch.split_at_mut(2 * left.len());
     for warp in active {
         // A diagonal can start on the left of the canvas but land entirely
@@ -1294,9 +1352,13 @@ pub fn draw_byte_pair_runs<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, width
 /// Stop at the first occupied block on each side. Every skipped block
 /// must match on both rows, including a short tail.
 pub fn byte_pair_content(pair: &[[u8; 4]], fill: [u8; 4]) -> std::ops::Range<usize> {
+    let (a, b) = pair.split_at(pair.len() / 2);
+    paired_content(a, b, fill)
+}
+
+fn paired_content(a: &[[u8; 4]], b: &[[u8; 4]], fill: [u8; 4]) -> std::ops::Range<usize> {
     const RUN: usize = 16;
-    let width = pair.len() / 2;
-    let (a, b) = pair.split_at(width);
+    let width = a.len();
     let blank = [fill; RUN];
     let mut changed = a.chunks(RUN).zip(b.chunks(RUN)).enumerate().filter_map(|(i, (top, bottom))| {
         let x = i * RUN;
@@ -1400,6 +1462,46 @@ struct Landing {
 }
 
 impl Landing {
+    /// A clipped rectangle can contain only the empty corner of a rotated
+    /// source. Remove rows and columns that every sample would skip, without
+    /// moving x (the origin used by Line::place). False means a proven miss.
+    fn trim_corner(&mut self, canvas: (u32, u32), clip: Option<Rect>, inv: &Mat3, src: &Image, depth: usize) -> bool {
+        // Keep planning bounded even for an unaddressable virtual canvas.
+        if self.cols.len() < 64 || !(64..=16384).contains(&self.y.len()) || (inv.0[0][1] == 0.0 && inv.0[1][0] == 0.0) {
+            return true;
+        }
+        if clip.is_none() && self.cols.start > 0 && self.cols.end < canvas.0 as usize && self.y.start > 0 && self.y.end < canvas.1 as usize {
+            return true;
+        }
+        // Match half() on odd dimensions, without allocating any mip yet.
+        let mut size = (src.width, src.height);
+        for _ in 0..depth {
+            size = (size.0.div_ceil(2), size.1.div_ceil(2));
+        }
+        let row = |y| {
+            let (lo, hi) = visible_columns(inv, self.x.clone(), &self.cols, size, y);
+            if lo < hi {
+                [self.x.start + lo, y, self.x.start + hi, y + 1]
+            } else {
+                [0; 4]
+            }
+        };
+        // Dense fills and diagonals through opposite corners often prove
+        // all four limits with just the two outer scan lines.
+        let last = self.y.end - 1;
+        let mut bounds = union(row(self.y.start), row(last));
+        if bounds == [self.cols.start, self.y.start, self.cols.end, self.y.end] {
+            return true;
+        }
+        for y in self.y.start + 1..last {
+            bounds = union(bounds, row(y));
+        }
+        let [left, top, right, bottom] = bounds;
+        self.cols = left..right;
+        self.y = top..bottom;
+        left < right
+    }
+
     /// `None`: on no pixel.
     fn new((width, height): (u32, u32), src: &Image, m: &Mat3, clip: Option<Rect>) -> Option<Landing> {
         let (w, h) = (width as f64, height as f64);
@@ -1965,15 +2067,16 @@ mod tests {
         let fill = [21, 31, 41, 111];
         let mut scratch = Vec::new();
         for (sampling, angle, scale, mode) in [
-            (Sampling::Nearest, 31.0, 1.0, BlendMode::Normal),
+            (Sampling::Nearest, 31.0, 1.0_f64, BlendMode::Normal),
             (Sampling::Bilinear, -31.0, -1.0, BlendMode::Dissolve),
             (Sampling::Bicubic, 44.0, 0.375, BlendMode::Screen),
+            (Sampling::Bilinear, 40.0, 1.0, BlendMode::Normal),
         ] {
             let matrix = Mat3::translate(vec2(257.25, 159.5))
                 * Mat3::rotate_deg(angle)
                 * Mat3::scale(vec2(scale, scale.abs()))
                 * Mat3::translate(vec2(-256.5, -3.5));
-            let opts = WarpOpts { sampling, mode, clip: Some(Rect::new(13.0, 7.0, 491.0, 309.0)), seed: 53, opacity: 0.87 };
+            let opts = WarpOpts { sampling, mode, clip: Some(Rect::new(13.0, 7.0, 491.0, 319.0)), seed: 53, opacity: 0.87 };
             let known = Known { bytes: || None, clear: || None };
             let Planned::Later(warp) = Warp::plan((512, 319), Borrowed(&src), known, &matrix, &opts, Some(255.0)) else {
                 panic!("expected deferred placement")
@@ -1989,6 +2092,10 @@ mod tests {
                 let mut expected = base.clone();
                 draw_warps_bytes(&mut expected, 512, &layers, None);
                 assert!(expected != base);
+                if angle == 40.0 {
+                    // Exercise a real last scan line with no partner.
+                    assert_ne!(&expected[318 * 512..], &base[318 * 512..]);
+                }
                 // The synthetic last row is clear padding for the odd canvas.
                 base.resize(512 * 320, fill);
                 expected.resize(512 * 320, fill);
@@ -2360,6 +2467,53 @@ mod tests {
             assert!(source.blend_shutter(&mut actual, &mixed, &blend));
             assert!(!source.reduced.is_empty());
             same(&actual, &full);
+        }
+    }
+
+    #[test]
+    fn reflected_corner_preserves_the_mip_and_weight_without_a_canvas_sized_crop() {
+        let src = test_image(2049, 17, 47);
+        let size = (257, 193);
+        let pose = |y: f64, scale: f64| Mat3::layer_2d(vec2(1024.5, 8.5), vec2(16.25, y), vec2(-scale, scale), 45.0);
+        // All three enclosing boxes cover the canvas. Only a few pixels
+        // near the lower left lie on the strip, and none for the last pose.
+        let small = pose(174.5, 37.5);
+        let large = pose(181.25, 100.0);
+        let miss = pose(240.5, 37.5);
+        let mut source = WarpSource::new(&src);
+        let (empty, _, _) = source.isolated(size, &[miss], &WarpOpts::default()).unwrap();
+        assert!(empty.is_empty() && source.reduced.is_empty());
+        let plan = |m: &Mat3, opts: &WarpOpts| Warp::plan(size, Borrowed(&src), Known { bytes: || None, clear: || None }, m, opts, None);
+        HALF_CALLS.set(0);
+        assert!(matches!(plan(&miss, &WarpOpts::default()), Planned::Nothing));
+        let mut untouched = Image::new(size.0, size.1);
+        assert_eq!(source.blend_shutter_changed(&mut untouched, &[miss, miss], &WarpOpts::default(), None), Some([0; 4]));
+        assert_eq!(HALF_CALLS.get(), 0);
+        let poses = [small, miss, large, large, small];
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            let opts = WarpOpts { sampling, opacity: 0.73, ..Default::default() };
+            let mut full = Image::new(size.0, size.1);
+            composite_warp(&mut full, &src, &small, &opts);
+            let compare = |(crop, x, y): (Image, u32, u32), expected: &Image| {
+                assert!(crop.data.len() * 10 < expected.data.len());
+                assert!(expected.data.iter().any(|p| p[3] > 0.0));
+                let expanded = crop.crop(-i64::from(x), -i64::from(y), size.0, size.1);
+                assert!(expanded.data.iter().zip(&expected.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)), "{sampling:?}");
+            };
+            compare(source.isolated(size, &[small], &opts).unwrap(), &full);
+            let Planned::Later(hit) = plan(&small, &opts) else { panic!("visible corner lost") };
+            let mut deferred = Image::new(size.0, size.1);
+            draw_warps(&mut deferred, &[*hit]);
+            assert_eq!(deferred, full);
+
+            let mut sum = Image::new(size.0, size.1);
+            for m in &poses {
+                accumulate_warp(&mut sum, &src, m, sampling, 1.0 / poses.len() as f32);
+            }
+            let clip = Some(Rect::new(7.0, 9.0, 251.0, 189.0));
+            let mut expected = Image::new(size.0, size.1);
+            expected.blend_from_at(&sum.crop(7, 9, 244, 180), 7, 9, BlendMode::Normal, opts.opacity, opts.seed);
+            compare(source.isolated_shutter_window(size, &poses, sampling, opts.opacity, clip).unwrap(), &expected);
         }
     }
 

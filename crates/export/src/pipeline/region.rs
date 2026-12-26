@@ -65,6 +65,7 @@ fn strict_styled_movie_consumes_the_finished_float_image_without_a_byte_canvas()
     job.options.renderer = Some(&choice);
     let mut cx = Cx::new(&job);
     cx.cpu_sink = false;
+    cx.hevc_rows = Default::default();
     cx.exact_holds = false;
     cx.sparse_tiles = false;
     let comp = cx.comp().unwrap();
@@ -89,6 +90,14 @@ fn strict_styled_movie_consumes_the_finished_float_image_without_a_byte_canvas()
     let alpha = Pack::Straight;
     let declined = cx.packed_with(&r, Tick::ZERO, alpha, |_| Some(()), |_, _| Some(()));
     assert_eq!(declined, Err(r.comp_frame_cpu_packed(id, Tick::ZERO, alpha)));
+
+    // Software HEVC can additionally offer deferred byte rows. A float
+    // fallback must not count as a successful deferred draw in the report.
+    cx.admit_hevc_rows(comp, (w, h));
+    let to = Yuv420::default();
+    let actual = cx.reference_420(&r, comp, Tick::ZERO, to).unwrap();
+    assert_eq!(actual, to.convert(&rgba, w as usize, h as usize));
+    assert_eq!(cx.packed_row_frames.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 #[test]
