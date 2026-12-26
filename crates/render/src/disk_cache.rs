@@ -53,6 +53,8 @@ mod encoded_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod encoded_writer;
 mod entry_files;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod history;
 pub use entry_files::{EntryFile, EntryFiles, EntryStamp};
 
 /// File format version (part of the folder layout).
