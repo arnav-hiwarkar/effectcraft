@@ -26,7 +26,7 @@ Damage covers both old and new footprints for every move or changed amount. Wide
 
 ## Calling the certifier
 
-The lead adds `pub mod cert` to the export crate. Prepare `Certifier::new(job, reference, start..end)` once and call `tile(destination)` for each half-open canvas rectangle. For example, a card moving from x = 20 to x = 28 maps destination [40, 56) back to [32, 48) on the reference row. A title covering any part of that source prevents the copy.
+The export crate exposes `cert`. Prepare `Certifier::new(job, reference, start..end)` once and call `tile(destination)` for each half-open canvas rectangle. For example, a card moving from x = 20 to x = 28 maps destination [40, 56) back to [32, 48) on the reference row. A title covering any part of that source prevents the copy.
 
 * Use `exact_source(frame)` on a certificate for an in-range copy from `reference()`. A missing result requires rendering. Keep the original reference immutable, including for overlapping source and destination rectangles. Discard proofs when the job ends or a render is partial, failed or cancelled.
 * `support()` describes the comparison rectangle even for `Kind::Bounded`. The advisory epsilon is in normalized 8-bit RGB. `closure()` is a job-local 128-bit lookup hint over the colour pipeline, sampled times, ordered layer inputs, effects, evaluated footprints and tile mapping. Equality is decided structurally.

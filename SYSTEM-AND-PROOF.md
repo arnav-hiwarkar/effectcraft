@@ -167,3 +167,5 @@ The following interfaces are available for provider development. Their presence 
 All these paths are development source. No speed, quality or memory claim applies to this combined revision.
 
 The [native hardware selector](docs/tessera/hardware.md) accepts ordered `--video-helper API=ABSOLUTE_PATH` arguments. It can reject an invalid configuration and try the next provider before submitting pictures. After submission the movie keeps its chosen encoder. The tree contains the VideoToolbox prototype. NVENC, AMF, QSV and VAAPI routes currently need separately installed protocol adapters. The helper trust, 8-bit input and quality limitations in the provider guide still apply.
+
+The [CPU tile certifier](docs/tessera/cert.md) can inspect a bounded range of opaque translated solids and supported pointwise effects. Its exact proofs end at the composited canvas. Consumers must separately establish conversion, chroma and encoder validity. A bounded colour difference can never authorize an exact copy.
