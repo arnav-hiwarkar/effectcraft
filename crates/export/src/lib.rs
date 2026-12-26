@@ -509,7 +509,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 if cx.sink.is_some() && cx.options.strict_footage {
                     // Charge parallel encoders as they grow, before holding a complete frame.
                     let mut file = cx.create(&path)?;
-                    write_still(cx, &mut file, &frame, comp, output)?;
+                    write_still(cx, &mut file, frame, comp, output)?;
                     if let out::Out::Mem { path, cur, .. } = &mut file {
                         *path = cx.place(path, cur.get_ref().len() as u64);
                     }
@@ -535,7 +535,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 }
                 // Encode in memory first: the storage hook decides where it fits.
                 let mut buf = std::io::Cursor::new(Vec::new());
-                write_still(cx, &mut buf, &frame, comp, output)?;
+                write_still(cx, &mut buf, frame, comp, output)?;
                 let data = buf.into_inner();
                 let n = write_all(run_of(k), &data)?;
                 keep(k, data);
@@ -596,7 +596,7 @@ enum StillFrame {
     Float(Image),
 }
 
-fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, frame: &StillFrame, comp: &Comp, output: StillOutput) -> Result<()> {
+fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, frame: StillFrame, comp: &Comp, output: StillOutput) -> Result<()> {
     let StillOutput { format: fmt, channels, size: (w, h), .. } = output;
     match frame {
         StillFrame::Float(img) if fmt == OutputFormat::ExrSequence => {
@@ -605,40 +605,49 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, frame: 
             // The frame was rendered without the HDR step (`RenderOpts::skip_hdr_step`) and is
             // decoded with the output space's curve, in the output space's primaries.
             let pipe = effectcraft_render::color::Pipe::of(&cx.project.settings);
-            let dec = pipe.output_linear();
-            let lin3 = |c: [f32; 3]| dec.apply(c.map(|v| v.max(0.0)));
-            let mut data = Vec::with_capacity((w * h * 4) as usize);
-            for y in 0..h {
-                for x in 0..w {
-                    let p = if x < img.width && y < img.height { img.data[img.idx(x, y)] } else { [0.0; 4] };
-                    let (c, a) = match channels {
-                        // Alpha is coverage, not encoded colour: written as it is.
-                        Channels::Alpha => ([p[3].clamp(0.0, 1.0); 3], 1.0),
-                        Channels::Rgba => {
-                            let a = p[3].clamp(0.0, 1.0);
-                            let c = if a > 0.0 { lin3([p[0] / a, p[1] / a, p[2] / a]).map(|v| v * a) } else { [0.0; 3] };
-                            (c, a)
-                        }
-                        Channels::Rgb => {
-                            // The background is added to the output-encoded frame as it is, as every other output
-                            // does (`Image::to_rgba8_over`), then decoded with the frame: same colour as a PNG.
-                            let k = 1.0 - p[3].clamp(0.0, 1.0);
-                            (lin3([0, 1, 2].map(|i| p[i] + comp.background[i] * k)), 1.0)
-                        }
-                    };
-                    data.extend_from_slice(&[c[0], c[1], c[2], a]);
-                }
-            }
+            let img = exr_pixels(img, (w, h), channels, comp.background, &pipe);
             // Scan lines with the module's compression and sample type (`exr_out`), naming the primaries and
             // white the values are in (the output space's), for Nuke, AE and Blender.
             let om = cx.output;
             let chroma = Some(pipe.output_linear_space().exr_chromaticities());
-            exr_out::write_rgba(file, &data, (w as usize, h as usize), (om.exr_compression, om.exr_bit_depth), chroma)
+            exr_out::write_rgba(file, img.data.as_flattened(), (w as usize, h as usize), (om.exr_compression, om.exr_bit_depth), chroma)
                 .map_err(|e| ExportError::Encode(e.to_string()))
         }
-        StillFrame::Packed(px) => write_pixels(file, px, output),
+        StillFrame::Packed(px) => write_pixels(file, &px, output),
         StillFrame::Float(_) => Err(ExportError::Unsupported(format!("{} is not a still format", fmt.label()))),
     }
+}
+
+/// A 4K float canvas is about 127 MiB. Convert it in place on the row
+/// workers before the scan-line encoder starts compressing its blocks.
+fn exr_pixels(mut img: Image, size: (u32, u32), channels: Channels, background: [f32; 3], pipe: &effectcraft_render::color::Pipe) -> Image {
+    use rayon::prelude::*;
+    if (img.width, img.height) != size {
+        img = img.crop(0, 0, size.0, size.1);
+    }
+    let dec = pipe.output_linear();
+    let lin3 = |c: [f32; 3]| dec.apply(c.map(|v| v.max(0.0)));
+    img.rows_mut().for_each(|(_, row)| {
+        for p in row {
+            let (c, a) = match channels {
+                // Alpha is coverage, not encoded colour: written as it is.
+                Channels::Alpha => ([p[3].clamp(0.0, 1.0); 3], 1.0),
+                Channels::Rgba => {
+                    let a = p[3].clamp(0.0, 1.0);
+                    let c = if a > 0.0 { lin3([p[0] / a, p[1] / a, p[2] / a]).map(|v| v * a) } else { [0.0; 3] };
+                    (c, a)
+                }
+                Channels::Rgb => {
+                    // The background is added to the output-encoded frame as it is, as every other output
+                    // does (`Image::to_rgba8_over`), then decoded with the frame: same colour as a PNG.
+                    let k = 1.0 - p[3].clamp(0.0, 1.0);
+                    (lin3([0, 1, 2].map(|i| p[i] + background[i] * k)), 1.0)
+                }
+            };
+            *p = [c[0], c[1], c[2], a];
+        }
+    });
+    img
 }
 
 /// The channels of the 8-bit pixels an image file is written from, `None` for formats that keep
@@ -770,6 +779,23 @@ fn validate_gif_dimensions(w: u32, h: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exr_preparation_keeps_highlights_and_pads_before_flattening() {
+        let settings = effectcraft_project::ProjectSettings::default();
+        let pipe = effectcraft_render::color::Pipe::of(&settings);
+        let bg = [0.2, 0.4, 0.6];
+        let img = Image::filled(13, 7, [1.5, 0.0, 0.0, 0.5]);
+        let rgb = exr_pixels(img.clone(), (14, 8), Channels::Rgb, bg, &pipe);
+        assert_eq!(&rgb.get(13, 7)[..3], &pipe.output_linear().apply(bg));
+        let matte = exr_pixels(img.clone(), (12, 8), Channels::Alpha, bg, &pipe);
+        assert_eq!(matte.get(11, 6), [0.5, 0.5, 0.5, 1.0]);
+        assert_eq!(matte.get(11, 7), [0.0, 0.0, 0.0, 1.0]);
+        let storage = img.data.as_ptr();
+        let rgba = exr_pixels(img, (13, 7), Channels::Rgba, bg, &pipe);
+        assert_eq!(storage, rgba.data.as_ptr());
+        assert!(rgba.data.iter().all(|p| p[0] > 1.0 && p[3] == 0.5));
+    }
 
     #[test]
     fn png_writes_the_selected_channels_across_band_boundaries() {
