@@ -33,8 +33,8 @@ pub(crate) struct Canvas {
     bytes: usize,
 }
 
-/// A still-deferred byte canvas. Consumers can finish complete row pairs
-/// without materializing the canvas. Valid only during the render call.
+/// A byte canvas and any deferred layers above it. Consumers can finish
+/// row pairs without expanding to float. Valid only during the render call.
 pub struct ByteRows<'a> {
     canvas: &'a Canvas,
     to: Pack,
@@ -45,9 +45,12 @@ impl ByteRows<'_> {
         (self.canvas.width, self.canvas.height)
     }
 
-    /// The packed colour outside every layer's bounds.
+    /// Fill colour for omitted columns. With a populated base draw_pair
+    /// supplies every column. Its first pixel is only a candidate for
+    /// consumers that verify constant margins after drawing.
     pub fn background(&self) -> [u8; 4] {
-        let mut px = [[0; 4]];
+        let base = self.canvas.shared.as_deref().or(self.canvas.px.as_ref());
+        let mut px = [base.and_then(|pixels| pixels.first().copied()).unwrap_or_default()];
         self.to.convert(&mut px);
         px[0]
     }
@@ -60,8 +63,8 @@ impl ByteRows<'_> {
             scratch.clear();
             return 0..0;
         }
-        let cols = if let Some(base) = &self.canvas.shared {
-            // Even pixels outside all live warps contain the adjusted background.
+        let cols = if let Some(base) = self.canvas.shared.as_deref().or(self.canvas.px.as_ref()) {
+            // A retained adjustment or earlier byte flush can populate every column.
             // Composite into both complete rows and pack only after blending.
             let stride = 2 * w as usize;
             scratch.clear();
@@ -159,7 +162,7 @@ impl Canvas {
     }
 
     pub fn byte_rows(&self, to: Pack) -> Option<ByteRows<'_>> {
-        (self.px.is_none() && self.img.is_none() && self.waiting.iter().all(Warp::draws_bytes)).then_some(ByteRows { canvas: self, to })
+        (self.img.is_none() && self.waiting.iter().all(Warp::draws_bytes)).then_some(ByteRows { canvas: self, to })
     }
 
     /// The bytes of [`Canvas::finish`]. The image need not exist for them, if all layers of an 8 bpc

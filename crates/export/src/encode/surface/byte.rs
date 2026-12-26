@@ -61,7 +61,8 @@ impl ByteSurface {
         let (y, uv) = dst.split_at_mut(len / 3 * 2);
         // Convert one background cell. Repeat its high-aligned words as
         // bytes so P010 and NV12 use the same copy operation at any pitch.
-        let blank = [rows.background(); 2];
+        let fill = rows.background();
+        let blank = [fill; 2];
         let cell_stride = self.stride(2)?;
         let mut template = [0; 12];
         let (bg_y, bg_uv) = template[..3 * cell_stride].split_at_mut(2 * cell_stride);
@@ -71,6 +72,7 @@ impl ByteSurface {
         let pairs = y.par_chunks_exact_mut(2 * stride).zip(uv.par_chunks_exact_mut(stride));
         pairs.enumerate().for_each_init(Vec::new, |scratch, (i, (y, uv))| {
             let cols = rows.draw_pair(i, scratch);
+            let cols = crate::encode::rows::trim_pair(scratch, cols, fill);
             if cols.len() != w as usize {
                 y.copy_from_slice(&bg_y);
                 uv.copy_from_slice(&bg_uv);

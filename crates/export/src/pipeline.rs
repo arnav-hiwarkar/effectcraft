@@ -2189,6 +2189,21 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// Cold references may use row conversion even when later frames
+    /// will patch the resulting planes. Return ordinary RGBA on refusal
+    /// so the caller retains its usual conversion scheduling.
+    fn reference_420(&self, renderer: &Renderer<'_>, comp: &Comp, t: Tick, to: Yuv420) -> Result<Frame420, Vec<u8>> {
+        renderer.comp_frame_cpu_packed_with(self.job.comp, t, Pack::Over(comp.background), |rows| {
+            if !self.cpu_sink {
+                return None;
+            }
+            match Pixels::from_rows(Input::Yuv420(to), rows, (comp.width, comp.height))? {
+                Pixels::Yuv420(_, planes) => Some(planes),
+                _ => None,
+            }
+        })
+    }
+
     /// Draw whole references through the same packed CPU path as shared().
     /// Only the previous completed movie tail can occupy slot zero without a draw.
     fn exact_movie(&self, comp: &Comp, ks: &[u64], held: &Held<Pixels>, to: Yuv420) -> Option<Vec<Arc<Pixels>>> {
@@ -2212,7 +2227,7 @@ impl<'a> Cx<'a> {
         let draw = |k, _| {
             let FrameSample::Progressive(t) = self.job.settings.sample(comp, k) else { return None };
             let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
-            Some(self.drawn_noting(k, &renderer, |r| r.comp_frame_cpu_packed(self.job.comp, t, Pack::Over(comp.background))))
+            Some(self.drawn_noting(k, &renderer, |r| self.reference_420(r, comp, t, to)))
         };
         let drawn = batch.draw.clone();
         let mut pictures = Vec::with_capacity(batch.draw.len() + usize::from(carry.is_some()));
@@ -2221,9 +2236,8 @@ impl<'a> Cx<'a> {
             pictures.push(picture);
             carried = Some(files);
         }
-        let made = self.render_frames(batch.draw, draw, |_, rgba| {
-            let rgba = rgba?;
-            let planes = to.convert(&rgba, w as usize, h as usize);
+        let made = self.render_frames(batch.draw, draw, |_, picture| {
+            let planes = picture?.unwrap_or_else(|rgba| to.convert(&rgba, w as usize, h as usize));
             planes.fits(w, h).then(|| Arc::new(Pixels::Yuv420(to, planes)))
         });
         for picture in made {
@@ -2247,7 +2261,6 @@ impl<'a> Cx<'a> {
         use crate::cert::ExactBatch;
 
         if to.codes == Codes420::Eight
-            && !self.cpu_sink
             && let Some(movers) = self
                 .card_movers
                 .get_or_init(|| if crate::switch::Exact::CardHolds.on() { self.timed(Stage::Render, || crate::cert::card_movers(self.job)) } else { None })
@@ -2339,6 +2352,26 @@ impl<'a> Cx<'a> {
             }
     }
 
+    /// GOP requests can bypass shared(), including sparse and reordered
+    /// passes. Preserve the same read log and accelerator frame lifetime
+    /// as render_sample. A decline returns the already rendered float image.
+    fn cpu_sink_sample(&self, comp: &Comp, k: u64, on: crate::JobRenderer, size: (u32, u32), input: Input) -> Result<Pixels, Image> {
+        let (w, h) = size;
+        if on == crate::JobRenderer::Cpu
+            && matches!(input, Input::Yuv420(Yuv420 { codes: Codes420::Eight | Codes420::Ten, dither: false }))
+            && w.is_multiple_of(2)
+            && h.is_multiple_of(2)
+            && let FrameSample::Progressive(t) = self.job.settings.sample(comp, k)
+            && let Some(renderer) = self.part_renderer(comp, w, h)
+        {
+            let _end = self.job.accel.map(effectcraft_render::passes::FrameEnd);
+            return self.drawn_noting(k, &renderer, |r| {
+                r.comp_frame_cpu_over_with(self.job.comp, t, comp.background, |rows| Pixels::from_rows(input, rows, size))
+            });
+        }
+        Err(effectcraft_render::passes::block_on(self.render_sample(comp, k, on)))
+    }
+
     /// Finish before returning the render slot, including on a geometry miss.
     /// Only packed pictures can accumulate in a capped render window.
     fn cpu_sink_frames(&self, comp: &Comp, ks: Vec<u64>, (w, h): (u32, u32), input: Input) -> Vec<Pixels> {
@@ -2351,7 +2384,10 @@ impl<'a> Cx<'a> {
             (w, h),
         );
         let draw = |k, on| {
-            let img = effectcraft_render::passes::block_on(self.render_sample(comp, k, on));
+            let img = match self.cpu_sink_sample(comp, k, on, (w, h), input) {
+                Ok(pixels) => return pixels,
+                Err(img) => img,
+            };
             if let Some(pixels) = program.as_ref().and_then(|p| p.run(&img, comp.background)) {
                 return pixels;
             }
@@ -4736,6 +4772,67 @@ mod tests {
             let c = cx.comp().unwrap();
             cx.frame_on(c, 0, crate::JobRenderer::Gpu);
             assert_eq!(cx.gpu_cap(), Some(want), "setting {pref:?}");
+        }
+    }
+
+    #[test]
+    fn gop_sink_keeps_flushed_canvas_below_moving_overlay_and_declines_deep_rgb() {
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_project::{ItemKind, Keyframe, LayerSource, Solid, Value, build};
+        use effectcraft_render::NoFootage;
+        use effectcraft_time::FrameRate;
+
+        let mut project = Project::default();
+        let rate = FrameRate::FPS_25;
+        let (w, h) = (98, 54);
+        let mut comp = Comp::new(w, h, rate, rate.tick_of(8));
+        comp.background = [0.35, 0.2, 0.7];
+        // The large bottom solid flushes the byte canvas. The smaller
+        // moving layer can wait until the sink draws its pair of rows.
+        for (width, height, color) in [(11, 7, [1.0, 0.2, 0.0]), (80, 44, [0.2, 0.8, 0.4])] {
+            let solid = Solid { width, height, color, pixel_aspect: 1.0 };
+            let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
+            let mut layer = build::layer(&mut project, &comp, "Solid", LayerSource::Solid { item }, (width, height), None);
+            layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(71.0);
+            comp.layers.push(layer);
+        }
+        comp.layers[0].props.prop_mut("transform/position").unwrap().keys = vec![
+            Keyframe::new(Tick::ZERO, Value::Vec3([5.5, 8.5, 0.0])),
+            Keyframe::new(rate.tick_of(6), Value::Vec3([77.25, 34.0, 0.0])),
+        ];
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
+            project.settings.bit_depth = depth;
+            let job = Job {
+                project: &project,
+                comp: id,
+                settings: &RenderSettings::default(),
+                output: &OutputModule::for_format(OutputFormat::Hevc),
+                path: "out.mp4",
+                expr: None,
+                footage: &NoFootage,
+                accel: None,
+                nested_switches: true,
+                sink: None,
+                options: crate::JobOptions { strict_footage: true, ..Default::default() },
+            };
+            let mut cx = Cx::new(&job);
+            cx.cpu_sink = true;
+            let comp = cx.comp().unwrap();
+            let mut full = cx.renderer();
+            full.cache = None;
+            let to = Yuv420::from(Codes420::Ten);
+            for k in [6, 0, 3] {
+                let image = full.comp_frame_cpu(id, rate.tick_of(k));
+                let picture = cx.cpu_sink_sample(comp, k as u64, crate::JobRenderer::Cpu, (w, h), Input::Yuv420(to));
+                if depth == BitDepth::Bpc8 {
+                    let Ok(Pixels::Yuv420(_, actual)) = picture else { panic!("expected direct byte rows") };
+                    assert_eq!(actual, to.over(&image, comp.background));
+                } else {
+                    assert!(matches!(picture, Err(original) if original == image));
+                }
+            }
         }
     }
 
