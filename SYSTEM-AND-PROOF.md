@@ -142,3 +142,26 @@ Set `EFFECTCRAFT_PERIOD_REPLAY=1` only for an experiment. This path is disabled 
 For at most 4,096 output frames, inspect layer activity and exact position bits at every requested time. A complete repeated prefix must align with the encoder key interval, fit 256 frames and divide the movie evenly. Render and encode one prefix. Keep at most 32 MiB of its compressed samples under both the shared accountant and a 64 MiB process cap. Replay requires one undelayed packet per frame with sync at exactly the declared intervals. A failed capture resumes ordinary encoding at the next closed group. Each replayed sample still passes through the writer and cancellation path. No disk caching or new output format.
 
 For 20 repeats of an eight-group period at 15 frames per group this can reduce 160 encoded groups to eight. At least 94.74% of original time would need to scale with that reduction to reach 10× even before proof and storage costs. This is an analytical limit. No speed, memory or correctness result yet. Compare on/off on the same runner, including a change in the last period, an 8-frame window against a 30-frame period, forced capture refusal, cancellation during replay and a partial tail. Compare decoded pictures, timestamps, seek points, progress, finalization, RSS and end-to-end wall time alongside the full scene suite.
+
+## LATTICE development paths
+
+The [unit and cost model](docs/tessera/lattice.md) binds independent GOPs to ordered frame dependencies. An unknown frame prevents a group address. [Action memoization](docs/tessera/merkle.md) can avoid a second key walk on an eligible miss. The new action domain may cause one cold miss for previously cached independent groups. No cache migration or manual deletion is required. The existing file-stamp limitations still apply.
+
+|Entry point|What executes|Limits|
+|---|---|---|
+|`EFFECTCRAFT_PRIOR_PROBE=sparse`|[Compare stationary tiles](docs/tessera/sparse.md) and convert the dirty subset|Complete aligned cells, exact byte comparison, dense fallback|
+|`EFFECTCRAFT_TESSERA_GRAPH=1`|[Eliminate occluded solids](docs/tessera/graph.md) covered by a union of panels|Eligible strict CPU exports with up to 64 layers|
+|`EFFECTCRAFT_TESSERA_SINK=1`|[Fuse CPU conversion](docs/tessera/sink.md) including direct float input to Main10|Original float canvas remains. Unsupported geometry uses the existing path|
+|`EFFECTCRAFT_ENCODER_PRIORS=1`|[Supply movie priors](docs/tessera/priors.md) and verify equal ProRes rows before skipping conversion|No production motion search or QP control from these priors|
+|`EFFECTCRAFT_FANOUT=1`|[Reuse video between adjacent queue copies](docs/tessera/fanout.md) via a private temporary cache|Fresh native destinations, generated projects, no shared disk cache, independent export and audio per file. Cache flush may delay cancellation|
+|Native packed GPU readback|[Request maps early and reuse finished buffers](docs/tessera/resident.md)|Up to three pooled slots and 256 MiB. Host copies remain|
+|`frontier::export_frontier_async`|[Admit complete passes](docs/tessera/frontier.md) and preserve prior publications|Native fresh destinations with hard links. Cooperative deadlines. Each pass is a complete movie|
+|`export_grain_sample_async`|After successful delivery, [send authored controls](docs/tessera/grain.md) for one requested frame to a caller-supplied receiver|Pixels keep all grain. No AV1 synthesis or automatic metadata file|
+
+The following interfaces are available for provider development. Their presence does not imply they are active inside the codecs.
+
+* [Shot allocation](docs/tessera/shot.md) uses caller-provided aligned cuts, GOP caps and rate/distortion alternatives. It accounts for observed overruns separately. Estimates cannot establish that a bitrate stream can be spliced.
+* [QP maps](docs/tessera/jnd.md) require semantic coverage and draw from a shared budget. Production backends decline. [Block skip](docs/tessera/skip.md) requires live reconstruction and independent codec approval. There is no linked skip injector.
+* The [Linux software adapter](docs/tessera/software.md) is an isolated Rust helper for explicitly supplied SVT-AV1, libaom and Kvazaar executables. No provider is bundled or selected by default. The host still needs provider-specific configuration validation and integration. Distribution, licensing and signing remain with the operator.
+
+All these paths are development source. No speed, quality or memory claim applies to this combined revision.

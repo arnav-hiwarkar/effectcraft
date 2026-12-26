@@ -41,8 +41,10 @@ mod encode;
 pub mod exr_out;
 pub mod frontier;
 mod gop;
+pub mod grain;
 mod hardware;
 mod hevc_av1;
+pub mod jnd;
 mod kept;
 pub mod lattice;
 mod out;
@@ -52,6 +54,8 @@ mod prior;
 mod reuse;
 #[doc(hidden)]
 pub use reuse::REUSE_HITS;
+pub mod shot;
+pub mod skip;
 mod uncompressed;
 mod webm;
 mod webm_av1;
@@ -293,14 +297,14 @@ pub fn export(job: &Job, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<
 /// ([`effectcraft_render::passes`]); otherwise it never waits and frames render in parallel
 /// batches as in [`export`].
 pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
-    export_with_policy(job, progress, kept::RateReuse::Groups).await
+    export_with_policy(job, progress, kept::RateReuse::Groups, |_| {}).await
 }
 
 /// As [`export_async`], with one continuous rate-control history for each movie.
 /// A rated video is taken whole or encoded from the beginning. Independently
 /// encoded frames and constant-quality groups can still be reused after edits.
 pub async fn export_continuous_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
-    export_with_policy(job, progress, kept::RateReuse::Whole).await
+    export_with_policy(job, progress, kept::RateReuse::Whole, |_| {}).await
 }
 
 /// Like [`export_continuous_async`], opting into disk-backed complete histories for
@@ -308,10 +312,33 @@ pub async fn export_continuous_async(job: &Job<'_>, progress: &mut dyn FnMut(&Pr
 /// prevent reuse. Other formats and independent groups keep their usual limits.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn export_continuous_spill_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
-    export_with_policy(job, progress, kept::RateReuse::Spill).await
+    export_with_policy(job, progress, kept::RateReuse::Spill, |_| {}).await
 }
 
-async fn export_with_policy(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool, policy: kept::RateReuse) -> Result<Report> {
+/// Export normally, then offer metadata for one explicitly selected output
+/// frame to a separate receiver. Grain is always rendered into the picture.
+/// A receiver failure is reported separately from successful movie delivery.
+pub async fn export_grain_sample_async(
+    job: &Job<'_>,
+    progress: &mut dyn FnMut(&Progress) -> bool,
+    frame: u64,
+    receiver: &mut dyn grain::Receiver,
+) -> Result<(Report, grain::RetentionReceipt)> {
+    let mut metadata = Err(grain::Unavailable::NoPicture);
+    let report = export_with_policy(job, progress, kept::RateReuse::Whole, |cx| {
+        let on = cx.choice().map_or(JobRenderer::Cpu, |choice| choice.renderer);
+        metadata = grain::extract(&cx.renderer_on(on), cx.job, frame);
+    })
+    .await?;
+    Ok((report, grain::deliver(metadata, Some(receiver))))
+}
+
+async fn export_with_policy(
+    job: &Job<'_>,
+    progress: &mut dyn FnMut(&Progress) -> bool,
+    policy: kept::RateReuse,
+    delivered: impl FnOnce(&Cx<'_>),
+) -> Result<Report> {
     let t0 = Instant::now();
     let mut cx = Cx::new(job);
     if let Some(kept) = &mut cx.kept {
@@ -371,6 +398,7 @@ async fn export_with_policy(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -
         rep.timing = timing.unwrap_or_default();
         rep.log = log;
         rep.overflow = cx.overflowed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        delivered(&cx);
     }
     r
 }
