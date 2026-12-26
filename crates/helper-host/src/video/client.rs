@@ -159,6 +159,7 @@ impl Input<'_> {
 #[derive(serde::Deserialize)]
 pub struct BridgeReceipt {
     live_probe: Option<probe::LiveProbe>,
+    nvenc_trial: Option<probe::NvencTrial>,
     provider: String,
     profile: String,
     bit_depth: u8,
@@ -525,6 +526,10 @@ impl<'a> VideoHelper<'a> {
         let Some(codec_config) = base64_decode(&config) else {
             return Err(self.broke("the video helper sent a codec_config that is not base64".into()));
         };
+        let opened = Opened { job, surface, codec_config, delay, reorder, hardware, vt_quality_permille, bridge: self.bridge.take() };
+        if opened.bridge.as_ref().is_some_and(|bridge| bridge.nvenc_trial.is_some()) && opened.confirmed_probe("nvenc", p, picture.bit_depth).is_none() {
+            return Err(self.broke("inconsistent NVENC trial evidence".into()));
+        }
         // Only the opened reply tells us how many outputs the encoder can hold.
         // Reserve the exact region finish will use before accepting the first input.
         let flush = Region { offset: end, len: out_len.saturating_mul(u64::from(delay) + 1) };
@@ -557,7 +562,7 @@ impl<'a> VideoHelper<'a> {
                 input_write_time: Duration::ZERO,
             },
         );
-        Ok(Opened { job, surface, codec_config, delay, reorder, hardware, vt_quality_permille, bridge: self.bridge.take() })
+        Ok(opened)
     }
 
     /// Send one picture. Waits for a reply when the slot or byte limit is reached.
