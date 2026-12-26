@@ -20,8 +20,12 @@ check_layout() {
             return 1
         }
     }
-    check_field tiles_enabled_flag "$tiled"
-    check_field entropy_coding_sync_enabled_flag "$((1 - tiled))"
+    # A zero grid is the unforced anchor. Only the two explicit recipes
+    # promise a particular PPS layout.
+    if ((columns)); then
+        check_field tiles_enabled_flag "$tiled"
+        check_field entropy_coding_sync_enabled_flag "$((1 - tiled))"
+    fi
     check_field sps_max_num_reorder_pics 0
     if ((tiled)); then
         check_field num_tile_columns_minus1 "$((columns - 1))"
@@ -34,6 +38,15 @@ check_layout() {
     test "$(stat -c %s "$name.yuv")" -eq "$((6 * size))"
     test "$(stat -c %s "$name-tail.yuv")" -eq "$((2 * size))"
     tail -c "$((2 * size))" "$name.yuv" | cmp - "$name-tail.yuv"
+}
+if (($# == 6)); then
+    check_layout "${@:2}"
+    exit
+fi
+check_cross() {
+    local name=$1 width=$2 height=$3
+    local size=$((width * height * 3 / 2))
+    check_layout "$@"
     # Distinct motion in each frame catches reordered or repeated pictures.
     for i in {0..5}; do
         local cx=$((width / 2 + 24 * i - 60)) cy=$((height / 2 + 16 * i - 40))
@@ -44,7 +57,7 @@ check_layout() {
     done
     echo "$name passed layout, decode, motion and fresh IDR checks"
 }
-check_layout wpp 1026 514 1 1
-check_layout wide 1024 256 2 1
-check_layout grid 1026 514 2 2
-check_layout uhd 3840 2160 4 2
+check_cross wpp 1026 514 1 1
+check_cross wide 1024 256 2 1
+check_cross grid 1026 514 2 2
+check_cross uhd 3840 2160 4 2
