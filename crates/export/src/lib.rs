@@ -178,7 +178,10 @@ pub struct JobOptions<'a> {
     pub cache_budget: Option<usize>,
     /// Where the job keeps what it encodes, and finds what earlier jobs did: frames and groups of
     /// frames whose pictures and output settings are the same are taken from there. Used by
-    /// strict jobs that write files; see [`RenderTiming::reused_frames`].
+    /// strict jobs that write files. [`export`] and [`export_async`] allow closed groups
+    /// to come from separate rate-control histories, so edits can change quality and size
+    /// relative to a fresh encode. Use [`export_continuous_async`] to retain a single history.
+    /// See [`RenderTiming::reused_frames`].
     pub kept: Option<&'a effectcraft_render::disk_cache::DiskCache>,
     /// Most bytes a strict job with a [`Sink`] may hold before its module succeeds, counting
     /// files still being encoded (`None`: no limit). Going past it fails the job with no
@@ -281,8 +284,22 @@ pub fn export(job: &Job, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<
 /// ([`effectcraft_render::passes`]); otherwise it never waits and frames render in parallel
 /// batches as in [`export`].
 pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
+    export_with_policy(job, progress, kept::RateReuse::Groups).await
+}
+
+/// As [`export_async`], with one continuous rate-control history for each movie.
+/// A rated video is taken whole or encoded from the beginning. Independently
+/// encoded frames and constant-quality groups can still be reused after edits.
+pub async fn export_continuous_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
+    export_with_policy(job, progress, kept::RateReuse::Whole).await
+}
+
+async fn export_with_policy(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool, policy: kept::RateReuse) -> Result<Report> {
     let t0 = Instant::now();
-    let cx = Cx::new(job);
+    let mut cx = Cx::new(job);
+    if let Some(kept) = &mut cx.kept {
+        kept.rate_reuse = policy;
+    }
     // A job of a Render Queue run leaves the pooled working textures warm for the next one.
     let render = RenderEnd(job.accel.filter(|_| job.options.caches.is_none()));
     // (dropped before `render`: an export that panics leaves none of the files it opened)

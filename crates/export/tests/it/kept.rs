@@ -64,7 +64,11 @@ fn edited(p: &Project, comp: ItemId) -> Project {
 }
 
 /// The files written and the frames that came from an earlier export.
-fn run(dir: &Path, (p, comp): (&Project, ItemId), om: &OutputModule, kept: Option<&Arc<DiskCache>>) -> (Vec<Vec<u8>>, u64) {
+fn run(dir: &Path, project: (&Project, ItemId), om: &OutputModule, kept: Option<&Arc<DiskCache>>) -> (Vec<Vec<u8>>, u64) {
+    run_with_policy(dir, project, om, kept, false)
+}
+
+fn run_with_policy(dir: &Path, (p, comp): (&Project, ItemId), om: &OutputModule, kept: Option<&Arc<DiskCache>>, continuous: bool) -> (Vec<Vec<u8>>, u64) {
     let sequence = om.format.is_sequence();
     let path = dir.join(if sequence { "out_[#####].png" } else { "out.bin" });
     let path = path.to_str().unwrap();
@@ -83,11 +87,16 @@ fn run(dir: &Path, (p, comp): (&Project, ItemId), om: &OutputModule, kept: Optio
         options: JobOptions { strict_footage: true, kept: kept.map(|c| &**c), ..Default::default() },
     };
     let mut done = 0;
-    let report = export(&job, &mut |p| {
+    let mut progress = |p: &effectcraft_export::Progress| {
         assert!(p.done >= done);
         done = p.done;
         true
-    })
+    };
+    let report = if continuous {
+        effectcraft_render::passes::block_on(effectcraft_export::export_continuous_async(&job, &mut progress))
+    } else {
+        export(&job, &mut progress)
+    }
     .unwrap();
     assert_eq!((done, report.frames), (FRAMES, FRAMES));
     if let Some(cache) = kept {
@@ -184,6 +193,31 @@ fn a_second_export_writes_the_same_file_from_the_first_and_an_edit_costs_its_gro
         // Both versions are there now.
         assert!(run(dir, (&changed, comp), &om, Some(&cache)) == (part, FRAMES), "{name}: again");
         assert!(run(dir, (&p, comp), &om, Some(&cache)) == (plain.0, FRAMES), "{name}: the edit undone");
+    }
+}
+
+#[test]
+fn continuous_rate_control_never_combines_independently_cached_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (p, comp) = project(dir);
+    let changed = edited(&p, comp);
+    for (name, om) in modules().into_iter().filter(|(name, om)| rated(om) || *name == "hevc") {
+        let path = dir.join(name);
+        let cache = DiskCache::open(&path, 1 << 30).unwrap();
+        let whole = |p: &Project, cache: &Arc<DiskCache>| run_with_policy(dir, (p, comp), &om, Some(cache), true);
+        // Even complete coverage by the explicit API's groups proves no common history.
+        let original = run(dir, (&p, comp), &om, Some(&cache)).0;
+        let first_hits = if rated(&om) { 0 } else { FRAMES };
+        assert!(whole(&p, &cache) == (original.clone(), first_hits), "{name}: different policy");
+        drop(cache);
+        let cache = DiskCache::open(&path, 1 << 30).unwrap();
+        assert!(whole(&p, &cache) == (original.clone(), FRAMES), "{name}: persisted history");
+        let fresh = run(dir, (&changed, comp), &om, None).0;
+        let edit_hits = if rated(&om) { 0 } else { FRAMES - u64::from(KEYINT) };
+        assert!(whole(&changed, &cache) == (fresh.clone(), edit_hits), "{name}: edit");
+        assert!(whole(&changed, &cache) == (fresh, FRAMES), "{name}: repeat edit");
+        assert!(whole(&p, &cache) == (original, FRAMES), "{name}: undo");
     }
 }
 

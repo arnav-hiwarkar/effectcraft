@@ -57,6 +57,7 @@ fn build() -> Option<u128> {
 
 /// A job's side of the cache: the source files its frames were drawn from, and counts.
 pub(crate) struct Kept<'a> {
+    pub rate_reuse: RateReuse,
     cache: &'a DiskCache,
     build: u128,
     started: SystemTime,
@@ -69,6 +70,15 @@ pub(crate) struct Kept<'a> {
     /// The keys of what this job put away.
     done: Mutex<HashSet<u128>>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RateReuse {
+    Groups,
+    Whole,
+}
+
+// Bound packet descriptors and the frame-key walk independently of payload size.
+const MAX_HISTORY_PACKETS: u64 = 1 << 16;
 
 impl<'a> Kept<'a> {
     pub fn new(job: &Job<'a>) -> Option<Kept<'a>> {
@@ -84,6 +94,7 @@ impl<'a> Kept<'a> {
             return None;
         }
         Some(Kept {
+            rate_reuse: RateReuse::Groups,
             cache,
             build: build()?,
             started: SystemTime::now(),
@@ -390,9 +401,12 @@ fn read_batches_charge_duplicate_keys_and_preserve_the_positions_of_misses() {
     assert_eq!(batches, [vec![Some(1), None, Some(1)], vec![Some(1)], vec![Some(2), None], vec![Some(1)]]);
 }
 
-/// The packets since the last key frame.
+/// A closed group or one complete rate-control history.
 #[derive(Default)]
 struct Open {
+    /// For a complete history, merge source stamps as packets arrive. None
+    /// after any missing or unverifiable frame, even across interior keys.
+    history: Option<ReadFiles>,
     start: u64,
     frames: u64,
     packets: Vec<EncodedPacket>,
@@ -423,6 +437,7 @@ pub(crate) struct Stream<'c, 'a> {
     /// A rate control made it: what a piece is depends on what came before it, so it is kept for
     /// its place.
     placed: bool,
+    whole: bool,
     keys: OnceLock<(JobRenderer, FrameKeys)>,
     open: Mutex<Open>,
 }
@@ -432,6 +447,7 @@ impl<'c, 'a> Stream<'c, 'a> {
     pub fn new(cx: &'c Cx<'a>, comp: &'c Comp, plan: StreamPlan, describe: impl FnOnce() -> String) -> Option<Self> {
         let kept = cx.kept.as_ref().filter(|_| plan.reusable())?;
         let StreamPlan { grid, placed, per_frame, total } = plan;
+        let whole = placed && kept.rate_reuse == RateReuse::Whole;
         let about = describe();
         // Where it is written and the sound beside it change no picture.
         let module = OutputModule {
@@ -447,6 +463,10 @@ impl<'c, 'a> Stream<'c, 'a> {
         };
         let key = hash(|h| {
             h.write(&kept.build.to_le_bytes());
+            if whole {
+                h.write(b"single-rate-history-v1");
+                h.write_u64(total);
+            }
             // Older one-frame movies cached the sample before the track's reorder edit.
             if total == 1 && module.format == OutputFormat::H264 && module.h264_preset != H264Preset::Speed {
                 h.write(b"avc-singleton-edit-v2");
@@ -457,7 +477,7 @@ impl<'c, 'a> Stream<'c, 'a> {
                 format!("{module:?}|{:?}|{:?}|{:?}|{grid:?}|{placed}|{about}", cx.settings.field_render, cx.settings.rate(comp), comp.background).as_bytes(),
             );
         });
-        Some(Stream { cx, kept, comp, grid, per_frame, total, key, placed, keys: OnceLock::new(), open: Mutex::default() })
+        Some(Stream { cx, kept, comp, grid, per_frame, total, key, placed, whole, keys: OnceLock::new(), open: Mutex::default() })
     }
 
     fn frame_key(&self, keys: &FrameKeys, on: JobRenderer, k: u64) -> Option<u128> {
@@ -488,6 +508,41 @@ impl<'c, 'a> Stream<'c, 'a> {
     fn ended(mut h: Hash128, frames: u64) -> u128 {
         h.write_u64(frames);
         h.finish()
+    }
+
+    fn history_fits(&self) -> bool {
+        self.total > 0 && self.total <= MAX_HISTORY_PACKETS / self.per_frame as u64
+    }
+
+    fn piece_key(&self, frames: Range<u64>, keys: &FrameKeys, on: JobRenderer) -> Option<u128> {
+        let count = frames.end - frames.start;
+        let mut h = self.started(frames.start);
+        let known: Option<Vec<u128>> = frames.into_par_iter().map(|k| self.frame_key(keys, on, k)).collect();
+        for key in known? {
+            h.write(&key.to_le_bytes());
+        }
+        Some(Self::ended(h, count))
+    }
+
+    /// Read once, before choosing a renderer or sending any samples to the muxer.
+    /// A full set of hits from different encodes could still splice rate histories.
+    fn history(&self) -> Option<(Piece, EncodedUnit)> {
+        if !self.history_fits() || !self.kept.cache.has_encoded() {
+            return None;
+        }
+        let choices = match self.cx.choice() {
+            Some(c) => vec![c.renderer],
+            None => vec![JobRenderer::Cpu, JobRenderer::Gpu],
+        };
+        choices.into_iter().find_map(|on| {
+            let keys = FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp);
+            let key = self.piece_key(0..self.total, &keys, on)?;
+            let piece = Piece::Kept { start: 0, end: self.total, key };
+            let read = self.schedule(std::iter::once(Some(piece))).pop()??;
+            let unit = self.read(read)?;
+            self.cx.decide_as_kept(on);
+            Some((piece, unit))
+        })
     }
 
     /// The pieces the output is made of: those an earlier export kept, and what is still to make.
@@ -627,18 +682,38 @@ impl<'c, 'a> Stream<'c, 'a> {
         let mut open = lock(&self.open);
         (open.start, open.frames, open.bytes) = (start, 0, 0);
         open.packets.clear();
+        open.history = (self.whole && start == 0 && self.history_fits()).then(ReadFiles::default);
     }
 
     /// The next frame's packets (in decoding order), written when the encoder had taken the
     /// frames before `taken` (`u64::MAX`: at the end of the stream).
     /// Borrow the muxer's bytes until the entire frame, including alpha, fits.
     pub fn add(&self, data: &[u8], alpha: Option<&[u8]>, key: bool, offset: i32, taken: u64) {
-        if key {
+        if key && !self.whole {
             self.finish();
         }
         let mut open = lock(&self.open);
         open.frames += 1;
         open.bytes = open.bytes.saturating_add(data.len()).saturating_add(alpha.map_or(0, <[u8]>::len));
+        if self.whole {
+            // One output picture per input. Reordering changes their order, never
+            // their union. Drain one completed frame even after capture failed.
+            let next = lock(&self.kept.reads).remove(&(open.frames - 1));
+            if let (Some(files), Some(next)) = (&mut open.history, next) {
+                files.extend(&next);
+            } else {
+                open.history = None;
+            }
+            if open.bytes > MAX_PIECE
+                || open.bytes as u64 > self.kept.room.load(Ordering::Relaxed)
+                || open.frames > self.total
+                || !open.history.as_ref().is_some_and(|f| f.is_complete() && !f.is_partial())
+            {
+                open.history = None;
+                open.packets = Vec::new();
+                return;
+            }
+        }
         if open.bytes > MAX_PIECE {
             open.packets.clear();
         } else {
@@ -661,9 +736,18 @@ impl<'c, 'a> Stream<'c, 'a> {
     /// The stream ends here, or goes on with a kept piece: what is open is whole.
     pub fn finish(&self) {
         // (put away with nothing locked: its keys are worked out on many threads)
-        let whole = lock(&self.open).take();
-        let Some((frames, packets)) = whole else { return };
-        let files = self.kept.take_files(frames.clone());
+        let mut open = lock(&self.open);
+        let Some((frames, packets)) = open.take() else { return };
+        let history = open.history.take();
+        drop(open);
+        let files = if self.whole {
+            if frames != (0..self.total) {
+                return;
+            }
+            history
+        } else {
+            self.kept.take_files(frames.clone())
+        };
         if let Some(files) = files.filter(|_| packets.len() as u64 == (frames.end - frames.start) * self.per_frame as u64) {
             let unit = EncodedUnit { packets };
             self.put(frames, unit.len() as u64, &files, || unit);
@@ -687,15 +771,10 @@ impl<'c, 'a> Stream<'c, 'a> {
         if *made_on != on {
             return;
         }
-        let count = frames.end - frames.start;
-        let mut h = self.started(frames.start);
-        let known: Option<Vec<u128>> = frames.into_par_iter().map(|k| self.frame_key(keys, on, k)).collect();
-        for key in known.iter().flatten() {
-            h.write(&key.to_le_bytes());
-        }
-        let key = Self::ended(h, count);
-        if known.is_some() {
-            try_keep(&kept.room, &kept.done, key, bytes, || kept.cache.put_encoded(key, unit(), files, kept.cache.drop_generation(), kept.started));
+        if let Some(key) = self.piece_key(frames, keys, on) {
+            try_keep(&kept.room, &kept.done, key, bytes, || {
+                kept.cache.put_encoded_with_limit(key, unit(), files, kept.cache.drop_generation(), kept.started, MAX_FILE)
+            });
         }
     }
 
@@ -742,8 +821,21 @@ pub(crate) struct Runs<'s, 'c, 'a> {
 
 impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
     pub fn new(stream: Option<&'s Stream<'c, 'a>>, total: u64, ahead: usize) -> Self {
-        let pieces = stream.map_or_else(|| vec![Piece::Make { start: 0, end: total }], |s| s.pieces()).into();
-        Runs { stream, pieces, ahead: ahead.max(1), read: VecDeque::new(), now: 0..0, unit: None, making: false }
+        let mut read = VecDeque::new();
+        let make = || vec![Piece::Make { start: 0, end: total }];
+        let pieces = match stream {
+            Some(s) if s.whole => match s.history() {
+                Some((piece, unit)) => {
+                    read.push_back(Some(unit));
+                    vec![piece]
+                }
+                None => make(),
+            },
+            Some(s) => s.pieces(),
+            None => make(),
+        }
+        .into();
+        Runs { stream, pieces, ahead: ahead.max(1), read, now: 0..0, unit: None, making: false }
     }
 
     /// The part frame `i` is in; `i` goes up. The frames of a kept one count as taken.
