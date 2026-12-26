@@ -80,6 +80,13 @@ fn variable_holds_preserve_fractional_timing_audio_and_backward_seeks() {
         output.audio = AudioOutput::On;
         output.audio_sample_rate = 48_000;
         output.keyframe_interval = 1;
+        if profile == CodecProfile::Main10 {
+            // Odd requested dimensions round down at the HEVC boundary.
+            output.resize.enabled = true;
+            output.resize.lock_aspect = false;
+            output.resize.width = 65;
+            output.resize.height = 49;
+        }
         let path = dir.path().join(format!("{profile:?}.mp4"));
         let job = Job {
             project: &project,
@@ -112,6 +119,7 @@ fn variable_holds_preserve_fractional_timing_audio_and_backward_seeks() {
         .unwrap();
         let (encodes, written) = counts.expect("VFR admitted");
         assert_eq!(encodes, 3, "blue, one red exposure, then blue across another proof boundary");
+        assert_eq!((report.width, report.height), (64, 48));
         assert!(report.audio && encodes < written && written < report.frames);
         assert_eq!((done, report.frames), (FRAMES as u64, FRAMES as u64));
         assert_eq!(report.timing.reused_frames, 0);
