@@ -1452,6 +1452,32 @@ mod tests {
     }
 
     #[test]
+    fn patch_decline_resubmits_once_and_equal_bytes_cannot_bypass_geometry_or_source_depth() {
+        use effectcraft_raster::yuv::Planes;
+
+        let (mut hw, mut request) = delayed_surface_job(2, false);
+        hw.baseline = Some(patch::Baseline::new(&request).unwrap());
+        let frame = Frame420::Bits8(Planes { y: vec![16; 4096], u: vec![16; 1024], v: vec![16; 1024] });
+        let native = Arc::new(Pixels::Yuv420(Yuv420::default(), frame));
+        hw.encode_shared(&native, 0, None).unwrap();
+        let wrong_size = Arc::new(Pixels::Mapped(effectcraft_render::SurfaceLease {
+            format: SurfaceFormat::Nv12 { dither: false },
+            size: (32, 128),
+            storage: Box::new(vec![16_u8; 6144]),
+        }));
+        let wrong_depth = Arc::new(Pixels::Surface(SurfaceFormat::Nv12 { dither: true }, vec![16; 6144]));
+        let baseline = hw.baseline.as_ref().unwrap();
+        assert!(baseline.pair(&wrong_size, 1).is_none());
+        assert!(baseline.pair(&wrong_depth, 1).is_none());
+        hw.encode_shared(&native, 1, None).unwrap();
+        assert_eq!(hw.samples.submitted, request.frames);
+        assert_eq!(hw.traffic.surface.load(Ordering::Relaxed), request.frames);
+        assert_eq!(hw.traffic.repeated.load(Ordering::Relaxed), 0);
+        request.width -= 1;
+        assert!(patch::Baseline::new(&request).is_none());
+    }
+
+    #[test]
     fn retained_input_tracks_allocation_identity_without_pinning_the_mapping() {
         let (mut hw, r) = delayed_surface_job(5, true);
         let mapped = |byte: u8| {
