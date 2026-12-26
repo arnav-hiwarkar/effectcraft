@@ -115,6 +115,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parallel_pack_matches_ordinary_files_for_deep_odd_alpha_and_rgb() -> Result<()> {
+        use crate::{Channels, Comp, Cx, Job, OutputModule, Project, StillOutput, write_still};
+        use effectcraft_time::{FrameRate, Tick};
+
+        let size = (257, 133);
+        let mut img = crate::Image::new(size.0, size.1);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let a = (i % 1024) as f32 / 1023.0;
+            *p = [a * 2.0, a * 0.25, a * a, a];
+        }
+        let mut project = Project::default();
+        project.settings.bit_depth = effectcraft_project::BitDepth::Bpc32;
+        let mut comp = Comp::new(size.0, size.1, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        comp.background = [0.1, 0.6, 0.3];
+        let id = project.add_item("test", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        for (format, channels) in
+            [(OutputFormat::PngSequence, Channels::Alpha), (OutputFormat::PngSequence, Channels::Rgb), (OutputFormat::ExrSequence, Channels::Rgba)]
+        {
+            let output = OutputModule { channels, ..OutputModule::for_format(format) };
+            let job = Job {
+                project: &project,
+                footage: &effectcraft_render::NoFootage,
+                expr: None,
+                accel: None,
+                comp: id,
+                settings: &crate::RenderSettings::default(),
+                output: &output,
+                path: "unused",
+                sink: None,
+                nested_switches: true,
+                options: Default::default(),
+            };
+            let cx = Cx::new(&job);
+            let encode = |parallel| -> Result<Vec<u8>> {
+                let mut buf = std::io::Cursor::new(Vec::new());
+                let still = StillOutput { format, channels, size, quality: output.quality, png: Png::Fast, parallel };
+                write_still(&cx, &mut buf, img.clone(), cx.comp().ok_or(ExportError::NoComp)?, still)?;
+                Ok(buf.into_inner())
+            };
+            assert!(encode(false)? == encode(true)?, "different bytes for {format:?} {channels:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sparse_frames_keep_their_names_and_errors_when_the_device_stops() -> std::result::Result<(), rayon::ThreadPoolBuildError> {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let indices = [0, 3, 8, 9, 12, 20, 22];

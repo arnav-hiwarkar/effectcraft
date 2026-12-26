@@ -875,6 +875,12 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: Im
                 let (data, ct) = deep::Source { img: &img, channels, mode: cx.output.alpha_mode, bg: comp.background }.still(w, h);
                 return write_samples(file, &data, ct, output);
             }
+            if output.parallel && channels == Channels::Alpha && (img.width, img.height) == (w, h) {
+                // A full PNG matte needs one coverage byte, not an intermediate RGBA image.
+                use rayon::prelude::*;
+                let matte: Vec<u8> = img.data.par_iter().with_min_len(16 * 1024).map(|p| (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect();
+                return output.png.write(file, &matte, w, h, image::ExtendedColorType::L8);
+            }
             write_pixels(file, cx.pixels(&img, comp, channels, w, h), output)
         }
     }
@@ -904,6 +910,11 @@ fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: Vec<u8>, ou
         OutputFormat::PngSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => {
             let (data, ct) = match channels {
                 Channels::Rgba => (px, ExtendedColorType::Rgba8),
+                Channels::Rgb if output.parallel => {
+                    use rayon::prelude::*;
+                    let rgb: Vec<[u8; 3]> = px.as_chunks::<4>().0.par_iter().with_min_len(16 * 1024).map(|p| [p[0], p[1], p[2]]).collect();
+                    (rgb.into_flattened(), ExtendedColorType::Rgb8)
+                }
                 Channels::Alpha => (px.as_chunks::<4>().0.iter().map(|p| p[0]).collect(), ExtendedColorType::L8),
                 Channels::Rgb => (px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect(), ExtendedColorType::Rgb8),
             };
