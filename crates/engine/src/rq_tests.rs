@@ -535,6 +535,27 @@ fn gif_gate_session() -> (Session, std::sync::mpsc::Receiver<()>, std::sync::mps
     (s, ready, advance)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn waiting_for_the_worker_leaves_late_failures_for_the_final_poll() {
+    use std::time::Duration;
+
+    let (mut s, ready, advance) = gif_gate_session();
+    s.execute("renderQueue.render", json!({"wait":false})).unwrap();
+    ready.recv_timeout(Duration::from_secs(20)).unwrap();
+    let job = s.render_job.as_ref().unwrap();
+    job.wait_until_poll(Duration::ZERO);
+    assert!(!job.is_finished());
+
+    // The first module succeeded. Disconnecting the gate fails the second.
+    drop(advance);
+    job.wait_until_poll(Duration::from_secs(20));
+    assert!(job.is_finished());
+    s.poll_render();
+    assert!(s.render_job.is_none());
+    assert!(matches!(s.project.render_queue[0].status, RenderStatus::Failed(_)));
+}
+
 fn finish_background_render(s: &mut Session) {
     while s.is_rendering() {
         std::thread::yield_now();

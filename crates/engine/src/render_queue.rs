@@ -510,6 +510,23 @@ impl RenderJob {
         }
         Ok(())
     }
+
+    /// Wait until the next progress poll, waking early when the local worker
+    /// finishes. A blocking host must still call [`Session::poll_render`] to
+    /// apply results and join the worker. Remote jobs only advance on a poll.
+    pub fn wait_until_poll(&self, interval: std::time::Duration) {
+        if cfg!(target_arch = "wasm32") {
+            return;
+        }
+        if self.thread.is_none() {
+            std::thread::sleep(interval);
+            return;
+        }
+        // Pause, resume and cancellation share this condition variable. Only
+        // the finished flag means that the final updates have been queued.
+        let _wait = self.shared.wake.wait_timeout_while(lock(&self.shared.state), interval, |s| !s.finished).unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+
     /// Block until the worker thread ends.
     pub fn wait(&mut self) {
         if let Some(t) = self.thread.take() {
@@ -1350,6 +1367,8 @@ impl Session {
                         }
                         lock(&sh.state).finished = true;
                     }
+                    // Both run_work and panic recovery publish completion under the state lock.
+                    sh.wake.notify_all();
                 })
                 .map_err(|e| e.to_string())?;
             self.render_job = Some(RenderJob { shared, thread: Some(thread), remote: None });
