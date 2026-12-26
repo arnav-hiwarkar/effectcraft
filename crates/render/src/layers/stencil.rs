@@ -79,3 +79,40 @@ pub(super) fn blend(canvas: &mut Image, source: Coverage, matte: Option<(Coverag
         Region::Rect(bounds)
     }
 }
+
+#[test]
+fn separate_landings_match_a_padded_blend_even_with_nonfinite_coverage() {
+    let mut base = Image::filled(13, 7, [-0.7, -0.0, 1.6, 0.8]);
+    base.data[0][3] = f32::NAN;
+    base.data[5][2] = f32::INFINITY;
+    let pad = |c: &Coverage| c.image.crop(-i64::from(c.x), -i64::from(c.y), base.width, base.height);
+    for kind in [MatteKind::Alpha, MatteKind::AlphaInverted, MatteKind::Luma, MatteKind::LumaInverted] {
+        for mode in [BlendMode::StencilAlpha, BlendMode::StencilLuma, BlendMode::SilhouetteAlpha, BlendMode::SilhouetteLuma] {
+            for preserve in [false, true] {
+                for (sx, mx, empty) in [(1, 10, false), (10, 1, false), (2, 3, false), (2, 0, true)] {
+                    let src = Coverage { image: Image::filled(3, 3, [0.3, 0.7, 0.1, 0.8]), x: sx, y: 3 };
+                    let mut mask = Coverage { image: Image::new(0, 0), x: mx, y: 5 };
+                    if !empty {
+                        mask.image = Image::filled(3, 2, [0.2, 0.5, 0.1, 0.7]);
+                        mask.image.data[0] = [f32::NAN, 0.0, 0.0, 0.0];
+                        mask.image.data[5][3] = f32::NAN;
+                    }
+                    let mut padded = pad(&src);
+                    for ((px, q), dst) in padded.data.iter_mut().zip(pad(&mask).data).zip(&base.data) {
+                        apply_matte_pixel(px, q, kind);
+                        if preserve {
+                            *px = px.map(|v| v * dst[3]);
+                        }
+                    }
+                    let mut expected = base.clone();
+                    expected.blend_from(&padded, mode, 0.73, 0);
+                    let mut actual = base.clone();
+                    blend(&mut actual, src, Some((mask, kind)), mode, 0.73, preserve);
+                    for (a, b) in actual.data.iter().flatten().zip(expected.data.iter().flatten()) {
+                        assert!(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()), "{kind:?} {mode:?} {sx} {mx} {preserve}");
+                    }
+                }
+            }
+        }
+    }
+}

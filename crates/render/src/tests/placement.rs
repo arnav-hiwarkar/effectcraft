@@ -358,11 +358,19 @@ fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
     }
     for blur in [false, true] {
         layer.switches.motion_blur = blur;
-        for kind in [None, Some(MatteKind::Alpha), Some(MatteKind::LumaInverted)] {
+        for kind in [None, Some(MatteKind::Alpha), Some(MatteKind::AlphaInverted), Some(MatteKind::Luma), Some(MatteKind::LumaInverted)] {
             layer.track_matte = kind.map(|kind| TrackMatte { layer: matte_id, kind });
             for preserve in [false, true] {
                 layer.preserve_transparency = preserve;
-                for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve, BlendMode::StencilAlpha] {
+                for mode in [
+                    BlendMode::Normal,
+                    BlendMode::Screen,
+                    BlendMode::Dissolve,
+                    BlendMode::StencilAlpha,
+                    BlendMode::StencilLuma,
+                    BlendMode::SilhouetteAlpha,
+                    BlendMode::SilhouetteLuma,
+                ] {
                     layer.blend_mode = mode;
                     if kind.is_none() && !preserve {
                         continue;
@@ -372,7 +380,11 @@ fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
                     let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
                     r.place(&ctx, &layer, &st.body, &mut iso, BlendMode::Normal, 1.0);
                     r.composite_iso(&ctx, &layer, iso, &mut full, ctx.opacity(&layer) as f32);
-                    r.draw_layer(&ctx, &layer, &mut actual, false);
+                    let damage = r.draw_layer(&ctx, &layer, &mut actual, false);
+                    if !preserve && matches!(mode, BlendMode::SilhouetteAlpha | BlendMode::SilhouetteLuma) {
+                        let crate::color::Region::Rect(rect) = damage else { panic!("expected a local silhouette, got {damage:?}") };
+                        assert!((rect.x1 - rect.x0) * (rect.y1 - rect.y0) < 200 * 100 / 4);
+                    }
                     assert_ne!(full.data, backdrop.data);
                     assert!(
                         actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
