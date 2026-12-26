@@ -636,7 +636,7 @@ fn sample_bilinear_fast(img: &Image, clear: &ClearTiles, x: f64, y: f64) -> Opti
 /// (conservative by one step on each side; callers still check per pixel).
 fn span(p0: f64, s: f64, min: f64, max: f64, n: usize) -> (usize, usize) {
     if !p0.is_finite() || !s.is_finite() || n == 0 {
-        return (0, 0);
+        return (0, n);
     }
     if s == 0.0 {
         return if p0 >= min && p0 <= max { (0, n) } else { (0, 0) };

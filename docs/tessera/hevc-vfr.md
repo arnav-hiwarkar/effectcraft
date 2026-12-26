@@ -4,7 +4,9 @@ Set `EFFECTCRAFT_HEVC_VFR=1` before starting a native export. Use a strict CPU r
 
 ## Where it applies
 
-The planner visits each frame in the selected span. It can prove equality for a small generated stack of solids, supported shapes and fixed bundled titles, including eligible output resizes. It can ignore an independent audio-only layer when testing picture equality. It rejects expressions, active video inputs, unsupported effects, cropping, fields, render scaling, deep project renders, hardware sessions, unsettled or GPU renderers and per-frame profiling. Both Main and Main10 can encode an 8-bit render.
+The planner visits each frame in the selected span. It can prove equality for a small generated stack of solids, supported shapes and fixed bundled titles, including eligible output resizes. It can ignore an independent audio-only layer when testing picture equality. It rejects expressions, active video inputs, unsupported effects, fields, render scaling, unsettled or GPU renderers and per-frame profiling. Both Main and Main10 can encode an 8-bit render.
+
+A fixed crop, deep render, linked matte or Preserve Transparency takes the stricter whole-pose path. This keeps the positions of hidden providers and compares the stack before geometry changes. An attached hardware provider is eligible for software duration planning only after an explicit refusal at open, before any submission. A later failure cannot enable this path.
 
 Planning needs at least eight frames per second, 8–65,536 timeline frames and an average of at least eight frames per pose. A refused plan uses the normal movie export. An admitted plan bypasses the constant-rate packet cache and checks each fresh picture's retained read record when present. An invalid access unit or lost render proof during writing fails the staged export.
 

@@ -23,7 +23,7 @@ impl Masks {
         Self::full(img)
     }
 
-    fn full(img: &Image) -> Self {
+    pub(super) fn full(img: &Image) -> Self {
         Self { alpha: Plane::alpha(img), origin: [0, 0] }
     }
 

@@ -36,6 +36,12 @@ pub(crate) struct Canvas {
     bytes: usize,
 }
 
+/// Writable rows of the current backing store, after pending draws.
+pub(super) enum PointPixels<'a> {
+    Bytes(&'a mut [[u8; 4]]),
+    Floats(&'a mut [[f32; 4]]),
+}
+
 /// A byte canvas and any deferred layers above it. Consumers can finish
 /// row pairs without expanding to float. Valid only during the render call.
 pub struct ByteRows<'a> {
@@ -249,6 +255,21 @@ impl Canvas {
         let rect = self.window.filter(|&r| Some(r) == clip)?;
         self.draw_waiting(None);
         Some((rect, self.as_image()))
+    }
+
+    /// A pointwise operation reads exactly the pixels it will replace.
+    /// Retain the tile only when the caller uses the same canvas clip.
+    pub(super) fn point_pixels(&mut self, clip: Option<PxRect>) -> (Option<PxRect>, PointPixels<'_>) {
+        if self.window != clip {
+            self.expand_window();
+        }
+        self.draw_waiting(None);
+        let window = self.window;
+        let pixels = match self {
+            Self { px: Some(px), .. } => PointPixels::Bytes(px),
+            other => PointPixels::Floats(&mut other.as_image().data),
+        };
+        (window, pixels)
     }
 
     /// All that was drawn so far, if it is kept in bytes.
