@@ -307,6 +307,23 @@ mod tests {
     }
 
     #[test]
+    fn a_streaming_batch_stops_before_a_split_or_retimed_companion() {
+        let mut outputs = [delivery(1, "a.mp4"), delivery(2, "b.webm"), delivery(3, "c.webm")];
+        outputs[0].item.output.format = OutputFormat::Av1;
+        for planned in &mut outputs[1..] {
+            planned.item.output.webm_codec = WebmVideoCodec::Av1;
+        }
+        assert_eq!(companions(&outputs).len(), 2);
+        let mut tail = outputs[2].clone();
+        tail.segment = 2;
+        let mut split = outputs.to_vec();
+        split.push(tail);
+        assert_eq!(companions(&split).len(), 1);
+        outputs[1].item.settings.frame_rate = Some(FrameRate::FPS_29_97);
+        assert!(companions(&outputs).is_empty());
+    }
+
+    #[test]
     fn soundtrack_changes_preserve_only_the_video_opportunity() {
         let mut pair = [delivery(1, "silent.webm"), delivery(2, "speech.webm")];
         let sound = &mut pair[1].item.output;
