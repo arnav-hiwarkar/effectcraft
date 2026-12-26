@@ -96,6 +96,8 @@ impl Exporter for FileExporter {
         let mut report = |p: &effectcraft_export::Progress| progress(p.done, p.total);
         let result = if j.output.format == OutputFormat::WebM {
             effectcraft_engine::render::passes::block_on(effectcraft_export::export_av1_ladder(&j, &targets, &mut report))
+        } else if targets.first().is_some_and(|(output, _)| output.format == OutputFormat::Av1) {
+            effectcraft_engine::render::passes::block_on(effectcraft_export::export_av1_copies(&j, &targets, &mut report))
         } else {
             effectcraft_engine::render::passes::block_on(effectcraft_export::export_av1_fanout(&j, &targets, &mut report))
         };

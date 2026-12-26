@@ -77,7 +77,7 @@ mod uncompressed;
 mod webm;
 mod webm_av1;
 #[cfg(not(target_arch = "wasm32"))]
-pub use webm_av1::fanout::{StagedWebm, export_av1_fanout, export_av1_ladder};
+pub use webm_av1::fanout::{StagedMovie, StagedWebm, export_av1_copies, export_av1_fanout, export_av1_ladder};
 
 #[derive(Default)]
 struct Fanout<'a> {
