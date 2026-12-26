@@ -738,6 +738,38 @@ mod tests {
     }
 
     #[test]
+    fn a_short_cropped_queue_job_respects_auto_and_an_already_selected_cpu() {
+        use effectcraft_project::render_queue::Crop;
+
+        let (mut project, id) = shallow_ramp();
+        project.settings.gpu_acceleration = true;
+        let settings = RenderSettings { color_depth: ColorDepth::Bpc32, ..Default::default() };
+        let crop = Crop { enabled: true, left: 31, top: 27, right: 144, bottom: 68, ..Default::default() };
+        let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+        let mut job = job(&project, id, &settings, &output);
+        job.accel = Some(&crate::pipeline::tests::NoAccel);
+        job.options.strict_footage = false;
+        let mut cx = Cx::new(&job);
+        cx.clip_crop = true;
+        cx.sparse_tiles = true;
+        *cx.choice.get_mut().unwrap() = None;
+        let (w, h) = output.output_size(cx.comp().unwrap(), &settings);
+        let size = (Channels::Rgb, w, h);
+        let input = Input::Main10 { share_with_gop: false };
+        assert!(cx.probe(&[0, 1, 2, 3], &|_, _| ()).is_empty());
+        assert_eq!(cx.choice().unwrap().renderer, crate::JobRenderer::Gpu);
+        assert!(cx.tile_movie(cx.comp().unwrap(), &[0, 1], None, size, input).is_none());
+        *cx.choice.get_mut().unwrap() = None;
+        cx.decide(crate::pipeline::Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: None, cpu_ms: None, why: "previous output" });
+        let held = Held::new();
+        let images = block_on(cx.movie_frames(cx.comp().unwrap(), vec![0, 1, 2, 3], &held, size, input));
+        assert_eq!(images.len(), 4);
+        assert!(matches!(held.last.lock().unwrap().as_ref().unwrap().proof, Some(Proof::Tiles(..))));
+        assert_ne!(images[0].planes(10, w, h).unwrap(), images[1].planes(10, w, h).unwrap());
+        assert!(Arc::ptr_eq(&images[1], &images[3]));
+    }
+
+    #[test]
     fn odd_crop_rebases_both_ramp_axes_and_erases_the_previous_pose_after_a_cut() {
         use effectcraft_project::render_queue::Crop;
 

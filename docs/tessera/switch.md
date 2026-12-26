@@ -1,12 +1,18 @@
 # One switch for the exact features
 
-**Unmeasured. No speed claim.** Off by default.
+**Unmeasured. No speed claim.** Native cropped exports try CPU clipping and
+cropped movie tiles by default. Other features in this switch remain opt-in.
 
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
 file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,
 HEVC and AV1 period replay, group repeats, sequence repeats, PNG cycles and matte reuse. A feature's own variable wins over it, so
 `EFFECTCRAFT_TESSERA=1 EFFECTCRAFT_TESSERA_TILES=0` turns on all but tiles. The list is in
 `crates/export/src/switch.rs`.
+
+Use `EFFECTCRAFT_TESSERA_CROP=0` to disable CPU crop admission, including
+cropped tiles. Use `EFFECTCRAFT_TESSERA_TILES=0` to disable only the tile
+proof. An explicit `EFFECTCRAFT_TESSERA=0` disables both unless a feature's
+own variable enables it. Uncropped exports still require opt-in for tiles.
 
 Not in it, on purpose:
 
@@ -23,7 +29,9 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 |---|---|
 |Exact holds, one stream|Yes, once the job has settled on the CPU. Each reused picture passes on the record of the files it was drawn from.|
 |Exact holds, parallel groups|Yes, on the CPU and on the GPU, for any comp. The frames that one pass asks for are grouped by the renderer's picture key and each picture is drawn once. 4:2:0 encoder input only, so not ProRes or VP9 with alpha.|
-|Tiles, card holds|Yes, on the same terms.|
+|CPU output crop|Small local artwork on the CPU, including a generated precomp one level deep. CPU selection can coexist with an attached GPU.|
+|Cropped movie tiles|Generated progressive solids on a settled CPU, with even delivered dimensions. Separate serial and independent group callers.|
+|Card holds|Require their own full-canvas proof.|
 |Sequence repeats|Yes, for strict CPU image sequences with a disk cache. Each hit needs a file already stored in an earlier batch of this job.|
 |Group repeats|Yes, and only there: they need the disk cache. With a settled CPU renderer or a single GPU encoding lane.|
 |Affine holds|Yes for movies settled on the CPU. The held picture carries its file record across batches.|
@@ -35,6 +43,13 @@ The app attaches a GPU, layer caches and, by default, a disk cache to every expo
 So for most of these features a gain measured in a headless run without a GPU or a disk cache says
 nothing about the app. Measure both. A job that settles on the GPU uses only the grouping
 by picture key, and nothing is carried from one pass to the next.
+
+For a cropped picture, the CPU damage walk intersects each sampled pose
+with the source window. Byte patches align to chroma cells after translation.
+Deep pictures stay in their original format. The movie caller can reuse
+an unchanged picture only if both fields are unchanged. Independent groups
+compare actual requested frames in order and start each pass fresh. A short
+Auto job that selects the GPU keeps its GPU path.
 
 ## Group repeats
 

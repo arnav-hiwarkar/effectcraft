@@ -10,8 +10,9 @@ A stack of flat rectangles can have millions of pixels but very few distinct
 cold CPU export, including deep Main10. No build, parity, quality or speed
 result is available.
 
-Set `EFFECTCRAFT_TESSERA_TILES=1` for the native experiment. The default
-is off. The group switch `EFFECTCRAFT_TESSERA=1` also enables tiles unless
+Set `EFFECTCRAFT_TESSERA_TILES=1` for uncropped native exports. Native
+exports with CPU crop admission enabled try tiles by default.
+The group switch `EFFECTCRAFT_TESSERA=1` also enables tiles unless
 overridden by the individual switch. It applies to individual movie batches
 and independent GOP passes.
 The existing exact GOP experiment gets first refusal if both are on.
@@ -21,9 +22,11 @@ submission order, audio or timestamps.
 
 ## Why a tile can be held
 
-1. Validate *every* layer, even outside its trims, in an immutable strict
-   CPU job. Require unmanaged native RGB, even coded and visible dimensions
-   equal to the canvas, progressive samples, ordinary Normal blending,
+1. Validate *every* layer, even outside its trims, in an immutable
+   CPU job. Uncropped jobs require strict footage. Cropped jobs can use
+   allow-missing mode because every source must be generated locally.
+   Require unmanaged native RGB, even coded dimensions equal to the
+   delivered crop or full canvas, progressive samples, ordinary Normal blending,
    unit-scale solids, whole translations and finite unit colours. Validate
    keyed position and opacity. Exclude dependencies such as parents, masks,
    neighbourhood effects, fields, shutter reads, expressions, proxies and external
@@ -32,8 +35,9 @@ submission order, audio or timestamps.
    still records the pass's file reads for each picture. Limit to 16 layers,
    256 keys per animated property and 64 requests plus a possible movie
    predecessor.
-2. Evaluate each requested time. Translate both ends of each footprint
-   before clipping. For each edge e insert floor(e/2) and ceil(e/2) in
+2. Evaluate each requested time. Intersect each pose with the fitted crop,
+   trim any gradient strip to the visible samples and translate the result
+   to output coordinates. For each edge e insert floor(e/2) and ceil(e/2) in
    chroma coordinates. Include both pictures' edges and the canvas ends.
    Within a resulting rectangle, every cell has the same layer memberships
    at each of its four pixel positions, separately for each picture. Odd
