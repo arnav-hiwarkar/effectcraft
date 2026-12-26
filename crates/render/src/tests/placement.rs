@@ -330,6 +330,55 @@ fn a_blurred_layer_leaves_only_where_it_lands_to_requantise() {
 }
 
 #[test]
+fn isolated_shutter_reuses_its_sum_and_matches_a_clear_destination() {
+    let mut samples = crate::Image::new(3, 2);
+    samples.data.copy_from_slice(&[
+        [0.6, 0.2, -0.0, 0.75],
+        [1.1, -0.1, 0.4, 1.2],
+        [0.3, 0.2, 0.1, -0.01],
+        [1.0, f32::INFINITY, 0.1, -0.0],
+        [0.2, 0.4, 0.1, f32::NAN],
+        [f32::NEG_INFINITY, 0.0, -0.0, 0.5],
+    ]);
+    for opacity in [0.0, 0.61, 1.0] {
+        let mut full = crate::Image::new(samples.width, samples.height);
+        full.blend_from(&samples, BlendMode::Normal, opacity, 0);
+        let input = samples.clone();
+        let storage = input.data.as_ptr();
+        let actual = crate::layers::finish_isolated_shutter(input, opacity);
+        assert_eq!(actual.data.as_ptr(), storage);
+        assert!(actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+    }
+}
+
+#[test]
+fn a_faded_static_matte_needs_no_canvas_but_a_shutter_still_finishes_its_sum() {
+    let (mut p, cid, comp) = setup();
+    let mut matte = solid(&mut p, &comp, [1.0; 3], 23, 17);
+    matte.props.prop_mut("transform/position").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Vec3([20.0, 45.0, 0.0])),
+        Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([180.0, 45.0, 0.0])),
+    ];
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.layers.push(matte);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+    let mut matte = ctx.comp.layers[0].clone();
+    let buf = r.layer_buf(&ctx, &matte).unwrap();
+    for moving in [false, true] {
+        matte.switches.motion_blur = moving;
+        let pl = r.placement(&ctx, &matte, &buf);
+        assert_eq!(pl.matrices.len() > 1, moving);
+        let (crop, x, y) = r.isolated_crop((200, 100), &pl, &buf, 0.0).unwrap();
+        assert_eq!(crop.data.is_empty(), !moving);
+        let mut full = crate::Image::new(200, 100);
+        r.place(&ctx, &matte, &buf, &mut full, BlendMode::Normal, 0.0);
+        assert_eq!(crop.crop(-i64::from(x), -i64::from(y), 200, 100), full);
+    }
+}
+
+#[test]
 fn a_small_matted_or_preserving_layer_matches_the_whole_canvas_bit_for_bit() {
     let (mut p, cid, comp) = setup();
     let end = Tick::from_seconds_f64(1.0);

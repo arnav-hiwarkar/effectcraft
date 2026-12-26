@@ -962,14 +962,17 @@ impl<'a> Renderer<'a> {
     }
 
     /// What [`Self::place_changed`] draws on transparent black in Normal mode, and its origin.
-    fn isolated_crop(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32) -> Option<(Image, u32, u32)> {
+    pub(super) fn isolated_crop(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32) -> Option<(Image, u32, u32)> {
         if pl.matrices.len() != 1 {
             // A shutter's weighted sum is blended after it, once.
             let sum = WarpOpts { sampling: pl.sampling, ..Default::default() };
             let (acc, x, y) = WarpSource::new(&buf.img).isolated(size, &pl.matrices, &sum)?;
-            let mut img = Image::new(acc.width, acc.height);
-            img.blend_from(&acc, BlendMode::Normal, opacity, 0);
-            return Some((img, x, y));
+            return Some((finish_isolated_shutter(acc, opacity), x, y));
+        }
+        // The single warp exits before sampling at zero opacity. A declined
+        // crop here would allocate a canvas just to leave it transparent.
+        if opacity <= 0.0 || buf.img.is_empty() {
+            return Some((Image::new(0, 0), 0, 0));
         }
         let opts = WarpOpts { sampling: pl.sampling, opacity, clip: self.clip.map(|c| c.to_rect()), ..Default::default() };
         WarpSource::new(&buf.img).isolated(size, &pl.matrices, &opts)
@@ -1630,6 +1633,20 @@ fn warp_stack(
         }
         None => warp_sample(target, &st.body, &pl.body, sample, body_mode),
     }
+}
+
+/// Finish a weighted sum on transparent black in its own storage. Match
+/// Image::blend_from's alpha test *before* opacity, including NaN and
+/// negative ringing. Neither dropping the blend nor scaling the taps is exact.
+pub(super) fn finish_isolated_shutter(mut sum: Image, opacity: f32) -> Image {
+    sum.data.par_iter_mut().for_each(|pixel| {
+        let sample = std::mem::take(pixel);
+        if sample[3] <= 0.0 {
+            return;
+        }
+        *pixel = effectcraft_color::blend_pixel(BlendMode::Normal, *pixel, sample.map(|c| c * opacity), 0.5);
+    });
+    sum
 }
 
 fn apply_matte_pixel(p: &mut [f32; 4], q: [f32; 4], kind: MatteKind) {
